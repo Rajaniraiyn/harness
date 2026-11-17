@@ -1,0 +1,123 @@
+//! Cross-cutting fixture matrix — no network.
+//!
+//! Shows consumer-owned [`Format`] (serde_json lives only in *this* test crate,
+//! not in `net`).
+
+use bytes::Bytes;
+use net::{
+    ClientOptions, Format, FrameDecoder, HttpVersionPref, IntoBody, NetError, ProxyOptions,
+    Request, RequestOptions, SseDecoder, Text, WsMessage, parse_sse_bytes, ws_codec,
+};
+use serde::{Deserialize, Serialize};
+
+/// Example consumer format — would live in the app, not in `net`.
+struct AppJson;
+
+impl Format for AppJson {
+    fn content_type(&self) -> Option<&'static str> {
+        Some("application/json")
+    }
+
+    fn to_bytes<T: Serialize + ?Sized>(&self, value: &T) -> Result<Bytes, NetError> {
+        serde_json::to_vec(value)
+            .map(Bytes::from)
+            .map_err(|e| NetError::Protocol(e.to_string()))
+    }
+
+    fn from_slice<'de, T: Deserialize<'de>>(&self, slice: &'de [u8]) -> Result<T, NetError> {
+        serde_json::from_slice(slice).map_err(|e| NetError::Protocol(e.to_string()))
+    }
+}
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+struct Msg {
+    id: u32,
+    body: String,
+}
+
+#[test]
+fn options_shared_http_version_default() {
+    let opts = ClientOptions::default();
+    assert_eq!(opts.http_version, HttpVersionPref::Auto);
+    assert!(matches!(opts.proxy, ProxyOptions::System));
+    assert_eq!(opts.body_high_water, 256 * 1024);
+}
+
+#[test]
+fn request_options_builder_portable() {
+    let opts = RequestOptions::new()
+        .follow_redirects(false)
+        .use_cookies(false);
+    assert!(!opts.follow_redirects);
+    assert!(!opts.use_cookies);
+}
+
+#[test]
+fn sse_fixture_matrix() {
+    let raw = Bytes::from_static(b"event: x\ndata: one\ndata: two\n\n:comment\n\ndata: z\n\n");
+    let events = parse_sse_bytes(&raw).unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].event.as_deref(), Some("x"));
+    assert_eq!(events[0].data_str().unwrap(), "one\ntwo");
+    assert_eq!(events[1].data_str().unwrap(), "z");
+
+    let mut dec = SseDecoder::default();
+    let frames = dec.push(raw).unwrap();
+    assert_eq!(frames.len(), 2);
+}
+
+#[test]
+fn text_and_ws_codec_fixture() {
+    let t = Text::from_static("hi");
+    let msg = WsMessage::text(t);
+    match &msg {
+        WsMessage::Text(b) => assert_eq!(b.as_ref(), b"hi"),
+        _ => panic!("expected text"),
+    }
+    let round = msg.as_text().unwrap();
+    assert_eq!(round.as_str(), "hi");
+
+    let bin = ws_codec::binary(Bytes::from_static(b"\x00\x01"));
+    assert!(matches!(bin, WsMessage::Binary(_)));
+}
+
+#[test]
+fn request_text_and_into_body() {
+    let req = Request::post("https://example.com/x").text("body");
+    assert_eq!(
+        req.headers
+            .get(http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("text/plain; charset=utf-8")
+    );
+    assert_eq!(req.body.as_deref(), Some(b"body".as_slice()));
+
+    let (bytes, ct) = Text::from_static("z").into_body().unwrap();
+    assert_eq!(bytes.as_ref(), b"z");
+    assert!(ct.is_some());
+}
+
+#[test]
+fn consumer_format_plugs_into_request_and_ws() {
+    let msg = Msg {
+        id: 9,
+        body: "ok".into(),
+    };
+    let req = Request::post("https://example.com")
+        .serialized(&msg, AppJson)
+        .unwrap();
+    assert!(
+        req.headers
+            .get(http::header::CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("application/json")
+    );
+    let back: Msg = AppJson.from_bytes(req.body.unwrap()).unwrap();
+    assert_eq!(back, msg);
+
+    let frame = WsMessage::encode(&msg, &AppJson, false).unwrap();
+    let decoded: Msg = frame.decode(&AppJson).unwrap();
+    assert_eq!(decoded, msg);
+}

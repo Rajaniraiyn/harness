@@ -1,0 +1,122 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+# Intentional lint policy: correctness + ownership hygiene over pedantic noise.
+# Crates opt in with `[lints] workspace = true`.
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "forbid"
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)", "cfg(miri)"] }
+
+[workspace.lints.clippy]
+# Ownership / UB surface — keep these loud.
+undocumented_unsafe_blocks = "warn"
+multiple_unsafe_ops_per_block = "warn"
+# Useful simplifications.
+needless_pass_by_value = "warn"
+redundant_clone = "warn"
+manual_ok_or = "warn"
+# Pedantic API noise — builders and OS shims intentionally skip blanket must_use.
+must_use_candidate = "allow"
+return_self_not_must_use = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+module_name_repetitions = "allow"
+doc_markdown = "allow"
+# FFI / OS sizes: casts are reviewed at the call site, not by blanket pedantic.
+cast_possible_truncation = "allow"
+cast_possible_wrap = "allow"
+cast_sign_loss = "allow"
+# Struct knobs and OS option bags are explicit by design.
+struct_excessive_bools = "allow"
+wildcard_imports = "allow"
+uninlined_format_args = "allow"
+items_after_statements = "allow"
+
+
+[workspace.dependencies]
+# One version graph. Prefer current majors shared with transitive deps
+# (e.g. syn 3 with usage-rs); stay on stable lines (libc 0.2, not 1.0-alpha).
+atomic-waker = "1"
+bytes = "1"
+futures-core = { version = "0.3", default-features = false }
+futures-util = { version = "0.3", default-features = false }
+http = "1"
+libc = { version = "0.2", default-features = false }
+serde = { version = "1", default-features = false }
+serde_json = { version = "1", default-features = false }
+proc-macro2 = "1"
+quote = "1"
+syn = "3" # shared with usage-rs / serde_derive (jni still pulls syn 2 on Android only)
+# Apple (objc2-ecosystem): net → objc2/block2; rt/qos → dispatch2.
+block2 = { version = "0.6", default-features = false }
+objc2 = { version = "0.6", default-features = false }
+objc2-foundation = { version = "0.3", default-features = false }
+dispatch2 = { version = "0.3", default-features = false }
+windows-sys = { version = "0.61", default-features = false }
+libloading = "0.9"
+jni = { version = "0.22", default-features = false }
+ndk-context = "0.1"
+unicode-segmentation = "1"
+unicode-width = "0.2"
+# Input hot-path utilities: tiny, SIMD/runtime-tuned, no framework bloat.
+memchr = { version = "2", default-features = false, features = ["std"] }
+anstyle = "1"
+# Workspace crates
+input = { path = "crates/input" }
+lease = { path = "crates/lease" }
+qos = { path = "crates/qos" }
+net = { path = "crates/net" }
+rt = { path = "crates/rt" }
+rt-macros = { path = "crates/rt-macros" }
+
+[package]
+name = "harness"
+version.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+usage-rs = { version = "7", default-features = false, features = ["help", "diagnostics"] }
+input = { workspace = true }
+net = { workspace = true }
+rt = { workspace = true }
+
+[profile.dev]
+opt-level = 0
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.dev.package.qos]
+opt-level = 0
+
+[profile.dev.package.net]
+opt-level = 0
+
+[profile.dev.package.rt]
+opt-level = 0
+
+[profile.dev.build-override]
+opt-level = 3
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
+debug = false
+overflow-checks = false
+incremental = false
+
+[profile.release.build-override]
+opt-level = 3
+codegen-units = 16

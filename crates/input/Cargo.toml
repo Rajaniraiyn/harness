@@ -1,0 +1,28 @@
+[package]
+name = "input"
+version.workspace = true
+edition.workspace = true
+description = "OS-native interactive line editing (host-integrated, multiline, pluggable)"
+
+[lints]
+workspace = true
+
+# `cargo kani -p input` — pure buffer/display proofs under `#[cfg(kani)]`.
+[package.metadata.kani]
+flags = "--output-format=terse"
+
+[dependencies]
+# Lean utilities only — no terminal frameworks (crossterm/termwiz/…).
+anstyle = { workspace = true }
+memchr = { workspace = true }
+unicode-segmentation = { workspace = true }
+unicode-width = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_System_Console",
+] }

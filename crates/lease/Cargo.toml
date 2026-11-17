@@ -1,0 +1,12 @@
+[package]
+name = "lease"
+version.workspace = true
+edition.workspace = true
+description = "Typed Arc leases for FFI / OS callback contexts"
+
+[lints]
+workspace = true
+
+# `cargo kani -p lease` — proofs live under `#[cfg(kani)]` in src (no extra deps).
+[package.metadata.kani]
+flags = "--output-format=terse"

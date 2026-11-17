@@ -1,0 +1,16 @@
+[package]
+name = "rt-macros"
+version.workspace = true
+edition.workspace = true
+description = "Proc-macros for rt (`#[rt::main]`)"
+
+[lints]
+workspace = true
+
+[lib]
+proc-macro = true
+
+[dependencies]
+proc-macro2 = { workspace = true }
+quote = { workspace = true }
+syn = { workspace = true, features = ["full"] }

@@ -1,0 +1,7 @@
+# Intentional policy for harness crates — prefer architecture over allow-lists.
+# Pedantic/nursery opt-ins live on crate `#![warn(...)]`; this file tunes thresholds.
+
+cognitive-complexity-threshold = 25
+too-many-arguments-threshold = 8
+type-complexity-threshold = 250
+avoid-breaking-exported-api = true
