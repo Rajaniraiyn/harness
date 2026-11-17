@@ -1,13 +1,16 @@
-//! OS-native HTTP/WebSocket client.
+//! OS-native HTTP / WebSocket client.
 //!
 //! - Concrete cfg backends (Apple `NSURLSession`, WinHTTP, libcurl via
-//!   `dlopen`, Android HttpEngine via JNI) — no `dyn` transport, no bundled TLS.
-//! - Runtime-agnostic: `Future` / [`futures_core::Stream`] + wakers only.
-//!   Optional feature `rt` adds [`Client::send_blocking`].
-//! - Portable options on [`ClientOptions`] / [`RequestOptions`]; OS knobs via
-//!   [`ClientBuilder::platform`] / [`RequestOptions::platform`] ([`os`]).
-//! - Codecs via [`Format`] (serde traits only — no bundled JSON).
-//! - SSE via [`Response::events`] (WHATWG parsing rules).
+//!   `dlopen`, Android `HttpEngine` via JNI) — no `dyn` transport, no bundled TLS.
+//! - Executor-agnostic: `Future` / [`futures_core::Stream`] + wakers only;
+//!   deadlines use `rt` timers, which need nothing but a waker.
+//! - One definition of every consumer-visible policy ([`Timeouts`],
+//!   [`Redirects`], decompression, [`HttpVersionPref`] + Alt-Svc, proxy,
+//!   errors), mapped by each backend onto its native mechanism.
+//! - OS-specific knobs are `#[cfg]`-gated fields on [`ClientOptions`] /
+//!   [`RequestOptions`].
+//! - Codecs via [`Format`] (serde traits only — no bundled JSON); SSE via
+//!   [`Response::events`].
 //!
 //! [`Client`] is `Clone + Send + Sync`; `send` / `connect_ws` futures are
 //! `Send`. Dropping a `send` future, a [`Response`] or its [`BodyStream`]
@@ -15,16 +18,12 @@
 
 #![forbid(unsafe_op_in_unsafe_fn)]
 
-/// `User-Agent` fallback used by backends that need a session agent string.
-pub const DEFAULT_USER_AGENT: &str = "net/0.1";
-
-#[cfg(windows)]
-mod buffer;
+mod altsvc;
 mod codec;
 mod error;
 mod options;
-pub mod os;
 mod platform;
+mod policy;
 mod reactor;
 mod request;
 mod response;
@@ -32,13 +31,16 @@ mod sse;
 mod util;
 mod ws;
 
-pub use codec::{Encoded, Format, FrameDecoder, FromBody, IntoBody, Raw, Text, ws_codec};
-pub use error::{IoError, NetError};
-pub use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
-pub use options::{CachingBehavior, ClientOptions, HttpVersionPref, ProxyOptions};
+pub use codec::{Encoded, Format, FrameDecoder, FromBody, IntoBody, Raw, Text};
+pub use error::{IoError, NetError, TimeoutPhase};
+pub use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Version};
+#[cfg(windows)]
+pub use options::Autologon;
+pub use options::{ClientOptions, HttpVersionPref, RequestOptions};
+pub use policy::{CustomProxy, ProxyOptions, ProxyUrl, Redirects, Timeouts};
 pub use reactor::BodyStream;
-pub use request::{Request, RequestOptions};
-pub use response::{HttpVersion, Response};
+pub use request::Request;
+pub use response::Response;
 pub use sse::{
     DEFAULT_MAX_EVENT_BYTES, SseDecoder, SseEvent, SseStream, parse_bytes as parse_sse_bytes,
 };
@@ -49,91 +51,246 @@ pub use platform::android::{
     clear_runtime as android_clear_runtime, register_runtime as android_register,
 };
 
+use std::future::poll_fn;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::Instant;
+
+use http::Uri;
+
+use crate::altsvc::AltSvcCache;
+use crate::platform::{PlatformClient, Prepared};
+use crate::reactor::StreamLimits;
+
+/// `User-Agent` sent when [`ClientOptions::user_agent`] is unset.
+pub(crate) const DEFAULT_USER_AGENT: &str = concat!("net/", env!("CARGO_PKG_VERSION"));
 
 /// Cross-platform HTTP / WebSocket client.
 ///
-/// Cheap to [`Clone`] (`Arc` session). Concurrent `send` calls share one OS
-/// session (NSURLSession / WinHTTP / curl multi / HttpEngine) — connection
+/// Cheap to [`Clone`] (one `Arc`). Concurrent `send` calls share one OS
+/// session (`NSURLSession` / WinHTTP / curl multi / `HttpEngine`) — connection
 /// reuse and HTTP/2–3 multiplexing are handled by the stack.
 #[derive(Clone)]
 pub struct Client {
-    inner: Arc<platform::PlatformClient>,
+    inner: Arc<Inner>,
+}
+
+impl std::fmt::Debug for Client {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Client")
+            .field("options", &self.inner.options)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What a request is prepared for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Http,
+    WebSocket,
+}
+
+struct Inner {
+    backend: PlatformClient,
     options: Arc<ClientOptions>,
     /// Validated `User-Agent` + default headers.
-    defaults: Arc<HeaderMap>,
+    defaults: HeaderMap,
+    limits: StreamLimits,
+    alt_svc: AltSvcCache,
 }
 
 impl Client {
-    /// Create a client with platform defaults (URL cache disabled where supported).
-    pub fn new() -> Result<Self, NetError> {
-        Self::builder().build()
-    }
-
-    pub fn builder() -> ClientBuilder {
-        ClientBuilder::new()
-    }
-
-    /// Session options used to construct this client.
-    pub fn options(&self) -> &ClientOptions {
-        &self.options
-    }
-
-    /// Perform an HTTP request; body bytes stream via [`Response::body`].
+    /// Client with default options.
     ///
-    /// Resolves once status + headers arrive. Dropping the future (or the
-    /// returned [`Response`] / [`BodyStream`]) cancels the transfer.
-    pub async fn send(&self, mut req: Request) -> Result<Response, NetError> {
-        self.prepare(&mut req)?;
-        self.inner.send(req).await
+    /// # Errors
+    /// The OS backend is unavailable (e.g. no libcurl).
+    pub fn new() -> Result<Self, NetError> {
+        ClientOptions::default().build()
     }
 
-    /// Blocking helper — requires feature `rt`. Does not change the async API.
-    #[cfg(feature = "rt")]
-    pub fn send_blocking(&self, req: Request) -> Result<Response, NetError> {
-        rt::block_on(self.send(req))
+    /// Options builder; finish with [`ClientOptions::build`].
+    #[inline]
+    pub fn builder() -> ClientOptions {
+        ClientOptions::default()
     }
 
-    /// Open a WebSocket connection (`ws://` / `wss://`).
-    pub async fn connect_ws(&self, mut req: Request) -> Result<WsConnection, NetError> {
-        self.prepare(&mut req)?;
-        self.inner.connect_ws(req).await
-    }
-
-    fn prepare(&self, req: &mut Request) -> Result<(), NetError> {
-        req.validate()?;
-        let opts = &*self.options;
-        if let Some(base) = &opts.base_url
-            && !has_scheme(&req.url)
+    /// Validate `options` (headers, base URL) and create the client.
+    ///
+    /// # Errors
+    /// [`NetError::Invalid`] for bad headers / base URL; backend unavailable.
+    pub fn with_options(options: ClientOptions) -> Result<Self, NetError> {
+        let defaults = default_headers(&options)?;
+        if let Some(base) = &options.base_url
+            && !has_scheme(base)
         {
-            let mut url = String::with_capacity(base.len() + req.url.len() + 1);
+            return Err(NetError::Invalid(format!(
+                "base_url {base:?} must be absolute"
+            )));
+        }
+        let options = Arc::new(options);
+        Ok(Self {
+            inner: Arc::new(Inner {
+                backend: PlatformClient::new(Arc::clone(&options))?,
+                limits: StreamLimits::from(&*options),
+                options,
+                defaults,
+                alt_svc: AltSvcCache::default(),
+            }),
+        })
+    }
+
+    /// Options this client was built with.
+    #[inline]
+    pub fn options(&self) -> &ClientOptions {
+        &self.inner.options
+    }
+
+    /// Perform an HTTP request; the body streams via [`Response::body`].
+    ///
+    /// Resolves once the final status + headers arrive. Dropping the future
+    /// (or the returned [`Response`] / [`BodyStream`]) cancels the transfer.
+    ///
+    /// # Errors
+    /// Invalid request, transport failure, or a deadline (see [`NetError`]).
+    pub async fn send(&self, req: Request) -> Result<Response, NetError> {
+        let inner = &*self.inner;
+        let prepared = self.prepare(req, Kind::Http)?;
+        let origin = policy::origin_key(&prepared.uri);
+        let decoded = prepared.decompress || platform::ALWAYS_DECODES;
+        let (tx, mut body) = BodyStream::pair_with(inner.limits);
+        if let Some(at) = prepared
+            .timeouts
+            .total
+            .and_then(|t| Instant::now().checked_add(t))
+        {
+            body.set_deadline(at);
+        }
+        inner.backend.start(prepared, tx)?;
+        let mut head = poll_fn(|cx| body.poll_head(cx)).await?;
+        if let Some(origin) = &origin {
+            inner.alt_svc.observe(origin, &head.headers);
+        }
+        if decoded {
+            policy::strip_decoded(&mut head.headers);
+        }
+        Ok(Response {
+            status: head.status,
+            headers: head.headers,
+            version: head.version,
+            body,
+        })
+    }
+
+    /// Open a WebSocket (`ws://`, `wss://`; `http(s)://` is mapped). The
+    /// total timeout bounds the handshake.
+    ///
+    /// # Errors
+    /// Invalid URL, handshake failure, timeout, or no OS WebSocket (Android).
+    pub async fn connect_ws(&self, req: Request) -> Result<WsConnection, NetError> {
+        let prepared = self.prepare(req, Kind::WebSocket)?;
+        let total = prepared.timeouts.total;
+        let connect = self.inner.backend.connect_ws(prepared);
+        let socket = match total {
+            Some(t) => rt::timeout(t, connect)
+                .await
+                .map_err(|_| NetError::timeout(TimeoutPhase::Total))??,
+            None => connect.await?,
+        };
+        Ok(WsConnection::new(socket))
+    }
+
+    /// Shared request preparation: URL resolution + validation, defaults,
+    /// effective policies, Alt-Svc lookup.
+    fn prepare(&self, req: Request, kind: Kind) -> Result<Prepared, NetError> {
+        req.validate()?;
+        let inner = &*self.inner;
+        let opts = &*inner.options;
+        let Request {
+            method,
+            mut url,
+            mut headers,
+            body,
+            options: req_opts,
+            ..
+        } = req;
+        if let Some(base) = &opts.base_url
+            && !has_scheme(&url)
+        {
+            let path = url;
+            url = String::with_capacity(base.len() + path.len() + 1);
             url.push_str(base.trim_end_matches('/'));
-            if !req.url.starts_with('/') {
+            if !path.starts_with('/') {
                 url.push('/');
             }
-            url.push_str(&req.url);
-            req.url = url;
+            url.push_str(&path);
         }
-        for name in self.defaults.keys() {
-            if !req.headers.contains_key(name) {
-                for v in self.defaults.get_all(name) {
-                    req.headers.append(name.clone(), v.clone());
+        if let Some(i) = url.find('#') {
+            url.truncate(i); // fragments never go on the wire
+        }
+        let url = normalize_scheme(url, kind)?;
+        let uri: Uri = url
+            .parse()
+            .map_err(|e| NetError::Invalid(format!("url {url:?}: {e}")))?;
+        for name in inner.defaults.keys() {
+            if !headers.contains_key(name) {
+                for v in inner.defaults.get_all(name) {
+                    headers.append(name.clone(), v.clone());
                 }
             }
         }
-        if req.options.timeout.is_none() {
-            req.options.timeout = opts.request_timeout;
+        let body =
+            body.filter(|b| !b.is_empty() && method != Method::GET && method != Method::HEAD);
+        let h3 = match opts.http_version {
+            HttpVersionPref::Http3 => true,
+            HttpVersionPref::Auto => {
+                policy::origin_key(&uri).is_some_and(|o| inner.alt_svc.knows_h3(&o))
+            }
+            _ => false,
+        };
+        Ok(Prepared {
+            decompress: opts.decompress && !headers.contains_key(http::header::ACCEPT_ENCODING),
+            method,
+            url,
+            uri,
+            headers,
+            body,
+            redirects: req_opts.redirects.unwrap_or(opts.redirects),
+            timeouts: req_opts.timeouts.or(opts.timeouts),
+            use_cookies: opts.use_cookies && !req_opts.skip_cookies,
+            h3,
+            #[cfg(all(target_os = "linux", not(target_os = "android")))]
+            forbid_reuse: req_opts.forbid_reuse,
+        })
+    }
+}
+
+/// HTTP requests need `http(s)`; WebSocket requests get `ws(s)` (`http(s)` mapped).
+fn normalize_scheme(url: String, kind: Kind) -> Result<String, NetError> {
+    let scheme = url.split_once("://").map_or("", |(s, _)| s);
+    let ws = kind == Kind::WebSocket;
+    let ok = if ws {
+        match scheme.to_ascii_lowercase().as_str() {
+            "ws" | "wss" => return Ok(url),
+            "http" => return Ok(format!("ws{}", &url[4..])),
+            "https" => return Ok(format!("wss{}", &url[5..])),
+            _ => false,
         }
-        // Session wins: client-off forces the request flag off.
-        req.options.use_cookies &= opts.use_cookies;
-        req.options.follow_redirects &= opts.follow_redirects;
-        Ok(())
+    } else {
+        scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
+    };
+    if ok {
+        Ok(url)
+    } else {
+        let want = if ws {
+            "ws(s):// or http(s)://"
+        } else {
+            "http(s)://"
+        };
+        Err(NetError::Invalid(format!("url {url:?} must be {want}")))
     }
 }
 
 /// `scheme://…` per RFC 3986 (`ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )`).
-fn has_scheme(url: &str) -> bool {
+pub fn has_scheme(url: &str) -> bool {
     let Some((scheme, rest)) = url.split_once(':') else {
         return false;
     };
@@ -143,162 +300,28 @@ fn has_scheme(url: &str) -> bool {
         && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
 }
 
-#[allow(dead_code)]
-fn _assert_auto_traits(client: &Client, req: Request) {
-    fn send_sync<T: Send + Sync>(_: &T) {}
+const _: () = {
+    const fn send_sync<T: Send + Sync>() {}
+    send_sync::<Client>();
+    send_sync::<Response>();
+    send_sync::<BodyStream>();
+    send_sync::<WsConnection>();
+    send_sync::<NetError>();
+};
+
+#[cfg(test)]
+fn _assert_send_futures(client: &Client, req: Request) {
     fn send<T: Send>(_: &T) {}
-    send_sync(client);
     send(&client.send(req.clone()));
     send(&client.connect_ws(req));
-    fn types<T: Send + Sync>() {}
-    types::<Response>();
-    types::<BodyStream>();
-    types::<WsConnection>();
-    types::<NetError>();
-}
-
-/// Builder for [`Client`].
-#[derive(Debug, Clone, Default)]
-pub struct ClientBuilder {
-    options: ClientOptions,
-}
-
-impl ClientBuilder {
-    #[inline]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    #[inline]
-    pub fn options(mut self, options: ClientOptions) -> Self {
-        self.options = options;
-        self
-    }
-
-    #[inline]
-    pub fn base_url(mut self, url: impl Into<String>) -> Self {
-        self.options.base_url = Some(url.into());
-        self
-    }
-
-    #[inline]
-    pub fn user_agent(mut self, ua: impl Into<String>) -> Self {
-        self.options.user_agent = Some(ua.into());
-        self
-    }
-
-    #[inline]
-    pub fn default_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
-        self.options
-            .default_headers
-            .push((name.into(), value.into()));
-        self
-    }
-
-    #[inline]
-    pub fn caching(mut self, caching: CachingBehavior) -> Self {
-        self.options.caching = caching;
-        self
-    }
-
-    #[inline]
-    pub fn proxy(mut self, proxy: ProxyOptions) -> Self {
-        self.options.proxy = proxy;
-        self
-    }
-
-    #[inline]
-    pub fn follow_redirects(mut self, v: bool) -> Self {
-        self.options.follow_redirects = v;
-        self
-    }
-
-    #[inline]
-    pub fn use_cookies(mut self, v: bool) -> Self {
-        self.options.use_cookies = v;
-        self
-    }
-
-    #[inline]
-    pub fn request_timeout(mut self, timeout: Duration) -> Self {
-        self.options.request_timeout = Some(timeout);
-        self
-    }
-
-    #[inline]
-    pub fn max_response_buffer(mut self, max: u64) -> Self {
-        self.options.max_response_buffer = Some(max);
-        self
-    }
-
-    #[inline]
-    pub fn insecure_skip_verify(mut self, v: bool) -> Self {
-        self.options.insecure_skip_verify = v;
-        self
-    }
-
-    #[inline]
-    pub fn body_high_water(mut self, bytes: usize) -> Self {
-        self.options.body_high_water = bytes;
-        self
-    }
-
-    #[inline]
-    pub fn body_low_water(mut self, bytes: usize) -> Self {
-        self.options.body_low_water = bytes;
-        self
-    }
-
-    /// Shared HTTP version preference (mapped by each OS backend).
-    #[inline]
-    pub fn http_version(mut self, pref: HttpVersionPref) -> Self {
-        self.options.http_version = pref;
-        self
-    }
-
-    /// QoS for network-transfer workers / Apple session queue (default: Utility).
-    #[inline]
-    pub fn network_qos(mut self, qos: qos::Qos) -> Self {
-        self.options.network_qos = qos;
-        self
-    }
-
-    /// Edit the current target's OS knobs (see [`os`]).
-    #[inline]
-    pub fn platform(
-        mut self,
-        f: impl FnOnce(os::PlatformClientOptions) -> os::PlatformClientOptions,
-    ) -> Self {
-        self.options.platform = f(self.options.platform);
-        self
-    }
-
-    /// Validate options (headers, base URL) and create the client.
-    pub fn build(self) -> Result<Client, NetError> {
-        let options = self.options;
-        let defaults = default_headers(&options)?;
-        if let Some(base) = &options.base_url
-            && !has_scheme(base)
-        {
-            return Err(NetError::Invalid(format!(
-                "base_url {base:?} must be absolute"
-            )));
-        }
-        Ok(Client {
-            inner: Arc::new(platform::PlatformClient::new(&options)?),
-            options: Arc::new(options),
-            defaults: Arc::new(defaults),
-        })
-    }
 }
 
 fn default_headers(options: &ClientOptions) -> Result<HeaderMap, NetError> {
     let mut map = HeaderMap::new();
-    if let Some(ua) = &options.user_agent {
-        let v = HeaderValue::try_from(ua.as_str())
-            .map_err(|_| NetError::Invalid(format!("user agent {ua:?}")))?;
-        map.insert(http::header::USER_AGENT, v);
-    }
+    let ua = options.user_agent.as_deref().unwrap_or(DEFAULT_USER_AGENT);
+    let v =
+        HeaderValue::try_from(ua).map_err(|_| NetError::Invalid(format!("user agent {ua:?}")))?;
+    map.insert(http::header::USER_AGENT, v);
     for (name, value) in &options.default_headers {
         let n = HeaderName::try_from(name.as_str())
             .map_err(|_| NetError::Invalid(format!("default header name {name:?}")))?;
@@ -325,25 +348,64 @@ mod tests {
     }
 
     #[test]
+    fn scheme_normalization() {
+        let n =
+            |u: &str, ws| normalize_scheme(u.into(), if ws { Kind::WebSocket } else { Kind::Http });
+        assert_eq!(n("https://a/b", true).unwrap(), "wss://a/b");
+        assert_eq!(n("HTTP://a", true).unwrap(), "ws://a");
+        assert_eq!(n("ws://a", true).unwrap(), "ws://a");
+        assert!(n("ftp://a", true).is_err());
+        assert!(n("ws://a", false).is_err());
+        assert_eq!(n("https://a", false).unwrap(), "https://a");
+    }
+
+    #[test]
     fn default_headers_validated() {
-        let ok = ClientOptions {
-            user_agent: Some("ua/1".into()),
-            default_headers: vec![("x-a".into(), "1".into()), ("x-a".into(), "2".into())],
-            ..ClientOptions::default()
-        };
+        let ok = ClientOptions::default()
+            .user_agent("ua/1")
+            .default_header("x-a", "1")
+            .default_header("x-a", "2");
         let map = default_headers(&ok).unwrap();
         assert_eq!(map.get_all("x-a").iter().count(), 2);
         assert_eq!(map.get(http::header::USER_AGENT).unwrap(), "ua/1");
+        let map = default_headers(&ClientOptions::default()).unwrap();
+        assert_eq!(
+            map.get(http::header::USER_AGENT).unwrap(),
+            DEFAULT_USER_AGENT
+        );
 
-        let bad = ClientOptions {
-            default_headers: vec![("bad name".into(), "1".into())],
-            ..ClientOptions::default()
-        };
+        let bad = ClientOptions::default().default_header("bad name", "1");
         assert!(matches!(default_headers(&bad), Err(NetError::Invalid(_))));
-        let bad = ClientOptions {
-            user_agent: Some("a\nb".into()),
-            ..ClientOptions::default()
-        };
+        let bad = ClientOptions::default().user_agent("a\nb");
         assert!(matches!(default_headers(&bad), Err(NetError::Invalid(_))));
+    }
+
+    #[test]
+    fn prepare_resolves_policies() {
+        let client = Client::builder()
+            .base_url("https://api.example/v1/")
+            .timeout(std::time::Duration::from_secs(5))
+            .use_cookies(false)
+            .build()
+            .unwrap();
+        let req = Request::get("items#frag")
+            .header("accept-encoding", "identity")
+            .body(&b"ignored for GET"[..])
+            .options(RequestOptions::new().redirects(Redirects::NONE));
+        let p = client.prepare(req, Kind::Http).unwrap();
+        assert_eq!(p.url, "https://api.example/v1/items");
+        assert_eq!(p.redirects, Redirects::NONE);
+        assert_eq!(p.timeouts.total, Some(std::time::Duration::from_secs(5)));
+        assert!(!p.use_cookies && !p.decompress && p.body.is_none());
+        assert_eq!(p.headers.get("user-agent").unwrap(), DEFAULT_USER_AGENT);
+        assert!(
+            client
+                .prepare(Request::get("ftp://x/"), Kind::Http)
+                .is_err()
+        );
+        let p = client
+            .prepare(Request::get("https://h/ws"), Kind::WebSocket)
+            .unwrap();
+        assert_eq!(p.url, "wss://h/ws");
     }
 }

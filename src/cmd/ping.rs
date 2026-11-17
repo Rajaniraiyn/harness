@@ -3,12 +3,12 @@
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use net::{Client, Method, Request, RequestOptions};
+use net::{Client, Method, Request};
 use usage_rs::{Args, RunAsync};
 
 /// HTTP ping a URL with the OS-native networking stack.
 #[derive(Args, Debug)]
-pub struct Ping {
+pub(crate) struct Ping {
     /// URL to ping (`https://` assumed when the scheme is omitted)
     url: String,
 
@@ -32,6 +32,7 @@ pub struct Ping {
 impl RunAsync for Ping {
     type Output = ExitCode;
 
+    #[expect(clippy::print_stderr, reason = "CLI error output")]
     async fn run_async(self) -> Self::Output {
         match self.run_inner().await {
             Ok(()) => ExitCode::SUCCESS,
@@ -44,6 +45,7 @@ impl RunAsync for Ping {
 }
 
 impl Ping {
+    #[expect(clippy::print_stdout, reason = "CLI output")]
     async fn run_inner(self) -> Result<(), String> {
         if self.count == 0 {
             return Err("--count must be >= 1".into());
@@ -55,8 +57,7 @@ impl Ping {
 
         let client = Client::builder()
             .user_agent(format!("harness-ping/{}", env!("CARGO_PKG_VERSION")))
-            .request_timeout(timeout)
-            .follow_redirects(true)
+            .timeout(timeout)
             .build()
             .map_err(|e| e.to_string())?;
 
@@ -66,10 +67,7 @@ impl Ping {
         let mut rtts = Vec::with_capacity(self.count as usize);
 
         for i in 1..=self.count {
-            let req = Request::new(method.clone(), url.clone()).options(RequestOptions {
-                timeout: Some(timeout),
-                ..RequestOptions::default()
-            });
+            let req = Request::new(method.clone(), url.clone());
 
             let start = Instant::now();
             match client.send(req).await {
@@ -79,7 +77,7 @@ impl Ping {
                     let bytes = if method == Method::HEAD {
                         0
                     } else {
-                        resp.bytes().await.map(|b| b.len()).unwrap_or(0)
+                        resp.bytes().await.map_or(0, |b| b.len())
                     };
                     let total = start.elapsed();
                     ok += 1;
@@ -99,7 +97,7 @@ impl Ping {
                     }
                 }
                 Err(err) => {
-                    println!("  {i}: error={}", err);
+                    println!("  {i}: error={err}");
                 }
             }
 
@@ -134,16 +132,16 @@ impl Ping {
 }
 
 fn parse_method(raw: &str) -> Result<Method, String> {
-    match raw.trim().to_ascii_uppercase().as_str() {
-        "GET" => Ok(Method::GET),
-        "HEAD" => Ok(Method::HEAD),
-        other => Err(format!("unsupported method '{other}' (use GET or HEAD)")),
+    let upper = raw.trim().to_ascii_uppercase();
+    match Method::from_bytes(upper.as_bytes()) {
+        Ok(m) if m == Method::GET || m == Method::HEAD => Ok(m),
+        _ => Err(format!("unsupported method '{upper}' (use GET or HEAD)")),
     }
 }
 
 fn normalize_url(url: &str) -> String {
     let url = url.trim();
-    if url.contains("://") {
+    if net::has_scheme(url) {
         url.to_string()
     } else {
         format!("https://{url}")
@@ -153,11 +151,11 @@ fn normalize_url(url: &str) -> String {
 fn fmt_dur(d: Duration) -> String {
     let ms = d.as_secs_f64() * 1000.0;
     if ms < 1.0 {
-        format!("{:.3}ms", ms)
+        format!("{ms:.3}ms")
     } else if ms < 100.0 {
-        format!("{:.2}ms", ms)
+        format!("{ms:.2}ms")
     } else {
-        format!("{:.1}ms", ms)
+        format!("{ms:.1}ms")
     }
 }
 

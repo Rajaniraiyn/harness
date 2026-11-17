@@ -1,27 +1,81 @@
-//! OS backends. Each exports the same internal contract:
-//! `PlatformBuilder`, `PlatformRuntime` (`build` / `spawn` / `spawn_blocking` /
-//! `shutdown`), `OsPark`, `IoRegistration` + `RawIo`, and `Timer`
-//! (`new(Duration)` arms, `register(&Waker)`, `reset(Duration)`, drop cancels).
+//! OS backends behind one small, type-checked contract.
+//!
+//! Core (`runtime`, `task`, `time`, `io`) owns everything portable: spawn /
+//! `spawn_blocking` / `JoinHandle`, the task state machine and poll budget,
+//! deadline checks, early-wake re-arm, timer leeway, readiness bits and the
+//! `armed` bit. Each backend provides exactly:
+//!
+//! - [`Scheduler`] (`OsScheduler`): two lanes that run [`Runnable`]s — async
+//!   and blocking — plus `shutdown`. A `Runnable` is one thin pointer
+//!   ([`Runnable::into_raw`] / [`Runnable::from_raw`] for OS context words);
+//!   core guarantees a task is queued at most once at a time. Dropping a
+//!   `Runnable` instead of running it cancels the task.
+//! - [`Timer`] (`OsTimer`): a one-shot nudge. Arm at [`Arm::deadline`] (fire
+//!   at most [`Arm::leeway`] late; firing early is allowed), call
+//!   [`Alarm::fire`] when it expires, re-arm in place on `reset`, and cancel on
+//!   drop (no `fire` after `drop` returns). Core re-arms on early wakes, so
+//!   backends need no re-check loops.
+//! - [`IoSource`] (`OsIo`, `RawIo`): register an fd / socket, report events
+//!   with [`RegReady::mark`] (passing the directions the OS disarmed), re-arm
+//!   on [`IoSource::arm`], deregister on drop. Core calls `arm` only when a
+//!   poll found no readiness for a direction that is not already armed.
+//!
+//! Every backend applies the runtime [`Qos`] to its workers, timers and I/O
+//! sources where the OS supports it. Parking is portable (`std::thread`
+//! park / unpark), so there is no park seam.
+
+use std::io;
+use std::sync::Arc;
+
+use qos::Qos;
+
+pub(crate) use crate::io::{Interest, RegReady};
+pub(crate) use crate::runtime::Builder;
+pub(crate) use crate::task::Runnable;
+pub(crate) use crate::time::{Alarm, Arm};
+
+/// Async + blocking lanes. Built once per runtime.
+pub(crate) trait Scheduler: Send + Sync + Sized + 'static {
+    /// Build from the portable [`Builder`] (plus its cfg-gated OS fields).
+    fn new(builder: &Builder) -> Self;
+    /// Queue a task on the async lane.
+    fn schedule(&self, task: Runnable);
+    /// Queue a task on the blocking lane (runs once, may block for long).
+    fn schedule_blocking(&self, task: Runnable);
+    /// Stop accepting work: drop (cancel) queued and future `Runnable`s. Never blocks.
+    fn shutdown(&self);
+}
+
+/// One-shot OS timer that nudges an [`Alarm`].
+pub(crate) trait Timer: Send + Sized {
+    /// Armed on return.
+    fn new(arm: Arm, alarm: Arc<Alarm>, qos: Qos) -> Self;
+    /// Replace any pending expiry.
+    fn reset(&mut self, arm: Arm);
+}
+
+/// Readiness source for one fd / socket.
+pub(crate) trait IoSource: Send + Sync + Sized {
+    /// Register `io` armed for `interest`; events go to `ready`.
+    fn new(io: RawIo, interest: Interest, ready: &Arc<RegReady>, qos: Qos) -> io::Result<Self>;
+    /// Re-arm for `interest` (every direction core considers armed).
+    fn arm(&self, interest: Interest) -> io::Result<()>;
+}
 
 #[cfg(target_vendor = "apple")]
-mod apple;
+pub(crate) mod apple;
 #[cfg(target_vendor = "apple")]
-pub use apple::*;
+pub(crate) use apple::*;
 
-#[cfg(all(target_os = "linux", not(target_os = "android")))]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 mod linux;
-#[cfg(all(target_os = "linux", not(target_os = "android")))]
-pub use linux::*;
-
-#[cfg(target_os = "android")]
-mod android;
-#[cfg(target_os = "android")]
-pub use android::*;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(crate) use linux::*;
 
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub use windows::*;
+pub(crate) use windows::*;
 
 #[cfg(not(any(
     target_vendor = "apple",

@@ -1,36 +1,132 @@
-//! OS backends — cfg-selected concrete types (no dyn Transport).
+//! OS backends — cfg-selected concrete types (no `dyn` transport).
 //!
 //! | Target | Primitive |
 //! |--------|-----------|
-//! | Apple | `NSURLSession` + delegate `NSOperationQueue` |
-//! | Windows | WinHTTP (async) |
+//! | Apple | `NSURLSession` + serial delegate `NSOperationQueue` |
+//! | Windows | WinHTTP (async callbacks) |
 //! | Linux | `libcurl.so` via `dlopen` (one multi handle + reactor thread) |
-//! | Android | JNI → HttpEngine `UrlRequest` (DEX shim) / `HttpURLConnection` |
+//! | Android | JNI → `HttpEngine` `UrlRequest` (DEX shim) / `HttpURLConnection` |
 //!
-//! Every backend exposes `PlatformClient { new, send, connect_ws }` and
-//! `PlatformWebSocket { send, recv, close }`, and installs a
-//! [`crate::reactor::BodyControl`] per transfer for pause/resume/cancel.
-//! `unsafe` stays inside FFI. Public crate API is safe.
+//! # Backend contract
+//!
+//! Each backend exports exactly this surface; `Client` does everything
+//! shared once (URL resolution + validation, default headers incl.
+//! `User-Agent`, effective policies, Alt-Svc, total deadline, awaiting the
+//! head, building the `Response`, stripping decoded `Content-Encoding`):
+//!
+//! ```ignore
+//! pub(crate) const ALWAYS_DECODES: bool;            // stack decodes even when the caller set Accept-Encoding
+//! impl PlatformClient {
+//!     pub(crate) fn new(options: Arc<ClientOptions>) -> Result<Self, NetError>;   // cheap; lazy OS session
+//!     pub(crate) fn start(&self, req: Prepared, body: ChunkSender) -> Result<(), NetError>;
+//!     pub(crate) async fn connect_ws(&self, req: Prepared) -> Result<PlatformWebSocket, NetError>;
+//! }
+//! impl PlatformWebSocket {     // Send + Sync; Drop closes / cancels the socket
+//!     pub(crate) async fn send(&self, msg: WsMessage) -> Result<(), NetError>;  // never Close (core routes it)
+//!     pub(crate) async fn recv(&self) -> Result<WsMessage, NetError>;
+//!     pub(crate) async fn close(&self, code: u16, reason: &str) -> Result<(), NetError>; // validated
+//! }
+//! ```
+//!
+//! `start` hands the transfer to the OS and returns; the backend then calls
+//! [`ChunkSender::respond`] with the final head, pushes body bytes, and
+//! ends with `close` / `fail` (see `reactor.rs` for flow control and
+//! cancellation). An `Err` from `start` means nothing was started.
+//!
+//! # Policy mapping (one definition in `policy.rs`, native mechanism here)
+//!
+//! | Policy | Apple | WinHTTP | curl | Android |
+//! |---|---|---|---|---|
+//! | `timeouts.total` | core `rt` timer | core | core | core |
+//! | `timeouts.connect` | — (OS default) | resolve + connect timeouts | `CONNECTTIMEOUT_MS` | `setConnectTimeout` |
+//! | `timeouts.idle` | `timeoutInterval` | receive timeout | `LOW_SPEED_*` | `setReadTimeout` |
+//! | `redirects` | delegate + [`crate::policy::redirect`] | `MAX_HTTP_AUTOMATIC_REDIRECTS` + policy | `MAXREDIRS` + `POSTREDIR`, auth stripped by curl | `onRedirectReceived` + `redirect` |
+//! | `decompress` | always on | `DECOMPRESSION` flags | `ACCEPT_ENCODING ""` | stack default |
+//! | `h3` | native discovery (not forced) | `HTTP3` flag for `h3` origins | `HTTP_VERSION_3` for `h3` origins | QUIC hints |
+//! | proxy | dictionary | named proxy + bypass | `PROXY` / `NOPROXY` | `java.net.Proxy` |
+//!
+//! `unsafe` stays inside FFI. The public crate API is safe.
+
+use std::time::Duration;
+
+use bytes::Bytes;
+use http::{HeaderMap, Method, Uri};
+
+use crate::policy::{Redirects, Timeouts};
+#[cfg(doc)]
+use crate::reactor::ChunkSender;
+
+/// A request after core preparation; all policies are effective values.
+#[derive(Debug)]
+#[cfg_attr(
+    all(target_os = "linux", not(target_os = "android")),
+    expect(
+        clippy::struct_excessive_bools,
+        reason = "independent effective policy flags"
+    )
+)]
+pub(crate) struct Prepared {
+    pub method: Method,
+    /// Absolute URL (`http(s)` for `start`, `ws(s)` for `connect_ws`), no fragment.
+    pub url: String,
+    /// `url`, parsed.
+    pub uri: Uri,
+    /// Request headers merged with client defaults (`User-Agent` included).
+    pub headers: HeaderMap,
+    /// Non-empty body for methods that carry one.
+    pub body: Option<Bytes>,
+    pub redirects: Redirects,
+    pub timeouts: Timeouts,
+    pub use_cookies: bool,
+    /// Ask for compressed content and decode it (caller set no `Accept-Encoding`).
+    pub decompress: bool,
+    /// Attempt HTTP/3 for this origin (explicit preference or Alt-Svc).
+    #[cfg_attr(
+        any(target_vendor = "apple", target_os = "android"),
+        expect(
+            dead_code,
+            reason = "CFNetwork / HttpEngine discover HTTP/3 themselves"
+        )
+    )]
+    pub h3: bool,
+    /// `CURLOPT_FORBID_REUSE`.
+    #[cfg(all(target_os = "linux", not(target_os = "android")))]
+    pub forbid_reuse: bool,
+}
+
+/// Clamp a duration to whole milliseconds in `1..=max` (native APIs take ms).
+#[cfg_attr(
+    any(target_vendor = "apple", windows),
+    expect(
+        dead_code,
+        reason = "NSURLSession takes seconds; WinHTTP clamps to i32 itself"
+    )
+)]
+pub(crate) fn millis(d: Duration, max: u64) -> u64 {
+    u64::try_from(d.as_millis())
+        .unwrap_or(u64::MAX)
+        .clamp(1, max)
+}
 
 #[cfg(target_vendor = "apple")]
 mod apple;
 #[cfg(target_vendor = "apple")]
-pub(crate) use apple::{PlatformClient, PlatformWebSocket};
+pub(crate) use apple::{ALWAYS_DECODES, PlatformClient, PlatformWebSocket};
 
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub(crate) use windows::{PlatformClient, PlatformWebSocket};
+pub(crate) use windows::{ALWAYS_DECODES, PlatformClient, PlatformWebSocket};
 
 #[cfg(all(target_os = "linux", not(target_os = "android")))]
 mod linux;
 #[cfg(all(target_os = "linux", not(target_os = "android")))]
-pub(crate) use linux::{PlatformClient, PlatformWebSocket};
+pub(crate) use linux::{ALWAYS_DECODES, PlatformClient, PlatformWebSocket};
 
 #[cfg(target_os = "android")]
 pub(crate) mod android;
 #[cfg(target_os = "android")]
-pub(crate) use android::{PlatformClient, PlatformWebSocket};
+pub(crate) use android::{ALWAYS_DECODES, PlatformClient, PlatformWebSocket};
 
 #[cfg(not(any(
     target_vendor = "apple",

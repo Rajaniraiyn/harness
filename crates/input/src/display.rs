@@ -14,7 +14,7 @@ use unicode_width::UnicodeWidthStr;
 pub(crate) const TAB_COLS: usize = 4;
 
 #[inline]
-fn plain_ascii(s: &str) -> bool {
+pub(crate) fn plain_ascii(s: &str) -> bool {
     s.bytes().all(|b| (0x20..0x7f).contains(&b))
 }
 

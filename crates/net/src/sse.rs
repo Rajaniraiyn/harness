@@ -10,11 +10,14 @@
 //! - `retry` is honoured only when all ASCII digits;
 //! - an unterminated event at end of stream is discarded.
 //!
-//! Memory is bounded: a single line or event larger than the configured
-//! limit fails with [`NetError::Protocol`].
+//! Zero-copy where the wire allows: a single-line `data` field that lies
+//! inside one chunk is a slice of that chunk; the last event id is shared
+//! (`Arc<str>`) between events. Memory is bounded: a single line or event
+//! larger than the configured limit fails with [`NetError::Protocol`].
 
 use std::collections::VecDeque;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use bytes::{Bytes, BytesMut};
@@ -27,19 +30,26 @@ use crate::reactor::BodyStream;
 /// Default cap on a single line / event payload.
 pub const DEFAULT_MAX_EVENT_BYTES: usize = 1024 * 1024;
 
+const BOM: &[u8] = b"\xEF\xBB\xBF";
+
 /// Parsed Server-Sent Event.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SseEvent {
     /// Last event id in effect for this event (`None` when empty).
-    pub id: Option<String>,
+    pub id: Option<Arc<str>>,
     /// `event` field; `None` means the default type `"message"`.
     pub event: Option<String>,
+    /// `data` lines joined with `\n`.
     pub data: Bytes,
     /// `retry` value (ms) seen since the previous dispatch, if any.
     pub retry: Option<u64>,
 }
 
 impl SseEvent {
+    /// `data` as UTF-8.
+    ///
+    /// # Errors
+    /// [`NetError::Protocol`] for invalid UTF-8.
     #[inline]
     pub fn data_str(&self) -> Result<&str, NetError> {
         std::str::from_utf8(&self.data).map_err(|e| NetError::Protocol(e.to_string()))
@@ -59,6 +69,16 @@ impl AsRef<[u8]> for SseEvent {
     }
 }
 
+/// Pending `data` buffer: one zero-copy slice until a second line arrives.
+#[derive(Debug, Default)]
+enum Data {
+    #[default]
+    Empty,
+    One(Bytes),
+    /// Joined lines, each followed by `\n`.
+    Many(BytesMut),
+}
+
 /// Incremental SSE [`FrameDecoder`] over raw chunks (no async).
 #[derive(Debug)]
 pub struct SseDecoder {
@@ -69,9 +89,10 @@ pub struct SseDecoder {
     skip_lf: bool,
     /// Still at stream start (BOM may follow).
     at_start: bool,
-    data: BytesMut,
+    data: Data,
+    data_len: usize,
     event: Option<String>,
-    last_id: String,
+    last_id: Option<Arc<str>>,
     retry: Option<u64>,
     pending_retry: Option<u64>,
 }
@@ -90,9 +111,10 @@ impl SseDecoder {
             line: BytesMut::new(),
             skip_lf: false,
             at_start: true,
-            data: BytesMut::new(),
+            data: Data::Empty,
+            data_len: 0,
             event: None,
-            last_id: String::new(),
+            last_id: None,
             retry: None,
             pending_retry: None,
         }
@@ -100,7 +122,7 @@ impl SseDecoder {
 
     /// Current last-event-id (send as `Last-Event-ID` when reconnecting).
     pub fn last_event_id(&self) -> &str {
-        &self.last_id
+        self.last_id.as_deref().unwrap_or("")
     }
 
     /// Latest valid `retry` (reconnection time, ms).
@@ -108,51 +130,60 @@ impl SseDecoder {
         self.retry
     }
 
-    fn feed(&mut self, mut chunk: &[u8], out: &mut Vec<SseEvent>) -> Result<(), NetError> {
+    fn feed(&mut self, mut chunk: Bytes, out: &mut impl Extend<SseEvent>) -> Result<(), NetError> {
         if self.skip_lf && !chunk.is_empty() {
             self.skip_lf = false;
             if chunk[0] == b'\n' {
-                chunk = &chunk[1..];
+                chunk = chunk.slice(1..);
+            }
+        }
+        if self.at_start && self.line.is_empty() && !BOM.starts_with(&chunk) {
+            // Common case: the first chunk settles the BOM question by itself.
+            self.at_start = false;
+            if chunk.starts_with(BOM) {
+                chunk = chunk.slice(BOM.len()..);
             }
         }
         if self.at_start {
             // Buffer until we can tell whether the stream starts with a BOM.
-            self.line.extend_from_slice(chunk);
-            const BOM: &[u8] = b"\xEF\xBB\xBF";
+            self.line.extend_from_slice(&chunk);
             if self.line.len() < BOM.len() && BOM.starts_with(&self.line) {
                 return Ok(());
             }
             self.at_start = false;
-            let buf = self.line.split();
-            let buf = buf.strip_prefix(BOM).unwrap_or(&buf);
+            let mut buf = self.line.split().freeze();
+            if buf.starts_with(BOM) {
+                buf = buf.slice(BOM.len()..);
+            }
             return self.feed(buf, out);
         }
-        while let Some(i) = memchr::memchr2(b'\n', b'\r', chunk) {
-            let end = &chunk[..i];
+        let mut rest = &chunk[..];
+        while let Some(i) = memchr::memchr2(b'\n', b'\r', rest) {
             if self.line.is_empty() {
-                self.line_done(end, out)?;
+                // Whole line inside `chunk`: values can be zero-copy slices.
+                self.line_done(&rest[..i], Some(&chunk), out)?;
             } else {
-                self.check_len(self.line.len() + end.len())?;
-                self.line.extend_from_slice(end);
-                let line = self.line.split();
-                self.line_done(&line, out)?;
+                self.check_len(self.line.len() + i)?;
+                self.line.extend_from_slice(&rest[..i]);
+                let line = self.line.split().freeze();
+                self.line_done(&line, Some(&line), out)?;
             }
-            if chunk[i] == b'\r' {
-                match chunk.get(i + 1) {
-                    Some(b'\n') => chunk = &chunk[i + 2..],
-                    Some(_) => chunk = &chunk[i + 1..],
+            if rest[i] == b'\r' {
+                match rest.get(i + 1) {
+                    Some(b'\n') => rest = &rest[i + 2..],
+                    Some(_) => rest = &rest[i + 1..],
                     None => {
                         self.skip_lf = true;
-                        chunk = &[];
+                        rest = &[];
                     }
                 }
             } else {
-                chunk = &chunk[i + 1..];
+                rest = &rest[i + 1..];
             }
         }
-        if !chunk.is_empty() {
-            self.check_len(self.line.len() + chunk.len())?;
-            self.line.extend_from_slice(chunk);
+        if !rest.is_empty() {
+            self.check_len(self.line.len() + rest.len())?;
+            self.line.extend_from_slice(rest);
         }
         Ok(())
     }
@@ -167,7 +198,13 @@ impl SseDecoder {
         Ok(())
     }
 
-    fn line_done(&mut self, line: &[u8], out: &mut Vec<SseEvent>) -> Result<(), NetError> {
+    /// `src` (when given) contains `line`, so values can be sliced from it.
+    fn line_done(
+        &mut self,
+        line: &[u8],
+        src: Option<&Bytes>,
+        out: &mut impl Extend<SseEvent>,
+    ) -> Result<(), NetError> {
         if line.is_empty() {
             self.dispatch(out);
             return Ok(());
@@ -185,17 +222,36 @@ impl SseDecoder {
         match field {
             b"event" => self.event = Some(String::from_utf8_lossy(value).into_owned()),
             b"data" => {
-                if self.data.len() + value.len() + 1 > self.max {
+                self.data_len += value.len() + 1;
+                if self.data_len > self.max {
                     return Err(NetError::Protocol(format!(
                         "sse event exceeds {} bytes",
                         self.max
                     )));
                 }
-                self.data.extend_from_slice(value);
-                self.data.extend_from_slice(b"\n");
+                self.data = match std::mem::take(&mut self.data) {
+                    Data::Empty => Data::One(match src {
+                        Some(src) if !value.is_empty() => src.slice_ref(value),
+                        _ => Bytes::copy_from_slice(value),
+                    }),
+                    Data::One(first) => {
+                        let mut joined = BytesMut::with_capacity(self.data_len);
+                        joined.extend_from_slice(&first);
+                        joined.extend_from_slice(b"\n");
+                        joined.extend_from_slice(value);
+                        joined.extend_from_slice(b"\n");
+                        Data::Many(joined)
+                    }
+                    Data::Many(mut joined) => {
+                        joined.extend_from_slice(value);
+                        joined.extend_from_slice(b"\n");
+                        Data::Many(joined)
+                    }
+                };
             }
             b"id" if memchr::memchr(0, value).is_none() => {
-                self.last_id = String::from_utf8_lossy(value).into_owned();
+                self.last_id =
+                    (!value.is_empty()).then(|| Arc::from(String::from_utf8_lossy(value)));
             }
             b"retry" if !value.is_empty() && value.iter().all(u8::is_ascii_digit) => {
                 // Saturate absurd values instead of rejecting them.
@@ -211,25 +267,30 @@ impl SseDecoder {
         Ok(())
     }
 
-    fn dispatch(&mut self, out: &mut Vec<SseEvent>) {
+    fn dispatch(&mut self, out: &mut impl Extend<SseEvent>) {
         let event = self.event.take();
-        if self.data.is_empty() {
-            return;
-        }
-        let mut data = self.data.split();
-        data.truncate(data.len() - 1); // trailing LF
-        out.push(SseEvent {
-            id: (!self.last_id.is_empty()).then(|| self.last_id.clone()),
+        self.data_len = 0;
+        let data = match std::mem::take(&mut self.data) {
+            Data::Empty => return,
+            Data::One(b) => b,
+            Data::Many(mut joined) => {
+                joined.truncate(joined.len() - 1); // trailing LF
+                joined.freeze()
+            }
+        };
+        out.extend(Some(SseEvent {
+            id: self.last_id.clone(),
             event,
-            data: data.freeze(),
+            data,
             retry: self.pending_retry.take(),
-        });
+        }));
     }
 
     /// End of stream: an unterminated event is discarded (per spec).
     fn reset_pending(&mut self) {
         self.line.clear();
-        self.data.clear();
+        self.data = Data::Empty;
+        self.data_len = 0;
         self.event = None;
         self.skip_lf = false;
     }
@@ -239,7 +300,7 @@ impl FrameDecoder for SseDecoder {
     type Frame = SseEvent;
 
     fn push_into(&mut self, chunk: Bytes, out: &mut Vec<Self::Frame>) -> Result<(), NetError> {
-        self.feed(&chunk, out)
+        self.feed(chunk, out)
     }
 
     fn finish(&mut self) -> Result<Option<Self::Frame>, NetError> {
@@ -254,23 +315,23 @@ pub struct SseStream {
     body: BodyStream,
     decoder: SseDecoder,
     ready: VecDeque<SseEvent>,
-    scratch: Vec<SseEvent>,
     done: bool,
 }
 
 impl SseStream {
+    /// Decode `body` with default limits.
     #[inline]
     pub fn new(body: BodyStream) -> Self {
         Self::with_decoder(body, SseDecoder::default())
     }
 
+    /// Decode `body` with a configured decoder.
     #[inline]
     pub fn with_decoder(body: BodyStream, decoder: SseDecoder) -> Self {
         Self {
             body,
             decoder,
             ready: VecDeque::new(),
-            scratch: Vec::new(),
             done: false,
         }
     }
@@ -296,11 +357,10 @@ impl Stream for SseStream {
             }
             match Pin::new(&mut this.body).poll_next(cx) {
                 Poll::Ready(Some(Ok(chunk))) => {
-                    if let Err(e) = this.decoder.feed(&chunk, &mut this.scratch) {
+                    if let Err(e) = this.decoder.feed(chunk, &mut this.ready) {
                         this.done = true;
                         return Poll::Ready(Some(Err(e)));
                     }
-                    this.ready.extend(this.scratch.drain(..));
                 }
                 Poll::Ready(Some(Err(e))) => {
                     this.done = true;
@@ -317,6 +377,9 @@ impl Stream for SseStream {
 }
 
 /// Decode a complete buffered SSE payload.
+///
+/// # Errors
+/// A line or event above [`DEFAULT_MAX_EVENT_BYTES`].
 pub fn parse_bytes(bytes: &Bytes) -> Result<Vec<SseEvent>, NetError> {
     let mut dec = SseDecoder::default();
     let out = dec.push(bytes.clone())?;
@@ -382,13 +445,9 @@ mod tests {
     #[test]
     fn cr_then_lf_across_chunks_is_one_line_end() {
         let mut dec = SseDecoder::default();
-        assert!(
-            dec.push(Bytes::from_static(b"data: a\r"))
-                .unwrap()
-                .is_empty()
-        );
+        assert_eq!(dec.push(Bytes::from_static(b"data: a\r")).unwrap(), []);
         // LF completes the CRLF, not a blank line.
-        assert!(dec.push(Bytes::from_static(b"\n")).unwrap().is_empty());
+        assert_eq!(dec.push(Bytes::from_static(b"\n")).unwrap(), []);
         let out = dec.push(Bytes::from_static(b"\n")).unwrap();
         assert_eq!(out.len(), 1);
     }
@@ -447,7 +506,7 @@ mod tests {
 
     #[test]
     fn unterminated_event_discarded_at_eof() {
-        assert!(parse(b"data: partial").is_empty());
+        assert_eq!(parse(b"data: partial"), []);
         assert_eq!(parse(b"data: a\n\ndata: partial\n").len(), 1);
     }
 
@@ -470,6 +529,35 @@ mod tests {
         assert!(matches!(
             dec.push(Bytes::from_static(b"data: 0123456789\ndata: 0123456789\n")),
             Err(NetError::Protocol(_))
+        ));
+    }
+
+    #[test]
+    fn single_line_data_is_a_slice_of_the_chunk() {
+        let chunk = Bytes::from_static(
+            b"id: 9
+data: payload
+
+data: a
+data: b
+
+",
+        );
+        let mut dec = SseDecoder::default();
+        let out = dec.push(chunk.clone()).unwrap();
+        let range = chunk.as_ptr_range();
+        assert!(
+            range.contains(&out[0].data.as_ptr()),
+            "zero-copy single line"
+        );
+        assert_eq!(
+            out[1].data.as_ref(),
+            b"a
+b"
+        );
+        assert!(Arc::ptr_eq(
+            out[0].id.as_ref().unwrap(),
+            out[1].id.as_ref().unwrap()
         ));
     }
 

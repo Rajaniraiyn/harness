@@ -3,7 +3,7 @@ use std::pin::Pin;
 
 use bytes::{Bytes, BytesMut};
 use futures_core::Stream;
-use http::{HeaderMap, StatusCode};
+use http::{HeaderMap, StatusCode, Version};
 use serde::de::DeserializeOwned;
 
 use crate::codec::{Format, FromBody, Text};
@@ -11,39 +11,66 @@ use crate::error::NetError;
 use crate::reactor::BodyStream;
 use crate::sse::SseStream;
 
-/// Negotiated (or observed) HTTP version.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-#[repr(u8)]
-pub enum HttpVersion {
-    Http09 = 0,
-    Http10 = 1,
-    Http11 = 2,
-    Http2 = 3,
-    Http3 = 4,
-    #[default]
-    Unknown = 255,
-}
-
-/// Successful request metadata plus a streaming body.
+/// Final response head delivered by a backend.
 #[derive(Debug)]
-pub struct Response {
+pub(crate) struct Head {
     pub status: StatusCode,
     pub headers: HeaderMap,
-    pub version: HttpVersion,
+    pub version: Option<Version>,
+}
+
+impl Head {
+    /// Validate a raw status code.
+    #[cfg_attr(
+        all(windows, not(test)),
+        expect(dead_code, reason = "WinHTTP builds its head from typed queries")
+    )]
+    pub(crate) fn new(
+        status: u16,
+        headers: HeaderMap,
+        version: Option<Version>,
+    ) -> Result<Self, NetError> {
+        Ok(Self {
+            status: crate::policy::status(status)?,
+            headers,
+            version,
+        })
+    }
+}
+
+/// Response head plus a streaming body.
+#[derive(Debug)]
+pub struct Response {
+    /// Final status (after followed redirects).
+    pub status: StatusCode,
+    /// Final headers.
+    pub headers: HeaderMap,
+    /// Protocol actually used, when the stack reports it.
+    pub version: Option<Version>,
+    /// Streaming body; dropping it early cancels the transfer.
     pub body: BodyStream,
 }
 
 impl Response {
+    /// Take the body stream.
     #[inline]
     pub fn into_body(self) -> BodyStream {
         self.body
     }
 
+    /// Collect the whole body.
+    ///
+    /// # Errors
+    /// The body stream's error.
     #[inline]
     pub async fn bytes(self) -> Result<Bytes, NetError> {
         self.bytes_limited(None).await
     }
 
+    /// Collect the whole body, failing with [`NetError::BodyLimit`] past `max` bytes.
+    ///
+    /// # Errors
+    /// The body stream's error, or [`NetError::BodyLimit`].
     pub async fn bytes_limited(self, max: Option<u64>) -> Result<Bytes, NetError> {
         let mut body = self.body;
         let mut out = BytesMut::new();
@@ -52,25 +79,35 @@ impl Response {
             if let Some(limit) = max
                 && (out.len() as u64).saturating_add(chunk.len() as u64) > limit
             {
-                return Err(NetError::Protocol(format!(
-                    "response body exceeded limit of {limit} bytes"
-                )));
+                return Err(NetError::BodyLimit(limit));
             }
             out.extend_from_slice(&chunk);
         }
         Ok(out.freeze())
     }
 
+    /// Collect the body as UTF-8.
+    ///
+    /// # Errors
+    /// Body error, or [`NetError::Protocol`] for invalid UTF-8.
     #[inline]
     pub async fn text(self) -> Result<Text, NetError> {
         Text::decode(self.bytes().await?)
     }
 
+    /// Collect the body into any [`FromBody`].
+    ///
+    /// # Errors
+    /// Body error or the conversion's error.
     #[inline]
     pub async fn body_as<T: FromBody>(self) -> Result<T, NetError> {
         T::from_body(self.bytes().await?)
     }
 
+    /// Collect and decode the body with `format`.
+    ///
+    /// # Errors
+    /// Body error or the format's decode error.
     #[inline]
     pub async fn deserialize<T: DeserializeOwned, F: Format>(
         self,
@@ -83,5 +120,20 @@ impl Response {
     #[inline]
     pub fn events(self) -> SseStream {
         SseStream::new(self.body)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn head_validates_status() {
+        assert!(Head::new(204, HeaderMap::new(), None).is_ok());
+        assert!(matches!(
+            Head::new(0, HeaderMap::new(), None),
+            Err(NetError::Protocol(_))
+        ));
+        assert!(Head::new(1000, HeaderMap::new(), None).is_err());
     }
 }

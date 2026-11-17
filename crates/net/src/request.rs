@@ -1,10 +1,9 @@
-use std::time::Duration;
-
 use http::{HeaderMap, HeaderName, HeaderValue, Method};
 use serde::Serialize;
 
 use crate::codec::{Encoded, Format, IntoBody, Text};
 use crate::error::NetError;
+use crate::options::RequestOptions;
 
 /// Outgoing HTTP or WebSocket request.
 ///
@@ -13,23 +12,31 @@ use crate::error::NetError;
 /// [`Request::validate`]).
 #[derive(Debug, Clone)]
 pub struct Request {
+    /// HTTP method (ignored for WebSocket upgrades).
     pub method: Method,
+    /// Absolute URL, or a path joined onto the client's `base_url`.
     pub url: String,
+    /// Request headers (client defaults are added for names not set here).
     pub headers: HeaderMap,
+    /// Request body (dropped for `GET` / `HEAD`).
     pub body: Option<bytes::Bytes>,
+    /// Per-request overrides.
     pub options: RequestOptions,
     error: Option<NetError>,
 }
 
 impl Request {
+    /// `GET url`.
     pub fn get(url: impl Into<String>) -> Self {
         Self::new(Method::GET, url)
     }
 
+    /// `POST url`.
     pub fn post(url: impl Into<String>) -> Self {
         Self::new(Method::POST, url)
     }
 
+    /// `method url` with no headers or body.
     pub fn new(method: Method, url: impl Into<String>) -> Self {
         Self {
             method,
@@ -43,6 +50,7 @@ impl Request {
 
     /// Set (replace) a header. Invalid names / values make `send` fail with
     /// [`NetError::Invalid`].
+    #[must_use]
     pub fn header(mut self, name: impl AsRef<str>, value: impl AsRef<str>) -> Self {
         let (name, value) = (name.as_ref(), value.as_ref());
         match (HeaderName::try_from(name), HeaderValue::try_from(value)) {
@@ -59,16 +67,24 @@ impl Request {
     }
 
     /// First error recorded by a builder method, if any.
+    ///
+    /// # Errors
+    /// [`NetError::Invalid`] naming the first bad header.
     pub fn validate(&self) -> Result<(), NetError> {
         self.error.clone().map_or(Ok(()), Err)
     }
 
+    /// Raw body bytes.
+    #[must_use]
     pub fn body(mut self, body: impl Into<bytes::Bytes>) -> Self {
         self.body = Some(body.into());
         self
     }
 
     /// Attach any [`IntoBody`] (raw bytes, [`Text`], [`Encoded`] + consumer [`Format`], …).
+    ///
+    /// # Errors
+    /// The body encoding failed.
     pub fn body_with(mut self, body: impl IntoBody) -> Result<Self, NetError> {
         let (bytes, ct) = body.into_body()?;
         if let Some(ct) = ct {
@@ -80,6 +96,7 @@ impl Request {
     }
 
     /// UTF-8 body from [`Text`] / `&str` / `String`.
+    #[must_use]
     pub fn text(self, value: impl Into<Text>) -> Self {
         let text: Text = value.into();
         let mut req = self;
@@ -92,6 +109,9 @@ impl Request {
     }
 
     /// Serialize `value` with a consumer [`Format`] (serde types → [`bytes::Bytes`]).
+    ///
+    /// # Errors
+    /// The format's serialization error.
     pub fn serialized<T: Serialize + ?Sized, F: Format>(
         self,
         value: &T,
@@ -100,65 +120,10 @@ impl Request {
         self.body_with(Encoded::new(value, format))
     }
 
+    /// Replace the per-request overrides.
+    #[must_use]
     pub fn options(mut self, options: RequestOptions) -> Self {
         self.options = options;
-        self
-    }
-}
-
-/// Per-request knobs: portable fields plus the current target's [`crate::os`] struct.
-#[derive(Debug, Clone)]
-pub struct RequestOptions {
-    pub follow_redirects: bool,
-    pub use_cookies: bool,
-    pub timeout: Option<Duration>,
-    /// Current target's OS knobs (see [`crate::os`]).
-    pub platform: crate::os::PlatformRequestOptions,
-}
-
-impl Default for RequestOptions {
-    #[inline]
-    fn default() -> Self {
-        Self {
-            follow_redirects: true,
-            use_cookies: true,
-            timeout: None,
-            platform: Default::default(),
-        }
-    }
-}
-
-impl RequestOptions {
-    #[inline]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    #[inline]
-    pub fn follow_redirects(mut self, v: bool) -> Self {
-        self.follow_redirects = v;
-        self
-    }
-
-    #[inline]
-    pub fn use_cookies(mut self, v: bool) -> Self {
-        self.use_cookies = v;
-        self
-    }
-
-    #[inline]
-    pub fn timeout(mut self, timeout: Duration) -> Self {
-        self.timeout = Some(timeout);
-        self
-    }
-
-    /// Edit the current target's OS knobs (see [`crate::os`]).
-    #[inline]
-    pub fn platform(
-        mut self,
-        f: impl FnOnce(crate::os::PlatformRequestOptions) -> crate::os::PlatformRequestOptions,
-    ) -> Self {
-        self.platform = f(self.platform);
         self
     }
 }

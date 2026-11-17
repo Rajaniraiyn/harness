@@ -1,12 +1,7 @@
-//! Windows: thread priority + power throttling (EcoQoS / HighQoS) + background mode.
+//! Windows: thread priority + power throttling (`EcoQoS` / `HighQoS`) + background mode.
 //!
-//! | Qos | Priority | Power throttling |
-//! |-----|----------|------------------|
-//! | `UserInteractive` | `HIGHEST` | HighQoS (never throttle) |
-//! | `UserInitiated` | `ABOVE_NORMAL` | HighQoS |
-//! | `Default` | `NORMAL` | OS decides |
-//! | `Utility` | `BELOW_NORMAL` | EcoQoS |
-//! | `Background` | background mode (CPU + I/O + memory priority) | EcoQoS |
+//! The per-class table is [`knobs`]; [`set_process`] applies the same policy
+//! process-wide.
 
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,7 +11,10 @@ use windows_sys::Win32::Foundation::{
     ERROR_THREAD_MODE_NOT_BACKGROUND, HANDLE,
 };
 use windows_sys::Win32::System::Threading::{
-    GetCurrentThread, SetThreadInformation, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN,
+    GetCurrentProcess, GetCurrentThread, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+    PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+    PROCESS_POWER_THROTTLING_STATE, ProcessPowerThrottling, SetProcessInformation,
+    SetThreadInformation, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN,
     THREAD_MODE_BACKGROUND_END, THREAD_POWER_THROTTLING_CURRENT_VERSION,
     THREAD_POWER_THROTTLING_EXECUTION_SPEED, THREAD_POWER_THROTTLING_STATE, THREAD_PRIORITY,
     THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_HIGHEST,
@@ -48,18 +46,42 @@ fn set_priority(priority: THREAD_PRIORITY, benign: u32) -> io::Result<()> {
     }
 }
 
+/// Every priority / low-power knob for one class.
+#[derive(Debug, Clone, Copy)]
+struct Knobs {
+    /// Thread priority; `None` = background mode (lowers CPU, I/O and memory
+    /// priority together; left via `THREAD_MODE_BACKGROUND_END`).
+    priority: Option<THREAD_PRIORITY>,
+    /// Execution-speed throttling: `Some(true)` = `EcoQoS`, `Some(false)` =
+    /// `HighQoS` (never throttle), `None` = the OS decides.
+    eco: Option<bool>,
+}
+
+const fn knobs(qos: Qos) -> Knobs {
+    let (priority, eco) = match qos {
+        Qos::Background => (None, Some(true)),
+        Qos::Utility => (Some(THREAD_PRIORITY_BELOW_NORMAL), Some(true)),
+        Qos::Default => (Some(THREAD_PRIORITY_NORMAL), None),
+        Qos::UserInitiated => (Some(THREAD_PRIORITY_ABOVE_NORMAL), Some(false)),
+        Qos::UserInteractive => (Some(THREAD_PRIORITY_HIGHEST), Some(false)),
+    };
+    Knobs { priority, eco }
+}
+
+/// `(ControlMask, StateMask)` for `flags` under `eco`.
+const fn masks(eco: Option<bool>, flags: u32) -> (u32, u32) {
+    match eco {
+        None => (0, 0),
+        Some(true) => (flags, flags),
+        Some(false) => (flags, 0),
+    }
+}
+
 fn set_throttling(qos: Qos) {
     if NO_THROTTLING.load(Ordering::Relaxed) {
         return;
     }
-    let (control, state) = match qos {
-        Qos::Default => (0, 0),
-        Qos::Utility | Qos::Background => (
-            THREAD_POWER_THROTTLING_EXECUTION_SPEED,
-            THREAD_POWER_THROTTLING_EXECUTION_SPEED,
-        ),
-        Qos::UserInitiated | Qos::UserInteractive => (THREAD_POWER_THROTTLING_EXECUTION_SPEED, 0),
-    };
+    let (control, state) = masks(knobs(qos).eco, THREAD_POWER_THROTTLING_EXECUTION_SPEED);
     let info = THREAD_POWER_THROTTLING_STATE {
         Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
         ControlMask: control,
@@ -81,23 +103,63 @@ fn set_throttling(qos: Qos) {
     }
 }
 
-pub fn apply(prev: Option<Qos>, qos: Qos) -> io::Result<()> {
+pub(crate) fn apply(prev: Option<Qos>, qos: Qos) -> io::Result<()> {
     set_throttling(qos);
-    if qos == Qos::Background {
+    let Some(priority) = knobs(qos).priority else {
         return set_priority(
             THREAD_MODE_BACKGROUND_BEGIN,
             ERROR_THREAD_MODE_ALREADY_BACKGROUND,
         );
-    }
+    };
     // Leave background mode only if we might be in it (unknown or Background).
     if matches!(prev, None | Some(Qos::Background)) {
         set_priority(THREAD_MODE_BACKGROUND_END, ERROR_THREAD_MODE_NOT_BACKGROUND)?;
     }
-    let priority = match qos {
-        Qos::UserInteractive => THREAD_PRIORITY_HIGHEST,
-        Qos::UserInitiated => THREAD_PRIORITY_ABOVE_NORMAL,
-        Qos::Utility => THREAD_PRIORITY_BELOW_NORMAL,
-        Qos::Default | Qos::Background => THREAD_PRIORITY_NORMAL,
-    };
     set_priority(priority, 0)
+}
+
+/// Process-wide power policy from the same table: `Utility` / `Background`
+/// opt every thread into `EcoQoS` and ignore timer-resolution requests (so no
+/// library can force 1 ms ticks); `UserInitiated` / `UserInteractive` opt out of
+/// both; `Default` hands both back to the OS. Per-thread [`crate::set_current`]
+/// still wins for execution speed.
+///
+/// # Errors
+/// `SetProcessInformation` failed (e.g. before Windows 10 1709).
+pub fn set_process(qos: Qos) -> io::Result<()> {
+    let eco = knobs(qos).eco;
+    // IGNORE_TIMER_RESOLUTION needs Windows 11; retry without it on older systems.
+    let full =
+        PROCESS_POWER_THROTTLING_EXECUTION_SPEED | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
+    set_process_masks(masks(eco, full)).or_else(|e| {
+        if e.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) {
+            set_process_masks(masks(eco, PROCESS_POWER_THROTTLING_EXECUTION_SPEED))
+        } else {
+            Err(e)
+        }
+    })
+}
+
+fn set_process_masks((control, state): (u32, u32)) -> io::Result<()> {
+    let info = PROCESS_POWER_THROTTLING_STATE {
+        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: control,
+        StateMask: state,
+    };
+    // SAFETY: no preconditions; returns a pseudo-handle.
+    let process = unsafe { GetCurrentProcess() };
+    // SAFETY: `info` matches ProcessPowerThrottling's layout and size.
+    let ok = unsafe {
+        SetProcessInformation(
+            process,
+            ProcessPowerThrottling,
+            (&raw const info).cast(),
+            size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+        )
+    };
+    if ok == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
 }

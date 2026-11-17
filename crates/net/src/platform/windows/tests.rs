@@ -1,0 +1,505 @@
+//! `WinHTTP` backend tests. `live_*` tests hit the real network
+//! (`cargo test -p net -- --ignored live_`); they share the live-context
+//! counters, so they run one at a time.
+
+use std::future::{Future, poll_fn};
+use std::pin::{Pin, pin};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Wake, Waker};
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use futures_core::Stream;
+
+use super::{LIVE_TRANSFERS, LIVE_WS, Origin};
+use crate::{
+    Client, HttpVersionPref, NetError, Redirects, Request, RequestOptions, TimeoutPhase, Version,
+    WsMessage,
+};
+
+#[test]
+fn origin_folds_ws_and_defaults() {
+    let o = |s: &str| Origin::of(&s.parse().expect("uri"));
+    assert_eq!(o("wss://A.example/x"), o("https://a.example:443/"));
+    assert_eq!(o("ws://a.example"), o("http://a.example:80"));
+    assert_ne!(o("https://a.example"), o("http://a.example"));
+    assert_ne!(o("https://a.example"), o("https://b.example"));
+    let v6 = o("http://[::1]:8080/").expect("origin");
+    assert_eq!((v6.host.as_str(), v6.port), ("::1", 8080));
+}
+
+static SERIAL: Mutex<()> = Mutex::new(());
+
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Minimal executor (no runtime): park until woken. A lost wakeup in the
+/// backend shows up as a hang, not as a hidden retry.
+fn block_on<F: Future>(f: F) -> F::Output {
+    struct Unpark(std::thread::Thread);
+    impl Wake for Unpark {
+        fn wake(self: Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+    let waker = Waker::from(Arc::new(Unpark(std::thread::current())));
+    let mut cx = Context::from_waker(&waker);
+    let mut f = pin!(f);
+    loop {
+        if let Poll::Ready(v) = f.as_mut().poll(&mut cx) {
+            return v;
+        }
+        std::thread::park();
+    }
+}
+
+async fn next(body: &mut crate::BodyStream) -> Option<Result<Bytes, NetError>> {
+    poll_fn(|cx| Pin::new(&mut *body).poll_next(cx)).await
+}
+
+fn wait_zero(counter: &AtomicUsize, what: &str) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while counter.load(Ordering::SeqCst) != 0 {
+        assert!(
+            Instant::now() < deadline,
+            "{what} still alive: {}",
+            counter.load(Ordering::SeqCst)
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn client() -> Client {
+    Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .expect("client")
+}
+
+async fn text(r: crate::Response) -> String {
+    String::from_utf8_lossy(&r.bytes().await.expect("body")).into_owned()
+}
+
+#[test]
+#[ignore = "network"]
+fn live_get_head_post() {
+    let _g = serial();
+    let c = client();
+    let t0 = Instant::now();
+    block_on(async {
+        let r = c
+            .send(Request::get("https://example.com/"))
+            .await
+            .expect("GET");
+        eprintln!("[{:?}] GET {} {:?}", t0.elapsed(), r.status, r.version);
+        assert!(r.status.is_success(), "{}", r.status);
+        assert!(r.headers.contains_key("content-type"));
+        assert!(text(r).await.contains("Example Domain"));
+
+        let r = c
+            .send(Request::new(crate::Method::HEAD, "https://example.com/"))
+            .await
+            .expect("HEAD");
+        assert!(r.status.is_success());
+        assert!(r.bytes().await.expect("body").is_empty());
+
+        let r = c
+            .send(
+                Request::post("https://httpbin.org/post")
+                    .header("content-type", "application/json")
+                    .body(r#"{"hello":"winhttp"}"#),
+            )
+            .await
+            .expect("POST");
+        assert!(r.status.is_success());
+        assert!(text(r).await.contains("winhttp"));
+
+        // Non-ASCII (UTF-8) header bytes are sent; the core's User-Agent is used.
+        let mut req = Request::get("https://httpbin.org/headers");
+        req.headers.insert(
+            "x-net-test",
+            crate::HeaderValue::from_bytes("caf\u{e9}".as_bytes()).expect("value"),
+        );
+        let body = text(c.send(req).await.expect("headers")).await;
+        eprintln!("httpbin /headers: {}", body.replace('\n', " "));
+        assert!(body.contains("X-Net-Test"), "{body}");
+        assert!(body.contains(crate::DEFAULT_USER_AGENT), "{body}");
+    });
+    wait_zero(&LIVE_TRANSFERS, "transfers");
+}
+
+#[test]
+#[ignore = "network"]
+fn live_gzip_is_decoded_and_headers_normalized() {
+    let _g = serial();
+    block_on(async {
+        let r = client()
+            .send(Request::get("https://httpbin.org/gzip"))
+            .await
+            .expect("gzip");
+        assert!(
+            !r.headers.contains_key("content-encoding"),
+            "{:?}",
+            r.headers
+        );
+        assert!(!r.headers.contains_key("content-length"), "{:?}", r.headers);
+        assert!(text(r).await.contains("\"gzipped\": true"));
+    });
+    wait_zero(&LIVE_TRANSFERS, "transfers");
+}
+
+#[test]
+#[ignore = "network"]
+fn live_total_timeout() {
+    let _g = serial();
+    let req = Request::get("https://httpbin.org/delay/10")
+        .options(RequestOptions::new().timeout(Duration::from_secs(2)));
+    let start = Instant::now();
+    let r = block_on(client().send(req));
+    eprintln!(
+        "delay/10 with 2 s total: {:?} after {:?}",
+        r.as_ref().map(|r| r.status),
+        start.elapsed()
+    );
+    assert!(
+        matches!(
+            r,
+            Err(NetError::Timeout {
+                phase: TimeoutPhase::Total
+            })
+        ),
+        "{r:?}"
+    );
+    assert!(start.elapsed() < Duration::from_secs(4));
+    wait_zero(&LIVE_TRANSFERS, "transfers");
+}
+
+#[test]
+#[ignore = "network"]
+fn live_idle_timeout() {
+    let _g = serial();
+    let c = Client::builder()
+        .idle_timeout(Duration::from_secs(2))
+        .build()
+        .expect("client");
+    let start = Instant::now();
+    let r = block_on(c.send(Request::get("https://httpbin.org/delay/10")));
+    eprintln!(
+        "delay/10 with 2 s idle: {:?} after {:?}",
+        r.as_ref().map(|r| r.status),
+        start.elapsed()
+    );
+    assert!(
+        matches!(
+            r,
+            Err(NetError::Timeout {
+                phase: TimeoutPhase::Idle
+            })
+        ),
+        "{r:?}"
+    );
+    assert!(start.elapsed() < Duration::from_secs(6));
+    wait_zero(&LIVE_TRANSFERS, "transfers");
+}
+
+/// No idle timeout set: a stream quiet for longer than `WinHTTP`'s default
+/// 30 s receive timeout must stay alive (SSE-style). Public endpoints cap
+/// their delays at 10 s, so a loopback server goes quiet for 35 s instead.
+#[test]
+#[ignore = "slow (35 s)"]
+fn live_quiet_stream_outlives_default_receive_timeout() {
+    use std::io::{Read, Write};
+    let _g = serial();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let server = std::thread::spawn(move || {
+        let (mut s, _) = listener.accept().expect("accept");
+        let mut req = [0u8; 4096];
+        let _ = s.read(&mut req).expect("request");
+        s.write_all(
+            b"HTTP/1.1 200 OK
+Content-Type: text/event-stream
+Content-Length: 2
+
+a",
+        )
+        .expect("head");
+        std::thread::sleep(Duration::from_secs(35));
+        s.write_all(b"b").expect("tail");
+    });
+    let c = Client::builder()
+        .proxy(crate::ProxyOptions::None)
+        .build()
+        .expect("client");
+    let start = Instant::now();
+    let body = block_on(async {
+        let r = c
+            .send(Request::get(format!("http://127.0.0.1:{port}/events")))
+            .await
+            .expect("head");
+        text(r).await
+    });
+    eprintln!("quiet stream: {body:?} after {:?}", start.elapsed());
+    assert_eq!(body, "ab");
+    assert!(
+        start.elapsed() > Duration::from_secs(34),
+        "{:?}",
+        start.elapsed()
+    );
+    server.join().expect("server");
+    wait_zero(&LIVE_TRANSFERS, "transfers");
+}
+
+#[test]
+#[ignore = "network"]
+fn live_redirect_policy() {
+    let _g = serial();
+    let c = client();
+    block_on(async {
+        let r = c
+            .send(Request::get("https://httpbin.org/redirect/3"))
+            .await
+            .expect("follow");
+        assert_eq!(r.status, 200);
+
+        let max1 = RequestOptions::new().redirects(Redirects { max: 1 });
+        let r = c
+            .send(Request::get("https://httpbin.org/redirect/3").options(max1))
+            .await;
+        assert!(matches!(r, Err(NetError::TooManyRedirects)), "{r:?}");
+
+        let none = RequestOptions::new().redirects(Redirects::NONE);
+        let r = c
+            .send(Request::get("https://httpbin.org/redirect/3").options(none))
+            .await
+            .expect("3xx");
+        assert_eq!(r.status, 302);
+        assert!(r.headers.contains_key("location"));
+
+        // 303 POST → GET without the body; 307 keeps both.
+        for (code, method, data) in [(303, "GET", ""), (307, "POST", "hello")] {
+            let url = format!("https://httpbin.org/redirect-to?url=%2Fanything&status_code={code}");
+            let body = text(
+                c.send(Request::post(url).body("hello"))
+                    .await
+                    .expect("redirected"),
+            )
+            .await;
+            assert!(
+                body.contains(&format!("\"method\": \"{method}\"")),
+                "{code}: {body}"
+            );
+            assert!(
+                body.contains(&format!("\"data\": \"{data}\"")),
+                "{code}: {body}"
+            );
+        }
+
+        // Credentials survive same-origin hops and are dropped cross-origin.
+        let same = Request::get("https://httpbin.org/redirect-to?url=%2Fheaders")
+            .header("authorization", "Bearer s3cret");
+        assert!(
+            text(c.send(same).await.expect("same origin"))
+                .await
+                .contains("s3cret")
+        );
+        let cross = Request::get(
+            "https://httpbin.org/redirect-to?url=https%3A%2F%2Fwww.httpbin.org%2Fheaders",
+        )
+        .header("authorization", "Bearer s3cret")
+        .header("cookie", "c=1")
+        .header("x-keep", "yes");
+        let body = text(c.send(cross).await.expect("cross origin")).await;
+        eprintln!("cross-origin echo: {}", body.replace('\n', " "));
+        assert!(!body.contains("s3cret") && !body.contains("c=1"), "{body}");
+        assert!(body.contains("X-Keep"), "{body}");
+    });
+    wait_zero(&LIVE_TRANSFERS, "transfers");
+}
+
+/// `Auto`: first contact over TCP (h2), HTTP/3 after the `Alt-Svc` advert;
+/// an origin without HTTP/3 never pays a QUIC attempt.
+#[test]
+#[ignore = "network"]
+fn live_http3_after_alt_svc() {
+    let _g = serial();
+    let c = Client::builder()
+        .http_version(HttpVersionPref::Auto)
+        .build()
+        .expect("client");
+    block_on(async {
+        let mut seen = Vec::new();
+        for _ in 0..3 {
+            let t = Instant::now();
+            let r = c
+                .send(Request::get("https://cloudflare-quic.com/"))
+                .await
+                .expect("h3 host");
+            let (version, alt) = (r.version, r.headers.get("alt-svc").cloned());
+            drop(r.bytes().await);
+            eprintln!(
+                "cloudflare-quic.com: {version:?} in {:?} (alt-svc {alt:?})",
+                t.elapsed()
+            );
+            seen.push(version);
+        }
+        assert_eq!(
+            seen[0],
+            Some(Version::HTTP_2),
+            "first contact over TCP: {seen:?}"
+        );
+        assert_eq!(seen.last(), Some(&Some(Version::HTTP_3)), "{seen:?}");
+        for _ in 0..2 {
+            let t = Instant::now();
+            let r = c
+                .send(Request::new(crate::Method::HEAD, "https://httpbin.org/get"))
+                .await
+                .expect("no-h3 host");
+            eprintln!("httpbin.org: {:?} in {:?}", r.version, t.elapsed());
+            assert!(t.elapsed() < Duration::from_secs(3), "no QUIC stall");
+            assert_ne!(r.version, Some(Version::HTTP_3));
+        }
+    });
+    wait_zero(&LIVE_TRANSFERS, "transfers");
+}
+
+const BIG: &str = "https://speed.cloudflare.com/__down?bytes=10000000";
+
+#[test]
+#[ignore = "network"]
+fn live_streaming_cancel_frees_transfer() {
+    let _g = serial();
+    let c = client();
+    block_on(async {
+        // 1. Drop mid-body.
+        let r = c.send(Request::get(BIG)).await.expect("big");
+        let mut body = r.into_body();
+        let mut got = 0usize;
+        while got < 1_000_000 {
+            got += next(&mut body).await.expect("chunk").expect("ok").len();
+        }
+        drop(body);
+        wait_zero(&LIVE_TRANSFERS, "transfer after body drop");
+
+        // 2. Drop a response that was never read (backend paused at high water).
+        let r = c.send(Request::get(BIG)).await.expect("big");
+        std::thread::sleep(Duration::from_millis(500));
+        drop(r);
+        wait_zero(&LIVE_TRANSFERS, "transfer after paused response drop");
+
+        // 3. Drop the send future before headers arrive.
+        {
+            let mut fut = pin!(c.send(Request::get(BIG)));
+            let _ = poll_fn(|cx| Poll::Ready(fut.as_mut().poll(cx))).await;
+        }
+        wait_zero(&LIVE_TRANSFERS, "transfer after send-future drop");
+    });
+}
+
+#[test]
+#[ignore = "network"]
+fn live_backpressure_full_download() {
+    let _g = serial();
+    let c = Client::builder()
+        .body_high_water(64 * 1024)
+        .body_low_water(16 * 1024)
+        .build()
+        .expect("client");
+    let start = Instant::now();
+    let total = block_on(async {
+        let r = c.send(Request::get(BIG)).await.expect("big");
+        eprintln!("10 MB: {} {:?}", r.status, r.version);
+        let mut body = r.into_body();
+        let (mut total, mut chunks) = (0usize, 0usize);
+        while let Some(chunk) = next(&mut body).await {
+            total += chunk.expect("chunk").len();
+            chunks += 1;
+            if chunks % 64 == 0 {
+                // Slow consumer: forces pause / resume cycles.
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        total
+    });
+    eprintln!(
+        "10 MB with 64 KiB high-water: {total} bytes in {:?}",
+        start.elapsed()
+    );
+    assert_eq!(total, 10_000_000);
+    wait_zero(&LIVE_TRANSFERS, "transfers");
+}
+
+#[test]
+#[ignore = "network"]
+fn live_websocket_echo() {
+    let _g = serial();
+    let c = client();
+    block_on(async {
+        let ws = c
+            .connect_ws(Request::get("wss://echo.websocket.org/"))
+            .await
+            .expect("connect");
+        // Client speaks first: must not wait for any inbound message.
+        ws.send(WsMessage::text("hello-1")).await.expect("send");
+        assert!(matches!(
+            ws.send(WsMessage::Ping(Bytes::new())).await,
+            Err(NetError::Unsupported(_))
+        ));
+
+        // A receive in flight must not block a concurrent send.
+        let echoed = |want: &'static str| {
+            let ws = &ws;
+            async move {
+                loop {
+                    match ws.recv().await.expect("recv") {
+                        WsMessage::Text(t) if t == want.as_bytes() => return,
+                        other => eprintln!("ws skip: {other:?}"),
+                    }
+                }
+            }
+        };
+        {
+            let mut recv = pin!(echoed("hello-2"));
+            assert!(poll_fn(|cx| Poll::Ready(recv.as_mut().poll(cx).is_pending())).await);
+            ws.send(WsMessage::text("hello-2")).await.expect("send");
+            recv.await;
+        }
+
+        // 100 KiB binary → arrives in several receive fragments.
+        let big = Bytes::from((0..100 * 1024).map(|i| (i % 251) as u8).collect::<Vec<_>>());
+        ws.send(WsMessage::Binary(big.clone())).await.expect("send");
+        loop {
+            match ws.recv().await.expect("recv") {
+                WsMessage::Binary(b) => {
+                    assert_eq!(b, big);
+                    break;
+                }
+                other => eprintln!("ws skip: {other:?}"),
+            }
+        }
+
+        ws.close(1000, "bye").await.expect("close");
+        eprintln!("recv after close: {:?}", ws.recv().await);
+        drop(ws);
+        wait_zero(&LIVE_WS, "websocket after close");
+
+        // Drop with a receive pending and no close handshake.
+        let ws = c
+            .connect_ws(Request::get("https://echo.websocket.org/"))
+            .await
+            .expect("connect");
+        {
+            let mut r = pin!(ws.recv());
+            let _ = poll_fn(|cx| Poll::Ready(r.as_mut().poll(cx))).await;
+            std::thread::sleep(Duration::from_millis(300));
+            let _ = poll_fn(|cx| Poll::Ready(r.as_mut().poll(cx))).await;
+        }
+        drop(ws);
+        wait_zero(&LIVE_WS, "websocket after drop with pending recv");
+    });
+    wait_zero(&LIVE_TRANSFERS, "transfers");
+}

@@ -1,9 +1,9 @@
-//! HttpEngine UrlRequest (DEX shim) → `URL.openConnection` fallback.
+//! `HttpEngine` `UrlRequest` (DEX shim) → `URL.openConnection` fallback.
 //!
 //! JNI work for flow control / cancellation runs on one dedicated control
 //! thread ([`signal`]), never on the consumer's executor thread.
 
-#![allow(non_snake_case)]
+#![expect(non_snake_case, reason = "JNI native method names")]
 
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::{self, Sender};
@@ -15,13 +15,12 @@ use jni::refs::LoaderContext;
 use jni::sys::{jboolean, jint, jlong};
 use jni::{Env, jni_sig, jni_str};
 
-use lease::ArcCtx;
-use qos::BuilderExt;
+use http::Version;
 
+use super::runtime::lock;
 use crate::error::NetError;
-use crate::options::ProxyOptions;
-use crate::response::HttpVersion;
-use crate::util::lock;
+use crate::platform::millis;
+use crate::policy::{ProxyOptions, ProxyUrl};
 
 use super::dex::shim_loader;
 use super::runtime::{app_context, clear_exception, java_vm, jerr};
@@ -33,8 +32,11 @@ const READ_BUF: usize = 32 * 1024;
 /// Null `jobject` argument.
 static NULL: JObject<'static> = JObject::null();
 
-// The macro expansion calls a std method deprecated in newer toolchains.
-#[allow(deprecated)]
+#[expect(
+    deprecated,
+    elided_lifetimes_in_paths,
+    reason = "jni macro expansion (deprecated std call, elided lifetimes)"
+)]
 mod bindings {
     use jni::bind_java_type;
 
@@ -53,22 +55,22 @@ mod bindings {
         },
     }
 }
-use bindings::*;
+use bindings::{ShimCallback, ShimCallbackAPI, ShimCallbackNativeInterface};
 
-fn protocol_version(proto: &str) -> HttpVersion {
+fn protocol_version(proto: &str) -> Option<Version> {
     match proto {
-        "http/1.0" => HttpVersion::Http10,
-        "http/1.1" => HttpVersion::Http11,
-        "h2" => HttpVersion::Http2,
-        p if p.starts_with("h3") || p.starts_with("quic") => HttpVersion::Http3,
-        _ => HttpVersion::Unknown,
+        "http/1.0" => Some(Version::HTTP_10),
+        "http/1.1" => Some(Version::HTTP_11),
+        "h2" => Some(Version::HTTP_2),
+        p if p.starts_with("h3") || p.starts_with("quic") => Some(Version::HTTP_3),
+        _ => None,
     }
 }
 
 static ENGINE: Mutex<Option<Global<JObject<'static>>>> = Mutex::new(None);
 static EXECUTOR: Mutex<Option<Global<JObject<'static>>>> = Mutex::new(None);
 static UPLOAD_CLASS: Mutex<Option<Global<JClass<'static>>>> = Mutex::new(None);
-/// 0 = unknown, 1 = HttpEngine ok, 2 = use openConnection only.
+/// 0 = unknown, 1 = `HttpEngine` ok, 2 = use `openConnection` only.
 static ENGINE_STATE: AtomicU8 = AtomicU8::new(0);
 
 struct Session {
@@ -78,14 +80,16 @@ struct Session {
 }
 
 fn session_ref(ptr: jlong) -> Option<&'static Session> {
-    // SAFETY: `ptr` is ArcCtx::leak until a terminal nOnSuccess/nOnFailure reclaim.
-    // HttpEngine serializes callbacks per UrlRequest, so this borrow is exclusive vs reclaim.
-    (ptr != 0).then(|| unsafe { ArcCtx::as_ref(ptr as *const Session) })
+    // SAFETY: `ptr` came from `Arc::into_raw` and keeps one strong count until
+    // the single terminal nOnSuccess / nOnFailure `reclaim`. HttpEngine
+    // serializes callbacks per UrlRequest, so no borrow outlives the reclaim.
+    (ptr != 0).then(|| unsafe { &*(ptr as *const Session) })
 }
 
 fn reclaim(ptr: jlong) -> Option<Arc<Session>> {
-    // SAFETY: exactly one terminal callback reclaims; redirect-deny only cancels → onCanceled.
-    (ptr != 0).then(|| unsafe { ArcCtx::from_raw(ptr as *mut Session).reclaim() })
+    // SAFETY: exactly one terminal callback (or a failed setup) reclaims the
+    // strong count leaked by `Arc::into_raw`.
+    (ptr != 0).then(|| unsafe { Arc::from_raw(ptr as *const Session) })
 }
 
 impl ShimCallbackNativeInterface for ShimCallbackAPI {
@@ -129,7 +133,7 @@ impl ShimCallbackNativeInterface for ShimCallbackAPI {
     ) -> Result<(), Self::Error> {
         if let Some(s) = session_ref(ptr) {
             let version = if protocol.is_null() {
-                HttpVersion::Unknown
+                None
             } else {
                 protocol_version(&protocol.try_to_string(env)?)
             };
@@ -151,7 +155,7 @@ impl ShimCallbackNativeInterface for ShimCallbackAPI {
         if len <= 0 {
             return Ok(!s.hooks.is_closed());
         }
-        let jbuf = env.cast_local::<JByteBuffer>(buf)?;
+        let jbuf = env.cast_local::<JByteBuffer<'_>>(buf)?;
         let addr = env.get_direct_buffer_address(&jbuf)?;
         let cap = env.get_direct_buffer_capacity(&jbuf)?;
         let n = (len as usize).min(cap);
@@ -178,11 +182,10 @@ impl ShimCallbackNativeInterface for ShimCallbackAPI {
             let err = if message.is_null() {
                 NetError::Cancelled
             } else {
-                NetError::io(
-                    message
-                        .try_to_string(env)
-                        .unwrap_or_else(|_| "request failed".into()),
-                )
+                let msg = message
+                    .try_to_string(env)
+                    .unwrap_or_else(|_| "request failed".into());
+                map_network_message(msg)
             };
             s.hooks.on_failure(err);
         }
@@ -247,28 +250,30 @@ fn apply_signal(env: &mut Env<'_>, hooks: &TransferHooks, signal: Signal) {
 
 type HttpJob = Box<dyn FnOnce() + Send + 'static>;
 
-/// First client’s `network_qos` wins for the process-wide pool (shared across clients).
-static POOL_QOS: OnceLock<qos::Qos> = OnceLock::new();
-
-pub(crate) fn note_pool_qos(qos: qos::Qos) {
-    let _ = POOL_QOS.set(qos);
-}
-
-fn http_pool() -> Sender<HttpJob> {
-    static POOL: OnceLock<Sender<HttpJob>> = OnceLock::new();
-    POOL.get_or_init(|| {
+/// One lazily started worker pool per QoS class, so a Background client's
+/// transfers run on low-priority threads and never on a UI-class pool.
+/// Workers block in `recv` (no polling, no wakelocks).
+fn http_pool(qos: qos::Qos) -> Sender<HttpJob> {
+    static POOLS: Mutex<Vec<(qos::Qos, Sender<HttpJob>)>> = Mutex::new(Vec::new());
+    let mut pools = lock(&POOLS);
+    if let Some((_, tx)) = pools.iter().find(|(q, _)| *q == qos) {
+        return tx.clone();
+    }
+    let tx = {
         let (tx, rx) = mpsc::channel::<HttpJob>();
         let rx = Arc::new(Mutex::new(rx));
-        let workers = std::thread::available_parallelism()
-            .map(|n| n.get().clamp(2, 8))
-            .unwrap_or(4);
-        let qos = *POOL_QOS.get().unwrap_or(&qos::Qos::Utility);
+        let workers = if qos <= qos::Qos::Utility {
+            2
+        } else {
+            std::thread::available_parallelism().map_or(4, |n| n.get().clamp(2, 8))
+        };
         for i in 0..workers {
             let rx = Arc::clone(&rx);
             let _ = thread::Builder::new()
                 .name(format!("net-android-http-{i}"))
-                .qos(qos)
                 .spawn(move || {
+                    // Background → low thread priority (deferrable under Doze).
+                    let _ = qos::set_current(qos);
                     loop {
                         let job = lock(&rx).recv();
                         match job {
@@ -279,13 +284,35 @@ fn http_pool() -> Sender<HttpJob> {
                 });
         }
         tx
-    })
-    .clone()
+    };
+    pools.push((qos, tx.clone()));
+    tx
+}
+
+/// `HttpEngine` `onFailed` messages → taxonomy (the shim forwards the text).
+fn map_network_message(msg: String) -> NetError {
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("name_not_resolved") || lower.contains("unknownhost") {
+        NetError::Dns(msg)
+    } else if lower.contains("timed_out") || lower.contains("timeout") {
+        NetError::timeout(crate::TimeoutPhase::Idle)
+    } else if lower.contains("cert") || lower.contains("ssl") {
+        NetError::Tls(msg)
+    } else if lower.contains("connection_refused")
+        || lower.contains("internet_disconnected")
+        || lower.contains("address_unreachable")
+    {
+        NetError::Connect(msg)
+    } else if lower.contains("redirect") {
+        NetError::TooManyRedirects
+    } else {
+        NetError::backend("HttpEngine", 0, msg)
+    }
 }
 
 pub(crate) fn start(request: NativeRequest, hooks: Arc<TransferHooks>) -> Result<(), NetError> {
     let _ = java_vm()?;
-    http_pool()
+    http_pool(request.options.network_qos)
         .send(Box::new(move || {
             if hooks.is_closed() {
                 return; // cancelled while queued
@@ -298,8 +325,8 @@ pub(crate) fn start(request: NativeRequest, hooks: Arc<TransferHooks>) -> Result
                 }
             };
             let r: Result<(), jni::errors::Error> = vm.attach_current_thread(|env| {
-                apply_traffic_tag(env, request.traffic_stats_tag);
-                if request.use_cookies {
+                apply_traffic_tag(env, request.options.traffic_stats_tag);
+                if request.req.use_cookies {
                     ensure_cookie_manager(env);
                 }
                 if let Err(e) = exchange(env, &request, &hooks) {
@@ -334,28 +361,25 @@ fn exchange(
     hooks: &Arc<TransferHooks>,
 ) -> Result<(), NetError> {
     // Per-client custom proxy isn't on the process-wide HttpEngine — use openConnection.
-    if matches!(request.proxy, ProxyOptions::Custom { .. }) {
+    if matches!(request.options.proxy, ProxyOptions::Custom(_)) {
         return open_connection(env, request, hooks);
     }
     if ENGINE_STATE.load(Ordering::Acquire) == 2 {
         return open_connection(env, request, hooks);
     }
-    match try_url_request(env, request, hooks) {
-        Ok(()) => {
-            ENGINE_STATE.store(1, Ordering::Release);
-            Ok(())
-        }
-        Err(_) => {
-            clear_exception(env);
-            // Sticky fallback until HttpEngine has proven itself at least once.
-            if ENGINE_STATE.load(Ordering::Acquire) != 1 {
-                ENGINE_STATE.store(2, Ordering::Release);
-            }
-            open_connection(env, request, hooks)
-        }
+    if try_url_request(env, request, hooks).is_ok() {
+        ENGINE_STATE.store(1, Ordering::Release);
+        return Ok(());
     }
+    clear_exception(env);
+    // Sticky fallback until HttpEngine has proven itself at least once.
+    if ENGINE_STATE.load(Ordering::Acquire) != 1 {
+        ENGINE_STATE.store(2, Ordering::Release);
+    }
+    open_connection(env, request, hooks)
 }
 
+#[expect(clippy::too_many_lines, reason = "one linear JNI builder sequence")]
 fn try_url_request(
     env: &mut Env<'_>,
     request: &NativeRequest,
@@ -370,12 +394,11 @@ fn try_url_request(
             &[],
         )
         .map_err(|e| jerr(env, e))?
-        .l()
-        .map_err(|e| NetError::io(e.to_string()))?;
+        .l()?;
 
     let loader = shim_loader(env, &parent)?;
     let class_loader = env
-        .cast_local::<JClassLoader>(loader)
+        .cast_local::<JClassLoader<'_>>(loader)
         .map_err(|e| jerr(env, e))?;
     let lc = LoaderContext::Loader(&class_loader);
     if ShimCallbackAPI::get(env, &lc).is_err() {
@@ -397,11 +420,11 @@ fn try_url_request(
 
     let session = Arc::new(Session {
         hooks: Arc::clone(hooks),
-        url: request.url.clone(),
-        use_cookies: request.use_cookies,
+        url: request.req.url.clone(),
+        use_cookies: request.req.use_cookies,
     });
-    let ptr = ArcCtx::leak(session) as jlong;
-    let follow = if request.follow_redirects {
+    let ptr = Arc::into_raw(session) as jlong;
+    let follow = if request.req.redirects.follows() {
         jni::sys::JNI_TRUE
     } else {
         jni::sys::JNI_FALSE
@@ -414,9 +437,7 @@ fn try_url_request(
             return Err(jerr(env, e));
         }
     };
-    let url = env
-        .new_string(&request.url)
-        .map_err(|e| NetError::io(e.to_string()))?;
+    let url = env.new_string(&request.req.url)?;
 
     let builder = match env.call_method(
         &engine,
@@ -427,20 +448,18 @@ fn try_url_request(
         ),
         &[
             JValue::from(&url),
-            JValue::from(AsRef::<JObject>::as_ref(&cb)),
+            JValue::from(AsRef::<JObject<'_>>::as_ref(&cb)),
             JValue::from(&exec),
         ],
     ) {
-        Ok(v) => v.l().map_err(|e| NetError::io(e.to_string()))?,
+        Ok(v) => v.l()?,
         Err(e) => {
             let _ = reclaim(ptr);
             return Err(jerr(env, e));
         }
     };
 
-    let method = env
-        .new_string(&request.method)
-        .map_err(|e| NetError::io(e.to_string()))?;
+    let method = env.new_string(request.req.method.as_str())?;
     if let Err(e) = env.call_method(
         &builder,
         jni_str!("setHttpMethod"),
@@ -451,9 +470,10 @@ fn try_url_request(
         return Err(jerr(env, e));
     }
 
-    for (k, v) in &request.headers {
-        let jk = env.new_string(k).map_err(|e| NetError::io(e.to_string()))?;
-        let jv = env.new_string(v).map_err(|e| NetError::io(e.to_string()))?;
+    for (k, v) in &request.req.headers {
+        let Ok(v) = v.to_str() else { continue };
+        let jk = env.new_string(k.as_str())?;
+        let jv = env.new_string(v)?;
         let _ = env.call_method(
             &builder,
             jni_str!("addHeader"),
@@ -465,15 +485,11 @@ fn try_url_request(
         clear_exception(env);
     }
     // HttpEngine does not talk to CookieHandler — bridge the process jar.
-    if request.use_cookies
-        && let Some(cookie) = cookie_header_for(env, &request.url)
+    if request.req.use_cookies
+        && let Some(cookie) = cookie_header_for(env, &request.req.url)
     {
-        let jk = env
-            .new_string("Cookie")
-            .map_err(|e| NetError::io(e.to_string()))?;
-        let jv = env
-            .new_string(&cookie)
-            .map_err(|e| NetError::io(e.to_string()))?;
+        let jk = env.new_string("Cookie")?;
+        let jv = env.new_string(&cookie)?;
         let _ = env.call_method(
             &builder,
             jni_str!("addHeader"),
@@ -485,10 +501,8 @@ fn try_url_request(
         clear_exception(env);
     }
 
-    if let Some(body) = request.body.as_deref().filter(|b| !b.is_empty()) {
-        let arr = env
-            .byte_array_from_slice(body)
-            .map_err(|e| NetError::io(e.to_string()))?;
+    if let Some(body) = request.req.body.as_deref() {
+        let arr = env.byte_array_from_slice(body)?;
         let cls = upload_class(env, &loader)?;
         let upload = match env.new_object(&cls, jni_sig!(([byte]) -> void), &[JValue::from(&arr)]) {
             Ok(u) => u,
@@ -517,7 +531,7 @@ fn try_url_request(
         jni_sig!(() -> android.net.http.UrlRequest),
         &[],
     ) {
-        Ok(v) => v.l().map_err(|e| NetError::io(e.to_string()))?,
+        Ok(v) => v.l()?,
         Err(e) => {
             let _ = reclaim(ptr);
             return Err(jerr(env, e));
@@ -525,7 +539,7 @@ fn try_url_request(
     };
 
     let refs = env.new_global_ref(&req).and_then(|request| {
-        let callback = env.new_global_ref(AsRef::<JObject>::as_ref(&cb))?;
+        let callback = env.new_global_ref(AsRef::<JObject<'_>>::as_ref(&cb))?;
         Ok(JavaRefs { request, callback })
     });
     match refs {
@@ -537,7 +551,7 @@ fn try_url_request(
     }
     if hooks.is_paused() {
         let _ = env.call_method(
-            AsRef::<JObject>::as_ref(&cb),
+            AsRef::<JObject<'_>>::as_ref(&cb),
             jni_str!("setPaused"),
             jni_sig!((bool) -> void),
             &[JValue::from(true)],
@@ -563,14 +577,10 @@ fn upload_class<'a>(env: &mut Env<'a>, loader: &JObject<'_>) -> Result<JClass<'a
     {
         let slot = lock(&UPLOAD_CLASS);
         if let Some(ref g) = *slot {
-            return env
-                .new_local_ref(g)
-                .map_err(|e| NetError::io(e.to_string()));
+            return Ok(env.new_local_ref(g)?);
         }
     }
-    let name = env
-        .new_string("org.rustnet.Shim$Upload")
-        .map_err(|e| NetError::io(e.to_string()))?;
+    let name = env.new_string("org.rustnet.Shim$Upload")?;
     let cls = env
         .call_method(
             loader,
@@ -579,15 +589,12 @@ fn upload_class<'a>(env: &mut Env<'a>, loader: &JObject<'_>) -> Result<JClass<'a
             &[JValue::from(&name)],
         )
         .map_err(|e| jerr(env, e))?
-        .l()
-        .map_err(|e| NetError::io(e.to_string()))?;
-    let cls = env.cast_local::<JClass>(cls).map_err(|e| jerr(env, e))?;
-    let global = env
-        .new_global_ref(&cls)
-        .map_err(|e| NetError::io(e.to_string()))?;
-    let local = env
-        .new_local_ref(&global)
-        .map_err(|e| NetError::io(e.to_string()))?;
+        .l()?;
+    let cls = env
+        .cast_local::<JClass<'_>>(cls)
+        .map_err(|e| jerr(env, e))?;
+    let global = env.new_global_ref(&cls)?;
+    let local = env.new_local_ref(&global)?;
     *lock(&UPLOAD_CLASS) = Some(global);
     Ok(local)
 }
@@ -595,9 +602,7 @@ fn upload_class<'a>(env: &mut Env<'a>, loader: &JObject<'_>) -> Result<JClass<'a
 fn http_engine<'a>(env: &mut Env<'a>, ctx: &JObject<'_>) -> Result<JObject<'a>, NetError> {
     let mut g = lock(&ENGINE);
     if let Some(ref global) = *g {
-        return env
-            .new_local_ref(global)
-            .map_err(|e| NetError::io(e.to_string()));
+        return Ok(env.new_local_ref(global)?);
     }
     let builder = env
         .new_object(
@@ -606,6 +611,7 @@ fn http_engine<'a>(env: &mut Env<'a>, ctx: &JObject<'_>) -> Result<JObject<'a>, 
             &[JValue::from(ctx)],
         )
         .map_err(|e| jerr(env, e))?;
+    enable_quic_migration(env, &builder);
     let engine = env
         .call_method(
             &builder,
@@ -614,28 +620,74 @@ fn http_engine<'a>(env: &mut Env<'a>, ctx: &JObject<'_>) -> Result<JObject<'a>, 
             &[],
         )
         .map_err(|e| jerr(env, e))?
-        .l()
-        .map_err(|e| NetError::io(e.to_string()))?;
-    let global = env
-        .new_global_ref(&engine)
-        .map_err(|e| NetError::io(e.to_string()))?;
-    let local = env
-        .new_local_ref(&global)
-        .map_err(|e| NetError::io(e.to_string()))?;
+        .l()?;
+    let global = env.new_global_ref(&engine)?;
+    let local = env.new_local_ref(&global)?;
     *g = Some(global);
     Ok(local)
+}
+
+/// QUIC + connection migration (Wi-Fi ↔ cellular without a new handshake),
+/// best effort: older engines keep their defaults.
+fn enable_quic_migration(env: &mut Env<'_>, builder: &JObject<'_>) {
+    fn migration<'a>(env: &mut Env<'a>) -> Result<JObject<'a>, jni::errors::Error> {
+        let enabled = env
+            .get_static_field(
+                jni_str!("android/net/http/ConnectionMigrationOptions"),
+                jni_str!("MIGRATION_OPTION_ENABLED"),
+                jni_sig!(jint),
+            )?
+            .i()?;
+        let b = env.new_object(
+            jni_str!("android/net/http/ConnectionMigrationOptions$Builder"),
+            jni_sig!(() -> void),
+            &[],
+        )?;
+        for setter in [
+            jni_str!("setDefaultNetworkMigration"),
+            jni_str!("setPathDegradationMigration"),
+        ] {
+            env.call_method(
+                &b,
+                setter,
+                jni_sig!((jint) -> android.net.http.ConnectionMigrationOptions::Builder),
+                &[JValue::from(enabled)],
+            )?;
+        }
+        env.call_method(
+            &b,
+            jni_str!("build"),
+            jni_sig!(() -> android.net.http.ConnectionMigrationOptions),
+            &[],
+        )?
+        .l()
+    }
+    let _ = env.call_method(
+        builder,
+        jni_str!("setEnableQuic"),
+        jni_sig!((bool) -> android.net.http.HttpEngine::Builder),
+        &[JValue::from(true)],
+    );
+    clear_exception(env);
+    if let Ok(options) = migration(env) {
+        let _ = env.call_method(
+            builder,
+            jni_str!("setConnectionMigrationOptions"),
+            jni_sig!(
+                (android.net.http.ConnectionMigrationOptions) -> android.net.http.HttpEngine::Builder
+            ),
+            &[JValue::from(&options)],
+        );
+    }
+    clear_exception(env);
 }
 
 fn shared_executor<'a>(env: &mut Env<'a>) -> Result<JObject<'a>, NetError> {
     let mut g = lock(&EXECUTOR);
     if let Some(ref global) = *g {
-        return env
-            .new_local_ref(global)
-            .map_err(|e| NetError::io(e.to_string()));
+        return Ok(env.new_local_ref(global)?);
     }
-    let n = std::thread::available_parallelism()
-        .map(|n| n.get().clamp(4, 16) as i32)
-        .unwrap_or(4);
+    let n = std::thread::available_parallelism().map_or(4, |n| n.get().clamp(4, 16) as i32);
     let exec = env
         .call_static_method(
             jni_str!("java/util/concurrent/Executors"),
@@ -644,34 +696,31 @@ fn shared_executor<'a>(env: &mut Env<'a>) -> Result<JObject<'a>, NetError> {
             &[JValue::from(n)],
         )
         .map_err(|e| jerr(env, e))?
-        .l()
-        .map_err(|e| NetError::io(e.to_string()))?;
-    let global = env
-        .new_global_ref(&exec)
-        .map_err(|e| NetError::io(e.to_string()))?;
-    let local = env
-        .new_local_ref(&global)
-        .map_err(|e| NetError::io(e.to_string()))?;
+        .l()?;
+    let global = env.new_global_ref(&exec)?;
+    let local = env.new_local_ref(&global)?;
     *g = Some(global);
     Ok(local)
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "one linear JNI request / read sequence"
+)]
 fn open_connection(
     env: &mut Env<'_>,
     request: &NativeRequest,
     hooks: &TransferHooks,
 ) -> Result<(), NetError> {
     // HttpURLConnection reads CookieHandler.getDefault(); park it when cookies are off.
-    let _cookie_gate = if request.use_cookies {
+    let _cookie_gate = if request.req.use_cookies {
         ensure_cookie_manager(env);
         None
     } else {
         Some(CookieHandlerGuard::disable(env))
     };
 
-    let url_s = env
-        .new_string(&request.url)
-        .map_err(|e| NetError::io(e.to_string()))?;
+    let url_s = env.new_string(&request.req.url)?;
     let url = env
         .new_object(
             jni_str!("java/net/URL"),
@@ -680,35 +729,12 @@ fn open_connection(
         )
         .map_err(|e| jerr(env, e))?;
 
-    let conn = match &request.proxy {
-        ProxyOptions::None => {
-            let no = env
-                .get_static_field(
-                    jni_str!("java/net/Proxy"),
-                    jni_str!("NO_PROXY"),
-                    jni_sig!(java.net.Proxy),
-                )
-                .map_err(|e| jerr(env, e))?
-                .l()
-                .map_err(|e| NetError::io(e.to_string()))?;
-            env.call_method(
-                &url,
-                jni_str!("openConnection"),
-                jni_sig!((java.net.Proxy) -> java.net.URLConnection),
-                &[JValue::from(&no)],
-            )
-        }
-        ProxyOptions::System => env.call_method(
-            &url,
-            jni_str!("openConnection"),
-            jni_sig!(() -> java.net.URLConnection),
-            &[],
-        ),
-        ProxyOptions::Custom { http, https, .. } => {
-            let proxy_url = https
-                .as_deref()
-                .or(http.as_deref())
-                .ok_or_else(|| NetError::Invalid("custom proxy requires http or https".into()))?;
+    let explicit = match &request.options.proxy {
+        ProxyOptions::Custom(c) => c.for_target(&request.req.uri),
+        _ => None,
+    };
+    let conn = match (&request.options.proxy, explicit) {
+        (_, Some(proxy_url)) => {
             let proxy = java_http_proxy(env, proxy_url)?;
             env.call_method(
                 &url,
@@ -717,14 +743,33 @@ fn open_connection(
                 &[JValue::from(&proxy)],
             )
         }
+        (ProxyOptions::None, _) => {
+            let no = env
+                .get_static_field(
+                    jni_str!("java/net/Proxy"),
+                    jni_str!("NO_PROXY"),
+                    jni_sig!(java.net.Proxy),
+                )
+                .map_err(|e| jerr(env, e))?
+                .l()?;
+            env.call_method(
+                &url,
+                jni_str!("openConnection"),
+                jni_sig!((java.net.Proxy) -> java.net.URLConnection),
+                &[JValue::from(&no)],
+            )
+        }
+        _ => env.call_method(
+            &url,
+            jni_str!("openConnection"),
+            jni_sig!(() -> java.net.URLConnection),
+            &[],
+        ),
     }
     .map_err(|e| jerr(env, e))?
-    .l()
-    .map_err(|e| NetError::io(e.to_string()))?;
+    .l()?;
 
-    let method = env
-        .new_string(&request.method)
-        .map_err(|e| NetError::io(e.to_string()))?;
+    let method = env.new_string(request.req.method.as_str())?;
     env.call_method(
         &conn,
         jni_str!("setRequestMethod"),
@@ -743,30 +788,26 @@ fn open_connection(
         &conn,
         jni_str!("setInstanceFollowRedirects"),
         jni_sig!((bool) -> void),
-        &[JValue::from(request.follow_redirects)],
+        &[JValue::from(request.req.redirects.follows())],
     )
     .map_err(|e| jerr(env, e))?;
 
-    if let Some(ms) = request.timeout_ms {
-        let t = ms.min(i32::MAX as u64) as jint;
-        let _ = env.call_method(
-            &conn,
-            jni_str!("setConnectTimeout"),
-            jni_sig!((jint) -> void),
-            &[JValue::from(t)],
-        );
-        let _ = env.call_method(
-            &conn,
-            jni_str!("setReadTimeout"),
-            jni_sig!((jint) -> void),
-            &[JValue::from(t)],
-        );
-        clear_exception(env);
+    let t = request.req.timeouts;
+    for (setter, d) in [
+        (jni_str!("setConnectTimeout"), t.connect),
+        (jni_str!("setReadTimeout"), t.idle),
+    ] {
+        if let Some(d) = d {
+            let ms = millis(d, i32::MAX as u64) as jint;
+            let _ = env.call_method(&conn, setter, jni_sig!((jint) -> void), &[JValue::from(ms)]);
+            clear_exception(env);
+        }
     }
 
-    for (k, v) in &request.headers {
-        let jk = env.new_string(k).map_err(|e| NetError::io(e.to_string()))?;
-        let jv = env.new_string(v).map_err(|e| NetError::io(e.to_string()))?;
+    for (k, v) in &request.req.headers {
+        let Ok(v) = v.to_str() else { continue };
+        let jk = env.new_string(k.as_str())?;
+        let jv = env.new_string(v)?;
         env.call_method(
             &conn,
             jni_str!("setRequestProperty"),
@@ -776,7 +817,7 @@ fn open_connection(
         .map_err(|e| jerr(env, e))?;
     }
 
-    if let Some(body) = request.body.as_deref().filter(|b| !b.is_empty()) {
+    if let Some(body) = request.req.body.as_deref() {
         env.call_method(
             &conn,
             jni_str!("setDoOutput"),
@@ -784,9 +825,7 @@ fn open_connection(
             &[JValue::from(true)],
         )
         .map_err(|e| jerr(env, e))?;
-        let arr = env
-            .byte_array_from_slice(body)
-            .map_err(|e| NetError::io(e.to_string()))?;
+        let arr = env.byte_array_from_slice(body)?;
         let out = env
             .call_method(
                 &conn,
@@ -795,8 +834,7 @@ fn open_connection(
                 &[],
             )
             .map_err(|e| jerr(env, e))?
-            .l()
-            .map_err(|e| NetError::io(e.to_string()))?;
+            .l()?;
         env.call_method(
             &out,
             jni_str!("write"),
@@ -818,8 +856,7 @@ fn open_connection(
             &[],
         )
         .map_err(|e| jerr(env, e))?
-        .i()
-        .map_err(|e| NetError::io(e.to_string()))?;
+        .i()?;
     hooks.on_status(code.clamp(0, 999) as u16);
 
     let mut i = 0i32;
@@ -832,8 +869,7 @@ fn open_connection(
                 &[JValue::from(i)],
             )
             .map_err(|e| jerr(env, e))?
-            .l()
-            .map_err(|e| NetError::io(e.to_string()))?;
+            .l()?;
         let val = env
             .call_method(
                 &conn,
@@ -842,27 +878,25 @@ fn open_connection(
                 &[JValue::from(i)],
             )
             .map_err(|e| jerr(env, e))?
-            .l()
-            .map_err(|e| NetError::io(e.to_string()))?;
+            .l()?;
         if key.is_null() && val.is_null() {
             break;
         }
         if !key.is_null() && !val.is_null() {
-            let ks = env.cast_local::<JString>(key).map_err(|e| jerr(env, e))?;
-            let vs = env.cast_local::<JString>(val).map_err(|e| jerr(env, e))?;
-            hooks.on_header(
-                &ks.try_to_string(env)
-                    .map_err(|e| NetError::io(e.to_string()))?,
-                &vs.try_to_string(env)
-                    .map_err(|e| NetError::io(e.to_string()))?,
-            );
+            let ks = env
+                .cast_local::<JString<'_>>(key)
+                .map_err(|e| jerr(env, e))?;
+            let vs = env
+                .cast_local::<JString<'_>>(val)
+                .map_err(|e| jerr(env, e))?;
+            hooks.on_header(&ks.try_to_string(env)?, &vs.try_to_string(env)?);
         }
         i += 1;
         if i > 512 {
             break;
         }
     }
-    hooks.on_headers_done(HttpVersion::Unknown);
+    hooks.on_headers_done(None);
 
     let stream = if code >= 400 {
         env.call_method(
@@ -885,7 +919,7 @@ fn open_connection(
             )
             .map_err(|e| jerr(env, e))?
             .l()
-            .map_err(|e| NetError::io(e.to_string()))
+            .map_err(NetError::from)
         })?
     } else {
         env.call_method(
@@ -895,14 +929,11 @@ fn open_connection(
             &[],
         )
         .map_err(|e| jerr(env, e))?
-        .l()
-        .map_err(|e| NetError::io(e.to_string()))?
+        .l()?
     };
 
     if !stream.is_null() {
-        let jbuf = env
-            .new_byte_array(READ_BUF)
-            .map_err(|e| NetError::io(e.to_string()))?;
+        let jbuf = env.new_byte_array(READ_BUF)?;
         let mut chunk = vec![0i8; READ_BUF];
         // Stops early when the consumer drops the body (checked between reads).
         while hooks.wait_writable() {
@@ -914,14 +945,12 @@ fn open_connection(
                     &[JValue::from(&jbuf)],
                 )
                 .map_err(|e| jerr(env, e))?
-                .i()
-                .map_err(|e| NetError::io(e.to_string()))?;
+                .i()?;
             if n <= 0 {
                 break;
             }
             let n = (n as usize).min(READ_BUF);
-            jbuf.get_region(env, 0, &mut chunk[..n])
-                .map_err(|e| NetError::io(e.to_string()))?;
+            jbuf.get_region(env, 0, &mut chunk[..n])?;
             // SAFETY: i8 and u8 have identical size / alignment; any bit pattern is valid.
             let bytes = unsafe { std::slice::from_raw_parts(chunk.as_ptr().cast::<u8>(), n) };
             if !hooks.on_body(bytes) {
@@ -942,7 +971,7 @@ static COOKIE_HANDLER_LOCK: Mutex<()> = Mutex::new(());
 static COOKIE_DISABLE_DEPTH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static COOKIE_SAVED: Mutex<Option<Global<JObject<'static>>>> = Mutex::new(None);
 
-/// Install `java.net.CookieManager` as the process CookieHandler once.
+/// Install `java.net.CookieManager` as the process `CookieHandler` once.
 fn ensure_cookie_manager(env: &mut Env<'_>) {
     let _gate = lock(&COOKIE_HANDLER_LOCK);
     if COOKIE_DISABLE_DEPTH.load(std::sync::atomic::Ordering::Relaxed) > 0 {
@@ -991,7 +1020,7 @@ fn ensure_cookie_manager(env: &mut Env<'_>) {
     clear_exception(env);
 }
 
-/// Nested cookie-off: only the outermost disable clears/restores CookieHandler.
+/// Nested cookie-off: only the outermost disable clears/restores `CookieHandler`.
 struct CookieHandlerGuard;
 
 impl CookieHandlerGuard {
@@ -1162,8 +1191,8 @@ fn cookie_header_for(env: &mut Env<'_>, url: &str) -> Option<String> {
         if name.is_null() || value.is_null() {
             continue;
         }
-        let ns = env.cast_local::<JString>(name).ok()?;
-        let vs = env.cast_local::<JString>(value).ok()?;
+        let ns = env.cast_local::<JString<'_>>(name).ok()?;
+        let vs = env.cast_local::<JString<'_>>(value).ok()?;
         let n = ns.try_to_string(env).ok()?;
         let v = vs.try_to_string(env).ok()?;
         parts.push(format!("{n}={v}"));
@@ -1189,7 +1218,7 @@ fn store_set_cookie(env: &mut Env<'_>, url: &str, set_cookie: &str) {
             jni_sig!((java.lang.String) -> java.net.URI),
             &[JValue::from(&url_j)],
         )
-        .and_then(|v| v.l())
+        .and_then(jni::JValueOwned::l)
     else {
         clear_exception(env);
         return;
@@ -1211,7 +1240,7 @@ fn store_set_cookie(env: &mut Env<'_>, url: &str, set_cookie: &str) {
     };
     let Ok(size) = env
         .call_method(&list, jni_str!("size"), jni_sig!(() -> jint), &[])
-        .and_then(|v| v.i())
+        .and_then(jni::JValueOwned::i)
     else {
         clear_exception(env);
         return;
@@ -1224,7 +1253,7 @@ fn store_set_cookie(env: &mut Env<'_>, url: &str, set_cookie: &str) {
                 jni_sig!((jint) -> java.lang.Object),
                 &[JValue::from(i)],
             )
-            .and_then(|v| v.l())
+            .and_then(jni::JValueOwned::l)
         else {
             clear_exception(env);
             continue;
@@ -1242,11 +1271,9 @@ fn store_set_cookie(env: &mut Env<'_>, url: &str, set_cookie: &str) {
     }
 }
 
-fn java_http_proxy<'a>(env: &mut Env<'a>, proxy_url: &str) -> Result<JObject<'a>, NetError> {
-    let (host, port) = parse_proxy_host_port(proxy_url)?;
-    let host_j = env
-        .new_string(host)
-        .map_err(|e| NetError::io(e.to_string()))?;
+fn java_http_proxy<'a>(env: &mut Env<'a>, proxy: &ProxyUrl) -> Result<JObject<'a>, NetError> {
+    let host_j = env.new_string(&*proxy.host)?;
+    let port = jint::from(proxy.port);
     let addr = env
         .new_object(
             jni_str!("java/net/InetSocketAddress"),
@@ -1261,28 +1288,11 @@ fn java_http_proxy<'a>(env: &mut Env<'a>, proxy_url: &str) -> Result<JObject<'a>
             jni_sig!(java.net.Proxy::Type),
         )
         .map_err(|e| jerr(env, e))?
-        .l()
-        .map_err(|e| NetError::io(e.to_string()))?;
+        .l()?;
     env.new_object(
         jni_str!("java/net/Proxy"),
         jni_sig!((java.net.Proxy::Type, java.net.SocketAddress) -> void),
         &[JValue::from(&ty), JValue::from(&addr)],
     )
     .map_err(|e| jerr(env, e))
-}
-
-fn parse_proxy_host_port(url: &str) -> Result<(&str, i32), NetError> {
-    let rest = url
-        .strip_prefix("http://")
-        .or_else(|| url.strip_prefix("https://"))
-        .unwrap_or(url);
-    let rest = rest.split('/').next().unwrap_or(rest);
-    if let Some((h, p)) = rest.rsplit_once(':') {
-        let port: i32 = p
-            .parse()
-            .map_err(|_| NetError::Invalid(format!("bad proxy port: {p}")))?;
-        Ok((h, port))
-    } else {
-        Ok((rest, 80))
-    }
 }

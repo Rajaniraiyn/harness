@@ -1,30 +1,95 @@
 //! UTF-8 / grapheme-safe cursor motion and deletes on a (possibly multiline) buffer.
 
+use std::ops::Range;
+
 use memchr::{memchr, memchr_iter, memrchr};
 
 use super::display::{self, col_to_offset, next_grapheme, prev_grapheme};
 
+/// Vertical direction of a row motion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Dir {
+    Up,
+    Down,
+}
+
+/// Buffer rows whose text is unchanged since the painter last laid them out: the
+/// first `head` rows and the last `tail` rows. Rows in between are re-measured.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Unchanged {
+    pub(crate) head: usize,
+    pub(crate) tail: usize,
+}
+
+impl Unchanged {
+    /// Nothing edited since the last layout.
+    pub(crate) const ALL: Self = Self {
+        head: usize::MAX,
+        tail: usize::MAX,
+    };
+}
+
+/// Editable text plus cursor. Every text edit goes through [`LineBuf::splice`],
+/// which records which rows it may have touched.
 #[derive(Debug, Default)]
 pub(crate) struct LineBuf {
-    pub(crate) text: String,
+    text: String,
     /// Byte index; always a grapheme boundary.
     pub(crate) cursor: usize,
+    /// Starts as "nothing unchanged": the first layout measures every row.
+    unchanged: Unchanged,
 }
 
 impl LineBuf {
+    #[cfg(any(test, kani))]
+    pub(crate) fn new(text: &str, cursor: usize) -> Self {
+        Self {
+            text: text.into(),
+            cursor,
+            unchanged: Unchanged::default(),
+        }
+    }
+
+    pub(crate) fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// Move the text out, leaving an empty buffer.
+    pub(crate) fn take(&mut self) -> String {
+        self.cursor = 0;
+        self.unchanged = Unchanged::default();
+        std::mem::take(&mut self.text)
+    }
+
+    /// Rows unchanged since the previous call (the painter's layout cache key).
+    pub(crate) fn take_unchanged(&mut self) -> Unchanged {
+        std::mem::replace(&mut self.unchanged, Unchanged::ALL)
+    }
+
     pub(crate) fn set(&mut self, s: &str) {
         self.text.clear();
         self.text.push_str(s);
         self.cursor = self.text.len();
+        self.unchanged = Unchanged::default();
+    }
+
+    /// Replace `range` with `with`, narrowing the unchanged rows to those wholly
+    /// before or after it. The cursor is left to the caller.
+    fn splice(&mut self, range: Range<usize>, with: &str) {
+        let bytes = self.text.as_bytes();
+        let head = memchr_iter(b'\n', &bytes[..range.start]).count();
+        let tail = memchr_iter(b'\n', &bytes[range.end..]).count();
+        self.unchanged.head = self.unchanged.head.min(head);
+        self.unchanged.tail = self.unchanged.tail.min(tail);
+        self.text.replace_range(range, with);
     }
 
     pub(crate) fn insert(&mut self, ch: char) {
-        self.text.insert(self.cursor, ch);
-        self.cursor += ch.len_utf8();
+        self.insert_str(ch.encode_utf8(&mut [0; 4]));
     }
 
     pub(crate) fn insert_str(&mut self, s: &str) {
-        self.text.insert_str(self.cursor, s);
+        self.splice(self.cursor..self.cursor, s);
         self.cursor += s.len();
     }
 
@@ -34,7 +99,7 @@ impl LineBuf {
         while !self.text.is_char_boundary(start) {
             start -= 1;
         }
-        self.text.replace_range(start..self.cursor, with);
+        self.splice(start..self.cursor, with);
         self.cursor = start + with.len();
     }
 
@@ -70,54 +135,33 @@ impl LineBuf {
         self.cursor = self.text.len();
     }
 
-    pub(crate) fn move_up(&mut self) -> bool {
+    /// One row in `dir`, keeping the display column. `false` at the first / last row.
+    pub(crate) fn move_row(&mut self, dir: Dir) -> bool {
         let start = line_start(&self.text, self.cursor);
-        if start == 0 {
-            return false;
-        }
-        let col = display::cols(&self.text[start..self.cursor]);
-        let prev_end = start - 1;
-        let prev_start = line_start(&self.text, prev_end);
-        self.cursor = prev_start + col_to_offset(&self.text[prev_start..prev_end], col);
-        true
-    }
-
-    pub(crate) fn move_down(&mut self) -> bool {
         let end = line_end(&self.text, self.cursor);
-        if end >= self.text.len() {
-            return false;
-        }
-        let start = line_start(&self.text, self.cursor);
+        let (row_start, row_end) = match dir {
+            Dir::Up if start > 0 => (line_start(&self.text, start - 1), start - 1),
+            Dir::Down if end < self.text.len() => (end + 1, line_end(&self.text, end + 1)),
+            _ => return false,
+        };
         let col = display::cols(&self.text[start..self.cursor]);
-        let next_start = end + 1;
-        let next_end = line_end(&self.text, next_start);
-        self.cursor = next_start + col_to_offset(&self.text[next_start..next_end], col);
+        self.cursor = row_start + col_to_offset(&self.text[row_start..row_end], col);
         true
     }
 
-    /// Move up (`up`) or down by `n` rows, preserving column.
-    /// Returns `true` if the cursor moved.
-    pub(crate) fn move_rows(&mut self, n: usize, up: bool) -> bool {
-        let before = self.cursor;
+    /// Up to `n` rows in `dir`, keeping the display column.
+    pub(crate) fn move_rows(&mut self, n: usize, dir: Dir) {
         for _ in 0..n {
-            let moved = if up { self.move_up() } else { self.move_down() };
-            if !moved {
+            if !self.move_row(dir) {
                 break;
             }
         }
-        self.cursor != before
     }
 
     /// 0-based row containing the cursor.
     #[inline]
     pub(crate) fn cursor_row(&self) -> usize {
         memchr_iter(b'\n', &self.text.as_bytes()[..self.cursor]).count()
-    }
-
-    /// Total rows (`\n` count + 1).
-    #[cfg(test)]
-    pub(crate) fn row_count(&self) -> usize {
-        memchr_iter(b'\n', self.text.as_bytes()).count() + 1
     }
 
     pub(crate) fn delete_left(&mut self) -> bool {
@@ -155,7 +199,7 @@ impl LineBuf {
         if start == end {
             return false;
         }
-        self.text.replace_range(start..end, "");
+        self.splice(start..end, "");
         self.cursor = start;
         true
     }
@@ -165,9 +209,9 @@ impl LineBuf {
         if !shell_continuation(&self.text) {
             return false;
         }
-        self.text.pop();
-        self.cursor = self.text.len();
-        self.insert('\n');
+        let len = self.text.len();
+        self.splice(len - 1..len, "\n");
+        self.cursor = len;
         true
     }
 }
@@ -221,93 +265,102 @@ fn next_word(s: &str, mut cur: usize) -> usize {
 
 #[cfg(any(test, kani))]
 mod checks {
-    use super::*;
+    use super::{Dir, LineBuf, Unchanged, next_word, prev_word, shell_continuation};
 
-    pub fn word_hops() {
+    pub(super) fn word_hops() {
         let s = "hello, world_x";
-        assert_eq!(prev_word(s, s.len()), 7);
-        assert_eq!(prev_word(s, 7), 0);
-        assert_eq!(prev_word(s, 6), 0);
-        assert_eq!(next_word(s, 0), 5);
-        assert_eq!(next_word(s, 5), s.len());
+        assert_eq!(prev_word(s, s.len()), 7, "back over `world_x`");
+        assert_eq!(prev_word(s, 7), 0, "back over `, ` then `hello`");
+        assert_eq!(prev_word(s, 6), 0, "from inside the gap");
+        assert_eq!(next_word(s, 0), 5, "forward over `hello`");
+        assert_eq!(next_word(s, 5), s.len(), "forward over `, world_x`");
     }
 
-    pub fn shell_cont_parity() {
-        assert!(shell_continuation(r"echo \"));
-        assert!(!shell_continuation(r"echo \\"));
-        assert!(shell_continuation(r"echo \\\"));
-        assert!(!shell_continuation("echo"));
+    pub(super) fn shell_cont_parity() {
+        assert!(shell_continuation(r"echo \"), "one backslash continues");
+        assert!(
+            !shell_continuation(r"echo \\"),
+            "escaped backslash does not"
+        );
+        assert!(shell_continuation(r"echo \\\"), "odd count continues");
+        assert!(!shell_continuation("echo"), "no backslash");
     }
 
-    pub fn take_continuation() {
-        let mut b = LineBuf {
-            text: r"foo\".into(),
-            cursor: 4,
-        };
-        assert!(b.take_shell_continuation());
-        assert_eq!(b.text, "foo\n");
-        assert_eq!(b.cursor, 4);
+    pub(super) fn take_continuation() {
+        let mut b = LineBuf::new(r"foo\", 4);
+        assert!(b.take_shell_continuation(), "trailing backslash is taken");
+        assert_eq!(b.text(), "foo\n", "backslash became a line break");
+        assert_eq!(b.cursor, 4, "cursor after the break");
     }
 
-    pub fn vertical_and_line_kill() {
-        let mut b = LineBuf {
-            text: "ab\ncd".into(),
-            cursor: 3,
-        };
-        assert!(b.move_up());
-        assert_eq!(b.cursor, 0);
+    pub(super) fn vertical_and_line_kill() {
+        let mut b = LineBuf::new("ab\ncd", 3);
+        assert!(b.move_row(Dir::Up), "row 1 → row 0");
+        assert_eq!(b.cursor, 0, "column 0 kept");
         b.cursor = 1;
-        assert!(b.move_down());
-        assert_eq!(b.cursor, 4);
-        b.cursor = b.text.len();
-        assert!(b.delete_to_line_start());
-        assert_eq!(b.text, "ab\n");
+        assert!(b.move_row(Dir::Down), "row 0 → row 1");
+        assert_eq!(b.cursor, 4, "column 1 kept");
+        assert!(!b.move_row(Dir::Down), "last row");
+        b.cursor = b.text().len();
+        assert!(b.delete_to_line_start(), "kills `cd`");
+        assert_eq!(b.text(), "ab\n", "row 1 emptied");
     }
 
-    /// Every edit keeps the cursor on a char boundary within the text.
-    pub fn edits_keep_cursor_valid(text: &str, cursor: usize, op: u8) {
-        let mut b = LineBuf {
-            text: text.into(),
-            cursor,
-        };
+    /// Apply edit/motion `op` (any value) to `b`.
+    pub(super) fn apply(b: &mut LineBuf, op: u8) {
         match op % 12 {
             0 => b.move_left(),
             1 => b.move_right(),
             2 => b.move_word_left(),
             3 => b.move_word_right(),
-            4 => {
-                let _ = b.move_up();
-            }
-            5 => {
-                let _ = b.move_down();
-            }
-            6 => {
-                let _ = b.delete_left();
-            }
-            7 => {
-                let _ = b.delete_right();
-            }
-            8 => {
-                let _ = b.delete_word_left();
-            }
-            9 => {
-                let _ = b.delete_word_right();
-            }
-            10 => {
-                let _ = b.delete_to_line_start();
-            }
-            _ => {
-                let _ = b.delete_to_line_end();
-            }
+            4 => _ = b.move_row(Dir::Up),
+            5 => _ = b.move_row(Dir::Down),
+            6 => _ = b.delete_left(),
+            7 => _ = b.delete_right(),
+            8 => _ = b.delete_word_left(),
+            9 => _ = b.delete_word_right(),
+            10 => _ = b.delete_to_line_start(),
+            _ => _ = b.delete_to_line_end(),
         }
-        assert!(b.cursor <= b.text.len());
-        assert!(b.text.is_char_boundary(b.cursor));
+    }
+
+    /// Every edit keeps the cursor on a char boundary within the text, and the
+    /// rows it reports unchanged really are unchanged.
+    pub(super) fn edit_invariants(text: &str, cursor: usize, op: u8) {
+        let mut b = LineBuf::new(text, cursor);
+        b.take_unchanged();
+        apply(&mut b, op);
+        assert!(b.cursor <= b.text().len(), "cursor {} past end", b.cursor);
+        assert!(
+            b.text().is_char_boundary(b.cursor),
+            "cursor {} splits a char",
+            b.cursor
+        );
+
+        let Unchanged { head, tail } = b.take_unchanged();
+        assert_eq!(b.take_unchanged(), Unchanged::ALL, "take resets to clean");
+        let old: Vec<&str> = text.split('\n').collect();
+        let new: Vec<&str> = b.text().split('\n').collect();
+        if (head, tail) == (usize::MAX, usize::MAX) {
+            assert_eq!(text, b.text(), "text changed without being recorded");
+            return;
+        }
+        assert!(
+            head + tail < old.len().min(new.len()),
+            "{head}+{tail} rows overlap the edit"
+        );
+        assert_eq!(old[..head], new[..head], "head rows");
+        assert_eq!(
+            old[old.len() - tail..],
+            new[new.len() - tail..],
+            "tail rows"
+        );
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{LineBuf, checks};
+    use super::{Dir, LineBuf, checks};
 
     #[test]
     fn word_hops() {
@@ -323,23 +376,32 @@ mod tests {
 
     #[test]
     fn emoji_delete() {
-        let mut b = LineBuf {
-            text: "a👍b".into(),
-            cursor: "a👍".len(),
-        };
-        assert!(b.delete_left());
-        assert_eq!(b.text, "ab");
+        let mut b = LineBuf::new("a👍b", "a👍".len());
+        assert!(b.delete_left(), "deletes the emoji");
+        assert_eq!(b.text(), "ab");
         assert_eq!(b.cursor, 1);
     }
 
     #[test]
-    fn edits_keep_cursor_valid() {
+    fn edit_invariants() {
         let s = "aé 👍\nx_y, z\n\n你好";
         for cur in (0..=s.len()).filter(|&i| s.is_char_boundary(i)) {
             for op in 0..12 {
-                checks::edits_keep_cursor_valid(s, cur, op);
+                checks::edit_invariants(s, cur, op);
             }
         }
+    }
+
+    #[test]
+    fn unchanged_rows_accumulate_across_edits() {
+        let mut b = LineBuf::new("r0\nr1\nr2\nr3\nr4", 0);
+        b.take_unchanged();
+        b.cursor = 4; // in r1
+        b.insert('x');
+        b.cursor = 11; // in r3 (after the insert)
+        b.insert('\n');
+        let u = b.take_unchanged();
+        assert_eq!((u.head, u.tail), (1, 1), "r0 and r4 untouched");
     }
 
     #[test]
@@ -348,30 +410,25 @@ mod tests {
         b.set("git ch tail");
         b.cursor = 6;
         b.replace_before_cursor(4, "checkout");
-        assert_eq!(b.text, "git checkout tail");
+        assert_eq!(b.text(), "git checkout tail");
         assert_eq!(b.cursor, 12);
     }
 
     #[test]
     fn rows_and_page_motion() {
-        let mut b = LineBuf {
-            text: "a\nb\nc\nd\ne".into(),
-            cursor: 0,
-        };
-        assert_eq!(b.row_count(), 5);
-        assert!(b.move_rows(3, false));
+        let mut b = LineBuf::new("a\nb\nc\nd\ne", 0);
+        b.move_rows(3, Dir::Down);
         assert_eq!(b.cursor_row(), 3);
-        assert!(b.move_rows(2, true));
+        b.move_rows(2, Dir::Up);
         assert_eq!(b.cursor_row(), 1);
-        assert!(b.move_rows(10, true));
+        b.move_rows(10, Dir::Up);
         assert_eq!(b.cursor_row(), 0);
-        assert!(!b.move_rows(1, true));
     }
 }
 
 #[cfg(kani)]
 mod verify {
-    use super::{checks, shell_continuation};
+    use super::{LineBuf, checks, shell_continuation};
 
     #[kani::proof]
     fn shell_cont_parity() {
@@ -387,30 +444,48 @@ mod verify {
         for _ in 0..n {
             s.push('\\');
         }
-        assert_eq!(shell_continuation(&s), n % 2 == 1);
+        assert_eq!(shell_continuation(&s), n % 2 == 1, "parity of {n}");
     }
 
-    /// Nondeterministic ASCII text (incl. `\n`, `\r`, space, word chars), cursor and op.
-    /// ASCII keeps the grapheme fast paths (no Unicode tables) so the proof stays tractable.
-    #[kani::proof]
-    #[kani::unwind(6)]
-    fn edits_keep_cursor_valid() {
+    /// Nondeterministic ASCII text of up to 4 bytes over `a _ ␠ \n \r`.
+    /// ASCII keeps the grapheme fast paths (no Unicode tables), so proofs stay tractable.
+    fn any_text(bytes: &mut [u8; 4]) -> (&str, usize) {
         const ALPHABET: [u8; 5] = [b'a', b'_', b' ', b'\n', b'\r'];
         let len: usize = kani::any();
-        kani::assume(len <= 4);
-        let mut bytes = [0u8; 4];
+        kani::assume(len <= bytes.len());
         for b in bytes.iter_mut().take(len) {
             let i: usize = kani::any();
             kani::assume(i < ALPHABET.len());
             *b = ALPHABET[i];
         }
-        let text = core::str::from_utf8(&bytes[..len]).unwrap();
         let cursor: usize = kani::any();
         kani::assume(cursor <= len);
         // `\r\n` is one grapheme: never start between the pair.
         kani::assume(
             !(cursor > 0 && cursor < len && bytes[cursor - 1] == b'\r' && bytes[cursor] == b'\n'),
         );
-        checks::edits_keep_cursor_valid(text, cursor, kani::any());
+        let text = core::str::from_utf8(&bytes[..len]).expect("ASCII is UTF-8");
+        (text, cursor)
+    }
+
+    /// One nondeterministic edit: cursor stays valid, unchanged rows are exact.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn one_edit_invariants() {
+        let mut bytes = [0u8; 4];
+        let (text, cursor) = any_text(&mut bytes);
+        checks::edit_invariants(text, cursor, kani::any());
+    }
+
+    /// Two nondeterministic edits in a row keep the cursor valid.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn two_edits_keep_cursor_valid() {
+        let mut bytes = [0u8; 4];
+        let (text, cursor) = any_text(&mut bytes);
+        let mut b = LineBuf::new(text, cursor);
+        checks::apply(&mut b, kani::any());
+        checks::apply(&mut b, kani::any());
+        assert!(b.text().is_char_boundary(b.cursor), "cursor splits a char");
     }
 }

@@ -1,31 +1,38 @@
+//! WebSocket messages and connection. Close / ping / pong semantics live
+//! here once; backends only move frames.
+
 use bytes::Bytes;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use crate::codec::{self, Format, Text};
+use crate::codec::{Format, Text};
 use crate::error::NetError;
 use crate::platform::PlatformWebSocket;
 
-/// WebSocket message.
-///
-/// Text frames store UTF-8 [`Bytes`] (zero-copy with [`Text`]) rather than `String`.
+/// WebSocket message. Text frames keep validated UTF-8 as [`Bytes`].
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum WsMessage {
+    /// UTF-8 data frame.
     Text(Bytes),
+    /// Binary data frame.
     Binary(Bytes),
+    /// Ping control frame (the OS answers pings itself where it can).
     Ping(Bytes),
+    /// Pong control frame.
     Pong(Bytes),
+    /// Close frame: `(code, reason)`, `None` = no status.
     Close(Option<(u16, String)>),
 }
 
 impl WsMessage {
-    /// `true` for text/binary data frames.
+    /// `true` for text / binary data frames.
     #[inline]
     pub const fn is_data(&self) -> bool {
         matches!(self, Self::Text(_) | Self::Binary(_))
     }
 
-    /// Borrow payload bytes when this is a data / control frame with a body.
+    /// Payload of data / ping / pong frames.
     #[inline]
     pub fn payload(&self) -> Option<&Bytes> {
         match self {
@@ -34,66 +41,122 @@ impl WsMessage {
         }
     }
 
+    /// Text frame.
     #[inline]
     pub fn text(value: impl Into<Text>) -> Self {
-        codec::ws_codec::text(value)
+        Self::Text(value.into().into_bytes())
     }
 
+    /// Binary frame.
     #[inline]
-    pub fn binary(bytes: Bytes) -> Self {
-        codec::ws_codec::binary(bytes)
+    pub fn binary(bytes: impl Into<Bytes>) -> Self {
+        Self::Binary(bytes.into())
     }
 
-    /// Serialize with a pluggable [`Format`].
-    pub fn encode<T: Serialize + ?Sized, F: Format>(
+    /// Serialize into a text frame with a pluggable (UTF-8 producing) [`Format`].
+    ///
+    /// # Errors
+    /// The format's serialization error.
+    pub fn encode_text<T: Serialize + ?Sized, F: Format>(
         value: &T,
         format: &F,
-        as_binary: bool,
     ) -> Result<Self, NetError> {
-        codec::ws_codec::encode(value, format, as_binary)
+        format.to_bytes(value).map(Self::Text)
+    }
+
+    /// Serialize into a binary frame with a pluggable [`Format`].
+    ///
+    /// # Errors
+    /// The format's serialization error.
+    pub fn encode_binary<T: Serialize + ?Sized, F: Format>(
+        value: &T,
+        format: &F,
+    ) -> Result<Self, NetError> {
+        format.to_bytes(value).map(Self::Binary)
     }
 
     /// Deserialize a data frame with a pluggable [`Format`].
+    ///
+    /// # Errors
+    /// Not a data frame, or the format's decode error.
     pub fn decode<T: DeserializeOwned, F: Format>(self, format: &F) -> Result<T, NetError> {
-        codec::ws_codec::decode(self, format)
+        match self {
+            Self::Text(b) | Self::Binary(b) => format.from_bytes(b),
+            other => Err(not_data(&other)),
+        }
     }
 
+    /// Data frame as UTF-8.
+    ///
+    /// # Errors
+    /// Not a data frame, or invalid UTF-8.
     pub fn as_text(&self) -> Result<Text, NetError> {
-        codec::ws_codec::as_text(self)
+        match self {
+            Self::Text(b) | Self::Binary(b) => Text::decode(b.clone()),
+            other => Err(not_data(other)),
+        }
     }
 }
 
-/// Owned WebSocket returned by [`crate::Client::connect_ws`].
+fn not_data(msg: &WsMessage) -> NetError {
+    NetError::Protocol(format!("expected a websocket data frame, got {msg:?}"))
+}
+
+/// RFC 6455 §7.4 / §5.5: codes a client may send; reason ≤ 123 bytes.
+fn check_close(code: u16, reason: &str) -> Result<(), NetError> {
+    let valid = matches!(code, 1000..=1003 | 1007..=1014 | 3000..=4999);
+    if !valid {
+        return Err(NetError::Invalid(format!("websocket close code {code}")));
+    }
+    if reason.len() > 123 {
+        return Err(NetError::Invalid(
+            "websocket close reason over 123 bytes".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// WebSocket returned by [`crate::Client::connect_ws`]. Dropping it closes
+/// the socket.
+#[derive(Debug)]
 pub struct WsConnection {
     inner: PlatformWebSocket,
 }
 
 impl WsConnection {
-    #[cfg_attr(target_os = "android", allow(dead_code))] // no OS WebSocket on Android
     pub(crate) fn new(inner: PlatformWebSocket) -> Self {
         Self { inner }
     }
 
+    /// Send a frame; [`WsMessage::Close`] performs [`Self::close`].
+    ///
+    /// # Errors
+    /// Socket closed / failed, or a text frame that is not UTF-8.
     pub async fn send(&self, message: WsMessage) -> Result<(), NetError> {
-        self.inner.send(message).await
+        match message {
+            WsMessage::Close(close) => {
+                let (code, reason) = close.unwrap_or((1000, String::new()));
+                self.close(code, &reason).await
+            }
+            WsMessage::Text(ref b) if std::str::from_utf8(b).is_err() => Err(NetError::Invalid(
+                "websocket text frame is not UTF-8".into(),
+            )),
+            message => self.inner.send(message).await,
+        }
     }
 
-    /// Encode + send in one step.
-    pub async fn send_encoded<T: Serialize + ?Sized, F: Format>(
-        &self,
-        value: &T,
-        format: &F,
-        as_binary: bool,
-    ) -> Result<(), NetError> {
-        self.send(WsMessage::encode(value, format, as_binary)?)
-            .await
-    }
-
+    /// Next frame. After a [`WsMessage::Close`] further calls fail.
+    ///
+    /// # Errors
+    /// Socket closed or failed.
     pub async fn recv(&self) -> Result<WsMessage, NetError> {
         self.inner.recv().await
     }
 
     /// Recv + decode in one step.
+    ///
+    /// # Errors
+    /// Socket error or the format's decode error.
     pub async fn recv_decoded<T: DeserializeOwned, F: Format>(
         &self,
         format: &F,
@@ -101,7 +164,27 @@ impl WsConnection {
         self.recv().await?.decode(format)
     }
 
+    /// Send a close frame (`code` must be sendable per RFC 6455).
+    ///
+    /// # Errors
+    /// [`NetError::Invalid`] for an unsendable code / long reason; socket failure.
     pub async fn close(&self, code: u16, reason: &str) -> Result<(), NetError> {
+        check_close(code, reason)?;
         self.inner.close(code, reason).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn close_codes() {
+        assert!(check_close(1000, "bye").is_ok());
+        assert!(check_close(4000, "").is_ok());
+        for bad in [0, 999, 1004, 1005, 1006, 1015, 2999, 5000] {
+            assert!(check_close(bad, "").is_err(), "{bad}");
+        }
+        assert!(check_close(1000, &"x".repeat(124)).is_err());
     }
 }

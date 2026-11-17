@@ -21,18 +21,35 @@ use crate::error::NetError;
 /// Bound `Send + Sync` so callers can share a format across threads (e.g. parallel
 /// encode of many messages) without wrapping.
 pub trait Format: Send + Sync {
+    /// MIME type sent as `Content-Type`, if any.
     fn content_type(&self) -> Option<&'static str>;
 
+    /// Serialize `value`.
+    ///
+    /// # Errors
+    /// The format's serialization error.
     fn to_bytes<T: Serialize + ?Sized>(&self, value: &T) -> Result<Bytes, NetError>;
 
     /// Decode from an owned buffer (default: [`from_slice`](Self::from_slice)).
-    #[allow(clippy::wrong_self_convention)] // serde-style Format API, not a constructor
+    ///
+    /// # Errors
+    /// The format's decode error.
+    #[expect(
+        clippy::wrong_self_convention,
+        reason = "serde-style Format API, not a constructor"
+    )]
     fn from_bytes<T: DeserializeOwned>(&self, bytes: Bytes) -> Result<T, NetError> {
         self.from_slice(&bytes)
     }
 
     /// Prefer for zero-copy when `T` can borrow from `slice`.
-    #[allow(clippy::wrong_self_convention)] // serde-style Format API, not a constructor
+    ///
+    /// # Errors
+    /// The format's decode error.
+    #[expect(
+        clippy::wrong_self_convention,
+        reason = "serde-style Format API, not a constructor"
+    )]
     fn from_slice<'de, T: Deserialize<'de>>(&self, slice: &'de [u8]) -> Result<T, NetError>;
 }
 
@@ -56,21 +73,29 @@ impl<F: Format + ?Sized> Format for &F {
 /// Pair a value with a format for one-shot encode (request bodies, WS frames).
 #[derive(Debug, Clone, Copy)]
 pub struct Encoded<'a, T: ?Sized, F> {
+    /// Value to encode.
     pub value: &'a T,
+    /// Wire format.
     pub format: F,
 }
 
 impl<'a, T: Serialize + ?Sized, F: Format> Encoded<'a, T, F> {
+    /// Pair `value` with `format`.
     #[inline]
     pub const fn new(value: &'a T, format: F) -> Self {
         Self { value, format }
     }
 
+    /// The format's `Content-Type`.
     #[inline]
     pub fn content_type(&self) -> Option<&'static str> {
         self.format.content_type()
     }
 
+    /// Serialize the value.
+    ///
+    /// # Errors
+    /// The format's serialization error.
     #[inline]
     pub fn encode(&self) -> Result<Bytes, NetError> {
         self.format.to_bytes(self.value)
@@ -79,6 +104,10 @@ impl<'a, T: Serialize + ?Sized, F: Format> Encoded<'a, T, F> {
 
 /// Anything that can become an HTTP body + optional content-type.
 pub trait IntoBody {
+    /// Body bytes and optional `Content-Type`.
+    ///
+    /// # Errors
+    /// Encoding failure.
     fn into_body(self) -> Result<(Bytes, Option<&'static str>), NetError>;
 }
 
@@ -117,7 +146,7 @@ impl IntoBody for Text {
     }
 }
 
-impl<'a, T: Serialize + ?Sized, F: Format> IntoBody for Encoded<'a, T, F> {
+impl<T: Serialize + ?Sized, F: Format> IntoBody for Encoded<'_, T, F> {
     #[inline]
     fn into_body(self) -> Result<(Bytes, Option<&'static str>), NetError> {
         Ok((self.encode()?, self.content_type()))
@@ -126,6 +155,10 @@ impl<'a, T: Serialize + ?Sized, F: Format> IntoBody for Encoded<'a, T, F> {
 
 /// Pull a typed value out of body bytes with a format.
 pub trait FromBody: Sized {
+    /// Convert the collected body.
+    ///
+    /// # Errors
+    /// The bytes are not a valid `Self`.
     fn from_body(bytes: Bytes) -> Result<Self, NetError>;
 }
 
@@ -151,16 +184,18 @@ impl FromBody for Raw {
 }
 
 impl FromBody for Vec<u8> {
+    /// Reuses the allocation when the body is uniquely owned.
     #[inline]
     fn from_body(bytes: Bytes) -> Result<Self, NetError> {
-        Ok(bytes.to_vec())
+        Ok(Self::from(bytes))
     }
 }
 
 impl FromBody for String {
     #[inline]
     fn from_body(bytes: Bytes) -> Result<Self, NetError> {
-        Ok(Text::decode(bytes)?.into_string())
+        Self::from_utf8(Vec::from(bytes))
+            .map_err(|e| NetError::Protocol(format!("utf-8 body: {}", e.utf8_error())))
     }
 }
 
@@ -171,21 +206,25 @@ impl FromBody for String {
 pub struct Raw(pub Bytes);
 
 impl Raw {
+    /// Wrap bytes.
     #[inline]
     pub fn new(bytes: impl Into<Bytes>) -> Self {
         Self(bytes.into())
     }
 
+    /// Wrap static bytes.
     #[inline]
     pub fn from_static(bytes: &'static [u8]) -> Self {
         Self(Bytes::from_static(bytes))
     }
 
+    /// The bytes (refcount clone).
     #[inline]
     pub fn encode(&self) -> Bytes {
         self.0.clone()
     }
 
+    /// Wrap bytes (infallible).
     #[inline]
     pub fn decode(bytes: Bytes) -> Self {
         Self(bytes)
@@ -229,6 +268,7 @@ pub struct Text {
 }
 
 impl Text {
+    /// Static text.
     #[inline]
     pub fn from_static(s: &'static str) -> Self {
         Self {
@@ -236,33 +276,42 @@ impl Text {
         }
     }
 
+    /// Borrow as `&str`.
     #[inline]
     pub fn as_str(&self) -> &str {
         // SAFETY: constructed only from validated UTF-8 / `&str` / `String`.
         unsafe { std::str::from_utf8_unchecked(&self.bytes) }
     }
 
+    /// Underlying bytes.
     #[inline]
     pub fn into_bytes(self) -> Bytes {
         self.bytes
     }
 
+    /// Copy into a `String`.
     #[inline]
     pub fn into_string(self) -> String {
         self.as_str().to_owned()
     }
 
+    /// Borrow the bytes.
     #[inline]
     pub fn as_bytes(&self) -> &Bytes {
         &self.bytes
     }
 
+    /// Validate UTF-8 without copying.
+    ///
+    /// # Errors
+    /// [`NetError::Protocol`] for invalid UTF-8.
     pub fn decode(bytes: Bytes) -> Result<Self, NetError> {
         let _ = std::str::from_utf8(&bytes)
             .map_err(|e| NetError::Protocol(format!("utf-8 body: {e}")))?;
         Ok(Self { bytes })
     }
 
+    /// The bytes (refcount clone).
     #[inline]
     pub fn encode(&self) -> Bytes {
         self.bytes.clone()
@@ -343,8 +392,13 @@ impl From<Text> for Bytes {
 
 /// Incremental streaming frames (SSE, NDJSON, …).
 pub trait FrameDecoder {
+    /// Decoded item.
     type Frame;
 
+    /// Decode `chunk` into a fresh `Vec`.
+    ///
+    /// # Errors
+    /// Malformed or oversized input.
     fn push(&mut self, chunk: Bytes) -> Result<Vec<Self::Frame>, NetError> {
         let mut out = Vec::new();
         self.push_into(chunk, &mut out)?;
@@ -353,68 +407,17 @@ pub trait FrameDecoder {
 
     /// Append decoded frames into `out` (avoids an intermediate `Vec` when the
     /// caller already owns a buffer — e.g. draining on a worker thread).
+    ///
+    /// # Errors
+    /// Malformed or oversized input.
     fn push_into(&mut self, chunk: Bytes, out: &mut Vec<Self::Frame>) -> Result<(), NetError>;
 
+    /// End of input: flush or discard a partial frame.
+    ///
+    /// # Errors
+    /// The decoder rejects the trailing input.
     fn finish(&mut self) -> Result<Option<Self::Frame>, NetError> {
         Ok(None)
-    }
-}
-
-// —— WebSocket helpers ——————————————————————————————————————————————
-
-pub mod ws_codec {
-    use super::*;
-    use crate::ws::WsMessage;
-
-    #[inline]
-    pub fn text(value: impl Into<Text>) -> WsMessage {
-        let t: Text = value.into();
-        WsMessage::Text(t.into_bytes())
-    }
-
-    #[inline]
-    pub fn binary(bytes: Bytes) -> WsMessage {
-        WsMessage::Binary(bytes)
-    }
-
-    #[inline]
-    pub fn encode<T: Serialize + ?Sized, F: Format>(
-        value: &T,
-        format: &F,
-        as_binary: bool,
-    ) -> Result<WsMessage, NetError> {
-        let bytes = format.to_bytes(value)?;
-        Ok(if as_binary {
-            WsMessage::Binary(bytes)
-        } else {
-            WsMessage::Text(bytes)
-        })
-    }
-
-    #[inline]
-    pub fn decode<T: DeserializeOwned, F: Format>(
-        msg: WsMessage,
-        format: &F,
-    ) -> Result<T, NetError> {
-        let bytes = match msg {
-            WsMessage::Text(b) | WsMessage::Binary(b) => b,
-            other => {
-                return Err(NetError::Protocol(format!(
-                    "expected data websocket frame, got {other:?}"
-                )));
-            }
-        };
-        format.from_bytes(bytes)
-    }
-
-    #[inline]
-    pub fn as_text(msg: &WsMessage) -> Result<Text, NetError> {
-        match msg {
-            WsMessage::Text(b) | WsMessage::Binary(b) => Text::decode(b.clone()),
-            other => Err(NetError::Protocol(format!(
-                "expected data websocket frame, got {other:?}"
-            ))),
-        }
     }
 }
 
@@ -423,19 +426,19 @@ pub mod ws_codec {
 mod checks {
     use super::*;
 
-    pub fn text_roundtrip_zero_copy() {
+    pub(super) fn text_roundtrip_zero_copy() {
         let raw = Bytes::from_static(b"hello");
         let text = Text::decode(raw.clone()).unwrap();
-        assert!(text.as_str() == "hello");
+        assert_eq!(text.as_str(), "hello");
         assert!(text.as_bytes() == &raw);
         assert!(text.encode() == raw);
-        assert!(&*text == "hello");
+        assert_eq!(&*text, "hello");
     }
 
-    pub fn into_body_text() {
+    pub(super) fn into_body_text() {
         let (bytes, ct) = Text::from_static("x").into_body().unwrap();
         assert!(bytes.as_ref() == b"x");
-        assert!(ct == Some("text/plain; charset=utf-8"));
+        assert_eq!(ct, Some("text/plain; charset=utf-8"));
     }
 }
 

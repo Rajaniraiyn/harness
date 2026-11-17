@@ -1,0 +1,55 @@
+[package]
+name = "bench"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+description = "rt/net vs tokio/reqwest/ureq benchmark harness (one binary per system under test)"
+
+# Own workspace: excluded from the harness workspace so its deps and features never leak.
+[workspace]
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+allow_attributes_without_reason = "warn"
+undocumented_unsafe_blocks = "warn"
+cast_possible_truncation = "allow"
+cast_precision_loss = "allow"
+cast_sign_loss = "allow"
+missing_panics_doc = "allow"
+must_use_candidate = "allow"
+
+[dependencies]
+atomic-waker = "1"
+futures-core = { version = "0.3", default-features = false }
+# Systems under test (each bin links only its own).
+rt = { path = "../crates/rt" }
+net = { path = "../crates/net" }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "time"] }
+reqwest = { version = "0.13", features = ["stream"] }
+ureq = "3"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
+    "Win32_System_WindowsProgramming",
+] }
+
+# Same profile for every binary: sizes and startup are comparable.
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
+
+[[bin]]
+name = "bench"
+path = "src/main.rs"

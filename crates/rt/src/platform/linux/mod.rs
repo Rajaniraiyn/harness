@@ -1,13 +1,13 @@
-//! Linux: lazy thread pool + futex park + epoll reactor + timerfd driver.
+//! Linux and Android: lazy thread pool + epoll reactor + timerfd driver.
+//!
+//! Android shares the Linux kernel interfaces; I/O and timers live on one
+//! process epoll thread rather than per-thread `ALooper`s (pool workers never
+//! poll a looper, so fds added there would never fire).
 
-mod park;
-mod reactor;
-#[path = "../work_steal.rs"]
-mod steal;
-#[path = "../timerfd.rs"]
-mod timer;
+mod epoll;
+mod pool;
+mod timerfd;
 
-pub use park::OsPark;
-pub use reactor::{IoRegistration, RawIo};
-pub use steal::{PlatformBuilder, PlatformRuntime};
-pub use timer::Timer;
+pub(crate) use epoll::{OsIo, RawIo};
+pub(crate) use pool::OsScheduler;
+pub(crate) use timerfd::OsTimer;

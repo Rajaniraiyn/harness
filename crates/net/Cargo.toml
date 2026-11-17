@@ -2,6 +2,7 @@
 name = "net"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 description = "OS-native HTTP/WebSocket client"
 
 [lints]
@@ -9,10 +10,6 @@ workspace = true
 
 [package.metadata.kani]
 flags = "--output-format=terse"
-
-[features]
-default = []
-rt = ["dep:rt"]
 
 [dependencies]
 atomic-waker = { workspace = true }
@@ -22,7 +19,7 @@ http = { workspace = true }
 memchr = { workspace = true }
 qos = { workspace = true }
 serde = { workspace = true, features = ["std"] }
-rt = { workspace = true, optional = true }
+rt = { workspace = true }
 
 [target.'cfg(target_vendor = "apple")'.dependencies]
 block2 = { workspace = true }
@@ -50,9 +47,6 @@ objc2-foundation = { workspace = true, features = [
     "block2",
 ] }
 
-[target.'cfg(any(windows, target_os = "android"))'.dependencies]
-lease = { workspace = true }
-
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
@@ -69,14 +63,5 @@ ndk-context = { workspace = true }
 
 [dev-dependencies]
 futures-util = { workspace = true, features = ["std"] }
-rt = { workspace = true }
 serde = { workspace = true, features = ["std", "derive"] }
 serde_json = { workspace = true, features = ["std"] }
-
-[[example]]
-name = "rt_send"
-required-features = ["rt"]
-
-[[example]]
-name = "rt_parallel"
-required-features = ["rt"]

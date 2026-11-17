@@ -1,30 +1,33 @@
 //! Key events, as produced by the platform decoders.
 
-/// Modifier bits.
+/// Modifier bits held with a key.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Mods(u8);
 
 impl Mods {
+    /// No modifiers.
     pub const NONE: Self = Self(0);
+    /// Shift (folded into the character for printable keys).
     pub const SHIFT: Self = Self(1 << 0);
     /// Option on macOS, Alt elsewhere.
     pub const ALT: Self = Self(1 << 1);
+    /// Control.
     pub const CTRL: Self = Self(1 << 2);
     /// Cmd / Win — only when the terminal forwards it.
     pub const SUPER: Self = Self(1 << 3);
 
-    pub const fn empty() -> Self {
-        Self::NONE
-    }
-
+    /// True when no modifier is held.
     pub const fn is_empty(self) -> bool {
         self.0 == 0
     }
 
+    /// True when every bit of `other` is held.
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
     }
 
+    /// Both sets of modifiers.
+    #[must_use]
     pub const fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
     }
@@ -43,40 +46,59 @@ impl std::ops::BitOrAssign for Mods {
     }
 }
 
+/// Which key was pressed.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum KeyCode {
     /// A character. With [`Mods::CTRL`] this is the lowercase letter (`Ctrl+A` → `'a'`).
     Char(char),
+    /// Return / Enter.
     Enter,
+    /// Tab (Shift+Tab is `Tab` with [`Mods::SHIFT`]).
     Tab,
+    /// Backspace (delete left).
     Backspace,
+    /// Forward delete.
     Delete,
+    /// Arrow left.
     Left,
+    /// Arrow right.
     Right,
+    /// Arrow up.
     Up,
+    /// Arrow down.
     Down,
+    /// Page up.
     PageUp,
+    /// Page down.
     PageDown,
+    /// Home.
     Home,
+    /// End.
     End,
+    /// A lone Escape (not the start of a sequence).
     Esc,
     /// Pasted text (bracketed paste, or a burst of console input on Windows).
     /// Line endings are normalized to `\n`.
     Paste(String),
 }
 
+/// One decoded key press.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct KeyEvent {
+    /// The key.
     pub code: KeyCode,
+    /// Modifiers held with it.
     pub mods: Mods,
 }
 
 impl KeyEvent {
+    /// A key with modifiers.
     pub const fn new(code: KeyCode, mods: Mods) -> Self {
         Self { code, mods }
     }
 
+    /// A key with no modifiers.
     pub const fn plain(code: KeyCode) -> Self {
         Self::new(code, Mods::NONE)
     }

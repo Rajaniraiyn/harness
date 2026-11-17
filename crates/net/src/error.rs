@@ -2,37 +2,58 @@ use std::borrow::Cow;
 use std::error::Error;
 use std::fmt;
 use std::io;
-use std::num::NonZeroU16;
 
-const HTTP_500: NonZeroU16 = match NonZeroU16::new(500) {
-    Some(n) => n,
-    None => panic!("500 is non-zero"),
-};
+/// Which deadline expired.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum TimeoutPhase {
+    /// DNS + TCP/QUIC + TLS handshake ([`crate::Timeouts::connect`]).
+    Connect,
+    /// No bytes received for [`crate::Timeouts::idle`].
+    Idle,
+    /// Whole exchange, headers through body end ([`crate::Timeouts::total`]).
+    Total,
+}
 
-/// Normalized networking error across OS backends.
+/// Normalized networking error; every backend maps its native codes onto it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum NetError {
-    /// The operation timed out.
-    Timeout,
-    /// DNS resolution failed.
+    /// A deadline expired.
+    Timeout {
+        /// Which deadline.
+        phase: TimeoutPhase,
+    },
+    /// Host name resolution failed.
     Dns(String),
-    /// TLS / certificate failure.
+    /// No route / connection refused / reset before a response.
+    Connect(String),
+    /// TLS handshake or certificate failure.
     Tls(String),
-    /// Caller or OS cancelled the transfer.
+    /// More redirects than [`crate::Redirects::max`].
+    TooManyRedirects,
+    /// Buffered body exceeded `max_response_buffer` (or a `bytes_limited` cap).
+    BodyLimit(u64),
+    /// The caller dropped / cancelled the operation.
     Cancelled,
-    /// Offline / no route to host.
-    Offline(String),
-    /// HTTP status considered an error by policy (optional use by callers).
-    Status(NonZeroU16),
-    /// Invalid request (bad URL, method, header, …).
+    /// Invalid request (bad URL, method, header, option …).
     Invalid(String),
-    /// Platform backend / feature is not available on this target.
+    /// Not available on this target / OS version.
     Unsupported(&'static str),
-    /// Underlying I/O or OS error ([`io::ErrorKind`] + raw OS code preserved).
-    Io(IoError),
-    /// Protocol / framing error (WebSocket, SSE, etc.).
+    /// Malformed response, WebSocket or SSE framing.
     Protocol(String),
+    /// OS error carrying an `errno` / Win32 code.
+    Io(IoError),
+    /// Native-stack error code that is not an OS code (curl `CURLcode`,
+    /// `NSURLErrorDomain`, `HttpEngine` `NetworkException` …).
+    Backend {
+        /// Error domain, e.g. `"curl"` or `"NSURLErrorDomain"`.
+        domain: &'static str,
+        /// Native code within `domain`.
+        code: i64,
+        /// Native description.
+        message: String,
+    },
 }
 
 /// Cloneable snapshot of an [`io::Error`]: kind, raw OS code, message.
@@ -44,17 +65,19 @@ pub struct IoError {
 }
 
 impl IoError {
+    /// Kind derived from the OS code (or `Other`).
     #[inline]
     pub fn kind(&self) -> io::ErrorKind {
         self.kind
     }
 
-    /// Raw OS / backend code (`errno`, Win32 error, …) when known.
+    /// Raw `errno` / Win32 error when known.
     #[inline]
     pub fn raw_os_error(&self) -> Option<i32> {
         self.raw_os_error
     }
 
+    /// Context message supplied by the backend.
     #[inline]
     pub fn message(&self) -> &str {
         &self.message
@@ -72,16 +95,13 @@ impl fmt::Display for IoError {
 }
 
 impl NetError {
-    /// Build [`NetError::Status`] from a raw code (`0` maps to `500`).
+    /// Timeout in `phase`.
     #[inline]
-    pub const fn status(code: u16) -> Self {
-        match NonZeroU16::new(code) {
-            Some(c) => Self::Status(c),
-            None => Self::Status(HTTP_500),
-        }
+    pub const fn timeout(phase: TimeoutPhase) -> Self {
+        Self::Timeout { phase }
     }
 
-    /// Backend I/O failure without an OS code ([`io::ErrorKind::Other`]).
+    /// Backend failure without an OS code ([`io::ErrorKind::Other`]).
     #[inline]
     pub fn io(message: impl Into<Cow<'static, str>>) -> Self {
         Self::Io(IoError {
@@ -91,7 +111,8 @@ impl NetError {
         })
     }
 
-    /// OS failure with a raw code (`errno` / Win32); kind derived from the code.
+    /// OS failure with a raw `errno` (Unix) / Win32 code (Windows) — only
+    /// codes the current OS defines; native-stack codes use [`Self::backend`].
     #[inline]
     pub fn os(code: i32, context: impl Into<Cow<'static, str>>) -> Self {
         Self::Io(IoError {
@@ -100,21 +121,37 @@ impl NetError {
             message: context.into(),
         })
     }
+
+    /// Native-stack error that is not an OS code.
+    #[inline]
+    pub fn backend(domain: &'static str, code: i64, message: impl Into<String>) -> Self {
+        Self::Backend {
+            domain,
+            code,
+            message: message.into(),
+        }
+    }
 }
 
 impl fmt::Display for NetError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Timeout => f.write_str("request timed out"),
+            Self::Timeout { phase } => write!(f, "{phase:?} timeout"),
             Self::Dns(msg) => write!(f, "dns error: {msg}"),
+            Self::Connect(msg) => write!(f, "connect error: {msg}"),
             Self::Tls(msg) => write!(f, "tls error: {msg}"),
+            Self::TooManyRedirects => f.write_str("too many redirects"),
+            Self::BodyLimit(max) => write!(f, "response body exceeded {max} bytes"),
             Self::Cancelled => f.write_str("request cancelled"),
-            Self::Offline(msg) => write!(f, "offline: {msg}"),
-            Self::Status(code) => write!(f, "http status {code}"),
             Self::Invalid(msg) => write!(f, "invalid request: {msg}"),
             Self::Unsupported(what) => write!(f, "unsupported: {what}"),
-            Self::Io(err) => write!(f, "io error: {err}"),
             Self::Protocol(msg) => write!(f, "protocol error: {msg}"),
+            Self::Io(err) => write!(f, "io error: {err}"),
+            Self::Backend {
+                domain,
+                code,
+                message,
+            } => write!(f, "{message} ({domain} {code})"),
         }
     }
 }
@@ -124,7 +161,7 @@ impl Error for NetError {}
 impl From<io::Error> for NetError {
     fn from(err: io::Error) -> Self {
         if err.kind() == io::ErrorKind::TimedOut {
-            return Self::Timeout;
+            return Self::timeout(TimeoutPhase::Idle);
         }
         Self::Io(IoError {
             kind: err.kind(),
@@ -137,18 +174,19 @@ impl From<io::Error> for NetError {
 impl From<NetError> for io::Error {
     fn from(err: NetError) -> Self {
         let kind = match &err {
-            NetError::Timeout => io::ErrorKind::TimedOut,
+            NetError::Timeout { .. } => io::ErrorKind::TimedOut,
             NetError::Cancelled => io::ErrorKind::Interrupted,
             NetError::Invalid(_) => io::ErrorKind::InvalidInput,
             NetError::Unsupported(_) => io::ErrorKind::Unsupported,
-            NetError::Protocol(_) => io::ErrorKind::InvalidData,
+            NetError::Protocol(_) | NetError::BodyLimit(_) => io::ErrorKind::InvalidData,
+            NetError::Connect(_) => io::ErrorKind::ConnectionRefused,
             NetError::Io(e) => match e.raw_os_error {
-                Some(code) => return io::Error::from_raw_os_error(code),
+                Some(code) => return Self::from_raw_os_error(code),
                 None => e.kind,
             },
             _ => io::ErrorKind::Other,
         };
-        io::Error::new(kind, err)
+        Self::new(kind, err)
     }
 }
 
@@ -163,12 +201,18 @@ mod tests {
             NetError::Io(io) => assert_eq!(io.kind(), io::ErrorKind::ConnectionReset),
             other => panic!("{other:?}"),
         }
-        let e = NetError::os(2, "open");
-        let back: io::Error = e.into();
+        let back: io::Error = NetError::os(2, "open").into();
         assert_eq!(back.raw_os_error(), Some(2));
         assert!(matches!(
             NetError::from(io::Error::from(io::ErrorKind::TimedOut)),
-            NetError::Timeout
+            NetError::Timeout { .. }
         ));
+    }
+
+    #[test]
+    fn backend_codes_are_not_os_codes() {
+        let e = NetError::backend("curl", 7, "couldn't connect");
+        let back: io::Error = e.into();
+        assert_eq!(back.raw_os_error(), None);
     }
 }

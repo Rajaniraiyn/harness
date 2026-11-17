@@ -1,41 +1,63 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
+exclude = ["bench"]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.100"
 
 # Intentional lint policy: correctness + ownership hygiene over pedantic noise.
 # Crates opt in with `[lints] workspace = true`.
 [workspace.lints.rust]
+# BeautifulRust lints (github.com/morganlinton/BeautifulRust/lints), adapted:
+# FFI-heavy crates keep `as` casts (reviewed at each call site).
 unsafe_op_in_unsafe_fn = "forbid"
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)", "cfg(miri)"] }
+missing_debug_implementations = "warn"
+missing_docs = "warn"
+unreachable_pub = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
 
 [workspace.lints.clippy]
-# Ownership / UB surface — keep these loud.
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+# Panics: errors are returned; intentional panics carry a reason.
+unwrap_used = "warn"
+panic_in_result_fn = "warn"
+missing_panics_doc = "warn"
+missing_errors_doc = "warn"
+missing_assert_message = "warn"
+# Suppressions explain themselves and expire.
+allow_attributes = "warn"
+allow_attributes_without_reason = "warn"
+# Unsafe is justified, one op per block.
 undocumented_unsafe_blocks = "warn"
 multiple_unsafe_ops_per_block = "warn"
-# Useful simplifications.
-needless_pass_by_value = "warn"
+# API shape.
+fn_params_excessive_bools = "warn"
+struct_excessive_bools = "warn"
+clone_on_ref_ptr = "warn"
 redundant_clone = "warn"
-manual_ok_or = "warn"
-# Pedantic API noise — builders and OS shims intentionally skip blanket must_use.
-must_use_candidate = "allow"
-return_self_not_must_use = "allow"
-missing_errors_doc = "allow"
-missing_panics_doc = "allow"
-module_name_repetitions = "allow"
-doc_markdown = "allow"
-# FFI / OS sizes: casts are reviewed at the call site, not by blanket pedantic.
+rc_buffer = "warn"
+exhaustive_enums = "warn"
+# Idioms and leftovers.
+string_add = "warn"
+wildcard_imports = "warn"
+dbg_macro = "warn"
+todo = "warn"
+print_stdout = "warn"
+print_stderr = "warn"
+# FFI / OS sizes: handle, length and flag casts are reviewed at the call site.
 cast_possible_truncation = "allow"
 cast_possible_wrap = "allow"
 cast_sign_loss = "allow"
-# Struct knobs and OS option bags are explicit by design.
-struct_excessive_bools = "allow"
-wildcard_imports = "allow"
-uninlined_format_args = "allow"
-items_after_statements = "allow"
+# Noise.
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+module_inception = "allow"
+enum_glob_use = "allow"
 
 
 [workspace.dependencies]
@@ -67,7 +89,6 @@ unicode-width = "0.2"
 memchr = { version = "2", default-features = false, features = ["std"] }
 # Workspace crates
 input = { path = "crates/input" }
-lease = { path = "crates/lease" }
 qos = { path = "crates/qos" }
 net = { path = "crates/net" }
 rt = { path = "crates/rt" }
@@ -77,6 +98,7 @@ rt-macros = { path = "crates/rt-macros" }
 name = "harness"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 
 [lints]
 workspace = true

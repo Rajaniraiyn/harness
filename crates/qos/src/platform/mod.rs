@@ -11,13 +11,15 @@ mod linux;
 mod windows;
 
 #[cfg(target_vendor = "apple")]
-pub use apple::apply;
+pub(crate) use apple::apply;
 
 #[cfg(windows)]
-pub use windows::apply;
+pub(crate) use windows::apply;
+#[cfg(windows)]
+pub use windows::set_process;
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
-pub use linux::apply;
+pub(crate) use linux::apply;
 
 #[cfg(not(any(
     target_vendor = "apple",
@@ -25,6 +27,6 @@ pub use linux::apply;
     target_os = "linux",
     target_os = "android"
 )))]
-pub fn apply(_prev: Option<crate::Qos>, _qos: crate::Qos) -> std::io::Result<()> {
+pub(crate) fn apply(_prev: Option<crate::Qos>, _qos: crate::Qos) -> std::io::Result<()> {
     Ok(())
 }

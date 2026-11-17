@@ -9,9 +9,11 @@ use super::keys::{KeyCode, KeyEvent, Mods};
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Action {
+    /// Insert one character at the cursor.
     Insert(char),
     /// Insert text verbatim (paste).
     InsertText(String),
+    /// Insert a line break (multiline input).
     Newline,
     /// Submit the buffer (a trailing unescaped `\` continues onto a new line instead).
     Accept,
@@ -22,30 +24,51 @@ pub enum Action {
     /// Unix job control (Ctrl+Z): stop the process, repaint on resume.
     /// On Windows: end of input on an empty buffer, else ignored.
     Suspend,
+    /// Clear the screen and repaint at the top.
     ClearScreen,
+    /// One grapheme left.
     MoveLeft,
+    /// One grapheme right.
     MoveRight,
+    /// To the start of the previous word.
     MoveWordLeft,
+    /// To the end of the next word.
     MoveWordRight,
+    /// To the start of the current row.
     MoveLineStart,
+    /// To the end of the current row.
     MoveLineEnd,
     /// Up a row; on the first row, previous history entry.
     MoveUp,
     /// Down a row; on the last row, next history entry.
     MoveDown,
+    /// Up by a screenful of rows.
     PageUp,
+    /// Down by a screenful of rows.
     PageDown,
+    /// To the start of the buffer.
     MoveBufStart,
+    /// To the end of the buffer.
     MoveBufEnd,
+    /// Delete the grapheme before the cursor.
     DeleteLeft,
+    /// Delete the grapheme at the cursor.
     DeleteRight,
+    /// Delete back to the start of the previous word.
     DeleteWordLeft,
+    /// Delete forward to the end of the next word.
     DeleteWordRight,
+    /// Delete back to the start of the row.
     DeleteToLineStart,
+    /// Delete forward to the end of the row.
     DeleteToLineEnd,
+    /// Previous history entry.
     HistoryPrev,
+    /// Next history entry (or the draft being edited).
     HistoryNext,
+    /// Ask [`Helper::complete`](crate::Helper::complete) for a completion.
     Complete,
+    /// Do nothing.
     Ignore,
 }
 
@@ -55,9 +78,9 @@ const SUPER_ENTER_ACCEPTS: bool = cfg!(target_os = "macos");
 const CTRL_VERTICAL_IS_HISTORY: bool = !cfg!(windows);
 
 /// The built-in key map.
-pub fn default_action(key: &KeyEvent) -> Action {
-    if let KeyCode::Paste(s) = &key.code {
-        return Action::InsertText(s.clone());
+pub fn default_action(key: KeyEvent) -> Action {
+    if let KeyCode::Paste(s) = key.code {
+        return Action::InsertText(s);
     }
     let m = key.mods;
     if m.contains(Mods::CTRL)
@@ -128,12 +151,10 @@ fn ctrl_chord(code: &KeyCode) -> Action {
         KeyCode::Enter => Action::Newline,
         KeyCode::Backspace => Action::DeleteWordLeft,
         KeyCode::Delete => Action::DeleteWordRight,
-        KeyCode::Home => Action::MoveBufStart,
-        KeyCode::End => Action::MoveBufEnd,
         KeyCode::Up if CTRL_VERTICAL_IS_HISTORY => Action::HistoryPrev,
         KeyCode::Down if CTRL_VERTICAL_IS_HISTORY => Action::HistoryNext,
-        KeyCode::Up => Action::MoveBufStart,
-        KeyCode::Down => Action::MoveBufEnd,
+        KeyCode::Home | KeyCode::Up => Action::MoveBufStart,
+        KeyCode::End | KeyCode::Down => Action::MoveBufEnd,
         _ => Action::Ignore,
     }
 }
@@ -188,7 +209,7 @@ mod tests {
     use super::*;
 
     fn act(code: KeyCode, mods: Mods) -> Action {
-        default_action(&KeyEvent::new(code, mods))
+        default_action(KeyEvent::new(code, mods))
     }
 
     #[test]

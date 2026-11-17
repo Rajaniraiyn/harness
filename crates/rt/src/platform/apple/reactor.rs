@@ -1,53 +1,58 @@
-//! I/O readiness via `dispatch_source` read/write sources (dispatch2).
+//! I/O readiness via GCD read / write sources on the runtime's `QoS` queue.
 //!
 //! GCD fd sources are level-triggered. Each source suspends itself after
-//! firing and `clear_ready` (after `WouldBlock`) resumes it, so readiness is
-//! edge-style like [`RegReady`] and an unread fd never spins a GCD thread.
+//! firing (reporting its direction disarmed) and core's re-arm resumes it, so
+//! an unread fd never spins a GCD thread and an idle registration costs nothing.
 
 use std::ffi::c_void;
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::task::{Context, Poll};
 
 use dispatch2::{
-    _dispatch_source_type_read, _dispatch_source_type_write, DispatchObject, DispatchQueue,
-    DispatchRetained, DispatchSource, GlobalQueueIdentifier,
+    _dispatch_source_type_read, _dispatch_source_type_write, DispatchObject, DispatchRetained,
+    DispatchSource, dispatch_source_type_t,
 };
-use lease::ArcCtx;
+use qos::Qos;
 
-use crate::io::{Interest, Ready, ReadyEvent, RegReady};
+use super::global_queue;
+use crate::io::Ready;
+use crate::platform::{Interest, IoSource, RegReady};
 
-pub type RawIo = std::os::fd::RawFd;
+/// POSIX file descriptor.
+pub(crate) type RawIo = std::os::fd::RawFd;
 
 const ACTIVE: u8 = 0;
 const SUSPENDED: u8 = 1;
 const DROPPED: u8 = 2;
 
+#[derive(Debug)]
 struct Dir {
     source: Option<DispatchRetained<DispatchSource>>,
     state: AtomicU8,
     bit: u8,
 }
 
+/// Context of both sources (one strong count each, reclaimed by its cancel handler).
+#[derive(Debug)]
 struct Shared {
-    ready: RegReady,
+    ready: Arc<RegReady>,
     dirs: [Dir; 2],
 }
 
-pub struct IoRegistration {
+/// One fd's read and/or write dispatch sources.
+#[derive(Debug)]
+pub(crate) struct OsIo {
     shared: Arc<Shared>,
 }
 
-impl IoRegistration {
-    pub fn new(fd: RawIo, interest: Interest) -> io::Result<Self> {
+impl IoSource for OsIo {
+    fn new(fd: RawIo, interest: Interest, ready: &Arc<RegReady>, qos: Qos) -> io::Result<Self> {
         if fd < 0 {
-            return Err(io::Error::from_raw_os_error(libc_ebadf()));
+            return Err(io::Error::from_raw_os_error(libc::EBADF));
         }
-        let queue = DispatchQueue::global_queue(GlobalQueueIdentifier::QualityOfService(
-            dispatch2::DispatchQoS::Default,
-        ));
-        let make = |want: Interest, ty: dispatch2::dispatch_source_type_t, bit: Ready| Dir {
+        let queue = global_queue(qos);
+        let make = |want: Interest, ty: dispatch_source_type_t, bit: Ready| Dir {
             // SAFETY: valid fd + source type; the source starts suspended.
             source: interest
                 .contains(want)
@@ -56,7 +61,7 @@ impl IoRegistration {
             bit: bit.bits(),
         };
         let shared = Arc::new(Shared {
-            ready: RegReady::new(),
+            ready: Arc::clone(ready),
             dirs: [
                 make(
                     Interest::READABLE,
@@ -72,8 +77,10 @@ impl IoRegistration {
         });
         for (i, dir) in shared.dirs.iter().enumerate() {
             let Some(src) = &dir.source else { continue };
-            let ctx = ArcCtx::leak(Arc::clone(&shared)).cast::<c_void>();
-            // SAFETY: one ArcCtx lease per source; reclaimed by its cancel handler.
+            let ctx = Arc::into_raw(Arc::clone(&shared))
+                .cast_mut()
+                .cast::<c_void>();
+            // SAFETY: one strong count per source; reclaimed by its cancel handler.
             unsafe { src.set_context(ctx) };
             src.set_event_handler_f(if i == 0 { fired::<0> } else { fired::<1> });
             src.set_cancel_handler_f(canceled);
@@ -82,18 +89,9 @@ impl IoRegistration {
         Ok(Self { shared })
     }
 
-    pub fn poll_ready(
-        &self,
-        cx: &mut Context<'_>,
-        interest: Interest,
-    ) -> Poll<io::Result<ReadyEvent>> {
-        self.shared.ready.poll(cx, interest)
-    }
-
-    pub fn clear_ready(&self, ev: ReadyEvent) {
-        self.shared.ready.clear(ev);
+    fn arm(&self, interest: Interest) -> io::Result<()> {
         for dir in &self.shared.dirs {
-            if ev.ready().bits() & dir.bit != 0
+            if interest.bits() & dir.bit != 0
                 && let Some(src) = &dir.source
                 && dir
                     .state
@@ -103,17 +101,14 @@ impl IoRegistration {
                 src.resume();
             }
         }
+        Ok(())
     }
 }
 
-const fn libc_ebadf() -> i32 {
-    9
-}
-
 extern "C" fn fired<const D: usize>(ctx: *mut c_void) {
-    // SAFETY: ctx is this source's lease; GCD runs the cancel handler (reclaim)
+    // SAFETY: ctx holds a strong count; GCD runs the cancel handler (reclaim)
     // only after the last event handler returns.
-    let shared = unsafe { ArcCtx::as_ref(ctx.cast_const().cast::<Shared>()) };
+    let shared = unsafe { &*ctx.cast_const().cast::<Shared>() };
     let dir = &shared.dirs[D];
     if let Some(src) = &dir.source {
         src.suspend();
@@ -126,15 +121,15 @@ extern "C" fn fired<const D: usize>(ctx: *mut c_void) {
             src.resume();
         }
     }
-    shared.ready.mark(dir.bit);
+    shared.ready.mark(dir.bit, dir.bit);
 }
 
 extern "C" fn canceled(ctx: *mut c_void) {
-    // SAFETY: matching ArcCtx::leak; GCD runs this once after event handlers drain.
-    drop(unsafe { ArcCtx::from_raw(ctx.cast::<Shared>()) }.reclaim());
+    // SAFETY: matching `Arc::into_raw`; GCD runs this once after event handlers drain.
+    drop(unsafe { Arc::from_raw(ctx.cast_const().cast::<Shared>()) });
 }
 
-impl Drop for IoRegistration {
+impl Drop for OsIo {
     fn drop(&mut self) {
         for dir in &self.shared.dirs {
             if let Some(src) = &dir.source {

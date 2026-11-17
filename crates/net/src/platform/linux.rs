@@ -1,7 +1,7 @@
 //! libcurl backend (`dlopen`, no link-time dependency).
 //!
 //! One curl multi handle per [`PlatformClient`], driven by a single reactor
-//! thread started on first use. HTTP transfers and WebSockets
+//! thread started on first use. HTTP transfers and WebSocket upgrades
 //! (`CONNECT_ONLY=2` + `curl_ws_*`, socket readiness via `curl_multi_poll`
 //! extra fds) share it. Other threads never touch easy / multi handles; they
 //! post a [`Cmd`] and call `curl_multi_wakeup` (documented thread-safe).
@@ -13,24 +13,30 @@ use std::ffi::{CStr, CString, c_char, c_int, c_long, c_short, c_uint, c_void};
 use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread::{self, JoinHandle};
 
 use bytes::{Bytes, BytesMut};
-use http::HeaderMap;
+use http::{HeaderMap, Version};
 use libloading::Library;
-use qos::BuilderExt;
 
-use crate::error::NetError;
-use crate::options::{ClientOptions, HttpVersionPref, ProxyOptions};
-use crate::reactor::{BodyControl, BodyStream, ChunkSender, StreamLimits};
-use crate::request::Request;
-use crate::response::{HttpVersion, Response};
-use crate::util::{
-    Oneshot, OneshotSender, ResponseMeta, append_header_line, lock, parse_status_line,
-    request_body, status_or_500,
-};
-use crate::ws::{WsConnection, WsMessage};
+use super::{Prepared, millis};
+use crate::error::{NetError, TimeoutPhase};
+use crate::options::{ClientOptions, HttpVersionPref};
+use crate::policy::ProxyOptions;
+use crate::reactor::{BodyControl, ChunkSender, Pushed};
+use crate::response::Head;
+use crate::util::{append_header_line, oneshot, parse_status_line};
+use crate::ws::WsMessage;
+
+/// curl decodes only when we set `ACCEPT_ENCODING`.
+pub(crate) const ALWAYS_DECODES: bool = false;
+
+/// First TCP keepalive probe / probe interval (seconds).
+const KEEPALIVE_IDLE_SECS: c_long = 120;
+
+/// Reactor thread stack: curl + TLS callbacks are shallow.
+const REACTOR_STACK: usize = 512 * 1024;
 
 // —— FFI surface ———————————————————————————————————————————————————————
 
@@ -66,6 +72,9 @@ const CURLOPT_SHARE: c_int = 10100;
 const CURLOPT_ACCEPT_ENCODING: c_int = 10102;
 const CURLOPT_PRIVATE: c_int = 10103;
 const CURLOPT_NOPROXY: c_int = 10177;
+const CURLOPT_LOW_SPEED_LIMIT: c_int = 19;
+const CURLOPT_LOW_SPEED_TIME: c_int = 20;
+const CURLOPT_CONNECTTIMEOUT_MS: c_int = 156;
 const CURLOPT_WRITEFUNCTION: c_int = 20011;
 const CURLOPT_HEADERFUNCTION: c_int = 20079;
 const CURLOPT_POSTFIELDSIZE_LARGE: c_int = 30120;
@@ -80,8 +89,9 @@ const CURLOPT_SSL_VERIFYHOST: c_int = 81;
 const CURLOPT_HTTP_VERSION: c_int = 84;
 const CURLOPT_NOSIGNAL: c_int = 99;
 const CURLOPT_CONNECT_ONLY: c_int = 141;
-const CURLOPT_TIMEOUT_MS: c_int = 155;
 const CURLOPT_TCP_KEEPALIVE: c_int = 213;
+const CURLOPT_TCP_KEEPIDLE: c_int = 214;
+const CURLOPT_TCP_KEEPINTVL: c_int = 215;
 const CURLOPT_PIPEWAIT: c_int = 237;
 const CURLOPT_SUPPRESS_CONNECT_HEADERS: c_int = 265;
 
@@ -90,6 +100,7 @@ const CURLINFO_RESPONSE_CODE: c_int = 0x20_0000 + 2;
 const CURLINFO_OS_ERRNO: c_int = 0x20_0000 + 25;
 const CURLINFO_HTTP_VERSION: c_int = 0x20_0000 + 46;
 const CURLINFO_ACTIVESOCKET: c_int = 0x50_0000 + 44;
+const CURLINFO_CONNECT_TIME_T: c_int = 0x60_0000 + 51;
 
 const CURL_GLOBAL_DEFAULT: c_long = 3;
 const CURL_VERSION_HTTP2: c_int = 1 << 16;
@@ -104,7 +115,7 @@ const CURL_ERROR_SIZE: usize = 256;
 
 const CURL_WRITEFUNC_PAUSE: usize = 0x1000_0001;
 const CURLPAUSE_CONT: c_int = 0;
-const CURLMOPT_MAXCONNECTS: c_int = 6;
+const CURLMOPT_MAX_HOST_CONNECTIONS: c_int = 7;
 const CURLMSG_DONE: c_int = 1;
 const CURLSHOPT_SHARE: c_int = 1;
 const CURL_LOCK_DATA_COOKIE: c_long = 2;
@@ -117,6 +128,7 @@ const CURLE_UNSUPPORTED_PROTOCOL: CurlCode = 1;
 const CURLE_URL_MALFORMAT: CurlCode = 3;
 const CURLE_COULDNT_RESOLVE_PROXY: CurlCode = 5;
 const CURLE_COULDNT_RESOLVE_HOST: CurlCode = 6;
+const CURLE_COULDNT_CONNECT: CurlCode = 7;
 const CURLE_WRITE_ERROR: CurlCode = 23;
 const CURLE_OPERATION_TIMEDOUT: CurlCode = 28;
 const CURLE_SSL_CONNECT_ERROR: CurlCode = 35;
@@ -299,20 +311,16 @@ impl Api {
         unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
     }
 
-    fn http_version(&self, pref: HttpVersionPref) -> c_long {
-        match pref {
-            HttpVersionPref::Auto => CURL_HTTP_VERSION_NONE,
-            HttpVersionPref::Http1 => CURL_HTTP_VERSION_1_1,
-            HttpVersionPref::Http2 if self.features & CURL_VERSION_HTTP2 != 0 => {
-                CURL_HTTP_VERSION_2TLS
-            }
-            HttpVersionPref::Http3 if self.features & CURL_VERSION_HTTP3 != 0 => {
-                CURL_HTTP_VERSION_3
-            }
-            HttpVersionPref::Http3 if self.features & CURL_VERSION_HTTP2 != 0 => {
-                CURL_HTTP_VERSION_2TLS
-            }
-            _ => CURL_HTTP_VERSION_NONE,
+    /// `CURL_HTTP_VERSION_3` = h3 raced against TCP with fallback.
+    fn http_version(&self, pref: HttpVersionPref, req: &Prepared) -> c_long {
+        if pref == HttpVersionPref::Http1 {
+            CURL_HTTP_VERSION_1_1
+        } else if req.h3 && self.features & CURL_VERSION_HTTP3 != 0 {
+            CURL_HTTP_VERSION_3
+        } else if self.features & CURL_VERSION_HTTP2 != 0 {
+            CURL_HTTP_VERSION_2TLS
+        } else {
+            CURL_HTTP_VERSION_NONE
         }
     }
 }
@@ -321,14 +329,16 @@ fn check(api: &Api, code: CurlCode) -> Result<(), NetError> {
     if code == CURLE_OK {
         Ok(())
     } else {
-        Err(map_code(code, api.strerror(code), 0))
+        Err(map_code(code, api.strerror(code), 0, TimeoutPhase::Connect))
     }
 }
 
-fn map_code(code: CurlCode, msg: String, os_errno: c_long) -> NetError {
+/// `phase`: which deadline a curl timeout means here (curl reports one code).
+fn map_code(code: CurlCode, msg: String, os_errno: c_long, phase: TimeoutPhase) -> NetError {
     match code {
-        CURLE_OPERATION_TIMEDOUT => NetError::Timeout,
+        CURLE_OPERATION_TIMEDOUT => NetError::timeout(phase),
         CURLE_COULDNT_RESOLVE_HOST | CURLE_COULDNT_RESOLVE_PROXY => NetError::Dns(msg),
+        CURLE_COULDNT_CONNECT => NetError::Connect(msg),
         CURLE_SSL_CONNECT_ERROR
         | CURLE_PEER_FAILED_VERIFICATION
         | 58
@@ -342,9 +352,9 @@ fn map_code(code: CurlCode, msg: String, os_errno: c_long) -> NetError {
         | 98 => NetError::Tls(msg),
         CURLE_ABORTED_BY_CALLBACK | CURLE_WRITE_ERROR => NetError::Cancelled,
         CURLE_UNSUPPORTED_PROTOCOL | CURLE_URL_MALFORMAT => NetError::Invalid(msg),
-        CURLE_TOO_MANY_REDIRECTS => NetError::Protocol(msg),
+        CURLE_TOO_MANY_REDIRECTS => NetError::TooManyRedirects,
         _ if os_errno != 0 => NetError::os(os_errno as i32, msg),
-        _ => NetError::io(msg),
+        _ => NetError::backend("curl", i64::from(code), msg),
     }
 }
 
@@ -413,9 +423,36 @@ impl Easy {
         })
     }
 
-    fn timeout(&self, timeout: std::time::Duration) -> Result<(), NetError> {
-        let ms = timeout.as_millis().clamp(1, c_long::MAX as u128) as c_long;
-        self.long(CURLOPT_TIMEOUT_MS, ms)
+    /// Native connect + idle deadlines (the total deadline is core-enforced).
+    fn timeouts(&self, t: crate::Timeouts) -> Result<(), NetError> {
+        if let Some(d) = t.connect {
+            self.long(
+                CURLOPT_CONNECTTIMEOUT_MS,
+                millis(d, i32::MAX as u64) as c_long,
+            )?;
+        }
+        if let Some(d) = t.idle {
+            // Abort when < 1 byte/s arrives for `idle` (whole seconds).
+            self.long(CURLOPT_LOW_SPEED_LIMIT, 1)?;
+            self.long(
+                CURLOPT_LOW_SPEED_TIME,
+                millis(d, i32::MAX as u64).div_ceil(1000) as c_long,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Idle once the transport was up, else connect.
+    fn timeout_phase(&self) -> TimeoutPhase {
+        let mut us: i64 = 0;
+        // SAFETY: CURLINFO_OFF_T query writes one `curl_off_t`.
+        let rc =
+            unsafe { (self.api.easy_getinfo)(self.raw(), CURLINFO_CONNECT_TIME_T, &raw mut us) };
+        if rc == CURLE_OK && us > 0 {
+            TimeoutPhase::Idle
+        } else {
+            TimeoutPhase::Connect
+        }
     }
 
     /// Attach the client's share handle. Reactor thread only: without lock
@@ -430,52 +467,51 @@ impl Easy {
     fn info_long(&self, info: c_int) -> c_long {
         let mut v: c_long = 0;
         // SAFETY: CURLINFO_LONG query writes one `long`.
-        let _ = unsafe { (self.api.easy_getinfo)(self.raw(), info, &mut v as *mut c_long) };
+        let _ = unsafe { (self.api.easy_getinfo)(self.raw(), info, &raw mut v) };
         v
     }
 
     fn active_socket(&self) -> Option<Socket> {
         let mut s: Socket = -1;
         // SAFETY: CURLINFO_ACTIVESOCKET writes one `curl_socket_t` (int on Linux).
-        let rc = unsafe {
-            (self.api.easy_getinfo)(self.raw(), CURLINFO_ACTIVESOCKET, &mut s as *mut Socket)
-        };
+        let rc = unsafe { (self.api.easy_getinfo)(self.raw(), CURLINFO_ACTIVESOCKET, &raw mut s) };
         (rc == CURLE_OK && s >= 0).then_some(s)
     }
 
-    fn http_version(&self) -> HttpVersion {
+    fn http_version(&self) -> Option<Version> {
         match self.info_long(CURLINFO_HTTP_VERSION) {
-            1 => HttpVersion::Http10,
-            2 => HttpVersion::Http11,
-            3 => HttpVersion::Http2,
-            30 => HttpVersion::Http3,
-            _ => HttpVersion::Unknown,
+            1 => Some(Version::HTTP_10),
+            2 => Some(Version::HTTP_11),
+            3 => Some(Version::HTTP_2),
+            30 => Some(Version::HTTP_3),
+            _ => None,
         }
     }
 
-    fn set_proxy(&self, proxy: &ProxyOptions, url: &str) -> Result<(), NetError> {
+    fn set_proxy(&self, proxy: &ProxyOptions, target: &http::Uri) -> Result<(), NetError> {
         match proxy {
-            ProxyOptions::System => Ok(()), // curl honours *_proxy env vars
-            ProxyOptions::None => self.str(CURLOPT_PROXY, c""),
-            ProxyOptions::Custom {
-                http,
-                https,
-                bypass,
-            } => {
-                let secure = url.starts_with("https:") || url.starts_with("wss:");
-                let chosen = if secure {
-                    https.as_ref().or(http.as_ref())
-                } else {
-                    http.as_ref()
+            ProxyOptions::Custom(c) => {
+                let Some(p) = c.for_target(target) else {
+                    return Ok(());
                 };
-                if let Some(p) = chosen {
-                    self.str(CURLOPT_PROXY, &cstring(p, "proxy")?)?;
-                }
-                if let Some(b) = bypass {
-                    self.str(CURLOPT_NOPROXY, &cstring(b, "proxy bypass")?)?;
+                self.str(CURLOPT_PROXY, &cstring(&format!("http://{p}"), "proxy")?)?;
+                // curl syntax: `host`, `.domain` (subdomains); `<local>` has no equivalent.
+                let bypass: Vec<&str> = c
+                    .bypass
+                    .iter()
+                    .filter(|b| &***b != "<local>")
+                    .map(|b| b.strip_prefix('*').unwrap_or(b))
+                    .collect();
+                if !bypass.is_empty() {
+                    self.str(
+                        CURLOPT_NOPROXY,
+                        &cstring(&bypass.join(","), "proxy bypass")?,
+                    )?;
                 }
                 Ok(())
             }
+            ProxyOptions::None => self.str(CURLOPT_PROXY, c""),
+            _ => Ok(()), // System: curl honours *_proxy env vars
         }
     }
 }
@@ -508,9 +544,7 @@ impl SList {
         }
     }
 
-    fn append(&mut self, line: &[u8]) -> Result<(), NetError> {
-        let line =
-            CString::new(line).map_err(|_| NetError::Invalid("header contains NUL".into()))?;
+    fn append(&mut self, line: &CStr) -> Result<(), NetError> {
         // SAFETY: curl copies `line`; returns the new head or null on OOM.
         let head = unsafe { (self.api.slist_append)(self.raw, line.as_ptr()) };
         if head.is_null() {
@@ -523,7 +557,7 @@ impl SList {
     /// `name: value` lines; empty values use curl's `name;` syntax.
     fn from_headers(api: &'static Api, headers: &HeaderMap) -> Result<Self, NetError> {
         let mut list = Self::new(api);
-        let mut line = Vec::with_capacity(64);
+        let mut line = Vec::with_capacity(128);
         for (name, value) in headers {
             line.clear();
             line.extend_from_slice(name.as_str().as_bytes());
@@ -533,7 +567,10 @@ impl SList {
                 line.extend_from_slice(b": ");
                 line.extend_from_slice(value.as_bytes());
             }
-            list.append(&line)?;
+            line.push(0);
+            let line = CStr::from_bytes_with_nul(&line)
+                .map_err(|_| NetError::Invalid("header contains NUL".into()))?;
+            list.append(line)?;
         }
         Ok(list)
     }
@@ -570,11 +607,15 @@ struct Handle {
 }
 
 impl Handle {
+    fn wake(&self) -> MutexGuard<'_, Option<MultiPtr>> {
+        self.wake.lock().expect("curl wake lock poisoned")
+    }
+
     fn post(&self, cmd: Cmd) -> Result<(), NetError> {
         self.cmd
             .send(cmd)
             .map_err(|_| NetError::io("curl reactor stopped"))?;
-        if let Some(m) = *lock(&self.wake) {
+        if let Some(m) = *self.wake() {
             // SAFETY: multi is alive while `wake` is Some (checked under the lock).
             let _ = unsafe { (self.api.multi_wakeup)(m.0.as_ptr()) };
         }
@@ -594,8 +635,8 @@ enum Cmd {
 }
 
 enum WsOp {
-    Send(Bytes, c_uint, OneshotSender<()>),
-    Recv(OneshotSender<WsMessage>),
+    Send(Bytes, c_uint, oneshot::Sender<()>),
+    Recv(oneshot::Sender<WsMessage>),
 }
 
 /// [`BodyControl`] for curl transfers: only posts commands to the reactor.
@@ -620,32 +661,36 @@ impl BodyControl for Control {
 // —— HTTP transfer ————————————————————————————————————————————————————
 
 struct Transfer {
-    /// First field: dropped (curl_easy_cleanup) before the buffers it points at.
+    /// First field: dropped (`curl_easy_cleanup`) before the buffers it points at.
     easy: Easy,
     id: usize,
-    _headers: SList,
-    /// CURLOPT_POSTFIELDS points into this (not copied by curl).
-    _body: Option<Bytes>,
+    req_headers: SList,
+    /// `CURLOPT_POSTFIELDS` points into this (not copied by curl).
+    req_body: Option<Bytes>,
     tx: ChunkSender,
-    meta: Option<OneshotSender<ResponseMeta>>,
+    /// Final head not delivered yet.
+    head_pending: bool,
     resp_headers: HeaderMap,
     status: Option<u16>,
-    follow: bool,
-    /// write_cb returned CURL_WRITEFUNC_PAUSE.
+    redirects: crate::Redirects,
+    /// `write_cb` returned `CURL_WRITEFUNC_PAUSE`.
     curl_paused: bool,
     errbuf: [c_char; CURL_ERROR_SIZE],
 }
 
 impl Transfer {
-    fn finalize_meta(&mut self) {
-        let Some(meta) = self.meta.take() else {
+    fn finalize_head(&mut self) {
+        if !std::mem::take(&mut self.head_pending) {
             return;
-        };
+        }
         let code = self
             .status
             .unwrap_or_else(|| self.easy.info_long(CURLINFO_RESPONSE_CODE) as u16);
         let headers = std::mem::take(&mut self.resp_headers);
-        meta.complete(Ok((status_or_500(code), headers, self.easy.http_version())));
+        match Head::new(code, headers, self.easy.http_version()) {
+            Ok(head) => self.tx.respond(head),
+            Err(e) => self.tx.fail(e),
+        }
     }
 
     fn error(&self, code: CurlCode) -> NetError {
@@ -656,25 +701,17 @@ impl Transfer {
         } else {
             detail.to_string_lossy().into_owned()
         };
-        map_code(code, msg, self.easy.info_long(CURLINFO_OS_ERRNO))
+        let errno = self.easy.info_long(CURLINFO_OS_ERRNO);
+        map_code(code, msg, errno, self.easy.timeout_phase())
     }
 
     fn finish(&mut self, result: CurlCode) {
         if result == CURLE_OK {
-            self.finalize_meta();
+            self.finalize_head();
             self.tx.close();
-        } else if self.tx.is_closed() {
-            self.abort(NetError::Cancelled);
-        } else {
-            self.abort(self.error(result));
+        } else if !self.tx.is_closed() {
+            self.tx.fail(self.error(result));
         }
-    }
-
-    fn abort(&mut self, err: NetError) {
-        if let Some(meta) = self.meta.take() {
-            meta.complete(Err(err.clone()));
-        }
-        self.tx.fail(err);
     }
 }
 
@@ -706,11 +743,11 @@ impl Drop for TransferBox {
 }
 
 /// Is this header block the final response (not 1xx / a redirect curl follows)?
-fn is_final_block(code: u16, headers: &HeaderMap, follow: bool) -> bool {
+fn is_final_block(code: u16, headers: &HeaderMap, redirects: crate::Redirects) -> bool {
     if code < 200 {
         return false;
     }
-    !(follow
+    !(redirects.follows()
         && (300..400).contains(&code)
         && code != 304
         && headers.contains_key(http::header::LOCATION))
@@ -727,20 +764,21 @@ unsafe extern "C" fn write_cb(
     let total = size.saturating_mul(nmemb);
     // SAFETY: reactor thread inside curl_multi_*; no other reference is live.
     let t = unsafe { &mut *userdata.cast::<Transfer>() };
-    if t.tx.is_closed() {
-        return 0; // consumer gone / over limit → CURLE_WRITE_ERROR aborts
-    }
-    if t.tx.is_paused() {
-        t.curl_paused = true;
-        return CURL_WRITEFUNC_PAUSE;
-    }
-    t.finalize_meta();
-    if total > 0 {
+    t.finalize_head();
+    let data = if total == 0 {
+        &[][..]
+    } else {
         // SAFETY: curl passes `total` readable bytes.
-        let data = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), total) };
-        t.tx.push_slice(data);
+        unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), total) }
+    };
+    match t.tx.try_push_slice(data) {
+        Pushed::Queued => total,
+        Pushed::Paused => {
+            t.curl_paused = true;
+            CURL_WRITEFUNC_PAUSE
+        }
+        Pushed::Closed => 0, // consumer gone / over limit → CURLE_WRITE_ERROR aborts
     }
-    total
 }
 
 /// # Safety
@@ -754,16 +792,16 @@ unsafe extern "C" fn header_cb(
     let total = size.saturating_mul(nmemb);
     // SAFETY: reactor thread inside curl_multi_*; no other reference is live.
     let t = unsafe { &mut *userdata.cast::<Transfer>() };
-    if t.meta.is_none() || total == 0 {
+    if !t.head_pending || total == 0 {
         return total; // trailers after the body, or nothing
     }
     // SAFETY: curl passes `total` readable bytes.
     let line = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), total) };
     if line == b"\r\n" || line == b"\n" {
         if t.status
-            .is_some_and(|c| is_final_block(c, &t.resp_headers, t.follow))
+            .is_some_and(|c| is_final_block(c, &t.resp_headers, t.redirects))
         {
-            t.finalize_meta();
+            t.finalize_head();
         }
     } else if let Some(code) = parse_status_line(line) {
         // New response (1xx, redirect hop, final) — start over.
@@ -787,7 +825,7 @@ struct Ws {
 enum WsState {
     Connecting {
         _headers: SList,
-        reply: OneshotSender<WsConnection>,
+        reply: oneshot::Sender<PlatformWebSocket>,
         handle: Arc<Handle>,
     },
     Open(Box<WsOpen>),
@@ -795,8 +833,8 @@ enum WsState {
 
 struct WsOpen {
     sock: Socket,
-    sendq: VecDeque<(Bytes, c_uint, usize, OneshotSender<()>)>,
-    recvq: VecDeque<OneshotSender<WsMessage>>,
+    sendq: VecDeque<(Bytes, c_uint, usize, oneshot::Sender<()>)>,
+    recvq: VecDeque<oneshot::Sender<WsMessage>>,
     /// Reassembly of a fragmented data message and of a split control frame.
     data: BytesMut,
     data_flags: c_uint,
@@ -841,25 +879,29 @@ impl WsOpen {
         self.dead.get_or_insert(err);
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one send + receive state machine pass"
+    )]
     fn service(&mut self, easy: &Easy, send: WsSend, recv: WsRecv) {
         self.want = 0;
         while let Some((buf, flags, off, _)) = self.sendq.front_mut() {
             let rest = &buf[*off..];
-            let mut sent = 0usize;
+            let mut written = 0usize;
             // SAFETY: open connect-only easy on the reactor thread; `rest` is valid.
             let rc = unsafe {
                 send(
                     easy.raw(),
                     rest.as_ptr().cast(),
                     rest.len(),
-                    &mut sent,
+                    &raw mut written,
                     0,
                     *flags,
                 )
             };
             match rc {
                 CURLE_OK | CURLE_AGAIN => {
-                    *off += sent.min(rest.len());
+                    *off += written.min(rest.len());
                     if rc == CURLE_OK && *off >= buf.len() {
                         if let Some((.., reply)) = self.sendq.pop_front() {
                             reply.complete(Ok(()));
@@ -870,7 +912,12 @@ impl WsOpen {
                     }
                 }
                 code => {
-                    self.kill(map_code(code, easy.api.strerror(code), 0));
+                    self.kill(map_code(
+                        code,
+                        easy.api.strerror(code),
+                        0,
+                        TimeoutPhase::Idle,
+                    ));
                     return;
                 }
             }
@@ -887,8 +934,8 @@ impl WsOpen {
                     easy.raw(),
                     self.buf.as_mut_ptr().cast(),
                     self.buf.len(),
-                    &mut n,
-                    &mut meta,
+                    &raw mut n,
+                    &raw mut meta,
                 )
             };
             match rc {
@@ -902,7 +949,12 @@ impl WsOpen {
                     return;
                 }
                 code => {
-                    self.kill(map_code(code, easy.api.strerror(code), 0));
+                    self.kill(map_code(
+                        code,
+                        easy.api.strerror(code),
+                        0,
+                        TimeoutPhase::Idle,
+                    ));
                     return;
                 }
             }
@@ -926,7 +978,7 @@ impl WsOpen {
                     if !self.close_sent {
                         // Echo the close (RFC 6455 §5.5.1); flushed on the next service pass.
                         self.close_sent = true;
-                        let (tx, _rx) = Oneshot::channel();
+                        let (tx, _rx) = oneshot::channel();
                         // 1005 means "no code" and must not appear on the wire.
                         let echo = if code == 1005 {
                             Bytes::new()
@@ -1006,7 +1058,7 @@ impl Reactor {
             }
             let mut running = 0;
             // SAFETY: multi owned by this thread.
-            let _ = unsafe { (self.api.multi_perform)(self.multi, &mut running) };
+            let _ = unsafe { (self.api.multi_perform)(self.multi, &raw mut running) };
             self.drain_done();
             self.service_ws();
             self.fds.clear();
@@ -1031,7 +1083,7 @@ impl Reactor {
                     self.fds.as_mut_ptr(),
                     self.fds.len() as c_uint,
                     c_int::MAX,
-                    &mut n,
+                    &raw mut n,
                 )
             };
         }
@@ -1051,7 +1103,7 @@ impl Reactor {
                 if rc == 0 {
                     self.http.insert(id, tb);
                 } else {
-                    t.abort(NetError::io(format!("curl_multi_add_handle failed ({rc})")));
+                    t.tx.fail(NetError::io(format!("curl_multi_add_handle failed ({rc})")));
                 }
             }
             Cmd::Flow(id) => {
@@ -1100,7 +1152,7 @@ impl Reactor {
                                             ws.easy.raw(),
                                             code.as_ptr().cast(),
                                             2,
-                                            &mut sent,
+                                            &raw mut sent,
                                             0,
                                             CURLWS_CLOSE,
                                         )
@@ -1164,7 +1216,7 @@ impl Reactor {
         loop {
             let mut left = 0;
             // SAFETY: reactor thread; message valid until the next multi call.
-            let msg = unsafe { (self.api.multi_info_read)(self.multi, &mut left) };
+            let msg = unsafe { (self.api.multi_info_read)(self.multi, &raw mut left) };
             // SAFETY: non-null message from curl_multi_info_read.
             let Some(msg) = (unsafe { msg.as_ref() }) else {
                 break;
@@ -1177,9 +1229,7 @@ impl Reactor {
             let easy = msg.easy_handle;
             let mut id: *mut c_void = ptr::null_mut();
             // SAFETY: CURLINFO_PRIVATE writes one pointer (we stored the id).
-            let _ = unsafe {
-                (self.api.easy_getinfo)(easy, CURLINFO_PRIVATE, &mut id as *mut *mut c_void)
-            };
+            let _ = unsafe { (self.api.easy_getinfo)(easy, CURLINFO_PRIVATE, &raw mut id) };
             self.remove(easy);
             let id = id as usize;
             if let Some(mut tb) = self.http.remove(&id) {
@@ -1203,6 +1253,7 @@ impl Reactor {
                 result,
                 self.api.strerror(result),
                 ws.easy.info_long(CURLINFO_OS_ERRNO),
+                ws.easy.timeout_phase(),
             ))
         } else if code != 101 {
             Err(NetError::Protocol(format!(
@@ -1218,7 +1269,7 @@ impl Reactor {
                 ws.state = WsState::Open(Box::new(WsOpen::new(sock)));
                 let id = ws.id;
                 self.ws.insert(id, ws);
-                reply.complete(Ok(WsConnection::new(PlatformWebSocket { id, handle })));
+                reply.complete(Ok(PlatformWebSocket { id, handle }));
             }
             Err(e) => reply.complete(Err(e)),
         }
@@ -1239,7 +1290,7 @@ impl Reactor {
 
     fn shutdown(&mut self) {
         // Stop cross-thread wakeups before the multi is freed.
-        *lock(&self.handle.wake) = None;
+        *self.handle.wake() = None;
         for (_, mut tb) in self.http.drain() {
             // SAFETY: reactor thread, outside callbacks.
             let t = unsafe { tb.get() };
@@ -1271,54 +1322,46 @@ struct Runtime {
 }
 
 /// Lazy curl multi + reactor — `Client::new` does not start a thread.
-pub struct PlatformClient {
-    limits: StreamLimits,
-    http_version: HttpVersionPref,
-    tcp_keepalive: bool,
-    max_connects: Option<u32>,
-    insecure_skip_verify: bool,
-    use_cookies: bool,
-    proxy: ProxyOptions,
-    network_qos: qos::Qos,
+pub(crate) struct PlatformClient {
+    options: Arc<ClientOptions>,
     runtime: Mutex<Option<Runtime>>,
 }
 
+impl std::fmt::Debug for PlatformClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PlatformClient").finish_non_exhaustive()
+    }
+}
+
 impl PlatformClient {
-    pub fn new(options: &ClientOptions) -> Result<Self, NetError> {
+    pub(crate) fn new(options: Arc<ClientOptions>) -> Result<Self, NetError> {
         let _ = curl()?;
         Ok(Self {
-            limits: StreamLimits::from(options),
-            http_version: options.http_version,
-            tcp_keepalive: options.platform.tcp_keepalive,
-            max_connects: options.platform.max_connects,
-            insecure_skip_verify: options.insecure_skip_verify,
-            use_cookies: options.use_cookies,
-            proxy: options.proxy.clone(),
-            network_qos: options.network_qos,
+            options,
             runtime: Mutex::new(None),
         })
     }
 
     fn handle(&self) -> Result<Arc<Handle>, NetError> {
-        let mut slot = lock(&self.runtime);
+        let mut slot = self.runtime.lock().expect("curl runtime lock poisoned");
         if let Some(rt) = slot.as_ref() {
             return Ok(Arc::clone(&rt.handle));
         }
-        let rt = self.start()?;
+        let rt = self.spawn_reactor()?;
         let handle = Arc::clone(&rt.handle);
         *slot = Some(rt);
         Ok(handle)
     }
 
-    fn start(&self) -> Result<Runtime, NetError> {
+    fn spawn_reactor(&self) -> Result<Runtime, NetError> {
         let api = curl()?;
         // SAFETY: plain constructor.
         let multi = NonNull::new(unsafe { (api.multi_init)() })
             .ok_or_else(|| NetError::io("curl_multi_init failed"))?;
-        if let Some(n) = self.max_connects {
-            // SAFETY: CURLMOPT_MAXCONNECTS takes a `long`.
-            let _ =
-                unsafe { (api.multi_setopt)(multi.as_ptr(), CURLMOPT_MAXCONNECTS, n as c_long) };
+        if let Some(n) = self.options.max_connections_per_host {
+            let n = c_long::try_from(n.get()).unwrap_or(c_long::MAX);
+            // SAFETY: CURLMOPT_MAX_HOST_CONNECTIONS takes a `long`.
+            let _ = unsafe { (api.multi_setopt)(multi.as_ptr(), CURLMOPT_MAX_HOST_CONNECTIONS, n) };
         }
         // One multi already shares connections + DNS; the share handle only
         // carries the cookie jar and TLS sessions across easy handles. All
@@ -1329,7 +1372,7 @@ impl PlatformClient {
             // SAFETY: CURLSHOPT_SHARE takes a `long` lock-data id.
             let _ =
                 unsafe { (api.share_setopt)(share, CURLSHOPT_SHARE, CURL_LOCK_DATA_SSL_SESSION) };
-            if self.use_cookies {
+            if self.options.use_cookies {
                 // SAFETY: as above.
                 let _ =
                     unsafe { (api.share_setopt)(share, CURLSHOPT_SHARE, CURL_LOCK_DATA_COOKIE) };
@@ -1341,7 +1384,7 @@ impl PlatformClient {
             cmd: tx,
             wake: Mutex::new(Some(MultiPtr(multi))),
         });
-        let reactor = Reactor {
+        let reactor = SendReactor(Reactor {
             api,
             multi: multi.as_ptr(),
             share,
@@ -1349,12 +1392,15 @@ impl PlatformClient {
             http: HashMap::new(),
             ws: HashMap::new(),
             fds: Vec::new(),
-        };
-        let reactor = SendReactor(reactor);
+        });
+        let qos = self.options.network_qos;
         let thread = thread::Builder::new()
             .name("net-curl".into())
-            .qos(self.network_qos)
-            .spawn(move || reactor.run(&rx))
+            .stack_size(REACTOR_STACK)
+            .spawn(move || {
+                let _ = qos::set_current(qos);
+                reactor.run(&rx);
+            })
             .map_err(NetError::from)?;
         Ok(Runtime {
             handle,
@@ -1362,50 +1408,33 @@ impl PlatformClient {
         })
     }
 
-    pub async fn send(&self, req: Request) -> Result<Response, NetError> {
+    pub(crate) fn start(&self, req: Prepared, tx: ChunkSender) -> Result<(), NetError> {
         let handle = self.handle()?;
-        let api = curl()?;
-        let (tx, body) = BodyStream::pair_with(self.limits);
-        let (meta_tx, meta_rx) = Oneshot::channel();
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        let tb = self.prepare(api, id, &req, tx.clone(), meta_tx)?;
         tx.set_control(Arc::new(Control {
             id,
             handle: Arc::clone(&handle),
         }));
-        drop(tx);
-        handle.post(Cmd::Start(tb))?;
-        // `body` lives in this future: dropping the future cancels the transfer.
-        let (status, headers, version) = meta_rx.await?;
-        Ok(Response {
-            status,
-            headers,
-            version,
-            body,
-        })
+        handle.post(Cmd::Start(self.transfer(curl()?, id, req, tx)?))
     }
 
-    fn prepare(
+    fn transfer(
         &self,
         api: &'static Api,
         id: usize,
-        req: &Request,
+        mut req: Prepared,
         tx: ChunkSender,
-        meta: OneshotSender<ResponseMeta>,
     ) -> Result<TransferBox, NetError> {
-        let easy = Easy::new(api)?;
-        let headers = SList::from_headers(api, &req.headers)?;
-        let body = request_body(req).cloned();
         let mut tb = TransferBox::new(Transfer {
-            easy,
+            easy: Easy::new(api)?,
             id,
-            _headers: headers,
-            _body: body,
+            req_headers: SList::from_headers(api, &req.headers)?,
+            req_body: req.body.take(),
             tx,
-            meta: Some(meta),
+            head_pending: true,
             resp_headers: HeaderMap::new(),
             status: None,
-            follow: req.options.follow_redirects,
+            redirects: req.redirects,
             curl_paused: false,
             errbuf: [0; CURL_ERROR_SIZE],
         });
@@ -1424,9 +1453,9 @@ impl PlatformClient {
         unsafe { e.ptr(CURLOPT_WRITEDATA, raw.cast()) }?;
         // SAFETY: as above.
         unsafe { e.ptr(CURLOPT_HEADERDATA, raw.cast()) }?;
-        if !t._headers.raw.is_null() {
+        if !t.req_headers.raw.is_null() {
             // SAFETY: slist owned by the transfer, freed after the easy.
-            unsafe { e.ptr(CURLOPT_HTTPHEADER, t._headers.raw) }?;
+            unsafe { e.ptr(CURLOPT_HTTPHEADER, t.req_headers.raw) }?;
         }
 
         let custom = match req.method.as_str() {
@@ -1447,7 +1476,7 @@ impl PlatformClient {
                 true
             }
         };
-        if let Some(body) = &t._body {
+        if let Some(body) = &t.req_body {
             // SAFETY: body bytes owned by the transfer (not copied by curl).
             unsafe { e.ptr(CURLOPT_POSTFIELDS, body.as_ptr().cast()) }?;
             e.off(CURLOPT_POSTFIELDSIZE_LARGE, body.len() as i64)?;
@@ -1458,46 +1487,56 @@ impl PlatformClient {
             e.off(CURLOPT_POSTFIELDSIZE_LARGE, 0)?;
         }
 
-        if req.options.follow_redirects {
+        if req.redirects.follows() {
+            // curl's defaults match the policy: 301/302/303 POST → GET, and
+            // Authorization / Cookie are not sent to another origin.
+            // OBEYCODE (≥ 8.13) also rewrites custom methods on 303.
             let obey = custom && api.version_num >= 0x08_0d_00;
             e.long(
                 CURLOPT_FOLLOWLOCATION,
                 if obey { CURLFOLLOW_OBEYCODE } else { 1 },
             )?;
-            e.long(CURLOPT_MAXREDIRS, 20)?;
+            e.long(CURLOPT_MAXREDIRS, c_long::from(req.redirects.max))?;
         }
-        if !req.headers.contains_key(http::header::ACCEPT_ENCODING) {
+        if req.decompress {
             e.str(CURLOPT_ACCEPT_ENCODING, c"")?; // every encoding curl supports
         }
-        e.long(CURLOPT_HTTP_VERSION, api.http_version(self.http_version))?;
+        e.long(
+            CURLOPT_HTTP_VERSION,
+            api.http_version(self.options.http_version, &req),
+        )?;
         e.long(CURLOPT_PIPEWAIT, 1)?; // prefer multiplexing over new connections
         e.long(CURLOPT_SUPPRESS_CONNECT_HEADERS, 1)?;
-        e.long(CURLOPT_TCP_KEEPALIVE, c_long::from(self.tcp_keepalive))?;
-        if req.options.platform.forbid_reuse {
+        if self.options.tcp_keepalive {
+            // curl's 60 s default would wake the radio on every pooled socket;
+            // connections idle past curl's 118 s MAXAGE are never reused anyway.
+            e.long(CURLOPT_TCP_KEEPALIVE, 1)?;
+            e.long(CURLOPT_TCP_KEEPIDLE, KEEPALIVE_IDLE_SECS)?;
+            e.long(CURLOPT_TCP_KEEPINTVL, KEEPALIVE_IDLE_SECS)?;
+        }
+        if req.forbid_reuse {
             e.long(CURLOPT_FORBID_REUSE, 1)?;
         }
-        if let Some(timeout) = req.options.timeout {
-            e.timeout(timeout)?;
-        }
-        self.common(e, &req.url, req.options.use_cookies)?;
+        e.timeouts(req.timeouts)?;
+        self.common(e, &req)?;
         Ok(tb)
     }
 
     /// Options shared by HTTP transfers and WebSocket upgrades.
-    fn common(&self, e: &Easy, url: &str, cookies: bool) -> Result<(), NetError> {
-        if self.insecure_skip_verify {
+    fn common(&self, e: &Easy, req: &Prepared) -> Result<(), NetError> {
+        if self.options.insecure_skip_verify {
             e.long(CURLOPT_SSL_VERIFYPEER, 0)?;
             e.long(CURLOPT_SSL_VERIFYHOST, 0)?;
         }
-        e.set_proxy(&self.proxy, url)?;
-        if cookies {
+        e.set_proxy(&self.options.proxy, &req.uri)?;
+        if req.use_cookies {
             // Empty COOKIEFILE enables the in-memory cookie engine (no disk jar).
             e.str(CURLOPT_COOKIEFILE, c"")?;
         }
         Ok(())
     }
 
-    pub async fn connect_ws(&self, req: Request) -> Result<WsConnection, NetError> {
+    pub(crate) async fn connect_ws(&self, req: Prepared) -> Result<PlatformWebSocket, NetError> {
         let api = curl()?;
         if api.ws_send.is_none() || api.ws_recv.is_none() {
             return Err(NetError::Unsupported(
@@ -1505,11 +1544,10 @@ impl PlatformClient {
             ));
         }
         let handle = self.handle()?;
-        let url = ws_url(&req.url)?;
         let easy = Easy::new(api)?;
         let headers = SList::from_headers(api, &req.headers)?;
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        easy.str(CURLOPT_URL, &cstring(&url, "url")?)?;
+        easy.str(CURLOPT_URL, &cstring(&req.url, "url")?)?;
         easy.long(CURLOPT_CONNECT_ONLY, 2)?;
         // SAFETY: opaque id value, never dereferenced.
         unsafe { easy.ptr(CURLOPT_PRIVATE, id as *const c_void) }?;
@@ -1517,12 +1555,12 @@ impl PlatformClient {
             // SAFETY: slist owned by the `Ws` entry, freed after the easy.
             unsafe { easy.ptr(CURLOPT_HTTPHEADER, headers.raw) }?;
         }
-        if let Some(timeout) = req.options.timeout {
-            // Applies to the handshake only (connect-only transfer ends at 101).
-            easy.timeout(timeout)?;
-        }
-        self.common(&easy, &url, req.options.use_cookies)?;
-        let (reply, rx) = Oneshot::channel();
+        easy.timeouts(crate::Timeouts {
+            idle: None, // a connect-only handle would trip LOW_SPEED once idle
+            ..req.timeouts
+        })?;
+        self.common(&easy, &req)?;
+        let (reply, rx) = oneshot::channel();
         handle.post(Cmd::WsConnect(Box::new(Ws {
             easy,
             id,
@@ -1551,7 +1589,12 @@ impl SendReactor {
 
 impl Drop for PlatformClient {
     fn drop(&mut self) {
-        let Some(mut rt) = lock(&self.runtime).take() else {
+        let rt = self
+            .runtime
+            .get_mut()
+            .expect("curl runtime lock poisoned")
+            .take();
+        let Some(mut rt) = rt else {
             return;
         };
         let _ = rt.handle.post(Cmd::Shutdown);
@@ -1561,41 +1604,48 @@ impl Drop for PlatformClient {
     }
 }
 
-/// Owned WebSocket handled by the client's reactor.
-pub struct PlatformWebSocket {
+/// WebSocket served by the client's reactor.
+pub(crate) struct PlatformWebSocket {
     id: usize,
     handle: Arc<Handle>,
 }
 
+impl std::fmt::Debug for PlatformWebSocket {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PlatformWebSocket")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
+}
+
 impl PlatformWebSocket {
     async fn op_send(&self, buf: Bytes, flags: c_uint) -> Result<(), NetError> {
-        let (tx, rx) = Oneshot::channel();
+        let (tx, rx) = oneshot::channel();
         self.handle
             .post(Cmd::Ws(self.id, WsOp::Send(buf, flags, tx)))?;
         rx.await
     }
 
-    pub async fn send(&self, message: WsMessage) -> Result<(), NetError> {
+    pub(crate) async fn send(&self, message: WsMessage) -> Result<(), NetError> {
         let (buf, flags) = match message {
             WsMessage::Text(b) => (b, CURLWS_TEXT),
             WsMessage::Binary(b) => (b, CURLWS_BINARY),
             WsMessage::Ping(b) => (b, CURLWS_PING),
             WsMessage::Pong(b) => (b, CURLWS_PONG),
-            WsMessage::Close(close) => {
-                let (code, reason) = close.unwrap_or((1000, String::new()));
-                return self.close(code, &reason).await;
+            WsMessage::Close(_) => {
+                return Err(NetError::Invalid("close via WsConnection::close".into()));
             }
         };
         self.op_send(buf, flags).await
     }
 
-    pub async fn recv(&self) -> Result<WsMessage, NetError> {
-        let (tx, rx) = Oneshot::channel();
+    pub(crate) async fn recv(&self) -> Result<WsMessage, NetError> {
+        let (tx, rx) = oneshot::channel();
         self.handle.post(Cmd::Ws(self.id, WsOp::Recv(tx)))?;
         rx.await
     }
 
-    pub async fn close(&self, code: u16, reason: &str) -> Result<(), NetError> {
+    pub(crate) async fn close(&self, code: u16, reason: &str) -> Result<(), NetError> {
         let mut payload = Vec::with_capacity(2 + reason.len());
         payload.extend_from_slice(&code.to_be_bytes());
         payload.extend_from_slice(reason.as_bytes());
@@ -1609,37 +1659,24 @@ impl Drop for PlatformWebSocket {
     }
 }
 
-fn ws_url(url: &str) -> Result<String, NetError> {
-    if url.starts_with("ws://") || url.starts_with("wss://") {
-        Ok(url.to_owned())
-    } else if let Some(rest) = url.strip_prefix("http://") {
-        Ok(format!("ws://{rest}"))
-    } else if let Some(rest) = url.strip_prefix("https://") {
-        Ok(format!("wss://{rest}"))
-    } else {
-        Err(NetError::Invalid(
-            "websocket url must be ws://, wss://, or http(s)://".into(),
-        ))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn final_block_rules() {
+        const F: crate::Redirects = crate::Redirects { max: 10 };
         let mut h = HeaderMap::new();
-        assert!(!is_final_block(100, &h, true));
-        assert!(is_final_block(200, &h, true));
+        assert!(!is_final_block(100, &h, F));
+        assert!(is_final_block(200, &h, F));
         assert!(
-            is_final_block(302, &h, true),
+            is_final_block(302, &h, F),
             "no Location → curl won't follow"
         );
         h.insert(http::header::LOCATION, "/x".parse().unwrap());
-        assert!(!is_final_block(302, &h, true));
-        assert!(is_final_block(302, &h, false));
-        assert!(is_final_block(304, &h, true));
+        assert!(!is_final_block(302, &h, F));
+        assert!(is_final_block(302, &h, crate::Redirects::NONE));
+        assert!(is_final_block(304, &h, F));
     }
 
     #[test]
@@ -1649,9 +1686,45 @@ mod tests {
     }
 
     #[test]
-    fn ws_urls() {
-        assert_eq!(ws_url("https://a/b").unwrap(), "wss://a/b");
-        assert_eq!(ws_url("ws://a").unwrap(), "ws://a");
-        assert!(ws_url("ftp://a").is_err());
+    fn error_taxonomy() {
+        assert_eq!(
+            map_code(
+                CURLE_OPERATION_TIMEDOUT,
+                String::new(),
+                0,
+                TimeoutPhase::Connect
+            ),
+            NetError::timeout(TimeoutPhase::Connect)
+        );
+        assert_eq!(
+            map_code(
+                CURLE_TOO_MANY_REDIRECTS,
+                String::new(),
+                0,
+                TimeoutPhase::Idle
+            ),
+            NetError::TooManyRedirects
+        );
+        assert!(matches!(
+            map_code(
+                CURLE_COULDNT_CONNECT,
+                String::new(),
+                0,
+                TimeoutPhase::Connect
+            ),
+            NetError::Connect(_)
+        ));
+        assert!(matches!(
+            map_code(56, String::new(), 0, TimeoutPhase::Idle),
+            NetError::Backend {
+                domain: "curl",
+                code: 56,
+                ..
+            }
+        ));
+        assert!(matches!(
+            map_code(56, String::new(), 104, TimeoutPhase::Idle),
+            NetError::Io(_)
+        ));
     }
 }

@@ -1,3 +1,5 @@
+//! `harness` — echo chat REPL by default; subcommands for tools.
+
 mod agent;
 mod cmd;
 
@@ -31,19 +33,13 @@ enum Command {
     Ping(Ping),
 }
 
-impl RunAsync for Cli {
-    type Output = ExitCode;
-
-    async fn run_async(self) -> Self::Output {
-        match self.command {
-            Some(cmd) => cmd.run_async().await,
-            // Agent is sync stdin/stdout — `Run`, not `RunAsync`.
-            None => self.agent.run(),
-        }
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match cli.command {
+        // Only commands that do async work drive a future; `rt::run` polls it on
+        // this thread and parks while it is pending.
+        Some(cmd) => rt::run(cmd.run_async()),
+        // The REPL is blocking stdin/stdout on the main thread: no runtime at all.
+        None => cli.agent.run(),
     }
-}
-
-#[rt::main]
-async fn main() -> ExitCode {
-    Cli::parse().run_async().await
 }

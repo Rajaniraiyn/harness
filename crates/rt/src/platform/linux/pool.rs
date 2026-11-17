@@ -1,0 +1,292 @@
+//! Lazy thread pools for Linux / Android (the kernel has no GCD / TP for futures).
+//!
+//! Algorithm: one shared FIFO injector per lane, guarded by the same mutex as
+//! the sleep bookkeeping. Threads start on demand up to a ceiling and exit
+//! after `idle_timeout` above the floor. A push makes a syscall only when a
+//! worker is actually asleep (`wakeups < idle`); while every worker is busy it
+//! is one uncontended-ish lock. Async tasks and blocking jobs use separate
+//! pools so blocking work never starves futures.
+//!
+//! Power: workers at the floor block untimed; workers above it wait at most
+//! `idle_timeout` once, then exit — no periodic wakeups when idle, no
+//! spinning. The default ceiling is `available_parallelism` (cgroup CPU quota
+//! and affinity aware). Workers apply the runtime `Qos` once at start (timer
+//! slack / nice / `SCHED_IDLE` mapping lives in `qos`).
+//!
+//! Why not work stealing: the task state machine already coalesces wakes (a
+//! task is queued at most once), tasks here are I/O-bound and short, and the
+//! injector keeps FIFO fairness with no LIFO-slot starvation, no per-worker
+//! queues, and ~100 lines. Per-worker queues pay off only under sustained
+//! many-core spawn storms; revisit with numbers from `bench/`.
+
+use std::collections::VecDeque;
+use std::num::NonZeroUsize;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::thread;
+use std::time::Duration;
+
+use qos::Qos;
+
+use crate::platform::{Builder, Runnable, Scheduler};
+
+const DEFAULT_IDLE: Duration = Duration::from_secs(10);
+const DEFAULT_BLOCKING_MAX: usize = 512;
+/// Async workers poll arbitrary futures: 1 MiB reserve (Windows' default;
+/// only touched pages cost RSS). Blocking jobs run arbitrary user code: same.
+const WORKER_STACK: usize = 1 << 20;
+
+/// Async lane + blocking lane.
+pub(crate) struct OsScheduler {
+    pool: Arc<Pool>,
+    blocking: Arc<Pool>,
+}
+
+impl Scheduler for OsScheduler {
+    fn new(b: &Builder) -> Self {
+        let max = b.worker_ceiling.map_or_else(
+            || thread::available_parallelism().map_or(4, NonZeroUsize::get),
+            NonZeroUsize::get,
+        );
+        let idle = b.idle_timeout.unwrap_or(DEFAULT_IDLE);
+        Self {
+            pool: Pool::new(Config {
+                name: "rt-worker",
+                floor: b.worker_floor.map_or(0, NonZeroUsize::get).min(max),
+                max,
+                idle,
+                qos: b.qos,
+            }),
+            blocking: Pool::new(Config {
+                name: "rt-blocking",
+                floor: 0,
+                max: b
+                    .blocking_concurrency
+                    .map_or(DEFAULT_BLOCKING_MAX, NonZeroUsize::get),
+                idle,
+                qos: b.qos,
+            }),
+        }
+    }
+
+    fn schedule(&self, task: Runnable) {
+        self.pool.push(task);
+    }
+
+    fn schedule_blocking(&self, task: Runnable) {
+        self.blocking.push(task);
+    }
+
+    fn shutdown(&self) {
+        self.pool.shutdown();
+        self.blocking.shutdown();
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Config {
+    name: &'static str,
+    floor: usize,
+    max: usize,
+    idle: Duration,
+    qos: Qos,
+}
+
+struct Pool {
+    cfg: Config,
+    state: Mutex<State>,
+    cvar: Condvar,
+}
+
+#[derive(Default)]
+struct State {
+    queue: VecDeque<Runnable>,
+    threads: usize,
+    /// Workers blocked in `cvar`.
+    idle: usize,
+    /// Notifies sent but not yet consumed (`<= idle`).
+    wakeups: usize,
+    shutdown: bool,
+}
+
+impl Pool {
+    fn new(cfg: Config) -> Arc<Self> {
+        Arc::new(Self {
+            cfg: Config {
+                max: cfg.max.max(1),
+                ..cfg
+            },
+            state: Mutex::new(State::default()),
+            cvar: Condvar::new(),
+        })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().expect("rt: pool lock poisoned")
+    }
+
+    fn push(self: &Arc<Self>, task: Runnable) {
+        let mut s = self.lock();
+        if s.shutdown {
+            drop(s);
+            drop(task); // cancels the task
+            return;
+        }
+        s.queue.push_back(task);
+        if s.wakeups < s.idle {
+            // Same lock as the sleeper's queue check → no lost wakeup.
+            s.wakeups += 1;
+            drop(s);
+            self.cvar.notify_one();
+        } else if s.threads < self.cfg.max {
+            s.threads += 1;
+            drop(s);
+            self.spawn_worker();
+        }
+    }
+
+    fn spawn_worker(self: &Arc<Self>) {
+        let pool = Arc::clone(self);
+        let spawned = thread::Builder::new()
+            .name(self.cfg.name.into())
+            .stack_size(WORKER_STACK)
+            .spawn(move || {
+                // Threads inherit the creator's class; Default needs no syscall.
+                if pool.cfg.qos != Qos::Default {
+                    let _ = qos::set_current(pool.cfg.qos);
+                }
+                pool.work();
+            });
+        if let Err(e) = spawned {
+            let mut s = self.lock();
+            s.threads -= 1;
+            // With no worker at all the queued task could never run.
+            assert!(s.threads > 0, "rt: failed to spawn worker thread: {e}");
+        }
+    }
+
+    fn work(&self) {
+        let mut s = self.lock();
+        loop {
+            if let Some(task) = s.queue.pop_front() {
+                drop(s);
+                task.run();
+                s = self.lock();
+                continue;
+            }
+            if s.shutdown {
+                break;
+            }
+            s.idle += 1;
+            let timed_out = if s.threads > self.cfg.floor {
+                let (g, t) = self
+                    .cvar
+                    .wait_timeout(s, self.cfg.idle)
+                    .expect("rt: pool lock poisoned");
+                s = g;
+                t.timed_out()
+            } else {
+                s = self.cvar.wait(s).expect("rt: pool lock poisoned");
+                false
+            };
+            s.idle -= 1;
+            s.wakeups = s.wakeups.saturating_sub(1).min(s.idle);
+            if timed_out && s.queue.is_empty() && s.threads > self.cfg.floor {
+                break;
+            }
+        }
+        s.threads -= 1;
+    }
+
+    fn shutdown(&self) {
+        let queued = {
+            let mut s = self.lock();
+            s.shutdown = true;
+            std::mem::take(&mut s.queue)
+        };
+        self.cvar.notify_all();
+        drop(queued); // cancel outside the lock: task drops may re-enter `push`
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::task::{self, JoinHandle, Schedule};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Sched(Arc<Pool>);
+
+    impl Schedule for Sched {
+        fn schedule(&self, task: Runnable) {
+            self.0.push(task);
+        }
+    }
+
+    fn pool(max: usize, idle: Duration) -> Arc<Pool> {
+        Pool::new(Config {
+            name: "rt-test",
+            floor: 0,
+            max,
+            idle,
+            qos: Qos::default(),
+        })
+    }
+
+    fn spawn<F>(p: &Arc<Pool>, f: F) -> JoinHandle<F::Output>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        let (r, h) = task::new(f, Sched(Arc::clone(p)));
+        p.push(r);
+        h
+    }
+
+    /// Pushes racing with workers going to sleep are never lost.
+    #[test]
+    fn no_lost_wakeup_under_churn() {
+        let p = pool(4, Duration::from_millis(1));
+        let done = Arc::new(AtomicUsize::new(0));
+        for round in 0..200 {
+            let hs: Vec<_> = (0..8)
+                .map(|_| {
+                    let d = Arc::clone(&done);
+                    spawn(&p, async move {
+                        d.fetch_add(1, Ordering::SeqCst);
+                    })
+                })
+                .collect();
+            for h in hs {
+                crate::run(h);
+            }
+            if round % 50 == 0 {
+                thread::sleep(Duration::from_millis(3)); // let workers time out
+            }
+        }
+        assert_eq!(done.load(Ordering::SeqCst), 1600, "every task ran");
+    }
+
+    #[test]
+    fn lazy_start_and_idle_shrink() {
+        let p = pool(2, Duration::from_millis(20));
+        assert_eq!(p.lock().threads, 0, "lazy");
+        crate::run(spawn(&p, async {}));
+        assert!(p.lock().threads >= 1, "started on demand");
+        let start = std::time::Instant::now();
+        while p.lock().threads > 0 {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "workers never shrank"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn shutdown_cancels_pending() {
+        let p = pool(1, Duration::from_secs(1));
+        p.shutdown();
+        let h = spawn(&p, async { 1 });
+        assert!(h.is_finished(), "cancelled immediately");
+    }
+}

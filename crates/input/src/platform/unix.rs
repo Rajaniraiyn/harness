@@ -4,7 +4,6 @@
 use std::cell::UnsafeCell;
 use std::io;
 use std::mem::MaybeUninit;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 
@@ -24,34 +23,27 @@ const FATAL_SIGNALS: [libc::c_int; 4] = [libc::SIGTERM, libc::SIGHUP, libc::SIGI
 
 /// Cooked termios, readable from signal handlers.
 struct Saved(UnsafeCell<MaybeUninit<libc::termios>>);
-// SAFETY: written only in `enter` while `ACTIVE` is false (so no handler or hook
-// reads it), read only after observing `ACTIVE == true` (Release/Acquire pair).
+// SAFETY: written only in `enter_raw` while `ACTIVE` is false (so no handler or
+// hook reads it), read only after observing `ACTIVE == true` (Release/Acquire pair).
 unsafe impl Sync for Saved {}
 
 static SAVED: Saved = Saved(UnsafeCell::new(MaybeUninit::uninit()));
 /// Tty is raw and `SAVED` is valid.
 static ACTIVE: AtomicBool = AtomicBool::new(false);
-/// A `Term` exists (one per process at a time).
+/// A raw session exists (one per process at a time).
 static OWNED: AtomicBool = AtomicBool::new(false);
 static WAKE_R: AtomicI32 = AtomicI32::new(-1);
 static WAKE_W: AtomicI32 = AtomicI32::new(-1);
 static WINCH: AtomicBool = AtomicBool::new(false);
 static CONT: AtomicBool = AtomicBool::new(false);
-/// Type-ahead read past the end of a `readline`, handed to the next one.
-static PENDING: Mutex<Vec<u8>> = Mutex::new(Vec::new());
-
-/// Pointer to the saved termios (valid to read only while `ACTIVE`).
-fn saved_termios() -> *const libc::termios {
-    SAVED.0.get().cast()
-}
 
 /// Restore the cooked tty. Async-signal-safe (`write` + `tcsetattr`), idempotent.
 fn restore_tty() {
     if ACTIVE.swap(false, Ordering::AcqRel) {
         // SAFETY: stdout fd and a static byte slice; result ignored (best effort).
         let _ = unsafe { libc::write(OUT, EXIT_SEQ.as_ptr().cast(), EXIT_SEQ.len()) };
-        // SAFETY: `ACTIVE` was true, so `SAVED` holds the termios captured by `enter`.
-        let _ = unsafe { libc::tcsetattr(IN, libc::TCSANOW, saved_termios()) };
+        // SAFETY: `ACTIVE` was true, so `SAVED` holds the termios written by `enter_raw`.
+        let _ = unsafe { libc::tcsetattr(IN, libc::TCSANOW, SAVED.0.get().cast()) };
     }
 }
 
@@ -139,7 +131,8 @@ fn pollfd(fd: libc::c_int) -> libc::pollfd {
     }
 }
 
-/// Buffered raw stdin.
+/// Buffered raw stdin. Lives as long as the editor, so type-ahead read past the
+/// end of one line starts the next.
 struct Input {
     buf: [u8; 1024],
     pos: usize,
@@ -147,20 +140,9 @@ struct Input {
 }
 
 impl Input {
-    /// Next buffered byte, refilling from earlier type-ahead first.
+    /// Next buffered byte.
     fn take(&mut self) -> Option<u8> {
-        if self.pos >= self.len {
-            let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
-            let n = pending.len().min(self.buf.len());
-            if n == 0 {
-                return None;
-            }
-            self.buf[..n].copy_from_slice(&pending[..n]);
-            pending.drain(..n);
-            self.pos = 0;
-            self.len = n;
-        }
-        let b = self.buf[self.pos];
+        let b = *self.buf[..self.len].get(self.pos)?;
         self.pos += 1;
         Some(b)
     }
@@ -201,15 +183,70 @@ impl ByteSource for Input {
     }
 }
 
+/// How long `next_event` may wait for input.
+#[derive(Clone, Copy)]
+enum Wait {
+    Block,
+    Poll,
+}
+
+/// When a signal handler is installed.
+#[derive(Clone, Copy)]
+enum Replace {
+    Always,
+    /// Only over the default disposition.
+    IfDefault,
+}
+
+/// The tty, opened once per editor: the cooked termios is captured once and
+/// buffered input survives between lines.
 pub(crate) struct Term {
+    cooked: libc::termios,
     raw: libc::termios,
     input: Input,
-    /// Dispositions we replaced, restored on drop.
+    /// Dispositions replaced for the current raw session.
     replaced: Vec<(libc::c_int, libc::sigaction)>,
 }
 
+impl std::fmt::Debug for Term {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Term")
+            .field("buffered", &(self.input.len - self.input.pos))
+            .finish_non_exhaustive()
+    }
+}
+
 impl Term {
-    pub(crate) fn enter() -> io::Result<Option<Self>> {
+    /// `None` when stdin is not a tty.
+    pub(crate) fn open() -> io::Result<Option<Self>> {
+        let mut cooked = MaybeUninit::<libc::termios>::uninit();
+        // SAFETY: `tcgetattr` fills the out-param on success.
+        if unsafe { libc::tcgetattr(IN, cooked.as_mut_ptr()) } != 0 {
+            return Ok(None);
+        }
+        // SAFETY: initialized by the successful `tcgetattr`.
+        let cooked = unsafe { cooked.assume_init() };
+        let mut raw = cooked;
+        // ISIG off: Ctrl+C / Ctrl+Z / Ctrl+\ are keys; the bindings implement them.
+        raw.c_lflag &= !(libc::ECHO | libc::ICANON | libc::IEXTEN | libc::ISIG);
+        raw.c_iflag &= !(libc::IXON | libc::ICRNL | libc::INLCR | libc::IGNCR);
+        raw.c_cc[libc::VMIN] = 1;
+        raw.c_cc[libc::VTIME] = 0;
+        wake_pipe()?;
+        super::install_panic_hook(restore_tty);
+        Ok(Some(Self {
+            cooked,
+            raw,
+            input: Input {
+                buf: [0; 1024],
+                pos: 0,
+                len: 0,
+            },
+            replaced: Vec::new(),
+        }))
+    }
+
+    pub(super) fn enter_raw(&mut self) -> io::Result<()> {
         if OWNED
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
@@ -219,69 +256,41 @@ impl Term {
                 "terminal is already in use by another editor",
             ));
         }
-        let r = Self::enter_owned();
-        if !matches!(r, Ok(Some(_))) {
-            OWNED.store(false, Ordering::Release);
+        // SAFETY: we hold OWNED and ACTIVE is false: nothing else reads or writes SAVED.
+        unsafe { (*SAVED.0.get()).write(self.cooked) };
+        WINCH.store(false, Ordering::Relaxed);
+        CONT.store(false, Ordering::Relaxed);
+        ACTIVE.store(true, Ordering::Release);
+        let r = self.install_handlers().and_then(|()| self.apply());
+        if r.is_err() {
+            self.leave_raw();
         }
         r
     }
 
-    fn enter_owned() -> io::Result<Option<Self>> {
-        let mut saved = MaybeUninit::<libc::termios>::uninit();
-        // SAFETY: `tcgetattr` fills the out-param on success.
-        if unsafe { libc::tcgetattr(IN, saved.as_mut_ptr()) } != 0 {
-            return Ok(None);
+    pub(super) fn leave_raw(&mut self) {
+        restore_tty();
+        for (sig, old) in self.replaced.drain(..) {
+            // SAFETY: putting back the disposition we replaced.
+            unsafe { libc::sigaction(sig, &raw const old, std::ptr::null_mut()) };
         }
-        // SAFETY: initialized by the successful `tcgetattr`.
-        let saved = unsafe { saved.assume_init() };
-        let mut raw = saved;
-        // ISIG off: Ctrl+C / Ctrl+Z / Ctrl+\ are keys; the bindings implement them.
-        raw.c_lflag &= !(libc::ECHO | libc::ICANON | libc::IEXTEN | libc::ISIG);
-        raw.c_iflag &= !(libc::IXON | libc::ICRNL | libc::INLCR | libc::IGNCR);
-        raw.c_cc[libc::VMIN] = 1;
-        raw.c_cc[libc::VTIME] = 0;
-        wake_pipe()?;
-
-        // SAFETY: we hold OWNED and ACTIVE is false: nothing else reads or writes SAVED.
-        unsafe { (*SAVED.0.get()).write(saved) };
-        ACTIVE.store(true, Ordering::Release);
-        super::install_panic_hook(restore_tty);
-
-        // From here `Drop` undoes everything.
-        let mut term = Self {
-            raw,
-            input: Input {
-                buf: [0; 1024],
-                pos: 0,
-                len: 0,
-            },
-            replaced: Vec::new(),
-        };
-        term.install_handlers()?;
-        term.apply()?;
-        Ok(Some(term))
+        OWNED.store(false, Ordering::Release);
     }
 
     fn install_handlers(&mut self) -> io::Result<()> {
         let wake: extern "C" fn(libc::c_int) = on_wake;
         let fatal: extern "C" fn(libc::c_int) = on_fatal;
-        for (sig, handler, only_if_default) in WAKE_SIGNALS
-            .iter()
-            .map(|&s| (s, wake as libc::sighandler_t, false))
-            .chain(
-                FATAL_SIGNALS
-                    .iter()
-                    .map(|&s| (s, fatal as libc::sighandler_t, true)),
-            )
-        {
+        let wakes = WAKE_SIGNALS.map(|s| (s, wake as libc::sighandler_t, Replace::Always));
+        let fatals = FATAL_SIGNALS.map(|s| (s, fatal as libc::sighandler_t, Replace::IfDefault));
+        for (sig, handler, replace) in wakes.into_iter().chain(fatals) {
             // SAFETY: an all-zero `sigaction` is a valid value (no flags, empty mask).
             let mut old: libc::sigaction = unsafe { std::mem::zeroed() };
             // SAFETY: query only (null new action).
-            if unsafe { libc::sigaction(sig, std::ptr::null(), &mut old) } != 0 {
+            if unsafe { libc::sigaction(sig, std::ptr::null(), &raw mut old) } != 0 {
                 return Err(last_err());
             }
             // Respect an application's own handler or SIG_IGN for fatal signals.
-            if only_if_default && old.sa_sigaction != libc::SIG_DFL {
+            if matches!(replace, Replace::IfDefault) && old.sa_sigaction != libc::SIG_DFL {
                 continue;
             }
             // SAFETY: as above.
@@ -290,10 +299,10 @@ impl Term {
             // Don't break blocking syscalls on other threads that get the signal.
             sa.sa_flags = libc::SA_RESTART;
             // SAFETY: valid out-pointer to our local mask.
-            unsafe { libc::sigemptyset(&mut sa.sa_mask) };
+            unsafe { libc::sigemptyset(&raw mut sa.sa_mask) };
             // SAFETY: installing a handler that only touches atomics and
             // async-signal-safe calls.
-            if unsafe { libc::sigaction(sig, &sa, std::ptr::null_mut()) } != 0 {
+            if unsafe { libc::sigaction(sig, &raw const sa, std::ptr::null_mut()) } != 0 {
                 return Err(last_err());
             }
             self.replaced.push((sig, old));
@@ -304,67 +313,90 @@ impl Term {
     /// (Re-)enter raw mode and host features (after start or resume).
     fn apply(&mut self) -> io::Result<()> {
         // SAFETY: stdin fd; `raw` is a valid termios.
-        if unsafe { libc::tcsetattr(IN, libc::TCSANOW, &self.raw) } != 0 {
+        if unsafe { libc::tcsetattr(IN, libc::TCSANOW, &raw const self.raw) } != 0 {
             return Err(last_err());
         }
         write_all(ENTER_SEQ)
     }
 
+    /// Next event, waiting for one.
     pub(crate) fn read(&mut self) -> io::Result<Event> {
         loop {
+            if let Some(ev) = self.next_event(Wait::Block)? {
+                return Ok(ev);
+            }
+        }
+    }
+
+    /// Next event if input is already available. A lone `Esc` still waits out
+    /// its short disambiguation gap.
+    pub(crate) fn try_read(&mut self) -> io::Result<Option<Event>> {
+        self.next_event(Wait::Poll)
+    }
+
+    fn next_event(&mut self, wait: Wait) -> io::Result<Option<Event>> {
+        loop {
             if WINCH.swap(false, Ordering::Relaxed) {
-                return Ok(Event::Resize);
+                return Ok(Some(Event::Resize));
             }
             if CONT.swap(false, Ordering::Relaxed) {
                 // Resumed after an external stop: the shell may have reset the tty.
                 self.apply()?;
-                return Ok(Event::Redraw);
+                return Ok(Some(Event::Redraw));
             }
             if let Some(b) = self.input.take() {
                 if let Some(key) = vt::decode(b, &mut self.input)? {
-                    return Ok(Event::Key(key));
+                    return Ok(Some(Event::Key(key)));
                 }
                 continue;
             }
+            let deadline = match wait {
+                Wait::Block => None,
+                Wait::Poll => Some(Instant::now()),
+            };
             let mut fds = [pollfd(IN), pollfd(WAKE_R.load(Ordering::Relaxed))];
-            poll_in(&mut fds, None)?;
+            if !poll_in(&mut fds, deadline)? {
+                return Ok(None);
+            }
             if fds[1].revents != 0 {
                 drain_wake_pipe();
             }
             if fds[0].revents != 0 && !self.input.fill()? {
-                return Ok(Event::Eof);
+                return Ok(Some(Event::Eof));
             }
         }
     }
 
     /// (columns, rows); 80×24 when unknown.
+    #[expect(clippy::unused_self, reason = "same contract as the Windows backend")]
     pub(crate) fn size(&self) -> (usize, usize) {
         for fd in [OUT, IN] {
             // SAFETY: all-zero winsize is valid; TIOCGWINSZ fills it on success.
             let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
             // SAFETY: TIOCGWINSZ takes a `*mut winsize`.
-            if unsafe { libc::ioctl(fd, libc::TIOCGWINSZ, &mut ws) } == 0 && ws.ws_col > 0 {
+            if unsafe { libc::ioctl(fd, libc::TIOCGWINSZ, &raw mut ws) } == 0 && ws.ws_col > 0 {
                 return (ws.ws_col.into(), usize::from(ws.ws_row).max(1));
             }
         }
         (80, 24)
     }
 
+    /// One frame, one `write(2)` (more only on a short write).
+    #[expect(clippy::unused_self, reason = "same contract as the Windows backend")]
     pub(crate) fn write(&mut self, s: &str) -> io::Result<()> {
         write_all(s.as_bytes())
     }
 
     /// Ctrl+Z: cooked mode, stop the process group's job, raw again on `fg`.
-    pub(crate) fn suspend(&mut self) -> io::Result<bool> {
+    pub(crate) fn suspend(&mut self) -> io::Result<()> {
         write_all(EXIT_SEQ)?;
-        // SAFETY: we are ACTIVE, so `SAVED` is initialized.
-        unsafe { libc::tcsetattr(IN, libc::TCSANOW, saved_termios()) };
+        // SAFETY: stdin fd; `cooked` is the termios captured by `open`.
+        unsafe { libc::tcsetattr(IN, libc::TCSANOW, &raw const self.cooked) };
         // SAFETY: raising a signal at ourselves. Default SIGTSTP stops us here; the
         // SIGCONT handler has run by the time `raise` returns.
         unsafe { libc::raise(libc::SIGTSTP) };
         CONT.store(false, Ordering::Relaxed);
-        self.apply()?;
-        Ok(true)
+        self.apply()
     }
 }
 
@@ -391,22 +423,4 @@ fn write_all(mut bytes: &[u8]) -> io::Result<()> {
         }
     }
     Ok(())
-}
-
-impl Drop for Term {
-    fn drop(&mut self) {
-        restore_tty();
-        for (sig, old) in self.replaced.drain(..) {
-            // SAFETY: putting back the disposition we replaced.
-            unsafe { libc::sigaction(sig, &old, std::ptr::null_mut()) };
-        }
-        WINCH.store(false, Ordering::Relaxed);
-        CONT.store(false, Ordering::Relaxed);
-        let rest = &self.input.buf[self.input.pos.min(self.input.len)..self.input.len];
-        if !rest.is_empty() {
-            let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
-            pending.splice(0..0, rest.iter().copied());
-        }
-        OWNED.store(false, Ordering::Release);
-    }
 }

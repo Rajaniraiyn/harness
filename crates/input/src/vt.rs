@@ -254,21 +254,25 @@ pub(crate) mod tests {
     /// Bytes in bursts: inside a burst bytes are immediate; at a burst boundary a
     /// timed read times out, an untimed read continues with the next burst.
     pub(crate) struct Bursts<'a> {
-        bursts: &'a [&'a [u8]],
+        chunks: &'a [&'a [u8]],
         i: usize,
         j: usize,
     }
 
     impl<'a> Bursts<'a> {
         pub(crate) fn new(bursts: &'a [&'a [u8]]) -> Self {
-            Self { bursts, i: 0, j: 0 }
+            Self {
+                chunks: bursts,
+                i: 0,
+                j: 0,
+            }
         }
     }
 
     impl ByteSource for Bursts<'_> {
         fn next_byte(&mut self, timeout: Option<Duration>) -> std::io::Result<Option<u8>> {
             loop {
-                let Some(burst) = self.bursts.get(self.i) else {
+                let Some(burst) = self.chunks.get(self.i) else {
                     return Ok(None);
                 };
                 if let Some(&b) = burst.get(self.j) {
@@ -468,5 +472,83 @@ pub(crate) mod tests {
         assert_eq!(mods_from_param(0), Mods::NONE);
         assert_eq!(mods_from_param(6), Mods::SHIFT | Mods::CTRL);
         assert!(mods_from_param(9).contains(Mods::SUPER));
+    }
+}
+
+#[cfg(any(test, kani))]
+mod checks {
+    use std::io;
+    use std::time::Duration;
+
+    use super::{ByteSource, decode};
+
+    /// All input at once; reads past the end time out.
+    struct Slice<'a> {
+        bytes: &'a [u8],
+        pos: usize,
+    }
+
+    impl ByteSource for Slice<'_> {
+        fn next_byte(&mut self, _: Option<Duration>) -> io::Result<Option<u8>> {
+            let b = self.bytes.get(self.pos).copied();
+            self.pos += usize::from(b.is_some());
+            Ok(b)
+        }
+    }
+
+    /// Decode `bytes` to the end. Never panics or fails, every step consumes at
+    /// least one byte (so decoding terminates), and yields at most one key per byte.
+    pub(super) fn decode_all(bytes: &[u8]) -> usize {
+        let mut src = Slice { bytes, pos: 0 };
+        let mut keys = 0;
+        while let Some(first) = src.next_byte(None).expect("slice reads never fail") {
+            let start = src.pos;
+            let key = decode(first, &mut src).expect("slice reads never fail");
+            assert!(
+                (start..=bytes.len()).contains(&src.pos),
+                "read position {}",
+                src.pos
+            );
+            keys += usize::from(key.is_some());
+        }
+        assert!(
+            keys <= bytes.len(),
+            "{keys} keys from {} bytes",
+            bytes.len()
+        );
+        keys
+    }
+
+    #[test]
+    fn every_short_sequence_decodes() {
+        // Escape-sequence structure bytes, every 4-byte arrangement.
+        const SEQ: [u8; 14] = [
+            0x1b, b'[', b'O', b'1', b';', b'~', b'A', b'2', b'0', 0x7f, b'u', b'<', 0xc3, 0xa9,
+        ];
+        // Sampled under Miri, exhaustive natively.
+        let step = if cfg!(miri) { 37 } else { 1 };
+        for a in (0..=u8::MAX).step_by(step) {
+            decode_all(&[a]);
+            for b in (0..=u8::MAX).step_by(step) {
+                decode_all(&[a, b]);
+            }
+        }
+        for i in (0..SEQ.len().pow(4)).step_by(step) {
+            let pick = |k: u32| SEQ[i / SEQ.len().pow(k) % SEQ.len()];
+            decode_all(&[pick(0), pick(1), pick(2), pick(3)]);
+        }
+    }
+}
+
+#[cfg(kani)]
+mod verify {
+    /// Any byte sequence of up to 5 bytes decodes without panicking and terminates.
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn decoder_total_and_progressing() {
+        let bytes: [u8; 5] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= bytes.len());
+        super::checks::decode_all(&bytes[..len]);
     }
 }

@@ -1,46 +1,12 @@
-//! Shared helpers for platform backends (headers, status, oneshot).
+//! Shared backend helpers: header parsing and a fire-once completion slot.
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll};
 
-use atomic_waker::AtomicWaker;
-use bytes::Bytes;
-use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
+use http::{HeaderMap, HeaderName, HeaderValue};
 
 use crate::error::NetError;
-use crate::reactor::ChunkSender;
-use crate::request::Request;
-use crate::response::HttpVersion;
-
-pub(crate) type ResponseMeta = (StatusCode, HeaderMap, HttpVersion);
-
-#[inline]
-pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-#[inline]
-#[cfg_attr(windows, allow(dead_code))]
-pub(crate) fn status_or_500(code: u16) -> StatusCode {
-    StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
-}
-
-/// Body bytes for methods that may carry a payload (skips GET/HEAD).
-#[inline]
-pub(crate) fn request_body(req: &Request) -> Option<&Bytes> {
-    req.body
-        .as_ref()
-        .filter(|_| !matches!(req.method, Method::GET | Method::HEAD))
-        .filter(|b| !b.is_empty())
-}
-
-#[inline]
-#[allow(dead_code)] // Shared backend helper (not every backend uses it).
-pub(crate) fn try_append_header(map: &mut HeaderMap, name: &str, value: &str) {
-    try_append_header_bytes(map, name.as_bytes(), value.as_bytes());
-}
 
 /// Append a raw header; invalid names / values (CTL bytes, empty name) are skipped.
 #[inline]
@@ -52,12 +18,14 @@ pub(crate) fn try_append_header_bytes(map: &mut HeaderMap, name: &[u8], value: &
 
 /// Parse a single raw `Name: value` header line (optionally CRLF-terminated) into `map`.
 /// Works on bytes — non-UTF-8 (obs-text) values are kept.
-#[cfg(any(windows, all(target_os = "linux", not(target_os = "android")), test))]
-pub(crate) fn append_header_line(map: &mut HeaderMap, line: impl AsRef<[u8]>) {
-    let line = line.as_ref();
+#[cfg_attr(
+    all(any(target_vendor = "apple", target_os = "android"), not(test)),
+    expect(dead_code, reason = "these stacks hand over parsed headers")
+)]
+pub(crate) fn append_header_line(map: &mut HeaderMap, line: &[u8]) {
     let line = line.strip_suffix(b"\n").unwrap_or(line);
     let line = line.strip_suffix(b"\r").unwrap_or(line);
-    let Some(colon) = line.iter().position(|&b| b == b':') else {
+    let Some(colon) = memchr::memchr(b':', line) else {
         return;
     };
     let name = &line[..colon];
@@ -73,7 +41,7 @@ pub(crate) fn append_header_line(map: &mut HeaderMap, line: impl AsRef<[u8]>) {
 #[cfg(any(all(target_os = "linux", not(target_os = "android")), test, kani))]
 pub(crate) fn parse_status_line(line: &[u8]) -> Option<u16> {
     let rest = line.strip_prefix(b"HTTP/")?;
-    let sp = rest.iter().position(|&b| b == b' ')?;
+    let sp = memchr::memchr(b' ', rest)?;
     let code = rest.get(sp + 1..sp + 4)?;
     if !code.iter().all(u8::is_ascii_digit)
         || rest
@@ -85,94 +53,51 @@ pub(crate) fn parse_status_line(line: &[u8]) -> Option<u16> {
     Some(code.iter().fold(0u16, |n, &d| n * 10 + u16::from(d - b'0')))
 }
 
-#[inline]
-#[allow(dead_code)] // Shared backend helper.
-pub(crate) fn complete_meta(
-    slot: &Mutex<Option<OneshotSender<ResponseMeta>>>,
-    result: Result<ResponseMeta, NetError>,
-) {
-    if let Some(tx) = lock(slot).take() {
-        tx.complete(result);
+/// Fire-once completion over [`rt::sync::oneshot`], carrying a
+/// `Result<T, NetError>`: senders complete through `&self` (OS callbacks
+/// need no `Mutex<Option<_>>`); a dropped sender resolves the receiver
+/// with [`NetError::Cancelled`].
+#[cfg_attr(
+    not(any(
+        target_vendor = "apple",
+        all(target_os = "linux", not(target_os = "android")),
+        test
+    )),
+    expect(
+        dead_code,
+        reason = "only the curl and NSURLSession WebSocket ops complete through it"
+    )
+)]
+pub(crate) mod oneshot {
+    use super::{Context, Future, NetError, Pin, Poll};
+
+    /// Completing half.
+    pub(crate) struct Sender<T>(rt::sync::oneshot::Sender<Result<T, NetError>>);
+
+    /// Awaiting half.
+    pub(crate) struct Receiver<T>(rt::sync::oneshot::Receiver<Result<T, NetError>>);
+
+    /// New pair.
+    pub(crate) fn channel<T>() -> (Sender<T>, Receiver<T>) {
+        let (tx, rx) = rt::sync::oneshot::channel();
+        (Sender(tx), Receiver(rx))
     }
-}
 
-#[inline]
-#[allow(dead_code)] // Shared backend helper.
-pub(crate) fn fail_meta_and_body(
-    slot: &Mutex<Option<OneshotSender<ResponseMeta>>>,
-    body_tx: &ChunkSender,
-    err: NetError,
-) {
-    complete_meta(slot, Err(err.clone()));
-    body_tx.fail(err);
-}
-
-/// Single-allocation oneshot: OS callback fills `state`, then wakes the poller.
-struct OneshotInner<T> {
-    state: Mutex<Option<Result<T, NetError>>>,
-    waker: AtomicWaker,
-}
-
-pub(crate) struct Oneshot<T> {
-    inner: Arc<OneshotInner<T>>,
-}
-
-/// Completes the paired [`Oneshot`] once. Dropping it without completing
-/// resolves the receiver with [`NetError::Cancelled`] (never hangs).
-pub(crate) struct OneshotSender<T> {
-    inner: Option<Arc<OneshotInner<T>>>,
-}
-
-impl<T> Oneshot<T> {
-    #[inline]
-    pub(crate) fn channel() -> (OneshotSender<T>, Self) {
-        let inner = Arc::new(OneshotInner {
-            state: Mutex::new(None),
-            waker: AtomicWaker::new(),
-        });
-        (
-            OneshotSender {
-                inner: Some(Arc::clone(&inner)),
-            },
-            Self { inner },
-        )
-    }
-}
-
-impl<T> OneshotSender<T> {
-    #[inline]
-    pub(crate) fn complete(mut self, result: Result<T, NetError>) {
-        if let Some(inner) = self.inner.take() {
-            Self::deliver(&inner, result);
+    impl<T> Sender<T> {
+        /// Deliver `result`; only the first completion counts.
+        pub(crate) fn complete(&self, result: Result<T, NetError>) {
+            let _ = self.0.complete(result);
         }
     }
 
-    fn deliver(inner: &OneshotInner<T>, result: Result<T, NetError>) {
-        *lock(&inner.state) = Some(result);
-        inner.waker.wake();
-    }
-}
+    impl<T> Future for Receiver<T> {
+        type Output = Result<T, NetError>;
 
-impl<T> Drop for OneshotSender<T> {
-    fn drop(&mut self) {
-        if let Some(inner) = self.inner.take() {
-            Self::deliver(&inner, Err(NetError::Cancelled));
+        fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+            Pin::new(&mut self.0)
+                .poll(cx)
+                .map(|r| r.unwrap_or(Err(NetError::Cancelled)))
         }
-    }
-}
-
-impl<T> Future for Oneshot<T> {
-    type Output = Result<T, NetError>;
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        if let Some(result) = lock(&self.inner.state).take() {
-            return Poll::Ready(result);
-        }
-        self.inner.waker.register(cx.waker());
-        if let Some(result) = lock(&self.inner.state).take() {
-            return Poll::Ready(result);
-        }
-        Poll::Pending
     }
 }
 
@@ -182,25 +107,22 @@ mod tests {
     use std::task::Waker;
 
     #[test]
-    fn status_or_500_bounds() {
-        assert_eq!(status_or_500(200), StatusCode::OK);
-        assert_eq!(status_or_500(404), StatusCode::NOT_FOUND);
-        assert_eq!(status_or_500(9999), StatusCode::INTERNAL_SERVER_ERROR);
-    }
-
-    #[test]
     fn header_line_edge_cases() {
         let mut map = HeaderMap::new();
-        append_header_line(&mut map, "Content-Type: text/plain\r\n");
-        append_header_line(&mut map, "not-a-header\r\n");
-        append_header_line(&mut map, "\r\n");
-        append_header_line(&mut map, "Bad : space-before-colon\r\n");
-        append_header_line(&mut map, ": empty-name\r\n");
-        append_header_line(&mut map, "X-Empty:\r\n");
-        append_header_line(&mut map, "X-Colon: a:b:c \r\n");
-        append_header_line(&mut map, b"X-Latin1: caf\xe9\r\n");
-        append_header_line(&mut map, "Set-Cookie: a=1\r\n");
-        append_header_line(&mut map, "Set-Cookie: b=2\n");
+        for line in [
+            &b"Content-Type: text/plain\r\n"[..],
+            b"not-a-header\r\n",
+            b"\r\n",
+            b"Bad : space-before-colon\r\n",
+            b": empty-name\r\n",
+            b"X-Empty:\r\n",
+            b"X-Colon: a:b:c \r\n",
+            b"X-Latin1: caf\xe9\r\n",
+            b"Set-Cookie: a=1\r\n",
+            b"Set-Cookie: b=2\n",
+        ] {
+            append_header_line(&mut map, line);
+        }
         assert_eq!(map.get("content-type").unwrap(), "text/plain");
         assert_eq!(map.get("x-empty").unwrap(), "");
         assert_eq!(map.get("x-colon").unwrap(), "a:b:c");
@@ -222,11 +144,12 @@ mod tests {
     }
 
     #[test]
-    fn oneshot_complete_then_poll() {
-        let (tx, mut rx) = Oneshot::<u32>::channel();
+    fn oneshot_first_completion_wins() {
+        let (tx, mut rx) = oneshot::channel::<u32>();
         let mut cx = Context::from_waker(Waker::noop());
         assert!(Pin::new(&mut rx).poll(&mut cx).is_pending());
         tx.complete(Ok(7));
+        tx.complete(Ok(8));
         assert!(matches!(
             Pin::new(&mut rx).poll(&mut cx),
             Poll::Ready(Ok(7))
@@ -235,7 +158,7 @@ mod tests {
 
     #[test]
     fn oneshot_sender_drop_cancels() {
-        let (tx, mut rx) = Oneshot::<u32>::channel();
+        let (tx, mut rx) = oneshot::channel::<u32>();
         let mut cx = Context::from_waker(Waker::noop());
         assert!(Pin::new(&mut rx).poll(&mut cx).is_pending());
         drop(tx);
@@ -256,7 +179,17 @@ mod verify {
         let mut line = *b"HTTP/xxxxxx";
         line[5..].copy_from_slice(&tail);
         if let Some(code) = super::parse_status_line(&line) {
-            assert!((0..=999).contains(&code));
+            assert!(code <= 999);
         }
+    }
+
+    /// Arbitrary short header lines never panic and never yield an empty name.
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn append_header_line_total() {
+        let line: [u8; 8] = kani::any();
+        let mut map = http::HeaderMap::new();
+        super::append_header_line(&mut map, &line);
+        assert!(map.len() <= 1);
     }
 }

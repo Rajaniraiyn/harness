@@ -10,7 +10,7 @@
 //!
 //! If neither is available the script emits a `cargo:warning` and writes an
 //! empty placeholder, so `cargo check` / clippy work anywhere; at runtime the
-//! backend then skips HttpEngine and uses `HttpURLConnection`.
+//! backend then skips `HttpEngine` and uses `HttpURLConnection`.
 //!
 //! Regenerate a prebuilt dex: `cargo build -p net --target aarch64-linux-android`
 //! with the SDK installed, then copy `$OUT_DIR/shim.dex`.

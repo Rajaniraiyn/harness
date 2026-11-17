@@ -32,20 +32,20 @@ run = "cargo run --release -q --"
 
 [tasks.test]
 description = "Workspace tests on the host"
-run = "cargo test --workspace --features net/rt"
+run = "cargo test --workspace"
 
 [tasks.clippy]
 description = "Workspace clippy under intentional lint policy (host)"
-run = "cargo clippy --workspace --all-targets --features net/rt -- -D warnings"
+run = "cargo clippy --workspace --all-targets -- -D warnings"
 
 [tasks.check-targets]
 description = "Clippy every OS backend from any host (no linkers needed)"
 run = """
-cargo clippy --workspace --all-targets --features net/rt --target x86_64-pc-windows-msvc -- -D warnings
-cargo clippy --workspace --all-targets --features net/rt --target x86_64-unknown-linux-gnu -- -D warnings
-cargo clippy --workspace --all-targets --features net/rt --target aarch64-apple-darwin -- -D warnings
-cargo clippy --workspace --all-targets --features net/rt --target aarch64-apple-ios -- -D warnings
-cargo clippy --workspace --all-targets --features net/rt --target aarch64-linux-android -- -D warnings
+cargo clippy --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings
+cargo clippy --workspace --all-targets --target x86_64-unknown-linux-gnu -- -D warnings
+cargo clippy --workspace --all-targets --target aarch64-apple-darwin -- -D warnings
+cargo clippy --workspace --all-targets --target aarch64-apple-ios -- -D warnings
+cargo clippy --workspace --all-targets --target aarch64-linux-android -- -D warnings
 """
 
 [tasks.kani]
@@ -70,10 +70,15 @@ cargo +nightly miri test -p lease
 cargo +nightly miri test -p qos --lib
 cargo +nightly miri test -p input --lib
 cargo +nightly miri test -p rt --lib
-cargo +nightly miri test -p net --lib --features rt
+cargo +nightly miri test -p net --lib
 """
 
 [tasks.verify]
 description = "clippy (all targets) + tests + miri + kani"
 depends = ["check-targets", "test", "miri", "kani"]
 run = "echo verify-ok"
+
+[tasks.bench]
+description = "Benchmarks: rt/net vs tokio/reqwest/ureq (release; writes bench/RESULTS.md). Env: BENCH_RUNS, BENCH_SCALE, BENCH_IDLE_SECS, BENCH_INTERNET=1, BENCH_ONLY"
+dir = "{{ config_root }}/bench"
+run = "cargo build --release && cargo run --release -q --bin bench"

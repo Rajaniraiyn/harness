@@ -3,13 +3,13 @@
 #![cfg(target_vendor = "apple")]
 
 use futures_util::StreamExt;
-use net::{Client, ClientBuilder, HttpVersionPref, Request};
+use net::{Client, HttpVersionPref, Request};
 
 #[test]
 #[ignore = "requires network"]
 fn get_example_com() {
     rt::run(async {
-        let client = ClientBuilder::new()
+        let client = Client::builder()
             .http_version(HttpVersionPref::Auto)
             .build()
             .expect("client");

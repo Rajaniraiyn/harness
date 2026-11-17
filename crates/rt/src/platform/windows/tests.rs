@@ -1,4 +1,4 @@
-//! Windows backend tests (real thread pool, timers, sockets).
+//! Windows-only backend tests (private pools, timer kinds, socket readiness).
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -10,36 +10,42 @@ use std::time::{Duration, Instant};
 
 use qos::Qos;
 
-use super::Timer;
-use crate::{Builder, Interest, Registration, run, sleep, spawn, spawn_blocking};
+use super::OsTimer;
+use crate::platform::{Alarm, Arm, Timer};
+use crate::{Builder, Interest, Registration, run, sleep, spawn};
 
 fn nz(n: usize) -> NonZeroUsize {
     NonZeroUsize::new(n).unwrap()
 }
 
-#[test]
-fn timer_fires_never_early() {
-    run(async {
-        for ms in [0, 1, 2, 5, 16, 20] {
-            let d = Duration::from_millis(ms);
-            let start = Instant::now();
-            sleep(d).await;
-            assert!(start.elapsed() >= d, "{ms} ms sleep woke early");
-        }
-    });
+fn arm(delay: Duration) -> Arm {
+    Arm {
+        deadline: Instant::now() + delay,
+        delay,
+        leeway: Duration::ZERO,
+    }
 }
 
+/// Drop racing the callback, on both timer kinds: no fire after drop, no leak.
 #[test]
 fn timer_drop_before_fire_stress() {
-    let threads: Vec<_> = (0..4)
-        .map(|i| {
+    let threads: Vec<_> = [Qos::Default, Qos::Utility]
+        .into_iter()
+        .flat_map(|q| (0..2u64).map(move |i| (q, i)))
+        .map(|(q, i)| {
             std::thread::spawn(move || {
                 for n in 0..2_000u64 {
-                    let t = Timer::new(Duration::from_micros((n * 7 + i) % 1_500));
+                    let alarm = Arc::new(Alarm::default());
+                    let t = OsTimer::new(
+                        arm(Duration::from_micros((n * 7 + i) % 1_500)),
+                        Arc::clone(&alarm),
+                        q,
+                    );
                     if n % 3 == 0 {
                         std::thread::yield_now();
                     }
                     drop(t);
+                    assert_eq!(Arc::strong_count(&alarm), 1, "timer released its alarm");
                 }
             })
         })
@@ -49,58 +55,26 @@ fn timer_drop_before_fire_stress() {
     }
 }
 
+/// Short sleeps on interactive classes beat the ~15.6 ms system tick.
 #[test]
-fn timer_reset_rearms() {
-    let mut t = Timer::new(Duration::from_secs(3600));
-    t.reset(Duration::from_millis(2));
-    let start = Instant::now();
-    run(std::future::poll_fn(|cx| {
-        t.register(cx.waker());
-        if start.elapsed() >= Duration::from_millis(2) {
-            std::task::Poll::Ready(())
-        } else {
-            std::task::Poll::Pending
-        }
-    }));
-}
-
-#[test]
-fn spawn_join_many() {
+fn short_sleep_is_precise() {
     let rt = Builder::new().build();
-    let sum = rt.block_on(async {
-        let hs: Vec<_> = (0..10_000u64).map(|i| spawn(async move { i })).collect();
-        let mut sum = 0;
-        for h in hs {
-            sum += h.await;
+    let elapsed = rt.block_on(rt.spawn(async {
+        let start = Instant::now();
+        for _ in 0..10 {
+            sleep(Duration::from_millis(1)).await;
         }
-        sum
-    });
-    assert_eq!(sum, 9_999 * 10_000 / 2);
-}
-
-#[test]
-fn spawn_blocking_bounded() {
-    let rt = Builder::new().blocking_concurrency(nz(2)).build();
-    let live = Arc::new(AtomicUsize::new(0));
-    let peak = Arc::new(AtomicUsize::new(0));
-    rt.block_on(async {
-        let hs: Vec<_> = (0..8)
-            .map(|_| {
-                let (live, peak) = (Arc::clone(&live), Arc::clone(&peak));
-                spawn_blocking(move || {
-                    let n = live.fetch_add(1, Ordering::SeqCst) + 1;
-                    peak.fetch_max(n, Ordering::SeqCst);
-                    std::thread::sleep(Duration::from_millis(10));
-                    live.fetch_sub(1, Ordering::SeqCst);
-                })
-            })
-            .collect();
-        for h in hs {
-            h.await;
-        }
-    });
-    let peak = peak.load(Ordering::SeqCst);
-    assert!((1..=2).contains(&peak), "peak {peak}");
+        start.elapsed()
+    }));
+    assert!(
+        elapsed >= Duration::from_millis(10),
+        "never early: {elapsed:?}"
+    );
+    // Generous bound: pre-1803 hosts fall back to the tick (≈156 ms).
+    assert!(
+        elapsed < Duration::from_millis(100),
+        "precise path: {elapsed:?}"
+    );
 }
 
 #[test]
@@ -109,7 +83,10 @@ fn builder_ceiling_applies() {
         .worker_floor(nz(1))
         .worker_ceiling(nz(1))
         .build();
-    assert!(rt.handle().inner.platform.is_private());
+    assert!(
+        rt.handle().inner.sched.is_private(),
+        "sizing knobs → private pool"
+    );
     let live = Arc::new(AtomicUsize::new(0));
     let peak = Arc::new(AtomicUsize::new(0));
     rt.block_on(async {
@@ -128,12 +105,15 @@ fn builder_ceiling_applies() {
             h.await;
         }
     });
-    assert_eq!(peak.load(Ordering::SeqCst), 1);
-    assert!(!Builder::new().build().handle().inner.platform.is_private());
+    assert_eq!(peak.load(Ordering::SeqCst), 1, "ceiling of one worker");
+    assert!(
+        !Builder::new().build().handle().inner.sched.is_private(),
+        "plain settings share the default pool"
+    );
 }
 
 #[test]
-fn nested_spawn_keeps_runtime_qos() {
+fn private_pool_threads_carry_qos() {
     let rt = Builder::new().qos(Qos::Utility).build();
     let (outer, inner) = rt.block_on(rt.spawn(async {
         let outer = qos::current();
@@ -141,25 +121,8 @@ fn nested_spawn_keeps_runtime_qos() {
         sleep(Duration::from_millis(1)).await;
         (outer, spawn(async { qos::current() }).await)
     }));
-    assert_eq!(outer, Some(Qos::Utility));
-    assert_eq!(inner, Some(Qos::Utility));
-}
-
-#[test]
-fn shutdown_cancels_queued() {
-    let rt = Builder::new().worker_ceiling(nz(1)).build();
-    let h = rt.handle();
-    let gate = h.spawn_blocking(|| std::thread::sleep(Duration::from_millis(20)));
-    let queued: Vec<_> = (0..4).map(|i| h.spawn(async move { i })).collect();
-    drop(rt);
-    let late = h.spawn(async { 1 });
-    assert!(late.is_finished(), "spawn after shutdown must cancel");
-    // Queued work either ran before shutdown or was cancelled — never hangs.
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !(gate.is_finished() && queued.iter().all(crate::JoinHandle::is_finished)) {
-        assert!(Instant::now() < deadline, "task hung after shutdown");
-        std::thread::yield_now();
-    }
+    assert_eq!(outer, Some(Qos::Utility), "spawned task");
+    assert_eq!(inner, Some(Qos::Utility), "nested spawn");
 }
 
 #[test]
@@ -171,10 +134,7 @@ fn socket_readiness() {
     let reg = match Registration::new(server.as_raw_socket(), Interest::READ_WRITE) {
         Ok(r) => r,
         // Pre-Windows 11: ProcessSocketNotifications is absent.
-        Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
-            eprintln!("socket_readiness: unsupported on this OS; skipped");
-            return;
-        }
+        Err(e) if e.kind() == std::io::ErrorKind::Unsupported => return,
         Err(e) => panic!("register: {e}"),
     };
     let writer = std::thread::spawn(move || {
@@ -187,8 +147,8 @@ fn socket_readiness() {
         reg.poll_io(cx, Interest::READABLE, |_| server.read(&mut buf))
     }))
     .unwrap();
-    assert_eq!(&buf[..n], b"hello");
-    // Writable immediately; then drained readable goes back to pending-and-rearm.
+    assert_eq!(&buf[..n], b"hello", "payload");
+    // Writable after the read notification disarmed both directions: re-armed on demand.
     run(std::future::poll_fn(|cx| {
         reg.poll_ready(cx, Interest::WRITABLE)
     }))

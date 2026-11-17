@@ -1,78 +1,67 @@
-//! GCD scheduler via [`dispatch2`] — the OS already steals and autoscales.
+//! GCD scheduler: tasks go straight onto the runtime's `QoS` queue with
+//! `dispatch_async_f`, the `Runnable` pointer as context — no block or box per
+//! wake. libdispatch balances workers across cores and `QoS` classes itself.
 
-use dispatch2::{DispatchQueue, DispatchQueueAttr, DispatchRetained, GlobalQueueIdentifier};
-use qos::Qos;
-use std::future::Future;
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::runtime::Builder;
-use crate::task::{self, JoinHandle};
+use dispatch2::{DispatchQueue, DispatchQueueAttr, DispatchRetained};
 
-/// Process-global concurrent queue for the given QoS.
-#[inline]
-fn global_queue(qos: Qos) -> DispatchRetained<DispatchQueue> {
-    DispatchQueue::global_queue(GlobalQueueIdentifier::QualityOfService(qos.to_dispatch()))
+use super::global_queue;
+use crate::platform::{Builder, Runnable, Scheduler};
+
+/// Async lane (global or private concurrent queue) + blocking lane (global queue).
+#[derive(Debug)]
+pub(crate) struct OsScheduler {
+    queue: DispatchRetained<DispatchQueue>,
+    blocking: DispatchRetained<DispatchQueue>,
+    closed: AtomicBool,
 }
 
-/// Darwin builder knobs.
-#[derive(Clone, Debug, Default)]
-#[non_exhaustive]
-pub struct PlatformBuilder {
-    pub private_queue: bool,
-}
-
-impl PlatformBuilder {
-    /// Run tasks on a private concurrent queue targeting the QoS global queue.
-    pub fn private_queue(mut self, yes: bool) -> Self {
-        self.private_queue = yes;
-        self
+impl OsScheduler {
+    fn submit(&self, queue: &DispatchQueue, task: Runnable) {
+        if self.closed.load(Ordering::Acquire) {
+            drop(task); // cancels the task
+            return;
+        }
+        // SAFETY: `run` reclaims the pointer exactly once; GCD retains the
+        // queue until the function returns.
+        unsafe { queue.exec_async_f(task.into_raw(), run) };
     }
 }
 
-pub struct PlatformRuntime {
-    queue: DispatchRetained<DispatchQueue>,
-    blocking_queue: DispatchRetained<DispatchQueue>,
-    poll_budget: u32,
-}
-
-impl PlatformRuntime {
-    pub fn build(builder: &Builder) -> Self {
-        let global = global_queue(builder.qos);
-        let queue = if builder.platform.private_queue {
-            DispatchQueue::new_with_target(
-                "rt.private",
-                DispatchQueueAttr::concurrent(),
-                Some(&global),
-            )
+impl Scheduler for OsScheduler {
+    fn new(b: &Builder) -> Self {
+        let global = global_queue(b.qos);
+        let queue = if b.private_queue {
+            DispatchQueue::new_with_target("rt", DispatchQueueAttr::concurrent(), Some(&global))
         } else {
             global.clone()
         };
         Self {
             queue,
-            blocking_queue: global,
-            poll_budget: builder.poll_budget.max(1),
+            blocking: global,
+            closed: AtomicBool::new(false),
         }
     }
 
-    pub fn spawn<F>(&self, future: F) -> JoinHandle<F::Output>
-    where
-        F: Future + Send + 'static,
-        F::Output: Send + 'static,
-    {
-        let queue = self.queue.clone();
-        task::spawn_with(future, self.poll_budget, move |r| {
-            queue.exec_async(move || r.run())
-        })
+    fn schedule(&self, task: Runnable) {
+        self.submit(&self.queue, task);
     }
 
-    pub fn spawn_blocking<F, R>(&self, f: F) -> JoinHandle<R>
-    where
-        F: FnOnce() -> R + Send + 'static,
-        R: Send + 'static,
-    {
-        let queue = self.blocking_queue.clone();
-        task::spawn_blocking_with(f, move |r| queue.exec_async(move || r.run()))
+    /// GCD grows its pool when workers block, so blocking work shares the class's queue.
+    fn schedule_blocking(&self, task: Runnable) {
+        self.submit(&self.blocking, task);
     }
 
-    /// GCD queues are process-owned; nothing to stop.
-    pub fn shutdown(&self) {}
+    /// Later schedules cancel. GCD cannot withdraw already-submitted functions,
+    /// so those still run (or cancel, if core sees the runtime closed).
+    fn shutdown(&self) {
+        self.closed.store(true, Ordering::Release);
+    }
+}
+
+extern "C" fn run(ctx: *mut c_void) {
+    // SAFETY: `ctx` came from `Runnable::into_raw` in `submit`; GCD calls this once.
+    unsafe { Runnable::from_raw(ctx) }.run();
 }

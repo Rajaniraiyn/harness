@@ -1,8 +1,10 @@
 //! One [`net::Client`], many concurrent requests on [`rt`].
 //!
 //! ```ignore
-//! cargo run -p net --example rt_parallel --features rt
+//! cargo run -p net --example rt_parallel
 //! ```
+
+#![expect(clippy::print_stdout, reason = "example output")]
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     rt::Builder::new()

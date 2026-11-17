@@ -17,19 +17,32 @@ OS-native HTTP / WebSocket client. Default builds stay on system stacks — no r
 - **Cancellation** — dropping the `send` future, the `Response` or its `BodyStream` cancels the OS transfer.
 - **Backpressure** — `body_high_water` / `body_low_water` pause / resume the OS read.
 
-## OS-specific knobs
+## Options and policies
 
-One pattern on every target (mirrors `rt::Builder::platform`):
+`ClientOptions` is the builder. Portable fields come first; OS knobs are
+`#[cfg]`-gated fields with setters on the same struct (no closures, no
+per-OS modules):
 
 ```rust
 let client = net::Client::builder()
-    .platform(|p| p.tcp_keepalive(false)) // net::os::linux::ClientOptions on Linux
+    .timeout(Duration::from_secs(30))           // total: core rt timer on every OS
+    .connect_timeout(Duration::from_secs(5))    // native connect deadline
+    .redirects(net::Redirects { max: 5 })       // 0 = never follow
+    .decompress(true)                           // native decoding, headers normalized
     .build()?;
-let req = net::Request::get(url)
-    .options(net::RequestOptions::new().platform(|p| p.forbid_reuse(true)));
+#[cfg(target_vendor = "apple")]
+let client = net::Client::builder().waits_for_connectivity(true).build()?;
+let req = net::Request::get(url).options(net::RequestOptions::new().skip_cookies(true));
 ```
 
-`net::os::{apple, windows, linux, android}` hold the per-target `ClientOptions` / `RequestOptions`.
+Every consumer-visible semantic is defined once in core (`policy.rs`) and mapped
+onto the native mechanism per backend (table at the top of `platform/mod.rs`):
+`Timeouts { total, connect, idle }`, `Redirects`, `decompress`, `HttpVersionPref`
+(`Auto` = HTTP/2 + HTTP/3 only for origins that advertised `Alt-Svc: h3`, cached
+per client), `User-Agent` / header validation, proxy parsing (`ProxyOptions::custom`),
+WebSocket scheme / close-code rules, and the `NetError` taxonomy
+(`Timeout { phase }`, `Dns`, `Connect`, `Tls`, `TooManyRedirects`, `BodyLimit`,
+`Cancelled`, `Io` (errno / Win32), `Backend { domain, code }`).
 
 ## Binary size
 
@@ -41,27 +54,26 @@ No rustls / hyper / tokio on any target.
 
 ## Network-transfer QoS
 
-`ClientBuilder::network_qos(qos::Qos::Utility)` (default) maps to:
+`ClientOptions::network_qos(qos::Qos::Utility)` (default) maps to:
 
 - Apple session queue `NSQualityOfService` + `NSURLRequest.networkServiceType`
-- curl / WinHTTP / Android worker threads via `qos::apply`
+- curl reactor / Android worker threads via `qos::set_current` (one Android pool per QoS)
+- Apple `Background` also sets `discretionary` (OS defers to Wi-Fi / power)
 
 Prefer `Utility` for background sync, `UserInitiated` for user-visible fetches.
 
 ## Caching
 
-| Behavior | Apple | Windows / Linux |
-|----------|-------|-----------------|
-| `Off` (default) | ephemeral / reload | no client cache (curl has none) |
-| `BestEffort` | shared URL cache + protocol policy | same as `Off` on Linux |
+No portable cache knob: Apple has `url_cache` (default off → ephemeral session);
+Windows and Linux never cache.
 
 ## Cold start
 
-`Client::new` / `PlatformClient::new` do **not** start curl reactors, WinHTTP sessions, or NSURLSession until the first `send` / `connect_ws`. Android HttpEngine stays lazy behind the JNI engine mutex.
+An idle `Client` holds no thread, timer or wakeup: `Client::new` does **not** start curl reactors, WinHTTP sessions, or NSURLSession until the first `send` / `connect_ws`. Android HttpEngine stays lazy behind the JNI engine mutex.
 
 ## Ownership
 
-FFI callback contexts use workspace `lease` (WinHTTP / JNI) or an owned box keyed by transfer id (curl). OS handles keep `Drop` wrappers.
+FFI callback contexts are plain `Arc::into_raw` / `from_raw` (JNI, WinHTTP) or an owned box keyed by transfer id (curl). OS handles keep `Drop` wrappers.
 
 ## Parallelism & concurrency
 
@@ -90,7 +102,7 @@ let (ra, rb) = (a.await?, b.await?);
 | `rt` | `spawn` / `spawn_blocking` / `Builder::qos` for CPU scheduling |
 | `qos` | Maps Utility / UserInitiated onto GCD / priority / nice |
 
-See `examples/rt_parallel.rs`. Tune Apple host parallelism with `http_maximum_connections_per_host`, curl with `max_connects`.
+See `examples/rt_parallel.rs`. Tune per-host parallelism with the portable `max_connections_per_host`.
 
 **Backend notes under load**
 

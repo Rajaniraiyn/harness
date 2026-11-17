@@ -1,153 +1,175 @@
-//! Timers via `CreateThreadpoolTimer` + `SetThreadpoolTimerEx`.
+//! One-shot timers on the Thread Pool.
 //!
-//! - Coalescing: a tolerance window of ~1/16 of the delay (≤ 15 ms, 0 below
-//!   16 ms) lets the kernel batch idle wakeups. Timers never fire early by
-//!   design — but Windows waits can expire up to a tick before the requested
-//!   time as measured by `Instant` (QPC), so the callback re-checks the
-//!   deadline and re-arms itself for the remainder instead of waking early.
-//! - [`Timer::reset`] re-arms in place; no reallocation.
-//! - `Drop` disarms, cancels pending callbacks and waits for running ones, so
-//!   the context can be freed. (A `Waker` that polls inline and drops its
-//!   `Sleep` from inside `wake()` would deadlock here — wakers must schedule.)
+//! - Coarse (`CreateThreadpoolTimer`): rounds up to the system tick (~15.6 ms)
+//!   and coalesces within the core leeway. Used for delays of a tick or more,
+//!   and always for `Utility` / `Background`.
+//! - Precise (high-resolution waitable timer + `CreateThreadpoolWait`, Windows
+//!   10 1803+): short delays on interactive classes fire within ~1 ms instead
+//!   of a full tick, without raising the global timer resolution. Falls back
+//!   to coarse where unsupported.
+//!
+//! The timer kind is chosen at creation; `reset` re-arms in place. `Drop`
+//! cancels, waits for a running callback and closes, so no `fire` follows it.
+//! (A waker that polls inline and drops its `Sleep` from inside `wake()` would
+//! deadlock there — wakers must schedule.)
 
 use std::ffi::c_void;
-use std::sync::LazyLock;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::task::Waker;
-use std::time::{Duration, Instant};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::sync::Arc;
+use std::time::Duration;
 
-use atomic_waker::AtomicWaker;
+use qos::Qos;
 use windows_sys::Win32::Foundation::FILETIME;
 use windows_sys::Win32::System::Threading::{
-    CloseThreadpoolTimer, CreateThreadpoolTimer, PTP_CALLBACK_INSTANCE, PTP_TIMER,
-    SetThreadpoolTimerEx, WaitForThreadpoolTimerCallbacks,
+    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CloseThreadpoolTimer, CloseThreadpoolWait,
+    CreateThreadpoolTimer, CreateThreadpoolWait, CreateWaitableTimerExW, PTP_CALLBACK_INSTANCE,
+    PTP_TIMER, PTP_WAIT, SetThreadpoolTimerEx, SetThreadpoolWait, SetWaitableTimerEx,
+    TIMER_ALL_ACCESS, TP_CALLBACK_ENVIRON_V3, WaitForThreadpoolTimerCallbacks,
+    WaitForThreadpoolWaitCallbacks,
 };
 
-/// `deadline` value meaning "not armed".
-const NEVER: u64 = u64::MAX;
+use super::tpool::callback_env;
+use crate::platform::{Alarm, Arm, Timer};
 
-struct Inner {
-    waker: AtomicWaker,
-    /// Nanoseconds since [`BASE`], or [`NEVER`].
-    deadline: AtomicU64,
-    /// Set by `Drop`: callbacks must stop re-arming.
-    closed: AtomicBool,
+/// Delays below one system tick use the precise path.
+const TICK: Duration = Duration::from_micros(15_625);
+
+/// Thread Pool timer that fires an [`Alarm`].
+#[derive(Debug)]
+pub(crate) struct OsTimer {
+    kind: Kind,
+    /// Callback context (`Arc::as_ptr`); outlives every callback (see `Drop`).
+    _alarm: Arc<Alarm>,
 }
 
-pub struct Timer {
-    /// Boxed: its address is the callback context and must not move.
-    inner: Box<Inner>,
-    timer: PTP_TIMER,
+#[derive(Debug)]
+enum Kind {
+    Coarse(PTP_TIMER),
+    Precise { wait: PTP_WAIT, timer: OwnedHandle },
 }
 
-static BASE: LazyLock<Instant> = LazyLock::new(Instant::now);
-
-fn now_ns() -> u64 {
-    BASE.elapsed().as_nanos() as u64
-}
-
-fn to_ns(deadline: Instant) -> u64 {
-    u64::try_from(deadline.saturating_duration_since(*BASE).as_nanos()).unwrap_or(NEVER - 1)
-}
-
-impl Timer {
-    /// Armed to fire after `duration`.
-    pub fn new(duration: Duration) -> Self {
-        LazyLock::force(&BASE);
-        let inner = Box::new(Inner {
-            waker: AtomicWaker::new(),
-            deadline: AtomicU64::new(NEVER),
-            closed: AtomicBool::new(false),
-        });
-        let ctx = std::ptr::from_ref::<Inner>(&inner)
-            .cast_mut()
-            .cast::<c_void>();
-        // SAFETY: `ctx` points into the Box, which outlives the timer (see Drop).
-        let timer = unsafe { CreateThreadpoolTimer(Some(on_timer), ctx, std::ptr::null()) };
-        if timer == 0 {
-            // Only fails on resource exhaustion; there is no meaningful fallback.
-            panic!(
-                "rt: CreateThreadpoolTimer failed: {}",
-                std::io::Error::last_os_error()
-            );
-        }
-        let mut t = Self { inner, timer };
-        t.reset(duration);
+impl Timer for OsTimer {
+    fn new(arm: Arm, alarm: Arc<Alarm>, qos: Qos) -> Self {
+        let ctx = Arc::as_ptr(&alarm).cast_mut().cast::<c_void>();
+        let env = callback_env(0, qos);
+        let precise = arm.delay < TICK && !matches!(qos, Qos::Utility | Qos::Background);
+        let kind = precise
+            .then(|| precise_kind(ctx, &env))
+            .flatten()
+            .unwrap_or_else(|| {
+                // SAFETY: `ctx` outlives the timer (see `Drop`); `env` is copied.
+                let timer = unsafe { CreateThreadpoolTimer(Some(on_timer), ctx, &raw const env) };
+                // Only fails on resource exhaustion; there is no meaningful fallback.
+                assert!(
+                    timer != 0,
+                    "rt: CreateThreadpoolTimer failed: {}",
+                    std::io::Error::last_os_error()
+                );
+                Kind::Coarse(timer)
+            });
+        let mut t = Self {
+            kind,
+            _alarm: alarm,
+        };
+        t.reset(arm);
         t
     }
 
-    /// Re-arm to fire after `duration` from now (replaces any pending expiry).
-    /// Overflowing durations disarm.
-    pub fn reset(&mut self, duration: Duration) {
-        let ns = Instant::now().checked_add(duration).map_or(NEVER, to_ns);
-        self.inner.deadline.store(ns, Ordering::Release);
-        if ns == NEVER {
-            // SAFETY: live timer; null due time stops new expiries.
-            unsafe { SetThreadpoolTimerEx(self.timer, std::ptr::null(), 0, 0) };
-        } else {
-            arm(self.timer, ns.saturating_sub(now_ns()));
-        }
-    }
-
-    pub fn register(&self, waker: &Waker) {
-        self.inner.waker.register(waker);
-    }
-}
-
-/// Arm `timer` to fire in `remaining_ns`, with a proportional coalescing window.
-fn arm(timer: PTP_TIMER, remaining_ns: u64) {
-    // Negative FILETIME = relative, in 100 ns units; round up so we never undershoot.
-    let rel = -(remaining_ns.div_ceil(100).clamp(1, i64::MAX as u64) as i64);
-    let due = FILETIME {
-        dwLowDateTime: rel as u32,
-        dwHighDateTime: (rel >> 32) as u32,
-    };
-    let window_ms = (remaining_ns / 16 / 1_000_000).min(15) as u32;
-    // SAFETY: live timer; one-shot (period 0). Return value only reports whether
-    // a previous expiry was pending.
-    unsafe { SetThreadpoolTimerEx(timer, &due, 0, window_ms) };
-}
-
-unsafe extern "system" fn on_timer(_: PTP_CALLBACK_INSTANCE, ctx: *mut c_void, timer: PTP_TIMER) {
-    // SAFETY: `ctx` is the boxed Inner; Drop waits for callbacks before freeing it.
-    let inner = unsafe { &*ctx.cast::<Inner>() };
-    loop {
-        let deadline = inner.deadline.load(Ordering::Acquire);
-        if deadline == NEVER {
-            return;
-        }
-        let now = now_ns();
-        if now >= deadline {
-            inner.waker.wake();
-            return;
-        }
-        // Fired early (tick rounding vs QPC): re-arm for the remainder.
-        if inner.closed.load(Ordering::Acquire) {
-            return;
-        }
-        arm(timer, deadline - now);
-        // A concurrent `reset` may have stored a new deadline before our arm
-        // replaced its expiry; re-arm for the latest value.
-        if inner.deadline.load(Ordering::Acquire) == deadline {
-            return;
-        }
-    }
-}
-
-impl Drop for Timer {
-    fn drop(&mut self) {
-        self.inner.closed.store(true, Ordering::Release);
-        // SAFETY: timer owned exclusively. Disarm + cancel/wait twice: a callback
-        // that started before `closed` was set may have re-armed during the first
-        // wait; later callbacks see `closed` and never re-arm. CloseThreadpoolTimer
-        // alone does not wait, so this ordering is what makes freeing `inner` safe.
-        #[allow(clippy::multiple_unsafe_ops_per_block)]
-        unsafe {
-            for _ in 0..2 {
-                SetThreadpoolTimerEx(self.timer, std::ptr::null(), 0, 0);
-                WaitForThreadpoolTimerCallbacks(self.timer, 1);
+    fn reset(&mut self, arm: Arm) {
+        // Relative due time in 100 ns units (negative), rounded up so we never undershoot.
+        let due = -(arm
+            .delay
+            .as_nanos()
+            .div_ceil(100)
+            .clamp(1, i64::MAX as u128) as i64);
+        let window_ms = arm.leeway.as_millis() as u32;
+        match &self.kind {
+            Kind::Coarse(timer) => {
+                let ft = FILETIME {
+                    dwLowDateTime: due as u32,
+                    dwHighDateTime: (due >> 32) as u32,
+                };
+                // SAFETY: live timer; one-shot (period 0). The return value only
+                // reports whether an expiry was pending.
+                unsafe { SetThreadpoolTimerEx(*timer, &raw const ft, 0, window_ms) };
             }
-            CloseThreadpoolTimer(self.timer);
+            Kind::Precise { wait, timer } => {
+                // SAFETY: live timer handle; no completion routine.
+                let set = unsafe {
+                    SetWaitableTimerEx(
+                        timer.as_raw_handle(),
+                        &raw const due,
+                        0,
+                        None,
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        window_ms,
+                    )
+                };
+                debug_assert!(set != 0, "SetWaitableTimerEx on a live timer");
+                // SAFETY: live wait object and handle; replaces any pending wait.
+                unsafe { SetThreadpoolWait(*wait, timer.as_raw_handle(), std::ptr::null()) };
+            }
+        }
+    }
+}
+
+/// High-resolution waitable timer + TP wait, or `None` where unsupported.
+fn precise_kind(ctx: *mut c_void, env: &TP_CALLBACK_ENVIRON_V3) -> Option<Kind> {
+    // SAFETY: no name or security attributes; fails cleanly before Windows 10 1803.
+    let raw = unsafe {
+        CreateWaitableTimerExW(
+            std::ptr::null(),
+            std::ptr::null(),
+            CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+            TIMER_ALL_ACCESS,
+        )
+    };
+    if raw.is_null() {
+        return None;
+    }
+    // SAFETY: fresh handle, owned from here on.
+    let timer = unsafe { OwnedHandle::from_raw_handle(raw) };
+    // SAFETY: `ctx` outlives the wait (see `Drop`); `env` is copied.
+    let wait = unsafe { CreateThreadpoolWait(Some(on_wait), ctx, env) };
+    (wait != 0).then_some(Kind::Precise { wait, timer })
+}
+
+/// # Safety
+/// `ctx` is the timer's `Alarm`, alive until `Drop` has waited for callbacks.
+unsafe extern "system" fn on_timer(_: PTP_CALLBACK_INSTANCE, ctx: *mut c_void, _: PTP_TIMER) {
+    // SAFETY: per the contract above.
+    unsafe { &*ctx.cast::<Alarm>() }.fire();
+}
+
+/// # Safety
+/// As [`on_timer`].
+unsafe extern "system" fn on_wait(_: PTP_CALLBACK_INSTANCE, ctx: *mut c_void, _: PTP_WAIT, _: u32) {
+    // SAFETY: per the contract above.
+    unsafe { &*ctx.cast::<Alarm>() }.fire();
+}
+
+impl Drop for OsTimer {
+    fn drop(&mut self) {
+        // Stop new expiries, cancel queued callbacks, wait for a running one; then
+        // nothing references `alarm` (callbacks never re-arm). Close alone does not wait.
+        match &self.kind {
+            Kind::Coarse(timer) => {
+                // SAFETY: live timer owned exclusively; null due time disarms.
+                unsafe { SetThreadpoolTimerEx(*timer, std::ptr::null(), 0, 0) };
+                // SAFETY: as above.
+                unsafe { WaitForThreadpoolTimerCallbacks(*timer, 1) };
+                // SAFETY: as above; not used again.
+                unsafe { CloseThreadpoolTimer(*timer) };
+            }
+            Kind::Precise { wait, .. } => {
+                // SAFETY: live wait owned exclusively; null handle disarms.
+                unsafe { SetThreadpoolWait(*wait, std::ptr::null_mut(), std::ptr::null()) };
+                // SAFETY: as above.
+                unsafe { WaitForThreadpoolWaitCallbacks(*wait, 1) };
+                // SAFETY: as above; not used again. The timer handle closes after this.
+                unsafe { CloseThreadpoolWait(*wait) };
+            }
         }
     }
 }

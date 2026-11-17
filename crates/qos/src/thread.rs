@@ -1,10 +1,9 @@
-//! Per-thread QoS state + `std::thread` integration.
+//! Per-thread `QoS` class state.
 
 use std::cell::Cell;
 use std::io;
 use std::marker::PhantomData;
 use std::rc::Rc;
-use std::thread::{Builder, JoinHandle, Scope, ScopedJoinHandle};
 
 use crate::class::Qos;
 use crate::platform;
@@ -16,11 +15,16 @@ thread_local! {
 
 /// Apply `qos` to the calling thread.
 ///
-/// No-op if `qos` is already the last applied class. On error the thread's
-/// state is reported as unknown ([`current`] returns `None`).
+/// No-op if `qos` is already the last applied class, or if it is
+/// [`Qos::Default`] and the thread still runs with its inherited class (the OS
+/// already decides). On error the thread's state is reported as unknown
+/// ([`current`] returns `None`).
+///
+/// # Errors
+/// The OS refused the change, e.g. raising priority without privilege on Linux.
 pub fn set_current(qos: Qos) -> io::Result<()> {
     let prev = CURRENT.get();
-    if prev == Some(qos) {
+    if prev == Some(qos) || (prev.is_none() && qos == Qos::Default) {
         return Ok(());
     }
     let res = platform::apply(prev, qos);
@@ -40,6 +44,7 @@ pub fn current() -> Option<Qos> {
 /// class — or [`Qos::Default`] if it was unknown.
 pub fn scoped(qos: Qos) -> QosGuard {
     let previous = CURRENT.get();
+    // Best-effort by contract: the guard still restores on drop.
     let _ = set_current(qos);
     QosGuard {
         previous,
@@ -47,7 +52,7 @@ pub fn scoped(qos: Qos) -> QosGuard {
     }
 }
 
-/// Restores the previous QoS on drop. `!Send`: QoS is per-thread.
+/// Restores the previous class on drop. `!Send`: the class is per-thread.
 #[derive(Debug)]
 #[must_use = "if unused, the QoS class is immediately restored"]
 pub struct QosGuard {
@@ -57,74 +62,8 @@ pub struct QosGuard {
 
 impl Drop for QosGuard {
     fn drop(&mut self) {
+        // Drop can't report errors; failure leaves the state unknown.
         let _ = set_current(self.previous.unwrap_or_default());
-    }
-}
-
-/// Spawn threads that start with a [`Qos`].
-pub trait BuilderExt {
-    fn qos(self, qos: Qos) -> QosBuilder;
-}
-
-impl BuilderExt for Builder {
-    #[inline]
-    fn qos(self, qos: Qos) -> QosBuilder {
-        QosBuilder { inner: self, qos }
-    }
-}
-
-/// [`Builder`] with a configured [`Qos`] (applied best-effort on the new thread).
-#[derive(Debug)]
-pub struct QosBuilder {
-    inner: Builder,
-    qos: Qos,
-}
-
-impl QosBuilder {
-    #[inline]
-    pub fn name(mut self, name: String) -> Self {
-        self.inner = self.inner.name(name);
-        self
-    }
-
-    #[inline]
-    pub fn stack_size(mut self, size: usize) -> Self {
-        self.inner = self.inner.stack_size(size);
-        self
-    }
-
-    #[inline]
-    pub fn qos(mut self, qos: Qos) -> Self {
-        self.qos = qos;
-        self
-    }
-
-    pub fn spawn<F, T>(self, f: F) -> io::Result<JoinHandle<T>>
-    where
-        F: FnOnce() -> T + Send + 'static,
-        T: Send + 'static,
-    {
-        let qos = self.qos;
-        self.inner.spawn(move || {
-            let _ = set_current(qos);
-            f()
-        })
-    }
-
-    pub fn spawn_scoped<'scope, 'env, F, T>(
-        self,
-        scope: &'scope Scope<'scope, 'env>,
-        f: F,
-    ) -> io::Result<ScopedJoinHandle<'scope, T>>
-    where
-        F: FnOnce() -> T + Send + 'scope,
-        T: Send + 'scope,
-    {
-        let qos = self.qos;
-        self.inner.spawn_scoped(scope, move || {
-            let _ = set_current(qos);
-            f()
-        })
     }
 }
 
@@ -135,10 +74,13 @@ mod tests {
     #[test]
     fn starts_unknown_and_tracks() {
         std::thread::spawn(|| {
-            assert_eq!(current(), None);
+            assert_eq!(current(), None, "new threads start unknown");
+            // Default on an inherited thread is skipped and stays unknown.
+            set_current(Qos::Default).unwrap();
+            assert_eq!(current(), None, "Default on unknown is a no-op");
             // Lowering is permitted unprivileged on every backend.
             set_current(Qos::Utility).unwrap();
-            assert_eq!(current(), Some(Qos::Utility));
+            assert_eq!(current(), Some(Qos::Utility), "tracks the applied class");
             set_current(Qos::Utility).unwrap();
         })
         .join()
@@ -150,24 +92,17 @@ mod tests {
         std::thread::spawn(|| {
             {
                 let _g = scoped(Qos::Background);
-                assert_eq!(current(), Some(Qos::Background));
+                assert_eq!(current(), Some(Qos::Background), "guard applies");
             }
             // Unknown → Default on restore (may fail unprivileged on Linux).
-            assert!(matches!(current(), Some(Qos::Default) | None));
+            assert!(
+                matches!(current(), Some(Qos::Default) | None),
+                "restored to {:?}",
+                current()
+            );
         })
         .join()
         .unwrap();
-    }
-
-    #[test]
-    fn builder_applies() {
-        let q = Builder::new()
-            .qos(Qos::Utility)
-            .spawn(current)
-            .unwrap()
-            .join()
-            .unwrap();
-        assert_eq!(q, Some(Qos::Utility));
     }
 
     #[cfg(windows)]
@@ -179,12 +114,21 @@ mod tests {
                 Qos::Default,
                 Qos::Background,
                 Qos::UserInitiated,
+                Qos::Default,
             ] {
                 set_current(q).unwrap();
+                assert_eq!(current(), Some(q), "applied {q:?}");
             }
-            set_current(Qos::Default).unwrap();
         })
         .join()
         .unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_process_power() {
+        for q in [Qos::Utility, Qos::UserInitiated, Qos::Default] {
+            crate::set_process(q).unwrap();
+        }
     }
 }

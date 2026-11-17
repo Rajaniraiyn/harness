@@ -15,12 +15,14 @@
 //!
 //! # Backends
 //!
-//! | OS | Scheduler | Park / I/O |
-//! |----|-----------|------------|
-//! | Apple (macOS/iOS/…) | GCD (`dispatch2`) | dispatch semaphore / sources |
-//! | Windows | Thread Pool | WaitOnAddress / IOCP |
-//! | Linux | lazy thread pool | futex / epoll + timerfd |
-//! | Android | lazy thread pool | ALooper / epoll + timerfd |
+//! | OS | Scheduler | I/O + timers |
+//! |----|-----------|--------------|
+//! | Apple (macOS/iOS/...) | GCD (`dispatch2`) | dispatch sources |
+//! | Windows | Thread Pool | `ProcessSocketNotifications` / TP timers |
+//! | Linux, Android | lazy pool (shared injector) | epoll + timerfd |
+//!
+//! Blocking entry points ([`run`], [`LocalSet::block_on`]) park with
+//! `std::thread` (futex / `WaitOnAddress` / ulock under the hood).
 //!
 //! Free functions ([`spawn`], [`spawn_blocking`]) target the current
 //! [`Handle`]: the runtime entered via [`Runtime::block_on`] /
@@ -29,53 +31,37 @@
 //!
 //! Scheduling intent: [`qos`]. HTTP stays in `net` (BYOR — drive with any executor).
 
-#![forbid(unsafe_op_in_unsafe_fn)]
-
 mod io;
-mod park;
 mod platform;
 mod runtime;
+pub mod sync;
 mod task;
 mod time;
-mod util;
 
 pub use io::{Interest, RawIo, Ready, ReadyEvent, Registration};
+#[cfg(target_vendor = "apple")]
+pub use platform::apple::{main_queue, run_on_main};
 pub use rt_macros::main;
 pub use runtime::{Builder, Handle, Runtime};
 pub use task::{JoinHandle, LocalSet};
 pub use time::{Elapsed, Sleep, Timeout, sleep, sleep_until, timeout};
 
-/// Per-OS extension point: builder knobs and OS-specific helpers.
-pub mod os {
-    /// OS-specific [`Builder`](crate::Builder) options, set via [`Builder::os`](crate::Builder::os).
-    pub use crate::platform::PlatformBuilder as OsBuilder;
-
-    #[cfg(target_vendor = "apple")]
-    pub use crate::platform::{main_queue, run_on_main};
-}
-
 use std::future::Future;
-use std::task::{Context, Poll};
+use std::pin::pin;
+use std::task::{Context, Poll, Waker};
 
-use park::{Park, ParkWaker};
-
-/// Drive `future` to completion on the current thread.
+/// Drive `future` to completion on the current thread (parks while pending).
 pub fn run<F: Future>(future: F) -> F::Output {
-    let mut future = std::pin::pin!(future);
-    let (park, waker) = ParkWaker::new(platform::OsPark::new());
+    let mut future = pin!(future);
+    let notify = task::ThreadWaker::current();
+    let waker = Waker::from(std::sync::Arc::clone(&notify));
     let mut cx = Context::from_waker(&waker);
     loop {
-        match future.as_mut().poll(&mut cx) {
-            Poll::Ready(out) => return out,
-            Poll::Pending => park.0.park(),
+        if let Poll::Ready(out) = future.as_mut().poll(&mut cx) {
+            return out;
         }
+        notify.wait();
     }
-}
-
-#[doc(hidden)]
-#[inline]
-pub fn block_on<F: Future>(future: F) -> F::Output {
-    run(future)
 }
 
 /// Spawn onto the current runtime (see crate docs).
@@ -147,14 +133,14 @@ mod tests {
     #[cfg_attr(miri, ignore = "OS thread pool")]
     fn spawn_panic_resumes_in_joiner() {
         let r = std::panic::catch_unwind(|| run(spawn(async { panic!("task") })));
-        assert!(r.is_err());
+        assert!(r.is_err(), "panic resumed");
     }
 
     #[test]
     #[cfg_attr(miri, ignore = "OS thread pool")]
     fn many_spawns_complete() {
         let rt = Builder::new()
-            .worker_ceiling(std::num::NonZeroUsize::new(2).unwrap())
+            .worker_ceiling(std::num::NonZeroUsize::MIN.saturating_add(1))
             .build();
         let sum = rt.block_on(async {
             let hs: Vec<_> = (0..1000u64).map(|i| spawn(async move { i })).collect();
@@ -164,7 +150,7 @@ mod tests {
             }
             sum
         });
-        assert_eq!(sum, 999 * 1000 / 2);
+        assert_eq!(sum, 999 * 1000 / 2, "all tasks ran");
     }
 
     #[test]
@@ -182,7 +168,8 @@ mod tests {
             run(timeout(Duration::from_millis(1), async {
                 sleep(Duration::from_secs(10)).await;
             }))
-            .is_err()
+            .is_err(),
+            "timed out"
         );
     }
 }

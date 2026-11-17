@@ -1,14 +1,16 @@
 //! Windows console: native input records + VT output.
 //!
 //! Input is read with `ReadConsoleInputW`, not `ENABLE_VIRTUAL_TERMINAL_INPUT`:
-//! records carry exact modifiers (Shift/Ctrl+Enter, AltGr vs Ctrl+Alt), report
+//! records carry exact modifiers (Shift/Ctrl+Enter, `AltGr` vs Ctrl+Alt), report
 //! resizes (`WINDOW_BUFFER_SIZE_EVENT`), work on every console host back to
 //! conhost v1, and bypass std's console reader (which ends input on Ctrl+Z).
 //! The cost is that bracketed paste is unavailable, so a burst of text keys read
 //! together is treated as a paste ([`coalesce_paste`]).
 //!
-//! Output enables `ENABLE_VIRTUAL_TERMINAL_PROCESSING`; if the console refuses
-//! (pre-Windows 10), `enter` returns `None` and the editor uses cooked input.
+//! Output enables `ENABLE_VIRTUAL_TERMINAL_PROCESSING` and is written as UTF-16
+//! with `WriteConsoleW`, so the console code page is never touched. If the
+//! console refuses VT (pre-Windows 10), `open` returns `None` and the editor
+//! uses cooked input.
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
@@ -30,22 +32,38 @@ use windows_sys::core::BOOL;
 use super::Event;
 use crate::keys::{KeyCode, KeyEvent, Mods};
 
+/// Console modes are raw; the statics below describe how to undo that.
 static ACTIVE: AtomicBool = AtomicBool::new(false);
+/// A raw session exists (one per process at a time).
 static OWNED: AtomicBool = AtomicBool::new(false);
 static IN_H: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static OUT_H: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static IN_MODE: AtomicU32 = AtomicU32::new(0);
 static OUT_MODE: AtomicU32 = AtomicU32::new(0);
 
+/// UTF-16 of an ASCII literal, at compile time.
+const fn wide<const N: usize>(s: &str) -> [u16; N] {
+    let b = s.as_bytes();
+    assert!(b.len() == N, "length mismatch");
+    let mut out = [0u16; N];
+    let mut i = 0;
+    while i < N {
+        assert!(b[i].is_ascii(), "ASCII only");
+        out[i] = b[i] as u16;
+        i += 1;
+    }
+    out
+}
+
 /// Close any synchronized update, cursor visible.
-const EXIT_SEQ: &str = "\x1b[?2026l\x1b[?25h";
+const EXIT_SEQ: [u16; 14] = wide("\x1b[?2026l\x1b[?25h");
 
 /// Restore the original console modes. Idempotent; safe from any thread.
 fn restore_console() {
     if ACTIVE.swap(false, Ordering::AcqRel) {
         let out = OUT_H.load(Ordering::Acquire);
-        let _ = write_console(out, &EXIT_SEQ.encode_utf16().collect::<Vec<_>>());
-        // SAFETY: handles and modes were captured from these same handles in `enter`.
+        let _ = write_console(out, &EXIT_SEQ);
+        // SAFETY: handles and modes were captured from these same handles in `open`.
         unsafe {
             SetConsoleMode(
                 IN_H.load(Ordering::Acquire),
@@ -64,16 +82,37 @@ unsafe extern "system" fn on_ctrl(_kind: u32) -> BOOL {
     0
 }
 
-fn std_handle(which: u32) -> Option<HANDLE> {
-    // SAFETY: no preconditions; the handle is borrowed for the process lifetime.
-    let h = unsafe { GetStdHandle(which) };
-    (!h.is_null() && h != INVALID_HANDLE_VALUE).then_some(h)
-}
+/// A standard console handle.
+#[derive(Clone, Copy, Debug)]
+struct Handle(HANDLE);
 
-fn console_mode(h: HANDLE) -> Option<u32> {
-    let mut mode = 0;
-    // SAFETY: `mode` is a valid out-param; fails cleanly for non-console handles.
-    (unsafe { GetConsoleMode(h, &mut mode) } != 0).then_some(mode)
+// SAFETY: standard handles are process-wide kernel handles that the console API
+// accepts from any thread; `Handle` never closes them.
+unsafe impl Send for Handle {}
+// SAFETY: as above; every use is a thread-safe console call.
+unsafe impl Sync for Handle {}
+
+impl Handle {
+    fn std(which: u32) -> Option<Self> {
+        // SAFETY: no preconditions; the handle is borrowed for the process lifetime.
+        let h = unsafe { GetStdHandle(which) };
+        (!h.is_null() && h != INVALID_HANDLE_VALUE).then_some(Self(h))
+    }
+
+    /// `None` for handles that are not consoles (e.g. MSYS pty pipes).
+    fn mode(self) -> Option<u32> {
+        let mut mode = 0;
+        // SAFETY: `mode` is a valid out-param; fails cleanly for non-console handles.
+        (unsafe { GetConsoleMode(self.0, &raw mut mode) } != 0).then_some(mode)
+    }
+
+    fn set_mode(self, mode: u32) -> io::Result<()> {
+        // SAFETY: a console handle and a mode mask; failure is reported, not UB.
+        if unsafe { SetConsoleMode(self.0, mode) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
 }
 
 fn write_console(h: HANDLE, mut wide: &[u16]) -> io::Result<()> {
@@ -86,8 +125,15 @@ fn write_console(h: HANDLE, mut wide: &[u16]) -> io::Result<()> {
         }
         let mut written = 0u32;
         // SAFETY: `wide[..n]` is valid for reads; `written` is a valid out-param.
-        let ok =
-            unsafe { WriteConsoleW(h, wide.as_ptr(), n as u32, &mut written, std::ptr::null()) };
+        let ok = unsafe {
+            WriteConsoleW(
+                h,
+                wide.as_ptr(),
+                n as u32,
+                &raw mut written,
+                std::ptr::null(),
+            )
+        };
         if ok == 0 {
             return Err(io::Error::last_os_error());
         }
@@ -96,17 +142,61 @@ fn write_console(h: HANDLE, mut wide: &[u16]) -> io::Result<()> {
     Ok(())
 }
 
+/// The console, opened once per editor: handles and original modes are cached,
+/// and typed-ahead input survives between lines.
 pub(crate) struct Term {
-    hin: HANDLE,
-    hout: HANDLE,
+    hin: Handle,
+    hout: Handle,
+    in_mode: u32,
+    out_mode: u32,
     queue: VecDeque<Event>,
     /// High surrogate awaiting its pair.
     high: Option<u16>,
+    /// UTF-16 output scratch, reused across frames.
     wide: Vec<u16>,
 }
 
+impl std::fmt::Debug for Term {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Term")
+            .field("in_mode", &self.in_mode)
+            .field("out_mode", &self.out_mode)
+            .field("queued", &self.queue.len())
+            .finish_non_exhaustive()
+    }
+}
+
 impl Term {
-    pub(crate) fn enter() -> io::Result<Option<Self>> {
+    /// `None` when stdin/stdout are not consoles or the console has no VT support.
+    pub(crate) fn open() -> io::Result<Option<Self>> {
+        let (Some(hin), Some(hout)) = (
+            Handle::std(STD_INPUT_HANDLE),
+            Handle::std(STD_OUTPUT_HANDLE),
+        ) else {
+            return Ok(None);
+        };
+        let (Some(in_mode), Some(out_mode)) = (hin.mode(), hout.mode()) else {
+            return Ok(None);
+        };
+        // Probe VT output once; `enter_raw` sets it again per line.
+        if hout.set_mode(vt_out(out_mode)).is_err() {
+            return Ok(None);
+        }
+        hout.set_mode(out_mode)?;
+        install_ctrl_handler();
+        super::install_panic_hook(restore_console);
+        Ok(Some(Self {
+            hin,
+            hout,
+            in_mode,
+            out_mode,
+            queue: VecDeque::new(),
+            high: None,
+            wide: Vec::new(),
+        }))
+    }
+
+    pub(super) fn enter_raw(&mut self) -> io::Result<()> {
         if OWNED
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
@@ -116,60 +206,35 @@ impl Term {
                 "console is already in use by another editor",
             ));
         }
-        let r = Self::enter_owned();
-        if !matches!(r, Ok(Some(_))) {
-            OWNED.store(false, Ordering::Release);
-        }
-        r
-    }
-
-    fn enter_owned() -> io::Result<Option<Self>> {
-        let (Some(hin), Some(hout)) = (std_handle(STD_INPUT_HANDLE), std_handle(STD_OUTPUT_HANDLE))
-        else {
-            return Ok(None);
-        };
-        // Not consoles (e.g. MSYS pty pipes, which `is_terminal` accepts): cooked path.
-        let (Some(in_mode), Some(out_mode)) = (console_mode(hin), console_mode(hout)) else {
-            return Ok(None);
-        };
-        let vt_out = out_mode
-            | ENABLE_PROCESSED_OUTPUT
-            | ENABLE_WRAP_AT_EOL_OUTPUT
-            | ENABLE_VIRTUAL_TERMINAL_PROCESSING;
-        // SAFETY: console output handle and a valid mode mask.
-        if unsafe { SetConsoleMode(hout, vt_out) } == 0 {
-            return Ok(None); // no VT support: nothing changed
-        }
-        IN_H.store(hin, Ordering::Release);
-        OUT_H.store(hout, Ordering::Release);
-        IN_MODE.store(in_mode, Ordering::Release);
-        OUT_MODE.store(out_mode, Ordering::Release);
+        IN_H.store(self.hin.0, Ordering::Release);
+        OUT_H.store(self.hout.0, Ordering::Release);
+        IN_MODE.store(self.in_mode, Ordering::Release);
+        OUT_MODE.store(self.out_mode, Ordering::Release);
         ACTIVE.store(true, Ordering::Release);
-        install_ctrl_handler();
-        super::install_panic_hook(restore_console);
-
-        // From here `Drop` restores both modes.
-        let term = Self {
-            hin,
-            hout,
-            queue: VecDeque::new(),
-            high: None,
-            wide: Vec::new(),
-        };
         // Records with exact modifiers; Ctrl+C as a key; resize events.
-        let raw_in = (in_mode
+        let raw_in = (self.in_mode
             & !(ENABLE_ECHO_INPUT
                 | ENABLE_LINE_INPUT
                 | ENABLE_PROCESSED_INPUT
                 | ENABLE_VIRTUAL_TERMINAL_INPUT))
             | ENABLE_WINDOW_INPUT;
-        // SAFETY: console input handle and a valid mode mask.
-        if unsafe { SetConsoleMode(hin, raw_in) } == 0 {
-            return Err(io::Error::last_os_error());
+        let r = self
+            .hout
+            .set_mode(vt_out(self.out_mode))
+            .and_then(|()| self.hin.set_mode(raw_in));
+        if r.is_err() {
+            self.leave_raw();
         }
-        Ok(Some(term))
+        r
     }
 
+    #[expect(clippy::unused_self, reason = "same contract as the Unix backend")]
+    pub(super) fn leave_raw(&mut self) {
+        restore_console();
+        OWNED.store(false, Ordering::Release);
+    }
+
+    /// Next event, waiting for one.
     pub(crate) fn read(&mut self) -> io::Result<Event> {
         loop {
             if let Some(ev) = self.queue.pop_front() {
@@ -179,10 +244,24 @@ impl Term {
         }
     }
 
+    /// Next event if one is already available; never blocks.
+    pub(crate) fn try_read(&mut self) -> io::Result<Option<Event>> {
+        loop {
+            if let Some(ev) = self.queue.pop_front() {
+                return Ok(Some(ev));
+            }
+            // Counts key-up records too; `fill` consumes them without blocking.
+            if self.pending() == 0 {
+                return Ok(None);
+            }
+            self.fill()?;
+        }
+    }
+
     fn pending(&self) -> u32 {
         let mut n = 0;
         // SAFETY: console input handle; `n` is a valid out-param.
-        unsafe { GetNumberOfConsoleInputEvents(self.hin, &mut n) };
+        unsafe { GetNumberOfConsoleInputEvents(self.hin.0, &raw mut n) };
         n
     }
 
@@ -192,7 +271,7 @@ impl Term {
             let mut n = 0u32;
             // SAFETY: `recs` is valid for `recs.len()` records; blocks until ≥ 1.
             let ok = unsafe {
-                ReadConsoleInputW(self.hin, recs.as_mut_ptr(), recs.len() as u32, &mut n)
+                ReadConsoleInputW(self.hin.0, recs.as_mut_ptr(), recs.len() as u32, &raw mut n)
             };
             if ok == 0 {
                 return Err(io::Error::last_os_error());
@@ -202,11 +281,7 @@ impl Term {
             }
             // A burst may span reads: an Enter with input already waiting behind it
             // must not be judged (Accept vs pasted newline) until the burst is in.
-            let ends_in_enter = matches!(
-                self.queue.back(),
-                Some(Event::Key(KeyEvent { code: KeyCode::Enter, mods })) if mods.is_empty()
-            );
-            if !ends_in_enter || self.pending() == 0 {
+            if !self.queue.back().is_some_and(is_plain_enter) || self.pending() == 0 {
                 break;
             }
         }
@@ -226,7 +301,7 @@ impl Term {
                 if k.bKeyDown == 0 && !alt_compose {
                     return;
                 }
-                let Some(ch) = join_utf16(&mut self.high, unit) else {
+                let Joined::Unit(ch) = join_utf16(&mut self.high, unit) else {
                     return;
                 };
                 let key = if alt_compose {
@@ -235,9 +310,9 @@ impl Term {
                     key_from_record(k.wVirtualKeyCode, ch, k.dwControlKeyState)
                 };
                 if let Some(key) = key {
-                    for _ in 0..k.wRepeatCount.clamp(1, 64) {
-                        self.queue.push_back(Event::Key(key.clone()));
-                    }
+                    let repeat = usize::from(k.wRepeatCount.clamp(1, 64));
+                    let keys = std::iter::repeat_n(key, repeat).map(Event::Key);
+                    self.queue.extend(keys);
                 }
             }
             WINDOW_BUFFER_SIZE_EVENT if !matches!(self.queue.back(), Some(Event::Resize)) => {
@@ -249,33 +324,27 @@ impl Term {
 
     /// (columns, rows). Columns = buffer width (where the console wraps).
     pub(crate) fn size(&self) -> (usize, usize) {
-        // SAFETY: plain-data struct; all-zero is valid.
-        let mut info: CONSOLE_SCREEN_BUFFER_INFO = unsafe { std::mem::zeroed() };
+        let mut info = CONSOLE_SCREEN_BUFFER_INFO::default();
         // SAFETY: console output handle; `info` is a valid out-param.
-        if unsafe { GetConsoleScreenBufferInfo(self.hout, &mut info) } == 0 || info.dwSize.X <= 0 {
+        if unsafe { GetConsoleScreenBufferInfo(self.hout.0, &raw mut info) } == 0
+            || info.dwSize.X <= 0
+        {
             return (80, 24);
         }
         let rows = i32::from(info.srWindow.Bottom) - i32::from(info.srWindow.Top) + 1;
         (info.dwSize.X as usize, rows.max(1) as usize)
     }
 
+    /// One frame, transcoded into the reused UTF-16 buffer.
     pub(crate) fn write(&mut self, s: &str) -> io::Result<()> {
         self.wide.clear();
         self.wide.extend(s.encode_utf16());
-        write_console(self.hout, &self.wide)
-    }
-
-    /// No job control on Windows.
-    pub(crate) fn suspend(&mut self) -> io::Result<bool> {
-        Ok(false)
+        write_console(self.hout.0, &self.wide)
     }
 }
 
-impl Drop for Term {
-    fn drop(&mut self) {
-        restore_console();
-        OWNED.store(false, Ordering::Release);
-    }
+fn vt_out(mode: u32) -> u32 {
+    mode | ENABLE_PROCESSED_OUTPUT | ENABLE_WRAP_AT_EOL_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING
 }
 
 fn install_ctrl_handler() {
@@ -287,22 +356,30 @@ fn install_ctrl_handler() {
     });
 }
 
-/// Pair UTF-16 surrogates across records. `None`: skip this record (waiting for
-/// the low half, or an unpaired low half); `Some(None)`: no character.
-fn join_utf16(high: &mut Option<u16>, unit: u16) -> Option<Option<char>> {
+/// Result of feeding one UTF-16 unit to [`join_utf16`].
+#[derive(Debug, PartialEq, Eq)]
+enum Joined {
+    /// Skip this record: waiting for the low half, or an unpaired low half.
+    Wait,
+    /// The record's character, if it has one.
+    Unit(Option<char>),
+}
+
+/// Pair UTF-16 surrogates across records.
+fn join_utf16(high: &mut Option<u16>, unit: u16) -> Joined {
     match unit {
-        0 => Some(None),
+        0 => Joined::Unit(None),
         0xD800..=0xDBFF => {
             *high = Some(unit);
-            None
+            Joined::Wait
         }
-        0xDC00..=0xDFFF => {
-            let h = high.take()?;
-            Some(char::decode_utf16([h, unit]).next()?.ok())
-        }
+        0xDC00..=0xDFFF => match high.take() {
+            Some(h) => Joined::Unit(char::decode_utf16([h, unit]).next().and_then(Result::ok)),
+            None => Joined::Wait,
+        },
         u => {
             *high = None;
-            Some(char::from_u32(u.into()))
+            Joined::Unit(char::from_u32(u.into()))
         }
     }
 }
@@ -334,7 +411,7 @@ const VK_SCROLL: u16 = 0x91;
 
 /// One key-down record → key. Pure: `vk` virtual key, `ch` its (joined) character,
 /// `state` the `dwControlKeyState` bits.
-pub(crate) fn key_from_record(vk: u16, ch: Option<char>, state: u32) -> Option<KeyEvent> {
+fn key_from_record(vk: u16, ch: Option<char>, state: u32) -> Option<KeyEvent> {
     let alt = state & (LEFT_ALT_PRESSED | RIGHT_ALT_PRESSED) != 0;
     let ctrl = state & (LEFT_CTRL_PRESSED | RIGHT_CTRL_PRESSED) != 0;
     let mut mods = Mods::NONE;
@@ -402,61 +479,65 @@ pub(crate) fn key_from_record(vk: u16, ch: Option<char>, state: u32) -> Option<K
     }
 }
 
+fn is_plain_enter(ev: &Event) -> bool {
+    matches!(ev, Event::Key(KeyEvent { code: KeyCode::Enter, mods }) if mods.is_empty())
+}
+
+/// The text a plain text key (char, Enter, Tab) contributes to a paste.
+fn paste_char(ev: &Event) -> Option<char> {
+    let Event::Key(KeyEvent { code, mods }) = ev else {
+        return None;
+    };
+    if !mods.is_empty() {
+        return None;
+    }
+    match code {
+        KeyCode::Char(c) => Some(*c),
+        KeyCode::Enter => Some('\n'),
+        KeyCode::Tab => Some('\t'),
+        _ => None,
+    }
+}
+
 /// Plain text keys (chars, Enter, Tab) that arrived in one burst are a paste: a
 /// person cannot land two keys inside one console read, and taking the burst's
 /// Enters as Accept would submit half of a multi-line paste. A final Enter that
-/// ends the burst stays a key, so typed-ahead `text⏎` still submits.
-pub(crate) fn coalesce_paste(queue: &mut VecDeque<Event>) {
-    fn text(ev: &Event) -> Option<char> {
-        let Event::Key(KeyEvent { code, mods }) = ev else {
-            return None;
-        };
-        if !mods.is_empty() {
-            return None;
-        }
-        match code {
-            KeyCode::Char(c) => Some(*c),
-            KeyCode::Enter => Some('\n'),
-            KeyCode::Tab => Some('\t'),
-            _ => None,
-        }
-    }
-    if queue.iter().filter(|e| text(e).is_some()).nth(1).is_none() {
+/// ends the burst stays a key, so typed-ahead `text⏎` still submits. Rewrites
+/// `queue` in place.
+fn coalesce_paste(queue: &mut VecDeque<Event>) {
+    if queue.iter().filter_map(paste_char).nth(1).is_none() {
         return;
     }
-    let mut events: Vec<Event> = queue.drain(..).collect();
-    let trailing_enter = matches!(
-        events.last(),
-        Some(Event::Key(KeyEvent { code: KeyCode::Enter, mods })) if mods.is_empty()
-    )
-    .then(|| events.pop())
-    .flatten();
+    let trailing_enter = if queue.back().is_some_and(is_plain_enter) {
+        queue.pop_back()
+    } else {
+        None
+    };
+    // A run of text keys; `first` is its first event, kept in case the run is a
+    // single key (not a paste).
     let mut run = String::new();
-    let mut run_first: Option<Event> = None;
+    let mut first = None;
     let flush = |queue: &mut VecDeque<Event>, run: &mut String, first: &mut Option<Event>| {
+        let first = first.take();
         if run.chars().nth(1).is_some() {
-            queue.push_back(Event::Key(KeyEvent::plain(KeyCode::Paste(std::mem::take(
-                run,
-            )))));
-            *first = None;
-        } else if let Some(ev) = first.take() {
+            let text = std::mem::take(run);
+            queue.push_back(Event::Key(KeyEvent::plain(KeyCode::Paste(text))));
+        } else {
+            run.clear();
+            queue.extend(first);
+        }
+    };
+    for _ in 0..queue.len() {
+        let Some(ev) = queue.pop_front() else { break };
+        if let Some(c) = paste_char(&ev) {
+            run.push(c);
+            first.get_or_insert(ev);
+        } else {
+            flush(queue, &mut run, &mut first);
             queue.push_back(ev);
         }
-        run.clear();
-    };
-    for ev in events {
-        match text(&ev) {
-            Some(c) => {
-                run.push(c);
-                run_first.get_or_insert(ev);
-            }
-            None => {
-                flush(queue, &mut run, &mut run_first);
-                queue.push_back(ev);
-            }
-        }
     }
-    flush(queue, &mut run, &mut run_first);
+    flush(queue, &mut run, &mut first);
     queue.extend(trailing_enter);
 }
 
@@ -464,6 +545,10 @@ pub(crate) fn coalesce_paste(queue: &mut VecDeque<Event>) {
 mod tests {
     use super::*;
 
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "compared with `key_from_record` results"
+    )]
     fn k(code: KeyCode, mods: Mods) -> Option<KeyEvent> {
         Some(KeyEvent::new(code, mods))
     }
@@ -544,11 +629,14 @@ mod tests {
     #[test]
     fn surrogate_pairs_join() {
         let mut high = None;
-        assert_eq!(join_utf16(&mut high, 0xD83D), None);
-        assert_eq!(join_utf16(&mut high, 0xDC4D), Some(Some('👍')));
-        assert_eq!(join_utf16(&mut high, 0xDC4D), None); // unpaired low
-        assert_eq!(join_utf16(&mut high, u16::from(b'a')), Some(Some('a')));
-        assert_eq!(join_utf16(&mut high, 0), Some(None));
+        assert_eq!(join_utf16(&mut high, 0xD83D), Joined::Wait);
+        assert_eq!(join_utf16(&mut high, 0xDC4D), Joined::Unit(Some('👍')));
+        assert_eq!(join_utf16(&mut high, 0xDC4D), Joined::Wait, "unpaired low");
+        assert_eq!(
+            join_utf16(&mut high, u16::from(b'a')),
+            Joined::Unit(Some('a'))
+        );
+        assert_eq!(join_utf16(&mut high, 0), Joined::Unit(None));
     }
 
     fn key(code: KeyCode) -> Event {

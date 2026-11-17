@@ -1,4 +1,4 @@
-//! `$OUT_DIR/shim.dex` → InMemoryDexClassLoader (one Global, locals per use).
+//! `$OUT_DIR/shim.dex` → `InMemoryDexClassLoader` (one Global, locals per use).
 
 use std::sync::OnceLock;
 
@@ -33,9 +33,7 @@ fn create(env: &mut Env<'_>, parent: &JObject<'_>) -> Result<Global<JObject<'sta
             "HttpEngine shim (net built without shim.dex)",
         ));
     }
-    let arr = env
-        .byte_array_from_slice(SHIM_DEX)
-        .map_err(|e| NetError::io(e.to_string()))?;
+    let arr = env.byte_array_from_slice(SHIM_DEX)?;
     let buf = env
         .call_static_method(
             jni_str!("java/nio/ByteBuffer"),
@@ -47,8 +45,7 @@ fn create(env: &mut Env<'_>, parent: &JObject<'_>) -> Result<Global<JObject<'sta
             clear_exception(env);
             NetError::io(e.to_string())
         })?
-        .l()
-        .map_err(|e| NetError::io(e.to_string()))?;
+        .l()?;
     let loader = env
         .new_object(
             jni_str!("dalvik/system/InMemoryDexClassLoader"),
@@ -59,6 +56,5 @@ fn create(env: &mut Env<'_>, parent: &JObject<'_>) -> Result<Global<JObject<'sta
             clear_exception(env);
             NetError::io(e.to_string())
         })?;
-    env.new_global_ref(&loader)
-        .map_err(|e| NetError::io(e.to_string()))
+    Ok(env.new_global_ref(&loader)?)
 }

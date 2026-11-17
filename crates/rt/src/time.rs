@@ -1,31 +1,96 @@
 //! Timers — portable façade over OS timer sources.
 //!
 //! The stored [`Instant`] is the single source of truth for "has the deadline
-//! passed?"; the OS timer is only the nudge. The OS timer is armed on first
-//! poll, re-armed in place by [`Sleep::reset`], and cancelled on drop.
+//! passed?"; the OS timer is only a one-shot nudge ([`Alarm`]). Core arms it on
+//! the first pending poll, re-arms it when it fired early, re-arms it in place
+//! on [`Sleep::reset`], and cancels it on drop.
 
+use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use crate::platform;
+use atomic_waker::AtomicWaker;
+
+use crate::platform::{self, Timer as _};
 
 /// ~30 years: stands in for "never" when `now + duration` overflows.
-const FAR_FUTURE: Duration = Duration::from_secs(86_400 * 365 * 30);
+const FAR_FUTURE: Duration = Duration::from_hours(24 * 365 * 30);
+/// Below this, timers get no slack.
+const PRECISE_BELOW: Duration = Duration::from_millis(1);
+/// Upper bound on coalescing slack (one Windows tick).
+const MAX_LEEWAY: Duration = Duration::from_millis(15);
 
-fn deadline_after(duration: Duration) -> Instant {
-    let now = Instant::now();
-    now.checked_add(duration)
+/// `now + duration`, saturating to [`FAR_FUTURE`].
+fn deadline_after(now: Instant, duration: Duration) -> Instant {
+    now.checked_add(duration.min(FAR_FUTURE))
         .or_else(|| now.checked_add(FAR_FUTURE))
         .unwrap_or(now)
 }
 
-/// Wait for `duration`. Overflowing durations (e.g. `Duration::MAX`) never elapse in practice.
-pub fn sleep(duration: Duration) -> Sleep {
-    sleep_until(deadline_after(duration))
+/// How late a timer of `delay` may fire so the OS can batch wakeups:
+/// 1/16 of the delay, at most 15 ms, none below 1 ms.
+pub(crate) fn leeway(delay: Duration) -> Duration {
+    if delay < PRECISE_BELOW {
+        Duration::ZERO
+    } else {
+        (delay / 16).min(MAX_LEEWAY)
+    }
 }
 
+/// What a backend timer is armed with (one clock read per poll).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Arm {
+    /// Fire at or after this instant.
+    #[cfg_attr(
+        not(any(target_os = "linux", target_os = "android")),
+        expect(
+            dead_code,
+            reason = "only the Linux driver keys timers by absolute deadline"
+        )
+    )]
+    pub(crate) deadline: Instant,
+    /// `deadline - now` at arm time (for relative OS timers).
+    pub(crate) delay: Duration,
+    /// Allowed lateness.
+    pub(crate) leeway: Duration,
+}
+
+impl Arm {
+    fn new(deadline: Instant, now: Instant) -> Self {
+        let delay = deadline.saturating_duration_since(now);
+        Self {
+            deadline,
+            delay,
+            leeway: leeway(delay),
+        }
+    }
+}
+
+/// Shared between a [`Sleep`] and its OS timer: the timer calls [`fire`](Self::fire).
+#[derive(Debug, Default)]
+pub(crate) struct Alarm {
+    waker: AtomicWaker,
+    fired: AtomicBool,
+}
+
+impl Alarm {
+    /// Timer expired: wake the sleeper (which re-arms if it was early).
+    pub(crate) fn fire(&self) {
+        self.fired.store(true, Ordering::Release);
+        self.waker.wake();
+    }
+}
+
+/// Wait for `duration`. Overflowing durations (e.g. `Duration::MAX`) never elapse in practice.
+pub fn sleep(duration: Duration) -> Sleep {
+    sleep_until(deadline_after(Instant::now(), duration))
+}
+
+/// Wait until `deadline`.
 pub fn sleep_until(deadline: Instant) -> Sleep {
     Sleep {
         deadline,
@@ -38,14 +103,25 @@ pub fn sleep_until(deadline: Instant) -> Sleep {
 pub struct Sleep {
     deadline: Instant,
     /// Armed lazily on first pending poll.
-    timer: Option<platform::Timer>,
+    timer: Option<(platform::OsTimer, Arc<Alarm>)>,
+}
+
+impl fmt::Debug for Sleep {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Sleep")
+            .field("deadline", &self.deadline)
+            .field("armed", &self.timer.is_some())
+            .finish()
+    }
 }
 
 impl Sleep {
+    /// When this sleep completes.
     pub fn deadline(&self) -> Instant {
         self.deadline
     }
 
+    /// `true` once the deadline passed.
     pub fn is_elapsed(&self) -> bool {
         Instant::now() >= self.deadline
     }
@@ -53,8 +129,9 @@ impl Sleep {
     /// Move the deadline, re-arming the existing OS timer in place.
     pub fn reset(&mut self, deadline: Instant) {
         self.deadline = deadline;
-        if let Some(t) = &mut self.timer {
-            t.reset(deadline.saturating_duration_since(Instant::now()));
+        if let Some((t, alarm)) = &mut self.timer {
+            alarm.fired.store(false, Ordering::Relaxed);
+            t.reset(Arm::new(deadline, Instant::now()));
         }
     }
 }
@@ -69,24 +146,30 @@ impl Future for Sleep {
             this.timer = None;
             return Poll::Ready(());
         }
-        this.timer
-            .get_or_insert_with(|| platform::Timer::new(this.deadline - now))
-            .register(cx.waker());
-        // Re-check: the timer may have fired before the waker was registered.
-        if Instant::now() >= this.deadline {
-            this.timer = None;
-            Poll::Ready(())
+        if let Some((t, alarm)) = &mut this.timer {
+            alarm.waker.register(cx.waker());
+            // Fired before the deadline (tick rounding / clock skew): re-arm.
+            if alarm.fired.swap(false, Ordering::AcqRel) {
+                t.reset(Arm::new(this.deadline, now));
+            }
         } else {
-            Poll::Pending
+            let alarm = Arc::new(Alarm::default());
+            // Register before arming: an immediate fire still wakes us.
+            alarm.waker.register(cx.waker());
+            let arm = Arm::new(this.deadline, now);
+            let t = platform::OsTimer::new(arm, Arc::clone(&alarm), crate::runtime::current_qos());
+            this.timer = Some((t, alarm));
         }
+        Poll::Pending
     }
 }
 
+/// Error from [`timeout`]: the deadline passed first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Elapsed;
 
-impl std::fmt::Display for Elapsed {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for Elapsed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("deadline has elapsed")
     }
 }
@@ -101,7 +184,9 @@ pub fn timeout<F: Future>(duration: Duration, future: F) -> Timeout<F> {
     }
 }
 
+/// Future returned by [`timeout`].
 #[must_use = "futures do nothing unless you `.await` or poll them"]
+#[derive(Debug)]
 pub struct Timeout<F> {
     future: F,
     delay: Sleep,
@@ -132,17 +217,71 @@ impl<F: Future> Future for Timeout<F> {
     }
 }
 
+#[cfg(any(test, kani))]
+mod checks {
+    use super::*;
+
+    pub(super) fn leeway_bounds(delay: Duration) {
+        let l = leeway(delay);
+        assert!(l <= MAX_LEEWAY, "bounded slack");
+        assert!(l <= delay / 16, "proportional slack");
+        if delay < PRECISE_BELOW {
+            assert_eq!(l, Duration::ZERO, "short timers are precise");
+        }
+    }
+}
+
+#[cfg(kani)]
+mod verify {
+    use super::*;
+
+    #[kani::proof]
+    fn leeway_bounds() {
+        let delay = Duration::new(
+            kani::any::<u64>() % (1 << 40),
+            kani::any::<u32>() % 1_000_000_000,
+        );
+        checks::leeway_bounds(delay);
+    }
+
+    #[kani::proof]
+    fn deadline_never_before_now() {
+        let now = Instant::now();
+        let d = Duration::new(kani::any(), kani::any::<u32>() % 1_000_000_000);
+        assert!(deadline_after(now, d) >= now, "no past deadlines");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Bug 16: `Duration::MAX` must not panic and must not elapse.
+    #[test]
+    fn leeway_bounds() {
+        for ms in [0, 1, 2, 15, 16, 100, 240, 241, 10_000] {
+            checks::leeway_bounds(Duration::from_millis(ms));
+        }
+        assert_eq!(
+            leeway(Duration::from_micros(999)),
+            Duration::ZERO,
+            "precise"
+        );
+        assert_eq!(leeway(Duration::from_secs(10)), MAX_LEEWAY, "capped");
+    }
+
+    /// `Duration::MAX` must not panic and must not elapse.
     #[test]
     fn sleep_duration_max_is_never() {
         let s = sleep(Duration::MAX);
-        assert!(!s.is_elapsed());
-        assert!(s.deadline() > Instant::now() + Duration::from_secs(86_400 * 365));
-        assert!(timeout(Duration::MAX, async { 5 }).delay.timer.is_none());
+        assert!(!s.is_elapsed(), "never elapses");
+        assert!(
+            s.deadline() > Instant::now() + Duration::from_hours(24 * 365),
+            "far future"
+        );
+        assert!(
+            timeout(Duration::MAX, async { 5 }).delay.timer.is_none(),
+            "lazy timer"
+        );
     }
 
     #[test]
@@ -154,7 +293,8 @@ mod tests {
             assert!(
                 std::future::poll_fn(|cx| Poll::Ready(s.as_mut().poll(cx)))
                     .await
-                    .is_pending()
+                    .is_pending(),
+                "armed"
             );
             s.reset(Instant::now() + Duration::from_millis(5));
             s.await;
@@ -168,5 +308,18 @@ mod tests {
             crate::run(timeout(Duration::from_secs(1), async { 3 })),
             Ok(3)
         );
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "OS timers")]
+    fn never_wakes_early() {
+        crate::run(async {
+            for ms in [0, 1, 2, 5, 16, 20] {
+                let d = Duration::from_millis(ms);
+                let start = Instant::now();
+                sleep(d).await;
+                assert!(start.elapsed() >= d, "{ms} ms sleep woke early");
+            }
+        });
     }
 }

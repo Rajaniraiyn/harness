@@ -2,6 +2,7 @@
 name = "rt-macros"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 description = "Proc-macros for rt (`#[rt::main]`)"
 
 [lints]

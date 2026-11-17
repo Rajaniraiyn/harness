@@ -9,21 +9,22 @@ rt::run(async { /* … */ });
 async fn main() { /* … */ }
 ```
 
-| OS | Scheduler | Park / I/O / timers |
-|----|-----------|---------------------|
-| Apple | GCD (`dispatch2`) | semaphore / dispatch sources / dispatch timer sources |
-| Windows | Thread Pool | WaitOnAddress / socket notifications / TP timers |
-| Linux | lazy thread pool | futex / epoll / one timerfd driver |
-| Android | lazy thread pool | ALooper / epoll / one timerfd driver |
+| OS | Scheduler | I/O / timers |
+|----|-----------|--------------|
+| Apple | GCD (`dispatch2`) | dispatch sources / dispatch timer sources |
+| Windows | Thread Pool | socket notifications / TP timers |
+| Linux, Android | lazy pool, shared injector | epoll / one timerfd driver |
+
+Blocking entry points (`rt::run`, `LocalSet::block_on`) park with `std::thread`.
 
 ## Design
 
-- **One allocation per task** — `Arc<Task>` is the future slot, the waker and the queue entry; wakes never allocate (Linux/Android). Phases `IDLE/SCHEDULED/RUNNING/NOTIFIED/COMPLETE`: N wakes queue one job, wakes after completion are no-ops, and `poll_budget` only counts self-wakes.
-- **`JoinHandle<T>: Future<Output = T>`** — resumes the task's panic in the awaiter; panics if the task was cancelled (runtime dropped, or it became unreachable). `#[must_use]`; dropping detaches.
-- **Handle-scoped** — tasks carry their runtime, so nested `rt::spawn` stays on it. Without one, a single lazily created process default runtime is used. Dropping a `Runtime` stops its workers and cancels queued tasks.
-- **Lazy, shrinking pools** (Linux/Android) — workers start on demand up to the ceiling, exit after `idle_timeout` above `worker_floor`; `spawn_blocking` has its own pool bounded by `blocking_concurrency`. QoS is applied once per worker thread.
-- **Lazy timers** — a `Sleep`/`Timeout` arms its OS timer on first pending poll, `reset` re-arms in place, drop cancels.
+- **One allocation per task** — header (state, join waker, vtable) + future/output in one `Arc`; it is the waker, the queue entry (`Runnable`, a thin pointer) and the `JoinHandle` target. Phases `IDLE/SCHEDULED/RUNNING/NOTIFIED/COMPLETE`: N wakes queue one job, wakes after completion are no-ops, `poll_budget` only counts self-wakes and re-queues without an extra wake.
+- **`JoinHandle<T>: Future<Output = T>`** — resumes the task's panic in the awaiter; panics if the task was cancelled (runtime dropped). Dropping detaches.
+- **Handle-scoped** — tasks carry their runtime, so nested `rt::spawn` stays on it. Without one, a single lazily created process default runtime is used.
+- **Backend contract** (`src/platform/mod.rs`) — backends implement `Scheduler` (async + blocking lanes), `Timer` (one-shot nudge; core re-arms early wakes and computes leeway) and `IoSource` (arm / re-arm; core keeps sticky readiness and an `armed` bit). OS knobs are `cfg`-gated `Builder` fields (`private_pool` on Windows, `private_queue` on Apple).
+- **Lazy timers** — a `Sleep` / `Timeout` costs nothing until its first pending poll; `reset` re-arms in place; drop cancels. Leeway: 1/16 of the delay, ≤ 15 ms, none below 1 ms.
 - **Sticky readiness** — `Registration::poll_ready` returns a `ReadyEvent` that stays set until `clear_ready` (after `WouldBlock`); `poll_io` wraps the loop.
-- **Extension point** — `rt::os::OsBuilder` via `Builder::os(..)`; OS internals are private.
+- **`rt::sync::oneshot`** — fire-once `Sender::complete(&self)` for FFI callback contexts; drop = `Cancelled`.
 
-`qos` supplies scheduling intent. For HTTP, `net::ClientBuilder::network_qos` defaults to **Utility** — see `net` README. `net` stays executor-free (optional feature `rt` → `send_blocking`).
+`qos` supplies scheduling intent. `net` uses `rt` timers but stays executor-agnostic.

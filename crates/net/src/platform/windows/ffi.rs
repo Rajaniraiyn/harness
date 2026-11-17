@@ -1,19 +1,24 @@
-//! Thin WinHTTP helpers: owned handles, the close gate, option setters, URL
-//! cracking, header marshalling and error mapping.
+//! Thin `WinHTTP` helpers: owned handles, the close gate, callback contexts,
+//! option setters, URL cracking, header marshalling and error mapping.
 
+use std::borrow::Cow;
 use std::ffi::{CStr, c_void};
+use std::mem::MaybeUninit;
 use std::ptr;
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
-use http::{HeaderMap, StatusCode};
-use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, FALSE, GetLastError};
-use windows_sys::Win32::Networking::WinHttp::*;
+use http::{HeaderMap, StatusCode, Version};
+use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, FALSE, FARPROC, GetLastError};
+use windows_sys::Win32::Networking::WinHttp as wh;
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+use windows_sys::w;
 
-use crate::error::NetError;
-use crate::response::HttpVersion;
-use crate::util::{append_header_line, lock, try_append_header_bytes};
+use crate::error::{NetError, TimeoutPhase};
+use crate::util::{append_header_line, try_append_header_bytes};
 
+/// Raw `HINTERNET`.
 pub(super) type Hinternet = *mut c_void;
 
 /// `WINHTTP_STATUS_CALLBACK` body type.
@@ -27,13 +32,66 @@ pub(super) fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
 
-/// Win32 / WinHTTP error code → [`NetError`] (specific variants where they exist).
+/// NUL-terminated UTF-16 of an ASCII literal, at compile time.
+const fn ascii_wide<const N: usize>(s: &[u8; N]) -> [u16; N] {
+    let mut out = [0u16; N];
+    let mut i = 0;
+    while i < N {
+        out[i] = s[i] as u16;
+        i += 1;
+    }
+    out
+}
+
+/// Request verb as NUL-terminated UTF-16 (common verbs need no allocation).
+pub(super) fn method_wide(method: &http::Method) -> Cow<'static, [u16]> {
+    const GET: [u16; 4] = ascii_wide(b"GET\0");
+    const POST: [u16; 5] = ascii_wide(b"POST\0");
+    const PUT: [u16; 4] = ascii_wide(b"PUT\0");
+    const DELETE: [u16; 7] = ascii_wide(b"DELETE\0");
+    const HEAD: [u16; 5] = ascii_wide(b"HEAD\0");
+    const PATCH: [u16; 6] = ascii_wide(b"PATCH\0");
+    const OPTIONS: [u16; 8] = ascii_wide(b"OPTIONS\0");
+    Cow::Borrowed(match method.as_str() {
+        "GET" => &GET,
+        "POST" => &POST,
+        "PUT" => &PUT,
+        "DELETE" => &DELETE,
+        "HEAD" => &HEAD,
+        "PATCH" => &PATCH,
+        "OPTIONS" => &OPTIONS,
+        other => return Cow::Owned(wide(other)),
+    })
+}
+
+/// `WinHTTP`'s own error range (`winhttp.h`: `WINHTTP_ERROR_BASE` … `WINHTTP_ERROR_LAST`).
+const WINHTTP_ERRORS: std::ops::RangeInclusive<u32> = 12_000..=12_200;
+
+/// Win32 / `WinHTTP` error code → [`NetError`]. `api` names the failing call;
+/// `phase` is the timeout phase that call belongs to.
 pub(super) fn map_error(api: &'static str, code: u32) -> NetError {
+    use wh::{
+        ERROR_WINHTTP_CANNOT_CONNECT, ERROR_WINHTTP_CHUNKED_ENCODING_HEADER_SIZE_OVERFLOW,
+        ERROR_WINHTTP_CLIENT_AUTH_CERT_NEEDED, ERROR_WINHTTP_CLIENT_AUTH_CERT_NEEDED_PROXY,
+        ERROR_WINHTTP_CONNECTION_ERROR, ERROR_WINHTTP_HEADER_COUNT_EXCEEDED,
+        ERROR_WINHTTP_HEADER_SIZE_OVERFLOW, ERROR_WINHTTP_INVALID_SERVER_RESPONSE,
+        ERROR_WINHTTP_INVALID_URL, ERROR_WINHTTP_NAME_NOT_RESOLVED,
+        ERROR_WINHTTP_OPERATION_CANCELLED, ERROR_WINHTTP_REDIRECT_FAILED,
+        ERROR_WINHTTP_RESPONSE_DRAIN_OVERFLOW, ERROR_WINHTTP_SECURE_CERT_CN_INVALID,
+        ERROR_WINHTTP_SECURE_CERT_DATE_INVALID, ERROR_WINHTTP_SECURE_CERT_REV_FAILED,
+        ERROR_WINHTTP_SECURE_CERT_REVOKED, ERROR_WINHTTP_SECURE_CERT_WRONG_USAGE,
+        ERROR_WINHTTP_SECURE_CHANNEL_ERROR, ERROR_WINHTTP_SECURE_FAILURE,
+        ERROR_WINHTTP_SECURE_FAILURE_PROXY, ERROR_WINHTTP_SECURE_INVALID_CA,
+        ERROR_WINHTTP_SECURE_INVALID_CERT, ERROR_WINHTTP_TIMEOUT,
+        ERROR_WINHTTP_UNRECOGNIZED_SCHEME,
+    };
     match code {
-        ERROR_WINHTTP_TIMEOUT => NetError::Timeout,
+        ERROR_WINHTTP_TIMEOUT => NetError::timeout(timeout_phase(api)),
         ERROR_WINHTTP_OPERATION_CANCELLED => NetError::Cancelled,
         ERROR_WINHTTP_NAME_NOT_RESOLVED => NetError::Dns(format!("{api}: host name not resolved")),
-        ERROR_WINHTTP_CANNOT_CONNECT => NetError::Offline(format!("{api}: cannot connect to host")),
+        ERROR_WINHTTP_CANNOT_CONNECT | ERROR_WINHTTP_CONNECTION_ERROR => {
+            NetError::Connect(format!("{api}: connection failed (WinHTTP {code})"))
+        }
         ERROR_WINHTTP_SECURE_FAILURE
         | ERROR_WINHTTP_SECURE_FAILURE_PROXY
         | ERROR_WINHTTP_SECURE_CHANNEL_ERROR
@@ -52,62 +110,153 @@ pub(super) fn map_error(api: &'static str, code: u32) -> NetError {
         ERROR_WINHTTP_INVALID_URL | ERROR_WINHTTP_UNRECOGNIZED_SCHEME => {
             NetError::Invalid(format!("{api}: invalid URL (WinHTTP {code})"))
         }
+        // Raised when the automatic redirect limit is exhausted (or a redirect
+        // would change scheme against the policy).
+        ERROR_WINHTTP_REDIRECT_FAILED => NetError::TooManyRedirects,
         ERROR_WINHTTP_INVALID_SERVER_RESPONSE
         | ERROR_WINHTTP_HEADER_SIZE_OVERFLOW
         | ERROR_WINHTTP_HEADER_COUNT_EXCEEDED
         | ERROR_WINHTTP_CHUNKED_ENCODING_HEADER_SIZE_OVERFLOW
-        | ERROR_WINHTTP_RESPONSE_DRAIN_OVERFLOW
-        | ERROR_WINHTTP_REDIRECT_FAILED => {
+        | ERROR_WINHTTP_RESPONSE_DRAIN_OVERFLOW => {
             NetError::Protocol(format!("{api}: bad server response (WinHTTP {code})"))
         }
+        c if WINHTTP_ERRORS.contains(&c) => NetError::backend("WinHTTP", i64::from(c), api),
         _ => NetError::os(code as i32, api),
     }
 }
 
+/// Native timeouts are only armed for connect (resolve / connect / TLS, all
+/// inside `WinHttpSendRequest`) and idle (every later wait).
+fn timeout_phase(api: &str) -> TimeoutPhase {
+    if api == "WinHttpSendRequest" {
+        TimeoutPhase::Connect
+    } else {
+        TimeoutPhase::Idle
+    }
+}
+
 /// `GetLastError()` of the call that just failed — only valid on the calling
-/// thread right after a synchronous WinHTTP API failure (never in callbacks).
+/// thread right after a synchronous `WinHTTP` API failure.
 pub(super) fn last_error(api: &'static str) -> NetError {
+    map_error(api, last_code())
+}
+
+#[inline]
+fn last_code() -> u32 {
     // SAFETY: plain thread-local read.
-    map_error(api, unsafe { GetLastError() })
+    unsafe { GetLastError() }
+}
+
+/// `Ok` for a successful (or pending) async call, else the Win32 code.
+#[inline]
+pub(super) fn pending(ok: i32) -> Result<(), u32> {
+    use windows_sys::Win32::Foundation::ERROR_IO_PENDING;
+    match ok {
+        FALSE => match last_code() {
+            ERROR_IO_PENDING => Ok(()),
+            code => Err(code),
+        },
+        _ => Ok(()),
+    }
 }
 
 /// Async API that failed, from `WINHTTP_ASYNC_RESULT::dwResult`.
 pub(super) fn api_name(id: usize) -> &'static str {
     match id as u32 {
-        API_RECEIVE_RESPONSE => "WinHttpReceiveResponse",
-        API_QUERY_DATA_AVAILABLE => "WinHttpQueryDataAvailable",
-        API_READ_DATA => "WinHttpReadData",
-        API_WRITE_DATA => "WinHttpWriteData",
-        API_SEND_REQUEST => "WinHttpSendRequest",
+        wh::API_RECEIVE_RESPONSE => "WinHttpReceiveResponse",
+        wh::API_QUERY_DATA_AVAILABLE => "WinHttpQueryDataAvailable",
+        wh::API_READ_DATA => "WinHttpReadData",
+        wh::API_WRITE_DATA => "WinHttpWriteData",
+        wh::API_SEND_REQUEST => "WinHttpSendRequest",
         _ => "WinHTTP request",
     }
 }
 
-/// `WINHTTP_CALLBACK_STATUS_SECURE_FAILURE` flags → TLS error.
-pub(super) fn secure_failure(flags: u32) -> NetError {
-    const REASONS: [(u32, &str); 8] = [
-        (WINHTTP_CALLBACK_STATUS_FLAG_CERT_REV_FAILED, "revocation check failed"),
-        (WINHTTP_CALLBACK_STATUS_FLAG_INVALID_CERT, "invalid certificate"),
-        (WINHTTP_CALLBACK_STATUS_FLAG_CERT_REVOKED, "certificate revoked"),
-        (WINHTTP_CALLBACK_STATUS_FLAG_INVALID_CA, "untrusted certificate authority"),
-        (WINHTTP_CALLBACK_STATUS_FLAG_CERT_CN_INVALID, "certificate name mismatch"),
-        (WINHTTP_CALLBACK_STATUS_FLAG_CERT_DATE_INVALID, "certificate expired or not yet valid"),
-        (WINHTTP_CALLBACK_STATUS_FLAG_CERT_WRONG_USAGE, "certificate not valid for server auth"),
-        (WINHTTP_CALLBACK_STATUS_FLAG_SECURITY_CHANNEL_ERROR, "secure channel error"),
-    ];
-    let reasons: Vec<&str> = REASONS
-        .iter()
-        .filter(|(bit, _)| flags & bit != 0)
-        .map(|&(_, why)| why)
-        .collect();
-    if reasons.is_empty() {
-        NetError::Tls(format!("secure failure (flags {flags:#x})"))
-    } else {
-        NetError::Tls(reasons.join(", "))
+/// `REQUEST_ERROR` payload (`WINHTTP_ASYNC_RESULT`) → [`NetError`].
+///
+/// # Safety
+/// `info` is null or the `WINHTTP_ASYNC_RESULT` `WinHTTP` passed with the status.
+pub(super) unsafe fn async_error(info: *const c_void) -> NetError {
+    if info.is_null() {
+        return NetError::backend("WinHTTP", 0, "request error");
     }
+    // SAFETY: caller contract.
+    let r = unsafe { &*info.cast::<wh::WINHTTP_ASYNC_RESULT>() };
+    map_error(api_name(r.dwResult), r.dwError)
+}
+
+/// `SECURE_FAILURE` payload (a DWORD of flags) → TLS error.
+///
+/// # Safety
+/// `info` is null or points at the flags `WinHTTP` passed with the status.
+pub(super) unsafe fn secure_failure(info: *const c_void) -> NetError {
+    let flags = if info.is_null() {
+        0
+    } else {
+        // SAFETY: caller contract.
+        unsafe { info.cast::<u32>().read_unaligned() }
+    };
+    secure_failure_flags(flags)
+}
+
+fn secure_failure_flags(flags: u32) -> NetError {
+    use wh::{
+        WINHTTP_CALLBACK_STATUS_FLAG_CERT_CN_INVALID,
+        WINHTTP_CALLBACK_STATUS_FLAG_CERT_DATE_INVALID,
+        WINHTTP_CALLBACK_STATUS_FLAG_CERT_REV_FAILED, WINHTTP_CALLBACK_STATUS_FLAG_CERT_REVOKED,
+        WINHTTP_CALLBACK_STATUS_FLAG_CERT_WRONG_USAGE, WINHTTP_CALLBACK_STATUS_FLAG_INVALID_CA,
+        WINHTTP_CALLBACK_STATUS_FLAG_INVALID_CERT,
+        WINHTTP_CALLBACK_STATUS_FLAG_SECURITY_CHANNEL_ERROR,
+    };
+    const REASONS: [(u32, &str); 8] = [
+        (
+            WINHTTP_CALLBACK_STATUS_FLAG_CERT_REV_FAILED,
+            "revocation check failed",
+        ),
+        (
+            WINHTTP_CALLBACK_STATUS_FLAG_INVALID_CERT,
+            "invalid certificate",
+        ),
+        (
+            WINHTTP_CALLBACK_STATUS_FLAG_CERT_REVOKED,
+            "certificate revoked",
+        ),
+        (
+            WINHTTP_CALLBACK_STATUS_FLAG_INVALID_CA,
+            "untrusted certificate authority",
+        ),
+        (
+            WINHTTP_CALLBACK_STATUS_FLAG_CERT_CN_INVALID,
+            "certificate name mismatch",
+        ),
+        (
+            WINHTTP_CALLBACK_STATUS_FLAG_CERT_DATE_INVALID,
+            "certificate expired or not yet valid",
+        ),
+        (
+            WINHTTP_CALLBACK_STATUS_FLAG_CERT_WRONG_USAGE,
+            "certificate not valid for server auth",
+        ),
+        (
+            WINHTTP_CALLBACK_STATUS_FLAG_SECURITY_CHANNEL_ERROR,
+            "secure channel error",
+        ),
+    ];
+    let mut msg = String::new();
+    for (_, why) in REASONS.iter().filter(|(bit, _)| flags & bit != 0) {
+        if !msg.is_empty() {
+            msg.push_str(", ");
+        }
+        msg.push_str(why);
+    }
+    if msg.is_empty() {
+        msg = format!("secure failure (flags {flags:#x})");
+    }
+    NetError::Tls(msg)
 }
 
 /// Owned `HINTERNET`, closed on drop.
+#[derive(Debug)]
 pub(super) struct Handle(Hinternet);
 
 // SAFETY: WinHTTP handles may be used and closed from any thread.
@@ -116,7 +265,7 @@ unsafe impl Send for Handle {}
 unsafe impl Sync for Handle {}
 
 impl Handle {
-    /// Wrap the result of a WinHTTP open call (`NULL` → last error).
+    /// Wrap the result of a `WinHTTP` open call (`NULL` → last error).
     pub(super) fn new(raw: Hinternet, api: &'static str) -> Result<Self, NetError> {
         if raw.is_null() {
             Err(last_error(api))
@@ -130,44 +279,34 @@ impl Handle {
         self.0
     }
 
+    /// Give up ownership (the caller closes it, e.g. through a [`Gate`]).
     #[inline]
     pub(super) fn into_raw(self) -> Hinternet {
-        let h = self.0;
-        std::mem::forget(self);
-        h
+        std::mem::ManuallyDrop::new(self).0
     }
 }
 
 impl Drop for Handle {
     fn drop(&mut self) {
         // SAFETY: exclusive owner of a live handle.
-        unsafe { WinHttpCloseHandle(self.0) };
+        unsafe { wh::WinHttpCloseHandle(self.0) };
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Closing {
-    Open,
-    /// Close requested while a call was in progress; the last caller closes.
-    Deferred,
-    Closed,
-}
-
-struct GateState {
-    busy: u32,
-    closing: Closing,
-}
+/// [`Gate`] state bit: close requested; the low bits count calls in flight.
+const CLOSING: u32 = 1 << 31;
 
 /// A handle that is closed exactly once and never while one of our own API
 /// calls on it is still executing — so a call from a non-callback thread can
-/// never hit a freed (or recycled) handle value.
+/// never hit a freed (or recycled) handle value. Lock-free: one atomic word.
 ///
 /// Callers of [`Gate::call`] / [`Gate::close`] must keep the owning context
 /// alive (hold an `Arc`): closing may deliver `HANDLE_CLOSING` — and reclaim
-/// the FFI lease — synchronously or on another thread.
+/// the context — synchronously or on another thread.
+#[derive(Debug)]
 pub(super) struct Gate {
     handle: Hinternet,
-    state: Mutex<GateState>,
+    state: AtomicU32,
 }
 
 // SAFETY: the raw handle is only used through WinHTTP's thread-safe API.
@@ -177,13 +316,10 @@ unsafe impl Sync for Gate {}
 
 impl Gate {
     /// Take ownership of an open handle (closed only via [`Gate::close`]).
-    pub(super) fn new(handle: Hinternet) -> Self {
+    pub(super) fn new(handle: Handle) -> Self {
         Self {
-            handle,
-            state: Mutex::new(GateState {
-                busy: 0,
-                closing: Closing::Open,
-            }),
+            handle: handle.into_raw(),
+            state: AtomicU32::new(0),
         }
     }
 
@@ -195,58 +331,74 @@ impl Gate {
     /// Run `f(handle)` unless closing has started. `f` must capture
     /// `GetLastError` itself.
     pub(super) fn call<R>(&self, f: impl FnOnce(Hinternet) -> R) -> Option<R> {
-        {
-            let mut s = lock(&self.state);
-            if s.closing != Closing::Open {
+        let mut s = self.state.load(Ordering::Relaxed);
+        loop {
+            if s & CLOSING != 0 {
                 return None;
             }
-            s.busy += 1;
+            match self
+                .state
+                .compare_exchange_weak(s, s + 1, Ordering::Acquire, Ordering::Relaxed)
+            {
+                Ok(_) => break,
+                Err(now) => s = now,
+            }
         }
         let out = f(self.handle);
-        let close = {
-            let mut s = lock(&self.state);
-            s.busy -= 1;
-            let close = s.busy == 0 && s.closing == Closing::Deferred;
-            if close {
-                s.closing = Closing::Closed;
-            }
-            close
-        };
-        if close {
-            // SAFETY: last in-flight caller performs the deferred close, once.
-            unsafe { WinHttpCloseHandle(self.handle) };
+        // Last caller out after a close request performs the close.
+        if self.state.fetch_sub(1, Ordering::AcqRel) == CLOSING | 1 {
+            self.close_now();
         }
         Some(out)
     }
 
     /// Close the handle once (deferred while a [`call`](Self::call) runs).
     pub(super) fn close(&self) {
-        let now = {
-            let mut s = lock(&self.state);
-            match s.closing {
-                Closing::Open if s.busy > 0 => {
-                    s.closing = Closing::Deferred;
-                    false
-                }
-                Closing::Open => {
-                    s.closing = Closing::Closed;
-                    true
-                }
-                Closing::Deferred | Closing::Closed => false,
-            }
-        };
-        if now {
-            // SAFETY: the state machine guarantees a single close.
-            unsafe { WinHttpCloseHandle(self.handle) };
+        // `0` = open with no call in flight: nobody else can close it now.
+        if self.state.fetch_or(CLOSING, Ordering::AcqRel) == 0 {
+            self.close_now();
         }
     }
+
+    fn close_now(&self) {
+        // SAFETY: the state word admits exactly one closer.
+        unsafe { wh::WinHttpCloseHandle(self.handle) };
+    }
+}
+
+/// Lend one strong count of `ctx` to `WinHTTP` as a handle context value.
+pub(super) fn lend<T>(ctx: &Arc<T>) -> usize {
+    Arc::into_raw(Arc::clone(ctx)) as usize
+}
+
+/// Take back a count lent by [`lend`].
+///
+/// # Safety
+/// `ctx` came from [`lend`] for `T` and is reclaimed exactly once (the
+/// handle's `HANDLE_CLOSING`, or before `WinHTTP` ever saw it).
+pub(super) unsafe fn reclaim<T>(ctx: usize) -> Arc<T> {
+    // SAFETY: caller contract — one strong count is owned by `ctx`.
+    unsafe { Arc::from_raw(ctx as *const T) }
+}
+
+/// A new strong reference to a lent context (the lend stays in place), so a
+/// close issued while handling a callback cannot free the context under us.
+///
+/// # Safety
+/// `ctx` is a live [`lend`] for `T` (before its `HANDLE_CLOSING`).
+pub(super) unsafe fn borrow<T>(ctx: usize) -> Arc<T> {
+    let ptr = ctx as *const T;
+    // SAFETY: the lend holds a strong count, so the allocation is live.
+    unsafe { Arc::increment_strong_count(ptr) };
+    // SAFETY: the count taken just above is now owned by this `Arc`.
+    unsafe { Arc::from_raw(ptr) }
 }
 
 /// `WinHttpSetOption` with a plain value. `Err` carries the Win32 code.
 pub(super) fn set_option<T: Copy>(h: Hinternet, option: u32, value: &T) -> Result<(), u32> {
     // SAFETY: `value` is valid for `size_of::<T>()` bytes for the call.
     let ok = unsafe {
-        WinHttpSetOption(
+        wh::WinHttpSetOption(
             h,
             option,
             ptr::from_ref(value).cast(),
@@ -254,11 +406,15 @@ pub(super) fn set_option<T: Copy>(h: Hinternet, option: u32, value: &T) -> Resul
         )
     };
     if ok == FALSE {
-        // SAFETY: thread-local read right after the failed call.
-        Err(unsafe { GetLastError() })
+        Err(last_code())
     } else {
         Ok(())
     }
+}
+
+/// [`set_option`] that must succeed.
+pub(super) fn require<T: Copy>(h: Hinternet, option: u32, value: T) -> Result<(), NetError> {
+    set_option(h, option, &value).map_err(|c| map_error("WinHttpSetOption", c))
 }
 
 /// Best-effort tuning knob: unsupported on older builds
@@ -271,7 +427,7 @@ pub(super) fn tune<T: Copy>(h: Hinternet, option: u32, value: T) {
 /// Install `cb` on `h` (before any context value is set).
 pub(super) fn set_callback(h: Hinternet, cb: StatusCallback, flags: u32) -> Result<(), NetError> {
     // SAFETY: valid handle; `cb` is a 'static extern fn.
-    let prev = unsafe { WinHttpSetStatusCallback(h, Some(cb), flags, 0) };
+    let prev = unsafe { wh::WinHttpSetStatusCallback(h, Some(cb), flags, 0) };
     // WINHTTP_INVALID_STATUS_CALLBACK is ((WINHTTP_STATUS_CALLBACK)(-1L)).
     if prev.map_or(0, |f| f as usize) == usize::MAX {
         Err(last_error("WinHttpSetStatusCallback"))
@@ -280,66 +436,46 @@ pub(super) fn set_callback(h: Hinternet, cb: StatusCallback, flags: u32) -> Resu
     }
 }
 
-/// Timeouts in ms for resolve / connect / send / receive + response headers.
-pub(super) fn set_timeouts(h: Hinternet, timeout: std::time::Duration) {
-    // 0 means "infinite" to WinHTTP — clamp a zero duration to 1 ms.
-    let ms = timeout.as_millis().clamp(1, i32::MAX as u128) as i32;
+/// `WinHTTP`'s own connect timeout default (ms), kept when none is given.
+const DEFAULT_CONNECT_MS: i32 = 60_000;
+
+/// Millisecond timeout; `None` → `0`, `WinHTTP`'s "infinite".
+fn timeout_ms(t: Option<Duration>) -> i32 {
+    // A zero duration would read as infinite: clamp it to 1 ms.
+    t.map_or(0, |t| t.as_millis().clamp(1, i32::MAX as u128) as i32)
+}
+
+/// Native per-phase timeouts. `connect` bounds resolve + connect (TLS rides
+/// on the send timeout during the handshake); `idle` bounds every send /
+/// receive wait including the response headers. `idle: None` disables
+/// `WinHTTP`'s default 30 s receive timeout, so quiet streams (SSE) live on.
+pub(super) fn set_timeouts(h: Hinternet, connect: Option<Duration>, idle: Option<Duration>) {
+    let connect = connect.map_or(DEFAULT_CONNECT_MS, |c| timeout_ms(Some(c)));
+    let idle = timeout_ms(idle);
     // SAFETY: valid request handle.
-    unsafe { WinHttpSetTimeouts(h, ms, ms, ms, ms) };
-    tune(h, WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT, ms as u32);
+    unsafe { wh::WinHttpSetTimeouts(h, connect, connect, idle, idle) };
+    tune(h, wh::WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT, idle as u32);
 }
 
-/// Cracked request target (NUL-terminated wide host / path).
-pub(super) struct Target {
-    pub host: Vec<u16>,
-    pub path: Vec<u16>,
-    pub port: u16,
-    pub secure: bool,
-}
-
-pub(super) fn crack_url(url: &str) -> Result<Target, NetError> {
-    let url_w = wide(url);
-    // SAFETY: plain C struct; all-zero is a valid initial state.
-    let mut parts: URL_COMPONENTS = unsafe { std::mem::zeroed() };
-    parts.dwStructSize = size_of::<URL_COMPONENTS>() as u32;
-    parts.dwHostNameLength = u32::MAX;
-    parts.dwUrlPathLength = u32::MAX;
-    parts.dwExtraInfoLength = u32::MAX;
-    // SAFETY: `url_w` is NUL-terminated and outlives the borrowed component pointers.
-    if unsafe { WinHttpCrackUrl(url_w.as_ptr(), 0, 0, &mut parts) } == FALSE {
-        return Err(NetError::Invalid(format!("unparseable URL: {url}")));
+/// Remove `Authorization` / `Cookie` / `Proxy-Authorization` from a request
+/// (`REPLACE` with an empty value deletes the header).
+pub(super) fn remove_credential_headers(request: Hinternet) {
+    const NAMES: [&[u16]; 3] = [
+        &ascii_wide(b"Authorization:\0"),
+        &ascii_wide(b"Cookie:\0"),
+        &ascii_wide(b"Proxy-Authorization:\0"),
+    ];
+    for name in NAMES {
+        // SAFETY: NUL-terminated literal; absent headers are a no-op error.
+        unsafe {
+            wh::WinHttpAddRequestHeaders(
+                request,
+                name.as_ptr(),
+                u32::MAX,
+                wh::WINHTTP_ADDREQ_FLAG_REPLACE,
+            )
+        };
     }
-    let secure = match parts.nScheme {
-        WINHTTP_INTERNET_SCHEME_HTTPS => true,
-        WINHTTP_INTERNET_SCHEME_HTTP => false,
-        _ => return Err(NetError::Invalid(format!("unsupported URL scheme: {url}"))),
-    };
-    let slice = |p: *mut u16, n: u32| -> &[u16] {
-        if p.is_null() || n == 0 {
-            &[]
-        } else {
-            // SAFETY: WinHttpCrackUrl points into `url_w` with length `n`.
-            unsafe { std::slice::from_raw_parts(p, n as usize) }
-        }
-    };
-    let host_part = slice(parts.lpszHostName, parts.dwHostNameLength);
-    if host_part.is_empty() {
-        return Err(NetError::Invalid(format!("URL has no host: {url}")));
-    }
-    let mut host = host_part.to_vec();
-    host.push(0);
-    let mut path = slice(parts.lpszUrlPath, parts.dwUrlPathLength).to_vec();
-    path.extend_from_slice(slice(parts.lpszExtraInfo, parts.dwExtraInfoLength));
-    if path.is_empty() {
-        path.push(u16::from(b'/'));
-    }
-    path.push(0);
-    Ok(Target {
-        host,
-        path,
-        port: parts.nPort,
-        secure,
-    })
 }
 
 // —— Newer-build entry points, resolved at runtime ——
@@ -355,15 +491,21 @@ type QueryHeadersExFn = unsafe extern "system" fn(
     u64,
     u32,
     *mut u32,
-    *const WINHTTP_HEADER_NAME,
+    *const wh::WINHTTP_HEADER_NAME,
     *mut c_void,
     *mut u32,
-    *mut *mut WINHTTP_EXTENDED_HEADER,
+    *mut *mut wh::WINHTTP_EXTENDED_HEADER,
     *mut u32,
 ) -> u32;
 
-type AddRequestHeadersExFn =
-    unsafe extern "system" fn(*mut c_void, u32, u64, u64, u32, *const WINHTTP_EXTENDED_HEADER) -> u32;
+type AddRequestHeadersExFn = unsafe extern "system" fn(
+    *mut c_void,
+    u32,
+    u64,
+    u64,
+    u32,
+    *const wh::WINHTTP_EXTENDED_HEADER,
+) -> u32;
 
 struct ExApi {
     query_headers_ex: Option<QueryHeadersExFn>,
@@ -373,34 +515,29 @@ struct ExApi {
 fn ex_api() -> &'static ExApi {
     static API: OnceLock<ExApi> = OnceLock::new();
     API.get_or_init(|| {
-        let name = wide("winhttp.dll");
         // SAFETY: winhttp.dll is already loaded (static imports); no refcount taken.
-        let module = unsafe { GetModuleHandleW(name.as_ptr()) };
-        if module.is_null() {
-            return ExApi {
-                query_headers_ex: None,
-                add_request_headers_ex: None,
-            };
-        }
-        // SAFETY: valid module + NUL-terminated ASCII names.
-        let (q, a) = unsafe {
-            (
-                GetProcAddress(module, c"WinHttpQueryHeadersEx".as_ptr().cast()),
-                GetProcAddress(module, c"WinHttpAddRequestHeadersEx".as_ptr().cast()),
-            )
-        };
-        // SAFETY: the exports have exactly these documented signatures (winhttp.h).
-        unsafe {
-            ExApi {
-                query_headers_ex: std::mem::transmute::<
-                    windows_sys::Win32::Foundation::FARPROC,
-                    Option<QueryHeadersExFn>,
-                >(q),
-                add_request_headers_ex: std::mem::transmute::<
-                    windows_sys::Win32::Foundation::FARPROC,
-                    Option<AddRequestHeadersExFn>,
-                >(a),
+        let module = unsafe { GetModuleHandleW(w!("winhttp.dll")) };
+        let resolve = |name: &CStr| -> FARPROC {
+            if module.is_null() {
+                None
+            } else {
+                // SAFETY: valid module + NUL-terminated ASCII name.
+                unsafe { GetProcAddress(module, name.as_ptr().cast()) }
             }
+        };
+        let (q, a) = (
+            resolve(c"WinHttpQueryHeadersEx"),
+            resolve(c"WinHttpAddRequestHeadersEx"),
+        );
+        ExApi {
+            // SAFETY: the export has exactly this documented signature (winhttp.h).
+            query_headers_ex: unsafe {
+                std::mem::transmute::<FARPROC, Option<QueryHeadersExFn>>(q)
+            },
+            // SAFETY: as above.
+            add_request_headers_ex: unsafe {
+                std::mem::transmute::<FARPROC, Option<AddRequestHeadersExFn>>(a)
+            },
         }
     })
 }
@@ -408,79 +545,77 @@ fn ex_api() -> &'static ExApi {
 /// Add request headers as raw bytes (`WinHttpAddRequestHeadersEx`), or as
 /// UTF-16 on older builds (ASCII values only — anything else is rejected
 /// rather than silently dropped).
-pub(super) fn add_request_headers(
-    request: Hinternet,
-    headers: &[(&[u8], &[u8])],
-) -> Result<(), NetError> {
+pub(super) fn add_request_headers(request: Hinternet, headers: &HeaderMap) -> Result<(), NetError> {
     if headers.is_empty() {
         return Ok(());
     }
-    if let Some(add_ex) = ex_api().add_request_headers_ex {
-        // One arena of NUL-terminated names / values, then a pointer table into it.
-        let mut arena = Vec::with_capacity(headers.iter().map(|(n, v)| n.len() + v.len() + 2).sum());
-        let mut offsets = Vec::with_capacity(headers.len());
-        for (name, value) in headers {
-            let n = arena.len();
-            arena.extend_from_slice(name);
-            arena.push(0);
-            let v = arena.len();
-            arena.extend_from_slice(value);
-            arena.push(0);
-            offsets.push((n, v));
-        }
-        let base = arena.as_ptr();
-        let table: Vec<WINHTTP_EXTENDED_HEADER> = offsets
+    let Some(add_ex) = ex_api().add_request_headers_ex else {
+        return add_request_headers_wide(request, headers);
+    };
+    // One arena of NUL-terminated names / values, then a pointer table into it
+    // (built after the arena is final, so its pointers stay valid).
+    let mut arena = Vec::with_capacity(
+        headers
             .iter()
-            .map(|&(n, v)| WINHTTP_EXTENDED_HEADER {
-                Anonymous1: WINHTTP_EXTENDED_HEADER_0 {
-                    // SAFETY: offsets are within `arena`.
-                    pszName: unsafe { base.add(n) },
-                },
-                Anonymous2: WINHTTP_EXTENDED_HEADER_1 {
-                    // SAFETY: offsets are within `arena`.
-                    pszValue: unsafe { base.add(v) },
-                },
-            })
-            .collect();
-        // SAFETY: table + arena outlive the call; WinHTTP copies the headers.
-        let rc = unsafe {
-            add_ex(
-                request,
-                WINHTTP_ADDREQ_FLAG_ADD,
-                0,
-                0,
-                table.len() as u32,
-                table.as_ptr(),
-            )
-        };
-        return if rc == 0 {
-            Ok(())
-        } else {
-            Err(map_error("WinHttpAddRequestHeadersEx", rc))
-        };
-    }
-
-    let mut block = String::new();
+            .map(|(n, v)| n.as_str().len() + v.len() + 2)
+            .sum(),
+    );
     for (name, value) in headers {
-        let (Ok(name), Ok(value)) = (std::str::from_utf8(name), std::str::from_utf8(value)) else {
-            return Err(non_ascii_header());
-        };
-        if !value.is_ascii() {
-            return Err(non_ascii_header());
-        }
-        block.push_str(name);
-        block.push_str(": ");
-        block.push_str(value);
-        block.push_str("\r\n");
+        arena.extend_from_slice(name.as_str().as_bytes());
+        arena.push(0);
+        arena.extend_from_slice(value.as_bytes());
+        arena.push(0);
     }
-    let block = wide(&block);
-    // SAFETY: valid NUL-terminated buffer; explicit length excludes the NUL.
+    let mut at = arena.as_ptr();
+    let table: Vec<wh::WINHTTP_EXTENDED_HEADER> = headers
+        .iter()
+        .map(|(name, value)| {
+            let n = at;
+            // SAFETY: walks the arena in the order it was written; stays in bounds.
+            let v = unsafe { n.add(name.as_str().len() + 1) };
+            // SAFETY: as above (one past the value's NUL at most = arena end).
+            at = unsafe { v.add(value.len() + 1) };
+            wh::WINHTTP_EXTENDED_HEADER {
+                Anonymous1: wh::WINHTTP_EXTENDED_HEADER_0 { pszName: n },
+                Anonymous2: wh::WINHTTP_EXTENDED_HEADER_1 { pszValue: v },
+            }
+        })
+        .collect();
+    // SAFETY: table + arena outlive the call; WinHTTP copies the headers.
+    let rc = unsafe {
+        add_ex(
+            request,
+            wh::WINHTTP_ADDREQ_FLAG_ADD,
+            0,
+            0,
+            table.len() as u32,
+            table.as_ptr(),
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(map_error("WinHttpAddRequestHeadersEx", rc))
+    }
+}
+
+fn add_request_headers_wide(request: Hinternet, headers: &HeaderMap) -> Result<(), NetError> {
+    let mut block: Vec<u16> = Vec::new();
+    for (name, value) in headers {
+        let value = value.to_str().map_err(|_| {
+            NetError::Unsupported("non-ASCII request header values need WinHttpAddRequestHeadersEx")
+        })?;
+        for part in [name.as_str(), ": ", value, "\r\n"] {
+            block.extend(part.encode_utf16());
+        }
+    }
+    // SAFETY: valid buffer with an explicit length.
     let ok = unsafe {
-        WinHttpAddRequestHeaders(
+        wh::WinHttpAddRequestHeaders(
             request,
             block.as_ptr(),
-            (block.len() - 1) as u32,
-            WINHTTP_ADDREQ_FLAG_ADD,
+            block.len() as u32,
+            wh::WINHTTP_ADDREQ_FLAG_ADD,
         )
     };
     if ok == FALSE {
@@ -490,22 +625,18 @@ pub(super) fn add_request_headers(
     }
 }
 
-fn non_ascii_header() -> NetError {
-    NetError::Unsupported("non-ASCII request header values need WinHttpAddRequestHeadersEx")
-}
-
 /// Numeric status code (error instead of a fabricated 500).
 pub(super) fn query_status(request: Hinternet) -> Result<StatusCode, NetError> {
     let mut code = 0u32;
     let mut len = size_of::<u32>() as u32;
     // SAFETY: out-pointers valid for the call.
     let ok = unsafe {
-        WinHttpQueryHeaders(
+        wh::WinHttpQueryHeaders(
             request,
-            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            wh::WINHTTP_QUERY_STATUS_CODE | wh::WINHTTP_QUERY_FLAG_NUMBER,
             ptr::null(),
-            ptr::from_mut(&mut code).cast(),
-            &mut len,
+            (&raw mut code).cast(),
+            &raw mut len,
             ptr::null_mut(),
         )
     };
@@ -520,55 +651,68 @@ pub(super) fn query_status(request: Hinternet) -> Result<StatusCode, NetError> {
 
 /// All response headers as raw bytes.
 pub(super) fn query_headers(request: Hinternet) -> Result<HeaderMap, NetError> {
-    if let Some(map) = query_headers_ex(request) {
-        return Ok(map);
+    match query_headers_ex(request) {
+        Some(map) => Ok(map),
+        None => query_headers_raw(request),
     }
-    query_headers_raw(request)
 }
+
+/// Scratch for `WinHttpQueryHeadersEx`: covers typical responses in one call.
+const HEADER_SCRATCH_WORDS: usize = 4096 / size_of::<usize>();
 
 fn query_headers_ex(request: Hinternet) -> Option<HeaderMap> {
     let query = ex_api().query_headers_ex?;
-    let mut buf: Vec<usize> = Vec::new();
-    let mut len = 0u32;
+    let mut stack = [MaybeUninit::<usize>::uninit(); HEADER_SCRATCH_WORDS];
+    let mut heap: Vec<MaybeUninit<usize>> = Vec::new();
+    let mut len = size_of_val(&stack) as u32;
     loop {
-        let mut headers: *mut WINHTTP_EXTENDED_HEADER = ptr::null_mut();
+        let buf = if heap.is_empty() {
+            &mut stack[..]
+        } else {
+            &mut heap[..]
+        };
+        let mut headers: *mut wh::WINHTTP_EXTENDED_HEADER = ptr::null_mut();
         let mut count = 0u32;
         // SAFETY: `buf` is valid (and pointer-aligned) for `len` bytes; the
-        // parsed header array is placed inside it.
+        // parsed header array and its strings are placed inside it.
         let rc = unsafe {
             query(
                 request,
                 // Wire encoding → narrow strings with the exact bytes received.
-                WINHTTP_QUERY_EX_ALL_HEADERS | WINHTTP_QUERY_FLAG_WIRE_ENCODING,
+                wh::WINHTTP_QUERY_EX_ALL_HEADERS | wh::WINHTTP_QUERY_FLAG_WIRE_ENCODING,
                 0,
                 CP_UTF8,
                 ptr::null_mut(),
                 ptr::null(),
-                if buf.is_empty() { ptr::null_mut() } else { buf.as_mut_ptr().cast() },
-                &mut len,
-                &mut headers,
-                &mut count,
+                buf.as_mut_ptr().cast(),
+                &raw mut len,
+                &raw mut headers,
+                &raw mut count,
             )
         };
         match rc {
             0 => {
                 let mut map = HeaderMap::with_capacity(count as usize);
-                for i in 0..count as usize {
-                    // SAFETY: WinHTTP wrote `count` entries of NUL-terminated
-                    // narrow strings into `buf`, which is still alive.
-                    let (name, value) = unsafe {
-                        let h = &*headers.add(i);
-                        (
-                            CStr::from_ptr(h.Anonymous1.pszName.cast()),
-                            CStr::from_ptr(h.Anonymous2.pszValue.cast()),
-                        )
-                    };
+                if count == 0 {
+                    return Some(map);
+                }
+                // SAFETY: WinHTTP wrote `count` entries into `buf` (alive here).
+                let entries = unsafe { std::slice::from_raw_parts(headers, count as usize) };
+                for h in entries {
+                    // SAFETY: narrow strings were requested, so the union holds `PCSTR`s.
+                    let name = unsafe { h.Anonymous1.pszName };
+                    // SAFETY: as above.
+                    let value = unsafe { h.Anonymous2.pszValue };
+                    // SAFETY: NUL-terminated strings inside `buf`.
+                    let name = unsafe { CStr::from_ptr(name.cast()) };
+                    // SAFETY: as above.
+                    let value = unsafe { CStr::from_ptr(value.cast()) };
                     try_append_header_bytes(&mut map, name.to_bytes(), value.to_bytes());
                 }
                 return Some(map);
             }
-            ERROR_INSUFFICIENT_BUFFER if buf.len() * size_of::<usize>() < len as usize => {
-                buf = vec![0usize; (len as usize).div_ceil(size_of::<usize>())];
+            ERROR_INSUFFICIENT_BUFFER if heap.len() * size_of::<usize>() < len as usize => {
+                heap = vec![MaybeUninit::uninit(); (len as usize).div_ceil(size_of::<usize>())];
             }
             // E.g. builds that export the function but lack EX_ALL_HEADERS.
             _ => return None,
@@ -580,12 +724,12 @@ fn query_headers_raw(request: Hinternet) -> Result<HeaderMap, NetError> {
     let mut len = 0u32;
     // SAFETY: size probe with a NULL buffer.
     unsafe {
-        WinHttpQueryHeaders(
+        wh::WinHttpQueryHeaders(
             request,
-            WINHTTP_QUERY_RAW_HEADERS_CRLF,
+            wh::WINHTTP_QUERY_RAW_HEADERS_CRLF,
             ptr::null(),
             ptr::null_mut(),
-            &mut len,
+            &raw mut len,
             ptr::null_mut(),
         )
     };
@@ -595,12 +739,12 @@ fn query_headers_raw(request: Hinternet) -> Result<HeaderMap, NetError> {
     let mut buf = vec![0u16; (len as usize).div_ceil(2)];
     // SAFETY: `buf` is valid for `len` bytes.
     let ok = unsafe {
-        WinHttpQueryHeaders(
+        wh::WinHttpQueryHeaders(
             request,
-            WINHTTP_QUERY_RAW_HEADERS_CRLF,
+            wh::WINHTTP_QUERY_RAW_HEADERS_CRLF,
             ptr::null(),
             buf.as_mut_ptr().cast(),
-            &mut len,
+            &raw mut len,
             ptr::null_mut(),
         )
     };
@@ -612,43 +756,129 @@ fn query_headers_raw(request: Hinternet) -> Result<HeaderMap, NetError> {
     let mut map = HeaderMap::new();
     // First line is the status line.
     for line in text.split("\r\n").skip(1) {
-        append_header_line(&mut map, line);
+        append_header_line(&mut map, line.as_bytes());
     }
     Ok(map)
 }
 
-pub(super) fn query_version(request: Hinternet) -> HttpVersion {
+/// Protocol `WinHTTP` actually used for this request.
+pub(super) fn query_version(request: Hinternet) -> Option<Version> {
     let mut used = 0u32;
     let mut len = size_of::<u32>() as u32;
     // SAFETY: out-pointers valid for the call.
     let ok = unsafe {
-        WinHttpQueryOption(
+        wh::WinHttpQueryOption(
             request,
-            WINHTTP_OPTION_HTTP_PROTOCOL_USED,
-            ptr::from_mut(&mut used).cast(),
-            &mut len,
+            wh::WINHTTP_OPTION_HTTP_PROTOCOL_USED,
+            (&raw mut used).cast(),
+            &raw mut len,
         )
     };
-    if ok == FALSE {
-        HttpVersion::Unknown
-    } else if used & WINHTTP_PROTOCOL_FLAG_HTTP3 != 0 {
-        HttpVersion::Http3
-    } else if used & WINHTTP_PROTOCOL_FLAG_HTTP2 != 0 {
-        HttpVersion::Http2
+    Some(if ok == FALSE {
+        return None;
+    } else if used & wh::WINHTTP_PROTOCOL_FLAG_HTTP3 != 0 {
+        Version::HTTP_3
+    } else if used & wh::WINHTTP_PROTOCOL_FLAG_HTTP2 != 0 {
+        Version::HTTP_2
     } else {
-        HttpVersion::Http11
-    }
+        Version::HTTP_11
+    })
 }
 
-/// Clone the leased `Arc` behind a callback context (strong +1).
-///
-/// # Safety
-/// `ctx` must be a live [`lease::ArcCtx`] pointer (before `HANDLE_CLOSING`).
-pub(super) unsafe fn clone_lease<T>(ctx: usize) -> std::sync::Arc<T> {
-    let ptr = ctx as *const T;
-    // SAFETY: caller guarantees the lease still holds one strong count.
-    unsafe {
-        std::sync::Arc::increment_strong_count(ptr);
-        std::sync::Arc::from_raw(ptr)
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn method_wide_static_and_owned() {
+        let s = |m: &http::Method| String::from_utf16_lossy(&method_wide(m)).into_bytes();
+        assert_eq!(s(&http::Method::GET), b"GET\0");
+        assert!(matches!(method_wide(&http::Method::POST), Cow::Borrowed(_)));
+        let custom = http::Method::from_bytes(b"PROPFIND").expect("valid");
+        assert!(matches!(method_wide(&custom), Cow::Owned(_)));
+        assert_eq!(s(&custom), b"PROPFIND\0");
+    }
+
+    #[test]
+    fn error_mapping() {
+        use wh::*;
+        assert_eq!(
+            map_error("WinHttpSendRequest", ERROR_WINHTTP_TIMEOUT),
+            NetError::timeout(TimeoutPhase::Connect)
+        );
+        assert_eq!(
+            map_error("WinHttpReadData", ERROR_WINHTTP_TIMEOUT),
+            NetError::timeout(TimeoutPhase::Idle)
+        );
+        assert_eq!(
+            map_error("x", ERROR_WINHTTP_OPERATION_CANCELLED),
+            NetError::Cancelled
+        );
+        assert_eq!(
+            map_error("x", ERROR_WINHTTP_REDIRECT_FAILED),
+            NetError::TooManyRedirects
+        );
+        assert!(matches!(
+            map_error("x", ERROR_WINHTTP_NAME_NOT_RESOLVED),
+            NetError::Dns(_)
+        ));
+        assert!(matches!(
+            map_error("x", ERROR_WINHTTP_SECURE_FAILURE),
+            NetError::Tls(_)
+        ));
+        assert!(matches!(
+            map_error("x", ERROR_WINHTTP_CONNECTION_ERROR),
+            NetError::Connect(_)
+        ));
+        assert!(matches!(
+            map_error("x", ERROR_WINHTTP_INCORRECT_HANDLE_STATE),
+            NetError::Backend {
+                domain: "WinHTTP",
+                code: 12019,
+                ..
+            }
+        ));
+        match map_error("x", 8) {
+            NetError::Io(e) => assert_eq!(e.raw_os_error(), Some(8), "Win32 code kept"),
+            other => panic!("{other:?}"),
+        }
+        match secure_failure_flags(
+            WINHTTP_CALLBACK_STATUS_FLAG_INVALID_CA | WINHTTP_CALLBACK_STATUS_FLAG_CERT_REVOKED,
+        ) {
+            NetError::Tls(m) => {
+                assert_eq!(m, "certificate revoked, untrusted certificate authority");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn gate_defers_close_until_last_call() {
+        // SAFETY: synchronous session open with no proxy strings.
+        let raw = unsafe {
+            wh::WinHttpOpen(
+                ptr::null(),
+                wh::WINHTTP_ACCESS_TYPE_NO_PROXY,
+                ptr::null(),
+                ptr::null(),
+                0,
+            )
+        };
+        let gate = Gate::new(Handle::new(raw, "WinHttpOpen").expect("session"));
+        let probe = |h: Hinternet| set_option(h, wh::WINHTTP_OPTION_CONNECT_RETRIES, &3u32);
+        assert_eq!(gate.call(probe), Some(Ok(())));
+        let inner = gate.call(|h| {
+            gate.close(); // deferred: this call is still using the handle
+            assert_eq!(gate.call(probe), None, "no new calls once closing");
+            probe(h)
+        });
+        assert_eq!(
+            inner,
+            Some(Ok(())),
+            "handle stayed valid until the call returned"
+        );
+        assert_eq!(gate.state.load(Ordering::Relaxed), CLOSING);
+        gate.close(); // idempotent
+        assert_eq!(gate.call(probe), None);
     }
 }

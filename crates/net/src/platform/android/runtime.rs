@@ -1,24 +1,41 @@
-//! JavaVM + Application Context (`JNI_OnLoad` / `ndk-context` / [`register_runtime`]).
+//! `JavaVM` + Application Context (`JNI_OnLoad` / `ndk-context` / [`register_runtime`]).
 
 use std::ffi::c_void;
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 
 use jni::objects::{Global, JObject};
 use jni::sys::{JNI_VERSION_1_6, jint};
 use jni::{Env, JavaVM, jni_sig, jni_str};
 
 use crate::error::NetError;
-use crate::util::lock;
+
+/// Lock a backend mutex (poisoning only happens after a panic, which aborts in release).
+#[inline]
+pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().expect("android lock poisoned")
+}
+
+impl From<jni::errors::Error> for NetError {
+    fn from(e: jni::errors::Error) -> Self {
+        Self::backend("jni", 0, e.to_string())
+    }
+}
 
 static CONTEXT: Mutex<Option<Global<JObject<'static>>>> = Mutex::new(None);
 
 #[unsafe(no_mangle)]
+#[expect(unreachable_pub, reason = "exported C symbol for System.loadLibrary")]
 pub extern "system" fn JNI_OnLoad(vm: *mut jni::sys::JavaVM, _reserved: *mut c_void) -> jint {
     // SAFETY: installs the process JavaVM singleton used by later attach calls.
     let _ = unsafe { JavaVM::from_raw(vm) };
     JNI_VERSION_1_6
 }
 
+/// Register the `JavaVM` and an Android `Context` (when not loaded via
+/// `System.loadLibrary` / `ndk-context`).
+///
+/// # Errors
+/// Null pointers or a JNI failure.
 pub fn register_runtime(vm: *mut c_void, context: *mut c_void) -> Result<(), NetError> {
     if vm.is_null() || context.is_null() {
         return Err(NetError::Invalid(
@@ -37,6 +54,7 @@ pub fn register_runtime(vm: *mut c_void, context: *mut c_void) -> Result<(), Net
     .map_err(|e| NetError::io(format!("attach/register Context: {e}")))
 }
 
+/// Forget the registered `Context`.
 pub fn clear_runtime() {
     *lock(&CONTEXT) = None;
 }
@@ -111,9 +129,56 @@ pub(crate) fn clear_exception(env: &mut Env<'_>) {
     }
 }
 
+/// JNI failure with the pending Java exception cleared; the exception
+/// class picks the taxonomy variant.
 #[inline]
-#[allow(clippy::needless_pass_by_value)] // `map_err(|e| jerr(env, e))` adapter
 pub(crate) fn jerr(env: &mut Env<'_>, e: jni::errors::Error) -> NetError {
+    let class = pending_exception_class(env);
     clear_exception(env);
-    NetError::io(e.to_string())
+    let msg = e.to_string();
+    match class.as_deref() {
+        Some("java.net.UnknownHostException") => NetError::Dns(msg),
+        Some("java.net.SocketTimeoutException") => NetError::timeout(crate::TimeoutPhase::Idle),
+        Some(
+            "java.net.ConnectException"
+            | "java.net.NoRouteToHostException"
+            | "java.net.PortUnreachableException",
+        ) => NetError::Connect(msg),
+        Some(c) if c.starts_with("javax.net.ssl.") => NetError::Tls(msg),
+        Some("java.net.MalformedURLException" | "java.lang.IllegalArgumentException") => {
+            NetError::Invalid(msg)
+        }
+        _ => NetError::from(e),
+    }
+}
+
+/// Class name of the pending exception, if any.
+fn pending_exception_class(env: &mut Env<'_>) -> Option<String> {
+    if !env.exception_check() {
+        return None;
+    }
+    let ex = env.exception_occurred()?;
+    env.exception_clear();
+    let cls = env
+        .call_method(
+            &ex,
+            jni_str!("getClass"),
+            jni_sig!(() -> java.lang.Class),
+            &[],
+        )
+        .ok()?
+        .l()
+        .ok()?;
+    let name = env
+        .call_method(
+            &cls,
+            jni_str!("getName"),
+            jni_sig!(() -> java.lang.String),
+            &[],
+        )
+        .ok()?
+        .l()
+        .ok()?;
+    let name = env.cast_local::<jni::objects::JString<'_>>(name).ok()?;
+    name.try_to_string(env).ok()
 }

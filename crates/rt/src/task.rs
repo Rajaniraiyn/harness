@@ -1,64 +1,432 @@
 //! Tasks, join handles, and the `!Send` [`LocalSet`].
 //!
-//! A spawned task is one `Arc<Task>` holding the future in place; the `Arc`
-//! itself is the waker and the queue entry ([`Runnable`]), so waking never
-//! allocates. Poll ownership is a phase machine:
+//! A task is one allocation (`Arc<Cell>`): header (state word, join waker,
+//! vtable) + scheduler + future / output. The `Arc` is the waker, the queue
+//! entry ([`Runnable`], a thin header pointer) and the [`JoinHandle`] target,
+//! so neither waking nor joining allocates. Poll ownership is a phase machine:
 //!
 //! `IDLE → SCHEDULED → RUNNING ⇄ NOTIFIED → … → COMPLETE`
 //!
 //! Only the thread that moves `SCHEDULED → RUNNING` touches the future. Wakes
 //! while `SCHEDULED`/`NOTIFIED`/`COMPLETE` are no-ops, so N wakes queue at most
-//! one job.
+//! one job. The `JOIN` bit says a `JoinHandle` is alive: whichever of
+//! completion / handle drop happens second owns (drops) the output.
 
 use std::any::Any;
 use std::cell::{RefCell, UnsafeCell};
+use std::collections::VecDeque;
+use std::ffi::c_void;
+use std::fmt;
 use std::future::Future;
-use std::mem;
+use std::marker::PhantomData;
+use std::mem::{self, ManuallyDrop};
 use std::panic::{self, AssertUnwindSafe};
 use std::pin::{Pin, pin};
+use std::ptr::NonNull;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Wake, Waker};
+use std::thread::{self, Thread};
 
-use crate::park::Park;
-use crate::platform::OsPark;
+use atomic_waker::AtomicWaker;
+
 use crate::runtime::Handle;
-use crate::util::lock;
 
 type Panic = Box<dyn Any + Send + 'static>;
 /// `Err(None)` = cancelled, `Err(Some(p))` = panicked.
 type Outcome<T> = Result<T, Option<Panic>>;
 
-/// Awaitable output of a spawned task. Dropping it detaches the task.
-///
-/// `.await` yields the task's output. If the task panicked, the panic is
-/// resumed in the awaiting task; if it was cancelled (its runtime shut down or
-/// it became unreachable before finishing), awaiting panics. Polling again
-/// after `Ready` panics.
-#[must_use = "dropping a JoinHandle detaches the task; `.await` it for the output"]
-pub struct JoinHandle<T> {
-    inner: Arc<Mutex<JoinState<T>>>,
+/// Pure state-word transitions (shared by the runtime and the Kani proofs).
+mod state {
+    pub(super) const PHASE: u32 = 0b111;
+    pub(super) const IDLE: u32 = 0;
+    pub(super) const SCHEDULED: u32 = 1;
+    pub(super) const RUNNING: u32 = 2;
+    pub(super) const NOTIFIED: u32 = 3;
+    pub(super) const COMPLETE: u32 = 4;
+    /// A `JoinHandle` is alive.
+    pub(super) const JOIN: u32 = 0b1000;
+
+    #[inline]
+    pub(super) const fn phase(s: u32) -> u32 {
+        s & PHASE
+    }
+
+    #[inline]
+    const fn with(s: u32, phase: u32) -> u32 {
+        (s & !PHASE) | phase
+    }
+
+    /// Wake: `IDLE → SCHEDULED` (caller must queue) or `RUNNING → NOTIFIED`.
+    pub(super) const fn wake(s: u32) -> Option<u32> {
+        match phase(s) {
+            IDLE => Some(with(s, SCHEDULED)),
+            RUNNING => Some(with(s, NOTIFIED)),
+            _ => None,
+        }
+    }
+
+    /// Take poll ownership to run: `SCHEDULED → RUNNING`.
+    pub(super) const fn claim(s: u32) -> Option<u32> {
+        match phase(s) {
+            SCHEDULED => Some(with(s, RUNNING)),
+            _ => None,
+        }
+    }
+
+    /// Take poll ownership to cancel: `SCHEDULED | IDLE → RUNNING`.
+    pub(super) const fn claim_cancel(s: u32) -> Option<u32> {
+        match phase(s) {
+            SCHEDULED | IDLE => Some(with(s, RUNNING)),
+            _ => None,
+        }
+    }
+
+    /// After a `Pending` poll with budget left: `RUNNING → IDLE`, `NOTIFIED → RUNNING` (re-poll).
+    pub(super) const fn pending(s: u32) -> u32 {
+        match phase(s) {
+            NOTIFIED => with(s, RUNNING),
+            _ => with(s, IDLE),
+        }
+    }
+
+    /// After a `Pending` poll with the budget spent: `RUNNING → IDLE`, `NOTIFIED → SCHEDULED` (re-queue).
+    pub(super) const fn pending_spent(s: u32) -> u32 {
+        match phase(s) {
+            NOTIFIED => with(s, SCHEDULED),
+            _ => with(s, IDLE),
+        }
+    }
+
+    pub(super) const fn complete(s: u32) -> u32 {
+        with(s, COMPLETE)
+    }
 }
 
-enum JoinState<T> {
-    Pending(Option<Waker>),
-    Done(Outcome<T>),
+use state::{COMPLETE, JOIN, RUNNING, SCHEDULED, phase};
+
+/// Where a task goes when it becomes runnable.
+pub(crate) trait Schedule: Send + Sync + 'static {
+    fn schedule(&self, task: Runnable);
+
+    /// Polls in a row a self-waking task gets before re-queueing.
+    fn budget(&self) -> u32 {
+        1
+    }
+
+    /// Runtime exposed as [`Handle::try_current`] while polling.
+    fn handle(&self) -> Option<&Handle> {
+        None
+    }
+
+    /// Shut down: queued tasks are cancelled instead of polled (covers OS
+    /// queues that cannot withdraw work, e.g. GCD).
+    fn is_closed(&self) -> bool {
+        false
+    }
+}
+
+/// Type-erased operations on a task allocation.
+struct VTable {
+    /// Consume one reference: poll the task.
+    run: unsafe fn(NonNull<Header>),
+    /// Drop the future as cancelled if not running / complete (keeps the reference).
+    cancel: unsafe fn(NonNull<Header>),
+    /// Move the output into `*mut Option<Outcome<T>>` (task is `COMPLETE`).
+    take: unsafe fn(NonNull<Header>, *mut ()),
+    /// Release one reference.
+    drop_ref: unsafe fn(NonNull<Header>),
+}
+
+struct Header {
+    state: AtomicU32,
+    join: AtomicWaker,
+    vtable: &'static VTable,
+}
+
+enum Stage<F: Future> {
+    Running(F),
+    Done(Outcome<F::Output>),
     Taken,
 }
 
+#[repr(C)]
+struct Cell<F: Future, S> {
+    /// First field: a `*const Cell` is a `*const Header`.
+    header: Header,
+    sched: S,
+    /// Owned by the `RUNNING` holder; after `COMPLETE`, by the `JoinHandle`.
+    stage: UnsafeCell<Stage<F>>,
+}
+
+// SAFETY: `stage` is only accessed by the owner of the RUNNING phase (or, after
+// COMPLETE, by the single JoinHandle), so shared references never touch it
+// concurrently. Cells are only built by `spawn` (future and output `Send`) or
+// by `LocalSet` (future polled, cancelled and dropped only on its owner
+// thread; the output is only read by the JoinHandle, which is `Send` iff the
+// output is).
+unsafe impl<F: Future, S: Send> Send for Cell<F, S> {}
+// SAFETY: as above.
+unsafe impl<F: Future, S: Sync> Sync for Cell<F, S> {}
+
+impl<F: Future + 'static, S: Schedule> Cell<F, S> {
+    const VTABLE: VTable = VTable {
+        run: Self::run,
+        cancel: Self::cancel,
+        take: Self::take,
+        drop_ref: Self::drop_ref,
+    };
+
+    fn alloc(future: F, sched: S) -> Arc<Self> {
+        Arc::new(Self {
+            header: Header {
+                state: AtomicU32::new(SCHEDULED | JOIN),
+                join: AtomicWaker::new(),
+                vtable: &Self::VTABLE,
+            },
+            sched,
+            stage: UnsafeCell::new(Stage::Running(future)),
+        })
+    }
+
+    fn raw(this: Arc<Self>) -> NonNull<Header> {
+        // SAFETY: `Arc::into_raw` is never null; `header` is the first field of a `repr(C)` struct.
+        unsafe { NonNull::new_unchecked(Arc::into_raw(this).cast_mut().cast::<Header>()) }
+    }
+
+    /// # Safety
+    /// `ptr` came from [`raw`](Self::raw) for this `Cell<F, S>` and still holds a reference.
+    unsafe fn from_raw(ptr: NonNull<Header>) -> Arc<Self> {
+        // SAFETY: per the contract.
+        unsafe { Arc::from_raw(ptr.as_ptr().cast::<Self>()) }
+    }
+
+    fn update(&self, f: impl FnMut(u32) -> Option<u32>) -> Result<u32, u32> {
+        self.header
+            .state
+            .try_update(Ordering::AcqRel, Ordering::Acquire, f)
+    }
+
+    /// # Safety
+    /// Caller owns the RUNNING phase.
+    #[expect(
+        clippy::mut_from_ref,
+        reason = "the phase protocol grants exclusive access"
+    )]
+    unsafe fn stage(&self) -> &mut Stage<F> {
+        // SAFETY: exclusive by the phase protocol.
+        unsafe { &mut *self.stage.get() }
+    }
+
+    /// Drop the future, publish `out`, and hand the output to whoever is last.
+    ///
+    /// # Safety
+    /// Caller owns the RUNNING phase.
+    unsafe fn complete(&self, out: Outcome<F::Output>) {
+        // SAFETY: per the contract.
+        let stage = unsafe { self.stage() };
+        let future = mem::replace(stage, Stage::Taken);
+        let _ = panic::catch_unwind(AssertUnwindSafe(move || drop(future)));
+        *stage = Stage::Done(out);
+        let prev = self
+            .update(|s| Some(state::complete(s)))
+            .unwrap_or_else(|s| s);
+        if prev & JOIN == 0 {
+            // No JoinHandle: we still own the stage.
+            let out = mem::replace(stage, Stage::Taken);
+            let _ = panic::catch_unwind(AssertUnwindSafe(move || drop(out)));
+        } else {
+            self.header.join.wake();
+        }
+    }
+
+    unsafe fn run(ptr: NonNull<Header>) {
+        // SAFETY: the Runnable's reference moves into `this`.
+        let this = unsafe { Self::from_raw(ptr) };
+        if this.sched.is_closed() {
+            // SAFETY: we hold a reference (`this`).
+            return unsafe { Self::cancel(ptr) };
+        }
+        if this.update(state::claim).is_err() {
+            return;
+        }
+        let _enter = this.sched.handle().map(Handle::enter_guard);
+        // Borrow our reference as the waker; never dropped.
+        // SAFETY: `this` keeps the allocation alive for the waker's whole use.
+        let waker = ManuallyDrop::new(Waker::from(unsafe { Self::from_raw(ptr) }));
+        let mut cx = Context::from_waker(&waker);
+        let mut budget = this.sched.budget().max(1);
+        loop {
+            // SAFETY: we own RUNNING.
+            let Stage::Running(future) = (unsafe { this.stage() }) else {
+                unreachable!("rt: running task without a future");
+            };
+            // SAFETY: the future lives inside the `Arc` and is only dropped in place.
+            let future = unsafe { Pin::new_unchecked(future) };
+            let out = match panic::catch_unwind(AssertUnwindSafe(|| future.poll(&mut cx))) {
+                Ok(Poll::Pending) => {
+                    budget -= 1;
+                    let prev = this
+                        .update(|s| {
+                            Some(if budget > 0 {
+                                state::pending(s)
+                            } else {
+                                state::pending_spent(s)
+                            })
+                        })
+                        .unwrap_or_else(|s| s);
+                    match phase(prev) {
+                        RUNNING => return,
+                        _ if budget > 0 => continue,
+                        // Spent: re-queue. `this` outlives the call, keeping `sched` alive.
+                        _ => return this.sched.schedule(Runnable(Self::raw(Arc::clone(&this)))),
+                    }
+                }
+                Ok(Poll::Ready(v)) => Ok(v),
+                Err(p) => Err(Some(p)),
+            };
+            // SAFETY: we own RUNNING.
+            return unsafe { this.complete(out) };
+        }
+    }
+
+    unsafe fn cancel(ptr: NonNull<Header>) {
+        // SAFETY: caller holds a reference; we only borrow it.
+        let this = unsafe { &*ptr.as_ptr().cast::<Self>() };
+        if this.update(state::claim_cancel).is_ok() {
+            // SAFETY: we now own RUNNING.
+            unsafe { this.complete(Err(None)) };
+        }
+    }
+
+    unsafe fn take(ptr: NonNull<Header>, out: *mut ()) {
+        // SAFETY: caller holds a reference and observed COMPLETE with JOIN, so
+        // the single JoinHandle owns the stage.
+        let this = unsafe { &*ptr.as_ptr().cast::<Self>() };
+        // SAFETY: as above.
+        let stage = unsafe { this.stage() };
+        if let Stage::Done(o) = mem::replace(stage, Stage::Taken) {
+            // SAFETY: `out` is the `Option<Outcome<F::Output>>` of the caller's `JoinHandle`.
+            unsafe { *out.cast::<Option<Outcome<F::Output>>>() = Some(o) };
+        }
+    }
+
+    unsafe fn drop_ref(ptr: NonNull<Header>) {
+        // SAFETY: releases the caller's reference.
+        drop(unsafe { Self::from_raw(ptr) });
+    }
+}
+
+impl<F: Future + 'static, S: Schedule> Wake for Cell<F, S> {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    /// The caller's reference keeps `sched` alive while the queued copy may
+    /// already be running (and finishing) elsewhere.
+    fn wake_by_ref(self: &Arc<Self>) {
+        if self
+            .update(state::wake)
+            .is_ok_and(|s| phase(s) == state::IDLE)
+        {
+            self.sched.schedule(Runnable(Self::raw(Arc::clone(self))));
+        }
+    }
+}
+
+/// A task ready to poll: one thin pointer. Dropping it without
+/// [`run`](Self::run) cancels the task.
+pub(crate) struct Runnable(NonNull<Header>);
+
+// SAFETY: a Runnable is an owned task reference; see `Cell`'s Send/Sync.
+unsafe impl Send for Runnable {}
+
+impl Runnable {
+    /// Poll the task (panics are caught and resolve its `JoinHandle`).
+    #[inline]
+    pub(crate) fn run(self) {
+        let ptr = ManuallyDrop::new(self).0;
+        // SAFETY: we hold a reference.
+        let run = unsafe { ptr.as_ref() }.vtable.run;
+        // SAFETY: the reference moves into `run`.
+        unsafe { run(ptr) }
+    }
+
+    /// Leak into an OS context word; reclaim exactly once with [`from_raw`](Self::from_raw).
+    #[cfg_attr(
+        not(target_vendor = "apple"),
+        expect(dead_code, reason = "context-word scheduling is backend-specific")
+    )]
+    #[inline]
+    pub(crate) fn into_raw(self) -> *mut c_void {
+        ManuallyDrop::new(self).0.as_ptr().cast()
+    }
+
+    /// # Safety
+    /// `ptr` came from [`into_raw`](Self::into_raw) and is reclaimed only once.
+    #[cfg_attr(
+        not(target_vendor = "apple"),
+        expect(dead_code, reason = "context-word scheduling is backend-specific")
+    )]
+    #[inline]
+    pub(crate) unsafe fn from_raw(ptr: *mut c_void) -> Self {
+        // SAFETY: per the contract (non-null by construction).
+        Self(unsafe { NonNull::new_unchecked(ptr.cast()) })
+    }
+}
+
+impl Drop for Runnable {
+    fn drop(&mut self) {
+        // SAFETY: we own one reference.
+        let vt = unsafe { self.0.as_ref() }.vtable;
+        // SAFETY: as above; `cancel` borrows, `drop_ref` releases.
+        unsafe { (vt.cancel)(self.0) };
+        // SAFETY: as above.
+        unsafe { (vt.drop_ref)(self.0) };
+    }
+}
+
+impl fmt::Debug for Runnable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("Runnable").field(&self.0).finish()
+    }
+}
+
+/// Awaitable output of a spawned task. Dropping it detaches the task.
+///
+/// `.await` yields the task's output. If the task panicked, the panic is
+/// resumed in the awaiting task; if it was cancelled (its runtime shut down),
+/// awaiting panics. Polling again after `Ready` panics.
+#[must_use = "dropping a JoinHandle detaches the task; `.await` it for the output"]
+pub struct JoinHandle<T> {
+    raw: NonNull<Header>,
+    _out: PhantomData<T>,
+}
+
+// SAFETY: the handle only moves `T` out of the task; the task itself is Send by construction.
+unsafe impl<T: Send> Send for JoinHandle<T> {}
+// SAFETY: `&JoinHandle` only reads the state word.
+unsafe impl<T: Send> Sync for JoinHandle<T> {}
+
+impl<T> Unpin for JoinHandle<T> {}
+
 impl<T> JoinHandle<T> {
-    pub(crate) fn pending() -> (Self, JoinSender<T>) {
-        let inner = Arc::new(Mutex::new(JoinState::Pending(None)));
-        let sender = JoinSender {
-            inner: Arc::clone(&inner),
-        };
-        (Self { inner }, sender)
+    fn header(&self) -> &Header {
+        // SAFETY: we hold a reference until drop.
+        unsafe { self.raw.as_ref() }
     }
 
     /// `true` once the task finished (completed, panicked, or was cancelled).
     pub fn is_finished(&self) -> bool {
-        !matches!(*lock(&self.inner), JoinState::Pending(_))
+        phase(self.header().state.load(Ordering::Acquire)) == COMPLETE
+    }
+
+    fn take(&self) -> Option<Outcome<T>> {
+        let mut out = None::<Outcome<T>>;
+        // SAFETY: COMPLETE observed by the caller; `out` matches the task's output type.
+        unsafe { (self.header().vtable.take)(self.raw, (&raw mut out).cast()) };
+        out
     }
 }
 
@@ -66,148 +434,67 @@ impl<T> Future for JoinHandle<T> {
     type Output = T;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<T> {
-        let mut g = lock(&self.inner);
-        match mem::replace(&mut *g, JoinState::Taken) {
-            JoinState::Pending(w) => {
-                let w = match w {
-                    Some(w) if w.will_wake(cx.waker()) => w,
-                    _ => cx.waker().clone(),
-                };
-                *g = JoinState::Pending(Some(w));
-                Poll::Pending
+        if !self.is_finished() {
+            self.header().join.register(cx.waker());
+            if !self.is_finished() {
+                return Poll::Pending;
             }
-            JoinState::Done(Ok(v)) => Poll::Ready(v),
-            JoinState::Done(Err(Some(p))) => {
-                drop(g);
-                panic::resume_unwind(p)
-            }
-            JoinState::Done(Err(None)) => {
-                drop(g);
-                panic!("rt: task was cancelled before completion")
-            }
-            JoinState::Taken => {
-                drop(g);
-                panic!("rt: JoinHandle polled after completion")
-            }
+        }
+        match self.take() {
+            Some(Ok(v)) => Poll::Ready(v),
+            Some(Err(Some(p))) => panic::resume_unwind(p),
+            Some(Err(None)) => panic!("rt: task was cancelled before completion"),
+            None => panic!("rt: JoinHandle polled after completion"),
         }
     }
 }
 
-/// Completion side of a [`JoinHandle`]. Dropping it unfinished cancels.
-pub(crate) struct JoinSender<T> {
-    inner: Arc<Mutex<JoinState<T>>>,
-}
-
-impl<T> JoinSender<T> {
-    fn finish(self, out: Outcome<T>) {
-        self.set(out);
-    }
-
-    fn set(&self, out: Outcome<T>) {
-        let mut g = lock(&self.inner);
-        if let JoinState::Pending(w) = &mut *g {
-            let w = w.take();
-            *g = JoinState::Done(out);
-            drop(g);
-            if let Some(w) = w {
-                w.wake();
-            }
-        }
-    }
-}
-
-impl<T> Drop for JoinSender<T> {
+impl<T> Drop for JoinHandle<T> {
     fn drop(&mut self) {
-        self.set(Err(None));
-    }
-}
-
-/// Type-erased scheduled task. Dropping it without [`run`](Self::run) cancels the task.
-pub(crate) struct Runnable(Option<Arc<dyn Run>>);
-
-trait Run: Send + Sync {
-    fn run(self: Arc<Self>);
-    fn cancel(&self);
-}
-
-impl Runnable {
-    #[inline]
-    pub(crate) fn run(mut self) {
-        if let Some(task) = self.0.take() {
-            task.run();
+        let prev = self.header().state.fetch_and(!JOIN, Ordering::AcqRel);
+        if phase(prev) == COMPLETE {
+            drop(self.take());
         }
+        // SAFETY: releases our reference.
+        unsafe { (self.header().vtable.drop_ref)(self.raw) };
     }
 }
 
-impl Drop for Runnable {
-    fn drop(&mut self) {
-        if let Some(task) = self.0.take() {
-            task.cancel();
-        }
+impl<T> fmt::Debug for JoinHandle<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("JoinHandle")
+            .field("finished", &self.is_finished())
+            .finish()
     }
 }
 
-const IDLE: u8 = 0;
-const SCHEDULED: u8 = 1;
-const RUNNING: u8 = 2;
-const NOTIFIED: u8 = 3;
-const COMPLETE: u8 = 4;
-
-struct Task<F: Future, S> {
-    state: AtomicU8,
-    budget: u32,
-    /// Future + join sender; `None` once complete. Owned by the `RUNNING` holder.
-    stage: UnsafeCell<Option<(F, JoinSender<F::Output>)>>,
-    schedule: S,
-    /// Runtime exposed as [`Handle::try_current`] while polling.
-    handle: Option<Handle>,
+fn join_handle<F: Future + 'static, S: Schedule>(cell: &Arc<Cell<F, S>>) -> JoinHandle<F::Output> {
+    JoinHandle {
+        raw: Cell::raw(Arc::clone(cell)),
+        _out: PhantomData,
+    }
 }
 
-// SAFETY: `stage` is only accessed by the thread that won the
-// `SCHEDULED → RUNNING` transition (or by `Drop`, which has `&mut`), so shared
-// references never touch it concurrently. Its contents must be `Send` to move
-// between those threads.
-unsafe impl<F, S> Sync for Task<F, S>
-where
-    F: Future + Send,
-    F::Output: Send,
-    S: Sync,
-{
-}
-
-/// Spawn `future`; `schedule` queues the task each time it becomes runnable.
-///
-/// `budget` = polls in a row after self-wakes before yielding to the queue.
-/// The task inherits [`Handle::try_current`] for nested spawns.
-pub(crate) fn spawn_with<F, S>(future: F, budget: u32, schedule: S) -> JoinHandle<F::Output>
+/// New task in the `SCHEDULED` phase: queue the `Runnable` exactly once.
+pub(crate) fn new<F, S>(future: F, sched: S) -> (Runnable, JoinHandle<F::Output>)
 where
     F: Future + Send + 'static,
     F::Output: Send + 'static,
-    S: Fn(Runnable) + Send + Sync + 'static,
+    S: Schedule,
 {
-    let (handle, sender) = JoinHandle::pending();
-    let task = Arc::new(Task {
-        state: AtomicU8::new(SCHEDULED),
-        budget: budget.max(1),
-        stage: UnsafeCell::new(Some((future, sender))),
-        schedule,
-        handle: Handle::try_current(),
-    });
-    (task.schedule)(Runnable(Some(Arc::clone(&task) as Arc<dyn Run>)));
-    handle
+    let cell = Cell::alloc(future, sched);
+    let join = join_handle(&cell);
+    (Runnable(Cell::raw(cell)), join)
 }
 
-/// Run blocking `f` as a single-poll task scheduled by `schedule`.
-pub(crate) fn spawn_blocking_with<F, R, S>(f: F, schedule: S) -> JoinHandle<R>
-where
-    F: FnOnce() -> R + Send + 'static,
-    R: Send + 'static,
-    S: Fn(Runnable) + Send + Sync + 'static,
-{
-    spawn_with(Blocking(Some(f)), 1, schedule)
-}
+/// `f` as a single-poll future (blocking lane).
+pub(crate) struct Blocking<F>(Option<F>);
 
-struct Blocking<F>(Option<F>);
+impl<F> Blocking<F> {
+    pub(crate) fn new(f: F) -> Self {
+        Self(Some(f))
+    }
+}
 
 impl<F> Unpin for Blocking<F> {}
 
@@ -218,128 +505,51 @@ impl<F: FnOnce() -> R, R> Future for Blocking<F> {
         let f = self
             .0
             .take()
-            .expect("blocking task polled after completion");
+            .expect("rt: blocking task polled after completion");
         Poll::Ready(f())
     }
 }
 
-impl<F, S> Task<F, S>
-where
-    F: Future + Send + 'static,
-    F::Output: Send + 'static,
-    S: Fn(Runnable) + Send + Sync + 'static,
-{
-    /// `true` if the caller must schedule (IDLE → SCHEDULED).
-    fn transition_wake(&self) -> bool {
-        let mut cur = self.state.load(Ordering::Acquire);
-        loop {
-            let next = match cur {
-                IDLE => SCHEDULED,
-                RUNNING => NOTIFIED,
-                _ => return false,
-            };
-            match self
-                .state
-                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
-            {
-                Ok(_) => return cur == IDLE,
-                Err(actual) => cur = actual,
-            }
-        }
+// ---------------------------------------------------------------------------
+// Thread parking waker (`rt::run`, `LocalSet`)
+// ---------------------------------------------------------------------------
+
+/// Unparks one thread; `woken` filters spurious unparks and coalesces wakes.
+pub(crate) struct ThreadWaker {
+    thread: Thread,
+    woken: AtomicBool,
+}
+
+impl ThreadWaker {
+    /// For the calling thread, initially woken.
+    pub(crate) fn current() -> Arc<Self> {
+        Arc::new(Self {
+            thread: thread::current(),
+            woken: AtomicBool::new(true),
+        })
     }
 
-    /// Drop the future and publish the outcome (caller owns `RUNNING`).
-    fn finish(&self, out: Outcome<F::Output>) {
-        // SAFETY: caller holds the RUNNING phase → exclusive access to `stage`.
-        let stage = unsafe { (*self.stage.get()).take() };
-        self.state.store(COMPLETE, Ordering::Release);
-        if let Some((future, sender)) = stage {
-            let _ = panic::catch_unwind(AssertUnwindSafe(move || drop(future)));
-            sender.finish(out);
+    /// Consume a pending wake.
+    pub(crate) fn take(&self) -> bool {
+        self.woken.swap(false, Ordering::Acquire)
+    }
+
+    /// Park until woken (owner thread only).
+    pub(crate) fn wait(&self) {
+        while !self.take() {
+            thread::park();
         }
     }
 }
 
-impl<F, S> Run for Task<F, S>
-where
-    F: Future + Send + 'static,
-    F::Output: Send + 'static,
-    S: Fn(Runnable) + Send + Sync + 'static,
-{
-    fn run(self: Arc<Self>) {
-        if self
-            .state
-            .compare_exchange(SCHEDULED, RUNNING, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return;
-        }
-        let _enter = self.handle.as_ref().map(Handle::enter_guard);
-        let waker = Waker::from(Arc::clone(&self));
-        let mut cx = Context::from_waker(&waker);
-        let mut budget = self.budget;
-        loop {
-            // SAFETY: RUNNING → exclusive access to `stage` (see `Sync` impl).
-            let Some((future, _)) = (unsafe { &mut *self.stage.get() }) else {
-                self.state.store(COMPLETE, Ordering::Release);
-                return;
-            };
-            // SAFETY: the future lives inside the `Arc` allocation and is only
-            // ever dropped in place, never moved.
-            let future = unsafe { Pin::new_unchecked(future) };
-            match panic::catch_unwind(AssertUnwindSafe(|| future.poll(&mut cx))) {
-                Ok(Poll::Pending) => {}
-                Ok(Poll::Ready(v)) => return self.finish(Ok(v)),
-                Err(p) => return self.finish(Err(Some(p))),
-            }
-            if self
-                .state
-                .compare_exchange(RUNNING, IDLE, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                return;
-            }
-            // NOTIFIED: woken during poll. Wakes are no-ops in this phase.
-            budget -= 1;
-            if budget == 0 {
-                self.state.store(SCHEDULED, Ordering::Release);
-                (self.schedule)(Runnable(Some(Arc::clone(&self) as Arc<dyn Run>)));
-                return;
-            }
-            self.state.store(RUNNING, Ordering::Release);
-        }
-    }
-
-    fn cancel(&self) {
-        if self
-            .state
-            .compare_exchange(SCHEDULED, RUNNING, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            // SAFETY: we now hold RUNNING → exclusive access to `stage`.
-            let stage = unsafe { (*self.stage.get()).take() };
-            self.state.store(COMPLETE, Ordering::Release);
-            if let Some((future, sender)) = stage {
-                let _ = panic::catch_unwind(AssertUnwindSafe(move || drop(future)));
-                drop(sender);
-            }
-        }
-    }
-}
-
-impl<F, S> Wake for Task<F, S>
-where
-    F: Future + Send + 'static,
-    F::Output: Send + 'static,
-    S: Fn(Runnable) + Send + Sync + 'static,
-{
+impl Wake for ThreadWaker {
     fn wake(self: Arc<Self>) {
         self.wake_by_ref();
     }
 
     fn wake_by_ref(self: &Arc<Self>) {
-        if self.transition_wake() {
-            (self.schedule)(Runnable(Some(Arc::clone(self) as Arc<dyn Run>)));
+        if !self.woken.swap(true, Ordering::Release) {
+            self.thread.unpark();
         }
     }
 }
@@ -348,121 +558,144 @@ where
 // LocalSet
 // ---------------------------------------------------------------------------
 
-const MAIN: usize = usize::MAX;
-
-/// Cross-thread part of a [`LocalSet`]: ready ids + the owner's park.
+/// Queues of one [`LocalSet`]; shared with wakers on any thread.
 struct LocalShared {
-    ready: Mutex<Vec<usize>>,
-    park: OsPark,
+    /// Owner-thread wakes: no lock.
+    local: RefCell<VecDeque<Runnable>>,
+    /// Cross-thread wakes; `true` once the set is gone.
+    remote: Mutex<(Vec<Runnable>, bool)>,
+    main: Arc<ThreadWaker>,
 }
 
-struct LocalWaker {
-    shared: Arc<LocalShared>,
-    id: usize,
-    queued: AtomicBool,
-}
+// SAFETY: `local` is only touched on the owner thread (`main.thread`), checked
+// in `schedule`, and by `LocalSet` (which is `!Send`).
+unsafe impl Sync for LocalShared {}
 
-impl Wake for LocalWaker {
-    fn wake(self: Arc<Self>) {
-        self.wake_by_ref();
-    }
-
-    fn wake_by_ref(self: &Arc<Self>) {
-        if !self.queued.swap(true, Ordering::AcqRel) {
-            lock(&self.shared.ready).push(self.id);
-            self.shared.park.unpark();
+impl LocalShared {
+    fn push(&self, task: Runnable) {
+        if thread::current().id() == self.main.thread.id() {
+            self.local.borrow_mut().push_back(task);
+            return;
         }
-    }
-}
-
-trait LocalRun {
-    fn poll(&mut self, cx: &mut Context<'_>) -> Poll<()>;
-}
-
-struct LocalJob<F: Future> {
-    future: F,
-    sender: Option<JoinSender<F::Output>>,
-}
-
-impl<F: Future> LocalRun for LocalJob<F> {
-    fn poll(&mut self, cx: &mut Context<'_>) -> Poll<()> {
-        // SAFETY: every `LocalJob` lives in a `Box` that is never moved out of.
-        let future = unsafe { Pin::new_unchecked(&mut self.future) };
-        let out = match panic::catch_unwind(AssertUnwindSafe(|| future.poll(cx))) {
-            Ok(Poll::Pending) => return Poll::Pending,
-            Ok(Poll::Ready(v)) => Ok(v),
-            Err(p) => Err(Some(p)),
-        };
-        if let Some(sender) = self.sender.take() {
-            sender.finish(out);
+        let mut remote = self.remote.lock().expect("rt: local queue lock poisoned");
+        if remote.1 {
+            // Unreachable: the set completes every task before closing. Never
+            // drop a `!Send` future off its thread.
+            mem::forget(task);
+            return;
         }
-        Poll::Ready(())
+        remote.0.push(task);
+        drop(remote);
+        self.main.thread.unpark();
     }
 }
 
-struct LocalTask {
-    job: Box<dyn LocalRun>,
-    waker: Arc<LocalWaker>,
+struct LocalSched(Arc<LocalShared>);
+
+impl Schedule for LocalSched {
+    fn schedule(&self, task: Runnable) {
+        self.0.push(task);
+    }
 }
 
-struct LocalState {
+/// Owned reference to a local task (the set's registry).
+struct TaskRef(NonNull<Header>);
+
+impl TaskRef {
+    fn header(&self) -> &Header {
+        // SAFETY: we hold a reference.
+        unsafe { self.0.as_ref() }
+    }
+
+    fn is_complete(&self) -> bool {
+        phase(self.header().state.load(Ordering::Acquire)) == COMPLETE
+    }
+
+    fn cancel(&self) {
+        // SAFETY: we hold a reference; called on the owner thread outside any poll.
+        unsafe { (self.header().vtable.cancel)(self.0) };
+    }
+}
+
+impl Drop for TaskRef {
+    fn drop(&mut self) {
+        // SAFETY: releases our reference.
+        unsafe { (self.header().vtable.drop_ref)(self.0) };
+    }
+}
+
+struct LocalInner {
     shared: Arc<LocalShared>,
-    tasks: RefCell<Vec<Option<LocalTask>>>,
-    free: RefCell<Vec<usize>>,
+    /// Every local task, so the set can drop unfinished futures on its own thread.
+    tasks: RefCell<Vec<TaskRef>>,
 }
 
-impl LocalState {
+impl LocalInner {
     fn spawn<F>(&self, future: F) -> JoinHandle<F::Output>
     where
         F: Future + 'static,
         F::Output: 'static,
     {
-        let (handle, sender) = JoinHandle::pending();
-        let job = Box::new(LocalJob {
-            future,
-            sender: Some(sender),
-        });
+        let cell = Cell::alloc(future, LocalSched(Arc::clone(&self.shared)));
+        let join = join_handle(&cell);
         let mut tasks = self.tasks.borrow_mut();
-        let id = self.free.borrow_mut().pop().unwrap_or(tasks.len());
-        let waker = Arc::new(LocalWaker {
-            shared: Arc::clone(&self.shared),
-            id,
-            queued: AtomicBool::new(false),
-        });
-        waker.wake_by_ref();
-        let task = Some(LocalTask { job, waker });
-        if id == tasks.len() {
-            tasks.push(task);
-        } else {
-            tasks[id] = task;
+        if tasks.len() == tasks.capacity() {
+            tasks.retain(|t| !t.is_complete());
         }
-        handle
+        tasks.push(TaskRef(Cell::raw(Arc::clone(&cell))));
+        drop(tasks);
+        self.shared.push(Runnable(Cell::raw(cell)));
+        join
     }
 
-    fn poll_task(&self, id: usize) {
-        // Take the task out so `spawn_local` from inside its poll can borrow `tasks`.
-        let Some(mut task) = self.tasks.borrow_mut().get_mut(id).and_then(Option::take) else {
-            return;
-        };
-        task.waker.queued.store(false, Ordering::Release);
-        let waker = Waker::from(Arc::clone(&task.waker));
-        match task.job.poll(&mut Context::from_waker(&waker)) {
-            Poll::Ready(()) => self.free.borrow_mut().push(id),
-            Poll::Pending => self.tasks.borrow_mut()[id] = Some(task),
+    fn pop(&self) -> Option<Runnable> {
+        let next = self.shared.local.borrow_mut().pop_front();
+        next.or_else(|| {
+            let mut remote = self
+                .shared
+                .remote
+                .lock()
+                .expect("rt: local queue lock poisoned");
+            let mut local = self.shared.local.borrow_mut();
+            local.extend(remote.0.drain(..));
+            local.pop_front()
+        })
+    }
+}
+
+impl Drop for LocalInner {
+    fn drop(&mut self) {
+        // Complete every task here first, so no wake can queue it afterwards.
+        for t in self.tasks.get_mut().iter() {
+            t.cancel();
         }
+        let remote = {
+            let mut g = self
+                .shared
+                .remote
+                .lock()
+                .expect("rt: local queue lock poisoned");
+            g.1 = true;
+            mem::take(&mut g.0)
+        };
+        drop(remote);
+        let local = mem::take(&mut *self.shared.local.borrow_mut());
+        drop(local);
     }
 }
 
 thread_local! {
-    static LOCAL: RefCell<Option<Rc<LocalState>>> = const { RefCell::new(None) };
+    static LOCAL: RefCell<Option<Rc<LocalInner>>> = const { RefCell::new(None) };
 }
 
 /// Runs `!Send` tasks on the current thread.
+///
+/// Dropping the set cancels its unfinished tasks (their futures drop here).
 pub struct LocalSet {
-    state: Rc<LocalState>,
+    inner: Rc<LocalInner>,
 }
 
-struct LocalEnter(Option<Rc<LocalState>>);
+struct LocalEnter(Option<Rc<LocalInner>>);
 
 impl Drop for LocalEnter {
     fn drop(&mut self) {
@@ -472,15 +705,16 @@ impl Drop for LocalEnter {
 }
 
 impl LocalSet {
+    /// Empty set owned by the calling thread.
     pub fn new() -> Self {
         Self {
-            state: Rc::new(LocalState {
+            inner: Rc::new(LocalInner {
                 shared: Arc::new(LocalShared {
-                    ready: Mutex::new(Vec::new()),
-                    park: OsPark::new(),
+                    local: RefCell::new(VecDeque::new()),
+                    remote: Mutex::new((Vec::new(), false)),
+                    main: ThreadWaker::current(),
                 }),
                 tasks: RefCell::new(Vec::new()),
-                free: RefCell::new(Vec::new()),
             }),
         }
     }
@@ -491,11 +725,11 @@ impl LocalSet {
         F: Future + 'static,
         F::Output: 'static,
     {
-        self.state.spawn(future)
+        self.inner.spawn(future)
     }
 
     fn enter_guard(&self) -> LocalEnter {
-        LocalEnter(LOCAL.with(|slot| slot.replace(Some(Rc::clone(&self.state)))))
+        LocalEnter(LOCAL.with(|slot| slot.replace(Some(Rc::clone(&self.inner)))))
     }
 
     /// Make this set the target of [`crate::spawn_local`] for the duration of `f`.
@@ -510,35 +744,26 @@ impl LocalSet {
     pub fn block_on<F: Future>(&self, future: F) -> F::Output {
         let _guard = self.enter_guard();
         let mut future = pin!(future);
-        let shared = &self.state.shared;
-        let main = Arc::new(LocalWaker {
-            shared: Arc::clone(shared),
-            id: MAIN,
-            queued: AtomicBool::new(false),
-        });
-        let main_waker = Waker::from(Arc::clone(&main));
-        main.wake_by_ref();
-        let mut batch = Vec::new();
+        let main = &self.inner.shared.main;
+        let waker = Waker::from(Arc::clone(main));
+        let mut cx = Context::from_waker(&waker);
+        main.woken.store(true, Ordering::Relaxed);
         loop {
-            mem::swap(&mut *lock(&shared.ready), &mut batch);
-            if batch.is_empty() {
-                shared.park.park();
-                continue;
+            if main.take()
+                && let Poll::Ready(out) = future.as_mut().poll(&mut cx)
+            {
+                return out;
             }
-            let mut ids = batch.drain(..);
-            while let Some(id) = ids.next() {
-                if id != MAIN {
-                    self.state.poll_task(id);
-                    continue;
+            let mut ran = false;
+            while let Some(task) = self.inner.pop() {
+                task.run();
+                ran = true;
+                if main.woken.load(Ordering::Relaxed) {
+                    break;
                 }
-                main.queued.store(false, Ordering::Release);
-                if let Poll::Ready(out) =
-                    future.as_mut().poll(&mut Context::from_waker(&main_waker))
-                {
-                    // Keep unprocessed wakes for the next `block_on`.
-                    lock(&shared.ready).extend(ids);
-                    return out;
-                }
+            }
+            if !ran && !main.woken.load(Ordering::Acquire) {
+                thread::park();
             }
         }
     }
@@ -550,6 +775,14 @@ impl Default for LocalSet {
     }
 }
 
+impl fmt::Debug for LocalSet {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LocalSet")
+            .field("tasks", &self.inner.tasks.borrow().len())
+            .finish()
+    }
+}
+
 /// [`LocalSet::spawn_local`] on the set entered on this thread.
 pub(crate) fn spawn_local<F>(future: F) -> JoinHandle<F::Output>
 where
@@ -557,11 +790,88 @@ where
     F::Output: 'static,
 {
     LOCAL.with(|slot| {
-        let state = slot.borrow().clone();
-        state
+        let inner = slot.borrow().clone();
+        inner
             .expect("rt::spawn_local called outside LocalSet::block_on / enter")
             .spawn(future)
     })
+}
+
+#[cfg(any(test, kani))]
+mod checks {
+    use super::state::*;
+
+    /// Number of distinct ops for [`step`].
+    pub(super) const OPS: u8 = 6;
+
+    /// Apply `op` (0 wake, 1 claim, 2 claim-cancel, 3 pending, 4 pending/spent,
+    /// 5 complete) and check the phase invariants. Returns the next state (or
+    /// `s` if the op is not allowed in this phase).
+    pub(super) fn step(s: u32, op: u8) -> u32 {
+        let owned = matches!(phase(s), RUNNING | NOTIFIED);
+        let next = match op {
+            0 => {
+                let n = wake(s);
+                if let Some(n) = n {
+                    // Only IDLE needs a queue push, and it yields SCHEDULED.
+                    assert!(
+                        (phase(s) == IDLE) == (phase(n) == SCHEDULED),
+                        "wake schedules iff idle"
+                    );
+                } else {
+                    assert!(
+                        matches!(phase(s), SCHEDULED | NOTIFIED | COMPLETE),
+                        "wake no-op"
+                    );
+                }
+                n.unwrap_or(s)
+            }
+            1 | 2 => {
+                let n = if op == 1 { claim(s) } else { claim_cancel(s) };
+                if let Some(n) = n {
+                    assert_eq!(phase(n), RUNNING, "claim yields RUNNING");
+                    assert!(!owned, "never claim an owned task");
+                }
+                n.unwrap_or(s)
+            }
+            3 | 4 if owned => {
+                let n = if op == 3 {
+                    pending(s)
+                } else {
+                    pending_spent(s)
+                };
+                let want = match (phase(s), op) {
+                    (RUNNING, _) => IDLE,
+                    (_, 3) => RUNNING,
+                    _ => SCHEDULED,
+                };
+                assert_eq!(phase(n), want, "pending transition");
+                n
+            }
+            5 if owned => complete(s),
+            _ => s,
+        };
+        assert_eq!(next & JOIN, s & JOIN, "transitions keep JOIN");
+        assert!(phase(next) <= COMPLETE, "valid phase");
+        if phase(s) == COMPLETE {
+            assert_eq!(next, s, "COMPLETE is terminal");
+        }
+        next
+    }
+}
+
+#[cfg(kani)]
+mod verify {
+    use super::state::{JOIN, SCHEDULED};
+
+    #[kani::proof]
+    #[kani::unwind(9)]
+    fn task_state_machine_any_sequence() {
+        let mut s = SCHEDULED | if kani::any() { JOIN } else { 0 };
+        for _ in 0..8 {
+            s = super::checks::step(s, kani::any::<u8>() % super::checks::OPS);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -569,22 +879,54 @@ mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
 
+    #[test]
+    fn state_machine_sequences() {
+        use state::{JOIN, SCHEDULED};
+        // Exhaustive over all length-6 op sequences, with and without a JoinHandle.
+        let n = u32::from(checks::OPS);
+        for join in [0, JOIN] {
+            for seq in 0..n.pow(6) {
+                let mut s = SCHEDULED | join;
+                let mut x = seq;
+                for _ in 0..6 {
+                    s = checks::step(s, (x % n) as u8);
+                    x /= n;
+                }
+            }
+        }
+    }
+
     /// Inline scheduler for deterministic tests: queue, run on demand.
     #[derive(Clone, Default)]
-    struct Queue(Arc<Mutex<Vec<Runnable>>>, Arc<AtomicUsize>);
+    struct Queue(Arc<(Mutex<Vec<Runnable>>, AtomicUsize)>, u32);
+
+    impl Schedule for Queue {
+        fn schedule(&self, task: Runnable) {
+            self.0.1.fetch_add(1, Ordering::SeqCst);
+            self.0.0.lock().expect("test lock poisoned").push(task);
+        }
+        fn budget(&self) -> u32 {
+            self.1
+        }
+    }
 
     impl Queue {
-        fn sched(&self) -> impl Fn(Runnable) + Send + Sync + 'static {
-            let q = self.clone();
-            move |r| {
-                q.1.fetch_add(1, Ordering::SeqCst);
-                lock(&q.0).push(r);
-            }
+        fn with_budget(budget: u32) -> Self {
+            Self(Arc::default(), budget)
+        }
+        fn spawn<F>(&self, f: F) -> JoinHandle<F::Output>
+        where
+            F: Future + Send + 'static,
+            F::Output: Send + 'static,
+        {
+            let (r, h) = new(f, self.clone());
+            self.schedule(r);
+            h
         }
         fn run_all(&self) -> usize {
             let mut n = 0;
             loop {
-                let batch = mem::take(&mut *lock(&self.0));
+                let batch = mem::take(&mut *self.0.0.lock().expect("test lock poisoned"));
                 if batch.is_empty() {
                     return n;
                 }
@@ -595,7 +937,7 @@ mod tests {
             }
         }
         fn scheduled(&self) -> usize {
-            self.1.load(Ordering::SeqCst)
+            self.0.1.load(Ordering::SeqCst)
         }
     }
 
@@ -603,12 +945,14 @@ mod tests {
         Pin::new(h).poll(&mut Context::from_waker(Waker::noop()))
     }
 
+    type GateState = Arc<(AtomicBool, Mutex<Option<Waker>>)>;
+
     /// Future that stores its waker and returns Pending until `go` is set.
-    struct Gate(Arc<(AtomicBool, Mutex<Option<Waker>>)>);
+    struct Gate(GateState);
     impl Future for Gate {
         type Output = ();
         fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-            *lock(&self.0.1) = Some(cx.waker().clone());
+            *self.0.1.lock().expect("test lock poisoned") = Some(cx.waker().clone());
             if self.0.0.load(Ordering::SeqCst) {
                 Poll::Ready(())
             } else {
@@ -617,69 +961,76 @@ mod tests {
         }
     }
 
-    #[test]
-    fn join_complete_wakes() {
-        struct FlagWake(AtomicBool);
-        impl Wake for FlagWake {
-            fn wake(self: Arc<Self>) {
-                self.0.store(true, Ordering::SeqCst);
-            }
-        }
-        let (mut handle, sender) = JoinHandle::<u32>::pending();
-        let flag = Arc::new(FlagWake(AtomicBool::new(false)));
-        let waker = Waker::from(Arc::clone(&flag));
-        let mut cx = Context::from_waker(&waker);
-        assert!(Pin::new(&mut handle).poll(&mut cx).is_pending());
-        sender.finish(Ok(42));
-        assert!(flag.0.load(Ordering::SeqCst));
-        assert_eq!(Pin::new(&mut handle).poll(&mut cx), Poll::Ready(42));
+    fn gate() -> GateState {
+        Arc::new((AtomicBool::new(false), Mutex::new(None)))
     }
 
-    /// Bug 3: sender dropped without completing → cancelled, not hang.
-    #[test]
-    fn sender_drop_cancels() {
-        let (mut handle, sender) = JoinHandle::<u32>::pending();
-        drop(sender);
-        assert!(handle.is_finished());
-        assert!(panic::catch_unwind(AssertUnwindSafe(|| poll_now(&mut handle))).is_err());
+    fn open(g: &GateState) {
+        g.0.store(true, Ordering::SeqCst);
+        if let Some(w) = g.1.lock().expect("test lock poisoned").take() {
+            w.wake();
+        }
     }
 
     #[test]
     fn spawn_runs_to_completion() {
-        let q = Queue::default();
-        let mut h = spawn_with(async { 3 + 4 }, 8, q.sched());
+        let q = Queue::with_budget(8);
+        let mut h = q.spawn(async { 3 + 4 });
         assert_eq!(q.run_all(), 1);
         assert_eq!(poll_now(&mut h), Poll::Ready(7));
     }
 
-    /// Bug 2: Pending without a self-wake must not reschedule, even with budget 1.
+    #[test]
+    fn join_wakes_on_complete() {
+        let q = Queue::with_budget(1);
+        let g = gate();
+        let mut h = q.spawn(Gate(Arc::clone(&g)));
+        q.run_all();
+        let me = ThreadWaker::current();
+        me.take();
+        let w = Waker::from(Arc::clone(&me));
+        assert!(
+            Pin::new(&mut h)
+                .poll(&mut Context::from_waker(&w))
+                .is_pending()
+        );
+        open(&g);
+        q.run_all();
+        assert!(me.take(), "join waker fired");
+        assert_eq!(poll_now(&mut h), Poll::Ready(()));
+    }
+
+    /// Pending without a self-wake must not reschedule, even with budget 1.
     #[test]
     fn budget_one_pending_does_not_spin() {
-        let q = Queue::default();
-        let gate = Arc::new((AtomicBool::new(false), Mutex::new(None)));
-        let mut h = spawn_with(Gate(Arc::clone(&gate)), 1, q.sched());
+        let q = Queue::with_budget(1);
+        let g = gate();
+        let mut h = q.spawn(Gate(Arc::clone(&g)));
         assert_eq!(q.run_all(), 1);
         assert_eq!(q.run_all(), 0, "idle task must not be rescheduled");
-        gate.0.store(true, Ordering::SeqCst);
-        lock(&gate.1).take().unwrap().wake();
+        open(&g);
         assert_eq!(q.run_all(), 1);
         assert_eq!(poll_now(&mut h), Poll::Ready(()));
     }
 
-    /// Bug 2: waking an idle task N times queues one job; wakes after completion are no-ops.
+    /// Waking an idle task N times queues one job; wakes after completion are no-ops.
     #[test]
     fn wakes_coalesce_and_complete_is_terminal() {
-        let q = Queue::default();
-        let gate = Arc::new((AtomicBool::new(false), Mutex::new(None)));
-        let _h = spawn_with(Gate(Arc::clone(&gate)), 4, q.sched());
+        let q = Queue::with_budget(4);
+        let g = gate();
+        let _h = q.spawn(Gate(Arc::clone(&g)));
         q.run_all();
-        let w = lock(&gate.1).clone().unwrap();
+        let w =
+            g.1.lock()
+                .expect("test lock poisoned")
+                .clone()
+                .expect("waker");
         let before = q.scheduled();
         for _ in 0..10 {
             w.wake_by_ref();
         }
         assert_eq!(q.scheduled(), before + 1);
-        gate.0.store(true, Ordering::SeqCst);
+        g.0.store(true, Ordering::SeqCst);
         q.run_all();
         w.wake_by_ref();
         assert_eq!(
@@ -692,89 +1043,113 @@ mod tests {
     /// Self-waking task yields to the queue once the budget is spent.
     #[test]
     fn budget_yields_self_waking_task() {
-        let q = Queue::default();
+        let q = Queue::with_budget(3);
         let polls = Arc::new(AtomicUsize::new(0));
         let p = Arc::clone(&polls);
-        let mut h = spawn_with(
-            std::future::poll_fn(move |cx| {
-                if p.fetch_add(1, Ordering::SeqCst) == 9 {
-                    return Poll::Ready(());
-                }
-                cx.waker().wake_by_ref();
-                Poll::Pending
-            }),
-            3,
-            q.sched(),
-        );
+        let mut h = q.spawn(std::future::poll_fn(move |cx| {
+            if p.fetch_add(1, Ordering::SeqCst) == 9 {
+                return Poll::Ready(());
+            }
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        }));
         // 10 polls at 3 per run → 4 runs.
         assert_eq!(q.run_all(), 4);
         assert_eq!(poll_now(&mut h), Poll::Ready(()));
     }
 
-    /// Bug 3: a panicking task resolves its JoinHandle by resuming the panic.
+    /// A panicking task resolves its `JoinHandle` by resuming the panic.
     #[test]
     fn panic_propagates_to_join() {
-        let q = Queue::default();
-        let mut h = spawn_with(async { panic!("boom") }, 4, q.sched());
+        let q = Queue::with_budget(4);
+        let mut h = q.spawn(async { panic!("boom") });
         q.run_all();
         assert!(h.is_finished());
         let err = panic::catch_unwind(AssertUnwindSafe(|| poll_now(&mut h))).unwrap_err();
         assert_eq!(err.downcast_ref::<&str>(), Some(&"boom"));
     }
 
-    /// Bug 3: a dropped (never run) task resolves as cancelled, not hang.
+    /// A dropped (never run) task resolves as cancelled, not hang.
     #[test]
     fn dropped_runnable_cancels() {
-        let mut h = spawn_with(async { 1 }, 4, drop);
+        let (r, mut h) = new(async { 1 }, Queue::with_budget(1));
+        drop(r);
         assert!(h.is_finished());
         assert!(panic::catch_unwind(AssertUnwindSafe(|| poll_now(&mut h))).is_err());
     }
 
     #[test]
     fn poll_after_ready_panics() {
-        let q = Queue::default();
-        let mut h = spawn_with(async { 1 }, 4, q.sched());
+        let q = Queue::with_budget(4);
+        let mut h = q.spawn(async { 1 });
         q.run_all();
         assert_eq!(poll_now(&mut h), Poll::Ready(1));
         assert!(panic::catch_unwind(AssertUnwindSafe(|| poll_now(&mut h))).is_err());
     }
 
-    /// Bug 4: ≥3 pending local tasks woken in any order all make progress.
+    /// Detached output is dropped by whoever finishes last; nothing leaks.
     #[test]
-    #[cfg_attr(miri, ignore = "OS park FFI")]
+    fn detached_output_dropped() {
+        let q = Queue::with_budget(1);
+        let out = Arc::new(());
+        let o = Arc::clone(&out);
+        drop(q.spawn(async move { o }));
+        q.run_all();
+        assert_eq!(Arc::strong_count(&out), 1, "output dropped on completion");
+        let o = Arc::clone(&out);
+        let h = q.spawn(async move { o });
+        q.run_all();
+        drop(h);
+        assert_eq!(Arc::strong_count(&out), 1, "output dropped with the handle");
+    }
+
+    /// ≥3 pending local tasks woken in any order (from another thread) all make progress.
+    #[test]
     fn local_set_many_pending_tasks() {
         let set = LocalSet::new();
-        let gates: Vec<_> = (0..4)
-            .map(|_| Arc::new((AtomicBool::new(false), Mutex::new(None))))
-            .collect();
+        let gates: Vec<_> = (0..4).map(|_| gate()).collect();
         let handles: Vec<_> = gates
             .iter()
             .map(|g| set.spawn_local(Gate(Arc::clone(g))))
             .collect();
-        let opener = gates;
         let out = set.block_on(async move {
-            // Let every task register, then open gates last-to-first from another thread.
-            crate::task::tests::yield_now().await;
-            std::thread::spawn(move || {
-                for g in opener.iter().rev() {
-                    g.0.store(true, Ordering::SeqCst);
-                    if let Some(w) = lock(&g.1).take() {
-                        w.wake();
-                    }
-                }
-            });
+            yield_now().await;
+            let t = thread::spawn(move || gates.iter().rev().for_each(open));
             let mut sum = 0;
             for h in handles {
                 h.await;
                 sum += 1;
             }
+            t.join().expect("opener");
             sum
         });
         assert_eq!(out, 4);
     }
 
     #[test]
-    #[cfg_attr(miri, ignore = "OS park FFI")]
+    fn local_spawn_nested_and_not_send() {
+        let set = LocalSet::new();
+        let v = set.block_on(async {
+            let rc = Rc::new(5);
+            let rc2 = Rc::clone(&rc);
+            crate::spawn_local(async move { *rc2 + 1 }).await + *rc
+        });
+        assert_eq!(v, 11);
+    }
+
+    #[test]
+    fn local_set_drop_cancels_pending() {
+        let set = LocalSet::new();
+        let g = gate();
+        let h = set.spawn_local(Gate(Arc::clone(&g)));
+        set.block_on(yield_now());
+        drop(set);
+        assert!(h.is_finished());
+        // A late wake from the parked future's waker is a no-op.
+        open(&g);
+    }
+
+    #[test]
     fn local_enter_restores_on_panic() {
         let set = LocalSet::new();
         let r = panic::catch_unwind(AssertUnwindSafe(|| set.enter(|| panic!("x"))));

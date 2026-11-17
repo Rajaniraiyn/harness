@@ -1,5 +1,5 @@
-//! Android HTTP: HttpEngine `UrlRequest` via a tiny DEX shim, falling back to
-//! `HttpURLConnection` when HttpEngine is unavailable (pre-API 34 / custom proxy).
+//! Android HTTP: `HttpEngine` `UrlRequest` via a tiny DEX shim, falling back to
+//! `HttpURLConnection` when `HttpEngine` is unavailable (pre-API 34 / custom proxy).
 //!
 //! WebSocket is not available: the platform ships no WebSocket client.
 
@@ -10,61 +10,30 @@ mod xfer;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 
-use bytes::Bytes;
-use http::HeaderMap;
+use http::{HeaderMap, Version};
 use jni::objects::{Global, JObject};
 
+use super::Prepared;
 use crate::error::NetError;
-use crate::options::{ClientOptions, ProxyOptions};
-use crate::reactor::{BodyControl, BodyStream, ChunkSender, StreamLimits};
-use crate::request::Request;
-use crate::response::{HttpVersion, Response};
-use crate::util::{
-    Oneshot, OneshotSender, ResponseMeta, lock, request_body, status_or_500, try_append_header,
-};
-use crate::ws::{WsConnection, WsMessage};
+use crate::options::ClientOptions;
+use crate::reactor::{BodyControl, ChunkSender};
+use crate::response::Head;
+use crate::util::try_append_header_bytes;
+use crate::ws::WsMessage;
 
+use runtime::lock;
 pub use runtime::{clear_runtime, register_runtime};
 
-/// Owned request snapshot for the worker / JNI callbacks.
+/// `HttpEngine` and `HttpURLConnection` decode only what they asked for.
+pub(crate) const ALWAYS_DECODES: bool = false;
+
+/// Request + client options, moved to the worker / JNI callbacks.
 pub(crate) struct NativeRequest {
-    pub method: String,
-    pub url: String,
-    pub headers: Vec<(String, String)>,
-    pub body: Option<Bytes>,
-    pub follow_redirects: bool,
-    pub use_cookies: bool,
-    pub timeout_ms: Option<u64>,
-    pub proxy: ProxyOptions,
-    pub traffic_stats_tag: Option<i32>,
+    pub req: Prepared,
+    pub options: Arc<ClientOptions>,
 }
 
-impl NativeRequest {
-    fn from_parts(req: &Request, options: &ClientOptions) -> Result<Self, NetError> {
-        let headers = req
-            .headers
-            .iter()
-            .map(|(n, v)| {
-                v.to_str()
-                    .map(|v| (n.as_str().to_owned(), v.to_owned()))
-                    .map_err(|_| NetError::Invalid(format!("non-ASCII value for header {n}")))
-            })
-            .collect::<Result<_, _>>()?;
-        Ok(Self {
-            method: req.method.as_str().to_owned(),
-            url: req.url.clone(),
-            headers,
-            body: request_body(req).cloned(),
-            follow_redirects: req.options.follow_redirects,
-            use_cookies: req.options.use_cookies,
-            timeout_ms: req.options.timeout.map(|d| d.as_millis() as u64),
-            proxy: options.proxy.clone(),
-            traffic_stats_tag: options.platform.traffic_stats_tag,
-        })
-    }
-}
-
-/// Live HttpEngine objects of a transfer (for cancel / flow control).
+/// Live `HttpEngine` objects of a transfer (for cancel / flow control).
 pub(crate) struct JavaRefs {
     pub request: Global<JObject<'static>>,
     pub callback: Global<JObject<'static>>,
@@ -72,7 +41,6 @@ pub(crate) struct JavaRefs {
 
 pub(crate) struct TransferHooks {
     tx: ChunkSender,
-    meta: Mutex<Option<OneshotSender<ResponseMeta>>>,
     head: Mutex<(Option<u16>, HeaderMap)>,
     finished: AtomicBool,
     /// Wakes the blocking `HttpURLConnection` reader on resume / cancel.
@@ -81,10 +49,9 @@ pub(crate) struct TransferHooks {
 }
 
 impl TransferHooks {
-    fn new(tx: ChunkSender, meta: OneshotSender<ResponseMeta>) -> Arc<Self> {
+    fn new(tx: ChunkSender) -> Arc<Self> {
         let hooks = Arc::new(Self {
             tx,
-            meta: Mutex::new(Some(meta)),
             head: Mutex::new((None, HeaderMap::new())),
             finished: AtomicBool::new(false),
             gate: (Mutex::new(()), Condvar::new()),
@@ -115,7 +82,7 @@ impl TransferHooks {
             if !self.tx.is_paused() {
                 return true;
             }
-            g = self.gate.1.wait(g).unwrap_or_else(|e| e.into_inner());
+            g = self.gate.1.wait(g).expect("android gate lock poisoned");
         }
     }
 
@@ -131,19 +98,21 @@ impl TransferHooks {
     }
 
     pub(crate) fn on_header(&self, name: &str, value: &str) {
-        try_append_header(&mut lock(&self.head).1, name, value);
+        try_append_header_bytes(&mut lock(&self.head).1, name.as_bytes(), value.as_bytes());
     }
 
-    pub(crate) fn on_headers_done(&self, version: HttpVersion) {
-        let Some(meta) = lock(&self.meta).take() else {
+    pub(crate) fn on_headers_done(&self, version: Option<Version>) {
+        if !self.tx.head_pending() {
             return;
-        };
+        }
         let (status, headers) = {
             let mut head = lock(&self.head);
             (head.0.take(), std::mem::take(&mut head.1))
         };
-        let status = status_or_500(status.unwrap_or(500));
-        meta.complete(Ok((status, headers, version)));
+        match Head::new(status.unwrap_or(0), headers, version) {
+            Ok(head) => self.tx.respond(head),
+            Err(e) => self.on_failure(e),
+        }
     }
 
     /// Returns `false` when the consumer no longer wants data.
@@ -151,14 +120,14 @@ impl TransferHooks {
         if self.finished.load(Ordering::Acquire) {
             return false;
         }
-        self.on_headers_done(HttpVersion::Unknown);
+        self.on_headers_done(None);
         self.tx.push_slice(bytes);
         !self.tx.is_closed()
     }
 
     pub(crate) fn on_success(&self) {
         if !self.finished.swap(true, Ordering::AcqRel) {
-            self.on_headers_done(HttpVersion::Unknown);
+            self.on_headers_done(None);
             self.tx.close();
             *lock(&self.java) = None;
         }
@@ -166,9 +135,6 @@ impl TransferHooks {
 
     pub(crate) fn on_failure(&self, err: NetError) {
         if !self.finished.swap(true, Ordering::AcqRel) {
-            if let Some(meta) = lock(&self.meta).take() {
-                meta.complete(Err(err.clone()));
-            }
             self.tx.fail(err);
             *lock(&self.java) = None;
         }
@@ -195,37 +161,34 @@ impl BodyControl for Control {
     }
 }
 
-pub struct PlatformClient {
-    limits: StreamLimits,
-    options: ClientOptions,
+#[derive(Debug)]
+pub(crate) struct PlatformClient {
+    options: Arc<ClientOptions>,
 }
 
 impl PlatformClient {
-    pub fn new(options: &ClientOptions) -> Result<Self, NetError> {
-        xfer::note_pool_qos(options.network_qos);
-        Ok(Self {
-            limits: StreamLimits::from(options),
-            options: options.clone(),
-        })
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "backend contract (fallible elsewhere)"
+    )]
+    pub(crate) fn new(options: Arc<ClientOptions>) -> Result<Self, NetError> {
+        Ok(Self { options })
     }
 
-    pub async fn send(&self, req: Request) -> Result<Response, NetError> {
-        let native = NativeRequest::from_parts(&req, &self.options)?;
-        let (tx, body) = BodyStream::pair_with(self.limits);
-        let (meta_tx, meta_rx) = Oneshot::channel();
-        let hooks = TransferHooks::new(tx, meta_tx);
-        xfer::start(native, hooks)?;
-        // `body` lives in this future: dropping it cancels the transfer.
-        let (status, headers, version) = meta_rx.await?;
-        Ok(Response {
-            status,
-            headers,
-            version,
-            body,
-        })
+    pub(crate) fn start(&self, req: Prepared, tx: ChunkSender) -> Result<(), NetError> {
+        let native = NativeRequest {
+            req,
+            options: Arc::clone(&self.options),
+        };
+        xfer::start(native, TransferHooks::new(tx))
     }
 
-    pub async fn connect_ws(&self, _req: Request) -> Result<WsConnection, NetError> {
+    #[expect(
+        clippy::unused_async,
+        clippy::unused_async_trait_impl,
+        reason = "backend contract (awaits elsewhere)"
+    )]
+    pub(crate) async fn connect_ws(&self, _req: Prepared) -> Result<PlatformWebSocket, NetError> {
         Err(NetError::Unsupported(
             "websocket on Android (the platform has no WebSocket client)",
         ))
@@ -233,35 +196,22 @@ impl PlatformClient {
 }
 
 /// Uninhabited: Android has no OS WebSocket client.
-pub enum PlatformWebSocket {}
+#[derive(Debug)]
+pub(crate) enum PlatformWebSocket {}
 
 impl PlatformWebSocket {
-    pub async fn send(&self, _message: WsMessage) -> Result<(), NetError> {
+    #[expect(clippy::unused_async, reason = "backend contract (awaits elsewhere)")]
+    pub(crate) async fn send(&self, _message: WsMessage) -> Result<(), NetError> {
         match *self {}
     }
 
-    pub async fn recv(&self) -> Result<WsMessage, NetError> {
+    #[expect(clippy::unused_async, reason = "backend contract (awaits elsewhere)")]
+    pub(crate) async fn recv(&self) -> Result<WsMessage, NetError> {
         match *self {}
     }
 
-    pub async fn close(&self, _code: u16, _reason: &str) -> Result<(), NetError> {
+    #[expect(clippy::unused_async, reason = "backend contract (awaits elsewhere)")]
+    pub(crate) async fn close(&self, _code: u16, _reason: &str) -> Result<(), NetError> {
         match *self {}
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use http::Method;
-
-    #[test]
-    fn native_request_snapshot() {
-        let opts = ClientOptions::default();
-        let req = Request::new(Method::POST, "https://example.com/x")
-            .header("x-a", "1")
-            .body(Bytes::from_static(b"{}"));
-        let native = NativeRequest::from_parts(&req, &opts).unwrap();
-        assert_eq!(native.method, "POST");
-        assert_eq!(native.body.as_deref(), Some(&b"{}"[..]));
     }
 }

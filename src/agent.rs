@@ -7,8 +7,9 @@ use usage_rs::{Args, Run};
 
 use input::Editor;
 
+/// Echo REPL options.
 #[derive(Args, Debug)]
-pub struct Agent {
+pub(crate) struct Agent {
     /// Model id shown in the banner
     #[usage(short = 'm', long, default = "echo", env = "HARNESS_MODEL")]
     model: String,
@@ -21,6 +22,7 @@ pub struct Agent {
 impl Run for Agent {
     type Output = ExitCode;
 
+    #[expect(clippy::print_stderr, reason = "the CLI reports its own errors")]
     fn run(self) -> Self::Output {
         match self.run_inner() {
             Ok(()) => ExitCode::SUCCESS,
@@ -33,6 +35,7 @@ impl Run for Agent {
 }
 
 impl Agent {
+    #[expect(clippy::print_stdout, reason = "the REPL's replies are its stdout")]
     fn run_inner(self) -> io::Result<()> {
         let model = match self.model.trim() {
             "" => "echo",

@@ -1,17 +1,22 @@
 //! Intent-oriented [`Runtime`] / [`Handle`] / [`Builder`].
 
 use std::cell::Cell;
+use std::fmt;
 use std::future::Future;
 use std::marker::PhantomData;
 use std::num::NonZeroUsize;
 use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use qos::Qos;
 
-use crate::platform;
-use crate::task::JoinHandle;
+use crate::platform::{self, Scheduler};
+use crate::task::{self, Blocking, JoinHandle, Runnable, Schedule};
+
+/// Polls in a row a self-waking task gets before yielding its worker.
+const DEFAULT_POLL_BUDGET: u32 = 64;
 
 /// Owned async runtime. Dropping it shuts down its workers and cancels queued
 /// tasks; outstanding [`Handle`]s then spawn into a closed runtime (tasks are
@@ -27,8 +32,10 @@ pub struct Handle {
 }
 
 pub(crate) struct RuntimeInner {
-    pub qos: Qos,
-    pub(crate) platform: platform::PlatformRuntime,
+    pub(crate) qos: Qos,
+    poll_budget: u32,
+    closed: AtomicBool,
+    pub(crate) sched: platform::OsScheduler,
 }
 
 impl Runtime {
@@ -37,6 +44,7 @@ impl Runtime {
         Builder::new().build()
     }
 
+    /// A handle that spawns onto this runtime.
     pub fn handle(&self) -> Handle {
         self.handle.clone()
     }
@@ -47,6 +55,7 @@ impl Runtime {
         crate::run(future)
     }
 
+    /// [`Handle::spawn`] on this runtime.
     pub fn spawn<F>(&self, future: F) -> JoinHandle<F::Output>
     where
         F: Future + Send + 'static,
@@ -55,6 +64,7 @@ impl Runtime {
         self.handle.spawn(future)
     }
 
+    /// [`Handle::spawn_blocking`] on this runtime.
     pub fn spawn_blocking<F, R>(&self, f: F) -> JoinHandle<R>
     where
         F: FnOnce() -> R + Send + 'static,
@@ -64,6 +74,7 @@ impl Runtime {
     }
 
     /// Scheduling class of this runtime's workers.
+    #[must_use]
     pub fn qos(&self) -> Qos {
         self.handle.inner.qos
     }
@@ -77,7 +88,14 @@ impl Default for Runtime {
 
 impl Drop for Runtime {
     fn drop(&mut self) {
-        self.handle.inner.platform.shutdown();
+        self.handle.inner.closed.store(true, Ordering::Release);
+        self.handle.inner.sched.shutdown();
+    }
+}
+
+impl fmt::Debug for Runtime {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Runtime").field("qos", &self.qos()).finish()
     }
 }
 
@@ -98,15 +116,22 @@ impl Drop for EnterGuard<'_> {
     }
 }
 
+/// The entered handle, if any.
+fn entered<'a>() -> Option<&'a Handle> {
+    // SAFETY: a non-null pointer is borrowed from a live `EnterGuard` on this
+    // thread, which outlives every caller's use (callers never hold it across
+    // a guard drop).
+    unsafe { CURRENT.get().as_ref() }
+}
+
 /// Run `f` with the entered handle, or the process default runtime.
 pub(crate) fn with_current<R>(f: impl FnOnce(&Handle) -> R) -> R {
-    let p = CURRENT.get();
-    // SAFETY: a non-null pointer is borrowed from a live `EnterGuard` on this
-    // thread, which outlives this call.
-    match unsafe { p.as_ref() } {
-        Some(h) => f(h),
-        None => f(default_handle()),
-    }
+    f(entered().unwrap_or_else(default_handle))
+}
+
+/// [`Qos`] of the entered runtime (timers and I/O sources inherit it).
+pub(crate) fn current_qos() -> Qos {
+    entered().map_or(Qos::Default, |h| h.inner.qos)
 }
 
 /// Process-wide default runtime: built once on first use, workers start lazily.
@@ -124,27 +149,29 @@ impl Handle {
     /// Handle entered via [`Handle::enter`] / [`Runtime::block_on`] or the
     /// running task's runtime, if any.
     pub fn try_current() -> Option<Self> {
-        let p = CURRENT.get();
-        // SAFETY: see `with_current`.
-        unsafe { p.as_ref() }.cloned()
+        entered().cloned()
     }
 
+    /// Spawn `future` onto this runtime's async lane.
     pub fn spawn<F>(&self, future: F) -> JoinHandle<F::Output>
     where
         F: Future + Send + 'static,
         F::Output: Send + 'static,
     {
-        let _enter = self.enter_guard();
-        self.inner.platform.spawn(future)
+        let (task, join) = task::new(future, self.clone());
+        self.inner.sched.schedule(task);
+        join
     }
 
+    /// Run blocking `f` on this runtime's blocking lane.
     pub fn spawn_blocking<F, R>(&self, f: F) -> JoinHandle<R>
     where
         F: FnOnce() -> R + Send + 'static,
         R: Send + 'static,
     {
-        let _enter = self.enter_guard();
-        self.inner.platform.spawn_blocking(f)
+        let (task, join) = task::new(Blocking::new(f), self.clone());
+        self.inner.sched.schedule_blocking(task);
+        join
     }
 
     /// Make this the current handle for the duration of `f` (restored on unwind).
@@ -161,80 +188,126 @@ impl Handle {
     }
 }
 
-/// Intent-oriented builder. OS-only knobs live under [`Builder::os`].
+impl Schedule for Handle {
+    fn schedule(&self, task: Runnable) {
+        self.inner.sched.schedule(task);
+    }
+
+    fn budget(&self) -> u32 {
+        self.inner.poll_budget
+    }
+
+    fn handle(&self) -> Option<&Handle> {
+        Some(self)
+    }
+
+    fn is_closed(&self) -> bool {
+        self.inner.closed.load(Ordering::Acquire)
+    }
+}
+
+impl fmt::Debug for Handle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Handle")
+            .field("qos", &self.inner.qos)
+            .finish()
+    }
+}
+
+/// Intent-oriented builder. Each knob names the OSes that honor it; OS-only
+/// knobs are `cfg`-gated.
+#[derive(Debug, Clone)]
 pub struct Builder {
     pub(crate) qos: Qos,
-    pub(crate) concurrency_hint: Option<NonZeroUsize>,
     pub(crate) blocking_concurrency: Option<NonZeroUsize>,
     pub(crate) worker_floor: Option<NonZeroUsize>,
     pub(crate) worker_ceiling: Option<NonZeroUsize>,
     pub(crate) idle_timeout: Option<Duration>,
-    pub(crate) poll_budget: u32,
-    pub(crate) platform: platform::PlatformBuilder,
+    poll_budget: u32,
+    #[cfg(windows)]
+    pub(crate) private_pool: bool,
+    #[cfg(target_vendor = "apple")]
+    pub(crate) private_queue: bool,
 }
 
 impl Builder {
+    /// Smart OS defaults: [`Qos::Default`], lazily started workers.
     pub fn new() -> Self {
         Self {
             qos: Qos::default(),
-            concurrency_hint: None,
             blocking_concurrency: None,
             worker_floor: None,
             worker_ceiling: None,
             idle_timeout: None,
-            poll_budget: crate::util::DEFAULT_POLL_BUDGET,
-            platform: platform::PlatformBuilder::default(),
+            poll_budget: DEFAULT_POLL_BUDGET,
+            #[cfg(windows)]
+            private_pool: false,
+            #[cfg(target_vendor = "apple")]
+            private_queue: false,
         }
     }
 
-    /// Scheduling class (`qos` crate), applied once per worker / queue.
+    /// Scheduling class of workers, timers and I/O sources (all OSes).
+    #[must_use]
     pub fn qos(mut self, qos: Qos) -> Self {
         self.qos = qos;
         self
     }
 
-    /// Soft expected parallelism; OS sizes workers (GCD target / TP max / pool width).
-    pub fn concurrency_hint(mut self, n: NonZeroUsize) -> Self {
-        self.concurrency_hint = Some(n);
-        self
-    }
-
-    /// Bound for long-running / blocking callbacks.
+    /// Max concurrent blocking jobs (Windows, Linux, Android; GCD autoscales).
+    #[must_use]
     pub fn blocking_concurrency(mut self, n: NonZeroUsize) -> Self {
         self.blocking_concurrency = Some(n);
         self
     }
 
-    /// Workers kept alive while idle (Windows / Linux). Default 0: start lazily.
+    /// Async workers kept alive while idle (Windows, Linux, Android). Default 0: start lazily.
+    #[must_use]
     pub fn worker_floor(mut self, n: NonZeroUsize) -> Self {
         self.worker_floor = Some(n);
         self
     }
 
-    /// Ceiling for async workers where the OS exposes max pool size.
+    /// Max async workers (Windows, Linux, Android). Default: available parallelism.
+    #[must_use]
     pub fn worker_ceiling(mut self, n: NonZeroUsize) -> Self {
         self.worker_ceiling = Some(n);
         self
     }
 
-    /// How long an idle worker above the floor lingers before exiting.
+    /// How long an idle worker above the floor lingers (Linux, Android; the
+    /// Windows pool and GCD manage this themselves).
+    #[must_use]
     pub fn idle_timeout(mut self, d: Duration) -> Self {
         self.idle_timeout = Some(d);
         self
     }
 
-    /// Polls in a row a self-waking task gets before yielding its worker.
+    /// Polls in a row a self-waking task gets before yielding its worker (all OSes; min 1).
+    #[must_use]
     pub fn poll_budget(mut self, n: u32) -> Self {
         self.poll_budget = n.max(1);
         self
     }
 
-    /// Per-OS knobs ([`crate::os::OsBuilder`]).
-    pub fn os(mut self, f: impl FnOnce(crate::os::OsBuilder) -> crate::os::OsBuilder) -> Self {
-        self.platform = f(self.platform);
+    /// Private thread pools even with default settings, isolating the runtime
+    /// from other default-pool users (`WinHTTP` / COM callbacks).
+    #[cfg(windows)]
+    #[must_use]
+    pub fn private_pool(mut self) -> Self {
+        self.private_pool = true;
         self
     }
 
+    /// Run tasks on a private concurrent queue targeting the runtime-[`Qos`] global queue.
+    #[cfg(target_vendor = "apple")]
+    #[must_use]
+    pub fn private_queue(mut self) -> Self {
+        self.private_queue = true;
+        self
+    }
+
+    /// Start the runtime.
     pub fn build(self) -> Runtime {
         Runtime {
             handle: self.build_handle(),
@@ -242,11 +315,12 @@ impl Builder {
     }
 
     fn build_handle(self) -> Handle {
-        let platform = platform::PlatformRuntime::build(&self);
         Handle {
             inner: Arc::new(RuntimeInner {
                 qos: self.qos,
-                platform,
+                poll_budget: self.poll_budget,
+                closed: AtomicBool::new(false),
+                sched: platform::OsScheduler::new(&self),
             }),
         }
     }
@@ -262,35 +336,35 @@ impl Default for Builder {
 mod tests {
     use super::*;
 
-    /// Bug 6: the fallback runtime is one process-global instance.
+    /// The fallback runtime is one process-global instance.
     #[test]
     fn current_falls_back_to_single_default() {
         let a = Handle::current();
         let b = Handle::current();
-        assert!(Arc::ptr_eq(&a.inner, &b.inner));
-        assert!(Handle::try_current().is_none());
+        assert!(Arc::ptr_eq(&a.inner, &b.inner), "one default runtime");
+        assert!(Handle::try_current().is_none(), "nothing entered");
     }
 
-    /// Bug 5: enter restores TLS on unwind.
+    /// `enter` restores TLS on unwind.
     #[test]
     fn enter_is_panic_safe() {
         let rt = Builder::new().build();
         let h = rt.handle();
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| h.enter(|| panic!("x"))));
-        assert!(r.is_err());
-        assert!(Handle::try_current().is_none());
+        assert!(r.is_err(), "panic propagates");
+        assert!(Handle::try_current().is_none(), "TLS restored");
     }
 
-    /// Bug 7: tasks see their own runtime, so nested spawns stay on it.
+    /// Tasks see their own runtime, so nested spawns stay on it.
     #[test]
     #[cfg_attr(miri, ignore = "OS thread pool")]
     fn nested_spawn_stays_on_runtime() {
         let rt = Builder::new().build();
         let inner = Arc::clone(&rt.handle().inner);
-        let same = rt.block_on(rt.spawn(async {
-            // Nested spawn from inside a task on `rt`.
-            crate::spawn(async { Handle::current() }).await
-        }));
-        assert!(Arc::ptr_eq(&same.inner, &inner));
+        let same = rt.block_on(rt.spawn(async { crate::spawn(async { Handle::current() }).await }));
+        assert!(
+            Arc::ptr_eq(&same.inner, &inner),
+            "nested spawn on the same runtime"
+        );
     }
 }

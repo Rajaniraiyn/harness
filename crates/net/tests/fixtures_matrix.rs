@@ -1,12 +1,12 @@
 //! Cross-cutting fixture matrix — no network.
 //!
-//! Shows consumer-owned [`Format`] (serde_json lives only in *this* test crate,
+//! Shows consumer-owned [`Format`] (`serde_json` lives only in *this* test crate,
 //! not in `net`).
 
 use bytes::Bytes;
 use net::{
     ClientOptions, Format, FrameDecoder, HttpVersionPref, IntoBody, NetError, ProxyOptions,
-    Request, RequestOptions, SseDecoder, Text, WsMessage, parse_sse_bytes, ws_codec,
+    Redirects, Request, RequestOptions, SseDecoder, Text, WsMessage, parse_sse_bytes,
 };
 use serde::{Deserialize, Serialize};
 
@@ -46,10 +46,12 @@ fn options_shared_http_version_default() {
 #[test]
 fn request_options_builder_portable() {
     let opts = RequestOptions::new()
-        .follow_redirects(false)
-        .use_cookies(false);
-    assert!(!opts.follow_redirects);
-    assert!(!opts.use_cookies);
+        .redirects(Redirects::NONE)
+        .skip_cookies(true)
+        .timeout(std::time::Duration::from_secs(1));
+    assert_eq!(opts.redirects, Some(Redirects::NONE));
+    assert!(opts.skip_cookies);
+    assert_eq!(opts.timeouts.total, Some(std::time::Duration::from_secs(1)));
 }
 
 #[test]
@@ -77,7 +79,7 @@ fn text_and_ws_codec_fixture() {
     let round = msg.as_text().unwrap();
     assert_eq!(round.as_str(), "hi");
 
-    let bin = ws_codec::binary(Bytes::from_static(b"\x00\x01"));
+    let bin = WsMessage::binary(Bytes::from_static(b"\x00\x01"));
     assert!(matches!(bin, WsMessage::Binary(_)));
 }
 
@@ -117,7 +119,7 @@ fn consumer_format_plugs_into_request_and_ws() {
     let back: Msg = AppJson.from_bytes(req.body.unwrap()).unwrap();
     assert_eq!(back, msg);
 
-    let frame = WsMessage::encode(&msg, &AppJson, false).unwrap();
+    let frame = WsMessage::encode_text(&msg, &AppJson).unwrap();
     let decoded: Msg = frame.decode(&AppJson).unwrap();
     assert_eq!(decoded, msg);
 }
@@ -138,7 +140,9 @@ fn invalid_request_header_fails_send_without_io() {
     use net::Client;
     let client = Client::new().expect("client");
     let req = Request::get("https://example.invalid/").header("bad name", "v");
-    let res = rt::block_on(client.send(req));
+    let res = rt::run(client.send(req));
+    assert!(matches!(res, Err(NetError::Invalid(_))));
+    let res = rt::run(client.send(Request::get("ftp://example.invalid/")));
     assert!(matches!(res, Err(NetError::Invalid(_))));
 }
 
@@ -146,12 +150,13 @@ fn invalid_request_header_fails_send_without_io() {
 fn empty_body_stream_ends() {
     use futures_util::StreamExt;
     let mut body = net::BodyStream::empty();
-    assert!(rt::block_on(body.next()).is_none());
+    assert!(rt::run(body.next()).is_none());
 }
 
 #[test]
 fn sse_whatwg_line_endings() {
-    let raw = Bytes::from_static(b"\xEF\xBB\xBFid: 1\rdata: a\r\ndata: b\n\nretry: 10\ndata: c\r\r");
+    let raw =
+        Bytes::from_static(b"\xEF\xBB\xBFid: 1\rdata: a\r\ndata: b\n\nretry: 10\ndata: c\r\r");
     let events = parse_sse_bytes(&raw).unwrap();
     assert_eq!(events.len(), 2);
     assert_eq!(events[0].data_str().unwrap(), "a\nb");

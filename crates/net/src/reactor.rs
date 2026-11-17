@@ -1,5 +1,14 @@
-//! Body bridge: the OS backend pushes chunks through a [`ChunkSender`]; the
-//! application pulls them through [`BodyStream`] on any executor.
+//! Response bridge: the OS backend delivers the head and pushes body chunks
+//! through a [`ChunkSender`]; the application awaits the head and pulls the
+//! body through [`BodyStream`] on any executor. One allocation per exchange
+//! carries head, body queue, flow control and the total deadline.
+//!
+//! # Backend contract (head)
+//!
+//! Call [`ChunkSender::respond`] once with the final response head, before
+//! pushing body bytes. [`ChunkSender::fail`] before that fails the head too;
+//! dropping the last sender without either fails both, so the consumer
+//! never hangs.
 //!
 //! # Backend contract ([`BodyControl`])
 //!
@@ -28,17 +37,19 @@
 //! data callbacks to stop early.
 
 use std::collections::VecDeque;
+use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll};
+use std::time::Instant;
 
 use atomic_waker::AtomicWaker;
 use bytes::{Bytes, BytesMut};
 use futures_core::Stream;
 
-use crate::error::NetError;
-use crate::util::lock;
+use crate::error::{NetError, TimeoutPhase};
+use crate::response::Head;
 
 /// Max size of a coalesced tip (bytes). Larger pushes stay separate (zero-copy).
 pub(crate) const COALESCE_MAX: usize = 16 * 1024;
@@ -51,32 +62,13 @@ pub(crate) const DEFAULT_LOW_WATER: usize = 64 * 1024;
 /// Per-transfer hooks the core calls into the OS backend. See module docs.
 pub(crate) trait BodyControl: Send + Sync + 'static {
     /// Level-triggered flow control (`true` = stop reading).
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "level-triggered on/off flag"
+    )]
     fn set_paused(&self, paused: bool);
     /// Consumer gone before end-of-stream: abort and free OS resources.
     fn cancel(&self);
-}
-
-/// Legacy two-state pressure signal (see [`BodyStream::set_pressure_hook_on_sender`]).
-#[allow(dead_code)] // Used by backends still on the compat shim.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) enum Pressure {
-    High,
-    Low,
-}
-
-/// Compat adapter: closure pressure hook, no cancel.
-struct PressureHook<F>(F);
-
-impl<F: Fn(Pressure) + Send + Sync + 'static> BodyControl for PressureHook<F> {
-    fn set_paused(&self, paused: bool) {
-        (self.0)(if paused {
-            Pressure::High
-        } else {
-            Pressure::Low
-        });
-    }
-
-    fn cancel(&self) {}
 }
 
 type Control = Arc<dyn BodyControl>;
@@ -91,7 +83,7 @@ pub(crate) struct StreamLimits {
 
 impl StreamLimits {
     #[inline]
-    pub const fn new(high_water: usize, low_water: usize, max_buffer: usize) -> Self {
+    pub(crate) const fn new(high_water: usize, low_water: usize, max_buffer: usize) -> Self {
         Self {
             high_water,
             low_water,
@@ -120,8 +112,29 @@ impl From<&crate::options::ClientOptions> for StreamLimits {
     }
 }
 
+/// Response head delivery.
+#[derive(Default)]
+enum HeadSlot {
+    #[default]
+    Pending,
+    Ready(Result<Head, NetError>),
+    Taken,
+}
+
+/// Result of [`ChunkSender::try_push_slice`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Pushed {
+    /// Queued.
+    Queued,
+    /// Not queued: the consumer wants the backend paused; offer it again on resume.
+    Paused,
+    /// Not queued: the stream is closed / cancelled; abort the transfer.
+    Closed,
+}
+
 #[derive(Default)]
 struct State {
+    head: HeadSlot,
     /// Finished chunks ready for the consumer.
     ready: VecDeque<Result<Bytes, NetError>>,
     /// Open OK tip — small pushes are appended here, frozen on pop / flush.
@@ -144,7 +157,10 @@ impl State {
         }
     }
 
-    #[allow(dead_code)]
+    #[cfg_attr(
+        not(any(target_vendor = "apple", windows, test)),
+        expect(dead_code, reason = "curl and JNI hand over borrowed buffers")
+    )]
     fn push_bytes(&mut self, chunk: Bytes) {
         if chunk.len() >= COALESCE_MAX {
             self.flush_tip();
@@ -181,6 +197,12 @@ impl State {
         }
         self.closed = true;
         self.flush_tip();
+        if matches!(self.head, HeadSlot::Pending) {
+            let head_err = err.clone().unwrap_or_else(|| {
+                NetError::Protocol("transfer ended before the response head".into())
+            });
+            self.head = HeadSlot::Ready(Err(head_err));
+        }
         if let Some(err) = err {
             self.ready.push_back(Err(err));
         }
@@ -197,11 +219,20 @@ struct Shared {
 }
 
 impl Shared {
+    #[inline]
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().expect("body state lock poisoned")
+    }
+
     /// Deliver a level to the backend; re-check so the final call is current.
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "level-triggered on/off flag"
+    )]
     fn apply_flow(&self, control: &Control, mut paused: bool) {
         loop {
             control.set_paused(paused);
-            let s = lock(&self.state);
+            let s = self.lock();
             if s.closed || s.paused == paused {
                 return;
             }
@@ -236,7 +267,9 @@ impl Drop for ChunkSender {
     fn drop(&mut self) {
         if self.shared.senders.fetch_sub(1, Ordering::AcqRel) == 1 {
             // Backend vanished without a terminal call: never leave the consumer hanging.
-            self.fail(NetError::io("transfer ended without completing the body"));
+            self.fail(NetError::io(
+                "transfer ended without completing the response",
+            ));
         }
     }
 }
@@ -250,7 +283,7 @@ impl std::fmt::Debug for ChunkSender {
 impl ChunkSender {
     /// Install the backend's [`BodyControl`] (once, before data flows).
     pub(crate) fn set_control(&self, control: Arc<dyn BodyControl>) {
-        let mut s = lock(&self.shared.state);
+        let mut s = self.shared.lock();
         if s.cancelled {
             drop(s);
             control.cancel();
@@ -267,36 +300,80 @@ impl ChunkSender {
         }
     }
 
+    /// Deliver the final response head (once; later calls are ignored).
+    pub(crate) fn respond(&self, head: Head) {
+        let mut s = self.shared.lock();
+        if matches!(s.head, HeadSlot::Pending) {
+            s.head = HeadSlot::Ready(Ok(head));
+            drop(s);
+            self.shared.waker.wake();
+        }
+    }
+
+    /// `true` until [`Self::respond`] / a terminal call delivered the head.
+    #[cfg_attr(
+        not(any(target_os = "android", test)),
+        expect(dead_code, reason = "Android's callbacks may deliver the head twice")
+    )]
+    pub(crate) fn head_pending(&self) -> bool {
+        matches!(self.shared.lock().head, HeadSlot::Pending)
+    }
+
     /// Queue an owned chunk (large chunks pass through zero-copy).
-    #[allow(dead_code)] // Backends with owned OS buffers (Apple NSData).
+    #[cfg_attr(
+        not(any(target_vendor = "apple", windows, test)),
+        expect(dead_code, reason = "curl and JNI hand over borrowed buffers")
+    )]
     pub(crate) fn push(&self, chunk: Bytes) {
         if !chunk.is_empty() {
-            self.push_with(chunk.len(), |s| s.push_bytes(chunk));
+            self.push_with(chunk.len(), false, |s| s.push_bytes(chunk));
         }
     }
 
     /// Copy a borrowed OS buffer straight into the queue (one copy total).
-    #[allow(dead_code)] // Backends handed borrowed OS buffers (curl, WinHTTP, JNI).
+    #[cfg_attr(
+        all(all(target_os = "linux", not(target_os = "android")), not(test)),
+        expect(dead_code, reason = "curl uses try_push_slice")
+    )]
     pub(crate) fn push_slice(&self, chunk: &[u8]) {
         if !chunk.is_empty() {
-            self.push_with(chunk.len(), |s| s.push_slice(chunk));
+            self.push_with(chunk.len(), false, |s| s.push_slice(chunk));
         }
     }
 
-    fn push_with(&self, len: usize, append: impl FnOnce(&mut State)) {
+    /// One-lock push for pull-style backends (curl write callback): refuses
+    /// the chunk while paused instead of queueing it.
+    #[cfg_attr(
+        not(any(all(target_os = "linux", not(target_os = "android")), test)),
+        expect(dead_code, reason = "only curl's write callback can refuse a chunk")
+    )]
+    pub(crate) fn try_push_slice(&self, chunk: &[u8]) -> Pushed {
+        self.push_with(chunk.len(), true, |s| s.push_slice(chunk))
+    }
+
+    #[expect(clippy::fn_params_excessive_bools, reason = "one internal switch")]
+    fn push_with(
+        &self,
+        len: usize,
+        refuse_paused: bool,
+        append: impl FnOnce(&mut State),
+    ) -> Pushed {
         let shared = &*self.shared;
         let max = shared.limits.max_buffer;
         let high = shared.limits.high_water;
         let (pause, cancel) = {
-            let mut s = lock(&shared.state);
+            let mut s = shared.lock();
             if s.closed {
-                return;
+                return Pushed::Closed;
+            }
+            if refuse_paused && s.paused {
+                return Pushed::Paused;
+            }
+            if len == 0 {
+                return Pushed::Queued;
             }
             if max > 0 && s.buffered.saturating_add(len) > max {
-                let err = NetError::Protocol(format!(
-                    "response body exceeded buffer limit of {max} bytes"
-                ));
-                (None, s.terminate(Some(err)))
+                (None, s.terminate(Some(NetError::BodyLimit(max as u64))))
             } else {
                 append(&mut s);
                 s.buffered += len;
@@ -310,39 +387,51 @@ impl ChunkSender {
             }
         };
         shared.waker.wake();
+        let pushed = if cancel.is_some() {
+            Pushed::Closed
+        } else {
+            Pushed::Queued
+        };
         if let Some(control) = cancel {
             control.cancel();
         }
         if let Some(control) = pause {
             shared.apply_flow(&control, true);
         }
+        pushed
     }
 
     /// Terminal error (delivered after already-queued chunks).
     pub(crate) fn fail(&self, err: NetError) {
-        let control = lock(&self.shared.state).terminate(Some(err));
+        let control = self.shared.lock().terminate(Some(err));
         self.shared.waker.wake();
         drop(control);
     }
 
     /// Clean end-of-stream.
     pub(crate) fn close(&self) {
-        let control = lock(&self.shared.state).terminate(None);
+        let control = self.shared.lock().terminate(None);
         self.shared.waker.wake();
         drop(control);
     }
 
     /// `true` once closed, failed, over the buffer limit, or cancelled by the
     /// consumer — the backend should stop delivering data.
-    #[allow(dead_code)] // Not every backend polls it.
+    #[cfg_attr(
+        all(any(windows, target_vendor = "apple"), not(test)),
+        expect(dead_code, reason = "WinHTTP / NSURLSession react to BodyControl only")
+    )]
     pub(crate) fn is_closed(&self) -> bool {
-        lock(&self.shared.state).closed
+        self.shared.lock().closed
     }
 
     /// Current flow-control level (`true` = consumer wants the backend paused).
-    #[allow(dead_code)] // Not every backend polls the level.
+    #[cfg_attr(
+        all(any(windows, target_vendor = "apple"), not(test)),
+        expect(dead_code, reason = "WinHTTP / NSURLSession react to BodyControl only")
+    )]
     pub(crate) fn is_paused(&self) -> bool {
-        lock(&self.shared.state).paused
+        self.shared.lock().paused
     }
 }
 
@@ -351,11 +440,14 @@ impl ChunkSender {
 /// Dropping it before the end cancels the underlying transfer.
 pub struct BodyStream {
     shared: Arc<Shared>,
+    /// Total deadline ([`crate::Timeouts::total`]); expiry fails the stream
+    /// and cancels the transfer.
+    deadline: Option<rt::Sleep>,
 }
 
 impl std::fmt::Debug for BodyStream {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let s = lock(&self.shared.state);
+        let s = self.shared.lock();
         f.debug_struct("BodyStream")
             .field("buffered", &s.buffered)
             .field("paused", &s.paused)
@@ -381,18 +473,59 @@ impl BodyStream {
             ChunkSender {
                 shared: Arc::clone(&shared),
             },
-            Self { shared },
+            Self {
+                shared,
+                deadline: None,
+            },
         )
     }
 
-    /// Compat shim for backends not yet on [`ChunkSender::set_control`]
-    /// (no cancel support). Prefer `set_control`.
-    #[allow(dead_code)]
-    pub(crate) fn set_pressure_hook_on_sender<F>(tx: &ChunkSender, hook: F)
-    where
-        F: Fn(Pressure) + Send + Sync + 'static,
-    {
-        tx.set_control(Arc::new(PressureHook(hook)));
+    /// Fail with [`TimeoutPhase::Total`] (and cancel the transfer) at `at`.
+    pub(crate) fn set_deadline(&mut self, at: Instant) {
+        self.deadline = Some(rt::sleep_until(at));
+    }
+
+    /// Await the response head.
+    pub(crate) fn poll_head(&mut self, cx: &mut Context<'_>) -> Poll<Result<Head, NetError>> {
+        loop {
+            let mut s = self.shared.lock();
+            match std::mem::take(&mut s.head) {
+                HeadSlot::Ready(head) => {
+                    s.head = HeadSlot::Taken;
+                    return Poll::Ready(head);
+                }
+                HeadSlot::Taken => {
+                    s.head = HeadSlot::Taken;
+                    return Poll::Ready(Err(NetError::Cancelled));
+                }
+                HeadSlot::Pending => {}
+            }
+            // Registered under the lock: `respond` after this point wakes us.
+            self.shared.waker.register(cx.waker());
+            drop(s);
+            if !self.poll_deadline(cx) {
+                return Poll::Pending;
+            }
+        }
+    }
+
+    /// `true` when the deadline fired (the stream is now terminated).
+    fn poll_deadline(&mut self, cx: &mut Context<'_>) -> bool {
+        let Some(sleep) = &mut self.deadline else {
+            return false;
+        };
+        if Pin::new(sleep).poll(cx).is_pending() {
+            return false;
+        }
+        self.deadline = None;
+        let control = self
+            .shared
+            .lock()
+            .terminate(Some(NetError::timeout(TimeoutPhase::Total)));
+        if let Some(control) = control {
+            control.cancel();
+        }
+        true
     }
 
     /// An already-finished empty body.
@@ -407,23 +540,33 @@ impl Stream for BodyStream {
     type Item = Result<Bytes, NetError>;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let shared = &*self.shared;
+        let this = self.get_mut();
+        let shared = Arc::clone(&this.shared);
         let low = shared.low_water();
-        let mut s = lock(&shared.state);
-        let Some(item) = s.pop() else {
+        let mut s = shared.lock();
+        let item = loop {
+            if let Some(item) = s.pop() {
+                break item;
+            }
             if s.closed {
+                drop(s);
+                this.deadline = None;
                 return Poll::Ready(None);
             }
             // Registered under the lock: a push after this point wakes us.
             shared.waker.register(cx.waker());
-            return Poll::Pending;
+            drop(s);
+            if !this.poll_deadline(cx) {
+                return Poll::Pending;
+            }
+            s = shared.lock();
         };
         let mut resume = None;
         if let Ok(b) = &item {
             s.buffered -= b.len();
             if s.paused && s.buffered <= low {
                 s.paused = false;
-                resume = s.control.clone();
+                resume.clone_from(&s.control);
             }
         }
         drop(s);
@@ -434,7 +577,7 @@ impl Stream for BodyStream {
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        let s = lock(&self.shared.state);
+        let s = self.shared.lock();
         let n = s.ready.len() + usize::from(!s.tip.is_empty());
         (n, if s.closed { Some(n) } else { None })
     }
@@ -443,7 +586,7 @@ impl Stream for BodyStream {
 impl Drop for BodyStream {
     fn drop(&mut self) {
         let control = {
-            let mut s = lock(&self.shared.state);
+            let mut s = self.shared.lock();
             s.cancelled = true;
             // Free buffered memory now, not when the backend lets go.
             s.ready = VecDeque::new();
@@ -489,7 +632,7 @@ mod tests {
 
     fn probe(tx: &ChunkSender) -> Arc<Probe> {
         let p = Arc::new(Probe::default());
-        tx.set_control(p.clone());
+        tx.set_control(Arc::clone(&p) as Arc<dyn BodyControl>);
         p
     }
 
@@ -543,7 +686,7 @@ mod tests {
         assert!(matches!(poll(&mut rx), Poll::Ready(Some(Ok(b))) if b.as_ref() == b"12"));
         assert!(matches!(
             poll(&mut rx),
-            Poll::Ready(Some(Err(NetError::Protocol(_))))
+            Poll::Ready(Some(Err(NetError::BodyLimit(4))))
         ));
         assert!(matches!(poll(&mut rx), Poll::Ready(None)));
     }
@@ -552,13 +695,13 @@ mod tests {
     fn no_ok_after_err_or_close() {
         let (tx, mut rx) = BodyStream::pair();
         tx.push_slice(b"a");
-        tx.fail(NetError::Timeout);
+        tx.fail(NetError::Cancelled);
         tx.push_slice(b"late");
         tx.close();
         assert!(matches!(poll(&mut rx), Poll::Ready(Some(Ok(b))) if b.as_ref() == b"a"));
         assert!(matches!(
             poll(&mut rx),
-            Poll::Ready(Some(Err(NetError::Timeout)))
+            Poll::Ready(Some(Err(NetError::Cancelled)))
         ));
         assert!(matches!(poll(&mut rx), Poll::Ready(None)));
         assert!(matches!(poll(&mut rx), Poll::Ready(None)));
@@ -638,6 +781,49 @@ mod tests {
         producer.join().unwrap();
         assert_eq!(total, 200_000);
         assert_eq!(p.cancels.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn head_then_body_and_refused_push() {
+        let (tx, mut rx) = BodyStream::pair_with(StreamLimits::new(4, 1, 0));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(rx.poll_head(&mut cx).is_pending());
+        assert!(tx.head_pending());
+        tx.respond(Head::new(200, http::HeaderMap::new(), None).unwrap());
+        assert!(!tx.head_pending());
+        assert!(matches!(rx.poll_head(&mut cx), Poll::Ready(Ok(h)) if h.status == 200));
+        assert_eq!(tx.try_push_slice(b"1234"), Pushed::Queued);
+        assert_eq!(tx.try_push_slice(b"5"), Pushed::Paused, "over high water");
+        assert!(matches!(poll(&mut rx), Poll::Ready(Some(Ok(b))) if b.len() == 4));
+        assert_eq!(tx.try_push_slice(b"5"), Pushed::Queued);
+        drop(rx);
+        assert_eq!(tx.try_push_slice(b"6"), Pushed::Closed);
+    }
+
+    #[test]
+    fn fail_before_head_fails_head() {
+        let (tx, mut rx) = BodyStream::pair();
+        tx.fail(NetError::Cancelled);
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(matches!(
+            rx.poll_head(&mut cx),
+            Poll::Ready(Err(NetError::Cancelled))
+        ));
+    }
+
+    #[test]
+    fn deadline_fails_head_with_total_timeout() {
+        let (tx, mut rx) = BodyStream::pair();
+        let p = probe(&tx);
+        rx.set_deadline(Instant::now());
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(matches!(
+            rx.poll_head(&mut cx),
+            Poll::Ready(Err(NetError::Timeout {
+                phase: TimeoutPhase::Total
+            }))
+        ));
+        assert_eq!(p.cancels.load(Ordering::SeqCst), 1);
     }
 
     #[test]

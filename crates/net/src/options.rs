@@ -1,112 +1,358 @@
-//! Client options — portable fields plus one [`crate::os`] struct per target.
+//! Client / request options. Portable fields first, then `#[cfg]`-gated
+//! fields for the current OS; [`ClientOptions`] doubles as the builder.
 
-use std::borrow::Cow;
+use std::num::NonZeroUsize;
 use std::time::Duration;
 
+use crate::policy::{ProxyOptions, Redirects, Timeouts};
 use crate::reactor::{DEFAULT_HIGH_WATER, DEFAULT_LOW_WATER};
 
-/// Compat path for the Windows backend.
-#[cfg(windows)]
-pub(crate) use crate::os::windows::WinAutologon;
-
-/// How the client should treat HTTP caches.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-#[repr(u8)]
-pub enum CachingBehavior {
-    /// No disk/memory URL cache (default — keeps RSS low).
-    #[default]
-    Off = 0,
-    /// Best-effort OS cache when the backend supports it.
-    BestEffort = 1,
+/// Generates `fn field(self, v) -> Self` setters; `=> Some` wraps in `Some`.
+macro_rules! setters {
+    ($ty:ty { $( $(#[$m:meta])* $field:ident : $t:ty $(=> $wrap:ident)? ),* $(,)? }) => {
+        impl $ty {
+            $(
+                $(#[$m])*
+                #[inline]
+                #[must_use]
+                pub fn $field(mut self, v: $t) -> Self {
+                    self.$field = setters!(@wrap v $(, $wrap)?);
+                    self
+                }
+            )*
+        }
+    };
+    (@wrap $v:ident) => { $v };
+    (@wrap $v:ident, $wrap:ident) => { $wrap($v) };
 }
 
-/// Proxy selection.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub enum ProxyOptions {
-    /// Use the system proxy (WPAD / PAC / env as the OS defines).
-    #[default]
-    System,
-    /// Bypass all proxies.
-    None,
-    /// Explicit proxy URLs.
-    Custom {
-        http: Option<Cow<'static, str>>,
-        https: Option<Cow<'static, str>>,
-        /// Host patterns that bypass the proxy (backend-defined syntax).
-        bypass: Option<Cow<'static, str>>,
-    },
-}
-
-/// Preferred HTTP version hint (honored when the OS stack supports it).
+/// Preferred HTTP version.
+///
+/// `Auto` lets the stack negotiate HTTP/2 via ALPN and uses HTTP/3 only for
+/// origins that advertised it with `Alt-Svc` (cached per client), so
+/// UDP-hostile networks never pay a QUIC handshake timeout.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-#[repr(u8)]
+#[non_exhaustive]
 pub enum HttpVersionPref {
+    /// HTTP/2 when offered, HTTP/3 after Alt-Svc discovery.
     #[default]
-    Auto = 0,
-    Http1 = 1,
-    Http2 = 2,
-    Http3 = 3,
+    Auto,
+    /// HTTP/1.1 only.
+    Http1,
+    /// HTTP/2 (TLS ALPN), falling back to 1.1.
+    Http2,
+    /// Try HTTP/3 first for every origin, falling back to TCP.
+    Http3,
+}
+
+/// `WINHTTP_OPTION_AUTOLOGON_POLICY`: when to send default credentials.
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Autologon {
+    /// Intranet hosts only (WinHTTP default).
+    #[default]
+    Intranet,
+    /// Never.
+    Never,
+    /// Any host.
+    Always,
 }
 
 /// Session-level options shared by every request on a [`crate::Client`].
 #[derive(Debug, Clone)]
+#[non_exhaustive]
+#[cfg_attr(
+    any(
+        target_vendor = "apple",
+        all(target_os = "linux", not(target_os = "android"))
+    ),
+    expect(
+        clippy::struct_excessive_bools,
+        reason = "independent on/off knobs mirroring OS options"
+    )
+)]
 pub struct ClientOptions {
-    /// Prefix for request URLs that have no scheme.
+    /// Prefix for request URLs without a scheme.
     pub base_url: Option<String>,
-    /// Validated in [`crate::ClientBuilder::build`].
+    /// `User-Agent` (default `net/<version>`); a request header overrides it.
     pub user_agent: Option<String>,
-    /// Validated in [`crate::ClientBuilder::build`]; applied unless the request sets the header.
+    /// Sent unless the request sets the same header.
     pub default_headers: Vec<(String, String)>,
-    pub caching: CachingBehavior,
+    /// Proxy selection.
     pub proxy: ProxyOptions,
-    /// OS-native cookie jar when true: Apple `NSHTTPCookieStorage`, WinHTTP
-    /// session cookies, libcurl cookie engine, Android `java.net.CookieManager`.
+    /// OS cookie jar: `NSHTTPCookieStorage`, WinHTTP session cookies, curl
+    /// in-memory engine, `java.net.CookieManager`.
     pub use_cookies: bool,
-    pub follow_redirects: bool,
-    pub request_timeout: Option<Duration>,
-    /// Hard cap on *buffered, unread* body bytes; exceeding it fails the body
-    /// and cancels the transfer.
-    pub max_response_buffer: Option<u64>,
-    /// Skip TLS verification — explicit escape hatch only.
-    pub insecure_skip_verify: bool,
-    /// BodyStream high-water mark in bytes (backpressure). `0` = unbounded.
-    pub body_high_water: usize,
-    /// Resume when buffered bytes fall to this level (clamped below high-water).
-    pub body_low_water: usize,
-    /// Shared HTTP version preference (mapped per OS).
+    /// Redirect policy (a request may override it).
+    pub redirects: Redirects,
+    /// Deadlines (a request may override each field).
+    pub timeouts: Timeouts,
+    /// Ask for compressed bodies and decode them natively. Decoded responses
+    /// have `Content-Encoding` / `Content-Length` removed.
+    pub decompress: bool,
+    /// Preferred HTTP version.
     pub http_version: HttpVersionPref,
-    /// Scheduling class for network-transfer workers / Apple session queue.
+    /// Concurrent connections per host (`None` = OS default).
+    pub max_connections_per_host: Option<NonZeroUsize>,
+    /// Cap on *buffered, unread* body bytes; exceeding it fails the body
+    /// with [`crate::NetError::BodyLimit`] and cancels the transfer.
+    pub max_response_buffer: Option<u64>,
+    /// Skip TLS verification (explicit escape hatch).
+    pub insecure_skip_verify: bool,
+    /// Pause the OS read at this many buffered bytes (`0` = unbounded).
+    pub body_high_water: usize,
+    /// Resume once buffered bytes fall to this (clamped below high-water).
+    pub body_low_water: usize,
+    /// Scheduling class for transfer threads / queues.
     pub network_qos: qos::Qos,
-    /// Current target's OS knobs (see [`crate::os`]).
-    pub platform: crate::os::PlatformClientOptions,
+    /// Apple: wait for connectivity instead of failing (`waitsForConnectivity`).
+    #[cfg(target_vendor = "apple")]
+    pub waits_for_connectivity: bool,
+    /// Apple: allow cellular interfaces.
+    #[cfg(target_vendor = "apple")]
+    pub allows_cellular: bool,
+    /// Apple: allow expensive interfaces (cellular, personal hotspot).
+    #[cfg(target_vendor = "apple")]
+    pub allows_expensive: bool,
+    /// Apple: allow Low Data Mode interfaces.
+    #[cfg(target_vendor = "apple")]
+    pub allows_constrained: bool,
+    /// Apple: use the shared `NSURLCache` (off = ephemeral session, no cache).
+    #[cfg(target_vendor = "apple")]
+    pub url_cache: bool,
+    /// iOS: Multipath TCP handover between Wi-Fi and cellular (needs the
+    /// Multipath entitlement; off by default).
+    #[cfg(target_os = "ios")]
+    pub multipath_handover: bool,
+    /// Windows: default-credential policy.
+    #[cfg(windows)]
+    pub autologon: Autologon,
+    /// Linux: `CURLOPT_TCP_KEEPALIVE`.
+    #[cfg(all(target_os = "linux", not(target_os = "android")))]
+    pub tcp_keepalive: bool,
+    /// Android: `TrafficStats` tag for this client's sockets.
+    #[cfg(target_os = "android")]
+    pub traffic_stats_tag: Option<i32>,
 }
 
 impl Default for ClientOptions {
-    #[inline]
     fn default() -> Self {
         Self {
             base_url: None,
             user_agent: None,
             default_headers: Vec::new(),
-            caching: CachingBehavior::Off,
             proxy: ProxyOptions::System,
             use_cookies: true,
-            follow_redirects: true,
-            request_timeout: None,
+            redirects: Redirects::default(),
+            timeouts: Timeouts::default(),
+            decompress: true,
+            http_version: HttpVersionPref::Auto,
+            max_connections_per_host: None,
             max_response_buffer: None,
             insecure_skip_verify: false,
             body_high_water: DEFAULT_HIGH_WATER,
             body_low_water: DEFAULT_LOW_WATER,
-            http_version: HttpVersionPref::Auto,
             network_qos: qos::Qos::Utility,
-            platform: Default::default(),
+            #[cfg(target_vendor = "apple")]
+            waits_for_connectivity: false,
+            #[cfg(target_vendor = "apple")]
+            allows_cellular: true,
+            #[cfg(target_vendor = "apple")]
+            allows_expensive: true,
+            #[cfg(target_vendor = "apple")]
+            allows_constrained: true,
+            #[cfg(target_vendor = "apple")]
+            url_cache: false,
+            #[cfg(target_os = "ios")]
+            multipath_handover: false,
+            #[cfg(windows)]
+            autologon: Autologon::default(),
+            #[cfg(all(target_os = "linux", not(target_os = "android")))]
+            tcp_keepalive: true,
+            #[cfg(target_os = "android")]
+            traffic_stats_tag: None,
         }
     }
 }
 
 impl ClientOptions {
+    /// Defaults (same as [`crate::Client::builder`]).
+    #[inline]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Add a default header (validated by [`Self::build`]).
+    #[inline]
+    #[must_use]
+    pub fn default_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.default_headers.push((name.into(), value.into()));
+        self
+    }
+
+    /// Prefix for scheme-less request URLs.
+    #[inline]
+    #[must_use]
+    pub fn base_url(mut self, url: impl Into<String>) -> Self {
+        self.base_url = Some(url.into());
+        self
+    }
+
+    /// `User-Agent` header.
+    #[inline]
+    #[must_use]
+    pub fn user_agent(mut self, ua: impl Into<String>) -> Self {
+        self.user_agent = Some(ua.into());
+        self
+    }
+
+    /// Validate and create the client.
+    ///
+    /// # Errors
+    /// See [`crate::Client::with_options`].
+    #[inline]
+    pub fn build(self) -> Result<crate::Client, crate::NetError> {
+        crate::Client::with_options(self)
+    }
+}
+
+setters!(ClientOptions {
+    /// Proxy selection.
+    proxy: ProxyOptions,
+    /// OS cookie jar on / off.
+    use_cookies: bool,
+    /// Redirect policy.
+    redirects: Redirects,
+    /// All deadlines at once.
+    timeouts: Timeouts,
+    /// Native decompression.
+    decompress: bool,
+    /// Preferred HTTP version.
+    http_version: HttpVersionPref,
+    /// Connections per host.
+    max_connections_per_host: NonZeroUsize => Some,
+    /// Buffered-body cap.
+    max_response_buffer: u64 => Some,
+    /// Skip TLS verification.
+    insecure_skip_verify: bool,
+    /// Backpressure high-water mark.
+    body_high_water: usize,
+    /// Backpressure low-water mark.
+    body_low_water: usize,
+    /// Transfer QoS.
+    network_qos: qos::Qos,
+});
+
+impl ClientOptions {
+    /// Whole-exchange deadline.
+    #[inline]
+    #[must_use]
+    pub fn timeout(mut self, v: Duration) -> Self {
+        self.timeouts.total = Some(v);
+        self
+    }
+
+    /// Connect deadline.
+    #[inline]
+    #[must_use]
+    pub fn connect_timeout(mut self, v: Duration) -> Self {
+        self.timeouts.connect = Some(v);
+        self
+    }
+
+    /// Idle (between bytes) deadline.
+    #[inline]
+    #[must_use]
+    pub fn idle_timeout(mut self, v: Duration) -> Self {
+        self.timeouts.idle = Some(v);
+        self
+    }
+}
+
+#[cfg(target_vendor = "apple")]
+setters!(ClientOptions {
+    /// `waitsForConnectivity`.
+    waits_for_connectivity: bool,
+    /// Cellular access.
+    allows_cellular: bool,
+    /// Expensive-network access.
+    allows_expensive: bool,
+    /// Low Data Mode access.
+    allows_constrained: bool,
+    /// Shared `NSURLCache`.
+    url_cache: bool,
+});
+
+#[cfg(target_os = "ios")]
+setters!(ClientOptions {
+    /// Multipath TCP handover.
+    multipath_handover: bool,
+});
+
+#[cfg(windows)]
+setters!(ClientOptions {
+    /// Default-credential policy.
+    autologon: Autologon,
+});
+
+#[cfg(all(target_os = "linux", not(target_os = "android")))]
+setters!(ClientOptions {
+    /// `CURLOPT_TCP_KEEPALIVE`.
+    tcp_keepalive: bool,
+});
+
+#[cfg(target_os = "android")]
+setters!(ClientOptions {
+    /// `TrafficStats` tag.
+    traffic_stats_tag: i32 => Some,
+});
+
+/// Per-request overrides of [`ClientOptions`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RequestOptions {
+    /// Redirect policy (`None` = client's).
+    pub redirects: Option<Redirects>,
+    /// Deadlines; unset fields fall back to the client's.
+    pub timeouts: Timeouts,
+    /// Skip the cookie jar for this request (`false` never re-enables a
+    /// client with cookies off).
+    pub skip_cookies: bool,
+    /// Linux: `CURLOPT_FORBID_REUSE` — close the connection afterwards.
+    #[cfg(all(target_os = "linux", not(target_os = "android")))]
+    pub forbid_reuse: bool,
+}
+
+impl RequestOptions {
+    /// No overrides.
     #[inline]
     pub fn new() -> Self {
         Self::default()
     }
 }
+
+setters!(RequestOptions {
+    /// Redirect policy.
+    redirects: Redirects => Some,
+    /// Deadlines.
+    timeouts: Timeouts,
+    /// Bypass the cookie jar.
+    skip_cookies: bool,
+});
+
+impl RequestOptions {
+    /// Whole-exchange deadline.
+    #[inline]
+    #[must_use]
+    pub fn timeout(mut self, v: Duration) -> Self {
+        self.timeouts.total = Some(v);
+        self
+    }
+}
+
+#[cfg(all(target_os = "linux", not(target_os = "android")))]
+setters!(RequestOptions {
+    /// `CURLOPT_FORBID_REUSE`.
+    forbid_reuse: bool,
+});

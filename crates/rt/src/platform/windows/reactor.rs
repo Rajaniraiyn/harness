@@ -1,23 +1,23 @@
 //! Socket readiness via `ProcessSocketNotifications` (Windows 11 / Server 2022+).
 //!
-//! Each [`IoRegistration`] is a level-triggered, one-shot registration on one
-//! process IOCP. Readiness is sticky until `clear_ready` (core contract); a
-//! poll that finds nothing re-arms for the polled interest, and the kernel
-//! posts a completion immediately if the socket is already ready, so no
-//! readiness can be missed. Completions are
-//! drained in batches by one lazily-started `rt-iocp` thread (none until the
-//! first registration). The completion key is a leased `Arc<RegReady>`,
-//! reclaimed on the final `SOCK_NOTIFY_EVENT_REMOVE` — keys are never stale.
+//! Each [`OsIo`] is a level-triggered, one-shot registration on one process
+//! IOCP: every notification disables it, so the drain thread reports both
+//! directions disarmed and core re-enables only what a poll still waits for
+//! (enabling an already-ready socket queues a completion at once, so nothing
+//! is missed). Completions are drained in batches by one lazily started
+//! `rt-iocp` thread (64 KiB stack). The OS offers no way to bind the Thread
+//! Pool to this port, so the thread stays. The completion key is a leased
+//! `Arc<RegReady>`, reclaimed on the final `SOCK_NOTIFY_EVENT_REMOVE`, so keys
+//! are never stale.
 //!
-//! Limits: sockets only (`RawIo` = [`RawSocket`]); one waiter per registration;
-//! drop the registration before closing the socket (as with epoll). On older
-//! Windows, [`IoRegistration::new`] returns `ErrorKind::Unsupported` (the API is
-//! resolved at runtime, so the binary still loads on Windows 10).
+//! Limits: sockets only (`RawIo` = [`RawSocket`]); drop the registration before
+//! closing the socket (as with epoll). On older Windows, registration returns
+//! `ErrorKind::Unsupported` (the API is resolved at runtime, so the binary
+//! still loads on Windows 10).
 
 use std::io;
-use std::os::windows::io::RawSocket;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawSocket};
 use std::sync::{Arc, OnceLock};
-use std::task::{Context, Poll};
 
 use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE, WAIT_TIMEOUT};
 use windows_sys::Win32::Networking::WinSock::{
@@ -36,10 +36,13 @@ use windows_sys::Win32::System::LibraryLoader::{
 use windows_sys::Win32::System::Threading::INFINITE;
 use windows_sys::core::{s, w};
 
-use crate::io::{Interest, Ready, ReadyEvent, RegReady};
+use qos::Qos;
+
+use crate::io::Ready;
+use crate::platform::{Interest, IoSource, RegReady};
 
 /// Windows socket (`AsRawSocket`).
-pub type RawIo = RawSocket;
+pub(crate) type RawIo = RawSocket;
 
 type ProcessSocketNotificationsFn = unsafe extern "system" fn(
     HANDLE,
@@ -51,15 +54,11 @@ type ProcessSocketNotificationsFn = unsafe extern "system" fn(
     *mut u32,
 ) -> u32;
 
+#[derive(Debug)]
 struct Port {
-    iocp: HANDLE,
+    iocp: OwnedHandle,
     psn: ProcessSocketNotificationsFn,
 }
-
-// SAFETY: an IOCP handle is a process-wide kernel object usable from any thread.
-unsafe impl Send for Port {}
-// SAFETY: as above; all operations on it are thread-safe kernel calls.
-unsafe impl Sync for Port {}
 
 fn port() -> io::Result<&'static Port> {
     static PORT: OnceLock<Result<Port, io::ErrorKind>> = OnceLock::new();
@@ -94,12 +93,16 @@ fn init() -> io::Result<Port> {
     if iocp.is_null() {
         return Err(io::Error::last_os_error());
     }
-    let port = Port { iocp, psn };
-    let raw = iocp as usize;
+    // SAFETY: freshly created handle, owned from here on.
+    let iocp = unsafe { OwnedHandle::from_raw_handle(iocp) };
+    // The port is never closed (process-lifetime static), so the raw value stays valid.
+    let raw = iocp.as_raw_handle() as usize;
     std::thread::Builder::new()
         .name("rt-iocp".into())
+        // Only a 64-entry batch buffer lives on this stack.
+        .stack_size(64 * 1024)
         .spawn(move || drain(raw as HANDLE))?;
-    Ok(port)
+    Ok(Port { iocp, psn })
 }
 
 /// Dequeue notifications in batches forever.
@@ -113,7 +116,7 @@ fn drain(iocp: HANDLE) {
                 iocp,
                 entries.as_mut_ptr(),
                 entries.len() as u32,
-                &mut n,
+                &raw mut n,
                 INFINITE,
                 0,
             )
@@ -129,10 +132,8 @@ fn drain(iocp: HANDLE) {
             let events = e.dwNumberOfBytesTransferred;
             // SAFETY: the key's lease is released only below, on its final REMOVE.
             let state = unsafe { &*key };
-            let bits = ready_bits(events);
-            if bits != 0 {
-                state.mark(bits);
-            }
+            // One-shot: the registration is now disabled in both directions.
+            state.mark(ready_bits(events), Interest::READ_WRITE.bits());
             if events & SOCK_NOTIFY_EVENT_REMOVE != 0 {
                 // SAFETY: REMOVE is the last notification for this key: reclaim
                 // the strong count leased in `IoRegistration::new`.
@@ -168,58 +169,50 @@ fn filter(interest: Interest) -> u16 {
     f as u16
 }
 
-pub struct IoRegistration {
+/// One socket's `ProcessSocketNotifications` registration.
+#[derive(Debug)]
+pub(crate) struct OsIo {
     socket: SOCKET,
-    state: Arc<RegReady>,
+    /// Completion key: one strong count leased to the port in [`OsIo::new`].
+    key: *const RegReady,
     port: &'static Port,
 }
 
-impl IoRegistration {
-    pub fn new(socket: RawIo, interest: Interest) -> io::Result<Self> {
+// SAFETY: `key` is an `Arc<RegReady>` strong count (Send + Sync); the port is
+// a process-lifetime kernel object.
+unsafe impl Send for OsIo {}
+// SAFETY: as above; every operation is a thread-safe kernel call.
+unsafe impl Sync for OsIo {}
+
+impl IoSource for OsIo {
+    /// `_qos` is not needed: the drain thread only marks readiness; the woken
+    /// task runs on its runtime's lane at that lane's priority.
+    fn new(
+        socket: RawIo,
+        interest: Interest,
+        ready: &Arc<RegReady>,
+        _qos: Qos,
+    ) -> io::Result<Self> {
         let port = port()?;
         let socket = socket as SOCKET;
-        let state = Arc::new(RegReady::new());
-        // Lease one strong count to the port as the completion key.
-        let key = Arc::into_raw(Arc::clone(&state));
+        let key = Arc::into_raw(Arc::clone(ready));
         if let Err(e) = ctl(port, socket, key, SOCK_NOTIFY_OP_ENABLE, filter(interest)) {
             // SAFETY: registration failed, so no notification will carry `key`.
             drop(unsafe { Arc::from_raw(key) });
             return Err(e);
         }
-        Ok(Self {
-            socket,
-            state,
-            port,
-        })
+        Ok(Self { socket, key, port })
     }
 
-    pub fn poll_ready(
-        &self,
-        cx: &mut Context<'_>,
-        interest: Interest,
-    ) -> Poll<io::Result<ReadyEvent>> {
-        match self.state.poll(cx, interest) {
-            // Nothing sticky for `interest` (fresh, or cleared after WouldBlock):
-            // re-arm; if the socket is already ready a completion is queued now.
-            Poll::Pending => match self.ctl(SOCK_NOTIFY_OP_ENABLE, filter(interest)) {
-                Ok(()) => Poll::Pending,
-                Err(e) => Poll::Ready(Err(e)),
-            },
-            ready => ready,
-        }
-    }
-
-    pub fn clear_ready(&self, ev: ReadyEvent) {
-        self.state.clear(ev);
-    }
-
-    fn ctl(&self, operation: u32, events: u16) -> io::Result<()> {
+    /// One-shot registrations disable themselves on every notification; if the
+    /// socket is already ready, enabling queues a completion right away.
+    fn arm(&self, interest: Interest) -> io::Result<()> {
         ctl(
             self.port,
             self.socket,
-            Arc::as_ptr(&self.state),
-            operation,
-            events,
+            self.key,
+            SOCK_NOTIFY_OP_ENABLE,
+            filter(interest),
         )
     }
 }
@@ -242,9 +235,9 @@ fn ctl(
     // SAFETY: one valid registration; no completions requested, so no wait.
     let rc = unsafe {
         (port.psn)(
-            port.iocp,
+            port.iocp.as_raw_handle(),
             1,
-            &mut reg,
+            &raw mut reg,
             0,
             0,
             std::ptr::null_mut(),
@@ -258,10 +251,10 @@ fn ctl(
     }
 }
 
-impl Drop for IoRegistration {
+impl Drop for OsIo {
     fn drop(&mut self) {
         // The final REMOVE notification reclaims the key's lease. If the socket
         // was already closed, the OS removed the registration and posted it.
-        let _ = self.ctl(SOCK_NOTIFY_OP_REMOVE, 0);
+        let _ = ctl(self.port, self.socket, self.key, SOCK_NOTIFY_OP_REMOVE, 0);
     }
 }

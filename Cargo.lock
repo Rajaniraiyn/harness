@@ -165,10 +165,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "lease"
-version = "0.1.0"
-
-[[package]]
 name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -213,7 +209,6 @@ dependencies = [
  "futures-util",
  "http",
  "jni",
- "lease",
  "libloading",
  "memchr",
  "ndk-context",
@@ -291,7 +286,6 @@ version = "0.1.0"
 dependencies = [
  "atomic-waker",
  "dispatch2",
- "lease",
  "libc",
  "qos",
  "rt-macros",

@@ -17,7 +17,7 @@
 //!
 //! struct Mine;
 //! impl Helper for Mine {
-//!     fn action(&mut self, key: &KeyEvent) -> Action {
+//!     fn action(&mut self, key: KeyEvent) -> Action {
 //!         match (&key.code, key.mods) {
 //!             (KeyCode::Enter, Mods::NONE) => Action::Newline,
 //!             (KeyCode::Enter, Mods::CTRL) => Action::Accept,

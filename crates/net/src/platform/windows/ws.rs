@@ -1,45 +1,43 @@
-//! Async WinHTTP WebSocket on the client's shared session — zero threads.
+//! Async `WinHTTP` WebSocket on the client's shared session — zero threads.
 //!
 //! Upgrade request (async send / receive / 101) → `WinHttpWebSocketCompleteUpgrade`
 //! → the upgrade request handle is closed. The socket then runs one
 //! outstanding send (or close / shutdown) and one outstanding receive at a
 //! time, completed through `WRITE_COMPLETE` / `READ_COMPLETE` callbacks.
+//! `WinHTTP` answers pings and sends keepalive pings itself.
 //!
-//! Ownership: one [`WsShared`] with an [`ArcCtx`] lease per WinHTTP handle
-//! (upgrade request, socket); each lease is reclaimed by that handle's
-//! `HANDLE_CLOSING`. Buffers WinHTTP may still be using live in `WsShared`.
+//! Ownership: one [`WsShared`] lent once per `WinHTTP` handle (upgrade request,
+//! socket); each lend is reclaimed by that handle's `HANDLE_CLOSING`.
+//! Buffers `WinHTTP` may still be using live in `WsShared`.
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::future::poll_fn;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::task::{Context, Poll, Waker};
 
 use bytes::{Bytes, BytesMut};
-use lease::ArcCtx;
-use windows_sys::Win32::Foundation::{ERROR_IO_PENDING, FALSE, GetLastError};
-use windows_sys::Win32::Networking::WinHttp::*;
+use windows_sys::Win32::Networking::WinHttp as wh;
 
-use super::Session;
-use super::ffi::{self, Gate, Handle, Hinternet};
-use super::transfer::INSECURE_FLAGS;
+use super::ffi::{self, Gate, Hinternet};
+use super::{Opened, Origin, Session, open_request};
 use crate::error::NetError;
 use crate::options::ClientOptions;
-use crate::request::Request;
-use crate::util::{Oneshot, OneshotSender, lock};
+use crate::platform::Prepared;
 use crate::ws::WsMessage;
+use rt::sync::oneshot;
 
-const FLAGS: u32 = WINHTTP_CALLBACK_FLAG_SENDREQUEST_COMPLETE
-    | WINHTTP_CALLBACK_FLAG_HEADERS_AVAILABLE
-    | WINHTTP_CALLBACK_FLAG_READ_COMPLETE
-    | WINHTTP_CALLBACK_FLAG_WRITE_COMPLETE
-    | WINHTTP_CALLBACK_FLAG_REQUEST_ERROR
-    | WINHTTP_CALLBACK_FLAG_SECURE_FAILURE
-    | WINHTTP_CALLBACK_STATUS_CLOSE_COMPLETE
-    | WINHTTP_CALLBACK_STATUS_SHUTDOWN_COMPLETE
-    | WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING;
+const FLAGS: u32 = wh::WINHTTP_CALLBACK_FLAG_SENDREQUEST_COMPLETE
+    | wh::WINHTTP_CALLBACK_FLAG_HEADERS_AVAILABLE
+    | wh::WINHTTP_CALLBACK_FLAG_READ_COMPLETE
+    | wh::WINHTTP_CALLBACK_FLAG_WRITE_COMPLETE
+    | wh::WINHTTP_CALLBACK_FLAG_REQUEST_ERROR
+    | wh::WINHTTP_CALLBACK_FLAG_SECURE_FAILURE
+    | wh::WINHTTP_CALLBACK_STATUS_CLOSE_COMPLETE
+    | wh::WINHTTP_CALLBACK_STATUS_SHUTDOWN_COMPLETE
+    | wh::WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING;
 
 /// Receive buffer; larger messages arrive as `*_FRAGMENT` pieces.
 const RECV_BUF: usize = 16 * 1024;
@@ -47,7 +45,7 @@ const RECV_BUF: usize = 16 * 1024;
 const MAX_CLOSE_REASON: usize = 123;
 
 /// What occupies the single send slot.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SendOp {
     Idle,
     Data,
@@ -55,19 +53,27 @@ enum SendOp {
     Shutdown,
 }
 
+impl SendOp {
+    fn api(self) -> &'static str {
+        match self {
+            Self::Close => "WinHttpWebSocketClose",
+            Self::Shutdown => "WinHttpWebSocketShutdown",
+            Self::Data | Self::Idle => "WinHttpWebSocketSend",
+        }
+    }
+}
+
 struct WsState {
     send: SendOp,
-    /// Payload WinHTTP reads until WRITE/CLOSE/SHUTDOWN completes.
+    /// Payload `WinHTTP` reads until WRITE/CLOSE/SHUTDOWN completes.
     send_buf: Bytes,
-    send_done: Option<OneshotSender<()>>,
+    send_done: Option<Done>,
     send_waiters: Vec<Waker>,
 
     recv_busy: bool,
-    recv_pumping: bool,
-    recv_repump: bool,
     /// Allocated on first receive; never replaced while a receive is in flight.
     recv_buf: Option<Box<[u8]>>,
-    /// In-progress fragmented message: (is_text, bytes so far).
+    /// In-progress fragmented message: (`is_text`, bytes so far).
     partial: Option<(bool, BytesMut)>,
     ready: VecDeque<Result<WsMessage, NetError>>,
     recv_waiters: Vec<Waker>,
@@ -78,24 +84,42 @@ struct WsState {
     peer_closed: bool,
     /// Our close handshake completed (or was started — no more sends).
     local_closed: bool,
-    /// `PlatformWebSocket` dropped: tear down once the send slot is free.
-    dropped: bool,
 }
 
 pub(super) struct WsShared {
     upgrade: Gate,
     socket: OnceLock<Gate>,
-    _connect: Handle,
-    _session: Arc<Session>,
-    connect_tx: Mutex<Option<OneshotSender<()>>>,
+    /// Connect + session handles, dropped after both `WinHTTP` handles are gone.
+    _session: (ffi::Handle, Arc<Session>),
+    /// Strip credentials on upgrade redirects that leave this origin.
+    strip_origin: Option<Origin>,
+    connect_tx: Done,
     /// The `connect_ws` future went away before completion.
     aborted: AtomicBool,
+    /// [`PlatformWebSocket`] dropped: tear down once the send slot is free.
+    dropped: AtomicBool,
+    /// Pending receive-pump requests (trampoline: one pumper at a time).
+    recv_pumps: AtomicUsize,
     state: Mutex<WsState>,
 }
 
-/// Async WinHTTP WebSocket (no worker thread).
-pub struct PlatformWebSocket {
+/// Async `WinHTTP` WebSocket (no worker thread).
+pub(crate) struct PlatformWebSocket {
     shared: Arc<WsShared>,
+}
+
+impl std::fmt::Debug for PlatformWebSocket {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PlatformWebSocket").finish_non_exhaustive()
+    }
+}
+
+/// Completion of the handshake or of one send-slot operation.
+type Done = oneshot::Sender<Result<(), NetError>>;
+
+/// Await a [`Done`]; a dropped sender (context torn down) is a cancellation.
+async fn finished(rx: oneshot::Receiver<Result<(), NetError>>) -> Result<(), NetError> {
+    rx.await.unwrap_or(Err(NetError::Cancelled))
 }
 
 fn closed_error() -> NetError {
@@ -109,91 +133,51 @@ fn register(waiters: &mut Vec<Waker>, cx: &Context<'_>) {
 }
 
 fn wake_all(waiters: Vec<Waker>) {
-    for w in waiters {
-        w.wake();
-    }
+    waiters.into_iter().for_each(Waker::wake);
 }
 
-/// `ws://` / `wss://` → the `http(s)://` form WinHttpCrackUrl understands.
-fn http_url(url: &str) -> String {
-    let lower = |n: usize| url.get(..n).map(str::to_ascii_lowercase);
-    if lower(6).as_deref() == Some("wss://") {
-        format!("https://{}", &url[6..])
-    } else if lower(5).as_deref() == Some("ws://") {
-        format!("http://{}", &url[5..])
-    } else {
-        url.to_owned()
-    }
-}
-
+/// Upgrade `req` (a `ws(s)` URL; the method is always `GET`).
 pub(super) async fn connect(
     session: &Arc<Session>,
-    req: &Request,
     options: &ClientOptions,
+    mut req: Prepared,
 ) -> Result<PlatformWebSocket, NetError> {
-    let target = ffi::crack_url(&http_url(&req.url))?;
-    // SAFETY: valid session handle; NUL-terminated host.
-    let connect = Handle::new(
-        unsafe { WinHttpConnect(session.raw(), target.host.as_ptr(), target.port, 0) },
-        "WinHttpConnect",
-    )?;
-    let get = ffi::wide("GET");
-    // SAFETY: valid connect handle; NUL-terminated strings.
-    let request = Handle::new(
-        unsafe {
-            WinHttpOpenRequest(
-                connect.raw(),
-                get.as_ptr(),
-                target.path.as_ptr(),
-                ptr::null(),
-                ptr::null(),
-                ptr::null(),
-                if target.secure { WINHTTP_FLAG_SECURE } else { 0 },
-            )
-        },
-        "WinHttpOpenRequest",
-    )?;
-    let h = request.raw();
+    req.method = http::Method::GET;
+    // The upgrade is a plain HTTP/1.1 exchange: no QUIC, no body decoding.
+    (req.h3, req.decompress) = (false, false);
+    let opened = open_request(session, &req, options)?;
+    let h = opened.request.raw();
     // SAFETY: valid request handle; this option takes no buffer.
-    if unsafe { WinHttpSetOption(h, WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET, ptr::null(), 0) } == FALSE {
+    if unsafe { wh::WinHttpSetOption(h, wh::WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET, ptr::null(), 0) }
+        == 0
+    {
         return Err(ffi::last_error("WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET"));
     }
-    // The upgrade is HTTP/1.1-only; keep this request off H2/H3 (best effort).
-    ffi::tune(h, WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL, 0u32);
-    if !req.options.use_cookies {
-        ffi::tune(h, WINHTTP_OPTION_DISABLE_FEATURE, WINHTTP_DISABLE_COOKIES);
-    }
-    if options.insecure_skip_verify {
-        ffi::set_option(h, WINHTTP_OPTION_SECURITY_FLAGS, &INSECURE_FLAGS)
-            .map_err(|c| ffi::map_error("WINHTTP_OPTION_SECURITY_FLAGS", c))?;
-    }
-    if let Some(timeout) = req.options.timeout {
-        ffi::set_timeouts(h, timeout);
-    }
-    let headers: Vec<(&[u8], &[u8])> = req
-        .headers
-        .iter()
-        .map(|(n, v)| (n.as_str().as_bytes(), v.as_bytes()))
-        .collect();
-    ffi::add_request_headers(h, &headers)?;
-    ffi::set_callback(h, callback, FLAGS)?;
+    // Keep the upgrade off HTTP/2 (best effort; WinHTTP has no RFC 8441).
+    ffi::tune(h, wh::WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL, 0u32);
+    ffi::set_callback(h, callback, opened.callback_flags(FLAGS))?;
+    let Opened {
+        connect,
+        request,
+        strip_origin,
+    } = opened;
 
-    let (connect_tx, connect_rx) = Oneshot::channel();
+    let (connect_tx, connect_rx) = oneshot::channel();
     let shared = Arc::new(WsShared {
-        upgrade: Gate::new(request.into_raw()),
+        upgrade: Gate::new(request),
         socket: OnceLock::new(),
-        _connect: connect,
-        _session: Arc::clone(session),
-        connect_tx: Mutex::new(Some(connect_tx)),
+        _session: (connect, Arc::clone(session)),
+        strip_origin,
+        connect_tx,
         aborted: AtomicBool::new(false),
+        dropped: AtomicBool::new(false),
+        recv_pumps: AtomicUsize::new(0),
         state: Mutex::new(WsState {
             send: SendOp::Idle,
             send_buf: Bytes::new(),
             send_done: None,
             send_waiters: Vec::new(),
             recv_busy: false,
-            recv_pumping: false,
-            recv_repump: false,
             recv_buf: None,
             partial: None,
             ready: VecDeque::new(),
@@ -201,16 +185,19 @@ pub(super) async fn connect(
             error: None,
             peer_closed: false,
             local_closed: false,
-            dropped: false,
         }),
     });
     #[cfg(test)]
     super::LIVE_WS.fetch_add(1, Ordering::SeqCst);
 
-    let lease = ArcCtx::leak(Arc::clone(&shared)) as usize;
-    if let Err(code) = ffi::set_option(shared.upgrade.raw(), WINHTTP_OPTION_CONTEXT_VALUE, &lease) {
+    let lent = ffi::lend(&shared);
+    if let Err(code) = ffi::set_option(
+        shared.upgrade.raw(),
+        wh::WINHTTP_OPTION_CONTEXT_VALUE,
+        &lent,
+    ) {
         // SAFETY: the OS never saw the pointer.
-        drop(unsafe { ArcCtx::from_raw(lease as *mut WsShared) }.reclaim());
+        drop(unsafe { ffi::reclaim::<WsShared>(lent) });
         shared.upgrade.close();
         return Err(ffi::map_error("WINHTTP_OPTION_CONTEXT_VALUE", code));
     }
@@ -219,16 +206,12 @@ pub(super) async fn connect(
     let guard = AbortOnDrop(Some(Arc::clone(&shared)));
     let sent = shared.upgrade.call(|h| {
         // SAFETY: valid request handle; no body.
-        let ok = unsafe { WinHttpSendRequest(h, ptr::null(), 0, ptr::null(), 0, 0, lease) };
-        // SAFETY: thread-local read right after the call.
-        if ok == FALSE { Err(unsafe { GetLastError() }) } else { Ok(()) }
+        ffi::pending(unsafe { wh::WinHttpSendRequest(h, ptr::null(), 0, ptr::null(), 0, 0, lent) })
     });
-    if let Some(Err(code)) = sent
-        && code != ERROR_IO_PENDING
-    {
+    if let Some(Err(code)) = sent {
         shared.fail_upgrade(ffi::map_error("WinHttpSendRequest", code));
     }
-    connect_rx.await?;
+    finished(connect_rx).await?;
     guard.disarm();
     Ok(PlatformWebSocket { shared })
 }
@@ -254,46 +237,41 @@ impl Drop for AbortOnDrop {
 }
 
 impl WsShared {
+    fn state(&self) -> MutexGuard<'_, WsState> {
+        self.state.lock().expect("websocket state lock poisoned")
+    }
+
     fn fail_upgrade(&self, err: NetError) {
-        if let Some(tx) = lock(&self.connect_tx).take() {
-            tx.complete(Err(err));
-        }
+        let _ = self.connect_tx.complete(Err(err));
         self.upgrade.close();
     }
 
     fn on_upgrade_sent(&self) {
-        let rc = self.upgrade.call(|h| {
-            // SAFETY: valid request handle.
-            let ok = unsafe { WinHttpReceiveResponse(h, ptr::null_mut()) };
-            // SAFETY: thread-local read right after the call.
-            if ok == FALSE { Err(unsafe { GetLastError() }) } else { Ok(()) }
-        });
-        if let Some(Err(code)) = rc
-            && code != ERROR_IO_PENDING
-        {
+        // SAFETY: valid request handle.
+        let rc = self
+            .upgrade
+            .call(|h| ffi::pending(unsafe { wh::WinHttpReceiveResponse(h, ptr::null_mut()) }));
+        if let Some(Err(code)) = rc {
             self.fail_upgrade(ffi::map_error("WinHttpReceiveResponse", code));
         }
     }
 
     fn on_upgrade_headers(self: &Arc<Self>) {
-        let socket = self.upgrade.call(|h| -> Result<Hinternet, NetError> {
+        let socket = self.upgrade.call(|h| -> Result<ffi::Handle, NetError> {
             let status = ffi::query_status(h)?;
-            if status.as_u16() != 101 {
+            if status != http::StatusCode::SWITCHING_PROTOCOLS {
                 return Err(NetError::Protocol(format!(
                     "websocket upgrade expected 101, got {status}"
                 )));
             }
-            let lease = ArcCtx::leak(Arc::clone(self)) as usize;
+            let lent = ffi::lend(self);
             // SAFETY: valid upgraded request; the socket handle's context is a
-            // second lease, reclaimed by the socket's HANDLE_CLOSING.
-            let socket = unsafe { WinHttpWebSocketCompleteUpgrade(h, lease) };
-            if socket.is_null() {
-                let err = ffi::last_error("WinHttpWebSocketCompleteUpgrade");
-                // SAFETY: no handle took the lease.
-                drop(unsafe { ArcCtx::from_raw(lease as *mut WsShared) }.reclaim());
-                return Err(err);
-            }
-            Ok(socket)
+            // second lend, reclaimed by the socket's HANDLE_CLOSING.
+            let socket = unsafe { wh::WinHttpWebSocketCompleteUpgrade(h, lent) };
+            ffi::Handle::new(socket, "WinHttpWebSocketCompleteUpgrade").inspect_err(|_| {
+                // SAFETY: no handle took the lend.
+                drop(unsafe { ffi::reclaim::<Self>(lent) });
+            })
         });
         let socket = match socket {
             Some(Ok(s)) => s,
@@ -313,13 +291,7 @@ impl WsShared {
             gate.close();
             return;
         }
-        if let Some(tx) = lock(&self.connect_tx).take() {
-            tx.complete(Ok(()));
-        }
-    }
-
-    fn socket(&self) -> Option<&Gate> {
-        self.socket.get()
+        let _ = self.connect_tx.complete(Ok(()));
     }
 
     // —— send slot (data / close / shutdown) ——
@@ -329,12 +301,12 @@ impl WsShared {
         &self,
         cx: &Context<'_>,
         op: SendOp,
-        ty: WINHTTP_WEB_SOCKET_BUFFER_TYPE,
+        ty: wh::WINHTTP_WEB_SOCKET_BUFFER_TYPE,
         code: u16,
         payload: &Bytes,
-    ) -> Poll<Result<Oneshot<()>, NetError>> {
+    ) -> Poll<Result<oneshot::Receiver<Result<(), NetError>>, NetError>> {
         let rx = {
-            let mut s = lock(&self.state);
+            let mut s = self.state();
             if let Some(err) = &s.error {
                 return Poll::Ready(Err(err.clone()));
             }
@@ -345,47 +317,44 @@ impl WsShared {
                 register(&mut s.send_waiters, cx);
                 return Poll::Pending;
             }
-            let (tx, rx) = Oneshot::channel();
+            let (tx, rx) = oneshot::channel();
             s.send = op;
             s.send_buf = payload.clone();
             s.send_done = Some(tx);
-            if op == SendOp::Close {
-                s.local_closed = true;
-            }
+            s.local_closed |= op == SendOp::Close;
             rx
         };
         self.issue_send(op, ty, code, payload);
         Poll::Ready(Ok(rx))
     }
 
-    fn issue_send(&self, op: SendOp, ty: WINHTTP_WEB_SOCKET_BUFFER_TYPE, code: u16, payload: &Bytes) {
+    fn issue_send(
+        &self,
+        op: SendOp,
+        ty: wh::WINHTTP_WEB_SOCKET_BUFFER_TYPE,
+        code: u16,
+        payload: &Bytes,
+    ) {
         let (p, n) = if payload.is_empty() {
             (ptr::null(), 0)
         } else {
             (payload.as_ptr().cast::<c_void>(), payload.len() as u32)
         };
-        let rc = self.socket().and_then(|g| {
-            g.call(|h| {
+        let rc = self.socket.get().and_then(|g| {
+            g.call(|h| match op {
                 // SAFETY: the payload is kept alive in `state.send_buf` until
-                // the matching completion (or HANDLE_CLOSING).
-                unsafe {
-                    match op {
-                        SendOp::Data => WinHttpWebSocketSend(h, ty, p, n),
-                        SendOp::Close => WinHttpWebSocketClose(h, code, p, n),
-                        SendOp::Shutdown => WinHttpWebSocketShutdown(h, code, p, n),
-                        SendOp::Idle => 0,
-                    }
-                }
+                // the matching completion (or `HANDLE_CLOSING`).
+                SendOp::Data => unsafe { wh::WinHttpWebSocketSend(h, ty, p, n) },
+                // SAFETY: as above.
+                SendOp::Close => unsafe { wh::WinHttpWebSocketClose(h, code, p, n) },
+                // SAFETY: as above.
+                SendOp::Shutdown => unsafe { wh::WinHttpWebSocketShutdown(h, code, p, n) },
+                SendOp::Idle => 0,
             })
         });
-        let api = match op {
-            SendOp::Close => "WinHttpWebSocketClose",
-            SendOp::Shutdown => "WinHttpWebSocketShutdown",
-            SendOp::Data | SendOp::Idle => "WinHttpWebSocketSend",
-        };
         match rc {
-            Some(0 | ERROR_IO_PENDING) => {}
-            Some(code) => self.send_finished(Err(ffi::map_error(api, code))),
+            Some(0 | windows_sys::Win32::Foundation::ERROR_IO_PENDING) => {}
+            Some(code) => self.send_finished(Err(ffi::map_error(op.api(), code))),
             None => self.send_finished(Err(closed_error())),
         }
     }
@@ -393,22 +362,20 @@ impl WsShared {
     /// Completion of whatever held the send slot.
     fn send_finished(&self, result: Result<(), NetError>) {
         let ok = result.is_ok();
-        let (done, waiters, op, dropped) = {
-            let mut s = lock(&self.state);
+        let (done, waiters, op) = {
+            let mut s = self.state();
             let op = std::mem::replace(&mut s.send, SendOp::Idle);
             s.send_buf = Bytes::new();
-            if op == SendOp::Close {
-                s.local_closed = true;
-            }
+            s.local_closed |= op == SendOp::Close;
             if let Err(err) = &result
                 && op != SendOp::Data
             {
                 s.error.get_or_insert_with(|| err.clone());
             }
-            (s.send_done.take(), std::mem::take(&mut s.send_waiters), op, s.dropped)
+            (s.send_done.take(), std::mem::take(&mut s.send_waiters), op)
         };
         if let Some(tx) = done {
-            tx.complete(result);
+            let _ = tx.complete(result);
         }
         wake_all(waiters);
         if op == SendOp::Close && ok {
@@ -416,16 +383,14 @@ impl WsShared {
             // (deduplicated if a receive already delivered it).
             self.on_peer_close();
         }
-        if dropped {
-            self.teardown();
-        }
+        self.teardown_if_dropped();
     }
 
     // —— receive ——
 
     fn poll_recv(&self, cx: &Context<'_>) -> Poll<Result<WsMessage, NetError>> {
         {
-            let mut s = lock(&self.state);
+            let mut s = self.state();
             if let Some(msg) = s.ready.pop_front() {
                 return Poll::Ready(msg);
             }
@@ -441,79 +406,106 @@ impl WsShared {
         Poll::Pending
     }
 
-    /// Keep one receive in flight while someone waits or a message is partial.
+    /// Keep one receive in flight while someone waits or a message is
+    /// partial. Trampolined like the HTTP body pump.
     fn pump_recv(&self) {
+        if self.recv_pumps.fetch_add(1, Ordering::AcqRel) != 0 {
+            return;
+        }
+        let mut handled = 1;
         loop {
-            let (p, n) = {
-                let mut s = lock(&self.state);
-                if s.recv_pumping {
-                    s.recv_repump = true;
-                    return;
-                }
-                let wanted = s.ready.is_empty() && (!s.recv_waiters.is_empty() || s.partial.is_some());
-                if s.recv_busy || !wanted || s.error.is_some() || s.peer_closed || s.local_closed || s.dropped {
-                    return;
-                }
-                let buf = s.recv_buf.get_or_insert_with(|| vec![0u8; RECV_BUF].into_boxed_slice());
-                let p = buf.as_mut_ptr();
-                s.recv_busy = true;
-                s.recv_pumping = true;
-                (p, RECV_BUF as u32)
-            };
-            let rc = self.socket().and_then(|g| {
-                g.call(|h| {
-                    // SAFETY: `recv_buf` lives in the shared state (never
-                    // replaced while `recv_busy`) until HANDLE_CLOSING.
-                    unsafe { WinHttpWebSocketReceive(h, p.cast(), n, ptr::null_mut(), ptr::null_mut()) }
-                })
-            });
-            let again = {
-                let mut s = lock(&self.state);
-                s.recv_pumping = false;
-                std::mem::take(&mut s.recv_repump)
-            };
-            match rc {
-                Some(0 | ERROR_IO_PENDING) => {}
-                Some(code) => return self.recv_failed(ffi::map_error("WinHttpWebSocketReceive", code)),
-                None => return self.recv_failed(closed_error()),
-            }
-            if !again {
+            self.issue_recv();
+            let requested = self.recv_pumps.fetch_sub(handled, Ordering::AcqRel);
+            if requested == handled {
                 return;
             }
+            handled = requested - handled;
+        }
+    }
+
+    fn issue_recv(&self) {
+        let dst = {
+            let mut s = self.state();
+            let wanted = s.ready.is_empty() && (!s.recv_waiters.is_empty() || s.partial.is_some());
+            if s.recv_busy
+                || !wanted
+                || s.error.is_some()
+                || s.peer_closed
+                || s.local_closed
+                || self.dropped.load(Ordering::Acquire)
+            {
+                return;
+            }
+            s.recv_busy = true;
+            s.recv_buf
+                .get_or_insert_with(|| vec![0u8; RECV_BUF].into_boxed_slice())
+                .as_mut_ptr()
+        };
+        let rc = self.socket.get().and_then(|g| {
+            g.call(|h| {
+                // SAFETY: `recv_buf` lives in the shared state (never
+                // replaced while `recv_busy`) until HANDLE_CLOSING.
+                unsafe {
+                    wh::WinHttpWebSocketReceive(
+                        h,
+                        dst.cast(),
+                        RECV_BUF as u32,
+                        ptr::null_mut(),
+                        ptr::null_mut(),
+                    )
+                }
+            })
+        });
+        match rc {
+            Some(0 | windows_sys::Win32::Foundation::ERROR_IO_PENDING) => {}
+            Some(code) => self.recv_failed(ffi::map_error("WinHttpWebSocketReceive", code)),
+            None => self.recv_failed(closed_error()),
         }
     }
 
     fn recv_failed(&self, err: NetError) {
-        {
-            let mut s = lock(&self.state);
+        let waiters = {
+            let mut s = self.state();
             s.recv_busy = false;
             s.error.get_or_insert(err);
-        }
-        self.wake_receivers();
+            std::mem::take(&mut s.recv_waiters)
+        };
+        wake_all(waiters);
         self.teardown_if_dropped();
     }
 
-    fn on_read(&self, status: WINHTTP_WEB_SOCKET_STATUS) {
-        let n = status.dwBytesTransferred as usize;
-        let is_close = status.eBufferType == WINHTTP_WEB_SOCKET_CLOSE_BUFFER_TYPE;
+    fn on_read(&self, status: wh::WINHTTP_WEB_SOCKET_STATUS) {
+        use wh::{
+            WINHTTP_WEB_SOCKET_BINARY_FRAGMENT_BUFFER_TYPE as BIN_FRAG,
+            WINHTTP_WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE as BIN,
+            WINHTTP_WEB_SOCKET_CLOSE_BUFFER_TYPE as CLOSE,
+            WINHTTP_WEB_SOCKET_UTF8_FRAGMENT_BUFFER_TYPE as TEXT_FRAG,
+            WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE as TEXT,
+        };
+        let ty = status.eBufferType;
+        if ty == CLOSE {
+            self.state().recv_busy = false;
+            return self.on_peer_close();
+        }
         let waiters = {
-            let mut guard = lock(&self.state);
+            let mut guard = self.state();
             let s = &mut *guard;
             s.recv_busy = false;
-            let data = s.recv_buf.as_deref().map_or(&[][..], |b| &b[..n.min(b.len())]);
-            let text = matches!(
-                status.eBufferType,
-                WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE | WINHTTP_WEB_SOCKET_UTF8_FRAGMENT_BUFFER_TYPE
-            );
-            match status.eBufferType {
-                WINHTTP_WEB_SOCKET_UTF8_FRAGMENT_BUFFER_TYPE | WINHTTP_WEB_SOCKET_BINARY_FRAGMENT_BUFFER_TYPE => {
+            let n = status.dwBytesTransferred as usize;
+            let data = s
+                .recv_buf
+                .as_deref()
+                .map_or(&[][..], |b| &b[..n.min(b.len())]);
+            let text = matches!(ty, TEXT | TEXT_FRAG);
+            match ty {
+                TEXT_FRAG | BIN_FRAG => {
                     s.partial
                         .get_or_insert_with(|| (text, BytesMut::new()))
                         .1
                         .extend_from_slice(data);
                     Vec::new()
                 }
-                WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE | WINHTTP_WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE => {
+                TEXT | BIN => {
                     let (text, payload) = match s.partial.take() {
                         Some((t, mut acc)) => {
                             acc.extend_from_slice(data);
@@ -528,18 +520,14 @@ impl WsShared {
                     }));
                     std::mem::take(&mut s.recv_waiters)
                 }
-                _ if is_close => Vec::new(),
                 other => {
-                    s.error
-                        .get_or_insert_with(|| NetError::Protocol(format!("unknown websocket buffer type {other}")));
+                    s.error.get_or_insert_with(|| {
+                        NetError::Protocol(format!("unknown websocket buffer type {other}"))
+                    });
                     std::mem::take(&mut s.recv_waiters)
                 }
             }
         };
-        if is_close {
-            self.on_peer_close();
-            return;
-        }
         wake_all(waiters);
         self.pump_recv();
     }
@@ -548,26 +536,28 @@ impl WsShared {
         let mut code = 0u16;
         let mut reason = [0u8; MAX_CLOSE_REASON];
         let mut len = 0u32;
-        let rc = self.socket().and_then(|g| {
+        let rc = self.socket.get().and_then(|g| {
             g.call(|h| {
                 // SAFETY: out-buffers valid for the call.
                 unsafe {
-                    WinHttpWebSocketQueryCloseStatus(
+                    wh::WinHttpWebSocketQueryCloseStatus(
                         h,
-                        &mut code,
+                        &raw mut code,
                         reason.as_mut_ptr().cast(),
                         reason.len() as u32,
-                        &mut len,
+                        &raw mut len,
                     )
                 }
             })
         });
         let close = (rc == Some(0)).then(|| {
-            let why = String::from_utf8_lossy(&reason[..(len as usize).min(reason.len())]).into_owned();
-            (code, why)
+            (
+                code,
+                String::from_utf8_lossy(&reason[..(len as usize).min(reason.len())]).into_owned(),
+            )
         });
         let waiters = {
-            let mut s = lock(&self.state);
+            let mut s = self.state();
             if !s.peer_closed {
                 s.peer_closed = true;
                 s.partial = None;
@@ -579,42 +569,35 @@ impl WsShared {
         self.teardown_if_dropped();
     }
 
-    fn wake_receivers(&self) {
-        let waiters = std::mem::take(&mut lock(&self.state).recv_waiters);
-        wake_all(waiters);
-    }
-
     fn on_error(&self, h: Hinternet, info: *const c_void) {
-        let is_socket = self.socket().is_some_and(|g| g.raw() == h);
+        let is_socket = self.socket.get().is_some_and(|g| g.raw() == h);
         if !is_socket {
-            let err = if info.is_null() {
-                NetError::io("WinHTTP websocket upgrade failed")
-            } else {
-                // SAFETY: request handles pass a WINHTTP_ASYNC_RESULT.
-                let r = unsafe { &*info.cast::<WINHTTP_ASYNC_RESULT>() };
-                ffi::map_error(ffi::api_name(r.dwResult), r.dwError)
-            };
-            return self.fail_upgrade(err);
+            // SAFETY: request handles pass a WINHTTP_ASYNC_RESULT.
+            return self.fail_upgrade(unsafe { ffi::async_error(info) });
         }
         let (op, err) = if info.is_null() {
-            (-1, NetError::io("WinHTTP websocket error"))
+            (-1, NetError::backend("WinHTTP", 0, "websocket error"))
         } else {
             // SAFETY: websocket handles pass a WINHTTP_WEB_SOCKET_ASYNC_RESULT.
-            let r = unsafe { &*info.cast::<WINHTTP_WEB_SOCKET_ASYNC_RESULT>() };
+            let r = unsafe { &*info.cast::<wh::WINHTTP_WEB_SOCKET_ASYNC_RESULT>() };
             let api = match r.Operation {
-                WINHTTP_WEB_SOCKET_SEND_OPERATION => "WinHttpWebSocketSend",
-                WINHTTP_WEB_SOCKET_RECEIVE_OPERATION => "WinHttpWebSocketReceive",
-                WINHTTP_WEB_SOCKET_CLOSE_OPERATION => "WinHttpWebSocketClose",
+                wh::WINHTTP_WEB_SOCKET_SEND_OPERATION => "WinHttpWebSocketSend",
+                wh::WINHTTP_WEB_SOCKET_RECEIVE_OPERATION => "WinHttpWebSocketReceive",
+                wh::WINHTTP_WEB_SOCKET_CLOSE_OPERATION => "WinHttpWebSocketClose",
                 _ => "WinHttpWebSocketShutdown",
             };
             (r.Operation, ffi::map_error(api, r.AsyncResult.dwError))
         };
-        lock(&self.state).error.get_or_insert_with(|| err.clone());
-        if op == WINHTTP_WEB_SOCKET_RECEIVE_OPERATION {
+        if op == wh::WINHTTP_WEB_SOCKET_RECEIVE_OPERATION {
             self.recv_failed(err);
         } else {
             // Receivers observe `error`; an in-flight receive completes on its own.
-            self.wake_receivers();
+            let waiters = {
+                let mut s = self.state();
+                s.error.get_or_insert_with(|| err.clone());
+                std::mem::take(&mut s.recv_waiters)
+            };
+            wake_all(waiters);
             self.send_finished(Err(err));
         }
     }
@@ -622,13 +605,14 @@ impl WsShared {
     // —— teardown ——
 
     fn on_drop(&self) {
-        lock(&self.state).dropped = true;
-        self.wake_receivers();
+        self.dropped.store(true, Ordering::Release);
+        let waiters = std::mem::take(&mut self.state().recv_waiters);
+        wake_all(waiters);
         self.teardown();
     }
 
     fn teardown_if_dropped(&self) {
-        if lock(&self.state).dropped {
+        if self.dropped.load(Ordering::Acquire) {
             self.teardown();
         }
     }
@@ -636,9 +620,11 @@ impl WsShared {
     /// After drop: send a close frame if the connection is still healthy
     /// (never waiting for the peer), then close the handle.
     fn teardown(&self) {
-        let Some(socket) = self.socket() else { return };
+        let Some(socket) = self.socket.get() else {
+            return;
+        };
         let shutdown = {
-            let mut s = lock(&self.state);
+            let mut s = self.state();
             if s.send != SendOp::Idle {
                 return; // the in-flight op's completion calls back here
             }
@@ -659,40 +645,53 @@ impl WsShared {
 }
 
 impl PlatformWebSocket {
-    pub async fn send(&self, message: WsMessage) -> Result<(), NetError> {
+    /// Send one message (one send in flight at a time; later sends queue).
+    pub(crate) async fn send(&self, message: WsMessage) -> Result<(), NetError> {
         let (ty, payload) = match message {
-            WsMessage::Text(b) => (WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE, b),
-            WsMessage::Binary(b) => (WINHTTP_WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE, b),
-            WsMessage::Close(close) => {
-                let (code, reason) = close.unwrap_or((1000, String::new()));
-                return self.close(code, &reason).await;
-            }
+            WsMessage::Text(b) => (wh::WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE, b),
+            WsMessage::Binary(b) => (wh::WINHTTP_WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE, b),
+            // WinHTTP has no control-frame send: it answers pings and keeps
+            // the connection alive itself.
             WsMessage::Ping(_) | WsMessage::Pong(_) => {
                 return Err(NetError::Unsupported(
-                    "winhttp websocket: ping/pong are handled by the OS keepalive",
+                    "WinHTTP sends ping / pong frames itself",
+                ));
+            }
+            // The core routes Close to `close`.
+            _ => {
+                return Err(NetError::Invalid(
+                    "websocket close goes through close()".into(),
                 ));
             }
         };
         if u32::try_from(payload.len()).is_err() {
-            return Err(NetError::Invalid("websocket message of 4 GiB or more".into()));
+            return Err(NetError::Invalid(
+                "websocket message of 4 GiB or more".into(),
+            ));
         }
-        let rx = poll_fn(|cx| self.shared.poll_start_send(cx, SendOp::Data, ty, 0, &payload)).await?;
-        rx.await
+        let rx = poll_fn(|cx| {
+            self.shared
+                .poll_start_send(cx, SendOp::Data, ty, 0, &payload)
+        })
+        .await?;
+        finished(rx).await
     }
 
-    pub async fn recv(&self) -> Result<WsMessage, NetError> {
+    /// Next data or close message.
+    pub(crate) async fn recv(&self) -> Result<WsMessage, NetError> {
         poll_fn(|cx| self.shared.poll_recv(cx)).await
     }
 
-    pub async fn close(&self, code: u16, reason: &str) -> Result<(), NetError> {
-        if reason.len() > MAX_CLOSE_REASON {
-            return Err(NetError::Invalid(format!(
-                "websocket close reason longer than {MAX_CLOSE_REASON} bytes"
-            )));
-        }
+    /// Close handshake (waits for the peer's close frame); `code` / `reason`
+    /// are validated by the core.
+    pub(crate) async fn close(&self, code: u16, reason: &str) -> Result<(), NetError> {
         let reason = Bytes::copy_from_slice(reason.as_bytes());
-        let rx = poll_fn(|cx| self.shared.poll_start_send(cx, SendOp::Close, 0, code, &reason)).await?;
-        rx.await
+        let rx = poll_fn(|cx| {
+            self.shared
+                .poll_start_send(cx, SendOp::Close, 0, code, &reason)
+        })
+        .await?;
+        finished(rx).await
     }
 }
 
@@ -709,39 +708,49 @@ impl Drop for PlatformWebSocket {
     }
 }
 
-unsafe extern "system" fn callback(h: Hinternet, context: usize, status: u32, info: *mut c_void, _len: u32) {
+unsafe extern "system" fn callback(
+    h: Hinternet,
+    context: usize,
+    status: u32,
+    info: *mut c_void,
+    len: u32,
+) {
     if context == 0 {
         return;
     }
-    if status == WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING {
-        // SAFETY: each handle (upgrade request, socket) holds one lease set as
+    if status == wh::WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING {
+        // SAFETY: each handle (upgrade request, socket) holds one lend set as
         // its context; HANDLE_CLOSING is its last notification.
-        drop(unsafe { ArcCtx::from_raw(context as *mut WsShared) }.reclaim());
+        drop(unsafe { ffi::reclaim::<WsShared>(context) });
         return;
     }
-    // SAFETY: lease live until this handle's HANDLE_CLOSING.
-    let shared: Arc<WsShared> = unsafe { ffi::clone_lease(context) };
+    // SAFETY: the lend is live until this handle's HANDLE_CLOSING.
+    let shared = unsafe { ffi::borrow::<WsShared>(context) };
     match status {
-        WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE => shared.on_upgrade_sent(),
-        WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE => shared.on_upgrade_headers(),
-        WINHTTP_CALLBACK_STATUS_READ_COMPLETE if !info.is_null() => {
+        wh::WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE => shared.on_upgrade_sent(),
+        wh::WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE => shared.on_upgrade_headers(),
+        wh::WINHTTP_CALLBACK_STATUS_READ_COMPLETE if !info.is_null() => {
             // SAFETY: websocket READ_COMPLETE passes a WINHTTP_WEB_SOCKET_STATUS.
-            let st = unsafe { info.cast::<WINHTTP_WEB_SOCKET_STATUS>().read_unaligned() };
+            let st = unsafe {
+                info.cast::<wh::WINHTTP_WEB_SOCKET_STATUS>()
+                    .read_unaligned()
+            };
             shared.on_read(st);
         }
-        WINHTTP_CALLBACK_STATUS_WRITE_COMPLETE
-        | WINHTTP_CALLBACK_STATUS_CLOSE_COMPLETE
-        | WINHTTP_CALLBACK_STATUS_SHUTDOWN_COMPLETE => shared.send_finished(Ok(())),
-        WINHTTP_CALLBACK_STATUS_SECURE_FAILURE => {
-            let flags = if info.is_null() {
-                0
-            } else {
-                // SAFETY: SECURE_FAILURE passes a DWORD of flags.
-                unsafe { info.cast::<u32>().read_unaligned() }
-            };
-            shared.fail_upgrade(ffi::secure_failure(flags));
+        wh::WINHTTP_CALLBACK_STATUS_WRITE_COMPLETE
+        | wh::WINHTTP_CALLBACK_STATUS_CLOSE_COMPLETE
+        | wh::WINHTTP_CALLBACK_STATUS_SHUTDOWN_COMPLETE => shared.send_finished(Ok(())),
+        wh::WINHTTP_CALLBACK_STATUS_SECURE_FAILURE => {
+            // SAFETY: SECURE_FAILURE passes a DWORD of flags.
+            shared.fail_upgrade(unsafe { ffi::secure_failure(info) });
         }
-        WINHTTP_CALLBACK_STATUS_REQUEST_ERROR => shared.on_error(h, info),
+        wh::WINHTTP_CALLBACK_STATUS_REQUEST_ERROR => shared.on_error(h, info),
+        wh::WINHTTP_CALLBACK_STATUS_REDIRECT => {
+            if let Some(origin) = &shared.strip_origin {
+                // SAFETY: REDIRECT passes the new URL (`len` UTF-16 units).
+                unsafe { origin.on_redirect(&shared.upgrade, info.cast(), len) };
+            }
+        }
         _ => {}
     }
 }
