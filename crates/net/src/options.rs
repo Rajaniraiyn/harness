@@ -1,9 +1,13 @@
-//! Client / request options — portable fields always; platform fields layered via `cfg`.
+//! Client options — portable fields plus one [`crate::os`] struct per target.
 
 use std::borrow::Cow;
 use std::time::Duration;
 
 use crate::reactor::{DEFAULT_HIGH_WATER, DEFAULT_LOW_WATER};
+
+/// Compat path for the Windows backend.
+#[cfg(windows)]
+pub(crate) use crate::os::windows::WinAutologon;
 
 /// How the client should treat HTTP caches.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -45,13 +49,13 @@ pub enum HttpVersionPref {
 }
 
 /// Session-level options shared by every request on a [`crate::Client`].
-///
-/// Common knobs are portable. Platform-specific fields are layered on this
-/// same struct behind `cfg` so they compile out on other targets.
 #[derive(Debug, Clone)]
 pub struct ClientOptions {
+    /// Prefix for request URLs that have no scheme.
     pub base_url: Option<String>,
+    /// Validated in [`crate::ClientBuilder::build`].
     pub user_agent: Option<String>,
+    /// Validated in [`crate::ClientBuilder::build`]; applied unless the request sets the header.
     pub default_headers: Vec<(String, String)>,
     pub caching: CachingBehavior,
     pub proxy: ProxyOptions,
@@ -60,54 +64,21 @@ pub struct ClientOptions {
     pub use_cookies: bool,
     pub follow_redirects: bool,
     pub request_timeout: Option<Duration>,
+    /// Hard cap on *buffered, unread* body bytes; exceeding it fails the body
+    /// and cancels the transfer.
     pub max_response_buffer: Option<u64>,
     /// Skip TLS verification — explicit escape hatch only.
     pub insecure_skip_verify: bool,
     /// BodyStream high-water mark in bytes (backpressure). `0` = unbounded.
     pub body_high_water: usize,
-    /// Resume / unpause when buffered bytes fall to this level.
+    /// Resume when buffered bytes fall to this level (clamped below high-water).
     pub body_low_water: usize,
     /// Shared HTTP version preference (mapped per OS).
     pub http_version: HttpVersionPref,
     /// Scheduling class for network-transfer workers / Apple session queue.
-    /// Default [`qos::Qos::Utility`] — see crate README “network transfer” QoS.
     pub network_qos: qos::Qos,
-
-    // —— Apple ——
-    #[cfg(target_vendor = "apple")]
-    pub http_maximum_connections_per_host: usize,
-    #[cfg(target_vendor = "apple")]
-    pub waits_for_connectivity: bool,
-    #[cfg(target_vendor = "apple")]
-    pub allows_expensive_network_access: bool,
-
-    // —— Windows ——
-    #[cfg(windows)]
-    pub enable_http2: bool,
-    #[cfg(windows)]
-    pub automatic_decompression: bool,
-    #[cfg(windows)]
-    pub autologon_policy: WinAutologon,
-
-    // —— Linux (libcurl) ——
-    #[cfg(all(target_os = "linux", not(target_os = "android")))]
-    pub tcp_keepalive: bool,
-    #[cfg(all(target_os = "linux", not(target_os = "android")))]
-    pub max_connects: Option<u32>,
-
-    // —— Android ——
-    #[cfg(target_os = "android")]
-    pub traffic_stats_tag: Option<i32>,
-}
-
-#[cfg(windows)]
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-#[repr(u8)]
-pub enum WinAutologon {
-    #[default]
-    SecurityLevelMedium = 0,
-    Never = 1,
-    Always = 2,
+    /// Current target's OS knobs (see [`crate::os`]).
+    pub platform: crate::os::PlatformClientOptions,
 }
 
 impl Default for ClientOptions {
@@ -128,28 +99,7 @@ impl Default for ClientOptions {
             body_low_water: DEFAULT_LOW_WATER,
             http_version: HttpVersionPref::Auto,
             network_qos: qos::Qos::Utility,
-
-            #[cfg(target_vendor = "apple")]
-            http_maximum_connections_per_host: 6,
-            #[cfg(target_vendor = "apple")]
-            waits_for_connectivity: false,
-            #[cfg(target_vendor = "apple")]
-            allows_expensive_network_access: true,
-
-            #[cfg(windows)]
-            enable_http2: true,
-            #[cfg(windows)]
-            automatic_decompression: true,
-            #[cfg(windows)]
-            autologon_policy: WinAutologon::default(),
-
-            #[cfg(all(target_os = "linux", not(target_os = "android")))]
-            tcp_keepalive: true,
-            #[cfg(all(target_os = "linux", not(target_os = "android")))]
-            max_connects: None,
-
-            #[cfg(target_os = "android")]
-            traffic_stats_tag: None,
+            platform: Default::default(),
         }
     }
 }

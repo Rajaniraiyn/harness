@@ -1,17 +1,13 @@
-//! Linux: thin steal pool + epoll (io_uring-ready seam). Not used on Android.
+//! Linux: lazy thread pool + futex park + epoll reactor + timerfd driver.
 
 mod park;
 mod reactor;
-mod timer;
-
 #[path = "../work_steal.rs"]
 mod steal;
+#[path = "../timerfd.rs"]
+mod timer;
 
 pub use park::OsPark;
 pub use reactor::{IoRegistration, RawIo};
-pub use steal::{PlatformBuilder, PlatformRuntime, spawn_blocking_os, spawn_os};
+pub use steal::{PlatformBuilder, PlatformRuntime};
 pub use timer::Timer;
-
-pub mod raw {
-    pub use super::steal::{StealPool, pool_stats};
-}

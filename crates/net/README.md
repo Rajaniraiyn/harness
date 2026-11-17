@@ -6,24 +6,38 @@ OS-native HTTP / WebSocket client. Default builds stay on system stacks — no r
 |--------|--------|--------|
 | Apple | `NSURLSession` | H2/H3 prefs, cookies, proxy, `networkServiceType` ← `network_qos` |
 | Windows | WinHTTP | Lazy session, connect-handle cache, Auto H2+H3 |
-| Linux | `dlopen` libcurl | Lazy multi reactor thread, share DNS/SSL/cookie |
-| Android | HttpEngine / Cronet JNI | Shared worker pool; optional `android-dataplane` |
+| Linux | `dlopen` libcurl | One multi + reactor thread per client (HTTP and WebSocket), share SSL/cookie |
+| Android | HttpEngine JNI (DEX shim) → `HttpURLConnection` fallback | Shared worker pool; no WebSocket (no OS client) |
 
 ## Features (no regressions)
 
 - **SSE** — portable `Response::events()` / `SseStream` over `BodyStream` on every OS.
 - **HTTP/2 / HTTP/3** — wired where the OS stack allows (`http_version` Auto/Http3).
-- **WebSocket** — kept on all backends; Win/Linux use one worker per connection (not per frame).
+- **WebSocket** — Apple, Windows, Linux (curl ≥ 7.86). Android returns `NetError::Unsupported`.
+- **Cancellation** — dropping the `send` future, the `Response` or its `BodyStream` cancels the OS transfer.
+- **Backpressure** — `body_high_water` / `body_low_water` pause / resume the OS read.
+
+## OS-specific knobs
+
+One pattern on every target (mirrors `rt::Builder::platform`):
+
+```rust
+let client = net::Client::builder()
+    .platform(|p| p.tcp_keepalive(false)) // net::os::linux::ClientOptions on Linux
+    .build()?;
+let req = net::Request::get(url)
+    .options(net::RequestOptions::new().platform(|p| p.forbid_reuse(true)));
+```
+
+`net::os::{apple, windows, linux, android}` hold the per-target `ClientOptions` / `RequestOptions`.
 
 ## Binary size
 
-Default features: **no** rustls / hyper / tokio. Android rustls only with:
+No rustls / hyper / tokio on any target.
 
-```toml
-net = { version = "0.1", features = ["android-dataplane"] }
-```
+## Android shim
 
-That path serves HTTP/1.1 over rustls. **HTTP/3 and WebSocket always fall back to HttpEngine.**
+`build.rs` compiles `Shim.java` with the local SDK (`ANDROID_HOME` + `javac`), or copies `NET_ANDROID_DEX=/path/shim.dex`. Without either it warns and builds without HttpEngine (requests use `HttpURLConnection`). It never downloads anything.
 
 ## Network-transfer QoS
 
@@ -38,8 +52,8 @@ Prefer `Utility` for background sync, `UserInitiated` for user-visible fetches.
 
 | Behavior | Apple | Windows / Linux |
 |----------|-------|-----------------|
-| `Off` (default) | ephemeral / reload | `Cache-Control: no-cache` |
-| `BestEffort` | shared URL cache + protocol policy | omit forced no-cache (server/CDN) |
+| `Off` (default) | ephemeral / reload | no client cache (curl has none) |
+| `BestEffort` | shared URL cache + protocol policy | same as `Off` on Linux |
 
 ## Cold start
 
@@ -47,7 +61,7 @@ Prefer `Utility` for background sync, `UserInitiated` for user-visible fetches.
 
 ## Ownership
 
-FFI callback contexts use workspace `lease::{ArcCtx, BoxCtx}` — one named lease across WinHTTP / curl / JNI, not ad-hoc `into_raw` pairs. OS handles keep `Drop` wrappers (`PlatformClient`, `WsHandles`, curl easy freelist).
+FFI callback contexts use workspace `lease` (WinHTTP / JNI) or an owned box keyed by transfer id (curl). OS handles keep `Drop` wrappers.
 
 ## Parallelism & concurrency
 
@@ -80,6 +94,6 @@ See `examples/rt_parallel.rs`. Tune Apple host parallelism with `http_maximum_co
 
 **Backend notes under load**
 
-- Apple: many tasks in flight; delegate queue is bounded-concurrent (`pending` is mutexed).
+- Apple: many tasks in flight; one serial delegate queue keeps per-task data ordered.
 - Windows: connect-handle cache is exclusive per host:port for the life of a transfer (parallel same-host opens extra connects; H2 mux is per-request handle).
 - Android: HttpEngine + worker pool are process-wide; prefer not mixing cookie on/off across concurrent clients on one JVM.

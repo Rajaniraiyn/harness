@@ -1,25 +1,41 @@
-//! Server-Sent Events — cursor scan (no full-buffer UTF-8 reparse each poll).
+//! Server-Sent Events, parsed per the WHATWG HTML "event stream" rules:
+//!
+//! - lines end in CRLF, LF or CR (mixed allowed; a CR split from its LF
+//!   across chunks is handled); one leading UTF-8 BOM is stripped;
+//! - `:` lines are comments; `field: value` strips one leading space; a line
+//!   without `:` is a field with an empty value; unknown fields are ignored;
+//! - `data` lines join with `\n`; a blank line dispatches, but only when the
+//!   data buffer is non-empty; `event` resets after each dispatch;
+//! - `id` (ignored if it contains NUL) persists as the last event id;
+//! - `retry` is honoured only when all ASCII digits;
+//! - an unterminated event at end of stream is discarded.
+//!
+//! Memory is bounded: a single line or event larger than the configured
+//! limit fails with [`NetError::Protocol`].
 
+use std::collections::VecDeque;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use bytes::{Bytes, BytesMut};
 use futures_core::Stream;
 
-use crate::byte_search::{find_byte, is_ascii_whitespace_bytes};
 use crate::codec::FrameDecoder;
 use crate::error::NetError;
 use crate::reactor::BodyStream;
 
-/// Compact when consumed prefix is at least this many bytes.
-const COMPACT_MIN: usize = 4 * 1024;
+/// Default cap on a single line / event payload.
+pub const DEFAULT_MAX_EVENT_BYTES: usize = 1024 * 1024;
 
 /// Parsed Server-Sent Event.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SseEvent {
+    /// Last event id in effect for this event (`None` when empty).
     pub id: Option<String>,
+    /// `event` field; `None` means the default type `"message"`.
     pub event: Option<String>,
     pub data: Bytes,
+    /// `retry` value (ms) seen since the previous dispatch, if any.
     pub retry: Option<u64>,
 }
 
@@ -27,6 +43,12 @@ impl SseEvent {
     #[inline]
     pub fn data_str(&self) -> Result<&str, NetError> {
         std::str::from_utf8(&self.data).map_err(|e| NetError::Protocol(e.to_string()))
+    }
+
+    /// Event type with the spec default applied.
+    #[inline]
+    pub fn event_type(&self) -> &str {
+        self.event.as_deref().unwrap_or("message")
     }
 }
 
@@ -37,179 +59,226 @@ impl AsRef<[u8]> for SseEvent {
     }
 }
 
-/// Byte buffer with a scan cursor — only new bytes are searched for frame ends.
-#[derive(Debug, Default)]
-struct SseBuf {
-    bytes: BytesMut,
-    /// Start of the incomplete frame (after previously consumed events).
-    start: usize,
-    /// First unsearched offset for the delimiter (relative to `bytes`).
-    scan: usize,
+/// Incremental SSE [`FrameDecoder`] over raw chunks (no async).
+#[derive(Debug)]
+pub struct SseDecoder {
+    max: usize,
+    /// Partial line carried across chunks.
+    line: BytesMut,
+    /// Previous chunk ended in CR: a leading LF belongs to that line ending.
+    skip_lf: bool,
+    /// Still at stream start (BOM may follow).
+    at_start: bool,
+    data: BytesMut,
+    event: Option<String>,
+    last_id: String,
+    retry: Option<u64>,
+    pending_retry: Option<u64>,
 }
 
-impl SseBuf {
-    #[inline]
-    fn extend(&mut self, chunk: &[u8]) {
-        self.bytes.extend_from_slice(chunk);
+impl Default for SseDecoder {
+    fn default() -> Self {
+        Self::with_max_event_bytes(DEFAULT_MAX_EVENT_BYTES)
     }
+}
 
-    #[inline]
-    fn is_empty(&self) -> bool {
-        self.start >= self.bytes.len()
-    }
-
-    #[inline]
-    fn clear(&mut self) {
-        self.bytes.clear();
-        self.start = 0;
-        self.scan = 0;
-    }
-
-    fn compact_if_needed(&mut self) {
-        if self.start >= COMPACT_MIN && self.start * 2 >= self.bytes.len() {
-            let _ = self.bytes.split_to(self.start);
-            self.scan = self.scan.saturating_sub(self.start);
-            self.start = 0;
+impl SseDecoder {
+    /// Decoder that rejects lines / events above `max` bytes.
+    pub fn with_max_event_bytes(max: usize) -> Self {
+        Self {
+            max: max.max(1),
+            line: BytesMut::new(),
+            skip_lf: false,
+            at_start: true,
+            data: BytesMut::new(),
+            event: None,
+            last_id: String::new(),
+            retry: None,
+            pending_retry: None,
         }
     }
 
-    fn take_event(&mut self) -> Result<Option<SseEvent>, NetError> {
-        loop {
-            let Some((rel, delim)) = find_frame_end(&self.bytes[self.scan..]) else {
-                // Overlap so a split `\n` | `\n` or `\r\n` | `\r\n` still matches.
-                if self.bytes.len() > self.scan {
-                    self.scan = self.bytes.len().saturating_sub(3).max(self.start);
-                }
-                return Ok(None);
-            };
-            let end = self.scan + rel;
-            let frame = &self.bytes[self.start..end];
-            let event = parse_frame_bytes(frame)?;
-            self.start = end + delim;
-            self.scan = self.start;
-            self.compact_if_needed();
-            if let Some(event) = event {
-                return Ok(Some(event));
+    /// Current last-event-id (send as `Last-Event-ID` when reconnecting).
+    pub fn last_event_id(&self) -> &str {
+        &self.last_id
+    }
+
+    /// Latest valid `retry` (reconnection time, ms).
+    pub fn retry(&self) -> Option<u64> {
+        self.retry
+    }
+
+    fn feed(&mut self, mut chunk: &[u8], out: &mut Vec<SseEvent>) -> Result<(), NetError> {
+        if self.skip_lf && !chunk.is_empty() {
+            self.skip_lf = false;
+            if chunk[0] == b'\n' {
+                chunk = &chunk[1..];
             }
         }
+        if self.at_start {
+            // Buffer until we can tell whether the stream starts with a BOM.
+            self.line.extend_from_slice(chunk);
+            const BOM: &[u8] = b"\xEF\xBB\xBF";
+            if self.line.len() < BOM.len() && BOM.starts_with(&self.line) {
+                return Ok(());
+            }
+            self.at_start = false;
+            let buf = self.line.split();
+            let buf = buf.strip_prefix(BOM).unwrap_or(&buf);
+            return self.feed(buf, out);
+        }
+        while let Some(i) = memchr::memchr2(b'\n', b'\r', chunk) {
+            let end = &chunk[..i];
+            if self.line.is_empty() {
+                self.line_done(end, out)?;
+            } else {
+                self.check_len(self.line.len() + end.len())?;
+                self.line.extend_from_slice(end);
+                let line = self.line.split();
+                self.line_done(&line, out)?;
+            }
+            if chunk[i] == b'\r' {
+                match chunk.get(i + 1) {
+                    Some(b'\n') => chunk = &chunk[i + 2..],
+                    Some(_) => chunk = &chunk[i + 1..],
+                    None => {
+                        self.skip_lf = true;
+                        chunk = &[];
+                    }
+                }
+            } else {
+                chunk = &chunk[i + 1..];
+            }
+        }
+        if !chunk.is_empty() {
+            self.check_len(self.line.len() + chunk.len())?;
+            self.line.extend_from_slice(chunk);
+        }
+        Ok(())
     }
 
-    fn finish_flush(&mut self) -> Result<Option<SseEvent>, NetError> {
-        if self.is_empty() {
-            return Ok(None);
+    fn check_len(&self, len: usize) -> Result<(), NetError> {
+        if len > self.max {
+            return Err(NetError::Protocol(format!(
+                "sse line exceeds {} bytes",
+                self.max
+            )));
         }
-        if !self.bytes[self.start..].ends_with(b"\n\n")
-            && !self.bytes[self.start..].ends_with(b"\r\n\r\n")
-        {
-            self.bytes.extend_from_slice(b"\n\n");
-        }
-        self.scan = self.start;
-        self.take_event()
-    }
-}
-
-/// Returns `(index_of_delimiter_start, delimiter_len)`.
-///
-/// Uses [`find_byte`] (arch SIMD / SWAR) to hop between `\n` candidates.
-#[inline]
-fn find_frame_end(hay: &[u8]) -> Option<(usize, usize)> {
-    let mut i = 0;
-    while i < hay.len() {
-        let rel = find_byte(&hay[i..], b'\n')?;
-        let idx = i + rel;
-        // `\r\n\r\n` — check when we landed on the first `\n` of a CRLF pair.
-        if idx >= 1
-            && hay[idx] == b'\n'
-            && hay[idx - 1] == b'\r'
-            && idx + 2 < hay.len()
-            && hay[idx + 1] == b'\r'
-            && hay[idx + 2] == b'\n'
-        {
-            return Some((idx - 1, 4));
-        }
-        // `\n\n`
-        if idx + 1 < hay.len() && hay[idx + 1] == b'\n' {
-            return Some((idx, 2));
-        }
-        i = idx + 1;
-    }
-    None
-}
-
-fn parse_frame_bytes(frame: &[u8]) -> Result<Option<SseEvent>, NetError> {
-    if is_ascii_whitespace_bytes(frame) {
-        return Ok(None);
-    }
-    let text = std::str::from_utf8(frame)
-        .map_err(|_| NetError::Protocol("sse frame is not utf-8".into()))?;
-    Ok(parse_frame(text))
-}
-
-fn parse_frame(frame: &str) -> Option<SseEvent> {
-    if frame.trim().is_empty() {
-        return None;
+        Ok(())
     }
 
-    let mut id = None;
-    let mut event = None;
-    let mut data = BytesMut::new();
-    let mut data_lines = 0usize;
-    let mut retry = None;
-
-    for line in frame.split('\n') {
-        let line = line.strip_suffix('\r').unwrap_or(line);
-        if line.is_empty() || line.starts_with(':') {
-            continue;
+    fn line_done(&mut self, line: &[u8], out: &mut Vec<SseEvent>) -> Result<(), NetError> {
+        if line.is_empty() {
+            self.dispatch(out);
+            return Ok(());
         }
-        let (field, value) = match line.split_once(':') {
-            Some((f, v)) => (f, v.strip_prefix(' ').unwrap_or(v)),
-            None => (line, ""),
+        if line[0] == b':' {
+            return Ok(());
+        }
+        let (field, value) = match memchr::memchr(b':', line) {
+            Some(c) => {
+                let v = &line[c + 1..];
+                (&line[..c], v.strip_prefix(b" ").unwrap_or(v))
+            }
+            None => (line, &[][..]),
         };
         match field {
-            "id" => id = Some(value.to_string()),
-            "event" => event = Some(value.to_string()),
-            "data" => {
-                if data_lines > 0 {
-                    data.extend_from_slice(b"\n");
+            b"event" => self.event = Some(String::from_utf8_lossy(value).into_owned()),
+            b"data" => {
+                if self.data.len() + value.len() + 1 > self.max {
+                    return Err(NetError::Protocol(format!(
+                        "sse event exceeds {} bytes",
+                        self.max
+                    )));
                 }
-                data.extend_from_slice(value.as_bytes());
-                data_lines += 1;
+                self.data.extend_from_slice(value);
+                self.data.extend_from_slice(b"\n");
             }
-            "retry" => {
-                if let Ok(ms) = value.parse() {
-                    retry = Some(ms);
-                }
+            b"id" if memchr::memchr(0, value).is_none() => {
+                self.last_id = String::from_utf8_lossy(value).into_owned();
+            }
+            b"retry" if !value.is_empty() && value.iter().all(u8::is_ascii_digit) => {
+                // Saturate absurd values instead of rejecting them.
+                let ms = std::str::from_utf8(value)
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(u64::MAX);
+                self.retry = Some(ms);
+                self.pending_retry = Some(ms);
             }
             _ => {}
         }
+        Ok(())
     }
 
-    if id.is_none() && event.is_none() && data_lines == 0 && retry.is_none() {
-        return None;
+    fn dispatch(&mut self, out: &mut Vec<SseEvent>) {
+        let event = self.event.take();
+        if self.data.is_empty() {
+            return;
+        }
+        let mut data = self.data.split();
+        data.truncate(data.len() - 1); // trailing LF
+        out.push(SseEvent {
+            id: (!self.last_id.is_empty()).then(|| self.last_id.clone()),
+            event,
+            data: data.freeze(),
+            retry: self.pending_retry.take(),
+        });
     }
 
-    Some(SseEvent {
-        id,
-        event,
-        data: data.freeze(),
-        retry,
-    })
+    /// End of stream: an unterminated event is discarded (per spec).
+    fn reset_pending(&mut self) {
+        self.line.clear();
+        self.data.clear();
+        self.event = None;
+        self.skip_lf = false;
+    }
+}
+
+impl FrameDecoder for SseDecoder {
+    type Frame = SseEvent;
+
+    fn push_into(&mut self, chunk: Bytes, out: &mut Vec<Self::Frame>) -> Result<(), NetError> {
+        self.feed(&chunk, out)
+    }
+
+    fn finish(&mut self) -> Result<Option<Self::Frame>, NetError> {
+        self.reset_pending();
+        Ok(None)
+    }
 }
 
 /// Incremental SSE decoder over a [`BodyStream`].
 #[derive(Debug)]
 pub struct SseStream {
     body: BodyStream,
-    buf: SseBuf,
+    decoder: SseDecoder,
+    ready: VecDeque<SseEvent>,
+    scratch: Vec<SseEvent>,
+    done: bool,
 }
 
 impl SseStream {
     #[inline]
     pub fn new(body: BodyStream) -> Self {
+        Self::with_decoder(body, SseDecoder::default())
+    }
+
+    #[inline]
+    pub fn with_decoder(body: BodyStream, decoder: SseDecoder) -> Self {
         Self {
             body,
-            buf: SseBuf::default(),
+            decoder,
+            ready: VecDeque::new(),
+            scratch: Vec::new(),
+            done: false,
         }
+    }
+
+    /// Decoder state (last event id / retry) for reconnect logic.
+    #[inline]
+    pub fn decoder(&self) -> &SseDecoder {
+        &self.decoder
     }
 }
 
@@ -218,26 +287,28 @@ impl Stream for SseStream {
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
-
         loop {
-            match this.buf.take_event() {
-                Ok(Some(event)) => return Poll::Ready(Some(Ok(event))),
-                Ok(None) => {}
-                Err(err) => return Poll::Ready(Some(Err(err))),
+            if let Some(ev) = this.ready.pop_front() {
+                return Poll::Ready(Some(Ok(ev)));
             }
-
+            if this.done {
+                return Poll::Ready(None);
+            }
             match Pin::new(&mut this.body).poll_next(cx) {
-                Poll::Ready(Some(Ok(chunk))) => this.buf.extend(&chunk),
-                Poll::Ready(Some(Err(err))) => return Poll::Ready(Some(Err(err))),
+                Poll::Ready(Some(Ok(chunk))) => {
+                    if let Err(e) = this.decoder.feed(&chunk, &mut this.scratch) {
+                        this.done = true;
+                        return Poll::Ready(Some(Err(e)));
+                    }
+                    this.ready.extend(this.scratch.drain(..));
+                }
+                Poll::Ready(Some(Err(e))) => {
+                    this.done = true;
+                    return Poll::Ready(Some(Err(e)));
+                }
                 Poll::Ready(None) => {
-                    return match this.buf.finish_flush() {
-                        Ok(Some(event)) => Poll::Ready(Some(Ok(event))),
-                        Ok(None) => {
-                            this.buf.clear();
-                            Poll::Ready(None)
-                        }
-                        Err(err) => Poll::Ready(Some(Err(err))),
-                    };
+                    this.decoder.reset_pending();
+                    this.done = true;
                 }
                 Poll::Pending => return Poll::Pending,
             }
@@ -245,158 +316,176 @@ impl Stream for SseStream {
     }
 }
 
-/// Incremental SSE [`FrameDecoder`] over raw chunks (no async).
-#[derive(Debug, Default)]
-pub struct SseDecoder {
-    buf: SseBuf,
-}
-
-impl FrameDecoder for SseDecoder {
-    type Frame = SseEvent;
-
-    fn push_into(&mut self, chunk: Bytes, out: &mut Vec<Self::Frame>) -> Result<(), NetError> {
-        self.buf.extend(&chunk);
-        while let Some(event) = self.buf.take_event()? {
-            out.push(event);
-        }
-        Ok(())
-    }
-
-    fn finish(&mut self) -> Result<Option<Self::Frame>, NetError> {
-        self.buf.finish_flush()
-    }
-}
-
-/// Decode a complete buffered SSE payload (tests / helpers).
+/// Decode a complete buffered SSE payload.
 pub fn parse_bytes(bytes: &Bytes) -> Result<Vec<SseEvent>, NetError> {
     let mut dec = SseDecoder::default();
-    let mut out = dec.push(bytes.clone())?;
-    if let Some(last) = dec.finish()? {
-        out.push(last);
-    }
+    let out = dec.push(bytes.clone())?;
+    dec.finish()?;
     Ok(out)
-}
-
-#[cfg(any(test, kani))]
-mod checks {
-    use super::*;
-
-    pub fn find_frame_end_lf() {
-        assert!(find_frame_end(b"data: x\n\n") == Some((7, 2)));
-        assert!(find_frame_end(b"a\r\n\r\n") == Some((1, 4)));
-        assert!(find_frame_end(b"no delim").is_none());
-    }
-
-    #[cfg(test)]
-    pub fn find_frame_end_sound(hay: &[u8]) {
-        if let Some((i, d)) = find_frame_end(hay) {
-            assert!(i + d <= hay.len());
-            match d {
-                2 => {
-                    assert!(hay[i] == b'\n' && hay[i + 1] == b'\n');
-                }
-                4 => {
-                    assert!(hay[i] == b'\r');
-                    assert!(hay[i + 1] == b'\n');
-                    assert!(hay[i + 2] == b'\r');
-                    assert!(hay[i + 3] == b'\n');
-                }
-                _ => panic!("unexpected delim len"),
-            }
-        }
-    }
-
-    #[cfg(test)]
-    pub fn parses_basic_event() {
-        let raw = Bytes::from_static(b"event: message\ndata: hello\ndata: world\n\n");
-        let events = parse_bytes(&raw).unwrap();
-        assert!(events.len() == 1);
-        assert!(events[0].event.as_deref() == Some("message"));
-        assert!(events[0].data.as_ref() == b"hello\nworld");
-    }
-
-    #[cfg(test)]
-    pub fn split_across_chunks() {
-        let mut dec = SseDecoder::default();
-        assert!(
-            dec.push(Bytes::from_static(b"data: he"))
-                .unwrap()
-                .is_empty()
-        );
-        assert!(dec.push(Bytes::from_static(b"llo\n")).unwrap().is_empty());
-        let frames = dec.push(Bytes::from_static(b"\n")).unwrap();
-        assert!(frames.len() == 1);
-        assert!(frames[0].data.as_ref() == b"hello");
-    }
-
-    #[cfg(test)]
-    pub fn crlf_frames() {
-        let events = parse_bytes(&Bytes::from_static(b"data: x\r\n\r\n")).unwrap();
-        assert!(events.len() == 1);
-        assert!(events[0].data.as_ref() == b"x");
-    }
-
-    #[cfg(test)]
-    pub fn ignores_comments_then_data() {
-        let events = parse_bytes(&Bytes::from_static(b": keep-alive\n\ndata: ok\n\n")).unwrap();
-        assert!(events.len() == 1);
-        assert!(events[0].data.as_ref() == b"ok");
-    }
-
-    #[cfg(test)]
-    pub fn frame_decoder_push() {
-        let mut dec = SseDecoder::default();
-        let frames = dec
-            .push(Bytes::from_static(b"data: a\n\ndata: b\n\n"))
-            .unwrap();
-        assert!(frames.len() == 2);
-        assert!(frames[0].data.as_ref() == b"a");
-        assert!(frames[1].data.as_ref() == b"b");
-    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::checks;
+    use super::*;
 
-    #[test]
-    fn parses_basic_event() {
-        checks::parses_basic_event();
+    fn parse(raw: &[u8]) -> Vec<SseEvent> {
+        parse_bytes(&Bytes::copy_from_slice(raw)).unwrap()
+    }
+
+    /// Feed `raw` split at every possible position; result must not change.
+    fn parse_split_everywhere(raw: &[u8]) -> Vec<SseEvent> {
+        let whole = parse(raw);
+        for cut in 0..=raw.len() {
+            let mut dec = SseDecoder::default();
+            let mut out = dec.push(Bytes::copy_from_slice(&raw[..cut])).unwrap();
+            out.extend(dec.push(Bytes::copy_from_slice(&raw[cut..])).unwrap());
+            assert_eq!(out, whole, "split at {cut}");
+        }
+        // Byte-at-a-time.
+        let mut dec = SseDecoder::default();
+        let mut out = Vec::new();
+        for b in raw {
+            dec.push_into(Bytes::copy_from_slice(&[*b]), &mut out)
+                .unwrap();
+        }
+        assert_eq!(out, whole, "byte-at-a-time");
+        whole
     }
 
     #[test]
-    fn find_frame_end_lf() {
-        checks::find_frame_end_lf();
-        checks::find_frame_end_sound(b"data: x\n\n");
-        checks::find_frame_end_sound(b"a\r\n\r\n");
-        checks::find_frame_end_sound(b"no delim");
+    fn basic_event_multi_data() {
+        let ev = parse_split_everywhere(b"event: message\ndata: hello\ndata: world\n\n");
+        assert_eq!(ev.len(), 1);
+        assert_eq!(ev[0].event.as_deref(), Some("message"));
+        assert_eq!(ev[0].data.as_ref(), b"hello\nworld");
     }
 
     #[test]
-    fn ignores_comments() {
-        checks::ignores_comments_then_data();
+    fn all_line_endings_and_mixed() {
+        for raw in [
+            &b"data: x\n\n"[..],
+            b"data: x\r\n\r\n",
+            b"data: x\r\r",
+            b"data: x\r\n\n",
+            b"data: x\n\r",
+            b"data: x\r\n\r",
+        ] {
+            let ev = parse_split_everywhere(raw);
+            assert_eq!(ev.len(), 1, "{raw:?}");
+            assert_eq!(ev[0].data.as_ref(), b"x");
+        }
+        let ev = parse_split_everywhere(b"data: a\rdata: b\r\ndata: c\n\r\n");
+        assert_eq!(ev.len(), 1);
+        assert_eq!(ev[0].data.as_ref(), b"a\nb\nc");
     }
 
     #[test]
-    fn frame_decoder_push() {
-        checks::frame_decoder_push();
+    fn cr_then_lf_across_chunks_is_one_line_end() {
+        let mut dec = SseDecoder::default();
+        assert!(
+            dec.push(Bytes::from_static(b"data: a\r"))
+                .unwrap()
+                .is_empty()
+        );
+        // LF completes the CRLF, not a blank line.
+        assert!(dec.push(Bytes::from_static(b"\n")).unwrap().is_empty());
+        let out = dec.push(Bytes::from_static(b"\n")).unwrap();
+        assert_eq!(out.len(), 1);
     }
 
     #[test]
-    fn split_across_chunks() {
-        checks::split_across_chunks();
+    fn bom_stripped_once() {
+        let ev = parse_split_everywhere(b"\xEF\xBB\xBFdata: a\n\n\xEF\xBB\xBFdata: b\n\n");
+        assert_eq!(ev.len(), 1);
+        assert_eq!(ev[0].data.as_ref(), b"a");
     }
 
     #[test]
-    fn crlf_frames() {
-        checks::crlf_frames();
+    fn fields_without_colon_space_and_comments() {
+        let ev = parse_split_everywhere(b": comment\ndata\ndata:x\ndata:  y\nfoo: bar\n\n");
+        assert_eq!(ev.len(), 1);
+        assert_eq!(ev[0].data.as_ref(), b"\nx\n y");
     }
-}
 
-#[cfg(kani)]
-mod verify {
-    #[kani::proof]
-    fn find_frame_end_lf() {
-        super::checks::find_frame_end_lf();
+    #[test]
+    fn no_dispatch_without_data_and_event_resets() {
+        let ev = parse_split_everywhere(b"event: a\n\ndata: 1\n\nevent: b\nid: 7\n\ndata: 2\n\n");
+        assert_eq!(ev.len(), 2);
+        assert_eq!(
+            ev[0].event, None,
+            "event from a data-less block must not leak"
+        );
+        assert_eq!(ev[0].id, None);
+        assert_eq!(ev[1].event, None);
+        assert_eq!(ev[1].id.as_deref(), Some("7"), "id persists");
+    }
+
+    #[test]
+    fn id_rules() {
+        let ev = parse(b"id: 1\ndata: a\n\ndata: b\n\nid\ndata: c\n\nid: x\0y\ndata: d\n\n");
+        let ids: Vec<_> = ev.iter().map(|e| e.id.clone()).collect();
+        assert_eq!(ids, [Some("1".into()), Some("1".into()), None, None]);
+    }
+
+    #[test]
+    fn retry_rules() {
+        let mut dec = SseDecoder::default();
+        let out = dec
+            .push(Bytes::from_static(
+                b"retry: 1500\n\nretry: 12a\ndata: a\n\nretry: 3000\ndata: b\n\n",
+            ))
+            .unwrap();
+        assert_eq!(out.len(), 2);
+        assert_eq!(
+            out[0].retry,
+            Some(1500),
+            "pending retry attaches to next event"
+        );
+        assert_eq!(out[1].retry, Some(3000));
+        assert_eq!(dec.retry(), Some(3000));
+    }
+
+    #[test]
+    fn unterminated_event_discarded_at_eof() {
+        assert!(parse(b"data: partial").is_empty());
+        assert_eq!(parse(b"data: a\n\ndata: partial\n").len(), 1);
+    }
+
+    #[test]
+    fn non_utf8_data_kept_verbatim() {
+        let ev = parse(b"event: caf\xe9\ndata: \xff\xfe\n\n");
+        assert_eq!(ev[0].data.as_ref(), b"\xff\xfe");
+        assert_eq!(ev[0].event.as_deref(), Some("caf\u{FFFD}"));
+    }
+
+    #[test]
+    fn line_without_terminator_is_capped() {
+        let mut dec = SseDecoder::with_max_event_bytes(16);
+        assert!(dec.push(Bytes::from_static(b"data: 0123456")).is_ok());
+        assert!(matches!(
+            dec.push(Bytes::from_static(b"789abcdef")),
+            Err(NetError::Protocol(_))
+        ));
+        let mut dec = SseDecoder::with_max_event_bytes(16);
+        assert!(matches!(
+            dec.push(Bytes::from_static(b"data: 0123456789\ndata: 0123456789\n")),
+            Err(NetError::Protocol(_))
+        ));
+    }
+
+    #[test]
+    fn stream_over_body() {
+        use std::task::Waker;
+        let (tx, rx) = BodyStream::pair();
+        let mut s = SseStream::new(rx);
+        let mut cx = Context::from_waker(Waker::noop());
+        tx.push_slice(b"data: a\n\ndata: b\r\n\r\nda");
+        tx.push_slice(b"ta: c\n\n");
+        tx.close();
+        let mut got = Vec::new();
+        while let Poll::Ready(Some(ev)) = Pin::new(&mut s).poll_next(&mut cx) {
+            got.push(ev.unwrap().data);
+        }
+        assert_eq!(got, [&b"a"[..], b"b", b"c"]);
     }
 }

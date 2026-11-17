@@ -1,4 +1,5 @@
-//! Windows: Thread Pool scheduler + IOCP reactor.
+//! Windows: Thread Pool scheduler + timers, `WaitOnAddress` park,
+//! `ProcessSocketNotifications` socket readiness.
 
 mod park;
 mod reactor;
@@ -8,8 +9,7 @@ mod tpool;
 pub use park::OsPark;
 pub use reactor::{IoRegistration, RawIo};
 pub use timer::Timer;
-pub use tpool::{PlatformBuilder, PlatformRuntime, spawn_blocking_os, spawn_os};
+pub use tpool::{PlatformBuilder, PlatformRuntime};
 
-pub mod raw {
-    pub use super::tpool::{ThreadPool, submit_work};
-}
+#[cfg(test)]
+mod tests;

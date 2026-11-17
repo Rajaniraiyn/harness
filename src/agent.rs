@@ -60,11 +60,12 @@ impl Agent {
         }
         let prompt = if interactive { "> " } else { "" };
         loop {
-            let Some(line) = editor.readline(prompt)? else {
-                if interactive {
-                    println!();
-                }
-                break;
+            let line = match editor.readline(prompt) {
+                Ok(Some(line)) => line,
+                Ok(None) => break,
+                // Ctrl+C abandons the current line, like a shell.
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err),
             };
             let line = line.trim();
             if line.is_empty() {

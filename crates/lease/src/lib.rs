@@ -7,6 +7,8 @@
 #![forbid(unsafe_op_in_unsafe_fn)]
 
 use std::fmt;
+use std::marker::PhantomData;
+use std::mem::ManuallyDrop;
 use std::ptr::NonNull;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicPtr, Ordering};
@@ -52,7 +54,9 @@ impl<T> ArcCtx<T> {
     /// Borrow without changing the strong count.
     ///
     /// # Safety
-    /// `ptr` must be a live lease; no concurrent reclaim.
+    /// `ptr` must be a live lease, and the caller-chosen `'a` must not outlive
+    /// it: no reclaim (on any thread) may happen while the reference is used.
+    /// Prefer [`borrow_fire`](Self::borrow_fire), which scopes the borrow.
     #[inline]
     pub unsafe fn as_ref<'a>(ptr: *const T) -> &'a T {
         // SAFETY: caller guarantees a live Arc allocation for `T`.
@@ -82,10 +86,10 @@ impl<T> ArcCtx<T> {
     /// Same as [`from_raw`](Self::from_raw).
     #[inline]
     pub unsafe fn borrow_fire(ptr: *mut T, f: impl FnOnce(&Arc<T>)) {
-        // SAFETY: from_raw then re-leak before returning to C.
-        let arc = unsafe { Arc::from_raw(ptr) };
+        // SAFETY: caller guarantees a live lease. `ManuallyDrop` never releases
+        // the borrowed strong count, even if `f` unwinds.
+        let arc = ManuallyDrop::new(unsafe { Arc::from_raw(ptr) });
         f(&arc);
-        let _ = Arc::into_raw(arc);
     }
 }
 
@@ -154,8 +158,11 @@ impl<T: ?Sized> Drop for BoxCtx<T> {
 }
 
 /// Exactly-once reclaim (callback **or** Drop).
+///
+/// Auto traits follow `Arc<T>` (`Send`/`Sync` only when `T: Send + Sync`).
 pub struct ExclusiveArc<T> {
     ptr: AtomicPtr<T>,
+    _owns: PhantomData<Arc<T>>,
 }
 
 impl<T> fmt::Debug for ExclusiveArc<T> {
@@ -172,6 +179,7 @@ impl<T> ExclusiveArc<T> {
     pub fn leak(arc: Arc<T>) -> Self {
         Self {
             ptr: AtomicPtr::new(ArcCtx::leak(arc)),
+            _owns: PhantomData,
         }
     }
 
@@ -250,15 +258,27 @@ mod checks {
         drop(unsafe { ArcCtx::from_raw(ptr) }.reclaim());
     }
 
-    #[cfg(kani)]
-    pub fn ffi_recurring_then_owner_reclaim() {
+    pub fn ffi_recurring_then_owner_reclaim(fires: u8) {
         let ptr = ArcCtx::leak(Arc::new(1u8));
-        for _ in 0..3u8 {
+        for _ in 0..fires {
             unsafe {
                 ArcCtx::borrow_fire(ptr, |_| {});
             }
         }
-        drop(unsafe { ArcCtx::from_raw(ptr) }.reclaim());
+        let arc = unsafe { ArcCtx::from_raw(ptr) }.reclaim();
+        assert!(Arc::strong_count(&arc) == 1);
+    }
+
+    /// A panicking callback must not release the leased strong count.
+    #[cfg(test)]
+    pub fn borrow_fire_unwind_keeps_lease() {
+        let ptr = ArcCtx::leak(Arc::new(5u32));
+        let r = std::panic::catch_unwind(|| unsafe {
+            ArcCtx::borrow_fire(ptr, |_| panic!("callback"));
+        });
+        assert!(r.is_err());
+        let arc = unsafe { ArcCtx::from_raw(ptr) }.reclaim();
+        assert!(Arc::strong_count(&arc) == 1 && *arc == 5);
     }
 
     pub fn box_leak_reclaim_once() {
@@ -309,6 +329,23 @@ mod tests {
     }
 
     #[test]
+    fn recurring_then_reclaim() {
+        checks::ffi_recurring_then_owner_reclaim(3);
+    }
+
+    #[test]
+    fn borrow_fire_unwind_safe() {
+        checks::borrow_fire_unwind_keeps_lease();
+    }
+
+    #[test]
+    fn exclusive_arc_auto_traits_follow_arc() {
+        fn send_sync<T: Send + Sync>() {}
+        send_sync::<super::ExclusiveArc<u32>>();
+        // `ExclusiveArc<Rc<_>>: !Send` is enforced by `PhantomData<Arc<T>>`.
+    }
+
+    #[test]
     fn box_leak_reclaim_drops_once() {
         checks::box_leak_reclaim_once();
     }
@@ -335,8 +372,11 @@ mod verify {
     }
 
     #[kani::proof]
+    #[kani::unwind(5)]
     fn ffi_recurring_owner_reclaims() {
-        checks::ffi_recurring_then_owner_reclaim();
+        let fires: u8 = kani::any();
+        kani::assume(fires <= 3);
+        checks::ffi_recurring_then_owner_reclaim(fires);
     }
 
     #[kani::proof]
@@ -351,8 +391,12 @@ mod verify {
 
     #[kani::proof]
     fn single_terminal_no_double_free() {
-        let gate = super::ExclusiveArc::leak(std::sync::Arc::new(0u32));
-        assert!(gate.try_reclaim().is_some());
+        let gate = super::ExclusiveArc::leak(std::sync::Arc::new(kani::any::<u32>()));
+        let first: bool = kani::any();
+        if first {
+            assert!(gate.try_reclaim().is_some());
+        }
+        assert!(gate.try_reclaim().is_some() != first);
         assert!(gate.try_reclaim().is_none());
     }
 }

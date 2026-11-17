@@ -1,29 +1,51 @@
-//! Line editor: keys → bindings → buffer → [`PaintSession`].
+//! Line editor: keys → [`Helper::action`] → buffer → painter → one write per frame.
 
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, BufRead, IsTerminal, Write};
 
-use super::bind::{self, Action};
-use super::buffer::{self, LineBuf};
-use super::host::{HostFeatures, PromptMarks};
-use super::keys;
-use super::paint::{PaintMode, PaintSession, DEFAULT_MAX_HEIGHT};
-use super::platform::RawMode;
+use super::bind::{Action, default_action};
+use super::buffer::LineBuf;
+use super::keys::KeyEvent;
+use super::paint::{Caps, DEFAULT_MAX_ROWS, Painter};
+use super::platform::{Event, Term};
 
-/// Tab-completion hook.
-pub trait Completer {
-    fn complete(&self, line: &str, cursor: usize) -> Vec<String>;
+/// Extension points. Every method has a default; implement only what you need.
+/// Static dispatch: [`Editor<H>`] owns the helper by value.
+pub trait Helper {
+    /// Map a key to an action. Delegate to [`default_action`] for unhandled keys.
+    fn action(&mut self, key: &KeyEvent) -> Action {
+        default_action(key)
+    }
+
+    /// Tab completion: `Some((start, text))` replaces `line[start..cursor]` with `text`.
+    fn complete(&mut self, line: &str, cursor: usize) -> Option<(usize, String)> {
+        let _ = (line, cursor);
+        None
+    }
+
+    /// Append one painted row of input to `out`, optionally styled. `row` is already
+    /// display-safe (no control characters, tabs expanded); add only zero-width
+    /// SGR sequences — the cursor math assumes `row`'s width.
+    fn highlight(&self, row: &str, out: &mut String) {
+        out.push_str(row);
+    }
 }
 
-/// Interactive editor (history + host integration). Draw state is per-`readline`.
-pub struct Editor {
+impl Helper for () {}
+
+/// Interactive line editor with history and terminal-host integration.
+///
+/// When stdin or stdout is not a terminal (or `TERM=dumb`, or a console without
+/// VT support), `readline` reads a plain line with no raw mode and no escapes.
+pub struct Editor<H = ()> {
+    helper: H,
     history: Vec<String>,
     hist_idx: usize,
     draft: String,
-    completer: Option<Box<dyn Completer>>,
     placeholder: Option<String>,
-    /// Visible buffer rows before scrolling (`↑`/`↓` when clipped).
-    max_height: usize,
-    last_status: i32,
+    max_rows: usize,
+    status: i32,
+    /// An OSC 133 `C` was sent; the next prompt closes it with `D`.
+    executed: bool,
 }
 
 impl Default for Editor {
@@ -34,218 +56,230 @@ impl Default for Editor {
 
 impl Editor {
     pub fn new() -> Self {
+        Self::with_helper(())
+    }
+}
+
+impl<H: Helper> Editor<H> {
+    pub fn with_helper(helper: H) -> Self {
         Self {
+            helper,
             history: Vec::new(),
             hist_idx: 0,
             draft: String::new(),
-            completer: None,
             placeholder: None,
-            max_height: DEFAULT_MAX_HEIGHT,
-            last_status: 0,
+            max_rows: DEFAULT_MAX_ROWS,
+            status: 0,
+            executed: false,
         }
     }
 
+    pub fn helper(&self) -> &H {
+        &self.helper
+    }
+
+    pub fn helper_mut(&mut self) -> &mut H {
+        &mut self.helper
+    }
+
+    /// Exit status of whatever ran for the last accepted line (OSC 133 `D`).
     pub fn set_status(&mut self, status: i32) {
-        self.last_status = status;
+        self.status = status;
     }
 
-    pub fn set_completer(&mut self, completer: impl Completer + 'static) {
-        self.completer = Some(Box::new(completer));
-    }
-
+    /// Dim hint shown while the buffer is empty.
     pub fn set_placeholder(&mut self, text: impl Into<String>) {
         self.placeholder = Some(text.into());
     }
 
-    /// Cap painted rows (1..=32). Overflow scrolls; `↑`/`↓` mark navigable content.
+    /// Screen rows the editor may occupy (default 8, also capped by the terminal
+    /// height). Taller input scrolls; `↑`/`↓` in the gutter mark hidden rows.
     pub fn set_max_height(&mut self, rows: usize) {
-        self.max_height = rows;
+        self.max_rows = rows.max(1);
     }
 
+    /// Read one line. `Ok(None)` at end of input; `Err(Interrupted)` on Ctrl+C.
+    /// `prompt` may contain SGR/OSC escapes (counted as zero width).
     pub fn readline(&mut self, prompt: &str) -> io::Result<Option<String>> {
-        if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
-            return super::canonical_line(prompt);
+        if !interactive() {
+            return cooked_line(prompt);
         }
-
-        let _raw = RawMode::enter()?;
-        let mut out = io::stdout().lock();
-        let mut stdin = io::stdin().lock();
-        let _host = HostFeatures::enter(&mut out)?;
-
-        PromptMarks::finished(&mut out, self.last_status)?;
-
+        // Earlier `print!` output must land before the first frame.
+        io::stdout().flush()?;
+        let Some(mut term) = Term::enter()? else {
+            return cooked_line(prompt);
+        };
+        let mut paint = Painter::new(
+            prompt,
+            self.placeholder.as_deref(),
+            self.max_rows,
+            Caps::from_env(),
+            term.size(),
+        );
+        if std::mem::take(&mut self.executed) {
+            paint.mark_finished(self.status);
+        }
         let mut line = LineBuf::default();
-        let mut paint =
-            PaintSession::with_max_height(prompt, self.placeholder.as_deref(), self.max_height);
         self.hist_idx = self.history.len();
         self.draft.clear();
-        paint.open(&mut out)?;
+        paint.render(&line, &self.helper, true);
+        self.edit(&mut term, &mut paint, &mut line)
+    }
+
+    fn edit(
+        &mut self,
+        term: &mut Term,
+        paint: &mut Painter,
+        line: &mut LineBuf,
+    ) -> io::Result<Option<String>> {
+        use Repaint::{Cursor, Full, Nothing};
 
         loop {
-            let Some(key) = keys::read_key(&mut stdin)? else {
-                writeln!(out)?;
-                out.flush()?;
-                return Ok(None);
+            send(term, paint)?;
+            let key = match term.read()? {
+                Event::Key(key) => key,
+                Event::Resize => {
+                    paint.resize(line, term.size());
+                    paint.render(line, &self.helper, true);
+                    continue;
+                }
+                Event::Redraw => {
+                    paint.render(line, &self.helper, true);
+                    continue;
+                }
+                Event::Eof => {
+                    paint.finish(line, &self.helper, "");
+                    send(term, paint)?;
+                    return Ok(None);
+                }
             };
-
-            match bind::action_for(key) {
-                Action::Accept => {
-                    if line.take_shell_continuation() {
-                        paint.paint(&mut out, &line, PaintMode::Restructure)?;
-                        continue;
-                    }
-                    paint.dismiss(&mut out)?;
-                    writeln!(out)?;
-                    PromptMarks::executed(&mut out)?;
-                    let text = std::mem::take(&mut line.text);
-                    if !text.is_empty()
-                        && self.history.last().map(String::as_str) != Some(text.as_str())
-                    {
-                        self.history.push(text.clone());
-                    }
-                    self.hist_idx = self.history.len();
-                    return Ok(Some(text));
+            let action = self.helper.action(&key);
+            let key_is_eof = action == Action::Eof;
+            let repaint = match action {
+                Action::Insert(c) => {
+                    line.insert(c);
+                    Full
+                }
+                Action::InsertText(s) => {
+                    line.insert_str(&s);
+                    Full
                 }
                 Action::Newline => {
                     line.insert('\n');
-                    paint.paint(&mut out, &line, PaintMode::Restructure)?;
+                    Full
                 }
-                Action::Eof => {
-                    if line.text.is_empty() {
-                        writeln!(out)?;
-                        out.flush()?;
-                        return Ok(None);
+                Action::Accept if line.take_shell_continuation() => Full,
+                Action::Accept => {
+                    paint.finish(line, &self.helper, "");
+                    paint.mark_executed();
+                    send(term, paint)?;
+                    self.executed = true;
+                    let text = std::mem::take(&mut line.text);
+                    if !text.is_empty() && self.history.last() != Some(&text) {
+                        self.history.push(text.clone());
                     }
-                    if line.delete_right() {
-                        paint.paint(&mut out, &line, PaintMode::Edit)?;
-                    }
+                    return Ok(Some(text));
                 }
-                Action::Cancel => {
-                    paint.dismiss(&mut out)?;
-                    writeln!(out, "^C")?;
-                    out.flush()?;
-                    line.clear();
-                    self.hist_idx = self.history.len();
-                    self.draft.clear();
-                    self.last_status = 130;
-                    paint = PaintSession::with_max_height(
-                        prompt,
-                        self.placeholder.as_deref(),
-                        self.max_height,
-                    );
-                    PromptMarks::finished(&mut out, self.last_status)?;
-                    paint.open(&mut out)?;
+                Action::Interrupt => {
+                    paint.finish(line, &self.helper, "^C");
+                    send(term, paint)?;
+                    self.status = 130;
+                    return Err(io::ErrorKind::Interrupted.into());
                 }
-                Action::Insert(ch) => {
-                    let at_end = line.cursor == line.text.len();
-                    let single = buffer::is_single_line(&line.text);
-                    line.insert(ch);
-                    if at_end && single && ch != '\n' {
-                        paint.echo_append(&mut out, ch)?;
-                    } else {
-                        paint.paint(&mut out, &line, PaintMode::Edit)?;
-                    }
+                // Ctrl+Z is job control on Unix, the console's EOF key on Windows.
+                Action::Eof | Action::Suspend
+                    if line.text.is_empty() && (key_is_eof || cfg!(windows)) =>
+                {
+                    paint.finish(line, &self.helper, "");
+                    send(term, paint)?;
+                    return Ok(None);
                 }
-                Action::Paste(text) => {
-                    line.insert_str(&text);
-                    paint.paint(&mut out, &line, PaintMode::Restructure)?;
+                Action::Eof => edited(line.delete_right()),
+                Action::Suspend if cfg!(unix) => {
+                    paint.leave("");
+                    send(term, paint)?;
+                    term.suspend()?;
+                    Full
                 }
-                Action::MoveLeft => move_then(&mut line, &mut paint, &mut out, LineBuf::move_left)?,
+                Action::Suspend => Nothing,
+                Action::ClearScreen => {
+                    paint.clear_screen();
+                    Full
+                }
+                Action::MoveLeft => {
+                    line.move_left();
+                    Cursor
+                }
                 Action::MoveRight => {
-                    move_then(&mut line, &mut paint, &mut out, LineBuf::move_right)?
+                    line.move_right();
+                    Cursor
                 }
                 Action::MoveWordLeft => {
-                    move_then(&mut line, &mut paint, &mut out, LineBuf::move_word_left)?
+                    line.move_word_left();
+                    Cursor
                 }
                 Action::MoveWordRight => {
-                    move_then(&mut line, &mut paint, &mut out, LineBuf::move_word_right)?
+                    line.move_word_right();
+                    Cursor
                 }
                 Action::MoveLineStart => {
-                    move_then(&mut line, &mut paint, &mut out, LineBuf::move_line_start)?
+                    line.move_line_start();
+                    Cursor
                 }
                 Action::MoveLineEnd => {
-                    move_then(&mut line, &mut paint, &mut out, LineBuf::move_line_end)?
+                    line.move_line_end();
+                    Cursor
                 }
                 Action::MoveBufStart => {
-                    move_then(&mut line, &mut paint, &mut out, LineBuf::move_buf_start)?
+                    line.move_buf_start();
+                    Cursor
                 }
                 Action::MoveBufEnd => {
-                    move_then(&mut line, &mut paint, &mut out, LineBuf::move_buf_end)?
+                    line.move_buf_end();
+                    Cursor
                 }
                 Action::PageUp => {
-                    let step = paint.max_height().saturating_sub(1).max(1) as i32;
-                    line.move_rows(-step);
-                    paint.follow_cursor(&mut out, &line)?;
+                    line.move_rows(paint.page_rows(), true);
+                    Cursor
                 }
                 Action::PageDown => {
-                    let step = paint.max_height().saturating_sub(1).max(1) as i32;
-                    line.move_rows(step);
-                    paint.follow_cursor(&mut out, &line)?;
+                    line.move_rows(paint.page_rows(), false);
+                    Cursor
                 }
-                Action::MoveUp => {
-                    if line.move_up() {
-                        paint.follow_cursor(&mut out, &line)?;
-                    } else {
-                        self.history_step(&mut out, &mut paint, &mut line, -1)?;
+                Action::MoveUp if line.move_up() => Cursor,
+                Action::MoveDown if line.move_down() => Cursor,
+                Action::MoveUp | Action::HistoryPrev => self.history_step(line, true),
+                Action::MoveDown | Action::HistoryNext => self.history_step(line, false),
+                Action::DeleteLeft => edited(line.delete_left()),
+                Action::DeleteRight => edited(line.delete_right()),
+                Action::DeleteWordLeft => edited(line.delete_word_left()),
+                Action::DeleteWordRight => edited(line.delete_word_right()),
+                Action::DeleteToLineStart => edited(line.delete_to_line_start()),
+                Action::DeleteToLineEnd => edited(line.delete_to_line_end()),
+                Action::Complete => match self.helper.complete(&line.text, line.cursor) {
+                    Some((start, text)) => {
+                        line.replace_before_cursor(start, &text);
+                        Full
                     }
-                }
-                Action::MoveDown => {
-                    if line.move_down() {
-                        paint.follow_cursor(&mut out, &line)?;
-                    } else {
-                        self.history_step(&mut out, &mut paint, &mut line, 1)?;
+                    None => {
+                        paint.push("\x07");
+                        Nothing
                     }
-                }
-                Action::DeleteLeft => {
-                    delete_then(&mut line, &mut paint, &mut out, LineBuf::delete_left)?
-                }
-                Action::DeleteRight => {
-                    delete_then(&mut line, &mut paint, &mut out, LineBuf::delete_right)?
-                }
-                Action::DeleteWordLeft => {
-                    delete_then(&mut line, &mut paint, &mut out, LineBuf::delete_word_left)?
-                }
-                Action::DeleteWordRight => {
-                    delete_then(&mut line, &mut paint, &mut out, LineBuf::delete_word_right)?
-                }
-                Action::DeleteToLineStart => delete_then(
-                    &mut line,
-                    &mut paint,
-                    &mut out,
-                    LineBuf::delete_to_line_start,
-                )?,
-                Action::DeleteToLineEnd => {
-                    delete_then(&mut line, &mut paint, &mut out, LineBuf::delete_to_line_end)?
-                }
-                Action::HistoryPrev => self.history_step(&mut out, &mut paint, &mut line, -1)?,
-                Action::HistoryNext => self.history_step(&mut out, &mut paint, &mut line, 1)?,
-                Action::Complete => {
-                    if let Some(comp) = self.completer.as_ref() {
-                        let hits = comp.complete(&line.text, line.cursor);
-                        if let Some(hit) = hits.first() {
-                            line.set(hit.clone());
-                            paint.paint(&mut out, &line, PaintMode::Restructure)?;
-                            continue;
-                        }
-                    }
-                    write!(out, "\x07")?;
-                    out.flush()?;
-                }
-                Action::Ignore => {}
+                },
+                Action::Ignore => Nothing,
+            };
+            match repaint {
+                Full => paint.render(line, &self.helper, true),
+                Cursor => paint.render(line, &self.helper, false),
+                Nothing => {}
             }
         }
     }
 
-    fn history_step(
-        &mut self,
-        out: &mut impl Write,
-        paint: &mut PaintSession,
-        line: &mut LineBuf,
-        dir: i8,
-    ) -> io::Result<()> {
-        if dir < 0 {
+    fn history_step(&mut self, line: &mut LineBuf, up: bool) -> Repaint {
+        if up {
             if self.hist_idx == 0 {
-                return Ok(());
+                return Repaint::Nothing;
             }
             if self.hist_idx == self.history.len() {
                 self.draft.clone_from(&line.text);
@@ -253,37 +287,62 @@ impl Editor {
             self.hist_idx -= 1;
         } else {
             if self.hist_idx >= self.history.len() {
-                return Ok(());
+                return Repaint::Nothing;
             }
             self.hist_idx += 1;
         }
-        if self.hist_idx == self.history.len() {
-            line.set(self.draft.clone());
-        } else {
-            line.set(self.history[self.hist_idx].clone());
-        }
-        paint.paint(out, line, PaintMode::Restructure)
+        let entry = self.history.get(self.hist_idx).unwrap_or(&self.draft);
+        line.set(entry);
+        Repaint::Full
     }
 }
 
-fn move_then(
-    line: &mut LineBuf,
-    paint: &mut PaintSession,
-    out: &mut impl Write,
-    op: fn(&mut LineBuf),
-) -> io::Result<()> {
-    op(line);
-    paint.follow_cursor(out, line)
+enum Repaint {
+    Nothing,
+    Cursor,
+    Full,
 }
 
-fn delete_then(
-    line: &mut LineBuf,
-    paint: &mut PaintSession,
-    out: &mut impl Write,
-    op: fn(&mut LineBuf) -> bool,
-) -> io::Result<()> {
-    if op(line) {
-        paint.paint(out, line, PaintMode::Edit)?;
+fn edited(changed: bool) -> Repaint {
+    if changed {
+        Repaint::Full
+    } else {
+        Repaint::Nothing
+    }
+}
+
+fn send(term: &mut Term, paint: &mut Painter) -> io::Result<()> {
+    if !paint.frame().is_empty() {
+        term.write(paint.frame())?;
+        paint.clear_frame();
     }
     Ok(())
+}
+
+fn interactive() -> bool {
+    io::stdin().is_terminal()
+        && io::stdout().is_terminal()
+        && std::env::var_os("TERM").is_none_or(|t| t != "dumb")
+}
+
+/// Non-interactive path: plain buffered line read, no raw mode, no escapes.
+fn cooked_line(prompt: &str) -> io::Result<Option<String>> {
+    if !prompt.is_empty() {
+        let mut out = io::stdout().lock();
+        out.write_all(prompt.as_bytes())?;
+        out.flush()?;
+    }
+    let mut buf = Vec::new();
+    if io::stdin().lock().read_until(b'\n', &mut buf)? == 0 {
+        return Ok(None);
+    }
+    if buf.last() == Some(&b'\n') {
+        buf.pop();
+        if buf.last() == Some(&b'\r') {
+            buf.pop();
+        }
+    }
+    Ok(Some(String::from_utf8(buf).unwrap_or_else(|e| {
+        String::from_utf8_lossy(e.as_bytes()).into_owned()
+    })))
 }

@@ -1,174 +1,115 @@
-//! Windows Thread Pool as scheduler (OS steal / autoscale).
+//! Windows Thread Pool as scheduler (OS work stealing / autoscaling).
+//!
+//! Each runtime has two [`Lane`]s (async, blocking). A lane is one `PTP_WORK`
+//! plus a FIFO of [`Runnable`]s: scheduling pushes the task and calls
+//! `SubmitThreadpoolWork`, and each callback pops one task. Submissions run in
+//! parallel, never fail and never allocate (the queue reuses its buffer), so a
+//! wake costs one uncontended lock + one submit. Each submit leases a strong
+//! count of the lane to the callback, so a lane outlives its pending callbacks.
+//!
+//! Pool choice: plain settings use the process default pool (no extra
+//! threads; `UserInitiated`+ only raises the callback priority). Sizing knobs,
+//! `Utility`/`Background`, or [`PlatformBuilder::private_pool`] get private
+//! pools whose threads carry the runtime's [`Qos`] — shared threads are never
+//! mutated. Blocking work then also gets its own pool so it cannot starve the
+//! async ceiling; `blocking_concurrency` caps it.
 
-use lease::BoxCtx;
-use qos::Qos;
+use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::future::Future;
+use std::io;
+use std::num::NonZeroUsize;
+use std::sync::{Arc, Mutex};
 
+use qos::Qos;
 use windows_sys::Win32::System::Threading::{
-    CloseThreadpool, CloseThreadpoolWork, CreateThreadpoolWork, DestroyThreadpoolEnvironment,
-    PTP_CALLBACK_INSTANCE, PTP_POOL, PTP_WORK, SetThreadpoolThreadMaximum,
-    SetThreadpoolThreadMinimum, SubmitThreadpoolWork, TP_CALLBACK_ENVIRON_V3,
+    CallbackMayRunLong, CloseThreadpool, CloseThreadpoolWork, CreateThreadpool,
+    CreateThreadpoolWork, GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+    PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE,
+    PTP_CALLBACK_INSTANCE, PTP_POOL, PTP_WORK, ProcessPowerThrottling, SetProcessInformation,
+    SetThreadpoolThreadMaximum, SetThreadpoolThreadMinimum, SubmitThreadpoolWork,
+    TP_CALLBACK_ENVIRON_V3, TP_CALLBACK_PRIORITY, TP_CALLBACK_PRIORITY_HIGH,
+    TP_CALLBACK_PRIORITY_LOW, TP_CALLBACK_PRIORITY_NORMAL,
 };
 
 use crate::runtime::Builder;
-use crate::task::{self, JoinHandle};
-use crate::util::DEFAULT_POLL_BUDGET;
+use crate::task::{self, JoinHandle, Runnable};
+use crate::util::lock;
 
+/// Windows-only runtime knobs ([`crate::os::OsBuilder`]).
 #[derive(Clone, Debug, Default)]
 pub struct PlatformBuilder {
-    pub min_threads: Option<u32>,
-    pub max_threads: Option<u32>,
+    private_pool: bool,
+    eco_qos: Option<bool>,
 }
 
 impl PlatformBuilder {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn min_threads(mut self, n: u32) -> Self {
-        self.min_threads = Some(n);
+    /// Use private pools even with default settings (isolation from other
+    /// default-pool users such as WinHTTP / COM callbacks).
+    pub fn private_pool(mut self, yes: bool) -> Self {
+        self.private_pool = yes;
         self
     }
 
-    pub fn max_threads(mut self, n: u32) -> Self {
-        self.max_threads = Some(n);
+    /// Process-wide power throttling, applied when the runtime is built:
+    /// `true` = EcoQoS (efficiency cores / low clocks), `false` = never
+    /// throttle. Unset = let the OS decide (default).
+    pub fn process_eco_qos(mut self, eco: bool) -> Self {
+        self.eco_qos = Some(eco);
         self
     }
 }
 
 pub struct PlatformRuntime {
-    pub pool: ThreadPool,
-    pub poll_budget: u32,
-    pub qos: Qos,
+    work: Arc<Lane>,
+    blocking: Arc<Lane>,
+    budget: u32,
 }
 
 impl PlatformRuntime {
-    pub fn build(builder: &Builder) -> Self {
-        let mut pool = ThreadPool::default_process();
-        let min = builder
-            .worker_floor
-            .map(|n| n.get() as u32)
-            .or(builder.platform.min_threads);
-        let max = builder
-            .worker_ceiling
-            .or(builder.concurrency_hint)
-            .map(|n| n.get() as u32)
-            .or(builder.platform.max_threads);
-        if let Some(min) = min {
-            pool.set_min(min);
+    pub fn build(b: &Builder) -> Self {
+        if let Some(eco) = b.platform.eco_qos {
+            // A hint: unsupported (pre-1709) or denied just leaves the OS default.
+            let _ = set_process_eco_qos(eco);
         }
-        if let Some(max) = max {
-            pool.set_max(max);
-        }
+        let qos = b.qos;
+        let to_u32 = |n: NonZeroUsize| u32::try_from(n.get()).unwrap_or(u32::MAX);
+        let min = b.worker_floor.map_or(0, to_u32);
+        let max = b.worker_ceiling.or(b.concurrency_hint).map(to_u32);
+        let private = b.platform.private_pool
+            || min > 0
+            || max.is_some()
+            || matches!(qos, Qos::Utility | Qos::Background);
+        // Pool creation fails only on resource exhaustion: degrade to the default pool.
+        let pool = |on: bool, min, max| on.then(|| Pool::new(min, max).ok()).flatten();
+        let priority = match qos {
+            Qos::Background | Qos::Utility => TP_CALLBACK_PRIORITY_LOW,
+            Qos::Default => TP_CALLBACK_PRIORITY_NORMAL,
+            Qos::UserInitiated | Qos::UserInteractive => TP_CALLBACK_PRIORITY_HIGH,
+        };
         Self {
-            pool,
-            poll_budget: builder.poll_budget.max(1),
-            qos: builder.qos,
-        }
-    }
-}
-
-pub struct ThreadPool {
-    pool: Option<PTP_POOL>,
-    env: Option<TP_CALLBACK_ENVIRON_V3>,
-}
-
-impl ThreadPool {
-    pub fn default_process() -> Self {
-        Self {
-            pool: None,
-            env: None,
+            work: Lane::new(pool(private, min, max), priority, qos, false),
+            blocking: Lane::new(
+                pool(
+                    private || b.blocking_concurrency.is_some(),
+                    0,
+                    b.blocking_concurrency.map(to_u32),
+                ),
+                priority,
+                qos,
+                true,
+            ),
+            budget: b.poll_budget.max(1),
         }
     }
 
-    pub fn set_min(&mut self, n: u32) {
-        if let Some(p) = self.pool {
-            unsafe {
-                let _ = SetThreadpoolThreadMinimum(p, n);
-            }
-        }
-    }
-
-    pub fn set_max(&mut self, n: u32) {
-        if let Some(p) = self.pool {
-            unsafe {
-                SetThreadpoolThreadMaximum(p, n);
-            }
-        }
-    }
-
-    pub fn as_raw(&self) -> Option<PTP_POOL> {
-        self.pool
-    }
-}
-
-impl Drop for ThreadPool {
-    fn drop(&mut self) {
-        // SAFETY: env/pool were created by this type; exclusive ownership.
-        unsafe {
-            if let Some(mut env) = self.env.take() {
-                DestroyThreadpoolEnvironment(&mut env);
-            }
-            if let Some(p) = self.pool.take() {
-                CloseThreadpool(p);
-            }
-        }
-    }
-}
-
-// SAFETY: pool handles are process-wide OS objects; API is thread-safe.
-unsafe impl Send for ThreadPool {}
-unsafe impl Sync for ThreadPool {}
-
-pub fn submit_work<F: FnOnce() + Send + 'static>(f: F) {
-    let qos = crate::runtime::Handle::try_current()
-        .map(|h| h.inner.qos)
-        .unwrap_or_default();
-    let boxed = BoxCtx::leak(Box::new(Job { qos, f: Some(f) }));
-    // SAFETY: CreateThreadpoolWork + Submit; callback reclaims BoxCtx.
-    unsafe {
-        let work =
-            CreateThreadpoolWork(Some(work_callback::<F>), boxed.cast(), std::ptr::null_mut());
-        if work == 0 {
-            drop(BoxCtx::from_raw(boxed).reclaim());
-            return;
-        }
-        SubmitThreadpoolWork(work);
-        CloseThreadpoolWork(work);
-    }
-}
-
-struct Job<F> {
-    qos: Qos,
-    f: Option<F>,
-}
-
-/// # Safety
-/// `ctx` must be the `BoxCtx::leak` pointer from [`submit_work`].
-unsafe extern "system" fn work_callback<F: FnOnce()>(
-    _instance: PTP_CALLBACK_INSTANCE,
-    ctx: *mut c_void,
-    _work: PTP_WORK,
-) {
-    // SAFETY: matching BoxCtx::leak; TP invokes this once per Submit.
-    let mut job = unsafe { BoxCtx::from_raw(ctx.cast::<Job<F>>()) }.reclaim();
-    let _ = qos::apply(job.qos);
-    if let Some(f) = job.f.take() {
-        f();
-    }
-}
-
-impl PlatformRuntime {
     pub fn spawn<F>(&self, future: F) -> JoinHandle<F::Output>
     where
         F: Future + Send + 'static,
         F::Output: Send + 'static,
     {
-        let budget = self.poll_budget;
-        task::spawn_with(future, budget, |job| {
-            submit_work(job);
-        })
+        let lane = Arc::clone(&self.work);
+        task::spawn_with(future, self.budget, move |r| lane.push(r))
     }
 
     pub fn spawn_blocking<F, R>(&self, f: F) -> JoinHandle<R>
@@ -176,34 +117,192 @@ impl PlatformRuntime {
         F: FnOnce() -> R + Send + 'static,
         R: Send + 'static,
     {
-        let (handle, sender) = JoinHandle::pending();
-        submit_work(move || sender.complete(f()));
-        handle
+        let lane = Arc::clone(&self.blocking);
+        task::spawn_blocking_with(f, move |r| lane.push(r))
+    }
+
+    /// Cancel queued tasks; later schedules cancel immediately. Running
+    /// callbacks finish their current poll. Never blocks.
+    pub fn shutdown(&self) {
+        self.work.close();
+        self.blocking.close();
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_private(&self) -> bool {
+        self.work._pool.is_some()
     }
 }
 
-pub fn spawn_os<F>(future: F) -> JoinHandle<F::Output>
-where
-    F: Future + Send + 'static,
-    F::Output: Send + 'static,
-{
-    if let Some(h) = crate::runtime::Handle::try_current() {
-        return h.inner.platform.spawn(future);
+/// Owned `PTP_POOL`; the OS releases it once its last work object is closed.
+struct Pool(PTP_POOL);
+
+impl Pool {
+    fn new(min: u32, max: Option<u32>) -> io::Result<Self> {
+        // SAFETY: reserved parameter must be null.
+        let raw = unsafe { CreateThreadpool(std::ptr::null()) };
+        if raw == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let pool = Self(raw);
+        let max = max.map(|m| m.max(1));
+        if let Some(max) = max {
+            // SAFETY: live pool owned by `pool`.
+            unsafe { SetThreadpoolThreadMaximum(raw, max) };
+        }
+        let min = max.map_or(min, |m| min.min(m));
+        // SAFETY: live pool owned by `pool`.
+        if min > 0 && unsafe { SetThreadpoolThreadMinimum(raw, min) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(pool)
     }
-    task::spawn_with(future, DEFAULT_POLL_BUDGET, |job| {
-        submit_work(job);
-    })
 }
 
-pub fn spawn_blocking_os<F, R>(f: F) -> JoinHandle<R>
-where
-    F: FnOnce() -> R + Send + 'static,
-    R: Send + 'static,
-{
-    if let Some(h) = crate::runtime::Handle::try_current() {
-        return h.inner.platform.spawn_blocking(f);
+impl Drop for Pool {
+    fn drop(&mut self) {
+        // SAFETY: exclusive owner; the lane's work object was closed first.
+        unsafe { CloseThreadpool(self.0) };
     }
-    let (handle, sender) = JoinHandle::pending();
-    submit_work(move || sender.complete(f()));
-    handle
+}
+
+struct Queue {
+    tasks: VecDeque<Runnable>,
+    closed: bool,
+}
+
+/// One work object + its run queue. Callbacks = submits = pushes.
+struct Lane {
+    work: PTP_WORK,
+    queue: Mutex<Queue>,
+    /// Applied on the callback thread; only for private-pool lanes.
+    qos: Option<Qos>,
+    blocking: bool,
+    /// Declared after `work`: closed only after the work object.
+    _pool: Option<Pool>,
+}
+
+// SAFETY: `work`/`pool` are thread-safe TP handles; the queue is locked.
+unsafe impl Send for Lane {}
+// SAFETY: as above.
+unsafe impl Sync for Lane {}
+
+impl Lane {
+    fn new(
+        pool: Option<Pool>,
+        priority: TP_CALLBACK_PRIORITY,
+        qos: Qos,
+        blocking: bool,
+    ) -> Arc<Self> {
+        Arc::new_cyclic(|weak: &std::sync::Weak<Self>| {
+            // InitializeThreadpoolEnvironment / SetThreadpoolCallbackPool /
+            // SetThreadpoolCallbackPriority are header inlines: fill V3 by hand.
+            let env = TP_CALLBACK_ENVIRON_V3 {
+                Version: 3,
+                Pool: pool.as_ref().map_or(0, |p| p.0),
+                CallbackPriority: priority,
+                Size: size_of::<TP_CALLBACK_ENVIRON_V3>() as u32,
+                ..Default::default()
+            };
+            let ctx = weak.as_ptr().cast_mut().cast::<c_void>();
+            // SAFETY: `ctx` is the lane's final address; callbacks only run after
+            // a submit, which requires the constructed `Arc`. `env` is copied.
+            let work = unsafe { CreateThreadpoolWork(Some(run_lane), ctx, &env) };
+            if work == 0 {
+                // Resource exhaustion at build time; no runtime can exist.
+                panic!(
+                    "rt: CreateThreadpoolWork failed: {}",
+                    io::Error::last_os_error()
+                );
+            }
+            Self {
+                work,
+                queue: Mutex::new(Queue {
+                    tasks: VecDeque::new(),
+                    closed: false,
+                }),
+                qos: pool.as_ref().and((qos != Qos::Default).then_some(qos)),
+                blocking,
+                _pool: pool,
+            }
+        })
+    }
+
+    fn push(self: &Arc<Self>, r: Runnable) {
+        let mut q = lock(&self.queue);
+        if q.closed {
+            drop(q);
+            drop(r); // cancels the task
+            return;
+        }
+        q.tasks.push_back(r);
+        drop(q);
+        // Lease one strong count to the callback this submit produces.
+        let _ = Arc::into_raw(Arc::clone(self));
+        // SAFETY: live work object; `run_lane` reclaims the lease.
+        unsafe { SubmitThreadpoolWork(self.work) };
+    }
+
+    fn close(&self) {
+        let tasks = {
+            let mut q = lock(&self.queue);
+            q.closed = true;
+            std::mem::take(&mut q.tasks)
+        };
+        drop(tasks); // cancel outside the lock: drops run user code
+    }
+}
+
+impl Drop for Lane {
+    fn drop(&mut self) {
+        // SAFETY: no submit can follow (we hold the last reference). Allowed
+        // from inside this work's own callback: the OS frees it after return.
+        unsafe { CloseThreadpoolWork(self.work) };
+    }
+}
+
+/// # Safety
+/// `ctx` is the `Lane` address; each invocation owns one strong count leased by [`Lane::push`].
+unsafe extern "system" fn run_lane(instance: PTP_CALLBACK_INSTANCE, ctx: *mut c_void, _: PTP_WORK) {
+    // SAFETY: per the contract above.
+    let lane = unsafe { Arc::from_raw(ctx.cast::<Lane>()) };
+    if lane.blocking {
+        // SAFETY: `instance` is this callback's live instance.
+        unsafe { CallbackMayRunLong(instance) };
+    }
+    if let Some(q) = lane.qos {
+        // Private-pool thread: sticky, so a TLS compare after the first job.
+        let _ = qos::set_current(q);
+    }
+    let task = lock(&lane.queue).tasks.pop_front();
+    // `Runnable::run` contains panics (they resolve the JoinHandle).
+    if let Some(task) = task {
+        task.run();
+    }
+}
+
+/// Process-wide power throttling: `true` = EcoQoS, `false` = never throttle.
+fn set_process_eco_qos(eco: bool) -> io::Result<()> {
+    const SPEED: u32 = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+    let info = PROCESS_POWER_THROTTLING_STATE {
+        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: SPEED,
+        StateMask: if eco { SPEED } else { 0 },
+    };
+    // SAFETY: no preconditions; returns a pseudo-handle.
+    let process = unsafe { GetCurrentProcess() };
+    // SAFETY: `info` matches ProcessPowerThrottling's layout and size.
+    let ok = unsafe {
+        SetProcessInformation(
+            process,
+            ProcessPowerThrottling,
+            (&raw const info).cast(),
+            size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+        )
+    };
+    if ok == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
 }

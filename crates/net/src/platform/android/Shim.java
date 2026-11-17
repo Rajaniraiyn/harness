@@ -1,220 +1,166 @@
 package org.rustnet;
 
+import android.net.http.HttpException;
+import android.net.http.UploadDataProvider;
+import android.net.http.UploadDataSink;
+import android.net.http.UrlRequest;
+import android.net.http.UrlResponseInfo;
 import java.nio.ByteBuffer;
 import java.util.List;
 import java.util.Map;
 
-/** Abstract Callback / UploadDataProvider only — rest is Rust JNI. */
+/**
+ * Minimal Java glue for android.net.http (HttpEngine, API 34+): the abstract
+ * callback / upload classes cannot be implemented from JNI alone. Everything
+ * else is driven from Rust (crates/net/src/platform/android/xfer.rs).
+ *
+ * Regenerate the dex with `mise run net-android-dex` (see build.rs).
+ */
 public final class Shim {
     private Shim() {}
 
-    public static final class HeCallback extends android.net.http.UrlRequest.Callback {
-        final long p;
-        final boolean redir;
+    /**
+     * Forwards UrlRequest events to Rust. {@code ptr} is a Rust lease released by
+     * exactly one terminal native call (nOnSuccess / nOnFailure).
+     */
+    public static final class Callback extends UrlRequest.Callback {
+        private static final int BUFFER = 32 * 1024;
 
-        public HeCallback(long ptr, boolean follow) {
-            p = ptr;
-            redir = follow;
+        private final long ptr;
+        private final boolean follow;
+        private final Object lock = new Object();
+        private boolean paused;
+        private boolean stoppedAtRedirect;
+        private UrlRequest parkedRequest;
+        private ByteBuffer parkedBuffer;
+
+        public Callback(long ptr, boolean follow) {
+            this.ptr = ptr;
+            this.follow = follow;
         }
 
-        @Override
-        public void onRedirectReceived(
-                android.net.http.UrlRequest r, android.net.http.UrlResponseInfo i, String u) {
-            if (redir) r.followRedirect();
-            else {
-                // Cancel only — onCanceled owns the single terminal nOnFailure reclaim.
-                r.cancel();
+        /** Level-triggered flow control from Rust; callable from any thread. */
+        public void setPaused(boolean value) {
+            UrlRequest r;
+            ByteBuffer b;
+            synchronized (lock) {
+                paused = value;
+                if (value || parkedRequest == null) return;
+                r = parkedRequest;
+                b = parkedBuffer;
+                parkedRequest = null;
+                parkedBuffer = null;
             }
-        }
-
-        @Override
-        public void onResponseStarted(
-                android.net.http.UrlRequest r, android.net.http.UrlResponseInfo i) {
-            nOnStatus(p, i.getHttpStatusCode());
-            hdr(p, i.getHeaders().getAsMap());
-            nOnHeadersDone(p);
-            r.read(ByteBuffer.allocateDirect(1 << 16));
-        }
-
-        @Override
-        public void onReadCompleted(
-                android.net.http.UrlRequest r, android.net.http.UrlResponseInfo i, ByteBuffer b) {
-            nOnBody(p, b);
-            b.clear();
             r.read(b);
         }
 
-        @Override
-        public void onSucceeded(android.net.http.UrlRequest r, android.net.http.UrlResponseInfo i) {
-            nOnSuccess(p);
+        private void readNext(UrlRequest r, ByteBuffer b) {
+            synchronized (lock) {
+                if (paused) {
+                    parkedRequest = r;
+                    parkedBuffer = b;
+                    return;
+                }
+            }
+            r.read(b);
+        }
+
+        private void head(UrlResponseInfo i) {
+            nOnStatus(ptr, i.getHttpStatusCode());
+            List<Map.Entry<String, String>> headers = i.getHeaders().getAsList();
+            for (Map.Entry<String, String> h : headers) {
+                if (h.getKey() != null && h.getValue() != null) {
+                    nOnHeader(ptr, h.getKey(), h.getValue());
+                }
+            }
+            nOnHeadersDone(ptr, i.getNegotiatedProtocol());
         }
 
         @Override
-        public void onFailed(
-                android.net.http.UrlRequest r,
-                android.net.http.UrlResponseInfo i,
-                android.net.http.HttpException e) {
-            nOnFailure(p, e != null ? e.getMessage() : "failed");
+        public void onRedirectReceived(UrlRequest r, UrlResponseInfo i, String newUrl) {
+            if (follow) {
+                r.followRedirect();
+                return;
+            }
+            // Report the 3xx itself as the response; onCanceled then ends it cleanly.
+            stoppedAtRedirect = true;
+            head(i);
+            r.cancel();
         }
 
         @Override
-        public void onCanceled(android.net.http.UrlRequest r, android.net.http.UrlResponseInfo i) {
-            nOnFailure(p, "canceled");
+        public void onResponseStarted(UrlRequest r, UrlResponseInfo i) {
+            head(i);
+            readNext(r, ByteBuffer.allocateDirect(BUFFER));
+        }
+
+        @Override
+        public void onReadCompleted(UrlRequest r, UrlResponseInfo i, ByteBuffer b) {
+            b.flip();
+            if (!nOnBody(ptr, b, b.remaining())) {
+                r.cancel(); // consumer gone or over its buffer limit
+                return;
+            }
+            b.clear();
+            readNext(r, b);
+        }
+
+        @Override
+        public void onSucceeded(UrlRequest r, UrlResponseInfo i) {
+            nOnSuccess(ptr);
+        }
+
+        @Override
+        public void onFailed(UrlRequest r, UrlResponseInfo i, HttpException e) {
+            nOnFailure(ptr, e != null && e.getMessage() != null ? e.getMessage() : "request failed");
+        }
+
+        @Override
+        public void onCanceled(UrlRequest r, UrlResponseInfo i) {
+            if (stoppedAtRedirect) nOnSuccess(ptr);
+            else nOnFailure(ptr, null);
         }
 
         private static native void nOnStatus(long ptr, int code);
 
         private static native void nOnHeader(long ptr, String name, String value);
 
-        private static native void nOnHeadersDone(long ptr);
+        private static native void nOnHeadersDone(long ptr, String protocol);
 
-        private static native void nOnBody(long ptr, ByteBuffer buf);
-
-        private static native void nOnSuccess(long ptr);
-
-        private static native void nOnFailure(long ptr, String message);
-
-        static void hdr(long ptr, Map<String, List<String>> m) {
-            if (m == null) return;
-            for (Map.Entry<String, List<String>> e : m.entrySet()) {
-                if (e.getKey() == null || e.getValue() == null) continue;
-                for (String v : e.getValue()) if (v != null) nOnHeader(ptr, e.getKey(), v);
-            }
-        }
-    }
-
-    public static final class CrCallback extends org.chromium.net.UrlRequest.Callback {
-        final long p;
-        final boolean redir;
-
-        public CrCallback(long ptr, boolean follow) {
-            p = ptr;
-            redir = follow;
-        }
-
-        @Override
-        public void onRedirectReceived(
-                org.chromium.net.UrlRequest r, org.chromium.net.UrlResponseInfo i, String u) {
-            if (redir) r.followRedirect();
-            else {
-                // Cancel only — onCanceled owns the single terminal nOnFailure reclaim.
-                r.cancel();
-            }
-        }
-
-        @Override
-        public void onResponseStarted(
-                org.chromium.net.UrlRequest r, org.chromium.net.UrlResponseInfo i) {
-            nOnStatus(p, i.getHttpStatusCode());
-            hdr(p, i.getAllHeaders());
-            nOnHeadersDone(p);
-            r.read(ByteBuffer.allocateDirect(1 << 16));
-        }
-
-        @Override
-        public void onReadCompleted(
-                org.chromium.net.UrlRequest r, org.chromium.net.UrlResponseInfo i, ByteBuffer b) {
-            nOnBody(p, b);
-            b.clear();
-            r.read(b);
-        }
-
-        @Override
-        public void onSucceeded(org.chromium.net.UrlRequest r, org.chromium.net.UrlResponseInfo i) {
-            nOnSuccess(p);
-        }
-
-        @Override
-        public void onFailed(
-                org.chromium.net.UrlRequest r,
-                org.chromium.net.UrlResponseInfo i,
-                org.chromium.net.CronetException e) {
-            nOnFailure(p, e != null ? e.getMessage() : "failed");
-        }
-
-        @Override
-        public void onCanceled(org.chromium.net.UrlRequest r, org.chromium.net.UrlResponseInfo i) {
-            nOnFailure(p, "canceled");
-        }
-
-        private static native void nOnStatus(long ptr, int code);
-
-        private static native void nOnHeader(long ptr, String name, String value);
-
-        private static native void nOnHeadersDone(long ptr);
-
-        private static native void nOnBody(long ptr, ByteBuffer buf);
+        private static native boolean nOnBody(long ptr, ByteBuffer buf, int len);
 
         private static native void nOnSuccess(long ptr);
 
+        /** {@code message == null} means cancelled. */
         private static native void nOnFailure(long ptr, String message);
-
-        static void hdr(long ptr, Map<String, List<String>> m) {
-            if (m == null) return;
-            for (Map.Entry<String, List<String>> e : m.entrySet()) {
-                if (e.getKey() == null || e.getValue() == null) continue;
-                for (String v : e.getValue()) if (v != null) nOnHeader(ptr, e.getKey(), v);
-            }
-        }
     }
 
-    public static final class HeUpload extends android.net.http.UploadDataProvider {
-        final byte[] d;
-        int o;
+    /** Fixed in-memory request body (rewindable for redirects / retries). */
+    public static final class Upload extends UploadDataProvider {
+        private final byte[] data;
+        private int offset;
 
-        public HeUpload(byte[] data) {
-            d = data != null ? data : new byte[0];
+        public Upload(byte[] data) {
+            this.data = data != null ? data : new byte[0];
         }
 
         @Override
         public long getLength() {
-            return d.length;
+            return data.length;
         }
 
         @Override
-        public void read(android.net.http.UploadDataSink s, ByteBuffer b) {
-            int n = Math.min(b.remaining(), d.length - o);
-            if (n > 0) {
-                b.put(d, o, n);
-                o += n;
-            }
-            s.onReadSucceeded(false);
+        public void read(UploadDataSink sink, ByteBuffer buffer) {
+            int n = Math.min(buffer.remaining(), data.length - offset);
+            buffer.put(data, offset, n);
+            offset += n;
+            sink.onReadSucceeded(false);
         }
 
         @Override
-        public void rewind(android.net.http.UploadDataSink s) {
-            o = 0;
-            s.onRewindSucceeded();
-        }
-    }
-
-    public static final class CrUpload extends org.chromium.net.UploadDataProvider {
-        final byte[] d;
-        int o;
-
-        public CrUpload(byte[] data) {
-            d = data != null ? data : new byte[0];
-        }
-
-        @Override
-        public long getLength() {
-            return d.length;
-        }
-
-        @Override
-        public void read(org.chromium.net.UploadDataSink s, ByteBuffer b) {
-            int n = Math.min(b.remaining(), d.length - o);
-            if (n > 0) {
-                b.put(d, o, n);
-                o += n;
-            }
-            s.onReadSucceeded(false);
-        }
-
-        @Override
-        public void rewind(org.chromium.net.UploadDataSink s) {
-            o = 0;
-            s.onRewindSucceeded();
+        public void rewind(UploadDataSink sink) {
+            offset = 0;
+            sink.onRewindSucceeded();
         }
     }
 }

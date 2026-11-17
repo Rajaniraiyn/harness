@@ -1,57 +1,47 @@
-//! Cross-platform interactive line editing that cooperates with the terminal host
-//! (OSC 133 click-to-move, bracketed paste) and uses OS-default keybindings.
+//! OS-native interactive line editing that cooperates with the terminal host.
 //!
-//! Display width and cursor motion follow what hosts actually paint: grapheme
-//! clusters (emoji ZWJ, combining marks) and Unicode terminal columns (CJK/emoji).
+//! - Unix: termios raw mode, VT key decoding (lone `Esc` disambiguated by a short
+//!   timeout), SIGWINCH resize, Ctrl+Z job control, bracketed paste.
+//! - Windows: console input records (exact modifiers, resize events) and VT output.
+//! - Both: terminal restored on panic (also with `panic = "abort"`), fatal signals
+//!   and console close; multiline buffer with soft-wrap-exact painting, one write
+//!   per frame, OSC 133 semantic prompts, synchronized output.
 //!
-//! Dependencies stay in the lean utility band (`memchr`, `anstyle`, unicode-*) —
-//! no terminal frameworks. Host/OS shims stay in-tree.
+//! Display width and cursor motion follow what hosts paint: grapheme clusters
+//! (emoji ZWJ, combining marks) and Unicode terminal columns (CJK/emoji).
+//!
+//! Customize keys, completion and highlighting through [`Helper`]:
 //!
 //! ```no_run
-//! use input::Editor;
-//! let mut ed = Editor::new();
-//! if let Some(line) = ed.readline("> ").unwrap() {
+//! use input::{Action, Editor, Helper, KeyCode, KeyEvent, Mods, default_action};
+//!
+//! struct Mine;
+//! impl Helper for Mine {
+//!     fn action(&mut self, key: &KeyEvent) -> Action {
+//!         match (&key.code, key.mods) {
+//!             (KeyCode::Enter, Mods::NONE) => Action::Newline,
+//!             (KeyCode::Enter, Mods::CTRL) => Action::Accept,
+//!             _ => default_action(key),
+//!         }
+//!     }
+//! }
+//!
+//! let mut ed = Editor::with_helper(Mine);
+//! while let Some(line) = ed.readline("> ").unwrap() {
 //!     println!("{line}");
 //! }
 //! ```
 
-#![forbid(unsafe_op_in_unsafe_fn)]
-
 mod bind;
-pub mod buffer;
-mod byte_search;
+mod buffer;
 mod display;
 mod editor;
-mod host;
 mod keys;
 mod paint;
 mod platform;
+#[cfg(any(unix, test))]
+mod vt;
 
-use std::io::{self, BufRead, IsTerminal, Write};
-
-pub use editor::{Completer, Editor};
-pub use paint::{DEFAULT_MAX_HEIGHT, MAX_HEIGHT_LIMIT};
-
-/// One-shot read (no history). Prefer [`Editor`] for a REPL.
-pub fn read_line(prompt: impl AsRef<str>) -> io::Result<Option<String>> {
-    let prompt = prompt.as_ref();
-    if io::stdin().is_terminal() && io::stdout().is_terminal() {
-        Editor::new().readline(prompt)
-    } else {
-        canonical_line(prompt)
-    }
-}
-
-pub(crate) fn canonical_line(prompt: &str) -> io::Result<Option<String>> {
-    {
-        let mut out = io::stdout().lock();
-        write!(out, "{prompt}")?;
-        out.flush()?;
-    }
-    let mut buf = String::new();
-    let n = io::stdin().lock().read_line(&mut buf)?;
-    if n == 0 {
-        return Ok(None);
-    }
-    Ok(Some(buf.trim_end_matches(['\r', '\n']).to_string()))
-}
+pub use bind::{Action, default_action};
+pub use editor::{Editor, Helper};
+pub use keys::{KeyCode, KeyEvent, Mods};

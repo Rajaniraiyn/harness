@@ -12,11 +12,11 @@ flags = "--output-format=terse"
 
 [dependencies]
 atomic-waker = { workspace = true }
-lease = { workspace = true }
 qos = { workspace = true }
 rt-macros = { workspace = true }
 
 [target.'cfg(target_vendor = "apple")'.dependencies]
+lease = { workspace = true }
 dispatch2 = { workspace = true, features = ["std"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
@@ -25,6 +25,8 @@ libc = { workspace = true }
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
-    "Win32_System_Threading",
+    "Win32_Networking_WinSock",
     "Win32_System_IO",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
 ] }

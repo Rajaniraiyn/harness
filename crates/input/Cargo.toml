@@ -13,7 +13,6 @@ flags = "--output-format=terse"
 
 [dependencies]
 # Lean utilities only — no terminal frameworks (crossterm/termwiz/…).
-anstyle = { workspace = true }
 memchr = { workspace = true }
 unicode-segmentation = { workspace = true }
 unicode-width = { workspace = true }

@@ -69,6 +69,7 @@ pub struct WsConnection {
 }
 
 impl WsConnection {
+    #[cfg_attr(target_os = "android", allow(dead_code))] // no OS WebSocket on Android
     pub(crate) fn new(inner: PlatformWebSocket) -> Self {
         Self { inner }
     }

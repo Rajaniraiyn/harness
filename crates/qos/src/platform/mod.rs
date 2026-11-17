@@ -1,13 +1,14 @@
-//! OS backends — apply [`crate::Qos`] through native APIs.
+//! OS backends — `apply(prev, next)` sets [`crate::Qos`] on the calling thread
+//! through native APIs. `prev` is the last successfully applied class (`None` =
+//! unknown/inherited) so backends can undo modal state such as Windows
+//! background mode.
 
-#[cfg(target_os = "android")]
-pub(crate) mod android;
 #[cfg(target_vendor = "apple")]
 pub(crate) mod apple;
-#[cfg(all(target_os = "linux", not(target_os = "android")))]
-pub(crate) mod linux;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod linux;
 #[cfg(windows)]
-pub(crate) mod windows;
+mod windows;
 
 #[cfg(target_vendor = "apple")]
 pub use apple::apply;
@@ -15,11 +16,8 @@ pub use apple::apply;
 #[cfg(windows)]
 pub use windows::apply;
 
-#[cfg(all(target_os = "linux", not(target_os = "android")))]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub use linux::apply;
-
-#[cfg(target_os = "android")]
-pub use android::apply;
 
 #[cfg(not(any(
     target_vendor = "apple",
@@ -27,6 +25,6 @@ pub use android::apply;
     target_os = "linux",
     target_os = "android"
 )))]
-pub fn apply(_qos: crate::Qos) -> std::io::Result<()> {
+pub fn apply(_prev: Option<crate::Qos>, _qos: crate::Qos) -> std::io::Result<()> {
     Ok(())
 }

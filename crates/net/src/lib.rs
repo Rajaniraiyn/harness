@@ -1,31 +1,29 @@
 //! OS-native HTTP/WebSocket client.
 //!
-//! - Concrete cfg backends (Apple `NSURLSession`, WinHTTP, curl, Android JNI) —
-//!   no `dyn` Transport on the hot path. Default features pull **no** rustls.
-//! - Runtime-agnostic: `Future` / `Stream` + wakers only. Optional feature `rt`
-//!   adds `Client::send_blocking`; the async API never requires `rt`.
-//! - Portable options on [`ClientOptions`] / [`RequestOptions`]; platform fields
-//!   behind `cfg`. Codecs via [`Format`] (serde traits only — no bundled JSON).
-//! - [`ClientOptions::use_cookies`] maps to each OS jar (Apple HTTPCookieStorage,
-//!   WinHTTP session cookies, curl cookie engine, Android `CookieManager`).
-//! - SSE via [`Response::events`]; H2/H3 prefs via [`ClientBuilder::http_version`];
-//!   transfer scheduling via [`ClientBuilder::network_qos`] (default Utility).
-//! - Optional `android-dataplane` (rustls) falls back to HttpEngine for H3/WS.
+//! - Concrete cfg backends (Apple `NSURLSession`, WinHTTP, libcurl via
+//!   `dlopen`, Android HttpEngine via JNI) — no `dyn` transport, no bundled TLS.
+//! - Runtime-agnostic: `Future` / [`futures_core::Stream`] + wakers only.
+//!   Optional feature `rt` adds [`Client::send_blocking`].
+//! - Portable options on [`ClientOptions`] / [`RequestOptions`]; OS knobs via
+//!   [`ClientBuilder::platform`] / [`RequestOptions::platform`] ([`os`]).
+//! - Codecs via [`Format`] (serde traits only — no bundled JSON).
+//! - SSE via [`Response::events`] (WHATWG parsing rules).
 //!
-//! [`Client`] is `Clone + Send + Sync`: one client fans out many concurrent
-//! `send` / `connect_ws` calls (OS H2/H3 multiplexing where available). Drive
-//! with `rt::spawn` / `join!` or any executor. [`BodyStream`] is executor-agnostic.
+//! [`Client`] is `Clone + Send + Sync`; `send` / `connect_ws` futures are
+//! `Send`. Dropping a `send` future, a [`Response`] or its [`BodyStream`]
+//! before the end cancels the OS transfer.
 
 #![forbid(unsafe_op_in_unsafe_fn)]
 
-/// Fallback `User-Agent` when a configured value is not a valid header.
+/// `User-Agent` fallback used by backends that need a session agent string.
 pub const DEFAULT_USER_AGENT: &str = "net/0.1";
 
+#[cfg(windows)]
 mod buffer;
-mod byte_search;
 mod codec;
 mod error;
 mod options;
+pub mod os;
 mod platform;
 mod reactor;
 mod request;
@@ -34,32 +32,22 @@ mod sse;
 mod util;
 mod ws;
 
-// Keep android-dataplane deps linked when the feature is on (non-Android hosts).
-#[cfg(all(feature = "android-dataplane", not(target_os = "android")))]
-mod _android_dataplane_feature {
-    use rustls as _;
-    use rustls_platform_verifier as _;
-}
-
 pub use codec::{Encoded, Format, FrameDecoder, FromBody, IntoBody, Raw, Text, ws_codec};
-pub use error::NetError;
+pub use error::{IoError, NetError};
 pub use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 pub use options::{CachingBehavior, ClientOptions, HttpVersionPref, ProxyOptions};
-pub use reactor::{
-    BodyStream, COALESCE_MAX, DEFAULT_HIGH_WATER, DEFAULT_LOW_WATER, Pressure, StreamLimits,
-};
+pub use reactor::BodyStream;
 pub use request::{Request, RequestOptions};
 pub use response::{HttpVersion, Response};
-pub use sse::{SseDecoder, SseEvent, SseStream, parse_bytes as parse_sse_bytes};
+pub use sse::{
+    DEFAULT_MAX_EVENT_BYTES, SseDecoder, SseEvent, SseStream, parse_bytes as parse_sse_bytes,
+};
 pub use ws::{WsConnection, WsMessage};
 
 #[cfg(target_os = "android")]
 pub use platform::android::{
     clear_runtime as android_clear_runtime, register_runtime as android_register,
 };
-
-#[cfg(windows)]
-pub use options::WinAutologon;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -68,12 +56,13 @@ use std::time::Duration;
 ///
 /// Cheap to [`Clone`] (`Arc` session). Concurrent `send` calls share one OS
 /// session (NSURLSession / WinHTTP / curl multi / HttpEngine) — connection
-/// reuse and HTTP/2–3 multiplexing are handled by the stack, not by app-level
-/// HTTP/1.1 pipelining.
+/// reuse and HTTP/2–3 multiplexing are handled by the stack.
 #[derive(Clone)]
 pub struct Client {
     inner: Arc<platform::PlatformClient>,
     options: Arc<ClientOptions>,
+    /// Validated `User-Agent` + default headers.
+    defaults: Arc<HeaderMap>,
 }
 
 impl Client {
@@ -93,9 +82,10 @@ impl Client {
 
     /// Perform an HTTP request; body bytes stream via [`Response::body`].
     ///
-    /// Safe to call concurrently on the same or cloned [`Client`].
+    /// Resolves once status + headers arrive. Dropping the future (or the
+    /// returned [`Response`] / [`BodyStream`]) cancels the transfer.
     pub async fn send(&self, mut req: Request) -> Result<Response, NetError> {
-        apply_client_defaults(&self.options, &mut req);
+        self.prepare(&mut req)?;
         self.inner.send(req).await
     }
 
@@ -105,61 +95,70 @@ impl Client {
         rt::block_on(self.send(req))
     }
 
-    /// Open a WebSocket connection.
-    ///
-    /// Each call yields an independent connection; many may be open at once.
+    /// Open a WebSocket connection (`ws://` / `wss://`).
     pub async fn connect_ws(&self, mut req: Request) -> Result<WsConnection, NetError> {
-        apply_client_defaults(&self.options, &mut req);
+        self.prepare(&mut req)?;
         self.inner.connect_ws(req).await
     }
-}
 
-const _: () = {
-    const fn assert_send_sync<T: Send + Sync>() {}
-    const _: () = assert_send_sync::<Client>();
-};
-
-fn apply_client_defaults(opts: &ClientOptions, req: &mut Request) {
-    if let Some(base) = &opts.base_url {
-        if !req.url.starts_with("http://") && !req.url.starts_with("https://") {
-            let mut url = base.clone();
-            if !url.ends_with('/') && !req.url.starts_with('/') {
+    fn prepare(&self, req: &mut Request) -> Result<(), NetError> {
+        req.validate()?;
+        let opts = &*self.options;
+        if let Some(base) = &opts.base_url
+            && !has_scheme(&req.url)
+        {
+            let mut url = String::with_capacity(base.len() + req.url.len() + 1);
+            url.push_str(base.trim_end_matches('/'));
+            if !req.url.starts_with('/') {
                 url.push('/');
             }
             url.push_str(&req.url);
             req.url = url;
         }
-    }
-    if let Some(ua) = &opts.user_agent {
-        req.headers
-            .entry(http::header::USER_AGENT)
-            .or_insert_with(|| {
-                http::HeaderValue::from_str(ua)
-                    .unwrap_or_else(|_| http::HeaderValue::from_static(crate::DEFAULT_USER_AGENT))
-            });
-    }
-    for (name, value) in &opts.default_headers {
-        if let (Ok(n), Ok(v)) = (
-            http::header::HeaderName::try_from(name.as_str()),
-            http::header::HeaderValue::try_from(value.as_str()),
-        ) {
-            req.headers.entry(n).or_insert(v);
+        for name in self.defaults.keys() {
+            if !req.headers.contains_key(name) {
+                for v in self.defaults.get_all(name) {
+                    req.headers.append(name.clone(), v.clone());
+                }
+            }
         }
-    }
-    if req.options.timeout.is_none() {
-        req.options.timeout = opts.request_timeout;
-    }
-    // Session wins: client-off forces the request flag off once here.
-    if !opts.use_cookies {
-        req.options.use_cookies = false;
-    }
-    if !opts.follow_redirects {
-        req.options.follow_redirects = false;
+        if req.options.timeout.is_none() {
+            req.options.timeout = opts.request_timeout;
+        }
+        // Session wins: client-off forces the request flag off.
+        req.options.use_cookies &= opts.use_cookies;
+        req.options.follow_redirects &= opts.follow_redirects;
+        Ok(())
     }
 }
 
-/// Builder for [`Client`]. Platform-specific setters are `cfg`-gated on the same type.
-#[derive(Debug, Clone)]
+/// `scheme://…` per RFC 3986 (`ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )`).
+fn has_scheme(url: &str) -> bool {
+    let Some((scheme, rest)) = url.split_once(':') else {
+        return false;
+    };
+    let mut bytes = scheme.bytes();
+    rest.starts_with("//")
+        && bytes.next().is_some_and(|b| b.is_ascii_alphabetic())
+        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+}
+
+#[allow(dead_code)]
+fn _assert_auto_traits(client: &Client, req: Request) {
+    fn send_sync<T: Send + Sync>(_: &T) {}
+    fn send<T: Send>(_: &T) {}
+    send_sync(client);
+    send(&client.send(req.clone()));
+    send(&client.connect_ws(req));
+    fn types<T: Send + Sync>() {}
+    types::<Response>();
+    types::<BodyStream>();
+    types::<WsConnection>();
+    types::<NetError>();
+}
+
+/// Builder for [`Client`].
+#[derive(Debug, Clone, Default)]
 pub struct ClientBuilder {
     options: ClientOptions,
 }
@@ -167,9 +166,7 @@ pub struct ClientBuilder {
 impl ClientBuilder {
     #[inline]
     pub fn new() -> Self {
-        Self {
-            options: ClientOptions::default(),
-        }
+        Self::default()
     }
 
     #[inline]
@@ -266,129 +263,87 @@ impl ClientBuilder {
         self
     }
 
-    // —— Apple ——
-    #[cfg(target_vendor = "apple")]
+    /// Edit the current target's OS knobs (see [`os`]).
     #[inline]
-    pub fn http_maximum_connections_per_host(mut self, n: usize) -> Self {
-        self.options.http_maximum_connections_per_host = n;
+    pub fn platform(
+        mut self,
+        f: impl FnOnce(os::PlatformClientOptions) -> os::PlatformClientOptions,
+    ) -> Self {
+        self.options.platform = f(self.options.platform);
         self
     }
 
-    #[cfg(target_vendor = "apple")]
-    #[inline]
-    pub fn waits_for_connectivity(mut self, v: bool) -> Self {
-        self.options.waits_for_connectivity = v;
-        self
-    }
-
-    #[cfg(target_vendor = "apple")]
-    #[inline]
-    pub fn allows_expensive_network_access(mut self, v: bool) -> Self {
-        self.options.allows_expensive_network_access = v;
-        self
-    }
-
-    // —— Windows ——
-    #[cfg(windows)]
-    #[inline]
-    pub fn enable_http2(mut self, v: bool) -> Self {
-        self.options.enable_http2 = v;
-        self
-    }
-
-    #[cfg(windows)]
-    #[inline]
-    pub fn automatic_decompression(mut self, v: bool) -> Self {
-        self.options.automatic_decompression = v;
-        self
-    }
-
-    #[cfg(windows)]
-    #[inline]
-    pub fn autologon_policy(mut self, policy: WinAutologon) -> Self {
-        self.options.autologon_policy = policy;
-        self
-    }
-
-    // —— Linux ——
-    #[cfg(all(target_os = "linux", not(target_os = "android")))]
-    #[inline]
-    pub fn tcp_keepalive(mut self, v: bool) -> Self {
-        self.options.tcp_keepalive = v;
-        self
-    }
-
-    #[cfg(all(target_os = "linux", not(target_os = "android")))]
-    #[inline]
-    pub fn max_connects(mut self, n: u32) -> Self {
-        self.options.max_connects = Some(n);
-        self
-    }
-
-    // —— Android ——
-    #[cfg(target_os = "android")]
-    #[inline]
-    pub fn traffic_stats_tag(mut self, tag: i32) -> Self {
-        self.options.traffic_stats_tag = Some(tag);
-        self
-    }
-
+    /// Validate options (headers, base URL) and create the client.
     pub fn build(self) -> Result<Client, NetError> {
-        let options = Arc::new(self.options);
+        let options = self.options;
+        let defaults = default_headers(&options)?;
+        if let Some(base) = &options.base_url
+            && !has_scheme(base)
+        {
+            return Err(NetError::Invalid(format!(
+                "base_url {base:?} must be absolute"
+            )));
+        }
         Ok(Client {
-            inner: Arc::new(platform::PlatformClient::new(options.as_ref())?),
-            options,
+            inner: Arc::new(platform::PlatformClient::new(&options)?),
+            options: Arc::new(options),
+            defaults: Arc::new(defaults),
         })
     }
 }
 
-impl Default for ClientBuilder {
-    #[inline]
-    fn default() -> Self {
-        Self::new()
+fn default_headers(options: &ClientOptions) -> Result<HeaderMap, NetError> {
+    let mut map = HeaderMap::new();
+    if let Some(ua) = &options.user_agent {
+        let v = HeaderValue::try_from(ua.as_str())
+            .map_err(|_| NetError::Invalid(format!("user agent {ua:?}")))?;
+        map.insert(http::header::USER_AGENT, v);
     }
+    for (name, value) in &options.default_headers {
+        let n = HeaderName::try_from(name.as_str())
+            .map_err(|_| NetError::Invalid(format!("default header name {name:?}")))?;
+        let v = HeaderValue::try_from(value.as_str())
+            .map_err(|_| NetError::Invalid(format!("default header value for {name:?}")))?;
+        map.append(n, v);
+    }
+    Ok(map)
 }
 
-/// Expand `items` only when compiling for Apple platforms.
-#[macro_export]
-macro_rules! cfg_apple {
-    ($($item:item)*) => {
-        $(
-            #[cfg(target_vendor = "apple")]
-            $item
-        )*
-    };
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-/// Expand `items` only when compiling for Windows.
-#[macro_export]
-macro_rules! cfg_windows {
-    ($($item:item)*) => {
-        $(
-            #[cfg(windows)]
-            $item
-        )*
-    };
-}
+    #[test]
+    fn scheme_detection() {
+        assert!(has_scheme("https://a/b"));
+        assert!(has_scheme("wss://a"));
+        assert!(has_scheme("svn+ssh://a"));
+        assert!(!has_scheme("/path"));
+        assert!(!has_scheme("localhost:8080/x"));
+        assert!(!has_scheme("a/b?u=http://x"));
+        assert!(!has_scheme("://x"));
+    }
 
-/// Expand `items` only when compiling for Linux (non-Android).
-#[macro_export]
-macro_rules! cfg_linux {
-    ($($item:item)*) => {
-        $(
-            #[cfg(all(target_os = "linux", not(target_os = "android")))]
-            $item
-        )*
-    };
-}
+    #[test]
+    fn default_headers_validated() {
+        let ok = ClientOptions {
+            user_agent: Some("ua/1".into()),
+            default_headers: vec![("x-a".into(), "1".into()), ("x-a".into(), "2".into())],
+            ..ClientOptions::default()
+        };
+        let map = default_headers(&ok).unwrap();
+        assert_eq!(map.get_all("x-a").iter().count(), 2);
+        assert_eq!(map.get(http::header::USER_AGENT).unwrap(), "ua/1");
 
-/// Expand `items` only when compiling for Android.
-#[macro_export]
-macro_rules! cfg_android {
-    ($($item:item)*) => {
-        $(
-            #[cfg(target_os = "android")]
-            $item
-        )*
-    };
+        let bad = ClientOptions {
+            default_headers: vec![("bad name".into(), "1".into())],
+            ..ClientOptions::default()
+        };
+        assert!(matches!(default_headers(&bad), Err(NetError::Invalid(_))));
+        let bad = ClientOptions {
+            user_agent: Some("a\nb".into()),
+            ..ClientOptions::default()
+        };
+        assert!(matches!(default_headers(&bad), Err(NetError::Invalid(_))));
+    }
 }

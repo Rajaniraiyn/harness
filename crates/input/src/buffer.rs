@@ -1,74 +1,89 @@
 //! UTF-8 / grapheme-safe cursor motion and deletes on a (possibly multiline) buffer.
 
-use super::byte_search::{contains_byte, find_byte, rfind_byte};
+use memchr::{memchr, memchr_iter, memrchr};
+
 use super::display::{self, col_to_offset, next_grapheme, prev_grapheme};
 
 #[derive(Debug, Default)]
-pub struct LineBuf {
-    pub text: String,
+pub(crate) struct LineBuf {
+    pub(crate) text: String,
     /// Byte index; always a grapheme boundary.
-    pub cursor: usize,
+    pub(crate) cursor: usize,
 }
 
 impl LineBuf {
-    pub fn clear(&mut self) {
+    pub(crate) fn set(&mut self, s: &str) {
         self.text.clear();
-        self.cursor = 0;
-    }
-
-    pub fn set(&mut self, s: impl Into<String>) {
-        self.text = s.into();
+        self.text.push_str(s);
         self.cursor = self.text.len();
     }
 
-    pub fn insert(&mut self, ch: char) {
+    pub(crate) fn insert(&mut self, ch: char) {
         self.text.insert(self.cursor, ch);
         self.cursor += ch.len_utf8();
     }
 
-    pub fn insert_str(&mut self, s: &str) {
+    pub(crate) fn insert_str(&mut self, s: &str) {
         self.text.insert_str(self.cursor, s);
         self.cursor += s.len();
     }
 
-    pub fn move_left(&mut self) {
+    /// Replace `text[start..cursor]` with `with` (completion); cursor lands after it.
+    pub(crate) fn replace_before_cursor(&mut self, start: usize, with: &str) {
+        let mut start = start.min(self.cursor);
+        while !self.text.is_char_boundary(start) {
+            start -= 1;
+        }
+        self.text.replace_range(start..self.cursor, with);
+        self.cursor = start + with.len();
+    }
+
+    pub(crate) fn move_left(&mut self) {
         self.cursor = prev_grapheme(&self.text, self.cursor);
     }
 
-    pub fn move_right(&mut self) {
+    pub(crate) fn move_right(&mut self) {
         self.cursor = next_grapheme(&self.text, self.cursor);
     }
 
-    pub fn move_line_start(&mut self) {
+    pub(crate) fn move_line_start(&mut self) {
         self.cursor = line_start(&self.text, self.cursor);
     }
 
-    pub fn move_line_end(&mut self) {
+    pub(crate) fn move_line_end(&mut self) {
         self.cursor = line_end(&self.text, self.cursor);
     }
 
-    pub fn move_word_left(&mut self) {
+    pub(crate) fn move_word_left(&mut self) {
         self.cursor = prev_word(&self.text, self.cursor);
     }
 
-    pub fn move_word_right(&mut self) {
+    pub(crate) fn move_word_right(&mut self) {
         self.cursor = next_word(&self.text, self.cursor);
     }
 
-    pub fn move_up(&mut self) -> bool {
-        let (start, _) = line_span(&self.text, self.cursor);
+    pub(crate) fn move_buf_start(&mut self) {
+        self.cursor = 0;
+    }
+
+    pub(crate) fn move_buf_end(&mut self) {
+        self.cursor = self.text.len();
+    }
+
+    pub(crate) fn move_up(&mut self) -> bool {
+        let start = line_start(&self.text, self.cursor);
         if start == 0 {
             return false;
         }
         let col = display::cols(&self.text[start..self.cursor]);
         let prev_end = start - 1;
         let prev_start = line_start(&self.text, prev_end);
-        self.cursor = col_to_offset(&self.text[prev_start..prev_end], col) + prev_start;
+        self.cursor = prev_start + col_to_offset(&self.text[prev_start..prev_end], col);
         true
     }
 
-    pub fn move_down(&mut self) -> bool {
-        let (_, end) = line_span(&self.text, self.cursor);
+    pub(crate) fn move_down(&mut self) -> bool {
+        let end = line_end(&self.text, self.cursor);
         if end >= self.text.len() {
             return false;
         }
@@ -76,36 +91,18 @@ impl LineBuf {
         let col = display::cols(&self.text[start..self.cursor]);
         let next_start = end + 1;
         let next_end = line_end(&self.text, next_start);
-        self.cursor = col_to_offset(&self.text[next_start..next_end], col) + next_start;
+        self.cursor = next_start + col_to_offset(&self.text[next_start..next_end], col);
         true
     }
 
-    pub fn move_buf_start(&mut self) {
-        self.cursor = 0;
-    }
-
-    pub fn move_buf_end(&mut self) {
-        self.cursor = self.text.len();
-    }
-
-    /// Move vertically by `delta` rows (negative = up), preserving column.
-    /// Returns `true` if the cursor row changed.
-    pub fn move_rows(&mut self, delta: i32) -> bool {
-        if delta == 0 {
-            return false;
-        }
+    /// Move up (`up`) or down by `n` rows, preserving column.
+    /// Returns `true` if the cursor moved.
+    pub(crate) fn move_rows(&mut self, n: usize, up: bool) -> bool {
         let before = self.cursor;
-        if delta < 0 {
-            for _ in 0..(-delta as u32) {
-                if !self.move_up() {
-                    break;
-                }
-            }
-        } else {
-            for _ in 0..(delta as u32) {
-                if !self.move_down() {
-                    break;
-                }
+        for _ in 0..n {
+            let moved = if up { self.move_up() } else { self.move_down() };
+            if !moved {
+                break;
             }
         }
         self.cursor != before
@@ -113,74 +110,58 @@ impl LineBuf {
 
     /// 0-based row containing the cursor.
     #[inline]
-    pub fn cursor_row(&self) -> usize {
-        row_of(&self.text, self.cursor)
+    pub(crate) fn cursor_row(&self) -> usize {
+        memchr_iter(b'\n', &self.text.as_bytes()[..self.cursor]).count()
     }
 
-    /// Total physical rows (`\\n` count + 1).
-    #[inline]
-    pub fn row_count(&self) -> usize {
-        row_count(&self.text)
+    /// Total rows (`\n` count + 1).
+    #[cfg(test)]
+    pub(crate) fn row_count(&self) -> usize {
+        memchr_iter(b'\n', self.text.as_bytes()).count() + 1
     }
 
-    pub fn delete_left(&mut self) -> bool {
-        if self.cursor == 0 {
-            return false;
-        }
+    pub(crate) fn delete_left(&mut self) -> bool {
         let start = prev_grapheme(&self.text, self.cursor);
-        self.text.replace_range(start..self.cursor, "");
-        self.cursor = start;
-        true
+        self.delete(start, self.cursor)
     }
 
-    pub fn delete_right(&mut self) -> bool {
-        if self.cursor >= self.text.len() {
-            return false;
-        }
+    pub(crate) fn delete_right(&mut self) -> bool {
         let end = next_grapheme(&self.text, self.cursor);
-        self.text.replace_range(self.cursor..end, "");
-        true
+        self.delete(self.cursor, end)
     }
 
-    pub fn delete_word_left(&mut self) -> bool {
-        if self.cursor == 0 {
-            return false;
-        }
+    pub(crate) fn delete_word_left(&mut self) -> bool {
         let start = prev_word(&self.text, self.cursor);
-        self.text.replace_range(start..self.cursor, "");
-        self.cursor = start;
-        true
+        self.delete(start, self.cursor)
     }
 
-    pub fn delete_word_right(&mut self) -> bool {
-        if self.cursor >= self.text.len() {
-            return false;
-        }
+    pub(crate) fn delete_word_right(&mut self) -> bool {
         let end = next_word(&self.text, self.cursor);
-        self.text.replace_range(self.cursor..end, "");
-        true
+        self.delete(self.cursor, end)
     }
 
-    pub fn delete_to_line_start(&mut self) -> bool {
+    pub(crate) fn delete_to_line_start(&mut self) -> bool {
         let start = line_start(&self.text, self.cursor);
-        if start == self.cursor {
+        self.delete(start, self.cursor)
+    }
+
+    pub(crate) fn delete_to_line_end(&mut self) -> bool {
+        let end = line_end(&self.text, self.cursor);
+        self.delete(self.cursor, end)
+    }
+
+    /// Remove `start..end` (around or at the cursor); cursor → `start`.
+    fn delete(&mut self, start: usize, end: usize) -> bool {
+        if start == end {
             return false;
         }
-        self.text.replace_range(start..self.cursor, "");
+        self.text.replace_range(start..end, "");
         self.cursor = start;
         true
     }
 
-    pub fn delete_to_line_end(&mut self) -> bool {
-        let end = line_end(&self.text, self.cursor);
-        if end == self.cursor {
-            return false;
-        }
-        self.text.replace_range(self.cursor..end, "");
-        true
-    }
-
-    pub fn take_shell_continuation(&mut self) -> bool {
+    /// Shell idiom: a trailing unescaped `\` turns Enter into a line break.
+    pub(crate) fn take_shell_continuation(&mut self) -> bool {
         if !shell_continuation(&self.text) {
             return false;
         }
@@ -192,65 +173,17 @@ impl LineBuf {
 }
 
 pub(crate) fn shell_continuation(s: &str) -> bool {
-    let mut n = 0usize;
-    for b in s.as_bytes().iter().rev() {
-        if *b == b'\\' {
-            n += 1;
-        } else {
-            break;
-        }
-    }
+    let n = s.bytes().rev().take_while(|&b| b == b'\\').count();
     n % 2 == 1
 }
 
-fn line_start(s: &str, cur: usize) -> usize {
-    rfind_byte(s[..cur].as_bytes(), b'\n').map(|i| i + 1).unwrap_or(0)
+/// Start of the row containing `cur`.
+pub(crate) fn line_start(s: &str, cur: usize) -> usize {
+    memrchr(b'\n', &s.as_bytes()[..cur]).map_or(0, |i| i + 1)
 }
 
 fn line_end(s: &str, cur: usize) -> usize {
-    find_byte(s[cur..].as_bytes(), b'\n')
-        .map(|i| cur + i)
-        .unwrap_or(s.len())
-}
-
-/// Fast check used by the echo-append fast path.
-#[inline]
-pub(crate) fn is_single_line(s: &str) -> bool {
-    !contains_byte(s.as_bytes(), b'\n')
-}
-
-#[inline]
-pub(crate) fn row_count(s: &str) -> usize {
-    super::byte_search::count_byte(s.as_bytes(), b'\n') + 1
-}
-
-#[inline]
-pub(crate) fn row_of(s: &str, cur: usize) -> usize {
-    super::byte_search::count_byte(s[..cur].as_bytes(), b'\n')
-}
-
-/// Body of 0-based row `n` (without the trailing newline).
-pub(crate) fn nth_row(s: &str, n: usize) -> &str {
-    let bytes = s.as_bytes();
-    let mut start = 0usize;
-    let mut row = 0usize;
-    loop {
-        let end = find_byte(&bytes[start..], b'\n')
-            .map(|i| start + i)
-            .unwrap_or(s.len());
-        if row == n {
-            return &s[start..end];
-        }
-        if end >= s.len() {
-            return "";
-        }
-        start = end + 1;
-        row += 1;
-    }
-}
-
-fn line_span(s: &str, cur: usize) -> (usize, usize) {
-    (line_start(s, cur), line_end(s, cur))
+    memchr(b'\n', &s.as_bytes()[cur..]).map_or(s.len(), |i| cur + i)
 }
 
 fn is_word(c: char) -> bool {
@@ -258,11 +191,7 @@ fn is_word(c: char) -> bool {
 }
 
 fn char_before(s: &str, cur: usize) -> Option<char> {
-    if cur == 0 {
-        return None;
-    }
-    let i = prev_grapheme(s, cur);
-    s[i..cur].chars().next()
+    s[..cur].chars().next_back()
 }
 
 fn char_at(s: &str, cur: usize) -> Option<char> {
@@ -270,11 +199,7 @@ fn char_at(s: &str, cur: usize) -> Option<char> {
 }
 
 fn prev_word(s: &str, mut cur: usize) -> usize {
-    if cur == 0 {
-        return 0;
-    }
-    cur = prev_grapheme(s, cur);
-    while cur > 0 && char_at(s, cur).is_some_and(|c| !is_word(c)) {
+    while cur > 0 && char_before(s, cur).is_some_and(|c| !is_word(c)) {
         cur = prev_grapheme(s, cur);
     }
     while cur > 0 && char_before(s, cur).is_some_and(is_word) {
@@ -285,20 +210,11 @@ fn prev_word(s: &str, mut cur: usize) -> usize {
 
 fn next_word(s: &str, mut cur: usize) -> usize {
     let len = s.len();
-    if cur >= len {
-        return len;
+    while cur < len && char_at(s, cur).is_some_and(|c| !is_word(c)) {
+        cur = next_grapheme(s, cur);
     }
-    if char_at(s, cur).is_some_and(is_word) {
-        while cur < len && char_at(s, cur).is_some_and(is_word) {
-            cur = next_grapheme(s, cur);
-        }
-    } else {
-        while cur < len && char_at(s, cur).is_some_and(|c| !is_word(c)) {
-            cur = next_grapheme(s, cur);
-        }
-        while cur < len && char_at(s, cur).is_some_and(is_word) {
-            cur = next_grapheme(s, cur);
-        }
+    while cur < len && char_at(s, cur).is_some_and(is_word) {
+        cur = next_grapheme(s, cur);
     }
     cur
 }
@@ -311,6 +227,7 @@ mod checks {
         let s = "hello, world_x";
         assert_eq!(prev_word(s, s.len()), 7);
         assert_eq!(prev_word(s, 7), 0);
+        assert_eq!(prev_word(s, 6), 0);
         assert_eq!(next_word(s, 0), 5);
         assert_eq!(next_word(s, 5), s.len());
     }
@@ -347,20 +264,50 @@ mod checks {
         assert_eq!(b.text, "ab\n");
     }
 
-    pub fn emoji_delete() {
+    /// Every edit keeps the cursor on a char boundary within the text.
+    pub fn edits_keep_cursor_valid(text: &str, cursor: usize, op: u8) {
         let mut b = LineBuf {
-            text: "a👍b".into(),
-            cursor: "a👍".len(),
+            text: text.into(),
+            cursor,
         };
-        assert!(b.delete_left());
-        assert_eq!(b.text, "ab");
-        assert_eq!(b.cursor, 1);
+        match op % 12 {
+            0 => b.move_left(),
+            1 => b.move_right(),
+            2 => b.move_word_left(),
+            3 => b.move_word_right(),
+            4 => {
+                let _ = b.move_up();
+            }
+            5 => {
+                let _ = b.move_down();
+            }
+            6 => {
+                let _ = b.delete_left();
+            }
+            7 => {
+                let _ = b.delete_right();
+            }
+            8 => {
+                let _ = b.delete_word_left();
+            }
+            9 => {
+                let _ = b.delete_word_right();
+            }
+            10 => {
+                let _ = b.delete_to_line_start();
+            }
+            _ => {
+                let _ = b.delete_to_line_end();
+            }
+        }
+        assert!(b.cursor <= b.text.len());
+        assert!(b.text.is_char_boundary(b.cursor));
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{checks, nth_row, LineBuf};
+    use super::{LineBuf, checks};
 
     #[test]
     fn word_hops() {
@@ -376,7 +323,33 @@ mod tests {
 
     #[test]
     fn emoji_delete() {
-        checks::emoji_delete();
+        let mut b = LineBuf {
+            text: "a👍b".into(),
+            cursor: "a👍".len(),
+        };
+        assert!(b.delete_left());
+        assert_eq!(b.text, "ab");
+        assert_eq!(b.cursor, 1);
+    }
+
+    #[test]
+    fn edits_keep_cursor_valid() {
+        let s = "aé 👍\nx_y, z\n\n你好";
+        for cur in (0..=s.len()).filter(|&i| s.is_char_boundary(i)) {
+            for op in 0..12 {
+                checks::edits_keep_cursor_valid(s, cur, op);
+            }
+        }
+    }
+
+    #[test]
+    fn completion_replace() {
+        let mut b = LineBuf::default();
+        b.set("git ch tail");
+        b.cursor = 6;
+        b.replace_before_cursor(4, "checkout");
+        assert_eq!(b.text, "git checkout tail");
+        assert_eq!(b.cursor, 12);
     }
 
     #[test]
@@ -386,16 +359,13 @@ mod tests {
             cursor: 0,
         };
         assert_eq!(b.row_count(), 5);
-        assert_eq!(nth_row(&b.text, 0), "a");
-        assert_eq!(nth_row(&b.text, 2), "c");
-        assert_eq!(nth_row(&b.text, 4), "e");
-        assert!(b.move_rows(3));
+        assert!(b.move_rows(3, false));
         assert_eq!(b.cursor_row(), 3);
-        assert!(b.move_rows(-2));
+        assert!(b.move_rows(2, true));
         assert_eq!(b.cursor_row(), 1);
-        assert!(b.move_rows(-10));
+        assert!(b.move_rows(10, true));
         assert_eq!(b.cursor_row(), 0);
-        assert!(!b.move_rows(-1));
+        assert!(!b.move_rows(1, true));
     }
 }
 
@@ -418,5 +388,29 @@ mod verify {
             s.push('\\');
         }
         assert_eq!(shell_continuation(&s), n % 2 == 1);
+    }
+
+    /// Nondeterministic ASCII text (incl. `\n`, `\r`, space, word chars), cursor and op.
+    /// ASCII keeps the grapheme fast paths (no Unicode tables) so the proof stays tractable.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn edits_keep_cursor_valid() {
+        const ALPHABET: [u8; 5] = [b'a', b'_', b' ', b'\n', b'\r'];
+        let len: usize = kani::any();
+        kani::assume(len <= 4);
+        let mut bytes = [0u8; 4];
+        for b in bytes.iter_mut().take(len) {
+            let i: usize = kani::any();
+            kani::assume(i < ALPHABET.len());
+            *b = ALPHABET[i];
+        }
+        let text = core::str::from_utf8(&bytes[..len]).unwrap();
+        let cursor: usize = kani::any();
+        kani::assume(cursor <= len);
+        // `\r\n` is one grapheme: never start between the pair.
+        kani::assume(
+            !(cursor > 0 && cursor < len && bytes[cursor - 1] == b'\r' && bytes[cursor] == b'\n'),
+        );
+        checks::edits_keep_cursor_valid(text, cursor, kani::any());
     }
 }

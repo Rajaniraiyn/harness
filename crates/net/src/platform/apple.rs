@@ -1,5 +1,9 @@
 //! `NSURLSession` backend. `unsafe` is objc2 interop; ownership on RAII types.
-#![allow(clippy::undocumented_unsafe_blocks)]
+//!
+//! Delegate callbacks run on one *serial* `NSOperationQueue` (per-task
+//! ordering of `didReceiveData`). Flow control and cancellation use
+//! `NSURLSessionTask` `suspend` / `resume` / `cancel`, which Apple documents
+//! as callable from any thread.
 #![allow(clippy::multiple_unsafe_ops_per_block)]
 
 use std::collections::HashMap;
@@ -26,7 +30,7 @@ use objc2_foundation::{
 
 use crate::error::NetError;
 use crate::options::{CachingBehavior, ClientOptions, HttpVersionPref, ProxyOptions};
-use crate::reactor::{BodyStream, ChunkSender, Pressure, StreamLimits};
+use crate::reactor::{BodyControl, BodyStream, ChunkSender, StreamLimits};
 use crate::request::Request;
 use crate::response::{HttpVersion, Response};
 use crate::util::{
@@ -64,6 +68,8 @@ define_class!(
                 dyn Fn(NSURLSessionAuthChallengeDisposition, *mut NSURLCredential),
             >,
         ) {
+            // SAFETY: protectionSpace / authenticationMethod are plain getters;
+            // the constant is a valid NSString static.
             let is_server_trust = unsafe {
                 challenge
                     .protectionSpace()
@@ -74,7 +80,9 @@ define_class!(
                 // credentialForTrust: / serverTrust are Security-gated in objc2;
                 // call via msg_send so we don't pull in the Security crate.
                 let space = challenge.protectionSpace();
+                // SAFETY: `serverTrust` returns a SecTrustRef (+0) for server-trust challenges.
                 let trust: *mut AnyObject = unsafe { msg_send![&*space, serverTrust] };
+                // SAFETY: `credentialForTrust:` accepts that SecTrustRef; returns +0 credential.
                 let cred: *mut NSURLCredential =
                     unsafe { msg_send![NSURLCredential::class(), credentialForTrust: trust] };
                 completion_handler
@@ -171,6 +179,7 @@ impl SessionDelegate {
             pending: Mutex::new(HashMap::new()),
             insecure_skip_verify,
         });
+        // SAFETY: NSObject's designated initialiser on a freshly allocated instance.
         unsafe { msg_send![super(this), init] }
     }
 
@@ -194,8 +203,10 @@ pub struct PlatformClient {
     session: Mutex<Option<AppleSession>>,
 }
 
-// SAFETY: see struct docs.
+// SAFETY: NSURLSession, its delegate (Mutex-guarded ivars) and the operation
+// queue are thread-safe Foundation objects; access is serialised by `session`.
 unsafe impl Send for PlatformClient {}
+// SAFETY: as above.
 unsafe impl Sync for PlatformClient {}
 
 impl PlatformClient {
@@ -232,26 +243,26 @@ impl PlatformClient {
             }
         };
 
+        let os = &options.platform;
         config.setHTTPShouldSetCookies(options.use_cookies);
-        config.setHTTPMaximumConnectionsPerHost(options.http_maximum_connections_per_host as isize);
-        config.setWaitsForConnectivity(options.waits_for_connectivity);
-        config.setAllowsExpensiveNetworkAccess(options.allows_expensive_network_access);
+        config.setHTTPMaximumConnectionsPerHost(os.http_maximum_connections_per_host as isize);
+        config.setWaitsForConnectivity(os.waits_for_connectivity);
+        config.setAllowsExpensiveNetworkAccess(os.allows_expensive_network_access);
         if let Some(timeout) = options.request_timeout {
+            // Request interval = idle timeout; resource interval = whole-transfer cap.
             config.setTimeoutIntervalForRequest(timeout.as_secs_f64());
+            config.setTimeoutIntervalForResource(timeout.as_secs_f64());
         }
         apply_proxy(&config, &options.proxy);
 
         let queue = NSOperationQueue::new();
-        // Concurrent callbacks are OK: `pending` is Mutex-guarded. Cap keeps
-        // delegate fan-in bounded while allowing parallel body delivery.
-        let n = std::thread::available_parallelism()
-            .map(|n| n.get().clamp(2, 8) as isize)
-            .unwrap_or(4);
-        queue.setMaxConcurrentOperationCount(n);
+        // Serial: required for in-order didReceiveData per task.
+        queue.setMaxConcurrentOperationCount(1);
         queue.setName(Some(ns_string!("net.nsurlsession")));
         queue.setQualityOfService(qos_to_ns(options.network_qos));
 
         let delegate = SessionDelegate::new(options.insecure_skip_verify);
+        // SAFETY: valid configuration, delegate and queue; the session retains them.
         let session = unsafe {
             NSURLSession::sessionWithConfiguration_delegate_delegateQueue(
                 &config,
@@ -279,31 +290,8 @@ impl PlatformClient {
     }
 
     pub async fn send(&self, req: Request) -> Result<Response, NetError> {
-        let (session, delegate) = self.session_handles()?;
-        let (body_tx, body_rx) = BodyStream::pair_with(StreamLimits::from(&self.options));
-        let (meta_tx, meta_rx) = Oneshot::channel();
-        let pending = Arc::new(PendingHttp {
-            meta_tx: Mutex::new(Some(meta_tx)),
-            body_tx,
-            follow_redirects: req.options.follow_redirects,
-        });
-
-        // ObjC values are !Send — create/resume before `.await`.
-        {
-            let ns_req = build_url_request(&req, &self.options)?;
-            let task = session.dataTaskWithRequest(&ns_req);
-            let id = task.taskIdentifier();
-
-            let pressure_task = SendDataTask(task.clone());
-            BodyStream::set_pressure_hook_on_sender(&pending.body_tx, move |p| match p {
-                Pressure::High => pressure_task.0.suspend(),
-                Pressure::Low => pressure_task.0.resume(),
-            });
-
-            delegate.register(id, Arc::clone(&pending));
-            task.resume();
-        }
-
+        let (body_rx, meta_rx) = self.start(&req)?;
+        // `body_rx` lives in this future: dropping it cancels the task.
         let (status, headers, version) = meta_rx.await?;
         Ok(Response {
             status,
@@ -313,15 +301,35 @@ impl PlatformClient {
         })
     }
 
+    /// Create + resume the data task synchronously: ObjC values are `!Send`
+    /// and must not live across an `.await`.
+    fn start(&self, req: &Request) -> Result<(BodyStream, Oneshot<ResponseMeta>), NetError> {
+        let (session, delegate) = self.session_handles()?;
+        let (body_tx, body_rx) = BodyStream::pair_with(StreamLimits::from(&self.options));
+        let (meta_tx, meta_rx) = Oneshot::channel();
+        let ns_req = build_url_request(req, &self.options)?;
+        let task = session.dataTaskWithRequest(&ns_req);
+        body_tx.set_control(Arc::new(TaskControl(task.clone())));
+        let pending = Arc::new(PendingHttp {
+            meta_tx: Mutex::new(Some(meta_tx)),
+            body_tx,
+            follow_redirects: req.options.follow_redirects,
+        });
+        delegate.register(task.taskIdentifier(), pending);
+        task.resume();
+        Ok((body_rx, meta_rx))
+    }
+
     pub async fn connect_ws(&self, req: Request) -> Result<WsConnection, NetError> {
+        Ok(WsConnection::new(self.start_ws(&req)?))
+    }
+
+    fn start_ws(&self, req: &Request) -> Result<PlatformWebSocket, NetError> {
         let (session, _) = self.session_handles()?;
-        let task = {
-            let ns_req = build_url_request(&req, &self.options)?;
-            let task = session.webSocketTaskWithRequest(&ns_req);
-            task.resume();
-            task
-        };
-        Ok(WsConnection::new(PlatformWebSocket { task }))
+        let ns_req = build_url_request(req, &self.options)?;
+        let task = session.webSocketTaskWithRequest(&ns_req);
+        task.resume();
+        Ok(PlatformWebSocket { task })
     }
 }
 
@@ -329,67 +337,81 @@ pub struct PlatformWebSocket {
     task: Retained<NSURLSessionWebSocketTask>,
 }
 
-// SAFETY: NSURLSession owns the socket; completions run on the serial queue.
+// SAFETY: NSURLSessionTask is thread-safe; completions run on the session queue.
 unsafe impl Send for PlatformWebSocket {}
+// SAFETY: as above — only thread-safe task methods are called through `&self`.
 unsafe impl Sync for PlatformWebSocket {}
+
+impl Drop for PlatformWebSocket {
+    fn drop(&mut self) {
+        // Otherwise the socket stays open inside the session.
+        self.task.cancel();
+    }
+}
 
 impl PlatformWebSocket {
     pub async fn send(&self, message: WsMessage) -> Result<(), NetError> {
-        let task = self.task.clone();
-        match message {
+        if let WsMessage::Close(close) = message {
+            let (code, reason) = close.unwrap_or((1000, String::new()));
+            return self.close(code, &reason).await;
+        }
+        // Sync helper: no ObjC value lives across the `.await` (future stays Send).
+        self.start_send(message)?.await
+    }
+
+    fn start_send(&self, message: WsMessage) -> Result<Oneshot<()>, NetError> {
+        let ns_msg = match message {
             WsMessage::Text(bytes) => {
                 let text = std::str::from_utf8(&bytes)
                     .map_err(|e| NetError::Protocol(format!("websocket text utf-8: {e}")))?;
-                let s = NSString::from_str(text);
-                let ns_msg = NSURLSessionWebSocketMessage::initWithString(
+                NSURLSessionWebSocketMessage::initWithString(
                     NSURLSessionWebSocketMessage::alloc(),
-                    &s,
-                );
-                await_ns_error(move |handler| unsafe {
-                    task.sendMessage_completionHandler(&ns_msg, handler);
-                })
-                .await
+                    &NSString::from_str(text),
+                )
             }
-            WsMessage::Binary(bytes) => {
-                let data = NSData::with_bytes(&bytes);
-                let ns_msg = NSURLSessionWebSocketMessage::initWithData(
-                    NSURLSessionWebSocketMessage::alloc(),
-                    &data,
-                );
-                await_ns_error(move |handler| unsafe {
-                    task.sendMessage_completionHandler(&ns_msg, handler);
-                })
-                .await
+            WsMessage::Binary(bytes) => NSURLSessionWebSocketMessage::initWithData(
+                NSURLSessionWebSocketMessage::alloc(),
+                &NSData::with_bytes(&bytes),
+            ),
+            WsMessage::Ping(_) | WsMessage::Pong(_) | WsMessage::Close(_) => {
+                return Err(NetError::Unsupported(
+                    "NSURLSessionWebSocketTask ping/pong are handled by the OS",
+                ));
             }
-            WsMessage::Ping(_) | WsMessage::Pong(_) => {
-                Err(NetError::Protocol("use OS ping API for ping/pong".into()))
-            }
-            WsMessage::Close(close) => {
-                let (code, reason) = close.unwrap_or((1000, String::new()));
-                close_task(&task, code, &reason)
-            }
-        }
+        };
+        let (tx, rx) = Oneshot::channel();
+        let block = error_block(tx);
+        // SAFETY: valid message; the block is copied by the callee and called once.
+        unsafe { self.task.sendMessage_completionHandler(&ns_msg, &block) };
+        Ok(rx)
     }
 
     pub async fn recv(&self) -> Result<WsMessage, NetError> {
-        let task = self.task.clone();
+        self.start_recv().await
+    }
+
+    fn start_recv(&self) -> Oneshot<WsMessage> {
         let (tx, rx) = Oneshot::channel();
+        let tx = Mutex::new(Some(tx));
         let block = RcBlock::new(
             move |msg: *mut NSURLSessionWebSocketMessage, err: *mut NSError| {
                 let result = if !err.is_null() {
+                    // SAFETY: non-null NSError passed by Foundation for this call.
                     Err(map_ns_error(unsafe { &*err }))
                 } else if msg.is_null() {
                     Err(NetError::Protocol("empty websocket message".into()))
                 } else {
+                    // SAFETY: non-null message passed by Foundation for this call.
                     ws_message_from_ns(unsafe { &*msg })
                 };
-                tx.complete(result);
+                if let Some(tx) = lock(&tx).take() {
+                    tx.complete(result);
+                }
             },
         );
-        unsafe {
-            task.receiveMessageWithCompletionHandler(&block);
-        }
-        rx.await
+        // SAFETY: the block is copied by the callee and called at most once.
+        unsafe { self.task.receiveMessageWithCompletionHandler(&block) };
+        rx
     }
 
     pub async fn close(&self, code: u16, reason: &str) -> Result<(), NetError> {
@@ -397,21 +419,20 @@ impl PlatformWebSocket {
     }
 }
 
-fn await_ns_error<F>(start: F) -> Oneshot<()>
-where
-    F: FnOnce(&Block<dyn Fn(*mut NSError)>) + Send + 'static,
-{
-    let (tx, rx) = Oneshot::channel();
-    let block = RcBlock::new(move |err: *mut NSError| {
+/// `^(NSError *)` completion that resolves `tx` once.
+fn error_block(tx: OneshotSender<()>) -> RcBlock<dyn Fn(*mut NSError)> {
+    let tx = Mutex::new(Some(tx));
+    RcBlock::new(move |err: *mut NSError| {
         let result = if err.is_null() {
             Ok(())
         } else {
+            // SAFETY: non-null NSError passed by Foundation for this call.
             Err(map_ns_error(unsafe { &*err }))
         };
-        tx.complete(result);
-    });
-    start(&block);
-    rx
+        if let Some(tx) = lock(&tx).take() {
+            tx.complete(result);
+        }
+    })
 }
 
 fn close_task(task: &NSURLSessionWebSocketTask, code: u16, reason: &str) -> Result<(), NetError> {
@@ -427,14 +448,31 @@ struct ImmNsData(Retained<NSData>);
 
 // SAFETY: built only from `NSData::copy()`; bytes are never mutated afterward.
 unsafe impl Send for ImmNsData {}
+// SAFETY: as above (read-only).
 unsafe impl Sync for ImmNsData {}
 
-/// `NSURLSessionTask::{suspend,resume}` are documented thread-safe.
-struct SendDataTask(Retained<NSURLSessionDataTask>);
+/// [`BodyControl`] over `NSURLSessionTask` suspend / resume / cancel, which
+/// Apple documents as thread-safe.
+struct TaskControl(Retained<NSURLSessionDataTask>);
 
-// SAFETY: only suspend/resume are invoked across threads.
-unsafe impl Send for SendDataTask {}
-unsafe impl Sync for SendDataTask {}
+// SAFETY: only the thread-safe suspend / resume / cancel are called.
+unsafe impl Send for TaskControl {}
+// SAFETY: as above.
+unsafe impl Sync for TaskControl {}
+
+impl BodyControl for TaskControl {
+    fn set_paused(&self, paused: bool) {
+        if paused {
+            self.0.suspend();
+        } else {
+            self.0.resume();
+        }
+    }
+
+    fn cancel(&self) {
+        self.0.cancel();
+    }
+}
 
 impl AsRef<[u8]> for ImmNsData {
     fn as_ref(&self) -> &[u8] {
@@ -481,9 +519,11 @@ fn build_url_request(
         CachingBehavior::BestEffort => NSURLRequestCachePolicy::UseProtocolCachePolicy,
     };
     ns_req.setCachePolicy(cache_policy);
-    ns_req.setAllowsCellularAccess(req.options.allows_cellular);
-    ns_req.setAllowsConstrainedNetworkAccess(req.options.allows_constrained_network);
-    ns_req.setAllowsExpensiveNetworkAccess(req.options.allows_expensive_network);
+    let os = &req.options.platform;
+    ns_req.setAllowsCellularAccess(os.allows_cellular);
+    ns_req.setAllowsConstrainedNetworkAccess(os.allows_constrained_network);
+    ns_req.setAllowsExpensiveNetworkAccess(os.allows_expensive_network);
+
     ns_req.setHTTPShouldHandleCookies(req.options.use_cookies);
     ns_req.setNetworkServiceType(qos_to_network_service(client.network_qos));
     // CFNetwork negotiates H3 when the server/ALPN allow it once we mark the request capable.
@@ -521,6 +561,7 @@ fn parse_response(response: &NSURLResponse) -> Result<ResponseMeta, NetError> {
     let status = status_or_500(http.statusCode() as u16);
     let mut headers = HeaderMap::new();
     let dict = http.allHeaderFields();
+    // SAFETY: HTTP header dictionaries have NSString keys (values checked below).
     let typed: &objc2_foundation::NSDictionary<NSString, AnyObject> =
         unsafe { &*(std::ptr::from_ref(&*dict).cast()) };
     let (keys, values) = typed.to_vecs();
@@ -544,7 +585,7 @@ fn map_ns_error(err: &NSError) -> NetError {
         -1003 | -1006 => NetError::Dns(desc),
         -1206..=-1200 => NetError::Tls(desc),
         -1009 | -1004 | -1005 => NetError::Offline(desc),
-        _ => NetError::Io(format!("{desc} (code {code})")),
+        _ => NetError::io(format!("{desc} (NSURLError {code})")),
     }
 }
 
@@ -576,6 +617,7 @@ fn apply_proxy(config: &NSURLSessionConfiguration, proxy: &ProxyOptions) {
         ProxyOptions::None => {
             // Empty dictionary disables system proxy lookup for this session.
             let empty = NSDictionary::<AnyObject, AnyObject>::new();
+            // SAFETY: an empty dictionary is a valid proxy dictionary.
             unsafe {
                 config.setConnectionProxyDictionary(Some(&empty));
             }
@@ -616,8 +658,10 @@ fn apply_proxy(config: &NSURLSessionConfiguration, proxy: &ProxyOptions) {
                     dict.insert(ns_string!("ExceptionsList"), &arr);
                 }
             }
+            // SAFETY: NSMutableDictionary is a subclass of NSDictionary.
             let as_dict: &NSDictionary =
                 unsafe { &*(std::ptr::from_ref(&*dict).cast::<NSDictionary>()) };
+            // SAFETY: keys / values follow the CFNetwork proxy dictionary schema.
             unsafe {
                 config.setConnectionProxyDictionary(Some(as_dict));
             }

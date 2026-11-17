@@ -1,23 +1,37 @@
 //! Key events → editor actions (OS defaults for multiline muscle memory).
+//!
+//! Custom bindings: implement [`Helper::action`](crate::Helper::action) and fall back
+//! to [`default_action`] for keys you don't handle.
 
 use super::keys::{KeyCode, KeyEvent, Mods};
-use super::platform;
 
+/// What the editor does in response to a key.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Action {
     Insert(char),
-    Paste(String),
+    /// Insert text verbatim (paste).
+    InsertText(String),
     Newline,
+    /// Submit the buffer (a trailing unescaped `\` continues onto a new line instead).
     Accept,
-    Cancel,
+    /// Abandon the line: `readline` returns `Err(ErrorKind::Interrupted)`.
+    Interrupt,
+    /// End of input on an empty buffer, else delete forward (Ctrl+D).
     Eof,
+    /// Unix job control (Ctrl+Z): stop the process, repaint on resume.
+    /// On Windows: end of input on an empty buffer, else ignored.
+    Suspend,
+    ClearScreen,
     MoveLeft,
     MoveRight,
     MoveWordLeft,
     MoveWordRight,
     MoveLineStart,
     MoveLineEnd,
+    /// Up a row; on the first row, previous history entry.
     MoveUp,
+    /// Down a row; on the last row, next history entry.
     MoveDown,
     PageUp,
     PageDown,
@@ -35,70 +49,80 @@ pub enum Action {
     Ignore,
 }
 
-pub fn action_for(key: KeyEvent) -> Action {
-    if let KeyCode::Paste(s) = key.code {
-        return Action::Paste(s);
+/// macOS chat/form idiom: Cmd+Enter submits.
+const SUPER_ENTER_ACCEPTS: bool = cfg!(target_os = "macos");
+/// Windows: Ctrl+Up/Down → buffer ends. Elsewhere → history.
+const CTRL_VERTICAL_IS_HISTORY: bool = !cfg!(windows);
+
+/// The built-in key map.
+pub fn default_action(key: &KeyEvent) -> Action {
+    if let KeyCode::Paste(s) = &key.code {
+        return Action::InsertText(s.clone());
     }
-    if let Some(a) = emacs(&key) {
+    let m = key.mods;
+    if m.contains(Mods::CTRL)
+        && !m.contains(Mods::ALT)
+        && let Some(a) = emacs(&key.code)
+    {
         return a;
     }
-    if key.mods.contains(Mods::SUPER) {
-        return super_chord(&key);
+    if m.contains(Mods::SUPER) {
+        return super_chord(&key.code);
     }
-    if key.mods.contains(Mods::CTRL) {
-        return ctrl_chord(&key);
+    if m.contains(Mods::CTRL) {
+        return ctrl_chord(&key.code);
     }
-    if key.mods.contains(Mods::ALT) {
-        return alt_chord(&key);
+    if m.contains(Mods::ALT) {
+        return alt_chord(&key.code);
     }
-    if key.mods.contains(Mods::SHIFT) {
-        return shift_chord(&key);
+    if m.contains(Mods::SHIFT) {
+        return shift_chord(&key.code);
     }
-    plain(&key)
+    plain(&key.code)
 }
 
-fn emacs(key: &KeyEvent) -> Option<Action> {
-    if !key.mods.contains(Mods::CTRL) || key.mods.contains(Mods::ALT) {
+fn emacs(code: &KeyCode) -> Option<Action> {
+    let KeyCode::Char(c) = code else {
         return None;
-    }
-    Some(match &key.code {
-        KeyCode::Char('a') => Action::MoveLineStart,
-        KeyCode::Char('e') => Action::MoveLineEnd,
-        KeyCode::Char('b') => Action::MoveLeft,
-        KeyCode::Char('f') => Action::MoveRight,
-        KeyCode::Char('p') => Action::MoveUp,
-        KeyCode::Char('n') => Action::MoveDown,
-        KeyCode::Char('d') => Action::Eof,
-        KeyCode::Char('h') => Action::DeleteLeft,
-        KeyCode::Char('j') => Action::Newline,
-        KeyCode::Char('m') => Action::Accept,
-        KeyCode::Char('w') => Action::DeleteWordLeft,
-        KeyCode::Char('u') => Action::DeleteToLineStart,
-        KeyCode::Char('k') => Action::DeleteToLineEnd,
-        KeyCode::Char('c') => Action::Cancel,
-        KeyCode::Backspace => Action::DeleteWordLeft,
+    };
+    Some(match c {
+        'a' => Action::MoveLineStart,
+        'e' => Action::MoveLineEnd,
+        'b' => Action::MoveLeft,
+        'f' => Action::MoveRight,
+        'p' => Action::MoveUp,
+        'n' => Action::MoveDown,
+        'd' => Action::Eof,
+        'h' => Action::DeleteLeft,
+        'j' => Action::Newline,
+        'm' => Action::Accept,
+        'w' => Action::DeleteWordLeft,
+        'u' => Action::DeleteToLineStart,
+        'k' => Action::DeleteToLineEnd,
+        'l' => Action::ClearScreen,
+        'c' => Action::Interrupt,
+        'z' => Action::Suspend,
+        'i' => Action::Complete,
         _ => return None,
     })
 }
 
-fn super_chord(key: &KeyEvent) -> Action {
-    match &key.code {
+fn super_chord(code: &KeyCode) -> Action {
+    match code {
         KeyCode::Left => Action::MoveLineStart,
         KeyCode::Right => Action::MoveLineEnd,
         KeyCode::Up => Action::MoveBufStart,
         KeyCode::Down => Action::MoveBufEnd,
         KeyCode::Backspace => Action::DeleteToLineStart,
         KeyCode::Delete => Action::DeleteToLineEnd,
-        KeyCode::Enter | KeyCode::Char('m') if platform::super_enter_accepts() => Action::Accept,
+        KeyCode::Enter if SUPER_ENTER_ACCEPTS => Action::Accept,
         KeyCode::Enter => Action::Newline,
-        KeyCode::Char('a') if platform::super_enter_accepts() => Action::MoveBufStart,
-        KeyCode::Char('e') if platform::super_enter_accepts() => Action::MoveBufEnd,
         _ => Action::Ignore,
     }
 }
 
-fn ctrl_chord(key: &KeyEvent) -> Action {
-    match &key.code {
+fn ctrl_chord(code: &KeyCode) -> Action {
+    match code {
         KeyCode::Left => Action::MoveWordLeft,
         KeyCode::Right => Action::MoveWordRight,
         KeyCode::Enter => Action::Newline,
@@ -106,16 +130,16 @@ fn ctrl_chord(key: &KeyEvent) -> Action {
         KeyCode::Delete => Action::DeleteWordRight,
         KeyCode::Home => Action::MoveBufStart,
         KeyCode::End => Action::MoveBufEnd,
-        KeyCode::Up if platform::ctrl_vertical_is_history() => Action::HistoryPrev,
-        KeyCode::Down if platform::ctrl_vertical_is_history() => Action::HistoryNext,
+        KeyCode::Up if CTRL_VERTICAL_IS_HISTORY => Action::HistoryPrev,
+        KeyCode::Down if CTRL_VERTICAL_IS_HISTORY => Action::HistoryNext,
         KeyCode::Up => Action::MoveBufStart,
         KeyCode::Down => Action::MoveBufEnd,
         _ => Action::Ignore,
     }
 }
 
-fn alt_chord(key: &KeyEvent) -> Action {
-    match &key.code {
+fn alt_chord(code: &KeyCode) -> Action {
+    match code {
         KeyCode::Left | KeyCode::Char('b') => Action::MoveWordLeft,
         KeyCode::Right | KeyCode::Char('f') => Action::MoveWordRight,
         KeyCode::Up => Action::MoveUp,
@@ -125,23 +149,23 @@ fn alt_chord(key: &KeyEvent) -> Action {
         KeyCode::Enter => Action::Newline,
         KeyCode::Backspace => Action::DeleteWordLeft,
         KeyCode::Delete | KeyCode::Char('d') => Action::DeleteWordRight,
+        KeyCode::Char('<') => Action::MoveBufStart,
+        KeyCode::Char('>') => Action::MoveBufEnd,
         _ => Action::Ignore,
     }
 }
 
-fn shift_chord(key: &KeyEvent) -> Action {
-    match &key.code {
+fn shift_chord(code: &KeyCode) -> Action {
+    match code {
         KeyCode::Enter => Action::Newline,
-        KeyCode::Left => Action::MoveLeft,
-        KeyCode::Right => Action::MoveRight,
-        KeyCode::Up => Action::MoveUp,
-        KeyCode::Down => Action::MoveDown,
-        other => plain(&KeyEvent::new(other.clone(), Mods::empty())),
+        // Shift+Tab has no completion meaning.
+        KeyCode::Tab => Action::Ignore,
+        other => plain(other),
     }
 }
 
-fn plain(key: &KeyEvent) -> Action {
-    match &key.code {
+fn plain(code: &KeyCode) -> Action {
+    match code {
         KeyCode::Enter => Action::Accept,
         KeyCode::Tab => Action::Complete,
         KeyCode::Backspace => Action::DeleteLeft,
@@ -155,7 +179,6 @@ fn plain(key: &KeyEvent) -> Action {
         KeyCode::Home => Action::MoveLineStart,
         KeyCode::End => Action::MoveLineEnd,
         KeyCode::Char(c) if !c.is_control() => Action::Insert(*c),
-        KeyCode::Paste(s) => Action::Paste(s.clone()),
         _ => Action::Ignore,
     }
 }
@@ -164,52 +187,37 @@ fn plain(key: &KeyEvent) -> Action {
 mod tests {
     use super::*;
 
-    fn k(code: KeyCode, mods: Mods) -> KeyEvent {
-        KeyEvent::new(code, mods)
+    fn act(code: KeyCode, mods: Mods) -> Action {
+        default_action(&KeyEvent::new(code, mods))
     }
 
     #[test]
     fn enter_arrows_and_emacs() {
-        assert_eq!(action_for(k(KeyCode::Enter, Mods::empty())), Action::Accept);
-        assert_eq!(action_for(k(KeyCode::Enter, Mods::SHIFT)), Action::Newline);
-        assert_eq!(action_for(k(KeyCode::Enter, Mods::ALT)), Action::Newline);
+        assert_eq!(act(KeyCode::Enter, Mods::NONE), Action::Accept);
+        assert_eq!(act(KeyCode::Enter, Mods::SHIFT), Action::Newline);
+        assert_eq!(act(KeyCode::Enter, Mods::ALT), Action::Newline);
+        assert_eq!(act(KeyCode::Enter, Mods::CTRL), Action::Newline);
+        assert_eq!(act(KeyCode::Left, Mods::ALT), Action::MoveWordLeft);
+        assert_eq!(act(KeyCode::Up, Mods::ALT), Action::MoveUp);
+        assert_eq!(act(KeyCode::PageUp, Mods::NONE), Action::PageUp);
+        assert_eq!(act(KeyCode::Up, Mods::SUPER), Action::MoveBufStart);
+        assert_eq!(act(KeyCode::Char('a'), Mods::CTRL), Action::MoveLineStart);
+        assert_eq!(act(KeyCode::Char('w'), Mods::CTRL), Action::DeleteWordLeft);
+        assert_eq!(act(KeyCode::Char('c'), Mods::CTRL), Action::Interrupt);
+        assert_eq!(act(KeyCode::Char('z'), Mods::CTRL), Action::Suspend);
+        assert_eq!(act(KeyCode::Char('h'), Mods::CTRL), Action::DeleteLeft);
+        assert_eq!(act(KeyCode::Backspace, Mods::CTRL), Action::DeleteWordLeft);
+        assert_eq!(act(KeyCode::Char('A'), Mods::SHIFT), Action::Insert('A'));
+        assert_eq!(act(KeyCode::Esc, Mods::NONE), Action::Ignore);
         assert_eq!(
-            action_for(k(KeyCode::Left, Mods::ALT)),
-            Action::MoveWordLeft
+            act(KeyCode::Paste("x\ny".into()), Mods::NONE),
+            Action::InsertText("x\ny".into())
         );
-        assert_eq!(action_for(k(KeyCode::Up, Mods::ALT)), Action::MoveUp);
-        assert_eq!(
-            action_for(k(KeyCode::PageUp, Mods::empty())),
-            Action::PageUp
-        );
-        assert_eq!(
-            action_for(k(KeyCode::PageDown, Mods::ALT)),
-            Action::PageDown
-        );
-        assert_eq!(
-            action_for(k(KeyCode::Up, Mods::SUPER)),
-            Action::MoveBufStart
-        );
-        assert_eq!(
-            action_for(k(KeyCode::Down, Mods::SUPER)),
-            Action::MoveBufEnd
-        );
-        assert_eq!(
-            action_for(k(KeyCode::Char('a'), Mods::CTRL)),
-            Action::MoveLineStart
-        );
-        assert_eq!(
-            action_for(k(KeyCode::Char('w'), Mods::CTRL)),
-            Action::DeleteWordLeft
-        );
-        assert_eq!(
-            action_for(k(KeyCode::Char('k'), Mods::CTRL)),
-            Action::DeleteToLineEnd
-        );
-        if cfg!(target_os = "macos") {
-            assert_eq!(action_for(k(KeyCode::Enter, Mods::SUPER)), Action::Accept);
+        let super_enter = if cfg!(target_os = "macos") {
+            Action::Accept
         } else {
-            assert_eq!(action_for(k(KeyCode::Enter, Mods::SUPER)), Action::Newline);
-        }
+            Action::Newline
+        };
+        assert_eq!(act(KeyCode::Enter, Mods::SUPER), super_enter);
     }
 }

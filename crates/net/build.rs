@@ -1,56 +1,97 @@
-//! Android-only: `Shim.java` + `android.jar` → `$OUT_DIR/shim.dex`. No-op elsewhere.
+//! Android only: `src/platform/android/Shim.java` → `$OUT_DIR/shim.dex`.
+//!
+//! No network access and nothing written outside `OUT_DIR`. Sources, in order:
+//!
+//! 1. `NET_ANDROID_DEX=/path/to/shim.dex` — a prebuilt dex, copied verbatim
+//!    (reproducible / offline CI).
+//! 2. Local toolchain: `javac` (`JAVA_HOME` or `PATH`), and from
+//!    `ANDROID_HOME` / `ANDROID_SDK_ROOT`: `platforms/android-<N≥34>/android.jar`
+//!    plus `build-tools/<ver>/lib/d8.jar`.
+//!
+//! If neither is available the script emits a `cargo:warning` and writes an
+//! empty placeholder, so `cargo check` / clippy work anywhere; at runtime the
+//! backend then skips HttpEngine and uses `HttpURLConnection`.
+//!
+//! Regenerate a prebuilt dex: `cargo build -p net --target aarch64-linux-android`
+//! with the SDK installed, then copy `$OUT_DIR/shim.dex`.
 
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+const MIN_API: u32 = 34;
+
 fn main() {
-    println!("cargo:rerun-if-env-changed=TARGET");
-    if !env::var("TARGET").unwrap_or_default().contains("android") {
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-env-changed=NET_ANDROID_DEX");
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("android") {
         return;
     }
-
-    let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
+    let manifest = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
+    let out = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR"));
     let shim = manifest.join("src/platform/android/Shim.java");
     println!("cargo:rerun-if-changed={}", shim.display());
-    println!("cargo:rerun-if-env-changed=JAVA_HOME");
-    println!("cargo:rerun-if-env-changed=ANDROID_HOME");
-    println!("cargo:rerun-if-env-changed=ANDROID_SDK_ROOT");
+    for key in ["JAVA_HOME", "ANDROID_HOME", "ANDROID_SDK_ROOT"] {
+        println!("cargo:rerun-if-env-changed={key}");
+    }
 
-    if let Err(e) = build_dex(&shim) {
-        panic!("net android shim: {e}");
+    let dex = match env::var_os("NET_ANDROID_DEX") {
+        Some(path) => fs::read(&path)
+            .map_err(|e| format!("NET_ANDROID_DEX={}: {e}", Path::new(&path).display())),
+        None => build_dex(&shim, &out),
+    };
+    let dex = match dex.and_then(validate) {
+        Ok(dex) => dex,
+        Err(e) => {
+            println!(
+                "cargo:warning=net: HttpEngine shim not built ({e}); \
+                 Android requests will use HttpURLConnection"
+            );
+            Vec::new()
+        }
+    };
+    fs::write(out.join("shim.dex"), dex).expect("write shim.dex");
+}
+
+fn validate(dex: Vec<u8>) -> Result<Vec<u8>, String> {
+    if dex.len() >= 8 && dex.starts_with(b"dex\n") {
+        Ok(dex)
+    } else {
+        Err("not a dex file".into())
     }
 }
 
-fn build_dex(shim: &Path) -> Result<(), String> {
-    if !shim.is_file() {
-        return Err(format!("missing {}", shim.display()));
-    }
-    let out = PathBuf::from(env::var("OUT_DIR").map_err(|e| e.to_string())?);
+fn build_dex(shim: &Path, out: &Path) -> Result<Vec<u8>, String> {
+    let sdk = ["ANDROID_HOME", "ANDROID_SDK_ROOT"]
+        .into_iter()
+        .find_map(|k| env::var_os(k).map(PathBuf::from))
+        .ok_or("ANDROID_HOME / ANDROID_SDK_ROOT not set")?;
+    let android_jar = newest(&sdk.join("platforms"), |name| {
+        let api: u32 = name.strip_prefix("android-")?.parse().ok()?;
+        (api >= MIN_API).then_some(api)
+    })
+    .map(|dir| dir.join("android.jar"))
+    .filter(|p| p.is_file())
+    .ok_or_else(|| format!("no platforms/android-{MIN_API}+ in {}", sdk.display()))?;
+    let d8 = newest(&sdk.join("build-tools"), version_key)
+        .map(|dir| dir.join("lib").join("d8.jar"))
+        .filter(|p| p.is_file())
+        .ok_or_else(|| format!("no build-tools/*/lib/d8.jar in {}", sdk.display()))?;
+    let javac = jdk_tool("javac")?;
+    let java = jdk_tool("java")?;
+
     let work = out.join("shim");
     let classes = work.join("classes");
     let dex_dir = work.join("dex");
     for d in [&classes, &dex_dir] {
         let _ = fs::remove_dir_all(d);
-        fs::create_dir_all(d).map_err(|e| e.to_string())?;
+        fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
     }
 
-    let android_jar = android_jar()?;
-    let javac = jdk("javac")?;
-    let java = jdk("java")?;
-
     run(
-        Command::new(&javac)
-            .args([
-                "-encoding",
-                "UTF-8",
-                "-source",
-                "17",
-                "-target",
-                "17",
-                "-Xlint:-options",
-            ])
+        Command::new(javac)
+            .args(["-encoding", "UTF-8", "--release", "17", "-Xlint:-options"])
             .arg("-classpath")
             .arg(&android_jar)
             .arg("-d")
@@ -58,111 +99,67 @@ fn build_dex(shim: &Path) -> Result<(), String> {
             .arg(shim),
         "javac",
     )?;
-
-    // Shim.java → Shim.class + Shim$Callback.class + Shim$Upload.class
-    let class_root = classes.join("org/rustnet");
-    let class_list: Vec<PathBuf> = [
-        "Shim.class",
-        "Shim$Callback.class",
-        "Shim$Upload.class",
-        "Shim$Ws.class",
-    ]
-    .into_iter()
-    .map(|n| class_root.join(n))
-    .collect();
-    for p in &class_list {
-        if !p.is_file() {
-            return Err(format!("missing {}", p.display()));
+    let mut class_files = Vec::new();
+    for ent in fs::read_dir(classes.join("org/rustnet")).map_err(|e| format!("classes: {e}"))? {
+        let path = ent.map_err(|e| e.to_string())?.path();
+        if path.extension().is_some_and(|x| x == "class") {
+            class_files.push(path);
         }
     }
-
-    let r8 = cached(
-        "r8-9.5.29.jar",
-        "https://maven.google.com/com/android/tools/r8/9.5.29/r8-9.5.29.jar",
-        1_000_000,
-    )?;
+    class_files.sort();
     run(
-        Command::new(&java)
+        Command::new(java)
             .arg("-cp")
-            .arg(&r8)
-            .args([
-                "com.android.tools.r8.D8",
-                "--release",
-                "--min-api",
-                "34",
-                "--lib",
-            ])
+            .arg(&d8)
+            .args(["com.android.tools.r8.D8", "--release", "--min-api"])
+            .arg(MIN_API.to_string())
+            .arg("--lib")
             .arg(&android_jar)
             .arg("--output")
             .arg(&dex_dir)
-            .args(&class_list),
+            .args(&class_files),
         "d8",
     )?;
-
-    let dex = fs::read(dex_dir.join("classes.dex")).map_err(|e| format!("dex: {e}"))?;
-    if dex.len() < 8 || &dex[..4] != b"dex\n" {
-        return Err("bad dex".into());
-    }
-    fs::write(out.join("shim.dex"), &dex).map_err(|e| e.to_string())?;
-    eprintln!("net android: shim.dex {} bytes", dex.len());
-    Ok(())
+    fs::read(dex_dir.join("classes.dex")).map_err(|e| format!("classes.dex: {e}"))
 }
 
-fn android_jar() -> Result<PathBuf, String> {
-    for key in ["ANDROID_HOME", "ANDROID_SDK_ROOT"] {
-        if let Ok(root) = env::var(key)
-            && let Some(jar) = newest_jar(Path::new(&root).join("platforms"))
-        {
-            return Ok(jar);
-        }
-    }
-    cached(
-        "android-34.jar",
-        "https://github.com/Sable/android-platforms/raw/master/android-34/android.jar",
-        5_000_000,
-    )
+/// Child directory with the greatest key (e.g. API level, build-tools version).
+fn newest<K: Ord>(dir: &Path, key: impl Fn(&str) -> Option<K>) -> Option<PathBuf> {
+    fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter_map(|e| Some((key(e.file_name().to_str()?)?, e.path())))
+        .max_by(|a, b| a.0.cmp(&b.0))
+        .map(|(_, p)| p)
 }
 
-fn newest_jar(platforms: PathBuf) -> Option<PathBuf> {
-    let mut best: Option<(u32, PathBuf)> = None;
-    for ent in fs::read_dir(platforms).ok()?.flatten() {
-        let name = ent.file_name();
-        let api = name
-            .to_string_lossy()
-            .strip_prefix("android-")?
-            .parse()
-            .ok()?;
-        if api < 34 {
-            continue;
-        }
-        let jar = ent.path().join("android.jar");
-        if jar.is_file() && best.as_ref().is_none_or(|(a, _)| api > *a) {
-            best = Some((api, jar));
-        }
-    }
-    best.map(|(_, p)| p)
+/// `34.0.0` → `[34, 0, 0]`; non-numeric names (e.g. `35.0.0-rc1`) are skipped.
+fn version_key(name: &str) -> Option<Vec<u32>> {
+    name.split('.')
+        .map(|p| p.parse().ok())
+        .collect::<Option<Vec<u32>>>()
 }
 
-fn cached(name: &str, url: &str, min: u64) -> Result<PathBuf, String> {
-    let dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap())
-        .join("../../target/net-android-tools");
-    fs::create_dir_all(&dir).ok();
-    let path = dir.join(name);
-    if path.is_file() && path.metadata().map(|m| m.len() > min).unwrap_or(false) {
-        return Ok(path);
+fn jdk_tool(bin: &str) -> Result<PathBuf, String> {
+    let exe = if cfg!(windows) {
+        format!("{bin}.exe")
+    } else {
+        bin.to_owned()
+    };
+    if let Some(home) = env::var_os("JAVA_HOME") {
+        let p = PathBuf::from(home).join("bin").join(&exe);
+        if p.is_file() {
+            return Ok(p);
+        }
     }
-    eprintln!("net android: fetching {name}");
-    let st = Command::new("curl")
-        .args(["-fsSL", "-o"])
-        .arg(&path)
-        .arg(url)
-        .status()
-        .map_err(|e| format!("curl {name}: {e}"))?;
-    if !st.success() || path.metadata().map(|m| m.len() <= min).unwrap_or(true) {
-        let _ = fs::remove_file(&path);
-        return Err(format!("fetch {name} failed"));
-    }
-    Ok(path)
+    env::var_os("PATH")
+        .and_then(|path| {
+            env::split_paths(&path).find_map(|d| {
+                let p = d.join(&exe);
+                p.is_file().then_some(p)
+            })
+        })
+        .ok_or_else(|| format!("{bin} not found (JAVA_HOME / PATH)"))
 }
 
 fn run(cmd: &mut Command, label: &str) -> Result<(), String> {
@@ -172,21 +169,4 @@ fn run(cmd: &mut Command, label: &str) -> Result<(), String> {
     } else {
         Err(format!("{label}: {st}"))
     }
-}
-
-fn jdk(bin: &str) -> Result<PathBuf, String> {
-    if let Ok(home) = env::var("JAVA_HOME") {
-        let p = PathBuf::from(home).join("bin").join(bin);
-        if p.is_file() {
-            return Ok(p);
-        }
-    }
-    env::var_os("PATH")
-        .and_then(|path| {
-            env::split_paths(&path).find_map(|d| {
-                let p = d.join(bin);
-                p.is_file().then_some(p)
-            })
-        })
-        .ok_or_else(|| format!("{bin} not found (mise java / JAVA_HOME)"))
 }

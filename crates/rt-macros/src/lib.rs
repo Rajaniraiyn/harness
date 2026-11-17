@@ -2,7 +2,7 @@
 
 use proc_macro::TokenStream;
 use quote::quote;
-use syn::{ItemFn, ReturnType, Type, parse_macro_input};
+use syn::{ItemFn, parse_macro_input};
 
 /// Marks an `async fn main` as the process entry point.
 ///
@@ -14,8 +14,15 @@ use syn::{ItemFn, ReturnType, Type, parse_macro_input};
 /// ```
 ///
 /// Expands to a synchronous `fn main` that drives the body with `rt::run`.
+/// Takes no arguments; configure a custom runtime with `rt::Builder` instead.
 #[proc_macro_attribute]
-pub fn main(_attr: TokenStream, item: TokenStream) -> TokenStream {
+pub fn main(attr: TokenStream, item: TokenStream) -> TokenStream {
+    if !attr.is_empty() {
+        let attr = proc_macro2::TokenStream::from(attr);
+        return syn::Error::new_spanned(attr, "#[rt::main] takes no arguments")
+            .to_compile_error()
+            .into();
+    }
     let mut input = parse_macro_input!(item as ItemFn);
     if input.sig.asyncness.take().is_none() {
         return syn::Error::new_spanned(input.sig.fn_token, "#[rt::main] requires `async fn`")
@@ -42,32 +49,14 @@ pub fn main(_attr: TokenStream, item: TokenStream) -> TokenStream {
     let attrs = &input.attrs;
     let vis = &input.vis;
     let name = &input.sig.ident;
+    let output = &input.sig.output;
     let body = &input.block;
 
-    let expanded = match &input.sig.output {
-        ReturnType::Default => quote! {
-            #(#attrs)*
-            #vis fn #name() {
-                ::rt::run(async #body);
-            }
-        },
-        ReturnType::Type(_, ty) if is_unit(ty) => quote! {
-            #(#attrs)*
-            #vis fn #name() {
-                ::rt::run(async #body);
-            }
-        },
-        ReturnType::Type(_, ty) => quote! {
-            #(#attrs)*
-            #vis fn #name() -> #ty {
-                ::rt::run(async #body)
-            }
-        },
-    };
-
-    expanded.into()
-}
-
-fn is_unit(ty: &Type) -> bool {
-    matches!(ty, Type::Tuple(t) if t.elems.is_empty())
+    quote! {
+        #(#attrs)*
+        #vis fn #name() #output {
+            ::rt::run(async #body)
+        }
+    }
+    .into()
 }

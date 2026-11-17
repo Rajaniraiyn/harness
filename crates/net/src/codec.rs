@@ -53,23 +53,6 @@ impl<F: Format + ?Sized> Format for &F {
     }
 }
 
-impl<F: Format + ?Sized> Format for Box<F> {
-    #[inline]
-    fn content_type(&self) -> Option<&'static str> {
-        (**self).content_type()
-    }
-
-    #[inline]
-    fn to_bytes<T: Serialize + ?Sized>(&self, value: &T) -> Result<Bytes, NetError> {
-        (**self).to_bytes(value)
-    }
-
-    #[inline]
-    fn from_slice<'de, T: Deserialize<'de>>(&self, slice: &'de [u8]) -> Result<T, NetError> {
-        (**self).from_slice(slice)
-    }
-}
-
 /// Pair a value with a format for one-shot encode (request bodies, WS frames).
 #[derive(Debug, Clone, Copy)]
 pub struct Encoded<'a, T: ?Sized, F> {

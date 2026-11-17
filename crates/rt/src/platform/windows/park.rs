@@ -1,70 +1,49 @@
-//! Park via `WaitOnAddress` / `WakeByAddressSingle`.
+//! Park via `WaitOnAddress` / `WakeByAddressSingle` on [`NotifyState`].
+//!
+//! `WaitOnAddress` sleeps only while the word still equals `IDLE` (checked
+//! atomically by the kernel), so a `notify` that lands before the wait is
+//! never lost; spurious returns are absorbed by re-checking the token.
 
-use std::time::Duration;
-
-use windows_sys::Win32::System::Threading::{WaitOnAddress, WakeByAddressSingle};
-use windows_sys::Win32::System::WindowsProgramming::INFINITE;
+use windows_sys::Win32::System::Threading::{INFINITE, WaitOnAddress, WakeByAddressSingle};
 
 use crate::park::{NotifyState, Park};
 
+#[derive(Default)]
 pub struct OsPark {
     notify: NotifyState,
 }
 
 impl OsPark {
     pub fn new() -> Self {
-        Self {
-            notify: NotifyState::default(),
-        }
+        Self::default()
     }
-}
 
-impl Default for OsPark {
-    fn default() -> Self {
-        Self::new()
+    fn wait(&self) {
+        let idle = NotifyState::IDLE;
+        // SAFETY: both pointers are valid for `size_of_val(&idle)` bytes, which
+        // equals the atomic word's size (1, 2, 4 or 8 — all accepted).
+        unsafe {
+            WaitOnAddress(
+                self.notify.state.as_ptr().cast(),
+                (&raw const idle).cast(),
+                size_of_val(&idle),
+                INFINITE,
+            );
+        }
     }
 }
 
 impl Park for OsPark {
     fn park(&self) {
         while !self.notify.take_notification() {
-            let compare = NotifyState::IDLE;
-            // SAFETY: WaitOnAddress on AtomicUsize storage sized as usize.
-            unsafe {
-                let _ = WaitOnAddress(
-                    self.notify.state.as_ptr().cast(),
-                    (&compare as *const usize).cast(),
-                    size_of::<usize>(),
-                    INFINITE,
-                );
-            }
+            self.wait();
         }
-    }
-
-    fn park_timeout(&self, duration: Duration) {
-        if self.notify.take_notification() {
-            return;
-        }
-        let ms = duration.as_millis().min(u32::MAX as u128) as u32;
-        let compare = NotifyState::IDLE;
-        // SAFETY: timed WaitOnAddress.
-        unsafe {
-            let _ = WaitOnAddress(
-                self.notify.state.as_ptr().cast(),
-                (&compare as *const usize).cast(),
-                size_of::<usize>(),
-                ms,
-            );
-        }
-        let _ = self.notify.take_notification();
     }
 
     fn unpark(&self) {
         if self.notify.notify() {
-            // SAFETY: wake one waiter on the same address.
-            unsafe {
-                WakeByAddressSingle(self.notify.state.as_ptr().cast());
-            }
+            // SAFETY: address of our own live atomic word.
+            unsafe { WakeByAddressSingle(self.notify.state.as_ptr().cast()) };
         }
     }
 }

@@ -1,14 +1,7 @@
-//! OS backends.
-//!
-//! | Target | Scheduler | Park / I/O |
-//! |--------|-----------|------------|
-//! | Apple | GCD (`dispatch2`) | dispatch semaphore / sources |
-//! | Windows | Thread Pool | WaitOnAddress / IOCP |
-//! | Linux | thin steal | futex / epoll |
-//! | Android | thin steal | ALooper |
-
-#[cfg(any(target_os = "linux", target_os = "android"))]
-pub(crate) mod timerfd;
+//! OS backends. Each exports the same internal contract:
+//! `PlatformBuilder`, `PlatformRuntime` (`build` / `spawn` / `spawn_blocking` /
+//! `shutdown`), `OsPark`, `IoRegistration` + `RawIo`, and `Timer`
+//! (`new(Duration)` arms, `register(&Waker)`, `reset(Duration)`, drop cancels).
 
 #[cfg(target_vendor = "apple")]
 mod apple;

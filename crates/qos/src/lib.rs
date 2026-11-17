@@ -1,8 +1,13 @@
-//! OS-native scheduling intent (QoS).
+//! OS-native scheduling intent (QoS) for the calling thread.
 //!
-//! Portable [`Qos`] + [`ThreadExt`] / [`BuilderExt`]. Backends:
-//! Apple (`pthread` + `dispatch2::DispatchQoS`), Windows (priority + throttling),
-//! Linux (nice / `SCHED_BATCH`), Android (`setpriority` bands).
+//! ```
+//! qos::set_current(qos::Qos::Utility).ok();
+//! let _guard = qos::scoped(qos::Qos::Background); // restored on drop
+//! ```
+//!
+//! Backends: Apple (`pthread_set_qos_class_self_np`), Windows (priority +
+//! EcoQoS/HighQoS + background mode), Linux (`sched_setattr` policy + nice,
+//! timer slack), Android (`setpriority` bands, timer slack).
 //!
 //! Consumed by `rt` for pool/queue selection. `net` stays executor-agnostic.
 
@@ -13,16 +18,4 @@ mod platform;
 mod thread;
 
 pub use class::Qos;
-pub use thread::{BuilderExt, QosBuilder, QosGuard, ScopeExt, ThreadExt};
-
-/// Apply [`Qos`] on the current thread.
-#[inline]
-pub fn apply(qos: Qos) -> std::io::Result<()> {
-    ThreadExt::try_set_qos(&std::thread::current(), qos)
-}
-
-/// Last **requested** QoS on this thread (library view).
-#[inline]
-pub fn current() -> Qos {
-    ThreadExt::qos(&std::thread::current())
-}
+pub use thread::{BuilderExt, QosBuilder, QosGuard, current, scoped, set_current};

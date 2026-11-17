@@ -121,3 +121,41 @@ fn consumer_format_plugs_into_request_and_ws() {
     let decoded: Msg = frame.decode(&AppJson).unwrap();
     assert_eq!(decoded, msg);
 }
+
+#[test]
+fn client_build_validates_headers_and_base_url() {
+    use net::Client;
+    let bad = Client::builder().default_header("bad name", "v").build();
+    assert!(matches!(bad, Err(NetError::Invalid(_))));
+    let bad = Client::builder().user_agent("a\nb").build();
+    assert!(matches!(bad, Err(NetError::Invalid(_))));
+    let bad = Client::builder().base_url("relative/path").build();
+    assert!(matches!(bad, Err(NetError::Invalid(_))));
+}
+
+#[test]
+fn invalid_request_header_fails_send_without_io() {
+    use net::Client;
+    let client = Client::new().expect("client");
+    let req = Request::get("https://example.invalid/").header("bad name", "v");
+    let res = rt::block_on(client.send(req));
+    assert!(matches!(res, Err(NetError::Invalid(_))));
+}
+
+#[test]
+fn empty_body_stream_ends() {
+    use futures_util::StreamExt;
+    let mut body = net::BodyStream::empty();
+    assert!(rt::block_on(body.next()).is_none());
+}
+
+#[test]
+fn sse_whatwg_line_endings() {
+    let raw = Bytes::from_static(b"\xEF\xBB\xBFid: 1\rdata: a\r\ndata: b\n\nretry: 10\ndata: c\r\r");
+    let events = parse_sse_bytes(&raw).unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].data_str().unwrap(), "a\nb");
+    assert_eq!(events[0].id.as_deref(), Some("1"));
+    assert_eq!(events[1].retry, Some(10));
+    assert_eq!(events[1].event_type(), "message");
+}

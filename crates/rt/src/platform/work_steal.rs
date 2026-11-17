@@ -1,224 +1,81 @@
-//! Thin work-stealing executor — kernel has no GCD/PTP for Rust futures.
+//! Lazy thread pool for Linux / Android — the kernel has no GCD/PTP for Rust futures.
+//!
+//! One injector queue per pool; threads are spawned on demand up to a ceiling,
+//! exit after `idle_timeout` above the floor, and are only woken when a sleeper
+//! exists (no syscall on push while all workers are busy). Async tasks and
+//! blocking jobs use separate pools so blocking work never starves futures.
+//!
+//! Note: idle workers wait on a condvar; the epoll reactor runs on its own
+//! thread. Folding epoll_wait into idle workers would save a hop per event but
+//! needs a different sleep protocol — left as a follow-up.
 
-use qos::{Qos, ThreadExt};
 use std::collections::VecDeque;
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
+use std::time::Duration;
+
+use qos::{BuilderExt, Qos};
 
 use crate::runtime::Builder;
-use crate::task::{self, JoinHandle};
-use crate::util::{DEFAULT_POLL_BUDGET, lock};
+use crate::task::{self, JoinHandle, Runnable};
+use crate::util::lock;
 
+const DEFAULT_IDLE: Duration = Duration::from_secs(10);
+const DEFAULT_BLOCKING_MAX: usize = 512;
+
+/// OS-specific builder knobs (none yet on Linux / Android; thread priority
+/// comes from [`Builder::qos`]).
 #[derive(Clone, Debug, Default)]
-pub struct PlatformBuilder {
-    pub affinity_cpu: Option<usize>,
-    pub nice: Option<i32>,
-}
-
-impl PlatformBuilder {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn affinity_cpu(mut self, cpu: usize) -> Self {
-        self.affinity_cpu = Some(cpu);
-        self
-    }
-
-    pub fn nice(mut self, n: i32) -> Self {
-        self.nice = Some(n);
-        self
-    }
-}
+#[non_exhaustive]
+pub struct PlatformBuilder {}
 
 pub struct PlatformRuntime {
-    pub pool: Arc<StealPool>,
-    pub poll_budget: u32,
-    pub qos: Qos,
+    pool: Arc<Pool>,
+    blocking: Arc<Pool>,
+    poll_budget: u32,
 }
 
 impl PlatformRuntime {
     pub fn build(builder: &Builder) -> Self {
-        let n = builder
-            .concurrency_hint
-            .or(builder.worker_ceiling)
-            .map(|n| n.get())
-            .unwrap_or_else(|| {
-                thread::available_parallelism()
-                    .map(|n| n.get())
-                    .unwrap_or(4)
-            });
-        let floor = builder.worker_floor.map(|n| n.get()).unwrap_or(1);
-        let _ = builder.idle_timeout; // reserved for pool shrink
-        let pool = StealPool::new(StealConfig {
-            workers: n.max(floor),
+        let max = builder
+            .worker_ceiling
+            .or(builder.concurrency_hint)
+            .map_or_else(
+                || thread::available_parallelism().map_or(4, |n| n.get()),
+                |n| n.get(),
+            );
+        let idle = builder.idle_timeout.unwrap_or(DEFAULT_IDLE);
+        let pool = Pool::new(PoolConfig {
+            name: "rt-worker",
+            floor: builder.worker_floor.map_or(0, |n| n.get()).min(max),
+            max,
+            idle,
             qos: builder.qos,
-            affinity_cpu: builder.platform.affinity_cpu,
-            nice: builder.platform.nice,
-            poll_budget: builder.poll_budget.max(1),
+        });
+        let blocking = Pool::new(PoolConfig {
+            name: "rt-blocking",
+            floor: 0,
+            max: builder
+                .blocking_concurrency
+                .map_or(DEFAULT_BLOCKING_MAX, |n| n.get()),
+            idle,
+            qos: builder.qos,
         });
         Self {
             pool,
+            blocking,
             poll_budget: builder.poll_budget.max(1),
-            qos: builder.qos,
-        }
-    }
-}
-
-pub struct StealConfig {
-    pub workers: usize,
-    pub qos: Qos,
-    pub affinity_cpu: Option<usize>,
-    pub nice: Option<i32>,
-    pub poll_budget: u32,
-}
-
-type Job = Box<dyn FnOnce() + Send + 'static>;
-
-pub struct StealPool {
-    queues: Vec<Mutex<VecDeque<Job>>>,
-    cvar: Condvar,
-    meta: Mutex<()>,
-    alive: AtomicBool,
-    queued: AtomicUsize,
-    workers: usize,
-    poll_budget: u32,
-    /// Next inject index — avoids `queued % workers` under burst.
-    next: AtomicUsize,
-}
-
-pub fn pool_stats(pool: &StealPool) -> (usize, usize) {
-    (pool.workers, pool.queued.load(Ordering::Relaxed))
-}
-
-impl StealPool {
-    pub fn new(cfg: StealConfig) -> Arc<Self> {
-        let workers = cfg.workers.max(1);
-        let pool = Arc::new(Self {
-            queues: (0..workers).map(|_| Mutex::new(VecDeque::new())).collect(),
-            cvar: Condvar::new(),
-            meta: Mutex::new(()),
-            alive: AtomicBool::new(true),
-            queued: AtomicUsize::new(0),
-            workers,
-            poll_budget: cfg.poll_budget.max(1),
-            next: AtomicUsize::new(0),
-        });
-        for i in 0..workers {
-            let p = Arc::clone(&pool);
-            let qos = cfg.qos;
-            let affinity = cfg.affinity_cpu;
-            let nice = cfg.nice;
-            let _ = thread::Builder::new()
-                .name(format!("rt-worker-{i}"))
-                .spawn(move || {
-                    ThreadExt::set_qos(&thread::current(), qos);
-                    if let Some(n) = nice {
-                        // SAFETY: best-effort nice(2).
-                        unsafe {
-                            libc::nice(n);
-                        }
-                    }
-                    if let Some(cpu) = affinity {
-                        set_affinity(cpu);
-                    }
-                    p.worker_loop(i);
-                });
-        }
-        pool
-    }
-
-    fn worker_loop(self: &Arc<Self>, id: usize) {
-        while self.alive.load(Ordering::Acquire) {
-            if let Some(job) = self.pop(id) {
-                job();
-                continue;
-            }
-            let guard = lock(&self.meta);
-            if !self.alive.load(Ordering::Relaxed) {
-                break;
-            }
-            // Re-check under meta so inject's notify cannot be lost.
-            if self.queued.load(Ordering::Relaxed) > 0 {
-                drop(guard);
-                continue;
-            }
-            let _ = self.cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
         }
     }
 
-    fn pop(&self, id: usize) -> Option<Job> {
-        if let Some(job) = lock(&self.queues[id]).pop_front() {
-            self.queued.fetch_sub(1, Ordering::Release);
-            return Some(job);
-        }
-        for (i, q) in self.queues.iter().enumerate() {
-            if i == id {
-                continue;
-            }
-            if let Some(job) = lock(q).pop_back() {
-                self.queued.fetch_sub(1, Ordering::Release);
-                return Some(job);
-            }
-        }
-        None
-    }
-
-    pub fn inject(&self, job: Job) {
-        let id = self.next.fetch_add(1, Ordering::Relaxed) % self.workers;
-        // Count under the queue lock so pop never observes a job before `queued` rises
-        // (underflow → usize::MAX made workers busy-spin).
-        {
-            let mut q = lock(&self.queues[id]);
-            q.push_back(job);
-            self.queued.fetch_add(1, Ordering::Release);
-        }
-        // `notify_one` does not require the wait mutex.
-        self.cvar.notify_one();
-    }
-}
-
-fn set_affinity(cpu: usize) {
-    // SAFETY: sched_setaffinity for current thread.
-    unsafe {
-        let mut set: libc::cpu_set_t = std::mem::zeroed();
-        libc::CPU_ZERO(&mut set);
-        libc::CPU_SET(cpu, &mut set);
-        libc::sched_setaffinity(0, std::mem::size_of_val(&set), &set);
-    }
-}
-
-fn global_pool() -> Arc<StealPool> {
-    use std::sync::OnceLock;
-    static POOL: OnceLock<Arc<StealPool>> = OnceLock::new();
-    POOL.get_or_init(|| {
-        StealPool::new(StealConfig {
-            workers: thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(4),
-            qos: Qos::default(),
-            affinity_cpu: None,
-            nice: None,
-            poll_budget: DEFAULT_POLL_BUDGET,
-        })
-    })
-    .clone()
-}
-
-impl PlatformRuntime {
-    /// Spawn onto this runtime’s steal pool (handle-scoped).
     pub fn spawn<F>(&self, future: F) -> JoinHandle<F::Output>
     where
         F: Future + Send + 'static,
         F::Output: Send + 'static,
     {
         let pool = Arc::clone(&self.pool);
-        let budget = self.poll_budget;
-        task::spawn_with(future, budget, move |job| {
-            pool.inject(job);
-        })
+        task::spawn_with(future, self.poll_budget, move |r| pool.push(r))
     }
 
     pub fn spawn_blocking<F, R>(&self, f: F) -> JoinHandle<R>
@@ -226,37 +83,199 @@ impl PlatformRuntime {
         F: FnOnce() -> R + Send + 'static,
         R: Send + 'static,
     {
-        let (handle, sender) = JoinHandle::pending();
-        self.pool.inject(Box::new(move || sender.complete(f())));
-        handle
+        let pool = Arc::clone(&self.blocking);
+        task::spawn_blocking_with(f, move |r| pool.push(r))
+    }
+
+    /// Stop workers and cancel queued tasks; later pushes cancel immediately.
+    pub fn shutdown(&self) {
+        self.pool.shutdown();
+        self.blocking.shutdown();
     }
 }
 
-pub fn spawn_os<F>(future: F) -> JoinHandle<F::Output>
-where
-    F: Future + Send + 'static,
-    F::Output: Send + 'static,
-{
-    if let Some(h) = crate::runtime::Handle::try_current() {
-        return h.inner.platform.spawn(future);
-    }
-    let pool = global_pool();
-    let budget = pool.poll_budget;
-    task::spawn_with(future, budget, move |job| {
-        pool.inject(job);
-    })
+#[derive(Clone, Copy)]
+struct PoolConfig {
+    name: &'static str,
+    floor: usize,
+    max: usize,
+    idle: Duration,
+    qos: Qos,
 }
 
-pub fn spawn_blocking_os<F, R>(f: F) -> JoinHandle<R>
-where
-    F: FnOnce() -> R + Send + 'static,
-    R: Send + 'static,
-{
-    if let Some(h) = crate::runtime::Handle::try_current() {
-        return h.inner.platform.spawn_blocking(f);
+struct Pool {
+    cfg: PoolConfig,
+    state: Mutex<State>,
+    cvar: Condvar,
+}
+
+#[derive(Default)]
+struct State {
+    queue: VecDeque<Runnable>,
+    threads: usize,
+    /// Workers blocked in `cvar`.
+    idle: usize,
+    /// Notifies sent but not yet consumed (`<= idle`).
+    wakeups: usize,
+    shutdown: bool,
+}
+
+impl Pool {
+    fn new(cfg: PoolConfig) -> Arc<Self> {
+        Arc::new(Self {
+            cfg: PoolConfig {
+                max: cfg.max.max(1),
+                ..cfg
+            },
+            state: Mutex::new(State::default()),
+            cvar: Condvar::new(),
+        })
     }
-    let (handle, sender) = JoinHandle::pending();
-    let pool = global_pool();
-    pool.inject(Box::new(move || sender.complete(f())));
-    handle
+
+    fn push(self: &Arc<Self>, r: Runnable) {
+        let mut s = lock(&self.state);
+        if s.shutdown {
+            drop(s);
+            drop(r); // cancels the task
+            return;
+        }
+        s.queue.push_back(r);
+        if s.wakeups < s.idle {
+            // Same lock as the sleeper's queue check → no lost wakeup.
+            s.wakeups += 1;
+            drop(s);
+            self.cvar.notify_one();
+        } else if s.threads < self.cfg.max {
+            s.threads += 1;
+            drop(s);
+            self.spawn_worker();
+        }
+    }
+
+    fn spawn_worker(self: &Arc<Self>) {
+        let pool = Arc::clone(self);
+        let spawned = thread::Builder::new()
+            .name(self.cfg.name.into())
+            .qos(self.cfg.qos)
+            .spawn(move || pool.work());
+        if let Err(e) = spawned {
+            let mut s = lock(&self.state);
+            s.threads -= 1;
+            // With no worker at all the queued task could never run.
+            assert!(s.threads > 0, "rt: failed to spawn worker thread: {e}");
+        }
+    }
+
+    fn work(&self) {
+        let mut s = lock(&self.state);
+        loop {
+            if let Some(r) = s.queue.pop_front() {
+                drop(s);
+                r.run();
+                s = lock(&self.state);
+                continue;
+            }
+            if s.shutdown {
+                break;
+            }
+            s.idle += 1;
+            let timed_out = if s.threads > self.cfg.floor {
+                let (g, t) = self
+                    .cvar
+                    .wait_timeout(s, self.cfg.idle)
+                    .unwrap_or_else(|p| p.into_inner());
+                s = g;
+                t.timed_out()
+            } else {
+                s = self.cvar.wait(s).unwrap_or_else(|p| p.into_inner());
+                false
+            };
+            s.idle -= 1;
+            s.wakeups = s.wakeups.saturating_sub(1).min(s.idle);
+            if timed_out && s.queue.is_empty() && s.threads > self.cfg.floor {
+                break;
+            }
+        }
+        s.threads -= 1;
+    }
+
+    fn shutdown(&self) {
+        let queued = {
+            let mut s = lock(&self.state);
+            s.shutdown = true;
+            std::mem::take(&mut s.queue)
+        };
+        self.cvar.notify_all();
+        drop(queued); // cancel outside the lock: task drops may re-enter `push`
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn pool(max: usize, idle: Duration) -> Arc<Pool> {
+        Pool::new(PoolConfig {
+            name: "rt-test",
+            floor: 0,
+            max,
+            idle,
+            qos: Qos::default(),
+        })
+    }
+
+    /// Bug 1: pushes racing with workers going to sleep are never lost.
+    #[test]
+    fn no_lost_wakeup_under_churn() {
+        let p = pool(4, Duration::from_millis(1));
+        let done = Arc::new(AtomicUsize::new(0));
+        for round in 0..200 {
+            let mut hs = Vec::new();
+            for _ in 0..8 {
+                let d = Arc::clone(&done);
+                let p2 = Arc::clone(&p);
+                hs.push(task::spawn_with(
+                    async move {
+                        d.fetch_add(1, Ordering::SeqCst);
+                    },
+                    1,
+                    move |r| p2.push(r),
+                ));
+            }
+            for h in hs {
+                crate::run(h);
+            }
+            if round % 50 == 0 {
+                thread::sleep(Duration::from_millis(3)); // let workers time out
+            }
+        }
+        assert_eq!(done.load(Ordering::SeqCst), 1600);
+    }
+
+    #[test]
+    fn lazy_start_and_idle_shrink() {
+        let p = pool(2, Duration::from_millis(20));
+        assert_eq!(lock(&p.state).threads, 0);
+        let p2 = Arc::clone(&p);
+        crate::run(task::spawn_with(async {}, 1, move |r| p2.push(r)));
+        assert!(lock(&p.state).threads >= 1);
+        let start = std::time::Instant::now();
+        while lock(&p.state).threads > 0 {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "workers never shrank"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn shutdown_cancels_pending() {
+        let p = pool(1, Duration::from_secs(1));
+        p.shutdown();
+        let p2 = Arc::clone(&p);
+        let h = task::spawn_with(async { 1 }, 1, move |r| p2.push(r));
+        assert!(h.is_finished());
+    }
 }

@@ -13,21 +13,16 @@ flags = "--output-format=terse"
 [features]
 default = []
 rt = ["dep:rt"]
-# Optional Android rustls dataplane (HTTP/1.1). HTTP/3 + WS fall back to HttpEngine.
-android-dataplane = ["dep:rustls", "dep:rustls-platform-verifier"]
 
 [dependencies]
 atomic-waker = { workspace = true }
 bytes = { workspace = true }
 futures-core = { workspace = true }
 http = { workspace = true }
-lease = { workspace = true }
+memchr = { workspace = true }
 qos = { workspace = true }
 serde = { workspace = true, features = ["std"] }
 rt = { workspace = true, optional = true }
-# android-dataplane (pulled only when feature is on).
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
-rustls-platform-verifier = { version = "0.6", optional = true }
 
 [target.'cfg(target_vendor = "apple")'.dependencies]
 block2 = { workspace = true }
@@ -54,6 +49,9 @@ objc2-foundation = { workspace = true, features = [
     "NSObjCRuntime",
     "block2",
 ] }
+
+[target.'cfg(any(windows, target_os = "android"))'.dependencies]
+lease = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [

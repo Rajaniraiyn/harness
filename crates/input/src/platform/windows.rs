@@ -1,51 +1,602 @@
-//! Windows console raw input mode.
+//! Windows console: native input records + VT output.
+//!
+//! Input is read with `ReadConsoleInputW`, not `ENABLE_VIRTUAL_TERMINAL_INPUT`:
+//! records carry exact modifiers (Shift/Ctrl+Enter, AltGr vs Ctrl+Alt), report
+//! resizes (`WINDOW_BUFFER_SIZE_EVENT`), work on every console host back to
+//! conhost v1, and bypass std's console reader (which ends input on Ctrl+Z).
+//! The cost is that bracketed paste is unavailable, so a burst of text keys read
+//! together is treated as a paste ([`coalesce_paste`]).
+//!
+//! Output enables `ENABLE_VIRTUAL_TERMINAL_PROCESSING`; if the console refuses
+//! (pre-Windows 10), `enter` returns `None` and the editor uses cooked input.
 
+use std::collections::VecDeque;
+use std::ffi::c_void;
 use std::io;
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 
-pub(crate) struct RawMode {
-    handle: windows_sys::Win32::Foundation::HANDLE,
-    saved: u32,
-}
+use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::System::Console::{
+    CONSOLE_SCREEN_BUFFER_INFO, ENABLE_ECHO_INPUT, ENABLE_LINE_INPUT, ENABLE_PROCESSED_INPUT,
+    ENABLE_PROCESSED_OUTPUT, ENABLE_VIRTUAL_TERMINAL_INPUT, ENABLE_VIRTUAL_TERMINAL_PROCESSING,
+    ENABLE_WINDOW_INPUT, ENABLE_WRAP_AT_EOL_OUTPUT, GetConsoleMode, GetConsoleScreenBufferInfo,
+    GetNumberOfConsoleInputEvents, GetStdHandle, INPUT_RECORD, KEY_EVENT, LEFT_ALT_PRESSED,
+    LEFT_CTRL_PRESSED, RIGHT_ALT_PRESSED, RIGHT_CTRL_PRESSED, ReadConsoleInputW, SHIFT_PRESSED,
+    STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetConsoleCtrlHandler, SetConsoleMode,
+    WINDOW_BUFFER_SIZE_EVENT, WriteConsoleW,
+};
+use windows_sys::core::BOOL;
 
-impl RawMode {
-    pub(crate) fn enter() -> io::Result<Self> {
-        use windows_sys::Win32::System::Console::{
-            ENABLE_ECHO_INPUT, ENABLE_LINE_INPUT, ENABLE_PROCESSED_INPUT,
-            ENABLE_VIRTUAL_TERMINAL_INPUT, GetConsoleMode, GetStdHandle, STD_INPUT_HANDLE,
-            SetConsoleMode,
+use super::Event;
+use crate::keys::{KeyCode, KeyEvent, Mods};
+
+static ACTIVE: AtomicBool = AtomicBool::new(false);
+static OWNED: AtomicBool = AtomicBool::new(false);
+static IN_H: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+static OUT_H: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+static IN_MODE: AtomicU32 = AtomicU32::new(0);
+static OUT_MODE: AtomicU32 = AtomicU32::new(0);
+
+/// Close any synchronized update, cursor visible.
+const EXIT_SEQ: &str = "\x1b[?2026l\x1b[?25h";
+
+/// Restore the original console modes. Idempotent; safe from any thread.
+fn restore_console() {
+    if ACTIVE.swap(false, Ordering::AcqRel) {
+        let out = OUT_H.load(Ordering::Acquire);
+        let _ = write_console(out, &EXIT_SEQ.encode_utf16().collect::<Vec<_>>());
+        // SAFETY: handles and modes were captured from these same handles in `enter`.
+        unsafe {
+            SetConsoleMode(
+                IN_H.load(Ordering::Acquire),
+                IN_MODE.load(Ordering::Acquire),
+            )
         };
-
-        // SAFETY: process stdin handle; borrowed for the process lifetime.
-        let handle = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
-        if handle.is_null() || handle == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
-            return Err(io::Error::last_os_error());
-        }
-        let mut saved = 0u32;
-        // SAFETY: `handle` is a console input handle.
-        if unsafe { GetConsoleMode(handle, &mut saved) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let mut mode = saved;
-        // Drop PROCESSED so Ctrl+C reaches the editor instead of raising an event.
-        mode &= !(ENABLE_ECHO_INPUT | ENABLE_LINE_INPUT | ENABLE_PROCESSED_INPUT);
-        mode |= ENABLE_VIRTUAL_TERMINAL_INPUT;
-        // SAFETY: mode is a valid console flag subset.
-        if unsafe { SetConsoleMode(handle, mode) } == 0 {
-            mode &= !ENABLE_VIRTUAL_TERMINAL_INPUT;
-            if unsafe { SetConsoleMode(handle, mode) } == 0 {
-                return Err(io::Error::last_os_error());
-            }
-        }
-        Ok(Self { handle, saved })
+        // SAFETY: as above.
+        unsafe { SetConsoleMode(out, OUT_MODE.load(Ordering::Acquire)) };
     }
 }
 
-impl Drop for RawMode {
-    fn drop(&mut self) {
-        use windows_sys::Win32::System::Console::SetConsoleMode;
-        // SAFETY: restore the mode captured in `enter`.
-        unsafe {
-            let _ = SetConsoleMode(self.handle, self.saved);
+/// Ctrl+Break, console close, logoff, shutdown: restore, then let the next
+/// handler (ultimately `ExitProcess`) run.
+unsafe extern "system" fn on_ctrl(_kind: u32) -> BOOL {
+    restore_console();
+    0
+}
+
+fn std_handle(which: u32) -> Option<HANDLE> {
+    // SAFETY: no preconditions; the handle is borrowed for the process lifetime.
+    let h = unsafe { GetStdHandle(which) };
+    (!h.is_null() && h != INVALID_HANDLE_VALUE).then_some(h)
+}
+
+fn console_mode(h: HANDLE) -> Option<u32> {
+    let mut mode = 0;
+    // SAFETY: `mode` is a valid out-param; fails cleanly for non-console handles.
+    (unsafe { GetConsoleMode(h, &mut mode) } != 0).then_some(mode)
+}
+
+fn write_console(h: HANDLE, mut wide: &[u16]) -> io::Result<()> {
+    // Chunked: old conhost rejects very large single writes. Frames are far smaller.
+    const CHUNK: usize = 8192;
+    while !wide.is_empty() {
+        let mut n = wide.len().min(CHUNK);
+        if n < wide.len() && (0xD800..0xDC00).contains(&wide[n - 1]) {
+            n -= 1; // don't split a surrogate pair
         }
+        let mut written = 0u32;
+        // SAFETY: `wide[..n]` is valid for reads; `written` is a valid out-param.
+        let ok =
+            unsafe { WriteConsoleW(h, wide.as_ptr(), n as u32, &mut written, std::ptr::null()) };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        wide = &wide[(written as usize).clamp(1, n)..];
+    }
+    Ok(())
+}
+
+pub(crate) struct Term {
+    hin: HANDLE,
+    hout: HANDLE,
+    queue: VecDeque<Event>,
+    /// High surrogate awaiting its pair.
+    high: Option<u16>,
+    wide: Vec<u16>,
+}
+
+impl Term {
+    pub(crate) fn enter() -> io::Result<Option<Self>> {
+        if OWNED
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::ResourceBusy,
+                "console is already in use by another editor",
+            ));
+        }
+        let r = Self::enter_owned();
+        if !matches!(r, Ok(Some(_))) {
+            OWNED.store(false, Ordering::Release);
+        }
+        r
+    }
+
+    fn enter_owned() -> io::Result<Option<Self>> {
+        let (Some(hin), Some(hout)) = (std_handle(STD_INPUT_HANDLE), std_handle(STD_OUTPUT_HANDLE))
+        else {
+            return Ok(None);
+        };
+        // Not consoles (e.g. MSYS pty pipes, which `is_terminal` accepts): cooked path.
+        let (Some(in_mode), Some(out_mode)) = (console_mode(hin), console_mode(hout)) else {
+            return Ok(None);
+        };
+        let vt_out = out_mode
+            | ENABLE_PROCESSED_OUTPUT
+            | ENABLE_WRAP_AT_EOL_OUTPUT
+            | ENABLE_VIRTUAL_TERMINAL_PROCESSING;
+        // SAFETY: console output handle and a valid mode mask.
+        if unsafe { SetConsoleMode(hout, vt_out) } == 0 {
+            return Ok(None); // no VT support: nothing changed
+        }
+        IN_H.store(hin, Ordering::Release);
+        OUT_H.store(hout, Ordering::Release);
+        IN_MODE.store(in_mode, Ordering::Release);
+        OUT_MODE.store(out_mode, Ordering::Release);
+        ACTIVE.store(true, Ordering::Release);
+        install_ctrl_handler();
+        super::install_panic_hook(restore_console);
+
+        // From here `Drop` restores both modes.
+        let term = Self {
+            hin,
+            hout,
+            queue: VecDeque::new(),
+            high: None,
+            wide: Vec::new(),
+        };
+        // Records with exact modifiers; Ctrl+C as a key; resize events.
+        let raw_in = (in_mode
+            & !(ENABLE_ECHO_INPUT
+                | ENABLE_LINE_INPUT
+                | ENABLE_PROCESSED_INPUT
+                | ENABLE_VIRTUAL_TERMINAL_INPUT))
+            | ENABLE_WINDOW_INPUT;
+        // SAFETY: console input handle and a valid mode mask.
+        if unsafe { SetConsoleMode(hin, raw_in) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Some(term))
+    }
+
+    pub(crate) fn read(&mut self) -> io::Result<Event> {
+        loop {
+            if let Some(ev) = self.queue.pop_front() {
+                return Ok(ev);
+            }
+            self.fill()?;
+        }
+    }
+
+    fn pending(&self) -> u32 {
+        let mut n = 0;
+        // SAFETY: console input handle; `n` is a valid out-param.
+        unsafe { GetNumberOfConsoleInputEvents(self.hin, &mut n) };
+        n
+    }
+
+    fn fill(&mut self) -> io::Result<()> {
+        let mut recs = [INPUT_RECORD::default(); 64];
+        loop {
+            let mut n = 0u32;
+            // SAFETY: `recs` is valid for `recs.len()` records; blocks until ≥ 1.
+            let ok = unsafe {
+                ReadConsoleInputW(self.hin, recs.as_mut_ptr(), recs.len() as u32, &mut n)
+            };
+            if ok == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            for rec in &recs[..n as usize] {
+                self.ingest(rec);
+            }
+            // A burst may span reads: an Enter with input already waiting behind it
+            // must not be judged (Accept vs pasted newline) until the burst is in.
+            let ends_in_enter = matches!(
+                self.queue.back(),
+                Some(Event::Key(KeyEvent { code: KeyCode::Enter, mods })) if mods.is_empty()
+            );
+            if !ends_in_enter || self.pending() == 0 {
+                break;
+            }
+        }
+        coalesce_paste(&mut self.queue);
+        Ok(())
+    }
+
+    fn ingest(&mut self, rec: &INPUT_RECORD) {
+        match u32::from(rec.EventType) {
+            KEY_EVENT => {
+                // SAFETY: `EventType == KEY_EVENT` selects the `KeyEvent` member.
+                let k = unsafe { rec.Event.KeyEvent };
+                // SAFETY: the W API fills the `UnicodeChar` member.
+                let unit = unsafe { k.uChar.UnicodeChar };
+                // Alt+Numpad composition delivers its character on the Alt key-up.
+                let alt_compose = k.bKeyDown == 0 && k.wVirtualKeyCode == VK_MENU && unit != 0;
+                if k.bKeyDown == 0 && !alt_compose {
+                    return;
+                }
+                let Some(ch) = join_utf16(&mut self.high, unit) else {
+                    return;
+                };
+                let key = if alt_compose {
+                    ch.map(|c| KeyEvent::plain(KeyCode::Char(c)))
+                } else {
+                    key_from_record(k.wVirtualKeyCode, ch, k.dwControlKeyState)
+                };
+                if let Some(key) = key {
+                    for _ in 0..k.wRepeatCount.clamp(1, 64) {
+                        self.queue.push_back(Event::Key(key.clone()));
+                    }
+                }
+            }
+            WINDOW_BUFFER_SIZE_EVENT if !matches!(self.queue.back(), Some(Event::Resize)) => {
+                self.queue.push_back(Event::Resize);
+            }
+            _ => {}
+        }
+    }
+
+    /// (columns, rows). Columns = buffer width (where the console wraps).
+    pub(crate) fn size(&self) -> (usize, usize) {
+        // SAFETY: plain-data struct; all-zero is valid.
+        let mut info: CONSOLE_SCREEN_BUFFER_INFO = unsafe { std::mem::zeroed() };
+        // SAFETY: console output handle; `info` is a valid out-param.
+        if unsafe { GetConsoleScreenBufferInfo(self.hout, &mut info) } == 0 || info.dwSize.X <= 0 {
+            return (80, 24);
+        }
+        let rows = i32::from(info.srWindow.Bottom) - i32::from(info.srWindow.Top) + 1;
+        (info.dwSize.X as usize, rows.max(1) as usize)
+    }
+
+    pub(crate) fn write(&mut self, s: &str) -> io::Result<()> {
+        self.wide.clear();
+        self.wide.extend(s.encode_utf16());
+        write_console(self.hout, &self.wide)
+    }
+
+    /// No job control on Windows.
+    pub(crate) fn suspend(&mut self) -> io::Result<bool> {
+        Ok(false)
+    }
+}
+
+impl Drop for Term {
+    fn drop(&mut self) {
+        restore_console();
+        OWNED.store(false, Ordering::Release);
+    }
+}
+
+fn install_ctrl_handler() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    // SAFETY: registers a handler that only restores console modes; never removed
+    // (it is a no-op while no editor is active).
+    ONCE.call_once(|| unsafe {
+        SetConsoleCtrlHandler(Some(on_ctrl), 1);
+    });
+}
+
+/// Pair UTF-16 surrogates across records. `None`: skip this record (waiting for
+/// the low half, or an unpaired low half); `Some(None)`: no character.
+fn join_utf16(high: &mut Option<u16>, unit: u16) -> Option<Option<char>> {
+    match unit {
+        0 => Some(None),
+        0xD800..=0xDBFF => {
+            *high = Some(unit);
+            None
+        }
+        0xDC00..=0xDFFF => {
+            let h = high.take()?;
+            Some(char::decode_utf16([h, unit]).next()?.ok())
+        }
+        u => {
+            *high = None;
+            Some(char::from_u32(u.into()))
+        }
+    }
+}
+
+// Virtual-key codes (WinUser.h), local to avoid another windows-sys feature.
+const VK_BACK: u16 = 0x08;
+const VK_TAB: u16 = 0x09;
+const VK_RETURN: u16 = 0x0D;
+const VK_SHIFT: u16 = 0x10;
+const VK_CONTROL: u16 = 0x11;
+const VK_MENU: u16 = 0x12;
+const VK_PAUSE: u16 = 0x13;
+const VK_CAPITAL: u16 = 0x14;
+const VK_ESCAPE: u16 = 0x1B;
+const VK_PRIOR: u16 = 0x21;
+const VK_NEXT: u16 = 0x22;
+const VK_END: u16 = 0x23;
+const VK_HOME: u16 = 0x24;
+const VK_LEFT: u16 = 0x25;
+const VK_UP: u16 = 0x26;
+const VK_RIGHT: u16 = 0x27;
+const VK_DOWN: u16 = 0x28;
+const VK_DELETE: u16 = 0x2E;
+const VK_LWIN: u16 = 0x5B;
+const VK_RWIN: u16 = 0x5C;
+const VK_APPS: u16 = 0x5D;
+const VK_NUMLOCK: u16 = 0x90;
+const VK_SCROLL: u16 = 0x91;
+
+/// One key-down record → key. Pure: `vk` virtual key, `ch` its (joined) character,
+/// `state` the `dwControlKeyState` bits.
+pub(crate) fn key_from_record(vk: u16, ch: Option<char>, state: u32) -> Option<KeyEvent> {
+    let alt = state & (LEFT_ALT_PRESSED | RIGHT_ALT_PRESSED) != 0;
+    let ctrl = state & (LEFT_CTRL_PRESSED | RIGHT_CTRL_PRESSED) != 0;
+    let mut mods = Mods::NONE;
+    if state & SHIFT_PRESSED != 0 {
+        mods |= Mods::SHIFT;
+    }
+    if alt {
+        mods |= Mods::ALT;
+    }
+    if ctrl {
+        mods |= Mods::CTRL;
+    }
+    let named = match vk {
+        VK_RETURN => Some(KeyCode::Enter),
+        VK_TAB => Some(KeyCode::Tab),
+        VK_BACK => Some(KeyCode::Backspace),
+        VK_ESCAPE => Some(KeyCode::Esc),
+        VK_DELETE => Some(KeyCode::Delete),
+        VK_LEFT => Some(KeyCode::Left),
+        VK_RIGHT => Some(KeyCode::Right),
+        VK_UP => Some(KeyCode::Up),
+        VK_DOWN => Some(KeyCode::Down),
+        VK_PRIOR => Some(KeyCode::PageUp),
+        VK_NEXT => Some(KeyCode::PageDown),
+        VK_HOME => Some(KeyCode::Home),
+        VK_END => Some(KeyCode::End),
+        VK_SHIFT | VK_CONTROL | VK_MENU | VK_PAUSE | VK_CAPITAL | VK_LWIN | VK_RWIN | VK_APPS
+        | VK_NUMLOCK | VK_SCROLL => return None,
+        _ => None,
+    };
+    if let Some(code) = named {
+        return Some(KeyEvent::new(code, mods));
+    }
+    let printable = ch.filter(|c| !c.is_control());
+    // AltGr (reported as Right Alt + Left Ctrl) or Ctrl+Alt producing a character:
+    // the character is the key.
+    if let (Some(c), true) = (printable, ctrl && alt) {
+        return Some(KeyEvent::plain(KeyCode::Char(c)));
+    }
+    // Shift is already applied to the character itself.
+    let char_mods = Mods::NONE
+        | if alt { Mods::ALT } else { Mods::NONE }
+        | if ctrl { Mods::CTRL } else { Mods::NONE };
+    if ctrl && (u16::from(b'A')..=u16::from(b'Z')).contains(&vk) {
+        let letter = char::from(vk as u8).to_ascii_lowercase();
+        return Some(KeyEvent::new(KeyCode::Char(letter), mods | char_mods));
+    }
+    if let Some(c) = printable {
+        return Some(KeyEvent::new(KeyCode::Char(c), char_mods));
+    }
+    // Ctrl+[ \ ] ^ _ etc. arrive as C0 controls with no letter VK.
+    match ch {
+        Some(c @ '\x00'..='\x1f') if ctrl => {
+            let c = if c == '\0' {
+                ' '
+            } else {
+                char::from(c as u8 | 0x40)
+            };
+            Some(KeyEvent::new(
+                KeyCode::Char(c.to_ascii_lowercase()),
+                char_mods,
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// Plain text keys (chars, Enter, Tab) that arrived in one burst are a paste: a
+/// person cannot land two keys inside one console read, and taking the burst's
+/// Enters as Accept would submit half of a multi-line paste. A final Enter that
+/// ends the burst stays a key, so typed-ahead `text⏎` still submits.
+pub(crate) fn coalesce_paste(queue: &mut VecDeque<Event>) {
+    fn text(ev: &Event) -> Option<char> {
+        let Event::Key(KeyEvent { code, mods }) = ev else {
+            return None;
+        };
+        if !mods.is_empty() {
+            return None;
+        }
+        match code {
+            KeyCode::Char(c) => Some(*c),
+            KeyCode::Enter => Some('\n'),
+            KeyCode::Tab => Some('\t'),
+            _ => None,
+        }
+    }
+    if queue.iter().filter(|e| text(e).is_some()).nth(1).is_none() {
+        return;
+    }
+    let mut events: Vec<Event> = queue.drain(..).collect();
+    let trailing_enter = matches!(
+        events.last(),
+        Some(Event::Key(KeyEvent { code: KeyCode::Enter, mods })) if mods.is_empty()
+    )
+    .then(|| events.pop())
+    .flatten();
+    let mut run = String::new();
+    let mut run_first: Option<Event> = None;
+    let flush = |queue: &mut VecDeque<Event>, run: &mut String, first: &mut Option<Event>| {
+        if run.chars().nth(1).is_some() {
+            queue.push_back(Event::Key(KeyEvent::plain(KeyCode::Paste(std::mem::take(
+                run,
+            )))));
+            *first = None;
+        } else if let Some(ev) = first.take() {
+            queue.push_back(ev);
+        }
+        run.clear();
+    };
+    for ev in events {
+        match text(&ev) {
+            Some(c) => {
+                run.push(c);
+                run_first.get_or_insert(ev);
+            }
+            None => {
+                flush(queue, &mut run, &mut run_first);
+                queue.push_back(ev);
+            }
+        }
+    }
+    flush(queue, &mut run, &mut run_first);
+    queue.extend(trailing_enter);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn k(code: KeyCode, mods: Mods) -> Option<KeyEvent> {
+        Some(KeyEvent::new(code, mods))
+    }
+
+    #[test]
+    fn named_keys_keep_all_modifiers() {
+        assert_eq!(
+            key_from_record(VK_RETURN, Some('\r'), 0),
+            k(KeyCode::Enter, Mods::NONE)
+        );
+        assert_eq!(
+            key_from_record(VK_RETURN, Some('\r'), SHIFT_PRESSED),
+            k(KeyCode::Enter, Mods::SHIFT)
+        );
+        assert_eq!(
+            key_from_record(VK_RETURN, Some('\n'), LEFT_CTRL_PRESSED),
+            k(KeyCode::Enter, Mods::CTRL)
+        );
+        assert_eq!(
+            key_from_record(VK_LEFT, None, RIGHT_CTRL_PRESSED | SHIFT_PRESSED),
+            k(KeyCode::Left, Mods::CTRL | Mods::SHIFT)
+        );
+        assert_eq!(
+            key_from_record(VK_BACK, Some('\x7f'), LEFT_CTRL_PRESSED),
+            k(KeyCode::Backspace, Mods::CTRL)
+        );
+        assert_eq!(
+            key_from_record(VK_ESCAPE, Some('\x1b'), 0),
+            k(KeyCode::Esc, Mods::NONE)
+        );
+        assert_eq!(key_from_record(VK_SHIFT, None, SHIFT_PRESSED), None);
+        assert_eq!(key_from_record(0x70 /* F1 */, None, 0), None);
+    }
+
+    #[test]
+    fn characters_and_chords() {
+        // Shift folds into the character.
+        assert_eq!(
+            key_from_record(0x41, Some('A'), SHIFT_PRESSED),
+            k(KeyCode::Char('A'), Mods::NONE)
+        );
+        // Ctrl+C / Ctrl+Z are keys, not signals or EOF.
+        assert_eq!(
+            key_from_record(0x43, Some('\x03'), LEFT_CTRL_PRESSED),
+            k(KeyCode::Char('c'), Mods::CTRL)
+        );
+        assert_eq!(
+            key_from_record(0x5A, Some('\x1a'), LEFT_CTRL_PRESSED),
+            k(KeyCode::Char('z'), Mods::CTRL)
+        );
+        assert_eq!(
+            key_from_record(0x46, Some('f'), LEFT_ALT_PRESSED),
+            k(KeyCode::Char('f'), Mods::ALT)
+        );
+        // AltGr+Q on a German layout → '@', no modifiers.
+        assert_eq!(
+            key_from_record(0x51, Some('@'), RIGHT_ALT_PRESSED | LEFT_CTRL_PRESSED),
+            k(KeyCode::Char('@'), Mods::NONE)
+        );
+        // Ctrl+Alt+letter without a character stays a chord.
+        assert_eq!(
+            key_from_record(0x42, None, LEFT_ALT_PRESSED | LEFT_CTRL_PRESSED),
+            k(KeyCode::Char('b'), Mods::ALT | Mods::CTRL)
+        );
+        // Ctrl+Space, Ctrl+] (no letter VK).
+        assert_eq!(
+            key_from_record(0x20, Some(' '), LEFT_CTRL_PRESSED),
+            k(KeyCode::Char(' '), Mods::CTRL)
+        );
+        assert_eq!(
+            key_from_record(0xDD, Some('\x1d'), LEFT_CTRL_PRESSED),
+            k(KeyCode::Char(']'), Mods::CTRL)
+        );
+        // Dead key: no character yet.
+        assert_eq!(key_from_record(0xDE, None, 0), None);
+    }
+
+    #[test]
+    fn surrogate_pairs_join() {
+        let mut high = None;
+        assert_eq!(join_utf16(&mut high, 0xD83D), None);
+        assert_eq!(join_utf16(&mut high, 0xDC4D), Some(Some('👍')));
+        assert_eq!(join_utf16(&mut high, 0xDC4D), None); // unpaired low
+        assert_eq!(join_utf16(&mut high, u16::from(b'a')), Some(Some('a')));
+        assert_eq!(join_utf16(&mut high, 0), Some(None));
+    }
+
+    fn key(code: KeyCode) -> Event {
+        Event::Key(KeyEvent::plain(code))
+    }
+
+    fn summary(q: &VecDeque<Event>) -> Vec<String> {
+        q.iter().map(|e| format!("{e:?}")).collect()
+    }
+
+    #[test]
+    fn bursts_become_pastes() {
+        let mut q: VecDeque<Event> = [
+            key(KeyCode::Char('a')),
+            key(KeyCode::Enter),
+            key(KeyCode::Char('b')),
+            key(KeyCode::Tab),
+            key(KeyCode::Char('c')),
+        ]
+        .into();
+        coalesce_paste(&mut q);
+        assert_eq!(
+            summary(&q),
+            summary(&[key(KeyCode::Paste("a\nb\tc".into()))].into())
+        );
+
+        // Trailing Enter submits; a lone key stays a key; non-text splits runs.
+        let mut q: VecDeque<Event> = [
+            key(KeyCode::Char('x')),
+            key(KeyCode::Left),
+            key(KeyCode::Char('l')),
+            key(KeyCode::Char('s')),
+            key(KeyCode::Enter),
+        ]
+        .into();
+        coalesce_paste(&mut q);
+        let want: VecDeque<Event> = [
+            key(KeyCode::Char('x')),
+            key(KeyCode::Left),
+            key(KeyCode::Paste("ls".into())),
+            key(KeyCode::Enter),
+        ]
+        .into();
+        assert_eq!(summary(&q), summary(&want));
+
+        // A single typed key is untouched.
+        let mut q: VecDeque<Event> = [key(KeyCode::Enter)].into();
+        coalesce_paste(&mut q);
+        assert_eq!(summary(&q), summary(&[key(KeyCode::Enter)].into()));
     }
 }

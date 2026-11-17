@@ -1,19 +1,18 @@
-//! Android: ALooper park/I/O + thin steal pool (split from Linux, like `net`).
+//! Android: ALooper park + the Linux pool, epoll reactor and timerfd driver.
+//!
+//! I/O and timers live on one process epoll thread rather than per-thread
+//! ALoopers: pool workers never poll a looper, so fds added there would never fire.
 
 mod looper;
 mod park;
+#[path = "../linux/reactor.rs"]
 mod reactor;
-mod timer;
-
 #[path = "../work_steal.rs"]
 mod steal;
+#[path = "../timerfd.rs"]
+mod timer;
 
 pub use park::OsPark;
 pub use reactor::{IoRegistration, RawIo};
-pub use steal::{PlatformBuilder, PlatformRuntime, spawn_blocking_os, spawn_os};
+pub use steal::{PlatformBuilder, PlatformRuntime};
 pub use timer::Timer;
-
-pub mod raw {
-    pub use super::looper::{ALooperPtr, prepare as prepare_looper};
-    pub use super::steal::{StealPool, pool_stats};
-}

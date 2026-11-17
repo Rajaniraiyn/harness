@@ -1,40 +1,412 @@
-//! POSIX termios raw mode (stdin).
+//! POSIX tty: termios raw mode, `poll()` input with a self-pipe for SIGWINCH /
+//! SIGCONT, async-signal-safe restore on fatal signals, Ctrl+Z job control.
 
+use std::cell::UnsafeCell;
 use std::io;
+use std::mem::MaybeUninit;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::time::{Duration, Instant};
 
-pub(crate) struct RawMode {
-    fd: i32,
-    saved: libc::termios,
+use super::Event;
+use crate::vt::{self, ByteSource};
+
+const IN: libc::c_int = libc::STDIN_FILENO;
+const OUT: libc::c_int = libc::STDOUT_FILENO;
+
+/// Bracketed paste on.
+const ENTER_SEQ: &[u8] = b"\x1b[?2004h";
+/// Paste off, close any synchronized update, cursor visible.
+const EXIT_SEQ: &[u8] = b"\x1b[?2004l\x1b[?2026l\x1b[?25h";
+
+const WAKE_SIGNALS: [libc::c_int; 2] = [libc::SIGWINCH, libc::SIGCONT];
+const FATAL_SIGNALS: [libc::c_int; 4] = [libc::SIGTERM, libc::SIGHUP, libc::SIGINT, libc::SIGQUIT];
+
+/// Cooked termios, readable from signal handlers.
+struct Saved(UnsafeCell<MaybeUninit<libc::termios>>);
+// SAFETY: written only in `enter` while `ACTIVE` is false (so no handler or hook
+// reads it), read only after observing `ACTIVE == true` (Release/Acquire pair).
+unsafe impl Sync for Saved {}
+
+static SAVED: Saved = Saved(UnsafeCell::new(MaybeUninit::uninit()));
+/// Tty is raw and `SAVED` is valid.
+static ACTIVE: AtomicBool = AtomicBool::new(false);
+/// A `Term` exists (one per process at a time).
+static OWNED: AtomicBool = AtomicBool::new(false);
+static WAKE_R: AtomicI32 = AtomicI32::new(-1);
+static WAKE_W: AtomicI32 = AtomicI32::new(-1);
+static WINCH: AtomicBool = AtomicBool::new(false);
+static CONT: AtomicBool = AtomicBool::new(false);
+/// Type-ahead read past the end of a `readline`, handed to the next one.
+static PENDING: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+
+/// Pointer to the saved termios (valid to read only while `ACTIVE`).
+fn saved_termios() -> *const libc::termios {
+    SAVED.0.get().cast()
 }
 
-impl RawMode {
-    pub(crate) fn enter() -> io::Result<Self> {
-        let fd = libc::STDIN_FILENO;
-        // SAFETY: `STDIN_FILENO` is a live fd; `termios` is a POD the OS fills.
-        let mut saved = unsafe { std::mem::zeroed::<libc::termios>() };
-        // SAFETY: `fd` is stdin; `saved` is a valid `termios` out-param.
-        if unsafe { libc::tcgetattr(fd, &mut saved) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let mut raw = saved;
-        // Drop ISIG so Ctrl+C is a key the editor can clear the line with.
-        raw.c_lflag &= !(libc::ECHO | libc::ICANON | libc::IEXTEN | libc::ISIG);
-        raw.c_iflag &= !(libc::IXON | libc::ICRNL);
-        raw.c_cc[libc::VMIN] = 1;
-        raw.c_cc[libc::VTIME] = 0;
-        // SAFETY: apply the modified termios snapshot to stdin.
-        if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &raw) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(Self { fd, saved })
+/// Restore the cooked tty. Async-signal-safe (`write` + `tcsetattr`), idempotent.
+fn restore_tty() {
+    if ACTIVE.swap(false, Ordering::AcqRel) {
+        // SAFETY: stdout fd and a static byte slice; result ignored (best effort).
+        let _ = unsafe { libc::write(OUT, EXIT_SEQ.as_ptr().cast(), EXIT_SEQ.len()) };
+        // SAFETY: `ACTIVE` was true, so `SAVED` holds the termios captured by `enter`.
+        let _ = unsafe { libc::tcsetattr(IN, libc::TCSANOW, saved_termios()) };
     }
 }
 
-impl Drop for RawMode {
-    fn drop(&mut self) {
-        // SAFETY: restore the termios snapshot taken in `enter`.
-        unsafe {
-            let _ = libc::tcsetattr(self.fd, libc::TCSANOW, &self.saved);
+extern "C" fn on_wake(sig: libc::c_int) {
+    let flag = if sig == libc::SIGWINCH { &WINCH } else { &CONT };
+    flag.store(true, Ordering::Relaxed);
+    let fd = WAKE_W.load(Ordering::Relaxed);
+    let byte = 0u8;
+    // SAFETY: `write` is async-signal-safe; `fd` is our non-blocking pipe. A full
+    // pipe (EAGAIN) is fine — a wake is already pending. A successful call leaves
+    // `errno` untouched.
+    let _ = unsafe { libc::write(fd, (&raw const byte).cast(), 1) };
+}
+
+extern "C" fn on_fatal(sig: libc::c_int) {
+    restore_tty();
+    // SAFETY: async-signal-safe; with the default disposition back in place the
+    // re-raised signal (blocked until this handler returns) terminates as usual.
+    unsafe { libc::signal(sig, libc::SIG_DFL) };
+    // SAFETY: as above.
+    unsafe { libc::raise(sig) };
+}
+
+fn last_err() -> io::Error {
+    io::Error::last_os_error()
+}
+
+fn wake_pipe() -> io::Result<()> {
+    if WAKE_R.load(Ordering::Acquire) >= 0 {
+        return Ok(());
+    }
+    let mut fds = [0 as libc::c_int; 2];
+    // SAFETY: `fds` has room for the two descriptors.
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return Err(last_err());
+    }
+    for fd in fds {
+        // SAFETY: fresh descriptors owned by us; plain flag updates.
+        unsafe { libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) };
+        // SAFETY: as above.
+        unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+    }
+    WAKE_W.store(fds[1], Ordering::Release);
+    WAKE_R.store(fds[0], Ordering::Release);
+    Ok(())
+}
+
+fn drain_wake_pipe() {
+    let fd = WAKE_R.load(Ordering::Relaxed);
+    let mut buf = [0u8; 64];
+    // SAFETY: non-blocking read into a local buffer until empty.
+    while unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) } > 0 {}
+}
+
+/// Poll one or two fds for input; `None` timeout waits forever. `Ok(false)` = timed out.
+fn poll_in(fds: &mut [libc::pollfd], deadline: Option<Instant>) -> io::Result<bool> {
+    loop {
+        let ms = match deadline {
+            None => -1,
+            Some(d) => d
+                .saturating_duration_since(Instant::now())
+                .as_millis()
+                .min(i32::MAX as u128) as i32,
+        };
+        // SAFETY: `fds` is a valid, exclusively borrowed pollfd slice.
+        let r = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, ms) };
+        if r > 0 {
+            return Ok(true);
         }
+        if r == 0 {
+            return Ok(false);
+        }
+        let e = last_err();
+        if e.kind() != io::ErrorKind::Interrupted {
+            return Err(e);
+        }
+    }
+}
+
+fn pollfd(fd: libc::c_int) -> libc::pollfd {
+    libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    }
+}
+
+/// Buffered raw stdin.
+struct Input {
+    buf: [u8; 1024],
+    pos: usize,
+    len: usize,
+}
+
+impl Input {
+    /// Next buffered byte, refilling from earlier type-ahead first.
+    fn take(&mut self) -> Option<u8> {
+        if self.pos >= self.len {
+            let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+            let n = pending.len().min(self.buf.len());
+            if n == 0 {
+                return None;
+            }
+            self.buf[..n].copy_from_slice(&pending[..n]);
+            pending.drain(..n);
+            self.pos = 0;
+            self.len = n;
+        }
+        let b = self.buf[self.pos];
+        self.pos += 1;
+        Some(b)
+    }
+
+    /// One `read(2)`. `Ok(false)` = end of input (EOF / hangup). Only called once
+    /// the buffer is consumed.
+    fn fill(&mut self) -> io::Result<bool> {
+        // SAFETY: reading into our own buffer, bounded by its length.
+        let n = unsafe { libc::read(IN, self.buf.as_mut_ptr().cast(), self.buf.len()) };
+        if n > 0 {
+            self.pos = 0;
+            self.len = n as usize;
+            return Ok(true);
+        }
+        if n == 0 {
+            return Ok(false);
+        }
+        let e = last_err();
+        match e.raw_os_error() {
+            Some(libc::EINTR | libc::EAGAIN) => Ok(true),
+            Some(libc::EIO) => Ok(false), // controlling terminal gone
+            _ => Err(e),
+        }
+    }
+}
+
+impl ByteSource for Input {
+    fn next_byte(&mut self, timeout: Option<Duration>) -> io::Result<Option<u8>> {
+        let deadline = timeout.map(|t| Instant::now() + t);
+        loop {
+            if let Some(b) = self.take() {
+                return Ok(Some(b));
+            }
+            if !poll_in(&mut [pollfd(IN)], deadline)? || !self.fill()? {
+                return Ok(None);
+            }
+        }
+    }
+}
+
+pub(crate) struct Term {
+    raw: libc::termios,
+    input: Input,
+    /// Dispositions we replaced, restored on drop.
+    replaced: Vec<(libc::c_int, libc::sigaction)>,
+}
+
+impl Term {
+    pub(crate) fn enter() -> io::Result<Option<Self>> {
+        if OWNED
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::ResourceBusy,
+                "terminal is already in use by another editor",
+            ));
+        }
+        let r = Self::enter_owned();
+        if !matches!(r, Ok(Some(_))) {
+            OWNED.store(false, Ordering::Release);
+        }
+        r
+    }
+
+    fn enter_owned() -> io::Result<Option<Self>> {
+        let mut saved = MaybeUninit::<libc::termios>::uninit();
+        // SAFETY: `tcgetattr` fills the out-param on success.
+        if unsafe { libc::tcgetattr(IN, saved.as_mut_ptr()) } != 0 {
+            return Ok(None);
+        }
+        // SAFETY: initialized by the successful `tcgetattr`.
+        let saved = unsafe { saved.assume_init() };
+        let mut raw = saved;
+        // ISIG off: Ctrl+C / Ctrl+Z / Ctrl+\ are keys; the bindings implement them.
+        raw.c_lflag &= !(libc::ECHO | libc::ICANON | libc::IEXTEN | libc::ISIG);
+        raw.c_iflag &= !(libc::IXON | libc::ICRNL | libc::INLCR | libc::IGNCR);
+        raw.c_cc[libc::VMIN] = 1;
+        raw.c_cc[libc::VTIME] = 0;
+        wake_pipe()?;
+
+        // SAFETY: we hold OWNED and ACTIVE is false: nothing else reads or writes SAVED.
+        unsafe { (*SAVED.0.get()).write(saved) };
+        ACTIVE.store(true, Ordering::Release);
+        super::install_panic_hook(restore_tty);
+
+        // From here `Drop` undoes everything.
+        let mut term = Self {
+            raw,
+            input: Input {
+                buf: [0; 1024],
+                pos: 0,
+                len: 0,
+            },
+            replaced: Vec::new(),
+        };
+        term.install_handlers()?;
+        term.apply()?;
+        Ok(Some(term))
+    }
+
+    fn install_handlers(&mut self) -> io::Result<()> {
+        let wake: extern "C" fn(libc::c_int) = on_wake;
+        let fatal: extern "C" fn(libc::c_int) = on_fatal;
+        for (sig, handler, only_if_default) in WAKE_SIGNALS
+            .iter()
+            .map(|&s| (s, wake as libc::sighandler_t, false))
+            .chain(
+                FATAL_SIGNALS
+                    .iter()
+                    .map(|&s| (s, fatal as libc::sighandler_t, true)),
+            )
+        {
+            // SAFETY: an all-zero `sigaction` is a valid value (no flags, empty mask).
+            let mut old: libc::sigaction = unsafe { std::mem::zeroed() };
+            // SAFETY: query only (null new action).
+            if unsafe { libc::sigaction(sig, std::ptr::null(), &mut old) } != 0 {
+                return Err(last_err());
+            }
+            // Respect an application's own handler or SIG_IGN for fatal signals.
+            if only_if_default && old.sa_sigaction != libc::SIG_DFL {
+                continue;
+            }
+            // SAFETY: as above.
+            let mut sa: libc::sigaction = unsafe { std::mem::zeroed() };
+            sa.sa_sigaction = handler;
+            // Don't break blocking syscalls on other threads that get the signal.
+            sa.sa_flags = libc::SA_RESTART;
+            // SAFETY: valid out-pointer to our local mask.
+            unsafe { libc::sigemptyset(&mut sa.sa_mask) };
+            // SAFETY: installing a handler that only touches atomics and
+            // async-signal-safe calls.
+            if unsafe { libc::sigaction(sig, &sa, std::ptr::null_mut()) } != 0 {
+                return Err(last_err());
+            }
+            self.replaced.push((sig, old));
+        }
+        Ok(())
+    }
+
+    /// (Re-)enter raw mode and host features (after start or resume).
+    fn apply(&mut self) -> io::Result<()> {
+        // SAFETY: stdin fd; `raw` is a valid termios.
+        if unsafe { libc::tcsetattr(IN, libc::TCSANOW, &self.raw) } != 0 {
+            return Err(last_err());
+        }
+        write_all(ENTER_SEQ)
+    }
+
+    pub(crate) fn read(&mut self) -> io::Result<Event> {
+        loop {
+            if WINCH.swap(false, Ordering::Relaxed) {
+                return Ok(Event::Resize);
+            }
+            if CONT.swap(false, Ordering::Relaxed) {
+                // Resumed after an external stop: the shell may have reset the tty.
+                self.apply()?;
+                return Ok(Event::Redraw);
+            }
+            if let Some(b) = self.input.take() {
+                if let Some(key) = vt::decode(b, &mut self.input)? {
+                    return Ok(Event::Key(key));
+                }
+                continue;
+            }
+            let mut fds = [pollfd(IN), pollfd(WAKE_R.load(Ordering::Relaxed))];
+            poll_in(&mut fds, None)?;
+            if fds[1].revents != 0 {
+                drain_wake_pipe();
+            }
+            if fds[0].revents != 0 && !self.input.fill()? {
+                return Ok(Event::Eof);
+            }
+        }
+    }
+
+    /// (columns, rows); 80×24 when unknown.
+    pub(crate) fn size(&self) -> (usize, usize) {
+        for fd in [OUT, IN] {
+            // SAFETY: all-zero winsize is valid; TIOCGWINSZ fills it on success.
+            let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+            // SAFETY: TIOCGWINSZ takes a `*mut winsize`.
+            if unsafe { libc::ioctl(fd, libc::TIOCGWINSZ, &mut ws) } == 0 && ws.ws_col > 0 {
+                return (ws.ws_col.into(), usize::from(ws.ws_row).max(1));
+            }
+        }
+        (80, 24)
+    }
+
+    pub(crate) fn write(&mut self, s: &str) -> io::Result<()> {
+        write_all(s.as_bytes())
+    }
+
+    /// Ctrl+Z: cooked mode, stop the process group's job, raw again on `fg`.
+    pub(crate) fn suspend(&mut self) -> io::Result<bool> {
+        write_all(EXIT_SEQ)?;
+        // SAFETY: we are ACTIVE, so `SAVED` is initialized.
+        unsafe { libc::tcsetattr(IN, libc::TCSANOW, saved_termios()) };
+        // SAFETY: raising a signal at ourselves. Default SIGTSTP stops us here; the
+        // SIGCONT handler has run by the time `raise` returns.
+        unsafe { libc::raise(libc::SIGTSTP) };
+        CONT.store(false, Ordering::Relaxed);
+        self.apply()?;
+        Ok(true)
+    }
+}
+
+fn write_all(mut bytes: &[u8]) -> io::Result<()> {
+    while !bytes.is_empty() {
+        // SAFETY: writing from a live slice to stdout.
+        let n = unsafe { libc::write(OUT, bytes.as_ptr().cast(), bytes.len()) };
+        if n > 0 {
+            bytes = &bytes[n as usize..];
+            continue;
+        }
+        let e = last_err();
+        match e.raw_os_error() {
+            Some(libc::EINTR) => {}
+            Some(libc::EAGAIN) => {
+                let mut fd = [libc::pollfd {
+                    fd: OUT,
+                    events: libc::POLLOUT,
+                    revents: 0,
+                }];
+                poll_in(&mut fd, None)?;
+            }
+            _ => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+impl Drop for Term {
+    fn drop(&mut self) {
+        restore_tty();
+        for (sig, old) in self.replaced.drain(..) {
+            // SAFETY: putting back the disposition we replaced.
+            unsafe { libc::sigaction(sig, &old, std::ptr::null_mut()) };
+        }
+        WINCH.store(false, Ordering::Relaxed);
+        CONT.store(false, Ordering::Relaxed);
+        let rest = &self.input.buf[self.input.pos.min(self.input.len)..self.input.len];
+        if !rest.is_empty() {
+            let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+            pending.splice(0..0, rest.iter().copied());
+        }
+        OWNED.store(false, Ordering::Release);
     }
 }

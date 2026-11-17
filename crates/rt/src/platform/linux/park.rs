@@ -1,78 +1,44 @@
-//! Futex-based park (no spin by default).
+//! Futex park on a private 32-bit word.
 
-use std::time::Duration;
+use std::sync::atomic::AtomicU32;
 
 use crate::park::{NotifyState, Park};
 
+#[derive(Default)]
 pub struct OsPark {
     notify: NotifyState,
 }
 
 impl OsPark {
     pub fn new() -> Self {
-        Self {
-            notify: NotifyState::default(),
-        }
-    }
-}
-
-impl Default for OsPark {
-    fn default() -> Self {
-        Self::new()
+        Self::default()
     }
 }
 
 impl Park for OsPark {
     fn park(&self) {
         while !self.notify.take_notification() {
-            futex_wait(&self.notify.state, NotifyState::IDLE, None);
+            futex(&self.notify.state, libc::FUTEX_WAIT, NotifyState::IDLE);
         }
-    }
-
-    fn park_timeout(&self, duration: Duration) {
-        if self.notify.take_notification() {
-            return;
-        }
-        futex_wait(&self.notify.state, NotifyState::IDLE, Some(duration));
-        let _ = self.notify.take_notification();
     }
 
     fn unpark(&self) {
         if self.notify.notify() {
-            futex_wake(&self.notify.state);
+            futex(&self.notify.state, libc::FUTEX_WAKE, 1);
         }
     }
 }
 
-fn futex_wait(addr: &std::sync::atomic::AtomicUsize, expected: usize, timeout: Option<Duration>) {
-    let ts = timeout.map(|d| libc::timespec {
-        tv_sec: d.as_secs() as libc::time_t,
-        tv_nsec: d.subsec_nanos() as libc::c_long,
-    });
-    let tsp = ts
-        .as_ref()
-        .map(|t| t as *const libc::timespec)
-        .unwrap_or(std::ptr::null());
-    // SAFETY: standard FUTEX_WAIT on AtomicUsize storage.
+/// `FUTEX_WAIT` (val = expected) / `FUTEX_WAKE` (val = count); EINTR/EAGAIN are re-checked by callers.
+fn futex(word: &AtomicU32, op: i32, val: u32) {
+    // SAFETY: `word` is a live, aligned 32-bit atomic; no timeout pointer.
     unsafe {
         libc::syscall(
             libc::SYS_futex,
-            addr as *const _ as *const u32,
-            libc::FUTEX_WAIT | libc::FUTEX_PRIVATE_FLAG,
-            expected as u32,
-            tsp,
-        );
-    }
-}
-
-fn futex_wake(addr: &std::sync::atomic::AtomicUsize) {
-    // SAFETY: FUTEX_WAKE one waiter.
-    unsafe {
-        libc::syscall(
-            libc::SYS_futex,
-            addr as *const _ as *const u32,
-            libc::FUTEX_WAKE | libc::FUTEX_PRIVATE_FLAG,
-            1i32,
+            word.as_ptr(),
+            op | libc::FUTEX_PRIVATE_FLAG,
+            val,
+            std::ptr::null::<libc::timespec>(),
         );
     }
 }

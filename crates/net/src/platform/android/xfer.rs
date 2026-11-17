@@ -1,4 +1,7 @@
 //! HttpEngine UrlRequest (DEX shim) → `URL.openConnection` fallback.
+//!
+//! JNI work for flow control / cancellation runs on one dedicated control
+//! thread ([`signal`]), never on the consumer's executor thread.
 
 #![allow(non_snake_case)]
 
@@ -10,36 +13,56 @@ use std::thread;
 use jni::objects::{Global, JByteBuffer, JClass, JClassLoader, JObject, JString, JValue};
 use jni::refs::LoaderContext;
 use jni::sys::{jboolean, jint, jlong};
-use jni::{Env, bind_java_type, jni_sig, jni_str};
+use jni::{Env, jni_sig, jni_str};
 
-use bytes::Bytes;
 use lease::ArcCtx;
 use qos::BuilderExt;
 
-use crate::buffer::CHUNK_SIZE;
 use crate::error::NetError;
 use crate::options::ProxyOptions;
-use crate::request::Request;
-use crate::util::{Oneshot, lock};
-use crate::ws::{WsConnection, WsMessage};
+use crate::response::HttpVersion;
+use crate::util::lock;
 
 use super::dex::shim_loader;
 use super::runtime::{app_context, clear_exception, java_vm, jerr};
-use super::{NativeRequest, TransferHooks};
+use super::{JavaRefs, NativeRequest, TransferHooks};
 
-bind_java_type! {
-    pub ShimCallback => "org.rustnet.Shim$Callback",
-    constructors {
-        fn new(ptr: jlong, follow_redirects: jboolean),
-    },
-    native_methods {
-        static extern fn nOnStatus(ptr: jlong, code: jint),
-        static extern fn nOnHeader(ptr: jlong, name: JString, value: JString),
-        static extern fn nOnHeadersDone(ptr: jlong),
-        static extern fn nOnBody(ptr: jlong, buf: JObject, len: jint),
-        static extern fn nOnSuccess(ptr: jlong),
-        static extern fn nOnFailure(ptr: jlong, message: JString),
-    },
+/// Read buffer for the `HttpURLConnection` fallback.
+const READ_BUF: usize = 32 * 1024;
+
+/// Null `jobject` argument.
+static NULL: JObject<'static> = JObject::null();
+
+// The macro expansion calls a std method deprecated in newer toolchains.
+#[allow(deprecated)]
+mod bindings {
+    use jni::bind_java_type;
+
+    bind_java_type! {
+        pub ShimCallback => "org.rustnet.Shim$Callback",
+        constructors {
+            fn new(ptr: jlong, follow_redirects: jboolean),
+        },
+        native_methods {
+            static extern fn nOnStatus(ptr: jlong, code: jint),
+            static extern fn nOnHeader(ptr: jlong, name: JString, value: JString),
+            static extern fn nOnHeadersDone(ptr: jlong, protocol: JString),
+            static extern fn nOnBody(ptr: jlong, buf: JObject, len: jint) -> jboolean,
+            static extern fn nOnSuccess(ptr: jlong),
+            static extern fn nOnFailure(ptr: jlong, message: JString),
+        },
+    }
+}
+use bindings::*;
+
+fn protocol_version(proto: &str) -> HttpVersion {
+    match proto {
+        "http/1.0" => HttpVersion::Http10,
+        "http/1.1" => HttpVersion::Http11,
+        "h2" => HttpVersion::Http2,
+        p if p.starts_with("h3") || p.starts_with("quic") => HttpVersion::Http3,
+        _ => HttpVersion::Unknown,
+    }
 }
 
 static ENGINE: Mutex<Option<Global<JObject<'static>>>> = Mutex::new(None);
@@ -98,9 +121,19 @@ impl ShimCallbackNativeInterface for ShimCallbackAPI {
         Ok(())
     }
 
-    fn nOnHeadersDone<'l>(_: &mut Env<'l>, _: JClass<'l>, ptr: jlong) -> Result<(), Self::Error> {
+    fn nOnHeadersDone<'l>(
+        env: &mut Env<'l>,
+        _: JClass<'l>,
+        ptr: jlong,
+        protocol: JString<'l>,
+    ) -> Result<(), Self::Error> {
         if let Some(s) = session_ref(ptr) {
-            s.hooks.on_headers_done();
+            let version = if protocol.is_null() {
+                HttpVersion::Unknown
+            } else {
+                protocol_version(&protocol.try_to_string(env)?)
+            };
+            s.hooks.on_headers_done(version);
         }
         Ok(())
     }
@@ -111,36 +144,25 @@ impl ShimCallbackNativeInterface for ShimCallbackAPI {
         ptr: jlong,
         buf: JObject<'l>,
         len: jint,
-    ) -> Result<(), Self::Error> {
+    ) -> Result<jboolean, Self::Error> {
         let Some(s) = session_ref(ptr) else {
-            return Ok(());
+            return Ok(false);
         };
         if len <= 0 {
-            return Ok(());
+            return Ok(!s.hooks.is_closed());
         }
-        let Ok(jbuf) = env.cast_local::<JByteBuffer>(buf) else {
-            s.hooks
-                .on_failure(NetError::Io("body: bad ByteBuffer".into()));
-            return Ok(());
-        };
-        let (Ok(addr), Ok(cap)) = (
-            env.get_direct_buffer_address(&jbuf),
-            env.get_direct_buffer_capacity(&jbuf),
-        ) else {
-            s.hooks
-                .on_failure(NetError::Io("body: direct buffer".into()));
-            return Ok(());
-        };
+        let jbuf = env.cast_local::<JByteBuffer>(buf)?;
+        let addr = env.get_direct_buffer_address(&jbuf)?;
+        let cap = env.get_direct_buffer_capacity(&jbuf)?;
         let n = (len as usize).min(cap);
-        // SAFETY: addr is a live direct buffer for `n` bytes; Java keeps it until nOnBody returns.
+        // SAFETY: `addr` is a live direct buffer with ≥ `n` readable bytes;
+        // Java keeps it alive and unmodified until this call returns.
         let slice = unsafe { std::slice::from_raw_parts(addr, n) };
-        s.hooks.on_body_bytes(slice);
-        Ok(())
+        Ok(s.hooks.on_body(slice))
     }
 
     fn nOnSuccess<'l>(_: &mut Env<'l>, _: JClass<'l>, ptr: jlong) -> Result<(), Self::Error> {
         if let Some(s) = reclaim(ptr) {
-            *lock(&s.hooks.url_request) = None;
             s.hooks.on_success();
         }
         Ok(())
@@ -153,14 +175,74 @@ impl ShimCallbackNativeInterface for ShimCallbackAPI {
         message: JString<'l>,
     ) -> Result<(), Self::Error> {
         if let Some(s) = reclaim(ptr) {
-            *lock(&s.hooks.url_request) = None;
-            let msg = message
-                .try_to_string(env)
-                .unwrap_or_else(|_| "request failed".into());
-            s.hooks.on_failure(NetError::Io(msg));
+            let err = if message.is_null() {
+                NetError::Cancelled
+            } else {
+                NetError::io(
+                    message
+                        .try_to_string(env)
+                        .unwrap_or_else(|_| "request failed".into()),
+                )
+            };
+            s.hooks.on_failure(err);
         }
         Ok(())
     }
+}
+
+/// Flow-control / cancel request for a transfer's JVM objects.
+#[derive(Clone, Copy)]
+pub(crate) enum Signal {
+    Flow,
+    Cancel,
+}
+
+/// Post `signal` to the single JNI control thread. Reads the *current*
+/// pause level when it runs, so serial execution keeps Java in sync.
+pub(crate) fn signal(hooks: &Arc<TransferHooks>, signal: Signal) {
+    type ControlTx = Sender<(Arc<TransferHooks>, Signal)>;
+    static CONTROL: OnceLock<Option<ControlTx>> = OnceLock::new();
+
+    let tx = CONTROL.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<(Arc<TransferHooks>, Signal)>();
+        thread::Builder::new()
+            .name("net-android-ctl".into())
+            .spawn(move || {
+                let Ok(vm) = java_vm() else {
+                    return;
+                };
+                let _: Result<(), jni::errors::Error> = vm.attach_current_thread(|env| {
+                    while let Ok((hooks, signal)) = rx.recv() {
+                        apply_signal(env, &hooks, signal);
+                    }
+                    Ok(())
+                });
+            })
+            .ok()
+            .map(|_| tx)
+    });
+    if let Some(tx) = tx {
+        let _ = tx.send((Arc::clone(hooks), signal));
+    }
+}
+
+fn apply_signal(env: &mut Env<'_>, hooks: &TransferHooks, signal: Signal) {
+    let java = lock(&hooks.java);
+    let Some(refs) = java.as_ref() else {
+        return; // not started yet (start() re-checks) or already finished
+    };
+    let _ = match signal {
+        Signal::Cancel => {
+            env.call_method(&refs.request, jni_str!("cancel"), jni_sig!(() -> void), &[])
+        }
+        Signal::Flow => env.call_method(
+            &refs.callback,
+            jni_str!("setPaused"),
+            jni_sig!((bool) -> void),
+            &[JValue::from(hooks.is_paused())],
+        ),
+    };
+    clear_exception(env);
 }
 
 type HttpJob = Box<dyn FnOnce() + Send + 'static>;
@@ -205,6 +287,9 @@ pub(crate) fn start(request: NativeRequest, hooks: Arc<TransferHooks>) -> Result
     let _ = java_vm()?;
     http_pool()
         .send(Box::new(move || {
+            if hooks.is_closed() {
+                return; // cancelled while queued
+            }
             let vm = match java_vm() {
                 Ok(v) => v,
                 Err(e) => {
@@ -223,10 +308,10 @@ pub(crate) fn start(request: NativeRequest, hooks: Arc<TransferHooks>) -> Result
                 Ok(())
             });
             if let Err(e) = r {
-                hooks.on_failure(NetError::Io(format!("attach: {e}")));
+                hooks.on_failure(NetError::io(format!("attach: {e}")));
             }
         }))
-        .map_err(|_| NetError::Io("android http pool stopped".into()))?;
+        .map_err(|_| NetError::io("android http pool stopped"))?;
     Ok(())
 }
 
@@ -286,7 +371,7 @@ fn try_url_request(
         )
         .map_err(|e| jerr(env, e))?
         .l()
-        .map_err(|e| NetError::Io(e.to_string()))?;
+        .map_err(|e| NetError::io(e.to_string()))?;
 
     let loader = shim_loader(env, &parent)?;
     let class_loader = env
@@ -331,7 +416,7 @@ fn try_url_request(
     };
     let url = env
         .new_string(&request.url)
-        .map_err(|e| NetError::Io(e.to_string()))?;
+        .map_err(|e| NetError::io(e.to_string()))?;
 
     let builder = match env.call_method(
         &engine,
@@ -346,7 +431,7 @@ fn try_url_request(
             JValue::from(&exec),
         ],
     ) {
-        Ok(v) => v.l().map_err(|e| NetError::Io(e.to_string()))?,
+        Ok(v) => v.l().map_err(|e| NetError::io(e.to_string()))?,
         Err(e) => {
             let _ = reclaim(ptr);
             return Err(jerr(env, e));
@@ -355,7 +440,7 @@ fn try_url_request(
 
     let method = env
         .new_string(&request.method)
-        .map_err(|e| NetError::Io(e.to_string()))?;
+        .map_err(|e| NetError::io(e.to_string()))?;
     if let Err(e) = env.call_method(
         &builder,
         jni_str!("setHttpMethod"),
@@ -367,8 +452,8 @@ fn try_url_request(
     }
 
     for (k, v) in &request.headers {
-        let jk = env.new_string(k).map_err(|e| NetError::Io(e.to_string()))?;
-        let jv = env.new_string(v).map_err(|e| NetError::Io(e.to_string()))?;
+        let jk = env.new_string(k).map_err(|e| NetError::io(e.to_string()))?;
+        let jv = env.new_string(v).map_err(|e| NetError::io(e.to_string()))?;
         let _ = env.call_method(
             &builder,
             jni_str!("addHeader"),
@@ -380,30 +465,30 @@ fn try_url_request(
         clear_exception(env);
     }
     // HttpEngine does not talk to CookieHandler — bridge the process jar.
-    if request.use_cookies {
-        if let Some(cookie) = cookie_header_for(env, &request.url) {
-            let jk = env
-                .new_string("Cookie")
-                .map_err(|e| NetError::Io(e.to_string()))?;
-            let jv = env
-                .new_string(&cookie)
-                .map_err(|e| NetError::Io(e.to_string()))?;
-            let _ = env.call_method(
-                &builder,
-                jni_str!("addHeader"),
-                jni_sig!(
-                    (java.lang.String, java.lang.String) -> android.net.http.UrlRequest::Builder
-                ),
-                &[JValue::from(&jk), JValue::from(&jv)],
-            );
-            clear_exception(env);
-        }
+    if request.use_cookies
+        && let Some(cookie) = cookie_header_for(env, &request.url)
+    {
+        let jk = env
+            .new_string("Cookie")
+            .map_err(|e| NetError::io(e.to_string()))?;
+        let jv = env
+            .new_string(&cookie)
+            .map_err(|e| NetError::io(e.to_string()))?;
+        let _ = env.call_method(
+            &builder,
+            jni_str!("addHeader"),
+            jni_sig!(
+                (java.lang.String, java.lang.String) -> android.net.http.UrlRequest::Builder
+            ),
+            &[JValue::from(&jk), JValue::from(&jv)],
+        );
+        clear_exception(env);
     }
 
     if let Some(body) = request.body.as_deref().filter(|b| !b.is_empty()) {
         let arr = env
             .byte_array_from_slice(body)
-            .map_err(|e| NetError::Io(e.to_string()))?;
+            .map_err(|e| NetError::io(e.to_string()))?;
         let cls = upload_class(env, &loader)?;
         let upload = match env.new_object(&cls, jni_sig!(([byte]) -> void), &[JValue::from(&arr)]) {
             Ok(u) => u,
@@ -432,22 +517,43 @@ fn try_url_request(
         jni_sig!(() -> android.net.http.UrlRequest),
         &[],
     ) {
-        Ok(v) => v.l().map_err(|e| NetError::Io(e.to_string()))?,
+        Ok(v) => v.l().map_err(|e| NetError::io(e.to_string()))?,
         Err(e) => {
             let _ = reclaim(ptr);
             return Err(jerr(env, e));
         }
     };
 
-    let req_g = env
-        .new_global_ref(&req)
-        .map_err(|e| NetError::Io(e.to_string()))?;
-    *lock(&hooks.url_request) = Some(req_g);
+    let refs = env.new_global_ref(&req).and_then(|request| {
+        let callback = env.new_global_ref(AsRef::<JObject>::as_ref(&cb))?;
+        Ok(JavaRefs { request, callback })
+    });
+    match refs {
+        Ok(refs) => *lock(&hooks.java) = Some(refs),
+        Err(e) => {
+            let _ = reclaim(ptr);
+            return Err(jerr(env, e));
+        }
+    }
+    if hooks.is_paused() {
+        let _ = env.call_method(
+            AsRef::<JObject>::as_ref(&cb),
+            jni_str!("setPaused"),
+            jni_sig!((bool) -> void),
+            &[JValue::from(true)],
+        );
+        clear_exception(env);
+    }
 
     if let Err(e) = env.call_method(&req, jni_str!("start"), jni_sig!(() -> void), &[]) {
-        *lock(&hooks.url_request) = None;
+        *lock(&hooks.java) = None;
         let _ = reclaim(ptr);
         return Err(jerr(env, e));
+    }
+    // A cancel that raced with setup found no JavaRefs; honour it now.
+    if hooks.is_closed() {
+        let _ = env.call_method(&req, jni_str!("cancel"), jni_sig!(() -> void), &[]);
+        clear_exception(env);
     }
     // Session lifetime: JNI callbacks via `ptr` until nOnSuccess / nOnFailure.
     Ok(())
@@ -459,12 +565,12 @@ fn upload_class<'a>(env: &mut Env<'a>, loader: &JObject<'_>) -> Result<JClass<'a
         if let Some(ref g) = *slot {
             return env
                 .new_local_ref(g)
-                .map_err(|e| NetError::Io(e.to_string()));
+                .map_err(|e| NetError::io(e.to_string()));
         }
     }
     let name = env
         .new_string("org.rustnet.Shim$Upload")
-        .map_err(|e| NetError::Io(e.to_string()))?;
+        .map_err(|e| NetError::io(e.to_string()))?;
     let cls = env
         .call_method(
             loader,
@@ -474,14 +580,14 @@ fn upload_class<'a>(env: &mut Env<'a>, loader: &JObject<'_>) -> Result<JClass<'a
         )
         .map_err(|e| jerr(env, e))?
         .l()
-        .map_err(|e| NetError::Io(e.to_string()))?;
+        .map_err(|e| NetError::io(e.to_string()))?;
     let cls = env.cast_local::<JClass>(cls).map_err(|e| jerr(env, e))?;
     let global = env
         .new_global_ref(&cls)
-        .map_err(|e| NetError::Io(e.to_string()))?;
+        .map_err(|e| NetError::io(e.to_string()))?;
     let local = env
         .new_local_ref(&global)
-        .map_err(|e| NetError::Io(e.to_string()))?;
+        .map_err(|e| NetError::io(e.to_string()))?;
     *lock(&UPLOAD_CLASS) = Some(global);
     Ok(local)
 }
@@ -491,7 +597,7 @@ fn http_engine<'a>(env: &mut Env<'a>, ctx: &JObject<'_>) -> Result<JObject<'a>, 
     if let Some(ref global) = *g {
         return env
             .new_local_ref(global)
-            .map_err(|e| NetError::Io(e.to_string()));
+            .map_err(|e| NetError::io(e.to_string()));
     }
     let builder = env
         .new_object(
@@ -509,13 +615,13 @@ fn http_engine<'a>(env: &mut Env<'a>, ctx: &JObject<'_>) -> Result<JObject<'a>, 
         )
         .map_err(|e| jerr(env, e))?
         .l()
-        .map_err(|e| NetError::Io(e.to_string()))?;
+        .map_err(|e| NetError::io(e.to_string()))?;
     let global = env
         .new_global_ref(&engine)
-        .map_err(|e| NetError::Io(e.to_string()))?;
+        .map_err(|e| NetError::io(e.to_string()))?;
     let local = env
         .new_local_ref(&global)
-        .map_err(|e| NetError::Io(e.to_string()))?;
+        .map_err(|e| NetError::io(e.to_string()))?;
     *g = Some(global);
     Ok(local)
 }
@@ -525,7 +631,7 @@ fn shared_executor<'a>(env: &mut Env<'a>) -> Result<JObject<'a>, NetError> {
     if let Some(ref global) = *g {
         return env
             .new_local_ref(global)
-            .map_err(|e| NetError::Io(e.to_string()));
+            .map_err(|e| NetError::io(e.to_string()));
     }
     let n = std::thread::available_parallelism()
         .map(|n| n.get().clamp(4, 16) as i32)
@@ -539,47 +645,15 @@ fn shared_executor<'a>(env: &mut Env<'a>) -> Result<JObject<'a>, NetError> {
         )
         .map_err(|e| jerr(env, e))?
         .l()
-        .map_err(|e| NetError::Io(e.to_string()))?;
+        .map_err(|e| NetError::io(e.to_string()))?;
     let global = env
         .new_global_ref(&exec)
-        .map_err(|e| NetError::Io(e.to_string()))?;
+        .map_err(|e| NetError::io(e.to_string()))?;
     let local = env
         .new_local_ref(&global)
-        .map_err(|e| NetError::Io(e.to_string()))?;
+        .map_err(|e| NetError::io(e.to_string()))?;
     *g = Some(global);
     Ok(local)
-}
-
-pub(crate) fn pause_url_request(hooks: &TransferHooks) {
-    call_on_request(hooks, true);
-}
-
-pub(crate) fn resume_url_request(hooks: &TransferHooks) {
-    call_on_request(hooks, false);
-}
-
-fn call_on_request(hooks: &TransferHooks, pause: bool) {
-    let Ok(vm) = java_vm() else {
-        return;
-    };
-    let _: Result<(), jni::errors::Error> = vm.attach_current_thread(|env| {
-        let slot = lock(&hooks.url_request);
-        let Some(ref g) = *slot else {
-            return Ok(());
-        };
-        let local = match env.new_local_ref(g) {
-            Ok(l) => l,
-            Err(_) => return Ok(()),
-        };
-        let name = if pause {
-            jni_str!("pause")
-        } else {
-            jni_str!("resume")
-        };
-        let _ = env.call_method(&local, name, jni_sig!(() -> void), &[]);
-        clear_exception(env);
-        Ok(())
-    });
 }
 
 fn open_connection(
@@ -597,7 +671,7 @@ fn open_connection(
 
     let url_s = env
         .new_string(&request.url)
-        .map_err(|e| NetError::Io(e.to_string()))?;
+        .map_err(|e| NetError::io(e.to_string()))?;
     let url = env
         .new_object(
             jni_str!("java/net/URL"),
@@ -616,7 +690,7 @@ fn open_connection(
                 )
                 .map_err(|e| jerr(env, e))?
                 .l()
-                .map_err(|e| NetError::Io(e.to_string()))?;
+                .map_err(|e| NetError::io(e.to_string()))?;
             env.call_method(
                 &url,
                 jni_str!("openConnection"),
@@ -646,11 +720,11 @@ fn open_connection(
     }
     .map_err(|e| jerr(env, e))?
     .l()
-    .map_err(|e| NetError::Io(e.to_string()))?;
+    .map_err(|e| NetError::io(e.to_string()))?;
 
     let method = env
         .new_string(&request.method)
-        .map_err(|e| NetError::Io(e.to_string()))?;
+        .map_err(|e| NetError::io(e.to_string()))?;
     env.call_method(
         &conn,
         jni_str!("setRequestMethod"),
@@ -691,8 +765,8 @@ fn open_connection(
     }
 
     for (k, v) in &request.headers {
-        let jk = env.new_string(k).map_err(|e| NetError::Io(e.to_string()))?;
-        let jv = env.new_string(v).map_err(|e| NetError::Io(e.to_string()))?;
+        let jk = env.new_string(k).map_err(|e| NetError::io(e.to_string()))?;
+        let jv = env.new_string(v).map_err(|e| NetError::io(e.to_string()))?;
         env.call_method(
             &conn,
             jni_str!("setRequestProperty"),
@@ -712,7 +786,7 @@ fn open_connection(
         .map_err(|e| jerr(env, e))?;
         let arr = env
             .byte_array_from_slice(body)
-            .map_err(|e| NetError::Io(e.to_string()))?;
+            .map_err(|e| NetError::io(e.to_string()))?;
         let out = env
             .call_method(
                 &conn,
@@ -722,7 +796,7 @@ fn open_connection(
             )
             .map_err(|e| jerr(env, e))?
             .l()
-            .map_err(|e| NetError::Io(e.to_string()))?;
+            .map_err(|e| NetError::io(e.to_string()))?;
         env.call_method(
             &out,
             jni_str!("write"),
@@ -745,8 +819,8 @@ fn open_connection(
         )
         .map_err(|e| jerr(env, e))?
         .i()
-        .map_err(|e| NetError::Io(e.to_string()))?;
-    hooks.on_status(code as u16);
+        .map_err(|e| NetError::io(e.to_string()))?;
+    hooks.on_status(code.clamp(0, 999) as u16);
 
     let mut i = 0i32;
     loop {
@@ -759,7 +833,7 @@ fn open_connection(
             )
             .map_err(|e| jerr(env, e))?
             .l()
-            .map_err(|e| NetError::Io(e.to_string()))?;
+            .map_err(|e| NetError::io(e.to_string()))?;
         let val = env
             .call_method(
                 &conn,
@@ -769,7 +843,7 @@ fn open_connection(
             )
             .map_err(|e| jerr(env, e))?
             .l()
-            .map_err(|e| NetError::Io(e.to_string()))?;
+            .map_err(|e| NetError::io(e.to_string()))?;
         if key.is_null() && val.is_null() {
             break;
         }
@@ -778,9 +852,9 @@ fn open_connection(
             let vs = env.cast_local::<JString>(val).map_err(|e| jerr(env, e))?;
             hooks.on_header(
                 &ks.try_to_string(env)
-                    .map_err(|e| NetError::Io(e.to_string()))?,
+                    .map_err(|e| NetError::io(e.to_string()))?,
                 &vs.try_to_string(env)
-                    .map_err(|e| NetError::Io(e.to_string()))?,
+                    .map_err(|e| NetError::io(e.to_string()))?,
             );
         }
         i += 1;
@@ -788,7 +862,7 @@ fn open_connection(
             break;
         }
     }
-    hooks.on_headers_done();
+    hooks.on_headers_done(HttpVersion::Unknown);
 
     let stream = if code >= 400 {
         env.call_method(
@@ -811,7 +885,7 @@ fn open_connection(
             )
             .map_err(|e| jerr(env, e))?
             .l()
-            .map_err(|e| NetError::Io(e.to_string()))
+            .map_err(|e| NetError::io(e.to_string()))
         })?
     } else {
         env.call_method(
@@ -822,15 +896,16 @@ fn open_connection(
         )
         .map_err(|e| jerr(env, e))?
         .l()
-        .map_err(|e| NetError::Io(e.to_string()))?
+        .map_err(|e| NetError::io(e.to_string()))?
     };
 
     if !stream.is_null() {
         let jbuf = env
-            .new_byte_array(CHUNK_SIZE)
-            .map_err(|e| NetError::Io(e.to_string()))?;
-        loop {
-            hooks.wait_if_paused();
+            .new_byte_array(READ_BUF)
+            .map_err(|e| NetError::io(e.to_string()))?;
+        let mut chunk = vec![0i8; READ_BUF];
+        // Stops early when the consumer drops the body (checked between reads).
+        while hooks.wait_writable() {
             let n = env
                 .call_method(
                     &stream,
@@ -840,27 +915,20 @@ fn open_connection(
                 )
                 .map_err(|e| jerr(env, e))?
                 .i()
-                .map_err(|e| NetError::Io(e.to_string()))?;
+                .map_err(|e| NetError::io(e.to_string()))?;
             if n <= 0 {
                 break;
             }
-            let n = n as usize;
-            if let Some(mut pooled) = hooks.pool.checkout() {
-                let dst = &mut pooled.as_mut_slice()[..n];
-                // jni get_region wants i8; transmute view is fine for raw bytes.
-                let dst_i8 =
-                    unsafe { std::slice::from_raw_parts_mut(dst.as_mut_ptr() as *mut i8, n) };
-                jbuf.get_region(env, 0, dst_i8)
-                    .map_err(|e| NetError::Io(e.to_string()))?;
-                hooks.on_body_buf(pooled, n);
-            } else {
-                let mut chunk = vec![0i8; n];
-                jbuf.get_region(env, 0, &mut chunk)
-                    .map_err(|e| NetError::Io(e.to_string()))?;
-                let bytes = unsafe { &*(&chunk[..] as *const [i8] as *const [u8]) };
-                hooks.on_body_bytes(bytes);
+            let n = (n as usize).min(READ_BUF);
+            jbuf.get_region(env, 0, &mut chunk[..n])
+                .map_err(|e| NetError::io(e.to_string()))?;
+            // SAFETY: i8 and u8 have identical size / alignment; any bit pattern is valid.
+            let bytes = unsafe { std::slice::from_raw_parts(chunk.as_ptr().cast::<u8>(), n) };
+            if !hooks.on_body(bytes) {
+                break;
             }
         }
+
         let _ = env.call_method(&stream, jni_str!("close"), jni_sig!(() -> void), &[]);
     }
 
@@ -886,12 +954,11 @@ fn ensure_cookie_manager(env: &mut Env<'_>) {
         jni_sig!(() -> java.net.CookieHandler),
         &[],
     );
-    if let Ok(v) = existing {
-        if let Ok(obj) = v.l() {
-            if !obj.is_null() {
-                return;
-            }
-        }
+    if let Ok(v) = existing
+        && let Ok(obj) = v.l()
+        && !obj.is_null()
+    {
+        return;
     }
     clear_exception(env);
     let accept = env
@@ -909,7 +976,7 @@ fn ensure_cookie_manager(env: &mut Env<'_>) {
     let manager = env.new_object(
         jni_str!("java/net/CookieManager"),
         jni_sig!((java.net.CookieStore, java.net.CookiePolicy) -> void),
-        &[JValue::null(), JValue::from(&accept)],
+        &[JValue::Object(&NULL), JValue::from(&accept)],
     );
     let Ok(manager) = manager else {
         clear_exception(env);
@@ -949,7 +1016,7 @@ impl CookieHandlerGuard {
                 jni_str!("java/net/CookieHandler"),
                 jni_str!("setDefault"),
                 jni_sig!((java.net.CookieHandler) -> void),
-                &[JValue::null()],
+                &[JValue::Object(&NULL)],
             );
             clear_exception(env);
         }
@@ -962,7 +1029,7 @@ impl Drop for CookieHandlerGuard {
         let Ok(vm) = java_vm() else {
             return;
         };
-        let _ = vm.attach_current_thread(|env| {
+        let _: Result<(), jni::errors::Error> = vm.attach_current_thread(|env| {
             let _gate = lock(&COOKIE_HANDLER_LOCK);
             let depth = COOKIE_DISABLE_DEPTH.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
             if depth == 1 {
@@ -981,7 +1048,7 @@ impl Drop for CookieHandlerGuard {
                             jni_str!("java/net/CookieHandler"),
                             jni_str!("setDefault"),
                             jni_sig!((java.net.CookieHandler) -> void),
-                            &[JValue::null()],
+                            &[JValue::Object(&NULL)],
                         );
                     }
                 }
@@ -1023,12 +1090,13 @@ fn cookie_store<'a>(env: &mut Env<'a>) -> Option<JObject<'a>> {
 
 fn cookie_header_for(env: &mut Env<'_>, url: &str) -> Option<String> {
     let store = cookie_store(env)?;
+    let url = env.new_string(url).ok()?;
     let uri = env
         .call_static_method(
             jni_str!("java/net/URI"),
             jni_str!("create"),
             jni_sig!((java.lang.String) -> java.net.URI),
-            &[JValue::from(&env.new_string(url).ok()?)],
+            &[JValue::from(&url)],
         )
         .ok()?
         .l()
@@ -1052,7 +1120,7 @@ fn cookie_header_for(env: &mut Env<'_>, url: &str) -> Option<String> {
         .call_method(&list, jni_str!("size"), jni_sig!(() -> jint), &[])
         .ok()?
         .i()
-        .ok()? as i32;
+        .ok()?;
     if size <= 0 {
         return None;
     }
@@ -1178,7 +1246,7 @@ fn java_http_proxy<'a>(env: &mut Env<'a>, proxy_url: &str) -> Result<JObject<'a>
     let (host, port) = parse_proxy_host_port(proxy_url)?;
     let host_j = env
         .new_string(host)
-        .map_err(|e| NetError::Io(e.to_string()))?;
+        .map_err(|e| NetError::io(e.to_string()))?;
     let addr = env
         .new_object(
             jni_str!("java/net/InetSocketAddress"),
@@ -1194,7 +1262,7 @@ fn java_http_proxy<'a>(env: &mut Env<'a>, proxy_url: &str) -> Result<JObject<'a>
         )
         .map_err(|e| jerr(env, e))?
         .l()
-        .map_err(|e| NetError::Io(e.to_string()))?;
+        .map_err(|e| NetError::io(e.to_string()))?;
     env.new_object(
         jni_str!("java/net/Proxy"),
         jni_sig!((java.net.Proxy::Type, java.net.SocketAddress) -> void),
@@ -1217,233 +1285,4 @@ fn parse_proxy_host_port(url: &str) -> Result<(&str, i32), NetError> {
     } else {
         Ok((rest, 80))
     }
-}
-
-/// Blocking `Shim$Ws` driven on worker threads.
-pub struct PlatformWebSocket {
-    ws: Arc<Global<JObject<'static>>>,
-}
-
-// SAFETY: JNI global shared via Arc; each op attaches and uses a local ref.
-unsafe impl Send for PlatformWebSocket {}
-unsafe impl Sync for PlatformWebSocket {}
-
-impl PlatformWebSocket {
-    pub async fn send(&self, message: WsMessage) -> Result<(), NetError> {
-        let (opcode, payload) = match message {
-            WsMessage::Text(b) => (1i32, b),
-            WsMessage::Binary(b) => (2i32, b),
-            WsMessage::Close(close) => {
-                let (code, reason) = close.unwrap_or((1000, String::new()));
-                return self.close(code, &reason).await;
-            }
-            WsMessage::Ping(_) | WsMessage::Pong(_) => {
-                return Err(NetError::Protocol(
-                    "android ws: send text/binary/close".into(),
-                ));
-            }
-        };
-        let ws = Arc::clone(&self.ws);
-        android_blocking(move |env| {
-            let local = env
-                .new_local_ref(ws.as_ref())
-                .map_err(|e| NetError::Io(e.to_string()))?;
-            let arr = env
-                .byte_array_from_slice(&payload)
-                .map_err(|e| NetError::Io(e.to_string()))?;
-            env.call_method(
-                &local,
-                jni_str!("send"),
-                jni_sig!((jint, [byte]) -> void),
-                &[JValue::from(opcode), JValue::from(&arr)],
-            )
-            .map_err(|e| jerr(env, e))?;
-            Ok(())
-        })
-        .await
-    }
-
-    pub async fn recv(&self) -> Result<WsMessage, NetError> {
-        let ws = Arc::clone(&self.ws);
-        android_blocking(move |env| {
-            let local = env
-                .new_local_ref(ws.as_ref())
-                .map_err(|e| NetError::Io(e.to_string()))?;
-            let opcode_arr = env
-                .new_int_array(1)
-                .map_err(|e| NetError::Io(e.to_string()))?;
-            let payload = env
-                .call_method(
-                    &local,
-                    jni_str!("recv"),
-                    jni_sig!(([int]) -> [byte]),
-                    &[JValue::from(&opcode_arr)],
-                )
-                .map_err(|e| jerr(env, e))?
-                .l()
-                .map_err(|e| NetError::Io(e.to_string()))?;
-            if payload.is_null() {
-                return Err(NetError::Protocol("websocket closed".into()));
-            }
-            let mut opcodes = [0i32; 1];
-            opcode_arr
-                .get_region(env, 0, &mut opcodes)
-                .map_err(|e| NetError::Io(e.to_string()))?;
-            let arr = env
-                .cast_local::<jni::objects::JByteArray>(payload)
-                .map_err(|e| jerr(env, e))?;
-            let bytes = env
-                .convert_byte_array(&arr)
-                .map_err(|e| NetError::Io(e.to_string()))?;
-            match opcodes[0] {
-                1 => Ok(WsMessage::Text(Bytes::from(bytes))),
-                2 => Ok(WsMessage::Binary(Bytes::from(bytes))),
-                8 => {
-                    let code = if bytes.len() >= 2 {
-                        u16::from_be_bytes([bytes[0], bytes[1]])
-                    } else {
-                        1000
-                    };
-                    let reason = if bytes.len() > 2 {
-                        String::from_utf8_lossy(&bytes[2..]).into_owned()
-                    } else {
-                        String::new()
-                    };
-                    Ok(WsMessage::Close(Some((code, reason))))
-                }
-                other => Err(NetError::Protocol(format!("ws opcode {other}"))),
-            }
-        })
-        .await
-    }
-
-    pub async fn close(&self, code: u16, reason: &str) -> Result<(), NetError> {
-        let ws = Arc::clone(&self.ws);
-        let reason = reason.to_string();
-        android_blocking(move |env| {
-            let local = env
-                .new_local_ref(ws.as_ref())
-                .map_err(|e| NetError::Io(e.to_string()))?;
-            let r = env
-                .new_string(&reason)
-                .map_err(|e| NetError::Io(e.to_string()))?;
-            env.call_method(
-                &local,
-                jni_str!("close"),
-                jni_sig!((jint, java.lang.String) -> void),
-                &[JValue::from(code as i32), JValue::from(&r)],
-            )
-            .map_err(|e| jerr(env, e))?;
-            Ok(())
-        })
-        .await
-    }
-}
-
-fn android_blocking<T, F>(f: F) -> Oneshot<T>
-where
-    T: Send + 'static,
-    F: FnOnce(&mut Env<'_>) -> Result<T, NetError> + Send + 'static,
-{
-    let (tx, rx) = Oneshot::channel();
-    let _ = thread::Builder::new()
-        .name("net-android-ws-op".into())
-        .spawn(move || tx.complete(ws_attach(f)));
-    rx
-}
-
-fn ws_attach<T, F>(f: F) -> Result<T, NetError>
-where
-    F: FnOnce(&mut Env<'_>) -> Result<T, NetError>,
-{
-    let vm = java_vm()?;
-    let mut out = None;
-    let r: Result<(), jni::errors::Error> = vm.attach_current_thread(|env| {
-        out = Some(f(env));
-        Ok(())
-    });
-    r.map_err(|e| NetError::Io(format!("attach: {e}")))?;
-    out.unwrap_or_else(|| Err(NetError::Io("ws attach produced no result".into())))
-}
-
-pub(crate) fn connect_ws(req: Request, traffic_stats_tag: Option<i32>) -> Oneshot<WsConnection> {
-    let (tx, rx) = Oneshot::channel();
-    let _ = thread::Builder::new()
-        .name("net-android-ws".into())
-        .spawn(move || {
-            tx.complete(ws_attach(|env| {
-                apply_traffic_tag(env, traffic_stats_tag);
-                ws_connect(env, &req)
-            }));
-        });
-    rx
-}
-
-fn ws_connect(env: &mut Env<'_>, req: &Request) -> Result<WsConnection, NetError> {
-    let ctx = app_context(env)?;
-    let parent = env
-        .call_method(
-            &ctx,
-            jni_str!("getClassLoader"),
-            jni_sig!(() -> java.lang.ClassLoader),
-            &[],
-        )
-        .map_err(|e| jerr(env, e))?
-        .l()
-        .map_err(|e| NetError::Io(e.to_string()))?;
-    let loader = shim_loader(env, &parent)?;
-    let name = env
-        .new_string("org.rustnet.Shim$Ws")
-        .map_err(|e| NetError::Io(e.to_string()))?;
-    let cls = env
-        .call_method(
-            &loader,
-            jni_str!("loadClass"),
-            jni_sig!((java.lang.String) -> java.lang.Class),
-            &[JValue::from(&name)],
-        )
-        .map_err(|e| jerr(env, e))?
-        .l()
-        .map_err(|e| NetError::Io(e.to_string()))?;
-    let cls = env.cast_local::<JClass>(cls).map_err(|e| jerr(env, e))?;
-
-    let url = env
-        .new_string(&req.url)
-        .map_err(|e| NetError::Io(e.to_string()))?;
-    let pairs: Vec<String> = req
-        .headers
-        .iter()
-        .filter_map(|(n, v)| {
-            v.to_str()
-                .ok()
-                .map(|v| (n.as_str().to_string(), v.to_string()))
-        })
-        .flat_map(|(n, v)| [n, v])
-        .collect();
-    let arr = env
-        .new_object_array(
-            pairs.len() as i32,
-            jni_str!("java/lang/String"),
-            jni::objects::JObject::null(),
-        )
-        .map_err(|e| NetError::Io(e.to_string()))?;
-    for (i, s) in pairs.iter().enumerate() {
-        let js = env.new_string(s).map_err(|e| NetError::Io(e.to_string()))?;
-        env.set_object_array_element(&arr, i, &js)
-            .map_err(|e| NetError::Io(e.to_string()))?;
-    }
-
-    let ws = env
-        .new_object(
-            &cls,
-            jni_sig!((java.lang.String, [java.lang.String]) -> void),
-            &[JValue::from(&url), JValue::from(&arr)],
-        )
-        .map_err(|e| jerr(env, e))?;
-    let global = env
-        .new_global_ref(&ws)
-        .map_err(|e| NetError::Io(e.to_string()))?;
-    Ok(WsConnection::new(PlatformWebSocket {
-        ws: Arc::new(global),
-    }))
 }

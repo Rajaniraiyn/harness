@@ -49,12 +49,12 @@ impl Response {
         let mut out = BytesMut::new();
         while let Some(chunk) = poll_fn(|cx| Pin::new(&mut body).poll_next(cx)).await {
             let chunk = chunk?;
-            if let Some(limit) = max {
-                if (out.len() as u64).saturating_add(chunk.len() as u64) > limit {
-                    return Err(NetError::Protocol(format!(
-                        "response body exceeded limit of {limit} bytes"
-                    )));
-                }
+            if let Some(limit) = max
+                && (out.len() as u64).saturating_add(chunk.len() as u64) > limit
+            {
+                return Err(NetError::Protocol(format!(
+                    "response body exceeded limit of {limit} bytes"
+                )));
             }
             out.extend_from_slice(&chunk);
         }

@@ -1,6 +1,6 @@
 //! Portable scheduling-intent class.
 
-/// Scheduling intent (OS maps to GCD / Win priority / nice).
+/// Scheduling intent, lowest to highest. `Default` lets the OS decide.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub enum Qos {
     Background,
@@ -16,12 +16,6 @@ impl Qos {
     #[inline]
     pub fn to_dispatch(self) -> dispatch2::DispatchQoS {
         crate::platform::apple::to_dispatch(self)
-    }
-
-    #[cfg(windows)]
-    #[inline]
-    pub fn to_win32_priority(self) -> i32 {
-        crate::platform::windows::to_priority(self)
     }
 }
 

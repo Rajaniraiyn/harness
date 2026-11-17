@@ -1,12 +1,16 @@
 use std::time::Duration;
 
-use http::{HeaderMap, Method};
+use http::{HeaderMap, HeaderName, HeaderValue, Method};
 use serde::Serialize;
 
 use crate::codec::{Encoded, Format, IntoBody, Text};
 use crate::error::NetError;
 
 /// Outgoing HTTP or WebSocket request.
+///
+/// Builder methods never panic; an invalid header is recorded and returned
+/// by [`crate::Client::send`] / [`crate::Client::connect_ws`] (or eagerly via
+/// [`Request::validate`]).
 #[derive(Debug, Clone)]
 pub struct Request {
     pub method: Method,
@@ -14,6 +18,7 @@ pub struct Request {
     pub headers: HeaderMap,
     pub body: Option<bytes::Bytes>,
     pub options: RequestOptions,
+    error: Option<NetError>,
 }
 
 impl Request {
@@ -32,17 +37,30 @@ impl Request {
             headers: HeaderMap::new(),
             body: None,
             options: RequestOptions::default(),
+            error: None,
         }
     }
 
+    /// Set (replace) a header. Invalid names / values make `send` fail with
+    /// [`NetError::Invalid`].
     pub fn header(mut self, name: impl AsRef<str>, value: impl AsRef<str>) -> Self {
-        if let (Ok(n), Ok(v)) = (
-            http::header::HeaderName::try_from(name.as_ref()),
-            http::header::HeaderValue::try_from(value.as_ref()),
-        ) {
-            self.headers.insert(n, v);
+        let (name, value) = (name.as_ref(), value.as_ref());
+        match (HeaderName::try_from(name), HeaderValue::try_from(value)) {
+            (Ok(n), Ok(v)) => {
+                self.headers.insert(n, v);
+            }
+            _ if self.error.is_some() => {}
+            (Err(_), _) => self.error = Some(NetError::Invalid(format!("header name {name:?}"))),
+            (_, Err(_)) => {
+                self.error = Some(NetError::Invalid(format!("header value for {name:?}")));
+            }
         }
         self
+    }
+
+    /// First error recorded by a builder method, if any.
+    pub fn validate(&self) -> Result<(), NetError> {
+        self.error.clone().map_or(Ok(()), Err)
     }
 
     pub fn body(mut self, body: impl Into<bytes::Bytes>) -> Self {
@@ -54,7 +72,8 @@ impl Request {
     pub fn body_with(mut self, body: impl IntoBody) -> Result<Self, NetError> {
         let (bytes, ct) = body.into_body()?;
         if let Some(ct) = ct {
-            self = self.header(http::header::CONTENT_TYPE.as_str(), ct);
+            self.headers
+                .insert(http::header::CONTENT_TYPE, HeaderValue::from_static(ct));
         }
         self.body = Some(bytes);
         Ok(self)
@@ -62,10 +81,17 @@ impl Request {
 
     /// UTF-8 body from [`Text`] / `&str` / `String`.
     pub fn text(self, value: impl Into<Text>) -> Self {
-        self.body_with(value.into()).expect("Text encoding is infallible")
+        let text: Text = value.into();
+        let mut req = self;
+        req.headers.insert(
+            http::header::CONTENT_TYPE,
+            HeaderValue::from_static("text/plain; charset=utf-8"),
+        );
+        req.body = Some(text.into_bytes());
+        req
     }
 
-    /// Serialize `value` with a consumer [`Format`] (serde types → [`Bytes`]).
+    /// Serialize `value` with a consumer [`Format`] (serde types → [`bytes::Bytes`]).
     pub fn serialized<T: Serialize + ?Sized, F: Format>(
         self,
         value: &T,
@@ -80,28 +106,14 @@ impl Request {
     }
 }
 
-/// Per-request knobs. Portable fields always; platform fields layered via `cfg`.
+/// Per-request knobs: portable fields plus the current target's [`crate::os`] struct.
 #[derive(Debug, Clone)]
 pub struct RequestOptions {
     pub follow_redirects: bool,
     pub use_cookies: bool,
     pub timeout: Option<Duration>,
-
-    #[cfg(target_vendor = "apple")]
-    pub allows_cellular: bool,
-    #[cfg(target_vendor = "apple")]
-    pub allows_constrained_network: bool,
-    #[cfg(target_vendor = "apple")]
-    pub allows_expensive_network: bool,
-
-    #[cfg(windows)]
-    pub disable_status_callback: bool,
-
-    #[cfg(all(target_os = "linux", not(target_os = "android")))]
-    pub forbid_reuse: bool,
-
-    #[cfg(target_os = "android")]
-    pub metered: Option<bool>,
+    /// Current target's OS knobs (see [`crate::os`]).
+    pub platform: crate::os::PlatformRequestOptions,
 }
 
 impl Default for RequestOptions {
@@ -111,22 +123,7 @@ impl Default for RequestOptions {
             follow_redirects: true,
             use_cookies: true,
             timeout: None,
-
-            #[cfg(target_vendor = "apple")]
-            allows_cellular: true,
-            #[cfg(target_vendor = "apple")]
-            allows_constrained_network: true,
-            #[cfg(target_vendor = "apple")]
-            allows_expensive_network: true,
-
-            #[cfg(windows)]
-            disable_status_callback: false,
-
-            #[cfg(all(target_os = "linux", not(target_os = "android")))]
-            forbid_reuse: false,
-
-            #[cfg(target_os = "android")]
-            metered: None,
+            platform: Default::default(),
         }
     }
 }
@@ -155,45 +152,27 @@ impl RequestOptions {
         self
     }
 
-    #[cfg(target_vendor = "apple")]
+    /// Edit the current target's OS knobs (see [`crate::os`]).
     #[inline]
-    pub fn allows_cellular(mut self, v: bool) -> Self {
-        self.allows_cellular = v;
+    pub fn platform(
+        mut self,
+        f: impl FnOnce(crate::os::PlatformRequestOptions) -> crate::os::PlatformRequestOptions,
+    ) -> Self {
+        self.platform = f(self.platform);
         self
     }
+}
 
-    #[cfg(target_vendor = "apple")]
-    #[inline]
-    pub fn allows_constrained_network(mut self, v: bool) -> Self {
-        self.allows_constrained_network = v;
-        self
-    }
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    #[cfg(target_vendor = "apple")]
-    #[inline]
-    pub fn allows_expensive_network(mut self, v: bool) -> Self {
-        self.allows_expensive_network = v;
-        self
-    }
-
-    #[cfg(windows)]
-    #[inline]
-    pub fn disable_status_callback(mut self, v: bool) -> Self {
-        self.disable_status_callback = v;
-        self
-    }
-
-    #[cfg(all(target_os = "linux", not(target_os = "android")))]
-    #[inline]
-    pub fn forbid_reuse(mut self, v: bool) -> Self {
-        self.forbid_reuse = v;
-        self
-    }
-
-    #[cfg(target_os = "android")]
-    #[inline]
-    pub fn metered(mut self, v: bool) -> Self {
-        self.metered = Some(v);
-        self
+    #[test]
+    fn invalid_header_is_deferred_error() {
+        let req = Request::get("https://x").header("ok", "1");
+        assert!(req.validate().is_ok());
+        let req = req.header("bad name", "v").header("x", "bad\nvalue");
+        assert!(matches!(req.validate(), Err(NetError::Invalid(m)) if m.contains("bad name")));
+        assert_eq!(req.headers.len(), 1);
     }
 }

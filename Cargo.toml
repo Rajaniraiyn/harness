@@ -65,7 +65,6 @@ unicode-segmentation = "1"
 unicode-width = "0.2"
 # Input hot-path utilities: tiny, SIMD/runtime-tuned, no framework bloat.
 memchr = { version = "2", default-features = false, features = ["std"] }
-anstyle = "1"
 # Workspace crates
 input = { path = "crates/input" }
 lease = { path = "crates/lease" }
@@ -108,14 +107,10 @@ opt-level = 0
 opt-level = 3
 
 [profile.release]
-opt-level = 3
 lto = "fat"
 codegen-units = 1
 strip = "symbols"
 panic = "abort"
-debug = false
-overflow-checks = false
-incremental = false
 
 [profile.release.build-override]
 opt-level = 3
