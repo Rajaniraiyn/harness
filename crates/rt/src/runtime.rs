@@ -159,7 +159,9 @@ impl Handle {
         F::Output: Send + 'static,
     {
         let (task, join) = task::new(future, self.clone());
-        self.inner.sched.schedule(task);
+        if let Some(task) = self.offer(task) {
+            self.inner.sched.spawn(task);
+        }
         join
     }
 
@@ -180,6 +182,16 @@ impl Handle {
         f()
     }
 
+    /// From a task of this runtime inside a worker turn: the LIFO slot.
+    /// Returns what still needs queueing.
+    fn offer(&self, task: Runnable) -> Option<Runnable> {
+        if entered().is_some_and(|h| Arc::ptr_eq(&h.inner, &self.inner)) {
+            task::offer(task, Arc::as_ptr(&self.inner).cast())
+        } else {
+            Some(task)
+        }
+    }
+
     pub(crate) fn enter_guard(&self) -> EnterGuard<'_> {
         EnterGuard {
             prev: CURRENT.replace(self),
@@ -190,6 +202,12 @@ impl Handle {
 
 impl Schedule for Handle {
     fn schedule(&self, task: Runnable) {
+        if let Some(task) = self.offer(task) {
+            self.inner.sched.schedule(task);
+        }
+    }
+
+    fn requeue(&self, task: Runnable) {
         self.inner.sched.schedule(task);
     }
 

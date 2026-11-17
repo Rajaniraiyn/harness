@@ -2,6 +2,7 @@
 //! fields for the current OS; [`ClientOptions`] doubles as the builder.
 
 use std::num::NonZeroUsize;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use crate::policy::{ProxyOptions, Redirects, Timeouts};
@@ -29,8 +30,10 @@ macro_rules! setters {
 /// Preferred HTTP version.
 ///
 /// `Auto` lets the stack negotiate HTTP/2 via ALPN and uses HTTP/3 only for
-/// origins that advertised it with `Alt-Svc` (cached per client), so
-/// UDP-hostile networks never pay a QUIC handshake timeout.
+/// origins known to support it — [`ClientOptions::h3_hints`] plus `Alt-Svc`
+/// discovery (`CFNetwork`'s / `HttpEngine`'s own store on Apple / Android, a
+/// per-client cache on Windows / Linux) — so UDP-hostile networks never pay
+/// a QUIC handshake timeout.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum HttpVersionPref {
@@ -93,6 +96,19 @@ pub struct ClientOptions {
     pub decompress: bool,
     /// Preferred HTTP version.
     pub http_version: HttpVersionPref,
+    /// Origins known to speak HTTP/3 (`https://host[:port]`; a bare host
+    /// means `https`), tried over QUIC from the first request under `Auto`
+    /// with TCP fallback: Apple `assumesHTTP3Capable`, curl `HTTP_VERSION_3`,
+    /// WinHTTP `HTTP3`, Android `addQuicHint` (process-wide `HttpEngine`: the
+    /// first client to send sets it). Unparsable entries are ignored.
+    pub h3_hints: Vec<String>,
+    /// Persist learned HTTP/3 support across runs in this directory (a
+    /// relative path is under the per-user cache: `%LOCALAPPDATA%`,
+    /// `$XDG_CACHE_HOME` / `~/.cache`, Android `Context.getCacheDir()`).
+    /// Windows / Linux: `alt-svc.txt`, read on first request, written when
+    /// the client drops. Android: `HttpEngine` storage (QUIC server info).
+    /// Apple: unused (`CFNetwork` keeps its own). `None` = memory only.
+    pub alt_svc_dir: Option<PathBuf>,
     /// Concurrent connections per host (`None` = OS default).
     pub max_connections_per_host: Option<NonZeroUsize>,
     /// Cap on *buffered, unread* body bytes; exceeding it fails the body
@@ -148,6 +164,8 @@ impl Default for ClientOptions {
             timeouts: Timeouts::default(),
             decompress: true,
             http_version: HttpVersionPref::Auto,
+            h3_hints: Vec::new(),
+            alt_svc_dir: None,
             max_connections_per_host: None,
             max_response_buffer: None,
             insecure_skip_verify: false,
@@ -196,6 +214,22 @@ impl ClientOptions {
     #[must_use]
     pub fn base_url(mut self, url: impl Into<String>) -> Self {
         self.base_url = Some(url.into());
+        self
+    }
+
+    /// Add an origin known to speak HTTP/3 (see [`Self::h3_hints`]).
+    #[inline]
+    #[must_use]
+    pub fn h3_hint(mut self, origin: impl Into<String>) -> Self {
+        self.h3_hints.push(origin.into());
+        self
+    }
+
+    /// Persist learned HTTP/3 support (see [`Self::alt_svc_dir`]).
+    #[inline]
+    #[must_use]
+    pub fn alt_svc_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.alt_svc_dir = Some(dir.into());
         self
     }
 

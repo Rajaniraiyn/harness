@@ -1,19 +1,27 @@
-//! Timers — portable façade over OS timer sources.
+//! Timers: one process driver per [`Qos`] class, nudged by one OS alarm.
 //!
-//! The stored [`Instant`] is the single source of truth for "has the deadline
-//! passed?"; the OS timer is only a one-shot nudge ([`Alarm`]). Core arms it on
-//! the first pending poll, re-arms it when it fired early, re-arms it in place
-//! on [`Sleep::reset`], and cancels it on drop.
+//! A [`Sleep`] is an entry in one of its driver's ordered maps (`(deadline,
+//! id)` → waker, sharded by inserting thread), inserted on the first pending
+//! poll, re-keyed on [`Sleep::reset`] and removed on drop: an O(log n) map op
+//! under one short, rarely contended lock, no OS object per sleep. The driver keeps its OS alarm ([`Timer`](platform::Timer)) armed
+//! for the entry with the earliest latest-acceptable instant (`deadline +
+//! leeway`), so a new sleep makes a syscall only when it moves that instant
+//! earlier, and nearby sleeps share one expiry. On expiry the driver wakes
+//! every entry whose deadline passed and re-arms for the next; an early OS
+//! fire just re-arms. With no sleeps the alarm stays disarmed: zero idle
+//! wakeups. The stored [`Instant`] is the single source of truth for "has the
+//! deadline passed?".
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::task::{Context, Poll};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
-use atomic_waker::AtomicWaker;
+use qos::Qos;
 
 use crate::platform::{self, Timer as _};
 
@@ -41,47 +49,188 @@ pub(crate) fn leeway(delay: Duration) -> Duration {
     }
 }
 
-/// What a backend timer is armed with (one clock read per poll).
+/// What the OS alarm is armed with (one clock read per arm).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Arm {
-    /// Fire at or after this instant.
-    #[cfg_attr(
-        not(any(target_os = "linux", target_os = "android")),
-        expect(
-            dead_code,
-            reason = "only the Linux driver keys timers by absolute deadline"
-        )
-    )]
-    pub(crate) deadline: Instant,
-    /// `deadline - now` at arm time (for relative OS timers).
+    /// Fire at or after `now + delay`.
     pub(crate) delay: Duration,
     /// Allowed lateness.
     pub(crate) leeway: Duration,
 }
 
-impl Arm {
-    fn new(deadline: Instant, now: Instant) -> Self {
-        let delay = deadline.saturating_duration_since(now);
+type Key = (Instant, u64);
+
+/// Lock shards per driver: inserts from different threads rarely contend.
+const SHARDS: usize = 16;
+
+/// Ordered sleeps of one [`Qos`] class plus their shared OS alarm.
+///
+/// Sleeps live in [`SHARDS`] ordered maps (the inserting thread picks one).
+/// `armed` (ns since [`epoch`], `u64::MAX` = disarmed) is the latest instant
+/// the alarm will fire by; an insert takes `arming` only to move it earlier.
+/// `fire` resets `armed` before scanning the shards and an insert checks it
+/// after its shard insert (both `SeqCst`), so every entry is either seen by
+/// the scan or arms the alarm itself.
+pub(crate) struct Driver {
+    qos: Qos,
+    shards: [Mutex<Shard>; SHARDS],
+    armed: AtomicU64,
+    /// Serializes alarm calls.
+    arming: Mutex<()>,
+    /// Created by the first sleep.
+    alarm: OnceLock<platform::OsTimer>,
+}
+
+struct Shard {
+    timers: BTreeMap<Key, (Waker, Duration)>,
+    next_id: u64,
+}
+
+/// One driver per class, indexed by `Qos as usize`.
+pub(crate) static DRIVERS: [Driver; 5] = [
+    Driver::new(Qos::Background),
+    Driver::new(Qos::Utility),
+    Driver::new(Qos::Default),
+    Driver::new(Qos::UserInitiated),
+    Driver::new(Qos::UserInteractive),
+];
+
+/// Origin of the drivers' nanosecond clock.
+fn epoch() -> Instant {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    *EPOCH.get_or_init(Instant::now)
+}
+
+fn nanos(t: Instant) -> u64 {
+    u64::try_from(t.saturating_duration_since(epoch()).as_nanos()).unwrap_or(u64::MAX - 1)
+}
+
+/// This thread's shard.
+fn shard_index() -> usize {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    thread_local! {
+        static SHARD: usize = NEXT.fetch_add(1, Ordering::Relaxed) % SHARDS;
+    }
+    SHARD.with(|s| *s)
+}
+
+impl Driver {
+    const fn new(qos: Qos) -> Self {
         Self {
-            deadline,
-            delay,
-            leeway: leeway(delay),
+            qos,
+            shards: [const {
+                Mutex::new(Shard {
+                    timers: BTreeMap::new(),
+                    next_id: 0,
+                })
+            }; SHARDS],
+            armed: AtomicU64::new(u64::MAX),
+            arming: Mutex::new(()),
+            alarm: OnceLock::new(),
         }
     }
-}
 
-/// Shared between a [`Sleep`] and its OS timer: the timer calls [`fire`](Self::fire).
-#[derive(Debug, Default)]
-pub(crate) struct Alarm {
-    waker: AtomicWaker,
-    fired: AtomicBool,
-}
+    fn shard(&self, i: usize) -> MutexGuard<'_, Shard> {
+        self.shards[i].lock().expect("rt: timer lock poisoned")
+    }
 
-impl Alarm {
-    /// Timer expired: wake the sleeper (which re-arms if it was early).
-    pub(crate) fn fire(&self) {
-        self.fired.store(true, Ordering::Release);
-        self.waker.wake();
+    /// This driver's OS alarm, if a sleep created it.
+    #[cfg_attr(
+        not(any(target_os = "linux", target_os = "android")),
+        expect(dead_code, reason = "only the epoll reactor looks alarms up")
+    )]
+    pub(crate) fn alarm(&self) -> Option<&platform::OsTimer> {
+        self.alarm.get()
+    }
+
+    /// Make the alarm fire by `deadline + leeway` (no-op if it already will).
+    fn arm_by(&'static self, deadline: Instant, leeway: Duration, now: Instant) {
+        let latest = nanos(deadline.checked_add(leeway).unwrap_or(deadline));
+        if latest >= self.armed.load(Ordering::SeqCst) {
+            return;
+        }
+        let _arming = self.arming.lock().expect("rt: timer lock poisoned");
+        if latest < self.armed.load(Ordering::SeqCst) {
+            self.armed.store(latest, Ordering::SeqCst);
+            self.alarm
+                .get_or_init(|| platform::OsTimer::new(self, self.qos))
+                .arm(Arm {
+                    delay: deadline.saturating_duration_since(now),
+                    leeway,
+                });
+        }
+    }
+
+    /// Insert `deadline` into `shard` (re-keying `old` in place if given).
+    fn insert(
+        &'static self,
+        shard: usize,
+        old: Option<Key>,
+        deadline: Instant,
+        waker: &Waker,
+    ) -> Key {
+        let now = Instant::now();
+        let leeway = leeway(deadline.saturating_duration_since(now));
+        let key = {
+            let mut s = self.shard(shard);
+            let id = if let Some(k) = old {
+                s.timers.remove(&k);
+                k.1
+            } else {
+                s.next_id += 1;
+                s.next_id
+            };
+            let key = (deadline, id);
+            s.timers.insert(key, (waker.clone(), leeway));
+            key
+        };
+        self.arm_by(deadline, leeway, now);
+        key
+    }
+
+    /// Point a pending entry at a new waker.
+    fn set_waker(&self, shard: usize, key: Key, waker: &Waker) {
+        if let Some(e) = self.shard(shard).timers.get_mut(&key) {
+            e.0.clone_from(waker);
+        }
+    }
+
+    #[cfg(test)]
+    fn contains(&self, shard: usize, key: Key) -> bool {
+        self.shard(shard).timers.contains_key(&key)
+    }
+
+    fn remove(&self, shard: usize, key: Key) {
+        self.shard(shard).timers.remove(&key);
+    }
+
+    /// The OS alarm expired: wake every passed deadline, re-arm for the next.
+    pub(crate) fn fire(&'static self) {
+        self.armed.store(u64::MAX, Ordering::SeqCst);
+        let now = Instant::now();
+        let mut due = Vec::new();
+        let mut next: Option<(Instant, Duration)> = None;
+        for i in 0..SHARDS {
+            let mut s = self.shard(i);
+            while let Some(e) = s.timers.first_entry() {
+                if e.key().0 > now {
+                    break;
+                }
+                due.push(e.remove().0);
+            }
+            if let Some((&(d, _), &(_, l))) = s.timers.first_key_value()
+                && next.is_none_or(|(nd, nl)| d + l < nd + nl)
+            {
+                next = Some((d, l));
+            }
+        }
+        if let Some((deadline, leeway)) = next {
+            self.arm_by(deadline, leeway, now);
+        }
+        // Outside the locks: wakers may poll inline and touch the driver.
+        for w in due {
+            w.wake();
+        }
     }
 }
 
@@ -94,23 +243,42 @@ pub fn sleep(duration: Duration) -> Sleep {
 pub fn sleep_until(deadline: Instant) -> Sleep {
     Sleep {
         deadline,
-        timer: None,
+        entry: None,
     }
+}
+
+/// A [`Sleep`]'s place in its driver.
+struct Entry {
+    driver: &'static Driver,
+    shard: usize,
+    key: Key,
+    /// The waker the driver holds (for `will_wake` checks without the lock).
+    waker: Waker,
 }
 
 /// Future returned by [`sleep`] / [`sleep_until`].
 #[must_use = "futures do nothing unless you `.await` or poll them"]
 pub struct Sleep {
     deadline: Instant,
-    /// Armed lazily on first pending poll.
-    timer: Option<(platform::OsTimer, Arc<Alarm>)>,
+    /// Inserted on the first pending poll, in the entered runtime's class.
+    /// Removed on drop; once elapsed it is left to the driver, whose alarm is
+    /// armed to fire by then anyway (saves a lock per completed sleep).
+    entry: Option<Entry>,
+}
+
+impl Drop for Sleep {
+    fn drop(&mut self) {
+        if let Some(e) = &self.entry {
+            e.driver.remove(e.shard, e.key);
+        }
+    }
 }
 
 impl fmt::Debug for Sleep {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Sleep")
             .field("deadline", &self.deadline)
-            .field("armed", &self.timer.is_some())
+            .field("armed", &self.entry.is_some())
             .finish()
     }
 }
@@ -126,12 +294,11 @@ impl Sleep {
         Instant::now() >= self.deadline
     }
 
-    /// Move the deadline, re-arming the existing OS timer in place.
+    /// Move the deadline, re-keying the existing entry in place.
     pub fn reset(&mut self, deadline: Instant) {
         self.deadline = deadline;
-        if let Some((t, alarm)) = &mut self.timer {
-            alarm.fired.store(false, Ordering::Relaxed);
-            t.reset(Arm::new(deadline, Instant::now()));
+        if let Some(e) = &mut self.entry {
+            e.key = e.driver.insert(e.shard, Some(e.key), deadline, &e.waker);
         }
     }
 }
@@ -139,26 +306,30 @@ impl Sleep {
 impl Future for Sleep {
     type Output = ();
 
+    /// A fired entry implies its deadline passed on the same monotonic clock,
+    /// so a pending `Sleep` always has a live entry.
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
         let this = self.get_mut();
-        let now = Instant::now();
-        if now >= this.deadline {
-            this.timer = None;
+        if Instant::now() >= this.deadline {
+            this.entry = None;
             return Poll::Ready(());
         }
-        if let Some((t, alarm)) = &mut this.timer {
-            alarm.waker.register(cx.waker());
-            // Fired before the deadline (tick rounding / clock skew): re-arm.
-            if alarm.fired.swap(false, Ordering::AcqRel) {
-                t.reset(Arm::new(this.deadline, now));
+        if let Some(e) = &mut this.entry {
+            if !e.waker.will_wake(cx.waker()) {
+                e.waker.clone_from(cx.waker());
+                e.driver.set_waker(e.shard, e.key, &e.waker);
             }
         } else {
-            let alarm = Arc::new(Alarm::default());
-            // Register before arming: an immediate fire still wakes us.
-            alarm.waker.register(cx.waker());
-            let arm = Arm::new(this.deadline, now);
-            let t = platform::OsTimer::new(arm, Arc::clone(&alarm), crate::runtime::current_qos());
-            this.timer = Some((t, alarm));
+            let driver = &DRIVERS[crate::runtime::current_qos() as usize];
+            let shard = shard_index();
+            let waker = cx.waker().clone();
+            let key = driver.insert(shard, None, this.deadline, &waker);
+            this.entry = Some(Entry {
+                driver,
+                shard,
+                key,
+                waker,
+            });
         }
         Poll::Pending
     }
@@ -279,7 +450,7 @@ mod tests {
             "far future"
         );
         assert!(
-            timeout(Duration::MAX, async { 5 }).delay.timer.is_none(),
+            timeout(Duration::MAX, async { 5 }).delay.entry.is_none(),
             "lazy timer"
         );
     }
@@ -298,6 +469,55 @@ mod tests {
             );
             s.reset(Instant::now() + Duration::from_millis(5));
             s.await;
+        });
+    }
+
+    /// After an earlier sleep fires, the alarm re-arms for a later one whose
+    /// leeway was sized for its full delay (15 ms) but whose remaining delay
+    /// is short (Windows: the precise path, which rejects a tolerable delay).
+    #[test]
+    #[cfg_attr(miri, ignore = "OS timers")]
+    fn rearm_after_fire_with_long_leeway() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            crate::run(async {
+                let mut long = sleep(Duration::from_millis(300));
+                let mut short = sleep(Duration::from_millis(285));
+                std::future::poll_fn(|cx| {
+                    let l = Pin::new(&mut long).poll(cx);
+                    let s = Pin::new(&mut short).poll(cx);
+                    if l.is_ready() && s.is_ready() {
+                        Poll::Ready(())
+                    } else {
+                        Poll::Pending
+                    }
+                })
+                .await;
+            });
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("re-armed alarm never fired");
+    }
+
+    /// One driver entry per sleep: re-keyed by `reset`, removed on drop.
+    #[test]
+    #[cfg_attr(miri, ignore = "OS timers")]
+    fn entry_rekeyed_and_removed() {
+        crate::run(async {
+            let mut s = sleep(Duration::from_secs(3600));
+            let pending = std::future::poll_fn(|cx| Poll::Ready(Pin::new(&mut s).poll(cx))).await;
+            assert!(pending.is_pending(), "armed");
+            let at = |s: &Sleep| s.entry.as_ref().map(|e| (e.driver, e.shard, e.key));
+            let (d, shard, old) = at(&s).expect("entry");
+            s.reset(Instant::now() + Duration::from_secs(7200));
+            let (_, _, new) = at(&s).expect("entry");
+            assert!(
+                !d.contains(shard, old) && d.contains(shard, new),
+                "re-keyed"
+            );
+            drop(s);
+            assert!(!d.contains(shard, new), "removed on drop");
         });
     }
 

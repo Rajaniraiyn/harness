@@ -14,7 +14,7 @@ use block2::{Block, RcBlock};
 use bytes::Bytes;
 use http::{HeaderMap, Method, Uri};
 use objc2::ClassType;
-use objc2::rc::Retained;
+use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{AnyThread, DefinedClass, define_class, msg_send};
 use objc2_foundation::{
@@ -31,7 +31,7 @@ use objc2_foundation::{
 
 use super::Prepared;
 use crate::error::{NetError, TimeoutPhase};
-use crate::options::{ClientOptions, HttpVersionPref};
+use crate::options::ClientOptions;
 use crate::policy::{self, ProxyOptions, Redirect, Redirects};
 use crate::reactor::{BodyControl, COALESCE_MAX, ChunkSender};
 use crate::response::Head;
@@ -332,8 +332,9 @@ impl PlatformClient {
         ns_req.setHTTPMethod(&NSString::from_str(req.method.as_str()));
         ns_req.setHTTPShouldHandleCookies(req.use_cookies);
         ns_req.setNetworkServiceType(qos_to_network_service(self.options.network_qos));
-        // Auto leaves HTTP/3 to CFNetwork's own Alt-Svc discovery.
-        if self.options.http_version == HttpVersionPref::Http3 {
+        // `h3` = `Http3` or a hinted origin; everything else is left to
+        // CFNetwork's own Alt-Svc discovery (core learns nothing on Apple).
+        if req.h3 {
             ns_req.setAssumesHTTP3Capable(true);
         }
         if let Some(idle) = req.timeouts.idle {
@@ -580,18 +581,25 @@ fn parse_response(response: &NSURLResponse) -> Result<Head, NetError> {
     let http = response
         .downcast_ref::<NSHTTPURLResponse>()
         .ok_or_else(|| NetError::Protocol("non-HTTP response".into()))?;
-    let mut headers = HeaderMap::new();
     let dict = http.allHeaderFields();
     // SAFETY: HTTP header dictionaries have NSString keys (values checked below).
     let typed: &NSDictionary<NSString, AnyObject> =
         unsafe { &*(std::ptr::from_ref(&*dict).cast()) };
-    let (keys, values) = typed.to_vecs();
-    for (key, val) in keys.into_iter().zip(values) {
-        if let Some(val) = val.downcast_ref::<NSString>() {
-            let (k, v) = (key.to_string(), val.to_string());
-            try_append_header_bytes(&mut headers, k.as_bytes(), v.as_bytes());
+    // SAFETY: `allHeaderFields` is an immutable snapshot; nothing mutates it here.
+    let (keys, values) = unsafe { typed.to_vecs_unchecked() };
+    let mut headers = HeaderMap::with_capacity(keys.len());
+    // Borrow the UTF-8 bytes instead of allocating two `String`s per header.
+    autoreleasepool(|pool| {
+        for (key, val) in keys.into_iter().zip(values) {
+            if let Some(val) = val.downcast_ref::<NSString>() {
+                // SAFETY: the `&str`s are used only inside this pool.
+                let k = unsafe { key.to_str(pool) };
+                // SAFETY: as above.
+                let v = unsafe { val.to_str(pool) };
+                try_append_header_bytes(&mut headers, k.as_bytes(), v.as_bytes());
+            }
         }
-    }
+    });
     let status = u16::try_from(http.statusCode()).unwrap_or(0);
     Head::new(status, headers, None)
 }

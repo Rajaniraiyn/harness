@@ -1,4 +1,4 @@
-//! Windows-only backend tests (private pools, timer kinds, socket readiness).
+//! Windows-only backend tests (private pools, precise timers, socket readiness).
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -10,49 +10,10 @@ use std::time::{Duration, Instant};
 
 use qos::Qos;
 
-use super::OsTimer;
-use crate::platform::{Alarm, Arm, Timer};
 use crate::{Builder, Interest, Registration, run, sleep, spawn};
 
 fn nz(n: usize) -> NonZeroUsize {
     NonZeroUsize::new(n).unwrap()
-}
-
-fn arm(delay: Duration) -> Arm {
-    Arm {
-        deadline: Instant::now() + delay,
-        delay,
-        leeway: Duration::ZERO,
-    }
-}
-
-/// Drop racing the callback, on both timer kinds: no fire after drop, no leak.
-#[test]
-fn timer_drop_before_fire_stress() {
-    let threads: Vec<_> = [Qos::Default, Qos::Utility]
-        .into_iter()
-        .flat_map(|q| (0..2u64).map(move |i| (q, i)))
-        .map(|(q, i)| {
-            std::thread::spawn(move || {
-                for n in 0..2_000u64 {
-                    let alarm = Arc::new(Alarm::default());
-                    let t = OsTimer::new(
-                        arm(Duration::from_micros((n * 7 + i) % 1_500)),
-                        Arc::clone(&alarm),
-                        q,
-                    );
-                    if n % 3 == 0 {
-                        std::thread::yield_now();
-                    }
-                    drop(t);
-                    assert_eq!(Arc::strong_count(&alarm), 1, "timer released its alarm");
-                }
-            })
-        })
-        .collect();
-    for t in threads {
-        t.join().unwrap();
-    }
 }
 
 /// Short sleeps on interactive classes beat the ~15.6 ms system tick.

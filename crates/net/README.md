@@ -12,7 +12,8 @@ OS-native HTTP / WebSocket client. Default builds stay on system stacks — no r
 ## Features (no regressions)
 
 - **SSE** — portable `Response::events()` / `SseStream` over `BodyStream` on every OS.
-- **HTTP/2 / HTTP/3** — wired where the OS stack allows (`http_version` Auto/Http3).
+- **HTTP/2 / HTTP/3** — wired where the OS stack allows (`http_version` Auto/Http3,
+  `h3_hints`, `alt_svc_dir`; see below).
 - **WebSocket** — Apple, Windows, Linux (curl ≥ 7.86). Android returns `NetError::Unsupported`.
 - **Cancellation** — dropping the `send` future, the `Response` or its `BodyStream` cancels the OS transfer.
 - **Backpressure** — `body_high_water` / `body_low_water` pause / resume the OS read.
@@ -38,11 +39,37 @@ let req = net::Request::get(url).options(net::RequestOptions::new().skip_cookies
 Every consumer-visible semantic is defined once in core (`policy.rs`) and mapped
 onto the native mechanism per backend (table at the top of `platform/mod.rs`):
 `Timeouts { total, connect, idle }`, `Redirects`, `decompress`, `HttpVersionPref`
-(`Auto` = HTTP/2 + HTTP/3 only for origins that advertised `Alt-Svc: h3`, cached
-per client), `User-Agent` / header validation, proxy parsing (`ProxyOptions::custom`),
+(`Auto` = HTTP/2 + HTTP/3 only for known-h3 origins, see below), `User-Agent` / header validation, proxy parsing (`ProxyOptions::custom`),
 WebSocket scheme / close-code rules, and the `NetError` taxonomy
 (`Timeout { phase }`, `Dns`, `Connect`, `Tls`, `TooManyRedirects`, `BodyLimit`,
 `Cancelled`, `Io` (errno / Win32), `Backend { domain, code }`).
+
+## HTTP/3 discovery
+
+`Auto` uses QUIC only for origins known to support it, so UDP-hostile
+networks never pay a handshake timeout. Known = `h3_hints` (user list,
+honoured natively everywhere) + `Alt-Svc`, stored where the OS already
+keeps it:
+
+| OS | Who remembers `Alt-Svc: h3` | Persisted with `alt_svc_dir` |
+|---|---|---|
+| Apple | CFNetwork (per session); hints → `assumesHTTP3Capable` | CFNetwork's own |
+| Android | `HttpEngine` (Cronet, incl. broken-QUIC tracking); hints → `addQuicHint` | `setStoragePath` + `HTTP_CACHE_DISK_NO_HTTP` |
+| Windows | core cache (WinHTTP ignores `Alt-Svc`) → `WINHTTP_PROTOCOL_FLAG_HTTP3` | `alt-svc.txt`, read on first request, written on drop |
+| Linux | core cache → `CURL_HTTP_VERSION_3` (h3 raced with TCP) | same file |
+
+curl's own `CURLOPT_ALTSVC` is not used: its cache lives in each easy handle
+(no `CURLSH` lock type), is re-parsed from the file on every set and written
+on every `curl_easy_cleanup` — per-request file I/O that one shared core
+cache avoids. A relative `alt_svc_dir` is placed under the per-user cache
+(`%LOCALAPPDATA%`, `$XDG_CACHE_HOME` / `~/.cache`, `Context.getCacheDir()`).
+
+```rust
+let client = net::Client::builder()
+    .h3_hint("https://cdn.example.com")
+    .alt_svc_dir("my-app") // opt-in persistence; default is memory only
+    .build()?;
+```
 
 ## Binary size
 

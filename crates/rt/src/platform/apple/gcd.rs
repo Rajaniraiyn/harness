@@ -1,6 +1,7 @@
 //! GCD scheduler: tasks go straight onto the runtime's `QoS` queue with
 //! `dispatch_async_f`, the `Runnable` pointer as context — no block or box per
 //! wake. libdispatch balances workers across cores and `QoS` classes itself.
+//! Async jobs run as worker turns (LIFO handoff, see `task`).
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,7 +20,7 @@ pub(crate) struct OsScheduler {
 }
 
 impl OsScheduler {
-    fn submit(&self, queue: &DispatchQueue, task: Runnable) {
+    fn submit(&self, queue: &DispatchQueue, task: Runnable, run: extern "C" fn(*mut c_void)) {
         if self.closed.load(Ordering::Acquire) {
             drop(task); // cancels the task
             return;
@@ -46,12 +47,12 @@ impl Scheduler for OsScheduler {
     }
 
     fn schedule(&self, task: Runnable) {
-        self.submit(&self.queue, task);
+        self.submit(&self.queue, task, run_turn);
     }
 
     /// GCD grows its pool when workers block, so blocking work shares the class's queue.
     fn schedule_blocking(&self, task: Runnable) {
-        self.submit(&self.blocking, task);
+        self.submit(&self.blocking, task, run);
     }
 
     /// Later schedules cancel. GCD cannot withdraw already-submitted functions,
@@ -59,6 +60,11 @@ impl Scheduler for OsScheduler {
     fn shutdown(&self) {
         self.closed.store(true, Ordering::Release);
     }
+}
+
+extern "C" fn run_turn(ctx: *mut c_void) {
+    // SAFETY: `ctx` came from `Runnable::into_raw` in `submit`; GCD calls this once.
+    crate::task::run_turn(unsafe { Runnable::from_raw(ctx) });
 }
 
 extern "C" fn run(ctx: *mut c_void) {

@@ -37,6 +37,10 @@ const KEEPALIVE_IDLE_SECS: c_long = 120;
 
 /// Reactor thread stack: curl + TLS callbacks are shallow.
 const REACTOR_STACK: usize = 512 * 1024;
+/// `CURLOPT_BUFFERSIZE` (curl default 16 KiB): 4× fewer `recv` + `write_cb`
+/// rounds on large bodies. Only from curl 8.7, where transfers borrow the
+/// multi's single receive buffer instead of each allocating their own.
+const READ_SIZE: c_long = 64 * 1024;
 
 // —— FFI surface ———————————————————————————————————————————————————————
 
@@ -79,6 +83,7 @@ const CURLOPT_WRITEFUNCTION: c_int = 20011;
 const CURLOPT_HEADERFUNCTION: c_int = 20079;
 const CURLOPT_POSTFIELDSIZE_LARGE: c_int = 30120;
 const CURLOPT_NOBODY: c_int = 44;
+const CURLOPT_BUFFERSIZE: c_int = 98;
 const CURLOPT_POST: c_int = 47;
 const CURLOPT_FOLLOWLOCATION: c_int = 52;
 const CURLOPT_SSL_VERIFYPEER: c_int = 64;
@@ -1506,6 +1511,9 @@ impl PlatformClient {
             api.http_version(self.options.http_version, &req),
         )?;
         e.long(CURLOPT_PIPEWAIT, 1)?; // prefer multiplexing over new connections
+        if api.version_num >= 0x08_07_00 {
+            e.long(CURLOPT_BUFFERSIZE, READ_SIZE)?;
+        }
         e.long(CURLOPT_SUPPRESS_CONNECT_HEADERS, 1)?;
         if self.options.tcp_keepalive {
             // curl's 60 s default would wake the radio on every pooled socket;

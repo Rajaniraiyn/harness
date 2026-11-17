@@ -32,13 +32,11 @@ const FLAGS: u32 = wh::WINHTTP_CALLBACK_FLAG_SENDREQUEST_COMPLETE
     | wh::WINHTTP_CALLBACK_FLAG_SECURE_FAILURE
     | wh::WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING;
 
-/// Bytes requested per `WinHttpReadData`.
-const CHUNK_SIZE: usize = 64 * 1024;
-
-/// Reads at least this large are handed to the consumer zero-copy (the
-/// buffer is ≤ 2× the payload); smaller ones are copied and the buffer is
-/// reused, so a stream of small TLS records never pins 64 KiB per record.
-const ZERO_COPY_MIN: usize = CHUNK_SIZE / 2;
+/// First `WinHttpReadData` size. Each read that fills its buffer doubles the
+/// next one up to [`MAX_READ`]: small bodies allocate little, bulk downloads
+/// amortise the per-read cost (`WinHTTP` fills the whole buffer when it can).
+const MIN_READ: usize = 16 * 1024;
+const MAX_READ: usize = 512 * 1024;
 
 /// [`Transfer::flags`]: headers delivered, body reads may be issued.
 const READING: u8 = 1;
@@ -59,9 +57,9 @@ pub(super) struct Transfer {
     /// Strip credentials on redirects that leave this origin.
     strip_origin: Option<Origin>,
     body_tx: ChunkSender,
-    /// Read buffer. Exclusively owned by whoever set [`BUSY`]; the mutex only
-    /// makes that hand-off safe Rust (it is never contended).
-    buf: Mutex<BytesMut>,
+    /// Exclusively owned by whoever set [`BUSY`]; the mutex only makes that
+    /// hand-off safe Rust (it is never contended).
+    buf: Mutex<ReadBuf>,
     flags: AtomicU8,
     /// Pending [`Transfer::pump`] requests (trampoline: one pumper at a time).
     pumps: AtomicUsize,
@@ -95,7 +93,11 @@ pub(super) fn start(
         body: req.body,
         strip_origin,
         body_tx,
-        buf: Mutex::new(BytesMut::new()),
+        buf: Mutex::new(ReadBuf {
+            buf: BytesMut::new(),
+            spare: BytesMut::new(),
+            len: MIN_READ,
+        }),
         flags: AtomicU8::new(0),
         pumps: AtomicUsize::new(0),
     });
@@ -128,6 +130,29 @@ pub(super) fn start(
         ctx.fail(ffi::map_error("WinHttpSendRequest", code));
     }
     Ok(())
+}
+
+/// Read buffers. Zero-copy chunks keep their allocation shared with the
+/// consumer; two buffers alternate so the one the consumer released by the
+/// time of the next-but-one read is reused warm instead of reallocated.
+struct ReadBuf {
+    buf: BytesMut,
+    spare: BytesMut,
+    /// Next read size.
+    len: usize,
+}
+
+impl ReadBuf {
+    /// An empty buffer with `len` spare bytes.
+    fn prepare(&mut self) -> *mut u8 {
+        self.buf.clear();
+        if !self.buf.try_reclaim(self.len) {
+            std::mem::swap(&mut self.buf, &mut self.spare);
+            self.buf.clear();
+        }
+        self.buf.reserve(self.len);
+        self.buf.spare_capacity_mut().as_mut_ptr().cast()
+    }
 }
 
 /// Flow control / cancellation entry points for the core.
@@ -230,20 +255,15 @@ impl Transfer {
         if claimed.is_err() {
             return;
         }
-        let dst = {
-            let mut buf = self.buf.lock().expect("read buffer lock poisoned");
-            buf.clear();
-            // Reuses the allocation once the consumer released the last chunk.
-            buf.reserve(CHUNK_SIZE);
-            buf.spare_capacity_mut().as_mut_ptr()
+        let (dst, len) = {
+            let mut rb = self.buf.lock().expect("read buffer lock poisoned");
+            (rb.prepare(), rb.len)
         };
         let rc = self.gate.call(|h| {
-            // SAFETY: `dst` has CHUNK_SIZE spare bytes owned by this read
-            // (BUSY) and lives in the lent context until READ_COMPLETE or
+            // SAFETY: `dst` has `len` spare bytes owned by this read (BUSY)
+            // and lives in the lent context until READ_COMPLETE or
             // HANDLE_CLOSING.
-            ffi::pending(unsafe {
-                wh::WinHttpReadData(h, dst.cast(), CHUNK_SIZE as u32, ptr::null_mut())
-            })
+            ffi::pending(unsafe { wh::WinHttpReadData(h, dst.cast(), len as u32, ptr::null_mut()) })
         });
         if let Some(Err(code)) = rc {
             self.fail(ffi::map_error("WinHttpReadData", code));
@@ -254,23 +274,35 @@ impl Transfer {
         if n == 0 {
             return self.finish();
         }
-        let n = n.min(CHUNK_SIZE);
-        let mut buf = self.buf.lock().expect("read buffer lock poisoned");
+        let mut guard = self.buf.lock().expect("read buffer lock poisoned");
+        let ReadBuf { buf, spare, len } = &mut *guard;
+        let n = n.min(*len);
         // SAFETY: WinHTTP initialised `n` bytes of the spare capacity lent by
         // `issue_read` (the buffer was empty then).
         unsafe { buf.set_len(n) };
-        if n >= ZERO_COPY_MIN {
+        // A mostly full buffer is handed over zero-copy (a full one also
+        // grows the next read); a short one is copied out and its buffer
+        // reused, so a trickle of small TLS records never pins a large
+        // buffer per record.
+        let asked = *len;
+        if n == asked {
+            *len = (n * 2).min(MAX_READ);
+        }
+        if n >= asked / 2 {
             let chunk = buf.split().freeze();
-            drop(buf);
+            // The emptied handle still references the allocation: keep it
+            // as the spare for reclaiming.
+            std::mem::swap(buf, spare);
+            drop(guard);
             self.body_tx.push(chunk);
         } else {
             // Copy out after unlocking (the core may call back into
             // `set_paused`); BUSY keeps the buffer ours meanwhile.
-            let (data, len) = (buf.as_ptr(), buf.len());
-            drop(buf);
+            let data = buf.as_ptr();
+            drop(guard);
             // SAFETY: the buffer is untouched while BUSY is held by us.
             self.body_tx
-                .push_slice(unsafe { std::slice::from_raw_parts(data, len) });
+                .push_slice(unsafe { std::slice::from_raw_parts(data, n) });
         }
         self.flags.fetch_and(!BUSY, Ordering::AcqRel);
         self.pump();

@@ -37,7 +37,12 @@ fn main() {
     let sizes = Sizes::from_env();
     let base = args.arg;
     let runtime = rt::Runtime::new();
-    let client = net::Client::new().expect("client");
+    // Direct connections, like the baselines (`no_proxy()` / `proxy(None)`):
+    // system proxy resolution (WPAD / PAC) is a per-request OS cost they skip.
+    let client = net::Client::builder()
+        .proxy(net::ProxyOptions::None)
+        .build()
+        .expect("client");
     runtime.block_on(async {
         match args.scenario.as_str() {
             "noop" => {}
@@ -89,6 +94,25 @@ fn main() {
                 let n = sse(&client, &format!("{base}/sse")).await;
                 assert_eq!(n, bench::SSE_EVENTS, "event count");
                 p.finish(n);
+            }
+            "ws" => {
+                let ws = client
+                    .connect_ws(net::Request::get(format!("{base}/ws")))
+                    .await
+                    .expect("connect_ws");
+                let mut lat = Vec::with_capacity(sizes.ws);
+                let p = Probe::start();
+                for _ in 0..sizes.ws {
+                    let t = Instant::now();
+                    ws.send(net::WsMessage::binary(bench::WS_MSG))
+                        .await
+                        .expect("ws send");
+                    let echo = ws.recv().await.expect("ws recv");
+                    assert_eq!(echo, net::WsMessage::binary(bench::WS_MSG), "echo");
+                    lat.push(ns_since(t) / 1000);
+                }
+                p.finish(sizes.ws);
+                percentiles("rtt_us", &mut lat);
             }
             "ttfb" => {
                 let (cold, _) = get(&client, &base).await;

@@ -3,8 +3,8 @@
 //! Edge-triggered registrations never disarm, so [`IoSource::arm`] is a no-op.
 //! Registrations are keyed by a slab token (`generation << 32 | index`) in
 //! `epoll_event.u64`, never by fd, so a stale event for a closed / reused fd
-//! can't reach another registration. The timer driver's timerfd shares the
-//! epoll set.
+//! can't reach another registration. The timer drivers' timerfds share the
+//! epoll set under reserved tokens at the top of the token space.
 
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -19,8 +19,6 @@ use crate::platform::{Interest, IoSource, RegReady};
 /// POSIX file descriptor.
 pub(crate) type RawIo = RawFd;
 
-/// epoll token reserved for the timer driver's timerfd.
-pub(super) const TIMER_TOKEN: u64 = u64::MAX;
 /// The reactor only drains events and calls wakers.
 const REACTOR_STACK: usize = 64 << 10;
 
@@ -155,7 +153,7 @@ impl Reactor {
     fn run(&self) -> ! {
         let mut events = [libc::epoll_event { events: 0, u64: 0 }; 64];
         let mut fire: Vec<(Arc<RegReady>, u8)> = Vec::new();
-        let mut timers = Vec::new();
+        let mut timers: Vec<usize> = Vec::new();
         loop {
             // SAFETY: valid epfd; buffer length matches `maxevents`.
             let n = unsafe {
@@ -174,20 +172,19 @@ impl Reactor {
                 );
                 continue;
             }
-            let mut timer = false;
             {
                 let slab = self.slab();
                 for ev in &events[..n as usize] {
                     let (token, bits) = (ev.u64, ev.events);
-                    if token == TIMER_TOKEN {
-                        timer = true;
+                    if let Some(i) = super::timerfd::driver_index(token) {
+                        timers.push(i);
                     } else if let Some(r) = slab.get(token) {
                         fire.push((Arc::clone(r), events_to_ready(bits)));
                     }
                 }
             }
-            if timer {
-                super::timerfd::fire(&mut timers);
+            for i in timers.drain(..) {
+                super::timerfd::expired(i);
             }
             // Wake outside the slab lock: wakers may (de)register.
             for (r, bits) in fire.drain(..) {

@@ -56,6 +56,8 @@ fn main() {
         ("conc", &[][..], None),
         ("big", &[][..], None),
         ("sse", &[][..], None),
+        // Ours only (no WebSocket in reqwest / ureq): before/after tracking.
+        ("ws", &["reqwest", "ureq"][..], None),
     ];
     if internet {
         net_scenarios.push(("ttfb", &[][..], None));

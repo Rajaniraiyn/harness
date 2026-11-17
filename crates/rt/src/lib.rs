@@ -15,11 +15,16 @@
 //!
 //! # Backends
 //!
-//! | OS | Scheduler | I/O + timers |
-//! |----|-----------|--------------|
+//! | OS | Scheduler | I/O + timer alarm |
+//! |----|-----------|-------------------|
 //! | Apple (macOS/iOS/...) | GCD (`dispatch2`) | dispatch sources |
-//! | Windows | Thread Pool | `ProcessSocketNotifications` / TP timers |
+//! | Windows | Thread Pool | `ProcessSocketNotifications` / TP timer + high-res wait |
 //! | Linux, Android | lazy pool (shared injector) | epoll + timerfd |
+//!
+//! Core, on every OS: a worker-turn LIFO slot (a task woken or spawned from a
+//! worker of its runtime runs next on that thread, without an OS queue round
+//! trip) and one timer driver per [`qos::Qos`] class (ordered sleeps, one OS
+//! alarm armed for the earliest deadline).
 //!
 //! Blocking entry points ([`run`], [`LocalSet::block_on`]) park with
 //! `std::thread` (futex / `WaitOnAddress` / ulock under the hood).
@@ -33,6 +38,9 @@
 
 mod io;
 mod platform;
+// GCD queues its own work.
+#[cfg(not(target_vendor = "apple"))]
+mod queue;
 mod runtime;
 pub mod sync;
 mod task;

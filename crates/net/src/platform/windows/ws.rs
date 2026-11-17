@@ -39,8 +39,11 @@ const FLAGS: u32 = wh::WINHTTP_CALLBACK_FLAG_SENDREQUEST_COMPLETE
     | wh::WINHTTP_CALLBACK_STATUS_SHUTDOWN_COMPLETE
     | wh::WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING;
 
-/// Receive buffer; larger messages arrive as `*_FRAGMENT` pieces.
-const RECV_BUF: usize = 16 * 1024;
+/// First receive size. A fragment that fills the buffer doubles the next
+/// receive up to [`MAX_RECV`]; fragments land directly behind each other
+/// in one buffer, so a message is never copied to be reassembled.
+const MIN_RECV: usize = 16 * 1024;
+const MAX_RECV: usize = 1024 * 1024;
 /// RFC 6455 §5.5: control frame payload ≤ 125 bytes (2 for the code).
 const MAX_CLOSE_REASON: usize = 123;
 
@@ -71,10 +74,18 @@ struct WsState {
     send_waiters: Vec<Waker>,
 
     recv_busy: bool,
-    /// Allocated on first receive; never replaced while a receive is in flight.
-    recv_buf: Option<Box<[u8]>>,
-    /// In-progress fragmented message: (`is_text`, bytes so far).
-    partial: Option<(bool, BytesMut)>,
+    /// The message being received (fragments so far); the in-flight receive
+    /// writes into its spare capacity, which is never reallocated meanwhile.
+    rx: BytesMut,
+    /// The allocation of the message handed out before the last one: two
+    /// buffers alternate so a released one is reused warm.
+    rx_spare: BytesMut,
+    /// Spare bytes lent to the in-flight receive.
+    rx_lent: usize,
+    /// Next receive size.
+    rx_len: usize,
+    /// `Some(is_text)` while a fragmented message is incomplete.
+    partial: Option<bool>,
     ready: VecDeque<Result<WsMessage, NetError>>,
     recv_waiters: Vec<Waker>,
 
@@ -178,7 +189,10 @@ pub(super) async fn connect(
             send_done: None,
             send_waiters: Vec::new(),
             recv_busy: false,
-            recv_buf: None,
+            rx: BytesMut::new(),
+            rx_spare: BytesMut::new(),
+            rx_lent: 0,
+            rx_len: MIN_RECV,
             partial: None,
             ready: VecDeque::new(),
             recv_waiters: Vec::new(),
@@ -437,19 +451,26 @@ impl WsShared {
                 return;
             }
             s.recv_busy = true;
-            s.recv_buf
-                .get_or_insert_with(|| vec![0u8; RECV_BUF].into_boxed_slice())
-                .as_mut_ptr()
+            let want = s.rx_len;
+            if s.rx.is_empty() && !s.rx.try_reclaim(want) {
+                let WsState { rx, rx_spare, .. } = &mut *s;
+                std::mem::swap(rx, rx_spare);
+            }
+            s.rx.reserve(want);
+            let spare = s.rx.spare_capacity_mut();
+            let dst = (spare.as_mut_ptr(), spare.len().min(u32::MAX as usize));
+            s.rx_lent = dst.1;
+            dst
         };
         let rc = self.socket.get().and_then(|g| {
             g.call(|h| {
-                // SAFETY: `recv_buf` lives in the shared state (never
-                // replaced while `recv_busy`) until HANDLE_CLOSING.
+                // SAFETY: `rx`'s spare capacity lives in the shared state (not
+                // touched while `recv_busy`) until HANDLE_CLOSING.
                 unsafe {
                     wh::WinHttpWebSocketReceive(
                         h,
-                        dst.cast(),
-                        RECV_BUF as u32,
+                        dst.0.cast(),
+                        dst.1 as u32,
                         ptr::null_mut(),
                         ptr::null_mut(),
                     )
@@ -491,27 +512,37 @@ impl WsShared {
             let mut guard = self.state();
             let s = &mut *guard;
             s.recv_busy = false;
-            let n = status.dwBytesTransferred as usize;
-            let data = s
-                .recv_buf
-                .as_deref()
-                .map_or(&[][..], |b| &b[..n.min(b.len())]);
+            let n = (status.dwBytesTransferred as usize).min(s.rx_lent);
+            let len = s.rx.len();
+            // SAFETY: WinHTTP initialised `n` bytes of the spare capacity
+            // lent by `issue_recv`.
+            unsafe { s.rx.set_len(len + n) };
             let text = matches!(ty, TEXT | TEXT_FRAG);
             match ty {
                 TEXT_FRAG | BIN_FRAG => {
-                    s.partial
-                        .get_or_insert_with(|| (text, BytesMut::new()))
-                        .1
-                        .extend_from_slice(data);
+                    s.partial.get_or_insert(text);
+                    if n == s.rx_lent {
+                        s.rx_len = (s.rx_len * 2).min(MAX_RECV);
+                    }
                     Vec::new()
                 }
                 TEXT | BIN => {
-                    let (text, payload) = match s.partial.take() {
-                        Some((t, mut acc)) => {
-                            acc.extend_from_slice(data);
-                            (t, acc.freeze())
+                    let text = s.partial.take().unwrap_or(text);
+                    // Mostly full: hand the buffer over zero-copy. Else copy
+                    // out; a small buffer is kept for the next message, a
+                    // large one (after bulk traffic) is released.
+                    let payload = if s.rx.len() >= s.rx.capacity() / 2 {
+                        let b = s.rx.split().freeze();
+                        let WsState { rx, rx_spare, .. } = s;
+                        std::mem::swap(rx, rx_spare);
+                        b
+                    } else {
+                        let b = Bytes::copy_from_slice(&s.rx);
+                        s.rx.clear();
+                        if s.rx.capacity() > MIN_RECV {
+                            (s.rx, s.rx_len) = (BytesMut::new(), MIN_RECV);
                         }
-                        None => (text, Bytes::copy_from_slice(data)),
+                        b
                     };
                     s.ready.push_back(Ok(if text {
                         WsMessage::Text(payload)
@@ -561,6 +592,9 @@ impl WsShared {
             if !s.peer_closed {
                 s.peer_closed = true;
                 s.partial = None;
+                if !s.recv_busy {
+                    s.rx.clear();
+                }
                 s.ready.push_back(Ok(WsMessage::Close(close)));
             }
             std::mem::take(&mut s.recv_waiters)

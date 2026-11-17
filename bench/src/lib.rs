@@ -14,6 +14,8 @@ pub const SMALL_BODY: &[u8] = b"hello, world\n";
 pub const BIG_LEN: usize = 10 * 1024 * 1024;
 /// Events served at `/sse`.
 pub const SSE_EVENTS: usize = 100_000;
+/// Payload of one `ws` echo round trip.
+pub const WS_MSG: &[u8] = b"0123456789abcdef0123456789abcdef";
 /// Concurrent clients in the `conc` scenario.
 pub const CONC_CLIENTS: usize = 64;
 
@@ -36,6 +38,8 @@ pub struct Sizes {
     pub conc: usize,
     /// 10 MiB downloads.
     pub big: usize,
+    /// WebSocket echo round trips ([`WS_MSG`]).
+    pub ws: usize,
 }
 
 impl Sizes {
@@ -55,6 +59,7 @@ impl Sizes {
             seq: n(10_000),
             conc: n(20_000),
             big: n(10),
+            ws: n(20_000),
         }
     }
 }
@@ -416,7 +421,8 @@ pub mod sys {
         fn task_info() -> libc::proc_taskinfo {
             // SAFETY: plain-data struct; all-zero is valid.
             let mut t: libc::proc_taskinfo = unsafe { std::mem::zeroed() };
-            let size = libc::c_int::try_from(size_of::<libc::proc_taskinfo>()).expect("small struct");
+            let size =
+                libc::c_int::try_from(size_of::<libc::proc_taskinfo>()).expect("small struct");
             // SAFETY: own pid; `t` is a valid out-buffer of `size` bytes.
             unsafe {
                 libc::proc_pidinfo(

@@ -131,9 +131,9 @@ impl Client {
             inner: Arc::new(Inner {
                 backend: PlatformClient::new(Arc::clone(&options))?,
                 limits: StreamLimits::from(&*options),
+                alt_svc: AltSvcCache::new(&options),
                 options,
                 defaults,
-                alt_svc: AltSvcCache::default(),
             }),
         })
     }
@@ -154,7 +154,9 @@ impl Client {
     pub async fn send(&self, req: Request) -> Result<Response, NetError> {
         let inner = &*self.inner;
         let prepared = self.prepare(req, Kind::Http)?;
-        let origin = policy::origin_key(&prepared.uri);
+        let origin = altsvc::LEARNS
+            .then(|| policy::origin_key(&prepared.uri))
+            .flatten();
         let decoded = prepared.decompress || platform::ALWAYS_DECODES;
         let (tx, mut body) = BodyStream::pair_with(inner.limits);
         if let Some(at) = prepared
@@ -242,7 +244,8 @@ impl Client {
         let h3 = match opts.http_version {
             HttpVersionPref::Http3 => true,
             HttpVersionPref::Auto => {
-                policy::origin_key(&uri).is_some_and(|o| inner.alt_svc.knows_h3(&o))
+                (altsvc::LEARNS || !opts.h3_hints.is_empty())
+                    && policy::origin_key(&uri).is_some_and(|o| inner.alt_svc.knows_h3(&o))
             }
             _ => false,
         };

@@ -6,15 +6,18 @@
 //! `armed` bit. Each backend provides exactly:
 //!
 //! - [`Scheduler`] (`OsScheduler`): two lanes that run [`Runnable`]s — async
-//!   and blocking — plus `shutdown`. A `Runnable` is one thin pointer
+//!   (`schedule` for woken tasks, `spawn` for new ones; run each job with
+//!   [`run_turn`](crate::task::run_turn)) and blocking (`Runnable::run`) —
+//!   plus `shutdown`. A `Runnable` is one thin pointer
 //!   ([`Runnable::into_raw`] / [`Runnable::from_raw`] for OS context words);
 //!   core guarantees a task is queued at most once at a time. Dropping a
 //!   `Runnable` instead of running it cancels the task.
-//! - [`Timer`] (`OsTimer`): a one-shot nudge. Arm at [`Arm::deadline`] (fire
-//!   at most [`Arm::leeway`] late; firing early is allowed), call
-//!   [`Alarm::fire`] when it expires, re-arm in place on `reset`, and cancel on
-//!   drop (no `fire` after `drop` returns). Core re-arms on early wakes, so
-//!   backends need no re-check loops.
+//! - [`Timer`] (`OsTimer`): one OS alarm per timer [`Driver`] (process-wide,
+//!   one per [`Qos`], never dropped). `arm` replaces any pending expiry with
+//!   one at `now + Arm::delay`, at most [`Arm::leeway`] late; the backend calls
+//!   [`Driver::fire`] when it expires. Core keeps every sleep in the driver and
+//!   re-arms on early fires, so backends need no per-sleep objects or re-check
+//!   loops.
 //! - [`IoSource`] (`OsIo`, `RawIo`): register an fd / socket, report events
 //!   with [`RegReady::mark`] (passing the directions the OS disarmed), re-arm
 //!   on [`IoSource::arm`], deregister on drop. Core calls `arm` only when a
@@ -32,26 +35,30 @@ use qos::Qos;
 pub(crate) use crate::io::{Interest, RegReady};
 pub(crate) use crate::runtime::Builder;
 pub(crate) use crate::task::Runnable;
-pub(crate) use crate::time::{Alarm, Arm};
+pub(crate) use crate::time::{Arm, Driver};
 
 /// Async + blocking lanes. Built once per runtime.
 pub(crate) trait Scheduler: Send + Sync + Sized + 'static {
     /// Build from the portable [`Builder`] (plus its cfg-gated OS fields).
     fn new(builder: &Builder) -> Self;
-    /// Queue a task on the async lane.
+    /// Queue a woken task on the async lane.
     fn schedule(&self, task: Runnable);
+    /// Queue a new task on the async lane (behind woken ones where the backend can).
+    fn spawn(&self, task: Runnable) {
+        self.schedule(task);
+    }
     /// Queue a task on the blocking lane (runs once, may block for long).
     fn schedule_blocking(&self, task: Runnable);
     /// Stop accepting work: drop (cancel) queued and future `Runnable`s. Never blocks.
     fn shutdown(&self);
 }
 
-/// One-shot OS timer that nudges an [`Alarm`].
-pub(crate) trait Timer: Send + Sized {
-    /// Armed on return.
-    fn new(arm: Arm, alarm: Arc<Alarm>, qos: Qos) -> Self;
-    /// Replace any pending expiry.
-    fn reset(&mut self, arm: Arm);
+/// The OS alarm of one timer [`Driver`].
+pub(crate) trait Timer: Send + Sync + Sized + 'static {
+    /// Disarmed; expiries call `driver.fire()` (at `qos` where the OS supports it).
+    fn new(driver: &'static Driver, qos: Qos) -> Self;
+    /// Replace any pending expiry. Calls are serialized by the driver.
+    fn arm(&self, arm: Arm);
 }
 
 /// Readiness source for one fd / socket.

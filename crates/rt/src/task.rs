@@ -11,9 +11,18 @@
 //! while `SCHEDULED`/`NOTIFIED`/`COMPLETE` are no-ops, so N wakes queue at most
 //! one job. The `JOIN` bit says a `JoinHandle` is alive: whichever of
 //! completion / handle drop happens second owns (drops) the output.
+//!
+//! Worker turns: a backend runs each async-lane job with [`run_turn`]. While a
+//! turn is active, a task woken or spawned onto the same runtime goes into the
+//! thread's LIFO slot ([`offer`]) and runs right after the current poll — no
+//! OS queue round trip for spawn→join or ping-pong handoffs. The slot holds one
+//! task (a newer offer pushes the older one to the OS queue, so fan-out still
+//! scales across the pool), a turn runs at most [`TURN_BUDGET`] slot tasks
+//! before handing the rest back, and a worker that parks hands its slot back
+//! first ([`ThreadWaker::wait`]).
 
 use std::any::Any;
-use std::cell::{RefCell, UnsafeCell};
+use std::cell::{self, RefCell, UnsafeCell};
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::fmt;
@@ -110,6 +119,11 @@ use state::{COMPLETE, JOIN, RUNNING, SCHEDULED, phase};
 pub(crate) trait Schedule: Send + Sync + 'static {
     fn schedule(&self, task: Runnable);
 
+    /// Re-queue a task that spent its budget (or a turn's leftover): never the LIFO slot.
+    fn requeue(&self, task: Runnable) {
+        self.schedule(task);
+    }
+
     /// Polls in a row a self-waking task gets before re-queueing.
     fn budget(&self) -> u32 {
         1
@@ -135,6 +149,8 @@ struct VTable {
     cancel: unsafe fn(NonNull<Header>),
     /// Move the output into `*mut Option<Outcome<T>>` (task is `COMPLETE`).
     take: unsafe fn(NonNull<Header>, *mut ()),
+    /// Consume one reference: [`Schedule::requeue`] the task.
+    requeue: unsafe fn(NonNull<Header>),
     /// Release one reference.
     drop_ref: unsafe fn(NonNull<Header>),
 }
@@ -175,6 +191,7 @@ impl<F: Future + 'static, S: Schedule> Cell<F, S> {
         run: Self::run,
         cancel: Self::cancel,
         take: Self::take,
+        requeue: Self::requeue,
         drop_ref: Self::drop_ref,
     };
 
@@ -280,7 +297,7 @@ impl<F: Future + 'static, S: Schedule> Cell<F, S> {
                         RUNNING => return,
                         _ if budget > 0 => continue,
                         // Spent: re-queue. `this` outlives the call, keeping `sched` alive.
-                        _ => return this.sched.schedule(Runnable(Self::raw(Arc::clone(&this)))),
+                        _ => return this.sched.requeue(Runnable(Self::raw(Arc::clone(&this)))),
                     }
                 }
                 Ok(Poll::Ready(v)) => Ok(v),
@@ -310,6 +327,13 @@ impl<F: Future + 'static, S: Schedule> Cell<F, S> {
             // SAFETY: `out` is the `Option<Outcome<F::Output>>` of the caller's `JoinHandle`.
             unsafe { *out.cast::<Option<Outcome<F::Output>>>() = Some(o) };
         }
+    }
+
+    unsafe fn requeue(ptr: NonNull<Header>) {
+        // SAFETY: the Runnable's reference moves into `this`, which keeps
+        // `sched` alive while the queued copy may already run elsewhere.
+        let this = unsafe { Self::from_raw(ptr) };
+        this.sched.requeue(Runnable(Self::raw(Arc::clone(&this))));
     }
 
     unsafe fn drop_ref(ptr: NonNull<Header>) {
@@ -351,6 +375,15 @@ impl Runnable {
         let run = unsafe { ptr.as_ref() }.vtable.run;
         // SAFETY: the reference moves into `run`.
         unsafe { run(ptr) }
+    }
+
+    /// Hand the task back to its own scheduler (bypassing any LIFO slot).
+    fn requeue(self) {
+        let ptr = ManuallyDrop::new(self).0;
+        // SAFETY: we hold a reference.
+        let requeue = unsafe { ptr.as_ref() }.vtable.requeue;
+        // SAFETY: the reference moves into `requeue`.
+        unsafe { requeue(ptr) }
     }
 
     /// Leak into an OS context word; reclaim exactly once with [`from_raw`](Self::from_raw).
@@ -487,6 +520,88 @@ where
     (Runnable(Cell::raw(cell)), join)
 }
 
+// ---------------------------------------------------------------------------
+// Worker turns (LIFO slot)
+// ---------------------------------------------------------------------------
+
+/// Slot tasks one turn runs before handing the rest back to the OS queue.
+pub(crate) const TURN_BUDGET: u32 = 256;
+
+#[derive(Clone, Copy)]
+enum Slot {
+    /// Not inside a worker turn.
+    Off,
+    Empty,
+    /// Owns one task reference, offered by `owner`'s scheduler.
+    Full(NonNull<Header>, *const ()),
+}
+
+thread_local! {
+    static SLOT: cell::Cell<Slot> = const { cell::Cell::new(Slot::Off) };
+}
+
+/// Offer `task` from scheduler `owner` to this thread's worker turn. Returns
+/// what the caller must queue on `owner` instead: `task` itself outside a turn
+/// (or while the slot holds another scheduler's task), else the older task it
+/// displaced (also `owner`'s).
+pub(crate) fn offer(task: Runnable, owner: *const ()) -> Option<Runnable> {
+    SLOT.with(|slot| match slot.get() {
+        Slot::Off => Some(task),
+        Slot::Full(_, o) if o != owner => Some(task),
+        prev => {
+            slot.set(Slot::Full(ManuallyDrop::new(task).0, owner));
+            match prev {
+                Slot::Full(p, _) => Some(Runnable(p)),
+                _ => None,
+            }
+        }
+    })
+}
+
+/// Take the slot's task, keeping the turn open.
+fn take_slot(slot: &cell::Cell<Slot>) -> Option<Runnable> {
+    match slot.get() {
+        Slot::Full(p, _) => {
+            slot.set(Slot::Empty);
+            Some(Runnable(p))
+        }
+        _ => None,
+    }
+}
+
+/// Run `task` as one worker turn of an async lane, then the tasks it hands
+/// over through the LIFO slot (at most [`TURN_BUDGET`]); a leftover is
+/// re-queued on its own scheduler. Never nests (OS callbacks don't).
+pub(crate) fn run_turn(task: Runnable) {
+    SLOT.with(|slot| {
+        slot.set(Slot::Empty);
+        let mut task = task;
+        let mut left = TURN_BUDGET;
+        let rest = loop {
+            task.run();
+            let Some(next) = take_slot(slot) else {
+                break None;
+            };
+            task = next;
+            left -= 1;
+            if left == 0 {
+                break Some(task);
+            }
+        };
+        slot.set(Slot::Off);
+        if let Some(t) = rest {
+            t.requeue();
+        }
+    });
+}
+
+/// Hand the slot's task back to its scheduler: this worker is about to block.
+fn flush_slot() {
+    if let Some(t) = SLOT.with(take_slot) {
+        t.requeue();
+    }
+}
+
 /// `f` as a single-poll future (blocking lane).
 pub(crate) struct Blocking<F>(Option<F>);
 
@@ -534,8 +649,10 @@ impl ThreadWaker {
         self.woken.swap(false, Ordering::Acquire)
     }
 
-    /// Park until woken (owner thread only).
+    /// Park until woken (owner thread only). Inside a worker turn, first hands
+    /// the LIFO slot back so a task blocking on its own child cannot deadlock.
     pub(crate) fn wait(&self) {
+        flush_slot();
         while !self.take() {
             thread::park();
         }
@@ -763,6 +880,7 @@ impl LocalSet {
                 }
             }
             if !ran && !main.woken.load(Ordering::Acquire) {
+                flush_slot();
                 thread::park();
             }
         }
@@ -1056,6 +1174,57 @@ mod tests {
         // 10 polls at 3 per run → 4 runs.
         assert_eq!(q.run_all(), 4);
         assert_eq!(poll_now(&mut h), Poll::Ready(()));
+    }
+
+    /// Scheduler that hands off through the LIFO slot like a runtime `Handle`.
+    #[derive(Clone)]
+    struct Lifo(Queue);
+
+    impl Schedule for Lifo {
+        fn schedule(&self, task: Runnable) {
+            if let Some(t) = offer(task, Arc::as_ptr(&self.0.0).cast()) {
+                self.0.schedule(t);
+            }
+        }
+        fn requeue(&self, task: Runnable) {
+            self.0.schedule(task);
+        }
+    }
+
+    type Link = Pin<Box<dyn Future<Output = ()> + Send>>;
+
+    /// Each link spawns the next onto `q`, `left` more times.
+    fn link(q: Lifo, left: u32, ran: Arc<AtomicUsize>) -> Link {
+        Box::pin(async move {
+            ran.fetch_add(1, Ordering::SeqCst);
+            if left > 0 {
+                let (r, _detached) = new(link(q.clone(), left - 1, ran), q.clone());
+                q.schedule(r);
+            }
+        })
+    }
+
+    /// A turn runs slot handoffs inline, up to its budget, then requeues the rest.
+    #[test]
+    fn turn_runs_handoffs_then_requeues() {
+        let q = Lifo(Queue::with_budget(1));
+        let ran = Arc::new(AtomicUsize::new(0));
+        let total = TURN_BUDGET + 10;
+        let (r, _h) = new(link(q.clone(), total - 1, Arc::clone(&ran)), q.clone());
+        assert_eq!(q.0.scheduled(), 0);
+        run_turn(r);
+        assert_eq!(
+            ran.load(Ordering::SeqCst),
+            TURN_BUDGET as usize,
+            "inline handoffs"
+        );
+        assert_eq!(q.0.scheduled(), 1, "leftover requeued");
+        q.0.run_all();
+        assert_eq!(
+            ran.load(Ordering::SeqCst),
+            total as usize,
+            "rest ran from the queue"
+        );
     }
 
     /// A panicking task resolves its `JoinHandle` by resuming the panic.

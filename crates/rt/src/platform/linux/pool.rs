@@ -1,11 +1,13 @@
 //! Lazy thread pools for Linux / Android (the kernel has no GCD / TP for futures).
 //!
-//! Algorithm: one shared FIFO injector per lane, guarded by the same mutex as
-//! the sleep bookkeeping. Threads start on demand up to a ceiling and exit
-//! after `idle_timeout` above the floor. A push makes a syscall only when a
-//! worker is actually asleep (`wakeups < idle`); while every worker is busy it
-//! is one uncontended-ish lock. Async tasks and blocking jobs use separate
-//! pools so blocking work never starves futures.
+//! Algorithm: one shared injector per lane (a [`RunQueue`]: woken tasks
+//! before new ones), guarded by the same mutex as the sleep bookkeeping.
+//! Threads start on demand up to a ceiling and exit after `idle_timeout`
+//! above the floor. A push makes a syscall only when a worker is actually
+//! asleep (`wakeups < idle`); while every worker is busy it is one
+//! uncontended-ish lock. Async workers take [`Pace`]d batches and run each
+//! task as a worker turn (LIFO handoff, see `task`). Async tasks and blocking
+//! jobs use separate pools so blocking work never starves futures.
 //!
 //! Power: workers at the floor block untimed; workers above it wait at most
 //! `idle_timeout` once, then exit — no periodic wakeups when idle, no
@@ -14,12 +16,10 @@
 //! slack / nice / `SCHED_IDLE` mapping lives in `qos`).
 //!
 //! Why not work stealing: the task state machine already coalesces wakes (a
-//! task is queued at most once), tasks here are I/O-bound and short, and the
-//! injector keeps FIFO fairness with no LIFO-slot starvation, no per-worker
-//! queues, and ~100 lines. Per-worker queues pay off only under sustained
-//! many-core spawn storms; revisit with numbers from `bench/`.
+//! task is queued at most once), the LIFO slot keeps handoffs on-thread, and
+//! batched pops amortize the injector lock; per-worker queues would add
+//! stealing for little gain on I/O-bound tasks.
 
-use std::collections::VecDeque;
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
@@ -28,6 +28,7 @@ use std::time::Duration;
 use qos::Qos;
 
 use crate::platform::{Builder, Runnable, Scheduler};
+use crate::queue::{Origin, Pace, RunQueue};
 
 const DEFAULT_IDLE: Duration = Duration::from_secs(10);
 const DEFAULT_BLOCKING_MAX: usize = 512;
@@ -55,6 +56,7 @@ impl Scheduler for OsScheduler {
                 max,
                 idle,
                 qos: b.qos,
+                kind: Kind::Async,
             }),
             blocking: Pool::new(Config {
                 name: "rt-blocking",
@@ -64,16 +66,21 @@ impl Scheduler for OsScheduler {
                     .map_or(DEFAULT_BLOCKING_MAX, NonZeroUsize::get),
                 idle,
                 qos: b.qos,
+                kind: Kind::Blocking,
             }),
         }
     }
 
     fn schedule(&self, task: Runnable) {
-        self.pool.push(task);
+        self.pool.push(task, Origin::Woken);
+    }
+
+    fn spawn(&self, task: Runnable) {
+        self.pool.push(task, Origin::Spawned);
     }
 
     fn schedule_blocking(&self, task: Runnable) {
-        self.blocking.push(task);
+        self.blocking.push(task, Origin::Spawned);
     }
 
     fn shutdown(&self) {
@@ -89,6 +96,15 @@ struct Config {
     max: usize,
     idle: Duration,
     qos: Qos,
+    kind: Kind,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// Batched pops, worker turns.
+    Async,
+    /// One job per pop (each may block).
+    Blocking,
 }
 
 struct Pool {
@@ -99,7 +115,7 @@ struct Pool {
 
 #[derive(Default)]
 struct State {
-    queue: VecDeque<Runnable>,
+    queue: RunQueue<Runnable>,
     threads: usize,
     /// Workers blocked in `cvar`.
     idle: usize,
@@ -124,14 +140,14 @@ impl Pool {
         self.state.lock().expect("rt: pool lock poisoned")
     }
 
-    fn push(self: &Arc<Self>, task: Runnable) {
+    fn push(self: &Arc<Self>, task: Runnable, origin: Origin) {
         let mut s = self.lock();
         if s.shutdown {
             drop(s);
             drop(task); // cancels the task
             return;
         }
-        s.queue.push_back(task);
+        s.queue.push(task, origin);
         if s.wakeups < s.idle {
             // Same lock as the sleeper's queue check → no lost wakeup.
             s.wakeups += 1;
@@ -165,11 +181,25 @@ impl Pool {
     }
 
     fn work(&self) {
+        let mut pace = Pace::new();
+        let workers = match self.cfg.kind {
+            Kind::Async => self.cfg.max,
+            Kind::Blocking => usize::MAX, // a share of one
+        };
         let mut s = self.lock();
         loop {
-            if let Some(task) = s.queue.pop_front() {
+            let batch = pace.take(&mut s.queue, workers);
+            if batch[0].is_some() {
                 drop(s);
-                task.run();
+                let mut n = 0;
+                for task in batch.into_iter().flatten() {
+                    n += 1;
+                    match self.cfg.kind {
+                        Kind::Async => crate::task::run_turn(task),
+                        Kind::Blocking => task.run(),
+                    }
+                }
+                pace.ran(n);
                 s = self.lock();
                 continue;
             }
@@ -218,7 +248,7 @@ mod tests {
 
     impl Schedule for Sched {
         fn schedule(&self, task: Runnable) {
-            self.0.push(task);
+            self.0.push(task, Origin::Woken);
         }
     }
 
@@ -229,6 +259,7 @@ mod tests {
             max,
             idle,
             qos: Qos::default(),
+            kind: Kind::Async,
         })
     }
 
@@ -238,7 +269,7 @@ mod tests {
         F::Output: Send + 'static,
     {
         let (r, h) = task::new(f, Sched(Arc::clone(p)));
-        p.push(r);
+        p.push(r, Origin::Spawned);
         h
     }
 

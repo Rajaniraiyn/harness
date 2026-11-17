@@ -42,7 +42,7 @@
 //! | `timeouts.idle` | `timeoutInterval` | receive timeout | `LOW_SPEED_*` | `setReadTimeout` |
 //! | `redirects` | delegate + [`crate::policy::redirect`] | `MAX_HTTP_AUTOMATIC_REDIRECTS` + policy | `MAXREDIRS` + `POSTREDIR`, auth stripped by curl | `onRedirectReceived` + `redirect` |
 //! | `decompress` | always on | `DECOMPRESSION` flags | `ACCEPT_ENCODING ""` | stack default |
-//! | `h3` | native discovery (not forced) | `HTTP3` flag for `h3` origins | `HTTP_VERSION_3` for `h3` origins | QUIC hints |
+//! | `h3` | `assumesHTTP3Capable`; else native discovery | `HTTP3` flag | `HTTP_VERSION_3` (h3 raced with TCP) | `addQuicHint` + native discovery |
 //! | proxy | dictionary | named proxy + bypass | `PROXY` / `NOPROXY` | `java.net.Proxy` |
 //!
 //! `unsafe` stays inside FFI. The public crate API is safe.
@@ -80,12 +80,13 @@ pub(crate) struct Prepared {
     pub use_cookies: bool,
     /// Ask for compressed content and decode it (caller set no `Accept-Encoding`).
     pub decompress: bool,
-    /// Attempt HTTP/3 for this origin (explicit preference or Alt-Svc).
+    /// Attempt HTTP/3 for this origin (`Http3`, an `h3_hints` origin, or
+    /// core-learned Alt-Svc on Windows / Linux).
     #[cfg_attr(
-        any(target_vendor = "apple", target_os = "android"),
+        target_os = "android",
         expect(
             dead_code,
-            reason = "CFNetwork / HttpEngine discover HTTP/3 themselves"
+            reason = "HttpEngine takes QUIC hints at engine build and discovers the rest"
         )
     )]
     pub h3: bool,

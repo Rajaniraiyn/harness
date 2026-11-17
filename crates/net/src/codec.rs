@@ -311,6 +311,17 @@ impl Text {
         Ok(Self { bytes })
     }
 
+    /// `part` (a subslice of `src`) as text: a zero-copy slice when valid
+    /// UTF-8, else a lossy-decoded copy.
+    pub(crate) fn lossy(src: &Bytes, part: &[u8]) -> Self {
+        match String::from_utf8_lossy(part) {
+            Cow::Borrowed(_) => Self {
+                bytes: src.slice_ref(part),
+            },
+            Cow::Owned(s) => s.into(),
+        }
+    }
+
     /// The bytes (refcount clone).
     #[inline]
     pub fn encode(&self) -> Bytes {

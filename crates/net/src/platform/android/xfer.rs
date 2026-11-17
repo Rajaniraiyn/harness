@@ -5,6 +5,7 @@
 
 #![expect(non_snake_case, reason = "JNI native method names")]
 
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -18,9 +19,11 @@ use jni::{Env, jni_sig, jni_str};
 use http::Version;
 
 use super::runtime::lock;
+use crate::altsvc;
 use crate::error::NetError;
+use crate::options::ClientOptions;
 use crate::platform::millis;
-use crate::policy::{ProxyOptions, ProxyUrl};
+use crate::policy::{self, ProxyOptions, ProxyUrl};
 
 use super::dex::shim_loader;
 use super::runtime::{app_context, clear_exception, java_vm, jerr};
@@ -409,7 +412,7 @@ fn try_url_request(
     // Need loader again for Upload class (cast consumed the local).
     let loader = shim_loader(env, &parent)?;
 
-    let engine = match http_engine(env, &ctx) {
+    let engine = match http_engine(env, &ctx, &request.options) {
         Ok(e) => e,
         Err(e) => {
             ENGINE_STATE.store(2, Ordering::Release);
@@ -599,7 +602,12 @@ fn upload_class<'a>(env: &mut Env<'a>, loader: &JObject<'_>) -> Result<JClass<'a
     Ok(local)
 }
 
-fn http_engine<'a>(env: &mut Env<'a>, ctx: &JObject<'_>) -> Result<JObject<'a>, NetError> {
+/// The process-wide engine, built from the first sending client's options.
+fn http_engine<'a>(
+    env: &mut Env<'a>,
+    ctx: &JObject<'_>,
+    options: &ClientOptions,
+) -> Result<JObject<'a>, NetError> {
     let mut g = lock(&ENGINE);
     if let Some(ref global) = *g {
         return Ok(env.new_local_ref(global)?);
@@ -612,6 +620,7 @@ fn http_engine<'a>(env: &mut Env<'a>, ctx: &JObject<'_>) -> Result<JObject<'a>, 
         )
         .map_err(|e| jerr(env, e))?;
     enable_quic_migration(env, &builder);
+    quic_store(env, &builder, ctx, options);
     let engine = env
         .call_method(
             &builder,
@@ -680,6 +689,97 @@ fn enable_quic_migration(env: &mut Env<'_>, builder: &JObject<'_>) {
         );
     }
     clear_exception(env);
+}
+
+/// HTTP/3 knowledge, best effort: `addQuicHint` per `h3_hints` origin, and
+/// with `alt_svc_dir` a storage path + `HTTP_CACHE_DISK_NO_HTTP` so Cronet
+/// persists QUIC server info / Alt-Svc (no HTTP bodies) across runs.
+fn quic_store(
+    env: &mut Env<'_>,
+    builder: &JObject<'_>,
+    ctx: &JObject<'_>,
+    options: &ClientOptions,
+) {
+    /// Advisory `setEnableHttpCache` size; only QUIC / server properties are stored.
+    const STORE_BYTES: i64 = 256 * 1024;
+    /// `HttpEngine.Builder.HTTP_CACHE_DISK_NO_HTTP`.
+    const HTTP_CACHE_DISK_NO_HTTP: jint = 2;
+    for uri in altsvc::hint_uris(&options.h3_hints) {
+        let (_, Some(host), port) = policy::origin(&uri) else {
+            continue;
+        };
+        let Ok(host) = env.new_string(host) else {
+            continue;
+        };
+        let port = jint::from(port);
+        let _ = env.call_method(
+            builder,
+            jni_str!("addQuicHint"),
+            jni_sig!((java.lang.String, jint, jint) -> android.net.http.HttpEngine::Builder),
+            &[JValue::from(&host), JValue::from(port), JValue::from(port)],
+        );
+        clear_exception(env);
+    }
+    let dir = options
+        .alt_svc_dir
+        .as_deref()
+        .and_then(|d| storage_dir(env, ctx, d));
+    clear_exception(env);
+    let Some(dir) = dir else { return };
+    let Ok(path) = env.new_string(&dir) else {
+        return;
+    };
+    let set = env.call_method(
+        builder,
+        jni_str!("setStoragePath"),
+        jni_sig!((java.lang.String) -> android.net.http.HttpEngine::Builder),
+        &[JValue::from(&path)],
+    );
+    if set.is_ok() {
+        let _ = env.call_method(
+            builder,
+            jni_str!("setEnableHttpCache"),
+            jni_sig!((jint, jlong) -> android.net.http.HttpEngine::Builder),
+            &[
+                JValue::from(HTTP_CACHE_DISK_NO_HTTP),
+                JValue::from(STORE_BYTES),
+            ],
+        );
+    }
+    clear_exception(env);
+}
+
+/// Absolute `dir`, or `dir` under `Context.getCacheDir()`; created (the
+/// engine requires an existing directory).
+fn storage_dir(env: &mut Env<'_>, ctx: &JObject<'_>, dir: &Path) -> Option<String> {
+    let dir = if dir.is_absolute() {
+        dir.to_owned()
+    } else {
+        let cache = env
+            .call_method(
+                ctx,
+                jni_str!("getCacheDir"),
+                jni_sig!(() -> java.io.File),
+                &[],
+            )
+            .ok()?
+            .l()
+            .ok()?;
+        let base = env
+            .call_method(
+                &cache,
+                jni_str!("getAbsolutePath"),
+                jni_sig!(() -> java.lang.String),
+                &[],
+            )
+            .ok()?
+            .l()
+            .ok()?;
+        let base = env.cast_local::<JString<'_>>(base).ok()?;
+        PathBuf::from(base.try_to_string(env).ok()?).join(dir)
+    };
+    std::fs::create_dir_all(&dir).ok()?;
+    dir.into_os_string().into_string().ok()
 }
 
 fn shared_executor<'a>(env: &mut Env<'a>) -> Result<JObject<'a>, NetError> {
