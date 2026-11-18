@@ -207,7 +207,7 @@ define_class!(
                 .transactionMetrics()
                 .lastObject()
                 .and_then(|t| t.networkProtocolName())
-                .and_then(|name| protocol_version(&name.to_string()));
+                .and_then(|name| super::alpn_version(&name.to_string()));
             if let Some(version) = version {
                 pending.tx.set_version(version);
             }
@@ -743,17 +743,6 @@ fn parse_response(response: &NSURLResponse) -> Result<Head, NetError> {
     // The negotiated protocol is public only through task metrics, after
     // the body (`did_finish_metrics` → `ChunkSender::set_version`).
     Head::new(status, headers.into_inner(), None)
-}
-
-/// `NSURLSessionTaskTransactionMetrics.networkProtocolName` (ALPN ids).
-fn protocol_version(name: &str) -> Option<http::Version> {
-    match name {
-        "h3" => Some(http::Version::HTTP_3),
-        "h2" => Some(http::Version::HTTP_2),
-        "http/1.1" => Some(http::Version::HTTP_11),
-        "http/1.0" => Some(http::Version::HTTP_10),
-        _ => None,
-    }
 }
 
 /// `NSURLErrorDomain` codes → taxonomy.

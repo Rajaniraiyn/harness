@@ -128,16 +128,6 @@ use bindings::{
     JInputStream, Shim, ShimAPI, ShimCallback, ShimCallbackAPI, ShimCallbackNativeInterface,
 };
 
-fn protocol_version(proto: &str) -> Option<Version> {
-    match proto {
-        "http/1.0" => Some(Version::HTTP_10),
-        "http/1.1" => Some(Version::HTTP_11),
-        "h2" => Some(Version::HTTP_2),
-        p if p.starts_with("h3") || p.starts_with("quic") => Some(Version::HTTP_3),
-        _ => None,
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Capability discovery and engines
 // ---------------------------------------------------------------------------
@@ -584,7 +574,7 @@ impl ShimCallbackNativeInterface for ShimCallbackAPI {
         }
         let version = opt_string(env, &protocol)?
             .as_deref()
-            .and_then(protocol_version);
+            .and_then(crate::platform::alpn_version);
         let to = new_url.try_to_string(env)?;
         Ok(s.redirect(env, status.clamp(0, 999) as u16, headers, version, &to))
     }
@@ -606,7 +596,7 @@ impl ShimCallbackNativeInterface for ShimCallbackAPI {
             }
             let version = opt_string(env, &protocol)?
                 .as_deref()
-                .and_then(protocol_version);
+                .and_then(crate::platform::alpn_version);
             let info = lock(&s.hop).head_info();
             s.hooks
                 .respond(status.clamp(0, 999) as u16, headers, version, info);
@@ -958,40 +948,48 @@ fn exchange(
     Ok(())
 }
 
-/// Data-cost policy (`ClientOptions::allows_*`; `HttpEngine` has no knob),
+/// Data-cost policy ([`NetworkAccess::deny`]; `HttpEngine` has no knob),
 /// queried only when something is denied. Data Saver
 /// (`getRestrictBackgroundStatus`, per app: an exempt app is never
 /// constrained) restricts *metered* networks only, so constrained =
 /// metered ∧ Data Saver on. A cost that cannot be read (e.g. no
-/// `ACCESS_NETWORK_STATE`) denies: unknown is not allowed. An allowed
+/// `ACCESS_NETWORK_STATE`) is allowed, as on every backend. An allowed
 /// request is bound to the network that was checked, so connection
-/// migration cannot move it onto a denied one.
+/// migration cannot move it onto a denied one. The `ConnectivityManager`
+/// is looked up once per process.
 fn network_check<'a>(
     env: &mut Env<'a>,
     access: NetworkAccess,
 ) -> Result<Option<JObject<'a>>, NetError> {
     /// `ConnectivityManager.RESTRICT_BACKGROUND_STATUS_ENABLED`.
     const DATA_SAVER_ON: jint = 3;
+    static MANAGER: OnceLock<Global<JObject<'static>>> = OnceLock::new();
     if access.all() {
         return Ok(None);
     }
     let checked = (|| -> Result<Result<JObject<'a>, &'static str>, jni::errors::Error> {
-        let ctx = app_context(env).map_err(|_| jni::errors::Error::NullPtr("Context"))?;
-        let name = env.new_string("connectivity")?;
-        let cm = env
-            .call_method(
-                &ctx,
-                jni_str!("getSystemService"),
-                jni_sig!((java.lang.String) -> java.lang.Object),
-                &[JValue::from(&name)],
-            )?
-            .l()?;
-        if cm.is_null() {
-            return Err(jni::errors::Error::NullPtr("ConnectivityManager"));
-        }
+        let cm = if let Some(cm) = MANAGER.get() {
+            cm
+        } else {
+            let ctx = app_context(env).map_err(|_| jni::errors::Error::NullPtr("Context"))?;
+            let name = env.new_string("connectivity")?;
+            let cm = env
+                .call_method(
+                    &ctx,
+                    jni_str!("getSystemService"),
+                    jni_sig!((java.lang.String) -> java.lang.Object),
+                    &[JValue::from(&name)],
+                )?
+                .l()?;
+            if cm.is_null() {
+                return Err(jni::errors::Error::NullPtr("ConnectivityManager"));
+            }
+            let global = env.new_global_ref(&cm)?;
+            MANAGER.get_or_init(|| global)
+        };
         let network = env
             .call_method(
-                &cm,
+                cm,
                 jni_str!("getActiveNetwork"),
                 jni_sig!(() -> android.net.Network),
                 &[],
@@ -999,39 +997,34 @@ fn network_check<'a>(
             .l()?;
         let metered = env
             .call_method(
-                &cm,
+                cm,
                 jni_str!("isActiveNetworkMetered"),
                 jni_sig!(() -> jboolean),
                 &[],
             )?
             .z()?;
-        if metered && !access.expensive {
-            return Ok(Err("network is metered (allows_expensive = false)"));
-        }
-        if metered
-            && !access.constrained
+        let constrained = metered
             && env
                 .call_method(
-                    &cm,
+                    cm,
                     jni_str!("getRestrictBackgroundStatus"),
                     jni_sig!(() -> jint),
                     &[],
                 )?
                 .i()?
-                == DATA_SAVER_ON
-        {
-            return Ok(Err("Data Saver is on (allows_constrained = false)"));
-        }
-        Ok(Ok(network))
+                == DATA_SAVER_ON;
+        let cost = NetworkAccess {
+            expensive: metered,
+            constrained,
+        };
+        Ok(access.deny(cost).map_or(Ok(network), Err))
     })();
     match checked {
         Ok(Ok(network)) => Ok((!network.is_null()).then_some(network)),
         Ok(Err(denied)) => Err(NetError::Connect(denied.into())),
-        Err(e) => {
-            let e = jerr(env, e);
-            Err(NetError::Connect(format!(
-                "network cost unknown ({e}); allows_expensive / allows_constrained deny it"
-            )))
+        Err(_) => {
+            clear_exception(env);
+            Ok(None)
         }
     }
 }

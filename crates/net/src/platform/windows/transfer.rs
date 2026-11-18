@@ -49,16 +49,8 @@ const FLAGS: u32 = wh::WINHTTP_CALLBACK_FLAG_SENDREQUEST_COMPLETE
 /// - plaintext is received straight into our buffer, so the cost is per
 ///   read and large reads amortise it (`MAX_READ`);
 /// - TLS is decrypted in `WinHTTP`'s own buffer and copied into ours; a copy
-///   target beyond `MAX_TLS_READ` no longer stays cache-resident and the
-///   copy, not the decrypt, sets the pace (measured on bulk downloads:
-///   64 KiB reads beat 512 KiB by 1.1–1.3× over TLS and lose 0.7× on
-///   plaintext; 32 and 128 KiB sit in between).
-///
-/// Re-checked at one revision against fixed 16 / 32 / 64 KiB reads and a
-/// variant driven by real pauses (grow on full reads, halve on `PAUSED`),
-/// paired with `winhttp-raw` over 10 interleaved rounds: on TLS bulk all
-/// matched (adaptive settles at the 64 KiB cap); on plaintext bulk only
-/// adaptive reached the large reads (×1.35 raw vs ≤ ×1.17), so it stays.
+///   target beyond `MAX_TLS_READ` no longer stays cache-resident, and the
+///   copy, not the decrypt, sets the pace.
 const MIN_READ: usize = 16 * 1024;
 const MAX_READ: usize = 512 * 1024;
 const MAX_TLS_READ: usize = 64 * 1024;

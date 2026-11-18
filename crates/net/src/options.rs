@@ -91,15 +91,9 @@ pub enum ProxyResolution {
 /// Session-level options shared by every request on a [`crate::Client`].
 #[derive(Debug, Clone)]
 #[non_exhaustive]
-#[cfg_attr(
-    any(
-        target_vendor = "apple",
-        all(target_os = "linux", not(target_os = "android"))
-    ),
-    expect(
-        clippy::struct_excessive_bools,
-        reason = "independent on/off knobs mirroring OS options"
-    )
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent on/off knobs mirroring OS options"
 )]
 pub struct ClientOptions {
     /// Prefix for request URLs without a scheme.
@@ -154,8 +148,8 @@ pub struct ClientOptions {
     pub network_qos: qos::Qos,
     /// Use networks the OS reports as expensive: Apple cellular / personal
     /// hotspot, Windows metered (fixed / variable cost) or roaming, Android
-    /// metered. `None` = allowed (every OS's default).
-    pub allows_expensive: Option<bool>,
+    /// metered. Default `true` (every OS's default).
+    pub allows_expensive: bool,
     /// Use networks the user asked to save data on: Apple Low Data Mode,
     /// Android Data Saver (unless the app is exempt), Windows near / over its
     /// data limit. `None` = denied for [`qos::Qos::Background`] (deferrable
@@ -165,12 +159,15 @@ pub struct ClientOptions {
     /// A denied request fails with [`crate::NetError::Connect`] (Apple:
     /// natively, or waits under `waits_for_connectivity`; Windows / Android:
     /// one OS query when the request starts, only while something is
-    /// denied). Linux has no cheap signal and always allows.
+    /// denied). A cost the OS cannot report counts as allowed on every
+    /// backend; Linux has no cheap signal and always allows.
     pub allows_constrained: Option<bool>,
     /// Apple: wait for connectivity instead of failing (`waitsForConnectivity`).
     #[cfg(target_vendor = "apple")]
     pub waits_for_connectivity: bool,
-    /// Apple: allow cellular interfaces.
+    /// Apple: allow cellular interfaces at all (`allowsCellularAccess`).
+    /// Finer than the portable [`Self::allows_expensive`], which also
+    /// covers personal hotspots and is the knob to prefer.
     #[cfg(target_vendor = "apple")]
     pub allows_cellular: bool,
     /// Apple: use the shared `NSURLCache` (off = ephemeral session, no cache).
@@ -215,7 +212,7 @@ impl Default for ClientOptions {
             body_high_water: DEFAULT_HIGH_WATER,
             body_low_water: DEFAULT_LOW_WATER,
             network_qos: qos::Qos::Utility,
-            allows_expensive: None,
+            allows_expensive: true,
             allows_constrained: None,
             #[cfg(target_vendor = "apple")]
             waits_for_connectivity: false,
@@ -322,7 +319,7 @@ setters!(ClientOptions {
     /// Transfer QoS.
     network_qos: qos::Qos,
     /// Expensive-network access.
-    allows_expensive: bool => Some,
+    allows_expensive: bool,
     /// Data-saver (constrained) network access.
     allows_constrained: bool => Some,
 });
@@ -359,7 +356,7 @@ impl ClientOptions {
     )]
     pub(crate) fn network_access(&self) -> NetworkAccess {
         NetworkAccess {
-            expensive: self.allows_expensive.unwrap_or(true),
+            expensive: self.allows_expensive,
             constrained: self
                 .allows_constrained
                 .unwrap_or(self.network_qos != qos::Qos::Background),
@@ -367,7 +364,8 @@ impl ClientOptions {
     }
 }
 
-/// Effective data-cost policy (`true` = may use such a network).
+/// Effective data-cost policy (`true` = may use such a network); also the
+/// OS-reported cost of a network (`true` = it is one) for [`Self::deny`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(
     all(target_os = "linux", not(target_os = "android"), not(test)),
@@ -392,6 +390,31 @@ impl NetworkAccess {
     )]
     pub(crate) const fn all(self) -> bool {
         self.expensive && self.constrained
+    }
+
+    /// Why `self` rules out a network with the OS-reported `cost` (`None` =
+    /// allowed). Backends only collect the signals; one the OS cannot
+    /// report counts as `false` (allowed).
+    #[cfg_attr(
+        all(
+            any(
+                target_vendor = "apple",
+                all(target_os = "linux", not(target_os = "android"))
+            ),
+            not(test)
+        ),
+        expect(dead_code, reason = "Apple enforces natively; Linux has no signal")
+    )]
+    pub(crate) const fn deny(self, cost: NetworkAccess) -> Option<&'static str> {
+        if cost.constrained && !self.constrained {
+            Some(
+                "network is constrained: data saver / near its data limit (allows_constrained = false)",
+            )
+        } else if cost.expensive && !self.expensive {
+            Some("network is expensive: metered / roaming (allows_expensive = false)")
+        } else {
+            None
+        }
     }
 }
 

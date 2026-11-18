@@ -143,6 +143,19 @@ impl From<Timeouts> for Deadlines {
     }
 }
 
+/// HTTP version of a negotiated ALPN protocol id (`h3-29`-style drafts and
+/// Cronet's `quic/…` names count as HTTP/3).
+#[cfg(any(target_vendor = "apple", target_os = "android"))]
+pub(crate) fn alpn_version(id: &str) -> Option<http::Version> {
+    match id {
+        "http/1.0" => Some(http::Version::HTTP_10),
+        "http/1.1" => Some(http::Version::HTTP_11),
+        "h2" => Some(http::Version::HTTP_2),
+        p if p.starts_with("h3") || p.starts_with("quic") => Some(http::Version::HTTP_3),
+        _ => None,
+    }
+}
+
 /// Clamp a duration to whole milliseconds in `1..=max` (native APIs take ms).
 #[cfg_attr(
     any(target_vendor = "apple", windows),

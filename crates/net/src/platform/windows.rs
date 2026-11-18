@@ -200,30 +200,28 @@ impl WinHttp {
     }
 }
 
-/// Data-cost policy: fail fast when the preferred interface is one `access`
-/// denies. Free while nothing is denied; otherwise one connectivity-hint
-/// query (no polling, no notification registration). Unknown = allowed.
+/// Data-cost policy ([`NetworkAccess::deny`]): free while nothing is
+/// denied; otherwise one connectivity-hint query (no polling, no
+/// notification registration).
 fn check_network(access: NetworkAccess) -> Result<(), NetError> {
     if access.all() {
         return Ok(());
     }
-    match ffi::connectivity_hint().and_then(|hint| denied(access, hint)) {
-        Some(why) => Err(NetError::Connect(why.into())),
-        None => Ok(()),
-    }
+    let unknown = NetworkAccess {
+        expensive: false,
+        constrained: false,
+    };
+    access
+        .deny(ffi::connectivity_hint().map_or(unknown, cost))
+        .map_or(Ok(()), |why| Err(NetError::Connect(why.into())))
 }
 
-/// Why `access` rules out the network `hint` describes.
-fn denied(access: NetworkAccess, hint: ffi::ConnectivityHint) -> Option<&'static str> {
-    let constrained = hint.approaching_data_limit != 0 || hint.over_data_limit != 0;
-    // NetworkConnectivityCostHintFixed / Variable = metered.
-    let expensive = matches!(hint.cost, 2 | 3) || hint.roaming != 0;
-    if !access.constrained && constrained {
-        Some("network is near its data limit (allows_constrained = false)")
-    } else if !access.expensive && expensive {
-        Some("network is metered or roaming (allows_expensive = false)")
-    } else {
-        None
+/// Cost of the network `hint` describes.
+fn cost(hint: ffi::ConnectivityHint) -> NetworkAccess {
+    NetworkAccess {
+        // NetworkConnectivityCostHintFixed / Variable = metered.
+        expensive: matches!(hint.cost, 2 | 3) || hint.roaming != 0,
+        constrained: hint.approaching_data_limit != 0 || hint.over_data_limit != 0,
     }
 }
 
@@ -330,8 +328,7 @@ fn open_session(options: &ClientOptions) -> Result<Session, NetError> {
     // wake wakers: let WinHTTP run them inline on its I/O threads. That
     // assumes wakers do not block — true for `rt` (a `SubmitThreadpoolWork`)
     // and the common executors; a panicking one is contained at the
-    // callback boundary. Measured (paired bench, 10 rounds): dropping the
-    // option bought nothing on bulk / SSE rows.
+    // callback boundary.
     ffi::tune(h, wh::WINHTTP_OPTION_ASSURED_NON_BLOCKING_CALLBACKS, 1u32);
     Ok(session)
 }
@@ -567,7 +564,11 @@ mod tests;
 
 #[cfg(test)]
 mod cost_tests {
-    use super::{NetworkAccess, denied, ffi::ConnectivityHint};
+    use super::{NetworkAccess, cost, ffi::ConnectivityHint};
+
+    fn denied(access: NetworkAccess, hint: ConnectivityHint) -> Option<&'static str> {
+        access.deny(cost(hint))
+    }
 
     #[test]
     fn data_cost_policy() {
