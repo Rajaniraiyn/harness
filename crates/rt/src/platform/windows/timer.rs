@@ -11,9 +11,10 @@
 //!   every delay).
 //!
 //! Callbacks run at high priority on the default pool (they only wake
-//! tasks); the class picks coarse vs precise. Each `arm` sets one of the two;
-//! a stale expiry on the other only makes the driver re-check and re-arm.
-//! Both live as long as the (static) driver.
+//! tasks); the class picks coarse vs precise. Each `arm` sets one of the two
+//! (coarse if arming the precise timer fails); a stale expiry on the other
+//! only makes the driver re-check and re-arm. Both live as long as the
+//! (static) driver.
 
 use std::ffi::c_void;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
@@ -29,6 +30,7 @@ use windows_sys::Win32::System::Threading::{
 
 use super::tpool::callback_env;
 use crate::platform::{Arm, Driver, Timer};
+use crate::task::contain;
 
 /// Delays below one system tick use the precise path.
 const TICK: Duration = Duration::from_micros(15_625);
@@ -44,6 +46,14 @@ pub(crate) struct OsTimer {
 /// Whether `delay` takes the precise path on a `qos` driver that has one.
 pub(super) const fn wants_precise(qos: Qos, delay: Duration) -> bool {
     matches!(qos, Qos::UserInteractive) || delay.as_nanos() < TICK.as_nanos()
+}
+
+#[cfg(test)]
+impl OsTimer {
+    /// Whether this alarm has the high-resolution path.
+    pub(super) fn has_precise(&self) -> bool {
+        self.precise.is_some()
+    }
 }
 
 impl Timer for OsTimer {
@@ -95,37 +105,39 @@ impl Timer for OsTimer {
             .as_nanos()
             .div_ceil(100)
             .clamp(1, i64::MAX as u128) as i64);
-        match &self.precise {
-            Some((wait, timer)) if wants_precise(self.qos, arm.delay) => {
-                // No tolerable delay: high-resolution timers reject one, and
-                // precision is this path's point.
-                // SAFETY: live timer handle; no completion routine.
-                let set = unsafe {
-                    SetWaitableTimerEx(
-                        timer.as_raw_handle(),
-                        &raw const due,
-                        0,
-                        None,
-                        std::ptr::null(),
-                        std::ptr::null(),
-                        0,
-                    )
-                };
-                debug_assert!(set != 0, "SetWaitableTimerEx on a live timer");
+        if let Some((wait, timer)) = &self.precise
+            && wants_precise(self.qos, arm.delay)
+        {
+            // No tolerable delay: high-resolution timers reject one, and
+            // precision is this path's point.
+            // SAFETY: live timer handle; no completion routine.
+            let set = unsafe {
+                SetWaitableTimerEx(
+                    timer.as_raw_handle(),
+                    &raw const due,
+                    0,
+                    None,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    0,
+                )
+            };
+            if set != 0 {
                 // SAFETY: live wait object and handle; replaces any pending wait.
                 unsafe { SetThreadpoolWait(*wait, timer.as_raw_handle(), std::ptr::null()) };
+                return;
             }
-            _ => {
-                let ft = FILETIME {
-                    dwLowDateTime: due as u32,
-                    dwHighDateTime: (due >> 32) as u32,
-                };
-                let window_ms = arm.leeway.as_millis() as u32;
-                // SAFETY: live timer; one-shot (period 0). The return value only
-                // reports whether an expiry was pending.
-                unsafe { SetThreadpoolTimerEx(self.coarse, &raw const ft, 0, window_ms) };
-            }
+            // Not expected on a live timer, but a sleep must never be left
+            // without an alarm: the coarse timer still fires, a tick late.
         }
+        let ft = FILETIME {
+            dwLowDateTime: due as u32,
+            dwHighDateTime: (due >> 32) as u32,
+        };
+        let window_ms = arm.leeway.as_millis() as u32;
+        // SAFETY: live timer; one-shot (period 0). The return value only
+        // reports whether an expiry was pending.
+        unsafe { SetThreadpoolTimerEx(self.coarse, &raw const ft, 0, window_ms) };
     }
 }
 
@@ -133,12 +145,14 @@ impl Timer for OsTimer {
 /// `ctx` is a static [`Driver`].
 unsafe extern "system" fn on_timer(_: PTP_CALLBACK_INSTANCE, ctx: *mut c_void, _: PTP_TIMER) {
     // SAFETY: per the contract above.
-    unsafe { &*ctx.cast_const().cast::<Driver>() }.fire();
+    let driver = unsafe { &*ctx.cast_const().cast::<Driver>() };
+    contain(|| driver.fire());
 }
 
 /// # Safety
 /// As [`on_timer`].
 unsafe extern "system" fn on_wait(_: PTP_CALLBACK_INSTANCE, ctx: *mut c_void, _: PTP_WAIT, _: u32) {
     // SAFETY: per the contract above.
-    unsafe { &*ctx.cast_const().cast::<Driver>() }.fire();
+    let driver = unsafe { &*ctx.cast_const().cast::<Driver>() };
+    contain(|| driver.fire());
 }

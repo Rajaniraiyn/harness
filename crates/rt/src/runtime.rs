@@ -4,10 +4,12 @@ use std::cell::Cell;
 use std::fmt;
 use std::future::Future;
 use std::marker::PhantomData;
+#[cfg(not(target_vendor = "apple"))]
 use std::num::NonZeroUsize;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
+#[cfg(any(target_os = "linux", target_os = "android"))]
 use std::time::Duration;
 
 use qos::Qos;
@@ -18,11 +20,18 @@ use crate::task::{self, Blocking, JoinHandle, Runnable, Schedule};
 /// Polls in a row a self-waking task gets before yielding its worker.
 const DEFAULT_POLL_BUDGET: u32 = 64;
 /// Wakes one [`batch_wakes`] batch holds before queueing them under one lock.
+#[cfg(not(target_vendor = "apple"))]
 const WAKE_BATCH: usize = 64;
 
-/// Owned async runtime. Dropping it shuts down its workers and cancels queued
-/// tasks; outstanding [`Handle`]s then spawn into a closed runtime (tasks are
-/// cancelled).
+/// Owned async runtime. Dropping it closes the runtime: queued tasks are
+/// cancelled, and so is every other task the next time it is woken (its
+/// future drops, its [`JoinHandle`] resolves as cancelled). Outstanding
+/// [`Handle`]s then spawn into a closed runtime (tasks are cancelled).
+///
+/// A task pending with no wake to come keeps its future until its wakers
+/// drop, and its `JoinHandle` stays pending: cancel such tasks with
+/// [`JoinHandle::abort`]. (Tracking every pending task so shutdown could
+/// reach it costs a shared lock per sleep-and-finish task.)
 pub struct Runtime {
     handle: Handle,
 }
@@ -132,12 +141,14 @@ pub(crate) fn with_current<R>(f: impl FnOnce(&Handle) -> R) -> R {
 }
 
 /// Wakes deferred by [`batch_wakes`] on this thread, all for one runtime.
+#[cfg(not(target_vendor = "apple"))]
 struct WakeBatch {
     handle: Option<Handle>,
     tasks: [Option<Runnable>; WAKE_BATCH],
     len: usize,
 }
 
+#[cfg(not(target_vendor = "apple"))]
 thread_local! {
     /// The open batch of this thread's [`batch_wakes`] call, if any.
     static BATCH: Cell<*mut WakeBatch> = const { Cell::new(ptr::null_mut()) };
@@ -148,7 +159,9 @@ thread_local! {
 /// of up to [`WAKE_BATCH`] under one lane lock instead of one lock per wake.
 /// The batch adapts to the burst: a lone wake is queued when `f` returns, a
 /// burst of thousands costs one lock per 64. Wakes from inside a worker turn
-/// keep using the LIFO slot. Flushed on unwind too.
+/// keep using the LIFO slot. A nested call (timer expiries inside an epoll
+/// batch) joins the open batch. Flushed on unwind too.
+#[cfg(not(target_vendor = "apple"))]
 pub(crate) fn batch_wakes<R>(f: impl FnOnce() -> R) -> R {
     /// Flushes (also on unwind) and restores the previous batch pointer.
     struct Close(*mut WakeBatch, *mut WakeBatch);
@@ -158,6 +171,9 @@ pub(crate) fn batch_wakes<R>(f: impl FnOnce() -> R) -> R {
             unsafe { flush(self.0) };
             BATCH.set(self.1);
         }
+    }
+    if !BATCH.get().is_null() {
+        return f();
     }
     let mut batch = WakeBatch {
         handle: None,
@@ -170,11 +186,20 @@ pub(crate) fn batch_wakes<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// GCD takes one function per task whatever the batch, so batching would
+/// only delay wakes: run `f` as is.
+#[cfg(target_vendor = "apple")]
+#[inline]
+pub(crate) fn batch_wakes<R>(f: impl FnOnce() -> R) -> R {
+    f()
+}
+
 /// Queue `b`'s tasks on their runtime, leaving `b` empty. Wakes the scheduler
 /// triggers meanwhile (a cancelled task's drop waking another) bypass it.
 ///
 /// # Safety
 /// `b` is this thread's open batch.
+#[cfg(not(target_vendor = "apple"))]
 unsafe fn flush(b: *mut WakeBatch) {
     let open = BATCH.replace(ptr::null_mut());
     // SAFETY: per the contract; with `BATCH` cleared nothing else reaches `b`.
@@ -188,7 +213,19 @@ unsafe fn flush(b: *mut WakeBatch) {
     BATCH.set(open);
 }
 
+/// No wake batches on GCD ([`batch_wakes`]): the task queues now.
+#[cfg(target_vendor = "apple")]
+#[inline]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "same shape as the batching version"
+)]
+fn defer(_: &Handle, task: Runnable) -> Option<Runnable> {
+    Some(task)
+}
+
 /// Queue `task` in this thread's open wake batch; returns it if there is none.
+#[cfg(not(target_vendor = "apple"))]
 fn defer(handle: &Handle, task: Runnable) -> Option<Runnable> {
     let b = BATCH.get();
     if b.is_null() {
@@ -319,13 +356,18 @@ impl fmt::Debug for Handle {
 }
 
 /// Intent-oriented builder. Each knob names the OSes that honor it; OS-only
-/// knobs are `cfg`-gated.
+/// knobs are `cfg`-gated (GCD sizes and retires its own workers, so Apple
+/// targets have no sizing knobs).
 #[derive(Debug, Clone)]
 pub struct Builder {
     pub(crate) qos: Qos,
+    #[cfg(not(target_vendor = "apple"))]
     pub(crate) blocking_concurrency: Option<NonZeroUsize>,
+    #[cfg(not(target_vendor = "apple"))]
     pub(crate) worker_floor: Option<NonZeroUsize>,
+    #[cfg(not(target_vendor = "apple"))]
     pub(crate) worker_ceiling: Option<NonZeroUsize>,
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub(crate) idle_timeout: Option<Duration>,
     poll_budget: u32,
     #[cfg(windows)]
@@ -339,9 +381,13 @@ impl Builder {
     pub fn new() -> Self {
         Self {
             qos: Qos::default(),
+            #[cfg(not(target_vendor = "apple"))]
             blocking_concurrency: None,
+            #[cfg(not(target_vendor = "apple"))]
             worker_floor: None,
+            #[cfg(not(target_vendor = "apple"))]
             worker_ceiling: None,
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             idle_timeout: None,
             poll_budget: DEFAULT_POLL_BUDGET,
             #[cfg(windows)]
@@ -359,6 +405,7 @@ impl Builder {
     }
 
     /// Max concurrent blocking jobs (Windows, Linux, Android; GCD autoscales).
+    #[cfg(not(target_vendor = "apple"))]
     #[must_use]
     pub fn blocking_concurrency(mut self, n: NonZeroUsize) -> Self {
         self.blocking_concurrency = Some(n);
@@ -366,13 +413,18 @@ impl Builder {
     }
 
     /// Async workers kept alive while idle (Windows, Linux, Android). Default 0: start lazily.
+    #[cfg(not(target_vendor = "apple"))]
     #[must_use]
     pub fn worker_floor(mut self, n: NonZeroUsize) -> Self {
         self.worker_floor = Some(n);
         self
     }
 
-    /// Max async workers (Windows, Linux, Android). Default: available parallelism.
+    /// Max async workers (Windows, Linux, Android). Default: available
+    /// parallelism. A worker blocked inside a task ([`crate::run`],
+    /// [`Runtime::block_on`]) does not count while it waits, so a stand-in
+    /// can run the tasks it waits for.
+    #[cfg(not(target_vendor = "apple"))]
     #[must_use]
     pub fn worker_ceiling(mut self, n: NonZeroUsize) -> Self {
         self.worker_ceiling = Some(n);
@@ -380,7 +432,8 @@ impl Builder {
     }
 
     /// How long an idle worker above the floor lingers (Linux, Android; the
-    /// Windows pool and GCD manage this themselves).
+    /// Windows pool and GCD retire their own threads).
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[must_use]
     pub fn idle_timeout(mut self, d: Duration) -> Self {
         self.idle_timeout = Some(d);
@@ -462,6 +515,7 @@ mod tests {
     /// Wakes deferred by `batch_wakes` all run: across a batch overflow and
     /// alternating runtimes (each switch flushes).
     #[test]
+    #[cfg(not(target_vendor = "apple"))]
     #[cfg_attr(miri, ignore = "OS thread pool")]
     fn batch_wakes_queues_every_wake() {
         use std::sync::Mutex;

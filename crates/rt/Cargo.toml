@@ -11,6 +11,10 @@ workspace = true
 [package.metadata.kani]
 flags = "--output-format=terse"
 
+[[test]]
+name = "main_renamed"
+harness = false
+
 [dependencies]
 atomic-waker = { workspace = true }
 qos = { workspace = true }

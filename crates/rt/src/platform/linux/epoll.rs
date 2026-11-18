@@ -4,7 +4,11 @@
 //! Registrations are keyed by a slab token (`generation << 32 | index`) in
 //! `epoll_event.u64`, never by fd, so a stale event for a closed / reused fd
 //! can't reach another registration. The timer drivers' timerfds share the
-//! epoll set under reserved tokens at the top of the token space.
+//! epoll set under reserved tokens at the top of the token space, as does an
+//! eventfd for [`launch`] (thread creation in the epoll thread's class).
+//!
+//! Every waker call is [`contain`]ed: one panicking waker neither stops this
+//! thread (every registration's only event source) nor costs other wakes.
 
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -15,12 +19,19 @@ use qos::Qos;
 
 use crate::io::Ready;
 use crate::platform::{Interest, IoSource, RegReady};
+use crate::task::contain;
 
 /// POSIX file descriptor.
 pub(crate) type RawIo = RawFd;
 
-/// The reactor only drains events and calls wakers.
+/// The reactor drains events, calls wakers and creates threads.
 const REACTOR_STACK: usize = 64 << 10;
+/// epoll token of the [`launch`] eventfd (below the timer tokens; slab tokens
+/// never get there).
+const LAUNCH_TOKEN: u64 = u64::MAX - 8;
+
+/// A thread-creating job for the epoll thread.
+pub(super) type Launch = Box<dyn FnOnce() + Send>;
 
 /// One fd in the process epoll set.
 #[derive(Debug)]
@@ -61,6 +72,9 @@ impl Drop for OsIo {
 pub(super) struct Reactor {
     epfd: OwnedFd,
     slab: Mutex<Slab>,
+    /// Signals queued [`launch`] jobs.
+    launch_fd: OwnedFd,
+    launches: Mutex<Vec<Launch>>,
 }
 
 #[derive(Default)]
@@ -109,6 +123,8 @@ pub(super) fn reactor() -> io::Result<&'static Reactor> {
         .get_or_init(Reactor::new)
         .as_ref()
         .map_err(|&e| io::Error::from_raw_os_error(e))?;
+    // Inherits the class of the first caller: one this crate never moved
+    // (pool workers start it before changing theirs; see `pool`).
     START.call_once(|| {
         thread::Builder::new()
             .name("rt-epoll".into())
@@ -119,20 +135,76 @@ pub(super) fn reactor() -> io::Result<&'static Reactor> {
     Ok(r)
 }
 
+/// Run `job` (which creates a thread) on the epoll thread, so the new thread
+/// starts in its class rather than the caller's. Returns `job` if there is
+/// no epoll thread to run it.
+pub(super) fn launch(job: Launch) -> Result<(), Launch> {
+    let Ok(r) = reactor() else {
+        return Err(job);
+    };
+    r.launches
+        .lock()
+        .expect("rt: epoll launch lock poisoned")
+        .push(job);
+    let one = 1u64.to_ne_bytes();
+    // SAFETY: writes 8 bytes from a local to our eventfd. It only fails when
+    // the counter is about to overflow, i.e. when a wake is pending anyway.
+    let _ = unsafe { libc::write(r.launch_fd.as_raw_fd(), one.as_ptr().cast(), one.len()) };
+    Ok(())
+}
+
 impl Reactor {
     fn new() -> Result<Self, i32> {
+        let last_err = || {
+            io::Error::last_os_error()
+                .raw_os_error()
+                .unwrap_or(libc::EIO)
+        };
         // SAFETY: plain syscall; result checked.
         let fd = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
         if fd < 0 {
-            return Err(io::Error::last_os_error()
-                .raw_os_error()
-                .unwrap_or(libc::EIO));
+            return Err(last_err());
         }
-        Ok(Self {
-            // SAFETY: fresh fd we own.
-            epfd: unsafe { OwnedFd::from_raw_fd(fd) },
+        // SAFETY: fresh fd we own.
+        let epfd = unsafe { OwnedFd::from_raw_fd(fd) };
+        // SAFETY: plain syscall; result checked.
+        let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+        if fd < 0 {
+            return Err(last_err());
+        }
+        let r = Self {
+            epfd,
             slab: Mutex::new(Slab::default()),
-        })
+            // SAFETY: fresh fd we own.
+            launch_fd: unsafe { OwnedFd::from_raw_fd(fd) },
+            launches: Mutex::new(Vec::new()),
+        };
+        let events = (libc::EPOLLIN | libc::EPOLLET) as u32;
+        r.ctl(libc::EPOLL_CTL_ADD, fd, events, LAUNCH_TOKEN)
+            .map_err(|e| e.raw_os_error().unwrap_or(libc::EIO))?;
+        Ok(r)
+    }
+
+    /// Run the queued [`launch`] jobs.
+    fn run_launches(&self) {
+        let mut buf = [0u8; 8];
+        // SAFETY: drain the counter of our nonblocking eventfd into a local buffer.
+        let _ = unsafe {
+            libc::read(
+                self.launch_fd.as_raw_fd(),
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+            )
+        };
+        let jobs = std::mem::take(
+            &mut *self
+                .launches
+                .lock()
+                .expect("rt: epoll launch lock poisoned"),
+        );
+        for job in jobs {
+            contain(job);
+        }
     }
 
     fn slab(&self) -> MutexGuard<'_, Slab> {
@@ -154,6 +226,7 @@ impl Reactor {
         let mut events = [libc::epoll_event { events: 0, u64: 0 }; 64];
         let mut fire: Vec<(Arc<RegReady>, u8)> = Vec::new();
         let mut timers: Vec<usize> = Vec::new();
+        let mut launches = false;
         loop {
             // SAFETY: valid epfd; buffer length matches `maxevents`.
             let n = unsafe {
@@ -176,7 +249,9 @@ impl Reactor {
                 let slab = self.slab();
                 for ev in &events[..n as usize] {
                     let (token, bits) = (ev.u64, ev.events);
-                    if let Some(i) = super::timerfd::driver_index(token) {
+                    if token == LAUNCH_TOKEN {
+                        launches = true;
+                    } else if let Some(i) = super::timerfd::driver_index(token) {
                         timers.push(i);
                     } else if let Some(r) = slab.get(token) {
                         fire.push((Arc::clone(r), events_to_ready(bits)));
@@ -187,12 +262,15 @@ impl Reactor {
             // lock per batch of woken tasks, not per event.
             crate::runtime::batch_wakes(|| {
                 for i in timers.drain(..) {
-                    super::timerfd::expired(i);
+                    contain(|| super::timerfd::expired(i));
                 }
                 for (r, bits) in fire.drain(..) {
-                    r.mark(bits, 0);
+                    contain(|| r.mark(bits, 0));
                 }
             });
+            if std::mem::take(&mut launches) {
+                self.run_launches();
+            }
         }
     }
 }

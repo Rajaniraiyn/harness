@@ -63,8 +63,9 @@ impl Scheduler for OsScheduler {
 }
 
 extern "C" fn run_turn(ctx: *mut c_void) {
+    // GCD grows its pool when a worker blocks: no stand-in needed.
     // SAFETY: `ctx` came from `Runnable::into_raw` in `submit`; GCD calls this once.
-    crate::task::run_turn(unsafe { Runnable::from_raw(ctx) });
+    crate::task::run_turn(unsafe { Runnable::from_raw(ctx) }, None);
 }
 
 extern "C" fn run(ctx: *mut c_void) {

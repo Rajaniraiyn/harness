@@ -7,10 +7,15 @@
 //! for the entry with the earliest latest-acceptable instant (`deadline +
 //! leeway`), so a new sleep makes a syscall only when it moves that instant
 //! earlier, and nearby sleeps share one expiry. On expiry the driver wakes
-//! every entry whose deadline passed and re-arms for the next; an early OS
-//! fire just re-arms. With no sleeps the alarm stays disarmed: zero idle
-//! wakeups. The stored [`Instant`] is the single source of truth for "has the
-//! deadline passed?".
+//! every entry whose deadline passed and re-arms for the next ([`next_alarm`]:
+//! the earliest latest-acceptable instant, which a later deadline with less
+//! leeway can hold); an early OS fire just re-arms. With no sleeps the alarm
+//! stays disarmed: zero idle wakeups. The stored [`Instant`] is the single
+//! source of truth for "has the deadline passed?".
+//!
+//! Wakers are cloned, dropped and woken outside the shard locks (their code
+//! may touch the driver), and each wake is [`contain`]ed: a panicking waker
+//! costs only its own wake, never the rest of an expiry or the OS callback.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -24,6 +29,7 @@ use std::time::{Duration, Instant};
 use qos::Qos;
 
 use crate::platform::{self, Timer as _};
+use crate::task::contain;
 
 /// ~30 years: stands in for "never" when `now + duration` overflows.
 const FAR_FUTURE: Duration = Duration::from_hours(24 * 365 * 30);
@@ -83,6 +89,39 @@ pub(crate) struct Arm {
 }
 
 type Key = (Instant, u64);
+
+/// Entries one shard's [`next_alarm`] scan visits per expiry.
+const SCAN: usize = 16;
+
+/// Fold `entries` (`(deadline, latest)` pairs in deadline order, `latest >=
+/// deadline`) into `acc`, the alarm window `(start, by)`: `by` is no later
+/// than any entry's latest acceptable instant, `start` the deadline of the
+/// entry that sets it (firing no earlier lets earlier entries share the
+/// expiry, each still within its own leeway). Stops at the first deadline at
+/// or past `by` (no later entry can beat it). After `budget` entries it stops
+/// early and settles for the next entry's deadline, which bounds every
+/// unvisited entry's latest instant from below: a dense cluster then fires a
+/// little earlier instead of costing a long scan per expiry.
+pub(crate) fn next_alarm<T: Ord + Copy>(
+    mut acc: Option<(T, T)>,
+    entries: impl IntoIterator<Item = (T, T)>,
+    mut budget: usize,
+) -> Option<(T, T)> {
+    for (deadline, latest) in entries {
+        if acc.is_some_and(|(_, by)| deadline >= by) {
+            break;
+        }
+        let latest = if budget == 0 { deadline } else { latest };
+        if acc.is_none_or(|(_, by)| latest < by) {
+            acc = Some((deadline, latest));
+        }
+        if budget == 0 {
+            break;
+        }
+        budget -= 1;
+    }
+    acc
+}
 
 /// Lock shards per driver: inserts from different threads rarely contend.
 const SHARDS: usize = 16;
@@ -171,15 +210,18 @@ impl Driver {
 
     /// This driver's OS alarm, if a sleep created it.
     #[cfg_attr(
-        not(any(target_os = "linux", target_os = "android")),
-        expect(dead_code, reason = "only the epoll reactor looks alarms up")
+        not(any(target_os = "linux", target_os = "android", all(test, windows))),
+        expect(
+            dead_code,
+            reason = "only the epoll reactor (and Windows tests) look alarms up"
+        )
     )]
     pub(crate) fn alarm(&self) -> Option<&platform::OsTimer> {
         self.alarm.get()
     }
 
     /// Make the alarm fire by `deadline + leeway` (no-op if it already will).
-    fn arm_by(&'static self, deadline: Instant, leeway: Duration, now: Instant) {
+    fn arm_by(&'static self, deadline: Instant, leeway: Duration) {
         let latest = nanos(deadline.checked_add(leeway).unwrap_or(deadline));
         if latest >= self.armed.load(Ordering::SeqCst) {
             return;
@@ -187,12 +229,15 @@ impl Driver {
         let _arming = self.arming.lock().expect("rt: timer lock poisoned");
         if latest < self.armed.load(Ordering::SeqCst) {
             self.armed.store(latest, Ordering::SeqCst);
-            self.alarm
-                .get_or_init(|| platform::OsTimer::new(self, self.qos))
-                .arm(Arm {
-                    delay: deadline.saturating_duration_since(now),
-                    leeway,
-                });
+            let alarm = self
+                .alarm
+                .get_or_init(|| platform::OsTimer::new(self, self.qos));
+            // Read the clock last: waiting for the lock or scanning shards
+            // must not push the expiry back.
+            alarm.arm(Arm {
+                delay: deadline.saturating_duration_since(Instant::now()),
+                leeway,
+            });
         }
     }
 
@@ -204,30 +249,34 @@ impl Driver {
         deadline: Instant,
         waker: &Waker,
     ) -> Key {
-        let now = Instant::now();
-        let leeway = self.slack.leeway(deadline.saturating_duration_since(now));
-        let key = {
+        let leeway = self
+            .slack
+            .leeway(deadline.saturating_duration_since(Instant::now()));
+        let waker = waker.clone();
+        let (key, replaced) = {
             let mut s = self.shard(shard);
-            let id = if let Some(k) = old {
-                s.timers.remove(&k);
-                k.1
+            let (id, replaced) = if let Some(k) = old {
+                (k.1, s.timers.remove(&k))
             } else {
                 s.next_id += 1;
-                s.next_id
+                (s.next_id, None)
             };
             let key = (deadline, id);
-            s.timers.insert(key, (waker.clone(), leeway));
-            key
+            s.timers.insert(key, (waker, leeway));
+            (key, replaced)
         };
-        self.arm_by(deadline, leeway, now);
+        // Outside the lock: a waker's drop may touch the driver.
+        drop(replaced);
+        self.arm_by(deadline, leeway);
         key
     }
 
     /// Point a pending entry at a new waker.
-    fn set_waker(&self, shard: usize, key: Key, waker: &Waker) {
+    fn set_waker(&self, shard: usize, key: Key, mut waker: Waker) {
         if let Some(e) = self.shard(shard).timers.get_mut(&key) {
-            e.0.clone_from(waker);
+            std::mem::swap(&mut e.0, &mut waker);
         }
+        // The old waker drops here, outside the lock.
     }
 
     #[cfg(test)]
@@ -236,7 +285,9 @@ impl Driver {
     }
 
     fn remove(&self, shard: usize, key: Key) {
-        self.shard(shard).timers.remove(&key);
+        let removed = self.shard(shard).timers.remove(&key);
+        // Outside the lock: a waker's drop may touch the driver.
+        drop(removed);
     }
 
     /// The OS alarm expired: wake every passed deadline, re-arm for the next.
@@ -250,7 +301,7 @@ impl Driver {
         self.armed.store(u64::MAX, Ordering::SeqCst);
         let now = Instant::now();
         let mut due = Vec::new();
-        let mut next: Option<(Instant, Duration)> = None;
+        let mut next: Option<(Instant, Instant)> = None;
         for i in 0..shards_in_use() {
             let mut s = self.shard(i);
             while let Some(e) = s.timers.first_entry() {
@@ -259,17 +310,17 @@ impl Driver {
                 }
                 due.push(e.remove().0);
             }
-            if let Some((&(d, _), &(_, l))) = s.timers.first_key_value()
-                && next.is_none_or(|(nd, nl)| d + l < nd + nl)
-            {
-                next = Some((d, l));
-            }
+            let entries = s
+                .timers
+                .iter()
+                .map(|(&(d, _), &(_, l))| (d, d.checked_add(l).unwrap_or(d)));
+            next = next_alarm(next, entries, SCAN);
         }
-        if let Some((deadline, leeway)) = next {
-            self.arm_by(deadline, leeway, now);
+        if let Some((start, by)) = next {
+            self.arm_by(start, by.saturating_duration_since(start));
         }
         // Outside the locks: wakers may poll inline and touch the driver.
-        crate::runtime::batch_wakes(|| due.into_iter().for_each(Waker::wake));
+        crate::runtime::batch_wakes(|| due.into_iter().for_each(|w| contain(|| w.wake())));
     }
 }
 
@@ -356,7 +407,7 @@ impl Future for Sleep {
         if let Some(e) = &mut this.entry {
             if !e.waker.will_wake(cx.waker()) {
                 e.waker.clone_from(cx.waker());
-                e.driver.set_waker(e.shard, e.key, &e.waker);
+                e.driver.set_waker(e.shard, e.key, e.waker.clone());
             }
         } else {
             let driver = &DRIVERS[crate::runtime::current_qos() as usize];
@@ -439,6 +490,46 @@ mod checks {
         Qos::UserInteractive,
     ];
 
+    /// [`next_alarm`] over `(deadline, leeway)` entries sorted by deadline,
+    /// split into two shards at `split`: a window ending no later than any
+    /// entry's latest instant, exactly at the earliest one when `budget`
+    /// covers the entries.
+    pub(super) fn next_alarm_exact(entries: &[(u8, u8)], split: usize, budget: usize) {
+        let pairs = |es: &[(u8, u8)]| {
+            es.iter()
+                .map(|&(d, l)| (u16::from(d), u16::from(d) + u16::from(l)))
+                .collect::<Vec<_>>()
+        };
+        let (a, b) = entries.split_at(split.min(entries.len()));
+        let mut a = pairs(a);
+        let mut b = pairs(b);
+        a.sort_unstable();
+        b.sort_unstable();
+        let got = next_alarm(
+            next_alarm(None, a.iter().copied(), budget),
+            b.iter().copied(),
+            budget,
+        );
+        let all = pairs(entries);
+        let want = all
+            .iter()
+            .map(|e| e.0)
+            .min()
+            .zip(all.iter().map(|e| e.1).min());
+        let (Some((start, by)), Some((first, want_by))) = (got, want) else {
+            assert_eq!(got, want, "empty iff no entries");
+            return;
+        };
+        assert!(
+            first <= start && start <= by,
+            "window after the first deadline"
+        );
+        assert!(by <= want_by, "never later than any entry allows");
+        if budget >= entries.len() {
+            assert_eq!(by, want_by, "exact within budget");
+        }
+    }
+
     pub(super) fn leeway_bounds(qos: Qos, delay: Duration) {
         let slack = Slack::of(qos);
         let l = slack.leeway(delay);
@@ -466,6 +557,14 @@ mod verify {
         );
         let qos = checks::CLASSES[kani::any::<usize>() % checks::CLASSES.len()];
         checks::leeway_bounds(qos, delay);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn next_alarm_exact() {
+        let entries: [(u8, u8); 4] = kani::any();
+        let n = kani::any::<usize>() % 5;
+        checks::next_alarm_exact(&entries[..n], kani::any(), kani::any::<usize>() % 5);
     }
 
     #[kani::proof]
@@ -513,6 +612,121 @@ mod tests {
             Duration::from_millis(1) / 2,
             "frame-paced"
         );
+    }
+
+    #[test]
+    fn next_alarm_exact() {
+        // An earlier deadline with more leeway must not hide a later, tighter one.
+        assert_eq!(
+            next_alarm(None, [(10, 110), (20, 20), (200, 200)], SCAN),
+            Some((20, 20)),
+            "tighter later entry"
+        );
+        assert_eq!(next_alarm::<u8>(None, [], SCAN), None, "empty");
+        assert_eq!(
+            next_alarm(None, [(10, 110), (20, 90), (30, 30)], 1),
+            Some((20, 20)),
+            "budget spent: settle for the next deadline"
+        );
+        let vals = [0u8, 1, 5, 9];
+        for a in vals {
+            for b in vals {
+                for c in vals {
+                    for d in vals {
+                        for split in 0..=4 {
+                            for budget in 0..=4 {
+                                let es = [(a, b), (c, d), (b, a), (d, c)];
+                                checks::next_alarm_exact(&es, split, budget);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// A waker whose drop polls another sleep on the same shard: dropped
+    /// outside the shard lock, so this neither deadlocks nor poisons it.
+    #[test]
+    #[cfg_attr(miri, ignore = "OS timers")]
+    fn reentrant_waker_drop() {
+        struct Reenter;
+        #[expect(clippy::manual_noop_waker, reason = "its drop is the point")]
+        impl std::task::Wake for Reenter {
+            fn wake(self: std::sync::Arc<Self>) {}
+        }
+        impl Drop for Reenter {
+            fn drop(&mut self) {
+                let mut s = sleep(Duration::from_secs(3600));
+                let _ = Pin::new(&mut s).poll(&mut Context::from_waker(Waker::noop()));
+            }
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut s = sleep(Duration::from_secs(3600));
+            let reenter = Waker::from(std::sync::Arc::new(Reenter));
+            assert!(
+                Pin::new(&mut s)
+                    .poll(&mut Context::from_waker(&reenter))
+                    .is_pending(),
+                "armed"
+            );
+            drop(reenter);
+            // Replaces (drops) the driver's copy: the last `Reenter` reference.
+            assert!(
+                Pin::new(&mut s)
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending(),
+                "still armed"
+            );
+            drop(s);
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("waker drop re-entering the driver deadlocked");
+    }
+
+    /// A panicking waker costs only its own wake: the rest of the expiry is
+    /// delivered and the alarm keeps working.
+    #[test]
+    #[cfg_attr(miri, ignore = "OS timers")]
+    fn panicking_waker_spares_the_rest() {
+        struct Boom;
+        impl std::task::Wake for Boom {
+            fn wake(self: std::sync::Arc<Self>) {
+                panic!("waker panicked (expected by this test)");
+            }
+        }
+        let at = Instant::now() + Duration::from_millis(20);
+        let (mut a, mut b, mut c) = (sleep_until(at), sleep_until(at), sleep_until(at));
+        let boom = Waker::from(std::sync::Arc::new(Boom));
+        let me = crate::task::ThreadWaker::current();
+        me.take();
+        let ok = Waker::from(std::sync::Arc::clone(&me));
+        assert!(
+            Pin::new(&mut a)
+                .poll(&mut Context::from_waker(&boom))
+                .is_pending(),
+            "a"
+        );
+        assert!(
+            Pin::new(&mut b)
+                .poll(&mut Context::from_waker(&ok))
+                .is_pending(),
+            "b"
+        );
+        assert!(
+            Pin::new(&mut c)
+                .poll(&mut Context::from_waker(&boom))
+                .is_pending(),
+            "c"
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !me.take() {
+            assert!(Instant::now() < deadline, "wake lost to a panicking waker");
+            std::thread::park_timeout(Duration::from_millis(10));
+        }
+        crate::run(sleep(Duration::from_millis(2)));
     }
 
     /// `Duration::MAX` must not panic and must not elapse.

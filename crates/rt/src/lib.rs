@@ -13,6 +13,25 @@
 //! }
 //! ```
 //!
+//! Signature parts the entry cannot honor are compile errors, not dropped:
+//!
+//! ```compile_fail
+//! #[rt::main]
+//! async unsafe fn main() {}
+//! ```
+//!
+//! ```compile_fail
+//! #[rt::main]
+//! async fn main<T>() {}
+//! ```
+//!
+//! # Panics
+//!
+//! A task's panic resumes in whoever awaits its [`JoinHandle`]; a panicking
+//! waker inside an OS callback is contained there (reported by the panic
+//! hook; other wakes still run). Both need unwinding: built with
+//! `panic = "abort"` (this workspace's release profile), any panic aborts.
+//!
 //! # Backends
 //!
 //! | OS | Scheduler | I/O + timer alarm |
@@ -147,9 +166,10 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "OS thread pool")]
     fn many_spawns_complete() {
-        let rt = Builder::new()
-            .worker_ceiling(std::num::NonZeroUsize::MIN.saturating_add(1))
-            .build();
+        let rt = Builder::new();
+        #[cfg(not(target_vendor = "apple"))]
+        let rt = rt.worker_ceiling(std::num::NonZeroUsize::MIN.saturating_add(1));
+        let rt = rt.build();
         let sum = rt.block_on(async {
             let hs: Vec<_> = (0..1000u64).map(|i| spawn(async move { i })).collect();
             let mut sum = 0;

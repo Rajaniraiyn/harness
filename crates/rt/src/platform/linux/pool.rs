@@ -14,8 +14,18 @@
 //! Power: workers at the floor block untimed; workers above it wait at most
 //! `idle_timeout` once, then exit — no periodic wakeups when idle, no
 //! spinning. The default ceiling is `available_parallelism` (cgroup CPU quota
-//! and affinity aware). Workers apply the runtime `Qos` once at start (timer
-//! slack / nice / `SCHED_IDLE` mapping lives in `qos`).
+//! and affinity aware); a worker blocked inside a task (`rt::run` in a task)
+//! does not count against it while it waits, so a stand-in can run what it
+//! waits for. Workers apply the runtime `Qos` once at start (timer slack /
+//! nice / `SCHED_IDLE` mapping lives in `qos`).
+//!
+//! Class inheritance: a new thread inherits its creator's nice value, policy
+//! and timer slack, and an unprivileged thread cannot raise them back. So the
+//! shared epoll thread starts before any worker changes its class, and a
+//! worker this crate moved to another class (a `Background` task waking a
+//! `Default` runtime, say) has the epoll thread create the new worker
+//! instead of creating it in its own class. Threads the application lowered
+//! itself still pass their class on to threads they create.
 //!
 //! Why not work stealing: the task state machine already coalesces wakes (a
 //! task is queued at most once), the LIFO slot keeps handoffs on-thread, and
@@ -31,6 +41,7 @@ use qos::Qos;
 
 use crate::platform::{Builder, Runnable, Scheduler};
 use crate::queue::{Origin, Pace, Ramp, RunQueue};
+use crate::task::WorkerPool;
 
 const DEFAULT_IDLE: Duration = Duration::from_secs(10);
 const DEFAULT_BLOCKING_MAX: usize = 512;
@@ -125,6 +136,8 @@ struct State {
     threads: usize,
     /// Workers blocked in `cvar`.
     idle: usize,
+    /// Workers blocked inside a task (not counted against the ceiling).
+    blocked: usize,
     /// Notifies sent but not yet consumed (`<= idle`).
     wakeups: usize,
     /// Threads started that have not reached the queue yet.
@@ -186,7 +199,7 @@ impl Pool {
             s.wakeups += 1;
             drop(s);
             self.cvar.notify_one();
-        } else if s.threads < self.cfg.max {
+        } else if s.threads - s.blocked < self.cfg.max {
             s.threads += 1;
             s.spawning += 1;
             drop(s);
@@ -194,8 +207,28 @@ impl Pool {
         }
     }
 
+    /// Start a worker counted by [`signal`](Self::signal), in a thread whose
+    /// class this crate left alone (see the module docs).
     fn spawn_worker(self: &Arc<Self>) {
+        let qos = self.cfg.qos;
+        if qos != Qos::Default {
+            // Before any worker leaves the creator's class.
+            let _ = super::epoll::reactor();
+        }
         let pool = Arc::clone(self);
+        let start = move || pool.start_worker();
+        match qos::current() {
+            Some(here) if here != Qos::Default && here != qos => {
+                if let Err(start) = super::epoll::launch(Box::new(start)) {
+                    start();
+                }
+            }
+            _ => start(),
+        }
+    }
+
+    fn start_worker(self: Arc<Self>) {
+        let pool = Arc::clone(&self);
         let spawned = thread::Builder::new()
             .name(self.cfg.name.into())
             .stack_size(WORKER_STACK)
@@ -220,9 +253,9 @@ impl Pool {
         let mut s = self.lock();
         s.spawning -= 1;
         loop {
-            // A fair share among the workers awake now (not the ceiling).
+            // A fair share among the workers running now (not the ceiling).
             let workers = match self.cfg.kind {
-                Kind::Async => s.threads - s.idle,
+                Kind::Async => s.threads - s.idle - s.blocked,
                 Kind::Blocking => usize::MAX, // a share of one
             };
             let batch = pace.take(&mut s.queue, workers);
@@ -233,7 +266,7 @@ impl Pool {
                 for task in batch.into_iter().flatten() {
                     n += 1;
                     match self.cfg.kind {
-                        Kind::Async => crate::task::run_turn(task),
+                        Kind::Async => crate::task::run_turn(task, Some(self)),
                         Kind::Blocking => task.run(),
                     }
                 }
@@ -273,6 +306,19 @@ impl Pool {
         };
         self.cvar.notify_all();
         drop(queued); // cancel outside the lock: task drops may re-enter `push`
+    }
+}
+
+impl WorkerPool for Arc<Pool> {
+    fn block(&self) {
+        let mut s = self.lock();
+        s.blocked += 1;
+        // A backlog this worker would have drained gets a stand-in.
+        self.signal(s);
+    }
+
+    fn unblock(&self) {
+        self.lock().blocked -= 1;
     }
 }
 
@@ -349,6 +395,31 @@ mod tests {
             );
             thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    /// A `Background` worker waking work onto a `Default` pool does not pass
+    /// its class to the worker that starts for it (an unprivileged thread
+    /// could never raise it back).
+    #[test]
+    fn workers_do_not_inherit_a_lowered_creator() {
+        // SAFETY: plain syscall on the calling thread (Linux nice is per thread).
+        let nice = || unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
+        let base = thread::spawn(nice).join().expect("baseline thread");
+        let background = Pool::new(Config {
+            name: "rt-test-bg",
+            floor: 0,
+            max: 1,
+            idle: Duration::from_secs(1),
+            qos: Qos::Background,
+            kind: Kind::Async,
+        });
+        let default = pool(1, Duration::from_secs(1));
+        let (lowered, started) = crate::run(spawn(&background, async move {
+            let started = crate::run(spawn(&default, async move { nice() }));
+            (nice(), started)
+        }));
+        assert_ne!(lowered, base, "background worker lowered");
+        assert_eq!(started, base, "default worker kept the neutral class");
     }
 
     #[test]

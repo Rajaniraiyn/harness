@@ -2,8 +2,13 @@
 //! (Linux) utilization clamp, all from one per-class table ([`knobs`]).
 //!
 //! Linux: one `sched_setattr` sets policy + nice + `uclamp` max atomically.
-//! Android: `setpriority(PRIO_PROCESS, tid, band)` like `Process.setThreadPriority`
-//! (the framework steers policy and `uclamp` through cgroups, so those are left alone).
+//! Android: `setpriority(PRIO_PROCESS, tid, band)` plus timer slack. That is
+//! narrower than `Process.setThreadPriority`, which also moves the thread
+//! between scheduling groups (cgroups / task profiles steering CPU sets,
+//! policy and `uclamp`): from native code those stay as the framework set them.
+//!
+//! New threads inherit the creator's nice value, policy and timer slack, so a
+//! thread lowered here passes its class on to every thread it creates.
 //!
 //! Raising priority (lower nice, leaving `SCHED_IDLE`) needs `CAP_SYS_NICE` or a
 //! permissive `RLIMIT_NICE`; otherwise the kernel returns `EPERM`, which is
@@ -86,9 +91,10 @@ fn set_sched(k: Knobs) -> io::Result<()> {
     /// Set once the kernel rejects `uclamp` (pre-5.3 or `CONFIG_UCLAMP_TASK=n`).
     static NO_UCLAMP: AtomicBool = AtomicBool::new(false);
 
-    let call = |attr: &SchedAttr| {
-        // SAFETY: pid 0 = calling thread; `attr` is a valid sched_attr of `attr.size` bytes.
-        check(unsafe { libc::syscall(libc::SYS_sched_setattr, 0, &raw const *attr, 0) })
+    let call = |attr: &mut SchedAttr| {
+        // SAFETY: pid 0 = calling thread; `attr` is a writable sched_attr of
+        // `attr.size` bytes. The kernel can write the supported size on E2BIG.
+        check(unsafe { libc::syscall(libc::SYS_sched_setattr, 0, &raw mut *attr, 0) })
     };
     let mut attr = SchedAttr {
         size: size_of::<SchedAttr>() as u32,
@@ -99,15 +105,21 @@ fn set_sched(k: Knobs) -> io::Result<()> {
     if !NO_UCLAMP.load(Ordering::Relaxed) {
         attr.flags = libc::SCHED_FLAG_UTIL_CLAMP_MAX as u64;
         attr.util_max = k.util_max;
-        match call(&attr) {
-            Err(e) if matches!(e.raw_os_error(), Some(libc::EINVAL | libc::EOPNOTSUPP)) => {
+        match call(&mut attr) {
+            Err(e)
+                if matches!(
+                    e.raw_os_error(),
+                    Some(libc::E2BIG | libc::EINVAL | libc::EOPNOTSUPP)
+                ) =>
+            {
                 NO_UCLAMP.store(true, Ordering::Relaxed);
-                attr.flags = 0;
             }
             res => return res,
         }
     }
-    call(&attr)
+    attr.size = std::mem::offset_of!(SchedAttr, util_min) as u32;
+    attr.flags = 0;
+    call(&mut attr)
 }
 
 #[cfg(target_os = "android")]

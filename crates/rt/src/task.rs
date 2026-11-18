@@ -19,7 +19,13 @@
 //! task (a newer offer pushes the older one to the OS queue, so fan-out still
 //! scales across the pool), a turn runs at most [`TURN_BUDGET`] slot tasks
 //! before handing the rest back, and a worker that parks hands its slot back
-//! first ([`ThreadWaker::wait`]).
+//! first ([`ThreadWaker::wait`]) and tells its pool ([`WorkerPool`]), which
+//! may start a stand-in so a task blocking on its own child cannot deadlock.
+//!
+//! Cancellation: [`JoinHandle::abort`] sets the `ABORT` bit and wakes the
+//! task through its own scheduler, so the future always drops where it is
+//! polled (a `LocalSet` task on its thread); the next claim or re-poll sees
+//! the bit and completes the task as cancelled. Free unless used.
 
 use std::any::Any;
 use std::cell::{self, RefCell, UnsafeCell};
@@ -56,6 +62,8 @@ mod state {
     pub(super) const COMPLETE: u32 = 4;
     /// A `JoinHandle` is alive.
     pub(super) const JOIN: u32 = 0b1000;
+    /// [`JoinHandle::abort`](super::JoinHandle::abort) asked to cancel (sticky).
+    pub(super) const ABORT: u32 = 0b1_0000;
 
     #[inline]
     pub(super) const fn phase(s: u32) -> u32 {
@@ -113,7 +121,17 @@ mod state {
     }
 }
 
-use state::{COMPLETE, JOIN, RUNNING, SCHEDULED, phase};
+use state::{ABORT, COMPLETE, JOIN, RUNNING, SCHEDULED, phase};
+
+/// Run `f`, an OS callback body or a waker call inside one: a panic stops
+/// here instead of unwinding into the OS (a non-unwinding ABI) or killing the
+/// shared thread that delivers every other notification. The panic hook has
+/// already reported it, and there is no caller to hand it to. Costs nothing
+/// unless something panics (release builds abort on panic anyway).
+#[inline]
+pub(crate) fn contain(f: impl FnOnce()) {
+    let _ = panic::catch_unwind(AssertUnwindSafe(f));
+}
 
 /// Where a task goes when it becomes runnable.
 pub(crate) trait Schedule: Send + Sync + 'static {
@@ -151,6 +169,8 @@ struct VTable {
     take: unsafe fn(NonNull<Header>, *mut ()),
     /// Consume one reference: [`Schedule::requeue`] the task.
     requeue: unsafe fn(NonNull<Header>),
+    /// Borrow one reference: wake the task.
+    wake: unsafe fn(NonNull<Header>),
     /// Release one reference.
     drop_ref: unsafe fn(NonNull<Header>),
 }
@@ -192,6 +212,7 @@ impl<F: Future + 'static, S: Schedule> Cell<F, S> {
         cancel: Self::cancel,
         take: Self::take,
         requeue: Self::requeue,
+        wake: Self::wake_raw,
         drop_ref: Self::drop_ref,
     };
 
@@ -243,8 +264,11 @@ impl<F: Future + 'static, S: Schedule> Cell<F, S> {
     unsafe fn complete(&self, out: Outcome<F::Output>) {
         // SAFETY: per the contract.
         let stage = unsafe { self.stage() };
-        let future = mem::replace(stage, Stage::Taken);
-        let _ = panic::catch_unwind(AssertUnwindSafe(move || drop(future)));
+        let _ = panic::catch_unwind(AssertUnwindSafe(|| {
+            // SAFETY: the stage stays at this address. `set` drops its pinned
+            // future in place before replacing the variant.
+            unsafe { Pin::new_unchecked(&mut *stage) }.set(Stage::Taken);
+        }));
         *stage = Stage::Done(out);
         let prev = self
             .update(|s| Some(state::complete(s)))
@@ -254,7 +278,8 @@ impl<F: Future + 'static, S: Schedule> Cell<F, S> {
             let out = mem::replace(stage, Stage::Taken);
             let _ = panic::catch_unwind(AssertUnwindSafe(move || drop(out)));
         } else {
-            self.header.join.wake();
+            // The joiner's waker is arbitrary code, often on an OS callback.
+            contain(|| self.header.join.wake());
         }
     }
 
@@ -265,8 +290,11 @@ impl<F: Future + 'static, S: Schedule> Cell<F, S> {
             // SAFETY: we hold a reference (`this`).
             return unsafe { Self::cancel(ptr) };
         }
-        if this.update(state::claim).is_err() {
-            return;
+        match this.update(state::claim) {
+            Err(_) => return,
+            // SAFETY: we own RUNNING.
+            Ok(prev) if prev & ABORT != 0 => return unsafe { this.complete(Err(None)) },
+            Ok(_) => {}
         }
         let _enter = this.sched.handle().map(Handle::enter_guard);
         // Borrow our reference as the waker; never dropped.
@@ -295,6 +323,8 @@ impl<F: Future + 'static, S: Schedule> Cell<F, S> {
                         .unwrap_or_else(|s| s);
                     match phase(prev) {
                         RUNNING => return,
+                        // Still ours (`NOTIFIED → RUNNING`): aborted meanwhile?
+                        _ if budget > 0 && prev & ABORT != 0 => Err(None),
                         _ if budget > 0 => continue,
                         // Spent: re-queue. `this` outlives the call, keeping `sched` alive.
                         _ => return this.sched.requeue(Runnable(Self::raw(Arc::clone(&this)))),
@@ -334,6 +364,12 @@ impl<F: Future + 'static, S: Schedule> Cell<F, S> {
         // `sched` alive while the queued copy may already run elsewhere.
         let this = unsafe { Self::from_raw(ptr) };
         this.sched.requeue(Runnable(Self::raw(Arc::clone(&this))));
+    }
+
+    unsafe fn wake_raw(ptr: NonNull<Header>) {
+        // SAFETY: borrows the caller's reference (never dropped here).
+        let this = ManuallyDrop::new(unsafe { Self::from_raw(ptr) });
+        Wake::wake_by_ref(&*this);
     }
 
     unsafe fn drop_ref(ptr: NonNull<Header>) {
@@ -431,6 +467,9 @@ impl fmt::Debug for Runnable {
 /// `.await` yields the task's output. If the task panicked, the panic is
 /// resumed in the awaiting task; if it was cancelled (its runtime shut down),
 /// awaiting panics. Polling again after `Ready` panics.
+///
+/// Panics only reach the handle in unwinding builds. With `panic = "abort"`
+/// (this workspace's release profile) a panicking task aborts the process.
 #[must_use = "dropping a JoinHandle detaches the task; `.await` it for the output"]
 pub struct JoinHandle<T> {
     raw: NonNull<Header>,
@@ -448,6 +487,19 @@ impl<T> JoinHandle<T> {
     fn header(&self) -> &Header {
         // SAFETY: we hold a reference until drop.
         unsafe { self.raw.as_ref() }
+    }
+
+    /// Cancel the task: it completes as cancelled (awaiting this handle then
+    /// panics) unless it already finished. Its future is dropped by its own
+    /// scheduler, so by a worker or the owning `LocalSet` thread, after any
+    /// poll in progress returns. Cancelling a task of a dropped runtime
+    /// drops its future right here (closed runtimes queue nothing).
+    pub fn abort(&self) {
+        let prev = self.header().state.fetch_or(ABORT, Ordering::AcqRel);
+        if phase(prev) != COMPLETE {
+            // SAFETY: we hold a reference; `wake` only borrows it.
+            unsafe { (self.header().vtable.wake)(self.raw) };
+        }
     }
 
     /// `true` once the task finished (completed, panicked, or was cancelled).
@@ -524,6 +576,16 @@ where
 // Worker turns (LIFO slot)
 // ---------------------------------------------------------------------------
 
+/// The pool whose worker runs a turn. Told when that worker blocks inside it
+/// (a task calling [`crate::run`] or `block_on`) and when it resumes, so the
+/// pool can let a stand-in consumer past its ceiling meanwhile.
+pub(crate) trait WorkerPool {
+    /// The worker running this turn is about to block.
+    fn block(&self);
+    /// It runs again.
+    fn unblock(&self);
+}
+
 /// Slot tasks one turn runs before handing the rest back to the OS queue.
 pub(crate) const TURN_BUDGET: u32 = 256;
 
@@ -538,6 +600,8 @@ enum Slot {
 
 thread_local! {
     static SLOT: cell::Cell<Slot> = const { cell::Cell::new(Slot::Off) };
+    /// The pool running this thread's turn, if it lends stand-ins.
+    static POOL: cell::Cell<Option<NonNull<dyn WorkerPool>>> = const { cell::Cell::new(None) };
 }
 
 /// Offer `task` from scheduler `owner` to this thread's worker turn. Returns
@@ -569,10 +633,16 @@ fn take_slot(slot: &cell::Cell<Slot>) -> Option<Runnable> {
     }
 }
 
-/// Run `task` as one worker turn of an async lane, then the tasks it hands
-/// over through the LIFO slot (at most [`TURN_BUDGET`]); a leftover is
-/// re-queued on its own scheduler. Never nests (OS callbacks don't).
-pub(crate) fn run_turn(task: Runnable) {
+/// Run `task` as one worker turn of an async lane of `pool`, then the tasks
+/// it hands over through the LIFO slot (at most [`TURN_BUDGET`]); a leftover
+/// is re-queued on its own scheduler. Never nests (OS callbacks don't).
+pub(crate) fn run_turn(task: Runnable, pool: Option<&dyn WorkerPool>) {
+    // Erased to 'static for the TLS slot; cleared before `pool`'s borrow ends.
+    let pool = pool.map(|p| {
+        // SAFETY: only the lifetime changes; read only during this turn.
+        NonNull::from(unsafe { mem::transmute::<&dyn WorkerPool, &'static dyn WorkerPool>(p) })
+    });
+    POOL.set(pool);
     SLOT.with(|slot| {
         slot.set(Slot::Empty);
         let mut task = task;
@@ -589,17 +659,37 @@ pub(crate) fn run_turn(task: Runnable) {
             }
         };
         slot.set(Slot::Off);
+        POOL.set(None);
         if let Some(t) = rest {
             t.requeue();
         }
     });
 }
 
-/// Hand the slot's task back to its scheduler: this worker is about to block.
-fn flush_slot() {
+/// Reports the end of a [`block_turn`] to the turn's pool.
+struct Unblock(Option<NonNull<dyn WorkerPool>>);
+
+impl Drop for Unblock {
+    fn drop(&mut self) {
+        if let Some(p) = self.0 {
+            // SAFETY: the turn that set `POOL` is still running (we are inside it).
+            unsafe { p.as_ref() }.unblock();
+        }
+    }
+}
+
+/// This worker is about to block: hand the slot's task back to its scheduler
+/// and, inside a turn, tell the pool until the guard drops.
+fn block_turn() -> Unblock {
     if let Some(t) = SLOT.with(take_slot) {
         t.requeue();
     }
+    let pool = POOL.get();
+    if let Some(p) = pool {
+        // SAFETY: as in `Unblock::drop`.
+        unsafe { p.as_ref() }.block();
+    }
+    Unblock(pool)
 }
 
 /// `f` as a single-poll future (blocking lane).
@@ -650,9 +740,13 @@ impl ThreadWaker {
     }
 
     /// Park until woken (owner thread only). Inside a worker turn, first hands
-    /// the LIFO slot back so a task blocking on its own child cannot deadlock.
+    /// the LIFO slot back and lets the pool start a stand-in, so a task
+    /// blocking on its own child cannot deadlock, even at a ceiling of one.
     pub(crate) fn wait(&self) {
-        flush_slot();
+        if self.take() {
+            return;
+        }
+        let _unblock = block_turn();
         while !self.take() {
             thread::park();
         }
@@ -880,7 +974,7 @@ impl LocalSet {
                 }
             }
             if !ran && !main.woken.load(Ordering::Acquire) {
-                flush_slot();
+                let _unblock = block_turn();
                 thread::park();
             }
         }
@@ -920,11 +1014,11 @@ mod checks {
     use super::state::*;
 
     /// Number of distinct ops for [`step`].
-    pub(super) const OPS: u8 = 6;
+    pub(super) const OPS: u8 = 7;
 
     /// Apply `op` (0 wake, 1 claim, 2 claim-cancel, 3 pending, 4 pending/spent,
-    /// 5 complete) and check the phase invariants. Returns the next state (or
-    /// `s` if the op is not allowed in this phase).
+    /// 5 complete, 6 abort) and check the phase invariants. Returns
+    /// the next state (or `s` if the op is not allowed in this phase).
     pub(super) fn step(s: u32, op: u8) -> u32 {
         let owned = matches!(phase(s), RUNNING | NOTIFIED);
         let next = match op {
@@ -967,12 +1061,15 @@ mod checks {
                 n
             }
             5 if owned => complete(s),
+            6 => s | ABORT,
             _ => s,
         };
         assert_eq!(next & JOIN, s & JOIN, "transitions keep JOIN");
+        assert_eq!(next & s & ABORT, s & ABORT, "ABORT is sticky");
         assert!(phase(next) <= COMPLETE, "valid phase");
         if phase(s) == COMPLETE {
-            assert_eq!(next, s, "COMPLETE is terminal");
+            // Only a late `abort` may still set its (then ignored) bit.
+            assert_eq!(next & !ABORT, s & !ABORT, "COMPLETE is terminal");
         }
         next
     }
@@ -1099,6 +1196,46 @@ mod tests {
     }
 
     #[test]
+    fn completed_future_is_dropped_in_place() {
+        struct Address {
+            polled_at: cell::Cell<*const Self>,
+            dropped_in_place: Rc<cell::Cell<bool>>,
+            panic_in_drop: bool,
+            _pinned: std::marker::PhantomPinned,
+        }
+
+        impl Future for Address {
+            type Output = ();
+
+            fn poll(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<()> {
+                self.polled_at.set(std::ptr::from_ref(&*self));
+                Poll::Ready(())
+            }
+        }
+
+        impl Drop for Address {
+            fn drop(&mut self) {
+                self.dropped_in_place
+                    .set(std::ptr::eq(self.polled_at.get(), std::ptr::from_ref(self)));
+                assert!(!self.panic_in_drop, "future destructor panicked");
+            }
+        }
+
+        let local = LocalSet::new();
+        for panic_in_drop in [false, true] {
+            let dropped_in_place = Rc::new(cell::Cell::new(false));
+            let join = local.spawn_local(Address {
+                polled_at: cell::Cell::new(std::ptr::null()),
+                dropped_in_place: Rc::clone(&dropped_in_place),
+                panic_in_drop,
+                _pinned: std::marker::PhantomPinned,
+            });
+            local.block_on(join);
+            assert!(dropped_in_place.get());
+        }
+    }
+
+    #[test]
     fn join_wakes_on_complete() {
         let q = Queue::with_budget(1);
         let g = gate();
@@ -1212,7 +1349,7 @@ mod tests {
         let total = TURN_BUDGET + 10;
         let (r, _h) = new(link(q.clone(), total - 1, Arc::clone(&ran)), q.clone());
         assert_eq!(q.0.scheduled(), 0);
-        run_turn(r);
+        run_turn(r, None);
         assert_eq!(
             ran.load(Ordering::SeqCst),
             TURN_BUDGET as usize,
@@ -1225,6 +1362,38 @@ mod tests {
             total as usize,
             "rest ran from the queue"
         );
+    }
+
+    /// `abort` from another thread cancels a `!Send` local task on the set's
+    /// own thread (its future never drops elsewhere).
+    #[test]
+    fn local_abort_drops_on_owner_thread() {
+        struct OnOwner(thread::ThreadId, PhantomData<Rc<()>>);
+        impl Drop for OnOwner {
+            fn drop(&mut self) {
+                assert_eq!(thread::current().id(), self.0, "dropped off its thread");
+            }
+        }
+        let set = LocalSet::new();
+        let guard = OnOwner(thread::current().id(), PhantomData);
+        let h = set.spawn_local(async move {
+            let _guard = guard;
+            std::future::pending::<()>().await;
+        });
+        set.block_on(yield_now());
+        let h = thread::spawn(move || {
+            h.abort();
+            h
+        })
+        .join()
+        .expect("aborter");
+        set.block_on(async {
+            while !h.is_finished() {
+                yield_now().await;
+            }
+        });
+        let joined = panic::catch_unwind(AssertUnwindSafe(|| set.block_on(h)));
+        assert!(joined.is_err(), "cancelled");
     }
 
     /// A panicking task resolves its `JoinHandle` by resuming the panic.

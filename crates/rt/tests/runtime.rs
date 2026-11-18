@@ -2,17 +2,18 @@
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::num::NonZeroUsize;
 use std::time::{Duration, Instant};
 
 use rt::{Builder, Interest, Registration, run, sleep, spawn};
 #[cfg(not(target_vendor = "apple"))]
 use {
     rt::spawn_blocking,
+    std::num::NonZeroUsize,
     std::sync::Arc,
     std::sync::atomic::{AtomicUsize, Ordering},
 };
 
+#[cfg(not(target_vendor = "apple"))]
 fn nz(n: usize) -> NonZeroUsize {
     NonZeroUsize::new(n).expect("non-zero")
 }
@@ -103,7 +104,10 @@ fn nested_spawn_keeps_runtime_qos() {
 
 #[test]
 fn shutdown_cancels_queued() {
-    let rt = Builder::new().worker_ceiling(nz(1)).build();
+    let rt = Builder::new();
+    #[cfg(not(target_vendor = "apple"))]
+    let rt = rt.worker_ceiling(nz(1));
+    let rt = rt.build();
     let h = rt.handle();
     let gate = h.spawn_blocking(|| std::thread::sleep(Duration::from_millis(20)));
     let queued: Vec<_> = (0..4).map(|i| h.spawn(async move { i })).collect();
@@ -116,6 +120,105 @@ fn shutdown_cancels_queued() {
         assert!(Instant::now() < deadline, "task hung after shutdown");
         std::thread::yield_now();
     }
+}
+
+/// Sets its flag when dropped (the future was dropped, not leaked).
+struct DropFlag(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for DropFlag {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+fn wait_finished<T>(h: &rt::JoinHandle<T>, what: &str) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !h.is_finished() {
+        assert!(
+            Instant::now() < deadline,
+            "{what}: join handle hung after shutdown"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// A task pending with no wake to come survives runtime shutdown (nothing
+/// reaches it); `abort` cancels it: future dropped, handle resolves.
+#[test]
+fn abort_cancels_idle_task_after_shutdown() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let rt = Builder::new().build();
+    let polled = Arc::new(AtomicBool::new(false));
+    let dropped = Arc::new(AtomicBool::new(false));
+    let h = rt.spawn({
+        let (polled, guard) = (Arc::clone(&polled), DropFlag(Arc::clone(&dropped)));
+        async move {
+            let _guard = guard;
+            polled.store(true, Ordering::SeqCst);
+            std::future::pending::<()>().await;
+        }
+    });
+    while !polled.load(Ordering::SeqCst) {
+        std::thread::yield_now();
+    }
+    drop(rt);
+    h.abort();
+    wait_finished(&h, "aborted idle task");
+    assert!(dropped.load(Ordering::SeqCst), "future dropped");
+    let joined = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(h)));
+    assert!(joined.is_err(), "awaiting a cancelled task panics");
+}
+
+/// `abort` during a poll: the worker cancels the task once the poll returns.
+#[test]
+fn abort_cancels_task_being_polled() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let rt = Builder::new().build();
+    let polling = Arc::new(AtomicBool::new(false));
+    let dropped = Arc::new(AtomicBool::new(false));
+    let h = rt.spawn({
+        let (polling, guard) = (Arc::clone(&polling), DropFlag(Arc::clone(&dropped)));
+        std::future::poll_fn(move |_| {
+            let _ = &guard;
+            polling.store(true, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(30));
+            std::task::Poll::<()>::Pending
+        })
+    });
+    while !polling.load(Ordering::SeqCst) {
+        std::thread::yield_now();
+    }
+    h.abort();
+    wait_finished(&h, "aborted polled task");
+    assert!(dropped.load(Ordering::SeqCst), "future dropped");
+    assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(h))).is_err(),
+        "cancelled"
+    );
+}
+
+/// A task blocking on its own async child at a ceiling of one: the pool lets
+/// a stand-in run the child (and its timer wake) instead of deadlocking.
+#[test]
+#[cfg(not(target_vendor = "apple"))]
+fn nested_block_on_at_ceiling_one() {
+    let rt = Builder::new().worker_ceiling(nz(1)).build();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let h = rt.spawn(async move {
+        let v = run(spawn(async {
+            sleep(Duration::from_millis(2)).await;
+            5
+        }));
+        let _ = tx.send(v);
+    });
+    assert_eq!(
+        rx.recv_timeout(Duration::from_secs(5)),
+        Ok(5),
+        "nested block_on deadlocked"
+    );
+    run(h);
 }
 
 #[test]

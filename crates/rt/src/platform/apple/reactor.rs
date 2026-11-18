@@ -3,9 +3,16 @@
 //! GCD fd sources are level-triggered. Each source suspends itself after
 //! firing (reporting its direction disarmed) and core's re-arm resumes it, so
 //! an unread fd never spins a GCD thread and an idle registration costs nothing.
+//!
+//! Descriptor lifetime: cancellation is asynchronous, and Apple requires the
+//! watched descriptor to stay open until every source on it has run its
+//! cancel handler. The sources therefore watch a duplicate this backend owns,
+//! closed with the last cancel handler, so the caller may close (and the
+//! process reuse) its own fd as soon as the `Registration` drops.
 
 use std::ffi::c_void;
 use std::io;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 
@@ -18,6 +25,7 @@ use qos::Qos;
 use super::global_queue;
 use crate::io::Ready;
 use crate::platform::{Interest, IoSource, RegReady};
+use crate::task::contain;
 
 /// POSIX file descriptor.
 pub(crate) type RawIo = std::os::fd::RawFd;
@@ -38,6 +46,9 @@ struct Dir {
 struct Shared {
     ready: Arc<RegReady>,
     dirs: [Dir; 2],
+    /// The duplicate both sources watch; closed when the last count goes
+    /// (after `OsIo::drop` and every cancel handler).
+    _fd: OwnedFd,
 }
 
 /// One fd's read and/or write dispatch sources.
@@ -51,12 +62,21 @@ impl IoSource for OsIo {
         if fd < 0 {
             return Err(io::Error::from_raw_os_error(libc::EBADF));
         }
+        // SAFETY: plain syscall on a caller-owned open fd; result checked.
+        let dup = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+        if dup < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: fresh fd we own.
+        let dup = unsafe { OwnedFd::from_raw_fd(dup) };
+        let watched = dup.as_raw_fd() as usize;
         let queue = global_queue(qos);
         let make = |want: Interest, ty: dispatch_source_type_t, bit: Ready| Dir {
-            // SAFETY: valid fd + source type; the source starts suspended.
+            // SAFETY: valid fd (owned by `Shared`, open until the sources are
+            // cancelled) + source type; the source starts suspended.
             source: interest
                 .contains(want)
-                .then(|| unsafe { DispatchSource::new(ty, fd as usize, 0, Some(&queue)) }),
+                .then(|| unsafe { DispatchSource::new(ty, watched, 0, Some(&queue)) }),
             state: AtomicU8::new(ACTIVE),
             bit: bit.bits(),
         };
@@ -74,6 +94,7 @@ impl IoSource for OsIo {
                     Ready::WRITABLE,
                 ),
             ],
+            _fd: dup,
         });
         for (i, dir) in shared.dirs.iter().enumerate() {
             let Some(src) = &dir.source else { continue };
@@ -121,12 +142,15 @@ extern "C" fn fired<const D: usize>(ctx: *mut c_void) {
             src.resume();
         }
     }
-    shared.ready.mark(dir.bit, dir.bit);
+    // Wakers are arbitrary code; this is a non-unwinding C callback.
+    contain(|| shared.ready.mark(dir.bit, dir.bit));
 }
 
 extern "C" fn canceled(ctx: *mut c_void) {
     // SAFETY: matching `Arc::into_raw`; GCD runs this once after event handlers drain.
-    drop(unsafe { Arc::from_raw(ctx.cast_const().cast::<Shared>()) });
+    let shared = unsafe { Arc::from_raw(ctx.cast_const().cast::<Shared>()) };
+    // The last count also closes the watched duplicate (and may drop wakers).
+    contain(|| drop(shared));
 }
 
 impl Drop for OsIo {

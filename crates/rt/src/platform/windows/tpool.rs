@@ -7,10 +7,14 @@
 //! tasks than callbacks about to start (`starting`) and fewer than the lane's
 //! `parallel` cap are live: a spawn storm costs a handful of submits, not one
 //! per task, and a burst still fans out to `min(backlog, cap)` threads. The
-//! async cap is the worker ceiling (default: available parallelism); the
-//! blocking lane is uncapped (its pool's thread maximum bounds it) and marks
-//! callbacks `CallbackMayRunLong`. Async callbacks run each task as a worker
-//! turn (LIFO handoff, see `task`).
+//! async cap is the worker ceiling (default: available parallelism), not
+//! counting callbacks blocked inside a task (`rt::run` in a task), so a
+//! stand-in can run what they wait for. The blocking cap is
+//! `blocking_concurrency` (default: none; the pool's thread maximum bounds
+//! it), and its callbacks are marked `CallbackMayRunLong`. Caps live in the
+//! lanes, so they hold on the default pool too (a private pool that failed
+//! to build). Async callbacks run each task as a worker turn (LIFO handoff,
+//! see `task`).
 //!
 //! Lifetime: every submit owns one strong count of the `Arc<Lane>` (the work
 //! context), released when its callback returns, so a callback may touch the
@@ -43,6 +47,7 @@ use windows_sys::Win32::System::Threading::{
 
 use crate::platform::{Builder, Runnable, Scheduler};
 use crate::queue::{Origin, Pace, Ramp, RunQueue};
+use crate::task::WorkerPool;
 
 /// How long a callback keeps draining before handing its thread back to the pool.
 const SLICE: Duration = Duration::from_millis(1);
@@ -77,10 +82,9 @@ impl Scheduler for OsScheduler {
         let qos = b.qos;
         let to_u32 = |n: NonZeroUsize| u32::try_from(n.get()).unwrap_or(u32::MAX);
         let min = b.worker_floor.map_or(0, to_u32);
-        let max = b.worker_ceiling.map(to_u32);
         let private = b.private_pool
             || min > 0
-            || max.is_some()
+            || b.worker_ceiling.is_some()
             || matches!(qos, Qos::Utility | Qos::Background);
         // Pool creation fails only on resource exhaustion: degrade to the default pool.
         let pool = |on: bool, min, max| on.then(|| Pool::new(min, max).ok()).flatten();
@@ -89,13 +93,24 @@ impl Scheduler for OsScheduler {
             || thread::available_parallelism().map_or(4, NonZeroUsize::get),
             NonZeroUsize::get,
         );
+        // The async lane enforces the ceiling itself; an OS thread maximum
+        // would starve the stand-in for a blocked worker.
         Self {
-            work: Lane::new(pool(private, min, max), qos, LaneKind::Async, parallel),
+            work: Lane::new(
+                pool(
+                    private,
+                    min.min(u32::try_from(parallel).unwrap_or(u32::MAX)),
+                    None,
+                ),
+                qos,
+                LaneKind::Async,
+                parallel,
+            ),
             blocking: Lane::new(
                 pool(private || blocking_max.is_some(), 0, blocking_max),
                 qos,
                 LaneKind::Blocking,
-                usize::MAX,
+                b.blocking_concurrency.map_or(usize::MAX, NonZeroUsize::get),
             ),
         }
     }
@@ -126,6 +141,10 @@ impl Scheduler for OsScheduler {
 impl OsScheduler {
     pub(super) fn is_private(&self) -> bool {
         self.work.pool.is_some()
+    }
+
+    pub(super) fn blocking_cap(&self) -> usize {
+        self.blocking.parallel
     }
 }
 
@@ -177,6 +196,8 @@ struct Queue {
     starting: usize,
     /// Submitted callbacks that have not returned.
     live: usize,
+    /// Of `live`, callbacks blocked inside a task (not counted against the cap).
+    blocked: usize,
     closed: bool,
 }
 
@@ -264,7 +285,7 @@ impl Lane {
             LaneKind::Async => Ramp::Chain,
             LaneKind::Blocking => Ramp::PerJob,
         };
-        let want = q.tasks.wants_consumer(q.starting, ramp) && q.live < self.parallel;
+        let want = q.tasks.wants_consumer(q.starting, ramp) && q.live - q.blocked < self.parallel;
         if want {
             q.starting += 1;
             q.live += 1;
@@ -287,6 +308,22 @@ impl Lane {
             std::mem::take(&mut q.tasks)
         };
         drop(queued); // cancel outside the lock: task drops may re-enter `push`
+    }
+}
+
+impl WorkerPool for Arc<Lane> {
+    fn block(&self) {
+        let mut q = self.lock();
+        q.blocked += 1;
+        let submit = self.claim_submit(&mut q);
+        drop(q);
+        if submit {
+            self.submit();
+        }
+    }
+
+    fn unblock(&self) {
+        self.lock().blocked -= 1;
     }
 }
 
@@ -326,7 +363,7 @@ unsafe extern "system" fn run_lane(instance: PTP_CALLBACK_INSTANCE, ctx: *mut c_
         // that only two threads drain is split two ways); blocking lanes take
         // one job at a time.
         let consumers = match lane.kind {
-            LaneKind::Async => q.live,
+            LaneKind::Async => q.live - q.blocked,
             LaneKind::Blocking => usize::MAX,
         };
         let batch = pace.take(&mut q.tasks, consumers);
@@ -342,7 +379,7 @@ unsafe extern "system" fn run_lane(instance: PTP_CALLBACK_INSTANCE, ctx: *mut c_
         for task in batch.into_iter().flatten() {
             n += 1;
             match lane.kind {
-                LaneKind::Async => crate::task::run_turn(task),
+                LaneKind::Async => crate::task::run_turn(task, Some(&lane)),
                 LaneKind::Blocking => task.run(),
             }
         }

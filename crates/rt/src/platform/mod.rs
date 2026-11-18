@@ -49,6 +49,10 @@ pub(crate) trait Scheduler: Send + Sync + Sized + 'static {
         self.schedule(task);
     }
     /// Queue woken tasks on the async lane, under one lock where the backend has one.
+    #[cfg_attr(
+        target_vendor = "apple",
+        expect(dead_code, reason = "GCD takes one function per task: no wake batches")
+    )]
     fn schedule_batch(&self, tasks: impl Iterator<Item = Runnable>) {
         tasks.for_each(|t| self.schedule(t));
     }

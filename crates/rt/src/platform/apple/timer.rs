@@ -43,5 +43,7 @@ impl Timer for OsTimer {
 
 extern "C" fn fired(ctx: *mut c_void) {
     // SAFETY: the context is a static driver.
-    unsafe { &*ctx.cast_const().cast::<Driver>() }.fire();
+    let driver = unsafe { &*ctx.cast_const().cast::<Driver>() };
+    // A non-unwinding C callback.
+    crate::task::contain(|| driver.fire());
 }

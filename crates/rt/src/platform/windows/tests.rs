@@ -16,25 +16,31 @@ fn nz(n: usize) -> NonZeroUsize {
     NonZeroUsize::new(n).unwrap()
 }
 
-/// Short sleeps on interactive classes beat the ~15.6 ms system tick.
+/// Short sleeps on interactive classes take the high-resolution path (so they
+/// beat the ~15.6 ms tick) and never wake early. Latency itself depends on
+/// host load, so it is the benchmark's to measure, not this test's.
 #[test]
 fn short_sleep_is_precise() {
+    use super::timer::wants_precise;
     let rt = Builder::new().build();
-    let elapsed = rt.block_on(rt.spawn(async {
-        let start = Instant::now();
+    rt.block_on(rt.spawn(async {
         for _ in 0..10 {
+            let start = Instant::now();
             sleep(Duration::from_millis(1)).await;
+            let elapsed = start.elapsed();
+            assert!(elapsed >= Duration::from_millis(1), "early: {elapsed:?}");
         }
-        start.elapsed()
     }));
     assert!(
-        elapsed >= Duration::from_millis(10),
-        "never early: {elapsed:?}"
+        wants_precise(Qos::Default, Duration::from_millis(1)),
+        "short: precise"
     );
-    // Generous bound: pre-1803 hosts fall back to the tick (≈156 ms).
+    let alarm = crate::time::DRIVERS[Qos::Default as usize]
+        .alarm()
+        .expect("a sleep created the alarm");
     assert!(
-        elapsed < Duration::from_millis(100),
-        "precise path: {elapsed:?}"
+        alarm.has_precise(),
+        "high-resolution timer (Windows 10 1803+)"
     );
 }
 
@@ -105,6 +111,14 @@ fn builder_ceiling_applies() {
         !Builder::new().build().handle().inner.sched.is_private(),
         "plain settings share the default pool"
     );
+}
+
+/// The blocking cap holds in the lane too, not only as the private pool's
+/// thread maximum (which a pool-creation fallback would lose).
+#[test]
+fn blocking_cap_in_lane() {
+    let rt = Builder::new().blocking_concurrency(nz(1)).build();
+    assert!(rt.handle().inner.sched.blocking_cap() == 1, "lane cap");
 }
 
 #[test]
