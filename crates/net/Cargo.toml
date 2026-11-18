@@ -11,6 +11,12 @@ workspace = true
 [package.metadata.kani]
 flags = "--output-format=terse"
 
+[features]
+default = ["native"]
+# Windows: the native transport (`Transport::Native`). Off = `WinHTTP` only
+# (smaller binary; `Transport::Native` then selects `WinHTTP`).
+native = []
+
 [dependencies]
 atomic-waker = { workspace = true }
 bytes = { workspace = true }

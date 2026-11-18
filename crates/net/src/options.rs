@@ -97,6 +97,8 @@ pub enum Transport {
     /// lower per-request CPU. HTTP/3, explicit proxies, system proxies that
     /// resolve to a proxy (resolved once per origin) and `Negotiate` / `NTLM`
     /// challenges still go through `WinHTTP`, with identical semantics.
+    /// Built with the `native` cargo feature (default); without it this
+    /// selects `WinHTTP`.
     Native,
 }
 

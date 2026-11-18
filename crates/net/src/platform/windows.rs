@@ -17,6 +17,7 @@
 //! costs ~10 s per request on build 26340 even with a short handshake timeout.
 
 mod ffi;
+#[cfg(feature = "native")]
 mod native;
 mod proxy;
 mod transfer;
@@ -44,6 +45,7 @@ use self::ws::PlatformWebSocket as WinHttpWebSocket;
 #[derive(Debug)]
 pub(crate) enum PlatformWebSocket {
     WinHttp(WinHttpWebSocket),
+    #[cfg(feature = "native")]
     Native(Box<native::NativeWebSocket>),
 }
 
@@ -51,6 +53,7 @@ impl PlatformWebSocket {
     pub(crate) async fn send(&self, msg: crate::ws::WsMessage) -> Result<(), NetError> {
         match self {
             Self::WinHttp(w) => w.send(msg).await,
+            #[cfg(feature = "native")]
             Self::Native(n) => n.send(msg).await,
         }
     }
@@ -58,6 +61,7 @@ impl PlatformWebSocket {
     pub(crate) async fn recv(&self) -> Result<crate::ws::WsMessage, NetError> {
         match self {
             Self::WinHttp(w) => w.recv().await,
+            #[cfg(feature = "native")]
             Self::Native(n) => n.recv().await,
         }
     }
@@ -65,6 +69,7 @@ impl PlatformWebSocket {
     pub(crate) async fn close(&self, code: u16, reason: &str) -> Result<(), NetError> {
         match self {
             Self::WinHttp(w) => w.close(code, reason).await,
+            #[cfg(feature = "native")]
             Self::Native(n) => n.close(code, reason).await,
         }
     }
@@ -73,6 +78,7 @@ impl PlatformWebSocket {
     pub(crate) fn waiting(&self) -> usize {
         match self {
             Self::WinHttp(w) => w.waiting(),
+            #[cfg(feature = "native")]
             Self::Native(_) => 0,
         }
     }
@@ -95,6 +101,7 @@ pub(super) struct Session {
 #[derive(Debug)]
 pub(crate) struct PlatformClient {
     winhttp: Arc<WinHttp>,
+    #[cfg(feature = "native")]
     native: Option<native::Native>,
 }
 
@@ -110,14 +117,20 @@ impl PlatformClient {
     /// Cheap: the OS session opens on first use.
     #[expect(clippy::unnecessary_wraps, reason = "uniform backend constructor")]
     pub(crate) fn new(options: Arc<ClientOptions>) -> Result<Self, NetError> {
+        #[cfg(feature = "native")]
         let native = options.windows_transport == Transport::Native;
         let winhttp = Arc::new(WinHttp {
             session: OnceLock::new(),
             options,
         });
+        #[cfg(feature = "native")]
         let native =
             native.then(|| native::Native::new(Arc::clone(&winhttp.options), Arc::clone(&winhttp)));
-        Ok(Self { winhttp, native })
+        Ok(Self {
+            winhttp,
+            #[cfg(feature = "native")]
+            native,
+        })
     }
 
     #[cfg(test)]
@@ -128,19 +141,21 @@ impl PlatformClient {
     /// Start a request (head and body arrive through `body`).
     pub(crate) fn start(&self, req: Prepared, body: ChunkSender) -> Result<(), NetError> {
         check_network(self.winhttp.options.network_access())?;
-        match &self.native {
-            Some(native) => native.start(req, body),
-            None => self.winhttp.start(req, body),
+        #[cfg(feature = "native")]
+        if let Some(native) = &self.native {
+            return native.start(req, body);
         }
+        self.winhttp.start(req, body)
     }
 
     /// WebSocket upgrade on the shared session (first usable hop; no failover).
     pub(crate) async fn connect_ws(&self, req: Prepared) -> Result<PlatformWebSocket, NetError> {
         check_network(self.winhttp.options.network_access())?;
-        match &self.native {
-            Some(native) => native.connect_ws(req).await,
-            None => self.winhttp.connect_ws(req).await,
+        #[cfg(feature = "native")]
+        if let Some(native) = &self.native {
+            return native.connect_ws(req).await;
         }
+        self.winhttp.connect_ws(req).await
     }
 }
 
@@ -220,7 +235,7 @@ fn denied(access: NetworkAccess, hint: ffi::ConnectivityHint) -> Option<&'static
 /// before choosing a stack).
 fn per_origin_proxy(options: &ClientOptions) -> bool {
     options.proxy_resolution == ProxyResolution::PerOrigin
-        || options.windows_transport == Transport::Native
+        || (cfg!(feature = "native") && options.windows_transport == Transport::Native)
 }
 
 /// QUIC handshake budget whenever HTTP/3 is attempted (`Http3` for every
@@ -503,6 +518,7 @@ struct Origin {
 
 impl Origin {
     /// The scheme's default port (443 / 80).
+    #[cfg(feature = "native")]
     fn default_port(&self) -> u16 {
         if self.secure { 443 } else { 80 }
     }
