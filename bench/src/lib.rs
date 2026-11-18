@@ -88,9 +88,44 @@ pub struct Args {
     pub flavor: String,
 }
 
+/// Every system runs at full speed regardless of how the bench was launched:
+/// Windows applies EcoQoS (E-cores, low clock — ~10x slower on hybrid CPUs)
+/// to processes started from a background or windowless shell. Opt the
+/// process out of execution-speed throttling; per-thread QoS chosen by the
+/// system under test (e.g. `rt` background runtimes) still applies.
+/// `BENCH_ECO=1` keeps the OS default.
+pub fn foreground_speed() {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE,
+            ProcessPowerThrottling, SetProcessInformation,
+        };
+        if std::env::var_os("BENCH_ECO").is_some_and(|v| v == "1") {
+            return;
+        }
+        let state = PROCESS_POWER_THROTTLING_STATE {
+            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+            StateMask: 0,
+        };
+        // SAFETY: current-process pseudo-handle and the documented struct.
+        unsafe {
+            SetProcessInformation(
+                GetCurrentProcess(),
+                ProcessPowerThrottling,
+                (&raw const state).cast(),
+                size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+            );
+        }
+    }
+}
+
 impl Args {
     /// Parse `std::env::args`.
     pub fn parse() -> Self {
+        foreground_speed();
         let mut it = std::env::args().skip(1);
         let scenario = it.next().unwrap_or_default();
         Self {

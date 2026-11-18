@@ -1,4 +1,6 @@
 //! System under test: `net` (OS-native HTTP: `WinHTTP` / `NSURLSession` / libcurl / `HttpEngine`) on `rt`.
+//! Flavor `native` (Windows): `net::Transport::Native`; `native-bcrypt` adds
+//! `TlsRecords::Bcrypt` (option B record layer).
 
 use std::future::poll_fn;
 use std::pin::Pin;
@@ -59,11 +61,20 @@ fn main() {
     // Direct connections, like the baselines (`no_proxy()` / `proxy(None)`):
     // system proxy resolution (WPAD / PAC) is a per-request OS cost they skip.
     // Self-signed loopback cert: verification skipped by every system.
-    let client = net::Client::builder()
+    let builder = net::Client::builder()
         .proxy(net::ProxyOptions::None)
-        .insecure_skip_verify(true)
-        .build()
-        .expect("client");
+        .insecure_skip_verify(true);
+    // Flavor `native` (Windows): net's own HTTP/1.1 / HTTP/2 / WebSocket
+    // framing over Winsock + SChannel instead of WinHTTP.
+    #[cfg(windows)]
+    let builder = match args.flavor.as_str() {
+        "native" => builder.windows_transport(net::Transport::Native),
+        "native-bcrypt" => builder
+            .windows_transport(net::Transport::Native)
+            .windows_tls_records(net::TlsRecords::Bcrypt),
+        _ => builder,
+    };
+    let client = builder.build().expect("client");
     runtime.block_on(async {
         match args.scenario.as_str() {
             "noop" => {}

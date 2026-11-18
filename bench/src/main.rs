@@ -70,7 +70,10 @@ const SIDE: &[(&str, &[&str])] = &[
     ("compio", &["bench-compio", "bench-cyper"]),
     ("isahc", &["bench-isahc"]),
     ("nyquest", &["bench-nyquest", "bench-nyquest-winhttp"]),
-    ("h3", &["bench-h3-server", "bench-quinn", "bench-reqwest-h3"]),
+    (
+        "h3",
+        &["bench-h3-server", "bench-quinn", "bench-reqwest-h3"],
+    ),
     // MsQuic via the SChannel `msquic.dll` .NET ships (loaded at runtime; see msquic/vendor).
     #[cfg(windows)]
     ("msquic", &["bench-msquic"]),
@@ -85,6 +88,7 @@ const UNSUPPORTED: i32 = 2;
 const SINGLE_THREADED: &[&str] = &["tokio-ct", "compio", "pollster", "monoio", "glommio"];
 
 fn main() {
+    bench::foreground_speed();
     let runs = env_num("BENCH_RUNS", 5);
     let only: Vec<String> = std::env::var("BENCH_ONLY")
         .unwrap_or_default()
@@ -233,11 +237,15 @@ fn groups(runs: usize) -> [Group; 4] {
         sys("nyquest", "bench-nyquest", ""),
     ];
     if cfg!(windows) {
+        net_systems.insert(1, sys("net-native", "bench-net", "native"));
+        net_systems.insert(2, sys("net-native-bcrypt", "bench-net", "native-bcrypt"));
         net_systems.extend([
             sys("nyquest-winhttp", "bench-nyquest-winhttp", ""),
             sys("winhttp-raw", "bench-winhttp", ""),
             control("sspi", "bench-sspi", ""),
             control("sspi-fresh", "bench-sspi", "fresh"),
+            control("bcrypt-rec", "bench-record", ""),
+            control("sspi-rec", "bench-record", "sspi"),
         ]);
     }
     net_systems.extend([
@@ -268,6 +276,10 @@ fn groups(runs: usize) -> [Group; 4] {
             name: "ws",
             systems: vec![
                 sys("net", "bench-net", ""),
+                #[cfg(windows)]
+                sys("net-native", "bench-net", "native"),
+                #[cfg(windows)]
+                sys("net-native-bcrypt", "bench-net", "native-bcrypt"),
                 sys("tokio-tungstenite", "bench-tokio-tungstenite", ""),
                 sys("tungstenite", "bench-tungstenite", ""),
                 sys("async-tungstenite", "bench-async-tungstenite", ""),

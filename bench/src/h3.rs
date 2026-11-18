@@ -65,7 +65,7 @@ impl Bases {
 }
 
 /// Single-protocol columns that only make sense on some rows.
-const H1: &[&str] = &["net-h1", "winhttp-h1", "reqwest-h1"];
+const H1: &[&str] = &["net-h1", "native-h1", "winhttp-h1", "reqwest-h1"];
 const ONLY_HANDSHAKE: &str = "quinn-1rtt";
 const ONLY_BIG: &str = "quinn-migrate";
 
@@ -77,6 +77,9 @@ pub(crate) fn group() -> Group {
     systems.extend([sys("net-h2", net, "h2"), sys("net-h1", net, "h1")]);
     if cfg!(windows) {
         systems.extend([
+            sys("native-h2", net, "native-h2"),
+            sys("nativeb-h2", net, "nativeb-h2"),
+            sys("native-h1", net, "native-h1"),
             sys("winhttp-h3", "bench-winhttp-proto", "h3"),
             sys("winhttp-h2", "bench-winhttp-proto", "h2"),
             sys("winhttp-h1", "bench-winhttp-proto", "h1"),
@@ -127,6 +130,8 @@ pub(crate) const LEGEND: &str = r"
 h3: one origin (`bench-h3-server`: quinn + h3 on UDP, hyper h1 / h2 on TCP, rustls,
 self-signed cert, same port) and one client per column with the protocol forced: `net-*`
 = `net` (WinHTTP) with `HttpVersionPref::Http1` / default `Auto` (ALPN h2) / `h3_hint(origin)`;
+`native-*` = `net` with `Transport::Native` (own h1 / h2 framing, SChannel; Windows),
+`nativeb-h2` = plus `TlsRecords::Bcrypt`;
 `winhttp-*` = raw synchronous WinHTTP with `ENABLE_HTTP_PROTOCOL` = 0 / HTTP2 / HTTP2|HTTP3;
 `msquic-h3` = MsQuic (SChannel + BCrypt, built from source) + `h3` crate via `h3-msquic-async`;
 `quinn-h3` = quinn + h3 + rustls, 0-RTT on reconnect; `reqwest-*` = reqwest 0.13 `http1_only` /
