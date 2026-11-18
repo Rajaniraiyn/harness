@@ -10,8 +10,9 @@ use std::task::{Context, Poll};
 
 use bytes::BytesMut;
 
+use super::super::Origin;
 use super::pool::Lease;
-use super::tcp::{self, Socket};
+use super::tcp::Socket;
 use super::tls::{self, Alpn, Credential, Open, Sizes, Sspi};
 use crate::error::NetError;
 
@@ -76,6 +77,8 @@ pub(crate) struct Conn {
     read: usize,
     /// The origin's connection slot this one holds (pooled requests only).
     pub(crate) lease: Option<Lease>,
+    /// A proxy that forwards plain HTTP requests (absolute-form targets).
+    pub(crate) forward: Option<Origin>,
 }
 
 impl std::fmt::Debug for Conn {
@@ -89,33 +92,35 @@ impl std::fmt::Debug for Conn {
 }
 
 impl Conn {
-    /// TCP connect (+ TLS handshake when `tls` carries a credential).
-    pub(crate) async fn connect(
-        host: &str,
-        port: u16,
-        tls: Option<&Arc<Credential>>,
-        offer: Alpn,
-    ) -> Result<Self, NetError> {
-        let sock = tcp::connect(host, port).await?;
-        let Some(cred) = tls else {
-            return Ok(Self::new(sock, None, Alpn::Http1));
-        };
-        let (session, leftover) = tls::handshake(&sock, cred, host, offer).await?;
-        let alpn = session.alpn();
-        let state = TlsState::new(Sspi::new(session), leftover);
-        Ok(Self::new(sock, Some(state), alpn))
-    }
-
-    fn new(sock: Socket, tls: Option<TlsState>, alpn: Alpn) -> Self {
+    /// Plain TCP over a connected socket.
+    pub(crate) fn plain(sock: Socket) -> Self {
         Self {
             sock,
-            tls,
+            tls: None,
             rx: BytesMut::new(),
             wbuf: Vec::new(),
-            alpn,
+            alpn: Alpn::Http1,
             read: MIN_READ,
             lease: None,
+            forward: None,
         }
+    }
+
+    /// TLS to `host` over this (plain, drained) stream, offering `offer`.
+    pub(crate) async fn start_tls(
+        &mut self,
+        cred: &Arc<Credential>,
+        host: &str,
+        offer: Alpn,
+    ) -> Result<(), NetError> {
+        debug_assert!(
+            self.tls.is_none() && self.rx.is_empty() && self.wbuf.is_empty(),
+            "TLS starts on a fresh, drained stream"
+        );
+        let (session, leftover) = tls::handshake(&self.sock, cred, host, offer).await?;
+        self.alpn = session.alpn();
+        self.tls = Some(TlsState::new(Sspi::new(session), leftover));
+        Ok(())
     }
 
     pub(crate) fn alpn(&self) -> Alpn {

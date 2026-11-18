@@ -85,6 +85,7 @@ const FRAME_SIZE_ERROR: u32 = 0x6;
 const REFUSED_STREAM: u32 = 0x7;
 const CANCEL: u32 = 0x8;
 const COMPRESSION_ERROR: u32 = 0x9;
+const HTTP_1_1_REQUIRED: u32 = 0xd;
 
 /// A frame header (RFC 9113 §4.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -362,10 +363,10 @@ struct State {
     idle_since: Instant,
     /// Last frame received.
     last_rx: Instant,
-    /// Our `PING` awaiting its ACK, sent at.
+    /// Our `PING` awaiting its ACK, sent at; new streams wait for the ACK.
     ping: Option<Instant>,
-    /// New streams wait for that ACK (the connection was at risk).
-    gated: bool,
+    /// The server reset a stream with `HTTP_1_1_REQUIRED`.
+    h1_required: bool,
     /// The driver's waker, lent to attached streams' flow control.
     driver_waker: Option<Waker>,
 }
@@ -427,7 +428,7 @@ impl H2Conn {
                 idle_since: now,
                 last_rx: now,
                 ping: None,
-                gated: false,
+                h1_required: false,
                 driver_waker: None,
             }),
             driver: AtomicWaker::new(),
@@ -442,6 +443,11 @@ impl H2Conn {
     /// Accepting new streams.
     pub(crate) fn is_open(&self) -> bool {
         self.open.load(Ordering::Acquire)
+    }
+
+    /// The server asked for HTTP/1.1 (Windows authentication, RFC 9113 §8.2.2).
+    pub(crate) fn requires_h1(&self) -> bool {
+        self.lock().h1_required
     }
 
     /// Graceful close: `GOAWAY` once the streams in flight finish.
@@ -491,12 +497,9 @@ impl H2Conn {
                 });
             }
             let now = Instant::now();
-            if now.duration_since(s.last_rx) >= AT_RISK {
+            if s.ping.is_none() && now.duration_since(s.last_rx) >= AT_RISK {
                 // Quiet too long to trust: the server answers a PING first.
-                if s.ping.is_none() {
-                    s.send_ping(now);
-                }
-                s.gated = true;
+                s.send_ping(now);
             }
             let id = s.next_id;
             s.next_id += 2;
@@ -777,7 +780,7 @@ impl State {
         let max = self.peer.max_frame;
         // New streams, up to the peer's concurrency limit (none while a
         // liveness PING is outstanding).
-        while !self.gated && self.active < self.peer.max_concurrent {
+        while self.ping.is_none() && self.active < self.peer.max_concurrent {
             let Some(id) = self.opening.pop_front() else {
                 break;
             };
@@ -990,13 +993,14 @@ fn frame(
             // NO_ERROR after a complete response is just the server's cleanup.
             let complete = s.streams.get(fh.stream).is_some_and(|st| st.remote_done);
             if !(complete && code == NO_ERROR) {
+                s.h1_required |= code == HTTP_1_1_REQUIRED;
                 let err = h2_error(code, "stream reset by the server");
                 abort(
                     s,
                     fh.stream,
                     Failed {
                         err,
-                        retry: code == REFUSED_STREAM,
+                        retry: matches!(code, REFUSED_STREAM | HTTP_1_1_REQUIRED),
                     },
                 );
             }
@@ -1025,7 +1029,6 @@ fn frame(
             } else {
                 // Alive: release the streams held for it.
                 s.ping = None;
-                s.gated = false;
             }
         }
         GOAWAY => {
@@ -1369,7 +1372,7 @@ mod tests {
         let req = get("https://example.com/");
         let h2 = H2Conn::new();
         drop(h2.open(&req, "example.com", &flow).expect("open"));
-        assert!(!h2.lock().gated, "fresh connection: no probe");
+        assert!(h2.lock().ping.is_none(), "fresh connection: no probe");
 
         let h2 = H2Conn::new();
         let quiet = Instant::now().checked_sub(AT_RISK).expect("uptime");
@@ -1377,7 +1380,6 @@ mod tests {
         let stream = h2.open(&req, "example.com", &flow).expect("open");
         let sent = {
             let s = h2.lock();
-            assert!(s.gated, "held for the probe");
             assert!(
                 s.ctrl
                     .ends_with(&[0, 0, 8, PING, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
@@ -1386,7 +1388,7 @@ mod tests {
         };
         assert_eq!(h2.lock().deadline(), Some(sent + PING_TIMEOUT));
         ack(&h2, Instant::now());
-        assert!(!h2.lock().gated && h2.lock().ping.is_none(), "released");
+        assert!(h2.lock().ping.is_none(), "released");
         drop(stream);
 
         let h2 = H2Conn::new();

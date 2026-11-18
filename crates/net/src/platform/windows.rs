@@ -1,9 +1,9 @@
 //! Windows backend. Without the `winsock-transport` cargo feature it is
 //! `WinHTTP`: one lazily opened async session per client; every request and
 //! WebSocket is driven by `WinHTTP`'s own callbacks (no threads). With the
-//! feature, [`native`] (HTTP/1.1, HTTP/2, WebSocket over Winsock) is the
-//! stack, and hands `WinHTTP` only what it does not serve (HTTP/3, explicit
-//! or resolved system proxies, `Negotiate` / `NTLM`).
+//! feature, [`native`] (HTTP/1.1, HTTP/2, WebSocket over Winsock, proxies,
+//! `Negotiate` / `NTLM`) is the stack, and hands `WinHTTP` only HTTP/3 (and
+//! system proxy resolution).
 //!
 //! - [`transfer`] — request / response / streamed body with backpressure + cancel.
 //! - [`ws`] — async WebSocket on the same session.
@@ -29,6 +29,7 @@ mod native;
 #[cfg(feature = "winsock-transport")]
 mod proxy;
 mod transfer;
+#[cfg(not(feature = "winsock-transport"))]
 mod ws;
 
 use std::ptr;
@@ -44,11 +45,13 @@ use crate::options::{Autologon, ClientOptions, HttpVersionPref, NetworkAccess};
 use crate::policy::{CREDENTIAL_HEADERS, ProxyOptions};
 use crate::reactor::ChunkSender;
 
+#[cfg(not(feature = "winsock-transport"))]
 use self::ws::PlatformWebSocket as WinHttpWebSocket;
 
 /// A WebSocket on `WinHTTP` or on the native transport.
 #[derive(Debug)]
 pub(crate) enum PlatformWebSocket {
+    #[cfg(not(feature = "winsock-transport"))]
     WinHttp(WinHttpWebSocket),
     #[cfg(feature = "winsock-transport")]
     Native(Box<native::NativeWebSocket>),
@@ -57,6 +60,7 @@ pub(crate) enum PlatformWebSocket {
 impl PlatformWebSocket {
     pub(crate) async fn send(&self, msg: crate::ws::WsMessage) -> Result<(), NetError> {
         match self {
+            #[cfg(not(feature = "winsock-transport"))]
             Self::WinHttp(w) => w.send(msg).await,
             #[cfg(feature = "winsock-transport")]
             Self::Native(n) => n.send(msg).await,
@@ -65,6 +69,7 @@ impl PlatformWebSocket {
 
     pub(crate) async fn recv(&self) -> Result<crate::ws::WsMessage, NetError> {
         match self {
+            #[cfg(not(feature = "winsock-transport"))]
             Self::WinHttp(w) => w.recv().await,
             #[cfg(feature = "winsock-transport")]
             Self::Native(n) => n.recv().await,
@@ -73,6 +78,7 @@ impl PlatformWebSocket {
 
     pub(crate) async fn close(&self, code: u16, reason: &str) -> Result<(), NetError> {
         match self {
+            #[cfg(not(feature = "winsock-transport"))]
             Self::WinHttp(w) => w.close(code, reason).await,
             #[cfg(feature = "winsock-transport")]
             Self::Native(n) => n.close(code, reason).await,
@@ -82,6 +88,7 @@ impl PlatformWebSocket {
     #[cfg(test)]
     pub(crate) fn waiting(&self) -> usize {
         match self {
+            #[cfg(not(feature = "winsock-transport"))]
             Self::WinHttp(w) => w.waiting(),
             #[cfg(feature = "winsock-transport")]
             Self::Native(n) => n.waiting(),
@@ -178,6 +185,7 @@ impl WinHttp {
         transfer::start(self.session()?, &self.options, req, body)
     }
 
+    #[cfg(not(feature = "winsock-transport"))]
     async fn connect_ws(&self, req: Prepared) -> Result<PlatformWebSocket, NetError> {
         ws::connect(self.session()?, &self.options, req)
             .await

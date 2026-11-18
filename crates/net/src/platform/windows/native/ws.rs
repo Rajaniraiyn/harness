@@ -24,8 +24,9 @@ use bytes::{Buf, BytesMut};
 use http::{HeaderValue, Method, header};
 use windows_sys::Win32::Security::Cryptography as cr;
 
+use super::auth::base64;
 use super::stream::Conn;
-use super::{Flow, IdleTimer, Shared, h1, send_and_read_head};
+use super::{Flow, IdleTimer, Logon, Shared, h1, send_and_read_head};
 use crate::error::{NetError, TimeoutPhase};
 use crate::platform::Prepared;
 use crate::policy;
@@ -169,7 +170,7 @@ fn mask_into(dst: &mut [u8], src: &[u8], mask: [u8; 4], at: usize) {
 }
 
 /// `base64(SHA-1(key + GUID))` (RFC 6455 §4.2.2).
-fn accept_key(key: &[u8]) -> Result<String, NetError> {
+pub(super) fn accept_key(key: &[u8]) -> Result<String, NetError> {
     let mut input = Vec::with_capacity(key.len() + GUID.len());
     input.extend_from_slice(key);
     input.extend_from_slice(GUID);
@@ -190,24 +191,6 @@ fn accept_key(key: &[u8]) -> Result<String, NetError> {
         return Err(NetError::os(st, "BCryptHash(SHA-1)"));
     }
     Ok(base64(&digest))
-}
-
-fn base64(b: &[u8]) -> String {
-    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut s = String::with_capacity(b.len().div_ceil(3) * 4);
-    for c in b.chunks(3) {
-        let n = (u32::from(c[0]) << 16)
-            | (u32::from(*c.get(1).unwrap_or(&0)) << 8)
-            | u32::from(*c.get(2).unwrap_or(&0));
-        for i in 0..4 {
-            if i <= c.len() {
-                s.push(T[(n >> (18 - 6 * i) & 0x3f) as usize] as char);
-            } else {
-                s.push('=');
-            }
-        }
-    }
-    s
 }
 
 /// OS randomness (`BCryptGenRandom`, system-preferred RNG).
@@ -279,7 +262,12 @@ pub(super) async fn connect(
         let mut conn =
             super::outline(shared.connect(&origin, &req, &flow, super::Alpn::Http1)).await?;
         let head = super::outline(send_and_read_head(
-            &mut conn, &req, &origin, &flow, &mut timer,
+            &mut conn,
+            &req,
+            &origin,
+            &flow,
+            &mut timer,
+            &Logon::default(),
         ))
         .await
         .map_err(|f| f.err)?;

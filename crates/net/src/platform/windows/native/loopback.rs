@@ -9,6 +9,8 @@ use std::time::{Duration, Instant};
 
 use crate::{Client, NetError, Request, TimeoutPhase};
 
+mod auth;
+
 /// One parsed request as the test server saw it.
 #[derive(Debug, Clone)]
 pub(super) struct Seen {

@@ -25,18 +25,18 @@ fn bad(what: &str) -> NetError {
 // ——————————————————————————————— request ———————————————————————————————
 
 /// Append the request head for `method` `target` to `out`. `host` is the
-/// `Host` value (used unless `headers` has one); `body_len` adds
-/// `Content-Length` (required for methods with payload semantics).
-/// Caller-supplied `Content-Length` / `Transfer-Encoding` are replaced by
-/// the actual framing.
-pub(crate) fn encode_request(
+/// `Host` value (used unless `headers` has one); `extra` fields follow the
+/// caller's; `body_len` adds `Content-Length` (required for methods with
+/// payload semantics). Caller-supplied `Content-Length` /
+/// `Transfer-Encoding` are replaced by the actual framing.
+pub(crate) fn encode_request<'n, 'v>(
     out: &mut Vec<u8>,
     method: &Method,
     target: &str,
     host: &str,
     headers: &HeaderMap,
+    extra: impl IntoIterator<Item = (&'n str, &'v [u8])>,
     body_len: Option<usize>,
-    accept_encoding: Option<&str>,
 ) {
     out.extend_from_slice(method.as_str().as_bytes());
     out.push(b' ');
@@ -60,9 +60,10 @@ pub(crate) fn encode_request(
         out.extend_from_slice(value.as_bytes());
         out.extend_from_slice(b"\r\n");
     }
-    if let Some(v) = accept_encoding {
-        out.extend_from_slice(b"Accept-Encoding: ");
-        out.extend_from_slice(v.as_bytes());
+    for (name, value) in extra {
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(b": ");
+        out.extend_from_slice(value);
         out.extend_from_slice(b"\r\n");
     }
     let len = body_len
@@ -691,23 +692,15 @@ mod tests {
             "/p?q",
             "h:8080",
             &h,
+            [("Accept-Encoding", &b"gzip, deflate"[..])],
             Some(3),
-            Some("gzip, deflate"),
         );
         assert_eq!(
             String::from_utf8(out).expect("utf8"),
             "POST /p?q HTTP/1.1\r\nHost: h:8080\r\nuser-agent: t/1\r\nAccept-Encoding: gzip, deflate\r\nContent-Length: 3\r\n\r\n"
         );
         let mut out = Vec::new();
-        encode_request(
-            &mut out,
-            &Method::GET,
-            "",
-            "h",
-            &HeaderMap::new(),
-            None,
-            None,
-        );
+        encode_request(&mut out, &Method::GET, "", "h", &HeaderMap::new(), [], None);
         assert_eq!(out, b"GET / HTTP/1.1\r\nHost: h\r\n\r\n");
         assert_eq!(host_header("::1", 443, 443), "[::1]");
         assert_eq!(host_header("a", 8443, 443), "a:8443");

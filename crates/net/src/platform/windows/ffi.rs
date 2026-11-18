@@ -178,6 +178,7 @@ pub(super) fn api_name(id: usize) -> &'static str {
 ///
 /// # Safety
 /// `info` is null or the `WINHTTP_ASYNC_RESULT` `WinHTTP` passed with the status.
+#[cfg(not(feature = "winsock-transport"))]
 pub(super) unsafe fn async_error(info: *const c_void) -> NetError {
     // SAFETY: caller contract.
     match unsafe { async_result(info) } {
@@ -189,7 +190,7 @@ pub(super) unsafe fn async_error(info: *const c_void) -> NetError {
 /// `REQUEST_ERROR` payload as `(API_* id, Win32 code)`.
 ///
 /// # Safety
-/// As [`async_error`].
+/// `info` is null or the `WINHTTP_ASYNC_RESULT` `WinHTTP` passed with the status.
 pub(super) unsafe fn async_result(info: *const c_void) -> Option<(u32, u32)> {
     if info.is_null() {
         return None;

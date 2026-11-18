@@ -7,22 +7,25 @@
 //! - [`tcp`] — resolve (`GetAddrInfoExW`), Happy Eyeballs connect, socket I/O.
 //! - [`tls`] — `SChannel` handshake and SSPI record layer.
 //! - [`stream`] — plain / TLS byte stream with an in-place receive buffer.
-//! - [`h1`] — HTTP/1.1 framing; [`pool`] — keep-alive pool.
+//! - [`route`] — direct or proxied: `CONNECT` tunnels, absolute-form forwarding.
+//! - [`auth`] — `Negotiate` / `NTLM` for servers and proxies (SSPI).
+//! - [`h1`] / [`h2`] — framing; [`pool`] — per-origin connections.
 //!
-//! Requests the native stack does not serve go to `WinHTTP` unchanged:
-//! HTTP/3 (`Prepared::h3`), an explicit proxy, a system proxy that resolves
-//! to one, and `Negotiate` / `NTLM` challenges (default credentials).
-//! Policies are the core's (`policy.rs`): redirects follow
-//! [`policy::redirect`] (RFC 9110 method rewrite, credentials stripped
-//! cross-origin), timeouts map onto `rt` timers (`connect` = resolve + TCP +
-//! TLS, `idle` = longest gap between received bytes), errors onto
-//! [`NetError`].
+//! `WinHTTP` serves only HTTP/3 (`Prepared::h3`) and resolves the system
+//! proxy route of each origin. Policies are the core's (`policy.rs`):
+//! redirects follow [`policy::redirect`] (RFC 9110 method rewrite,
+//! credentials stripped cross-origin), timeouts map onto `rt` timers
+//! (`connect` = resolve + proxy tunnel + TCP + TLS, `idle` = longest gap
+//! between received bytes), default credentials follow
+//! [`ClientOptions::autologon`], errors map onto [`NetError`].
 
+mod auth;
 mod h1;
 mod h2;
 mod hpack;
 mod inflate;
 mod pool;
+mod route;
 mod stream;
 mod tcp;
 mod tls;
@@ -31,14 +34,15 @@ mod ws;
 use std::future::{Future, poll_fn};
 use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use atomic_waker::AtomicWaker;
 use bytes::Buf;
-use http::{HeaderMap, Version, header};
+use http::{HeaderMap, HeaderName, Version, header};
 
+use self::auth::{Answer, Handshake, Scheme};
 use self::h1::{BodyDecoder, Framing, Step};
 use self::h2::H2Conn;
 use self::inflate::{Coding, Decoder};
@@ -49,9 +53,13 @@ use super::{Origin, WinHttp};
 use crate::error::{NetError, TimeoutPhase};
 use crate::options::{Autologon, ClientOptions, HttpVersionPref};
 use crate::platform::Prepared;
-use crate::policy::{self, ProxyOptions};
+use crate::policy;
 use crate::reactor::{BodyControl, ChunkSender, HeadInfo};
 use crate::response::Head;
+use crate::util::lock;
+
+/// Challengers remembered for answering before being asked.
+const MAX_CHALLENGERS: usize = 16;
 
 /// The native transport of one client.
 #[derive(Debug)]
@@ -62,11 +70,15 @@ pub(super) struct Native {
 #[derive(Debug)]
 pub(super) struct Shared {
     options: Arc<ClientOptions>,
-    /// Fallback for what the native stack does not serve.
+    /// HTTP/3, and the system proxy resolver.
     winhttp: Arc<WinHttp>,
     /// One credential per client: `SChannel`'s session cache hangs off it.
     cred: OnceLock<Result<Arc<Credential>, NetError>>,
     pool: Arc<Pool>,
+    /// Servers and proxies that challenged with `Negotiate` / `NTLM`
+    /// (newest last): fresh connections to them answer up front, so a
+    /// request body goes out once.
+    challengers: Mutex<Vec<(Origin, Scheme)>>,
 }
 
 impl Native {
@@ -77,64 +89,42 @@ impl Native {
                 options,
                 winhttp,
                 cred: OnceLock::new(),
+                challengers: Mutex::default(),
             }),
         }
     }
 
-    /// Serve `req` natively when possible, else hand it to `WinHTTP`.
+    /// Serve `req` (HTTP/3 goes to `WinHTTP`).
     pub(super) fn start(&self, req: Prepared, body: ChunkSender) -> Result<(), NetError> {
-        let shared = &self.shared;
-        if req.h3 || matches!(shared.options.proxy, ProxyOptions::Custom(_)) {
-            return shared.winhttp.start(req, body);
+        if req.h3 {
+            return self.shared.winhttp.start(req, body);
         }
-        // A system proxy route is resolved by the exchange (`Shared::direct`).
-        drop(rt::spawn(run(Arc::clone(shared), req, body)));
+        drop(rt::spawn(run(Arc::clone(&self.shared), req, body)));
         Ok(())
     }
 
-    /// Open a WebSocket natively when the route is direct, else via `WinHTTP`.
     pub(super) async fn connect_ws(
         &self,
         req: Prepared,
     ) -> Result<super::PlatformWebSocket, NetError> {
-        let shared = &self.shared;
-        if shared.direct(&Origin::require(&req)?).await? {
-            ws::connect(shared, req)
-                .await
-                .map(|w| super::PlatformWebSocket::Native(Box::new(w)))
-        } else {
-            shared.winhttp.connect_ws(req).await
-        }
+        ws::connect(&self.shared, req)
+            .await
+            .map(|w| super::PlatformWebSocket::Native(Box::new(w)))
     }
 }
 
 pub(super) use self::ws::NativeWebSocket;
 
-fn is_loopback(host: &str) -> bool {
-    host.eq_ignore_ascii_case("localhost")
+/// [`Autologon::Intranet`]: single-label names (`http://intranet/`) and
+/// loopback count as the local intranet.
+fn intranet(host: &str) -> bool {
+    !host.contains(['.', ':'])
         || host
             .parse::<std::net::IpAddr>()
             .is_ok_and(|ip| ip.is_loopback())
 }
 
 impl Shared {
-    /// `origin` is reached without a proxy (resolving the system proxy
-    /// route once per origin).
-    async fn direct(&self, origin: &Origin) -> Result<bool, NetError> {
-        match &self.options.proxy {
-            ProxyOptions::None => Ok(true),
-            ProxyOptions::Custom(_) => Ok(false),
-            _ if is_loopback(&origin.host) => Ok(true),
-            _ => {
-                let session = self.winhttp.session()?;
-                match &session.proxies {
-                    Some(proxies) => proxies.direct(session, origin).await,
-                    None => Ok(false),
-                }
-            }
-        }
-    }
-
     fn cred(&self) -> Result<&Arc<Credential>, NetError> {
         self.cred
             .get_or_init(|| {
@@ -180,24 +170,50 @@ impl Shared {
         Ok(Link::H1(conn, false))
     }
 
-    /// A new connection, within the connect timeout (`offer`: the best ALPN
-    /// protocol to offer).
-    async fn connect(
+    /// Default credentials may answer `peer`'s `challenge` (header): a
+    /// proxy's unless the policy is [`Autologon::Never`], an origin
+    /// server's per the policy.
+    fn may_logon(&self, peer: &Origin, challenge: &HeaderName) -> bool {
+        match self.options.autologon {
+            Autologon::Never => false,
+            Autologon::Always => true,
+            _ => *challenge == header::PROXY_AUTHENTICATE || intranet(&peer.host),
+        }
+    }
+
+    /// The first leg for a fresh connection to a known challenger.
+    fn preauth(&self, peer: &Origin, hs: &mut Option<Handshake>) -> Option<Answer> {
+        let scheme = lock(&self.challengers).iter().find(|c| c.0 == *peer)?.1;
+        hs.insert(Handshake::new(scheme, &peer.host).ok()?)
+            .step(&[])
+    }
+
+    /// Answer `peer`'s `401` / `407` challenge (`name`: the challenge
+    /// header); `None` when it is not ours to answer or the handshake is
+    /// over (the response then goes to the caller).
+    fn challenged(
         &self,
-        origin: &Origin,
-        req: &Prepared,
-        flow: &Flow,
-        offer: Alpn,
-    ) -> Result<Conn, NetError> {
-        let cred = if origin.secure {
-            Some(self.cred()?)
-        } else {
-            None
-        };
-        let connect = Conn::connect(&origin.host, origin.port, cred, offer);
-        cancellable(flow, rt::timeout(req.timeouts.connect, connect))
-            .await?
-            .map_err(|_| NetError::timeout(TimeoutPhase::Connect))?
+        peer: &Origin,
+        hs: &mut Option<Handshake>,
+        headers: &HeaderMap,
+        name: &HeaderName,
+    ) -> Option<Answer> {
+        if !self.may_logon(peer, name) {
+            return None;
+        }
+        let (scheme, token) = auth::challenge(headers, name)?;
+        {
+            let mut known = lock(&self.challengers);
+            known.retain(|c| c.0 != *peer);
+            if known.len() == MAX_CHALLENGERS {
+                known.remove(0);
+            }
+            known.push((peer.clone(), scheme));
+        }
+        if hs.as_ref().is_none_or(|h| h.scheme() != scheme) {
+            *hs = Some(Handshake::new(scheme, &peer.host).ok()?);
+        }
+        hs.as_mut()?.step(&token)
     }
 }
 
@@ -211,31 +227,13 @@ enum Link {
     H2(Arc<H2Conn>),
 }
 
-/// Why an exchange stopped early.
-enum Exit {
-    Fail(NetError),
-    /// Replay on `WinHTTP` (e.g. a `Negotiate` challenge).
-    Fallback(Box<Prepared>),
-}
-
-impl From<NetError> for Exit {
-    fn from(e: NetError) -> Self {
-        Self::Fail(e)
-    }
-}
-
 async fn run(shared: Arc<Shared>, req: Prepared, tx: ChunkSender) {
     let flow = Arc::new(Flow::default());
     tx.set_control(Arc::clone(&flow) as Arc<dyn BodyControl>);
     match exchange(&shared, req, &tx, &flow).await {
         Ok(true) => tx.close(),
         Ok(false) => {}
-        Err(Exit::Fail(e)) => tx.fail(e),
-        Err(Exit::Fallback(req)) => {
-            if let Err(e) = shared.winhttp.start(*req, tx.clone()) {
-                tx.fail(e);
-            }
-        }
+        Err(e) => tx.fail(e),
     }
 }
 
@@ -368,39 +366,127 @@ impl From<NetError> for Failed {
     }
 }
 
-/// Write `req` and read the final (non-1xx) response head.
+/// `Negotiate` / `NTLM` of one request on one HTTP/1.1 connection: the
+/// origin server's handshake and, through a forwarding proxy, the proxy's.
+#[derive(Default)]
+pub(super) struct Logon {
+    server: Option<Handshake>,
+    proxy: Option<Handshake>,
+    /// The current legs: `Authorization`, `Proxy-Authorization`.
+    answers: [Option<Answer>; 2],
+}
+
+impl Logon {
+    const FIELDS: [&str; 2] = ["Authorization", "Proxy-Authorization"];
+
+    /// Answer known challengers up front (a fresh connection).
+    fn preauth(&mut self, shared: &Shared, req: &Prepared, origin: &Origin, via: Option<&Origin>) {
+        if !req.headers.contains_key(header::AUTHORIZATION) {
+            self.answers[0] = shared.preauth(origin, &mut self.server);
+        }
+        if let Some(p) = via
+            && !req.headers.contains_key(header::PROXY_AUTHORIZATION)
+        {
+            self.answers[1] = shared.preauth(p, &mut self.proxy);
+        }
+    }
+
+    /// The next legs for a `401` (or, through a forwarding proxy, `407`);
+    /// `false` when there is nothing to answer.
+    fn answer(
+        &mut self,
+        shared: &Shared,
+        req: &Prepared,
+        origin: &Origin,
+        via: Option<&Origin>,
+        head: &h1::ResponseHead,
+    ) -> bool {
+        let (i, peer, hs, own, name) = match (head.status, via) {
+            (401, _) => (
+                0,
+                origin,
+                &mut self.server,
+                header::AUTHORIZATION,
+                header::WWW_AUTHENTICATE,
+            ),
+            (407, Some(p)) => (
+                1,
+                p,
+                &mut self.proxy,
+                header::PROXY_AUTHORIZATION,
+                header::PROXY_AUTHENTICATE,
+            ),
+            _ => return false,
+        };
+        // The other challenger accepted its last leg: no need to repeat it.
+        self.answers[1 - i] = None;
+        if req.headers.contains_key(own) {
+            return false; // the caller's own credentials
+        }
+        self.answers[i] = shared.challenged(peer, hs, &head.headers, &name);
+        self.answers[i].is_some()
+    }
+
+    /// Credential fields for the head.
+    fn fields(&self) -> impl Iterator<Item = (&'static str, &[u8])> {
+        Self::FIELDS
+            .into_iter()
+            .zip(&self.answers)
+            .filter_map(|(n, a)| a.as_ref().map(|a| (n, a.value.as_bytes())))
+    }
+
+    /// The body rides with these legs (no leg is a bare NTLM negotiation).
+    fn with_body(&self) -> bool {
+        self.answers.iter().flatten().all(|a| a.authenticates)
+    }
+}
+
+/// Write `req` (with `logon`'s legs) and read the final response head.
 pub(super) async fn send_and_read_head(
     conn: &mut Conn,
     req: &Prepared,
     origin: &Origin,
     flow: &Flow,
     timer: &mut IdleTimer,
+    logon: &Logon,
 ) -> Result<h1::ResponseHead, Failed> {
-    let target = req
-        .uri
-        .path_and_query()
-        .map_or("/", http::uri::PathAndQuery::as_str);
+    // A forwarding proxy takes the absolute URL.
+    let target = if conn.forward.is_some() {
+        req.url.as_str()
+    } else {
+        req.uri
+            .path_and_query()
+            .map_or("/", http::uri::PathAndQuery::as_str)
+    };
     let host = h1::host_header(&origin.host, origin.port, origin.default_port());
+    let body = req.body.as_ref().filter(|_| logon.with_body());
+    let accept = req
+        .decompress
+        .then_some(("Accept-Encoding", inflate::ACCEPT_ENCODING.as_bytes()));
     let mut head = Vec::with_capacity(256);
-    let body = req.body.as_ref();
     h1::encode_request(
         &mut head,
         &req.method,
         target,
         &host,
         &req.headers,
+        accept.into_iter().chain(logon.fields()),
         body.map(bytes::Bytes::len),
-        req.decompress.then_some(inflate::ACCEPT_ENCODING),
     );
-    let lost = |e: NetError| Failed {
-        err: e,
-        retry: true,
-    };
     // The head goes out with the body's first write window.
     conn.queue(&head)?;
     cancellable(flow, conn.write_all(body.map_or(&[][..], |b| b)))
         .await?
-        .map_err(lost)?;
+        .map_err(|err| Failed { err, retry: true })?;
+    read_head(conn, flow, timer).await
+}
+
+/// Read the final (non-1xx) response head; `retry` when nothing arrived.
+pub(super) async fn read_head(
+    conn: &mut Conn,
+    flow: &Flow,
+    timer: &mut IdleTimer,
+) -> Result<h1::ResponseHead, Failed> {
     let mut received = false;
     loop {
         if let Some(n) = h1::head_len(&conn.rx)? {
@@ -471,8 +557,8 @@ async fn stream_body(
     }
 }
 
-/// Read and discard a redirect's body when that is cheaper than a new
-/// connection; `true` when `conn` is reusable afterwards.
+/// Read and discard a body (a redirect's, an authentication leg's) when
+/// that is cheaper than a new connection; `true` when `conn` is reusable.
 async fn discard_body(
     conn: &mut Conn,
     framing: Framing,
@@ -511,21 +597,6 @@ async fn discard_body(
     }
 }
 
-/// A `Negotiate` / `NTLM` challenge `WinHTTP` answers with default
-/// credentials (per the autologon policy).
-fn windows_auth_challenge(status: u16, headers: &HeaderMap) -> bool {
-    let name = match status {
-        401 => header::WWW_AUTHENTICATE,
-        407 => header::PROXY_AUTHENTICATE,
-        _ => return false,
-    };
-    headers.get_all(name).iter().any(|v| {
-        let v = v.as_bytes();
-        let scheme = v.split(|&b| b == b' ' || b == b',').next().unwrap_or(v);
-        scheme.eq_ignore_ascii_case(b"negotiate") || scheme.eq_ignore_ascii_case(b"ntlm")
-    })
-}
-
 /// How a final response head arrived.
 #[expect(
     clippy::large_enum_variant,
@@ -541,8 +612,9 @@ enum Got {
     H2(h2::StreamRef),
 }
 
-/// Send `req` once (one retry on a fresh connection when that is safe)
-/// and return the final head.
+/// Send `req` once (one retry on a fresh connection when that is safe,
+/// `Negotiate` / `NTLM` legs on the same connection) and return the final
+/// head.
 async fn request_once(
     shared: &Arc<Shared>,
     req: &Prepared,
@@ -552,7 +624,7 @@ async fn request_once(
 ) -> Result<(u16, HeaderMap, Got), NetError> {
     let close_requested = h1::has_token(&req.headers, &header::CONNECTION, b"close");
     let mut retried = false;
-    loop {
+    'link: loop {
         match shared.link(origin, req, flow).await? {
             Link::H2(conn) => {
                 let authority = h1::host_header(&origin.host, origin.port, origin.default_port());
@@ -567,16 +639,12 @@ async fn request_once(
                 timer.arm();
                 let head = poll_fn(|cx| {
                     if let Err(e) = flow.check(cx) {
-                        return Poll::Ready(Err(Failed {
-                            err: e,
-                            retry: false,
-                        }));
+                        return Poll::Ready(Err(Failed::from(e)));
                     }
                     match stream.poll_head(cx) {
-                        Poll::Pending if timer.poll_expired(cx) => Poll::Ready(Err(Failed {
-                            err: NetError::timeout(TimeoutPhase::Idle),
-                            retry: false,
-                        })),
+                        Poll::Pending if timer.poll_expired(cx) => {
+                            Poll::Ready(Err(NetError::timeout(TimeoutPhase::Idle).into()))
+                        }
                         r => r,
                     }
                 })
@@ -584,30 +652,73 @@ async fn request_once(
                 match head {
                     Ok(b) => {
                         let status = b.status.unwrap_or(0);
+                        // Connection-bound authentication needs HTTP/1.1.
+                        let logon = status == 401
+                            && !req.headers.contains_key(header::AUTHORIZATION)
+                            && shared.may_logon(origin, &header::WWW_AUTHENTICATE)
+                            && auth::challenge(&b.headers, &header::WWW_AUTHENTICATE).is_some();
+                        if logon && !retried {
+                            shared.pool.require_h1(origin);
+                            retried = true;
+                            continue;
+                        }
                         return Ok((status, b.headers, Got::H2(stream)));
                     }
-                    Err(e) if e.retry && !retried => retried = true,
+                    Err(e) if e.retry && !retried => {
+                        if conn.requires_h1() {
+                            shared.pool.require_h1(origin);
+                        }
+                        retried = true;
+                    }
                     Err(e) => return Err(e.err),
                 }
             }
             Link::H1(mut conn, reused) => {
-                match outline(send_and_read_head(&mut conn, req, origin, flow, timer)).await {
-                    Ok(head) => {
-                        let framing = h1::framing(&req.method, head.status, &head.headers)?;
-                        let keep = !close_requested
-                            && framing != Framing::Close
-                            && h1::keep_alive(head.version, &head.headers);
-                        let got = Got::H1 {
-                            conn,
-                            framing,
-                            keep,
-                            version: head.version,
-                        };
-                        return Ok((head.status, head.headers, got));
+                let via = conn.forward.clone();
+                let mut logon = Logon::default();
+                if !reused {
+                    logon.preauth(shared, req, origin, via.as_ref());
+                }
+                loop {
+                    let with_body = logon.with_body();
+                    let sent = outline(send_and_read_head(
+                        &mut conn, req, origin, flow, timer, &logon,
+                    ));
+                    let head = match sent.await {
+                        Ok(head) => head,
+                        // The server closed a kept-alive connection meanwhile: once more, fresh.
+                        Err(f) if f.retry && reused && !retried => {
+                            retried = true;
+                            continue 'link;
+                        }
+                        Err(f) => return Err(f.err),
+                    };
+                    let framing = h1::framing(&req.method, head.status, &head.headers)?;
+                    let keep = !close_requested
+                        && framing != Framing::Close
+                        && h1::keep_alive(head.version, &head.headers);
+                    if logon.answer(shared, req, origin, via.as_ref(), &head) {
+                        if keep && discard_body(&mut conn, framing, flow, timer).await? {
+                            continue; // the next leg, same connection
+                        }
+                        if !retried {
+                            // Closed mid-handshake: start over on another connection.
+                            retried = true;
+                            continue 'link;
+                        }
+                    } else if !with_body && req.body.is_some() {
+                        return Err(NetError::Protocol(format!(
+                            "{} answered an authentication leg with {} (the request body was not sent)",
+                            origin.host, head.status
+                        )));
                     }
-                    // The server closed a kept-alive connection meanwhile: once more, fresh.
-                    Err(f) if f.retry && reused && !retried => retried = true,
-                    Err(f) => return Err(f.err),
+                    let got = Got::H1 {
+                        conn,
+                        framing,
+                        keep,
+                        version: head.version,
+                    };
+                    return Ok((head.status, head.headers, got));
                 }
             }
         }
@@ -621,17 +732,11 @@ async fn exchange(
     mut req: Prepared,
     tx: &ChunkSender,
     flow: &Arc<Flow>,
-) -> Result<bool, Exit> {
+) -> Result<bool, NetError> {
     let mut hops = 0u32;
     let mut timer = IdleTimer::new(req.timeouts.idle);
-    let mut prev: Option<Origin> = None;
     loop {
         let origin = Origin::require(&req)?;
-        // An origin the system proxy routes elsewhere goes to `WinHTTP`
-        // (also mid-redirect).
-        if prev.as_ref() != Some(&origin) && !shared.direct(&origin).await? {
-            return Err(Exit::Fallback(Box::new(req)));
-        }
         let (status, headers, got) = request_once(shared, &req, &origin, flow, &mut timer).await?;
 
         if policy::follow(&mut req, &mut hops, status, policy::location(&headers))? {
@@ -645,14 +750,7 @@ async fn exchange(
             {
                 shared.pool.put(&origin, conn);
             }
-            prev = Some(origin);
             continue;
-        }
-
-        if shared.options.autologon != Autologon::Never && windows_auth_challenge(status, &headers)
-        {
-            drop(got);
-            return Err(Exit::Fallback(Box::new(req)));
         }
 
         let code = policy::status(status)?;
@@ -704,24 +802,6 @@ const _: () = {
     const fn send_sync<T: Send + Sync>() {}
     send_sync::<Native>();
 };
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn detects_windows_auth() {
-        let mut h = HeaderMap::new();
-        h.append(
-            header::WWW_AUTHENTICATE,
-            "Basic realm=x".parse().expect("v"),
-        );
-        assert!(!windows_auth_challenge(401, &h));
-        h.append(header::WWW_AUTHENTICATE, "Negotiate".parse().expect("v"));
-        assert!(windows_auth_challenge(401, &h));
-        assert!(!windows_auth_challenge(407, &h));
-    }
-}
 
 #[cfg(test)]
 mod loopback;

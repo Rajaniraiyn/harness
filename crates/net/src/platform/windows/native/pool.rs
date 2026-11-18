@@ -338,6 +338,18 @@ impl Pool {
         waiting.wake();
     }
 
+    /// `origin` needs HTTP/1.1 from now on; its HTTP/2 connection (if any)
+    /// closes once its streams finish.
+    pub(crate) fn require_h1(&self, origin: &Origin) {
+        let mut s = self.lock();
+        let e = s.entry(origin);
+        e.h1_only = true;
+        e.speaks_h2 = false;
+        if let Some(H2Slot::Ready(c)) = e.h2.take() {
+            c.close();
+        }
+    }
+
     /// Parked connections, and whether the watcher runs (tests).
     #[cfg(test)]
     pub(crate) fn parked(&self) -> (usize, bool) {
