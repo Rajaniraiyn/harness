@@ -59,7 +59,7 @@ fn sse_fixture_matrix() {
     let raw = Bytes::from_static(b"event: x\ndata: one\ndata: two\n\n:comment\n\ndata: z\n\n");
     let events = parse_sse_bytes(&raw).unwrap();
     assert_eq!(events.len(), 2);
-    assert_eq!(events[0].event.as_deref(), Some("x"));
+    assert_eq!(events[0].event(), Some("x"));
     assert_eq!(events[0].data_str().unwrap(), "one\ntwo");
     assert_eq!(events[1].data_str().unwrap(), "z");
 
@@ -160,7 +160,7 @@ fn sse_whatwg_line_endings() {
     let events = parse_sse_bytes(&raw).unwrap();
     assert_eq!(events.len(), 2);
     assert_eq!(events[0].data_str().unwrap(), "a\nb");
-    assert_eq!(events[0].id.as_deref(), Some("1"));
-    assert_eq!(events[1].retry, Some(10));
+    assert_eq!(events[0].id(), Some("1"));
+    assert_eq!(events[1].retry(), Some(10));
     assert_eq!(events[1].event_type(), "message");
 }
