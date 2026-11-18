@@ -195,7 +195,7 @@ impl Shared {
         {
             return Ok(Link::H1(c, true));
         }
-        let (conn, _) = outline(self.connect(origin, req, flow, offer)).await?;
+        let conn = outline(self.connect(origin, req, flow, offer)).await?;
         if conn.alpn() == Alpn::H2 {
             let h2 = H2Conn::start(conn);
             self.pool.put_h2(origin, &h2);
@@ -211,7 +211,7 @@ impl Shared {
         origin: &Origin,
         req: &Prepared,
         flow: &Flow,
-    ) -> Result<(Conn, bool), NetError> {
+    ) -> Result<Conn, NetError> {
         outline(self.connect(origin, req, flow, Alpn::Http1)).await
     }
 
@@ -223,7 +223,7 @@ impl Shared {
         req: &Prepared,
         flow: &Flow,
         offer: Alpn,
-    ) -> Result<(Conn, bool), NetError> {
+    ) -> Result<Conn, NetError> {
         let cred = if origin.secure {
             Some(self.cred()?)
         } else {
@@ -244,7 +244,7 @@ impl Shared {
                 no.push(origin.clone());
             }
         }
-        Ok((conn, false))
+        Ok(conn)
     }
 
     fn lock_no_bcrypt(&self) -> std::sync::MutexGuard<'_, Vec<Origin>> {
