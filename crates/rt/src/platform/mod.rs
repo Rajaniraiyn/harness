@@ -43,6 +43,10 @@ pub(crate) use crate::time::{Arm, Driver};
 
 /// Async + blocking lanes. Built once per runtime.
 pub(crate) trait Scheduler: Send + Sync + Sized + 'static {
+    /// Whether wakes from one OS callback are queued together
+    /// ([`schedule_batch`](Self::schedule_batch)); `false` where every task
+    /// is its own OS submission anyway, so batching would only delay wakes.
+    const BATCHES: bool = true;
     /// Build from the portable [`Builder`] (plus its cfg-gated OS fields).
     fn new(builder: &Builder) -> Self;
     /// Queue a woken task on the async lane.
@@ -52,10 +56,6 @@ pub(crate) trait Scheduler: Send + Sync + Sized + 'static {
         self.schedule(task);
     }
     /// Queue woken tasks on the async lane, under one lock where the backend has one.
-    #[cfg_attr(
-        target_vendor = "apple",
-        expect(dead_code, reason = "GCD takes one function per task: no wake batches")
-    )]
     fn schedule_batch(&self, tasks: impl Iterator<Item = Runnable>) {
         tasks.for_each(|t| self.schedule(t));
     }

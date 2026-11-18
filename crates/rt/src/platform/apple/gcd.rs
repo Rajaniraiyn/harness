@@ -31,6 +31,9 @@ impl OsScheduler {
 }
 
 impl Scheduler for OsScheduler {
+    /// GCD takes one function per task: no wake batches.
+    const BATCHES: bool = false;
+
     fn new(b: &Builder) -> Self {
         Self {
             queue: global_queue(b.qos),
