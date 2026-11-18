@@ -13,6 +13,7 @@ use std::ffi::c_void;
 use std::ptr;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
+use std::time::Instant;
 
 use bytes::{Bytes, BytesMut};
 use windows_sys::Win32::Networking::WinHttp as wh;
@@ -32,11 +33,20 @@ const FLAGS: u32 = wh::WINHTTP_CALLBACK_FLAG_SENDREQUEST_COMPLETE
     | wh::WINHTTP_CALLBACK_FLAG_SECURE_FAILURE
     | wh::WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING;
 
-/// First `WinHttpReadData` size. Each read that fills its buffer doubles the
-/// next one up to [`MAX_READ`]: small bodies allocate little, bulk downloads
-/// amortise the per-read cost (`WinHTTP` fills the whole buffer when it can).
+/// Read sizing (see [`ReadBuf::next_len`]). Reads start at `MIN_READ` so
+/// small bodies allocate little, and double while they come back full and
+/// `WinHTTP` (not the consumer) is the bottleneck, up to a cap that depends
+/// on where `WinHTTP` puts the bytes:
+/// - plaintext is received straight into our buffer, so the cost is per
+///   read and large reads amortise it (`MAX_READ`);
+/// - TLS is decrypted in `WinHTTP`'s own buffer and copied into ours; a copy
+///   target beyond `MAX_TLS_READ` no longer stays cache-resident and the
+///   copy, not the decrypt, sets the pace (measured on bulk downloads:
+///   64 KiB reads beat 512 KiB by 1.1–1.3× over TLS and lose 0.7× on
+///   plaintext; 32 and 128 KiB sit in between).
 const MIN_READ: usize = 16 * 1024;
 const MAX_READ: usize = 512 * 1024;
+const MAX_TLS_READ: usize = 64 * 1024;
 
 /// [`Transfer::flags`]: headers delivered, body reads may be issued.
 const READING: u8 = 1;
@@ -132,6 +142,9 @@ pub(super) fn start(
             buf: BytesMut::new(),
             spare: BytesMut::new(),
             len: MIN_READ,
+            cap: MAX_READ,
+            issued: Instant::now(),
+            done: None,
         }),
         flags: AtomicU8::new(0),
         pumps: AtomicUsize::new(0),
@@ -176,9 +189,34 @@ struct ReadBuf {
     spare: BytesMut,
     /// Next read size.
     len: usize,
+    /// Growth cap for this connection ([`MAX_READ`] / [`MAX_TLS_READ`]).
+    cap: usize,
+    /// When the read in flight was issued.
+    issued: Instant,
+    /// When the previous read completed.
+    done: Option<Instant>,
 }
 
 impl ReadBuf {
+    /// Size the read after one that returned `n` of `len` bytes. Only a full
+    /// read says anything (a short one means the network is the limit).
+    /// If more time passed between the previous completion and this issue
+    /// (the consumer draining a paused stream) than `WinHTTP` took to fill
+    /// the buffer, the consumer is the bottleneck: bigger reads cannot help
+    /// it, smaller ones reach it cache-hot, so halve. Otherwise double.
+    fn next_len(&mut self, n: usize, now: Instant) {
+        let idle = self.done.map(|d| self.issued.saturating_duration_since(d));
+        self.done = Some(now);
+        if n != self.len {
+            return;
+        }
+        self.len = if idle.is_some_and(|idle| idle > now - self.issued) {
+            (n / 2).max(MIN_READ)
+        } else {
+            (n * 2).min(self.cap)
+        };
+    }
+
     /// An empty buffer with `len` spare bytes.
     fn prepare(&mut self) -> *mut u8 {
         self.buf.clear();
@@ -285,15 +323,19 @@ impl Transfer {
     }
 
     fn on_headers(&self) {
-        let head = self.gate.call(|h| -> Result<Head, NetError> {
-            Ok(Head {
+        let head = self.gate.call(|h| -> Result<(Head, bool), NetError> {
+            let head = Head {
                 status: ffi::query_status(h)?,
                 headers: ffi::query_headers(h)?,
                 version: ffi::query_version(h),
-            })
+            };
+            Ok((head, secure(h)))
         });
         match head {
-            Some(Ok(head)) => {
+            Some(Ok((head, secure))) => {
+                if secure {
+                    self.buf.lock().expect("read buffer lock poisoned").cap = MAX_TLS_READ;
+                }
                 self.body_tx.respond(head);
                 self.flags.fetch_or(READING, Ordering::AcqRel);
                 self.pump();
@@ -333,6 +375,7 @@ impl Transfer {
         }
         let (dst, len) = {
             let mut rb = self.buf.lock().expect("read buffer lock poisoned");
+            rb.issued = Instant::now();
             (rb.prepare(), rb.len)
         };
         let rc = self.gate.call(|h| {
@@ -350,20 +393,18 @@ impl Transfer {
         if n == 0 {
             return self.finish();
         }
+        let now = Instant::now();
         let mut guard = self.buf.lock().expect("read buffer lock poisoned");
-        let ReadBuf { buf, spare, len } = &mut *guard;
-        let n = n.min(*len);
+        let asked = guard.len;
+        let n = n.min(asked);
+        guard.next_len(n, now);
+        let ReadBuf { buf, spare, .. } = &mut *guard;
         // SAFETY: WinHTTP initialised `n` bytes of the spare capacity lent by
         // `issue_read` (the buffer was empty then).
         unsafe { buf.set_len(n) };
-        // A mostly full buffer is handed over zero-copy (a full one also
-        // grows the next read); a short one is copied out and its buffer
-        // reused, so a trickle of small TLS records never pins a large
-        // buffer per record.
-        let asked = *len;
-        if n == asked {
-            *len = (n * 2).min(MAX_READ);
-        }
+        // A mostly full buffer is handed over zero-copy; a short one is
+        // copied out and its buffer reused, so a trickle of small TLS
+        // records never pins a large buffer per record.
         if n >= asked / 2 {
             let chunk = buf.split().freeze();
             // The emptied handle still references the allocation: keep it
@@ -383,6 +424,22 @@ impl Transfer {
         self.flags.fetch_and(!BUSY, Ordering::AcqRel);
         self.pump();
     }
+}
+
+/// Whether the request's connection is TLS (decides the read cap).
+fn secure(request: Hinternet) -> bool {
+    let mut flags = 0u32;
+    let mut len = size_of::<u32>() as u32;
+    // SAFETY: valid request handle; out-pointers valid for the call.
+    let ok = unsafe {
+        wh::WinHttpQueryOption(
+            request,
+            wh::WINHTTP_OPTION_SECURITY_FLAGS,
+            (&raw mut flags).cast(),
+            &raw mut len,
+        )
+    };
+    ok != 0 && flags & wh::SECURITY_FLAG_SECURE != 0
 }
 
 #[cfg(test)]
