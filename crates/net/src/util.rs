@@ -43,6 +43,19 @@ pub(crate) const fn bodyless(status: u16) -> bool {
     matches!(status, 100..=199 | 204 | 304)
 }
 
+/// The one read-size rule for every received stream: deliver what has
+/// `arrived` (a transport that cannot tell passes the buffer space it has),
+/// bounded by the consumer's backpressure `room`; never zero, so a read
+/// always makes progress. No content-type cases, no timing heuristics.
+#[cfg_attr(
+    not(windows),
+    expect(dead_code, reason = "the other stacks size their own reads")
+)]
+pub(crate) const fn read_len(arrived: usize, room: usize) -> usize {
+    let n = if arrived < room { arrived } else { room };
+    if n == 0 { 1 } else { n }
+}
+
 /// Append a raw header; invalid names / values (CTL bytes, empty name) are skipped.
 #[inline]
 pub(crate) fn try_append_header_bytes(map: &mut HeaderMap, name: &[u8], value: &[u8]) {

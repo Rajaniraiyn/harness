@@ -409,6 +409,17 @@ impl ChunkSender {
         self.shared.lock().version = Some(version);
     }
 
+    /// Bytes the consumer takes before the backend is paused: the most a
+    /// read should ask for ([`crate::util::read_len`]).
+    #[cfg_attr(
+        not(windows),
+        expect(dead_code, reason = "the other stacks size their own reads")
+    )]
+    pub(crate) fn room(&self) -> usize {
+        self.shared
+            .high_water
+            .saturating_sub(self.shared.lock().buffered)
+    }
     /// Queue body bytes while the stream is open (one lock); see [`Pushed`].
     pub(crate) fn push<'a>(&self, chunk: impl Into<Chunk<'a>>) -> Pushed {
         let chunk = chunk.into();

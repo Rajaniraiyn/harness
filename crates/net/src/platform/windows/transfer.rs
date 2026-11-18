@@ -6,23 +6,23 @@
 //! OS may still touch (request body, read buffer) lives in the context, so it
 //! outlives every in-flight operation. The body control holds only a `Weak`.
 //!
+//! Reads, one rule for every body ([`crate::util::read_len`]):
+//! `WinHttpQueryDataAvailable` completes once bytes have arrived, then
+//! `WinHttpReadData` takes exactly those, bounded by the consumer's
+//! backpressure room. A flushed event / line / chunk is delivered at once,
+//! whatever the content type, and a quiet stream holds no read buffer (the
+//! buffer is allocated to the arrived size and handed over whole).
+//!
 //! Hot path per body chunk: one uncontended lock on the read buffer when the
 //! read is issued and one when it completes; flow and phase are atomics.
-//!
-//! Reads: bulk bodies use direct `WinHttpReadData` calls, which `WinHTTP`
-//! completes only once the buffer is full (or the body ends). An event
-//! stream (`text/event-stream`) asks `WinHttpQueryDataAvailable` first and
-//! reads only what arrived, so an event the server flushed is delivered at
-//! once instead of when enough later bytes fill the buffer.
 
 use std::ffi::c_void;
 use std::ptr;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::Instant;
 
 use bytes::{Bytes, BytesMut};
-use http::{HeaderMap, Uri};
+use http::Uri;
 use windows_sys::Win32::Networking::WinHttp as wh;
 
 use super::ffi::{self, Gate, Hinternet};
@@ -41,29 +41,14 @@ const FLAGS: u32 = wh::WINHTTP_CALLBACK_FLAG_SENDREQUEST_COMPLETE
     | wh::WINHTTP_CALLBACK_FLAG_SECURE_FAILURE
     | wh::WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING;
 
-/// Read sizing (see [`ReadBuf::next_len`]). Reads start at `MIN_READ` so
-/// small bodies allocate little, and double while they come back full and
-/// `WinHTTP` (not the consumer) is the bottleneck, up to a cap that depends
-/// on where `WinHTTP` puts the bytes:
-/// - plaintext is received straight into our buffer, so the cost is per
-///   read and large reads amortise it (`MAX_READ`);
-/// - TLS is decrypted in `WinHTTP`'s own buffer and copied into ours; a copy
-///   target beyond `MAX_TLS_READ` no longer stays cache-resident, and the
-///   copy, not the decrypt, sets the pace.
-const MIN_READ: usize = 16 * 1024;
-const MAX_READ: usize = 512 * 1024;
-const MAX_TLS_READ: usize = 64 * 1024;
-
 /// [`Transfer::flags`]: headers delivered, body reads may be issued.
 const READING: u8 = 1;
 /// Terminal: finished, failed or cancelled.
 const DONE: u8 = 1 << 1;
 /// Consumer asked us to stop reading (level from the core).
 const PAUSED: u8 = 1 << 2;
-/// A read owns the buffer (in flight, or its completion is being handled).
+/// A query / read owns the buffer (in flight, or its completion is being handled).
 const BUSY: u8 = 1 << 3;
-/// Event stream: query what arrived, then read just that.
-const STREAM: u8 = 1 << 4;
 
 pub(super) struct Transfer {
     /// Request handle (closed once, via the gate).
@@ -72,8 +57,7 @@ pub(super) struct Transfer {
     _session: (ffi::Handle, Arc<Session>),
     /// Request body — referenced by `WinHTTP` until the send completes.
     body: Option<Bytes>,
-    /// `https` request (decides the read cap, and the TLS part of
-    /// [`ffi::connected`]).
+    /// `https` request (the TLS part of [`ffi::connected`]).
     secure: bool,
     /// Strip credentials on redirects that leave this origin.
     strip_origin: Option<Origin>,
@@ -82,7 +66,7 @@ pub(super) struct Transfer {
     body_tx: ChunkSender,
     /// Exclusively owned by whoever set [`BUSY`]; the mutex only makes that
     /// hand-off safe Rust (it is never contended).
-    buf: Mutex<ReadBuf>,
+    buf: Mutex<BytesMut>,
     flags: AtomicU8,
     /// Pending [`Transfer::pump`] requests (trampoline: one pumper at a time).
     pumps: AtomicUsize,
@@ -125,15 +109,7 @@ pub(super) fn start(
         strip_origin,
         redirected: follows.then(Mutex::default),
         body_tx,
-        buf: Mutex::new(ReadBuf {
-            buf: BytesMut::new(),
-            spare: BytesMut::new(),
-            len: MIN_READ,
-            asked: 0,
-            cap: MAX_READ,
-            issued: Instant::now(),
-            done: None,
-        }),
+        buf: Mutex::new(BytesMut::new()),
         flags: AtomicU8::new(0),
         pumps: AtomicUsize::new(0),
     });
@@ -168,57 +144,6 @@ pub(super) fn start(
     Ok(())
 }
 
-/// Read buffers. Zero-copy chunks keep their allocation shared with the
-/// consumer; two buffers alternate so the one the consumer released by the
-/// time of the next-but-one read is reused warm instead of reallocated.
-struct ReadBuf {
-    buf: BytesMut,
-    spare: BytesMut,
-    /// Next read size.
-    len: usize,
-    /// Size of the read in flight (`len`, or less in stream mode).
-    asked: usize,
-    /// Growth cap for this connection ([`MAX_READ`] / [`MAX_TLS_READ`]).
-    cap: usize,
-    /// When the read in flight was issued.
-    issued: Instant,
-    /// When the previous read completed.
-    done: Option<Instant>,
-}
-
-impl ReadBuf {
-    /// Size the read after one that returned `n` of `len` bytes. Only a full
-    /// read says anything (a short one means the network is the limit).
-    /// If more time passed between the previous completion and this issue
-    /// (the consumer draining a paused stream) than `WinHTTP` took to fill
-    /// the buffer, the consumer is the bottleneck: bigger reads cannot help
-    /// it, smaller ones reach it cache-hot, so halve. Otherwise double.
-    fn next_len(&mut self, n: usize, now: Instant) {
-        let idle = self.done.map(|d| self.issued.saturating_duration_since(d));
-        self.done = Some(now);
-        if n != self.len {
-            return;
-        }
-        self.len = if idle.is_some_and(|idle| idle > now - self.issued) {
-            (n / 2).max(MIN_READ)
-        } else {
-            (n * 2).min(self.cap)
-        };
-    }
-
-    /// An empty buffer with `len` spare bytes.
-    fn prepare(&mut self, len: usize) -> *mut u8 {
-        self.asked = len;
-        self.buf.clear();
-        if !self.buf.try_reclaim(len) {
-            std::mem::swap(&mut self.buf, &mut self.spare);
-            self.buf.clear();
-        }
-        self.buf.reserve(len);
-        self.buf.spare_capacity_mut().as_mut_ptr().cast()
-    }
-}
-
 /// Flow control / cancellation entry points for the core.
 struct Control(Weak<Transfer>);
 
@@ -238,14 +163,6 @@ impl BodyControl for Control {
             ctx.fail(NetError::Cancelled);
         }
     }
-}
-
-/// `Content-Type: text/event-stream` (parameters ignored).
-fn is_event_stream(headers: &HeaderMap) -> bool {
-    headers
-        .get(http::header::CONTENT_TYPE)
-        .and_then(|v| v.as_bytes().split(|&b| b == b';').next())
-        .is_some_and(|t| t.trim_ascii().eq_ignore_ascii_case(b"text/event-stream"))
 }
 
 impl Transfer {
@@ -315,10 +232,7 @@ impl Transfer {
             .redirected
             .as_ref()
             .and_then(|r| crate::util::lock(r).take());
-        let stream = is_event_stream(&head.headers);
-        if self.secure {
-            crate::util::lock(&self.buf).cap = MAX_TLS_READ;
-        }
+
         // WinHTTP removes `Content-Encoding` / `Content-Length` itself when
         // it decodes: the headers always describe the delivered bytes.
         self.body_tx.respond_with(
@@ -328,8 +242,7 @@ impl Transfer {
                 decoded: Some(false),
             },
         );
-        let mode = if stream { READING | STREAM } else { READING };
-        self.flags.fetch_or(mode, Ordering::AcqRel);
+        self.flags.fetch_or(READING, Ordering::AcqRel);
         self.pump();
     }
 
@@ -358,9 +271,8 @@ impl Transfer {
             .try_update(Ordering::AcqRel, Ordering::Acquire, |f| {
                 (f & (READING | DONE | PAUSED | BUSY) == READING).then_some(f | BUSY)
             });
-        let Ok(flags) = claimed else { return };
-        if flags & STREAM == 0 {
-            return self.read(usize::MAX);
+        if claimed.is_err() {
+            return;
         }
         let rc = self.gate.call(|h| {
             // SAFETY: valid request handle; the count arrives with DATA_AVAILABLE.
@@ -371,26 +283,22 @@ impl Transfer {
         }
     }
 
-    /// `DATA_AVAILABLE` (stream mode, [`BUSY`] held): read what arrived.
-    fn on_available(&self, n: usize) {
-        if n == 0 {
+    /// `DATA_AVAILABLE` ([`BUSY`] held): read what arrived, within the room.
+    fn on_available(&self, arrived: usize) {
+        if arrived == 0 {
             return self.finish();
         }
-        self.read(n);
-    }
-
-    /// Read up to `max` bytes ([`BUSY`] held).
-    fn read(&self, max: usize) {
-        let (dst, len) = {
-            let mut rb = crate::util::lock(&self.buf);
-            rb.issued = Instant::now();
-            let len = rb.len.min(max);
-            (rb.prepare(len), len)
+        let len = crate::util::read_len(arrived, self.body_tx.room());
+        let dst = {
+            let mut buf = crate::util::lock(&self.buf);
+            *buf = BytesMut::with_capacity(len);
+            buf.spare_capacity_mut().as_mut_ptr()
         };
         let rc = self.gate.call(|h| {
             // SAFETY: `dst` has `len` spare bytes owned by this read (BUSY)
             // and lives in the lent context until READ_COMPLETE or
-            // HANDLE_CLOSING.
+            // HANDLE_CLOSING. `len` ≤ the DWORD `arrived`: those bytes are
+            // there, so the read completes without waiting for more.
             ffi::pending(unsafe { wh::WinHttpReadData(h, dst.cast(), len as u32, ptr::null_mut()) })
         });
         if let Some(Err(code)) = rc {
@@ -402,38 +310,20 @@ impl Transfer {
         if n == 0 {
             return self.finish();
         }
-        let now = Instant::now();
-        let mut guard = crate::util::lock(&self.buf);
-        let asked = guard.asked;
-        let n = n.min(asked);
-        guard.next_len(n, now);
-        let ReadBuf { buf, spare, .. } = &mut *guard;
-        // SAFETY: WinHTTP initialised `n` bytes of the spare capacity lent by
-        // `read` (the buffer was empty then).
-        unsafe { buf.set_len(n) };
-        // A mostly full buffer is handed over zero-copy; a short one is
-        // copied out and its buffer reused, so a trickle of small TLS
-        // records never pins a large buffer per record.
-        if n >= asked / 2 {
-            let chunk = buf.split().freeze();
-            // The emptied handle still references the allocation: keep it
-            // as the spare for reclaiming.
-            std::mem::swap(buf, spare);
-            drop(guard);
-            self.body_tx.push(chunk);
-        } else {
-            // Copy out after unlocking (the core may call back into
-            // `set_paused`); BUSY keeps the buffer ours meanwhile.
-            let data = buf.as_ptr();
-            drop(guard);
-            // SAFETY: the buffer is untouched while BUSY is held by us.
-            self.body_tx
-                .push(unsafe { std::slice::from_raw_parts(data, n) });
-        }
+        let chunk = {
+            let mut buf = crate::util::lock(&self.buf);
+            let n = n.min(buf.capacity());
+            // SAFETY: WinHTTP initialised `n` bytes of the spare capacity
+            // lent by `on_available` (the buffer was empty then).
+            unsafe { buf.set_len(n) };
+            std::mem::take(&mut *buf).freeze()
+        };
+        // Sized to what arrived, so handed over whole: the core copies a
+        // small chunk into its coalescing tip, a large one passes zero-copy.
+        self.body_tx.push(chunk);
         self.flags.fetch_and(!BUSY, Ordering::AcqRel);
         self.pump();
     }
-
     /// `REDIRECT`: remember where, strip credentials
     /// when leaving the origin.
     fn on_redirect(&self, next: Option<Uri>) {
@@ -501,21 +391,5 @@ unsafe extern "system" fn callback(
     if !handled {
         // A waker (or waiter) panicked: end the transfer, contained again.
         rt::os_callback(|| ctx.fail(NetError::io("WinHTTP callback panicked")));
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn event_stream_detection() {
-        let mut h = HeaderMap::new();
-        assert!(!is_event_stream(&h));
-        h.insert(
-            http::header::CONTENT_TYPE,
-            http::HeaderValue::from_static("Text/Event-Stream; charset=utf-8"),
-        );
-        assert!(is_event_stream(&h));
     }
 }

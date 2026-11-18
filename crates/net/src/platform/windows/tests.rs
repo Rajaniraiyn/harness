@@ -935,8 +935,8 @@ fn loopback_total_deadline_cancels_without_polling() {
     let closed = crate::util::lock(&seen.closed_after_ms)[0];
     eprintln!("closed after {closed} ms");
     assert!(closed < 2_000, "{closed} ms");
-    // Whatever was queued (here nothing: the bulk read was still waiting
-    // to fill), then the timeout.
+    // Whatever was queued (at most the two bytes that arrived), then the
+    // timeout.
     let mut body = r.into_body();
     let (n, err) = block_on(drain(&mut body));
     eprintln!("after the deadline: {n} bytes, {err:?}");
@@ -974,6 +974,38 @@ fn loopback_quiet_sse_event_is_delivered_immediately() {
     });
     eprintln!("first SSE event after {first:?}");
     assert!(first < Duration::from_millis(1_000), "{first:?}");
+    wait_zero(&LIVE_TRANSFERS, "transfers");
+}
+
+/// Every body is read as it arrives, whatever its content type: an NDJSON
+/// line the server flushed reaches the consumer before the next one exists.
+#[test]
+fn loopback_ndjson_trickle_is_delivered_per_line() {
+    static NDJSON: &[Step] = &[
+        Step::Write(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nTransfer-Encoding: chunked\r\n\r\n8\r\n{\"i\":1}\n\r\n",
+        ),
+        Step::Sleep(1_500),
+        Step::Write(b"8\r\n{\"i\":2}\n\r\n0\r\n\r\n"),
+    ];
+    let _g = serial();
+    let (port, _) = script_server(NDJSON);
+    let c = loopback();
+    let t0 = Instant::now();
+    let (first, at, rest) = block_on(async {
+        let r = c
+            .send(Request::get(format!("http://127.0.0.1:{port}/stream")))
+            .await
+            .expect("head");
+        let mut body = r.into_body();
+        let first = next(&mut body).await.expect("chunk").expect("ok");
+        let at = t0.elapsed();
+        (first, at, drain(&mut body).await)
+    });
+    eprintln!("first NDJSON line after {at:?}");
+    assert_eq!(&first[..], b"{\"i\":1}\n");
+    assert!(at < Duration::from_millis(1_000), "{at:?}");
+    assert_eq!(rest, (8, None));
     wait_zero(&LIVE_TRANSFERS, "transfers");
 }
 

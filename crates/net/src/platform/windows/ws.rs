@@ -16,7 +16,7 @@
 //! (the payload stays owned here until `WRITE_COMPLETE`; the next send waits
 //! for that slot): no completion channel per send, and a write that pends
 //! costs no extra wake. A later write failure fails the connection and
-//! surfaces on the next send / recv. A round trip allocates nothing here.
+//! surfaces on the next send / recv.
 //!
 //! Ownership: one [`WsShared`] lent once per `WinHTTP` handle (upgrade request,
 //! socket); each lend is reclaimed by that handle's `HANDLE_CLOSING`.
@@ -52,18 +52,16 @@ const FLAGS: u32 = wh::WINHTTP_CALLBACK_FLAG_SENDREQUEST_COMPLETE
     | wh::WINHTTP_CALLBACK_STATUS_SHUTDOWN_COMPLETE
     | wh::WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING;
 
-/// Receives go into the spare capacity of one buffer and every message is
-/// split off it zero-copy, so small messages pack into one allocation that
-/// is reclaimed in place once the caller has dropped them (no allocation or
-/// copy per message). Fragments land directly behind each other, so a
-/// message is never copied to be reassembled (only when it outgrows the
-/// buffer). A fragment that fills the receive doubles the next one up to
-/// [`MAX_RECV`]; after a message the size follows that message's size.
-const MIN_RECV: usize = 16 * 1024;
-const MAX_RECV: usize = 1024 * 1024;
-/// Spare capacity kept after a message; more (left over from bulk traffic)
-/// is let go, so the block is freed with the messages that pin it.
-const MAX_KEEP: usize = 64 * 1024;
+/// Receive block: one TLS record's worth. Every receive takes what has
+/// arrived into the block's free space ([`crate::util::read_len`], bounded
+/// by the message cap); fragments land behind each other, so a message
+/// outgrowing the block just grows it (no reassembly copy, no sizing
+/// heuristic).
+const RECV_BLOCK: usize = 16 * 1024;
+/// A complete message smaller than this (or than 1/8 of the block) is
+/// copied out and the block reused, so a small message never pins a
+/// large block; a larger one takes the block with it, zero-copy.
+const COPY_MAX: usize = 4 * 1024;
 /// RFC 6455 §5.5: control frame payload ≤ 125 bytes (2 for the code).
 const MAX_CLOSE_REASON: usize = 123;
 
@@ -106,8 +104,6 @@ struct WsState {
     rx: BytesMut,
     /// Spare bytes lent to the in-flight receive.
     rx_lent: usize,
-    /// Next receive size.
-    rx_len: usize,
     /// `Some(is_text)` while a fragmented message is incomplete.
     partial: Option<bool>,
     ready: VecDeque<Result<WsMessage, NetError>>,
@@ -220,7 +216,6 @@ pub(super) async fn connect(
             recv_busy: false,
             rx: BytesMut::new(),
             rx_lent: 0,
-            rx_len: MIN_RECV,
             partial: None,
             ready: VecDeque::new(),
             recv_waiters: Waiters::default(),
@@ -525,14 +520,10 @@ impl WsShared {
             // At most one byte past the message cap, so an oversized message
             // is detected before the buffer grows any further.
             let room = (self.max_message - s.rx.len().min(self.max_message)).saturating_add(1);
-            let want = s.rx_len.min(room);
-            // Reclaims in place when every message split off is dropped.
-            s.rx.reserve(want);
+            s.rx.reserve(RECV_BLOCK.min(room));
             let spare = s.rx.spare_capacity_mut();
-            let dst = (
-                spare.as_mut_ptr(),
-                spare.len().min(want).min(u32::MAX as usize),
-            );
+            let want = crate::util::read_len(spare.len(), room);
+            let dst = (spare.as_mut_ptr(), want.min(u32::MAX as usize));
             s.rx_lent = dst.1;
             dst
         };
@@ -612,21 +603,17 @@ impl WsShared {
                 match ty {
                     TEXT_FRAG | BIN_FRAG => {
                         s.partial.get_or_insert(text);
-                        if n == s.rx_lent {
-                            s.rx_len = (s.rx_len * 2).min(MAX_RECV);
-                        }
                         Waiters::default()
                     }
                     TEXT | BIN => {
                         let text = s.partial.take().unwrap_or(text);
-                        let payload = s.rx.split().freeze();
-                        s.rx_len = payload
-                            .len()
-                            .checked_next_power_of_two()
-                            .map_or(MAX_RECV, |n| n.clamp(MIN_RECV, MAX_RECV));
-                        if s.rx.capacity() > MAX_KEEP {
-                            s.rx = BytesMut::new();
-                        }
+                        let payload = if s.rx.len() < COPY_MAX.max(s.rx.capacity() / 8) {
+                            let small = Bytes::copy_from_slice(&s.rx);
+                            s.rx.clear();
+                            small
+                        } else {
+                            std::mem::take(&mut s.rx).freeze()
+                        };
                         let msg = crate::ws::received(if text {
                             WsMessage::Text(payload)
                         } else {
