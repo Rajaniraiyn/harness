@@ -310,6 +310,74 @@ fn streams_big_body_with_backpressure_and_cancel() {
     });
 }
 
+/// A parked connection the server closes is evicted by its FIN (no
+/// request, no timer tick), and the watcher then exits.
+#[test]
+fn parked_connection_closed_by_server_is_evicted() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    std::thread::spawn(move || {
+        let (mut conn, _) = listener.accept().expect("accept");
+        let mut buf = [0u8; 1024];
+        let _ = conn.read(&mut buf);
+        conn.write_all(&ok("x")).expect("write");
+        std::thread::sleep(Duration::from_millis(100));
+        // Keep-alive promised, then closed while parked.
+    });
+    let c = native();
+    let pool = &c.inner.backend.native.shared.pool;
+    rt::run(async {
+        let r = c
+            .send(Request::get(format!("http://127.0.0.1:{port}/")))
+            .await
+            .expect("send");
+        assert_eq!(&*r.text().await.expect("body"), "x");
+        assert_eq!(pool.parked(), (1, true), "parked and watched");
+        let t = Instant::now();
+        while pool.parked() != (0, false) {
+            assert!(t.elapsed() < Duration::from_secs(5), "{:?}", pool.parked());
+            rt::sleep(Duration::from_millis(10)).await;
+        }
+    });
+}
+
+/// `max_connections_per_host`: concurrent requests share the capped
+/// connections instead of opening more.
+#[test]
+fn per_host_cap_queues_requests() {
+    let (port, accepts) = server(Arc::new(|_: &Seen| {
+        std::thread::sleep(Duration::from_millis(50));
+        ok("y")
+    }));
+    let c = Client::builder()
+        .proxy(crate::ProxyOptions::None)
+        .max_connections_per_host(std::num::NonZeroUsize::new(2).expect("2"))
+        .build()
+        .expect("client");
+    rt::run(async {
+        let joins: Vec<_> = (0..6)
+            .map(|_| {
+                let c = c.clone();
+                rt::spawn(async move {
+                    let r = c
+                        .send(Request::get(format!("http://127.0.0.1:{port}/")))
+                        .await
+                        .expect("send");
+                    r.text().await.expect("body").to_string()
+                })
+            })
+            .collect();
+        for j in joins {
+            assert_eq!(j.await, "y");
+        }
+    });
+    assert_eq!(
+        accepts.load(Ordering::SeqCst),
+        2,
+        "capped at two connections"
+    );
+}
+
 #[test]
 #[ignore = "network"]
 fn live_native_tls_direct() {
@@ -339,6 +407,29 @@ fn live_native_rejects_bad_certificates() {
             let r = c.send(Request::get(url)).await;
             eprintln!("{url}: {r:?}");
             assert!(matches!(r, Err(NetError::Tls(_))), "{url}: {r:?}");
+        }
+    });
+}
+
+/// A pooled h2 connection quiet past `AT_RISK` answers a PING before the
+/// next request goes out on it, and then serves that request.
+#[test]
+#[ignore = "network"]
+fn live_native_h2_reuse_after_quiet() {
+    let c = Client::builder()
+        .http_version(crate::HttpVersionPref::Http2)
+        .timeout(Duration::from_secs(30))
+        .build()
+        .expect("client");
+    rt::run(async {
+        let url = "https://www.google.com/robots.txt";
+        for gap in [0, 0, 11] {
+            rt::sleep(Duration::from_secs(gap)).await;
+            let t = Instant::now();
+            let r = c.send(Request::get(url)).await.expect("GET");
+            assert_eq!(r.version(), Some(crate::Version::HTTP_2));
+            assert!(!r.bytes().await.expect("body").is_empty());
+            eprintln!("after {gap} s quiet: {:?}", t.elapsed());
         }
     });
 }

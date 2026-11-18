@@ -42,7 +42,7 @@ use http::{HeaderMap, Version, header};
 use self::h1::{BodyDecoder, Framing, Step};
 use self::h2::H2Conn;
 use self::inflate::{Coding, Decoder};
-use self::pool::{H2Lookup, Pool};
+use self::pool::{Lookup, Pool};
 use self::stream::Conn;
 use self::tls::{Alpn, Credential};
 use super::{Origin, WinHttp};
@@ -73,10 +73,10 @@ impl Native {
     pub(super) fn new(options: Arc<ClientOptions>, winhttp: Arc<WinHttp>) -> Self {
         Self {
             shared: Arc::new(Shared {
+                pool: Arc::new(Pool::new(options.max_connections_per_host)),
                 options,
                 winhttp,
                 cred: OnceLock::new(),
-                pool: Arc::default(),
             }),
         }
     }
@@ -150,34 +150,33 @@ impl Shared {
     }
 
     /// The origin's HTTP/2 connection, a pooled HTTP/1.1 one (`true` =
-    /// reused) or a fresh one (h2 when ALPN picks it).
-    async fn link(&self, origin: &Origin, req: &Prepared, flow: &Flow) -> Result<Link, NetError> {
-        let offer = if origin.secure && self.options.http_version != HttpVersionPref::Http1 {
+    /// reused) or a fresh one (h2 when ALPN picks it), within the origin's
+    /// connection cap.
+    async fn link(
+        self: &Arc<Self>,
+        origin: &Origin,
+        req: &Prepared,
+        flow: &Flow,
+    ) -> Result<Link, NetError> {
+        let best = if origin.secure && self.options.http_version != HttpVersionPref::Http1 {
             Alpn::H2
         } else {
             Alpn::Http1
         };
-        let claim = if offer == Alpn::H2 {
-            match cancellable(flow, poll_fn(|cx| self.pool.poll_h2(origin, cx))).await? {
-                H2Lookup::Conn(c) => return Ok(Link::H2(c)),
-                H2Lookup::Claimed(c) => Some(c),
-                H2Lookup::Unknown => None,
-            }
-        } else {
-            None
-        };
-        if claim.is_none()
-            && let Some(c) = self.pool.take(origin)
-        {
-            return Ok(Link::H1(c, true));
-        }
-        let conn = outline(self.connect(origin, req, flow, offer)).await?;
+        let open =
+            match cancellable(flow, poll_fn(|cx| self.pool.poll_get(origin, best, cx))).await? {
+                Lookup::H2(c) => return Ok(Link::H2(c)),
+                Lookup::Idle(c) => return Ok(Link::H1(c, true)),
+                Lookup::Open(o) => o,
+            };
+        let mut conn = outline(self.connect(origin, req, flow, open.offer)).await?;
+        conn.lease = Some(open.lease);
         if conn.alpn() == Alpn::H2 {
             let h2 = H2Conn::start(conn);
             self.pool.put_h2(origin, &h2);
             return Ok(Link::H2(h2));
         }
-        drop(claim);
+        drop(open.claim);
         Ok(Link::H1(conn, false))
     }
 
@@ -357,6 +356,7 @@ async fn fill(conn: &mut Conn, flow: &Flow, timer: &mut IdleTimer) -> Result<usi
 /// A request failure and whether replaying it on a new connection is safe
 /// (HTTP/1.1: a reused connection failed before any response byte arrived;
 /// HTTP/2: the request was never written, or the server refused it).
+#[derive(Debug)]
 pub(super) struct Failed {
     pub(super) err: NetError,
     pub(super) retry: bool,

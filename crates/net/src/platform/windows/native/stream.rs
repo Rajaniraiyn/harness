@@ -10,6 +10,7 @@ use std::task::{Context, Poll};
 
 use bytes::BytesMut;
 
+use super::pool::Lease;
 use super::tcp::{self, Socket};
 use super::tls::{self, Alpn, Credential, Open, Sizes, Sspi};
 use crate::error::NetError;
@@ -73,6 +74,8 @@ pub(crate) struct Conn {
     alpn: Alpn,
     /// Current receive size (see [`next_read`]).
     read: usize,
+    /// The origin's connection slot this one holds (pooled requests only).
+    pub(crate) lease: Option<Lease>,
 }
 
 impl std::fmt::Debug for Conn {
@@ -111,6 +114,7 @@ impl Conn {
             wbuf: Vec::new(),
             alpn,
             read: MIN_READ,
+            lease: None,
         }
     }
 
@@ -121,6 +125,12 @@ impl Conn {
     /// Idle-connection liveness check (see [`Socket::is_stale`]).
     pub(crate) fn is_stale(&self) -> bool {
         !self.rx.is_empty() || self.sock.is_stale()
+    }
+
+    /// A parked connection became unusable; else `cx` is woken when it may
+    /// have (see [`Socket::poll_closed`]).
+    pub(crate) fn poll_closed(&self, cx: &mut Context<'_>) -> bool {
+        !self.rx.is_empty() || self.sock.poll_closed(cx)
     }
 
     /// Receive more plaintext into `rx`. `Ok(n > 0)` = bytes appended,

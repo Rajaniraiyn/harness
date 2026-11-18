@@ -1,11 +1,21 @@
-//! Per-origin keep-alive pool: idle HTTP/1.1 connections (LIFO, so the
-//! warmest socket is reused first) and at most one shared HTTP/2
-//! connection per origin. Idle connections expire after [`IDLE_TIMEOUT`];
-//! one `rt` timer task sleeps until the earliest expiry while anything is
-//! pooled and exits when the pool empties, so an idle client holds no timer.
-//! Dropping the pool (the client) closes its HTTP/2 connections.
+//! Per-origin connections: idle HTTP/1.1 ones (LIFO, so the warmest socket
+//! is reused first), at most one shared HTTP/2 one, and the cap
+//! [`ClientOptions::max_connections_per_host`]: every open connection holds
+//! a [`Lease`] of its origin (idle ones included, as in `WinHTTP`), and a
+//! request at the cap waits for an idle connection or a released lease.
+//!
+//! Parked connections cost no wakeups: one watcher task, alive only while
+//! something is parked, waits on their sockets' read readiness (a FIN, RST
+//! or unsolicited byte evicts the connection at once) and on one timer for
+//! the oldest entry's [`IDLE_TIMEOUT`]. HTTP/2 connections expire on their
+//! own (their driver owns the socket). Dropping the pool (the client)
+//! closes its HTTP/2 connections.
+//!
+//! [`ClientOptions::max_connections_per_host`]: crate::ClientOptions::max_connections_per_host
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::future::{Future, poll_fn};
+use std::num::NonZeroUsize;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
@@ -13,11 +23,15 @@ use std::time::{Duration, Instant};
 use super::super::Origin;
 use super::h2::H2Conn;
 use super::stream::Conn;
+use super::tls::Alpn;
+use crate::util::Waiters;
 
 /// How long an idle connection is kept (servers commonly close at 60–120 s).
 pub(crate) const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 /// Idle connections kept per origin.
 const MAX_IDLE: usize = 32;
+/// Origins remembered while nothing of theirs is open (what they speak).
+const MAX_ORIGINS: usize = 64;
 
 struct Idle {
     conn: Conn,
@@ -28,7 +42,7 @@ struct Idle {
 enum H2Slot {
     Ready(Arc<H2Conn>),
     /// A connection known to negotiate h2 is being opened: wait for it.
-    Connecting(Vec<Waker>),
+    Connecting,
 }
 
 /// One origin's connections. Few origins per client: a linear scan over a
@@ -39,11 +53,26 @@ struct Entry {
     h2: Option<H2Slot>,
     /// Negotiated h2 before (later connects are coalesced).
     speaks_h2: bool,
+    /// Needs HTTP/1.1 (connection-bound Windows authentication).
+    h1_only: bool,
+    /// Leases out: open connections, idle ones included.
+    open: usize,
+    /// Requests waiting at the cap or for the h2 connection being opened.
+    waiting: Waiters,
+}
+
+impl Entry {
+    /// Nothing open, parked, awaited or worth remembering.
+    fn is_empty(&self) -> bool {
+        self.open == 0 && self.idle.is_empty() && self.h2.is_none() && self.waiting.is_empty()
+    }
 }
 
 #[derive(Default)]
 struct State {
     origins: Vec<Entry>,
+    /// The idle watcher's waker (`Some` while it runs).
+    watcher: Option<Waker>,
 }
 
 impl State {
@@ -60,26 +89,78 @@ impl State {
                 idle: Vec::new(),
                 h2: None,
                 speaks_h2: false,
+                h1_only: false,
+                open: 0,
+                waiting: Waiters::default(),
             });
             self.origins.len() - 1
         };
         &mut self.origins[i]
     }
 
-    /// Forget entries with nothing left to remember.
+    /// Forget entries with nothing left to remember, and the oldest idle
+    /// knowledge past [`MAX_ORIGINS`].
     fn prune(&mut self) {
         self.origins
-            .retain(|e| !e.idle.is_empty() || e.h2.is_some() || e.speaks_h2);
+            .retain(|e| !e.is_empty() || e.speaks_h2 || e.h1_only);
+        let mut excess = self.origins.len().saturating_sub(MAX_ORIGINS);
+        self.origins.retain(|e| {
+            let drop = excess > 0 && e.is_empty();
+            excess -= usize::from(drop);
+            !drop
+        });
     }
 }
 
-/// What a request should use for an origin's HTTP/2.
-pub(crate) enum H2Lookup {
-    Conn(Arc<H2Conn>),
-    /// Open the connection; others wait on the claim until it resolves.
-    Claimed(Claim),
-    /// Not known to speak h2: connect normally.
-    Unknown,
+/// What a request gets for an origin.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "returned once per request; boxing would allocate per request"
+)]
+pub(crate) enum Lookup {
+    H2(Arc<H2Conn>),
+    /// A parked HTTP/1.1 connection.
+    Idle(Conn),
+    /// Room for a new connection.
+    Open(Open),
+}
+
+/// Room for one new connection.
+pub(crate) struct Open {
+    pub(crate) lease: Lease,
+    /// Set when this connect opens the origin's HTTP/2 connection for
+    /// everyone (others wait until it resolves).
+    pub(crate) claim: Option<Claim>,
+    /// The best protocol to offer in ALPN.
+    pub(crate) offer: Alpn,
+}
+
+/// One open connection of an origin, released on drop (the connection's).
+pub(crate) struct Lease {
+    pool: Weak<Pool>,
+    origin: Origin,
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        let Some(pool) = self.pool.upgrade() else {
+            return;
+        };
+        let waiting = {
+            let mut s = pool.lock();
+            let Some(e) = s.find(&self.origin) else {
+                return;
+            };
+            e.open = e.open.saturating_sub(1);
+            if matches!(&e.h2, Some(H2Slot::Ready(c)) if !c.is_open()) {
+                e.h2 = None;
+            }
+            let w = e.waiting.take();
+            s.prune();
+            w
+        };
+        waiting.wake();
+    }
 }
 
 /// Exclusive right to open an origin's HTTP/2 connection; released (and
@@ -91,24 +172,24 @@ pub(crate) struct Claim {
 
 impl Drop for Claim {
     fn drop(&mut self) {
-        let waiters = {
+        let waiting = {
             let mut s = self.pool.lock();
-            match s.find(&self.origin).map(|e| &mut e.h2) {
-                Some(slot @ Some(H2Slot::Connecting(_))) => match slot.take() {
-                    Some(H2Slot::Connecting(w)) => w,
-                    _ => Vec::new(),
-                },
-                _ => Vec::new(),
+            match s.find(&self.origin) {
+                Some(e) if matches!(e.h2, Some(H2Slot::Connecting)) => {
+                    e.h2 = None;
+                    e.waiting.take()
+                }
+                _ => return,
             }
         };
-        waiters.into_iter().for_each(Waker::wake);
+        waiting.wake();
     }
 }
 
-#[derive(Default)]
 pub(crate) struct Pool {
     state: Mutex<State>,
-    sweeping: AtomicBool,
+    /// Connections per origin.
+    limit: usize,
 }
 
 impl std::fmt::Debug for Pool {
@@ -129,154 +210,188 @@ impl Drop for Pool {
 }
 
 impl Pool {
-    fn lock(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    pub(crate) fn new(limit: Option<NonZeroUsize>) -> Self {
+        Self {
+            state: Mutex::default(),
+            limit: limit.map_or(usize::MAX, NonZeroUsize::get),
+        }
     }
 
-    /// Most recently parked live connection for `origin`.
-    pub(crate) fn take(&self, origin: &Origin) -> Option<Conn> {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        crate::util::lock(&self.state)
+    }
+
+    /// The origin's live HTTP/2 connection (`best` = [`Alpn::H2`]: the
+    /// request may use one), its newest live idle connection, or room for
+    /// a new one; waits at the cap and while another request opens the h2
+    /// connection.
+    pub(crate) fn poll_get(
+        self: &Arc<Self>,
+        origin: &Origin,
+        best: Alpn,
+        cx: &Context<'_>,
+    ) -> Poll<Lookup> {
         let now = Instant::now();
         let mut dead = Vec::new();
-        let found = {
+        let got = {
             let mut s = self.lock();
-            let list = &mut s.find(origin)?.idle;
-            let mut found = None;
-            while let Some(idle) = list.pop() {
+            let e = s.entry(origin);
+            let h2 = best == Alpn::H2 && !e.h1_only;
+            if h2 {
+                match &e.h2 {
+                    Some(H2Slot::Ready(c)) if c.is_open() => {
+                        return Poll::Ready(Lookup::H2(Arc::clone(c)));
+                    }
+                    Some(H2Slot::Connecting) => {
+                        e.waiting.register(cx);
+                        return Poll::Pending;
+                    }
+                    _ => e.h2 = None,
+                }
+            }
+            let mut got = None;
+            while let Some(idle) = e.idle.pop() {
                 if now.duration_since(idle.since) < IDLE_TIMEOUT && !idle.conn.is_stale() {
-                    found = Some(idle.conn);
+                    got = Some(Lookup::Idle(idle.conn));
                     break;
                 }
                 dead.push(idle.conn);
             }
-            found
+            // Dead connections still hold their leases: count them released.
+            let open = e.open.saturating_sub(dead.len());
+            match got {
+                Some(g) => Poll::Ready(g),
+                None if open < self.limit => {
+                    e.open += 1;
+                    let claim = h2 && e.speaks_h2;
+                    if claim {
+                        e.h2 = Some(H2Slot::Connecting);
+                    }
+                    Poll::Ready(Lookup::Open(Open {
+                        lease: Lease {
+                            pool: Arc::downgrade(self),
+                            origin: origin.clone(),
+                        },
+                        claim: claim.then(|| Claim {
+                            pool: Arc::clone(self),
+                            origin: origin.clone(),
+                        }),
+                        offer: if h2 { Alpn::H2 } else { Alpn::Http1 },
+                    }))
+                }
+                None => {
+                    e.waiting.register(cx);
+                    Poll::Pending
+                }
+            }
         };
-        drop(dead); // sockets close outside the lock
-        found
+        drop(dead); // sockets close (and leases release) outside the lock
+        got
     }
 
     /// Park a reusable connection.
     pub(crate) fn put(self: &Arc<Self>, origin: &Origin, mut conn: Conn) {
         conn.park();
-        let evicted = {
+        let mut dead = Vec::new();
+        let (spawn, waiting) = {
             let mut s = self.lock();
-            let list = &mut s.entry(origin).idle;
-            let evicted = (list.len() >= MAX_IDLE).then(|| list.remove(0));
-            list.push(Idle {
-                conn,
-                since: Instant::now(),
-            });
-            evicted
-        };
-        drop(evicted);
-        self.ensure_sweeper();
-    }
-
-    /// The live HTTP/2 connection for `origin`, a claim to open it, or
-    /// `Unknown`; waits while another request is opening it.
-    pub(crate) fn poll_h2(self: &Arc<Self>, origin: &Origin, cx: &Context<'_>) -> Poll<H2Lookup> {
-        let mut s = self.lock();
-        let Some(e) = s.find(origin) else {
-            return Poll::Ready(H2Lookup::Unknown);
-        };
-        match &mut e.h2 {
-            Some(H2Slot::Ready(c)) if c.is_open() => {
-                return Poll::Ready(H2Lookup::Conn(Arc::clone(c)));
+            let watcher = s.watcher.clone();
+            let e = s.entry(origin);
+            if e.idle.len() >= MAX_IDLE {
+                dead.push(e.idle.remove(0).conn);
             }
-            Some(H2Slot::Connecting(w)) => {
-                if !w.iter().any(|x| x.will_wake(cx.waker())) {
-                    w.push(cx.waker().clone());
-                }
-                return Poll::Pending;
+            let closed = watcher
+                .as_ref()
+                .is_some_and(|w| conn.poll_closed(&mut Context::from_waker(w)));
+            if closed {
+                dead.push(conn);
+            } else {
+                e.idle.push(Idle {
+                    conn,
+                    since: Instant::now(),
+                });
             }
-            _ => {}
+            let waiting = e.waiting.take();
+            // The watcher's first scan registers everything parked.
+            let spawn = watcher.is_none();
+            if spawn {
+                s.watcher = Some(Waker::noop().clone());
+            }
+            (spawn, waiting)
+        };
+        drop(dead);
+        waiting.wake();
+        if spawn {
+            drop(rt::spawn(watch(Arc::downgrade(self))));
         }
-        if !e.speaks_h2 {
-            e.h2 = None;
-            return Poll::Ready(H2Lookup::Unknown);
-        }
-        e.h2 = Some(H2Slot::Connecting(Vec::new()));
-        Poll::Ready(H2Lookup::Claimed(Claim {
-            pool: Arc::clone(self),
-            origin: origin.clone(),
-        }))
     }
 
     /// Share a new HTTP/2 connection (waking requests waiting for it).
-    pub(crate) fn put_h2(self: &Arc<Self>, origin: &Origin, conn: &Arc<H2Conn>) {
-        let waiters = {
+    pub(crate) fn put_h2(&self, origin: &Origin, conn: &Arc<H2Conn>) {
+        let waiting = {
             let mut s = self.lock();
             let e = s.entry(origin);
             e.speaks_h2 = true;
-            match e.h2.replace(H2Slot::Ready(Arc::clone(conn))) {
-                Some(H2Slot::Connecting(w)) => w,
-                _ => Vec::new(),
-            }
+            e.h2 = Some(H2Slot::Ready(Arc::clone(conn)));
+            e.waiting.take()
         };
-        waiters.into_iter().for_each(Waker::wake);
-        self.ensure_sweeper();
+        waiting.wake();
     }
 
-    fn ensure_sweeper(self: &Arc<Self>) {
-        if self.sweeping.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        let pool = Arc::downgrade(self);
-        drop(rt::spawn(sweep(pool, Instant::now() + IDLE_TIMEOUT)));
+    /// Parked connections, and whether the watcher runs (tests).
+    #[cfg(test)]
+    pub(crate) fn parked(&self) -> (usize, bool) {
+        let s = self.lock();
+        let n = s.origins.iter().map(|e| e.idle.len()).sum();
+        (n, s.watcher.is_some())
     }
 
-    /// Drop expired idle connections; the next expiry while anything is
-    /// left. Nothing parked later expires sooner, so sleeping until then
-    /// misses nothing.
-    fn sweep_once(&self) -> Option<Instant> {
+    /// Evict closed and expired idle connections, (re)registering the
+    /// rest with `cx`; the oldest one's expiry while any is left.
+    fn scan(&self, cx: &mut Context<'_>) -> Option<Instant> {
         let now = Instant::now();
-        let mut next: Option<Instant> = None;
-        let mut due = |t: Instant| next = Some(next.map_or(t, |n| n.min(t)));
         let mut dead = Vec::new();
-        let left = {
+        let next = {
             let mut s = self.lock();
+            if !s.watcher.as_ref().is_some_and(|w| w.will_wake(cx.waker())) {
+                s.watcher = Some(cx.waker().clone());
+            }
+            let mut next: Option<Instant> = None;
             for e in &mut s.origins {
-                dead.extend(
-                    e.idle
-                        .extract_if(.., |i| now.duration_since(i.since) >= IDLE_TIMEOUT),
-                );
+                dead.extend(e.idle.extract_if(.., |i| {
+                    now.duration_since(i.since) >= IDLE_TIMEOUT || i.conn.poll_closed(cx)
+                }));
                 // Oldest first: the front expires first.
                 if let Some(i) = e.idle.first() {
-                    due(i.since + IDLE_TIMEOUT);
-                }
-                if let Some(H2Slot::Ready(c)) = &e.h2 {
-                    // Busy: it expires no sooner than a full timeout from now.
-                    let t = c.idle_deadline().unwrap_or(now + IDLE_TIMEOUT);
-                    if !c.is_open() || t <= now {
-                        c.close();
-                        e.h2 = None;
-                    } else {
-                        due(t);
-                    }
-                } else if e.h2.is_some() {
-                    due(now + IDLE_TIMEOUT); // being opened
+                    let t = i.since + IDLE_TIMEOUT;
+                    next = Some(next.map_or(t, |n| n.min(t)));
                 }
             }
-            s.prune();
+            if next.is_none() {
+                s.watcher = None;
+            }
             next
         };
         drop(dead);
-        left
+        next
     }
 }
 
-async fn sweep(pool: Weak<Pool>, mut next: Instant) {
-    loop {
-        rt::sleep_until(next).await;
-        let Some(p) = pool.upgrade() else { return };
-        if let Some(t) = p.sweep_once() {
-            next = t;
-            continue;
+/// The idle watcher: runs while anything is parked, woken only by a parked
+/// socket's readiness or the oldest expiry. Holds the pool weakly.
+async fn watch(pool: Weak<Pool>) {
+    let mut timer: Option<Pin<Box<rt::Sleep>>> = None;
+    poll_fn(|cx| {
+        loop {
+            let Some(at) = pool.upgrade().and_then(|p| p.scan(cx)) else {
+                return Poll::Ready(());
+            };
+            let t = timer.get_or_insert_with(|| Box::pin(rt::sleep_until(at)));
+            t.as_mut().reset(at);
+            if t.as_mut().poll(cx).is_pending() {
+                return Poll::Pending;
+            }
         }
-        p.sweeping.store(false, Ordering::Release);
-        // A put that raced the reset found `sweeping` still set: recheck.
-        match p.sweep_once() {
-            Some(t) if !p.sweeping.swap(true, Ordering::AcqRel) => next = t,
-            _ => return,
-        }
-    }
+    })
+    .await;
 }

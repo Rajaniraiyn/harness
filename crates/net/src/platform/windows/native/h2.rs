@@ -11,13 +11,23 @@
 //! `WINDOW_UPDATE`s. HPACK: full decoder, stateless encoder. `GOAWAY` /
 //! `REFUSED_STREAM` before a response make the request retryable on a new
 //! connection. Server push is disabled.
+//!
+//! Liveness without idle wakeups: a connection silent for [`AT_RISK`]
+//! (a NAT or firewall may have dropped the flow, the network may have
+//! changed) answers a `PING` before a new stream's HEADERS go out, and an
+//! active stream silent for [`STALL`] is probed; a `PING` unanswered for
+//! [`PING_TIMEOUT`] fails the connection (unsent requests retry on a new
+//! one). Each attached stream also honours the request's idle timeout.
+//! One driver timer serves all of it, plus the idle connection's expiry
+//! after [`IDLE_TIMEOUT`]; it is armed only for the nearest deadline.
 
 use std::collections::VecDeque;
-use std::future::poll_fn;
+use std::future::{Future, poll_fn};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll, Waker};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use atomic_waker::AtomicWaker;
 use bytes::{Buf, Bytes};
@@ -27,7 +37,7 @@ use super::inflate::{ACCEPT_ENCODING, Decoder as Inflate};
 use super::pool::IDLE_TIMEOUT;
 use super::stream::Conn;
 use super::{Failed, Flow};
-use crate::error::NetError;
+use crate::error::{NetError, TimeoutPhase};
 use crate::platform::Prepared;
 use crate::reactor::ChunkSender;
 
@@ -41,6 +51,13 @@ const MAX_FRAME: usize = 16_384;
 const HEADER_TABLE: usize = 4096;
 const MAX_HEADER_LIST: usize = 64 * 1024;
 const MAX_WINDOW: i64 = (1 << 31) - 1;
+/// Silence after which reusing the connection waits for a `PING` first
+/// (Chromium's "connection at risk of loss" interval).
+const AT_RISK: Duration = Duration::from_secs(10);
+/// Silence on an active stream after which the connection is probed.
+const STALL: Duration = Duration::from_secs(30);
+/// How long a `PING` may go unanswered.
+const PING_TIMEOUT: Duration = Duration::from_secs(10);
 
 // ——————————————————————————————— frames ———————————————————————————————
 
@@ -213,6 +230,10 @@ struct Stream {
     /// Counted in [`State::active`] (HEADERS written, not yet finished).
     counted: bool,
     flow: Arc<Flow>,
+    /// The request's idle timeout (applies once the body is attached).
+    idle: Option<Duration>,
+    /// Last body progress while attached and unpaused (`None`: no clock).
+    seen: Option<Instant>,
 }
 
 /// Open streams by id. Ids only grow, so appending keeps the `Vec` sorted
@@ -339,6 +360,12 @@ struct State {
     error: Option<NetError>,
     closing: bool,
     idle_since: Instant,
+    /// Last frame received.
+    last_rx: Instant,
+    /// Our `PING` awaiting its ACK, sent at.
+    ping: Option<Instant>,
+    /// New streams wait for that ACK (the connection was at risk).
+    gated: bool,
     /// The driver's waker, lent to attached streams' flow control.
     driver_waker: Option<Waker>,
 }
@@ -361,6 +388,13 @@ impl std::fmt::Debug for H2Conn {
 impl H2Conn {
     /// Take over `conn` (ALPN `h2`) and start its driver task.
     pub(crate) fn start(conn: Conn) -> Arc<Self> {
+        let h2 = Self::new();
+        drop(rt::spawn(drive(Arc::clone(&h2), conn)));
+        h2
+    }
+
+    /// The connection state with the preface queued (no driver yet).
+    fn new() -> Arc<Self> {
         let mut ctrl = Vec::with_capacity(64);
         ctrl.extend_from_slice(PREFACE);
         let settings: [(u16, u32); 4] = [
@@ -376,7 +410,8 @@ impl H2Conn {
         }
         frame_head(&mut ctrl, 4, WINDOW_UPDATE, 0, 0);
         ctrl.extend_from_slice(&(CONN_WINDOW - 65_535).to_be_bytes());
-        let h2 = Arc::new(Self {
+        let now = Instant::now();
+        Arc::new(Self {
             state: Mutex::new(State {
                 streams: Streams::default(),
                 opening: VecDeque::new(),
@@ -389,14 +424,15 @@ impl H2Conn {
                 goaway: false,
                 error: None,
                 closing: false,
-                idle_since: Instant::now(),
+                idle_since: now,
+                last_rx: now,
+                ping: None,
+                gated: false,
                 driver_waker: None,
             }),
             driver: AtomicWaker::new(),
             open: AtomicBool::new(true),
-        });
-        drop(rt::spawn(drive(Arc::clone(&h2), conn)));
-        h2
+        })
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -406,12 +442,6 @@ impl H2Conn {
     /// Accepting new streams.
     pub(crate) fn is_open(&self) -> bool {
         self.open.load(Ordering::Acquire)
-    }
-
-    /// When the connection expires if no stream opens before (`None`: busy).
-    pub(crate) fn idle_deadline(&self) -> Option<Instant> {
-        let s = self.lock();
-        s.streams.is_empty().then(|| s.idle_since + IDLE_TIMEOUT)
     }
 
     /// Graceful close: `GOAWAY` once the streams in flight finish.
@@ -460,6 +490,14 @@ impl H2Conn {
                     retry: true,
                 });
             }
+            let now = Instant::now();
+            if now.duration_since(s.last_rx) >= AT_RISK {
+                // Quiet too long to trust: the server answers a PING first.
+                if s.ping.is_none() {
+                    s.send_ping(now);
+                }
+                s.gated = true;
+            }
             let id = s.next_id;
             s.next_id += 2;
             let initial = s.peer.initial_window;
@@ -477,6 +515,8 @@ impl H2Conn {
                     failed: None,
                     counted: false,
                     flow: Arc::clone(flow),
+                    idle: req.timeouts.idle,
+                    seen: None,
                 },
             );
             s.opening.push_back(id);
@@ -557,6 +597,7 @@ impl StreamRef {
                     tx: tx.clone(),
                     inflate,
                 };
+                st.seen = Some(Instant::now());
             }
             done
         };
@@ -642,6 +683,60 @@ impl State {
         self.ctrl.extend_from_slice(&code.to_be_bytes());
     }
 
+    fn send_ping(&mut self, now: Instant) {
+        frame_head(&mut self.ctrl, 8, PING, 0, 0);
+        self.ctrl.extend_from_slice(&[0; 8]);
+        self.ping = Some(now);
+    }
+
+    /// The nearest instant the driver must act without I/O: the `PING`
+    /// timeout, a stall probe, a stream's idle timeout, the idle expiry.
+    fn deadline(&self) -> Option<Instant> {
+        let mut at = match self.ping {
+            Some(t) => Some(t + PING_TIMEOUT),
+            None if self.active > 0 => Some(self.last_rx + STALL),
+            None => None,
+        };
+        let mut min = |t: Instant| at = Some(at.map_or(t, |a| a.min(t)));
+        if self.streams.is_empty() && !self.closing {
+            min(self.idle_since + IDLE_TIMEOUT);
+        }
+        for (_, st) in self.streams.iter() {
+            if let (Some(d), Some(t)) = (st.idle, st.seen) {
+                min(t + d);
+            }
+        }
+        at
+    }
+
+    /// Act on the deadlines passed at `now`; `Err` = the connection is dead.
+    fn expire(&mut self, h2: &H2Conn, now: Instant) -> Result<(), NetError> {
+        match self.ping {
+            Some(t) if now >= t + PING_TIMEOUT => {
+                return Err(NetError::timeout(TimeoutPhase::Idle));
+            }
+            None if self.active > 0 && now >= self.last_rx + STALL => self.send_ping(now),
+            _ => {}
+        }
+        if self.streams.is_empty() && !self.closing && now >= self.idle_since + IDLE_TIMEOUT {
+            self.closing = true;
+            h2.open.store(false, Ordering::Release);
+        }
+        let stalled = self
+            .streams
+            .ids(|_, st| matches!((st.idle, st.seen), (Some(d), Some(t)) if now >= t + d));
+        for id in stalled {
+            self.reset(id, CANCEL);
+            if let Some(st) = self.streams.get(id)
+                && let Sink::Attached { tx, .. } = &st.sink
+            {
+                tx.fail(NetError::timeout(TimeoutPhase::Idle));
+            }
+            retire(self, id);
+        }
+        Ok(())
+    }
+
     /// Queue everything writable: control frames, new streams' HEADERS,
     /// request DATA within the send windows, window updates, resets.
     fn write(&mut self, io: &mut Conn) -> Result<(), NetError> {
@@ -680,8 +775,9 @@ impl State {
             parts: Vec::new(),
         };
         let max = self.peer.max_frame;
-        // New streams, up to the peer's concurrency limit.
-        while self.active < self.peer.max_concurrent {
+        // New streams, up to the peer's concurrency limit (none while a
+        // liveness PING is outstanding).
+        while !self.gated && self.active < self.peer.max_concurrent {
             let Some(id) = self.opening.pop_front() else {
                 break;
             };
@@ -709,6 +805,7 @@ impl State {
             st.counted = true;
             self.active += 1;
         }
+        let mut now = None;
         // Request bodies within the windows.
         for (id, st) in self.streams.iter_mut() {
             if st.request.is_some() {
@@ -731,6 +828,12 @@ impl State {
             }
             // Re-grant receive window while the consumer keeps up.
             let paused = st.flow.paused.load(Ordering::Acquire);
+            // A paused body is not idle: its clock restarts on resume.
+            if paused {
+                st.seen = None;
+            } else if st.seen.is_none() && matches!(st.sink, Sink::Attached { .. }) {
+                st.seen = Some(*now.get_or_insert_with(Instant::now));
+            }
             if !paused && st.unacked >= STREAM_WINDOW / 4 && !st.remote_done {
                 frame_head(&mut out.small, 4, WINDOW_UPDATE, 0, *id);
                 out.small.extend_from_slice(&st.unacked.to_be_bytes());
@@ -773,6 +876,7 @@ struct Reader {
 
 /// Process every complete frame in `io.rx`.
 fn read_frames(h2: &H2Conn, io: &mut Conn, r: &mut Reader) -> Result<(), (u32, NetError)> {
+    let now = Instant::now();
     loop {
         let Some(fh) = parse_frame_head(&io.rx) else {
             return Ok(());
@@ -790,7 +894,8 @@ fn read_frames(h2: &H2Conn, io: &mut Conn, r: &mut Reader) -> Result<(), (u32, N
         io.rx.advance(9);
         let payload = io.rx.split_to(fh.len).freeze();
         let mut s = h2.lock();
-        frame(h2, &mut s, r, fh, &payload)?;
+        s.last_rx = now;
+        frame(h2, &mut s, r, fh, &payload, now)?;
     }
 }
 
@@ -805,6 +910,7 @@ fn frame(
     r: &mut Reader,
     fh: FrameHead,
     p: &Bytes,
+    now: Instant,
 ) -> Result<(), (u32, NetError)> {
     if let Some(part) = &mut r.partial {
         if fh.kind != CONTINUATION || fh.stream != part.stream {
@@ -841,6 +947,9 @@ fn frame(
                 return Ok(());
             }
             let data = p.slice(range);
+            if let Some(t) = &mut st.seen {
+                *t = now;
+            }
             if !data.is_empty() {
                 match &mut st.sink {
                     Sink::Buffer(v) => v.push(data),
@@ -913,6 +1022,10 @@ fn frame(
             if fh.flags & ACK == 0 {
                 frame_head(&mut s.ctrl, 8, PING, ACK, 0);
                 s.ctrl.extend_from_slice(p);
+            } else {
+                // Alive: release the streams held for it.
+                s.ping = None;
+                s.gated = false;
             }
         }
         GOAWAY => {
@@ -1090,9 +1203,12 @@ async fn drive(h2: Arc<H2Conn>, mut io: Conn) {
         hpack: hpack::Decoder::new(HEADER_TABLE),
         partial: None,
     };
+    // Armed only while a deadline exists (see `State::deadline`).
+    let mut timer: Option<Pin<Box<rt::Sleep>>> = None;
     let end = poll_fn(|cx| {
         h2.driver.register(cx.waker());
         loop {
+            let next;
             {
                 let mut s = h2.lock();
                 if !s
@@ -1113,6 +1229,7 @@ async fn drive(h2: Arc<H2Conn>, mut io: Conn) {
                 if let Err(e) = s.write(&mut io) {
                     return Poll::Ready(Some(e));
                 }
+                next = s.deadline();
             }
             if io.pending_write() > 0
                 && let Poll::Ready(Err(e)) = io.poll_flush(cx)
@@ -1134,9 +1251,22 @@ async fn drive(h2: Arc<H2Conn>, mut io: Conn) {
                         let _ = s.write(&mut io);
                         return Poll::Ready(Some(e));
                     }
+                    continue;
                 }
                 Poll::Ready(Err(e)) => return Poll::Ready(Some(e.into())),
-                Poll::Pending => return Poll::Pending,
+                Poll::Pending => {}
+            }
+            let Some(at) = next else {
+                timer = None;
+                return Poll::Pending;
+            };
+            let t = timer.get_or_insert_with(|| Box::pin(rt::sleep_until(at)));
+            t.as_mut().reset(at);
+            if t.as_mut().poll(cx).is_pending() {
+                return Poll::Pending;
+            }
+            if let Err(e) = h2.lock().expire(&h2, Instant::now()) {
+                return Poll::Ready(Some(e));
             }
         }
     })
@@ -1198,6 +1328,94 @@ mod tests {
             }
             assert_eq!(got, want, "step {step}");
         }
+    }
+
+    fn get(url: &str) -> Prepared {
+        let uri: http::Uri = url.parse().expect("uri");
+        Prepared {
+            method: http::Method::GET,
+            url: url.into(),
+            uri,
+            headers: http::HeaderMap::new(),
+            body: None,
+            redirects: crate::Redirects::default(),
+            timeouts: crate::Timeouts::default().into(),
+            use_cookies: false,
+            decompress: false,
+            h3: false,
+        }
+    }
+
+    fn ack(h2: &H2Conn, now: Instant) {
+        let mut r = Reader {
+            hpack: hpack::Decoder::new(HEADER_TABLE),
+            partial: None,
+        };
+        let head = FrameHead {
+            len: 8,
+            kind: PING,
+            flags: ACK,
+            stream: 0,
+        };
+        let mut s = h2.lock();
+        frame(h2, &mut s, &mut r, head, &Bytes::from_static(&[0; 8]), now).expect("ack");
+    }
+
+    /// A quiet connection holds new streams until a PING comes back, and
+    /// an unanswered PING kills it; a fresh one sends at once.
+    #[test]
+    fn quiet_connection_pings_before_reuse() {
+        let flow = Arc::new(Flow::default());
+        let req = get("https://example.com/");
+        let h2 = H2Conn::new();
+        drop(h2.open(&req, "example.com", &flow).expect("open"));
+        assert!(!h2.lock().gated, "fresh connection: no probe");
+
+        let h2 = H2Conn::new();
+        let quiet = Instant::now().checked_sub(AT_RISK).expect("uptime");
+        h2.lock().last_rx = quiet;
+        let stream = h2.open(&req, "example.com", &flow).expect("open");
+        let sent = {
+            let s = h2.lock();
+            assert!(s.gated, "held for the probe");
+            assert!(
+                s.ctrl
+                    .ends_with(&[0, 0, 8, PING, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+            );
+            s.ping.expect("ping outstanding")
+        };
+        assert_eq!(h2.lock().deadline(), Some(sent + PING_TIMEOUT));
+        ack(&h2, Instant::now());
+        assert!(!h2.lock().gated && h2.lock().ping.is_none(), "released");
+        drop(stream);
+
+        let h2 = H2Conn::new();
+        h2.lock().last_rx = quiet;
+        drop(h2.open(&req, "example.com", &flow).expect("open"));
+        let sent = h2.lock().ping.expect("ping");
+        let mut s = h2.lock();
+        assert!(s.expire(&h2, sent + PING_TIMEOUT / 2).is_ok());
+        assert!(
+            matches!(
+                s.expire(&h2, sent + PING_TIMEOUT),
+                Err(NetError::Timeout {
+                    phase: TimeoutPhase::Idle
+                })
+            ),
+            "dead"
+        );
+    }
+
+    /// No streams: the only deadline is the idle expiry, which closes it.
+    #[test]
+    fn idle_connection_expires_once() {
+        let h2 = H2Conn::new();
+        let mut s = h2.lock();
+        let at = s.idle_since + IDLE_TIMEOUT;
+        assert_eq!(s.deadline(), Some(at));
+        s.expire(&h2, at).expect("expire");
+        assert!(s.closing && !h2.is_open());
+        assert_eq!(s.deadline(), None, "nothing left to time");
     }
 
     #[test]

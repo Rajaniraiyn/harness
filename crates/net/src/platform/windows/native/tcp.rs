@@ -135,6 +135,20 @@ impl Socket {
         n != ws::SOCKET_ERROR || unsafe { ws::WSAGetLastError() } != ws::WSAEWOULDBLOCK
     }
 
+    /// [`Self::is_stale`] once the socket turns readable; until then `cx`
+    /// is woken by the reactor when it does (no polling).
+    pub(crate) fn poll_closed(&self, cx: &mut Context<'_>) -> bool {
+        loop {
+            match self.reg.poll_ready(cx, Interest::READABLE) {
+                Poll::Pending => return false,
+                Poll::Ready(Err(_)) => return true,
+                Poll::Ready(Ok(_)) if self.is_stale() => return true,
+                // Readiness left over from the last response: re-arm.
+                Poll::Ready(Ok(ev)) => self.reg.clear_ready(ev),
+            }
+        }
+    }
+
     /// Half-close the send side (best effort).
     pub(crate) fn shutdown_send(&self) {
         // SAFETY: valid socket.
