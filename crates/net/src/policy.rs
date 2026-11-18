@@ -68,7 +68,13 @@ impl Default for Redirects {
 }
 
 /// Outcome of [`redirect`] for one hop.
-#[cfg(any(target_vendor = "apple", windows, target_os = "android", test, kani))]
+#[cfg(any(
+    target_vendor = "apple",
+    feature = "winsock-transport",
+    target_os = "android",
+    test,
+    kani
+))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Redirect {
     /// Deliver the 3xx response to the caller.
@@ -88,7 +94,13 @@ pub(crate) enum Redirect {
 /// Decide one redirect hop (`hops` = redirects already followed). Backends
 /// whose stack asks per hop (Apple, Android) call this; curl and WinHTTP
 /// get the same policy through native options.
-#[cfg(any(target_vendor = "apple", windows, target_os = "android", test, kani))]
+#[cfg(any(
+    target_vendor = "apple",
+    feature = "winsock-transport",
+    target_os = "android",
+    test,
+    kani
+))]
 pub(crate) fn redirect(
     policy: Redirects,
     hops: u32,
@@ -130,7 +142,13 @@ pub(crate) const CREDENTIAL_HEADERS: [http::HeaderName; 3] = [
 /// A URL's origin as every backend compares it (RFC 6454): `ws(s)` folded
 /// onto `http(s)`, the default port explicit, the host without IPv6
 /// brackets and compared case-insensitively.
-#[cfg(any(target_vendor = "apple", windows, target_os = "android", test, kani))]
+#[cfg(any(
+    target_vendor = "apple",
+    feature = "winsock-transport",
+    target_os = "android",
+    test,
+    kani
+))]
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Origin<'a> {
     /// `https` / `wss`.
@@ -140,7 +158,13 @@ pub(crate) struct Origin<'a> {
     pub port: u16,
 }
 
-#[cfg(any(target_vendor = "apple", windows, target_os = "android", test, kani))]
+#[cfg(any(
+    target_vendor = "apple",
+    feature = "winsock-transport",
+    target_os = "android",
+    test,
+    kani
+))]
 impl<'a> Origin<'a> {
     /// `None` without a scheme or a host.
     pub(crate) fn of(uri: &'a Uri) -> Option<Self> {
@@ -155,7 +179,13 @@ impl<'a> Origin<'a> {
     }
 }
 
-#[cfg(any(target_vendor = "apple", windows, target_os = "android", test, kani))]
+#[cfg(any(
+    target_vendor = "apple",
+    feature = "winsock-transport",
+    target_os = "android",
+    test,
+    kani
+))]
 impl PartialEq for Origin<'_> {
     fn eq(&self, other: &Self) -> bool {
         self.secure == other.secure
@@ -164,12 +194,22 @@ impl PartialEq for Origin<'_> {
     }
 }
 
-#[cfg(any(target_vendor = "apple", windows, target_os = "android", test, kani))]
+#[cfg(any(
+    target_vendor = "apple",
+    feature = "winsock-transport",
+    target_os = "android",
+    test,
+    kani
+))]
 impl Eq for Origin<'_> {}
 
 /// Headers describing a request body, dropped with it when a redirect
 /// rewrites the method to `GET`.
-#[cfg(not(target_os = "linux"))]
+#[cfg(any(
+    target_vendor = "apple",
+    feature = "winsock-transport",
+    target_os = "android"
+))]
 pub(crate) const BODY_HEADERS: [http::HeaderName; 5] = [
     http::header::CONTENT_TYPE,
     http::header::CONTENT_LENGTH,
@@ -186,7 +226,7 @@ pub(crate) const BODY_HEADERS: [http::HeaderName; 5] = [
 ///
 /// # Errors
 /// [`NetError::TooManyRedirects`].
-#[cfg(any(windows, target_os = "android"))]
+#[cfg(any(feature = "winsock-transport", target_os = "android"))]
 pub(crate) fn follow(
     req: &mut crate::platform::Prepared,
     hops: &mut u32,
@@ -225,7 +265,7 @@ pub(crate) fn follow(
 }
 
 /// A response's `Location` value, when it is text.
-#[cfg(any(windows, target_os = "android"))]
+#[cfg(any(feature = "winsock-transport", target_os = "android"))]
 pub(crate) fn location(headers: &HeaderMap) -> Option<&str> {
     headers.get(http::header::LOCATION)?.to_str().ok()
 }
@@ -233,7 +273,7 @@ pub(crate) fn location(headers: &HeaderMap) -> Option<&str> {
 /// The absolute URL a `Location` value points to from `base` (RFC 3986
 /// §5.2, fragment dropped), when its scheme fits `base`'s: `http(s)` for
 /// HTTP, `ws(s)` for a WebSocket upgrade (an `http(s)` target maps onto it).
-#[cfg(any(windows, target_os = "android", test))]
+#[cfg(any(feature = "winsock-transport", target_os = "android", test))]
 pub(crate) fn target(base: &Uri, location: &str) -> Option<Uri> {
     let next = resolve_reference(base, location.trim())?;
     let ws = matches!(base.scheme_str(), Some("ws" | "wss"));
@@ -249,7 +289,7 @@ pub(crate) fn target(base: &Uri, location: &str) -> Option<Uri> {
 }
 
 /// RFC 3986 §5.2 resolution of `reference` against `base` (fragment dropped).
-#[cfg(any(windows, target_os = "android", test))]
+#[cfg(any(feature = "winsock-transport", target_os = "android", test))]
 fn resolve_reference(base: &Uri, reference: &str) -> Option<Uri> {
     let reference = reference.split('#').next().unwrap_or("");
     if crate::has_scheme(reference) {
@@ -285,7 +325,7 @@ fn resolve_reference(base: &Uri, reference: &str) -> Option<Uri> {
 }
 
 /// RFC 3986 §5.2.4.
-#[cfg(any(windows, target_os = "android", test))]
+#[cfg(any(feature = "winsock-transport", target_os = "android", test))]
 fn remove_dot_segments(path: &str) -> String {
     let mut out: Vec<&str> = Vec::new();
     let segments: Vec<&str> = path.split('/').collect();

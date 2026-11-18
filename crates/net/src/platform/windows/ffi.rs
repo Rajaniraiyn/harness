@@ -488,18 +488,6 @@ pub(super) fn tune<T: Copy>(h: Hinternet, option: u32, value: T) {
     let _ = set_option(h, option, &value);
 }
 
-/// Route a request through `server` (NUL-terminated `WINHTTP_PROXY_INFO`
-/// server string) on a no-proxy session.
-pub(super) fn set_proxy(request: Hinternet, server: &[u16]) -> Result<(), NetError> {
-    let info = wh::WINHTTP_PROXY_INFO {
-        dwAccessType: wh::WINHTTP_ACCESS_TYPE_NAMED_PROXY,
-        // WinHTTP copies the string and never writes through it.
-        lpszProxy: server.as_ptr().cast_mut(),
-        lpszProxyBypass: ptr::null_mut(),
-    };
-    require(request, wh::WINHTTP_OPTION_PROXY, info)
-}
-
 /// Install `cb` on `h` (before any context value is set).
 pub(super) fn set_callback(h: Hinternet, cb: StatusCallback, flags: u32) -> Result<(), NetError> {
     // SAFETY: valid handle; `cb` is a 'static extern fn.

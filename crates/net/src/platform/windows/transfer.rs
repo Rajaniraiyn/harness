@@ -26,11 +26,10 @@ use http::{HeaderMap, Uri};
 use windows_sys::Win32::Networking::WinHttp as wh;
 
 use super::ffi::{self, Gate, Hinternet};
-use super::{Opened, Origin, RedirectMode, Route, Session, open_request};
+use super::{Opened, Origin, Session, open_request};
 use crate::error::{NetError, TimeoutPhase};
 use crate::options::ClientOptions;
 use crate::platform::Prepared;
-use crate::policy;
 use crate::reactor::{BodyControl, ChunkSender, HeadInfo};
 use crate::response::Head;
 
@@ -70,7 +69,7 @@ pub(super) struct Transfer {
     /// Request handle (closed once, via the gate).
     gate: Gate,
     /// Connect + session handles, dropped after the request handle is gone.
-    session: (ffi::Handle, Arc<Session>),
+    _session: (ffi::Handle, Arc<Session>),
     /// Request body — referenced by `WinHTTP` until the send completes.
     body: Option<Bytes>,
     /// `https` request (decides the read cap, and the TLS part of
@@ -87,56 +86,6 @@ pub(super) struct Transfer {
     flags: AtomicU8,
     /// Pending [`Transfer::pump`] requests (trampoline: one pumper at a time).
     pumps: AtomicUsize,
-    /// Proxy-cache route + the request: replayed on the next hop while it
-    /// provably never reached a server, re-routed on redirects; taken (and
-    /// with it every replay) once a response head arrives.
-    via: Option<(Via, Mutex<Option<Prepared>>)>,
-}
-
-/// The cached route a transfer follows and the hop it uses.
-pub(super) struct Via {
-    options: Arc<ClientOptions>,
-    route: Arc<Route>,
-    hop: usize,
-    /// Redirects already followed to get here.
-    redirects: u32,
-}
-
-/// Start `req` on the first usable hop of `route` at or after `from`;
-/// failures arrive through `body_tx`.
-pub(super) fn start_via(
-    session: &Arc<Session>,
-    options: &Arc<ClientOptions>,
-    req: Prepared,
-    body_tx: &ChunkSender,
-    route: Arc<Route>,
-    from: usize,
-) {
-    start_route(session, options, req, body_tx, route, from, 0);
-}
-
-fn start_route(
-    session: &Arc<Session>,
-    options: &Arc<ClientOptions>,
-    req: Prepared,
-    body_tx: &ChunkSender,
-    route: Arc<Route>,
-    from: usize,
-    redirects: u32,
-) {
-    let hop = session.proxies.as_ref().and_then(|p| p.pick(&route, from));
-    let Some(hop) = hop else {
-        return body_tx.fail(NetError::Connect("no usable proxy route".into()));
-    };
-    let via = Via {
-        options: Arc::clone(options),
-        route,
-        hop,
-        redirects,
-    };
-    if let Err(err) = start(session, options, req, body_tx.clone(), Some(via)) {
-        body_tx.fail(err);
-    }
 }
 
 /// Start a request. Errors before the OS owns the context are returned
@@ -146,47 +95,35 @@ pub(super) fn start(
     options: &ClientOptions,
     req: Prepared,
     body_tx: ChunkSender,
-    via: Option<Via>,
 ) -> Result<(), NetError> {
     let body_len = req.body.as_ref().map_or(Ok(0), |b| {
         u32::try_from(b.len()).map_err(|_| {
             NetError::Invalid("request body of 4 GiB or more is not supported by WinHTTP".into())
         })
     })?;
-    let hop = via.as_ref().map(|v| v.route.hop(v.hop));
-    // A cached route is per origin: its transfers follow redirects here,
-    // resolving the next origin's route first.
-    let redirects = if via.is_some() {
-        RedirectMode::Manual
+    let opened = open_request(session, &req, options)?;
+    // `REDIRECT` reports the effective URL (and strips credentials).
+    let follows = req.redirects.follows();
+    let flags = if follows {
+        FLAGS | wh::WINHTTP_CALLBACK_FLAG_REDIRECT
     } else {
-        RedirectMode::Native
-    };
-    let opened = open_request(session, &req, options, hop, redirects)?;
-    let redirect_flag = if opened.native_follow {
-        wh::WINHTTP_CALLBACK_FLAG_REDIRECT
-    } else {
-        0
+        FLAGS
     };
     // Callback first: a close before the context is set reports context 0 (ignored).
-    ffi::set_callback(
-        opened.request.raw(),
-        callback,
-        opened.callback_flags(FLAGS) | redirect_flag,
-    )?;
+    ffi::set_callback(opened.request.raw(), callback, flags)?;
     let Opened {
         connect,
         request,
         strip_origin,
-        native_follow,
     } = opened;
 
     let ctx = Arc::new(Transfer {
         gate: Gate::new(request),
-        session: (connect, Arc::clone(session)),
-        body: req.body.clone(),
+        _session: (connect, Arc::clone(session)),
         secure: req.uri.scheme() == Some(&http::uri::Scheme::HTTPS),
+        body: req.body,
         strip_origin,
-        redirected: native_follow.then(Mutex::default),
+        redirected: follows.then(Mutex::default),
         body_tx,
         buf: Mutex::new(ReadBuf {
             buf: BytesMut::new(),
@@ -199,7 +136,6 @@ pub(super) fn start(
         }),
         flags: AtomicU8::new(0),
         pumps: AtomicUsize::new(0),
-        via: via.map(|v| (v, Mutex::new(Some(req)))),
     });
     #[cfg(test)]
     super::LIVE_TRANSFERS.fetch_add(1, Ordering::SeqCst);
@@ -304,25 +240,6 @@ impl BodyControl for Control {
     }
 }
 
-/// A failed request may be replayed on the next proxy hop only when it
-/// provably reached no server (name or connection refused at
-/// `WinHttpSendRequest`), or, for idempotent methods (RFC 9110 §9.2.2),
-/// when the connection broke before any response.
-fn replayable(api: u32, code: u32, method: &http::Method) -> bool {
-    use wh::{
-        API_RECEIVE_RESPONSE, API_SEND_REQUEST, ERROR_WINHTTP_CANNOT_CONNECT,
-        ERROR_WINHTTP_CONNECTION_ERROR, ERROR_WINHTTP_NAME_NOT_RESOLVED, ERROR_WINHTTP_TIMEOUT,
-    };
-    let unsent = api == API_SEND_REQUEST
-        && matches!(
-            code,
-            ERROR_WINHTTP_CANNOT_CONNECT | ERROR_WINHTTP_NAME_NOT_RESOLVED
-        );
-    let broke = matches!(api, API_SEND_REQUEST | API_RECEIVE_RESPONSE)
-        && matches!(code, ERROR_WINHTTP_CONNECTION_ERROR | ERROR_WINHTTP_TIMEOUT);
-    unsent || (broke && method.is_idempotent())
-}
-
 /// `Content-Type: text/event-stream` (parameters ignored).
 fn is_event_stream(headers: &HeaderMap) -> bool {
     headers
@@ -355,9 +272,6 @@ impl Transfer {
 
     /// `REQUEST_ERROR` for `(api, code)`.
     fn on_error(&self, api: u32, code: u32) {
-        if self.fail_over(api, code) {
-            return;
-        }
         let mut err = ffi::map_error(ffi::api_name(api as usize), code);
         // A send timeout on an established connection is a stalled upload.
         if err == NetError::timeout(TimeoutPhase::Connect)
@@ -372,83 +286,6 @@ impl Transfer {
             err = NetError::timeout(TimeoutPhase::Idle);
         }
         self.fail(err);
-    }
-
-    /// A failure on a cached route that left no trace at any server:
-    /// penalise the hop and replay on the next one. `false` = no replay
-    /// (also once the head is out: the consumer may hold its bytes).
-    fn fail_over(&self, api: u32, code: u32) -> bool {
-        let Some((via, retry)) = &self.via else {
-            return false;
-        };
-        let session = &self.session.1;
-        let Some(proxies) = &session.proxies else {
-            return false;
-        };
-        let req = {
-            let mut retry = crate::util::lock(retry);
-            if !retry
-                .as_ref()
-                .is_some_and(|r| replayable(api, code, &r.method))
-            {
-                return false;
-            }
-            retry.take()
-        };
-        let Some(req) = req else { return false };
-        if let Some(origin) = Origin::of(&req.uri) {
-            proxies.failed(&origin, &via.route, via.hop);
-        }
-        if proxies.pick(&via.route, via.hop + 1).is_none() || !self.mark_done() {
-            return false;
-        }
-        self.gate.close();
-        let route = Arc::clone(&via.route);
-        start_route(
-            session,
-            &via.options,
-            req,
-            &self.body_tx,
-            route,
-            via.hop + 1,
-            via.redirects,
-        );
-        true
-    }
-
-    /// Cached-route mode: follow a redirect by hand, on the next origin's
-    /// own route. Hands `req` back when the response is final.
-    fn follow(&self, mut req: Prepared, head: &Head) -> Option<Prepared> {
-        let Some((via, _)) = &self.via else {
-            return Some(req);
-        };
-        let Some(proxies) = &self.session.1.proxies else {
-            return Some(req);
-        };
-        let mut redirects = via.redirects;
-        let location = policy::location(&head.headers);
-        match policy::follow(&mut req, &mut redirects, head.status.as_u16(), location) {
-            Ok(false) => return Some(req),
-            Ok(true) => {}
-            Err(e) => {
-                self.fail(e);
-                return None;
-            }
-        }
-        let Some(origin) = Origin::of(&req.uri) else {
-            self.fail(NetError::Protocol(format!("redirect to {}", req.url)));
-            return None;
-        };
-        if !self.mark_done() {
-            return None;
-        }
-        self.gate.close();
-        let (session, options) = (Arc::clone(&self.session.1), Arc::clone(&via.options));
-        let body_tx = self.body_tx.clone();
-        proxies.route(&self.session.1, &origin, move |route| {
-            start_route(&session, &options, req, &body_tx, route, 0, redirects);
-        });
-        None
     }
 
     fn on_send_complete(&self) {
@@ -474,26 +311,10 @@ impl Transfer {
             Some(Err(err)) => return self.fail(err),
             None => return,
         };
-        // A response exists: from here on nothing is replayed.
-        let retry = self
-            .via
+        let url = self
+            .redirected
             .as_ref()
-            .and_then(|(_, r)| crate::util::lock(r).take());
-        let mut url = None;
-        if let Some(req) = retry {
-            let Some(req) = self.follow(req, &head) else {
-                return;
-            };
-            // Reached through hand-followed redirects: report where.
-            url = self
-                .via
-                .as_ref()
-                .is_some_and(|(v, _)| v.redirects > 0)
-                .then_some(req.uri);
-        }
-        if let Some(r) = &self.redirected {
-            url = crate::util::lock(r).take();
-        }
+            .and_then(|r| crate::util::lock(r).take());
         let stream = is_event_stream(&head.headers);
         if self.secure {
             crate::util::lock(&self.buf).cap = MAX_TLS_READ;
@@ -613,7 +434,7 @@ impl Transfer {
         self.pump();
     }
 
-    /// `REDIRECT` (native following): remember where, strip credentials
+    /// `REDIRECT`: remember where, strip credentials
     /// when leaving the origin.
     fn on_redirect(&self, next: Option<Uri>) {
         if let Some(origin) = &self.strip_origin {
@@ -686,25 +507,6 @@ unsafe extern "system" fn callback(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn replay_only_when_unsent_or_idempotent() {
-        use http::Method;
-        use wh::{
-            API_READ_DATA, API_RECEIVE_RESPONSE, API_SEND_REQUEST, ERROR_WINHTTP_CANNOT_CONNECT,
-            ERROR_WINHTTP_CONNECTION_ERROR,
-        };
-        let refused = (API_SEND_REQUEST, ERROR_WINHTTP_CANNOT_CONNECT);
-        let reset = (API_RECEIVE_RESPONSE, ERROR_WINHTTP_CONNECTION_ERROR);
-        assert!(replayable(refused.0, refused.1, &Method::POST));
-        assert!(replayable(reset.0, reset.1, &Method::GET));
-        assert!(!replayable(reset.0, reset.1, &Method::POST), "may have run");
-        assert!(!replayable(
-            API_READ_DATA,
-            ERROR_WINHTTP_CONNECTION_ERROR,
-            &Method::GET
-        ));
-    }
 
     #[test]
     fn event_stream_detection() {

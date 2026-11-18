@@ -35,7 +35,7 @@ pub use codec::{Encoded, Format, FrameDecoder, FromBody, IntoBody, Raw, Text};
 pub use error::{IoError, NetError, TimeoutPhase};
 pub use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Version};
 #[cfg(windows)]
-pub use options::{Autologon, ProxyResolution};
+pub use options::Autologon;
 pub use options::{ClientOptions, HttpVersionPref, RequestOptions};
 pub use policy::{CustomProxy, ProxyOptions, ProxyUrl, Redirects, Timeouts};
 pub use reactor::BodyStream;

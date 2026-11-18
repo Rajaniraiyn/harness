@@ -45,7 +45,6 @@ use self::inflate::{Coding, Decoder};
 use self::pool::{H2Lookup, Pool};
 use self::stream::Conn;
 use self::tls::{Alpn, Credential};
-use super::proxy::Hop;
 use super::{Origin, WinHttp};
 use crate::error::{NetError, TimeoutPhase};
 use crate::options::{Autologon, ClientOptions, HttpVersionPref};
@@ -128,18 +127,10 @@ impl Shared {
             _ if is_loopback(&origin.host) => Ok(true),
             _ => {
                 let session = self.winhttp.session()?;
-                let Some(proxies) = &session.proxies else {
-                    return Ok(false);
-                };
-                let (tx, rx) = rt::sync::oneshot::channel();
-                proxies.route(session, origin, move |r| {
-                    let _ = tx.complete(r);
-                });
-                let route = rx.await.map_err(|_| NetError::Cancelled)?;
-                let hop = proxies
-                    .pick(&route, 0)
-                    .map_or(&Hop::Direct, |i| route.hop(i));
-                Ok(*hop == Hop::Direct)
+                match &session.proxies {
+                    Some(proxies) => proxies.direct(session, origin).await,
+                    None => Ok(false),
+                }
             }
         }
     }

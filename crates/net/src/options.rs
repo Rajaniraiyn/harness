@@ -63,32 +63,6 @@ pub enum Autologon {
     Always,
 }
 
-/// Windows `WinHTTP` stack: how [`ProxyOptions::System`] is resolved.
-///
-/// `WinHTTP`'s automatic-proxy session evaluates the system configuration
-/// (WPAD / PAC / static + bypass list) for every request, ~60 µs of
-/// serialized work that caps a process near 10k requests/s. Other OSes
-/// resolve natively and cheaply (`CFNetwork`, libcurl, `HttpEngine`), so
-/// the knob is Windows-only.
-///
-/// With the `winsock-transport` cargo feature system proxies are always
-/// resolved once per origin ([`Self::PerOrigin`]): that stack chooses
-/// itself or `WinHTTP` per origin from the route, so this option has no
-/// effect there.
-#[cfg(windows)]
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum ProxyResolution {
-    /// Every URL separately, exactly as `WinHTTP` does (a PAC script may
-    /// pick a proxy per path).
-    #[default]
-    PerUrl,
-    /// Once per origin (scheme, host, port), cached for 5 minutes (64
-    /// origins), with failover along the resolved list (proxies, `DIRECT`)
-    /// and a 5-minute penalty for proxies that refuse connections.
-    PerOrigin,
-}
-
 /// Session-level options shared by every request on a [`crate::Client`].
 #[derive(Debug, Clone)]
 #[non_exhaustive]
@@ -168,9 +142,6 @@ pub struct ClientOptions {
     /// Windows: default-credential policy.
     #[cfg(windows)]
     pub autologon: Autologon,
-    /// Windows: system proxy resolution granularity.
-    #[cfg(windows)]
-    pub proxy_resolution: ProxyResolution,
     /// Android: `TrafficStats` tag for this client's sockets.
     #[cfg(target_os = "android")]
     pub traffic_stats_tag: Option<i32>,
@@ -205,8 +176,6 @@ impl Default for ClientOptions {
             multipath_handover: false,
             #[cfg(windows)]
             autologon: Autologon::default(),
-            #[cfg(windows)]
-            proxy_resolution: ProxyResolution::PerUrl,
             #[cfg(target_os = "android")]
             traffic_stats_tag: None,
         }
@@ -380,8 +349,6 @@ setters!(ClientOptions {
 setters!(ClientOptions {
     /// Default-credential policy.
     autologon: Autologon,
-    /// System proxy resolution granularity.
-    proxy_resolution: ProxyResolution,
 });
 
 #[cfg(target_os = "android")]

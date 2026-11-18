@@ -8,21 +8,25 @@
 //! - [`transfer`] — request / response / streamed body with backpressure + cancel.
 //! - [`ws`] — async WebSocket on the same session.
 //! - [`ffi`] — handles, close gate, contexts, option setters, headers, errors.
-//! - [`proxy`] — opt-in per-origin system-proxy cache.
+//! - [`proxy`] — (`winsock-transport`) which origins the system proxy
+//!   configuration sends `DIRECT`.
 //!
-//! Policy mapping (see `platform/mod.rs`): connect / idle timeouts →
-//! `WinHttpSetTimeouts` (idle `None` = infinite, so quiet streams survive);
-//! redirects → `MAX_HTTP_AUTOMATIC_REDIRECTS` / `REDIRECT_POLICY` (`WinHTTP`
-//! rewrites methods like browsers, but forwards credentials cross-origin, so
-//! the `REDIRECT` callback strips them); decompression →
+//! Policy mapping (see `platform/mod.rs`): system proxies →
+//! `WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY` (per URL, `WinHTTP`'s own PAC /
+//! WPAD and failover); connect / idle timeouts → `WinHttpSetTimeouts` (idle
+//! `None` = infinite, so quiet streams survive); redirects →
+//! `MAX_HTTP_AUTOMATIC_REDIRECTS` / `REDIRECT_POLICY` (`WinHTTP` rewrites
+//! methods like browsers, but forwards credentials cross-origin, so the
+//! `REDIRECT` callback strips them); decompression →
 //! `WINHTTP_OPTION_DECOMPRESSION` (`WinHTTP` drops `Content-Encoding` /
 //! `Content-Length` itself); HTTP/2 per session, HTTP/3 per request only
-//! for `Prepared::h3` origins — the QUIC flag on a host without HTTP/3
-//! costs ~10 s per request on build 26340 even with a short handshake timeout.
+//! for `Prepared::h3` origins (a QUIC attempt on a host without HTTP/3 is
+//! paid per request), and only where the build has it (probed once).
 
 mod ffi;
 #[cfg(feature = "winsock-transport")]
 mod native;
+#[cfg(feature = "winsock-transport")]
 mod proxy;
 mod transfer;
 mod ws;
@@ -34,10 +38,9 @@ use http::Uri;
 use windows_sys::Win32::Networking::WinHttp as wh;
 
 use self::ffi::{Handle, Hinternet};
-use self::proxy::{Hop, ProxyCache, Route};
 use super::Prepared;
 use crate::error::NetError;
-use crate::options::{Autologon, ClientOptions, HttpVersionPref, NetworkAccess, ProxyResolution};
+use crate::options::{Autologon, ClientOptions, HttpVersionPref, NetworkAccess};
 use crate::policy::{CREDENTIAL_HEADERS, ProxyOptions};
 use crate::reactor::ChunkSender;
 
@@ -94,8 +97,11 @@ pub(crate) const ALWAYS_DECODES: bool = false;
 #[derive(Debug)]
 pub(super) struct Session {
     handle: Handle,
-    /// Routes for a no-proxy session under [`ProxyResolution::PerOrigin`].
-    proxies: Option<ProxyCache>,
+    /// This `winhttp.dll` speaks HTTP/3 (probed once at open).
+    h3: bool,
+    /// System-proxy answers for the native stack ([`ProxyOptions::System`]).
+    #[cfg(feature = "winsock-transport")]
+    proxies: Option<proxy::ProxyCache>,
 }
 
 /// Windows client: `WinHTTP`, under the native stack when the build
@@ -145,7 +151,7 @@ impl PlatformClient {
         stack.start(req, body)
     }
 
-    /// WebSocket upgrade (on `WinHTTP`: the first usable hop, no failover).
+    /// WebSocket upgrade.
     pub(crate) async fn connect_ws(&self, req: Prepared) -> Result<PlatformWebSocket, NetError> {
         check_network(self.winhttp.options.network_access())?;
         #[cfg(feature = "winsock-transport")]
@@ -166,35 +172,11 @@ impl WinHttp {
 
     /// Hand the request to `WinHTTP`; head and body arrive through `body`.
     fn start(&self, req: Prepared, body: ChunkSender) -> Result<(), NetError> {
-        let session = self.session()?;
-        let Some(proxies) = &session.proxies else {
-            return transfer::start(session, &self.options, req, body, None);
-        };
-        let origin = Origin::require(&req)?;
-        let (s, options) = (Arc::clone(session), Arc::clone(&self.options));
-        proxies.route(session, &origin, move |route| {
-            transfer::start_via(&s, &options, req, &body, route, 0);
-        });
-        Ok(())
+        transfer::start(self.session()?, &self.options, req, body)
     }
 
     async fn connect_ws(&self, req: Prepared) -> Result<PlatformWebSocket, NetError> {
-        let session = self.session()?;
-        let route = match &session.proxies {
-            Some(proxies) => {
-                let (tx, rx) = rt::sync::oneshot::channel();
-                proxies.route(session, &Origin::require(&req)?, move |r| {
-                    let _ = tx.complete(r);
-                });
-                Some(rx.await.map_err(|_| NetError::Cancelled)?)
-            }
-            None => None,
-        };
-        let hop = route.as_ref().and_then(|r| {
-            let proxies = session.proxies.as_ref()?;
-            Some(r.hop(proxies.pick(r, 0)?))
-        });
-        ws::connect(session, &self.options, req, hop)
+        ws::connect(self.session()?, &self.options, req)
             .await
             .map(PlatformWebSocket::WinHttp)
     }
@@ -225,18 +207,6 @@ fn cost(hint: ffi::ConnectivityHint) -> NetworkAccess {
     }
 }
 
-/// System proxies resolved once per origin: [`ProxyResolution::PerOrigin`],
-/// and by design with the `winsock-transport` stack, which picks itself or
-/// `WinHTTP` per origin from that route (documented on [`ProxyResolution`]).
-fn per_origin_proxy(options: &ClientOptions) -> bool {
-    cfg!(feature = "winsock-transport") || options.proxy_resolution == ProxyResolution::PerOrigin
-}
-
-/// QUIC handshake budget whenever HTTP/3 is attempted (`Http3` for every
-/// origin, `Auto` for known-h3 ones): a UDP-hostile path falls back to TCP
-/// after this instead of WinHTTP's much longer default.
-const H3_HANDSHAKE_TIMEOUT_MS: u32 = 2_000;
-
 fn open_session(options: &ClientOptions) -> Result<Session, NetError> {
     let (access, proxy, bypass) = match &options.proxy {
         ProxyOptions::Custom(c) => {
@@ -259,11 +229,8 @@ fn open_session(options: &ClientOptions) -> Result<Session, NetError> {
             )
         }
         ProxyOptions::None => (wh::WINHTTP_ACCESS_TYPE_NO_PROXY, None, None),
-        _ if per_origin_proxy(options) => (wh::WINHTTP_ACCESS_TYPE_NO_PROXY, None, None),
         _ => (wh::WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, None, None),
     };
-    let proxies = (matches!(options.proxy, ProxyOptions::System) && per_origin_proxy(options))
-        .then(ProxyCache::default);
     let ptr_of = |w: &Option<Vec<u16>>| w.as_ref().map_or(ptr::null(), Vec::as_ptr);
     // No agent string: every request carries the core's `User-Agent` header.
     // SAFETY: NUL-terminated strings (or null) that outlive the call.
@@ -276,27 +243,22 @@ fn open_session(options: &ClientOptions) -> Result<Session, NetError> {
             wh::WINHTTP_FLAG_ASYNC,
         )
     };
-    let session = Session {
-        handle: Handle::new(raw, "WinHttpOpen")?,
-        proxies,
-    };
-    let h = session.handle.raw();
-
-    let protocols = match options.http_version {
-        HttpVersionPref::Http1 => 0,
-        HttpVersionPref::Http3 => wh::WINHTTP_PROTOCOL_FLAG_HTTP2 | wh::WINHTTP_PROTOCOL_FLAG_HTTP3,
-        _ => wh::WINHTTP_PROTOCOL_FLAG_HTTP2,
-    };
-    if protocols != 0 {
-        // Session-wide, so it also covers `Auto` requests promoted to h3
-        // one by one (`Prepared::h3`); only QUIC attempts read it.
-        ffi::tune(
-            h,
-            wh::WINHTTP_OPTION_HTTP3_HANDSHAKE_TIMEOUT,
-            H3_HANDSHAKE_TIMEOUT_MS,
-        );
+    let handle = Handle::new(raw, "WinHttpOpen")?;
+    let h = handle.raw();
+    let h3 = enable_protocols(h, options.http_version);
+    if h3 {
+        // Session-only option, so from the client's connect deadline: a
+        // UDP-hostile path leaves most of it to the TCP fallback.
+        let connect = super::Deadlines::from(options.timeouts).connect;
+        let ms = u32::try_from((connect / 4).as_millis()).unwrap_or(u32::MAX);
+        ffi::tune(h, wh::WINHTTP_OPTION_HTTP3_HANDSHAKE_TIMEOUT, ms.max(1));
     }
-    enable_protocols(h, protocols);
+    let session = Session {
+        handle,
+        h3,
+        #[cfg(feature = "winsock-transport")]
+        proxies: matches!(options.proxy, ProxyOptions::System).then(proxy::ProxyCache::default),
+    };
 
     let autologon = match options.autologon {
         Autologon::Never => wh::WINHTTP_AUTOLOGON_SECURITY_LEVEL_HIGH,
@@ -336,19 +298,19 @@ fn open_session(options: &ClientOptions) -> Result<Session, NetError> {
 /// `SocketPriorityHintVeryLow` (ws2def.h), the value WinHTTP passes to `SIO_PRIORITY_HINT`.
 const SOCKET_PRIORITY_HINT_VERY_LOW: u32 = 0;
 
-/// `ENABLE_HTTP_PROTOCOL` (session or request). Builds without HTTP/3 reject
-/// the whole mask: retry with HTTP/2 alone.
-fn enable_protocols(h: Hinternet, protocols: u32) {
-    if protocols != 0
-        && ffi::set_option(h, wh::WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL, &protocols).is_err()
-        && protocols & wh::WINHTTP_PROTOCOL_FLAG_HTTP3 != 0
-    {
-        ffi::tune(
-            h,
-            wh::WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL,
-            wh::WINHTTP_PROTOCOL_FLAG_HTTP2,
-        );
+/// Session `ENABLE_HTTP_PROTOCOL` for `pref`; `true` when the build has
+/// HTTP/3 (it rejects a mask naming it otherwise). The probe also sets the
+/// mask: HTTP/3 stays on session-wide only for `Http3`.
+fn enable_protocols(h: Hinternet, pref: HttpVersionPref) -> bool {
+    use wh::{WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL as ENABLE, WINHTTP_PROTOCOL_FLAG_HTTP2 as H2};
+    if pref == HttpVersionPref::Http1 {
+        return false;
     }
+    let h3 = ffi::set_option(h, ENABLE, &(H2 | wh::WINHTTP_PROTOCOL_FLAG_HTTP3)).is_ok();
+    if !h3 || pref != HttpVersionPref::Http3 {
+        ffi::tune(h, ENABLE, H2);
+    }
+    h3
 }
 
 /// Security flags for `insecure_skip_verify`.
@@ -356,16 +318,6 @@ const INSECURE_FLAGS: u32 = wh::SECURITY_FLAG_IGNORE_UNKNOWN_CA
     | wh::SECURITY_FLAG_IGNORE_CERT_DATE_INVALID
     | wh::SECURITY_FLAG_IGNORE_CERT_CN_INVALID
     | wh::SECURITY_FLAG_IGNORE_CERT_WRONG_USAGE;
-
-/// Who follows a request's redirects.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RedirectMode {
-    /// `WinHTTP` (the `REDIRECT` callback reports each hop).
-    Native,
-    /// The caller: every 3xx is returned (e.g. to pick the next origin's
-    /// proxy route first).
-    Manual,
-}
 
 /// An opened, fully configured request (callback and context not yet set).
 struct Opened {
@@ -375,9 +327,6 @@ struct Opened {
     /// Origin of the request when credential headers must be stripped on a
     /// cross-origin redirect.
     strip_origin: Option<Origin>,
-    /// `WinHTTP` follows redirects itself (the `REDIRECT` callback then
-    /// reports each next URL).
-    native_follow: bool,
 }
 
 impl Opened {
@@ -399,8 +348,6 @@ fn open_request(
     session: &Session,
     req: &Prepared,
     options: &ClientOptions,
-    hop: Option<&Hop>,
-    redirects: RedirectMode,
 ) -> Result<Opened, NetError> {
     let origin = Origin::require(req)?;
     let path = req
@@ -440,40 +387,34 @@ fn open_request(
         },
         "WinHttpOpenRequest",
     )?;
-    configure(request.raw(), req, options, redirects)?;
-    if let Some(Hop::Proxy(server)) = hop {
-        ffi::set_proxy(request.raw(), server)?;
-    }
+    configure(request.raw(), session, req, options)?;
     let credentials = CREDENTIAL_HEADERS
         .iter()
         .any(|n| req.headers.contains_key(n));
-    let native_follow = redirects == RedirectMode::Native && req.redirects.follows();
     Ok(Opened {
         connect,
         request,
-        strip_origin: (credentials && native_follow).then_some(origin),
-        native_follow,
+        strip_origin: (credentials && req.redirects.follows()).then_some(origin),
     })
 }
 
 /// Per-request policy mapping (before the callback / context exist).
 fn configure(
     h: Hinternet,
+    session: &Session,
     req: &Prepared,
     options: &ClientOptions,
-    redirects: RedirectMode,
 ) -> Result<(), NetError> {
-    use wh::{
-        WINHTTP_OPTION_REDIRECT_POLICY as REDIRECT_POLICY, WINHTTP_PROTOCOL_FLAG_HTTP2 as H2,
-    };
-    if req.h3 {
-        enable_protocols(h, H2 | wh::WINHTTP_PROTOCOL_FLAG_HTTP3);
+    use wh::WINHTTP_OPTION_REDIRECT_POLICY as REDIRECT_POLICY;
+    if req.h3 && session.h3 {
+        let h3 = wh::WINHTTP_PROTOCOL_FLAG_HTTP2 | wh::WINHTTP_PROTOCOL_FLAG_HTTP3;
+        ffi::require(h, wh::WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL, h3)?;
     }
     if req.decompress {
         let all = wh::WINHTTP_DECOMPRESSION_FLAG_GZIP | wh::WINHTTP_DECOMPRESSION_FLAG_DEFLATE;
         ffi::require(h, wh::WINHTTP_OPTION_DECOMPRESSION, all)?;
     }
-    if redirects == RedirectMode::Native && req.redirects.follows() {
+    if req.redirects.follows() {
         // Like curl / NSURLSession: https → http hops are followed too.
         ffi::require(
             h,

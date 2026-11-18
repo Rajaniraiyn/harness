@@ -29,59 +29,6 @@ fn origin_folds_ws_and_defaults() {
     assert_eq!((v6.host.as_str(), v6.port), ("::1", 8080));
 }
 
-/// Loopback HTTP/1.1 server answering every request with `ok`.
-fn ok_server() -> u16 {
-    use std::io::{Read, Write};
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-    let port = listener.local_addr().expect("addr").port();
-    std::thread::spawn(move || {
-        for mut conn in listener.incoming().flatten() {
-            let mut head = Vec::new();
-            let mut byte = [0u8];
-            while !head.ends_with(b"\r\n\r\n") && conn.read(&mut byte).is_ok_and(|n| n == 1) {
-                head.push(byte[0]);
-            }
-            let _ = conn
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
-        }
-    });
-    port
-}
-
-#[test]
-fn proxy_cache_fails_over_and_resolves() {
-    use super::proxy::{Hop, Route};
-    let port = ok_server();
-    let c = builder()
-        .proxy_resolution(crate::ProxyResolution::PerOrigin)
-        .timeout(Duration::from_secs(30))
-        .build()
-        .expect("client");
-    let session = c.inner.backend.session().expect("session");
-    let cache = session.proxies.as_ref().expect("per-origin cache");
-    // `.invalid` never resolves, so an answer proves the proxy hop was used.
-    // Nothing listens on port 1: that hop is refused, the next one answers.
-    let dead = super::ffi::wide("http://127.0.0.1:1").into_boxed_slice();
-    let live = super::ffi::wide(&format!("http://127.0.0.1:{port}")).into_boxed_slice();
-    let proxied = "http://net-test.invalid/";
-    let origin = Origin::of(&proxied.parse().expect("uri")).expect("origin");
-    cache.seed(
-        &origin,
-        Route::new(vec![Hop::Proxy(dead.clone()), Hop::Proxy(live)]),
-    );
-    block_on(async {
-        // Failover, then the penalised hop is skipped; then a real
-        // resolution (no proxy configured here: DIRECT).
-        let direct = format!("http://127.0.0.1:{port}/");
-        for url in [proxied, proxied, &direct, &direct] {
-            let r = c.send(Request::get(url)).await.expect("GET");
-            assert!(r.status.is_success(), "{url}: {}", r.status);
-            assert_eq!(text(r).await, "ok");
-        }
-    });
-    assert!(cache.is_bad(&dead));
-}
-
 static SERIAL: Mutex<()> = Mutex::new(());
 
 fn serial() -> std::sync::MutexGuard<'static, ()> {
@@ -1030,194 +977,6 @@ fn loopback_quiet_sse_event_is_delivered_immediately() {
     wait_zero(&LIVE_TRANSFERS, "transfers");
 }
 
-/// Abort a loopback connection with a TCP reset (linger 0).
-fn reset(conn: std::net::TcpStream) {
-    use std::os::windows::io::AsRawSocket;
-    use windows_sys::Win32::Networking::WinSock::{LINGER, SO_LINGER, SOL_SOCKET, setsockopt};
-    let linger = LINGER {
-        l_onoff: 1,
-        l_linger: 0,
-    };
-    // SAFETY: live socket; `linger` is valid for the call.
-    unsafe {
-        setsockopt(
-            conn.as_raw_socket() as usize,
-            SOL_SOCKET,
-            SO_LINGER,
-            (&raw const linger).cast(),
-            size_of::<LINGER>() as i32,
-        )
-    };
-    drop(conn);
-}
-
-/// One-shot fake proxy: reads a request head, optionally sends `reply`,
-/// then resets the connection. Counts requests.
-fn resetting_proxy(reply: &'static [u8]) -> (u16, Arc<AtomicUsize>) {
-    use std::io::{Read, Write};
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-    let port = listener.local_addr().expect("addr").port();
-    let count = Arc::new(AtomicUsize::new(0));
-    let n = Arc::clone(&count);
-    std::thread::spawn(move || {
-        for mut conn in listener.incoming().flatten() {
-            let mut head = Vec::new();
-            let mut byte = [0u8];
-            while !head.ends_with(b"\r\n\r\n") && conn.read(&mut byte).is_ok_and(|n| n == 1) {
-                head.push(byte[0]);
-            }
-            n.fetch_add(1, Ordering::SeqCst);
-            let _ = conn.write_all(reply);
-            std::thread::sleep(Duration::from_millis(100));
-            reset(conn);
-        }
-    });
-    (port, count)
-}
-
-fn per_origin_client() -> Client {
-    builder()
-        .proxy_resolution(crate::ProxyResolution::PerOrigin)
-        .timeout(Duration::from_secs(30))
-        .build()
-        .expect("client")
-}
-
-fn proxy_hop(port: u16) -> super::proxy::Hop {
-    super::proxy::Hop::Proxy(
-        super::ffi::wide(&format!("http://127.0.0.1:{port}")).into_boxed_slice(),
-    )
-}
-
-/// A response whose body breaks after its head was delivered is never
-/// replayed on the next proxy hop (no splice, no second request).
-#[test]
-fn proxy_failover_stops_once_the_head_is_out() {
-    use super::proxy::Route;
-    static OK: &[Step] = &[Step::Write(
-        b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\n0123456789",
-    )];
-    let _g = serial();
-    let (first, first_n) = resetting_proxy(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nab");
-    let (second, second_seen) = script_server(OK);
-    let c = per_origin_client();
-    let cache = c
-        .inner
-        .backend
-        .session()
-        .expect("session")
-        .proxies
-        .as_ref()
-        .expect("cache");
-    let url = "http://net-failover.invalid/";
-    let origin = Origin::of(&url.parse().expect("uri")).expect("origin");
-    cache.seed(
-        &origin,
-        Route::new(vec![proxy_hop(first), proxy_hop(second)]),
-    );
-    let (n, err) = block_on(async {
-        let r = c.send(Request::get(url)).await.expect("head");
-        drain(&mut r.into_body()).await
-    });
-    eprintln!("after reset: {n} bytes, {err:?}");
-    assert_eq!(n, 2, "only the first response's bytes");
-    assert!(err.is_some());
-    assert_eq!(first_n.load(Ordering::SeqCst), 1);
-    assert_eq!(
-        second_seen.requests.load(Ordering::SeqCst),
-        0,
-        "not replayed"
-    );
-    wait_zero(&LIVE_TRANSFERS, "transfers");
-}
-
-/// A connection reset before any response: an idempotent GET moves to the
-/// next hop, a POST (it may have run) does not.
-#[test]
-fn proxy_failover_replays_only_idempotent_requests() {
-    use super::proxy::Route;
-    static OK: &[Step] = &[Step::Write(
-        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
-    )];
-    let _g = serial();
-    let c = per_origin_client();
-    let cache = c
-        .inner
-        .backend
-        .session()
-        .expect("session")
-        .proxies
-        .as_ref()
-        .expect("cache");
-    for (method, replayed) in [(crate::Method::POST, 0), (crate::Method::GET, 1)] {
-        let (first, first_n) = resetting_proxy(b"");
-        let (second, second_seen) = script_server(OK);
-        let url = format!("http://net-replay-{method}.invalid/").to_ascii_lowercase();
-        let origin = Origin::of(&url.parse().expect("uri")).expect("origin");
-        cache.seed(
-            &origin,
-            Route::new(vec![proxy_hop(first), proxy_hop(second)]),
-        );
-        let r = block_on(c.send(Request::new(method.clone(), url).body("payload")));
-        eprintln!("{method}: {:?}", r.as_ref().map(|r| r.status));
-        assert_eq!(first_n.load(Ordering::SeqCst), 1);
-        assert_eq!(
-            second_seen.requests.load(Ordering::SeqCst),
-            replayed,
-            "{method}"
-        );
-        assert_eq!(r.is_ok(), replayed == 1, "{method}: {r:?}");
-    }
-    wait_zero(&LIVE_TRANSFERS, "transfers");
-}
-
-/// Per-origin proxy mode follows redirects itself, so the next origin's
-/// own route applies (`.invalid` resolves only through its proxy).
-#[test]
-fn per_origin_redirect_uses_the_next_origins_route() {
-    use super::proxy::{Hop, Route};
-    static REDIRECT: &[Step] = &[Step::Write(
-        b"HTTP/1.1 302 Found\r\nLocation: http://net-redirect-b.invalid/next\r\nContent-Length: 0\r\n\r\n",
-    )];
-    static OK: &[Step] = &[Step::Write(
-        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
-    )];
-    let _g = serial();
-    let (a, _) = script_server(REDIRECT);
-    let (proxy_b, seen_b) = script_server(OK);
-    let c = per_origin_client();
-    let cache = c
-        .inner
-        .backend
-        .session()
-        .expect("session")
-        .proxies
-        .as_ref()
-        .expect("cache");
-    let a_url = format!("http://127.0.0.1:{a}/start");
-    let o = |u: &str| Origin::of(&u.parse().expect("uri")).expect("origin");
-    cache.seed(&o(&a_url), Route::new(vec![Hop::Direct]));
-    cache.seed(
-        &o("http://net-redirect-b.invalid/"),
-        Route::new(vec![proxy_hop(proxy_b)]),
-    );
-    block_on(async {
-        let r = c
-            .send(Request::get(&a_url).header("authorization", "Bearer x"))
-            .await
-            .expect("redirected");
-        assert_eq!(r.status, 200);
-        assert_eq!(text(r).await, "ok");
-    });
-    assert_eq!(seen_b.requests.load(Ordering::SeqCst), 1);
-    // Bounded like native following.
-    let max0 = RequestOptions::new().redirects(Redirects { max: 0 });
-    let r = block_on(c.send(Request::get(&a_url).options(max0))).expect("3xx returned");
-    assert_eq!(r.status, 302);
-    drop(r);
-    wait_zero(&LIVE_TRANSFERS, "transfers");
-}
-
 /// The head reports where `WinHTTP`'s own redirects ended (Alt-Svc is
 /// learned against that origin).
 #[test]
@@ -1244,7 +1003,7 @@ fn native_redirect_reports_effective_url() {
         )
         .expect("prepared");
     let (tx, mut body) = BodyStream::pair();
-    super::transfer::start(session, &c.inner.options, prepared, tx, None).expect("start");
+    super::transfer::start(session, &c.inner.options, prepared, tx).expect("start");
     let head = block_on(poll_fn(|cx| body.poll_head(cx))).expect("head");
     assert_eq!(head.status, 200);
     assert_eq!(
@@ -1253,6 +1012,20 @@ fn native_redirect_reports_effective_url() {
     );
     drop(body);
     wait_zero(&LIVE_TRANSFERS, "transfers");
+}
+
+/// The per-request HTTP/3 options are accepted where the build has HTTP/3
+/// (probed once per session; without it the request stays on TCP).
+#[test]
+fn h3_request_options_apply() {
+    let c = loopback();
+    let session = c.inner.backend.session().expect("session");
+    let mut prepared = c
+        .prepare(Request::get("https://127.0.0.1:1/"), crate::Kind::Http)
+        .expect("prepared");
+    prepared.h3 = true;
+    eprintln!("winhttp HTTP/3: {}", session.h3);
+    super::open_request(session, &prepared, &c.inner.options).expect("h3 request options");
 }
 
 /// A server that stops reading a large upload: the send stalls on an
