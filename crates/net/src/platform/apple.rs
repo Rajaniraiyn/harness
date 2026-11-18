@@ -1,7 +1,9 @@
 //! `NSURLSession` backend. `unsafe` is objc2 interop; ownership on RAII types.
 //!
 //! Delegate callbacks run on one *serial* `NSOperationQueue` (per-task
-//! ordering of `didReceiveData`). Flow control and cancellation use
+//! ordering of `didReceiveData`). Each one that can wake a task runs its
+//! body in `rt::os_callback`: a panic stops there instead of unwinding into
+//! Foundation, and a completion handler is still called. Flow control and cancellation use
 //! `NSURLSessionTask` `suspend` / `resume` / `cancel`, which Apple documents
 //! as callable from any thread.
 //!
@@ -153,24 +155,26 @@ define_class!(
             task: &NSURLSessionTask,
             error: Option<&NSError>,
         ) {
-            let id = task.taskIdentifier();
-            let pending = self.ivars().pending().remove(&id);
-            if let Some(pending) = pending {
-                match error {
-                    Some(err) => pending.tx.fail(map_ns_error(err)),
-                    None => pending.tx.close(),
+            rt::os_callback(|| {
+                let id = task.taskIdentifier();
+                let pending = self.ivars().pending().remove(&id);
+                if let Some(pending) = pending {
+                    match error {
+                        Some(err) => pending.tx.fail(map_ns_error(err)),
+                        None => pending.tx.close(),
+                    }
+                    return;
                 }
-                return;
-            }
-            // A WebSocket task that ends before opening: rejected upgrade,
-            // transport failure or cancellation.
-            let opening = self.ivars().opening().remove(&id);
-            if let Some(opened) = opening {
-                opened.complete(Err(error.map_or_else(
-                    || NetError::Protocol("websocket closed before the handshake".into()),
-                    map_ns_error,
-                )));
-            }
+                // A WebSocket task that ends before opening: rejected upgrade,
+                // transport failure or cancellation.
+                let opening = self.ivars().opening().remove(&id);
+                if let Some(opened) = opening {
+                    opened.complete(Err(error.map_or_else(
+                        || NetError::Protocol("websocket closed before the handshake".into()),
+                        map_ns_error,
+                    )));
+                }
+            });
         }
 
         #[unsafe(method(URLSession:task:willPerformHTTPRedirection:newRequest:completionHandler:))]
@@ -182,10 +186,13 @@ define_class!(
             request: &NSURLRequest,
             completion_handler: &Block<dyn Fn(*mut NSURLRequest)>,
         ) {
-            let next = self
-                .ivars()
-                .get(task)
-                .and_then(|p| redirect_request(&p, task, response, request));
+            let mut next = None;
+            rt::os_callback(|| {
+                next = self
+                    .ivars()
+                    .get(task)
+                    .and_then(|p| redirect_request(&p, task, response, request));
+            });
             let ptr = next.as_deref().map_or(std::ptr::null_mut(), |r| {
                 std::ptr::from_ref::<NSURLRequest>(r).cast_mut()
             });
@@ -200,17 +207,19 @@ define_class!(
             task: &NSURLSessionTask,
             metrics: &NSURLSessionTaskMetrics,
         ) {
-            let Some(pending) = self.ivars().get(task) else {
-                return;
-            };
-            let version = metrics
-                .transactionMetrics()
-                .lastObject()
-                .and_then(|t| t.networkProtocolName())
-                .and_then(|name| super::alpn_version(&name.to_string()));
-            if let Some(version) = version {
-                pending.tx.set_version(version);
-            }
+            rt::os_callback(|| {
+                let Some(pending) = self.ivars().get(task) else {
+                    return;
+                };
+                let version = metrics
+                    .transactionMetrics()
+                    .lastObject()
+                    .and_then(|t| t.networkProtocolName())
+                    .and_then(|name| super::alpn_version(&name.to_string()));
+                if let Some(version) = version {
+                    pending.tx.set_version(version);
+                }
+            });
         }
     }
 
@@ -222,10 +231,12 @@ define_class!(
             task: &NSURLSessionWebSocketTask,
             _protocol: Option<&NSString>,
         ) {
-            let opening = self.ivars().opening().remove(&task.taskIdentifier());
-            if let Some(opened) = opening {
-                opened.complete(Ok(()));
-            }
+            rt::os_callback(|| {
+                let opening = self.ivars().opening().remove(&task.taskIdentifier());
+                if let Some(opened) = opening {
+                    opened.complete(Ok(()));
+                }
+            });
         }
     }
 
@@ -238,18 +249,20 @@ define_class!(
             response: &NSURLResponse,
             completion_handler: &Block<dyn Fn(NSURLSessionResponseDisposition)>,
         ) {
-            if let Some(pending) = self.ivars().get(task) {
-                match parse_response(response) {
-                    Ok(head) => pending.tx.respond_with(
-                        head,
-                        HeadInfo {
-                            url: pending.redirected_url(),
-                            decoded: Some(ALWAYS_DECODES),
-                        },
-                    ),
-                    Err(e) => pending.tx.fail(e),
+            rt::os_callback(|| {
+                if let Some(pending) = self.ivars().get(task) {
+                    match parse_response(response) {
+                        Ok(head) => pending.tx.respond_with(
+                            head,
+                            HeadInfo {
+                                url: pending.redirected_url(),
+                                decoded: Some(ALWAYS_DECODES),
+                            },
+                        ),
+                        Err(e) => pending.tx.fail(e),
+                    }
                 }
-            }
+            });
             completion_handler.call((NSURLSessionResponseDisposition::Allow,));
         }
 
@@ -260,15 +273,17 @@ define_class!(
             task: &NSURLSessionDataTask,
             data: &NSData,
         ) {
-            let Some(pending) = self.ivars().get(task) else {
-                return;
-            };
-            if data.len() < COALESCE_MAX {
-                // SAFETY: Foundation does not mutate delivered data during the callback.
-                pending.tx.push(unsafe { data.as_bytes_unchecked() });
-            } else {
-                pending.tx.push(nsdata_to_bytes(data));
-            }
+            rt::os_callback(|| {
+                let Some(pending) = self.ivars().get(task) else {
+                    return;
+                };
+                if data.len() < COALESCE_MAX {
+                    // SAFETY: Foundation does not mutate delivered data during the callback.
+                    pending.tx.push(unsafe { data.as_bytes_unchecked() });
+                } else {
+                    pending.tx.push(nsdata_to_bytes(data));
+                }
+            });
         }
     }
 );
@@ -590,8 +605,10 @@ impl PlatformWebSocket {
         };
         let (tx, rx) = oneshot::channel();
         let block = RcBlock::new(move |err: *mut NSError| {
-            // SAFETY: Foundation passes null or a valid NSError for this call.
-            tx.complete(unsafe { err.as_ref() }.map_or(Ok(()), |e| Err(map_ns_error(e))));
+            rt::os_callback(|| {
+                // SAFETY: Foundation passes null or a valid NSError for this call.
+                tx.complete(unsafe { err.as_ref() }.map_or(Ok(()), |e| Err(map_ns_error(e))));
+            });
         });
         // SAFETY: valid message; the block is copied by the callee and called once.
         unsafe { self.task.sendMessage_completionHandler(&ns_msg, &block) };
@@ -610,10 +627,12 @@ impl PlatformWebSocket {
                 let msg = unsafe { msg.as_ref() };
                 // SAFETY: as above.
                 let err = unsafe { err.as_ref() };
-                tx.complete(match (msg, err) {
-                    (_, Some(e)) => Err(map_ns_error(e)),
-                    (Some(m), None) => ws_message_from_ns(m),
-                    (None, None) => Err(NetError::Protocol("empty websocket message".into())),
+                rt::os_callback(|| {
+                    tx.complete(match (msg, err) {
+                        (_, Some(e)) => Err(map_ns_error(e)),
+                        (Some(m), None) => ws_message_from_ns(m),
+                        (None, None) => Err(NetError::Protocol("empty websocket message".into())),
+                    });
                 });
             },
         );

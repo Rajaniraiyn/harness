@@ -966,13 +966,20 @@ unsafe extern "C" fn write_cb(
     let total = size.saturating_mul(nmemb);
     // SAFETY: reactor thread inside curl_multi_*; no other reference is live.
     let t = unsafe { &mut *userdata.cast::<Transfer>() };
-    t.finalize_head();
     let data = if total == 0 {
         &[][..]
     } else {
         // SAFETY: curl passes `total` readable bytes.
         unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), total) }
     };
+    // A panic must not unwind into curl: 0 aborts the transfer instead.
+    let mut taken = 0;
+    rt::os_callback(|| taken = write(t, data, total));
+    taken
+}
+
+fn write(t: &mut Transfer, data: &[u8], total: usize) -> usize {
+    t.finalize_head();
     if t.intake != Intake::Open {
         // curl delivers these bytes again once unpaused.
         t.intake = Intake::Paused;
@@ -1004,6 +1011,15 @@ unsafe extern "C" fn header_cb(
     }
     // SAFETY: curl passes `total` readable bytes.
     let line = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), total) };
+    // The final head wakes the consumer; a panic aborts the transfer (0).
+    if rt::os_callback(|| header(t, line)) {
+        total
+    } else {
+        0
+    }
+}
+
+fn header(t: &mut Transfer, line: &[u8]) {
     if line == b"\r\n" || line == b"\n" {
         match t.status {
             Some(c) if is_final_block(c, &t.resp_headers, t.redirects) => t.finalize_head(),
@@ -1022,7 +1038,6 @@ unsafe extern "C" fn header_cb(
     } else {
         append_header_line(&mut t.resp_headers, line);
     }
-    total
 }
 
 /// # Safety
@@ -1296,21 +1311,10 @@ struct Reactor {
 
 impl Reactor {
     fn run(mut self, rx: &Receiver<Cmd>) {
-        loop {
-            while let Ok(cmd) = rx.try_recv() {
-                self.command(cmd);
-            }
-            if self.finished() {
-                break;
-            }
-            let mut running = 0;
-            // SAFETY: multi owned by this thread.
-            let _ = unsafe { (self.api.multi_perform)(self.multi, &raw mut running) };
-            self.drain_done();
-            self.service_ws();
-            if self.finished() {
-                break;
-            }
+        // One turn is one OS callback: the wakes of every transfer it serves
+        // are queued in batches, and a panic in it ends the reactor (live
+        // transfers then fail through their dropped senders).
+        while rt::os_callback(|| self.turn(rx)) && !self.finished() {
             self.fds.clear();
             for ws in self.ws.values() {
                 if let WsState::Open(o) = &ws.state
@@ -1338,6 +1342,21 @@ impl Reactor {
             };
         }
         self.shutdown();
+    }
+
+    /// Commands, then everything curl has ready.
+    fn turn(&mut self, rx: &Receiver<Cmd>) {
+        while let Ok(cmd) = rx.try_recv() {
+            self.command(cmd);
+        }
+        if self.finished() {
+            return;
+        }
+        let mut running = 0;
+        // SAFETY: multi owned by this thread.
+        let _ = unsafe { (self.api.multi_perform)(self.multi, &raw mut running) };
+        self.drain_done();
+        self.service_ws();
     }
 
     #[inline]
