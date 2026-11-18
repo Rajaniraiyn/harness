@@ -13,9 +13,9 @@ flags = "--output-format=terse"
 
 [features]
 default = []
-# Windows: `Transport::Winsock` — net's own HTTP/1.1, HTTP/2 and WebSocket
-# over Winsock + SChannel on rt's reactor (faster, ~250 KB larger).
-# Without it every request uses `WinHTTP`.
+# Windows: selects the stack. With it, net's own HTTP/1.1, HTTP/2 and
+# WebSocket over Winsock + SChannel on rt's reactor (WinHTTP only for HTTP/3,
+# proxies and Negotiate / NTLM); without it, WinHTTP for everything.
 winsock-transport = []
 
 [dependencies]

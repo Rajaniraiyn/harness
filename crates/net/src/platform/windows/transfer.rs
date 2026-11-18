@@ -647,12 +647,12 @@ unsafe extern "system" fn callback(
         // notification for the handle — terminal reclaim.
         let ctx = unsafe { ffi::reclaim::<Transfer>(context) };
         // Dropping the last sender may wake the consumer.
-        ffi::contained(|| drop(ctx));
+        rt::os_callback(|| drop(ctx));
         return;
     }
     // SAFETY: the lend is live until HANDLE_CLOSING.
     let ctx = unsafe { ffi::borrow::<Transfer>(context) };
-    let handled = ffi::contained(|| match status {
+    let handled = rt::os_callback(|| match status {
         wh::WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE => ctx.on_send_complete(),
         wh::WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE => ctx.on_headers(),
         wh::WINHTTP_CALLBACK_STATUS_DATA_AVAILABLE if !info.is_null() => {
@@ -679,7 +679,7 @@ unsafe extern "system" fn callback(
     });
     if !handled {
         // A waker (or waiter) panicked: end the transfer, contained again.
-        ffi::contained(|| ctx.fail(NetError::io("WinHTTP callback panicked")));
+        rt::os_callback(|| ctx.fail(NetError::io("WinHTTP callback panicked")));
     }
 }
 

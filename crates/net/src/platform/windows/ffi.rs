@@ -249,13 +249,6 @@ pub(super) fn security_flags(request: Hinternet) -> u32 {
     if ok == FALSE { 0 } else { flags }
 }
 
-/// Run callback work, containing a panic (from a waker, a waiter or our own
-/// code) at the `extern "system"` boundary instead of aborting inside a
-/// `WinHTTP` thread. `false` = it panicked.
-pub(super) fn contained(f: impl FnOnce()) -> bool {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_ok()
-}
-
 /// `SECURE_FAILURE` payload (a DWORD of flags) → TLS error.
 ///
 /// # Safety

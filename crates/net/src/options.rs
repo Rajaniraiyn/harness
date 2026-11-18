@@ -396,12 +396,9 @@ impl NetworkAccess {
     /// allowed). Backends only collect the signals; one the OS cannot
     /// report counts as `false` (allowed).
     #[cfg_attr(
-        all(
-            any(
-                target_vendor = "apple",
-                all(target_os = "linux", not(target_os = "android"))
-            ),
-            not(test)
+        any(
+            target_vendor = "apple",
+            all(target_os = "linux", not(target_os = "android"))
         ),
         expect(dead_code, reason = "Apple enforces natively; Linux has no signal")
     )]

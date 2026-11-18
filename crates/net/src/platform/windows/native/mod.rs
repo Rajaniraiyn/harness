@@ -53,7 +53,6 @@ use crate::platform::Prepared;
 use crate::policy::{self, ProxyOptions};
 use crate::reactor::{BodyControl, ChunkSender, HeadInfo};
 use crate::response::Head;
-use crate::util::within;
 
 /// The native transport of one client.
 #[derive(Debug)]
@@ -206,7 +205,7 @@ impl Shared {
             None
         };
         let connect = Conn::connect(&origin.host, origin.port, cred, offer);
-        cancellable(flow, within(Some(req.timeouts.connect), connect))
+        cancellable(flow, rt::timeout(req.timeouts.connect, connect))
             .await?
             .map_err(|_| NetError::timeout(TimeoutPhase::Connect))?
     }
@@ -399,7 +398,7 @@ pub(super) async fn send_and_read_head(
         &host,
         &req.headers,
         body.map(bytes::Bytes::len),
-        req.decompress.then_some("gzip, deflate"),
+        req.decompress.then_some(inflate::ACCEPT_ENCODING),
     );
     let lost = |e: NetError| Failed {
         err: e,

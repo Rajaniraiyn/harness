@@ -941,15 +941,15 @@ unsafe extern "system" fn callback(
         // its context; HANDLE_CLOSING is its last notification.
         let shared = unsafe { ffi::reclaim::<WsShared>(context) };
         // Dropping the context may complete (wake) a pending connect.
-        ffi::contained(|| drop(shared));
+        rt::os_callback(|| drop(shared));
         return;
     }
     // SAFETY: the lend is live until this handle's HANDLE_CLOSING.
     let shared = unsafe { ffi::borrow::<WsShared>(context) };
-    let handled = ffi::contained(|| dispatch(&shared, h, status, info, len));
+    let handled = rt::os_callback(|| dispatch(&shared, h, status, info, len));
     if !handled {
         // A waker panicked: fail everything, contained again.
-        ffi::contained(|| {
+        rt::os_callback(|| {
             shared.fail_upgrade(NetError::io("WinHTTP callback panicked"));
             shared.recv_failed(NetError::io("WinHTTP callback panicked"));
             if let Some(socket) = shared.socket.get() {

@@ -427,7 +427,7 @@ unsafe extern "system" fn callback(
     // COMPLETE / REQUEST_ERROR ends the call.
     let ctx = unsafe { ffi::reclaim::<Resolve>(context) };
     // Waiters start their requests inline: contain a panic there.
-    ffi::contained(move || {
+    rt::os_callback(move || {
         let result = if status == wh::WINHTTP_CALLBACK_STATUS_GETPROXYFORURL_COMPLETE {
             ctx.route()
         } else {

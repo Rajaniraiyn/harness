@@ -1,10 +1,9 @@
-//! Shared backend helpers: header parsing, a fire-once completion slot and
-//! an optional deadline.
+//! Shared backend helpers: header / number parsing, the lock policy, a
+//! fire-once completion slot and socket waiter lists.
 
-use std::future::{Future, poll_fn};
-use std::pin::{Pin, pin};
+use std::future::Future;
+use std::pin::Pin;
 use std::task::{Context, Poll};
-use std::time::Duration;
 
 use http::{HeaderMap, HeaderName, HeaderValue};
 
@@ -175,27 +174,6 @@ impl Waiters {
             .chain(self.rest)
             .for_each(std::task::Waker::wake);
     }
-}
-
-/// `future` bounded by `limit` (`None` = unbounded). One poll site: a
-/// `match` between `rt::timeout(t, f)` and `f` would emit `f`'s state
-/// machine twice.
-pub(crate) async fn within<F: Future>(
-    limit: Option<Duration>,
-    future: F,
-) -> Result<F::Output, rt::Elapsed> {
-    let mut future = pin!(future);
-    let mut delay = limit.map(rt::sleep);
-    poll_fn(|cx| {
-        if let Poll::Ready(v) = future.as_mut().poll(cx) {
-            return Poll::Ready(Ok(v));
-        }
-        match &mut delay {
-            Some(d) => Pin::new(d).poll(cx).map(|()| Err(rt::Elapsed)),
-            None => Poll::Pending,
-        }
-    })
-    .await
 }
 
 #[cfg(test)]
