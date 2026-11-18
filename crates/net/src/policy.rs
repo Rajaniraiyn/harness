@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use http::{HeaderMap, Method, StatusCode, Uri};
+use http::{HeaderMap, Uri};
 
 use crate::error::NetError;
 
@@ -68,17 +68,14 @@ impl Default for Redirects {
 }
 
 /// Outcome of [`redirect`] for one hop.
-#[cfg_attr(
-    not(any(target_vendor = "apple", windows, target_os = "android", test, kani)),
-    expect(dead_code, reason = "curl follows redirects natively")
-)]
+#[cfg(any(target_vendor = "apple", windows, target_os = "android", test, kani))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Redirect {
     /// Deliver the 3xx response to the caller.
     Stop,
     /// Follow; `method` is the method of the next request.
     Follow {
-        method: Method,
+        method: http::Method,
         /// Drop the request body (method rewritten to `GET`).
         drop_body: bool,
         /// Origin changed: strip credentials.
@@ -91,15 +88,12 @@ pub(crate) enum Redirect {
 /// Decide one redirect hop (`hops` = redirects already followed). Backends
 /// whose stack asks per hop (Apple, Android) call this; curl and WinHTTP
 /// get the same policy through native options.
-#[cfg_attr(
-    not(any(target_vendor = "apple", windows, target_os = "android", test, kani)),
-    expect(dead_code, reason = "curl follows redirects natively")
-)]
+#[cfg(any(target_vendor = "apple", windows, target_os = "android", test, kani))]
 pub(crate) fn redirect(
     policy: Redirects,
     hops: u32,
     status: u16,
-    method: &Method,
+    method: &http::Method,
     from: &Uri,
     to: &Uri,
 ) -> Redirect {
@@ -110,22 +104,23 @@ pub(crate) fn redirect(
         return Redirect::TooMany;
     }
     let to_get = match status {
-        301 | 302 => *method == Method::POST,
-        303 => *method != Method::HEAD && *method != Method::GET,
+        301 | 302 => *method == http::Method::POST,
+        303 => *method != http::Method::HEAD && *method != http::Method::GET,
         _ => false,
     };
     Redirect::Follow {
-        method: if to_get { Method::GET } else { method.clone() },
+        method: if to_get {
+            http::Method::GET
+        } else {
+            method.clone()
+        },
         drop_body: to_get,
         strip_credentials: Origin::of(from) != Origin::of(to),
     }
 }
 
 /// Headers removed on a cross-origin redirect.
-#[cfg_attr(
-    all(target_os = "linux", not(target_os = "android"), not(test)),
-    expect(dead_code, reason = "curl strips credentials itself")
-)]
+#[cfg(any(not(target_os = "linux"), test))]
 pub(crate) const CREDENTIAL_HEADERS: [http::HeaderName; 3] = [
     http::header::AUTHORIZATION,
     http::header::COOKIE,
@@ -135,6 +130,7 @@ pub(crate) const CREDENTIAL_HEADERS: [http::HeaderName; 3] = [
 /// A URL's origin as every backend compares it (RFC 6454): `ws(s)` folded
 /// onto `http(s)`, the default port explicit, the host without IPv6
 /// brackets and compared case-insensitively.
+#[cfg(any(target_vendor = "apple", windows, target_os = "android", test, kani))]
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Origin<'a> {
     /// `https` / `wss`.
@@ -144,6 +140,7 @@ pub(crate) struct Origin<'a> {
     pub port: u16,
 }
 
+#[cfg(any(target_vendor = "apple", windows, target_os = "android", test, kani))]
 impl<'a> Origin<'a> {
     /// `None` without a scheme or a host.
     pub(crate) fn of(uri: &'a Uri) -> Option<Self> {
@@ -158,6 +155,7 @@ impl<'a> Origin<'a> {
     }
 }
 
+#[cfg(any(target_vendor = "apple", windows, target_os = "android", test, kani))]
 impl PartialEq for Origin<'_> {
     fn eq(&self, other: &Self) -> bool {
         self.secure == other.secure
@@ -166,14 +164,12 @@ impl PartialEq for Origin<'_> {
     }
 }
 
+#[cfg(any(target_vendor = "apple", windows, target_os = "android", test, kani))]
 impl Eq for Origin<'_> {}
 
 /// Headers describing a request body, dropped with it when a redirect
 /// rewrites the method to `GET`.
-#[cfg_attr(
-    all(target_os = "linux", not(target_os = "android")),
-    expect(dead_code, reason = "curl rewrites the request itself")
-)]
+#[cfg(not(target_os = "linux"))]
 pub(crate) const BODY_HEADERS: [http::HeaderName; 5] = [
     http::header::CONTENT_TYPE,
     http::header::CONTENT_LENGTH,
@@ -190,13 +186,7 @@ pub(crate) const BODY_HEADERS: [http::HeaderName; 5] = [
 ///
 /// # Errors
 /// [`NetError::TooManyRedirects`].
-#[cfg_attr(
-    not(any(windows, target_os = "android")),
-    expect(
-        dead_code,
-        reason = "NSURLSession and curl follow redirects themselves"
-    )
-)]
+#[cfg(any(windows, target_os = "android"))]
 pub(crate) fn follow(
     req: &mut crate::platform::Prepared,
     hops: &mut u32,
@@ -235,13 +225,7 @@ pub(crate) fn follow(
 }
 
 /// A response's `Location` value, when it is text.
-#[cfg_attr(
-    not(any(windows, target_os = "android")),
-    expect(
-        dead_code,
-        reason = "NSURLSession and curl follow redirects themselves"
-    )
-)]
+#[cfg(any(windows, target_os = "android"))]
 pub(crate) fn location(headers: &HeaderMap) -> Option<&str> {
     headers.get(http::header::LOCATION)?.to_str().ok()
 }
@@ -249,13 +233,7 @@ pub(crate) fn location(headers: &HeaderMap) -> Option<&str> {
 /// The absolute URL a `Location` value points to from `base` (RFC 3986
 /// §5.2, fragment dropped), when its scheme fits `base`'s: `http(s)` for
 /// HTTP, `ws(s)` for a WebSocket upgrade (an `http(s)` target maps onto it).
-#[cfg_attr(
-    not(any(windows, target_os = "android", test)),
-    expect(
-        dead_code,
-        reason = "NSURLSession and curl follow redirects themselves"
-    )
-)]
+#[cfg(any(windows, target_os = "android", test))]
 pub(crate) fn target(base: &Uri, location: &str) -> Option<Uri> {
     let next = resolve_reference(base, location.trim())?;
     let ws = matches!(base.scheme_str(), Some("ws" | "wss"));
@@ -271,13 +249,7 @@ pub(crate) fn target(base: &Uri, location: &str) -> Option<Uri> {
 }
 
 /// RFC 3986 §5.2 resolution of `reference` against `base` (fragment dropped).
-#[cfg_attr(
-    not(any(windows, target_os = "android", test)),
-    expect(
-        dead_code,
-        reason = "NSURLSession and curl follow redirects themselves"
-    )
-)]
+#[cfg(any(windows, target_os = "android", test))]
 fn resolve_reference(base: &Uri, reference: &str) -> Option<Uri> {
     let reference = reference.split('#').next().unwrap_or("");
     if crate::has_scheme(reference) {
@@ -313,13 +285,7 @@ fn resolve_reference(base: &Uri, reference: &str) -> Option<Uri> {
 }
 
 /// RFC 3986 §5.2.4.
-#[cfg_attr(
-    not(any(windows, target_os = "android", test)),
-    expect(
-        dead_code,
-        reason = "NSURLSession and curl follow redirects themselves"
-    )
-)]
+#[cfg(any(windows, target_os = "android", test))]
 fn remove_dot_segments(path: &str) -> String {
     let mut out: Vec<&str> = Vec::new();
     let segments: Vec<&str> = path.split('/').collect();
@@ -359,12 +325,10 @@ pub(crate) fn strip_decoded(headers: &mut HeaderMap) {
 }
 
 /// Validate a status code from a backend.
-#[cfg_attr(
-    all(windows, not(feature = "winsock-transport"), not(test)),
-    expect(dead_code, reason = "WinHTTP builds its head from typed queries")
-)]
-pub(crate) fn status(code: u16) -> Result<StatusCode, NetError> {
-    StatusCode::from_u16(code).map_err(|_| NetError::Protocol(format!("invalid status {code}")))
+#[cfg(any(not(windows), feature = "winsock-transport", test))]
+pub(crate) fn status(code: u16) -> Result<http::StatusCode, NetError> {
+    http::StatusCode::from_u16(code)
+        .map_err(|_| NetError::Protocol(format!("invalid status {code}")))
 }
 
 /// Proxy selection.
@@ -492,6 +456,7 @@ impl ProxyOptions {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use http::Method;
 
     fn uri(s: &str) -> Uri {
         s.parse().unwrap()
@@ -659,6 +624,7 @@ mod tests {
 #[cfg(kani)]
 mod verify {
     use super::*;
+    use http::Method;
 
     /// Any status / hop count: never panics, follows only 30[12378] within the limit.
     #[kani::proof]

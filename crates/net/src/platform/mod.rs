@@ -96,14 +96,8 @@ pub(crate) struct Prepared {
     /// Ask for compressed content and decode it (caller set no `Accept-Encoding`).
     pub decompress: bool,
     /// Attempt HTTP/3 for this origin (`Http3`, or core-learned Alt-Svc on
-    /// Windows / Linux).
-    #[cfg_attr(
-        target_os = "android",
-        expect(
-            dead_code,
-            reason = "HttpEngine takes QUIC hints at engine build and discovers the rest"
-        )
-    )]
+    /// Windows / Linux). `HttpEngine` has no per-request switch.
+    #[cfg(not(target_os = "android"))]
     pub h3: bool,
 }
 
@@ -146,14 +140,9 @@ pub(crate) fn alpn_version(id: &str) -> Option<http::Version> {
     }
 }
 
-/// Clamp a duration to whole milliseconds in `1..=max` (native APIs take ms).
-#[cfg_attr(
-    any(target_vendor = "apple", windows),
-    expect(
-        dead_code,
-        reason = "NSURLSession takes seconds; WinHTTP clamps to i32 itself"
-    )
-)]
+/// Clamp a duration to whole milliseconds in `1..=max` (curl / JNI take ms;
+/// `NSURLSession` takes seconds, WinHTTP clamps itself).
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub(crate) fn millis(d: Duration, max: u64) -> u64 {
     u64::try_from(d.as_millis())
         .unwrap_or(u64::MAX)

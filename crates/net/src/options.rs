@@ -315,10 +315,7 @@ impl ClientOptions {
     }
 
     /// [`Self::allows_expensive`] / [`Self::allows_constrained`] with `None` resolved.
-    #[cfg_attr(
-        all(target_os = "linux", not(target_os = "android"), not(test)),
-        expect(dead_code, reason = "no cheap network-cost signal on Linux")
-    )]
+    #[cfg(any(not(target_os = "linux"), test))]
     pub(crate) fn network_access(&self) -> NetworkAccess {
         NetworkAccess {
             expensive: self.allows_expensive,
@@ -332,27 +329,16 @@ impl ClientOptions {
 /// Effective data-cost policy (`true` = may use such a network); also the
 /// OS-reported cost of a network (`true` = it is one) for [`Self::deny`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(
-    all(target_os = "linux", not(target_os = "android"), not(test)),
-    expect(dead_code, reason = "no cheap network-cost signal on Linux")
-)]
+#[cfg(any(not(target_os = "linux"), test))]
 pub(crate) struct NetworkAccess {
     pub expensive: bool,
     pub constrained: bool,
 }
 
+#[cfg(any(not(target_os = "linux"), test))]
 impl NetworkAccess {
     /// Nothing denied: no OS query needed.
-    #[cfg_attr(
-        all(
-            any(
-                target_vendor = "apple",
-                all(target_os = "linux", not(target_os = "android"))
-            ),
-            not(test)
-        ),
-        expect(dead_code, reason = "Apple enforces natively; Linux has no signal")
-    )]
+    #[cfg(any(windows, target_os = "android", test))]
     pub(crate) const fn all(self) -> bool {
         self.expensive && self.constrained
     }
@@ -360,13 +346,7 @@ impl NetworkAccess {
     /// Why `self` rules out a network with the OS-reported `cost` (`None` =
     /// allowed). Backends only collect the signals; one the OS cannot
     /// report counts as `false` (allowed).
-    #[cfg_attr(
-        any(
-            target_vendor = "apple",
-            all(target_os = "linux", not(target_os = "android"))
-        ),
-        expect(dead_code, reason = "Apple enforces natively; Linux has no signal")
-    )]
+    #[cfg(any(windows, target_os = "android"))]
     pub(crate) const fn deny(self, cost: NetworkAccess) -> Option<&'static str> {
         if cost.constrained && !self.constrained {
             Some(

@@ -21,10 +21,7 @@ pub(crate) struct Head {
 
 impl Head {
     /// Validate a raw status code.
-    #[cfg_attr(
-        all(windows, not(test)),
-        expect(dead_code, reason = "WinHTTP builds its head from typed queries")
-    )]
+    #[cfg(any(not(windows), test))]
     pub(crate) fn new(
         status: u16,
         headers: HeaderMap,

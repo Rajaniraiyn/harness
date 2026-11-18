@@ -217,6 +217,7 @@ impl AltSvcCache {
     }
 
     /// `true` for an `https` origin with an unexpired `h3` advertisement.
+    #[cfg(any(not(target_os = "android"), test))]
     pub(crate) fn knows_h3(&self, uri: &Uri) -> bool {
         if !LEARNS || !self.any.load(Ordering::Relaxed) {
             return false;

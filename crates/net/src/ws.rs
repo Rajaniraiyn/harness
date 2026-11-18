@@ -105,24 +105,12 @@ fn not_data(msg: &WsMessage) -> NetError {
 /// How long `close()` waits for the peer's close frame before dropping
 /// the connection (then [`crate::TimeoutPhase::Total`]), on every backend
 /// that sees it (`NSURLSession` runs the handshake itself).
-#[cfg_attr(
-    any(target_vendor = "apple", target_os = "android"),
-    expect(
-        dead_code,
-        reason = "NSURLSession runs the close handshake; no Android WebSocket"
-    )
-)]
+#[cfg(any(windows, target_os = "linux"))]
 pub(crate) const CLOSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// RFC 6455 §7.4.1: message too big to process (sent when a message
 /// exceeds `ClientOptions::max_ws_message`).
-#[cfg_attr(
-    any(target_vendor = "apple", target_os = "android"),
-    expect(
-        dead_code,
-        reason = "NSURLSession enforces maximumMessageSize; no Android WebSocket"
-    )
-)]
+#[cfg(any(windows, target_os = "linux"))]
 pub(crate) const CLOSE_TOO_BIG: u16 = 1009;
 
 /// RFC 6455 §7.4: a close code an endpoint may put on the wire.
@@ -131,13 +119,7 @@ const fn valid_close_code(code: u16) -> bool {
 }
 
 /// The error of every operation after the close handshake.
-#[cfg_attr(
-    any(target_vendor = "apple", target_os = "android"),
-    expect(
-        dead_code,
-        reason = "NSURLSession reports its own errors; no Android WebSocket"
-    )
-)]
+#[cfg(any(windows, target_os = "linux"))]
 pub(crate) fn closed() -> NetError {
     NetError::Protocol("websocket is closed".into())
 }
@@ -148,13 +130,7 @@ pub(crate) fn closed() -> NetError {
 ///
 /// # Errors
 /// [`NetError::Protocol`] for an invalid code or reason.
-#[cfg_attr(
-    all(any(target_vendor = "apple", target_os = "android"), not(test)),
-    expect(
-        dead_code,
-        reason = "NSURLSession parses close frames; Android has no WebSocket"
-    )
-)]
+#[cfg(any(windows, target_os = "linux", test))]
 pub(crate) fn close_status(code: u16, reason: &[u8]) -> Result<(u16, String), NetError> {
     if !valid_close_code(code) {
         return Err(NetError::Protocol(format!(
@@ -170,17 +146,7 @@ pub(crate) fn close_status(code: u16, reason: &[u8]) -> Result<(u16, String), Ne
 ///
 /// # Errors
 /// A one-byte payload, or an invalid code / reason.
-#[cfg_attr(
-    all(
-        any(
-            target_vendor = "apple",
-            target_os = "android",
-            all(windows, not(feature = "winsock-transport"))
-        ),
-        not(test)
-    ),
-    expect(dead_code, reason = "these stacks hand over parsed close frames")
-)]
+#[cfg(any(target_os = "linux", all(windows, feature = "winsock-transport"), test))]
 pub(crate) fn parse_close(payload: &[u8]) -> Result<Option<(u16, String)>, NetError> {
     match payload {
         [] => Ok(None),
@@ -196,13 +162,7 @@ pub(crate) fn parse_close(payload: &[u8]) -> Result<Option<(u16, String)>, NetEr
 ///
 /// # Errors
 /// [`NetError::Protocol`] for a text message that is not UTF-8.
-#[cfg_attr(
-    all(any(target_vendor = "apple", target_os = "android"), not(test)),
-    expect(
-        dead_code,
-        reason = "NSURLSession hands over NSString text; Android has no WebSocket"
-    )
-)]
+#[cfg(any(windows, target_os = "linux", test))]
 pub(crate) fn received(msg: WsMessage) -> Result<WsMessage, NetError> {
     match &msg {
         WsMessage::Text(b) if std::str::from_utf8(b).is_err() => Err(NetError::Protocol(

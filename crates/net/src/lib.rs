@@ -238,6 +238,7 @@ impl Client {
         }
         let body =
             body.filter(|b| !b.is_empty() && method != Method::GET && method != Method::HEAD);
+        #[cfg(not(target_os = "android"))]
         let h3 = match opts.http_version {
             HttpVersionPref::Http3 => true,
             HttpVersionPref::Auto => inner.alt_svc.knows_h3(&uri),
@@ -253,6 +254,7 @@ impl Client {
             redirects: req_opts.redirects.unwrap_or(opts.redirects),
             timeouts: req_opts.timeouts.or(opts.timeouts).into(),
             use_cookies: opts.use_cookies && !req_opts.skip_cookies,
+            #[cfg(not(target_os = "android"))]
             h3,
         })
     }

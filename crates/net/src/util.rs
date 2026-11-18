@@ -1,13 +1,7 @@
 //! Shared backend helpers: header / number parsing, the lock policy, a
 //! fire-once completion slot and socket waiter lists.
 
-use std::future::Future;
-use std::pin::Pin;
-use std::task::{Context, Poll};
-
 use http::{HeaderMap, HeaderName, HeaderValue};
-
-use crate::error::NetError;
 
 /// Lock `m`. One policy for every lock in the crate: a poisoned lock is
 /// recovered, not propagated. The guarded state is plain data kept valid
@@ -59,10 +53,7 @@ pub(crate) fn try_append_header_bytes(map: &mut HeaderMap, name: &[u8], value: &
 
 /// Parse a single raw `Name: value` header line (optionally CRLF-terminated) into `map`.
 /// Works on bytes — non-UTF-8 (obs-text) values are kept.
-#[cfg_attr(
-    all(any(target_vendor = "apple", target_os = "android"), not(test)),
-    expect(dead_code, reason = "these stacks hand over parsed headers")
-)]
+#[cfg(any(windows, target_os = "linux", test, kani))]
 pub(crate) fn append_header_line(map: &mut HeaderMap, line: &[u8]) {
     let line = line.strip_suffix(b"\n").unwrap_or(line);
     let line = line.strip_suffix(b"\r").unwrap_or(line);
@@ -97,19 +88,13 @@ pub(crate) fn parse_status_line(line: &[u8]) -> Option<u16> {
 /// `Result<T, NetError>`: senders complete through `&self` (OS callbacks
 /// need no `Mutex<Option<_>>`); a dropped sender resolves the receiver
 /// with [`NetError::Cancelled`].
-#[cfg_attr(
-    not(any(
-        target_vendor = "apple",
-        all(target_os = "linux", not(target_os = "android")),
-        test
-    )),
-    expect(
-        dead_code,
-        reason = "only the curl and NSURLSession WebSocket ops complete through it"
-    )
-)]
+#[cfg(any(target_vendor = "apple", target_os = "linux", test))]
 pub(crate) mod oneshot {
-    use super::{Context, Future, NetError, Pin, Poll};
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    use crate::error::NetError;
 
     /// Completing half.
     pub(crate) struct Sender<T>(rt::sync::oneshot::Sender<Result<T, NetError>>);
@@ -152,7 +137,7 @@ pub(crate) struct Waiters {
 
 #[cfg(windows)]
 impl Waiters {
-    pub(crate) fn register(&mut self, cx: &Context<'_>) {
+    pub(crate) fn register(&mut self, cx: &std::task::Context<'_>) {
         let w = cx.waker();
         match &self.first {
             None => self.first = Some(w.clone()),
@@ -197,7 +182,11 @@ impl Waiters {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::task::Waker;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::task::{Context, Poll, Waker};
+
+    use crate::error::NetError;
 
     #[test]
     fn header_line_edge_cases() {
