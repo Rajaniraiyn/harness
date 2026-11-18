@@ -24,6 +24,7 @@ use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::Networking::WinSock as ws;
 use windows_sys::Win32::System::IO::OVERLAPPED;
 
+use super::super::ffi::wide;
 use crate::error::NetError;
 
 /// RFC 8305 §5 "Connection Attempt Delay".
@@ -448,9 +449,9 @@ unsafe extern "system" fn on_resolved(error: u32, _bytes: u32, ov: *const OVERLA
         Err(error as i32)
     };
     // Completing wakes an arbitrary waker: never unwind into the OS thread.
-    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    rt::os_callback(|| {
         let _ = lookup.done.complete(result);
-    }));
+    });
 }
 
 /// Cancels an outstanding lookup when the awaiting future is dropped.
@@ -507,7 +508,7 @@ pub(crate) async fn resolve(host: &str, port: u16) -> Result<Vec<SocketAddr>, Ne
         return Ok(vec![SocketAddr::new(ip, port)]);
     }
     startup().map_err(|e| NetError::Dns(e.to_string()))?;
-    let name: Vec<u16> = host.encode_utf16().chain([0]).collect();
+    let name = wide(host);
     let (done, rx) = oneshot::channel();
     let lookup = Arc::new(Lookup {
         ov: UnsafeCell::new(OVERLAPPED::default()),
