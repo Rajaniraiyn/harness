@@ -38,6 +38,40 @@ fn short_sleep_is_precise() {
     );
 }
 
+/// The class picks the path: `UserInteractive` is always precise (its ≤ 1 ms
+/// leeway is below a tick), others only below a tick.
+#[test]
+fn timer_path_by_class() {
+    use super::timer::wants_precise;
+    let (short, long) = (Duration::from_millis(5), Duration::from_millis(40));
+    assert!(wants_precise(Qos::Default, short), "short: precise");
+    assert!(!wants_precise(Qos::Default, long), "long: coarse");
+    assert!(
+        wants_precise(Qos::UserInteractive, long),
+        "interactive: precise"
+    );
+}
+
+/// Background private-pool callbacks enter background mode per callback: a
+/// callback returning in it fails the process fast (0xC0000720).
+#[test]
+fn background_runtime_runs() {
+    let rt = Builder::new().qos(Qos::Background).build();
+    let classes = rt.block_on(rt.spawn(async {
+        let mut seen = Vec::new();
+        for _ in 0..3 {
+            seen.push(qos::current());
+            sleep(Duration::from_millis(1)).await;
+            seen.push(spawn(async { qos::current() }).await);
+        }
+        seen
+    }));
+    assert!(
+        classes.iter().all(|&c| c == Some(Qos::Background)),
+        "tasks run in background mode: {classes:?}"
+    );
+}
+
 #[test]
 fn builder_ceiling_applies() {
     let rt = Builder::new()

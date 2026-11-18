@@ -17,6 +17,8 @@ use crate::task::{self, Blocking, JoinHandle, Runnable, Schedule};
 
 /// Polls in a row a self-waking task gets before yielding its worker.
 const DEFAULT_POLL_BUDGET: u32 = 64;
+/// Wakes one [`batch_wakes`] batch holds before queueing them under one lock.
+const WAKE_BATCH: usize = 64;
 
 /// Owned async runtime. Dropping it shuts down its workers and cancels queued
 /// tasks; outstanding [`Handle`]s then spawn into a closed runtime (tasks are
@@ -129,6 +131,90 @@ pub(crate) fn with_current<R>(f: impl FnOnce(&Handle) -> R) -> R {
     f(entered().unwrap_or_else(default_handle))
 }
 
+/// Wakes deferred by [`batch_wakes`] on this thread, all for one runtime.
+struct WakeBatch {
+    handle: Option<Handle>,
+    tasks: [Option<Runnable>; WAKE_BATCH],
+    len: usize,
+}
+
+thread_local! {
+    /// The open batch of this thread's [`batch_wakes`] call, if any.
+    static BATCH: Cell<*mut WakeBatch> = const { Cell::new(ptr::null_mut()) };
+}
+
+/// Run `f`, an OS callback that may wake many tasks at once (a timer expiry,
+/// an I/O completion batch), queueing its wakes onto each runtime in batches
+/// of up to [`WAKE_BATCH`] under one lane lock instead of one lock per wake.
+/// The batch adapts to the burst: a lone wake is queued when `f` returns, a
+/// burst of thousands costs one lock per 64. Wakes from inside a worker turn
+/// keep using the LIFO slot. Flushed on unwind too.
+pub(crate) fn batch_wakes<R>(f: impl FnOnce() -> R) -> R {
+    /// Flushes (also on unwind) and restores the previous batch pointer.
+    struct Close(*mut WakeBatch, *mut WakeBatch);
+    impl Drop for Close {
+        fn drop(&mut self) {
+            // SAFETY: the batch outlives this guard (declared before it).
+            unsafe { flush(self.0) };
+            BATCH.set(self.1);
+        }
+    }
+    let mut batch = WakeBatch {
+        handle: None,
+        tasks: [const { None }; WAKE_BATCH],
+        len: 0,
+    };
+    // Every access goes through this one pointer (the TLS copy included).
+    let b = &raw mut batch;
+    let _close = Close(b, BATCH.replace(b));
+    f()
+}
+
+/// Queue `b`'s tasks on their runtime, leaving `b` empty. Wakes the scheduler
+/// triggers meanwhile (a cancelled task's drop waking another) bypass it.
+///
+/// # Safety
+/// `b` is this thread's open batch.
+unsafe fn flush(b: *mut WakeBatch) {
+    let open = BATCH.replace(ptr::null_mut());
+    // SAFETY: per the contract; with `BATCH` cleared nothing else reaches `b`.
+    let b = unsafe { &mut *b };
+    if let Some(h) = b.handle.take() {
+        let len = std::mem::take(&mut b.len);
+        h.inner
+            .sched
+            .schedule_batch(b.tasks[..len].iter_mut().filter_map(Option::take));
+    }
+    BATCH.set(open);
+}
+
+/// Queue `task` in this thread's open wake batch; returns it if there is none.
+fn defer(handle: &Handle, task: Runnable) -> Option<Runnable> {
+    let b = BATCH.get();
+    if b.is_null() {
+        return Some(task);
+    }
+    loop {
+        // SAFETY: `b` is this thread's open batch; the borrow ends before `flush`.
+        unsafe {
+            let b = &mut *b;
+            let other = b
+                .handle
+                .as_ref()
+                .is_some_and(|h| !Arc::ptr_eq(&h.inner, &handle.inner));
+            if !other && b.len < WAKE_BATCH {
+                b.handle.get_or_insert_with(|| handle.clone());
+                b.tasks[b.len] = Some(task);
+                b.len += 1;
+                return None;
+            }
+        }
+        // Full, or another runtime's: make room.
+        // SAFETY: as above.
+        unsafe { flush(b) };
+    }
+}
+
 /// [`Qos`] of the entered runtime (timers and I/O sources inherit it).
 pub(crate) fn current_qos() -> Qos {
     entered().map_or(Qos::Default, |h| h.inner.qos)
@@ -202,7 +288,7 @@ impl Handle {
 
 impl Schedule for Handle {
     fn schedule(&self, task: Runnable) {
-        if let Some(task) = self.offer(task) {
+        if let Some(task) = self.offer(task).and_then(|t| defer(self, t)) {
             self.inner.sched.schedule(task);
         }
     }
@@ -371,6 +457,50 @@ mod tests {
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| h.enter(|| panic!("x"))));
         assert!(r.is_err(), "panic propagates");
         assert!(Handle::try_current().is_none(), "TLS restored");
+    }
+
+    /// Wakes deferred by `batch_wakes` all run: across a batch overflow and
+    /// alternating runtimes (each switch flushes).
+    #[test]
+    #[cfg_attr(miri, ignore = "OS thread pool")]
+    fn batch_wakes_queues_every_wake() {
+        use std::sync::Mutex;
+        use std::sync::atomic::AtomicUsize;
+        use std::task::{Poll, Waker};
+
+        const TASKS: usize = 3 * WAKE_BATCH + 5;
+        let rts = [Runtime::new(), Runtime::new()];
+        let go = Arc::new(AtomicBool::new(false));
+        let parked = Arc::new(Mutex::new(Vec::<Waker>::new()));
+        let done = Arc::new(AtomicUsize::new(0));
+        let joins: Vec<_> = (0..TASKS)
+            .map(|i| {
+                let (go, parked, done) = (Arc::clone(&go), Arc::clone(&parked), Arc::clone(&done));
+                rts[i % 2].spawn(std::future::poll_fn(move |cx| {
+                    if go.load(Ordering::Acquire) {
+                        done.fetch_add(1, Ordering::Relaxed);
+                        return Poll::Ready(());
+                    }
+                    parked.lock().unwrap().push(cx.waker().clone());
+                    Poll::Pending
+                }))
+            })
+            .collect();
+        while parked.lock().unwrap().len() < TASKS {
+            std::thread::yield_now();
+        }
+        go.store(true, Ordering::Release);
+        let wakers = std::mem::take(&mut *parked.lock().unwrap());
+        batch_wakes(|| wakers.into_iter().for_each(Waker::wake));
+        for j in joins {
+            crate::run(j);
+        }
+        assert_eq!(
+            done.load(Ordering::Relaxed),
+            TASKS,
+            "every deferred wake ran"
+        );
+        assert!(BATCH.get().is_null(), "batch closed");
     }
 
     /// Tasks see their own runtime, so nested spawns stay on it.

@@ -20,7 +20,9 @@
 //! Pool choice: plain settings use the process default pool (no extra
 //! threads; `UserInitiated`+ only raises the callback priority). Sizing knobs,
 //! `Utility`/`Background`, or `Builder::private_pool` get private pools whose
-//! threads carry the runtime's [`Qos`] — shared threads are never mutated.
+//! threads carry the runtime's [`Qos`] — shared threads are never mutated
+//! (`Background` mode is entered per callback: the pool fails fast on a
+//! callback that returns in it).
 //! Blocking work then also gets its own pool so it cannot starve the async
 //! ceiling; `blocking_concurrency` caps it.
 
@@ -104,6 +106,10 @@ impl Scheduler for OsScheduler {
 
     fn spawn(&self, task: Runnable) {
         self.work.push(task, Origin::Spawned);
+    }
+
+    fn schedule_batch(&self, tasks: impl Iterator<Item = Runnable>) {
+        self.work.push_batch(tasks);
     }
 
     fn schedule_blocking(&self, task: Runnable) {
@@ -236,6 +242,22 @@ impl Lane {
         }
     }
 
+    /// [`push`](Self::push) woken tasks under one lock.
+    fn push_batch(self: &Arc<Self>, tasks: impl Iterator<Item = Runnable>) {
+        let mut q = self.lock();
+        if q.closed {
+            drop(q);
+            tasks.for_each(drop); // cancels the tasks, outside the lock
+            return;
+        }
+        tasks.for_each(|t| q.tasks.push(t, Origin::Woken));
+        let submit = self.claim_submit(&mut q);
+        drop(q);
+        if submit {
+            self.submit();
+        }
+    }
+
     /// Whether queued work needs one more callback ([`Ramp`]); if so, counts it.
     fn claim_submit(&self, q: &mut Queue) -> bool {
         let ramp = match self.kind {
@@ -287,7 +309,11 @@ unsafe extern "system" fn run_lane(instance: PTP_CALLBACK_INSTANCE, ctx: *mut c_
         // SAFETY: `instance` is this callback's live instance.
         unsafe { CallbackMayRunLong(instance) };
     }
-    if let Some(q) = lane.qos {
+    // Background mode must not outlive the callback: the pool fails the
+    // process fast (0xC0000720) when a callback returns with its thread still
+    // in it. So it is entered per callback (a callback drains many tasks).
+    let _background = (lane.qos == Some(Qos::Background)).then(|| qos::scoped(Qos::Background));
+    if let Some(q) = lane.qos.filter(|&q| q != Qos::Background) {
         // Private-pool thread: sticky, so a TLS compare after the first job.
         // Best-effort: failure leaves the OS default class.
         let _ = qos::set_current(q);
@@ -296,8 +322,14 @@ unsafe extern "system" fn run_lane(instance: PTP_CALLBACK_INSTANCE, ctx: *mut c_
     let mut q = lane.lock();
     q.starting -= 1;
     loop {
-        // Uncapped (blocking) lanes take one job at a time.
-        let batch = pace.take(&mut q.tasks, lane.parallel);
+        // A fair share among the callbacks live now (not the cap: a backlog
+        // that only two threads drain is split two ways); blocking lanes take
+        // one job at a time.
+        let consumers = match lane.kind {
+            LaneKind::Async => q.live,
+            LaneKind::Blocking => usize::MAX,
+        };
+        let batch = pace.take(&mut q.tasks, consumers);
         if batch[0].is_none() {
             break;
         }

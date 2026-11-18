@@ -4,9 +4,11 @@
 //!   and coalesces within the core leeway. Used for delays of a tick or more,
 //!   and always for `Utility` / `Background`.
 //! - Precise (high-resolution waitable timer + `CreateThreadpoolWait`, Windows
-//!   10 1803+): short delays on interactive classes fire within ~1 ms instead
-//!   of a full tick, without raising the global timer resolution. Absent where
-//!   unsupported (coarse then serves every delay).
+//!   10 1803+): short delays on interactive classes — and every delay on
+//!   `UserInteractive`, whose leeway (≤ 1 ms) a tick-rounded timer cannot
+//!   honor — fire within ~1 ms instead of a full tick, without raising the
+//!   global timer resolution. Absent where unsupported (coarse then serves
+//!   every delay).
 //!
 //! Callbacks run at high priority on the default pool (they only wake
 //! tasks); the class picks coarse vs precise. Each `arm` sets one of the two;
@@ -36,6 +38,12 @@ const TICK: Duration = Duration::from_micros(15_625);
 pub(crate) struct OsTimer {
     coarse: PTP_TIMER,
     precise: Option<(PTP_WAIT, OwnedHandle)>,
+    qos: Qos,
+}
+
+/// Whether `delay` takes the precise path on a `qos` driver that has one.
+pub(super) const fn wants_precise(qos: Qos, delay: Duration) -> bool {
+    matches!(qos, Qos::UserInteractive) || delay.as_nanos() < TICK.as_nanos()
 }
 
 impl Timer for OsTimer {
@@ -73,7 +81,11 @@ impl Timer for OsTimer {
                 (wait != 0).then_some((wait, timer))
             })
             .flatten();
-        Self { coarse, precise }
+        Self {
+            coarse,
+            precise,
+            qos,
+        }
     }
 
     fn arm(&self, arm: Arm) {
@@ -84,7 +96,7 @@ impl Timer for OsTimer {
             .div_ceil(100)
             .clamp(1, i64::MAX as u128) as i64);
         match &self.precise {
-            Some((wait, timer)) if arm.delay < TICK => {
+            Some((wait, timer)) if wants_precise(self.qos, arm.delay) => {
                 // No tolerable delay: high-resolution timers reject one, and
                 // precision is this path's point.
                 // SAFETY: live timer handle; no completion routine.

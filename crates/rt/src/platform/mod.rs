@@ -6,7 +6,8 @@
 //! `armed` bit. Each backend provides exactly:
 //!
 //! - [`Scheduler`] (`OsScheduler`): two lanes that run [`Runnable`]s — async
-//!   (`schedule` for woken tasks, `spawn` for new ones; run each job with
+//!   (`schedule` for woken tasks, `spawn` for new ones, `schedule_batch` for
+//!   a burst of wakes under one lock; run each job with
 //!   [`run_turn`](crate::task::run_turn)) and blocking (`Runnable::run`) —
 //!   plus `shutdown`. A `Runnable` is one thin pointer
 //!   ([`Runnable::into_raw`] / [`Runnable::from_raw`] for OS context words);
@@ -46,6 +47,10 @@ pub(crate) trait Scheduler: Send + Sync + Sized + 'static {
     /// Queue a new task on the async lane (behind woken ones where the backend can).
     fn spawn(&self, task: Runnable) {
         self.schedule(task);
+    }
+    /// Queue woken tasks on the async lane, under one lock where the backend has one.
+    fn schedule_batch(&self, tasks: impl Iterator<Item = Runnable>) {
+        tasks.for_each(|t| self.schedule(t));
     }
     /// Queue a task on the blocking lane (runs once, may block for long).
     fn schedule_blocking(&self, task: Runnable);

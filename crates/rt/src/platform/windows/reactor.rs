@@ -99,7 +99,7 @@ fn init() -> io::Result<Port> {
     let raw = iocp.as_raw_handle() as usize;
     std::thread::Builder::new()
         .name("rt-iocp".into())
-        // Only a 64-entry batch buffer lives on this stack.
+        // Only a 64-entry batch buffer and a wake batch live on this stack.
         .stack_size(64 * 1024)
         .spawn(move || drain(raw as HANDLE))?;
     Ok(Port { iocp, psn })
@@ -124,21 +124,27 @@ fn drain(iocp: HANDLE) {
         if ok == 0 {
             continue;
         }
-        for e in &entries[..n as usize] {
-            let key = e.lpCompletionKey as *const RegReady;
-            if key.is_null() {
-                continue;
-            }
-            let events = e.dwNumberOfBytesTransferred;
-            // SAFETY: the key's lease is released only below, on its final REMOVE.
-            let state = unsafe { &*key };
-            // One-shot: the registration is now disabled in both directions.
-            state.mark(ready_bits(events), Interest::READ_WRITE.bits());
-            if events & SOCK_NOTIFY_EVENT_REMOVE != 0 {
-                // SAFETY: REMOVE is the last notification for this key: reclaim
-                // the strong count leased in `IoRegistration::new`.
-                drop(unsafe { Arc::from_raw(key) });
-            }
+        // One lane lock per batch of woken tasks, not per completion.
+        crate::runtime::batch_wakes(|| mark_all(&entries[..n as usize]));
+    }
+}
+
+/// Report one dequeued batch of notifications.
+fn mark_all(entries: &[OVERLAPPED_ENTRY]) {
+    for e in entries {
+        let key = e.lpCompletionKey as *const RegReady;
+        if key.is_null() {
+            continue;
+        }
+        let events = e.dwNumberOfBytesTransferred;
+        // SAFETY: the key's lease is released only below, on its final REMOVE.
+        let state = unsafe { &*key };
+        // One-shot: the registration is now disabled in both directions.
+        state.mark(ready_bits(events), Interest::READ_WRITE.bits());
+        if events & SOCK_NOTIFY_EVENT_REMOVE != 0 {
+            // SAFETY: REMOVE is the last notification for this key: reclaim
+            // the strong count leased in `IoRegistration::new`.
+            drop(unsafe { Arc::from_raw(key) });
         }
     }
 }

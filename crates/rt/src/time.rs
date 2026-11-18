@@ -29,24 +29,48 @@ use crate::platform::{self, Timer as _};
 const FAR_FUTURE: Duration = Duration::from_hours(24 * 365 * 30);
 /// Below this, timers get no slack.
 const PRECISE_BELOW: Duration = Duration::from_millis(1);
-/// Upper bound on coalescing slack (one Windows tick).
-const MAX_LEEWAY: Duration = Duration::from_millis(15);
+
+/// How late a timer may fire so the OS can batch wakeups, per [`Qos`]: the
+/// class is the caller's latency-vs-energy intent, so it sets both the share
+/// of the delay (`delay >> shift`) and the cap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Slack {
+    shift: u32,
+    cap: Duration,
+}
+
+impl Slack {
+    /// `Background` 1/4 ≤ 100 ms and `Utility` 1/8 ≤ 50 ms (deferrable work:
+    /// fewer wakeups), `Default` / `UserInitiated` 1/16 ≤ 15 ms (one Windows
+    /// tick), `UserInteractive` 1/32 ≤ 1 ms (frame pacing, input).
+    pub(crate) const fn of(qos: Qos) -> Self {
+        let (shift, cap_ms) = match qos {
+            Qos::Background => (2, 100),
+            Qos::Utility => (3, 50),
+            Qos::Default | Qos::UserInitiated => (4, 15),
+            Qos::UserInteractive => (5, 1),
+        };
+        Self {
+            shift,
+            cap: Duration::from_millis(cap_ms),
+        }
+    }
+
+    /// Allowed lateness for `delay`; none below 1 ms.
+    pub(crate) fn leeway(self, delay: Duration) -> Duration {
+        if delay < PRECISE_BELOW {
+            Duration::ZERO
+        } else {
+            (delay / (1 << self.shift)).min(self.cap)
+        }
+    }
+}
 
 /// `now + duration`, saturating to [`FAR_FUTURE`].
 fn deadline_after(now: Instant, duration: Duration) -> Instant {
     now.checked_add(duration.min(FAR_FUTURE))
         .or_else(|| now.checked_add(FAR_FUTURE))
         .unwrap_or(now)
-}
-
-/// How late a timer of `delay` may fire so the OS can batch wakeups:
-/// 1/16 of the delay, at most 15 ms, none below 1 ms.
-pub(crate) fn leeway(delay: Duration) -> Duration {
-    if delay < PRECISE_BELOW {
-        Duration::ZERO
-    } else {
-        (delay / 16).min(MAX_LEEWAY)
-    }
 }
 
 /// What the OS alarm is armed with (one clock read per arm).
@@ -73,6 +97,7 @@ const SHARDS: usize = 16;
 /// the scan or arms the alarm itself.
 pub(crate) struct Driver {
     qos: Qos,
+    slack: Slack,
     shards: [Mutex<Shard>; SHARDS],
     armed: AtomicU64,
     /// Serializes alarm calls.
@@ -105,19 +130,29 @@ fn nanos(t: Instant) -> u64 {
     u64::try_from(t.saturating_duration_since(epoch()).as_nanos()).unwrap_or(u64::MAX - 1)
 }
 
+/// Shard indices handed out so far (one per inserting thread, round robin).
+static NEXT_SHARD: AtomicUsize = AtomicUsize::new(0);
+
 /// This thread's shard.
 fn shard_index() -> usize {
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
     thread_local! {
-        static SHARD: usize = NEXT.fetch_add(1, Ordering::Relaxed) % SHARDS;
+        // SeqCst: see `Driver::fire`.
+        static SHARD: usize = NEXT_SHARD.fetch_add(1, Ordering::SeqCst) % SHARDS;
     }
     SHARD.with(|s| *s)
+}
+
+/// Shards any thread may have used: a process with few timer threads scans
+/// only those on every expiry.
+fn shards_in_use() -> usize {
+    NEXT_SHARD.load(Ordering::SeqCst).min(SHARDS)
 }
 
 impl Driver {
     const fn new(qos: Qos) -> Self {
         Self {
             qos,
+            slack: Slack::of(qos),
             shards: [const {
                 Mutex::new(Shard {
                     timers: BTreeMap::new(),
@@ -170,7 +205,7 @@ impl Driver {
         waker: &Waker,
     ) -> Key {
         let now = Instant::now();
-        let leeway = leeway(deadline.saturating_duration_since(now));
+        let leeway = self.slack.leeway(deadline.saturating_duration_since(now));
         let key = {
             let mut s = self.shard(shard);
             let id = if let Some(k) = old {
@@ -205,12 +240,18 @@ impl Driver {
     }
 
     /// The OS alarm expired: wake every passed deadline, re-arm for the next.
+    ///
+    /// Re-arms before waking, so the next expiry can fire on another thread
+    /// while this one still wakes a big batch. Only shards in use are
+    /// scanned: a thread's first insert takes its index (`SeqCst`) before its
+    /// `armed` check, so an index this scan misses belongs to an insert that
+    /// sees the reset below and arms the alarm itself.
     pub(crate) fn fire(&'static self) {
         self.armed.store(u64::MAX, Ordering::SeqCst);
         let now = Instant::now();
         let mut due = Vec::new();
         let mut next: Option<(Instant, Duration)> = None;
-        for i in 0..SHARDS {
+        for i in 0..shards_in_use() {
             let mut s = self.shard(i);
             while let Some(e) = s.timers.first_entry() {
                 if e.key().0 > now {
@@ -228,9 +269,7 @@ impl Driver {
             self.arm_by(deadline, leeway, now);
         }
         // Outside the locks: wakers may poll inline and touch the driver.
-        for w in due {
-            w.wake();
-        }
+        crate::runtime::batch_wakes(|| due.into_iter().for_each(Waker::wake));
     }
 }
 
@@ -392,12 +431,25 @@ impl<F: Future> Future for Timeout<F> {
 mod checks {
     use super::*;
 
-    pub(super) fn leeway_bounds(delay: Duration) {
-        let l = leeway(delay);
-        assert!(l <= MAX_LEEWAY, "bounded slack");
-        assert!(l <= delay / 16, "proportional slack");
+    pub(super) const CLASSES: [Qos; 5] = [
+        Qos::Background,
+        Qos::Utility,
+        Qos::Default,
+        Qos::UserInitiated,
+        Qos::UserInteractive,
+    ];
+
+    pub(super) fn leeway_bounds(qos: Qos, delay: Duration) {
+        let slack = Slack::of(qos);
+        let l = slack.leeway(delay);
+        assert!(l <= slack.cap, "bounded slack");
+        assert!(l <= delay / 4, "proportional slack");
         if delay < PRECISE_BELOW {
             assert_eq!(l, Duration::ZERO, "short timers are precise");
+        }
+        // Higher classes never get more slack than lower ones.
+        if let Some(&up) = CLASSES.iter().find(|&&c| c > qos) {
+            assert!(Slack::of(up).leeway(delay) <= l, "monotone in class");
         }
     }
 }
@@ -412,7 +464,8 @@ mod verify {
             kani::any::<u64>() % (1 << 40),
             kani::any::<u32>() % 1_000_000_000,
         );
-        checks::leeway_bounds(delay);
+        let qos = checks::CLASSES[kani::any::<usize>() % checks::CLASSES.len()];
+        checks::leeway_bounds(qos, delay);
     }
 
     #[kani::proof]
@@ -429,15 +482,37 @@ mod tests {
 
     #[test]
     fn leeway_bounds() {
-        for ms in [0, 1, 2, 15, 16, 100, 240, 241, 10_000] {
-            checks::leeway_bounds(Duration::from_millis(ms));
+        for qos in checks::CLASSES {
+            for ms in [0, 1, 2, 15, 16, 32, 100, 240, 241, 400, 10_000] {
+                checks::leeway_bounds(qos, Duration::from_millis(ms));
+            }
         }
+        let default = Slack::of(Qos::Default);
         assert_eq!(
-            leeway(Duration::from_micros(999)),
+            default.leeway(Duration::from_micros(999)),
             Duration::ZERO,
             "precise"
         );
-        assert_eq!(leeway(Duration::from_secs(10)), MAX_LEEWAY, "capped");
+        assert_eq!(
+            default.leeway(Duration::from_millis(160)),
+            Duration::from_millis(10),
+            "1/16"
+        );
+        assert_eq!(
+            default.leeway(Duration::from_secs(10)),
+            Duration::from_millis(15),
+            "capped at a tick"
+        );
+        assert_eq!(
+            Slack::of(Qos::Background).leeway(Duration::from_secs(10)),
+            Duration::from_millis(100),
+            "deferrable"
+        );
+        assert_eq!(
+            Slack::of(Qos::UserInteractive).leeway(Duration::from_millis(16)),
+            Duration::from_millis(1) / 2,
+            "frame-paced"
+        );
     }
 
     /// `Duration::MAX` must not panic and must not elapse.

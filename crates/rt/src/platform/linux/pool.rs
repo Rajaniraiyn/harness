@@ -81,6 +81,10 @@ impl Scheduler for OsScheduler {
         self.pool.push(task, Origin::Spawned);
     }
 
+    fn schedule_batch(&self, tasks: impl Iterator<Item = Runnable>) {
+        self.pool.push_batch(tasks);
+    }
+
     fn schedule_blocking(&self, task: Runnable) {
         self.blocking.push(task, Origin::Spawned);
     }
@@ -155,6 +159,18 @@ impl Pool {
         self.signal(s);
     }
 
+    /// [`push`](Self::push) woken tasks under one lock.
+    fn push_batch(self: &Arc<Self>, tasks: impl Iterator<Item = Runnable>) {
+        let mut s = self.lock();
+        if s.shutdown {
+            drop(s);
+            tasks.for_each(drop); // cancels the tasks, outside the lock
+            return;
+        }
+        tasks.for_each(|t| s.queue.push(t, Origin::Woken));
+        self.signal(s);
+    }
+
     /// Wake a sleeper, else start a thread, if the queue wants one more
     /// worker; releases the lock first.
     fn signal(self: &Arc<Self>, mut s: MutexGuard<'_, State>) {
@@ -201,13 +217,14 @@ impl Pool {
 
     fn work(self: &Arc<Self>) {
         let mut pace = Pace::new();
-        let workers = match self.cfg.kind {
-            Kind::Async => self.cfg.max,
-            Kind::Blocking => usize::MAX, // a share of one
-        };
         let mut s = self.lock();
         s.spawning -= 1;
         loop {
+            // A fair share among the workers awake now (not the ceiling).
+            let workers = match self.cfg.kind {
+                Kind::Async => s.threads - s.idle,
+                Kind::Blocking => usize::MAX, // a share of one
+            };
             let batch = pace.take(&mut s.queue, workers);
             if batch[0].is_some() {
                 // Backlog left: chain the next worker.

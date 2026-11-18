@@ -35,6 +35,15 @@ pub(crate) enum Ramp {
     PerJob,
 }
 
+/// One consumer's take of a `len` backlog that `consumers` drain right now:
+/// `len / consumers + 1`, at most [`BATCH`] (tokio's inject pull, but split by
+/// the consumers actually running instead of the pool's ceiling, so a backlog
+/// two threads drain costs two locks per share, not sixteen).
+pub(crate) const fn fair_share(len: usize, consumers: usize) -> usize {
+    let n = len / if consumers == 0 { 1 } else { consumers };
+    if n < BATCH { n + 1 } else { BATCH }
+}
+
 /// Two FIFOs: woken tasks, then new ones.
 #[derive(Debug)]
 pub(crate) struct RunQueue<T> {
@@ -88,10 +97,9 @@ impl<T> RunQueue<T> {
         coming < self.len().min(spread)
     }
 
-    /// A fair share for one of `workers` consumers: `len / workers + 1`, at
-    /// most [`BATCH`] (as tokio's inject pull).
-    pub(crate) fn share(&self, workers: usize) -> usize {
-        (self.len() / workers.max(1) + 1).min(BATCH)
+    /// A fair share for one of `consumers` draining now: see [`fair_share`].
+    pub(crate) fn share(&self, consumers: usize) -> usize {
+        fair_share(self.len(), consumers)
     }
 
     /// Up to `n` (≤ [`BATCH`]) tasks under one lock.
@@ -126,9 +134,9 @@ impl Pace {
         }
     }
 
-    /// Next batch for one of `workers` consumers.
-    pub(crate) fn take<T>(&self, q: &mut RunQueue<T>, workers: usize) -> [Option<T>; BATCH] {
-        q.pop_batch(if self.cheap { q.share(workers) } else { 1 })
+    /// Next batch for one of `consumers` draining `q` now.
+    pub(crate) fn take<T>(&self, q: &mut RunQueue<T>, consumers: usize) -> [Option<T>; BATCH] {
+        q.pop_batch(if self.cheap { q.share(consumers) } else { 1 })
     }
 
     /// Record that the last batch ran `n` tasks; returns the time since [`new`](Self::new).
@@ -163,6 +171,17 @@ mod checks {
         }
         panic!("fresh task starved");
     }
+
+    /// A share is never empty, never above [`BATCH`], and never more than a
+    /// backlog holds (plus the one being asked for).
+    pub(super) fn share_bounds(len: usize, consumers: usize) {
+        let n = fair_share(len, consumers);
+        assert!((1..=BATCH).contains(&n), "bounded share");
+        assert!(n - 1 <= len, "no more than the backlog");
+        if consumers > 1 {
+            assert!(n - 1 <= len / 2, "split among consumers");
+        }
+    }
 }
 
 #[cfg(kani)]
@@ -171,6 +190,11 @@ mod verify {
     #[kani::unwind(63)]
     fn fresh_not_starved() {
         super::checks::fresh_not_starved(kani::any());
+    }
+
+    #[kani::proof]
+    fn share_bounds() {
+        super::checks::share_bounds(kani::any(), kani::any());
     }
 }
 
@@ -221,6 +245,17 @@ mod tests {
         let n = |b: [Option<i32>; BATCH]| b.iter().flatten().count();
         assert_eq!(q.share(16), 100 / 16 + 1, "share of the backlog");
         assert_eq!(q.share(1), BATCH, "capped");
+        assert_eq!(q.share(0), BATCH, "no consumers counted yet: one");
+        for (len, consumers) in [
+            (0, 0),
+            (0, 4),
+            (7, 2),
+            (100, 3),
+            (usize::MAX, 1),
+            (5, usize::MAX),
+        ] {
+            checks::share_bounds(len, consumers);
+        }
         assert_eq!(n(q.pop_batch(usize::MAX)), BATCH, "capped pop");
         assert_eq!(n(RunQueue::<i32>::default().pop_batch(4)), 0, "empty");
     }

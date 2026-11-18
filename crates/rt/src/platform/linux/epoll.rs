@@ -183,13 +183,16 @@ impl Reactor {
                     }
                 }
             }
-            for i in timers.drain(..) {
-                super::timerfd::expired(i);
-            }
-            // Wake outside the slab lock: wakers may (de)register.
-            for (r, bits) in fire.drain(..) {
-                r.mark(bits, 0);
-            }
+            // Wake outside the slab lock: wakers may (de)register. One lane
+            // lock per batch of woken tasks, not per event.
+            crate::runtime::batch_wakes(|| {
+                for i in timers.drain(..) {
+                    super::timerfd::expired(i);
+                }
+                for (r, bits) in fire.drain(..) {
+                    r.mark(bits, 0);
+                }
+            });
         }
     }
 }
