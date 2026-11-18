@@ -21,11 +21,10 @@ use std::time::Instant;
 
 use atomic_waker::AtomicWaker;
 use bytes::{Buf, Bytes};
-use http::header;
 
 use super::Flow;
 use super::hpack::{self, Block};
-use super::inflate::Decoder as Inflate;
+use super::inflate::{ACCEPT_ENCODING, Decoder as Inflate};
 use super::pool::IDLE_TIMEOUT;
 use super::stream::Conn;
 use crate::error::NetError;
@@ -204,7 +203,7 @@ enum Sink {
 
 struct Stream {
     /// Encoded header block not yet written.
-    request: Option<Vec<u8>>,
+    request: Option<Bytes>,
     /// Request body not yet written.
     body: Option<Bytes>,
     send_window: i64,
@@ -225,52 +224,109 @@ struct Stream {
 
 /// Open streams by id. Ids only grow, so appending keeps the `Vec` sorted
 /// and lookups are a binary search (at most `max_concurrent` entries;
-/// no hashing, little code).
+/// no hashing, little code). Iteration goes through the slice.
 #[derive(Default)]
 struct Streams(Vec<(u32, Stream)>);
 
 impl Streams {
-    fn at(&self, id: u32) -> Result<usize, usize> {
-        self.0.binary_search_by_key(&id, |e| e.0)
-    }
-
     fn get(&self, id: u32) -> Option<&Stream> {
-        self.at(id).ok().map(|i| &self.0[i].1)
+        let i = self.0.binary_search_by_key(&id, |e| e.0).ok()?;
+        Some(&self.0[i].1)
     }
 
     fn get_mut(&mut self, id: u32) -> Option<&mut Stream> {
-        self.at(id).ok().map(|i| &mut self.0[i].1)
+        let i = self.0.binary_search_by_key(&id, |e| e.0).ok()?;
+        Some(&mut self.0[i].1)
     }
 
-    fn insert(&mut self, id: u32, st: Stream) {
-        match self.at(id) {
-            Ok(i) => self.0[i].1 = st,
-            Err(i) => self.0.insert(i, (id, st)),
-        }
+    /// A new stream: its id is above every open one.
+    fn push(&mut self, id: u32, st: Stream) {
+        debug_assert!(self.0.last().is_none_or(|e| e.0 < id), "ids only grow");
+        self.0.push((id, st));
     }
 
     fn remove(&mut self, id: u32) -> Option<Stream> {
-        self.at(id).ok().map(|i| self.0.remove(i).1)
+        let i = self.0.binary_search_by_key(&id, |e| e.0).ok()?;
+        Some(self.0.remove(i).1)
     }
 
-    fn is_empty(&self) -> bool {
-        self.0.is_empty()
+    /// Ids matching `keep` (a snapshot, for loops that remove streams).
+    fn ids(&self, keep: impl Fn(u32, &Stream) -> bool) -> Vec<u32> {
+        self.0
+            .iter()
+            .filter(|(id, st)| keep(*id, st))
+            .map(|e| e.0)
+            .collect()
+    }
+}
+
+impl std::ops::Deref for Streams {
+    type Target = [(u32, Stream)];
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Streams {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+/// One gathered write: frame heads and control frames are copied into
+/// `small`; header blocks and request DATA stay `Bytes` and are copied
+/// once, straight into the outgoing records (so TLS also packs the whole
+/// write into as few records as it can).
+#[derive(Default)]
+struct Frames {
+    small: Vec<u8>,
+    /// `(offset in small, payload)`: the payload follows `small[..offset]`.
+    parts: Vec<(usize, Bytes)>,
+}
+
+impl Frames {
+    fn frame(&mut self, kind: u8, flags: u8, stream: u32, payload: Bytes) {
+        frame_head(&mut self.small, payload.len(), kind, flags, stream);
+        if !payload.is_empty() {
+            self.parts.push((self.small.len(), payload));
+        }
     }
 
-    fn keys(&self) -> impl Iterator<Item = &u32> {
-        self.0.iter().map(|e| &e.0)
+    /// Queue everything on `io`, in order.
+    fn queue(&self, io: &mut Conn) -> Result<(), NetError> {
+        if self.parts.is_empty() {
+            return if self.small.is_empty() {
+                Ok(())
+            } else {
+                io.queue(&self.small)
+            };
+        }
+        let total = self.small.len() + self.parts.iter().map(|p| p.1.len()).sum::<usize>();
+        // Consecutive ranges: each call continues where the previous stopped.
+        let mut cursor = (0, 0);
+        io.queue_with(total, |_, dst| self.fill(&mut cursor, dst))
     }
 
-    fn iter(&self) -> impl Iterator<Item = (&u32, &Stream)> {
-        self.0.iter().map(|e| (&e.0, &e.1))
-    }
-
-    fn iter_mut(&mut self) -> impl Iterator<Item = (&u32, &mut Stream)> {
-        self.0.iter_mut().map(|e| (&e.0, &mut e.1))
-    }
-
-    fn values_mut(&mut self) -> impl Iterator<Item = &mut Stream> {
-        self.0.iter_mut().map(|e| &mut e.1)
+    /// Copy the next `dst.len()` bytes from `cursor` (segment, offset):
+    /// even segments are runs of `small`, odd ones `parts[k / 2]`.
+    fn fill(&self, (k, at): &mut (usize, usize), mut dst: &mut [u8]) {
+        while !dst.is_empty() {
+            let j = *k / 2;
+            let s: &[u8] = if *k % 2 == 1 {
+                &self.parts[j].1
+            } else {
+                let start = if j == 0 { 0 } else { self.parts[j - 1].0 };
+                let end = self.parts.get(j).map_or(self.small.len(), |p| p.0);
+                &self.small[start..end]
+            };
+            let n = (s.len() - *at).min(dst.len());
+            dst[..n].copy_from_slice(&s[*at..*at + n]);
+            dst = &mut dst[n..];
+            *at += n;
+            if *at == s.len() {
+                (*k, *at) = (*k + 1, 0);
+            }
+        }
     }
 }
 
@@ -394,23 +450,11 @@ impl H2Conn {
         hpack::encode_request(
             &mut block,
             &req.method,
-            scheme,
-            authority,
-            path,
+            [scheme, authority, path],
             &req.headers,
+            req.body.as_ref().map(Bytes::len),
+            req.decompress.then_some(ACCEPT_ENCODING),
         );
-        if req.decompress {
-            block.extend_from_slice(b"\x0f\x01\x0dgzip, deflate"); // accept-encoding (static 16)
-        }
-        if let Some(b) = &req.body
-            && !req.headers.contains_key(header::CONTENT_LENGTH)
-        {
-            let len = b.len().to_string();
-            block.push(0x0f); // content-length (static 28): 4-bit prefix 15 + 13
-            block.push(0x0d);
-            block.push(len.len() as u8);
-            block.extend_from_slice(len.as_bytes());
-        }
         let id = {
             let mut s = self.lock();
             if let Some(e) = &s.error {
@@ -428,10 +472,10 @@ impl H2Conn {
             let id = s.next_id;
             s.next_id += 2;
             let initial = s.peer.initial_window;
-            s.streams.insert(
+            s.streams.push(
                 id,
                 Stream {
-                    request: Some(block),
+                    request: Some(block.into()),
                     body: req.body.clone(),
                     send_window: initial,
                     head: HeadSlot::Pending(None),
@@ -585,8 +629,7 @@ impl State {
     /// was never written).
     fn fail_all(&mut self, err: &NetError) {
         self.error.get_or_insert_with(|| err.clone());
-        let ids: Vec<u32> = self.streams.keys().copied().collect();
-        for id in ids {
+        for id in self.streams.ids(|_, _| true) {
             let retry = self.streams.get(id).is_some_and(|st| st.request.is_some());
             abort(
                 self,
@@ -615,16 +658,11 @@ impl State {
 
     /// Streams the requester or consumer gave up on: `RST_STREAM(CANCEL)`.
     fn reap_cancelled(&mut self) {
-        let cancelled: Vec<u32> = self
-            .streams
-            .iter()
-            .filter(|(_, st)| {
-                st.discarded
-                    || (matches!(st.sink, Sink::Attached { .. })
-                        && st.flow.cancelled.load(Ordering::Acquire))
-            })
-            .map(|(&id, _)| id)
-            .collect();
+        let cancelled = self.streams.ids(|_, st| {
+            st.discarded
+                || (matches!(st.sink, Sink::Attached { .. })
+                    && st.flow.cancelled.load(Ordering::Acquire))
+        });
         for id in cancelled {
             let started = self.streams.get(id).is_some_and(|st| st.request.is_none());
             if started && !self.streams.get(id).is_some_and(|st| st.remote_done) {
@@ -640,59 +678,46 @@ impl State {
         }
     }
 
-    /// HEADERS of new streams, request DATA, window updates, control frames.
+    /// HEADERS of new streams, request DATA, window updates, control frames,
+    /// gathered into one write.
     fn write_streams(&mut self, io: &mut Conn) -> Result<(), NetError> {
         // Control frames (the preface + SETTINGS first of all) lead.
-        if !self.ctrl.is_empty() {
-            io.queue(&self.ctrl)?;
-            self.ctrl.clear();
-        }
+        let mut out = Frames {
+            small: std::mem::take(&mut self.ctrl),
+            parts: Vec::new(),
+        };
+        let max = self.peer.max_frame;
         // New streams, up to the peer's concurrency limit.
         while self.active < self.peer.max_concurrent {
             let Some(id) = self.opening.pop_front() else {
                 break;
             };
-            let max = self.peer.max_frame;
             let Some(st) = self.streams.get_mut(id) else {
                 continue;
             };
-            let block = st.request.take().expect("unsent request");
-            let end = if st.body.as_ref().is_none_or(Bytes::is_empty) {
+            let mut block = st.request.take().expect("unsent request");
+            let mut flags = if st.body.as_ref().is_none_or(Bytes::is_empty) {
                 END_STREAM
             } else {
                 0
             };
-            let mut chunks = block.chunks(max).peekable();
-            let first = chunks.next().unwrap_or(&[]);
-            let mut out = Vec::with_capacity(block.len() + 9);
-            let more = chunks.peek().is_some();
-            frame_head(
-                &mut out,
-                first.len(),
-                HEADERS,
-                end | if more { 0 } else { END_HEADERS },
-                id,
-            );
-            out.extend_from_slice(first);
-            while let Some(c) = chunks.next() {
-                let last = chunks.peek().is_none();
-                frame_head(
-                    &mut out,
-                    c.len(),
-                    CONTINUATION,
-                    if last { END_HEADERS } else { 0 },
-                    id,
-                );
-                out.extend_from_slice(c);
+            let mut kind = HEADERS;
+            loop {
+                let piece = block.split_to(block.len().min(max));
+                if block.is_empty() {
+                    flags |= END_HEADERS;
+                }
+                out.frame(kind, flags, id, piece);
+                if block.is_empty() {
+                    break;
+                }
+                (kind, flags) = (CONTINUATION, 0);
             }
-            io.queue(&out)?;
             st.counted = true;
             self.active += 1;
         }
         // Request bodies within the windows.
-        let max = self.peer.max_frame;
-        let mut frames = Vec::new();
-        for (&id, st) in self.streams.iter_mut() {
+        for (id, st) in self.streams.iter_mut() {
             if st.request.is_some() {
                 continue;
             }
@@ -706,8 +731,7 @@ impl State {
                 st.send_window -= n as i64;
                 self.send_window -= n as i64;
                 let end = if body.is_empty() { END_STREAM } else { 0 };
-                frame_head(&mut frames, n, DATA, end, id);
-                frames.extend_from_slice(&chunk);
+                out.frame(DATA, end, *id, chunk);
             }
             if st.body.as_ref().is_some_and(Bytes::is_empty) {
                 st.body = None;
@@ -715,25 +739,22 @@ impl State {
             // Re-grant receive window while the consumer keeps up.
             let paused = st.flow.paused.load(Ordering::Acquire);
             if !paused && st.unacked >= STREAM_WINDOW / 4 && !st.remote_done {
-                frame_head(&mut self.ctrl, 4, WINDOW_UPDATE, 0, id);
-                self.ctrl.extend_from_slice(&st.unacked.to_be_bytes());
+                frame_head(&mut out.small, 4, WINDOW_UPDATE, 0, *id);
+                out.small.extend_from_slice(&st.unacked.to_be_bytes());
                 st.unacked = 0;
             }
         }
         if self.conn_unacked >= CONN_WINDOW / 4 {
-            frame_head(&mut self.ctrl, 4, WINDOW_UPDATE, 0, 0);
-            self.ctrl
+            frame_head(&mut out.small, 4, WINDOW_UPDATE, 0, 0);
+            out.small
                 .extend_from_slice(&self.conn_unacked.to_be_bytes());
             self.conn_unacked = 0;
         }
-        if !self.ctrl.is_empty() {
-            io.queue(&self.ctrl)?;
-            self.ctrl.clear();
-        }
-        if !frames.is_empty() {
-            io.queue(&frames)?;
-        }
-        Ok(())
+        let r = out.queue(io);
+        // Keep the control buffer's capacity for the next round.
+        out.small.clear();
+        self.ctrl = out.small;
+        r
     }
 }
 
@@ -885,7 +906,7 @@ fn frame(
             if fh.flags & ACK == 0 {
                 let delta =
                     apply_settings(&mut s.peer, p).map_err(|c| conn_err(c, "bad SETTINGS"))?;
-                for st in s.streams.values_mut() {
+                for (_, st) in s.streams.iter_mut() {
                     st.send_window += delta;
                 }
                 frame_head(&mut s.ctrl, 0, SETTINGS, ACK, 0);
@@ -908,8 +929,7 @@ fn frame(
             let last = u32::from_be_bytes([p[0], p[1], p[2], p[3]]) & 0x7fff_ffff;
             s.goaway = true;
             h2.open.store(false, Ordering::Release);
-            let refused: Vec<u32> = s.streams.keys().copied().filter(|&id| id > last).collect();
-            for id in refused {
+            for id in s.streams.ids(|id, _| id > last) {
                 refuse(s, id);
             }
         }
@@ -1160,6 +1180,31 @@ mod tests {
         let mut out = Vec::new();
         frame_head(&mut out, 0x01_0203, HEADERS, END_HEADERS, 5);
         assert_eq!(parse_frame_head(&out).expect("roundtrip").len, 0x01_0203);
+    }
+
+    #[test]
+    fn gathered_frames_in_order() {
+        let mut f = Frames::default();
+        f.small.extend_from_slice(b"ctrl");
+        f.frame(HEADERS, END_HEADERS, 1, Bytes::from_static(b"block"));
+        f.frame(DATA, 0, 1, Bytes::new());
+        f.frame(DATA, END_STREAM, 1, Bytes::from_static(b"body"));
+        f.small.extend_from_slice(b"tail");
+        let mut want = b"ctrl".to_vec();
+        frame_head(&mut want, 5, HEADERS, END_HEADERS, 1);
+        want.extend_from_slice(b"block");
+        frame_head(&mut want, 0, DATA, 0, 1);
+        frame_head(&mut want, 4, DATA, END_STREAM, 1);
+        want.extend_from_slice(b"body");
+        want.extend_from_slice(b"tail");
+        for step in [1, 3, 7, want.len()] {
+            let mut got = vec![0; want.len()];
+            let mut cursor = (0, 0);
+            for dst in got.chunks_mut(step) {
+                f.fill(&mut cursor, dst);
+            }
+            assert_eq!(got, want, "step {step}");
+        }
     }
 
     #[test]

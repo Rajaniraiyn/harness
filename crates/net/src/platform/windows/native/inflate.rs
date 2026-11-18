@@ -37,6 +37,10 @@ fn bad(what: &str) -> NetError {
 
 /// History kept for back-references.
 const WINDOW: usize = 32 * 1024;
+/// `Accept-Encoding` sent when the client decompresses (the codings decoded
+/// here).
+pub(crate) const ACCEPT_ENCODING: &str = "gzip, deflate";
+
 /// Longest gzip header accepted (optional name / comment / extra fields).
 const MAX_GZIP_HEADER: usize = 64 * 1024;
 

@@ -11,7 +11,9 @@ use std::collections::VecDeque;
 use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue};
 
+use super::inflate::ACCEPT_ENCODING;
 use crate::error::NetError;
+use crate::policy::CREDENTIAL_HEADERS;
 
 fn bad(what: &str) -> NetError {
     NetError::Protocol(format!("HPACK: {what}"))
@@ -423,15 +425,19 @@ impl Decoder {
     }
 }
 
-/// Append a request header block: pseudo-headers then `headers`, literals
-/// without indexing (`never indexed` for credentials).
+/// Append a request header block: pseudo-headers, `headers` as literals
+/// without indexing (`never indexed` for credentials), then
+/// `accept-encoding` (static-indexed for [`ACCEPT_ENCODING`]) and the
+/// body's `content-length`.
+/// As on HTTP/1.1, a caller `content-length` is replaced by the actual one
+/// (`0` for POST / PUT / PATCH without a body).
 pub(crate) fn encode_request(
     out: &mut Vec<u8>,
     method: &http::Method,
-    scheme: &str,
-    authority: &str,
-    path: &str,
+    [scheme, authority, path]: [&str; 3],
     headers: &HeaderMap,
+    body_len: Option<usize>,
+    accept_encoding: Option<&str>,
 ) {
     match *method {
         http::Method::GET => out.push(0x82),
@@ -449,20 +455,40 @@ pub(crate) fn encode_request(
     }
     literal(out, 1, authority.as_bytes());
     for (name, value) in headers {
-        if connection_specific(name) || *name == http::header::HOST {
+        if connection_specific(name)
+            || *name == http::header::HOST
+            || *name == http::header::CONTENT_LENGTH
+        {
             continue;
         }
-        let sensitive = value.is_sensitive()
-            || *name == http::header::AUTHORIZATION
-            || *name == http::header::COOKIE
-            || *name == http::header::PROXY_AUTHORIZATION;
+        let sensitive = value.is_sensitive() || CREDENTIAL_HEADERS.contains(name);
         out.push(if sensitive { 0x10 } else { 0x00 });
         encode_integer(out, 0, 7, name.as_str().len());
         out.extend_from_slice(name.as_str().as_bytes());
         encode_integer(out, 0, 7, value.len());
         out.extend_from_slice(value.as_bytes());
     }
+    match accept_encoding {
+        Some(ACCEPT_ENCODING) => out.push(0x80 | ACCEPT_ENCODING_INDEX as u8),
+        Some(v) => literal(out, ACCEPT_ENCODING_INDEX, v.as_bytes()),
+        None => {}
+    }
+    let len = body_len.or_else(|| {
+        matches!(
+            *method,
+            http::Method::POST | http::Method::PUT | http::Method::PATCH
+        )
+        .then_some(0)
+    });
+    if let Some(n) = len {
+        literal(out, CONTENT_LENGTH_INDEX, n.to_string().as_bytes());
+    }
 }
+
+/// Static entry `accept-encoding: gzip, deflate` ([`ACCEPT_ENCODING`]).
+const ACCEPT_ENCODING_INDEX: usize = 16;
+/// Static entry `content-length` (name only).
+const CONTENT_LENGTH_INDEX: usize = 28;
 
 /// Literal without indexing, name from static `index`.
 fn literal(out: &mut Vec<u8>, index: usize, value: &[u8]) {
@@ -579,9 +605,44 @@ mod tests {
         h.insert("user-agent", HeaderValue::from_static("t"));
         h.insert("connection", HeaderValue::from_static("close"));
         h.insert("authorization", HeaderValue::from_static("x"));
+        h.insert("content-length", HeaderValue::from_static("999"));
         let mut out = Vec::new();
-        encode_request(&mut out, &http::Method::GET, "https", "a.b", "/p", &h);
+        encode_request(
+            &mut out,
+            &http::Method::GET,
+            ["https", "a.b", "/p"],
+            &h,
+            None,
+            Some(ACCEPT_ENCODING),
+        );
         assert_eq!(&out[..3], &[0x82, 0x87, 0x04]);
+        assert_eq!(out.last(), Some(&0x90), "accept-encoding indexed");
+        assert_eq!(
+            STATIC[ACCEPT_ENCODING_INDEX - 1],
+            ("accept-encoding", ACCEPT_ENCODING)
+        );
+        assert_eq!(STATIC[CONTENT_LENGTH_INDEX - 1].0, "content-length");
+        let mut d = Decoder::new(4096);
+        let mut block = vec![0x88]; // :status 200, so the block decodes as a response
+        let mut post = Vec::new();
+        encode_request(
+            &mut post,
+            &http::Method::POST,
+            ["https", "a", "/"],
+            &h,
+            Some(3),
+            None,
+        );
+        block.extend_from_slice(&post[6..]); // past :method :scheme :path, :authority "a"
+        let got = d.decode(&block, 1 << 16).expect("decodes");
+        assert_eq!(
+            got.headers
+                .get_all("content-length")
+                .iter()
+                .collect::<Vec<_>>(),
+            ["3"],
+            "caller content-length replaced"
+        );
         assert!(
             !out.windows(10).any(|w| w == b"connection"),
             "connection header dropped"
