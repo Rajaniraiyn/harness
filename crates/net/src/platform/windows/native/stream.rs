@@ -11,9 +11,8 @@ use std::task::{Context, Poll};
 use bytes::BytesMut;
 
 use super::tcp::{self, Socket};
-use super::tls::{self, Alpn, Credential, Open, Record, Sizes};
+use super::tls::{self, Alpn, Credential, Open, Sizes, Sspi};
 use crate::error::NetError;
-use crate::options::TlsRecords;
 
 /// Receive sizing: start small (small responses allocate little), double
 /// while reads come back full (bulk transfer), halve when they shrink.
@@ -37,7 +36,7 @@ fn next_read(cur: usize, got: usize, offered: usize, max: usize) -> usize {
 const KEEP_WRITE: usize = 64 * 1024;
 
 struct TlsState {
-    rec: Box<dyn Record>,
+    rec: Sspi,
     sizes: Sizes,
     /// Ciphertext not yet opened (`crx[..]`, front = next record).
     crx: Vec<u8>,
@@ -48,7 +47,7 @@ struct TlsState {
 }
 
 impl TlsState {
-    fn new(rec: Box<dyn Record>, leftover: Vec<u8>) -> Self {
+    fn new(rec: Sspi, leftover: Vec<u8>) -> Self {
         Self {
             sizes: rec.sizes(),
             rec,
@@ -84,52 +83,20 @@ impl std::fmt::Debug for Conn {
 
 impl Conn {
     /// TCP connect (+ TLS handshake when `tls` carries a credential).
-    ///
-    /// [`TlsRecords::Bcrypt`] (`bcrypt-records` feature): try `BCrypt` records
-    /// first; when the server cannot do TLS 1.3 message mode, reconnect with
-    /// SSPI records. The second value reports that fallback (callers
-    /// remember it per origin). Without the feature `records` is ignored.
-    #[cfg_attr(
-        not(feature = "bcrypt-records"),
-        expect(
-            clippy::never_loop,
-            reason = "only the `BCrypt`-records fallback loops"
-        )
-    )]
     pub(crate) async fn connect(
         host: &str,
         port: u16,
         tls: Option<&Arc<Credential>>,
         offer: Alpn,
-        records: TlsRecords,
-    ) -> Result<(Self, bool), NetError> {
-        #[cfg(feature = "bcrypt-records")]
-        let mut bcrypt = records == TlsRecords::Bcrypt;
-        loop {
-            // One connect site (a fallback loops): its state machine is emitted once.
-            let sock = tcp::connect(host, port).await?;
-            let Some(cred) = tls else {
-                return Ok((Self::new(sock, None, Alpn::Http1), false));
-            };
-            #[cfg(feature = "bcrypt-records")]
-            if bcrypt {
-                if let Some((rec, alpn, leftover)) =
-                    tls::handshake_bcrypt(&sock, cred, host, offer).await?
-                {
-                    return Ok((
-                        Self::new(sock, Some(TlsState::new(rec, leftover)), alpn),
-                        false,
-                    ));
-                }
-                bcrypt = false;
-                continue;
-            }
-            let (session, leftover) = tls::handshake(&sock, cred, host, offer).await?;
-            let alpn = session.alpn();
-            let state = TlsState::new(Box::new(tls::Sspi::new(session)), leftover);
-            let fell_back = cfg!(feature = "bcrypt-records") && records == TlsRecords::Bcrypt;
-            return Ok((Self::new(sock, Some(state), alpn), fell_back));
-        }
+    ) -> Result<Self, NetError> {
+        let sock = tcp::connect(host, port).await?;
+        let Some(cred) = tls else {
+            return Ok(Self::new(sock, None, Alpn::Http1));
+        };
+        let (session, leftover) = tls::handshake(&sock, cred, host, offer).await?;
+        let alpn = session.alpn();
+        let state = TlsState::new(Sspi::new(session), leftover);
+        Ok(Self::new(sock, Some(state), alpn))
     }
 
     fn new(sock: Socket, tls: Option<TlsState>, alpn: Alpn) -> Self {

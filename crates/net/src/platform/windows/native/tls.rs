@@ -1,4 +1,4 @@
-//! TLS 1.2 / 1.3 client over `SChannel` (SSPI), split at one stable seam:
+//! TLS 1.2 / 1.3 client over `SChannel` (SSPI):
 //!
 //! - **Handshake** — [`handshake`] drives `InitializeSecurityContextW` over a
 //!   [`Socket`] (SNI = host, ALPN via `SECBUFFER_APPLICATION_PROTOCOLS`,
@@ -9,13 +9,10 @@
 //!   one) unless the client opted into `insecure_skip_verify`. It yields an
 //!   established [`Session`] (the `SChannel` context, ALPN, record sizes)
 //!   plus any bytes that arrived after the handshake.
-//! - **Record layer** — the [`Record`] trait: seal / open records *in place*
-//!   over caller buffers. [`Sspi`] implements it with `EncryptMessage` /
-//!   `DecryptMessage` and handles post-handshake messages (TLS 1.3
-//!   `NewSessionTicket` / `KeyUpdate`, `SEC_I_RENEGOTIATE`) and
-//!   `close_notify` (`SEC_I_CONTEXT_EXPIRED`). With the `bcrypt-records`
-//!   feature, `handshake_bcrypt` yields the other implementation: `BCrypt`
-//!   AEAD keyed from the TLS 1.3 traffic secrets.
+//! - **Record layer** — [`Sspi`] seals / opens records *in place* over
+//!   caller buffers with `EncryptMessage` / `DecryptMessage` and handles
+//!   post-handshake messages (TLS 1.3 `NewSessionTicket` / `KeyUpdate`,
+//!   `SEC_I_RENEGOTIATE`) and `close_notify` (`SEC_I_CONTEXT_EXPIRED`).
 //!
 //! One [`Credential`] per client, so `SChannel`'s session cache (which
 //! hangs off the credential handle) resumes sessions across connections.
@@ -38,8 +35,6 @@ use super::super::ffi::wide;
 use super::tcp::Socket;
 use crate::error::NetError;
 
-// ————————————————————————————— record layer seam —————————————————————————————
-
 /// Record framing overheads of an established session
 /// (`SECPKG_ATTR_STREAM_SIZES`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,7 +47,7 @@ pub(crate) struct Sizes {
     pub max_plaintext: usize,
 }
 
-/// Outcome of [`Record::open`].
+/// Outcome of [`Sspi::open`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Open {
     /// `buf` does not hold a whole record yet: read more and call again with
@@ -63,33 +58,6 @@ pub(crate) enum Open {
     Data { used: usize, plain: Range<usize> },
     /// The peer sent `close_notify`: no more data.
     Closed,
-}
-
-/// TLS record layer over an established [`Session`]. Records are sealed /
-/// opened **in place**; nothing is allocated per record.
-pub(crate) trait Record: Send {
-    /// Framing overheads (constant for the session).
-    fn sizes(&self) -> Sizes;
-
-    /// Encrypt one record in place. On entry `record` is
-    /// `[header | plaintext (len) | trailer]` with `header` / `trailer` from
-    /// [`Self::sizes`] and `len ≤ max_plaintext`; on return the first
-    /// `n` bytes (the result) are the record to send.
-    ///
-    /// # Errors
-    /// [`NetError::Tls`] when the session cannot encrypt.
-    fn seal(&mut self, record: &mut [u8], len: usize) -> Result<usize, NetError>;
-
-    /// Decrypt the record at the front of `buf` in place. Bytes the layer
-    /// must send back (post-handshake replies such as a `KeyUpdate`, or
-    /// renegotiation tokens) are appended to `reply`, already framed.
-    ///
-    /// # Errors
-    /// [`NetError::Tls`] for a corrupt record or a failed post-handshake step.
-    fn open(&mut self, buf: &mut [u8], reply: &mut Vec<u8>) -> Result<Open, NetError>;
-
-    /// Append a sealed `close_notify` alert to `out` (best effort).
-    fn close_notify(&mut self, out: &mut Vec<u8>);
 }
 
 // ——————————————————————————————— credentials ———————————————————————————————
@@ -638,66 +606,11 @@ fn tls_error(api: &str, s: HRESULT) -> NetError {
     NetError::Tls(format!("{api}: {}", std::io::Error::from_raw_os_error(s)))
 }
 
-/// `BCrypt` records: TLS 1.3 handshake in `SChannel` message mode with the
-/// `BCrypt` AEAD record layer ([`super::record_bcrypt`]). `Ok(None)`: the
-/// server cannot do it (TLS 1.2, or a build without message mode) and the
-/// caller reconnects through [`handshake`] (SSPI records).
-#[cfg(feature = "bcrypt-records")]
-pub(crate) async fn handshake_bcrypt(
-    sock: &Socket,
-    cred: &Arc<Credential>,
-    host: &str,
-    offer: Alpn,
-) -> Result<Option<(Box<dyn Record>, Alpn, Vec<u8>)>, NetError> {
-    use super::record_bcrypt::{Client13, Error, Step};
-    use windows_sys::Win32::Foundation::SEC_E_INVALID_PARAMETER;
-    let alpn: &[u8] = alpn_offer(offer);
-    let mut c = Client13::new(cred.handle, host, id::ISC_REQ_MANUAL_CRED_VALIDATION, alpn);
-    let mut out = Vec::new();
-    let tls_err = |e: Error| NetError::Tls(e.to_string());
-    match c.start(&mut out) {
-        Ok(()) => {}
-        Err(Error::Sspi(SEC_E_INVALID_PARAMETER) | Error::NotTls13) => return Ok(None),
-        Err(e) => return Err(tls_err(e)),
-    }
-    let mut rx: Vec<u8> = Vec::with_capacity(16 * 1024);
-    loop {
-        if !out.is_empty() {
-            sock.send_all(&out).await.map_err(|e| connect_io(&e))?;
-            out.clear();
-        }
-        read_more(sock, &mut rx).await?;
-        let step = c.read(&mut rx, &mut out);
-        if !out.is_empty() {
-            // Alerts go out even on failure.
-            let _ = sock.send_all(&out).await;
-            out.clear();
-        }
-        match step {
-            Ok(Step::More { consumed }) => {
-                rx.drain(..consumed);
-            }
-            Ok(Step::Done { consumed, session }) => {
-                rx.drain(..consumed);
-                if cred.verify == Verify::Os {
-                    verify_peer(session.sink().handle(), host)?;
-                }
-                let alpn = if session.sink().alpn() == Some(b"h2") {
-                    Alpn::H2
-                } else {
-                    Alpn::Http1
-                };
-                return Ok(Some((session as Box<dyn Record>, alpn, rx)));
-            }
-            Err(Error::NotTls13 | Error::Sspi(SEC_E_INVALID_PARAMETER)) => return Ok(None),
-            Err(e) => return Err(tls_err(e)),
-        }
-    }
-}
-
 // ————————————————————————————— SChannel records —————————————————————————————
 
-/// SSPI records: the `EncryptMessage` / `DecryptMessage` record layer.
+/// The record layer over an established [`Session`]: `EncryptMessage` /
+/// `DecryptMessage`, records sealed / opened **in place**, nothing
+/// allocated per record.
 #[derive(Debug)]
 pub(crate) struct Sspi {
     session: Session,
@@ -715,12 +628,20 @@ impl Sspi {
     }
 }
 
-impl Record for Sspi {
-    fn sizes(&self) -> Sizes {
+impl Sspi {
+    /// Framing overheads (constant for the session).
+    pub(crate) fn sizes(&self) -> Sizes {
         self.session.sizes
     }
 
-    fn seal(&mut self, record: &mut [u8], len: usize) -> Result<usize, NetError> {
+    /// Encrypt one record in place. On entry `record` is
+    /// `[header | plaintext (len) | trailer]` with `header` / `trailer` from
+    /// [`Self::sizes`] and `len ≤ max_plaintext`; on return the first
+    /// `n` bytes (the result) are the record to send.
+    ///
+    /// # Errors
+    /// [`NetError::Tls`] when the session cannot encrypt.
+    pub(crate) fn seal(&mut self, record: &mut [u8], len: usize) -> Result<usize, NetError> {
         let Sizes {
             header, trailer, ..
         } = self.session.sizes;
@@ -744,7 +665,13 @@ impl Record for Sspi {
         Ok(b[..3].iter().map(|x| x.cbBuffer as usize).sum())
     }
 
-    fn open(&mut self, data: &mut [u8], reply: &mut Vec<u8>) -> Result<Open, NetError> {
+    /// Decrypt the record at the front of `data` in place. Bytes to send
+    /// back (post-handshake replies such as a `KeyUpdate`, or renegotiation
+    /// tokens) are appended to `reply`, already framed.
+    ///
+    /// # Errors
+    /// [`NetError::Tls`] for a corrupt record or a failed post-handshake step.
+    pub(crate) fn open(&mut self, data: &mut [u8], reply: &mut Vec<u8>) -> Result<Open, NetError> {
         if self.in_handshake {
             return Ok(match self.session.post_handshake(data, reply)? {
                 Some(used) => {
@@ -798,7 +725,8 @@ impl Record for Sspi {
         Ok(Open::Data { used, plain })
     }
 
-    fn close_notify(&mut self, out: &mut Vec<u8>) {
+    /// Append a sealed `close_notify` alert to `out` (best effort).
+    pub(crate) fn close_notify(&mut self, out: &mut Vec<u8>) {
         let mut token = id::SCHANNEL_SHUTDOWN;
         let mut b = [buf(
             id::SECBUFFER_TOKEN,

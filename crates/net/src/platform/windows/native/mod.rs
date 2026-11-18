@@ -5,7 +5,7 @@
 //! so `rt`'s QoS and wake batching apply end to end.
 //!
 //! - [`tcp`] — resolve (`GetAddrInfoExW`), Happy Eyeballs connect, socket I/O.
-//! - [`tls`] — `SChannel` handshake + the [`tls::Record`] seam.
+//! - [`tls`] — `SChannel` handshake and SSPI record layer.
 //! - [`stream`] — plain / TLS byte stream with an in-place receive buffer.
 //! - [`h1`] — HTTP/1.1 framing; [`pool`] — keep-alive pool.
 //!
@@ -25,8 +25,6 @@ mod h2;
 mod hpack;
 mod inflate;
 mod pool;
-#[cfg(feature = "bcrypt-records")]
-mod record_bcrypt;
 mod stream;
 mod tcp;
 mod tls;
@@ -35,7 +33,7 @@ mod ws;
 use std::future::{Future, poll_fn};
 use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -52,7 +50,7 @@ use self::tls::{Alpn, Credential};
 use super::proxy::Hop;
 use super::{Origin, WinHttp};
 use crate::error::{NetError, TimeoutPhase};
-use crate::options::{Autologon, ClientOptions, HttpVersionPref, TlsRecords};
+use crate::options::{Autologon, ClientOptions, HttpVersionPref};
 use crate::platform::Prepared;
 use crate::policy::{self, ProxyOptions};
 use crate::reactor::{BodyControl, ChunkSender, HeadInfo};
@@ -73,8 +71,6 @@ pub(super) struct Shared {
     /// One credential per client: `SChannel`'s session cache hangs off it.
     cred: OnceLock<Result<Arc<Credential>, NetError>>,
     pool: Arc<Pool>,
-    /// [`TlsRecords::Bcrypt`]: origins that could not do it (TLS 1.2).
-    no_bcrypt: Mutex<Vec<Origin>>,
 }
 
 impl Native {
@@ -85,7 +81,6 @@ impl Native {
                 winhttp,
                 cred: OnceLock::new(),
                 pool: Arc::default(),
-                no_bcrypt: Mutex::default(),
             }),
         }
     }
@@ -226,28 +221,10 @@ impl Shared {
         } else {
             None
         };
-        let records = if cred.is_some() && !self.lock_no_bcrypt().contains(origin) {
-            self.options.windows_tls_records
-        } else {
-            TlsRecords::Sspi
-        };
-        let connect = Conn::connect(&origin.host, origin.port, cred, offer, records);
-        let (conn, fell_back) = cancellable(flow, within(Some(req.timeouts.connect), connect))
+        let connect = Conn::connect(&origin.host, origin.port, cred, offer);
+        cancellable(flow, within(Some(req.timeouts.connect), connect))
             .await?
-            .map_err(|_| NetError::timeout(TimeoutPhase::Connect))??;
-        if fell_back {
-            let mut no = self.lock_no_bcrypt();
-            if !no.contains(origin) {
-                no.push(origin.clone());
-            }
-        }
-        Ok(conn)
-    }
-
-    fn lock_no_bcrypt(&self) -> std::sync::MutexGuard<'_, Vec<Origin>> {
-        self.no_bcrypt
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .map_err(|_| NetError::timeout(TimeoutPhase::Connect))?
     }
 }
 
