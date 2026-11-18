@@ -36,8 +36,11 @@
 //!   changed meanwhile, so the last call always carries the current level.
 //! - [`BodyControl::cancel`] runs at most once when the consumer goes away
 //!   before end-of-stream (`BodyStream` / `Response` / the `send` future
-//!   dropped) or when the body exceeds `max_response_buffer`. The backend
-//!   must abort the transfer and release OS resources.
+//!   dropped) or the total deadline passes. The backend must abort the
+//!   transfer and release OS resources.
+//!
+//! Every backend can pause, so the queue holds at most [`HIGH_WATER`] plus
+//! the reads already in flight when the pause landed.
 //!
 //! Both may run on **any** thread — the backend's own callback thread (pause
 //! from `push`) or the consumer's executor thread (resume from `poll_next`,
@@ -70,10 +73,10 @@ use crate::response::Head;
 /// Max size of a coalesced tip (bytes). Larger pushes stay separate (zero-copy).
 pub(crate) const COALESCE_MAX: usize = 16 * 1024;
 
-/// Default high-water mark (pause OS read when buffered ≥ this).
-pub(crate) const DEFAULT_HIGH_WATER: usize = 256 * 1024;
-/// Default low-water mark (resume when buffered ≤ this).
-pub(crate) const DEFAULT_LOW_WATER: usize = 64 * 1024;
+/// Backpressure window: the backend is paused once this many body bytes
+/// are buffered unread, and resumed once the consumer drained them to a
+/// quarter of it.
+pub(crate) const HIGH_WATER: usize = 256 * 1024;
 
 /// Per-transfer hooks the core calls into the OS backend. See module docs.
 pub(crate) trait BodyControl: Send + Sync + 'static {
@@ -88,45 +91,6 @@ pub(crate) trait BodyControl: Send + Sync + 'static {
 }
 
 type Control = Arc<dyn BodyControl>;
-
-/// Water marks for [`BodyStream`] backpressure. `0` = disabled / unlimited.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct StreamLimits {
-    pub high_water: usize,
-    pub low_water: usize,
-    pub max_buffer: usize,
-}
-
-impl StreamLimits {
-    #[inline]
-    pub(crate) const fn new(high_water: usize, low_water: usize, max_buffer: usize) -> Self {
-        Self {
-            high_water,
-            low_water,
-            max_buffer,
-        }
-    }
-}
-
-impl Default for StreamLimits {
-    #[inline]
-    fn default() -> Self {
-        Self::new(DEFAULT_HIGH_WATER, DEFAULT_LOW_WATER, 0)
-    }
-}
-
-impl From<&crate::options::ClientOptions> for StreamLimits {
-    #[inline]
-    fn from(opts: &crate::options::ClientOptions) -> Self {
-        Self {
-            high_water: opts.body_high_water,
-            low_water: opts.body_low_water,
-            max_buffer: opts
-                .max_response_buffer
-                .map_or(0, |m| usize::try_from(m).unwrap_or(usize::MAX)),
-        }
-    }
-}
 
 /// What the core knows about the request before the backend answers.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -176,12 +140,36 @@ enum HeadSlot {
     Taken,
 }
 
-/// Result of [`ChunkSender::try_push_slice`].
+/// Body bytes a backend hands over: owned (a large chunk is queued as is,
+/// zero-copy) or borrowed from an OS buffer (copied once, into the queue).
+#[derive(Debug)]
+pub(crate) enum Chunk<'a> {
+    Owned(Bytes),
+    Borrowed(&'a [u8]),
+}
+
+impl From<Bytes> for Chunk<'_> {
+    #[inline]
+    fn from(b: Bytes) -> Self {
+        Self::Owned(b)
+    }
+}
+
+impl<'a> From<&'a [u8]> for Chunk<'a> {
+    #[inline]
+    fn from(b: &'a [u8]) -> Self {
+        Self::Borrowed(b)
+    }
+}
+
+/// Result of [`ChunkSender::push`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Pushed {
     /// Queued.
     Queued,
-    /// Not queued: the consumer wants the backend paused; offer it again on resume.
+    /// Queued, and the window is full: the consumer wants the backend
+    /// paused (also signalled through [`BodyControl::set_paused`]). A
+    /// pull-style backend takes no more until it sees the level drop.
     Paused,
     /// Not queued: the stream is closed / cancelled; abort the transfer.
     Closed,
@@ -208,7 +196,8 @@ struct State {
     expected: Option<u64>,
     /// Body bytes accepted so far.
     received: u64,
-    /// Protocol a backend learned only after the head ([`ChunkSender::set_version`]).
+    /// Negotiated protocol: the head's report, or what the backend learned
+    /// after it ([`ChunkSender::set_version`]).
     version: Option<http::Version>,
 }
 
@@ -220,29 +209,25 @@ impl State {
         }
     }
 
-    #[cfg_attr(
-        not(any(target_vendor = "apple", windows, test)),
-        expect(dead_code, reason = "curl and JNI hand over borrowed buffers")
-    )]
-    fn push_bytes(&mut self, chunk: Bytes) {
-        if chunk.len() >= COALESCE_MAX {
-            self.flush_tip();
-            self.ready.push_back(Ok(chunk));
-        } else {
-            self.push_slice(&chunk);
-        }
-    }
-
-    fn push_slice(&mut self, chunk: &[u8]) {
-        if chunk.len() >= COALESCE_MAX {
-            self.flush_tip();
-            self.ready.push_back(Ok(Bytes::copy_from_slice(chunk)));
-            return;
-        }
-        if self.tip.len() + chunk.len() > COALESCE_MAX {
+    /// Queue `chunk`: a large one as its own item (owned: zero-copy), a
+    /// small one appended to the tip.
+    fn append(&mut self, chunk: Chunk<'_>) {
+        let small: &[u8] = match &chunk {
+            Chunk::Owned(b) if b.len() < COALESCE_MAX => b,
+            Chunk::Borrowed(b) if b.len() < COALESCE_MAX => b,
+            _ => {
+                self.flush_tip();
+                self.ready.push_back(Ok(match chunk {
+                    Chunk::Owned(b) => b,
+                    Chunk::Borrowed(b) => Bytes::copy_from_slice(b),
+                }));
+                return;
+            }
+        };
+        if self.tip.len() + small.len() > COALESCE_MAX {
             self.flush_tip();
         }
-        self.tip.extend_from_slice(chunk);
+        self.tip.extend_from_slice(small);
     }
 
     fn pop(&mut self) -> Option<Result<Bytes, NetError>> {
@@ -276,7 +261,8 @@ impl State {
 struct Shared {
     state: Mutex<State>,
     waker: AtomicWaker,
-    limits: StreamLimits,
+    /// Pause at this many buffered bytes ([`HIGH_WATER`]; tests use less).
+    high_water: usize,
     exchange: Exchange,
     /// Live [`ChunkSender`] clones; the last drop without close fails the stream.
     senders: AtomicUsize,
@@ -325,14 +311,6 @@ impl Shared {
         if let Some(control) = control {
             control.cancel();
         }
-    }
-
-    #[inline]
-    fn low_water(&self) -> usize {
-        // Resume strictly below high-water (a misconfigured low ≥ high would stall).
-        self.limits
-            .low_water
-            .min(self.limits.high_water.saturating_sub(1))
     }
 }
 
@@ -408,6 +386,7 @@ impl ChunkSender {
             .flatten();
         let mut s = self.shared.lock();
         if matches!(s.head, HeadSlot::Pending) {
+            s.version = head.version.or(s.version);
             s.head = HeadSlot::Ready(Ok(head));
             s.url = info.url;
             s.expected = expected;
@@ -416,107 +395,54 @@ impl ChunkSender {
         }
     }
 
-    /// `true` until [`Self::respond`] / a terminal call delivered the head.
-    #[cfg_attr(
-        not(any(target_os = "android", test)),
-        expect(dead_code, reason = "Android's callbacks may deliver the head twice")
-    )]
+    /// `true` until [`Self::respond_with`] / a terminal call delivered the head.
+    #[cfg(any(target_os = "android", test))]
     pub(crate) fn head_pending(&self) -> bool {
         matches!(self.shared.lock().head, HeadSlot::Pending)
     }
 
-    /// Report the negotiated protocol after the head (e.g. Apple task
-    /// metrics, which arrive with the end of the body); read through
-    /// [`BodyStream::version`].
-    #[cfg_attr(
-        not(any(target_vendor = "apple", test)),
-        expect(dead_code, reason = "only Apple reports it after the head")
-    )]
+    /// Report the negotiated protocol after the head (Apple task metrics,
+    /// which arrive with the end of the body); read through
+    /// [`crate::Response::version`].
+    #[cfg(any(target_vendor = "apple", test))]
     pub(crate) fn set_version(&self, version: http::Version) {
         self.shared.lock().version = Some(version);
     }
 
-    /// Queue an owned chunk (large chunks pass through zero-copy).
-    #[cfg_attr(
-        not(any(target_vendor = "apple", windows, test)),
-        expect(dead_code, reason = "curl and JNI hand over borrowed buffers")
-    )]
-    pub(crate) fn push(&self, chunk: Bytes) {
-        if !chunk.is_empty() {
-            self.push_with(chunk.len(), false, |s| s.push_bytes(chunk));
-        }
-    }
-
-    /// Copy a borrowed OS buffer straight into the queue (one copy total).
-    #[cfg_attr(
-        all(all(target_os = "linux", not(target_os = "android")), not(test)),
-        expect(dead_code, reason = "curl uses try_push_slice")
-    )]
-    pub(crate) fn push_slice(&self, chunk: &[u8]) {
-        if !chunk.is_empty() {
-            self.push_with(chunk.len(), false, |s| s.push_slice(chunk));
-        }
-    }
-
-    /// One-lock push for pull-style backends (curl write callback): refuses
-    /// the chunk while paused instead of queueing it.
-    #[cfg_attr(
-        not(any(all(target_os = "linux", not(target_os = "android")), test)),
-        expect(dead_code, reason = "only curl's write callback can refuse a chunk")
-    )]
-    pub(crate) fn try_push_slice(&self, chunk: &[u8]) -> Pushed {
-        self.push_with(chunk.len(), true, |s| s.push_slice(chunk))
-    }
-
-    #[expect(clippy::fn_params_excessive_bools, reason = "one internal switch")]
-    fn push_with(
-        &self,
-        len: usize,
-        refuse_paused: bool,
-        append: impl FnOnce(&mut State),
-    ) -> Pushed {
+    /// Queue body bytes while the stream is open (one lock); see [`Pushed`].
+    pub(crate) fn push<'a>(&self, chunk: impl Into<Chunk<'a>>) -> Pushed {
+        let chunk = chunk.into();
+        let len = match &chunk {
+            Chunk::Owned(b) => b.len(),
+            Chunk::Borrowed(b) => b.len(),
+        };
         let shared = &*self.shared;
-        let max = shared.limits.max_buffer;
-        let high = shared.limits.high_water;
-        let (pause, cancel) = {
+        let (full, pause) = {
             let mut s = shared.lock();
             if s.closed {
                 return Pushed::Closed;
             }
-            if refuse_paused && s.paused {
-                return Pushed::Paused;
-            }
-            if len == 0 {
-                return Pushed::Queued;
-            }
-            if max > 0 && s.buffered.saturating_add(len) > max {
-                (None, s.terminate(Some(NetError::BodyLimit(max as u64))))
-            } else {
-                append(&mut s);
+            if len > 0 {
+                s.append(chunk);
                 s.buffered += len;
                 s.received += len as u64;
-                let pause = (high > 0 && !s.paused && s.buffered >= high)
-                    .then(|| {
-                        s.paused = true;
-                        s.control.clone()
-                    })
-                    .flatten();
-                (pause, None)
             }
+            let full = s.buffered >= shared.high_water;
+            let pause = (full && !s.paused)
+                .then(|| {
+                    s.paused = true;
+                    s.control.clone()
+                })
+                .flatten();
+            (full, pause)
         };
-        shared.waker.wake();
-        let pushed = if cancel.is_some() {
-            Pushed::Closed
-        } else {
-            Pushed::Queued
-        };
-        if let Some(control) = cancel {
-            control.cancel();
+        if len > 0 {
+            shared.waker.wake();
         }
         if let Some(control) = pause {
             shared.apply_flow(&control, true);
         }
-        pushed
+        if full { Pushed::Paused } else { Pushed::Queued }
     }
 
     /// Terminal error (delivered after already-queued chunks).
@@ -543,21 +469,16 @@ impl ChunkSender {
         drop(control);
     }
 
-    /// `true` once closed, failed, over the buffer limit, or cancelled by the
-    /// consumer — the backend should stop delivering data.
-    #[cfg_attr(
-        all(any(windows, target_vendor = "apple"), not(test)),
-        expect(dead_code, reason = "WinHTTP / NSURLSession react to BodyControl only")
-    )]
+    /// `true` once closed, failed or cancelled by the consumer — the backend
+    /// should stop delivering data. (WinHTTP / `NSURLSession` react to
+    /// [`BodyControl`] only.)
+    #[cfg(any(target_os = "linux", target_os = "android", test))]
     pub(crate) fn is_closed(&self) -> bool {
         self.shared.lock().closed
     }
 
     /// Current flow-control level (`true` = consumer wants the backend paused).
-    #[cfg_attr(
-        all(any(windows, target_vendor = "apple"), not(test)),
-        expect(dead_code, reason = "WinHTTP / NSURLSession react to BodyControl only")
-    )]
+    #[cfg(any(target_os = "linux", target_os = "android", test))]
     pub(crate) fn is_paused(&self) -> bool {
         self.shared.lock().paused
     }
@@ -587,18 +508,18 @@ impl std::fmt::Debug for BodyStream {
 impl BodyStream {
     #[cfg(test)]
     pub(crate) fn pair() -> (ChunkSender, Self) {
-        Self::pair_with(StreamLimits::default())
+        Self::pair_for(Exchange::default())
     }
 
-    pub(crate) fn pair_with(limits: StreamLimits) -> (ChunkSender, Self) {
-        Self::pair_for(limits, Exchange::default())
+    pub(crate) fn pair_for(exchange: Exchange) -> (ChunkSender, Self) {
+        Self::with_window(HIGH_WATER, exchange)
     }
 
-    pub(crate) fn pair_for(limits: StreamLimits, exchange: Exchange) -> (ChunkSender, Self) {
+    fn with_window(high_water: usize, exchange: Exchange) -> (ChunkSender, Self) {
         let shared = Arc::new(Shared {
             state: Mutex::new(State::default()),
             waker: AtomicWaker::new(),
-            limits,
+            high_water,
             exchange,
             senders: AtomicUsize::new(1),
         });
@@ -672,9 +593,8 @@ impl BodyStream {
         }
     }
 
-    /// Protocol the stack reported after the head (Apple: once the body
-    /// ended); [`crate::Response::version`] carries the head's own report.
-    pub fn version(&self) -> Option<http::Version> {
+    /// Negotiated protocol (see [`crate::Response::version`]).
+    pub(crate) fn version(&self) -> Option<http::Version> {
         self.shared.lock().version
     }
 
@@ -685,7 +605,7 @@ impl BodyStream {
 
     /// An already-finished empty body.
     pub fn empty() -> Self {
-        let (tx, rx) = Self::pair_with(StreamLimits::new(0, 0, 0));
+        let (tx, rx) = Self::pair_for(Exchange::default());
         tx.close();
         rx
     }
@@ -696,8 +616,8 @@ impl Stream for BodyStream {
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
-        let shared = Arc::clone(&this.shared);
-        let low = shared.low_water();
+        let shared = &*this.shared;
+        let low = shared.high_water / 4;
         let mut s = shared.lock();
         let Some(item) = s.pop() else {
             if s.closed {
@@ -774,22 +694,25 @@ mod tests {
 
     #[test]
     fn pressure_high_then_low() {
-        let (tx, mut rx) = BodyStream::pair_with(StreamLimits::new(8, 2, 0));
+        let (tx, mut rx) = BodyStream::with_window(8, Exchange::default());
         let p = probe(&tx);
-        tx.push(Bytes::from_static(b"1234"));
+        assert_eq!(tx.push(Bytes::from_static(b"1234")), Pushed::Queued);
         assert_eq!(p.pauses.load(Ordering::SeqCst), 0);
-        tx.push(Bytes::from_static(b"5678"));
+        assert_eq!(tx.push(Bytes::from_static(b"5678")), Pushed::Paused);
         assert_eq!(p.pauses.load(Ordering::SeqCst), 1);
         assert!(tx.is_paused());
-        // Coalesced into one 8-byte chunk → drains to 0 ≤ low → resume.
-        assert!(matches!(poll(&mut rx), Poll::Ready(Some(Ok(b))) if b.len() == 8));
+        // Still queued while paused (in-flight reads land), still reported.
+        assert_eq!(tx.push(&b"9"[..]), Pushed::Paused);
+        assert_eq!(p.pauses.load(Ordering::SeqCst), 1, "level, not edge");
+        // Coalesced into one 9-byte chunk → drains to 0 ≤ high / 4 → resume.
+        assert!(matches!(poll(&mut rx), Poll::Ready(Some(Ok(b))) if b.len() == 9));
         assert_eq!(p.resumes.load(Ordering::SeqCst), 1);
         assert!(!p.paused.load(Ordering::SeqCst));
     }
 
     #[test]
-    fn zero_low_water_still_resumes() {
-        let (tx, mut rx) = BodyStream::pair_with(StreamLimits::new(4, 0, 0));
+    fn tiny_window_still_resumes() {
+        let (tx, mut rx) = BodyStream::with_window(3, Exchange::default());
         let p = probe(&tx);
         tx.push(Bytes::from(vec![0u8; COALESCE_MAX]));
         assert!(tx.is_paused());
@@ -801,38 +724,24 @@ mod tests {
     fn coalesces_small_chunks_and_passes_large() {
         let (tx, mut rx) = BodyStream::pair();
         tx.push(Bytes::from_static(b"ab"));
-        tx.push_slice(b"cd");
+        tx.push(&b"cd"[..]);
         let big = Bytes::from(vec![7u8; COALESCE_MAX]);
         let ptr = big.as_ptr();
         tx.push(big);
+        tx.push(&[1u8; COALESCE_MAX][..]);
         tx.close();
         assert!(matches!(poll(&mut rx), Poll::Ready(Some(Ok(b))) if b.as_ref() == b"abcd"));
         assert!(matches!(poll(&mut rx), Poll::Ready(Some(Ok(b))) if b.as_ptr() == ptr));
-        assert!(matches!(poll(&mut rx), Poll::Ready(None)));
-    }
-
-    #[test]
-    fn max_buffer_fails_and_cancels_backend() {
-        let (tx, mut rx) = BodyStream::pair_with(StreamLimits::new(0, 0, 4));
-        let p = probe(&tx);
-        tx.push(Bytes::from_static(b"12"));
-        tx.push(Bytes::from_static(b"345"));
-        assert!(tx.is_closed());
-        assert_eq!(p.cancels.load(Ordering::SeqCst), 1);
-        assert!(matches!(poll(&mut rx), Poll::Ready(Some(Ok(b))) if b.as_ref() == b"12"));
-        assert!(matches!(
-            poll(&mut rx),
-            Poll::Ready(Some(Err(NetError::BodyLimit(4))))
-        ));
+        assert!(matches!(poll(&mut rx), Poll::Ready(Some(Ok(b))) if b.len() == COALESCE_MAX));
         assert!(matches!(poll(&mut rx), Poll::Ready(None)));
     }
 
     #[test]
     fn no_ok_after_err_or_close() {
         let (tx, mut rx) = BodyStream::pair();
-        tx.push_slice(b"a");
+        tx.push(&b"a"[..]);
         tx.fail(NetError::Cancelled);
-        tx.push_slice(b"late");
+        tx.push(&b"late"[..]);
         tx.close();
         assert!(matches!(poll(&mut rx), Poll::Ready(Some(Ok(b))) if b.as_ref() == b"a"));
         assert!(matches!(
@@ -847,11 +756,11 @@ mod tests {
     fn drop_before_end_cancels_once() {
         let (tx, rx) = BodyStream::pair();
         let p = probe(&tx);
-        tx.push_slice(b"x");
+        tx.push(&b"x"[..]);
         drop(rx);
         assert_eq!(p.cancels.load(Ordering::SeqCst), 1);
         assert!(tx.is_closed());
-        tx.push_slice(b"ignored");
+        tx.push(&b"ignored"[..]);
         tx.close();
         assert_eq!(p.cancels.load(Ordering::SeqCst), 1);
     }
@@ -897,11 +806,11 @@ mod tests {
 
     #[test]
     fn concurrent_push_pop_accounting() {
-        let (tx, mut rx) = BodyStream::pair_with(StreamLimits::new(64, 16, 1 << 20));
+        let (tx, mut rx) = BodyStream::with_window(64, Exchange::default());
         let p = probe(&tx);
         let producer = std::thread::spawn(move || {
             for _ in 0..20_000 {
-                tx.push_slice(b"0123456789");
+                tx.push(&b"0123456789"[..]);
             }
             tx.close();
         });
@@ -920,20 +829,20 @@ mod tests {
     }
 
     #[test]
-    fn head_then_body_and_refused_push() {
-        let (tx, mut rx) = BodyStream::pair_with(StreamLimits::new(4, 1, 0));
+    fn head_then_body_and_push_levels() {
+        let (tx, mut rx) = BodyStream::with_window(4, Exchange::default());
         let mut cx = Context::from_waker(Waker::noop());
         assert!(rx.poll_head(&mut cx).is_pending());
         assert!(tx.head_pending());
         tx.respond(Head::new(200, http::HeaderMap::new(), None).unwrap());
         assert!(!tx.head_pending());
         assert!(matches!(rx.poll_head(&mut cx), Poll::Ready(Ok(h)) if h.status == 200));
-        assert_eq!(tx.try_push_slice(b"1234"), Pushed::Queued);
-        assert_eq!(tx.try_push_slice(b"5"), Pushed::Paused, "over high water");
+        assert_eq!(tx.push(&b"123"[..]), Pushed::Queued);
+        assert_eq!(tx.push(&b"4"[..]), Pushed::Paused, "at high water");
         assert!(matches!(poll(&mut rx), Poll::Ready(Some(Ok(b))) if b.len() == 4));
-        assert_eq!(tx.try_push_slice(b"5"), Pushed::Queued);
+        assert_eq!(tx.push(&b"5"[..]), Pushed::Queued);
         drop(rx);
-        assert_eq!(tx.try_push_slice(b"6"), Pushed::Closed);
+        assert_eq!(tx.push(&b"6"[..]), Pushed::Closed);
     }
 
     #[test]
@@ -967,7 +876,7 @@ mod tests {
         let (tx, mut rx) = BodyStream::pair();
         let p = probe(&tx);
         tx.respond(Head::new(200, http::HeaderMap::new(), None).unwrap());
-        tx.push_slice(b"queued");
+        tx.push(&b"queued"[..]);
         rx.set_deadline(Instant::now() + std::time::Duration::from_millis(20));
         let t0 = Instant::now();
         while p.cancels.load(Ordering::SeqCst) == 0 {
@@ -991,7 +900,7 @@ mod tests {
         let (tx, mut rx) = BodyStream::pair();
         let p = probe(&tx);
         tx.respond(Head::new(200, http::HeaderMap::new(), None).unwrap());
-        tx.push_slice(b"all");
+        tx.push(&b"all"[..]);
         tx.close();
         rx.set_deadline(Instant::now());
         assert_eq!(p.cancels.load(Ordering::SeqCst), 0);
@@ -1012,7 +921,7 @@ mod tests {
         let cl = [("content-length", "4")];
         let (tx, mut rx) = BodyStream::pair();
         tx.respond(head_with(200, &cl));
-        tx.push_slice(b"ab");
+        tx.push(&b"ab"[..]);
         tx.close();
         assert!(matches!(poll(&mut rx), Poll::Ready(Some(Ok(_)))));
         assert!(matches!(
@@ -1022,7 +931,7 @@ mod tests {
 
         let (tx, mut rx) = BodyStream::pair();
         tx.respond(head_with(200, &cl));
-        tx.push_slice(b"abcd");
+        tx.push(&b"abcd"[..]);
         tx.close();
         assert!(matches!(poll(&mut rx), Poll::Ready(Some(Ok(_)))));
         assert!(matches!(poll(&mut rx), Poll::Ready(None)));
@@ -1041,7 +950,7 @@ mod tests {
                 &[("content-length", "4"), ("transfer-encoding", "chunked")][..],
             ),
         ] {
-            let (tx, mut rx) = BodyStream::pair_for(StreamLimits::default(), exchange);
+            let (tx, mut rx) = BodyStream::pair_for(exchange);
             tx.respond(head_with(status, headers));
             tx.close();
             assert!(matches!(poll(&mut rx), Poll::Ready(None)), "{status}");
@@ -1057,9 +966,9 @@ mod tests {
         };
         let mut cx = Context::from_waker(Waker::noop());
         // Unknown → as requested: stripped, no length check.
-        let (tx, mut rx) = BodyStream::pair_for(StreamLimits::default(), decodes);
+        let (tx, mut rx) = BodyStream::pair_for(decodes);
         tx.respond(head_with(200, &enc));
-        tx.push_slice(b"decoded body");
+        tx.push(&b"decoded body"[..]);
         tx.close();
         let Poll::Ready(Ok(h)) = rx.poll_head(&mut cx) else {
             panic!("head")
@@ -1068,7 +977,7 @@ mod tests {
         assert!(matches!(poll(&mut rx), Poll::Ready(Some(Ok(_)))));
         assert!(matches!(poll(&mut rx), Poll::Ready(None)));
         // The stack says it did not decode: headers stand and are checked.
-        let (tx, mut rx) = BodyStream::pair_for(StreamLimits::default(), decodes);
+        let (tx, mut rx) = BodyStream::pair_for(decodes);
         let url: Uri = "https://b.example/next".parse().unwrap();
         tx.respond_with(
             head_with(200, &enc),
@@ -1086,7 +995,7 @@ mod tests {
         // is not checked.
         let (tx, mut rx) = BodyStream::pair();
         tx.respond(head_with(200, &enc));
-        tx.push_slice(b"x");
+        tx.push(&b"x"[..]);
         tx.close();
         assert!(matches!(poll(&mut rx), Poll::Ready(Some(Ok(_)))));
         assert!(matches!(poll(&mut rx), Poll::Ready(None)));
@@ -1096,7 +1005,7 @@ mod tests {
     fn cancel_releases_backend_now() {
         let (tx, mut rx) = BodyStream::pair();
         let p = probe(&tx);
-        tx.push_slice(b"x");
+        tx.push(&b"x"[..]);
         rx.cancel();
         assert_eq!(p.cancels.load(Ordering::SeqCst), 1);
         assert!(matches!(poll(&mut rx), Poll::Ready(None)));
@@ -1105,11 +1014,16 @@ mod tests {
     }
 
     #[test]
-    fn late_version_is_readable() {
+    fn version_from_head_or_late_report() {
         let (tx, rx) = BodyStream::pair();
+        tx.respond(Head::new(200, http::HeaderMap::new(), None).unwrap());
         assert_eq!(rx.version(), None);
         tx.set_version(http::Version::HTTP_3);
         assert_eq!(rx.version(), Some(http::Version::HTTP_3));
+        let (tx, rx) = BodyStream::pair();
+        let head = Head::new(200, http::HeaderMap::new(), Some(http::Version::HTTP_2));
+        tx.respond(head.unwrap());
+        assert_eq!(rx.version(), Some(http::Version::HTTP_2));
     }
 
     #[test]

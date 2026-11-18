@@ -40,7 +40,6 @@ fn options_shared_http_version_default() {
     let opts = ClientOptions::default();
     assert_eq!(opts.http_version, HttpVersionPref::Auto);
     assert!(matches!(opts.proxy, ProxyOptions::System));
-    assert_eq!(opts.body_high_water, 256 * 1024);
 }
 
 #[test]

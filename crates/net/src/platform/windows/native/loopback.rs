@@ -121,7 +121,7 @@ fn framing_keepalive_and_methods() {
                 .await
                 .expect("len");
             assert_eq!(r.status, 200);
-            assert_eq!(r.version, Some(crate::Version::HTTP_11));
+            assert_eq!(r.version(), Some(crate::Version::HTTP_11));
             assert_eq!(&*r.text().await.expect("body"), "hello");
         }
         let r = c
@@ -282,8 +282,6 @@ fn streams_big_body_with_backpressure_and_cancel() {
     }));
     let c = Client::builder()
         .proxy(crate::ProxyOptions::None)
-        .body_high_water(64 * 1024)
-        .body_low_water(16 * 1024)
         .build()
         .expect("client");
     let url = format!("http://127.0.0.1:{port}/big");
@@ -322,7 +320,7 @@ fn live_native_tls_direct() {
             .send(Request::get("https://example.com/"))
             .await
             .expect("GET");
-        eprintln!("[{:?}] {} {:?}", t.elapsed(), r.status, r.version);
+        eprintln!("[{:?}] {} {:?}", t.elapsed(), r.status, r.version());
         assert!(r.text().await.expect("body").contains("Example Domain"));
     });
 }
@@ -341,8 +339,8 @@ fn live_native_h2_multiplexed() {
             .send(Request::get("https://www.google.com/"))
             .await
             .expect("GET");
-        eprintln!("google {} {:?}", r.status, r.version);
-        assert_eq!(r.version, Some(crate::Version::HTTP_2));
+        eprintln!("google {} {:?}", r.status, r.version());
+        assert_eq!(r.version(), Some(crate::Version::HTTP_2));
         assert!(!r.bytes().await.expect("body").is_empty());
         let joins: Vec<_> = (0..16)
             .map(|i| {
@@ -354,7 +352,7 @@ fn live_native_h2_multiplexed() {
                         )))
                         .await
                         .expect("parallel");
-                    assert_eq!(r.version, Some(crate::Version::HTTP_2));
+                    assert_eq!(r.version(), Some(crate::Version::HTTP_2));
                     r.text().await.expect("body").len()
                 })
             })
@@ -366,7 +364,7 @@ fn live_native_h2_multiplexed() {
             .send(Request::post("https://httpbin.org/post").body("h2 body"))
             .await
             .expect("POST");
-        eprintln!("httpbin {} {:?}", r.status, r.version);
+        eprintln!("httpbin {} {:?}", r.status, r.version());
         assert!(r.text().await.expect("body").contains("h2 body"));
     });
 }

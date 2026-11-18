@@ -4,7 +4,7 @@ OS-native HTTP / WebSocket client. Default builds stay on system stacks — no r
 
 | Target | Stack | Notes |
 |--------|--------|--------|
-| Apple | `NSURLSession` | H3 prefs (`Http1` → `Unsupported`: no public h2 switch; `Response::version` = `None`, `Response::negotiated_version` from task metrics once the body ends), cookies, proxy (plain HTTP proxies only: `https://` → `Unsupported`), `networkServiceType` ← `network_qos`; session invalidated when the last `Client` drops (live bodies / sockets finish first) |
+| Apple | `NSURLSession` | H3 prefs (`Http1` → `Unsupported`: no public h2 switch; `Response::version()` = `None` until task metrics report it once the body ends), cookies, proxy (plain HTTP proxies only: `https://` → `Unsupported`), `networkServiceType` ← `network_qos`; session invalidated when the last `Client` drops (live bodies / sockets finish first) |
 | Windows | WinHTTP | Lazy session, connect-handle cache, Auto H2+H3 |
 | Linux | `dlopen` libcurl | One multi + reactor thread per client (HTTP and WebSocket), share SSL/cookie; the reactor outlives the last `Client` until live bodies / sockets end; redirects HTTP(S) only; `https://` proxies need curl with HTTPS-proxy support (≥ 7.52), else `Unsupported`; unset connect timeout = 60 s (WinHTTP's default, not curl's 300 s) |
 | Android | HttpEngine JNI (DEX shim) → `HttpURLConnection` fallback | One engine per engine-level config; shared worker pool; no WebSocket (no OS client) |
@@ -16,7 +16,7 @@ OS-native HTTP / WebSocket client. Default builds stay on system stacks — no r
   `h3_hints`, `alt_svc_dir`; see below).
 - **WebSocket** — Apple, Windows, Linux (curl ≥ 7.86). Android returns `NetError::Unsupported`.
 - **Cancellation** — dropping the `send` future, the `Response` or its `BodyStream` cancels the OS transfer.
-- **Backpressure** — `body_high_water` / `body_low_water` pause / resume the OS read.
+- **Backpressure** — one internal window (256 KiB unread pauses the OS read, a quarter of it resumes), on every backend.
 
 ## Options and policies
 

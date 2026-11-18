@@ -597,7 +597,9 @@ impl Drop for StreamRef {
 
 fn deliver(tx: &ChunkSender, inflate: Option<&mut Inflate>, chunk: Bytes) -> Result<(), NetError> {
     if let Some(z) = inflate {
-        z.feed(&chunk, |b| tx.push_slice(b))
+        z.feed(&chunk, |b| {
+            tx.push(b);
+        })
     } else {
         tx.push(chunk);
         Ok(())

@@ -1133,8 +1133,8 @@ mod tests {
         let (tx, rx) = BodyStream::pair();
         let mut s = SseStream::new(rx);
         let mut cx = Context::from_waker(Waker::noop());
-        tx.push_slice(b"data: a\n\ndata: b\r\n\r\nda");
-        tx.push_slice(b"ta: c\n\n");
+        tx.push(&b"data: a\n\ndata: b\r\n\r\nda"[..]);
+        tx.push(&b"ta: c\n\n"[..]);
         tx.close();
         let mut got = Vec::new();
         while let Poll::Ready(Some(ev)) = Pin::new(&mut s).poll_next(&mut cx) {
@@ -1163,7 +1163,7 @@ mod tests {
         let probe = Arc::new(Cancels::default());
         tx.set_control(Arc::clone(&probe) as Arc<dyn BodyControl>);
         let mut s = SseStream::with_decoder(rx, SseDecoder::with_max_event_bytes(8));
-        tx.push_slice(b"data: far too long for the cap\n\n");
+        tx.push(&b"data: far too long for the cap\n\n"[..]);
         let mut cx = Context::from_waker(Waker::noop());
         assert!(matches!(
             Pin::new(&mut s).poll_next(&mut cx),

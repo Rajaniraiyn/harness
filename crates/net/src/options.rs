@@ -6,7 +6,6 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use crate::policy::{ProxyOptions, Redirects, Timeouts};
-use crate::reactor::{DEFAULT_HIGH_WATER, DEFAULT_LOW_WATER};
 
 /// Generates `fn field(self, v) -> Self` setters; `=> Some` wraps in `Some`.
 macro_rules! setters {
@@ -131,19 +130,12 @@ pub struct ClientOptions {
     pub alt_svc_dir: Option<PathBuf>,
     /// Concurrent connections per host (`None` = OS default).
     pub max_connections_per_host: Option<NonZeroUsize>,
-    /// Cap on *buffered, unread* body bytes; exceeding it fails the body
-    /// with [`crate::NetError::BodyLimit`] and cancels the transfer.
-    pub max_response_buffer: Option<u64>,
     /// Largest WebSocket message `recv` assembles (default 16 MiB); a bigger
     /// one fails the socket with [`crate::NetError::BodyLimit`] (close 1009)
     /// before the receive buffer grows past it.
     pub max_ws_message: u64,
     /// Skip TLS verification (explicit escape hatch).
     pub insecure_skip_verify: bool,
-    /// Pause the OS read at this many buffered bytes (`0` = unbounded).
-    pub body_high_water: usize,
-    /// Resume once buffered bytes fall to this (clamped below high-water).
-    pub body_low_water: usize,
     /// Scheduling class for transfer threads / queues.
     pub network_qos: qos::Qos,
     /// Use networks the OS reports as expensive: Apple cellular / personal
@@ -206,11 +198,8 @@ impl Default for ClientOptions {
             h3_hints: Vec::new(),
             alt_svc_dir: None,
             max_connections_per_host: None,
-            max_response_buffer: None,
             max_ws_message: 16 << 20,
             insecure_skip_verify: false,
-            body_high_water: DEFAULT_HIGH_WATER,
-            body_low_water: DEFAULT_LOW_WATER,
             network_qos: qos::Qos::Utility,
             allows_expensive: true,
             allows_constrained: None,
@@ -306,16 +295,10 @@ setters!(ClientOptions {
     http_version: HttpVersionPref,
     /// Connections per host.
     max_connections_per_host: NonZeroUsize => Some,
-    /// Buffered-body cap.
-    max_response_buffer: u64 => Some,
     /// WebSocket message cap.
     max_ws_message: u64,
     /// Skip TLS verification.
     insecure_skip_verify: bool,
-    /// Backpressure high-water mark.
-    body_high_water: usize,
-    /// Backpressure low-water mark.
-    body_low_water: usize,
     /// Transfer QoS.
     network_qos: qos::Qos,
     /// Expensive-network access.

@@ -27,7 +27,7 @@ impl bench::asynch::Client for Client {
         let res = self.0.send(net::Request::get(url)).await.expect("send");
         assert!(res.status.is_success(), "status {}", res.status);
         let ttfb = bench::ns_since(t);
-        let proto = match res.version {
+        let proto = match res.version() {
             Some(net::Version::HTTP_3) => 3,
             Some(net::Version::HTTP_2) => 2,
             Some(_) => 1,

@@ -151,7 +151,7 @@ fn live_get_head_post() {
             .send(Request::get("https://example.com/"))
             .await
             .expect("GET");
-        eprintln!("[{:?}] GET {} {:?}", t0.elapsed(), r.status, r.version);
+        eprintln!("[{:?}] GET {} {:?}", t0.elapsed(), r.status, r.version());
         assert!(r.status.is_success(), "{}", r.status);
         assert!(r.headers.contains_key("content-type"));
         assert!(text(r).await.contains("Example Domain"));
@@ -395,7 +395,7 @@ fn live_http3_after_alt_svc() {
                 .send(Request::get("https://cloudflare-quic.com/"))
                 .await
                 .expect("h3 host");
-            let (version, alt) = (r.version, r.headers.get("alt-svc").cloned());
+            let (version, alt) = (r.version(), r.headers.get("alt-svc").cloned());
             drop(r.bytes().await);
             eprintln!(
                 "cloudflare-quic.com: {version:?} in {:?} (alt-svc {alt:?})",
@@ -415,9 +415,9 @@ fn live_http3_after_alt_svc() {
                 .send(Request::new(crate::Method::HEAD, "https://httpbin.org/get"))
                 .await
                 .expect("no-h3 host");
-            eprintln!("httpbin.org: {:?} in {:?}", r.version, t.elapsed());
+            eprintln!("httpbin.org: {:?} in {:?}", r.version(), t.elapsed());
             assert!(t.elapsed() < Duration::from_secs(3), "no QUIC stall");
-            assert_ne!(r.version, Some(Version::HTTP_3));
+            assert_ne!(r.version(), Some(Version::HTTP_3));
         }
     });
     wait_zero(&LIVE_TRANSFERS, "transfers");
@@ -460,15 +460,11 @@ fn live_streaming_cancel_frees_transfer() {
 #[ignore = "network"]
 fn live_backpressure_full_download() {
     let _g = serial();
-    let c = builder()
-        .body_high_water(64 * 1024)
-        .body_low_water(16 * 1024)
-        .build()
-        .expect("client");
+    let c = builder().build().expect("client");
     let start = Instant::now();
     let total = block_on(async {
         let r = c.send(Request::get(BIG)).await.expect("big");
-        eprintln!("10 MB: {} {:?}", r.status, r.version);
+        eprintln!("10 MB: {} {:?}", r.status, r.version());
         let mut body = r.into_body();
         let (mut total, mut chunks) = (0usize, 0usize);
         while let Some(chunk) = next(&mut body).await {
@@ -906,8 +902,8 @@ fn loopback_decoded_headers_describe_delivered_bytes() {
             .send(Request::get(format!("http://127.0.0.1:{port}/br")))
             .await
             .expect("br");
-        eprintln!("br: {:?} {:?}", r.version, r.headers);
-        assert_eq!(r.version, Some(Version::HTTP_10));
+        eprintln!("br: {:?} {:?}", r.version(), r.headers);
+        assert_eq!(r.version(), Some(Version::HTTP_10));
         assert_eq!(
             r.headers
                 .get("content-encoding")

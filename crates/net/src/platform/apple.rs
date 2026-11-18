@@ -265,7 +265,7 @@ define_class!(
             };
             if data.len() < COALESCE_MAX {
                 // SAFETY: Foundation does not mutate delivered data during the callback.
-                pending.tx.push_slice(unsafe { data.as_bytes_unchecked() });
+                pending.tx.push(unsafe { data.as_bytes_unchecked() });
             } else {
                 pending.tx.push(nsdata_to_bytes(data));
             }

@@ -464,10 +464,14 @@ async fn stream_body(
         match dec.step(&conn.rx)? {
             Step::Data(n) => match inflate.as_deref_mut() {
                 Some(z) => {
-                    z.feed(&conn.rx[..n], |b| tx.push_slice(b))?;
+                    z.feed(&conn.rx[..n], |b| {
+                        tx.push(b);
+                    })?;
                     conn.rx.advance(n);
                 }
-                None => tx.push(conn.rx.split_to(n).freeze()),
+                None => {
+                    tx.push(conn.rx.split_to(n).freeze());
+                }
             },
             Step::Skip(n) => conn.rx.advance(n),
             Step::Done(n) => {

@@ -59,7 +59,7 @@ use http::Uri;
 
 use crate::altsvc::AltSvcCache;
 use crate::platform::{PlatformClient, Prepared};
-use crate::reactor::{Exchange, StreamLimits};
+use crate::reactor::Exchange;
 
 /// `User-Agent` sent when [`ClientOptions::user_agent`] is unset.
 pub(crate) const DEFAULT_USER_AGENT: &str = concat!("net/", env!("CARGO_PKG_VERSION"));
@@ -94,7 +94,6 @@ struct Inner {
     options: Arc<ClientOptions>,
     /// Validated `User-Agent` + default headers.
     defaults: HeaderMap,
-    limits: StreamLimits,
     alt_svc: AltSvcCache,
 }
 
@@ -130,7 +129,6 @@ impl Client {
         Ok(Self {
             inner: Arc::new(Inner {
                 backend: PlatformClient::new(Arc::clone(&options))?,
-                limits: StreamLimits::from(&*options),
                 alt_svc: AltSvcCache::new(&options),
                 options,
                 defaults,
@@ -161,7 +159,7 @@ impl Client {
             head_request: prepared.method == Method::HEAD,
             decodes: prepared.decompress || platform::ALWAYS_DECODES,
         };
-        let (tx, mut body) = BodyStream::pair_for(inner.limits, exchange);
+        let (tx, mut body) = BodyStream::pair_for(exchange);
         if let Some(at) = prepared
             .timeouts
             .total
@@ -180,7 +178,6 @@ impl Client {
         Ok(Response {
             status: head.status,
             headers: head.headers,
-            version: head.version,
             body,
         })
     }

@@ -808,6 +808,18 @@ impl BodyControl for Control {
 
 // —— HTTP transfer ————————————————————————————————————————————————————
 
+/// Flow control as seen by `write_cb` (reactor thread only).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Intake {
+    /// Push what curl delivers.
+    Open,
+    /// The last push filled the window: refuse the next delivery, until a
+    /// `Cmd::Flow` sees the consumer resumed.
+    Full,
+    /// `write_cb` returned `CURL_WRITEFUNC_PAUSE`: `Cmd::Flow` unpauses.
+    Paused,
+}
+
 struct Transfer {
     /// First field: dropped (`curl_easy_cleanup`) before the buffers it points at.
     easy: Easy,
@@ -823,8 +835,8 @@ struct Transfer {
     redirects: crate::Redirects,
     /// `CURLOPT_ACCEPT_ENCODING` set: curl decodes the codings it knows.
     decompress: bool,
-    /// `write_cb` returned `CURL_WRITEFUNC_PAUSE`.
-    curl_paused: bool,
+    /// Whether `write_cb` takes body bytes.
+    intake: Intake,
     /// The current hop's connection is up (`prereq_cb`); `None` without
     /// PREREQ support (curl < 7.80).
     connected: Option<bool>,
@@ -961,13 +973,18 @@ unsafe extern "C" fn write_cb(
         // SAFETY: curl passes `total` readable bytes.
         unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), total) }
     };
-    match t.tx.try_push_slice(data) {
+    if t.intake != Intake::Open {
+        // curl delivers these bytes again once unpaused.
+        t.intake = Intake::Paused;
+        return CURL_WRITEFUNC_PAUSE;
+    }
+    match t.tx.push(data) {
         Pushed::Queued => total,
         Pushed::Paused => {
-            t.curl_paused = true;
-            CURL_WRITEFUNC_PAUSE
+            t.intake = Intake::Full;
+            total
         }
-        Pushed::Closed => 0, // consumer gone / over limit → CURLE_WRITE_ERROR aborts
+        Pushed::Closed => 0, // consumer gone → CURLE_WRITE_ERROR aborts
     }
 }
 
@@ -1348,8 +1365,10 @@ impl Reactor {
                 if let Some(tb) = self.http.get_mut(&id) {
                     // SAFETY: outside curl callbacks; reference dropped before easy_pause.
                     let t = unsafe { tb.get() };
-                    if t.curl_paused && !t.tx.is_paused() {
-                        t.curl_paused = false;
+                    if t.intake != Intake::Open
+                        && !t.tx.is_paused()
+                        && std::mem::replace(&mut t.intake, Intake::Open) == Intake::Paused
+                    {
                         let easy = t.easy.raw();
                         // SAFETY: may re-enter write_cb, which takes its own reference.
                         let _ = unsafe { (self.api.easy_pause)(easy, CURLPAUSE_CONT) };
@@ -1688,7 +1707,7 @@ impl PlatformClient {
             status: None,
             redirects: req.redirects,
             decompress: req.decompress,
-            curl_paused: false,
+            intake: Intake::Open,
             connected: (api.version_num >= 0x07_50_00).then_some(false),
             errbuf: ErrBuf::new(),
         });

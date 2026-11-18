@@ -1,7 +1,7 @@
 use std::future::poll_fn;
 use std::pin::Pin;
 
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use futures_core::Stream;
 use http::{HeaderMap, StatusCode, Version};
 use serde::de::DeserializeOwned;
@@ -45,18 +45,17 @@ pub struct Response {
     pub status: StatusCode,
     /// Final headers.
     pub headers: HeaderMap,
-    /// Protocol actually used, when the stack reports it.
-    pub version: Option<Version>,
     /// Streaming body; dropping it early cancels the transfer.
     pub body: BodyStream,
 }
 
 impl Response {
-    /// Negotiated protocol: the head's report, else what the stack reported
-    /// later ([`BodyStream::version`], e.g. Apple after the body).
+    /// Protocol actually used, when the stack reports it: with the head on
+    /// most backends; Apple reports it only once the body ended (task
+    /// metrics), so it is `None` until then there.
     #[inline]
-    pub fn negotiated_version(&self) -> Option<Version> {
-        self.version.or_else(|| self.body.version())
+    pub fn version(&self) -> Option<Version> {
+        self.body.version()
     }
 
     /// Take the body stream.
@@ -75,14 +74,20 @@ impl Response {
     }
 
     /// Collect the whole body, failing with [`NetError::BodyLimit`] past `max` bytes.
-    /// A body that arrives as one chunk is returned as is (no copy).
+    /// A body that arrives as one chunk is returned as is (no copy); a
+    /// longer one is gathered into one buffer sized by `Content-Length`
+    /// (capped by `max`) that keeps no growth slack.
     ///
     /// # Errors
     /// The body stream's error, or [`NetError::BodyLimit`].
     pub async fn bytes_limited(self, max: Option<u64>) -> Result<Bytes, NetError> {
+        let hint = crate::reactor::expected_len(self.status, &self.headers)
+            .map(|n| max.map_or(n, |m| n.min(m)))
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or(0);
         let mut body = self.body;
         let mut first: Option<Bytes> = None;
-        let mut out = BytesMut::new();
+        let mut out: Vec<u8> = Vec::new();
         let mut len = 0u64;
         while let Some(chunk) = poll_fn(|cx| Pin::new(&mut body).poll_next(cx)).await {
             let chunk = chunk?;
@@ -100,14 +105,19 @@ impl Response {
                 None if out.is_empty() => first = Some(chunk),
                 held => {
                     if let Some(held) = held {
-                        out.reserve(held.len() + chunk.len());
+                        let want = hint.max(held.len() + chunk.len());
+                        // A lying `Content-Length` must not abort the process.
+                        let _ = out.try_reserve_exact(want);
                         out.extend_from_slice(&held);
                     }
                     out.extend_from_slice(&chunk);
                 }
             }
         }
-        Ok(first.unwrap_or_else(|| out.freeze()))
+        if out.capacity() - out.len() > out.len() / 8 {
+            out.shrink_to_fit(); // no `Content-Length`, or a wrong one
+        }
+        Ok(first.unwrap_or_else(|| out.into()))
     }
 
     /// Collect the body as UTF-8.
@@ -160,7 +170,6 @@ mod tests {
         Response {
             status: StatusCode::OK,
             headers: HeaderMap::new(),
-            version: None,
             body,
         }
     }

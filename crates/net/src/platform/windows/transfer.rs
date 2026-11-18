@@ -607,7 +607,7 @@ impl Transfer {
             drop(guard);
             // SAFETY: the buffer is untouched while BUSY is held by us.
             self.body_tx
-                .push_slice(unsafe { std::slice::from_raw_parts(data, n) });
+                .push(unsafe { std::slice::from_raw_parts(data, n) });
         }
         self.flags.fetch_and(!BUSY, Ordering::AcqRel);
         self.pump();

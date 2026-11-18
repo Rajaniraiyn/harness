@@ -19,7 +19,7 @@ use super::Prepared;
 use crate::error::NetError;
 use crate::options::ClientOptions;
 use crate::policy::ProxyOptions;
-use crate::reactor::{BodyControl, ChunkSender, HeadInfo};
+use crate::reactor::{BodyControl, ChunkSender, HeadInfo, Pushed};
 use crate::response::Head;
 use crate::ws::WsMessage;
 
@@ -70,7 +70,7 @@ impl TransferHooks {
         hooks
     }
 
-    /// Consumer gone / over limit — stop transferring.
+    /// Consumer gone — stop transferring.
     pub(crate) fn is_closed(&self) -> bool {
         self.tx.is_closed()
     }
@@ -120,8 +120,7 @@ impl TransferHooks {
         if self.finished.load(Ordering::Acquire) {
             return false;
         }
-        self.tx.push_slice(bytes);
-        !self.tx.is_closed()
+        self.tx.push(bytes) != Pushed::Closed
     }
 
     pub(crate) fn on_success(&self) {
