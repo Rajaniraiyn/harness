@@ -369,9 +369,11 @@ client skips verification). A turn = POST of a 100 KB JSON body, 200 ms server T
 1000 ~60 B SSE events in bursts of 6 every 15 ms (~2.6 s), each stamped with its send time.
 `cold_ms` = process spawn → first event (no TTFT); `main_ms` the same from `main` / script
 start. `added_ms` = request start → first event − TTFT (client overhead incl. body upload,
-and any reconnect). `lag_*_us` = per-event client receive − server send stamp.
+and any reconnect). `lag_*_us` = per-event client receive − server send stamp;
+`jit_*_us` = lag minus the turn's smallest lag (no shared clock needed).
 `cpu_ms` / `mcycles` / `cswitch` = process user+kernel CPU, CPU cycles and context switches
-(live threads) between the child's marks, read from outside (`NtQuerySystemInformation`);
+(per thread: switches of threads that exit between two marks, e.g. ureq's per-call
+threads, are not counted) between the child's marks, read from outside (`NtQuerySystemInformation`);
 `wakeups_s` = context switches per second while idle. `private_kb` = private committed
 bytes ("Private Bytes" / "Commit size"), `private_ws_kb` = private working set, `ws_kb` =
 working set. `agent_stale`: the server shut down every idle kept-alive connection (FIN, no
