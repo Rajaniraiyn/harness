@@ -3,6 +3,7 @@
 //! The per-class table is [`knobs`]; [`set_process`] applies the same policy
 //! process-wide.
 
+use std::cell::Cell;
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -25,6 +26,11 @@ use crate::Qos;
 
 /// Set once if the OS predates thread power throttling (pre-1709).
 static NO_THROTTLING: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    /// Whether the last power hint actually enabled HighQoS.
+    static HIGH_QOS_SET: Cell<bool> = const { Cell::new(false) };
+}
 
 /// Calling-thread pseudo-handle (no close needed).
 #[inline]
@@ -77,11 +83,11 @@ const fn masks(eco: Option<bool>, flags: u32) -> (u32, u32) {
     }
 }
 
-fn set_throttling(qos: Qos) {
+fn set_throttling(eco: Option<bool>) -> bool {
     if NO_THROTTLING.load(Ordering::Relaxed) {
-        return;
+        return false;
     }
-    let (control, state) = masks(knobs(qos).eco, THREAD_POWER_THROTTLING_EXECUTION_SPEED);
+    let (control, state) = masks(eco, THREAD_POWER_THROTTLING_EXECUTION_SPEED);
     let info = THREAD_POWER_THROTTLING_STATE {
         Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
         ControlMask: control,
@@ -101,11 +107,22 @@ fn set_throttling(qos: Qos) {
     {
         NO_THROTTLING.store(true, Ordering::Relaxed);
     }
+    ok != 0
 }
 
+#[cold]
 pub(crate) fn apply(prev: Option<Qos>, qos: Qos) -> io::Result<()> {
-    set_throttling(qos);
-    let Some(priority) = knobs(qos).priority else {
+    let Knobs { priority, eco } = knobs(qos);
+    // The two high classes differ only in thread priority. Reuse the hint
+    // only after success so a transient failure is retried on the next switch.
+    if eco == Some(false) {
+        if !matches!(prev, Some(Qos::UserInitiated | Qos::UserInteractive)) || !HIGH_QOS_SET.get() {
+            HIGH_QOS_SET.set(set_throttling(eco));
+        }
+    } else {
+        set_throttling(eco);
+    }
+    let Some(priority) = priority else {
         return set_priority(
             THREAD_MODE_BACKGROUND_BEGIN,
             ERROR_THREAD_MODE_ALREADY_BACKGROUND,

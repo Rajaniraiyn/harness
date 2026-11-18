@@ -117,6 +117,8 @@ mod tests {
                 Qos::Default,
                 Qos::Background,
                 Qos::UserInitiated,
+                Qos::UserInteractive,
+                Qos::UserInitiated,
                 Qos::Default,
             ] {
                 set_current(q).unwrap();
