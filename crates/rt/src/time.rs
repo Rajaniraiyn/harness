@@ -242,16 +242,16 @@ impl Driver {
     }
 
     /// Insert `deadline` into `shard` (re-keying `old` in place if given).
+    /// Use the poll or reset timestamp to size the leeway.
     fn insert(
         &'static self,
         shard: usize,
         old: Option<Key>,
         deadline: Instant,
+        now: Instant,
         waker: &Waker,
     ) -> Key {
-        let leeway = self
-            .slack
-            .leeway(deadline.saturating_duration_since(Instant::now()));
+        let leeway = self.slack.leeway(deadline.saturating_duration_since(now));
         let waker = waker.clone();
         let (key, replaced) = {
             let mut s = self.shard(shard);
@@ -388,7 +388,9 @@ impl Sleep {
     pub fn reset(&mut self, deadline: Instant) {
         self.deadline = deadline;
         if let Some(e) = &mut self.entry {
-            e.key = e.driver.insert(e.shard, Some(e.key), deadline, &e.waker);
+            e.key = e
+                .driver
+                .insert(e.shard, Some(e.key), deadline, Instant::now(), &e.waker);
         }
     }
 }
@@ -400,7 +402,8 @@ impl Future for Sleep {
     /// so a pending `Sleep` always has a live entry.
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
         let this = self.get_mut();
-        if Instant::now() >= this.deadline {
+        let now = Instant::now();
+        if now >= this.deadline {
             this.entry = None;
             return Poll::Ready(());
         }
@@ -413,7 +416,7 @@ impl Future for Sleep {
             let driver = &DRIVERS[crate::runtime::current_qos() as usize];
             let shard = shard_index();
             let waker = cx.waker().clone();
-            let key = driver.insert(shard, None, this.deadline, &waker);
+            let key = driver.insert(shard, None, this.deadline, now, &waker);
             this.entry = Some(Entry {
                 driver,
                 shard,
