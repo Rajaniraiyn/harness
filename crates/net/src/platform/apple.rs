@@ -376,8 +376,9 @@ fn open_session(options: &ClientOptions) -> AppleSession {
             .setMultipathServiceType(objc2_foundation::NSURLSessionMultipathServiceType::Handover);
     }
     config.setAllowsCellularAccess(options.allows_cellular);
-    config.setAllowsExpensiveNetworkAccess(options.allows_expensive);
-    config.setAllowsConstrainedNetworkAccess(options.allows_constrained);
+    let access = options.network_access();
+    config.setAllowsExpensiveNetworkAccess(access.expensive);
+    config.setAllowsConstrainedNetworkAccess(access.constrained);
     if let Some(idle) = options.timeouts.idle {
         config.setTimeoutIntervalForRequest(idle.as_secs_f64());
     }

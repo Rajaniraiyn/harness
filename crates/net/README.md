@@ -89,6 +89,23 @@ No rustls / hyper / tokio on any target.
 
 Prefer `Utility` for background sync, `UserInitiated` for user-visible fetches.
 
+## Data cost (metered / data saver)
+
+`allows_expensive` / `allows_constrained` are portable (`None` = auto):
+expensive networks are allowed; constrained ones (the user asked to save
+data) are skipped by `Qos::Background` clients, as the OSes' own background
+transfer services do. Foreground clients use every network unless told not to.
+
+| OS | Expensive | Constrained | Enforcement |
+|---|---|---|---|
+| Apple | cellular / hotspot | Low Data Mode | `NSURLSessionConfiguration` (native; waits under `waits_for_connectivity`) |
+| Windows | metered (fixed / variable cost) or roaming | near / over data limit | `GetNetworkConnectivityHint` at request start (~1 µs), only while something is denied |
+| Android | `isActiveNetworkMetered` | Data Saver (`getRestrictBackgroundStatus`, per app) | JNI query at request start, only while something is denied |
+| Linux | — | — | no cheap signal: always allowed |
+
+A denied request fails with `NetError::Connect`. Nothing polls and nothing
+registers for change notifications.
+
 ## Caching
 
 No portable cache knob: Apple has `url_cache` (default off → ephemeral session);

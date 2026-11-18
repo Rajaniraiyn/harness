@@ -24,19 +24,25 @@ public final class Shim {
      * exactly one terminal native call (nOnSuccess / nOnFailure).
      */
     public static final class Callback extends UrlRequest.Callback {
+        /** Read buffer when the body length is unknown (Cronet's usual size). */
         private static final int BUFFER = 32 * 1024;
+        /** Read buffer cap for a known long body: fewer read callbacks. */
+        private static final int MAX_BUFFER = 128 * 1024;
 
         private final long ptr;
         private final boolean follow;
+        /** HEAD: no body whatever the headers say. */
+        private final boolean bodyless;
         private final Object lock = new Object();
         private boolean paused;
         private boolean stoppedAtRedirect;
         private UrlRequest parkedRequest;
         private ByteBuffer parkedBuffer;
 
-        public Callback(long ptr, boolean follow) {
+        public Callback(long ptr, boolean follow, boolean bodyless) {
             this.ptr = ptr;
             this.follow = follow;
+            this.bodyless = bodyless;
         }
 
         /** Level-triggered flow control from Rust; callable from any thread. */
@@ -65,15 +71,37 @@ public final class Shim {
             r.read(b);
         }
 
-        private void head(UrlResponseInfo i) {
+        /**
+         * Delivers the head; returns the read buffer size for its body: an
+         * identity body's Content-Length (a tiny or empty response never
+         * allocates 32 KiB, a long one takes fewer callbacks), else
+         * {@link #BUFFER}.
+         */
+        private int head(UrlResponseInfo i) {
             nOnStatus(ptr, i.getHttpStatusCode());
+            long length = -1;
+            boolean encoded = false;
             List<Map.Entry<String, String>> headers = i.getHeaders().getAsList();
             for (Map.Entry<String, String> h : headers) {
-                if (h.getKey() != null && h.getValue() != null) {
-                    nOnHeader(ptr, h.getKey(), h.getValue());
+                String k = h.getKey();
+                String v = h.getValue();
+                if (k == null || v == null) continue;
+                nOnHeader(ptr, k, v);
+                if (k.equalsIgnoreCase("Content-Length")) {
+                    try {
+                        length = Long.parseLong(v.trim());
+                    } catch (NumberFormatException e) {
+                        length = -1;
+                    }
+                } else if (k.equalsIgnoreCase("Content-Encoding") && !v.trim().equalsIgnoreCase("identity")) {
+                    encoded = true; // decoded size unknown
                 }
             }
             nOnHeadersDone(ptr, i.getNegotiatedProtocol());
+            int status = i.getHttpStatusCode();
+            if (bodyless || status == 204 || status == 304) return 1;
+            if (encoded || length < 0) return BUFFER;
+            return (int) Math.max(1, Math.min(length, MAX_BUFFER));
         }
 
         @Override
@@ -90,8 +118,7 @@ public final class Shim {
 
         @Override
         public void onResponseStarted(UrlRequest r, UrlResponseInfo i) {
-            head(i);
-            readNext(r, ByteBuffer.allocateDirect(BUFFER));
+            readNext(r, ByteBuffer.allocateDirect(head(i)));
         }
 
         @Override

@@ -44,6 +44,8 @@
 //! | `decompress` | always on | `DECOMPRESSION` flags | `ACCEPT_ENCODING ""` | stack default |
 //! | `h3` | `assumesHTTP3Capable`; else native discovery | `HTTP3` flag | `HTTP_VERSION_3` (h3 raced with TCP) | `addQuicHint` + native discovery |
 //! | proxy | dictionary | named proxy + bypass | `PROXY` / `NOPROXY` | `java.net.Proxy` |
+//! | `allows_expensive` / `allows_constrained` | session config | connectivity hint at start | — (no signal) | `ConnectivityManager` at start |
+//! | `network_qos` | `networkServiceType`, queue QoS | `TCP_PRIORITY_HINT` (Background) | reactor thread QoS | `setPriority`, worker QoS |
 //!
 //! `unsafe` stays inside FFI. The public crate API is safe.
 

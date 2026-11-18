@@ -143,18 +143,27 @@ pub struct ClientOptions {
     pub body_low_water: usize,
     /// Scheduling class for transfer threads / queues.
     pub network_qos: qos::Qos,
+    /// Use networks the OS reports as expensive: Apple cellular / personal
+    /// hotspot, Windows metered (fixed / variable cost) or roaming, Android
+    /// metered. `None` = allowed (every OS's default).
+    pub allows_expensive: Option<bool>,
+    /// Use networks the user asked to save data on: Apple Low Data Mode,
+    /// Android Data Saver (unless the app is exempt), Windows near / over its
+    /// data limit. `None` = denied for [`qos::Qos::Background`] (deferrable
+    /// traffic waits for a better network, as the OSes' own background
+    /// transfer services do), allowed otherwise.
+    ///
+    /// A denied request fails with [`crate::NetError::Connect`] (Apple:
+    /// natively, or waits under `waits_for_connectivity`; Windows / Android:
+    /// one OS query when the request starts, only while something is
+    /// denied). Linux has no cheap signal and always allows.
+    pub allows_constrained: Option<bool>,
     /// Apple: wait for connectivity instead of failing (`waitsForConnectivity`).
     #[cfg(target_vendor = "apple")]
     pub waits_for_connectivity: bool,
     /// Apple: allow cellular interfaces.
     #[cfg(target_vendor = "apple")]
     pub allows_cellular: bool,
-    /// Apple: allow expensive interfaces (cellular, personal hotspot).
-    #[cfg(target_vendor = "apple")]
-    pub allows_expensive: bool,
-    /// Apple: allow Low Data Mode interfaces.
-    #[cfg(target_vendor = "apple")]
-    pub allows_constrained: bool,
     /// Apple: use the shared `NSURLCache` (off = ephemeral session, no cache).
     #[cfg(target_vendor = "apple")]
     pub url_cache: bool,
@@ -196,14 +205,12 @@ impl Default for ClientOptions {
             body_high_water: DEFAULT_HIGH_WATER,
             body_low_water: DEFAULT_LOW_WATER,
             network_qos: qos::Qos::Utility,
+            allows_expensive: None,
+            allows_constrained: None,
             #[cfg(target_vendor = "apple")]
             waits_for_connectivity: false,
             #[cfg(target_vendor = "apple")]
             allows_cellular: true,
-            #[cfg(target_vendor = "apple")]
-            allows_expensive: true,
-            #[cfg(target_vendor = "apple")]
-            allows_constrained: true,
             #[cfg(target_vendor = "apple")]
             url_cache: false,
             #[cfg(target_os = "ios")]
@@ -302,6 +309,10 @@ setters!(ClientOptions {
     body_low_water: usize,
     /// Transfer QoS.
     network_qos: qos::Qos,
+    /// Expensive-network access.
+    allows_expensive: bool => Some,
+    /// Data-saver (constrained) network access.
+    allows_constrained: bool => Some,
 });
 
 impl ClientOptions {
@@ -328,6 +339,48 @@ impl ClientOptions {
         self.timeouts.idle = Some(v);
         self
     }
+
+    /// [`Self::allows_expensive`] / [`Self::allows_constrained`] with `None` resolved.
+    #[cfg_attr(
+        all(target_os = "linux", not(target_os = "android"), not(test)),
+        expect(dead_code, reason = "no cheap network-cost signal on Linux")
+    )]
+    pub(crate) fn network_access(&self) -> NetworkAccess {
+        NetworkAccess {
+            expensive: self.allows_expensive.unwrap_or(true),
+            constrained: self
+                .allows_constrained
+                .unwrap_or(self.network_qos != qos::Qos::Background),
+        }
+    }
+}
+
+/// Effective data-cost policy (`true` = may use such a network).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    all(target_os = "linux", not(target_os = "android"), not(test)),
+    expect(dead_code, reason = "no cheap network-cost signal on Linux")
+)]
+pub(crate) struct NetworkAccess {
+    pub expensive: bool,
+    pub constrained: bool,
+}
+
+impl NetworkAccess {
+    /// Nothing denied: no OS query needed.
+    #[cfg_attr(
+        all(
+            any(
+                target_vendor = "apple",
+                all(target_os = "linux", not(target_os = "android"))
+            ),
+            not(test)
+        ),
+        expect(dead_code, reason = "Apple enforces natively; Linux has no signal")
+    )]
+    pub(crate) const fn all(self) -> bool {
+        self.expensive && self.constrained
+    }
 }
 
 #[cfg(target_vendor = "apple")]
@@ -336,10 +389,6 @@ setters!(ClientOptions {
     waits_for_connectivity: bool,
     /// Cellular access.
     allows_cellular: bool,
-    /// Expensive-network access.
-    allows_expensive: bool,
-    /// Low Data Mode access.
-    allows_constrained: bool,
     /// Shared `NSURLCache`.
     url_cache: bool,
 });
@@ -418,3 +467,37 @@ setters!(RequestOptions {
     /// `CURLOPT_FORBID_REUSE`.
     forbid_reuse: bool,
 });
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn network_access_defaults() {
+        let auto = ClientOptions::default().network_access();
+        assert!(auto.all(), "foreground clients use every network");
+        let bg = ClientOptions::default()
+            .network_qos(qos::Qos::Background)
+            .network_access();
+        assert_eq!(
+            bg,
+            NetworkAccess {
+                expensive: true,
+                constrained: false
+            },
+            "background traffic honours data saver"
+        );
+        let explicit = ClientOptions::default()
+            .network_qos(qos::Qos::Background)
+            .allows_constrained(true)
+            .allows_expensive(false)
+            .network_access();
+        assert_eq!(
+            explicit,
+            NetworkAccess {
+                expensive: false,
+                constrained: true
+            }
+        );
+    }
+}

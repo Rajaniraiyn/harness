@@ -554,6 +554,49 @@ fn ex_api() -> &'static ExApi {
     })
 }
 
+/// `NL_NETWORK_CONNECTIVITY_HINT` (netioapi.h).
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy)]
+pub(super) struct ConnectivityHint {
+    /// `NL_NETWORK_CONNECTIVITY_LEVEL_HINT` (unused).
+    pub level: i32,
+    /// `NL_NETWORK_CONNECTIVITY_COST_HINT`: 0 unknown, 1 unrestricted, 2 fixed, 3 variable.
+    pub cost: i32,
+    pub approaching_data_limit: u8,
+    pub over_data_limit: u8,
+    pub roaming: u8,
+}
+
+type ConnectivityHintFn = unsafe extern "system" fn(*mut ConnectivityHint) -> u32;
+
+/// `GetNetworkConnectivityHint` (iphlpapi, Windows 10 2004+; resolved on
+/// first use so older builds still load): the OS's cached view of the
+/// preferred interface, ~1 µs and no I/O. `None` when unavailable.
+pub(super) fn connectivity_hint() -> Option<ConnectivityHint> {
+    use windows_sys::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
+    static API: OnceLock<Option<ConnectivityHintFn>> = OnceLock::new();
+    let f = (*API.get_or_init(|| {
+        // SAFETY: System32 DLL by name; the module stays loaded for the process.
+        let module = unsafe {
+            LoadLibraryExW(
+                w!("iphlpapi.dll"),
+                ptr::null_mut(),
+                LOAD_LIBRARY_SEARCH_SYSTEM32,
+            )
+        };
+        if module.is_null() {
+            return None;
+        }
+        // SAFETY: valid module + NUL-terminated ASCII name.
+        let p = unsafe { GetProcAddress(module, c"GetNetworkConnectivityHint".as_ptr().cast()) };
+        // SAFETY: the export has exactly this documented signature (netioapi.h).
+        unsafe { std::mem::transmute::<FARPROC, Option<ConnectivityHintFn>>(p) }
+    }))?;
+    let mut hint = ConnectivityHint::default();
+    // SAFETY: valid out-pointer to the documented struct layout.
+    (unsafe { f(&raw mut hint) } == 0).then_some(hint)
+}
+
 /// Add request headers as raw bytes (`WinHttpAddRequestHeadersEx`), or as
 /// UTF-16 on older builds (ASCII values only — anything else is rejected
 /// rather than silently dropped).

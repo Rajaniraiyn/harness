@@ -31,7 +31,7 @@ use self::ffi::{Handle, Hinternet};
 use self::proxy::{Hop, ProxyCache, Route};
 use super::Prepared;
 use crate::error::NetError;
-use crate::options::{Autologon, ClientOptions, HttpVersionPref, ProxyResolution};
+use crate::options::{Autologon, ClientOptions, HttpVersionPref, NetworkAccess, ProxyResolution};
 use crate::policy::{CREDENTIAL_HEADERS, ProxyOptions};
 use crate::reactor::ChunkSender;
 
@@ -55,6 +55,8 @@ pub(crate) struct PlatformClient {
     /// `WinHttpOpen` deferred until the first `start` / `connect_ws`.
     session: OnceLock<Result<Arc<Session>, NetError>>,
     options: Arc<ClientOptions>,
+    /// Resolved data-cost policy (WinHTTP has no native knob).
+    access: NetworkAccess,
 }
 
 impl PlatformClient {
@@ -63,6 +65,7 @@ impl PlatformClient {
     pub(crate) fn new(options: Arc<ClientOptions>) -> Result<Self, NetError> {
         Ok(Self {
             session: OnceLock::new(),
+            access: options.network_access(),
             options,
         })
     }
@@ -76,6 +79,7 @@ impl PlatformClient {
 
     /// Hand the request to `WinHTTP`; head and body arrive through `body`.
     pub(crate) fn start(&self, req: Prepared, body: ChunkSender) -> Result<(), NetError> {
+        check_network(self.access)?;
         let session = self.session()?;
         let Some(proxies) = &session.proxies else {
             return transfer::start(session, &self.options, req, body, None);
@@ -90,6 +94,7 @@ impl PlatformClient {
 
     /// WebSocket upgrade on the shared session (first usable hop; no failover).
     pub(crate) async fn connect_ws(&self, req: Prepared) -> Result<PlatformWebSocket, NetError> {
+        check_network(self.access)?;
         let session = self.session()?;
         let route = match &session.proxies {
             Some(proxies) => {
@@ -106,6 +111,33 @@ impl PlatformClient {
             Some(r.hop(proxies.pick(r, 0)?))
         });
         ws::connect(session, &self.options, req, hop).await
+    }
+}
+
+/// Data-cost policy: fail fast when the preferred interface is one `access`
+/// denies. Free while nothing is denied; otherwise one connectivity-hint
+/// query (no polling, no notification registration). Unknown = allowed.
+fn check_network(access: NetworkAccess) -> Result<(), NetError> {
+    if access.all() {
+        return Ok(());
+    }
+    match ffi::connectivity_hint().and_then(|hint| denied(access, hint)) {
+        Some(why) => Err(NetError::Connect(why.into())),
+        None => Ok(()),
+    }
+}
+
+/// Why `access` rules out the network `hint` describes.
+fn denied(access: NetworkAccess, hint: ffi::ConnectivityHint) -> Option<&'static str> {
+    let constrained = hint.approaching_data_limit != 0 || hint.over_data_limit != 0;
+    // NetworkConnectivityCostHintFixed / Variable = metered.
+    let expensive = matches!(hint.cost, 2 | 3) || hint.roaming != 0;
+    if !access.constrained && constrained {
+        Some("network is near its data limit (allows_constrained = false)")
+    } else if !access.expensive && expensive {
+        Some("network is metered or roaming (allows_expensive = false)")
+    } else {
+        None
     }
 }
 
@@ -416,3 +448,52 @@ static LIVE_WS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize:
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod cost_tests {
+    use super::{NetworkAccess, denied, ffi::ConnectivityHint};
+
+    #[test]
+    fn data_cost_policy() {
+        let unmetered = ConnectivityHint {
+            cost: 1,
+            ..ConnectivityHint::default()
+        };
+        let metered = ConnectivityHint {
+            cost: 3,
+            ..unmetered
+        };
+        let near_limit = ConnectivityHint {
+            approaching_data_limit: 1,
+            ..metered
+        };
+        let deny_all = NetworkAccess {
+            expensive: false,
+            constrained: false,
+        };
+        let background = NetworkAccess {
+            expensive: true,
+            constrained: false,
+        };
+        assert_eq!(denied(deny_all, unmetered), None);
+        assert!(denied(deny_all, metered).is_some());
+        assert_eq!(
+            denied(background, metered),
+            None,
+            "metered is not constrained"
+        );
+        assert!(denied(background, near_limit).is_some());
+        assert_eq!(
+            denied(
+                NetworkAccess {
+                    expensive: true,
+                    constrained: true
+                },
+                near_limit
+            ),
+            None
+        );
+        // Resolved at run time (None before Windows 10 2004); must not crash.
+        let _ = super::ffi::connectivity_hint();
+    }
+}

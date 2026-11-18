@@ -21,7 +21,7 @@ use http::Version;
 use super::runtime::lock;
 use crate::altsvc;
 use crate::error::NetError;
-use crate::options::ClientOptions;
+use crate::options::{ClientOptions, NetworkAccess};
 use crate::platform::millis;
 use crate::policy::{self, ProxyOptions, ProxyUrl};
 
@@ -46,7 +46,7 @@ mod bindings {
     bind_java_type! {
         pub ShimCallback => "org.rustnet.Shim$Callback",
         constructors {
-            fn new(ptr: jlong, follow_redirects: jboolean),
+            fn new(ptr: jlong, follow_redirects: jboolean, bodyless: jboolean),
         },
         native_methods {
             static extern fn nOnStatus(ptr: jlong, code: jint),
@@ -328,6 +328,10 @@ pub(crate) fn start(request: NativeRequest, hooks: Arc<TransferHooks>) -> Result
                 }
             };
             let r: Result<(), jni::errors::Error> = vm.attach_current_thread(|env| {
+                if let Some(e) = network_denied(env, request.options.network_access()) {
+                    hooks.on_failure(e);
+                    return Ok(());
+                }
                 apply_traffic_tag(env, request.options.traffic_stats_tag);
                 if request.req.use_cookies {
                     ensure_cookie_manager(env);
@@ -343,6 +347,63 @@ pub(crate) fn start(request: NativeRequest, hooks: Arc<TransferHooks>) -> Result
         }))
         .map_err(|_| NetError::io("android http pool stopped"))?;
     Ok(())
+}
+
+/// Data-cost policy (`ClientOptions::allows_*`; `HttpEngine` has no knob):
+/// `ConnectivityManager`'s Data Saver status (per app, so an exempt app is
+/// never constrained) and metered flag, read only for what is denied. Any
+/// JNI failure (e.g. no `ACCESS_NETWORK_STATE` for the metered query) = allowed.
+fn network_denied(env: &mut Env<'_>, access: NetworkAccess) -> Option<NetError> {
+    /// `ConnectivityManager.RESTRICT_BACKGROUND_STATUS_ENABLED`.
+    const DATA_SAVER_ON: jint = 3;
+    if access.all() {
+        return None;
+    }
+    let cm = connectivity_manager(env);
+    clear_exception(env);
+    let cm = cm.ok().filter(|cm| !cm.is_null())?;
+    let denied = if !access.constrained
+        && env
+            .call_method(
+                &cm,
+                jni_str!("getRestrictBackgroundStatus"),
+                jni_sig!(() -> jint),
+                &[],
+            )
+            .and_then(jni::JValueOwned::i)
+            .is_ok_and(|v| v == DATA_SAVER_ON)
+    {
+        Some("Data Saver is on (allows_constrained = false)")
+    } else if !access.expensive
+        && env
+            .call_method(
+                &cm,
+                jni_str!("isActiveNetworkMetered"),
+                jni_sig!(() -> jboolean),
+                &[],
+            )
+            .and_then(jni::JValueOwned::z)
+            .unwrap_or(false)
+    {
+        Some("network is metered (allows_expensive = false)")
+    } else {
+        None
+    };
+    clear_exception(env);
+    denied.map(|m| NetError::Connect(m.into()))
+}
+
+fn connectivity_manager<'a>(env: &mut Env<'a>) -> Result<JObject<'a>, NetError> {
+    let ctx = app_context(env)?;
+    let name = env.new_string("connectivity")?;
+    Ok(env
+        .call_method(
+            &ctx,
+            jni_str!("getSystemService"),
+            jni_sig!((java.lang.String) -> java.lang.Object),
+            &[JValue::from(&name)],
+        )?
+        .l()?)
 }
 
 fn apply_traffic_tag(env: &mut Env<'_>, tag: Option<i32>) {
@@ -433,7 +494,8 @@ fn try_url_request(
         jni::sys::JNI_FALSE
     } as jboolean;
 
-    let cb = match ShimCallback::new(env, ptr, follow) {
+    let bodyless = jboolean::from(request.req.method == http::Method::HEAD);
+    let cb = match ShimCallback::new(env, ptr, follow, bodyless) {
         Ok(c) => c,
         Err(e) => {
             let _ = reclaim(ptr);
@@ -471,6 +533,18 @@ fn try_url_request(
     ) {
         let _ = reclaim(ptr);
         return Err(jerr(env, e));
+    }
+
+    // Like Apple's `networkServiceType`: the engine schedules sockets and
+    // HTTP/2 streams by priority (default MEDIUM, left unset).
+    if let Some(priority) = request_priority(request.options.network_qos) {
+        let _ = env.call_method(
+            &builder,
+            jni_str!("setPriority"),
+            jni_sig!((jint) -> android.net.http.UrlRequest::Builder),
+            &[JValue::from(priority)],
+        );
+        clear_exception(env);
     }
 
     for (k, v) in &request.req.headers {
@@ -602,6 +676,16 @@ fn upload_class<'a>(env: &mut Env<'a>, loader: &JObject<'_>) -> Result<JClass<'a
     Ok(local)
 }
 
+/// `UrlRequest.REQUEST_PRIORITY_*` for a client QoS, mirroring Apple's
+/// `networkServiceType` (`None` = MEDIUM, the engine default).
+fn request_priority(qos: qos::Qos) -> Option<jint> {
+    match qos {
+        qos::Qos::Background => Some(0), // IDLE
+        qos::Qos::UserInitiated | qos::Qos::UserInteractive => Some(4), // HIGHEST
+        _ => None,
+    }
+}
+
 /// The process-wide engine, built from the first sending client's options.
 fn http_engine<'a>(
     env: &mut Env<'a>,
@@ -620,6 +704,17 @@ fn http_engine<'a>(
         )
         .map_err(|e| jerr(env, e))?;
     enable_quic_migration(env, &builder);
+    if options.decompress {
+        // Off by default in `HttpEngine`; advertised next to gzip and decoded
+        // natively (smaller than gzip on text, as browsers negotiate).
+        let _ = env.call_method(
+            &builder,
+            jni_str!("setEnableBrotli"),
+            jni_sig!((bool) -> android.net.http.HttpEngine::Builder),
+            &[JValue::from(true)],
+        );
+        clear_exception(env);
+    }
     quic_store(env, &builder, ctx, options);
     let engine = env
         .call_method(

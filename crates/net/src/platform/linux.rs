@@ -41,6 +41,9 @@ const REACTOR_STACK: usize = 512 * 1024;
 /// rounds on large bodies. Only from curl 8.7, where transfers borrow the
 /// multi's single receive buffer instead of each allocating their own.
 const READ_SIZE: c_long = 64 * 1024;
+/// Bodies above this make curl send `Expect: 100-continue` and wait for the
+/// interim response (≤ 1 s): 1 MiB in current curl, 1 KiB in older releases.
+const EXPECT_THRESHOLD: usize = 1024;
 
 // —— FFI surface ———————————————————————————————————————————————————————
 
@@ -99,6 +102,7 @@ const CURLOPT_TCP_KEEPIDLE: c_int = 214;
 const CURLOPT_TCP_KEEPINTVL: c_int = 215;
 const CURLOPT_PIPEWAIT: c_int = 237;
 const CURLOPT_SUPPRESS_CONNECT_HEADERS: c_int = 265;
+const CURLOPT_SSL_OPTIONS: c_int = 216;
 
 const CURLINFO_PRIVATE: c_int = 0x10_0000 + 21;
 const CURLINFO_RESPONSE_CODE: c_int = 0x20_0000 + 2;
@@ -116,6 +120,7 @@ const CURL_HTTP_VERSION_2TLS: c_long = 4;
 const CURL_HTTP_VERSION_3: c_long = 30;
 /// `FOLLOWLOCATION = CURLFOLLOW_OBEYCODE` (curl ≥ 8.13): custom methods switch per RFC on 301–303.
 const CURLFOLLOW_OBEYCODE: c_long = 2;
+const CURLSSLOPT_EARLYDATA: c_long = 1 << 6;
 const CURL_ERROR_SIZE: usize = 256;
 
 const CURL_WRITEFUNC_PAUSE: usize = 0x1000_0001;
@@ -328,6 +333,16 @@ impl Api {
             CURL_HTTP_VERSION_NONE
         }
     }
+}
+
+/// TLS 1.3 early data (curl ≥ 8.11, ignored by TLS backends without it):
+/// a resumed connection carries the request in its first flight, saving a
+/// round trip. Safe, body-less requests only (RFC 8470 §2: early data can
+/// be replayed).
+fn early_data(api: &Api, req: &Prepared) -> bool {
+    api.version_num >= 0x08_0b_00
+        && matches!(req.method, http::Method::GET | http::Method::HEAD)
+        && req.uri.scheme() == Some(&http::uri::Scheme::HTTPS)
 }
 
 fn check(api: &Api, code: CurlCode) -> Result<(), NetError> {
@@ -1430,10 +1445,17 @@ impl PlatformClient {
         mut req: Prepared,
         tx: ChunkSender,
     ) -> Result<TransferBox, NetError> {
+        let mut req_headers = SList::from_headers(api, &req.headers)?;
+        let body_len = req.body.as_ref().map_or(0, Bytes::len);
+        if body_len > EXPECT_THRESHOLD && !req.headers.contains_key(http::header::EXPECT) {
+            // The body is already in memory and no other OS stack sends
+            // `Expect`: skip the 100-continue round trip (or 1 s stall).
+            req_headers.append(c"Expect:")?;
+        }
         let mut tb = TransferBox::new(Transfer {
             easy: Easy::new(api)?,
             id,
-            req_headers: SList::from_headers(api, &req.headers)?,
+            req_headers,
             req_body: req.body.take(),
             tx,
             head_pending: true,
@@ -1513,6 +1535,9 @@ impl PlatformClient {
         e.long(CURLOPT_PIPEWAIT, 1)?; // prefer multiplexing over new connections
         if api.version_num >= 0x08_07_00 {
             e.long(CURLOPT_BUFFERSIZE, READ_SIZE)?;
+        }
+        if early_data(api, &req) {
+            e.long(CURLOPT_SSL_OPTIONS, CURLSSLOPT_EARLYDATA)?;
         }
         e.long(CURLOPT_SUPPRESS_CONNECT_HEADERS, 1)?;
         if self.options.tcp_keepalive {
