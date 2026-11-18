@@ -157,7 +157,8 @@ thread_local! {
 /// The batch adapts to the burst: a lone wake is queued when `f` returns, a
 /// burst of thousands costs one lock per 64. Wakes from inside a worker turn
 /// keep using the LIFO slot. A nested call (timer expiries inside an epoll
-/// batch) joins the open batch. Flushed on unwind too.
+/// batch) joins the open batch. Flushed on unwind too. Alarms left without
+/// sleeps are disarmed once, when `f` returns ([`crate::time::defer_disarm`]).
 #[cfg(not(target_vendor = "apple"))]
 pub(crate) fn batch_wakes<R>(f: impl FnOnce() -> R) -> R {
     /// Flushes (also on unwind) and restores the previous batch pointer.
@@ -172,6 +173,7 @@ pub(crate) fn batch_wakes<R>(f: impl FnOnce() -> R) -> R {
     if !BATCH.get().is_null() {
         return f();
     }
+    let f = || crate::time::defer_disarm(f);
     let mut batch = WakeBatch {
         handle: None,
         tasks: [const { None }; WAKE_BATCH],
@@ -188,7 +190,7 @@ pub(crate) fn batch_wakes<R>(f: impl FnOnce() -> R) -> R {
 #[cfg(target_vendor = "apple")]
 #[inline]
 pub(crate) fn batch_wakes<R>(f: impl FnOnce() -> R) -> R {
-    f()
+    crate::time::defer_disarm(f)
 }
 
 /// Queue `b`'s tasks on their runtime, leaving `b` empty. Wakes the scheduler

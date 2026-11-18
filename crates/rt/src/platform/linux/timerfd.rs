@@ -62,7 +62,17 @@ impl Timer for OsTimer {
 
     fn arm(&self, arm: Arm) {
         // Zero would disarm; fire "now" as 1 ns.
-        let d = (arm.delay + arm.leeway).max(Duration::from_nanos(1));
+        self.set((arm.delay + arm.leeway).max(Duration::from_nanos(1)));
+    }
+
+    fn disarm(&self) {
+        self.set(Duration::ZERO);
+    }
+}
+
+impl OsTimer {
+    /// One-shot expiry after `d`; zero disarms.
+    fn set(&self, d: Duration) {
         let spec = libc::itimerspec {
             it_interval: libc::timespec {
                 tv_sec: 0,

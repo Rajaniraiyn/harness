@@ -636,7 +636,12 @@ fn take_slot(slot: &cell::Cell<Slot>) -> Option<Runnable> {
 /// Run `task` as one worker turn of an async lane of `pool`, then the tasks
 /// it hands over through the LIFO slot (at most [`TURN_BUDGET`]); a leftover
 /// is re-queued on its own scheduler. Never nests (OS callbacks don't).
+/// Alarms left without sleeps are disarmed once, at the end of the turn.
 pub(crate) fn run_turn(task: Runnable, pool: Option<&dyn WorkerPool>) {
+    crate::time::defer_disarm(|| turn(task, pool));
+}
+
+fn turn(task: Runnable, pool: Option<&dyn WorkerPool>) {
     // Erased to 'static for the TLS slot; cleared before `pool`'s borrow ends.
     let pool = pool.map(|p| {
         // SAFETY: only the lifetime changes; read only during this turn.

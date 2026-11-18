@@ -10,14 +10,18 @@
 //! every entry whose deadline passed and re-arms for the next ([`next_alarm`]:
 //! the earliest latest-acceptable instant, which a later deadline with less
 //! leeway can hold); an early OS fire just re-arms. With no entries the driver
-//! stops rearming. Cancellation and Windows timer source switches can leave
-//! pending one-shot callbacks. The stored [`Instant`] is the single source of
-//! truth for "has the deadline passed?".
+//! stops rearming, and dropping the last sleep disarms the alarm, so an idle
+//! process gets no stray callback. That disarm is deferred to the end of the
+//! current worker turn, [`crate::run`] poll or OS callback batch
+//! ([`defer_disarm`]): a timeout
+//! replaced by the next one in the same turn costs no syscall. The stored
+//! [`Instant`] is the single source of truth for "has the deadline passed?".
 //!
 //! Wakers are cloned, dropped and woken outside the shard locks (their code
 //! may touch the driver), and each wake is [`contain`]ed: a panicking waker
 //! costs only its own wake, never the rest of an expiry or the OS callback.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::future::Future;
@@ -161,6 +165,35 @@ pub(crate) static DRIVERS: [Driver; 5] = [
     Driver::new(Qos::UserInteractive),
 ];
 
+thread_local! {
+    /// [`OPEN`] while a [`defer_disarm`] scope runs on this thread, plus a bit
+    /// per driver (`Qos as usize`) whose last sleep was dropped in it.
+    static EMPTIED: Cell<u8> = const { Cell::new(0) };
+}
+
+/// [`EMPTIED`]: a scope is open.
+const OPEN: u8 = 1 << 7;
+
+/// Run `f` (a worker turn, a [`crate::run`] poll, an OS callback), disarming the alarm of
+/// every driver whose last sleep `f` dropped once it returns (or unwinds),
+/// if no sleep came back meanwhile. Outside any scope a drop disarms at once.
+pub(crate) fn defer_disarm<R>(f: impl FnOnce() -> R) -> R {
+    /// Restores the outer scope's bits and disarms this one's.
+    struct Close(u8);
+    impl Drop for Close {
+        fn drop(&mut self) {
+            let emptied = EMPTIED.replace(self.0) & !OPEN;
+            for (i, d) in DRIVERS.iter().enumerate() {
+                if emptied & (1 << i) != 0 {
+                    d.disarm_if_idle();
+                }
+            }
+        }
+    }
+    let _close = Close(EMPTIED.replace(OPEN));
+    f()
+}
+
 /// Origin of the drivers' nanosecond clock.
 fn epoch() -> Instant {
     static EPOCH: OnceLock<Instant> = OnceLock::new();
@@ -284,16 +317,48 @@ impl Driver {
     }
 
     fn remove(&self, shard: usize, key: Key) {
-        let removed = {
+        let (removed, last) = {
             let mut s = self.shard(shard);
             let removed = s.timers.remove(&key);
-            if removed.is_some() && s.timers.is_empty() {
-                self.occupied.fetch_and(!(1 << shard), Ordering::SeqCst);
-            }
-            removed
+            let last = removed.is_some()
+                && s.timers.is_empty()
+                && self.occupied.fetch_and(!(1 << shard), Ordering::SeqCst) == 1 << shard;
+            (removed, last)
         };
         // Outside the lock: a waker's drop may touch the driver.
         drop(removed);
+        if last {
+            let emptied = EMPTIED.get();
+            if emptied & OPEN == 0 {
+                self.disarm_if_idle();
+            } else {
+                // Deferred by class: drivers are the `DRIVERS` statics.
+                EMPTIED.set(emptied | 1 << self.qos as u8);
+            }
+        }
+    }
+
+    /// Cancel the alarm if no sleep is left (the last one was dropped).
+    ///
+    /// Races: an insert sets its shard bit before reading `armed` (both
+    /// `SeqCst`). If this check sees no bit after storing `u64::MAX`, any
+    /// later insert sees `u64::MAX` and arms after the disarm (`arming`
+    /// serializes them); if it sees one, the alarm is left pending and its
+    /// expiry re-arms for the entries as usual.
+    fn disarm_if_idle(&self) {
+        if self.occupied.load(Ordering::SeqCst) != 0 {
+            return;
+        }
+        let _arming = self.arming.lock().expect("rt: timer lock poisoned");
+        if self.armed.load(Ordering::SeqCst) == u64::MAX {
+            return; // never armed, already fired, or already disarmed
+        }
+        self.armed.store(u64::MAX, Ordering::SeqCst);
+        if self.occupied.load(Ordering::SeqCst) == 0
+            && let Some(alarm) = self.alarm.get()
+        {
+            alarm.disarm();
+        }
     }
 
     /// The OS alarm expired: wake every passed deadline, re-arm for the next.
@@ -638,6 +703,30 @@ mod tests {
         assert_eq!(DRIVER.occupied.load(Ordering::SeqCst), 1 << (SHARDS - 1));
         DRIVER.remove(SHARDS - 1, reset);
         assert_eq!(DRIVER.occupied.load(Ordering::SeqCst), 0);
+    }
+
+    /// Dropping the last sleep cancels the alarm (no stray callback), at once
+    /// outside a scope; inside one a sleep re-inserted meanwhile keeps it.
+    #[test]
+    #[cfg_attr(miri, ignore = "OS timers")]
+    fn last_drop_disarms() {
+        static DRIVER: Driver = Driver::new(Qos::Background);
+        let armed = || DRIVER.armed.load(Ordering::SeqCst) != u64::MAX;
+        let now = Instant::now();
+        let far = now + Duration::from_secs(60);
+        let key = DRIVER.insert(0, None, far, now, Waker::noop());
+        assert!(armed(), "first sleep arms");
+        DRIVER.remove(0, key);
+        assert!(!armed(), "last drop disarms");
+        defer_disarm(|| {
+            let key = DRIVER.insert(0, None, far, now, Waker::noop());
+            DRIVER.remove(0, key);
+            assert!(armed(), "deferred to the end of the scope");
+            let key = DRIVER.insert(0, None, far, now, Waker::noop());
+            assert!(armed(), "the next sleep reuses the alarm");
+            DRIVER.remove(0, key);
+        });
+        assert_eq!(EMPTIED.get(), 0, "scope closed");
     }
 
     #[test]

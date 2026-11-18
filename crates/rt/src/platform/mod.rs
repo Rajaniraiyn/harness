@@ -15,8 +15,9 @@
 //!   `Runnable` instead of running it cancels the task.
 //! - [`Timer`] (`OsTimer`): one OS alarm per timer [`Driver`] (process-wide,
 //!   one per [`Qos`], never dropped). `arm` replaces any pending expiry with
-//!   one at `now + Arm::delay`, at most [`Arm::leeway`] late; the backend calls
-//!   [`Driver::fire`] when it expires. Core keeps every sleep in the driver and
+//!   one at `now + Arm::delay`, at most [`Arm::leeway`] late; `disarm` cancels
+//!   it (core calls it once no sleep is left, so an idle process gets no
+//!   callback); the backend calls [`Driver::fire`] when it expires. Core keeps every sleep in the driver and
 //!   re-arms on early fires, so backends need no per-sleep objects or re-check
 //!   loops.
 //! - [`IoSource`] (`OsIo`, `OwnedIo`, `RawIo`): take ownership of an fd /
@@ -70,6 +71,9 @@ pub(crate) trait Timer: Send + Sync + Sized + 'static {
     fn new(driver: &'static Driver, qos: Qos) -> Self;
     /// Replace any pending expiry. Calls are serialized by the driver.
     fn arm(&self, arm: Arm);
+    /// Cancel any pending expiry (a callback already queued may still run).
+    /// Serialized with `arm`.
+    fn disarm(&self);
 }
 
 /// Readiness source for one fd / socket.

@@ -12,20 +12,21 @@
 //!
 //! Callbacks run at high priority on the default pool (they only wake
 //! tasks); the class picks coarse vs precise. Each `arm` sets one of the two
-//! (coarse if arming the precise timer fails); a stale expiry on the other
-//! only makes the driver re-check and re-arm. Both live as long as the
-//! (static) driver.
+//! (coarse if arming the precise timer fails) and, when that switches
+//! source, cancels the other, so no stale expiry fires; `disarm` cancels the
+//! one in use. Both live as long as the (static) driver.
 
 use std::ffi::c_void;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use qos::Qos;
 use windows_sys::Win32::Foundation::FILETIME;
 use windows_sys::Win32::System::Threading::{
-    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateThreadpoolTimer, CreateThreadpoolWait,
-    CreateWaitableTimerExW, PTP_CALLBACK_INSTANCE, PTP_TIMER, PTP_WAIT, SetThreadpoolTimerEx,
-    SetThreadpoolWait, SetWaitableTimerEx, TIMER_ALL_ACCESS,
+    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CancelWaitableTimer, CreateThreadpoolTimer,
+    CreateThreadpoolWait, CreateWaitableTimerExW, PTP_CALLBACK_INSTANCE, PTP_TIMER, PTP_WAIT,
+    SetThreadpoolTimerEx, SetThreadpoolWait, SetWaitableTimerEx, TIMER_ALL_ACCESS,
 };
 
 use super::tpool::callback_env;
@@ -41,6 +42,8 @@ pub(crate) struct OsTimer {
     coarse: PTP_TIMER,
     precise: Option<(PTP_WAIT, OwnedHandle)>,
     qos: Qos,
+    /// The last `arm` used `precise` (the coarse timer is then cancelled).
+    on_precise: AtomicBool,
 }
 
 /// Whether `delay` takes the precise path on a `qos` driver that has one.
@@ -95,6 +98,7 @@ impl Timer for OsTimer {
             coarse,
             precise,
             qos,
+            on_precise: AtomicBool::new(false),
         }
     }
 
@@ -125,6 +129,10 @@ impl Timer for OsTimer {
             if set != 0 {
                 // SAFETY: live wait object and handle; replaces any pending wait.
                 unsafe { SetThreadpoolWait(*wait, timer.as_raw_handle(), std::ptr::null()) };
+                // Calls are serialized by the driver: `Relaxed` suffices.
+                if !self.on_precise.swap(true, Ordering::Relaxed) {
+                    self.cancel_coarse();
+                }
                 return;
             }
             // Not expected on a live timer, but a sleep must never be left
@@ -138,6 +146,33 @@ impl Timer for OsTimer {
         // SAFETY: live timer; one-shot (period 0). The return value only
         // reports whether an expiry was pending.
         unsafe { SetThreadpoolTimerEx(self.coarse, &raw const ft, 0, window_ms) };
+        if self.on_precise.swap(false, Ordering::Relaxed) {
+            self.cancel_precise();
+        }
+    }
+
+    fn disarm(&self) {
+        if self.on_precise.load(Ordering::Relaxed) {
+            self.cancel_precise();
+        } else {
+            self.cancel_coarse();
+        }
+    }
+}
+
+impl OsTimer {
+    fn cancel_coarse(&self) {
+        // SAFETY: live timer; a null due time cancels a pending expiry.
+        unsafe { SetThreadpoolTimerEx(self.coarse, std::ptr::null(), 0, 0) };
+    }
+
+    fn cancel_precise(&self) {
+        if let Some((wait, timer)) = &self.precise {
+            // SAFETY: live wait object; a null handle stops queueing callbacks.
+            unsafe { SetThreadpoolWait(*wait, std::ptr::null_mut(), std::ptr::null()) };
+            // SAFETY: live timer handle; no kernel expiry is left to signal.
+            unsafe { CancelWaitableTimer(timer.as_raw_handle()) };
+        }
     }
 }
 
