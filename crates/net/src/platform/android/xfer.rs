@@ -36,7 +36,7 @@ use crate::altsvc;
 use crate::error::NetError;
 use crate::options::{ClientOptions, HttpVersionPref, NetworkAccess};
 use crate::platform::{Prepared, millis};
-use crate::policy::{self, CustomProxy, ProxyOptions, ProxyUrl, Redirect};
+use crate::policy::{self, CustomProxy, ProxyOptions, ProxyUrl};
 use crate::reactor::{HeadInfo, expected_len};
 use crate::util::try_append_header_bytes;
 
@@ -496,56 +496,31 @@ impl Session {
         to: &str,
     ) -> bool {
         let mut hop = lock(&self.hop);
-        let Some(target) = redirect_target(to) else {
-            self.hooks
-                .on_failure(NetError::Protocol(format!("redirect to {to:?}")));
-            return false;
-        };
-        let req = &hop.req;
-        match policy::redirect(
-            req.redirects,
-            hop.hops,
-            status,
-            &req.method,
-            &req.uri,
-            &target,
-        ) {
-            Redirect::Stop => {
+        let credentials =
+            |h: &HeaderMap| policy::CREDENTIAL_HEADERS.iter().any(|n| h.contains_key(n));
+        let had = credentials(&hop.req.headers);
+        let Hop { req, hops, .. } = &mut *hop;
+        match policy::follow(req, hops, status, Some(to)) {
+            Ok(false) => {
                 self.hooks
                     .respond(status, headers, version, hop.head_info());
                 hop.end = End::Stopped;
                 false
             }
-            Redirect::TooMany => {
-                self.hooks.on_failure(NetError::TooManyRedirects);
+            Err(e) => {
+                self.hooks.on_failure(e);
                 false
             }
-            Redirect::Follow {
-                method,
-                drop_body,
-                strip_credentials,
-            } => {
+            Ok(true) => {
                 // HttpEngine's own follow rewrites the method exactly as the
                 // policy does, but keeps every request header: re-issue when
                 // the next hop needs different credentials or cookies.
-                let carries = strip_credentials
-                    && policy::CREDENTIAL_HEADERS
-                        .iter()
-                        .any(|n| hop.req.headers.contains_key(n));
+                let stripped = had && !credentials(&hop.req.headers);
                 let cookie = self
                     .jar
                     .as_ref()
                     .is_some_and(|j| j.header(env, to).is_some());
-                let native = !carries && !cookie && !hop.sent_cookie;
-                follow(
-                    &mut hop.req,
-                    method,
-                    drop_body,
-                    strip_credentials,
-                    target,
-                    to,
-                );
-                hop.hops += 1;
+                let native = !stripped && !cookie && !hop.sent_cookie;
                 if !native {
                     hop.end = End::Reissue;
                 }
@@ -1111,41 +1086,6 @@ fn wire_headers(
     Ok(out)
 }
 
-/// Absolute `http(s)` redirect target, or `None`.
-fn redirect_target(to: &str) -> Option<Uri> {
-    to.parse::<Uri>()
-        .ok()
-        .filter(|u| matches!(u.scheme_str(), Some("http" | "https")) && u.host().is_some())
-}
-
-/// Apply a followed hop to `req` (see [`Redirect::Follow`]).
-#[expect(
-    clippy::fn_params_excessive_bools,
-    reason = "the fields of Redirect::Follow"
-)]
-fn follow(
-    req: &mut Prepared,
-    method: Method,
-    drop_body: bool,
-    strip_credentials: bool,
-    target: Uri,
-    to: &str,
-) {
-    req.method = method;
-    if drop_body {
-        req.body = None;
-        req.headers.remove(header::CONTENT_TYPE);
-        req.headers.remove(header::CONTENT_LENGTH);
-    }
-    if strip_credentials {
-        for name in &policy::CREDENTIAL_HEADERS {
-            req.headers.remove(name);
-        }
-    }
-    req.uri = target;
-    to.clone_into(&mut req.url);
-}
-
 // ---------------------------------------------------------------------------
 // Cookies
 // ---------------------------------------------------------------------------
@@ -1380,8 +1320,8 @@ fn open_connection(
         if hooks.is_closed() {
             break Err(NetError::Cancelled);
         }
-        match connection_hop(env, &mut req, hops, options, network, jar, hooks) {
-            Ok(true) => hops += 1,
+        match connection_hop(env, &mut req, &mut hops, options, network, jar, hooks) {
+            Ok(true) => {}
             Ok(false) => break Ok(()),
             Err(e) => break Err(e),
         }
@@ -1409,7 +1349,7 @@ fn open_connection(
 fn connection_hop(
     env: &mut Env<'_>,
     req: &mut Prepared,
-    hops: u32,
+    hops: &mut u32,
     options: &ClientOptions,
     network: Option<&JObject<'_>>,
     jar: Option<&Jar>,
@@ -1493,7 +1433,7 @@ fn run_hop<'a>(
     env: &mut Env<'a>,
     conn: &JObject<'_>,
     req: &mut Prepared,
-    hops: u32,
+    hops: &mut u32,
     jar: Option<&Jar>,
     hooks: &TransferHooks,
     stream: &mut JObject<'a>,
@@ -1628,37 +1568,21 @@ fn run_hop<'a>(
         jar.store(env, &req.url, &headers);
     }
 
-    if (300..400).contains(&code)
-        && let Some(location) = headers.get(header::LOCATION).and_then(|l| l.to_str().ok())
-    {
-        let to = resolve(env, conn, location)?;
-        let target = redirect_target(&to)
-            .ok_or_else(|| NetError::Protocol(format!("redirect to {to:?}")))?;
-        match policy::redirect(req.redirects, hops, status, &req.method, &req.uri, &target) {
-            Redirect::Stop => {}
-            Redirect::TooMany => return Err(NetError::TooManyRedirects),
-            Redirect::Follow {
-                method,
-                drop_body,
-                strip_credentials,
-            } => {
-                // Opened only to be closed: returns the connection to the pool.
-                if let Ok(s) = env
-                    .call_method(
-                        conn,
-                        jni_str!("getInputStream"),
-                        jni_sig!(() -> java.io.InputStream),
-                        &[],
-                    )
-                    .and_then(jni::JValueOwned::l)
-                {
-                    *stream = s;
-                }
-                clear_exception(env);
-                follow(req, method, drop_body, strip_credentials, target, &to);
-                return Ok(true);
-            }
+    if policy::follow(req, hops, status, policy::location(&headers))? {
+        // Opened only to be closed: returns the connection to the pool.
+        if let Ok(s) = env
+            .call_method(
+                conn,
+                jni_str!("getInputStream"),
+                jni_sig!(() -> java.io.InputStream),
+                &[],
+            )
+            .and_then(jni::JValueOwned::l)
+        {
+            *stream = s;
         }
+        clear_exception(env);
+        return Ok(true);
     }
 
     // `HttpURLConnection` decodes only the gzip it asked for itself, and
@@ -1670,7 +1594,7 @@ fn run_hop<'a>(
         .and_then(|n| usize::try_from(n).ok())
         .map_or(READ_BUF, |n| n.clamp(1, READ_BUF));
     let info = HeadInfo {
-        url: (hops > 0).then(|| req.uri.clone()),
+        url: (*hops > 0).then(|| req.uri.clone()),
         decoded: Some(false),
     };
     hooks.respond(status, headers, version, info);
@@ -1722,31 +1646,6 @@ fn run_hop<'a>(
         }
     }
     Ok(false)
-}
-
-/// `Location` resolved against the connection's URL (`new URL(base, spec)`).
-fn resolve(env: &mut Env<'_>, conn: &JObject<'_>, location: &str) -> Result<String, NetError> {
-    let r = (|| -> Result<String, jni::errors::Error> {
-        let base = env
-            .call_method(conn, jni_str!("getURL"), jni_sig!(() -> java.net.URL), &[])?
-            .l()?;
-        let spec = env.new_string(location)?;
-        let url = env.new_object(
-            jni_str!("java/net/URL"),
-            jni_sig!((java.net.URL, java.lang.String) -> void),
-            &[JValue::from(&base), JValue::from(&spec)],
-        )?;
-        let s = env
-            .call_method(
-                &url,
-                jni_str!("toString"),
-                jni_sig!(() -> java.lang.String),
-                &[],
-            )?
-            .l()?;
-        env.cast_local::<JString<'_>>(s)?.try_to_string(env)
-    })();
-    r.map_err(|e| jerr(env, e))
 }
 
 // ---------------------------------------------------------------------------

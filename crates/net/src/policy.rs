@@ -150,35 +150,186 @@ pub(crate) fn origin_key(uri: &Uri) -> Option<Box<str>> {
     Some(key.into_boxed_str())
 }
 
-/// Absolute target of a `Location` value relative to `base` (RFC 3986
-/// §5.2 without dot-segment removal; the fragment is dropped).
+/// Headers describing a request body, dropped with it when a redirect
+/// rewrites the method to `GET`.
 #[cfg_attr(
-    not(any(windows, test)),
+    all(target_os = "linux", not(target_os = "android"), not(test)),
+    expect(dead_code, reason = "curl rewrites the request itself")
+)]
+pub(crate) const BODY_HEADERS: [http::HeaderName; 5] = [
+    http::header::CONTENT_TYPE,
+    http::header::CONTENT_LENGTH,
+    http::header::CONTENT_ENCODING,
+    http::header::CONTENT_LANGUAGE,
+    http::header::CONTENT_LOCATION,
+];
+
+/// Follow one redirect of `req` (`hops` = redirects already followed) per
+/// [`redirect`]: `Ok(true)` = `req` now targets `location` resolved against
+/// it ([`target`]), with method / body / body headers / credentials
+/// rewritten and `hops` incremented; `Ok(false)` = deliver the response
+/// (not a followable redirect, or no usable `Location`).
+///
+/// # Errors
+/// [`NetError::TooManyRedirects`].
+#[cfg_attr(
+    not(any(windows, target_os = "android", test)),
     expect(
         dead_code,
-        reason = "only WinHTTP's per-origin proxy mode follows by hand"
+        reason = "NSURLSession and curl follow redirects themselves"
     )
 )]
-pub(crate) fn resolve_location(base: &Uri, location: &str) -> Option<Uri> {
-    let loc = location.trim();
-    let loc = loc.split_once('#').map_or(loc, |(l, _)| l);
-    if crate::has_scheme(loc) {
-        return loc.parse().ok();
+pub(crate) fn follow(
+    req: &mut crate::platform::Prepared,
+    hops: &mut u32,
+    status: u16,
+    location: Option<&str>,
+) -> Result<bool, NetError> {
+    let Some(next) = location.and_then(|l| target(&req.uri, l)) else {
+        return Ok(false);
+    };
+    let (method, drop_body, strip_credentials) =
+        match redirect(req.redirects, *hops, status, &req.method, &req.uri, &next) {
+            Redirect::Stop => return Ok(false),
+            Redirect::TooMany => return Err(NetError::TooManyRedirects),
+            Redirect::Follow {
+                method,
+                drop_body,
+                strip_credentials,
+            } => (method, drop_body, strip_credentials),
+        };
+    if drop_body {
+        req.body = None;
+        for h in &BODY_HEADERS {
+            req.headers.remove(h);
+        }
+    }
+    if strip_credentials {
+        for h in &CREDENTIAL_HEADERS {
+            req.headers.remove(h);
+        }
+    }
+    req.method = method;
+    req.url = next.to_string();
+    req.uri = next;
+    *hops += 1;
+    Ok(true)
+}
+
+/// A response's `Location` value, when it is text.
+#[cfg_attr(
+    not(any(windows, target_os = "android", test)),
+    expect(
+        dead_code,
+        reason = "NSURLSession and curl follow redirects themselves"
+    )
+)]
+pub(crate) fn location(headers: &HeaderMap) -> Option<&str> {
+    headers.get(http::header::LOCATION)?.to_str().ok()
+}
+
+/// The absolute URL a `Location` value points to from `base` (RFC 3986
+/// §5.2, fragment dropped), when its scheme fits `base`'s: `http(s)` for
+/// HTTP, `ws(s)` for a WebSocket upgrade (an `http(s)` target maps onto it).
+#[cfg_attr(
+    not(any(windows, target_os = "android", test)),
+    expect(
+        dead_code,
+        reason = "NSURLSession and curl follow redirects themselves"
+    )
+)]
+pub(crate) fn target(base: &Uri, location: &str) -> Option<Uri> {
+    let next = resolve_reference(base, location.trim())?;
+    let ws = matches!(base.scheme_str(), Some("ws" | "wss"));
+    let scheme = match (next.scheme_str()?, ws) {
+        ("http" | "https", false) | ("ws" | "wss", true) => return Some(next),
+        ("http", true) => "ws",
+        ("https", true) => "wss",
+        _ => return None,
+    };
+    let mut parts = next.into_parts();
+    parts.scheme = Some(scheme.parse().ok()?);
+    Uri::from_parts(parts).ok()
+}
+
+/// RFC 3986 §5.2 resolution of `reference` against `base` (fragment dropped).
+#[cfg_attr(
+    not(any(windows, target_os = "android", test)),
+    expect(
+        dead_code,
+        reason = "NSURLSession and curl follow redirects themselves"
+    )
+)]
+fn resolve_reference(base: &Uri, reference: &str) -> Option<Uri> {
+    let reference = reference.split('#').next().unwrap_or("");
+    if crate::has_scheme(reference) {
+        return reference.parse().ok();
     }
     let scheme = base.scheme_str()?;
     let authority = base.authority()?.as_str();
-    let url = if let Some(rest) = loc.strip_prefix("//") {
+    let out = if let Some(rest) = reference.strip_prefix("//") {
         format!("{scheme}://{rest}")
-    } else if loc.starts_with('/') {
-        format!("{scheme}://{authority}{loc}")
-    } else if loc.is_empty() || loc.starts_with('?') {
-        format!("{scheme}://{authority}{}{loc}", base.path())
     } else {
-        let path = base.path();
-        let dir = &path[..path.rfind('/').map_or(0, |i| i + 1)];
-        format!("{scheme}://{authority}{dir}{loc}")
+        let base_path = base.path();
+        let (path, query) = match reference.split_once('?') {
+            Some((p, q)) => (p, Some(q)),
+            None => (reference, None),
+        };
+        let merged = if path.is_empty() {
+            base_path.to_owned()
+        } else if path.starts_with('/') {
+            path.to_owned()
+        } else {
+            let dir = base_path.rfind('/').map_or("/", |i| &base_path[..=i]);
+            format!("{dir}{path}")
+        };
+        let mut s = format!("{scheme}://{authority}{}", remove_dot_segments(&merged));
+        // An empty reference keeps the base query.
+        if let Some(q) = query.or_else(|| if path.is_empty() { base.query() } else { None }) {
+            s.push('?');
+            s.push_str(q);
+        }
+        s
     };
-    url.parse().ok()
+    out.parse().ok()
+}
+
+/// RFC 3986 §5.2.4.
+#[cfg_attr(
+    not(any(windows, target_os = "android", test)),
+    expect(
+        dead_code,
+        reason = "NSURLSession and curl follow redirects themselves"
+    )
+)]
+fn remove_dot_segments(path: &str) -> String {
+    let mut out: Vec<&str> = Vec::new();
+    let segments: Vec<&str> = path.split('/').collect();
+    let last = segments.len().saturating_sub(1);
+    for (i, seg) in segments.iter().enumerate() {
+        match *seg {
+            "." => {
+                if i == last {
+                    out.push("");
+                }
+            }
+            ".." => {
+                if out.len() > 1 {
+                    out.pop();
+                }
+                if i == last {
+                    out.push("");
+                }
+            }
+            s => out.push(s),
+        }
+    }
+    let joined = out.join("/");
+    if joined.starts_with('/') {
+        joined
+    } else {
+        format!("/{joined}")
+    }
 }
 
 /// Remove `Content-Encoding` / `Content-Length` after the stack decoded the
@@ -423,7 +574,7 @@ mod tests {
     #[test]
     fn location_resolution() {
         let base = uri("https://a.example:8443/dir/page?q=1");
-        let r = |l: &str| resolve_location(&base, l).map(|u| u.to_string());
+        let r = |l: &str| target(&base, l).map(|u| u.to_string());
         assert_eq!(r("http://b/x").as_deref(), Some("http://b/x"));
         assert_eq!(r("//c/y").as_deref(), Some("https://c/y"));
         assert_eq!(r("/z#frag").as_deref(), Some("https://a.example:8443/z"));
@@ -435,6 +586,41 @@ mod tests {
             r("?p=2").as_deref(),
             Some("https://a.example:8443/dir/page?p=2")
         );
+        assert_eq!(r("ws://a.example/"), None, "ws target for an http request");
+        assert_eq!(r("ftp://a.example/"), None);
+    }
+
+    #[test]
+    fn resolves_references() {
+        let base = uri("https://a.example/b/c/d?q");
+        let r = |s: &str| resolve_reference(&base, s).map(|u| u.to_string());
+        assert_eq!(r("g").as_deref(), Some("https://a.example/b/c/g"));
+        assert_eq!(r("/g?x=1").as_deref(), Some("https://a.example/g?x=1"));
+        assert_eq!(
+            r("//other.example/p").as_deref(),
+            Some("https://other.example/p")
+        );
+        assert_eq!(r("../g").as_deref(), Some("https://a.example/b/g"));
+        assert_eq!(r("./").as_deref(), Some("https://a.example/b/c/"));
+        assert_eq!(r("?y").as_deref(), Some("https://a.example/b/c/d?y"));
+        assert_eq!(r("").as_deref(), Some("https://a.example/b/c/d?q"));
+        assert_eq!(r("http://x.example/").as_deref(), Some("http://x.example/"));
+        assert_eq!(r("../../../g").as_deref(), Some("https://a.example/g"));
+    }
+
+    #[test]
+    fn websocket_targets() {
+        let f = |s: &str| target(&uri("wss://b.example/"), s).map(|u| u.to_string());
+        assert_eq!(
+            f("https://a.example/p?q").as_deref(),
+            Some("wss://a.example/p?q")
+        );
+        assert_eq!(
+            f("http://a.example:8080/").as_deref(),
+            Some("ws://a.example:8080/")
+        );
+        assert_eq!(f("ws://a.example/").as_deref(), Some("ws://a.example/"));
+        assert_eq!(f("ftp://a.example/"), None);
     }
 
     #[test]

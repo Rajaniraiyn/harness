@@ -25,7 +25,10 @@ mod h2;
 mod hpack;
 mod inflate;
 mod pool;
-#[cfg(feature = "bcrypt-records")]
+#[expect(
+    dead_code,
+    reason = "option B's full API; the Record seam uses a subset"
+)]
 mod record_bcrypt;
 mod stream;
 mod tcp;
@@ -41,7 +44,7 @@ use std::time::{Duration, Instant};
 
 use atomic_waker::AtomicWaker;
 use bytes::Buf;
-use http::{HeaderMap, StatusCode, Uri, Version, header};
+use http::{HeaderMap, StatusCode, Version, header};
 
 use self::h1::{BodyDecoder, Framing, Step};
 use self::h2::H2Conn;
@@ -54,7 +57,7 @@ use super::{Origin, WinHttp};
 use crate::error::{NetError, TimeoutPhase};
 use crate::options::{Autologon, ClientOptions, HttpVersionPref, TlsRecords};
 use crate::platform::Prepared;
-use crate::policy::{self, CREDENTIAL_HEADERS, ProxyOptions, Redirect};
+use crate::policy::{self, ProxyOptions};
 use crate::reactor::{BodyControl, ChunkSender, HeadInfo};
 use crate::response::Head;
 use crate::util::within;
@@ -589,14 +592,6 @@ fn windows_auth_challenge(status: u16, headers: &HeaderMap) -> bool {
     })
 }
 
-/// Headers describing a request body (dropped with it on a GET rewrite).
-const BODY_HEADERS: [header::HeaderName; 4] = [
-    header::CONTENT_TYPE,
-    header::CONTENT_ENCODING,
-    header::CONTENT_LANGUAGE,
-    header::CONTENT_LOCATION,
-];
-
 /// How a final response head arrived.
 #[expect(
     clippy::large_enum_variant,
@@ -707,7 +702,7 @@ async fn exchange(
         }
         let (status, headers, got) = request_once(shared, &req, &origin, flow, &mut timer).await?;
 
-        if follow(&mut req, &mut hops, status, &headers)? {
+        if policy::follow(&mut req, &mut hops, status, policy::location(&headers))? {
             if let Got::H1 {
                 mut conn,
                 framing,
@@ -774,146 +769,6 @@ async fn exchange(
     }
 }
 
-/// Apply the client's redirect policy to a response: `true` = `req` now
-/// targets the next hop (method / body / credentials rewritten per
-/// [`policy::redirect`]). A WebSocket upgrade keeps `ws(s)`.
-fn follow(
-    req: &mut Prepared,
-    hops: &mut u32,
-    status: u16,
-    headers: &HeaderMap,
-) -> Result<bool, NetError> {
-    let Some(next) = redirect_target(req, status, headers) else {
-        return Ok(false);
-    };
-    let (method, drop_body, strip_credentials) =
-        match policy::redirect(req.redirects, *hops, status, &req.method, &req.uri, &next) {
-            Redirect::TooMany => return Err(NetError::TooManyRedirects),
-            Redirect::Stop => return Ok(false),
-            Redirect::Follow {
-                method,
-                drop_body,
-                strip_credentials,
-            } => (method, drop_body, strip_credentials),
-        };
-    if drop_body {
-        req.body = None;
-        for h in &BODY_HEADERS {
-            req.headers.remove(h);
-        }
-    }
-    if strip_credentials {
-        for h in &CREDENTIAL_HEADERS {
-            req.headers.remove(h);
-        }
-    }
-    req.method = method;
-    req.url = next.to_string();
-    req.uri = next;
-    *hops += 1;
-    Ok(true)
-}
-
-/// The absolute URL a 3xx points to, when it is one we can follow
-/// (`http(s)` for a WebSocket upgrade maps to `ws(s)`).
-fn redirect_target(req: &Prepared, status: u16, headers: &HeaderMap) -> Option<Uri> {
-    if !matches!(status, 301 | 302 | 303 | 307 | 308) || !req.redirects.follows() {
-        return None;
-    }
-    let loc = headers.get(header::LOCATION)?.to_str().ok()?;
-    let next = resolve_reference(&req.uri, loc.trim())?;
-    followable(next, &req.uri)
-}
-
-/// `next` when its scheme fits a request for `from` (a WebSocket upgrade
-/// maps `http(s)` to `ws(s)`).
-fn followable(next: Uri, from: &Uri) -> Option<Uri> {
-    let ws = matches!(from.scheme_str(), Some("ws" | "wss"));
-    let scheme = match (next.scheme_str()?, ws) {
-        ("http" | "https", false) | ("ws" | "wss", true) => return Some(next),
-        ("http", true) => "ws",
-        ("https", true) => "wss",
-        _ => return None,
-    };
-    let mut parts = next.into_parts();
-    parts.scheme = Some(scheme.parse().ok()?);
-    Uri::from_parts(parts).ok()
-}
-
-/// RFC 3986 §5.2 reference resolution of `reference` against `base`.
-fn resolve_reference(base: &Uri, reference: &str) -> Option<Uri> {
-    if crate::has_scheme(reference) {
-        return reference.parse().ok();
-    }
-    let scheme = base.scheme_str()?;
-    let authority = base.authority()?.as_str();
-    let reference = reference.split('#').next().unwrap_or("");
-    let out = if let Some(rest) = reference.strip_prefix("//") {
-        format!("{scheme}://{rest}")
-    } else {
-        let base_path = base.path();
-        let (path, query) = match reference.split_once('?') {
-            Some((p, q)) => (p, Some(q)),
-            None => (reference, None),
-        };
-        let merged = if path.is_empty() {
-            base_path.to_owned()
-        } else if path.starts_with('/') {
-            path.to_owned()
-        } else {
-            let dir = base_path.rfind('/').map_or("/", |i| &base_path[..=i]);
-            format!("{dir}{path}")
-        };
-        let mut s = format!("{scheme}://{authority}{}", remove_dot_segments(&merged));
-        match (query, path.is_empty()) {
-            (Some(q), _) => {
-                s.push('?');
-                s.push_str(q);
-            }
-            (None, true) => {
-                if let Some(q) = base.query() {
-                    s.push('?');
-                    s.push_str(q);
-                }
-            }
-            (None, false) => {}
-        }
-        s
-    };
-    out.parse().ok()
-}
-
-/// RFC 3986 §5.2.4.
-fn remove_dot_segments(path: &str) -> String {
-    let mut out: Vec<&str> = Vec::new();
-    let segments: Vec<&str> = path.split('/').collect();
-    let last = segments.len().saturating_sub(1);
-    for (i, seg) in segments.iter().enumerate() {
-        match *seg {
-            "." => {
-                if i == last {
-                    out.push("");
-                }
-            }
-            ".." => {
-                if out.len() > 1 {
-                    out.pop();
-                }
-                if i == last {
-                    out.push("");
-                }
-            }
-            s => out.push(s),
-        }
-    }
-    let joined = out.join("/");
-    if joined.starts_with('/') {
-        joined
-    } else {
-        format!("/{joined}")
-    }
-}
-
 const _: () = {
     const fn send_sync<T: Send + Sync>() {}
     send_sync::<Native>();
@@ -922,47 +777,6 @@ const _: () = {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn resolves_references() {
-        let base: Uri = "https://a.example/b/c/d?q".parse().expect("uri");
-        let r = |s: &str| resolve_reference(&base, s).map(|u| u.to_string());
-        assert_eq!(r("g").as_deref(), Some("https://a.example/b/c/g"));
-        assert_eq!(r("/g?x=1").as_deref(), Some("https://a.example/g?x=1"));
-        assert_eq!(
-            r("//other.example/p").as_deref(),
-            Some("https://other.example/p")
-        );
-        assert_eq!(r("../g").as_deref(), Some("https://a.example/b/g"));
-        assert_eq!(r("./").as_deref(), Some("https://a.example/b/c/"));
-        assert_eq!(r("?y").as_deref(), Some("https://a.example/b/c/d?y"));
-        assert_eq!(r("").as_deref(), Some("https://a.example/b/c/d?q"));
-        assert_eq!(r("http://x.example/").as_deref(), Some("http://x.example/"));
-        assert_eq!(r("../../../g").as_deref(), Some("https://a.example/g"));
-    }
-
-    #[test]
-    fn followable_schemes() {
-        let f = |s: &str, from: &str| {
-            followable(s.parse().expect("uri"), &from.parse().expect("uri")).map(|u| u.to_string())
-        };
-        let (h, w) = ("https://b.example/", "wss://b.example/");
-        assert_eq!(
-            f("https://a.example/p?q", h).as_deref(),
-            Some("https://a.example/p?q")
-        );
-        assert_eq!(
-            f("https://a.example/p?q", w).as_deref(),
-            Some("wss://a.example/p?q")
-        );
-        assert_eq!(
-            f("http://a.example:8080/", w).as_deref(),
-            Some("ws://a.example:8080/")
-        );
-        assert_eq!(f("ws://a.example/", w).as_deref(), Some("ws://a.example/"));
-        assert_eq!(f("ws://a.example/", h), None);
-        assert_eq!(f("ftp://a.example/", w), None);
-    }
 
     #[test]
     fn detects_windows_auth() {

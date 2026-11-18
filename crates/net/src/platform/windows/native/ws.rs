@@ -29,6 +29,7 @@ use super::stream::Conn;
 use super::{Flow, IdleTimer, Shared, h1, send_and_read_head};
 use crate::error::{NetError, TimeoutPhase};
 use crate::platform::Prepared;
+use crate::policy;
 use crate::ws::WsMessage;
 
 const GUID: &[u8] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
@@ -308,7 +309,8 @@ pub(super) async fn connect(
             return Ok(NativeWebSocket::new(conn, shared.options.max_ws_message));
         }
         // Redirects of the upgrade follow the client policy (scheme kept ws(s)).
-        if super::follow(&mut req, &mut hops, head.status, &head.headers)? {
+        let location = policy::location(&head.headers);
+        if policy::follow(&mut req, &mut hops, head.status, location)? {
             continue;
         }
         return Err(NetError::Protocol(format!(

@@ -318,13 +318,13 @@ fn redirect_request(
             next.setHTTPMethod(&NSString::from_str(method.as_str()));
             if drop_body {
                 next.setHTTPBody(None);
-                next.setValue_forHTTPHeaderField(None, ns_string!("Content-Type"));
-                next.setValue_forHTTPHeaderField(None, ns_string!("Content-Length"));
             }
-            if strip_credentials {
-                for name in policy::CREDENTIAL_HEADERS {
-                    next.setValue_forHTTPHeaderField(None, &NSString::from_str(name.as_str()));
-                }
+            let body = policy::BODY_HEADERS.iter().filter(|_| drop_body);
+            let credentials = policy::CREDENTIAL_HEADERS
+                .iter()
+                .filter(|_| strip_credentials);
+            for name in body.chain(credentials) {
+                next.setValue_forHTTPHeaderField(None, &NSString::from_str(name.as_str()));
             }
             *hop = Hop {
                 count: hop.count + 1,

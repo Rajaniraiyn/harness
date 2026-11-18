@@ -30,7 +30,7 @@ use super::{Opened, Origin, RedirectMode, Route, Session, open_request};
 use crate::error::{NetError, TimeoutPhase};
 use crate::options::ClientOptions;
 use crate::platform::Prepared;
-use crate::policy::{self, CREDENTIAL_HEADERS, Redirect};
+use crate::policy;
 use crate::reactor::{BodyControl, ChunkSender, HeadInfo};
 use crate::response::Head;
 
@@ -430,55 +430,29 @@ impl Transfer {
         let Some((via, _)) = &self.via else {
             return Some(req);
         };
-        let next = head
-            .headers
-            .get(http::header::LOCATION)
-            .and_then(|l| l.to_str().ok())
-            .and_then(|l| policy::resolve_location(&req.uri, l))
-            .filter(|u| matches!(u.scheme_str(), Some("http" | "https")));
-        let Some(next) = next else { return Some(req) };
-        let hop = policy::redirect(
-            req.redirects,
-            via.redirects,
-            head.status.as_u16(),
-            &req.method,
-            &req.uri,
-            &next,
-        );
-        let (method, drop_body, strip) = match hop {
-            Redirect::Stop => return Some(req),
-            Redirect::TooMany => {
-                self.fail(NetError::TooManyRedirects);
+        let Some(proxies) = &self.session.1.proxies else {
+            return Some(req);
+        };
+        let mut redirects = via.redirects;
+        let location = policy::location(&head.headers);
+        match policy::follow(&mut req, &mut redirects, head.status.as_u16(), location) {
+            Ok(false) => return Some(req),
+            Ok(true) => {}
+            Err(e) => {
+                self.fail(e);
                 return None;
             }
-            Redirect::Follow {
-                method,
-                drop_body,
-                strip_credentials,
-            } => (method, drop_body, strip_credentials),
-        };
-        let (Some(origin), Some(proxies)) = (Origin::of(&next), &self.session.1.proxies) else {
-            return Some(req);
+        }
+        let Some(origin) = Origin::of(&req.uri) else {
+            self.fail(NetError::Protocol(format!("redirect to {}", req.url)));
+            return None;
         };
         if !self.mark_done() {
             return None;
         }
         self.gate.close();
-        if strip {
-            for name in &CREDENTIAL_HEADERS {
-                req.headers.remove(name);
-            }
-        }
-        if drop_body {
-            req.body = None;
-            req.headers.remove(http::header::CONTENT_TYPE);
-            req.headers.remove(http::header::CONTENT_LENGTH);
-        }
-        req.method = method;
-        req.url = next.to_string();
-        req.uri = next;
         let (session, options) = (Arc::clone(&self.session.1), Arc::clone(&via.options));
-        let (body_tx, redirects) = (self.body_tx.clone(), via.redirects + 1);
+        let body_tx = self.body_tx.clone();
         proxies.route(&self.session.1, &origin, move |route| {
             start_route(&session, &options, req, &body_tx, route, 0, redirects);
         });
