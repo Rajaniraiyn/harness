@@ -1,11 +1,14 @@
-//! Driver: hosts the local HTTP + HTTPS server, builds `reqwest-native/`, runs every
-//! (system, scenario) in a fresh process `BENCH_RUNS` times (interleaved), and prints /
-//! writes the median table.
+//! Driver: hosts the local HTTP + HTTPS server, builds the side workspaces (own feature
+//! resolution, so heavy or conflicting deps stay isolated), runs every (system, scenario)
+//! in a fresh process `BENCH_RUNS` times (interleaved), and prints / writes the median table.
+//! Run: `cargo build --release --bins && target/release/bench` (`cargo run` builds only
+//! the driver, not the systems under test).
 //!
 //! Env: `BENCH_RUNS` (5), `BENCH_SCALE` (1.0), `BENCH_IDLE_SECS` (10),
 //! `BENCH_INTERNET=1` adds a real-internet TTFB against `https://example.com`,
-//! `BENCH_ONLY=a,b,...` keeps what any token names: whole groups (`rt`, `net`, `startup`),
-//! scenarios (`tls_seq`) and / or systems (`winhttp-raw`); a trailing `*` matches a prefix.
+//! `BENCH_ONLY=a,b,...` keeps what any token names: whole groups (`rt`, `net`, `ws`,
+//! `startup`), scenarios (`tls_seq`) and / or systems (`winhttp-raw`); a trailing `*`
+//! matches a prefix. `BENCH_OUT=file.md` writes the table there instead of `RESULTS.md`.
 
 #![expect(
     clippy::print_stdout,
@@ -13,6 +16,7 @@
     reason = "driver CLI output"
 )]
 
+mod h3;
 mod server;
 
 use std::collections::BTreeMap;
@@ -24,12 +28,27 @@ use std::time::{Duration, Instant, SystemTime};
 /// One column: a binary plus an optional flavor argument.
 struct System {
     label: &'static str,
+    /// Binary next to the driver, or `bun` (runs `js/fetch.mjs`).
     bin: &'static str,
     flavor: &'static str,
+    /// A floor or non-Rust reference: shown (marked `*`), never the "best other".
+    control: bool,
 }
 
 const fn sys(label: &'static str, bin: &'static str, flavor: &'static str) -> System {
-    System { label, bin, flavor }
+    System {
+        label,
+        bin,
+        flavor,
+        control: false,
+    }
+}
+
+const fn control(label: &'static str, bin: &'static str, flavor: &'static str) -> System {
+    System {
+        control: true,
+        ..sys(label, bin, flavor)
+    }
 }
 
 struct Group {
@@ -42,8 +61,28 @@ struct Group {
 /// `metric → per-run values` for one (system, scenario).
 type Samples = BTreeMap<String, Vec<f64>>;
 
-/// Baselines with no WebSocket client (`ws` rows are ours only).
-const NO_WS: &[&str] = &["reqwest", "reqwest-native", "ureq", "winhttp-raw"];
+/// `BENCH_ONLY` tokens that select whole groups.
+const GROUPS: &[&str] = &["rt", "net", "ws", "h3", "startup"];
+
+/// Side workspaces (dir under `bench/`, binaries) built and copied next to the driver.
+const SIDE: &[(&str, &[&str])] = &[
+    ("reqwest-native", &["bench-reqwest-native"]),
+    ("compio", &["bench-compio", "bench-cyper"]),
+    ("isahc", &["bench-isahc"]),
+    ("nyquest", &["bench-nyquest", "bench-nyquest-winhttp"]),
+    ("h3", &["bench-h3-server", "bench-quinn", "bench-reqwest-h3"]),
+    // MsQuic via the SChannel `msquic.dll` .NET ships (loaded at runtime; see msquic/vendor).
+    #[cfg(windows)]
+    ("msquic", &["bench-msquic"]),
+    #[cfg(target_os = "linux")]
+    ("linux", &["bench-monoio", "bench-glommio"]),
+];
+
+/// Child exit code for "scenario not supported" (`bench::unsupported`).
+const UNSUPPORTED: i32 = 2;
+
+/// Single-threaded runtimes: `cpu` (core usage) says nothing about them.
+const SINGLE_THREADED: &[&str] = &["tokio-ct", "compio", "pollster", "monoio", "glommio"];
 
 fn main() {
     let runs = env_num("BENCH_RUNS", 5);
@@ -57,7 +96,7 @@ fn main() {
     let group = |name: &str| only.iter().any(|t| t == name);
     let hit = |name: &str| {
         only.iter()
-            .filter(|t| !["rt", "net", "startup"].contains(&t.as_str()))
+            .filter(|t| !GROUPS.contains(&t.as_str()))
             .any(|t| {
                 t.strip_suffix('*')
                     .map_or(t == name, |p| name.starts_with(p))
@@ -68,12 +107,13 @@ fn main() {
         .parent()
         .expect("exe dir")
         .to_path_buf();
-    build_reqwest_native(&dir);
+    build_side(&dir);
     let (base, tls_base) = server::start();
-    let groups = groups(runs);
+    let h3 = h3::Bases::start(&dir);
+    let t_all = Instant::now();
 
     let mut md = header(runs);
-    for mut g in groups {
+    for mut g in groups(runs) {
         // Tokens naming this group's scenarios / systems narrow it; a group nothing names is skipped.
         let names_scenario = g.scenarios.iter().any(|s| hit(s.0));
         let names_system = g.systems.iter().any(|s| hit(s.label));
@@ -85,11 +125,12 @@ fn main() {
         let _ = writeln!(md, "\n## {}\n", g.name);
         table_head(&mut md, &g.systems);
         for &(scenario, skip, runs_override) in &g.scenarios {
-            let arg = |s: &System| match (g.name, scenario) {
-                ("net", "ttfb") => "https://example.com".to_owned(),
-                ("net", _) if scenario.starts_with("tls_") => tls_base.clone(),
-                ("net", _) => base.clone(),
-                _ => s.flavor.to_owned(),
+            let arg = match (g.name, scenario) {
+                ("rt", _) => "",
+                ("h3", _) => h3.arg(scenario),
+                (_, "ttfb") => "https://example.com",
+                _ if scenario.starts_with("tls_") => &tls_base,
+                _ => &base,
             };
             let mut cols: Vec<Option<Samples>> = g
                 .systems
@@ -100,7 +141,7 @@ fn main() {
                 for (s, col) in g.systems.iter().zip(&mut cols) {
                     let Some(samples) = col else { continue };
                     eprintln!("{} {scenario}", s.label);
-                    match run_child(&dir, s.bin, scenario, &arg(s)) {
+                    match run_child(&dir, s, scenario, arg) {
                         Ok((out, wall_ms)) => {
                             if scenario.ends_with("cold") {
                                 samples
@@ -113,7 +154,7 @@ fn main() {
                             }
                         }
                         Err(e) => {
-                            eprintln!("  FAILED: {e}");
+                            eprintln!("  {e}");
                             *col = None;
                         }
                     }
@@ -125,16 +166,42 @@ fn main() {
     if only.is_empty() || group("startup") {
         startup(&mut md, &dir, &base);
     }
+    let _ = writeln!(
+        md,
+        "\nTotal bench time: {:.1} min.",
+        t_all.elapsed().as_secs_f64() / 60.0
+    );
     md.push_str(LEGEND);
+    md.push_str(h3::LEGEND);
     print!("{md}");
-    let out = Path::new(env!("CARGO_MANIFEST_DIR")).join("RESULTS.md");
+    // `BENCH_OUT` (relative to `bench/`): keep a partial run from replacing RESULTS.md.
+    let out = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join(std::env::var_os("BENCH_OUT").unwrap_or_else(|| "RESULTS.md".into()));
     std::fs::write(&out, &md).expect("write RESULTS.md");
     eprintln!("wrote {}", out.display());
 }
 
-/// The `rt` and `net` groups (`net` scenarios depend on `BENCH_INTERNET` and the OS).
-fn groups(runs: usize) -> [Group; 2] {
+/// The `rt`, `net`, `ws` and `h3` groups (`net` scenarios depend on `BENCH_INTERNET` and the OS).
+fn groups(runs: usize) -> [Group; 4] {
     let internet = std::env::var("BENCH_INTERNET").is_ok_and(|v| v == "1");
+    let mut rt_systems = vec![
+        sys("rt", "bench-rt", ""),
+        sys("tokio-mt", "bench-tokio", ""),
+        sys("tokio-ct", "bench-tokio", "ct"),
+        sys("smol", "bench-smol", ""),
+        sys("async-executor", "bench-smol", "ae"),
+        sys("async-std", "bench-async-std", ""),
+        sys("futures-tp", "bench-futures", ""),
+        sys("compio", "bench-compio", ""),
+        control("pollster", "bench-pollster", ""),
+    ];
+    if cfg!(windows) {
+        rt_systems.push(sys("win-tp", "bench-wtp", ""));
+    }
+    if cfg!(target_os = "linux") {
+        rt_systems.push(sys("monoio", "bench-monoio", ""));
+        rt_systems.push(sys("glommio", "bench-glommio", ""));
+    }
 
     // Cold rows are one-request processes: cheap but noisy, so 4× the runs.
     let mut net_scenarios = vec![
@@ -143,43 +210,52 @@ fn groups(runs: usize) -> [Group; 2] {
         ("conc", &[][..], None),
         ("big", &[][..], None),
         ("sse", &[][..], None),
-        ("ws", NO_WS, None),
         ("tls_cold", &[][..], Some(4 * runs)),
         ("tls_seq", &[][..], None),
         ("tls_conc", &[][..], None),
         ("tls_big", &[][..], None),
         ("tls_handshake", &[][..], None),
         ("tls_sse", &[][..], None),
-        ("tls_ws", NO_WS, None),
     ];
     if internet {
-        net_scenarios.push(("ttfb", &["winhttp-raw"][..], None));
+        net_scenarios.push(("ttfb", &[][..], None));
     }
     let mut net_systems = vec![
         sys("net", "bench-net", ""),
         sys("reqwest", "bench-reqwest", ""),
         sys("reqwest-native", "bench-reqwest-native", ""),
+        sys("hyper", "bench-hyper", ""),
+        sys("cyper", "bench-cyper", ""),
         sys("ureq", "bench-ureq", ""),
+        sys("isahc", "bench-isahc", ""),
+        sys("attohttpc", "bench-attohttpc", ""),
+        sys("minreq", "bench-minreq", ""),
+        sys("nyquest", "bench-nyquest", ""),
     ];
     if cfg!(windows) {
-        net_systems.push(sys("winhttp-raw", "bench-winhttp", ""));
+        net_systems.extend([
+            sys("nyquest-winhttp", "bench-nyquest-winhttp", ""),
+            sys("winhttp-raw", "bench-winhttp", ""),
+            control("sspi", "bench-sspi", ""),
+            control("sspi-fresh", "bench-sspi", "fresh"),
+        ]);
     }
+    net_systems.extend([
+        control("curl-cli", "bench-curl", ""),
+        control("curl-norevoke", "bench-curl", "norevoke"),
+        control("bun", "bun", ""),
+    ]);
     [
         Group {
             name: "rt",
-            systems: vec![
-                sys("rt", "bench-rt", ""),
-                sys("tokio-mt", "bench-tokio", ""),
-                sys("tokio-ct", "bench-tokio", "ct"),
-            ],
+            systems: rt_systems,
             scenarios: vec![
                 ("spawn", &[], None),
                 ("fanout", &[], None),
                 ("pingpong", &[], None),
                 ("timers", &[], None),
                 ("blocking", &[], None),
-                // Single-threaded by design: nothing to learn about core usage.
-                ("cpu", &["tokio-ct"], None),
+                ("cpu", SINGLE_THREADED, None),
                 ("idle", &[], Some(1)),
             ],
         },
@@ -188,58 +264,98 @@ fn groups(runs: usize) -> [Group; 2] {
             systems: net_systems,
             scenarios: net_scenarios,
         },
+        Group {
+            name: "ws",
+            systems: vec![
+                sys("net", "bench-net", ""),
+                sys("tokio-tungstenite", "bench-tokio-tungstenite", ""),
+                sys("tungstenite", "bench-tungstenite", ""),
+                sys("async-tungstenite", "bench-async-tungstenite", ""),
+                #[cfg(windows)]
+                control("winhttp-raw", "bench-winhttp", ""),
+            ],
+            scenarios: vec![("ws", &[], None), ("tls_ws", &[], None)],
+        },
+        h3::group(),
     ]
 }
 
-const LEGEND: &str = "
+const LEGEND: &str = r#"
 Legend: medians over runs, each run a fresh process. `ops_s`/`mb_s`/`speedup` higher is
 better, everything else lower. **winner** compares ours (first column) against the best
-other column: `ours ×k` = ours better by k, `<name> ×k` = that system better by k.
-`cpu_ns_op` = process CPU (all threads, user+kernel) per op; `p50/p99_*` are per-op
-latencies (`rtt_ns` = two wakes, `join_ns` = spawn→complete→join, `late_us` = timer
-lateness past its deadline). ureq gets 64 idle connections per host to match the 64 clients.
+other non-control column: `ours ×k` = ours better by k, `<name> ×k` = that system better
+by k. `*` = control (a floor or non-Rust reference, never the winner). `–` = not run
+(unsupported by that system, or failed). `cpu_ns_op` = process CPU (all threads,
+user+kernel) per op; `p50/p99_*` are per-op latencies (`rtt_ns` = two wakes, `join_ns` =
+spawn→complete→join, `late_us` = timer lateness past its deadline).
 
-net stacks: `net` = hybrid (OS HTTP — WinHTTP async — on rt); `reqwest` = fully Rust (hyper
-+ rustls, tokio); `reqwest-native` = partly Rust (hyper over native-tls, i.e. SChannel on
-Windows, tokio); `ureq` = fully Rust, blocking (rustls); `winhttp-raw` = fully OS
-(synchronous WinHTTP, no runtime; `conc` = 64 threads). `tls_*` rows hit a local rustls
-server with a self-signed cert and every client skips verification, so certificate-chain
-validation cost is excluded. `cold` = a fresh process doing one GET: `main_ms` from `main`
-to body done (runtime + client + session + connect [+ handshake]), `process_ms` from spawn
-to exit (adds image / DLL loading and teardown). `tls_handshake` = a new connection per GET
-(`Connection: close`); session resumption is allowed where the client does it. SSE: every
-baseline parses fields (data/event/id, multi-line join) with the shared `bench::SseParser`,
-and a warm-up GET precedes the measured stream for every system (cold cost has its own rows).
-";
+rt: `smol` = smol `Executor` on one std thread per core, parked in the async-io reactor;
+`async-executor` = the same executor with workers parked on the thread (timers on
+async-io's fallback thread); `async-std` is deprecated (2025-03) but builds; `futures-tp` =
+futures-executor `ThreadPool` + futures-timer + `blocking`; `compio` = one thread-per-core
+IOCP runtime on the driving thread; `win-tp` = async-task runnables submitted to the
+Windows Thread Pool (`windows-threading`) + async-io timers; `pollster`* = `block_on` with
+no scheduler ("spawn" = box + inline poll; only `spawn` / `fanout`).
 
-/// Build `reqwest-native/` (own workspace: native-tls only) and copy it next to the others.
-fn build_reqwest_native(dir: &Path) {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("reqwest-native");
-    let profile = if cfg!(debug_assertions) {
-        "debug"
+net: `net` = hybrid (OS HTTP — WinHTTP async — on rt); `reqwest` = hyper + rustls on tokio;
+`reqwest-native` = hyper + native-tls (SChannel); `hyper` = hyper-util pooled client +
+hyper-rustls, no reqwest layer; `cyper` = hyper on compio + native-tls, one thread; `ureq`
+= blocking, rustls; `isahc` = static libcurl (SChannel), blocking API; `attohttpc`
+(native-tls) and `minreq` (plain HTTP only: no way to skip verification) never reuse
+connections, so their `seq` / `conc` run the `handshake` count (200) of new connections;
+`nyquest` = WinRT `Windows.Web.Http.HttpClient` (its preset backend), `nyquest-winhttp` =
+its WinHTTP backend, both blocking; `winhttp-raw` = synchronous WinHTTP, no runtime.
+Blocking clients run `conc` as 64 threads. Controls: `sspi`* = raw SChannel via SSPI over
+std sockets + minimal HTTP/1.1 (`sspi-fresh` = new credential handle per connection, so no
+session resumption; `hs_us` = TCP + handshake; `enc_mb_s` = EncryptMessage on 16 KiB
+records in memory); `curl-cli`* = in-box `System32\curl.exe` (SChannel, own sockets), one
+process per run with URL-globbed transfers (`-Z` for `conc`), process CPU / peak RSS,
+`connect_us` = TCP, `tls_us` = TLS handshake; `curl-norevoke`* adds `--ssl-no-revoke`;
+`bun`* = Bun `fetch` (its `main_ms` counts from process start). `tls_*` rows hit a local
+rustls server with a self-signed cert and every client skips verification, so
+certificate-chain validation cost is excluded. `cold` = a fresh process doing one GET:
+`main_ms` from `main` to body done (runtime + client + session + connect [+ handshake]),
+`process_ms` from spawn to exit (adds image / DLL loading and teardown). `tls_handshake` =
+a new connection per GET (`Connection: close`); session resumption is allowed where the
+client does it. SSE: every baseline parses fields (data/event/id, multi-line join) with the
+shared `bench::SseParser`, and a warm-up GET precedes the measured stream for every system.
+
+ws: echo round trips of 32 B binary messages; `tokio-tungstenite` (tokio + tokio-rustls),
+`tungstenite` (blocking, rustls `StreamOwned`), `async-tungstenite` (smol + futures-rustls);
+`winhttp-raw`* = synchronous `WinHttpWebSocketSend` / `Receive` on one thread, no runtime
+(the floor under `net`'s WinHTTP backend).
+"#;
+
+/// Build the side workspaces in parallel and copy their binaries next to the driver; a
+/// failed build only fails its columns.
+fn build_side(dir: &Path) {
+    let (profile, out) = if cfg!(debug_assertions) {
+        ("dev", "debug")
     } else {
-        "release"
+        ("release", "release")
     };
-    let built = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
-        .args([
-            "build",
-            "--quiet",
-            "--profile",
-            if cfg!(debug_assertions) {
-                "dev"
-            } else {
-                "release"
-            },
-        ])
-        .current_dir(&root)
-        .status()
-        .is_ok_and(|s| s.success());
-    let bin = "bench-reqwest-native";
-    let copied =
-        built && std::fs::copy(exe(&root.join("target").join(profile), bin), exe(dir, bin)).is_ok();
-    if !copied {
-        eprintln!("reqwest-native build failed: its column will fail");
-    }
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    std::thread::scope(|s| {
+        for &(name, bins) in SIDE {
+            let cargo = &cargo;
+            s.spawn(move || {
+                let root = Path::new(env!("CARGO_MANIFEST_DIR")).join(name);
+                let built = Command::new(cargo)
+                    .args(["build", "--quiet", "--profile", profile])
+                    .current_dir(&root)
+                    .status()
+                    .is_ok_and(|s| s.success());
+                let target = root.join("target").join(out);
+                let copied = built
+                    && bins
+                        .iter()
+                        .all(|b| std::fs::copy(exe(&target, b), exe(dir, b)).is_ok());
+                if !copied {
+                    eprintln!("{name} build failed: its columns will fail");
+                }
+            });
+        }
+    });
 }
 
 fn env_num(key: &str, default: usize) -> usize {
@@ -254,33 +370,58 @@ fn exe(dir: &Path, bin: &str) -> PathBuf {
         .with_extension(std::env::consts::EXE_EXTENSION)
 }
 
+/// The process for `bin`: a sibling binary, or `bun js/fetch.mjs`.
+fn command(dir: &Path, bin: &str) -> Command {
+    if bin == "bun" {
+        let mut c = Command::new("bun");
+        c.arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("js/fetch.mjs"));
+        c
+    } else {
+        Command::new(exe(dir, bin))
+    }
+}
+
+/// The file whose size the startup table reports for `bin`.
+fn image(dir: &Path, bin: &str) -> Option<PathBuf> {
+    match bin {
+        "bun" => std::env::split_paths(&std::env::var_os("PATH")?)
+            .map(|p| exe(&p, "bun"))
+            .find(|p| p.is_file()),
+        "bench-curl" if cfg!(windows) => Some(r"C:\Windows\System32\curl.exe".into()),
+        _ => Some(exe(dir, bin)),
+    }
+}
+
 /// Run one child to completion (120 s cap); returns its `metric value` lines and the
 /// spawn-to-exit wall time in ms (1 ms poll granularity).
 fn run_child(
     dir: &Path,
-    bin: &str,
+    s: &System,
     scenario: &str,
     arg: &str,
 ) -> Result<(Vec<(String, f64)>, f64), String> {
     let t = Instant::now();
-    let mut child = Command::new(exe(dir, bin))
-        .args([scenario, arg])
+    let mut child = command(dir, s.bin)
+        .args([scenario, arg, s.flavor])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("spawn {bin}: {e}"))?;
+        .map_err(|e| format!("FAILED: spawn {}: {e}", s.bin))?;
     while child.try_wait().map_err(|e| e.to_string())?.is_none() {
         if t.elapsed() > Duration::from_secs(120) {
             let _ = child.kill();
-            return Err("timed out after 120 s".into());
+            return Err("FAILED: timed out after 120 s".into());
         }
         std::thread::sleep(Duration::from_millis(1));
     }
     let wall_ms = t.elapsed().as_secs_f64() * 1e3;
     let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    if out.status.code() == Some(UNSUPPORTED) {
+        return Err("unsupported".into());
+    }
     if !out.status.success() {
         return Err(format!(
-            "{}: {}",
+            "FAILED: {}: {}",
             out.status,
             String::from_utf8_lossy(&out.stderr).trim()
         ));
@@ -301,7 +442,7 @@ fn median(v: &mut [f64]) -> f64 {
 }
 
 fn higher_is_better(metric: &str) -> bool {
-    matches!(metric, "ops_s" | "mb_s" | "speedup")
+    matches!(metric, "ops_s" | "mb_s" | "enc_mb_s" | "speedup")
 }
 
 fn fmt(v: f64) -> String {
@@ -315,7 +456,8 @@ fn fmt(v: f64) -> String {
 fn table_head(md: &mut String, systems: &[System]) {
     md.push_str("| scenario | metric |");
     for s in systems {
-        let _ = write!(md, " {} |", s.label);
+        let mark = if s.control { "*" } else { "" };
+        let _ = write!(md, " {}{mark} |", s.label);
     }
     md.push_str(" winner |\n|---|---|");
     md.push_str(&"---:|".repeat(systems.len()));
@@ -325,15 +467,16 @@ fn table_head(md: &mut String, systems: &[System]) {
 /// One row per metric; `winner` compares column 0 (ours) with the best other.
 fn table_rows(md: &mut String, scenario: &str, systems: &[System], cols: &[Option<Samples>]) {
     let mut cols: Vec<Option<Samples>> = cols.to_vec();
-    let Some(metrics) = cols
+    // Union of metrics: systems report different extras (`hs_us`, `tls_us`, ...).
+    let metrics: std::collections::BTreeSet<String> = cols
         .iter()
         .flatten()
-        .next()
-        .map(|s| s.keys().cloned().collect::<Vec<_>>())
-    else {
-        let _ = writeln!(md, "| {scenario} | (all failed) |");
+        .flat_map(|s| s.keys().cloned())
+        .collect();
+    if metrics.is_empty() {
+        let _ = writeln!(md, "| {scenario} | (none ran) |");
         return;
-    };
+    }
     for m in metrics {
         let vals: Vec<Option<f64>> = cols
             .iter_mut()
@@ -348,8 +491,8 @@ fn table_rows(md: &mut String, scenario: &str, systems: &[System], cols: &[Optio
 }
 
 fn winner(metric: &str, vals: &[Option<f64>], systems: &[System]) -> String {
-    // Informational metrics: no winner.
-    if matches!(metric, "cores" | "wall_ms") {
+    // Informational metrics (`cpu_ms` is a total over different op counts): no winner.
+    if matches!(metric, "cores" | "wall_ms" | "cpu_ms") {
         return String::new();
     }
     let better = |a: f64, b: f64| {
@@ -362,9 +505,11 @@ fn winner(metric: &str, vals: &[Option<f64>], systems: &[System]) -> String {
     let (Some(&Some(ours)), Some((i, best))) = (
         vals.first(),
         vals.iter()
+            .zip(systems)
             .enumerate()
             .skip(1)
-            .filter_map(|(i, v)| Some((i, (*v)?)))
+            .filter(|(_, (_, s))| !s.control)
+            .filter_map(|(i, (v, _))| Some((i, (*v)?)))
             .reduce(|a, b| if better(b.1, a.1) { b } else { a }),
     ) else {
         return String::new();
@@ -384,45 +529,48 @@ fn winner(metric: &str, vals: &[Option<f64>], systems: &[System]) -> String {
     }
 }
 
-/// Startup (median of 20 `noop` process runs) and stripped binary size.
+/// Startup (median of 20 `noop` process runs) and on-disk size of every system's binary
+/// (`bench-std` = empty std floor).
 fn startup(md: &mut String, dir: &Path, base: &str) {
-    md.push_str("\n## startup & size\n\n| binary | startup_ms (noop, median of 20) | size_kb |\n|---|---:|---:|\n");
-    for (bin, flavor) in [
-        ("bench-std", ""),
-        ("bench-rt", ""),
-        ("bench-tokio", ""),
-        ("bench-tokio", "ct"),
-        ("bench-net", base),
-        ("bench-reqwest", base),
-        ("bench-reqwest-native", base),
-        ("bench-ureq", base),
-        ("bench-winhttp", base),
-    ] {
-        let path = exe(dir, bin);
+    md.push_str(
+        "\n## startup & size\n\n| system | binary | startup_ms (noop, median of 20) | size_kb |\n|---|---|---:|---:|\n",
+    );
+    let floor = sys("std (empty)", "bench-std", "");
+    let mut seen = Vec::new();
+    for s in std::iter::once(&floor).chain(groups(1).iter().flat_map(|g| &g.systems)) {
+        if seen.contains(&(s.bin, s.flavor)) {
+            continue;
+        }
+        seen.push((s.bin, s.flavor));
         let mut times: Vec<f64> = (0..21)
             .filter_map(|_| {
                 let t = Instant::now();
-                let ok = Command::new(&path)
-                    .args(["noop", flavor])
+                let ok = command(dir, s.bin)
+                    .args(["noop", base, s.flavor])
                     .stdout(Stdio::null())
+                    .stderr(Stdio::null())
                     .status()
                     .is_ok_and(|s| s.success());
                 ok.then(|| t.elapsed().as_secs_f64() * 1e3)
             })
             .skip(1)
             .collect();
-        let size = std::fs::metadata(&path).map_or(0, |m| m.len() / 1024);
-        let label = if flavor == "ct" {
-            "bench-tokio (ct)"
-        } else {
-            bin
-        };
+        let path = image(dir, s.bin);
+        let size = path
+            .as_ref()
+            .and_then(|p| std::fs::metadata(p).ok())
+            .map_or(0, |m| m.len() / 1024);
+        let file = path
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .map_or_else(String::new, |f| f.to_string_lossy().into_owned());
         let ms = if times.is_empty() {
             "fail".into()
         } else {
             fmt(median(&mut times))
         };
-        let _ = writeln!(md, "| {label} | {ms} | {size} |");
+        let mark = if s.control { "*" } else { "" };
+        let _ = writeln!(md, "| {}{mark} | {file} | {ms} | {size} |", s.label);
     }
 }
 

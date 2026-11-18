@@ -52,7 +52,7 @@ impl Exec for Tokio {
 
 fn main() {
     let args = bench::Args::parse();
-    let mut b = if args.arg == "ct" {
+    let mut b = if args.flavor == "ct" {
         tokio::runtime::Builder::new_current_thread()
     } else {
         tokio::runtime::Builder::new_multi_thread()

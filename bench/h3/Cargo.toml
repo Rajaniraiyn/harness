@@ -1,0 +1,47 @@
+[package]
+name = "bench-h3"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+description = "HTTP/3 side of the bench: quinn + h3 loopback server (TCP h1/h2 + UDP h3 on one port, lossy / rebinding UDP fronts) and the Rust QUIC clients"
+
+# Own workspace (built by the driver): quinn / h3 / reqwest-http3 and the
+# `reqwest_unstable` cfg stay out of the main bench.
+[workspace]
+
+[dependencies]
+bench = { path = "..", default-features = false, features = ["tls"] }
+bytes = "1"
+http = "1"
+http-body-util = "0.1"
+futures-util = { version = "0.3", default-features = false }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "time", "macros", "io-util", "sync"] }
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
+h3 = "0.0.8"
+h3-quinn = "0.0.10"
+rustls = { version = "0.23", default-features = false, features = ["std", "aws_lc_rs"] }
+rcgen = "0.14"
+hyper = { version = "1", features = ["server", "http1", "http2"] }
+hyper-util = { version = "0.1", features = ["server-auto", "tokio", "http1", "http2"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["env-filter", "fmt", "std"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "http3", "stream"] }
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+allow_attributes_without_reason = "warn"
+undocumented_unsafe_blocks = "warn"
+cast_possible_truncation = "allow"
+cast_precision_loss = "allow"
+cast_sign_loss = "allow"
+missing_panics_doc = "allow"
+must_use_candidate = "allow"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

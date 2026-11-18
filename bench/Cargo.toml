@@ -26,28 +26,64 @@ must_use_candidate = "allow"
 atomic-waker = "1"
 memchr = "2"
 futures-core = { version = "0.3", default-features = false }
-# Systems under test (each bin links only its own).
-rt = { path = "../crates/rt" }
-net = { path = "../crates/net" }
-tokio = { version = "1", features = ["rt", "rt-multi-thread", "time"] }
-# Optional so the `reqwest-native/` build (native-tls only) can reuse this lib without
-# unifying rustls back into its reqwest.
+# Systems under test (each bin links only its own). Optional so the side workspaces
+# (`reqwest-native/`, `compio/`, ...) reuse this lib without unifying these back in.
+rt = { path = "../crates/rt", optional = true }
+net = { path = "../crates/net", optional = true }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "time", "net"], optional = true }
 reqwest = { version = "0.13", features = ["stream"], optional = true }
-ureq = "3"
-# Driver's HTTPS loopback server (self-signed cert generated at startup).
-rustls = { version = "0.23", default-features = false, features = ["std", "aws_lc_rs"] }
-rcgen = "0.14"
+ureq = { version = "3", optional = true }
+smol = { version = "2", optional = true }
+async-io = { version = "2", optional = true }
+async-task = { version = "4", optional = true }
+blocking = { version = "1", optional = true }
+futures-lite = { version = "2", optional = true }
+async-std = { version = "1.13", optional = true }
+futures-executor = { version = "0.3", features = ["thread-pool"], optional = true }
+futures-util = { version = "0.3", features = ["channel", "sink"], optional = true }
+futures-timer = { version = "3", optional = true }
+pollster = { version = "1", optional = true }
+hyper = { version = "1", features = ["client", "http1"], optional = true }
+hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"], optional = true }
+hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "tls12", "aws-lc-rs"], optional = true }
+http-body-util = { version = "0.1", optional = true }
+bytes = { version = "1", optional = true }
+attohttpc = { version = "0.32", default-features = false, features = ["tls-native"], optional = true }
+minreq = { version = "3", optional = true }
+tungstenite = { version = "0.30", default-features = false, features = ["handshake"], optional = true }
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"], optional = true }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs"], optional = true }
+async-tungstenite = { version = "0.35", default-features = false, features = ["handshake"], optional = true }
+futures-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs"], optional = true }
+# Driver's HTTPS loopback server (self-signed cert generated at startup); the
+# rustls-based baselines share its provider via `bench::tls`.
+rustls = { version = "0.23", default-features = false, features = ["std", "aws_lc_rs"], optional = true }
+rcgen = { version = "0.14", optional = true }
 
 [features]
-default = ["reqwest"]
+default = ["systems"]
+# Everything this package's own binaries need.
+systems = [
+    "dep:rt", "dep:net", "dep:tokio", "dep:reqwest", "dep:ureq", "dep:smol", "dep:async-io", "dep:async-task", "dep:blocking", "dep:futures-lite", "dep:async-std",
+    "dep:futures-executor", "dep:futures-util", "dep:futures-timer", "dep:pollster", "dep:hyper",
+    "dep:hyper-util", "dep:hyper-rustls", "dep:http-body-util", "dep:bytes", "dep:attohttpc",
+    "dep:minreq", "dep:tungstenite", "dep:tokio-tungstenite", "dep:tokio-rustls",
+    "dep:async-tungstenite", "dep:futures-rustls", "tls", "dep:rcgen", "dep:windows-threading",
+]
+# `bench::tls` (rustls client config that skips verification).
+tls = ["dep:rustls"]
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
+windows-threading = { version = "0.2", optional = true }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Networking_WinHttp",
+    "Win32_Security_Authentication_Identity",
+    "Win32_Security_Credentials",
+    "Win32_Security_Cryptography",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_ProcessStatus",
     "Win32_System_Threading",
@@ -64,8 +100,3 @@ panic = "abort"
 [[bin]]
 name = "bench"
 path = "src/main.rs"
-
-[[bin]]
-name = "bench-reqwest"
-path = "src/bin/bench-reqwest.rs"
-required-features = ["reqwest"]

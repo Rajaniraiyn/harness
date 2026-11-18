@@ -1,5 +1,7 @@
 //! Fully-OS baseline: raw synchronous `WinHTTP` (no runtime, one session and
-//! connect handle; `conc` = 64 OS threads). Windows only.
+//! connect handle; `conc` = 64 OS threads; `ws` = the `WinHttpWebSocket*` API
+//! with one reused receive buffer, the floor for any `WinHTTP` WebSocket).
+//! Windows only.
 
 #[cfg(windows)]
 fn main() {
@@ -17,7 +19,9 @@ mod imp {
     use std::ptr::{null, null_mut};
     use std::time::Instant;
 
-    use bench::{CLOSE, CONC_CLIENTS, Probe, Sizes, SseParser, ns_since, percentiles, report};
+    use bench::{
+        CLOSE, CONC_CLIENTS, Probe, Sizes, SseParser, WS_MSG, ns_since, percentiles, report,
+    };
     use windows_sys::Win32::Networking::WinHttp as wh;
 
     fn wide(s: &str) -> Vec<u16> {
@@ -98,6 +102,43 @@ mod imp {
             mut sink: impl FnMut(&[u8]),
         ) -> (u64, usize) {
             let t = Instant::now();
+            let req = self.open(path);
+            // SAFETY: live request; `headers` holds `len - 1` UTF-16 units plus NUL; no body.
+            ok(unsafe {
+                wh::WinHttpSendRequest(
+                    req.0,
+                    headers.as_ptr(),
+                    headers.len() as u32 - 1,
+                    null(),
+                    0,
+                    0,
+                    0,
+                )
+            });
+            assert_eq!(receive(&req), 200, "status");
+            let ttfb = ns_since(t);
+            let mut n = 0;
+            loop {
+                let mut read = 0;
+                // SAFETY: live request; `buf` is writable for `buf.len()` bytes.
+                ok(unsafe {
+                    wh::WinHttpReadData(
+                        req.0,
+                        buf.as_mut_ptr().cast(),
+                        buf.len() as u32,
+                        &raw mut read,
+                    )
+                });
+                if read == 0 {
+                    return (ttfb, n);
+                }
+                sink(&buf[..read as usize]);
+                n += read as usize;
+            }
+        }
+
+        /// `GET path` request (verification skipped for the self-signed cert).
+        fn open(&self, path: &[u16]) -> Handle {
             let flags = if self.secure {
                 wh::WINHTTP_FLAG_SECURE
             } else {
@@ -131,53 +172,77 @@ mod imp {
                     )
                 });
             }
-            // SAFETY: live request; `headers` holds `len - 1` UTF-16 units plus NUL; no body.
+            req
+        }
+
+        /// `n` echo round trips of [`WS_MSG`] over `WinHttpWebSocketSend` /
+        /// `Receive` into one stack buffer; the upgrade request is closed right
+        /// after `WinHttpWebSocketCompleteUpgrade`.
+        fn ws(&self, n: usize) {
+            let req = self.open(&wide("/ws"));
+            // SAFETY: live request; this option takes no buffer.
             ok(unsafe {
-                wh::WinHttpSendRequest(
-                    req.0,
-                    headers.as_ptr(),
-                    headers.len() as u32 - 1,
-                    null(),
-                    0,
-                    0,
-                    0,
-                )
+                wh::WinHttpSetOption(req.0, wh::WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET, null(), 0)
             });
-            // SAFETY: live request whose send completed (synchronous session).
-            ok(unsafe { wh::WinHttpReceiveResponse(req.0, null_mut()) });
-            let (mut status, mut size) = (0u32, 4u32);
-            // SAFETY: live request; `status` is a 4-byte out buffer of `size`.
-            ok(unsafe {
-                wh::WinHttpQueryHeaders(
-                    req.0,
-                    wh::WINHTTP_QUERY_STATUS_CODE | wh::WINHTTP_QUERY_FLAG_NUMBER,
-                    null(),
-                    (&raw mut status).cast(),
-                    &raw mut size,
-                    null_mut(),
-                )
-            });
-            assert_eq!(status, 200, "status");
-            let ttfb = ns_since(t);
-            let mut n = 0;
-            loop {
-                let mut read = 0;
-                // SAFETY: live request; `buf` is writable for `buf.len()` bytes.
-                ok(unsafe {
-                    wh::WinHttpReadData(
-                        req.0,
+            // SAFETY: live request; no headers, no body.
+            ok(unsafe { wh::WinHttpSendRequest(req.0, null(), 0, null(), 0, 0, 0) });
+            assert_eq!(receive(&req), 101, "upgrade status");
+            // SAFETY: live request that received a 101.
+            let ws = Handle::new(unsafe { wh::WinHttpWebSocketCompleteUpgrade(req.0, 0) });
+            drop(req);
+            let mut buf = [0u8; 64];
+            let mut lat = Vec::with_capacity(n);
+            let p = Probe::start();
+            for _ in 0..n {
+                let t = Instant::now();
+                // SAFETY: live socket; WinHTTP only reads `WS_MSG` (the API takes `PVOID`).
+                let rc = unsafe {
+                    wh::WinHttpWebSocketSend(
+                        ws.0,
+                        wh::WINHTTP_WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE,
+                        WS_MSG.as_ptr().cast_mut().cast(),
+                        WS_MSG.len() as u32,
+                    )
+                };
+                assert_eq!(rc, 0, "WinHttpWebSocketSend");
+                let (mut read, mut ty) = (0u32, 0);
+                // SAFETY: live socket; `buf` is writable for its length.
+                let rc = unsafe {
+                    wh::WinHttpWebSocketReceive(
+                        ws.0,
                         buf.as_mut_ptr().cast(),
                         buf.len() as u32,
                         &raw mut read,
+                        &raw mut ty,
                     )
-                });
-                if read == 0 {
-                    return (ttfb, n);
-                }
-                sink(&buf[..read as usize]);
-                n += read as usize;
+                };
+                assert_eq!(rc, 0, "WinHttpWebSocketReceive");
+                assert_eq!(ty, wh::WINHTTP_WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE);
+                assert_eq!(&buf[..read as usize], WS_MSG, "echo");
+                lat.push(ns_since(t) / 1000);
             }
+            p.finish(n);
+            percentiles("rtt_us", &mut lat);
         }
+    }
+
+    /// Receive the response head of `req` (synchronous session); returns the status.
+    fn receive(req: &Handle) -> u32 {
+        // SAFETY: live request whose send completed (synchronous session).
+        ok(unsafe { wh::WinHttpReceiveResponse(req.0, null_mut()) });
+        let (mut status, mut size) = (0u32, 4u32);
+        // SAFETY: live request; `status` is a 4-byte out buffer of `size`.
+        ok(unsafe {
+            wh::WinHttpQueryHeaders(
+                req.0,
+                wh::WINHTTP_QUERY_STATUS_CODE | wh::WINHTTP_QUERY_FLAG_NUMBER,
+                null(),
+                (&raw mut status).cast(),
+                &raw mut size,
+                null_mut(),
+            )
+        });
+        status
     }
 
     pub(super) fn main() {
@@ -242,6 +307,7 @@ mod imp {
                 assert_eq!(parser.events, bench::SSE_EVENTS, "event count");
                 p.finish(parser.events);
             }
+            "ws" => client.ws(sizes.ws),
             other => bench::unsupported(other),
         }
     }

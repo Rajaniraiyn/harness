@@ -62,7 +62,7 @@ impl Sizes {
             conc: n(20_000),
             big: n(10),
             ws: n(20_000),
-            handshake: n(1_000),
+            handshake: n(200),
         }
     }
 }
@@ -76,14 +76,16 @@ pub fn idle_window() -> Duration {
     Duration::from_secs(secs)
 }
 
-/// Child command line: `<scenario> [base-url]`.
+/// Child command line: `<scenario> [base-url] [flavor]`.
 #[derive(Debug)]
 pub struct Args {
     /// Scenario name, `tls_` prefix stripped: the driver passes the `https://`
     /// base for those and the child runs the same scenario over it.
     pub scenario: String,
-    /// Server base URL (net scenarios) or extra argument.
+    /// Server base URL (net / ws scenarios); empty for rt.
     pub arg: String,
+    /// Variant of the system under test (`ct`, `fresh`, ...); empty = default.
+    pub flavor: String,
 }
 
 impl Args {
@@ -97,12 +99,16 @@ impl Args {
                 .unwrap_or(&scenario)
                 .to_owned(),
             arg: it.next().unwrap_or_default(),
+            flavor: it.next().unwrap_or_default(),
         }
     }
 }
 
+/// An extra request header (name, value).
+pub type Header = (&'static str, &'static str);
+
 /// Header pair that forces a new connection per request (`handshake`).
-pub const CLOSE: (&str, &str) = ("connection", "close");
+pub const CLOSE: Header = ("connection", "close");
 
 /// `cold`: report `main_ms`, the time from `main` (`t0`) to the first body done.
 pub fn report_cold(t0: Instant, body_len: usize) {
@@ -165,10 +171,13 @@ impl Probe {
     }
 }
 
-/// Report current RSS, peak RSS and thread count.
+/// Report current RSS, peak RSS, private RSS (where the OS has it) and thread count.
 pub fn memory() {
     report("rss_kb", (sys::rss() / 1024) as f64);
     report("peak_rss_kb", (sys::peak_rss() / 1024) as f64);
+    if let Some(private) = sys::private_rss() {
+        report("private_kb", (private / 1024) as f64);
+    }
     report("threads", f64::from(sys::threads()));
 }
 
@@ -339,13 +348,13 @@ pub mod sys {
     mod imp {
         use std::time::Duration;
 
-        use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE};
         use windows_sys::Win32::System::Diagnostics::ToolHelp::{
             CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
             TH32CS_SNAPPROCESS,
         };
         use windows_sys::Win32::System::ProcessStatus::{
-            K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+            K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX2,
         };
         use windows_sys::Win32::System::Threading::{
             GetCurrentProcess, GetCurrentProcessId, GetProcessTimes,
@@ -357,21 +366,19 @@ pub mod sys {
         }
 
         pub(super) fn cpu_time() -> Duration {
+            // SAFETY: returns this process's pseudo-handle; no preconditions.
+            cpu_of(unsafe { GetCurrentProcess() })
+        }
+
+        /// User + kernel CPU of the process behind `h` (live or exited, handle still open).
+        pub(crate) fn cpu_of(process: HANDLE) -> Duration {
             let zero = FILETIME {
                 dwLowDateTime: 0,
                 dwHighDateTime: 0,
             };
             let (mut c, mut e, mut k, mut u) = (zero, zero, zero, zero);
-            // SAFETY: pseudo-handle of this process; out-pointers are valid locals.
-            unsafe {
-                GetProcessTimes(
-                    GetCurrentProcess(),
-                    &raw mut c,
-                    &raw mut e,
-                    &raw mut k,
-                    &raw mut u,
-                )
-            };
+            // SAFETY: `process` is an open process handle; out-pointers are valid locals.
+            unsafe { GetProcessTimes(process, &raw mut c, &raw mut e, &raw mut k, &raw mut u) };
             Duration::from_nanos((ft(k) + ft(u)) * 100)
         }
 
@@ -382,11 +389,16 @@ pub mod sys {
         }
 
         fn mem() -> PROCESS_MEMORY_COUNTERS {
+            // SAFETY: returns this process's pseudo-handle; no preconditions.
+            mem_of(unsafe { GetCurrentProcess() })
+        }
+
+        pub(crate) fn mem_of(h: HANDLE) -> PROCESS_MEMORY_COUNTERS {
             // SAFETY: plain-data struct; all-zero is valid.
             let mut m: PROCESS_MEMORY_COUNTERS = unsafe { std::mem::zeroed() };
             m.cb = size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
-            // SAFETY: pseudo-handle of this process; `m` is a valid out-pointer of size `cb`.
-            unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &raw mut m, m.cb) };
+            // SAFETY: `h` is an open process handle; `m` is a valid out-pointer of size `cb`.
+            unsafe { K32GetProcessMemoryInfo(h, &raw mut m, m.cb) };
             m
         }
 
@@ -396,6 +408,18 @@ pub mod sys {
 
         pub(super) fn peak_rss() -> u64 {
             mem().PeakWorkingSetSize as u64
+        }
+
+        /// Private working set (Task Manager's "Memory"): RSS minus shared
+        /// image / mapped pages. `None` before Windows 10 1809.
+        pub(super) fn private_rss() -> Option<u64> {
+            // SAFETY: plain-data struct; all-zero is valid.
+            let mut m: PROCESS_MEMORY_COUNTERS_EX2 = unsafe { std::mem::zeroed() };
+            m.cb = size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32;
+            // SAFETY: this process's pseudo-handle; `m` is a valid out-pointer of size `cb`.
+            let ok =
+                unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), (&raw mut m).cast(), m.cb) };
+            (ok != 0 && m.PrivateWorkingSetSize != 0).then_some(m.PrivateWorkingSetSize as u64)
         }
 
         pub(super) fn threads() -> u32 {
@@ -466,6 +490,12 @@ pub mod sys {
             status("VmHWM:") * 1024
         }
 
+        /// Anonymous resident pages (heap, stacks): RSS minus file-backed / shared.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        pub(super) fn private_rss() -> Option<u64> {
+            Some(status("RssAnon:") * 1024)
+        }
+
         #[cfg(any(target_os = "linux", target_os = "android"))]
         pub(super) fn threads() -> u32 {
             status("Threads:") as u32
@@ -501,6 +531,11 @@ pub mod sys {
         }
 
         #[cfg(target_vendor = "apple")]
+        pub(super) fn private_rss() -> Option<u64> {
+            None
+        }
+
+        #[cfg(target_vendor = "apple")]
         pub(super) fn threads() -> u32 {
             task_info().pti_threadnum as u32
         }
@@ -513,6 +548,15 @@ pub mod sys {
         return imp::cycles();
         #[cfg(not(windows))]
         None
+    }
+
+    /// CPU time and peak working set (bytes) of an exited child (its handle stays open
+    /// until the `Child` drops).
+    #[cfg(windows)]
+    pub fn child_usage(child: &std::process::Child) -> (Duration, u64) {
+        use std::os::windows::io::AsRawHandle;
+        let h = child.as_raw_handle();
+        (imp::cpu_of(h), imp::mem_of(h).PeakWorkingSetSize as u64)
     }
 
     /// User + kernel CPU time of this process.
@@ -528,6 +572,11 @@ pub mod sys {
     /// Peak resident set, bytes.
     pub fn peak_rss() -> u64 {
         imp::peak_rss()
+    }
+
+    /// Resident pages private to this process (no shared DLL / image pages), bytes.
+    pub fn private_rss() -> Option<u64> {
+        imp::private_rss()
     }
 
     /// OS threads in this process.
@@ -724,4 +773,310 @@ pub mod runtime {
             black_box(j.await);
         }
     }
+}
+
+/// Wraps a single-threaded runtime's handle or future (compio, monoio, glommio) as
+/// `Send`. [`runtime::Exec`] is shaped for work-stealing runtimes; on these every task
+/// stays on the thread that spawned it, so nothing is ever actually sent.
+#[derive(Debug)]
+pub struct Local<F>(pub F);
+
+// SAFETY: used only by thread-per-core adapters, whose tasks never leave their thread.
+unsafe impl<F> Send for Local<F> {}
+
+impl<F: std::future::Future> std::future::Future for Local<F> {
+    type Output = F::Output;
+
+    fn poll(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> Poll<F::Output> {
+        // SAFETY: structural pin projection; `Local` never moves its field.
+        unsafe { self.map_unchecked_mut(|s| &mut s.0) }.poll(cx)
+    }
+}
+
+/// `n` WebSocket echo round trips: `round` sends [`WS_MSG`] and awaits the echo.
+pub async fn ws_rounds(n: usize, mut round: impl AsyncFnMut()) {
+    let mut lat = Vec::with_capacity(n);
+    let p = Probe::start();
+    for _ in 0..n {
+        let t = Instant::now();
+        round().await;
+        lat.push(ns_since(t) / 1000);
+    }
+    p.finish(n);
+    percentiles("rtt_us", &mut lat);
+}
+
+/// Rustls client config for the loopback server: same provider as the server,
+/// certificate verification skipped (every system skips it).
+#[cfg(feature = "tls")]
+pub mod tls {
+    use std::sync::Arc;
+
+    use rustls::DigitallySignedStruct;
+    use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+    use rustls::crypto::CryptoProvider;
+    use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+
+    #[derive(Debug)]
+    struct AcceptAny(Arc<CryptoProvider>);
+
+    impl ServerCertVerifier for AcceptAny {
+        fn verify_server_cert(
+            &self,
+            _: &CertificateDer<'_>,
+            _: &[CertificateDer<'_>],
+            _: &ServerName<'_>,
+            _: &[u8],
+            _: UnixTime,
+        ) -> Result<ServerCertVerified, rustls::Error> {
+            Ok(ServerCertVerified::assertion())
+        }
+
+        fn verify_tls12_signature(
+            &self,
+            _: &[u8],
+            _: &CertificateDer<'_>,
+            _: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, rustls::Error> {
+            Ok(HandshakeSignatureValid::assertion())
+        }
+
+        fn verify_tls13_signature(
+            &self,
+            _: &[u8],
+            _: &CertificateDer<'_>,
+            _: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, rustls::Error> {
+            Ok(HandshakeSignatureValid::assertion())
+        }
+
+        fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+            self.0.signature_verification_algorithms.supported_schemes()
+        }
+    }
+
+    /// Client config (aws-lc-rs, TLS 1.2 + 1.3) that accepts any server certificate.
+    pub fn insecure() -> Arc<rustls::ClientConfig> {
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let config = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
+            .with_safe_default_protocol_versions()
+            .expect("TLS versions")
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(AcceptAny(provider)))
+            .with_no_client_auth();
+        Arc::new(config)
+    }
+}
+
+/// The net scenarios (`cold`, `seq`, `handshake`, `conc`, `big`, `sse`, `ttfb`) written
+/// once for blocking clients; concurrency = [`CONC_CLIENTS`] OS threads sharing the client.
+pub mod blocking {
+    use std::time::Instant;
+
+    use crate::{
+        Args, CLOSE, CONC_CLIENTS, Header, Probe, Sizes, SseParser, ns_since, percentiles, report,
+    };
+
+    /// A blocking HTTP client under test.
+    pub trait Client: Sync {
+        /// Reuses connections. Without, `seq` / `conc` run [`Sizes::handshake`] requests,
+        /// since each one is a new connection.
+        const POOLED: bool = true;
+
+        /// GET `url` with an optional extra `header` ([`CLOSE`] only), feeding the body
+        /// to `sink`; returns the time to headers in ns.
+        fn get(&self, url: &str, header: Option<Header>, sink: &mut dyn FnMut(&[u8])) -> u64;
+    }
+
+    fn get(c: &impl Client, url: &str, header: Option<Header>) -> (u64, usize) {
+        let mut n = 0;
+        let ttfb = c.get(url, header, &mut |b| n += b.len());
+        (ttfb, n)
+    }
+
+    /// Run `args.scenario` against `args.arg` (base URL); `t0` = start of `main`.
+    pub fn run<C: Client>(t0: Instant, args: &Args, c: &C) {
+        let sizes = Sizes::from_env();
+        let base = &args.arg;
+        let small = format!("{base}/small");
+        match args.scenario.as_str() {
+            "noop" => {}
+            "cold" => crate::report_cold(t0, get(c, &small, None).1),
+            "seq" | "handshake" => {
+                let close = (args.scenario == "handshake").then_some(CLOSE);
+                let n = if close.is_some() || !C::POOLED {
+                    sizes.handshake
+                } else {
+                    sizes.seq
+                };
+                get(c, &small, close);
+                let mut lat = Vec::with_capacity(n);
+                let p = Probe::start();
+                for _ in 0..n {
+                    let t = Instant::now();
+                    get(c, &small, close);
+                    lat.push(ns_since(t) / 1000);
+                }
+                p.finish(n);
+                percentiles("lat_us", &mut lat);
+            }
+            "conc" => {
+                let total = if C::POOLED {
+                    sizes.conc
+                } else {
+                    sizes.handshake
+                };
+                let per = (total / CONC_CLIENTS).max(1);
+                let p = Probe::start();
+                std::thread::scope(|s| {
+                    for _ in 0..CONC_CLIENTS {
+                        s.spawn(|| {
+                            for _ in 0..per {
+                                get(c, &small, None);
+                            }
+                        });
+                    }
+                });
+                p.finish(per * CONC_CLIENTS);
+            }
+            "big" => {
+                let url = format!("{base}/big");
+                let p = Probe::start();
+                let bytes: usize = (0..sizes.big).map(|_| get(c, &url, None).1).sum();
+                assert_eq!(bytes, sizes.big * crate::BIG_LEN, "short body");
+                report("mb_s", bytes as f64 / 1e6 / p.elapsed().as_secs_f64());
+                p.finish(sizes.big);
+            }
+            "sse" => {
+                get(c, &small, None); // warm-up: cold has its own row
+                let p = Probe::start();
+                let mut parser = SseParser::default();
+                c.get(&format!("{base}/sse"), None, &mut |b| parser.feed(b));
+                assert_eq!(parser.events, crate::SSE_EVENTS, "event count");
+                p.finish(parser.events);
+            }
+            "ttfb" => {
+                report("cold_ms", get(c, base, None).0 as f64 / 1e6);
+                let mut warm: Vec<u64> = (0..10).map(|_| get(c, base, None).0 / 1000).collect();
+                percentiles("warm_us", &mut warm);
+            }
+            other => crate::unsupported(other),
+        }
+    }
+
+    /// Drain `body` into `sink` through a stack buffer.
+    pub fn drain(mut body: impl std::io::Read, sink: &mut dyn FnMut(&[u8])) {
+        let mut buf = [0; 16 * 1024];
+        loop {
+            match body.read(&mut buf).expect("body") {
+                0 => return,
+                k => sink(&buf[..k]),
+            }
+        }
+    }
+}
+
+/// The same net scenarios for async clients, driven inside the adapter's `block_on`.
+pub mod asynch {
+    use std::time::Instant;
+
+    use crate::{
+        Args, CLOSE, CONC_CLIENTS, Header, Probe, Sizes, SseParser, ns_since, percentiles, report,
+    };
+
+    /// An async HTTP client under test.
+    pub trait Client {
+        /// GET `url` with an optional extra `header` ([`CLOSE`] only), feeding the body
+        /// to `sink`; returns the time to headers in ns.
+        fn get(
+            &self,
+            url: &str,
+            header: Option<Header>,
+            sink: impl FnMut(&[u8]),
+        ) -> impl Future<Output = u64>;
+    }
+
+    async fn get(c: &impl Client, url: &str, header: Option<Header>) -> (u64, usize) {
+        let mut n = 0;
+        let ttfb = c.get(url, header, |b| n += b.len()).await;
+        (ttfb, n)
+    }
+
+    /// Run `args.scenario`; `conc(url, per)` runs [`CONC_CLIENTS`] tasks of `per` GETs
+    /// each on the adapter's runtime and awaits them.
+    pub async fn run<C: Client>(
+        t0: Instant,
+        args: &Args,
+        c: &C,
+        conc: impl AsyncFnOnce(String, usize),
+    ) {
+        let sizes = Sizes::from_env();
+        let base = &args.arg;
+        let small = format!("{base}/small");
+        match args.scenario.as_str() {
+            "noop" => {}
+            "cold" => crate::report_cold(t0, get(c, &small, None).await.1),
+            "seq" | "handshake" => {
+                let close = (args.scenario == "handshake").then_some(CLOSE);
+                let n = if close.is_some() {
+                    sizes.handshake
+                } else {
+                    sizes.seq
+                };
+                get(c, &small, close).await;
+                let mut lat = Vec::with_capacity(n);
+                let p = Probe::start();
+                for _ in 0..n {
+                    let t = Instant::now();
+                    get(c, &small, close).await;
+                    lat.push(ns_since(t) / 1000);
+                }
+                p.finish(n);
+                percentiles("lat_us", &mut lat);
+            }
+            "conc" => {
+                let per = sizes.conc / CONC_CLIENTS;
+                let p = Probe::start();
+                conc(small, per).await;
+                p.finish(per * CONC_CLIENTS);
+            }
+            "big" => {
+                let url = format!("{base}/big");
+                let p = Probe::start();
+                let mut bytes = 0;
+                for _ in 0..sizes.big {
+                    bytes += get(c, &url, None).await.1;
+                }
+                assert_eq!(bytes, sizes.big * crate::BIG_LEN, "short body");
+                report("mb_s", bytes as f64 / 1e6 / p.elapsed().as_secs_f64());
+                p.finish(sizes.big);
+            }
+            "sse" => {
+                get(c, &small, None).await; // warm-up: cold has its own row
+                let p = Probe::start();
+                let mut parser = SseParser::default();
+                c.get(&format!("{base}/sse"), None, |b| parser.feed(b))
+                    .await;
+                assert_eq!(parser.events, crate::SSE_EVENTS, "event count");
+                p.finish(parser.events);
+            }
+            "ttfb" => {
+                report("cold_ms", get(c, base, None).await.0 as f64 / 1e6);
+                let mut warm = Vec::new();
+                for _ in 0..10 {
+                    warm.push(get(c, base, None).await.0 / 1000);
+                }
+                percentiles("warm_us", &mut warm);
+            }
+            other => crate::unsupported(other),
+        }
+    }
+}
+
+/// `ws` target from a base URL: (`ws[s]://…/ws`, `host:port`, TLS?).
+pub fn ws_target(base: &str) -> (String, String, bool) {
+    let (scheme, addr) = base.split_once("://").expect("base URL");
+    let tls = scheme == "https";
+    let ws = if tls { "wss" } else { "ws" };
+    (format!("{ws}://{addr}/ws"), addr.to_owned(), tls)
 }

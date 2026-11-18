@@ -42,19 +42,12 @@ async fn ws(client: &net::Client, url: &str, n: usize) {
         .connect_ws(net::Request::get(url))
         .await
         .expect("connect_ws");
-    let mut lat = Vec::with_capacity(n);
-    let p = Probe::start();
-    for _ in 0..n {
-        let t = Instant::now();
-        ws.send(net::WsMessage::binary(bench::WS_MSG))
-            .await
-            .expect("ws send");
-        let echo = ws.recv().await.expect("ws recv");
-        assert_eq!(echo, net::WsMessage::binary(bench::WS_MSG), "echo");
-        lat.push(ns_since(t) / 1000);
-    }
-    p.finish(n);
-    percentiles("rtt_us", &mut lat);
+    let msg = net::WsMessage::binary(bench::WS_MSG); // static: clones never allocate
+    bench::ws_rounds(n, async || {
+        ws.send(msg.clone()).await.expect("ws send");
+        assert_eq!(ws.recv().await.expect("ws recv"), msg, "echo");
+    })
+    .await;
 }
 
 fn main() {
