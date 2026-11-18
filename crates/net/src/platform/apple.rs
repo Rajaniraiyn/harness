@@ -432,6 +432,9 @@ impl PlatformClient {
         let s = self.session();
         let ns_req = self.url_request(req)?;
         let task = s.session.webSocketTaskWithRequest(&ns_req);
+        // The core's message cap (NSURLSession's default is 1 MiB).
+        let max = isize::try_from(self.options.max_ws_message).unwrap_or(isize::MAX);
+        task.setMaximumMessageSize(max);
         let (tx, rx) = oneshot::channel();
         s.delegate
             .ivars()

@@ -19,9 +19,8 @@ use std::collections::VecDeque;
 use std::future::poll_fn;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll, Waker};
-use std::time::Duration;
 
-use bytes::{Buf, Bytes, BytesMut};
+use bytes::{Buf, BytesMut};
 use http::{HeaderValue, Method, header};
 use windows_sys::Win32::Security::Cryptography as cr;
 
@@ -30,11 +29,10 @@ use super::{Flow, IdleTimer, Shared, h1, send_and_read_head};
 use crate::error::{NetError, TimeoutPhase};
 use crate::platform::Prepared;
 use crate::policy;
-use crate::ws::WsMessage;
+use crate::util::Waiters;
+use crate::ws::{CLOSE_TIMEOUT, CLOSE_TOO_BIG, WsMessage, closed, parse_close, received};
 
 const GUID: &[u8] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
-/// Match the default `WinHTTP` close deadline.
-const CLOSE_TIMEOUT: Duration = Duration::from_secs(10);
 
 // ——————————————————————————————— pure framing ———————————————————————————————
 
@@ -167,26 +165,6 @@ pub(crate) fn encode_head(op: Op, len: usize, mask: [u8; 4], out: &mut [u8; 14])
 fn mask_into(dst: &mut [u8], src: &[u8], mask: [u8; 4], at: usize) {
     for (i, (d, s)) in dst.iter_mut().zip(src).enumerate() {
         *d = s ^ mask[(at + i) & 3];
-    }
-}
-
-/// Close payload → `(code, reason)`; `None` = no status.
-///
-/// # Errors
-/// One-byte payload, a code a peer must not send, or a non-UTF-8 reason.
-pub(crate) fn parse_close(p: &[u8]) -> Result<Option<(u16, String)>, NetError> {
-    match p {
-        [] => Ok(None),
-        [_] => Err(proto("close payload of one byte")),
-        [a, b, reason @ ..] => {
-            let code = u16::from_be_bytes([*a, *b]);
-            if !matches!(code, 1000..=1003 | 1007..=1014 | 3000..=4999) {
-                return Err(proto("invalid close code"));
-            }
-            let reason =
-                std::str::from_utf8(reason).map_err(|_| proto("close reason not UTF-8"))?;
-            Ok(Some((code, reason.to_owned())))
-        }
     }
 }
 
@@ -342,22 +320,6 @@ fn check_upgrade(h: &http::HeaderMap, key: &[u8]) -> Result<(), NetError> {
 
 // ——————————————————————————————— connection ———————————————————————————————
 
-/// Tasks parked on one side (the socket registration wakes one of them).
-#[derive(Default)]
-struct Waiters(Vec<Waker>);
-
-impl Waiters {
-    fn register(&mut self, cx: &Context<'_>) {
-        if !self.0.iter().any(|w| w.will_wake(cx.waker())) {
-            self.0.push(cx.waker().clone());
-        }
-    }
-
-    fn take(&mut self) -> Vec<Waker> {
-        std::mem::take(&mut self.0)
-    }
-}
-
 struct State {
     conn: Conn,
     /// `ClientOptions::max_ws_message`.
@@ -389,8 +351,18 @@ impl std::fmt::Debug for NativeWebSocket {
     }
 }
 
-fn closed() -> NetError {
-    NetError::Protocol("websocket is closed".into())
+/// Deregisters a cancelled `recv`'s waker on drop.
+struct Parked<'a> {
+    ws: &'a NativeWebSocket,
+    waker: Option<Waker>,
+}
+
+impl Drop for Parked<'_> {
+    fn drop(&mut self) {
+        if let Some(w) = &self.waker {
+            self.ws.lock().readers.remove(w);
+        }
+    }
 }
 
 enum Frame {
@@ -426,6 +398,11 @@ impl State {
         };
         let partial = self.partial.as_ref().map_or(0, |(_, b)| b.len() as u64);
         if !h.op.is_control() && partial + h.payload > self.max_message {
+            // 1009, flushed best effort before the connection fails.
+            if !self.local_closed {
+                self.local_closed = true;
+                self.queue(Op::Close, &CLOSE_TOO_BIG.to_be_bytes())?;
+            }
             return Err(NetError::BodyLimit(self.max_message));
         }
         let total = h.len + h.payload as usize;
@@ -463,7 +440,11 @@ impl State {
                     return Ok(Some(Frame::Nothing));
                 }
                 let (text, buf) = self.partial.take().expect("partial message");
-                data(if text { Op::Text } else { Op::Binary }, buf.freeze())?
+                received(if text {
+                    WsMessage::Text(buf.freeze())
+                } else {
+                    WsMessage::Binary(buf.freeze())
+                })?
             }
             Op::Text | Op::Binary => {
                 if self.partial.is_some() {
@@ -474,7 +455,11 @@ impl State {
                     self.partial = Some((text, payload));
                     return Ok(Some(Frame::Nothing));
                 }
-                data(h.op, payload.freeze())?
+                received(if text {
+                    WsMessage::Text(payload.freeze())
+                } else {
+                    WsMessage::Binary(payload.freeze())
+                })?
             }
         };
         Ok(Some(Frame::Message(msg)))
@@ -487,7 +472,12 @@ impl State {
                 Ok(Some(Frame::Message(m))) => return Poll::Ready(Ok(m)),
                 Ok(Some(Frame::Nothing)) => continue,
                 Ok(None) => {}
-                Err(e) => return Poll::Ready(Err(self.fail(e))),
+                Err(e) => {
+                    if self.local_closed {
+                        let _ = self.conn.poll_flush(cx);
+                    }
+                    return Poll::Ready(Err(self.fail(e)));
+                }
             }
             // Replies (pong / close echo) go out as reading proceeds.
             if self.conn.pending_write() > 0
@@ -528,15 +518,6 @@ impl State {
     }
 }
 
-fn data(op: Op, b: Bytes) -> Result<WsMessage, NetError> {
-    if op == Op::Text {
-        std::str::from_utf8(&b).map_err(|_| proto("text message is not UTF-8 (1007)"))?;
-        Ok(WsMessage::Text(b))
-    } else {
-        Ok(WsMessage::Binary(b))
-    }
-}
-
 impl NativeWebSocket {
     fn new(conn: Conn, max_message: u64) -> Self {
         Self {
@@ -571,14 +552,13 @@ impl NativeWebSocket {
         let mut s = self.lock();
         let r = f(&mut s);
         let wake = if r.is_ready() {
-            let mut w = s.readers.take();
-            w.extend(s.writers.take());
-            w
+            (s.readers.take(), s.writers.take())
         } else {
-            Vec::new()
+            Default::default()
         };
         drop(s);
-        wake.into_iter().for_each(Waker::wake);
+        wake.0.wake();
+        wake.1.wake();
         r
     }
 
@@ -609,8 +589,13 @@ impl NativeWebSocket {
     }
 
     pub(crate) async fn recv(&self) -> Result<WsMessage, NetError> {
+        // A dropped (cancelled) receive leaves no waker behind.
+        let mut parked = Parked {
+            ws: self,
+            waker: None,
+        };
         poll_fn(|cx| {
-            self.with(|s| {
+            let r = self.with(|s| {
                 if let Some(m) = s.ready.pop_front() {
                     s.close_delivered |= matches!(m, WsMessage::Close(_));
                     return Poll::Ready(Ok(m));
@@ -626,25 +611,33 @@ impl NativeWebSocket {
                     s.close_delivered = true;
                 }
                 r
-            })
+            });
+            parked.waker = r.is_pending().then(|| cx.waker().clone());
+            r
         })
         .await
     }
 
+    /// Receive waiters registered right now (tests).
+    #[cfg(test)]
+    pub(crate) fn waiting(&self) -> usize {
+        self.lock().readers.len()
+    }
+
     /// Close handshake: our close frame, then the peer's (queued for `recv`).
     pub(crate) async fn close(&self, code: u16, reason: &str) -> Result<(), NetError> {
-        match rt::timeout(CLOSE_TIMEOUT, self.close_handshake(code, reason)).await {
-            Ok(result) => result,
-            Err(_) => {
-                poll_fn(|_| {
-                    self.with(|s| {
-                        s.conn.abort();
-                        Poll::Ready(Err(s.fail(NetError::timeout(TimeoutPhase::Total))))
-                    })
-                })
-                .await
-            }
-        }
+        let Ok(result) = rt::timeout(CLOSE_TIMEOUT, self.close_handshake(code, reason)).await
+        else {
+            let mut s = self.lock();
+            s.conn.abort();
+            let err = s.fail(NetError::timeout(TimeoutPhase::Total));
+            let wake = (s.readers.take(), s.writers.take());
+            drop(s);
+            wake.0.wake();
+            wake.1.wake();
+            return Err(err);
+        };
+        result
     }
 
     async fn close_handshake(&self, code: u16, reason: &str) -> Result<(), NetError> {
@@ -743,12 +736,6 @@ mod tests {
         assert_eq!(&out[..6], &[0x81, 0x85, 1, 2, 3, 4]);
         assert_eq!(encode_head(Op::Binary, 70_000, [0; 4], &mut out), 14);
         assert_eq!(out[1], 0xff);
-        assert_eq!(
-            parse_close(&[0x03, 0xe8, b'o', b'k']).expect("ok"),
-            Some((1000, "ok".into()))
-        );
-        assert!(parse_close(&[0x03]).is_err());
-        assert!(parse_close(&[0x03, 0xed]).is_err(), "1005 may not be sent");
     }
 
     #[test]

@@ -102,10 +102,119 @@ fn not_data(msg: &WsMessage) -> NetError {
     NetError::Protocol(format!("expected a websocket data frame, got {msg:?}"))
 }
 
+/// How long `close()` waits for the peer's close frame before dropping
+/// the connection (then [`crate::TimeoutPhase::Total`]), on every backend
+/// that sees it (`NSURLSession` runs the handshake itself).
+#[cfg_attr(
+    any(target_vendor = "apple", target_os = "android"),
+    expect(
+        dead_code,
+        reason = "NSURLSession runs the close handshake; no Android WebSocket"
+    )
+)]
+pub(crate) const CLOSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// RFC 6455 §7.4.1: message too big to process (sent when a message
+/// exceeds `ClientOptions::max_ws_message`).
+#[cfg_attr(
+    any(target_vendor = "apple", target_os = "android"),
+    expect(
+        dead_code,
+        reason = "NSURLSession enforces maximumMessageSize; no Android WebSocket"
+    )
+)]
+pub(crate) const CLOSE_TOO_BIG: u16 = 1009;
+
+/// RFC 6455 §7.4: a close code an endpoint may put on the wire.
+const fn valid_close_code(code: u16) -> bool {
+    matches!(code, 1000..=1003 | 1007..=1014 | 3000..=4999)
+}
+
+/// The error of every operation after the close handshake.
+#[cfg_attr(
+    any(target_vendor = "apple", target_os = "android"),
+    expect(
+        dead_code,
+        reason = "NSURLSession reports its own errors; no Android WebSocket"
+    )
+)]
+pub(crate) fn closed() -> NetError {
+    NetError::Protocol("websocket is closed".into())
+}
+
+/// A peer's close status, strictly (RFC 6455 §5.5.1 / §7.4: a code a peer
+/// must not send, or a non-UTF-8 reason, fails the connection). `None` =
+/// no status (an empty close frame).
+///
+/// # Errors
+/// [`NetError::Protocol`] for an invalid code or reason.
+#[cfg_attr(
+    all(any(target_vendor = "apple", target_os = "android"), not(test)),
+    expect(
+        dead_code,
+        reason = "NSURLSession parses close frames; Android has no WebSocket"
+    )
+)]
+pub(crate) fn close_status(code: u16, reason: &[u8]) -> Result<(u16, String), NetError> {
+    if !valid_close_code(code) {
+        return Err(NetError::Protocol(format!(
+            "invalid websocket close code {code}"
+        )));
+    }
+    let reason = std::str::from_utf8(reason)
+        .map_err(|_| NetError::Protocol("websocket close reason is not UTF-8".into()))?;
+    Ok((code, reason.to_owned()))
+}
+
+/// A close frame's payload → [`WsMessage::Close`] content ([`close_status`]).
+///
+/// # Errors
+/// A one-byte payload, or an invalid code / reason.
+#[cfg_attr(
+    all(
+        any(
+            target_vendor = "apple",
+            target_os = "android",
+            all(windows, not(feature = "winsock-transport"))
+        ),
+        not(test)
+    ),
+    expect(dead_code, reason = "these stacks hand over parsed close frames")
+)]
+pub(crate) fn parse_close(payload: &[u8]) -> Result<Option<(u16, String)>, NetError> {
+    match payload {
+        [] => Ok(None),
+        [_] => Err(NetError::Protocol(
+            "websocket close payload of one byte".into(),
+        )),
+        [a, b, reason @ ..] => close_status(u16::from_be_bytes([*a, *b]), reason).map(Some),
+    }
+}
+
+/// A received message as delivered: text must be UTF-8 (RFC 6455 §8.1,
+/// close code 1007).
+///
+/// # Errors
+/// [`NetError::Protocol`] for a text message that is not UTF-8.
+#[cfg_attr(
+    all(any(target_vendor = "apple", target_os = "android"), not(test)),
+    expect(
+        dead_code,
+        reason = "NSURLSession hands over NSString text; Android has no WebSocket"
+    )
+)]
+pub(crate) fn received(msg: WsMessage) -> Result<WsMessage, NetError> {
+    match &msg {
+        WsMessage::Text(b) if std::str::from_utf8(b).is_err() => Err(NetError::Protocol(
+            "websocket text message is not UTF-8".into(),
+        )),
+        _ => Ok(msg),
+    }
+}
+
 /// RFC 6455 §7.4 / §5.5: codes a client may send; reason ≤ 123 bytes.
 fn check_close(code: u16, reason: &str) -> Result<(), NetError> {
-    let valid = matches!(code, 1000..=1003 | 1007..=1014 | 3000..=4999);
-    if !valid {
+    if !valid_close_code(code) {
         return Err(NetError::Invalid(format!("websocket close code {code}")));
     }
     if reason.len() > 123 {
@@ -191,5 +300,23 @@ mod tests {
             assert!(check_close(bad, "").is_err(), "{bad}");
         }
         assert!(check_close(1000, &"x".repeat(124)).is_err());
+    }
+
+    #[test]
+    fn peer_close_and_data() {
+        assert_eq!(parse_close(&[]), Ok(None));
+        assert_eq!(
+            parse_close(&[0x03, 0xe8, b'o', b'k']),
+            Ok(Some((1000, "ok".into())))
+        );
+        assert!(parse_close(&[0x03]).is_err());
+        assert!(parse_close(&[0x03, 0xed]).is_err(), "1005 is never sent");
+        assert!(parse_close(&[0x03, 0xe8, 0xff]).is_err());
+        let bad = Bytes::from_static(b"\xff");
+        assert!(received(WsMessage::Text(bad.clone())).is_err());
+        assert_eq!(
+            received(WsMessage::Binary(bad.clone())),
+            Ok(WsMessage::Binary(bad))
+        );
     }
 }

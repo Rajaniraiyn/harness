@@ -103,6 +103,59 @@ pub(crate) mod oneshot {
     }
 }
 
+/// Tasks parked on one side of a socket. The usual single waiter lives
+/// inline, so register → take → wake never allocates.
+#[cfg(windows)]
+#[derive(Default)]
+pub(crate) struct Waiters {
+    first: Option<std::task::Waker>,
+    rest: Vec<std::task::Waker>,
+}
+
+#[cfg(windows)]
+impl Waiters {
+    pub(crate) fn register(&mut self, cx: &Context<'_>) {
+        let w = cx.waker();
+        match &self.first {
+            None => self.first = Some(w.clone()),
+            Some(f) if f.will_wake(w) => {}
+            Some(_) if self.rest.iter().any(|r| r.will_wake(w)) => {}
+            Some(_) => self.rest.push(w.clone()),
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.first.is_none()
+    }
+
+    /// Registered tasks (tests).
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        usize::from(self.first.is_some()) + self.rest.len()
+    }
+
+    /// Move the waiters out (woken after the state lock is released).
+    pub(crate) fn take(&mut self) -> Self {
+        std::mem::take(self)
+    }
+
+    /// Forget `w` (its future was dropped).
+    pub(crate) fn remove(&mut self, w: &std::task::Waker) {
+        if self.first.as_ref().is_some_and(|f| f.will_wake(w)) {
+            self.first = self.rest.pop();
+        } else {
+            self.rest.retain(|r| !r.will_wake(w));
+        }
+    }
+
+    pub(crate) fn wake(self) {
+        self.first
+            .into_iter()
+            .chain(self.rest)
+            .for_each(std::task::Waker::wake);
+    }
+}
+
 /// `future` bounded by `limit` (`None` = unbounded). One poll site: a
 /// `match` between `rt::timeout(t, f)` and `f` would emit `f`'s state
 /// machine twice.

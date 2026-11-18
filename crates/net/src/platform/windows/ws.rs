@@ -29,7 +29,6 @@ use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering, fence};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::task::{Context, Poll, Waker};
-use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
 use windows_sys::Win32::Networking::WinHttp as wh;
@@ -39,7 +38,8 @@ use super::{Hop, Opened, Origin, RedirectMode, Session, open_request};
 use crate::error::NetError;
 use crate::options::ClientOptions;
 use crate::platform::Prepared;
-use crate::ws::WsMessage;
+use crate::util::Waiters;
+use crate::ws::{CLOSE_TIMEOUT, CLOSE_TOO_BIG, WsMessage, closed};
 use rt::sync::oneshot;
 
 const FLAGS: u32 = wh::WINHTTP_CALLBACK_FLAG_SENDREQUEST_COMPLETE
@@ -66,10 +66,6 @@ const MAX_RECV: usize = 1024 * 1024;
 const MAX_KEEP: usize = 64 * 1024;
 /// RFC 6455 §5.5: control frame payload ≤ 125 bytes (2 for the code).
 const MAX_CLOSE_REASON: usize = 123;
-/// How long `close()` waits for the peer's close frame.
-const CLOSE_TIMEOUT: Duration = Duration::from_secs(10);
-/// RFC 6455 §7.4.1: message too big to process.
-const CLOSE_TOO_BIG: u16 = 1009;
 
 /// What occupies the single send slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -175,55 +171,6 @@ fn raw(payload: &Bytes) -> (*const c_void, u32) {
     } else {
         // Lengths are checked against u32 before a payload gets here.
         (payload.as_ptr().cast(), payload.len() as u32)
-    }
-}
-
-fn closed_error() -> NetError {
-    NetError::Protocol("websocket is closed".into())
-}
-
-/// Tasks parked on one side of the socket. The usual single waiter lives
-/// inline, so register → take → wake never allocates.
-#[derive(Default)]
-struct Waiters {
-    first: Option<Waker>,
-    rest: Vec<Waker>,
-}
-
-impl Waiters {
-    fn register(&mut self, cx: &Context<'_>) {
-        let w = cx.waker();
-        match &self.first {
-            None => self.first = Some(w.clone()),
-            Some(f) if f.will_wake(w) => {}
-            Some(_) if self.rest.iter().any(|r| r.will_wake(w)) => {}
-            Some(_) => self.rest.push(w.clone()),
-        }
-    }
-
-    fn is_empty(&self) -> bool {
-        self.first.is_none()
-    }
-
-    /// Move the waiters out (woken after the state lock is released).
-    fn take(&mut self) -> Self {
-        std::mem::take(self)
-    }
-
-    /// Forget `w` (its future was dropped).
-    fn remove(&mut self, w: &Waker) {
-        if self.first.as_ref().is_some_and(|f| f.will_wake(w)) {
-            self.first = self.rest.pop();
-        } else {
-            self.rest.retain(|r| !r.will_wake(w));
-        }
-    }
-
-    fn wake(self) {
-        self.first
-            .into_iter()
-            .chain(self.rest)
-            .for_each(Waker::wake);
     }
 }
 
@@ -419,7 +366,7 @@ impl WsShared {
                 return Poll::Ready(Err(err.clone()));
             }
             if s.local_closed {
-                return Poll::Ready(Err(closed_error()));
+                return Poll::Ready(Err(closed()));
             }
             if s.send != SendOp::Idle {
                 s.send_waiters.register(cx);
@@ -465,7 +412,7 @@ impl WsShared {
         let err = match rc {
             Some(0 | windows_sys::Win32::Foundation::ERROR_IO_PENDING) => return Ok(()),
             Some(code) => ffi::map_error(op.api(), code),
-            None => closed_error(),
+            None => closed(),
         };
         self.send_finished(Err(err.clone()));
         Err(err)
@@ -535,7 +482,7 @@ impl WsShared {
             if s.peer_closed
                 || (s.local_closed && !s.closing && s.send == SendOp::Idle && !s.recv_busy)
             {
-                return Poll::Ready(Err(closed_error()));
+                return Poll::Ready(Err(closed()));
             }
             s.recv_waiters.register(cx);
             reg.track(cx);
@@ -608,7 +555,7 @@ impl WsShared {
         match rc {
             Some(0 | windows_sys::Win32::Foundation::ERROR_IO_PENDING) => {}
             Some(code) => self.recv_failed(ffi::map_error("WinHttpWebSocketReceive", code)),
-            None => self.recv_failed(closed_error()),
+            None => self.recv_failed(closed()),
         }
     }
 
@@ -681,11 +628,15 @@ impl WsShared {
                         if s.rx.capacity() > MAX_KEEP {
                             s.rx = BytesMut::new();
                         }
-                        s.ready.push_back(Ok(if text {
+                        let msg = crate::ws::received(if text {
                             WsMessage::Text(payload)
                         } else {
                             WsMessage::Binary(payload)
-                        }));
+                        });
+                        if let Err(e) = &msg {
+                            s.error.get_or_insert_with(|| e.clone());
+                        }
+                        s.ready.push_back(msg);
                         s.recv_waiters.take()
                     }
                     other => {
@@ -742,12 +693,13 @@ impl WsShared {
                 }
             })
         });
-        let close = (rc == Some(0)).then(|| {
-            (
-                code,
-                String::from_utf8_lossy(&reason[..(len as usize).min(reason.len())]).into_owned(),
-            )
-        });
+        // `WINHTTP_WEB_SOCKET_EMPTY_CLOSE_STATUS` (1005) = no status.
+        let close = match rc {
+            Some(0) if code != 1005 => {
+                crate::ws::close_status(code, &reason[..(len as usize).min(reason.len())]).map(Some)
+            }
+            _ => Ok(None),
+        };
         let (waiters, close_waiters) = {
             let mut s = self.state();
             if !s.peer_closed {
@@ -756,7 +708,10 @@ impl WsShared {
                 if !s.recv_busy {
                     s.rx.clear();
                 }
-                s.ready.push_back(Ok(WsMessage::Close(close)));
+                if let Err(e) = &close {
+                    s.error.get_or_insert_with(|| e.clone());
+                }
+                s.ready.push_back(close.map(WsMessage::Close));
             }
             (s.recv_waiters.take(), s.close_waiters.take())
         };
@@ -954,8 +909,7 @@ impl Drop for Registration<'_> {
 impl PlatformWebSocket {
     /// Receive waiters registered right now.
     pub(crate) fn waiting(&self) -> usize {
-        let s = self.shared.state();
-        usize::from(s.recv_waiters.first.is_some()) + s.recv_waiters.rest.len()
+        self.shared.state().recv_waiters.len()
     }
 }
 

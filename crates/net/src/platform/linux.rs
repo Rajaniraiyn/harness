@@ -1029,6 +1029,8 @@ struct Ws {
     /// First field: dropped before the buffers below.
     easy: Easy,
     id: usize,
+    /// `ClientOptions::max_ws_message`.
+    max_message: usize,
     state: WsState,
 }
 
@@ -1057,14 +1059,17 @@ struct WsOpen {
     peer_closed: bool,
     /// Connection failed — later ops get this error.
     dead: Option<NetError>,
+    /// `ClientOptions::max_ws_message`: a larger data message closes with 1009.
+    max_message: usize,
 }
 
 const WS_BUF: usize = 16 * 1024;
 
 impl WsOpen {
-    fn new(sock: Socket) -> Self {
+    fn new(sock: Socket, max_message: usize) -> Self {
         Self {
             sock,
+            max_message,
             sendq: VecDeque::new(),
             recvq: VecDeque::new(),
             data: BytesMut::new(),
@@ -1183,22 +1188,22 @@ impl WsOpen {
                 }
                 let payload = self.ctrl.split().freeze();
                 let msg = if flags & CURLWS_CLOSE != 0 {
-                    let (code, reason) = parse_close(&payload);
+                    let close = match crate::ws::parse_close(&payload) {
+                        Ok(close) => close,
+                        Err(e) => return self.kill(e),
+                    };
                     self.peer_closed = true;
                     if !self.close_sent {
                         // Echo the close (RFC 6455 §5.5.1); flushed on the next service pass.
                         self.close_sent = true;
                         let (tx, _rx) = oneshot::channel();
-                        // 1005 means "no code" and must not appear on the wire.
-                        let echo = if code == 1005 {
-                            Bytes::new()
-                        } else {
+                        let echo = close.as_ref().map_or_else(Bytes::new, |(code, _)| {
                             Bytes::copy_from_slice(&code.to_be_bytes())
-                        };
+                        });
                         self.sendq.push_back((echo, CURLWS_CLOSE, 0, tx));
                         self.want |= CURL_WAIT_POLLOUT;
                     }
-                    WsMessage::Close(Some((code, reason)))
+                    WsMessage::Close(close)
                 } else if flags & CURLWS_PING != 0 {
                     WsMessage::Ping(payload)
                 } else {
@@ -1207,7 +1212,7 @@ impl WsOpen {
                 self.deliver(msg);
                 if self.peer_closed {
                     for reply in self.recvq.drain(..) {
-                        reply.complete(Err(NetError::Protocol("websocket closed".into())));
+                        reply.complete(Err(crate::ws::closed()));
                     }
                 }
                 continue;
@@ -1215,16 +1220,38 @@ impl WsOpen {
             if self.data.is_empty() {
                 self.data_flags = flags;
             }
+            if self.data.len() + chunk.len() > self.max_message {
+                // Best effort: one close frame (1009), then the socket is dead.
+                let close = crate::ws::CLOSE_TOO_BIG.to_be_bytes();
+                let mut written = 0usize;
+                // SAFETY: open connect-only easy on the reactor thread.
+                let _ = unsafe {
+                    send(
+                        easy.raw(),
+                        close.as_ptr().cast(),
+                        close.len(),
+                        &raw mut written,
+                        0,
+                        CURLWS_CLOSE,
+                    )
+                };
+                self.close_sent = true;
+                return self.kill(NetError::BodyLimit(self.max_message as u64));
+            }
             self.data.extend_from_slice(chunk);
             if bytesleft > 0 || flags & CURLWS_CONT != 0 {
                 continue; // more of this frame / message
             }
             let payload = self.data.split().freeze();
-            self.deliver(if self.data_flags & CURLWS_TEXT != 0 {
+            let msg = if self.data_flags & CURLWS_TEXT != 0 {
                 WsMessage::Text(payload)
             } else {
                 WsMessage::Binary(payload)
-            });
+            };
+            match crate::ws::received(msg) {
+                Ok(msg) => self.deliver(msg),
+                Err(e) => return self.kill(e),
+            }
         }
     }
 
@@ -1232,16 +1259,6 @@ impl WsOpen {
         if let Some(reply) = self.recvq.pop_front() {
             reply.complete(Ok(msg));
         }
-    }
-}
-
-fn parse_close(payload: &[u8]) -> (u16, String) {
-    match payload {
-        [a, b, reason @ ..] => (
-            u16::from_be_bytes([*a, *b]),
-            String::from_utf8_lossy(reason).into_owned(),
-        ),
-        _ => (1005, String::new()), // "no status received"
     }
 }
 
@@ -1419,9 +1436,7 @@ impl Reactor {
                 }
                 o.sendq.push_back((buf, flags, 0, reply));
             }
-            WsOp::Recv(reply) if o.peer_closed => {
-                reply.complete(Err(NetError::Protocol("websocket closed".into())));
-            }
+            WsOp::Recv(reply) if o.peer_closed => reply.complete(Err(crate::ws::closed())),
             WsOp::Recv(reply) => o.recvq.push_back(reply),
         }
     }
@@ -1469,7 +1484,7 @@ impl Reactor {
 
     fn ws_connected(&mut self, mut ws: Ws, result: CurlCode) {
         let WsState::Connecting { reply, handle, .. } =
-            std::mem::replace(&mut ws.state, WsState::Open(Box::new(WsOpen::new(-1))))
+            std::mem::replace(&mut ws.state, WsState::Open(Box::new(WsOpen::new(-1, 0))))
         else {
             unreachable!("drain_done passes connecting sockets only");
         };
@@ -1492,7 +1507,7 @@ impl Reactor {
         };
         match outcome {
             Ok(sock) => {
-                ws.state = WsState::Open(Box::new(WsOpen::new(sock)));
+                ws.state = WsState::Open(Box::new(WsOpen::new(sock, ws.max_message)));
                 let id = ws.id;
                 self.ws.insert(id, ws);
                 reply.complete(Ok(PlatformWebSocket { id, handle }));
@@ -1797,6 +1812,7 @@ impl PlatformClient {
         handle.post(Cmd::WsConnect(Box::new(Ws {
             easy,
             id,
+            max_message: usize::try_from(self.options.max_ws_message).unwrap_or(usize::MAX),
             state: WsState::Connecting {
                 _headers: headers,
                 reply,
@@ -1908,7 +1924,14 @@ impl PlatformWebSocket {
         let mut payload = Vec::with_capacity(2 + reason.len());
         payload.extend_from_slice(&code.to_be_bytes());
         payload.extend_from_slice(reason.as_bytes());
-        self.op_send(Bytes::from(payload), CURLWS_CLOSE).await
+        // Bounded like every backend's close; the socket is dropped with
+        // the connection afterwards.
+        rt::timeout(
+            crate::ws::CLOSE_TIMEOUT,
+            self.op_send(Bytes::from(payload), CURLWS_CLOSE),
+        )
+        .await
+        .unwrap_or_else(|_| Err(NetError::timeout(TimeoutPhase::Total)))
     }
 }
 
@@ -1936,12 +1959,6 @@ mod tests {
         assert!(!is_final_block(302, &h, F));
         assert!(is_final_block(302, &h, crate::Redirects::NONE));
         assert!(is_final_block(304, &h, F));
-    }
-
-    #[test]
-    fn close_payload() {
-        assert_eq!(parse_close(&[0x03, 0xe8, b'o', b'k']), (1000, "ok".into()));
-        assert_eq!(parse_close(&[]), (1005, String::new()));
     }
 
     #[test]

@@ -153,7 +153,7 @@ pub(crate) fn origin_key(uri: &Uri) -> Option<Box<str>> {
 /// Headers describing a request body, dropped with it when a redirect
 /// rewrites the method to `GET`.
 #[cfg_attr(
-    all(target_os = "linux", not(target_os = "android"), not(test)),
+    all(target_os = "linux", not(target_os = "android")),
     expect(dead_code, reason = "curl rewrites the request itself")
 )]
 pub(crate) const BODY_HEADERS: [http::HeaderName; 5] = [
@@ -173,7 +173,7 @@ pub(crate) const BODY_HEADERS: [http::HeaderName; 5] = [
 /// # Errors
 /// [`NetError::TooManyRedirects`].
 #[cfg_attr(
-    not(any(windows, target_os = "android", test)),
+    not(any(windows, target_os = "android")),
     expect(
         dead_code,
         reason = "NSURLSession and curl follow redirects themselves"
@@ -218,7 +218,7 @@ pub(crate) fn follow(
 
 /// A response's `Location` value, when it is text.
 #[cfg_attr(
-    not(any(windows, target_os = "android", test)),
+    not(any(windows, target_os = "android")),
     expect(
         dead_code,
         reason = "NSURLSession and curl follow redirects themselves"

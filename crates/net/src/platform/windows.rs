@@ -73,13 +73,13 @@ impl PlatformWebSocket {
             Self::Native(n) => n.close(code, reason).await,
         }
     }
-    /// Tasks parked on the `WinHTTP` socket (tests).
+    /// Receive tasks parked on the socket (tests).
     #[cfg(test)]
     pub(crate) fn waiting(&self) -> usize {
         match self {
             Self::WinHttp(w) => w.waiting(),
             #[cfg(feature = "winsock-transport")]
-            Self::Native(_) => 0,
+            Self::Native(n) => n.waiting(),
         }
     }
 }
