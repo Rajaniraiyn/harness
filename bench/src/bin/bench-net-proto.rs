@@ -54,7 +54,7 @@ fn main() {
     let mut builder = net::Client::builder()
         .proxy(net::ProxyOptions::None)
         .insecure_skip_verify(true);
-    // `native-h1` / `native-h2` (Windows): the same over `net::Transport::Native`.
+    // `native-h1` / `native-h2` (Windows): the same over `net::Transport::Winsock`.
     // `nativeb-*`: plus the BCrypt record layer (option B).
     let bcrypt = args.flavor.starts_with("nativeb-");
     let flavor = args
@@ -63,7 +63,7 @@ fn main() {
         .or_else(|| args.flavor.strip_prefix("nativeb-"));
     #[cfg(windows)]
     if flavor.is_some() {
-        builder = builder.windows_transport(net::Transport::Native);
+        builder = builder.windows_transport(net::Transport::Winsock);
         if bcrypt {
             builder = builder.windows_tls_records(net::TlsRecords::Bcrypt);
         }

@@ -126,15 +126,16 @@ fn wait_zero(counter: &AtomicUsize, what: &str) {
     }
 }
 
-/// Builder for live tests: `NET_TEST_TRANSPORT=native` runs them on the
-/// native transport instead of `WinHTTP`.
+/// Builder for live tests: `NET_TEST_TRANSPORT=winsock` (with the
+/// `winsock-transport` feature) runs them on the Winsock transport instead
+/// of `WinHTTP`.
 fn builder() -> crate::ClientOptions {
     let b = Client::builder();
-    if std::env::var("NET_TEST_TRANSPORT").is_ok_and(|v| v == "native") {
-        b.windows_transport(crate::Transport::Native)
-    } else {
-        b
+    #[cfg(feature = "winsock-transport")]
+    if std::env::var("NET_TEST_TRANSPORT").is_ok_and(|v| v == "winsock") {
+        return b.windows_transport(crate::Transport::Winsock);
     }
+    b
 }
 
 fn client() -> Client {

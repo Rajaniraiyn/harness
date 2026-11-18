@@ -34,8 +34,10 @@ mod ws;
 pub use codec::{Encoded, Format, FrameDecoder, FromBody, IntoBody, Raw, Text};
 pub use error::{IoError, NetError, TimeoutPhase};
 pub use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Version};
+#[cfg(all(windows, feature = "winsock-transport"))]
+pub use options::TlsRecords;
 #[cfg(windows)]
-pub use options::{Autologon, ProxyResolution, TlsRecords, Transport};
+pub use options::{Autologon, ProxyResolution, Transport};
 pub use options::{ClientOptions, HttpVersionPref, RequestOptions};
 pub use policy::{CustomProxy, ProxyOptions, ProxyUrl, Redirects, Timeouts};
 pub use reactor::BodyStream;

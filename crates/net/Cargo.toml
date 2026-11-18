@@ -12,10 +12,11 @@ workspace = true
 flags = "--output-format=terse"
 
 [features]
-default = ["native"]
-# Windows: the native transport (`Transport::Native`). Off = `WinHTTP` only
-# (smaller binary; `Transport::Native` then selects `WinHTTP`).
-native = []
+default = []
+# Windows: `Transport::Winsock` — net's own HTTP/1.1, HTTP/2 and WebSocket
+# over Winsock + SChannel on rt's reactor (faster, ~250 KB larger), with the
+# `TlsRecords` option. Without it every request uses `WinHTTP`.
+winsock-transport = []
 
 [dependencies]
 atomic-waker = { workspace = true }

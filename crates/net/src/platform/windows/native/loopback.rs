@@ -85,7 +85,7 @@ fn serve(mut conn: TcpStream, handler: &Handler) {
 
 pub(super) fn native() -> Client {
     Client::builder()
-        .windows_transport(Transport::Native)
+        .windows_transport(Transport::Winsock)
         .proxy(crate::ProxyOptions::None)
         .timeout(Duration::from_secs(20))
         .build()
@@ -245,7 +245,7 @@ fn timeouts_and_errors() {
         ok("x")
     }));
     let c = Client::builder()
-        .windows_transport(Transport::Native)
+        .windows_transport(Transport::Winsock)
         .proxy(crate::ProxyOptions::None)
         .idle_timeout(Duration::from_millis(300))
         .build()
@@ -283,7 +283,7 @@ fn streams_big_body_with_backpressure_and_cancel() {
         v
     }));
     let c = Client::builder()
-        .windows_transport(Transport::Native)
+        .windows_transport(Transport::Winsock)
         .proxy(crate::ProxyOptions::None)
         .body_high_water(64 * 1024)
         .body_low_water(16 * 1024)
@@ -336,7 +336,7 @@ fn live_native_tls_direct() {
 fn live_native_h2_multiplexed() {
     for records in [crate::TlsRecords::Sspi, crate::TlsRecords::Bcrypt] {
         let c = Client::builder()
-            .windows_transport(Transport::Native)
+            .windows_transport(Transport::Winsock)
             .windows_tls_records(records)
             .http_version(crate::HttpVersionPref::Http2)
             .timeout(Duration::from_secs(20))

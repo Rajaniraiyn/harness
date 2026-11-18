@@ -1,5 +1,5 @@
 //! System under test: `net` (OS-native HTTP: `WinHTTP` / `NSURLSession` / libcurl / `HttpEngine`) on `rt`.
-//! Flavor `native` (Windows): `net::Transport::Native`; `native-bcrypt` adds
+//! Flavor `native` (Windows): `net::Transport::Winsock`; `native-bcrypt` adds
 //! `TlsRecords::Bcrypt` (option B record layer).
 
 use std::future::poll_fn;
@@ -68,9 +68,9 @@ fn main() {
     // framing over Winsock + SChannel instead of WinHTTP.
     #[cfg(windows)]
     let builder = match args.flavor.as_str() {
-        "native" => builder.windows_transport(net::Transport::Native),
+        "native" => builder.windows_transport(net::Transport::Winsock),
         "native-bcrypt" => builder
-            .windows_transport(net::Transport::Native)
+            .windows_transport(net::Transport::Winsock)
             .windows_tls_records(net::TlsRecords::Bcrypt),
         _ => builder,
     };

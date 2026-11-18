@@ -29,7 +29,7 @@ futures-core = { version = "0.3", default-features = false }
 # Systems under test (each bin links only its own). Optional so the side workspaces
 # (`reqwest-native/`, `compio/`, ...) reuse this lib without unifying these back in.
 rt = { path = "../crates/rt", optional = true }
-net = { path = "../crates/net", optional = true }
+net = { path = "../crates/net", optional = true, features = ["winsock-transport"] }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "time", "net"], optional = true }
 reqwest = { version = "0.13", features = ["stream"], optional = true }
 ureq = { version = "3", optional = true }

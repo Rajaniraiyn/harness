@@ -1,4 +1,4 @@
-//! Native Windows transport ([`Transport::Native`]): our own HTTP/1.1,
+//! Native Windows transport ([`Transport::Winsock`]): our own HTTP/1.1,
 //! HTTP/2 and WebSocket framing over non-blocking Winsock driven by `rt`'s
 //! reactor, with TLS from `SChannel` through SSPI. Everything runs as `rt`
 //! tasks on the caller's runtime (the reactor's one drain thread included),
@@ -18,7 +18,7 @@
 //! TLS, `idle` = longest gap between received bytes), errors onto
 //! [`NetError`].
 //!
-//! [`Transport::Native`]: crate::Transport::Native
+//! [`Transport::Winsock`]: crate::Transport::Winsock
 
 mod h1;
 mod h2;

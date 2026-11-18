@@ -97,15 +97,15 @@ pub enum Transport {
     /// lower per-request CPU. HTTP/3, explicit proxies, system proxies that
     /// resolve to a proxy (resolved once per origin) and `Negotiate` / `NTLM`
     /// challenges still go through `WinHTTP`, with identical semantics.
-    /// Built with the `native` cargo feature (default); without it this
-    /// selects `WinHTTP`.
-    Native,
+    /// Requires the `winsock-transport` cargo feature (off by default).
+    #[cfg(feature = "winsock-transport")]
+    Winsock,
 }
 
-/// Windows, [`Transport::Native`]: which TLS record layer protects
+/// Windows, [`Transport::Winsock`]: which TLS record layer protects
 /// application data (both use `SChannel` for the handshake, certificate
 /// validation and session resumption).
-#[cfg(windows)]
+#[cfg(all(windows, feature = "winsock-transport"))]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum TlsRecords {
@@ -219,8 +219,8 @@ pub struct ClientOptions {
     /// Windows: HTTP stack (default `WinHTTP`).
     #[cfg(windows)]
     pub windows_transport: Transport,
-    /// Windows, native transport: TLS record layer.
-    #[cfg(windows)]
+    /// Windows, Winsock transport: TLS record layer.
+    #[cfg(all(windows, feature = "winsock-transport"))]
     pub windows_tls_records: TlsRecords,
     /// Linux: `CURLOPT_TCP_KEEPALIVE`.
     #[cfg(all(target_os = "linux", not(target_os = "android")))]
@@ -267,7 +267,7 @@ impl Default for ClientOptions {
             proxy_resolution: ProxyResolution::PerUrl,
             #[cfg(windows)]
             windows_transport: Transport::WinHttp,
-            #[cfg(windows)]
+            #[cfg(all(windows, feature = "winsock-transport"))]
             windows_tls_records: TlsRecords::Sspi,
             #[cfg(all(target_os = "linux", not(target_os = "android")))]
             tcp_keepalive: true,
@@ -459,7 +459,11 @@ setters!(ClientOptions {
     proxy_resolution: ProxyResolution,
     /// HTTP stack.
     windows_transport: Transport,
-    /// Native TLS record layer.
+});
+
+#[cfg(all(windows, feature = "winsock-transport"))]
+setters!(ClientOptions {
+    /// Winsock transport TLS record layer.
     windows_tls_records: TlsRecords,
 });
 
