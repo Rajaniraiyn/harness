@@ -1,4 +1,6 @@
-//! `$OUT_DIR/shim.dex` → `InMemoryDexClassLoader` (one Global, locals per use).
+//! The committed `shim.dex` (built from `Shim.java`; `tests/android_shim.rs`
+//! checks they match)
+//! → `InMemoryDexClassLoader` (one Global, locals per use).
 
 use std::sync::Mutex;
 
@@ -9,7 +11,7 @@ use crate::error::NetError;
 
 use super::runtime::{clear_exception, lock};
 
-const SHIM_DEX: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shim.dex"));
+const SHIM_DEX: &[u8] = include_bytes!("shim.dex");
 
 /// Only a successfully created loader is kept; the caller records a missing
 /// shim itself (see `xfer::load_shim`).
@@ -32,12 +34,6 @@ pub(crate) fn shim_loader<'a>(
 }
 
 fn create(env: &mut Env<'_>, parent: &JObject<'_>) -> Result<Global<JObject<'static>>, NetError> {
-    if SHIM_DEX.is_empty() {
-        // build.rs had no Android SDK / NET_ANDROID_DEX: HttpURLConnection only.
-        return Err(NetError::Unsupported(
-            "HttpEngine shim (net built without shim.dex)",
-        ));
-    }
     let arr = env.byte_array_from_slice(SHIM_DEX)?;
     let buf = env
         .call_static_method(

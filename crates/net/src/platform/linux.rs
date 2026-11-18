@@ -26,7 +26,7 @@ use crate::options::{ClientOptions, HttpVersionPref};
 use crate::policy::{ProxyOptions, ProxyUrl};
 use crate::reactor::{BodyControl, ChunkSender, HeadInfo, Pushed};
 use crate::response::Head;
-use crate::util::{append_header_line, oneshot, parse_status_line};
+use crate::util::{append_header_line, has_token, oneshot, parse_status_line};
 use crate::ws::WsMessage;
 
 /// curl decodes only when we set `ACCEPT_ENCODING`.
@@ -1771,14 +1771,14 @@ impl PlatformClient {
             e.long(CURLOPT_SSL_OPTIONS, CURLSSLOPT_EARLYDATA)?;
         }
         e.long(CURLOPT_SUPPRESS_CONNECT_HEADERS, 1)?;
-        if self.options.tcp_keepalive {
-            // curl's 60 s default would wake the radio on every pooled socket;
-            // connections idle past curl's 118 s MAXAGE are never reused anyway.
-            e.long(CURLOPT_TCP_KEEPALIVE, 1)?;
-            e.long(CURLOPT_TCP_KEEPIDLE, KEEPALIVE_IDLE_SECS)?;
-            e.long(CURLOPT_TCP_KEEPINTVL, KEEPALIVE_IDLE_SECS)?;
-        }
-        if req.forbid_reuse {
+        // Dead peers are found on every OS. curl's 60 s default would wake
+        // the radio on every pooled socket; connections idle past curl's
+        // 118 s MAXAGE are never reused anyway.
+        e.long(CURLOPT_TCP_KEEPALIVE, 1)?;
+        e.long(CURLOPT_TCP_KEEPIDLE, KEEPALIVE_IDLE_SECS)?;
+        e.long(CURLOPT_TCP_KEEPINTVL, KEEPALIVE_IDLE_SECS)?;
+        if has_token(&req.headers, &http::header::CONNECTION, b"close") {
+            // The portable "do not reuse": curl would otherwise pool it.
             e.long(CURLOPT_FORBID_REUSE, 1)?;
         }
         e.timeouts(req.timeouts)?;

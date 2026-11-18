@@ -240,10 +240,7 @@ impl Client {
             body.filter(|b| !b.is_empty() && method != Method::GET && method != Method::HEAD);
         let h3 = match opts.http_version {
             HttpVersionPref::Http3 => true,
-            HttpVersionPref::Auto => {
-                (altsvc::LEARNS || !opts.h3_hints.is_empty())
-                    && policy::origin_key(&uri).is_some_and(|o| inner.alt_svc.knows_h3(&o))
-            }
+            HttpVersionPref::Auto => inner.alt_svc.knows_h3(&uri),
             _ => false,
         };
         Ok(Prepared {
@@ -257,8 +254,6 @@ impl Client {
             timeouts: req_opts.timeouts.or(opts.timeouts).into(),
             use_cookies: opts.use_cookies && !req_opts.skip_cookies,
             h3,
-            #[cfg(all(target_os = "linux", not(target_os = "android")))]
-            forbid_reuse: req_opts.forbid_reuse,
         })
     }
 }

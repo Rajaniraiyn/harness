@@ -451,8 +451,8 @@ impl PlatformClient {
         ns_req.setHTTPMethod(&NSString::from_str(req.method.as_str()));
         ns_req.setHTTPShouldHandleCookies(req.use_cookies);
         ns_req.setNetworkServiceType(qos_to_network_service(self.options.network_qos));
-        // `h3` = `Http3` or a hinted origin; everything else is left to
-        // CFNetwork's own Alt-Svc discovery (core learns nothing on Apple).
+        // `h3` = `Http3`; everything else is left to CFNetwork's own
+        // Alt-Svc discovery (core learns nothing on Apple).
         if req.h3 {
             ns_req.setAssumesHTTP3Capable(true);
         }

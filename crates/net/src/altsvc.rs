@@ -1,16 +1,17 @@
-//! Which origins speak HTTP/3: user hints + (where the OS stack keeps no
-//! shared Alt-Svc store) a learned per-client cache (RFC 7838).
+//! Which origins speak HTTP/3, where the OS stack keeps no shared Alt-Svc
+//! store: a learned per-client cache (RFC 7838).
 //!
 //! `HttpVersionPref::Auto` only tries QUIC for origins known here, so a
 //! network that drops UDP never costs a QUIC handshake timeout on first
-//! contact. Backends read the answer as `Prepared::h3`.
+//! contact (`HttpVersionPref::Http3` tries it for every origin). Backends
+//! read the answer as `Prepared::h3`.
 //!
 //! | OS | Alt-Svc store | Here |
 //! |---|---|---|
-//! | Apple | `CFNetwork` discovers + remembers Alt-Svc per session | hints only |
-//! | Android | `HttpEngine` (Cronet) tracks Alt-Svc / broken QUIC, persisted under `setStoragePath` | hints only (backend passes `addQuicHint`) |
-//! | Windows | none: WinHTTP never reads `Alt-Svc` (`WINHTTP_PROTOCOL_FLAG_HTTP3` is per request) | hints + learned + optional file |
-//! | Linux | curl's cache is per *easy handle*, not shareable via `CURLSH`, re-read on every `CURLOPT_ALTSVC` set and written on every `curl_easy_cleanup` | hints + learned + optional file |
+//! | Apple | `CFNetwork` discovers + remembers Alt-Svc per session | nothing |
+//! | Android | `HttpEngine` (Cronet) tracks Alt-Svc / broken QUIC, persisted under `setStoragePath` | nothing |
+//! | Windows | none: WinHTTP never reads `Alt-Svc` (`WINHTTP_PROTOCOL_FLAG_HTTP3` is per request) | learned + optional file |
+//! | Linux | curl's cache is per *easy handle*, not shareable via `CURLSH`, re-read on every `CURLOPT_ALTSVC` set and written on every `curl_easy_cleanup` | learned + optional file |
 //!
 //! On Apple / Android [`LEARNS`] is `false`, so the learning and persistence
 //! code is constant-folded away.
@@ -21,18 +22,24 @@
 //! both open QUIC to the origin's own host and port, so `h3` on another
 //! port or host is not usable here. A valid field without a usable `h3`
 //! replaces what was known (RFC 7838 §3), like `clear`.
+//!
+//! Only `https` origins are learned, so an entry is a (host, port) pair:
+//! lookups compare against the request's own host, nothing is formatted or
+//! allocated. The file is read and written on `rt`'s blocking lane — read
+//! from client creation (a lookup before it lands just misses), written
+//! when the client drops — never on a request or drop path.
 
-use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
+use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant, SystemTime};
 
 use http::{HeaderMap, Uri};
 
 use crate::options::ClientOptions;
-use crate::policy;
-use crate::util::parse_u64;
+use crate::util::{parse_u64, unbracket};
 
 /// The stack keeps no shared Alt-Svc store of its own, so core learns.
 pub(crate) const LEARNS: bool = cfg!(any(
@@ -110,12 +117,7 @@ fn split_authority(a: &[u8]) -> Option<(&[u8], u16)> {
 
 /// Case-insensitive host match, IPv6 brackets ignored on both sides.
 fn same_host(alt: &[u8], host: &str) -> bool {
-    fn strip(h: &[u8]) -> &[u8] {
-        h.strip_prefix(b"[")
-            .and_then(|h| h.strip_suffix(b"]"))
-            .unwrap_or(h)
-    }
-    strip(alt).eq_ignore_ascii_case(strip(host.as_bytes()))
+    std::str::from_utf8(alt).is_ok_and(|alt| unbracket(alt).eq_ignore_ascii_case(unbracket(host)))
 }
 
 fn split_eq(s: &[u8]) -> Option<(&[u8], &[u8])> {
@@ -123,90 +125,119 @@ fn split_eq(s: &[u8]) -> Option<(&[u8], &[u8])> {
     Some((s[..i].trim_ascii(), s[i + 1..].trim_ascii()))
 }
 
-/// `ClientOptions::h3_hints` as URIs (a bare `host[:port]` means `https`);
-/// unparsable entries are skipped.
-pub(crate) fn hint_uris(hints: &[String]) -> impl Iterator<Item = Uri> + '_ {
-    hints.iter().filter_map(|h| {
-        if h.contains("://") {
-            h.parse().ok()
-        } else {
-            format!("https://{h}").parse().ok()
-        }
-    })
+/// An `https` origin: host (lowercase, IPv6 without brackets) and port.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Origin {
+    host: Box<str>,
+    port: u16,
 }
 
-/// Hints + learned origins (`scheme://host:port`) that speak HTTP/3.
+impl Origin {
+    fn is(&self, host: &str, port: u16) -> bool {
+        self.port == port && self.host.eq_ignore_ascii_case(unbracket(host))
+    }
+
+    fn new(host: &str, port: u16) -> Self {
+        Self {
+            host: unbracket(host).to_ascii_lowercase().into(),
+            port,
+        }
+    }
+}
+
+/// `uri`'s host and port when it is an `https` origin.
+fn https_origin(uri: &Uri) -> Option<(&str, u16)> {
+    (uri.scheme_str() == Some("https")).then_some(())?;
+    Some((uri.host()?, uri.port_u16().unwrap_or(443)))
+}
+
+/// Learned origins that speak HTTP/3.
 #[derive(Debug, Default)]
 pub(crate) struct AltSvcCache {
-    /// User hints; never expire.
-    hints: Box<[Box<str>]>,
     learned: Mutex<Learned>,
+    /// Something may be known (an entry, or a load in flight): lookups
+    /// skip the lock while `false`.
+    any: AtomicBool,
     /// Persistent store (`LEARNS` targets with `alt_svc_dir`).
     file: Option<PathBuf>,
 }
 
+type Entries = Vec<(Origin, Instant)>;
+
 #[derive(Debug, Default)]
 struct Learned {
-    h3: HashMap<Box<str>, Instant>,
-    /// Origins whose advertisement was withdrawn here: a merge on save must
-    /// not bring them back from the file (bounded like `h3`).
-    withdrawn: HashSet<Box<str>>,
-    /// `file` read (lazily, on first use — never at `Client::new`).
-    loaded: bool,
-    /// Changed since load → write back on drop.
+    /// At most [`CAPACITY`]; a linear scan beats hashing at this size.
+    h3: Entries,
+    /// Origins whose advertisement was withdrawn here: a merge with the
+    /// file must not bring them back (bounded like `h3`).
+    withdrawn: Vec<Origin>,
+    /// The file being read on the blocking lane.
+    loading: Option<rt::JoinHandle<Entries>>,
+    /// Changed since creation → written back on drop.
     dirty: bool,
 }
 
+impl Learned {
+    /// Merge a finished load: what this client learned or withdrew wins.
+    fn settle(&mut self) {
+        let Some(task) = self.loading.as_mut().filter(|t| t.is_finished()) else {
+            return;
+        };
+        let Poll::Ready(on_disk) = Pin::new(task).poll(&mut Context::from_waker(Waker::noop()))
+        else {
+            return;
+        };
+        self.loading = None;
+        merge(&mut self.h3, &self.withdrawn, on_disk);
+    }
+}
+
 impl AltSvcCache {
-    /// Hints and store from `options`; nothing touches the disk yet.
+    /// Start reading the store of `options` (if any) on the blocking lane.
     pub(crate) fn new(options: &ClientOptions) -> Self {
+        let file = LEARNS
+            .then(|| options.alt_svc_dir.as_deref().and_then(app_cache_dir))
+            .flatten()
+            .map(|d| d.join(FILE));
+        let loading = file.clone().map(|f| rt::spawn_blocking(move || load(&f)));
         Self {
-            hints: hint_uris(&options.h3_hints)
-                .filter_map(|u| policy::origin_key(&u))
-                .collect(),
-            learned: Mutex::default(),
-            file: if LEARNS {
-                options
-                    .alt_svc_dir
-                    .as_deref()
-                    .and_then(app_cache_dir)
-                    .map(|d| d.join(FILE))
-            } else {
-                None
-            },
+            any: AtomicBool::new(loading.is_some()),
+            learned: Mutex::new(Learned {
+                loading,
+                ..Learned::default()
+            }),
+            file,
         }
     }
 
     fn learned(&self) -> MutexGuard<'_, Learned> {
         let mut l = crate::util::lock(&self.learned);
-        if !l.loaded {
-            l.loaded = true;
-            if let Some(file) = &self.file {
-                load(file, &mut l.h3);
-            }
-        }
+        l.settle();
         l
     }
 
-    /// `true` for a hinted origin or one with an unexpired `h3` advertisement.
-    pub(crate) fn knows_h3(&self, origin: &str) -> bool {
-        if self.hints.iter().any(|h| **h == *origin) {
-            return true;
-        }
-        if !LEARNS {
+    /// `true` for an `https` origin with an unexpired `h3` advertisement.
+    pub(crate) fn knows_h3(&self, uri: &Uri) -> bool {
+        if !LEARNS || !self.any.load(Ordering::Relaxed) {
             return false;
         }
+        let Some((host, port)) = https_origin(uri) else {
+            return false;
+        };
         let now = Instant::now();
         let mut l = self.learned();
-        match l.h3.get(origin) {
-            Some(&expiry) if expiry > now => true,
-            Some(_) => {
-                l.h3.remove(origin);
-                l.dirty = true;
-                false
+        let Some(i) = l.h3.iter().position(|(o, _)| o.is(host, port)) else {
+            if l.h3.is_empty() && l.loading.is_none() {
+                self.any.store(false, Ordering::Relaxed); // nothing to look up
             }
-            None => false,
+            return false;
+        };
+        if l.h3[i].1 > now {
+            return true;
         }
+        l.h3.swap_remove(i);
+        l.dirty = true;
+        false
     }
 
     /// Record the `Alt-Svc` fields of a response that `uri`'s origin sent
@@ -216,11 +247,11 @@ impl AltSvcCache {
             return;
         }
         let mut values = headers.get_all(http::header::ALT_SVC).iter().peekable();
-        if values.peek().is_none() || uri.scheme_str() != Some("https") {
-            return; // HTTP/3 is for `https` origins only
-        }
-        let (_, Some(host), port) = policy::origin(uri) else {
+        if values.peek().is_none() {
             return;
+        }
+        let Some((host, port)) = https_origin(uri) else {
+            return; // HTTP/3 is for `https` origins only
         };
         let mut advert = Advert::Invalid;
         for v in values {
@@ -233,13 +264,11 @@ impl AltSvcCache {
                 other => advert = other,
             }
         }
-        let Some(origin) = (advert != Advert::Invalid)
-            .then(|| policy::origin_key(uri))
-            .flatten()
-        else {
+        if advert == Advert::Invalid {
             return;
-        };
+        }
         let mut l = self.learned();
+        let known = l.h3.iter().position(|(o, _)| o.is(host, port));
         match advert {
             Advert::H3(ma) if !ma.is_zero() => {
                 let now = Instant::now();
@@ -247,41 +276,69 @@ impl AltSvcCache {
                     .checked_add(ma)
                     .or_else(|| now.checked_add(DEFAULT_MAX_AGE))
                     .unwrap_or(now);
-                l.withdrawn.remove(&origin);
-                insert(&mut l.h3, origin, expiry);
+                l.withdrawn.retain(|o| !o.is(host, port));
+                match known {
+                    Some(i) => l.h3[i].1 = expiry,
+                    None => insert(&mut l.h3, Origin::new(host, port), expiry),
+                }
                 l.dirty = true;
+                self.any.store(true, Ordering::Relaxed);
             }
             _ => {
-                if l.h3.remove(&origin).is_some() || self.file.is_some() {
+                if let Some(i) = known {
+                    l.h3.swap_remove(i);
+                } else if self.file.is_none() {
+                    return; // nothing to forget, nothing to keep out of a file
+                }
+                if !l.withdrawn.iter().any(|o| o.is(host, port)) {
                     if l.withdrawn.len() >= CAPACITY {
                         l.withdrawn.clear();
                     }
-                    l.withdrawn.insert(origin);
-                    l.dirty = true;
+                    l.withdrawn.push(Origin::new(host, port));
                 }
+                l.dirty = true;
             }
         }
+    }
+
+    /// Write what changed back on the blocking lane (merged with what
+    /// other clients saved meanwhile); `None` when nothing is to be written.
+    fn persist(&mut self) -> Option<rt::JoinHandle<()>> {
+        let file = self.file.take()?;
+        let l = std::mem::take(self.learned.get_mut().unwrap_or_else(|e| e.into_inner()));
+        // A load still in flight is redundant: `save` reads the file anyway.
+        l.dirty.then(|| {
+            rt::spawn_blocking(move || {
+                let _ = save(&file, l); // best effort: a stale store only costs discovery
+            })
+        })
     }
 }
 
 impl Drop for AltSvcCache {
     fn drop(&mut self) {
-        let Some(file) = &self.file else { return };
-        let l = self.learned.get_mut().expect("alt-svc lock poisoned");
-        if l.dirty {
-            let _ = save(file, l); // best effort: a stale store only costs discovery
-        }
+        // Detached: the write finishes on the blocking lane. A process that
+        // exits right away may skip it; the next run then rediscovers.
+        drop(self.persist());
     }
 }
 
-fn insert(map: &mut HashMap<Box<str>, Instant>, origin: Box<str>, expiry: Instant) {
-    if map.len() >= CAPACITY && !map.contains_key(&origin) {
-        let oldest = map.iter().min_by_key(|(_, t)| **t).map(|(k, _)| k.clone());
-        if let Some(k) = oldest {
-            map.remove(&k);
+fn insert(h3: &mut Entries, origin: Origin, expiry: Instant) {
+    if h3.len() >= CAPACITY
+        && let Some(oldest) = (0..h3.len()).min_by_key(|&i| h3[i].1)
+    {
+        h3.swap_remove(oldest);
+    }
+    h3.push((origin, expiry));
+}
+
+/// Add `on_disk` entries this client neither knows nor withdrew.
+fn merge(h3: &mut Entries, withdrawn: &[Origin], on_disk: Entries) {
+    for (origin, expiry) in on_disk {
+        if !withdrawn.contains(&origin) && !h3.iter().any(|(o, _)| *o == origin) {
+            insert(h3, origin, expiry);
         }
     }
-    map.insert(origin, expiry);
 }
 
 /// Absolute `dir` as is; a relative one under the per-user cache directory
@@ -303,14 +360,23 @@ fn app_cache_dir(dir: &Path) -> Option<PathBuf> {
     Some(base?.join(dir))
 }
 
-/// One `origin unix-expiry-secs` per line; bad or expired lines are skipped.
-fn load(file: &Path, map: &mut HashMap<Box<str>, Instant>) {
+/// One `https://host:port unix-expiry-secs` per line; bad or expired lines
+/// are skipped.
+fn load(file: &Path) -> Entries {
+    let mut out = Entries::new();
     let Ok(text) = std::fs::read_to_string(file) else {
-        return;
+        return out;
     };
     let (now, wall) = (Instant::now(), unix_now());
     for line in text.lines() {
         let Some((origin, secs)) = line.split_once(' ') else {
+            continue;
+        };
+        let Some((host, port)) = origin
+            .strip_prefix("https://")
+            .and_then(|a| a.rsplit_once(':'))
+            .and_then(|(h, p)| Some((h, p.parse::<u16>().ok()?)))
+        else {
             continue;
         };
         if let Some(expiry) = parse_u64(secs.as_bytes())
@@ -318,33 +384,33 @@ fn load(file: &Path, map: &mut HashMap<Box<str>, Instant>) {
             .filter(|&left| left > 0)
             .and_then(|left| now.checked_add(Duration::from_secs(left)))
         {
-            insert(map, origin.into(), expiry);
+            merge(&mut out, &[], vec![(Origin::new(host, port), expiry)]);
         }
     }
+    out
 }
 
 /// Merge with what other clients saved meanwhile (entries this client
 /// learned or withdrew win), then write-then-rename through a unique
 /// temporary file, so a concurrent reader never sees a torn file and two
 /// writers never share one. Writers in one process are serialized.
-fn save(file: &Path, l: &mut Learned) -> std::io::Result<()> {
+fn save(file: &Path, mut l: Learned) -> std::io::Result<()> {
     use std::fmt::Write as _;
     static WRITING: Mutex<()> = Mutex::new(());
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let _writing = crate::util::lock(&WRITING);
-    let mut on_disk = HashMap::new();
-    load(file, &mut on_disk);
-    for (origin, expiry) in on_disk {
-        if !l.withdrawn.contains(&origin) && !l.h3.contains_key(&origin) {
-            insert(&mut l.h3, origin, expiry);
-        }
-    }
+    merge(&mut l.h3, &l.withdrawn, load(file));
     let (now, wall) = (Instant::now(), unix_now());
     let mut text = String::new();
-    for (origin, expiry) in &l.h3 {
+    for (Origin { host, port }, expiry) in &l.h3 {
         let left = expiry.saturating_duration_since(now).as_secs();
         if left > 0 {
-            let _ = writeln!(text, "{origin} {}", wall.saturating_add(left));
+            let at = wall.saturating_add(left);
+            let _ = if host.contains(':') {
+                writeln!(text, "https://[{host}]:{port} {at}")
+            } else {
+                writeln!(text, "https://{host}:{port} {at}")
+            };
         }
     }
     if let Some(dir) = file.parent() {
@@ -405,19 +471,6 @@ mod tests {
         h
     }
 
-    #[test]
-    fn hints_are_known_everywhere() {
-        let opts = ClientOptions::new()
-            .h3_hint("Example.com")
-            .h3_hint("http://b:8080/x")
-            .h3_hint("not a uri");
-        let cache = AltSvcCache::new(&opts);
-        assert_eq!(cache.hints.len(), 2, "bad hint skipped");
-        assert!(cache.knows_h3("https://example.com:443"));
-        assert!(cache.knows_h3("http://b:8080"));
-        assert!(!cache.knows_h3("https://c:443"));
-    }
-
     fn uri(s: &str) -> Uri {
         s.parse().expect("uri")
     }
@@ -425,22 +478,30 @@ mod tests {
     #[test]
     fn cache_learns_and_clears() {
         let cache = AltSvcCache::default();
-        let (u, o) = (uri("https://a/x"), "https://a:443");
-        assert!(!cache.knows_h3(o));
+        let (u, o) = (uri("https://a/x"), uri("https://A:443/other"));
+        assert!(!cache.knows_h3(&o));
         cache.observe(&u, &h3_headers("h3=\":443\"; ma=3600"));
-        assert_eq!(cache.knows_h3(o), LEARNS, "learns only without an OS store");
+        assert_eq!(
+            cache.knows_h3(&o),
+            LEARNS,
+            "learns only without an OS store"
+        );
+        assert!(!cache.knows_h3(&uri("http://a:443/")), "https only");
         cache.observe(&u, &h3_headers("clear"));
-        assert!(!cache.knows_h3(o));
+        assert!(!cache.knows_h3(&o));
         // A valid replacement without usable h3 withdraws it too.
         cache.observe(&u, &h3_headers("h3=\":443\""));
         cache.observe(&u, &h3_headers("h3=\":8443\", h2=\":443\""));
-        assert!(!cache.knows_h3(o), "stale entry cleared");
+        assert!(!cache.knows_h3(&o), "stale entry cleared");
         // Garbage changes nothing; plain http never learns.
         cache.observe(&u, &h3_headers("h3=\":443\""));
         cache.observe(&u, &h3_headers("nonsense"));
-        assert_eq!(cache.knows_h3(o), LEARNS);
+        assert_eq!(cache.knows_h3(&o), LEARNS);
         cache.observe(&uri("http://b/"), &h3_headers("h3=\":80\""));
-        assert!(!cache.knows_h3("http://b:80"));
+        assert!(!cache.knows_h3(&uri("http://b/")));
+        // IPv6 literals match with or without brackets.
+        cache.observe(&uri("https://[::1]/"), &h3_headers("h3=\":443\""));
+        assert_eq!(cache.knows_h3(&uri("https://[::1]:443/")), LEARNS);
     }
 
     #[test]
@@ -454,28 +515,47 @@ mod tests {
         assert_eq!(cache.learned().h3.len(), want, "bounded");
     }
 
+    /// A cache over `opts` once its file load landed.
+    fn loaded(opts: &ClientOptions) -> AltSvcCache {
+        let cache = AltSvcCache::new(opts);
+        let t0 = Instant::now();
+        while cache.learned().loading.is_some() {
+            assert!(t0.elapsed() < Duration::from_secs(10), "load never landed");
+            std::thread::yield_now();
+        }
+        cache
+    }
+
+    fn saved(mut cache: AltSvcCache) {
+        if let Some(write) = cache.persist() {
+            rt::run(write);
+        }
+    }
+
     #[test]
     fn store_round_trips() {
         let dir = std::env::temp_dir().join(format!("net-altsvc-{}", std::process::id()));
         let opts = ClientOptions::new().alt_svc_dir(&dir);
-        let (a, b) = ("https://a:443", "https://b:443");
-        {
-            // Two clients on one store: both advertisements survive.
-            let one = AltSvcCache::new(&opts);
-            let two = AltSvcCache::new(&opts);
-            one.observe(&uri("https://a/"), &h3_headers("h3=\":443\"; ma=3600"));
-            two.observe(&uri("https://b/"), &h3_headers("h3=\":443\"; ma=3600"));
-        }
-        let cache = AltSvcCache::new(&opts);
-        assert_eq!(cache.knows_h3(a), LEARNS, "persisted");
-        assert_eq!(cache.knows_h3(b), LEARNS, "merged, not overwritten");
+        let (a, b) = (uri("https://a/"), uri("https://b/"));
+        // Two clients on one store: both advertisements survive.
+        let one = loaded(&opts);
+        let two = loaded(&opts);
+        one.observe(&a, &h3_headers("h3=\":443\"; ma=3600"));
+        two.observe(&b, &h3_headers("h3=\":443\"; ma=3600"));
+        two.observe(&uri("https://[::1]/"), &h3_headers("h3=\":443\""));
+        saved(one);
+        saved(two);
+        let cache = loaded(&opts);
+        assert_eq!(cache.knows_h3(&a), LEARNS, "persisted");
+        assert_eq!(cache.knows_h3(&b), LEARNS, "merged, not overwritten");
+        assert_eq!(cache.knows_h3(&uri("https://[::1]/")), LEARNS, "v6");
         // A withdrawal is not undone by the merge.
-        cache.observe(&uri("https://a/"), &h3_headers("clear"));
-        drop(cache);
-        assert!(!AltSvcCache::new(&opts).knows_h3(a));
+        cache.observe(&a, &h3_headers("clear"));
+        saved(cache);
+        assert!(!loaded(&opts).knows_h3(&a));
         // Absurd expiries in the file are never a panic.
         std::fs::write(dir.join(FILE), "https://c:443 9999999999999999999\n").unwrap();
-        let _ = AltSvcCache::new(&opts).knows_h3("https://c:443");
+        let _ = loaded(&opts).knows_h3(&uri("https://c/"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

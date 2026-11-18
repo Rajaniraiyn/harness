@@ -26,6 +26,24 @@ pub(crate) fn parse_u64(v: &[u8]) -> Option<u64> {
     Some(v.iter().fold(0, |n, &d| n * 10 + u64::from(d - b'0')))
 }
 
+/// `true` when the field `name` lists `token` (case-insensitive), e.g.
+/// `Connection: close`.
+#[cfg(any(target_os = "linux", all(windows, feature = "winsock-transport")))]
+pub(crate) fn has_token(headers: &HeaderMap, name: &HeaderName, token: &[u8]) -> bool {
+    headers.get_all(name).iter().any(|v| {
+        v.as_bytes()
+            .split(|&b| b == b',')
+            .any(|t| t.trim_ascii().eq_ignore_ascii_case(token))
+    })
+}
+
+/// A URI host without IPv6 brackets (`[::1]` → `::1`).
+pub(crate) fn unbracket(host: &str) -> &str {
+    host.strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host)
+}
+
 /// A status whose response never has a body (1xx, 204, 304; RFC 9110 §6.4.1).
 pub(crate) const fn bodyless(status: u16) -> bool {
     matches!(status, 100..=199 | 204 | 304)

@@ -311,14 +311,7 @@ fn last_token<'h>(headers: &'h HeaderMap, name: &HeaderName) -> Option<&'h [u8]>
         .next_back()
 }
 
-/// `true` when the field `name` lists `token` (case-insensitive).
-pub(crate) fn has_token(headers: &HeaderMap, name: &HeaderName, token: &[u8]) -> bool {
-    headers.get_all(name).iter().any(|v| {
-        v.as_bytes()
-            .split(|&b| b == b',')
-            .any(|t| trim(t).eq_ignore_ascii_case(token))
-    })
-}
+pub(crate) use crate::util::has_token;
 
 /// The connection may be reused after this response (RFC 9112 §9.3).
 pub(crate) fn keep_alive(version: Version, headers: &HeaderMap) -> bool {

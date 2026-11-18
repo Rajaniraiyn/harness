@@ -117,7 +117,7 @@ pub(crate) fn redirect(
     Redirect::Follow {
         method: if to_get { Method::GET } else { method.clone() },
         drop_body: to_get,
-        strip_credentials: origin(from) != origin(to),
+        strip_credentials: Origin::of(from) != Origin::of(to),
     }
 }
 
@@ -132,23 +132,41 @@ pub(crate) const CREDENTIAL_HEADERS: [http::HeaderName; 3] = [
     http::header::PROXY_AUTHORIZATION,
 ];
 
-/// `scheme://host:port` key (lowercase host, explicit default port).
-pub(crate) fn origin(uri: &Uri) -> (Option<&str>, Option<&str>, u16) {
-    let scheme = uri.scheme_str();
-    let port = uri.port_u16().unwrap_or(match scheme {
-        Some("https" | "wss") => 443,
-        _ => 80,
-    });
-    (scheme, uri.host(), port)
+/// A URL's origin as every backend compares it (RFC 6454): `ws(s)` folded
+/// onto `http(s)`, the default port explicit, the host without IPv6
+/// brackets and compared case-insensitively.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Origin<'a> {
+    /// `https` / `wss`.
+    pub secure: bool,
+    /// As written in the URL, minus IPv6 brackets.
+    pub host: &'a str,
+    pub port: u16,
 }
 
-/// Origin as an owned cache key (`https://example.com:443`).
-pub(crate) fn origin_key(uri: &Uri) -> Option<Box<str>> {
-    let (scheme, host, port) = origin(uri);
-    let mut key = format!("{}://{}:{port}", scheme?, host?);
-    key.make_ascii_lowercase();
-    Some(key.into_boxed_str())
+impl<'a> Origin<'a> {
+    /// `None` without a scheme or a host.
+    pub(crate) fn of(uri: &'a Uri) -> Option<Self> {
+        let scheme = uri.scheme_str()?;
+        let secure = scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("wss");
+        let host = crate::util::unbracket(uri.host().filter(|h| !h.is_empty())?);
+        Some(Self {
+            secure,
+            host,
+            port: uri.port_u16().unwrap_or(if secure { 443 } else { 80 }),
+        })
+    }
 }
+
+impl PartialEq for Origin<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.secure == other.secure
+            && self.port == other.port
+            && self.host.eq_ignore_ascii_case(other.host)
+    }
+}
+
+impl Eq for Origin<'_> {}
 
 /// Headers describing a request body, dropped with it when a redirect
 /// rewrites the method to `GET`.
@@ -624,15 +642,17 @@ mod tests {
     }
 
     #[test]
-    fn origin_keys() {
-        assert_eq!(
-            origin_key(&uri("https://A.com/x")).as_deref(),
-            Some("https://a.com:443")
-        );
-        assert_eq!(
-            origin_key(&uri("http://a.com:8080")).as_deref(),
-            Some("http://a.com:8080")
-        );
+    fn origins_normalize() {
+        let o = |s: &str| Origin::of(&uri(s)).map(|o| (o.secure, o.host.to_owned(), o.port));
+        let same = |a: &str, b: &str| Origin::of(&uri(a)) == Origin::of(&uri(b));
+        assert!(same("https://A.com/x", "https://a.com:443/y"));
+        assert!(same("wss://a.com", "https://a.com"));
+        assert!(same("ws://a.com", "http://a.com:80"));
+        assert!(same("http://[::1]:8080/", "http://[::1]:8080/x"));
+        assert!(!same("https://a.com", "http://a.com"));
+        assert!(!same("https://a.com", "https://b.com"));
+        assert_eq!(o("http://[::1]:8080/"), Some((false, "::1".into(), 8080)));
+        assert_eq!(o("/relative"), None);
     }
 }
 

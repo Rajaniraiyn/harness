@@ -29,10 +29,9 @@ use jni::sys::{jboolean, jint, jlong};
 use jni::{Env, jni_sig, jni_str};
 
 use super::runtime::{
-    app_context, clear_exception, is_missing_class, java_vm, jerr, lock, pending_exception_class,
+    clear_exception, is_missing_class, java_vm, jerr, lock, pending_exception_class,
 };
 use super::{JavaRefs, NativeRequest, TransferHooks};
-use crate::altsvc;
 use crate::error::NetError;
 use crate::options::{ClientOptions, HttpVersionPref, NetworkAccess};
 use crate::platform::{Prepared, millis};
@@ -104,8 +103,6 @@ mod bindings {
                 brotli: jboolean,
                 http2: jboolean,
                 quic: jboolean,
-                hint_hosts: JString[],
-                hint_ports: jint[],
                 storage_path: JString,
             ) -> android.net.http.HttpEngine,
             static fn request(
@@ -147,9 +144,6 @@ enum Unavailable {
     /// No `android.net.http` / no shim: `HttpURLConnection`, recorded in
     /// [`CAPABILITY`] for the process.
     Missing,
-    /// No app `Context` yet (none registered or discoverable): this request
-    /// takes `HttpURLConnection`, which needs none.
-    NoContext,
     /// Anything else (e.g. a shim / engine that fails to load or build) is a
     /// request error, never a silent change of backend.
     Error(NetError),
@@ -174,19 +168,15 @@ impl Unavailable {
 }
 
 /// Load `Shim` / `Shim$Callback` from the DEX once and register the natives.
-fn load_shim(env: &mut Env<'_>) -> Result<(), Unavailable> {
+fn load_shim(env: &mut Env<'_>, ctx: &JObject<'_>) -> Result<(), Unavailable> {
     match CAPABILITY.load(Ordering::Acquire) {
         AVAILABLE => return Ok(()),
         MISSING => return Err(Unavailable::Missing),
         _ => {}
     }
-    let Ok(ctx) = app_context(env) else {
-        clear_exception(env);
-        return Err(Unavailable::NoContext);
-    };
     let parent = env
         .call_method(
-            &ctx,
+            ctx,
             jni_str!("getClassLoader"),
             jni_sig!(() -> java.lang.ClassLoader),
             &[],
@@ -195,11 +185,6 @@ fn load_shim(env: &mut Env<'_>) -> Result<(), Unavailable> {
         .map_err(|e| Unavailable::from_pending(env, &e))?;
     let loader = match shim_loader(env, &parent) {
         Ok(loader) => loader,
-        Err(NetError::Unsupported(_)) => {
-            // Built without shim.dex.
-            CAPABILITY.store(MISSING, Ordering::Release);
-            return Err(Unavailable::Missing);
-        }
         Err(e) => {
             clear_exception(env);
             return Err(Unavailable::Error(e));
@@ -223,7 +208,6 @@ struct EngineKey {
     brotli: bool,
     http2: bool,
     quic: bool,
-    hints: Vec<String>,
     store: Option<PathBuf>,
 }
 
@@ -238,7 +222,6 @@ impl EngineKey {
             brotli: o.decompress,
             http2,
             quic,
-            hints: o.h3_hints.clone(),
             store: o.alt_svc_dir.clone(),
         }
     }
@@ -259,43 +242,27 @@ static ENGINES: Mutex<Vec<EngineEntry>> = Mutex::new(Vec::new());
 /// configuration's engine is not shared: this engine is then memory-only.
 fn engine_for(
     env: &mut Env<'_>,
+    ctx: &JObject<'_>,
     options: &ClientOptions,
 ) -> Result<Arc<Global<JObject<'static>>>, Unavailable> {
-    load_shim(env)?;
+    load_shim(env, ctx)?;
     let key = EngineKey::of(options);
     let mut engines = lock(&ENGINES);
     if let Some(e) = engines.iter().find(|e| e.key == key) {
         return Ok(Arc::clone(&e.engine));
     }
     let built = (|| -> Result<(Global<JObject<'static>>, Option<String>), jni::errors::Error> {
-        let ctx = app_context(env).map_err(|_| jni::errors::Error::NullPtr("Context"))?;
         let store = key
             .store
             .as_deref()
-            .and_then(|d| storage_dir(env, &ctx, d))
+            .and_then(|d| storage_dir(env, ctx, d))
             .filter(|dir| !engines.iter().any(|e| e.store.as_deref() == Some(dir)));
         clear_exception(env);
-        let hints: Vec<(String, u16)> = altsvc::hint_uris(&key.hints)
-            .filter_map(|uri| {
-                let (_, host, port) = policy::origin(&uri);
-                Some((host?.to_owned(), port))
-            })
-            .collect();
-        let hosts = JObjectArray::<JString<'_>>::new(env, hints.len(), JString::null())?;
-        for (i, (host, _)) in hints.iter().enumerate() {
-            let host = env.new_string(host)?;
-            hosts.set_element(env, i, &host)?;
-        }
-        let ports = env.new_int_array(hints.len())?;
-        let port_values: Vec<jint> = hints.iter().map(|(_, p)| jint::from(*p)).collect();
-        ports.set_region(env, 0, &port_values)?;
         let store_j = match &store {
             Some(dir) => env.new_string(dir)?,
             None => JString::null(),
         };
-        let engine = Shim::engine(
-            env, &ctx, key.brotli, key.http2, key.quic, &hosts, &ports, &store_j,
-        )?;
+        let engine = Shim::engine(env, ctx, key.brotli, key.http2, key.quic, &store_j)?;
         Ok((env.new_global_ref(&engine)?, store))
     })();
     let (engine, store) = built.map_err(|e| Unavailable::from_pending(env, &e))?;
@@ -908,8 +875,13 @@ fn exchange(
     request: NativeRequest,
     hooks: &Arc<TransferHooks>,
 ) -> Result<(), NetError> {
-    let NativeRequest { req, options } = request;
-    let network = network_check(env, options.network_access())?;
+    let NativeRequest {
+        req,
+        options,
+        context,
+    } = request;
+    let ctx = env.new_local_ref(&*context)?;
+    let network = network_check(env, &ctx, options.network_access())?;
     let jar = if req.use_cookies {
         Some(Arc::new(Jar::get(env)?))
     } else {
@@ -918,7 +890,7 @@ fn exchange(
     // HttpEngine has no proxy API (it follows the system proxy): explicit
     // and disabled proxies take `HttpURLConnection`.
     if matches!(options.proxy, ProxyOptions::System) {
-        match engine_for(env, &options) {
+        match engine_for(env, &ctx, &options) {
             Ok(engine) => {
                 let network = match &network {
                     Some(n) => Some(Arc::new(env.new_global_ref(n)?)),
@@ -939,7 +911,7 @@ fn exchange(
                 });
                 return url_request(env, &session);
             }
-            Err(Unavailable::Missing | Unavailable::NoContext) => {}
+            Err(Unavailable::Missing) => {}
             Err(Unavailable::Error(e)) => return Err(e),
         }
     }
@@ -959,6 +931,7 @@ fn exchange(
 /// is looked up once per process.
 fn network_check<'a>(
     env: &mut Env<'a>,
+    ctx: &JObject<'_>,
     access: NetworkAccess,
 ) -> Result<Option<JObject<'a>>, NetError> {
     /// `ConnectivityManager.RESTRICT_BACKGROUND_STATUS_ENABLED`.
@@ -971,11 +944,10 @@ fn network_check<'a>(
         let cm = if let Some(cm) = MANAGER.get() {
             cm
         } else {
-            let ctx = app_context(env).map_err(|_| jni::errors::Error::NullPtr("Context"))?;
             let name = env.new_string("connectivity")?;
             let cm = env
                 .call_method(
-                    &ctx,
+                    ctx,
                     jni_str!("getSystemService"),
                     jni_sig!((java.lang.String) -> java.lang.Object),
                     &[JValue::from(&name)],

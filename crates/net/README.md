@@ -13,7 +13,7 @@ OS-native HTTP / WebSocket client. Default builds stay on system stacks — no r
 
 - **SSE** — portable `Response::events()` / `SseStream` over `BodyStream` on every OS.
 - **HTTP/2 / HTTP/3** — wired where the OS stack allows (`http_version` Auto/Http3,
-  `h3_hints`, `alt_svc_dir`; see below).
+  `alt_svc_dir`; see below).
 - **WebSocket** — Apple, Windows, Linux (curl ≥ 7.86). Android returns `NetError::Unsupported`.
 - **Cancellation** — dropping the `send` future, the `Response` or its `BodyStream` cancels the OS transfer.
 - **Backpressure** — one internal window (256 KiB unread pauses the OS read, a quarter of it resumes), on every backend.
@@ -47,15 +47,15 @@ WebSocket scheme / close-code rules, and the `NetError` taxonomy
 ## HTTP/3 discovery
 
 `Auto` uses QUIC only for origins known to support it, so UDP-hostile
-networks never pay a handshake timeout. Known = `h3_hints` (user list,
-honoured natively everywhere) + `Alt-Svc`, stored where the OS already
-keeps it:
+networks never pay a handshake timeout (a caller that knows its server
+speaks HTTP/3 uses `Http3`). Known = `Alt-Svc`, stored where the OS
+already keeps it:
 
 | OS | Who remembers `Alt-Svc: h3` | Persisted with `alt_svc_dir` |
 |---|---|---|
-| Apple | CFNetwork (per session); hints → `assumesHTTP3Capable` | CFNetwork's own |
-| Android | `HttpEngine` (Cronet, incl. broken-QUIC tracking); hints → `addQuicHint` | `setStoragePath` + `HTTP_CACHE_DISK_NO_HTTP` |
-| Windows | core cache (WinHTTP ignores `Alt-Svc`) → `WINHTTP_PROTOCOL_FLAG_HTTP3` | `alt-svc.txt`, read on first request, written on drop |
+| Apple | CFNetwork (per session); `Http3` → `assumesHTTP3Capable` | CFNetwork's own |
+| Android | `HttpEngine` (Cronet, incl. broken-QUIC tracking) | `setStoragePath` + `HTTP_CACHE_DISK_NO_HTTP` |
+| Windows | core cache (WinHTTP ignores `Alt-Svc`) → `WINHTTP_PROTOCOL_FLAG_HTTP3` | `alt-svc.txt`, read in the background from client creation, written in the background on drop |
 | Linux | core cache → `CURL_HTTP_VERSION_3` (h3 raced with TCP) | same file |
 
 The core cache learns from the origin that actually answered (the backend
@@ -75,7 +75,6 @@ cache avoids. A relative `alt_svc_dir` is placed under the per-user cache
 
 ```rust
 let client = net::Client::builder()
-    .h3_hint("https://cdn.example.com")
     .alt_svc_dir("my-app") // opt-in persistence; default is memory only
     .build()?;
 ```
@@ -86,17 +85,17 @@ No rustls / hyper / tokio on any target.
 
 ## Android shim
 
-`build.rs` compiles `Shim.java` with the local SDK (`ANDROID_HOME` + `javac` + `d8`), or copies `NET_ANDROID_DEX=/path/shim.dex` (an unreadable or non-dex file fails the build; the file is tracked for rebuilds). Without either it warns and builds without HttpEngine (requests use `HttpURLConnection`); shipping builds set `NET_ANDROID_REQUIRE_DEX=1` to make that a build error. It never downloads anything.
+`src/platform/android/shim.dex` is committed next to `Shim.java` and embedded with `include_bytes!` (no build script, no SDK needed to build). `tests/android_shim.rs` fails on every host when the dex is corrupt or older than `Shim.java`; regenerate it with `ANDROID_HOME=… cargo test -p net --test android_shim -- --ignored regenerate`.
 
-Every `HttpEngine` call is in `Shim.java`, so `javac` checks it against `android.jar`. At run time only a missing `android.net.http` (or a build without the shim) selects `HttpURLConnection`, once per process; any other setup failure is that request's error.
+Every `HttpEngine` call is in `Shim.java`, so `javac` checks it against `android.jar`. At run time only a missing `android.net.http` selects `HttpURLConnection`, once per process; any other setup failure is that request's error. The app `Context` is resolved when the `Client` is created; without one, creation fails with `Unsupported`.
 
-- **Engines** are keyed by engine-level settings (`decompress` → Brotli, `http_version`, `h3_hints`, `alt_svc_dir`) and kept for the process. `Http1` builds an engine with HTTP/2 and QUIC off, `Http2` one with QUIC off. A storage directory belongs to the first engine that uses it; another configuration naming it runs memory-only.
+- **Engines** are keyed by engine-level settings (`decompress` → Brotli, `http_version`, `alt_svc_dir`) and kept for the process. `Http1` builds an engine with HTTP/2 and QUIC off, `Http2` one with QUIC off. A storage directory belongs to the first engine that uses it; another configuration naming it runs memory-only.
 - **Redirects** go through the shared policy at each hop on both paths. `HttpEngine` follows natively when the next hop needs no header change, else the request is re-issued. A 3xx that is not followed arrives without its body (`HttpEngine` cannot read one).
 - **Cookies** use the app's `CookieHandler.getDefault()` when it set one, else a private `CookieManager` (`ACCEPT_ORIGINAL_SERVER`); `net` never installs or swaps the process handler. Cookies are read and stored with each hop's URL. `HttpURLConnection` applies an app-installed default handler by itself, so `skip_cookies` cannot suppress that handler on the fallback path.
 - **Proxies**: `HttpEngine` has no proxy API, so `ProxyOptions::None` / `Custom` use `HttpURLConnection` (plain HTTP proxies only: an `https://` proxy fails `Client` creation with `Unsupported`; the bypass list is honored).
 - **Timeouts**: `connect` / `idle` apply on `HttpURLConnection` only; `HttpEngine` has neither knob (`total` applies everywhere).
 - **Traffic tags**: `traffic_stats_tag` goes on each `UrlRequest` (`setTrafficStatsTag`); the fallback sets and restores the worker thread's tag.
-- **Runtime**: `JNI_OnLoad` (`System.loadLibrary`) or `android_register` (unsafe: raw `JavaVM*` + `Context`) provides the VM; otherwise it is found via `JNI_GetCreatedJavaVMs` (API 31+), and the context via `ActivityThread.currentApplication()`. Without a VM requests fail with `NetError::Unsupported`.
+- **Runtime**: `JNI_OnLoad` (`System.loadLibrary`) or `android_register` (unsafe: raw `JavaVM*` + `Context`) provides the VM; otherwise it is found via `JNI_GetCreatedJavaVMs` (API 31+), and the context via `ActivityThread.currentApplication()`. Without a VM or a context, `Client` creation fails with `NetError::Unsupported`.
 
 ## Network-transfer QoS
 

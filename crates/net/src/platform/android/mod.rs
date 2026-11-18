@@ -1,7 +1,10 @@
 //! Android HTTP: `HttpEngine` `UrlRequest` via a tiny DEX shim, falling back to
 //! `HttpURLConnection` where `HttpEngine` is unavailable (no `android.net.http`
-//! on the device, no shim in the build) or cannot express the request
-//! (explicit / disabled proxy).
+//! on the device) or cannot express the request (explicit / disabled proxy).
+//!
+//! The app `Context` is resolved once, when the client is created
+//! (registered with [`register_runtime`], else the current `Application`):
+//! a client without one fails to build instead of changing stacks later.
 //!
 //! WebSocket is not available: the platform ships no WebSocket client.
 
@@ -34,6 +37,8 @@ pub(crate) const ALWAYS_DECODES: bool = false;
 pub(crate) struct NativeRequest {
     pub req: Prepared,
     pub options: Arc<ClientOptions>,
+    /// The client's app `Context`.
+    pub context: Arc<Global<JObject<'static>>>,
 }
 
 /// Live Java objects of a transfer, for cancel / flow control.
@@ -158,9 +163,15 @@ impl BodyControl for Control {
     }
 }
 
-#[derive(Debug)]
 pub(crate) struct PlatformClient {
     options: Arc<ClientOptions>,
+    context: Arc<Global<JObject<'static>>>,
+}
+
+impl std::fmt::Debug for PlatformClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PlatformClient").finish_non_exhaustive()
+    }
 }
 
 impl PlatformClient {
@@ -171,7 +182,21 @@ impl PlatformClient {
             // `java.net.Proxy` speaks plaintext HTTP to the proxy.
             return Err(NetError::Unsupported("https:// proxies on Android"));
         }
-        Ok(Self { options })
+        let context = runtime::java_vm()?
+            .attach_current_thread(|env| {
+                let ctx = runtime::app_context(env)?;
+                env.new_global_ref(&ctx).map_err(NetError::from)
+            })
+            .map_err(|_| {
+                NetError::Unsupported(
+                    "android: no app Context (call android_register, or create the client \
+                     in a process with a running Application)",
+                )
+            })?;
+        Ok(Self {
+            options,
+            context: Arc::new(context),
+        })
     }
 
     pub(crate) fn start(&self, req: Prepared, tx: ChunkSender) -> Result<(), NetError> {
@@ -181,6 +206,7 @@ impl PlatformClient {
         let native = NativeRequest {
             req,
             options: Arc::clone(&self.options),
+            context: Arc::clone(&self.context),
         };
         xfer::start(native, TransferHooks::new(tx))
     }

@@ -1,6 +1,6 @@
 //! `net` with the HTTP version chosen by flavor, for the `h3` group: `h1` =
-//! `HttpVersionPref::Http1`, `h2` = default `Auto` (ALPN picks h2), `h3` = `Auto`
-//! plus `h3_hint(base)` (how an app tells `net` an origin speaks QUIC). Reports
+//! `HttpVersionPref::Http1`, `h2` = default `Auto` (ALPN picks h2), `h3` =
+//! `HttpVersionPref::Http3` (how an app tells `net` its server speaks QUIC). Reports
 //! `proto` (1 / 2 / 3) from the last `Response::version`. `handshake` asks the server
 //! to end the connection (`?close`: h1 `Connection: close`, h2 / h3 GOAWAY).
 
@@ -58,7 +58,7 @@ fn main() {
     // WinHTTP, `netvar/`'s `bench-net-proto-winsock` the Winsock transport.
     builder = match args.flavor.as_str() {
         "h1" => builder.http_version(net::HttpVersionPref::Http1),
-        "h3" => builder.h3_hint(args.arg.clone()),
+        "h3" => builder.http_version(net::HttpVersionPref::Http3),
         _ => builder,
     };
     let client = Client(builder.build().expect("client"));

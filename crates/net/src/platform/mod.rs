@@ -61,7 +61,7 @@
 //! Redirects: curl < 8.13 keeps a custom method on 303 (no `GET` rewrite).
 //! | `redirects` | delegate + [`crate::policy::redirect`] | `MAX_HTTP_AUTOMATIC_REDIRECTS` + policy | `MAXREDIRS` + `POSTREDIR`, auth stripped by curl | `onRedirectReceived` + `redirect` |
 //! | `decompress` | always on (`decoded: Some(true)`) | `DECOMPRESSION` flags | `ACCEPT_ENCODING ""` (`decoded` = a coding this curl build handles) | `HttpEngine` always decodes (`Some(true)`); `HttpURLConnection` strips its own headers (`Some(false)`) |
-//! | `h3` | `assumesHTTP3Capable`; else native discovery | `HTTP3` flag | `HTTP_VERSION_3` (h3 raced with TCP) | `addQuicHint` + native discovery |
+//! | `h3` | `assumesHTTP3Capable`; else native discovery | `HTTP3` flag | `HTTP_VERSION_3` (h3 raced with TCP) | — (`Http3` = QUIC on, native discovery) |
 //! | proxy | dictionary (`https://` proxy → `Unsupported`) | named proxy + bypass (`https://` proxy → `Unsupported`) | `PROXY` / `NOPROXY` (`https://` → `CURLPROXY_HTTPS` where curl has `HTTPS_PROXY`, else `Unsupported`) | `java.net.Proxy` on the fallback (`None` / `Custom` skip `HttpEngine`; `https://` → `Unsupported`) |
 //! | `allows_expensive` / `allows_constrained` | session config | connectivity hint at start | — (no signal) | `ConnectivityManager` at start |
 //! | version | task metrics `networkProtocolName` after the body (`set_version`) | head | `CURLINFO_HTTP_VERSION` | `getNegotiatedProtocol` (`HttpEngine`) / status line (fallback) |
@@ -80,13 +80,6 @@ use crate::reactor::ChunkSender;
 
 /// A request after core preparation; all policies are effective values.
 #[derive(Debug, Clone)]
-#[cfg_attr(
-    all(target_os = "linux", not(target_os = "android")),
-    expect(
-        clippy::struct_excessive_bools,
-        reason = "independent effective policy flags"
-    )
-)]
 pub(crate) struct Prepared {
     pub method: Method,
     /// Absolute URL (`http(s)` for `start`, `ws(s)` for `connect_ws`), no fragment.
@@ -102,8 +95,8 @@ pub(crate) struct Prepared {
     pub use_cookies: bool,
     /// Ask for compressed content and decode it (caller set no `Accept-Encoding`).
     pub decompress: bool,
-    /// Attempt HTTP/3 for this origin (`Http3`, an `h3_hints` origin, or
-    /// core-learned Alt-Svc on Windows / Linux).
+    /// Attempt HTTP/3 for this origin (`Http3`, or core-learned Alt-Svc on
+    /// Windows / Linux).
     #[cfg_attr(
         target_os = "android",
         expect(
@@ -112,9 +105,6 @@ pub(crate) struct Prepared {
         )
     )]
     pub h3: bool,
-    /// `CURLOPT_FORBID_REUSE`.
-    #[cfg(all(target_os = "linux", not(target_os = "android")))]
-    pub forbid_reuse: bool,
 }
 
 /// [`Timeouts`] with the connect default applied once, in the core.

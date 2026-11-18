@@ -29,10 +29,11 @@ macro_rules! setters {
 /// Preferred HTTP version.
 ///
 /// `Auto` lets the stack negotiate HTTP/2 via ALPN and uses HTTP/3 only for
-/// origins known to support it — [`ClientOptions::h3_hints`] plus `Alt-Svc`
-/// discovery (`CFNetwork`'s / `HttpEngine`'s own store on Apple / Android, a
-/// per-client cache on Windows / Linux) — so UDP-hostile networks never pay
-/// a QUIC handshake timeout.
+/// origins known to support it through `Alt-Svc` discovery (`CFNetwork`'s /
+/// `HttpEngine`'s own store on Apple / Android, a per-client cache on
+/// Windows / Linux, persisted with [`ClientOptions::alt_svc_dir`]), so
+/// UDP-hostile networks never pay a QUIC handshake timeout. A caller that
+/// knows its server speaks HTTP/3 says [`Self::Http3`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum HttpVersionPref {
@@ -43,7 +44,8 @@ pub enum HttpVersionPref {
     Http1,
     /// HTTP/2 (TLS ALPN), falling back to 1.1.
     Http2,
-    /// Try HTTP/3 first for every origin, falling back to TCP.
+    /// Try HTTP/3 first for every origin, falling back to TCP (Android:
+    /// `HttpEngine` with QUIC on, which uses it once discovered).
     Http3,
 }
 
@@ -115,17 +117,11 @@ pub struct ClientOptions {
     pub decompress: bool,
     /// Preferred HTTP version.
     pub http_version: HttpVersionPref,
-    /// Origins known to speak HTTP/3 (`https://host[:port]`; a bare host
-    /// means `https`), tried over QUIC from the first request under `Auto`
-    /// with TCP fallback: Apple `assumesHTTP3Capable`, curl `HTTP_VERSION_3`,
-    /// WinHTTP `HTTP3`, Android `addQuicHint` (`HttpEngine`s are shared by clients with the same engine-level settings: the
-    /// first client to send sets it). Unparsable entries are ignored.
-    pub h3_hints: Vec<String>,
     /// Persist learned HTTP/3 support across runs in this directory (a
     /// relative path is under the per-user cache: `%LOCALAPPDATA%`,
     /// `$XDG_CACHE_HOME` / `~/.cache`, Android `Context.getCacheDir()`).
-    /// Windows / Linux: `alt-svc.txt`, read on first request, written when
-    /// the client drops. Android: `HttpEngine` storage (QUIC server info).
+    /// Windows / Linux: `alt-svc.txt`, read in the background from client
+    /// creation and written in the background when the client drops. Android: `HttpEngine` storage (QUIC server info).
     /// Apple: unused (`CFNetwork` keeps its own). `None` = memory only.
     pub alt_svc_dir: Option<PathBuf>,
     /// Concurrent connections per host (`None` = OS default).
@@ -175,9 +171,6 @@ pub struct ClientOptions {
     /// Windows: system proxy resolution granularity.
     #[cfg(windows)]
     pub proxy_resolution: ProxyResolution,
-    /// Linux: `CURLOPT_TCP_KEEPALIVE`.
-    #[cfg(all(target_os = "linux", not(target_os = "android")))]
-    pub tcp_keepalive: bool,
     /// Android: `TrafficStats` tag for this client's sockets.
     #[cfg(target_os = "android")]
     pub traffic_stats_tag: Option<i32>,
@@ -195,7 +188,6 @@ impl Default for ClientOptions {
             timeouts: Timeouts::default(),
             decompress: true,
             http_version: HttpVersionPref::Auto,
-            h3_hints: Vec::new(),
             alt_svc_dir: None,
             max_connections_per_host: None,
             max_ws_message: 16 << 20,
@@ -215,8 +207,6 @@ impl Default for ClientOptions {
             autologon: Autologon::default(),
             #[cfg(windows)]
             proxy_resolution: ProxyResolution::PerUrl,
-            #[cfg(all(target_os = "linux", not(target_os = "android")))]
-            tcp_keepalive: true,
             #[cfg(target_os = "android")]
             traffic_stats_tag: None,
         }
@@ -243,14 +233,6 @@ impl ClientOptions {
     #[must_use]
     pub fn base_url(mut self, url: impl Into<String>) -> Self {
         self.base_url = Some(url.into());
-        self
-    }
-
-    /// Add an origin known to speak HTTP/3 (see [`Self::h3_hints`]).
-    #[inline]
-    #[must_use]
-    pub fn h3_hint(mut self, origin: impl Into<String>) -> Self {
-        self.h3_hints.push(origin.into());
         self
     }
 
@@ -422,12 +404,6 @@ setters!(ClientOptions {
     proxy_resolution: ProxyResolution,
 });
 
-#[cfg(all(target_os = "linux", not(target_os = "android")))]
-setters!(ClientOptions {
-    /// `CURLOPT_TCP_KEEPALIVE`.
-    tcp_keepalive: bool,
-});
-
 #[cfg(target_os = "android")]
 setters!(ClientOptions {
     /// `TrafficStats` tag.
@@ -445,9 +421,6 @@ pub struct RequestOptions {
     /// Skip the cookie jar for this request (`false` never re-enables a
     /// client with cookies off).
     pub skip_cookies: bool,
-    /// Linux: `CURLOPT_FORBID_REUSE` — close the connection afterwards.
-    #[cfg(all(target_os = "linux", not(target_os = "android")))]
-    pub forbid_reuse: bool,
 }
 
 impl RequestOptions {
@@ -476,12 +449,6 @@ impl RequestOptions {
         self
     }
 }
-
-#[cfg(all(target_os = "linux", not(target_os = "android")))]
-setters!(RequestOptions {
-    /// `CURLOPT_FORBID_REUSE`.
-    forbid_reuse: bool,
-});
 
 #[cfg(test)]
 mod tests {

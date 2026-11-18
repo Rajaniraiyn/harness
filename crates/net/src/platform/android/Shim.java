@@ -41,8 +41,6 @@ public final class Shim {
             boolean brotli,
             boolean http2,
             boolean quic,
-            String[] hintHosts,
-            int[] hintPorts,
             String storagePath) {
         HttpEngine.Builder b =
                 new HttpEngine.Builder(context)
@@ -50,9 +48,6 @@ public final class Shim {
                         .setEnableQuic(quic)
                         .setEnableBrotli(brotli);
         if (quic) {
-            for (int i = 0; i < hintHosts.length && i < hintPorts.length; i++) {
-                b.addQuicHint(hintHosts[i], hintPorts[i], hintPorts[i]);
-            }
             // Wi-Fi <-> cellular without a new handshake.
             b.setConnectionMigrationOptions(
                     new ConnectionMigrationOptions.Builder()
