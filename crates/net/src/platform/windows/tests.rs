@@ -3,6 +3,8 @@
 //! counters, so they run one at a time.
 
 use std::future::{Future, poll_fn};
+use std::io::{Read, Write};
+use std::net::TcpStream;
 use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -215,25 +217,15 @@ fn live_idle_timeout() {
 #[test]
 #[ignore = "slow (35 s)"]
 fn live_quiet_stream_outlives_default_receive_timeout() {
-    use std::io::{Read, Write};
+    static QUIET: &[Step] = &[
+        Step::Write(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 2\r\n\r\na",
+        ),
+        Step::Sleep(35_000),
+        Step::Write(b"b"),
+    ];
     let _g = serial();
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-    let port = listener.local_addr().expect("addr").port();
-    let server = std::thread::spawn(move || {
-        let (mut s, _) = listener.accept().expect("accept");
-        let mut req = [0u8; 4096];
-        let _ = s.read(&mut req).expect("request");
-        s.write_all(
-            b"HTTP/1.1 200 OK
-Content-Type: text/event-stream
-Content-Length: 2
-
-a",
-        )
-        .expect("head");
-        std::thread::sleep(Duration::from_secs(35));
-        s.write_all(b"b").expect("tail");
-    });
+    let (port, _) = script_server(QUIET);
     let c = builder()
         .proxy(crate::ProxyOptions::None)
         .build()
@@ -253,7 +245,6 @@ a",
         "{:?}",
         start.elapsed()
     );
-    server.join().expect("server");
     wait_zero(&LIVE_TRANSFERS, "transfers");
 }
 
@@ -507,68 +498,77 @@ fn live_websocket_echo() {
 
 // —— loopback WebSocket ————————————————————————————————————————————————————
 
-/// SHA-1 + base64 of `key ‖ GUID`: the `Sec-WebSocket-Accept` value.
-#[expect(clippy::many_single_char_names, reason = "FIPS 180-4 variable names")]
+/// `Sec-WebSocket-Accept` for `key`: base64(SHA-1(key ‖ GUID)) through
+/// `BCryptHash` / `CryptBinaryToStringA`.
 fn ws_accept(key: &str) -> String {
-    const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut msg = format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11").into_bytes();
-    let bits = (msg.len() as u64) * 8;
-    msg.push(0x80);
-    while msg.len() % 64 != 56 {
-        msg.push(0);
+    use windows_sys::Win32::Security::Cryptography as cr;
+    let input = format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+    let mut digest = [0u8; 20];
+    // SAFETY: SHA-1 pseudo-handle; buffers valid for their lengths.
+    let st = unsafe {
+        cr::BCryptHash(
+            cr::BCRYPT_SHA1_ALG_HANDLE,
+            std::ptr::null(),
+            0,
+            input.as_ptr(),
+            input.len() as u32,
+            digest.as_mut_ptr(),
+            20,
+        )
+    };
+    assert_eq!(st, 0, "BCryptHash");
+    let mut out = [0u8; 32];
+    let mut len = out.len() as u32;
+    let flags = cr::CRYPT_STRING_BASE64 | cr::CRYPT_STRING_NOCRLF;
+    // SAFETY: `out` holds `len` bytes; 20 bytes encode to 28 + NUL.
+    let ok = unsafe {
+        cr::CryptBinaryToStringA(digest.as_ptr(), 20, flags, out.as_mut_ptr(), &raw mut len)
+    };
+    assert_ne!(ok, 0, "CryptBinaryToStringA");
+    String::from_utf8_lossy(&out[..len as usize]).into_owned()
+}
+
+#[test]
+fn ws_accept_rfc_example() {
+    assert_eq!(
+        ws_accept("dGhlIHNhbXBsZSBub25jZQ=="),
+        "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+    );
+}
+
+/// Loopback server: every connection runs `serve` on its own thread.
+fn loopback_server(serve: impl Fn(TcpStream) + Clone + Send + 'static) -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    std::thread::spawn(move || {
+        for conn in listener.incoming().flatten() {
+            let serve = serve.clone();
+            std::thread::spawn(move || serve(conn));
+        }
+    });
+    port
+}
+
+/// One request head, through its blank line (`None` if the peer went away
+/// first). Byte by byte, so nothing after the head is consumed.
+fn read_head(conn: &mut TcpStream) -> Option<String> {
+    let mut head = Vec::new();
+    let mut byte = [0u8];
+    while !head.ends_with(b"\r\n\r\n") {
+        if conn.read(&mut byte).ok()? != 1 {
+            return None;
+        }
+        head.push(byte[0]);
     }
-    msg.extend_from_slice(&bits.to_be_bytes());
-    let mut h: [u32; 5] = [
-        0x6745_2301,
-        0xEFCD_AB89,
-        0x98BA_DCFE,
-        0x1032_5476,
-        0xC3D2_E1F0,
-    ];
-    for block in msg.chunks(64) {
-        let mut w = [0u32; 80];
-        for (i, c) in block.chunks(4).enumerate() {
-            w[i] = u32::from_be_bytes([c[0], c[1], c[2], c[3]]);
-        }
-        for i in 16..80 {
-            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
-        }
-        let [mut a, mut b, mut c, mut d, mut e] = h;
-        for (i, wi) in w.iter().enumerate() {
-            let (f, k) = match i {
-                0..20 => ((b & c) | (!b & d), 0x5A82_7999),
-                20..40 => (b ^ c ^ d, 0x6ED9_EBA1),
-                40..60 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC),
-                _ => (b ^ c ^ d, 0xCA62_C1D6),
-            };
-            let t = a
-                .rotate_left(5)
-                .wrapping_add(f)
-                .wrapping_add(e)
-                .wrapping_add(k)
-                .wrapping_add(*wi);
-            (e, d, c, b, a) = (d, c, b.rotate_left(30), a, t);
-        }
-        for (x, y) in h.iter_mut().zip([a, b, c, d, e]) {
-            *x = x.wrapping_add(y);
-        }
-    }
-    let digest: Vec<u8> = h.iter().flat_map(|x| x.to_be_bytes()).collect();
-    let mut out = String::new();
-    for c in digest.chunks(3) {
-        let n = c
-            .iter()
-            .enumerate()
-            .fold(0u32, |n, (i, &b)| n | u32::from(b) << (16 - 8 * i));
-        for i in 0..4 {
-            out.push(if i <= c.len() {
-                char::from(B64[(n >> (18 - 6 * i) & 63) as usize])
-            } else {
-                '='
-            });
-        }
-    }
-    out
+    Some(String::from_utf8_lossy(&head).into_owned())
+}
+
+/// The value of header `name` in `head`.
+fn header<'h>(head: &'h str, name: &str) -> Option<&'h str> {
+    head.lines().find_map(|l| {
+        let (n, v) = l.split_once(':')?;
+        n.eq_ignore_ascii_case(name).then(|| v.trim())
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -578,60 +578,42 @@ enum WsCloseReply {
     Withhold,
 }
 
-/// Loopback echo server: one connection, frames echoed as received
-/// (opcode and FIN kept, so fragments come back as fragments). The server
-/// can also withhold its close reply until the client disconnects.
+/// Loopback echo server: frames echoed as received (opcode and FIN kept,
+/// so fragments come back as fragments). The server can also withhold its
+/// close reply until the client disconnects.
 fn ws_echo_server(close_reply: WsCloseReply) -> u16 {
-    use std::io::{BufRead, BufReader, Read, Write};
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-    let port = listener.local_addr().expect("addr").port();
-    std::thread::spawn(move || {
-        let (conn, _) = listener.accept().expect("accept");
-        let mut w = conn.try_clone().expect("clone");
-        let mut r = BufReader::new(conn);
-        let mut key = String::new();
-        loop {
-            let mut line = String::new();
-            r.read_line(&mut line).expect("head");
-            if let Some((name, v)) = line.split_once(':')
-                && name.eq_ignore_ascii_case("sec-websocket-key")
-            {
-                key = v.trim().to_owned();
-            }
-            if line == "\r\n" {
-                break;
-            }
-        }
-        let accept = ws_accept(&key);
+    loopback_server(move |mut conn| {
+        let head = read_head(&mut conn).expect("head");
+        let accept = ws_accept(header(&head, "sec-websocket-key").expect("key"));
         write!(
-            w,
+            conn,
             "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
         )
         .expect("101");
         loop {
             let mut hdr = [0u8; 2];
-            if r.read_exact(&mut hdr).is_err() {
+            if conn.read_exact(&mut hdr).is_err() {
                 return;
             }
             let mut len = u64::from(hdr[1] & 0x7f);
             if len == 126 {
                 let mut b = [0u8; 2];
-                r.read_exact(&mut b).expect("len16");
+                conn.read_exact(&mut b).expect("len16");
                 len = u64::from(u16::from_be_bytes(b));
             } else if len == 127 {
                 let mut b = [0u8; 8];
-                r.read_exact(&mut b).expect("len64");
+                conn.read_exact(&mut b).expect("len64");
                 len = u64::from_be_bytes(b);
             }
             let mut mask = [0u8; 4];
-            r.read_exact(&mut mask).expect("mask");
+            conn.read_exact(&mut mask).expect("mask");
             let mut payload = vec![0u8; usize::try_from(len).expect("len")];
-            r.read_exact(&mut payload).expect("payload");
+            conn.read_exact(&mut payload).expect("payload");
             for (i, b) in payload.iter_mut().enumerate() {
                 *b ^= mask[i % 4];
             }
             if hdr[0] & 0x0f == 8 && !matches!(close_reply, WsCloseReply::Echo) {
-                let _ = r.read(&mut [0]);
+                let _ = conn.read(&mut [0]);
                 return;
             }
             let mut frame = vec![hdr[0]];
@@ -647,15 +629,13 @@ fn ws_echo_server(close_reply: WsCloseReply) -> u16 {
                 }
             }
             frame.extend_from_slice(&payload);
-            w.write_all(&frame).expect("echo");
+            conn.write_all(&frame).expect("echo");
             if hdr[0] & 0x0f == 8 {
                 return;
             }
         }
-    });
-    port
+    })
 }
-
 #[test]
 fn loopback_websocket_echo() {
     let _g = serial();
@@ -757,46 +737,32 @@ struct Seen {
 /// Loopback server: each connection reads one request head, plays
 /// `script`, then closes (unless the script holds it).
 fn script_server(script: &'static [Step]) -> (u16, Arc<Seen>) {
-    use std::io::{Read, Write};
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-    let port = listener.local_addr().expect("addr").port();
     let seen = Arc::new(Seen::default());
     let s = Arc::clone(&seen);
-    std::thread::spawn(move || {
-        for mut conn in listener.incoming().flatten() {
-            let s = Arc::clone(&s);
-            std::thread::spawn(move || {
-                let t0 = Instant::now();
-                let mut head = Vec::new();
-                let mut byte = [0u8];
-                while !head.ends_with(b"\r\n\r\n") {
-                    if !conn.read(&mut byte).is_ok_and(|n| n == 1) {
-                        return;
-                    }
-                    head.push(byte[0]);
-                }
-                s.requests.fetch_add(1, Ordering::SeqCst);
-                for step in script {
-                    match *step {
-                        Step::Write(b) => {
-                            if conn.write_all(b).is_err() {
-                                break;
-                            }
-                        }
-                        Step::Sleep(ms) => std::thread::sleep(Duration::from_millis(ms)),
-                        Step::Hold => {
-                            let mut sink = [0u8; 256];
-                            while conn.read(&mut sink).is_ok_and(|n| n > 0) {}
-                            crate::util::lock(&s.closed_after_ms).push(t0.elapsed().as_millis());
-                        }
+    let port = loopback_server(move |mut conn| {
+        let t0 = Instant::now();
+        if read_head(&mut conn).is_none() {
+            return;
+        }
+        s.requests.fetch_add(1, Ordering::SeqCst);
+        for step in script {
+            match *step {
+                Step::Write(b) => {
+                    if conn.write_all(b).is_err() {
+                        break;
                     }
                 }
-            });
+                Step::Sleep(ms) => std::thread::sleep(Duration::from_millis(ms)),
+                Step::Hold => {
+                    let mut sink = [0u8; 256];
+                    while conn.read(&mut sink).is_ok_and(|n| n > 0) {}
+                    crate::util::lock(&s.closed_after_ms).push(t0.elapsed().as_millis());
+                }
+            }
         }
     });
     (port, seen)
 }
-
 fn loopback() -> Client {
     builder()
         .proxy(crate::ProxyOptions::None)
@@ -1064,16 +1030,9 @@ fn h3_request_options_apply() {
 /// established connection, which is an idle timeout, not a connect one.
 #[test]
 fn stalled_upload_times_out_as_idle() {
-    use std::io::Read;
+    static STALL: &[Step] = &[Step::Sleep(10_000)];
     let _g = serial();
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-    let port = listener.local_addr().expect("addr").port();
-    std::thread::spawn(move || {
-        let (mut conn, _) = listener.accept().expect("accept");
-        let mut buf = [0u8; 1024];
-        let _ = conn.read(&mut buf);
-        std::thread::sleep(Duration::from_secs(10));
-    });
+    let (port, _) = script_server(STALL);
     let c = builder()
         .proxy(crate::ProxyOptions::None)
         .idle_timeout(Duration::from_millis(1_000))
