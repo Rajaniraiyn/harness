@@ -438,11 +438,13 @@ impl fmt::Display for Elapsed {
 
 impl std::error::Error for Elapsed {}
 
-/// Bound `future` by `duration`. No OS timer exists until the first pending poll.
-pub fn timeout<F: Future>(duration: Duration, future: F) -> Timeout<F> {
+/// Bound `future` by `limit` (a [`Duration`], or `None` for no bound: one
+/// future type and poll site either way). No OS timer exists until the
+/// first pending poll.
+pub fn timeout<F: Future>(limit: impl Into<Option<Duration>>, future: F) -> Timeout<F> {
     Timeout {
         future,
-        delay: sleep(duration),
+        delay: limit.into().map(sleep),
     }
 }
 
@@ -451,13 +453,13 @@ pub fn timeout<F: Future>(duration: Duration, future: F) -> Timeout<F> {
 #[derive(Debug)]
 pub struct Timeout<F> {
     future: F,
-    delay: Sleep,
+    delay: Option<Sleep>,
 }
 
 impl<F> Timeout<F> {
     /// Structural pin projection for `future`; `delay` is `Unpin`.
     #[inline]
-    fn project(self: Pin<&mut Self>) -> (Pin<&mut F>, &mut Sleep) {
+    fn project(self: Pin<&mut Self>) -> (Pin<&mut F>, &mut Option<Sleep>) {
         // SAFETY: `future` is structurally pinned and never moved out of a
         // pinned `Timeout`; `delay` is `Unpin`, so handing out `&mut` is fine.
         let this = unsafe { self.get_unchecked_mut() };
@@ -475,7 +477,10 @@ impl<F: Future> Future for Timeout<F> {
         if let Poll::Ready(v) = fut.poll(cx) {
             return Poll::Ready(Ok(v));
         }
-        Pin::new(delay).poll(cx).map(|()| Err(Elapsed))
+        match delay {
+            Some(d) => Pin::new(d).poll(cx).map(|()| Err(Elapsed)),
+            None => Poll::Pending,
+        }
     }
 }
 
@@ -740,7 +745,9 @@ mod tests {
             "far future"
         );
         assert!(
-            timeout(Duration::MAX, async { 5 }).delay.entry.is_none(),
+            timeout(Duration::MAX, async { 5 })
+                .delay
+                .is_some_and(|d| d.entry.is_none()),
             "lazy timer"
         );
     }

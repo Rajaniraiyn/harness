@@ -109,6 +109,22 @@ where
     runtime::with_current(|h| h.spawn_blocking(f))
 }
 
+/// Run the body of an OS callback (an `extern "system"` completion
+/// routine, a C library hook) that may wake tasks: a panic stops here
+/// instead of unwinding into the OS, and the tasks it wakes are queued in
+/// batches when it returns instead of one lock per wake. Returns `false` if
+/// `f` panicked.
+pub fn os_callback(f: impl FnOnce()) -> bool {
+    let mut ok = false;
+    runtime::batch_wakes(|| {
+        task::contain(|| {
+            f();
+            ok = true;
+        });
+    });
+    ok
+}
+
 /// Spawn a `!Send` future onto the entered [`LocalSet`].
 ///
 /// # Panics
@@ -187,6 +203,18 @@ mod tests {
         let rt = Runtime::new();
         assert_eq!(rt.block_on(rt.spawn(async { 1 })), 1);
         drop(rt);
+    }
+
+    #[test]
+    fn os_callback_contains_panics() {
+        assert!(os_callback(|| {}), "ran");
+        assert!(!os_callback(|| panic!("callback")), "contained");
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "OS timers")]
+    fn timeout_unbounded() {
+        assert_eq!(run(timeout(None, async { 3 })), Ok(3));
     }
 
     #[test]
