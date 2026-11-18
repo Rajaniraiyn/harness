@@ -33,17 +33,36 @@
 //! ends with `close` / `fail` (see `reactor.rs` for flow control and
 //! cancellation). An `Err` from `start` means nothing was started.
 //!
+//! A backend reports what only it knows with `ChunkSender::respond_with`
+//! and a `HeadInfo`: the effective URL when the stack followed redirects
+//! (Alt-Svc is learned against it; required where `altsvc::LEARNS`), and
+//! whether it decoded the body (`decoded`: `Some(false)` when its headers
+//! already describe the delivered bytes, as `WinHTTP`'s do). The core then strips
+//! `Content-Encoding` / `Content-Length` only for a decoded body and fails
+//! a clean close that missed a remaining `Content-Length`, on every backend.
+//!
 //! # Policy mapping (one definition in `policy.rs`, native mechanism here)
 //!
 //! | Policy | Apple | WinHTTP | curl | Android |
 //! |---|---|---|---|---|
-//! | `timeouts.total` | core `rt` timer | core | core | core |
-//! | `timeouts.connect` | — (OS default) | resolve + connect timeouts | `CONNECTTIMEOUT_MS` | `setConnectTimeout` |
-//! | `timeouts.idle` | `timeoutInterval` | receive timeout | `LOW_SPEED_*` | `setReadTimeout` |
+//! | `timeouts.total` | core `rt` timer on the exchange (fires unpolled, cancels) | core | core | core |
+//! | `timeouts.connect` | — (OS default) | resolve + connect timeouts | `CONNECTTIMEOUT_MS` | `setConnectTimeout` (fallback only) |
+//! | `timeouts.idle` | `timeoutInterval` | send + receive + response-head timeouts | `LOW_SPEED_*` (< 1 B/s for the period) | `setReadTimeout` (fallback only) |
+//!
+//! Timeouts: `total` is the portable guarantee (identical everywhere, from
+//! `send` until the body ends). `connect` and `idle` are native
+//! approximations of "handshake" and "no progress" (`connect: None` = 60 s
+//! on WinHTTP and curl, the OS default on Apple / Android; `idle: None` = no
+//! limit everywhere). WinHTTP also counts the TLS handshake, a stalled upload and the
+//! whole response head (not just the gap between its bytes) against `idle`,
+//! and reports a send timeout on an established connection as `Idle`, not
+//! `Connect`; curl measures `idle` as a speed below 1 byte/s over the period.
+//!
+//! Redirects: curl < 8.13 keeps a custom method on 303 (no `GET` rewrite).
 //! | `redirects` | delegate + [`crate::policy::redirect`] | `MAX_HTTP_AUTOMATIC_REDIRECTS` + policy | `MAXREDIRS` + `POSTREDIR`, auth stripped by curl | `onRedirectReceived` + `redirect` |
 //! | `decompress` | always on | `DECOMPRESSION` flags | `ACCEPT_ENCODING ""` | stack default |
 //! | `h3` | `assumesHTTP3Capable`; else native discovery | `HTTP3` flag | `HTTP_VERSION_3` (h3 raced with TCP) | `addQuicHint` + native discovery |
-//! | proxy | dictionary | named proxy + bypass | `PROXY` / `NOPROXY` | `java.net.Proxy` |
+//! | proxy | dictionary | named proxy + bypass (`https://` proxy → `Unsupported`) | `PROXY` / `NOPROXY` (`https://` → `CURLPROXY_HTTPS`) | `java.net.Proxy` on the fallback (`None` / `Custom` skip `HttpEngine`; `https://` → `Unsupported`) |
 //! | `allows_expensive` / `allows_constrained` | session config | connectivity hint at start | — (no signal) | `ConnectivityManager` at start |
 //! | `network_qos` | `networkServiceType`, queue QoS | `TCP_PRIORITY_HINT` (Background) | reactor thread QoS | `setPriority`, worker QoS |
 //!
@@ -59,7 +78,7 @@ use crate::policy::{Redirects, Timeouts};
 use crate::reactor::ChunkSender;
 
 /// A request after core preparation; all policies are effective values.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 #[cfg_attr(
     all(target_os = "linux", not(target_os = "android")),
     expect(

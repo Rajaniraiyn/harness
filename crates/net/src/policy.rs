@@ -11,11 +11,16 @@ use crate::error::NetError;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct Timeouts {
     /// Whole exchange (headers + body). Enforced by the core with an `rt`
-    /// timer on every OS, so it fires identically everywhere.
+    /// timer on every OS, so it fires identically everywhere: expiry
+    /// cancels the transfer even while nobody polls; bytes already queued
+    /// are still delivered, then [`crate::TimeoutPhase::Total`].
     pub total: Option<Duration>,
-    /// Name resolution + transport + TLS handshake (native).
+    /// Name resolution + transport + TLS handshake (native; per-OS
+    /// approximations in `platform/mod.rs`). `None` = the platform default:
+    /// 60 s on WinHTTP and curl, the OS's own on Apple / Android.
     pub connect: Option<Duration>,
-    /// Maximum gap between received bytes (native).
+    /// No progress for this long (native: the gap between received bytes,
+    /// a stalled upload; per-OS approximations in `platform/mod.rs`).
     pub idle: Option<Duration>,
 }
 
@@ -64,11 +69,8 @@ impl Default for Redirects {
 
 /// Outcome of [`redirect`] for one hop.
 #[cfg_attr(
-    not(any(target_vendor = "apple", test, kani)),
-    expect(
-        dead_code,
-        reason = "curl / WinHTTP / the Android shim follow redirects natively"
-    )
+    not(any(target_vendor = "apple", windows, target_os = "android", test, kani)),
+    expect(dead_code, reason = "curl follows redirects natively")
 )]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Redirect {
@@ -90,11 +92,8 @@ pub(crate) enum Redirect {
 /// whose stack asks per hop (Apple, Android) call this; curl and WinHTTP
 /// get the same policy through native options.
 #[cfg_attr(
-    not(any(target_vendor = "apple", test, kani)),
-    expect(
-        dead_code,
-        reason = "curl / WinHTTP / the Android shim follow redirects natively"
-    )
+    not(any(target_vendor = "apple", windows, target_os = "android", test, kani)),
+    expect(dead_code, reason = "curl follows redirects natively")
 )]
 pub(crate) fn redirect(
     policy: Redirects,
@@ -124,17 +123,8 @@ pub(crate) fn redirect(
 
 /// Headers removed on a cross-origin redirect.
 #[cfg_attr(
-    all(
-        any(
-            all(target_os = "linux", not(target_os = "android")),
-            target_os = "android"
-        ),
-        not(test)
-    ),
-    expect(
-        dead_code,
-        reason = "curl strips credentials itself; the Android shim follows natively"
-    )
+    all(target_os = "linux", not(target_os = "android"), not(test)),
+    expect(dead_code, reason = "curl strips credentials itself")
 )]
 pub(crate) const CREDENTIAL_HEADERS: [http::HeaderName; 3] = [
     http::header::AUTHORIZATION,
@@ -158,6 +148,37 @@ pub(crate) fn origin_key(uri: &Uri) -> Option<Box<str>> {
     let mut key = format!("{}://{}:{port}", scheme?, host?);
     key.make_ascii_lowercase();
     Some(key.into_boxed_str())
+}
+
+/// Absolute target of a `Location` value relative to `base` (RFC 3986
+/// §5.2 without dot-segment removal; the fragment is dropped).
+#[cfg_attr(
+    not(any(windows, test)),
+    expect(
+        dead_code,
+        reason = "only WinHTTP's per-origin proxy mode follows by hand"
+    )
+)]
+pub(crate) fn resolve_location(base: &Uri, location: &str) -> Option<Uri> {
+    let loc = location.trim();
+    let loc = loc.split_once('#').map_or(loc, |(l, _)| l);
+    if crate::has_scheme(loc) {
+        return loc.parse().ok();
+    }
+    let scheme = base.scheme_str()?;
+    let authority = base.authority()?.as_str();
+    let url = if let Some(rest) = loc.strip_prefix("//") {
+        format!("{scheme}://{rest}")
+    } else if loc.starts_with('/') {
+        format!("{scheme}://{authority}{loc}")
+    } else if loc.is_empty() || loc.starts_with('?') {
+        format!("{scheme}://{authority}{}{loc}", base.path())
+    } else {
+        let path = base.path();
+        let dir = &path[..path.rfind('/').map_or(0, |i| i + 1)];
+        format!("{scheme}://{authority}{dir}{loc}")
+    };
+    url.parse().ok()
 }
 
 /// Remove `Content-Encoding` / `Content-Length` after the stack decoded the
@@ -214,13 +235,17 @@ impl CustomProxy {
     }
 }
 
-/// `host:port` of an HTTP proxy (`http://` prefix optional, port default 8080).
+/// An HTTP proxy: `[http://|https://]host[:port]` (scheme default `http`,
+/// port default 8080). `Display` is `host:port`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ProxyUrl {
     /// Host name or IP literal (IPv6 without brackets).
     pub host: Box<str>,
     /// TCP port.
     pub port: u16,
+    /// `https://`: TLS to the proxy itself. Backends that cannot do that
+    /// fail with [`NetError::Unsupported`] instead of going plaintext.
+    pub tls: bool,
 }
 
 impl std::fmt::Display for ProxyUrl {
@@ -254,6 +279,7 @@ impl std::str::FromStr for ProxyUrl {
         Ok(Self {
             host: host.trim_start_matches('[').trim_end_matches(']').into(),
             port: uri.port_u16().unwrap_or(8080),
+            tls: uri.scheme_str() == Some("https"),
         })
     }
 }
@@ -392,6 +418,23 @@ mod tests {
         h.insert(http::header::CONTENT_LENGTH, "10".parse().unwrap());
         strip_decoded(&mut h);
         assert_eq!(h.len(), 1, "identity bodies keep their length");
+    }
+
+    #[test]
+    fn location_resolution() {
+        let base = uri("https://a.example:8443/dir/page?q=1");
+        let r = |l: &str| resolve_location(&base, l).map(|u| u.to_string());
+        assert_eq!(r("http://b/x").as_deref(), Some("http://b/x"));
+        assert_eq!(r("//c/y").as_deref(), Some("https://c/y"));
+        assert_eq!(r("/z#frag").as_deref(), Some("https://a.example:8443/z"));
+        assert_eq!(
+            r("next").as_deref(),
+            Some("https://a.example:8443/dir/next")
+        );
+        assert_eq!(
+            r("?p=2").as_deref(),
+            Some("https://a.example:8443/dir/page?p=2")
+        );
     }
 
     #[test]

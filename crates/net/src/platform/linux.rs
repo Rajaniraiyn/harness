@@ -23,7 +23,7 @@ use libloading::Library;
 use super::{Prepared, millis};
 use crate::error::{NetError, TimeoutPhase};
 use crate::options::{ClientOptions, HttpVersionPref};
-use crate::policy::ProxyOptions;
+use crate::policy::{ProxyOptions, ProxyUrl};
 use crate::reactor::{BodyControl, ChunkSender, Pushed};
 use crate::response::Head;
 use crate::util::{append_header_line, oneshot, parse_status_line};
@@ -64,7 +64,10 @@ type WsSend =
     unsafe extern "C" fn(RawEasy, *const c_void, usize, *mut usize, i64, c_uint) -> CurlCode;
 type WsRecv =
     unsafe extern "C" fn(RawEasy, *mut c_void, usize, *mut usize, *mut *const WsFrame) -> CurlCode;
+/// `curl_write_callback` (WRITE / HEADERFUNCTION).
 type DataCb = unsafe extern "C" fn(*mut c_char, usize, usize, *mut c_void) -> usize;
+/// `curl_prereq_callback` (curl ≥ 7.80).
+type PrereqCb = unsafe extern "C" fn(*mut c_void, *mut c_char, *mut c_char, c_int, c_int) -> c_int;
 
 const CURLOPT_WRITEDATA: c_int = 10001;
 const CURLOPT_URL: c_int = 10002;
@@ -79,11 +82,14 @@ const CURLOPT_SHARE: c_int = 10100;
 const CURLOPT_ACCEPT_ENCODING: c_int = 10102;
 const CURLOPT_PRIVATE: c_int = 10103;
 const CURLOPT_NOPROXY: c_int = 10177;
+const CURLOPT_PREREQDATA: c_int = 10313;
+const CURLOPT_REDIR_PROTOCOLS_STR: c_int = 10319;
 const CURLOPT_LOW_SPEED_LIMIT: c_int = 19;
 const CURLOPT_LOW_SPEED_TIME: c_int = 20;
 const CURLOPT_CONNECTTIMEOUT_MS: c_int = 156;
 const CURLOPT_WRITEFUNCTION: c_int = 20011;
 const CURLOPT_HEADERFUNCTION: c_int = 20079;
+const CURLOPT_PREREQFUNCTION: c_int = 20312;
 const CURLOPT_POSTFIELDSIZE_LARGE: c_int = 30120;
 const CURLOPT_NOBODY: c_int = 44;
 const CURLOPT_BUFFERSIZE: c_int = 98;
@@ -97,6 +103,9 @@ const CURLOPT_SSL_VERIFYHOST: c_int = 81;
 const CURLOPT_HTTP_VERSION: c_int = 84;
 const CURLOPT_NOSIGNAL: c_int = 99;
 const CURLOPT_CONNECT_ONLY: c_int = 141;
+const CURLOPT_POSTREDIR: c_int = 161;
+/// Deprecated by `REDIR_PROTOCOLS_STR` (7.85); only used below that.
+const CURLOPT_REDIR_PROTOCOLS: c_int = 182;
 const CURLOPT_TCP_KEEPALIVE: c_int = 213;
 const CURLOPT_TCP_KEEPIDLE: c_int = 214;
 const CURLOPT_TCP_KEEPINTVL: c_int = 215;
@@ -109,7 +118,10 @@ const CURLINFO_RESPONSE_CODE: c_int = 0x20_0000 + 2;
 const CURLINFO_OS_ERRNO: c_int = 0x20_0000 + 25;
 const CURLINFO_HTTP_VERSION: c_int = 0x20_0000 + 46;
 const CURLINFO_ACTIVESOCKET: c_int = 0x50_0000 + 44;
-const CURLINFO_CONNECT_TIME_T: c_int = 0x60_0000 + 51;
+/// Start → just before the request is sent (connect + TLS + proxy done;
+/// summed over redirect hops). `+51` is `NAMELOOKUP_TIME_T` and `+52`
+/// `CONNECT_TIME_T` (TCP only: a stalled TLS handshake would read as idle).
+const CURLINFO_PRETRANSFER_TIME_T: c_int = 0x60_0000 + 53;
 
 const CURL_GLOBAL_DEFAULT: c_long = 3;
 const CURL_VERSION_HTTP2: c_int = 1 << 16;
@@ -122,14 +134,23 @@ const CURL_HTTP_VERSION_3: c_long = 30;
 const CURLFOLLOW_OBEYCODE: c_long = 2;
 const CURLSSLOPT_EARLYDATA: c_long = 1 << 6;
 const CURL_ERROR_SIZE: usize = 256;
+const CURL_PREREQFUNC_OK: c_int = 0;
+const CURL_REDIR_POST_301: c_long = 1;
+const CURL_REDIR_POST_302: c_long = 2;
+const CURLPROTO_HTTP: c_long = 1 << 0;
+const CURLPROTO_HTTPS: c_long = 1 << 1;
+/// Connect deadline when none is set: WinHTTP's default, instead of curl's
+/// built-in 300 s, so an unreachable host fails alike on Linux and Windows.
+const DEFAULT_CONNECT_MS: c_long = 60_000;
 
 const CURL_WRITEFUNC_PAUSE: usize = 0x1000_0001;
 const CURLPAUSE_CONT: c_int = 0;
 const CURLMOPT_MAX_HOST_CONNECTIONS: c_int = 7;
 const CURLMSG_DONE: c_int = 1;
 const CURLSHOPT_SHARE: c_int = 1;
-const CURL_LOCK_DATA_COOKIE: c_long = 2;
-const CURL_LOCK_DATA_SSL_SESSION: c_long = 4;
+// `curl_lock_data` values: `curl_share_setopt` reads them as `int`.
+const CURL_LOCK_DATA_COOKIE: c_int = 2;
+const CURL_LOCK_DATA_SSL_SESSION: c_int = 4;
 const CURL_WAIT_POLLIN: c_short = 1;
 const CURL_WAIT_POLLOUT: c_short = 4;
 
@@ -436,21 +457,29 @@ impl Easy {
         })
     }
 
-    fn callback(&self, opt: c_int, cb: DataCb) -> Result<(), NetError> {
-        // SAFETY: WRITE/HEADERFUNCTION take this exact signature; fn items are 'static.
+    /// WRITE / HEADERFUNCTION: curl reads the variadic argument as a
+    /// `curl_write_callback`, so it is passed as that function pointer type.
+    fn data_callback(&self, opt: c_int, cb: DataCb) -> Result<(), NetError> {
+        // SAFETY: `opt` is a write-callback option; fn items are 'static.
         check(self.api, unsafe {
-            (self.api.easy_setopt)(self.raw(), opt, cb as *const c_void)
+            (self.api.easy_setopt)(self.raw(), opt, cb)
+        })
+    }
+
+    /// `CURLOPT_PREREQFUNCTION`, read as a `curl_prereq_callback`.
+    fn prereq_callback(&self, cb: PrereqCb) -> Result<(), NetError> {
+        // SAFETY: exact prototype of the option; fn items are 'static.
+        check(self.api, unsafe {
+            (self.api.easy_setopt)(self.raw(), CURLOPT_PREREQFUNCTION, cb)
         })
     }
 
     /// Native connect + idle deadlines (the total deadline is core-enforced).
     fn timeouts(&self, t: crate::Timeouts) -> Result<(), NetError> {
-        if let Some(d) = t.connect {
-            self.long(
-                CURLOPT_CONNECTTIMEOUT_MS,
-                millis(d, i32::MAX as u64) as c_long,
-            )?;
-        }
+        let connect = t
+            .connect
+            .map_or(DEFAULT_CONNECT_MS, |d| millis(d, i32::MAX as u64) as c_long);
+        self.long(CURLOPT_CONNECTTIMEOUT_MS, connect)?;
         if let Some(d) = t.idle {
             // Abort when < 1 byte/s arrives for `idle` (whole seconds).
             self.long(CURLOPT_LOW_SPEED_LIMIT, 1)?;
@@ -462,12 +491,15 @@ impl Easy {
         Ok(())
     }
 
-    /// Idle once the transport was up, else connect.
+    /// Idle once the request was about to be sent (connect + TLS done), else
+    /// connect. Summed over redirect hops, so HTTP transfers prefer their
+    /// per-hop `Transfer::connected` flag where curl has PREREQ.
     fn timeout_phase(&self) -> TimeoutPhase {
         let mut us: i64 = 0;
         // SAFETY: CURLINFO_OFF_T query writes one `curl_off_t`.
-        let rc =
-            unsafe { (self.api.easy_getinfo)(self.raw(), CURLINFO_CONNECT_TIME_T, &raw mut us) };
+        let rc = unsafe {
+            (self.api.easy_getinfo)(self.raw(), CURLINFO_PRETRANSFER_TIME_T, &raw mut us)
+        };
         if rc == CURLE_OK && us > 0 {
             TimeoutPhase::Idle
         } else {
@@ -482,6 +514,42 @@ impl Easy {
             // SAFETY: the share outlives every easy (cleaned up after them).
             let _ = unsafe { self.ptr(CURLOPT_SHARE, share) };
         }
+    }
+
+    /// Native redirect following (`redirects.follows()`).
+    fn follow(
+        &self,
+        redirects: crate::Redirects,
+        method: &http::Method,
+        body: Option<&Bytes>,
+    ) -> Result<(), NetError> {
+        let custom = !matches!(
+            *method,
+            http::Method::GET | http::Method::HEAD | http::Method::POST
+        );
+        // GET / HEAD / POST: curl's defaults are the policy (301/302 POST
+        // → GET, 303 → GET or HEAD, 307/308 keep), and Authorization /
+        // Cookie are not sent to another origin.
+        // Custom methods carry their body as POSTFIELDS (curl's POST
+        // state): keep it on 301/302 as the policy does; OBEYCODE
+        // (≥ 8.13) turns them into GET on 303. Older curl, and (through at
+        // least 8.13) a body-less custom method, keep the method on 303.
+        let obey = custom && self.api.version_num >= 0x08_0d_00;
+        self.long(
+            CURLOPT_FOLLOWLOCATION,
+            if obey { CURLFOLLOW_OBEYCODE } else { 1 },
+        )?;
+        if custom && body.is_some() {
+            self.long(CURLOPT_POSTREDIR, CURL_REDIR_POST_301 | CURL_REDIR_POST_302)?;
+        }
+        self.long(CURLOPT_MAXREDIRS, c_long::from(redirects.max))?;
+        // Never follow to FTP(S) (curl's default redirect set).
+        if self.api.version_num >= 0x07_55_00 {
+            self.str(CURLOPT_REDIR_PROTOCOLS_STR, c"http,https")?;
+        } else {
+            self.long(CURLOPT_REDIR_PROTOCOLS, CURLPROTO_HTTP | CURLPROTO_HTTPS)?;
+        }
+        Ok(())
     }
 
     fn info_long(&self, info: c_int) -> c_long {
@@ -510,30 +578,41 @@ impl Easy {
 
     fn set_proxy(&self, proxy: &ProxyOptions, target: &http::Uri) -> Result<(), NetError> {
         match proxy {
+            // Explicit configuration: `*_proxy` / `no_proxy` env never apply
+            // (curl reads them only while PROXY / NOPROXY are unset).
             ProxyOptions::Custom(c) => {
                 let Some(p) = c.for_target(target) else {
-                    return Ok(());
+                    return self.str(CURLOPT_PROXY, c""); // none for this scheme: direct
                 };
-                self.str(CURLOPT_PROXY, &cstring(&format!("http://{p}"), "proxy")?)?;
-                // curl syntax: `host`, `.domain` (subdomains); `<local>` has no equivalent.
+                let url = format!("{}://{p}", proxy_scheme(p));
+                self.str(CURLOPT_PROXY, &cstring(&url, "proxy")?)?;
+                // curl syntax: `host`, `.domain` (subdomains); `<local>` has no
+                // equivalent. Always set: "" = no bypass (not env `no_proxy`).
                 let bypass: Vec<&str> = c
                     .bypass
                     .iter()
                     .filter(|b| &***b != "<local>")
                     .map(|b| b.strip_prefix('*').unwrap_or(b))
                     .collect();
-                if !bypass.is_empty() {
-                    self.str(
-                        CURLOPT_NOPROXY,
-                        &cstring(&bypass.join(","), "proxy bypass")?,
-                    )?;
-                }
-                Ok(())
+                self.str(
+                    CURLOPT_NOPROXY,
+                    &cstring(&bypass.join(","), "proxy bypass")?,
+                )
             }
             ProxyOptions::None => self.str(CURLOPT_PROXY, c""),
             _ => Ok(()), // System: curl honours *_proxy env vars
         }
     }
+}
+
+/// Scheme curl uses to reach an explicit proxy (`https` = TLS to the proxy,
+/// `CURLPROXY_HTTPS`: curl ≥ 7.52 with a TLS backend that supports it).
+///
+/// TODO(core): `ProxyUrl` (`policy.rs`) accepts `http://` / `https://` but
+/// drops the scheme, so an `https://` proxy is reached in plaintext. Once it
+/// keeps it (e.g. `ProxyUrl::tls: bool`), return `"https"` for those here.
+fn proxy_scheme(_proxy: &ProxyUrl) -> &'static str {
+    "http"
 }
 
 impl Drop for Easy {
@@ -650,7 +729,9 @@ enum Cmd {
     Cancel(usize),
     WsConnect(Box<Ws>),
     Ws(usize, WsOp),
+    /// Socket or pending handshake dropped: close / abort and detach it.
     WsDrop(usize),
+    /// Last client handle dropped.
     Shutdown,
 }
 
@@ -695,7 +776,43 @@ struct Transfer {
     redirects: crate::Redirects,
     /// `write_cb` returned `CURL_WRITEFUNC_PAUSE`.
     curl_paused: bool,
-    errbuf: [c_char; CURL_ERROR_SIZE],
+    /// The current hop's connection is up (`prereq_cb`); `None` without
+    /// PREREQ support (curl < 7.80).
+    connected: Option<bool>,
+    errbuf: ErrBuf,
+}
+
+/// `CURLOPT_ERRORBUFFER` target: its own heap block, which curl writes
+/// through a raw pointer outside every Rust borrow of the [`Transfer`].
+struct ErrBuf(NonNull<[c_char; CURL_ERROR_SIZE]>);
+
+impl ErrBuf {
+    fn new() -> Self {
+        Self(NonNull::from(Box::leak(Box::new([0; CURL_ERROR_SIZE]))))
+    }
+
+    fn as_mut_ptr(&self) -> *mut c_char {
+        self.0.as_ptr().cast()
+    }
+
+    /// # Safety
+    /// curl is not running on the owning easy handle (no concurrent write).
+    unsafe fn message(&self) -> Option<String> {
+        // SAFETY: live, initialised allocation; the caller excludes writers.
+        let bytes =
+            unsafe { std::slice::from_raw_parts(self.0.as_ptr().cast::<u8>(), CURL_ERROR_SIZE) };
+        CStr::from_bytes_until_nul(bytes)
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string_lossy().into_owned())
+    }
+}
+
+impl Drop for ErrBuf {
+    fn drop(&mut self) {
+        // SAFETY: from `Box::leak` in `new`; the easy (cleaned up first) no longer writes it.
+        drop(unsafe { Box::from_raw(self.0.as_ptr()) });
+    }
 }
 
 impl Transfer {
@@ -714,15 +831,15 @@ impl Transfer {
     }
 
     fn error(&self, code: CurlCode) -> NetError {
-        // SAFETY: curl NUL-terminates ERRORBUFFER (zeroed initially).
-        let detail = unsafe { CStr::from_ptr(self.errbuf.as_ptr()) };
-        let msg = if detail.is_empty() {
-            self.easy.api.strerror(code)
-        } else {
-            detail.to_string_lossy().into_owned()
-        };
+        // SAFETY: called between curl calls on the reactor thread.
+        let msg = unsafe { self.errbuf.message() }.unwrap_or_else(|| self.easy.api.strerror(code));
         let errno = self.easy.info_long(CURLINFO_OS_ERRNO);
-        map_code(code, msg, errno, self.easy.timeout_phase())
+        let phase = match self.connected {
+            Some(true) => TimeoutPhase::Idle,
+            Some(false) => TimeoutPhase::Connect,
+            None => self.easy.timeout_phase(),
+        };
+        map_code(code, msg, errno, phase)
     }
 
     fn finish(&mut self, result: CurlCode) {
@@ -818,10 +935,15 @@ unsafe extern "C" fn header_cb(
     // SAFETY: curl passes `total` readable bytes.
     let line = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), total) };
     if line == b"\r\n" || line == b"\n" {
-        if t.status
-            .is_some_and(|c| is_final_block(c, &t.resp_headers, t.redirects))
-        {
-            t.finalize_head();
+        match t.status {
+            Some(c) if is_final_block(c, &t.resp_headers, t.redirects) => t.finalize_head(),
+            // curl follows this redirect: the next hop connects anew.
+            Some(300..) => {
+                if let Some(up) = &mut t.connected {
+                    *up = false;
+                }
+            }
+            _ => {}
         }
     } else if let Some(code) = parse_status_line(line) {
         // New response (1xx, redirect hop, final) — start over.
@@ -831,6 +953,21 @@ unsafe extern "C" fn header_cb(
         append_header_line(&mut t.resp_headers, line);
     }
     total
+}
+
+/// # Safety
+/// curl callback: `clientp` is the `Transfer` registered as PREREQDATA.
+unsafe extern "C" fn prereq_cb(
+    clientp: *mut c_void,
+    _primary_ip: *mut c_char,
+    _local_ip: *mut c_char,
+    _primary_port: c_int,
+    _local_port: c_int,
+) -> c_int {
+    // SAFETY: reactor thread inside curl_multi_*; no other reference is live.
+    let t = unsafe { &mut *clientp.cast::<Transfer>() };
+    t.connected = Some(true);
+    CURL_PREREQFUNC_OK
 }
 
 // —— WebSocket ————————————————————————————————————————————————————————
@@ -1065,22 +1202,28 @@ struct Reactor {
     http: HashMap<usize, TransferBox>,
     ws: HashMap<usize, Ws>,
     fds: Vec<WaitFd>,
+    /// The client is gone ([`Cmd::Shutdown`]): exit once no transfer or
+    /// socket is left (live bodies and sockets keep the reactor running).
+    closing: bool,
 }
 
 impl Reactor {
     fn run(mut self, rx: &Receiver<Cmd>) {
         loop {
             while let Ok(cmd) = rx.try_recv() {
-                if !self.command(cmd) {
-                    self.shutdown();
-                    return;
-                }
+                self.command(cmd);
+            }
+            if self.finished() {
+                break;
             }
             let mut running = 0;
             // SAFETY: multi owned by this thread.
             let _ = unsafe { (self.api.multi_perform)(self.multi, &raw mut running) };
             self.drain_done();
             self.service_ws();
+            if self.finished() {
+                break;
+            }
             self.fds.clear();
             for ws in self.ws.values() {
                 if let WsState::Open(o) = &ws.state
@@ -1107,12 +1250,17 @@ impl Reactor {
                 )
             };
         }
+        self.shutdown();
     }
 
-    /// Returns `false` on shutdown.
-    fn command(&mut self, cmd: Cmd) -> bool {
+    #[inline]
+    fn finished(&self) -> bool {
+        self.closing && self.http.is_empty() && self.ws.is_empty()
+    }
+
+    fn command(&mut self, cmd: Cmd) {
         match cmd {
-            Cmd::Shutdown => return false,
+            Cmd::Shutdown => self.closing = true,
             Cmd::Start(mut tb) => {
                 // SAFETY: not yet on the multi → no callbacks can alias.
                 let t = unsafe { tb.get() };
@@ -1159,34 +1307,32 @@ impl Reactor {
             Cmd::Ws(id, op) => self.ws_op(id, op),
             Cmd::WsDrop(id) => {
                 if let Some(mut ws) = self.ws.remove(&id) {
-                    match &mut ws.state {
-                        WsState::Open(o) => {
-                            if !o.close_sent && o.dead.is_none() {
-                                // Best-effort close frame (1000) without blocking.
-                                if let Some(send) = self.api.ws_send {
-                                    let code = 1000u16.to_be_bytes();
-                                    let mut sent = 0;
-                                    // SAFETY: open connect-only easy, reactor thread.
-                                    let _ = unsafe {
-                                        send(
-                                            ws.easy.raw(),
-                                            code.as_ptr().cast(),
-                                            2,
-                                            &raw mut sent,
-                                            0,
-                                            CURLWS_CLOSE,
-                                        )
-                                    };
-                                }
+                    // Connecting: dropping `reply` is all (the future is gone).
+                    if let WsState::Open(o) = &mut ws.state {
+                        if !o.close_sent && o.dead.is_none() {
+                            // Best-effort close frame (1000) without blocking.
+                            if let Some(send) = self.api.ws_send {
+                                let code = 1000u16.to_be_bytes();
+                                let mut sent = 0;
+                                // SAFETY: open connect-only easy, reactor thread.
+                                let _ = unsafe {
+                                    send(
+                                        ws.easy.raw(),
+                                        code.as_ptr().cast(),
+                                        2,
+                                        &raw mut sent,
+                                        0,
+                                        CURLWS_CLOSE,
+                                    )
+                                };
                             }
-                            o.kill(NetError::Cancelled);
                         }
-                        WsState::Connecting { .. } => self.remove(ws.easy.raw()),
+                        o.kill(NetError::Cancelled);
                     }
+                    self.remove(ws.easy.raw());
                 }
             }
         }
-        true
     }
 
     fn ws_op(&mut self, id: usize, op: WsOp) {
@@ -1250,12 +1396,19 @@ impl Reactor {
             let mut id: *mut c_void = ptr::null_mut();
             // SAFETY: CURLINFO_PRIVATE writes one pointer (we stored the id).
             let _ = unsafe { (self.api.easy_getinfo)(easy, CURLINFO_PRIVATE, &raw mut id) };
-            self.remove(easy);
             let id = id as usize;
             if let Some(mut tb) = self.http.remove(&id) {
+                self.remove(easy);
                 // SAFETY: removed from multi → no callbacks.
                 unsafe { tb.get() }.finish(result);
-            } else if let Some(ws) = self.ws.remove(&id) {
+            } else if self
+                .ws
+                .get(&id)
+                .is_some_and(|ws| matches!(ws.state, WsState::Connecting { .. }))
+                && let Some(ws) = self.ws.remove(&id)
+            {
+                // A connect-only easy stays on the multi while its socket is
+                // used (`curl_ws_*` stop working once it is removed).
                 self.ws_connected(ws, result);
             }
         }
@@ -1265,7 +1418,7 @@ impl Reactor {
         let WsState::Connecting { reply, handle, .. } =
             std::mem::replace(&mut ws.state, WsState::Open(Box::new(WsOpen::new(-1))))
         else {
-            return;
+            unreachable!("drain_done passes connecting sockets only");
         };
         let code = ws.easy.info_long(CURLINFO_RESPONSE_CODE);
         let outcome = if result != CURLE_OK {
@@ -1291,7 +1444,10 @@ impl Reactor {
                 self.ws.insert(id, ws);
                 reply.complete(Ok(PlatformWebSocket { id, handle }));
             }
-            Err(e) => reply.complete(Err(e)),
+            Err(e) => {
+                self.remove(ws.easy.raw());
+                reply.complete(Err(e));
+            }
         }
     }
 
@@ -1389,7 +1545,7 @@ impl PlatformClient {
         // SAFETY: plain constructor (null on OOM → run without sharing).
         let share = unsafe { (api.share_init)() };
         if !share.is_null() {
-            // SAFETY: CURLSHOPT_SHARE takes a `long` lock-data id.
+            // SAFETY: CURLSHOPT_SHARE reads one `int` (`curl_lock_data`).
             let _ =
                 unsafe { (api.share_setopt)(share, CURLSHOPT_SHARE, CURL_LOCK_DATA_SSL_SESSION) };
             if self.options.use_cookies {
@@ -1412,6 +1568,7 @@ impl PlatformClient {
             http: HashMap::new(),
             ws: HashMap::new(),
             fds: Vec::new(),
+            closing: false,
         });
         let qos = self.options.network_qos;
         let thread = thread::Builder::new()
@@ -1463,7 +1620,8 @@ impl PlatformClient {
             status: None,
             redirects: req.redirects,
             curl_paused: false,
-            errbuf: [0; CURL_ERROR_SIZE],
+            connected: (api.version_num >= 0x07_50_00).then_some(false),
+            errbuf: ErrBuf::new(),
         });
         let raw = tb.0.as_ptr();
         // SAFETY: freshly created, not on any multi → no callback aliasing.
@@ -1472,37 +1630,30 @@ impl PlatformClient {
         e.str(CURLOPT_URL, &cstring(&req.url, "url")?)?;
         // SAFETY: id smuggled as an opaque pointer value; never dereferenced.
         unsafe { e.ptr(CURLOPT_PRIVATE, id as *const c_void) }?;
-        // SAFETY: errbuf lives inside the boxed transfer, which outlives the easy.
-        unsafe { e.ptr(CURLOPT_ERRORBUFFER, t.errbuf.as_ptr().cast()) }?;
-        e.callback(CURLOPT_WRITEFUNCTION, write_cb)?;
-        e.callback(CURLOPT_HEADERFUNCTION, header_cb)?;
+        // SAFETY: writable `CURL_ERROR_SIZE` block owned by the transfer, freed after the easy.
+        unsafe { e.ptr(CURLOPT_ERRORBUFFER, t.errbuf.as_mut_ptr().cast()) }?;
+        e.data_callback(CURLOPT_WRITEFUNCTION, write_cb)?;
+        e.data_callback(CURLOPT_HEADERFUNCTION, header_cb)?;
         // SAFETY: the transfer box outlives the easy (easy is its first field).
         unsafe { e.ptr(CURLOPT_WRITEDATA, raw.cast()) }?;
         // SAFETY: as above.
         unsafe { e.ptr(CURLOPT_HEADERDATA, raw.cast()) }?;
+        if t.connected.is_some() {
+            e.prereq_callback(prereq_cb)?;
+            // SAFETY: as above.
+            unsafe { e.ptr(CURLOPT_PREREQDATA, raw.cast()) }?;
+        }
         if !t.req_headers.raw.is_null() {
             // SAFETY: slist owned by the transfer, freed after the easy.
             unsafe { e.ptr(CURLOPT_HTTPHEADER, t.req_headers.raw) }?;
         }
 
-        let custom = match req.method.as_str() {
-            "GET" => {
-                e.long(CURLOPT_HTTPGET, 1)?;
-                false
-            }
-            "HEAD" => {
-                e.long(CURLOPT_NOBODY, 1)?;
-                false
-            }
-            "POST" => {
-                e.long(CURLOPT_POST, 1)?;
-                false
-            }
-            m => {
-                e.str(CURLOPT_CUSTOMREQUEST, &cstring(m, "method")?)?;
-                true
-            }
-        };
+        match req.method.as_str() {
+            "GET" => e.long(CURLOPT_HTTPGET, 1)?,
+            "HEAD" => e.long(CURLOPT_NOBODY, 1)?,
+            "POST" => e.long(CURLOPT_POST, 1)?,
+            m => e.str(CURLOPT_CUSTOMREQUEST, &cstring(m, "method")?)?,
+        }
         if let Some(body) = &t.req_body {
             // SAFETY: body bytes owned by the transfer (not copied by curl).
             unsafe { e.ptr(CURLOPT_POSTFIELDS, body.as_ptr().cast()) }?;
@@ -1515,15 +1666,7 @@ impl PlatformClient {
         }
 
         if req.redirects.follows() {
-            // curl's defaults match the policy: 301/302/303 POST → GET, and
-            // Authorization / Cookie are not sent to another origin.
-            // OBEYCODE (≥ 8.13) also rewrites custom methods on 303.
-            let obey = custom && api.version_num >= 0x08_0d_00;
-            e.long(
-                CURLOPT_FOLLOWLOCATION,
-                if obey { CURLFOLLOW_OBEYCODE } else { 1 },
-            )?;
-            e.long(CURLOPT_MAXREDIRS, c_long::from(req.redirects.max))?;
+            e.follow(req.redirects, &req.method, t.req_body.as_ref())?;
         }
         if req.decompress {
             e.str(CURLOPT_ACCEPT_ENCODING, c"")?; // every encoding curl supports
@@ -1603,7 +1746,27 @@ impl PlatformClient {
                 handle: Arc::clone(&handle),
             },
         })))?;
-        rx.await
+        // Dropped before the handshake resolved (e.g. the core's total
+        // timeout): detach the easy now instead of letting it connect on.
+        let pending = PendingWs {
+            id,
+            handle: &handle,
+        };
+        let socket = rx.await;
+        std::mem::forget(pending);
+        socket
+    }
+}
+
+/// Aborts a WebSocket handshake whose `connect_ws` future was dropped.
+struct PendingWs<'a> {
+    id: usize,
+    handle: &'a Handle,
+}
+
+impl Drop for PendingWs<'_> {
+    fn drop(&mut self) {
+        let _ = self.handle.post(Cmd::WsDrop(self.id));
     }
 }
 
@@ -1631,7 +1794,13 @@ impl Drop for PlatformClient {
             return;
         };
         let _ = rt.handle.post(Cmd::Shutdown);
-        if let Some(t) = rt.thread.take() {
+        // Only this client and the reactor hold the handle: nothing is in
+        // flight, so the reactor exits now. Otherwise live bodies / sockets
+        // (each holds the handle) keep it running and it exits after the
+        // last one; don't block on that.
+        if Arc::strong_count(&rt.handle) <= 2
+            && let Some(t) = rt.thread.take()
+        {
             let _ = t.join();
         }
     }

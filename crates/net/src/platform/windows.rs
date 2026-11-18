@@ -17,6 +17,7 @@
 //! costs ~10 s per request on build 26340 even with a short handshake timeout.
 
 mod ffi;
+mod native;
 mod proxy;
 mod transfer;
 mod ws;
@@ -31,11 +32,51 @@ use self::ffi::{Handle, Hinternet};
 use self::proxy::{Hop, ProxyCache, Route};
 use super::Prepared;
 use crate::error::NetError;
-use crate::options::{Autologon, ClientOptions, HttpVersionPref, NetworkAccess, ProxyResolution};
+use crate::options::{
+    Autologon, ClientOptions, HttpVersionPref, NetworkAccess, ProxyResolution, Transport,
+};
 use crate::policy::{CREDENTIAL_HEADERS, ProxyOptions};
 use crate::reactor::ChunkSender;
 
-pub(crate) use self::ws::PlatformWebSocket;
+use self::ws::PlatformWebSocket as WinHttpWebSocket;
+
+/// A WebSocket on `WinHTTP` or on the native transport.
+#[derive(Debug)]
+pub(crate) enum PlatformWebSocket {
+    WinHttp(WinHttpWebSocket),
+    Native(Box<native::NativeWebSocket>),
+}
+
+impl PlatformWebSocket {
+    pub(crate) async fn send(&self, msg: crate::ws::WsMessage) -> Result<(), NetError> {
+        match self {
+            Self::WinHttp(w) => w.send(msg).await,
+            Self::Native(n) => n.send(msg).await,
+        }
+    }
+
+    pub(crate) async fn recv(&self) -> Result<crate::ws::WsMessage, NetError> {
+        match self {
+            Self::WinHttp(w) => w.recv().await,
+            Self::Native(n) => n.recv().await,
+        }
+    }
+
+    pub(crate) async fn close(&self, code: u16, reason: &str) -> Result<(), NetError> {
+        match self {
+            Self::WinHttp(w) => w.close(code, reason).await,
+            Self::Native(n) => n.close(code, reason).await,
+        }
+    }
+    /// Tasks parked on the `WinHTTP` socket (tests).
+    #[cfg(test)]
+    pub(crate) fn waiting(&self) -> usize {
+        match self {
+            Self::WinHttp(w) => w.waiting(),
+            Self::Native(_) => 0,
+        }
+    }
+}
 
 /// `WinHTTP` decodes only when we enable `WINHTTP_OPTION_DECOMPRESSION`.
 pub(crate) const ALWAYS_DECODES: bool = false;
@@ -49,27 +90,61 @@ pub(super) struct Session {
     proxies: Option<ProxyCache>,
 }
 
-/// `WinHTTP` client: options + the lazily opened session.
+/// Windows client: `WinHTTP`, plus the native transport when selected
+/// ([`Transport::Native`]), which falls back to `WinHTTP` per request.
 #[derive(Debug)]
 pub(crate) struct PlatformClient {
+    winhttp: Arc<WinHttp>,
+    native: Option<native::Native>,
+}
+
+/// `WinHTTP` client: options + the lazily opened session.
+#[derive(Debug)]
+pub(super) struct WinHttp {
     /// `WinHttpOpen` deferred until the first `start` / `connect_ws`.
     session: OnceLock<Result<Arc<Session>, NetError>>,
     options: Arc<ClientOptions>,
-    /// Resolved data-cost policy (WinHTTP has no native knob).
-    access: NetworkAccess,
 }
 
 impl PlatformClient {
     /// Cheap: the OS session opens on first use.
     #[expect(clippy::unnecessary_wraps, reason = "uniform backend constructor")]
     pub(crate) fn new(options: Arc<ClientOptions>) -> Result<Self, NetError> {
-        Ok(Self {
+        let native = options.windows_transport == Transport::Native;
+        let winhttp = Arc::new(WinHttp {
             session: OnceLock::new(),
-            access: options.network_access(),
             options,
-        })
+        });
+        let native =
+            native.then(|| native::Native::new(Arc::clone(&winhttp.options), Arc::clone(&winhttp)));
+        Ok(Self { winhttp, native })
     }
 
+    #[cfg(test)]
+    fn session(&self) -> Result<&Arc<Session>, NetError> {
+        self.winhttp.session()
+    }
+
+    /// Start a request (head and body arrive through `body`).
+    pub(crate) fn start(&self, req: Prepared, body: ChunkSender) -> Result<(), NetError> {
+        check_network(self.winhttp.options.network_access())?;
+        match &self.native {
+            Some(native) => native.start(req, body),
+            None => self.winhttp.start(req, body),
+        }
+    }
+
+    /// WebSocket upgrade on the shared session (first usable hop; no failover).
+    pub(crate) async fn connect_ws(&self, req: Prepared) -> Result<PlatformWebSocket, NetError> {
+        check_network(self.winhttp.options.network_access())?;
+        match &self.native {
+            Some(native) => native.connect_ws(req).await,
+            None => self.winhttp.connect_ws(req).await,
+        }
+    }
+}
+
+impl WinHttp {
     fn session(&self) -> Result<&Arc<Session>, NetError> {
         self.session
             .get_or_init(|| open_session(&self.options).map(Arc::new))
@@ -78,8 +153,7 @@ impl PlatformClient {
     }
 
     /// Hand the request to `WinHTTP`; head and body arrive through `body`.
-    pub(crate) fn start(&self, req: Prepared, body: ChunkSender) -> Result<(), NetError> {
-        check_network(self.access)?;
+    fn start(&self, req: Prepared, body: ChunkSender) -> Result<(), NetError> {
         let session = self.session()?;
         let Some(proxies) = &session.proxies else {
             return transfer::start(session, &self.options, req, body, None);
@@ -92,9 +166,7 @@ impl PlatformClient {
         Ok(())
     }
 
-    /// WebSocket upgrade on the shared session (first usable hop; no failover).
-    pub(crate) async fn connect_ws(&self, req: Prepared) -> Result<PlatformWebSocket, NetError> {
-        check_network(self.access)?;
+    async fn connect_ws(&self, req: Prepared) -> Result<PlatformWebSocket, NetError> {
         let session = self.session()?;
         let route = match &session.proxies {
             Some(proxies) => {
@@ -110,7 +182,9 @@ impl PlatformClient {
             let proxies = session.proxies.as_ref()?;
             Some(r.hop(proxies.pick(r, 0)?))
         });
-        ws::connect(session, &self.options, req, hop).await
+        ws::connect(session, &self.options, req, hop)
+            .await
+            .map(PlatformWebSocket::WinHttp)
     }
 }
 
@@ -141,12 +215,26 @@ fn denied(access: NetworkAccess, hint: ffi::ConnectivityHint) -> Option<&'static
     }
 }
 
-/// QUIC handshake budget when HTTP/3 is preferred for every origin.
+/// System proxies resolved once per origin: [`ProxyResolution::PerOrigin`],
+/// and always under the native transport (which must know the route
+/// before choosing a stack).
+fn per_origin_proxy(options: &ClientOptions) -> bool {
+    options.proxy_resolution == ProxyResolution::PerOrigin
+        || options.windows_transport == Transport::Native
+}
+
+/// QUIC handshake budget whenever HTTP/3 is attempted (`Http3` for every
+/// origin, `Auto` for known-h3 ones): a UDP-hostile path falls back to TCP
+/// after this instead of WinHTTP's much longer default.
 const H3_HANDSHAKE_TIMEOUT_MS: u32 = 2_000;
 
 fn open_session(options: &ClientOptions) -> Result<Session, NetError> {
     let (access, proxy, bypass) = match &options.proxy {
         ProxyOptions::Custom(c) => {
+            if c.http.iter().chain(&c.https).any(|p| p.tls) {
+                // WinHTTP speaks plaintext HTTP to a named proxy.
+                return Err(NetError::Unsupported("https:// proxies on WinHTTP"));
+            }
             let list = match (&c.http, &c.https) {
                 (Some(h), Some(s)) if h != s => format!("http={h};https={s}"),
                 (Some(p), _) | (None, Some(p)) => p.to_string(),
@@ -162,13 +250,10 @@ fn open_session(options: &ClientOptions) -> Result<Session, NetError> {
             )
         }
         ProxyOptions::None => (wh::WINHTTP_ACCESS_TYPE_NO_PROXY, None, None),
-        _ if options.proxy_resolution == ProxyResolution::PerOrigin => {
-            (wh::WINHTTP_ACCESS_TYPE_NO_PROXY, None, None)
-        }
+        _ if per_origin_proxy(options) => (wh::WINHTTP_ACCESS_TYPE_NO_PROXY, None, None),
         _ => (wh::WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, None, None),
     };
-    let proxies = (matches!(options.proxy, ProxyOptions::System)
-        && options.proxy_resolution == ProxyResolution::PerOrigin)
+    let proxies = (matches!(options.proxy, ProxyOptions::System) && per_origin_proxy(options))
         .then(ProxyCache::default);
     let ptr_of = |w: &Option<Vec<u16>>| w.as_ref().map_or(ptr::null(), Vec::as_ptr);
     // No agent string: every request carries the core's `User-Agent` header.
@@ -190,16 +275,18 @@ fn open_session(options: &ClientOptions) -> Result<Session, NetError> {
 
     let protocols = match options.http_version {
         HttpVersionPref::Http1 => 0,
-        HttpVersionPref::Http3 => {
-            ffi::tune(
-                h,
-                wh::WINHTTP_OPTION_HTTP3_HANDSHAKE_TIMEOUT,
-                H3_HANDSHAKE_TIMEOUT_MS,
-            );
-            wh::WINHTTP_PROTOCOL_FLAG_HTTP2 | wh::WINHTTP_PROTOCOL_FLAG_HTTP3
-        }
+        HttpVersionPref::Http3 => wh::WINHTTP_PROTOCOL_FLAG_HTTP2 | wh::WINHTTP_PROTOCOL_FLAG_HTTP3,
         _ => wh::WINHTTP_PROTOCOL_FLAG_HTTP2,
     };
+    if protocols != 0 {
+        // Session-wide, so it also covers `Auto` requests promoted to h3
+        // one by one (`Prepared::h3`); only QUIC attempts read it.
+        ffi::tune(
+            h,
+            wh::WINHTTP_OPTION_HTTP3_HANDSHAKE_TIMEOUT,
+            H3_HANDSHAKE_TIMEOUT_MS,
+        );
+    }
     enable_protocols(h, protocols);
 
     let autologon = match options.autologon {
@@ -227,8 +314,13 @@ fn open_session(options: &ClientOptions) -> Result<Session, NetError> {
             SOCKET_PRIORITY_HINT_VERY_LOW,
         );
     }
-    // Our callbacks only flip atomics, take uncontended locks and wake
-    // wakers: let WinHTTP run them inline on its I/O threads.
+    // Our callbacks only flip atomics, take uncontended locks, issue async
+    // WinHTTP calls (a resolved proxy route starts its waiting requests) and
+    // wake wakers: let WinHTTP run them inline on its I/O threads. That
+    // assumes wakers do not block — true for `rt` (a `SubmitThreadpoolWork`)
+    // and the common executors; a panicking one is contained at the
+    // callback boundary. Measured (paired bench, 10 rounds): dropping the
+    // option bought nothing on bulk / SSE rows.
     ffi::tune(h, wh::WINHTTP_OPTION_ASSURED_NON_BLOCKING_CALLBACKS, 1u32);
     Ok(session)
 }
@@ -257,6 +349,16 @@ const INSECURE_FLAGS: u32 = wh::SECURITY_FLAG_IGNORE_UNKNOWN_CA
     | wh::SECURITY_FLAG_IGNORE_CERT_CN_INVALID
     | wh::SECURITY_FLAG_IGNORE_CERT_WRONG_USAGE;
 
+/// Who follows a request's redirects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RedirectMode {
+    /// `WinHTTP` (the `REDIRECT` callback reports each hop).
+    Native,
+    /// The caller: every 3xx is returned (e.g. to pick the next origin's
+    /// proxy route first).
+    Manual,
+}
+
 /// An opened, fully configured request (callback and context not yet set).
 struct Opened {
     /// Connect handle — must outlive `request`.
@@ -265,6 +367,9 @@ struct Opened {
     /// Origin of the request when credential headers must be stripped on a
     /// cross-origin redirect.
     strip_origin: Option<Origin>,
+    /// `WinHTTP` follows redirects itself (the `REDIRECT` callback then
+    /// reports each next URL).
+    native_follow: bool,
 }
 
 impl Opened {
@@ -287,6 +392,7 @@ fn open_request(
     req: &Prepared,
     options: &ClientOptions,
     hop: Option<&Hop>,
+    redirects: RedirectMode,
 ) -> Result<Opened, NetError> {
     let origin = Origin::require(req)?;
     let path = req
@@ -326,22 +432,29 @@ fn open_request(
         },
         "WinHttpOpenRequest",
     )?;
-    configure(request.raw(), req, options)?;
+    configure(request.raw(), req, options, redirects)?;
     if let Some(Hop::Proxy(server)) = hop {
         ffi::set_proxy(request.raw(), server)?;
     }
     let credentials = CREDENTIAL_HEADERS
         .iter()
         .any(|n| req.headers.contains_key(n));
+    let native_follow = redirects == RedirectMode::Native && req.redirects.follows();
     Ok(Opened {
         connect,
         request,
-        strip_origin: (credentials && req.redirects.follows()).then_some(origin),
+        strip_origin: (credentials && native_follow).then_some(origin),
+        native_follow,
     })
 }
 
 /// Per-request policy mapping (before the callback / context exist).
-fn configure(h: Hinternet, req: &Prepared, options: &ClientOptions) -> Result<(), NetError> {
+fn configure(
+    h: Hinternet,
+    req: &Prepared,
+    options: &ClientOptions,
+    redirects: RedirectMode,
+) -> Result<(), NetError> {
     use wh::{
         WINHTTP_OPTION_REDIRECT_POLICY as REDIRECT_POLICY, WINHTTP_PROTOCOL_FLAG_HTTP2 as H2,
     };
@@ -352,7 +465,7 @@ fn configure(h: Hinternet, req: &Prepared, options: &ClientOptions) -> Result<()
         let all = wh::WINHTTP_DECOMPRESSION_FLAG_GZIP | wh::WINHTTP_DECOMPRESSION_FLAG_DEFLATE;
         ffi::require(h, wh::WINHTTP_OPTION_DECOMPRESSION, all)?;
     }
-    if req.redirects.follows() {
+    if redirects == RedirectMode::Native && req.redirects.follows() {
         // Like curl / NSURLSession: https → http hops are followed too.
         ffi::require(
             h,
@@ -375,7 +488,7 @@ fn configure(h: Hinternet, req: &Prepared, options: &ClientOptions) -> Result<()
     if options.insecure_skip_verify {
         ffi::require(h, wh::WINHTTP_OPTION_SECURITY_FLAGS, INSECURE_FLAGS)?;
     }
-    ffi::set_timeouts(h, req.timeouts.connect, req.timeouts.idle);
+    ffi::set_timeouts(h, req.timeouts.connect, req.timeouts.idle)?;
     ffi::add_request_headers(h, &req.headers)
 }
 
@@ -389,6 +502,11 @@ struct Origin {
 }
 
 impl Origin {
+    /// The scheme's default port (443 / 80).
+    fn default_port(&self) -> u16 {
+        if self.secure { 443 } else { 80 }
+    }
+
     fn of(uri: &Uri) -> Option<Self> {
         let secure = matches!(
             uri.scheme_str()?.to_ascii_lowercase().as_str(),
@@ -411,24 +529,10 @@ impl Origin {
     }
 
     /// `REDIRECT` callback: drop credential headers when the next hop
-    /// (`info` = new URL, `len` UTF-16 units) leaves this origin. Once
-    /// stripped they stay stripped, as in fetch.
-    ///
-    /// # Safety
-    /// `info` / `len` are the `REDIRECT` status payload for `h`.
-    unsafe fn on_redirect(&self, gate: &ffi::Gate, info: *const u16, len: u32) {
-        let url = if info.is_null() {
-            String::new()
-        } else {
-            // SAFETY: caller contract — `len` UTF-16 units at `info`.
-            String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(info, len as usize) })
-        };
-        let next = url
-            .trim_end_matches('\0')
-            .parse::<Uri>()
-            .ok()
-            .and_then(|u| Self::of(&u));
-        if next.as_ref() != Some(self) {
+    /// (`next`, unparsable = foreign) leaves this origin. Once stripped they
+    /// stay stripped, as in fetch.
+    fn on_redirect(&self, gate: &ffi::Gate, next: Option<&Uri>) {
+        if next.and_then(Self::of).as_ref() != Some(self) {
             gate.call(ffi::remove_credential_headers);
         }
     }

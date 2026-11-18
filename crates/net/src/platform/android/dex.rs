@@ -1,29 +1,34 @@
 //! `$OUT_DIR/shim.dex` → `InMemoryDexClassLoader` (one Global, locals per use).
 
-use std::sync::OnceLock;
+use std::sync::Mutex;
 
 use jni::objects::{Global, JObject, JValue};
 use jni::{Env, jni_sig, jni_str};
 
 use crate::error::NetError;
 
-use super::runtime::clear_exception;
+use super::runtime::{clear_exception, lock};
 
 const SHIM_DEX: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shim.dex"));
 
-static LOADER: OnceLock<Result<Global<JObject<'static>>, String>> = OnceLock::new();
+/// Only a successfully created loader is kept; the caller records a missing
+/// shim itself (see `xfer::load_shim`).
+static LOADER: Mutex<Option<Global<JObject<'static>>>> = Mutex::new(None);
 
 pub(crate) fn shim_loader<'a>(
     env: &mut Env<'a>,
     parent: &JObject<'_>,
 ) -> Result<JObject<'a>, NetError> {
-    let cached = LOADER.get_or_init(|| create(env, parent).map_err(|e| e.to_string()));
-    match cached {
-        Ok(g) => env
-            .new_local_ref(g)
-            .map_err(|e| NetError::io(format!("dex loader: {e}"))),
-        Err(msg) => Err(NetError::io(msg.clone())),
-    }
+    let mut slot = lock(&LOADER);
+    let local = if let Some(global) = slot.as_ref() {
+        env.new_local_ref(global)
+    } else {
+        let global = create(env, parent)?;
+        let local = env.new_local_ref(&global);
+        *slot = Some(global);
+        local
+    };
+    local.map_err(|e| NetError::io(format!("dex loader: {e}")))
 }
 
 fn create(env: &mut Env<'_>, parent: &JObject<'_>) -> Result<Global<JObject<'static>>, NetError> {

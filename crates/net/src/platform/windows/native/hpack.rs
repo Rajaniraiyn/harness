@@ -1,0 +1,646 @@
+//! HPACK (RFC 7541): a full decoder (static + dynamic table, Huffman) and
+//! a stateless encoder (literals without indexing; static-table indices for
+//! common pseudo-header values), so the encoder needs no table and the
+//! peer's `SETTINGS_HEADER_TABLE_SIZE` cannot cost memory here.
+//!
+//! The Huffman code is canonical, so it is rebuilt from code lengths alone
+//! (257 bytes) and decoded with the per-length count method.
+
+use std::collections::VecDeque;
+
+use bytes::Bytes;
+use http::{HeaderMap, HeaderName, HeaderValue};
+
+use crate::error::NetError;
+
+fn bad(what: &str) -> NetError {
+    NetError::Protocol(format!("HPACK: {what}"))
+}
+
+/// RFC 7541 Appendix A.
+const STATIC: [(&str, &str); 61] = [
+    (":authority", ""),
+    (":method", "GET"),
+    (":method", "POST"),
+    (":path", "/"),
+    (":path", "/index.html"),
+    (":scheme", "http"),
+    (":scheme", "https"),
+    (":status", "200"),
+    (":status", "204"),
+    (":status", "206"),
+    (":status", "304"),
+    (":status", "400"),
+    (":status", "404"),
+    (":status", "500"),
+    ("accept-charset", ""),
+    ("accept-encoding", "gzip, deflate"),
+    ("accept-language", ""),
+    ("accept-ranges", ""),
+    ("accept", ""),
+    ("access-control-allow-origin", ""),
+    ("age", ""),
+    ("allow", ""),
+    ("authorization", ""),
+    ("cache-control", ""),
+    ("content-disposition", ""),
+    ("content-encoding", ""),
+    ("content-language", ""),
+    ("content-length", ""),
+    ("content-location", ""),
+    ("content-range", ""),
+    ("content-type", ""),
+    ("cookie", ""),
+    ("date", ""),
+    ("etag", ""),
+    ("expect", ""),
+    ("expires", ""),
+    ("from", ""),
+    ("host", ""),
+    ("if-match", ""),
+    ("if-modified-since", ""),
+    ("if-none-match", ""),
+    ("if-range", ""),
+    ("if-unmodified-since", ""),
+    ("last-modified", ""),
+    ("link", ""),
+    ("location", ""),
+    ("max-forwards", ""),
+    ("proxy-authenticate", ""),
+    ("proxy-authorization", ""),
+    ("range", ""),
+    ("referer", ""),
+    ("refresh", ""),
+    ("retry-after", ""),
+    ("server", ""),
+    ("set-cookie", ""),
+    ("strict-transport-security", ""),
+    ("transfer-encoding", ""),
+    ("user-agent", ""),
+    ("vary", ""),
+    ("via", ""),
+    ("www-authenticate", ""),
+];
+
+/// Huffman code lengths of symbols 0..=255 (RFC 7541 Appendix B); EOS = 30.
+const HUFFMAN_LENGTHS: [u8; 256] = [
+    13, 23, 28, 28, 28, 28, 28, 28, 28, 24, 30, 28, 28, 30, 28, 28, 28, 28, 28, 28, 28, 28, 30, 28,
+    28, 28, 28, 28, 28, 28, 28, 28, 6, 10, 10, 12, 13, 6, 8, 11, 10, 10, 8, 11, 8, 6, 6, 6, 5, 5,
+    5, 6, 6, 6, 6, 6, 6, 6, 7, 8, 15, 6, 12, 10, 13, 6, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7,
+    7, 7, 7, 7, 7, 7, 7, 7, 8, 7, 8, 13, 19, 13, 14, 6, 15, 5, 6, 5, 6, 5, 6, 6, 6, 5, 7, 7, 6, 6,
+    6, 5, 6, 7, 6, 5, 5, 6, 7, 7, 7, 7, 7, 15, 11, 14, 13, 28, 20, 22, 20, 20, 22, 22, 22, 23, 22,
+    23, 23, 23, 23, 23, 24, 23, 24, 24, 22, 23, 24, 23, 23, 23, 23, 21, 22, 23, 22, 23, 23, 24, 22,
+    21, 20, 22, 22, 23, 23, 21, 23, 22, 22, 24, 21, 22, 23, 23, 21, 21, 22, 21, 23, 22, 23, 23, 20,
+    22, 22, 22, 23, 22, 22, 23, 26, 26, 20, 19, 22, 23, 22, 25, 26, 26, 26, 27, 27, 26, 24, 25, 19,
+    21, 26, 27, 27, 26, 27, 24, 21, 21, 26, 26, 28, 27, 27, 27, 20, 24, 20, 21, 22, 21, 21, 23, 22,
+    22, 25, 25, 24, 24, 26, 23, 26, 27, 26, 26, 27, 27, 27, 27, 27, 28, 27, 27, 27, 27, 27, 26,
+];
+
+const EOS: u16 = 256;
+
+/// Canonical decode tables: symbols per length, symbols in code order.
+struct Huffman {
+    count: [u16; 31],
+    symbol: [u16; 257],
+}
+
+const HUFFMAN: Huffman = {
+    let mut count = [0u16; 31];
+    let mut i = 0;
+    while i < 256 {
+        count[HUFFMAN_LENGTHS[i] as usize] += 1;
+        i += 1;
+    }
+    count[30] += 1; // EOS
+    let mut offs = [0u16; 31];
+    let mut l = 1;
+    while l < 30 {
+        offs[l + 1] = offs[l] + count[l];
+        l += 1;
+    }
+    let mut symbol = [0u16; 257];
+    let mut s = 0;
+    while s < 257 {
+        let len = if s == 256 {
+            30
+        } else {
+            HUFFMAN_LENGTHS[s] as usize
+        };
+        symbol[offs[len] as usize] = s as u16;
+        offs[len] += 1;
+        s += 1;
+    }
+    Huffman { count, symbol }
+};
+
+/// Decode a Huffman string (RFC 7541 §5.2): padding must be < 8 bits of
+/// the EOS prefix (all ones); an encoded EOS is an error.
+fn huffman_decode(src: &[u8], out: &mut Vec<u8>) -> Result<(), NetError> {
+    let h = &HUFFMAN;
+    let (mut code, mut first, mut index, mut len) = (0i32, 0i32, 0i32, 0usize);
+    // Bits consumed since the last symbol, all ones so far.
+    let mut ones = true;
+    for &byte in src {
+        for k in (0..8).rev() {
+            let bit = i32::from((byte >> k) & 1);
+            code |= bit;
+            ones &= bit == 1;
+            len += 1;
+            let count = i32::from(h.count[len]);
+            if code - count < first {
+                let sym = h.symbol[(index + code - first) as usize];
+                if sym == EOS {
+                    return Err(bad("EOS in Huffman string"));
+                }
+                out.push(sym as u8);
+                (code, first, index, len, ones) = (0, 0, 0, 0, true);
+                continue;
+            }
+            if len == 30 {
+                return Err(bad("invalid Huffman code"));
+            }
+            index += count;
+            first = (first + count) << 1;
+            code <<= 1;
+        }
+    }
+    if len > 7 || !ones {
+        return Err(bad("invalid Huffman padding"));
+    }
+    Ok(())
+}
+
+/// Prefix integer (RFC 7541 §5.1) at `b[*at..]` with an `n`-bit prefix.
+fn integer(b: &[u8], at: &mut usize, n: u32) -> Result<usize, NetError> {
+    let max = (1usize << n) - 1;
+    let first = *b.get(*at).ok_or_else(|| bad("truncated integer"))?;
+    *at += 1;
+    let mut v = usize::from(first) & max;
+    if v < max {
+        return Ok(v);
+    }
+    let mut shift = 0u32;
+    loop {
+        let byte = *b.get(*at).ok_or_else(|| bad("truncated integer"))?;
+        *at += 1;
+        if shift > 28 {
+            return Err(bad("integer overflow"));
+        }
+        v += usize::from(byte & 0x7f) << shift;
+        if byte & 0x80 == 0 {
+            return Ok(v);
+        }
+        shift += 7;
+    }
+}
+
+fn encode_integer(out: &mut Vec<u8>, flags: u8, n: u32, mut v: usize) {
+    let max = (1usize << n) - 1;
+    if v < max {
+        out.push(flags | v as u8);
+        return;
+    }
+    out.push(flags | max as u8);
+    v -= max;
+    while v >= 128 {
+        out.push((v % 128) as u8 | 0x80);
+        v /= 128;
+    }
+    out.push(v as u8);
+}
+
+/// Dynamic table entry overhead (RFC 7541 §4.1).
+const ENTRY_OVERHEAD: usize = 32;
+
+/// A field name: pseudo-headers (`:status`) are not `HeaderName`s.
+#[derive(Clone, Debug)]
+enum Name {
+    Pseudo(Bytes),
+    Header(HeaderName),
+}
+
+impl Name {
+    fn len(&self) -> usize {
+        match self {
+            Self::Pseudo(b) => b.len(),
+            Self::Header(h) => h.as_str().len(),
+        }
+    }
+
+    /// From wire bytes: lowercase only (RFC 9113 §8.2.1).
+    fn parse(raw: Bytes) -> Result<Self, NetError> {
+        if raw.is_empty() || raw.iter().any(u8::is_ascii_uppercase) {
+            return Err(bad("header name"));
+        }
+        if raw[0] == b':' {
+            return Ok(Self::Pseudo(raw));
+        }
+        HeaderName::from_bytes(&raw)
+            .map(Self::Header)
+            .map_err(|_| bad("header name"))
+    }
+}
+
+/// HPACK decoder state for one connection.
+pub(crate) struct Decoder {
+    table: VecDeque<(Name, HeaderValue)>,
+    size: usize,
+    /// Current limit (≤ `max`, set by dynamic table size updates).
+    limit: usize,
+    /// Our advertised `SETTINGS_HEADER_TABLE_SIZE`.
+    max: usize,
+    scratch: Vec<u8>,
+}
+
+impl std::fmt::Debug for Decoder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Decoder")
+            .field("entries", &self.table.len())
+            .field("size", &self.size)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A decoded response header block.
+#[derive(Debug, Default)]
+pub(crate) struct Block {
+    pub status: Option<u16>,
+    pub headers: HeaderMap,
+}
+
+/// Headers HTTP/2 forbids (RFC 9113 §8.2.2).
+fn connection_specific(name: &HeaderName) -> bool {
+    use http::header;
+    *name == header::CONNECTION
+        || *name == header::TRANSFER_ENCODING
+        || *name == header::UPGRADE
+        || name.as_str() == "keep-alive"
+        || name.as_str() == "proxy-connection"
+}
+
+impl Decoder {
+    pub(crate) fn new(max: usize) -> Self {
+        Self {
+            table: VecDeque::new(),
+            size: 0,
+            limit: max,
+            max,
+            scratch: Vec::new(),
+        }
+    }
+
+    fn evict(&mut self) {
+        while self.size > self.limit {
+            let Some((n, v)) = self.table.pop_back() else {
+                break;
+            };
+            self.size -= n.len() + v.len() + ENTRY_OVERHEAD;
+        }
+    }
+
+    fn insert(&mut self, name: Name, value: HeaderValue) {
+        let sz = name.len() + value.len() + ENTRY_OVERHEAD;
+        if sz > self.limit {
+            self.table.clear();
+            self.size = 0;
+            return;
+        }
+        self.size += sz;
+        self.table.push_front((name, value));
+        self.evict();
+    }
+
+    /// `(name, value)` at 1-based `index` (static then dynamic).
+    fn entry(&self, index: usize) -> Result<(Name, HeaderValue), NetError> {
+        match index {
+            0 => Err(bad("index 0")),
+            1..=61 => {
+                let (n, v) = STATIC[index - 1];
+                let name = if n.starts_with(':') {
+                    Name::Pseudo(Bytes::from_static(n.as_bytes()))
+                } else {
+                    Name::Header(HeaderName::from_static(n))
+                };
+                Ok((name, HeaderValue::from_static(v)))
+            }
+            _ => self
+                .table
+                .get(index - 62)
+                .cloned()
+                .ok_or_else(|| bad("index out of range")),
+        }
+    }
+
+    fn string(&mut self, b: &[u8], at: &mut usize) -> Result<Bytes, NetError> {
+        let huff = b.get(*at).is_some_and(|x| x & 0x80 != 0);
+        let len = integer(b, at, 7)?;
+        let raw = b
+            .get(*at..at.checked_add(len).ok_or_else(|| bad("length"))?)
+            .ok_or_else(|| bad("truncated string"))?;
+        *at += len;
+        if huff {
+            self.scratch.clear();
+            huffman_decode(raw, &mut self.scratch)?;
+            Ok(Bytes::copy_from_slice(&self.scratch))
+        } else {
+            Ok(Bytes::copy_from_slice(raw))
+        }
+    }
+
+    /// Decode a complete header block; `max_list` bounds the decoded size.
+    ///
+    /// # Errors
+    /// [`NetError::Protocol`]: compression error (connection-fatal) or a
+    /// malformed response header list.
+    pub(crate) fn decode(&mut self, b: &[u8], max_list: usize) -> Result<Block, NetError> {
+        let mut out = Block::default();
+        let mut at = 0;
+        let mut list = 0usize;
+        let mut regular = false;
+        let mut first = true;
+        while at < b.len() {
+            let x = b[at];
+            let (name, value) = if x & 0x80 != 0 {
+                let i = integer(b, &mut at, 7)?;
+                self.entry(i)?
+            } else if x & 0xe0 == 0x20 {
+                // Dynamic table size update: only at the start of a block.
+                if !first {
+                    return Err(bad("table size update after a field"));
+                }
+                let n = integer(b, &mut at, 5)?;
+                if n > self.max {
+                    return Err(bad("table size update above the advertised limit"));
+                }
+                self.limit = n;
+                self.evict();
+                continue;
+            } else {
+                let (prefix, index) = if x & 0xc0 == 0x40 {
+                    (6, true)
+                } else {
+                    (4, false)
+                };
+                let i = integer(b, &mut at, prefix)?;
+                let name = if i == 0 {
+                    Name::parse(self.string(b, &mut at)?)?
+                } else {
+                    self.entry(i)?.0
+                };
+                let value = HeaderValue::from_maybe_shared(self.string(b, &mut at)?)
+                    .map_err(|_| bad("header value"))?;
+                if index {
+                    self.insert(name.clone(), value.clone());
+                }
+                (name, value)
+            };
+            first = false;
+            list += name.len() + value.len() + ENTRY_OVERHEAD;
+            if list > max_list {
+                return Err(bad("header list too large"));
+            }
+            let name = match name {
+                Name::Header(h) => h,
+                Name::Pseudo(p) => {
+                    if regular || &p[..] != b":status" || out.status.is_some() {
+                        return Err(bad("unexpected pseudo-header"));
+                    }
+                    let s = value.to_str().ok().and_then(|v| v.parse().ok());
+                    out.status = Some(
+                        s.filter(|s| (100..=999).contains(s))
+                            .ok_or_else(|| bad(":status"))?,
+                    );
+                    continue;
+                }
+            };
+            regular = true;
+            if connection_specific(&name) || (name == http::header::TE && value != "trailers") {
+                return Err(bad("connection-specific header"));
+            }
+            out.headers.append(name, value);
+        }
+        Ok(out)
+    }
+}
+
+/// Append a request header block: pseudo-headers then `headers`, literals
+/// without indexing (`never indexed` for credentials).
+pub(crate) fn encode_request(
+    out: &mut Vec<u8>,
+    method: &http::Method,
+    scheme: &str,
+    authority: &str,
+    path: &str,
+    headers: &HeaderMap,
+) {
+    match *method {
+        http::Method::GET => out.push(0x82),
+        http::Method::POST => out.push(0x83),
+        ref m => literal(out, 2, m.as_str().as_bytes()),
+    }
+    match scheme {
+        "https" => out.push(0x87),
+        _ => out.push(0x86),
+    }
+    if path == "/" {
+        out.push(0x84);
+    } else {
+        literal(out, 4, path.as_bytes());
+    }
+    literal(out, 1, authority.as_bytes());
+    for (name, value) in headers {
+        if connection_specific(name) || *name == http::header::HOST {
+            continue;
+        }
+        let sensitive = value.is_sensitive()
+            || *name == http::header::AUTHORIZATION
+            || *name == http::header::COOKIE
+            || *name == http::header::PROXY_AUTHORIZATION;
+        out.push(if sensitive { 0x10 } else { 0x00 });
+        encode_integer(out, 0, 7, name.as_str().len());
+        out.extend_from_slice(name.as_str().as_bytes());
+        encode_integer(out, 0, 7, value.len());
+        out.extend_from_slice(value.as_bytes());
+    }
+}
+
+/// Literal without indexing, name from static `index`.
+fn literal(out: &mut Vec<u8>, index: usize, value: &[u8]) {
+    encode_integer(out, 0x00, 4, index);
+    encode_integer(out, 0, 7, value.len());
+    out.extend_from_slice(value);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hex(s: &str) -> Vec<u8> {
+        let s: String = s.split_whitespace().collect();
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).expect("hex"))
+            .collect()
+    }
+
+    #[test]
+    fn huffman_rfc_vectors() {
+        for (enc, dec) in [
+            ("f1e3 c2e5 f23a 6ba0 ab90 f4ff", "www.example.com"),
+            ("a8eb 1064 9cbf", "no-cache"),
+            ("25a8 49e9 5ba9 7d7f", "custom-key"),
+            ("25a8 49e9 5bb8 e8b4 bf", "custom-value"),
+            ("6402", "302"),
+            ("aec3 771a 4b", "private"),
+            (
+                "d07a be94 1054 d444 a820 0595 040b 8166 e082 a62d 1bff",
+                "Mon, 21 Oct 2013 20:13:21 GMT",
+            ),
+            (
+                "9d29 ad17 1863 c78f 0b97 c8e9 ae82 ae43 d3",
+                "https://www.example.com",
+            ),
+        ] {
+            let mut out = Vec::new();
+            huffman_decode(&hex(enc), &mut out).expect(dec);
+            assert_eq!(out, dec.as_bytes());
+        }
+        let mut out = Vec::new();
+        assert!(
+            huffman_decode(&[0xff, 0xff, 0xff, 0xff], &mut out).is_err(),
+            "EOS"
+        );
+        assert!(
+            huffman_decode(&hex("f1e3 c2e5 f23a 6ba0 ab90 f4fe"), &mut out).is_err(),
+            "padding"
+        );
+    }
+
+    /// RFC 7541 C.6: responses with Huffman coding, 256-byte table, eviction.
+    #[test]
+    fn rfc_c6_response_sequence() {
+        let mut d = Decoder::new(256);
+        let b1 = d
+            .decode(
+                &hex("4882 6402 5885 aec3 771a 4b61 96d0 7abe 9410 54d4 44a8 2005 9504 0b81 66e0 82a6 2d1b ff6e 919d 29ad 1718 63c7 8f0b 97c8 e9ae 82ae 43d3"),
+                1 << 16,
+            )
+            .expect("first");
+        assert_eq!(b1.status, Some(302));
+        assert_eq!(b1.headers["location"], "https://www.example.com");
+        assert_eq!(d.size, 222);
+        let b2 = d
+            .decode(&hex("4883 640e ffc1 c0bf"), 1 << 16)
+            .expect("second");
+        assert_eq!(b2.status, Some(307));
+        assert_eq!(b2.headers["cache-control"], "private");
+        assert_eq!(d.size, 222);
+        let b3 = d
+            .decode(
+                &hex("88c1 6196 d07a be94 1054 d444 a820 0595 040b 8166 e084 a62d 1bff c05a 839b d9ab 77ad 94e7 821d d7f2 e6c7 b335 dfdf cd5b 3960 d5af 2708 7f36 72c1 ab27 0fb5 291f 9587 3160 65c0 03ed 4ee5 b106 3d50 07"),
+                1 << 16,
+            )
+            .expect("third");
+        assert_eq!(b3.status, Some(200));
+        assert_eq!(b3.headers["content-encoding"], "gzip");
+        assert_eq!(
+            b3.headers["set-cookie"],
+            "foo=ASDJKHQKBZXOQWEOPIUAXQWEOIU; max-age=3600; version=1"
+        );
+        assert_eq!(d.size, 215);
+    }
+
+    #[test]
+    fn rejects_malformed_blocks() {
+        let mut d = Decoder::new(4096);
+        for bad in [
+            &[0x80][..],                           // index 0
+            &[0xbf, 0x80],                         // truncated integer / out of range
+            &[0xff, 0xff, 0xff, 0xff, 0xff, 0xff], // overflow
+            &[0x3f, 0xe2, 0x1f],                   // size update above limit
+            &[0x88, 0x20],                         // size update after a field
+            &[0x84],                               // :path in a response
+            &[0x00, 0x01, b'A', 0x00],             // uppercase name
+            &[0x40, 0x0a],                         // truncated string
+            &[0x5f, 0x30, 0x01, b'x'],             // transfer-encoding (static 57)
+        ] {
+            assert!(d.decode(bad, 1 << 16).is_err(), "{bad:?}");
+        }
+        assert!(
+            d.decode(&[0x88, 0x88], 1 << 16).is_err(),
+            "duplicate :status"
+        );
+        assert!(d.decode(&[0x88], 10).is_err(), "list limit");
+    }
+
+    #[test]
+    fn encodes_requests() {
+        let mut h = HeaderMap::new();
+        h.insert("user-agent", HeaderValue::from_static("t"));
+        h.insert("connection", HeaderValue::from_static("close"));
+        h.insert("authorization", HeaderValue::from_static("x"));
+        let mut out = Vec::new();
+        encode_request(&mut out, &http::Method::GET, "https", "a.b", "/p", &h);
+        assert_eq!(&out[..3], &[0x82, 0x87, 0x04]);
+        assert!(
+            !out.windows(10).any(|w| w == b"connection"),
+            "connection header dropped"
+        );
+        assert!(
+            out.windows(1).any(|w| w == [0x10]),
+            "authorization never indexed"
+        );
+        let mut v = Vec::new();
+        encode_integer(&mut v, 0, 5, 1337);
+        assert_eq!(v, [31, 154, 10]);
+        let mut at = 0;
+        assert_eq!(integer(&v, &mut at, 5).expect("int"), 1337);
+    }
+
+    #[test]
+    fn fuzz_never_panics() {
+        let mut seed = 0xdead_beef_cafe_f00du64;
+        let mut d = Decoder::new(256);
+        for _ in 0..30_000 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let len = (seed % 24) as usize;
+            let b: Vec<u8> = (0..len)
+                .map(|i| (seed >> (i % 8 * 8)) as u8 ^ i as u8)
+                .collect();
+            let _ = d.decode(&b, 1 << 12);
+            let mut out = Vec::new();
+            let _ = huffman_decode(&b, &mut out);
+        }
+    }
+}
+
+#[cfg(kani)]
+mod verify {
+    use super::*;
+
+    /// Prefix integers never panic or read past their input.
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn integer_total() {
+        let b: [u8; 6] = kani::any();
+        let n: u32 = kani::any();
+        kani::assume(n >= 1 && n <= 8);
+        let mut at = 0;
+        if integer(&b, &mut at, n).is_ok() {
+            assert!(at <= b.len());
+        }
+    }
+
+    /// Huffman decoding of any 3 bytes: no panic, output bounded.
+    #[kani::proof]
+    #[kani::unwind(26)]
+    fn huffman_total() {
+        let b: [u8; 3] = kani::any();
+        let mut out = Vec::new();
+        if huffman_decode(&b, &mut out).is_ok() {
+            assert!(out.len() <= 4);
+        }
+    }
+}

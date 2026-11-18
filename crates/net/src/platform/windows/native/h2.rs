@@ -1,0 +1,1172 @@
+//! HTTP/2 client connection (RFC 9113): one driver task per connection owns
+//! the socket; request tasks open streams through shared state and await
+//! their head, then hand the body sink to the driver, which pushes DATA
+//! payloads into each stream's `ChunkSender` (zero-copy splits of the
+//! receive buffer).
+//!
+//! Flow control: we advertise a 1 MiB stream window and a 16 MiB connection
+//! window; a stream's window is replenished only while its consumer is
+//! below the high-water mark, so backpressure reaches the server. Send
+//! windows honour the peer's `SETTINGS_INITIAL_WINDOW_SIZE` and
+//! `WINDOW_UPDATE`s. HPACK: full decoder, stateless encoder. `GOAWAY` /
+//! `REFUSED_STREAM` before a response make the request retryable on a new
+//! connection. Server push is disabled.
+
+use std::collections::{HashMap, VecDeque};
+use std::future::poll_fn;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::task::{Context, Poll, Waker};
+use std::time::Instant;
+
+use atomic_waker::AtomicWaker;
+use bytes::{Buf, Bytes};
+use http::header;
+
+use super::Flow;
+use super::hpack::{self, Block};
+use super::inflate::Decoder as Inflate;
+use super::pool::IDLE_TIMEOUT;
+use super::stream::Conn;
+use crate::error::NetError;
+use crate::platform::Prepared;
+use crate::reactor::ChunkSender;
+
+const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+/// Our per-stream receive window.
+const STREAM_WINDOW: u32 = 1 << 20;
+/// Our connection receive window.
+const CONN_WINDOW: u32 = 16 << 20;
+/// Our `SETTINGS_MAX_FRAME_SIZE` (the protocol default).
+const MAX_FRAME: usize = 16_384;
+const HEADER_TABLE: usize = 4096;
+const MAX_HEADER_LIST: usize = 64 * 1024;
+const MAX_WINDOW: i64 = (1 << 31) - 1;
+
+// ——————————————————————————————— frames ———————————————————————————————
+
+pub(crate) const DATA: u8 = 0x0;
+pub(crate) const HEADERS: u8 = 0x1;
+const RST_STREAM: u8 = 0x3;
+const SETTINGS: u8 = 0x4;
+const PUSH_PROMISE: u8 = 0x5;
+const PING: u8 = 0x6;
+const GOAWAY: u8 = 0x7;
+const WINDOW_UPDATE: u8 = 0x8;
+const CONTINUATION: u8 = 0x9;
+
+const END_STREAM: u8 = 0x1;
+const ACK: u8 = 0x1;
+const END_HEADERS: u8 = 0x4;
+const PADDED: u8 = 0x8;
+const PRIORITY_FLAG: u8 = 0x20;
+
+/// Error codes (RFC 9113 §7).
+const NO_ERROR: u32 = 0x0;
+const PROTOCOL_ERROR: u32 = 0x1;
+const FLOW_CONTROL_ERROR: u32 = 0x3;
+const FRAME_SIZE_ERROR: u32 = 0x6;
+const REFUSED_STREAM: u32 = 0x7;
+const CANCEL: u32 = 0x8;
+const COMPRESSION_ERROR: u32 = 0x9;
+
+/// A frame header (RFC 9113 §4.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FrameHead {
+    pub len: usize,
+    pub kind: u8,
+    pub flags: u8,
+    pub stream: u32,
+}
+
+/// Parse the 9-byte frame header (`None` = incomplete).
+pub(crate) fn parse_frame_head(b: &[u8]) -> Option<FrameHead> {
+    let h: &[u8; 9] = b.get(..9)?.try_into().ok()?;
+    Some(FrameHead {
+        len: (usize::from(h[0]) << 16) | (usize::from(h[1]) << 8) | usize::from(h[2]),
+        kind: h[3],
+        flags: h[4],
+        stream: u32::from_be_bytes([h[5], h[6], h[7], h[8]]) & 0x7fff_ffff,
+    })
+}
+
+fn frame_head(out: &mut Vec<u8>, len: usize, kind: u8, flags: u8, stream: u32) {
+    out.extend_from_slice(&(len as u32).to_be_bytes()[1..]);
+    out.push(kind);
+    out.push(flags);
+    out.extend_from_slice(&stream.to_be_bytes());
+}
+
+/// Strip padding (`PADDED` frames) and the priority block (`HEADERS`).
+///
+/// # Errors
+/// Padding longer than the payload.
+pub(crate) fn unpad(kind: u8, flags: u8, p: &[u8]) -> Result<std::ops::Range<usize>, u32> {
+    let mut start = 0;
+    let mut end = p.len();
+    if flags & PADDED != 0 {
+        let &pad = p.first().ok_or(PROTOCOL_ERROR)?;
+        start = 1;
+        end = end.checked_sub(usize::from(pad)).ok_or(PROTOCOL_ERROR)?;
+    }
+    if kind == HEADERS && flags & PRIORITY_FLAG != 0 {
+        start += 5;
+    }
+    if start > end {
+        return Err(PROTOCOL_ERROR);
+    }
+    Ok(start..end)
+}
+
+/// Peer settings we act on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Peer {
+    pub initial_window: i64,
+    pub max_frame: usize,
+    pub max_concurrent: u32,
+}
+
+impl Default for Peer {
+    fn default() -> Self {
+        Self {
+            initial_window: 65_535,
+            max_frame: MAX_FRAME,
+            max_concurrent: 100,
+        }
+    }
+}
+
+/// Apply a SETTINGS payload; returns the initial-window delta.
+///
+/// # Errors
+/// Connection error code for invalid values or a ragged payload.
+pub(crate) fn apply_settings(peer: &mut Peer, p: &[u8]) -> Result<i64, u32> {
+    let (entries, rest) = p.as_chunks::<6>();
+    if !rest.is_empty() {
+        return Err(FRAME_SIZE_ERROR);
+    }
+    let mut delta = 0;
+    for e in entries {
+        let id = u16::from_be_bytes([e[0], e[1]]);
+        let v = u32::from_be_bytes([e[2], e[3], e[4], e[5]]);
+        match id {
+            0x2 if v > 1 => return Err(PROTOCOL_ERROR), // ENABLE_PUSH
+            0x3 => peer.max_concurrent = v,
+            0x4 => {
+                if i64::from(v) > MAX_WINDOW {
+                    return Err(FLOW_CONTROL_ERROR);
+                }
+                delta += i64::from(v) - peer.initial_window;
+                peer.initial_window = i64::from(v);
+            }
+            0x5 => {
+                if !(16_384..=16_777_215).contains(&v) {
+                    return Err(PROTOCOL_ERROR);
+                }
+                peer.max_frame = v as usize;
+            }
+            _ => {}
+        }
+    }
+    Ok(delta)
+}
+
+// ——————————————————————————————— shared state ———————————————————————————————
+
+/// A request failure on HTTP/2; `retry` = safe on a new connection.
+#[derive(Debug, Clone)]
+pub(crate) struct StreamError {
+    pub err: NetError,
+    pub retry: bool,
+}
+
+fn h2_error(code: u32, what: &str) -> NetError {
+    NetError::Protocol(format!("HTTP/2 {what} (error {code:#x})"))
+}
+
+enum HeadSlot {
+    Pending(Option<Waker>),
+    Ready(Result<Block, StreamError>),
+    Taken,
+}
+
+/// Where response DATA goes.
+enum Sink {
+    /// Head not handed over yet: buffer (bounded by our stream window).
+    Buffer(Vec<Bytes>),
+    Attached {
+        tx: ChunkSender,
+        inflate: Option<Inflate>,
+    },
+    /// The requester went away: drop data.
+    Discard,
+}
+
+struct Stream {
+    /// Encoded header block not yet written.
+    request: Option<Vec<u8>>,
+    /// Request body not yet written.
+    body: Option<Bytes>,
+    send_window: i64,
+    head: HeadSlot,
+    sink: Sink,
+    /// Received but not yet re-granted to the peer.
+    unacked: u32,
+    /// The peer ended its side (`END_STREAM` or reset).
+    remote_done: bool,
+    /// The requester dropped its handle before attaching: reset the stream.
+    discarded: bool,
+    /// The stream failed after its head (delivered after buffered DATA).
+    failed: Option<NetError>,
+    /// Counted in [`State::active`] (HEADERS written, not yet finished).
+    counted: bool,
+    flow: Arc<Flow>,
+}
+
+struct State {
+    streams: HashMap<u32, Stream>,
+    /// Streams whose HEADERS are not written yet, in id order.
+    opening: VecDeque<u32>,
+    next_id: u32,
+    /// Streams with HEADERS written and not finished.
+    active: u32,
+    peer: Peer,
+    send_window: i64,
+    conn_unacked: u32,
+    /// Control frames waiting for the socket.
+    ctrl: Vec<u8>,
+    goaway: bool,
+    error: Option<NetError>,
+    closing: bool,
+    idle_since: Instant,
+    /// The driver's waker, lent to attached streams' flow control.
+    driver_waker: Option<Waker>,
+}
+
+/// One HTTP/2 connection shared by every request to its origin.
+pub(crate) struct H2Conn {
+    state: Mutex<State>,
+    driver: AtomicWaker,
+    open: AtomicBool,
+}
+
+impl std::fmt::Debug for H2Conn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("H2Conn")
+            .field("open", &self.open.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
+}
+
+impl H2Conn {
+    /// Take over `conn` (ALPN `h2`) and start its driver task.
+    pub(crate) fn start(conn: Conn) -> Arc<Self> {
+        let mut ctrl = Vec::with_capacity(64);
+        ctrl.extend_from_slice(PREFACE);
+        let settings: [(u16, u32); 4] = [
+            (0x1, HEADER_TABLE as u32),
+            (0x2, 0),
+            (0x4, STREAM_WINDOW),
+            (0x6, MAX_HEADER_LIST as u32),
+        ];
+        frame_head(&mut ctrl, settings.len() * 6, SETTINGS, 0, 0);
+        for (id, v) in settings {
+            ctrl.extend_from_slice(&id.to_be_bytes());
+            ctrl.extend_from_slice(&v.to_be_bytes());
+        }
+        frame_head(&mut ctrl, 4, WINDOW_UPDATE, 0, 0);
+        ctrl.extend_from_slice(&(CONN_WINDOW - 65_535).to_be_bytes());
+        let h2 = Arc::new(Self {
+            state: Mutex::new(State {
+                streams: HashMap::new(),
+                opening: VecDeque::new(),
+                next_id: 1,
+                active: 0,
+                peer: Peer::default(),
+                send_window: 65_535,
+                conn_unacked: 0,
+                ctrl,
+                goaway: false,
+                error: None,
+                closing: false,
+                idle_since: Instant::now(),
+                driver_waker: None,
+            }),
+            driver: AtomicWaker::new(),
+            open: AtomicBool::new(true),
+        });
+        drop(rt::spawn(drive(Arc::clone(&h2), conn)));
+        h2
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Accepting new streams.
+    pub(crate) fn is_open(&self) -> bool {
+        self.open.load(Ordering::Acquire)
+    }
+
+    /// No stream for longer than the pool's idle timeout.
+    pub(crate) fn idle_expired(&self, now: Instant) -> bool {
+        let s = self.lock();
+        s.streams.is_empty() && now.duration_since(s.idle_since) >= IDLE_TIMEOUT
+    }
+
+    /// Graceful close: `GOAWAY` once the streams in flight finish.
+    pub(crate) fn close(&self) {
+        self.open.store(false, Ordering::Release);
+        self.lock().closing = true;
+        self.driver.wake();
+    }
+
+    /// Open a stream for `req` (the driver writes it).
+    pub(crate) fn open(
+        self: &Arc<Self>,
+        req: &Prepared,
+        authority: &str,
+        flow: &Arc<Flow>,
+    ) -> Result<StreamRef, StreamError> {
+        let scheme = if req.uri.scheme_str() == Some("https") {
+            "https"
+        } else {
+            "http"
+        };
+        let path = req
+            .uri
+            .path_and_query()
+            .map_or("/", http::uri::PathAndQuery::as_str);
+        let mut block = Vec::with_capacity(128);
+        hpack::encode_request(
+            &mut block,
+            &req.method,
+            scheme,
+            authority,
+            path,
+            &req.headers,
+        );
+        if req.decompress {
+            block.extend_from_slice(b"\x0f\x01\x0dgzip, deflate"); // accept-encoding (static 16)
+        }
+        if let Some(b) = &req.body
+            && !req.headers.contains_key(header::CONTENT_LENGTH)
+        {
+            let len = b.len().to_string();
+            block.push(0x0f); // content-length (static 28): 4-bit prefix 15 + 13
+            block.push(0x0d);
+            block.push(len.len() as u8);
+            block.extend_from_slice(len.as_bytes());
+        }
+        let id = {
+            let mut s = self.lock();
+            if let Some(e) = &s.error {
+                return Err(StreamError {
+                    err: e.clone(),
+                    retry: true,
+                });
+            }
+            if s.goaway || s.closing || s.next_id > MAX_WINDOW as u32 {
+                return Err(StreamError {
+                    err: NetError::Protocol("HTTP/2 connection is closing".into()),
+                    retry: true,
+                });
+            }
+            let id = s.next_id;
+            s.next_id += 2;
+            let initial = s.peer.initial_window;
+            s.streams.insert(
+                id,
+                Stream {
+                    request: Some(block),
+                    body: req.body.clone(),
+                    send_window: initial,
+                    head: HeadSlot::Pending(None),
+                    sink: Sink::Buffer(Vec::new()),
+                    unacked: 0,
+                    remote_done: false,
+                    discarded: false,
+                    failed: None,
+                    counted: false,
+                    flow: Arc::clone(flow),
+                },
+            );
+            s.opening.push_back(id);
+            id
+        };
+        self.driver.wake();
+        Ok(StreamRef {
+            conn: Arc::clone(self),
+            id,
+            attached: false,
+        })
+    }
+}
+
+/// A request's handle on its stream; dropped before [`Self::attach`] it
+/// resets the stream.
+pub(crate) struct StreamRef {
+    conn: Arc<H2Conn>,
+    id: u32,
+    attached: bool,
+}
+
+impl StreamRef {
+    /// The response head.
+    pub(crate) fn poll_head(&self, cx: &Context<'_>) -> Poll<Result<Block, StreamError>> {
+        let mut s = self.conn.lock();
+        let error = s.error.clone();
+        let Some(st) = s.streams.get_mut(&self.id) else {
+            return Poll::Ready(Err(StreamError {
+                err: error.unwrap_or_else(|| NetError::Protocol("HTTP/2 stream closed".into())),
+                retry: false,
+            }));
+        };
+        match std::mem::replace(&mut st.head, HeadSlot::Taken) {
+            HeadSlot::Ready(r) => Poll::Ready(r),
+            HeadSlot::Pending(_) => {
+                st.head = HeadSlot::Pending(Some(cx.waker().clone()));
+                Poll::Pending
+            }
+            HeadSlot::Taken => Poll::Ready(Err(StreamError {
+                err: NetError::Protocol("HTTP/2 head taken twice".into()),
+                retry: false,
+            })),
+        }
+    }
+
+    /// Hand the body to the driver (buffered DATA first).
+    pub(crate) fn attach(mut self, tx: &ChunkSender, mut inflate: Option<Inflate>) {
+        self.attached = true;
+        let done = {
+            let mut s = self.conn.lock();
+            let Some(st) = s.streams.get_mut(&self.id) else {
+                tx.close();
+                return;
+            };
+            if let Sink::Buffer(chunks) = std::mem::replace(&mut st.sink, Sink::Discard) {
+                for c in chunks {
+                    if let Err(e) = deliver(tx, inflate.as_mut(), c) {
+                        tx.fail(e);
+                    }
+                }
+            }
+            let done = st.remote_done;
+            if done {
+                match st.failed.take() {
+                    Some(e) => tx.fail(e),
+                    None => finish(tx, inflate.as_ref()),
+                }
+                retire(&mut s, self.id);
+            } else {
+                let driver = s.driver_waker.clone();
+                let st = s.streams.get_mut(&self.id).expect("stream");
+                // Pause / resume / cancel from the consumer now wake the driver.
+                if let Some(w) = &driver {
+                    st.flow.waker.register(w);
+                }
+                st.sink = Sink::Attached {
+                    tx: tx.clone(),
+                    inflate,
+                };
+            }
+            done
+        };
+        if !done {
+            // The driver now watches this stream's flow (pause / cancel).
+            self.conn.driver.wake();
+        }
+    }
+}
+
+impl Drop for StreamRef {
+    fn drop(&mut self) {
+        if self.attached {
+            return;
+        }
+        let mut s = self.conn.lock();
+        if let Some(st) = s.streams.get_mut(&self.id) {
+            st.sink = Sink::Discard;
+            if st.remote_done {
+                retire(&mut s, self.id);
+            } else {
+                st.discarded = true;
+            }
+        }
+        drop(s);
+        self.conn.driver.wake();
+    }
+}
+
+fn deliver(tx: &ChunkSender, inflate: Option<&mut Inflate>, chunk: Bytes) -> Result<(), NetError> {
+    if let Some(z) = inflate {
+        z.feed(&chunk, |b| tx.push_slice(b))
+    } else {
+        tx.push(chunk);
+        Ok(())
+    }
+}
+
+fn finish(tx: &ChunkSender, inflate: Option<&Inflate>) {
+    match inflate.map_or(Ok(()), Inflate::finish) {
+        Ok(()) => tx.close(),
+        Err(e) => tx.fail(e),
+    }
+}
+
+/// Forget a finished stream.
+fn retire(s: &mut State, id: u32) {
+    if let Some(st) = s.streams.remove(&id)
+        && st.counted
+    {
+        s.active = s.active.saturating_sub(1);
+    }
+    if s.streams.is_empty() {
+        s.idle_since = Instant::now();
+    }
+}
+
+impl State {
+    /// Fail every stream (connection error / EOF). Requesters still
+    /// awaiting a head read the error there (retryable when their request
+    /// was never written).
+    fn fail_all(&mut self, err: &NetError) {
+        self.error.get_or_insert_with(|| err.clone());
+        let ids: Vec<u32> = self.streams.keys().copied().collect();
+        for id in ids {
+            let retry = self.streams.get(&id).is_some_and(|st| st.request.is_some());
+            abort(
+                self,
+                id,
+                StreamError {
+                    err: err.clone(),
+                    retry,
+                },
+            );
+        }
+        self.opening.clear();
+        self.active = 0;
+    }
+
+    fn reset(&mut self, id: u32, code: u32) {
+        frame_head(&mut self.ctrl, 4, RST_STREAM, 0, id);
+        self.ctrl.extend_from_slice(&code.to_be_bytes());
+    }
+
+    /// Queue everything writable: control frames, new streams' HEADERS,
+    /// request DATA within the send windows, window updates, resets.
+    fn write(&mut self, io: &mut Conn) -> Result<(), NetError> {
+        self.reap_cancelled();
+        self.write_streams(io)
+    }
+
+    /// Streams the requester or consumer gave up on: `RST_STREAM(CANCEL)`.
+    fn reap_cancelled(&mut self) {
+        let cancelled: Vec<u32> = self
+            .streams
+            .iter()
+            .filter(|(_, st)| {
+                st.discarded
+                    || (matches!(st.sink, Sink::Attached { .. })
+                        && st.flow.cancelled.load(Ordering::Acquire))
+            })
+            .map(|(&id, _)| id)
+            .collect();
+        for id in cancelled {
+            let started = self.streams.get(&id).is_some_and(|st| st.request.is_none());
+            if started && !self.streams[&id].remote_done {
+                self.reset(id, CANCEL);
+            }
+            if let Some(st) = self.streams.get_mut(&id)
+                && let Sink::Attached { tx, .. } = &st.sink
+            {
+                tx.fail(NetError::Cancelled);
+            }
+            self.opening.retain(|&o| o != id);
+            retire(self, id);
+        }
+    }
+
+    /// HEADERS of new streams, request DATA, window updates, control frames.
+    fn write_streams(&mut self, io: &mut Conn) -> Result<(), NetError> {
+        // Control frames (the preface + SETTINGS first of all) lead.
+        if !self.ctrl.is_empty() {
+            io.queue(&self.ctrl)?;
+            self.ctrl.clear();
+        }
+        // New streams, up to the peer's concurrency limit.
+        while self.active < self.peer.max_concurrent {
+            let Some(id) = self.opening.pop_front() else {
+                break;
+            };
+            let max = self.peer.max_frame;
+            let Some(st) = self.streams.get_mut(&id) else {
+                continue;
+            };
+            let block = st.request.take().expect("unsent request");
+            let end = if st.body.as_ref().is_none_or(Bytes::is_empty) {
+                END_STREAM
+            } else {
+                0
+            };
+            let mut chunks = block.chunks(max).peekable();
+            let first = chunks.next().unwrap_or(&[]);
+            let mut out = Vec::with_capacity(block.len() + 9);
+            let more = chunks.peek().is_some();
+            frame_head(
+                &mut out,
+                first.len(),
+                HEADERS,
+                end | if more { 0 } else { END_HEADERS },
+                id,
+            );
+            out.extend_from_slice(first);
+            while let Some(c) = chunks.next() {
+                let last = chunks.peek().is_none();
+                frame_head(
+                    &mut out,
+                    c.len(),
+                    CONTINUATION,
+                    if last { END_HEADERS } else { 0 },
+                    id,
+                );
+                out.extend_from_slice(c);
+            }
+            io.queue(&out)?;
+            st.counted = true;
+            self.active += 1;
+        }
+        // Request bodies within the windows.
+        let max = self.peer.max_frame;
+        let mut frames = Vec::new();
+        for (&id, st) in &mut self.streams {
+            if st.request.is_some() {
+                continue;
+            }
+            while let Some(body) = st.body.as_mut().filter(|b| !b.is_empty()) {
+                let room = st.send_window.min(self.send_window).min(max as i64);
+                if room <= 0 {
+                    break;
+                }
+                let n = (room as usize).min(body.len());
+                let chunk = body.split_to(n);
+                st.send_window -= n as i64;
+                self.send_window -= n as i64;
+                let end = if body.is_empty() { END_STREAM } else { 0 };
+                frame_head(&mut frames, n, DATA, end, id);
+                frames.extend_from_slice(&chunk);
+            }
+            if st.body.as_ref().is_some_and(Bytes::is_empty) {
+                st.body = None;
+            }
+            // Re-grant receive window while the consumer keeps up.
+            let paused = st.flow.paused.load(Ordering::Acquire);
+            if !paused && st.unacked >= STREAM_WINDOW / 4 && !st.remote_done {
+                frame_head(&mut self.ctrl, 4, WINDOW_UPDATE, 0, id);
+                self.ctrl.extend_from_slice(&st.unacked.to_be_bytes());
+                st.unacked = 0;
+            }
+        }
+        if self.conn_unacked >= CONN_WINDOW / 4 {
+            frame_head(&mut self.ctrl, 4, WINDOW_UPDATE, 0, 0);
+            self.ctrl
+                .extend_from_slice(&self.conn_unacked.to_be_bytes());
+            self.conn_unacked = 0;
+        }
+        if !self.ctrl.is_empty() {
+            io.queue(&self.ctrl)?;
+            self.ctrl.clear();
+        }
+        if !frames.is_empty() {
+            io.queue(&frames)?;
+        }
+        Ok(())
+    }
+}
+
+/// Fail a stream whose head was already handed over.
+fn fail_stream(st: Stream, err: NetError) {
+    if let Sink::Attached { tx, .. } = st.sink {
+        tx.fail(err);
+    }
+}
+
+/// Header block being assembled across CONTINUATION frames.
+struct Partial {
+    stream: u32,
+    end_stream: bool,
+    block: Vec<u8>,
+}
+
+/// The connection's reader-side state (driver only).
+struct Reader {
+    hpack: hpack::Decoder,
+    partial: Option<Partial>,
+}
+
+/// Process every complete frame in `io.rx`.
+fn read_frames(h2: &H2Conn, io: &mut Conn, r: &mut Reader) -> Result<(), (u32, NetError)> {
+    loop {
+        let Some(fh) = parse_frame_head(&io.rx) else {
+            return Ok(());
+        };
+        if fh.len > MAX_FRAME {
+            return Err((
+                FRAME_SIZE_ERROR,
+                h2_error(FRAME_SIZE_ERROR, "frame too large"),
+            ));
+        }
+        if io.rx.len() < 9 + fh.len {
+            io.rx.reserve(9 + fh.len - io.rx.len());
+            return Ok(());
+        }
+        io.rx.advance(9);
+        let payload = io.rx.split_to(fh.len).freeze();
+        let mut s = h2.lock();
+        frame(h2, &mut s, r, fh, &payload)?;
+    }
+}
+
+fn conn_err(code: u32, what: &str) -> (u32, NetError) {
+    (code, h2_error(code, what))
+}
+
+#[expect(clippy::too_many_lines, reason = "one match over the frame types")]
+fn frame(
+    h2: &H2Conn,
+    s: &mut State,
+    r: &mut Reader,
+    fh: FrameHead,
+    p: &Bytes,
+) -> Result<(), (u32, NetError)> {
+    if let Some(part) = &mut r.partial {
+        if fh.kind != CONTINUATION || fh.stream != part.stream {
+            return Err(conn_err(PROTOCOL_ERROR, "expected CONTINUATION"));
+        }
+        part.block.extend_from_slice(p);
+        if part.block.len() > MAX_HEADER_LIST * 2 {
+            return Err(conn_err(PROTOCOL_ERROR, "header block too large"));
+        }
+        if fh.flags & END_HEADERS != 0 {
+            let part = r.partial.take().expect("partial");
+            let flags = if part.end_stream { END_STREAM } else { 0 };
+            return headers(s, r, part.stream, flags, &part.block);
+        }
+        return Ok(());
+    }
+    match fh.kind {
+        DATA => {
+            if fh.stream == 0 {
+                return Err(conn_err(PROTOCOL_ERROR, "DATA on stream 0"));
+            }
+            s.conn_unacked += fh.len as u32;
+            let range = unpad(DATA, fh.flags, p).map_err(|c| conn_err(c, "bad padding"))?;
+            let Some(st) = s.streams.get_mut(&fh.stream) else {
+                return Ok(()); // closed / reset: window accounted above
+            };
+            st.unacked += fh.len as u32;
+            if i64::from(st.unacked) > i64::from(STREAM_WINDOW) {
+                let id = fh.stream;
+                s.reset(id, FLOW_CONTROL_ERROR);
+                if let Some(st) = s.streams.remove(&id) {
+                    fail_stream(st, h2_error(FLOW_CONTROL_ERROR, "stream window exceeded"));
+                }
+                return Ok(());
+            }
+            let data = p.slice(range);
+            if !data.is_empty() {
+                match &mut st.sink {
+                    Sink::Buffer(v) => v.push(data),
+                    Sink::Attached { tx, inflate } => {
+                        if let Err(e) = deliver(tx, inflate.as_mut(), data) {
+                            tx.fail(e);
+                            st.discarded = true;
+                        }
+                    }
+                    Sink::Discard => {}
+                }
+            }
+            if fh.flags & END_STREAM != 0 {
+                end_of_stream(s, fh.stream);
+            }
+        }
+        HEADERS => {
+            if fh.stream == 0 {
+                return Err(conn_err(PROTOCOL_ERROR, "HEADERS on stream 0"));
+            }
+            let range = unpad(HEADERS, fh.flags, p).map_err(|c| conn_err(c, "bad padding"))?;
+            let end_stream = fh.flags & END_STREAM != 0;
+            if fh.flags & END_HEADERS == 0 {
+                r.partial = Some(Partial {
+                    stream: fh.stream,
+                    end_stream,
+                    block: p[range].to_vec(),
+                });
+                return Ok(());
+            }
+            return headers(s, r, fh.stream, fh.flags, &p[range]);
+        }
+        RST_STREAM => {
+            if p.len() != 4 {
+                return Err(conn_err(FRAME_SIZE_ERROR, "RST_STREAM size"));
+            }
+            let code = u32::from_be_bytes([p[0], p[1], p[2], p[3]]);
+            // NO_ERROR after a complete response is just the server's cleanup.
+            let complete = s.streams.get(&fh.stream).is_some_and(|st| st.remote_done);
+            if !(complete && code == NO_ERROR) {
+                let err = h2_error(code, "stream reset by the server");
+                abort(
+                    s,
+                    fh.stream,
+                    StreamError {
+                        err,
+                        retry: code == REFUSED_STREAM,
+                    },
+                );
+            }
+        }
+        SETTINGS => {
+            if fh.stream != 0 {
+                return Err(conn_err(PROTOCOL_ERROR, "SETTINGS on a stream"));
+            }
+            if fh.flags & ACK == 0 {
+                let delta =
+                    apply_settings(&mut s.peer, p).map_err(|c| conn_err(c, "bad SETTINGS"))?;
+                for st in s.streams.values_mut() {
+                    st.send_window += delta;
+                }
+                frame_head(&mut s.ctrl, 0, SETTINGS, ACK, 0);
+            }
+        }
+        PUSH_PROMISE => return Err(conn_err(PROTOCOL_ERROR, "PUSH_PROMISE with push disabled")),
+        PING => {
+            if p.len() != 8 {
+                return Err(conn_err(FRAME_SIZE_ERROR, "PING size"));
+            }
+            if fh.flags & ACK == 0 {
+                frame_head(&mut s.ctrl, 8, PING, ACK, 0);
+                s.ctrl.extend_from_slice(p);
+            }
+        }
+        GOAWAY => {
+            if p.len() < 8 {
+                return Err(conn_err(FRAME_SIZE_ERROR, "GOAWAY size"));
+            }
+            let last = u32::from_be_bytes([p[0], p[1], p[2], p[3]]) & 0x7fff_ffff;
+            s.goaway = true;
+            h2.open.store(false, Ordering::Release);
+            let refused: Vec<u32> = s.streams.keys().copied().filter(|&id| id > last).collect();
+            for id in refused {
+                refuse(s, id);
+            }
+        }
+        WINDOW_UPDATE => {
+            if p.len() != 4 {
+                return Err(conn_err(FRAME_SIZE_ERROR, "WINDOW_UPDATE size"));
+            }
+            let inc = i64::from(u32::from_be_bytes([p[0], p[1], p[2], p[3]]) & 0x7fff_ffff);
+            if fh.stream == 0 {
+                if inc == 0 {
+                    return Err(conn_err(PROTOCOL_ERROR, "zero WINDOW_UPDATE"));
+                }
+                s.send_window += inc;
+                if s.send_window > MAX_WINDOW {
+                    return Err(conn_err(FLOW_CONTROL_ERROR, "window overflow"));
+                }
+            } else if let Some(st) = s.streams.get_mut(&fh.stream) {
+                st.send_window += inc;
+                if inc == 0 || st.send_window > MAX_WINDOW {
+                    let id = fh.stream;
+                    s.reset(
+                        id,
+                        if inc == 0 {
+                            PROTOCOL_ERROR
+                        } else {
+                            FLOW_CONTROL_ERROR
+                        },
+                    );
+                    if let Some(st) = s.streams.remove(&id) {
+                        fail_stream(st, h2_error(FLOW_CONTROL_ERROR, "bad WINDOW_UPDATE"));
+                    }
+                }
+            }
+        }
+        CONTINUATION => return Err(conn_err(PROTOCOL_ERROR, "CONTINUATION without HEADERS")),
+        _ => {} // unknown frame types are ignored (RFC 9113 §4.1)
+    }
+    Ok(())
+}
+
+/// A refused / unprocessed stream: its request may be retried elsewhere.
+fn refuse(s: &mut State, id: u32) {
+    let err = NetError::Protocol("HTTP/2 GOAWAY before the request was processed".into());
+    abort(s, id, StreamError { err, retry: true });
+}
+
+/// End stream `id` with `err`, keeping what the requester has not seen:
+/// an unread head becomes the error (`retry` = safe to replay); a head
+/// read but not yet attached keeps its buffered DATA and fails after it;
+/// an attached body fails now. A complete response is left intact.
+fn abort(s: &mut State, id: u32, e: StreamError) {
+    let StreamError { err, retry } = e;
+    let Some(st) = s.streams.get_mut(&id) else {
+        return;
+    };
+    if std::mem::take(&mut st.counted) {
+        s.active = s.active.saturating_sub(1);
+    }
+    s.opening.retain(|&o| o != id);
+    let st = s.streams.get_mut(&id).expect("stream");
+    st.request = None;
+    st.body = None;
+    match &mut st.head {
+        HeadSlot::Pending(w) => {
+            let w = w.take();
+            st.head = HeadSlot::Ready(Err(StreamError { err, retry }));
+            st.remote_done = true;
+            st.sink = Sink::Discard;
+            if let Some(w) = w {
+                w.wake();
+            }
+            return;
+        }
+        HeadSlot::Ready(_) | HeadSlot::Taken => {}
+    }
+    if st.remote_done {
+        return;
+    }
+    st.remote_done = true;
+    match &st.sink {
+        Sink::Buffer(_) => st.failed = Some(err),
+        Sink::Attached { tx, .. } => {
+            tx.fail(err);
+            s.streams.remove(&id);
+        }
+        Sink::Discard => {
+            s.streams.remove(&id);
+        }
+    }
+}
+
+fn headers(
+    s: &mut State,
+    r: &mut Reader,
+    id: u32,
+    flags: u8,
+    block: &[u8],
+) -> Result<(), (u32, NetError)> {
+    let end_stream = flags & END_STREAM != 0;
+    // Decoded even for unknown streams: the table must stay in sync.
+    let decoded = r
+        .hpack
+        .decode(block, MAX_HEADER_LIST)
+        .map_err(|e| (COMPRESSION_ERROR, e))?;
+    let Some(st) = s.streams.get_mut(&id) else {
+        return Ok(());
+    };
+    if let HeadSlot::Pending(w) = &mut st.head {
+        match decoded.status {
+            Some(status) if (100..200).contains(&status) => {
+                if end_stream {
+                    return Err(conn_err(
+                        PROTOCOL_ERROR,
+                        "interim response ended the stream",
+                    ));
+                }
+                return Ok(()); // interim (100 / 103): wait for the final head
+            }
+            Some(_) => {
+                let w = w.take();
+                st.head = HeadSlot::Ready(Ok(decoded));
+                if let Some(w) = w {
+                    w.wake();
+                }
+            }
+            None => {
+                let w = w.take();
+                st.head = HeadSlot::Ready(Err(StreamError {
+                    err: h2_error(PROTOCOL_ERROR, "response without :status"),
+                    retry: false,
+                }));
+                if let Some(w) = w {
+                    w.wake();
+                }
+            }
+        }
+    } else if !end_stream {
+        return Err(conn_err(PROTOCOL_ERROR, "trailers without END_STREAM"));
+    }
+    if end_stream {
+        end_of_stream(s, id);
+    }
+    Ok(())
+}
+
+fn end_of_stream(s: &mut State, id: u32) {
+    let Some(st) = s.streams.get_mut(&id) else {
+        return;
+    };
+    st.remote_done = true;
+    match &st.sink {
+        Sink::Attached { tx, inflate } => {
+            finish(tx, inflate.as_ref());
+            retire(s, id);
+        }
+        Sink::Discard if !matches!(st.head, HeadSlot::Pending(_)) => retire(s, id),
+        _ => {} // buffered or head unread: `attach` / drop retires it
+    }
+}
+
+/// The connection's driver: writes, reads, dispatches; ends on error, EOF
+/// or a finished graceful close.
+async fn drive(h2: Arc<H2Conn>, mut io: Conn) {
+    let mut reader = Reader {
+        hpack: hpack::Decoder::new(HEADER_TABLE),
+        partial: None,
+    };
+    let end = poll_fn(|cx| {
+        h2.driver.register(cx.waker());
+        loop {
+            {
+                let mut s = h2.lock();
+                if !s
+                    .driver_waker
+                    .as_ref()
+                    .is_some_and(|w| w.will_wake(cx.waker()))
+                {
+                    s.driver_waker = Some(cx.waker().clone());
+                }
+                if s.closing && s.streams.is_empty() {
+                    frame_head(&mut s.ctrl, 8, GOAWAY, 0, 0);
+                    let last = s.next_id.saturating_sub(2);
+                    s.ctrl.extend_from_slice(&last.to_be_bytes());
+                    s.ctrl.extend_from_slice(&NO_ERROR.to_be_bytes());
+                    let _ = s.write(&mut io);
+                    return Poll::Ready(None);
+                }
+                if let Err(e) = s.write(&mut io) {
+                    return Poll::Ready(Some(e));
+                }
+            }
+            if io.pending_write() > 0
+                && let Poll::Ready(Err(e)) = io.poll_flush(cx)
+            {
+                return Poll::Ready(Some(e.into()));
+            }
+            match io.poll_fill(cx) {
+                Poll::Ready(Ok(0)) => {
+                    return Poll::Ready(Some(NetError::Protocol(
+                        "HTTP/2 connection closed by the server".into(),
+                    )));
+                }
+                Poll::Ready(Ok(_)) => {
+                    if let Err((code, e)) = read_frames(&h2, &mut io, &mut reader) {
+                        let mut s = h2.lock();
+                        frame_head(&mut s.ctrl, 8, GOAWAY, 0, 0);
+                        s.ctrl.extend_from_slice(&0u32.to_be_bytes());
+                        s.ctrl.extend_from_slice(&code.to_be_bytes());
+                        let _ = s.write(&mut io);
+                        return Poll::Ready(Some(e));
+                    }
+                }
+                Poll::Ready(Err(e)) => return Poll::Ready(Some(e.into())),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+    })
+    .await;
+    h2.open.store(false, Ordering::Release);
+    let err = end.unwrap_or_else(|| NetError::Protocol("HTTP/2 connection closed".into()));
+    h2.lock().fail_all(&err);
+    io.shutdown();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_heads_and_padding() {
+        let h = parse_frame_head(&[0, 0, 5, DATA, END_STREAM, 0x80, 0, 0, 3]).expect("head");
+        assert_eq!(
+            h,
+            FrameHead {
+                len: 5,
+                kind: DATA,
+                flags: END_STREAM,
+                stream: 3
+            },
+            "reserved bit masked"
+        );
+        assert_eq!(parse_frame_head(&[0; 8]), None);
+        assert_eq!(unpad(DATA, PADDED, &[2, b'a', b'b', 0, 0]), Ok(1..3));
+        assert_eq!(unpad(DATA, PADDED, &[9, b'a']), Err(PROTOCOL_ERROR));
+        assert_eq!(unpad(DATA, PADDED, &[]), Err(PROTOCOL_ERROR));
+        assert_eq!(unpad(HEADERS, PRIORITY_FLAG, &[0; 7]), Ok(5..7));
+        assert_eq!(unpad(HEADERS, PRIORITY_FLAG, &[0; 3]), Err(PROTOCOL_ERROR));
+        let mut out = Vec::new();
+        frame_head(&mut out, 0x01_0203, HEADERS, END_HEADERS, 5);
+        assert_eq!(parse_frame_head(&out).expect("roundtrip").len, 0x01_0203);
+    }
+
+    #[test]
+    fn settings_rules() {
+        let mut p = Peer::default();
+        let entry = |id: u16, v: u32| {
+            let mut e = id.to_be_bytes().to_vec();
+            e.extend_from_slice(&v.to_be_bytes());
+            e
+        };
+        assert_eq!(
+            apply_settings(&mut p, &entry(4, 100_000)),
+            Ok(100_000 - 65_535)
+        );
+        assert_eq!(p.initial_window, 100_000);
+        assert_eq!(apply_settings(&mut p, &entry(5, 1 << 20)), Ok(0));
+        assert_eq!(p.max_frame, 1 << 20);
+        assert_eq!(apply_settings(&mut p, &entry(5, 100)), Err(PROTOCOL_ERROR));
+        assert_eq!(
+            apply_settings(&mut p, &entry(4, 1 << 31)),
+            Err(FLOW_CONTROL_ERROR)
+        );
+        assert_eq!(apply_settings(&mut p, &entry(2, 2)), Err(PROTOCOL_ERROR));
+        assert_eq!(apply_settings(&mut p, &[0; 5]), Err(FRAME_SIZE_ERROR));
+        assert_eq!(
+            apply_settings(&mut p, &entry(0x99, 7)),
+            Ok(0),
+            "unknown ignored"
+        );
+    }
+}
+
+#[cfg(kani)]
+mod verify {
+    use super::*;
+
+    /// Padding removal never yields an out-of-bounds range.
+    #[kani::proof]
+    fn unpad_in_bounds() {
+        let p: [u8; 8] = kani::any();
+        let n: usize = kani::any();
+        kani::assume(n <= 8);
+        let flags: u8 = kani::any();
+        let kind = if kani::any() { DATA } else { HEADERS };
+        if let Ok(r) = unpad(kind, flags, &p[..n]) {
+            assert!(r.start <= r.end && r.end <= n);
+        }
+    }
+
+    /// SETTINGS never leave an invalid frame size or window.
+    #[kani::proof]
+    #[kani::unwind(3)]
+    fn settings_keep_invariants() {
+        let e: [u8; 12] = kani::any();
+        let mut p = Peer::default();
+        if apply_settings(&mut p, &e).is_ok() {
+            assert!((16_384..=16_777_215).contains(&p.max_frame));
+            assert!(p.initial_window <= MAX_WINDOW);
+        }
+    }
+}

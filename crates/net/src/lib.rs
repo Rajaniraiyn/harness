@@ -35,7 +35,7 @@ pub use codec::{Encoded, Format, FrameDecoder, FromBody, IntoBody, Raw, Text};
 pub use error::{IoError, NetError, TimeoutPhase};
 pub use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Version};
 #[cfg(windows)]
-pub use options::{Autologon, ProxyResolution};
+pub use options::{Autologon, ProxyResolution, TlsRecords, Transport};
 pub use options::{ClientOptions, HttpVersionPref, RequestOptions};
 pub use policy::{CustomProxy, ProxyOptions, ProxyUrl, Redirects, Timeouts};
 pub use reactor::BodyStream;
@@ -59,7 +59,7 @@ use http::Uri;
 
 use crate::altsvc::AltSvcCache;
 use crate::platform::{PlatformClient, Prepared};
-use crate::reactor::StreamLimits;
+use crate::reactor::{Exchange, StreamLimits};
 
 /// `User-Agent` sent when [`ClientOptions::user_agent`] is unset.
 pub(crate) const DEFAULT_USER_AGENT: &str = concat!("net/", env!("CARGO_PKG_VERSION"));
@@ -154,11 +154,14 @@ impl Client {
     pub async fn send(&self, req: Request) -> Result<Response, NetError> {
         let inner = &*self.inner;
         let prepared = self.prepare(req, Kind::Http)?;
-        let origin = altsvc::LEARNS
-            .then(|| policy::origin_key(&prepared.uri))
-            .flatten();
-        let decoded = prepared.decompress || platform::ALWAYS_DECODES;
-        let (tx, mut body) = BodyStream::pair_with(inner.limits);
+        // `Uri` clones share its buffer; Alt-Svc is learned against the
+        // origin that actually answered (after redirects).
+        let request_uri = altsvc::LEARNS.then(|| prepared.uri.clone());
+        let exchange = Exchange {
+            head_request: prepared.method == Method::HEAD,
+            decodes: prepared.decompress || platform::ALWAYS_DECODES,
+        };
+        let (tx, mut body) = BodyStream::pair_for(inner.limits, exchange);
         if let Some(at) = prepared
             .timeouts
             .total
@@ -167,12 +170,12 @@ impl Client {
             body.set_deadline(at);
         }
         inner.backend.start(prepared, tx)?;
-        let mut head = poll_fn(|cx| body.poll_head(cx)).await?;
-        if let Some(origin) = &origin {
-            inner.alt_svc.observe(origin, &head.headers);
-        }
-        if decoded {
-            policy::strip_decoded(&mut head.headers);
+        let head = poll_fn(|cx| body.poll_head(cx)).await?;
+        if let Some(uri) = request_uri {
+            let answered = body.take_url();
+            inner
+                .alt_svc
+                .observe(answered.as_ref().unwrap_or(&uri), &head.headers);
         }
         Ok(Response {
             status: head.status,

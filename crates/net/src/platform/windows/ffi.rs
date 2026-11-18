@@ -126,7 +126,9 @@ pub(super) fn map_error(api: &'static str, code: u32) -> NetError {
 }
 
 /// Native timeouts are only armed for connect (resolve / connect / TLS, all
-/// inside `WinHttpSendRequest`) and idle (every later wait).
+/// inside `WinHttpSendRequest`) and idle (every later wait). A send timeout
+/// on an established connection (stalled upload) is re-mapped to
+/// [`TimeoutPhase::Idle`] by the caller, which can ask [`connected`].
 fn timeout_phase(api: &str) -> TimeoutPhase {
     if api == "WinHttpSendRequest" {
         TimeoutPhase::Connect
@@ -177,12 +179,81 @@ pub(super) fn api_name(id: usize) -> &'static str {
 /// # Safety
 /// `info` is null or the `WINHTTP_ASYNC_RESULT` `WinHTTP` passed with the status.
 pub(super) unsafe fn async_error(info: *const c_void) -> NetError {
+    // SAFETY: caller contract.
+    match unsafe { async_result(info) } {
+        Some((api, code)) => map_error(api_name(api as usize), code),
+        None => NetError::backend("WinHTTP", 0, "request error"),
+    }
+}
+
+/// `REQUEST_ERROR` payload as `(API_* id, Win32 code)`.
+///
+/// # Safety
+/// As [`async_error`].
+pub(super) unsafe fn async_result(info: *const c_void) -> Option<(u32, u32)> {
     if info.is_null() {
-        return NetError::backend("WinHTTP", 0, "request error");
+        return None;
     }
     // SAFETY: caller contract.
-    let r = unsafe { &*info.cast::<wh::WINHTTP_ASYNC_RESULT>() };
-    map_error(api_name(r.dwResult), r.dwError)
+    let r = unsafe { info.cast::<wh::WINHTTP_ASYNC_RESULT>().read_unaligned() };
+    Some((r.dwResult as u32, r.dwError))
+}
+
+/// `REDIRECT` payload (the next URL, `len` UTF-16 units) as a [`Uri`].
+///
+/// # Safety
+/// `info` is null or points at `len` UTF-16 units.
+pub(super) unsafe fn redirect_target(info: *const u16, len: u32) -> Option<http::Uri> {
+    if info.is_null() {
+        return None;
+    }
+    // SAFETY: caller contract.
+    let url = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(info, len as usize) });
+    url.trim_end_matches('\0').parse().ok()
+}
+
+/// A request's connection is up: with its TLS session (see
+/// [`security_flags`]), a send timeout now is a stalled upload, not a
+/// connect timeout. Queried only on that error path.
+pub(super) fn connected(request: Hinternet) -> bool {
+    let mut info = wh::WINHTTP_CONNECTION_INFO {
+        cbSize: size_of::<wh::WINHTTP_CONNECTION_INFO>() as u32,
+        ..Default::default()
+    };
+    let mut len = info.cbSize;
+    // SAFETY: out-pointers valid for the call.
+    let ok = unsafe {
+        wh::WinHttpQueryOption(
+            request,
+            wh::WINHTTP_OPTION_CONNECTION_INFO,
+            (&raw mut info).cast(),
+            &raw mut len,
+        )
+    };
+    ok != FALSE
+}
+
+/// `WINHTTP_OPTION_SECURITY_FLAGS` (0 when unavailable).
+pub(super) fn security_flags(request: Hinternet) -> u32 {
+    let mut flags = 0u32;
+    let mut len = size_of::<u32>() as u32;
+    // SAFETY: valid request handle; out-pointers valid for the call.
+    let ok = unsafe {
+        wh::WinHttpQueryOption(
+            request,
+            wh::WINHTTP_OPTION_SECURITY_FLAGS,
+            (&raw mut flags).cast(),
+            &raw mut len,
+        )
+    };
+    if ok == FALSE { 0 } else { flags }
+}
+
+/// Run callback work, containing a panic (from a waker, a waiter or our own
+/// code) at the `extern "system"` boundary instead of aborting inside a
+/// `WinHTTP` thread. `false` = it panicked.
+pub(super) fn contained(f: impl FnOnce()) -> bool {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_ok()
 }
 
 /// `SECURE_FAILURE` payload (a DWORD of flags) → TLS error.
@@ -448,7 +519,8 @@ pub(super) fn set_callback(h: Hinternet, cb: StatusCallback, flags: u32) -> Resu
     }
 }
 
-/// `WinHTTP`'s own connect timeout default (ms), kept when none is given.
+/// Connect budget when none is given: `WinHTTP`'s own default (curl's
+/// backend uses the same 60 s), so a dead route fails alike everywhere.
 const DEFAULT_CONNECT_MS: i32 = 60_000;
 
 /// Millisecond timeout; `None` → `0`, `WinHTTP`'s "infinite".
@@ -457,16 +529,26 @@ fn timeout_ms(t: Option<Duration>) -> i32 {
     t.map_or(0, |t| t.as_millis().clamp(1, i32::MAX as u128) as i32)
 }
 
-/// Native per-phase timeouts. `connect` bounds resolve + connect (TLS rides
-/// on the send timeout during the handshake); `idle` bounds every send /
-/// receive wait including the response headers. `idle: None` disables
-/// `WinHTTP`'s default 30 s receive timeout, so quiet streams (SSE) live on.
-pub(super) fn set_timeouts(h: Hinternet, connect: Option<Duration>, idle: Option<Duration>) {
+/// Native per-phase timeouts. `connect` bounds resolve and connect (`None`
+/// = [`DEFAULT_CONNECT_MS`]); TLS rides on the send / receive timeouts, so
+/// `idle` also bounds the handshake, every send (a stalled upload) and the
+/// whole response head (`RECEIVE_RESPONSE_TIMEOUT`), then each body read.
+/// `idle: None` disables `WinHTTP`'s default 30 s receive timeout, so quiet
+/// streams (SSE) live on.
+pub(super) fn set_timeouts(
+    h: Hinternet,
+    connect: Option<Duration>,
+    idle: Option<Duration>,
+) -> Result<(), NetError> {
     let connect = connect.map_or(DEFAULT_CONNECT_MS, |c| timeout_ms(Some(c)));
     let idle = timeout_ms(idle);
     // SAFETY: valid request handle.
-    unsafe { wh::WinHttpSetTimeouts(h, connect, connect, idle, idle) };
+    if unsafe { wh::WinHttpSetTimeouts(h, connect, connect, idle, idle) } == FALSE {
+        return Err(last_error("WinHttpSetTimeouts"));
+    }
+    // Absent before Windows 10 1903: the receive timeout covers it there.
     tune(h, wh::WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT, idle as u32);
+    Ok(())
 }
 
 /// Remove `Authorization` / `Cookie` / `Proxy-Authorization` from a request
@@ -816,7 +898,8 @@ fn query_headers_raw(request: Hinternet) -> Result<HeaderMap, NetError> {
     Ok(map)
 }
 
-/// Protocol `WinHTTP` actually used for this request.
+/// Protocol `WinHTTP` actually used for this request (HTTP/1.x from the
+/// status line).
 pub(super) fn query_version(request: Hinternet) -> Option<Version> {
     let mut used = 0u32;
     let mut len = size_of::<u32>() as u32;
@@ -836,8 +919,31 @@ pub(super) fn query_version(request: Hinternet) -> Option<Version> {
     } else if used & wh::WINHTTP_PROTOCOL_FLAG_HTTP2 != 0 {
         Version::HTTP_2
     } else {
-        Version::HTTP_11
+        return Some(http1_version(request));
     })
+}
+
+/// `HTTP/1.0` or `HTTP/1.1` from `WINHTTP_QUERY_VERSION` (stack buffer).
+fn http1_version(request: Hinternet) -> Version {
+    let mut buf = [0u16; 16];
+    let mut len = size_of_val(&buf) as u32;
+    // SAFETY: `buf` is valid for `len` bytes.
+    let ok = unsafe {
+        wh::WinHttpQueryHeaders(
+            request,
+            wh::WINHTTP_QUERY_VERSION,
+            ptr::null(),
+            buf.as_mut_ptr().cast(),
+            &raw mut len,
+            ptr::null_mut(),
+        )
+    };
+    let v = &buf[..(len as usize / 2).min(buf.len())];
+    if ok != FALSE && v == ascii_wide(b"HTTP/1.0") {
+        Version::HTTP_10
+    } else {
+        Version::HTTP_11
+    }
 }
 
 #[cfg(test)]

@@ -1,10 +1,11 @@
-//! `JavaVM` + Application Context (`JNI_OnLoad` / `ndk-context` / [`register_runtime`]).
+//! `JavaVM` + Application Context (`JNI_OnLoad` / [`register_runtime`] /
+//! `JNI_GetCreatedJavaVMs`).
 
 use std::ffi::c_void;
 use std::sync::{Mutex, MutexGuard};
 
 use jni::objects::{Global, JObject};
-use jni::sys::{JNI_VERSION_1_6, jint};
+use jni::sys::{JNI_OK, JNI_VERSION_1_6, jint, jsize};
 use jni::{Env, JavaVM, jni_sig, jni_str};
 
 use crate::error::NetError;
@@ -26,27 +27,38 @@ static CONTEXT: Mutex<Option<Global<JObject<'static>>>> = Mutex::new(None);
 #[unsafe(no_mangle)]
 #[expect(unreachable_pub, reason = "exported C symbol for System.loadLibrary")]
 pub extern "system" fn JNI_OnLoad(vm: *mut jni::sys::JavaVM, _reserved: *mut c_void) -> jint {
-    // SAFETY: installs the process JavaVM singleton used by later attach calls.
-    let _ = unsafe { JavaVM::from_raw(vm) };
+    if !vm.is_null() {
+        // SAFETY: the runtime passes its live, never-destroyed JavaVM.
+        let _ = unsafe { JavaVM::from_raw(vm) };
+    }
     JNI_VERSION_1_6
 }
 
-/// Register the `JavaVM` and an Android `Context` (when not loaded via
-/// `System.loadLibrary` / `ndk-context`).
+/// Register the `JavaVM` and an Android `Context`, for hosts that load this
+/// library without `System.loadLibrary` (whose `JNI_OnLoad` already provides
+/// the VM; the Application context is then found on its own).
+///
+/// # Safety
+/// - `vm` is the process's `JavaVM*` (Android never destroys it).
+/// - `context` is a JNI reference to an `android.content.Context` that is
+///   valid on the calling thread for the duration of the call: a global
+///   reference, or a local reference of the calling thread's current JNI
+///   frame (the thread is then attached to `vm`). Only a new global
+///   reference is retained.
 ///
 /// # Errors
 /// Null pointers or a JNI failure.
-pub fn register_runtime(vm: *mut c_void, context: *mut c_void) -> Result<(), NetError> {
+pub unsafe fn register_runtime(vm: *mut c_void, context: *mut c_void) -> Result<(), NetError> {
     if vm.is_null() || context.is_null() {
         return Err(NetError::Invalid(
             "android runtime requires non-null JavaVM and Context".into(),
         ));
     }
-    // SAFETY: caller-owned live JavaVM; from_raw installs the singleton.
-    let _ = unsafe { JavaVM::from_raw(vm.cast()) };
-    let jvm = JavaVM::singleton().map_err(|e| NetError::io(format!("JavaVM singleton: {e}")))?;
+    // SAFETY: non-null and, per the contract, the live process JavaVM.
+    let jvm = unsafe { JavaVM::from_raw(vm.cast()) };
     jvm.attach_current_thread(|env| -> Result<(), jni::errors::Error> {
-        // SAFETY: caller promised a live jobject Context.
+        // SAFETY: per the contract, a valid Context reference on this thread;
+        // `obj` is only used to create a global reference.
         let obj = unsafe { JObject::from_raw(env, context.cast()) };
         *lock(&CONTEXT) = Some(env.new_global_ref(&obj)?);
         Ok(())
@@ -63,15 +75,39 @@ pub(crate) fn java_vm() -> Result<JavaVM, NetError> {
     if let Ok(vm) = JavaVM::singleton() {
         return Ok(vm);
     }
-    let ctx = ndk_context::android_context();
-    if !ctx.vm().is_null() {
-        // SAFETY: ndk-context hands out the process's live JavaVM pointer.
-        let _ = unsafe { JavaVM::from_raw(ctx.vm().cast()) };
-        return JavaVM::singleton().map_err(|e| NetError::io(format!("singleton: {e}")));
+    match created_vm() {
+        // SAFETY: the runtime's own, live JavaVM.
+        Some(vm) => Ok(unsafe { JavaVM::from_raw(vm) }),
+        None => Err(NetError::Unsupported(
+            "android (no JavaVM: System.loadLibrary, register_runtime, or API 31+)",
+        )),
     }
-    Err(NetError::Unsupported(
-        "android (no JavaVM — System.loadLibrary / register_runtime / ndk-context)",
-    ))
+}
+
+/// The process VM via `JNI_GetCreatedJavaVMs` (public in `libnativehelper`
+/// since API 31), for hosts that never ran our `JNI_OnLoad` (e.g.
+/// `NativeActivity`). Looked up with `dlsym` so older releases load fine.
+fn created_vm() -> Option<*mut jni::sys::JavaVM> {
+    type GetCreated =
+        unsafe extern "system" fn(*mut *mut jni::sys::JavaVM, jsize, *mut jsize) -> jint;
+    // SAFETY: plain dlopen of a public NDK library by a NUL-terminated
+    // name; the handle is intentionally never closed (the VM outlives us).
+    let lib = unsafe { libc::dlopen(c"libnativehelper.so".as_ptr(), libc::RTLD_NOW) };
+    if lib.is_null() {
+        return None;
+    }
+    // SAFETY: `lib` is a live handle; the name is NUL-terminated.
+    let sym = unsafe { libc::dlsym(lib, c"JNI_GetCreatedJavaVMs".as_ptr()) };
+    if sym.is_null() {
+        return None;
+    }
+    // SAFETY: `JNI_GetCreatedJavaVMs` has exactly this C signature (jni.h).
+    let get: GetCreated = unsafe { std::mem::transmute::<*mut c_void, GetCreated>(sym) };
+    let mut vm = std::ptr::null_mut();
+    let mut n: jsize = 0;
+    // SAFETY: room for one VM, as `bufLen` says.
+    let rc = unsafe { get(&raw mut vm, 1, &raw mut n) };
+    (rc == JNI_OK && n > 0 && !vm.is_null()).then_some(vm)
 }
 
 /// Local Context ref; caches a single Global on first success.
@@ -80,13 +116,6 @@ pub(crate) fn app_context<'a>(env: &mut Env<'a>) -> Result<JObject<'a>, NetError
         return env
             .new_local_ref(g)
             .map_err(|e| NetError::io(format!("Context local: {e}")));
-    }
-
-    let ndk = ndk_context::android_context();
-    if !ndk.context().is_null() {
-        // SAFETY: ndk-context's Context is a live global jobject for the app's lifetime.
-        let obj = unsafe { JObject::from_raw(env, ndk.context().cast()) };
-        return cache_context(env, &obj);
     }
 
     let app = env
@@ -135,8 +164,13 @@ pub(crate) fn clear_exception(env: &mut Env<'_>) {
 pub(crate) fn jerr(env: &mut Env<'_>, e: jni::errors::Error) -> NetError {
     let class = pending_exception_class(env);
     clear_exception(env);
+    classify(class.as_deref(), e)
+}
+
+/// Taxonomy variant for a Java exception class.
+pub(crate) fn classify(class: Option<&str>, e: jni::errors::Error) -> NetError {
     let msg = e.to_string();
-    match class.as_deref() {
+    match class {
         Some("java.net.UnknownHostException") => NetError::Dns(msg),
         Some("java.net.SocketTimeoutException") => NetError::timeout(crate::TimeoutPhase::Idle),
         Some(
@@ -145,15 +179,25 @@ pub(crate) fn jerr(env: &mut Env<'_>, e: jni::errors::Error) -> NetError {
             | "java.net.PortUnreachableException",
         ) => NetError::Connect(msg),
         Some(c) if c.starts_with("javax.net.ssl.") => NetError::Tls(msg),
-        Some("java.net.MalformedURLException" | "java.lang.IllegalArgumentException") => {
-            NetError::Invalid(msg)
-        }
+        Some(
+            "java.net.MalformedURLException"
+            | "java.net.ProtocolException"
+            | "java.lang.IllegalArgumentException",
+        ) => NetError::Invalid(msg),
         _ => NetError::from(e),
     }
 }
 
-/// Class name of the pending exception, if any.
-fn pending_exception_class(env: &mut Env<'_>) -> Option<String> {
+/// `true` for the linkage errors that mean "this API is not on the device".
+pub(crate) fn is_missing_class(class: Option<&str>) -> bool {
+    matches!(
+        class,
+        Some("java.lang.NoClassDefFoundError" | "java.lang.ClassNotFoundException")
+    )
+}
+
+/// Class name of the pending exception, if any (the exception is cleared).
+pub(crate) fn pending_exception_class(env: &mut Env<'_>) -> Option<String> {
     if !env.exception_check() {
         return None;
     }

@@ -4,6 +4,17 @@
 //! ordering of `didReceiveData`). Flow control and cancellation use
 //! `NSURLSessionTask` `suspend` / `resume` / `cancel`, which Apple documents
 //! as callable from any thread.
+//!
+//! Lifetime: the session retains its delegate until it is invalidated, so
+//! dropping the last `Client` calls `finishTasksAndInvalidate`: in-flight
+//! tasks (live bodies, open `WebSocket`s) run to completion, then the session
+//! releases the delegate. Nothing reachable from the delegate points back at
+//! the session once a task has completed.
+//!
+//! Protocol preference: `NSURLSession` has no public switch to disable HTTP/2
+//! (ALPN belongs to `CFNetwork`), so `HttpVersionPref::Http1` fails `Client`
+//! creation with `Unsupported` instead of silently negotiating h2. `Http2`
+//! cannot stop `CFNetwork`'s own Alt-Svc discovery from using h3 either.
 
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -25,8 +36,8 @@ use objc2_foundation::{
     NSURLSession, NSURLSessionAuthChallengeDisposition, NSURLSessionConfiguration,
     NSURLSessionDataDelegate, NSURLSessionDataTask, NSURLSessionDelegate,
     NSURLSessionResponseDisposition, NSURLSessionTask, NSURLSessionTaskDelegate,
-    NSURLSessionWebSocketCloseCode, NSURLSessionWebSocketMessage, NSURLSessionWebSocketMessageType,
-    NSURLSessionWebSocketTask, ns_string,
+    NSURLSessionWebSocketCloseCode, NSURLSessionWebSocketDelegate, NSURLSessionWebSocketMessage,
+    NSURLSessionWebSocketMessageType, NSURLSessionWebSocketTask, ns_string,
 };
 
 use super::Prepared;
@@ -36,7 +47,7 @@ use super::Prepared;
 /// WinHTTP and curl.
 const UNLIMITED: f64 = u32::MAX as f64;
 use crate::error::{NetError, TimeoutPhase};
-use crate::options::ClientOptions;
+use crate::options::{ClientOptions, HttpVersionPref};
 use crate::policy::{self, ProxyOptions, Redirect, Redirects};
 use crate::reactor::{BodyControl, COALESCE_MAX, ChunkSender};
 use crate::response::Head;
@@ -62,12 +73,18 @@ struct Hop {
 
 struct DelegateIvars {
     pending: Mutex<HashMap<usize, Arc<PendingHttp>>>,
+    /// WebSocket tasks awaiting `didOpenWithProtocol` (or failure).
+    opening: Mutex<HashMap<usize, oneshot::Sender<()>>>,
     insecure_skip_verify: bool,
 }
 
 impl DelegateIvars {
     fn pending(&self) -> MutexGuard<'_, HashMap<usize, Arc<PendingHttp>>> {
         self.pending.lock().expect("apple pending lock poisoned")
+    }
+
+    fn opening(&self) -> MutexGuard<'_, HashMap<usize, oneshot::Sender<()>>> {
+        self.opening.lock().expect("apple websocket lock poisoned")
     }
 
     fn get(&self, task: &NSURLSessionTask) -> Option<Arc<PendingHttp>> {
@@ -126,12 +143,23 @@ define_class!(
             task: &NSURLSessionTask,
             error: Option<&NSError>,
         ) {
-            let pending = self.ivars().pending().remove(&task.taskIdentifier());
+            let id = task.taskIdentifier();
+            let pending = self.ivars().pending().remove(&id);
             if let Some(pending) = pending {
                 match error {
                     Some(err) => pending.tx.fail(map_ns_error(err)),
                     None => pending.tx.close(),
                 }
+                return;
+            }
+            // A WebSocket task that ends before opening: rejected upgrade,
+            // transport failure or cancellation.
+            let opening = self.ivars().opening().remove(&id);
+            if let Some(opened) = opening {
+                opened.complete(Err(error.map_or_else(
+                    || NetError::Protocol("websocket closed before the handshake".into()),
+                    map_ns_error,
+                )));
             }
         }
 
@@ -152,6 +180,21 @@ define_class!(
                 std::ptr::from_ref::<NSURLRequest>(r).cast_mut()
             });
             completion_handler.call((ptr,));
+        }
+    }
+
+    unsafe impl NSURLSessionWebSocketDelegate for SessionDelegate {
+        #[unsafe(method(URLSession:webSocketTask:didOpenWithProtocol:))]
+        fn ws_opened(
+            &self,
+            _session: &NSURLSession,
+            task: &NSURLSessionWebSocketTask,
+            _protocol: Option<&NSString>,
+        ) {
+            let opening = self.ivars().opening().remove(&task.taskIdentifier());
+            if let Some(opened) = opening {
+                opened.complete(Ok(()));
+            }
         }
     }
 
@@ -197,6 +240,7 @@ impl SessionDelegate {
     fn new(options: &ClientOptions) -> Retained<Self> {
         let this = Self::alloc().set_ivars(DelegateIvars {
             pending: Mutex::new(HashMap::new()),
+            opening: Mutex::new(HashMap::new()),
             insecure_skip_verify: options.insecure_skip_verify,
         });
         // SAFETY: NSObject's designated initialiser on a freshly allocated instance.
@@ -261,6 +305,14 @@ struct AppleSession {
     delegate: Retained<SessionDelegate>,
 }
 
+impl Drop for AppleSession {
+    fn drop(&mut self) {
+        // Otherwise session + delegate leak until exit. Tasks still owned by
+        // bodies / WebSockets run on; their own drop cancels them.
+        self.session.finishTasksAndInvalidate();
+    }
+}
+
 pub(crate) struct PlatformClient {
     options: Arc<ClientOptions>,
     session: OnceLock<AppleSession>,
@@ -279,11 +331,12 @@ impl std::fmt::Debug for PlatformClient {
 }
 
 impl PlatformClient {
-    #[expect(
-        clippy::unnecessary_wraps,
-        reason = "backend contract (fallible elsewhere)"
-    )]
     pub(crate) fn new(options: Arc<ClientOptions>) -> Result<Self, NetError> {
+        if options.http_version == HttpVersionPref::Http1 {
+            return Err(NetError::Unsupported(
+                "HttpVersionPref::Http1: NSURLSession cannot disable HTTP/2",
+            ));
+        }
         Ok(Self {
             options,
             session: OnceLock::new(),
@@ -318,16 +371,29 @@ impl PlatformClient {
         Ok(())
     }
 
-    #[expect(
-        clippy::unused_async,
-        clippy::unused_async_trait_impl,
-        reason = "backend contract (awaits elsewhere)"
-    )]
+    /// Resolves on `didOpenWithProtocol`; dropping the future drops the
+    /// socket, whose `Drop` cancels the pending handshake.
     pub(crate) async fn connect_ws(&self, req: Prepared) -> Result<PlatformWebSocket, NetError> {
-        let ns_req = self.url_request(&req)?;
-        let task = self.session().session.webSocketTaskWithRequest(&ns_req);
+        let (socket, opened) = self.start_ws(&req)?;
+        opened.await?;
+        Ok(socket)
+    }
+
+    /// Sync half of [`Self::connect_ws`]: no `ObjC` value across the `.await`.
+    fn start_ws(
+        &self,
+        req: &Prepared,
+    ) -> Result<(PlatformWebSocket, oneshot::Receiver<()>), NetError> {
+        let s = self.session();
+        let ns_req = self.url_request(req)?;
+        let task = s.session.webSocketTaskWithRequest(&ns_req);
+        let (tx, rx) = oneshot::channel();
+        s.delegate
+            .ivars()
+            .opening()
+            .insert(task.taskIdentifier(), tx);
         task.resume();
-        Ok(PlatformWebSocket { task })
+        Ok((PlatformWebSocket { task }, rx))
     }
 
     fn url_request(&self, req: &Prepared) -> Result<Retained<NSMutableURLRequest>, NetError> {
@@ -343,10 +409,28 @@ impl PlatformClient {
             ns_req.setAssumesHTTP3Capable(true);
         }
         ns_req.setTimeoutInterval(req.timeouts.idle.map_or(UNLIMITED, |d| d.as_secs_f64()));
-        for (name, value) in &req.headers {
-            let Ok(v) = value.to_str() else { continue };
+        // `setValue` replaces, so repeated fields are joined (RFC 9110 §5.3;
+        // `Cookie` with `; `, RFC 6265 §5.4). An `NSString` needs UTF-8:
+        // other bytes are rejected, never dropped.
+        let mut joined = String::new();
+        for name in req.headers.keys() {
+            let sep = if name == http::header::COOKIE {
+                "; "
+            } else {
+                ", "
+            };
+            joined.clear();
+            for (i, value) in req.headers.get_all(name).iter().enumerate() {
+                let v = std::str::from_utf8(value.as_bytes()).map_err(|_| {
+                    NetError::Invalid(format!("header {name}: NSURLRequest needs UTF-8"))
+                })?;
+                if i > 0 {
+                    joined.push_str(sep);
+                }
+                joined.push_str(v);
+            }
             ns_req.setValue_forHTTPHeaderField(
-                Some(&NSString::from_str(v)),
+                Some(&NSString::from_str(&joined)),
                 &NSString::from_str(name.as_str()),
             );
         }
@@ -371,8 +455,8 @@ fn open_session(options: &ClientOptions) -> AppleSession {
         config.setHTTPMaximumConnectionsPerHost(isize::try_from(n.get()).unwrap_or(isize::MAX));
     }
     config.setWaitsForConnectivity(options.waits_for_connectivity);
-    // Background clients let the OS defer transfers to Wi-Fi / power.
-    config.setDiscretionary(options.network_qos == qos::Qos::Background);
+    // No `discretionary`: Apple ignores it outside background-identifier
+    // sessions, so `Qos::Background` is `networkServiceType` + queue QoS.
     #[cfg(target_os = "ios")]
     if options.multipath_handover {
         config
@@ -606,6 +690,11 @@ fn parse_response(response: &NSURLResponse) -> Result<Head, NetError> {
         }
     });
     let status = u16::try_from(http.statusCode()).unwrap_or(0);
+    // TODO(core): the negotiated protocol is public only as
+    // `NSURLSessionTaskTransactionMetrics.networkProtocolName` ("http/1.1",
+    // "h2", "h3"), delivered by `didFinishCollectingMetrics` after the body.
+    // Reporting it needs a core hook that sets the version after the head
+    // (e.g. `ChunkSender::set_version`, read by `Response` once the body ends).
     Head::new(status, headers, None)
 }
 

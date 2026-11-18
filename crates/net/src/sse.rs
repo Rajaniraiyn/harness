@@ -800,11 +800,13 @@ impl SseStream {
         &self.decoder
     }
 
-    /// Terminal error: nothing follows it.
+    /// Terminal error: nothing follows it, so the transfer is released now
+    /// (not when the caller drops an exhausted stream).
     #[cold]
     fn end(&mut self, err: NetError) -> NetError {
         self.decoder.reset_pending();
         self.done = true;
+        self.body.cancel();
         err
     }
 }
@@ -1139,5 +1141,41 @@ mod tests {
             got.push(ev.unwrap().into_data());
         }
         assert_eq!(got, [&b"a"[..], b"b", b"c"]);
+    }
+
+    #[test]
+    fn terminal_error_releases_the_transfer() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::task::Waker;
+
+        use crate::reactor::BodyControl;
+
+        #[derive(Default)]
+        struct Cancels(AtomicUsize);
+        impl BodyControl for Cancels {
+            fn set_paused(&self, _: bool) {}
+            fn cancel(&self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let (tx, rx) = BodyStream::pair();
+        let probe = Arc::new(Cancels::default());
+        tx.set_control(Arc::clone(&probe) as Arc<dyn BodyControl>);
+        let mut s = SseStream::with_decoder(rx, SseDecoder::with_max_event_bytes(8));
+        tx.push_slice(b"data: far too long for the cap\n\n");
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(matches!(
+            Pin::new(&mut s).poll_next(&mut cx),
+            Poll::Ready(Some(Err(_)))
+        ));
+        // The caller still holds the exhausted stream: the backend is
+        // cancelled anyway and nothing more is buffered.
+        assert_eq!(probe.0.load(Ordering::SeqCst), 1);
+        assert!(tx.is_closed());
+        assert!(matches!(
+            Pin::new(&mut s).poll_next(&mut cx),
+            Poll::Ready(None)
+        ));
     }
 }

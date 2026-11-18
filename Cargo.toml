@@ -82,7 +82,6 @@ dispatch2 = { version = "0.3", default-features = false }
 windows-sys = { version = "0.61", default-features = false }
 libloading = "0.9"
 jni = { version = "0.22", default-features = false }
-ndk-context = "0.1"
 unicode-segmentation = "1"
 unicode-width = "0.2"
 # Input hot-path utilities: tiny, SIMD/runtime-tuned, no framework bloat.

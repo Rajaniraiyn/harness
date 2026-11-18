@@ -9,6 +9,12 @@
 //! network change also shows up as connect failures, which fail over and
 //! re-resolve once the whole list is exhausted).
 //!
+//! At most [`MAX_ORIGINS`] slots, pending resolutions included: past that a
+//! request resolves on its own, uncached. Slots carry identities, so a late
+//! failure report or resolver completion for an older route never evicts or
+//! replaces a newer one. A failed resolution goes direct for [`FAILED_TTL`]
+//! (what `WinHTTP`'s own auto-proxy does when no PAC / WPAD answers).
+//!
 //! [`ProxyResolution::PerOrigin`]: crate::ProxyResolution::PerOrigin
 
 use std::collections::HashMap;
@@ -59,8 +65,15 @@ impl Route {
 type Waiter = Box<dyn FnOnce(Arc<Route>) + Send>;
 
 enum Slot {
-    Ready { route: Arc<Route>, until: Instant },
-    Pending(Vec<Waiter>),
+    Ready {
+        route: Arc<Route>,
+        until: Instant,
+    },
+    /// `id` names the resolution that will fill it.
+    Pending {
+        id: u64,
+        waiters: Vec<Waiter>,
+    },
 }
 
 #[derive(Default)]
@@ -68,6 +81,16 @@ struct State {
     routes: HashMap<Origin, Slot>,
     /// Proxies that refused a connection, skipped until the instant.
     bad: Vec<(Box<[u16]>, Instant)>,
+    /// Last resolution id handed out.
+    id: u64,
+}
+
+/// Where a finished resolution goes.
+enum Target {
+    /// The cache slot it was started for (if still the same resolution).
+    Slot(u64),
+    /// An uncached request (cache full of pending resolutions).
+    Once(Mutex<Option<Waiter>>),
 }
 
 /// Per-session route cache.
@@ -100,8 +123,11 @@ impl ProxyCache {
                 drop(s);
                 return then(route);
             }
-            Some(Slot::Pending(waiters)) => return waiters.push(Box::new(then)),
-            _ => {}
+            Some(Slot::Pending { waiters, .. }) => return waiters.push(Box::new(then)),
+            Some(Slot::Ready { .. }) => {
+                s.routes.remove(origin); // expired: its slot is reused below
+            }
+            None => {}
         }
         if s.routes.len() >= MAX_ORIGINS {
             let now = Instant::now();
@@ -115,11 +141,24 @@ impl ProxyCache {
                 s.routes.remove(&o);
             }
         }
-        s.routes
-            .insert(origin.clone(), Slot::Pending(vec![Box::new(then)]));
+        let then: Waiter = Box::new(then);
+        let target = if s.routes.len() < MAX_ORIGINS {
+            s.id += 1;
+            let id = s.id;
+            s.routes.insert(
+                origin.clone(),
+                Slot::Pending {
+                    id,
+                    waiters: vec![then],
+                },
+            );
+            Target::Slot(id)
+        } else {
+            Target::Once(Mutex::new(Some(then)))
+        };
         drop(s);
-        if Resolve::start(session, origin).is_none() {
-            self.complete(origin, failed());
+        if let Err(target) = Resolve::start(session, origin, target) {
+            self.complete(origin, &target, failed());
         }
     }
 
@@ -137,30 +176,52 @@ impl ProxyCache {
         (good < hops.len()).then_some(from + good)
     }
 
-    /// `hop` could not connect: penalise it if it is a proxy; when it was
-    /// the last hop, drop the route so the next request re-resolves.
-    pub(super) fn failed(&self, origin: &Origin, route: &Route, hop: usize) {
+    /// `hop` of `route` could not connect: penalise it if it is a proxy;
+    /// when it was the last hop, drop that route (only if it is still the
+    /// cached one) so the next request re-resolves.
+    pub(super) fn failed(&self, origin: &Origin, route: &Arc<Route>, hop: usize) {
         let mut s = self.lock();
         if let Hop::Proxy(p) = route.hop(hop) {
             let now = Instant::now();
             s.bad.retain(|(b, until)| *until > now && b != p);
             s.bad.push((p.clone(), now + BAD_PROXY_FOR));
         }
-        if hop + 1 == route.0.len() {
+        if hop + 1 == route.0.len()
+            && matches!(s.routes.get(origin), Some(Slot::Ready { route: r, .. }) if Arc::ptr_eq(r, route))
+        {
             s.routes.remove(origin);
         }
     }
 
-    /// Store a finished resolution and run its waiters.
-    fn complete(&self, origin: &Origin, (route, ttl): (Route, Duration)) {
+    /// Deliver a finished resolution: into its own slot (and that slot's
+    /// waiters) or to its one uncached request.
+    fn complete(&self, origin: &Origin, target: &Target, (route, ttl): (Route, Duration)) {
         let route = Arc::new(route);
-        let ready = Slot::Ready {
-            route: Arc::clone(&route),
-            until: Instant::now() + ttl,
-        };
-        let waiters = match self.lock().routes.insert(origin.clone(), ready) {
-            Some(Slot::Pending(w)) => w,
-            _ => Vec::new(),
+        let waiters = match target {
+            Target::Once(w) => w
+                .lock()
+                .expect("waiter lock poisoned")
+                .take()
+                .into_iter()
+                .collect(),
+            Target::Slot(id) => {
+                let mut s = self.lock();
+                let mine = s
+                    .routes
+                    .get_mut(origin)
+                    .filter(|slot| matches!(slot, Slot::Pending { id: g, .. } if g == id));
+                // Otherwise superseded: a newer slot owns the origin.
+                mine.map_or_else(Vec::new, |slot| {
+                    let ready = Slot::Ready {
+                        route: Arc::clone(&route),
+                        until: Instant::now() + ttl,
+                    };
+                    match std::mem::replace(slot, ready) {
+                        Slot::Pending { waiters, .. } => waiters,
+                        Slot::Ready { .. } => Vec::new(),
+                    }
+                })
+            }
         };
         for w in waiters {
             w(Arc::clone(&route));
@@ -169,7 +230,28 @@ impl ProxyCache {
 
     #[cfg(test)]
     pub(super) fn seed(&self, origin: &Origin, route: Route) {
-        self.complete(origin, (route, ROUTE_TTL));
+        let id = {
+            let mut s = self.lock();
+            s.id += 1;
+            let id = s.id;
+            s.routes.insert(
+                origin.clone(),
+                Slot::Pending {
+                    id,
+                    waiters: Vec::new(),
+                },
+            );
+            id
+        };
+        self.complete(origin, &Target::Slot(id), (route, ROUTE_TTL));
+    }
+
+    #[cfg(test)]
+    pub(super) fn cached(&self, origin: &Origin) -> Option<Arc<Route>> {
+        match self.lock().routes.get(origin) {
+            Some(Slot::Ready { route, .. }) => Some(Arc::clone(route)),
+            _ => None,
+        }
     }
 
     #[cfg(test)]
@@ -187,6 +269,7 @@ fn failed() -> (Route, Duration) {
 struct Resolve {
     session: Arc<Session>,
     origin: Origin,
+    target: Target,
     resolver: Handle,
     /// Kept alive for the asynchronous call.
     url: Vec<u16>,
@@ -194,17 +277,23 @@ struct Resolve {
 }
 
 impl Resolve {
-    fn start(session: &Arc<Session>, origin: &Origin) -> Option<()> {
+    /// Start resolving `origin` for `target` (handed back on a synchronous
+    /// failure).
+    fn start(session: &Arc<Session>, origin: &Origin, target: Target) -> Result<(), Target> {
         let mut raw = ptr::null_mut();
         // SAFETY: async session handle; `raw` receives the resolver.
         let rc = unsafe { wh::WinHttpCreateProxyResolver(session.handle.raw(), &raw mut raw) };
         if rc != 0 {
-            return None;
+            return Err(target);
         }
-        let resolver = Handle::new(raw, "WinHttpCreateProxyResolver").ok()?;
+        let Ok(resolver) = Handle::new(raw, "WinHttpCreateProxyResolver") else {
+            return Err(target);
+        };
         let flags = wh::WINHTTP_CALLBACK_FLAG_REQUEST_ERROR
             | wh::WINHTTP_CALLBACK_FLAG_GETPROXYFORURL_COMPLETE;
-        ffi::set_callback(resolver.raw(), callback, flags).ok()?;
+        if ffi::set_callback(resolver.raw(), callback, flags).is_err() {
+            return Err(target);
+        }
         let (auto_detect, pac) = ie_config();
         let (scheme, host) = (if origin.secure { "https" } else { "http" }, &origin.host);
         let url = if host.contains(':') {
@@ -231,6 +320,7 @@ impl Resolve {
         let ctx = Arc::new(Self {
             session: Arc::clone(session),
             origin: origin.clone(),
+            target,
             resolver,
             url,
             _pac: pac,
@@ -244,9 +334,10 @@ impl Resolve {
         if rc != ERROR_IO_PENDING {
             // SAFETY: no callback follows a synchronous failure.
             drop(unsafe { ffi::reclaim::<Self>(lent) });
-            return None;
+            let ctx = Arc::into_inner(ctx).expect("sole owner after a synchronous failure");
+            return Err(ctx.target);
         }
-        Some(())
+        Ok(())
     }
 
     /// `GETPROXYFORURL_COMPLETE`: copy the result list.
@@ -340,12 +431,59 @@ unsafe extern "system" fn callback(
     // SAFETY: the context lent in `Resolve::start`; exactly one of
     // COMPLETE / REQUEST_ERROR ends the call.
     let ctx = unsafe { ffi::reclaim::<Resolve>(context) };
-    let result = if status == wh::WINHTTP_CALLBACK_STATUS_GETPROXYFORURL_COMPLETE {
-        ctx.route()
-    } else {
-        failed()
-    };
-    if let Some(cache) = &ctx.session.proxies {
-        cache.complete(&ctx.origin, result);
+    // Waiters start their requests inline: contain a panic there.
+    ffi::contained(move || {
+        let result = if status == wh::WINHTTP_CALLBACK_STATUS_GETPROXYFORURL_COMPLETE {
+            ctx.route()
+        } else {
+            failed()
+        };
+        if let Some(cache) = &ctx.session.proxies {
+            cache.complete(&ctx.origin, &ctx.target, result);
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn origin(host: &str) -> Origin {
+        Origin {
+            secure: true,
+            host: host.into(),
+            port: 443,
+        }
+    }
+
+    #[test]
+    fn stale_failure_and_completion_never_touch_newer_slots() {
+        let cache = ProxyCache::default();
+        let o = origin("a");
+        cache.seed(&o, Route::new(vec![Hop::Direct]));
+        let old = cache.cached(&o).expect("seeded");
+        cache.seed(&o, Route::new(vec![Hop::Direct]));
+        let new = cache.cached(&o).expect("reseeded");
+        // The old route's last hop failing must not evict the new route.
+        cache.failed(&o, &old, 0);
+        assert!(cache.cached(&o).is_some_and(|r| Arc::ptr_eq(&r, &new)));
+        // A completion for an older resolution is ignored.
+        cache.complete(&o, &Target::Slot(0), failed());
+        assert!(cache.cached(&o).is_some_and(|r| Arc::ptr_eq(&r, &new)));
+        // The current route failing does evict it.
+        cache.failed(&o, &new, 0);
+        assert!(cache.cached(&o).is_none());
+    }
+
+    #[test]
+    fn uncached_target_runs_its_waiter() {
+        let cache = ProxyCache::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let target = Target::Once(Mutex::new(Some(Box::new(move |r: Arc<Route>| {
+            let _ = tx.send(r.0.len());
+        }))));
+        cache.complete(&origin("b"), &target, failed());
+        assert_eq!(rx.try_recv(), Ok(1));
+        assert!(cache.cached(&origin("b")).is_none(), "not cached");
     }
 }

@@ -88,6 +88,10 @@ impl Request {
     pub fn body_with(mut self, body: impl IntoBody) -> Result<Self, NetError> {
         let (bytes, ct) = body.into_body()?;
         if let Some(ct) = ct {
+            // `from_static` panics on bytes a header value cannot hold.
+            if !ct.bytes().all(|b| b == b'\t' || (b' '..=b'~').contains(&b)) {
+                return Err(NetError::Invalid(format!("content type {ct:?}")));
+            }
             self.headers
                 .insert(http::header::CONTENT_TYPE, HeaderValue::from_static(ct));
         }
@@ -131,6 +135,20 @@ impl Request {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_codec_content_type_is_an_error() {
+        struct Bad;
+        impl IntoBody for Bad {
+            fn into_body(self) -> Result<(bytes::Bytes, Option<&'static str>), NetError> {
+                Ok((bytes::Bytes::new(), Some("text/plain\nx: y")))
+            }
+        }
+        assert!(matches!(
+            Request::post("https://x").body_with(Bad),
+            Err(NetError::Invalid(_))
+        ));
+    }
 
     #[test]
     fn invalid_header_is_deferred_error() {

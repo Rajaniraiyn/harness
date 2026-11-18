@@ -14,9 +14,17 @@
 //!
 //! On Apple / Android [`LEARNS`] is `false`, so the learning and persistence
 //! code is constant-folded away.
+//!
+//! Learned against the origin that answered (the backend reports the URL
+//! after redirects), and only for alternatives the learning backends can
+//! dial: WinHTTP's per-request HTTP/3 flag and curl's `CURL_HTTP_VERSION_3`
+//! both open QUIC to the origin's own host and port, so `h3` on another
+//! port or host is not usable here. A valid field without a usable `h3`
+//! replaces what was known (RFC 7838 §3), like `clear`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -37,31 +45,44 @@ const CAPACITY: usize = 64;
 /// File inside `ClientOptions::alt_svc_dir`.
 const FILE: &str = "alt-svc.txt";
 
-/// What one `Alt-Svc` header says about HTTP/3 for its origin.
+/// What one `Alt-Svc` field value says about HTTP/3 for its origin.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Advert {
     /// `clear`: forget all alternatives.
     Clear,
-    /// `h3` offered for this long.
+    /// `h3` on the origin's own authority, offered for this long.
     H3(Duration),
-    /// Nothing usable (no `h3`, or an `h3` on another host).
-    None,
+    /// Valid alternatives, none usable here (no `h3`, or `h3` elsewhere):
+    /// replaces what was known.
+    Unusable,
+    /// Not a valid field value: ignored.
+    Invalid,
 }
 
-/// Parse one `Alt-Svc` field value. Only same-host `h3` alternatives count
-/// (`h3=":443"`); draft versions (`h3-29`) are ignored.
-pub(crate) fn parse(value: &[u8]) -> Advert {
+/// Parse one `Alt-Svc` field value for the origin `host:port`. Only `h3`
+/// on that same host and port counts (`h3=":443"`, `h3="host:443"`); draft
+/// versions (`h3-29`) are other protocols.
+pub(crate) fn parse(value: &[u8], host: &str, port: u16) -> Advert {
     let value = value.trim_ascii();
     if value.eq_ignore_ascii_case(b"clear") {
         return Advert::Clear;
     }
+    let mut valid = false;
     for alt in value.split(|&b| b == b',') {
         let mut params = alt.split(|&b| b == b';').map(<[u8]>::trim_ascii);
         let Some((proto, authority)) = params.next().and_then(|p| split_eq(p)) else {
             continue;
         };
-        // Same-host alternative only: `":port"`.
-        if proto != b"h3" || !authority.starts_with(b"\":") {
+        let Some((alt_host, alt_port)) = authority
+            .strip_prefix(b"\"")
+            .and_then(|a| a.strip_suffix(b"\""))
+            .and_then(split_authority)
+        else {
+            continue;
+        };
+        valid = true;
+        if proto != b"h3" || alt_port != port || !(alt_host.is_empty() || same_host(alt_host, host))
+        {
             continue;
         }
         let mut max_age = DEFAULT_MAX_AGE;
@@ -72,7 +93,28 @@ pub(crate) fn parse(value: &[u8]) -> Advert {
         }
         return Advert::H3(max_age);
     }
-    Advert::None
+    if valid {
+        Advert::Unusable
+    } else {
+        Advert::Invalid
+    }
+}
+
+/// `host:port` / `:port` (`[v6]:port` too) → (host, port).
+fn split_authority(a: &[u8]) -> Option<(&[u8], u16)> {
+    let i = memchr::memrchr(b':', a)?;
+    let port = parse_u64(&a[i + 1..]).and_then(|p| u16::try_from(p).ok())?;
+    Some((&a[..i], port))
+}
+
+/// Case-insensitive host match, IPv6 brackets ignored on both sides.
+fn same_host(alt: &[u8], host: &str) -> bool {
+    fn strip(h: &[u8]) -> &[u8] {
+        h.strip_prefix(b"[")
+            .and_then(|h| h.strip_suffix(b"]"))
+            .unwrap_or(h)
+    }
+    strip(alt).eq_ignore_ascii_case(strip(host.as_bytes()))
 }
 
 fn split_eq(s: &[u8]) -> Option<(&[u8], &[u8])> {
@@ -112,6 +154,9 @@ pub(crate) struct AltSvcCache {
 #[derive(Debug, Default)]
 struct Learned {
     h3: HashMap<Box<str>, Instant>,
+    /// Origins whose advertisement was withdrawn here: a merge on save must
+    /// not bring them back from the file (bounded like `h3`).
+    withdrawn: HashSet<Box<str>>,
     /// `file` read (lazily, on first use — never at `Client::new`).
     loaded: bool,
     /// Changed since load → write back on drop.
@@ -170,31 +215,56 @@ impl AltSvcCache {
         }
     }
 
-    /// Record the `Alt-Svc` headers of a response from `origin`.
-    pub(crate) fn observe(&self, origin: &str, headers: &HeaderMap) {
+    /// Record the `Alt-Svc` fields of a response that `uri`'s origin sent
+    /// (the effective URL after redirects). Free without an `Alt-Svc` field.
+    pub(crate) fn observe(&self, uri: &Uri, headers: &HeaderMap) {
         if !LEARNS {
             return;
         }
-        let mut adverts = headers
-            .get_all(http::header::ALT_SVC)
-            .iter()
-            .map(|v| parse(v.as_bytes()));
-        let Some(advert) = adverts.find(|a| *a != Advert::None) else {
+        let mut values = headers.get_all(http::header::ALT_SVC).iter().peekable();
+        if values.peek().is_none() || uri.scheme_str() != Some("https") {
+            return; // HTTP/3 is for `https` origins only
+        }
+        let (_, Some(host), port) = policy::origin(uri) else {
+            return;
+        };
+        let mut advert = Advert::Invalid;
+        for v in values {
+            match parse(v.as_bytes(), host, port) {
+                h3 @ Advert::H3(_) => {
+                    advert = h3;
+                    break;
+                }
+                Advert::Invalid => {}
+                other => advert = other,
+            }
+        }
+        let Some(origin) = (advert != Advert::Invalid)
+            .then(|| policy::origin_key(uri))
+            .flatten()
+        else {
             return;
         };
         let mut l = self.learned();
-        l.dirty = true;
         match advert {
             Advert::H3(ma) if !ma.is_zero() => {
                 let now = Instant::now();
-                insert(
-                    &mut l.h3,
-                    origin.into(),
-                    now.checked_add(ma).unwrap_or(now + DEFAULT_MAX_AGE),
-                );
+                let expiry = now
+                    .checked_add(ma)
+                    .or_else(|| now.checked_add(DEFAULT_MAX_AGE))
+                    .unwrap_or(now);
+                l.withdrawn.remove(&origin);
+                insert(&mut l.h3, origin, expiry);
+                l.dirty = true;
             }
             _ => {
-                l.h3.remove(origin);
+                if l.h3.remove(&origin).is_some() || self.file.is_some() {
+                    if l.withdrawn.len() >= CAPACITY {
+                        l.withdrawn.clear();
+                    }
+                    l.withdrawn.insert(origin);
+                    l.dirty = true;
+                }
             }
         }
     }
@@ -205,7 +275,7 @@ impl Drop for AltSvcCache {
         let Some(file) = &self.file else { return };
         let l = self.learned.get_mut().expect("alt-svc lock poisoned");
         if l.dirty {
-            let _ = save(file, &l.h3); // best effort: a stale store only costs discovery
+            let _ = save(file, l); // best effort: a stale store only costs discovery
         }
     }
 }
@@ -249,29 +319,47 @@ fn load(file: &Path, map: &mut HashMap<Box<str>, Instant>) {
         let Some((origin, secs)) = line.split_once(' ') else {
             continue;
         };
-        if let Some(left) = parse_u64(secs.as_bytes()).and_then(|s| s.checked_sub(wall))
-            && left > 0
+        if let Some(expiry) = parse_u64(secs.as_bytes())
+            .and_then(|s| s.checked_sub(wall))
+            .filter(|&left| left > 0)
+            .and_then(|left| now.checked_add(Duration::from_secs(left)))
         {
-            insert(map, origin.into(), now + Duration::from_secs(left));
+            insert(map, origin.into(), expiry);
         }
     }
 }
 
-/// Write-then-rename, so a concurrent reader never sees a torn file.
-fn save(file: &Path, map: &HashMap<Box<str>, Instant>) -> std::io::Result<()> {
+/// Merge with what other clients saved meanwhile (entries this client
+/// learned or withdrew win), then write-then-rename through a unique
+/// temporary file, so a concurrent reader never sees a torn file and two
+/// writers never share one. Writers in one process are serialized.
+fn save(file: &Path, l: &mut Learned) -> std::io::Result<()> {
     use std::fmt::Write as _;
+    static WRITING: Mutex<()> = Mutex::new(());
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let _writing = WRITING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut on_disk = HashMap::new();
+    load(file, &mut on_disk);
+    for (origin, expiry) in on_disk {
+        if !l.withdrawn.contains(&origin) && !l.h3.contains_key(&origin) {
+            insert(&mut l.h3, origin, expiry);
+        }
+    }
     let (now, wall) = (Instant::now(), unix_now());
     let mut text = String::new();
-    for (origin, expiry) in map {
+    for (origin, expiry) in &l.h3 {
         let left = expiry.saturating_duration_since(now).as_secs();
         if left > 0 {
-            let _ = writeln!(text, "{origin} {}", wall + left);
+            let _ = writeln!(text, "{origin} {}", wall.saturating_add(left));
         }
     }
     if let Some(dir) = file.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let tmp = file.with_extension(format!("{}.tmp", std::process::id()));
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = file.with_extension(format!("{}-{seq}.tmp", std::process::id()));
     std::fs::write(&tmp, text)?;
     std::fs::rename(&tmp, file).inspect_err(|_| {
         let _ = std::fs::remove_file(&tmp);
@@ -290,19 +378,33 @@ mod tests {
 
     #[test]
     fn parses_rfc_forms() {
-        assert_eq!(parse(b"clear"), Advert::Clear);
+        let p = |v: &[u8]| parse(v, "a.example", 443);
+        assert_eq!(p(b"clear"), Advert::Clear);
         assert_eq!(
-            parse(b"h3=\":443\"; ma=60"),
+            p(b"h3=\":443\"; ma=60"),
             Advert::H3(Duration::from_secs(60))
         );
         assert_eq!(
-            parse(b"h3-29=\":443\", h3=\":443\""),
+            p(b"h3-29=\":443\", h3=\":443\""),
             Advert::H3(DEFAULT_MAX_AGE)
         );
-        assert_eq!(parse(b"h2=\":443\"; ma=60"), Advert::None);
-        assert_eq!(parse(b"h3=\"alt.example:443\""), Advert::None);
-        assert_eq!(parse(b"h3=\":443\"; ma=x"), Advert::H3(Duration::ZERO));
-        assert_eq!(parse(b""), Advert::None);
+        assert_eq!(p(b"h3=\"A.example:443\""), Advert::H3(DEFAULT_MAX_AGE));
+        assert_eq!(p(b"h2=\":443\"; ma=60"), Advert::Unusable);
+        assert_eq!(p(b"h3=\"alt.example:443\""), Advert::Unusable);
+        // Another port: not reachable through a protocol flag.
+        assert_eq!(p(b"h3=\":8443\""), Advert::Unusable);
+        assert_eq!(
+            parse(b"h3=\":8443\"", "a.example", 8443),
+            Advert::H3(DEFAULT_MAX_AGE)
+        );
+        assert_eq!(
+            parse(b"h3=\"[::1]:443\"", "[::1]", 443),
+            Advert::H3(DEFAULT_MAX_AGE)
+        );
+        assert_eq!(p(b"h3=\":443\"; ma=x"), Advert::H3(Duration::ZERO));
+        assert_eq!(p(b""), Advert::Invalid);
+        assert_eq!(p(b"h3=:443"), Advert::Invalid, "unquoted authority");
+        assert_eq!(p(b"h3=\":99999\""), Advert::Invalid);
     }
 
     fn h3_headers(v: &'static str) -> HeaderMap {
@@ -324,15 +426,29 @@ mod tests {
         assert!(!cache.knows_h3("https://c:443"));
     }
 
+    fn uri(s: &str) -> Uri {
+        s.parse().expect("uri")
+    }
+
     #[test]
     fn cache_learns_and_clears() {
         let cache = AltSvcCache::default();
-        let o = "https://a:443";
+        let (u, o) = (uri("https://a/x"), "https://a:443");
         assert!(!cache.knows_h3(o));
-        cache.observe(o, &h3_headers("h3=\":443\"; ma=3600"));
+        cache.observe(&u, &h3_headers("h3=\":443\"; ma=3600"));
         assert_eq!(cache.knows_h3(o), LEARNS, "learns only without an OS store");
-        cache.observe(o, &h3_headers("clear"));
+        cache.observe(&u, &h3_headers("clear"));
         assert!(!cache.knows_h3(o));
+        // A valid replacement without usable h3 withdraws it too.
+        cache.observe(&u, &h3_headers("h3=\":443\""));
+        cache.observe(&u, &h3_headers("h3=\":8443\", h2=\":443\""));
+        assert!(!cache.knows_h3(o), "stale entry cleared");
+        // Garbage changes nothing; plain http never learns.
+        cache.observe(&u, &h3_headers("h3=\":443\""));
+        cache.observe(&u, &h3_headers("nonsense"));
+        assert_eq!(cache.knows_h3(o), LEARNS);
+        cache.observe(&uri("http://b/"), &h3_headers("h3=\":80\""));
+        assert!(!cache.knows_h3("http://b:80"));
     }
 
     #[test]
@@ -340,7 +456,7 @@ mod tests {
         let cache = AltSvcCache::default();
         let h = h3_headers("h3=\":443\"");
         for i in 0..CAPACITY * 2 {
-            cache.observe(&format!("https://h{i}:443"), &h);
+            cache.observe(&uri(&format!("https://h{i}/")), &h);
         }
         let want = if LEARNS { CAPACITY } else { 0 };
         assert_eq!(cache.learned().h3.len(), want, "bounded");
@@ -350,12 +466,24 @@ mod tests {
     fn store_round_trips() {
         let dir = std::env::temp_dir().join(format!("net-altsvc-{}", std::process::id()));
         let opts = ClientOptions::new().alt_svc_dir(&dir);
-        let o = "https://a:443";
+        let (a, b) = ("https://a:443", "https://b:443");
         {
-            let cache = AltSvcCache::new(&opts);
-            cache.observe(o, &h3_headers("h3=\":443\"; ma=3600"));
+            // Two clients on one store: both advertisements survive.
+            let one = AltSvcCache::new(&opts);
+            let two = AltSvcCache::new(&opts);
+            one.observe(&uri("https://a/"), &h3_headers("h3=\":443\"; ma=3600"));
+            two.observe(&uri("https://b/"), &h3_headers("h3=\":443\"; ma=3600"));
         }
-        assert_eq!(AltSvcCache::new(&opts).knows_h3(o), LEARNS, "persisted");
+        let cache = AltSvcCache::new(&opts);
+        assert_eq!(cache.knows_h3(a), LEARNS, "persisted");
+        assert_eq!(cache.knows_h3(b), LEARNS, "merged, not overwritten");
+        // A withdrawal is not undone by the merge.
+        cache.observe(&uri("https://a/"), &h3_headers("clear"));
+        drop(cache);
+        assert!(!AltSvcCache::new(&opts).knows_h3(a));
+        // Absurd expiries in the file are never a panic.
+        std::fs::write(dir.join(FILE), "https://c:443 9999999999999999999\n").unwrap();
+        let _ = AltSvcCache::new(&opts).knows_h3("https://c:443");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -373,6 +501,6 @@ mod verify {
     #[kani::unwind(10)]
     fn parse_total() {
         let v: [u8; 8] = kani::any();
-        let _ = super::parse(&v);
+        let _ = super::parse(&v, "a", 443);
     }
 }

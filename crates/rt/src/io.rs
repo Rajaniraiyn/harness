@@ -91,7 +91,12 @@ const READY: u32 = 0b0011;
 const ARMED_SHIFT: u32 = 2;
 const LOW: u32 = 0xff;
 
-/// Shared readiness cell: `AtomicWaker` + `tick << 8 | armed << 2 | ready`.
+/// Shared readiness cell: one `AtomicWaker` per direction +
+/// `tick << 8 | armed << 2 | ready`.
+///
+/// Separate wakers let one task wait for reads while another waits for
+/// writes on the same socket (full-duplex protocols) without stealing each
+/// other's wakeups.
 ///
 /// Backends call [`mark`](Self::mark). The tick bumps on every mark so a
 /// [`clear`](Self::clear) never discards readiness that arrived after the
@@ -99,14 +104,16 @@ const LOW: u32 = 0xff;
 /// report without a re-arm, so spurious pending polls cost no syscall.
 #[derive(Debug)]
 pub(crate) struct RegReady {
-    waker: AtomicWaker,
+    read: AtomicWaker,
+    write: AtomicWaker,
     state: AtomicU32,
 }
 
 impl RegReady {
     fn new(armed: Interest) -> Self {
         Self {
-            waker: AtomicWaker::new(),
+            read: AtomicWaker::new(),
+            write: AtomicWaker::new(),
             state: AtomicU32::new(u32::from(armed.0) << ARMED_SHIFT),
         }
     }
@@ -124,7 +131,15 @@ impl RegReady {
     /// OS event: `ready` bits observed; `disarmed` directions need a re-arm.
     pub(crate) fn mark(&self, ready: u8, disarmed: u8) {
         let _ = self.update(|s| Some(mark_state(s, ready, disarmed)));
-        self.waker.wake();
+        // A direction that became ready, or was disarmed (its waiter must
+        // re-arm through a fresh poll), wakes that direction's waiter.
+        let wake = ready | disarmed;
+        if wake & Ready::READABLE.0 != 0 {
+            self.read.wake();
+        }
+        if wake & Ready::WRITABLE.0 != 0 {
+            self.write.wake();
+        }
     }
 
     fn snapshot(&self, interest: Interest) -> Option<ReadyEvent> {
@@ -136,7 +151,12 @@ impl RegReady {
         if let Some(ev) = self.snapshot(interest) {
             return Poll::Ready(ev);
         }
-        self.waker.register(cx.waker());
+        if interest.contains(Interest::READABLE) {
+            self.read.register(cx.waker());
+        }
+        if interest.contains(Interest::WRITABLE) {
+            self.write.register(cx.waker());
+        }
         self.snapshot(interest).map_or(Poll::Pending, Poll::Ready)
     }
 
@@ -185,11 +205,15 @@ fn clear_state(s: u32, ev: ReadyEvent) -> Option<u32> {
 
 /// A file descriptor (POSIX) / socket (Windows) registered with the OS reactor.
 ///
-/// The fd must stay open until the `Registration` is dropped.
+/// The fd must stay open until the `Registration` is dropped. Each direction
+/// has its own waiter: one task may wait for [`Interest::READABLE`] while
+/// another waits for [`Interest::WRITABLE`].
 #[derive(Debug)]
 pub struct Registration {
     ready: Arc<RegReady>,
     source: platform::OsIo,
+    /// Directions the OS source was installed for.
+    interest: Interest,
 }
 
 /// Raw OS I/O object: `RawFd` on POSIX, `RawSocket` on Windows.
@@ -203,18 +227,30 @@ impl Registration {
     pub fn new(io: RawIo, interest: Interest) -> io::Result<Self> {
         let ready = Arc::new(RegReady::new(interest));
         let source = platform::OsIo::new(io, interest, &ready, crate::runtime::current_qos())?;
-        Ok(Self { ready, source })
+        Ok(Self {
+            ready,
+            source,
+            interest,
+        })
     }
 
     /// Wait until any of `interest` is ready. Readiness stays set until cleared.
     ///
     /// # Errors
-    /// Re-arming the OS registration failed.
+    /// Re-arming the OS registration failed, or `interest` names a direction
+    /// the registration was not created for (no OS source would ever report
+    /// it): [`io::ErrorKind::InvalidInput`].
     pub fn poll_ready(
         &self,
         cx: &mut Context<'_>,
         interest: Interest,
     ) -> Poll<io::Result<ReadyEvent>> {
+        if !self.interest.contains(interest) || interest.0 == 0 {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "interest outside the registration's interest",
+            )));
+        }
         if let Poll::Ready(ev) = self.ready.poll(cx, interest) {
             return Poll::Ready(Ok(ev));
         }
@@ -347,6 +383,45 @@ mod checks {
 
 #[cfg(test)]
 mod tests {
+    use super::{Interest, Ready, RegReady};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Context, Wake, Waker};
+
+    struct Count(AtomicUsize);
+    impl Wake for Count {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// A reader and a writer on different tasks keep their own wakeups.
+    #[test]
+    fn per_direction_wakers() {
+        let cell = RegReady::new(Interest::READ_WRITE);
+        let (r, w) = (
+            Arc::new(Count(AtomicUsize::new(0))),
+            Arc::new(Count(AtomicUsize::new(0))),
+        );
+        let (rw, ww) = (Waker::from(Arc::clone(&r)), Waker::from(Arc::clone(&w)));
+        assert!(
+            cell.poll(&mut Context::from_waker(&rw), Interest::READABLE)
+                .is_pending()
+        );
+        assert!(
+            cell.poll(&mut Context::from_waker(&ww), Interest::WRITABLE)
+                .is_pending()
+        );
+        cell.mark(Ready::READABLE.0, 0);
+        assert_eq!(
+            (r.0.load(Ordering::SeqCst), w.0.load(Ordering::SeqCst)),
+            (1, 0),
+            "reader only"
+        );
+        cell.mark(Ready::WRITABLE.0, 0);
+        assert_eq!(w.0.load(Ordering::SeqCst), 1, "writer woken");
+    }
+
     #[test]
     fn sticky_until_clear() {
         super::checks::sticky_until_clear();

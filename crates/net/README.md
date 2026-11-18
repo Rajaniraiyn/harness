@@ -4,10 +4,10 @@ OS-native HTTP / WebSocket client. Default builds stay on system stacks — no r
 
 | Target | Stack | Notes |
 |--------|--------|--------|
-| Apple | `NSURLSession` | H2/H3 prefs, cookies, proxy, `networkServiceType` ← `network_qos` |
+| Apple | `NSURLSession` | H3 prefs (`Http1` → `Unsupported`: no public h2 switch; `Response::version` = `None`), cookies, proxy, `networkServiceType` ← `network_qos`; session invalidated when the last `Client` drops (live bodies / sockets finish first) |
 | Windows | WinHTTP | Lazy session, connect-handle cache, Auto H2+H3 |
-| Linux | `dlopen` libcurl | One multi + reactor thread per client (HTTP and WebSocket), share SSL/cookie |
-| Android | HttpEngine JNI (DEX shim) → `HttpURLConnection` fallback | Shared worker pool; no WebSocket (no OS client) |
+| Linux | `dlopen` libcurl | One multi + reactor thread per client (HTTP and WebSocket), share SSL/cookie; the reactor outlives the last `Client` until live bodies / sockets end; redirects HTTP(S) only; unset connect timeout = 60 s (WinHTTP's default, not curl's 300 s) |
+| Android | HttpEngine JNI (DEX shim) → `HttpURLConnection` fallback | One engine per engine-level config; shared worker pool; no WebSocket (no OS client) |
 
 ## Features (no regressions)
 
@@ -58,6 +58,15 @@ keeps it:
 | Windows | core cache (WinHTTP ignores `Alt-Svc`) → `WINHTTP_PROTOCOL_FLAG_HTTP3` | `alt-svc.txt`, read on first request, written on drop |
 | Linux | core cache → `CURL_HTTP_VERSION_3` (h3 raced with TCP) | same file |
 
+The core cache learns from the origin that actually answered (the backend
+reports the URL after redirects) and only `h3` on that origin's own host
+and port: WinHTTP's per-request flag and `CURL_HTTP_VERSION_3` dial QUIC at
+the origin's authority, so `h3=":8443"` is not reachable through them. A
+valid `Alt-Svc` without a usable `h3` withdraws the entry, like `clear`. The
+file is merged with what other clients saved and replaced through a unique
+temporary file. QUIC attempts get a 2 s handshake budget, `Auto`-promoted
+ones included, before WinHTTP falls back to TCP.
+
 curl's own `CURLOPT_ALTSVC` is not used: its cache lives in each easy handle
 (no `CURLSH` lock type), is re-parsed from the file on every set and written
 on every `curl_easy_cleanup` — per-request file I/O that one shared core
@@ -77,7 +86,17 @@ No rustls / hyper / tokio on any target.
 
 ## Android shim
 
-`build.rs` compiles `Shim.java` with the local SDK (`ANDROID_HOME` + `javac`), or copies `NET_ANDROID_DEX=/path/shim.dex`. Without either it warns and builds without HttpEngine (requests use `HttpURLConnection`). It never downloads anything.
+`build.rs` compiles `Shim.java` with the local SDK (`ANDROID_HOME` + `javac` + `d8`), or copies `NET_ANDROID_DEX=/path/shim.dex` (an unreadable or non-dex file fails the build; the file is tracked for rebuilds). Without either it warns and builds without HttpEngine (requests use `HttpURLConnection`); shipping builds set `NET_ANDROID_REQUIRE_DEX=1` to make that a build error. It never downloads anything.
+
+Every `HttpEngine` call is in `Shim.java`, so `javac` checks it against `android.jar`. At run time only a missing `android.net.http` (or a build without the shim) selects `HttpURLConnection`, once per process; any other setup failure is that request's error.
+
+- **Engines** are keyed by engine-level settings (`decompress` → Brotli, `http_version`, `h3_hints`, `alt_svc_dir`) and kept for the process. `Http1` builds an engine with HTTP/2 and QUIC off, `Http2` one with QUIC off. A storage directory belongs to the first engine that uses it; another configuration naming it runs memory-only.
+- **Redirects** go through the shared policy at each hop on both paths. `HttpEngine` follows natively when the next hop needs no header change, else the request is re-issued. A 3xx that is not followed arrives without its body (`HttpEngine` cannot read one).
+- **Cookies** use the app's `CookieHandler.getDefault()` when it set one, else a private `CookieManager` (`ACCEPT_ORIGINAL_SERVER`); `net` never installs or swaps the process handler. Cookies are read and stored with each hop's URL. `HttpURLConnection` applies an app-installed default handler by itself, so `skip_cookies` cannot suppress that handler on the fallback path.
+- **Proxies**: `HttpEngine` has no proxy API, so `ProxyOptions::None` / `Custom` use `HttpURLConnection` (plain HTTP proxies only; the bypass list is honored).
+- **Timeouts**: `connect` / `idle` apply on `HttpURLConnection` only; `HttpEngine` has neither knob (`total` applies everywhere).
+- **Traffic tags**: `traffic_stats_tag` goes on each `UrlRequest` (`setTrafficStatsTag`); the fallback sets and restores the worker thread's tag.
+- **Runtime**: `JNI_OnLoad` (`System.loadLibrary`) or `android_register` (unsafe: raw `JavaVM*` + `Context`) provides the VM; otherwise it is found via `JNI_GetCreatedJavaVMs` (API 31+), and the context via `ActivityThread.currentApplication()`. Without a VM requests fail with `NetError::Unsupported`.
 
 ## Network-transfer QoS
 
@@ -85,7 +104,8 @@ No rustls / hyper / tokio on any target.
 
 - Apple session queue `NSQualityOfService` + `NSURLRequest.networkServiceType`
 - curl reactor / Android worker threads via `qos::set_current` (one Android pool per QoS)
-- Apple `Background` also sets `discretionary` (OS defers to Wi-Fi / power)
+- Apple `Background` = `NetworkServiceTypeBackground` + queue QoS only; `discretionary`
+  is not set (Apple ignores it outside background-identifier sessions)
 
 Prefer `Utility` for background sync, `UserInitiated` for user-visible fetches.
 
@@ -100,7 +120,7 @@ transfer services do. Foreground clients use every network unless told not to.
 |---|---|---|---|
 | Apple | cellular / hotspot | Low Data Mode | `NSURLSessionConfiguration` (native; waits under `waits_for_connectivity`) |
 | Windows | metered (fixed / variable cost) or roaming | near / over data limit | `GetNetworkConnectivityHint` at request start (~1 µs), only while something is denied |
-| Android | `isActiveNetworkMetered` | Data Saver (`getRestrictBackgroundStatus`, per app) | JNI query at request start, only while something is denied |
+| Android | `isActiveNetworkMetered` | metered ∧ Data Saver (`getRestrictBackgroundStatus`, per app) | JNI query at request start, only while something is denied; an unreadable cost denies; the request is bound to the checked network |
 | Linux | — | — | no cheap signal: always allowed |
 
 A denied request fails with `NetError::Connect`. Nothing polls and nothing
@@ -117,7 +137,7 @@ An idle `Client` holds no thread, timer or wakeup: `Client::new` does **not** st
 
 ## Ownership
 
-FFI callback contexts are plain `Arc::into_raw` / `from_raw` (JNI, WinHTTP) or an owned box keyed by transfer id (curl). OS handles keep `Drop` wrappers.
+FFI callback contexts are `Arc::into_raw` / `from_raw` (WinHTTP; JNI through an RAII lease that only a started request hands to its single terminal callback) or an owned box keyed by transfer id (curl). OS handles keep `Drop` wrappers.
 
 ## Parallelism & concurrency
 
@@ -152,4 +172,5 @@ See `examples/rt_parallel.rs`. Tune per-host parallelism with the portable `max_
 
 - Apple: many tasks in flight; one serial delegate queue keeps per-task data ordered.
 - Windows: connect-handle cache is exclusive per host:port for the life of a transfer (parallel same-host opens extra connects; H2 mux is per-request handle).
-- Android: HttpEngine + worker pool are process-wide; prefer not mixing cookie on/off across concurrent clients on one JVM.
+- Windows: bulk bodies use direct `WinHttpReadData` (completes when the buffer fills); `text/event-stream` bodies ask `WinHttpQueryDataAvailable` first, so a flushed event is delivered at once.
+- Android: engines (one per engine-level config) and worker pools are process-wide; cookies are per request.

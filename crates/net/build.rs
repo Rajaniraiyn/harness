@@ -8,9 +8,13 @@
 //!    `ANDROID_HOME` / `ANDROID_SDK_ROOT`: `platforms/android-<N≥34>/android.jar`
 //!    plus `build-tools/<ver>/lib/d8.jar`.
 //!
-//! If neither is available the script emits a `cargo:warning` and writes an
-//! empty placeholder, so `cargo check` / clippy work anywhere; at runtime the
-//! backend then skips `HttpEngine` and uses `HttpURLConnection`.
+//! An explicit `NET_ANDROID_DEX` that cannot be read or is not a dex fails the
+//! build. Without either source the script emits a `cargo:warning` and writes
+//! an empty placeholder, so `cargo check` / clippy work anywhere; at runtime
+//! the backend then skips `HttpEngine` and uses `HttpURLConnection`.
+//!
+//! Shipping builds set `NET_ANDROID_REQUIRE_DEX=1`: a missing SDK / dex is
+//! then a build error instead of a silent `HttpURLConnection`-only binary.
 //!
 //! Regenerate a prebuilt dex: `cargo build -p net --target aarch64-linux-android`
 //! with the SDK installed, then copy `$OUT_DIR/shim.dex`.
@@ -25,6 +29,7 @@ const MIN_API: u32 = 34;
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=NET_ANDROID_DEX");
+    println!("cargo:rerun-if-env-changed=NET_ANDROID_REQUIRE_DEX");
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("android") {
         return;
     }
@@ -36,20 +41,33 @@ fn main() {
         println!("cargo:rerun-if-env-changed={key}");
     }
 
+    let required =
+        env::var_os("NET_ANDROID_REQUIRE_DEX").is_some_and(|v| !v.is_empty() && v != "0");
     let dex = match env::var_os("NET_ANDROID_DEX") {
-        Some(path) => fs::read(&path)
-            .map_err(|e| format!("NET_ANDROID_DEX={}: {e}", Path::new(&path).display())),
-        None => build_dex(&shim, &out),
-    };
-    let dex = match dex.and_then(validate) {
-        Ok(dex) => dex,
-        Err(e) => {
-            println!(
-                "cargo:warning=net: HttpEngine shim not built ({e}); \
-                 Android requests will use HttpURLConnection"
-            );
-            Vec::new()
+        Some(path) => {
+            // An explicit artifact is never replaced by the fallback.
+            println!("cargo:rerun-if-changed={}", Path::new(&path).display());
+            match fs::read(&path)
+                .map_err(|e| e.to_string())
+                .and_then(validate)
+            {
+                Ok(dex) => dex,
+                Err(e) => panic!("NET_ANDROID_DEX={}: {e}", Path::new(&path).display()),
+            }
         }
+        None => match build_dex(&shim, &out).and_then(validate) {
+            Ok(dex) => dex,
+            Err(e) if required => {
+                panic!("NET_ANDROID_REQUIRE_DEX is set: HttpEngine shim not built ({e})")
+            }
+            Err(e) => {
+                println!(
+                    "cargo:warning=net: HttpEngine shim not built ({e}); Android requests will \
+                     use HttpURLConnection (NET_ANDROID_REQUIRE_DEX=1 makes this an error)"
+                );
+                Vec::new()
+            }
+        },
     };
     fs::write(out.join("shim.dex"), dex).expect("write shim.dex");
 }

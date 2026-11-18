@@ -83,6 +83,39 @@ pub enum ProxyResolution {
     PerOrigin,
 }
 
+/// Windows: which stack carries a client's HTTP/1.1, HTTP/2 and WebSocket
+/// traffic.
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Transport {
+    /// `WinHTTP` for everything.
+    #[default]
+    WinHttp,
+    /// `net`'s own HTTP/1.1, HTTP/2 and WebSocket framing over Winsock on
+    /// `rt`'s reactor, with TLS from `SChannel` (SSPI): no `WinHTTP` threads,
+    /// lower per-request CPU. HTTP/3, explicit proxies, system proxies that
+    /// resolve to a proxy (resolved once per origin) and `Negotiate` / `NTLM`
+    /// challenges still go through `WinHTTP`, with identical semantics.
+    Native,
+}
+
+/// Windows, [`Transport::Native`]: which TLS record layer protects
+/// application data (both use `SChannel` for the handshake, certificate
+/// validation and session resumption).
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum TlsRecords {
+    /// `EncryptMessage` / `DecryptMessage` (TLS 1.2 and 1.3).
+    #[default]
+    Sspi,
+    /// Experimental: TLS 1.3 handshake in `SChannel` message mode, records
+    /// sealed with `BCrypt` AEAD by `net`; servers without TLS 1.3 fall back
+    /// to [`Self::Sspi`] (remembered per origin).
+    Bcrypt,
+}
+
 /// Session-level options shared by every request on a [`crate::Client`].
 #[derive(Debug, Clone)]
 #[non_exhaustive]
@@ -120,7 +153,7 @@ pub struct ClientOptions {
     /// Origins known to speak HTTP/3 (`https://host[:port]`; a bare host
     /// means `https`), tried over QUIC from the first request under `Auto`
     /// with TCP fallback: Apple `assumesHTTP3Capable`, curl `HTTP_VERSION_3`,
-    /// WinHTTP `HTTP3`, Android `addQuicHint` (process-wide `HttpEngine`: the
+    /// WinHTTP `HTTP3`, Android `addQuicHint` (`HttpEngine`s are shared by clients with the same engine-level settings: the
     /// first client to send sets it). Unparsable entries are ignored.
     pub h3_hints: Vec<String>,
     /// Persist learned HTTP/3 support across runs in this directory (a
@@ -135,6 +168,10 @@ pub struct ClientOptions {
     /// Cap on *buffered, unread* body bytes; exceeding it fails the body
     /// with [`crate::NetError::BodyLimit`] and cancels the transfer.
     pub max_response_buffer: Option<u64>,
+    /// Largest WebSocket message `recv` assembles (default 16 MiB); a bigger
+    /// one fails the socket with [`crate::NetError::BodyLimit`] (close 1009)
+    /// before the receive buffer grows past it.
+    pub max_ws_message: u64,
     /// Skip TLS verification (explicit escape hatch).
     pub insecure_skip_verify: bool,
     /// Pause the OS read at this many buffered bytes (`0` = unbounded).
@@ -177,6 +214,12 @@ pub struct ClientOptions {
     /// Windows: system proxy resolution granularity.
     #[cfg(windows)]
     pub proxy_resolution: ProxyResolution,
+    /// Windows: HTTP stack (default `WinHTTP`).
+    #[cfg(windows)]
+    pub windows_transport: Transport,
+    /// Windows, native transport: TLS record layer.
+    #[cfg(windows)]
+    pub windows_tls_records: TlsRecords,
     /// Linux: `CURLOPT_TCP_KEEPALIVE`.
     #[cfg(all(target_os = "linux", not(target_os = "android")))]
     pub tcp_keepalive: bool,
@@ -201,6 +244,7 @@ impl Default for ClientOptions {
             alt_svc_dir: None,
             max_connections_per_host: None,
             max_response_buffer: None,
+            max_ws_message: 16 << 20,
             insecure_skip_verify: false,
             body_high_water: DEFAULT_HIGH_WATER,
             body_low_water: DEFAULT_LOW_WATER,
@@ -219,6 +263,10 @@ impl Default for ClientOptions {
             autologon: Autologon::default(),
             #[cfg(windows)]
             proxy_resolution: ProxyResolution::PerUrl,
+            #[cfg(windows)]
+            windows_transport: Transport::WinHttp,
+            #[cfg(windows)]
+            windows_tls_records: TlsRecords::Sspi,
             #[cfg(all(target_os = "linux", not(target_os = "android")))]
             tcp_keepalive: true,
             #[cfg(target_os = "android")]
@@ -301,6 +349,8 @@ setters!(ClientOptions {
     max_connections_per_host: NonZeroUsize => Some,
     /// Buffered-body cap.
     max_response_buffer: u64 => Some,
+    /// WebSocket message cap.
+    max_ws_message: u64,
     /// Skip TLS verification.
     insecure_skip_verify: bool,
     /// Backpressure high-water mark.
@@ -405,6 +455,10 @@ setters!(ClientOptions {
     autologon: Autologon,
     /// System proxy resolution granularity.
     proxy_resolution: ProxyResolution,
+    /// HTTP stack.
+    windows_transport: Transport,
+    /// Native TLS record layer.
+    windows_tls_records: TlsRecords,
 });
 
 #[cfg(all(target_os = "linux", not(target_os = "android")))]

@@ -120,7 +120,7 @@ fn check_close(code: u16, reason: &str) -> Result<(), NetError> {
 /// the socket.
 #[derive(Debug)]
 pub struct WsConnection {
-    inner: PlatformWebSocket,
+    pub(crate) inner: PlatformWebSocket,
 }
 
 impl WsConnection {

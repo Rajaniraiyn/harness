@@ -52,8 +52,8 @@ impl Ping {
         }
         let method = parse_method(&self.method)?;
         let url = normalize_url(&self.url);
-        let timeout = Duration::from_secs_f64(self.timeout.max(0.001));
-        let interval = Duration::from_secs_f64(self.interval.max(0.0));
+        let timeout = seconds("--timeout", self.timeout)?.max(Duration::from_millis(1));
+        let interval = seconds("--interval", self.interval)?;
 
         let client = Client::builder()
             .user_agent(format!("harness-ping/{}", env!("CARGO_PKG_VERSION")))
@@ -74,23 +74,37 @@ impl Ping {
                 Ok(resp) => {
                     let status = resp.status;
                     let ttfb = start.elapsed();
-                    let bytes = if method == Method::HEAD {
-                        0
-                    } else {
-                        resp.bytes().await.map_or(0, |b| b.len())
-                    };
+                    // A probe counts once its whole body arrived; bytes are
+                    // counted as they stream, nothing is buffered.
+                    let mut body = resp.into_body();
+                    let mut bytes = 0usize;
+                    let mut failed = None;
+                    while let Some(chunk) = body.next_chunk().await {
+                        match chunk {
+                            Ok(c) => bytes += c.len(),
+                            Err(err) => {
+                                failed = Some(err);
+                                break;
+                            }
+                        }
+                    }
                     let total = start.elapsed();
-                    ok += 1;
-                    rtts.push(ttfb);
-                    if method == Method::HEAD {
+                    let shown = if method == Method::HEAD {
+                        String::new()
+                    } else {
+                        format!(" bytes={bytes}")
+                    };
+                    if let Some(err) = failed {
                         println!(
-                            "  {i}: status={status} ttfb={} total={}",
+                            "  {i}: status={status} ttfb={} total={}{shown} error={err}",
                             fmt_dur(ttfb),
                             fmt_dur(total),
                         );
                     } else {
+                        ok += 1;
+                        rtts.push(ttfb);
                         println!(
-                            "  {i}: status={status} ttfb={} total={} bytes={bytes}",
+                            "  {i}: status={status} ttfb={} total={}{shown}",
                             fmt_dur(ttfb),
                             fmt_dur(total),
                         );
@@ -129,6 +143,14 @@ impl Ping {
             Ok(())
         }
     }
+}
+
+/// A non-negative, finite number of seconds that fits a [`Duration`].
+fn seconds(flag: &str, secs: f64) -> Result<Duration, String> {
+    if !secs.is_finite() || secs < 0.0 {
+        return Err(format!("{flag} must be a finite number of seconds >= 0"));
+    }
+    Duration::try_from_secs_f64(secs).map_err(|_| format!("{flag} is too large"))
 }
 
 fn parse_method(raw: &str) -> Result<Method, String> {
@@ -171,4 +193,18 @@ fn rtt_stats(samples: &[Duration]) -> Option<(Duration, Duration, Duration)> {
     }
     let avg = sum / samples.len() as u32;
     Some((min, avg, max))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn durations_are_validated_not_panicked_on() {
+        assert_eq!(seconds("-W", 1.5), Ok(Duration::from_millis(1500)));
+        assert_eq!(seconds("-i", 0.0), Ok(Duration::ZERO));
+        for bad in [f64::INFINITY, f64::NAN, -1.0, 1e300] {
+            assert!(seconds("-W", bad).is_err(), "{bad}");
+        }
+    }
 }

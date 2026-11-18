@@ -5,10 +5,25 @@
 //!
 //! # Backend contract (head)
 //!
-//! Call [`ChunkSender::respond`] once with the final response head, before
-//! pushing body bytes. [`ChunkSender::fail`] before that fails the head too;
-//! dropping the last sender without either fails both, so the consumer
-//! never hangs.
+//! Call [`ChunkSender::respond`] (or [`ChunkSender::respond_with`] with what
+//! the stack knows beyond the head: effective URL, whether it decoded the
+//! body) once with the final response head, before pushing body bytes.
+//! [`ChunkSender::fail`] before that fails the head too; dropping the last
+//! sender without either fails both, so the consumer never hangs.
+//!
+//! The core normalizes the head once, here: `Content-Encoding` /
+//! `Content-Length` are dropped only when the stack decoded the body, and a
+//! clean [`ChunkSender::close`] that delivered fewer (or more) bytes than a
+//! remaining `Content-Length` promised fails the body instead (RFC 9112
+//! §6.3), so a truncated response is never a success on any backend.
+//!
+//! # Total deadline
+//!
+//! [`BodyStream::set_deadline`] registers the exchange itself with an `rt`
+//! timer (no task, no consumer polling needed): expiry fails the head / body
+//! with [`TimeoutPhase::Total`] and cancels the backend at once. Bytes that
+//! were already queued are still delivered, followed by the timeout; a body
+//! the backend completed before the deadline is delivered in full.
 //!
 //! # Backend contract ([`BodyControl`])
 //!
@@ -41,12 +56,13 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, Wake, Waker};
 use std::time::Instant;
 
 use atomic_waker::AtomicWaker;
 use bytes::{Bytes, BytesMut};
 use futures_core::Stream;
+use http::{HeaderMap, StatusCode, Uri};
 
 use crate::error::{NetError, TimeoutPhase};
 use crate::response::Head;
@@ -112,6 +128,51 @@ impl From<&crate::options::ClientOptions> for StreamLimits {
     }
 }
 
+/// What the core knows about the request before the backend answers.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Exchange {
+    /// `HEAD`: no body follows whatever `Content-Length` says.
+    pub head_request: bool,
+    /// The stack is asked to decode (`decompress`, or a stack that always
+    /// does): the default for [`HeadInfo::decoded`].
+    pub decodes: bool,
+}
+
+/// What a backend knows about a head beyond status / headers / version.
+#[derive(Debug, Default)]
+pub(crate) struct HeadInfo {
+    /// Effective URL after followed redirects; `None` = the request URL
+    /// (a backend that follows redirects natively must report it).
+    pub url: Option<Uri>,
+    /// `Some(true)`: the stack decoded the body and left the wire's
+    /// `Content-Encoding` / `Content-Length`; `Some(false)`: the headers
+    /// already describe the delivered bytes; `None`: unknown, decoded iff
+    /// [`Exchange::decodes`].
+    pub decoded: Option<bool>,
+}
+
+/// `Content-Length` the delivered body must match: one valid value, no
+/// `Transfer-Encoding`, a status that carries a body.
+fn expected_len(status: StatusCode, headers: &HeaderMap) -> Option<u64> {
+    if status.is_informational()
+        || status == StatusCode::NO_CONTENT
+        || status == StatusCode::NOT_MODIFIED
+        || headers.contains_key(http::header::TRANSFER_ENCODING)
+    {
+        return None;
+    }
+    let mut values = headers.get_all(http::header::CONTENT_LENGTH).iter();
+    let first = values.next()?;
+    if values.any(|v| v != first) {
+        return None;
+    }
+    let v = first.as_bytes();
+    if v.is_empty() || v.len() > 19 || !v.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    Some(v.iter().fold(0u64, |n, &d| n * 10 + u64::from(d - b'0')))
+}
+
 /// Response head delivery.
 #[derive(Default)]
 enum HeadSlot {
@@ -147,6 +208,14 @@ struct State {
     /// Consumer dropped the [`BodyStream`].
     cancelled: bool,
     control: Option<Control>,
+    /// [`HeadInfo::url`], until the core takes it.
+    url: Option<Uri>,
+    /// `Content-Length` a clean close must have delivered.
+    expected: Option<u64>,
+    /// Body bytes accepted so far.
+    received: u64,
+    /// Protocol a backend learned only after the head ([`ChunkSender::set_version`]).
+    version: Option<http::Version>,
 }
 
 impl State {
@@ -214,8 +283,21 @@ struct Shared {
     state: Mutex<State>,
     waker: AtomicWaker,
     limits: StreamLimits,
+    exchange: Exchange,
     /// Live [`ChunkSender`] clones; the last drop without close fails the stream.
     senders: AtomicUsize,
+}
+
+/// The total-deadline timer wakes the exchange itself: expiry terminates it
+/// on the timer thread, whoever (if anyone) is polling.
+impl Wake for Shared {
+    fn wake(self: Arc<Self>) {
+        self.expire();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.expire();
+    }
 }
 
 impl Shared {
@@ -237,6 +319,17 @@ impl Shared {
                 return;
             }
             paused = s.paused;
+        }
+    }
+
+    /// Total deadline passed: fail what is still open and cancel the backend.
+    fn expire(&self) {
+        let control = self
+            .lock()
+            .terminate(Some(NetError::timeout(TimeoutPhase::Total)));
+        self.waker.wake();
+        if let Some(control) = control {
+            control.cancel();
         }
     }
 
@@ -301,10 +394,32 @@ impl ChunkSender {
     }
 
     /// Deliver the final response head (once; later calls are ignored).
+    #[cfg_attr(
+        all(windows, not(test)),
+        expect(dead_code, reason = "WinHTTP and the native transport report HeadInfo")
+    )]
+    #[inline]
     pub(crate) fn respond(&self, head: Head) {
+        self.respond_with(head, HeadInfo::default());
+    }
+
+    /// [`Self::respond`] with what the stack knows beyond the head.
+    pub(crate) fn respond_with(&self, mut head: Head, info: HeadInfo) {
+        if info.decoded.unwrap_or(self.shared.exchange.decodes) {
+            crate::policy::strip_decoded(&mut head.headers);
+        }
+        // A length is checked only where it surely describes the delivered
+        // bytes: no coding left, or the stack says it did not decode.
+        let sure = info.decoded == Some(false)
+            || !head.headers.contains_key(http::header::CONTENT_ENCODING);
+        let expected = (sure && !self.shared.exchange.head_request)
+            .then(|| expected_len(head.status, &head.headers))
+            .flatten();
         let mut s = self.shared.lock();
         if matches!(s.head, HeadSlot::Pending) {
             s.head = HeadSlot::Ready(Ok(head));
+            s.url = info.url;
+            s.expected = expected;
             drop(s);
             self.shared.waker.wake();
         }
@@ -317,6 +432,17 @@ impl ChunkSender {
     )]
     pub(crate) fn head_pending(&self) -> bool {
         matches!(self.shared.lock().head, HeadSlot::Pending)
+    }
+
+    /// Report the negotiated protocol after the head (e.g. Apple task
+    /// metrics, which arrive with the end of the body); read through
+    /// [`BodyStream::version`].
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "for Apple's task metrics (not wired yet)")
+    )]
+    pub(crate) fn set_version(&self, version: http::Version) {
+        self.shared.lock().version = Some(version);
     }
 
     /// Queue an owned chunk (large chunks pass through zero-copy).
@@ -377,6 +503,7 @@ impl ChunkSender {
             } else {
                 append(&mut s);
                 s.buffered += len;
+                s.received += len as u64;
                 let pause = (high > 0 && !s.paused && s.buffered >= high)
                     .then(|| {
                         s.paused = true;
@@ -408,9 +535,19 @@ impl ChunkSender {
         drop(control);
     }
 
-    /// Clean end-of-stream.
+    /// Clean end-of-stream; a body shorter or longer than its
+    /// `Content-Length` fails instead.
     pub(crate) fn close(&self) {
-        let control = self.shared.lock().terminate(None);
+        let control = {
+            let mut s = self.shared.lock();
+            let err = s.expected.filter(|&want| s.received != want).map(|want| {
+                NetError::Protocol(format!(
+                    "response body ended after {} of {want} bytes (Content-Length)",
+                    s.received
+                ))
+            });
+            s.terminate(err)
+        };
         self.shared.waker.wake();
         drop(control);
     }
@@ -440,8 +577,8 @@ impl ChunkSender {
 /// Dropping it before the end cancels the underlying transfer.
 pub struct BodyStream {
     shared: Arc<Shared>,
-    /// Total deadline ([`crate::Timeouts::total`]); expiry fails the stream
-    /// and cancels the transfer.
+    /// Total deadline ([`crate::Timeouts::total`]), registered with the
+    /// exchange as its waker; dropped (unregistered) at the end.
     deadline: Option<rt::Sleep>,
 }
 
@@ -463,10 +600,15 @@ impl BodyStream {
     }
 
     pub(crate) fn pair_with(limits: StreamLimits) -> (ChunkSender, Self) {
+        Self::pair_for(limits, Exchange::default())
+    }
+
+    pub(crate) fn pair_for(limits: StreamLimits, exchange: Exchange) -> (ChunkSender, Self) {
         let shared = Arc::new(Shared {
             state: Mutex::new(State::default()),
             waker: AtomicWaker::new(),
             limits,
+            exchange,
             senders: AtomicUsize::new(1),
         });
         (
@@ -480,52 +622,74 @@ impl BodyStream {
         )
     }
 
-    /// Fail with [`TimeoutPhase::Total`] (and cancel the transfer) at `at`.
+    /// Fail with [`TimeoutPhase::Total`] (and cancel the transfer) at `at`,
+    /// whether or not anyone polls: the timer wakes the exchange itself.
     pub(crate) fn set_deadline(&mut self, at: Instant) {
-        self.deadline = Some(rt::sleep_until(at));
+        let mut sleep = rt::sleep_until(at);
+        let waker = Waker::from(Arc::clone(&self.shared));
+        if Pin::new(&mut sleep)
+            .poll(&mut Context::from_waker(&waker))
+            .is_ready()
+        {
+            self.shared.expire();
+        } else {
+            self.deadline = Some(sleep);
+        }
     }
 
     /// Await the response head.
     pub(crate) fn poll_head(&mut self, cx: &mut Context<'_>) -> Poll<Result<Head, NetError>> {
-        loop {
-            let mut s = self.shared.lock();
-            match std::mem::take(&mut s.head) {
-                HeadSlot::Ready(head) => {
-                    s.head = HeadSlot::Taken;
-                    return Poll::Ready(head);
-                }
-                HeadSlot::Taken => {
-                    s.head = HeadSlot::Taken;
-                    return Poll::Ready(Err(NetError::Cancelled));
-                }
-                HeadSlot::Pending => {}
+        let mut s = self.shared.lock();
+        match std::mem::take(&mut s.head) {
+            HeadSlot::Ready(head) => {
+                s.head = HeadSlot::Taken;
+                Poll::Ready(head)
             }
-            // Registered under the lock: `respond` after this point wakes us.
-            self.shared.waker.register(cx.waker());
-            drop(s);
-            if !self.poll_deadline(cx) {
-                return Poll::Pending;
+            HeadSlot::Taken => {
+                s.head = HeadSlot::Taken;
+                Poll::Ready(Err(NetError::Cancelled))
+            }
+            HeadSlot::Pending => {
+                // Registered under the lock: `respond` after this point wakes us.
+                self.shared.waker.register(cx.waker());
+                Poll::Pending
             }
         }
     }
 
-    /// `true` when the deadline fired (the stream is now terminated).
-    fn poll_deadline(&mut self, cx: &mut Context<'_>) -> bool {
-        let Some(sleep) = &mut self.deadline else {
-            return false;
-        };
-        if Pin::new(sleep).poll(cx).is_pending() {
-            return false;
-        }
+    /// The effective response URL the backend reported ([`HeadInfo::url`]).
+    pub(crate) fn take_url(&mut self) -> Option<Uri> {
+        self.shared.lock().url.take()
+    }
+
+    /// Stop the exchange now, as dropping the stream does: free buffered
+    /// bytes and cancel the backend unless it already finished.
+    pub(crate) fn cancel(&mut self) {
         self.deadline = None;
-        let control = self
-            .shared
-            .lock()
-            .terminate(Some(NetError::timeout(TimeoutPhase::Total)));
+        let control = {
+            let mut s = self.shared.lock();
+            s.cancelled = true;
+            // Free buffered memory now, not when the backend lets go.
+            s.ready = VecDeque::new();
+            s.tip = BytesMut::new();
+            s.buffered = 0;
+            let was_open = !s.closed;
+            s.terminate(None).filter(|_| was_open)
+        };
         if let Some(control) = control {
             control.cancel();
         }
-        true
+    }
+
+    /// Protocol the stack reported after the head (Apple: once the body
+    /// ended); [`crate::Response::version`] carries the head's own report.
+    pub fn version(&self) -> Option<http::Version> {
+        self.shared.lock().version
+    }
+
+    /// Next chunk (`None` at the end), without a `Stream` combinator crate.
+    pub async fn next_chunk(&mut self) -> Option<Result<Bytes, NetError>> {
+        std::future::poll_fn(|cx| Pin::new(&mut *self).poll_next(cx)).await
     }
 
     /// An already-finished empty body.
@@ -544,10 +708,7 @@ impl Stream for BodyStream {
         let shared = Arc::clone(&this.shared);
         let low = shared.low_water();
         let mut s = shared.lock();
-        let item = loop {
-            if let Some(item) = s.pop() {
-                break item;
-            }
+        let Some(item) = s.pop() else {
             if s.closed {
                 drop(s);
                 this.deadline = None;
@@ -555,11 +716,7 @@ impl Stream for BodyStream {
             }
             // Registered under the lock: a push after this point wakes us.
             shared.waker.register(cx.waker());
-            drop(s);
-            if !this.poll_deadline(cx) {
-                return Poll::Pending;
-            }
-            s = shared.lock();
+            return Poll::Pending;
         };
         let mut resume = None;
         if let Ok(b) = &item {
@@ -585,19 +742,7 @@ impl Stream for BodyStream {
 
 impl Drop for BodyStream {
     fn drop(&mut self) {
-        let control = {
-            let mut s = self.shared.lock();
-            s.cancelled = true;
-            // Free buffered memory now, not when the backend lets go.
-            s.ready = VecDeque::new();
-            s.tip = BytesMut::new();
-            s.buffered = 0;
-            let was_open = !s.closed;
-            s.terminate(None).filter(|_| was_open)
-        };
-        if let Some(control) = control {
-            control.cancel();
-        }
+        self.cancel();
     }
 }
 
@@ -824,6 +969,156 @@ mod tests {
             }))
         ));
         assert_eq!(p.cancels.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn deadline_fires_without_polling() {
+        let (tx, mut rx) = BodyStream::pair();
+        let p = probe(&tx);
+        tx.respond(Head::new(200, http::HeaderMap::new(), None).unwrap());
+        tx.push_slice(b"queued");
+        rx.set_deadline(Instant::now() + std::time::Duration::from_millis(20));
+        let t0 = Instant::now();
+        while p.cancels.load(Ordering::SeqCst) == 0 {
+            assert!(t0.elapsed().as_secs() < 5, "deadline never fired");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(tx.is_closed());
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(matches!(rx.poll_head(&mut cx), Poll::Ready(Ok(_))));
+        assert!(matches!(poll(&mut rx), Poll::Ready(Some(Ok(b))) if b.as_ref() == b"queued"));
+        assert!(matches!(
+            poll(&mut rx),
+            Poll::Ready(Some(Err(NetError::Timeout {
+                phase: TimeoutPhase::Total
+            })))
+        ));
+    }
+
+    #[test]
+    fn completed_body_outlives_deadline() {
+        let (tx, mut rx) = BodyStream::pair();
+        let p = probe(&tx);
+        tx.respond(Head::new(200, http::HeaderMap::new(), None).unwrap());
+        tx.push_slice(b"all");
+        tx.close();
+        rx.set_deadline(Instant::now());
+        assert_eq!(p.cancels.load(Ordering::SeqCst), 0);
+        assert!(matches!(poll(&mut rx), Poll::Ready(Some(Ok(b))) if b.as_ref() == b"all"));
+        assert!(matches!(poll(&mut rx), Poll::Ready(None)));
+    }
+
+    fn head_with(status: u16, headers: &[(&'static str, &'static str)]) -> Head {
+        let mut map = http::HeaderMap::new();
+        for (n, v) in headers {
+            map.append(*n, http::HeaderValue::from_static(v));
+        }
+        Head::new(status, map, None).unwrap()
+    }
+
+    #[test]
+    fn content_length_mismatch_fails_close() {
+        let cl = [("content-length", "4")];
+        let (tx, mut rx) = BodyStream::pair();
+        tx.respond(head_with(200, &cl));
+        tx.push_slice(b"ab");
+        tx.close();
+        assert!(matches!(poll(&mut rx), Poll::Ready(Some(Ok(_)))));
+        assert!(matches!(
+            poll(&mut rx),
+            Poll::Ready(Some(Err(NetError::Protocol(_))))
+        ));
+
+        let (tx, mut rx) = BodyStream::pair();
+        tx.respond(head_with(200, &cl));
+        tx.push_slice(b"abcd");
+        tx.close();
+        assert!(matches!(poll(&mut rx), Poll::Ready(Some(Ok(_)))));
+        assert!(matches!(poll(&mut rx), Poll::Ready(None)));
+
+        // No body expected: HEAD, 204 / 304, chunked framing.
+        let head = Exchange {
+            head_request: true,
+            decodes: false,
+        };
+        for (exchange, status, headers) in [
+            (head, 200, &cl[..]),
+            (Exchange::default(), 304, &cl[..]),
+            (
+                Exchange::default(),
+                200,
+                &[("content-length", "4"), ("transfer-encoding", "chunked")][..],
+            ),
+        ] {
+            let (tx, mut rx) = BodyStream::pair_for(StreamLimits::default(), exchange);
+            tx.respond(head_with(status, headers));
+            tx.close();
+            assert!(matches!(poll(&mut rx), Poll::Ready(None)), "{status}");
+        }
+    }
+
+    #[test]
+    fn decoded_headers_follow_head_info() {
+        let enc = [("content-encoding", "gzip"), ("content-length", "9")];
+        let decodes = Exchange {
+            head_request: false,
+            decodes: true,
+        };
+        let mut cx = Context::from_waker(Waker::noop());
+        // Unknown → as requested: stripped, no length check.
+        let (tx, mut rx) = BodyStream::pair_for(StreamLimits::default(), decodes);
+        tx.respond(head_with(200, &enc));
+        tx.push_slice(b"decoded body");
+        tx.close();
+        let Poll::Ready(Ok(h)) = rx.poll_head(&mut cx) else {
+            panic!("head")
+        };
+        assert!(h.headers.is_empty(), "{:?}", h.headers);
+        assert!(matches!(poll(&mut rx), Poll::Ready(Some(Ok(_)))));
+        assert!(matches!(poll(&mut rx), Poll::Ready(None)));
+        // The stack says it did not decode: headers stand and are checked.
+        let (tx, mut rx) = BodyStream::pair_for(StreamLimits::default(), decodes);
+        let url: Uri = "https://b.example/next".parse().unwrap();
+        tx.respond_with(
+            head_with(200, &enc),
+            HeadInfo {
+                url: Some(url.clone()),
+                decoded: Some(false),
+            },
+        );
+        let Poll::Ready(Ok(h)) = rx.poll_head(&mut cx) else {
+            panic!("head")
+        };
+        assert_eq!(h.headers.len(), 2);
+        assert_eq!(rx.take_url(), Some(url));
+        // Unknown and not stripped: the length may describe the wire, so it
+        // is not checked.
+        let (tx, mut rx) = BodyStream::pair();
+        tx.respond(head_with(200, &enc));
+        tx.push_slice(b"x");
+        tx.close();
+        assert!(matches!(poll(&mut rx), Poll::Ready(Some(Ok(_)))));
+        assert!(matches!(poll(&mut rx), Poll::Ready(None)));
+    }
+
+    #[test]
+    fn cancel_releases_backend_now() {
+        let (tx, mut rx) = BodyStream::pair();
+        let p = probe(&tx);
+        tx.push_slice(b"x");
+        rx.cancel();
+        assert_eq!(p.cancels.load(Ordering::SeqCst), 1);
+        assert!(matches!(poll(&mut rx), Poll::Ready(None)));
+        drop(rx);
+        assert_eq!(p.cancels.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn late_version_is_readable() {
+        let (tx, rx) = BodyStream::pair();
+        assert_eq!(rx.version(), None);
+        tx.set_version(http::Version::HTTP_3);
+        assert_eq!(rx.version(), Some(http::Version::HTTP_3));
     }
 
     #[test]

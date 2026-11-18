@@ -52,7 +52,7 @@ fn ok_server() -> u16 {
 fn proxy_cache_fails_over_and_resolves() {
     use super::proxy::{Hop, Route};
     let port = ok_server();
-    let c = Client::builder()
+    let c = builder()
         .proxy_resolution(crate::ProxyResolution::PerOrigin)
         .timeout(Duration::from_secs(30))
         .build()
@@ -126,8 +126,19 @@ fn wait_zero(counter: &AtomicUsize, what: &str) {
     }
 }
 
+/// Builder for live tests: `NET_TEST_TRANSPORT=native` runs them on the
+/// native transport instead of `WinHTTP`.
+fn builder() -> crate::ClientOptions {
+    let b = Client::builder();
+    if std::env::var("NET_TEST_TRANSPORT").is_ok_and(|v| v == "native") {
+        b.windows_transport(crate::Transport::Native)
+    } else {
+        b
+    }
+}
+
 fn client() -> Client {
-    Client::builder()
+    builder()
         .timeout(Duration::from_secs(30))
         .build()
         .expect("client")
@@ -235,7 +246,7 @@ fn live_total_timeout() {
 #[ignore = "network"]
 fn live_idle_timeout() {
     let _g = serial();
-    let c = Client::builder()
+    let c = builder()
         .idle_timeout(Duration::from_secs(2))
         .build()
         .expect("client");
@@ -284,7 +295,7 @@ a",
         std::thread::sleep(Duration::from_secs(35));
         s.write_all(b"b").expect("tail");
     });
-    let c = Client::builder()
+    let c = builder()
         .proxy(crate::ProxyOptions::None)
         .build()
         .expect("client");
@@ -380,7 +391,7 @@ fn live_redirect_policy() {
 #[ignore = "network"]
 fn live_http3_after_alt_svc() {
     let _g = serial();
-    let c = Client::builder()
+    let c = builder()
         .http_version(HttpVersionPref::Auto)
         .build()
         .expect("client");
@@ -457,7 +468,7 @@ fn live_streaming_cancel_frees_transfer() {
 #[ignore = "network"]
 fn live_backpressure_full_download() {
     let _g = serial();
-    let c = Client::builder()
+    let c = builder()
         .body_high_water(64 * 1024)
         .body_low_water(16 * 1024)
         .build()
@@ -547,9 +558,11 @@ fn live_websocket_echo() {
             .expect("connect");
         {
             let mut r = pin!(ws.recv());
-            let _ = poll_fn(|cx| Poll::Ready(r.as_mut().poll(cx))).await;
-            std::thread::sleep(Duration::from_millis(300));
-            let _ = poll_fn(|cx| Poll::Ready(r.as_mut().poll(cx))).await;
+            // The native transport may already hold the server's greeting.
+            if poll_fn(|cx| Poll::Ready(r.as_mut().poll(cx).is_pending())).await {
+                std::thread::sleep(Duration::from_millis(300));
+                let _ = poll_fn(|cx| Poll::Ready(r.as_mut().poll(cx))).await;
+            }
         }
         drop(ws);
         wait_zero(&LIVE_WS, "websocket after drop with pending recv");
@@ -701,7 +714,7 @@ fn ws_echo_server() -> u16 {
 fn loopback_websocket_echo() {
     let _g = serial();
     let port = ws_echo_server();
-    let c = Client::builder()
+    let c = builder()
         .proxy(crate::ProxyOptions::None)
         .timeout(Duration::from_secs(30))
         .build()
@@ -748,4 +761,578 @@ fn loopback_websocket_echo() {
         );
     });
     wait_zero(&LIVE_WS, "websocket after close");
+}
+
+// —— loopback HTTP/1.x fixtures ——————————————————————————————————————————————
+
+/// One step of a scripted response.
+#[derive(Clone, Copy)]
+enum Step {
+    Write(&'static [u8]),
+    Sleep(u64),
+    /// Keep the connection until the client closes it (recorded in
+    /// [`Seen::closed_after_ms`]).
+    Hold,
+}
+
+/// What a [`script_server`] saw.
+#[derive(Default)]
+struct Seen {
+    /// Requests whose head was read.
+    requests: AtomicUsize,
+    /// Per connection: ms from accept until the client closed (EOF / reset).
+    closed_after_ms: Mutex<Vec<u128>>,
+}
+
+/// Loopback server: each connection reads one request head, plays
+/// `script`, then closes (unless the script holds it).
+fn script_server(script: &'static [Step]) -> (u16, Arc<Seen>) {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let seen = Arc::new(Seen::default());
+    let s = Arc::clone(&seen);
+    std::thread::spawn(move || {
+        for mut conn in listener.incoming().flatten() {
+            let s = Arc::clone(&s);
+            std::thread::spawn(move || {
+                let t0 = Instant::now();
+                let mut head = Vec::new();
+                let mut byte = [0u8];
+                while !head.ends_with(b"\r\n\r\n") {
+                    if !conn.read(&mut byte).is_ok_and(|n| n == 1) {
+                        return;
+                    }
+                    head.push(byte[0]);
+                }
+                s.requests.fetch_add(1, Ordering::SeqCst);
+                for step in script {
+                    match *step {
+                        Step::Write(b) => {
+                            if conn.write_all(b).is_err() {
+                                break;
+                            }
+                        }
+                        Step::Sleep(ms) => std::thread::sleep(Duration::from_millis(ms)),
+                        Step::Hold => {
+                            let mut sink = [0u8; 256];
+                            while conn.read(&mut sink).is_ok_and(|n| n > 0) {}
+                            s.closed_after_ms
+                                .lock()
+                                .expect("seen")
+                                .push(t0.elapsed().as_millis());
+                        }
+                    }
+                }
+            });
+        }
+    });
+    (port, seen)
+}
+
+fn loopback() -> Client {
+    builder()
+        .proxy(crate::ProxyOptions::None)
+        .timeout(Duration::from_secs(30))
+        .build()
+        .expect("client")
+}
+
+async fn drain(body: &mut crate::BodyStream) -> (usize, Option<NetError>) {
+    let mut n = 0;
+    while let Some(chunk) = next(body).await {
+        match chunk {
+            Ok(b) => n += b.len(),
+            Err(e) => return (n, Some(e)),
+        }
+    }
+    (n, None)
+}
+
+/// `gzip` of `hello` (one stored deflate block).
+const GZIP_HELLO: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 28\r\nConnection: close\r\n\r\n\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\xff\x01\x05\x00\xfa\xffhello\x86\xa6\x10\x36\x05\x00\x00\x00";
+
+#[test]
+fn loopback_decoded_headers_describe_delivered_bytes() {
+    static GZ: &[Step] = &[Step::Write(GZIP_HELLO)];
+    // An encoding WinHTTP does not decode stays labelled, with its length.
+    static BR: &[Step] = &[Step::Write(
+        b"HTTP/1.0 200 OK\r\nContent-Encoding: br\r\nContent-Length: 3\r\n\r\nabc",
+    )];
+    let _g = serial();
+    let (port, _) = script_server(GZ);
+    let c = loopback();
+    block_on(async {
+        let r = c
+            .send(Request::get(format!("http://127.0.0.1:{port}/gz")))
+            .await
+            .expect("gzip");
+        eprintln!("gzip headers: {:?}", r.headers);
+        assert!(
+            !r.headers.contains_key("content-encoding"),
+            "{:?}",
+            r.headers
+        );
+        assert!(!r.headers.contains_key("content-length"), "{:?}", r.headers);
+        assert_eq!(text(r).await, "hello");
+    });
+    let (port, _) = script_server(BR);
+    block_on(async {
+        let r = c
+            .send(Request::get(format!("http://127.0.0.1:{port}/br")))
+            .await
+            .expect("br");
+        eprintln!("br: {:?} {:?}", r.version, r.headers);
+        assert_eq!(r.version, Some(Version::HTTP_10));
+        assert_eq!(
+            r.headers
+                .get("content-encoding")
+                .map(crate::HeaderValue::as_bytes),
+            Some(&b"br"[..])
+        );
+        assert_eq!(
+            r.headers
+                .get("content-length")
+                .map(crate::HeaderValue::as_bytes),
+            Some(&b"3"[..])
+        );
+        assert_eq!(text(r).await, "abc");
+    });
+    wait_zero(&LIVE_TRANSFERS, "transfers");
+}
+
+#[test]
+fn loopback_truncated_body_is_an_error() {
+    static SHORT: &[Step] = &[Step::Write(
+        b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nab",
+    )];
+    static CHUNKED: &[Step] = &[Step::Write(
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n2\r\nab\r\n",
+    )];
+    // HEAD carries no body whatever Content-Length says.
+    static HEAD: &[Step] = &[
+        Step::Write(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n"),
+        Step::Hold,
+    ];
+    let _g = serial();
+    let c = loopback();
+    for (what, script) in [("content-length", SHORT), ("chunked", CHUNKED)] {
+        let (port, _) = script_server(script);
+        let (n, err) = block_on(async {
+            let r = c
+                .send(Request::get(format!("http://127.0.0.1:{port}/")))
+                .await
+                .expect("head");
+            drain(&mut r.into_body()).await
+        });
+        eprintln!("{what}: {n} bytes, {err:?}");
+        assert!(n <= 2, "{what}");
+        assert!(err.is_some(), "{what}: premature close must fail the body");
+    }
+    let (port, _) = script_server(HEAD);
+    block_on(async {
+        let r = c
+            .send(Request::new(
+                crate::Method::HEAD,
+                format!("http://127.0.0.1:{port}/"),
+            ))
+            .await
+            .expect("head");
+        assert_eq!(drain(&mut r.into_body()).await, (0, None));
+    });
+    wait_zero(&LIVE_TRANSFERS, "transfers");
+}
+
+#[test]
+fn loopback_total_deadline_cancels_without_polling() {
+    static STALL: &[Step] = &[
+        Step::Write(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nab"),
+        Step::Hold,
+    ];
+    let _g = serial();
+    let (port, seen) = script_server(STALL);
+    let c = loopback();
+    let r = block_on(
+        c.send(
+            Request::get(format!("http://127.0.0.1:{port}/"))
+                .options(RequestOptions::new().timeout(Duration::from_millis(500))),
+        ),
+    )
+    .expect("head");
+    // Nobody polls the body: the deadline alone must cancel the transfer.
+    let t0 = Instant::now();
+    while seen.closed_after_ms.lock().expect("seen").is_empty() {
+        assert!(t0.elapsed() < Duration::from_secs(5), "transfer still open");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let closed = seen.closed_after_ms.lock().expect("seen")[0];
+    eprintln!("closed after {closed} ms");
+    assert!(closed < 2_000, "{closed} ms");
+    // Whatever was queued (here nothing: the bulk read was still waiting
+    // to fill), then the timeout.
+    let mut body = r.into_body();
+    let (n, err) = block_on(drain(&mut body));
+    eprintln!("after the deadline: {n} bytes, {err:?}");
+    assert!(n <= 2);
+    assert_eq!(err, Some(NetError::timeout(TimeoutPhase::Total)));
+    wait_zero(&LIVE_TRANSFERS, "transfers");
+}
+
+#[test]
+fn loopback_quiet_sse_event_is_delivered_immediately() {
+    static SSE: &[Step] = &[
+        Step::Write(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n9\r\ndata: x\n\n\r\n",
+        ),
+        Step::Sleep(1_500),
+        Step::Write(b"0\r\n\r\n"),
+    ];
+    let _g = serial();
+    let (port, _) = script_server(SSE);
+    let c = loopback();
+    let t0 = Instant::now();
+    let first = block_on(async {
+        let r = c
+            .send(Request::get(format!("http://127.0.0.1:{port}/sse")))
+            .await
+            .expect("head");
+        let mut events = r.events();
+        let ev = poll_fn(|cx| Pin::new(&mut events).poll_next(cx)).await;
+        let at = t0.elapsed();
+        assert_eq!(
+            ev.expect("event").expect("ok").data_str().expect("utf8"),
+            "x"
+        );
+        at
+    });
+    eprintln!("first SSE event after {first:?}");
+    assert!(first < Duration::from_millis(1_000), "{first:?}");
+    wait_zero(&LIVE_TRANSFERS, "transfers");
+}
+
+/// Abort a loopback connection with a TCP reset (linger 0).
+fn reset(conn: std::net::TcpStream) {
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Networking::WinSock::{LINGER, SO_LINGER, SOL_SOCKET, setsockopt};
+    let linger = LINGER {
+        l_onoff: 1,
+        l_linger: 0,
+    };
+    // SAFETY: live socket; `linger` is valid for the call.
+    unsafe {
+        setsockopt(
+            conn.as_raw_socket() as usize,
+            SOL_SOCKET,
+            SO_LINGER,
+            (&raw const linger).cast(),
+            size_of::<LINGER>() as i32,
+        )
+    };
+    drop(conn);
+}
+
+/// One-shot fake proxy: reads a request head, optionally sends `reply`,
+/// then resets the connection. Counts requests.
+fn resetting_proxy(reply: &'static [u8]) -> (u16, Arc<AtomicUsize>) {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let count = Arc::new(AtomicUsize::new(0));
+    let n = Arc::clone(&count);
+    std::thread::spawn(move || {
+        for mut conn in listener.incoming().flatten() {
+            let mut head = Vec::new();
+            let mut byte = [0u8];
+            while !head.ends_with(b"\r\n\r\n") && conn.read(&mut byte).is_ok_and(|n| n == 1) {
+                head.push(byte[0]);
+            }
+            n.fetch_add(1, Ordering::SeqCst);
+            let _ = conn.write_all(reply);
+            std::thread::sleep(Duration::from_millis(100));
+            reset(conn);
+        }
+    });
+    (port, count)
+}
+
+fn per_origin_client() -> Client {
+    builder()
+        .proxy_resolution(crate::ProxyResolution::PerOrigin)
+        .timeout(Duration::from_secs(30))
+        .build()
+        .expect("client")
+}
+
+fn proxy_hop(port: u16) -> super::proxy::Hop {
+    super::proxy::Hop::Proxy(
+        super::ffi::wide(&format!("http://127.0.0.1:{port}")).into_boxed_slice(),
+    )
+}
+
+/// A response whose body breaks after its head was delivered is never
+/// replayed on the next proxy hop (no splice, no second request).
+#[test]
+fn proxy_failover_stops_once_the_head_is_out() {
+    use super::proxy::Route;
+    static OK: &[Step] = &[Step::Write(
+        b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\n0123456789",
+    )];
+    let _g = serial();
+    let (first, first_n) = resetting_proxy(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nab");
+    let (second, second_seen) = script_server(OK);
+    let c = per_origin_client();
+    let cache = c
+        .inner
+        .backend
+        .session()
+        .expect("session")
+        .proxies
+        .as_ref()
+        .expect("cache");
+    let url = "http://net-failover.invalid/";
+    let origin = Origin::of(&url.parse().expect("uri")).expect("origin");
+    cache.seed(
+        &origin,
+        Route::new(vec![proxy_hop(first), proxy_hop(second)]),
+    );
+    let (n, err) = block_on(async {
+        let r = c.send(Request::get(url)).await.expect("head");
+        drain(&mut r.into_body()).await
+    });
+    eprintln!("after reset: {n} bytes, {err:?}");
+    assert_eq!(n, 2, "only the first response's bytes");
+    assert!(err.is_some());
+    assert_eq!(first_n.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        second_seen.requests.load(Ordering::SeqCst),
+        0,
+        "not replayed"
+    );
+    wait_zero(&LIVE_TRANSFERS, "transfers");
+}
+
+/// A connection reset before any response: an idempotent GET moves to the
+/// next hop, a POST (it may have run) does not.
+#[test]
+fn proxy_failover_replays_only_idempotent_requests() {
+    use super::proxy::Route;
+    static OK: &[Step] = &[Step::Write(
+        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+    )];
+    let _g = serial();
+    let c = per_origin_client();
+    let cache = c
+        .inner
+        .backend
+        .session()
+        .expect("session")
+        .proxies
+        .as_ref()
+        .expect("cache");
+    for (method, replayed) in [(crate::Method::POST, 0), (crate::Method::GET, 1)] {
+        let (first, first_n) = resetting_proxy(b"");
+        let (second, second_seen) = script_server(OK);
+        let url = format!("http://net-replay-{method}.invalid/").to_ascii_lowercase();
+        let origin = Origin::of(&url.parse().expect("uri")).expect("origin");
+        cache.seed(
+            &origin,
+            Route::new(vec![proxy_hop(first), proxy_hop(second)]),
+        );
+        let r = block_on(c.send(Request::new(method.clone(), url).body("payload")));
+        eprintln!("{method}: {:?}", r.as_ref().map(|r| r.status));
+        assert_eq!(first_n.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            second_seen.requests.load(Ordering::SeqCst),
+            replayed,
+            "{method}"
+        );
+        assert_eq!(r.is_ok(), replayed == 1, "{method}: {r:?}");
+    }
+    wait_zero(&LIVE_TRANSFERS, "transfers");
+}
+
+/// Per-origin proxy mode follows redirects itself, so the next origin's
+/// own route applies (`.invalid` resolves only through its proxy).
+#[test]
+fn per_origin_redirect_uses_the_next_origins_route() {
+    use super::proxy::{Hop, Route};
+    static REDIRECT: &[Step] = &[Step::Write(
+        b"HTTP/1.1 302 Found\r\nLocation: http://net-redirect-b.invalid/next\r\nContent-Length: 0\r\n\r\n",
+    )];
+    static OK: &[Step] = &[Step::Write(
+        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+    )];
+    let _g = serial();
+    let (a, _) = script_server(REDIRECT);
+    let (proxy_b, seen_b) = script_server(OK);
+    let c = per_origin_client();
+    let cache = c
+        .inner
+        .backend
+        .session()
+        .expect("session")
+        .proxies
+        .as_ref()
+        .expect("cache");
+    let a_url = format!("http://127.0.0.1:{a}/start");
+    let o = |u: &str| Origin::of(&u.parse().expect("uri")).expect("origin");
+    cache.seed(&o(&a_url), Route::new(vec![Hop::Direct]));
+    cache.seed(
+        &o("http://net-redirect-b.invalid/"),
+        Route::new(vec![proxy_hop(proxy_b)]),
+    );
+    block_on(async {
+        let r = c
+            .send(Request::get(&a_url).header("authorization", "Bearer x"))
+            .await
+            .expect("redirected");
+        assert_eq!(r.status, 200);
+        assert_eq!(text(r).await, "ok");
+    });
+    assert_eq!(seen_b.requests.load(Ordering::SeqCst), 1);
+    // Bounded like native following.
+    let max0 = RequestOptions::new().redirects(Redirects { max: 0 });
+    let r = block_on(c.send(Request::get(&a_url).options(max0))).expect("3xx returned");
+    assert_eq!(r.status, 302);
+    drop(r);
+    wait_zero(&LIVE_TRANSFERS, "transfers");
+}
+
+/// The head reports where `WinHTTP`'s own redirects ended (Alt-Svc is
+/// learned against that origin).
+#[test]
+fn native_redirect_reports_effective_url() {
+    use crate::reactor::BodyStream;
+    static OK: &[Step] = &[Step::Write(
+        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+    )];
+    let _g = serial();
+    let (b, _) = script_server(OK);
+    let redirect: &'static [u8] = format!(
+        "HTTP/1.1 301 Moved\r\nLocation: http://127.0.0.1:{b}/final\r\nContent-Length: 0\r\n\r\n"
+    )
+    .into_bytes()
+    .leak();
+    let script: &'static [Step] = vec![Step::Write(redirect)].leak();
+    let (a, _) = script_server(script);
+    let c = loopback();
+    let session = c.inner.backend.session().expect("session");
+    let prepared = c
+        .prepare(
+            Request::get(format!("http://127.0.0.1:{a}/")),
+            crate::Kind::Http,
+        )
+        .expect("prepared");
+    let (tx, mut body) = BodyStream::pair();
+    super::transfer::start(session, &c.inner.options, prepared, tx, None).expect("start");
+    let head = block_on(poll_fn(|cx| body.poll_head(cx))).expect("head");
+    assert_eq!(head.status, 200);
+    assert_eq!(
+        body.take_url().map(|u| u.to_string()),
+        Some(format!("http://127.0.0.1:{b}/final"))
+    );
+    drop(body);
+    wait_zero(&LIVE_TRANSFERS, "transfers");
+}
+
+/// A server that stops reading a large upload: the send stalls on an
+/// established connection, which is an idle timeout, not a connect one.
+#[test]
+fn stalled_upload_times_out_as_idle() {
+    use std::io::Read;
+    let _g = serial();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    std::thread::spawn(move || {
+        let (mut conn, _) = listener.accept().expect("accept");
+        let mut buf = [0u8; 1024];
+        let _ = conn.read(&mut buf);
+        std::thread::sleep(Duration::from_secs(10));
+    });
+    let c = builder()
+        .proxy(crate::ProxyOptions::None)
+        .idle_timeout(Duration::from_millis(1_000))
+        .build()
+        .expect("client");
+    let t0 = Instant::now();
+    let r = block_on(
+        c.send(Request::post(format!("http://127.0.0.1:{port}/up")).body(vec![0u8; 256 << 20])),
+    );
+    eprintln!(
+        "stalled upload: {:?} after {:?}",
+        r.as_ref().map(|r| r.status),
+        t0.elapsed()
+    );
+    assert!(
+        matches!(
+            r,
+            Err(NetError::Timeout {
+                phase: TimeoutPhase::Idle
+            })
+        ),
+        "{r:?}"
+    );
+    wait_zero(&LIVE_TRANSFERS, "transfers");
+}
+
+#[test]
+fn loopback_websocket_close_overlaps_pending_receive() {
+    let _g = serial();
+    let port = ws_echo_server();
+    let c = loopback();
+    block_on(async {
+        let ws = c
+            .connect_ws(Request::get(format!("ws://127.0.0.1:{port}/")))
+            .await
+            .expect("connect");
+        let mut recv = pin!(ws.recv());
+        assert!(poll_fn(|cx| Poll::Ready(recv.as_mut().poll(cx).is_pending())).await);
+        // A receive is in flight: close goes out on the send lane anyway.
+        ws.close(1000, "bye").await.expect("close");
+        assert_eq!(
+            recv.await.expect("close frame"),
+            WsMessage::Close(Some((1000, "bye".into())))
+        );
+    });
+    wait_zero(&LIVE_WS, "websocket after close");
+}
+
+#[test]
+fn loopback_websocket_message_cap_and_cancelled_waiters() {
+    let _g = serial();
+    let port = ws_echo_server();
+    let c = builder()
+        .proxy(crate::ProxyOptions::None)
+        .max_ws_message(1_000)
+        .build()
+        .expect("client");
+    block_on(async {
+        let ws = c
+            .connect_ws(Request::get(format!("ws://127.0.0.1:{port}/")))
+            .await
+            .expect("connect");
+        // A cancelled receive leaves no waiter behind.
+        {
+            let mut recv = pin!(ws.recv());
+            assert!(poll_fn(|cx| Poll::Ready(recv.as_mut().poll(cx).is_pending())).await);
+            assert_eq!(ws.inner.waiting(), 1);
+        }
+        assert_eq!(ws.inner.waiting(), 0, "cancelled waiter unregistered");
+        ws.send(WsMessage::binary(vec![1u8; 1_000]))
+            .await
+            .expect("send");
+        assert_eq!(
+            ws.recv()
+                .await
+                .expect("at the cap")
+                .payload()
+                .map(Bytes::len),
+            Some(1_000)
+        );
+        ws.send(WsMessage::binary(vec![2u8; 5_000]))
+            .await
+            .expect("send");
+        assert_eq!(ws.recv().await, Err(NetError::BodyLimit(1_000)));
+    });
+    wait_zero(&LIVE_WS, "websocket after cap");
 }

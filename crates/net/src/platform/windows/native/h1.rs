@@ -1,0 +1,767 @@
+//! HTTP/1.1 client framing (RFC 9112): request encoding, response head
+//! parsing (zero-copy header values over the received bytes) and body
+//! framing (`Content-Length`, chunked, read-until-close). Pure functions
+//! over byte slices: malformed input is an error, never a panic.
+
+use bytes::Bytes;
+use http::{HeaderMap, HeaderName, HeaderValue, Method, Version, header};
+
+use crate::error::NetError;
+
+/// Largest response head accepted (`WinHTTP`'s default limit is 64 KiB).
+pub(crate) const MAX_HEAD: usize = 64 * 1024;
+/// Most header fields in one head.
+const MAX_HEADERS: usize = 256;
+/// Longest chunk-size line (size + extensions).
+const MAX_CHUNK_LINE: usize = 4 * 1024;
+/// Total trailer section bytes accepted (discarded).
+const MAX_TRAILERS: usize = 64 * 1024;
+
+fn bad(what: &str) -> NetError {
+    NetError::Protocol(format!("malformed HTTP/1.1 response: {what}"))
+}
+
+// ——————————————————————————————— request ———————————————————————————————
+
+/// Append the request head for `method` `target` to `out`. `host` is the
+/// `Host` value (used unless `headers` has one); `body_len` adds
+/// `Content-Length` (required for methods with payload semantics).
+/// Caller-supplied `Content-Length` / `Transfer-Encoding` are replaced by
+/// the actual framing.
+pub(crate) fn encode_request(
+    out: &mut Vec<u8>,
+    method: &Method,
+    target: &str,
+    host: &str,
+    headers: &HeaderMap,
+    body_len: Option<usize>,
+    accept_encoding: Option<&str>,
+) {
+    out.extend_from_slice(method.as_str().as_bytes());
+    out.push(b' ');
+    out.extend_from_slice(if target.is_empty() {
+        b"/"
+    } else {
+        target.as_bytes()
+    });
+    out.extend_from_slice(b" HTTP/1.1\r\n");
+    if !headers.contains_key(header::HOST) {
+        out.extend_from_slice(b"Host: ");
+        out.extend_from_slice(host.as_bytes());
+        out.extend_from_slice(b"\r\n");
+    }
+    for (name, value) in headers {
+        if name == header::CONTENT_LENGTH || name == header::TRANSFER_ENCODING {
+            continue;
+        }
+        out.extend_from_slice(name.as_str().as_bytes());
+        out.extend_from_slice(b": ");
+        out.extend_from_slice(value.as_bytes());
+        out.extend_from_slice(b"\r\n");
+    }
+    if let Some(v) = accept_encoding {
+        out.extend_from_slice(b"Accept-Encoding: ");
+        out.extend_from_slice(v.as_bytes());
+        out.extend_from_slice(b"\r\n");
+    }
+    let len = body_len
+        .or_else(|| matches!(*method, Method::POST | Method::PUT | Method::PATCH).then_some(0));
+    if let Some(n) = len {
+        out.extend_from_slice(b"Content-Length: ");
+        out.extend_from_slice(itoa(n as u64, &mut [0; 20]));
+        out.extend_from_slice(b"\r\n");
+    }
+    out.extend_from_slice(b"\r\n");
+}
+
+fn itoa(mut n: u64, buf: &mut [u8; 20]) -> &[u8] {
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            return &buf[i..];
+        }
+    }
+}
+
+/// `host[:port]` for the `Host` header (default port omitted, IPv6 bracketed).
+pub(crate) fn host_header(host: &str, port: u16, default_port: u16) -> String {
+    let v6 = host.contains(':');
+    let default = port == default_port;
+    let mut s = String::with_capacity(host.len() + 8);
+    if v6 {
+        s.push('[');
+    }
+    s.push_str(host);
+    if v6 {
+        s.push(']');
+    }
+    if !default {
+        s.push(':');
+        s.push_str(&port.to_string());
+    }
+    s
+}
+
+// ——————————————————————————————— response head ———————————————————————————————
+
+/// Length of the response head at the front of `buf` (through the blank
+/// line), `None` if incomplete. Accepts CRLF and bare LF line ends.
+///
+/// # Errors
+/// No complete head within [`MAX_HEAD`] bytes.
+pub(crate) fn head_len(buf: &[u8]) -> Result<Option<usize>, NetError> {
+    let mut from = 0;
+    while let Some(i) = memchr::memchr(b'\n', &buf[from..]) {
+        let at = from + i;
+        // Blank line: "\n\n" or "\n\r\n".
+        match buf.get(at + 1) {
+            Some(b'\n') => return Ok(Some(at + 2)),
+            Some(b'\r') => match buf.get(at + 2) {
+                Some(b'\n') => return Ok(Some(at + 3)),
+                Some(_) => {}
+                None => break,
+            },
+            Some(_) => {}
+            None => break,
+        }
+        from = at + 1;
+    }
+    if buf.len() > MAX_HEAD {
+        Err(bad("head too large"))
+    } else {
+        Ok(None)
+    }
+}
+
+/// A parsed response head.
+#[derive(Debug)]
+pub(crate) struct ResponseHead {
+    pub status: u16,
+    pub version: Version,
+    pub headers: HeaderMap,
+}
+
+/// Trim trailing `\r` of a line.
+fn line(l: &[u8]) -> &[u8] {
+    l.strip_suffix(b"\r").unwrap_or(l)
+}
+
+fn is_tchar(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
+}
+
+/// Parse a complete head (`head` = exactly [`head_len`] bytes). Header
+/// values are zero-copy slices of `head`.
+///
+/// # Errors
+/// [`NetError::Protocol`] for any syntax violation (obsolete line folding
+/// and whitespace before the colon are rejected, RFC 9112 §5).
+pub(crate) fn parse_head(head: &Bytes) -> Result<ResponseHead, NetError> {
+    let mut lines = head.split(|&b| b == b'\n');
+    let status_line = line(lines.next().ok_or_else(|| bad("empty"))?);
+    // "HTTP/1.x SP 3DIGIT [SP reason]"
+    let (version, rest) = match status_line {
+        [
+            b'H',
+            b'T',
+            b'T',
+            b'P',
+            b'/',
+            b'1',
+            b'.',
+            minor,
+            b' ',
+            rest @ ..,
+        ] => {
+            let v = match minor {
+                b'1' => Version::HTTP_11,
+                b'0' => Version::HTTP_10,
+                _ => return Err(bad("version")),
+            };
+            (v, rest)
+        }
+        _ => return Err(bad("status line")),
+    };
+    let status = match rest {
+        [a, b, c, tail @ ..]
+            if a.is_ascii_digit()
+                && b.is_ascii_digit()
+                && c.is_ascii_digit()
+                && (tail.is_empty() || tail[0] == b' ') =>
+        {
+            u16::from(a - b'0') * 100 + u16::from(b - b'0') * 10 + u16::from(c - b'0')
+        }
+        _ => return Err(bad("status code")),
+    };
+    if !(100..=999).contains(&status) {
+        return Err(bad("status code"));
+    }
+    let base = head.as_ptr() as usize;
+    let mut headers = HeaderMap::new();
+    for raw in lines {
+        let l = line(raw);
+        if l.is_empty() {
+            break;
+        }
+        if headers.len() >= MAX_HEADERS {
+            return Err(bad("too many header fields"));
+        }
+        if l[0] == b' ' || l[0] == b'\t' {
+            return Err(bad("obsolete line folding"));
+        }
+        let colon = memchr::memchr(b':', l).ok_or_else(|| bad("header without colon"))?;
+        let name = &l[..colon];
+        if name.is_empty() || !name.iter().copied().all(is_tchar) {
+            return Err(bad("header name"));
+        }
+        let mut v = &l[colon + 1..];
+        while let [b' ' | b'\t', rest @ ..] = v {
+            v = rest;
+        }
+        while let [rest @ .., b' ' | b'\t'] = v {
+            v = rest;
+        }
+        let name = HeaderName::from_bytes(name).map_err(|_| bad("header name"))?;
+        let start = v.as_ptr() as usize - base;
+        let value = HeaderValue::from_maybe_shared(head.slice(start..start + v.len()))
+            .map_err(|_| bad("header value"))?;
+        headers.append(name, value);
+    }
+    Ok(ResponseHead {
+        status,
+        version,
+        headers,
+    })
+}
+
+// ——————————————————————————————— body framing ———————————————————————————————
+
+/// How the response body is delimited (RFC 9112 §6.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Framing {
+    /// No body (HEAD, 1xx, 204, 304, or `Content-Length: 0`).
+    Empty,
+    Length(u64),
+    Chunked,
+    /// Until the server closes the connection (never reusable).
+    Close,
+}
+
+/// Body framing for a response to `method`.
+///
+/// # Errors
+/// Invalid or conflicting `Content-Length`, or chunked not last.
+pub(crate) fn framing(
+    method: &Method,
+    status: u16,
+    headers: &HeaderMap,
+) -> Result<Framing, NetError> {
+    if *method == Method::HEAD || (100..200).contains(&status) || status == 204 || status == 304 {
+        return Ok(Framing::Empty);
+    }
+    if let Some(te) = last_token(headers, &header::TRANSFER_ENCODING) {
+        return Ok(if te.eq_ignore_ascii_case(b"chunked") {
+            Framing::Chunked
+        } else {
+            Framing::Close
+        });
+    }
+    let mut len: Option<u64> = None;
+    for v in headers.get_all(header::CONTENT_LENGTH) {
+        for part in v.as_bytes().split(|&b| b == b',') {
+            let n = parse_decimal(trim(part)).ok_or_else(|| bad("content-length"))?;
+            if len.is_some_and(|l| l != n) {
+                return Err(bad("conflicting content-length"));
+            }
+            len = Some(n);
+        }
+    }
+    Ok(match len {
+        Some(0) => Framing::Empty,
+        Some(n) => Framing::Length(n),
+        None => Framing::Close,
+    })
+}
+
+fn trim(mut v: &[u8]) -> &[u8] {
+    while let [b' ' | b'\t', rest @ ..] = v {
+        v = rest;
+    }
+    while let [rest @ .., b' ' | b'\t'] = v {
+        v = rest;
+    }
+    v
+}
+
+fn parse_decimal(v: &[u8]) -> Option<u64> {
+    if v.is_empty() || v.len() > 19 {
+        return None;
+    }
+    v.iter().try_fold(0u64, |acc, &b| {
+        b.is_ascii_digit().then(|| acc * 10 + u64::from(b - b'0'))
+    })
+}
+
+/// Last comma-separated token of the (combined) field `name`.
+fn last_token<'h>(headers: &'h HeaderMap, name: &HeaderName) -> Option<&'h [u8]> {
+    headers
+        .get_all(name)
+        .iter()
+        .filter_map(|v| {
+            v.as_bytes()
+                .split(|&b| b == b',')
+                .map(trim)
+                .rfind(|t| !t.is_empty())
+        })
+        .next_back()
+}
+
+/// `true` when the field `name` lists `token` (case-insensitive).
+pub(crate) fn has_token(headers: &HeaderMap, name: &HeaderName, token: &[u8]) -> bool {
+    headers.get_all(name).iter().any(|v| {
+        v.as_bytes()
+            .split(|&b| b == b',')
+            .any(|t| trim(t).eq_ignore_ascii_case(token))
+    })
+}
+
+/// The connection may be reused after this response (RFC 9112 §9.3).
+pub(crate) fn keep_alive(version: Version, headers: &HeaderMap) -> bool {
+    if has_token(headers, &header::CONNECTION, b"close") {
+        return false;
+    }
+    version == Version::HTTP_11 || has_token(headers, &header::CONNECTION, b"keep-alive")
+}
+
+/// One step of [`BodyDecoder::step`] over the front of the buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Step {
+    /// More bytes needed (none consumed).
+    Need,
+    /// Discard this many framing bytes.
+    Skip(usize),
+    /// This many bytes are body data.
+    Data(usize),
+    /// Body complete after discarding this many bytes.
+    Done(usize),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Chunk {
+    Size,
+    Data(u64),
+    DataEnd,
+    Trailers(usize),
+}
+
+/// Incremental body decoder; works for any split of the input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BodyDecoder {
+    Length(u64),
+    Chunked(Chunk),
+    Close,
+    Done,
+}
+
+impl BodyDecoder {
+    pub(crate) fn new(f: Framing) -> Self {
+        match f {
+            Framing::Empty => Self::Done,
+            Framing::Length(n) => Self::Length(n),
+            Framing::Chunked => Self::Chunked(Chunk::Size),
+            Framing::Close => Self::Close,
+        }
+    }
+
+    pub(crate) fn is_done(&self) -> bool {
+        *self == Self::Done
+    }
+
+    /// End of stream reached: `Ok` if that legitimately ends the body.
+    ///
+    /// # Errors
+    /// The body was cut short.
+    pub(crate) fn eof(&mut self) -> Result<(), NetError> {
+        match self {
+            Self::Close | Self::Done => {
+                *self = Self::Done;
+                Ok(())
+            }
+            _ => Err(NetError::Protocol(
+                "connection closed before the response body was complete".into(),
+            )),
+        }
+    }
+
+    /// Decode from the front of `buf`.
+    ///
+    /// # Errors
+    /// Malformed chunked framing.
+    pub(crate) fn step(&mut self, buf: &[u8]) -> Result<Step, NetError> {
+        match self {
+            Self::Done => Ok(Step::Done(0)),
+            Self::Close => Ok(if buf.is_empty() {
+                Step::Need
+            } else {
+                Step::Data(buf.len())
+            }),
+            Self::Length(rem) => {
+                if buf.is_empty() {
+                    return Ok(Step::Need);
+                }
+                let n = (*rem).min(buf.len() as u64);
+                *rem -= n;
+                if *rem == 0 {
+                    *self = Self::Done;
+                }
+                Ok(Step::Data(n as usize))
+            }
+            Self::Chunked(c) => {
+                let (next, step) = chunk_step(*c, buf)?;
+                *self = next.map_or(Self::Done, Self::Chunked);
+                Ok(step)
+            }
+        }
+    }
+}
+
+/// `(next state | None = done, step)`.
+fn chunk_step(c: Chunk, buf: &[u8]) -> Result<(Option<Chunk>, Step), NetError> {
+    match c {
+        Chunk::Size => {
+            let Some(nl) = memchr::memchr(b'\n', buf) else {
+                return if buf.len() > MAX_CHUNK_LINE {
+                    Err(bad("chunk size line too long"))
+                } else {
+                    Ok((Some(c), Step::Need))
+                };
+            };
+            if nl > MAX_CHUNK_LINE {
+                return Err(bad("chunk size line too long"));
+            }
+            let l = line(&buf[..nl]);
+            let digits = l.iter().take_while(|b| b.is_ascii_hexdigit()).count();
+            if digits == 0 || digits > 16 {
+                return Err(bad("chunk size"));
+            }
+            let rest = trim(&l[digits..]);
+            if !(rest.is_empty() || rest[0] == b';') {
+                return Err(bad("chunk size"));
+            }
+            let size = l[..digits].iter().fold(0u64, |acc, &b| {
+                (acc << 4) | u64::from((b as char).to_digit(16).unwrap_or(0))
+            });
+            let next = if size == 0 {
+                Chunk::Trailers(0)
+            } else {
+                Chunk::Data(size)
+            };
+            Ok((Some(next), Step::Skip(nl + 1)))
+        }
+        Chunk::Data(rem) => {
+            if buf.is_empty() {
+                return Ok((Some(c), Step::Need));
+            }
+            let n = rem.min(buf.len() as u64);
+            let next = if n == rem {
+                Chunk::DataEnd
+            } else {
+                Chunk::Data(rem - n)
+            };
+            Ok((Some(next), Step::Data(n as usize)))
+        }
+        Chunk::DataEnd => match buf {
+            [b'\r', b'\n', ..] => Ok((Some(Chunk::Size), Step::Skip(2))),
+            [b'\n', ..] => Ok((Some(Chunk::Size), Step::Skip(1))),
+            [] | [b'\r'] => Ok((Some(c), Step::Need)),
+            _ => Err(bad("missing CRLF after chunk data")),
+        },
+        Chunk::Trailers(seen) => {
+            let Some(nl) = memchr::memchr(b'\n', buf) else {
+                return if seen + buf.len() > MAX_TRAILERS {
+                    Err(bad("trailers too large"))
+                } else {
+                    Ok((Some(c), Step::Need))
+                };
+            };
+            if line(&buf[..nl]).is_empty() {
+                return Ok((None, Step::Done(nl + 1)));
+            }
+            let seen = seen + nl + 1;
+            if seen > MAX_TRAILERS {
+                return Err(bad("trailers too large"));
+            }
+            Ok((Some(Chunk::Trailers(seen)), Step::Skip(nl + 1)))
+        }
+    }
+}
+
+/// Decode a whole body from `input` split at arbitrary points (`split`
+/// yields chunk sizes): the reference loop the transfer driver follows.
+#[cfg(any(test, kani))]
+fn decode_all(
+    framing: Framing,
+    input: &[u8],
+    mut split: impl FnMut() -> usize,
+) -> Result<(Vec<u8>, usize), NetError> {
+    let mut dec = BodyDecoder::new(framing);
+    let mut buf: Vec<u8> = Vec::new();
+    let mut fed = 0;
+    let mut out = Vec::new();
+    loop {
+        match dec.step(&buf)? {
+            Step::Need => {
+                if fed == input.len() {
+                    dec.eof()?;
+                    return Ok((out, buf.len()));
+                }
+                let n = split().clamp(1, input.len() - fed);
+                buf.extend_from_slice(&input[fed..fed + n]);
+                fed += n;
+            }
+            Step::Skip(n) => {
+                buf.drain(..n);
+            }
+            Step::Data(n) => {
+                out.extend(buf.drain(..n));
+            }
+            Step::Done(n) => {
+                buf.drain(..n);
+                return Ok((out, input.len() - fed + buf.len()));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn head(s: &str) -> Result<ResponseHead, NetError> {
+        let b = Bytes::copy_from_slice(s.as_bytes());
+        let n = head_len(&b)?.expect("complete");
+        parse_head(&b.slice(..n))
+    }
+
+    #[test]
+    fn parses_heads() {
+        let h = head("HTTP/1.1 200 OK\r\nContent-Length: 5\r\nX-A:  b c \r\nx-a: d\r\n\r\nhello")
+            .expect("head");
+        assert_eq!(h.status, 200);
+        assert_eq!(h.version, Version::HTTP_11);
+        let all: Vec<_> = h.headers.get_all("x-a").iter().collect();
+        assert_eq!(all, ["b c", "d"]);
+        let h = head("HTTP/1.0 204\n\n").expect("bare LF, no reason");
+        assert_eq!((h.status, h.version), (204, Version::HTTP_10));
+        for bad in [
+            "HTTP/2 200 OK\r\n\r\n",
+            "HTTP/1.1 20 OK\r\n\r\n",
+            "HTTP/1.1 200OK\r\n\r\n",
+            "HTTP/1.1 099 x\r\n\r\n",
+            "HTTP/1.1 200 OK\r\n folded\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nname : v\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nno-colon\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nx: a\x01b\r\n\r\n",
+            "HTTP/1.1 200 OK\r\n: v\r\n\r\n",
+        ] {
+            assert!(head(bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(head_len(b"HTTP/1.1 200 OK\r\nA: b\r\n").expect("ok"), None);
+        assert_eq!(head_len(b"HTTP/1.1 200 OK\r\n\r").expect("ok"), None);
+        assert!(head_len(&vec![b'a'; MAX_HEAD + 1]).is_err());
+    }
+
+    #[test]
+    fn framing_rules() {
+        let h = |pairs: &[(&str, &str)]| {
+            let mut m = HeaderMap::new();
+            for (k, v) in pairs {
+                m.append(
+                    HeaderName::from_bytes(k.as_bytes()).expect("name"),
+                    HeaderValue::from_str(v).expect("value"),
+                );
+            }
+            m
+        };
+        let get = Method::GET;
+        assert_eq!(
+            framing(&get, 200, &h(&[("content-length", "10")])).ok(),
+            Some(Framing::Length(10))
+        );
+        assert_eq!(
+            framing(&get, 200, &h(&[("content-length", "10, 10")])).ok(),
+            Some(Framing::Length(10))
+        );
+        assert!(
+            framing(
+                &get,
+                200,
+                &h(&[("content-length", "10"), ("content-length", "11")])
+            )
+            .is_err()
+        );
+        assert!(framing(&get, 200, &h(&[("content-length", "-1")])).is_err());
+        assert!(framing(&get, 200, &h(&[("content-length", "99999999999999999999")])).is_err());
+        assert_eq!(
+            framing(
+                &get,
+                200,
+                &h(&[
+                    ("transfer-encoding", "gzip, chunked"),
+                    ("content-length", "3")
+                ])
+            )
+            .ok(),
+            Some(Framing::Chunked)
+        );
+        assert_eq!(
+            framing(&get, 200, &h(&[("transfer-encoding", "chunked, gzip")])).ok(),
+            Some(Framing::Close)
+        );
+        assert_eq!(
+            framing(&Method::HEAD, 200, &h(&[("content-length", "10")])).ok(),
+            Some(Framing::Empty)
+        );
+        assert_eq!(framing(&get, 304, &h(&[])).ok(), Some(Framing::Empty));
+        assert_eq!(framing(&get, 200, &h(&[])).ok(), Some(Framing::Close));
+        assert!(keep_alive(Version::HTTP_11, &h(&[])));
+        assert!(!keep_alive(
+            Version::HTTP_11,
+            &h(&[("connection", "Keep-Alive, close")])
+        ));
+        assert!(!keep_alive(Version::HTTP_10, &h(&[])));
+        assert!(keep_alive(
+            Version::HTTP_10,
+            &h(&[("connection", "keep-alive")])
+        ));
+    }
+
+    /// Every split point of every input decodes identically.
+    #[test]
+    fn chunked_any_split() {
+        let wire = b"5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\nTrailer: x\r\n\r\nNEXT";
+        for step in 1..=wire.len() {
+            let (body, left) = decode_all(Framing::Chunked, wire, || step).expect("decode");
+            assert_eq!(body, b"hello world", "split {step}");
+            assert_eq!(left, 4, "pipelined bytes left, split {step}");
+        }
+        let (body, _) = decode_all(Framing::Length(3), b"abcdef", || 1).expect("length");
+        assert_eq!(body, b"abc");
+        let (body, _) = decode_all(Framing::Close, b"abcdef", || 2).expect("close");
+        assert_eq!(body, b"abcdef");
+        assert!(
+            decode_all(Framing::Length(10), b"abc", || 1).is_err(),
+            "truncated"
+        );
+        assert!(
+            decode_all(Framing::Chunked, b"5\r\nhel", || 1).is_err(),
+            "truncated"
+        );
+        for bad in [
+            &b"x\r\n"[..],
+            b"5\r\nhelloXX",
+            b"12345678901234567\r\n",
+            b"5 x\r\n",
+        ] {
+            assert!(decode_all(Framing::Chunked, bad, || 1).is_err(), "{bad:?}");
+        }
+    }
+
+    /// Pseudo-random garbage and random splits never panic.
+    #[test]
+    fn fuzz_never_panics() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let alphabet = b"0123456789abcdefABCDEF\r\n;: \tHTP/1.x-";
+        for _ in 0..20_000 {
+            let len = (rnd() % 64) as usize;
+            let input: Vec<u8> = (0..len)
+                .map(|_| alphabet[(rnd() % alphabet.len() as u64) as usize])
+                .collect();
+            let _ = decode_all(Framing::Chunked, &input, || (rnd() % 7) as usize);
+            let b = Bytes::from(input);
+            if let Ok(Some(n)) = head_len(&b) {
+                let _ = parse_head(&b.slice(..n));
+            }
+        }
+    }
+
+    #[test]
+    fn encodes_requests() {
+        let mut out = Vec::new();
+        let mut h = HeaderMap::new();
+        h.insert("user-agent", HeaderValue::from_static("t/1"));
+        h.insert("content-length", HeaderValue::from_static("999"));
+        encode_request(
+            &mut out,
+            &Method::POST,
+            "/p?q",
+            "h:8080",
+            &h,
+            Some(3),
+            Some("gzip, deflate"),
+        );
+        assert_eq!(
+            String::from_utf8(out).expect("utf8"),
+            "POST /p?q HTTP/1.1\r\nHost: h:8080\r\nuser-agent: t/1\r\nAccept-Encoding: gzip, deflate\r\nContent-Length: 3\r\n\r\n"
+        );
+        let mut out = Vec::new();
+        encode_request(
+            &mut out,
+            &Method::GET,
+            "",
+            "h",
+            &HeaderMap::new(),
+            None,
+            None,
+        );
+        assert_eq!(out, b"GET / HTTP/1.1\r\nHost: h\r\n\r\n");
+        assert_eq!(host_header("::1", 443, 443), "[::1]");
+        assert_eq!(host_header("a", 8443, 443), "a:8443");
+        assert_eq!(host_header("a", 80, 80), "a");
+    }
+}
+
+#[cfg(kani)]
+mod verify {
+    use super::*;
+
+    /// Any 6-byte input, any split: the chunked decoder never panics and
+    /// never emits more data than it was given.
+    #[kani::proof]
+    #[kani::unwind(16)]
+    fn chunked_decoder_total() {
+        let input: [u8; 6] = kani::any();
+        let k: usize = kani::any();
+        kani::assume(k >= 1 && k <= 6);
+        if let Ok((out, _)) = decode_all(Framing::Chunked, &input, || k) {
+            assert!(out.len() <= input.len());
+        }
+    }
+
+    /// `head_len` never reports a length beyond its input.
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn head_len_in_bounds() {
+        let input: [u8; 8] = kani::any();
+        if let Ok(Some(n)) = head_len(&input) {
+            assert!(n <= input.len());
+        }
+    }
+
+    /// The decimal parser never overflows (≤ 19 digits).
+    #[kani::proof]
+    #[kani::unwind(21)]
+    fn decimal_no_overflow() {
+        let input: [u8; 19] = kani::any();
+        let _ = parse_decimal(&input);
+    }
+}
