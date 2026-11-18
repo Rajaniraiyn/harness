@@ -204,7 +204,10 @@ mod tests {
             q.push(i, Origin::Spawned);
         }
         assert!(q.wants_consumer(0, Ramp::Chain), "chain: one");
-        assert!(!q.wants_consumer(1, Ramp::Chain), "chain: one on its way at a time");
+        assert!(
+            !q.wants_consumer(1, Ramp::Chain),
+            "chain: one on its way at a time"
+        );
         assert!(q.wants_consumer(2, Ramp::PerJob), "per job");
         assert!(!q.wants_consumer(3, Ramp::PerJob), "capped by jobs");
     }
