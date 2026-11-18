@@ -6,53 +6,45 @@
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use dispatch2::{DispatchQueue, DispatchQueueAttr, DispatchRetained};
+use dispatch2::{DispatchQueue, DispatchRetained};
 
 use super::global_queue;
 use crate::platform::{Builder, Runnable, Scheduler};
 
-/// Async lane (global or private concurrent queue) + blocking lane (global queue).
+/// Both lanes on the runtime class's global concurrent queue.
 #[derive(Debug)]
 pub(crate) struct OsScheduler {
     queue: DispatchRetained<DispatchQueue>,
-    blocking: DispatchRetained<DispatchQueue>,
     closed: AtomicBool,
 }
 
 impl OsScheduler {
-    fn submit(&self, queue: &DispatchQueue, task: Runnable, run: extern "C" fn(*mut c_void)) {
+    fn submit(&self, task: Runnable, run: extern "C" fn(*mut c_void)) {
         if self.closed.load(Ordering::Acquire) {
             drop(task); // cancels the task
             return;
         }
         // SAFETY: `run` reclaims the pointer exactly once; GCD retains the
         // queue until the function returns.
-        unsafe { queue.exec_async_f(task.into_raw(), run) };
+        unsafe { self.queue.exec_async_f(task.into_raw(), run) };
     }
 }
 
 impl Scheduler for OsScheduler {
     fn new(b: &Builder) -> Self {
-        let global = global_queue(b.qos);
-        let queue = if b.private_queue {
-            DispatchQueue::new_with_target("rt", DispatchQueueAttr::concurrent(), Some(&global))
-        } else {
-            global.clone()
-        };
         Self {
-            queue,
-            blocking: global,
+            queue: global_queue(b.qos),
             closed: AtomicBool::new(false),
         }
     }
 
     fn schedule(&self, task: Runnable) {
-        self.submit(&self.queue, task, run_turn);
+        self.submit(task, run_turn);
     }
 
     /// GCD grows its pool when workers block, so blocking work shares the class's queue.
     fn schedule_blocking(&self, task: Runnable) {
-        self.submit(&self.blocking, task, run);
+        self.submit(task, run);
     }
 
     /// Later schedules cancel. GCD cannot withdraw already-submitted functions,

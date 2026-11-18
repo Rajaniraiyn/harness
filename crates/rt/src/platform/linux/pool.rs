@@ -2,8 +2,8 @@
 //!
 //! Algorithm: one shared injector per lane (a [`RunQueue`]: woken tasks
 //! before new ones), guarded by the same mutex as the sleep bookkeeping.
-//! Threads start on demand up to a ceiling and exit after `idle_timeout`
-//! above the floor. Pushes and pops wake (or start) a worker only when the
+//! Threads start on demand up to a ceiling and exit after idling
+//! [`IDLE`]. Pushes and pops wake (or start) a worker only when the
 //! queue asks for one ([`Ramp`]: async workers chain, blocking ones get one
 //! per job), and a wake makes a syscall only when a worker
 //! is actually asleep (`wakeups < idle`). Async workers take [`Pace`]d
@@ -11,12 +11,11 @@
 //! Async tasks and blocking jobs use separate pools so blocking work never
 //! starves futures.
 //!
-//! Power: workers at the floor block untimed; workers above it wait at most
-//! `idle_timeout` once, then exit — no periodic wakeups when idle, no
-//! spinning. The default ceiling is `available_parallelism` (cgroup CPU quota
-//! and affinity aware); a worker blocked inside a task (`rt::run` in a task)
-//! does not count against it while it waits, so a stand-in can run what it
-//! waits for. Workers apply the runtime `Qos` once at start (timer slack /
+//! Power: an idle worker waits at most [`IDLE`] once, then exits — no
+//! periodic wakeups when idle, no spinning. The default ceiling is
+//! `available_parallelism` (cgroup CPU quota and affinity aware); a worker
+//! blocked inside a task (`rt::run` in a task) does not count against it
+//! while it waits, so a stand-in can run what it waits for. Workers apply the runtime `Qos` once at start (timer slack /
 //! nice / `SCHED_IDLE` mapping lives in `qos`).
 //!
 //! Class inheritance: a new thread inherits its creator's nice value, policy
@@ -43,7 +42,8 @@ use crate::platform::{Builder, Runnable, Scheduler};
 use crate::queue::{Origin, Pace, Ramp, RunQueue};
 use crate::task::WorkerPool;
 
-const DEFAULT_IDLE: Duration = Duration::from_secs(10);
+/// How long an idle worker lingers before it exits.
+const IDLE: Duration = Duration::from_secs(10);
 const DEFAULT_BLOCKING_MAX: usize = 512;
 /// Async workers poll arbitrary futures: 1 MiB reserve (Windows' default;
 /// only touched pages cost RSS). Blocking jobs run arbitrary user code: same.
@@ -61,23 +61,20 @@ impl Scheduler for OsScheduler {
             || thread::available_parallelism().map_or(4, NonZeroUsize::get),
             NonZeroUsize::get,
         );
-        let idle = b.idle_timeout.unwrap_or(DEFAULT_IDLE);
         Self {
             pool: Pool::new(Config {
                 name: "rt-worker",
-                floor: b.worker_floor.map_or(0, NonZeroUsize::get).min(max),
                 max,
-                idle,
+                idle: IDLE,
                 qos: b.qos,
                 kind: Kind::Async,
             }),
             blocking: Pool::new(Config {
                 name: "rt-blocking",
-                floor: 0,
                 max: b
                     .blocking_concurrency
                     .map_or(DEFAULT_BLOCKING_MAX, NonZeroUsize::get),
-                idle,
+                idle: IDLE,
                 qos: b.qos,
                 kind: Kind::Blocking,
             }),
@@ -109,7 +106,6 @@ impl Scheduler for OsScheduler {
 #[derive(Clone, Copy)]
 struct Config {
     name: &'static str,
-    floor: usize,
     max: usize,
     idle: Duration,
     qos: Qos,
@@ -267,20 +263,14 @@ impl Pool {
                 break;
             }
             s.idle += 1;
-            let timed_out = if s.threads > self.cfg.floor {
-                let (g, t) = self
-                    .cvar
-                    .wait_timeout(s, self.cfg.idle)
-                    .expect("rt: pool lock poisoned");
-                s = g;
-                t.timed_out()
-            } else {
-                s = self.cvar.wait(s).expect("rt: pool lock poisoned");
-                false
-            };
+            let (g, t) = self
+                .cvar
+                .wait_timeout(s, self.cfg.idle)
+                .expect("rt: pool lock poisoned");
+            s = g;
             s.idle -= 1;
             s.wakeups = s.wakeups.saturating_sub(1).min(s.idle);
-            if timed_out && s.queue.is_empty() && s.threads > self.cfg.floor {
+            if t.timed_out() && s.queue.is_empty() {
                 break;
             }
         }
@@ -328,7 +318,6 @@ mod tests {
     fn pool(max: usize, idle: Duration) -> Arc<Pool> {
         Pool::new(Config {
             name: "rt-test",
-            floor: 0,
             max,
             idle,
             qos: Qos::default(),
@@ -396,7 +385,6 @@ mod tests {
         let base = thread::spawn(nice).join().expect("baseline thread");
         let background = Pool::new(Config {
             name: "rt-test-bg",
-            floor: 0,
             max: 1,
             idle: Duration::from_secs(1),
             qos: Qos::Background,

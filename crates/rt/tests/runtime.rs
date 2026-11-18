@@ -62,10 +62,7 @@ fn spawn_blocking_bounded() {
 #[test]
 #[cfg(not(target_vendor = "apple"))]
 fn worker_ceiling_applies() {
-    let rt = Builder::new()
-        .worker_floor(nz(1))
-        .worker_ceiling(nz(1))
-        .build();
+    let rt = Builder::new().worker_ceiling(nz(1)).build();
     let live = Arc::new(AtomicUsize::new(0));
     let peak = Arc::new(AtomicUsize::new(0));
     rt.block_on(async {

@@ -16,6 +16,4 @@ mod platform;
 mod thread;
 
 pub use class::Qos;
-#[cfg(windows)]
-pub use platform::set_process;
 pub use thread::{QosGuard, current, scoped, set_current};

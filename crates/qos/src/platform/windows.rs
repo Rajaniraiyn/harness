@@ -1,7 +1,6 @@
 //! Windows: thread priority + power throttling (`EcoQoS` / `HighQoS`) + background mode.
 //!
-//! The per-class table is [`knobs`]; [`set_process`] applies the same policy
-//! process-wide.
+//! The per-class table is [`knobs`].
 
 use std::cell::Cell;
 use std::io;
@@ -12,10 +11,7 @@ use windows_sys::Win32::Foundation::{
     ERROR_THREAD_MODE_NOT_BACKGROUND, HANDLE,
 };
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentThread, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-    PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
-    PROCESS_POWER_THROTTLING_STATE, ProcessPowerThrottling, SetProcessInformation,
-    SetThreadInformation, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN,
+    GetCurrentThread, SetThreadInformation, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN,
     THREAD_MODE_BACKGROUND_END, THREAD_POWER_THROTTLING_CURRENT_VERSION,
     THREAD_POWER_THROTTLING_EXECUTION_SPEED, THREAD_POWER_THROTTLING_STATE, THREAD_PRIORITY,
     THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_HIGHEST,
@@ -133,50 +129,4 @@ pub(crate) fn apply(prev: Option<Qos>, qos: Qos) -> io::Result<()> {
         set_priority(THREAD_MODE_BACKGROUND_END, ERROR_THREAD_MODE_NOT_BACKGROUND)?;
     }
     set_priority(priority, 0)
-}
-
-/// Process-wide power policy from the same table: `Utility` / `Background`
-/// opt every thread into `EcoQoS` and ignore timer-resolution requests (so no
-/// library can force 1 ms ticks); `UserInitiated` / `UserInteractive` opt out of
-/// both; `Default` hands both back to the OS. Per-thread [`crate::set_current`]
-/// still wins for execution speed.
-///
-/// # Errors
-/// `SetProcessInformation` failed (e.g. before Windows 10 1709).
-pub fn set_process(qos: Qos) -> io::Result<()> {
-    let eco = knobs(qos).eco;
-    // IGNORE_TIMER_RESOLUTION needs Windows 11; retry without it on older systems.
-    let full =
-        PROCESS_POWER_THROTTLING_EXECUTION_SPEED | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
-    set_process_masks(masks(eco, full)).or_else(|e| {
-        if e.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) {
-            set_process_masks(masks(eco, PROCESS_POWER_THROTTLING_EXECUTION_SPEED))
-        } else {
-            Err(e)
-        }
-    })
-}
-
-fn set_process_masks((control, state): (u32, u32)) -> io::Result<()> {
-    let info = PROCESS_POWER_THROTTLING_STATE {
-        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-        ControlMask: control,
-        StateMask: state,
-    };
-    // SAFETY: no preconditions; returns a pseudo-handle.
-    let process = unsafe { GetCurrentProcess() };
-    // SAFETY: `info` matches ProcessPowerThrottling's layout and size.
-    let ok = unsafe {
-        SetProcessInformation(
-            process,
-            ProcessPowerThrottling,
-            (&raw const info).cast(),
-            size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
-        )
-    };
-    if ok == 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
 }

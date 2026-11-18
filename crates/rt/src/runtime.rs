@@ -9,8 +9,6 @@ use std::num::NonZeroUsize;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
-#[cfg(any(target_os = "linux", target_os = "android"))]
-use std::time::Duration;
 
 use qos::Qos;
 
@@ -18,7 +16,7 @@ use crate::platform::{self, Scheduler};
 use crate::task::{self, Blocking, JoinHandle, Runnable, Schedule};
 
 /// Polls in a row a self-waking task gets before yielding its worker.
-const DEFAULT_POLL_BUDGET: u32 = 64;
+const POLL_BUDGET: u32 = 64;
 /// Wakes one [`batch_wakes`] batch holds before queueing them under one lock.
 #[cfg(not(target_vendor = "apple"))]
 const WAKE_BATCH: usize = 64;
@@ -44,7 +42,6 @@ pub struct Handle {
 
 pub(crate) struct RuntimeInner {
     pub(crate) qos: Qos,
-    poll_budget: u32,
     closed: AtomicBool,
     pub(crate) sched: platform::OsScheduler,
 }
@@ -328,7 +325,7 @@ impl Schedule for Handle {
     }
 
     fn budget(&self) -> u32 {
-        self.inner.poll_budget
+        POLL_BUDGET
     }
 
     fn handle(&self) -> Option<&Handle> {
@@ -357,16 +354,7 @@ pub struct Builder {
     #[cfg(not(target_vendor = "apple"))]
     pub(crate) blocking_concurrency: Option<NonZeroUsize>,
     #[cfg(not(target_vendor = "apple"))]
-    pub(crate) worker_floor: Option<NonZeroUsize>,
-    #[cfg(not(target_vendor = "apple"))]
     pub(crate) worker_ceiling: Option<NonZeroUsize>,
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    pub(crate) idle_timeout: Option<Duration>,
-    poll_budget: u32,
-    #[cfg(windows)]
-    pub(crate) private_pool: bool,
-    #[cfg(target_vendor = "apple")]
-    pub(crate) private_queue: bool,
 }
 
 impl Builder {
@@ -377,16 +365,7 @@ impl Builder {
             #[cfg(not(target_vendor = "apple"))]
             blocking_concurrency: None,
             #[cfg(not(target_vendor = "apple"))]
-            worker_floor: None,
-            #[cfg(not(target_vendor = "apple"))]
             worker_ceiling: None,
-            #[cfg(any(target_os = "linux", target_os = "android"))]
-            idle_timeout: None,
-            poll_budget: DEFAULT_POLL_BUDGET,
-            #[cfg(windows)]
-            private_pool: false,
-            #[cfg(target_vendor = "apple")]
-            private_queue: false,
         }
     }
 
@@ -405,14 +384,6 @@ impl Builder {
         self
     }
 
-    /// Async workers kept alive while idle (Windows, Linux, Android). Default 0: start lazily.
-    #[cfg(not(target_vendor = "apple"))]
-    #[must_use]
-    pub fn worker_floor(mut self, n: NonZeroUsize) -> Self {
-        self.worker_floor = Some(n);
-        self
-    }
-
     /// Max async workers (Windows, Linux, Android). Default: available
     /// parallelism. A worker blocked inside a task ([`crate::run`],
     /// [`Runtime::block_on`]) does not count while it waits, so a stand-in
@@ -421,39 +392,6 @@ impl Builder {
     #[must_use]
     pub fn worker_ceiling(mut self, n: NonZeroUsize) -> Self {
         self.worker_ceiling = Some(n);
-        self
-    }
-
-    /// How long an idle worker above the floor lingers (Linux, Android; the
-    /// Windows pool and GCD retire their own threads).
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    #[must_use]
-    pub fn idle_timeout(mut self, d: Duration) -> Self {
-        self.idle_timeout = Some(d);
-        self
-    }
-
-    /// Polls in a row a self-waking task gets before yielding its worker (all OSes; min 1).
-    #[must_use]
-    pub fn poll_budget(mut self, n: u32) -> Self {
-        self.poll_budget = n.max(1);
-        self
-    }
-
-    /// Private thread pools even with default settings, isolating the runtime
-    /// from other default-pool users (`WinHTTP` / COM callbacks).
-    #[cfg(windows)]
-    #[must_use]
-    pub fn private_pool(mut self) -> Self {
-        self.private_pool = true;
-        self
-    }
-
-    /// Run tasks on a private concurrent queue targeting the runtime-[`Qos`] global queue.
-    #[cfg(target_vendor = "apple")]
-    #[must_use]
-    pub fn private_queue(mut self) -> Self {
-        self.private_queue = true;
         self
     }
 
@@ -468,7 +406,6 @@ impl Builder {
         Handle {
             inner: Arc::new(RuntimeInner {
                 qos: self.qos,
-                poll_budget: self.poll_budget,
                 closed: AtomicBool::new(false),
                 sched: platform::OsScheduler::new(&self),
             }),

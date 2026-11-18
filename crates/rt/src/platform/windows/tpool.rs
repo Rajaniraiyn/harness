@@ -22,8 +22,8 @@
 //! queued tasks; later pushes cancel immediately.
 //!
 //! Pool choice: plain settings use the process default pool (no extra
-//! threads; `UserInitiated`+ only raises the callback priority). Sizing knobs,
-//! `Utility`/`Background`, or `Builder::private_pool` get private pools whose
+//! threads; `UserInitiated`+ only raises the callback priority). A worker
+//! ceiling or `Utility`/`Background` get private pools whose
 //! threads carry the runtime's [`Qos`] — shared threads are never mutated
 //! (`Background` mode is entered per callback: the pool fails fast on a
 //! callback that returns in it).
@@ -41,8 +41,8 @@ use qos::Qos;
 use windows_sys::Win32::System::Threading::{
     CallbackMayRunLong, CloseThreadpool, CloseThreadpoolWork, CreateThreadpool,
     CreateThreadpoolWork, PTP_CALLBACK_INSTANCE, PTP_POOL, PTP_WORK, SetThreadpoolThreadMaximum,
-    SetThreadpoolThreadMinimum, SubmitThreadpoolWork, TP_CALLBACK_ENVIRON_V3,
-    TP_CALLBACK_PRIORITY_HIGH, TP_CALLBACK_PRIORITY_LOW, TP_CALLBACK_PRIORITY_NORMAL,
+    SubmitThreadpoolWork, TP_CALLBACK_ENVIRON_V3, TP_CALLBACK_PRIORITY_HIGH,
+    TP_CALLBACK_PRIORITY_LOW, TP_CALLBACK_PRIORITY_NORMAL,
 };
 
 use crate::platform::{Builder, Runnable, Scheduler};
@@ -81,13 +81,9 @@ impl Scheduler for OsScheduler {
     fn new(b: &Builder) -> Self {
         let qos = b.qos;
         let to_u32 = |n: NonZeroUsize| u32::try_from(n.get()).unwrap_or(u32::MAX);
-        let min = b.worker_floor.map_or(0, to_u32);
-        let private = b.private_pool
-            || min > 0
-            || b.worker_ceiling.is_some()
-            || matches!(qos, Qos::Utility | Qos::Background);
+        let private = b.worker_ceiling.is_some() || matches!(qos, Qos::Utility | Qos::Background);
         // Pool creation fails only on resource exhaustion: degrade to the default pool.
-        let pool = |on: bool, min, max| on.then(|| Pool::new(min, max).ok()).flatten();
+        let pool = |on: bool, max| on.then(|| Pool::new(max).ok()).flatten();
         let blocking_max = b.blocking_concurrency.map(to_u32);
         let parallel = b.worker_ceiling.map_or_else(
             || thread::available_parallelism().map_or(4, NonZeroUsize::get),
@@ -96,18 +92,9 @@ impl Scheduler for OsScheduler {
         // The async lane enforces the ceiling itself; an OS thread maximum
         // would starve the stand-in for a blocked worker.
         Self {
-            work: Lane::new(
-                pool(
-                    private,
-                    min.min(u32::try_from(parallel).unwrap_or(u32::MAX)),
-                    None,
-                ),
-                qos,
-                LaneKind::Async,
-                parallel,
-            ),
+            work: Lane::new(pool(private, None), qos, LaneKind::Async, parallel),
             blocking: Lane::new(
-                pool(private || blocking_max.is_some(), 0, blocking_max),
+                pool(private || blocking_max.is_some(), blocking_max),
                 qos,
                 LaneKind::Blocking,
                 b.blocking_concurrency.map_or(usize::MAX, NonZeroUsize::get),
@@ -153,24 +140,17 @@ impl OsScheduler {
 struct Pool(PTP_POOL);
 
 impl Pool {
-    fn new(min: u32, max: Option<u32>) -> io::Result<Self> {
+    fn new(max: Option<u32>) -> io::Result<Self> {
         // SAFETY: reserved parameter must be null.
         let raw = unsafe { CreateThreadpool(std::ptr::null()) };
         if raw == 0 {
             return Err(io::Error::last_os_error());
         }
-        let pool = Self(raw);
-        let max = max.map(|m| m.max(1));
         if let Some(max) = max {
-            // SAFETY: live pool owned by `pool`.
-            unsafe { SetThreadpoolThreadMaximum(raw, max) };
+            // SAFETY: live pool, owned from here on.
+            unsafe { SetThreadpoolThreadMaximum(raw, max.max(1)) };
         }
-        let min = max.map_or(min, |m| min.min(m));
-        // SAFETY: live pool owned by `pool`.
-        if min > 0 && unsafe { SetThreadpoolThreadMinimum(raw, min) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(pool)
+        Ok(Self(raw))
     }
 }
 

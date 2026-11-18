@@ -128,12 +128,4 @@ mod tests {
         .join()
         .unwrap();
     }
-
-    #[cfg(windows)]
-    #[test]
-    fn windows_process_power() {
-        for q in [Qos::Utility, Qos::UserInitiated, Qos::Default] {
-            crate::set_process(q).unwrap();
-        }
-    }
 }

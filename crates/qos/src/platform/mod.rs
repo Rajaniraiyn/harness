@@ -15,8 +15,6 @@ pub(crate) use apple::apply;
 
 #[cfg(windows)]
 pub(crate) use windows::apply;
-#[cfg(windows)]
-pub use windows::set_process;
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub(crate) use linux::apply;

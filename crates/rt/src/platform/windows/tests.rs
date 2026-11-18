@@ -80,13 +80,10 @@ fn background_runtime_runs() {
 
 #[test]
 fn builder_ceiling_applies() {
-    let rt = Builder::new()
-        .worker_floor(nz(1))
-        .worker_ceiling(nz(1))
-        .build();
+    let rt = Builder::new().worker_ceiling(nz(1)).build();
     assert!(
         rt.handle().inner.sched.is_private(),
-        "sizing knobs → private pool"
+        "a ceiling → private pool"
     );
     let live = Arc::new(AtomicUsize::new(0));
     let peak = Arc::new(AtomicUsize::new(0));
