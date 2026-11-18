@@ -69,10 +69,7 @@ systems = [
     "dep:hyper-util", "dep:hyper-rustls", "dep:http-body-util", "dep:bytes", "dep:attohttpc",
     "dep:minreq", "dep:tungstenite", "dep:tokio-tungstenite", "dep:tokio-rustls",
     "dep:async-tungstenite", "dep:futures-rustls", "tls", "dep:rcgen", "dep:windows-threading",
-    "winsock",
 ]
-# net's `Transport::Winsock` (+ `TlsRecords`): the `native*` flavors of `bench-net`.
-winsock = ["net?/winsock-transport"]
 # `bench::tls` (rustls client config that skips verification).
 tls = ["dep:rustls"]
 

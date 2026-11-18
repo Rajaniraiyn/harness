@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
 publish = false
-description = "bench-net alone, for build variants (net opt-level, `winsock-transport` on / off): size and agent metrics"
+description = "bench-net / bench-net-proto alone, per build variant (net opt-level, `winsock-transport` on / off)"
 
 # Own workspace: only rt + net are linked, so the binary size is net's, and the driver
 # can build it into separate target dirs with `--config profile.release.package.net.opt-level=...`.
@@ -24,7 +24,7 @@ rt = { path = "../../crates/rt" }
 net = { path = "../../crates/net" }
 
 [features]
-# `bench-net`'s `native*` flavors (net `Transport::Winsock`).
+# net's Winsock transport (WinHTTP without it).
 winsock = ["net/winsock-transport"]
 
 [profile.release]
@@ -36,3 +36,7 @@ panic = "abort"
 [[bin]]
 name = "bench-net"
 path = "../src/bin/bench-net.rs"
+
+[[bin]]
+name = "bench-net-proto"
+path = "../src/bin/bench-net-proto.rs"

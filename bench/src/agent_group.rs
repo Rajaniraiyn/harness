@@ -47,44 +47,38 @@ fn systems() -> Vec<Sys> {
         "net",
         "bench-net",
         "",
-        "WinHTTP transport (default), opt-level 3",
+        "WinHTTP (default build: no `winsock-transport`), opt-level 3",
     )];
     if cfg!(windows) {
         v.extend([
             sys(
                 "net-winsock",
-                "bench-net",
-                "native",
-                "Transport::Winsock, SSPI records",
-            ),
-            sys(
-                "net-winsock-bcrypt",
-                "bench-net",
-                "native-bcrypt",
-                "Transport::Winsock + TlsRecords::Bcrypt",
+                "bench-net-winsock",
+                "",
+                "`winsock-transport` build (own h1/h2/ws over Winsock + SChannel), opt-level 3",
             ),
             sys(
                 "net-s",
-                "bench-net-s",
+                "bench-net-s-winhttp",
                 "",
                 "WinHTTP, net at opt-level \"s\"",
             ),
             sys(
                 "net-z",
-                "bench-net-z",
+                "bench-net-z-winhttp",
                 "",
                 "WinHTTP, net at opt-level \"z\"",
             ),
             sys(
                 "net-s-winsock",
-                "bench-net-s",
-                "native",
+                "bench-net-s-winsock",
+                "",
                 "Winsock, net at opt-level \"s\"",
             ),
             sys(
                 "net-z-winsock",
-                "bench-net-z",
-                "native",
+                "bench-net-z-winsock",
+                "",
                 "Winsock, net at opt-level \"z\"",
             ),
         ]);
@@ -130,18 +124,19 @@ fn systems() -> Vec<Sys> {
     v
 }
 
-/// `netvar/` builds: (suffix, net opt-level, `winsock` feature). Copied as `bench-net-<suffix>`.
+/// `netvar/` builds: (suffix, net opt-level, `winsock-transport`). Copied next to the
+/// driver as `bench-net-<suffix>` (and `bench-net-proto-<suffix>`).
 const VARIANTS: &[(&str, &str, bool)] = &[
-    ("o3", "3", true),
-    ("o3-nows", "3", false),
-    ("s", "s", true),
-    ("s-nows", "s", false),
-    ("z", "z", true),
-    ("z-nows", "z", false),
+    ("winsock", "3", true),
+    ("winhttp", "3", false),
+    ("s-winsock", "s", true),
+    ("s-winhttp", "s", false),
+    ("z-winsock", "z", true),
+    ("z-winhttp", "z", false),
 ];
 
 /// Build the `netvar/` variants (parallel, own target dir each) next to the driver.
-fn build_variants(dir: &Path) {
+pub(crate) fn build_variants(dir: &Path) {
     // The toolchain's own cargo (`rustup which cargo`): a `cargo` wrapper on PATH may
     // pin the target / build dir, and the variants need one each.
     let cargo = Command::new("rustup")
@@ -179,11 +174,13 @@ fn build_variants(dir: &Path) {
                     c.args(["--features", "winsock"]);
                 }
                 let ok = c.status().is_ok_and(|s| s.success())
-                    && std::fs::copy(
-                        crate::exe(&target.join("release"), "bench-net"),
-                        crate::exe(dir, &format!("bench-net-{suffix}")),
-                    )
-                    .is_ok();
+                    && ["bench-net", "bench-net-proto"].iter().all(|b| {
+                        std::fs::copy(
+                            crate::exe(&target.join("release"), b),
+                            crate::exe(dir, &format!("{b}-{suffix}")),
+                        )
+                        .is_ok()
+                    });
                 if !ok {
                     eprintln!("netvar {suffix} build failed: its columns will fail");
                 }
@@ -336,10 +333,9 @@ fn push(rows: &mut Rows, row: &'static str, metric: &'static str, v: f64) {
 }
 
 /// Session rows from one `agent` run.
-#[expect(clippy::too_many_lines, reason = "one flat list of derived metrics")]
 fn session_rows(o: &Outcome, rows: &mut Rows) {
     let m = |k: &str| o.metrics.iter().find(|(n, _)| n == k).map(|x| x.1);
-    let sn = |k: &str| o.snaps.iter().find(|(n, _)| n == k).map(|x| x.1);
+    let sn = |k: &str| o.snaps.iter().find(|(n, _)| n == k).map(|x| x.1.clone());
     let between = |a: &str, b: &str| Some((sn(a)?, sn(b)?));
     if let Some(e) = m("cold_epoch_us") {
         push(rows, "agent_cold", "cold_ms", (e - o.spawn_epoch_us) / 1e3);
@@ -365,6 +361,8 @@ fn session_rows(o: &Outcome, rows: &mut Rows) {
             ("lag_p50_us", "_lag_p50_us"),
             ("lag_p99_us", "_lag_p99_us"),
             ("lag_max_us", "_lag_max_us"),
+            ("jit_p50_us", "_jit_p50_us"),
+            ("jit_p99_us", "_jit_p99_us"),
         ] {
             if let Some(v) = m(&format!("{p}{suffix}")) {
                 push(rows, row, metric, v);
@@ -374,7 +372,7 @@ fn session_rows(o: &Outcome, rows: &mut Rows) {
     if let Some((a, b)) = between("turn_start", "turn_end") {
         push(rows, "agent_turn", "cpu_ms", b.cpu_ms - a.cpu_ms);
         push(rows, "agent_turn", "mcycles", (b.cycles - a.cycles) / 1e6);
-        push(rows, "agent_turn", "cswitch", b.cswitch - a.cswitch);
+        push(rows, "agent_turn", "cswitch", a.cswitch_to(&b));
     }
     if let Some(v) = m("warm_added_ms") {
         push(rows, "agent_warm", "added_ms", v);
@@ -392,23 +390,13 @@ fn session_rows(o: &Outcome, rows: &mut Rows) {
             "mcycles_turn",
             (b.cycles - a.cycles) / 2e6,
         );
-        push(
-            rows,
-            "agent_warm",
-            "cswitch_turn",
-            (b.cswitch - a.cswitch) / 2.0,
-        );
+        push(rows, "agent_warm", "cswitch_turn", a.cswitch_to(&b) / 2.0);
     }
     if let Some((a, b)) = between("idle_start", "idle_end") {
         let secs = (b.at - a.at).as_secs_f64();
         push(rows, "agent_idle", "cpu_ms", b.cpu_ms - a.cpu_ms);
         push(rows, "agent_idle", "mcycles", (b.cycles - a.cycles) / 1e6);
-        push(
-            rows,
-            "agent_idle",
-            "wakeups_s",
-            (b.cswitch - a.cswitch) / secs,
-        );
+        push(rows, "agent_idle", "wakeups_s", a.cswitch_to(&b) / secs);
         push(rows, "agent_idle", "threads", b.threads);
         push(rows, "agent_idle", "handles", b.handles);
         push(rows, "agent_idle", "ws_kb", b.ws_kb);
@@ -463,7 +451,7 @@ fn soak_rows(o: &Outcome, rows: &mut Rows) {
     let pts: Vec<(f64, Snap)> = o
         .snaps
         .iter()
-        .filter_map(|(n, s)| Some((n.strip_prefix("soak_")?.parse().ok()?, *s)))
+        .filter_map(|(n, s)| Some((n.strip_prefix("soak_")?.parse().ok()?, s.clone())))
         .collect();
     let warm: Vec<&(f64, Snap)> = pts.iter().filter(|(t, _)| *t >= 100.0).collect();
     if warm.len() >= 3 {
@@ -483,7 +471,7 @@ fn soak_rows(o: &Outcome, rows: &mut Rows) {
             "handles_100turns",
             100.0 * slope(&xs, &series(|s| s.handles)),
         );
-        let (first, last) = (warm[0].1, warm[warm.len() - 1].1);
+        let (first, last) = (&warm[0].1, &warm[warm.len() - 1].1);
         push(
             rows,
             "agent_soak",
@@ -558,7 +546,6 @@ fn f(v: f64) -> String {
 
 /// Run the group; returns the markdown.
 pub(crate) fn run(dir: &Path, runs: usize) -> String {
-    build_variants(dir);
     let base = crate::agent_server::start();
     let only: Vec<String> = std::env::var("BENCH_AGENT_ONLY")
         .unwrap_or_default()

@@ -1,7 +1,7 @@
 //! System under test: `net` (OS-native HTTP: `WinHTTP` / `NSURLSession` / libcurl / `HttpEngine`) on `rt`.
-//! Flavor `native` (Windows, `winsock` feature): `net::Transport::Winsock`; `native-bcrypt`
-//! adds `TlsRecords::Bcrypt` (option B record layer). Also built by `netvar/` (opt-level /
-//! feature variants for the agent group).
+//! The Windows stack is net's `winsock-transport` cargo feature (WinHTTP without it):
+//! this binary is WinHTTP; `netvar/` builds it with the feature and at other net
+//! opt-levels (`bench-net-winsock`, `bench-net-s-winhttp`, ...).
 
 use std::future::poll_fn;
 use std::pin::Pin;
@@ -123,20 +123,6 @@ fn main() {
     let builder = net::Client::builder()
         .proxy(net::ProxyOptions::None)
         .insecure_skip_verify(true);
-    // Flavor `native` (Windows): net's own HTTP/1.1 / HTTP/2 / WebSocket
-    // framing over Winsock + SChannel instead of WinHTTP.
-    #[cfg(all(windows, feature = "winsock"))]
-    let builder = match args.flavor.as_str() {
-        "native" => builder.windows_transport(net::Transport::Winsock),
-        "native-bcrypt" => builder
-            .windows_transport(net::Transport::Winsock)
-            .windows_tls_records(net::TlsRecords::Bcrypt),
-        _ => builder,
-    };
-    #[cfg(not(all(windows, feature = "winsock")))]
-    if args.flavor.starts_with("native") {
-        bench::unsupported(&args.flavor);
-    }
     let client = builder.build().expect("client");
     if args.scenario.starts_with("agent") {
         let agent = Agent(&client);

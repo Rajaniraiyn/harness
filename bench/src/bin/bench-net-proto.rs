@@ -54,23 +54,9 @@ fn main() {
     let mut builder = net::Client::builder()
         .proxy(net::ProxyOptions::None)
         .insecure_skip_verify(true);
-    // `native-h1` / `native-h2` (Windows): the same over `net::Transport::Winsock`.
-    // `nativeb-*`: plus the BCrypt record layer (option B).
-    let bcrypt = args.flavor.starts_with("nativeb-");
-    let flavor = args
-        .flavor
-        .strip_prefix("native-")
-        .or_else(|| args.flavor.strip_prefix("nativeb-"));
-    #[cfg(windows)]
-    if flavor.is_some() {
-        builder = builder.windows_transport(net::Transport::Winsock);
-        if bcrypt {
-            builder = builder.windows_tls_records(net::TlsRecords::Bcrypt);
-        }
-    }
-    #[cfg(not(windows))]
-    let _ = bcrypt;
-    builder = match flavor.unwrap_or(&args.flavor) {
+    // The Windows stack is net's `winsock-transport` cargo feature: `bench-net-proto` is
+    // WinHTTP, `netvar/`'s `bench-net-proto-winsock` the Winsock transport.
+    builder = match args.flavor.as_str() {
         "h1" => builder.http_version(net::HttpVersionPref::Http1),
         "h3" => builder.h3_hint(args.arg.clone()),
         _ => builder,

@@ -5,15 +5,15 @@
 use std::time::Instant;
 
 /// One snapshot of a process.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) struct Snap {
     pub(crate) at: Instant,
     /// User + kernel CPU, all threads (including exited ones), ms.
     pub(crate) cpu_ms: f64,
     /// CPU cycles charged to the process.
     pub(crate) cycles: f64,
-    /// Context switches summed over the *live* threads (exited threads' are lost).
-    pub(crate) cswitch: f64,
+    /// (thread id, context switches) of each live thread.
+    pub(crate) thread_cs: Vec<(u64, u64)>,
     pub(crate) threads: f64,
     pub(crate) handles: f64,
     /// Working set, KiB.
@@ -83,17 +83,18 @@ mod imp {
                 let next = u32_at(p, 0) as usize;
                 let threads = u32_at(p, 4) as usize;
                 if u64_at(p, 80) == u64::from(pid) {
-                    let mut cswitch = 0u64;
-                    for t in 0..threads {
-                        let th = &p[PROC_SIZE + t * THREAD_SIZE..];
-                        cswitch += u64::from(u32_at(th, 64));
-                    }
+                    let thread_cs: Vec<(u64, u64)> = (0..threads)
+                        .map(|t| {
+                            let th = &p[PROC_SIZE + t * THREAD_SIZE..];
+                            (u64_at(th, 48), u64::from(u32_at(th, 64)))
+                        })
+                        .collect();
                     let kb = |o: usize| u64_at(p, o) as f64 / 1024.0;
                     return Some(Snap {
                         at,
                         cpu_ms: (u64_at(p, 40) + u64_at(p, 48)) as f64 / 1e4,
                         cycles: u64_at(p, 24) as f64,
-                        cswitch: cswitch as f64,
+                        thread_cs,
                         threads: threads as f64,
                         handles: f64::from(u32_at(p, 96)),
                         ws_kb: kb(144),
@@ -108,6 +109,25 @@ mod imp {
                 off += next;
             }
         })
+    }
+}
+
+impl Snap {
+    /// Context switches from `self` to `later`, per thread: threads that exited in
+    /// between are not counted, threads that started count from zero (so never negative).
+    pub(crate) fn cswitch_to(&self, later: &Self) -> f64 {
+        later
+            .thread_cs
+            .iter()
+            .map(|&(tid, cs)| {
+                let before = self
+                    .thread_cs
+                    .iter()
+                    .find(|t| t.0 == tid)
+                    .map_or(0, |t| t.1);
+                cs.saturating_sub(before)
+            })
+            .sum::<u64>() as f64
     }
 }
 

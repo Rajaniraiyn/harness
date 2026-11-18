@@ -1,6 +1,7 @@
 //! Control (Windows): "option B" — `SChannel` does the TLS 1.3 handshake in message mode
 //! (`ISC_REQ_MESSAGES`, traffic secrets exported), the record layer is ours over `BCrypt`
-//! (`net`'s `platform/windows/native/record_bcrypt.rs`, compiled in here by path). Flavor
+//! (`src/vendor/record_bcrypt.rs`: net's record layer as of before its removal in 4b8471b,
+//! kept here so this control still runs). Flavor
 //! `sspi` is the same client with `EncryptMessage` / `DecryptMessage` on a stream-mode
 //! context instead, without `bench-sspi`'s per-record buffer shuffling, so the two differ
 //! only in who protects records.
@@ -11,7 +12,7 @@
 //! in-memory seal/open throughput and end-to-end tables.
 
 #[cfg(windows)]
-#[path = "../../../crates/net/src/platform/windows/native/record_bcrypt.rs"]
+#[path = "../vendor/record_bcrypt.rs"]
 #[allow(
     dead_code,
     unexpected_cfgs,

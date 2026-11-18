@@ -117,6 +117,7 @@ fn main() {
         .expect("exe dir")
         .to_path_buf();
     build_side(&dir);
+    agent_group::build_variants(&dir);
     // `agent` (only when named): its own report, `AGENT_RESULTS.md` / `BENCH_AGENT_OUT`.
     if group("agent") {
         agent_report(&dir, runs);
@@ -249,8 +250,7 @@ fn groups(runs: usize) -> [Group; 4] {
         sys("nyquest", "bench-nyquest", ""),
     ];
     if cfg!(windows) {
-        net_systems.insert(1, sys("net-native", "bench-net", "native"));
-        net_systems.insert(2, sys("net-native-bcrypt", "bench-net", "native-bcrypt"));
+        net_systems.insert(1, sys("net-native", "bench-net-winsock", ""));
         net_systems.extend([
             sys("nyquest-winhttp", "bench-nyquest-winhttp", ""),
             sys("winhttp-raw", "bench-winhttp", ""),
@@ -289,9 +289,7 @@ fn groups(runs: usize) -> [Group; 4] {
             systems: vec![
                 sys("net", "bench-net", ""),
                 #[cfg(windows)]
-                sys("net-native", "bench-net", "native"),
-                #[cfg(windows)]
-                sys("net-native-bcrypt", "bench-net", "native-bcrypt"),
+                sys("net-native", "bench-net-winsock", ""),
                 sys("tokio-tungstenite", "bench-tokio-tungstenite", ""),
                 sys("tungstenite", "bench-tungstenite", ""),
                 sys("async-tungstenite", "bench-async-tungstenite", ""),
