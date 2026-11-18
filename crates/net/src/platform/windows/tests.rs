@@ -126,16 +126,9 @@ fn wait_zero(counter: &AtomicUsize, what: &str) {
     }
 }
 
-/// Builder for live tests: `NET_TEST_TRANSPORT=winsock` (with the
-/// `winsock-transport` feature) runs them on the Winsock transport instead
-/// of `WinHTTP`.
+/// Builder for live tests (they run on the stack the build selects).
 fn builder() -> crate::ClientOptions {
-    let b = Client::builder();
-    #[cfg(feature = "winsock-transport")]
-    if std::env::var("NET_TEST_TRANSPORT").is_ok_and(|v| v == "winsock") {
-        return b.windows_transport(crate::Transport::Winsock);
-    }
-    b
+    Client::builder()
 }
 
 fn client() -> Client {
@@ -781,7 +774,6 @@ fn loopback_winsock_websocket_close_timeout() {
     let port = ws_echo_server(WsCloseReply::Withhold);
     let c = Client::builder()
         .proxy(crate::ProxyOptions::None)
-        .windows_transport(crate::Transport::Winsock)
         .build()
         .expect("client");
     block_on(async {

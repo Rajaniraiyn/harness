@@ -62,13 +62,18 @@ pub enum Autologon {
     Always,
 }
 
-/// Windows: how [`ProxyOptions::System`] is resolved.
+/// Windows `WinHTTP` stack: how [`ProxyOptions::System`] is resolved.
 ///
 /// `WinHTTP`'s automatic-proxy session evaluates the system configuration
 /// (WPAD / PAC / static + bypass list) for every request, ~60 µs of
 /// serialized work that caps a process near 10k requests/s. Other OSes
 /// resolve natively and cheaply (`CFNetwork`, libcurl, `HttpEngine`), so
 /// the knob is Windows-only.
+///
+/// With the `winsock-transport` cargo feature system proxies are always
+/// resolved once per origin ([`Self::PerOrigin`]): that stack chooses
+/// itself or `WinHTTP` per origin from the route, so this option has no
+/// effect there.
 #[cfg(windows)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 #[non_exhaustive]
@@ -81,41 +86,6 @@ pub enum ProxyResolution {
     /// origins), with failover along the resolved list (proxies, `DIRECT`)
     /// and a 5-minute penalty for proxies that refuse connections.
     PerOrigin,
-}
-
-/// Windows: which stack carries a client's HTTP/1.1, HTTP/2 and WebSocket
-/// traffic.
-#[cfg(windows)]
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum Transport {
-    /// `WinHTTP` for everything.
-    #[default]
-    WinHttp,
-    /// `net`'s own HTTP/1.1, HTTP/2 and WebSocket framing over Winsock on
-    /// `rt`'s reactor, with TLS from `SChannel` (SSPI): no `WinHTTP` threads,
-    /// lower per-request CPU. HTTP/3, explicit proxies, system proxies that
-    /// resolve to a proxy (resolved once per origin) and `Negotiate` / `NTLM`
-    /// challenges still go through `WinHTTP`, with identical semantics.
-    /// Requires the `winsock-transport` cargo feature (off by default).
-    #[cfg(feature = "winsock-transport")]
-    Winsock,
-}
-
-/// Windows, [`Transport::Winsock`]: which TLS record layer protects
-/// application data (both use `SChannel` for the handshake, certificate
-/// validation and session resumption).
-#[cfg(all(windows, feature = "winsock-transport"))]
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum TlsRecords {
-    /// `EncryptMessage` / `DecryptMessage` (TLS 1.2 and 1.3).
-    #[default]
-    Sspi,
-    /// Experimental: TLS 1.3 handshake in `SChannel` message mode, records
-    /// sealed with `BCrypt` AEAD by `net`; servers without TLS 1.3 fall back
-    /// to [`Self::Sspi`] (remembered per origin).
-    Bcrypt,
 }
 
 /// Session-level options shared by every request on a [`crate::Client`].
@@ -216,12 +186,6 @@ pub struct ClientOptions {
     /// Windows: system proxy resolution granularity.
     #[cfg(windows)]
     pub proxy_resolution: ProxyResolution,
-    /// Windows: HTTP stack (default `WinHTTP`).
-    #[cfg(windows)]
-    pub windows_transport: Transport,
-    /// Windows, Winsock transport: TLS record layer.
-    #[cfg(all(windows, feature = "winsock-transport"))]
-    pub windows_tls_records: TlsRecords,
     /// Linux: `CURLOPT_TCP_KEEPALIVE`.
     #[cfg(all(target_os = "linux", not(target_os = "android")))]
     pub tcp_keepalive: bool,
@@ -265,10 +229,6 @@ impl Default for ClientOptions {
             autologon: Autologon::default(),
             #[cfg(windows)]
             proxy_resolution: ProxyResolution::PerUrl,
-            #[cfg(windows)]
-            windows_transport: Transport::WinHttp,
-            #[cfg(all(windows, feature = "winsock-transport"))]
-            windows_tls_records: TlsRecords::Sspi,
             #[cfg(all(target_os = "linux", not(target_os = "android")))]
             tcp_keepalive: true,
             #[cfg(target_os = "android")]
@@ -457,14 +417,6 @@ setters!(ClientOptions {
     autologon: Autologon,
     /// System proxy resolution granularity.
     proxy_resolution: ProxyResolution,
-    /// HTTP stack.
-    windows_transport: Transport,
-});
-
-#[cfg(all(windows, feature = "winsock-transport"))]
-setters!(ClientOptions {
-    /// Winsock transport TLS record layer.
-    windows_tls_records: TlsRecords,
 });
 
 #[cfg(all(target_os = "linux", not(target_os = "android")))]

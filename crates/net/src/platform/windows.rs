@@ -1,5 +1,9 @@
-//! `WinHTTP` backend: one lazily opened async session per client; every
-//! request and WebSocket is driven by `WinHTTP`'s own callbacks (no threads).
+//! Windows backend. Without the `winsock-transport` cargo feature it is
+//! `WinHTTP`: one lazily opened async session per client; every request and
+//! WebSocket is driven by `WinHTTP`'s own callbacks (no threads). With the
+//! feature, [`native`] (HTTP/1.1, HTTP/2, WebSocket over Winsock) is the
+//! stack, and hands `WinHTTP` only what it does not serve (HTTP/3, explicit
+//! or resolved system proxies, `Negotiate` / `NTLM`).
 //!
 //! - [`transfer`] — request / response / streamed body with backpressure + cancel.
 //! - [`ws`] — async WebSocket on the same session.
@@ -33,9 +37,7 @@ use self::ffi::{Handle, Hinternet};
 use self::proxy::{Hop, ProxyCache, Route};
 use super::Prepared;
 use crate::error::NetError;
-use crate::options::{
-    Autologon, ClientOptions, HttpVersionPref, NetworkAccess, ProxyResolution, Transport,
-};
+use crate::options::{Autologon, ClientOptions, HttpVersionPref, NetworkAccess, ProxyResolution};
 use crate::policy::{CREDENTIAL_HEADERS, ProxyOptions};
 use crate::reactor::ChunkSender;
 
@@ -96,13 +98,13 @@ pub(super) struct Session {
     proxies: Option<ProxyCache>,
 }
 
-/// Windows client: `WinHTTP`, plus the native transport when selected
-/// ([`Transport::Winsock`]), which falls back to `WinHTTP` per request.
+/// Windows client: `WinHTTP`, under the native stack when the build
+/// selects it (see the module docs).
 #[derive(Debug)]
 pub(crate) struct PlatformClient {
     winhttp: Arc<WinHttp>,
     #[cfg(feature = "winsock-transport")]
-    native: Option<native::Native>,
+    native: native::Native,
 }
 
 /// `WinHTTP` client: options + the lazily opened session.
@@ -117,19 +119,14 @@ impl PlatformClient {
     /// Cheap: the OS session opens on first use.
     #[expect(clippy::unnecessary_wraps, reason = "uniform backend constructor")]
     pub(crate) fn new(options: Arc<ClientOptions>) -> Result<Self, NetError> {
-        #[cfg(feature = "winsock-transport")]
-        let native = options.windows_transport == Transport::Winsock;
         let winhttp = Arc::new(WinHttp {
             session: OnceLock::new(),
             options,
         });
-        #[cfg(feature = "winsock-transport")]
-        let native =
-            native.then(|| native::Native::new(Arc::clone(&winhttp.options), Arc::clone(&winhttp)));
         Ok(Self {
-            winhttp,
             #[cfg(feature = "winsock-transport")]
-            native,
+            native: native::Native::new(Arc::clone(&winhttp.options), Arc::clone(&winhttp)),
+            winhttp,
         })
     }
 
@@ -142,20 +139,20 @@ impl PlatformClient {
     pub(crate) fn start(&self, req: Prepared, body: ChunkSender) -> Result<(), NetError> {
         check_network(self.winhttp.options.network_access())?;
         #[cfg(feature = "winsock-transport")]
-        if let Some(native) = &self.native {
-            return native.start(req, body);
-        }
-        self.winhttp.start(req, body)
+        let stack = &self.native;
+        #[cfg(not(feature = "winsock-transport"))]
+        let stack = &*self.winhttp;
+        stack.start(req, body)
     }
 
-    /// WebSocket upgrade on the shared session (first usable hop; no failover).
+    /// WebSocket upgrade (on `WinHTTP`: the first usable hop, no failover).
     pub(crate) async fn connect_ws(&self, req: Prepared) -> Result<PlatformWebSocket, NetError> {
         check_network(self.winhttp.options.network_access())?;
         #[cfg(feature = "winsock-transport")]
-        if let Some(native) = &self.native {
-            return native.connect_ws(req).await;
-        }
-        self.winhttp.connect_ws(req).await
+        let stack = &self.native;
+        #[cfg(not(feature = "winsock-transport"))]
+        let stack = &*self.winhttp;
+        stack.connect_ws(req).await
     }
 }
 
@@ -231,11 +228,10 @@ fn denied(access: NetworkAccess, hint: ffi::ConnectivityHint) -> Option<&'static
 }
 
 /// System proxies resolved once per origin: [`ProxyResolution::PerOrigin`],
-/// and always under the native transport (which must know the route
-/// before choosing a stack).
+/// and by design with the `winsock-transport` stack, which picks itself or
+/// `WinHTTP` per origin from that route (documented on [`ProxyResolution`]).
 fn per_origin_proxy(options: &ClientOptions) -> bool {
-    options.proxy_resolution == ProxyResolution::PerOrigin
-        || cfg!(feature = "winsock-transport") && options.windows_transport != Transport::WinHttp
+    cfg!(feature = "winsock-transport") || options.proxy_resolution == ProxyResolution::PerOrigin
 }
 
 /// QUIC handshake budget whenever HTTP/3 is attempted (`Http3` for every

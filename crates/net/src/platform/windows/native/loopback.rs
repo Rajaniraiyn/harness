@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use crate::{Client, NetError, Request, TimeoutPhase, Transport};
+use crate::{Client, NetError, Request, TimeoutPhase};
 
 /// One parsed request as the test server saw it.
 #[derive(Debug, Clone)]
@@ -85,7 +85,6 @@ fn serve(mut conn: TcpStream, handler: &Handler) {
 
 pub(super) fn native() -> Client {
     Client::builder()
-        .windows_transport(Transport::Winsock)
         .proxy(crate::ProxyOptions::None)
         .timeout(Duration::from_secs(20))
         .build()
@@ -245,7 +244,6 @@ fn timeouts_and_errors() {
         ok("x")
     }));
     let c = Client::builder()
-        .windows_transport(Transport::Winsock)
         .proxy(crate::ProxyOptions::None)
         .idle_timeout(Duration::from_millis(300))
         .build()
@@ -283,7 +281,6 @@ fn streams_big_body_with_backpressure_and_cancel() {
         v
     }));
     let c = Client::builder()
-        .windows_transport(Transport::Winsock)
         .proxy(crate::ProxyOptions::None)
         .body_high_water(64 * 1024)
         .body_low_water(16 * 1024)
@@ -334,46 +331,42 @@ fn live_native_tls_direct() {
 #[test]
 #[ignore = "network"]
 fn live_native_h2_multiplexed() {
-    for records in [crate::TlsRecords::Sspi, crate::TlsRecords::Bcrypt] {
-        let c = Client::builder()
-            .windows_transport(Transport::Winsock)
-            .windows_tls_records(records)
-            .http_version(crate::HttpVersionPref::Http2)
-            .timeout(Duration::from_secs(20))
-            .build()
-            .expect("client");
-        rt::run(async {
-            let r = c
-                .send(Request::get("https://www.google.com/"))
-                .await
-                .expect("GET");
-            eprintln!("{records:?}: google {} {:?}", r.status, r.version);
-            assert_eq!(r.version, Some(crate::Version::HTTP_2));
-            assert!(!r.bytes().await.expect("body").is_empty());
-            let joins: Vec<_> = (0..16)
-                .map(|i| {
-                    let c = c.clone();
-                    rt::spawn(async move {
-                        let r = c
-                            .send(Request::get(format!(
-                                "https://www.google.com/robots.txt?{i}"
-                            )))
-                            .await
-                            .expect("parallel");
-                        assert_eq!(r.version, Some(crate::Version::HTTP_2));
-                        r.text().await.expect("body").len()
-                    })
+    let c = Client::builder()
+        .http_version(crate::HttpVersionPref::Http2)
+        .timeout(Duration::from_secs(20))
+        .build()
+        .expect("client");
+    rt::run(async {
+        let r = c
+            .send(Request::get("https://www.google.com/"))
+            .await
+            .expect("GET");
+        eprintln!("google {} {:?}", r.status, r.version);
+        assert_eq!(r.version, Some(crate::Version::HTTP_2));
+        assert!(!r.bytes().await.expect("body").is_empty());
+        let joins: Vec<_> = (0..16)
+            .map(|i| {
+                let c = c.clone();
+                rt::spawn(async move {
+                    let r = c
+                        .send(Request::get(format!(
+                            "https://www.google.com/robots.txt?{i}"
+                        )))
+                        .await
+                        .expect("parallel");
+                    assert_eq!(r.version, Some(crate::Version::HTTP_2));
+                    r.text().await.expect("body").len()
                 })
-                .collect();
-            for j in joins {
-                assert!(j.await > 0);
-            }
-            let r = c
-                .send(Request::post("https://httpbin.org/post").body("h2 body"))
-                .await
-                .expect("POST");
-            eprintln!("{records:?}: httpbin {} {:?}", r.status, r.version);
-            assert!(r.text().await.expect("body").contains("h2 body"));
-        });
-    }
+            })
+            .collect();
+        for j in joins {
+            assert!(j.await > 0);
+        }
+        let r = c
+            .send(Request::post("https://httpbin.org/post").body("h2 body"))
+            .await
+            .expect("POST");
+        eprintln!("httpbin {} {:?}", r.status, r.version);
+        assert!(r.text().await.expect("body").contains("h2 body"));
+    });
 }
