@@ -347,6 +347,7 @@ struct Opened {
 impl Opened {
     /// Status callback flags: `base`, plus `REDIRECT` when credentials may
     /// need stripping.
+    #[cfg(not(feature = "winsock-transport"))]
     fn callback_flags(&self, base: u32) -> u32 {
         if self.strip_origin.is_some() {
             base | wh::WINHTTP_CALLBACK_FLAG_REDIRECT
