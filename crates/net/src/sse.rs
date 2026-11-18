@@ -154,8 +154,8 @@ impl Slot {
 /// Field storage, indexed `[data, id, event]`; `id` / `event` are UTF-8.
 #[derive(Clone)]
 enum Repr {
-    /// Small events: a copy of the wire window holding the fields (or of
-    /// the gathered fields), with `(start, len)` per field.
+    /// Small events: the fields gathered into one fixed array, with
+    /// `(start, len)` per field.
     Inline {
         bytes: [u8; INLINE],
         pos: [[u8; 2]; 3],
@@ -165,26 +165,6 @@ enum Repr {
 }
 
 impl Repr {
-    /// Fields that are all spans of `chunk` within the [`INLINE`] bytes
-    /// before `end` (where the event's blank line starts): one fixed-size
-    /// copy of that window.
-    #[inline]
-    fn window(chunk: &[u8], end: usize, spans: [Span; 3]) -> Option<Self> {
-        let base = end.saturating_sub(INLINE);
-        let bytes = *chunk.get(base..)?.first_chunk::<INLINE>()?;
-        let mut pos = [[ABSENT, 0]; 3];
-        for (p, s) in pos.iter_mut().zip(spans) {
-            if s.start <= s.end {
-                if s.start < base {
-                    return None;
-                }
-                // Fits: the field lies inside the window.
-                *p = [(s.start - base) as u8, (s.end - s.start) as u8];
-            }
-        }
-        Some(Self::Inline { bytes, pos })
-    }
-
     /// Gather `parts` inline, if they fit.
     fn gather(parts: [Option<&[u8]>; 3]) -> Option<Self> {
         if parts.iter().flatten().map(|p| p.len()).sum::<usize>() > INLINE {
@@ -220,14 +200,16 @@ impl SseEvent {
         self.repr.part(0).unwrap_or_default()
     }
 
-    /// `data` as owned bytes (zero-copy for a shared buffer).
+    /// `data` as owned bytes: zero-copy when it is most of a shared
+    /// buffer, else copied, so a kept payload never pins a much larger
+    /// chunk.
     #[inline]
     pub fn into_data(self) -> Bytes {
         match self.repr {
-            Repr::Shared { buf, slots } => buf.slice(slots[0].range()),
-            inline @ Repr::Inline { .. } => {
-                Bytes::copy_from_slice(inline.part(0).unwrap_or_default())
+            Repr::Shared { buf, slots } if slots[0].range().len() * 2 >= buf.len() => {
+                buf.slice(slots[0].range())
             }
+            repr => Bytes::copy_from_slice(repr.part(0).unwrap_or_default()),
         }
     }
 
@@ -548,7 +530,7 @@ impl SseDecoder {
                 // Whole line inside `chunk`: values are spans of it.
                 st.check_len(len)
                     .and_then(|()| st.field(chunk, line, Src::Chunk(at)))
-            } else if let Some(ev) = st.dispatch(chunk, at) {
+            } else if let Some(ev) = st.dispatch(chunk) {
                 break Ok(Some(ev));
             } else {
                 continue;
@@ -677,9 +659,9 @@ impl State {
         Ok(())
     }
 
-    /// Blank line at `end`: build the pending event, if it has data.
+    /// Blank line: build the pending event, if it has data.
     #[inline]
-    fn dispatch(&mut self, chunk: &Bytes, end: usize) -> Option<SseEvent> {
+    fn dispatch(&mut self, chunk: &Bytes) -> Option<SseEvent> {
         let event = self.event.take();
         self.data_len = 0;
         let data = std::mem::take(&mut self.data);
@@ -688,15 +670,12 @@ impl State {
         }
         let retry = self.pending_retry.take();
         let (id, event) = (self.last_id.as_ref(), event.as_ref());
-        // Cheapest first: one fixed-size copy of the wire window, a gathered
-        // inline copy, a shared chunk (one refcount), an owned buffer.
+        // Cheapest first: an inline copy, a shared chunk (one refcount), an
+        // owned buffer.
         let spans = match (&data, at(id), at(event)) {
             (Data::One(Held::At(data)), Some(id), Some(event)) => Some([*data, id, event]),
             _ => None,
         };
-        if let Some(repr) = spans.and_then(|spans| Repr::window(chunk, end, spans)) {
-            return Some(SseEvent { repr, retry });
-        }
         let data_bytes = match &data {
             Data::One(value) => value.get(chunk),
             Data::Many(joined) => &joined[..joined.len() - 1], // trailing LF
@@ -814,38 +793,25 @@ impl SseStream {
 impl Stream for SseStream {
     type Item = Result<SseEvent, NetError>;
 
-    #[inline]
+    /// Drain the decoder, pulling a chunk whenever it runs dry, until an
+    /// event, the end or `Pending`.
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
-        match this.decoder.next_event() {
-            Ok(Some(ev)) => Poll::Ready(Some(Ok(ev))),
-            Ok(None) => this.poll_body(cx),
-            Err(e) => Poll::Ready(Some(Err(this.end(e)))),
-        }
-    }
-}
-
-impl SseStream {
-    /// The decoder ran dry: pull chunks until an event, the end or `Pending`.
-    #[inline(never)]
-    fn poll_body(&mut self, cx: &mut Context<'_>) -> Poll<Option<Result<SseEvent, NetError>>> {
         loop {
-            if self.done {
-                return Poll::Ready(None);
+            match this.decoder.next_event() {
+                Ok(Some(ev)) => return Poll::Ready(Some(Ok(ev))),
+                Err(e) => return Poll::Ready(Some(Err(this.end(e)))),
+                Ok(None) if this.done => return Poll::Ready(None),
+                Ok(None) => {}
             }
-            match Pin::new(&mut self.body).poll_next(cx) {
-                Poll::Ready(Some(Ok(chunk))) => self.decoder.feed(chunk),
-                Poll::Ready(Some(Err(e))) => return Poll::Ready(Some(Err(self.end(e)))),
+            match Pin::new(&mut this.body).poll_next(cx) {
+                Poll::Ready(Some(Ok(chunk))) => this.decoder.feed(chunk),
+                Poll::Ready(Some(Err(e))) => return Poll::Ready(Some(Err(this.end(e)))),
                 Poll::Ready(None) => {
-                    self.decoder.reset_pending();
-                    self.done = true;
+                    this.decoder.reset_pending();
+                    this.done = true;
                 }
                 Poll::Pending => return Poll::Pending,
-            }
-            match self.decoder.next_event() {
-                Ok(Some(ev)) => return Poll::Ready(Some(Ok(ev))),
-                Ok(None) => {}
-                Err(e) => return Poll::Ready(Some(Err(self.end(e)))),
             }
         }
     }
@@ -1112,6 +1078,20 @@ mod tests {
         // Small: copied inline, nothing borrowed from the chunk.
         assert_eq!((out[3].data(), out[3].id()), (&b"s"[..], Some("9")));
         assert!(!range.contains(&out[3].data().as_ptr()));
+        // Owned data shares the chunk only when it is most of it.
+        let small = out[0].clone().into_data();
+        assert!(
+            !range.contains(&small.as_ptr()),
+            "copied out of a big chunk"
+        );
+        let alone = Bytes::from(format!(
+            "data: {}
+
+",
+            "y".repeat(INLINE * 4)
+        ));
+        let ev = SseDecoder::default().push(alone.clone()).unwrap().remove(0);
+        assert!(alone.as_ptr_range().contains(&ev.into_data().as_ptr()));
     }
 
     #[test]
