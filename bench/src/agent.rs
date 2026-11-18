@@ -194,7 +194,8 @@ impl Turn {
         }
     }
 
-    /// `{p}_added_ms` (first event beyond `ttft_ms`), `{p}_lag_{p50,p99,max}_us`, `{p}_wall_ms`.
+    /// `{p}_added_ms` (first event beyond `ttft_ms`), `{p}_lag_{p50,p99,max}_us`,
+    /// `{p}_jit_{p50,p99}_us` (lag minus the turn's minimum), `{p}_wall_ms`.
     pub fn report(&self, p: &str, ttft_ms: u64) {
         if let Some(f) = self.first {
             report(
@@ -209,6 +210,9 @@ impl Turn {
             report(&format!("{p}_lag_p50_us"), at(0.5));
             report(&format!("{p}_lag_p99_us"), at(0.99));
             report(&format!("{p}_lag_max_us"), at(1.0));
+            // Jitter: lag above the turn's best (needs no shared clock).
+            report(&format!("{p}_jit_p50_us"), at(0.5) - lags[0] as f64);
+            report(&format!("{p}_jit_p99_us"), at(0.99) - lags[0] as f64);
         }
         report(
             &format!("{p}_wall_ms"),

@@ -65,7 +65,7 @@ class Turn {
     }
     this.events++;
     const m = /"ts":(\d+)/.exec(data);
-    if (m) this.lags.push(Math.max(0, now - Number(m[1])));
+    if (m) this.lags.push(now - Number(m[1]));
   }
   check(n) {
     if (this.events !== n || !this.done || this.lags.length !== n)
@@ -79,6 +79,8 @@ class Turn {
     report(`${p}_lag_p50_us`, at(0.5));
     report(`${p}_lag_p99_us`, at(0.99));
     report(`${p}_lag_max_us`, at(1));
+    report(`${p}_jit_p50_us`, at(0.5) - xs[0]);
+    report(`${p}_jit_p99_us`, at(0.99) - xs[0]);
     report(`${p}_wall_ms`, performance.now() - this.start);
   }
 }
