@@ -194,12 +194,9 @@ impl Client {
         let prepared = self.prepare(req, Kind::WebSocket)?;
         let total = prepared.timeouts.total;
         let connect = self.inner.backend.connect_ws(prepared);
-        let socket = match total {
-            Some(t) => rt::timeout(t, connect)
-                .await
-                .map_err(|_| NetError::timeout(TimeoutPhase::Total))??,
-            None => connect.await?,
-        };
+        let socket = util::within(total, connect)
+            .await
+            .map_err(|_| NetError::timeout(TimeoutPhase::Total))??;
         Ok(WsConnection::new(socket))
     }
 

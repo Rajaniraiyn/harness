@@ -47,6 +47,18 @@ struct TlsState {
     closed: bool,
 }
 
+impl TlsState {
+    fn new(rec: Box<dyn Record>, leftover: Vec<u8>) -> Self {
+        Self {
+            sizes: rec.sizes(),
+            rec,
+            crx: leftover,
+            reply: Vec::new(),
+            closed: false,
+        }
+    }
+}
+
 /// A connected transport stream.
 pub(crate) struct Conn {
     sock: Socket,
@@ -81,71 +93,44 @@ impl Conn {
         port: u16,
         tls: Option<&Arc<Credential>>,
         offer: Alpn,
-        records: TlsRecords,
+        mut records: TlsRecords,
     ) -> Result<(Self, bool), NetError> {
-        let mut sock = tcp::connect(host, port).await?;
         let mut fell_back = false;
-        if records == TlsRecords::Bcrypt
-            && let Some(cred) = tls
-        {
-            if let Some((rec, alpn, leftover)) =
-                tls::handshake_bcrypt(&sock, cred, host, offer).await?
-            {
-                let sizes = rec.sizes();
-                return Ok((
-                    Self {
-                        sock,
-                        tls: Some(TlsState {
-                            rec,
-                            sizes,
-                            crx: leftover,
-                            reply: Vec::new(),
-                            closed: false,
-                        }),
-                        rx: BytesMut::new(),
-                        wbuf: Vec::new(),
-                        alpn,
-                        read: MIN_READ,
-                    },
-                    false,
-                ));
+        loop {
+            // One connect site (a fallback loops): its state machine is emitted once.
+            let sock = tcp::connect(host, port).await?;
+            let Some(cred) = tls else {
+                return Ok((Self::new(sock, None, Alpn::Http1), false));
+            };
+            if records == TlsRecords::Bcrypt {
+                if let Some((rec, alpn, leftover)) =
+                    tls::handshake_bcrypt(&sock, cred, host, offer).await?
+                {
+                    return Ok((
+                        Self::new(sock, Some(TlsState::new(rec, leftover)), alpn),
+                        false,
+                    ));
+                }
+                fell_back = true;
+                records = TlsRecords::Sspi;
+                continue;
             }
-            fell_back = true;
-            sock = tcp::connect(host, port).await?;
+            let (session, leftover) = tls::handshake(&sock, cred, host, offer).await?;
+            let alpn = session.alpn();
+            let state = TlsState::new(tls::record_layer(session), leftover);
+            return Ok((Self::new(sock, Some(state), alpn), fell_back));
         }
-        let Some(cred) = tls else {
-            return Ok((
-                Self {
-                    sock,
-                    tls: None,
-                    rx: BytesMut::new(),
-                    wbuf: Vec::new(),
-                    alpn: Alpn::Http1,
-                    read: MIN_READ,
-                },
-                false,
-            ));
-        };
-        let (session, leftover) = tls::handshake(&sock, cred, host, offer).await?;
-        let alpn = session.alpn();
-        let sizes = session.sizes();
-        Ok((
-            Self {
-                sock,
-                tls: Some(TlsState {
-                    rec: tls::record_layer(session),
-                    sizes,
-                    crx: leftover,
-                    reply: Vec::new(),
-                    closed: false,
-                }),
-                rx: BytesMut::new(),
-                wbuf: Vec::new(),
-                alpn,
-                read: MIN_READ,
-            },
-            fell_back,
-        ))
+    }
+
+    fn new(sock: Socket, tls: Option<TlsState>, alpn: Alpn) -> Self {
+        Self {
+            sock,
+            tls,
+            rx: BytesMut::new(),
+            wbuf: Vec::new(),
+            alpn,
+            read: MIN_READ,
+        }
     }
 
     pub(crate) fn alpn(&self) -> Alpn {

@@ -35,7 +35,6 @@ mod tcp;
 mod tls;
 mod ws;
 
-use std::collections::HashSet;
 use std::future::{Future, poll_fn};
 use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -61,6 +60,7 @@ use crate::platform::Prepared;
 use crate::policy::{self, CREDENTIAL_HEADERS, ProxyOptions, Redirect};
 use crate::reactor::{BodyControl, ChunkSender, HeadInfo};
 use crate::response::Head;
+use crate::util::within;
 
 /// The native transport of one client.
 #[derive(Debug)]
@@ -77,7 +77,7 @@ pub(super) struct Shared {
     cred: OnceLock<Result<Arc<Credential>, NetError>>,
     pool: Arc<Pool>,
     /// [`TlsRecords::Bcrypt`]: origins that could not do it (TLS 1.2).
-    no_bcrypt: Mutex<HashSet<Origin>>,
+    no_bcrypt: Mutex<Vec<Origin>>,
 }
 
 impl Native {
@@ -216,7 +216,7 @@ impl Shared {
         {
             return Ok(Link::H1(c, true));
         }
-        let (conn, _) = self.connect(origin, req, flow, offer).await?;
+        let (conn, _) = outline(self.connect(origin, req, flow, offer)).await?;
         if conn.alpn() == Alpn::H2 {
             let h2 = H2Conn::start(conn);
             self.pool.put_h2(origin, &h2);
@@ -233,7 +233,7 @@ impl Shared {
         req: &Prepared,
         flow: &Flow,
     ) -> Result<(Conn, bool), NetError> {
-        self.connect(origin, req, flow, Alpn::Http1).await
+        outline(self.connect(origin, req, flow, Alpn::Http1)).await
     }
 
     /// A new connection, within the connect timeout (`offer`: the best ALPN
@@ -256,19 +256,19 @@ impl Shared {
             TlsRecords::Sspi
         };
         let connect = Conn::connect(&origin.host, origin.port, cred, offer, records);
-        let (conn, fell_back) = match req.timeouts.connect {
-            Some(t) => cancellable(flow, rt::timeout(t, connect))
-                .await?
-                .map_err(|_| NetError::timeout(TimeoutPhase::Connect))??,
-            None => cancellable(flow, connect).await??,
-        };
+        let (conn, fell_back) = cancellable(flow, within(req.timeouts.connect, connect))
+            .await?
+            .map_err(|_| NetError::timeout(TimeoutPhase::Connect))??;
         if fell_back {
-            self.lock_no_bcrypt().insert(origin.clone());
+            let mut no = self.lock_no_bcrypt();
+            if !no.contains(origin) {
+                no.push(origin.clone());
+            }
         }
         Ok((conn, false))
     }
 
-    fn lock_no_bcrypt(&self) -> std::sync::MutexGuard<'_, HashSet<Origin>> {
+    fn lock_no_bcrypt(&self) -> std::sync::MutexGuard<'_, Vec<Origin>> {
         self.no_bcrypt
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -370,6 +370,17 @@ impl Flow {
     }
 }
 
+/// `fut` behind a pointer the optimizer cannot see through, so its state
+/// machine is emitted once instead of inside every awaiting one (one
+/// allocation per call: for connection setup and other once-per-exchange
+/// steps, not per-chunk paths).
+#[inline(never)]
+fn outline<'a, T>(
+    fut: impl Future<Output = T> + Send + 'a,
+) -> Pin<Box<dyn Future<Output = T> + Send + 'a>> {
+    Box::pin(fut)
+}
+
 /// `fut`, failing with [`NetError::Cancelled`] once the consumer is gone.
 async fn cancellable<F: Future>(flow: &Flow, fut: F) -> Result<F::Output, NetError> {
     let mut fut = pin!(fut);
@@ -468,22 +479,19 @@ pub(super) async fn send_and_read_head(
         retry: true,
     };
     conn.queue(&head)?;
-    match body {
-        Some(b) if b.len() <= 16 * 1024 => {
-            conn.queue(b)?;
-            cancellable(flow, conn.flush())
-                .await?
-                .map_err(|e| lost(e.into()))?;
-        }
-        Some(b) => {
-            cancellable(flow, conn.flush())
-                .await?
-                .map_err(|e| lost(e.into()))?;
-            cancellable(flow, conn.write_all(b)).await?.map_err(lost)?;
-        }
-        None => cancellable(flow, conn.flush())
-            .await?
-            .map_err(|e| lost(e.into()))?,
+    // A small body rides with the head; a large one follows it.
+    let (small, large) = match body {
+        Some(b) if b.len() > 16 * 1024 => (None, Some(b)),
+        b => (b, None),
+    };
+    if let Some(b) = small {
+        conn.queue(b)?;
+    }
+    cancellable(flow, conn.flush())
+        .await?
+        .map_err(|e| lost(e.into()))?;
+    if let Some(b) = large {
+        cancellable(flow, conn.write_all(b)).await?.map_err(lost)?;
     }
     let mut received = false;
     loop {
@@ -680,7 +688,7 @@ async fn request_once(
                 }
             }
             Link::H1(mut conn, reused) => {
-                match send_and_read_head(&mut conn, req, origin, flow, timer).await {
+                match outline(send_and_read_head(&mut conn, req, origin, flow, timer)).await {
                     Ok(head) => {
                         let framing = h1::framing(&req.method, head.status, &head.headers)?;
                         let keep = !close_requested

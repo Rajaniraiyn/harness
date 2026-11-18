@@ -296,9 +296,11 @@ pub(super) async fn connect(
         );
         // The upgrade always runs on a fresh HTTP/1.1 connection.
         let (mut conn, _) = shared.connect_new(&origin, &req, &flow).await?;
-        let head = send_and_read_head(&mut conn, &req, &origin, &flow, &mut timer)
-            .await
-            .map_err(|f| f.err)?;
+        let head = super::outline(send_and_read_head(
+            &mut conn, &req, &origin, &flow, &mut timer,
+        ))
+        .await
+        .map_err(|f| f.err)?;
         if head.status == 101 {
             check_upgrade(&head.headers, key_b64.as_bytes())?;
             return Ok(NativeWebSocket::new(conn, shared.options.max_ws_message));

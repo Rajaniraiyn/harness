@@ -12,7 +12,7 @@
 //! `REFUSED_STREAM` before a response make the request retryable on a new
 //! connection. Server push is disabled.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::future::poll_fn;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -223,8 +223,59 @@ struct Stream {
     flow: Arc<Flow>,
 }
 
+/// Open streams by id. Ids only grow, so appending keeps the `Vec` sorted
+/// and lookups are a binary search (at most `max_concurrent` entries;
+/// no hashing, little code).
+#[derive(Default)]
+struct Streams(Vec<(u32, Stream)>);
+
+impl Streams {
+    fn at(&self, id: u32) -> Result<usize, usize> {
+        self.0.binary_search_by_key(&id, |e| e.0)
+    }
+
+    fn get(&self, id: u32) -> Option<&Stream> {
+        self.at(id).ok().map(|i| &self.0[i].1)
+    }
+
+    fn get_mut(&mut self, id: u32) -> Option<&mut Stream> {
+        self.at(id).ok().map(|i| &mut self.0[i].1)
+    }
+
+    fn insert(&mut self, id: u32, st: Stream) {
+        match self.at(id) {
+            Ok(i) => self.0[i].1 = st,
+            Err(i) => self.0.insert(i, (id, st)),
+        }
+    }
+
+    fn remove(&mut self, id: u32) -> Option<Stream> {
+        self.at(id).ok().map(|i| self.0.remove(i).1)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn keys(&self) -> impl Iterator<Item = &u32> {
+        self.0.iter().map(|e| &e.0)
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (&u32, &Stream)> {
+        self.0.iter().map(|e| (&e.0, &e.1))
+    }
+
+    fn iter_mut(&mut self) -> impl Iterator<Item = (&u32, &mut Stream)> {
+        self.0.iter_mut().map(|e| (&e.0, &mut e.1))
+    }
+
+    fn values_mut(&mut self) -> impl Iterator<Item = &mut Stream> {
+        self.0.iter_mut().map(|e| &mut e.1)
+    }
+}
+
 struct State {
-    streams: HashMap<u32, Stream>,
+    streams: Streams,
     /// Streams whose HEADERS are not written yet, in id order.
     opening: VecDeque<u32>,
     next_id: u32,
@@ -278,7 +329,7 @@ impl H2Conn {
         ctrl.extend_from_slice(&(CONN_WINDOW - 65_535).to_be_bytes());
         let h2 = Arc::new(Self {
             state: Mutex::new(State {
-                streams: HashMap::new(),
+                streams: Streams::default(),
                 opening: VecDeque::new(),
                 next_id: 1,
                 active: 0,
@@ -418,7 +469,7 @@ impl StreamRef {
     pub(crate) fn poll_head(&self, cx: &Context<'_>) -> Poll<Result<Block, StreamError>> {
         let mut s = self.conn.lock();
         let error = s.error.clone();
-        let Some(st) = s.streams.get_mut(&self.id) else {
+        let Some(st) = s.streams.get_mut(self.id) else {
             return Poll::Ready(Err(StreamError {
                 err: error.unwrap_or_else(|| NetError::Protocol("HTTP/2 stream closed".into())),
                 retry: false,
@@ -442,7 +493,7 @@ impl StreamRef {
         self.attached = true;
         let done = {
             let mut s = self.conn.lock();
-            let Some(st) = s.streams.get_mut(&self.id) else {
+            let Some(st) = s.streams.get_mut(self.id) else {
                 tx.close();
                 return;
             };
@@ -462,7 +513,7 @@ impl StreamRef {
                 retire(&mut s, self.id);
             } else {
                 let driver = s.driver_waker.clone();
-                let st = s.streams.get_mut(&self.id).expect("stream");
+                let st = s.streams.get_mut(self.id).expect("stream");
                 // Pause / resume / cancel from the consumer now wake the driver.
                 if let Some(w) = &driver {
                     st.flow.waker.register(w);
@@ -487,7 +538,7 @@ impl Drop for StreamRef {
             return;
         }
         let mut s = self.conn.lock();
-        if let Some(st) = s.streams.get_mut(&self.id) {
+        if let Some(st) = s.streams.get_mut(self.id) {
             st.sink = Sink::Discard;
             if st.remote_done {
                 retire(&mut s, self.id);
@@ -518,7 +569,7 @@ fn finish(tx: &ChunkSender, inflate: Option<&Inflate>) {
 
 /// Forget a finished stream.
 fn retire(s: &mut State, id: u32) {
-    if let Some(st) = s.streams.remove(&id)
+    if let Some(st) = s.streams.remove(id)
         && st.counted
     {
         s.active = s.active.saturating_sub(1);
@@ -536,7 +587,7 @@ impl State {
         self.error.get_or_insert_with(|| err.clone());
         let ids: Vec<u32> = self.streams.keys().copied().collect();
         for id in ids {
-            let retry = self.streams.get(&id).is_some_and(|st| st.request.is_some());
+            let retry = self.streams.get(id).is_some_and(|st| st.request.is_some());
             abort(
                 self,
                 id,
@@ -575,11 +626,11 @@ impl State {
             .map(|(&id, _)| id)
             .collect();
         for id in cancelled {
-            let started = self.streams.get(&id).is_some_and(|st| st.request.is_none());
-            if started && !self.streams[&id].remote_done {
+            let started = self.streams.get(id).is_some_and(|st| st.request.is_none());
+            if started && !self.streams.get(id).is_some_and(|st| st.remote_done) {
                 self.reset(id, CANCEL);
             }
-            if let Some(st) = self.streams.get_mut(&id)
+            if let Some(st) = self.streams.get_mut(id)
                 && let Sink::Attached { tx, .. } = &st.sink
             {
                 tx.fail(NetError::Cancelled);
@@ -602,7 +653,7 @@ impl State {
                 break;
             };
             let max = self.peer.max_frame;
-            let Some(st) = self.streams.get_mut(&id) else {
+            let Some(st) = self.streams.get_mut(id) else {
                 continue;
             };
             let block = st.request.take().expect("unsent request");
@@ -641,7 +692,7 @@ impl State {
         // Request bodies within the windows.
         let max = self.peer.max_frame;
         let mut frames = Vec::new();
-        for (&id, st) in &mut self.streams {
+        for (&id, st) in self.streams.iter_mut() {
             if st.request.is_some() {
                 continue;
             }
@@ -763,14 +814,14 @@ fn frame(
             }
             s.conn_unacked += fh.len as u32;
             let range = unpad(DATA, fh.flags, p).map_err(|c| conn_err(c, "bad padding"))?;
-            let Some(st) = s.streams.get_mut(&fh.stream) else {
+            let Some(st) = s.streams.get_mut(fh.stream) else {
                 return Ok(()); // closed / reset: window accounted above
             };
             st.unacked += fh.len as u32;
             if i64::from(st.unacked) > i64::from(STREAM_WINDOW) {
                 let id = fh.stream;
                 s.reset(id, FLOW_CONTROL_ERROR);
-                if let Some(st) = s.streams.remove(&id) {
+                if let Some(st) = s.streams.remove(id) {
                     fail_stream(st, h2_error(FLOW_CONTROL_ERROR, "stream window exceeded"));
                 }
                 return Ok(());
@@ -814,7 +865,7 @@ fn frame(
             }
             let code = u32::from_be_bytes([p[0], p[1], p[2], p[3]]);
             // NO_ERROR after a complete response is just the server's cleanup.
-            let complete = s.streams.get(&fh.stream).is_some_and(|st| st.remote_done);
+            let complete = s.streams.get(fh.stream).is_some_and(|st| st.remote_done);
             if !(complete && code == NO_ERROR) {
                 let err = h2_error(code, "stream reset by the server");
                 abort(
@@ -875,7 +926,7 @@ fn frame(
                 if s.send_window > MAX_WINDOW {
                     return Err(conn_err(FLOW_CONTROL_ERROR, "window overflow"));
                 }
-            } else if let Some(st) = s.streams.get_mut(&fh.stream) {
+            } else if let Some(st) = s.streams.get_mut(fh.stream) {
                 st.send_window += inc;
                 if inc == 0 || st.send_window > MAX_WINDOW {
                     let id = fh.stream;
@@ -887,7 +938,7 @@ fn frame(
                             FLOW_CONTROL_ERROR
                         },
                     );
-                    if let Some(st) = s.streams.remove(&id) {
+                    if let Some(st) = s.streams.remove(id) {
                         fail_stream(st, h2_error(FLOW_CONTROL_ERROR, "bad WINDOW_UPDATE"));
                     }
                 }
@@ -911,14 +962,14 @@ fn refuse(s: &mut State, id: u32) {
 /// an attached body fails now. A complete response is left intact.
 fn abort(s: &mut State, id: u32, e: StreamError) {
     let StreamError { err, retry } = e;
-    let Some(st) = s.streams.get_mut(&id) else {
+    let Some(st) = s.streams.get_mut(id) else {
         return;
     };
     if std::mem::take(&mut st.counted) {
         s.active = s.active.saturating_sub(1);
     }
     s.opening.retain(|&o| o != id);
-    let st = s.streams.get_mut(&id).expect("stream");
+    let st = s.streams.get_mut(id).expect("stream");
     st.request = None;
     st.body = None;
     match &mut st.head {
@@ -942,10 +993,10 @@ fn abort(s: &mut State, id: u32, e: StreamError) {
         Sink::Buffer(_) => st.failed = Some(err),
         Sink::Attached { tx, .. } => {
             tx.fail(err);
-            s.streams.remove(&id);
+            s.streams.remove(id);
         }
         Sink::Discard => {
-            s.streams.remove(&id);
+            s.streams.remove(id);
         }
     }
 }
@@ -963,7 +1014,7 @@ fn headers(
         .hpack
         .decode(block, MAX_HEADER_LIST)
         .map_err(|e| (COMPRESSION_ERROR, e))?;
-    let Some(st) = s.streams.get_mut(&id) else {
+    let Some(st) = s.streams.get_mut(id) else {
         return Ok(());
     };
     if let HeadSlot::Pending(w) = &mut st.head {
@@ -1005,7 +1056,7 @@ fn headers(
 }
 
 fn end_of_stream(s: &mut State, id: u32) {
-    let Some(st) = s.streams.get_mut(&id) else {
+    let Some(st) = s.streams.get_mut(id) else {
         return;
     };
     st.remote_done = true;

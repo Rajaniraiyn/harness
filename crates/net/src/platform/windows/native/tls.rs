@@ -218,10 +218,6 @@ impl Drop for Session {
 }
 
 impl Session {
-    pub(crate) fn sizes(&self) -> Sizes {
-        self.sizes
-    }
-
     pub(crate) fn alpn(&self) -> Alpn {
         self.alpn
     }
