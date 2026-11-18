@@ -52,6 +52,12 @@ const DEFAULT_MAX_AGE: Duration = Duration::from_hours(24);
 const CAPACITY: usize = 64;
 /// File inside `ClientOptions::alt_svc_dir`.
 const FILE: &str = "alt-svc.txt";
+/// First penalty for an origin whose QUIC attempt fell back to TCP; it
+/// doubles per repeat, up to `BROKEN_BASE << BROKEN_MAX_SHIFT` (~43 h).
+#[cfg(any(not(target_os = "android"), test))]
+const BROKEN_BASE: Duration = Duration::from_mins(5);
+#[cfg(any(not(target_os = "android"), test))]
+const BROKEN_MAX_SHIFT: u32 = 9;
 
 /// What one `Alt-Svc` field value says about HTTP/3 for its origin.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -164,6 +170,16 @@ pub(crate) struct AltSvcCache {
 
 type Entries = Vec<(Origin, Instant)>;
 
+/// A broken alternative (RFC 7838 §2.4): penalized until `until`;
+/// `strikes` doubles the next penalty.
+#[cfg(any(not(target_os = "android"), test))]
+#[derive(Debug)]
+struct Broken {
+    origin: Origin,
+    until: Instant,
+    strikes: u32,
+}
+
 #[derive(Debug, Default)]
 struct Learned {
     /// At most [`CAPACITY`]; a linear scan beats hashing at this size.
@@ -171,6 +187,11 @@ struct Learned {
     /// Origins whose advertisement was withdrawn here: a merge with the
     /// file must not bring them back (bounded like `h3`).
     withdrawn: Vec<Origin>,
+    /// Origins whose HTTP/3 attempt fell back to TCP on this network: not
+    /// tried again until the penalty ends (in memory only — the next
+    /// process may be on another network). Bounded like `h3`.
+    #[cfg(any(not(target_os = "android"), test))]
+    broken: Vec<Broken>,
     /// The file being read on the blocking lane.
     loading: Option<rt::JoinHandle<Entries>>,
     /// Changed since creation → written back on drop.
@@ -227,6 +248,12 @@ impl AltSvcCache {
         };
         let now = Instant::now();
         let mut l = self.learned();
+        if l.broken
+            .iter()
+            .any(|b| b.until > now && b.origin.is(host, port))
+        {
+            return false;
+        }
         let Some(i) = l.h3.iter().position(|(o, _)| o.is(host, port)) else {
             if l.h3.is_empty() && l.loading.is_none() {
                 self.any.store(false, Ordering::Relaxed); // nothing to look up
@@ -302,6 +329,45 @@ impl AltSvcCache {
         }
     }
 
+    /// The protocol an HTTP/3 attempt to `uri`'s origin ended up using: TCP marks
+    /// the alternative broken here with a doubling penalty, so a network
+    /// that drops UDP pays the QUIC handshake budget once per penalty, not
+    /// once per request (the origin keeps advertising `h3`); QUIC clears it.
+    #[cfg(any(not(target_os = "android"), test))]
+    pub(crate) fn tried_h3(&self, uri: &Uri, used: http::Version) {
+        if !LEARNS {
+            return;
+        }
+        let Some((host, port)) = https_origin(uri) else {
+            return;
+        };
+        let mut l = self.learned();
+        let at = l.broken.iter().position(|b| b.origin.is(host, port));
+        match (used == http::Version::HTTP_3, at) {
+            (true, Some(i)) => {
+                l.broken.swap_remove(i);
+            }
+            (true, None) => {}
+            (false, Some(i)) => {
+                let b = &mut l.broken[i];
+                b.strikes = b.strikes.saturating_add(1);
+                b.until = penalty_end(b.strikes);
+            }
+            (false, None) => {
+                if l.broken.len() >= CAPACITY
+                    && let Some(oldest) = (0..l.broken.len()).min_by_key(|&i| l.broken[i].until)
+                {
+                    l.broken.swap_remove(oldest);
+                }
+                l.broken.push(Broken {
+                    origin: Origin::new(host, port),
+                    until: penalty_end(1),
+                    strikes: 1,
+                });
+            }
+        }
+    }
+
     /// Write what changed back on the blocking lane (merged with what
     /// other clients saved meanwhile); `None` when nothing is to be written.
     fn persist(&mut self) -> Option<rt::JoinHandle<()>> {
@@ -322,6 +388,13 @@ impl Drop for AltSvcCache {
         // exits right away may skip it; the next run then rediscovers.
         drop(self.persist());
     }
+}
+
+#[cfg(any(not(target_os = "android"), test))]
+fn penalty_end(strikes: u32) -> Instant {
+    let penalty = BROKEN_BASE * (1 << (strikes - 1).min(BROKEN_MAX_SHIFT));
+    let now = Instant::now();
+    now.checked_add(penalty).unwrap_or(now)
 }
 
 fn insert(h3: &mut Entries, origin: Origin, expiry: Instant) {
@@ -470,6 +543,28 @@ mod tests {
         let mut h = HeaderMap::new();
         h.insert(http::header::ALT_SVC, http::HeaderValue::from_static(v));
         h
+    }
+
+    #[test]
+    fn fallback_marks_h3_broken_until_quic_succeeds() {
+        let cache = AltSvcCache::default();
+        let u = uri("https://a.example/");
+        cache.observe(&u, &h3_headers("h3=\":443\"; ma=3600"));
+        assert!(cache.knows_h3(&u));
+        cache.tried_h3(&u, http::Version::HTTP_2);
+        assert!(!cache.knows_h3(&u), "broken after a TCP fallback");
+        // Re-advertised while broken: still not tried.
+        cache.observe(&u, &h3_headers("h3=\":443\"; ma=3600"));
+        assert!(!cache.knows_h3(&u));
+        {
+            let l = cache.learned();
+            assert_eq!(l.broken[0].strikes, 1);
+        }
+        cache.tried_h3(&u, http::Version::HTTP_2);
+        assert_eq!(cache.learned().broken[0].strikes, 2, "penalty doubles");
+        cache.tried_h3(&u, http::Version::HTTP_3);
+        assert!(cache.knows_h3(&u), "QUIC worked: penalty cleared");
+        assert!(penalty_end(u32::MAX) > Instant::now());
     }
 
     fn uri(s: &str) -> Uri {

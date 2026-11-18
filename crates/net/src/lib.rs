@@ -155,6 +155,8 @@ impl Client {
         // `Uri` clones share its buffer; Alt-Svc is learned against the
         // origin that actually answered (after redirects).
         let request_uri = altsvc::LEARNS.then(|| prepared.uri.clone());
+        #[cfg(not(target_os = "android"))]
+        let tried_h3 = prepared.h3;
         let exchange = Exchange {
             head_request: prepared.method == Method::HEAD,
             decodes: prepared.decompress || platform::ALWAYS_DECODES,
@@ -170,6 +172,10 @@ impl Client {
         inner.backend.start(prepared, tx)?;
         let head = poll_fn(|cx| body.poll_head(cx)).await?;
         if let Some(uri) = request_uri {
+            #[cfg(not(target_os = "android"))]
+            if tried_h3 && let Some(version) = head.version {
+                inner.alt_svc.tried_h3(&uri, version);
+            }
             let answered = body.take_url();
             inner
                 .alt_svc

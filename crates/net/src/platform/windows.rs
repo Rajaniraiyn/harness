@@ -92,6 +92,9 @@ impl PlatformWebSocket {
 /// `WinHTTP` decodes only when we enable `WINHTTP_OPTION_DECOMPRESSION`.
 pub(crate) const ALWAYS_DECODES: bool = false;
 
+/// Upper bound on the QUIC handshake before `WinHTTP` falls back to TCP.
+const QUIC_HANDSHAKE: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// The `WinHTTP` session handle. Each transfer holds an `Arc`, so the session
 /// outlives every request even if the client is dropped mid-transfer.
 #[derive(Debug)]
@@ -247,10 +250,14 @@ fn open_session(options: &ClientOptions) -> Result<Session, NetError> {
     let h = handle.raw();
     let h3 = enable_protocols(h, options.http_version);
     if h3 {
-        // Session-only option, so from the client's connect deadline: a
-        // UDP-hostile path leaves most of it to the TCP fallback.
+        // Session-only option. A QUIC handshake is one round trip plus a
+        // retransmit or two: `QUIC_HANDSHAKE` covers ~600 ms RTT paths and
+        // keeps a UDP-hostile network's one-time cost small (the origin is
+        // then marked broken, see `altsvc`); never more than a quarter of
+        // the connect deadline, leaving the rest to the TCP fallback.
         let connect = super::Deadlines::from(options.timeouts).connect;
-        let ms = u32::try_from((connect / 4).as_millis()).unwrap_or(u32::MAX);
+        let budget = (connect / 4).min(QUIC_HANDSHAKE);
+        let ms = u32::try_from(budget.as_millis()).unwrap_or(u32::MAX);
         ffi::tune(h, wh::WINHTTP_OPTION_HTTP3_HANDSHAKE_TIMEOUT, ms.max(1));
     }
     let session = Session {
