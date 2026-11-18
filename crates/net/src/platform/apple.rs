@@ -36,8 +36,9 @@ use objc2_foundation::{
     NSURLSession, NSURLSessionAuthChallengeDisposition, NSURLSessionConfiguration,
     NSURLSessionDataDelegate, NSURLSessionDataTask, NSURLSessionDelegate,
     NSURLSessionResponseDisposition, NSURLSessionTask, NSURLSessionTaskDelegate,
-    NSURLSessionWebSocketCloseCode, NSURLSessionWebSocketDelegate, NSURLSessionWebSocketMessage,
-    NSURLSessionWebSocketMessageType, NSURLSessionWebSocketTask, ns_string,
+    NSURLSessionTaskMetrics, NSURLSessionWebSocketCloseCode, NSURLSessionWebSocketDelegate,
+    NSURLSessionWebSocketMessage, NSURLSessionWebSocketMessageType, NSURLSessionWebSocketTask,
+    ns_string,
 };
 
 use super::Prepared;
@@ -49,7 +50,7 @@ const UNLIMITED: f64 = u32::MAX as f64;
 use crate::error::{NetError, TimeoutPhase};
 use crate::options::{ClientOptions, HttpVersionPref};
 use crate::policy::{self, ProxyOptions, Redirect, Redirects};
-use crate::reactor::{BodyControl, COALESCE_MAX, ChunkSender};
+use crate::reactor::{BodyControl, COALESCE_MAX, ChunkSender, HeadInfo};
 use crate::response::Head;
 use crate::util::{oneshot, try_append_header_bytes};
 use crate::ws::WsMessage;
@@ -62,6 +63,14 @@ struct PendingHttp {
     tx: ChunkSender,
     redirects: Redirects,
     hop: Mutex<Hop>,
+}
+
+impl PendingHttp {
+    /// The current hop's URL once a redirect was followed.
+    fn redirected_url(&self) -> Option<Uri> {
+        let hop = self.hop.lock().expect("apple redirect lock poisoned");
+        (hop.count > 0).then(|| hop.uri.clone())
+    }
 }
 
 /// Current request of a redirect chain.
@@ -181,6 +190,27 @@ define_class!(
             });
             completion_handler.call((ptr,));
         }
+
+        /// Runs before `didCompleteWithError`, so the body is still open.
+        #[unsafe(method(URLSession:task:didFinishCollectingMetrics:))]
+        fn did_finish_metrics(
+            &self,
+            _session: &NSURLSession,
+            task: &NSURLSessionTask,
+            metrics: &NSURLSessionTaskMetrics,
+        ) {
+            let Some(pending) = self.ivars().get(task) else {
+                return;
+            };
+            let version = metrics
+                .transactionMetrics()
+                .lastObject()
+                .and_then(|t| t.networkProtocolName())
+                .and_then(|name| protocol_version(&name.to_string()));
+            if let Some(version) = version {
+                pending.tx.set_version(version);
+            }
+        }
     }
 
     unsafe impl NSURLSessionWebSocketDelegate for SessionDelegate {
@@ -209,7 +239,13 @@ define_class!(
         ) {
             if let Some(pending) = self.ivars().get(task) {
                 match parse_response(response) {
-                    Ok(head) => pending.tx.respond(head),
+                    Ok(head) => pending.tx.respond_with(
+                        head,
+                        HeadInfo {
+                            url: pending.redirected_url(),
+                            decoded: Some(ALWAYS_DECODES),
+                        },
+                    ),
                     Err(e) => pending.tx.fail(e),
                 }
             }
@@ -336,6 +372,14 @@ impl PlatformClient {
             return Err(NetError::Unsupported(
                 "HttpVersionPref::Http1: NSURLSession cannot disable HTTP/2",
             ));
+        }
+        if let ProxyOptions::Custom(c) = &options.proxy
+            && c.http.iter().chain(&c.https).any(|p| p.tls)
+        {
+            // The `connectionProxyDictionary` schema has no TLS-to-proxy key
+            // (`HTTPSProxy` is the proxy for https targets, reached over
+            // plaintext `CONNECT`).
+            return Err(NetError::Unsupported("https:// proxies on NSURLSession"));
         }
         Ok(Self {
             options,
@@ -690,12 +734,20 @@ fn parse_response(response: &NSURLResponse) -> Result<Head, NetError> {
         }
     });
     let status = u16::try_from(http.statusCode()).unwrap_or(0);
-    // TODO(core): the negotiated protocol is public only as
-    // `NSURLSessionTaskTransactionMetrics.networkProtocolName` ("http/1.1",
-    // "h2", "h3"), delivered by `didFinishCollectingMetrics` after the body.
-    // Reporting it needs a core hook that sets the version after the head
-    // (e.g. `ChunkSender::set_version`, read by `Response` once the body ends).
+    // The negotiated protocol is public only through task metrics, after
+    // the body (`did_finish_metrics` → `ChunkSender::set_version`).
     Head::new(status, headers, None)
+}
+
+/// `NSURLSessionTaskTransactionMetrics.networkProtocolName` (ALPN ids).
+fn protocol_version(name: &str) -> Option<http::Version> {
+    match name {
+        "h3" => Some(http::Version::HTTP_3),
+        "h2" => Some(http::Version::HTTP_2),
+        "http/1.1" => Some(http::Version::HTTP_11),
+        "http/1.0" => Some(http::Version::HTTP_10),
+        _ => None,
+    }
 }
 
 /// `NSURLErrorDomain` codes → taxonomy.

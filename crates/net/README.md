@@ -4,9 +4,9 @@ OS-native HTTP / WebSocket client. Default builds stay on system stacks — no r
 
 | Target | Stack | Notes |
 |--------|--------|--------|
-| Apple | `NSURLSession` | H3 prefs (`Http1` → `Unsupported`: no public h2 switch; `Response::version` = `None`), cookies, proxy, `networkServiceType` ← `network_qos`; session invalidated when the last `Client` drops (live bodies / sockets finish first) |
+| Apple | `NSURLSession` | H3 prefs (`Http1` → `Unsupported`: no public h2 switch; `Response::version` = `None`, `Response::negotiated_version` from task metrics once the body ends), cookies, proxy (plain HTTP proxies only: `https://` → `Unsupported`), `networkServiceType` ← `network_qos`; session invalidated when the last `Client` drops (live bodies / sockets finish first) |
 | Windows | WinHTTP | Lazy session, connect-handle cache, Auto H2+H3 |
-| Linux | `dlopen` libcurl | One multi + reactor thread per client (HTTP and WebSocket), share SSL/cookie; the reactor outlives the last `Client` until live bodies / sockets end; redirects HTTP(S) only; unset connect timeout = 60 s (WinHTTP's default, not curl's 300 s) |
+| Linux | `dlopen` libcurl | One multi + reactor thread per client (HTTP and WebSocket), share SSL/cookie; the reactor outlives the last `Client` until live bodies / sockets end; redirects HTTP(S) only; `https://` proxies need curl with HTTPS-proxy support (≥ 7.52), else `Unsupported`; unset connect timeout = 60 s (WinHTTP's default, not curl's 300 s) |
 | Android | HttpEngine JNI (DEX shim) → `HttpURLConnection` fallback | One engine per engine-level config; shared worker pool; no WebSocket (no OS client) |
 
 ## Features (no regressions)
@@ -93,7 +93,7 @@ Every `HttpEngine` call is in `Shim.java`, so `javac` checks it against `android
 - **Engines** are keyed by engine-level settings (`decompress` → Brotli, `http_version`, `h3_hints`, `alt_svc_dir`) and kept for the process. `Http1` builds an engine with HTTP/2 and QUIC off, `Http2` one with QUIC off. A storage directory belongs to the first engine that uses it; another configuration naming it runs memory-only.
 - **Redirects** go through the shared policy at each hop on both paths. `HttpEngine` follows natively when the next hop needs no header change, else the request is re-issued. A 3xx that is not followed arrives without its body (`HttpEngine` cannot read one).
 - **Cookies** use the app's `CookieHandler.getDefault()` when it set one, else a private `CookieManager` (`ACCEPT_ORIGINAL_SERVER`); `net` never installs or swaps the process handler. Cookies are read and stored with each hop's URL. `HttpURLConnection` applies an app-installed default handler by itself, so `skip_cookies` cannot suppress that handler on the fallback path.
-- **Proxies**: `HttpEngine` has no proxy API, so `ProxyOptions::None` / `Custom` use `HttpURLConnection` (plain HTTP proxies only; the bypass list is honored).
+- **Proxies**: `HttpEngine` has no proxy API, so `ProxyOptions::None` / `Custom` use `HttpURLConnection` (plain HTTP proxies only: an `https://` proxy fails `Client` creation with `Unsupported`; the bypass list is honored).
 - **Timeouts**: `connect` / `idle` apply on `HttpURLConnection` only; `HttpEngine` has neither knob (`total` applies everywhere).
 - **Traffic tags**: `traffic_stats_tag` goes on each `UrlRequest` (`setTrafficStatsTag`); the fallback sets and restores the worker thread's tag.
 - **Runtime**: `JNI_OnLoad` (`System.loadLibrary`) or `android_register` (unsafe: raw `JavaVM*` + `Context`) provides the VM; otherwise it is found via `JNI_GetCreatedJavaVMs` (API 31+), and the context via `ActivityThread.currentApplication()`. Without a VM requests fail with `NetError::Unsupported`.

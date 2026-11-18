@@ -60,10 +60,11 @@
 //!
 //! Redirects: curl < 8.13 keeps a custom method on 303 (no `GET` rewrite).
 //! | `redirects` | delegate + [`crate::policy::redirect`] | `MAX_HTTP_AUTOMATIC_REDIRECTS` + policy | `MAXREDIRS` + `POSTREDIR`, auth stripped by curl | `onRedirectReceived` + `redirect` |
-//! | `decompress` | always on | `DECOMPRESSION` flags | `ACCEPT_ENCODING ""` | stack default |
+//! | `decompress` | always on (`decoded: Some(true)`) | `DECOMPRESSION` flags | `ACCEPT_ENCODING ""` (`decoded` = a coding this curl build handles) | `HttpEngine` always decodes (`Some(true)`); `HttpURLConnection` strips its own headers (`Some(false)`) |
 //! | `h3` | `assumesHTTP3Capable`; else native discovery | `HTTP3` flag | `HTTP_VERSION_3` (h3 raced with TCP) | `addQuicHint` + native discovery |
-//! | proxy | dictionary | named proxy + bypass (`https://` proxy → `Unsupported`) | `PROXY` / `NOPROXY` (`https://` → `CURLPROXY_HTTPS`) | `java.net.Proxy` on the fallback (`None` / `Custom` skip `HttpEngine`; `https://` → `Unsupported`) |
+//! | proxy | dictionary (`https://` proxy → `Unsupported`) | named proxy + bypass (`https://` proxy → `Unsupported`) | `PROXY` / `NOPROXY` (`https://` → `CURLPROXY_HTTPS` where curl has `HTTPS_PROXY`, else `Unsupported`) | `java.net.Proxy` on the fallback (`None` / `Custom` skip `HttpEngine`; `https://` → `Unsupported`) |
 //! | `allows_expensive` / `allows_constrained` | session config | connectivity hint at start | — (no signal) | `ConnectivityManager` at start |
+//! | version | task metrics `networkProtocolName` after the body (`set_version`) | head | `CURLINFO_HTTP_VERSION` | `getNegotiatedProtocol` (`HttpEngine`) / status line (fallback) |
 //! | `network_qos` | `networkServiceType`, queue QoS | `TCP_PRIORITY_HINT` (Background) | reactor thread QoS | `setPriority`, worker QoS |
 //!
 //! `unsafe` stays inside FFI. The public crate API is safe.

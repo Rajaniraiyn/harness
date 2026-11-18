@@ -18,14 +18,16 @@ use jni::objects::{Global, JObject};
 use super::Prepared;
 use crate::error::NetError;
 use crate::options::ClientOptions;
-use crate::reactor::{BodyControl, ChunkSender};
+use crate::policy::ProxyOptions;
+use crate::reactor::{BodyControl, ChunkSender, HeadInfo};
 use crate::response::Head;
 use crate::ws::WsMessage;
 
 use runtime::lock;
 pub use runtime::{clear_runtime, register_runtime};
 
-/// `HttpEngine` and `HttpURLConnection` decode only what they asked for.
+/// `HttpURLConnection` decodes only what it asked for (and then strips the
+/// headers itself); `HttpEngine` reports decoding per head (`HeadInfo`).
 pub(crate) const ALWAYS_DECODES: bool = false;
 
 /// Request + client options, moved to the worker / JNI callbacks.
@@ -97,12 +99,18 @@ impl TransferHooks {
     }
 
     /// Deliver the final response head (once; later calls are ignored).
-    pub(crate) fn respond(&self, status: u16, headers: HeaderMap, version: Option<Version>) {
+    pub(crate) fn respond(
+        &self,
+        status: u16,
+        headers: HeaderMap,
+        version: Option<Version>,
+        info: HeadInfo,
+    ) {
         if !self.tx.head_pending() {
             return;
         }
         match Head::new(status, headers, version) {
-            Ok(head) => self.tx.respond(head),
+            Ok(head) => self.tx.respond_with(head, info),
             Err(e) => self.on_failure(e),
         }
     }
@@ -157,11 +165,13 @@ pub(crate) struct PlatformClient {
 }
 
 impl PlatformClient {
-    #[expect(
-        clippy::unnecessary_wraps,
-        reason = "backend contract (fallible elsewhere)"
-    )]
     pub(crate) fn new(options: Arc<ClientOptions>) -> Result<Self, NetError> {
+        if let ProxyOptions::Custom(c) = &options.proxy
+            && c.http.iter().chain(&c.https).any(|p| p.tls)
+        {
+            // `java.net.Proxy` speaks plaintext HTTP to the proxy.
+            return Err(NetError::Unsupported("https:// proxies on Android"));
+        }
         Ok(Self { options })
     }
 

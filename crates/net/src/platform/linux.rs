@@ -24,7 +24,7 @@ use super::{Prepared, millis};
 use crate::error::{NetError, TimeoutPhase};
 use crate::options::{ClientOptions, HttpVersionPref};
 use crate::policy::{ProxyOptions, ProxyUrl};
-use crate::reactor::{BodyControl, ChunkSender, Pushed};
+use crate::reactor::{BodyControl, ChunkSender, HeadInfo, Pushed};
 use crate::response::Head;
 use crate::util::{append_header_line, oneshot, parse_status_line};
 use crate::ws::WsMessage;
@@ -113,8 +113,10 @@ const CURLOPT_PIPEWAIT: c_int = 237;
 const CURLOPT_SUPPRESS_CONNECT_HEADERS: c_int = 265;
 const CURLOPT_SSL_OPTIONS: c_int = 216;
 
+const CURLINFO_EFFECTIVE_URL: c_int = 0x10_0000 + 1;
 const CURLINFO_PRIVATE: c_int = 0x10_0000 + 21;
 const CURLINFO_RESPONSE_CODE: c_int = 0x20_0000 + 2;
+const CURLINFO_REDIRECT_COUNT: c_int = 0x20_0000 + 20;
 const CURLINFO_OS_ERRNO: c_int = 0x20_0000 + 25;
 const CURLINFO_HTTP_VERSION: c_int = 0x20_0000 + 46;
 const CURLINFO_ACTIVESOCKET: c_int = 0x50_0000 + 44;
@@ -124,8 +126,13 @@ const CURLINFO_ACTIVESOCKET: c_int = 0x50_0000 + 44;
 const CURLINFO_PRETRANSFER_TIME_T: c_int = 0x60_0000 + 53;
 
 const CURL_GLOBAL_DEFAULT: c_long = 3;
+const CURL_VERSION_LIBZ: c_int = 1 << 3;
 const CURL_VERSION_HTTP2: c_int = 1 << 16;
+/// TLS to the proxy (`CURLPROXY_HTTPS`): curl ≥ 7.52 with a TLS backend that has it.
+const CURL_VERSION_HTTPS_PROXY: c_int = 1 << 21;
+const CURL_VERSION_BROTLI: c_int = 1 << 23;
 const CURL_VERSION_HTTP3: c_int = 1 << 25;
+const CURL_VERSION_ZSTD: c_int = 1 << 26;
 const CURL_HTTP_VERSION_NONE: c_long = 0;
 const CURL_HTTP_VERSION_1_1: c_long = 2;
 const CURL_HTTP_VERSION_2TLS: c_long = 4;
@@ -566,6 +573,21 @@ impl Easy {
         (rc == CURLE_OK && s >= 0).then_some(s)
     }
 
+    /// `CURLINFO_EFFECTIVE_URL` after followed redirects (`None` = none followed).
+    fn redirected_url(&self) -> Option<http::Uri> {
+        if self.info_long(CURLINFO_REDIRECT_COUNT) <= 0 {
+            return None;
+        }
+        let mut p: *const c_char = ptr::null();
+        // SAFETY: CURLINFO_STRING query writes one `char *` owned by the easy.
+        let rc = unsafe { (self.api.easy_getinfo)(self.raw(), CURLINFO_EFFECTIVE_URL, &raw mut p) };
+        if rc != CURLE_OK || p.is_null() {
+            return None;
+        }
+        // SAFETY: non-null, NUL-terminated, valid until the next call on this easy.
+        unsafe { CStr::from_ptr(p) }.to_str().ok()?.parse().ok()
+    }
+
     fn http_version(&self) -> Option<Version> {
         match self.info_long(CURLINFO_HTTP_VERSION) {
             1 => Some(Version::HTTP_10),
@@ -584,7 +606,7 @@ impl Easy {
                 let Some(p) = c.for_target(target) else {
                     return self.str(CURLOPT_PROXY, c""); // none for this scheme: direct
                 };
-                let url = format!("{}://{p}", proxy_scheme(p));
+                let url = format!("{}://{p}", proxy_scheme(self.api, p)?);
                 self.str(CURLOPT_PROXY, &cstring(&url, "proxy")?)?;
                 // curl syntax: `host`, `.domain` (subdomains); `<local>` has no
                 // equivalent. Always set: "" = no bypass (not env `no_proxy`).
@@ -605,14 +627,39 @@ impl Easy {
     }
 }
 
-/// Scheme curl uses to reach an explicit proxy (`https` = TLS to the proxy,
-/// `CURLPROXY_HTTPS`: curl ≥ 7.52 with a TLS backend that supports it).
-///
-/// TODO(core): `ProxyUrl` (`policy.rs`) accepts `http://` / `https://` but
-/// drops the scheme, so an `https://` proxy is reached in plaintext. Once it
-/// keeps it (e.g. `ProxyUrl::tls: bool`), return `"https"` for those here.
-fn proxy_scheme(_proxy: &ProxyUrl) -> &'static str {
-    "http"
+/// Scheme curl uses to reach an explicit proxy: `https` = TLS to the proxy
+/// (`CURLPROXY_HTTPS`), only where curl reports `CURL_VERSION_HTTPS_PROXY`
+/// (≥ 7.52 with a TLS backend that has it), never silently plaintext.
+fn proxy_scheme(api: &Api, proxy: &ProxyUrl) -> Result<&'static str, NetError> {
+    if !proxy.tls {
+        Ok("http")
+    } else if api.features & CURL_VERSION_HTTPS_PROXY != 0 {
+        Ok("https")
+    } else {
+        Err(NetError::Unsupported(
+            "https:// proxy (libcurl without HTTPS-proxy support)",
+        ))
+    }
+}
+
+/// Would curl decode a body with these headers once `ACCEPT_ENCODING` is
+/// set? Only codings this build handles (others pass through on old curl;
+/// newer curl fails the transfer).
+fn curl_decodes(api: &Api, headers: &HeaderMap) -> bool {
+    let handles = |coding: &str| match coding {
+        "gzip" | "x-gzip" | "deflate" => api.features & CURL_VERSION_LIBZ != 0,
+        "br" => api.features & CURL_VERSION_BROTLI != 0,
+        "zstd" => api.features & CURL_VERSION_ZSTD != 0,
+        _ => false,
+    };
+    let mut codings = headers
+        .get_all(http::header::CONTENT_ENCODING)
+        .iter()
+        .flat_map(|v| v.to_str().unwrap_or("?").split(','))
+        .map(|c| c.trim().to_ascii_lowercase())
+        .filter(|c| !c.is_empty() && c != "identity")
+        .peekable();
+    codings.peek().is_some() && codings.all(|c| handles(&c))
 }
 
 impl Drop for Easy {
@@ -774,6 +821,8 @@ struct Transfer {
     resp_headers: HeaderMap,
     status: Option<u16>,
     redirects: crate::Redirects,
+    /// `CURLOPT_ACCEPT_ENCODING` set: curl decodes the codings it knows.
+    decompress: bool,
     /// `write_cb` returned `CURL_WRITEFUNC_PAUSE`.
     curl_paused: bool,
     /// The current hop's connection is up (`prereq_cb`); `None` without
@@ -824,8 +873,12 @@ impl Transfer {
             .status
             .unwrap_or_else(|| self.easy.info_long(CURLINFO_RESPONSE_CODE) as u16);
         let headers = std::mem::take(&mut self.resp_headers);
+        let info = HeadInfo {
+            url: self.easy.redirected_url(),
+            decoded: Some(self.decompress && curl_decodes(self.easy.api, &headers)),
+        };
         match Head::new(code, headers, self.easy.http_version()) {
-            Ok(head) => self.tx.respond(head),
+            Ok(head) => self.tx.respond_with(head, info),
             Err(e) => self.tx.fail(e),
         }
     }
@@ -1619,6 +1672,7 @@ impl PlatformClient {
             resp_headers: HeaderMap::new(),
             status: None,
             redirects: req.redirects,
+            decompress: req.decompress,
             curl_paused: false,
             connected: (api.version_num >= 0x07_50_00).then_some(false),
             errbuf: ErrBuf::new(),
@@ -1668,7 +1722,7 @@ impl PlatformClient {
         if req.redirects.follows() {
             e.follow(req.redirects, &req.method, t.req_body.as_ref())?;
         }
-        if req.decompress {
+        if t.decompress {
             e.str(CURLOPT_ACCEPT_ENCODING, c"")?; // every encoding curl supports
         }
         e.long(

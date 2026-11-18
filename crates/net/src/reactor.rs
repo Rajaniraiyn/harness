@@ -393,17 +393,14 @@ impl ChunkSender {
         }
     }
 
-    /// Deliver the final response head (once; later calls are ignored).
-    #[cfg_attr(
-        all(windows, not(test)),
-        expect(dead_code, reason = "WinHTTP and the native transport report HeadInfo")
-    )]
-    #[inline]
+    /// Test shorthand: deliver the head with nothing known beyond it.
+    #[cfg(test)]
     pub(crate) fn respond(&self, head: Head) {
         self.respond_with(head, HeadInfo::default());
     }
 
-    /// [`Self::respond`] with what the stack knows beyond the head.
+    /// Deliver the final response head (once; later calls are ignored) with
+    /// what the stack knows beyond it.
     pub(crate) fn respond_with(&self, mut head: Head, info: HeadInfo) {
         if info.decoded.unwrap_or(self.shared.exchange.decodes) {
             crate::policy::strip_decoded(&mut head.headers);
@@ -438,8 +435,8 @@ impl ChunkSender {
     /// metrics, which arrive with the end of the body); read through
     /// [`BodyStream::version`].
     #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "for Apple's task metrics (not wired yet)")
+        not(any(target_vendor = "apple", test)),
+        expect(dead_code, reason = "only Apple reports it after the head")
     )]
     pub(crate) fn set_version(&self, version: http::Version) {
         self.shared.lock().version = Some(version);

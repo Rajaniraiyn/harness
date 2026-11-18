@@ -37,6 +37,7 @@ use crate::error::NetError;
 use crate::options::{ClientOptions, HttpVersionPref, NetworkAccess};
 use crate::platform::{Prepared, millis};
 use crate::policy::{self, CustomProxy, ProxyOptions, ProxyUrl, Redirect};
+use crate::reactor::HeadInfo;
 use crate::util::try_append_header_bytes;
 
 use super::dex::shim_loader;
@@ -389,6 +390,17 @@ struct Hop {
     end: End,
 }
 
+impl Hop {
+    /// `HttpEngine` decodes every coding it knows whatever `Accept-Encoding`
+    /// said, and leaves the wire's `Content-Encoding` / `Content-Length`.
+    fn head_info(&self) -> HeadInfo {
+        HeadInfo {
+            url: (self.hops > 0).then(|| self.req.uri.clone()),
+            decoded: Some(true),
+        }
+    }
+}
+
 /// State lent to Java for one `UrlRequest` (see [`Lease`]).
 struct Session {
     hooks: Arc<TransferHooks>,
@@ -490,7 +502,8 @@ impl Session {
             &target,
         ) {
             Redirect::Stop => {
-                self.hooks.respond(status, headers, version);
+                self.hooks
+                    .respond(status, headers, version, hop.head_info());
                 hop.end = End::Stopped;
                 false
             }
@@ -610,8 +623,9 @@ impl ShimCallbackNativeInterface for ShimCallbackAPI {
             let version = opt_string(env, &protocol)?
                 .as_deref()
                 .and_then(protocol_version);
+            let info = lock(&s.hop).head_info();
             s.hooks
-                .respond(status.clamp(0, 999) as u16, headers, version);
+                .respond(status.clamp(0, 999) as u16, headers, version, info);
         }
         Ok(())
     }
@@ -1627,7 +1641,14 @@ fn run_hop<'a>(
         }
     }
 
-    hooks.respond(status, headers, version);
+    // `HttpURLConnection` decodes only the gzip it asked for itself, and
+    // then drops `Content-Encoding` / `Content-Length`: the headers always
+    // describe the delivered bytes.
+    let info = HeadInfo {
+        url: (hops > 0).then(|| req.uri.clone()),
+        decoded: Some(false),
+    };
+    hooks.respond(status, headers, version, info);
     let input = if code >= 400 {
         let err = env
             .call_method(
@@ -1715,10 +1736,8 @@ fn resolve(env: &mut Env<'_>, conn: &JObject<'_>, location: &str) -> Result<Stri
 // ---------------------------------------------------------------------------
 
 /// The explicit proxy for `target`, or `None` = direct (no proxy configured
-/// for its scheme, or bypassed).
-// TODO(core): `ProxyUrl` drops the `https://` scheme; `java.net.Proxy` only
-// speaks plaintext HTTP to a proxy, so an HTTPS proxy must be rejected here
-// with `NetError::Unsupported` once the parsed URL carries its scheme.
+/// for its scheme, or bypassed). `https://` proxies never get here
+/// (`PlatformClient::new` rejects them).
 fn custom_proxy<'p>(c: &'p CustomProxy, target: &Uri) -> Option<&'p ProxyUrl> {
     let host = target.host()?.trim_start_matches('[').trim_end_matches(']');
     let host = host.to_ascii_lowercase();
