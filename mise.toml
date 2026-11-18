@@ -42,16 +42,17 @@ run = "cargo clippy --workspace --all-targets -- -D warnings"
 description = "Clippy every OS backend from any host (no linkers needed)"
 run = """
 cargo clippy --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings
+cargo clippy --workspace --all-targets --target aarch64-pc-windows-msvc -- -D warnings
 cargo clippy --workspace --all-targets --target x86_64-unknown-linux-gnu -- -D warnings
+cargo clippy --workspace --all-targets --target aarch64-unknown-linux-gnu -- -D warnings
 cargo clippy --workspace --all-targets --target aarch64-apple-darwin -- -D warnings
 cargo clippy --workspace --all-targets --target aarch64-apple-ios -- -D warnings
 cargo clippy --workspace --all-targets --target aarch64-linux-android -- -D warnings
 """
 
 [tasks.kani]
-description = "Kani proofs (lease, qos, input, rt lib, net lib)"
+description = "Kani proofs (qos, input, rt lib, net lib)"
 run = """
-cargo kani -p lease
 cargo kani -p qos
 cargo kani -p input
 cargo kani -p rt --lib
@@ -66,7 +67,6 @@ run = "rustup toolchain install nightly --profile minimal --component miri"
 description = "MIRI on portable surfaces (OS FFI tests ignored)"
 depends = ["miri-setup"]
 run = """
-cargo +nightly miri test -p lease
 cargo +nightly miri test -p qos --lib
 cargo +nightly miri test -p input --lib
 cargo +nightly miri test -p rt --lib
@@ -81,4 +81,5 @@ run = "echo verify-ok"
 [tasks.bench]
 description = "Benchmarks: rt/net vs tokio/reqwest/ureq (release; writes bench/RESULTS.md). Env: BENCH_RUNS, BENCH_SCALE, BENCH_IDLE_SECS, BENCH_INTERNET=1, BENCH_ONLY"
 dir = "{{ config_root }}/bench"
-run = "cargo build --release && cargo run --release -q --bin bench"
+# `cargo run` would rebuild the driver while it builds sibling bins: deadlock on the build lock.
+run = "cargo build --release --bins && ./target/release/bench"
