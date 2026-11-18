@@ -382,10 +382,16 @@ impl Sleep {
         Instant::now() >= self.deadline
     }
 
-    /// Move the deadline, re-keying the existing entry in place.
+    /// Move the deadline. Earlier: the entry is re-keyed now. Later (an idle
+    /// timeout pushed back on every read): only the deadline is stored; the
+    /// entry fires at its old deadline and that poll re-inserts it, so a
+    /// reset costs a store, not a map op, and a busy stream one extra wake
+    /// per timeout period.
     pub fn reset(&mut self, deadline: Instant) {
         self.deadline = deadline;
-        if let Some(e) = &mut self.entry {
+        if let Some(e) = &mut self.entry
+            && deadline < e.key.0
+        {
             e.key = e
                 .driver
                 .insert(e.shard, Some(e.key), deadline, Instant::now(), &e.waker);
@@ -397,7 +403,9 @@ impl Future for Sleep {
     type Output = ();
 
     /// A fired entry implies its deadline passed on the same monotonic clock,
-    /// so a pending `Sleep` always has a live entry.
+    /// so a pending `Sleep` whose entry deadline is still ahead has a live
+    /// entry; one already due was pushed back by [`Sleep::reset`] and is
+    /// re-inserted for the new deadline.
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
         let this = self.get_mut();
         let now = Instant::now();
@@ -406,8 +414,15 @@ impl Future for Sleep {
             return Poll::Ready(());
         }
         if let Some(e) = &mut this.entry {
-            if !e.waker.will_wake(cx.waker()) {
+            let new_waker = !e.waker.will_wake(cx.waker());
+            if new_waker {
                 e.waker.clone_from(cx.waker());
+            }
+            if now >= e.key.0 {
+                e.key = e
+                    .driver
+                    .insert(e.shard, Some(e.key), this.deadline, now, &e.waker);
+            } else if new_waker {
                 e.driver.set_waker(e.shard, e.key, e.waker.clone());
             }
         } else {
@@ -754,6 +769,25 @@ mod tests {
 
     #[test]
     #[cfg_attr(miri, ignore = "OS timers")]
+    fn reset_later_still_fires_at_the_new_deadline() {
+        crate::run(async {
+            let start = Instant::now();
+            let mut s = sleep(Duration::from_millis(5));
+            let mut s = Pin::new(&mut s);
+            assert!(
+                std::future::poll_fn(|cx| Poll::Ready(s.as_mut().poll(cx)))
+                    .await
+                    .is_pending(),
+                "armed"
+            );
+            s.reset(start + Duration::from_millis(40));
+            s.await;
+            assert!(start.elapsed() >= Duration::from_millis(40), "not early");
+        });
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "OS timers")]
     fn reset_rearms_in_place() {
         crate::run(async {
             let mut s = sleep(Duration::from_secs(60));
@@ -797,7 +831,8 @@ mod tests {
             .expect("re-armed alarm never fired");
     }
 
-    /// One driver entry per sleep: re-keyed by `reset`, removed on drop.
+    /// One driver entry per sleep: re-keyed by an earlier `reset`, kept by a
+    /// later one, removed on drop.
     #[test]
     #[cfg_attr(miri, ignore = "OS timers")]
     fn entry_rekeyed_and_removed() {
@@ -808,10 +843,12 @@ mod tests {
             let at = |s: &Sleep| s.entry.as_ref().map(|e| (e.driver, e.shard, e.key));
             let (d, shard, old) = at(&s).expect("entry");
             s.reset(Instant::now() + Duration::from_secs(7200));
+            assert_eq!(at(&s).map(|e| e.2), Some(old), "later: entry kept");
+            s.reset(Instant::now() + Duration::from_mins(30));
             let (_, _, new) = at(&s).expect("entry");
             assert!(
                 !d.contains(shard, old) && d.contains(shard, new),
-                "re-keyed"
+                "earlier: re-keyed"
             );
             drop(s);
             assert!(!d.contains(shard, new), "removed on drop");
