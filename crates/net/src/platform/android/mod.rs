@@ -178,7 +178,7 @@ impl PlatformClient {
     pub(crate) fn start(&self, req: Prepared, tx: ChunkSender) -> Result<(), NetError> {
         // Both stacks take Java `String` header values: reject what they
         // cannot carry now, before anything starts.
-        xfer::wire_headers(&req.headers, None)?;
+        xfer::validate_headers(&req.headers)?;
         let native = NativeRequest {
             req,
             options: Arc::clone(&self.options),

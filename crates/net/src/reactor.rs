@@ -153,7 +153,7 @@ pub(crate) struct HeadInfo {
 
 /// `Content-Length` the delivered body must match: one valid value, no
 /// `Transfer-Encoding`, a status that carries a body.
-fn expected_len(status: StatusCode, headers: &HeaderMap) -> Option<u64> {
+pub(crate) fn expected_len(status: StatusCode, headers: &HeaderMap) -> Option<u64> {
     if status.is_informational()
         || status == StatusCode::NO_CONTENT
         || status == StatusCode::NOT_MODIFIED

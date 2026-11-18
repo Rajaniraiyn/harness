@@ -20,7 +20,7 @@ use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 
-use http::{HeaderMap, Method, Uri, Version, header};
+use http::{HeaderMap, HeaderName, HeaderValue, Method, Uri, Version, header};
 use jni::objects::{
     Global, JByteBuffer, JClass, JClassLoader, JObject, JObjectArray, JString, JValue,
 };
@@ -37,7 +37,7 @@ use crate::error::NetError;
 use crate::options::{ClientOptions, HttpVersionPref, NetworkAccess};
 use crate::platform::{Prepared, millis};
 use crate::policy::{self, CustomProxy, ProxyOptions, ProxyUrl, Redirect};
-use crate::reactor::HeadInfo;
+use crate::reactor::{HeadInfo, expected_len};
 use crate::util::try_append_header_bytes;
 
 use super::dex::shim_loader;
@@ -56,6 +56,13 @@ static NULL: JObject<'static> = JObject::null();
 )]
 mod bindings {
     use jni::bind_java_type;
+
+    bind_java_type! {
+        pub JInputStream => "java.io.InputStream",
+        methods {
+            fn read(buffer: jbyte[]) -> jint,
+        },
+    }
 
     bind_java_type! {
         pub ShimCallback => "org.rustnet.Shim$Callback",
@@ -117,7 +124,9 @@ mod bindings {
         },
     }
 }
-use bindings::{Shim, ShimAPI, ShimCallback, ShimCallbackAPI, ShimCallbackNativeInterface};
+use bindings::{
+    JInputStream, Shim, ShimAPI, ShimCallback, ShimCallbackAPI, ShimCallbackNativeInterface,
+};
 
 fn protocol_version(proto: &str) -> Option<Version> {
     match proto {
@@ -1056,22 +1065,33 @@ fn network_check<'a>(
 // Shared request helpers
 // ---------------------------------------------------------------------------
 
+fn header_value<'a>(name: &HeaderName, value: &'a HeaderValue) -> Result<&'a str, NetError> {
+    value.to_str().map_err(|_| {
+        NetError::Invalid(format!(
+            "header {name}: value is not visible ASCII (not representable on Android)"
+        ))
+    })
+}
+
+pub(crate) fn validate_headers(headers: &HeaderMap) -> Result<(), NetError> {
+    for (name, value) in headers {
+        header_value(name, value)?;
+    }
+    Ok(())
+}
+
 /// Request headers as wire pairs. Values must be visible ASCII: both stacks
 /// take Java `String`s (`HttpEngine` re-encodes as UTF-8, `HttpURLConnection`
 /// rejects non-ASCII), so raw obs-text bytes cannot be sent as given. `jar`
 /// cookies join the caller's `Cookie` values in one line (RFC 6265 §5.4).
-pub(crate) fn wire_headers(
+fn wire_headers(
     headers: &HeaderMap,
     jar: Option<String>,
 ) -> Result<Vec<(&str, Cow<'_, str>)>, NetError> {
     let mut out = Vec::with_capacity(headers.len() + 1);
     let mut cookie = String::new();
     for (name, value) in headers {
-        let v = value.to_str().map_err(|_| {
-            NetError::Invalid(format!(
-                "header {name}: value is not visible ASCII (not representable on Android)"
-            ))
-        })?;
+        let v = header_value(name, value)?;
         if jar.is_some() && name == header::COOKIE {
             if !cookie.is_empty() {
                 cookie.push_str("; ");
@@ -1644,6 +1664,11 @@ fn run_hop<'a>(
     // `HttpURLConnection` decodes only the gzip it asked for itself, and
     // then drops `Content-Encoding` / `Content-Length`: the headers always
     // describe the delivered bytes.
+    let read_size = http::StatusCode::from_u16(status)
+        .ok()
+        .and_then(|status| expected_len(status, &headers))
+        .and_then(|n| usize::try_from(n).ok())
+        .map_or(READ_BUF, |n| n.clamp(1, READ_BUF));
     let info = HeadInfo {
         url: (hops > 0).then(|| req.uri.clone()),
         decoded: Some(false),
@@ -1678,24 +1703,17 @@ fn run_hop<'a>(
     if stream.is_null() {
         return Ok(false);
     }
-    let jbuf = env.new_byte_array(READ_BUF)?;
-    let mut chunk = vec![0i8; READ_BUF];
+    let input = env.as_cast::<JInputStream<'_>>(stream)?;
+    let jbuf = env.new_byte_array(read_size)?;
+    let mut chunk = vec![0i8; read_size];
     // Paused: blocks on the gate (no read); cancel: the control thread's
     // `disconnect()` makes a blocked read throw.
     while hooks.wait_writable() {
-        let n = env
-            .call_method(
-                &*stream,
-                jni_str!("read"),
-                jni_sig!(([byte]) -> jint),
-                &[JValue::from(&jbuf)],
-            )
-            .map_err(|e| jerr(env, e))?
-            .i()?;
+        let n = input.read(env, &jbuf).map_err(|e| jerr(env, e))?;
         if n <= 0 {
             break;
         }
-        let n = (n as usize).min(READ_BUF);
+        let n = (n as usize).min(read_size);
         jbuf.get_region(env, 0, &mut chunk[..n])?;
         // SAFETY: i8 and u8 have identical size / alignment; any bit pattern is valid.
         let bytes = unsafe { std::slice::from_raw_parts(chunk.as_ptr().cast::<u8>(), n) };
