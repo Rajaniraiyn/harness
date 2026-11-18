@@ -637,10 +637,17 @@ fn ws_accept(key: &str) -> String {
     out
 }
 
+#[derive(Clone, Copy)]
+enum WsCloseReply {
+    Echo,
+    #[cfg(feature = "winsock-transport")]
+    Withhold,
+}
+
 /// Loopback echo server: one connection, frames echoed as received
-/// (opcode and FIN kept, so fragments come back as fragments); a close
-/// frame is echoed and ends the connection.
-fn ws_echo_server() -> u16 {
+/// (opcode and FIN kept, so fragments come back as fragments). The server
+/// can also withhold its close reply until the client disconnects.
+fn ws_echo_server(close_reply: WsCloseReply) -> u16 {
     use std::io::{BufRead, BufReader, Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
     let port = listener.local_addr().expect("addr").port();
@@ -689,6 +696,10 @@ fn ws_echo_server() -> u16 {
             for (i, b) in payload.iter_mut().enumerate() {
                 *b ^= mask[i % 4];
             }
+            if hdr[0] & 0x0f == 8 && !matches!(close_reply, WsCloseReply::Echo) {
+                let _ = r.read(&mut [0]);
+                return;
+            }
             let mut frame = vec![hdr[0]];
             match payload.len() {
                 n @ 0..126 => frame.push(n as u8),
@@ -714,7 +725,7 @@ fn ws_echo_server() -> u16 {
 #[test]
 fn loopback_websocket_echo() {
     let _g = serial();
-    let port = ws_echo_server();
+    let port = ws_echo_server(WsCloseReply::Echo);
     let c = builder()
         .proxy(crate::ProxyOptions::None)
         .timeout(Duration::from_secs(30))
@@ -762,6 +773,31 @@ fn loopback_websocket_echo() {
         );
     });
     wait_zero(&LIVE_WS, "websocket after close");
+}
+
+#[cfg(feature = "winsock-transport")]
+#[test]
+fn loopback_winsock_websocket_close_timeout() {
+    let port = ws_echo_server(WsCloseReply::Withhold);
+    let c = Client::builder()
+        .proxy(crate::ProxyOptions::None)
+        .windows_transport(crate::Transport::Winsock)
+        .build()
+        .expect("client");
+    block_on(async {
+        let ws = c
+            .connect_ws(Request::get(format!("ws://127.0.0.1:{port}/")))
+            .await
+            .expect("connect");
+        let start = Instant::now();
+        let result = rt::timeout(Duration::from_secs(15), ws.close(1000, ""))
+            .await
+            .expect("Winsock close deadline");
+        let err = NetError::timeout(TimeoutPhase::Total);
+        assert_eq!(result, Err(err.clone()));
+        assert_eq!(ws.recv().await, Err(err));
+        eprintln!("close timed out after {:?}", start.elapsed());
+    });
 }
 
 // —— loopback HTTP/1.x fixtures ——————————————————————————————————————————————
@@ -1279,7 +1315,7 @@ fn stalled_upload_times_out_as_idle() {
 #[test]
 fn loopback_websocket_close_overlaps_pending_receive() {
     let _g = serial();
-    let port = ws_echo_server();
+    let port = ws_echo_server(WsCloseReply::Echo);
     let c = loopback();
     block_on(async {
         let ws = c
@@ -1301,7 +1337,7 @@ fn loopback_websocket_close_overlaps_pending_receive() {
 #[test]
 fn loopback_websocket_message_cap_and_cancelled_waiters() {
     let _g = serial();
-    let port = ws_echo_server();
+    let port = ws_echo_server(WsCloseReply::Echo);
     let c = builder()
         .proxy(crate::ProxyOptions::None)
         .max_ws_message(1_000)

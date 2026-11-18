@@ -19,6 +19,7 @@ use std::collections::VecDeque;
 use std::future::poll_fn;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll, Waker};
+use std::time::Duration;
 
 use bytes::{Buf, Bytes, BytesMut};
 use http::{HeaderValue, Method, header};
@@ -26,11 +27,13 @@ use windows_sys::Win32::Security::Cryptography as cr;
 
 use super::stream::Conn;
 use super::{Flow, IdleTimer, Shared, h1, send_and_read_head};
-use crate::error::NetError;
+use crate::error::{NetError, TimeoutPhase};
 use crate::platform::Prepared;
 use crate::ws::WsMessage;
 
 const GUID: &[u8] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+/// Match the default `WinHTTP` close deadline.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(10);
 
 // ——————————————————————————————— pure framing ———————————————————————————————
 
@@ -628,6 +631,21 @@ impl NativeWebSocket {
 
     /// Close handshake: our close frame, then the peer's (queued for `recv`).
     pub(crate) async fn close(&self, code: u16, reason: &str) -> Result<(), NetError> {
+        match rt::timeout(CLOSE_TIMEOUT, self.close_handshake(code, reason)).await {
+            Ok(result) => result,
+            Err(_) => {
+                poll_fn(|_| {
+                    self.with(|s| {
+                        s.conn.abort();
+                        Poll::Ready(Err(s.fail(NetError::timeout(TimeoutPhase::Total))))
+                    })
+                })
+                .await
+            }
+        }
+    }
+
+    async fn close_handshake(&self, code: u16, reason: &str) -> Result<(), NetError> {
         {
             let mut s = self.lock();
             if let Some(e) = &s.error {

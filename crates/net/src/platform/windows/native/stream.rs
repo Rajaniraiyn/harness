@@ -271,6 +271,14 @@ impl Conn {
         let _ = try_flush(&self.sock, &mut self.wbuf);
         self.sock.shutdown_send();
     }
+
+    /// Stop both directions and release TLS and receive state.
+    pub(crate) fn abort(&mut self) {
+        self.sock.shutdown_both();
+        self.rx = BytesMut::new();
+        self.tls = None;
+        // Leave any queued write for its pending flush to observe the shutdown.
+    }
 }
 
 /// Open every complete record in `t.crx`, appending plaintext to `rx`.

@@ -141,6 +141,11 @@ impl Socket {
         // SAFETY: valid socket.
         unsafe { ws::shutdown(self.raw(), ws::SD_SEND) };
     }
+
+    pub(crate) fn shutdown_both(&self) {
+        // SAFETY: valid socket.
+        unsafe { ws::shutdown(self.raw(), ws::SD_BOTH) };
+    }
 }
 
 /// `sockaddr_in` / `sockaddr_in6` for `addr`.
