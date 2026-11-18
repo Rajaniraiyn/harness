@@ -264,11 +264,11 @@ impl<F: Future + 'static, S: Schedule> Cell<F, S> {
     unsafe fn complete(&self, out: Outcome<F::Output>) {
         // SAFETY: per the contract.
         let stage = unsafe { self.stage() };
-        let _ = panic::catch_unwind(AssertUnwindSafe(|| {
+        contain(|| {
             // SAFETY: the stage stays at this address. `set` drops its pinned
             // future in place before replacing the variant.
             unsafe { Pin::new_unchecked(&mut *stage) }.set(Stage::Taken);
-        }));
+        });
         *stage = Stage::Done(out);
         let prev = self
             .update(|s| Some(state::complete(s)))
@@ -276,7 +276,7 @@ impl<F: Future + 'static, S: Schedule> Cell<F, S> {
         if prev & JOIN == 0 {
             // No JoinHandle: we still own the stage.
             let out = mem::replace(stage, Stage::Taken);
-            let _ = panic::catch_unwind(AssertUnwindSafe(move || drop(out)));
+            contain(move || drop(out));
         } else {
             // The joiner's waker is arbitrary code, often on an OS callback.
             contain(|| self.header.join.wake());

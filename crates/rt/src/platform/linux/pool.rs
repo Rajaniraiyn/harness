@@ -85,19 +85,19 @@ impl Scheduler for OsScheduler {
     }
 
     fn schedule(&self, task: Runnable) {
-        self.pool.push(task, Origin::Woken);
+        self.pool.push(Origin::Woken, [task]);
     }
 
     fn spawn(&self, task: Runnable) {
-        self.pool.push(task, Origin::Spawned);
+        self.pool.push(Origin::Spawned, [task]);
     }
 
     fn schedule_batch(&self, tasks: impl Iterator<Item = Runnable>) {
-        self.pool.push_batch(tasks);
+        self.pool.push(Origin::Woken, tasks);
     }
 
     fn schedule_blocking(&self, task: Runnable) {
-        self.blocking.push(task, Origin::Spawned);
+        self.blocking.push(Origin::Spawned, [task]);
     }
 
     fn shutdown(&self) {
@@ -161,26 +161,15 @@ impl Pool {
         self.state.lock().expect("rt: pool lock poisoned")
     }
 
-    fn push(self: &Arc<Self>, task: Runnable, origin: Origin) {
+    /// Queue `tasks` under one lock (cancelled instead once shut down).
+    fn push(self: &Arc<Self>, origin: Origin, tasks: impl IntoIterator<Item = Runnable>) {
         let mut s = self.lock();
         if s.shutdown {
             drop(s);
-            drop(task); // cancels the task
+            tasks.into_iter().for_each(drop); // cancels the tasks, outside the lock
             return;
         }
-        s.queue.push(task, origin);
-        self.signal(s);
-    }
-
-    /// [`push`](Self::push) woken tasks under one lock.
-    fn push_batch(self: &Arc<Self>, tasks: impl Iterator<Item = Runnable>) {
-        let mut s = self.lock();
-        if s.shutdown {
-            drop(s);
-            tasks.for_each(drop); // cancels the tasks, outside the lock
-            return;
-        }
-        tasks.for_each(|t| s.queue.push(t, Origin::Woken));
+        tasks.into_iter().for_each(|t| s.queue.push(t, origin));
         self.signal(s);
     }
 
@@ -332,7 +321,7 @@ mod tests {
 
     impl Schedule for Sched {
         fn schedule(&self, task: Runnable) {
-            self.0.push(task, Origin::Woken);
+            self.0.push(Origin::Woken, [task]);
         }
     }
 
@@ -353,7 +342,7 @@ mod tests {
         F::Output: Send + 'static,
     {
         let (r, h) = task::new(f, Sched(Arc::clone(p)));
-        p.push(r, Origin::Spawned);
+        p.push(Origin::Spawned, [r]);
         h
     }
 

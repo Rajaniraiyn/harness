@@ -116,19 +116,19 @@ impl Scheduler for OsScheduler {
     }
 
     fn schedule(&self, task: Runnable) {
-        self.work.push(task, Origin::Woken);
+        self.work.push(Origin::Woken, [task]);
     }
 
     fn spawn(&self, task: Runnable) {
-        self.work.push(task, Origin::Spawned);
+        self.work.push(Origin::Spawned, [task]);
     }
 
     fn schedule_batch(&self, tasks: impl Iterator<Item = Runnable>) {
-        self.work.push_batch(tasks);
+        self.work.push(Origin::Woken, tasks);
     }
 
     fn schedule_blocking(&self, task: Runnable) {
-        self.blocking.push(task, Origin::Spawned);
+        self.blocking.push(Origin::Spawned, [task]);
     }
 
     fn shutdown(&self) {
@@ -248,30 +248,15 @@ impl Lane {
         self.queue.lock().expect("rt: lane lock poisoned")
     }
 
-    fn push(self: &Arc<Self>, task: Runnable, origin: Origin) {
+    /// Queue `tasks` under one lock (cancelled instead once shut down).
+    fn push(self: &Arc<Self>, origin: Origin, tasks: impl IntoIterator<Item = Runnable>) {
         let mut q = self.lock();
         if q.closed {
             drop(q);
-            drop(task); // cancels the task
+            tasks.into_iter().for_each(drop); // cancels the tasks, outside the lock
             return;
         }
-        q.tasks.push(task, origin);
-        let submit = self.claim_submit(&mut q);
-        drop(q);
-        if submit {
-            self.submit();
-        }
-    }
-
-    /// [`push`](Self::push) woken tasks under one lock.
-    fn push_batch(self: &Arc<Self>, tasks: impl Iterator<Item = Runnable>) {
-        let mut q = self.lock();
-        if q.closed {
-            drop(q);
-            tasks.for_each(drop); // cancels the tasks, outside the lock
-            return;
-        }
-        tasks.for_each(|t| q.tasks.push(t, Origin::Woken));
+        tasks.into_iter().for_each(|t| q.tasks.push(t, origin));
         let submit = self.claim_submit(&mut q);
         drop(q);
         if submit {

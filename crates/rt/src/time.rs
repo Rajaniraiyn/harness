@@ -136,7 +136,6 @@ const SHARDS: usize = 16;
 /// the scan or arms the alarm itself.
 pub(crate) struct Driver {
     qos: Qos,
-    slack: Slack,
     shards: [Mutex<Shard>; SHARDS],
     armed: AtomicU64,
     /// Serializes alarm calls.
@@ -191,7 +190,6 @@ impl Driver {
     const fn new(qos: Qos) -> Self {
         Self {
             qos,
-            slack: Slack::of(qos),
             shards: [const {
                 Mutex::new(Shard {
                     timers: BTreeMap::new(),
@@ -251,7 +249,7 @@ impl Driver {
         now: Instant,
         waker: &Waker,
     ) -> Key {
-        let leeway = self.slack.leeway(deadline.saturating_duration_since(now));
+        let leeway = Slack::of(self.qos).leeway(deadline.saturating_duration_since(now));
         let waker = waker.clone();
         let (key, replaced) = {
             let mut s = self.shard(shard);

@@ -213,17 +213,6 @@ unsafe fn flush(b: *mut WakeBatch) {
     BATCH.set(open);
 }
 
-/// No wake batches on GCD ([`batch_wakes`]): the task queues now.
-#[cfg(target_vendor = "apple")]
-#[inline]
-#[expect(
-    clippy::unnecessary_wraps,
-    reason = "same shape as the batching version"
-)]
-fn defer(_: &Handle, task: Runnable) -> Option<Runnable> {
-    Some(task)
-}
-
 /// Queue `task` in this thread's open wake batch; returns it if there is none.
 #[cfg(not(target_vendor = "apple"))]
 fn defer(handle: &Handle, task: Runnable) -> Option<Runnable> {
@@ -325,7 +314,11 @@ impl Handle {
 
 impl Schedule for Handle {
     fn schedule(&self, task: Runnable) {
-        if let Some(task) = self.offer(task).and_then(|t| defer(self, t)) {
+        let task = self.offer(task);
+        // GCD has no wake batches ([`batch_wakes`]): the task queues now.
+        #[cfg(not(target_vendor = "apple"))]
+        let task = task.and_then(|t| defer(self, t));
+        if let Some(task) = task {
             self.inner.sched.schedule(task);
         }
     }
