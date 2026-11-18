@@ -99,29 +99,8 @@ impl Native {
         if req.h3 || matches!(shared.options.proxy, ProxyOptions::Custom(_)) {
             return shared.winhttp.start(req, body);
         }
-        let origin = Origin::require(&req)?;
-        if !matches!(shared.options.proxy, ProxyOptions::System) || is_loopback(&origin.host) {
-            spawn(Arc::clone(shared), req, body);
-            return Ok(());
-        }
-        // System proxy: the session's per-origin route cache decides.
-        let session = shared.winhttp.session()?;
-        let Some(proxies) = &session.proxies else {
-            return shared.winhttp.start(req, body);
-        };
-        let s = Arc::clone(shared);
-        let cache = Arc::clone(session);
-        proxies.route(session, &origin, move |route| {
-            let proxies = cache.proxies.as_ref().expect("per-origin proxy cache");
-            let hop = proxies
-                .pick(&route, 0)
-                .map_or(&Hop::Direct, |i| route.hop(i));
-            if *hop == Hop::Direct {
-                spawn(s, req, body);
-            } else if let Err(e) = s.winhttp.start(req, body.clone()) {
-                body.fail(e);
-            }
-        });
+        // A system proxy route is resolved by the exchange (`Shared::direct`).
+        spawn(Arc::clone(shared), req, body);
         Ok(())
     }
 }
@@ -721,53 +700,29 @@ async fn exchange(
 ) -> Result<bool, Exit> {
     let mut hops = 0u32;
     let mut timer = IdleTimer::new(req.timeouts.idle);
+    let mut prev: Option<Origin> = None;
     loop {
         let origin = Origin::require(&req)?;
+        // An origin the system proxy routes elsewhere goes to `WinHTTP`
+        // (also mid-redirect).
+        if prev.as_ref() != Some(&origin) && !shared.direct(&origin).await? {
+            return Err(Exit::Fallback(Box::new(req)));
+        }
         let (status, headers, got) = request_once(shared, &req, &origin, flow, &mut timer).await?;
 
-        if let Some(next) = redirect_target(&req, status, &headers) {
-            match policy::redirect(req.redirects, hops, status, &req.method, &req.uri, &next) {
-                Redirect::TooMany => return Err(NetError::TooManyRedirects.into()),
-                Redirect::Stop => {}
-                Redirect::Follow {
-                    method,
-                    drop_body,
-                    strip_credentials,
-                } => {
-                    if let Got::H1 {
-                        mut conn,
-                        framing,
-                        keep: true,
-                        ..
-                    } = got
-                        && discard_body(&mut conn, framing, flow, &mut timer).await?
-                    {
-                        shared.pool.put(&origin, conn);
-                    }
-                    if drop_body {
-                        req.body = None;
-                        for h in &BODY_HEADERS {
-                            req.headers.remove(h);
-                        }
-                    }
-                    if strip_credentials {
-                        for h in &CREDENTIAL_HEADERS {
-                            req.headers.remove(h);
-                        }
-                    }
-                    req.method = method;
-                    req.url = next.to_string();
-                    req.uri = next;
-                    hops += 1;
-                    // A hop to an origin the system proxy routes elsewhere
-                    // continues on WinHTTP.
-                    let next_origin = Origin::require(&req)?;
-                    if next_origin != origin && !shared.direct(&next_origin).await? {
-                        return Err(Exit::Fallback(Box::new(req)));
-                    }
-                    continue;
-                }
+        if follow(&mut req, &mut hops, status, &headers)? {
+            if let Got::H1 {
+                mut conn,
+                framing,
+                keep: true,
+                ..
+            } = got
+                && discard_body(&mut conn, framing, flow, &mut timer).await?
+            {
+                shared.pool.put(&origin, conn);
             }
+            prev = Some(origin);
+            continue;
         }
 
         if shared.options.autologon != Autologon::Never && windows_auth_challenge(status, &headers)
@@ -822,30 +777,70 @@ async fn exchange(
     }
 }
 
-/// [`redirect_target`] for a WebSocket upgrade: `http(s)` maps to `ws(s)`.
-fn redirect_target_ws(req: &Prepared, status: u16, headers: &HeaderMap) -> Option<Uri> {
-    if !matches!(status, 301 | 302 | 303 | 307 | 308) || !req.redirects.follows() {
-        return None;
-    }
-    let loc = headers.get(header::LOCATION)?.to_str().ok()?;
-    let next = resolve_reference(&req.uri, loc.trim())?.to_string();
-    let next = match next.split_once("://") {
-        Some(("http", rest)) => format!("ws://{rest}"),
-        Some(("https", rest)) => format!("wss://{rest}"),
-        Some(("ws" | "wss", _)) => next,
-        _ => return None,
+/// Apply the client's redirect policy to a response: `true` = `req` now
+/// targets the next hop (method / body / credentials rewritten per
+/// [`policy::redirect`]). A WebSocket upgrade keeps `ws(s)`.
+fn follow(
+    req: &mut Prepared,
+    hops: &mut u32,
+    status: u16,
+    headers: &HeaderMap,
+) -> Result<bool, NetError> {
+    let Some(next) = redirect_target(req, status, headers) else {
+        return Ok(false);
     };
-    next.parse().ok()
+    let (method, drop_body, strip_credentials) =
+        match policy::redirect(req.redirects, *hops, status, &req.method, &req.uri, &next) {
+            Redirect::TooMany => return Err(NetError::TooManyRedirects),
+            Redirect::Stop => return Ok(false),
+            Redirect::Follow {
+                method,
+                drop_body,
+                strip_credentials,
+            } => (method, drop_body, strip_credentials),
+        };
+    if drop_body {
+        req.body = None;
+        for h in &BODY_HEADERS {
+            req.headers.remove(h);
+        }
+    }
+    if strip_credentials {
+        for h in &CREDENTIAL_HEADERS {
+            req.headers.remove(h);
+        }
+    }
+    req.method = method;
+    req.url = next.to_string();
+    req.uri = next;
+    *hops += 1;
+    Ok(true)
 }
 
-/// The absolute URL a 3xx points to, when it is one we can follow.
+/// The absolute URL a 3xx points to, when it is one we can follow
+/// (`http(s)` for a WebSocket upgrade maps to `ws(s)`).
 fn redirect_target(req: &Prepared, status: u16, headers: &HeaderMap) -> Option<Uri> {
     if !matches!(status, 301 | 302 | 303 | 307 | 308) || !req.redirects.follows() {
         return None;
     }
     let loc = headers.get(header::LOCATION)?.to_str().ok()?;
     let next = resolve_reference(&req.uri, loc.trim())?;
-    matches!(next.scheme_str(), Some("http" | "https")).then_some(next)
+    followable(next, &req.uri)
+}
+
+/// `next` when its scheme fits a request for `from` (a WebSocket upgrade
+/// maps `http(s)` to `ws(s)`).
+fn followable(next: Uri, from: &Uri) -> Option<Uri> {
+    let ws = matches!(from.scheme_str(), Some("ws" | "wss"));
+    let scheme = match (next.scheme_str()?, ws) {
+        ("http" | "https", false) | ("ws" | "wss", true) => return Some(next),
+        ("http", true) => "ws",
+        ("https", true) => "wss",
+        _ => return None,
+    };
+    let mut parts = next.into_parts();
+    parts.scheme = Some(scheme.parse().ok()?);
+    Uri::from_parts(parts).ok()
 }
 
 /// RFC 3986 §5.2 reference resolution of `reference` against `base`.
@@ -947,6 +942,29 @@ mod tests {
         assert_eq!(r("").as_deref(), Some("https://a.example/b/c/d?q"));
         assert_eq!(r("http://x.example/").as_deref(), Some("http://x.example/"));
         assert_eq!(r("../../../g").as_deref(), Some("https://a.example/g"));
+    }
+
+    #[test]
+    fn followable_schemes() {
+        let f = |s: &str, from: &str| {
+            followable(s.parse().expect("uri"), &from.parse().expect("uri")).map(|u| u.to_string())
+        };
+        let (h, w) = ("https://b.example/", "wss://b.example/");
+        assert_eq!(
+            f("https://a.example/p?q", h).as_deref(),
+            Some("https://a.example/p?q")
+        );
+        assert_eq!(
+            f("https://a.example/p?q", w).as_deref(),
+            Some("wss://a.example/p?q")
+        );
+        assert_eq!(
+            f("http://a.example:8080/", w).as_deref(),
+            Some("ws://a.example:8080/")
+        );
+        assert_eq!(f("ws://a.example/", w).as_deref(), Some("ws://a.example/"));
+        assert_eq!(f("ws://a.example/", h), None);
+        assert_eq!(f("ftp://a.example/", w), None);
     }
 
     #[test]

@@ -28,7 +28,6 @@ use super::stream::Conn;
 use super::{Flow, IdleTimer, Shared, h1, send_and_read_head};
 use crate::error::NetError;
 use crate::platform::Prepared;
-use crate::policy::{self, CREDENTIAL_HEADERS, Redirect};
 use crate::ws::WsMessage;
 
 const GUID: &[u8] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
@@ -306,32 +305,8 @@ pub(super) async fn connect(
             return Ok(NativeWebSocket::new(conn, shared.options.max_ws_message));
         }
         // Redirects of the upgrade follow the client policy (scheme kept ws(s)).
-        let next = super::redirect_target_ws(&req, head.status, &head.headers);
-        if let Some(next) = next {
-            match policy::redirect(
-                req.redirects,
-                hops,
-                head.status,
-                &req.method,
-                &req.uri,
-                &next,
-            ) {
-                Redirect::TooMany => return Err(NetError::TooManyRedirects),
-                Redirect::Follow {
-                    strip_credentials, ..
-                } => {
-                    if strip_credentials {
-                        for h in &CREDENTIAL_HEADERS {
-                            req.headers.remove(h);
-                        }
-                    }
-                    req.url = next.to_string();
-                    req.uri = next;
-                    hops += 1;
-                    continue;
-                }
-                Redirect::Stop => {}
-            }
+        if super::follow(&mut req, &mut hops, head.status, &head.headers)? {
+            continue;
         }
         return Err(NetError::Protocol(format!(
             "websocket upgrade expected 101, got {}",
