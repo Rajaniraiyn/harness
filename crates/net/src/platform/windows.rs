@@ -4,6 +4,7 @@
 //! - [`transfer`] — request / response / streamed body with backpressure + cancel.
 //! - [`ws`] — async WebSocket on the same session.
 //! - [`ffi`] — handles, close gate, contexts, option setters, headers, errors.
+//! - [`proxy`] — opt-in per-origin system-proxy cache.
 //!
 //! Policy mapping (see `platform/mod.rs`): connect / idle timeouts →
 //! `WinHttpSetTimeouts` (idle `None` = infinite, so quiet streams survive);
@@ -16,6 +17,7 @@
 //! costs ~10 s per request on build 26340 even with a short handshake timeout.
 
 mod ffi;
+mod proxy;
 mod transfer;
 mod ws;
 
@@ -26,9 +28,10 @@ use http::Uri;
 use windows_sys::Win32::Networking::WinHttp as wh;
 
 use self::ffi::{Handle, Hinternet};
+use self::proxy::{Hop, ProxyCache, Route};
 use super::Prepared;
 use crate::error::NetError;
-use crate::options::{Autologon, ClientOptions, HttpVersionPref};
+use crate::options::{Autologon, ClientOptions, HttpVersionPref, ProxyResolution};
 use crate::policy::{CREDENTIAL_HEADERS, ProxyOptions};
 use crate::reactor::ChunkSender;
 
@@ -40,7 +43,11 @@ pub(crate) const ALWAYS_DECODES: bool = false;
 /// The `WinHTTP` session handle. Each transfer holds an `Arc`, so the session
 /// outlives every request even if the client is dropped mid-transfer.
 #[derive(Debug)]
-pub(super) struct Session(Handle);
+pub(super) struct Session {
+    handle: Handle,
+    /// Routes for a no-proxy session under [`ProxyResolution::PerOrigin`].
+    proxies: Option<ProxyCache>,
+}
 
 /// `WinHTTP` client: options + the lazily opened session.
 #[derive(Debug)]
@@ -69,12 +76,36 @@ impl PlatformClient {
 
     /// Hand the request to `WinHTTP`; head and body arrive through `body`.
     pub(crate) fn start(&self, req: Prepared, body: ChunkSender) -> Result<(), NetError> {
-        transfer::start(self.session()?, &self.options, req, body)
+        let session = self.session()?;
+        let Some(proxies) = &session.proxies else {
+            return transfer::start(session, &self.options, req, body, None);
+        };
+        let origin = Origin::require(&req)?;
+        let (s, options) = (Arc::clone(session), Arc::clone(&self.options));
+        proxies.route(session, &origin, move |route| {
+            transfer::start_via(&s, &options, req, &body, route, 0);
+        });
+        Ok(())
     }
 
-    /// WebSocket upgrade on the shared session.
+    /// WebSocket upgrade on the shared session (first usable hop; no failover).
     pub(crate) async fn connect_ws(&self, req: Prepared) -> Result<PlatformWebSocket, NetError> {
-        ws::connect(self.session()?, &self.options, req).await
+        let session = self.session()?;
+        let route = match &session.proxies {
+            Some(proxies) => {
+                let (tx, rx) = rt::sync::oneshot::channel();
+                proxies.route(session, &Origin::require(&req)?, move |r| {
+                    let _ = tx.complete(r);
+                });
+                Some(rx.await.map_err(|_| NetError::Cancelled)?)
+            }
+            None => None,
+        };
+        let hop = route.as_ref().and_then(|r| {
+            let proxies = session.proxies.as_ref()?;
+            Some(r.hop(proxies.pick(r, 0)?))
+        });
+        ws::connect(session, &self.options, req, hop).await
     }
 }
 
@@ -99,8 +130,14 @@ fn open_session(options: &ClientOptions) -> Result<Session, NetError> {
             )
         }
         ProxyOptions::None => (wh::WINHTTP_ACCESS_TYPE_NO_PROXY, None, None),
+        _ if options.proxy_resolution == ProxyResolution::PerOrigin => {
+            (wh::WINHTTP_ACCESS_TYPE_NO_PROXY, None, None)
+        }
         _ => (wh::WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, None, None),
     };
+    let proxies = (matches!(options.proxy, ProxyOptions::System)
+        && options.proxy_resolution == ProxyResolution::PerOrigin)
+        .then(ProxyCache::default);
     let ptr_of = |w: &Option<Vec<u16>>| w.as_ref().map_or(ptr::null(), Vec::as_ptr);
     // No agent string: every request carries the core's `User-Agent` header.
     // SAFETY: NUL-terminated strings (or null) that outlive the call.
@@ -113,8 +150,11 @@ fn open_session(options: &ClientOptions) -> Result<Session, NetError> {
             wh::WINHTTP_FLAG_ASYNC,
         )
     };
-    let session = Session(Handle::new(raw, "WinHttpOpen")?);
-    let h = session.0.raw();
+    let session = Session {
+        handle: Handle::new(raw, "WinHttpOpen")?,
+        proxies,
+    };
+    let h = session.handle.raw();
 
     let protocols = match options.http_version {
         HttpVersionPref::Http1 => 0,
@@ -214,9 +254,9 @@ fn open_request(
     session: &Session,
     req: &Prepared,
     options: &ClientOptions,
+    hop: Option<&Hop>,
 ) -> Result<Opened, NetError> {
-    let origin = Origin::of(&req.uri)
-        .ok_or_else(|| NetError::Invalid(format!("URL has no host: {}", req.url)))?;
+    let origin = Origin::require(req)?;
     let path = req
         .uri
         .path_and_query()
@@ -231,7 +271,7 @@ fn open_request(
 
     // SAFETY: valid session handle; NUL-terminated host.
     let connect = Handle::new(
-        unsafe { wh::WinHttpConnect(session.0.raw(), target.as_ptr(), origin.port, 0) },
+        unsafe { wh::WinHttpConnect(session.handle.raw(), target.as_ptr(), origin.port, 0) },
         "WinHttpConnect",
     )?;
     let method = ffi::method_wide(&req.method);
@@ -255,6 +295,9 @@ fn open_request(
         "WinHttpOpenRequest",
     )?;
     configure(request.raw(), req, options)?;
+    if let Some(Hop::Proxy(server)) = hop {
+        ffi::set_proxy(request.raw(), server)?;
+    }
     let credentials = CREDENTIAL_HEADERS
         .iter()
         .any(|n| req.headers.contains_key(n));
@@ -306,7 +349,7 @@ fn configure(h: Hinternet, req: &Prepared, options: &ClientOptions) -> Result<()
 
 /// `(secure, host, port)` of a URL, `ws(s)` folded onto `http(s)`, host
 /// lowercase without IPv6 brackets.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct Origin {
     secure: bool,
     host: String,
@@ -328,6 +371,11 @@ impl Origin {
                 .to_ascii_lowercase(),
             port: uri.port_u16().unwrap_or(if secure { 443 } else { 80 }),
         })
+    }
+
+    /// [`Self::of`] the request URL, or [`NetError::Invalid`].
+    fn require(req: &Prepared) -> Result<Self, NetError> {
+        Self::of(&req.uri).ok_or_else(|| NetError::Invalid(format!("URL has no host: {}", req.url)))
     }
 
     /// `REDIRECT` callback: drop credential headers when the next hop

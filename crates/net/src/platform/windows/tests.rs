@@ -29,6 +29,59 @@ fn origin_folds_ws_and_defaults() {
     assert_eq!((v6.host.as_str(), v6.port), ("::1", 8080));
 }
 
+/// Loopback HTTP/1.1 server answering every request with `ok`.
+fn ok_server() -> u16 {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    std::thread::spawn(move || {
+        for mut conn in listener.incoming().flatten() {
+            let mut head = Vec::new();
+            let mut byte = [0u8];
+            while !head.ends_with(b"\r\n\r\n") && conn.read(&mut byte).is_ok_and(|n| n == 1) {
+                head.push(byte[0]);
+            }
+            let _ = conn
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+        }
+    });
+    port
+}
+
+#[test]
+fn proxy_cache_fails_over_and_resolves() {
+    use super::proxy::{Hop, Route};
+    let port = ok_server();
+    let c = Client::builder()
+        .proxy_resolution(crate::ProxyResolution::PerOrigin)
+        .timeout(Duration::from_secs(30))
+        .build()
+        .expect("client");
+    let session = c.inner.backend.session().expect("session");
+    let cache = session.proxies.as_ref().expect("per-origin cache");
+    // `.invalid` never resolves, so an answer proves the proxy hop was used.
+    // Nothing listens on port 1: that hop is refused, the next one answers.
+    let dead = super::ffi::wide("http://127.0.0.1:1").into_boxed_slice();
+    let live = super::ffi::wide(&format!("http://127.0.0.1:{port}")).into_boxed_slice();
+    let proxied = "http://net-test.invalid/";
+    let origin = Origin::of(&proxied.parse().expect("uri")).expect("origin");
+    cache.seed(
+        &origin,
+        Route::new(vec![Hop::Proxy(dead.clone()), Hop::Proxy(live)]),
+    );
+    block_on(async {
+        // Failover, then the penalised hop is skipped; then a real
+        // resolution (no proxy configured here: DIRECT).
+        let direct = format!("http://127.0.0.1:{port}/");
+        for url in [proxied, proxied, &direct, &direct] {
+            let r = c.send(Request::get(url)).await.expect("GET");
+            assert!(r.status.is_success(), "{url}: {}", r.status);
+            assert_eq!(text(r).await, "ok");
+        }
+    });
+    assert!(cache.is_bad(&dead));
+}
+
 static SERIAL: Mutex<()> = Mutex::new(());
 
 fn serial() -> std::sync::MutexGuard<'static, ()> {

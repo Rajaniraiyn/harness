@@ -62,6 +62,27 @@ pub enum Autologon {
     Always,
 }
 
+/// Windows: how [`ProxyOptions::System`] is resolved.
+///
+/// `WinHTTP`'s automatic-proxy session evaluates the system configuration
+/// (WPAD / PAC / static + bypass list) for every request, ~60 µs of
+/// serialized work that caps a process near 10k requests/s. Other OSes
+/// resolve natively and cheaply (`CFNetwork`, libcurl, `HttpEngine`), so
+/// the knob is Windows-only.
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ProxyResolution {
+    /// Every URL separately, exactly as `WinHTTP` does (a PAC script may
+    /// pick a proxy per path).
+    #[default]
+    PerUrl,
+    /// Once per origin (scheme, host, port), cached for 5 minutes (64
+    /// origins), with failover along the resolved list (proxies, `DIRECT`)
+    /// and a 5-minute penalty for proxies that refuse connections.
+    PerOrigin,
+}
+
 /// Session-level options shared by every request on a [`crate::Client`].
 #[derive(Debug, Clone)]
 #[non_exhaustive]
@@ -144,6 +165,9 @@ pub struct ClientOptions {
     /// Windows: default-credential policy.
     #[cfg(windows)]
     pub autologon: Autologon,
+    /// Windows: system proxy resolution granularity.
+    #[cfg(windows)]
+    pub proxy_resolution: ProxyResolution,
     /// Linux: `CURLOPT_TCP_KEEPALIVE`.
     #[cfg(all(target_os = "linux", not(target_os = "android")))]
     pub tcp_keepalive: bool,
@@ -186,6 +210,8 @@ impl Default for ClientOptions {
             multipath_handover: false,
             #[cfg(windows)]
             autologon: Autologon::default(),
+            #[cfg(windows)]
+            proxy_resolution: ProxyResolution::PerUrl,
             #[cfg(all(target_os = "linux", not(target_os = "android")))]
             tcp_keepalive: true,
             #[cfg(target_os = "android")]
@@ -328,6 +354,8 @@ setters!(ClientOptions {
 setters!(ClientOptions {
     /// Default-credential policy.
     autologon: Autologon,
+    /// System proxy resolution granularity.
+    proxy_resolution: ProxyResolution,
 });
 
 #[cfg(all(target_os = "linux", not(target_os = "android")))]

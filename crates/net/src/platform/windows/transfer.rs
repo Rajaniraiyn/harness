@@ -18,8 +18,8 @@ use bytes::{Bytes, BytesMut};
 use windows_sys::Win32::Networking::WinHttp as wh;
 
 use super::ffi::{self, Gate, Hinternet};
-use super::{Opened, Origin, Session, open_request};
-use crate::error::NetError;
+use super::{Opened, Origin, Route, Session, open_request};
+use crate::error::{NetError, TimeoutPhase};
 use crate::options::ClientOptions;
 use crate::platform::Prepared;
 use crate::reactor::{BodyControl, ChunkSender};
@@ -51,7 +51,7 @@ pub(super) struct Transfer {
     /// Request handle (closed once, via the gate).
     gate: Gate,
     /// Connect + session handles, dropped after the request handle is gone.
-    _session: (ffi::Handle, Arc<Session>),
+    session: (ffi::Handle, Arc<Session>),
     /// Request body — referenced by `WinHTTP` until the send completes.
     body: Option<Bytes>,
     /// Strip credentials on redirects that leave this origin.
@@ -63,6 +63,39 @@ pub(super) struct Transfer {
     flags: AtomicU8,
     /// Pending [`Transfer::pump`] requests (trampoline: one pumper at a time).
     pumps: AtomicUsize,
+    /// Proxy-cache route + the request, to retry on the next hop.
+    via: Option<(Via, Mutex<Option<Prepared>>)>,
+}
+
+/// The cached route a transfer follows and the hop it uses.
+pub(super) struct Via {
+    options: Arc<ClientOptions>,
+    route: Arc<Route>,
+    hop: usize,
+}
+
+/// Start `req` on the first usable hop of `route` at or after `from`;
+/// failures arrive through `body_tx`.
+pub(super) fn start_via(
+    session: &Arc<Session>,
+    options: &Arc<ClientOptions>,
+    req: Prepared,
+    body_tx: &ChunkSender,
+    route: Arc<Route>,
+    from: usize,
+) {
+    let hop = session.proxies.as_ref().and_then(|p| p.pick(&route, from));
+    let Some(hop) = hop else {
+        return body_tx.fail(NetError::Connect("no usable proxy route".into()));
+    };
+    let via = Via {
+        options: Arc::clone(options),
+        route,
+        hop,
+    };
+    if let Err(err) = start(session, options, req, body_tx.clone(), Some(via)) {
+        body_tx.fail(err);
+    }
 }
 
 /// Start a request. Errors before the OS owns the context are returned
@@ -72,13 +105,15 @@ pub(super) fn start(
     options: &ClientOptions,
     req: Prepared,
     body_tx: ChunkSender,
+    via: Option<Via>,
 ) -> Result<(), NetError> {
     let body_len = req.body.as_ref().map_or(Ok(0), |b| {
         u32::try_from(b.len()).map_err(|_| {
             NetError::Invalid("request body of 4 GiB or more is not supported by WinHTTP".into())
         })
     })?;
-    let opened = open_request(session, &req, options)?;
+    let hop = via.as_ref().map(|v| v.route.hop(v.hop));
+    let opened = open_request(session, &req, options, hop)?;
     // Callback first: a close before the context is set reports context 0 (ignored).
     ffi::set_callback(opened.request.raw(), callback, opened.callback_flags(FLAGS))?;
     let Opened {
@@ -89,8 +124,8 @@ pub(super) fn start(
 
     let ctx = Arc::new(Transfer {
         gate: Gate::new(request),
-        _session: (connect, Arc::clone(session)),
-        body: req.body,
+        session: (connect, Arc::clone(session)),
+        body: req.body.clone(),
         strip_origin,
         body_tx,
         buf: Mutex::new(ReadBuf {
@@ -100,6 +135,7 @@ pub(super) fn start(
         }),
         flags: AtomicU8::new(0),
         pumps: AtomicUsize::new(0),
+        via: via.map(|v| (v, Mutex::new(Some(req)))),
     });
     #[cfg(test)]
     super::LIVE_TRANSFERS.fetch_add(1, Ordering::SeqCst);
@@ -196,6 +232,46 @@ impl Transfer {
             self.body_tx.close();
             self.gate.close();
         }
+    }
+
+    /// A connect failure on a cached route: penalise the hop and retry on
+    /// the next one (the consumer has seen nothing yet). `false` = no retry.
+    fn fail_over(&self, err: &NetError) -> bool {
+        let Some((via, req)) = &self.via else {
+            return false;
+        };
+        let connect_failed = matches!(
+            err,
+            NetError::Connect(_)
+                | NetError::Dns(_)
+                | NetError::Timeout {
+                    phase: TimeoutPhase::Connect
+                }
+        );
+        let session = &self.session.1;
+        let (Some(proxies), true) = (&session.proxies, connect_failed) else {
+            return false;
+        };
+        let Some(req) = req.lock().expect("retry lock poisoned").take() else {
+            return false;
+        };
+        if let Some(origin) = Origin::of(&req.uri) {
+            proxies.failed(&origin, &via.route, via.hop);
+        }
+        if proxies.pick(&via.route, via.hop + 1).is_none() || !self.mark_done() {
+            return false;
+        }
+        self.gate.close();
+        let route = Arc::clone(&via.route);
+        start_via(
+            session,
+            &via.options,
+            req,
+            &self.body_tx,
+            route,
+            via.hop + 1,
+        );
+        true
     }
 
     fn on_send_complete(&self) {
@@ -348,8 +424,13 @@ unsafe extern "system" fn callback(
             // SAFETY: SECURE_FAILURE passes a DWORD of flags.
             ctx.fail(unsafe { ffi::secure_failure(info) });
         }
-        // SAFETY: REQUEST_ERROR passes a WINHTTP_ASYNC_RESULT.
-        wh::WINHTTP_CALLBACK_STATUS_REQUEST_ERROR => ctx.fail(unsafe { ffi::async_error(info) }),
+        wh::WINHTTP_CALLBACK_STATUS_REQUEST_ERROR => {
+            // SAFETY: REQUEST_ERROR passes a WINHTTP_ASYNC_RESULT.
+            let err = unsafe { ffi::async_error(info) };
+            if !ctx.fail_over(&err) {
+                ctx.fail(err);
+            }
+        }
         _ => {}
     }
 }

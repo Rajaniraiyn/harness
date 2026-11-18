@@ -22,7 +22,7 @@ use bytes::{Bytes, BytesMut};
 use windows_sys::Win32::Networking::WinHttp as wh;
 
 use super::ffi::{self, Gate, Hinternet};
-use super::{Opened, Origin, Session, open_request};
+use super::{Hop, Opened, Origin, Session, open_request};
 use crate::error::NetError;
 use crate::options::ClientOptions;
 use crate::platform::Prepared;
@@ -152,11 +152,12 @@ pub(super) async fn connect(
     session: &Arc<Session>,
     options: &ClientOptions,
     mut req: Prepared,
+    hop: Option<&Hop>,
 ) -> Result<PlatformWebSocket, NetError> {
     req.method = http::Method::GET;
     // The upgrade is a plain HTTP/1.1 exchange: no QUIC, no body decoding.
     (req.h3, req.decompress) = (false, false);
-    let opened = open_request(session, &req, options)?;
+    let opened = open_request(session, &req, options, hop)?;
     let h = opened.request.raw();
     // SAFETY: valid request handle; this option takes no buffer.
     if unsafe { wh::WinHttpSetOption(h, wh::WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET, ptr::null(), 0) }
