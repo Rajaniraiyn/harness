@@ -9,6 +9,8 @@
 //! `BENCH_ONLY=a,b,...` keeps what any token names: whole groups (`rt`, `net`, `ws`,
 //! `startup`), scenarios (`tls_seq`) and / or systems (`winhttp-raw`); a trailing `*`
 //! matches a prefix. `BENCH_OUT=file.md` writes the table there instead of `RESULTS.md`.
+//! `BENCH_ONLY=agent` runs only the agent-workload group (`agent_group`), written to
+//! `AGENT_RESULTS.md`; it is never part of a default run.
 
 #![expect(
     clippy::print_stdout,
@@ -16,7 +18,10 @@
     reason = "driver CLI output"
 )]
 
+mod agent_group;
+mod agent_server;
 mod h3;
+mod procinfo;
 mod server;
 
 use std::collections::BTreeMap;
@@ -62,7 +67,7 @@ struct Group {
 type Samples = BTreeMap<String, Vec<f64>>;
 
 /// `BENCH_ONLY` tokens that select whole groups.
-const GROUPS: &[&str] = &["rt", "net", "ws", "h3", "startup"];
+const GROUPS: &[&str] = &["rt", "net", "ws", "h3", "startup", "agent"];
 
 /// Side workspaces (dir under `bench/`, binaries) built and copied next to the driver.
 const SIDE: &[(&str, &[&str])] = &[
@@ -112,6 +117,13 @@ fn main() {
         .expect("exe dir")
         .to_path_buf();
     build_side(&dir);
+    // `agent` (only when named): its own report, `AGENT_RESULTS.md` / `BENCH_AGENT_OUT`.
+    if group("agent") {
+        agent_report(&dir, runs);
+        if only.iter().all(|t| t == "agent") {
+            return;
+        }
+    }
     let (base, tls_base) = server::start();
     let h3 = h3::Bases::start(&dir);
     let t_all = Instant::now();
@@ -336,6 +348,40 @@ ws: echo round trips of 32 B binary messages; `tokio-tungstenite` (tokio + tokio
 `tungstenite` (blocking, rustls `StreamOwned`), `async-tungstenite` (smol + futures-rustls);
 `winhttp-raw`* = synchronous `WinHttpWebSocketSend` / `Receive` on one thread, no runtime
 (the floor under `net`'s WinHTTP backend).
+"#;
+
+/// Run the `agent` group and write its report.
+fn agent_report(dir: &Path, runs: usize) {
+    let mut md = header(runs).replacen("# bench results", "# agent bench results", 1);
+    md.push('\n');
+    md.push_str(&agent_group::run(dir, runs));
+    md.push_str(AGENT_LEGEND);
+    print!("{md}");
+    let out = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join(std::env::var_os("BENCH_AGENT_OUT").unwrap_or_else(|| "AGENT_RESULTS.md".into()));
+    std::fs::write(&out, &md).expect("write AGENT_RESULTS.md");
+    eprintln!("wrote {}", out.display());
+}
+
+const AGENT_LEGEND: &str = r#"
+Legend (agent group): one process per run (`agent` session: cold turn, turn, 2 warm
+turns, 20 s idle, mixed, stale; `agent_soak`: many fast turns), systems shuffled per run.
+Server: local rustls HTTPS on `localhost` (127.0.0.1 + ::1), HTTP/1.1, self-signed (every
+client skips verification). A turn = POST of a 100 KB JSON body, 200 ms server TTFT, then
+1000 ~60 B SSE events in bursts of 6 every 15 ms (~2.6 s), each stamped with its send time.
+`cold_ms` = process spawn → first event (no TTFT); `main_ms` the same from `main` / script
+start. `added_ms` = request start → first event − TTFT (client overhead incl. body upload,
+and any reconnect). `lag_*_us` = per-event client receive − server send stamp.
+`cpu_ms` / `mcycles` / `cswitch` = process user+kernel CPU, CPU cycles and context switches
+(live threads) between the child's marks, read from outside (`NtQuerySystemInformation`);
+`wakeups_s` = context switches per second while idle. `private_kb` = private committed
+bytes ("Private Bytes" / "Commit size"), `private_ws_kb` = private working set, `ws_kb` =
+working set. `agent_stale`: the server shut down every idle kept-alive connection (FIN, no
+close_notify) 1 s before the turn; `ok` = that turn succeeded without the app retrying,
+`conns_closed` = server connections closed (0 = the client had already dropped its pool).
+`agent_soak`: 200-event turns, 4 tool GETs every 25 turns, a WebSocket open / 10 echoes /
+close every 40 (where supported), stale close every 50, 2 s idle every 100; sampled every 10
+turns; slopes are least-squares over turns >= 100 (`rising_frac` 1.0 = rose every interval).
 "#;
 
 /// Build the side workspaces in parallel and copy their binaries next to the driver; a

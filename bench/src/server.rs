@@ -44,7 +44,7 @@ where
 }
 
 /// Self-signed `127.0.0.1` / `localhost` cert; HTTP/1.1 only (no ALPN).
-fn tls_config() -> Arc<rustls::ServerConfig> {
+pub(crate) fn tls_config() -> Arc<rustls::ServerConfig> {
     let ck = rcgen::generate_simple_self_signed(["127.0.0.1".to_owned(), "localhost".to_owned()])
         .expect("self-signed cert");
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(ck.signing_key.serialize_der()));
@@ -164,7 +164,7 @@ fn serve(conn: impl Read + Write) -> std::io::Result<()> {
 }
 
 /// Echo frames until close: unmask client frames, answer pings, mirror close.
-fn ws_echo<S: Read + Write>(r: &mut BufReader<S>) -> std::io::Result<()> {
+pub(crate) fn ws_echo<S: Read + Write>(r: &mut BufReader<S>) -> std::io::Result<()> {
     let mut buf = Vec::new();
     loop {
         let mut h = [0u8; 2];
@@ -216,7 +216,7 @@ fn ws_echo<S: Read + Write>(r: &mut BufReader<S>) -> std::io::Result<()> {
 
 /// SHA-1 (handshake only).
 #[expect(clippy::many_single_char_names, reason = "FIPS 180-4 names")]
-fn sha1(msg: &[u8]) -> [u8; 20] {
+pub(crate) fn sha1(msg: &[u8]) -> [u8; 20] {
     let mut h: [u32; 5] = [
         0x6745_2301,
         0xEFCD_AB89,
@@ -270,7 +270,7 @@ fn sha1(msg: &[u8]) -> [u8; 20] {
     out
 }
 
-fn base64(bytes: &[u8]) -> String {
+pub(crate) fn base64(bytes: &[u8]) -> String {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut s = String::new();
     for c in bytes.chunks(3) {
