@@ -130,6 +130,11 @@ impl WsConnection {
 
     /// Send a frame; [`WsMessage::Close`] performs [`Self::close`].
     ///
+    /// Resolves once the OS stack has taken the frame (`WinHTTP`: accepted
+    /// for writing; one write in flight, the next send waits for it). A
+    /// transport failure after that fails the connection and is reported by
+    /// a later `send` / `recv`.
+    ///
     /// # Errors
     /// Socket closed / failed, or a text frame that is not UTF-8.
     pub async fn send(&self, message: WsMessage) -> Result<(), NetError> {

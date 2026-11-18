@@ -556,3 +556,196 @@ fn live_websocket_echo() {
     });
     wait_zero(&LIVE_TRANSFERS, "transfers");
 }
+
+// —— loopback WebSocket ————————————————————————————————————————————————————
+
+/// SHA-1 + base64 of `key ‖ GUID`: the `Sec-WebSocket-Accept` value.
+#[expect(clippy::many_single_char_names, reason = "FIPS 180-4 variable names")]
+fn ws_accept(key: &str) -> String {
+    const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut msg = format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11").into_bytes();
+    let bits = (msg.len() as u64) * 8;
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bits.to_be_bytes());
+    let mut h: [u32; 5] = [
+        0x6745_2301,
+        0xEFCD_AB89,
+        0x98BA_DCFE,
+        0x1032_5476,
+        0xC3D2_E1F0,
+    ];
+    for block in msg.chunks(64) {
+        let mut w = [0u32; 80];
+        for (i, c) in block.chunks(4).enumerate() {
+            w[i] = u32::from_be_bytes([c[0], c[1], c[2], c[3]]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e] = h;
+        for (i, wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..20 => ((b & c) | (!b & d), 0x5A82_7999),
+                20..40 => (b ^ c ^ d, 0x6ED9_EBA1),
+                40..60 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC),
+                _ => (b ^ c ^ d, 0xCA62_C1D6),
+            };
+            let t = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(*wi);
+            (e, d, c, b, a) = (d, c, b.rotate_left(30), a, t);
+        }
+        for (x, y) in h.iter_mut().zip([a, b, c, d, e]) {
+            *x = x.wrapping_add(y);
+        }
+    }
+    let digest: Vec<u8> = h.iter().flat_map(|x| x.to_be_bytes()).collect();
+    let mut out = String::new();
+    for c in digest.chunks(3) {
+        let n = c
+            .iter()
+            .enumerate()
+            .fold(0u32, |n, (i, &b)| n | u32::from(b) << (16 - 8 * i));
+        for i in 0..4 {
+            out.push(if i <= c.len() {
+                char::from(B64[(n >> (18 - 6 * i) & 63) as usize])
+            } else {
+                '='
+            });
+        }
+    }
+    out
+}
+
+/// Loopback echo server: one connection, frames echoed as received
+/// (opcode and FIN kept, so fragments come back as fragments); a close
+/// frame is echoed and ends the connection.
+fn ws_echo_server() -> u16 {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    std::thread::spawn(move || {
+        let (conn, _) = listener.accept().expect("accept");
+        let mut w = conn.try_clone().expect("clone");
+        let mut r = BufReader::new(conn);
+        let mut key = String::new();
+        loop {
+            let mut line = String::new();
+            r.read_line(&mut line).expect("head");
+            if let Some((name, v)) = line.split_once(':')
+                && name.eq_ignore_ascii_case("sec-websocket-key")
+            {
+                key = v.trim().to_owned();
+            }
+            if line == "\r\n" {
+                break;
+            }
+        }
+        let accept = ws_accept(&key);
+        write!(
+            w,
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+        )
+        .expect("101");
+        loop {
+            let mut hdr = [0u8; 2];
+            if r.read_exact(&mut hdr).is_err() {
+                return;
+            }
+            let mut len = u64::from(hdr[1] & 0x7f);
+            if len == 126 {
+                let mut b = [0u8; 2];
+                r.read_exact(&mut b).expect("len16");
+                len = u64::from(u16::from_be_bytes(b));
+            } else if len == 127 {
+                let mut b = [0u8; 8];
+                r.read_exact(&mut b).expect("len64");
+                len = u64::from_be_bytes(b);
+            }
+            let mut mask = [0u8; 4];
+            r.read_exact(&mut mask).expect("mask");
+            let mut payload = vec![0u8; usize::try_from(len).expect("len")];
+            r.read_exact(&mut payload).expect("payload");
+            for (i, b) in payload.iter_mut().enumerate() {
+                *b ^= mask[i % 4];
+            }
+            let mut frame = vec![hdr[0]];
+            match payload.len() {
+                n @ 0..126 => frame.push(n as u8),
+                n @ 126..65536 => {
+                    frame.push(126);
+                    frame.extend_from_slice(&(n as u16).to_be_bytes());
+                }
+                n => {
+                    frame.push(127);
+                    frame.extend_from_slice(&(n as u64).to_be_bytes());
+                }
+            }
+            frame.extend_from_slice(&payload);
+            w.write_all(&frame).expect("echo");
+            if hdr[0] & 0x0f == 8 {
+                return;
+            }
+        }
+    });
+    port
+}
+
+#[test]
+fn loopback_websocket_echo() {
+    let _g = serial();
+    let port = ws_echo_server();
+    let c = Client::builder()
+        .proxy(crate::ProxyOptions::None)
+        .timeout(Duration::from_secs(30))
+        .build()
+        .expect("client");
+    block_on(async {
+        let ws = c
+            .connect_ws(Request::get(format!("ws://127.0.0.1:{port}/")))
+            .await
+            .expect("connect");
+        ws.send(WsMessage::text("hi")).await.expect("send");
+        assert_eq!(ws.recv().await.expect("recv"), WsMessage::text("hi"));
+        // Sends resolve on issue: a burst queues on the one write slot.
+        for i in 0..5000u32 {
+            ws.send(WsMessage::binary(i.to_be_bytes().to_vec()))
+                .await
+                .expect("burst send");
+        }
+        // Held while later ones land behind them in the same buffer.
+        let mut held = Vec::new();
+        for _ in 0..5000u32 {
+            held.push(ws.recv().await.expect("burst recv"));
+        }
+        for (i, got) in (0..5000u32).zip(held) {
+            assert_eq!(got, WsMessage::binary(i.to_be_bytes().to_vec()));
+        }
+        // Larger than the first receive buffer: reassembled from fragments.
+        let big = Bytes::from((0..300_000u32).map(|i| i as u8).collect::<Vec<_>>());
+        ws.send(WsMessage::Binary(big.clone()))
+            .await
+            .expect("big send");
+        assert_eq!(ws.recv().await.expect("big recv"), WsMessage::Binary(big));
+        // Small again after bulk: the buffer shrinks back, data stays right.
+        ws.send(WsMessage::text("after")).await.expect("send");
+        assert_eq!(ws.recv().await.expect("recv"), WsMessage::text("after"));
+        ws.close(1000, "bye").await.expect("close");
+        assert_eq!(
+            ws.recv().await.expect("close frame"),
+            WsMessage::Close(Some((1000, "bye".into())))
+        );
+        assert!(ws.recv().await.is_err(), "recv after close");
+        assert!(
+            ws.send(WsMessage::text("late")).await.is_err(),
+            "send after close"
+        );
+    });
+    wait_zero(&LIVE_WS, "websocket after close");
+}
