@@ -6,7 +6,7 @@
 //! character is `?`, so pasted bytes can never act as terminal escapes and
 //! [`cols`] always equals what is painted.
 
-use unicode_segmentation::UnicodeSegmentation;
+use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 use unicode_width::UnicodeWidthStr;
 
 /// Columns a tab occupies (fixed, not tab stops — the column math must not depend
@@ -130,6 +130,30 @@ pub(crate) fn next_grapheme(s: &str, cur: usize) -> usize {
         .graphemes(true)
         .next()
         .map_or(s.len(), |g| cur + g.len())
+}
+
+/// `cur` if it is a grapheme boundary, else the end of the grapheme containing
+/// it: after a splice that joined clusters (e.g. `e` typed before U+0301) the
+/// joined cluster is one unit and the cursor goes after it.
+pub(crate) fn grapheme_end(s: &str, cur: usize) -> usize {
+    let b = s.as_bytes();
+    if cur == 0 || cur >= s.len() {
+        return cur.min(s.len());
+    }
+    // Between two ASCII bytes only `\r\n` is a single cluster.
+    if b[cur - 1].is_ascii() && b[cur].is_ascii() {
+        return if b[cur - 1] == b'\r' && b[cur] == b'\n' {
+            cur + 1
+        } else {
+            cur
+        };
+    }
+    let mut gc = GraphemeCursor::new(cur, s.len(), true);
+    // The whole string is the chunk, so no pre-context is ever requested.
+    match gc.is_boundary(s, 0) {
+        Ok(false) => gc.next_boundary(s, 0).ok().flatten().unwrap_or(s.len()),
+        _ => cur,
+    }
 }
 
 /// Map a display column on one row to a byte offset (grapheme boundary).

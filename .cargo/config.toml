@@ -1,5 +1,8 @@
-[target.x86_64-unknown-linux-gnu]
-rustflags = ["-C", "link-arg=-fuse-ld=mold"]
-
-[target.aarch64-unknown-linux-gnu]
-rustflags = ["-C", "link-arg=-fuse-ld=mold"]
+# Linux links with the toolchain's default linker, so a plain `cargo build`
+# works on any host. mold is an opt-in accelerator (installed by mise on
+# Linux); enable it per shell or in CI:
+#
+#   export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-fuse-ld=mold"
+#   export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-fuse-ld=mold"
+#
+# or run a single command under it: `mold -run cargo build`.

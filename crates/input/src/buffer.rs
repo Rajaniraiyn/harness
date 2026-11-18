@@ -4,7 +4,7 @@ use std::ops::Range;
 
 use memchr::{memchr, memchr_iter, memrchr};
 
-use super::display::{self, col_to_offset, next_grapheme, prev_grapheme};
+use super::display::{self, col_to_offset, grapheme_end, next_grapheme, prev_grapheme};
 
 /// Vertical direction of a row motion.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,14 +74,17 @@ impl LineBuf {
     }
 
     /// Replace `range` with `with`, narrowing the unchanged rows to those wholly
-    /// before or after it. The cursor is left to the caller.
+    /// before or after it. The cursor lands after `with`, moved on to the end
+    /// of the grapheme when the edit joined clusters across its edges.
     fn splice(&mut self, range: Range<usize>, with: &str) {
         let bytes = self.text.as_bytes();
         let head = memchr_iter(b'\n', &bytes[..range.start]).count();
         let tail = memchr_iter(b'\n', &bytes[range.end..]).count();
         self.unchanged.head = self.unchanged.head.min(head);
         self.unchanged.tail = self.unchanged.tail.min(tail);
+        let end = range.start + with.len();
         self.text.replace_range(range, with);
+        self.cursor = grapheme_end(&self.text, end);
     }
 
     pub(crate) fn insert(&mut self, ch: char) {
@@ -90,7 +93,6 @@ impl LineBuf {
 
     pub(crate) fn insert_str(&mut self, s: &str) {
         self.splice(self.cursor..self.cursor, s);
-        self.cursor += s.len();
     }
 
     /// Replace `text[start..cursor]` with `with` (completion); cursor lands after it.
@@ -100,7 +102,6 @@ impl LineBuf {
             start -= 1;
         }
         self.splice(start..self.cursor, with);
-        self.cursor = start + with.len();
     }
 
     pub(crate) fn move_left(&mut self) {
@@ -194,13 +195,13 @@ impl LineBuf {
         self.delete(self.cursor, end)
     }
 
-    /// Remove `start..end` (around or at the cursor); cursor → `start`.
+    /// Remove `start..end` (around or at the cursor); cursor → `start` (or the
+    /// end of the cluster it joined).
     fn delete(&mut self, start: usize, end: usize) -> bool {
         if start == end {
             return false;
         }
         self.splice(start..end, "");
-        self.cursor = start;
         true
     }
 
@@ -211,7 +212,6 @@ impl LineBuf {
         }
         let len = self.text.len();
         self.splice(len - 1..len, "\n");
-        self.cursor = len;
         true
     }
 }
@@ -265,7 +265,7 @@ fn next_word(s: &str, mut cur: usize) -> usize {
 
 #[cfg(any(test, kani))]
 mod checks {
-    use super::{Dir, LineBuf, Unchanged, next_word, prev_word, shell_continuation};
+    use super::{Dir, LineBuf, Unchanged, grapheme_end, next_word, prev_word, shell_continuation};
 
     pub(super) fn word_hops() {
         let s = "hello, world_x";
@@ -336,6 +336,11 @@ mod checks {
             "cursor {} splits a char",
             b.cursor
         );
+        assert_eq!(
+            grapheme_end(b.text(), b.cursor),
+            b.cursor,
+            "cursor splits a grapheme"
+        );
 
         let Unchanged { head, tail } = b.take_unchanged();
         assert_eq!(b.take_unchanged(), Unchanged::ALL, "take resets to clean");
@@ -360,7 +365,7 @@ mod checks {
 
 #[cfg(test)]
 mod tests {
-    use super::{Dir, LineBuf, checks};
+    use super::{Dir, LineBuf, checks, grapheme_end};
 
     #[test]
     fn word_hops() {
@@ -382,10 +387,47 @@ mod tests {
         assert_eq!(b.cursor, 1);
     }
 
+    /// A lone combining acute (after a line break here) is its own cluster;
+    /// typing `e` before it joins them: the cursor goes after the joined
+    /// cluster, and Backspace removes all of it.
+    #[test]
+    fn insert_joining_combining_mark() {
+        let mut b = LineBuf::new("a\n\u{301}", 2);
+        b.insert('e');
+        assert_eq!(b.text(), "a\ne\u{301}");
+        assert_eq!(b.cursor, b.text().len(), "after the joined cluster");
+        assert!(b.delete_left());
+        assert_eq!((b.text(), b.cursor), ("a\n", 2), "whole cluster deleted");
+    }
+
+    #[test]
+    fn completion_replace_joining_combining_mark() {
+        let mut b = LineBuf::new("\u{301}", 0);
+        b.replace_before_cursor(0, "cafe");
+        assert_eq!(b.text(), "cafe\u{301}");
+        assert_eq!(b.cursor, b.text().len(), "after `e\u{301}`, not inside it");
+        assert!(b.delete_left());
+        assert_eq!(b.text(), "caf");
+    }
+
+    #[test]
+    fn delete_and_crlf_joins() {
+        // Removing the line break joins `a` with the mark after it.
+        let mut b = LineBuf::new("a\n\u{301}", 2);
+        assert!(b.delete_left());
+        assert_eq!((b.text(), b.cursor), ("a\u{301}", "a\u{301}".len()));
+        // `\r` typed before `\n` forms one `\r\n` cluster.
+        let mut b = LineBuf::new("a\nb", 1);
+        b.insert('\r');
+        assert_eq!(b.cursor, 3);
+    }
+
     #[test]
     fn edit_invariants() {
-        let s = "aé 👍\nx_y, z\n\n你好";
-        for cur in (0..=s.len()).filter(|&i| s.is_char_boundary(i)) {
+        let s = "aé 👍\nx_y, z\n\n你好e\u{301}\n\u{301}";
+        // Every valid starting cursor (a grapheme boundary).
+        let valid = |&i: &usize| s.is_char_boundary(i) && grapheme_end(s, i) == i;
+        for cur in (0..=s.len()).filter(valid) {
             for op in 0..12 {
                 checks::edit_invariants(s, cur, op);
             }

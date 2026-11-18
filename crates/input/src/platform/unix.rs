@@ -4,7 +4,7 @@
 use std::cell::UnsafeCell;
 use std::io;
 use std::mem::MaybeUninit;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use super::Event;
@@ -23,34 +23,57 @@ const FATAL_SIGNALS: [libc::c_int; 4] = [libc::SIGTERM, libc::SIGHUP, libc::SIGI
 
 /// Cooked termios, readable from signal handlers.
 struct Saved(UnsafeCell<MaybeUninit<libc::termios>>);
-// SAFETY: written only in `enter_raw` while `ACTIVE` is false (so no handler or
-// hook reads it), read only after observing `ACTIVE == true` (Release/Acquire pair).
+// SAFETY: written only by the lease holder in `CLAIMED` (restores read it only
+// after moving `RAW` → `RESTORING`), and the lease cannot go back to `FREE`
+// (letting another editor rewrite it) while a restore is `RESTORING`.
 unsafe impl Sync for Saved {}
 
 static SAVED: Saved = Saved(UnsafeCell::new(MaybeUninit::uninit()));
-/// Tty is raw and `SAVED` is valid.
-static ACTIVE: AtomicBool = AtomicBool::new(false);
-/// A raw session exists (one per process at a time).
-static OWNED: AtomicBool = AtomicBool::new(false);
-static WAKE_R: AtomicI32 = AtomicI32::new(-1);
-static WAKE_W: AtomicI32 = AtomicI32::new(-1);
+
+/// Terminal lease, one editor per process, plus the emergency-restore handoff:
+/// `FREE` → `CLAIMED` → `RAW` → `RESTORING` → `CLAIMED` → `FREE`.
+static STATE: AtomicU8 = AtomicU8::new(FREE);
+/// No editor holds the terminal.
+const FREE: u8 = 0;
+/// Held by an editor; `SAVED` is not being read (being written, or restored).
+const CLAIMED: u8 = 1;
+/// Tty may be raw and `SAVED` holds the modes to restore.
+const RAW: u8 = 2;
+/// A restore is reading `SAVED`.
+const RESTORING: u8 = 3;
+
+/// Self-pipe as one value, `read << 32 | write`, so both ends publish
+/// together; `u64::MAX` = not created yet.
+static WAKE: AtomicU64 = AtomicU64::new(u64::MAX);
 static WINCH: AtomicBool = AtomicBool::new(false);
 static CONT: AtomicBool = AtomicBool::new(false);
 
-/// Restore the cooked tty. Async-signal-safe (`write` + `tcsetattr`), idempotent.
+/// Restore the cooked tty. Async-signal-safe (atomics, `write`, `tcsetattr`),
+/// idempotent.
 fn restore_tty() {
-    if ACTIVE.swap(false, Ordering::AcqRel) {
+    if STATE
+        .compare_exchange(RAW, RESTORING, Ordering::AcqRel, Ordering::Relaxed)
+        .is_ok()
+    {
         // SAFETY: stdout fd and a static byte slice; result ignored (best effort).
         let _ = unsafe { libc::write(OUT, EXIT_SEQ.as_ptr().cast(), EXIT_SEQ.len()) };
-        // SAFETY: `ACTIVE` was true, so `SAVED` holds the termios written by `enter_raw`.
+        // SAFETY: `RAW` means `SAVED` holds the termios written by `enter_raw`;
+        // `RESTORING` keeps the lease (and `SAVED`) until this read is done.
         let _ = unsafe { libc::tcsetattr(IN, libc::TCSANOW, SAVED.0.get().cast()) };
+        STATE.store(CLAIMED, Ordering::Release);
     }
+}
+
+/// `(read, write)` ends of the self-pipe.
+fn wake_fds() -> (libc::c_int, libc::c_int) {
+    let v = WAKE.load(Ordering::Acquire);
+    ((v >> 32) as u32 as libc::c_int, v as u32 as libc::c_int)
 }
 
 extern "C" fn on_wake(sig: libc::c_int) {
     let flag = if sig == libc::SIGWINCH { &WINCH } else { &CONT };
     flag.store(true, Ordering::Relaxed);
-    let fd = WAKE_W.load(Ordering::Relaxed);
+    let (_, fd) = wake_fds();
     let byte = 0u8;
     // SAFETY: `write` is async-signal-safe; `fd` is our non-blocking pipe. A full
     // pipe (EAGAIN) is fine — a wake is already pending. A successful call leaves
@@ -71,8 +94,9 @@ fn last_err() -> io::Error {
     io::Error::last_os_error()
 }
 
+/// Create the self-pipe once per process.
 fn wake_pipe() -> io::Result<()> {
-    if WAKE_R.load(Ordering::Acquire) >= 0 {
+    if WAKE.load(Ordering::Acquire) != u64::MAX {
         return Ok(());
     }
     let mut fds = [0 as libc::c_int; 2];
@@ -86,13 +110,22 @@ fn wake_pipe() -> io::Result<()> {
         // SAFETY: as above.
         unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
     }
-    WAKE_W.store(fds[1], Ordering::Release);
-    WAKE_R.store(fds[0], Ordering::Release);
+    let pair = (u64::from(fds[0] as u32) << 32) | u64::from(fds[1] as u32);
+    if WAKE
+        .compare_exchange(u64::MAX, pair, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        // Another editor published its pipe first; ours was never shared.
+        for fd in fds {
+            // SAFETY: closing descriptors only this call has seen.
+            unsafe { libc::close(fd) };
+        }
+    }
     Ok(())
 }
 
 fn drain_wake_pipe() {
-    let fd = WAKE_R.load(Ordering::Relaxed);
+    let (fd, _) = wake_fds();
     let mut buf = [0u8; 64];
     // SAFETY: non-blocking read into a local buffer until empty.
     while unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) } > 0 {}
@@ -198,9 +231,9 @@ enum Replace {
     IfDefault,
 }
 
-/// The tty, opened once per editor: the cooked termios is captured once and
-/// buffered input survives between lines.
+/// The tty, opened once per editor; buffered input survives between lines.
 pub(crate) struct Term {
+    /// Modes found when the current raw session started (read under the lease).
     cooked: libc::termios,
     raw: libc::termios,
     input: Input,
@@ -224,19 +257,15 @@ impl Term {
         if unsafe { libc::tcgetattr(IN, cooked.as_mut_ptr()) } != 0 {
             return Ok(None);
         }
-        // SAFETY: initialized by the successful `tcgetattr`.
+        // SAFETY: initialized by the successful `tcgetattr`. Only a tty probe:
+        // another editor may hold the terminal raw right now, so `enter_raw`
+        // reads the modes again once it owns the lease.
         let cooked = unsafe { cooked.assume_init() };
-        let mut raw = cooked;
-        // ISIG off: Ctrl+C / Ctrl+Z / Ctrl+\ are keys; the bindings implement them.
-        raw.c_lflag &= !(libc::ECHO | libc::ICANON | libc::IEXTEN | libc::ISIG);
-        raw.c_iflag &= !(libc::IXON | libc::ICRNL | libc::INLCR | libc::IGNCR);
-        raw.c_cc[libc::VMIN] = 1;
-        raw.c_cc[libc::VTIME] = 0;
         wake_pipe()?;
         super::install_panic_hook(restore_tty);
         Ok(Some(Self {
             cooked,
-            raw,
+            raw: cooked,
             input: Input {
                 buf: [0; 1024],
                 pos: 0,
@@ -247,8 +276,8 @@ impl Term {
     }
 
     pub(super) fn enter_raw(&mut self) -> io::Result<()> {
-        if OWNED
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        if STATE
+            .compare_exchange(FREE, CLAIMED, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
         {
             return Err(io::Error::new(
@@ -256,11 +285,23 @@ impl Term {
                 "terminal is already in use by another editor",
             ));
         }
-        // SAFETY: we hold OWNED and ACTIVE is false: nothing else reads or writes SAVED.
+        // Original modes, read while we own the terminal (never another
+        // editor's raw mode).
+        let mut cooked = MaybeUninit::<libc::termios>::uninit();
+        // SAFETY: `tcgetattr` fills the out-param on success.
+        if unsafe { libc::tcgetattr(IN, cooked.as_mut_ptr()) } != 0 {
+            let e = last_err();
+            STATE.store(FREE, Ordering::Release);
+            return Err(e);
+        }
+        // SAFETY: initialized by the successful `tcgetattr`.
+        self.cooked = unsafe { cooked.assume_init() };
+        self.raw = raw_mode(self.cooked);
+        // SAFETY: we hold `CLAIMED`: no restore reads `SAVED` until we publish `RAW`.
         unsafe { (*SAVED.0.get()).write(self.cooked) };
         WINCH.store(false, Ordering::Relaxed);
         CONT.store(false, Ordering::Relaxed);
-        ACTIVE.store(true, Ordering::Release);
+        STATE.store(RAW, Ordering::Release);
         let r = self.install_handlers().and_then(|()| self.apply());
         if r.is_err() {
             self.leave_raw();
@@ -274,7 +315,15 @@ impl Term {
             // SAFETY: putting back the disposition we replaced.
             unsafe { libc::sigaction(sig, &raw const old, std::ptr::null_mut()) };
         }
-        OWNED.store(false, Ordering::Release);
+        // Release only once no restore (panic hook or fatal signal on another
+        // thread, a few syscalls long) still reads `SAVED`. A handler on this
+        // thread has already run to completion.
+        while STATE
+            .compare_exchange_weak(CLAIMED, FREE, Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+        {
+            std::thread::yield_now();
+        }
     }
 
     fn install_handlers(&mut self) -> io::Result<()> {
@@ -354,7 +403,7 @@ impl Term {
                 Wait::Block => None,
                 Wait::Poll => Some(Instant::now()),
             };
-            let mut fds = [pollfd(IN), pollfd(WAKE_R.load(Ordering::Relaxed))];
+            let mut fds = [pollfd(IN), pollfd(wake_fds().0)];
             if !poll_in(&mut fds, deadline)? {
                 return Ok(None);
             }
@@ -390,7 +439,7 @@ impl Term {
     /// Ctrl+Z: cooked mode, stop the process group's job, raw again on `fg`.
     pub(crate) fn suspend(&mut self) -> io::Result<()> {
         write_all(EXIT_SEQ)?;
-        // SAFETY: stdin fd; `cooked` is the termios captured by `open`.
+        // SAFETY: stdin fd; `cooked` is the termios captured by `enter_raw`.
         unsafe { libc::tcsetattr(IN, libc::TCSANOW, &raw const self.cooked) };
         // SAFETY: raising a signal at ourselves. Default SIGTSTP stops us here; the
         // SIGCONT handler has run by the time `raise` returns.
@@ -398,6 +447,17 @@ impl Term {
         CONT.store(false, Ordering::Relaxed);
         self.apply()
     }
+}
+
+/// Raw mode derived from the original modes.
+fn raw_mode(cooked: libc::termios) -> libc::termios {
+    let mut raw = cooked;
+    // ISIG off: Ctrl+C / Ctrl+Z / Ctrl+\ are keys; the bindings implement them.
+    raw.c_lflag &= !(libc::ECHO | libc::ICANON | libc::IEXTEN | libc::ISIG);
+    raw.c_iflag &= !(libc::IXON | libc::ICRNL | libc::INLCR | libc::IGNCR);
+    raw.c_cc[libc::VMIN] = 1;
+    raw.c_cc[libc::VTIME] = 0;
+    raw
 }
 
 fn write_all(mut bytes: &[u8]) -> io::Result<()> {
