@@ -30,6 +30,11 @@ use objc2_foundation::{
 };
 
 use super::Prepared;
+
+/// An unset timeout means "no limit" on every backend: replaces NSURLSession's
+/// 60 s idle and 7-day resource defaults so a quiet SSE stream behaves as on
+/// WinHTTP and curl.
+const UNLIMITED: f64 = u32::MAX as f64;
 use crate::error::{NetError, TimeoutPhase};
 use crate::options::ClientOptions;
 use crate::policy::{self, ProxyOptions, Redirect, Redirects};
@@ -337,9 +342,7 @@ impl PlatformClient {
         if req.h3 {
             ns_req.setAssumesHTTP3Capable(true);
         }
-        if let Some(idle) = req.timeouts.idle {
-            ns_req.setTimeoutInterval(idle.as_secs_f64());
-        }
+        ns_req.setTimeoutInterval(req.timeouts.idle.map_or(UNLIMITED, |d| d.as_secs_f64()));
         for (name, value) in &req.headers {
             let Ok(v) = value.to_str() else { continue };
             ns_req.setValue_forHTTPHeaderField(
@@ -379,9 +382,10 @@ fn open_session(options: &ClientOptions) -> AppleSession {
     let access = options.network_access();
     config.setAllowsExpensiveNetworkAccess(access.expensive);
     config.setAllowsConstrainedNetworkAccess(access.constrained);
-    if let Some(idle) = options.timeouts.idle {
-        config.setTimeoutIntervalForRequest(idle.as_secs_f64());
-    }
+    // See [`UNLIMITED`]; the core enforces `total` itself.
+    config
+        .setTimeoutIntervalForRequest(options.timeouts.idle.map_or(UNLIMITED, |d| d.as_secs_f64()));
+    config.setTimeoutIntervalForResource(UNLIMITED);
     apply_proxy(&config, &options.proxy);
 
     let queue = NSOperationQueue::new();
