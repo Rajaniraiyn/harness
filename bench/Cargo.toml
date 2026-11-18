@@ -29,7 +29,7 @@ futures-core = { version = "0.3", default-features = false }
 # Systems under test (each bin links only its own). Optional so the side workspaces
 # (`reqwest-native/`, `compio/`, ...) reuse this lib without unifying these back in.
 rt = { path = "../crates/rt", optional = true }
-net = { path = "../crates/net", optional = true, features = ["winsock-transport"] }
+net = { path = "../crates/net", optional = true }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "time", "net"], optional = true }
 reqwest = { version = "0.13", features = ["stream"], optional = true }
 ureq = { version = "3", optional = true }
@@ -69,7 +69,10 @@ systems = [
     "dep:hyper-util", "dep:hyper-rustls", "dep:http-body-util", "dep:bytes", "dep:attohttpc",
     "dep:minreq", "dep:tungstenite", "dep:tokio-tungstenite", "dep:tokio-rustls",
     "dep:async-tungstenite", "dep:futures-rustls", "tls", "dep:rcgen", "dep:windows-threading",
+    "winsock",
 ]
+# net's `Transport::Winsock` (+ `TlsRecords`): the `native*` flavors of `bench-net`.
+winsock = ["net?/winsock-transport"]
 # `bench::tls` (rustls client config that skips verification).
 tls = ["dep:rustls"]
 

@@ -8,6 +8,8 @@ use std::time::{Duration, Instant};
 
 use atomic_waker::AtomicWaker;
 
+pub mod agent;
+
 /// 13-byte body served at `/small`.
 pub const SMALL_BODY: &[u8] = b"hello, world\n";
 /// Body length served at `/big`.
@@ -329,14 +331,19 @@ pub struct SseParser {
 
 impl SseParser {
     /// Feed one body chunk, dispatching every complete event.
-    pub fn feed(&mut self, mut chunk: &[u8]) {
+    pub fn feed(&mut self, chunk: &[u8]) {
+        self.feed_with(chunk, |_| {});
+    }
+
+    /// [`Self::feed`], handing each dispatched event's `data` to `on_data`.
+    pub fn feed_with(&mut self, mut chunk: &[u8], mut on_data: impl FnMut(&[u8])) {
         while let Some(i) = memchr::memchr(b'\n', chunk) {
             if self.line.is_empty() {
-                self.on_line(&chunk[..i]);
+                self.on_line(&chunk[..i], &mut on_data);
             } else {
                 let mut line = std::mem::take(&mut self.line);
                 line.extend_from_slice(&chunk[..i]);
-                self.on_line(&line);
+                self.on_line(&line, &mut on_data);
                 line.clear();
                 self.line = line;
             }
@@ -345,12 +352,13 @@ impl SseParser {
         self.line.extend_from_slice(chunk);
     }
 
-    fn on_line(&mut self, line: &[u8]) {
+    fn on_line(&mut self, line: &[u8], on_data: &mut impl FnMut(&[u8])) {
         let line = line.strip_suffix(b"\r").unwrap_or(line);
         if line.is_empty() {
             if !self.data.is_empty() {
                 self.data.pop(); // the last data line's `\n`
                 std::hint::black_box((&self.event, &self.id, &self.data));
+                on_data(&self.data);
                 self.events += 1;
             }
             self.data.clear();
