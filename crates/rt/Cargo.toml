@@ -22,7 +22,6 @@ rt-macros = { workspace = true }
 
 [target.'cfg(target_vendor = "apple")'.dependencies]
 dispatch2 = { workspace = true, features = ["std"] }
-libc = { workspace = true }
 
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
 libc = { workspace = true }
