@@ -6,13 +6,12 @@
 //!
 //! Descriptor lifetime: cancellation is asynchronous, and Apple requires the
 //! watched descriptor to stay open until every source on it has run its
-//! cancel handler. The sources therefore watch a duplicate this backend owns,
-//! closed with the last cancel handler, so the caller may close (and the
-//! process reuse) its own fd as soon as the `Registration` drops.
+//! cancel handler. The registration owns the fd, so it is closed with the
+//! last cancel handler (dropping the `Registration` never waits).
 
 use std::ffi::c_void;
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 
@@ -29,6 +28,8 @@ use crate::task::contain;
 
 /// POSIX file descriptor.
 pub(crate) type RawIo = std::os::fd::RawFd;
+/// The descriptor a registration owns.
+pub(crate) type OwnedIo = OwnedFd;
 
 const ACTIVE: u8 = 0;
 const SUSPENDED: u8 = 1;
@@ -46,9 +47,9 @@ struct Dir {
 struct Shared {
     ready: Arc<RegReady>,
     dirs: [Dir; 2],
-    /// The duplicate both sources watch; closed when the last count goes
-    /// (after `OsIo::drop` and every cancel handler).
-    _fd: OwnedFd,
+    /// The fd both sources watch; closed when the last count goes (after
+    /// `OsIo::drop` and every cancel handler).
+    fd: OwnedFd,
 }
 
 /// One fd's read and/or write dispatch sources.
@@ -58,18 +59,8 @@ pub(crate) struct OsIo {
 }
 
 impl IoSource for OsIo {
-    fn new(fd: RawIo, interest: Interest, ready: &Arc<RegReady>, qos: Qos) -> io::Result<Self> {
-        if fd < 0 {
-            return Err(io::Error::from_raw_os_error(libc::EBADF));
-        }
-        // SAFETY: plain syscall on a caller-owned open fd; result checked.
-        let dup = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
-        if dup < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: fresh fd we own.
-        let dup = unsafe { OwnedFd::from_raw_fd(dup) };
-        let watched = dup.as_raw_fd() as usize;
+    fn new(fd: OwnedIo, interest: Interest, ready: &Arc<RegReady>, qos: Qos) -> io::Result<Self> {
+        let watched = fd.as_raw_fd() as usize;
         let queue = global_queue(qos);
         let make = |want: Interest, ty: dispatch_source_type_t, bit: Ready| Dir {
             // SAFETY: valid fd (owned by `Shared`, open until the sources are
@@ -94,7 +85,7 @@ impl IoSource for OsIo {
                     Ready::WRITABLE,
                 ),
             ],
-            _fd: dup,
+            fd,
         });
         for (i, dir) in shared.dirs.iter().enumerate() {
             let Some(src) = &dir.source else { continue };
@@ -108,6 +99,10 @@ impl IoSource for OsIo {
             src.resume();
         }
         Ok(Self { shared })
+    }
+
+    fn raw(&self) -> RawIo {
+        self.shared.fd.as_raw_fd()
     }
 
     fn arm(&self, interest: Interest) -> io::Result<()> {

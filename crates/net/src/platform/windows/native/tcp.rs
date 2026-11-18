@@ -53,18 +53,16 @@ fn last_error() -> io::Error {
 /// A connected, non-blocking TCP socket registered with `rt`'s reactor.
 ///
 /// One reader task and one writer task may wait concurrently (the
-/// registration keeps a waker per direction).
-///
-/// Field order matters: the registration is removed before the socket closes.
+/// registration keeps a waker per direction). The registration owns the
+/// socket and closes it once deregistered.
 #[derive(Debug)]
 pub(crate) struct Socket {
     reg: Registration,
-    sock: OwnedSocket,
 }
 
 impl Socket {
     fn raw(&self) -> ws::SOCKET {
-        self.sock.as_raw_socket() as ws::SOCKET
+        self.reg.as_raw_socket() as ws::SOCKET
     }
 
     fn try_recv(&self, buf: &mut [MaybeUninit<u8>]) -> io::Result<usize> {
@@ -269,9 +267,9 @@ impl Attempt {
             }
         }
         // Registered once connecting: an unconnected socket's readiness is meaningless.
-        let reg = Registration::new(raw as RawSocket, Interest::READ_WRITE)?;
+        let reg = Registration::new(owned, Interest::READ_WRITE)?;
         Ok(Self {
-            sock: Socket { reg, sock: owned },
+            sock: Socket { reg },
         })
     }
 

@@ -203,11 +203,15 @@ fn clear_state(s: u32, ev: ReadyEvent) -> Option<u32> {
     (s >> 8 == ev.tick).then_some(s & !u32::from(ev.ready.0))
 }
 
-/// A file descriptor (POSIX) / socket (Windows) registered with the OS reactor.
+/// A file descriptor (POSIX) / socket (Windows) registered with the OS
+/// reactor, which it owns.
 ///
-/// The fd must stay open until the `Registration` is dropped. Each direction
-/// has its own waiter: one task may wait for [`Interest::READABLE`] while
-/// another waits for [`Interest::WRITABLE`].
+/// Dropping the registration deregisters the object and closes it once the
+/// OS is done with it; drop never blocks. Do I/O through
+/// [`as_raw_fd`](std::os::fd::AsRawFd::as_raw_fd) /
+/// [`as_raw_socket`](std::os::windows::io::AsRawSocket::as_raw_socket) (also
+/// `AsFd` / `AsSocket`). Each direction has its own waiter: one task may wait
+/// for [`Interest::READABLE`] while another waits for [`Interest::WRITABLE`].
 #[derive(Debug)]
 pub struct Registration {
     ready: Arc<RegReady>,
@@ -216,17 +220,20 @@ pub struct Registration {
     interest: Interest,
 }
 
-/// Raw OS I/O object: `RawFd` on POSIX, `RawSocket` on Windows.
-pub type RawIo = platform::RawIo;
+/// Owned OS I/O object: `OwnedFd` on POSIX, `OwnedSocket` on Windows.
+pub type OwnedIo = platform::OwnedIo;
 
 impl Registration {
-    /// Register `io` for `interest`, using the current runtime's [`qos::Qos`].
+    /// Take ownership of `io` and register it for `interest`, using the
+    /// current runtime's [`qos::Qos`].
     ///
     /// # Errors
-    /// The OS rejected the registration (bad fd, unsupported object or OS version).
-    pub fn new(io: RawIo, interest: Interest) -> io::Result<Self> {
+    /// The OS rejected the registration (unsupported object or OS version);
+    /// `io` is closed.
+    pub fn new(io: impl Into<OwnedIo>, interest: Interest) -> io::Result<Self> {
         let ready = Arc::new(RegReady::new(interest));
-        let source = platform::OsIo::new(io, interest, &ready, crate::runtime::current_qos())?;
+        let source =
+            platform::OsIo::new(io.into(), interest, &ready, crate::runtime::current_qos())?;
         Ok(Self {
             ready,
             source,
@@ -289,6 +296,36 @@ impl Registration {
                 r => return Poll::Ready(r),
             }
         }
+    }
+}
+
+#[cfg(unix)]
+impl std::os::fd::AsRawFd for Registration {
+    fn as_raw_fd(&self) -> std::os::fd::RawFd {
+        self.source.raw()
+    }
+}
+
+#[cfg(unix)]
+impl std::os::fd::AsFd for Registration {
+    fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        // SAFETY: the source owns the fd and keeps it open while `self` lives.
+        unsafe { std::os::fd::BorrowedFd::borrow_raw(self.source.raw()) }
+    }
+}
+
+#[cfg(windows)]
+impl std::os::windows::io::AsRawSocket for Registration {
+    fn as_raw_socket(&self) -> std::os::windows::io::RawSocket {
+        self.source.raw()
+    }
+}
+
+#[cfg(windows)]
+impl std::os::windows::io::AsSocket for Registration {
+    fn as_socket(&self) -> std::os::windows::io::BorrowedSocket<'_> {
+        // SAFETY: the source owns the socket and keeps it open while `self` lives.
+        unsafe { std::os::windows::io::BorrowedSocket::borrow_raw(self.source.raw()) }
     }
 }
 

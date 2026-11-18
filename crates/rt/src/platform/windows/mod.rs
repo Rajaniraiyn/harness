@@ -5,7 +5,7 @@ mod reactor;
 mod timer;
 mod tpool;
 
-pub(crate) use reactor::{OsIo, RawIo};
+pub(crate) use reactor::{OsIo, OwnedIo, RawIo};
 pub(crate) use timer::OsTimer;
 pub(crate) use tpool::OsScheduler;
 

@@ -23,6 +23,8 @@ use crate::task::contain;
 
 /// POSIX file descriptor.
 pub(crate) type RawIo = RawFd;
+/// The descriptor a registration owns.
+pub(crate) type OwnedIo = OwnedFd;
 
 /// The reactor drains events, calls wakers and creates threads.
 const REACTOR_STACK: usize = 64 << 10;
@@ -33,25 +35,27 @@ const LAUNCH_TOKEN: u64 = u64::MAX - 8;
 /// A thread-creating job for the epoll thread.
 pub(super) type Launch = Box<dyn FnOnce() + Send>;
 
-/// One fd in the process epoll set.
+/// One owned fd in the process epoll set (closed after its `EPOLL_CTL_DEL`).
 #[derive(Debug)]
 pub(crate) struct OsIo {
-    fd: RawFd,
+    fd: OwnedFd,
     token: u64,
 }
 
 impl IoSource for OsIo {
-    fn new(fd: RawIo, interest: Interest, ready: &Arc<RegReady>, _qos: Qos) -> io::Result<Self> {
-        if fd < 0 {
-            return Err(io::Error::from_raw_os_error(libc::EBADF));
-        }
+    fn new(fd: OwnedIo, interest: Interest, ready: &Arc<RegReady>, _qos: Qos) -> io::Result<Self> {
         let r = reactor()?;
         let token = r.slab().insert(Arc::clone(ready));
-        if let Err(e) = r.ctl(libc::EPOLL_CTL_ADD, fd, interest_to_events(interest), token) {
+        let events = interest_to_events(interest);
+        if let Err(e) = r.ctl(libc::EPOLL_CTL_ADD, fd.as_raw_fd(), events, token) {
             r.slab().remove(token);
             return Err(e);
         }
         Ok(Self { fd, token })
+    }
+
+    fn raw(&self) -> RawIo {
+        self.fd.as_raw_fd()
     }
 
     fn arm(&self, _interest: Interest) -> io::Result<()> {
@@ -62,8 +66,8 @@ impl IoSource for OsIo {
 impl Drop for OsIo {
     fn drop(&mut self) {
         if let Ok(r) = reactor() {
-            // fd is still open by contract; DEL before freeing the token.
-            let _ = r.ctl(libc::EPOLL_CTL_DEL, self.fd, 0, 0);
+            // DEL before freeing the token; the fd closes after this body.
+            let _ = r.ctl(libc::EPOLL_CTL_DEL, self.fd.as_raw_fd(), 0, 0);
             r.slab().remove(self.token);
         }
     }

@@ -1,16 +1,13 @@
-//! Windows-only backend tests (private pools, precise timers, socket readiness).
+//! Windows-only backend tests (private pools, precise timers).
 
-use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
 use std::num::NonZeroUsize;
-use std::os::windows::io::AsRawSocket;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use qos::Qos;
 
-use crate::{Builder, Interest, Registration, run, sleep, spawn};
+use crate::{Builder, sleep, spawn};
 
 fn nz(n: usize) -> NonZeroUsize {
     NonZeroUsize::new(n).unwrap()
@@ -129,36 +126,4 @@ fn private_pool_threads_carry_qos() {
     }));
     assert_eq!(outer, Some(Qos::Utility), "spawned task");
     assert_eq!(inner, Some(Qos::Utility), "nested spawn");
-}
-
-#[test]
-fn socket_readiness() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-    let (mut server, _) = listener.accept().unwrap();
-    server.set_nonblocking(true).unwrap();
-    let reg = match Registration::new(server.as_raw_socket(), Interest::READ_WRITE) {
-        Ok(r) => r,
-        // Pre-Windows 11: ProcessSocketNotifications is absent.
-        Err(e) if e.kind() == std::io::ErrorKind::Unsupported => return,
-        Err(e) => panic!("register: {e}"),
-    };
-    let writer = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(20));
-        client.write_all(b"hello").unwrap();
-        client
-    });
-    let mut buf = [0u8; 16];
-    let n = run(std::future::poll_fn(|cx| {
-        reg.poll_io(cx, Interest::READABLE, |_| server.read(&mut buf))
-    }))
-    .unwrap();
-    assert_eq!(&buf[..n], b"hello", "payload");
-    // Writable after the read notification disarmed both directions: re-armed on demand.
-    run(std::future::poll_fn(|cx| {
-        reg.poll_ready(cx, Interest::WRITABLE)
-    }))
-    .unwrap();
-    drop(reg);
-    drop(writer.join().unwrap());
 }

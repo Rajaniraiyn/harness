@@ -10,22 +10,25 @@
 //! `Arc<Key>`, reclaimed on the final `SOCK_NOTIFY_EVENT_REMOVE`, so keys
 //! are never stale.
 //!
-//! Ownership: a socket has at most one registration (Winsock keeps the first
-//! completion key, so a second one is rejected with `AlreadyExists`), and
-//! dropping it waits until the drain thread has dequeued the `REMOVE`
-//! notification, as `SOCK_NOTIFY_REGISTRATION` requires before the socket
-//! handle may be closed.
+//! Ownership: the registration owns its socket ([`OwnedSocket`]), so a socket
+//! has exactly one registration by construction. `SOCK_NOTIFY_REGISTRATION`
+//! requires the handle to stay open until the final `REMOVE` is dequeued, so
+//! the socket lives in the completion key: dropping the registration only
+//! requests the removal (it never blocks, so it is safe on the drain thread
+//! itself, e.g. a closed runtime cancelling a woken task inline), and the
+//! socket closes with the key's last count, never before the drain thread
+//! has dequeued that `REMOVE` and released the port's lease.
 //!
-//! Limits: sockets only (`RawIo` = [`RawSocket`]); drop the registration before
-//! closing the socket (as with epoll). `ProcessSocketNotifications` needs
+//! Limits: sockets only. `ProcessSocketNotifications` needs
 //! Windows 11 / Windows Server 2022 (build 20348) or later; on older builds
 //! registration returns `ErrorKind::Unsupported` (the API is resolved at
 //! runtime, so the binary still loads on Windows 10).
 
-use std::collections::HashSet;
 use std::io;
-use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawSocket};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
+use std::os::windows::io::{
+    AsRawHandle, AsRawSocket, FromRawHandle, OwnedHandle, OwnedSocket, RawSocket,
+};
+use std::sync::{Arc, OnceLock};
 
 use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE, WAIT_TIMEOUT};
 use windows_sys::Win32::Networking::WinSock::{
@@ -51,6 +54,8 @@ use crate::platform::{Interest, IoSource, RegReady};
 
 /// Windows socket (`AsRawSocket`).
 pub(crate) type RawIo = RawSocket;
+/// The socket a registration owns.
+pub(crate) type OwnedIo = OwnedSocket;
 
 type ProcessSocketNotificationsFn = unsafe extern "system" fn(
     HANDLE,
@@ -137,19 +142,13 @@ fn drain(iocp: HANDLE) {
     }
 }
 
-/// Completion key: the readiness cell plus the removal acknowledgment.
+/// Completion key: the readiness cell and the socket, closed with the last
+/// count (the port's lease, released on the final `REMOVE`, or the
+/// [`OsIo`]'s, whichever goes last).
 #[derive(Debug)]
 struct Key {
     ready: Arc<RegReady>,
-    /// Set (and signalled) once the final `REMOVE` was dequeued.
-    removed: Mutex<bool>,
-    acked: Condvar,
-}
-
-/// Sockets with a live registration (one completion key per socket).
-fn registered() -> &'static Mutex<HashSet<SOCKET>> {
-    static SET: OnceLock<Mutex<HashSet<SOCKET>>> = OnceLock::new();
-    SET.get_or_init(Mutex::default)
+    socket: OwnedSocket,
 }
 
 /// Report one dequeued batch of notifications.
@@ -170,10 +169,8 @@ fn mark_all(entries: &[OVERLAPPED_ENTRY]) {
                 .mark(ready_bits(events), Interest::READ_WRITE.bits());
         });
         if events & SOCK_NOTIFY_EVENT_REMOVE != 0 {
-            *k.removed.lock().unwrap_or_else(PoisonError::into_inner) = true;
-            k.acked.notify_all();
             // SAFETY: REMOVE is the last notification for this key: reclaim
-            // the strong count leased in `OsIo::new`.
+            // the strong count leased in `OsIo::new` (may close the socket).
             drop(unsafe { Arc::from_raw(key) });
         }
     }
@@ -208,7 +205,6 @@ fn filter(interest: Interest) -> u16 {
 /// One socket's `ProcessSocketNotifications` registration.
 #[derive(Debug)]
 pub(crate) struct OsIo {
-    socket: SOCKET,
     /// Completion key: one strong count leased to the port in [`OsIo::new`].
     key: Arc<Key>,
     port: &'static Port,
@@ -218,39 +214,27 @@ impl IoSource for OsIo {
     /// `_qos` is not needed: the drain thread only marks readiness; the woken
     /// task runs on its runtime's lane at that lane's priority.
     fn new(
-        socket: RawIo,
+        socket: OwnedIo,
         interest: Interest,
         ready: &Arc<RegReady>,
         _qos: Qos,
     ) -> io::Result<Self> {
         let port = port()?;
-        let socket = socket as SOCKET;
-        if !registered()
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(socket)
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "socket already registered",
-            ));
-        }
         let key = Arc::new(Key {
             ready: Arc::clone(ready),
-            removed: Mutex::new(false),
-            acked: Condvar::new(),
+            socket,
         });
         let lease = Arc::into_raw(Arc::clone(&key));
-        if let Err(e) = ctl(port, socket, lease, SOCK_NOTIFY_OP_ENABLE, filter(interest)) {
+        if let Err(e) = ctl(port, &key, SOCK_NOTIFY_OP_ENABLE, filter(interest)) {
             // SAFETY: registration failed, so no notification will carry `lease`.
             drop(unsafe { Arc::from_raw(lease) });
-            registered()
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .remove(&socket);
             return Err(e);
         }
-        Ok(Self { socket, key, port })
+        Ok(Self { key, port })
+    }
+
+    fn raw(&self) -> RawIo {
+        self.key.socket.as_raw_socket()
     }
 
     /// One-shot registrations disable themselves on every notification; if the
@@ -258,24 +242,18 @@ impl IoSource for OsIo {
     fn arm(&self, interest: Interest) -> io::Result<()> {
         ctl(
             self.port,
-            self.socket,
-            Arc::as_ptr(&self.key),
+            &self.key,
             SOCK_NOTIFY_OP_ENABLE,
             filter(interest),
         )
     }
 }
 
-fn ctl(
-    port: &Port,
-    socket: SOCKET,
-    key: *const Key,
-    operation: u32,
-    events: u16,
-) -> io::Result<()> {
+/// Apply `operation` to `key`'s socket, with `key` as the completion key.
+fn ctl(port: &Port, key: &Arc<Key>, operation: u32, events: u16) -> io::Result<()> {
     let mut reg = SOCK_NOTIFY_REGISTRATION {
-        socket,
-        completionKey: key.cast_mut().cast(),
+        socket: key.socket.as_raw_socket() as SOCKET,
+        completionKey: Arc::as_ptr(key).cast_mut().cast(),
         eventFilter: events,
         operation: operation as u8,
         triggerFlags: (SOCK_NOTIFY_TRIGGER_LEVEL | SOCK_NOTIFY_TRIGGER_ONESHOT) as u8,
@@ -301,36 +279,15 @@ fn ctl(
 }
 
 impl Drop for OsIo {
-    /// Remove the registration and wait for the drain thread to dequeue the
-    /// final `REMOVE` (it reclaims the key's lease), so the caller may close
-    /// the socket once this returns.
+    /// Request removal and return: the drain thread closes the socket once
+    /// it dequeues the final `REMOVE` and releases the lease.
     fn drop(&mut self) {
-        let removing = ctl(
-            self.port,
-            self.socket,
-            Arc::as_ptr(&self.key),
-            SOCK_NOTIFY_OP_REMOVE,
-            0,
-        );
-        // A failed REMOVE means Winsock already dropped the registration
-        // (socket closed early) and posted its REMOVE; wait either way.
-        let _ = removing;
-        let mut removed = self
-            .key
-            .removed
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        while !*removed {
-            removed = self
-                .key
-                .acked
-                .wait(removed)
-                .unwrap_or_else(PoisonError::into_inner);
+        if let Err(e) = ctl(self.port, &self.key, SOCK_NOTIFY_OP_REMOVE, 0) {
+            // The socket is ours and open, so the registration exists; were it
+            // somehow gone, a notification could still be queued for the key,
+            // so its lease (and the socket) must stay: leak them.
+            debug_assert!(false, "rt: SOCK_NOTIFY_OP_REMOVE failed: {e}");
+            std::mem::forget(Arc::clone(&self.key));
         }
-        drop(removed);
-        registered()
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&self.socket);
     }
 }

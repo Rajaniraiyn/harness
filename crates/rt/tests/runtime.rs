@@ -231,28 +231,32 @@ fn sleep_never_early_on_runtime() {
     }));
 }
 
-#[cfg(windows)]
-fn raw(s: &TcpStream) -> rt::RawIo {
-    std::os::windows::io::AsRawSocket::as_raw_socket(s)
+/// A connected pair: `(client, server)`, the server non-blocking.
+fn pair() -> (TcpStream, TcpStream) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let client = TcpStream::connect(listener.local_addr().expect("addr")).expect("connect");
+    let (server, _) = listener.accept().expect("accept");
+    server.set_nonblocking(true).expect("nonblocking");
+    (client, server)
 }
 
-#[cfg(unix)]
-fn raw(s: &TcpStream) -> rt::RawIo {
-    std::os::fd::AsRawFd::as_raw_fd(s)
+/// Register `io`; `None` before Windows 11 (no `ProcessSocketNotifications`).
+fn register(io: TcpStream, interest: Interest) -> Option<Registration> {
+    match Registration::new(io, interest) {
+        Ok(r) => Some(r),
+        Err(e) if e.kind() == std::io::ErrorKind::Unsupported => None,
+        Err(e) => panic!("register: {e}"),
+    }
 }
 
 /// A partial read keeps readiness; only `WouldBlock` clears it.
 #[test]
 fn socket_readiness() {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-    let mut client = TcpStream::connect(listener.local_addr().expect("addr")).expect("connect");
-    let (mut server, _) = listener.accept().expect("accept");
-    server.set_nonblocking(true).expect("nonblocking");
-    let reg = match Registration::new(raw(&server), Interest::READ_WRITE) {
-        Ok(r) => r,
-        // Pre-Windows 11: ProcessSocketNotifications is absent.
-        Err(e) if e.kind() == std::io::ErrorKind::Unsupported => return,
-        Err(e) => panic!("register: {e}"),
+    let (mut client, server) = pair();
+    // I/O through a second handle; the registration owns the first.
+    let mut io = server.try_clone().expect("clone");
+    let Some(reg) = register(server, Interest::READ_WRITE) else {
+        return;
     };
     let writer = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(20));
@@ -261,7 +265,7 @@ fn socket_readiness() {
     });
     let mut read1 = || {
         let mut b = [0u8; 1];
-        server.read(&mut b).map(|_| b[0])
+        io.read(&mut b).map(|_| b[0])
     };
     let (a, b) = run(async {
         let a = std::future::poll_fn(|cx| reg.poll_io(cx, Interest::READABLE, |_| read1())).await;
@@ -275,4 +279,45 @@ fn socket_readiness() {
     .expect("writable");
     drop(reg);
     drop(writer.join().expect("writer"));
+}
+
+/// A task owning a registration, woken by the reactor after its runtime
+/// closed, is cancelled inline on the reactor thread: the drop must not wait
+/// for that thread (it used to deadlock it), and the socket still closes.
+#[test]
+fn registration_dropped_on_reactor_thread() {
+    let (mut client, server) = pair();
+    let Some(reg) = register(server, Interest::READABLE) else {
+        return;
+    };
+    let rt = Builder::new().build();
+    let (polled, waiting) = std::sync::mpsc::channel();
+    let task = rt.spawn(std::future::poll_fn(move |cx| {
+        let _ = polled.send(());
+        reg.poll_ready(cx, Interest::READABLE).map(drop)
+    }));
+    waiting.recv().expect("first poll");
+    // Let the poll return Pending before the runtime closes.
+    std::thread::sleep(Duration::from_millis(50));
+    drop(rt);
+    drop(task);
+    // The readiness wake reaches a closed runtime: cancelled on the reactor thread.
+    client.write_all(b"x").expect("write");
+    client
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("timeout");
+    let mut b = [0u8; 1];
+    match client.read(&mut b) {
+        Ok(0) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {}
+        r => panic!("server socket not closed: {r:?}"),
+    }
+    // The reactor thread is still serving registrations.
+    let (mut client, server) = pair();
+    let reg = register(server, Interest::READABLE).expect("second registration");
+    client.write_all(b"y").expect("write");
+    run(std::future::poll_fn(|cx| {
+        reg.poll_ready(cx, Interest::READABLE)
+    }))
+    .expect("readable");
 }

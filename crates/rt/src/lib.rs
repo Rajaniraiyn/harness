@@ -65,7 +65,7 @@ pub mod sync;
 mod task;
 mod time;
 
-pub use io::{Interest, RawIo, Ready, ReadyEvent, Registration};
+pub use io::{Interest, OwnedIo, Ready, ReadyEvent, Registration};
 #[cfg(target_vendor = "apple")]
 pub use platform::apple::{main_queue, run_on_main};
 pub use rt_macros::main;

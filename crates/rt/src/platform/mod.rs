@@ -19,9 +19,11 @@
 //!   [`Driver::fire`] when it expires. Core keeps every sleep in the driver and
 //!   re-arms on early fires, so backends need no per-sleep objects or re-check
 //!   loops.
-//! - [`IoSource`] (`OsIo`, `RawIo`): register an fd / socket, report events
-//!   with [`RegReady::mark`] (passing the directions the OS disarmed), re-arm
-//!   on [`IoSource::arm`], deregister on drop. Core calls `arm` only when a
+//! - [`IoSource`] (`OsIo`, `OwnedIo`, `RawIo`): take ownership of an fd /
+//!   socket and register it, report events with [`RegReady::mark`] (passing
+//!   the directions the OS disarmed), re-arm on [`IoSource::arm`], deregister
+//!   on drop and close the object once the OS is done with it (drop never
+//!   blocks). Core calls `arm` only when a
 //!   poll found no readiness for a direction that is not already armed.
 //!
 //! Every backend applies the runtime [`Qos`] to its workers, timers and I/O
@@ -72,8 +74,10 @@ pub(crate) trait Timer: Send + Sync + Sized + 'static {
 
 /// Readiness source for one fd / socket.
 pub(crate) trait IoSource: Send + Sync + Sized {
-    /// Register `io` armed for `interest`; events go to `ready`.
-    fn new(io: RawIo, interest: Interest, ready: &Arc<RegReady>, qos: Qos) -> io::Result<Self>;
+    /// Own and register `io` armed for `interest`; events go to `ready`.
+    fn new(io: OwnedIo, interest: Interest, ready: &Arc<RegReady>, qos: Qos) -> io::Result<Self>;
+    /// The owned object's raw handle (open while `self` lives).
+    fn raw(&self) -> RawIo;
     /// Re-arm for `interest` (every direction core considers armed).
     fn arm(&self, interest: Interest) -> io::Result<()>;
 }

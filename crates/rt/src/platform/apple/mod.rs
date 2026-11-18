@@ -10,7 +10,7 @@ use qos::Qos;
 
 pub(crate) use gcd::OsScheduler;
 pub use ios::{main_queue, run_on_main};
-pub(crate) use reactor::{OsIo, RawIo};
+pub(crate) use reactor::{OsIo, OwnedIo, RawIo};
 pub(crate) use timer::OsTimer;
 
 /// Process-global concurrent queue for `qos` (shared by tasks, timers and I/O sources).
