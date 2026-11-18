@@ -133,6 +133,14 @@ codegen-units = 1
 strip = "symbols"
 panic = "abort"
 
+# Size-optimize the CLI entry points and argument handling. The networking,
+# runtime, and input crates use the release profile's default optimization.
+[profile.release.package.harness]
+opt-level = "s"
+
+[profile.release.package.usage-rs]
+opt-level = "z"
+
 [profile.release.build-override]
 opt-level = 3
 codegen-units = 16
