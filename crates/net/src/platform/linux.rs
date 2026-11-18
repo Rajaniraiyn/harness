@@ -98,7 +98,6 @@ const CURLOPT_FOLLOWLOCATION: c_int = 52;
 const CURLOPT_SSL_VERIFYPEER: c_int = 64;
 const CURLOPT_MAXREDIRS: c_int = 68;
 const CURLOPT_FORBID_REUSE: c_int = 75;
-const CURLOPT_HTTPGET: c_int = 80;
 const CURLOPT_SSL_VERIFYHOST: c_int = 81;
 const CURLOPT_HTTP_VERSION: c_int = 84;
 const CURLOPT_NOSIGNAL: c_int = 99;
@@ -452,6 +451,13 @@ impl Easy {
         check(self.api, unsafe {
             (self.api.easy_setopt)(self.raw(), opt, v.as_ptr())
         })
+    }
+
+    fn set_url(&self, mut url: String) -> Result<(), NetError> {
+        url.push('\0');
+        let url = CStr::from_bytes_with_nul(url.as_bytes())
+            .map_err(|_| NetError::Invalid("url contains NUL".into()))?;
+        self.str(CURLOPT_URL, url)
     }
 
     /// # Safety
@@ -1681,7 +1687,7 @@ impl PlatformClient {
         // SAFETY: freshly created, not on any multi → no callback aliasing.
         let t = unsafe { tb.get() };
         let e = &t.easy;
-        e.str(CURLOPT_URL, &cstring(&req.url, "url")?)?;
+        e.set_url(std::mem::take(&mut req.url))?;
         // SAFETY: id smuggled as an opaque pointer value; never dereferenced.
         unsafe { e.ptr(CURLOPT_PRIVATE, id as *const c_void) }?;
         // SAFETY: writable `CURL_ERROR_SIZE` block owned by the transfer, freed after the easy.
@@ -1703,7 +1709,7 @@ impl PlatformClient {
         }
 
         match req.method.as_str() {
-            "GET" => e.long(CURLOPT_HTTPGET, 1)?,
+            "GET" => {} // default on a fresh easy handle
             "HEAD" => e.long(CURLOPT_NOBODY, 1)?,
             "POST" => e.long(CURLOPT_POST, 1)?,
             m => e.str(CURLOPT_CUSTOMREQUEST, &cstring(m, "method")?)?,
@@ -1725,11 +1731,11 @@ impl PlatformClient {
         if t.decompress {
             e.str(CURLOPT_ACCEPT_ENCODING, c"")?; // every encoding curl supports
         }
-        e.long(
-            CURLOPT_HTTP_VERSION,
-            api.http_version(self.options.http_version, &req),
-        )?;
-        e.long(CURLOPT_PIPEWAIT, 1)?; // prefer multiplexing over new connections
+        let version = api.http_version(self.options.http_version, &req);
+        e.long(CURLOPT_HTTP_VERSION, version)?;
+        if matches!(version, CURL_HTTP_VERSION_2TLS | CURL_HTTP_VERSION_3) {
+            e.long(CURLOPT_PIPEWAIT, 1)?; // prefer multiplexing over new connections
+        }
         if api.version_num >= 0x08_07_00 {
             e.long(CURLOPT_BUFFERSIZE, READ_SIZE)?;
         }
@@ -1766,7 +1772,10 @@ impl PlatformClient {
         Ok(())
     }
 
-    pub(crate) async fn connect_ws(&self, req: Prepared) -> Result<PlatformWebSocket, NetError> {
+    pub(crate) async fn connect_ws(
+        &self,
+        mut req: Prepared,
+    ) -> Result<PlatformWebSocket, NetError> {
         let api = curl()?;
         if api.ws_send.is_none() || api.ws_recv.is_none() {
             return Err(NetError::Unsupported(
@@ -1777,7 +1786,7 @@ impl PlatformClient {
         let easy = Easy::new(api)?;
         let headers = SList::from_headers(api, &req.headers)?;
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        easy.str(CURLOPT_URL, &cstring(&req.url, "url")?)?;
+        easy.set_url(std::mem::take(&mut req.url))?;
         easy.long(CURLOPT_CONNECT_ONLY, 2)?;
         // SAFETY: opaque id value, never dereferenced.
         unsafe { easy.ptr(CURLOPT_PRIVATE, id as *const c_void) }?;
