@@ -287,7 +287,7 @@ fn normalize_scheme(url: String, kind: Kind) -> Result<String, NetError> {
 }
 
 /// `scheme://…` per RFC 3986 (`ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )`).
-pub fn has_scheme(url: &str) -> bool {
+pub(crate) fn has_scheme(url: &str) -> bool {
     let Some((scheme, rest)) = url.split_once(':') else {
         return false;
     };

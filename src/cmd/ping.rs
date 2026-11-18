@@ -163,7 +163,7 @@ fn parse_method(raw: &str) -> Result<Method, String> {
 
 fn normalize_url(url: &str) -> String {
     let url = url.trim();
-    if net::has_scheme(url) {
+    if url.contains("://") {
         url.to_string()
     } else {
         format!("https://{url}")
