@@ -32,8 +32,12 @@ fn next_read(cur: usize, got: usize, offered: usize, max: usize) -> usize {
         cur
     }
 }
-/// Write buffers above this are released after a flush.
-const KEEP_WRITE: usize = 64 * 1024;
+/// TLS bodies are sealed and sent this much at a time, so the write
+/// buffer never grows to the body's size.
+const WRITE_WINDOW: usize = 64 * 1024;
+/// Write buffers above this (a window plus record overhead) are released
+/// after a flush.
+const KEEP_WRITE: usize = WRITE_WINDOW + WRITE_WINDOW / 4;
 
 struct TlsState {
     rec: Sspi,
@@ -122,6 +126,7 @@ impl Conn {
     /// Receive more plaintext into `rx`. `Ok(n > 0)` = bytes appended,
     /// `Ok(0)` = clean end of stream.
     pub(crate) fn poll_fill(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
+        self.trim();
         let Some(t) = &mut self.tls else {
             self.rx.reserve(self.read);
             let spare = self.rx.spare_capacity_mut();
@@ -228,14 +233,48 @@ impl Conn {
         poll_fn(|cx| self.poll_flush(cx)).await
     }
 
-    /// Queue + flush; a plain large `data` goes to the socket without a copy.
+    /// Queue + flush; a plain large `data` goes to the socket without a
+    /// copy, a TLS one is sealed and sent [`WRITE_WINDOW`] at a time.
     pub(crate) async fn write_all(&mut self, data: &[u8]) -> Result<(), NetError> {
         if self.tls.is_none() && data.len() > KEEP_WRITE {
             self.flush().await?;
             return Ok(self.sock.send_all(data).await?);
         }
-        self.queue(data)?;
-        Ok(self.flush().await?)
+        let mut rest = data;
+        loop {
+            let (now, later) = rest.split_at(rest.len().min(WRITE_WINDOW));
+            self.queue(now)?;
+            self.flush().await?;
+            if later.is_empty() {
+                return Ok(());
+            }
+            rest = later;
+        }
+    }
+
+    /// Release receive buffers a bulk transfer grew, once drained and the
+    /// read size has dropped back (cheap check, run before each fill).
+    fn trim(&mut self) {
+        let keep = 2 * self.read;
+        if self.rx.is_empty() && self.rx.capacity() > keep {
+            self.rx = BytesMut::new();
+        }
+        if let Some(t) = &mut self.tls
+            && t.crx.is_empty()
+            && t.crx.capacity() > keep
+        {
+            t.crx = Vec::new();
+        }
+    }
+
+    /// Going idle (keep-alive pool): start the next response small and
+    /// hold no grown buffers meanwhile.
+    pub(crate) fn park(&mut self) {
+        self.read = MIN_READ;
+        self.trim();
+        if self.wbuf.is_empty() {
+            self.wbuf = Vec::new();
+        }
     }
 
     /// Best-effort graceful close: `close_notify`, then FIN.

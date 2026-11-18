@@ -1,11 +1,12 @@
 //! Per-origin keep-alive pool: idle HTTP/1.1 connections (LIFO, so the
 //! warmest socket is reused first) and at most one shared HTTP/2
 //! connection per origin. Idle connections expire after [`IDLE_TIMEOUT`];
-//! one coarse `rt` timer task sweeps while anything is idle and exits when
-//! the pool empties, so an idle client holds no timer.
+//! one `rt` timer task sleeps until the earliest expiry while anything is
+//! pooled and exits when the pool empties, so an idle client holds no timer.
+//! Dropping the pool (the client) closes its HTTP/2 connections.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
@@ -116,11 +117,20 @@ impl std::fmt::Debug for Pool {
     }
 }
 
+impl Drop for Pool {
+    fn drop(&mut self) {
+        let s = self.state.get_mut().unwrap_or_else(PoisonError::into_inner);
+        for e in &s.origins {
+            if let Some(H2Slot::Ready(c)) = &e.h2 {
+                c.close(); // GOAWAY once its streams finish; the driver then exits
+            }
+        }
+    }
+}
+
 impl Pool {
     fn lock(&self) -> MutexGuard<'_, State> {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Most recently parked live connection for `origin`.
@@ -145,7 +155,8 @@ impl Pool {
     }
 
     /// Park a reusable connection.
-    pub(crate) fn put(self: &Arc<Self>, origin: &Origin, conn: Conn) {
+    pub(crate) fn put(self: &Arc<Self>, origin: &Origin, mut conn: Conn) {
+        conn.park();
         let evicted = {
             let mut s = self.lock();
             let list = &mut s.entry(origin).idle;
@@ -210,49 +221,62 @@ impl Pool {
             return;
         }
         let pool = Arc::downgrade(self);
-        drop(rt::spawn(sweep(pool)));
+        drop(rt::spawn(sweep(pool, Instant::now() + IDLE_TIMEOUT)));
     }
 
-    /// Drop expired idle connections; `true` while anything is left.
-    fn sweep_once(&self) -> bool {
+    /// Drop expired idle connections; the next expiry while anything is
+    /// left. Nothing parked later expires sooner, so sleeping until then
+    /// misses nothing.
+    fn sweep_once(&self) -> Option<Instant> {
         let now = Instant::now();
+        let mut next: Option<Instant> = None;
+        let mut due = |t: Instant| next = Some(next.map_or(t, |n| n.min(t)));
         let mut dead = Vec::new();
         let left = {
             let mut s = self.lock();
             for e in &mut s.origins {
-                let (keep, old): (Vec<_>, Vec<_>) = std::mem::take(&mut e.idle)
-                    .into_iter()
-                    .partition(|i| now.duration_since(i.since) < IDLE_TIMEOUT);
-                dead.extend(old);
-                e.idle = keep;
-                if let Some(H2Slot::Ready(c)) = &e.h2
-                    && (!c.is_open() || c.idle_expired(now))
-                {
-                    c.close();
-                    e.h2 = None;
+                dead.extend(
+                    e.idle
+                        .extract_if(.., |i| now.duration_since(i.since) >= IDLE_TIMEOUT),
+                );
+                // Oldest first: the front expires first.
+                if let Some(i) = e.idle.first() {
+                    due(i.since + IDLE_TIMEOUT);
+                }
+                if let Some(H2Slot::Ready(c)) = &e.h2 {
+                    // Busy: it expires no sooner than a full timeout from now.
+                    let t = c.idle_deadline().unwrap_or(now + IDLE_TIMEOUT);
+                    if !c.is_open() || t <= now {
+                        c.close();
+                        e.h2 = None;
+                    } else {
+                        due(t);
+                    }
+                } else if e.h2.is_some() {
+                    due(now + IDLE_TIMEOUT); // being opened
                 }
             }
             s.prune();
-            s.origins
-                .iter()
-                .any(|e| !e.idle.is_empty() || e.h2.is_some())
+            next
         };
         drop(dead);
         left
     }
 }
 
-async fn sweep(pool: Weak<Pool>) {
+async fn sweep(pool: Weak<Pool>, mut next: Instant) {
     loop {
-        rt::sleep(IDLE_TIMEOUT / 2).await;
+        rt::sleep_until(next).await;
         let Some(p) = pool.upgrade() else { return };
-        if !p.sweep_once() {
-            p.sweeping.store(false, Ordering::Release);
-            // A put that raced the reset found `sweeping` still set: recheck.
-            if p.sweep_once() && !p.sweeping.swap(true, Ordering::AcqRel) {
-                continue;
-            }
-            return;
+        if let Some(t) = p.sweep_once() {
+            next = t;
+            continue;
+        }
+        p.sweeping.store(false, Ordering::Release);
+        // A put that raced the reset found `sweeping` still set: recheck.
+        match p.sweep_once() {
+            Some(t) if !p.sweeping.swap(true, Ordering::AcqRel) => next = t,
+            _ => return,
         }
     }
 }

@@ -417,10 +417,10 @@ impl H2Conn {
         self.open.load(Ordering::Acquire)
     }
 
-    /// No stream for longer than the pool's idle timeout.
-    pub(crate) fn idle_expired(&self, now: Instant) -> bool {
+    /// When the connection expires if no stream opens before (`None`: busy).
+    pub(crate) fn idle_deadline(&self) -> Option<Instant> {
         let s = self.lock();
-        s.streams.is_empty() && now.duration_since(s.idle_since) >= IDLE_TIMEOUT
+        s.streams.is_empty().then(|| s.idle_since + IDLE_TIMEOUT)
     }
 
     /// Graceful close: `GOAWAY` once the streams in flight finish.
