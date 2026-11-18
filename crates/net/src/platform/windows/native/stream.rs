@@ -233,8 +233,9 @@ impl Conn {
         poll_fn(|cx| self.poll_flush(cx)).await
     }
 
-    /// Queue + flush; a plain large `data` goes to the socket without a
-    /// copy, a TLS one is sealed and sent [`WRITE_WINDOW`] at a time.
+    /// Queue + flush (anything already queued leads the first write); a
+    /// plain large `data` goes to the socket without a copy, a TLS one is
+    /// sealed and sent [`WRITE_WINDOW`] at a time.
     pub(crate) async fn write_all(&mut self, data: &[u8]) -> Result<(), NetError> {
         if self.tls.is_none() && data.len() > KEEP_WRITE {
             self.flush().await?;

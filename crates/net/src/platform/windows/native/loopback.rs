@@ -325,6 +325,24 @@ fn live_native_tls_direct() {
     });
 }
 
+/// Chain and name validation (off the async lane) still reject bad servers.
+#[test]
+#[ignore = "network"]
+fn live_native_rejects_bad_certificates() {
+    let c = native();
+    rt::run(async {
+        for url in [
+            "https://expired.badssl.com/",
+            "https://wrong.host.badssl.com/",
+            "https://self-signed.badssl.com/",
+        ] {
+            let r = c.send(Request::get(url)).await;
+            eprintln!("{url}: {r:?}");
+            assert!(matches!(r, Err(NetError::Tls(_))), "{url}: {r:?}");
+        }
+    });
+}
+
 /// HTTP/2 over ALPN, multiplexed: one connection serves concurrent requests.
 #[test]
 #[ignore = "network"]

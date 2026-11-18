@@ -6,7 +6,8 @@
 //!   validates the server certificate like `WinHTTP` does
 //!   (`CertGetCertificateChain` + `CertVerifyCertificateChainPolicy(SSL)`
 //!   with the server name, no revocation check unless the OS policy forces
-//!   one) unless the client opted into `insecure_skip_verify`. It yields an
+//!   one; on `rt`'s blocking lane, as chain building may fetch) unless the
+//!   client opted into `insecure_skip_verify`. It yields an
 //!   established [`Session`] (the `SChannel` context, ALPN, record sizes)
 //!   plus any bytes that arrived after the handshake.
 //! - **Record layer** — [`Sspi`] seals / opens records *in place* over
@@ -430,7 +431,7 @@ pub(crate) async fn handshake(
         alpn: Alpn::Http1,
     };
     if cred.verify == Verify::Os {
-        verify_peer(&session.ctx, host)?;
+        verify_peer(&session.ctx, host).await?;
     }
     session.sizes = stream_sizes(&session.ctx)?;
     session.alpn = negotiated(&session.ctx);
@@ -494,23 +495,32 @@ fn negotiated(ctx: &SecHandle) -> Alpn {
     }
 }
 
+/// The server's certificate context (freed on drop).
+struct Cert(*const cr::CERT_CONTEXT);
+
+// SAFETY: a certificate context is reference counted and immutable; it may
+// be used and freed on any thread.
+unsafe impl Send for Cert {}
+
+impl Drop for Cert {
+    fn drop(&mut self) {
+        // SAFETY: returned by SECPKG_ATTR_REMOTE_CERT_CONTEXT, freed once.
+        unsafe { cr::CertFreeCertificateContext(self.0) };
+    }
+}
+
 /// `WinHTTP`-equivalent server certificate validation: chain to a trusted
-/// root for server auth, then the SSL policy with the server name.
-pub(crate) fn verify_peer(ctx: &SecHandle, host: &str) -> Result<(), NetError> {
-    struct Cert(*const cr::CERT_CONTEXT);
-    impl Drop for Cert {
-        fn drop(&mut self) {
-            // SAFETY: returned by SECPKG_ATTR_REMOTE_CERT_CONTEXT, freed once.
-            unsafe { cr::CertFreeCertificateContext(self.0) };
-        }
-    }
-    struct Chain(*const cr::CERT_CHAIN_CONTEXT);
-    impl Drop for Chain {
-        fn drop(&mut self) {
-            // SAFETY: built by CertGetCertificateChain, freed once.
-            unsafe { cr::CertFreeCertificateChain(self.0) };
-        }
-    }
+/// root for server auth, then the SSL policy with the server name. Chain
+/// building may fetch missing intermediates (AIA) or revocation data the
+/// OS policy asks for, so it runs on `rt`'s blocking lane (the OS thread
+/// pool), never on an async worker.
+async fn verify_peer(ctx: &SecHandle, host: &str) -> Result<(), NetError> {
+    let cert = remote_cert(ctx)?;
+    let host = host.to_owned();
+    rt::spawn_blocking(move || verify_chain(&cert, &host)).await
+}
+
+fn remote_cert(ctx: &SecHandle) -> Result<Cert, NetError> {
     let mut cert: *mut cr::CERT_CONTEXT = null_mut();
     // SAFETY: established context; out-pointer to a certificate context.
     let s = unsafe {
@@ -523,7 +533,18 @@ pub(crate) fn verify_peer(ctx: &SecHandle, host: &str) -> Result<(), NetError> {
     if s != SEC_E_OK || cert.is_null() {
         return Err(tls_error("SECPKG_ATTR_REMOTE_CERT_CONTEXT", s));
     }
-    let cert = Cert(cert);
+    Ok(Cert(cert))
+}
+
+/// Build `cert`'s chain and apply the SSL policy for `host` (blocking).
+fn verify_chain(cert: &Cert, host: &str) -> Result<(), NetError> {
+    struct Chain(*const cr::CERT_CHAIN_CONTEXT);
+    impl Drop for Chain {
+        fn drop(&mut self) {
+            // SAFETY: built by CertGetCertificateChain, freed once.
+            unsafe { cr::CertFreeCertificateChain(self.0) };
+        }
+    }
     // SAFETY: a valid certificate context; its store holds the server's
     // intermediates.
     let store = unsafe { (*cert.0).hCertStore };

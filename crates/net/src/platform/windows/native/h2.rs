@@ -22,11 +22,11 @@ use std::time::Instant;
 use atomic_waker::AtomicWaker;
 use bytes::{Buf, Bytes};
 
-use super::Flow;
 use super::hpack::{self, Block};
 use super::inflate::{ACCEPT_ENCODING, Decoder as Inflate};
 use super::pool::IDLE_TIMEOUT;
 use super::stream::Conn;
+use super::{Failed, Flow};
 use crate::error::NetError;
 use crate::platform::Prepared;
 use crate::reactor::ChunkSender;
@@ -172,20 +172,13 @@ pub(crate) fn apply_settings(peer: &mut Peer, p: &[u8]) -> Result<i64, u32> {
 
 // ——————————————————————————————— shared state ———————————————————————————————
 
-/// A request failure on HTTP/2; `retry` = safe on a new connection.
-#[derive(Debug, Clone)]
-pub(crate) struct StreamError {
-    pub err: NetError,
-    pub retry: bool,
-}
-
 fn h2_error(code: u32, what: &str) -> NetError {
     NetError::Protocol(format!("HTTP/2 {what} (error {code:#x})"))
 }
 
 enum HeadSlot {
     Pending(Option<Waker>),
-    Ready(Result<Block, StreamError>),
+    Ready(Result<Block, Failed>),
     Taken,
 }
 
@@ -407,9 +400,7 @@ impl H2Conn {
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        crate::util::lock(&self.state)
     }
 
     /// Accepting new streams.
@@ -436,7 +427,7 @@ impl H2Conn {
         req: &Prepared,
         authority: &str,
         flow: &Arc<Flow>,
-    ) -> Result<StreamRef, StreamError> {
+    ) -> Result<StreamRef, Failed> {
         let scheme = if req.uri.scheme_str() == Some("https") {
             "https"
         } else {
@@ -458,13 +449,13 @@ impl H2Conn {
         let id = {
             let mut s = self.lock();
             if let Some(e) = &s.error {
-                return Err(StreamError {
+                return Err(Failed {
                     err: e.clone(),
                     retry: true,
                 });
             }
             if s.goaway || s.closing || s.next_id > MAX_WINDOW as u32 {
-                return Err(StreamError {
+                return Err(Failed {
                     err: NetError::Protocol("HTTP/2 connection is closing".into()),
                     retry: true,
                 });
@@ -510,11 +501,11 @@ pub(crate) struct StreamRef {
 
 impl StreamRef {
     /// The response head.
-    pub(crate) fn poll_head(&self, cx: &Context<'_>) -> Poll<Result<Block, StreamError>> {
+    pub(crate) fn poll_head(&self, cx: &Context<'_>) -> Poll<Result<Block, Failed>> {
         let mut s = self.conn.lock();
         let error = s.error.clone();
         let Some(st) = s.streams.get_mut(self.id) else {
-            return Poll::Ready(Err(StreamError {
+            return Poll::Ready(Err(Failed {
                 err: error.unwrap_or_else(|| NetError::Protocol("HTTP/2 stream closed".into())),
                 retry: false,
             }));
@@ -525,7 +516,7 @@ impl StreamRef {
                 st.head = HeadSlot::Pending(Some(cx.waker().clone()));
                 Poll::Pending
             }
-            HeadSlot::Taken => Poll::Ready(Err(StreamError {
+            HeadSlot::Taken => Poll::Ready(Err(Failed {
                 err: NetError::Protocol("HTTP/2 head taken twice".into()),
                 retry: false,
             })),
@@ -636,7 +627,7 @@ impl State {
             abort(
                 self,
                 id,
-                StreamError {
+                Failed {
                     err: err.clone(),
                     retry,
                 },
@@ -894,7 +885,7 @@ fn frame(
                 abort(
                     s,
                     fh.stream,
-                    StreamError {
+                    Failed {
                         err,
                         retry: code == REFUSED_STREAM,
                     },
@@ -975,15 +966,15 @@ fn frame(
 /// A refused / unprocessed stream: its request may be retried elsewhere.
 fn refuse(s: &mut State, id: u32) {
     let err = NetError::Protocol("HTTP/2 GOAWAY before the request was processed".into());
-    abort(s, id, StreamError { err, retry: true });
+    abort(s, id, Failed { err, retry: true });
 }
 
 /// End stream `id` with `err`, keeping what the requester has not seen:
 /// an unread head becomes the error (`retry` = safe to replay); a head
 /// read but not yet attached keeps its buffered DATA and fails after it;
 /// an attached body fails now. A complete response is left intact.
-fn abort(s: &mut State, id: u32, e: StreamError) {
-    let StreamError { err, retry } = e;
+fn abort(s: &mut State, id: u32, e: Failed) {
+    let Failed { err, retry } = e;
     let Some(st) = s.streams.get_mut(id) else {
         return;
     };
@@ -997,7 +988,7 @@ fn abort(s: &mut State, id: u32, e: StreamError) {
     match &mut st.head {
         HeadSlot::Pending(w) => {
             let w = w.take();
-            st.head = HeadSlot::Ready(Err(StreamError { err, retry }));
+            st.head = HeadSlot::Ready(Err(Failed { err, retry }));
             st.remote_done = true;
             st.sink = Sink::Discard;
             if let Some(w) = w {
@@ -1059,7 +1050,7 @@ fn headers(
             }
             None => {
                 let w = w.take();
-                st.head = HeadSlot::Ready(Err(StreamError {
+                st.head = HeadSlot::Ready(Err(Failed {
                     err: h2_error(PROTOCOL_ERROR, "response without :status"),
                     retry: false,
                 }));

@@ -355,10 +355,11 @@ async fn fill(conn: &mut Conn, flow: &Flow, timer: &mut IdleTimer) -> Result<usi
 }
 
 /// A request failure and whether replaying it on a new connection is safe
-/// (a reused connection failed before any response byte arrived).
+/// (HTTP/1.1: a reused connection failed before any response byte arrived;
+/// HTTP/2: the request was never written, or the server refused it).
 pub(super) struct Failed {
     pub(super) err: NetError,
-    retry: bool,
+    pub(super) retry: bool,
 }
 
 impl From<NetError> for Failed {
@@ -395,21 +396,11 @@ pub(super) async fn send_and_read_head(
         err: e,
         retry: true,
     };
+    // The head goes out with the body's first write window.
     conn.queue(&head)?;
-    // A small body rides with the head; a large one follows it.
-    let (small, large) = match body {
-        Some(b) if b.len() > 16 * 1024 => (None, Some(b)),
-        b => (b, None),
-    };
-    if let Some(b) = small {
-        conn.queue(b)?;
-    }
-    cancellable(flow, conn.flush())
+    cancellable(flow, conn.write_all(body.map_or(&[][..], |b| b)))
         .await?
-        .map_err(|e| lost(e.into()))?;
-    if let Some(b) = large {
-        cancellable(flow, conn.write_all(b)).await?.map_err(lost)?;
-    }
+        .map_err(lost)?;
     let mut received = false;
     loop {
         if let Some(n) = h1::head_len(&conn.rx)? {
@@ -488,7 +479,8 @@ async fn discard_body(
     flow: &Flow,
     timer: &mut IdleTimer,
 ) -> Result<bool, NetError> {
-    const MAX_DRAIN: u64 = 64 * 1024;
+    // No more than we already buffer for a response head.
+    const MAX_DRAIN: u64 = h1::MAX_HEAD as u64;
     match framing {
         Framing::Empty => return Ok(true),
         Framing::Length(n) if n <= MAX_DRAIN => {}
@@ -575,18 +567,16 @@ async fn request_once(
                 timer.arm();
                 let head = poll_fn(|cx| {
                     if let Err(e) = flow.check(cx) {
-                        return Poll::Ready(Err(h2::StreamError {
+                        return Poll::Ready(Err(Failed {
                             err: e,
                             retry: false,
                         }));
                     }
                     match stream.poll_head(cx) {
-                        Poll::Pending if timer.poll_expired(cx) => {
-                            Poll::Ready(Err(h2::StreamError {
-                                err: NetError::timeout(TimeoutPhase::Idle),
-                                retry: false,
-                            }))
-                        }
+                        Poll::Pending if timer.poll_expired(cx) => Poll::Ready(Err(Failed {
+                            err: NetError::timeout(TimeoutPhase::Idle),
+                            retry: false,
+                        })),
                         r => r,
                     }
                 })
