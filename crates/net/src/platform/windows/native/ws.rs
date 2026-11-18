@@ -542,9 +542,7 @@ impl NativeWebSocket {
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        crate::util::lock(&self.state)
     }
 
     /// Run `f` under the lock, then wake the other parked tasks of the

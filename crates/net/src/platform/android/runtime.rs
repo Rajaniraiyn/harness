@@ -2,7 +2,7 @@
 //! `JNI_GetCreatedJavaVMs`).
 
 use std::ffi::c_void;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::Mutex;
 
 use jni::objects::{Global, JObject};
 use jni::sys::{JNI_OK, JNI_VERSION_1_6, jint, jsize};
@@ -10,11 +10,7 @@ use jni::{Env, JavaVM, jni_sig, jni_str};
 
 use crate::error::NetError;
 
-/// Lock a backend mutex (poisoning only happens after a panic, which aborts in release).
-#[inline]
-pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().expect("android lock poisoned")
-}
+pub(crate) use crate::util::lock;
 
 impl From<jni::errors::Error> for NetError {
     fn from(e: jni::errors::Error) -> Self {

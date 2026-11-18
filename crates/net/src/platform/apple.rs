@@ -69,7 +69,7 @@ struct PendingHttp {
 impl PendingHttp {
     /// The current hop's URL once a redirect was followed.
     fn redirected_url(&self) -> Option<Uri> {
-        let hop = self.hop.lock().expect("apple redirect lock poisoned");
+        let hop = crate::util::lock(&self.hop);
         (hop.count > 0).then(|| hop.uri.clone())
     }
 }
@@ -90,11 +90,11 @@ struct DelegateIvars {
 
 impl DelegateIvars {
     fn pending(&self) -> MutexGuard<'_, HashMap<usize, Arc<PendingHttp>>> {
-        self.pending.lock().expect("apple pending lock poisoned")
+        crate::util::lock(&self.pending)
     }
 
     fn opening(&self) -> MutexGuard<'_, HashMap<usize, oneshot::Sender<()>>> {
-        self.opening.lock().expect("apple websocket lock poisoned")
+        crate::util::lock(&self.opening)
     }
 
     fn get(&self, task: &NSURLSessionTask) -> Option<Arc<PendingHttp>> {
@@ -293,7 +293,7 @@ fn redirect_request(
     request: &NSURLRequest,
 ) -> Option<Retained<NSURLRequest>> {
     let to: Uri = request.URL()?.absoluteString()?.to_string().parse().ok()?;
-    let mut hop = pending.hop.lock().expect("apple redirect lock poisoned");
+    let mut hop = crate::util::lock(&pending.hop);
     let status = u16::try_from(response.statusCode()).unwrap_or(0);
     match policy::redirect(
         pending.redirects,

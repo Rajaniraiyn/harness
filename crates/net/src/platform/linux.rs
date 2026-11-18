@@ -754,7 +754,7 @@ struct Handle {
 
 impl Handle {
     fn wake(&self) -> MutexGuard<'_, Option<MultiPtr>> {
-        self.wake.lock().expect("curl wake lock poisoned")
+        crate::util::lock(&self.wake)
     }
 
     fn post(&self, cmd: Cmd) -> Result<(), NetError> {
@@ -1587,7 +1587,7 @@ impl PlatformClient {
     }
 
     fn handle(&self) -> Result<Arc<Handle>, NetError> {
-        let mut slot = self.runtime.lock().expect("curl runtime lock poisoned");
+        let mut slot = crate::util::lock(&self.runtime);
         if let Some(rt) = slot.as_ref() {
             return Ok(Arc::clone(&rt.handle));
         }

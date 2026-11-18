@@ -10,6 +10,28 @@ use http::{HeaderMap, HeaderName, HeaderValue};
 
 use crate::error::NetError;
 
+/// Lock `m`. One policy for every lock in the crate: a poisoned lock is
+/// recovered, not propagated. The guarded state is plain data kept valid
+/// between statements, and a panic contained at an OS callback boundary
+/// must not turn every later callback on that object into another panic.
+pub(crate) fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Decimal digits → `u64`: 1–19 ASCII digits, nothing else (no sign, no
+/// whitespace), so it never overflows.
+pub(crate) fn parse_u64(v: &[u8]) -> Option<u64> {
+    if v.is_empty() || v.len() > 19 || !v.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    Some(v.iter().fold(0, |n, &d| n * 10 + u64::from(d - b'0')))
+}
+
+/// A status whose response never has a body (1xx, 204, 304; RFC 9110 §6.4.1).
+pub(crate) const fn bodyless(status: u16) -> bool {
+    matches!(status, 100..=199 | 204 | 304)
+}
+
 /// Append a raw header; invalid names / values (CTL bytes, empty name) are skipped.
 #[inline]
 pub(crate) fn try_append_header_bytes(map: &mut HeaderMap, name: &[u8], value: &[u8]) {
@@ -44,15 +66,14 @@ pub(crate) fn append_header_line(map: &mut HeaderMap, line: &[u8]) {
 pub(crate) fn parse_status_line(line: &[u8]) -> Option<u16> {
     let rest = line.strip_prefix(b"HTTP/")?;
     let sp = memchr::memchr(b' ', rest)?;
-    let code = rest.get(sp + 1..sp + 4)?;
-    if !code.iter().all(u8::is_ascii_digit)
-        || rest
-            .get(sp + 4)
-            .is_some_and(|&b| b != b' ' && b != b'\r' && b != b'\n')
+    let code = parse_u64(rest.get(sp + 1..sp + 4)?)?;
+    if rest
+        .get(sp + 4)
+        .is_some_and(|&b| b != b' ' && b != b'\r' && b != b'\n')
     {
         return None;
     }
-    Some(code.iter().fold(0u16, |n, &d| n * 10 + u16::from(d - b'0')))
+    u16::try_from(code).ok()
 }
 
 /// Fire-once completion over [`rt::sync::oneshot`], carrying a

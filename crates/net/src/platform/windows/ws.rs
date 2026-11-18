@@ -286,7 +286,7 @@ impl Drop for AbortOnDrop {
 
 impl WsShared {
     fn state(&self) -> MutexGuard<'_, WsState> {
-        self.state.lock().expect("websocket state lock poisoned")
+        crate::util::lock(&self.state)
     }
 
     fn fail_upgrade(&self, err: NetError) {

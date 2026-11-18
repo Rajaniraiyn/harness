@@ -154,9 +154,7 @@ pub(crate) struct HeadInfo {
 /// `Content-Length` the delivered body must match: one valid value, no
 /// `Transfer-Encoding`, a status that carries a body.
 pub(crate) fn expected_len(status: StatusCode, headers: &HeaderMap) -> Option<u64> {
-    if status.is_informational()
-        || status == StatusCode::NO_CONTENT
-        || status == StatusCode::NOT_MODIFIED
+    if crate::util::bodyless(status.as_u16())
         || headers.contains_key(http::header::TRANSFER_ENCODING)
     {
         return None;
@@ -166,11 +164,7 @@ pub(crate) fn expected_len(status: StatusCode, headers: &HeaderMap) -> Option<u6
     if values.any(|v| v != first) {
         return None;
     }
-    let v = first.as_bytes();
-    if v.is_empty() || v.len() > 19 || !v.iter().all(u8::is_ascii_digit) {
-        return None;
-    }
-    Some(v.iter().fold(0u64, |n, &d| n * 10 + u64::from(d - b'0')))
+    crate::util::parse_u64(first.as_bytes())
 }
 
 /// Response head delivery.
@@ -303,7 +297,7 @@ impl Wake for Shared {
 impl Shared {
     #[inline]
     fn lock(&self) -> MutexGuard<'_, State> {
-        self.state.lock().expect("body state lock poisoned")
+        crate::util::lock(&self.state)
     }
 
     /// Deliver a level to the backend; re-check so the final call is current.

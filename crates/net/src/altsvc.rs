@@ -32,6 +32,7 @@ use http::{HeaderMap, Uri};
 
 use crate::options::ClientOptions;
 use crate::policy;
+use crate::util::parse_u64;
 
 /// The stack keeps no shared Alt-Svc store of its own, so core learns.
 pub(crate) const LEARNS: bool = cfg!(any(
@@ -122,13 +123,6 @@ fn split_eq(s: &[u8]) -> Option<(&[u8], &[u8])> {
     Some((s[..i].trim_ascii(), s[i + 1..].trim_ascii()))
 }
 
-fn parse_u64(s: &[u8]) -> Option<u64> {
-    if s.is_empty() || s.len() > 19 || !s.iter().all(u8::is_ascii_digit) {
-        return None;
-    }
-    Some(s.iter().fold(0u64, |n, &d| n * 10 + u64::from(d - b'0')))
-}
-
 /// `ClientOptions::h3_hints` as URIs (a bare `host[:port]` means `https`);
 /// unparsable entries are skipped.
 pub(crate) fn hint_uris(hints: &[String]) -> impl Iterator<Item = Uri> + '_ {
@@ -184,7 +178,7 @@ impl AltSvcCache {
     }
 
     fn learned(&self) -> MutexGuard<'_, Learned> {
-        let mut l = self.learned.lock().expect("alt-svc lock poisoned");
+        let mut l = crate::util::lock(&self.learned);
         if !l.loaded {
             l.loaded = true;
             if let Some(file) = &self.file {
@@ -337,9 +331,7 @@ fn save(file: &Path, l: &mut Learned) -> std::io::Result<()> {
     use std::fmt::Write as _;
     static WRITING: Mutex<()> = Mutex::new(());
     static SEQ: AtomicU64 = AtomicU64::new(0);
-    let _writing = WRITING
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _writing = crate::util::lock(&WRITING);
     let mut on_disk = HashMap::new();
     load(file, &mut on_disk);
     for (origin, expiry) in on_disk {

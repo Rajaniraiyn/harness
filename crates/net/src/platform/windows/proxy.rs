@@ -105,7 +105,7 @@ impl std::fmt::Debug for ProxyCache {
 
 impl ProxyCache {
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
-        self.0.lock().expect("proxy cache lock poisoned")
+        crate::util::lock(&self.0)
     }
 
     /// Run `then` with `origin`'s route: inline on a hit, else once the
@@ -198,12 +198,7 @@ impl ProxyCache {
     fn complete(&self, origin: &Origin, target: &Target, (route, ttl): (Route, Duration)) {
         let route = Arc::new(route);
         let waiters = match target {
-            Target::Once(w) => w
-                .lock()
-                .expect("waiter lock poisoned")
-                .take()
-                .into_iter()
-                .collect(),
+            Target::Once(w) => crate::util::lock(w).take().into_iter().collect(),
             Target::Slot(id) => {
                 let mut s = self.lock();
                 let mine = s

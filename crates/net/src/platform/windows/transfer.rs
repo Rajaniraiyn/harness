@@ -386,7 +386,7 @@ impl Transfer {
             return false;
         };
         let req = {
-            let mut retry = retry.lock().expect("retry lock poisoned");
+            let mut retry = crate::util::lock(retry);
             if !retry
                 .as_ref()
                 .is_some_and(|r| replayable(api, code, &r.method))
@@ -478,7 +478,7 @@ impl Transfer {
         let retry = self
             .via
             .as_ref()
-            .and_then(|(_, r)| r.lock().expect("retry lock poisoned").take());
+            .and_then(|(_, r)| crate::util::lock(r).take());
         let mut url = None;
         if let Some(req) = retry {
             let Some(req) = self.follow(req, &head) else {
@@ -492,11 +492,11 @@ impl Transfer {
                 .then_some(req.uri);
         }
         if let Some(r) = &self.redirected {
-            url = r.lock().expect("redirect lock poisoned").take();
+            url = crate::util::lock(r).take();
         }
         let stream = is_event_stream(&head.headers);
         if self.secure {
-            self.buf.lock().expect("read buffer lock poisoned").cap = MAX_TLS_READ;
+            crate::util::lock(&self.buf).cap = MAX_TLS_READ;
         }
         // WinHTTP removes `Content-Encoding` / `Content-Length` itself when
         // it decodes: the headers always describe the delivered bytes.
@@ -561,7 +561,7 @@ impl Transfer {
     /// Read up to `max` bytes ([`BUSY`] held).
     fn read(&self, max: usize) {
         let (dst, len) = {
-            let mut rb = self.buf.lock().expect("read buffer lock poisoned");
+            let mut rb = crate::util::lock(&self.buf);
             rb.issued = Instant::now();
             let len = rb.len.min(max);
             (rb.prepare(len), len)
@@ -582,7 +582,7 @@ impl Transfer {
             return self.finish();
         }
         let now = Instant::now();
-        let mut guard = self.buf.lock().expect("read buffer lock poisoned");
+        let mut guard = crate::util::lock(&self.buf);
         let asked = guard.asked;
         let n = n.min(asked);
         guard.next_len(n, now);
@@ -620,7 +620,7 @@ impl Transfer {
             origin.on_redirect(&self.gate, next.as_ref());
         }
         if let Some(r) = &self.redirected {
-            *r.lock().expect("redirect lock poisoned") = next;
+            *crate::util::lock(r) = next;
         }
     }
 }

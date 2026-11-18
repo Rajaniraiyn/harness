@@ -85,9 +85,7 @@ fn proxy_cache_fails_over_and_resolves() {
 static SERIAL: Mutex<()> = Mutex::new(());
 
 fn serial() -> std::sync::MutexGuard<'static, ()> {
-    SERIAL
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    crate::util::lock(&SERIAL)
 }
 
 /// Minimal executor (no runtime): park until woken. A lost wakeup in the
@@ -846,10 +844,7 @@ fn script_server(script: &'static [Step]) -> (u16, Arc<Seen>) {
                         Step::Hold => {
                             let mut sink = [0u8; 256];
                             while conn.read(&mut sink).is_ok_and(|n| n > 0) {}
-                            s.closed_after_ms
-                                .lock()
-                                .expect("seen")
-                                .push(t0.elapsed().as_millis());
+                            crate::util::lock(&s.closed_after_ms).push(t0.elapsed().as_millis());
                         }
                     }
                 }
@@ -990,11 +985,11 @@ fn loopback_total_deadline_cancels_without_polling() {
     .expect("head");
     // Nobody polls the body: the deadline alone must cancel the transfer.
     let t0 = Instant::now();
-    while seen.closed_after_ms.lock().expect("seen").is_empty() {
+    while crate::util::lock(&seen.closed_after_ms).is_empty() {
         assert!(t0.elapsed() < Duration::from_secs(5), "transfer still open");
         std::thread::sleep(Duration::from_millis(10));
     }
-    let closed = seen.closed_after_ms.lock().expect("seen")[0];
+    let closed = crate::util::lock(&seen.closed_after_ms)[0];
     eprintln!("closed after {closed} ms");
     assert!(closed < 2_000, "{closed} ms");
     // Whatever was queued (here nothing: the bulk read was still waiting

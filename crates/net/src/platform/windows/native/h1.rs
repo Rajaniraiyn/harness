@@ -7,6 +7,7 @@ use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Version, header};
 
 use crate::error::NetError;
+use crate::util::parse_u64;
 
 /// Largest response head accepted (`WinHTTP`'s default limit is 64 KiB).
 pub(crate) const MAX_HEAD: usize = 64 * 1024;
@@ -259,7 +260,7 @@ pub(crate) fn framing(
     status: u16,
     headers: &HeaderMap,
 ) -> Result<Framing, NetError> {
-    if *method == Method::HEAD || (100..200).contains(&status) || status == 204 || status == 304 {
+    if *method == Method::HEAD || crate::util::bodyless(status) {
         return Ok(Framing::Empty);
     }
     if let Some(te) = last_token(headers, &header::TRANSFER_ENCODING) {
@@ -272,7 +273,7 @@ pub(crate) fn framing(
     let mut len: Option<u64> = None;
     for v in headers.get_all(header::CONTENT_LENGTH) {
         for part in v.as_bytes().split(|&b| b == b',') {
-            let n = parse_decimal(trim(part)).ok_or_else(|| bad("content-length"))?;
+            let n = parse_u64(trim(part)).ok_or_else(|| bad("content-length"))?;
             if len.is_some_and(|l| l != n) {
                 return Err(bad("conflicting content-length"));
             }
@@ -294,15 +295,6 @@ fn trim(mut v: &[u8]) -> &[u8] {
         v = rest;
     }
     v
-}
-
-fn parse_decimal(v: &[u8]) -> Option<u64> {
-    if v.is_empty() || v.len() > 19 {
-        return None;
-    }
-    v.iter().try_fold(0u64, |acc, &b| {
-        b.is_ascii_digit().then(|| acc * 10 + u64::from(b - b'0'))
-    })
 }
 
 /// Last comma-separated token of the (combined) field `name`.
