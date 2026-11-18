@@ -342,7 +342,7 @@ pub(crate) fn strip_decoded(headers: &mut HeaderMap) {
 
 /// Validate a status code from a backend.
 #[cfg_attr(
-    all(windows, not(test)),
+    all(windows, not(feature = "winsock-transport"), not(test)),
     expect(dead_code, reason = "WinHTTP builds its head from typed queries")
 )]
 pub(crate) fn status(code: u16) -> Result<StatusCode, NetError> {

@@ -37,7 +37,7 @@ use std::time::{Duration, Instant};
 
 use atomic_waker::AtomicWaker;
 use bytes::Buf;
-use http::{HeaderMap, StatusCode, Version, header};
+use http::{HeaderMap, Version, header};
 
 use self::h1::{BodyDecoder, Framing, Step};
 use self::h2::H2Conn;
@@ -90,21 +90,17 @@ impl Native {
             return shared.winhttp.start(req, body);
         }
         // A system proxy route is resolved by the exchange (`Shared::direct`).
-        spawn(Arc::clone(shared), req, body);
+        drop(rt::spawn(run(Arc::clone(shared), req, body)));
         Ok(())
     }
-}
 
-impl Native {
     /// Open a WebSocket natively when the route is direct, else via `WinHTTP`.
     pub(super) async fn connect_ws(
         &self,
         req: Prepared,
     ) -> Result<super::PlatformWebSocket, NetError> {
         let shared = &self.shared;
-        let origin = Origin::require(&req)?;
-        let direct = shared.direct(&origin).await?;
-        if direct {
+        if shared.direct(&Origin::require(&req)?).await? {
             ws::connect(shared, req)
                 .await
                 .map(|w| super::PlatformWebSocket::Native(Box::new(w)))
@@ -195,16 +191,6 @@ impl Shared {
         Ok(Link::H1(conn, false))
     }
 
-    /// A new HTTP/1.1-only connection (WebSocket upgrades).
-    async fn connect_new(
-        &self,
-        origin: &Origin,
-        req: &Prepared,
-        flow: &Flow,
-    ) -> Result<Conn, NetError> {
-        outline(self.connect(origin, req, flow, Alpn::Http1)).await
-    }
-
     /// A new connection, within the connect timeout (`offer`: the best ALPN
     /// protocol to offer).
     async fn connect(
@@ -224,10 +210,6 @@ impl Shared {
             .await?
             .map_err(|_| NetError::timeout(TimeoutPhase::Connect))?
     }
-}
-
-fn spawn(shared: Arc<Shared>, req: Prepared, body: ChunkSender) {
-    drop(rt::spawn(run(shared, req, body)));
 }
 
 /// A connection for one request.
@@ -250,12 +232,6 @@ enum Exit {
 impl From<NetError> for Exit {
     fn from(e: NetError) -> Self {
         Self::Fail(e)
-    }
-}
-
-impl From<std::io::Error> for Exit {
-    fn from(e: std::io::Error) -> Self {
-        Self::Fail(e.into())
     }
 }
 
@@ -695,8 +671,7 @@ async fn exchange(
             return Err(Exit::Fallback(Box::new(req)));
         }
 
-        let code = StatusCode::from_u16(status)
-            .map_err(|_| NetError::Protocol(format!("invalid status {status}")))?;
+        let code = policy::status(status)?;
         let mut inflate = req
             .decompress
             .then(|| headers.get(header::CONTENT_ENCODING))

@@ -276,7 +276,8 @@ pub(super) async fn connect(
             HeaderValue::from_str(&key_b64).map_err(|_| NetError::Invalid("ws key".into()))?,
         );
         // The upgrade always runs on a fresh HTTP/1.1 connection.
-        let mut conn = shared.connect_new(&origin, &req, &flow).await?;
+        let mut conn =
+            super::outline(shared.connect(&origin, &req, &flow, super::Alpn::Http1)).await?;
         let head = super::outline(send_and_read_head(
             &mut conn, &req, &origin, &flow, &mut timer,
         ))
