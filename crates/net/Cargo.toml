@@ -17,6 +17,9 @@ default = []
 # over Winsock + SChannel on rt's reactor (faster, ~250 KB larger), with the
 # `TlsRecords` option. Without it every request uses `WinHTTP`.
 winsock-transport = []
+# `TlsRecords::Bcrypt`: TLS 1.3 records sealed with `BCrypt` AEAD by net
+# (handshake still `SChannel`), falling back to SSPI records per origin.
+bcrypt-records = ["winsock-transport"]
 
 [dependencies]
 atomic-waker = { workspace = true }

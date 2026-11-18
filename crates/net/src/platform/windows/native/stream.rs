@@ -85,24 +85,34 @@ impl std::fmt::Debug for Conn {
 impl Conn {
     /// TCP connect (+ TLS handshake when `tls` carries a credential).
     ///
-    /// [`TlsRecords::Bcrypt`]: try the option-B record layer first; when the server cannot
-    /// do TLS 1.3 message mode, reconnect on `SChannel` records. The second
-    /// value reports that fallback (callers remember it per origin).
+    /// [`TlsRecords::Bcrypt`] (`bcrypt-records` feature): try `BCrypt` records
+    /// first; when the server cannot do TLS 1.3 message mode, reconnect with
+    /// SSPI records. The second value reports that fallback (callers
+    /// remember it per origin). Without the feature `records` is ignored.
+    #[cfg_attr(
+        not(feature = "bcrypt-records"),
+        expect(
+            clippy::never_loop,
+            reason = "only the `BCrypt`-records fallback loops"
+        )
+    )]
     pub(crate) async fn connect(
         host: &str,
         port: u16,
         tls: Option<&Arc<Credential>>,
         offer: Alpn,
-        mut records: TlsRecords,
+        records: TlsRecords,
     ) -> Result<(Self, bool), NetError> {
-        let mut fell_back = false;
+        #[cfg(feature = "bcrypt-records")]
+        let mut bcrypt = records == TlsRecords::Bcrypt;
         loop {
             // One connect site (a fallback loops): its state machine is emitted once.
             let sock = tcp::connect(host, port).await?;
             let Some(cred) = tls else {
                 return Ok((Self::new(sock, None, Alpn::Http1), false));
             };
-            if records == TlsRecords::Bcrypt {
+            #[cfg(feature = "bcrypt-records")]
+            if bcrypt {
                 if let Some((rec, alpn, leftover)) =
                     tls::handshake_bcrypt(&sock, cred, host, offer).await?
                 {
@@ -111,13 +121,13 @@ impl Conn {
                         false,
                     ));
                 }
-                fell_back = true;
-                records = TlsRecords::Sspi;
+                bcrypt = false;
                 continue;
             }
             let (session, leftover) = tls::handshake(&sock, cred, host, offer).await?;
             let alpn = session.alpn();
-            let state = TlsState::new(tls::record_layer(session), leftover);
+            let state = TlsState::new(Box::new(tls::Sspi::new(session)), leftover);
+            let fell_back = cfg!(feature = "bcrypt-records") && records == TlsRecords::Bcrypt;
             return Ok((Self::new(sock, Some(state), alpn), fell_back));
         }
     }

@@ -1,4 +1,4 @@
-//! Option B: `SChannel` runs the TLS 1.3 handshake, we run the record layer over `BCrypt`.
+//! `BCrypt` records: `SChannel` runs the TLS 1.3 handshake, we run the record layer over `BCrypt`.
 //!
 //! `SChannel` is driven in *message mode* (`ISC_REQ_MESSAGES` in a `SECBUFFER_FLAGS`
 //! input, the mode `MsQuic`'s `SChannel` backend uses): it consumes and produces bare
@@ -11,8 +11,8 @@
 //! `KeyUpdate` is handled here.
 //!
 //! TLS 1.2 has no supported secret export; a server that negotiates 1.2 fails the
-//! message-mode handshake ([`Error::NotTls13`]) and the caller reconnects on the
-//! `EncryptMessage` path.
+//! message-mode handshake ([`Error::NotTls13`]) and the caller reconnects with SSPI
+//! records (`EncryptMessage`).
 //!
 //! No primitive is hand-written: AEAD, HMAC and the tag comparison are `BCrypt`'s. This
 //! file owns framing (pure, `#[cfg(kani)]`-proved), nonce construction, padding removal and
@@ -24,6 +24,7 @@
 use core::ops::Range;
 use core::ptr::{null, null_mut};
 
+use super::tls::Open;
 use windows_sys::Win32::Foundation::{
     SEC_E_BUFFER_TOO_SMALL, SEC_E_INCOMPLETE_MESSAGE, SEC_E_OK, SEC_I_CONTINUE_NEEDED,
     SEC_I_CONTINUE_NEEDED_MESSAGE_OK, STATUS_AUTH_TAG_MISMATCH,
@@ -55,8 +56,6 @@ pub(crate) const TAG_LEN: usize = 16;
 pub(crate) const MAX_FRAGMENT: usize = 1 << 14;
 /// Max `TLSCiphertext.length` (RFC 8446 §5.2).
 pub(crate) const MAX_CIPHERTEXT: usize = MAX_FRAGMENT + 256;
-/// Largest record on the wire.
-pub(crate) const MAX_RECORD: usize = HEADER_LEN + MAX_CIPHERTEXT;
 /// Bytes `seal` appends after the plaintext: inner content type + tag (no padding).
 pub(crate) const SEAL_TRAILER: usize = 1 + TAG_LEN;
 /// AEAD nonce length (RFC 8446 §5.3: `max(8, N_MIN)` = 12 for every suite).
@@ -202,16 +201,6 @@ pub(crate) fn record_len(buf: &[u8]) -> Result<Option<usize>, Error> {
     Ok(parse_header(buf)?
         .map(|h| HEADER_LEN + h.len)
         .filter(|&n| n <= buf.len()))
-}
-
-/// `Ok(Ok(len))` = a whole record of `len` bytes at the front of `buf`; `Ok(Err(need))` =
-/// at least `need` (≥ 1) more bytes first.
-fn whole(buf: &[u8]) -> Result<Result<usize, usize>, Error> {
-    Ok(match parse_header(buf)? {
-        None => Err(HEADER_LEN - buf.len()),
-        Some(h) if buf.len() < HEADER_LEN + h.len => Err(HEADER_LEN + h.len - buf.len()),
-        Some(h) => Ok(HEADER_LEN + h.len),
-    })
 }
 
 /// Per-record nonce: the 64-bit sequence number, big-endian, left-padded to the IV length
@@ -557,11 +546,6 @@ impl Protect {
         self.seq
     }
 
-    /// Negotiated suite.
-    pub(crate) const fn suite(&self) -> Suite {
-        self.suite
-    }
-
     /// Claim the next sequence number (never wraps: `u64::MAX` is refused).
     fn next_seq(&mut self) -> Result<u64, Error> {
         let seq = self.seq;
@@ -615,33 +599,32 @@ impl Protect {
         Ok(total)
     }
 
-    /// Decrypt `clen` ciphertext bytes at `input` into `out` (may be the same memory: in
-    /// place). Returns (inner content type, content length) with the content at `out`.
+    /// Open one whole protected record `rec` in place. Returns (inner content type,
+    /// content range within `rec`).
     ///
-    /// Callers guarantee `input[..clen]` readable and `out[..clen]` writable.
-    fn open_raw(
-        &mut self,
-        mut aad: [u8; HEADER_LEN],
-        input: *const u8,
-        clen: usize,
-        out: *mut u8,
-        mut tag: [u8; TAG_LEN],
-    ) -> Result<(u8, usize), Error> {
+    /// # Errors
+    /// Framing ([`parse_header`], outer type ≠ 23, length mismatch), MAC, padding.
+    pub(crate) fn open_in_place(&mut self, rec: &mut [u8]) -> Result<(u8, Range<usize>), Error> {
+        let mut aad = Self::check(rec)?;
+        let clen = rec.len() - HEADER_LEN - TAG_LEN;
+        let (ct, tag) = rec[HEADER_LEN..].split_at_mut(clen);
+        let mut tag = tag_of(tag);
         let seq = self.next_seq()?;
         let mut nonce = nonce(&self.iv, seq);
         let info = auth_info(&mut nonce, &mut aad, tag.as_mut_ptr());
         let mut done = 0u32;
-        // SAFETY: `body[..clen]` readable, `out[..clen]` writable (caller), possibly the
-        // same memory (in place); `info` points at live nonce/AAD/tag.
+        let p = ct.as_mut_ptr();
+        // SAFETY: in-place AEAD over `ct` (input = output, same length); `info` points
+        // at live nonce/AAD/tag buffers; the key handle is live.
         let status = unsafe {
             BCryptDecrypt(
                 self.key.0,
-                input,
+                p,
                 clen as u32,
                 (&raw const info).cast(),
                 null_mut(),
                 0,
-                out,
+                p,
                 clen as u32,
                 &raw mut done,
                 0,
@@ -651,39 +634,20 @@ impl Protect {
             return Err(Error::BadRecordMac);
         }
         nt(status)?;
-        // SAFETY: BCrypt wrote `clen` plaintext bytes at `out`.
-        let inner = unsafe { core::slice::from_raw_parts(out, clen) };
-        unpad(inner)
-    }
-
-    /// Open one whole protected record `rec` in place. Returns (inner content type,
-    /// content range within `rec`).
-    ///
-    /// # Errors
-    /// Framing ([`parse_header`], outer type ≠ 23, length mismatch), MAC, padding.
-    pub(crate) fn open_in_place(&mut self, rec: &mut [u8]) -> Result<(u8, Range<usize>), Error> {
-        let aad = Self::check(rec)?;
-        let clen = rec.len() - HEADER_LEN - TAG_LEN;
-        let (ct, tag) = rec[HEADER_LEN..].split_at_mut(clen);
-        let p = ct.as_mut_ptr();
-        let (ty, n) = self.open_raw(aad, p, clen, p, tag_of(tag))?;
+        let (ty, n) = unpad(ct)?;
         Ok((ty, HEADER_LEN..HEADER_LEN + n))
     }
 
-    /// Open one whole protected record `rec` straight into `out` (one copy fewer than
-    /// open-then-copy): `out` needs `rec.len() - HEADER_LEN - TAG_LEN` bytes (content +
-    /// type byte + padding). Returns (inner content type, content length at `out[..n]`).
+    /// Seal `data` as one record of type `ty` appended to `out`.
     ///
     /// # Errors
-    /// As [`Protect::open_in_place`]; short `out` → [`Error::RecordOverflow`].
-    pub(crate) fn open_into(&mut self, rec: &[u8], out: &mut [u8]) -> Result<(u8, usize), Error> {
-        let aad = Self::check(rec)?;
-        let clen = rec.len() - HEADER_LEN - TAG_LEN;
-        if out.len() < clen {
-            return Err(Error::RecordOverflow);
-        }
-        let (ct, tag) = rec[HEADER_LEN..].split_at(clen);
-        self.open_raw(aad, ct.as_ptr(), clen, out.as_mut_ptr(), tag_of(tag))
+    /// As [`Protect::seal_in_place`].
+    fn seal_to(&mut self, data: &[u8], ty: u8, out: &mut Vec<u8>) -> Result<(), Error> {
+        let at = out.len();
+        out.resize(at + HEADER_LEN + data.len() + SEAL_TRAILER, 0);
+        out[at + HEADER_LEN..at + HEADER_LEN + data.len()].copy_from_slice(data);
+        self.seal_in_place(&mut out[at..], data.len(), ty)?;
+        Ok(())
     }
 
     /// Validate `rec` as one protected record; returns its header (the AAD).
@@ -704,34 +668,6 @@ impl Protect {
 
 // ---------------------------------------------------------------------------------------
 // Established session.
-
-/// What [`Session13::open`] found at the front of the receive buffer.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub(crate) enum Read {
-    /// No whole record yet; at least `need` more bytes (the header may be incomplete).
-    Incomplete {
-        /// Bytes still missing (≥ 1).
-        need: usize,
-    },
-    /// Application data at `data` (within the buffer); drop `consumed` bytes after use.
-    Data {
-        /// Record length.
-        consumed: usize,
-        /// Plaintext range in the buffer passed to `open`.
-        data: Range<usize>,
-    },
-    /// A control record (ticket, key update, ignorable alert) was handled.
-    Control {
-        /// Record length.
-        consumed: usize,
-    },
-    /// The peer sent `close_notify`: no more data.
-    Closed {
-        /// Record length.
-        consumed: usize,
-    },
-}
 
 /// Feeds post-handshake handshake messages (tickets) back to the TLS stack.
 pub(crate) trait TicketSink {
@@ -766,94 +702,50 @@ impl<T: TicketSink> Session13<T> {
         }
     }
 
-    /// Send-side protection (for zero-copy [`Protect::seal_in_place`] into the caller's
-    /// buffer; call [`Session13::pre_seal`] first).
-    pub(crate) fn tx(&mut self) -> &mut Protect {
-        &mut self.tx
-    }
-
-    /// Records owed before the next application record (a `KeyUpdate` reply or a
-    /// limit-driven rekey) are appended to `out`.
-    ///
-    /// # Errors
-    /// `BCrypt` failure / sequence exhaustion.
-    pub(crate) fn pre_seal(&mut self, out: &mut Vec<u8>) -> Result<(), Error> {
-        if self.reply_update || self.tx.seq() >= REKEY_AFTER {
-            // KeyUpdate(update_not_requested) under the old key, then rotate.
-            self.reply_update = false;
-            self.seal_record(&[msg::KEY_UPDATE, 0, 0, 1, 0], content::HANDSHAKE, out)?;
-            self.tx.update()?;
-        }
-        Ok(())
-    }
-
-    /// Seal `data` as application records (≤ 2^14 each) appended to `out`.
-    ///
-    /// # Errors
-    /// `BCrypt` failure / sequence exhaustion.
-    pub(crate) fn seal(&mut self, data: &[u8], out: &mut Vec<u8>) -> Result<(), Error> {
-        self.pre_seal(out)?;
-        let records = data.len().div_ceil(MAX_FRAGMENT).max(1);
-        out.reserve(data.len() + records * (HEADER_LEN + SEAL_TRAILER));
-        for chunk in data.chunks(MAX_FRAGMENT) {
-            self.seal_record(chunk, content::APP_DATA, out)?;
-        }
-        Ok(())
-    }
-
-    fn seal_record(&mut self, data: &[u8], ty: u8, out: &mut Vec<u8>) -> Result<(), Error> {
-        let at = out.len();
-        out.resize(at + HEADER_LEN + data.len() + SEAL_TRAILER, 0);
-        out[at + HEADER_LEN..at + HEADER_LEN + data.len()].copy_from_slice(data);
-        self.tx.seal_in_place(&mut out[at..], data.len(), ty)?;
-        Ok(())
-    }
-
     /// `close_notify` appended to `out`.
     ///
     /// # Errors
-    /// As [`Session13::seal`].
+    /// As [`Protect::seal_in_place`].
     pub(crate) fn close(&mut self, out: &mut Vec<u8>) -> Result<(), Error> {
-        self.seal_record(&[1, alert::CLOSE_NOTIFY], content::ALERT, out)
+        self.tx
+            .seal_to(&[1, alert::CLOSE_NOTIFY], content::ALERT, out)
     }
 
     /// The fatal alert for `err` (if it has one) appended to `out`; best effort.
     pub(crate) fn fail(&mut self, err: Error, out: &mut Vec<u8>) {
         if let Some(desc) = err.alert() {
-            let _ = self.seal_record(&[2, desc], content::ALERT, out);
+            let _ = self.tx.seal_to(&[2, desc], content::ALERT, out);
         }
     }
 
-    /// Open the record at the front of `buf` in place.
+    /// Open the record at the front of `buf` in place (post-handshake messages and
+    /// ignorable alerts come back as empty [`Open::Data`]).
     ///
     /// # Errors
     /// Framing, MAC, unexpected content, peer alert. The caller sends
     /// [`Session13::fail`] and closes.
-    pub(crate) fn open(&mut self, buf: &mut [u8]) -> Result<Read, Error> {
-        let consumed = match whole(buf)? {
-            Ok(n) => n,
-            Err(need) => return Ok(Read::Incomplete { need }),
+    pub(crate) fn open(&mut self, buf: &mut [u8]) -> Result<Open, Error> {
+        let Some(used) = record_len(buf)? else {
+            return Ok(Open::Incomplete);
         };
-        let (ty, data) = self.rx.open_in_place(&mut buf[..consumed])?;
-        self.dispatch(ty, &buf[data.clone()], consumed, data)
-    }
-
-    /// Open the record at the front of `buf` straight into `out` (no copy out of the
-    /// receive buffer); `Data.data` then indexes `out`. `Ok(None)`: `out` is shorter than
-    /// this record's plaintext; use [`Session13::open`].
-    ///
-    /// # Errors
-    /// As [`Session13::open`].
-    pub(crate) fn open_into(&mut self, buf: &[u8], out: &mut [u8]) -> Result<Option<Read>, Error> {
-        let consumed = match whole(buf)? {
-            Ok(n) => n,
-            Err(need) => return Ok(Some(Read::Incomplete { need })),
-        };
-        if out.len() + HEADER_LEN + TAG_LEN < consumed {
-            return Ok(None);
+        let (ty, plain) = self.rx.open_in_place(&mut buf[..used])?;
+        let content = &buf[plain.clone()];
+        if ty != content::HANDSHAKE && !self.hs.is_empty() {
+            // A handshake message may not be interleaved with other types (RFC 8446 §5.1).
+            return Err(Error::UnexpectedMessage);
         }
-        let (ty, n) = self.rx.open_into(&buf[..consumed], out)?;
-        self.dispatch(ty, &out[..n], consumed, 0..n).map(Some)
+        match ty {
+            content::APP_DATA => return Ok(Open::Data { used, plain }),
+            content::ALERT => match *content {
+                [_, alert::CLOSE_NOTIFY] => return Ok(Open::Closed),
+                [_, alert::USER_CANCELED] => {}
+                [_, desc] => return Err(Error::PeerAlert(desc)),
+                _ => return Err(Error::Decode),
+            },
+            _ if content.is_empty() => return Err(Error::UnexpectedMessage),
+            _ => self.handshake(content)?,
+        }
+        Ok(Open::Data { used, plain: 0..0 })
     }
 
     /// The ticket sink (for `Session13<Context>`: the `SChannel` context, to query).
@@ -862,7 +754,7 @@ impl<T: TicketSink> Session13<T> {
     }
 
     /// Seal one application record in place, like [`Protect::seal_in_place`], but if a
-    /// `KeyUpdate` is owed (peer request, [`Session13::rekey`], or the AES-GCM record
+    /// `KeyUpdate` is owed (peer request or the AES-GCM record
     /// limit) it goes first, in the same buffer: `rec` then needs [`KEY_UPDATE_LEN`] more
     /// bytes, and the result is `[KeyUpdate record][data record]`. Returns the length.
     ///
@@ -885,40 +777,6 @@ impl<T: TicketSink> Session13<T> {
             .tx
             .seal_in_place(&mut rec[KEY_UPDATE_LEN..], len, content::APP_DATA)?;
         Ok(KEY_UPDATE_LEN + n)
-    }
-
-    /// Ask for a fresh sending key: a `KeyUpdate` precedes our next record.
-    pub(crate) fn rekey(&mut self) {
-        self.reply_update = true;
-    }
-
-    fn dispatch(
-        &mut self,
-        ty: u8,
-        content: &[u8],
-        consumed: usize,
-        data: Range<usize>,
-    ) -> Result<Read, Error> {
-        if ty != content::HANDSHAKE && !self.hs.is_empty() {
-            // A handshake message may not be interleaved with other types (RFC 8446 §5.1).
-            return Err(Error::UnexpectedMessage);
-        }
-        match ty {
-            content::APP_DATA => Ok(Read::Data { consumed, data }),
-            content::ALERT => match *content {
-                [_, alert::CLOSE_NOTIFY] => Ok(Read::Closed { consumed }),
-                [_, alert::USER_CANCELED] => Ok(Read::Control { consumed }),
-                [_, desc] => Err(Error::PeerAlert(desc)),
-                _ => Err(Error::Decode),
-            },
-            _ => {
-                if content.is_empty() {
-                    return Err(Error::UnexpectedMessage);
-                }
-                self.handshake(content)?;
-                Ok(Read::Control { consumed })
-            }
-        }
     }
 
     /// Post-handshake messages: tickets go to the sink, `KeyUpdate` is applied (a key
@@ -1503,19 +1361,12 @@ impl Client13 {
         if !protected.is_empty() {
             let tx = self.tx.as_mut().ok_or(Error::UnexpectedMessage)?;
             for chunk in protected.chunks(MAX_FRAGMENT) {
-                let at = out.len();
-                out.resize(at + HEADER_LEN + chunk.len() + SEAL_TRAILER, 0);
-                out[at + HEADER_LEN..at + HEADER_LEN + chunk.len()].copy_from_slice(chunk);
-                tx.seal_in_place(&mut out[at..], chunk.len(), content::HANDSHAKE)?;
+                tx.seal_to(chunk, content::HANDSHAKE, out)?;
             }
         }
         if let Some([_, desc]) = r.alert {
-            let rec = [2, desc];
             if let Some(tx) = self.tx.as_mut() {
-                let at = out.len();
-                out.resize(at + HEADER_LEN + 2 + SEAL_TRAILER, 0);
-                out[at + HEADER_LEN..at + HEADER_LEN + 2].copy_from_slice(&rec);
-                tx.seal_in_place(&mut out[at..], 2, content::ALERT)?;
+                tx.seal_to(&[2, desc], content::ALERT, out)?;
             } else {
                 out.extend_from_slice(&[content::ALERT, 3, 3, 0, 2, 2, desc]);
             }
@@ -1525,7 +1376,7 @@ impl Client13 {
 }
 
 // ---------------------------------------------------------------------------------------
-// Option A's record seam (`native/tls.rs`).
+// The record seam (`native/tls.rs`).
 
 /// `Session13` behind `tls::Record`. A due `KeyUpdate` rides in the trailer room of the
 /// next sealed record, so it is ordered exactly before that record on the wire (no reply
@@ -1547,25 +1398,12 @@ impl<T: TicketSink + Send> super::tls::Record for Session13<T> {
         &mut self,
         buf: &mut [u8],
         reply: &mut Vec<u8>,
-    ) -> Result<super::tls::Open, crate::error::NetError> {
-        use super::tls::Open;
-        match Session13::open(self, buf) {
-            Ok(Read::Incomplete { .. }) => Ok(Open::Incomplete),
-            Ok(Read::Data { consumed, data }) => Ok(Open::Data {
-                used: consumed,
-                plain: data,
-            }),
-            Ok(Read::Control { consumed }) => Ok(Open::Data {
-                used: consumed,
-                plain: 0..0,
-            }),
-            Ok(Read::Closed { .. }) => Ok(Open::Closed),
-            Err(e) => {
-                // The fatal alert goes out with whatever the caller sends next.
-                self.fail(e, reply);
-                Err(net_error(e))
-            }
-        }
+    ) -> Result<Open, crate::error::NetError> {
+        Session13::open(self, buf).map_err(|e| {
+            // The fatal alert goes out with whatever the caller sends next.
+            self.fail(e, reply);
+            net_error(e)
+        })
     }
 
     fn close_notify(&mut self, out: &mut Vec<u8>) {
@@ -1582,8 +1420,8 @@ fn net_error(e: Error) -> crate::error::NetError {
 #[cfg(test)]
 mod tests {
     use super::{
-        Error, HEADER_LEN, Header, KEY_UPDATE_LEN, MAX_CIPHERTEXT, MAX_FRAGMENT, Protect, Read,
-        SEAL_TRAILER, Session13, Suite, TAG_LEN, TicketSink, content, hkdf_expand_label, nonce,
+        Error, HEADER_LEN, Header, KEY_UPDATE_LEN, MAX_CIPHERTEXT, MAX_FRAGMENT, Open, Protect,
+        SEAL_TRAILER, Session13, Suite, TicketSink, content, hkdf_expand_label, nonce,
         parse_header, record_len, unpad,
     };
 
@@ -1713,7 +1551,7 @@ mod tests {
     }
 
     #[test]
-    fn rfc8448_open_in_place_and_into() {
+    fn rfc8448_open_in_place() {
         let mut s_ap = protect(S_AP);
         let mut nst = hex(S_NST);
         let (ty, r) = s_ap.open_in_place(&mut nst).expect("ticket");
@@ -1722,11 +1560,10 @@ mod tests {
             (content::HANDSHAKE, 205, 4),
             "ticket"
         );
-        let rec = hex(S_DATA);
-        let mut out = vec![0u8; rec.len() - HEADER_LEN - TAG_LEN];
-        let (ty, n) = s_ap.open_into(&rec, &mut out).expect("data");
+        let mut rec = hex(S_DATA);
+        let (ty, r) = s_ap.open_in_place(&mut rec).expect("data");
         assert_eq!(
-            (ty, &out[..n]),
+            (ty, &rec[r]),
             (content::APP_DATA, &hex(PAYLOAD)[..]),
             "data"
         );
@@ -1908,19 +1745,13 @@ mod tests {
             buf.extend_from_slice(piece);
             loop {
                 match session.open(&mut buf).expect("open") {
-                    Read::Incomplete { need } => {
-                        assert!(need >= 1, "need");
-                        break;
+                    Open::Incomplete => break,
+                    Open::Data { used, plain } => {
+                        data.extend_from_slice(&buf[plain]);
+                        buf.drain(..used);
                     }
-                    Read::Data { consumed, data: r } => {
-                        data.extend_from_slice(&buf[r]);
-                        buf.drain(..consumed);
-                    }
-                    Read::Control { consumed } => {
-                        buf.drain(..consumed);
-                    }
-                    Read::Closed { consumed } => {
-                        buf.drain(..consumed);
+                    Open::Closed => {
+                        buf.drain(..record_len(&buf).expect("frame").expect("whole"));
                         closed = true;
                     }
                 }
@@ -1957,8 +1788,9 @@ mod tests {
             );
             assert_eq!(session.sink.0, [ticket.to_vec()], "ticket reassembled");
             // We owe a KeyUpdate: it precedes our next data record, then the key rotates.
-            let mut out = Vec::new();
-            session.seal(b"ping", &mut out).expect("seal");
+            let mut out = vec![0; KEY_UPDATE_LEN + HEADER_LEN + 4 + SEAL_TRAILER];
+            out[HEADER_LEN..HEADER_LEN + 4].copy_from_slice(b"ping");
+            assert_eq!(session.seal_one(&mut out, 4), Ok(out.len()), "seal");
             let mut me = protect(C_AP);
             let n = record_len(&out).expect("frame").expect("whole");
             let (ty, r) = me.open_in_place(&mut out[..n]).expect("key update");
@@ -1986,7 +1818,7 @@ mod tests {
             Ok(plain_rec.len()),
             "no update due"
         );
-        session.rekey();
+        session.reply_update = true;
         let mut rec = vec![0; KEY_UPDATE_LEN + HEADER_LEN + 4 + SEAL_TRAILER];
         rec[HEADER_LEN..HEADER_LEN + 4].copy_from_slice(b"ping");
         assert_eq!(
@@ -2009,37 +1841,11 @@ mod tests {
         let (ty, r) = me.open_in_place(data).expect("data");
         assert_eq!((ty, &data[r]), (content::APP_DATA, &b"ping"[..]), "new key");
         let mut short = vec![0; HEADER_LEN + 4 + SEAL_TRAILER];
-        session.rekey();
+        session.reply_update = true;
         assert_eq!(
             session.seal_one(&mut short, 4),
             Err(Error::RecordOverflow),
             "no room"
-        );
-    }
-
-    #[test]
-    fn session_open_into_caller_buffer() {
-        let (mut session, mut peer, _) = pair();
-        let mut wire = seal(&mut peer, &[4, 0, 0, 1, 7], content::HANDSHAKE);
-        wire.extend_from_slice(&seal(&mut peer, b"abcdef", content::APP_DATA));
-        let mut small = [0u8; 2];
-        let mut out = vec![0u8; MAX_FRAGMENT + 256];
-        let n = record_len(&wire).expect("frame").expect("whole");
-        assert_eq!(session.open_into(&wire, &mut small), Ok(None), "too small");
-        assert_eq!(
-            session.open_into(&wire, &mut out),
-            Ok(Some(Read::Control { consumed: n })),
-            "ticket"
-        );
-        assert_eq!(session.sink.0, [vec![4, 0, 0, 1, 7]], "ticket to sink");
-        let Ok(Some(Read::Data { consumed, data })) = session.open_into(&wire[n..], &mut out)
-        else {
-            panic!("data");
-        };
-        assert_eq!(
-            (consumed, &out[data]),
-            (wire.len() - n, &b"abcdef"[..]),
-            "into out"
         );
     }
 

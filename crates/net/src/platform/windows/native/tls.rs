@@ -13,9 +13,9 @@
 //!   over caller buffers. [`Sspi`] implements it with `EncryptMessage` /
 //!   `DecryptMessage` and handles post-handshake messages (TLS 1.3
 //!   `NewSessionTicket` / `KeyUpdate`, `SEC_I_RENEGOTIATE`) and
-//!   `close_notify` (`SEC_I_CONTEXT_EXPIRED`). Another implementation
-//!   (e.g. a `BCrypt` AES-GCM layer keyed from the session's traffic secrets)
-//!   plugs in at [`record_layer`]; nothing else changes.
+//!   `close_notify` (`SEC_I_CONTEXT_EXPIRED`). With the `bcrypt-records`
+//!   feature, `handshake_bcrypt` yields the other implementation: `BCrypt`
+//!   AEAD keyed from the TLS 1.3 traffic secrets.
 //!
 //! One [`Credential`] per client, so `SChannel`'s session cache (which
 //! hangs off the credential handle) resumes sessions across connections.
@@ -34,6 +34,7 @@ use windows_sys::Win32::Security::Credentials::SecHandle;
 use windows_sys::Win32::Security::Cryptography as cr;
 use windows_sys::core::HRESULT;
 
+use super::super::ffi::wide;
 use super::tcp::Socket;
 use crate::error::NetError;
 
@@ -89,12 +90,6 @@ pub(crate) trait Record: Send {
 
     /// Append a sealed `close_notify` alert to `out` (best effort).
     fn close_notify(&mut self, out: &mut Vec<u8>);
-}
-
-/// The record layer for a freshly established session. Alternative layers
-/// are selected here.
-pub(crate) fn record_layer(session: Session) -> Box<dyn Record> {
-    Box::new(Sspi::new(session))
 }
 
 // ——————————————————————————————— credentials ———————————————————————————————
@@ -424,7 +419,7 @@ pub(crate) async fn handshake(
     host: &str,
     offer: Alpn,
 ) -> Result<(Session, Vec<u8>), NetError> {
-    let target: Box<[u16]> = host.encode_utf16().chain([0]).collect();
+    let target: Box<[u16]> = wide(host).into();
     let mut out = Vec::new();
     let alpn: &[u8] = alpn_offer(offer);
     let mut ctx = Pending(SecHandle::default());
@@ -598,7 +593,7 @@ pub(crate) fn verify_peer(ctx: &SecHandle, host: &str) -> Result<(), NetError> {
         )));
     }
     let chain = Chain(chain);
-    let mut name: Vec<u16> = host.encode_utf16().chain([0]).collect();
+    let mut name = wide(host);
     let mut extra = cr::HTTPSPolicyCallbackData {
         dwAuthType: cr::AUTHTYPE_SERVER,
         pwszServerName: name.as_mut_ptr(),
@@ -643,10 +638,11 @@ fn tls_error(api: &str, s: HRESULT) -> NetError {
     NetError::Tls(format!("{api}: {}", std::io::Error::from_raw_os_error(s)))
 }
 
-/// Option B: TLS 1.3 handshake in `SChannel` message mode with the `BCrypt`
-/// AEAD record layer ([`super::record_bcrypt`]). `Ok(None)`: the server
-/// cannot do it (TLS 1.2, or a build without message mode) and the caller
-/// reconnects through [`handshake`].
+/// `BCrypt` records: TLS 1.3 handshake in `SChannel` message mode with the
+/// `BCrypt` AEAD record layer ([`super::record_bcrypt`]). `Ok(None)`: the
+/// server cannot do it (TLS 1.2, or a build without message mode) and the
+/// caller reconnects through [`handshake`] (SSPI records).
+#[cfg(feature = "bcrypt-records")]
 pub(crate) async fn handshake_bcrypt(
     sock: &Socket,
     cred: &Arc<Credential>,
@@ -701,7 +697,7 @@ pub(crate) async fn handshake_bcrypt(
 
 // ————————————————————————————— SChannel records —————————————————————————————
 
-/// `EncryptMessage` / `DecryptMessage` record layer.
+/// SSPI records: the `EncryptMessage` / `DecryptMessage` record layer.
 #[derive(Debug)]
 pub(crate) struct Sspi {
     session: Session,
