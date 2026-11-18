@@ -122,7 +122,7 @@ fn main() {
     // Self-signed loopback cert: verification skipped by every system.
     let builder = net::Client::builder()
         .proxy(net::ProxyOptions::None)
-        .insecure_skip_verify(true);
+        .accept_invalid_certs(true);
     let client = builder.build().expect("client");
     if args.scenario.starts_with("agent") {
         let agent = Agent(&client);

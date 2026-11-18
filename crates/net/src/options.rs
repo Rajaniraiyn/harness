@@ -66,9 +66,12 @@ pub enum Autologon {
 /// Session-level options shared by every request on a [`crate::Client`].
 #[derive(Debug, Clone)]
 #[non_exhaustive]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "independent on/off knobs mirroring OS options"
+#[cfg_attr(
+    any(target_vendor = "apple", test, net_test_tls),
+    expect(
+        clippy::struct_excessive_bools,
+        reason = "independent on/off knobs mirroring OS options"
+    )
 )]
 pub struct ClientOptions {
     /// Prefix for request URLs without a scheme.
@@ -104,8 +107,11 @@ pub struct ClientOptions {
     /// one fails the socket with [`crate::NetError::BodyLimit`] (close 1009)
     /// before the receive buffer grows past it.
     pub max_ws_message: u64,
-    /// Skip TLS verification (explicit escape hatch).
-    pub insecure_skip_verify: bool,
+    /// Accept any server certificate. Exists only in this crate's tests
+    /// and builds with `--cfg net_test_tls` (local self-signed servers):
+    /// shipping builds cannot turn verification off.
+    #[cfg(any(test, net_test_tls))]
+    pub accept_invalid_certs: bool,
     /// Scheduling class for transfer threads / queues.
     pub network_qos: qos::Qos,
     /// Use networks the OS reports as expensive: Apple cellular / personal
@@ -162,7 +168,8 @@ impl Default for ClientOptions {
             alt_svc_dir: None,
             max_connections_per_host: None,
             max_ws_message: 16 << 20,
-            insecure_skip_verify: false,
+            #[cfg(any(test, net_test_tls))]
+            accept_invalid_certs: false,
             network_qos: qos::Qos::Utility,
             allows_expensive: true,
             allows_constrained: None,
@@ -248,8 +255,6 @@ setters!(ClientOptions {
     max_connections_per_host: NonZeroUsize => Some,
     /// WebSocket message cap.
     max_ws_message: u64,
-    /// Skip TLS verification.
-    insecure_skip_verify: bool,
     /// Transfer QoS.
     network_qos: qos::Qos,
     /// Expensive-network access.
@@ -428,5 +433,28 @@ mod tests {
                 constrained: true
             }
         );
+    }
+}
+
+#[cfg(any(test, net_test_tls))]
+setters!(ClientOptions {
+    /// Accept any server certificate (test servers only).
+    accept_invalid_certs: bool,
+});
+
+impl ClientOptions {
+    /// Whether certificate verification is off: `false` and constant in
+    /// shipping builds, so every backend's skip path is compiled out.
+    #[cfg(not(target_os = "android"))]
+    #[cfg_attr(
+        not(any(test, net_test_tls)),
+        expect(clippy::unused_self, reason = "constant in shipping builds")
+    )]
+    #[must_use]
+    pub(crate) const fn accepts_invalid_certs(&self) -> bool {
+        #[cfg(any(test, net_test_tls))]
+        return self.accept_invalid_certs;
+        #[cfg(not(any(test, net_test_tls)))]
+        false
     }
 }

@@ -1,0 +1,5 @@
+# The bench's local TLS servers use self-signed certificates; only this cfg
+# compiles in `net::ClientOptions::accept_invalid_certs` (shipping builds
+# cannot skip verification).
+[build]
+rustflags = ["--cfg", "net_test_tls"]

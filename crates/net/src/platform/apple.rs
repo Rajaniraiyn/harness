@@ -87,7 +87,7 @@ struct DelegateIvars {
     pending: Mutex<HashMap<usize, Arc<PendingHttp>>>,
     /// WebSocket tasks awaiting `didOpenWithProtocol` (or failure).
     opening: Mutex<HashMap<usize, oneshot::Sender<()>>>,
-    insecure_skip_verify: bool,
+    accept_invalid_certs: bool,
 }
 
 impl DelegateIvars {
@@ -128,7 +128,7 @@ define_class!(
             let is_server_trust = space
                 .authenticationMethod()
                 .isEqual(Some(server_trust as &AnyObject));
-            if self.ivars().insecure_skip_verify && is_server_trust {
+            if self.ivars().accept_invalid_certs && is_server_trust {
                 // credentialForTrust: / serverTrust are Security-gated in objc2;
                 // call via msg_send so we don't pull in the Security crate.
                 // SAFETY: `serverTrust` returns a SecTrustRef (+0) for server-trust challenges.
@@ -293,7 +293,7 @@ impl SessionDelegate {
         let this = Self::alloc().set_ivars(DelegateIvars {
             pending: Mutex::new(HashMap::new()),
             opening: Mutex::new(HashMap::new()),
-            insecure_skip_verify: options.insecure_skip_verify,
+            accept_invalid_certs: options.accepts_invalid_certs(),
         });
         // SAFETY: NSObject's designated initialiser on a freshly allocated instance.
         unsafe { msg_send![super(this), init] }

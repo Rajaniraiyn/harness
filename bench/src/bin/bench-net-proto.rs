@@ -53,7 +53,7 @@ fn main() {
     let runtime = rt::Runtime::new();
     let mut builder = net::Client::builder()
         .proxy(net::ProxyOptions::None)
-        .insecure_skip_verify(true);
+        .accept_invalid_certs(true);
     // The Windows stack is net's `winsock-transport` cargo feature: `bench-net-proto` is
     // WinHTTP, `netvar/`'s `bench-net-proto-winsock` the Winsock transport.
     builder = match args.flavor.as_str() {

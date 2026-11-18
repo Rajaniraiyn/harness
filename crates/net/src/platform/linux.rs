@@ -1807,7 +1807,7 @@ impl PlatformClient {
 
     /// Options shared by HTTP transfers and WebSocket upgrades.
     fn common(&self, e: &Easy, req: &Prepared) -> Result<(), NetError> {
-        if self.options.insecure_skip_verify {
+        if self.options.accepts_invalid_certs() {
             e.long(CURLOPT_SSL_VERIFYPEER, 0)?;
             e.long(CURLOPT_SSL_VERIFYHOST, 0)?;
         }

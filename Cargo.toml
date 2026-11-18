@@ -14,7 +14,7 @@ rust-version = "1.100"
 # BeautifulRust lints (github.com/morganlinton/BeautifulRust/lints), adapted:
 # FFI-heavy crates keep `as` casts (reviewed at each call site).
 unsafe_op_in_unsafe_fn = "forbid"
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)", "cfg(miri)"] }
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)", "cfg(miri)", "cfg(net_test_tls)"] }
 missing_debug_implementations = "warn"
 missing_docs = "warn"
 unreachable_pub = "warn"

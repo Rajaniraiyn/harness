@@ -328,7 +328,7 @@ fn enable_protocols(h: Hinternet, pref: HttpVersionPref) -> bool {
     h3
 }
 
-/// Security flags for `insecure_skip_verify`.
+/// Security flags for `accept_invalid_certs`.
 const INSECURE_FLAGS: u32 = wh::SECURITY_FLAG_IGNORE_UNKNOWN_CA
     | wh::SECURITY_FLAG_IGNORE_CERT_DATE_INVALID
     | wh::SECURITY_FLAG_IGNORE_CERT_CN_INVALID
@@ -450,7 +450,7 @@ fn configure(
             wh::WINHTTP_DISABLE_COOKIES,
         )?;
     }
-    if options.insecure_skip_verify {
+    if options.accepts_invalid_certs() {
         ffi::require(h, wh::WINHTTP_OPTION_SECURITY_FLAGS, INSECURE_FLAGS)?;
     }
     ffi::set_timeouts(h, req.timeouts.connect, req.timeouts.idle)?;

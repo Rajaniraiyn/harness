@@ -134,7 +134,7 @@ impl Shared {
     fn cred(&self) -> Result<&Arc<Credential>, NetError> {
         self.cred
             .get_or_init(|| {
-                Credential::new(if self.options.insecure_skip_verify {
+                Credential::new(if self.options.accepts_invalid_certs() {
                     tls::Verify::Skip
                 } else {
                     tls::Verify::Os

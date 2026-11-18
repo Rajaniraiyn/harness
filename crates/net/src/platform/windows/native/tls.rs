@@ -7,7 +7,7 @@
 //!   (`CertGetCertificateChain` + `CertVerifyCertificateChainPolicy(SSL)`
 //!   with the server name, no revocation check unless the OS policy forces
 //!   one; on `rt`'s blocking lane, as chain building may fetch) unless the
-//!   client opted into `insecure_skip_verify`. It yields an
+//!   client opted into `accept_invalid_certs`. It yields an
 //!   established [`Session`] (the `SChannel` context, ALPN, record sizes)
 //!   plus any bytes that arrived after the handshake.
 //! - **Record layer** — [`Sspi`] seals / opens records *in place* over
@@ -74,7 +74,7 @@ pub(crate) struct Credential {
 pub(crate) enum Verify {
     /// The OS chain + SSL policy (`WinHTTP`'s behaviour).
     Os,
-    /// `insecure_skip_verify`: none.
+    /// `accept_invalid_certs`: none.
     Skip,
 }
 
@@ -101,7 +101,7 @@ impl Drop for Credential {
 
 impl Credential {
     /// TLS 1.2+ client credential ([`Verify::Skip`] only for
-    /// `insecure_skip_verify`; validation is always manual: [`verify_peer`]).
+    /// `accept_invalid_certs`; validation is always manual: [`verify_peer`]).
     pub(crate) fn new(verify: Verify) -> Result<Self, NetError> {
         let mut tls = id::TLS_PARAMETERS {
             // Everything below TLS 1.2 (and DTLS) is off; the OS decides the rest.
