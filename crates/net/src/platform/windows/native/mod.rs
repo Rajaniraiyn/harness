@@ -25,10 +25,7 @@ mod h2;
 mod hpack;
 mod inflate;
 mod pool;
-#[expect(
-    dead_code,
-    reason = "option B's full API; the Record seam uses a subset"
-)]
+#[cfg(feature = "bcrypt-records")]
 mod record_bcrypt;
 mod stream;
 mod tcp;
