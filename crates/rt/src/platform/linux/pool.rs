@@ -3,11 +3,13 @@
 //! Algorithm: one shared injector per lane (a [`RunQueue`]: woken tasks
 //! before new ones), guarded by the same mutex as the sleep bookkeeping.
 //! Threads start on demand up to a ceiling and exit after `idle_timeout`
-//! above the floor. A push makes a syscall only when a worker is actually
-//! asleep (`wakeups < idle`); while every worker is busy it is one
-//! uncontended-ish lock. Async workers take [`Pace`]d batches and run each
-//! task as a worker turn (LIFO handoff, see `task`). Async tasks and blocking
-//! jobs use separate pools so blocking work never starves futures.
+//! above the floor. Pushes and pops wake (or start) a worker only when the
+//! queue asks for one ([`Ramp`]: async workers chain, blocking ones get one
+//! per job), and a wake makes a syscall only when a worker
+//! is actually asleep (`wakeups < idle`). Async workers take [`Pace`]d
+//! batches and run each task as a worker turn (LIFO handoff, see `task`).
+//! Async tasks and blocking jobs use separate pools so blocking work never
+//! starves futures.
 //!
 //! Power: workers at the floor block untimed; workers above it wait at most
 //! `idle_timeout` once, then exit — no periodic wakeups when idle, no
@@ -28,7 +30,7 @@ use std::time::Duration;
 use qos::Qos;
 
 use crate::platform::{Builder, Runnable, Scheduler};
-use crate::queue::{Origin, Pace, RunQueue};
+use crate::queue::{Origin, Pace, Ramp, RunQueue};
 
 const DEFAULT_IDLE: Duration = Duration::from_secs(10);
 const DEFAULT_BLOCKING_MAX: usize = 512;
@@ -121,6 +123,8 @@ struct State {
     idle: usize,
     /// Notifies sent but not yet consumed (`<= idle`).
     wakeups: usize,
+    /// Threads started that have not reached the queue yet.
+    spawning: usize,
     shutdown: bool,
 }
 
@@ -148,6 +152,19 @@ impl Pool {
             return;
         }
         s.queue.push(task, origin);
+        self.signal(s);
+    }
+
+    /// Wake a sleeper, else start a thread, if the queue wants one more
+    /// worker; releases the lock first.
+    fn signal(self: &Arc<Self>, mut s: MutexGuard<'_, State>) {
+        let ramp = match self.cfg.kind {
+            Kind::Async => Ramp::Chain,
+            Kind::Blocking => Ramp::PerJob,
+        };
+        if !s.queue.wants_consumer(s.wakeups + s.spawning, ramp) {
+            return;
+        }
         if s.wakeups < s.idle {
             // Same lock as the sleeper's queue check → no lost wakeup.
             s.wakeups += 1;
@@ -155,6 +172,7 @@ impl Pool {
             self.cvar.notify_one();
         } else if s.threads < self.cfg.max {
             s.threads += 1;
+            s.spawning += 1;
             drop(s);
             self.spawn_worker();
         }
@@ -175,22 +193,25 @@ impl Pool {
         if let Err(e) = spawned {
             let mut s = self.lock();
             s.threads -= 1;
+            s.spawning -= 1;
             // With no worker at all the queued task could never run.
             assert!(s.threads > 0, "rt: failed to spawn worker thread: {e}");
         }
     }
 
-    fn work(&self) {
+    fn work(self: &Arc<Self>) {
         let mut pace = Pace::new();
         let workers = match self.cfg.kind {
             Kind::Async => self.cfg.max,
             Kind::Blocking => usize::MAX, // a share of one
         };
         let mut s = self.lock();
+        s.spawning -= 1;
         loop {
             let batch = pace.take(&mut s.queue, workers);
             if batch[0].is_some() {
-                drop(s);
+                // Backlog left: chain the next worker.
+                self.signal(s);
                 let mut n = 0;
                 for task in batch.into_iter().flatten() {
                     n += 1;

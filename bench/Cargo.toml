@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
 publish = false
+default-run = "bench"
 description = "rt/net vs tokio/reqwest/ureq benchmark harness (one binary per system under test)"
 
 # Own workspace: excluded from the harness workspace so its deps and features never leak.
@@ -23,13 +24,22 @@ must_use_candidate = "allow"
 
 [dependencies]
 atomic-waker = "1"
+memchr = "2"
 futures-core = { version = "0.3", default-features = false }
 # Systems under test (each bin links only its own).
 rt = { path = "../crates/rt" }
 net = { path = "../crates/net" }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "time"] }
-reqwest = { version = "0.13", features = ["stream"] }
+# Optional so the `reqwest-native/` build (native-tls only) can reuse this lib without
+# unifying rustls back into its reqwest.
+reqwest = { version = "0.13", features = ["stream"], optional = true }
 ureq = "3"
+# Driver's HTTPS loopback server (self-signed cert generated at startup).
+rustls = { version = "0.23", default-features = false, features = ["std", "aws_lc_rs"] }
+rcgen = "0.14"
+
+[features]
+default = ["reqwest"]
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -37,6 +47,7 @@ libc = "0.2"
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
+    "Win32_Networking_WinHttp",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_ProcessStatus",
     "Win32_System_Threading",
@@ -53,3 +64,8 @@ panic = "abort"
 [[bin]]
 name = "bench"
 path = "src/main.rs"
+
+[[bin]]
+name = "bench-reqwest"
+path = "src/bin/bench-reqwest.rs"
+required-features = ["reqwest"]

@@ -1,7 +1,8 @@
 //! Lane run queue (Windows and Linux lanes): woken tasks run before newly
 //! spawned ones, so in-flight work (timer / I/O wakes) is not stuck behind a
 //! spawn backlog; every [`FRESH_INTERVAL`]th pop prefers a new task so a
-//! stream of wakes cannot starve spawns. [`Pace`] sizes a consumer's
+//! stream of wakes cannot starve spawns. [`RunQueue::wants_consumer`] paces
+//! how many consumers a backlog wakes and [`Pace`] sizes a consumer's
 //! batches. Pure data structures (plus one clock read per batch).
 
 use std::collections::VecDeque;
@@ -21,6 +22,17 @@ pub(crate) enum Origin {
     Woken,
     /// Newly spawned.
     Spawned,
+}
+
+/// How a backlog wakes consumers ([`RunQueue::wants_consumer`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Ramp {
+    /// Async lanes: one consumer on its way at a time, and each one that pops
+    /// with a backlog left asks again, so the pool grows only while a backlog
+    /// persists (a burst of tiny tasks doesn't wake every thread to contend).
+    Chain,
+    /// Blocking lanes: one per queued job, since each may block.
+    PerJob,
 }
 
 /// Two FIFOs: woken tasks, then new ones.
@@ -64,6 +76,16 @@ impl<T> RunQueue<T> {
         } else {
             self.woken.pop_front().or_else(|| self.fresh.pop_front())
         }
+    }
+
+    /// Whether to wake one more consumer, given `coming` already woken but not
+    /// yet popping, under `ramp`.
+    pub(crate) fn wants_consumer(&self, coming: usize, ramp: Ramp) -> bool {
+        let spread = match ramp {
+            Ramp::Chain => 1,
+            Ramp::PerJob => usize::MAX,
+        };
+        coming < self.len().min(spread)
     }
 
     /// A fair share for one of `workers` consumers: `len / workers + 1`, at
@@ -172,6 +194,19 @@ mod tests {
         for start in [0, 1, 59, 60, 61, u32::MAX] {
             checks::fresh_not_starved(start);
         }
+    }
+
+    #[test]
+    fn wake_ramp() {
+        let mut q = RunQueue::default();
+        assert!(!q.wants_consumer(0, Ramp::Chain), "empty");
+        for i in 0..3 {
+            q.push(i, Origin::Spawned);
+        }
+        assert!(q.wants_consumer(0, Ramp::Chain), "chain: one");
+        assert!(!q.wants_consumer(1, Ramp::Chain), "chain: one on its way at a time");
+        assert!(q.wants_consumer(2, Ramp::PerJob), "per job");
+        assert!(!q.wants_consumer(3, Ramp::PerJob), "capped by jobs");
     }
 
     #[test]

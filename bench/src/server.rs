@@ -1,28 +1,61 @@
-//! Local HTTP/1.1 keep-alive server (std only, thread per connection) so the
-//! net scenarios measure the client stack, not the network.
+//! Local HTTP/1.1 keep-alive server (thread per connection) so the net
+//! scenarios measure the client stack, not the network. Plaintext and TLS
+//! (rustls, in-memory self-signed cert; clients skip verification).
 //!
 //! `/small` 13 B, `/big` 10 MiB (Content-Length), `/sse` 100k events (chunked),
 //! `/ws` WebSocket echo (RFC 6455, unfragmented frames — what clients send).
+//! A request with `Connection: close` gets the same header back, then a close.
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
-use std::sync::OnceLock;
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::{Arc, OnceLock};
 
 use bench::{BIG_LEN, SMALL_BODY, SSE_EVENTS};
+use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 
-/// Bind `127.0.0.1:0`, serve in the background, return the base URL.
-pub(crate) fn start() -> String {
+/// Serve `http://` and `https://` on `127.0.0.1` in the background; returns both base URLs.
+pub(crate) fn start() -> (String, String) {
+    let tls = tls_config();
+    let http = listen(serve);
+    let https = listen(move |conn| {
+        let tls = rustls::ServerConnection::new(Arc::clone(&tls)).map_err(std::io::Error::other)?;
+        serve(rustls::StreamOwned::new(tls, conn))
+    });
+    (format!("http://{http}"), format!("https://{https}"))
+}
+
+/// Accept on an ephemeral port, one thread per connection running `f`.
+fn listen<F>(f: F) -> SocketAddr
+where
+    F: Fn(TcpStream) -> std::io::Result<()> + Clone + Send + 'static,
+{
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let addr = listener.local_addr().expect("addr");
     std::thread::spawn(move || {
         for conn in listener.incoming().flatten() {
+            let f = f.clone();
             std::thread::spawn(move || {
                 // Client hang-ups end the connection; nothing to report.
-                let _ = serve(conn);
+                let _ = conn.set_nodelay(true).and_then(|()| f(conn));
             });
         }
     });
-    format!("http://{addr}")
+    addr
+}
+
+/// Self-signed `127.0.0.1` / `localhost` cert; HTTP/1.1 only (no ALPN).
+fn tls_config() -> Arc<rustls::ServerConfig> {
+    let ck = rcgen::generate_simple_self_signed(["127.0.0.1".to_owned(), "localhost".to_owned()])
+        .expect("self-signed cert");
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(ck.signing_key.serialize_der()));
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("TLS versions")
+        .with_no_client_auth()
+        .with_single_cert(vec![ck.cert.der().clone()], key)
+        .expect("server cert");
+    Arc::new(config)
 }
 
 fn response(head: &str, body: &[u8]) -> Vec<u8> {
@@ -76,9 +109,7 @@ fn not_found() -> &'static [u8] {
 }
 
 /// Keep-alive loop: read a request head, write the canned response. GET only.
-fn serve(conn: TcpStream) -> std::io::Result<()> {
-    conn.set_nodelay(true)?;
-    let mut out = conn.try_clone()?;
+fn serve(conn: impl Read + Write) -> std::io::Result<()> {
     let mut reader = BufReader::new(conn);
     let mut line = String::new();
     loop {
@@ -108,10 +139,10 @@ fn serve(conn: TcpStream) -> std::io::Result<()> {
                 format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11").as_bytes(),
             ));
             write!(
-                out,
+                reader.get_mut(),
                 "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
             )?;
-            return ws_echo(&mut reader, &mut out);
+            return ws_echo(&mut reader);
         }
         let body = match path.split('?').next().unwrap_or("") {
             "/small" => small(),
@@ -119,15 +150,21 @@ fn serve(conn: TcpStream) -> std::io::Result<()> {
             "/sse" => sse(),
             _ => not_found(),
         };
-        out.write_all(body)?;
+        let out = reader.get_mut();
         if close {
-            return Ok(());
+            // Status line, then the header that tells the client not to reuse.
+            let eol = body.iter().position(|&b| b == b'\n').map_or(0, |i| i + 1);
+            let (status, rest) = body.split_at(eol);
+            out.write_all(&[status, b"Connection: close\r\n", rest].concat())?;
+            return out.flush();
         }
+        out.write_all(body)?;
+        out.flush()?;
     }
 }
 
 /// Echo frames until close: unmask client frames, answer pings, mirror close.
-fn ws_echo(r: &mut impl Read, out: &mut impl Write) -> std::io::Result<()> {
+fn ws_echo<S: Read + Write>(r: &mut BufReader<S>) -> std::io::Result<()> {
     let mut buf = Vec::new();
     loop {
         let mut h = [0u8; 2];
@@ -169,7 +206,8 @@ fn ws_echo(r: &mut impl Read, out: &mut impl Write) -> std::io::Result<()> {
             }
         }
         frame.extend_from_slice(&buf);
-        out.write_all(&frame)?;
+        r.get_mut().write_all(&frame)?;
+        r.get_mut().flush()?;
         if op == 0x8 {
             return Ok(());
         }

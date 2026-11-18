@@ -40,7 +40,7 @@ use windows_sys::Win32::System::Threading::{
 };
 
 use crate::platform::{Builder, Runnable, Scheduler};
-use crate::queue::{Origin, Pace, RunQueue};
+use crate::queue::{Origin, Pace, Ramp, RunQueue};
 
 /// How long a callback keeps draining before handing its thread back to the pool.
 const SLICE: Duration = Duration::from_millis(1);
@@ -236,18 +236,13 @@ impl Lane {
         }
     }
 
-    /// Whether queued work needs one more callback; if so, counts it.
-    ///
-    /// Async: one callback on its way at a time, and each one that finds work
-    /// left asks for the next — the pool ramps up only while a backlog
-    /// persists, so short bursts don't wake every thread. Blocking: one per
-    /// queued job, since each may block.
+    /// Whether queued work needs one more callback ([`Ramp`]); if so, counts it.
     fn claim_submit(&self, q: &mut Queue) -> bool {
-        let spread = match self.kind {
-            LaneKind::Async => 1,
-            LaneKind::Blocking => usize::MAX,
+        let ramp = match self.kind {
+            LaneKind::Async => Ramp::Chain,
+            LaneKind::Blocking => Ramp::PerJob,
         };
-        let want = q.starting < q.tasks.len().min(spread) && q.live < self.parallel;
+        let want = q.tasks.wants_consumer(q.starting, ramp) && q.live < self.parallel;
         if want {
             q.starting += 1;
             q.live += 1;

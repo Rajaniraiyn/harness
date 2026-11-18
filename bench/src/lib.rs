@@ -40,6 +40,8 @@ pub struct Sizes {
     pub big: usize,
     /// WebSocket echo round trips ([`WS_MSG`]).
     pub ws: usize,
+    /// Small GETs, each on a new connection (`Connection: close`).
+    pub handshake: usize,
 }
 
 impl Sizes {
@@ -60,6 +62,7 @@ impl Sizes {
             conc: n(20_000),
             big: n(10),
             ws: n(20_000),
+            handshake: n(1_000),
         }
     }
 }
@@ -76,7 +79,8 @@ pub fn idle_window() -> Duration {
 /// Child command line: `<scenario> [base-url]`.
 #[derive(Debug)]
 pub struct Args {
-    /// Scenario name.
+    /// Scenario name, `tls_` prefix stripped: the driver passes the `https://`
+    /// base for those and the child runs the same scenario over it.
     pub scenario: String,
     /// Server base URL (net scenarios) or extra argument.
     pub arg: String,
@@ -86,11 +90,24 @@ impl Args {
     /// Parse `std::env::args`.
     pub fn parse() -> Self {
         let mut it = std::env::args().skip(1);
+        let scenario = it.next().unwrap_or_default();
         Self {
-            scenario: it.next().unwrap_or_default(),
+            scenario: scenario
+                .strip_prefix("tls_")
+                .unwrap_or(&scenario)
+                .to_owned(),
             arg: it.next().unwrap_or_default(),
         }
     }
+}
+
+/// Header pair that forces a new connection per request (`handshake`).
+pub const CLOSE: (&str, &str) = ("connection", "close");
+
+/// `cold`: report `main_ms`, the time from `main` (`t0`) to the first body done.
+pub fn report_cold(t0: Instant, body_len: usize) {
+    assert_eq!(body_len, SMALL_BODY.len(), "short body");
+    report("main_ms", t0.elapsed().as_secs_f64() * 1e3);
 }
 
 /// Print one metric line of the child → driver protocol.
@@ -252,27 +269,64 @@ impl Signal {
     }
 }
 
-/// Minimal SSE framing for the baselines (counts blank-line-terminated events
-/// across chunk boundaries; no field parsing — a lower bound on their cost).
+/// Minimal SSE parser shared by the baselines, field-for-field with net's:
+/// LF / CRLF lines, `:` comments, one optional space after `field:`, `data`
+/// lines joined with `\n`, `event` reset and `id` kept across dispatches; a
+/// blank line dispatches when data is non-empty. Buffers are reused.
 #[derive(Debug, Default)]
-pub struct SseCounter {
-    prev_newline: bool,
-    /// Events seen.
+pub struct SseParser {
+    line: Vec<u8>,
+    data: Vec<u8>,
+    event: Vec<u8>,
+    id: Vec<u8>,
+    /// Events dispatched.
     pub events: usize,
 }
 
-impl SseCounter {
-    /// Feed one body chunk.
-    pub fn feed(&mut self, chunk: &[u8]) {
-        for &b in chunk {
-            if b == b'\n' {
-                if self.prev_newline {
-                    self.events += 1;
-                }
-                self.prev_newline = true;
-            } else if b != b'\r' {
-                self.prev_newline = false;
+impl SseParser {
+    /// Feed one body chunk, dispatching every complete event.
+    pub fn feed(&mut self, mut chunk: &[u8]) {
+        while let Some(i) = memchr::memchr(b'\n', chunk) {
+            if self.line.is_empty() {
+                self.on_line(&chunk[..i]);
+            } else {
+                let mut line = std::mem::take(&mut self.line);
+                line.extend_from_slice(&chunk[..i]);
+                self.on_line(&line);
+                line.clear();
+                self.line = line;
             }
+            chunk = &chunk[i + 1..];
+        }
+        self.line.extend_from_slice(chunk);
+    }
+
+    fn on_line(&mut self, line: &[u8]) {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if line.is_empty() {
+            if !self.data.is_empty() {
+                self.data.pop(); // the last data line's `\n`
+                std::hint::black_box((&self.event, &self.id, &self.data));
+                self.events += 1;
+            }
+            self.data.clear();
+            self.event.clear();
+            return;
+        }
+        let (field, value) = match memchr::memchr(b':', line) {
+            Some(0) => return,
+            Some(i) => (&line[..i], &line[i + 1..]),
+            None => (line, &[][..]),
+        };
+        let value = value.strip_prefix(b" ").unwrap_or(value);
+        match field {
+            b"data" => {
+                self.data.extend_from_slice(value);
+                self.data.push(b'\n');
+            }
+            b"event" => value.clone_into(&mut self.event),
+            b"id" if !value.contains(&0) => value.clone_into(&mut self.id),
+            _ => {}
         }
     }
 }
