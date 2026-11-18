@@ -16,12 +16,13 @@
 //! creation with `Unsupported` instead of silently negotiating h2. `Http2`
 //! cannot stop `CFNetwork`'s own Alt-Svc discovery from using h3 either.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
-use block2::{Block, RcBlock};
+use block2::{Block, RcBlock, StackBlock};
 use bytes::Bytes;
 use http::{HeaderMap, Method, Uri};
 use objc2::ClassType;
@@ -718,25 +719,27 @@ fn parse_response(response: &NSURLResponse) -> Result<Head, NetError> {
     // SAFETY: HTTP header dictionaries have NSString keys (values checked below).
     let typed: &NSDictionary<NSString, AnyObject> =
         unsafe { &*(std::ptr::from_ref(&*dict).cast()) };
-    // SAFETY: `allHeaderFields` is an immutable snapshot; nothing mutates it here.
-    let (keys, values) = unsafe { typed.to_vecs_unchecked() };
-    let mut headers = HeaderMap::with_capacity(keys.len());
-    // Borrow the UTF-8 bytes instead of allocating two `String`s per header.
+    let headers = RefCell::new(HeaderMap::with_capacity(typed.count()));
     autoreleasepool(|pool| {
-        for (key, val) in keys.into_iter().zip(values) {
+        let append = StackBlock::new(|key: NonNull<NSString>, val: NonNull<AnyObject>, _| {
+            // SAFETY: Foundation keeps the key live during the callback.
+            let key = unsafe { key.as_ref() };
+            // SAFETY: Foundation keeps the value live during the callback.
+            let val = unsafe { val.as_ref() };
             if let Some(val) = val.downcast_ref::<NSString>() {
                 // SAFETY: the `&str`s are used only inside this pool.
                 let k = unsafe { key.to_str(pool) };
                 // SAFETY: as above.
                 let v = unsafe { val.to_str(pool) };
-                try_append_header_bytes(&mut headers, k.as_bytes(), v.as_bytes());
+                try_append_header_bytes(&mut headers.borrow_mut(), k.as_bytes(), v.as_bytes());
             }
-        }
+        });
+        typed.enumerateKeysAndObjectsUsingBlock(&append);
     });
     let status = u16::try_from(http.statusCode()).unwrap_or(0);
     // The negotiated protocol is public only through task metrics, after
     // the body (`did_finish_metrics` → `ChunkSender::set_version`).
-    Head::new(status, headers, None)
+    Head::new(status, headers.into_inner(), None)
 }
 
 /// `NSURLSessionTaskTransactionMetrics.networkProtocolName` (ALPN ids).
