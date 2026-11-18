@@ -519,28 +519,23 @@ pub(super) fn set_callback(h: Hinternet, cb: StatusCallback, flags: u32) -> Resu
     }
 }
 
-/// Connect budget when none is given: `WinHTTP`'s own default (curl's
-/// backend uses the same 60 s), so a dead route fails alike everywhere.
-const DEFAULT_CONNECT_MS: i32 = 60_000;
-
 /// Millisecond timeout; `None` → `0`, `WinHTTP`'s "infinite".
 fn timeout_ms(t: Option<Duration>) -> i32 {
     // A zero duration would read as infinite: clamp it to 1 ms.
     t.map_or(0, |t| t.as_millis().clamp(1, i32::MAX as u128) as i32)
 }
 
-/// Native per-phase timeouts. `connect` bounds resolve and connect (`None`
-/// = [`DEFAULT_CONNECT_MS`]); TLS rides on the send / receive timeouts, so
+/// Native per-phase timeouts. `connect` bounds resolve and connect; TLS rides on the send / receive timeouts, so
 /// `idle` also bounds the handshake, every send (a stalled upload) and the
 /// whole response head (`RECEIVE_RESPONSE_TIMEOUT`), then each body read.
 /// `idle: None` disables `WinHTTP`'s default 30 s receive timeout, so quiet
 /// streams (SSE) live on.
 pub(super) fn set_timeouts(
     h: Hinternet,
-    connect: Option<Duration>,
+    connect: Duration,
     idle: Option<Duration>,
 ) -> Result<(), NetError> {
-    let connect = connect.map_or(DEFAULT_CONNECT_MS, |c| timeout_ms(Some(c)));
+    let connect = timeout_ms(Some(connect));
     let idle = timeout_ms(idle);
     // SAFETY: valid request handle.
     if unsafe { wh::WinHttpSetTimeouts(h, connect, connect, idle, idle) } == FALSE {

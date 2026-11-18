@@ -16,8 +16,8 @@ pub struct Timeouts {
     /// are still delivered, then [`crate::TimeoutPhase::Total`].
     pub total: Option<Duration>,
     /// Name resolution + transport + TLS handshake (native; per-OS
-    /// approximations in `platform/mod.rs`). `None` = the platform default:
-    /// 60 s on WinHTTP and curl, the OS's own on Apple / Android.
+    /// approximations in `platform/mod.rs`). `None` = 60 s (Apple has no
+    /// connect-phase timeout and only the OS's own applies).
     pub connect: Option<Duration>,
     /// No progress for this long (native: the gap between received bytes,
     /// a stalled upload; per-OS approximations in `platform/mod.rs`).

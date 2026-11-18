@@ -232,7 +232,7 @@ impl Shared {
             TlsRecords::Sspi
         };
         let connect = Conn::connect(&origin.host, origin.port, cred, offer, records);
-        let (conn, fell_back) = cancellable(flow, within(req.timeouts.connect, connect))
+        let (conn, fell_back) = cancellable(flow, within(Some(req.timeouts.connect), connect))
             .await?
             .map_err(|_| NetError::timeout(TimeoutPhase::Connect))??;
         if fell_back {

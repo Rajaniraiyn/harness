@@ -259,7 +259,7 @@ impl Client {
             headers,
             body,
             redirects: req_opts.redirects.unwrap_or(opts.redirects),
-            timeouts: req_opts.timeouts.or(opts.timeouts),
+            timeouts: req_opts.timeouts.or(opts.timeouts).into(),
             use_cookies: opts.use_cookies && !req_opts.skip_cookies,
             h3,
             #[cfg(all(target_os = "linux", not(target_os = "android")))]

@@ -1456,7 +1456,7 @@ fn run_hop<'a>(
     .map_err(|e| jerr(env, e))?;
     let t = req.timeouts;
     for (setter, d) in [
-        (jni_str!("setConnectTimeout"), t.connect),
+        (jni_str!("setConnectTimeout"), Some(t.connect)),
         (jni_str!("setReadTimeout"), t.idle),
     ] {
         if let Some(d) = d {

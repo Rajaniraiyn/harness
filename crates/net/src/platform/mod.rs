@@ -46,14 +46,14 @@
 //! | Policy | Apple | WinHTTP | curl | Android |
 //! |---|---|---|---|---|
 //! | `timeouts.total` | core `rt` timer on the exchange (fires unpolled, cancels) | core | core | core |
-//! | `timeouts.connect` | — (OS default) | resolve + connect timeouts | `CONNECTTIMEOUT_MS` | `setConnectTimeout` (fallback only) |
+//! | `timeouts.connect` | — (no connect-phase knob) | resolve + connect timeouts | `CONNECTTIMEOUT_MS` | `setConnectTimeout` (fallback only) |
 //! | `timeouts.idle` | `timeoutInterval` | send + receive + response-head timeouts | `LOW_SPEED_*` (< 1 B/s for the period) | `setReadTimeout` (fallback only) |
 //!
 //! Timeouts: `total` is the portable guarantee (identical everywhere, from
 //! `send` until the body ends). `connect` and `idle` are native
-//! approximations of "handshake" and "no progress" (`connect: None` = 60 s
-//! on WinHTTP and curl, the OS default on Apple / Android; `idle: None` = no
-//! limit everywhere). WinHTTP also counts the TLS handshake, a stalled upload and the
+//! approximations of "handshake" and "no progress" (`connect: None` =
+//! [`DEFAULT_CONNECT`], 60 s, resolved once by the core; Apple has no
+//! connect phase to bound; `idle: None` = no limit everywhere). WinHTTP also counts the TLS handshake, a stalled upload and the
 //! whole response head (not just the gap between its bytes) against `idle`,
 //! and reports a send timeout on an established connection as `Idle`, not
 //! `Connect`; curl measures `idle` as a speed below 1 byte/s over the period.
@@ -98,7 +98,7 @@ pub(crate) struct Prepared {
     /// Non-empty body for methods that carry one.
     pub body: Option<Bytes>,
     pub redirects: Redirects,
-    pub timeouts: Timeouts,
+    pub timeouts: Deadlines,
     pub use_cookies: bool,
     /// Ask for compressed content and decode it (caller set no `Accept-Encoding`).
     pub decompress: bool,
@@ -115,6 +115,32 @@ pub(crate) struct Prepared {
     /// `CURLOPT_FORBID_REUSE`.
     #[cfg(all(target_os = "linux", not(target_os = "android")))]
     pub forbid_reuse: bool,
+}
+
+/// [`Timeouts`] with the connect default applied once, in the core.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Deadlines {
+    /// Core-enforced; `None` = no limit.
+    pub total: Option<Duration>,
+    /// [`Timeouts::connect`], or [`DEFAULT_CONNECT`] (unused on Apple: no
+    /// connect-phase timeout there).
+    pub connect: Duration,
+    /// `None` = no limit.
+    pub idle: Option<Duration>,
+}
+
+/// Connect budget when none is given (`WinHTTP`'s own default), so a dead
+/// route fails alike on every backend that has a connect phase.
+pub(crate) const DEFAULT_CONNECT: Duration = Duration::from_secs(60);
+
+impl From<Timeouts> for Deadlines {
+    fn from(t: Timeouts) -> Self {
+        Self {
+            total: t.total,
+            connect: t.connect.unwrap_or(DEFAULT_CONNECT),
+            idle: t.idle,
+        }
+    }
 }
 
 /// Clamp a duration to whole milliseconds in `1..=max` (native APIs take ms).

@@ -145,10 +145,6 @@ const CURL_REDIR_POST_301: c_long = 1;
 const CURL_REDIR_POST_302: c_long = 2;
 const CURLPROTO_HTTP: c_long = 1 << 0;
 const CURLPROTO_HTTPS: c_long = 1 << 1;
-/// Connect deadline when none is set: WinHTTP's default, instead of curl's
-/// built-in 300 s, so an unreachable host fails alike on Linux and Windows.
-const DEFAULT_CONNECT_MS: c_long = 60_000;
-
 const CURL_WRITEFUNC_PAUSE: usize = 0x1000_0001;
 const CURLPAUSE_CONT: c_int = 0;
 const CURLMOPT_MAX_HOST_CONNECTIONS: c_int = 7;
@@ -488,10 +484,8 @@ impl Easy {
     }
 
     /// Native connect + idle deadlines (the total deadline is core-enforced).
-    fn timeouts(&self, t: crate::Timeouts) -> Result<(), NetError> {
-        let connect = t
-            .connect
-            .map_or(DEFAULT_CONNECT_MS, |d| millis(d, i32::MAX as u64) as c_long);
+    fn timeouts(&self, t: super::Deadlines) -> Result<(), NetError> {
+        let connect = millis(t.connect, i32::MAX as u64) as c_long;
         self.long(CURLOPT_CONNECTTIMEOUT_MS, connect)?;
         if let Some(d) = t.idle {
             // Abort when < 1 byte/s arrives for `idle` (whole seconds).
@@ -1794,7 +1788,7 @@ impl PlatformClient {
             // SAFETY: slist owned by the `Ws` entry, freed after the easy.
             unsafe { easy.ptr(CURLOPT_HTTPHEADER, headers.raw) }?;
         }
-        easy.timeouts(crate::Timeouts {
+        easy.timeouts(super::Deadlines {
             idle: None, // a connect-only handle would trip LOW_SPEED once idle
             ..req.timeouts
         })?;
