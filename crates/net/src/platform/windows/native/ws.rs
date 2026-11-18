@@ -10,15 +10,22 @@
 //! pongs are surfaced, and sending them is `Unsupported` (one contract for
 //! both transports).
 //!
+//! No keepalive traffic while idle. Dead peers are found on use: a send
+//! after [`AT_RISK`] of silence carries a ping, and a `recv` waiting on
+//! the connection fails if nothing at all arrives within [`PING_TIMEOUT`]
+//! (a timer exists only while such a probe is out).
+//!
 //! No task of its own: `send` and `recv` drive the socket from the caller's
 //! task (one waiter per direction on the `rt` registration; concurrent
 //! callers on one side are woken in turn). An unfragmented message is split
 //! off the receive buffer without a copy.
 
 use std::collections::VecDeque;
-use std::future::poll_fn;
+use std::future::{Future, poll_fn};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll, Waker};
+use std::time::Instant;
 
 use bytes::{Buf, BytesMut};
 use http::{HeaderValue, Method, header};
@@ -26,7 +33,7 @@ use windows_sys::Win32::Security::Cryptography as cr;
 
 use super::auth::base64;
 use super::stream::Conn;
-use super::{Flow, IdleTimer, Logon, Shared, h1, send_and_read_head};
+use super::{AT_RISK, Flow, IdleTimer, Logon, PING_TIMEOUT, Shared, h1, send_and_read_head};
 use crate::error::{NetError, TimeoutPhase};
 use crate::platform::Prepared;
 use crate::policy;
@@ -327,6 +334,10 @@ struct State {
     local_closed: bool,
     /// The close was handed to `recv`; later calls fail.
     close_delivered: bool,
+    /// Last bytes received.
+    last_rx: Instant,
+    /// A liveness ping is out: anything received before this instant clears it.
+    probe: Option<Instant>,
 }
 
 /// Native WebSocket (no task, no thread).
@@ -480,7 +491,10 @@ impl State {
                         self.fail(proto("connection closed without a close frame (1006)"))
                     ));
                 }
-                Poll::Ready(Ok(_)) => {}
+                Poll::Ready(Ok(_)) => {
+                    self.last_rx = Instant::now();
+                    self.probe = None;
+                }
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(self.fail(e.into()))),
                 Poll::Pending => {
                     self.readers.register(cx);
@@ -525,6 +539,8 @@ impl NativeWebSocket {
                 peer_closed: false,
                 local_closed: false,
                 close_delivered: false,
+                last_rx: Instant::now(),
+                probe: None,
             }),
         }
     }
@@ -570,6 +586,12 @@ impl NativeWebSocket {
             if s.local_closed {
                 return Err(closed());
             }
+            let now = Instant::now();
+            if s.probe.is_none() && now.duration_since(s.last_rx) >= AT_RISK {
+                // Quiet too long to trust: the peer's pong proves it alive.
+                s.queue(Op::Ping, &[])?;
+                s.probe = Some(now + PING_TIMEOUT);
+            }
             s.queue(op, payload)?;
         }
         poll_fn(|cx| self.with(|s| s.poll_flush(cx))).await
@@ -581,7 +603,9 @@ impl NativeWebSocket {
             ws: self,
             waker: None,
         };
+        let mut timer: Option<Pin<Box<rt::Sleep>>> = None;
         poll_fn(|cx| {
+            let mut probe = None;
             let r = self.with(|s| {
                 if let Some(m) = s.ready.pop_front() {
                     s.close_delivered |= matches!(m, WsMessage::Close(_));
@@ -597,12 +621,49 @@ impl NativeWebSocket {
                 if let Poll::Ready(Ok(WsMessage::Close(_))) = &r {
                     s.close_delivered = true;
                 }
+                probe = s.probe;
                 r
             });
+            let r = match (r, probe) {
+                (Poll::Pending, Some(at)) => {
+                    let t = timer.get_or_insert_with(|| Box::pin(rt::sleep_until(at)));
+                    t.as_mut().reset(at);
+                    if t.as_mut().poll(cx).is_ready() {
+                        // Unanswered: the peer (or the path to it) is gone.
+                        self.with(|s| match s.probe {
+                            Some(p) if p == at => {
+                                Poll::Ready(Err(s.fail(NetError::timeout(TimeoutPhase::Idle))))
+                            }
+                            _ => Poll::Pending,
+                        })
+                    } else {
+                        Poll::Pending
+                    }
+                }
+                (r, _) => r,
+            };
             parked.waker = r.is_pending().then(|| cx.waker().clone());
             r
         })
         .await
+    }
+
+    /// Pretend the connection has been quiet past [`AT_RISK`], and any
+    /// probe sent from now on expires after `probe` (tests).
+    #[cfg(test)]
+    pub(crate) fn quiet(&self, probe: std::time::Duration) -> Option<Instant> {
+        let mut s = self.lock();
+        s.last_rx = Instant::now().checked_sub(AT_RISK)?;
+        s.probe = None;
+        drop(s);
+        Some(Instant::now() + probe)
+    }
+
+    /// Shorten the outstanding probe to `at` (tests); whether one is out.
+    #[cfg(test)]
+    pub(crate) fn probe_until(&self, at: Instant) -> bool {
+        let mut s = self.lock();
+        s.probe.as_mut().map(|p| *p = at).is_some()
     }
 
     /// Receive waiters registered right now (tests).

@@ -132,13 +132,23 @@ struct Leg {
     authorized: bool,
 }
 
-struct Head {
+pub(super) struct Head {
     line: String,
     fields: Vec<(String, String)>,
 }
 
+impl Head {
+    /// A field's value (`name` lowercase).
+    pub(super) fn field(&self, name: &str) -> Option<&str> {
+        self.fields
+            .iter()
+            .find(|f| f.0 == name)
+            .map(|f| f.1.as_str())
+    }
+}
+
 /// Read a head (and its `Content-Length` body) from `conn`.
-fn read_request(conn: &mut TcpStream, buf: &mut Vec<u8>) -> Option<(Head, Vec<u8>)> {
+pub(super) fn read_request(conn: &mut TcpStream, buf: &mut Vec<u8>) -> Option<(Head, Vec<u8>)> {
     let end = loop {
         if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
             break i + 4;

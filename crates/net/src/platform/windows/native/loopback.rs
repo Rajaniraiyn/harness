@@ -380,6 +380,94 @@ fn per_host_cap_queues_requests() {
     );
 }
 
+/// A WebSocket quiet past `AT_RISK` pings with the next send; a peer that
+/// answers keeps it (its pong clears the probe), a silent one fails the
+/// waiting `recv` once the probe expires. No timer otherwise.
+#[test]
+fn websocket_probe_on_use() {
+    use crate::ws::WsMessage;
+    #[derive(Clone, Copy, PartialEq)]
+    enum Peer {
+        /// Pongs pings and echoes messages.
+        Answers,
+        /// Reads and stays silent.
+        Silent,
+    }
+    fn peer(kind: Peer) -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().expect("accept");
+            let mut buf = Vec::new();
+            let (head, _) = auth::read_request(&mut conn, &mut buf).expect("upgrade");
+            let key = head.field("sec-websocket-key").expect("key");
+            let accept = super::ws::accept_key(key.as_bytes()).expect("sha1");
+            let reply = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+            );
+            conn.write_all(reply.as_bytes()).expect("101");
+            loop {
+                // Client frames: masked, short payloads only.
+                let mut hdr = [0u8; 6];
+                if conn.read_exact(&mut hdr).is_err() {
+                    return;
+                }
+                let len = usize::from(hdr[1] & 0x7f);
+                let mut payload = vec![0u8; len];
+                conn.read_exact(&mut payload).expect("payload");
+                for (i, b) in payload.iter_mut().enumerate() {
+                    *b ^= hdr[2 + i % 4];
+                }
+                let op = hdr[0] & 0x0f;
+                if kind == Peer::Answers && (op == 9 || op == 1) {
+                    let mut frame = vec![0x80 | if op == 9 { 10 } else { 1 }, len as u8];
+                    frame.extend_from_slice(&payload);
+                    conn.write_all(&frame).expect("reply");
+                }
+            }
+        });
+        port
+    }
+    let c = native();
+    rt::run(async {
+        for kind in [Peer::Answers, Peer::Silent] {
+            let port = peer(kind);
+            let ws = c
+                .connect_ws(Request::get(format!("ws://127.0.0.1:{port}/")))
+                .await
+                .expect("upgrade");
+            let crate::platform::PlatformWebSocket::Native(native_ws) = &ws.inner;
+            let at = native_ws.quiet(Duration::from_millis(200)).expect("uptime");
+            ws.send(WsMessage::text("hi")).await.expect("send");
+            assert!(native_ws.probe_until(at), "a ping went out with the send");
+            let started = Instant::now();
+            let r = ws.recv().await;
+            if kind == Peer::Answers {
+                assert!(
+                    matches!(r, Ok(WsMessage::Text(ref text)) if &text[..] == b"hi"),
+                    "{r:?}"
+                );
+                assert!(!native_ws.probe_until(at), "the pong cleared it");
+            } else {
+                assert!(
+                    matches!(
+                        r,
+                        Err(NetError::Timeout {
+                            phase: TimeoutPhase::Idle
+                        })
+                    ),
+                    "{r:?}"
+                );
+                assert!(
+                    started.elapsed() < Duration::from_secs(2),
+                    "{:?}",
+                    started.elapsed()
+                );
+            }
+        }
+    });
+}
+
 #[test]
 #[ignore = "network"]
 fn live_native_tls_direct() {

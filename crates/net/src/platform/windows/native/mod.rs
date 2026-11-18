@@ -60,6 +60,12 @@ use crate::util::lock;
 
 /// Challengers remembered for answering before being asked.
 const MAX_CHALLENGERS: usize = 16;
+/// Silence after which a connection may be dead (a NAT or firewall dropped
+/// the flow, the network changed): its next use probes it first
+/// (Chromium's "connection at risk of loss" interval).
+const AT_RISK: Duration = Duration::from_secs(10);
+/// How long a liveness probe (h2 `PING`, WebSocket ping) may go unanswered.
+const PING_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The native transport of one client.
 #[derive(Debug)]

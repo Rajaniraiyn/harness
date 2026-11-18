@@ -36,7 +36,7 @@ use super::hpack::{self, Block};
 use super::inflate::{ACCEPT_ENCODING, Decoder as Inflate};
 use super::pool::IDLE_TIMEOUT;
 use super::stream::Conn;
-use super::{Failed, Flow};
+use super::{AT_RISK, Failed, Flow, PING_TIMEOUT};
 use crate::error::{NetError, TimeoutPhase};
 use crate::platform::Prepared;
 use crate::reactor::ChunkSender;
@@ -51,13 +51,8 @@ const MAX_FRAME: usize = 16_384;
 const HEADER_TABLE: usize = 4096;
 const MAX_HEADER_LIST: usize = 64 * 1024;
 const MAX_WINDOW: i64 = (1 << 31) - 1;
-/// Silence after which reusing the connection waits for a `PING` first
-/// (Chromium's "connection at risk of loss" interval).
-const AT_RISK: Duration = Duration::from_secs(10);
 /// Silence on an active stream after which the connection is probed.
 const STALL: Duration = Duration::from_secs(30);
-/// How long a `PING` may go unanswered.
-const PING_TIMEOUT: Duration = Duration::from_secs(10);
 
 // ——————————————————————————————— frames ———————————————————————————————
 
