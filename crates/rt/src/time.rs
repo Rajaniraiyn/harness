@@ -9,9 +9,10 @@
 //! earlier, and nearby sleeps share one expiry. On expiry the driver wakes
 //! every entry whose deadline passed and re-arms for the next ([`next_alarm`]:
 //! the earliest latest-acceptable instant, which a later deadline with less
-//! leeway can hold); an early OS fire just re-arms. With no sleeps the alarm
-//! stays disarmed: zero idle wakeups. The stored [`Instant`] is the single
-//! source of truth for "has the deadline passed?".
+//! leeway can hold); an early OS fire just re-arms. With no entries the driver
+//! stops rearming. Cancellation and Windows timer source switches can leave
+//! pending one-shot callbacks. The stored [`Instant`] is the single source of
+//! truth for "has the deadline passed?".
 //!
 //! Wakers are cloned, dropped and woken outside the shard locks (their code
 //! may touch the driver), and each wake is [`contain`]ed: a panicking waker
@@ -21,7 +22,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
@@ -137,6 +138,8 @@ const SHARDS: usize = 16;
 pub(crate) struct Driver {
     qos: Qos,
     shards: [Mutex<Shard>; SHARDS],
+    /// A bit per non-empty shard, updated while holding that shard's lock.
+    occupied: AtomicU16,
     armed: AtomicU64,
     /// Serializes alarm calls.
     arming: Mutex<()>,
@@ -174,16 +177,9 @@ static NEXT_SHARD: AtomicUsize = AtomicUsize::new(0);
 /// This thread's shard.
 fn shard_index() -> usize {
     thread_local! {
-        // SeqCst: see `Driver::fire`.
-        static SHARD: usize = NEXT_SHARD.fetch_add(1, Ordering::SeqCst) % SHARDS;
+        static SHARD: usize = NEXT_SHARD.fetch_add(1, Ordering::Relaxed) % SHARDS;
     }
     SHARD.with(|s| *s)
-}
-
-/// Shards any thread may have used: a process with few timer threads scans
-/// only those on every expiry.
-fn shards_in_use() -> usize {
-    NEXT_SHARD.load(Ordering::SeqCst).min(SHARDS)
 }
 
 impl Driver {
@@ -196,6 +192,7 @@ impl Driver {
                     next_id: 0,
                 })
             }; SHARDS],
+            occupied: AtomicU16::new(0),
             armed: AtomicU64::new(u64::MAX),
             arming: Mutex::new(()),
             alarm: OnceLock::new(),
@@ -253,6 +250,7 @@ impl Driver {
         let waker = waker.clone();
         let (key, replaced) = {
             let mut s = self.shard(shard);
+            let was_empty = s.timers.is_empty();
             let (id, replaced) = if let Some(k) = old {
                 (k.1, s.timers.remove(&k))
             } else {
@@ -261,6 +259,9 @@ impl Driver {
             };
             let key = (deadline, id);
             s.timers.insert(key, (waker, leeway));
+            if was_empty {
+                self.occupied.fetch_or(1 << shard, Ordering::SeqCst);
+            }
             (key, replaced)
         };
         // Outside the lock: a waker's drop may touch the driver.
@@ -283,7 +284,14 @@ impl Driver {
     }
 
     fn remove(&self, shard: usize, key: Key) {
-        let removed = self.shard(shard).timers.remove(&key);
+        let removed = {
+            let mut s = self.shard(shard);
+            let removed = s.timers.remove(&key);
+            if removed.is_some() && s.timers.is_empty() {
+                self.occupied.fetch_and(!(1 << shard), Ordering::SeqCst);
+            }
+            removed
+        };
         // Outside the lock: a waker's drop may touch the driver.
         drop(removed);
     }
@@ -291,22 +299,28 @@ impl Driver {
     /// The OS alarm expired: wake every passed deadline, re-arm for the next.
     ///
     /// Re-arms before waking, so the next expiry can fire on another thread
-    /// while this one still wakes a big batch. Only shards in use are
-    /// scanned: a thread's first insert takes its index (`SeqCst`) before its
-    /// `armed` check, so an index this scan misses belongs to an insert that
-    /// sees the reset below and arms the alarm itself.
+    /// while this one still wakes a big batch. Only occupied shards are
+    /// scanned. An insert sets the bit before checking `armed` (`SeqCst`),
+    /// so if this scan misses the insert it can arm the alarm itself.
     pub(crate) fn fire(&'static self) {
         self.armed.store(u64::MAX, Ordering::SeqCst);
         let now = Instant::now();
         let mut due = Vec::new();
         let mut next: Option<(Instant, Instant)> = None;
-        for i in 0..shards_in_use() {
+        let mut occupied = self.occupied.load(Ordering::SeqCst);
+        while occupied != 0 {
+            let i = occupied.trailing_zeros() as usize;
+            occupied &= occupied - 1;
             let mut s = self.shard(i);
             while let Some(e) = s.timers.first_entry() {
                 if e.key().0 > now {
                     break;
                 }
                 due.push(e.remove().0);
+            }
+            if s.timers.is_empty() {
+                self.occupied.fetch_and(!(1 << i), Ordering::SeqCst);
+                continue;
             }
             let entries = s
                 .timers
@@ -599,6 +613,32 @@ mod verify {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn occupied_shards_track_rekeys_removals_and_expiry() {
+        static DRIVER: Driver = Driver::new(Qos::Default);
+        let now = Instant::now();
+        // Keep the test independent of the OS alarm while populating the maps.
+        DRIVER.armed.store(0, Ordering::SeqCst);
+        let first = DRIVER.insert(0, None, now, now, Waker::noop());
+        let last = DRIVER.insert(SHARDS - 1, None, now, now, Waker::noop());
+        assert_eq!(
+            DRIVER.occupied.load(Ordering::SeqCst),
+            1 | (1 << (SHARDS - 1))
+        );
+
+        DRIVER.remove(0, first);
+        assert_eq!(DRIVER.occupied.load(Ordering::SeqCst), 1 << (SHARDS - 1));
+        DRIVER.fire();
+        assert_eq!(DRIVER.occupied.load(Ordering::SeqCst), 0);
+
+        // Resetting a sleep whose old key already expired must publish its shard.
+        DRIVER.armed.store(0, Ordering::SeqCst);
+        let reset = DRIVER.insert(SHARDS - 1, Some(last), now, now, Waker::noop());
+        assert_eq!(DRIVER.occupied.load(Ordering::SeqCst), 1 << (SHARDS - 1));
+        DRIVER.remove(SHARDS - 1, reset);
+        assert_eq!(DRIVER.occupied.load(Ordering::SeqCst), 0);
+    }
 
     #[test]
     fn leeway_bounds() {
