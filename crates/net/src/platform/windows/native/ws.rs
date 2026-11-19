@@ -278,7 +278,7 @@ pub(super) async fn connect(
         .await
         .map_err(|f| f.err)?;
         if head.status == 101 {
-            check_upgrade(&head.headers, key_b64.as_bytes())?;
+            check_upgrade(&head.headers, &req.headers, key_b64.as_bytes())?;
             return Ok(NativeWebSocket::new(conn, shared.options.max_ws_message));
         }
         // Redirects of the upgrade follow the client policy (scheme kept ws(s)).
@@ -293,7 +293,8 @@ pub(super) async fn connect(
     }
 }
 
-fn check_upgrade(h: &http::HeaderMap, key: &[u8]) -> Result<(), NetError> {
+/// Validate the `101` headers `h` against the request headers `sent`.
+fn check_upgrade(h: &http::HeaderMap, sent: &http::HeaderMap, key: &[u8]) -> Result<(), NetError> {
     let upgrade = h
         .get(header::UPGRADE)
         .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"websocket"));
@@ -309,6 +310,16 @@ fn check_upgrade(h: &http::HeaderMap, key: &[u8]) -> Result<(), NetError> {
     }
     if h.contains_key(header::SEC_WEBSOCKET_EXTENSIONS) {
         return Err(proto("server selected an extension that was not offered"));
+    }
+    // RFC 6455 §4.1: the subprotocol must be one we offered (exact match).
+    if let Some(p) = h.get(header::SEC_WEBSOCKET_PROTOCOL)
+        && !sent
+            .get_all(header::SEC_WEBSOCKET_PROTOCOL)
+            .iter()
+            .flat_map(|v| v.as_bytes().split(|&b| b == b','))
+            .any(|t| t.trim_ascii() == p.as_bytes())
+    {
+        return Err(proto("server selected a subprotocol that was not offered"));
     }
     Ok(())
 }
@@ -758,6 +769,37 @@ mod tests {
         );
         assert_eq!(base64(b"hello"), "aGVsbG8=");
         assert_eq!(base64(b"he"), "aGU=");
+    }
+
+    #[test]
+    fn upgrade_subprotocol_must_be_offered() {
+        let key = b"dGhlIHNhbXBsZSBub25jZQ==";
+        let mut h = http::HeaderMap::new();
+        h.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
+        h.insert(header::CONNECTION, HeaderValue::from_static("Upgrade"));
+        let accept = accept_key(key).expect("sha1");
+        h.insert(
+            header::SEC_WEBSOCKET_ACCEPT,
+            HeaderValue::from_str(&accept).expect("ascii"),
+        );
+        let none = http::HeaderMap::new();
+        assert!(check_upgrade(&h, &none, key).is_ok());
+        h.insert(
+            header::SEC_WEBSOCKET_PROTOCOL,
+            HeaderValue::from_static("chat"),
+        );
+        assert!(check_upgrade(&h, &none, key).is_err(), "none requested");
+        let mut sent = http::HeaderMap::new();
+        sent.insert(
+            header::SEC_WEBSOCKET_PROTOCOL,
+            HeaderValue::from_static("superchat, chat"),
+        );
+        assert!(check_upgrade(&h, &sent, key).is_ok());
+        h.insert(
+            header::SEC_WEBSOCKET_PROTOCOL,
+            HeaderValue::from_static("Chat"),
+        );
+        assert!(check_upgrade(&h, &sent, key).is_err(), "not offered");
     }
 
     #[test]

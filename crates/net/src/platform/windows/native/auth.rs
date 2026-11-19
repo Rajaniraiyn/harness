@@ -75,8 +75,11 @@ pub(crate) fn challenge(headers: &HeaderMap, name: &HeaderName) -> Option<(Schem
         } else {
             continue;
         };
-        if found.as_ref().is_none_or(|f| f.0 == Scheme::Ntlm) {
-            found = Some((scheme, unbase64(token)?));
+        // A malformed token disqualifies only its own challenge.
+        if found.as_ref().is_none_or(|f| f.0 == Scheme::Ntlm)
+            && let Some(token) = unbase64(token)
+        {
+            found = Some((scheme, token));
         }
     }
     found
@@ -291,6 +294,12 @@ mod tests {
         assert!(challenge(&h, &name).is_none());
         h.append(&name, "NTLM".parse().expect("v"));
         assert_eq!(challenge(&h, &name), Some((Scheme::Ntlm, Vec::new())));
+        h.append(&name, "Negotiate a*".parse().expect("v"));
+        assert_eq!(
+            challenge(&h, &name),
+            Some((Scheme::Ntlm, Vec::new())),
+            "a malformed token skips only its challenge"
+        );
         h.append(&name, "Negotiate aGk=".parse().expect("v"));
         assert_eq!(
             challenge(&h, &name),
