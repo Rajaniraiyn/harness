@@ -118,14 +118,7 @@ where
 /// batches when it returns instead of one lock per wake. Returns `false` if
 /// `f` panicked.
 pub fn os_callback(f: impl FnOnce()) -> bool {
-    let mut ok = false;
-    runtime::batch_wakes(|| {
-        task::contain(|| {
-            f();
-            ok = true;
-        });
-    });
-    ok
+    runtime::batch_wakes(|| task::contain(f))
 }
 
 /// Spawn a `!Send` future onto the entered [`LocalSet`].

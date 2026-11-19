@@ -102,12 +102,11 @@ impl Slab {
     }
 
     fn get(&self, token: u64) -> Option<&Arc<RegReady>> {
-        let (gen_, ready) = self.entries.get((token as u32) as usize)?;
-        if *gen_ == (token >> 32) as u32 {
-            ready.as_ref()
-        } else {
-            None
-        }
+        let (_, ready) = self
+            .entries
+            .get((token as u32) as usize)
+            .filter(|(gen_, _)| *gen_ == (token >> 32) as u32)?;
+        ready.as_ref()
     }
 
     fn remove(&mut self, token: u64) {
@@ -209,8 +208,6 @@ impl Reactor {
     fn run(&self) -> ! {
         let mut events: Vec<epoll::Event> = Vec::with_capacity(64);
         let mut fire: Vec<(Arc<RegReady>, u8)> = Vec::new();
-        let mut timers: Vec<usize> = Vec::new();
-        let mut launches = false;
         loop {
             events.clear();
             match epoll::wait(&self.epfd, spare_capacity(&mut events), None) {
@@ -218,6 +215,9 @@ impl Reactor {
                 Err(Errno::INTR) => continue,
                 Err(e) => panic!("rt: epoll_wait failed: {e}"),
             }
+            // A bit per expired timer driver.
+            let mut timers = 0u16;
+            let mut launches = false;
             {
                 let slab = self.slab();
                 for ev in &events {
@@ -225,7 +225,7 @@ impl Reactor {
                     if token == LAUNCH_TOKEN {
                         launches = true;
                     } else if let Some(i) = super::timerfd::driver_index(token) {
-                        timers.push(i);
+                        timers |= 1 << i;
                     } else if let Some(r) = slab.get(token) {
                         fire.push((Arc::clone(r), events_to_ready(bits)));
                     }
@@ -234,14 +234,14 @@ impl Reactor {
             // Wake outside the slab lock: wakers may (de)register. One lane
             // lock per batch of woken tasks, not per event.
             crate::runtime::batch_wakes(|| {
-                for i in timers.drain(..) {
+                for i in crate::time::ones(timers) {
                     contain(|| super::timerfd::expired(i));
                 }
                 for (r, bits) in fire.drain(..) {
                     contain(|| r.mark(bits, 0));
                 }
             });
-            if std::mem::take(&mut launches) {
+            if launches {
                 self.run_launches();
             }
         }

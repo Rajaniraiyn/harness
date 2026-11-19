@@ -2,8 +2,8 @@
 //! spawned ones, so in-flight work (timer / I/O wakes) is not stuck behind a
 //! spawn backlog; every [`FRESH_INTERVAL`]th pop prefers a new task so a
 //! stream of wakes cannot starve spawns. [`RunQueue::wants_consumer`] paces
-//! how many consumers a backlog wakes and [`Pace`] sizes a consumer's
-//! batches. Pure data structures (plus one clock read per batch).
+//! how many consumers a backlog wakes (by lane [`Kind`]) and [`Pace`] sizes
+//! and times a consumer's batches. Pure data structures (plus one clock read per batch).
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -24,15 +24,28 @@ pub(crate) enum Origin {
     Spawned,
 }
 
-/// How a backlog wakes consumers ([`RunQueue::wants_consumer`]).
+/// What a lane runs: sets how a backlog wakes consumers
+/// ([`RunQueue::wants_consumer`]) and how they split it ([`Kind::consumers`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Ramp {
-    /// Async lanes: one consumer on its way at a time, and each one that pops
-    /// with a backlog left asks again, so the pool grows only while a backlog
-    /// persists (a burst of tiny tasks doesn't wake every thread to contend).
-    Chain,
-    /// Blocking lanes: one per queued job, since each may block.
-    PerJob,
+pub(crate) enum Kind {
+    /// Futures, run as worker turns. One consumer on its way at a time, and
+    /// each one that pops with a backlog left asks again, so the pool grows
+    /// only while a backlog persists (a burst of tiny tasks doesn't wake
+    /// every thread to contend).
+    Async,
+    /// Jobs that may block: one consumer per queued job, one job per pop.
+    Blocking,
+}
+
+impl Kind {
+    /// How many consumers a [`fair_share`] splits a backlog among, given
+    /// `running` now (blocking lanes: a share of one).
+    pub(crate) const fn consumers(self, running: usize) -> usize {
+        match self {
+            Self::Async => running,
+            Self::Blocking => usize::MAX,
+        }
+    }
 }
 
 /// One consumer's take of a `len` backlog that `consumers` drain right now:
@@ -63,11 +76,20 @@ impl<T> Default for RunQueue<T> {
 }
 
 impl<T> RunQueue<T> {
-    pub(crate) fn push(&mut self, task: T, origin: Origin) {
-        match origin {
-            Origin::Woken => self.woken.push_back(task),
-            Origin::Spawned => self.fresh.push_back(task),
-        }
+    /// Queue every task of `tasks` as `origin`.
+    pub(crate) fn push_all(&mut self, tasks: impl IntoIterator<Item = T>, origin: Origin) {
+        let fifo = match origin {
+            Origin::Woken => &mut self.woken,
+            Origin::Spawned => &mut self.fresh,
+        };
+        // One `push_back` per task: `extend` would add a reserving copy of
+        // the loop per iterator type for queues that are rarely short of room.
+        tasks.into_iter().for_each(|t| fifo.push_back(t));
+    }
+
+    #[cfg(any(test, kani))]
+    fn push(&mut self, task: T, origin: Origin) {
+        self.push_all([task], origin);
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -87,12 +109,12 @@ impl<T> RunQueue<T> {
         }
     }
 
-    /// Whether to wake one more consumer, given `coming` already woken but not
-    /// yet popping, under `ramp`.
-    pub(crate) fn wants_consumer(&self, coming: usize, ramp: Ramp) -> bool {
-        let spread = match ramp {
-            Ramp::Chain => 1,
-            Ramp::PerJob => usize::MAX,
+    /// Whether to wake one more consumer of a `kind` lane, given `coming`
+    /// already woken but not yet popping.
+    pub(crate) fn wants_consumer(&self, coming: usize, kind: Kind) -> bool {
+        let spread = match kind {
+            Kind::Async => 1,
+            Kind::Blocking => usize::MAX,
         };
         coming < self.len().min(spread)
     }
@@ -139,8 +161,13 @@ impl Pace {
         q.pop_batch(if self.cheap { q.share(consumers) } else { 1 })
     }
 
-    /// Record that the last batch ran `n` tasks; returns the time since [`new`](Self::new).
-    pub(crate) fn ran(&mut self, n: usize) -> Duration {
+    /// Run `batch` (from [`take`](Self::take)) with `run`, timing it to size
+    /// the next one; returns the time since [`new`](Self::new).
+    pub(crate) fn run<T>(&mut self, batch: [Option<T>; BATCH], mut run: impl FnMut(T)) -> Duration {
+        let n = batch.into_iter().flatten().fold(0, |n, task| {
+            run(task);
+            n + 1
+        });
         self.ran_at(n, Instant::now())
     }
 
@@ -223,25 +250,21 @@ mod tests {
     #[test]
     fn wake_ramp() {
         let mut q = RunQueue::default();
-        assert!(!q.wants_consumer(0, Ramp::Chain), "empty");
-        for i in 0..3 {
-            q.push(i, Origin::Spawned);
-        }
-        assert!(q.wants_consumer(0, Ramp::Chain), "chain: one");
+        assert!(!q.wants_consumer(0, Kind::Async), "empty");
+        q.push_all(0..3, Origin::Spawned);
+        assert!(q.wants_consumer(0, Kind::Async), "chain: one");
         assert!(
-            !q.wants_consumer(1, Ramp::Chain),
+            !q.wants_consumer(1, Kind::Async),
             "chain: one on its way at a time"
         );
-        assert!(q.wants_consumer(2, Ramp::PerJob), "per job");
-        assert!(!q.wants_consumer(3, Ramp::PerJob), "capped by jobs");
+        assert!(q.wants_consumer(2, Kind::Blocking), "per job");
+        assert!(!q.wants_consumer(3, Kind::Blocking), "capped by jobs");
     }
 
     #[test]
     fn batch_is_fair_share() {
         let mut q = RunQueue::default();
-        for i in 0..100 {
-            q.push(i, Origin::Woken);
-        }
+        q.push_all(0..100, Origin::Woken);
         let n = |b: [Option<i32>; BATCH]| b.iter().flatten().count();
         assert_eq!(q.share(16), 100 / 16 + 1, "share of the backlog");
         assert_eq!(q.share(1), BATCH, "capped");
@@ -263,9 +286,7 @@ mod tests {
     #[test]
     fn pace_batches_only_cheap_tasks() {
         let mut q = RunQueue::default();
-        for i in 0..100 {
-            q.push(i, Origin::Spawned);
-        }
+        q.push_all(0..100, Origin::Spawned);
         let mut pace = Pace::new();
         let n = |b: [Option<i32>; BATCH]| b.iter().flatten().count();
         assert_eq!(n(pace.take(&mut q, 4)), 1, "one until proven cheap");

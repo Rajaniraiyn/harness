@@ -4,7 +4,7 @@
 //! before new ones), guarded by the same mutex as the sleep bookkeeping.
 //! Threads start on demand up to a ceiling and exit after idling
 //! [`IDLE`]. Pushes and pops wake (or start) a worker only when the
-//! queue asks for one ([`Ramp`]: async workers chain, blocking ones get one
+//! queue asks for one ([`Kind`]: async workers chain, blocking ones get one
 //! per job), and a wake makes a syscall only when a worker
 //! is actually asleep (`wakeups < idle`). Async workers take [`Pace`]d
 //! batches and run each task as a worker turn (LIFO handoff, see `task`).
@@ -39,7 +39,7 @@ use std::time::Duration;
 use qos::Qos;
 
 use crate::platform::{Builder, Runnable, Scheduler};
-use crate::queue::{Origin, Pace, Ramp, RunQueue};
+use crate::queue::{Kind, Origin, Pace, RunQueue};
 use crate::task::WorkerPool;
 
 /// How long an idle worker lingers before it exits.
@@ -112,14 +112,6 @@ struct Config {
     kind: Kind,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Kind {
-    /// Batched pops, worker turns.
-    Async,
-    /// One job per pop (each may block).
-    Blocking,
-}
-
 struct Pool {
     cfg: Config,
     state: Mutex<State>,
@@ -165,18 +157,17 @@ impl Pool {
             tasks.into_iter().for_each(drop); // cancels the tasks, outside the lock
             return;
         }
-        tasks.into_iter().for_each(|t| s.queue.push(t, origin));
+        s.queue.push_all(tasks, origin);
         self.signal(s);
     }
 
     /// Wake a sleeper, else start a thread, if the queue wants one more
     /// worker; releases the lock first.
     fn signal(self: &Arc<Self>, mut s: MutexGuard<'_, State>) {
-        let ramp = match self.cfg.kind {
-            Kind::Async => Ramp::Chain,
-            Kind::Blocking => Ramp::PerJob,
-        };
-        if !s.queue.wants_consumer(s.wakeups + s.spawning, ramp) {
+        if !s
+            .queue
+            .wants_consumer(s.wakeups + s.spawning, self.cfg.kind)
+        {
             return;
         }
         if s.wakeups < s.idle {
@@ -239,23 +230,15 @@ impl Pool {
         s.spawning -= 1;
         loop {
             // A fair share among the workers running now (not the ceiling).
-            let workers = match self.cfg.kind {
-                Kind::Async => s.threads - s.idle - s.blocked,
-                Kind::Blocking => usize::MAX, // a share of one
-            };
+            let workers = self.cfg.kind.consumers(s.threads - s.idle - s.blocked);
             let batch = pace.take(&mut s.queue, workers);
             if batch[0].is_some() {
                 // Backlog left: chain the next worker.
                 self.signal(s);
-                let mut n = 0;
-                for task in batch.into_iter().flatten() {
-                    n += 1;
-                    match self.cfg.kind {
-                        Kind::Async => crate::task::run_turn(task, Some(self)),
-                        Kind::Blocking => task.run(),
-                    }
-                }
-                pace.ran(n);
+                pace.run(batch, |task| match self.cfg.kind {
+                    Kind::Async => crate::task::run_turn(task, Some(self)),
+                    Kind::Blocking => task.run(),
+                });
                 s = self.lock();
                 continue;
             }
