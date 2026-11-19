@@ -72,7 +72,7 @@ dlopen2 = { workspace = true }
 
 [target.'cfg(target_os = "android")'.dependencies]
 jni = { workspace = true }
-libc = { workspace = true } # dlopen / dlsym for JNI_GetCreatedJavaVMs
+libloading = { workspace = true } # JNI_GetCreatedJavaVMs (API 31+)
 
 [dev-dependencies]
 futures-util = { workspace = true, features = ["std"] }

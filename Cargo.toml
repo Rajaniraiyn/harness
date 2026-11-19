@@ -82,6 +82,7 @@ objc2 = { version = "0.6", default-features = false }
 objc2-foundation = { version = "0.3", default-features = false }
 dispatch2 = { version = "0.3", default-features = false }
 windows-sys = { version = "0.61", default-features = false }
+libloading = "0.9"
 # Typed dlopen symbol tables (net's runtime-loaded libcurl).
 dlopen2 = { version = "0.9", default-features = false, features = ["wrapper", "derive"] }
 jni = { version = "0.22", default-features = false }

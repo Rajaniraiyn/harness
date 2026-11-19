@@ -84,21 +84,16 @@ pub(crate) fn java_vm() -> Result<JavaVM, NetError> {
 /// since API 31), for hosts that never ran our `JNI_OnLoad` (e.g.
 /// `NativeActivity`). Looked up with `dlsym` so older releases load fine.
 fn created_vm() -> Option<*mut jni::sys::JavaVM> {
+    use libloading::os::unix::{Library, RTLD_NOW};
     type GetCreated =
         unsafe extern "system" fn(*mut *mut jni::sys::JavaVM, jsize, *mut jsize) -> jint;
-    // SAFETY: plain dlopen of a public NDK library by a NUL-terminated
-    // name; the handle is intentionally never closed (the VM outlives us).
-    let lib = unsafe { libc::dlopen(c"libnativehelper.so".as_ptr(), libc::RTLD_NOW) };
-    if lib.is_null() {
-        return None;
-    }
-    // SAFETY: `lib` is a live handle; the name is NUL-terminated.
-    let sym = unsafe { libc::dlsym(lib, c"JNI_GetCreatedJavaVMs".as_ptr()) };
-    if sym.is_null() {
-        return None;
-    }
+    // SAFETY: a public NDK library the runtime has already loaded; running
+    // its initialisers again is a no-op.
+    let lib = unsafe { Library::open(Some("libnativehelper.so"), RTLD_NOW) }.ok()?;
     // SAFETY: `JNI_GetCreatedJavaVMs` has exactly this C signature (jni.h).
-    let get: GetCreated = unsafe { std::mem::transmute::<*mut c_void, GetCreated>(sym) };
+    let get: GetCreated = *unsafe { lib.get::<GetCreated>(c"JNI_GetCreatedJavaVMs") }.ok()?;
+    // Never closed: `get` stays valid (the VM outlives us).
+    let _ = lib.into_raw();
     let mut vm = std::ptr::null_mut();
     let mut n: jsize = 0;
     // SAFETY: room for one VM, as `bufLen` says.
