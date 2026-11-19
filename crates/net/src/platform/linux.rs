@@ -632,23 +632,32 @@ impl Easy {
                 };
                 let url = format!("{}://{p}", proxy_scheme(self.api, p)?);
                 self.str(CURLOPT_PROXY, &cstring(&url, "proxy")?)?;
-                // curl syntax: `host`, `.domain` (subdomains); `<local>` has no
-                // equivalent. Always set: "" = no bypass (not env `no_proxy`).
-                let bypass: Vec<&str> = c
-                    .bypass
-                    .iter()
-                    .filter(|b| &***b != "<local>")
-                    .map(|b| b.strip_prefix('*').unwrap_or(b))
-                    .collect();
+                // Always set: an empty string suppresses the no_proxy environment.
                 self.str(
                     CURLOPT_NOPROXY,
-                    &cstring(&bypass.join(","), "proxy bypass")?,
+                    &cstring(&curl_bypass(&c.bypass), "proxy bypass")?,
                 )
             }
             ProxyOptions::None => self.str(CURLOPT_PROXY, c""),
             _ => Ok(()), // System: curl honours *_proxy env vars
         }
     }
+}
+
+fn curl_bypass(patterns: &[Box<str>]) -> String {
+    // libcurl recognises the wildcard only as the entire option value.
+    if patterns.iter().any(|p| &**p == "*") {
+        return "*".into();
+    }
+    let mut list = String::new();
+    // curl uses .domain for domain matching and has no <local> equivalent.
+    for (i, pat) in patterns.iter().filter(|p| &***p != "<local>").enumerate() {
+        if i != 0 {
+            list.push(',');
+        }
+        list.push_str(pat.strip_prefix('*').unwrap_or(pat));
+    }
+    list
 }
 
 /// Scheme curl uses to reach an explicit proxy: `https` = TLS to the proxy
@@ -2045,6 +2054,16 @@ impl Drop for PlatformWebSocket {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn proxy_bypass_wildcard_overrides_the_list() {
+        assert_eq!(curl_bypass(&["*".into()]), "*");
+        let hosts = ["localhost".into(), "*.example.com".into(), "<local>".into()];
+        assert_eq!(curl_bypass(&hosts), "localhost,.example.com");
+        let mut hosts = Vec::from(hosts);
+        hosts.push("*".into());
+        assert_eq!(curl_bypass(&hosts), "*");
+    }
 
     #[test]
     fn final_block_rules() {
