@@ -532,11 +532,15 @@ impl<T> Future for JoinHandle<T> {
 impl<T> Drop for JoinHandle<T> {
     fn drop(&mut self) {
         let prev = self.header().state.fetch_and(!JOIN, Ordering::AcqRel);
-        if phase(prev) == COMPLETE {
-            drop(self.take());
-        }
-        // SAFETY: releases our reference.
+        let out = if phase(prev) == COMPLETE {
+            self.take()
+        } else {
+            None
+        };
+        // SAFETY: releases our reference. First, so a panicking output
+        // destructor cannot skip it (the output is ours now).
         unsafe { (self.header().vtable.drop_ref)(self.raw) };
+        drop(out);
     }
 }
 
@@ -636,15 +640,31 @@ pub(crate) fn run_turn(task: Runnable, pool: Option<&dyn WorkerPool>) {
     crate::time::defer_disarm(|| turn(task, pool));
 }
 
+/// Closes a worker turn, also on unwind: clears [`POOL`] (whose `'static`
+/// pointer must not outlive the turn's borrow) and turns the slot off,
+/// returning a task still in it (only after a panic) to its scheduler.
+struct EndTurn<'a>(&'a cell::Cell<Slot>);
+
+impl Drop for EndTurn<'_> {
+    fn drop(&mut self) {
+        POOL.set(None);
+        if let Slot::Full(p, _) = self.0.replace(Slot::Off) {
+            Runnable(p).requeue();
+        }
+    }
+}
+
 fn turn(task: Runnable, pool: Option<&dyn WorkerPool>) {
-    // Erased to 'static for the TLS slot; cleared before `pool`'s borrow ends.
+    // Erased to 'static for the TLS slot; cleared (by `EndTurn`, even on
+    // unwind) before `pool`'s borrow ends.
     let pool = pool.map(|p| {
         // SAFETY: only the lifetime changes; read only during this turn.
         NonNull::from(unsafe { mem::transmute::<&dyn WorkerPool, &'static dyn WorkerPool>(p) })
     });
-    POOL.set(pool);
     SLOT.with(|slot| {
         slot.set(Slot::Empty);
+        POOL.set(pool);
+        let end = EndTurn(slot);
         let mut task = task;
         let mut left = TURN_BUDGET;
         let rest = loop {
@@ -658,8 +678,7 @@ fn turn(task: Runnable, pool: Option<&dyn WorkerPool>) {
                 break Some(task);
             }
         };
-        slot.set(Slot::Off);
-        POOL.set(None);
+        drop(end);
         if let Some(t) = rest {
             t.requeue();
         }
@@ -790,9 +809,17 @@ impl LocalShared {
         }
         let mut remote = self.remote.lock().expect("rt: local queue lock poisoned");
         if remote.1 {
-            // Unreachable: the set completes every task before closing. Never
-            // drop a `!Send` future off its thread.
-            mem::forget(task);
+            // A remote wake that raced the set's drop: the set completed the
+            // task before closing (its future is gone), so dropping this
+            // reference touches no `!Send` state. Outside the lock.
+            drop(remote);
+            debug_assert_eq!(
+                // SAFETY: we own a reference.
+                phase(unsafe { task.0.as_ref() }.state.load(Ordering::Acquire)),
+                COMPLETE,
+                "rt: task queued on a closed LocalSet"
+            );
+            drop(task);
             return;
         }
         remote.0.push(task);
@@ -1362,6 +1389,111 @@ mod tests {
             total as usize,
             "rest ran from the queue"
         );
+    }
+
+    /// A scheduler panic inside a turn (here: re-queueing a task that spent
+    /// its budget) still closes the turn: no dangling pool pointer in `POOL`,
+    /// slot off, a slotted task handed back.
+    #[test]
+    fn turn_cleans_up_on_unwind() {
+        struct Pool;
+        impl WorkerPool for Pool {
+            fn block(&self) {}
+            fn unblock(&self) {}
+        }
+        #[derive(Clone)]
+        struct Boom(Lifo);
+        impl Schedule for Boom {
+            fn schedule(&self, task: Runnable) {
+                self.0.schedule(task);
+            }
+            fn requeue(&self, _task: Runnable) {
+                panic!("requeue failed (expected by this test)");
+            }
+        }
+        let q = Lifo(Queue::with_budget(1));
+        let boom = Boom(q.clone());
+        let ran = Arc::new(AtomicUsize::new(0));
+        // Fills the slot, then self-wakes and spends its budget: `requeue` panics.
+        let fut = {
+            let (q, ran) = (q.clone(), Arc::clone(&ran));
+            let mut child = Some(link(q.clone(), 0, ran));
+            std::future::poll_fn(move |cx| {
+                if let Some(c) = child.take() {
+                    let (r, _detached) = new(c, q.clone());
+                    q.schedule(r);
+                }
+                cx.waker().wake_by_ref();
+                Poll::<()>::Pending
+            })
+        };
+        let (r, _h) = new(fut, boom);
+        let pool = Pool;
+        let res = panic::catch_unwind(AssertUnwindSafe(|| run_turn(r, Some(&pool))));
+        assert!(res.is_err(), "scheduler panic propagates");
+        assert!(POOL.get().is_none(), "pool pointer cleared");
+        assert!(matches!(SLOT.get(), Slot::Off), "slot off");
+        assert_eq!(q.0.scheduled(), 1, "slotted task handed back");
+        q.0.run_all();
+        assert_eq!(ran.load(Ordering::SeqCst), 1, "and it still runs");
+    }
+
+    /// A panicking output destructor in `JoinHandle::drop` still releases the
+    /// handle's task reference.
+    #[test]
+    fn join_drop_releases_on_output_panic() {
+        struct PanicOnDrop;
+        impl Drop for PanicOnDrop {
+            fn drop(&mut self) {
+                panic!("output destructor panicked (expected by this test)");
+            }
+        }
+        let q = Queue::with_budget(1);
+        let h = q.spawn(async { PanicOnDrop });
+        q.run_all();
+        assert!(h.is_finished());
+        assert!(panic::catch_unwind(AssertUnwindSafe(|| drop(h))).is_err());
+        assert_eq!(
+            Arc::strong_count(&q.0),
+            1,
+            "task freed (its scheduler dropped)"
+        );
+    }
+
+    /// A remote wake that loses the race with the set's drop finds the queue
+    /// closed: its (completed) task is freed, not leaked.
+    #[test]
+    fn late_remote_wake_after_set_drop_frees_task() {
+        let set = LocalSet::new();
+        let g = gate();
+        let h = set.spawn_local(Gate(Arc::clone(&g)));
+        set.block_on(yield_now());
+        let shared = Arc::clone(&set.inner.shared);
+        let alive = Arc::downgrade(&shared);
+        let ptr = set.inner.tasks.borrow()[0].0;
+        // The remote waker's half of the race: IDLE → SCHEDULED, then (after
+        // the drop below) the push.
+        let header = || {
+            // SAFETY: `h` holds a reference.
+            unsafe { ptr.as_ref() }
+        };
+        let s = header().state.load(Ordering::Acquire);
+        let woke = state::wake(s).expect("idle");
+        header()
+            .state
+            .compare_exchange(s, woke, Ordering::AcqRel, Ordering::Acquire)
+            .expect("no concurrent change");
+        // SAFETY: the queued reference the wake would have created.
+        unsafe { Arc::increment_strong_count(ptr.as_ptr().cast::<Cell<Gate, LocalSched>>()) };
+        let task = Runnable(ptr);
+        drop(set);
+        assert!(h.is_finished(), "completed by the drop");
+        thread::spawn(move || shared.push(task))
+            .join()
+            .expect("remote push");
+        drop((h, g));
+        // The task's scheduler holds the set's queues: freed with the task.
+        assert!(alive.upgrade().is_none(), "task leaked");
     }
 
     /// `abort` from another thread cancels a `!Send` local task on the set's
