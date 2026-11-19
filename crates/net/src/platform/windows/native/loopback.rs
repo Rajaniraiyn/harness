@@ -269,6 +269,38 @@ fn expect_continue_once_per_server() {
     assert_eq!(expects, [(true, 100 << 10), (false, 100 << 10), (false, 1)]);
 }
 
+/// `417 Expectation Failed` (RFC 9110 §10.1.1): the request goes again
+/// without the expectation, whether the server refused it at the head or
+/// only after the body arrived (the bounded wait had sent it).
+#[test]
+fn expectation_failed_is_repeated_without_it() {
+    let heads = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = Arc::clone(&heads);
+    let (port, _) = server(Arc::new(move |r: &Seen| {
+        let head = r.head.to_ascii_lowercase();
+        let expects = head.contains("expect: 100-continue");
+        log.lock().expect("log").push((expects, r.body.len()));
+        if expects {
+            b"HTTP/1.1 417 Expectation Failed\r\nContent-Length: 0\r\n\r\n".to_vec()
+        } else {
+            ok(&r.body.len().to_string())
+        }
+    }));
+    let c = native();
+    rt::run(async {
+        let r = c
+            .send(Request::post(format!("http://127.0.0.1:{port}/up")).body(vec![b'u'; 100 << 10]))
+            .await
+            .expect("send");
+        assert_eq!(r.status, 200);
+        assert_eq!(&*r.text().await.expect("body"), "102400");
+    });
+    assert_eq!(
+        *heads.lock().expect("log"),
+        [(true, 100 << 10), (false, 100 << 10)]
+    );
+}
+
 #[test]
 fn timeouts_and_errors() {
     let (port, _) = server(Arc::new(|r: &Seen| {

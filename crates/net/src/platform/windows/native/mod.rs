@@ -775,8 +775,10 @@ async fn request_once(
                     if expected && head.status != 401 {
                         // Answered without a challenge: no more waiting.
                         shared.remember(origin, None);
-                        if head.status == 417 && !body_sent && !retried {
-                            // Expectation refused (RFC 9110 §10.1.1): again, without.
+                        if head.status == 417 && !retried {
+                            // Expectation refused (RFC 9110 §10.1.1): again,
+                            // without; replay-safe even if the bounded wait
+                            // had sent the body (the server declined it).
                             retried = true;
                             continue 'link;
                         }
