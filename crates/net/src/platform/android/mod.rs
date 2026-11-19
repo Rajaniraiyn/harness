@@ -39,6 +39,8 @@ pub(crate) struct NativeRequest {
     pub options: Arc<ClientOptions>,
     /// The client's app `Context`.
     pub context: Arc<Global<JObject<'static>>>,
+    /// The client's `HttpEngine` (held by the request until it starts).
+    pub engine: Arc<xfer::ClientEngine>,
 }
 
 /// Live Java objects of a transfer, for cancel / flow control.
@@ -166,6 +168,7 @@ impl BodyControl for Control {
 pub(crate) struct PlatformClient {
     options: Arc<ClientOptions>,
     context: Arc<Global<JObject<'static>>>,
+    engine: Arc<xfer::ClientEngine>,
 }
 
 impl std::fmt::Debug for PlatformClient {
@@ -196,6 +199,7 @@ impl PlatformClient {
         Ok(Self {
             options,
             context: Arc::new(context),
+            engine: Arc::default(),
         })
     }
 
@@ -207,6 +211,7 @@ impl PlatformClient {
             req,
             options: Arc::clone(&self.options),
             context: Arc::clone(&self.context),
+            engine: Arc::clone(&self.engine),
         };
         xfer::start(native, TransferHooks::new(tx))
     }

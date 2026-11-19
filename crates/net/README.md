@@ -89,7 +89,7 @@ No rustls / hyper / tokio on any target.
 
 Every `HttpEngine` call is in `Shim.java`, so `javac` checks it against `android.jar`. At run time only a missing `android.net.http` selects `HttpURLConnection`, once per process; any other setup failure is that request's error. The app `Context` is resolved when the `Client` is created; without one, creation fails with `Unsupported`.
 
-- **Engines** are keyed by engine-level settings (`decompress` → Brotli, `http_version`, `alt_svc_dir`) and kept for the process. `Http1` builds an engine with HTTP/2 and QUIC off, `Http2` one with QUIC off. A storage directory belongs to the first engine that uses it; another configuration naming it runs memory-only.
+- **Engines** are keyed by engine-level settings (`decompress` → Brotli, `http_version`, `alt_svc_dir`) and shared by the clients that match. An engine lives while a client that used it or a request on it does, then `HttpEngine.shutdown` runs on a short-lived thread (it may block; never under a lock, on the app's thread or on the engine's network thread). `Http1` builds an engine with HTTP/2 and QUIC off, `Http2` one with QUIC off. A storage directory belongs to the engine that uses it until that engine's shutdown returns; another engine naming it meanwhile runs memory-only.
 - **Redirects** go through the shared policy at each hop on both paths. `HttpEngine` follows natively when the next hop needs no header change, else the request is re-issued. A 3xx that is not followed arrives without its body (`HttpEngine` cannot read one).
 - **Cookies** use the app's `CookieHandler.getDefault()` when it set one, else a private `CookieManager` (`ACCEPT_ORIGINAL_SERVER`); `net` never installs or swaps the process handler. Cookies are read and stored with each hop's URL. `HttpURLConnection` applies an app-installed default handler by itself, so `skip_cookies` cannot suppress that handler on the fallback path.
 - **Proxies**: `HttpEngine` has no proxy API, so `ProxyOptions::None` / `Custom` use `HttpURLConnection` (plain HTTP proxies only: an `https://` proxy fails `Client` creation with `Unsupported`; the bypass list is honored).
@@ -183,4 +183,4 @@ See `examples/rt_parallel.rs`. Tune per-host parallelism with the portable `max_
 - Apple: many tasks in flight; one serial delegate queue keeps per-task data ordered.
 - Windows: connect-handle cache is exclusive per host:port for the life of a transfer (parallel same-host opens extra connects; H2 mux is per-request handle).
 - Windows: bulk bodies use direct `WinHttpReadData` (completes when the buffer fills); `text/event-stream` bodies ask `WinHttpQueryDataAvailable` first, so a flushed event is delivered at once.
-- Android: engines (one per engine-level config) and worker pools are process-wide; cookies are per request.
+- Android: engines (one per engine-level config) are shared while a client or request holds them; worker pools are process-wide; cookies are per request.

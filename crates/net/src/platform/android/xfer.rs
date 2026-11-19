@@ -17,7 +17,7 @@ use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::thread;
 
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Uri, Version, header};
@@ -229,27 +229,99 @@ impl EngineKey {
 
 struct EngineEntry {
     key: EngineKey,
-    /// Storage directory this engine owns (Cronet allows one engine per directory).
+    /// Storage directory this engine owns (Cronet allows one engine per
+    /// directory), until its shutdown has finished.
     store: Option<String>,
-    engine: Arc<Global<JObject<'static>>>,
+    /// Dead once the last client and request let go; the entry goes when
+    /// the engine's shutdown returns.
+    engine: Weak<Engine>,
 }
 
+/// Live and retiring engines. Lookups hold no engine alive.
 static ENGINES: Mutex<Vec<EngineEntry>> = Mutex::new(Vec::new());
 
-/// The engine for `options`' engine-level settings, built on first use and
-/// kept for the process (`HttpEngine` has no per-request version, Brotli or
-/// storage knobs). A storage directory already owned by another
-/// configuration's engine is not shared: this engine is then memory-only.
+/// One `HttpEngine`, held by the clients whose engine-level settings match
+/// (from their first request) and by each request in flight on it. When the
+/// last of them lets go it is shut down (`HttpEngine.shutdown`: no active
+/// request, never on the engine's network thread, may block until its
+/// resources are released) on a short-lived thread of its own: never under
+/// the map lock, nor on whatever thread dropped it (an app or UI thread, or
+/// an executor thread running a terminal callback).
+pub(crate) struct Engine {
+    /// `Some` until dropped.
+    obj: Option<Global<JObject<'static>>>,
+}
+
+impl Engine {
+    fn obj(&self) -> &Global<JObject<'static>> {
+        self.obj.as_ref().expect("engine used after drop")
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        let Some(obj) = self.obj.take() else {
+            return;
+        };
+        // The map entry's identity: its `Weak` still points here.
+        let me = std::ptr::from_ref(self).addr();
+        let _ = thread::Builder::new()
+            .name("net-android-retire".into())
+            .spawn(move || {
+                if let Ok(vm) = java_vm() {
+                    let _: Result<(), jni::errors::Error> = vm.attach_current_thread(|env| {
+                        if env
+                            .call_method(&obj, jni_str!("shutdown"), jni_sig!(() -> void), &[])
+                            .is_err()
+                        {
+                            clear_exception(env);
+                        }
+                        Ok(())
+                    });
+                }
+                drop(obj);
+                lock(&ENGINES).retain(|e| e.engine.as_ptr().addr() != me);
+            });
+    }
+}
+
+/// A client's engine, resolved by its first `HttpEngine` request.
+#[derive(Default)]
+pub(crate) struct ClientEngine(OnceLock<Arc<Engine>>);
+
+impl ClientEngine {
+    fn get(
+        &self,
+        env: &mut Env<'_>,
+        ctx: &JObject<'_>,
+        options: &ClientOptions,
+    ) -> Result<Arc<Engine>, Unavailable> {
+        if let Some(e) = self.0.get() {
+            return Ok(Arc::clone(e));
+        }
+        let engine = engine_for(env, ctx, options)?;
+        Ok(Arc::clone(self.0.get_or_init(|| engine)))
+    }
+}
+
+/// The live engine for `options`' engine-level settings, or a new one
+/// (`HttpEngine` has no per-request version, Brotli or storage knobs). A
+/// storage directory still owned by another engine (also one shutting
+/// down) is not shared: this engine is then memory-only.
 fn engine_for(
     env: &mut Env<'_>,
     ctx: &JObject<'_>,
     options: &ClientOptions,
-) -> Result<Arc<Global<JObject<'static>>>, Unavailable> {
+) -> Result<Arc<Engine>, Unavailable> {
     load_shim(env, ctx)?;
     let key = EngineKey::of(options);
     let mut engines = lock(&ENGINES);
-    if let Some(e) = engines.iter().find(|e| e.key == key) {
-        return Ok(Arc::clone(&e.engine));
+    if let Some(e) = engines
+        .iter()
+        .filter(|e| e.key == key)
+        .find_map(|e| e.engine.upgrade())
+    {
+        return Ok(e);
     }
     let built = (|| -> Result<(Global<JObject<'static>>, Option<String>), jni::errors::Error> {
         let store = key
@@ -266,11 +338,11 @@ fn engine_for(
         Ok((env.new_global_ref(&engine)?, store))
     })();
     let (engine, store) = built.map_err(|e| Unavailable::from_pending(env, &e))?;
-    let engine = Arc::new(engine);
+    let engine = Arc::new(Engine { obj: Some(engine) });
     engines.push(EngineEntry {
         key,
         store,
-        engine: Arc::clone(&engine),
+        engine: Arc::downgrade(&engine),
     });
     Ok(engine)
 }
@@ -370,7 +442,7 @@ impl Hop {
 /// State lent to Java for one `UrlRequest` (see [`Lease`]).
 struct Session {
     hooks: Arc<TransferHooks>,
-    engine: Arc<Global<JObject<'static>>>,
+    engine: Arc<Engine>,
     options: Arc<ClientOptions>,
     network: Option<Arc<Global<JObject<'static>>>>,
     jar: Option<Arc<Jar>>,
@@ -685,7 +757,7 @@ fn url_request(env: &mut Env<'_>, session: &Arc<Session>) -> Result<(), NetError
         let url = env.new_string(&req.url)?;
         let method = env.new_string(req.method.as_str())?;
         let executor = shared_executor(env)?;
-        let engine = env.new_local_ref(&**s.engine)?;
+        let engine = env.new_local_ref(s.engine.obj())?;
         let network = match &s.network {
             Some(n) => env.new_local_ref(&**n)?,
             None => JObject::null(),
@@ -879,6 +951,7 @@ fn exchange(
         req,
         options,
         context,
+        engine,
     } = request;
     let ctx = env.new_local_ref(&*context)?;
     let network = network_check(env, &ctx, options.network_access())?;
@@ -890,7 +963,7 @@ fn exchange(
     // HttpEngine has no proxy API (it follows the system proxy): explicit
     // and disabled proxies take `HttpURLConnection`.
     if matches!(options.proxy, ProxyOptions::System) {
-        match engine_for(env, &ctx, &options) {
+        match engine.get(env, &ctx, &options) {
             Ok(engine) => {
                 let network = match &network {
                     Some(n) => Some(Arc::new(env.new_global_ref(n)?)),
