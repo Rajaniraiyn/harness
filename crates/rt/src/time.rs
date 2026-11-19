@@ -190,7 +190,7 @@ pub(crate) fn defer_disarm<R>(f: impl FnOnce() -> R) -> R {
 }
 
 /// Indices of the set bits of `mask`, lowest first.
-fn ones(mut mask: u16) -> impl Iterator<Item = usize> {
+pub(crate) fn ones(mut mask: u16) -> impl Iterator<Item = usize> {
     iter::from_fn(move || {
         (mask != 0).then(|| {
             let i = mask.trailing_zeros() as usize;

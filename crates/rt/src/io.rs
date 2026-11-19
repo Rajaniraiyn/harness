@@ -7,7 +7,7 @@
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, ready};
 
 use atomic_waker::AtomicWaker;
 
@@ -285,11 +285,7 @@ impl Registration {
         mut op: impl FnMut(Ready) -> io::Result<R>,
     ) -> Poll<io::Result<R>> {
         loop {
-            let ev = match self.poll_ready(cx, interest) {
-                Poll::Ready(Ok(ev)) => ev,
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Pending => return Poll::Pending,
-            };
+            let ev = ready!(self.poll_ready(cx, interest))?;
             match op(ev.ready) {
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => self.clear_ready(ev),
                 r => return Poll::Ready(r),
