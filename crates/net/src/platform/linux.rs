@@ -1419,6 +1419,10 @@ impl Reactor {
             Cmd::Start(mut tb) => {
                 // SAFETY: not yet on the multi → no callbacks can alias.
                 let t = unsafe { tb.get() };
+                // A cancellation posted before Start may already have been consumed.
+                if t.tx.is_closed() {
+                    return;
+                }
                 t.easy.attach_share(self.share);
                 let (id, easy) = (t.id, t.easy.raw());
                 // SAFETY: valid easy + multi, reactor thread.

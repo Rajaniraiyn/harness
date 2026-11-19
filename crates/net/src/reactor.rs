@@ -211,7 +211,7 @@ struct State {
     paused: bool,
     /// Terminal: close / fail / cancel happened; further pushes are dropped.
     closed: bool,
-    /// Consumer dropped the [`BodyStream`].
+    /// The consumer dropped the body or the total deadline expired.
     cancelled: bool,
     control: Option<Control>,
     /// [`HeadInfo::url`], until the core takes it.
@@ -328,9 +328,15 @@ impl Shared {
 
     /// Total deadline passed: fail what is still open and cancel the backend.
     fn expire(&self) {
-        let control = self
-            .lock()
-            .terminate(Some(NetError::timeout(TimeoutPhase::Total)));
+        let control = {
+            let mut s = self.lock();
+            if s.closed {
+                return;
+            }
+            // The backend may install its control after the timer fires.
+            s.cancelled = true;
+            s.terminate(Some(NetError::timeout(TimeoutPhase::Total)))
+        };
         self.waker.wake();
         if let Some(control) = control {
             control.cancel();
@@ -906,6 +912,16 @@ mod tests {
                 phase: TimeoutPhase::Total
             }))
         ));
+        assert_eq!(p.cancels.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn deadline_cancels_control_installed_after_expiry() {
+        let (tx, mut rx) = BodyStream::pair();
+        rx.set_deadline(Instant::now());
+        let p = probe(&tx);
+        assert_eq!(p.cancels.load(Ordering::SeqCst), 1);
+        drop(rx);
         assert_eq!(p.cancels.load(Ordering::SeqCst), 1);
     }
 
