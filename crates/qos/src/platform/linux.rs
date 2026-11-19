@@ -3,12 +3,16 @@
 //! Android sets niceness and timer slack. Its framework retains control
 //! of scheduling groups.
 //!
+//! `sched_setattr` (with the uclamp fields) is a raw `libc` syscall: neither
+//! libc's struct nor rustix covers it. Everything else goes through rustix.
+//!
 //! New threads inherit their creator's niceness, policy and timer slack.
 //! Raising priority or leaving `SCHED_IDLE` may fail with `EPERM` without
 //! `CAP_SYS_NICE` or a permissive `RLIMIT_NICE`. Use dedicated threads
 //! for work that lowers priority and cannot restore it.
 
 use std::io;
+use std::num::NonZeroU64;
 
 use crate::Qos;
 
@@ -19,7 +23,7 @@ struct Knobs {
     nice: i32,
     /// `PR_SET_TIMERSLACK` in ns: lets the kernel coalesce wakeups; 0 restores
     /// the inherited default (50 µs).
-    slack_ns: libc::c_ulong,
+    slack_ns: u64,
     /// Linux scheduler policy: `SCHED_IDLE` runs only on otherwise idle CPUs,
     /// `SCHED_BATCH` skips wakeup preemption.
     #[cfg(target_os = "linux")]
@@ -52,15 +56,6 @@ const fn knobs(qos: Qos) -> Knobs {
     }
 }
 
-#[inline]
-fn check(rc: libc::c_long) -> io::Result<()> {
-    if rc == -1 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
-}
-
 #[cfg(target_os = "linux")]
 fn set_sched(k: Knobs) -> io::Result<()> {
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -87,7 +82,12 @@ fn set_sched(k: Knobs) -> io::Result<()> {
     let call = |attr: &mut SchedAttr| {
         // SAFETY: pid 0 = calling thread; `attr` is a writable sched_attr of
         // `attr.size` bytes. The kernel can write the supported size on E2BIG.
-        check(unsafe { libc::syscall(libc::SYS_sched_setattr, 0, &raw mut *attr, 0) })
+        let rc = unsafe { libc::syscall(libc::SYS_sched_setattr, 0, &raw mut *attr, 0) };
+        if rc == -1 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
     };
     let mut attr = SchedAttr {
         size: size_of::<SchedAttr>() as u32,
@@ -117,17 +117,16 @@ fn set_sched(k: Knobs) -> io::Result<()> {
 
 #[cfg(target_os = "android")]
 fn set_sched(k: Knobs) -> io::Result<()> {
-    // SAFETY: gettid has no preconditions.
-    let tid = unsafe { libc::gettid() };
-    // SAFETY: setpriority on the calling thread's tid (Linux niceness is per-thread).
-    let rc = unsafe { libc::setpriority(libc::PRIO_PROCESS, tid as libc::id_t, k.nice) };
-    check(rc.into())
+    // Linux niceness is per thread: PRIO_PROCESS with a tid sets just this one.
+    let tid = rustix::thread::gettid();
+    Ok(rustix::process::setpriority_process(Some(tid), k.nice)?)
 }
 
 pub(crate) fn apply(_prev: Option<Qos>, qos: Qos) -> io::Result<()> {
     let k = knobs(qos);
     set_sched(k)?;
-    // SAFETY: PR_SET_TIMERSLACK on the calling thread; value is a plain integer.
-    let rc = unsafe { libc::prctl(libc::PR_SET_TIMERSLACK, k.slack_ns) };
-    check(rc.into())
+    // Zero (`None`) restores the inherited default slack.
+    Ok(rustix::thread::set_current_timer_slack(NonZeroU64::new(
+        k.slack_ns,
+    ))?)
 }

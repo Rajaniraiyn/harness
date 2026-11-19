@@ -380,8 +380,8 @@ mod tests {
     /// could never raise it back).
     #[test]
     fn workers_do_not_inherit_a_lowered_creator() {
-        // SAFETY: plain syscall on the calling thread (Linux nice is per thread).
-        let nice = || unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
+        // Linux nice is per thread: `getpriority(PRIO_PROCESS, 0)` reads the caller's.
+        let nice = || rustix::process::getpriority_process(None).expect("getpriority");
         let base = thread::spawn(nice).join().expect("baseline thread");
         let background = Pool::new(Config {
             name: "rt-test-bg",

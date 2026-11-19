@@ -19,7 +19,9 @@ unicode-segmentation = { workspace = true }
 unicode-width = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
+# Signal dispositions only (rustix has no stable sigaction).
 libc = { workspace = true }
+rustix = { workspace = true, features = ["termios", "event", "pipe", "fs", "stdio"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [

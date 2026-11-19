@@ -24,7 +24,7 @@ rt-macros = { workspace = true }
 dispatch2 = { workspace = true, features = ["std"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
-libc = { workspace = true }
+rustix = { workspace = true, features = ["event", "time", "process"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [

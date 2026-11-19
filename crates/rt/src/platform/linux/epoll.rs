@@ -11,11 +11,15 @@
 //! thread (every registration's only event source) nor costs other wakes.
 
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use std::sync::{Arc, Mutex, MutexGuard, Once, OnceLock};
 use std::thread;
 
 use qos::Qos;
+use rustix::buffer::spare_capacity;
+use rustix::event::epoll::{self, EventData, EventFlags};
+use rustix::event::{EventfdFlags, eventfd};
+use rustix::io::Errno;
 
 use crate::io::Ready;
 use crate::platform::{Interest, IoSource, RegReady};
@@ -46,8 +50,7 @@ impl IoSource for OsIo {
     fn new(fd: OwnedIo, interest: Interest, ready: &Arc<RegReady>, _qos: Qos) -> io::Result<Self> {
         let r = reactor()?;
         let token = r.slab().insert(Arc::clone(ready));
-        let events = interest_to_events(interest);
-        if let Err(e) = r.ctl(libc::EPOLL_CTL_ADD, fd.as_raw_fd(), events, token) {
+        if let Err(e) = r.add(fd.as_fd(), interest_to_events(interest), token) {
             r.slab().remove(token);
             return Err(e);
         }
@@ -67,7 +70,7 @@ impl Drop for OsIo {
     fn drop(&mut self) {
         if let Ok(r) = reactor() {
             // DEL before freeing the token; the fd closes after this body.
-            let _ = r.ctl(libc::EPOLL_CTL_DEL, self.fd.as_raw_fd(), 0, 0);
+            let _ = epoll::delete(&r.epfd, &self.fd);
             r.slab().remove(self.token);
         }
     }
@@ -121,12 +124,12 @@ impl Slab {
 
 /// Process reactor; the epoll thread starts with the first registration.
 pub(super) fn reactor() -> io::Result<&'static Reactor> {
-    static R: OnceLock<Result<Reactor, i32>> = OnceLock::new();
+    static R: OnceLock<Result<Reactor, Errno>> = OnceLock::new();
     static START: Once = Once::new();
     let r = R
         .get_or_init(Reactor::new)
         .as_ref()
-        .map_err(|&e| io::Error::from_raw_os_error(e))?;
+        .map_err(|&e| io::Error::from(e))?;
     // Inherits the class of the first caller: one this crate never moved
     // (pool workers start it before changing theirs; see `pool`).
     START.call_once(|| {
@@ -150,56 +153,34 @@ pub(super) fn launch(job: Launch) -> Result<(), Launch> {
         .lock()
         .expect("rt: epoll launch lock poisoned")
         .push(job);
-    let one = 1u64.to_ne_bytes();
-    // SAFETY: writes 8 bytes from a local to our eventfd. It only fails when
-    // the counter is about to overflow, i.e. when a wake is pending anyway.
-    let _ = unsafe { libc::write(r.launch_fd.as_raw_fd(), one.as_ptr().cast(), one.len()) };
+    // Fails only when the counter is about to overflow, i.e. when a wake is
+    // pending anyway.
+    let _ = rustix::io::write(&r.launch_fd, &1u64.to_ne_bytes());
     Ok(())
 }
 
 impl Reactor {
-    fn new() -> Result<Self, i32> {
-        let last_err = || {
-            io::Error::last_os_error()
-                .raw_os_error()
-                .unwrap_or(libc::EIO)
-        };
-        // SAFETY: plain syscall; result checked.
-        let fd = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
-        if fd < 0 {
-            return Err(last_err());
-        }
-        // SAFETY: fresh fd we own.
-        let epfd = unsafe { OwnedFd::from_raw_fd(fd) };
-        // SAFETY: plain syscall; result checked.
-        let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
-        if fd < 0 {
-            return Err(last_err());
-        }
+    fn new() -> Result<Self, Errno> {
         let r = Self {
-            epfd,
+            epfd: epoll::create(epoll::CreateFlags::CLOEXEC)?,
             slab: Mutex::new(Slab::default()),
-            // SAFETY: fresh fd we own.
-            launch_fd: unsafe { OwnedFd::from_raw_fd(fd) },
+            launch_fd: eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK)?,
             launches: Mutex::new(Vec::new()),
         };
-        let events = (libc::EPOLLIN | libc::EPOLLET) as u32;
-        r.ctl(libc::EPOLL_CTL_ADD, fd, events, LAUNCH_TOKEN)
-            .map_err(|e| e.raw_os_error().unwrap_or(libc::EIO))?;
+        let flags = EventFlags::IN | EventFlags::ET;
+        epoll::add(
+            &r.epfd,
+            &r.launch_fd,
+            EventData::new_u64(LAUNCH_TOKEN),
+            flags,
+        )?;
         Ok(r)
     }
 
     /// Run the queued [`launch`] jobs.
     fn run_launches(&self) {
-        let mut buf = [0u8; 8];
-        // SAFETY: drain the counter of our nonblocking eventfd into a local buffer.
-        let _ = unsafe {
-            libc::read(
-                self.launch_fd.as_raw_fd(),
-                buf.as_mut_ptr().cast(),
-                buf.len(),
-            )
-        };
+        // Drain the counter of our nonblocking eventfd.
+        let _ = rustix::io::read(&self.launch_fd, &mut [0u8; 8]);
         let jobs = std::mem::take(
             &mut *self
                 .launches
@@ -215,44 +196,32 @@ impl Reactor {
         self.slab.lock().expect("rt: epoll slab lock poisoned")
     }
 
-    pub(super) fn ctl(&self, op: i32, fd: RawFd, events: u32, token: u64) -> io::Result<()> {
-        let mut ev = libc::epoll_event { events, u64: token };
-        // SAFETY: valid epfd; `ev` outlives the call (ignored for DEL).
-        let rc = unsafe { libc::epoll_ctl(self.epfd.as_raw_fd(), op, fd, &raw mut ev) };
-        if rc < 0 {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(())
-        }
+    /// Add `fd` to the epoll set under `token`.
+    pub(super) fn add(&self, fd: BorrowedFd<'_>, flags: EventFlags, token: u64) -> io::Result<()> {
+        Ok(epoll::add(
+            &self.epfd,
+            fd,
+            EventData::new_u64(token),
+            flags,
+        )?)
     }
 
     fn run(&self) -> ! {
-        let mut events = [libc::epoll_event { events: 0, u64: 0 }; 64];
+        let mut events: Vec<epoll::Event> = Vec::with_capacity(64);
         let mut fire: Vec<(Arc<RegReady>, u8)> = Vec::new();
         let mut timers: Vec<usize> = Vec::new();
         let mut launches = false;
         loop {
-            // SAFETY: valid epfd; buffer length matches `maxevents`.
-            let n = unsafe {
-                libc::epoll_wait(
-                    self.epfd.as_raw_fd(),
-                    events.as_mut_ptr(),
-                    events.len() as i32,
-                    -1,
-                )
-            };
-            if n < 0 {
-                let e = io::Error::last_os_error();
-                assert!(
-                    e.kind() == io::ErrorKind::Interrupted,
-                    "rt: epoll_wait failed: {e}"
-                );
-                continue;
+            events.clear();
+            match epoll::wait(&self.epfd, spare_capacity(&mut events), None) {
+                Ok(_) => {}
+                Err(Errno::INTR) => continue,
+                Err(e) => panic!("rt: epoll_wait failed: {e}"),
             }
             {
                 let slab = self.slab();
-                for ev in &events[..n as usize] {
-                    let (token, bits) = (ev.u64, ev.events);
+                for ev in &events {
+                    let (token, bits) = (ev.data.u64(), ev.flags);
                     if token == LAUNCH_TOKEN {
                         launches = true;
                     } else if let Some(i) = super::timerfd::driver_index(token) {
@@ -279,27 +248,27 @@ impl Reactor {
     }
 }
 
-fn interest_to_events(interest: Interest) -> u32 {
-    let mut e = (libc::EPOLLET | libc::EPOLLRDHUP) as u32;
+fn interest_to_events(interest: Interest) -> EventFlags {
+    let mut e = EventFlags::ET | EventFlags::RDHUP;
     if interest.contains(Interest::READABLE) {
-        e |= libc::EPOLLIN as u32;
+        e |= EventFlags::IN;
     }
     if interest.contains(Interest::WRITABLE) {
-        e |= libc::EPOLLOUT as u32;
+        e |= EventFlags::OUT;
     }
     e
 }
 
-fn events_to_ready(events: u32) -> u8 {
+fn events_to_ready(events: EventFlags) -> u8 {
     let both = Ready::READABLE.bits() | Ready::WRITABLE.bits();
     let mut bits = 0u8;
-    if events & (libc::EPOLLIN | libc::EPOLLRDHUP) as u32 != 0 {
+    if events.intersects(EventFlags::IN | EventFlags::RDHUP) {
         bits |= Ready::READABLE.bits();
     }
-    if events & libc::EPOLLOUT as u32 != 0 {
+    if events.contains(EventFlags::OUT) {
         bits |= Ready::WRITABLE.bits();
     }
-    if events & (libc::EPOLLERR | libc::EPOLLHUP) as u32 != 0 {
+    if events.intersects(EventFlags::ERR | EventFlags::HUP) {
         bits |= both;
     }
     bits
@@ -324,10 +293,10 @@ mod tests {
     #[test]
     fn err_hup_wake_both() {
         let both = Ready::READABLE.bits() | Ready::WRITABLE.bits();
-        assert_eq!(events_to_ready(libc::EPOLLHUP as u32), both, "hup");
-        assert_eq!(events_to_ready(libc::EPOLLERR as u32), both, "err");
+        assert_eq!(events_to_ready(EventFlags::HUP), both, "hup");
+        assert_eq!(events_to_ready(EventFlags::ERR), both, "err");
         assert_eq!(
-            events_to_ready(libc::EPOLLRDHUP as u32),
+            events_to_ready(EventFlags::RDHUP),
             Ready::READABLE.bits(),
             "rdhup"
         );

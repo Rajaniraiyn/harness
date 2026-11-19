@@ -9,10 +9,15 @@
 //! ~5 min after resume, as with tokio / std). `CLOCK_BOOTTIME` would fire
 //! early relative to `Instant` and force re-arm loops.
 
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, OwnedFd};
 use std::time::Duration;
 
 use qos::Qos;
+use rustix::event::Timespec;
+use rustix::event::epoll::EventFlags;
+use rustix::time::{
+    Itimerspec, TimerfdClockId, TimerfdFlags, TimerfdTimerFlags, timerfd_create, timerfd_settime,
+};
 
 use super::epoll::reactor;
 use crate::platform::{Arm, Driver, Timer};
@@ -39,23 +44,11 @@ pub(crate) struct OsTimer {
 
 impl Timer for OsTimer {
     fn new(_driver: &'static Driver, qos: Qos) -> Self {
-        // SAFETY: plain syscall; result checked.
-        let raw = unsafe {
-            libc::timerfd_create(
-                libc::CLOCK_MONOTONIC,
-                libc::TFD_CLOEXEC | libc::TFD_NONBLOCK,
-            )
-        };
-        assert!(
-            raw >= 0,
-            "rt: timerfd_create failed: {}",
-            std::io::Error::last_os_error()
-        );
-        // SAFETY: fresh fd we own.
-        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
-        let events = (libc::EPOLLIN | libc::EPOLLET) as u32;
+        let flags = TimerfdFlags::CLOEXEC | TimerfdFlags::NONBLOCK;
+        let fd = timerfd_create(TimerfdClockId::Monotonic, flags)
+            .unwrap_or_else(|e| panic!("rt: timerfd_create failed: {e}"));
         reactor()
-            .and_then(|r| r.ctl(libc::EPOLL_CTL_ADD, fd.as_raw_fd(), events, token(qos)))
+            .and_then(|r| r.add(fd.as_fd(), EventFlags::IN | EventFlags::ET, token(qos)))
             .unwrap_or_else(|e| panic!("rt: timer driver: {e}"));
         Self { fd }
     }
@@ -73,25 +66,19 @@ impl Timer for OsTimer {
 impl OsTimer {
     /// One-shot expiry after `d`; zero disarms.
     fn set(&self, d: Duration) {
-        let spec = libc::itimerspec {
-            it_interval: libc::timespec {
-                tv_sec: 0,
+        let zero = Timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        let spec = Itimerspec {
+            it_interval: zero,
+            it_value: Timespec::try_from(d).unwrap_or(Timespec {
+                tv_sec: i64::MAX,
                 tv_nsec: 0,
-            },
-            it_value: libc::timespec {
-                tv_sec: libc::time_t::try_from(d.as_secs()).unwrap_or(libc::time_t::MAX),
-                tv_nsec: libc::c_long::from(d.subsec_nanos()),
-            },
+            }),
         };
-        // SAFETY: our timerfd; `spec` outlives the call. Cannot fail for valid args.
-        unsafe {
-            libc::timerfd_settime(
-                self.fd.as_raw_fd(),
-                0,
-                &raw const spec,
-                std::ptr::null_mut(),
-            )
-        };
+        // Cannot fail for our own timerfd and a valid value.
+        let _ = timerfd_settime(&self.fd, TimerfdTimerFlags::empty(), &spec);
     }
 }
 
@@ -99,9 +86,8 @@ impl OsTimer {
 pub(super) fn expired(i: usize) {
     let d = &DRIVERS[i];
     if let Some(t) = d.alarm() {
-        let mut buf = [0u8; 8];
-        // SAFETY: drain the expiry counter of our nonblocking timerfd into a local buffer.
-        let _ = unsafe { libc::read(t.fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+        // Drain the expiry counter of our nonblocking timerfd.
+        let _ = rustix::io::read(&t.fd, &mut [0u8; 8]);
     }
     d.fire();
 }
