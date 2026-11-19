@@ -149,6 +149,7 @@ dependencies = [
 name = "input"
 version = "0.1.0"
 dependencies = [
+ "errno",
  "libc",
  "memchr",
  "rustix",

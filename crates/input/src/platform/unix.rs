@@ -69,19 +69,30 @@ fn restore_tty() {
         .compare_exchange(RAW, RESTORING, Ordering::AcqRel, Ordering::Relaxed)
         .is_ok()
     {
+        // Modes first: the escape write can block on a stalled pty, and a
+        // fatal signal arriving meanwhile must not leave the tty raw.
+        set_saved_modes();
         // Best effort: nothing useful to do on failure while restoring.
         let _ = rustix::io::write(stdout(), EXIT_SEQ);
-        // SAFETY: `RESTORING` keeps the lease, so nothing writes `SAVED` while
-        // this reference lives.
-        let saved: &MaybeUninit<Termios> = unsafe { &*SAVED.0.get() };
-        // SAFETY: `RAW` means `SAVED` holds the termios written by `enter_raw`.
-        let saved = unsafe { saved.assume_init_ref() };
-        let _ = tcsetattr(stdin(), OptionalActions::Now, saved);
         STATE.store(CLAIMED, Ordering::Release);
     }
 }
 
+/// Put back the modes in `SAVED`. Only while `RESTORING` (or `RAW`), when
+/// they are the cooked modes and nothing rewrites them.
+fn set_saved_modes() {
+    // SAFETY: callers hold `RESTORING`, which keeps the lease, so nothing
+    // writes `SAVED` while this reference lives.
+    let saved: &MaybeUninit<Termios> = unsafe { &*SAVED.0.get() };
+    // SAFETY: `RAW`/`RESTORING` mean `SAVED` holds the termios from `enter_raw`.
+    let saved = unsafe { saved.assume_init_ref() };
+    let _ = tcsetattr(stdin(), OptionalActions::Now, saved);
+}
+
 extern "C" fn on_wake(sig: libc::c_int) {
+    // A failed write (full pipe) sets errno on libc backends: the interrupted
+    // code must still see its own.
+    let saved_errno = errno::errno();
     let flag = if sig == libc::SIGWINCH { &WINCH } else { &CONT };
     flag.store(true, Ordering::Relaxed);
     let fd = WAKE_WRITE.load(Ordering::Acquire);
@@ -91,10 +102,16 @@ extern "C" fn on_wake(sig: libc::c_int) {
         // A full pipe (EAGAIN) is fine: a wake is already pending.
         let _ = rustix::io::write(fd, &[0]);
     }
+    errno::set_errno(saved_errno);
 }
 
 extern "C" fn on_fatal(sig: libc::c_int) {
     restore_tty();
+    // Another thread (panic hook) or the interrupted code (`leave_raw`) is
+    // mid-restore: the process ends now, so put the modes back ourselves.
+    if STATE.load(Ordering::Acquire) == RESTORING {
+        set_saved_modes();
+    }
     // SAFETY: async-signal-safe; with the default disposition back in place the
     // re-raised signal (blocked until this handler returns) terminates as usual.
     unsafe { libc::signal(sig, libc::SIG_DFL) };
@@ -249,6 +266,14 @@ impl Term {
         let Ok(cooked) = tcgetattr(stdin()) else {
             return Ok(None);
         };
+        // macOS `poll` does not support device fds such as `/dev/tty`
+        // (POLLNVAL at once): read such input cooked instead of hanging.
+        let mut probe = [PollFd::from_borrowed_fd(stdin(), PollFlags::IN)];
+        if poll(&mut probe, Some(&Timespec::default())).is_err()
+            || probe[0].revents().contains(PollFlags::NVAL)
+        {
+            return Ok(None);
+        }
         let wake = wake_pipe()?;
         super::install_panic_hook(restore_tty);
         Ok(Some(Self {
@@ -440,7 +465,16 @@ fn raw_mode(cooked: &Termios) -> Termios {
     // ISIG off: Ctrl+C / Ctrl+Z / Ctrl+\ are keys; the bindings implement them.
     raw.local_modes -=
         LocalModes::ECHO | LocalModes::ICANON | LocalModes::IEXTEN | LocalModes::ISIG;
-    raw.input_modes -= InputModes::IXON | InputModes::ICRNL | InputModes::INLCR | InputModes::IGNCR;
+    // As cfmakeraw, minus OPOST: no flow control, CR/NL translation, 8th-bit
+    // stripping (corrupts UTF-8), parity marks, or SIGINT on a break.
+    raw.input_modes -= InputModes::IXON
+        | InputModes::ICRNL
+        | InputModes::INLCR
+        | InputModes::IGNCR
+        | InputModes::ISTRIP
+        | InputModes::INPCK
+        | InputModes::PARMRK
+        | InputModes::BRKINT;
     raw.special_codes[SpecialCodeIndex::VMIN] = 1;
     raw.special_codes[SpecialCodeIndex::VTIME] = 0;
     raw

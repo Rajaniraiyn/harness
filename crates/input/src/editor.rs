@@ -250,7 +250,9 @@ impl<H: Helper> Editor<H> {
                 #[cfg(unix)]
                 Event::Eof => {
                     self.paint.finish(line, &self.helper, "");
-                    send(term, &mut self.paint)?;
+                    // After a hangup the final frame cannot be written (EIO):
+                    // still end of input, not an error.
+                    let _ = send(term, &mut self.paint);
                     return Ok(None);
                 }
             };

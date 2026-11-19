@@ -69,6 +69,8 @@ futures-core = { version = "0.3", default-features = false }
 futures-util = { version = "0.3", default-features = false }
 http = "1"
 libc = { version = "0.2", default-features = false }
+# errno save/restore in signal handlers (shared with rustix's libc backend).
+errno = { version = "0.3", default-features = false }
 # Unix syscalls: typed, safe wrappers (raw syscalls on Linux, libc elsewhere).
 rustix = { version = "1", default-features = false, features = ["std"] }
 serde = { version = "1", default-features = false }

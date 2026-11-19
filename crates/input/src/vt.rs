@@ -90,6 +90,13 @@ fn decode_ss3(src: &mut impl ByteSource) -> std::io::Result<Option<KeyEvent>> {
         // `ESC O` then silence: Alt+Shift+O.
         return Ok(Some(KeyEvent::new(KeyCode::Char('O'), Mods::ALT)));
     };
+    // `ESC O <mod> <final>` (rxvt, old xterm): the modifier comes first.
+    if let Some(m) = char::from(b).to_digit(10) {
+        let Some(f) = src.next_byte(Some(SEQ_TIMEOUT))? else {
+            return Ok(None);
+        };
+        return Ok(cursor_key(f).map(|k| KeyEvent::new(k, mods_from_param(m))));
+    }
     Ok(cursor_key(b)
         .or_else(|| (b == b'M').then_some(KeyCode::Enter))
         .map(KeyEvent::plain))

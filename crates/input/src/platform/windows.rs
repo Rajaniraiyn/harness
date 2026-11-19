@@ -137,7 +137,10 @@ fn write_console(h: HANDLE, mut wide: &[u16]) -> io::Result<()> {
         if ok == 0 {
             return Err(io::Error::last_os_error());
         }
-        wide = &wide[(written as usize).clamp(1, n)..];
+        if written == 0 {
+            return Err(io::ErrorKind::WriteZero.into());
+        }
+        wide = &wide[(written as usize).min(n)..];
     }
     Ok(())
 }
@@ -206,6 +209,13 @@ impl Term {
                 "console is already in use by another editor",
             ));
         }
+        // Original modes, read while we own the console: never another
+        // editor's raw modes, and any change the host made since `open`.
+        let (Some(in_mode), Some(out_mode)) = (self.hin.mode(), self.hout.mode()) else {
+            OWNED.store(false, Ordering::Release);
+            return Err(io::Error::last_os_error());
+        };
+        (self.in_mode, self.out_mode) = (in_mode, out_mode);
         IN_H.store(self.hin.0, Ordering::Release);
         OUT_H.store(self.hout.0, Ordering::Release);
         IN_MODE.store(self.in_mode, Ordering::Release);
