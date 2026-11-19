@@ -181,10 +181,13 @@ impl Files {
     /// each folder once.
     fn index_entries(&mut self) {
         let mut prev = "";
-        let mut start = 0usize;
-        for path in self.paths.split('\0') {
+        let with_starts = self.paths.split('\0').scan(0, |start, path| {
+            let at = *start;
+            *start += path.len() + 1;
+            Some((at, path))
+        });
+        for (start, path) in with_starts {
             if path.is_empty() || path.len() > usize::from(u16::MAX) {
-                start += path.len() + 1;
                 continue;
             }
             for (i, _) in path.match_indices('/') {
@@ -195,7 +198,6 @@ impl Files {
             }
             self.entries.push(entry(start, path));
             prev = path;
-            start += path.len() + 1;
         }
     }
 

@@ -539,12 +539,12 @@ fn cooked_line(prompt: &str) -> io::Result<Option<String>> {
     if io::stdin().lock().read_until(b'\n', &mut buf)? == 0 {
         return Ok(None);
     }
-    if buf.last() == Some(&b'\n') {
-        buf.pop();
-        if buf.last() == Some(&b'\r') {
-            buf.pop();
-        }
-    }
+    let ending = match buf[..] {
+        [.., b'\r', b'\n'] => 2,
+        [.., b'\n'] => 1,
+        _ => 0,
+    };
+    buf.truncate(buf.len() - ending);
     Ok(Some(String::from_utf8(buf).unwrap_or_else(|e| {
         String::from_utf8_lossy(e.as_bytes()).into_owned()
     })))
