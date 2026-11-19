@@ -1,5 +1,8 @@
 //! Portable scheduling-intent class.
 
+#[cfg(target_vendor = "apple")]
+use dispatch2::DispatchQoS;
+
 /// Scheduling intent, lowest to highest. `Default` lets the OS decide.
 #[expect(
     clippy::exhaustive_enums,
@@ -24,8 +27,14 @@ pub enum Qos {
 impl Qos {
     /// Matching GCD class, for queue selection.
     #[inline]
-    pub fn to_dispatch(self) -> dispatch2::DispatchQoS {
-        crate::platform::apple::to_dispatch(self)
+    pub fn to_dispatch(self) -> DispatchQoS {
+        match self {
+            Self::Background => DispatchQoS::Background,
+            Self::Utility => DispatchQoS::Utility,
+            Self::Default => DispatchQoS::Default,
+            Self::UserInitiated => DispatchQoS::UserInitiated,
+            Self::UserInteractive => DispatchQoS::UserInteractive,
+        }
     }
 
     /// Raw `NSQualityOfService` value (`NSOperationQueue`, `NSURLSession` delegate queues).

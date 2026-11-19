@@ -6,20 +6,7 @@
 
 use std::io;
 
-use dispatch2::DispatchQoS;
-
 use crate::Qos;
-
-#[inline]
-pub(crate) fn to_dispatch(qos: Qos) -> DispatchQoS {
-    match qos {
-        Qos::Background => DispatchQoS::Background,
-        Qos::Utility => DispatchQoS::Utility,
-        Qos::Default => DispatchQoS::Default,
-        Qos::UserInitiated => DispatchQoS::UserInitiated,
-        Qos::UserInteractive => DispatchQoS::UserInteractive,
-    }
-}
 
 #[link(name = "System", kind = "dylib")]
 unsafe extern "C" {
@@ -29,7 +16,7 @@ unsafe extern "C" {
 
 pub(crate) fn apply(_prev: Option<Qos>, qos: Qos) -> io::Result<()> {
     // SAFETY: affects only the calling thread; class values come from Darwin headers.
-    match unsafe { pthread_set_qos_class_self_np(to_dispatch(qos).0, 0) } {
+    match unsafe { pthread_set_qos_class_self_np(qos.to_dispatch().0, 0) } {
         0 => Ok(()),
         rc => Err(io::Error::from_raw_os_error(rc)),
     }

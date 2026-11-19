@@ -4,7 +4,7 @@
 //! background mode.
 
 #[cfg(target_vendor = "apple")]
-pub(crate) mod apple;
+mod apple;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod linux;
 #[cfg(windows)]

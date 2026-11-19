@@ -23,11 +23,11 @@ thread_local! {
 /// # Errors
 /// The OS refused the change, e.g. raising priority without privilege on Linux.
 pub fn set_current(qos: Qos) -> io::Result<()> {
-    set_from(CURRENT.get(), qos)
+    set_from(current(), qos)
 }
 
 fn set_from(prev: Option<Qos>, qos: Qos) -> io::Result<()> {
-    if prev == Some(qos) || (prev.is_none() && qos == Qos::Default) {
+    if prev.unwrap_or_default() == qos {
         return Ok(());
     }
     let res = platform::apply(prev, qos);
@@ -46,7 +46,7 @@ pub fn current() -> Option<Qos> {
 /// Apply `qos` (best-effort) until the guard drops, then restore the previous
 /// class — or [`Qos::Default`] if it was unknown.
 pub fn scoped(qos: Qos) -> QosGuard {
-    let previous = CURRENT.get();
+    let previous = current();
     // Best-effort by contract: the guard still restores on drop.
     let _ = set_from(previous, qos);
     QosGuard {
