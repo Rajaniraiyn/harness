@@ -1,8 +1,10 @@
-//! VT byte stream → [`KeyEvent`] (Unix ttys).
+//! VT byte stream → [`KeyEvent`] (Unix ttys; Windows consoles behind SSH).
 //!
 //! Pull-based over a [`ByteSource`] whose reads may time out, so a lone `Esc` is
 //! told apart from an escape sequence by a short inter-byte gap ([`ESC_TIMEOUT`])
-//! instead of blocking until the next keypress.
+//! instead of blocking until the next keypress. Terminals feed bytes through
+//! [`Pending`], which never waits: an unfinished key reports its deadline and
+//! the editor waits for input or that deadline asynchronously.
 
 use std::time::Duration;
 
@@ -254,9 +256,423 @@ fn decode_utf8(first: u8, src: &mut impl ByteSource) -> std::io::Result<Option<K
         .map(|c| KeyEvent::plain(KeyCode::Char(c))))
 }
 
+/// Terminal bytes decoded without ever waiting: a key whose bytes are all
+/// here decodes now; an unfinished one (a lone `Esc`, a split sequence, a
+/// paste in progress) stalls with the deadline the decoder would have waited
+/// for, and the caller waits — asynchronously — for more bytes or that
+/// deadline, then calls [`expire`](Self::expire). Re-decoding from the
+/// stalled key's first byte gives exactly what a blocking read would have.
+#[derive(Debug, Default)]
+pub(crate) struct Pending {
+    buf: Vec<u8>,
+    /// Start of the next undecoded key.
+    pos: usize,
+    stall: Option<Stall>,
+    /// The stall's deadline passed: decode with its timeout expired.
+    expired: bool,
+}
+
+#[derive(Debug)]
+struct Stall {
+    /// Buffer length when the decode stalled (no new bytes: still stalled).
+    len: usize,
+    /// When the wait would have timed out; `None` waits for more input only.
+    deadline: Option<std::time::Instant>,
+}
+
+/// Replays buffered bytes; past the end it either times out (an expired
+/// stall) or stops the decode (`WouldBlock`), noting the wait it wanted.
+struct Replay<'a> {
+    bytes: &'a [u8],
+    used: usize,
+    expired: bool,
+    /// The decode ran out of bytes; `wanted` is the wait it asked for.
+    stalled: bool,
+    wanted: Option<Duration>,
+}
+
+/// One step of [`Pending::next_key`].
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Decoded {
+    Key(KeyEvent),
+    /// Bytes consumed with no key meaning (mouse report, focus event).
+    Nothing,
+    /// An unfinished key needs more input (or its deadline).
+    NeedMore,
+    /// A key record from a console in win32-input-mode.
+    Win32(Win32Key),
+    /// A reply to a query.
+    Report(Report),
+}
+
+impl ByteSource for Replay<'_> {
+    fn next_byte(&mut self, timeout: Option<Duration>) -> std::io::Result<Option<u8>> {
+        if let Some(&b) = self.bytes.get(self.used) {
+            self.used += 1;
+            return Ok(Some(b));
+        }
+        if self.expired && timeout.is_some() {
+            return Ok(None);
+        }
+        (self.stalled, self.wanted) = (true, timeout);
+        Err(std::io::ErrorKind::WouldBlock.into())
+    }
+}
+
+impl Pending {
+    /// Room for `n` more bytes: read into the returned slice, then
+    /// [`commit`](Self::commit) how many arrived.
+    pub(crate) fn spare(&mut self, n: usize) -> &mut [u8] {
+        if self.pos > 0 && self.pos * 2 >= self.buf.len() {
+            self.buf.drain(..self.pos);
+            if let Some(s) = &mut self.stall {
+                s.len -= self.pos;
+            }
+            self.pos = 0;
+        }
+        let len = self.buf.len();
+        self.buf.resize(len + n, 0);
+        &mut self.buf[len..]
+    }
+
+    /// Keep `read` of the `n` bytes [`spare`](Self::spare) made room for.
+    #[cfg(unix)]
+    pub(crate) fn commit(&mut self, read: usize, n: usize) {
+        let len = self.buf.len() - n + read;
+        self.buf.truncate(len);
+    }
+
+    /// Append bytes that arrived.
+    #[cfg(any(windows, test))]
+    pub(crate) fn extend(&mut self, bytes: &[u8]) {
+        let dst = self.spare(bytes.len());
+        dst.copy_from_slice(bytes);
+    }
+
+    /// [`next_key`](Self::next_key) can make progress without new input.
+    pub(crate) fn ready(&self) -> bool {
+        self.pos < self.buf.len()
+            && self
+                .stall
+                .as_ref()
+                .is_none_or(|s| self.expired || s.len != self.buf.len())
+    }
+
+    /// When an unfinished key stops waiting for more bytes.
+    pub(crate) fn deadline(&self) -> Option<std::time::Instant> {
+        self.stall.as_ref().and_then(|s| s.deadline)
+    }
+
+    /// The deadline passed: the next decode times out where it stalled.
+    pub(crate) fn expire(&mut self) {
+        if self.deadline().is_some() {
+            self.expired = true;
+        }
+    }
+
+    /// Decode the next key from the bytes that are here.
+    pub(crate) fn next_key(&mut self) -> std::io::Result<Decoded> {
+        if !self.ready() {
+            return Ok(Decoded::NeedMore);
+        }
+        // A paste in progress waits for its end marker, which starts with
+        // ESC: new bytes without one cannot finish it (no re-scan).
+        if let Some(s) = &mut self.stall
+            && s.deadline.is_none()
+            // The marker (`ESC [ 2 0 1 ~`) may straddle reads: look back 5.
+            && memchr::memchr(0x1b, &self.buf[s.len.saturating_sub(5).max(self.pos)..]).is_none()
+        {
+            s.len = self.buf.len();
+            return Ok(Decoded::NeedMore);
+        }
+        let expired = std::mem::take(&mut self.expired);
+        match csi(&self.buf[self.pos..]) {
+            Csi::Win32(key, len) => {
+                self.pos += len;
+                self.stall = None;
+                return Ok(Decoded::Win32(key));
+            }
+            Csi::Report(report, len) => {
+                self.pos += len;
+                self.stall = None;
+                return Ok(Decoded::Report(report));
+            }
+            Csi::Incomplete if !expired => {
+                self.stall = Some(Stall {
+                    len: self.buf.len(),
+                    deadline: Some(std::time::Instant::now() + SEQ_TIMEOUT),
+                });
+                return Ok(Decoded::NeedMore);
+            }
+            // Expired mid-sequence: `decode` drops the truncated sequence.
+            Csi::Incomplete | Csi::Other => {}
+        }
+        let (first, rest) = (self.buf[self.pos], &self.buf[self.pos + 1..]);
+        let mut src = Replay {
+            bytes: rest,
+            used: 0,
+            expired,
+            stalled: false,
+            wanted: None,
+        };
+        match decode(first, &mut src) {
+            Ok(key) => {
+                self.pos += 1 + src.used;
+                self.stall = None;
+                Ok(key.map_or(Decoded::Nothing, Decoded::Key))
+            }
+            Err(_) if src.stalled => {
+                self.stall = Some(Stall {
+                    len: self.buf.len(),
+                    deadline: src.wanted.map(|t| std::time::Instant::now() + t),
+                });
+                Ok(Decoded::NeedMore)
+            }
+            Err(e) => Err(e),
+        }
+    }
+}
+
+/// A key record serialized by the console host in win32-input-mode
+/// (`CSI Vk ; Sc ; Uc ; Kd ; Cs ; Rc _`): exact virtual key, scan code,
+/// UTF-16 unit, key-down, control-key state and repeat count.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Win32Key {
+    pub(crate) vk: u16,
+    pub(crate) unit: u16,
+    pub(crate) down: bool,
+    pub(crate) state: u32,
+    pub(crate) repeat: u16,
+}
+
+/// A terminal's answer to a query.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Report {
+    /// DECRPM `CSI ? mode ; value $ y`: 1 set, 2 reset, 3/4 permanent, 0 unknown.
+    Mode { mode: u32, value: u32 },
+    /// Primary device attributes `CSI ? … c`: answered by every terminal, so
+    /// it marks the end of the replies to queries sent before it.
+    Attributes,
+}
+
+/// What a CSI sequence at the start of `b` is, if it is one of ours.
+enum Csi {
+    Win32(Win32Key, usize),
+    Report(Report, usize),
+    /// Not ours (or not CSI): leave it to [`decode`].
+    Other,
+    /// A prefix of one of ours: needs more bytes.
+    Incomplete,
+}
+
+/// Recognize the CSI forms that carry records and query replies, which
+/// [`decode`] ignores: `ESC [ [?] params [$] final`, params at most 6.
+fn csi(bytes: &[u8]) -> Csi {
+    const MAX: usize = 48;
+    if bytes.first() != Some(&0x1b) {
+        return Csi::Other;
+    }
+    // A lone `ESC` keeps `decode`'s short Esc gap.
+    if bytes.get(1) != Some(&b'[') {
+        return Csi::Other;
+    }
+    let mut at = 2;
+    let private = bytes.get(at) == Some(&b'?');
+    if private {
+        at += 1;
+    }
+    let mut params = [0u32; 6];
+    let mut count = 0;
+    let mut any = false;
+    loop {
+        let Some(&byte) = bytes.get(at) else {
+            // `ESC [` alone is left to `decode` (same wait either way).
+            return if at > 2 && at < MAX {
+                Csi::Incomplete
+            } else {
+                Csi::Other
+            };
+        };
+        match byte {
+            b'0'..=b'9' if count < params.len() => {
+                params[count] = params[count]
+                    .saturating_mul(10)
+                    .saturating_add(u32::from(byte - b'0'));
+                any = true;
+            }
+            b';' if count + 1 < params.len() => count += 1,
+            b'$' if private => {
+                return match bytes.get(at + 1) {
+                    Some(b'y') => Csi::Report(
+                        Report::Mode {
+                            mode: params[0],
+                            value: params[1],
+                        },
+                        at + 2,
+                    ),
+                    Some(_) => Csi::Other,
+                    None => Csi::Incomplete,
+                };
+            }
+            b'c' if private => return Csi::Report(Report::Attributes, at + 1),
+            b'_' if !private && any => {
+                let param = |k: usize| u16::try_from(params[k]).unwrap_or(0);
+                let key = Win32Key {
+                    vk: param(0),
+                    unit: param(2),
+                    down: params[3] != 0,
+                    state: params[4],
+                    // Repeat count defaults to 1.
+                    repeat: if count >= 5 { param(5).max(1) } else { 1 },
+                };
+                return Csi::Win32(key, at + 1);
+            }
+            _ => return Csi::Other,
+        }
+        at += 1;
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn pending_recognizes_records_and_replies() {
+        let key = |p: &mut Pending| p.next_key().expect("decode");
+        let mut p = Pending::default();
+        // Shift+Enter as conhost serializes it in win32-input-mode.
+        p.extend(b"\x1b[13;28;13;1;16;1_");
+        assert_eq!(
+            key(&mut p),
+            Decoded::Win32(Win32Key {
+                vk: 13,
+                unit: 13,
+                down: true,
+                state: 16,
+                repeat: 1
+            })
+        );
+        // Repeat count defaults to 1 when omitted.
+        p.extend(b"\x1b[65;30;97;1;0_");
+        assert!(matches!(
+            key(&mut p),
+            Decoded::Win32(Win32Key { repeat: 1, .. })
+        ));
+        // DECRPM and DA1 replies.
+        p.extend(b"\x1b[?9001;1$y\x1b[?61;1;6c");
+        assert_eq!(
+            key(&mut p),
+            Decoded::Report(Report::Mode {
+                mode: 9001,
+                value: 1
+            })
+        );
+        assert_eq!(key(&mut p), Decoded::Report(Report::Attributes));
+        // A record split across reads waits for the rest.
+        p.extend(b"\x1b[88;45;1");
+        assert_eq!(key(&mut p), Decoded::NeedMore);
+        p.extend(b"20;1;2;1_");
+        assert!(matches!(
+            key(&mut p),
+            Decoded::Win32(Win32Key {
+                vk: 88,
+                state: 2,
+                ..
+            })
+        ));
+        // Other CSI keys still go to the key decoder; a lone Esc keeps its gap.
+        p.extend(b"\x1b[13;2u");
+        assert_eq!(
+            key(&mut p),
+            Decoded::Key(KeyEvent::new(KeyCode::Enter, Mods::SHIFT))
+        );
+        p.extend(b"\x1b");
+        assert_eq!(key(&mut p), Decoded::NeedMore);
+        let wait = p.deadline().expect("deadline") - std::time::Instant::now();
+        assert!(
+            wait <= ESC_TIMEOUT,
+            "Esc gap, not the sequence timeout: {wait:?}"
+        );
+    }
+
+    /// `Pending` never waits: unfinished keys report a deadline and finish
+    /// when more bytes arrive, or time out once expired — the same keys a
+    /// blocking read with timeouts would produce.
+    #[test]
+    fn pending_decodes_without_waiting() {
+        let key = |p: &mut Pending| p.next_key().expect("decode");
+        let mut p = Pending::default();
+
+        // A lone Esc waits ESC_TIMEOUT, then is the Esc key.
+        p.extend(b"\x1b");
+        assert_eq!(key(&mut p), Decoded::NeedMore);
+        assert!(p.deadline().is_some(), "Esc waits for its gap");
+        assert!(!p.ready(), "nothing new: no busy loop");
+        p.expire();
+        assert_eq!(key(&mut p), Decoded::Key(KeyEvent::plain(KeyCode::Esc)));
+        assert_eq!(p.deadline(), None);
+
+        // Esc then the rest of a sequence before the gap: one key.
+        p.extend(b"\x1b");
+        assert_eq!(key(&mut p), Decoded::NeedMore);
+        p.extend(b"[A");
+        assert_eq!(key(&mut p), Decoded::Key(KeyEvent::plain(KeyCode::Up)));
+
+        // A UTF-8 character split across reads.
+        p.extend(&[0xc3]);
+        assert_eq!(key(&mut p), Decoded::NeedMore);
+        p.extend(&[0xa9]);
+        assert_eq!(
+            key(&mut p),
+            Decoded::Key(KeyEvent::plain(KeyCode::Char('é')))
+        );
+
+        // A mouse report is consumed as nothing.
+        p.extend(b"\x1b[<0;10;5M");
+        assert_eq!(key(&mut p), Decoded::Nothing);
+        assert_eq!(key(&mut p), Decoded::NeedMore, "drained");
+    }
+
+    #[test]
+    fn pending_paste_spans_reads_and_never_times_out() {
+        let key = |p: &mut Pending| p.next_key().expect("decode");
+        let mut p = Pending::default();
+        p.extend(b"\x1b[200~hel");
+        assert_eq!(key(&mut p), Decoded::NeedMore);
+        assert_eq!(p.deadline(), None, "a paste waits for its end only");
+        p.expire();
+        p.extend(b"lo");
+        assert_eq!(key(&mut p), Decoded::NeedMore, "no ESC: not re-scanned");
+        // The end marker straddles two reads.
+        p.extend(b"\x1b[20");
+        assert_eq!(key(&mut p), Decoded::NeedMore);
+        p.extend(b"1~x");
+        assert_eq!(
+            key(&mut p),
+            Decoded::Key(KeyEvent::plain(KeyCode::Paste("hello".into())))
+        );
+        assert_eq!(
+            key(&mut p),
+            Decoded::Key(KeyEvent::plain(KeyCode::Char('x')))
+        );
+        assert!(!p.ready());
+    }
+
+    #[test]
+    fn pending_compacts_consumed_bytes() {
+        let mut p = Pending::default();
+        for _ in 0..10_000 {
+            p.extend(b"ab");
+            assert!(matches!(p.next_key(), Ok(Decoded::Key(_))));
+            assert!(matches!(p.next_key(), Ok(Decoded::Key(_))));
+        }
+        assert!(
+            p.buf.len() < 64,
+            "consumed bytes are dropped: {}",
+            p.buf.len()
+        );
+    }
 
     /// Bytes in bursts: inside a burst bytes are immediate; at a burst boundary a
     /// timed read times out, an untimed read continues with the next burst.

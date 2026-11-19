@@ -53,12 +53,9 @@ impl Helper for () {}
 
 /// How `readline` talks to the terminal, decided on first use.
 #[derive(Debug)]
-#[cfg_attr(
-    unix,
-    expect(
-        clippy::large_enum_variant,
-        reason = "one per editor; input buffer kept inline"
-    )
+#[expect(
+    clippy::large_enum_variant,
+    reason = "one per editor; input buffers kept inline"
 )]
 enum Tty {
     /// Not an interactive terminal (pipe, `TERM=dumb`, console without VT).
@@ -243,7 +240,7 @@ impl<H: Helper> Editor<H> {
                 }
                 self.paint.render(line, &self.helper, repaint);
                 send(term, &mut self.paint)?;
-                std::future::poll_fn(|cx| term.poll_input(cx)).await?;
+                wait_input(term).await?;
                 continue;
             };
             let key = match event {
@@ -497,6 +494,24 @@ fn edited(line: &mut LineBuf, edit: fn(&mut LineBuf) -> bool) -> Repaint {
         Repaint::Full
     } else {
         Repaint::Nothing
+    }
+}
+
+/// Wait for input, or for the deadline of an unfinished key (a lone `Esc`, a
+/// split sequence), whichever comes first — on the runtime's reactor and
+/// timers, never blocking the thread.
+async fn wait_input(term: &mut Term) -> io::Result<()> {
+    let deadline = term.deadline();
+    let input = std::future::poll_fn(|cx| term.poll_input(cx));
+    let Some(at) = deadline else {
+        return input.await;
+    };
+    let left = at.saturating_duration_since(std::time::Instant::now());
+    if let Ok(r) = rt::timeout(left, input).await {
+        r
+    } else {
+        term.expire();
+        Ok(())
     }
 }
 

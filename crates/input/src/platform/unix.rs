@@ -13,7 +13,7 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering};
 use std::task::{Context, Poll};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::io::Errno;
@@ -24,7 +24,7 @@ use rustix::termios::{
 };
 
 use super::Event;
-use crate::vt::{self, ByteSource};
+use crate::vt::{Decoded, Pending};
 
 /// Bracketed paste on.
 const ENTER_SEQ: &[u8] = b"\x1b[?2004h";
@@ -176,54 +176,6 @@ fn poll_in(fds: &mut [PollFd<'_>], deadline: Option<Instant>) -> io::Result<bool
     }
 }
 
-/// Buffered raw stdin. Lives as long as the editor, so type-ahead read past the
-/// end of one line starts the next.
-struct Input {
-    buf: [u8; 1024],
-    pos: usize,
-    len: usize,
-}
-
-impl Input {
-    /// Next buffered byte.
-    fn take(&mut self) -> Option<u8> {
-        let b = *self.buf[..self.len].get(self.pos)?;
-        self.pos += 1;
-        Some(b)
-    }
-
-    /// One `read(2)`. `Ok(false)` = end of input (EOF / hangup). Only called once
-    /// the buffer is consumed.
-    fn fill(&mut self) -> io::Result<bool> {
-        match rustix::io::read(stdin(), &mut self.buf) {
-            // End of input, or the controlling terminal is gone (EIO).
-            Ok(0) | Err(Errno::IO) => Ok(false),
-            Ok(n) => {
-                self.pos = 0;
-                self.len = n;
-                Ok(true)
-            }
-            Err(Errno::INTR | Errno::AGAIN) => Ok(true),
-            Err(e) => Err(e.into()),
-        }
-    }
-}
-
-impl ByteSource for Input {
-    fn next_byte(&mut self, timeout: Option<Duration>) -> io::Result<Option<u8>> {
-        let deadline = timeout.map(|t| Instant::now() + t);
-        loop {
-            if let Some(b) = self.take() {
-                return Ok(Some(b));
-            }
-            let mut fds = [PollFd::from_borrowed_fd(stdin(), PollFlags::IN)];
-            if !poll_in(&mut fds, deadline)? || !self.fill()? {
-                return Ok(None);
-            }
-        }
-    }
-}
-
 /// When a signal handler is installed.
 #[derive(Clone, Copy)]
 enum Replace {
@@ -237,7 +189,9 @@ pub(crate) struct Term {
     /// Modes found when the current raw session started (read under the lease).
     cooked: Termios,
     raw: Termios,
-    input: Input,
+    /// Raw stdin not yet decoded. Lives as long as the editor, so type-ahead
+    /// read past the end of one line starts the next.
+    input: Pending,
     /// The self-pipe's read end.
     wake: BorrowedFd<'static>,
     /// Readiness of stdin and the self-pipe from the async runtime's reactor
@@ -250,7 +204,7 @@ pub(crate) struct Term {
 impl std::fmt::Debug for Term {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Term")
-            .field("buffered", &(self.input.len - self.input.pos))
+            .field("input", &self.input)
             .finish_non_exhaustive()
     }
 }
@@ -276,11 +230,7 @@ impl Term {
         Ok(Some(Self {
             raw: cooked.clone(),
             cooked,
-            input: Input {
-                buf: [0; 1024],
-                pos: 0,
-                len: 0,
-            },
+            input: Pending::default(),
             wake,
             ready: None,
             replaced: Vec::new(),
@@ -377,10 +327,7 @@ impl Term {
 
     /// Input (or a signal wake) is there to read without blocking.
     fn input_ready(&self) -> io::Result<bool> {
-        if self.input.pos < self.input.len
-            || WINCH.load(Ordering::Relaxed)
-            || CONT.load(Ordering::Relaxed)
-        {
+        if self.input.ready() || WINCH.load(Ordering::Relaxed) || CONT.load(Ordering::Relaxed) {
             return Ok(true);
         }
         let mut fds = [
@@ -447,11 +394,11 @@ impl Term {
                 self.apply()?;
                 return Ok(Some(Event::Redraw));
             }
-            if let Some(b) = self.input.take() {
-                if let Some(key) = vt::decode(b, &mut self.input)? {
-                    return Ok(Some(Event::Key(key)));
-                }
-                continue;
+            match self.input.next_key()? {
+                Decoded::Key(key) => return Ok(Some(Event::Key(key))),
+                // Records and query replies are Windows console forms.
+                Decoded::Nothing | Decoded::Win32(_) | Decoded::Report(_) => continue,
+                Decoded::NeedMore => {}
             }
             let deadline = Some(Instant::now());
             let mut fds = [
@@ -465,10 +412,33 @@ impl Term {
             if woke {
                 drain(self.wake);
             }
-            if input && !self.input.fill()? {
+            if input && !self.fill()? {
                 return Ok(Some(Event::Eof));
             }
         }
+    }
+
+    /// One `read(2)` into the pending bytes. `Ok(false)` = end of input (EOF,
+    /// or the controlling terminal is gone: EIO).
+    fn fill(&mut self) -> io::Result<bool> {
+        const CHUNK: usize = 4096;
+        let r = rustix::io::read(stdin(), self.input.spare(CHUNK));
+        self.input.commit(*r.as_ref().unwrap_or(&0), CHUNK);
+        match r {
+            Ok(0) | Err(Errno::IO) => Ok(false),
+            Ok(_) | Err(Errno::INTR | Errno::AGAIN) => Ok(true),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// When an unfinished key (lone `Esc`, split sequence) stops waiting.
+    pub(crate) fn deadline(&self) -> Option<Instant> {
+        self.input.deadline()
+    }
+
+    /// The deadline passed with no more input: the next read times it out.
+    pub(crate) fn expire(&mut self) {
+        self.input.expire();
     }
 
     /// (columns, rows); 80×24 when unknown.

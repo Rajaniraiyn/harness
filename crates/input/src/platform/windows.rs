@@ -7,13 +7,16 @@
 //! bracketed paste, a burst of text keys read together is a paste
 //! ([`coalesce_paste`]).
 //!
-//! Behind SSH the records are synthesized by the pseudoconsole from the remote
-//! terminal's bytes, and modifiers it cannot express (Shift+Enter is a bare CR)
-//! are already gone. There the console runs in `ENABLE_VIRTUAL_TERMINAL_INPUT`:
-//! the records carry the remote terminal's own sequences, decoded by the same
-//! VT decoder as on Unix, and we ask that terminal for bracketed paste, kitty
-//! key disambiguation and `modifyOtherKeys`. Nothing a record would have told
-//! us is lost: on a local console the mode never changes.
+//! Where the console host supports it, input runs in
+//! `ENABLE_VIRTUAL_TERMINAL_INPUT` with win32-input-mode (`?9001h`): the host
+//! serializes each key record as `CSI Vk;Sc;Uc;Kd;Cs;Rc _`, so keys stay exact
+//! (Shift+Enter, `AltGr`), and anything else it passes on — a remote terminal's
+//! own sequences behind SSH or a pseudoconsole, bracketed pastes, characters it
+//! synthesized without a virtual key — goes through the same VT decoder as on
+//! Unix. Support is asked of the host, not guessed: DECRQM `?9001$p` followed
+//! by DA1 (`CSI c`, which every terminal answers). A `?9001;1$y` reply confirms
+//! it; DA1 first, no reply in time, or a console refusing VT input means
+//! records as above. Either way nothing a record would have told us is lost.
 //!
 //! Output enables `ENABLE_VIRTUAL_TERMINAL_PROCESSING` and is written as UTF-16
 //! with `WriteConsoleW`, so the console code page is never touched. If the
@@ -26,7 +29,7 @@ use std::io;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 use std::task::{Context, Poll};
 
-use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0};
+use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::System::Console::{
     CONSOLE_SCREEN_BUFFER_INFO, ENABLE_ECHO_INPUT, ENABLE_LINE_INPUT, ENABLE_PROCESSED_INPUT,
     ENABLE_PROCESSED_OUTPUT, ENABLE_VIRTUAL_TERMINAL_INPUT, ENABLE_VIRTUAL_TERMINAL_PROCESSING,
@@ -36,12 +39,11 @@ use windows_sys::Win32::System::Console::{
     STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetConsoleCtrlHandler, SetConsoleMode,
     WINDOW_BUFFER_SIZE_EVENT, WriteConsoleW,
 };
-use windows_sys::Win32::System::Threading::{INFINITE, WaitForSingleObject};
 use windows_sys::core::BOOL;
 
 use super::Event;
 use crate::keys::{KeyCode, KeyEvent, Mods};
-use crate::vt::{self, ByteSource};
+use crate::vt::{Decoded, Pending, Report, Win32Key};
 
 /// Console modes are raw; the statics below describe how to undo that.
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -70,17 +72,29 @@ const fn wide<const N: usize>(s: &str) -> [u16; N] {
 
 /// Close any synchronized update, cursor visible.
 const EXIT_SEQ: [u16; 14] = wide("\x1b[?2026l\x1b[?25h");
-/// VT input: bracketed paste, kitty disambiguation, `modifyOtherKeys` 2.
-const VT_KEYS_ON: &str = "\x1b[?2004h\x1b[>1u\x1b[>4;2m";
+/// VT input: win32-input-mode, bracketed paste, kitty disambiguation,
+/// `modifyOtherKeys` 2.
+const VT_KEYS_ON: &str = "\x1b[?9001h\x1b[?2004h\x1b[>1u\x1b[>4;2m";
 /// Their reverse.
-const VT_KEYS_OFF: [u16; 19] = wide("\x1b[?2004l\x1b[<u\x1b[>4;0m");
+const VT_KEYS_OFF: [u16; 27] = wide("\x1b[?9001l\x1b[?2004l\x1b[<u\x1b[>4;0m");
+/// Ask whether win32-input-mode took (DECRQM), then DA1 as the end marker.
+const VT_PROBE: &str = "\x1b[?9001$p\x1b[c";
+/// How long to wait for the probe's replies before using records.
+const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
+/// The win32-input-mode private mode number.
+const WIN32_INPUT_MODE: u32 = 9001;
 
-/// Behind SSH (Windows OpenSSH sets these for the session): input records come
-/// from a pseudoconsole translating the remote terminal's bytes.
-fn remote_terminal() -> bool {
-    ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"]
-        .iter()
-        .any(|v| std::env::var_os(v).is_some())
+/// What VT input this console gives us, probed once per [`Term`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VtInput {
+    /// Not asked yet.
+    Unknown,
+    /// Asked; waiting for the replies until this instant.
+    Probing(std::time::Instant),
+    /// win32-input-mode confirmed: exact records over VT.
+    Records,
+    /// Not available: plain input records.
+    Off,
 }
 
 /// Restore the original console modes. Idempotent; safe from any thread.
@@ -187,8 +201,12 @@ pub(crate) struct Term {
     wide: Vec<u16>,
     /// VT input this session: record characters are terminal bytes.
     vt: bool,
+    vt_input: VtInput,
     /// Those bytes, not yet decoded.
-    bytes: VecDeque<u8>,
+    bytes: Pending,
+    /// Characters of records without a virtual key (text the host synthesized,
+    /// such as a remote terminal's sequences), decoded as VT themselves.
+    chars: Pending,
     /// Thread Pool wait on the input handle (signaled while input is
     /// pending), created on the first async wait.
     signaled: Option<rt::HandleWait>,
@@ -232,7 +250,9 @@ impl Term {
             high: None,
             wide: Vec::new(),
             vt: false,
-            bytes: VecDeque::new(),
+            vt_input: VtInput::Unknown,
+            bytes: Pending::default(),
+            chars: Pending::default(),
             signaled: None,
         }))
     }
@@ -259,33 +279,56 @@ impl Term {
         IN_MODE.store(self.in_mode, Ordering::Release);
         OUT_MODE.store(self.out_mode, Ordering::Release);
         ACTIVE.store(true, Ordering::Release);
-        // Ctrl+C as a key, resize events; records (local) or the remote
-        // terminal's sequences (behind SSH).
-        self.vt = remote_terminal();
-        let vt_in = if self.vt {
-            ENABLE_VIRTUAL_TERMINAL_INPUT
-        } else {
-            0
-        };
-        let raw_in = (self.in_mode
-            & !(ENABLE_ECHO_INPUT
-                | ENABLE_LINE_INPUT
-                | ENABLE_PROCESSED_INPUT
-                | ENABLE_VIRTUAL_TERMINAL_INPUT))
-            | ENABLE_WINDOW_INPUT
-            | vt_in;
-        let mut r = self
-            .hout
-            .set_mode(vt_out(self.out_mode))
-            .and_then(|()| self.hin.set_mode(raw_in));
+        let mut r = self.hout.set_mode(vt_out(self.out_mode));
+        // Ctrl+C as a key, resize events; VT input unless the host lacks it.
+        self.vt = r.is_ok()
+            && self.vt_input != VtInput::Off
+            && self
+                .hin
+                .set_mode(self.raw_in() | ENABLE_VIRTUAL_TERMINAL_INPUT)
+                .is_ok();
+        if r.is_ok() && !self.vt {
+            self.vt_input = VtInput::Off;
+            r = self.hin.set_mode(self.raw_in());
+        }
         if r.is_ok() && self.vt {
             VT_KEYS.store(true, Ordering::Release);
             r = self.write(VT_KEYS_ON);
+            if r.is_ok() && self.vt_input == VtInput::Unknown {
+                self.vt_input = VtInput::Probing(std::time::Instant::now() + PROBE_TIMEOUT);
+                r = self.write(VT_PROBE);
+            }
         }
         if r.is_err() {
             self.leave_raw();
         }
         r
+    }
+
+    /// Raw input mode without VT input: no echo, no line editing, Ctrl+C as a
+    /// key, resize events.
+    fn raw_in(&self) -> u32 {
+        (self.in_mode
+            & !(ENABLE_ECHO_INPUT
+                | ENABLE_LINE_INPUT
+                | ENABLE_PROCESSED_INPUT
+                | ENABLE_VIRTUAL_TERMINAL_INPUT))
+            | ENABLE_WINDOW_INPUT
+    }
+
+    /// The host cannot serialize records: back to plain records for good.
+    fn records_only(&mut self) {
+        self.vt_input = VtInput::Off;
+        if self.vt {
+            self.vt = false;
+            if VT_KEYS.swap(false, Ordering::AcqRel) {
+                let _ = write_console(self.hout.0, &VT_KEYS_OFF);
+            }
+            // Best effort: a console that took VT input also takes it back.
+            let _ = self.hin.set_mode(self.raw_in());
+        }
+        self.bytes = Pending::default();
+        self.chars = Pending::default();
     }
 
     #[expect(clippy::unused_self, reason = "same contract as the Unix backend")]
@@ -309,7 +352,11 @@ impl Term {
         };
         loop {
             // Key-up and focus records count as pending; `try_read` consumes them.
-            if !self.queue.is_empty() || !self.bytes.is_empty() || self.pending() > 0 {
+            if !self.queue.is_empty()
+                || self.bytes.ready()
+                || self.chars.ready()
+                || self.pending() > 0
+            {
                 return Poll::Ready(Ok(()));
             }
             if signaled.poll_signaled(cx).is_pending() {
@@ -320,6 +367,10 @@ impl Term {
 
     /// Next event if one is already available; never blocks.
     pub(crate) fn try_read(&mut self) -> io::Result<Option<Event>> {
+        if self.vt {
+            // An expired deadline lets a stalled key finish without new input.
+            self.decode_vt()?;
+        }
         loop {
             if let Some(ev) = self.queue.pop_front() {
                 return Ok(Some(ev));
@@ -354,7 +405,8 @@ impl Term {
                 self.ingest(rec);
             }
             if self.vt {
-                return self.decode_vt();
+                self.decode_vt()?;
+                break;
             }
             // A burst may span reads: an Enter with input already waiting behind it
             // must not be judged (Accept vs pasted newline) until the burst is in.
@@ -366,40 +418,106 @@ impl Term {
         Ok(())
     }
 
-    /// Decode the buffered terminal bytes into keys (VT input). A sequence
-    /// split across reads waits for the rest, with the decoder's timeouts.
+    /// Decode the pending terminal bytes (VT input): serialized records,
+    /// query replies and plain VT keys; then the synthesized characters. An
+    /// unfinished key waits for more records or its [`deadline`](Self::deadline).
     fn decode_vt(&mut self) -> io::Result<()> {
-        while let Some(b) = self.bytes.pop_front() {
-            if let Some(key) = vt::decode(b, &mut VtBytes(self))? {
-                self.queue.push_back(Event::Key(key));
+        loop {
+            match self.bytes.next_key()? {
+                Decoded::Key(key) => self.queue.push_back(Event::Key(key)),
+                Decoded::Win32(key) => self.record_key(key),
+                Decoded::Report(report) => self.report(report),
+                Decoded::Nothing => {}
+                Decoded::NeedMore => break,
             }
         }
-        Ok(())
+        loop {
+            match self.chars.next_key()? {
+                Decoded::Key(key) => self.queue.push_back(Event::Key(key)),
+                Decoded::Win32(_) | Decoded::Report(_) | Decoded::Nothing => {}
+                Decoded::NeedMore => return Ok(()),
+            }
+        }
     }
 
-    /// Read one batch of records into `bytes` / `queue`, waiting at most
-    /// `timeout` for it. `false` on timeout.
-    fn read_more(&mut self, timeout: Option<std::time::Duration>) -> io::Result<bool> {
-        let ms = timeout.map_or(INFINITE, |t| {
-            u32::try_from(t.as_millis()).unwrap_or(INFINITE - 1)
-        });
-        // SAFETY: a console input handle is waitable (signaled while input is pending).
-        if unsafe { WaitForSingleObject(self.hin.0, ms) } != WAIT_OBJECT_0 {
-            return Ok(false);
+    /// A key record the host serialized (win32-input-mode).
+    fn record_key(&mut self, k: Win32Key) {
+        // Alt+Numpad composition delivers its character on the Alt key-up.
+        let alt_compose = !k.down && k.vk == VK_MENU && k.unit != 0;
+        if !k.down && !alt_compose {
+            return;
         }
-        let mut recs = [INPUT_RECORD::default(); 64];
-        let mut n = 0u32;
-        // SAFETY: `recs` is valid for `recs.len()` records; input is pending.
-        let ok = unsafe {
-            ReadConsoleInputW(self.hin.0, recs.as_mut_ptr(), recs.len() as u32, &raw mut n)
+        let Joined::Unit(ch) = join_utf16(&mut self.high, k.unit) else {
+            return;
         };
-        if ok == 0 {
-            return Err(io::Error::last_os_error());
+        let repeat = usize::from(k.repeat.clamp(1, 64));
+        if k.vk == 0 {
+            // No key behind it: text the host synthesized (a remote
+            // terminal's bytes, a paste), itself VT.
+            if let Some(c) = ch {
+                let mut utf8 = [0; 4];
+                let bytes = c.encode_utf8(&mut utf8).as_bytes();
+                for _ in 0..repeat {
+                    self.chars.extend(bytes);
+                }
+            }
+            return;
         }
-        for rec in &recs[..n as usize] {
-            self.ingest(rec);
+        let key = if alt_compose {
+            ch.map(|c| KeyEvent::plain(KeyCode::Char(c)))
+        } else {
+            key_from_record(k.vk, ch, k.state)
+        };
+        if let Some(key) = key {
+            self.queue
+                .extend(std::iter::repeat_n(key, repeat).map(Event::Key));
         }
-        Ok(true)
+    }
+
+    /// A reply to the win32-input-mode probe.
+    fn report(&mut self, report: Report) {
+        if !matches!(self.vt_input, VtInput::Probing(_)) {
+            return;
+        }
+        match report {
+            Report::Mode {
+                mode: WIN32_INPUT_MODE,
+                value: 1 | 3,
+            } => self.vt_input = VtInput::Records,
+            // DA1 answered first: the mode query was not understood.
+            Report::Attributes
+            | Report::Mode {
+                mode: WIN32_INPUT_MODE,
+                ..
+            } => {
+                self.records_only();
+            }
+            Report::Mode { .. } => {}
+        }
+    }
+
+    /// When an unfinished VT key (lone `Esc`, split sequence) stops waiting,
+    /// or the probe gives up.
+    pub(crate) fn deadline(&self) -> Option<std::time::Instant> {
+        let probe = match self.vt_input {
+            VtInput::Probing(at) => Some(at),
+            _ => None,
+        };
+        [self.bytes.deadline(), self.chars.deadline(), probe]
+            .into_iter()
+            .flatten()
+            .min()
+    }
+
+    /// A deadline passed with no more input: time out what was waiting.
+    pub(crate) fn expire(&mut self) {
+        self.bytes.expire();
+        self.chars.expire();
+        if let VtInput::Probing(at) = self.vt_input
+            && std::time::Instant::now() >= at
+        {
+            self.records_only();
+        }
     }
 
     fn ingest(&mut self, rec: &INPUT_RECORD) {
@@ -466,23 +584,6 @@ impl Term {
         self.wide.clear();
         self.wide.extend(s.encode_utf16());
         write_console(self.hout.0, &self.wide)
-    }
-}
-
-/// The VT decoder's view of the console: buffered bytes first, then more
-/// records (waiting at most the decoder's timeout).
-struct VtBytes<'a>(&'a mut Term);
-
-impl ByteSource for VtBytes<'_> {
-    fn next_byte(&mut self, timeout: Option<std::time::Duration>) -> io::Result<Option<u8>> {
-        loop {
-            if let Some(b) = self.0.bytes.pop_front() {
-                return Ok(Some(b));
-            }
-            if !self.0.read_more(timeout)? {
-                return Ok(None);
-            }
-        }
     }
 }
 
@@ -686,6 +787,8 @@ fn coalesce_paste(queue: &mut VecDeque<Event>) {
 
 #[cfg(test)]
 mod tests {
+    use std::fmt::Write as _;
+
     use super::*;
 
     /// A console that is never read: VT decoding of already-buffered bytes.
@@ -699,7 +802,9 @@ mod tests {
             high: None,
             wide: Vec::new(),
             vt: true,
-            bytes: VecDeque::new(),
+            vt_input: VtInput::Records,
+            bytes: Pending::default(),
+            chars: Pending::default(),
             signaled: None,
         }
     }
@@ -718,7 +823,76 @@ mod tests {
         rec
     }
 
-    /// Behind SSH, record characters are the remote terminal's bytes: kitty
+    fn feed(t: &mut Term, s: &str) {
+        for u in s.encode_utf16() {
+            t.ingest(&key_down(u, 1));
+        }
+        t.decode_vt().expect("complete input");
+    }
+
+    fn keys(t: &mut Term) -> Vec<KeyEvent> {
+        t.queue
+            .drain(..)
+            .filter_map(|e| match e {
+                Event::Key(k) => Some(k),
+                Event::Resize => None,
+            })
+            .collect()
+    }
+
+    /// Serialized records keep exact modifiers; records without a virtual
+    /// key are text decoded as VT (a remote terminal's sequences).
+    #[test]
+    fn win32_records_and_synthesized_text() {
+        let mut t = vt_term();
+        feed(
+            &mut t,
+            "\x1b[13;28;13;1;16;1_\x1b[13;28;13;0;16;1_\x1b[88;45;120;1;2;1_\x1b[37;75;0;1;264;1_\x1b[81;16;64;1;9;1_",
+        );
+        assert_eq!(
+            keys(&mut t),
+            [
+                KeyEvent::new(KeyCode::Enter, Mods::SHIFT),
+                KeyEvent::new(KeyCode::Char('x'), Mods::ALT),
+                KeyEvent::new(KeyCode::Left, Mods::CTRL),
+                KeyEvent::plain(KeyCode::Char('@')),
+            ],
+            "key-ups skipped; AltGr is the character"
+        );
+        // vk 0: ESC [ 1 3 ; 2 u typed as characters by the host.
+        let mut text = String::new();
+        for c in "\x1b[13;2u".chars() {
+            let _ = write!(text, "\x1b[0;0;{};1;0;1_", u32::from(c));
+        }
+        feed(&mut t, &text);
+        assert_eq!(keys(&mut t), [KeyEvent::new(KeyCode::Enter, Mods::SHIFT)]);
+    }
+
+    #[test]
+    fn probe_confirms_or_falls_back() {
+        let mut t = vt_term();
+        t.vt_input = VtInput::Probing(std::time::Instant::now() + PROBE_TIMEOUT);
+        feed(&mut t, "\x1b[?9001;1$y\x1b[?61;1c");
+        assert_eq!(
+            t.vt_input,
+            VtInput::Records,
+            "confirmed; DA1 after is ignored"
+        );
+
+        let mut t = vt_term();
+        t.vt_input = VtInput::Probing(std::time::Instant::now() + PROBE_TIMEOUT);
+        feed(&mut t, "\x1b[?61;1c");
+        assert_eq!(t.vt_input, VtInput::Off, "DA1 first: no win32-input-mode");
+        assert!(!t.vt);
+
+        let mut t = vt_term();
+        t.vt_input = VtInput::Probing(std::time::Instant::now());
+        assert!(t.deadline().is_some());
+        t.expire();
+        assert_eq!(t.vt_input, VtInput::Off, "no reply in time");
+    }
+
+    /// Raw VT from the host (no win32-input-mode): kitty
     /// Shift+Enter and bracketed paste come through the shared VT decoder,
     /// surrogate pairs and repeat counts included.
     #[test]
