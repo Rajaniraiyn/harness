@@ -205,9 +205,14 @@ impl Conn {
             trailer,
             max_plaintext,
         } = t.sizes;
+        // One allocation for every record of this write (growing per record
+        // would reallocate a window-sized buffer several times per request).
+        let per = max_plaintext.max(1);
+        self.wbuf
+            .reserve(len + len.div_ceil(per) * (header + trailer));
         let mut off = 0;
         while off < len {
-            let n = (len - off).min(max_plaintext.max(1));
+            let n = (len - off).min(per);
             let at = self.wbuf.len();
             self.wbuf.resize(at + header + n + trailer, 0);
             fill(off, &mut self.wbuf[at + header..at + header + n]);
