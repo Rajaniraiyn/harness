@@ -1491,6 +1491,49 @@ mod tests {
         assert!(matches!(r, Err(Failed { retry: true, .. })));
     }
 
+    /// While a response streams: an attached stream without body progress
+    /// for its idle timeout is reset (`CANCEL`) and its body fails with
+    /// `Idle`; the connection lives on (the stall probe is
+    /// `stalled_connection_is_probed_within_its_round_trip`).
+    #[test]
+    fn stalled_stream_is_reset() {
+        let flow = Arc::new(Flow::default());
+        let mut req = get("https://example.com/");
+        let idle = Duration::from_millis(500);
+        req.timeouts.idle = Some(idle);
+        let h2 = H2Conn::new(crate::network::current());
+        let (tx, mut body) = crate::reactor::BodyStream::pair();
+        h2.open(&req, "example.com", &flow)
+            .expect("open")
+            .attach(&tx, None);
+        {
+            let mut s = h2.lock();
+            let seen = s.streams.get(1).and_then(|st| st.seen).expect("clock");
+            s.active = 1; // its HEADERS went out
+            s.last_rx = seen;
+            assert_eq!(
+                s.deadline(),
+                Some(seen + idle),
+                "the stream's idle comes first"
+            );
+            s.expire(&h2, seen + Duration::from_millis(499))
+                .expect("alive");
+            assert!(s.streams.get(1).is_some(), "not yet");
+            s.expire(&h2, seen + idle).expect("the connection lives on");
+            assert!(s.streams.get(1).is_none(), "retired");
+            assert!(
+                s.ctrl
+                    .ends_with(&[0, 0, 4, RST_STREAM, 0, 0, 0, 0, 1, 0, 0, 0, CANCEL as u8]),
+                "reset"
+            );
+        }
+        assert_eq!(
+            rt::run(body.next_chunk()),
+            Some(Err(NetError::timeout(TimeoutPhase::Idle)))
+        );
+        assert!(h2.is_open(), "the connection lives on");
+    }
+
     /// No streams: the only deadline is the idle expiry, which closes it.
     #[test]
     fn idle_connection_expires_once() {
