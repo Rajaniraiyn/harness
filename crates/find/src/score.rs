@@ -166,14 +166,13 @@ impl<'a> Query<'a> {
 
     /// Subsequence check over `h[from..]`, skipping ahead with memchr.
     fn bounds(&self, h: &[u8], from: usize) -> Option<Bounds> {
-        let q = self.q;
-        let (&first, &last) = (q.first()?, q.last()?);
+        let (&first, rest) = self.q.split_first()?;
+        let last = rest.last().copied().unwrap_or(first);
         let start = from + self.find(first, h.get(from..)?)?;
-        let mut at = start + 1;
-        for &c in &q[1..] {
-            at += self.find(c, h.get(at..)?)? + 1;
-        }
-        let end = at - 1;
+        // Each later character is found after the previous one.
+        let end = rest.iter().try_fold(start, |at, &c| {
+            Some(at + 1 + self.find(c, h.get(at + 1..)?)?)
+        })?;
         let stop = self.rfind(last, &h[end..]).map_or(end, |i| end + i);
         Some(Bounds { start, end, stop })
     }
@@ -296,8 +295,8 @@ impl<'a> Query<'a> {
             pos.clear();
         }
         let (mut score, mut qi, mut prev_hit, mut in_gap) = (0, 0, false, false);
-        for (i, &c) in h.iter().enumerate().take(b.end + 1).skip(lo) {
-            if qi < q.len() && self.eq(c, q[qi]) {
+        for (i, &c) in (lo..).zip(&h[lo..=b.end]) {
+            if q.get(qi).is_some_and(|&n| self.eq(c, n)) {
                 let mut bonus = boundary(h, i);
                 if prev_hit {
                     bonus = bonus.max(BONUS_CONSECUTIVE);
