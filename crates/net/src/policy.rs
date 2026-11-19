@@ -364,6 +364,31 @@ pub(crate) fn strip_decoded(headers: &mut HeaderMap) {
     }
 }
 
+/// Whether a failed request goes out again: one rule for both Windows
+/// stacks, Chromium's `HttpNetworkTransaction::ShouldResendRequest`. Only
+/// when it was sent on a reused (kept-alive) connection and that connection
+/// closed or reset before any response byte arrived, whatever the method:
+/// the race of a server closing an idle connection as the request reached
+/// it, which it never processed. Never after a timeout, after response
+/// bytes, or on a fresh connection. Each resend may meet another stale
+/// pooled connection (a server closing all its idle ones at once), so the
+/// rule applies again, up to [`MAX_RESENDS`] times (Chromium's
+/// `kMaxRetryAttemptsOnConnectionErrors`); a fresh connection ends it. The
+/// trade-off Chromium accepts too: a server that read the whole request,
+/// then dropped the connection without a byte of answer, gets it again.
+#[cfg(windows)]
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "the rule is two facts about the failure"
+)]
+pub(crate) const fn resend(reused: bool, lost_before_response: bool) -> bool {
+    reused && lost_before_response
+}
+
+/// Most resends of one request under [`resend`].
+#[cfg(windows)]
+pub(crate) const MAX_RESENDS: u8 = 50;
+
 /// Validate a status code from a backend.
 #[cfg(any(not(windows), feature = "winsock-transport", test))]
 pub(crate) fn status(code: u16) -> Result<http::StatusCode, NetError> {

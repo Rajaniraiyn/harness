@@ -54,6 +54,7 @@ use super::{Opened, Origin, Session, open_request};
 use crate::error::{NetError, TimeoutPhase};
 use crate::options::ClientOptions;
 use crate::platform::Prepared;
+use crate::policy;
 use crate::reactor::{BodyControl, ChunkSender, HeadInfo};
 use crate::response::Head;
 
@@ -61,6 +62,8 @@ const FLAGS: u32 = wh::WINHTTP_CALLBACK_FLAG_SENDREQUEST_COMPLETE
     // Half of WINHTTP_CALLBACK_FLAG_SEND_REQUEST (not in windows-sys):
     // notification flags equal their status values.
     | wh::WINHTTP_CALLBACK_STATUS_REQUEST_SENT
+    // Half of WINHTTP_CALLBACK_FLAG_CONNECT_TO_SERVER: a new connection.
+    | wh::WINHTTP_CALLBACK_STATUS_CONNECTED_TO_SERVER
     | wh::WINHTTP_CALLBACK_FLAG_HEADERS_AVAILABLE
     | wh::WINHTTP_CALLBACK_FLAG_DATA_AVAILABLE
     | wh::WINHTTP_CALLBACK_FLAG_READ_COMPLETE
@@ -76,12 +79,15 @@ const DONE: u8 = 1 << 1;
 const PAUSED: u8 = 1 << 2;
 /// A query / read owns the buffer (in flight, or its completion is being handled).
 const BUSY: u8 = 1 << 3;
+/// The request opened a connection (`CONNECTED_TO_SERVER`); without it,
+/// `WinHTTP` reused a kept-alive one.
+const FRESH: u8 = 1 << 4;
 
 pub(super) struct Transfer {
     /// Request handle (closed once, via the gate).
     gate: Gate,
     /// Connect + session handles, dropped after the request handle is gone.
-    _session: (ffi::Handle, Arc<Session>),
+    session: (ffi::Handle, Arc<Session>),
     /// Request body — referenced by `WinHTTP` until the send completes.
     body: Option<Bytes>,
     /// `https` request (the TLS part of [`ffi::connected`]).
@@ -97,7 +103,16 @@ pub(super) struct Transfer {
     flags: AtomicU8,
     /// Pending [`Transfer::pump`] requests (trampoline: one pumper at a time).
     pumps: AtomicUsize,
+    /// The request again, until a response byte arrives ([`policy::resend`]).
+    resend: Mutex<Option<Resend>>,
     idle: Option<Idle>,
+}
+
+/// What a resend needs; `attempt` counts the sends so far.
+struct Resend {
+    req: Prepared,
+    options: Arc<ClientOptions>,
+    attempt: u8,
 }
 
 /// The idle deadline ([`crate::Timeouts::idle`]). The timer holds only a
@@ -136,9 +151,20 @@ impl Wake for IdleWake {
 /// directly; later ones arrive through `body_tx`.
 pub(super) fn start(
     session: &Arc<Session>,
-    options: &ClientOptions,
+    options: &Arc<ClientOptions>,
     req: Prepared,
     body_tx: ChunkSender,
+) -> Result<(), NetError> {
+    open(session, options, req, body_tx, 1)
+}
+
+/// [`start`] as send number `attempt` ([`policy::resend`]).
+fn open(
+    session: &Arc<Session>,
+    options: &Arc<ClientOptions>,
+    req: Prepared,
+    body_tx: ChunkSender,
+    attempt: u8,
 ) -> Result<(), NetError> {
     let body_len = req.body.as_ref().map_or(Ok(0), |b| {
         u32::try_from(b.len()).map_err(|_| {
@@ -164,15 +190,20 @@ pub(super) fn start(
     let idle = req.timeouts.idle;
     let ctx = Arc::new_cyclic(|weak| Transfer {
         gate: Gate::new(request),
-        _session: (connect, Arc::clone(session)),
+        session: (connect, Arc::clone(session)),
         secure: req.uri.scheme() == Some(&http::uri::Scheme::HTTPS),
-        body: req.body,
+        body: req.body.clone(),
         strip_origin,
         redirected: follows.then(Mutex::default),
         body_tx,
         buf: Mutex::new(BytesMut::new()),
         flags: AtomicU8::new(0),
         pumps: AtomicUsize::new(0),
+        resend: Mutex::new((attempt <= policy::MAX_RESENDS).then(|| Resend {
+            req,
+            options: Arc::clone(options),
+            attempt,
+        })),
         idle: idle.map(|after| Idle {
             after,
             sleep: Mutex::new(None),
@@ -298,6 +329,34 @@ impl Transfer {
 
     /// `REQUEST_ERROR` for `(api, code)`.
     fn on_error(&self, api: u32, code: u32) {
+        let reused = self.flags.load(Ordering::Acquire) & FRESH == 0;
+        // How a connection closed / reset before the response head shows
+        // (measured on loopback and in the soak; OPERATION_CANCELLED is
+        // WinHTTP aborting requests queued on the dying connection: our own
+        // cancel marks the transfer done first, so it never resends).
+        let lost = matches!(
+            code,
+            wh::ERROR_WINHTTP_CONNECTION_ERROR
+                | wh::ERROR_WINHTTP_INVALID_SERVER_RESPONSE
+                | wh::ERROR_WINHTTP_OPERATION_CANCELLED
+        );
+        if policy::resend(reused, lost)
+            && let Some(again) = crate::util::lock(&self.resend).take()
+            && self.mark_done()
+        {
+            // This attempt ends quietly; the consumer's sender moves on.
+            self.gate.close();
+            let tx = self.body_tx.clone();
+            let Resend {
+                req,
+                options,
+                attempt,
+            } = again;
+            if let Err(err) = open(&self.session.1, &options, req, tx.clone(), attempt + 1) {
+                tx.fail(err);
+            }
+            return;
+        }
         let mut err = ffi::map_error(ffi::api_name(api as usize), code);
         // A send timeout on an established connection is a stalled upload.
         if err == NetError::timeout(TimeoutPhase::Connect)
@@ -325,6 +384,7 @@ impl Transfer {
     }
 
     fn on_headers(&self) {
+        drop(crate::util::lock(&self.resend).take());
         let head = self.gate.call(|h| -> Result<Head, NetError> {
             Ok(Head {
                 status: ffi::query_status(h)?,
@@ -440,6 +500,8 @@ impl Transfer {
     /// `REDIRECT`: remember where, strip credentials
     /// when leaving the origin.
     fn on_redirect(&self, next: Option<Uri>) {
+        // A response arrived: no resending from here.
+        drop(crate::util::lock(&self.resend).take());
         if let Some(origin) = &self.strip_origin {
             origin.on_redirect(&self.gate, next.as_ref());
         }
@@ -479,6 +541,9 @@ unsafe extern "system" fn callback(
     let handled = rt::os_callback(|| match status {
         // The head is written: from here we wait to receive.
         wh::WINHTTP_CALLBACK_STATUS_REQUEST_SENT => ctx.arm_idle(),
+        wh::WINHTTP_CALLBACK_STATUS_CONNECTED_TO_SERVER => {
+            ctx.flags.fetch_or(FRESH, Ordering::AcqRel);
+        }
         wh::WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE => ctx.on_send_complete(),
         wh::WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE => ctx.on_headers(),
         wh::WINHTTP_CALLBACK_STATUS_DATA_AVAILABLE if !info.is_null() => {

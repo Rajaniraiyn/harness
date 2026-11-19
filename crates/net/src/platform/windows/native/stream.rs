@@ -79,9 +79,6 @@ pub(crate) struct Conn {
     pub(crate) lease: Option<Lease>,
     /// A proxy that forwards plain HTTP requests (absolute-form targets).
     pub(crate) forward: Option<Origin>,
-    /// Bytes handed to the socket so far: a request none of whose bytes
-    /// went out cannot have reached the peer.
-    pub(crate) sent: u64,
 }
 
 impl std::fmt::Debug for Conn {
@@ -106,7 +103,6 @@ impl Conn {
             read: MIN_READ,
             lease: None,
             forward: None,
-            sent: 0,
         }
     }
 
@@ -241,10 +237,7 @@ impl Conn {
             }
             match self.sock.poll_send(cx, &self.wbuf[at..]) {
                 Poll::Ready(Ok(0)) => break Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
-                Poll::Ready(Ok(n)) => {
-                    at += n;
-                    self.sent += n as u64;
-                }
+                Poll::Ready(Ok(n)) => at += n,
                 Poll::Ready(Err(e)) => break Poll::Ready(Err(e)),
                 Poll::Pending => break Poll::Pending,
             }
@@ -266,16 +259,7 @@ impl Conn {
     pub(crate) async fn write_all(&mut self, data: &[u8]) -> Result<(), NetError> {
         if self.tls.is_none() && data.len() > KEEP_WRITE {
             self.flush().await?;
-            let mut rest = data;
-            while !rest.is_empty() {
-                let n = poll_fn(|cx| self.sock.poll_send(cx, rest)).await?;
-                if n == 0 {
-                    return Err(io::Error::from(io::ErrorKind::WriteZero).into());
-                }
-                self.sent += n as u64;
-                rest = &rest[n..];
-            }
-            return Ok(());
+            return Ok(self.sock.send_all(data).await?);
         }
         let mut rest = data;
         loop {

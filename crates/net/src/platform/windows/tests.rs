@@ -1181,3 +1181,133 @@ fn idle_timeout_is_precise() {
     assert_eq!(body.as_deref(), Ok(&b"xxxxxxxx"[..]));
     wait_zero(&LIVE_TRANSFERS, "transfers");
 }
+
+/// How a [`closing_server`] connection ends.
+#[derive(Clone, Copy)]
+enum Close {
+    /// Answer the first request (kept alive), close `ms` later without
+    /// reading more: a request arriving meanwhile is never processed.
+    Stale(u64),
+    /// Read the first request's head and a little body, then close.
+    MidUpload,
+    /// Answer the first request; read the second whole, then close unanswered.
+    AfterSecond,
+}
+
+/// Read a request's `Content-Length` body; `true` if it all arrived.
+fn read_body(conn: &mut TcpStream, head: &str) -> bool {
+    let len: u64 = head
+        .lines()
+        .find_map(|l| {
+            l.to_ascii_lowercase()
+                .strip_prefix("content-length:")?
+                .trim()
+                .parse()
+                .ok()
+        })
+        .unwrap_or(0);
+    std::io::copy(&mut conn.take(len), &mut std::io::sink()).is_ok_and(|n| n == len)
+}
+
+/// Loopback server logging `METHOD path` of every request it processed
+/// (read whole) or, for [`Close::MidUpload`], started reading.
+fn closing_server(close: Close) -> (u16, Arc<Mutex<Vec<String>>>) {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&log);
+    let port = loopback_server(move |mut conn| {
+        let line = |head: &str| head.split(' ').take(2).collect::<Vec<_>>().join(" ");
+        let Some(head) = read_head(&mut conn) else {
+            return;
+        };
+        if matches!(close, Close::MidUpload) {
+            crate::util::lock(&seen).push(line(&head));
+            let _ = conn.read(&mut [0u8; 1024]);
+            return;
+        }
+        if !read_body(&mut conn, &head) {
+            return;
+        }
+        crate::util::lock(&seen).push(line(&head));
+        let _ = conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+        match close {
+            Close::Stale(ms) => std::thread::sleep(Duration::from_millis(ms)),
+            Close::AfterSecond => {
+                if let Some(head) = read_head(&mut conn)
+                    && read_body(&mut conn, &head)
+                {
+                    crate::util::lock(&seen).push(line(&head));
+                }
+            }
+            Close::MidUpload => {}
+        }
+    });
+    (port, log)
+}
+
+/// One resend rule on both stacks ([`crate::policy::resend`]): a request
+/// that met a kept-alive connection the server was closing goes out again
+/// once and is processed once; a fresh connection cut mid-upload is not
+/// resent; a reused connection dropped after the server read the whole
+/// request is resent (Chromium's accepted trade-off: processed twice).
+#[test]
+fn resend_only_after_a_stale_keepalive() {
+    let _g = serial();
+    let c = loopback();
+    let upload = |port: u16, path: &str, len: usize| {
+        Request::post(format!("http://127.0.0.1:{port}{path}")).body(vec![b'x'; len])
+    };
+    let send = |req: Request| block_on(async { c.send(req).await?.bytes().await });
+    let (port, log) = closing_server(Close::Stale(5));
+    for i in 0..40u64 {
+        let r = send(upload(port, &format!("/p{i}"), 64));
+        assert_eq!(r.as_deref(), Ok(&b"ok"[..]), "turn {i}");
+        // Land the next request around the server's close.
+        std::thread::sleep(Duration::from_micros(4_000 + 500 * (i % 4)));
+    }
+    let want: Vec<_> = (0..40).map(|i| format!("POST /p{i}")).collect();
+    assert_eq!(
+        *crate::util::lock(&log),
+        want,
+        "each processed exactly once"
+    );
+
+    // Several pooled connections closing together: a resend can meet
+    // another stale one, and goes again.
+    let (port, log) = closing_server(Close::Stale(5));
+    for i in 0..10u64 {
+        let burst = (0..4).map(|j| {
+            let c = &c;
+            async move {
+                c.send(upload(port, &format!("/b{i}-{j}"), 64))
+                    .await?
+                    .bytes()
+                    .await
+            }
+        });
+        for r in block_on(futures_util::future::join_all(burst)) {
+            assert_eq!(r.as_deref(), Ok(&b"ok"[..]), "burst {i}");
+        }
+        std::thread::sleep(Duration::from_micros(4_000 + 500 * (i % 4)));
+        assert_eq!(
+            send(upload(port, &format!("/n{i}"), 64)).as_deref(),
+            Ok(&b"ok"[..]),
+            "after burst {i}"
+        );
+    }
+    let seen = crate::util::lock(&log).clone();
+    assert_eq!(seen.len(), 50, "each processed exactly once: {seen:?}");
+
+    let (port, log) = closing_server(Close::MidUpload);
+    let r = block_on(c.send(upload(port, "/up", 8 << 20)));
+    assert!(r.is_err(), "{r:?}");
+    assert_eq!(*crate::util::lock(&log), ["POST /up"], "fresh: not resent");
+
+    let (port, log) = closing_server(Close::AfterSecond);
+    send(upload(port, "/a", 3)).expect("first");
+    assert_eq!(send(upload(port, "/b", 3)).as_deref(), Ok(&b"ok"[..]));
+    assert_eq!(
+        *crate::util::lock(&log),
+        ["POST /a", "POST /b", "POST /b"],
+        "reused, nothing answered: resent"
+    );
+}

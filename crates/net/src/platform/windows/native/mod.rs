@@ -473,18 +473,11 @@ impl Logon {
     }
 }
 
-/// A replay cannot repeat a side effect (RFC 9110 §9.2.2).
-fn idempotent(method: &http::Method) -> bool {
-    use http::Method as M;
-    [M::GET, M::HEAD, M::OPTIONS, M::TRACE, M::PUT, M::DELETE].contains(method)
-}
-
 /// Write `req` (with `logon`'s legs) and read the final response head;
 /// `false` with it when the server answered an expectation before the body
 /// went out (the connection is then done: the body it announced is owed).
-/// `retry` only when the peer cannot have acted on it: none of its bytes
-/// went out, or it is idempotent and nothing came back (a kept-alive
-/// connection the server closed meanwhile).
+/// `retry`: the connection was lost before any response byte (see
+/// [`policy::resend`]).
 pub(super) async fn send_and_read_head(
     conn: &mut Conn,
     req: &Prepared,
@@ -516,34 +509,26 @@ pub(super) async fn send_and_read_head(
         accept.into_iter().chain(logon.fields()),
         body.map(bytes::Bytes::len),
     );
-    let sent = conn.sent;
-    let write_failed = |err, conn: &Conn| Failed {
-        err,
-        retry: conn.sent == sent || idempotent(&req.method),
-    };
-    let replay = |f: Failed| Failed {
-        retry: f.retry && idempotent(&req.method),
-        ..f
-    };
+    let lost = |err| Failed { err, retry: true };
     conn.queue(&head)?;
     if logon.expect {
         cancellable(flow, conn.flush())
             .await?
-            .map_err(|e| write_failed(e.into(), conn))?;
+            .map_err(|e| lost(e.into()))?;
         // A final answer first (a challenge) means the body stays here; a
         // `100 Continue` or silence sends it.
         let early = rt::timeout(EXPECT_WAIT, read_head(conn, flow, timer, true)).await;
         match early {
             Ok(Ok(head)) if head.status != 100 => return Ok((head, false)),
-            Ok(Err(f)) => return Err(replay(f)),
+            Ok(Err(f)) => return Err(f),
             _ => {}
         }
     }
     // The head goes out with the body's first write window.
     cancellable(flow, conn.write_all(body.map_or(&[][..], |b| b)))
         .await?
-        .map_err(|e| write_failed(e, conn))?;
-    let head = read_head(conn, flow, timer, false).await.map_err(replay)?;
+        .map_err(lost)?;
+    let head = read_head(conn, flow, timer, false).await?;
     Ok((head, true))
 }
 
@@ -720,6 +705,8 @@ async fn request_once(
 ) -> Result<(u16, HeaderMap, Got), NetError> {
     let close_requested = h1::has_token(&req.headers, &header::CONNECTION, b"close");
     let mut retried = false;
+    // Sends lost on a reused connection (`policy::resend`).
+    let mut resent = 0u8;
     'link: loop {
         match shared.link(origin, req, flow).await? {
             Link::H2(conn) => {
@@ -771,9 +758,11 @@ async fn request_once(
                     ));
                     let (head, body_sent) = match sent.await {
                         Ok(sent) => sent,
-                        // The server closed a kept-alive connection meanwhile: once more, fresh.
-                        Err(f) if f.retry && reused && !retried => {
-                            retried = true;
+                        // The server closed a kept-alive connection meanwhile: again.
+                        Err(f)
+                            if policy::resend(reused, f.retry) && resent < policy::MAX_RESENDS =>
+                        {
+                            resent += 1;
                             continue 'link;
                         }
                         Err(f) => return Err(f.err),
