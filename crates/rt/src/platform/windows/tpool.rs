@@ -198,30 +198,35 @@ struct Lane {
 impl Lane {
     fn new(pool: Option<Pool>, qos: Qos, kind: LaneKind, parallel: usize) -> Arc<Self> {
         let env = callback_env(pool.as_ref().map_or(0, |p| p.0), qos);
-        Arc::new_cyclic(|weak: &std::sync::Weak<Self>| {
-            // SAFETY: the context is the lane's `Arc` address; each callback
-            // borrows it under the strong count its submit took. `env` is copied.
-            let work = unsafe {
-                CreateThreadpoolWork(
-                    Some(run_lane),
-                    weak.as_ptr().cast_mut().cast(),
-                    &raw const env,
-                )
-            };
-            assert!(
-                work != 0,
-                "rt: CreateThreadpoolWork failed: {}",
-                io::Error::last_os_error()
-            );
-            Self {
+        // The work context must be the pointer `run_lane` hands to
+        // `Arc::from_raw`, so it comes from `Arc::into_raw` (of the
+        // same-layout `MaybeUninit<Self>`), before the lane exists.
+        let ctx = Arc::into_raw(Arc::<Self>::new_uninit()).cast_mut();
+        // SAFETY: each callback borrows the context under the strong count
+        // its submit took. `env` is copied.
+        let work = unsafe { CreateThreadpoolWork(Some(run_lane), ctx.cast(), &raw const env) };
+        if work == 0 {
+            let err = io::Error::last_os_error();
+            // SAFETY: reclaims the count leaked above (nothing was written).
+            drop(unsafe { Arc::from_raw(ctx.cast_const()) });
+            panic!("rt: CreateThreadpoolWork failed: {err}");
+        }
+        // SAFETY: we own the only reference (the OS has not run a callback:
+        // none was submitted), so writing the value in place is exclusive.
+        unsafe {
+            ctx.write(std::mem::MaybeUninit::new(Self {
                 work,
                 queue: Mutex::default(),
                 parallel: parallel.max(1),
                 qos: pool.as_ref().and((qos != Qos::Default).then_some(qos)),
                 kind,
                 pool,
-            }
-        })
+            }));
+        }
+        // SAFETY: from `into_raw` above.
+        let lane = unsafe { Arc::from_raw(ctx.cast_const()) };
+        // SAFETY: initialized just above.
+        unsafe { lane.assume_init() }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Queue> {
