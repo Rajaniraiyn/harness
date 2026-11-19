@@ -19,6 +19,7 @@
 
 use std::ffi::OsStr;
 use std::fmt::Write as _;
+use std::ops::Range;
 
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -34,6 +35,13 @@ const DIM: &str = "\x1b[2m";
 const PLACEHOLDER: &str = "\x1b[2;3m";
 const RESET: &str = "\x1b[0m";
 const REVERSE: &str = "\x1b[7m";
+const BOLD: &str = "\x1b[1m";
+/// Ends bold and dim (SGR 22), keeping other attributes such as reverse.
+const NORMAL_INTENSITY: &str = "\x1b[22m";
+/// Gutter marks for rows hidden (above, below): none, `↓`, `↑`, `↕`.
+const HIDDEN_MARKS: [Option<char>; 4] = [None, Some('↓'), Some('↑'), Some('↕')];
+/// Accepted mentions and other tokens.
+const TOKEN: &str = "\x1b[36m";
 
 /// Optional escape families. Basic cursor motion / erase (VT100) is always assumed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -227,6 +235,8 @@ pub(crate) struct Painter {
     done: bool,
     /// Layout cache: where each buffer row ends. Cleared when the width changes.
     rows: Vec<Pos>,
+    /// A row as painted, when its tokens make it differ from the text.
+    row_buf: String,
     /// Suggestions painted under the input (not in the final frame).
     pub(crate) menu: Menu,
     /// The last frame painted suggestion rows below the input.
@@ -252,6 +262,7 @@ impl Painter {
             last: Pos::ORIGIN,
             done: false,
             rows: Vec::new(),
+            row_buf: String::new(),
             menu: Menu::new(),
             menu_shown: false,
             scratch: String::new(),
@@ -338,6 +349,7 @@ impl Painter {
     /// layout of its row up to the cursor (free for ASCII).
     fn measure(&mut self, line: &mut LineBuf) -> (usize, Pos) {
         let unchanged = line.take_unchanged();
+        let line = &*line;
         let text = line.text();
         let (width, prefix) = (self.width, self.cont.len());
 
@@ -350,14 +362,15 @@ impl Painter {
             head..cached - tail,
             std::iter::repeat_n(Pos::ORIGIN, edited),
         );
-        for (i, body) in text.split('\n').enumerate().skip(head).take(edited) {
-            self.rows[i] = layout(prefix, body, width);
+        let mut buf = std::mem::take(&mut self.row_buf);
+        for (i, r) in row_ranges(text).enumerate().skip(head).take(edited) {
+            self.rows[i] = layout(prefix, painted(line, r, &mut buf), width);
         }
-
-        let crow = line.cursor_row();
-        let start = buffer::line_start(text, line.cursor);
-        let body = &text[start..buffer::line_end(text, line.cursor)];
-        (crow, cursor_pos(prefix, body, line.cursor - start, width))
+        let r = buffer::line_start(text, line.cursor)..buffer::line_end(text, line.cursor);
+        let at = to_painted(line, r.clone(), line.cursor);
+        let pos = cursor_pos(prefix, painted(line, r, &mut buf), at, width);
+        self.row_buf = buf;
+        (line.cursor_row(), pos)
     }
 
     /// Screen row where buffer row `i` starts, counted from buffer row 0.
@@ -407,9 +420,13 @@ impl Painter {
         }
         if moved {
             let r = buffer::row_range(line.text(), crow);
-            let body = &line.text()[r.clone()];
+            let mut buf = std::mem::take(&mut self.row_buf);
+            let body = painted(line, r.clone(), &mut buf);
             let t = Pos { row: srow, col };
-            line.cursor = r.start + offset_at(self.cont.len(), body, self.width, t);
+            let at = offset_at(self.cont.len(), body, self.width, t);
+            let pos = to_buffer(line, r, at);
+            self.row_buf = buf;
+            line.set_cursor(pos);
             self.goal = Some((line.cursor, col));
         }
         moved
@@ -434,9 +451,11 @@ impl Painter {
             return;
         }
 
+        let line = &*line;
         let text = line.text();
         let (width, prefix) = (self.width, self.cont.len());
         let mut f = std::mem::take(&mut self.frame);
+        let mut buf = std::mem::take(&mut self.row_buf);
         if self.caps.sync {
             f.push_str("\x1b[?2026h");
         }
@@ -448,7 +467,7 @@ impl Painter {
 
         let mut gutter_shown = false;
         let mut to = 0usize;
-        for (i, body) in text.split('\n').enumerate() {
+        for (i, r) in row_ranges(text).enumerate() {
             let row_end = self.rows[i];
             let n = row_end.rows();
             // This buffer row covers screen rows `from..to`.
@@ -460,6 +479,7 @@ impl Painter {
             if from >= wend {
                 break;
             }
+            let body = painted(line, r.clone(), &mut buf);
             // Its screen rows `k0..k1` are inside the window.
             let k0 = wtop.saturating_sub(from);
             let k1 = (wend - from).min(n);
@@ -476,12 +496,7 @@ impl Painter {
                 // First gutter under hidden rows; last gutter above hidden rows.
                 let above = wtop > 0 && !gutter_shown;
                 let below = wend < all && to >= wend;
-                let mark = match (above, below) {
-                    (true, true) => Some('↕'),
-                    (true, false) => Some('↑'),
-                    (false, true) => Some('↓'),
-                    (false, false) => None,
-                };
+                let mark = HIDDEN_MARKS[usize::from(above) << 1 | usize::from(below)];
                 self.lead(&mut f, i, text, mark);
                 gutter_shown = true;
             }
@@ -490,9 +505,14 @@ impl Painter {
             } else {
                 row_start(prefix, body, width, k1)
             };
-            self.scratch.clear();
-            display::visible(&body[a..b], &mut self.scratch);
-            helper.highlight(&self.scratch, &mut f);
+            paint_run(
+                &mut f,
+                body,
+                a..b,
+                token_spans(line, r),
+                helper,
+                &mut self.scratch,
+            );
 
             if k1 == n && row_end.row > k0 && row_end.col == 0 {
                 // Ended exactly at the margin: leave pending-wrap for a real row.
@@ -504,18 +524,12 @@ impl Painter {
                 col: if k1 == n { row_end.col } else { width - 1 },
             };
         }
-        // Suggestions: one row each under the input, the selection in reverse
-        // video, clipped short of the last column so no row wraps.
         let rows = self.menu_rows();
-        let room = width.saturating_sub(3);
-        for (item, selected) in self.menu.visible(rows) {
-            self.scratch.clear();
-            display::visible(item.trim_end(), &mut self.scratch);
-            let label = &self.scratch[..display::col_to_offset(&self.scratch, room)];
-            let (on, off) = if selected { (REVERSE, RESET) } else { ("", "") };
-            let _ = write!(f, "\r\n{on} {label} {off}");
+        if rows > 0 {
+            self.paint_menu(&mut f, line, &mut buf, rows);
         }
         self.menu_shown = rows > 0;
+        self.row_buf = buf;
         self.frame = f;
         self.cursor = Pos {
             row: self.last.row + rows,
@@ -527,6 +541,51 @@ impl Painter {
         self.frame.push_str("\x1b[?25h");
         if self.caps.sync {
             self.frame.push_str("\x1b[?2026l");
+        }
+    }
+
+    /// Suggestion rows under the input, starting under the replaced text: the
+    /// label with its marks in bold, the detail dimmed and trimmed from the
+    /// left, the selection in reverse video, and `n/total` on the last row when
+    /// the list scrolls. Every row stays short of the last column, so none wraps.
+    fn paint_menu(&mut self, f: &mut String, line: &LineBuf, buf: &mut String, rows: usize) {
+        let text = line.text();
+        let start = self.menu.start.min(text.len());
+        let r = buffer::line_start(text, start)..buffer::line_end(text, start);
+        let at = to_painted(line, r.clone(), start);
+        let anchor = cursor_pos(self.cont.len(), painted(line, r, buf), at, self.width).col;
+        let indent = anchor.min(self.width / 2);
+        let room = self.width.saturating_sub(indent + 1);
+        let (sel, total) = self.menu.position();
+        let hint = (total > rows).then(|| format!(" {}/{total}", sel + 1));
+        let hint_cols = hint.as_deref().map_or(0, display::cols);
+        for (k, (item, selected)) in self.menu.visible(rows).enumerate() {
+            let last = k + 1 == rows;
+            let mut room = room.saturating_sub(if last { hint_cols } else { 0 });
+            f.push_str("\r\n");
+            f.extend(std::iter::repeat_n(' ', indent));
+            if selected {
+                f.push_str(REVERSE);
+            }
+            if room > 0 {
+                f.push(' ');
+                room -= 1;
+            }
+            room -= push_marked(f, &item.label, &item.label_marks, room, "");
+            if !item.detail.is_empty() && room > 2 {
+                f.push_str("  ");
+                f.push_str(DIM);
+                push_tail(f, &item.detail, &item.detail_marks, room - 2);
+                f.push_str(NORMAL_INTENSITY);
+                room = 0;
+            }
+            if selected && room > 0 {
+                f.push(' ');
+            }
+            f.push_str(RESET);
+            if let Some(h) = hint.as_deref().filter(|_| last) {
+                let _ = write!(f, "{DIM}{h}{RESET}");
+            }
         }
     }
 
@@ -616,9 +675,10 @@ impl Painter {
             ti += 1;
         }
         let r = buffer::row_range(line.text(), ti);
+        let mut buf = std::mem::take(&mut self.row_buf);
         let off = row_start(
             prefix,
-            &line.text()[r.clone()],
+            painted(line, r.clone(), &mut buf),
             self.width,
             self.wtop - from,
         );
@@ -629,8 +689,9 @@ impl Painter {
         let (crow, cpos) = self.measure(line);
         let cur = self.row_top(crow) + cpos.row;
         // Where that text lands after the host's reflow.
-        let body = &line.text()[r];
+        let body = painted(line, r, &mut buf);
         let top = self.row_top(ti) + cursor_pos(prefix, body, off, self.width).row;
+        self.row_buf = buf;
         self.wtop = top.min(cur);
         self.cursor = Pos {
             // The region cannot start above the screen.
@@ -639,6 +700,164 @@ impl Painter {
         };
         self.shown = None;
     }
+}
+
+/// Byte ranges of the rows of `text` (without their `\n`).
+fn row_ranges(text: &str) -> impl Iterator<Item = Range<usize>> + '_ {
+    let mut start = 0;
+    text.split('\n').map(move |row| {
+        let r = start..start + row.len();
+        start = r.end + 1;
+        r
+    })
+}
+
+/// Row `r` of `line` as painted: tokens shown as their labels. Borrows the
+/// text when the row has none.
+fn painted<'a>(line: &'a LineBuf, r: Range<usize>, buf: &'a mut String) -> &'a str {
+    let text = line.text();
+    let tokens = line.tokens_in(r.clone());
+    if tokens.is_empty() {
+        return &text[r];
+    }
+    buf.clear();
+    let mut at = r.start;
+    for t in tokens {
+        buf.push_str(&text[at..t.range.start]);
+        buf.push_str(&t.label);
+        at = t.range.end;
+    }
+    buf.push_str(&text[at..r.end]);
+    buf
+}
+
+/// Offset in the painted row `r` of buffer offset `pos` (never inside a token).
+fn to_painted(line: &LineBuf, r: Range<usize>, pos: usize) -> usize {
+    line.tokens_in(r.clone())
+        .iter()
+        .take_while(|t| t.range.end <= pos)
+        .fold(pos - r.start, |d, t| d - t.range.len() + t.label.len())
+}
+
+/// Buffer offset of offset `d` in the painted row `r`; inside a label, the
+/// token's start.
+fn to_buffer(line: &LineBuf, r: Range<usize>, d: usize) -> usize {
+    let (mut raw, mut shown) = (r.start, 0);
+    for t in line.tokens_in(r) {
+        let plain = t.range.start - raw;
+        if d < shown + plain {
+            break;
+        }
+        shown += plain;
+        if d < shown + t.label.len() {
+            return t.range.start;
+        }
+        shown += t.label.len();
+        raw = t.range.end;
+    }
+    raw + (d - shown)
+}
+
+/// Painted ranges of the tokens in row `r`.
+fn token_spans(line: &LineBuf, r: Range<usize>) -> impl Iterator<Item = Range<usize>> + '_ {
+    let mut shift = 0isize;
+    let start = r.start;
+    line.tokens_in(r).iter().map(move |t| {
+        let from = (t.range.start - start).cast_signed() + shift;
+        shift += t.label.len().cast_signed() - t.range.len().cast_signed();
+        let from = from.cast_unsigned();
+        from..from + t.label.len()
+    })
+}
+
+/// Append `body[run]` made display-safe: token labels in the token style, the
+/// text between them through [`Helper::highlight`].
+fn paint_run(
+    f: &mut String,
+    body: &str,
+    run: Range<usize>,
+    tokens: impl Iterator<Item = Range<usize>>,
+    helper: &impl Helper,
+    scratch: &mut String,
+) {
+    let mut plain = |f: &mut String, s: &str| {
+        if !s.is_empty() {
+            scratch.clear();
+            display::visible(s, scratch);
+            helper.highlight(scratch, f);
+        }
+    };
+    let mut at = run.start;
+    for t in tokens {
+        let (lo, hi) = (t.start.max(run.start), t.end.min(run.end));
+        if lo >= hi {
+            continue;
+        }
+        plain(f, &body[at..lo]);
+        f.push_str(TOKEN);
+        display::visible(&body[lo..hi], f);
+        f.push_str(RESET);
+        at = hi;
+    }
+    plain(f, &body[at..run.end]);
+}
+
+/// Append `text`, display-safe, within `room` columns, graphemes starting at a
+/// byte in `marks` in bold (then `restore`, to resume a dim run: bold and dim
+/// share SGR 22). Returns the columns used.
+fn push_marked(f: &mut String, text: &str, marks: &[usize], room: usize, restore: &str) -> usize {
+    let mut used = 0;
+    let mut marks = marks.iter().copied().peekable();
+    for (i, g) in text.grapheme_indices(true) {
+        let w = display::grapheme_cols(g);
+        if used + w > room {
+            break;
+        }
+        while marks.next_if(|&m| m < i).is_some() {}
+        let bold = marks.next_if(|&m| m < i + g.len()).is_some();
+        if bold {
+            f.push_str(BOLD);
+        }
+        display::visible(g, f);
+        if bold {
+            f.push_str(NORMAL_INTENSITY);
+            f.push_str(restore);
+        }
+        used += w;
+    }
+    used
+}
+
+/// [`push_marked`] for a dimmed folder: when too long, its start is dropped
+/// for a leading `…`, keeping the folders nearest the file.
+fn push_tail(f: &mut String, text: &str, marks: &[usize], room: usize) -> usize {
+    let cols = display::cols(text);
+    if cols <= room {
+        return push_marked(f, text, marks, room, DIM);
+    }
+    if room == 0 {
+        return 0;
+    }
+    let mut cut = cols + 1 - room;
+    let mut skip = text.len();
+    for (i, g) in text.grapheme_indices(true) {
+        if cut == 0 || cut > cols {
+            skip = i;
+            break;
+        }
+        cut = cut.saturating_sub(display::grapheme_cols(g));
+        if cut == 0 {
+            skip = i + g.len();
+            break;
+        }
+    }
+    f.push('…');
+    let shifted: Vec<usize> = marks
+        .iter()
+        .filter(|&&m| m >= skip)
+        .map(|m| m - skip)
+        .collect();
+    1 + push_marked(f, &text[skip..], &shifted, room - 1, DIM)
 }
 
 #[cfg(any(test, kani))]
@@ -670,6 +889,7 @@ mod checks {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Suggestion;
 
     fn painter(prompt: &str, width: usize) -> Painter {
         session(prompt, None, DEFAULT_MAX_ROWS, Caps::PLAIN, width)
@@ -788,26 +1008,112 @@ mod tests {
     fn suggestions_paint_below_and_clear_on_finish() {
         let mut p = painter("> ", 20);
         let mut line = LineBuf::new("@s", 2);
-        p.menu.items = vec!["src/".into(), "src/main.rs ".into()];
+        p.menu.items = vec![
+            Suggestion::new("@src/")
+                .label("src/")
+                .marks(vec![0], vec![]),
+            Suggestion::new("@src/main.rs ")
+                .label("main.rs")
+                .detail("src/"),
+        ];
+        // Under the `@` (column 2): the selection reversed with its matched `s`
+        // bold, the next row's folder dimmed.
         assert_eq!(
             frame(&mut p, &mut line, Repaint::Full),
-            "\x1b[?25l\r\x1b[J> @s\r\n\x1b[7m src/ \x1b[0m\r\n src/main.rs \x1b[2A\x1b[5G\x1b[?25h"
+            "\x1b[?25l\r\x1b[J> @s\
+             \r\n  \x1b[7m \x1b[1ms\x1b[22mrc/ \x1b[0m\
+             \r\n   main.rs  \x1b[2msrc/\x1b[22m\x1b[0m\
+             \x1b[2A\x1b[5G\x1b[?25h"
         );
         // The cursor is back on the input row: the next frame climbs nothing.
         assert!(frame(&mut p, &mut line, Repaint::Full).starts_with("\x1b[?25l\r\x1b[J"));
         p.finish(&mut line, &(), "");
         let f = p.frame().to_owned();
         assert!(!f.contains("src/"), "final frame has no suggestions: {f:?}");
-        // Short terminal: suggestion rows leave at least one input row.
+        // Short terminal: suggestion rows leave at least one input row, and a
+        // scrolling list shows where the selection is.
         let mut p = session("> ", None, 8, Caps::PLAIN, 20);
         p.begin("> ", Caps::PLAIN, (20, 2));
-        p.menu.items = vec!["a".into(), "b".into(), "c".into()];
+        p.menu.items = ["a", "b", "c"].map(Suggestion::new).to_vec();
         let f = frame(&mut p, &mut line, Repaint::Full);
         assert_eq!(
             f.matches("\r\n").count(),
             1,
             "one suggestion row fits: {f:?}"
         );
+        assert!(f.contains("\x1b[2m 1/3\x1b[0m"), "{f:?}");
+    }
+
+    #[test]
+    fn tokens_paint_as_labels_and_map_offsets() {
+        let text = "see @src/deep/main.rs ok";
+        let mut line = LineBuf::new(text, text.len());
+        line.add_token(4..21, "@main.rs".into());
+        let mut p = painter("> ", 80);
+        let f = frame(&mut p, &mut line, Repaint::Full);
+        assert!(
+            f.contains("see \x1b[36m@main.rs\x1b[0m ok\x1b[18G"),
+            "{f:?}"
+        );
+        assert_eq!(
+            p.rows[0],
+            layout(2, "see @main.rs ok", 80),
+            "laid out as painted"
+        );
+        let r = 0..text.len();
+        assert_eq!(to_painted(&line, r.clone(), 21), 12, "after the token");
+        assert_eq!(to_painted(&line, r.clone(), 24), 15);
+        assert_eq!(to_buffer(&line, r.clone(), 15), 24);
+        assert_eq!(
+            to_buffer(&line, r.clone(), 6),
+            4,
+            "inside the label: its start"
+        );
+        assert_eq!(to_buffer(&line, r.clone(), 2), 2, "before it");
+        let spans: Vec<_> = token_spans(&line, r).map(|s| (s.start, s.end)).collect();
+        assert_eq!(spans, [(4, 12)]);
+    }
+
+    #[test]
+    fn vertical_motion_never_lands_inside_a_token() {
+        // Two rows; the second's token covers the column the cursor aims for.
+        let text = "abcdefghij\nxy@a/b/c/d.rs";
+        let mut line = LineBuf::new(text, 9);
+        line.add_token(13..24, "@d.rs".into());
+        let mut p = painter("> ", 80);
+        frame(&mut p, &mut line, Repaint::Full);
+        assert!(p.move_rows(&mut line, 1, Dir::Down));
+        assert!(
+            [13, 24].contains(&line.cursor),
+            "at a token edge, not inside: {}",
+            line.cursor
+        );
+    }
+
+    #[test]
+    fn marked_text_trims_and_bolds() {
+        let mut f = String::new();
+        assert_eq!(push_tail(&mut f, "very/long/folder/", &[], 8), 8);
+        assert_eq!(f, "…folder/", "the nearest folders kept");
+        f.clear();
+        assert_eq!(push_marked(&mut f, "main.rs", &[0, 3], 4, ""), 4);
+        assert_eq!(
+            f, "\x1b[1mm\x1b[22mai\x1b[1mn\x1b[22m",
+            "clipped at the room"
+        );
+        f.clear();
+        assert_eq!(
+            push_marked(&mut f, "a\tb", &[], 10, ""),
+            6,
+            "tab shown as spaces"
+        );
+        f.clear();
+        assert_eq!(
+            push_tail(&mut f, "ab/", &[], 8),
+            3,
+            "short folders untouched"
+        );
+        assert_eq!(f, "ab/");
     }
 
     #[test]

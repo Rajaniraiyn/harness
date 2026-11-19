@@ -2,7 +2,7 @@
 //!
 //! [`visible`] expands tabs to [`TAB_COLS`] spaces and replaces other
 //! control characters with `?` so pasted text cannot emit terminal escapes.
-//! [`grapheme_cols`] measures the same representation.
+//! [`cols`] measures the same representation.
 
 use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 use unicode_width::UnicodeWidthStr;
@@ -24,6 +24,14 @@ pub(crate) fn grapheme_cols(g: &str) -> usize {
         Some(c) if c.is_control() => 1,
         _ => UnicodeWidthStr::width(g),
     }
+}
+
+/// Painted columns for `s` (no newlines).
+pub(crate) fn cols(s: &str) -> usize {
+    if plain_ascii(s) {
+        return s.len();
+    }
+    s.graphemes(true).map(grapheme_cols).sum()
 }
 
 /// Append `s` as painted: tabs expanded, control characters (C0, DEL, C1) → `?`.
@@ -159,11 +167,6 @@ pub(crate) fn col_to_offset(line: &str, target_col: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Painted columns for `s` (no newlines).
-    fn cols(s: &str) -> usize {
-        s.graphemes(true).map(grapheme_cols).sum()
-    }
 
     #[test]
     fn ascii_and_cjk_width() {

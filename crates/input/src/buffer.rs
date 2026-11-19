@@ -29,8 +29,19 @@ impl Unchanged {
     };
 }
 
+/// An atomic run of the text painted as `label`: an accepted `@` mention shows
+/// `@main.rs` while the text keeps `@src/deep/main.rs`. Never contains a line
+/// break; the cursor is never inside one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Token {
+    pub(crate) range: Range<usize>,
+    pub(crate) label: String,
+}
+
 /// Editable text plus cursor. Every text edit goes through [`LineBuf::splice`],
-/// which records which rows it may have touched.
+/// which records which rows it may have touched and keeps tokens in step: those
+/// before the edit stay, those after shift, those it cuts into become plain
+/// text.
 #[derive(Debug, Default)]
 pub(crate) struct LineBuf {
     text: String,
@@ -38,8 +49,10 @@ pub(crate) struct LineBuf {
     pub(crate) cursor: usize,
     /// Starts as "nothing unchanged": the first layout measures every row.
     unchanged: Unchanged,
-    /// Bumped by every text change.
+    /// Bumped by every text or token change.
     rev: u64,
+    /// Sorted, non-overlapping.
+    tokens: Vec<Token>,
 }
 
 impl LineBuf {
@@ -50,6 +63,7 @@ impl LineBuf {
             cursor,
             unchanged: Unchanged::default(),
             rev: 0,
+            tokens: Vec::new(),
         }
     }
 
@@ -62,9 +76,69 @@ impl LineBuf {
         &self.text
     }
 
+    /// Tokens starting in `range` (a row), in order.
+    pub(crate) fn tokens_in(&self, range: Range<usize>) -> &[Token] {
+        let lo = self.tokens.partition_point(|t| t.range.start < range.start);
+        let hi = self.tokens.partition_point(|t| t.range.start < range.end);
+        &self.tokens[lo..hi]
+    }
+
+    /// Paint `range` (inside one row, on grapheme boundaries, not overlapping
+    /// another token) as `label`. Ignored when the range is unusable.
+    pub(crate) fn add_token(&mut self, range: Range<usize>, label: String) {
+        let ok = range.start < range.end
+            && range.end <= self.text.len()
+            && self.text.is_char_boundary(range.start)
+            && self.text.is_char_boundary(range.end)
+            && !self.text[range.clone()].contains('\n')
+            && !self
+                .tokens
+                .iter()
+                .any(|t| t.range.start < range.end && range.start < t.range.end);
+        if !ok {
+            return;
+        }
+        self.touch(range.clone());
+        let at = self.tokens.partition_point(|t| t.range.start < range.start);
+        self.tokens.insert(at, Token { range, label });
+    }
+
+    /// A token ends exactly at `pos`.
+    pub(crate) fn token_ends_at(&self, pos: usize) -> bool {
+        self.tokens.iter().any(|t| t.range.end == pos)
+    }
+
+    /// The token strictly containing `pos`, if any.
+    fn inside(&self, pos: usize) -> Option<&Token> {
+        self.tokens
+            .iter()
+            .find(|t| t.range.start < pos && pos < t.range.end)
+    }
+
+    /// `pos` moved back out of any token, to its start.
+    fn snap_start(&self, pos: usize) -> usize {
+        self.inside(pos).map_or(pos, |t| t.range.start)
+    }
+
+    /// `pos` moved on out of any token, to its end.
+    fn snap_end(&self, pos: usize) -> usize {
+        self.inside(pos).map_or(pos, |t| t.range.end)
+    }
+
+    /// Record that rows overlapping `range` must be laid out again.
+    fn touch(&mut self, range: Range<usize>) {
+        let bytes = self.text.as_bytes();
+        let head = memchr_iter(b'\n', &bytes[..range.start]).count();
+        let tail = memchr_iter(b'\n', &bytes[range.end..]).count();
+        self.unchanged.head = self.unchanged.head.min(head);
+        self.unchanged.tail = self.unchanged.tail.min(tail);
+        self.rev += 1;
+    }
+
     /// Move the text out, leaving an empty buffer.
     pub(crate) fn take(&mut self) -> String {
         self.cursor = 0;
+        self.tokens.clear();
         self.unchanged = Unchanged::default();
         self.rev += 1;
         std::mem::take(&mut self.text)
@@ -78,6 +152,7 @@ impl LineBuf {
     pub(crate) fn set(&mut self, s: &str) {
         self.text.clear();
         self.text.push_str(s);
+        self.tokens.clear();
         self.cursor = self.text.len();
         self.rev += 1;
         self.unchanged = Unchanged::default();
@@ -87,15 +162,24 @@ impl LineBuf {
     /// before or after it. The cursor lands after `with`, moved on to the end
     /// of the grapheme when the edit joined clusters across its edges.
     fn splice(&mut self, range: Range<usize>, with: &str) {
-        let bytes = self.text.as_bytes();
-        let head = memchr_iter(b'\n', &bytes[..range.start]).count();
-        let tail = memchr_iter(b'\n', &bytes[range.end..]).count();
-        self.unchanged.head = self.unchanged.head.min(head);
-        self.unchanged.tail = self.unchanged.tail.min(tail);
+        self.touch(range.clone());
         let end = range.start + with.len();
+        let (cut, grow) = (range.len(), with.len());
+        self.tokens.retain_mut(|t| {
+            if t.range.end <= range.start {
+                true
+            } else if t.range.start >= range.end {
+                t.range = t.range.start - cut + grow..t.range.end - cut + grow;
+                true
+            } else {
+                false
+            }
+        });
         self.text.replace_range(range, with);
-        self.rev += 1;
         self.cursor = grapheme_end(&self.text, end);
+        // A splice that joined a cluster across a token edge moves the cursor
+        // past it: never leave it inside a token.
+        self.cursor = self.snap_end(self.cursor);
     }
 
     pub(crate) fn insert(&mut self, ch: char) {
@@ -116,11 +200,13 @@ impl LineBuf {
     }
 
     pub(crate) fn move_left(&mut self) {
-        self.cursor = prev_grapheme(&self.text, self.cursor);
+        let to = prev_grapheme(&self.text, self.cursor);
+        self.cursor = self.snap_start(to);
     }
 
     pub(crate) fn move_right(&mut self) {
-        self.cursor = next_grapheme(&self.text, self.cursor);
+        let to = next_grapheme(&self.text, self.cursor);
+        self.cursor = self.snap_end(to);
     }
 
     pub(crate) fn move_line_start(&mut self) {
@@ -132,11 +218,23 @@ impl LineBuf {
     }
 
     pub(crate) fn move_word_left(&mut self) {
-        self.cursor = prev_word(&self.text, self.cursor);
+        let to = prev_word(&self.text, self.cursor);
+        self.cursor = self.snap_start(to);
     }
 
     pub(crate) fn move_word_right(&mut self) {
-        self.cursor = next_word(&self.text, self.cursor);
+        let to = next_word(&self.text, self.cursor);
+        self.cursor = self.snap_end(to);
+    }
+
+    /// Move the cursor to `pos` (a grapheme boundary), outside any token: to
+    /// the nearer of its edges.
+    pub(crate) fn set_cursor(&mut self, pos: usize) {
+        self.cursor = match self.inside(pos) {
+            Some(t) if pos - t.range.start > t.range.end - pos => t.range.end,
+            Some(t) => t.range.start,
+            None => pos,
+        };
     }
 
     pub(crate) fn move_buf_start(&mut self) {
@@ -153,24 +251,32 @@ impl LineBuf {
         memchr_iter(b'\n', &self.text.as_bytes()[..self.cursor]).count()
     }
 
+    /// Backspace. Right after a token it turns the token back into plain text
+    /// (to edit it, which brings its suggestions back) instead of deleting.
     pub(crate) fn delete_left(&mut self) -> bool {
+        if let Some(i) = self.tokens.iter().position(|t| t.range.end == self.cursor) {
+            let t = self.tokens.remove(i);
+            self.touch(t.range);
+            return true;
+        }
         let start = prev_grapheme(&self.text, self.cursor);
         self.delete(start, self.cursor)
     }
 
+    /// Delete forward; a token at the cursor goes as a whole.
     pub(crate) fn delete_right(&mut self) -> bool {
         let end = next_grapheme(&self.text, self.cursor);
-        self.delete(self.cursor, end)
+        self.delete(self.cursor, self.snap_end(end))
     }
 
     pub(crate) fn delete_word_left(&mut self) -> bool {
         let start = prev_word(&self.text, self.cursor);
-        self.delete(start, self.cursor)
+        self.delete(self.snap_start(start), self.cursor)
     }
 
     pub(crate) fn delete_word_right(&mut self) -> bool {
         let end = next_word(&self.text, self.cursor);
-        self.delete(self.cursor, end)
+        self.delete(self.cursor, self.snap_end(end))
     }
 
     pub(crate) fn delete_to_line_start(&mut self) -> bool {
@@ -366,6 +472,107 @@ mod checks {
 #[cfg(test)]
 mod tests {
     use super::{LineBuf, checks, grapheme_end};
+
+    fn with_token(text: &str, cursor: usize, range: std::ops::Range<usize>) -> LineBuf {
+        let mut b = LineBuf::new(text, cursor);
+        b.add_token(range, "@y.rs".into());
+        b
+    }
+
+    fn tokens(b: &LineBuf) -> Vec<(usize, usize)> {
+        b.tokens_in(0..b.text().len() + 1)
+            .iter()
+            .map(|t| (t.range.start, t.range.end))
+            .collect()
+    }
+
+    #[test]
+    fn tokens_are_atomic_for_motion_and_delete() {
+        // "a @x/y.rs b": the token is `@x/y.rs` (2..9).
+        let mut b = with_token("a @x/y.rs b", 9, 2..9);
+        b.move_left();
+        assert_eq!(b.cursor, 2, "left jumps over the token");
+        b.move_right();
+        assert_eq!(b.cursor, 9, "right jumps over it");
+        b.cursor = 2;
+        assert!(b.delete_right(), "delete takes the whole token");
+        assert_eq!((b.text(), b.cursor), ("a  b", 2));
+        assert_eq!(tokens(&b).len(), 0);
+
+        // Backspace right after a token turns it back into text.
+        let mut b = with_token("a @x/y.rs b", 9, 2..9);
+        assert!(b.delete_left());
+        assert_eq!(b.text(), "a @x/y.rs b", "text unchanged");
+        assert_eq!(tokens(&b).len(), 0, "now plain text");
+        assert!(b.delete_left());
+        assert_eq!(b.text(), "a @x/y.r b", "then edits as usual");
+
+        // A word delete that reaches into a token removes all of it.
+        let mut b = with_token("a @x/y.rs b", 10, 2..9);
+        assert!(b.delete_word_left());
+        assert_eq!((b.text(), b.cursor), ("a b", 2));
+    }
+
+    #[test]
+    fn edits_shift_or_drop_tokens() {
+        let mut b = with_token("a @x/y.rs b", 0, 2..9);
+        b.insert_str("zz");
+        assert_eq!(tokens(&b), [(4, 11)], "shifted by an insert before it");
+        b.cursor = b.text().len();
+        b.insert_str("!");
+        assert_eq!(tokens(&b), [(4, 11)], "unmoved by an insert after it");
+        assert!(b.delete_to_line_start());
+        assert_eq!(tokens(&b).len(), 0, "dropped with the text it covered");
+        let mut b = with_token("a @x/y.rs b", 0, 2..9);
+        b.set("new");
+        assert_eq!(tokens(&b).len(), 0, "history recall starts clean");
+    }
+
+    #[test]
+    fn add_token_rejects_bad_ranges() {
+        let mut b = LineBuf::new("ab\ncd é", 0);
+        b.add_token(1..4, "x".into());
+        b.add_token(3..3, "x".into());
+        b.add_token(6..7, "x".into());
+        b.add_token(3..9, "x".into());
+        assert!(
+            tokens(&b).is_empty(),
+            "line break, empty, split char, past end"
+        );
+        b.add_token(3..5, "x".into());
+        b.add_token(4..5, "y".into());
+        assert_eq!(tokens(&b), [(3, 5)], "no overlap");
+    }
+
+    /// Every edit or motion, from every cursor position, on a buffer with
+    /// tokens: the cursor stays outside tokens, and tokens stay sorted,
+    /// disjoint, on char boundaries and within one row.
+    #[test]
+    fn token_invariants_hold_for_every_op() {
+        let text = "x @a/b.rs y\n@c/d.rs z";
+        for cur in [0, 1, 2, 9, 10, 11, 12, 19, 20, 21] {
+            for op in 0..12 {
+                let mut b = LineBuf::new(text, cur);
+                b.add_token(2..9, "@b.rs".into());
+                b.add_token(12..19, "@d.rs".into());
+                checks::apply(&mut b, op);
+                let t = tokens(&b);
+                assert!(
+                    b.inside(b.cursor).is_none(),
+                    "op {op} from {cur}: cursor {} in a token",
+                    b.cursor
+                );
+                assert!(t.windows(2).all(|w| w[0].1 <= w[1].0), "op {op}: {t:?}");
+                for &(lo, hi) in &t {
+                    let s = &b.text()[lo..hi];
+                    assert!(
+                        !s.contains('\n') && s.starts_with('@'),
+                        "op {op} from {cur}: {s:?}"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn word_hops() {

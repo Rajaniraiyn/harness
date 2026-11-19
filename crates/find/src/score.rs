@@ -1,6 +1,15 @@
-//! Fuzzy path scoring: an in-order subsequence, scored fzf-style (match,
-//! boundary and consecutive bonuses, gap penalties) over the shortest window
-//! that ends at the first complete match.
+//! Fuzzy path scoring.
+//!
+//! A query matches a path when its characters appear in order. Among all such
+//! placements the best one is chosen by dynamic programming (fzf's v2
+//! scheme): every matched character scores, characters at word and segment
+//! starts score more, a consecutive run carries its first character's bonus,
+//! and gaps cost. A placement inside the last segment (the file name) is
+//! preferred to one spread over folders. When the search region is too large
+//! for the DP budget, the shortest window ending at the first complete match is
+//! scored instead (fzf v1).
+
+use memchr::{memchr, memchr2, memrchr, memrchr2};
 
 const MATCH: i32 = 16;
 const GAP_START: i32 = -3;
@@ -11,11 +20,17 @@ const BONUS_SEGMENT: i32 = 10;
 const BONUS_WORD: i32 = 8;
 /// `camelCase` hump or a letter→digit edge.
 const BONUS_CAMEL: i32 = 7;
+/// Least bonus inside a consecutive run.
 const BONUS_CONSECUTIVE: i32 = 4;
 /// The whole match is in the last segment.
 const BONUS_NAME: i32 = 24;
+/// The last segment starts with the query.
+const BONUS_PREFIX: i32 = 16;
 /// The last segment (or its stem before the first `.`) equals the query.
 const BONUS_EXACT: i32 = 64;
+/// Most DP cells (query length × region length) before the greedy fallback.
+const DP_CELLS: usize = 4096;
+const NONE: i32 = i32::MIN / 2;
 
 /// Bit per character class: `a`–`z` (case-folded), digit, `.`, `/`, `_`, `-`,
 /// non-ASCII. A path can match only if it has every class the query has.
@@ -36,12 +51,34 @@ fn class(b: u8) -> u32 {
     }
 }
 
+/// DP rows and back-pointers, reused across paths.
+#[derive(Debug, Default)]
+pub(crate) struct Scratch {
+    score: Vec<i32>,
+    prev: Vec<i32>,
+    chunk: Vec<i32>,
+    prev_chunk: Vec<i32>,
+    /// Per cell, the region index the previous query character matched at.
+    from: Vec<u16>,
+}
+
+/// Where a match can lie in a path: the first possible start, the end of the
+/// first complete match, and the last possible end.
+#[derive(Clone, Copy, Debug)]
+struct Bounds {
+    start: usize,
+    end: usize,
+    stop: usize,
+}
+
 /// A query prepared for scoring many paths.
 pub(crate) struct Query<'a> {
     q: &'a [u8],
     /// Smart case: exact when the query has an uppercase ASCII letter.
     exact_case: bool,
     mask: u32,
+    /// Exact placement (DP); otherwise the cheap greedy window, for screening.
+    precise: bool,
 }
 
 impl<'a> Query<'a> {
@@ -50,6 +87,16 @@ impl<'a> Query<'a> {
             q: q.as_bytes(),
             exact_case: q.bytes().any(|b| b.is_ascii_uppercase()),
             mask: mask(q.as_bytes()),
+            precise: true,
+        }
+    }
+
+    /// The same query scored by the greedy window only: a fast screen whose
+    /// best candidates are then rescored precisely.
+    pub(crate) fn screen(q: &'a str) -> Self {
+        Self {
+            precise: false,
+            ..Self::new(q)
         }
     }
 
@@ -62,78 +109,211 @@ impl<'a> Query<'a> {
         }
     }
 
+    /// First index of `c` in `h` (SIMD search for both cases of a letter).
+    #[inline]
+    fn find(&self, c: u8, h: &[u8]) -> Option<usize> {
+        if self.exact_case || !c.is_ascii_alphabetic() {
+            memchr(c, h)
+        } else {
+            memchr2(c.to_ascii_lowercase(), c.to_ascii_uppercase(), h)
+        }
+    }
+
+    #[inline]
+    fn rfind(&self, c: u8, h: &[u8]) -> Option<usize> {
+        if self.exact_case || !c.is_ascii_alphabetic() {
+            memrchr(c, h)
+        } else {
+            memrchr2(c.to_ascii_lowercase(), c.to_ascii_uppercase(), h)
+        }
+    }
+
     /// Score of `path` whose last segment starts at `base` (with `mask`), or
-    /// `None` when the query is not a subsequence. A match inside the last
-    /// segment beats one spread over the path.
-    pub(crate) fn score(&self, path: &str, base: usize, mask: u32) -> Option<i32> {
-        if self.mask & !mask != 0 {
+    /// `None` when the query is not a subsequence. With `pos`, also the byte
+    /// offsets of the matched characters.
+    pub(crate) fn score(
+        &self,
+        path: &str,
+        base: usize,
+        mask: u32,
+        s: &mut Scratch,
+        mut pos: Option<&mut Vec<usize>>,
+    ) -> Option<i32> {
+        if self.q.is_empty() || self.mask & !mask != 0 {
             return None;
         }
         let h = path.as_bytes();
-        let s = match self.window(h, base) {
-            Some(s) => s + BONUS_NAME,
-            None => self.window(h, 0)?,
+        let score = match self.align(h, base, s, pos.as_deref_mut()) {
+            Some(sc) => sc + BONUS_NAME,
+            None => self.align(h, 0, s, pos)?,
         };
         let name = path[base..].trim_end_matches('/');
         let stem = name.split('.').next().unwrap_or(name);
-        let exact = [name, stem]
-            .iter()
-            .any(|n| n.len() == self.q.len() && n.bytes().zip(self.q).all(|(a, &b)| self.eq(a, b)));
-        Some(if exact { s + BONUS_EXACT } else { s })
+        let same = |n: &str| n.len() == self.q.len() && self.prefix_of(n);
+        let bonus = if same(name) || same(stem) {
+            BONUS_EXACT
+        } else if self.prefix_of(name) {
+            BONUS_PREFIX
+        } else {
+            0
+        };
+        Some(score + bonus)
     }
 
-    /// Score of the shortest window of `h[from..]` holding the query: the
-    /// first complete forward match fixes its end, a backward pass its start.
-    fn window(&self, h: &[u8], from: usize) -> Option<i32> {
+    fn prefix_of(&self, n: &str) -> bool {
+        n.len() >= self.q.len() && n.bytes().zip(self.q).all(|(a, &b)| self.eq(a, b))
+    }
+
+    /// Subsequence check over `h[from..]`, skipping ahead with memchr.
+    fn bounds(&self, h: &[u8], from: usize) -> Option<Bounds> {
         let q = self.q;
-        if q.is_empty() {
-            return None;
+        let (&first, &last) = (q.first()?, q.last()?);
+        let start = from + self.find(first, h.get(from..)?)?;
+        let mut at = start + 1;
+        for &c in &q[1..] {
+            at += self.find(c, h.get(at..)?)? + 1;
         }
-        let mut qi = 0;
-        let mut end = None;
-        for (i, &b) in h.iter().enumerate().skip(from) {
-            if self.eq(b, q[qi]) {
-                qi += 1;
-                if qi == q.len() {
-                    end = Some(i);
-                    break;
+        let end = at - 1;
+        let stop = self.rfind(last, &h[end..]).map_or(end, |i| end + i);
+        Some(Bounds { start, end, stop })
+    }
+
+    /// Best placement of the query in `h[from..]`: DP over the region its
+    /// matches can span, or the greedy window when that is over budget.
+    fn align(
+        &self,
+        h: &[u8],
+        from: usize,
+        s: &mut Scratch,
+        pos: Option<&mut Vec<usize>>,
+    ) -> Option<i32> {
+        let b = self.bounds(h, from)?;
+        let n = b.stop - b.start + 1;
+        Some(if !self.precise || self.q.len() * n > DP_CELLS {
+            self.window(h, b, pos)
+        } else {
+            self.dp(h, b.start, n, s, pos)
+        })
+    }
+
+    /// fzf v2 over `h[off..off + n]`: rows are query characters, columns region
+    /// positions; a cell holds the best score with that character matched there.
+    #[expect(
+        clippy::many_single_char_names,
+        reason = "names follow the recurrence: query row j, region column r"
+    )]
+    fn dp(
+        &self,
+        h: &[u8],
+        off: usize,
+        n: usize,
+        s: &mut Scratch,
+        pos: Option<&mut Vec<usize>>,
+    ) -> i32 {
+        let q = self.q;
+        let m = q.len();
+        for v in [&mut s.score, &mut s.prev, &mut s.chunk, &mut s.prev_chunk] {
+            v.clear();
+            v.resize(n, NONE);
+        }
+        s.from.clear();
+        s.from.resize(m * n, 0);
+        for r in 0..n {
+            if self.eq(h[off + r], q[0]) {
+                let b = boundary(h, off + r);
+                s.score[r] = MATCH + 2 * b;
+                s.chunk[r] = b;
+            }
+        }
+        for j in 1..m {
+            std::mem::swap(&mut s.score, &mut s.prev);
+            std::mem::swap(&mut s.chunk, &mut s.prev_chunk);
+            // Best previous-row cell reachable through a gap, with its index.
+            let (mut gap, mut gap_at) = (NONE, 0usize);
+            for r in 0..n {
+                if r >= 2 {
+                    let open = s.prev[r - 2] + GAP_START;
+                    if open >= gap + GAP_EXTEND {
+                        (gap, gap_at) = (open, r - 2);
+                    } else {
+                        gap += GAP_EXTEND;
+                    }
+                }
+                s.score[r] = NONE;
+                if r == 0 || !self.eq(h[off + r], q[j]) {
+                    continue;
+                }
+                let b = boundary(h, off + r);
+                if s.prev[r - 1] > NONE {
+                    let carry = b.max(s.prev_chunk[r - 1]).max(BONUS_CONSECUTIVE);
+                    s.score[r] = s.prev[r - 1] + MATCH + carry;
+                    s.chunk[r] = carry;
+                    s.from[j * n + r] = (r - 1) as u16;
+                }
+                if gap > NONE && gap + MATCH + b > s.score[r] {
+                    s.score[r] = gap + MATCH + b;
+                    s.chunk[r] = b;
+                    s.from[j * n + r] = gap_at as u16;
                 }
             }
         }
-        let end = end?;
+        // Highest score; the earliest end on ties.
+        let (best_at, best) = s
+            .score
+            .iter()
+            .copied()
+            .enumerate()
+            .max_by_key(|&(r, v)| (v, std::cmp::Reverse(r)))
+            .unwrap_or((0, NONE));
+        if let Some(pos) = pos {
+            pos.clear();
+            pos.resize(m, 0);
+            let mut r = best_at;
+            for j in (0..m).rev() {
+                pos[j] = off + r;
+                r = usize::from(s.from[j * n + r]);
+            }
+        }
+        best
+    }
+
+    /// fzf v1: the shortest window ending where the first complete match ends,
+    /// scored left to right.
+    fn window(&self, h: &[u8], b: Bounds, mut pos: Option<&mut Vec<usize>>) -> i32 {
+        let q = self.q;
         let mut qi = q.len();
-        let mut start = end;
-        for i in (from..=end).rev() {
+        let mut lo = b.start;
+        for i in (b.start..=b.end).rev() {
             if self.eq(h[i], q[qi - 1]) {
                 qi -= 1;
                 if qi == 0 {
-                    start = i;
+                    lo = i;
                     break;
                 }
             }
         }
-        let mut score = 0;
-        let mut qi = 0;
-        let mut prev_hit = false;
-        let mut in_gap = false;
-        for i in start..=end {
-            if qi < q.len() && self.eq(h[i], q[qi]) {
+        if let Some(pos) = pos.as_deref_mut() {
+            pos.clear();
+        }
+        let (mut score, mut qi, mut prev_hit, mut in_gap) = (0, 0, false, false);
+        for (i, &c) in h.iter().enumerate().take(b.end + 1).skip(lo) {
+            if qi < q.len() && self.eq(c, q[qi]) {
                 let mut bonus = boundary(h, i);
                 if prev_hit {
                     bonus = bonus.max(BONUS_CONSECUTIVE);
                 }
-                // The first character's boundary counts double.
                 score += MATCH + if qi == 0 { 2 * bonus } else { bonus };
+                if let Some(pos) = pos.as_deref_mut() {
+                    pos.push(i);
+                }
                 qi += 1;
-                prev_hit = true;
-                in_gap = false;
+                (prev_hit, in_gap) = (true, false);
             } else {
                 score += if in_gap { GAP_EXTEND } else { GAP_START };
-                prev_hit = false;
-                in_gap = true;
+                (prev_hit, in_gap) = (false, true);
             }
         }
-        Some(score)
+        score
     }
 }
 
@@ -155,9 +335,20 @@ fn boundary(h: &[u8], i: usize) -> i32 {
 mod tests {
     use super::*;
 
+    fn base(path: &str) -> usize {
+        path.trim_end_matches('/').rfind('/').map_or(0, |i| i + 1)
+    }
+
     fn s(q: &str, path: &str) -> Option<i32> {
-        let base = path.trim_end_matches('/').rfind('/').map_or(0, |i| i + 1);
-        Query::new(q).score(path, base, mask(path.as_bytes()))
+        let m = mask(path.as_bytes());
+        Query::new(q).score(path, base(path), m, &mut Scratch::default(), None)
+    }
+
+    fn at(q: &str, path: &str) -> Vec<usize> {
+        let mut pos = Vec::new();
+        let m = mask(path.as_bytes());
+        Query::new(q).score(path, base(path), m, &mut Scratch::default(), Some(&mut pos));
+        pos
     }
 
     #[test]
@@ -166,6 +357,7 @@ mod tests {
         assert!(s("rm", "src/xyz").is_none(), "prefilter: no `m`");
         assert!(s("sm", "src/xyz/m").is_some());
         assert!(s("zz", "src/z").is_none(), "one `z` only");
+        assert!(s("", "x").is_none(), "empty query");
     }
 
     #[test]
@@ -175,5 +367,63 @@ mod tests {
         assert!(s("main", "a/main.rs") > s("main", "m/a/i/n.rs"));
         assert!(s("main", "a/main.rs") > s("main", "a/mainly.rs"));
         assert!(s("fb", "FooBar") > s("fb", "Foobar"), "camel hump");
+        assert!(
+            s("reg", "src/registry.rs") > s("reg", "src/re_gen.rs"),
+            "prefix of the name"
+        );
+    }
+
+    #[test]
+    fn dp_finds_the_best_placement_not_the_first() {
+        // Greedy would take the `r` of `sources`; the best placement is the
+        // `reg` run that starts the `registry` segment.
+        assert_eq!(at("reg", "src/sources/registry/index.rs"), [12, 13, 14]);
+        assert_eq!(at("srcidx", "src/index.rs"), [0, 1, 2, 4, 6, 8]);
+        // Inside the name when the name holds the query.
+        assert_eq!(at("main", "main/src/main.rs"), [9, 10, 11, 12]);
+    }
+
+    #[test]
+    fn long_region_falls_back_to_the_window() {
+        let path = format!("{}/x.rs", "a".repeat(5000));
+        assert!(s("ax", &path).is_some(), "over the DP budget still matches");
+        assert_eq!(at("ax", &path).len(), 2);
+    }
+
+    /// On every (query, path) pair the DP placement is valid (in order, each
+    /// byte matches) and scores at least the greedy window's placement.
+    #[test]
+    fn dp_dominates_window_and_positions_are_valid() {
+        let paths = [
+            "crates/input/src/paint.rs",
+            "src/sources/git/source.rs",
+            "a/b_c/dE/f-g.h",
+            "tests/testsuite/cargo_info/out/Cargo.toml",
+            "aaaa/aaaa/aaab",
+        ];
+        let queries = [
+            "s", "src", "ae", "gs", "car", "toml", "pr", "bcd", "aab", "aaaa",
+        ];
+        for path in paths {
+            let h = path.as_bytes();
+            for q in queries {
+                let query = Query::new(q);
+                let Some(b) = query.bounds(h, 0) else {
+                    continue;
+                };
+                let mut pos = Vec::new();
+                let n = b.stop - b.start + 1;
+                let dp = query.dp(h, b.start, n, &mut Scratch::default(), Some(&mut pos));
+                assert!(
+                    pos.windows(2).all(|w| w[0] < w[1]),
+                    "{q} in {path}: {pos:?}"
+                );
+                for (&p, &c) in pos.iter().zip(q.as_bytes()) {
+                    assert!(h[p].eq_ignore_ascii_case(&c), "{q} in {path}: {pos:?}");
+                }
+                let greedy = query.window(h, b, None);
+                assert!(dp >= greedy, "{q} in {path}: dp {dp} < window {greedy}");
+            }
+        }
     }
 }

@@ -11,6 +11,13 @@ use std::path::{Path, PathBuf};
 use memchr::memchr;
 
 const EXTENDED: u16 = 0x4000;
+/// Extended flag (v3+): sparse checkout left the file out of the work tree.
+const SKIP_WORKTREE: u16 = 0x4000;
+/// Longest path kept (git itself refuses longer ones on most systems).
+const MAX_PATH: usize = 4096;
+/// Bound on listed bytes per index byte: v4 prefix compression shrinks real
+/// paths a few times, never this much, so a hostile index cannot blow up memory.
+const MAX_EXPANSION: usize = 16;
 /// Sparse-index directory entry (`S_IFDIR`): folders are derived instead.
 const MODE_DIR: u32 = 0o040_000;
 
@@ -90,7 +97,9 @@ fn varint(d: &[u8]) -> Option<(usize, usize)> {
 
 /// Append each indexed path under `prefix` (with the prefix removed) to `out`,
 /// `\0`-terminated, in index order. Unmerged entries (stages 1–3 of one path)
-/// appear once; non-UTF-8 paths are skipped.
+/// appear once; non-UTF-8 paths and files sparse checkout left out are skipped.
+/// `None` for a malformed index and for a split index (`core.splitIndex`),
+/// whose entries are mostly in a shared file this does not read.
 pub(crate) fn read_index(d: &[u8], sha_len: usize, prefix: &str, out: &mut String) -> Option<()> {
     if d.get(..4)? != b"DIRC" {
         return None;
@@ -110,7 +119,9 @@ pub(crate) fn read_index(d: &[u8], sha_len: usize, prefix: &str, out: &mut Strin
         let mode = be32(d, start + 24)?;
         let flags = be16(d, start + flags_at)?;
         pos = start + flags_at + 2;
+        let mut skip = false;
         if version >= 3 && flags & EXTENDED != 0 {
+            skip = be16(d, pos)? & SKIP_WORKTREE != 0;
             pos += 2;
         }
         let name: &[u8] = if version == 4 {
@@ -119,6 +130,9 @@ pub(crate) fn read_index(d: &[u8], sha_len: usize, prefix: &str, out: &mut Strin
             let len = memchr(0, d.get(pos..)?)?;
             path.truncate(path.len().checked_sub(strip)?);
             path.extend_from_slice(&d[pos..pos + len]);
+            if path.len() > MAX_PATH {
+                return None;
+            }
             pos += len + 1;
             &path
         } else {
@@ -128,7 +142,7 @@ pub(crate) fn read_index(d: &[u8], sha_len: usize, prefix: &str, out: &mut Strin
             pos = start + ((pos + len - start + 8) & !7);
             name
         };
-        if mode & 0o170_000 == MODE_DIR {
+        if skip || mode & 0o170_000 == MODE_DIR || name.len() > MAX_PATH {
             continue;
         }
         let Some(rel) = name.strip_prefix(prefix.as_bytes()) else {
@@ -140,10 +154,22 @@ pub(crate) fn read_index(d: &[u8], sha_len: usize, prefix: &str, out: &mut Strin
         if last_kept.as_ref().is_some_and(|r| out[r.clone()] == *rel) {
             continue;
         }
+        if out.len() + rel.len() > d.len().saturating_mul(MAX_EXPANSION) {
+            return None;
+        }
         let at = out.len();
         out.push_str(rel);
         last_kept = Some(at..out.len());
         out.push('\0');
+    }
+    // Extensions follow the entries (signature, size, body) up to the trailing
+    // checksum; a `link` extension makes this a split index.
+    let end = d.len().saturating_sub(sha_len);
+    while pos + 8 <= end {
+        if &d[pos..pos + 4] == b"link" {
+            return None;
+        }
+        pos += 8 + be32(d, pos + 4)? as usize;
     }
     Some(())
 }
@@ -213,6 +239,121 @@ mod tests {
     }
 
     #[test]
+    fn v3_extended_flags_skip_worktree_and_sha256() {
+        let entry = |path: &str, ext: u16, sha_len: usize| {
+            let mut e = vec![0u8; 24];
+            e.extend(0o100_644u32.to_be_bytes());
+            e.extend(vec![0u8; 12 + sha_len]);
+            e.extend((EXTENDED | path.len() as u16).to_be_bytes());
+            e.extend(ext.to_be_bytes());
+            e.extend(path.as_bytes());
+            let padded = (e.len() + 8) & !7;
+            e.resize(padded, 0);
+            e
+        };
+        for sha_len in [20, 32] {
+            let mut d = header(3, 3);
+            d.extend(entry("kept.rs", 0, sha_len));
+            d.extend(entry("sparse.rs", SKIP_WORKTREE, sha_len));
+            d.extend(entry("intent.rs", 0x2000, sha_len));
+            let mut out = String::new();
+            read_index(&d, sha_len, "", &mut out).expect("valid");
+            assert_eq!(out, "kept.rs\0intent.rs\0", "sha {sha_len}");
+        }
+    }
+
+    #[test]
+    fn split_index_and_long_names_and_extensions() {
+        let mut d = header(2, 2);
+        d.extend(v2_entry("a.rs", 0o100_644, 0));
+        // A name longer than the 12-bit length field still ends at its NUL.
+        let long = "d/".repeat(2100);
+        d.extend(v2_entry(&long, 0o100_644, 0));
+        let mut plain = d.clone();
+        // An unrelated extension (cache tree) is skipped over.
+        plain.extend(b"TREE");
+        plain.extend(3u32.to_be_bytes());
+        plain.extend([1, 2, 3]);
+        plain.extend([0u8; 20]);
+        assert_eq!(read(&plain, ""), ["a.rs"], "over MAX_PATH skipped");
+        let mut split = d;
+        split.extend(b"link");
+        split.extend(20u32.to_be_bytes());
+        split.extend([0u8; 20]);
+        split.extend([0u8; 20]);
+        let mut out = String::new();
+        assert!(
+            read_index(&split, 20, "", &mut out).is_none(),
+            "split index"
+        );
+    }
+
+    #[test]
+    fn v4_expansion_is_bounded() {
+        // Each entry keeps the previous path and adds one byte: quadratic
+        // output from linear input, refused past MAX_PATH.
+        let n = 5000u32;
+        let mut d = header(4, n);
+        for _ in 0..n {
+            d.extend(stat(0o100_644, 0, 0));
+            d.push(0);
+            d.extend(b"a");
+            d.push(0);
+        }
+        let mut out = String::new();
+        assert!(read_index(&d, 20, "", &mut out).is_none());
+        assert!(out.len() <= d.len() * MAX_EXPANSION, "{}", out.len());
+    }
+
+    /// Random bytes, and valid indexes with random bytes changed, never panic
+    /// and only ever list `\0`-terminated paths.
+    #[test]
+    fn arbitrary_bytes_never_panic() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut valid = header(2, 3);
+        for p in ["a/b.rs", "a/c.rs", "zz"] {
+            valid.extend(v2_entry(p, 0o100_644, 0));
+        }
+        let mut v4 = header(4, 2);
+        for (strip, suffix) in [(0u8, "src/a.rs"), (4, "b.rs")] {
+            v4.extend(stat(0o100_644, 0, 0));
+            v4.push(strip);
+            v4.extend(suffix.as_bytes());
+            v4.push(0);
+        }
+        for round in 0..20_000 {
+            let mut d: Vec<u8> = match round % 3 {
+                0 => (0..next() % 160).map(|_| next() as u8).collect(),
+                1 => valid.clone(),
+                _ => v4.clone(),
+            };
+            for _ in 0..(next() % 4) {
+                if !d.is_empty() {
+                    let i = (next() as usize) % d.len();
+                    d[i] = next() as u8;
+                }
+            }
+            if round % 3 == 0 && next() % 2 == 0 && d.len() >= 12 {
+                d[..4].copy_from_slice(b"DIRC");
+                d[4..8].copy_from_slice(&(2 + (next() % 3) as u32).to_be_bytes());
+            }
+            let mut out = String::new();
+            for sha_len in [20, 32] {
+                out.clear();
+                if read_index(&d, sha_len, "", &mut out).is_some() {
+                    assert!(out.is_empty() || out.ends_with('\0'), "{out:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn varint_matches_git() {
         assert_eq!(varint(&[0x05]), Some((5, 1)));
         // 0x80 0x00 encodes 128 (continuation adds one before shifting).
@@ -231,5 +372,35 @@ mod tests {
             read_index(&d, 20, "", &mut out).is_none(),
             "truncated entry"
         );
+    }
+}
+
+#[cfg(kani)]
+mod verify {
+    use super::{read_index, varint};
+
+    /// Any 6 bytes: the varint decoder never panics or overflows.
+    #[kani::proof]
+    #[kani::unwind(7)]
+    fn varint_total() {
+        let d: [u8; 6] = kani::any();
+        if let Some((_, n)) = varint(&d) {
+            assert!(n <= d.len(), "consumed past the input");
+        }
+    }
+
+    /// One entry of arbitrary bytes after a valid header: the reader never
+    /// panics.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn read_index_total() {
+        let mut d: [u8; 92] = kani::any();
+        d[..4].copy_from_slice(b"DIRC");
+        let version: u32 = kani::any();
+        kani::assume((2..=4).contains(&version));
+        d[4..8].copy_from_slice(&version.to_be_bytes());
+        d[8..12].copy_from_slice(&1u32.to_be_bytes());
+        let mut out = String::new();
+        let _ = read_index(&d, 20, "", &mut out);
     }
 }

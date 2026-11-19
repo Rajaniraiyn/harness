@@ -47,3 +47,4 @@ mod vt;
 pub use bind::{Action, default_action};
 pub use editor::{Editor, Helper};
 pub use keys::{KeyCode, KeyEvent, Mods};
+pub use menu::Suggestion;

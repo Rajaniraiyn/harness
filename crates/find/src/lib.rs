@@ -5,6 +5,11 @@
 //! no candidates. Folders are derived from the file paths, so `src/` is a
 //! candidate next to `src/main.rs`.
 //!
+//! Memory is one string of paths plus 12 bytes per candidate. A search scans
+//! candidates once (a character-class prefilter, then a SIMD subsequence check,
+//! then a bounded optimal-placement score); a query that only grew rescans just
+//! the previous matches, and recent results are reused for a few seconds.
+//!
 //! ```no_run
 //! let mut files = find::Files::open(std::path::Path::new(".")).expect("a git work tree");
 //! files.search("mainrs", 20);
@@ -23,6 +28,14 @@ use std::time::{Duration, Instant, SystemTime};
 const RECENT_FOR: Duration = Duration::from_secs(5);
 /// Finished queries kept for reuse.
 const RECENT_MAX: usize = 32;
+/// Largest index read (git's own indexes stay far below this).
+const MAX_INDEX: u64 = 256 << 20;
+/// Paths boosted at once (the most recently used win).
+const BOOST_MAX: usize = 32;
+/// Score added to boosted paths.
+const BONUS_BOOST: i32 = 48;
+/// Screened candidates rescored precisely, per result asked for.
+const RESCORE_PER_HIT: usize = 8;
 
 /// A finished query's results: `(query, limit, results, when)`.
 type Recent = (String, usize, Vec<(i32, u32)>, Instant);
@@ -56,6 +69,11 @@ pub struct Files {
     top: Vec<(i32, u32)>,
     /// Recent finished queries, newest last.
     recent: Vec<Recent>,
+    scratch: score::Scratch,
+    /// Paths used this session (newest last) and their entry ids (a few, so a
+    /// linear scan of the rescored pool is cheapest).
+    boosted: Vec<String>,
+    boost_ids: Vec<u32>,
 }
 
 impl Files {
@@ -63,20 +81,27 @@ impl Files {
     /// `None` outside a git work tree or when its index cannot be read.
     pub fn open(dir: &Path) -> Option<Self> {
         let repo = git::discover(dir)?;
-        let mut files = Self {
-            index: repo.index,
+        let mut files = Self::empty(repo.index, repo.prefix, repo.sha_len);
+        files.load()?;
+        Some(files)
+    }
+
+    fn empty(index: PathBuf, prefix: String, sha_len: usize) -> Self {
+        Self {
+            index,
             stamp: (0, None),
-            prefix: repo.prefix,
-            sha_len: repo.sha_len,
+            prefix,
+            sha_len,
             paths: String::new(),
             entries: Vec::new(),
             last: String::new(),
             matched: Vec::new(),
             top: Vec::new(),
             recent: Vec::new(),
-        };
-        files.load()?;
-        Some(files)
+            scratch: score::Scratch::default(),
+            boosted: Vec::new(),
+            boost_ids: Vec::new(),
+        }
     }
 
     /// Reload if git rewrote its index since the last load. Cheap (one `stat`):
@@ -90,18 +115,64 @@ impl Files {
         }
     }
 
+    /// Read the index; on failure the previous listing stays.
     fn load(&mut self) -> Option<()> {
-        let data = std::fs::read(&self.index).ok()?;
         let meta = std::fs::metadata(&self.index).ok();
+        if meta.as_ref().is_some_and(|m| m.len() > MAX_INDEX) {
+            return None;
+        }
+        let data = std::fs::read(&self.index).ok()?;
+        let mut paths = String::with_capacity(data.len() / 2);
+        git::read_index(&data, self.sha_len, &self.prefix, &mut paths)?;
+        drop(data);
         self.stamp = meta.map_or((0, None), |m| (m.len(), m.modified().ok()));
-        self.paths.clear();
+        self.paths = paths;
         self.entries.clear();
-        git::read_index(&data, self.sha_len, &self.prefix, &mut self.paths)?;
         self.index_entries();
         self.last.clear();
         self.matched.clear();
         self.recent.clear();
+        self.boost_ids = self.boosted.iter().filter_map(|p| self.id_of(p)).collect();
         Some(())
+    }
+
+    /// Entry id of `path` (entries are in byte order of their paths).
+    fn id_of(&self, path: &str) -> Option<u32> {
+        let i = self
+            .entries
+            .binary_search_by(|e| self.path_of(*e).cmp(path))
+            .ok()?;
+        Some(i as u32)
+    }
+
+    /// Rank `path` higher from now on (e.g. it was just mentioned). Keeps the
+    /// latest few; unknown paths are ignored.
+    pub fn boost(&mut self, path: &str) {
+        if self.id_of(path).is_none() {
+            return;
+        }
+        self.boosted.retain(|p| p != path);
+        if self.boosted.len() == BOOST_MAX {
+            self.boosted.remove(0);
+        }
+        self.boosted.push(path.to_owned());
+        self.boost_ids = self.boosted.iter().filter_map(|p| self.id_of(p)).collect();
+        // Rankings changed: cached results are stale.
+        self.recent.clear();
+    }
+
+    /// Byte offsets in `path` of the characters `query` matches, for
+    /// highlighting a hit. Empty when it does not match.
+    pub fn positions(&mut self, query: &str, path: &str, out: &mut Vec<usize>) {
+        out.clear();
+        let base = path.trim_end_matches('/').rfind('/').map_or(0, |i| i + 1);
+        let q = score::Query::new(query);
+        let mask = score::mask(path.as_bytes());
+        if q.score(path, base, mask, &mut self.scratch, Some(out))
+            .is_none()
+        {
+            out.clear();
+        }
     }
 
     /// Entries for the `\0`-separated sorted paths in `self.paths`: each file,
@@ -126,6 +197,11 @@ impl Files {
             prev = path;
             start += path.len() + 1;
         }
+    }
+
+    /// Every candidate in path order; folders end with `/`.
+    pub fn iter(&self) -> impl Iterator<Item = &str> {
+        self.entries.iter().map(|e| self.path_of(*e))
     }
 
     /// Number of candidates (files and folders).
@@ -161,27 +237,41 @@ impl Files {
             self.top.extend_from_slice(&r.2);
             return;
         }
-        let q = score::Query::new(query);
-        // Narrow the previous matches when the query only grew.
+        // Screen every candidate cheaply (narrowing the previous matches when
+        // the query only grew), then rescore the best few exactly.
+        let screen = score::Query::screen(query);
         let narrow = !self.last.is_empty() && query.starts_with(self.last.as_str());
         let mut matched = std::mem::take(&mut self.matched);
         let mut next = Vec::with_capacity(if narrow { matched.len() } else { 0 });
-        let mut consider = |id: u32, e: Entry, files: &mut Self| {
-            let Some(s) = q.score(files.path_of(e), usize::from(e.base), e.mask) else {
-                return;
-            };
-            next.push(id);
-            files.keep(s, id, limit);
-        };
-        if narrow {
-            for &id in &matched {
-                consider(id, self.entries[id as usize], self);
-            }
+        let mut pool = Vec::new();
+        let wide = limit.saturating_mul(RESCORE_PER_HIT);
+        let mut scratch = std::mem::take(&mut self.scratch);
+        let ids: Box<dyn Iterator<Item = u32>> = if narrow {
+            Box::new(matched.iter().copied())
         } else {
-            for id in 0..self.entries.len() as u32 {
-                consider(id, self.entries[id as usize], self);
+            Box::new(0..self.entries.len() as u32)
+        };
+        for id in ids {
+            let e = self.entries[id as usize];
+            let path = self.path_of(e);
+            if let Some(s) = screen.score(path, usize::from(e.base), e.mask, &mut scratch, None) {
+                next.push(id);
+                keep(&mut pool, &self.entries, s, id, wide);
             }
         }
+        let q = score::Query::new(query);
+        for &(_, id) in &pool {
+            let e = self.entries[id as usize];
+            let path = self.path_of(e);
+            let Some(mut s) = q.score(path, usize::from(e.base), e.mask, &mut scratch, None) else {
+                continue;
+            };
+            if self.boost_ids.contains(&id) {
+                s += BONUS_BOOST;
+            }
+            keep(&mut self.top, &self.entries, s, id, limit);
+        }
+        self.scratch = scratch;
         matched.clear();
         self.matched = next;
         self.last.clear();
@@ -191,20 +281,6 @@ impl Files {
         }
         self.recent
             .push((query.to_owned(), limit, self.top.clone(), now));
-    }
-
-    /// Insert into the best-first `top` list of at most `limit`. Ties go to the
-    /// shorter path, then index order.
-    fn keep(&mut self, score: i32, id: u32, limit: usize) {
-        let key = |&(s, i): &(i32, u32)| (std::cmp::Reverse(s), self.entries[i as usize].len, i);
-        let new = (score, id);
-        let at = self.top.partition_point(|t| key(t) < key(&new));
-        if at < limit {
-            if self.top.len() == limit {
-                self.top.pop();
-            }
-            self.top.insert(at, new);
-        }
     }
 
     /// Paths of the last [`Files::search`], best first. Folders end with `/`.
@@ -217,6 +293,20 @@ impl Files {
     fn path_of(&self, e: Entry) -> &str {
         let start = e.start as usize;
         &self.paths[start..start + usize::from(e.len)]
+    }
+}
+
+/// Insert into the best-first `top` list of at most `limit`. Ties go to the
+/// shorter path, then index order.
+fn keep(top: &mut Vec<(i32, u32)>, entries: &[Entry], score: i32, id: u32, limit: usize) {
+    let key = |&(s, i): &(i32, u32)| (std::cmp::Reverse(s), entries[i as usize].len, i);
+    let new = (score, id);
+    let at = top.partition_point(|t| key(t) < key(&new));
+    if at < limit {
+        if top.len() == limit {
+            top.pop();
+        }
+        top.insert(at, new);
     }
 }
 
@@ -236,18 +326,8 @@ mod tests {
     use super::*;
 
     fn files(paths: &[&str]) -> Files {
-        let mut f = Files {
-            index: PathBuf::new(),
-            stamp: (0, None),
-            prefix: String::new(),
-            sha_len: 20,
-            paths: paths.join("\0"),
-            entries: Vec::new(),
-            last: String::new(),
-            matched: Vec::new(),
-            top: Vec::new(),
-            recent: Vec::new(),
-        };
+        let mut f = Files::empty(PathBuf::new(), String::new(), 20);
+        f.paths = paths.join("\0");
         f.index_entries();
         f
     }
@@ -309,6 +389,25 @@ mod tests {
         // Typing back to an earlier query reuses its results.
         assert_eq!(search(&mut f, "be"), grown[1]);
         assert!(f.recent.iter().any(|r| r.0 == "be"), "cached");
+    }
+
+    #[test]
+    fn boost_and_positions() {
+        let mut f = files(&["a/notes.md", "b/notes.md", "c/notes.md"]);
+        assert_eq!(
+            search(&mut f, "notes")[0],
+            "a/notes.md",
+            "index order on ties"
+        );
+        f.boost("c/notes.md");
+        assert_eq!(search(&mut f, "notes")[0], "c/notes.md", "boosted first");
+        f.boost("missing.md");
+        assert_eq!(f.boosted, ["c/notes.md"], "unknown paths ignored");
+        let mut pos = Vec::new();
+        f.positions("nmd", "c/notes.md", &mut pos);
+        assert_eq!(pos, [2, 8, 9]);
+        f.positions("zz", "c/notes.md", &mut pos);
+        assert_eq!(pos.len(), 0, "no match, no positions");
     }
 
     #[test]

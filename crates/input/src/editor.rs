@@ -5,6 +5,7 @@ use std::io::{self, BufRead, IsTerminal, Write};
 use super::bind::{Action, default_action};
 use super::buffer::{Dir, LineBuf};
 use super::keys::KeyEvent;
+use super::menu::Suggestion;
 use super::paint::{Caps, Painter, Repaint};
 use super::platform::{Event, Term};
 
@@ -24,19 +25,25 @@ pub trait Helper {
 
     /// Live suggestions shown under the prompt while typing (`@` mentions,
     /// commands, paths). Push candidates to `out` and return `Some(start)`:
-    /// accepting one replaces `line[start..cursor]` with it (its trailing
-    /// whitespace is inserted but not shown). `None` hides the list.
+    /// accepting one replaces `line[start..cursor]` with its
+    /// [`insert`](Suggestion::insert) text. `None` hides the list.
     ///
     /// Called at most once per painted frame and only for the latest input, so
     /// keystrokes typed faster than the screen updates never run a query.
-    fn suggest(&mut self, line: &str, cursor: usize, out: &mut Vec<String>) -> Option<usize> {
+    fn suggest(&mut self, line: &str, cursor: usize, out: &mut Vec<Suggestion>) -> Option<usize> {
         let _ = (line, cursor, out);
         None
     }
 
-    /// Append one painted row of input to `out`, optionally styled. `row` is already
-    /// display-safe (no control characters, tabs expanded); add only zero-width
-    /// SGR sequences — the cursor math assumes `row`'s width.
+    /// A suggestion was accepted into the line (e.g. to rank it higher next time).
+    fn accepted(&mut self, suggestion: &Suggestion) {
+        let _ = suggestion;
+    }
+
+    /// Append one painted run of input to `out`, optionally styled: a row, or
+    /// the part of a row between tokens (tokens are painted by the editor).
+    /// `row` is already display-safe (no control characters, tabs expanded);
+    /// add only zero-width SGR sequences — the cursor math assumes its width.
     fn highlight(&self, row: &str, out: &mut String) {
         out.push_str(row);
     }
@@ -379,7 +386,8 @@ impl<H: Helper> Editor<H> {
         let menu = &mut self.paint.menu;
         let was_open = menu.is_open();
         menu.close();
-        if !self.dismissed {
+        // Right after a token the mention is complete: nothing to suggest.
+        if !self.dismissed && !line.token_ends_at(line.cursor) {
             let text = line.text();
             match self.helper.suggest(text, line.cursor, &mut menu.items) {
                 Some(start) if start <= line.cursor && text.is_char_boundary(start) => {
@@ -427,7 +435,12 @@ impl<H: Helper> Editor<H> {
             _ => {
                 let start = menu.start;
                 let pick = menu.take_selected();
-                line.replace_before_cursor(start, &pick);
+                line.replace_before_cursor(start, &pick.insert);
+                if let Some(label) = &pick.token {
+                    let end = start + pick.insert.trim_end().len();
+                    line.add_token(start..end, label.clone());
+                }
+                self.helper.accepted(&pick);
             }
         }
         Some(Repaint::Full)
@@ -505,65 +518,98 @@ fn cooked_line(prompt: &str) -> io::Result<Option<String>> {
 mod tests {
     use super::*;
 
-    /// Suggests from a fixed tree for an `@` word before the cursor.
-    struct Files;
+    /// Suggests from a fixed tree for an `@` word before the cursor; files
+    /// become `@name` tokens.
+    #[derive(Default)]
+    struct Files {
+        accepted: Vec<String>,
+    }
 
     impl Helper for Files {
-        fn suggest(&mut self, line: &str, cursor: usize, out: &mut Vec<String>) -> Option<usize> {
+        fn suggest(
+            &mut self,
+            line: &str,
+            cursor: usize,
+            out: &mut Vec<Suggestion>,
+        ) -> Option<usize> {
             let word = line[..cursor].rsplit(' ').next()?;
             let query = word.strip_prefix('@')?;
-            let all = ["src/", "src/lib.rs ", "src/main.rs ", "README.md "];
-            out.extend(
-                all.iter()
-                    .filter(|p| p.starts_with(query) && **p != query)
-                    .map(|p| (*p).to_owned()),
-            );
-            Some(cursor - query.len())
+            for p in ["src/", "src/lib.rs", "src/main.rs", "README.md"] {
+                if p.starts_with(query) && p != query {
+                    let s = if p.ends_with('/') {
+                        Suggestion::new(format!("@{p}"))
+                    } else {
+                        let name = p.rsplit('/').next().unwrap_or(p);
+                        Suggestion::new(format!("@{p} ")).token(format!("@{name}"))
+                    };
+                    out.push(s);
+                }
+            }
+            Some(cursor - word.len())
+        }
+
+        fn accepted(&mut self, s: &Suggestion) {
+            self.accepted.push(s.insert.clone());
         }
     }
 
-    fn type_str(line: &mut LineBuf, s: &str) {
-        line.insert_str(s);
-    }
-
     fn shown(ed: &Editor<Files>) -> Vec<&str> {
-        ed.paint.menu.items.iter().map(String::as_str).collect()
+        ed.paint
+            .menu
+            .items
+            .iter()
+            .map(|s| s.label.as_str())
+            .collect()
     }
 
     #[test]
     fn mention_suggest_cycle_accept_and_reopen() {
-        let mut ed = Editor::with_helper(Files);
+        let mut ed = Editor::with_helper(Files::default());
         let mut line = LineBuf::default();
-        type_str(&mut line, "see @");
+        line.insert_str("see @");
         assert!(ed.suggest(&line), "opens on `@`");
         assert_eq!(shown(&ed).len(), 4);
         assert!(!ed.suggest(&line), "same input: no new query");
 
-        type_str(&mut line, "s");
+        line.insert_str("s");
         ed.suggest(&line);
-        assert_eq!(shown(&ed), ["src/", "src/lib.rs ", "src/main.rs "]);
+        assert_eq!(shown(&ed), ["@src/", "@src/lib.rs", "@src/main.rs"]);
         // Accepting a folder keeps suggesting inside it.
         assert!(ed.menu_action(&Action::Complete, &mut line).is_some());
         assert_eq!(line.text(), "see @src/");
         ed.suggest(&line);
-        assert_eq!(shown(&ed), ["src/lib.rs ", "src/main.rs "]);
-        // Cycle and accept a file with Enter: the trailing space ends the mention.
+        assert_eq!(shown(&ed), ["@src/lib.rs", "@src/main.rs"]);
+        // Cycle and accept a file with Enter: a token plus a space.
         ed.menu_action(&Action::MoveDown, &mut line);
         ed.menu_action(&Action::Accept, &mut line);
         assert_eq!(line.text(), "see @src/main.rs ");
+        assert_eq!(line.tokens_in(0..line.text().len()).len(), 1);
+        assert_eq!(ed.helper().accepted, ["@src/", "@src/main.rs "]);
         ed.suggest(&line);
-        assert!(!ed.paint.menu.is_open());
-        // Deleting back into the mention suggests again.
+        assert!(!ed.paint.menu.is_open(), "closed after the space");
+        // Backspace: the space, then the token turns back into text and its
+        // suggestions return.
         assert!(line.delete_left());
         ed.suggest(&line);
-        assert!(ed.paint.menu.is_open(), "reopens on backspace");
+        assert!(!ed.paint.menu.is_open(), "a whole token is not a query");
+        assert!(line.delete_left());
+        assert_eq!(line.text(), "see @src/main.rs", "text kept");
+        assert_eq!(line.tokens_in(0..line.text().len()).len(), 0);
+        ed.suggest(&line);
+        assert!(line.delete_left());
+        ed.suggest(&line);
+        assert_eq!(
+            shown(&ed),
+            ["@src/main.rs"],
+            "editing the mention suggests again"
+        );
     }
 
     #[test]
     fn esc_hides_until_the_next_edit() {
-        let mut ed = Editor::with_helper(Files);
+        let mut ed = Editor::with_helper(Files::default());
         let mut line = LineBuf::default();
-        type_str(&mut line, "@");
+        line.insert_str("@");
         ed.suggest(&line);
         ed.menu_action(&Action::Dismiss, &mut line);
         assert!(!ed.paint.menu.is_open());
@@ -571,12 +617,12 @@ mod tests {
         line.move_right();
         ed.suggest(&line);
         assert!(!ed.paint.menu.is_open(), "cursor motion keeps it hidden");
-        type_str(&mut line, "R");
+        line.insert_str("R");
         ed.suggest(&line);
-        assert_eq!(shown(&ed), ["README.md "]);
+        assert_eq!(shown(&ed), ["@README.md"]);
         // Without suggestions, menu keys fall through to their usual meaning.
         let mut line = LineBuf::default();
-        type_str(&mut line, "plain");
+        line.insert_str("plain");
         assert!(ed.menu_action(&Action::Accept, &mut line).is_none());
     }
 }

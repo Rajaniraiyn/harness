@@ -108,6 +108,7 @@ usage-rs = { version = "7", default-features = false, features = ["help", "diagn
 find = { workspace = true }
 input = { workspace = true }
 net = { workspace = true }
+qos = { workspace = true }
 rt = { workspace = true }
 
 [profile.dev]
@@ -146,3 +147,12 @@ opt-level = "z"
 [profile.release.build-override]
 opt-level = 3
 codegen-units = 16
+
+# Interactive crates: a frame or a keystroke's search is bounded by the human
+# and the terminal, not the CPU. Measured on a 93k-file index: "s" keeps the
+# per-keystroke time within noise of opt-level 3 and saves ~15 KB.
+[profile.release.package.find]
+opt-level = "s"
+
+[profile.release.package.input]
+opt-level = "s"

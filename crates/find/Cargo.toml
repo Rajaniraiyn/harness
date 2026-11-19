@@ -8,5 +8,9 @@ description = "Workspace file lookup for @-mentions: git index listing and fuzzy
 [lints]
 workspace = true
 
+# `cargo kani -p find`: index-reader proofs under `#[cfg(kani)]`.
+[package.metadata.kani]
+flags = "--output-format=terse"
+
 [dependencies]
 memchr = { workspace = true }

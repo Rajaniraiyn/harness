@@ -19,6 +19,10 @@ fn main() {
         return;
     };
     println!("open: {:?} for {} candidates", t.elapsed(), files.len());
+    if query == "--check" {
+        check(&dir, &files);
+        return;
+    }
 
     // Each prefix as if typed (first keystroke is a full scan, later ones
     // narrow), then retyped from scratch (served by the recent-query cache).
@@ -39,5 +43,34 @@ fn main() {
     files.search(&query, 5);
     for hit in files.hits() {
         println!("  {hit}");
+    }
+}
+
+/// Compare the listed files with `git ls-files` (cached, minus sparse-checkout
+/// skips): same set, same order.
+#[expect(clippy::print_stdout, reason = "benchmark report")]
+fn check(dir: &std::path::Path, files: &find::Files) {
+    let out = std::process::Command::new("git")
+        .args(["ls-files", "-z", "--cached", "-t"])
+        .current_dir(dir)
+        .output()
+        .expect("git runs");
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut want: Vec<&str> = text
+        .split_terminator('\0')
+        .filter(|l| !l.starts_with("S "))
+        .map(|l| &l[2..])
+        .collect();
+    want.dedup();
+    let got: Vec<&str> = files.iter().filter(|p| !p.ends_with('/')).collect();
+    let same = got == want;
+    println!(
+        "check: {} files, git {} files, identical: {same}",
+        got.len(),
+        want.len()
+    );
+    if !same {
+        let first = got.iter().zip(&want).position(|(a, b)| a != b);
+        println!("first difference at {first:?}");
     }
 }
