@@ -1111,8 +1111,6 @@ struct Ws {
     /// First field: dropped before the buffers below.
     easy: Easy,
     id: usize,
-    /// `ClientOptions::max_ws_message`.
-    max_message: usize,
     state: WsState,
 }
 
@@ -1121,6 +1119,7 @@ enum WsState {
         _headers: SList,
         reply: oneshot::Sender<PlatformWebSocket>,
         handle: Arc<Handle>,
+        max_message: usize,
     },
     Open(Box<WsOpen>),
 }
@@ -1570,12 +1569,17 @@ impl Reactor {
         }
     }
 
-    fn ws_connected(&mut self, mut ws: Ws, result: CurlCode) {
-        let WsState::Connecting { reply, handle, .. } =
-            std::mem::replace(&mut ws.state, WsState::Open(Box::new(WsOpen::new(-1, 0))))
+    fn ws_connected(&mut self, ws: Ws, result: CurlCode) {
+        let WsState::Connecting {
+            _headers: headers,
+            reply,
+            handle,
+            max_message,
+        } = ws.state
         else {
             unreachable!("drain_done passes connecting sockets only");
         };
+        drop(headers);
         let code = ws.easy.info_long(CURLINFO_RESPONSE_CODE);
         let outcome = if result != CURLE_OK {
             Err(map_code(
@@ -1595,9 +1599,14 @@ impl Reactor {
         };
         match outcome {
             Ok(sock) => {
-                ws.state = WsState::Open(Box::new(WsOpen::new(sock, ws.max_message)));
                 let id = ws.id;
-                self.ws.insert(id, ws);
+                self.ws.insert(
+                    id,
+                    Ws {
+                        state: WsState::Open(Box::new(WsOpen::new(sock, max_message))),
+                        ..ws
+                    },
+                );
                 reply.complete(Ok(PlatformWebSocket { id, handle }));
             }
             Err(e) => {
@@ -1900,11 +1909,11 @@ impl PlatformClient {
         handle.post(Cmd::WsConnect(Box::new(Ws {
             easy,
             id,
-            max_message: usize::try_from(self.options.max_ws_message).unwrap_or(usize::MAX),
             state: WsState::Connecting {
                 _headers: headers,
                 reply,
                 handle: Arc::clone(&handle),
+                max_message: usize::try_from(self.options.max_ws_message).unwrap_or(usize::MAX),
             },
         })))?;
         // Dropped before the handshake resolved (e.g. the core's total
