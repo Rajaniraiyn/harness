@@ -37,6 +37,8 @@ fn bad(what: &str) -> NetError {
 
 /// History kept for back-references.
 const WINDOW: usize = 32 * 1024;
+/// Most history (window + output not yet handed over) between hand-overs.
+const MAX_HIST: usize = 3 * WINDOW;
 /// `Accept-Encoding` sent when the client decompresses (the codings decoded
 /// here).
 pub(crate) const ACCEPT_ENCODING: &str = "gzip, deflate";
@@ -192,7 +194,8 @@ impl Inflate {
         }
     }
 
-    /// Decode as much of `data` as possible into `hist`; returns bytes used.
+    /// Decode `data` into `hist` until it ends, the stream ends or
+    /// [`Self::full`]; returns bytes used.
     fn run(&mut self, data: &[u8]) -> Result<usize, NetError> {
         let mut bits = Bits {
             data,
@@ -200,7 +203,7 @@ impl Inflate {
             buf: self.buf,
             cnt: self.cnt,
         };
-        while !self.done {
+        while !self.done && !self.full() {
             let snap = bits.snapshot();
             if let Ok(r) = self.step(&mut bits) {
                 r?;
@@ -246,7 +249,7 @@ impl Inflate {
                 if avail.is_empty() {
                     return Err(Short);
                 }
-                let n = (*left).min(avail.len());
+                let n = (*left).min(avail.len()).min(MAX_HIST - self.hist.len());
                 self.hist.extend_from_slice(&avail[..n]);
                 bits.pos += n;
                 *left -= n;
@@ -287,6 +290,12 @@ impl Inflate {
             }
         }
         Ok(Ok(()))
+    }
+
+    /// Output waits to be handed over before more is decoded: however far
+    /// one input chunk expands, the history stays bounded.
+    fn full(&self) -> bool {
+        self.hist.len() >= MAX_HIST
     }
 
     fn end_block(&mut self) {
@@ -493,8 +502,12 @@ impl Decoder {
                 },
                 Wrap::Body => {
                     at += self.inflate.run(&data[at..])?;
+                    let full = self.inflate.full();
                     self.emit(sink);
                     if !self.inflate.done {
+                        if full {
+                            continue; // the rest of `data`, a window at a time
+                        }
                         return Ok(at);
                     }
                     self.wrap = Wrap::Trailer;
@@ -739,6 +752,40 @@ mod tests {
                 "{split}"
             );
         }
+    }
+
+    /// A highly compressible chunk (8 MiB of zeros from ~40 KiB, the ratio
+    /// DEFLATE allows) arrives in one read: decoding holds a bounded window,
+    /// not the whole expansion, and hands it over in bounded pieces.
+    #[test]
+    fn expansion_of_one_chunk_is_bounded() {
+        const OUT: usize = 8 << 20;
+        let mut w = BitWriter::default();
+        w.put(1, 1); // BFINAL
+        w.put(1, 2); // fixed
+        w.lit(0);
+        let mut left = OUT - 1;
+        while left >= 258 {
+            w.copy(258, 1);
+            left -= 258;
+        }
+        for _ in 0..left {
+            w.lit(0);
+        }
+        w.code(0, 7);
+        let raw = w.finish();
+        let mut d = Decoder::new(Coding::Deflate);
+        let (mut total, mut largest, mut held) = (0, 0, 0);
+        d.feed(&raw, |b| {
+            total += b.len();
+            largest = largest.max(b.len());
+        })
+        .expect("decode");
+        held = held.max(d.inflate.hist.capacity());
+        d.finish().expect("complete");
+        assert_eq!(total, OUT);
+        assert!(largest <= 4 * WINDOW, "a {largest}-byte piece");
+        assert!(held <= 8 * WINDOW, "{held} bytes of history held");
     }
 
     /// Minimal fixed-Huffman encoder for the tests.
