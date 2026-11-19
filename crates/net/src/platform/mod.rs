@@ -63,7 +63,7 @@
 //! | `decompress` | always on (`decoded: Some(true)`) | `DECOMPRESSION` flags | `ACCEPT_ENCODING ""` (`decoded` = a coding this curl build handles) | `HttpEngine` always decodes (`Some(true)`); `HttpURLConnection` strips its own headers (`Some(false)`) |
 //! | `h3` | `assumesHTTP3Capable`; else native discovery | `HTTP3` flag | `HTTP_VERSION_3` (h3 raced with TCP) | — (`Http3` = QUIC on, native discovery) |
 //! | failed `h3` (penalty in `altsvc`) | `CFNetwork`'s own | any other version: QUIC is dialed per request | another version on a new connection (`HeadInfo::connection`) | `HttpEngine`'s own |
-//! | default-network change (ends penalties) | — | `NotifyUnicastIpAddressChange`, from the first penalty | a new connection's local address differs | — |
+//! | default-network change ([`crate::network`]: ends penalties, retires Winsock pooled connections) | — | `NotifyUnicastIpAddressChange` add / delete or a resume from sleep, registered by the first penalty or Winsock connection | a new connection's local address differs | — |
 //! | proxy | dictionary (`https://` proxy → `Unsupported`) | named proxy + bypass (`https://` proxy → `Unsupported`) | `PROXY` / `NOPROXY` (`https://` → `CURLPROXY_HTTPS` where curl has `HTTPS_PROXY`, else `Unsupported`) | `java.net.Proxy` on the fallback (`None` / `Custom` skip `HttpEngine`; `https://` → `Unsupported`) |
 //! | `allows_expensive` / `allows_constrained` | session config | connectivity hint at start | — (no signal) | `ConnectivityManager` at start |
 //! | version | task metrics `networkProtocolName` after the body (`set_version`) | head | `CURLINFO_HTTP_VERSION` | `getNegotiatedProtocol` (`HttpEngine`) / status line (fallback) |

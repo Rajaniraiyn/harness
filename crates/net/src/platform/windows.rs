@@ -107,22 +107,37 @@ pub(crate) const ALWAYS_DECODES: bool = false;
 /// what bounds that to once per penalty.
 const QUIC_HANDSHAKE: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// From the first HTTP/3 penalty on, tell `altsvc` when the default network
-/// may have changed, which ends the penalties measured before: joining or
-/// leaving a network (Wi-Fi, dock, VPN, tether) adds or removes a unicast
-/// address. One registration per process, made only once a penalty exists.
+/// Advance [`crate::network`] when the default network may have changed:
+/// joining or leaving a network (Wi-Fi, dock, VPN, tether) adds or removes a
+/// unicast address, and a resume from sleep may wake on another network or
+/// find the old flows dropped. One registration per process, made by the
+/// first state that depends on the network (an HTTP/3 penalty, a native
+/// pooled connection); both callbacks fire only on events.
 pub(crate) fn watch_network() {
-    unsafe extern "system" fn changed(
+    unsafe extern "system" fn address(
         _context: *const std::ffi::c_void,
         _row: *const std::ffi::c_void,
         kind: i32,
     ) {
         if kind == ffi::MIB_ADD_INSTANCE || kind == ffi::MIB_DELETE_INSTANCE {
-            crate::altsvc::network_changed();
+            crate::network::changed();
         }
     }
+    unsafe extern "system" fn power(
+        _context: *const std::ffi::c_void,
+        event: u32,
+        _setting: *const std::ffi::c_void,
+    ) -> u32 {
+        if event == ffi::PBT_APMRESUMEAUTOMATIC {
+            crate::network::changed();
+        }
+        0
+    }
     static WATCH: std::sync::Once = std::sync::Once::new();
-    WATCH.call_once(|| ffi::notify_address_change(changed));
+    WATCH.call_once(|| {
+        ffi::notify_address_change(address);
+        ffi::notify_power_event(power);
+    });
 }
 
 /// The `WinHTTP` session handle. Each transfer holds an `Arc`, so the session

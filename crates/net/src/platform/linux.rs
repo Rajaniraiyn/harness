@@ -896,7 +896,7 @@ impl ErrBuf {
 /// Default-network change detection without a netlink socket: a new
 /// connection bound to another local address than the previous one of its
 /// family means the route out changed (interface, Wi-Fi network, VPN), and
-/// [`crate::altsvc::network_changed`] voids the HTTP/3 penalties measured
+/// [`crate::network::changed`] voids the HTTP/3 penalties measured
 /// before. Seen exactly when it matters (the next connection), for the
 /// price of one swap per new connection and no wakeup ever. Loopback says
 /// nothing about the default network. A host that alternates between two
@@ -914,7 +914,7 @@ fn local_address(ip: &[u8]) {
     }) | 1;
     let last = LAST[usize::from(ip.contains(&b':'))].swap(hash, Ordering::Relaxed);
     if last != 0 && last != hash {
-        crate::altsvc::network_changed();
+        crate::network::changed();
     }
 }
 

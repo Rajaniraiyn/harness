@@ -633,15 +633,14 @@ type ConnectivityHintFn = unsafe extern "system" fn(*mut ConnectivityHint) -> u3
 /// An `iphlpapi.dll` export, loaded on first use: the DLL is no load-time
 /// import, and builds without the export still load.
 fn iphlpapi(name: &CStr) -> FARPROC {
+    system_export(w!("iphlpapi.dll"), name)
+}
+
+/// An export of the System32 DLL `dll` (loaded on first use, kept loaded).
+fn system_export(dll: windows_sys::core::PCWSTR, name: &CStr) -> FARPROC {
     use windows_sys::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
     // SAFETY: System32 DLL by name; the module stays loaded for the process.
-    let module = unsafe {
-        LoadLibraryExW(
-            w!("iphlpapi.dll"),
-            ptr::null_mut(),
-            LOAD_LIBRARY_SEARCH_SYSTEM32,
-        )
-    };
+    let module = unsafe { LoadLibraryExW(dll, ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
     if module.is_null() {
         return None;
     }
@@ -695,6 +694,57 @@ pub(super) fn notify_address_change(callback: AddressChangeFn) {
     // context, no initial call, and a valid out-pointer for the handle
     // (the OS keeps the registration; it is meant to outlive every client).
     let _ = unsafe { notify(0, callback, ptr::null(), 0, &raw mut handle) };
+}
+
+/// `PBT_APMRESUMEAUTOMATIC` (winuser.h): the system resumed from sleep or
+/// hibernation (sent on every resume, user present or not).
+pub(super) const PBT_APMRESUMEAUTOMATIC: u32 = 0x12;
+
+/// `PDEVICE_NOTIFY_CALLBACK_ROUTINE`: context, `PBT_*` event, setting.
+pub(super) type PowerEventFn = unsafe extern "system" fn(*const c_void, u32, *const c_void) -> u32;
+
+/// `DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS` (powrprof.h).
+#[repr(C)]
+struct PowerSubscription {
+    callback: PowerEventFn,
+    /// `PVOID Context`; unused (0).
+    context: usize,
+}
+
+type RegisterPowerFn =
+    unsafe extern "system" fn(flags: u32, recipient: *const c_void, handle: *mut HANDLE) -> u32;
+
+/// Have the OS call `callback` on every suspend / resume event
+/// (`PowerRegisterSuspendResumeNotification`, Windows 8+; `powrprof.dll`
+/// is loaded only here), for the rest of the process. No window and no
+/// thread of ours: the callback runs on an OS thread, only on power events.
+pub(super) fn notify_power_event(callback: PowerEventFn) {
+    /// `DEVICE_NOTIFY_CALLBACK`: `recipient` is a subscription, not a window.
+    const DEVICE_NOTIFY_CALLBACK: u32 = 2;
+    static SUBSCRIPTION: OnceLock<PowerSubscription> = OnceLock::new();
+    let p = system_export(
+        w!("powrprof.dll"),
+        c"PowerRegisterSuspendResumeNotification",
+    );
+    // SAFETY: the export has exactly this documented signature (powerbase.h).
+    let register = unsafe { std::mem::transmute::<FARPROC, Option<RegisterPowerFn>>(p) };
+    let Some(register) = register else {
+        return;
+    };
+    let sub = SUBSCRIPTION.get_or_init(|| PowerSubscription {
+        callback,
+        context: 0,
+    });
+    let mut handle: HANDLE = ptr::null_mut();
+    // SAFETY: a 'static subscription of the documented layout and a valid
+    // out-pointer; the registration is meant to outlive every client.
+    let _ = unsafe {
+        register(
+            DEVICE_NOTIFY_CALLBACK,
+            (&raw const *sub).cast(),
+            &raw mut handle,
+        )
+    };
 }
 
 /// Add request headers as raw bytes (`WinHttpAddRequestHeadersEx`), or as

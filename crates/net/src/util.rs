@@ -150,6 +150,15 @@ pub(crate) struct Waiters {
 
 #[cfg(windows)]
 impl Waiters {
+    /// None (usable in a `static`).
+    #[cfg(feature = "winsock-transport")]
+    pub(crate) const fn new() -> Self {
+        Self {
+            first: None,
+            rest: Vec::new(),
+        }
+    }
+
     pub(crate) fn register(&mut self, cx: &std::task::Context<'_>) {
         let w = cx.waker();
         match &self.first {

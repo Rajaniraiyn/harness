@@ -36,12 +36,9 @@
 //! trying, which is no evidence (`Connection::Pooled`). A redirected
 //! exchange reports its last hop only and is not counted.
 //!
-//! A penalty describes the network it was measured on and ends with it.
-//! Backends call [`network_changed`] when the default network may have
-//! changed, at no idle cost: Windows counts added / removed unicast
-//! addresses (`NotifyUnicastIpAddressChange`, registered with the first
-//! penalty); on Linux a new connection whose local address differs from
-//! the previous one's says the same, with nothing to keep open.
+//! A penalty describes the network it was measured on and ends with it:
+//! it records the [`crate::network`] generation, whose signals (Windows:
+//! registered with the first penalty) cost no idle wakeup.
 //!
 //! Only `https` origins are learned, so an entry is a (host, port) pair:
 //! lookups compare against the request's own host, nothing is formatted or
@@ -198,26 +195,8 @@ struct Broken {
     origin: Origin,
     until: Instant,
     strikes: u32,
-    /// [`network`] when the attempt failed.
+    /// [`crate::network::current`] when the attempt failed.
     network: u64,
-}
-
-/// Default-network generation: penalties of an earlier one are void.
-#[cfg(any(not(target_os = "android"), test))]
-static NETWORK: AtomicU64 = AtomicU64::new(0);
-
-/// The current default-network generation. An HTTP/3 attempt takes it
-/// when it starts ([`AltSvcCache::h3_failed`]).
-#[cfg(any(not(target_os = "android"), test))]
-pub(crate) fn network() -> u64 {
-    NETWORK.load(Ordering::Relaxed)
-}
-
-/// The default network may have changed (a backend's signal, see the
-/// module docs): what QUIC did on the previous one says nothing now.
-#[cfg(any(windows, all(target_os = "linux", not(target_os = "android")), test))]
-pub(crate) fn network_changed() {
-    NETWORK.fetch_add(1, Ordering::Relaxed);
 }
 
 #[derive(Debug, Default)]
@@ -286,7 +265,7 @@ impl AltSvcCache {
         let Some((host, port)) = https_origin(uri) else {
             return false;
         };
-        let (now, network) = (Instant::now(), network());
+        let (now, network) = (Instant::now(), crate::network::current());
         let mut l = self.learned();
         if l.broken
             .iter()
@@ -395,7 +374,7 @@ impl AltSvcCache {
         // Watched from the first penalty on: until then no change can matter.
         #[cfg(windows)]
         crate::platform::watch_network();
-        let network = network();
+        let network = crate::network::current();
         if network != started {
             return;
         }
@@ -599,14 +578,17 @@ mod tests {
         h
     }
 
-    /// The one test that touches penalties: [`NETWORK`] is process-wide.
+    /// A network change is simulated by aging the penalty's generation:
+    /// the real one is process-wide (parallel tests share it).
     #[test]
     fn failed_h3_is_broken_until_it_works_or_the_network_changes() {
+        use crate::network::current as network;
         if !LEARNS {
             return;
         }
         let cache = AltSvcCache::default();
         let u = uri("https://a.example/");
+        let earlier = || network().wrapping_sub(1);
         let strikes = |c: &AltSvcCache| c.learned().broken[0].strikes;
         let expire = |c: &AltSvcCache| c.learned().broken[0].until = Instant::now();
         cache.observe(&u, &h3_headers("h3=\":443\"; ma=3600"));
@@ -631,11 +613,10 @@ mod tests {
         // A penalty ends with the network it was measured on.
         cache.h3_failed(&u, network());
         assert!(!cache.knows_h3(&u));
-        let before = network();
-        network_changed();
+        cache.learned().broken[0].network = earlier();
         assert!(cache.knows_h3(&u), "another network: tried again");
         // An attempt that began on the previous network says nothing here.
-        cache.h3_failed(&u, before);
+        cache.h3_failed(&u, earlier());
         assert!(cache.knows_h3(&u));
         // A failure here starts over at one strike.
         cache.h3_failed(&u, network());

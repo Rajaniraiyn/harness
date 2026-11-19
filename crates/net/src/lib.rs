@@ -21,6 +21,8 @@
 mod altsvc;
 mod codec;
 mod error;
+#[cfg(any(not(target_os = "android"), test))]
+mod network;
 mod options;
 mod platform;
 mod policy;
@@ -157,7 +159,7 @@ impl Client {
         let request_uri = altsvc::LEARNS.then(|| prepared.uri.clone());
         // An HTTP/3 attempt, and the network it starts on.
         #[cfg(not(target_os = "android"))]
-        let h3_attempt = prepared.h3.then(altsvc::network);
+        let h3_attempt = prepared.h3.then(network::current);
         let exchange = Exchange {
             head_request: prepared.method == Method::HEAD,
             decodes: prepared.decompress || platform::ALWAYS_DECODES,

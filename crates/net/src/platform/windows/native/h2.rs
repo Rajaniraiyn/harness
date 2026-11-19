@@ -371,6 +371,9 @@ pub(crate) struct H2Conn {
     state: Mutex<State>,
     driver: AtomicWaker,
     open: AtomicBool,
+    /// The [`crate::network`] generation the connection was opened on: on
+    /// a later one it takes no new streams and closes once idle.
+    network: u64,
 }
 
 impl std::fmt::Debug for H2Conn {
@@ -384,13 +387,17 @@ impl std::fmt::Debug for H2Conn {
 impl H2Conn {
     /// Take over `conn` (ALPN `h2`) and start its driver task.
     pub(crate) fn start(conn: Conn) -> Arc<Self> {
-        let h2 = Self::new();
+        let network = conn
+            .lease
+            .as_ref()
+            .map_or_else(crate::network::current, super::pool::Lease::network);
+        let h2 = Self::new(network);
         drop(rt::spawn(drive(Arc::clone(&h2), conn)));
         h2
     }
 
     /// The connection state with the preface queued (no driver yet).
-    fn new() -> Arc<Self> {
+    fn new(network: u64) -> Arc<Self> {
         let mut ctrl = Vec::with_capacity(64);
         ctrl.extend_from_slice(PREFACE);
         let settings: [(u16, u32); 4] = [
@@ -428,6 +435,7 @@ impl H2Conn {
             }),
             driver: AtomicWaker::new(),
             open: AtomicBool::new(true),
+            network,
         })
     }
 
@@ -435,9 +443,9 @@ impl H2Conn {
         crate::util::lock(&self.state)
     }
 
-    /// Accepting new streams.
+    /// Accepting new streams (on the network it was opened on).
     pub(crate) fn is_open(&self) -> bool {
-        self.open.load(Ordering::Acquire)
+        self.open.load(Ordering::Acquire) && self.network == crate::network::current()
     }
 
     /// The server asked for HTTP/1.1 (Windows authentication, RFC 9113 §8.2.2).
@@ -485,7 +493,7 @@ impl H2Conn {
                     retry: true,
                 });
             }
-            if s.goaway || s.closing || s.next_id > MAX_WINDOW as u32 {
+            if s.goaway || s.closing || !self.is_open() || s.next_id > MAX_WINDOW as u32 {
                 return Err(Failed {
                     err: NetError::Protocol("HTTP/2 connection is closing".into()),
                     retry: true,
@@ -1203,12 +1211,19 @@ async fn drive(h2: Arc<H2Conn>, mut io: Conn) {
     };
     // Armed only while a deadline exists (see `State::deadline`).
     let mut timer: Option<Pin<Box<rt::Sleep>>> = None;
+    let mut change = crate::network::OnChange::default();
     let end = poll_fn(|cx| {
         h2.driver.register(cx.waker());
+        change.register(cx);
         loop {
             let next;
             {
                 let mut s = h2.lock();
+                if !s.closing && h2.network != crate::network::current() {
+                    // Another network: streams in flight finish, then GOAWAY.
+                    s.closing = true;
+                    h2.open.store(false, Ordering::Release);
+                }
                 if !s
                     .driver_waker
                     .as_ref()
@@ -1365,11 +1380,11 @@ mod tests {
     fn quiet_connection_pings_before_reuse() {
         let flow = Arc::new(Flow::default());
         let req = get("https://example.com/");
-        let h2 = H2Conn::new();
+        let h2 = H2Conn::new(crate::network::current());
         drop(h2.open(&req, "example.com", &flow).expect("open"));
         assert!(h2.lock().ping.is_none(), "fresh connection: no probe");
 
-        let h2 = H2Conn::new();
+        let h2 = H2Conn::new(crate::network::current());
         let quiet = Instant::now().checked_sub(AT_RISK).expect("uptime");
         h2.lock().last_rx = quiet;
         let stream = h2.open(&req, "example.com", &flow).expect("open");
@@ -1386,7 +1401,7 @@ mod tests {
         assert!(h2.lock().ping.is_none(), "released");
         drop(stream);
 
-        let h2 = H2Conn::new();
+        let h2 = H2Conn::new(crate::network::current());
         h2.lock().last_rx = quiet;
         drop(h2.open(&req, "example.com", &flow).expect("open"));
         let sent = h2.lock().ping.expect("ping");
@@ -1403,10 +1418,21 @@ mod tests {
         );
     }
 
+    /// A connection from an earlier network generation takes no new stream
+    /// (the request retries on a fresh connection).
+    #[test]
+    fn connection_from_another_network_is_retired() {
+        let flow = Arc::new(Flow::default());
+        let h2 = H2Conn::new(crate::network::current().wrapping_sub(1));
+        assert!(!h2.is_open());
+        let r = h2.open(&get("https://example.com/"), "example.com", &flow);
+        assert!(matches!(r, Err(Failed { retry: true, .. })));
+    }
+
     /// No streams: the only deadline is the idle expiry, which closes it.
     #[test]
     fn idle_connection_expires_once() {
-        let h2 = H2Conn::new();
+        let h2 = H2Conn::new(crate::network::current());
         let mut s = h2.lock();
         let at = s.idle_since + IDLE_TIMEOUT;
         assert_eq!(s.deadline(), Some(at));

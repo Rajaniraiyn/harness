@@ -343,6 +343,26 @@ fn parked_connection_closed_by_server_is_evicted() {
     });
 }
 
+/// A connection opened on an earlier network generation is never reused:
+/// the next request dials afresh and the old one closes.
+#[test]
+fn connection_from_another_network_is_not_reused() {
+    let (port, accepts) = server(Arc::new(|_: &Seen| ok("n")));
+    let c = native();
+    let pool = &c.inner.backend.native.shared.pool;
+    rt::run(async {
+        let url = format!("http://127.0.0.1:{port}/");
+        let r = c.send(Request::get(url.clone())).await.expect("first");
+        assert_eq!(&*r.text().await.expect("body"), "n");
+        assert_eq!(pool.parked().0, 1);
+        pool.age_parked();
+        let r = c.send(Request::get(url)).await.expect("second");
+        assert_eq!(&*r.text().await.expect("body"), "n");
+        assert_eq!(pool.parked().0, 1, "only the new connection is parked");
+    });
+    assert_eq!(accepts.load(Ordering::SeqCst), 2, "dialed afresh");
+}
+
 /// `max_connections_per_host`: concurrent requests share the capped
 /// connections instead of opening more.
 #[test]

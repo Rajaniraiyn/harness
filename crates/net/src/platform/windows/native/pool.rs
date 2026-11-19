@@ -11,6 +11,12 @@
 //! own (their driver owns the socket). Dropping the pool (the client)
 //! closes its HTTP/2 connections.
 //!
+//! Every connection is stamped with the [`crate::network`] generation its
+//! connect began on (in its [`Lease`]): one from an earlier generation is
+//! never reused or parked, and the watcher closes the parked ones as soon
+//! as the generation advances (HTTP/2 drivers retire theirs alike). The
+//! OS signals behind it are registered by the first connection.
+//!
 //! [`ClientOptions::max_connections_per_host`]: crate::ClientOptions::max_connections_per_host
 
 use std::future::{Future, poll_fn};
@@ -139,6 +145,20 @@ pub(crate) struct Open {
 pub(crate) struct Lease {
     pool: Weak<Pool>,
     origin: Origin,
+    /// [`crate::network::current`] when the connect began.
+    network: u64,
+}
+
+impl Lease {
+    /// The network generation its connection was opened on.
+    pub(crate) fn network(&self) -> u64 {
+        self.network
+    }
+}
+
+/// `conn` was opened on network generation `network`.
+fn opened_on(conn: &Conn, network: u64) -> bool {
+    conn.lease.as_ref().is_some_and(|l| l.network == network)
 }
 
 impl Drop for Lease {
@@ -231,7 +251,7 @@ impl Pool {
         best: Alpn,
         cx: &Context<'_>,
     ) -> Poll<Lookup> {
-        let now = Instant::now();
+        let (now, network) = (Instant::now(), crate::network::current());
         let mut dead = Vec::new();
         let got = {
             let mut s = self.lock();
@@ -251,7 +271,10 @@ impl Pool {
             }
             let mut got = None;
             while let Some(idle) = e.idle.pop() {
-                if now.duration_since(idle.since) < IDLE_TIMEOUT && !idle.conn.is_stale() {
+                if now.duration_since(idle.since) < IDLE_TIMEOUT
+                    && opened_on(&idle.conn, network)
+                    && !idle.conn.is_stale()
+                {
                     got = Some(Lookup::Idle(idle.conn));
                     break;
                 }
@@ -263,6 +286,7 @@ impl Pool {
                 Some(g) => Poll::Ready(g),
                 None if open < self.limit => {
                     e.open += 1;
+                    crate::platform::watch_network();
                     let claim = h2 && e.speaks_h2;
                     if claim {
                         e.h2 = Some(H2Slot::Connecting);
@@ -271,6 +295,7 @@ impl Pool {
                         lease: Lease {
                             pool: Arc::downgrade(self),
                             origin: origin.clone(),
+                            network,
                         },
                         claim: claim.then(|| Claim {
                             pool: Arc::clone(self),
@@ -289,8 +314,12 @@ impl Pool {
         got
     }
 
-    /// Park a reusable connection.
+    /// Park a reusable connection (closed instead if the network changed
+    /// since it was opened).
     pub(crate) fn put(self: &Arc<Self>, origin: &Origin, mut conn: Conn) {
+        if !opened_on(&conn, crate::network::current()) {
+            return;
+        }
         conn.park();
         let mut dead = Vec::new();
         let (spawn, waiting) = {
@@ -358,10 +387,22 @@ impl Pool {
         (n, s.watcher.is_some())
     }
 
+    /// Pretend the network changed since the parked connections opened (tests).
+    #[cfg(test)]
+    pub(crate) fn age_parked(&self) {
+        for e in &mut self.lock().origins {
+            for i in &mut e.idle {
+                if let Some(l) = &mut i.conn.lease {
+                    l.network = l.network.wrapping_sub(1);
+                }
+            }
+        }
+    }
+
     /// Evict closed and expired idle connections, (re)registering the
     /// rest with `cx`; the oldest one's expiry while any is left.
     fn scan(&self, cx: &mut Context<'_>) -> Option<Instant> {
-        let now = Instant::now();
+        let (now, network) = (Instant::now(), crate::network::current());
         let mut dead = Vec::new();
         let next = {
             let mut s = self.lock();
@@ -371,7 +412,9 @@ impl Pool {
             let mut next: Option<Instant> = None;
             for e in &mut s.origins {
                 dead.extend(e.idle.extract_if(.., |i| {
-                    now.duration_since(i.since) >= IDLE_TIMEOUT || i.conn.poll_closed(cx)
+                    now.duration_since(i.since) >= IDLE_TIMEOUT
+                        || !opened_on(&i.conn, network)
+                        || i.conn.poll_closed(cx)
                 }));
                 // Oldest first: the front expires first.
                 if let Some(i) = e.idle.first() {
@@ -390,11 +433,14 @@ impl Pool {
 }
 
 /// The idle watcher: runs while anything is parked, woken only by a parked
-/// socket's readiness or the oldest expiry. Holds the pool weakly.
+/// socket's readiness, the oldest expiry or a network change. Holds the
+/// pool weakly.
 async fn watch(pool: Weak<Pool>) {
     let mut timer: Option<Pin<Box<rt::Sleep>>> = None;
+    let mut change = crate::network::OnChange::default();
     poll_fn(|cx| {
         loop {
+            change.register(cx);
             let Some(at) = pool.upgrade().and_then(|p| p.scan(cx)) else {
                 return Poll::Ready(());
             };
