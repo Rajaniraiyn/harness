@@ -1,0 +1,14 @@
+[package]
+name = "whrepro"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Standalone WinHTTP lost-callback repro (no harness code): see docs/DECISIONS.md"
+
+[workspace]
+
+[dependencies]
+windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Networking_WinHttp"] }
+
+[profile.release]
+debug = 1

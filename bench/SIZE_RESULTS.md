@@ -311,7 +311,7 @@ builds (see below), so it carries no flag signal.
 
 ## found on the way
 
-- winsock-transport cold start is ~1.02 s to the first event in every build: the agent turn's
+- (fixed in 5da7e3a: the wait now follows the round trip, 100 ms on loopback) winsock-transport cold start was ~1.02 s to the first event in every build: the agent turn's
   first upload (100 KiB) to loopback takes the `Expect: 100-continue` path (first upload over
   64 KiB to an origin autologon would answer) and the bench server never sends 100, so the 1 s
   continue bound runs out. A local model server (llama.cpp, Ollama) on loopback is the same
