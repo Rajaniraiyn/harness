@@ -328,23 +328,15 @@ fn resolve_reference(base: &Uri, reference: &str) -> Option<Uri> {
 #[cfg(any(feature = "winsock-transport", target_os = "android", test))]
 fn remove_dot_segments(path: &str) -> String {
     let mut out: Vec<&str> = Vec::new();
-    let segments: Vec<&str> = path.split('/').collect();
-    let last = segments.len().saturating_sub(1);
-    for (i, seg) in segments.iter().enumerate() {
-        match *seg {
-            "." => {
-                if i == last {
-                    out.push("");
-                }
-            }
-            ".." => {
-                if out.len() > 1 {
-                    out.pop();
-                }
-                if i == last {
-                    out.push("");
-                }
-            }
+    let mut segments = path.split('/').peekable();
+    while let Some(seg) = segments.next() {
+        if seg == ".." && out.len() > 1 {
+            out.pop();
+        }
+        match seg {
+            // A trailing dot segment leaves the path ending in `/`.
+            "." | ".." if segments.peek().is_none() => out.push(""),
+            "." | ".." => {}
             s => out.push(s),
         }
     }
@@ -650,6 +642,12 @@ mod tests {
         );
         assert_eq!(r("../g").as_deref(), Some("https://a.example/b/g"));
         assert_eq!(r("./").as_deref(), Some("https://a.example/b/c/"));
+        assert_eq!(r(".").as_deref(), Some("https://a.example/b/c/"));
+        assert_eq!(r("..").as_deref(), Some("https://a.example/b/"));
+        assert_eq!(
+            r("g/./h/../i").as_deref(),
+            Some("https://a.example/b/c/g/i")
+        );
         assert_eq!(r("?y").as_deref(), Some("https://a.example/b/c/d?y"));
         assert_eq!(r("").as_deref(), Some("https://a.example/b/c/d?q"));
         assert_eq!(r("http://x.example/").as_deref(), Some("http://x.example/"));
