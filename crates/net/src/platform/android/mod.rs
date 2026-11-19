@@ -21,7 +21,6 @@ use jni::objects::{Global, JObject};
 use super::Prepared;
 use crate::error::NetError;
 use crate::options::ClientOptions;
-use crate::policy::ProxyOptions;
 use crate::reactor::{BodyControl, ChunkSender, HeadInfo, Pushed};
 use crate::response::Head;
 use crate::ws::WsMessage;
@@ -179,12 +178,8 @@ impl std::fmt::Debug for PlatformClient {
 
 impl PlatformClient {
     pub(crate) fn new(options: Arc<ClientOptions>) -> Result<Self, NetError> {
-        if let ProxyOptions::Custom(c) = &options.proxy
-            && c.http.iter().chain(&c.https).any(|p| p.tls)
-        {
-            // `java.net.Proxy` speaks plaintext HTTP to the proxy.
-            return Err(NetError::Unsupported("https:// proxies on Android"));
-        }
+        // `java.net.Proxy` speaks plaintext HTTP to the proxy.
+        super::require_plaintext_proxy(&options.proxy, "https:// proxies on Android")?;
         let context = runtime::java_vm()?
             .attach_current_thread(|env| {
                 let ctx = runtime::app_context(env)?;

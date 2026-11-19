@@ -9,37 +9,22 @@
 //!
 //! # Backend contract
 //!
-//! Each backend exports exactly this surface; `Client` does everything
-//! shared once (URL resolution + validation, default headers incl.
-//! `User-Agent`, effective policies, Alt-Svc, total deadline, awaiting the
-//! head, building the `Response`, stripping decoded `Content-Encoding`):
-//!
-//! ```ignore
-//! pub(crate) const ALWAYS_DECODES: bool;            // stack decodes even when the caller set Accept-Encoding
-//! impl PlatformClient {
-//!     pub(crate) fn new(options: Arc<ClientOptions>) -> Result<Self, NetError>;   // cheap; lazy OS session
-//!     pub(crate) fn start(&self, req: Prepared, body: ChunkSender) -> Result<(), NetError>;
-//!     pub(crate) async fn connect_ws(&self, req: Prepared) -> Result<PlatformWebSocket, NetError>;
-//! }
-//! impl PlatformWebSocket {     // Send + Sync; Drop closes / cancels the socket
-//!     pub(crate) async fn send(&self, msg: WsMessage) -> Result<(), NetError>;  // never Close (core routes it)
-//!     pub(crate) async fn recv(&self) -> Result<WsMessage, NetError>;
-//!     pub(crate) async fn close(&self, code: u16, reason: &str) -> Result<(), NetError>; // validated
-//! }
-//! ```
+//! `Client` prepares the request, enforces the total deadline and builds the
+//! response. `ALWAYS_DECODES` signals that the stack can decode even when the
+//! caller set `Accept-Encoding`. A `PlatformWebSocket` is `Send + Sync` and
+//! closes on drop. The core routes close frames through `close` and validates
+//! the code and reason.
 //!
 //! `start` hands the transfer to the OS and returns; the backend then calls
 //! [`ChunkSender::respond`] with the final head, pushes body bytes, and
 //! ends with `close` / `fail` (see `reactor.rs` for flow control and
 //! cancellation). An `Err` from `start` means nothing was started.
 //!
-//! A backend reports what only it knows with `ChunkSender::respond_with`
-//! and a `HeadInfo`: the effective URL when the stack followed redirects
-//! (Alt-Svc is learned against it; required where `altsvc::LEARNS`), and
-//! whether it decoded the body (`decoded`: `Some(false)` when its headers
-//! already describe the delivered bytes, as `WinHTTP`'s do). The core then strips
-//! `Content-Encoding` / `Content-Length` only for a decoded body and fails
-//! a clean close that missed a remaining `Content-Length`, on every backend.
+//! Use [`ChunkSender::respond_with`] to report the effective URL after native
+//! redirects where `altsvc::LEARNS` and whether the body was decoded. Set
+//! `decoded` to `Some(false)` if the OS already normalized the headers, as
+//! WinHTTP does. The core strips encoding and length headers for decoded
+//! bodies and checks any remaining `Content-Length` on clean close.
 //!
 //! # Policy mapping (one definition in `policy.rs`, native mechanism here)
 //!
@@ -59,6 +44,9 @@
 //! `Connect`; curl measures `idle` as a speed below 1 byte/s over the period.
 //!
 //! Redirects: curl < 8.13 keeps a custom method on 303 (no `GET` rewrite).
+//!
+//! | Policy | Apple | WinHTTP | curl | Android |
+//! |---|---|---|---|---|
 //! | `redirects` | delegate + [`crate::policy::redirect`] | `MAX_HTTP_AUTOMATIC_REDIRECTS` + policy | `MAXREDIRS` + `POSTREDIR`, auth stripped by curl | `onRedirectReceived` + `redirect` |
 //! | `decompress` | always on (`decoded: Some(true)`) | `DECOMPRESSION` flags | `ACCEPT_ENCODING ""` (`decoded` = a coding this curl build handles) | `HttpEngine` always decodes (`Some(true)`); `HttpURLConnection` strips its own headers (`Some(false)`) |
 //! | `h3` | `assumesHTTP3Capable`; else native discovery | `HTTP3` flag | `HTTP_VERSION_3` (h3 raced with TCP) | — (`Http3` = QUIC on, native discovery) |
@@ -68,8 +56,6 @@
 //! | `allows_expensive` / `allows_constrained` | session config | connectivity hint at start | — (no signal) | `ConnectivityManager` at start |
 //! | version | task metrics `networkProtocolName` after the body (`set_version`) | head | `CURLINFO_HTTP_VERSION` | `getNegotiatedProtocol` (`HttpEngine`) / status line (fallback) |
 //! | `network_qos` (`Default`: no hint, the caller's class) | `networkServiceType`, queue QoS | Background: `TCP_PRIORITY_HINT` / Winsock `SIO_SET_PRIORITY_HINT` (LEDBAT); CPU is `rt`'s | reactor thread QoS | `setPriority`, worker QoS |
-//!
-//! `unsafe` stays inside FFI. The public crate API is safe.
 
 use std::time::Duration;
 
@@ -151,6 +137,19 @@ pub(crate) fn millis(d: Duration, max: u64) -> u64 {
         .clamp(1, max)
 }
 
+#[cfg(any(target_vendor = "apple", target_os = "android"))]
+fn require_plaintext_proxy(
+    proxy: &crate::ProxyOptions,
+    reason: &'static str,
+) -> Result<(), crate::NetError> {
+    if let crate::ProxyOptions::Custom(c) = proxy
+        && c.http.iter().chain(&c.https).any(|p| p.tls)
+    {
+        return Err(crate::NetError::Unsupported(reason));
+    }
+    Ok(())
+}
+
 #[cfg(target_vendor = "apple")]
 mod apple;
 #[cfg(target_vendor = "apple")]
@@ -161,9 +160,9 @@ mod windows;
 #[cfg(windows)]
 pub(crate) use windows::{ALWAYS_DECODES, PlatformClient, PlatformWebSocket, watch_network};
 
-#[cfg(all(target_os = "linux", not(target_os = "android")))]
+#[cfg(target_os = "linux")]
 mod linux;
-#[cfg(all(target_os = "linux", not(target_os = "android")))]
+#[cfg(target_os = "linux")]
 pub(crate) use linux::{ALWAYS_DECODES, PlatformClient, PlatformWebSocket};
 
 #[cfg(target_os = "android")]

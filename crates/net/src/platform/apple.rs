@@ -389,14 +389,8 @@ impl PlatformClient {
                 "HttpVersionPref::Http1: NSURLSession cannot disable HTTP/2",
             ));
         }
-        if let ProxyOptions::Custom(c) = &options.proxy
-            && c.http.iter().chain(&c.https).any(|p| p.tls)
-        {
-            // The `connectionProxyDictionary` schema has no TLS-to-proxy key
-            // (`HTTPSProxy` is the proxy for https targets, reached over
-            // plaintext `CONNECT`).
-            return Err(NetError::Unsupported("https:// proxies on NSURLSession"));
-        }
+        // `HTTPSProxy` in the connection dictionary uses plaintext CONNECT.
+        super::require_plaintext_proxy(&options.proxy, "https:// proxies on NSURLSession")?;
         Ok(Self {
             options,
             session: OnceLock::new(),
