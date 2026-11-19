@@ -1,0 +1,12 @@
+[package]
+name = "find"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Workspace file lookup for @-mentions: git index listing and fuzzy ranking"
+
+[lints]
+workspace = true
+
+[dependencies]
+memchr = { workspace = true }

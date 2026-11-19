@@ -87,6 +87,7 @@ unicode-width = "0.2"
 # Input hot-path utilities: tiny, SIMD/runtime-tuned, no framework bloat.
 memchr = { version = "2", default-features = false, features = ["std"] }
 # Workspace crates
+find = { path = "crates/find" }
 input = { path = "crates/input" }
 qos = { path = "crates/qos" }
 net = { path = "crates/net" }
@@ -104,6 +105,7 @@ workspace = true
 
 [dependencies]
 usage-rs = { version = "7", default-features = false, features = ["help", "diagnostics"] }
+find = { workspace = true }
 input = { workspace = true }
 net = { workspace = true }
 rt = { workspace = true }

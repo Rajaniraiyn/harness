@@ -68,6 +68,10 @@ pub enum Action {
     HistoryNext,
     /// Ask [`Helper::complete`](crate::Helper::complete) for a completion.
     Complete,
+    /// Hide the suggestion list until the next edit (Esc).
+    Dismiss,
+    /// Previous suggestion (Shift+Tab).
+    CompletePrev,
     /// Do nothing.
     Ignore,
 }
@@ -179,8 +183,7 @@ fn alt_chord(code: &KeyCode) -> Action {
 fn shift_chord(code: &KeyCode) -> Action {
     match code {
         KeyCode::Enter => Action::Newline,
-        // Shift+Tab has no completion meaning.
-        KeyCode::Tab => Action::Ignore,
+        KeyCode::Tab => Action::CompletePrev,
         other => plain(other),
     }
 }
@@ -189,6 +192,7 @@ fn plain(code: &KeyCode) -> Action {
     match code {
         KeyCode::Enter => Action::Accept,
         KeyCode::Tab => Action::Complete,
+        KeyCode::Esc => Action::Dismiss,
         KeyCode::Backspace => Action::DeleteLeft,
         KeyCode::Delete => Action::DeleteRight,
         KeyCode::Left => Action::MoveLeft,
@@ -229,7 +233,8 @@ mod tests {
         assert_eq!(act(KeyCode::Char('h'), Mods::CTRL), Action::DeleteLeft);
         assert_eq!(act(KeyCode::Backspace, Mods::CTRL), Action::DeleteWordLeft);
         assert_eq!(act(KeyCode::Char('A'), Mods::SHIFT), Action::Insert('A'));
-        assert_eq!(act(KeyCode::Esc, Mods::NONE), Action::Ignore);
+        assert_eq!(act(KeyCode::Esc, Mods::NONE), Action::Dismiss);
+        assert_eq!(act(KeyCode::Tab, Mods::SHIFT), Action::CompletePrev);
         assert_eq!(
             act(KeyCode::Paste("x\ny".into()), Mods::NONE),
             Action::InsertText("x\ny".into())

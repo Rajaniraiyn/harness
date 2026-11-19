@@ -38,6 +38,8 @@ pub(crate) struct LineBuf {
     pub(crate) cursor: usize,
     /// Starts as "nothing unchanged": the first layout measures every row.
     unchanged: Unchanged,
+    /// Bumped by every text change.
+    rev: u64,
 }
 
 impl LineBuf {
@@ -47,7 +49,13 @@ impl LineBuf {
             text: text.into(),
             cursor,
             unchanged: Unchanged::default(),
+            rev: 0,
         }
+    }
+
+    /// Changes whenever the text does (cursor motion leaves it alone).
+    pub(crate) fn rev(&self) -> u64 {
+        self.rev
     }
 
     pub(crate) fn text(&self) -> &str {
@@ -58,6 +66,7 @@ impl LineBuf {
     pub(crate) fn take(&mut self) -> String {
         self.cursor = 0;
         self.unchanged = Unchanged::default();
+        self.rev += 1;
         std::mem::take(&mut self.text)
     }
 
@@ -70,6 +79,7 @@ impl LineBuf {
         self.text.clear();
         self.text.push_str(s);
         self.cursor = self.text.len();
+        self.rev += 1;
         self.unchanged = Unchanged::default();
     }
 
@@ -84,6 +94,7 @@ impl LineBuf {
         self.unchanged.tail = self.unchanged.tail.min(tail);
         let end = range.start + with.len();
         self.text.replace_range(range, with);
+        self.rev += 1;
         self.cursor = grapheme_end(&self.text, end);
     }
 

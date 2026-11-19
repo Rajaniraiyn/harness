@@ -22,6 +22,18 @@ pub trait Helper {
         None
     }
 
+    /// Live suggestions shown under the prompt while typing (`@` mentions,
+    /// commands, paths). Push candidates to `out` and return `Some(start)`:
+    /// accepting one replaces `line[start..cursor]` with it (its trailing
+    /// whitespace is inserted but not shown). `None` hides the list.
+    ///
+    /// Called at most once per painted frame and only for the latest input, so
+    /// keystrokes typed faster than the screen updates never run a query.
+    fn suggest(&mut self, line: &str, cursor: usize, out: &mut Vec<String>) -> Option<usize> {
+        let _ = (line, cursor, out);
+        None
+    }
+
     /// Append one painted row of input to `out`, optionally styled. `row` is already
     /// display-safe (no control characters, tabs expanded); add only zero-width
     /// SGR sequences — the cursor math assumes `row`'s width.
@@ -89,6 +101,10 @@ pub struct Editor<H = ()> {
     /// An OSC 133 `C` was sent; the next prompt closes it with `D`.
     executed: bool,
     paint: Painter,
+    /// Buffer revision and cursor the suggestions were computed for.
+    suggested: Option<(u64, usize)>,
+    /// Esc hid the suggestions; they return with the next edit.
+    dismissed: bool,
     tty: Option<Tty>,
 }
 
@@ -126,6 +142,8 @@ impl<H: Helper> Editor<H> {
             status: 0,
             executed: false,
             paint: Painter::new(),
+            suggested: None,
+            dismissed: false,
             tty: None,
         }
     }
@@ -186,6 +204,8 @@ impl<H: Helper> Editor<H> {
         }
         self.hist_idx = self.history.len();
         self.draft.clear();
+        self.suggested = None;
+        self.dismissed = false;
         self.edit(&mut term, &mut LineBuf::default())
     }
 
@@ -197,7 +217,10 @@ impl<H: Helper> Editor<H> {
             let event = if let Some(event) = term.try_read()? {
                 event
             } else {
-                let repaint = std::mem::replace(&mut pending, Repaint::Nothing);
+                let mut repaint = std::mem::replace(&mut pending, Repaint::Nothing);
+                if self.suggest(line) {
+                    repaint = Repaint::Full;
+                }
                 self.paint.render(line, &self.helper, repaint);
                 send(term, &mut self.paint)?;
                 term.read()?
@@ -235,6 +258,9 @@ impl<H: Helper> Editor<H> {
     fn act(&mut self, action: Action, term: &mut Term, line: &mut LineBuf) -> io::Result<Flow> {
         use Repaint::{Cursor, Full, Nothing};
 
+        if let Some(repaint) = self.menu_action(&action, line) {
+            return Ok(Flow::Edit(repaint));
+        }
         let is_eof = action == Action::Eof;
         let repaint = match action {
             Action::Insert(c) => {
@@ -311,6 +337,8 @@ impl<H: Helper> Editor<H> {
                     Nothing
                 }
             }
+            // With no suggestions showing there is nothing to dismiss or step.
+            Action::Dismiss | Action::CompletePrev => Nothing,
             #[cfg(unix)]
             Action::Ignore => Nothing,
             // No job control on Windows; on an empty buffer Ctrl+Z ended input above.
@@ -335,6 +363,74 @@ impl<H: Helper> Editor<H> {
         let n = self.paint.page_rows();
         self.paint.move_rows(line, n, dir);
         Repaint::Cursor
+    }
+
+    /// Bring the suggestion list up to date with the buffer; `true` when what
+    /// is shown changed. Asks the helper only when the text or cursor moved.
+    fn suggest(&mut self, line: &LineBuf) -> bool {
+        let at = (line.rev(), line.cursor);
+        if self.suggested == Some(at) {
+            return false;
+        }
+        if self.suggested.is_none_or(|(rev, _)| rev != at.0) {
+            self.dismissed = false;
+        }
+        self.suggested = Some(at);
+        let menu = &mut self.paint.menu;
+        let was_open = menu.is_open();
+        menu.close();
+        if !self.dismissed {
+            let text = line.text();
+            match self.helper.suggest(text, line.cursor, &mut menu.items) {
+                Some(start) if start <= line.cursor && text.is_char_boundary(start) => {
+                    menu.start = start;
+                }
+                _ => menu.items.clear(),
+            }
+        }
+        was_open || menu.is_open()
+    }
+
+    /// Keys that act on a showing suggestion list (VS Code style): ↑/↓ and
+    /// Tab/Shift+Tab move, Tab or Enter accepts, Esc hides. `None` passes the
+    /// action on.
+    fn menu_action(&mut self, action: &Action, line: &mut LineBuf) -> Option<Repaint> {
+        use Action::{
+            Accept, Complete, CompletePrev, Dismiss, HistoryNext, HistoryPrev, MoveDown, MoveUp,
+        };
+        if !matches!(
+            action,
+            MoveUp
+                | MoveDown
+                | HistoryPrev
+                | HistoryNext
+                | Complete
+                | CompletePrev
+                | Accept
+                | Dismiss
+        ) {
+            return None;
+        }
+        // Keys earlier in this burst may have changed what is suggested.
+        self.suggest(line);
+        let menu = &mut self.paint.menu;
+        if !menu.is_open() {
+            return None;
+        }
+        match action {
+            MoveUp | HistoryPrev | CompletePrev => menu.step(Dir::Up),
+            MoveDown | HistoryNext => menu.step(Dir::Down),
+            Dismiss => {
+                menu.close();
+                self.dismissed = true;
+            }
+            _ => {
+                let start = menu.start;
+                let pick = menu.take_selected();
+                line.replace_before_cursor(start, &pick);
+            }
+        }
+        Some(Repaint::Full)
     }
 
     fn history_step(&mut self, line: &mut LineBuf, dir: Dir) -> Repaint {
@@ -403,4 +499,84 @@ fn cooked_line(prompt: &str) -> io::Result<Option<String>> {
     Ok(Some(String::from_utf8(buf).unwrap_or_else(|e| {
         String::from_utf8_lossy(e.as_bytes()).into_owned()
     })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Suggests from a fixed tree for an `@` word before the cursor.
+    struct Files;
+
+    impl Helper for Files {
+        fn suggest(&mut self, line: &str, cursor: usize, out: &mut Vec<String>) -> Option<usize> {
+            let word = line[..cursor].rsplit(' ').next()?;
+            let query = word.strip_prefix('@')?;
+            let all = ["src/", "src/lib.rs ", "src/main.rs ", "README.md "];
+            out.extend(
+                all.iter()
+                    .filter(|p| p.starts_with(query) && **p != query)
+                    .map(|p| (*p).to_owned()),
+            );
+            Some(cursor - query.len())
+        }
+    }
+
+    fn type_str(line: &mut LineBuf, s: &str) {
+        line.insert_str(s);
+    }
+
+    fn shown(ed: &Editor<Files>) -> Vec<&str> {
+        ed.paint.menu.items.iter().map(String::as_str).collect()
+    }
+
+    #[test]
+    fn mention_suggest_cycle_accept_and_reopen() {
+        let mut ed = Editor::with_helper(Files);
+        let mut line = LineBuf::default();
+        type_str(&mut line, "see @");
+        assert!(ed.suggest(&line), "opens on `@`");
+        assert_eq!(shown(&ed).len(), 4);
+        assert!(!ed.suggest(&line), "same input: no new query");
+
+        type_str(&mut line, "s");
+        ed.suggest(&line);
+        assert_eq!(shown(&ed), ["src/", "src/lib.rs ", "src/main.rs "]);
+        // Accepting a folder keeps suggesting inside it.
+        assert!(ed.menu_action(&Action::Complete, &mut line).is_some());
+        assert_eq!(line.text(), "see @src/");
+        ed.suggest(&line);
+        assert_eq!(shown(&ed), ["src/lib.rs ", "src/main.rs "]);
+        // Cycle and accept a file with Enter: the trailing space ends the mention.
+        ed.menu_action(&Action::MoveDown, &mut line);
+        ed.menu_action(&Action::Accept, &mut line);
+        assert_eq!(line.text(), "see @src/main.rs ");
+        ed.suggest(&line);
+        assert!(!ed.paint.menu.is_open());
+        // Deleting back into the mention suggests again.
+        assert!(line.delete_left());
+        ed.suggest(&line);
+        assert!(ed.paint.menu.is_open(), "reopens on backspace");
+    }
+
+    #[test]
+    fn esc_hides_until_the_next_edit() {
+        let mut ed = Editor::with_helper(Files);
+        let mut line = LineBuf::default();
+        type_str(&mut line, "@");
+        ed.suggest(&line);
+        ed.menu_action(&Action::Dismiss, &mut line);
+        assert!(!ed.paint.menu.is_open());
+        line.move_left();
+        line.move_right();
+        ed.suggest(&line);
+        assert!(!ed.paint.menu.is_open(), "cursor motion keeps it hidden");
+        type_str(&mut line, "R");
+        ed.suggest(&line);
+        assert_eq!(shown(&ed), ["README.md "]);
+        // Without suggestions, menu keys fall through to their usual meaning.
+        let mut line = LineBuf::default();
+        type_str(&mut line, "plain");
+        assert!(ed.menu_action(&Action::Accept, &mut line).is_none());
+    }
 }

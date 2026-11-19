@@ -5,7 +5,7 @@ use std::process::ExitCode;
 
 use usage_rs::{Args, Run};
 
-use input::Editor;
+use input::{Editor, Helper};
 
 /// Echo REPL options.
 #[derive(Args, Debug)]
@@ -57,7 +57,7 @@ impl Agent {
             }
         }
 
-        let mut editor = Editor::new();
+        let mut editor = Editor::with_helper(Mentions::default());
         if interactive {
             editor.set_placeholder("message");
         }
@@ -80,5 +80,47 @@ impl Agent {
             println!("{model}> {line}");
         }
         Ok(())
+    }
+}
+
+/// Suggestions shown for one `@` mention.
+const MENTION_LIMIT: usize = 50;
+
+/// `@path` mentions: files and folders from the work tree's git index, opened
+/// on the first `@`. Outside a git work tree there are no suggestions.
+#[derive(Debug, Default)]
+struct Mentions {
+    /// The listing (if there is a work tree), opened on the first `@`.
+    files: Option<find::Files>,
+    opened: bool,
+}
+
+impl Helper for Mentions {
+    fn suggest(&mut self, line: &str, cursor: usize, out: &mut Vec<String>) -> Option<usize> {
+        let before = &line[..cursor];
+        let word = before.rfind(char::is_whitespace).map_or(0, |i| {
+            i + before[i..].chars().next().map_or(1, char::len_utf8)
+        });
+        let query = before[word..].strip_prefix('@')?;
+        if !std::mem::replace(&mut self.opened, true) {
+            self.files = std::env::current_dir()
+                .ok()
+                .and_then(|dir| find::Files::open(&dir));
+        }
+        let files = self.files.as_mut()?;
+        if query.is_empty() {
+            // A new mention: pick up files git added or removed since.
+            files.refresh();
+        }
+        files.search(query, MENTION_LIMIT);
+        // Folders continue the mention; a file ends it with a space.
+        out.extend(files.hits().map(|p| {
+            if p.ends_with('/') {
+                p.to_owned()
+            } else {
+                format!("{p} ")
+            }
+        }));
+        Some(word + 1)
     }
 }

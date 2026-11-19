@@ -24,6 +24,7 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use super::buffer::{self, Dir, LineBuf};
 use super::display;
+use super::menu::{self, Menu};
 use crate::Helper;
 
 /// Default screen-row budget.
@@ -32,6 +33,7 @@ pub(crate) const DEFAULT_MAX_ROWS: usize = 8;
 const DIM: &str = "\x1b[2m";
 const PLACEHOLDER: &str = "\x1b[2;3m";
 const RESET: &str = "\x1b[0m";
+const REVERSE: &str = "\x1b[7m";
 
 /// Optional escape families. Basic cursor motion / erase (VT100) is always assumed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -225,6 +227,10 @@ pub(crate) struct Painter {
     done: bool,
     /// Layout cache: where each buffer row ends. Cleared when the width changes.
     rows: Vec<Pos>,
+    /// Suggestions painted under the input (not in the final frame).
+    pub(crate) menu: Menu,
+    /// The last frame painted suggestion rows below the input.
+    menu_shown: bool,
     scratch: String,
     frame: String,
 }
@@ -246,6 +252,8 @@ impl Painter {
             last: Pos::ORIGIN,
             done: false,
             rows: Vec::new(),
+            menu: Menu::new(),
+            menu_shown: false,
             scratch: String::new(),
             frame: String::new(),
         }
@@ -273,6 +281,7 @@ impl Painter {
         self.goal = None;
         self.last = Pos::ORIGIN;
         self.done = false;
+        self.menu.close();
         self.rows.clear();
         self.frame.clear();
         self.forget();
@@ -309,8 +318,19 @@ impl Painter {
         self.budget().saturating_sub(1).max(1)
     }
 
+    /// Input rows: what the suggestion rows leave of the height, up to `max_rows`.
     fn budget(&self) -> usize {
-        self.max_rows.min(self.height).max(1)
+        let free = self.height.saturating_sub(self.menu_rows());
+        self.max_rows.min(free).max(1)
+    }
+
+    /// Suggestion rows this frame shows (none in the final frame).
+    fn menu_rows(&self) -> usize {
+        if self.done {
+            return 0;
+        }
+        let n = self.menu.items.len().min(menu::MAX_ROWS);
+        n.min(self.height.saturating_sub(1))
     }
 
     /// Bring the layout cache up to date; returns the cursor's buffer row and its
@@ -484,8 +504,23 @@ impl Painter {
                 col: if k1 == n { row_end.col } else { width - 1 },
             };
         }
+        // Suggestions: one row each under the input, the selection in reverse
+        // video, clipped short of the last column so no row wraps.
+        let rows = self.menu_rows();
+        let room = width.saturating_sub(3);
+        for (item, selected) in self.menu.visible(rows) {
+            self.scratch.clear();
+            display::visible(item.trim_end(), &mut self.scratch);
+            let label = &self.scratch[..display::col_to_offset(&self.scratch, room)];
+            let (on, off) = if selected { (REVERSE, RESET) } else { ("", "") };
+            let _ = write!(f, "\r\n{on} {label} {off}");
+        }
+        self.menu_shown = rows > 0;
         self.frame = f;
-        self.cursor = self.last;
+        self.cursor = Pos {
+            row: self.last.row + rows,
+            col: self.last.col,
+        };
         self.wtop = wtop;
         self.shown = Some((wtop, wend));
         self.move_to(target);
@@ -550,6 +585,9 @@ impl Painter {
     /// Move below the region (e.g. before suspending); the next frame starts fresh there.
     pub(crate) fn leave(&mut self, suffix: &str) {
         self.move_to(self.last);
+        if std::mem::take(&mut self.menu_shown) {
+            self.frame.push_str("\x1b[J");
+        }
         self.frame.push_str(suffix);
         self.frame.push_str("\r\n");
         self.forget();
@@ -744,6 +782,32 @@ mod tests {
         p.mark_executed();
         assert!(p.frame().ends_with("\r\n\x1b]133;C\x07"), "{:?}", p.frame());
         assert_eq!(Caps::for_term(Some(OsStr::new("linux"))), Caps::PLAIN);
+    }
+
+    #[test]
+    fn suggestions_paint_below_and_clear_on_finish() {
+        let mut p = painter("> ", 20);
+        let mut line = LineBuf::new("@s", 2);
+        p.menu.items = vec!["src/".into(), "src/main.rs ".into()];
+        assert_eq!(
+            frame(&mut p, &mut line, Repaint::Full),
+            "\x1b[?25l\r\x1b[J> @s\r\n\x1b[7m src/ \x1b[0m\r\n src/main.rs \x1b[2A\x1b[5G\x1b[?25h"
+        );
+        // The cursor is back on the input row: the next frame climbs nothing.
+        assert!(frame(&mut p, &mut line, Repaint::Full).starts_with("\x1b[?25l\r\x1b[J"));
+        p.finish(&mut line, &(), "");
+        let f = p.frame().to_owned();
+        assert!(!f.contains("src/"), "final frame has no suggestions: {f:?}");
+        // Short terminal: suggestion rows leave at least one input row.
+        let mut p = session("> ", None, 8, Caps::PLAIN, 20);
+        p.begin("> ", Caps::PLAIN, (20, 2));
+        p.menu.items = vec!["a".into(), "b".into(), "c".into()];
+        let f = frame(&mut p, &mut line, Repaint::Full);
+        assert_eq!(
+            f.matches("\r\n").count(),
+            1,
+            "one suggestion row fits: {f:?}"
+        );
     }
 
     #[test]

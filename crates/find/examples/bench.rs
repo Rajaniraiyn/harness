@@ -1,0 +1,43 @@
+//! Time loading a work tree's git index and a typing session of queries.
+//!
+//! `cargo run --release -p find --example bench -- <dir> [query]`
+
+use std::path::PathBuf;
+use std::time::Instant;
+
+#[expect(clippy::print_stdout, reason = "benchmark report")]
+fn main() {
+    let mut args = std::env::args().skip(1);
+    let dir = args
+        .next()
+        .map_or_else(|| PathBuf::from("."), PathBuf::from);
+    let query = args.next().unwrap_or_else(|| "srcmain".to_owned());
+
+    let t = Instant::now();
+    let Some(mut files) = find::Files::open(&dir) else {
+        println!("no git index under {}", dir.display());
+        return;
+    };
+    println!("open: {:?} for {} candidates", t.elapsed(), files.len());
+
+    // Each prefix as if typed (first keystroke is a full scan, later ones
+    // narrow), then retyped from scratch (served by the recent-query cache).
+    for round in ["typed", "retyped"] {
+        let mut times = Vec::new();
+        for end in 1..=query.len() {
+            let t = Instant::now();
+            files.search(&query[..end], 50);
+            times.push(t.elapsed());
+        }
+        let total: std::time::Duration = times.iter().sum();
+        println!(
+            "{round} {query:?}: total {total:?}, first key {:?}, slowest {:?}",
+            times[0],
+            times.iter().max().copied().unwrap_or_default()
+        );
+    }
+    files.search(&query, 5);
+    for hit in files.hits() {
+        println!("  {hit}");
+    }
+}
