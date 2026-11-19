@@ -27,8 +27,7 @@
 //! the nearest deadline.
 
 use std::collections::VecDeque;
-use std::future::{Future, poll_fn};
-use std::pin::Pin;
+use std::future::poll_fn;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll, Waker};
@@ -41,7 +40,7 @@ use super::hpack::{self, Block};
 use super::inflate::{ACCEPT_ENCODING, Decoder as Inflate};
 use super::pool::IDLE_TIMEOUT;
 use super::stream::{Conn, MAX_BACKLOG, WRITE_WINDOW};
-use super::{Failed, Flow, PING_TIMEOUT};
+use super::{Failed, Flow, PING_TIMEOUT, Timer};
 use crate::error::{NetError, TimeoutPhase};
 use crate::platform::Prepared;
 use crate::reactor::ChunkSender;
@@ -1244,7 +1243,7 @@ async fn drive(h2: Arc<H2Conn>, mut io: Conn) {
         partial: None,
     };
     // Armed only while a deadline exists (see `State::deadline`).
-    let mut timer: Option<Pin<Box<rt::Sleep>>> = None;
+    let mut timer = Timer::default();
     let mut change = crate::network::OnChange::default();
     let end = poll_fn(|cx| {
         h2.driver.register(cx.waker());
@@ -1318,12 +1317,11 @@ async fn drive(h2: Arc<H2Conn>, mut io: Conn) {
                 Poll::Pending => {}
             }
             let Some(at) = next else {
-                timer = None;
+                timer = Timer::default();
                 return Poll::Pending;
             };
-            let t = timer.get_or_insert_with(|| Box::pin(rt::sleep_until(at)));
-            t.as_mut().reset(at);
-            if t.as_mut().poll(cx).is_pending() {
+            timer.reset(at);
+            if !timer.poll_expired(cx) {
                 return Poll::Pending;
             }
             if let Err(e) = h2.lock().expire(&h2, Instant::now()) {

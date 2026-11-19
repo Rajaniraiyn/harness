@@ -356,30 +356,47 @@ async fn cancellable<F: Future>(flow: &Flow, fut: F) -> Result<F::Output, NetErr
     .await
 }
 
-/// [`crate::Timeouts::idle`]: one `rt` timer per exchange, re-armed on each read.
-pub(super) struct IdleTimer {
-    idle: Option<Duration>,
-    sleep: Option<Pin<Box<rt::Sleep>>>,
-}
+/// Allocate the sleep on demand and keep just a pointer in the task state.
+#[derive(Default)]
+struct Timer(Option<Box<rt::Sleep>>);
 
-impl IdleTimer {
-    pub(super) fn new(idle: Option<Duration>) -> Self {
-        Self { idle, sleep: None }
-    }
-
-    fn arm(&mut self) {
-        let Some(d) = self.idle else { return };
-        let at = Instant::now() + d;
-        match &mut self.sleep {
-            Some(s) => s.as_mut().reset(at),
-            None => self.sleep = Some(Box::pin(rt::sleep_until(at))),
+impl Timer {
+    fn reset(&mut self, at: Instant) {
+        match &mut self.0 {
+            Some(sleep) => sleep.reset(at),
+            None => self.0 = Some(Box::new(rt::sleep_until(at))),
         }
     }
 
     fn poll_expired(&mut self, cx: &mut Context<'_>) -> bool {
-        self.sleep
-            .as_mut()
-            .is_some_and(|s| s.as_mut().poll(cx).is_ready())
+        self.0
+            .as_deref_mut()
+            .is_some_and(|sleep| Pin::new(sleep).poll(cx).is_ready())
+    }
+}
+
+/// [`crate::Timeouts::idle`]: one timer per exchange, reset on each read.
+pub(super) struct IdleTimer {
+    idle: Option<Duration>,
+    timer: Timer,
+}
+
+impl IdleTimer {
+    pub(super) fn new(idle: Option<Duration>) -> Self {
+        Self {
+            idle,
+            timer: Timer::default(),
+        }
+    }
+
+    fn arm(&mut self) {
+        if let Some(d) = self.idle {
+            self.timer.reset(Instant::now() + d);
+        }
+    }
+
+    fn poll_expired(&mut self, cx: &mut Context<'_>) -> bool {
+        self.timer.poll_expired(cx)
     }
 }
 

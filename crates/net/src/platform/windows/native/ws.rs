@@ -21,8 +21,7 @@
 //! off the receive buffer without a copy.
 
 use std::collections::VecDeque;
-use std::future::{Future, poll_fn};
-use std::pin::Pin;
+use std::future::poll_fn;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll, Waker};
 use std::time::Instant;
@@ -33,7 +32,7 @@ use windows_sys::Win32::Security::Cryptography as cr;
 
 use super::auth::base64;
 use super::stream::{Conn, MAX_BACKLOG};
-use super::{AT_RISK, Flow, IdleTimer, Logon, PING_TIMEOUT, Shared, h1, send_and_read_head};
+use super::{AT_RISK, Flow, IdleTimer, Logon, PING_TIMEOUT, Shared, Timer, h1, send_and_read_head};
 use crate::error::{NetError, TimeoutPhase};
 use crate::platform::Prepared;
 use crate::policy;
@@ -610,7 +609,7 @@ impl NativeWebSocket {
             ws: self,
             waker: None,
         };
-        let mut timer: Option<Pin<Box<rt::Sleep>>> = None;
+        let mut timer = Timer::default();
         poll_fn(|cx| {
             let mut probe = None;
             let r = self.with(|s| {
@@ -633,9 +632,8 @@ impl NativeWebSocket {
             });
             let r = match (r, probe) {
                 (Poll::Pending, Some(at)) => {
-                    let t = timer.get_or_insert_with(|| Box::pin(rt::sleep_until(at)));
-                    t.as_mut().reset(at);
-                    if t.as_mut().poll(cx).is_ready() {
+                    timer.reset(at);
+                    if timer.poll_expired(cx) {
                         // Unanswered: the peer (or the path to it) is gone.
                         self.with(|s| match s.probe {
                             Some(p) if p == at => {

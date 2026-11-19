@@ -12,7 +12,6 @@ use std::io;
 use std::mem::{MaybeUninit, size_of};
 use std::net::{IpAddr, SocketAddr};
 use std::os::windows::io::{AsRawSocket, FromRawSocket, OwnedSocket, RawSocket};
-use std::pin::Pin;
 use std::ptr::{null, null_mut};
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
@@ -25,6 +24,7 @@ use windows_sys::Win32::Networking::WinSock as ws;
 use windows_sys::Win32::System::IO::OVERLAPPED;
 
 use super::super::ffi::wide;
+use super::Timer;
 use crate::error::NetError;
 
 /// RFC 8305 §5 "Connection Attempt Delay".
@@ -405,7 +405,7 @@ async fn connect_any(addrs: Vec<SocketAddr>) -> Result<Socket, NetError> {
     let mut next = 0;
     let mut last: Option<io::Error> = None;
     // Only allocated when a second address may be raced.
-    let mut stagger: Option<Pin<Box<rt::Sleep>>> = None;
+    let mut stagger = Timer::default();
     poll_fn(|cx| {
         loop {
             let mut i = 0;
@@ -419,11 +419,7 @@ async fn connect_any(addrs: Vec<SocketAddr>) -> Result<Socket, NetError> {
                     Poll::Pending => i += 1,
                 }
             }
-            let start_now = next < addrs.len()
-                && (pending.is_empty()
-                    || stagger
-                        .as_mut()
-                        .is_some_and(|s| s.as_mut().poll(cx).is_ready()));
+            let start_now = next < addrs.len() && (pending.is_empty() || stagger.poll_expired(cx));
             if start_now {
                 match Attempt::start(&addrs[next]) {
                     Ok(a) => pending.push(a),
@@ -431,11 +427,7 @@ async fn connect_any(addrs: Vec<SocketAddr>) -> Result<Socket, NetError> {
                 }
                 next += 1;
                 if next < addrs.len() {
-                    let at = std::time::Instant::now() + ATTEMPT_DELAY;
-                    match &mut stagger {
-                        Some(s) => s.as_mut().reset(at),
-                        None => stagger = Some(Box::pin(rt::sleep_until(at))),
-                    }
+                    stagger.reset(std::time::Instant::now() + ATTEMPT_DELAY);
                 }
                 continue;
             }

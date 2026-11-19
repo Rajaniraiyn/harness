@@ -19,14 +19,14 @@
 //!
 //! [`ClientOptions::max_connections_per_host`]: crate::ClientOptions::max_connections_per_host
 
-use std::future::{Future, poll_fn};
+use std::future::poll_fn;
 use std::num::NonZeroUsize;
-use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use super::super::Origin;
+use super::Timer;
 use super::h2::H2Conn;
 use super::stream::Conn;
 use super::tls::Alpn;
@@ -436,7 +436,7 @@ impl Pool {
 /// socket's readiness, the oldest expiry or a network change. Holds the
 /// pool weakly.
 async fn watch(pool: Weak<Pool>) {
-    let mut timer: Option<Pin<Box<rt::Sleep>>> = None;
+    let mut timer = Timer::default();
     let mut change = crate::network::OnChange::default();
     poll_fn(|cx| {
         loop {
@@ -444,9 +444,8 @@ async fn watch(pool: Weak<Pool>) {
             let Some(at) = pool.upgrade().and_then(|p| p.scan(cx)) else {
                 return Poll::Ready(());
             };
-            let t = timer.get_or_insert_with(|| Box::pin(rt::sleep_until(at)));
-            t.as_mut().reset(at);
-            if t.as_mut().poll(cx).is_pending() {
+            timer.reset(at);
+            if !timer.poll_expired(cx) {
                 return Poll::Pending;
             }
         }
