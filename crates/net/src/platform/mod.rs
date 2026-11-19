@@ -46,15 +46,15 @@
 //! | Policy | Apple | WinHTTP | curl | Android |
 //! |---|---|---|---|---|
 //! | `timeouts.total` | core `rt` timer on the exchange (fires unpolled, cancels) | core | core | core |
-//! | `timeouts.connect` | — (no connect-phase knob) | resolve + connect timeouts | `CONNECTTIMEOUT_MS` | `setConnectTimeout` (fallback only) |
-//! | `timeouts.idle` | `timeoutInterval` | `rt` timer per receive wait (`WinHTTP`'s own timeouts tick at 4 s), send timeout for the handshake | `LOW_SPEED_*` (< 1 B/s for the period) | `setReadTimeout` (fallback only) |
+//! | `timeouts.connect` | — (no connect-phase knob) | `rt` timer until the request head is written (resolve, proxy, TCP, TLS, a free connection; `WinHTTP` can leave a request on a closing kept-alive connection unreported) | `CONNECTTIMEOUT_MS` | `setConnectTimeout` (fallback only) |
+//! | `timeouts.idle` | `timeoutInterval` | `rt` timer per receive wait (`WinHTTP`'s own timeouts tick at 4 s), also the send timeout for the handshake | `LOW_SPEED_*` (< 1 B/s for the period) | `setReadTimeout` (fallback only) |
 //!
 //! Timeouts: `total` is the portable guarantee (identical everywhere, from
 //! `send` until the body ends). `connect` and `idle` are native
 //! approximations of "handshake" and "no progress" (`connect: None` =
 //! [`DEFAULT_CONNECT`], 60 s, resolved once by the core; Apple has no
-//! connect phase to bound; `idle: None` = no limit everywhere). WinHTTP also counts the TLS handshake, the whole upload and the
-//! whole response head (not just the gap between its bytes) against `idle`,
+//! connect phase to bound; `idle: None` = no limit everywhere). WinHTTP also counts the TLS handshake (within `connect`), the whole
+//! upload and the whole response head (not just the gap between its bytes) against `idle`,
 //! and reports a send timeout on an established connection as `Idle`, not
 //! `Connect`; curl measures `idle` as a speed below 1 byte/s over the period.
 //!

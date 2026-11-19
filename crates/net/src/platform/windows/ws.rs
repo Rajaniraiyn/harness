@@ -25,6 +25,7 @@
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::future::poll_fn;
+use std::pin::pin;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering, fence};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -135,6 +136,9 @@ pub(super) struct WsShared {
     aborted: AtomicBool,
     /// [`PlatformWebSocket`] dropped: tear down once the send slot is free.
     dropped: AtomicBool,
+    /// The upgrade request is written (`SENDREQUEST_COMPLETE`): the connect
+    /// phase is over.
+    sent: AtomicBool,
     /// Pending receive-pump requests (trampoline: one pumper at a time).
     recv_pumps: AtomicUsize,
     state: Mutex<WsState>,
@@ -207,6 +211,7 @@ pub(super) async fn connect(
         connect_tx,
         aborted: AtomicBool::new(false),
         dropped: AtomicBool::new(false),
+        sent: AtomicBool::new(false),
         recv_pumps: AtomicUsize::new(0),
         state: Mutex::new(WsState {
             send: SendOp::Idle,
@@ -250,7 +255,17 @@ pub(super) async fn connect(
     if let Some(Err(code)) = sent {
         shared.fail_upgrade(ffi::map_error("WinHttpSendRequest", code));
     }
-    finished(connect_rx).await?;
+    // The connect deadline holds until the upgrade request is written, as
+    // for a request (`transfer`): `WinHTTP` can take one onto a kept-alive
+    // connection the server is closing and never report on it.
+    let mut done = pin!(finished(connect_rx));
+    match rt::timeout(req.timeouts.connect, done.as_mut()).await {
+        Ok(r) => r?,
+        Err(_) if !shared.sent.load(Ordering::Acquire) => {
+            return Err(NetError::timeout(crate::TimeoutPhase::Connect));
+        }
+        Err(_) => done.await?,
+    }
     guard.disarm();
     Ok(PlatformWebSocket { shared })
 }
@@ -289,6 +304,7 @@ impl WsShared {
     }
 
     fn on_upgrade_sent(&self) {
+        self.sent.store(true, Ordering::Release);
         // SAFETY: valid request handle.
         let rc = self
             .upgrade

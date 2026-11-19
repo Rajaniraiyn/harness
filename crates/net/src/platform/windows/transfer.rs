@@ -21,17 +21,28 @@
 //! measured too (13x fewer chunks, plaintext +4%, TLS -7%, SSE -10%) and is
 //! not done.
 //!
-//! Idle timeout: `WinHTTP` checks its receive timeouts on a coarse internal
-//! tick (measured on loopback: any timeout up to 4 s fires after 4 s, 5 s
-//! after 8 s), so the transfer owns every receive wait with one `rt` timer
-//! ([`Idle`]): armed when the request head is written (`REQUEST_SENT`),
-//! pushed back by each issued read, dropped while the consumer holds the
-//! body paused (no network wait is outstanding) and at the end. No idle
-//! timeout, no timer. The request body counts as one write, as with
-//! `WinHTTP`'s own timeouts (measured: a steady upload longer than the idle
-//! timeout fails either way): `WinHTTP` reports no upload progress (the
-//! body's `REQUEST_SENT` and `SENDREQUEST_COMPLETE` both wait for the
-//! response).
+//! Deadlines: the transfer owns both phases with one `rt` timer
+//! ([`Deadline`]), because `WinHTTP`'s own timers do not hold:
+//! - Connect (resolve, proxy, TCP, TLS, a free connection: everything before
+//!   the request head is written). `WinHTTP` can accept a request that met a
+//!   kept-alive connection the server was closing and then never report on
+//!   it (measured: about 1 in 4,000 sends landing on the server's close, no
+//!   notification of any kind for 90 s, whatever `WinHTTP`'s own timeouts;
+//!   reproduced without this crate). Armed when `WinHttpSendRequest` returns
+//!   unless the head is already written (a reused connection writes inline,
+//!   so no timer). Expiry fails with `Timeout { Connect }`: `WinHTTP`'s
+//!   silence does not prove the request never reached the server, so it is
+//!   not resent ([`policy::resend`] is about observed closes).
+//! - Idle. `WinHTTP` checks its receive timeouts on a coarse internal tick
+//!   (measured on loopback: any timeout up to 4 s fires after 4 s, 5 s after
+//!   8 s). Armed when the request head is written (`REQUEST_SENT`), pushed
+//!   back by each issued read, dropped while the consumer holds the body
+//!   paused (no network wait is outstanding) and at the end. No idle
+//!   timeout, no timer from there. The request body counts as one write,
+//!   as with `WinHTTP`'s own timeouts (measured: a steady upload longer than
+//!   the idle timeout fails either way): `WinHTTP` reports no upload
+//!   progress (the body's `REQUEST_SENT` and `SENDREQUEST_COMPLETE` both
+//!   wait for the response).
 //!
 //! Hot path per body chunk: one uncontended lock on the read buffer when the
 //! read is issued and one when it completes; flow and phase are atomics.
@@ -82,6 +93,8 @@ const BUSY: u8 = 1 << 3;
 /// The request opened a connection (`CONNECTED_TO_SERVER`); without it,
 /// `WinHTTP` reused a kept-alive one.
 const FRESH: u8 = 1 << 4;
+/// The request head is written (`REQUEST_SENT`): the connect phase is over.
+const SENT: u8 = 1 << 5;
 
 pub(super) struct Transfer {
     /// Request handle (closed once, via the gate).
@@ -105,7 +118,11 @@ pub(super) struct Transfer {
     pumps: AtomicUsize,
     /// The request again, until a response byte arrives ([`policy::resend`]).
     resend: Mutex<Option<Resend>>,
-    idle: Option<Idle>,
+    /// [`crate::Timeouts::connect`], resolved.
+    connect: Duration,
+    /// [`crate::Timeouts::idle`].
+    idle: Option<Duration>,
+    deadline: Deadline,
 }
 
 /// What a resend needs; `attempt` counts the sends so far.
@@ -115,16 +132,15 @@ struct Resend {
     attempt: u8,
 }
 
-/// The idle deadline ([`crate::Timeouts::idle`]). The timer holds only a
-/// `Weak` to the transfer, so it never keeps one alive.
-struct Idle {
-    after: Duration,
+/// The current phase's deadline (connect until [`SENT`], then idle). The
+/// timer holds only a `Weak` to the transfer, so it never keeps one alive.
+struct Deadline {
     sleep: Mutex<Option<rt::Sleep>>,
     waker: Waker,
 }
 
-impl Idle {
-    /// A timer for `at`, registered to wake [`Transfer::on_idle_timer`].
+impl Deadline {
+    /// A timer for `at`, registered to wake [`Transfer::on_deadline`].
     fn register(&self, at: Instant) -> rt::Sleep {
         let mut sleep = rt::sleep_until(at);
         // Pending (the deadline is ahead): the poll registers it.
@@ -133,16 +149,16 @@ impl Idle {
     }
 }
 
-struct IdleWake(Weak<Transfer>);
+struct DeadlineWake(Weak<Transfer>);
 
-impl Wake for IdleWake {
+impl Wake for DeadlineWake {
     fn wake(self: Arc<Self>) {
         self.wake_by_ref();
     }
 
     fn wake_by_ref(self: &Arc<Self>) {
         if let Some(ctx) = self.0.upgrade() {
-            ctx.on_idle_timer();
+            ctx.on_deadline();
         }
     }
 }
@@ -187,7 +203,7 @@ fn open(
         strip_origin,
     } = opened;
 
-    let idle = req.timeouts.idle;
+    let timeouts = req.timeouts;
     let ctx = Arc::new_cyclic(|weak| Transfer {
         gate: Gate::new(request),
         session: (connect, Arc::clone(session)),
@@ -204,11 +220,12 @@ fn open(
             options: Arc::clone(options),
             attempt,
         })),
-        idle: idle.map(|after| Idle {
-            after,
+        connect: timeouts.connect,
+        idle: timeouts.idle,
+        deadline: Deadline {
             sleep: Mutex::new(None),
-            waker: Waker::from(Arc::new(IdleWake(Weak::clone(weak)))),
-        }),
+            waker: Waker::from(Arc::new(DeadlineWake(Weak::clone(weak)))),
+        },
     });
     #[cfg(test)]
     super::LIVE_TRANSFERS.fetch_add(1, Ordering::SeqCst);
@@ -235,8 +252,9 @@ fn open(
             wh::WinHttpSendRequest(h, ptr::null(), 0, body_ptr, body_len, body_len, lent)
         })
     });
-    if let Some(Err(code)) = sent {
-        ctx.fail(ffi::map_error("WinHttpSendRequest", code));
+    match sent {
+        Some(Err(code)) => ctx.fail(ffi::map_error("WinHttpSendRequest", code)),
+        _ => ctx.arm_connect(),
     }
     Ok(())
 }
@@ -267,47 +285,74 @@ impl Transfer {
     fn mark_done(&self) -> bool {
         let won = self.flags.fetch_or(DONE, Ordering::AcqRel) & DONE == 0;
         if won {
-            self.disarm_idle();
+            self.disarm();
         }
         won
     }
 
-    /// (Re)start the idle deadline: a network wait begins now. Pushing it
-    /// back is a store; the timer re-checks when its old deadline passes.
-    fn arm_idle(&self) {
-        let Some(idle) = &self.idle else { return };
-        if self.flags.load(Ordering::Acquire) & DONE != 0 {
+    /// Set the deadline of `phase` (`0` connect, [`SENT`] idle) `after` from
+    /// now (`None`: no timer); a stale phase is ignored. Pushing it back
+    /// is a store; the timer re-checks when its old deadline passes. Under
+    /// the slot lock, so a phase change ([`SENT`]) seen by one caller is
+    /// seen by the next.
+    fn arm(&self, phase: u8, after: Option<Duration>) {
+        let mut slot = crate::util::lock(&self.deadline.sleep);
+        let f = self.flags.load(Ordering::Acquire);
+        if f & DONE != 0 || f & SENT != phase {
             return;
         }
-        let at = Instant::now() + idle.after;
-        let mut slot = crate::util::lock(&idle.sleep);
+        let Some(after) = after else {
+            *slot = None;
+            return;
+        };
+        let at = Instant::now() + after;
         match &mut *slot {
             Some(sleep) if !sleep.is_elapsed() => sleep.reset(at),
             // None, or fired (no longer registered).
-            _ => *slot = Some(idle.register(at)),
+            _ => *slot = Some(self.deadline.register(at)),
+        }
+    }
+
+    /// `WinHttpSendRequest` returned: the connect phase runs until the
+    /// head is written (already, for a reused connection: no timer).
+    fn arm_connect(&self) {
+        self.arm(0, Some(self.connect));
+    }
+
+    /// (Re)start the idle deadline: a network wait begins now.
+    fn arm_idle(&self) {
+        self.arm(SENT, self.idle);
+    }
+
+    /// The request head is written: idle replaces connect.
+    fn on_sent(&self) {
+        if self.flags.fetch_or(SENT, Ordering::AcqRel) & SENT == 0 {
+            self.arm_idle();
         }
     }
 
     /// No network wait outstanding (paused, or done): no timer.
-    fn disarm_idle(&self) {
-        if let Some(idle) = &self.idle {
-            drop(crate::util::lock(&idle.sleep).take());
-        }
+    fn disarm(&self) {
+        drop(crate::util::lock(&self.deadline.sleep).take());
     }
 
-    /// The idle timer fired: fail if the deadline really passed (it may
-    /// have been pushed back since; then the poll re-registers it).
-    fn on_idle_timer(&self) {
-        let Some(idle) = &self.idle else { return };
-        let expired = crate::util::lock(&idle.sleep)
+    /// The timer fired: fail if the deadline really passed (it may have
+    /// been pushed back since; then the poll re-registers it).
+    fn on_deadline(&self) {
+        let expired = crate::util::lock(&self.deadline.sleep)
             .as_mut()
             .is_some_and(|sleep| {
                 Pin::new(sleep)
-                    .poll(&mut Context::from_waker(&idle.waker))
+                    .poll(&mut Context::from_waker(&self.deadline.waker))
                     .is_ready()
             });
         if expired {
-            self.fail(NetError::timeout(TimeoutPhase::Idle));
+            let phase = if self.flags.load(Ordering::Acquire) & SENT == 0 {
+                TimeoutPhase::Connect
+            } else {
+                TimeoutPhase::Idle
+            };
+            self.fail(NetError::timeout(phase));
         }
     }
 
@@ -374,6 +419,8 @@ impl Transfer {
     }
 
     fn on_send_complete(&self) {
+        // Implies the head went out, should REQUEST_SENT not be reported.
+        self.on_sent();
         // SAFETY: valid request handle.
         let rc = self
             .gate
@@ -444,7 +491,7 @@ impl Transfer {
             Ok(_) => self.arm_idle(),
             // Paused or done with nothing in flight: no network wait. Only
             // the pumper sets BUSY, so this cannot race a new read.
-            Err(f) if f & (READING | BUSY) == READING => return self.disarm_idle(),
+            Err(f) if f & (READING | BUSY) == READING => return self.disarm(),
             Err(_) => return,
         }
         let rc = self.gate.call(|h| {
@@ -540,7 +587,7 @@ unsafe extern "system" fn callback(
     let ctx = unsafe { ffi::borrow::<Transfer>(context) };
     let handled = rt::os_callback(|| match status {
         // The head is written: from here we wait to receive.
-        wh::WINHTTP_CALLBACK_STATUS_REQUEST_SENT => ctx.arm_idle(),
+        wh::WINHTTP_CALLBACK_STATUS_REQUEST_SENT => ctx.on_sent(),
         wh::WINHTTP_CALLBACK_STATUS_CONNECTED_TO_SERVER => {
             ctx.flags.fetch_or(FRESH, Ordering::AcqRel);
         }

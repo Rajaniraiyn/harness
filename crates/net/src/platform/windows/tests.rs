@@ -1249,31 +1249,51 @@ fn closing_server(close: Close) -> (u16, Arc<Mutex<Vec<String>>>) {
 /// once and is processed once; a fresh connection cut mid-upload is not
 /// resent; a reused connection dropped after the server read the whole
 /// request is resent (Chromium's accepted trade-off: processed twice).
+/// `WinHTTP` may also leave a request on the closing connection unreported:
+/// that one ends `Timeout { Connect }` and is never processed.
 #[test]
 fn resend_only_after_a_stale_keepalive() {
     let _g = serial();
-    let c = loopback();
+    let c = builder()
+        .proxy(crate::ProxyOptions::None)
+        .connect_timeout(Duration::from_secs(2))
+        .timeout(Duration::from_secs(30))
+        .build()
+        .expect("client");
     let upload = |port: u16, path: &str, len: usize| {
         Request::post(format!("http://127.0.0.1:{port}{path}")).body(vec![b'x'; len])
     };
     let send = |req: Request| block_on(async { c.send(req).await?.bytes().await });
+    // `true` answered, `false` lost by WinHTTP (see `transfer`'s deadlines).
+    let answered = |r: Result<Bytes, NetError>, what: &str| match r {
+        Ok(b) if b == b"ok"[..] => true,
+        #[cfg(not(feature = "winsock-transport"))]
+        Err(NetError::Timeout {
+            phase: TimeoutPhase::Connect,
+        }) => false,
+        r => panic!("{what}: {r:?}"),
+    };
     let (port, log) = closing_server(Close::Stale(5));
+    let mut want = Vec::new();
     for i in 0..40u64 {
-        let r = send(upload(port, &format!("/p{i}"), 64));
-        assert_eq!(r.as_deref(), Ok(&b"ok"[..]), "turn {i}");
+        let path = format!("/p{i}");
+        if answered(send(upload(port, &path, 64)), &path) {
+            want.push(format!("POST {path}"));
+        }
         // Land the next request around the server's close.
         std::thread::sleep(Duration::from_micros(4_000 + 500 * (i % 4)));
     }
-    let want: Vec<_> = (0..40).map(|i| format!("POST /p{i}")).collect();
+    assert!(want.len() >= 38, "WinHTTP losses are rare: {want:?}");
     assert_eq!(
         *crate::util::lock(&log),
         want,
-        "each processed exactly once"
+        "each answered one processed exactly once"
     );
 
     // Several pooled connections closing together: a resend can meet
     // another stale one, and goes again.
     let (port, log) = closing_server(Close::Stale(5));
+    let mut n = 0;
     for i in 0..10u64 {
         let burst = (0..4).map(|j| {
             let c = &c;
@@ -1285,17 +1305,20 @@ fn resend_only_after_a_stale_keepalive() {
             }
         });
         for r in block_on(futures_util::future::join_all(burst)) {
-            assert_eq!(r.as_deref(), Ok(&b"ok"[..]), "burst {i}");
+            n += usize::from(answered(r, &format!("burst {i}")));
         }
         std::thread::sleep(Duration::from_micros(4_000 + 500 * (i % 4)));
-        assert_eq!(
-            send(upload(port, &format!("/n{i}"), 64)).as_deref(),
-            Ok(&b"ok"[..]),
-            "after burst {i}"
-        );
+        n += usize::from(answered(
+            send(upload(port, &format!("/n{i}"), 64)),
+            &format!("after burst {i}"),
+        ));
     }
     let seen = crate::util::lock(&log).clone();
-    assert_eq!(seen.len(), 50, "each processed exactly once: {seen:?}");
+    assert_eq!(
+        seen.len(),
+        n,
+        "each answered one processed exactly once: {seen:?}"
+    );
 
     let (port, log) = closing_server(Close::MidUpload);
     let r = block_on(c.send(upload(port, "/up", 8 << 20)));
@@ -1309,5 +1332,108 @@ fn resend_only_after_a_stale_keepalive() {
         *crate::util::lock(&log),
         ["POST /a", "POST /b", "POST /b"],
         "reused, nothing answered: resent"
+    );
+}
+
+/// The connect deadline holds until the request head is written, on time:
+/// a TLS handshake the server never answers fails `Connect` (WinHTTP's own
+/// timers leave it waiting: idle is unset), and a response slower than the
+/// connect deadline is not cut once the head is out.
+#[test]
+fn connect_deadline_until_the_head_is_written() {
+    let _g = serial();
+    let c = builder()
+        .proxy(crate::ProxyOptions::None)
+        .connect_timeout(Duration::from_millis(500))
+        .timeout(Duration::from_secs(20))
+        .build()
+        .expect("client");
+    let silent = loopback_server(|mut conn| {
+        let _ = conn.read(&mut [0u8; 4096]);
+        std::thread::sleep(Duration::from_secs(10));
+    });
+    let t0 = Instant::now();
+    let r = block_on(c.send(Request::get(format!("https://127.0.0.1:{silent}/"))));
+    let took = t0.elapsed();
+    assert_eq!(
+        r.err(),
+        Some(NetError::Timeout {
+            phase: TimeoutPhase::Connect
+        })
+    );
+    assert!(took < Duration::from_millis(1_500), "{took:?}");
+    // The WebSocket upgrade too.
+    let t0 = Instant::now();
+    let r = block_on(c.connect_ws(Request::get(format!("wss://127.0.0.1:{silent}/"))));
+    let took = t0.elapsed();
+    assert_eq!(
+        r.err(),
+        Some(NetError::Timeout {
+            phase: TimeoutPhase::Connect
+        })
+    );
+    assert!(took < Duration::from_millis(1_500), "{took:?}");
+
+    let slow = loopback_server(|mut conn| {
+        if read_head(&mut conn).is_some() {
+            std::thread::sleep(Duration::from_millis(1_200));
+            let _ = conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+        }
+    });
+    let r = block_on(async {
+        c.send(Request::get(format!("http://127.0.0.1:{slow}/")))
+            .await?
+            .bytes()
+            .await
+    });
+    assert_eq!(r.as_deref(), Ok(&b"ok"[..]));
+    wait_zero(&LIVE_TRANSFERS, "transfers");
+}
+
+/// `WinHTTP` can accept a request that met a kept-alive connection the
+/// server was closing and never report on it again (about 1 in 4,000 such
+/// races here, reproduced without this crate). The connect deadline bounds
+/// it: every request ends `Ok` or `Timeout { Connect }`, none runs into the
+/// total timeout. Slow and timing-dependent, so not in the default run.
+#[test]
+#[ignore = "stress: 12,000 requests against closing keep-alive connections"]
+fn stale_keepalive_race_is_bounded() {
+    let c = Arc::new(
+        builder()
+            .proxy(crate::ProxyOptions::None)
+            .connect_timeout(Duration::from_secs(1))
+            .timeout(Duration::from_secs(5))
+            .build()
+            .expect("client"),
+    );
+    let stuck = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let threads: Vec<_> = (0..8u64)
+        .map(|t| {
+            let (c, stuck) = (Arc::clone(&c), Arc::clone(&stuck));
+            std::thread::spawn(move || {
+                let (port, _log) = closing_server(Close::Stale(5));
+                for i in 0..1_500u64 {
+                    let req = Request::post(format!("http://127.0.0.1:{port}/t{t}-{i}"))
+                        .body(vec![b'x'; 64]);
+                    match block_on(async { c.send(req).await?.bytes().await }) {
+                        Ok(_) => {}
+                        Err(NetError::Timeout {
+                            phase: TimeoutPhase::Connect,
+                        }) => {
+                            stuck.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Err(e) => panic!("thread {t} turn {i}: {e:?}"),
+                    }
+                    std::thread::sleep(Duration::from_micros(4_000 + 500 * (i % 4)));
+                }
+            })
+        })
+        .collect();
+    for t in threads {
+        t.join().expect("thread");
+    }
+    eprintln!(
+        "{} of 12000 bounded by the connect deadline",
+        stuck.load(Ordering::Relaxed)
     );
 }

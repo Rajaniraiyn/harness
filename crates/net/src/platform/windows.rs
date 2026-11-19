@@ -13,7 +13,7 @@
 //!
 //! Policy mapping (see `platform/mod.rs`): system proxies →
 //! `WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY` (per URL, `WinHTTP`'s own PAC /
-//! WPAD and failover); connect / idle timeouts → `WinHttpSetTimeouts` plus an `rt` timer for receive waits (idle
+//! WPAD and failover); connect / idle timeouts → `WinHttpSetTimeouts` plus one `rt` timer per transfer, for the connect phase and receive waits (idle
 //! `None` = infinite, so quiet streams survive); redirects →
 //! `MAX_HTTP_AUTOMATIC_REDIRECTS` / `REDIRECT_POLICY` (`WinHTTP` rewrites
 //! methods like browsers, but forwards credentials cross-origin, so the
