@@ -192,10 +192,7 @@ impl LineBuf {
 
     /// Replace `text[start..cursor]` with `with` (completion); cursor lands after it.
     pub(crate) fn replace_before_cursor(&mut self, start: usize, with: &str) {
-        let mut start = start.min(self.cursor);
-        while !self.text.is_char_boundary(start) {
-            start -= 1;
-        }
+        let start = self.text.floor_char_boundary(start.min(self.cursor));
         self.splice(start..self.cursor, with);
     }
 
@@ -325,15 +322,18 @@ pub(crate) fn line_end(s: &str, cur: usize) -> usize {
     memchr(b'\n', &s.as_bytes()[cur..]).map_or(s.len(), |i| cur + i)
 }
 
+/// Byte ranges of the rows of `s` (without their `\n`).
+pub(crate) fn row_ranges(s: &str) -> impl Iterator<Item = Range<usize>> + '_ {
+    s.split('\n').scan(0, |start, row| {
+        let r = *start..*start + row.len();
+        *start = r.end + 1;
+        Some(r)
+    })
+}
+
 /// Byte range of row `i` (without its `\n`); empty at the end past the last row.
 pub(crate) fn row_range(s: &str, i: usize) -> Range<usize> {
-    let start = match i.checked_sub(1) {
-        None => 0,
-        Some(n) => memchr_iter(b'\n', s.as_bytes())
-            .nth(n)
-            .map_or(s.len(), |p| p + 1),
-    };
-    start..line_end(s, start)
+    row_ranges(s).nth(i).unwrap_or(s.len()..s.len())
 }
 
 fn is_word(c: char) -> bool {
@@ -348,25 +348,32 @@ fn char_at(s: &str, cur: usize) -> Option<char> {
     s[cur..].chars().next()
 }
 
-fn prev_word(s: &str, mut cur: usize) -> usize {
-    while cur > 0 && char_before(s, cur).is_some_and(|c| !is_word(c)) {
-        cur = prev_grapheme(s, cur);
-    }
-    while cur > 0 && char_before(s, cur).is_some_and(is_word) {
+fn not_word(c: char) -> bool {
+    !is_word(c)
+}
+
+/// Back from `cur` over the graphemes whose last character is `class`.
+fn back_over(s: &str, mut cur: usize, class: fn(char) -> bool) -> usize {
+    while char_before(s, cur).is_some_and(class) {
         cur = prev_grapheme(s, cur);
     }
     cur
 }
 
-fn next_word(s: &str, mut cur: usize) -> usize {
-    let len = s.len();
-    while cur < len && char_at(s, cur).is_some_and(|c| !is_word(c)) {
-        cur = next_grapheme(s, cur);
-    }
-    while cur < len && char_at(s, cur).is_some_and(is_word) {
+/// On from `cur` over the graphemes whose first character is `class`.
+fn on_over(s: &str, mut cur: usize, class: fn(char) -> bool) -> usize {
+    while char_at(s, cur).is_some_and(class) {
         cur = next_grapheme(s, cur);
     }
     cur
+}
+
+fn prev_word(s: &str, cur: usize) -> usize {
+    back_over(s, back_over(s, cur, not_word), is_word)
+}
+
+fn next_word(s: &str, cur: usize) -> usize {
+    on_over(s, on_over(s, cur, not_word), is_word)
 }
 
 #[cfg(any(test, kani))]
