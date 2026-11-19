@@ -128,10 +128,11 @@ use state::{ABORT, COMPLETE, JOIN, RUNNING, SCHEDULED, phase};
 /// here instead of unwinding into the OS (a non-unwinding ABI) or killing the
 /// shared thread that delivers every other notification. The panic hook has
 /// already reported it, and there is no caller to hand it to. Costs nothing
-/// unless something panics (release builds abort on panic anyway).
+/// unless something panics (release builds abort on panic anyway). Returns
+/// `false` if `f` panicked.
 #[inline]
-pub(crate) fn contain(f: impl FnOnce()) {
-    let _ = panic::catch_unwind(AssertUnwindSafe(f));
+pub(crate) fn contain(f: impl FnOnce()) -> bool {
+    panic::catch_unwind(AssertUnwindSafe(f)).is_ok()
 }
 
 /// Where a task goes when it becomes runnable.
@@ -665,19 +666,12 @@ fn turn(task: Runnable, pool: Option<&dyn WorkerPool>) {
         slot.set(Slot::Empty);
         POOL.set(pool);
         let end = EndTurn(slot);
-        let mut task = task;
-        let mut left = TURN_BUDGET;
-        let rest = loop {
+        // Each run hands over the slot's task, if any; one still there after
+        // the budget is the rest.
+        let rest = (0..TURN_BUDGET).try_fold(task, |task, _| {
             task.run();
-            let Some(next) = take_slot(slot) else {
-                break None;
-            };
-            task = next;
-            left -= 1;
-            if left == 0 {
-                break Some(task);
-            }
-        };
+            take_slot(slot)
+        });
         drop(end);
         if let Some(t) = rest {
             t.requeue();
@@ -904,9 +898,7 @@ impl LocalInner {
 impl Drop for LocalInner {
     fn drop(&mut self) {
         // Complete every task here first, so no wake can queue it afterwards.
-        for t in self.tasks.get_mut().iter() {
-            t.cancel();
-        }
+        self.tasks.get_mut().iter().for_each(TaskRef::cancel);
         let remote = {
             let mut g = self
                 .shared
