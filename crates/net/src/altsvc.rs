@@ -1,11 +1,9 @@
 //! Which origins speak HTTP/3, where the OS stack keeps no shared Alt-Svc
 //! store: a learned per-client cache (RFC 7838).
 //!
-//! `HttpVersionPref::Auto` only tries QUIC for origins known here, so a
-//! network that drops UDP never costs a QUIC handshake timeout on first
-//! contact (`HttpVersionPref::Http3` tries it for every origin, as if each
-//! advertised it). Either way an origin serving a penalty (below) stays on
-//! TCP. Backends read the answer as `Prepared::h3`.
+//! Windows and Linux consult this cache for `HttpVersionPref::Auto`.
+//! `HttpVersionPref::Http3` tries QUIC even without an advertisement.
+//! An origin serving a penalty stays on TCP in either mode.
 //!
 //! | OS | Alt-Svc store | Here |
 //! |---|---|---|
@@ -14,15 +12,10 @@
 //! | Windows | none: WinHTTP never reads `Alt-Svc` (`WINHTTP_PROTOCOL_FLAG_HTTP3` is per request) | learned + optional file |
 //! | Linux | curl's cache is per *easy handle*, not shareable via `CURLSH`, re-read on every `CURLOPT_ALTSVC` set and written on every `curl_easy_cleanup` | learned + optional file |
 //!
-//! On Apple / Android [`LEARNS`] is `false`, so the learning and persistence
-//! code is constant-folded away.
-//!
-//! Learned against the origin that answered (the backend reports the URL
-//! after redirects), and only for alternatives the learning backends can
-//! dial: WinHTTP's per-request HTTP/3 flag and curl's `CURL_HTTP_VERSION_3`
-//! both open QUIC to the origin's own host and port, so `h3` on another
-//! port or host is not usable here. A valid field without a usable `h3`
-//! replaces what was known (RFC 7838 §3), like `clear`.
+//! WinHTTP's HTTP/3 flag and curl's `CURL_HTTP_VERSION_3` dial the
+//! origin's own host and port. Record alternatives at that address for
+//! the origin that answered after redirects. A valid field without usable
+//! `h3` withdraws the previous entry, as does `clear` (RFC 7838 §3).
 //!
 //! # Broken alternatives (RFC 7838 §2.4)
 //!
@@ -41,11 +34,9 @@
 //! it records the [`crate::network`] generation, whose signals (Windows:
 //! registered with the first penalty) cost no idle wakeup.
 //!
-//! Only `https` origins are learned, so an entry is a (host, port) pair:
-//! lookups compare against the request's own host, nothing is formatted or
-//! allocated. The file is read and written on `rt`'s blocking lane — read
-//! from client creation (a lookup before it lands just misses), written
-//! when the client drops — never on a request or drop path.
+//! Entries are host and port pairs for `https` origins. The optional file
+//! loads at client creation and saves on drop, both on `rt`'s blocking
+//! lane. Lookups can miss while the load is in flight.
 
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -60,10 +51,7 @@ use crate::options::ClientOptions;
 use crate::util::{parse_u64, unbracket};
 
 /// The stack keeps no shared Alt-Svc store of its own, so core learns.
-pub(crate) const LEARNS: bool = cfg!(any(
-    windows,
-    all(target_os = "linux", not(target_os = "android"))
-));
+pub(crate) const LEARNS: bool = cfg!(any(windows, target_os = "linux"));
 /// Default `ma` (RFC 7838 §3.1).
 const DEFAULT_MAX_AGE: Duration = Duration::from_hours(24);
 /// Bounded: the oldest entry is evicted beyond this.
@@ -79,7 +67,7 @@ const BROKEN_MAX_SHIFT: u32 = 9;
 
 /// What one `Alt-Svc` field value says about HTTP/3 for its origin.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Advert {
+enum Advert {
     /// `clear`: forget all alternatives.
     Clear,
     /// `h3` on the origin's own authority, offered for this long.
@@ -94,7 +82,7 @@ pub(crate) enum Advert {
 /// Parse one `Alt-Svc` field value for the origin `host:port`. Only `h3`
 /// on that same host and port counts (`h3=":443"`, `h3="host:443"`); draft
 /// versions (`h3-29`) are other protocols.
-pub(crate) fn parse(value: &[u8], host: &str, port: u16) -> Advert {
+fn parse(value: &[u8], host: &str, port: u16) -> Advert {
     let value = value.trim_ascii();
     if value.eq_ignore_ascii_case(b"clear") {
         return Advert::Clear;
@@ -508,8 +496,9 @@ fn load(file: &Path) -> Entries {
             .and_then(|s| s.checked_sub(wall))
             .filter(|&left| left > 0)
             .and_then(|left| now.checked_add(Duration::from_secs(left)))
+            && !out.iter().any(|(origin, _)| origin.is(host, port))
         {
-            merge(&mut out, &[], vec![(Origin::new(host, port), expiry)]);
+            insert(&mut out, Origin::new(host, port), expiry);
         }
     }
     out

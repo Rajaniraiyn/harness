@@ -29,7 +29,7 @@ pub(crate) fn current() -> u64 {
 
 /// The default network may have changed (a backend's signal, see the
 /// module docs); wakes the tasks watching for it.
-#[cfg(any(windows, all(target_os = "linux", not(target_os = "android"))))]
+#[cfg(any(windows, target_os = "linux"))]
 pub(crate) fn changed() {
     GENERATION.fetch_add(1, Ordering::AcqRel);
     #[cfg(all(windows, feature = "winsock-transport"))]

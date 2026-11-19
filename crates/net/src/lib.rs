@@ -159,7 +159,7 @@ impl Client {
         let request_uri = altsvc::LEARNS.then(|| prepared.uri.clone());
         // An HTTP/3 attempt, and the network it starts on.
         #[cfg(not(target_os = "android"))]
-        let h3_attempt = prepared.h3.then(network::current);
+        let h3_attempt = (altsvc::LEARNS && prepared.h3).then(network::current);
         let exchange = Exchange {
             head_request: prepared.method == Method::HEAD,
             decodes: prepared.decompress || platform::ALWAYS_DECODES,
@@ -180,9 +180,9 @@ impl Client {
             // this origin ended only when no redirect was followed.
             #[cfg(not(target_os = "android"))]
             if let (Some(started), None, Some(version)) = (h3_attempt, &answered, head.version) {
-                #[cfg(all(target_os = "linux", not(target_os = "android")))]
+                #[cfg(target_os = "linux")]
                 let dialed = body.connection() == reactor::Connection::Dialed;
-                #[cfg(not(all(target_os = "linux", not(target_os = "android"))))]
+                #[cfg(not(target_os = "linux"))]
                 let dialed = true;
                 if version == http::Version::HTTP_3 {
                     inner.alt_svc.h3_worked(&uri);
