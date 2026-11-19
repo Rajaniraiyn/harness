@@ -579,6 +579,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "dlopen2"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "60768c353d76ba6dd1b6332a5dbbdd3bc2dddadc2935f4cc6a9d0f17ca8ecb6a"
+dependencies = [
+ "dlopen2_derive",
+ "libc",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "dlopen2_derive"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1aacdd87ba97c2f83ff479e881e547f776b0a7c42921be22d4391f32b6284050"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
+
+[[package]]
 name = "dunce"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1310,10 +1332,10 @@ dependencies = [
  "atomic-waker",
  "block2",
  "bytes",
+ "dlopen2",
  "futures-core",
  "http",
  "jni",
- "libc",
  "libloading",
  "memchr",
  "objc2",
@@ -1553,6 +1575,7 @@ version = "0.1.0"
 dependencies = [
  "dispatch2",
  "libc",
+ "rustix",
  "windows-sys 0.61.2",
 ]
 
@@ -1729,9 +1752,9 @@ version = "0.1.0"
 dependencies = [
  "atomic-waker",
  "dispatch2",
- "libc",
  "qos",
  "rt-macros",
+ "rustix",
  "windows-sys 0.61.2",
 ]
 
