@@ -151,4 +151,168 @@ opt-level 3 column is `bench-net` from the bench workspace, the others `netvar/`
   "s"): cargo features that compile out h2 (~30 K), WinHTTP when HTTP/3 is not wanted
   (~20 K + imports), Alt-Svc disk persistence (~13 K + path/fs) and decompression (~8 K);
   outlining / boxing the `send` / `connect` futures so call sites stop inlining the state
-  machine (the program's async fn grows by 24 K with net).
+  machine (the program's async fn grows by 24 K with net). (Measured since: splitting
+  `Client::send` into a thin async fn over `#[inline(never)]` begin / finish halves makes
+  winsock `net-ref` 2 KB *larger*; not adopted.)
+
+# compiler / linker flags, PGO, nightly build-std
+
+Same `net-ref` programs. Built from a worktree (`D:\harness\.claude\worktrees\…`): rows
+without trim-paths carry that longer source path in panic locations, ~+4 KB against the
+main checkout (baseline 420,352 here vs 416,256 above). Paired perf as above, on `netvar`
+builds made by a script and run with `BENCH_PREBUILT=1` (6 builds per round, one stack per
+round, n = 10 micro / 8 agent). Toolchains: stable 1.100.0, nightly 2026-11-17 (LLVM 23).
+
+## size (bytes; `net-ref`, WinHTTP / winsock-transport)
+
+| set | WinHTTP | winsock |
+|---|---:|---:|
+| **stable baseline** (fat LTO, cgu 1, panic=abort, strip; O3) | 420,352 | 689,664 |
+| rust-lld (`-Clinker=rust-lld`); with `/OPT:lldtailmerge` identical | 419,840 | 688,640 |
+| `--remap-path-prefix` (workspace + registry) | 419,840 | 688,128 |
+| `-Ctarget-cpu=x86-64-v2` / `v3` | 420,864 / 422,912 | 689,152 / 693,248 |
+| `-Cforce-unwind-tables=no` | error: target requires unwind tables | |
+| profile `trim-paths` | nightly only (cargo 1.100 rejects it) | |
+| net 2 | 417,280 | 681,472 |
+| rt, qos, http, bytes, memchr "s" (net 3) | 412,672 | 683,008 |
+| net "s" | 394,752 | 608,256 |
+| net + rt/qos/http/bytes/memchr "s" | 378,880 | 589,312 |
+| deps + program "s", net 3 | 397,824 | 649,728 |
+| **net + deps + program "s"** (the program is `harness`, already "s") | **354,304** | **552,960** |
+| PGO (trained: `net-ref --live` ×3), O3 | 441,344 | 715,776 |
+| PGO, net "s" | 426,496 | 687,104 |
+| nightly, prebuilt std | 422,912 | 694,272 |
+| `-Zlocation-detail=none` | 415,232 | 681,472 |
+| `-Zfmt-debug=none` / `=shallow` | 416,768 / 420,352 | 688,128 / 692,224 |
+| `-Zshare-generics=y` | 423,936 | 699,904 |
+| `-Zmir-opt-level=3`, `-Zinline-mir=yes` | no change | no change |
+| `-Zcross-crate-inline-threshold=never` | 421,376 | 695,296 |
+| `-Zvirtual-function-elimination` | cannot build through cargo (needs `-Clto` on every crate) | |
+| `-Zbuild-std=std,panic_abort` (default features) | 405,504 | 662,528 |
+| … without the `backtrace` feature | 355,840 | 615,936 |
+| … `backtrace-trace-only` | 355,328 | 615,936 |
+| … `optimize_for_size` | 402,432 | 658,944 |
+| … `windows_raw_dylib` | 405,504 | 662,528 |
+| … `-Zlocation-detail=none` | 390,656 | 641,024 |
+| … `-Ztrim-paths` | 403,456 | 659,456 |
+| … `-Cpanic=immediate-abort` | 309,248 | 560,640 |
+| **c1** = build-std without backtrace + location-detail=none + trim-paths | 343,552 | 596,480 |
+| c1 + net "s" | 319,488 | 514,560 |
+| c1 + net + deps "s" | 306,176 | 499,200 |
+| c1 (`location-detail=file,line`) + net + deps "s" | 315,904 | 515,072 |
+| c1 + deps + program "s", net 3 | 315,392 | 549,888 |
+| **c1 + net + deps + program "s"** | **280,576** | **464,384** |
+| c2 = c1 + immediate-abort | 309,248 | 560,128 |
+| c2 + `optimize_for_size` (+ fmt-debug=shallow) | 305,664 (301,568) | 556,544 (548,864) |
+| c2 + ofs + net "s" | 283,648 | 477,696 |
+| c2 + ofs + net / deps / std crates "s" | 260,096 | 443,392 |
+| c2 + ofs + net / deps / std / program "s" | 232,960 | 408,064 |
+| nightly PGO: c1, O3 | 324,608 | 565,248 |
+| nightly PGO: c1 + net + deps "s" | 308,736 | 512,000 |
+| nightly PGO: c2 + net / deps / std "s" | 291,328 | 528,896 |
+
+- The linker is already at its best: rustc passes `/OPT:REF,ICF` to link.exe; lld and its
+  tail merge save 0.5–1 KB. CPU levels do nothing for size.
+- PGO **grows** the binary when std is prebuilt (+21 / +26 KB at O3, +32 / +79 KB at net
+  "s"): trained code is optimized for speed, and untrained code is not shrunk below its
+  opt-level. With build-std (std profiled too) PGO at O3 shrinks cold code (c1 343 → 325 KB /
+  596 → 565 KB), but still loses to opt-level "s".
+- std is the big nightly lever: its `backtrace` feature is ~50 KB (symbolization a stripped
+  binary cannot use anyway); panic messages + location + fmt plumbing another ~45–55 KB
+  (immediate-abort); locations alone 7–15 KB.
+- Only net's opt-level gets winsock-transport under 500 KB, even with nightly std: net at 3
+  stays at 550 KB with everything else nightly and "s".
+
+## panic behaviour (a deliberate index out of bounds, release profile)
+
+- stable: `thread 'main' (id) panicked at src\main.rs:4:14:` + message, then abort.
+- c1: `thread 'main' (id) panicked at <redacted>:0:0:` + the full message; `RUST_BACKTRACE=1`
+  adds nothing (no backtrace support). Panic hooks still run.
+- c2 (immediate-abort): no output, `ud2` → STATUS_ILLEGAL_INSTRUCTION; hooks never run.
+
+## performance (paired ratio vs the stable O3 baseline of the same stack; median [IQR])
+
+Builds: **stable s** = net + rt/qos/http/bytes/memchr "s"; **stable PGO** = O3 + PGO (trained
+with the bench driver: the agent workload plus cold/seq/conc/big/tls_*/ws micro scenarios, not
+tls_sse / tls_handshake); **c1 s** = c1 + net/deps "s"; **c2 s** = c2 + ofs + net/deps/std
+"s"; **c1 PGO** = nightly c1 at O3 + PGO.
+
+WinHTTP:
+
+| metric | stable s | stable PGO | c1 s | c2 s | c1 PGO |
+|---|---|---|---|---|---|
+| tls_sse cycles/event | 1.051 [0.918–1.078] | 0.994 [0.834–1.040] | 1.067 [1.017–1.128] | 1.028 [0.936–1.119] | 0.999 [0.850–1.129] |
+| tls_sse events/s | 0.870 [0.821–0.939] | 1.027 [0.978–1.143] | 0.840 [0.791–0.870] | 0.840 [0.787–0.900] | 0.945 [0.855–1.137] |
+| tls_seq cycles/req | 0.976 [0.914–1.028] | 0.939 [0.887–0.995] | 0.996 [0.877–1.029] | 0.969 [0.911–1.072] | 0.897 [0.818–0.984] |
+| tls_handshake cycles | 0.932 [0.836–0.984] | 0.981 [0.825–1.034] | 0.944 [0.847–1.004] | 0.953 [0.862–1.026] | 0.923 [0.837–1.016] |
+| tls_ws cycles/rt | 1.024 [0.929–1.052] | 0.987 [0.911–1.016] | 0.996 [0.922–1.022] | 1.046 [0.995–1.110] | 1.013 [0.958–1.164] |
+| agent_turn Mcycles | 0.953 [0.917–1.048] | 0.972 [0.906–1.119] | 1.033 [0.933–1.257] | 1.013 [0.865–1.126] | 0.893 [0.860–0.961] |
+| agent_warm Mcycles/turn | 0.988 [0.947–1.190] | 0.936 [0.784–1.026] | 1.069 [0.916–1.200] | 0.973 [0.824–1.160] | 0.966 [0.953–1.116] |
+| agent_soak CPU ms/turn | 0.999 [0.921–1.089] | 1.146 [0.866–1.198] | 1.038 [0.859–1.087] | 1.040 [0.961–1.202] | 1.017 [0.831–1.306] |
+| agent_cold main ms | 0.968 [0.887–1.128] | 1.083 [0.911–1.455] | 0.989 [0.786–1.072] | 0.996 [0.925–1.054] | 0.982 [0.823–1.193] |
+| idle / peak WS KB | 0.997 / 0.999 | 0.999 / 0.999 | 0.994 / 0.995 | 0.992 / 0.994 | 0.992 / 0.996 |
+
+winsock-transport:
+
+| metric | stable s | stable PGO | c1 s | c2 s | c1 PGO |
+|---|---|---|---|---|---|
+| tls_sse cycles/event | 1.202 [1.165–1.294] | 1.160 [0.962–1.215] | 1.108 [0.971–1.198] | 1.121 [1.098–1.131] | 1.089 [1.019–1.176] |
+| seq cycles/req | 1.013 [0.989–1.055] | **0.928 [0.925–0.945]** | 1.040 [1.008–1.101] | 1.016 [0.993–1.106] | 0.943 [0.920–1.090] |
+| tls_seq cycles/req | 1.030 [0.992–1.042] | **0.931 [0.918–0.975]** | 1.038 [0.972–1.075] | 1.005 [0.960–1.116] | **0.935 [0.902–0.940]** |
+| tls_handshake cycles | 1.057 [1.032–1.094] | 1.037 [1.002–1.086] | 1.028 [0.999–1.057] | 1.013 [0.984–1.046] | 1.001 [0.972–1.027] |
+| tls_ws cycles/rt | 1.002 [0.987–1.012] | **0.931 [0.901–0.955]** | 0.990 [0.974–1.016] | 0.980 [0.970–1.017] | **0.927 [0.914–0.959]** |
+| agent_turn Mcycles | 1.134 [0.990–1.202] | 0.943 [0.848–1.074] | 1.050 [0.980–1.131] | 0.960 [0.914–1.040] | 0.855 [0.807–0.981] |
+| agent_warm Mcycles/turn | 1.087 [0.983–1.363] | 0.819 [0.686–1.200] | 0.926 [0.894–1.214] | 1.101 [0.808–1.330] | 0.922 [0.818–1.076] |
+| agent_soak CPU ms/turn | 1.191 [1.044–1.284] | 0.957 [0.887–1.284] | 1.153 [1.033–1.380] | 1.196 [0.990–1.326] | 1.109 [0.990–1.247] |
+| idle / peak WS KB | 1.003 / 1.002 | 0.996 / 0.993 | 0.998 / 0.994 | 0.988 / 0.988 | 0.994 / 0.991 |
+
+Idle Mcycles and wakeups, threads, handles, soak growth and failures (0) do not differ in any
+build; smaller images save 0.3–1.2 % working set. Winsock `agent_cold` is ~1,025 ms in all six
+builds (see below), so it carries no flag signal.
+
+- WinHTTP: only SSE events/s moves (−13–16 % for every "s" build; cycles/event +3–7 %); turn,
+  soak, cold start and memory are flat. PGO buys nothing measurable.
+- winsock: "s" costs +11–20 % cycles per SSE event and +15–20 % soak CPU per turn (our own h1 /
+  TLS record / SSE code is the CPU); PGO saves ~7 % cycles on request and WebSocket round
+  trips and keeps SSE / soak near the O3 baseline.
+- Nightly std (c1 / c2) costs no CPU of its own: c1 s / c2 s track stable s.
+
+## recommendation
+
+| | stable only | nightly (release builds only) |
+|---|---|---|
+| set | net + rt/qos/http/bytes/memchr "s" (`harness` already "s"); link.exe; no PGO | c1 (build-std `panic-unwind` only, `-Zlocation-detail=none`, `-Ztrim-paths`) + the same "s" overrides |
+| WinHTTP size | 354 KB (−66 KB, −16 %) | 281 KB (−140 KB, −33 %) |
+| winsock size | 553 KB (−137 KB): **over 500 KB** | 464 KB (−225 KB): **under 500 KB**, 36 KB margin |
+| WinHTTP perf | SSE events/s −13 %, all else flat | same |
+| winsock perf | SSE +11–20 % cycles/event, soak +15–20 % CPU/turn | same |
+| diagnostics | unchanged | panic message kept, location `<redacted>`, no backtrace (already unsymbolized: stripped) |
+
+- Reject PGO on both tracks: it grows the binary (stable +21–79 KB, nightly "s" +13–85 KB) and
+  pays only on winsock request / WebSocket paths (~7 %), the least important for an agent. It
+  also needs an instrumented training run against fixtures per release and target, and the
+  profile drifts with every source change.
+- Reject immediate-abort (c2) unless size becomes binding: −48–56 KB more, but a panic becomes a
+  silent illegal-instruction crash with no hook. Reject `-Zfmt-debug`: it changes `{:?}` output
+  (derived Debug of `WsMessage` is in a protocol-error message; callers log `NetError` with
+  `{:?}`) for 4–8 KB. std `optimize_for_size` is worth 3–4 KB.
+- Reject rust-lld, target-cpu, share-generics, mir-opt / inline-mir and cross-crate-inline: no
+  size win. `--remap-path-prefix` is ~1 KB and needs per-machine absolute paths; nightly
+  `-Ztrim-paths` does it portably.
+- Nightly practicality: pin a dated nightly for the release job only (`cargo +nightly-YYYY-MM-DD
+  build --release -Zbuild-std=std,panic_abort -Zbuild-std-features=panic-unwind -Ztrim-paths
+  --target …`, RUSTFLAGS `-Zlocation-detail=none`, profile `trim-paths`); keep stable for
+  development and CI gates and run the gates once per pin. `cargo check -Zbuild-std` of net /
+  rt / qos passes for aarch64-linux-android, aarch64-apple-darwin, aarch64-apple-ios,
+  x86_64-unknown-linux-gnu and aarch64-pc-windows-msvc (linking not exercised here). These
+  flags have moved before (`panic_immediate_abort` became `-Cpanic=immediate-abort`), so each
+  pin bump needs a size and panic-output check. Only winsock-transport needs nightly to meet
+  the budget; the default WinHTTP build is under 500 KB on stable.
+
+## found on the way
+
+- winsock-transport cold start is ~1.02 s to the first event in every build: the agent turn's
+  first upload (100 KiB) to loopback takes the `Expect: 100-continue` path (first upload over
+  64 KiB to an origin autologon would answer) and the bench server never sends 100, so the 1 s
+  continue bound runs out. A local model server (llama.cpp, Ollama) on loopback is the same
+  case. WinHTTP is unaffected (36 ms).
