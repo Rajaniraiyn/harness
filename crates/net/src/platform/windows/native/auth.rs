@@ -21,6 +21,7 @@ use windows_sys::Win32::Security::Credentials::SecHandle;
 use windows_sys::core::PCWSTR;
 
 use super::super::ffi::wide;
+use super::tls::{buf, desc};
 use crate::error::NetError;
 
 /// Legs before a handshake is given up (Kerberos takes one or two, NTLM two).
@@ -139,7 +140,7 @@ impl Handshake {
             )
         };
         if s != SEC_E_OK {
-            return Err(sspi_error("AcquireCredentialsHandleW", s));
+            return Err(NetError::os(s, "AcquireCredentialsHandleW"));
         }
         Ok(Self {
             scheme,
@@ -158,32 +159,15 @@ impl Handshake {
     /// The next leg, answering the peer's `input` token (empty: the first
     /// leg, or a bare challenge). `None` once the handshake is over: the
     /// peer refused our final token, or SSPI cannot continue.
-    pub(crate) fn step(&mut self, input: &[u8]) -> Option<Answer> {
+    pub(crate) fn step(&mut self, mut input: Vec<u8>) -> Option<Answer> {
         if self.complete || self.legs >= MAX_LEGS || (self.legs > 0 && input.is_empty()) {
             return None;
         }
         self.legs += 1;
-        let mut input = input.to_vec();
-        let mut ins = [id::SecBuffer {
-            cbBuffer: input.len() as u32,
-            BufferType: id::SECBUFFER_TOKEN,
-            pvBuffer: input.as_mut_ptr().cast(),
-        }];
-        let in_desc = id::SecBufferDesc {
-            ulVersion: id::SECBUFFER_VERSION,
-            cBuffers: 1,
-            pBuffers: ins.as_mut_ptr(),
-        };
-        let mut outs = [id::SecBuffer {
-            cbBuffer: 0,
-            BufferType: id::SECBUFFER_TOKEN,
-            pvBuffer: null_mut(),
-        }];
-        let mut out_desc = id::SecBufferDesc {
-            ulVersion: id::SECBUFFER_VERSION,
-            cBuffers: 1,
-            pBuffers: outs.as_mut_ptr(),
-        };
+        let mut ins = [buf(id::SECBUFFER_TOKEN, input.as_mut_ptr(), input.len())];
+        let in_desc = desc(&mut ins);
+        let mut outs = [buf(id::SECBUFFER_TOKEN, null_mut(), 0)];
+        let mut out_desc = desc(&mut outs);
         let first = self.legs == 1;
         let mut attrs = 0u32;
         // SAFETY: valid credential; the first leg creates the context into
@@ -212,7 +196,8 @@ impl Handshake {
             // SAFETY: the context just produced `out_desc`.
             unsafe { id::CompleteAuthToken(&raw const self.ctx, &raw const out_desc) };
         }
-        let token = take_token(&outs[0]);
+        // SAFETY: SSPI allocated the output via `ISC_REQ_ALLOCATE_MEMORY`.
+        let token = unsafe { take_token(&outs[0]) };
         self.complete = matches!(s, SEC_E_OK | SEC_I_COMPLETE_NEEDED);
         let ok = self.complete || matches!(s, SEC_I_CONTINUE_NEEDED | SEC_I_COMPLETE_AND_CONTINUE);
         if !ok || token.is_empty() {
@@ -227,20 +212,20 @@ impl Handshake {
 }
 
 /// Copy and free an SSPI-allocated output token.
-fn take_token(b: &id::SecBuffer) -> Vec<u8> {
+///
+/// # Safety
+/// A non-null buffer must point to `cbBuffer` initialized bytes allocated
+/// by SSPI. The caller transfers its responsibility to free that buffer.
+pub(super) unsafe fn take_token(b: &id::SecBuffer) -> Vec<u8> {
     if b.pvBuffer.is_null() {
         return Vec::new();
     }
-    // SAFETY: SSPI allocated `cbBuffer` bytes (ISC_REQ_ALLOCATE_MEMORY).
+    // SAFETY: the caller guarantees the allocation and its length.
     let token = unsafe { std::slice::from_raw_parts(b.pvBuffer.cast::<u8>(), b.cbBuffer as usize) }
         .to_vec();
     // SAFETY: SSPI-allocated, freed once.
     unsafe { id::FreeContextBuffer(b.pvBuffer) };
     token
-}
-
-fn sspi_error(api: &'static str, s: windows_sys::core::HRESULT) -> NetError {
-    NetError::os(s, api)
 }
 
 const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -317,11 +302,11 @@ mod tests {
     #[test]
     fn first_leg_without_body_for_ntlm() {
         let mut hs = Handshake::new(Scheme::Ntlm, "localhost").expect("credentials");
-        let a = hs.step(&[]).expect("NEGOTIATE message");
+        let a = hs.step(Vec::new()).expect("NEGOTIATE message");
         assert!(a.value.to_str().expect("ascii").starts_with("NTLM T"));
         assert!(!a.authenticates, "type 1 carries no body");
         assert!(
-            hs.step(&[]).is_none(),
+            hs.step(Vec::new()).is_none(),
             "a bare challenge after the first leg ends it"
         );
     }

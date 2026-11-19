@@ -216,7 +216,7 @@ const ISC_FLAGS: u32 = id::ISC_REQ_SEQUENCE_DETECT
     | id::ISC_REQ_EXTENDED_ERROR
     | id::ISC_REQ_MANUAL_CRED_VALIDATION;
 
-fn buf(ty: u32, p: *mut u8, len: usize) -> id::SecBuffer {
+pub(super) fn buf(ty: u32, p: *mut u8, len: usize) -> id::SecBuffer {
     id::SecBuffer {
         cbBuffer: len as u32,
         BufferType: ty,
@@ -224,7 +224,7 @@ fn buf(ty: u32, p: *mut u8, len: usize) -> id::SecBuffer {
     }
 }
 
-fn desc(b: &mut [id::SecBuffer]) -> id::SecBufferDesc {
+pub(super) fn desc(b: &mut [id::SecBuffer]) -> id::SecBufferDesc {
     id::SecBufferDesc {
         ulVersion: id::SECBUFFER_VERSION,
         cBuffers: b.len() as u32,

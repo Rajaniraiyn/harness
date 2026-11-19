@@ -13,7 +13,8 @@ use windows_sys::Win32::Foundation::{SEC_E_OK, SEC_I_CONTINUE_NEEDED};
 use windows_sys::Win32::Security::Authentication::Identity as id;
 use windows_sys::Win32::Security::Credentials::SecHandle;
 
-use super::super::auth::{base64, unbase64};
+use super::super::auth::{base64, take_token, unbase64};
+use super::super::tls::{buf, desc};
 use crate::{Client, Request};
 
 /// Server side of `Negotiate` (one per connection).
@@ -49,28 +50,11 @@ impl Acceptor {
     }
 
     /// `(accepted, token to send back)`.
-    fn step(&mut self, token: &[u8]) -> (bool, Vec<u8>) {
-        let mut input = token.to_vec();
-        let mut ins = [id::SecBuffer {
-            cbBuffer: input.len() as u32,
-            BufferType: id::SECBUFFER_TOKEN,
-            pvBuffer: input.as_mut_ptr().cast(),
-        }];
-        let in_desc = id::SecBufferDesc {
-            ulVersion: id::SECBUFFER_VERSION,
-            cBuffers: 1,
-            pBuffers: ins.as_mut_ptr(),
-        };
-        let mut outs = [id::SecBuffer {
-            cbBuffer: 0,
-            BufferType: id::SECBUFFER_TOKEN,
-            pvBuffer: null_mut(),
-        }];
-        let mut out_desc = id::SecBufferDesc {
-            ulVersion: id::SECBUFFER_VERSION,
-            cBuffers: 1,
-            pBuffers: outs.as_mut_ptr(),
-        };
+    fn step(&mut self, mut token: Vec<u8>) -> (bool, Vec<u8>) {
+        let mut ins = [buf(id::SECBUFFER_TOKEN, token.as_mut_ptr(), token.len())];
+        let in_desc = desc(&mut ins);
+        let mut outs = [buf(id::SECBUFFER_TOKEN, null_mut(), 0)];
+        let mut out_desc = desc(&mut outs);
         let mut attrs = 0u32;
         // SAFETY: valid credential / context; descriptors outlive the call.
         let s = unsafe {
@@ -91,18 +75,8 @@ impl Acceptor {
             )
         };
         self.started = true;
-        let out = if outs[0].pvBuffer.is_null() {
-            Vec::new()
-        } else {
-            // SAFETY: SSPI-allocated `cbBuffer` bytes, freed right after.
-            let v = unsafe {
-                std::slice::from_raw_parts(outs[0].pvBuffer.cast::<u8>(), outs[0].cbBuffer as usize)
-            }
-            .to_vec();
-            // SAFETY: SSPI-allocated, freed once.
-            unsafe { id::FreeContextBuffer(outs[0].pvBuffer) };
-            v
-        };
+        // SAFETY: SSPI allocated the output via `ASC_REQ_ALLOCATE_MEMORY`.
+        let out = unsafe { take_token(&outs[0]) };
         assert!(
             s == SEC_E_OK || s == SEC_I_CONTINUE_NEEDED,
             "AcceptSecurityContext: {s:#x}"
@@ -237,7 +211,7 @@ fn negotiate_server(status: u16) -> (u16, Arc<Mutex<Vec<Leg>>>) {
                         "HTTP/1.1 {status} No\r\n{ask}: Negotiate\r\nContent-Length: 0\r\n\r\n"
                     ),
                     Some(t) => {
-                        let (accepted, out) = acceptor.step(&t);
+                        let (accepted, out) = acceptor.step(t);
                         if accepted {
                             let text =
                                 format!("ok {} {}", head.line, String::from_utf8_lossy(&body));
@@ -375,7 +349,7 @@ fn connect_tunnel_with_proxy_negotiate() {
                 .find(|f| f.0 == "proxy-authorization")
                 .and_then(|f| f.1.strip_prefix("Negotiate "))
                 .and_then(|t| unbase64(t.as_bytes()));
-            let reply = match token.map(|t| acceptor.step(&t)) {
+            let reply = match token.map(|t| acceptor.step(t)) {
                 None => {
                     "HTTP/1.1 407 No\r\nProxy-Authenticate: Negotiate\r\nContent-Length: 0\r\n\r\n"
                         .to_owned()

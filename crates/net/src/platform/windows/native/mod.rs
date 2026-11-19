@@ -241,7 +241,7 @@ impl Shared {
     fn preauth(&self, peer: &Origin, hs: &mut Option<Handshake>) -> Option<Answer> {
         let scheme = lock(&self.challengers).iter().find(|c| c.0 == *peer)?.1?;
         hs.insert(Handshake::new(scheme, &peer.host).ok()?)
-            .step(&[])
+            .step(Vec::new())
     }
 
     /// Answer `peer`'s `401` / `407` challenge (`name`: the challenge
@@ -262,7 +262,7 @@ impl Shared {
         if hs.as_ref().is_none_or(|h| h.scheme() != scheme) {
             *hs = Some(Handshake::new(scheme, &peer.host).ok()?);
         }
-        hs.as_mut()?.step(&token)
+        hs.as_mut()?.step(token)
     }
 }
 
