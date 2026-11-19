@@ -5,6 +5,10 @@
 //! [`Cmd`] and call the thread-safe `curl_multi_wakeup`. The reactor
 //! sleeps in `curl_multi_poll` until curl's timer, a socket event or a
 //! wakeup. It polls upgraded `WebSockets` as extra file descriptors.
+//!
+//! Floor: libcurl 7.68 (`curl_multi_poll` 7.66, `curl_multi_wakeup` 7.68);
+//! an older library is [`NetError::Unsupported`]. Newer features are gated
+//! by version in [`since`]; `WebSockets` also need a build with `ws`.
 
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{CStr, CString, c_char, c_int, c_long, c_short, c_uint, c_void};
@@ -18,6 +22,10 @@ use bytes::{Bytes, BytesMut};
 use dlopen2::wrapper::{Container, WrapperApi};
 use http::{HeaderMap, Version};
 
+use super::curl_gate::{
+    CURL_HTTP_VERSION_2TLS, CURL_HTTP_VERSION_3, CurlVersion, lists_protocol, not_in_build,
+    sends_empty_body, since,
+};
 use super::{Prepared, millis};
 use crate::error::{NetError, TimeoutPhase};
 use crate::options::{ClientOptions, HttpVersionPref};
@@ -61,48 +69,62 @@ type DataCb = unsafe extern "C" fn(*mut c_char, usize, usize, *mut c_void) -> us
 /// `curl_prereq_callback` (curl ≥ 7.80).
 type PrereqCb = unsafe extern "C" fn(*mut c_void, *mut c_char, *mut c_char, c_int, c_int) -> c_int;
 
-const CURLOPT_WRITEDATA: c_int = 10001;
-const CURLOPT_URL: c_int = 10002;
-const CURLOPT_PROXY: c_int = 10004;
-const CURLOPT_ERRORBUFFER: c_int = 10010;
-const CURLOPT_POSTFIELDS: c_int = 10015;
-const CURLOPT_HTTPHEADER: c_int = 10023;
-const CURLOPT_HEADERDATA: c_int = 10029;
-const CURLOPT_COOKIEFILE: c_int = 10031;
-const CURLOPT_CUSTOMREQUEST: c_int = 10036;
-const CURLOPT_SHARE: c_int = 10100;
-const CURLOPT_ACCEPT_ENCODING: c_int = 10102;
-const CURLOPT_PRIVATE: c_int = 10103;
-const CURLOPT_NOPROXY: c_int = 10177;
-const CURLOPT_PREREQDATA: c_int = 10313;
-const CURLOPT_REDIR_PROTOCOLS_STR: c_int = 10319;
-const CURLOPT_LOW_SPEED_LIMIT: c_int = 19;
-const CURLOPT_LOW_SPEED_TIME: c_int = 20;
-const CURLOPT_CONNECTTIMEOUT_MS: c_int = 156;
+/// `CURLOPTTYPE_LONG` option: the variadic argument is a `long`.
+#[derive(Clone, Copy)]
+struct LongOpt(c_int);
+/// `CURLOPTTYPE_OFF_T` option: the argument is a `curl_off_t` (`i64`).
+#[derive(Clone, Copy)]
+struct OffOpt(c_int);
+/// `CURLOPTTYPE_STRINGPOINT` option: a C string curl copies.
+#[derive(Clone, Copy)]
+struct StrOpt(c_int);
+/// `CURLOPTTYPE_OBJECTPOINT` / `CBPOINT` option: a pointer curl keeps.
+#[derive(Clone, Copy)]
+struct PtrOpt(c_int);
+
+const CURLOPT_WRITEDATA: PtrOpt = PtrOpt(10001);
+const CURLOPT_URL: StrOpt = StrOpt(10002);
+const CURLOPT_PROXY: StrOpt = StrOpt(10004);
+const CURLOPT_ERRORBUFFER: PtrOpt = PtrOpt(10010);
+/// Not copied by curl (unlike the `StrOpt`s).
+const CURLOPT_POSTFIELDS: PtrOpt = PtrOpt(10015);
+const CURLOPT_HTTPHEADER: PtrOpt = PtrOpt(10023);
+const CURLOPT_HEADERDATA: PtrOpt = PtrOpt(10029);
+const CURLOPT_COOKIEFILE: StrOpt = StrOpt(10031);
+const CURLOPT_CUSTOMREQUEST: StrOpt = StrOpt(10036);
+const CURLOPT_SHARE: PtrOpt = PtrOpt(10100);
+const CURLOPT_ACCEPT_ENCODING: StrOpt = StrOpt(10102);
+const CURLOPT_PRIVATE: PtrOpt = PtrOpt(10103);
+const CURLOPT_NOPROXY: StrOpt = StrOpt(10177);
+const CURLOPT_PREREQDATA: PtrOpt = PtrOpt(10313);
+const CURLOPT_REDIR_PROTOCOLS_STR: StrOpt = StrOpt(10319);
+const CURLOPT_LOW_SPEED_LIMIT: LongOpt = LongOpt(19);
+const CURLOPT_LOW_SPEED_TIME: LongOpt = LongOpt(20);
+const CURLOPT_CONNECTTIMEOUT_MS: LongOpt = LongOpt(156);
 const CURLOPT_WRITEFUNCTION: c_int = 20011;
 const CURLOPT_HEADERFUNCTION: c_int = 20079;
 const CURLOPT_PREREQFUNCTION: c_int = 20312;
-const CURLOPT_POSTFIELDSIZE_LARGE: c_int = 30120;
-const CURLOPT_NOBODY: c_int = 44;
-const CURLOPT_BUFFERSIZE: c_int = 98;
-const CURLOPT_POST: c_int = 47;
-const CURLOPT_FOLLOWLOCATION: c_int = 52;
-const CURLOPT_SSL_VERIFYPEER: c_int = 64;
-const CURLOPT_MAXREDIRS: c_int = 68;
-const CURLOPT_FORBID_REUSE: c_int = 75;
-const CURLOPT_SSL_VERIFYHOST: c_int = 81;
-const CURLOPT_HTTP_VERSION: c_int = 84;
-const CURLOPT_NOSIGNAL: c_int = 99;
-const CURLOPT_CONNECT_ONLY: c_int = 141;
-const CURLOPT_POSTREDIR: c_int = 161;
+const CURLOPT_POSTFIELDSIZE_LARGE: OffOpt = OffOpt(30120);
+const CURLOPT_NOBODY: LongOpt = LongOpt(44);
+const CURLOPT_BUFFERSIZE: LongOpt = LongOpt(98);
+const CURLOPT_POST: LongOpt = LongOpt(47);
+const CURLOPT_FOLLOWLOCATION: LongOpt = LongOpt(52);
+const CURLOPT_SSL_VERIFYPEER: LongOpt = LongOpt(64);
+const CURLOPT_MAXREDIRS: LongOpt = LongOpt(68);
+const CURLOPT_FORBID_REUSE: LongOpt = LongOpt(75);
+const CURLOPT_SSL_VERIFYHOST: LongOpt = LongOpt(81);
+const CURLOPT_HTTP_VERSION: LongOpt = LongOpt(84);
+const CURLOPT_NOSIGNAL: LongOpt = LongOpt(99);
+const CURLOPT_CONNECT_ONLY: LongOpt = LongOpt(141);
+const CURLOPT_POSTREDIR: LongOpt = LongOpt(161);
 /// Deprecated by `REDIR_PROTOCOLS_STR` (7.85); only used below that.
-const CURLOPT_REDIR_PROTOCOLS: c_int = 182;
-const CURLOPT_TCP_KEEPALIVE: c_int = 213;
-const CURLOPT_TCP_KEEPIDLE: c_int = 214;
-const CURLOPT_TCP_KEEPINTVL: c_int = 215;
-const CURLOPT_PIPEWAIT: c_int = 237;
-const CURLOPT_SUPPRESS_CONNECT_HEADERS: c_int = 265;
-const CURLOPT_SSL_OPTIONS: c_int = 216;
+const CURLOPT_REDIR_PROTOCOLS: LongOpt = LongOpt(182);
+const CURLOPT_TCP_KEEPALIVE: LongOpt = LongOpt(213);
+const CURLOPT_TCP_KEEPIDLE: LongOpt = LongOpt(214);
+const CURLOPT_TCP_KEEPINTVL: LongOpt = LongOpt(215);
+const CURLOPT_PIPEWAIT: LongOpt = LongOpt(237);
+const CURLOPT_SUPPRESS_CONNECT_HEADERS: LongOpt = LongOpt(265);
+const CURLOPT_SSL_OPTIONS: LongOpt = LongOpt(216);
 
 const CURLINFO_EFFECTIVE_URL: c_int = 0x10_0000 + 1;
 const CURLINFO_PRIVATE: c_int = 0x10_0000 + 21;
@@ -122,16 +144,10 @@ const CURLINFO_PRETRANSFER_TIME_T: c_int = 0x60_0000 + 53;
 
 const CURL_GLOBAL_DEFAULT: c_long = 3;
 const CURL_VERSION_LIBZ: c_int = 1 << 3;
-const CURL_VERSION_HTTP2: c_int = 1 << 16;
 /// TLS to the proxy (`CURLPROXY_HTTPS`): curl ≥ 7.52 with a TLS backend that has it.
 const CURL_VERSION_HTTPS_PROXY: c_int = 1 << 21;
 const CURL_VERSION_BROTLI: c_int = 1 << 23;
-const CURL_VERSION_HTTP3: c_int = 1 << 25;
 const CURL_VERSION_ZSTD: c_int = 1 << 26;
-const CURL_HTTP_VERSION_NONE: c_long = 0;
-const CURL_HTTP_VERSION_1_1: c_long = 2;
-const CURL_HTTP_VERSION_2TLS: c_long = 4;
-const CURL_HTTP_VERSION_3: c_long = 30;
 /// `FOLLOWLOCATION = CURLFOLLOW_OBEYCODE` (curl ≥ 8.13): custom methods switch per RFC on 301–303.
 const CURLFOLLOW_OBEYCODE: c_long = 2;
 const CURLSSLOPT_EARLYDATA: c_long = 1 << 6;
@@ -164,6 +180,8 @@ const CURLE_SSL_CONNECT_ERROR: CurlCode = 35;
 const CURLE_ABORTED_BY_CALLBACK: CurlCode = 42;
 const CURLE_TOO_MANY_REDIRECTS: CurlCode = 47;
 const CURLE_GOT_NOTHING: CurlCode = 52;
+const CURLE_SEND_ERROR: CurlCode = 55;
+const CURLE_RECV_ERROR: CurlCode = 56;
 const CURLE_PEER_FAILED_VERIFICATION: CurlCode = 60;
 const CURLE_AGAIN: CurlCode = 81;
 
@@ -204,6 +222,8 @@ struct WaitFd {
     revents: c_short,
 }
 
+/// `curl_version_info_data` through its last age-0 field (`protocols`);
+/// later fields depend on `age` and are not read.
 #[repr(C)]
 struct VersionInfo {
     age: c_int,
@@ -211,10 +231,25 @@ struct VersionInfo {
     version_num: c_uint,
     host: *const c_char,
     features: c_int,
+    ssl_version: *const c_char,
+    ssl_version_num: c_long,
+    libz_version: *const c_char,
+    /// Null-terminated list of the schemes this build speaks.
+    protocols: *const *const c_char,
 }
 
+type MultiPoll = unsafe extern "C" fn(
+    multi: RawMulti,
+    extra: *mut WaitFd,
+    n: c_uint,
+    timeout_ms: c_int,
+    numfds: *mut c_int,
+) -> c_int;
+type MultiWakeup = unsafe extern "C" fn(multi: RawMulti) -> c_int;
+
 /// libcurl's exports (`dlopen2_name` = C symbol), resolved together at load.
-/// Required ones exist since curl 7.68 (`multi_wakeup`; `multi_poll` 7.66).
+/// Required ones exist in every curl at the [`since::FLOOR`] (the
+/// `Option`al floor symbols are checked against the version instead).
 /// `curl_easy_setopt` & co. are C variadics, declared as such (calling a
 /// variadic through a non-variadic pointer is UB on some ABIs).
 #[derive(WrapperApi)]
@@ -251,16 +286,20 @@ struct Syms {
     multi_perform: unsafe extern "C" fn(multi: RawMulti, running: *mut c_int) -> c_int,
     #[dlopen2_name = "curl_multi_info_read"]
     multi_info_read: unsafe extern "C" fn(multi: RawMulti, left: *mut c_int) -> *mut CurlMsg,
+    /// `None` below 7.66: refused at load (see [`Api::poll`]).
     #[dlopen2_name = "curl_multi_poll"]
-    multi_poll: unsafe extern "C" fn(
-        multi: RawMulti,
-        extra: *mut WaitFd,
-        n: c_uint,
-        timeout_ms: c_int,
-        numfds: *mut c_int,
-    ) -> c_int,
+    multi_poll: Option<
+        unsafe extern "C" fn(
+            multi: RawMulti,
+            extra: *mut WaitFd,
+            n: c_uint,
+            timeout_ms: c_int,
+            numfds: *mut c_int,
+        ) -> c_int,
+    >,
+    /// `None` below 7.68: refused at load (see [`Api::wakeup`]).
     #[dlopen2_name = "curl_multi_wakeup"]
-    multi_wakeup: unsafe extern "C" fn(multi: RawMulti) -> c_int,
+    multi_wakeup: Option<unsafe extern "C" fn(multi: RawMulti) -> c_int>,
     #[dlopen2_name = "curl_multi_setopt"]
     multi_setopt: unsafe extern "C" fn(multi: RawMulti, opt: c_int, ...) -> c_int,
     #[dlopen2_name = "curl_share_init"]
@@ -269,7 +308,8 @@ struct Syms {
     share_cleanup: unsafe extern "C" fn(share: RawShare) -> c_int,
     #[dlopen2_name = "curl_share_setopt"]
     share_setopt: unsafe extern "C" fn(share: RawShare, opt: c_int, ...) -> c_int,
-    /// `None` when this libcurl predates WebSocket support (< 7.86).
+    /// `None` (with `ws_recv`) when this libcurl predates WebSocket support
+    /// (< 7.86) or was built without it (`ws` not in its protocols).
     #[dlopen2_name = "curl_ws_send"]
     ws_send: Option<
         unsafe extern "C" fn(
@@ -296,6 +336,9 @@ struct Syms {
 struct Api {
     version_num: u32,
     features: c_int,
+    /// `curl_multi_poll` / `curl_multi_wakeup`, present at the floor.
+    poll: MultiPoll,
+    wakeup: MultiWakeup,
     /// The symbols with the library that keeps them valid; never unloaded.
     syms: Container<Syms>,
 }
@@ -324,9 +367,14 @@ fn load_curl() -> Result<Api, NetError> {
                 break;
             }
             // Not there: try the next name. A library that opened but lacks
-            // a required symbol is an error, as before.
+            // a required symbol predates the floor.
             Err(e @ dlopen2::Error::OpeningLibraryError(_)) => last = Some(e),
-            Err(e) => return Err(NetError::io(format!("libcurl {name}: {e}"))),
+            Err(e) => {
+                return Err(unsupported(format!(
+                    "libcurl {name}: {e} (need libcurl ≥ {})",
+                    CurlVersion(since::FLOOR)
+                )));
+            }
         }
     }
     let mut syms = syms.ok_or_else(|| {
@@ -336,27 +384,51 @@ fn load_curl() -> Result<Api, NetError> {
         ))
     })?;
 
-    // SAFETY: called exactly once (inside `OnceLock` init) before any other curl call.
+    // SAFETY: returns a pointer to static data or null; safe before global init.
+    let info = unsafe { syms.version_info(0) };
+    // SAFETY: non-null result points to libcurl's static version struct,
+    // which has every age-0 field `VersionInfo` declares.
+    let Some(info) = (unsafe { info.as_ref() }) else {
+        return Err(NetError::Unsupported("libcurl reports no version"));
+    };
+    let version_num = info.version_num;
+    let (poll, wakeup) = match (syms.multi_poll, syms.multi_wakeup) {
+        (Some(poll), Some(wakeup)) if version_num >= since::FLOOR => (poll, wakeup),
+        _ => {
+            return Err(unsupported(format!(
+                "libcurl {} is below the {} floor (curl_multi_poll, curl_multi_wakeup)",
+                CurlVersion(version_num),
+                CurlVersion(since::FLOOR)
+            )));
+        }
+    };
+    // 7.86 – 8.10 builds without the experimental WebSocket option still
+    // export `curl_ws_*` (stubs returning CURLE_NOT_BUILT_IN).
+    // SAFETY: `protocols` is a null-terminated list of static strings (age 0).
+    let ws = version_num >= since::WEBSOCKET && unsafe { lists_protocol(info.protocols, b"ws") };
+    if !ws {
+        syms.ws_send = None;
+        syms.ws_recv = None;
+    }
+    // SAFETY: called exactly once (inside `OnceLock` init) before any other
+    // curl call that needs it.
     let rc = unsafe { syms.global_init(CURL_GLOBAL_DEFAULT) };
     if rc != CURLE_OK {
         return Err(NetError::io(format!("curl_global_init failed ({rc})")));
     }
-    // SAFETY: returns a pointer to static data (age ≥ 0 has these fields) or null.
-    let info = unsafe { syms.version_info(0) };
-    // SAFETY: non-null result points to libcurl's static version struct.
-    let (version_num, features) = match unsafe { info.as_ref() } {
-        Some(v) => (v.version_num, v.features),
-        None => (0, 0),
-    };
-    if version_num < 0x07_56_00 {
-        syms.ws_send = None;
-        syms.ws_recv = None;
-    }
     Ok(Api {
         version_num,
-        features,
+        features: info.features,
+        poll,
+        wakeup,
         syms,
     })
+}
+
+/// [`NetError::Unsupported`] with a message built at load: `load_curl`
+/// runs once per process, so this leaks at most one string.
+fn unsupported(msg: String) -> NetError {
+    NetError::Unsupported(msg.leak())
 }
 
 impl Api {
@@ -370,21 +442,10 @@ impl Api {
         unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
     }
 
-    /// `CURL_HTTP_VERSION_3` = h3 raced against TCP with fallback, on a new
-    /// connection only: a pooled HTTP/2 connection is reused as is. TCP
-    /// starts once QUIC stayed silent for curl's happy-eyeballs delay and
-    /// then needs two more round trips to win, so a new connection that
-    /// ends up on TCP is a QUIC failure, not a lost photo finish.
+    /// See [`super::curl_gate::http_version`].
     fn http_version(&self, pref: HttpVersionPref, req: &Prepared) -> c_long {
-        if pref == HttpVersionPref::Http1 {
-            CURL_HTTP_VERSION_1_1
-        } else if req.h3 && self.features & CURL_VERSION_HTTP3 != 0 {
-            CURL_HTTP_VERSION_3
-        } else if self.features & CURL_VERSION_HTTP2 != 0 {
-            CURL_HTTP_VERSION_2TLS
-        } else {
-            CURL_HTTP_VERSION_NONE
-        }
+        let h3_for = req.h3.then_some(&req.uri);
+        super::curl_gate::http_version(pref, h3_for, self.version_num, self.features)
     }
 }
 
@@ -393,7 +454,7 @@ impl Api {
 /// round trip. Safe, body-less requests only (RFC 8470 §2: early data can
 /// be replayed).
 fn early_data(api: &Api, req: &Prepared) -> bool {
-    api.version_num >= 0x08_0b_00
+    api.version_num >= since::EARLY_DATA
         && matches!(req.method, http::Method::GET | http::Method::HEAD)
         && req.uri.scheme() == Some(&http::uri::Scheme::HTTPS)
 }
@@ -426,7 +487,10 @@ fn map_code(code: CurlCode, msg: String, os_errno: c_long, phase: TimeoutPhase) 
         CURLE_ABORTED_BY_CALLBACK | CURLE_WRITE_ERROR => NetError::Cancelled,
         CURLE_UNSUPPORTED_PROTOCOL | CURLE_URL_MALFORMAT => NetError::Invalid(msg),
         CURLE_TOO_MANY_REDIRECTS => NetError::TooManyRedirects,
-        _ if os_errno != 0 => NetError::os(os_errno as i32, msg),
+        // `CURLINFO_OS_ERRNO` is set by socket failures (connect ones map to
+        // `Connect` above); for any other code it is stale (e.g. from a
+        // happy-eyeballs attempt that lost).
+        CURLE_SEND_ERROR | CURLE_RECV_ERROR if os_errno != 0 => NetError::os(os_errno as i32, msg),
         _ => NetError::backend("curl", i64::from(code), msg),
     }
 }
@@ -457,26 +521,37 @@ impl Easy {
         self.raw.as_ptr()
     }
 
-    fn long(&self, opt: c_int, v: c_long) -> Result<(), NetError> {
+    fn long(&self, opt: LongOpt, v: c_long) -> Result<(), NetError> {
         // SAFETY: `opt` is a CURLOPTTYPE_LONG option; variadic arg is a `long`.
         check(self.api, unsafe {
-            (self.api.easy_setopt)(self.raw(), opt, v)
+            (self.api.easy_setopt)(self.raw(), opt.0, v)
         })
     }
 
-    fn off(&self, opt: c_int, v: i64) -> Result<(), NetError> {
+    fn off(&self, opt: OffOpt, v: i64) -> Result<(), NetError> {
         // SAFETY: `opt` is a CURLOPTTYPE_OFF_T option; arg is `curl_off_t` (i64).
         check(self.api, unsafe {
-            (self.api.easy_setopt)(self.raw(), opt, v)
+            (self.api.easy_setopt)(self.raw(), opt.0, v)
         })
     }
 
-    /// String option — libcurl copies it (all string options except POSTFIELDS).
-    fn str(&self, opt: c_int, v: &CStr) -> Result<(), NetError> {
+    fn set_str(&self, opt: StrOpt, v: &CStr) -> CurlCode {
         // SAFETY: CURLOPTTYPE_STRINGPOINT option; curl copies the string.
-        check(self.api, unsafe {
-            (self.api.easy_setopt)(self.raw(), opt, v.as_ptr())
-        })
+        unsafe { (self.api.easy_setopt)(self.raw(), opt.0, v.as_ptr()) }
+    }
+
+    fn str(&self, opt: StrOpt, v: &CStr) -> Result<(), NetError> {
+        check(self.api, self.set_str(opt, v))
+    }
+
+    /// A string option this build may lack (`CURLE_NOT_BUILT_IN` /
+    /// `CURLE_UNKNOWN_OPTION`): then it stays unset, which is fine where
+    /// the option only enables or disables a feature the build lacks.
+    fn str_if_built(&self, opt: StrOpt, v: &CStr) -> Result<(), NetError> {
+        match self.set_str(opt, v) {
+            code if not_in_build(code) => Ok(()),
+            code => check(self.api, code),
+        }
     }
 
     fn set_url(&self, mut url: String) -> Result<(), NetError> {
@@ -489,10 +564,10 @@ impl Easy {
     /// # Safety
     /// `v` must stay valid (and, for callbacks, have the right signature)
     /// for as long as curl may use it.
-    unsafe fn ptr(&self, opt: c_int, v: *const c_void) -> Result<(), NetError> {
+    unsafe fn ptr(&self, opt: PtrOpt, v: *const c_void) -> Result<(), NetError> {
         // SAFETY: caller guarantees lifetime; option takes a pointer.
         check(self.api, unsafe {
-            (self.api.easy_setopt)(self.raw(), opt, v)
+            (self.api.easy_setopt)(self.raw(), opt.0, v)
         })
     }
 
@@ -554,12 +629,7 @@ impl Easy {
     }
 
     /// Native redirect following (`redirects.follows()`).
-    fn follow(
-        &self,
-        redirects: crate::Redirects,
-        method: &http::Method,
-        body: Option<&Bytes>,
-    ) -> Result<(), NetError> {
+    fn follow(&self, redirects: crate::Redirects, method: &http::Method) -> Result<(), NetError> {
         let custom = !matches!(
             *method,
             http::Method::GET | http::Method::HEAD | http::Method::POST
@@ -567,21 +637,21 @@ impl Easy {
         // GET / HEAD / POST: curl's defaults are the policy (301/302 POST
         // → GET, 303 → GET or HEAD, 307/308 keep), and Authorization /
         // Cookie are not sent to another origin.
-        // Custom methods carry their body as POSTFIELDS (curl's POST
-        // state): keep it on 301/302 as the policy does; OBEYCODE
-        // (≥ 8.13) turns them into GET on 303. Older curl, and (through at
-        // least 8.13) a body-less custom method, keep the method on 303.
-        let obey = custom && self.api.version_num >= 0x08_0d_00;
+        // Custom methods carry their body, even an empty one, as
+        // POSTFIELDS (curl's POST state): keep it on 301/302 as the policy
+        // does; OBEYCODE (≥ 8.13) turns them into GET on 303. Older curl
+        // keeps the method on 303.
+        let obey = custom && self.api.version_num >= since::FOLLOW_OBEYCODE;
         self.long(
             CURLOPT_FOLLOWLOCATION,
             if obey { CURLFOLLOW_OBEYCODE } else { 1 },
         )?;
-        if custom && body.is_some() {
+        if custom {
             self.long(CURLOPT_POSTREDIR, CURL_REDIR_POST_301 | CURL_REDIR_POST_302)?;
         }
         self.long(CURLOPT_MAXREDIRS, c_long::from(redirects.max))?;
         // Never follow to FTP(S) (curl's default redirect set).
-        if self.api.version_num >= 0x07_55_00 {
+        if self.api.version_num >= since::REDIR_PROTOCOLS_STR {
             self.str(CURLOPT_REDIR_PROTOCOLS_STR, c"http,https")?;
         } else {
             self.long(CURLOPT_REDIR_PROTOCOLS, CURLPROTO_HTTP | CURLPROTO_HTTPS)?;
@@ -650,7 +720,9 @@ impl Easy {
             // (curl reads them only while PROXY / NOPROXY are unset).
             ProxyOptions::Custom(c) => {
                 let Some(p) = c.for_target(target) else {
-                    return self.str(CURLOPT_PROXY, c""); // none for this scheme: direct
+                    // None for this scheme: direct (a build without proxy
+                    // support reads no proxy environment either).
+                    return self.str_if_built(CURLOPT_PROXY, c"");
                 };
                 let url = format!("{}://{p}", proxy_scheme(self.api, p)?);
                 self.str(CURLOPT_PROXY, &cstring(&url, "proxy")?)?;
@@ -660,7 +732,7 @@ impl Easy {
                     &cstring(&curl_bypass(&c.bypass), "proxy bypass")?,
                 )
             }
-            ProxyOptions::None => self.str(CURLOPT_PROXY, c""),
+            ProxyOptions::None => self.str_if_built(CURLOPT_PROXY, c""),
             _ => Ok(()), // System: curl honours *_proxy env vars
         }
     }
@@ -818,7 +890,7 @@ impl Handle {
             .map_err(|_| NetError::io("curl reactor stopped"))?;
         if let Some(m) = *self.wake() {
             // SAFETY: multi is alive while `wake` is Some (checked under the lock).
-            let _ = unsafe { (self.api.multi_wakeup)(m.0.as_ptr()) };
+            let _ = unsafe { (self.api.wakeup)(m.0.as_ptr()) };
         }
         Ok(())
     }
@@ -895,6 +967,8 @@ struct Transfer {
     /// The current hop's connection is up (`prereq_cb`); `None` without
     /// PREREQ support (curl < 7.80).
     connected: Option<bool>,
+    /// Joins the cookie jar or not ([`Shares::get`]).
+    jar: Jar,
     errbuf: ErrBuf,
 }
 
@@ -1142,6 +1216,8 @@ struct Ws {
     /// First field: dropped before the buffers below.
     easy: Easy,
     id: usize,
+    /// Joins the cookie jar or not ([`Shares::get`]).
+    jar: Jar,
     state: WsState,
 }
 
@@ -1195,23 +1271,42 @@ impl WsOpen {
         }
     }
 
-    fn kill(&mut self, err: NetError) {
-        self.want = 0; // never poll a dead socket (readiness would spin the reactor)
-        for (.., reply) in self.sendq.drain(..) {
-            reply.complete(Err(err.clone()));
-        }
+    /// Operations fail with `err` from now on; frames already queued (a
+    /// close among them) still flush.
+    fn fail(&mut self, err: NetError) {
         for reply in self.recvq.drain(..) {
             reply.complete(Err(err.clone()));
         }
         self.dead.get_or_insert(err);
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one send + receive state machine pass"
-    )]
+    /// The transport is gone: nothing can be sent either.
+    fn kill(&mut self, err: NetError) {
+        self.want = 0; // never poll a dead socket (readiness would spin the reactor)
+        for (.., reply) in self.sendq.drain(..) {
+            reply.complete(Err(err.clone()));
+        }
+        self.fail(err);
+    }
+
+    /// Queue our close frame (once), behind any frame already in flight so
+    /// frames never interleave.
+    fn queue_close(&mut self, payload: Bytes) {
+        if !std::mem::replace(&mut self.close_sent, true) {
+            let (tx, _rx) = oneshot::channel();
+            self.sendq.push_back((payload, CURLWS_CLOSE, 0, tx));
+            self.want |= CURL_WAIT_POLLOUT; // flushed on the next service pass
+        }
+    }
+
     fn service(&mut self, easy: &Easy, send: WsSend, recv: WsRecv) {
         self.want = 0;
+        self.flush(easy, send);
+        self.receive(easy, recv);
+    }
+
+    /// Send queued frames in order, without blocking.
+    fn flush(&mut self, easy: &Easy, send: WsSend) {
         while let Some((buf, flags, off, _)) = self.sendq.front_mut() {
             let rest = &buf[*off..];
             let mut written = 0usize;
@@ -1249,6 +1344,10 @@ impl WsOpen {
                 }
             }
         }
+    }
+
+    /// Answer queued receives (none once failed).
+    fn receive(&mut self, easy: &Easy, recv: WsRecv) {
         if !self.recvq.is_empty() && self.buf.is_empty() {
             self.buf = vec![0; WS_BUF];
         }
@@ -1305,16 +1404,10 @@ impl WsOpen {
                         Err(e) => return self.kill(e),
                     };
                     self.peer_closed = true;
-                    if !self.close_sent {
-                        // Echo the close (RFC 6455 §5.5.1); flushed on the next service pass.
-                        self.close_sent = true;
-                        let (tx, _rx) = oneshot::channel();
-                        let echo = close.as_ref().map_or_else(Bytes::new, |(code, _)| {
-                            Bytes::copy_from_slice(&code.to_be_bytes())
-                        });
-                        self.sendq.push_back((echo, CURLWS_CLOSE, 0, tx));
-                        self.want |= CURL_WAIT_POLLOUT;
-                    }
+                    // Echo the close (RFC 6455 §5.5.1).
+                    self.queue_close(close.as_ref().map_or_else(Bytes::new, |(code, _)| {
+                        Bytes::copy_from_slice(&code.to_be_bytes())
+                    }));
                     WsMessage::Close(close)
                 } else if flags & CURLWS_PING != 0 {
                     WsMessage::Ping(payload)
@@ -1333,22 +1426,11 @@ impl WsOpen {
                 self.data_flags = flags;
             }
             if self.data.len() + chunk.len() > self.max_message {
-                // Best effort: one close frame (1009), then the socket is dead.
-                let close = crate::ws::CLOSE_TOO_BIG.to_be_bytes();
-                let mut written = 0usize;
-                // SAFETY: open connect-only easy on the reactor thread.
-                let _ = unsafe {
-                    send(
-                        easy.raw(),
-                        close.as_ptr().cast(),
-                        close.len(),
-                        &raw mut written,
-                        0,
-                        CURLWS_CLOSE,
-                    )
-                };
-                self.close_sent = true;
-                return self.kill(NetError::BodyLimit(self.max_message as u64));
+                // Close with 1009; the socket only flushes from now on.
+                self.queue_close(Bytes::copy_from_slice(
+                    &crate::ws::CLOSE_TOO_BIG.to_be_bytes(),
+                ));
+                return self.fail(NetError::BodyLimit(self.max_message as u64));
             }
             self.data.extend_from_slice(chunk);
             if bytesleft > 0 || flags & CURLWS_CONT != 0 {
@@ -1376,10 +1458,79 @@ impl WsOpen {
 
 // —— Reactor ————————————————————————————————————————————————————————
 
+/// Share handles, used on the reactor thread only (no lock callbacks).
+/// One multi already shares connections + DNS; these carry TLS sessions
+/// across easy handles, and `jar` also the cookie jar: `CURLOPT_SHARE` of a
+/// cookie-sharing handle turns the jar on for that easy, so requests
+/// without cookies take `plain`. Either may be null (OOM: no sharing).
+struct Shares {
+    plain: RawShare,
+    /// Null unless the client uses cookies.
+    jar: RawShare,
+}
+
+/// Whether an easy handle joins the client's cookie jar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Jar {
+    Join,
+    Skip,
+}
+
+impl Jar {
+    fn of(req: &Prepared) -> Self {
+        if req.use_cookies {
+            Self::Join
+        } else {
+            Self::Skip
+        }
+    }
+}
+
+impl Shares {
+    fn new(api: &Api, options: &ClientOptions) -> Self {
+        let share = |data: &[c_int]| {
+            // SAFETY: plain constructor (null on OOM).
+            let share = unsafe { (api.share_init)() };
+            if !share.is_null() {
+                for &d in data {
+                    // SAFETY: CURLSHOPT_SHARE reads one `int` (`curl_lock_data`).
+                    let _ = unsafe { (api.share_setopt)(share, CURLSHOPT_SHARE, d) };
+                }
+            }
+            share
+        };
+        Self {
+            plain: share(&[CURL_LOCK_DATA_SSL_SESSION]),
+            jar: if options.use_cookies {
+                share(&[CURL_LOCK_DATA_SSL_SESSION, CURL_LOCK_DATA_COOKIE])
+            } else {
+                ptr::null_mut()
+            },
+        }
+    }
+
+    fn get(&self, jar: Jar) -> RawShare {
+        if jar == Jar::Join && !self.jar.is_null() {
+            self.jar
+        } else {
+            self.plain
+        }
+    }
+
+    fn cleanup(&self, api: &Api) {
+        for share in [self.plain, self.jar] {
+            if !share.is_null() {
+                // SAFETY: no easy references the share anymore.
+                let _ = unsafe { (api.share_cleanup)(share) };
+            }
+        }
+    }
+}
+
 struct Reactor {
     api: &'static Api,
     multi: RawMulti,
-    share: RawShare,
+    shares: Shares,
     handle: Arc<Handle>,
     http: HashMap<usize, TransferBox>,
     ws: HashMap<usize, Ws>,
@@ -1397,9 +1548,10 @@ impl Reactor {
         while rt::os_callback(|| self.turn(rx)) && !self.finished() {
             self.fds.clear();
             for ws in self.ws.values() {
+                // A failed socket may still flush its close (`want` is
+                // cleared once the transport is gone).
                 if let WsState::Open(o) = &ws.state
                     && o.want != 0
-                    && o.dead.is_none()
                 {
                     self.fds.push(WaitFd {
                         fd: o.sock,
@@ -1412,7 +1564,7 @@ impl Reactor {
             // SAFETY: `fds` valid for its length. curl shortens the wait to its
             // own next timeout; senders interrupt it with curl_multi_wakeup.
             let _ = unsafe {
-                (self.api.multi_poll)(
+                (self.api.poll)(
                     self.multi,
                     self.fds.as_mut_ptr(),
                     self.fds.len() as c_uint,
@@ -1454,7 +1606,7 @@ impl Reactor {
                 if t.tx.is_closed() {
                     return;
                 }
-                t.easy.attach_share(self.share);
+                t.easy.attach_share(self.shares.get(t.jar));
                 let (id, easy) = (t.id, t.easy.raw());
                 // SAFETY: valid easy + multi, reactor thread.
                 let rc = unsafe { (self.api.multi_add)(self.multi, easy) };
@@ -1487,7 +1639,7 @@ impl Reactor {
                 }
             }
             Cmd::WsConnect(ws) => {
-                ws.easy.attach_share(self.share);
+                ws.easy.attach_share(self.shares.get(ws.jar));
                 // SAFETY: valid easy + multi.
                 let rc = unsafe { (self.api.multi_add)(self.multi, ws.easy.raw()) };
                 if rc == 0 {
@@ -1501,23 +1653,13 @@ impl Reactor {
                 if let Some(mut ws) = self.ws.remove(&id) {
                     // Connecting: dropping `reply` is all (the future is gone).
                     if let WsState::Open(o) = &mut ws.state {
-                        if !o.close_sent && o.dead.is_none() {
-                            // Best-effort close frame (1000) without blocking.
-                            if let Some(send) = self.api.ws_send {
-                                let code = 1000u16.to_be_bytes();
-                                let mut sent = 0;
-                                // SAFETY: open connect-only easy, reactor thread.
-                                let _ = unsafe {
-                                    send(
-                                        ws.easy.raw(),
-                                        code.as_ptr().cast(),
-                                        2,
-                                        &raw mut sent,
-                                        0,
-                                        CURLWS_CLOSE,
-                                    )
-                                };
-                            }
+                        // Best-effort close (1000): one flush without
+                        // blocking, in order behind any frame in flight.
+                        if o.dead.is_none() {
+                            o.queue_close(Bytes::copy_from_slice(&1000u16.to_be_bytes()));
+                        }
+                        if let Some(send) = self.api.ws_send {
+                            o.flush(&ws.easy, send);
                         }
                         o.kill(NetError::Cancelled);
                     }
@@ -1614,6 +1756,11 @@ impl Reactor {
         else {
             unreachable!("drain_done passes connecting sockets only");
         };
+        if !headers.raw.is_null() {
+            // SAFETY: null clears the option, so curl keeps no pointer into
+            // the list freed next.
+            let _ = unsafe { ws.easy.ptr(CURLOPT_HTTPHEADER, ptr::null()) };
+        }
         drop(headers);
         let code = ws.easy.info_long(CURLINFO_RESPONSE_CODE);
         let outcome = if result != CURLE_OK {
@@ -1656,8 +1803,9 @@ impl Reactor {
             return;
         };
         for ws in self.ws.values_mut() {
+            // A failed socket still flushes its queued close.
             if let WsState::Open(o) = &mut ws.state
-                && o.dead.is_none()
+                && (o.dead.is_none() || !o.sendq.is_empty())
             {
                 o.service(&ws.easy, send, recv);
             }
@@ -1683,10 +1831,7 @@ impl Reactor {
         }
         // SAFETY: all easies removed; multi owned by this thread.
         let _ = unsafe { (self.api.multi_cleanup)(self.multi) };
-        if !self.share.is_null() {
-            // SAFETY: no easy references the share anymore.
-            let _ = unsafe { (self.api.share_cleanup)(self.share) };
-        }
+        self.shares.cleanup(self.api);
     }
 }
 
@@ -1739,21 +1884,7 @@ impl PlatformClient {
             // SAFETY: CURLMOPT_MAX_HOST_CONNECTIONS takes a `long`.
             let _ = unsafe { (api.multi_setopt)(multi.as_ptr(), CURLMOPT_MAX_HOST_CONNECTIONS, n) };
         }
-        // One multi already shares connections + DNS; the share handle only
-        // carries the cookie jar and TLS sessions across easy handles. All
-        // users run on the reactor thread, so no lock callbacks are needed.
-        // SAFETY: plain constructor (null on OOM → run without sharing).
-        let share = unsafe { (api.share_init)() };
-        if !share.is_null() {
-            // SAFETY: CURLSHOPT_SHARE reads one `int` (`curl_lock_data`).
-            let _ =
-                unsafe { (api.share_setopt)(share, CURLSHOPT_SHARE, CURL_LOCK_DATA_SSL_SESSION) };
-            if self.options.use_cookies {
-                // SAFETY: as above.
-                let _ =
-                    unsafe { (api.share_setopt)(share, CURLSHOPT_SHARE, CURL_LOCK_DATA_COOKIE) };
-            }
-        }
+        let shares = Shares::new(api, &self.options);
         let (tx, rx) = mpsc::channel();
         let handle = Arc::new(Handle {
             api,
@@ -1763,7 +1894,7 @@ impl PlatformClient {
         let reactor = SendReactor(Reactor {
             api,
             multi: multi.as_ptr(),
-            share,
+            shares,
             handle: Arc::clone(&handle),
             http: HashMap::new(),
             ws: HashMap::new(),
@@ -1821,7 +1952,8 @@ impl PlatformClient {
             redirects: req.redirects,
             decompress: req.decompress,
             intake: Intake::Open,
-            connected: (api.version_num >= 0x07_50_00).then_some(false),
+            connected: (api.version_num >= since::PREREQ).then_some(false),
+            jar: Jar::of(&req),
             errbuf: ErrBuf::new(),
         });
         let raw = tb.0.as_ptr();
@@ -1859,15 +1991,16 @@ impl PlatformClient {
             // SAFETY: body bytes owned by the transfer (not copied by curl).
             unsafe { e.ptr(CURLOPT_POSTFIELDS, body.as_ptr().cast()) }?;
             e.off(CURLOPT_POSTFIELDSIZE_LARGE, body.len() as i64)?;
-        } else if req.method == http::Method::POST {
-            // Without POSTFIELDS curl would read the body from stdin.
+        } else if sends_empty_body(&req.method) {
+            // `Content-Length: 0` (a POST without POSTFIELDS would read
+            // stdin; other methods would send no length).
             // SAFETY: static empty string.
             unsafe { e.ptr(CURLOPT_POSTFIELDS, c"".as_ptr().cast()) }?;
             e.off(CURLOPT_POSTFIELDSIZE_LARGE, 0)?;
         }
 
         if req.redirects.follows() {
-            e.follow(req.redirects, &req.method, t.req_body.as_ref())?;
+            e.follow(req.redirects, &req.method)?;
         }
         if t.decompress {
             e.str(CURLOPT_ACCEPT_ENCODING, c"")?; // every encoding curl supports
@@ -1877,7 +2010,7 @@ impl PlatformClient {
         if matches!(version, CURL_HTTP_VERSION_2TLS | CURL_HTTP_VERSION_3) {
             e.long(CURLOPT_PIPEWAIT, 1)?; // prefer multiplexing over new connections
         }
-        if api.version_num >= 0x08_07_00 {
+        if api.version_num >= since::SHARED_RECV_BUFFER {
             e.long(CURLOPT_BUFFERSIZE, READ_SIZE)?;
         }
         if early_data(api, &req) {
@@ -1907,8 +2040,10 @@ impl PlatformClient {
         }
         e.set_proxy(&self.options.proxy, &req.uri)?;
         if req.use_cookies {
-            // Empty COOKIEFILE enables the in-memory cookie engine (no disk jar).
-            e.str(CURLOPT_COOKIEFILE, c"")?;
+            // Empty COOKIEFILE enables the in-memory cookie engine (no disk
+            // jar). Cookies are on by default: a build without them still
+            // serves requests, cookie-less.
+            e.str_if_built(CURLOPT_COOKIEFILE, c"")?;
         }
         Ok(())
     }
@@ -1920,7 +2055,7 @@ impl PlatformClient {
         let api = curl()?;
         if api.ws_send.is_none() || api.ws_recv.is_none() {
             return Err(NetError::Unsupported(
-                "libcurl websocket (need curl ≥ 7.86)",
+                "libcurl WebSockets (need curl ≥ 7.86 built with ws)",
             ));
         }
         let handle = self.handle()?;
@@ -1940,11 +2075,13 @@ impl PlatformClient {
             ..req.timeouts
         })?;
         self.common(&easy, &req)?;
+        let jar = Jar::of(&req);
         drop(req);
         let (reply, rx) = oneshot::channel();
         handle.post(Cmd::WsConnect(Box::new(Ws {
             easy,
             id,
+            jar,
             state: WsState::Connecting {
                 _headers: headers,
                 reply,
@@ -2145,5 +2282,12 @@ mod tests {
             map_code(56, String::new(), 104, TimeoutPhase::Idle),
             NetError::Io(_)
         ));
+        assert!(
+            matches!(
+                map_code(92, String::new(), 111, TimeoutPhase::Idle),
+                NetError::Backend { code: 92, .. }
+            ),
+            "a stale errno does not override an HTTP/2 stream error"
+        );
     }
 }
