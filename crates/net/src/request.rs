@@ -101,15 +101,13 @@ impl Request {
 
     /// UTF-8 body from [`Text`] / `&str` / `String`.
     #[must_use]
-    pub fn text(self, value: impl Into<Text>) -> Self {
-        let text: Text = value.into();
-        let mut req = self;
-        req.headers.insert(
+    pub fn text(mut self, value: impl Into<Text>) -> Self {
+        let text = value.into();
+        self.headers.insert(
             http::header::CONTENT_TYPE,
-            HeaderValue::from_static("text/plain; charset=utf-8"),
+            HeaderValue::from_static(Text::CONTENT_TYPE),
         );
-        req.body = Some(text.into_bytes());
-        req
+        self.body(text.into_bytes())
     }
 
     /// Serialize `value` with a consumer [`Format`] (serde types → [`bytes::Bytes`]).

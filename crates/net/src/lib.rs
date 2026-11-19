@@ -85,7 +85,7 @@ impl std::fmt::Debug for Client {
 }
 
 /// What a request is prepared for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 enum Kind {
     Http,
     WebSocket,
@@ -105,7 +105,7 @@ impl Client {
     /// # Errors
     /// The OS backend is unavailable (e.g. no libcurl).
     pub fn new() -> Result<Self, NetError> {
-        ClientOptions::default().build()
+        Self::with_options(ClientOptions::default())
     }
 
     /// Options builder; finish with [`ClientOptions::build`].
@@ -280,29 +280,28 @@ impl Client {
 }
 
 /// HTTP requests need `http(s)`; WebSocket requests get `ws(s)` (`http(s)` mapped).
-fn normalize_scheme(url: String, kind: Kind) -> Result<String, NetError> {
+fn normalize_scheme(mut url: String, kind: Kind) -> Result<String, NetError> {
     let scheme = url.split_once("://").map_or("", |(s, _)| s);
-    let ws = kind == Kind::WebSocket;
-    let ok = if ws {
-        match scheme.to_ascii_lowercase().as_str() {
-            "ws" | "wss" => return Ok(url),
-            "http" => return Ok(format!("ws{}", &url[4..])),
-            "https" => return Ok(format!("wss{}", &url[5..])),
-            _ => false,
+    let http = scheme.eq_ignore_ascii_case("http");
+    let https = scheme.eq_ignore_ascii_case("https");
+    match kind {
+        Kind::Http if http || https => return Ok(url),
+        Kind::WebSocket if http || https => {
+            url.replace_range(..scheme.len(), if https { "wss" } else { "ws" });
+            return Ok(url);
         }
-    } else {
-        scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
-    };
-    if ok {
-        Ok(url)
-    } else {
-        let want = if ws {
-            "ws(s):// or http(s)://"
-        } else {
-            "http(s)://"
-        };
-        Err(NetError::Invalid(format!("url {url:?} must be {want}")))
+        Kind::WebSocket
+            if scheme.eq_ignore_ascii_case("ws") || scheme.eq_ignore_ascii_case("wss") =>
+        {
+            return Ok(url);
+        }
+        _ => {}
     }
+    let want = match kind {
+        Kind::Http => "http(s)://",
+        Kind::WebSocket => "ws(s):// or http(s)://",
+    };
+    Err(NetError::Invalid(format!("url {url:?} must be {want}")))
 }
 
 /// `scheme://…` per RFC 3986 (`ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )`).

@@ -142,7 +142,7 @@ impl IntoBody for Raw {
 impl IntoBody for Text {
     #[inline]
     fn into_body(self) -> Result<(Bytes, Option<&'static str>), NetError> {
-        Ok((self.bytes, Some("text/plain; charset=utf-8")))
+        Ok((self.bytes, Some(Self::CONTENT_TYPE)))
     }
 }
 
@@ -268,6 +268,8 @@ pub struct Text {
 }
 
 impl Text {
+    pub(crate) const CONTENT_TYPE: &str = "text/plain; charset=utf-8";
+
     /// Static text.
     #[inline]
     pub fn from_static(s: &'static str) -> Self {

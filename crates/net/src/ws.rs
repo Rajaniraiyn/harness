@@ -1,5 +1,4 @@
-//! WebSocket messages and connection. Close / ping / pong semantics live
-//! here once; backends only move frames.
+//! WebSocket messages, shared frame validation, and the connection API.
 
 use bytes::Bytes;
 use serde::Serialize;
