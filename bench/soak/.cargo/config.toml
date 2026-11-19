@@ -1,0 +1,2 @@
+[build]
+rustflags = ["--cfg", "net_test_tls"]
