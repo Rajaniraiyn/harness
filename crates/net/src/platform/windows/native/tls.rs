@@ -158,7 +158,8 @@ pub(crate) struct Session {
     /// NUL-terminated server name (`InitializeSecurityContextW` target).
     target: Box<[u16]>,
     sizes: Sizes,
-    alpn: Alpn,
+    /// A partial post-handshake message must resume before decryption.
+    in_handshake: bool,
 }
 
 // SAFETY: an SSPI context may move between threads; it is used by one owner
@@ -169,7 +170,6 @@ impl std::fmt::Debug for Session {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Session")
             .field("sizes", &self.sizes)
-            .field("alpn", &self.alpn)
             .finish_non_exhaustive()
     }
 }
@@ -182,14 +182,10 @@ impl Drop for Session {
 }
 
 impl Session {
-    pub(crate) fn alpn(&self) -> Alpn {
-        self.alpn
-    }
-
     /// Feed post-handshake bytes (`SEC_I_RENEGOTIATE`'s remainder) back to
     /// `InitializeSecurityContextW`. Returns `None` when more bytes are
     /// needed, else how many of `input` were consumed.
-    pub(crate) fn post_handshake(
+    fn post_handshake(
         &mut self,
         input: &mut [u8],
         reply: &mut Vec<u8>,
@@ -379,15 +375,14 @@ impl Drop for Pending {
     }
 }
 
-/// Run the TLS handshake for `host` on `sock`. Returns the session and the
-/// bytes received after the handshake's last message (application records
-/// to open first).
+/// Return the TLS session, negotiated protocol and any application records
+/// received after the handshake's last message.
 pub(crate) async fn handshake(
     sock: &Socket,
     cred: &Arc<Credential>,
     host: &str,
     offer: Alpn,
-) -> Result<(Session, Vec<u8>), NetError> {
+) -> Result<(Session, Alpn, Vec<u8>), NetError> {
     let target: Box<[u16]> = wide(host).into();
     let mut out = Vec::new();
     let alpn: &[u8] = alpn_offer(offer);
@@ -428,14 +423,14 @@ pub(crate) async fn handshake(
             trailer: 0,
             max_plaintext: 0,
         },
-        alpn: Alpn::Http1,
+        in_handshake: false,
     };
     if cred.verify == Verify::Os {
         verify_peer(&session.ctx, host).await?;
     }
     session.sizes = stream_sizes(&session.ctx)?;
-    session.alpn = negotiated(&session.ctx);
-    Ok((session, rx))
+    let alpn = negotiated(&session.ctx);
+    Ok((session, alpn, rx))
 }
 
 /// Append at least one received byte to `v`; EOF mid-handshake is an error.
@@ -629,30 +624,10 @@ fn tls_error(api: &str, s: HRESULT) -> NetError {
 
 // ————————————————————————————— SChannel records —————————————————————————————
 
-/// The record layer over an established [`Session`]: `EncryptMessage` /
-/// `DecryptMessage`, records sealed / opened **in place**, nothing
-/// allocated per record.
-#[derive(Debug)]
-pub(crate) struct Sspi {
-    session: Session,
-    /// A post-handshake message was cut off: the next `open` feeds
-    /// `InitializeSecurityContextW` first.
-    in_handshake: bool,
-}
-
-impl Sspi {
-    pub(crate) fn new(session: Session) -> Self {
-        Self {
-            session,
-            in_handshake: false,
-        }
-    }
-}
-
-impl Sspi {
+impl Session {
     /// Framing overheads (constant for the session).
     pub(crate) fn sizes(&self) -> Sizes {
-        self.session.sizes
+        self.sizes
     }
 
     /// Encrypt one record in place. On entry `record` is
@@ -665,7 +640,7 @@ impl Sspi {
     pub(crate) fn seal(&mut self, record: &mut [u8], len: usize) -> Result<usize, NetError> {
         let Sizes {
             header, trailer, ..
-        } = self.session.sizes;
+        } = self.sizes;
         let Some(rest) = record.get_mut(..header + len + trailer) else {
             return Err(NetError::Tls("record buffer too small".into()));
         };
@@ -679,7 +654,7 @@ impl Sspi {
         ];
         let d = desc(&mut b);
         // SAFETY: established context; `b` describes disjoint ranges of `record`.
-        let s = unsafe { id::EncryptMessage(&raw const self.session.ctx, 0, &raw const d, 0) };
+        let s = unsafe { id::EncryptMessage(&raw const self.ctx, 0, &raw const d, 0) };
         if s != SEC_E_OK {
             return Err(tls_error("EncryptMessage", s));
         }
@@ -694,7 +669,7 @@ impl Sspi {
     /// [`NetError::Tls`] for a corrupt record or a failed post-handshake step.
     pub(crate) fn open(&mut self, data: &mut [u8], reply: &mut Vec<u8>) -> Result<Open, NetError> {
         if self.in_handshake {
-            return Ok(match self.session.post_handshake(data, reply)? {
+            return Ok(match self.post_handshake(data, reply)? {
                 Some(used) => {
                     self.in_handshake = false;
                     Open::Data { used, plain: 0..0 }
@@ -714,8 +689,7 @@ impl Sspi {
         ];
         let d = desc(&mut b);
         // SAFETY: established context; `b` describes `data`, decrypted in place.
-        let s =
-            unsafe { id::DecryptMessage(&raw const self.session.ctx, &raw const d, 0, null_mut()) };
+        let s = unsafe { id::DecryptMessage(&raw const self.ctx, &raw const d, 0, null_mut()) };
         match s {
             SEC_E_INCOMPLETE_MESSAGE => return Ok(Open::Incomplete),
             SEC_I_CONTEXT_EXPIRED => return Ok(Open::Closed),
@@ -738,7 +712,7 @@ impl Sspi {
             // TLS 1.3 NewSessionTicket / KeyUpdate (or a 1.2 renegotiation):
             // the remainder goes back through the handshake engine.
             let rest = &mut data[used..];
-            match self.session.post_handshake(rest, reply)? {
+            match self.post_handshake(rest, reply)? {
                 Some(n) => used += n,
                 None => self.in_handshake = true,
             }
@@ -756,11 +730,11 @@ impl Sspi {
         )];
         let d = desc(&mut b);
         // SAFETY: established context; `d` describes the shutdown token.
-        if unsafe { id::ApplyControlToken(&raw const self.session.ctx, &raw const d) } == SEC_E_OK {
+        if unsafe { id::ApplyControlToken(&raw const self.ctx, &raw const d) } == SEC_E_OK {
             let _ = isc(
-                &self.session.cred,
-                &mut self.session.ctx,
-                &self.session.target,
+                &self.cred,
+                &mut self.ctx,
+                &self.target,
                 Input::Token(&mut []),
                 out,
             );

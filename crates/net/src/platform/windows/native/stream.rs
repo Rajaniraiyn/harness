@@ -13,7 +13,7 @@ use bytes::BytesMut;
 use super::super::Origin;
 use super::pool::Lease;
 use super::tcp::Socket;
-use super::tls::{self, Alpn, Credential, Open, Sizes, Sspi};
+use super::tls::{self, Alpn, Credential, Open, Session, Sizes};
 use crate::error::NetError;
 
 /// Receive sizing: start small (small responses allocate little), double
@@ -46,26 +46,13 @@ const KEEP_WRITE: usize = WRITE_WINDOW + WRITE_WINDOW / 4;
 pub(crate) const MAX_BACKLOG: usize = 4 * WRITE_WINDOW;
 
 struct TlsState {
-    rec: Sspi,
-    sizes: Sizes,
+    session: Session,
     /// Ciphertext not yet opened (`crx[..]`, front = next record).
     crx: Vec<u8>,
     /// Post-handshake replies waiting to go out.
     reply: Vec<u8>,
     /// `close_notify` received.
     closed: bool,
-}
-
-impl TlsState {
-    fn new(rec: Sspi, leftover: Vec<u8>) -> Self {
-        Self {
-            sizes: rec.sizes(),
-            rec,
-            crx: leftover,
-            reply: Vec::new(),
-            closed: false,
-        }
-    }
 }
 
 /// A connected transport stream.
@@ -121,9 +108,14 @@ impl Conn {
             self.tls.is_none() && self.rx.is_empty() && self.wbuf.is_empty(),
             "TLS starts on a fresh, drained stream"
         );
-        let (session, leftover) = tls::handshake(&self.sock, cred, host, offer).await?;
-        self.alpn = session.alpn();
-        self.tls = Some(TlsState::new(Sspi::new(session), leftover));
+        let (session, alpn, crx) = tls::handshake(&self.sock, cred, host, offer).await?;
+        self.alpn = alpn;
+        self.tls = Some(TlsState {
+            session,
+            crx,
+            reply: Vec::new(),
+            closed: false,
+        });
         Ok(())
     }
 
@@ -166,7 +158,7 @@ impl Conn {
             if !t.reply.is_empty() {
                 // Rare (KeyUpdate / renegotiation): queue behind pending writes.
                 self.wbuf.append(&mut t.reply);
-                let _ = try_flush(&self.sock, &mut self.wbuf);
+                try_flush(&self.sock, &mut self.wbuf);
             }
             if got > 0 {
                 return Poll::Ready(Ok(got));
@@ -213,7 +205,7 @@ impl Conn {
             header,
             trailer,
             max_plaintext,
-        } = t.sizes;
+        } = t.session.sizes();
         // One allocation for every record of this write (growing per record
         // would reallocate a window-sized buffer several times per request).
         let per = max_plaintext.max(1);
@@ -225,7 +217,7 @@ impl Conn {
             let at = self.wbuf.len();
             self.wbuf.resize(at + header + n + trailer, 0);
             fill(off, &mut self.wbuf[at + header..at + header + n]);
-            let sealed = t.rec.seal(&mut self.wbuf[at..], n)?;
+            let sealed = t.session.seal(&mut self.wbuf[at..], n)?;
             self.wbuf.truncate(at + sealed);
             off += n;
         }
@@ -310,11 +302,9 @@ impl Conn {
     /// Best-effort graceful close: `close_notify`, then FIN.
     pub(crate) fn shutdown(&mut self) {
         if let Some(t) = &mut self.tls {
-            let mut out = Vec::new();
-            t.rec.close_notify(&mut out);
-            self.wbuf.append(&mut out);
+            t.session.close_notify(&mut self.wbuf);
         }
-        let _ = try_flush(&self.sock, &mut self.wbuf);
+        try_flush(&self.sock, &mut self.wbuf);
         self.sock.shutdown_send();
     }
 
@@ -333,7 +323,7 @@ fn open_all(t: &mut TlsState, rx: &mut BytesMut) -> Result<usize, NetError> {
     let mut pos = 0;
     let mut got = 0;
     while pos < t.crx.len() && !t.closed {
-        match t.rec.open(&mut t.crx[pos..], &mut t.reply)? {
+        match t.session.open(&mut t.crx[pos..], &mut t.reply)? {
             Open::Incomplete => break,
             Open::Closed => t.closed = true,
             Open::Data { used, plain } => {
@@ -354,19 +344,13 @@ fn open_all(t: &mut TlsState, rx: &mut BytesMut) -> Result<usize, NetError> {
 
 /// Send what the socket takes right now (no readiness wait, so no waker is
 /// registered over the owning task's).
-fn try_flush(sock: &Socket, wbuf: &mut Vec<u8>) -> io::Result<()> {
+fn try_flush(sock: &Socket, wbuf: &mut Vec<u8>) {
     let mut at = 0;
-    let r = loop {
-        if at == wbuf.len() {
-            break Ok(());
-        }
-        match sock.try_send(&wbuf[at..]) {
-            Ok(n) if n > 0 => at += n,
-            Ok(_) => break Err(io::ErrorKind::WriteZero.into()),
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break Ok(()),
-            Err(e) => break Err(e),
-        }
-    };
+    while at < wbuf.len() {
+        let Ok(n @ 1..) = sock.try_send(&wbuf[at..]) else {
+            break;
+        };
+        at += n;
+    }
     wbuf.drain(..at);
-    r
 }
