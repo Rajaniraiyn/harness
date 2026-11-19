@@ -1,11 +1,18 @@
 //! Streaming `Content-Encoding` decoding for the native transport: DEFLATE
-//! (RFC 1951) inside gzip (RFC 1952, CRC-32 + length checked) or zlib
-//! (RFC 1950, Adler-32 checked; raw DEFLATE accepted too, as browsers do).
+//! (RFC 1951, `miniz_oxide`'s inflater) inside gzip (RFC 1952, CRC-32 +
+//! length checked here) or zlib (RFC 1950, Adler-32 checked by the
+//! inflater; raw DEFLATE accepted too, as browsers do).
 //!
-//! Input may be split anywhere: decoding stops at the last complete symbol
-//! (or block header) and carries the few unconsumed bytes into the next
-//! call. Output goes to a sink straight from the 32 KiB history window.
-//! Malformed input is an error, never a panic.
+//! Input may be split anywhere: the inflater keeps its bit state between
+//! calls, and only the gzip header / trailer bytes are carried here. Output
+//! goes to a sink straight from the 32 KiB history window. Malformed input
+//! is an error, never a panic.
+
+use miniz_oxide::inflate::TINFLStatus;
+use miniz_oxide::inflate::core::inflate_flags::{
+    TINFL_FLAG_HAS_MORE_INPUT, TINFL_FLAG_PARSE_ZLIB_HEADER,
+};
+use miniz_oxide::inflate::core::{DecompressorOxide, TINFL_LZ_DICT_SIZE, decompress};
 
 use crate::error::NetError;
 
@@ -35,328 +42,14 @@ fn bad(what: &str) -> NetError {
     NetError::Protocol(format!("corrupt compressed body: {what}"))
 }
 
-/// History kept for back-references.
-const WINDOW: usize = 32 * 1024;
-/// Most history (window + output not yet handed over) between hand-overs.
-const MAX_HIST: usize = 3 * WINDOW;
+/// History kept for back-references: the inflater's wrapping output window.
+const WINDOW: usize = TINFL_LZ_DICT_SIZE;
 /// `Accept-Encoding` sent when the client decompresses (the codings decoded
 /// here).
 pub(crate) const ACCEPT_ENCODING: &str = "gzip, deflate";
 
 /// Longest gzip header accepted (optional name / comment / extra fields).
 const MAX_GZIP_HEADER: usize = 64 * 1024;
-
-const LBASE: [u16; 29] = [
-    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131,
-    163, 195, 227, 258,
-];
-const LEXT: [u8; 29] = [
-    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
-];
-const DBASE: [u16; 30] = [
-    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
-    2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
-];
-const DEXT: [u8; 30] = [
-    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13,
-    13,
-];
-const CL_ORDER: [usize; 19] = [
-    16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
-];
-
-/// Canonical Huffman code: symbols per length + symbols in code order.
-#[derive(Clone)]
-struct Huffman {
-    count: [u16; 16],
-    symbol: [u16; 288],
-}
-
-impl Huffman {
-    /// Build from code lengths; over-subscribed sets are rejected
-    /// (incomplete ones decode until an unassigned code is hit).
-    fn new(lengths: &[u8]) -> Result<Self, NetError> {
-        let mut h = Self {
-            count: [0; 16],
-            symbol: [0; 288],
-        };
-        for &l in lengths {
-            h.count[usize::from(l)] += 1;
-        }
-        let mut left: i32 = 1;
-        for &c in &h.count[1..16] {
-            left = (left << 1) - i32::from(c);
-            if left < 0 {
-                return Err(bad("over-subscribed Huffman code"));
-            }
-        }
-        let mut offs = [0u16; 16];
-        for len in 1..15 {
-            offs[len + 1] = offs[len] + h.count[len];
-        }
-        for (sym, &l) in lengths.iter().enumerate() {
-            if l != 0 {
-                h.symbol[usize::from(offs[usize::from(l)])] = sym as u16;
-                offs[usize::from(l)] += 1;
-            }
-        }
-        Ok(h)
-    }
-
-    fn fixed() -> (Self, Self) {
-        let mut l = [0u8; 288];
-        l[..144].fill(8);
-        l[144..256].fill(9);
-        l[256..280].fill(7);
-        l[280..].fill(8);
-        let lit = Self::new(&l).expect("fixed literal code");
-        let dist = Self::new(&[5; 30]).expect("fixed distance code");
-        (lit, dist)
-    }
-}
-
-/// LSB-first bit reader over one input slice.
-struct Bits<'a> {
-    data: &'a [u8],
-    pos: usize,
-    buf: u32,
-    cnt: u32,
-}
-
-/// Input ran out mid-item (state rolled back by the caller).
-struct Short;
-
-impl Bits<'_> {
-    fn need(&mut self, n: u32) -> Result<u32, Short> {
-        while self.cnt < n {
-            let &b = self.data.get(self.pos).ok_or(Short)?;
-            self.pos += 1;
-            self.buf |= u32::from(b) << self.cnt;
-            self.cnt += 8;
-        }
-        let v = self.buf & ((1u32 << n) - 1);
-        self.buf >>= n;
-        self.cnt -= n;
-        Ok(v)
-    }
-
-    fn decode(&mut self, h: &Huffman) -> Result<Result<u16, NetError>, Short> {
-        let (mut code, mut first, mut index) = (0i32, 0i32, 0i32);
-        for len in 1..16 {
-            code |= self.need(1)? as i32;
-            let count = i32::from(h.count[len]);
-            if code - count < first {
-                return Ok(Ok(h.symbol[(index + code - first) as usize]));
-            }
-            index += count;
-            first = (first + count) << 1;
-            code <<= 1;
-        }
-        Ok(Err(bad("invalid Huffman code")))
-    }
-
-    fn snapshot(&self) -> (usize, u32, u32) {
-        (self.pos, self.buf, self.cnt)
-    }
-
-    fn restore(&mut self, s: (usize, u32, u32)) {
-        (self.pos, self.buf, self.cnt) = s;
-    }
-}
-
-enum Block {
-    Header,
-    Stored(usize),
-    Codes(Box<(Huffman, Huffman)>),
-}
-
-/// Raw DEFLATE stream state.
-struct Inflate {
-    block: Block,
-    last: bool,
-    done: bool,
-    /// Decoded bytes; the tail [`WINDOW`] is the back-reference history.
-    hist: Vec<u8>,
-    /// Bits left over from the previous input (< 8).
-    buf: u32,
-    cnt: u32,
-}
-
-impl Inflate {
-    fn new() -> Self {
-        Self {
-            block: Block::Header,
-            last: false,
-            done: false,
-            hist: Vec::with_capacity(2 * WINDOW),
-            buf: 0,
-            cnt: 0,
-        }
-    }
-
-    /// Decode `data` into `hist` until it ends, the stream ends or
-    /// [`Self::full`]; returns bytes used.
-    fn run(&mut self, data: &[u8]) -> Result<usize, NetError> {
-        let mut bits = Bits {
-            data,
-            pos: 0,
-            buf: self.buf,
-            cnt: self.cnt,
-        };
-        while !self.done && !self.full() {
-            let snap = bits.snapshot();
-            if let Ok(r) = self.step(&mut bits) {
-                r?;
-            } else {
-                bits.restore(snap);
-                break;
-            }
-        }
-        (self.buf, self.cnt) = (bits.buf, bits.cnt);
-        Ok(bits.pos)
-    }
-
-    /// One block header, stored run or symbol.
-    fn step(&mut self, bits: &mut Bits<'_>) -> Result<Result<(), NetError>, Short> {
-        match &mut self.block {
-            Block::Header => {
-                let last = bits.need(1)? != 0;
-                match bits.need(2)? {
-                    0 => {
-                        (bits.buf, bits.cnt) = (0, 0); // align to a byte
-                        let len = bits.need(16)?;
-                        let nlen = bits.need(16)?;
-                        if len != !nlen & 0xffff {
-                            return Ok(Err(bad("stored block length")));
-                        }
-                        self.block = Block::Stored(len as usize);
-                    }
-                    1 => self.block = Block::Codes(Box::new(Huffman::fixed())),
-                    2 => match dynamic(bits)? {
-                        Ok(codes) => self.block = Block::Codes(Box::new(codes)),
-                        Err(e) => return Ok(Err(e)),
-                    },
-                    _ => return Ok(Err(bad("block type 3"))),
-                }
-                self.last = last;
-            }
-            Block::Stored(left) => {
-                if *left == 0 {
-                    self.end_block();
-                    return Ok(Ok(()));
-                }
-                let avail = &bits.data[bits.pos..];
-                if avail.is_empty() {
-                    return Err(Short);
-                }
-                let n = (*left).min(avail.len()).min(MAX_HIST - self.hist.len());
-                self.hist.extend_from_slice(&avail[..n]);
-                bits.pos += n;
-                *left -= n;
-            }
-            Block::Codes(codes) => {
-                let (lit, dist) = &**codes;
-                let sym = match bits.decode(lit)? {
-                    Ok(s) => usize::from(s),
-                    Err(e) => return Ok(Err(e)),
-                };
-                if sym == 256 {
-                    self.end_block();
-                } else if let Ok(b) = u8::try_from(sym) {
-                    self.hist.push(b);
-                } else {
-                    let i = sym - 257;
-                    if i >= LBASE.len() {
-                        return Ok(Err(bad("length symbol")));
-                    }
-                    let len = usize::from(LBASE[i]) + bits.need(u32::from(LEXT[i]))? as usize;
-                    let d = match bits.decode(dist)? {
-                        Ok(d) => usize::from(d),
-                        Err(e) => return Ok(Err(e)),
-                    };
-                    if d >= DBASE.len() {
-                        return Ok(Err(bad("distance symbol")));
-                    }
-                    let back = usize::from(DBASE[d]) + bits.need(u32::from(DEXT[d]))? as usize;
-                    if back > self.hist.len() {
-                        return Ok(Err(bad("distance too far back")));
-                    }
-                    let start = self.hist.len() - back;
-                    for k in 0..len {
-                        let b = self.hist[start + k];
-                        self.hist.push(b);
-                    }
-                }
-            }
-        }
-        Ok(Ok(()))
-    }
-
-    /// Output waits to be handed over before more is decoded: however far
-    /// one input chunk expands, the history stays bounded.
-    fn full(&self) -> bool {
-        self.hist.len() >= MAX_HIST
-    }
-
-    fn end_block(&mut self) {
-        self.block = Block::Header;
-        self.done = self.last;
-    }
-}
-
-/// A dynamic block's code tables (RFC 1951 §3.2.7).
-fn dynamic(bits: &mut Bits<'_>) -> Result<Result<(Huffman, Huffman), NetError>, Short> {
-    let nlen = bits.need(5)? as usize + 257;
-    let ndist = bits.need(5)? as usize + 1;
-    let ncode = bits.need(4)? as usize + 4;
-    if nlen > 286 || ndist > 30 {
-        return Ok(Err(bad("too many codes")));
-    }
-    let mut cl = [0u8; 19];
-    for &i in &CL_ORDER[..ncode] {
-        cl[i] = bits.need(3)? as u8;
-    }
-    let clh = match Huffman::new(&cl) {
-        Ok(h) => h,
-        Err(e) => return Ok(Err(e)),
-    };
-    let mut lengths = [0u8; 286 + 30];
-    let mut i = 0;
-    while i < nlen + ndist {
-        let sym = match bits.decode(&clh)? {
-            Ok(s) => s,
-            Err(e) => return Ok(Err(e)),
-        };
-        let (value, repeat) = match sym {
-            0..=15 => (sym as u8, 1),
-            16 => {
-                if i == 0 {
-                    return Ok(Err(bad("repeat without a previous length")));
-                }
-                (lengths[i - 1], 3 + bits.need(2)? as usize)
-            }
-            17 => (0, 3 + bits.need(3)? as usize),
-            _ => (0, 11 + bits.need(7)? as usize),
-        };
-        if i + repeat > nlen + ndist {
-            return Ok(Err(bad("code lengths overflow")));
-        }
-        lengths[i..i + repeat].fill(value);
-        i += repeat;
-    }
-    if lengths[256] == 0 {
-        return Ok(Err(bad("no end-of-block code")));
-    }
-    let lit = match Huffman::new(&lengths[..nlen]) {
-        Ok(h) => h,
-        Err(e) => return Ok(Err(e)),
-    };
-    let dist = match Huffman::new(&lengths[nlen..nlen + ndist]) {
-        Ok(h) => h,
-        Err(e) => return Ok(Err(e)),
-    };
-    Ok(Ok((lit, dist)))
-}
 
 const CRC_TABLE: [u32; 256] = {
     let mut t = [0u32; 256];
@@ -386,25 +79,12 @@ fn crc32(mut crc: u32, data: &[u8]) -> u32 {
     !crc
 }
 
-fn adler32(adler: u32, data: &[u8]) -> u32 {
-    let (mut a, mut b) = (adler & 0xffff, adler >> 16);
-    for chunk in data.chunks(5552) {
-        for &x in chunk {
-            a += u32::from(x);
-            b += a;
-        }
-        a %= 65521;
-        b %= 65521;
-    }
-    (b << 16) | a
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Wrap {
     /// Waiting for the gzip / zlib header.
     Header,
     Body,
-    /// Waiting for the gzip / zlib trailer.
+    /// Waiting for the gzip trailer.
     Trailer,
     Done,
 }
@@ -415,12 +95,15 @@ pub(crate) struct Decoder {
     /// zlib framing seen (else raw DEFLATE) for [`Coding::Deflate`].
     zlib: bool,
     wrap: Wrap,
-    inflate: Inflate,
-    /// Unconsumed input carried between calls.
+    inflate: Box<DecompressorOxide>,
+    /// The wrapping output window (also the back-reference history).
+    window: Box<[u8]>,
+    /// Next write position in `window`.
+    pos: usize,
+    /// Unconsumed header / trailer bytes carried between calls.
     carry: Vec<u8>,
-    /// `hist[..emitted]` was already handed to the sink.
-    emitted: usize,
-    check: u32,
+    /// gzip CRC-32 and length (mod 2³²) of the output so far.
+    crc: u32,
     size: u32,
 }
 
@@ -439,10 +122,11 @@ impl Decoder {
             coding,
             zlib: false,
             wrap: Wrap::Header,
-            inflate: Inflate::new(),
+            inflate: Box::default(),
+            window: vec![0; WINDOW].into_boxed_slice(),
+            pos: 0,
             carry: Vec::new(),
-            emitted: 0,
-            check: u32::from(coding != Coding::Gzip),
+            crc: 0,
             size: 0,
         }
     }
@@ -480,9 +164,7 @@ impl Decoder {
     /// # Errors
     /// Truncated compressed data.
     pub(crate) fn finish(&self) -> Result<(), NetError> {
-        if self.wrap == Wrap::Done
-            || (self.wrap == Wrap::Trailer && !self.zlib && self.coding == Coding::Deflate)
-        {
+        if self.wrap == Wrap::Done {
             Ok(())
         } else {
             Err(bad("truncated"))
@@ -501,37 +183,51 @@ impl Decoder {
                     None => return Ok(at),
                 },
                 Wrap::Body => {
-                    at += self.inflate.run(&data[at..])?;
-                    let full = self.inflate.full();
-                    self.emit(sink);
-                    if !self.inflate.done {
-                        if full {
-                            continue; // the rest of `data`, a window at a time
-                        }
-                        return Ok(at);
+                    let mut flags = TINFL_FLAG_HAS_MORE_INPUT;
+                    if self.zlib {
+                        // The inflater parses the header and checks Adler-32.
+                        flags |= TINFL_FLAG_PARSE_ZLIB_HEADER;
                     }
-                    self.wrap = Wrap::Trailer;
+                    let (status, used, out) = decompress(
+                        &mut self.inflate,
+                        &data[at..],
+                        &mut self.window,
+                        self.pos,
+                        flags,
+                    );
+                    at += used;
+                    let new = &self.window[self.pos..self.pos + out];
+                    if !new.is_empty() {
+                        if self.coding == Coding::Gzip {
+                            self.crc = crc32(self.crc, new);
+                            self.size = self.size.wrapping_add(new.len() as u32);
+                        }
+                        sink(new);
+                    }
+                    self.pos = (self.pos + out) & (WINDOW - 1);
+                    match status {
+                        // The window is full: hand it over, then the rest of
+                        // `data`, a window at a time.
+                        TINFLStatus::HasMoreOutput => {}
+                        TINFLStatus::NeedsMoreInput => return Ok(at),
+                        TINFLStatus::Done => {
+                            self.wrap = if self.coding == Coding::Gzip {
+                                Wrap::Trailer
+                            } else {
+                                Wrap::Done
+                            };
+                        }
+                        TINFLStatus::Adler32Mismatch => return Err(bad("checksum mismatch")),
+                        _ => return Err(bad("invalid DEFLATE data")),
+                    }
                 }
                 Wrap::Trailer => {
-                    let rest = &data[at..];
-                    let need = match (self.coding, self.zlib) {
-                        (Coding::Gzip, _) => 8,
-                        (Coding::Deflate, true) => 4,
-                        (Coding::Deflate, false) => 0,
-                    };
-                    if rest.len() < need {
+                    let Some(t) = data.get(at..at + 8) else {
                         return Ok(at);
-                    }
-                    let ok = match need {
-                        8 => {
-                            let crc = u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]);
-                            let len = u32::from_le_bytes([rest[4], rest[5], rest[6], rest[7]]);
-                            crc == self.check && len == self.size
-                        }
-                        4 => u32::from_be_bytes([rest[0], rest[1], rest[2], rest[3]]) == self.check,
-                        _ => true,
                     };
-                    if !ok {
+                    let crc = u32::from_le_bytes([t[0], t[1], t[2], t[3]]);
+                    let len = u32::from_le_bytes([t[4], t[5], t[6], t[7]]);
+                    if crc != self.crc || len != self.size {
                         return Err(bad("checksum mismatch"));
                     }
                     self.wrap = Wrap::Done;
@@ -543,25 +239,8 @@ impl Decoder {
         }
     }
 
-    /// Hand new output to `sink`, update the check, trim the history.
-    fn emit(&mut self, sink: &mut impl FnMut(&[u8])) {
-        let new = &self.inflate.hist[self.emitted..];
-        if !new.is_empty() {
-            self.check = match self.coding {
-                Coding::Gzip => crc32(self.check, new),
-                Coding::Deflate => adler32(self.check, new),
-            };
-            self.size = self.size.wrapping_add(new.len() as u32);
-            sink(new);
-        }
-        let hist = &mut self.inflate.hist;
-        if hist.len() > 2 * WINDOW {
-            hist.drain(..hist.len() - WINDOW);
-        }
-        self.emitted = hist.len();
-    }
-
-    /// Parse the wrapper header; `Some(len)` once complete.
+    /// Parse the wrapper header; `Some(len)` once complete (a zlib header
+    /// is left for the inflater).
     fn header(&mut self, d: &[u8]) -> Result<Option<usize>, NetError> {
         match self.coding {
             Coding::Deflate => {
@@ -573,7 +252,7 @@ impl Decoder {
                 if self.zlib && flg & 0x20 != 0 {
                     return Err(bad("zlib preset dictionary"));
                 }
-                Ok(Some(if self.zlib { 2 } else { 0 }))
+                Ok(Some(0))
             }
             Coding::Gzip => gzip_header(d),
         }
@@ -616,6 +295,31 @@ fn gzip_header(d: &[u8]) -> Result<Option<usize>, NetError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const LBASE: [u16; 29] = [
+        3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115,
+        131, 163, 195, 227, 258,
+    ];
+    const LEXT: [u8; 29] = [
+        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+    ];
+    const DBASE: [u16; 30] = [
+        1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
+        2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+    ];
+    const DEXT: [u8; 30] = [
+        0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12,
+        13, 13,
+    ];
+
+    fn adler32(data: &[u8]) -> u32 {
+        let (mut a, mut b) = (1u32, 0u32);
+        for &x in data {
+            a = (a + u32::from(x)) % 65521;
+            b = (b + a) % 65521;
+        }
+        (b << 16) | a
+    }
 
     fn decode(coding: Coding, input: &[u8], split: usize) -> Result<Vec<u8>, NetError> {
         let mut d = Decoder::new(coding);
@@ -704,7 +408,7 @@ mod tests {
         raw.extend_from_slice(payload);
         let mut z = vec![0x78, 0x01];
         z.extend_from_slice(&raw);
-        z.extend_from_slice(&adler32(1, payload).to_be_bytes());
+        z.extend_from_slice(&adler32(payload).to_be_bytes());
         for split in 1..=z.len() {
             assert_eq!(decode(Coding::Deflate, &z, split).expect("zlib"), payload);
         }
@@ -744,7 +448,7 @@ mod tests {
         let mut raw = w.finish();
         let mut z = vec![0x78, 0xda];
         z.append(&mut raw);
-        z.extend_from_slice(&adler32(1, &pattern).to_be_bytes());
+        z.extend_from_slice(&adler32(&pattern).to_be_bytes());
         for split in [1, 2, 3, 1000, z.len()] {
             assert_eq!(
                 decode(Coding::Deflate, &z, split).expect("decode"),
@@ -781,7 +485,7 @@ mod tests {
             largest = largest.max(b.len());
         })
         .expect("decode");
-        held = held.max(d.inflate.hist.capacity());
+        held = held.max(d.window.len());
         d.finish().expect("complete");
         assert_eq!(total, OUT);
         assert!(largest <= 4 * WINDOW, "a {largest}-byte piece");
@@ -873,7 +577,7 @@ mod tests {
     #[test]
     fn checksums() {
         assert_eq!(crc32(0, b"123456789"), 0xcbf4_3926);
-        assert_eq!(adler32(1, b"Wikipedia"), 0x11e6_0398);
+        assert_eq!(adler32(b"Wikipedia"), 0x11e6_0398);
         assert_eq!(Coding::parse(b" GZIP "), Some(Coding::Gzip));
         assert_eq!(Coding::parse(b"br"), None);
     }

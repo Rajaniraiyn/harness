@@ -90,6 +90,8 @@ unicode-segmentation = "1"
 unicode-width = "0.2"
 # Input hot-path utilities: tiny, SIMD/runtime-tuned, no framework bloat.
 memchr = { version = "2", default-features = false, features = ["std"] }
+# DEFLATE decoding (net's Winsock transport): the core inflater only, no alloc API.
+miniz_oxide = { version = "0.9", default-features = false }
 # Workspace crates
 find = { path = "crates/find" }
 input = { path = "crates/input" }
