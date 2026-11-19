@@ -230,13 +230,13 @@ fn open(
     #[cfg(test)]
     super::LIVE_TRANSFERS.fetch_add(1, Ordering::SeqCst);
 
-    let lent = ffi::lend(&ctx);
-    if let Err(code) = ffi::set_option(ctx.gate.raw(), wh::WINHTTP_OPTION_CONTEXT_VALUE, &lent) {
-        // SAFETY: the OS never saw the pointer; take our own count back.
-        drop(unsafe { ffi::reclaim::<Transfer>(lent) });
-        ctx.gate.close();
-        return Err(ffi::map_error("WINHTTP_OPTION_CONTEXT_VALUE", code));
-    }
+    let lent = match ffi::set_context(ctx.gate.raw(), &ctx) {
+        Ok(lent) => lent,
+        Err(err) => {
+            ctx.gate.close();
+            return Err(err);
+        }
+    };
     // From here on every exit path goes through `gate.close()` → HANDLE_CLOSING.
     ctx.body_tx
         .set_control(Arc::new(Control(Arc::downgrade(&ctx))));
@@ -421,12 +421,8 @@ impl Transfer {
     fn on_send_complete(&self) {
         // Implies the head went out, should REQUEST_SENT not be reported.
         self.on_sent();
-        // SAFETY: valid request handle.
-        let rc = self
-            .gate
-            .call(|h| ffi::pending(unsafe { wh::WinHttpReceiveResponse(h, ptr::null_mut()) }));
-        if let Some(Err(code)) = rc {
-            self.fail(ffi::map_error("WinHttpReceiveResponse", code));
+        if let Err(err) = self.gate.receive_response() {
+            self.fail(err);
         }
     }
 

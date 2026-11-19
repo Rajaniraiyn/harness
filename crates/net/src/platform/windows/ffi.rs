@@ -419,6 +419,16 @@ impl Gate {
         Some(out)
     }
 
+    /// Start receiving the response unless the request is closing.
+    pub(super) fn receive_response(&self) -> Result<(), NetError> {
+        self.call(|h| {
+            // SAFETY: the gate keeps the request open for the call.
+            pending(unsafe { wh::WinHttpReceiveResponse(h, ptr::null_mut()) })
+        })
+        .unwrap_or(Ok(()))
+        .map_err(|code| map_error("WinHttpReceiveResponse", code))
+    }
+
     /// Close the handle once (deferred while a [`call`](Self::call) runs).
     pub(super) fn close(&self) {
         // `0` = open with no call in flight: nobody else can close it now.
@@ -436,6 +446,18 @@ impl Gate {
 /// Lend one strong count of `ctx` to `WinHTTP` as a handle context value.
 pub(super) fn lend<T>(ctx: &Arc<T>) -> usize {
     Arc::into_raw(Arc::clone(ctx)) as usize
+}
+
+/// Install a context after setting its callback. The callback reclaims the
+/// strong count on `HANDLE_CLOSING`.
+pub(super) fn set_context<T>(h: Hinternet, ctx: &Arc<T>) -> Result<usize, NetError> {
+    let lent = lend(ctx);
+    if let Err(code) = set_option(h, wh::WINHTTP_OPTION_CONTEXT_VALUE, &lent) {
+        // SAFETY: the option failed, so WinHTTP never took the count.
+        drop(unsafe { reclaim::<T>(lent) });
+        return Err(map_error("WINHTTP_OPTION_CONTEXT_VALUE", code));
+    }
+    Ok(lent)
 }
 
 /// Take back a count lent by [`lend`].

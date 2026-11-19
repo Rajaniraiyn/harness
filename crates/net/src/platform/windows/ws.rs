@@ -234,17 +234,13 @@ pub(super) async fn connect(
     #[cfg(test)]
     super::LIVE_WS.fetch_add(1, Ordering::SeqCst);
 
-    let lent = ffi::lend(&shared);
-    if let Err(code) = ffi::set_option(
-        shared.upgrade.raw(),
-        wh::WINHTTP_OPTION_CONTEXT_VALUE,
-        &lent,
-    ) {
-        // SAFETY: the OS never saw the pointer.
-        drop(unsafe { ffi::reclaim::<WsShared>(lent) });
-        shared.upgrade.close();
-        return Err(ffi::map_error("WINHTTP_OPTION_CONTEXT_VALUE", code));
-    }
+    let lent = match ffi::set_context(shared.upgrade.raw(), &shared) {
+        Ok(lent) => lent,
+        Err(err) => {
+            shared.upgrade.close();
+            return Err(err);
+        }
+    };
 
     // Abort the handshake if this future is dropped before it resolves.
     let guard = AbortOnDrop(Some(Arc::clone(&shared)));
@@ -305,12 +301,8 @@ impl WsShared {
 
     fn on_upgrade_sent(&self) {
         self.sent.store(true, Ordering::Release);
-        // SAFETY: valid request handle.
-        let rc = self
-            .upgrade
-            .call(|h| ffi::pending(unsafe { wh::WinHttpReceiveResponse(h, ptr::null_mut()) }));
-        if let Some(Err(code)) = rc {
-            self.fail_upgrade(ffi::map_error("WinHttpReceiveResponse", code));
+        if let Err(err) = self.upgrade.receive_response() {
+            self.fail_upgrade(err);
         }
     }
 
@@ -339,11 +331,8 @@ impl WsShared {
         if let Err(err) = ffi::set_callback(socket.raw(), callback, FLAGS) {
             return self.fail_upgrade(err);
         }
-        let lent = ffi::lend(self);
-        if let Err(code) = ffi::set_option(socket.raw(), wh::WINHTTP_OPTION_CONTEXT_VALUE, &lent) {
-            // SAFETY: the OS never saw the pointer.
-            drop(unsafe { ffi::reclaim::<Self>(lent) });
-            return self.fail_upgrade(ffi::map_error("WINHTTP_OPTION_CONTEXT_VALUE", code));
+        if let Err(err) = ffi::set_context(socket.raw(), self) {
+            return self.fail_upgrade(err);
         }
         // Publish: from here on the socket is closed only through its gate.
         let gate = self.socket.get_or_init(|| Gate::new(socket));
