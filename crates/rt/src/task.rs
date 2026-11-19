@@ -30,6 +30,7 @@
 use std::any::Any;
 use std::cell::{self, RefCell, UnsafeCell};
 use std::collections::VecDeque;
+#[cfg(target_vendor = "apple")]
 use std::ffi::c_void;
 use std::fmt;
 use std::future::Future;
@@ -423,10 +424,7 @@ impl Runnable {
     }
 
     /// Leak into an OS context word; reclaim exactly once with [`from_raw`](Self::from_raw).
-    #[cfg_attr(
-        not(target_vendor = "apple"),
-        expect(dead_code, reason = "context-word scheduling is backend-specific")
-    )]
+    #[cfg(target_vendor = "apple")]
     #[inline]
     pub(crate) fn into_raw(self) -> *mut c_void {
         ManuallyDrop::new(self).0.as_ptr().cast()
@@ -434,10 +432,7 @@ impl Runnable {
 
     /// # Safety
     /// `ptr` came from [`into_raw`](Self::into_raw) and is reclaimed only once.
-    #[cfg_attr(
-        not(target_vendor = "apple"),
-        expect(dead_code, reason = "context-word scheduling is backend-specific")
-    )]
+    #[cfg(target_vendor = "apple")]
     #[inline]
     pub(crate) unsafe fn from_raw(ptr: *mut c_void) -> Self {
         // SAFETY: per the contract (non-null by construction).

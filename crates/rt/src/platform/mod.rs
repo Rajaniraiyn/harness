@@ -9,10 +9,8 @@
 //!   (`schedule` for woken tasks, `spawn` for new ones, `schedule_batch` for
 //!   a burst of wakes under one lock; run each job with
 //!   [`run_turn`](crate::task::run_turn)) and blocking (`Runnable::run`) —
-//!   plus `shutdown`. A `Runnable` is one thin pointer
-//!   ([`Runnable::into_raw`] / [`Runnable::from_raw`] for OS context words);
-//!   core guarantees a task is queued at most once at a time. Dropping a
-//!   `Runnable` instead of running it cancels the task.
+//!   plus `shutdown`. A `Runnable` is one thin pointer. Core queues a task
+//!   at most once at a time. Dropping a `Runnable` cancels the task.
 //! - [`Timer`] (`OsTimer`): one OS alarm per timer [`Driver`] (process-wide,
 //!   one per [`Qos`], never dropped). `arm` replaces any pending expiry with
 //!   one at `now + Arm::delay`, at most [`Arm::leeway`] late; `disarm` cancels

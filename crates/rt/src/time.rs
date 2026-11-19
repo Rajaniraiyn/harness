@@ -237,13 +237,7 @@ impl Driver {
     }
 
     /// This driver's OS alarm, if a sleep created it.
-    #[cfg_attr(
-        not(any(target_os = "linux", target_os = "android", all(test, windows))),
-        expect(
-            dead_code,
-            reason = "only the epoll reactor (and Windows tests) look alarms up"
-        )
-    )]
+    #[cfg(any(target_os = "linux", target_os = "android", all(test, windows)))]
     pub(crate) fn alarm(&self) -> Option<&platform::OsTimer> {
         self.alarm.get()
     }
@@ -370,6 +364,7 @@ impl Driver {
     pub(crate) fn fire(&'static self) {
         self.armed.store(u64::MAX, Ordering::SeqCst);
         let now = Instant::now();
+        let mut first = None;
         let mut due = Vec::new();
         let mut next: Option<(Instant, Instant)> = None;
         let mut occupied = self.occupied.load(Ordering::SeqCst);
@@ -381,7 +376,12 @@ impl Driver {
                 if e.key().0 > now {
                     break;
                 }
-                due.push(e.remove().0);
+                let waker = e.remove().0;
+                if first.is_none() {
+                    first = Some(waker);
+                } else {
+                    due.push(waker);
+                }
             }
             if s.timers.is_empty() {
                 self.occupied.fetch_and(!(1 << i), Ordering::SeqCst);
@@ -397,7 +397,11 @@ impl Driver {
             self.arm_by(start, by.saturating_duration_since(start));
         }
         // Outside the locks: wakers may poll inline and touch the driver.
-        crate::runtime::batch_wakes(|| due.into_iter().for_each(|w| contain(|| w.wake())));
+        crate::runtime::batch_wakes(|| {
+            for waker in first.into_iter().chain(due) {
+                contain(|| waker.wake());
+            }
+        });
     }
 }
 
