@@ -260,7 +260,9 @@ fn dropping_server(drop2: Drop2) -> (u16, Arc<std::sync::Mutex<Vec<String>>>) {
                 let mut buf = Vec::new();
                 for n in 0.. {
                     let mid = n == 1 && matches!(drop2, Drop2::MidUpload);
-                    let Some((head, _)) = read_one(&mut conn, &mut buf, !mid) else {
+                    let Some((head, _)) =
+                        read_one(&mut conn, &mut buf, if mid { 0 } else { usize::MAX })
+                    else {
                         return;
                     };
                     let line = head.split(' ').take(2).collect::<Vec<_>>().join(" ");
@@ -280,8 +282,8 @@ fn dropping_server(drop2: Drop2) -> (u16, Arc<std::sync::Mutex<Vec<String>>>) {
     (port, log)
 }
 
-/// One request head (and, if `whole`, its `Content-Length` body).
-fn read_one(conn: &mut TcpStream, buf: &mut Vec<u8>, whole: bool) -> Option<(String, usize)> {
+/// One request head and up to `max_body` of its `Content-Length` body.
+fn read_one(conn: &mut TcpStream, buf: &mut Vec<u8>, max_body: usize) -> Option<(String, usize)> {
     let mut more = |buf: &mut Vec<u8>| {
         let mut chunk = [0u8; 4096];
         match conn.read(&mut chunk) {
@@ -309,7 +311,7 @@ fn read_one(conn: &mut TcpStream, buf: &mut Vec<u8>, whole: bool) -> Option<(Str
                 .then(|| v.trim().parse().ok())?
         })
         .unwrap_or(0);
-    while whole && buf.len() < end + len {
+    while buf.len() < end + len.min(max_body) {
         if !more(buf) {
             return None;
         }
@@ -324,7 +326,7 @@ fn read_one(conn: &mut TcpStream, buf: &mut Vec<u8>, whole: bool) -> Option<(Str
 #[test]
 fn replay_only_when_unprocessed() {
     let c = native();
-    let post = |url: String, len: usize| Request::post(url).body(vec![b'x'; len]);
+    let upload = |url: String, len: usize| Request::post(url).body(vec![b'x'; len]);
     rt::run(async {
         // Read whole, then dropped: the POST is not repeated, the GET is.
         let (port, log) = dropping_server(Drop2::AfterRequest);
@@ -332,7 +334,7 @@ fn replay_only_when_unprocessed() {
         c.send(Request::get(format!("{base}/a")))
             .await
             .expect("first");
-        let r = c.send(post(format!("{base}/post"), 3)).await;
+        let r = c.send(upload(format!("{base}/post"), 3)).await;
         assert!(r.is_err(), "{r:?}");
         c.send(Request::get(format!("{base}/b")))
             .await
@@ -353,7 +355,7 @@ fn replay_only_when_unprocessed() {
         c.send(Request::get(format!("{base}/a")))
             .await
             .expect("first");
-        let r = c.send(post(format!("{base}/up"), 8 << 20)).await;
+        let r = c.send(upload(format!("{base}/up"), 8 << 20)).await;
         assert!(r.is_err(), "{r:?}");
         assert_eq!(*log.lock().expect("log"), ["GET /a", "POST /up"]);
 
@@ -365,10 +367,45 @@ fn replay_only_when_unprocessed() {
             .await
             .expect("first");
         rt::sleep(Duration::from_millis(300)).await;
-        let r = c.send(post(format!("{base}/p"), 3)).await.expect("fresh");
+        let r = c.send(upload(format!("{base}/p"), 3)).await.expect("fresh");
         assert_eq!(r.status, 200);
         assert_eq!(*log.lock().expect("log"), ["GET /a", "POST /p"]);
     });
+}
+
+/// A large first upload to a server that may challenge (loopback counts as
+/// intranet) expects `100 Continue`; a server that ignores it gets the body
+/// after the bounded wait, once, and is not made to wait again.
+#[test]
+fn expect_continue_once_per_server() {
+    let heads = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = Arc::clone(&heads);
+    let (port, _) = server(Arc::new(move |r: &Seen| {
+        log.lock()
+            .expect("log")
+            .push((r.head.to_ascii_lowercase(), r.body.len()));
+        ok("x")
+    }));
+    let c = native();
+    let url = format!("http://127.0.0.1:{port}/up");
+    rt::run(async {
+        for _ in 0..2 {
+            let t = Instant::now();
+            let r = c
+                .send(Request::post(&url).body(vec![b'u'; 100 << 10]))
+                .await;
+            assert_eq!(r.expect("send").status, 200);
+            eprintln!("upload took {:?}", t.elapsed());
+        }
+        // Small bodies never wait.
+        c.send(Request::post(&url).body("s")).await.expect("small");
+    });
+    let heads = heads.lock().expect("log");
+    let expects: Vec<_> = heads
+        .iter()
+        .map(|(h, n)| (h.contains("expect: 100-continue"), *n))
+        .collect();
+    assert_eq!(expects, [(true, 100 << 10), (false, 100 << 10), (false, 1)]);
 }
 
 #[test]
@@ -556,7 +593,7 @@ fn websocket_probe_on_use() {
         std::thread::spawn(move || {
             let (mut conn, _) = listener.accept().expect("accept");
             let mut buf = Vec::new();
-            let (head, _) = auth::read_request(&mut conn, &mut buf).expect("upgrade");
+            let (head, _) = auth::read_request(&mut conn, &mut buf, |_| false).expect("upgrade");
             let key = head.field("sec-websocket-key").expect("key");
             let accept = super::ws::accept_key(key.as_bytes()).expect("sha1");
             let reply = format!(

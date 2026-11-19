@@ -147,8 +147,14 @@ impl Head {
     }
 }
 
-/// Read a head (and its `Content-Length` body) from `conn`.
-pub(super) fn read_request(conn: &mut TcpStream, buf: &mut Vec<u8>) -> Option<(Head, Vec<u8>)> {
+/// Read a head (and its `Content-Length` body) from `conn`. A request that
+/// expects `100 Continue` gets it first, unless `decline` says to answer
+/// without the body (`None` body: it was never sent).
+pub(super) fn read_request(
+    conn: &mut TcpStream,
+    buf: &mut Vec<u8>,
+    decline: impl Fn(&Head) -> bool,
+) -> Option<(Head, Option<Vec<u8>>)> {
     let end = loop {
         if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
             break i + 4;
@@ -171,6 +177,14 @@ pub(super) fn read_request(conn: &mut TcpStream, buf: &mut Vec<u8>) -> Option<(H
         .find(|f| f.0 == "content-length")
         .and_then(|f| f.1.parse().ok())
         .unwrap_or(0);
+    let head = Head { line, fields };
+    if head.field("expect") == Some("100-continue") {
+        if decline(&head) {
+            buf.drain(..end);
+            return Some((head, None));
+        }
+        conn.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").ok()?;
+    }
     while buf.len() < end + len {
         let mut chunk = [0u8; 4096];
         match conn.read(&mut chunk) {
@@ -180,7 +194,7 @@ pub(super) fn read_request(conn: &mut TcpStream, buf: &mut Vec<u8>) -> Option<(H
     }
     let body = buf[end..end + len].to_vec();
     buf.drain(..end + len);
-    Some((Head { line, fields }, body))
+    Some((head, Some(body)))
 }
 
 /// A server that wants `Negotiate` with `status` (`407`: as a forwarding proxy)
@@ -200,13 +214,20 @@ fn negotiate_server(status: u16) -> (u16, Arc<Mutex<Vec<Leg>>>) {
         for mut conn in listener.incoming().flatten() {
             let mut acceptor = Acceptor::new();
             let mut buf = Vec::new();
-            while let Some((head, body)) = read_request(&mut conn, &mut buf) {
-                let token = head
-                    .fields
-                    .iter()
-                    .find(|f| f.0 == answer)
-                    .and_then(|f| f.1.strip_prefix("Negotiate "))
-                    .and_then(|t| unbase64(t.as_bytes()));
+            let token_of = |head: &Head| {
+                head.field(answer)
+                    .and_then(|v| v.strip_prefix("Negotiate "))
+                    .and_then(|t| unbase64(t.as_bytes()))
+            };
+            // Like http.sys: an unauthenticated request is declined before
+            // its body is read.
+            while let Some((head, body)) =
+                read_request(&mut conn, &mut buf, |h| token_of(h).is_none())
+            {
+                let token = token_of(&head);
+                // A declined body was never sent: the connection is done after the reply.
+                let owed = body.is_none();
+                let body = body.unwrap_or_default();
                 seen.lock().expect("legs").push(Leg {
                     body: String::from_utf8_lossy(&body).into_owned(),
                     authorized: token.is_some(),
@@ -232,7 +253,9 @@ fn negotiate_server(status: u16) -> (u16, Arc<Mutex<Vec<Leg>>>) {
                         }
                     }
                 };
-                if conn.write_all(reply.as_bytes()).is_err() || reply.contains("Connection: close")
+                if conn.write_all(reply.as_bytes()).is_err()
+                    || reply.contains("Connection: close")
+                    || owed
                 {
                     break;
                 }
@@ -251,9 +274,12 @@ fn bodies(legs: &Mutex<Vec<Leg>>) -> Vec<String> {
 }
 
 /// A server's `Negotiate` challenge is answered with the user's
-/// credentials on the same connection: the first contact sends the body
-/// unauthenticated once, the NTLM negotiation leg without it, the final leg
-/// with it; a fresh connection later answers up front (body once).
+/// credentials on the same connection: the first contact sends a small
+/// body unauthenticated once, the NTLM negotiation leg without it, the
+/// final leg with it; a fresh connection later answers up front (body
+/// once). A large body on first contact waits for the server's go-ahead
+/// (`Expect: 100-continue`): the challenge comes first and the body goes
+/// out once, with the leg that authenticates.
 #[test]
 fn server_negotiate_ntlm_legs() {
     let (port, legs) = negotiate_server(401);
@@ -266,6 +292,26 @@ fn server_negotiate_ntlm_legs() {
             assert_eq!(&*r.text().await.expect("body"), "ok POST /x HTTP/1.1 abc");
             assert_eq!(bodies(&legs), want);
         }
+    });
+    let (port, legs) = negotiate_server(401);
+    let url = format!("http://127.0.0.1:{port}/big");
+    let big = "b".repeat(100 << 10);
+    rt::run(async {
+        let t = std::time::Instant::now();
+        for want in [&["", "", big.as_str()][..], &["", big.as_str()]] {
+            let r = c
+                .send(Request::post(&url).body(big.clone()))
+                .await
+                .expect("send");
+            assert_eq!(r.status, 200, "authenticated");
+            assert_eq!(bodies(&legs), want);
+        }
+        // The challenge arrived at once: no expectation timeout was waited out.
+        assert!(
+            t.elapsed() < Duration::from_millis(900),
+            "{:?}",
+            t.elapsed()
+        );
     });
     // Autologon::Never: the challenge goes to the caller.
     let never = Client::builder()
@@ -321,7 +367,7 @@ fn connect_tunnel_with_proxy_negotiate() {
         let mut buf = Vec::new();
         // The tunnel, authenticated.
         loop {
-            let (head, _) = read_request(&mut conn, &mut buf).expect("CONNECT");
+            let (head, _) = read_request(&mut conn, &mut buf, |_| false).expect("CONNECT");
             log.lock().expect("log").push(head.line.clone());
             let token = head
                 .fields
@@ -346,7 +392,7 @@ fn connect_tunnel_with_proxy_negotiate() {
             }
         }
         // Inside the tunnel: the upgrade, answered as the origin.
-        let (head, _) = read_request(&mut conn, &mut buf).expect("upgrade");
+        let (head, _) = read_request(&mut conn, &mut buf, |_| false).expect("upgrade");
         log.lock().expect("log").push(head.line.clone());
         let key = head
             .fields

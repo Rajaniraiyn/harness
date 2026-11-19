@@ -268,7 +268,7 @@ pub(super) async fn connect(
         // The upgrade always runs on a fresh HTTP/1.1 connection.
         let mut conn =
             super::outline(shared.connect(&origin, &req, &flow, super::Alpn::Http1)).await?;
-        let head = super::outline(send_and_read_head(
+        let (head, _) = super::outline(send_and_read_head(
             &mut conn,
             &req,
             &origin,

@@ -4,7 +4,11 @@
 //! one handshake goes over one connection (NTLM authenticates the
 //! connection). A leg whose token cannot authenticate the request (an
 //! NTLM `NEGOTIATE` message, raw or inside SPNEGO) is sent without the
-//! request body, so the body travels with the leg that can succeed.
+//! request body, so the body travels with the leg that can succeed. On
+//! first contact with a server the policy would answer, a body larger than
+//! the head's first write asks for `100 Continue` (waiting at most
+//! `EXPECT_WAIT`), so a challenge comes before the body; smaller ones (and
+//! a proxy's first `407`) are simply sent again.
 
 use std::ptr::{null, null_mut};
 

@@ -156,7 +156,9 @@ impl Shared {
             head.push_str("\r\n");
             conn.queue(head.as_bytes())?;
             cancellable(flow, conn.flush()).await??;
-            let resp = read_head(conn, flow, &mut timer).await.map_err(|f| f.err)?;
+            let resp = read_head(conn, flow, &mut timer, false)
+                .await
+                .map_err(|f| f.err)?;
             match resp.status {
                 200..=299 if conn.rx.is_empty() => return Ok(()),
                 200..=299 => {

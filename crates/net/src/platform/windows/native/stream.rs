@@ -36,7 +36,7 @@ fn next_read(cur: usize, got: usize, offered: usize, max: usize) -> usize {
 }
 /// TLS bodies are sealed and sent this much at a time, so the write
 /// buffer never grows to the body's size.
-const WRITE_WINDOW: usize = 64 * 1024;
+pub(crate) const WRITE_WINDOW: usize = 64 * 1024;
 /// Write buffers above this (a window plus record overhead) are released
 /// after a flush.
 const KEEP_WRITE: usize = WRITE_WINDOW + WRITE_WINDOW / 4;

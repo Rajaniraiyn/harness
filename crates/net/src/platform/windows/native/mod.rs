@@ -58,8 +58,11 @@ use crate::reactor::{BodyControl, ChunkSender, HeadInfo};
 use crate::response::Head;
 use crate::util::lock;
 
-/// Challengers remembered for answering before being asked.
+/// Servers remembered for whether they challenge.
 const MAX_CHALLENGERS: usize = 16;
+/// How long a first upload waits for `100 Continue` (as curl): a server
+/// that ignores the expectation gets the body after this.
+const EXPECT_WAIT: Duration = Duration::from_secs(1);
 /// Silence after which a WebSocket may be dead (a NAT or firewall dropped
 /// the flow): its next send carries a ping (Chromium's "connection at risk
 /// of loss" interval). HTTP/2 probes only on doubt (see [`h2`]).
@@ -81,10 +84,10 @@ pub(super) struct Shared {
     /// One credential per client: `SChannel`'s session cache hangs off it.
     cred: OnceLock<Result<Arc<Credential>, NetError>>,
     pool: Arc<Pool>,
-    /// Servers and proxies that challenged with `Negotiate` / `NTLM`
-    /// (newest last): fresh connections to them answer up front, so a
-    /// request body goes out once.
-    challengers: Mutex<Vec<(Origin, Scheme)>>,
+    /// Peers that challenged with `Negotiate` / `NTLM` (newest last):
+    /// fresh connections to them answer up front, so a request body goes
+    /// out once. `None`: a server that answered without a challenge.
+    challengers: Mutex<Vec<(Origin, Option<Scheme>)>>,
 }
 
 impl Native {
@@ -187,9 +190,25 @@ impl Shared {
         }
     }
 
+    fn remember(&self, peer: &Origin, scheme: Option<Scheme>) {
+        let mut known = lock(&self.challengers);
+        known.retain(|c| c.0 != *peer);
+        if known.len() == MAX_CHALLENGERS {
+            known.remove(0);
+        }
+        known.push((peer.clone(), scheme));
+    }
+
+    /// `origin` may challenge for credentials we would send, and has not
+    /// shown whether it does: a large body then waits for its go-ahead.
+    fn may_challenge(&self, origin: &Origin) -> bool {
+        self.may_logon(origin, &header::WWW_AUTHENTICATE)
+            && !lock(&self.challengers).iter().any(|c| c.0 == *origin)
+    }
+
     /// The first leg for a fresh connection to a known challenger.
     fn preauth(&self, peer: &Origin, hs: &mut Option<Handshake>) -> Option<Answer> {
-        let scheme = lock(&self.challengers).iter().find(|c| c.0 == *peer)?.1;
+        let scheme = lock(&self.challengers).iter().find(|c| c.0 == *peer)?.1?;
         hs.insert(Handshake::new(scheme, &peer.host).ok()?)
             .step(&[])
     }
@@ -208,14 +227,7 @@ impl Shared {
             return None;
         }
         let (scheme, token) = auth::challenge(headers, name)?;
-        {
-            let mut known = lock(&self.challengers);
-            known.retain(|c| c.0 != *peer);
-            if known.len() == MAX_CHALLENGERS {
-                known.remove(0);
-            }
-            known.push((peer.clone(), scheme));
-        }
+        self.remember(peer, Some(scheme));
         if hs.as_ref().is_none_or(|h| h.scheme() != scheme) {
             *hs = Some(Handshake::new(scheme, &peer.host).ok()?);
         }
@@ -380,6 +392,11 @@ pub(super) struct Logon {
     proxy: Option<Handshake>,
     /// The current legs: `Authorization`, `Proxy-Authorization`.
     answers: [Option<Answer>; 2],
+    /// First contact with a server that may challenge, with a body larger
+    /// than the head's first write: `Expect: 100-continue`, so a challenge
+    /// arrives before the body is sent (and it goes out once, with the leg
+    /// that authenticates).
+    expect: bool,
 }
 
 impl Logon {
@@ -389,6 +406,13 @@ impl Logon {
     fn preauth(&mut self, shared: &Shared, req: &Prepared, origin: &Origin, via: Option<&Origin>) {
         if !req.headers.contains_key(header::AUTHORIZATION) {
             self.answers[0] = shared.preauth(origin, &mut self.server);
+            self.expect = self.answers[0].is_none()
+                && req
+                    .body
+                    .as_ref()
+                    .is_some_and(|b| b.len() > stream::WRITE_WINDOW)
+                && !req.headers.contains_key(header::EXPECT)
+                && shared.may_challenge(origin);
         }
         if let Some(p) = via
             && !req.headers.contains_key(header::PROXY_AUTHORIZATION)
@@ -426,6 +450,7 @@ impl Logon {
         };
         // The other challenger accepted its last leg: no need to repeat it.
         self.answers[1 - i] = None;
+        self.expect = false;
         if req.headers.contains_key(own) {
             return false; // the caller's own credentials
         }
@@ -433,12 +458,13 @@ impl Logon {
         self.answers[i].is_some()
     }
 
-    /// Credential fields for the head.
+    /// Credential (and expectation) fields for the head.
     fn fields(&self) -> impl Iterator<Item = (&'static str, &[u8])> {
         Self::FIELDS
             .into_iter()
             .zip(&self.answers)
             .filter_map(|(n, a)| a.as_ref().map(|a| (n, a.value.as_bytes())))
+            .chain(self.expect.then_some(("Expect", &b"100-continue"[..])))
     }
 
     /// The body rides with these legs (no leg is a bare NTLM negotiation).
@@ -453,7 +479,9 @@ fn idempotent(method: &http::Method) -> bool {
     [M::GET, M::HEAD, M::OPTIONS, M::TRACE, M::PUT, M::DELETE].contains(method)
 }
 
-/// Write `req` (with `logon`'s legs) and read the final response head.
+/// Write `req` (with `logon`'s legs) and read the final response head;
+/// `false` with it when the server answered an expectation before the body
+/// went out (the connection is then done: the body it announced is owed).
 /// `retry` only when the peer cannot have acted on it: none of its bytes
 /// went out, or it is idempotent and nothing came back (a kept-alive
 /// connection the server closed meanwhile).
@@ -464,7 +492,7 @@ pub(super) async fn send_and_read_head(
     flow: &Flow,
     timer: &mut IdleTimer,
     logon: &Logon,
-) -> Result<h1::ResponseHead, Failed> {
+) -> Result<(h1::ResponseHead, bool), Failed> {
     // A forwarding proxy takes the absolute URL.
     let target = if conn.forward.is_some() {
         req.url.as_str()
@@ -488,26 +516,48 @@ pub(super) async fn send_and_read_head(
         accept.into_iter().chain(logon.fields()),
         body.map(bytes::Bytes::len),
     );
-    // The head goes out with the body's first write window.
     let sent = conn.sent;
-    conn.queue(&head)?;
-    cancellable(flow, conn.write_all(body.map_or(&[][..], |b| b)))
-        .await?
-        .map_err(|err| Failed {
-            err,
-            retry: conn.sent == sent || idempotent(&req.method),
-        })?;
-    read_head(conn, flow, timer).await.map_err(|f| Failed {
+    let write_failed = |err, conn: &Conn| Failed {
+        err,
+        retry: conn.sent == sent || idempotent(&req.method),
+    };
+    let replay = |f: Failed| Failed {
         retry: f.retry && idempotent(&req.method),
         ..f
-    })
+    };
+    conn.queue(&head)?;
+    if logon.expect {
+        cancellable(flow, conn.flush())
+            .await?
+            .map_err(|e| write_failed(e.into(), conn))?;
+        // A final answer first (a challenge) means the body stays here; a
+        // `100 Continue` or silence sends it.
+        let early = rt::timeout(EXPECT_WAIT, read_head(conn, flow, timer, true)).await;
+        match early {
+            Ok(Ok(head)) if head.status != 100 => return Ok((head, false)),
+            Ok(Err(f)) => return Err(replay(f)),
+            _ => {}
+        }
+    }
+    // The head goes out with the body's first write window.
+    cancellable(flow, conn.write_all(body.map_or(&[][..], |b| b)))
+        .await?
+        .map_err(|e| write_failed(e, conn))?;
+    let head = read_head(conn, flow, timer, false).await.map_err(replay)?;
+    Ok((head, true))
 }
 
-/// Read the final (non-1xx) response head; `retry` when nothing arrived.
+/// Read the final (non-1xx) response head, or a `100 Continue` if
+/// `continues`; `retry` when nothing arrived.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "one interim status either ends the wait or is skipped"
+)]
 pub(super) async fn read_head(
     conn: &mut Conn,
     flow: &Flow,
     timer: &mut IdleTimer,
+    continues: bool,
 ) -> Result<h1::ResponseHead, Failed> {
     let mut received = false;
     loop {
@@ -515,7 +565,10 @@ pub(super) async fn read_head(
             let bytes = conn.rx.split_to(n).freeze();
             let head = h1::parse_head(&bytes)?;
             // Interim responses (100 Continue, 103 Early Hints) are skipped.
-            if (100..200).contains(&head.status) && head.status != 101 {
+            if (100..200).contains(&head.status)
+                && head.status != 101
+                && !(continues && head.status == 100)
+            {
                 received = true;
                 continue;
             }
@@ -634,6 +687,27 @@ enum Got {
     H2(h2::StreamRef),
 }
 
+/// An HTTP/2 stream's response head, bounded by the idle timeout.
+async fn h2_head(
+    stream: &h2::StreamRef,
+    flow: &Flow,
+    timer: &mut IdleTimer,
+) -> Result<hpack::Block, Failed> {
+    timer.arm();
+    poll_fn(|cx| {
+        if let Err(e) = flow.check(cx) {
+            return Poll::Ready(Err(Failed::from(e)));
+        }
+        match stream.poll_head(cx) {
+            Poll::Pending if timer.poll_expired(cx) => {
+                Poll::Ready(Err(NetError::timeout(TimeoutPhase::Idle).into()))
+            }
+            r => r,
+        }
+    })
+    .await
+}
+
 /// Send `req` once (one retry on a fresh connection when that is safe,
 /// `Negotiate` / `NTLM` legs on the same connection) and return the final
 /// head.
@@ -658,20 +732,7 @@ async fn request_once(
                     }
                     Err(e) => return Err(e.err),
                 };
-                timer.arm();
-                let head = poll_fn(|cx| {
-                    if let Err(e) = flow.check(cx) {
-                        return Poll::Ready(Err(Failed::from(e)));
-                    }
-                    match stream.poll_head(cx) {
-                        Poll::Pending if timer.poll_expired(cx) => {
-                            Poll::Ready(Err(NetError::timeout(TimeoutPhase::Idle).into()))
-                        }
-                        r => r,
-                    }
-                })
-                .await;
-                match head {
+                match h2_head(&stream, flow, timer).await {
                     Ok(b) => {
                         let status = b.status.unwrap_or(0);
                         // Connection-bound authentication needs HTTP/1.1.
@@ -704,11 +765,12 @@ async fn request_once(
                 }
                 loop {
                     let with_body = logon.with_body();
+                    let expected = logon.expect;
                     let sent = outline(send_and_read_head(
                         &mut conn, req, origin, flow, timer, &logon,
                     ));
-                    let head = match sent.await {
-                        Ok(head) => head,
+                    let (head, body_sent) = match sent.await {
+                        Ok(sent) => sent,
                         // The server closed a kept-alive connection meanwhile: once more, fresh.
                         Err(f) if f.retry && reused && !retried => {
                             retried = true;
@@ -717,9 +779,19 @@ async fn request_once(
                         Err(f) => return Err(f.err),
                     };
                     let framing = h1::framing(&req.method, head.status, &head.headers)?;
-                    let keep = !close_requested
+                    let keep = body_sent
+                        && !close_requested
                         && framing != Framing::Close
                         && h1::keep_alive(head.version, &head.headers);
+                    if expected && head.status != 401 {
+                        // Answered without a challenge: no more waiting.
+                        shared.remember(origin, None);
+                        if head.status == 417 && !body_sent && !retried {
+                            // Expectation refused (RFC 9110 §10.1.1): again, without.
+                            retried = true;
+                            continue 'link;
+                        }
+                    }
                     if logon.answer(shared, req, origin, via.as_ref(), &head) {
                         if keep && discard_body(&mut conn, framing, flow, timer).await? {
                             continue; // the next leg, same connection
