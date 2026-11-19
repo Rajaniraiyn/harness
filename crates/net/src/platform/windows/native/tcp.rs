@@ -460,11 +460,12 @@ impl Drop for AddrList {
 
 impl AddrList {
     fn addrs(&self, port: u16) -> Vec<SocketAddr> {
+        // SAFETY: null or a node of the resolver's list (alive while `self` is).
+        let nodes = std::iter::successors(unsafe { self.0.as_ref() }, |node| unsafe {
+            node.ai_next.as_ref()
+        });
         let mut out = Vec::new();
-        let mut p = self.0;
-        while !p.is_null() {
-            // SAFETY: a node of the resolver's list (alive while `self` is).
-            let node = unsafe { &*p };
+        for node in nodes {
             // SAFETY: `ai_addr` holds `ai_addrlen` bytes.
             if let Some(mut a) = unsafe { from_sockaddr(node.ai_addr, node.ai_addrlen) } {
                 a.set_port(port);
@@ -472,7 +473,6 @@ impl AddrList {
                     out.push(a);
                 }
             }
-            p = node.ai_next;
         }
         out
     }

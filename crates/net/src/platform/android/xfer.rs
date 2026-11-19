@@ -493,15 +493,13 @@ fn read_headers(
         return Ok(map);
     }
     let n = flat.len(env)?;
-    let mut i = 0;
-    while i + 1 < n {
+    for i in (0..n.saturating_sub(1)).step_by(2) {
         let name = flat.get_element(env, i)?;
         let value = flat.get_element(env, i + 1)?;
         let (k, v) = (name.try_to_string(env)?, value.try_to_string(env)?);
         env.delete_local_ref(name);
         env.delete_local_ref(value);
         try_append_header_bytes(&mut map, k.as_bytes(), v.as_bytes());
-        i += 2;
     }
     Ok(map)
 }
