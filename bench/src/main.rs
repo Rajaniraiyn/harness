@@ -11,7 +11,8 @@
 //! matches a prefix. `BENCH_OUT=file.md` writes the table there instead of `RESULTS.md`.
 //! `BENCH_ONLY=agent` runs only the agent-workload group (`agent_group`), written to
 //! `AGENT_RESULTS.md`; it is never part of a default run. `BENCH_NETVAR=1` adds the
-//! `netvar/` builds (`nv-<opt>-<stack>`) to the `net` / `ws` groups; `BENCH_RAW=file`
+//! `netvar/` builds (`nv-<opt>-<stack>`) to the `net` / `ws` groups (`BENCH_PREBUILT=1`
+//! runs the binaries already next to the driver without rebuilding them); `BENCH_RAW=file`
 //! appends every per-run value (TSV) so runs can be paired across systems.
 
 #![expect(
@@ -118,8 +119,12 @@ fn main() {
         .parent()
         .expect("exe dir")
         .to_path_buf();
-    build_side(&dir);
-    agent_group::build_variants(&dir);
+    // `BENCH_PREBUILT=1`: run the binaries already next to the driver (e.g. variants built
+    // with other compiler flags by a script) instead of rebuilding them.
+    if std::env::var("BENCH_PREBUILT").as_deref() != Ok("1") {
+        build_side(&dir);
+        agent_group::build_variants(&dir);
+    }
     // `agent` (only when named): its own report, `AGENT_RESULTS.md` / `BENCH_AGENT_OUT`.
     if group("agent") {
         agent_report(&dir, runs);
