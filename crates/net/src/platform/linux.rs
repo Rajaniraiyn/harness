@@ -1918,6 +1918,7 @@ impl PlatformClient {
             ..req.timeouts
         })?;
         self.common(&easy, &req)?;
+        drop(req);
         let (reply, rx) = oneshot::channel();
         handle.post(Cmd::WsConnect(Box::new(Ws {
             easy,

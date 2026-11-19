@@ -243,7 +243,7 @@ pub(super) async fn connect(
     };
 
     // Abort the handshake if this future is dropped before it resolves.
-    let guard = AbortOnDrop(Some(Arc::clone(&shared)));
+    let guard = AbortOnDrop(Some(&shared));
     let sent = shared.upgrade.call(|h| {
         // SAFETY: valid request handle; no body.
         ffi::pending(unsafe { wh::WinHttpSendRequest(h, ptr::null(), 0, ptr::null(), 0, 0, lent) })
@@ -266,15 +266,15 @@ pub(super) async fn connect(
     Ok(PlatformWebSocket { shared })
 }
 
-struct AbortOnDrop(Option<Arc<WsShared>>);
+struct AbortOnDrop<'a>(Option<&'a WsShared>);
 
-impl AbortOnDrop {
+impl AbortOnDrop<'_> {
     fn disarm(mut self) {
         self.0 = None;
     }
 }
 
-impl Drop for AbortOnDrop {
+impl Drop for AbortOnDrop<'_> {
     fn drop(&mut self) {
         if let Some(shared) = self.0.take() {
             // Pairs with the publish in `on_upgrade_headers`: one side sees

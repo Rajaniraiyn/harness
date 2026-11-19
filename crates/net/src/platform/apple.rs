@@ -429,6 +429,7 @@ impl PlatformClient {
     /// socket, whose `Drop` cancels the pending handshake.
     pub(crate) async fn connect_ws(&self, req: Prepared) -> Result<PlatformWebSocket, NetError> {
         let (socket, opened) = self.start_ws(&req)?;
+        drop(req);
         opened.await?;
         Ok(socket)
     }
