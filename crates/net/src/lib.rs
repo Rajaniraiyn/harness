@@ -280,24 +280,19 @@ impl Client {
 }
 
 /// HTTP requests need `http(s)`; WebSocket requests get `ws(s)` (`http(s)` mapped).
-fn normalize_scheme(mut url: String, kind: Kind) -> Result<String, NetError> {
-    let scheme = url.split_once("://").map_or("", |(s, _)| s);
+fn normalize_scheme(url: String, kind: Kind) -> Result<String, NetError> {
+    let (scheme, rest) = url.split_once("://").unwrap_or_default();
     let http = scheme.eq_ignore_ascii_case("http");
     let https = scheme.eq_ignore_ascii_case("https");
-    match kind {
+    let want = match kind {
         Kind::Http if http || https => return Ok(url),
-        Kind::WebSocket if http || https => {
-            url.replace_range(..scheme.len(), if https { "wss" } else { "ws" });
-            return Ok(url);
-        }
+        Kind::WebSocket if http => return Ok(format!("ws://{rest}")),
+        Kind::WebSocket if https => return Ok(format!("wss://{rest}")),
         Kind::WebSocket
             if scheme.eq_ignore_ascii_case("ws") || scheme.eq_ignore_ascii_case("wss") =>
         {
             return Ok(url);
         }
-        _ => {}
-    }
-    let want = match kind {
         Kind::Http => "http(s)://",
         Kind::WebSocket => "ws(s):// or http(s)://",
     };
