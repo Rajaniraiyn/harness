@@ -160,6 +160,30 @@ impl Socket {
         unsafe { ws::shutdown(self.raw(), ws::SD_BOTH) };
     }
 
+    /// The kernel's smoothed round-trip estimate (`SIO_TCP_INFO`, Windows 10
+    /// 1703+); `None` when unavailable.
+    pub(crate) fn rtt(&self) -> Option<Duration> {
+        let version = 0u32;
+        let mut info = ws::TCP_INFO_v0::default();
+        let mut out = 0u32;
+        // SAFETY: valid socket; the input is the `TCP_INFO` version, the
+        // output one `TCP_INFO_v0`, synchronous (no overlapped / routine).
+        let r = unsafe {
+            ws::WSAIoctl(
+                self.raw(),
+                ws::SIO_TCP_INFO,
+                (&raw const version).cast(),
+                size_of::<u32>() as u32,
+                (&raw mut info).cast(),
+                size_of::<ws::TCP_INFO_v0>() as u32,
+                &raw mut out,
+                null_mut(),
+                None,
+            )
+        };
+        (r == 0).then(|| Duration::from_micros(info.RttUs.into()))
+    }
+
     /// Outbound traffic yields to everything else on the link: TCP's LEDBAT
     /// scavenger mode (`SIO_SET_PRIORITY_HINT` = `IoPriorityHintVeryLow`,
     /// Windows 10 1809+), the hint `WinHTTP` sets for `Qos::Background`.

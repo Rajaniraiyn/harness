@@ -131,6 +131,11 @@ impl Conn {
         self.alpn
     }
 
+    /// The kernel's round-trip estimate (see [`Socket::rtt`]).
+    pub(crate) fn rtt(&self) -> Option<std::time::Duration> {
+        self.sock.rtt()
+    }
+
     /// Idle-connection liveness check (see [`Socket::is_stale`]).
     pub(crate) fn is_stale(&self) -> bool {
         !self.rx.is_empty() || self.sock.is_stale()

@@ -60,9 +60,20 @@ use crate::util::lock;
 
 /// Servers remembered for whether they challenge.
 const MAX_CHALLENGERS: usize = 16;
-/// How long a first upload waits for `100 Continue` (as curl): a server
-/// that ignores the expectation gets the body after this.
+/// How long a first upload waits for `100 Continue` (or a challenge): four
+/// of the connection's round trips (the kernel's estimate), at least
+/// [`EXPECT_FLOOR`] and at most curl's 1 s (also the wait with no estimate).
+/// A server that ignores the expectation gets the body after this, so a
+/// silent loopback server costs 100 ms, not 1 s. The floor covers a busy
+/// challenger: one that answers later and closes after declining (http.sys)
+/// can reset the body racing its challenge.
+fn expect_wait(rtt: Option<Duration>) -> Duration {
+    rtt.map_or(EXPECT_WAIT, |r| {
+        r.saturating_mul(4).clamp(EXPECT_FLOOR, EXPECT_WAIT)
+    })
+}
 const EXPECT_WAIT: Duration = Duration::from_secs(1);
+const EXPECT_FLOOR: Duration = Duration::from_millis(100);
 /// Silence after which a WebSocket may be dead (a NAT or firewall dropped
 /// the flow): its next send carries a ping (Chromium's "connection at risk
 /// of loss" interval). HTTP/2 probes only on doubt (see [`h2`]).
@@ -517,7 +528,8 @@ pub(super) async fn send_and_read_head(
             .map_err(|e| lost(e.into()))?;
         // A final answer first (a challenge) means the body stays here; a
         // `100 Continue` or silence sends it.
-        let early = rt::timeout(EXPECT_WAIT, read_head(conn, flow, timer, true)).await;
+        let wait = expect_wait(conn.rtt());
+        let early = rt::timeout(wait, read_head(conn, flow, timer, true)).await;
         match early {
             Ok(Ok(head)) if head.status != 100 => return Ok((head, false)),
             Ok(Err(f)) => return Err(f),
@@ -891,3 +903,23 @@ const _: () = {
 
 #[cfg(test)]
 mod loopback;
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    /// The `100 Continue` wait follows the round trip: milliseconds on
+    /// loopback, curl's second on slow or unmeasured paths.
+    #[test]
+    fn expect_wait_follows_the_round_trip() {
+        let ms = Duration::from_millis;
+        assert_eq!(super::expect_wait(None), super::EXPECT_WAIT);
+        assert_eq!(
+            super::expect_wait(Some(Duration::from_micros(50))),
+            super::EXPECT_FLOOR
+        );
+        assert_eq!(super::expect_wait(Some(ms(5))), super::EXPECT_FLOOR);
+        assert_eq!(super::expect_wait(Some(ms(40))), ms(160));
+        assert_eq!(super::expect_wait(Some(ms(600))), super::EXPECT_WAIT);
+    }
+}
