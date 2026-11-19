@@ -397,7 +397,7 @@ impl State {
             return Ok(None);
         };
         let partial = self.partial.as_ref().map_or(0, |(_, b)| b.len() as u64);
-        if !h.op.is_control() && partial + h.payload > self.max_message {
+        if !h.op.is_control() && partial.saturating_add(h.payload) > self.max_message {
             // 1009, flushed best effort before the connection fails.
             if !self.local_closed {
                 self.local_closed = true;
@@ -405,9 +405,9 @@ impl State {
             }
             return Err(NetError::BodyLimit(self.max_message));
         }
-        let total = h.len + h.payload as usize;
-        if self.conn.rx.len() < total {
-            self.conn.rx.reserve(total - self.conn.rx.len());
+        // The length is the peer's claim: the buffer grows (doubling) as
+        // the bytes arrive, never ahead of them.
+        if (self.conn.rx.len() as u64) < h.len as u64 + h.payload {
             return Ok(None);
         }
         self.conn.rx.advance(h.len);

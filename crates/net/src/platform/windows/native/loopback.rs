@@ -574,6 +574,44 @@ fn websocket_ping_flood_is_bounded_by_the_peer() {
     );
 }
 
+/// A frame header is a claim, not bytes: one announcing a 4 EiB payload
+/// (under a cap the caller lifted) allocates nothing up front, and the
+/// socket fails cleanly when the peer goes away.
+#[test]
+fn websocket_frame_length_is_not_preallocated() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    std::thread::spawn(move || {
+        let (mut conn, _) = listener.accept().expect("accept");
+        let mut buf = Vec::new();
+        let (head, _) = auth::read_request(&mut conn, &mut buf, |_| false).expect("upgrade");
+        let key = head.field("sec-websocket-key").expect("key");
+        let accept = super::ws::accept_key(key.as_bytes()).expect("sha1");
+        let reply = format!(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+        );
+        conn.write_all(reply.as_bytes()).expect("101");
+        let mut frame = vec![0x82, 127];
+        frame.extend_from_slice(&(1u64 << 62).to_be_bytes());
+        frame.extend_from_slice(b"some");
+        conn.write_all(&frame).expect("frame");
+        std::thread::sleep(Duration::from_millis(100));
+    });
+    let c = Client::builder()
+        .proxy(crate::ProxyOptions::None)
+        .max_ws_message(u64::MAX)
+        .build()
+        .expect("client");
+    rt::run(async {
+        let ws = c
+            .connect_ws(Request::get(format!("ws://127.0.0.1:{port}/")))
+            .await
+            .expect("upgrade");
+        let r = ws.recv().await;
+        assert!(matches!(r, Err(NetError::Protocol(_))), "{r:?}");
+    });
+}
+
 #[test]
 #[ignore = "network"]
 fn live_native_tls_direct() {
