@@ -77,11 +77,9 @@ impl Slack {
     }
 }
 
-/// `now + duration`, saturating to [`FAR_FUTURE`].
+/// Add at most [`FAR_FUTURE`], falling back to `now` if the instant overflows.
 fn deadline_after(now: Instant, duration: Duration) -> Instant {
-    now.checked_add(duration.min(FAR_FUTURE))
-        .or_else(|| now.checked_add(FAR_FUTURE))
-        .unwrap_or(now)
+    now.checked_add(duration.min(FAR_FUTURE)).unwrap_or(now)
 }
 
 /// What the OS alarm is armed with (one clock read per arm).
@@ -182,11 +180,11 @@ pub(crate) fn defer_disarm<R>(f: impl FnOnce() -> R) -> R {
     struct Close(u8);
     impl Drop for Close {
         fn drop(&mut self) {
-            let emptied = EMPTIED.replace(self.0) & !OPEN;
-            for (i, d) in DRIVERS.iter().enumerate() {
-                if emptied & (1 << i) != 0 {
-                    d.disarm_if_idle();
-                }
+            let mut emptied = EMPTIED.replace(self.0) & !OPEN;
+            while emptied != 0 {
+                let i = emptied.trailing_zeros() as usize;
+                emptied &= emptied - 1;
+                DRIVERS[i].disarm_if_idle();
             }
         }
     }
