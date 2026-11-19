@@ -108,6 +108,28 @@ HTTP/1.1 only, no ALPN), so HTTP-version preference is untested here.
   and their handles after idle gaps (negative growth).
 - Bun (+5.9 KB/turn, rising 0.68) and Node (+16 KB/turn, rising 0.63) grow fastest, from a
   ~60-100 MB base (GC heaps).
+- **Follow-up: the net growth was the heap, not net** (10k-turn soaks with `bench/soak`,
+  which measures from inside the process). The numbers above came from binaries without
+  the product's manifest, so they ran on the legacy NT heap; `harness.exe` uses the
+  segment heap. On the NT heap, Rust live bytes (~150 KB), process-heap *allocated*
+  bytes, handles (by object type) and threads stay flat for 10k turns. No net / rt
+  allocation made after warm-up survives (tracking allocator). Only heap *commit* grows:
+  freed 4-128 KB blocks stay committed in LFH buckets and backend fragments as TLS
+  connections come and go. That covers WinHTTP's and SChannel's own blocks in the process
+  heap (WinHTTP: +0.7 MB OS-side vs +0.3 MB Rust-side over 4500 turns, with Rust moved to a
+  private heap) and net's I/O buffers (Winsock). Streams alone plateau. Stale closes, tool
+  GETs and WS cycles (new connections) add each step, and the steps get smaller (bounded
+  by the heap's bucket / segment reuse). The same soak on the segment heap is flat:
+  WinHTTP −6 B/turn, Winsock −14 B/turn over turns 100-10000 (NT heap: +126 / +294).
+  Bench binaries now embed `harness.manifest` (`bench/build.rs`). Handles: the +9 was
+  thread-pool workers (Thread / Event handles) caught mid-lifecycle. Over 10k turns the
+  handle count moves ±6 around a flat mean (Winsock 207-225, WinHTTP 377-390). Threads
+  are `TppWorkerThread` pool workers plus `rt-iocp`, and the OS grows and trims them.
+  The official soak after the change (4000 turns, one run): net WinHTTP 243 B/turn
+  (+632 KB), net-winsock 59 B/turn (+24 KB, handles +1, threads −1), reqwest 51 B/turn.
+  At 10k turns: net WinHTTP 72 B/turn (+348 KB, handles −8), net-winsock 33 B/turn
+  (+196 KB, handles +1), 0 failures. What is left is noise-level (rising_frac 0.5-0.75
+  over ±0.5 MB swings), not a per-turn leak.
 
 ## recommendation: defaults for the agent workload
 
