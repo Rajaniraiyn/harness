@@ -39,9 +39,8 @@ pub fn main(attr: TokenStream, item: TokenStream) -> TokenStream {
     });
     parse_macro_input!(attr with args);
     let mut input = parse_macro_input!(item as ItemFn);
-    match check(&mut input) {
-        Ok(()) => {}
-        Err(e) => return e.to_compile_error().into(),
+    if let Err(e) = check(&mut input) {
+        return e.to_compile_error().into();
     }
 
     let attrs = &input.attrs;
@@ -86,17 +85,18 @@ fn check(input: &mut ItemFn) -> syn::Result<()> {
         sig.variadic.as_ref().map(|v| (v.span(), "variadics")),
         (!sig.inputs.is_empty()).then(|| (sig.inputs.span(), "arguments")),
     ];
-    let mut errors = unsupported.into_iter().flatten().map(|(span, what)| {
-        syn::Error::new(
-            span,
-            format!("#[rt::main] does not support {what} on `main`"),
-        )
-    });
-    match errors.next() {
-        None => Ok(()),
-        Some(mut first) => {
-            errors.for_each(|e| first.combine(e));
-            Err(first)
-        }
-    }
+    unsupported
+        .into_iter()
+        .flatten()
+        .map(|(span, what)| {
+            syn::Error::new(
+                span,
+                format!("#[rt::main] does not support {what} on `main`"),
+            )
+        })
+        .reduce(|mut first, e| {
+            first.combine(e);
+            first
+        })
+        .map_or(Ok(()), Err)
 }
