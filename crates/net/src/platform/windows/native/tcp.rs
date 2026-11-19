@@ -381,14 +381,18 @@ fn interleave(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
         return addrs;
     };
     let v6_first = first.is_ipv6();
-    let (mut a, mut b): (Vec<_>, Vec<_>) = addrs.into_iter().partition(|x| x.is_ipv6() == v6_first);
-    if b.is_empty() {
-        return a;
+    let mut other = addrs
+        .iter()
+        .copied()
+        .filter(|x| x.is_ipv6() != v6_first)
+        .peekable();
+    if other.peek().is_none() {
+        return addrs;
     }
-    let mut out = Vec::with_capacity(a.len() + b.len());
-    let (mut ia, mut ib) = (a.drain(..), b.drain(..));
+    let mut preferred = addrs.iter().copied().filter(|x| x.is_ipv6() == v6_first);
+    let mut out = Vec::with_capacity(addrs.len());
     loop {
-        match (ia.next(), ib.next()) {
+        match (preferred.next(), other.next()) {
             (None, None) => break,
             (x, y) => out.extend(x.into_iter().chain(y)),
         }

@@ -15,23 +15,16 @@ use std::sync::Arc;
 
 use http::header;
 
-use super::super::proxy::{self, Hop};
-use super::super::{Origin, Session};
+use super::super::Origin;
+use super::super::proxy::{self, Hop, ProxyCache};
 use super::auth::Handshake;
 use super::stream::Conn;
+use super::tcp::{self, Socket};
 use super::tls::Alpn;
 use super::{Flow, IdleTimer, Shared, cancellable, discard_body, h1, read_head};
 use crate::error::{NetError, TimeoutPhase};
 use crate::platform::Prepared;
-use crate::policy::{CustomProxy, ProxyOptions, ProxyUrl};
-
-/// Where a new connection goes first.
-enum Route {
-    Direct,
-    Proxy(Origin),
-    /// The system's ordered hops (with failover).
-    System(Arc<Session>, Arc<proxy::Route>),
-}
+use crate::policy::{ProxyOptions, ProxyUrl};
 
 fn is_loopback(host: &str) -> bool {
     host.eq_ignore_ascii_case("localhost")
@@ -72,26 +65,33 @@ fn hop_origin(server: &[u16]) -> Result<Origin, NetError> {
 }
 
 impl Shared {
-    async fn route(&self, origin: &Origin, req: &Prepared) -> Result<Route, NetError> {
-        if is_loopback(&origin.host) {
-            return Ok(Route::Direct);
-        }
-        match &self.options.proxy {
-            ProxyOptions::None => Ok(Route::Direct),
-            ProxyOptions::Custom(c) => custom(c, origin, req),
+    async fn connect_route(
+        &self,
+        origin: &Origin,
+        req: &Prepared,
+    ) -> Result<(Socket, Option<Origin>), NetError> {
+        let proxy = match &self.options.proxy {
+            _ if is_loopback(&origin.host) => None,
+            ProxyOptions::None => None,
+            ProxyOptions::Custom(c) => c
+                .for_target(&req.uri)
+                .filter(|_| !bypassed(&c.bypass, &origin.host))
+                .map(proxy_origin)
+                .transpose()?,
             ProxyOptions::System => {
                 let session = self.winhttp.session()?;
-                let Some(proxies) = &session.proxies else {
-                    return Ok(Route::Direct);
-                };
-                let (tx, rx) = rt::sync::oneshot::channel();
-                proxies.route(session, origin, move |r| {
-                    let _ = tx.complete(r);
-                });
-                let route = rx.await.map_err(|_| NetError::Cancelled)?;
-                Ok(Route::System(Arc::clone(session), route))
+                if let Some(cache) = &session.proxies {
+                    let (tx, rx) = rt::sync::oneshot::channel();
+                    cache.route(session, origin, move |r| {
+                        let _ = tx.complete(r);
+                    });
+                    let route = rx.await.map_err(|_| NetError::Cancelled)?;
+                    return failover(cache, &route, origin).await;
+                }
+                None
             }
-        }
+        };
+        connect_hop(origin, proxy).await
     }
 
     /// A new connection to `origin` (through its route), within the connect
@@ -104,11 +104,7 @@ impl Shared {
         offer: Alpn,
     ) -> Result<Conn, NetError> {
         let connect = async {
-            let (sock, proxy) = match self.route(origin, req).await? {
-                Route::Direct => (super::tcp::connect(&origin.host, origin.port).await?, None),
-                Route::Proxy(p) => (super::tcp::connect(&p.host, p.port).await?, Some(p)),
-                Route::System(session, route) => failover(&session, &route, origin).await?,
-            };
+            let (sock, proxy) = self.connect_route(origin, req).await?;
             if self.options.network_qos == qos::Qos::Background {
                 sock.yield_link();
             }
@@ -193,47 +189,40 @@ impl Shared {
     }
 }
 
-fn custom(c: &CustomProxy, origin: &Origin, req: &Prepared) -> Result<Route, NetError> {
-    match c.for_target(&req.uri) {
-        Some(p) if !bypassed(&c.bypass, &origin.host) => Ok(Route::Proxy(proxy_origin(p)?)),
-        _ => Ok(Route::Direct),
-    }
+async fn connect_hop(
+    origin: &Origin,
+    proxy: Option<Origin>,
+) -> Result<(Socket, Option<Origin>), NetError> {
+    let peer = proxy.as_ref().unwrap_or(origin);
+    let socket = tcp::connect(&peer.host, peer.port).await?;
+    Ok((socket, proxy))
 }
 
 /// Connect to the first system hop that accepts a TCP connection, marking
 /// the ones that refuse it (the cache then prefers the rest for a while).
 async fn failover(
-    session: &Session,
+    cache: &ProxyCache,
     route: &Arc<proxy::Route>,
     origin: &Origin,
-) -> Result<(super::tcp::Socket, Option<Origin>), NetError> {
-    let Some(cache) = &session.proxies else {
-        return Err(NetError::Connect("no proxy route".into()));
-    };
+) -> Result<(Socket, Option<Origin>), NetError> {
     let mut at = cache.pick(route, 0);
-    let mut last = NetError::Connect("no usable proxy".into());
+    let mut last = None;
     while let Some(i) = at {
         let proxy = match route.hop(i) {
             Hop::Direct => Ok(None),
             Hop::Proxy(server) => hop_origin(server).map(Some),
         };
-        let r = match &proxy {
-            Ok(p) => {
-                let (host, port) = p
-                    .as_ref()
-                    .map_or((&origin.host, origin.port), |p| (&p.host, p.port));
-                super::tcp::connect(host, port).await
-            }
-            Err(e) => Err(e.clone()),
-        };
-        match (r, proxy) {
-            (Ok(sock), Ok(p)) => return Ok((sock, p)),
-            (Err(e), _) | (Ok(_), Err(e)) => last = e,
+        match proxy {
+            Ok(p) => match connect_hop(origin, p).await {
+                Ok(connected) => return Ok(connected),
+                Err(e) => last = Some(e),
+            },
+            Err(e) => last = Some(e),
         }
         cache.failed(origin, route, i);
         at = cache.pick(route, i + 1);
     }
-    Err(last)
+    Err(last.unwrap_or_else(|| NetError::Connect("no usable proxy".into())))
 }
 
 #[cfg(test)]
