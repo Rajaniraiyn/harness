@@ -67,7 +67,7 @@
 //! | proxy | dictionary (`https://` proxy → `Unsupported`) | named proxy + bypass (`https://` proxy → `Unsupported`) | `PROXY` / `NOPROXY` (`https://` → `CURLPROXY_HTTPS` where curl has `HTTPS_PROXY`, else `Unsupported`) | `java.net.Proxy` on the fallback (`None` / `Custom` skip `HttpEngine`; `https://` → `Unsupported`) |
 //! | `allows_expensive` / `allows_constrained` | session config | connectivity hint at start | — (no signal) | `ConnectivityManager` at start |
 //! | version | task metrics `networkProtocolName` after the body (`set_version`) | head | `CURLINFO_HTTP_VERSION` | `getNegotiatedProtocol` (`HttpEngine`) / status line (fallback) |
-//! | `network_qos` | `networkServiceType`, queue QoS | `TCP_PRIORITY_HINT` (Background) | reactor thread QoS | `setPriority`, worker QoS |
+//! | `network_qos` (`Default`: no hint, the caller's class) | `networkServiceType`, queue QoS | Background: `TCP_PRIORITY_HINT` / Winsock `SIO_SET_PRIORITY_HINT` (LEDBAT); CPU is `rt`'s | reactor thread QoS | `setPriority`, worker QoS |
 //!
 //! `unsafe` stays inside FFI. The public crate API is safe.
 

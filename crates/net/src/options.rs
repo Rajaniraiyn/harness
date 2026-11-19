@@ -112,7 +112,23 @@ pub struct ClientOptions {
     /// shipping builds cannot turn verification off.
     #[cfg(any(test, net_test_tls))]
     pub accept_invalid_certs: bool,
-    /// Scheduling class for transfer threads / queues.
+    /// Scheduling intent of this client's transfers. The default,
+    /// [`qos::Qos::Default`], adds none: transfers run at the class of
+    /// whatever drives them (the calling thread / `rt` runtime), so an
+    /// interactive stream is never demoted by `net`. Mark deferrable
+    /// traffic (sync, prefetch, telemetry) [`qos::Qos::Background`]: it
+    /// then yields the link (Windows LEDBAT socket hint, Apple
+    /// `NetworkServiceTypeBackground`, Android `IDLE` request priority) and
+    /// skips data-saver networks ([`Self::allows_constrained`]).
+    ///
+    /// Any other class sets the backend's own transfer threads / queues to
+    /// it (Apple delegate queue, Linux curl reactor, Android workers);
+    /// `UserInitiated` and above also raise the request priority (Apple
+    /// `ResponsiveData`, Android `HIGHEST`). Windows owns no transfer
+    /// thread: the work runs on `rt` (Winsock) or as `rt` wakeups from
+    /// `WinHTTP` callbacks, so CPU class there is the runtime's own.
+    /// Under `Default` a backend thread is created by, and inherits the
+    /// class of, the thread that starts its first transfer.
     pub network_qos: qos::Qos,
     /// Use networks the OS reports as expensive: Apple cellular / personal
     /// hotspot, Windows metered (fixed / variable cost) or roaming, Android
@@ -170,7 +186,7 @@ impl Default for ClientOptions {
             max_ws_message: 16 << 20,
             #[cfg(any(test, net_test_tls))]
             accept_invalid_certs: false,
-            network_qos: qos::Qos::Utility,
+            network_qos: qos::Qos::Default,
             allows_expensive: true,
             allows_constrained: None,
             #[cfg(target_vendor = "apple")]

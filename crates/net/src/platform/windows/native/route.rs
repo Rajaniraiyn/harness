@@ -109,6 +109,9 @@ impl Shared {
                 Route::Proxy(p) => (super::tcp::connect(&p.host, p.port).await?, Some(p)),
                 Route::System(session, route) => failover(&session, &route, origin).await?,
             };
+            if self.options.network_qos == qos::Qos::Background {
+                sock.yield_link();
+            }
             let mut conn = Conn::plain(sock);
             let websocket = matches!(req.uri.scheme_str(), Some("ws" | "wss"));
             match proxy {

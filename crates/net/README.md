@@ -99,14 +99,25 @@ Every `HttpEngine` call is in `Shim.java`, so `javac` checks it against `android
 
 ## Network-transfer QoS
 
-`ClientOptions::network_qos(qos::Qos::Utility)` (default) maps to:
+`ClientOptions::network_qos` defaults to `qos::Qos::Default`: `net` adds no
+scheduling intent, so transfers run at the class of whatever drives them (the
+calling thread / `rt` runtime) and an interactive token stream is never
+demoted. The same class means the same thing on every OS:
 
-- Apple session queue `NSQualityOfService` + `NSURLRequest.networkServiceType`
-- curl reactor / Android worker threads via `qos::set_current` (one Android pool per QoS)
-- Apple `Background` = `NetworkServiceTypeBackground` + queue QoS only; `discretionary`
-  is not set (Apple ignores it outside background-identifier sessions)
+| Class | Apple | Windows | Linux | Android |
+|---|---|---|---|---|
+| `Default` | `NetworkServiceTypeDefault`, delegate queue infers its QoS | nothing | reactor thread inherits its creator's class | `MEDIUM` priority, workers inherit their creator's class |
+| `Background` | `NetworkServiceTypeBackground` + queue QoS | LEDBAT socket hint (`TCP_PRIORITY_HINT` / `SIO_SET_PRIORITY_HINT`) | reactor thread `Background` | `IDLE` priority + `Background` workers |
+| `Utility` | queue QoS | nothing | reactor thread `Utility` | `Utility` workers |
+| `UserInitiated` / `UserInteractive` | `NetworkServiceTypeResponsiveData` + queue QoS | nothing | reactor thread class | `HIGHEST` priority + workers at the class |
 
-Prefer `Utility` for background sync, `UserInitiated` for user-visible fetches.
+Windows owns no transfer thread (Winsock runs on `rt`, `WinHTTP` callbacks
+only wake `rt` tasks), so CPU class there is the runtime's (`rt::Builder::qos`).
+`Background` also skips data-saver networks (below). Apple ignores
+`discretionary` outside background-identifier sessions, so it is not set.
+
+Mark deferrable traffic (sync, prefetch, telemetry) `Background`; leave
+interactive traffic at `Default`.
 
 ## Data cost (metered / data saver)
 

@@ -159,6 +159,31 @@ impl Socket {
         // SAFETY: valid socket.
         unsafe { ws::shutdown(self.raw(), ws::SD_BOTH) };
     }
+
+    /// Outbound traffic yields to everything else on the link: TCP's LEDBAT
+    /// scavenger mode (`SIO_SET_PRIORITY_HINT` = `IoPriorityHintVeryLow`,
+    /// Windows 10 1809+), the hint `WinHTTP` sets for `Qos::Background`.
+    /// Best effort: older builds keep normal priority.
+    pub(crate) fn yield_link(&self) {
+        // `IoPriorityHintVeryLow` (`PRIORITY_HINT`, wdm.h).
+        let very_low: i32 = 0;
+        let mut out = 0u32;
+        // SAFETY: valid socket; the input is one `PRIORITY_HINT`, no output
+        // buffer, synchronous (no overlapped / completion routine).
+        unsafe {
+            ws::WSAIoctl(
+                self.raw(),
+                ws::SIO_SET_PRIORITY_HINT,
+                (&raw const very_low).cast(),
+                size_of::<i32>() as u32,
+                null_mut(),
+                0,
+                &raw mut out,
+                null_mut(),
+                None,
+            )
+        };
+    }
 }
 
 /// `sockaddr_in` / `sockaddr_in6` for `addr`.
