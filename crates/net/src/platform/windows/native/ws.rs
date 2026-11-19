@@ -32,7 +32,7 @@ use http::{HeaderValue, Method, header};
 use windows_sys::Win32::Security::Cryptography as cr;
 
 use super::auth::base64;
-use super::stream::Conn;
+use super::stream::{Conn, MAX_BACKLOG};
 use super::{AT_RISK, Flow, IdleTimer, Logon, PING_TIMEOUT, Shared, h1, send_and_read_head};
 use crate::error::{NetError, TimeoutPhase};
 use crate::platform::Prepared;
@@ -484,6 +484,13 @@ impl State {
                 && let Poll::Ready(Err(e)) = self.conn.poll_flush(cx)
             {
                 return Poll::Ready(Err(self.fail(e.into())));
+            }
+            if self.conn.pending_write() > MAX_BACKLOG {
+                // Pongs backed up behind a peer that does not read them:
+                // read no more until they drain (the flush, or a sender's
+                // progress, wakes us).
+                self.readers.register(cx);
+                return Poll::Pending;
             }
             match self.conn.poll_fill(cx) {
                 Poll::Ready(Ok(0)) => {

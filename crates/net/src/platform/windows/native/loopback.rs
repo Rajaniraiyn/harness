@@ -523,6 +523,57 @@ fn websocket_probe_on_use() {
     });
 }
 
+/// A peer that floods pings and never reads the pongs is not buffered for
+/// without bound: `recv` stops reading once the pongs back up, so the
+/// flood blocks on the peer (each 2-byte ping costs a 6-byte masked pong).
+#[test]
+fn websocket_ping_flood_is_bounded_by_the_peer() {
+    const FLOOD: usize = 16 << 20;
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = Arc::clone(&done);
+    let peer = std::thread::spawn(move || {
+        let (mut conn, _) = listener.accept().expect("accept");
+        let mut buf = Vec::new();
+        let (head, _) = auth::read_request(&mut conn, &mut buf, |_| false).expect("upgrade");
+        let key = head.field("sec-websocket-key").expect("key");
+        let accept = super::ws::accept_key(key.as_bytes()).expect("sha1");
+        let reply = format!(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+        );
+        conn.write_all(reply.as_bytes()).expect("101");
+        conn.set_write_timeout(Some(Duration::from_secs(1)))
+            .expect("timeout");
+        let batch = [0x89u8, 0].repeat(32 << 10);
+        let mut sent = 0;
+        while sent < FLOOD && conn.write_all(&batch).is_ok() {
+            sent += batch.len();
+        }
+        flag.store(true, Ordering::Release);
+        sent
+    });
+    let c = native();
+    rt::run(async {
+        let ws = c
+            .connect_ws(Request::get(format!("ws://127.0.0.1:{port}/")))
+            .await
+            .expect("upgrade");
+        let recv = rt::spawn(async move {
+            let _ = ws.recv().await;
+        });
+        while !done.load(Ordering::Acquire) {
+            rt::sleep(Duration::from_millis(20)).await;
+        }
+        drop(recv);
+    });
+    let sent = peer.join().expect("peer");
+    assert!(
+        sent < FLOOD / 3,
+        "the peer wrote {sent} bytes of pings without reading a pong"
+    );
+}
+
 #[test]
 #[ignore = "network"]
 fn live_native_tls_direct() {
