@@ -15,10 +15,10 @@
 //! closes on drop. The core routes close frames through `close` and validates
 //! the code and reason.
 //!
-//! `start` hands the transfer to the OS and returns; the backend then calls
-//! [`ChunkSender::respond`] with the final head, pushes body bytes, and
-//! ends with `close` / `fail` (see `reactor.rs` for flow control and
-//! cancellation). An `Err` from `start` means nothing was started.
+//! `start` hands off the transfer and returns. The backend delivers the
+//! final head, pushes body bytes and ends with `close` or `fail`. An `Err`
+//! from `start` means nothing was started. See `reactor.rs` for flow control
+//! and cancellation.
 //!
 //! Use [`ChunkSender::respond_with`] to report the effective URL after native
 //! redirects where `altsvc::LEARNS` and whether the body was decoded. Set
@@ -47,7 +47,7 @@
 //!
 //! | Policy | Apple | WinHTTP | curl | Android |
 //! |---|---|---|---|---|
-//! | `redirects` | delegate + [`crate::policy::redirect`] | `MAX_HTTP_AUTOMATIC_REDIRECTS` + policy | `MAXREDIRS` + `POSTREDIR`, auth stripped by curl | `onRedirectReceived` + `redirect` |
+//! | `redirects` | delegate + `policy::redirect` | `MAX_HTTP_AUTOMATIC_REDIRECTS` + policy | `MAXREDIRS` + `POSTREDIR`, auth stripped by curl | `onRedirectReceived` + `redirect` |
 //! | `decompress` | always on (`decoded: Some(true)`) | `DECOMPRESSION` flags | `ACCEPT_ENCODING ""` (`decoded` = a coding this curl build handles) | `HttpEngine` always decodes (`Some(true)`); `HttpURLConnection` strips its own headers (`Some(false)`) |
 //! | `h3` | `assumesHTTP3Capable`; else native discovery | `HTTP3` flag | `HTTP_VERSION_3` (h3 raced with TCP) | — (`Http3` = QUIC on, native discovery) |
 //! | failed `h3` (penalty in `altsvc`) | `CFNetwork`'s own | any other version: QUIC is dialed per request | another version on a new connection (`HeadInfo::connection`) | `HttpEngine`'s own |

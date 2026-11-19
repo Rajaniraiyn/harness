@@ -1,27 +1,10 @@
-//! Windows backend. Without the `winsock-transport` cargo feature it is
-//! `WinHTTP`: one lazily opened async session per client; every request and
-//! WebSocket is driven by `WinHTTP`'s own callbacks (no threads). With the
-//! feature, [`native`] (HTTP/1.1, HTTP/2, WebSocket over Winsock, proxies,
-//! `Negotiate` / `NTLM`) is the stack, and hands `WinHTTP` only HTTP/3 (and
-//! system proxy resolution).
+//! Windows uses one lazy async `WinHTTP` session per client. With
+//! `winsock-transport`, the native stack handles HTTP/1.1, HTTP/2 and
+//! WebSocket, and uses `WinHTTP` for HTTP/3 and system proxy resolution.
 //!
-//! - [`transfer`] — request / response / streamed body with backpressure + cancel.
-//! - [`ws`] — async WebSocket on the same session.
-//! - [`ffi`] — handles, close gate, contexts, option setters, headers, errors.
-//! - [`proxy`] — (`winsock-transport`) which origins the system proxy
-//!   configuration sends `DIRECT`.
-//!
-//! Policy mapping (see `platform/mod.rs`): system proxies →
-//! `WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY` (per URL, `WinHTTP`'s own PAC /
-//! WPAD and failover); connect / idle timeouts → `WinHttpSetTimeouts` plus one `rt` timer per transfer, for the connect phase and receive waits (idle
-//! `None` = infinite, so quiet streams survive); redirects →
-//! `MAX_HTTP_AUTOMATIC_REDIRECTS` / `REDIRECT_POLICY` (`WinHTTP` rewrites
-//! methods like browsers, but forwards credentials cross-origin, so the
-//! `REDIRECT` callback strips them); decompression →
-//! `WINHTTP_OPTION_DECOMPRESSION` (`WinHTTP` drops `Content-Encoding` /
-//! `Content-Length` itself); HTTP/2 per session, HTTP/3 per request only
-//! for `Prepared::h3` origins (a QUIC attempt on a host without HTTP/3 is
-//! paid per request), and only where the build has it (probed once).
+//! `WinHTTP` rewrites redirect methods like browsers and forwards credentials
+//! across origins. The `REDIRECT` callback strips those credentials. See
+//! `platform/mod.rs` for the backend policy mapping.
 
 mod ffi;
 #[cfg(feature = "winsock-transport")]

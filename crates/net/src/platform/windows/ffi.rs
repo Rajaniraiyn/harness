@@ -202,7 +202,7 @@ pub(super) unsafe fn async_result(info: *const c_void) -> Option<(u32, u32)> {
     Some((r.dwResult as u32, r.dwError))
 }
 
-/// `REDIRECT` payload (the next URL, `len` UTF-16 units) as a [`Uri`].
+/// `REDIRECT` payload (the next URL, `len` UTF-16 units) as an [`http::Uri`].
 ///
 /// # Safety
 /// `info` is null or points at `len` UTF-16 units.
