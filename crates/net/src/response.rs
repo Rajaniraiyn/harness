@@ -1,8 +1,4 @@
-use std::future::poll_fn;
-use std::pin::Pin;
-
 use bytes::Bytes;
-use futures_core::Stream;
 use http::{HeaderMap, StatusCode, Version};
 use serde::de::DeserializeOwned;
 
@@ -82,11 +78,12 @@ impl Response {
             .map(|n| max.map_or(n, |m| n.min(m)))
             .and_then(|n| usize::try_from(n).ok())
             .unwrap_or(0);
+        drop(self.headers);
         let mut body = self.body;
         let mut first: Option<Bytes> = None;
         let mut out: Vec<u8> = Vec::new();
         let mut len = 0u64;
-        while let Some(chunk) = poll_fn(|cx| Pin::new(&mut body).poll_next(cx)).await {
+        while let Some(chunk) = body.next_chunk().await {
             let chunk = chunk?;
             len = len.saturating_add(chunk.len() as u64);
             if let Some(limit) = max
@@ -123,7 +120,7 @@ impl Response {
     /// Body error, or [`NetError::Protocol`] for invalid UTF-8.
     #[inline]
     pub async fn text(self) -> Result<Text, NetError> {
-        Text::decode(self.bytes().await?)
+        self.body_as().await
     }
 
     /// Collect the body into any [`FromBody`].

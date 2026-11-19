@@ -5,9 +5,8 @@
 //!
 //! # Backend contract (head)
 //!
-//! Call [`ChunkSender::respond`] (or [`ChunkSender::respond_with`] with what
-//! the stack knows beyond the head: effective URL, whether it decoded the
-//! body) once with the final response head, before pushing body bytes.
+//! Call [`ChunkSender::respond_with`] with the final response head and any
+//! extra metadata before pushing body bytes.
 //! [`ChunkSender::fail`] before that fails the head too; dropping the last
 //! sender without either fails both, so the consumer never hangs.
 //!
@@ -39,8 +38,7 @@
 //!   dropped) or the total deadline passes. The backend must abort the
 //!   transfer and release OS resources.
 //!
-//! Every backend can pause, so the queue holds at most [`HIGH_WATER`] plus
-//! the reads already in flight when the pause landed.
+//! Backpressure limits further reads once [`HIGH_WATER`] is reached.
 //!
 //! Both may run on **any** thread — the backend's own callback thread (pause
 //! from `push`) or the consumer's executor thread (resume from `poll_next`,
@@ -115,12 +113,12 @@ pub(crate) struct HeadInfo {
     pub decoded: Option<bool>,
     /// Where the response's connection came from (curl only: `WinHTTP`
     /// dials QUIC for every request that allows HTTP/3).
-    #[cfg(all(target_os = "linux", not(target_os = "android")))]
+    #[cfg(target_os = "linux")]
     pub connection: Connection,
 }
 
 /// The connection a response came over.
-#[cfg(all(target_os = "linux", not(target_os = "android")))]
+#[cfg(target_os = "linux")]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Connection {
     /// Opened for this transfer: the protocol it ended up with is how an
@@ -163,6 +161,15 @@ enum HeadSlot {
 pub(crate) enum Chunk<'a> {
     Owned(Bytes),
     Borrowed(&'a [u8]),
+}
+
+impl Chunk<'_> {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Owned(b) => b,
+            Self::Borrowed(b) => b,
+        }
+    }
 }
 
 impl From<Bytes> for Chunk<'_> {
@@ -210,7 +217,7 @@ struct State {
     /// [`HeadInfo::url`], until the core takes it.
     url: Option<Uri>,
     /// [`HeadInfo::connection`].
-    #[cfg(all(target_os = "linux", not(target_os = "android")))]
+    #[cfg(target_os = "linux")]
     connection: Connection,
     /// `Content-Length` a clean close must have delivered.
     expected: Option<u64>,
@@ -232,22 +239,19 @@ impl State {
     /// Queue `chunk`: a large one as its own item (owned: zero-copy), a
     /// small one appended to the tip.
     fn append(&mut self, chunk: Chunk<'_>) {
-        let small: &[u8] = match &chunk {
-            Chunk::Owned(b) if b.len() < COALESCE_MAX => b,
-            Chunk::Borrowed(b) if b.len() < COALESCE_MAX => b,
-            _ => {
-                self.flush_tip();
-                self.ready.push_back(Ok(match chunk {
-                    Chunk::Owned(b) => b,
-                    Chunk::Borrowed(b) => Bytes::copy_from_slice(b),
-                }));
-                return;
-            }
-        };
-        if self.tip.len() + small.len() > COALESCE_MAX {
+        let bytes = chunk.as_slice();
+        if bytes.len() >= COALESCE_MAX {
+            self.flush_tip();
+            self.ready.push_back(Ok(match chunk {
+                Chunk::Owned(b) => b,
+                Chunk::Borrowed(b) => Bytes::copy_from_slice(b),
+            }));
+            return;
+        }
+        if self.tip.len() + bytes.len() > COALESCE_MAX {
             self.flush_tip();
         }
-        self.tip.extend_from_slice(small);
+        self.tip.extend_from_slice(bytes);
     }
 
     fn pop(&mut self) -> Option<Result<Bytes, NetError>> {
@@ -377,8 +381,8 @@ impl ChunkSender {
         if s.closed {
             return;
         }
+        let pause = s.paused.then(|| Arc::clone(&control));
         s.control = Some(control);
-        let pause = s.paused.then(|| s.control.clone()).flatten();
         drop(s);
         if let Some(control) = pause {
             self.shared.apply_flow(&control, true);
@@ -409,7 +413,7 @@ impl ChunkSender {
             s.version = head.version.or(s.version);
             s.head = HeadSlot::Ready(Ok(head));
             s.url = info.url;
-            #[cfg(all(target_os = "linux", not(target_os = "android")))]
+            #[cfg(target_os = "linux")]
             {
                 s.connection = info.connection;
             }
@@ -435,10 +439,7 @@ impl ChunkSender {
 
     /// Bytes the consumer takes before the backend is paused: the most a
     /// read should ask for ([`crate::util::read_len`]).
-    #[cfg_attr(
-        not(windows),
-        expect(dead_code, reason = "the other stacks size their own reads")
-    )]
+    #[cfg(windows)]
     pub(crate) fn room(&self) -> usize {
         self.shared
             .high_water
@@ -447,10 +448,7 @@ impl ChunkSender {
     /// Queue body bytes while the stream is open (one lock); see [`Pushed`].
     pub(crate) fn push<'a>(&self, chunk: impl Into<Chunk<'a>>) -> Pushed {
         let chunk = chunk.into();
-        let len = match &chunk {
-            Chunk::Owned(b) => b.len(),
-            Chunk::Borrowed(b) => b.len(),
-        };
+        let len = chunk.as_slice().len();
         let shared = &*self.shared;
         let (full, pause) = {
             let mut s = shared.lock();
@@ -463,12 +461,12 @@ impl ChunkSender {
                 s.received += len as u64;
             }
             let full = s.buffered >= shared.high_water;
-            let pause = (full && !s.paused)
-                .then(|| {
-                    s.paused = true;
-                    s.control.clone()
-                })
-                .flatten();
+            let pause = if full && !s.paused {
+                s.paused = true;
+                s.control.clone()
+            } else {
+                None
+            };
             (full, pause)
         };
         if len > 0 {
@@ -610,7 +608,7 @@ impl BodyStream {
     }
 
     /// [`HeadInfo::connection`] of the delivered head.
-    #[cfg(all(target_os = "linux", not(target_os = "android")))]
+    #[cfg(target_os = "linux")]
     pub(crate) fn connection(&self) -> Connection {
         self.shared.lock().connection
     }
@@ -626,8 +624,7 @@ impl BodyStream {
             s.ready = VecDeque::new();
             s.tip = BytesMut::new();
             s.buffered = 0;
-            let was_open = !s.closed;
-            s.terminate(None).filter(|_| was_open)
+            s.terminate(None)
         };
         if let Some(control) = control {
             control.cancel();
@@ -1025,7 +1022,7 @@ mod tests {
             HeadInfo {
                 url: Some(url.clone()),
                 decoded: Some(false),
-                #[cfg(all(target_os = "linux", not(target_os = "android")))]
+                #[cfg(target_os = "linux")]
                 connection: Connection::Dialed,
             },
         );

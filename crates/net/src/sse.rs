@@ -127,13 +127,8 @@ struct Slot {
 }
 
 impl Slot {
-    const NONE: Self = Self { start: 1, end: 0 };
-
     #[inline]
     fn new(span: Span) -> Self {
-        if span.start > span.end {
-            return Self::NONE;
-        }
         Self {
             start: span.start as u32,
             end: span.end as u32,
@@ -174,7 +169,8 @@ impl Repr {
         for (p, part) in pos.iter_mut().zip(parts) {
             if let Some(part) = part {
                 bytes[at..at + part.len()].copy_from_slice(part);
-                *p = [u8::try_from(at).ok()?, u8::try_from(part.len()).ok()?];
+                // The combined length fits inline, including both offsets.
+                *p = [at as u8, part.len() as u8];
                 at += part.len();
             }
         }
@@ -672,28 +668,25 @@ impl State {
         let (id, event) = (self.last_id.as_ref(), event.as_ref());
         // Cheapest first: an inline copy, a shared chunk (one refcount), an
         // owned buffer.
-        let spans = match (&data, at(id), at(event)) {
-            (Data::One(Held::At(data)), Some(id), Some(event)) => Some([*data, id, event]),
-            _ => None,
-        };
         let data_bytes = match &data {
             Data::One(value) => value.get(chunk),
             Data::Many(joined) => &joined[..joined.len() - 1], // trailing LF
             Data::Empty => &[],
         };
-        let gathered = Repr::gather([
+        let repr = Repr::gather([
             Some(data_bytes),
             id.map(|h| h.get(chunk).as_bytes()),
             event.map(|h| h.get(chunk).as_bytes()),
-        ]);
-        let repr = match (gathered, spans) {
-            (Some(repr), _) => repr,
-            (None, Some(spans)) if chunk.len() <= MAX_LIMIT => Repr::Shared {
-                buf: chunk.clone(),
-                slots: spans.map(Slot::new),
-            },
+        ])
+        .unwrap_or_else(|| match (&data, at(id), at(event)) {
+            (Data::One(Held::At(data)), Some(id), Some(event)) if chunk.len() <= MAX_LIMIT => {
+                Repr::Shared {
+                    buf: chunk.clone(),
+                    slots: [*data, id, event].map(Slot::new),
+                }
+            }
             _ => Self::owned(chunk, data, id, event),
-        };
+        });
         Some(SseEvent { repr, retry })
     }
 

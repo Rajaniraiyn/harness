@@ -47,10 +47,7 @@ pub(crate) const fn bodyless(status: u16) -> bool {
 /// `arrived` (a transport that cannot tell passes the buffer space it has),
 /// bounded by the consumer's backpressure `room`; never zero, so a read
 /// always makes progress. No content-type cases, no timing heuristics.
-#[cfg_attr(
-    not(windows),
-    expect(dead_code, reason = "the other stacks size their own reads")
-)]
+#[cfg(windows)]
 pub(crate) const fn read_len(arrived: usize, room: usize) -> usize {
     let n = if arrived < room { arrived } else { room };
     if n == 0 { 1 } else { n }
@@ -83,7 +80,7 @@ pub(crate) fn append_header_line(map: &mut HeaderMap, line: &[u8]) {
 }
 
 /// Status code from an `HTTP/x[.y] NNN reason` line.
-#[cfg(any(all(target_os = "linux", not(target_os = "android")), test, kani))]
+#[cfg(any(target_os = "linux", test, kani))]
 pub(crate) fn parse_status_line(line: &[u8]) -> Option<u16> {
     let rest = line.strip_prefix(b"HTTP/")?;
     let sp = memchr::memchr(b' ', rest)?;
