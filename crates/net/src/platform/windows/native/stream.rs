@@ -40,6 +40,10 @@ pub(crate) const WRITE_WINDOW: usize = 64 * 1024;
 /// Write buffers above this (a window plus record overhead) are released
 /// after a flush.
 const KEEP_WRITE: usize = WRITE_WINDOW + WRITE_WINDOW / 4;
+/// Unsent bytes past which a protocol reader (HTTP/2, WebSocket) stops
+/// reading: only automatic replies (PING ACKs, pongs) to a peer that does
+/// not read them queue this much, and not reading pushes back on it.
+pub(crate) const MAX_BACKLOG: usize = 4 * WRITE_WINDOW;
 
 struct TlsState {
     rec: Sspi,

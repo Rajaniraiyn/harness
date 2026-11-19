@@ -40,7 +40,7 @@ use bytes::{Buf, Bytes};
 use super::hpack::{self, Block};
 use super::inflate::{ACCEPT_ENCODING, Decoder as Inflate};
 use super::pool::IDLE_TIMEOUT;
-use super::stream::Conn;
+use super::stream::{Conn, MAX_BACKLOG, WRITE_WINDOW};
 use super::{Failed, Flow, PING_TIMEOUT};
 use crate::error::{NetError, TimeoutPhase};
 use crate::platform::Prepared;
@@ -764,7 +764,8 @@ impl State {
 
     /// Queue everything writable: control frames, new streams' HEADERS,
     /// request DATA within the send windows, window updates, resets.
-    fn write(&mut self, io: &mut Conn) -> Result<(), NetError> {
+    /// `Ok(true)`: more DATA waits for the socket to drain.
+    fn write(&mut self, io: &mut Conn) -> Result<bool, NetError> {
         self.reap_cancelled();
         self.write_streams(io)
     }
@@ -792,8 +793,11 @@ impl State {
     }
 
     /// HEADERS of new streams, request DATA, window updates, control frames,
-    /// gathered into one write.
-    fn write_streams(&mut self, io: &mut Conn) -> Result<(), NetError> {
+    /// gathered into one write. DATA goes at most a write window ahead of
+    /// the socket (however large the peer's windows), so a body is copied
+    /// into records as the socket drains, never whole; `Ok(true)` when
+    /// that held DATA back.
+    fn write_streams(&mut self, io: &mut Conn) -> Result<bool, NetError> {
         // Control frames (the preface + SETTINGS first of all) lead.
         let mut out = Frames {
             small: std::mem::take(&mut self.ctrl),
@@ -831,17 +835,24 @@ impl State {
             self.active += 1;
         }
         let mut now = None;
+        let mut budget = WRITE_WINDOW.saturating_sub(io.pending_write());
+        let mut held = false;
         // Request bodies within the windows.
         for (id, st) in self.streams.iter_mut() {
             if st.request.is_some() {
                 continue;
             }
             while let Some(body) = st.body.as_mut().filter(|b| !b.is_empty()) {
+                if budget == 0 {
+                    held = true;
+                    break;
+                }
                 let room = st.send_window.min(self.send_window).min(max as i64);
                 if room <= 0 {
                     break;
                 }
-                let n = (room as usize).min(body.len());
+                let n = (room as usize).min(body.len()).min(budget);
+                budget -= n;
                 let chunk = body.split_to(n);
                 st.send_window -= n as i64;
                 self.send_window -= n as i64;
@@ -875,7 +886,7 @@ impl State {
         // Keep the control buffer's capacity for the next round.
         out.small.clear();
         self.ctrl = out.small;
-        r
+        r.map(|()| held)
     }
 }
 
@@ -1240,6 +1251,7 @@ async fn drive(h2: Arc<H2Conn>, mut io: Conn) {
         change.register(cx);
         loop {
             let next;
+            let held;
             {
                 let mut s = h2.lock();
                 if !s.closing && h2.network != crate::network::current() {
@@ -1262,17 +1274,30 @@ async fn drive(h2: Arc<H2Conn>, mut io: Conn) {
                     let _ = s.write(&mut io);
                     return Poll::Ready(None);
                 }
-                if let Err(e) = s.write(&mut io) {
-                    return Poll::Ready(Some(e));
-                }
+                held = match s.write(&mut io) {
+                    Ok(held) => held,
+                    Err(e) => return Poll::Ready(Some(e)),
+                };
                 next = s.deadline();
             }
-            if io.pending_write() > 0
-                && let Poll::Ready(Err(e)) = io.poll_flush(cx)
-            {
-                return Poll::Ready(Some(e.into()));
+            if io.pending_write() > 0 {
+                match io.poll_flush(cx) {
+                    Poll::Ready(Err(e)) => return Poll::Ready(Some(e.into())),
+                    // Drained at once: the next window of DATA.
+                    Poll::Ready(Ok(())) if held => continue,
+                    _ => {}
+                }
             }
-            match io.poll_fill(cx) {
+            // Replies (PING / SETTINGS ACKs) backed up behind a peer that
+            // does not read them: stop reading, so TCP pushes back on it.
+            // DATA alone never gets here (a write window ahead at most);
+            // the flush wakes us.
+            let fill = if io.pending_write() > MAX_BACKLOG {
+                Poll::Pending
+            } else {
+                io.poll_fill(cx)
+            };
+            match fill {
                 Poll::Ready(Ok(0)) => {
                     return Poll::Ready(Some(NetError::Protocol(
                         "HTTP/2 connection closed by the server".into(),
@@ -1532,6 +1557,95 @@ mod tests {
             Some(Err(NetError::timeout(TimeoutPhase::Idle)))
         );
         assert!(h2.is_open(), "the connection lives on");
+    }
+
+    /// A loopback peer that accepts and never reads; `serve` runs on its
+    /// side of the connection.
+    fn peer<T: Send + 'static>(
+        serve: impl FnOnce(std::net::TcpStream) -> T + Send + 'static,
+    ) -> (u16, std::thread::JoinHandle<T>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let t = std::thread::spawn(move || serve(listener.accept().expect("accept").0));
+        (port, t)
+    }
+
+    /// Windows as large as the protocol allows do not copy a request
+    /// body into the write buffer whole: DATA is queued a write window at
+    /// a time, as fast as the socket takes it.
+    #[test]
+    fn request_body_is_queued_a_write_window_at_a_time() {
+        let (port, peer) = peer(|conn| {
+            std::thread::sleep(Duration::from_millis(500));
+            drop(conn);
+        });
+        rt::run(async move {
+            let sock = super::super::tcp::connect("127.0.0.1", port)
+                .await
+                .expect("connect");
+            let mut io = Conn::plain(sock);
+            let h2 = H2Conn::new(crate::network::current());
+            {
+                let mut s = h2.lock();
+                s.peer.initial_window = MAX_WINDOW;
+                s.send_window = MAX_WINDOW;
+            }
+            let mut req = get("https://example.com/");
+            req.method = http::Method::POST;
+            req.body = Some(Bytes::from(vec![7u8; 8 << 20]));
+            let flow = Arc::new(Flow::default());
+            let _stream = h2.open(&req, "example.com", &flow).expect("open");
+            h2.lock().write(&mut io).expect("write");
+            let queued = io.pending_write();
+            assert!(
+                queued <= 2 * WRITE_WINDOW,
+                "{queued} bytes queued for an 8 MiB body"
+            );
+        });
+        peer.join().expect("peer");
+    }
+
+    /// A peer that floods frames needing replies (PING) and never reads
+    /// them back is not buffered for without bound: the driver stops
+    /// reading once its replies back up, so the flood blocks on the peer.
+    #[test]
+    fn reply_flood_is_bounded_by_the_peer() {
+        const FLOOD: usize = 48 << 20;
+        let (port, peer) = peer(|mut conn| {
+            use std::io::Write;
+            conn.set_write_timeout(Some(Duration::from_secs(1)))
+                .expect("timeout");
+            let mut ping = Vec::new();
+            frame_head(&mut ping, 8, PING, 0, 0);
+            ping.extend_from_slice(&[0; 8]);
+            let batch = ping.repeat(4096);
+            let mut sent = 0;
+            while sent < FLOOD && conn.write_all(&batch).is_ok() {
+                sent += batch.len();
+            }
+            sent
+        });
+        let done = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&done);
+        let waiter = std::thread::spawn(move || {
+            let sent = peer.join().expect("peer");
+            flag.store(true, Ordering::Release);
+            sent
+        });
+        rt::run(async move {
+            let sock = super::super::tcp::connect("127.0.0.1", port)
+                .await
+                .expect("connect");
+            let _h2 = H2Conn::start(Conn::plain(sock));
+            while !done.load(Ordering::Acquire) {
+                rt::sleep(Duration::from_millis(20)).await;
+            }
+        });
+        let sent = waiter.join().expect("waiter");
+        assert!(
+            sent < FLOOD / 3,
+            "the peer wrote {sent} bytes of PING without reading a reply"
+        );
     }
 
     /// No streams: the only deadline is the idle expiry, which closes it.
