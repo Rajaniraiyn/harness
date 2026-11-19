@@ -207,7 +207,8 @@ fn live_idle_timeout() {
         ),
         "{r:?}"
     );
-    assert!(start.elapsed() < Duration::from_secs(6));
+    // 2 s after the request is sent (plus connect + TLS), not WinHTTP's 4 s tick.
+    assert!(start.elapsed() < Duration::from_millis(3_500));
     wait_zero(&LIVE_TRANSFERS, "transfers");
 }
 
@@ -1119,4 +1120,64 @@ fn loopback_websocket_message_cap_and_cancelled_waiters() {
         assert_eq!(ws.recv().await, Err(NetError::BodyLimit(1_000)));
     });
     wait_zero(&LIVE_WS, "websocket after cap");
+}
+
+/// The idle timeout fires on time, not on `WinHTTP`'s coarse tick (which
+/// turns any receive timeout up to 4 s into 4 s): before the head, between
+/// body bytes, and only when there is no progress.
+#[test]
+fn idle_timeout_is_precise() {
+    static SILENT: &[Step] = &[Step::Hold];
+    static STALLED_BODY: &[Step] = &[
+        Step::Write(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nab"),
+        Step::Hold,
+    ];
+    let _g = serial();
+    let c = builder()
+        .proxy(crate::ProxyOptions::None)
+        .idle_timeout(Duration::from_millis(500))
+        .build()
+        .expect("client");
+    let idle = Err(NetError::Timeout {
+        phase: TimeoutPhase::Idle,
+    });
+    // A POST (an LLM request) waits for its head like a GET once sent.
+    for (script, body) in [(SILENT, 0), (SILENT, 64 << 10), (STALLED_BODY, 0)] {
+        let (port, _) = script_server(script);
+        let t0 = Instant::now();
+        let r = block_on(async {
+            let url = format!("http://127.0.0.1:{port}/");
+            let req = if body == 0 {
+                Request::get(url)
+            } else {
+                Request::post(url).body(vec![b'x'; body])
+            };
+            c.send(req).await?.bytes().await
+        });
+        let took = t0.elapsed();
+        eprintln!("500 ms idle: {r:?} after {took:?}");
+        assert_eq!(r, idle);
+        assert!(
+            (Duration::from_millis(450)..Duration::from_millis(1_500)).contains(&took),
+            "{took:?}"
+        );
+    }
+    // A body trickling one byte per 200 ms makes progress: never idle.
+    let port = loopback_server(|mut conn| {
+        if read_head(&mut conn).is_some() {
+            let _ = conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\n");
+            for _ in 0..8 {
+                std::thread::sleep(Duration::from_millis(200));
+                let _ = conn.write_all(b"x");
+            }
+        }
+    });
+    let body = block_on(async {
+        c.send(Request::get(format!("http://127.0.0.1:{port}/")))
+            .await?
+            .bytes()
+            .await
+    });
+    assert_eq!(body.as_deref(), Ok(&b"xxxxxxxx"[..]));
+    wait_zero(&LIVE_TRANSFERS, "transfers");
 }

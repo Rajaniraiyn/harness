@@ -13,13 +13,29 @@
 //! whatever the content type, and a quiet stream holds no read buffer (the
 //! buffer is allocated to the arrived size and handed over whole).
 //!
+//! Idle timeout: `WinHTTP` checks its receive timeouts on a coarse internal
+//! tick (measured on loopback: any timeout up to 4 s fires after 4 s, 5 s
+//! after 8 s), so the transfer owns every receive wait with one `rt` timer
+//! ([`Idle`]): armed when the request head is written (`REQUEST_SENT`),
+//! pushed back by each issued read, dropped while the consumer holds the
+//! body paused (no network wait is outstanding) and at the end. No idle
+//! timeout, no timer. The request body counts as one write, as with
+//! `WinHTTP`'s own timeouts (measured: a steady upload longer than the idle
+//! timeout fails either way): `WinHTTP` reports no upload progress (the
+//! body's `REQUEST_SENT` and `SENDREQUEST_COMPLETE` both wait for the
+//! response).
+//!
 //! Hot path per body chunk: one uncontended lock on the read buffer when the
 //! read is issued and one when it completes; flow and phase are atomics.
 
 use std::ffi::c_void;
+use std::future::Future;
+use std::pin::Pin;
 use std::ptr;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
+use std::task::{Context, Wake, Waker};
+use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
 use http::Uri;
@@ -34,6 +50,9 @@ use crate::reactor::{BodyControl, ChunkSender, HeadInfo};
 use crate::response::Head;
 
 const FLAGS: u32 = wh::WINHTTP_CALLBACK_FLAG_SENDREQUEST_COMPLETE
+    // Half of WINHTTP_CALLBACK_FLAG_SEND_REQUEST (not in windows-sys):
+    // notification flags equal their status values.
+    | wh::WINHTTP_CALLBACK_STATUS_REQUEST_SENT
     | wh::WINHTTP_CALLBACK_FLAG_HEADERS_AVAILABLE
     | wh::WINHTTP_CALLBACK_FLAG_DATA_AVAILABLE
     | wh::WINHTTP_CALLBACK_FLAG_READ_COMPLETE
@@ -70,6 +89,39 @@ pub(super) struct Transfer {
     flags: AtomicU8,
     /// Pending [`Transfer::pump`] requests (trampoline: one pumper at a time).
     pumps: AtomicUsize,
+    idle: Option<Idle>,
+}
+
+/// The idle deadline ([`crate::Timeouts::idle`]). The timer holds only a
+/// `Weak` to the transfer, so it never keeps one alive.
+struct Idle {
+    after: Duration,
+    sleep: Mutex<Option<rt::Sleep>>,
+    waker: Waker,
+}
+
+impl Idle {
+    /// A timer for `at`, registered to wake [`Transfer::on_idle_timer`].
+    fn register(&self, at: Instant) -> rt::Sleep {
+        let mut sleep = rt::sleep_until(at);
+        // Pending (the deadline is ahead): the poll registers it.
+        let _ = Pin::new(&mut sleep).poll(&mut Context::from_waker(&self.waker));
+        sleep
+    }
+}
+
+struct IdleWake(Weak<Transfer>);
+
+impl Wake for IdleWake {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        if let Some(ctx) = self.0.upgrade() {
+            ctx.on_idle_timer();
+        }
+    }
 }
 
 /// Start a request. Errors before the OS owns the context are returned
@@ -101,7 +153,8 @@ pub(super) fn start(
         strip_origin,
     } = opened;
 
-    let ctx = Arc::new(Transfer {
+    let idle = req.timeouts.idle;
+    let ctx = Arc::new_cyclic(|weak| Transfer {
         gate: Gate::new(request),
         _session: (connect, Arc::clone(session)),
         secure: req.uri.scheme() == Some(&http::uri::Scheme::HTTPS),
@@ -112,6 +165,11 @@ pub(super) fn start(
         buf: Mutex::new(BytesMut::new()),
         flags: AtomicU8::new(0),
         pumps: AtomicUsize::new(0),
+        idle: idle.map(|after| Idle {
+            after,
+            sleep: Mutex::new(None),
+            waker: Waker::from(Arc::new(IdleWake(Weak::clone(weak)))),
+        }),
     });
     #[cfg(test)]
     super::LIVE_TRANSFERS.fetch_add(1, Ordering::SeqCst);
@@ -168,7 +226,50 @@ impl BodyControl for Control {
 impl Transfer {
     /// Mark terminal once; `true` for the caller that won.
     fn mark_done(&self) -> bool {
-        self.flags.fetch_or(DONE, Ordering::AcqRel) & DONE == 0
+        let won = self.flags.fetch_or(DONE, Ordering::AcqRel) & DONE == 0;
+        if won {
+            self.disarm_idle();
+        }
+        won
+    }
+
+    /// (Re)start the idle deadline: a network wait begins now. Pushing it
+    /// back is a store; the timer re-checks when its old deadline passes.
+    fn arm_idle(&self) {
+        let Some(idle) = &self.idle else { return };
+        if self.flags.load(Ordering::Acquire) & DONE != 0 {
+            return;
+        }
+        let at = Instant::now() + idle.after;
+        let mut slot = crate::util::lock(&idle.sleep);
+        match &mut *slot {
+            Some(sleep) if !sleep.is_elapsed() => sleep.reset(at),
+            // None, or fired (no longer registered).
+            _ => *slot = Some(idle.register(at)),
+        }
+    }
+
+    /// No network wait outstanding (paused, or done): no timer.
+    fn disarm_idle(&self) {
+        if let Some(idle) = &self.idle {
+            drop(crate::util::lock(&idle.sleep).take());
+        }
+    }
+
+    /// The idle timer fired: fail if the deadline really passed (it may
+    /// have been pushed back since; then the poll re-registers it).
+    fn on_idle_timer(&self) {
+        let Some(idle) = &self.idle else { return };
+        let expired = crate::util::lock(&idle.sleep)
+            .as_mut()
+            .is_some_and(|sleep| {
+                Pin::new(sleep)
+                    .poll(&mut Context::from_waker(&idle.waker))
+                    .is_ready()
+            });
+        if expired {
+            self.fail(NetError::timeout(TimeoutPhase::Idle));
+        }
     }
 
     /// Terminal failure. Closing the request handle cancels any in-flight
@@ -271,8 +372,12 @@ impl Transfer {
             .try_update(Ordering::AcqRel, Ordering::Acquire, |f| {
                 (f & (READING | DONE | PAUSED | BUSY) == READING).then_some(f | BUSY)
             });
-        if claimed.is_err() {
-            return;
+        match claimed {
+            Ok(_) => self.arm_idle(),
+            // Paused or done with nothing in flight: no network wait. Only
+            // the pumper sets BUSY, so this cannot race a new read.
+            Err(f) if f & (READING | BUSY) == READING => return self.disarm_idle(),
+            Err(_) => return,
         }
         let rc = self.gate.call(|h| {
             // SAFETY: valid request handle; the count arrives with DATA_AVAILABLE.
@@ -364,6 +469,8 @@ unsafe extern "system" fn callback(
     // SAFETY: the lend is live until HANDLE_CLOSING.
     let ctx = unsafe { ffi::borrow::<Transfer>(context) };
     let handled = rt::os_callback(|| match status {
+        // The head is written: from here we wait to receive.
+        wh::WINHTTP_CALLBACK_STATUS_REQUEST_SENT => ctx.arm_idle(),
         wh::WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE => ctx.on_send_complete(),
         wh::WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE => ctx.on_headers(),
         wh::WINHTTP_CALLBACK_STATUS_DATA_AVAILABLE if !info.is_null() => {

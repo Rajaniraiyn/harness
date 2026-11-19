@@ -47,13 +47,13 @@
 //! |---|---|---|---|---|
 //! | `timeouts.total` | core `rt` timer on the exchange (fires unpolled, cancels) | core | core | core |
 //! | `timeouts.connect` | — (no connect-phase knob) | resolve + connect timeouts | `CONNECTTIMEOUT_MS` | `setConnectTimeout` (fallback only) |
-//! | `timeouts.idle` | `timeoutInterval` | send + receive + response-head timeouts | `LOW_SPEED_*` (< 1 B/s for the period) | `setReadTimeout` (fallback only) |
+//! | `timeouts.idle` | `timeoutInterval` | `rt` timer per receive wait (`WinHTTP`'s own timeouts tick at 4 s), send timeout for the handshake | `LOW_SPEED_*` (< 1 B/s for the period) | `setReadTimeout` (fallback only) |
 //!
 //! Timeouts: `total` is the portable guarantee (identical everywhere, from
 //! `send` until the body ends). `connect` and `idle` are native
 //! approximations of "handshake" and "no progress" (`connect: None` =
 //! [`DEFAULT_CONNECT`], 60 s, resolved once by the core; Apple has no
-//! connect phase to bound; `idle: None` = no limit everywhere). WinHTTP also counts the TLS handshake, a stalled upload and the
+//! connect phase to bound; `idle: None` = no limit everywhere). WinHTTP also counts the TLS handshake, the whole upload and the
 //! whole response head (not just the gap between its bytes) against `idle`,
 //! and reports a send timeout on an established connection as `Idle`, not
 //! `Connect`; curl measures `idle` as a speed below 1 byte/s over the period.
