@@ -1,11 +1,19 @@
 //! Windows console: native input records + VT output.
 //!
-//! Input is read with `ReadConsoleInputW`, not `ENABLE_VIRTUAL_TERMINAL_INPUT`:
-//! records carry exact modifiers (Shift/Ctrl+Enter, `AltGr` vs Ctrl+Alt), report
-//! resizes (`WINDOW_BUFFER_SIZE_EVENT`), work on every console host back to
-//! conhost v1, and bypass std's console reader (which ends input on Ctrl+Z).
-//! The cost is that bracketed paste is unavailable, so a burst of text keys read
-//! together is treated as a paste ([`coalesce_paste`]).
+//! Input is read with `ReadConsoleInputW`. On a local console the records are
+//! the keys themselves: exact modifiers (Shift/Ctrl+Enter, `AltGr` vs
+//! Ctrl+Alt), resizes (`WINDOW_BUFFER_SIZE_EVENT`), every console host back to
+//! conhost v1, and no std console reader (which ends input on Ctrl+Z). Without
+//! bracketed paste, a burst of text keys read together is a paste
+//! ([`coalesce_paste`]).
+//!
+//! Behind SSH the records are synthesized by the pseudoconsole from the remote
+//! terminal's bytes, and modifiers it cannot express (Shift+Enter is a bare CR)
+//! are already gone. There the console runs in `ENABLE_VIRTUAL_TERMINAL_INPUT`:
+//! the records carry the remote terminal's own sequences, decoded by the same
+//! VT decoder as on Unix, and we ask that terminal for bracketed paste, kitty
+//! key disambiguation and `modifyOtherKeys`. Nothing a record would have told
+//! us is lost: on a local console the mode never changes.
 //!
 //! Output enables `ENABLE_VIRTUAL_TERMINAL_PROCESSING` and is written as UTF-16
 //! with `WriteConsoleW`, so the console code page is never touched. If the
@@ -17,7 +25,7 @@ use std::ffi::c_void;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 
-use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0};
 use windows_sys::Win32::System::Console::{
     CONSOLE_SCREEN_BUFFER_INFO, ENABLE_ECHO_INPUT, ENABLE_LINE_INPUT, ENABLE_PROCESSED_INPUT,
     ENABLE_PROCESSED_OUTPUT, ENABLE_VIRTUAL_TERMINAL_INPUT, ENABLE_VIRTUAL_TERMINAL_PROCESSING,
@@ -27,10 +35,12 @@ use windows_sys::Win32::System::Console::{
     STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetConsoleCtrlHandler, SetConsoleMode,
     WINDOW_BUFFER_SIZE_EVENT, WriteConsoleW,
 };
+use windows_sys::Win32::System::Threading::{INFINITE, WaitForSingleObject};
 use windows_sys::core::BOOL;
 
 use super::Event;
 use crate::keys::{KeyCode, KeyEvent, Mods};
+use crate::vt::{self, ByteSource};
 
 /// Console modes are raw; the statics below describe how to undo that.
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -40,6 +50,8 @@ static IN_H: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static OUT_H: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static IN_MODE: AtomicU32 = AtomicU32::new(0);
 static OUT_MODE: AtomicU32 = AtomicU32::new(0);
+/// The terminal was asked for VT key reporting (undo it on restore).
+static VT_KEYS: AtomicBool = AtomicBool::new(false);
 
 /// UTF-16 of an ASCII literal, at compile time.
 const fn wide<const N: usize>(s: &str) -> [u16; N] {
@@ -57,11 +69,26 @@ const fn wide<const N: usize>(s: &str) -> [u16; N] {
 
 /// Close any synchronized update, cursor visible.
 const EXIT_SEQ: [u16; 14] = wide("\x1b[?2026l\x1b[?25h");
+/// VT input: bracketed paste, kitty disambiguation, `modifyOtherKeys` 2.
+const VT_KEYS_ON: &str = "\x1b[?2004h\x1b[>1u\x1b[>4;2m";
+/// Their reverse.
+const VT_KEYS_OFF: [u16; 19] = wide("\x1b[?2004l\x1b[<u\x1b[>4;0m");
+
+/// Behind SSH (Windows OpenSSH sets these for the session): input records come
+/// from a pseudoconsole translating the remote terminal's bytes.
+fn remote_terminal() -> bool {
+    ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"]
+        .iter()
+        .any(|v| std::env::var_os(v).is_some())
+}
 
 /// Restore the original console modes. Idempotent; safe from any thread.
 fn restore_console() {
     if ACTIVE.swap(false, Ordering::AcqRel) {
         let out = OUT_H.load(Ordering::Acquire);
+        if VT_KEYS.swap(false, Ordering::AcqRel) {
+            let _ = write_console(out, &VT_KEYS_OFF);
+        }
         let _ = write_console(out, &EXIT_SEQ);
         // SAFETY: handles and modes were captured from these same handles in `open`.
         unsafe {
@@ -157,6 +184,10 @@ pub(crate) struct Term {
     high: Option<u16>,
     /// UTF-16 output scratch, reused across frames.
     wide: Vec<u16>,
+    /// VT input this session: record characters are terminal bytes.
+    vt: bool,
+    /// Those bytes, not yet decoded.
+    bytes: VecDeque<u8>,
 }
 
 impl std::fmt::Debug for Term {
@@ -196,6 +227,8 @@ impl Term {
             queue: VecDeque::new(),
             high: None,
             wide: Vec::new(),
+            vt: false,
+            bytes: VecDeque::new(),
         }))
     }
 
@@ -221,17 +254,29 @@ impl Term {
         IN_MODE.store(self.in_mode, Ordering::Release);
         OUT_MODE.store(self.out_mode, Ordering::Release);
         ACTIVE.store(true, Ordering::Release);
-        // Records with exact modifiers; Ctrl+C as a key; resize events.
+        // Ctrl+C as a key, resize events; records (local) or the remote
+        // terminal's sequences (behind SSH).
+        self.vt = remote_terminal();
+        let vt_in = if self.vt {
+            ENABLE_VIRTUAL_TERMINAL_INPUT
+        } else {
+            0
+        };
         let raw_in = (self.in_mode
             & !(ENABLE_ECHO_INPUT
                 | ENABLE_LINE_INPUT
                 | ENABLE_PROCESSED_INPUT
                 | ENABLE_VIRTUAL_TERMINAL_INPUT))
-            | ENABLE_WINDOW_INPUT;
-        let r = self
+            | ENABLE_WINDOW_INPUT
+            | vt_in;
+        let mut r = self
             .hout
             .set_mode(vt_out(self.out_mode))
             .and_then(|()| self.hin.set_mode(raw_in));
+        if r.is_ok() && self.vt {
+            VT_KEYS.store(true, Ordering::Release);
+            r = self.write(VT_KEYS_ON);
+        }
         if r.is_err() {
             self.leave_raw();
         }
@@ -289,6 +334,9 @@ impl Term {
             for rec in &recs[..n as usize] {
                 self.ingest(rec);
             }
+            if self.vt {
+                return self.decode_vt();
+            }
             // A burst may span reads: an Enter with input already waiting behind it
             // must not be judged (Accept vs pasted newline) until the burst is in.
             if !self.queue.back().is_some_and(is_plain_enter) || self.pending() == 0 {
@@ -297,6 +345,42 @@ impl Term {
         }
         coalesce_paste(&mut self.queue);
         Ok(())
+    }
+
+    /// Decode the buffered terminal bytes into keys (VT input). A sequence
+    /// split across reads waits for the rest, with the decoder's timeouts.
+    fn decode_vt(&mut self) -> io::Result<()> {
+        while let Some(b) = self.bytes.pop_front() {
+            if let Some(key) = vt::decode(b, &mut VtBytes(self))? {
+                self.queue.push_back(Event::Key(key));
+            }
+        }
+        Ok(())
+    }
+
+    /// Read one batch of records into `bytes` / `queue`, waiting at most
+    /// `timeout` for it. `false` on timeout.
+    fn read_more(&mut self, timeout: Option<std::time::Duration>) -> io::Result<bool> {
+        let ms = timeout.map_or(INFINITE, |t| {
+            u32::try_from(t.as_millis()).unwrap_or(INFINITE - 1)
+        });
+        // SAFETY: a console input handle is waitable (signaled while input is pending).
+        if unsafe { WaitForSingleObject(self.hin.0, ms) } != WAIT_OBJECT_0 {
+            return Ok(false);
+        }
+        let mut recs = [INPUT_RECORD::default(); 64];
+        let mut n = 0u32;
+        // SAFETY: `recs` is valid for `recs.len()` records; input is pending.
+        let ok = unsafe {
+            ReadConsoleInputW(self.hin.0, recs.as_mut_ptr(), recs.len() as u32, &raw mut n)
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        for rec in &recs[..n as usize] {
+            self.ingest(rec);
+        }
+        Ok(true)
     }
 
     fn ingest(&mut self, rec: &INPUT_RECORD) {
@@ -314,6 +398,19 @@ impl Term {
                 let Joined::Unit(ch) = join_utf16(&mut self.high, unit) else {
                     return;
                 };
+                if self.vt {
+                    // The remote terminal's bytes; keys without a character
+                    // (bare modifiers) carry nothing.
+                    if let Some(c) = ch {
+                        let repeat = usize::from(k.wRepeatCount.clamp(1, 64));
+                        let mut utf8 = [0; 4];
+                        let bytes = c.encode_utf8(&mut utf8).as_bytes();
+                        for _ in 0..repeat {
+                            self.bytes.extend(bytes);
+                        }
+                    }
+                    return;
+                }
                 let key = if alt_compose {
                     ch.map(|c| KeyEvent::plain(KeyCode::Char(c)))
                 } else {
@@ -350,6 +447,23 @@ impl Term {
         self.wide.clear();
         self.wide.extend(s.encode_utf16());
         write_console(self.hout.0, &self.wide)
+    }
+}
+
+/// The VT decoder's view of the console: buffered bytes first, then more
+/// records (waiting at most the decoder's timeout).
+struct VtBytes<'a>(&'a mut Term);
+
+impl ByteSource for VtBytes<'_> {
+    fn next_byte(&mut self, timeout: Option<std::time::Duration>) -> io::Result<Option<u8>> {
+        loop {
+            if let Some(b) = self.0.bytes.pop_front() {
+                return Ok(Some(b));
+            }
+            if !self.0.read_more(timeout)? {
+                return Ok(None);
+            }
+        }
     }
 }
 
@@ -554,6 +668,70 @@ fn coalesce_paste(queue: &mut VecDeque<Event>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A console that is never read: VT decoding of already-buffered bytes.
+    fn vt_term() -> Term {
+        Term {
+            hin: Handle(std::ptr::null_mut()),
+            hout: Handle(std::ptr::null_mut()),
+            in_mode: 0,
+            out_mode: 0,
+            queue: VecDeque::new(),
+            high: None,
+            wide: Vec::new(),
+            vt: true,
+            bytes: VecDeque::new(),
+        }
+    }
+
+    fn key_down(unit: u16, repeat: u16) -> INPUT_RECORD {
+        let mut rec = INPUT_RECORD {
+            EventType: KEY_EVENT as u16,
+            ..INPUT_RECORD::default()
+        };
+        rec.Event.KeyEvent = windows_sys::Win32::System::Console::KEY_EVENT_RECORD {
+            bKeyDown: 1,
+            wRepeatCount: repeat,
+            ..Default::default()
+        };
+        rec.Event.KeyEvent.uChar.UnicodeChar = unit;
+        rec
+    }
+
+    /// Behind SSH, record characters are the remote terminal's bytes: kitty
+    /// Shift+Enter and bracketed paste come through the shared VT decoder,
+    /// surrogate pairs and repeat counts included.
+    #[test]
+    fn vt_input_decodes_terminal_sequences() {
+        let mut t = vt_term();
+        let units: Vec<u16> = "\x1b[13;2u\x1b[200~a\r\nb😀\x1b[201~"
+            .encode_utf16()
+            .collect();
+        for &u in &units {
+            t.ingest(&key_down(u, 1));
+        }
+        t.ingest(&key_down(u16::from(b'x'), 3));
+        t.decode_vt()
+            .expect("complete sequences need no console read");
+        let keys: Vec<KeyEvent> = t
+            .queue
+            .drain(..)
+            .map(|e| match e {
+                Event::Key(k) => k,
+                Event::Resize => panic!("unexpected resize"),
+            })
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                KeyEvent::new(KeyCode::Enter, Mods::SHIFT),
+                KeyEvent::plain(KeyCode::Paste("a\nb😀".into())),
+                KeyEvent::plain(KeyCode::Char('x')),
+                KeyEvent::plain(KeyCode::Char('x')),
+                KeyEvent::plain(KeyCode::Char('x')),
+            ]
+        );
+    }
 
     #[expect(
         clippy::unnecessary_wraps,

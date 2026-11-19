@@ -41,7 +41,6 @@ mod keys;
 mod menu;
 mod paint;
 mod platform;
-#[cfg(any(unix, test))]
 mod vt;
 
 pub use bind::{Action, default_action};
