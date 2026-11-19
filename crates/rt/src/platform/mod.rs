@@ -80,7 +80,7 @@ mod linux;
 pub(crate) use linux::*;
 
 #[cfg(windows)]
-mod windows;
+pub(crate) mod windows;
 #[cfg(windows)]
 pub(crate) use windows::*;
 

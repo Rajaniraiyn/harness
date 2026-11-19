@@ -66,24 +66,28 @@ impl Agent {
             editor.set_placeholder("message");
         }
         let prompt = if interactive { "> " } else { "" };
-        loop {
-            let line = match editor.readline(prompt) {
-                Ok(Some(line)) => line,
-                Ok(None) => break,
-                // Ctrl+C abandons the current line, like a shell.
-                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                Err(err) => return Err(err),
-            };
-            let line = line.trim();
-            if line.is_empty() {
-                continue;
+        // One task: waiting for keys parks nothing but this future, so replies
+        // and tools can run on the same runtime while the user types.
+        rt::run(async {
+            loop {
+                let line = match editor.read_line(prompt).await {
+                    Ok(Some(line)) => line,
+                    Ok(None) => break,
+                    // Ctrl+C abandons the current line, like a shell.
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(err) => return Err(err),
+                };
+                let line = line.trim();
+                if line.is_empty() {
+                    continue;
+                }
+                if matches!(line, "exit" | "quit" | ":q" | "/exit" | "/quit") {
+                    break;
+                }
+                println!("{model}> {line}");
             }
-            if matches!(line, "exit" | "quit" | ":q" | "/exit" | "/quit") {
-                break;
-            }
-            println!("{model}> {line}");
-        }
-        Ok(())
+            Ok(())
+        })
     }
 }
 

@@ -24,6 +24,7 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
+use std::task::{Context, Poll};
 
 use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0};
 use windows_sys::Win32::System::Console::{
@@ -188,6 +189,9 @@ pub(crate) struct Term {
     vt: bool,
     /// Those bytes, not yet decoded.
     bytes: VecDeque<u8>,
+    /// Thread Pool wait on the input handle (signaled while input is
+    /// pending), created on the first async wait.
+    signaled: Option<rt::HandleWait>,
 }
 
 impl std::fmt::Debug for Term {
@@ -229,6 +233,7 @@ impl Term {
             wide: Vec::new(),
             vt: false,
             bytes: VecDeque::new(),
+            signaled: None,
         }))
     }
 
@@ -289,13 +294,27 @@ impl Term {
         OWNED.store(false, Ordering::Release);
     }
 
-    /// Next event, waiting for one.
-    pub(crate) fn read(&mut self) -> io::Result<Event> {
+    /// `Ready` once [`try_read`](Self::try_read) has something; otherwise a
+    /// Thread Pool wait on the console input handle wakes `cx` when input
+    /// arrives. No thread of ours blocks.
+    pub(crate) fn poll_input(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.signaled.is_none() {
+            // SAFETY: the standard input handle stays open for the process;
+            // the wait never closes it.
+            let h = unsafe { std::os::windows::io::BorrowedHandle::borrow_raw(self.hin.0) };
+            self.signaled = Some(rt::HandleWait::new(h)?);
+        }
+        let Some(signaled) = &self.signaled else {
+            return Poll::Ready(Ok(()));
+        };
         loop {
-            if let Some(ev) = self.queue.pop_front() {
-                return Ok(ev);
+            // Key-up and focus records count as pending; `try_read` consumes them.
+            if !self.queue.is_empty() || !self.bytes.is_empty() || self.pending() > 0 {
+                return Poll::Ready(Ok(()));
             }
-            self.fill()?;
+            if signaled.poll_signaled(cx).is_pending() {
+                return Poll::Pending;
+            }
         }
     }
 
@@ -681,6 +700,7 @@ mod tests {
             wide: Vec::new(),
             vt: true,
             bytes: VecDeque::new(),
+            signaled: None,
         }
     }
 

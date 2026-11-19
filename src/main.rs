@@ -37,7 +37,7 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
         Some(cmd) => rt::run(cmd.run_async()),
-        // The REPL uses blocking stdin and stdout.
+        // The REPL drives its own async editor loop (`rt::run`).
         None => cli.agent.run(),
     }
 }

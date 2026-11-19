@@ -152,6 +152,7 @@ dependencies = [
  "errno",
  "libc",
  "memchr",
+ "rt",
  "rustix",
  "unicode-segmentation",
  "unicode-width",

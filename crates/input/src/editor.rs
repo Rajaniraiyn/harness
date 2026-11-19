@@ -181,24 +181,38 @@ impl<H: Helper> Editor<H> {
         self.paint.set_max_rows(rows);
     }
 
+    /// Read one line, blocking the calling thread: [`read_line`](Self::read_line)
+    /// driven to completion.
+    ///
+    /// # Errors
+    ///
+    /// As [`read_line`](Self::read_line).
+    pub fn readline(&mut self, prompt: &str) -> io::Result<Option<String>> {
+        rt::run(self.read_line(prompt))
+    }
+
     /// Read one line. `Ok(None)` at end of input; `Err(Interrupted)` on Ctrl+C.
     /// `prompt` may contain SGR/OSC escapes (counted as zero width).
+    ///
+    /// Waiting for keys is asynchronous: the OS reactor (epoll, kqueue/GCD,
+    /// the Windows Thread Pool) wakes the task, so other tasks on the same
+    /// runtime — a streaming reply, a timer — run while the user types.
     ///
     /// # Errors
     ///
     /// I/O errors from the terminal, `ResourceBusy` while another editor is
     /// reading, and `Interrupted` when the line is abandoned with Ctrl+C.
-    pub fn readline(&mut self, prompt: &str) -> io::Result<Option<String>> {
+    pub async fn read_line(&mut self, prompt: &str) -> io::Result<Option<String>> {
         let mut tty = match self.tty.take() {
             Some(tty) => tty,
             None => Tty::detect()?,
         };
-        let line = self.readline_on(&mut tty, prompt);
+        let line = self.read_line_on(&mut tty, prompt).await;
         self.tty = Some(tty);
         line
     }
 
-    fn readline_on(&mut self, tty: &mut Tty, prompt: &str) -> io::Result<Option<String>> {
+    async fn read_line_on(&mut self, tty: &mut Tty, prompt: &str) -> io::Result<Option<String>> {
         let Tty::Interactive { term, caps } = tty else {
             return cooked_line(prompt);
         };
@@ -213,24 +227,24 @@ impl<H: Helper> Editor<H> {
         self.draft.clear();
         self.suggested = None;
         self.dismissed = false;
-        self.edit(&mut term, &mut LineBuf::default())
+        self.edit(&mut term, &mut LineBuf::default()).await
     }
 
     /// Event loop. Everything already queued (key repeat, fast typing, pastes)
-    /// is applied before painting, so a burst costs one frame and one write.
-    fn edit(&mut self, term: &mut Term, line: &mut LineBuf) -> io::Result<Option<String>> {
+    /// is applied before painting, so a burst costs one frame and one write;
+    /// then the task waits for more input without blocking its thread.
+    async fn edit(&mut self, term: &mut Term, line: &mut LineBuf) -> io::Result<Option<String>> {
         let mut pending = Repaint::Full;
         loop {
-            let event = if let Some(event) = term.try_read()? {
-                event
-            } else {
+            let Some(event) = term.try_read()? else {
                 let mut repaint = std::mem::replace(&mut pending, Repaint::Nothing);
                 if self.suggest(line) {
                     repaint = Repaint::Full;
                 }
                 self.paint.render(line, &self.helper, repaint);
                 send(term, &mut self.paint)?;
-                term.read()?
+                std::future::poll_fn(|cx| term.poll_input(cx)).await?;
+                continue;
             };
             let key = match event {
                 Event::Key(key) => key,

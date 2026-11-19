@@ -12,6 +12,7 @@ use std::mem::MaybeUninit;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
@@ -223,13 +224,6 @@ impl ByteSource for Input {
     }
 }
 
-/// How long `next_event` may wait for input.
-#[derive(Clone, Copy)]
-enum Wait {
-    Block,
-    Poll,
-}
-
 /// When a signal handler is installed.
 #[derive(Clone, Copy)]
 enum Replace {
@@ -246,6 +240,9 @@ pub(crate) struct Term {
     input: Input,
     /// The self-pipe's read end.
     wake: BorrowedFd<'static>,
+    /// Readiness of stdin and the self-pipe from the async runtime's reactor
+    /// (duplicates of both, registered on the first wait).
+    ready: Option<[rt::Registration; 2]>,
     /// Dispositions replaced for the current raw session.
     replaced: Vec<(libc::c_int, libc::sigaction)>,
 }
@@ -285,6 +282,7 @@ impl Term {
                 len: 0,
             },
             wake,
+            ready: None,
             replaced: Vec::new(),
         }))
     }
@@ -377,11 +375,56 @@ impl Term {
         write_all(ENTER_SEQ)
     }
 
-    /// Next event, waiting for one.
-    pub(crate) fn read(&mut self) -> io::Result<Event> {
+    /// Input (or a signal wake) is there to read without blocking.
+    fn input_ready(&self) -> io::Result<bool> {
+        if self.input.pos < self.input.len
+            || WINCH.load(Ordering::Relaxed)
+            || CONT.load(Ordering::Relaxed)
+        {
+            return Ok(true);
+        }
+        let mut fds = [
+            PollFd::from_borrowed_fd(stdin(), PollFlags::IN),
+            PollFd::from_borrowed_fd(self.wake, PollFlags::IN),
+        ];
+        poll_in(&mut fds, Some(Instant::now()))
+    }
+
+    /// `Ready` once [`try_read`](Self::try_read) has something; otherwise the
+    /// runtime's reactor (epoll / kqueue / GCD) wakes `cx` when stdin or the
+    /// signal pipe becomes readable. No thread of ours blocks.
+    pub(crate) fn poll_input(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.ready.is_none() {
+            let watch = |fd: BorrowedFd<'_>| -> io::Result<rt::Registration> {
+                let fd = rustix::io::fcntl_dupfd_cloexec(fd, 0)?;
+                rt::Registration::new(fd, rt::Interest::READABLE)
+            };
+            self.ready = Some([watch(stdin())?, watch(self.wake)?]);
+        }
+        let Some(ready) = &self.ready else {
+            return Poll::Ready(Ok(()));
+        };
         loop {
-            if let Some(ev) = self.next_event(Wait::Block)? {
-                return Ok(ev);
+            let mut woke = false;
+            for reg in ready {
+                match reg.poll_ready(cx, rt::Interest::READABLE) {
+                    Poll::Ready(Ok(ev)) => {
+                        // Readiness is sticky: clear it unless there is
+                        // input now (the reactor reports the next edge).
+                        if !self.input_ready()? {
+                            reg.clear_ready(ev);
+                        }
+                        woke = true;
+                    }
+                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                    Poll::Pending => {}
+                }
+            }
+            if self.input_ready()? {
+                return Poll::Ready(Ok(()));
+            }
+            if !woke {
+                return Poll::Pending;
             }
         }
     }
@@ -389,10 +432,12 @@ impl Term {
     /// Next event if input is already available. A lone `Esc` still waits out
     /// its short disambiguation gap.
     pub(crate) fn try_read(&mut self) -> io::Result<Option<Event>> {
-        self.next_event(Wait::Poll)
+        self.next_event()
     }
 
-    fn next_event(&mut self, wait: Wait) -> io::Result<Option<Event>> {
+    /// The next event if one is available now (waiting only out a lone `Esc`
+    /// or a split sequence); waiting for input is [`poll_input`](Self::poll_input).
+    fn next_event(&mut self) -> io::Result<Option<Event>> {
         loop {
             if WINCH.swap(false, Ordering::Relaxed) {
                 return Ok(Some(Event::Resize));
@@ -408,10 +453,7 @@ impl Term {
                 }
                 continue;
             }
-            let deadline = match wait {
-                Wait::Block => None,
-                Wait::Poll => Some(Instant::now()),
-            };
+            let deadline = Some(Instant::now());
             let mut fds = [
                 PollFd::from_borrowed_fd(stdin(), PollFlags::IN),
                 PollFd::from_borrowed_fd(self.wake, PollFlags::IN),

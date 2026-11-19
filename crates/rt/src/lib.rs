@@ -67,6 +67,8 @@ mod time;
 pub use io::{Interest, OwnedIo, Ready, ReadyEvent, Registration};
 #[cfg(target_vendor = "apple")]
 pub use platform::apple::{main_queue, run_on_main};
+#[cfg(windows)]
+pub use platform::windows::HandleWait;
 pub use rt_macros::main;
 pub use runtime::{Builder, Handle, Runtime};
 pub use task::{JoinHandle, LocalSet};
