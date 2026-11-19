@@ -421,9 +421,8 @@ impl Painter {
         self.forget();
     }
 
-    /// Terminal resized. Hosts reflow soft-wrapped rows, so re-derive where the
-    /// cursor now is under the new width before the next full frame. `line` must
-    /// be what was last painted.
+    /// Hosts reflow soft-wrapped rows on resize. Recompute the cursor
+    /// position at the new width using the last painted `line`.
     pub(crate) fn resize(&mut self, line: &mut LineBuf, (width, height): (usize, usize)) {
         self.width = width.max(1);
         self.height = height.max(1);

@@ -1,4 +1,4 @@
-# bench results
+# HTTP/3 benchmark results
 
 - date (UTC): 2026-11-18
 - commit: 9c999a1-dirty
@@ -163,51 +163,12 @@
 
 Total bench time: 4.2 min.
 
-Legend: medians over runs, each run a fresh process. `ops_s`/`mb_s`/`speedup` higher is
-better, everything else lower. **winner** compares ours (first column) against the best
-other non-control column: `ours ×k` = ours better by k, `<name> ×k` = that system better
-by k. `*` = control (a floor or non-Rust reference, never the winner). `–` = not run
-(unsupported by that system, or failed). `cpu_ns_op` = process CPU (all threads,
-user+kernel) per op; `p50/p99_*` are per-op latencies (`rtt_ns` = two wakes, `join_ns` =
-spawn→complete→join, `late_us` = timer lateness past its deadline).
+See the [shared benchmark legend](RESULTS.md#legend) for metric definitions.
+The startup table is from this run's checkout.
 
-rt: `smol` = smol `Executor` on one std thread per core, parked in the async-io reactor;
-`async-executor` = the same executor with workers parked on the thread (timers on
-async-io's fallback thread); `async-std` is deprecated (2025-03) but builds; `futures-tp` =
-futures-executor `ThreadPool` + futures-timer + `blocking`; `compio` = one thread-per-core
-IOCP runtime on the driving thread; `win-tp` = async-task runnables submitted to the
-Windows Thread Pool (`windows-threading`) + async-io timers; `pollster`* = `block_on` with
-no scheduler ("spawn" = box + inline poll; only `spawn` / `fanout`).
+## HTTP/3 setup
 
-net: `net` = hybrid (OS HTTP — WinHTTP async — on rt); `reqwest` = hyper + rustls on tokio;
-`reqwest-native` = hyper + native-tls (SChannel); `hyper` = hyper-util pooled client +
-hyper-rustls, no reqwest layer; `cyper` = hyper on compio + native-tls, one thread; `ureq`
-= blocking, rustls; `isahc` = static libcurl (SChannel), blocking API; `attohttpc`
-(native-tls) and `minreq` (plain HTTP only: no way to skip verification) never reuse
-connections, so their `seq` / `conc` run the `handshake` count (200) of new connections;
-`nyquest` = WinRT `Windows.Web.Http.HttpClient` (its preset backend), `nyquest-winhttp` =
-its WinHTTP backend, both blocking; `winhttp-raw` = synchronous WinHTTP, no runtime.
-Blocking clients run `conc` as 64 threads. Controls: `sspi`* = raw SChannel via SSPI over
-std sockets + minimal HTTP/1.1 (`sspi-fresh` = new credential handle per connection, so no
-session resumption; `hs_us` = TCP + handshake; `enc_mb_s` = EncryptMessage on 16 KiB
-records in memory); `curl-cli`* = in-box `System32\curl.exe` (SChannel, own sockets), one
-process per run with URL-globbed transfers (`-Z` for `conc`), process CPU / peak RSS,
-`connect_us` = TCP, `tls_us` = TLS handshake; `curl-norevoke`* adds `--ssl-no-revoke`;
-`bun`* = Bun `fetch` (its `main_ms` counts from process start). `tls_*` rows hit a local
-rustls server with a self-signed cert and every client skips verification, so
-certificate-chain validation cost is excluded. `cold` = a fresh process doing one GET:
-`main_ms` from `main` to body done (runtime + client + session + connect [+ handshake]),
-`process_ms` from spawn to exit (adds image / DLL loading and teardown). `tls_handshake` =
-a new connection per GET (`Connection: close`); session resumption is allowed where the
-client does it. SSE: every baseline parses fields (data/event/id, multi-line join) with the
-shared `bench::SseParser`, and a warm-up GET precedes the measured stream for every system.
-
-ws: echo round trips of 32 B binary messages; `tokio-tungstenite` (tokio + tokio-rustls),
-`tungstenite` (blocking, rustls `StreamOwned`), `async-tungstenite` (smol + futures-rustls);
-`winhttp-raw`* = synchronous `WinHttpWebSocketSend` / `Receive` on one thread, no runtime
-(the floor under `net`'s WinHTTP backend).
-
-h3: one origin (`bench-h3-server`: quinn + h3 on UDP, hyper h1 / h2 on TCP, rustls,
+One origin (`bench-h3-server`: quinn + h3 on UDP, hyper h1 / h2 on TCP, rustls,
 self-signed cert, same port) and one client per column with the protocol forced: `net-*`
 = `net` (WinHTTP) with `HttpVersionPref::Http1` / default `Auto` (ALPN h2) / `h3_hint(origin)`;
 `winhttp-*` = raw synchronous WinHTTP with `ENABLE_HTTP_PROTOCOL` = 0 / HTTP2 / HTTP2|HTTP3;

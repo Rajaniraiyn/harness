@@ -206,12 +206,11 @@ fn clear_state(s: u32, ev: ReadyEvent) -> Option<u32> {
 /// A file descriptor (POSIX) / socket (Windows) registered with the OS
 /// reactor, which it owns.
 ///
-/// Dropping the registration deregisters the object and closes it once the
-/// OS is done with it; drop never blocks. Do I/O through
-/// [`as_raw_fd`](std::os::fd::AsRawFd::as_raw_fd) /
-/// [`as_raw_socket`](std::os::windows::io::AsRawSocket::as_raw_socket) (also
-/// `AsFd` / `AsSocket`). Each direction has its own waiter: one task may wait
-/// for [`Interest::READABLE`] while another waits for [`Interest::WRITABLE`].
+/// Drop deregisters the object without blocking. The object closes once
+/// the OS is done with it. Access it through `AsFd` or `AsRawFd` on POSIX
+/// and `AsSocket` or `AsRawSocket` on Windows. Each direction has its own
+/// waiter, so separate tasks can wait for [`Interest::READABLE`] and
+/// [`Interest::WRITABLE`].
 #[derive(Debug)]
 pub struct Registration {
     ready: Arc<RegReady>,

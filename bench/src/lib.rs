@@ -1,6 +1,5 @@
-//! Shared harness for the per-system bench binaries: process probes (CPU, RSS,
-//! threads), the `metric value` report protocol, scenario sizes, and the few
-//! primitives every system under test shares so only the runtime / client differs.
+//! Shared process probes, scenario sizes and the `metric value` output
+//! protocol for benchmark binaries.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::Poll;

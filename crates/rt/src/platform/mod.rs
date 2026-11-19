@@ -1,33 +1,18 @@
-//! OS backends behind one small, type-checked contract.
+//! The core owns task state, timer deadlines and sticky readiness.
+//! Backends implement [`Scheduler`], [`Timer`] and [`IoSource`].
 //!
-//! Core (`runtime`, `task`, `time`, `io`) owns everything portable: spawn /
-//! `spawn_blocking` / `JoinHandle`, the task state machine and poll budget,
-//! deadline checks, early-wake re-arm, timer leeway, readiness bits and the
-//! `armed` bit. Each backend provides exactly:
+//! The scheduler queues a task at most once. Dropping a [`Runnable`]
+//! cancels it. Run async jobs with [`run_turn`](crate::task::run_turn)
+//! and blocking jobs with [`Runnable::run`].
 //!
-//! - [`Scheduler`] (`OsScheduler`): two lanes that run [`Runnable`]s — async
-//!   (`schedule` for woken tasks, `spawn` for new ones, `schedule_batch` for
-//!   a burst of wakes under one lock; run each job with
-//!   [`run_turn`](crate::task::run_turn)) and blocking (`Runnable::run`) —
-//!   plus `shutdown`. A `Runnable` is one thin pointer. Core queues a task
-//!   at most once at a time. Dropping a `Runnable` cancels the task.
-//! - [`Timer`] (`OsTimer`): one OS alarm per timer [`Driver`] (process-wide,
-//!   one per [`Qos`], never dropped). `arm` replaces any pending expiry with
-//!   one at `now + Arm::delay`, at most [`Arm::leeway`] late; `disarm` cancels
-//!   it (core calls it once no sleep is left, so an idle process gets no
-//!   callback); the backend calls [`Driver::fire`] when it expires. Core keeps every sleep in the driver and
-//!   re-arms on early fires, so backends need no per-sleep objects or re-check
-//!   loops.
-//! - [`IoSource`] (`OsIo`, `OwnedIo`, `RawIo`): take ownership of an fd /
-//!   socket and register it, report events with [`RegReady::mark`] (passing
-//!   the directions the OS disarmed), re-arm on [`IoSource::arm`], deregister
-//!   on drop and close the object once the OS is done with it (drop never
-//!   blocks). Core calls `arm` only when a
-//!   poll found no readiness for a direction that is not already armed.
+//! One alarm serves each process-wide timer [`Driver`]. On expiry the
+//! backend calls [`Driver::fire`], which re-arms early fires. The driver
+//! disarms the alarm when the final sleep is dropped.
 //!
-//! Every backend applies the runtime [`Qos`] to its workers, timers and I/O
-//! sources where the OS supports it. Parking is portable (`std::thread`
-//! park / unpark), so there is no park seam.
+//! I/O backends own the descriptor, report readiness and disarmed
+//! directions through [`RegReady::mark`], and close the descriptor once
+//! the OS has stopped using it. Drop must never wait. Backends apply
+//! runtime [`Qos`] to workers, timers and I/O where supported.
 
 use std::io;
 use std::sync::Arc;

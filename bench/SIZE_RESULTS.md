@@ -16,7 +16,7 @@ Rebuild: `cd bench/netref && cargo build --release [--features winsock] --config
 'profile.release.package.net.opt-level="s"'` (add `-- -C link-arg=/MAP:x.map` via
 `cargo rustc --bin net-ref` for a link map).
 
-## size (bytes)
+## Initial size measurements (bytes)
 
 | net opt-level | other crates | stack | net-ref | net-ref-base | net delta |
 |---|---|---|---:|---:|---:|
@@ -117,49 +117,21 @@ Opt-level 3 medians: WinHTTP turn 104 Mcycles, warm 100 Mcycles/turn, soak 1.43 
 CPU/turn, cold main 44 ms; winsock 71 / 72 Mcycles, 1.04 ms/turn, 9.5 ms. (The WinHTTP
 opt-level 3 column is `bench-net` from the bench workspace, the others `netvar/` builds.)
 
-## reading
+In the initial runs, SSE decoding cost 10–13% more cycles per event at
+`"s"` and 24–34% more at `"z"`. Streamed turns cost 11–14% more soak CPU at
+`"z"` on both stacks. The `"s"` soak results ranged from +15% on WinHTTP
+to −5% on Winsock, with both IQRs spanning 1. The runs found no measurable
+memory change.
 
-- The only effect that stands clear of the noise is the in-process byte work: SSE
-  decoding costs +10–13 % cycles/event at "s" and +24–34 % at "z" (276 → ~305 / ~340
-  cycles per event), and soak CPU per streamed turn is +11–14 % at "z" on both stacks
-  (IQR above 1). "s" soak is +15 % on WinHTTP with an IQR spanning 1 and −5 % on winsock.
-- Request/response, fresh TLS handshake, TLS bulk and WebSocket round trips show no
-  measurable difference at "s" or "z": the cost is in WinHTTP / SChannel / the kernel,
-  not in net's code. "z" is not slower at the TLS handshake (0.95–1.02, IQR spanning 1);
-  its measured cost is SSE / streaming CPU.
-- Memory is unchanged.
+Splitting `Client::send` into a thin async function around
+`#[inline(never)]` begin and finish functions added 2 KB to Winsock
+`net-ref`, so the split was dropped.
 
-## recommendation
-
-- **net: opt-level "s".** −24.6 KB (WinHTTP) / −78.8 KB (winsock) for no measurable cost
-  on requests, handshakes, bulk TLS or WebSocket; the price is ~+10 % cycles in SSE
-  decoding (~30 cycles/event, far below one event's network cost). Not "z": another
-  −5.6 / −28 KB for +24–34 % SSE cycles and a consistent +11–14 % soak CPU/turn.
-- **rt, qos, http, bytes, memchr at "s": another ~16–19 KB** (the "rt, qos, http, bytes,
-  memchr" rows). The program crate's own level matters as much (16–37 KB); `harness` is
-  already "s".
-- **Default (WinHTTP) build: under budget at any level** (416 KB at 3, 392 KB net "s",
-  376 KB net + deps "s").
-- **`winsock-transport` cannot reach 500 KB by opt-level alone** (best 502 KB, everything
-  "z"). Remaining big items at net "s" (`.text` bytes): native run/Shared/pool/tcp/h1/ws
-  84 K, net Client/reactor/policy/error 51 K, panic + backtrace + rustc_demangle 36 K
-  (std; not removable on stable, nightly `panic_immediate_abort` build-std drops it and
-  much of core::fmt), http crate 34 K (`StandardHeader::from_bytes` alone 10.9 K), h2 +
-  hpack 30 K, core::fmt 26 K, WinHTTP platform still linked 20 K, altsvc 13 K (+ std
-  path/fs for its disk cache), tls + auth 11 K, bytes 8 K, inflate 7.6 K, memchr memmem
-  7.5 K. Crate changes that would get it under 500 KB (560 KB today with net + program
-  "s"): cargo features that compile out h2 (~30 K), WinHTTP when HTTP/3 is not wanted
-  (~20 K + imports), Alt-Svc disk persistence (~13 K + path/fs) and decompression (~8 K);
-  outlining / boxing the `send` / `connect` futures so call sites stop inlining the state
-  machine (the program's async fn grows by 24 K with net). (Measured since: splitting
-  `Client::send` into a thin async fn over `#[inline(never)]` begin / finish halves makes
-  winsock `net-ref` 2 KB *larger*; not adopted.)
-
-# compiler / linker flags, PGO, nightly build-std
+## Follow-up measurements with compiler flags, PGO and nightly build-std
 
 Same `net-ref` programs. Built from a worktree (`D:\harness\.claude\worktrees\…`): rows
 without trim-paths carry that longer source path in panic locations, ~+4 KB against the
-main checkout (baseline 420,352 here vs 416,256 above). Paired perf as above, on `netvar`
+main checkout (WinHTTP baseline 420,352 bytes here vs 416,256 above). Paired perf as above, on `netvar`
 builds made by a script and run with `BENCH_PREBUILT=1` (6 builds per round, one stack per
 round, n = 10 micro / 8 agent). Toolchains: stable 1.100.0, nightly 2026-11-17 (LLVM 23).
 
@@ -178,7 +150,7 @@ round, n = 10 micro / 8 agent). Toolchains: stable 1.100.0, nightly 2026-11-17 (
 | net "s" | 394,752 | 608,256 |
 | net + rt/qos/http/bytes/memchr "s" | 378,880 | 589,312 |
 | deps + program "s", net 3 | 397,824 | 649,728 |
-| **net + deps + program "s"** (the program is `harness`, already "s") | **354,304** | **552,960** |
+| **net + deps + program "s"** (program = `netref`, matching the `harness` package override) | **354,304** | **552,960** |
 | PGO (trained: `net-ref --live` ×3), O3 | 441,344 | 715,776 |
 | PGO, net "s" | 426,496 | 687,104 |
 | nightly, prebuilt std | 422,912 | 694,272 |
@@ -277,42 +249,15 @@ builds (see below), so it carries no flag signal.
   trips and keeps SSE / soak near the O3 baseline.
 - Nightly std (c1 / c2) costs no CPU of its own: c1 s / c2 s track stable s.
 
-## recommendation
+The size table records the smaller stable and nightly configurations.
+[DECISIONS.md](../docs/DECISIONS.md) tracks the release choices, diagnostic
+tradeoffs and recheck commands.
 
-| | stable only | nightly (release builds only) |
-|---|---|---|
-| set | net + rt/qos/http/bytes/memchr "s" (`harness` already "s"); link.exe; no PGO | c1 (build-std `panic-unwind` only, `-Zlocation-detail=none`, `-Ztrim-paths`) + the same "s" overrides |
-| WinHTTP size | 354 KB (−66 KB, −16 %) | 281 KB (−140 KB, −33 %) |
-| winsock size | 553 KB (−137 KB): **over 500 KB** | 464 KB (−225 KB): **under 500 KB**, 36 KB margin |
-| WinHTTP perf | SSE events/s −13 %, all else flat | same |
-| winsock perf | SSE +11–20 % cycles/event, soak +15–20 % CPU/turn | same |
-| diagnostics | unchanged | panic message kept, location `<redacted>`, no backtrace (already unsymbolized: stripped) |
+## Winsock cold-start outlier
 
-- Reject PGO on both tracks: it grows the binary (stable +21–79 KB, nightly "s" +13–85 KB) and
-  pays only on winsock request / WebSocket paths (~7 %), the least important for an agent. It
-  also needs an instrumented training run against fixtures per release and target, and the
-  profile drifts with every source change.
-- Reject immediate-abort (c2) unless size becomes binding: −48–56 KB more, but a panic becomes a
-  silent illegal-instruction crash with no hook. Reject `-Zfmt-debug`: it changes `{:?}` output
-  (derived Debug of `WsMessage` is in a protocol-error message; callers log `NetError` with
-  `{:?}`) for 4–8 KB. std `optimize_for_size` is worth 3–4 KB.
-- Reject rust-lld, target-cpu, share-generics, mir-opt / inline-mir and cross-crate-inline: no
-  size win. `--remap-path-prefix` is ~1 KB and needs per-machine absolute paths; nightly
-  `-Ztrim-paths` does it portably.
-- Nightly practicality: pin a dated nightly for the release job only (`cargo +nightly-YYYY-MM-DD
-  build --release -Zbuild-std=std,panic_abort -Zbuild-std-features=panic-unwind -Ztrim-paths
-  --target …`, RUSTFLAGS `-Zlocation-detail=none`, profile `trim-paths`); keep stable for
-  development and CI gates and run the gates once per pin. `cargo check -Zbuild-std` of net /
-  rt / qos passes for aarch64-linux-android, aarch64-apple-darwin, aarch64-apple-ios,
-  x86_64-unknown-linux-gnu and aarch64-pc-windows-msvc (linking not exercised here). These
-  flags have moved before (`panic_immediate_abort` became `-Cpanic=immediate-abort`), so each
-  pin bump needs a size and panic-output check. Only winsock-transport needs nightly to meet
-  the budget; the default WinHTTP build is under 500 KB on stable.
-
-## found on the way
-
-- (fixed in 5da7e3a: the wait now follows the round trip, 100 ms on loopback) winsock-transport cold start was ~1.02 s to the first event in every build: the agent turn's
-  first upload (100 KiB) to loopback takes the `Expect: 100-continue` path (first upload over
-  64 KiB to an origin autologon would answer) and the bench server never sends 100, so the 1 s
-  continue bound runs out. A local model server (llama.cpp, Ollama) on loopback is the same
-  case. WinHTTP is unaffected (36 ms).
+Winsock took about 1.02 s to deliver the first event in all six builds.
+The first upload (100 KiB) exceeded the 64 KiB `Expect: 100-continue`
+threshold for origins eligible for autologon. The loopback server sent no
+100 response, so the request waited the full 1 s. WinHTTP took 36 ms.
+Commit `5da7e3a` tied the wait to the connection's round trip, with a
+100 ms minimum and a 1 s fallback when the RTT is unavailable.

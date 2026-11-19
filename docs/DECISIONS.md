@@ -1,14 +1,9 @@
 # Open decisions
 
-Choices measured but deliberately left open, with what was known when they
-were deferred (November 2026, rustc 1.100 / LLVM 23, Windows 11 Insider build
-26340), what would settle each one, and how to re-measure. Revisit about a year
-on. Decided items stay in the code and commit history; only the undecided ones
-live here.
-
-Judged on the agent workload (long-running, few requests): RAM, idle CPU, cold
-and warm start, leaks and binary size first, throughput second. No opt-in
-knobs or escape hatches: each choice ships as a default or not at all.
+Revisit these decisions around November 2027. The measurements are from
+November 2026 on Windows 11 Insider build 26340 with rustc 1.100 / LLVM 23.
+For the long-lived agent workload, prioritize RAM, idle CPU, cold and warm
+start, leaks and binary size before throughput. Evaluate changes as defaults.
 
 ## 1. Release optimization level
 
@@ -18,16 +13,17 @@ knobs or escape hatches: each choice ships as a default or not at all.
 
 **Candidate:** net, rt, qos, http, bytes, memchr and the program crate at `"s"`.
 
-| | opt-level 3 (today) | `"s"` set |
+| Fixed `net-ref` build | opt-level 3 baseline | `"s"` set |
 |---|---:|---:|
 | net-ref, WinHTTP (default) | 420 KB | 354 KB |
 | net-ref, `winsock-transport` | 690 KB | 553 KB |
 
-Cost of the `"s"` set (paired, interleaved runs; `bench/SIZE_RESULTS.md`):
-WinHTTP SSE events/s −13 %, nothing else measurable. Winsock +11–20 % cycles
-per SSE event and +15–20 % CPU per soak turn. Cold start, RSS, idle CPU,
-wakeups, handles, threads and leak growth unchanged on both. `"z"` is
-rejected: SSE +24–34 %, streamed turns +11–14 % CPU.
+In the [paired follow-up](../bench/SIZE_RESULTS.md#follow-up-measurements-with-compiler-flags-pgo-and-nightly-build-std),
+WinHTTP SSE throughput fell 13–16%. Winsock SSE took 11–20% more cycles
+per event and soak turns used 15–20% more CPU. The Winsock cold-start
+outlier affected all builds in that round, including the baseline.
+The initial `"z"` experiment measured 24–34% more cycles per SSE event
+and 11–14% more CPU per streamed turn, ruling it out.
 
 **Settles it:** whether SSE decode CPU (≈30 extra cycles per event, next to
 network time per event) ever shows up in a real agent profile. If not, adopt.
@@ -79,7 +75,8 @@ SChannel TLS, SSPI Negotiate/NTLM) sits behind the non-default
 
 **Gates passed:** the soak (flat, no leak), replay safety (one resend rule,
 Chromium's `ShouldResendRequest`), randomized parser input, client churn,
-the live tests including real h2.
+the live tests including real h2. See the [agent benchmark](../bench/AGENT_RESULTS.md#heap-retention)
+for the heap measurements.
 
 **Gates still open, not possible on the machine used:**
 
@@ -92,11 +89,11 @@ nightly).
 
 ## 4. PGO: rejected, recheck if the toolchain changes
 
-PGO made binaries larger on both toolchains: stable +21–85 KB; nightly at
-`"s"`, +13–85 KB. The only gain was about 7 % fewer cycles on Winsock request
-and WebSocket round trips, and nothing measurable on WinHTTP. It also needs a
-training run per release and target, and the profile drifts with every source
-change.
+Stable PGO added 21–26 KB at O3 and 32–79 KB with net at `"s"`.
+Nightly PGO reduced the O3 build-std sizes, but its binaries were larger than
+the corresponding size-optimized builds. Winsock request and WebSocket
+round trips used about 7% fewer cycles with PGO. Each release and target
+needs its own training run. See [sizes and paired runs](../bench/SIZE_RESULTS.md#follow-up-measurements-with-compiler-flags-pgo-and-nightly-build-std).
 
 Recheck if LLVM's profile-guided size optimization for cold code starts
 shrinking Rust binaries.
@@ -148,7 +145,7 @@ cargo test -p net --lib -- --ignored stale_keepalive_race_is_bounded
 If it no longer reproduces, the mitigation can stay: it is only the connect
 deadline applied consistently, and it makes connect timeouts precise.
 
-**Untried lead:** `WINHTTP_OPTION_FAILED_CONNECTION_RETRIES` (stale-connection
+**Possible follow-up:** `WINHTTP_OPTION_FAILED_CONNECTION_RETRIES` (stale-connection
 condition) cut ordinary stale-connection errors in the repro from about 4,500
 to 1 per 12,000, POSTs included, but did not prevent the lost callbacks. It
 might replace part of our resend path on WinHTTP.

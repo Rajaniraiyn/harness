@@ -1,10 +1,8 @@
 //! Terminal display columns and grapheme boundaries.
 //!
-//! Width matches modern hosts (East Asian + emoji ≈ 2 cells). Motion deletes
-//! whole grapheme clusters (ZWJ emoji, combining marks). Buffer text is painted
-//! through [`visible`]: a tab is [`TAB_COLS`] spaces and any other control
-//! character is `?`, so pasted bytes can never act as terminal escapes and
-//! [`cols`] always equals what is painted.
+//! [`visible`] expands tabs to [`TAB_COLS`] spaces and replaces other
+//! control characters with `?` so pasted text cannot emit terminal escapes.
+//! [`cols`] measures the same representation.
 
 use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 use unicode_width::UnicodeWidthStr;

@@ -12,19 +12,11 @@
 //! `REFUSED_STREAM` before a response make the request retryable on a new
 //! connection. Server push is disabled.
 //!
-//! Liveness without idle wakeups, probing only on doubt. Reuse after a
-//! quiet spell sends at once: what usually kills a quiet connection (a new
-//! network, a resume from sleep) advances the [`crate::network`]
-//! generation, which retires it from reuse without a round trip. A
-//! connection becomes suspect when an active stream has been silent for
-//! [`STALL`]: it then answers a `PING`, new streams' HEADERS wait for the
-//! ACK, and an ACK missing for [`probe_wait`] (a few of this connection's
-//! measured round trips, from the SETTINGS exchange or the last `PING`)
-//! fails the connection (unsent requests retry on a new one). A read or
-//! write error fails it outright. Each attached stream also honours the
-//! request's idle timeout. One driver timer serves all of it, plus the
-//! idle connection's expiry after [`IDLE_TIMEOUT`]; it is armed only for
-//! the nearest deadline.
+//! A network generation change retires the connection from reuse. If an
+//! active stream gets no bytes for [`STALL`], the driver sends a PING and
+//! waits for the ACK before sending new HEADERS. If the ACK misses
+//! [`probe_wait`], unsent requests retry on a new connection. One timer
+//! tracks the next probe, stream idle deadline or [`IDLE_TIMEOUT`].
 
 use std::collections::VecDeque;
 use std::future::poll_fn;

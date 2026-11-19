@@ -1,4 +1,4 @@
-//! `harness` — echo chat REPL by default; subcommands for tools.
+//! Echo REPL and CLI subcommands.
 
 mod agent;
 mod cmd;

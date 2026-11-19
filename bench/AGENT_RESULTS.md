@@ -1,9 +1,7 @@
 # agent-workload results
 
-What an AI coding agent's network stack does all day: a long-lived process makes a few
-TLS requests that stream LLM tokens as SSE, then sits idle between turns, occasionally
-fires parallel tool GETs, opens a WebSocket now and then, and finds that the server closed
-its pooled connection while it was idle. Not a request-rate benchmark.
+A long-lived client streams SSE over TLS, idles between turns, and occasionally
+makes parallel tool GETs, opens a WebSocket, or reconnects after a stale close.
 
 - date (UTC): 2026-11-18, commit 574efc8 (main checkout, `cross-os-hardening`)
 - Windows 11 10.0.26340, Intel Family 6 Model 186 (16 logical), forced full speed
@@ -14,8 +12,7 @@ its pooled connection while it was idle. Not a request-rate benchmark.
   (`BENCH_AGENT_ONLY=net,reqwest`, `BENCH_SOAK_TURNS`, `BENCH_AGENT_IDLE_SECS`, ...; see
   `src/agent_group.rs`); the driver writes this file's tables (`BENCH_AGENT_OUT`)
 
-**Noise.** Five Codex agents were compiling and benchmarking on the same machine for the
-whole run. Treat the numbers accordingly:
+Concurrent builds and benchmarks added noise.
 - Low noise (spread < ~10 %, trust differences > 10 %): memory (private bytes, working set),
   handles, threads, idle wakeups, Mcycles per turn, binary size.
 - Medium (spread 20-50 %): `main_ms` (cold start from `main`), `added_ms`, jitter p50.
@@ -27,7 +24,10 @@ whole run. Treat the numbers accordingly:
   server's; values go negative). Use `jit_*` (lag above the turn's best event), which needs
   no shared clock.
 
-## headline (medians; priority metrics: memory, CPU, idle cost, cold start, leaks, size)
+## Session and initial soak medians
+
+The soak columns come from the legacy NT heap runs. See [heap retention](#heap-retention)
+for the segment heap follow-up.
 
 | system | size KB | cold main ms | warm Mcycles/turn | idle Mcycles/20 s | idle wakeups/s | idle threads | idle handles | idle private KB | idle WS KB | peak WS KB | soak B/turn (1000 / 4000 turns) | soak handles (4000 turns) | warm +ms | stale ok |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -44,37 +44,10 @@ whole run. Treat the numbers accordingly:
 | Bun fetch | 112579 | 27.6 | 154 | 96.0 | 50.1 | 12 | 110 | 95988 | 27752 | 32232 | 5861 / – | – | 1.51 | 5/5 |
 | Node fetch (undici) | 97743 | 334 | 413 | 176 | 6.05 | 15 | 233 | 61584 | 63412 | 71548 | 16278 / – | – | 12.0 | 5/5 |
 
-Sizes: Rust binaries are each system's bench binary (net = `netvar/` builds: rt + net +
-the bench session code, fat LTO, stripped, panic=abort; reqwest / hyper / ureq bins carry
-the same bench code); Bun / Node = the runtime executable. Not measured: raw WinHTTP (the
-existing `bench-winhttp` has no POST / streaming path), curl (`bench-curl` drives
-`curl.exe`, one transfer per process: no long-lived session); HTTP/2 (the local server is
-HTTP/1.1 only, no ALPN), so HTTP-version preference is untested here.
-
-### what each metric means for an agent app
-
-- **size KB**: download / install size of the CLI. net WinHTTP is the smallest full HTTP +
-  TLS + WS client here (540 KB vs 1.1-3.3 MB for the Rust baselines, ~100 MB for Bun/Node).
-- **cold main ms** (`agent_cold.main_ms`): `main` → first SSE event of the first request
-  (runtime + client creation, DNS of `localhost`, TCP, TLS, 100 KB POST): the CLI's
-  time-to-first-token overhead on a cold start. `cold_ms` (spawn → first event) adds image
-  load and was dominated by machine load (see detail table).
-- **warm Mcycles/turn**: CPU cycles the whole process spends on one 2.6 s streamed turn
-  (upload 100 KB, receive 1000 events): battery / fan cost per turn. GetProcessTimes CPU ms
-  is shown in the detail tables but is quantized to 15.6 ms.
-- **idle Mcycles/20 s, wakeups/s, threads, handles, private KB, WS KB**: what the agent costs
-  while the user reads or types (most of its life): CPU and timer wakeups with a pooled
-  connection open, and resident / committed memory. Wakeups = context switches per second
-  over 20 s, counted per thread.
-- **peak WS KB**: the session's peak working set.
-- **soak B/turn**: private-bytes growth per turn (least-squares slope after a 100-turn
-  warm-up) over 1000 (and 4000) fast turns mixed with tool GETs, WebSocket cycles (net,
-  Bun, Node), stale-connection closes and idle gaps: leaks show up here. **soak handles**:
-  handle-count change over the 4000-turn run.
-- **warm +ms** (`agent_warm.added_ms`): request start → first event minus the server's
-  200 ms TTFT on a reused connection: client-side latency to first token on turns 2+.
-- **stale ok**: the server shut down every idle pooled connection (FIN) 1 s before the
-  next streamed POST; ok = that POST succeeded without the app retrying.
+Sizes are for the benchmark binaries, or the runtime executable for Bun and
+Node. See [SIZE_RESULTS.md](SIZE_RESULTS.md) for the fixed `net-ref` program.
+The server used HTTP/1.1 with no ALPN. The raw WinHTTP benchmark lacks the POST
+and streaming paths, and the curl CLI benchmark starts a process per transfer.
 
 ## correctness
 
@@ -90,119 +63,60 @@ HTTP/1.1 only, no ALPN), so HTTP-version preference is untested here.
 - WebSocket open / 10 echoes / close: 25 of 25 (1000 turns) and 100 of 100 (4000 turns)
   for net (both transports), Bun and Node. reqwest / hyper / ureq have no WebSocket client.
 
-## leaks (soak)
+## Heap retention
 
-- No system grows monotonically: `rising_frac` (share of 10-turn sample intervals where
-  private bytes rose) is 0.2-0.4 for every Rust client. A steady leak would read ~1.0.
-- **net grows slowly and the growth slows down.** WinHTTP: 1950 B/turn over turns
-  100-1000, 648 B/turn over 100-4000 (+2.5 MB total, so ~0.3 KB/turn over turns
-  1000-4000). Winsock: 1161 → 524 B/turn (+2.4 MB, ~0.35 KB/turn late). reqwest settles
-  near 0.07 KB/turn and ureq near 0.3 KB/turn. That is ~0.3-1 MB per 1000 turns, so a
-  heavy agent day (a few hundred turns) does not matter, but it is not flat yet. Worth a
-  20k-turn soak with a heap profiler on `net` + `rt` to tell allocator / cache warm-up from
-  a small per-request leak.
-- Handles: net WinHTTP stays flat (±0 over 4000 turns). net-winsock gains +9 / +11 handles
-  over 4000 turns and +1 thread, with the slope falling (0.97 → 0.17 per 100 turns), so it
-  is probably lazily created pool / timer objects, not one leaked per request. Watch it in
-  the same long soak. reqwest / hyper / reqwest-native shed ~20 tokio blocking-pool threads
-  and their handles after idle gaps (negative growth).
-- Bun (+5.9 KB/turn, rising 0.68) and Node (+16 KB/turn, rising 0.63) grow fastest, from a
-  ~60-100 MB base (GC heaps).
-- **Follow-up: the net growth was the heap, not net** (10k-turn soaks with `bench/soak`,
-  which measures from inside the process). The numbers above came from binaries without
-  the product's manifest, so they ran on the legacy NT heap; `harness.exe` uses the
-  segment heap. On the NT heap, Rust live bytes (~150 KB), process-heap *allocated*
-  bytes, handles (by object type) and threads stay flat for 10k turns. No net / rt
-  allocation made after warm-up survives (tracking allocator). Only heap *commit* grows:
-  freed 4-128 KB blocks stay committed in LFH buckets and backend fragments as TLS
-  connections come and go. That covers WinHTTP's and SChannel's own blocks in the process
-  heap (WinHTTP: +0.7 MB OS-side vs +0.3 MB Rust-side over 4500 turns, with Rust moved to a
-  private heap) and net's I/O buffers (Winsock). Streams alone plateau. Stale closes, tool
-  GETs and WS cycles (new connections) add each step, and the steps get smaller (bounded
-  by the heap's bucket / segment reuse). The same soak on the segment heap is flat:
-  WinHTTP −6 B/turn, Winsock −14 B/turn over turns 100-10000 (NT heap: +126 / +294).
-  Bench binaries now embed `harness.manifest` (`bench/build.rs`). Handles: the +9 was
-  thread-pool workers (Thread / Event handles) caught mid-lifecycle. Over 10k turns the
-  handle count moves ±6 around a flat mean (Winsock 207-225, WinHTTP 377-390). Threads
-  are `TppWorkerThread` pool workers plus `rt-iocp`, and the OS grows and trims them.
-  The official soak after the change (4000 turns, one run): net WinHTTP 243 B/turn
-  (+632 KB), net-winsock 59 B/turn (+24 KB, handles +1, threads −1), reqwest 51 B/turn.
-  At 10k turns: net WinHTTP 72 B/turn (+348 KB, handles −8), net-winsock 33 B/turn
-  (+196 KB, handles +1), 0 failures. What is left is noise-level (rising_frac 0.5-0.75
-  over ±0.5 MB swings), not a per-turn leak.
+The initial 1,000- and 4,000-turn runs used the legacy NT heap. WinHTTP's
+private-byte slope fell from 1,950 to 648 B/turn (+2.5 MB over 4,000 turns,
+about 0.3 KB/turn late). Winsock fell from 1,161 to 524 B/turn (+2.4 MB,
+about 0.35 KB/turn late). The late slopes were about 0.07 KB/turn for reqwest
+and 0.3 KB/turn for ureq. Private bytes rose in 20–40% of the sample intervals
+for the Rust clients, 68% for Bun, and 63% for Node. Winsock gained 9 or
+11 handles and one thread over 4,000 turns. Its handle slope fell from
+0.97 to 0.17 per 100 turns. The Tokio baselines shed about 20 blocking-pool
+threads and their handles during idle gaps.
 
-## recommendation: defaults for the agent workload
+In instrumented 10,000-turn runs with `bench/soak`, live Rust allocations
+(~150 KB), live process-heap allocations, handle counts by type, and thread
+counts were flat. The tracking allocator found zero net or rt allocations
+made after warm-up that survived the run. NT heap commit grew as freed
+4–128 KB blocks stayed committed in low-fragmentation heap buckets and
+backend fragments. Moving Rust allocations to a private heap attributed
+0.7 MB of WinHTTP growth to OS allocations and 0.3 MB to Rust over 4,500
+turns. Streams alone plateaued. Reconnects, tool GETs and WebSocket cycles
+increased commit in progressively smaller steps.
 
-1. **Transport: build with `winsock-transport`.** On this workload it beats WinHTTP on
-   every priority metric except binary size: private bytes −1.5 MB (1804 vs 3332 KB idle,
-   −46 %), working set −4.8 MB (8.8 vs 13.7 MB), handles 163 vs 366, 1-2 fewer threads,
-   −26 % cycles per turn (64.5 vs 87.7 M), cold start `main` → first event 22 vs 53 ms,
-   same warm latency (1.5 vs 1.6 ms), and a cheaper stale reconnect (7.6 vs 12.3 ms). Its
-   private bytes and cycles also beat reqwest, hyper and reqwest-native (hyper's working
-   set is ~equal), and only ureq (blocking, no async, no WebSocket) uses fewer cycles. Cost: +217 KB (757 vs 540 KB at opt-level 3).
-   Idle cost is a wash: both are ~2 Mcycles / 20 s and < 0.5 wakeups/s. Before flipping the
-   default, check the +9 handles / 4000 turns (above).
-2. **opt-level: `[profile.release.package.net] opt-level = "s"`.** −65 KB on the winsock
-   build (692 vs 757 KB; −21 KB on WinHTTP) with no measurable cost: warm 62.9 vs 64.5
-   Mcycles/turn, cold 23.6 vs 22.0 ms, idle, jitter and memory all within noise. `"z"` saves
-   another 26 KB (666 KB). Its numbers are also within noise here (67.7 Mcycles/turn), but
-   its WinHTTP build was the slowest cold starter (70.8 ms) and z tends to hurt bulk
-   transfers that this workload does not exercise, so `"s"` is the safer default. The best
-   size/cost point measured is winsock + `"s"`: 692 KB, 1.8 MB private, 63 Mcycles/turn.
-   Only net was rebuilt at s / z: rt was not. Size-optimizing rt as well is untested.
-3. **Pool idle timeout: keep idle connections for >= 60-90 s.** Agent turns are tens of
-   seconds apart. A reused connection costs ~1.5 ms to first token. A new one costs 7-12 ms
-   on loopback, and on the internet a full TCP + TLS handshake (~1-3 RTT, 50-300 ms per
-   turn). Node shows the cost of a short pool timeout: undici's 4 s keep-alive drops the
-   connection during every 20 s idle gap, and its first turn after idle pays +10.5 ms here
-   vs 1.5 ms for net. Since stale reuse is retried correctly (all systems, 0 failures), a
-   long idle timeout has no correctness downside here. Set it just under the provider's
-   server-side idle timeout to also avoid the write-while-closing race.
-4. **Keepalive: no TCP keepalive needed while idle.** Idle wakeups are already 0.35-0.5/s
-   with a pooled connection. Anything that adds periodic work while idle (keepalive probes
-   more often than ~1/min, timers) would be the largest relative regression. Keep the idle
-   path timer-free. Bun's 50 wakeups/s idle is the counter-example.
-5. **HTTP version preference: not decided by this data.** The server is HTTP/1.1-only. For
-   an agent that streams one turn at a time plus a few tool calls, h1 with a pool was enough
-   here: tool GETs on 6 new parallel connections finished in 8-12 ms (p50, net) while the
-   stream's jitter p99 stayed ~0.4-0.5 ms. Measure h2 (one connection, no extra handshakes
-   for tool calls) before changing `Auto`.
-6. **SSE read sizing: keep reads small.** Each 360 B burst cost ~2.3 (WinHTTP) / ~3.3
-   (winsock) context switches (385 vs 555 per 167-burst turn) and arrived 0.13-0.16 ms
-   after the server wrote it (jitter p50 ~130-150 µs for every Rust client). A bigger read
-   buffer would not reduce per-burst wakeups (the server sends one small record per burst)
-   and would cost memory. The lever for winsock's extra ~1 switch per burst is the
-   completion → task hand-off (deliver on the thread that polls the body, i.e. one wake per
-   burst). WinHTTP already does fewer switches, and winsock does fewer cycles.
-7. **rt threads while idle: 7-9 threads total for net vs 20-24 for tokio.** The workload
-   needs well under one core (64 M cycles per 2.6 s turn ≈ 1 % of one core). A worker cap
-   of ~2 (or lazily started workers) would shave stacks and handles. The data does not show
-   a CPU or wakeup cost from the current count, so this is a memory-only gain (thread stacks
-   are mostly reserved, not committed).
-8. **QoS / timer slack while idle: nothing to fix measured.** Idle CPU is ~2 Mcycles per 20 s
-   (≈ 0.0 ms of CPU) for every Rust client. EcoQoS was forced off for this bench, so its
-   effect on turn latency is not measured. With turns this cheap, letting the OS run the
-   network threads at Utility / EcoQoS is safe on CPU grounds. Check `added_ms` / jitter
-   with `BENCH_ECO=1` before making it the default.
+| Private-byte slope over turns 100–10,000 | WinHTTP | Winsock |
+|---|---:|---:|
+| NT heap | +126 B/turn | +294 B/turn |
+| Segment heap | −6 B/turn | −14 B/turn |
 
-Detail tables follow (driver output, median [min–max] over runs).
+The extra handles were thread-pool Thread and Event handles. Over 10,000
+turns they fluctuated by ±6 around a flat mean (WinHTTP 377–390, Winsock
+207–225). The threads were pool workers and `rt-iocp`.
 
-## driver headline (medians)
+The bench binaries use `harness.manifest` for the segment heap. In the
+4,000-turn rerun WinHTTP measured 243 B/turn (+632 KB), Winsock 59 B/turn
+(+24 KB, one more handle, one fewer thread), and reqwest 51 B/turn. At
+10,000 turns WinHTTP measured 72 B/turn (+348 KB, eight fewer handles) and
+Winsock 33 B/turn (+196 KB, one more handle), with zero failures. Private
+bytes fluctuated by ±0.5 MB and rose in 50–75% of sample intervals.
 
-| system | size KB | cold ms | warm +ms | warm Mcycles/turn | idle Mcycles/20 s | idle wakeups/s | idle threads | idle private KB | idle WS KB | peak WS KB | soak B/turn | soak handles/100 turns | stale ok |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| net | 540 | 82.6 | 1.63 | 87.7 | 1.61 | 0.45 | 9.00 | 3332 | 13660 | 14200 | 1950 | 0.03 | 1.00 |
-| net-winsock | 757 | 160 | 1.48 | 64.5 | 2.49 | 0.35 | 8.00 | 1804 | 8824 | 9468 | 1161 | 0.97 | 1.00 |
-| net-s | 519 | 105 | 1.42 | 83.9 | 1.67 | 0.50 | 9.00 | 3336 | 13588 | 14088 | 1661 | 0.02 | 1.00 |
-| net-z | 507 | 132 | 1.63 | 89.9 | 2.02 | 0.55 | 9.00 | 3416 | 13644 | 14260 | 2551 | 0.03 | 1.00 |
-| net-s-winsock | 692 | 74.7 | 1.27 | 62.9 | 2.45 | 0.50 | 7.00 | 1780 | 8852 | 9536 | 1307 | 0.98 | 1.00 |
-| net-z-winsock | 666 | 66.5 | 1.34 | 67.7 | 1.96 | 0.35 | 7.00 | 1768 | 8832 | 9300 | 871 | 1.25 | 1.00 |
-| reqwest | 3349 | 268 | 1.28 | 90.3 | 1.99 | 0.50 | 23.0 | 2612 | 9508 | 10052 | 610 | -0.47 | 1.00 |
-| reqwest-native | 1123 | 264 | 1.47 | 105 | 1.73 | 0.50 | 24.0 | 4056 | 12244 | 12896 | 439 | -0.76 | 1.00 |
-| hyper | 2897 | 476 | 1.40 | 105 | 2.17 | 0.64 | 20.0 | 2420 | 8768 | 9276 | 662 | -0.46 | 1.00 |
-| ureq | 1711 | 159 | 2.65 | 43.3 | 1.74 | 0.35 | 5.00 | 1848 | 8460 | 12192 | 352 | -0.24 | 1.00 |
-| bun | 112579 | 58.5 | 1.51 | 154 | 96.0 | 50.1 | 12.0 | 95988 | 27752 | 32232 | 5861 | -0.41 | 1.00 |
-| node | 97743 | 505 | 12.0 | 413 | 176 | 6.05 | 15.0 | 61584 | 63412 | 71548 | 16278 | -0.15 | 1.00 |
+## Interpreting the run
+
+In the initial run, Winsock used 26% fewer warm-turn cycles and 46% less
+idle private memory than WinHTTP. [DECISIONS.md](../docs/DECISIONS.md#3-default-windows-stack-winhttp-or-winsock-transport)
+tracks the remaining transport checks. The net-only opt-level variants here
+predate the [paired optimization runs](SIZE_RESULTS.md).
+
+On loopback, a warm turn added about 1.5 ms to the server's time to first
+token. Node's 4 s pool timeout forced a reconnect after each 20 s idle
+gap. The next turn added 10.5 ms before its first event. Six parallel tool GETs over new
+connections took 8–12 ms at p50 for net while SSE jitter at p99 stayed about
+0.4–0.5 ms. A 360 B SSE burst cost about 2.3 context switches with WinHTTP
+and 3.3 with Winsock (385 and 555 per 167-burst turn). Jitter at p50 was
+130–150 µs for the Rust clients. The children ran with EcoQoS disabled.
+
+## Driver detail
 
 ### agent_cold (median [min–max])
 

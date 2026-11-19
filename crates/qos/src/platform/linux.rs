@@ -1,19 +1,12 @@
-//! Linux / Android: per-thread scheduler policy, niceness, timer slack and
-//! (Linux) utilization clamp, all from one per-class table ([`knobs`]).
+//! [`knobs`] defines scheduler settings per class. Linux sets policy,
+//! niceness and the utilization clamp in one `sched_setattr` call.
+//! Android sets niceness and timer slack. Its framework retains control
+//! of scheduling groups.
 //!
-//! Linux: one `sched_setattr` sets policy + nice + `uclamp` max atomically.
-//! Android: `setpriority(PRIO_PROCESS, tid, band)` plus timer slack. That is
-//! narrower than `Process.setThreadPriority`, which also moves the thread
-//! between scheduling groups (cgroups / task profiles steering CPU sets,
-//! policy and `uclamp`): from native code those stay as the framework set them.
-//!
-//! New threads inherit the creator's nice value, policy and timer slack, so a
-//! thread lowered here passes its class on to every thread it creates.
-//!
-//! Raising priority (lower nice, leaving `SCHED_IDLE`) needs `CAP_SYS_NICE` or a
-//! permissive `RLIMIT_NICE`; otherwise the kernel returns `EPERM`, which is
-//! propagated. Lowering is therefore one-way for unprivileged threads — prefer
-//! dedicated threads for `Background` / `Utility` work.
+//! New threads inherit their creator's niceness, policy and timer slack.
+//! Raising priority or leaving `SCHED_IDLE` may fail with `EPERM` without
+//! `CAP_SYS_NICE` or a permissive `RLIMIT_NICE`. Use dedicated threads
+//! for work that lowers priority and cannot restore it.
 
 use std::io;
 

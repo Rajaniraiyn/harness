@@ -1,15 +1,15 @@
 # `net`
 
-OS-native HTTP / WebSocket client. Default builds stay on system stacks — no rustls in the resolve graph.
+OS-native HTTP and WebSocket client with system TLS.
 
 | Target | Stack | Notes |
 |--------|--------|--------|
 | Apple | `NSURLSession` | H3 prefs (`Http1` → `Unsupported`: no public h2 switch; `Response::version()` = `None` until task metrics report it once the body ends), cookies, proxy (plain HTTP proxies only: `https://` → `Unsupported`), `networkServiceType` ← `network_qos`; session invalidated when the last `Client` drops (live bodies / sockets finish first) |
-| Windows | WinHTTP | Lazy session, connect-handle cache, Auto H2+H3 |
+| Windows | WinHTTP by default | `winsock-transport` uses Winsock and SChannel for HTTP/1.1, HTTP/2 and WebSockets. WinHTTP handles HTTP/3 and system proxy resolution. |
 | Linux | `dlopen` libcurl | One multi + reactor thread per client (HTTP and WebSocket), share SSL/cookie; the reactor outlives the last `Client` until live bodies / sockets end; redirects HTTP(S) only; `https://` proxies need curl with HTTPS-proxy support (≥ 7.52), else `Unsupported`; unset connect timeout = 60 s (WinHTTP's default, not curl's 300 s) |
 | Android | HttpEngine JNI (DEX shim) → `HttpURLConnection` fallback | One engine per engine-level config; shared worker pool; no WebSocket (no OS client) |
 
-## Features (no regressions)
+## Features
 
 - **SSE** — portable `Response::events()` / `SseStream` over `BodyStream` on every OS.
 - **HTTP/2 / HTTP/3** — wired where the OS stack allows (`http_version` Auto/Http3,
@@ -36,13 +36,9 @@ let client = net::Client::builder().waits_for_connectivity(true).build()?;
 let req = net::Request::get(url).options(net::RequestOptions::new().skip_cookies(true));
 ```
 
-Every consumer-visible semantic is defined once in core (`policy.rs`) and mapped
-onto the native mechanism per backend (table at the top of `platform/mod.rs`):
-`Timeouts { total, connect, idle }`, `Redirects`, `decompress`, `HttpVersionPref`
-(`Auto` = HTTP/2 + HTTP/3 only for known-h3 origins, see below), `User-Agent` / header validation, proxy parsing (`ProxyOptions::custom`),
-WebSocket scheme / close-code rules, and the `NetError` taxonomy
-(`Timeout { phase }`, `Dns`, `Connect`, `Tls`, `TooManyRedirects`, `BodyLimit`,
-`Cancelled`, `Io` (errno / Win32), `Backend { domain, code }`).
+The backends map the shared policies to native APIs. See
+[`platform/mod.rs`](src/platform/mod.rs) for timeout, redirect, decompression,
+proxy and protocol differences.
 
 ## HTTP/3 discovery
 
@@ -83,7 +79,8 @@ let client = net::Client::builder()
 
 ## Binary size
 
-No rustls / hyper / tokio on any target.
+See the [fixed size-reference builds](../../bench/SIZE_RESULTS.md) for WinHTTP
+and `winsock-transport` measurements.
 
 ## Android shim
 
@@ -123,10 +120,9 @@ interactive traffic at `Default`.
 
 ## Data cost (metered / data saver)
 
-`allows_expensive` / `allows_constrained` are portable (`None` = auto):
-expensive networks are allowed; constrained ones (the user asked to save
-data) are skipped by `Qos::Background` clients, as the OSes' own background
-transfer services do. Foreground clients use every network unless told not to.
+`allows_expensive` defaults to `true`. When `allows_constrained` is
+`None`, clients using `Qos::Background` skip constrained networks and
+other clients use them.
 
 | OS | Expensive | Constrained | Enforcement |
 |---|---|---|---|
@@ -147,11 +143,7 @@ Windows and Linux never cache.
 
 An idle `Client` holds no thread, timer or wakeup: `Client::new` does **not** start curl reactors, WinHTTP sessions, or NSURLSession until the first `send` / `connect_ws`. Android HttpEngine stays lazy behind the JNI engine mutex.
 
-## Ownership
-
-FFI callback contexts are `Arc::into_raw` / `from_raw` (WinHTTP; JNI through an RAII lease that only a started request hands to its single terminal callback) or an owned box keyed by transfer id (curl). OS handles keep `Drop` wrappers.
-
-## Parallelism & concurrency
+## Concurrent requests
 
 One `Client` (`Clone + Send + Sync`) fans out many in-flight requests:
 
@@ -183,6 +175,6 @@ See `examples/rt_parallel.rs`. Tune per-host parallelism with the portable `max_
 **Backend notes under load**
 
 - Apple: many tasks in flight; one serial delegate queue keeps per-task data ordered.
-- Windows: connect-handle cache is exclusive per host:port for the life of a transfer (parallel same-host opens extra connects; H2 mux is per-request handle).
-- Windows: bulk bodies use direct `WinHttpReadData` (completes when the buffer fills); `text/event-stream` bodies ask `WinHttpQueryDataAvailable` first, so a flushed event is delivered at once.
+- WinHTTP: the connect-handle cache is exclusive per host:port for the life of a transfer (parallel same-host opens extra connects; H2 mux is per-request handle).
+- WinHTTP: bulk bodies use direct `WinHttpReadData` (completes when the buffer fills); `text/event-stream` bodies ask `WinHttpQueryDataAvailable` first, so a flushed event is delivered at once.
 - Android: engines (one per engine-level config) are shared while a client or request holds them; worker pools are process-wide; cookies are per request.

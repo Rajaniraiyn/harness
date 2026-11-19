@@ -1,10 +1,14 @@
-# bench results
+# Runtime, HTTP and WebSocket benchmark results
 
 - date (UTC): 2026-11-18
 - commit: 77035b3-dirty
 - os/arch: windows/x86_64
 - cpu: Intel64 Family 6 Model 186 Stepping 2, GenuineIntel (16 logical)
 - runs: 5 (median), scale 1
+
+See [H3_RESULTS.md](H3_RESULTS.md) for protocol comparisons,
+[AGENT_RESULTS.md](AGENT_RESULTS.md) for streamed agent turns, and
+[SIZE_RESULTS.md](SIZE_RESULTS.md) for the fixed size-reference program.
 
 ## rt
 
@@ -266,13 +270,14 @@
 | tungstenite | bench-tungstenite.exe | 4.57 | 2188 |
 | async-tungstenite | bench-async-tungstenite.exe | 5.50 | 2297 |
 
-Total bench time: 29.2 min (BENCH_RUNS=5; other agents were compiling concurrently, so
-expect noise). The `sspi` startup rows were re-measured after a fix (the first run failed
-`noop` on the http base); winners on `cpu_ms` rows were blanked (a total over different op
-counts, now informational in the driver). One `attohttpc tls_seq` run hit a TCP connect
-timeout (WSAETIMEDOUT) under connection churn, so that cell is empty.
+Total bench time was 29.2 min during concurrent builds. The SSPI startup
+rows are from a rerun after fixing the `noop` failure. Totals in `cpu_ms`
+can cover different operation counts, so those rows have no winner. An
+`attohttpc tls_seq` run hit `WSAETIMEDOUT` during connection churn.
 
-Legend: medians over runs, each run a fresh process. `ops_s`/`mb_s`/`speedup` higher is
+## Legend
+
+Each run uses a fresh process. Tables show medians. `ops_s`/`mb_s`/`speedup` higher is
 better, everything else lower. **winner** compares ours (first column) against the best
 other non-control column: `ours ×k` = ours better by k, `<name> ×k` = that system better
 by k. `*` = control (a floor or non-Rust reference, never the winner). `–` = not run

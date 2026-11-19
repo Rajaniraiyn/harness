@@ -1,12 +1,8 @@
-//! Android HTTP: `HttpEngine` `UrlRequest` via a tiny DEX shim, falling back to
-//! `HttpURLConnection` where `HttpEngine` is unavailable (no `android.net.http`
-//! on the device) or cannot express the request (explicit / disabled proxy).
-//!
-//! The app `Context` is resolved once, when the client is created
-//! (registered with [`register_runtime`], else the current `Application`):
-//! a client without one fails to build instead of changing stacks later.
-//!
-//! WebSocket is not available: the platform ships no WebSocket client.
+//! Android HTTP through `HttpEngine` and a DEX shim. The backend falls
+//! back to `HttpURLConnection` when the API is missing or the client disables
+//! the proxy or supplies a custom proxy. The app `Context` is required at client
+//! creation and can be supplied via [`register_runtime`]. `WebSockets`
+//! return `Unsupported`.
 
 mod dex;
 mod runtime;

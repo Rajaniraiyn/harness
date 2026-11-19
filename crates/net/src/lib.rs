@@ -1,16 +1,14 @@
 //! OS-native HTTP / WebSocket client.
 //!
-//! - Concrete cfg backends (Apple `NSURLSession`, WinHTTP, libcurl via
-//!   `dlopen`, Android `HttpEngine` via JNI) — no `dyn` transport, no bundled TLS.
-//! - Executor-agnostic: `Future` / [`futures_core::Stream`] + wakers only;
-//!   deadlines use `rt` timers, which need nothing but a waker.
-//! - One definition of every consumer-visible policy ([`Timeouts`],
-//!   [`Redirects`], decompression, [`HttpVersionPref`] + Alt-Svc, proxy,
-//!   errors), mapped by each backend onto its native mechanism.
-//! - OS-specific knobs are `#[cfg]`-gated fields on [`ClientOptions`] /
-//!   [`RequestOptions`].
-//! - Codecs via [`Format`] (serde traits only — no bundled JSON); SSE via
-//!   [`Response::events`].
+//! The default backends use `NSURLSession`, WinHTTP, dynamically loaded
+//! libcurl, or Android `HttpEngine`. On Windows, `winsock-transport` uses
+//! Winsock and `SChannel` for HTTP/1.1, HTTP/2 and `WebSockets`.
+//!
+//! Futures and streams work with any executor. Deadlines use `rt` timers.
+//! Backends map the shared [`Timeouts`], [`Redirects`] and [`HttpVersionPref`]
+//! policies onto their native APIs. Platform-specific options are gated by
+//! target. Body codecs use serde through [`Format`]. Read SSE with
+//! [`Response::events`].
 //!
 //! [`Client`] is `Clone + Send + Sync`; `send` / `connect_ws` futures are
 //! `Send`. Dropping a `send` future, a [`Response`] or its [`BodyStream`]

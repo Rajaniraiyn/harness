@@ -1,4 +1,4 @@
-//! OS-native interactive line editing that cooperates with the terminal host.
+//! Interactive line editing for Unix terminals and Windows consoles.
 //!
 //! - Unix: termios raw mode, VT key decoding (lone `Esc` disambiguated by a short
 //!   timeout), SIGWINCH resize, Ctrl+Z job control, bracketed paste.

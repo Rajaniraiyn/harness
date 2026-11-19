@@ -1,22 +1,17 @@
-//! `NSURLSession` backend. `unsafe` is objc2 interop; ownership on RAII types.
+//! `NSURLSession` backend.
 //!
-//! Delegate callbacks run on one *serial* `NSOperationQueue` (per-task
-//! ordering of `didReceiveData`). Each one that can wake a task runs its
-//! body in `rt::os_callback`: a panic stops there instead of unwinding into
-//! Foundation, and a completion handler is still called. Flow control and cancellation use
-//! `NSURLSessionTask` `suspend` / `resume` / `cancel`, which Apple documents
-//! as callable from any thread.
+//! A serial delegate queue preserves per-task data callback order.
+//! Callbacks that wake a task use `rt::os_callback` to contain panics
+//! before returning to Foundation. `NSURLSessionTask` supports calling
+//! `suspend`, `resume` and `cancel` from any thread.
 //!
-//! Lifetime: the session retains its delegate until it is invalidated, so
-//! dropping the last `Client` calls `finishTasksAndInvalidate`: in-flight
-//! tasks (live bodies, open `WebSocket`s) run to completion, then the session
-//! releases the delegate. Nothing reachable from the delegate points back at
-//! the session once a task has completed.
+//! The last `Client` calls `finishTasksAndInvalidate`. The session keeps
+//! the delegate until outstanding bodies and `WebSockets` finish. A
+//! completed task releases the delegate's references back to the session.
 //!
-//! Protocol preference: `NSURLSession` has no public switch to disable HTTP/2
-//! (ALPN belongs to `CFNetwork`), so `HttpVersionPref::Http1` fails `Client`
-//! creation with `Unsupported` instead of silently negotiating h2. `Http2`
-//! cannot stop `CFNetwork`'s own Alt-Svc discovery from using h3 either.
+//! `CFNetwork` has no public HTTP/2 disable switch, so `Http1` fails client
+//! creation with `Unsupported`. `CFNetwork` can still discover HTTP/3
+//! through Alt-Svc under `Http2`.
 
 use std::cell::RefCell;
 use std::collections::HashMap;

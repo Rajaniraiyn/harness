@@ -5,8 +5,6 @@
 //! let _guard = qos::scoped(qos::Qos::Background); // restored on drop
 //! ```
 //!
-//! Threads opt in by calling [`set_current`] first thing in their body.
-//!
 //! Backends: Apple (`pthread_set_qos_class_self_np`), Windows (priority +
 //! EcoQoS/HighQoS + background mode), Linux (`sched_setattr` policy + nice,
 //! timer slack), Android (`setpriority` bands, timer slack).

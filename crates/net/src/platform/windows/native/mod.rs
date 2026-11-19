@@ -1,23 +1,10 @@
-//! Native Windows transport (the `winsock-transport` cargo feature): our own HTTP/1.1,
-//! HTTP/2 and WebSocket framing over non-blocking Winsock driven by `rt`'s
-//! reactor, with TLS from `SChannel` through SSPI. Everything runs as `rt`
-//! tasks on the caller's runtime (the reactor's one drain thread included),
-//! so `rt`'s QoS and wake batching apply end to end.
+//! HTTP/1.1, HTTP/2 and `WebSockets` over non-blocking Winsock, with
+//! `SChannel` TLS and SSPI authentication. The caller's `rt` runtime drives
+//! socket I/O and applies QoS and wake batching.
 //!
-//! - [`tcp`] — resolve (`GetAddrInfoExW`), Happy Eyeballs connect, socket I/O.
-//! - [`tls`] — `SChannel` handshake and SSPI record layer.
-//! - [`stream`] — plain / TLS byte stream with an in-place receive buffer.
-//! - [`route`] — direct or proxied: `CONNECT` tunnels, absolute-form forwarding.
-//! - [`auth`] — `Negotiate` / `NTLM` for servers and proxies (SSPI).
-//! - [`h1`] / [`h2`] — framing; [`pool`] — per-origin connections.
-//!
-//! `WinHTTP` serves only HTTP/3 (`Prepared::h3`) and resolves the system
-//! proxy route of each origin. Policies are the core's (`policy.rs`):
-//! redirects follow [`policy::redirect`] (RFC 9110 method rewrite,
-//! credentials stripped cross-origin), timeouts map onto `rt` timers
-//! (`connect` = resolve + proxy tunnel + TCP + TLS, `idle` = longest gap
-//! between received bytes), default credentials follow
-//! [`ClientOptions::autologon`], errors map onto [`NetError`].
+//! WinHTTP handles HTTP/3 and system proxy resolution. The native
+//! transport shares the redirect policy and uses `rt` timers for the
+//! connect and idle deadlines.
 
 mod auth;
 mod h1;

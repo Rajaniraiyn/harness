@@ -13,7 +13,7 @@
 //! }
 //! ```
 //!
-//! Signature parts the entry cannot honor are compile errors, not dropped:
+//! The entry macro rejects unsafe and generic signatures.
 //!
 //! ```compile_fail
 //! #[rt::main]
@@ -27,10 +27,9 @@
 //!
 //! # Panics
 //!
-//! A task's panic resumes in whoever awaits its [`JoinHandle`]; a panicking
-//! waker inside an OS callback is contained there (reported by the panic
-//! hook; other wakes still run). Both need unwinding: built with
-//! `panic = "abort"` (this workspace's release profile), any panic aborts.
+//! With unwinding enabled, awaiting a [`JoinHandle`] resumes the task's
+//! panic. An OS callback contains a waker panic and continues other wakes.
+//! The workspace release profile uses `panic = "abort"`.
 //!
 //! # Backends
 //!
@@ -53,7 +52,7 @@
 //! [`Handle::enter`], the runtime of the running task, or else one
 //! process-wide default runtime whose workers start on demand.
 //!
-//! Scheduling intent: [`qos`]. HTTP stays in `net` (BYOR — drive with any executor).
+//! Use [`qos`] for scheduling intent.
 
 mod io;
 mod platform;

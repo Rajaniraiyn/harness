@@ -15,10 +15,9 @@ thread_local! {
 
 /// Apply `qos` to the calling thread.
 ///
-/// No-op if `qos` is already the last applied class, or if it is
-/// [`Qos::Default`] and the thread still runs with its inherited class (the OS
-/// already decides). On error the thread's state is reported as unknown
-/// ([`current`] returns `None`).
+/// Skips the OS call when the class is already applied or when
+/// [`Qos::Default`] is requested and [`current`] is unknown. A failed
+/// change leaves [`current`] unknown.
 ///
 /// # Errors
 /// The OS refused the change, e.g. raising priority without privilege on Linux.

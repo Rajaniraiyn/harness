@@ -1,12 +1,10 @@
 //! libcurl backend (`dlopen`, no link-time dependency).
 //!
-//! One curl multi handle per [`PlatformClient`], driven by a single reactor
-//! thread started on first use. HTTP transfers and WebSocket upgrades
-//! (`CONNECT_ONLY=2` + `curl_ws_*`, socket readiness via `curl_multi_poll`
-//! extra fds) share it. Other threads never touch easy / multi handles; they
-//! post a [`Cmd`] and call `curl_multi_wakeup` (documented thread-safe).
-//! The reactor sleeps in `curl_multi_poll` until curl's own timer, socket
-//! activity or a wakeup — no periodic tick.
+//! One reactor thread starts on first use and owns the curl multi and
+//! easy handles. HTTP and `WebSockets` share it. Other threads post a
+//! [`Cmd`] and call the thread-safe `curl_multi_wakeup`. The reactor
+//! sleeps in `curl_multi_poll` until curl's timer, a socket event or a
+//! wakeup. It polls upgraded `WebSockets` as extra file descriptors.
 
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{CStr, CString, c_char, c_int, c_long, c_short, c_uint, c_void};

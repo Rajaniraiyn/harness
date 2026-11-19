@@ -1,4 +1,4 @@
-//! `#[rt::main]` — turn `async fn main` into a sync entry that calls [`rt::run`].
+//! Async process entry point for the `rt` runtime.
 
 use proc_macro::TokenStream;
 use quote::quote;
@@ -15,9 +15,9 @@ use syn::{ItemFn, parse_macro_input};
 /// ```
 ///
 /// Expands to a synchronous `fn main` that drives the body with `rt::run`.
-/// `main` takes no arguments and may return any type `fn main` may; other
-/// signature parts (generics, `where`, `const`, `unsafe`, `extern`) are
-/// errors at their span. Configure a custom runtime with `rt::Builder`.
+/// The function takes no arguments and follows the usual `main` return
+/// rules. Generics, `where`, `const`, `unsafe` and `extern` are rejected at
+/// their spans. Configure a custom runtime with `rt::Builder`.
 ///
 /// `crate = path` names the runtime crate when the dependency is renamed:
 /// `#[runtime::main(crate = runtime)]`.

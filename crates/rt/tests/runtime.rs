@@ -283,7 +283,7 @@ fn socket_readiness() {
 
 /// A task owning a registration, woken by the reactor after its runtime
 /// closed, is cancelled inline on the reactor thread: the drop must not wait
-/// for that thread (it used to deadlock it), and the socket still closes.
+/// for that thread, and the socket must still close.
 #[test]
 fn registration_dropped_on_reactor_thread() {
     let (mut client, server) = pair();
