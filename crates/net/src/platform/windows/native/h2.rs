@@ -226,6 +226,9 @@ struct Stream {
     sink: Sink,
     /// Received but not yet re-granted to the peer.
     unacked: u32,
+    /// DATA still due by `content-length`, from the final head (`Some(0)`:
+    /// no body; from the start for `HEAD`).
+    remaining: Option<u64>,
     /// The peer ended its side (`END_STREAM` or reset).
     remote_done: bool,
     /// The requester dropped its handle before attaching: reset the stream.
@@ -526,6 +529,7 @@ impl H2Conn {
                     head: HeadSlot::Pending(None),
                     sink: Sink::Buffer(Vec::new()),
                     unacked: 0,
+                    remaining: (req.method == http::Method::HEAD).then_some(0),
                     remote_done: false,
                     discarded: false,
                     failed: None,
@@ -699,6 +703,14 @@ impl State {
         self.ctrl.extend_from_slice(&code.to_be_bytes());
     }
 
+    /// Queue our `GOAWAY`: last stream id 0, as a client accepts no
+    /// server-initiated streams.
+    fn goaway(&mut self, code: u32) {
+        frame_head(&mut self.ctrl, 8, GOAWAY, 0, 0);
+        self.ctrl.extend_from_slice(&[0; 4]);
+        self.ctrl.extend_from_slice(&code.to_be_bytes());
+    }
+
     fn send_ping(&mut self, now: Instant) {
         frame_head(&mut self.ctrl, 8, PING, 0, 0);
         self.ctrl.extend_from_slice(&[0; 8]);
@@ -853,7 +865,8 @@ impl State {
             if st.body.as_ref().is_some_and(Bytes::is_empty) {
                 st.body = None;
             }
-            // Re-grant receive window while the consumer keeps up.
+            // Re-grant receive window while the consumer keeps up (not
+            // while DATA is only buffered: that is bounded by the window).
             let paused = st.flow.paused.load(Ordering::Acquire);
             // A paused body is not idle: its clock restarts on resume.
             if paused {
@@ -861,7 +874,11 @@ impl State {
             } else if st.seen.is_none() && matches!(st.sink, Sink::Attached { .. }) {
                 st.seen = Some(*now.get_or_insert_with(Instant::now));
             }
-            if !paused && st.unacked >= STREAM_WINDOW / 4 && !st.remote_done {
+            if !paused
+                && st.unacked >= STREAM_WINDOW / 4
+                && !st.remote_done
+                && !matches!(st.sink, Sink::Buffer(_))
+            {
                 frame_head(&mut out.small, 4, WINDOW_UPDATE, 0, *id);
                 out.small.extend_from_slice(&st.unacked.to_be_bytes());
                 st.unacked = 0;
@@ -961,12 +978,12 @@ fn frame(
             }
             s.conn_unacked += fh.len as u32;
             let range = unpad(DATA, fh.flags, p).map_err(|c| conn_err(c, "bad padding"))?;
-            let Some(st) = s.streams.get_mut(fh.stream) else {
+            let id = fh.stream;
+            let Some(st) = s.streams.get_mut(id).filter(|st| !st.remote_done) else {
                 return Ok(()); // closed / reset: window accounted above
             };
             st.unacked += fh.len as u32;
             if i64::from(st.unacked) > i64::from(STREAM_WINDOW) {
-                let id = fh.stream;
                 s.reset(id, FLOW_CONTROL_ERROR);
                 if let Some(st) = s.streams.remove(id) {
                     fail_stream(st, h2_error(FLOW_CONTROL_ERROR, "stream window exceeded"));
@@ -974,6 +991,14 @@ fn frame(
                 return Ok(());
             }
             let data = p.slice(range);
+            // DATA must follow the final head and match its content-length.
+            let left = st.remaining.map(|n| n.checked_sub(data.len() as u64));
+            if matches!(st.head, HeadSlot::Pending(_)) || left == Some(None) {
+                let what = "response DATA before its head or beyond its content-length";
+                malformed(s, id, h2_error(PROTOCOL_ERROR, what));
+                return Ok(());
+            }
+            st.remaining = left.flatten();
             if let Some(t) = &mut st.seen {
                 *t = now;
             }
@@ -1010,6 +1035,9 @@ fn frame(
             return headers(s, r, fh.stream, fh.flags, &p[range]);
         }
         RST_STREAM => {
+            if fh.stream == 0 {
+                return Err(conn_err(PROTOCOL_ERROR, "RST_STREAM on stream 0"));
+            }
             if p.len() != 4 {
                 return Err(conn_err(FRAME_SIZE_ERROR, "RST_STREAM size"));
             }
@@ -1034,6 +1062,9 @@ fn frame(
                 return Err(conn_err(PROTOCOL_ERROR, "SETTINGS on a stream"));
             }
             if fh.flags & ACK != 0 {
+                if !p.is_empty() {
+                    return Err(conn_err(FRAME_SIZE_ERROR, "SETTINGS ACK with a payload"));
+                }
                 if let Some(t) = s.settings_sent.take() {
                     s.rtt = Some(now.saturating_duration_since(t));
                 }
@@ -1042,6 +1073,9 @@ fn frame(
                     apply_settings(&mut s.peer, p).map_err(|c| conn_err(c, "bad SETTINGS"))?;
                 for (_, st) in s.streams.iter_mut() {
                     st.send_window += delta;
+                    if st.send_window > MAX_WINDOW {
+                        return Err(conn_err(FLOW_CONTROL_ERROR, "window overflow"));
+                    }
                 }
                 frame_head(&mut s.ctrl, 0, SETTINGS, ACK, 0);
             }
@@ -1174,33 +1208,37 @@ fn headers(
     let Some(st) = s.streams.get_mut(id) else {
         return Ok(());
     };
+    let decoded = match decoded {
+        Ok(b) => b,
+        Err(e) => {
+            malformed(s, id, e);
+            return Ok(());
+        }
+    };
     if let HeadSlot::Pending(w) = &mut st.head {
         match decoded.status {
-            Some(status) if (100..200).contains(&status) => {
-                if end_stream {
-                    return Err(conn_err(
-                        PROTOCOL_ERROR,
-                        "interim response ended the stream",
-                    ));
-                }
-                return Ok(()); // interim (100 / 103): wait for the final head
-            }
-            Some(_) => {
+            // Interim (100 / 103): wait for the final head. HTTP/2 has no 101.
+            Some(100 | 102..=199) if !end_stream => return Ok(()),
+            Some(status @ 200..) => {
+                let remaining = if st.remaining.is_some() || crate::util::bodyless(status) {
+                    Some(0)
+                } else if let Ok(n) = super::h1::content_length(&decoded.headers) {
+                    n
+                } else {
+                    malformed(s, id, h2_error(PROTOCOL_ERROR, "bad content-length"));
+                    return Ok(());
+                };
                 let w = w.take();
+                st.remaining = remaining;
                 st.head = HeadSlot::Ready(Ok(decoded));
                 if let Some(w) = w {
                     w.wake();
                 }
             }
-            None => {
-                let w = w.take();
-                st.head = HeadSlot::Ready(Err(Failed {
-                    err: h2_error(PROTOCOL_ERROR, "response without :status"),
-                    retry: false,
-                }));
-                if let Some(w) = w {
-                    w.wake();
-                }
+            _ => {
+                let what = "response without a final :status";
+                malformed(s, id, h2_error(PROTOCOL_ERROR, what));
+                return Ok(());
             }
         }
     } else if !end_stream {
@@ -1212,10 +1250,21 @@ fn headers(
     Ok(())
 }
 
+/// A malformed response (RFC 9113 §8.1.1): reset the stream and fail it.
+fn malformed(s: &mut State, id: u32, err: NetError) {
+    s.reset(id, PROTOCOL_ERROR);
+    abort(s, id, Failed { err, retry: false });
+}
+
 fn end_of_stream(s: &mut State, id: u32) {
     let Some(st) = s.streams.get_mut(id) else {
         return;
     };
+    if st.remaining.is_some_and(|n| n > 0) {
+        let what = "response body shorter than its content-length";
+        malformed(s, id, h2_error(PROTOCOL_ERROR, what));
+        return;
+    }
     st.remote_done = true;
     match &st.sink {
         Sink::Attached { tx, inflate } => {
@@ -1258,10 +1307,7 @@ async fn drive(h2: Arc<H2Conn>, mut io: Conn) {
                     s.driver_waker = Some(cx.waker().clone());
                 }
                 if s.closing && s.streams.is_empty() {
-                    frame_head(&mut s.ctrl, 8, GOAWAY, 0, 0);
-                    let last = s.next_id.saturating_sub(2);
-                    s.ctrl.extend_from_slice(&last.to_be_bytes());
-                    s.ctrl.extend_from_slice(&NO_ERROR.to_be_bytes());
+                    s.goaway(NO_ERROR);
                     let _ = s.write(&mut io);
                     return Poll::Ready(None);
                 }
@@ -1297,9 +1343,7 @@ async fn drive(h2: Arc<H2Conn>, mut io: Conn) {
                 Poll::Ready(Ok(_)) => {
                     if let Err((code, e)) = read_frames(&h2, &mut io, &mut reader) {
                         let mut s = h2.lock();
-                        frame_head(&mut s.ctrl, 8, GOAWAY, 0, 0);
-                        s.ctrl.extend_from_slice(&0u32.to_be_bytes());
-                        s.ctrl.extend_from_slice(&code.to_be_bytes());
+                        s.goaway(code);
                         let _ = s.write(&mut io);
                         return Poll::Ready(Some(e));
                     }
@@ -1397,12 +1441,211 @@ mod tests {
         }
     }
 
-    /// Feed the driver one control frame with an ACK flag.
-    fn ack(h2: &H2Conn, kind: u8, now: Instant) {
-        let mut r = Reader {
+    fn reader() -> Reader {
+        Reader {
             hpack: hpack::Decoder::new(HEADER_TABLE),
             partial: None,
+        }
+    }
+
+    /// Feed the driver one frame.
+    fn feed(
+        h2: &H2Conn,
+        r: &mut Reader,
+        (kind, flags, stream): (u8, u8, u32),
+        payload: &[u8],
+    ) -> Result<(), u32> {
+        let head = FrameHead {
+            len: payload.len(),
+            kind,
+            flags,
+            stream,
         };
+        let p = Bytes::copy_from_slice(payload);
+        let mut s = h2.lock();
+        frame(h2, &mut s, r, head, &p, Instant::now()).map_err(|e| e.0)
+    }
+
+    fn poll_head(stream: &StreamRef) -> Poll<Result<Block, Failed>> {
+        stream.poll_head(&Context::from_waker(Waker::noop()))
+    }
+
+    /// The last control frame queued is `RST_STREAM(code)` on `id`.
+    fn was_reset(h2: &H2Conn, id: u32, code: u32) -> bool {
+        let mut rst = Vec::new();
+        frame_head(&mut rst, 4, RST_STREAM, 0, id);
+        rst.extend_from_slice(&code.to_be_bytes());
+        h2.lock().ctrl.ends_with(&rst)
+    }
+
+    /// `:status 200` (static index 8) with `content-length: len`.
+    fn ok_with_length(len: &str) -> Vec<u8> {
+        let mut b = vec![0x88, 0x0f, 0x0d, len.len() as u8];
+        b.extend_from_slice(len.as_bytes());
+        b
+    }
+
+    /// DATA is counted against `content-length` (RFC 9113 §8.1.1): a body
+    /// that ends short or runs long resets the stream with
+    /// `PROTOCOL_ERROR` and fails it; HEAD responses carry no DATA.
+    #[test]
+    fn data_must_match_content_length() {
+        let flow = Arc::new(Flow::default());
+        let h2 = H2Conn::new(crate::network::current());
+        let mut r = reader();
+        let headers = (HEADERS, END_HEADERS, 1);
+        // Ends short: the body fails after the DATA that came.
+        let short = h2.open(&get("https://a/"), "a", &flow).expect("open");
+        feed(&h2, &mut r, headers, &ok_with_length("5")).expect("head");
+        assert!(matches!(poll_head(&short), Poll::Ready(Ok(_))));
+        let (tx, mut body) = crate::reactor::BodyStream::pair();
+        short.attach(&tx, None);
+        feed(&h2, &mut r, (DATA, END_STREAM, 1), b"abc").expect("no connection error");
+        assert!(was_reset(&h2, 1, PROTOCOL_ERROR));
+        assert_eq!(
+            rt::run(body.next_chunk()),
+            Some(Ok(Bytes::from_static(b"abc")))
+        );
+        assert!(matches!(rt::run(body.next_chunk()), Some(Err(_))));
+        // Runs long, before the body is attached: nothing of it is kept.
+        let long = h2.open(&get("https://a/"), "a", &flow).expect("open");
+        feed(&h2, &mut r, (HEADERS, END_HEADERS, 3), &ok_with_length("2")).expect("head");
+        assert!(matches!(poll_head(&long), Poll::Ready(Ok(_))));
+        feed(&h2, &mut r, (DATA, 0, 3), b"abc").expect("no connection error");
+        assert!(was_reset(&h2, 3, PROTOCOL_ERROR));
+        let (tx, mut body) = crate::reactor::BodyStream::pair();
+        long.attach(&tx, None);
+        assert!(matches!(rt::run(body.next_chunk()), Some(Err(_))));
+        // HEADERS ending the stream despite content-length 5.
+        let empty = h2.open(&get("https://a/"), "a", &flow).expect("open");
+        let flags = END_HEADERS | END_STREAM;
+        feed(&h2, &mut r, (HEADERS, flags, 5), &ok_with_length("5")).expect("head");
+        assert!(was_reset(&h2, 5, PROTOCOL_ERROR));
+        drop(empty);
+        // HEAD: content-length describes the resource, DATA is an error.
+        let mut head_req = get("https://a/");
+        head_req.method = http::Method::HEAD;
+        let head = h2.open(&head_req, "a", &flow).expect("open");
+        let before = h2.lock().ctrl.len();
+        feed(&h2, &mut r, (HEADERS, flags, 7), &ok_with_length("5")).expect("head");
+        assert_eq!(h2.lock().ctrl.len(), before, "a complete HEAD response");
+        assert!(matches!(poll_head(&head), Poll::Ready(Ok(_))));
+        let head = h2.open(&head_req, "a", &flow).expect("open");
+        feed(&h2, &mut r, (HEADERS, END_HEADERS, 9), &ok_with_length("5")).expect("head");
+        feed(&h2, &mut r, (DATA, END_STREAM, 9), b"x").expect("no connection error");
+        assert!(was_reset(&h2, 9, PROTOCOL_ERROR));
+        drop(head);
+        assert!(
+            h2.is_open() && h2.lock().error.is_none(),
+            "the connection lives on"
+        );
+    }
+
+    /// A malformed response head (here a duplicate `:status`, a 101, an
+    /// uppercase name) resets only its stream; the whole block is decoded,
+    /// so entries it added to the HPACK table serve the next stream.
+    #[test]
+    fn malformed_head_resets_only_its_stream() {
+        let flow = Arc::new(Flow::default());
+        let h2 = H2Conn::new(crate::network::current());
+        let mut r = reader();
+        for (id, block) in [
+            // :status 200 twice, then `x: y` with incremental indexing.
+            (1, &[0x88, 0x88, 0x40, 0x01, b'x', 0x01, b'y'][..]),
+            // :status 101 (literal, name index 8).
+            (3, &[0x08, 0x03, b'1', b'0', b'1']),
+            // :status 200, `X: y`.
+            (5, &[0x88, 0x00, 0x01, b'X', 0x01, b'y']),
+        ] {
+            let bad = h2.open(&get("https://a/"), "a", &flow).expect("open");
+            feed(&h2, &mut r, (HEADERS, END_HEADERS, id), block).expect("a stream error");
+            assert!(was_reset(&h2, id, PROTOCOL_ERROR), "stream {id}");
+            assert!(matches!(poll_head(&bad), Poll::Ready(Err(_))));
+        }
+        let good = h2.open(&get("https://a/"), "a", &flow).expect("open");
+        // :status 200, dynamic entry 62 (`x: y`).
+        feed(&h2, &mut r, (HEADERS, END_HEADERS, 7), &[0x88, 0xbe]).expect("head");
+        let Poll::Ready(Ok(b)) = poll_head(&good) else {
+            panic!("head");
+        };
+        assert_eq!(b.headers["x"], "y");
+        assert!(
+            h2.is_open() && h2.lock().error.is_none(),
+            "the connection lives on"
+        );
+        // A real HPACK error is still a connection error.
+        let e = feed(&h2, &mut r, (HEADERS, END_HEADERS, 9), &[0x80]);
+        assert_eq!(e, Err(COMPRESSION_ERROR));
+    }
+
+    /// SETTINGS that push a stream window past 2^31-1, `RST_STREAM` on
+    /// stream 0 and a SETTINGS ACK with a payload are connection errors.
+    #[test]
+    fn control_frame_rules() {
+        let flow = Arc::new(Flow::default());
+        let h2 = H2Conn::new(crate::network::current());
+        let mut r = reader();
+        let _stream = h2.open(&get("https://a/"), "a", &flow).expect("open");
+        h2.lock().streams.get_mut(1).expect("stream").send_window = MAX_WINDOW;
+        let mut window = 4u16.to_be_bytes().to_vec();
+        window.extend_from_slice(&65_536u32.to_be_bytes());
+        assert_eq!(
+            feed(&h2, &mut r, (SETTINGS, 0, 0), &window),
+            Err(FLOW_CONTROL_ERROR)
+        );
+        assert_eq!(
+            feed(&h2, &mut r, (RST_STREAM, 0, 0), &[0; 4]),
+            Err(PROTOCOL_ERROR)
+        );
+        assert_eq!(
+            feed(&h2, &mut r, (SETTINGS, ACK, 0), &[0; 6]),
+            Err(FRAME_SIZE_ERROR)
+        );
+        let mut s = h2.lock();
+        s.goaway(NO_ERROR);
+        assert!(
+            s.ctrl
+                .ends_with(&[0, 0, 8, GOAWAY, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+        );
+    }
+
+    /// Response DATA buffered before the body is attached is not
+    /// re-granted (the stream window bounds the buffer); once attached it is.
+    #[test]
+    fn buffered_data_is_regranted_only_once_attached() {
+        let (port, peer) = peer(|conn| {
+            std::thread::sleep(Duration::from_millis(500));
+            drop(conn);
+        });
+        rt::run(async move {
+            let sock = super::super::tcp::connect("127.0.0.1", port)
+                .await
+                .expect("connect");
+            let mut io = Conn::plain(sock);
+            let flow = Arc::new(Flow::default());
+            let h2 = H2Conn::new(crate::network::current());
+            let mut r = reader();
+            let stream = h2.open(&get("https://a/"), "a", &flow).expect("open");
+            feed(&h2, &mut r, (HEADERS, END_HEADERS, 1), &[0x88]).expect("head");
+            assert!(matches!(poll_head(&stream), Poll::Ready(Ok(_))));
+            let chunk = vec![0; MAX_FRAME];
+            for _ in 0..STREAM_WINDOW as usize / 2 / MAX_FRAME {
+                feed(&h2, &mut r, (DATA, 0, 1), &chunk).expect("data");
+            }
+            let unacked = |h2: &H2Conn| h2.lock().streams.get(1).expect("stream").unacked;
+            h2.lock().write(&mut io).expect("write");
+            assert_eq!(unacked(&h2), STREAM_WINDOW / 2, "buffered: not re-granted");
+            let (tx, _body) = crate::reactor::BodyStream::pair();
+            stream.attach(&tx, None);
+            h2.lock().write(&mut io).expect("write");
+            assert_eq!(unacked(&h2), 0, "attached: re-granted");
+        });
+        peer.join().expect("peer");
+    }
+
+    /// Feed the driver one control frame with an ACK flag.
+    fn ack(h2: &H2Conn, kind: u8, now: Instant) {
+        let mut r = reader();
         let len = if kind == PING { 8 } else { 0 };
         let head = FrameHead {
             len,

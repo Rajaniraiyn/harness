@@ -219,33 +219,35 @@ const ENTRY_OVERHEAD: usize = 32;
 enum Name {
     Pseudo(Bytes),
     Header(HeaderName),
+    /// Not a valid HTTP/2 field name: kept (the table stays in sync), but
+    /// a block using it is malformed.
+    Invalid(Bytes),
 }
 
 impl Name {
     fn len(&self) -> usize {
         match self {
-            Self::Pseudo(b) => b.len(),
+            Self::Pseudo(b) | Self::Invalid(b) => b.len(),
             Self::Header(h) => h.as_str().len(),
         }
     }
 
     /// From wire bytes: lowercase only (RFC 9113 §8.2.1).
-    fn parse(raw: Bytes) -> Result<Self, NetError> {
+    fn parse(raw: Bytes) -> Self {
         if raw.is_empty() || raw.iter().any(u8::is_ascii_uppercase) {
-            return Err(bad("header name"));
+            return Self::Invalid(raw);
         }
         if raw[0] == b':' {
-            return Ok(Self::Pseudo(raw));
+            return Self::Pseudo(raw);
         }
-        HeaderName::from_bytes(&raw)
-            .map(Self::Header)
-            .map_err(|_| bad("header name"))
+        HeaderName::from_bytes(&raw).map_or(Self::Invalid(raw), Self::Header)
     }
 }
 
 /// HPACK decoder state for one connection.
 pub(crate) struct Decoder {
-    table: VecDeque<(Name, HeaderValue)>,
+    /// Values stay raw: an invalid one still occupies its entry.
+    table: VecDeque<(Name, Bytes)>,
     size: usize,
     /// Current limit (≤ `max`, set by dynamic table size updates).
     limit: usize,
@@ -268,6 +270,31 @@ impl std::fmt::Debug for Decoder {
 pub(crate) struct Block {
     pub status: Option<u16>,
     pub headers: HeaderMap,
+}
+
+impl Block {
+    /// Add one decoded field; `Err` names what makes the list malformed.
+    fn add(&mut self, name: Name, value: Bytes) -> Result<(), &'static str> {
+        let name = match name {
+            Name::Header(h) => h,
+            Name::Invalid(_) => return Err("header name"),
+            Name::Pseudo(p) => {
+                if !self.headers.is_empty() || &p[..] != b":status" || self.status.is_some() {
+                    return Err("unexpected pseudo-header");
+                }
+                let digits = value.len() == 3 && value.iter().all(u8::is_ascii_digit);
+                let s = digits.then(|| value.iter().fold(0, |n, d| n * 10 + u16::from(d - b'0')));
+                self.status = Some(s.filter(|s| *s >= 100).ok_or(":status")?);
+                return Ok(());
+            }
+        };
+        let value = HeaderValue::from_maybe_shared(value).map_err(|_| "header value")?;
+        if connection_specific(&name) || (name == http::header::TE && value != "trailers") {
+            return Err("connection-specific header");
+        }
+        self.headers.append(name, value);
+        Ok(())
+    }
 }
 
 /// Headers HTTP/2 forbids (RFC 9113 §8.2.2).
@@ -300,7 +327,7 @@ impl Decoder {
         }
     }
 
-    fn insert(&mut self, name: Name, value: HeaderValue) {
+    fn insert(&mut self, name: Name, value: Bytes) {
         let sz = name.len() + value.len() + ENTRY_OVERHEAD;
         if sz > self.limit {
             self.table.clear();
@@ -313,7 +340,7 @@ impl Decoder {
     }
 
     /// `(name, value)` at 1-based `index` (static then dynamic).
-    fn entry(&self, index: usize) -> Result<(Name, HeaderValue), NetError> {
+    fn entry(&self, index: usize) -> Result<(Name, Bytes), NetError> {
         match index {
             0 => Err(bad("index 0")),
             1..=61 => {
@@ -323,7 +350,7 @@ impl Decoder {
                 } else {
                     Name::Header(HeaderName::from_static(n))
                 };
-                Ok((name, HeaderValue::from_static(v)))
+                Ok((name, Bytes::from_static(v.as_bytes())))
             }
             _ => self
                 .table
@@ -350,14 +377,20 @@ impl Decoder {
     }
 
     /// Decode a complete header block; `max_list` bounds the decoded size.
+    /// A malformed header list (`Ok(Err)`: a stream error) is still
+    /// decoded to its end, so the dynamic table stays in sync.
     ///
     /// # Errors
-    /// [`NetError::Protocol`]: compression error (connection-fatal) or a
-    /// malformed response header list.
-    pub(crate) fn decode(&mut self, b: &[u8], max_list: usize) -> Result<Block, NetError> {
+    /// [`NetError::Protocol`]: a compression error (connection-fatal).
+    pub(crate) fn decode(
+        &mut self,
+        b: &[u8],
+        max_list: usize,
+    ) -> Result<Result<Block, NetError>, NetError> {
         let mut out = Block::default();
         let mut at = 0;
         let mut list = 0usize;
+        let mut malformed = None;
         while at < b.len() {
             let x = b[at];
             let (name, value) = if x & 0x80 != 0 {
@@ -383,41 +416,26 @@ impl Decoder {
                 };
                 let i = integer(b, &mut at, prefix)?;
                 let name = if i == 0 {
-                    Name::parse(self.string(b, &mut at)?)?
+                    Name::parse(self.string(b, &mut at)?)
                 } else {
                     self.entry(i)?.0
                 };
-                let value = HeaderValue::from_maybe_shared(self.string(b, &mut at)?)
-                    .map_err(|_| bad("header value"))?;
+                let value = self.string(b, &mut at)?;
                 if index {
                     self.insert(name.clone(), value.clone());
                 }
                 (name, value)
             };
             list += name.len() + value.len() + ENTRY_OVERHEAD;
-            if list > max_list {
-                return Err(bad("header list too large"));
+            if malformed.is_none() {
+                malformed = if list > max_list {
+                    Some("header list too large")
+                } else {
+                    out.add(name, value).err()
+                };
             }
-            let name = match name {
-                Name::Header(h) => h,
-                Name::Pseudo(p) => {
-                    if !out.headers.is_empty() || &p[..] != b":status" || out.status.is_some() {
-                        return Err(bad("unexpected pseudo-header"));
-                    }
-                    let s = value.to_str().ok().and_then(|v| v.parse().ok());
-                    out.status = Some(
-                        s.filter(|s| (100..=999).contains(s))
-                            .ok_or_else(|| bad(":status"))?,
-                    );
-                    continue;
-                }
-            };
-            if connection_specific(&name) || (name == http::header::TE && value != "trailers") {
-                return Err(bad("connection-specific header"));
-            }
-            out.headers.append(name, value);
         }
-        Ok(out)
+        Ok(malformed.map_or(Ok(out), |what| Err(bad(what))))
     }
 }
 
@@ -454,6 +472,8 @@ pub(crate) fn encode_request(
         if connection_specific(name)
             || *name == http::header::HOST
             || *name == http::header::CONTENT_LENGTH
+            // HTTP/2 allows only `te: trailers` (RFC 9113 §8.2.2).
+            || (*name == http::header::TE && value != "trailers")
         {
             continue;
         }
@@ -540,13 +560,15 @@ mod tests {
                 &hex("4882 6402 5885 aec3 771a 4b61 96d0 7abe 9410 54d4 44a8 2005 9504 0b81 66e0 82a6 2d1b ff6e 919d 29ad 1718 63c7 8f0b 97c8 e9ae 82ae 43d3"),
                 1 << 16,
             )
-            .expect("first");
+            .expect("first")
+            .expect("well-formed");
         assert_eq!(b1.status, Some(302));
         assert_eq!(b1.headers["location"], "https://www.example.com");
         assert_eq!(d.size, 222);
         let b2 = d
             .decode(&hex("4883 640e ffc1 c0bf"), 1 << 16)
-            .expect("second");
+            .expect("second")
+            .expect("well-formed");
         assert_eq!(b2.status, Some(307));
         assert_eq!(b2.headers["cache-control"], "private");
         assert_eq!(d.size, 222);
@@ -555,7 +577,8 @@ mod tests {
                 &hex("88c1 6196 d07a be94 1054 d444 a820 0595 040b 8166 e084 a62d 1bff c05a 839b d9ab 77ad 94e7 821d d7f2 e6c7 b335 dfdf cd5b 3960 d5af 2708 7f36 72c1 ab27 0fb5 291f 9587 3160 65c0 03ed 4ee5 b106 3d50 07"),
                 1 << 16,
             )
-            .expect("third");
+            .expect("third")
+            .expect("well-formed");
         assert_eq!(b3.status, Some(200));
         assert_eq!(b3.headers["content-encoding"], "gzip");
         assert_eq!(
@@ -566,7 +589,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_malformed_blocks() {
+    fn rejects_undecodable_blocks() {
         let mut d = Decoder::new(4096);
         for bad in [
             &[0x80][..],                           // index 0
@@ -574,18 +597,47 @@ mod tests {
             &[0xff, 0xff, 0xff, 0xff, 0xff, 0xff], // overflow
             &[0x3f, 0xe2, 0x1f],                   // size update above limit
             &[0x88, 0x20],                         // size update after a field
-            &[0x84],                               // :path in a response
-            &[0x00, 0x01, b'A', 0x00],             // uppercase name
             &[0x40, 0x0a],                         // truncated string
-            &[0x5f, 0x30, 0x01, b'x'],             // transfer-encoding (static 57)
         ] {
             assert!(d.decode(bad, 1 << 16).is_err(), "{bad:?}");
         }
+    }
+
+    /// A malformed header list is a stream error: the block still decodes
+    /// to its end, so the dynamic table stays in sync with the encoder.
+    #[test]
+    fn malformed_lists_keep_the_table_in_sync() {
+        let mut d = Decoder::new(4096);
+        for bad in [
+            &[0x84][..],                           // :path in a response
+            &[0x88, 0x88],                         // duplicate :status
+            &[0x48, 0x02, b'2', b'0'],             // :status not 3 digits
+            &[0x48, 0x03, b'+', b'2', b'0'],       // :status not digits
+            &[0x00, 0x01, b'A', 0x00],             // uppercase name
+            &[0x79, 0x01, b'x'],                   // transfer-encoding (static 57)
+            &[0x00, 0x02, b't', b'e', 0x01, b'x'], // te other than trailers
+            &[0x88, 0x00, 0x01, b'x', 0x01, 0x7f], // control byte in a value
+        ] {
+            assert!(d.decode(bad, 1 << 16).is_ok_and(|b| b.is_err()), "{bad:?}");
+        }
         assert!(
-            d.decode(&[0x88, 0x88], 1 << 16).is_err(),
-            "duplicate :status"
+            d.decode(&[0x88], 10).is_ok_and(|b| b.is_err()),
+            "list limit"
         );
-        assert!(d.decode(&[0x88], 10).is_err(), "list limit");
+        // Indexed entries after the error are still added: `x: y`, then a
+        // bad value `z: \x7f`.
+        let first = [
+            0x88, 0x88, 0x40, 0x01, b'x', 0x01, b'y', 0x40, 0x01, b'z', 0x01, 0x7f,
+        ];
+        let before = d.table.len();
+        assert!(d.decode(&first, 1 << 16).is_ok_and(|b| b.is_err()));
+        assert_eq!(d.table.len(), before + 2);
+        let b = d.decode(&[0x88, 0xbf], 1 << 16).expect("decodes");
+        assert_eq!(b.expect("well-formed").headers["x"], "y");
+        assert!(
+            d.decode(&[0x88, 0xbe], 1 << 16).is_ok_and(|b| b.is_err()),
+            "the bad value still occupies its entry"
+        );
     }
 
     #[test]
@@ -595,6 +647,7 @@ mod tests {
         h.insert("connection", HeaderValue::from_static("close"));
         h.insert("authorization", HeaderValue::from_static("x"));
         h.insert("content-length", HeaderValue::from_static("999"));
+        h.insert("te", HeaderValue::from_static("gzip"));
         let mut out = Vec::new();
         encode_request(
             &mut out,
@@ -623,7 +676,10 @@ mod tests {
             None,
         );
         block.extend_from_slice(&post[6..]); // past :method :scheme :path, :authority "a"
-        let got = d.decode(&block, 1 << 16).expect("decodes");
+        let got = d
+            .decode(&block, 1 << 16)
+            .expect("decodes")
+            .expect("well-formed");
         assert_eq!(
             got.headers
                 .get_all("content-length")
@@ -636,6 +692,7 @@ mod tests {
             !out.windows(10).any(|w| w == b"connection"),
             "connection header dropped"
         );
+        assert!(!out.windows(4).any(|w| w == b"gzip"), "te: gzip dropped");
         assert!(
             out.windows(1).any(|w| w == [0x10]),
             "authorization never indexed"

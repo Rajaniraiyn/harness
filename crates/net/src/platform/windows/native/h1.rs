@@ -101,14 +101,22 @@ pub(crate) fn host_header(host: &str, port: u16, default_port: u16) -> String {
 /// # Errors
 /// No complete head within [`MAX_HEAD`] bytes.
 pub(crate) fn head_len(buf: &[u8]) -> Result<Option<usize>, NetError> {
+    // Also when the whole head came in one read.
+    let found = |end| {
+        if end > MAX_HEAD {
+            Err(bad("head too large"))
+        } else {
+            Ok(Some(end))
+        }
+    };
     let mut from = 0;
     while let Some(i) = memchr::memchr(b'\n', &buf[from..]) {
         let at = from + i;
         // Blank line: "\n\n" or "\n\r\n".
         match buf.get(at + 1) {
-            Some(b'\n') => return Ok(Some(at + 2)),
+            Some(b'\n') => return found(at + 2),
             Some(b'\r') => match buf.get(at + 2) {
-                Some(b'\n') => return Ok(Some(at + 3)),
+                Some(b'\n') => return found(at + 3),
                 Some(_) => {}
                 None => break,
             },
@@ -251,6 +259,18 @@ pub(crate) fn framing(
             Framing::Close
         });
     }
+    Ok(match content_length(headers)? {
+        Some(0) => Framing::Empty,
+        Some(n) => Framing::Length(n),
+        None => Framing::Close,
+    })
+}
+
+/// The `Content-Length` of a response (repeated equal values collapse).
+///
+/// # Errors
+/// Invalid or conflicting values.
+pub(crate) fn content_length(headers: &HeaderMap) -> Result<Option<u64>, NetError> {
     let mut len: Option<u64> = None;
     for v in headers.get_all(header::CONTENT_LENGTH) {
         for part in v.as_bytes().split(|&b| b == b',') {
@@ -261,11 +281,7 @@ pub(crate) fn framing(
             len = Some(n);
         }
     }
-    Ok(match len {
-        Some(0) => Framing::Empty,
-        Some(n) => Framing::Length(n),
-        None => Framing::Close,
-    })
+    Ok(len)
 }
 
 fn trim(mut v: &[u8]) -> &[u8] {
@@ -290,9 +306,14 @@ fn last_token<'h>(headers: &'h HeaderMap, name: &HeaderName) -> Option<&'h [u8]>
 
 pub(crate) use crate::util::has_token;
 
-/// The connection may be reused after this response (RFC 9112 §9.3).
+/// The connection may be reused after this response (RFC 9112 §9.3):
+/// never after `Transfer-Encoding` with `Content-Length` or in HTTP/1.0,
+/// where the framing may be a smuggling attempt (RFC 9112 §6.1).
 pub(crate) fn keep_alive(version: Version, headers: &HeaderMap) -> bool {
-    if has_token(headers, &header::CONNECTION, b"close") {
+    let te = headers.contains_key(header::TRANSFER_ENCODING);
+    if (te && (version == Version::HTTP_10 || headers.contains_key(header::CONTENT_LENGTH)))
+        || has_token(headers, &header::CONNECTION, b"close")
+    {
         return false;
     }
     version == Version::HTTP_11 || has_token(headers, &header::CONNECTION, b"keep-alive")
@@ -534,6 +555,12 @@ mod tests {
         assert_eq!(head_len(b"HTTP/1.1 200 OK\r\nA: b\r\n").expect("ok"), None);
         assert_eq!(head_len(b"HTTP/1.1 200 OK\r\n\r").expect("ok"), None);
         assert!(head_len(&vec![b'a'; MAX_HEAD + 1]).is_err());
+        let mut whole = b"HTTP/1.1 200 OK\r\nx: ".to_vec();
+        whole.resize(MAX_HEAD, b'a');
+        whole.extend_from_slice(b"\r\n\r\n");
+        assert!(head_len(&whole).is_err(), "too large, though complete");
+        whole.drain(20..30);
+        assert_eq!(head_len(&whole).expect("fits"), Some(MAX_HEAD - 6));
     }
 
     #[test]
@@ -595,6 +622,27 @@ mod tests {
             &h(&[("connection", "Keep-Alive, close")])
         ));
         assert!(!keep_alive(Version::HTTP_10, &h(&[])));
+        assert!(
+            !keep_alive(
+                Version::HTTP_11,
+                &h(&[("transfer-encoding", "chunked"), ("content-length", "3")])
+            ),
+            "both framings: not reused"
+        );
+        assert!(keep_alive(
+            Version::HTTP_11,
+            &h(&[("transfer-encoding", "chunked")])
+        ));
+        assert!(
+            !keep_alive(
+                Version::HTTP_10,
+                &h(&[
+                    ("transfer-encoding", "chunked"),
+                    ("connection", "keep-alive")
+                ])
+            ),
+            "transfer-encoding in HTTP/1.0: not reused"
+        );
         assert!(keep_alive(
             Version::HTTP_10,
             &h(&[("connection", "keep-alive")])
