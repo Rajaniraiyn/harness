@@ -44,8 +44,14 @@ pub enum HttpVersionPref {
     Http1,
     /// HTTP/2 (TLS ALPN), falling back to 1.1.
     Http2,
-    /// Try HTTP/3 first for every origin, falling back to TCP (Android:
-    /// `HttpEngine` with QUIC on, which uses it once discovered).
+    /// Try HTTP/3 first for every origin, as if each advertised it,
+    /// falling back to TCP. An origin whose QUIC attempt already fell back
+    /// on this network is not tried again until its penalty ends or the
+    /// network changes (Windows / Linux: the same broken-alternative rule
+    /// as `Auto`; Apple / Android: `CFNetwork` / `HttpEngine`'s own), so a
+    /// network that drops UDP costs the QUIC handshake budget (`WinHTTP`:
+    /// ~2 s) once per penalty, not on every request. Android: `HttpEngine`
+    /// with QUIC on, which uses it once discovered.
     Http3,
 }
 

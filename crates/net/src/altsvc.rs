@@ -3,8 +3,9 @@
 //!
 //! `HttpVersionPref::Auto` only tries QUIC for origins known here, so a
 //! network that drops UDP never costs a QUIC handshake timeout on first
-//! contact (`HttpVersionPref::Http3` tries it for every origin). Backends
-//! read the answer as `Prepared::h3`.
+//! contact (`HttpVersionPref::Http3` tries it for every origin, as if each
+//! advertised it). Either way an origin serving a penalty (below) stays on
+//! TCP. Backends read the answer as `Prepared::h3`.
 //!
 //! | OS | Alt-Svc store | Here |
 //! |---|---|---|
@@ -230,6 +231,15 @@ impl Learned {
         self.loading = None;
         merge(&mut self.h3, &self.withdrawn, on_disk);
     }
+
+    /// `host:port` serves a penalty measured on the current network.
+    #[cfg(any(not(target_os = "android"), test))]
+    fn penalized(&self, host: &str, port: u16, now: Instant) -> bool {
+        let network = crate::network::current();
+        self.broken
+            .iter()
+            .any(|b| b.until > now && b.network == network && b.origin.is(host, port))
+    }
 }
 
 impl AltSvcCache {
@@ -265,12 +275,9 @@ impl AltSvcCache {
         let Some((host, port)) = https_origin(uri) else {
             return false;
         };
-        let (now, network) = (Instant::now(), crate::network::current());
+        let now = Instant::now();
         let mut l = self.learned();
-        if l.broken
-            .iter()
-            .any(|b| b.until > now && b.network == network && b.origin.is(host, port))
-        {
+        if l.penalized(host, port, now) {
             return false;
         }
         let Some(i) = l.h3.iter().position(|(o, _)| o.is(host, port)) else {
@@ -285,6 +292,17 @@ impl AltSvcCache {
         l.h3.swap_remove(i);
         l.dirty = true;
         false
+    }
+
+    /// `uri`'s origin is serving an HTTP/3 penalty on this network: also
+    /// what keeps `HttpVersionPref::Http3` on TCP there.
+    #[cfg(any(not(target_os = "android"), test))]
+    pub(crate) fn h3_penalized(&self, uri: &Uri) -> bool {
+        if !LEARNS {
+            return false;
+        }
+        https_origin(uri)
+            .is_some_and(|(host, port)| self.learned().penalized(host, port, Instant::now()))
     }
 
     /// Record the `Alt-Svc` fields of a response that `uri`'s origin sent
@@ -593,8 +611,10 @@ mod tests {
         let expire = |c: &AltSvcCache| c.learned().broken[0].until = Instant::now();
         cache.observe(&u, &h3_headers("h3=\":443\"; ma=3600"));
         assert!(cache.knows_h3(&u));
+        assert!(!cache.h3_penalized(&u));
         cache.h3_failed(&u, network());
         assert!(!cache.knows_h3(&u), "broken after a failed attempt");
+        assert!(cache.h3_penalized(&u), "`Http3` stays on TCP too");
         // Re-advertised while broken: still not tried.
         cache.observe(&u, &h3_headers("h3=\":443\"; ma=3600"));
         assert!(!cache.knows_h3(&u));
@@ -615,6 +635,7 @@ mod tests {
         assert!(!cache.knows_h3(&u));
         cache.learned().broken[0].network = earlier();
         assert!(cache.knows_h3(&u), "another network: tried again");
+        assert!(!cache.h3_penalized(&u));
         // An attempt that began on the previous network says nothing here.
         cache.h3_failed(&u, earlier());
         assert!(cache.knows_h3(&u));

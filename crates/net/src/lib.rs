@@ -259,7 +259,7 @@ impl Client {
             body.filter(|b| !b.is_empty() && method != Method::GET && method != Method::HEAD);
         #[cfg(not(target_os = "android"))]
         let h3 = match opts.http_version {
-            HttpVersionPref::Http3 => true,
+            HttpVersionPref::Http3 => !inner.alt_svc.h3_penalized(&uri),
             HttpVersionPref::Auto => inner.alt_svc.knows_h3(&uri),
             _ => false,
         };

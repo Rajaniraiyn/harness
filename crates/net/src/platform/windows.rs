@@ -352,17 +352,16 @@ fn open_session(options: &ClientOptions) -> Result<Session, NetError> {
 const SOCKET_PRIORITY_HINT_VERY_LOW: u32 = 0;
 
 /// Session `ENABLE_HTTP_PROTOCOL` for `pref`; `true` when the build has
-/// HTTP/3 (it rejects a mask naming it otherwise). The probe also sets the
-/// mask: HTTP/3 stays on session-wide only for `Http3`.
+/// HTTP/3 (it rejects a mask naming it otherwise). The session mask keeps
+/// HTTP/2 only: HTTP/3 is per request (`Prepared::h3`), so a penalized
+/// origin stays on TCP under `Http3` too.
 fn enable_protocols(h: Hinternet, pref: HttpVersionPref) -> bool {
     use wh::{WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL as ENABLE, WINHTTP_PROTOCOL_FLAG_HTTP2 as H2};
     if pref == HttpVersionPref::Http1 {
         return false;
     }
     let h3 = ffi::set_option(h, ENABLE, &(H2 | wh::WINHTTP_PROTOCOL_FLAG_HTTP3)).is_ok();
-    if !h3 || pref != HttpVersionPref::Http3 {
-        ffi::tune(h, ENABLE, H2);
-    }
+    ffi::tune(h, ENABLE, H2);
     h3
 }
 

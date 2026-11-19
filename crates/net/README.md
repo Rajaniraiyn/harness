@@ -48,8 +48,10 @@ WebSocket scheme / close-code rules, and the `NetError` taxonomy
 
 `Auto` uses QUIC only for origins known to support it, so UDP-hostile
 networks never pay a handshake timeout (a caller that knows its server
-speaks HTTP/3 uses `Http3`). Known = `Alt-Svc`, stored where the OS
-already keeps it:
+speaks HTTP/3 uses `Http3`, which treats every origin as advertising it).
+Under both, an origin whose QUIC attempt fell back to TCP on this network
+stays on TCP until its penalty ends or the network changes. Known =
+`Alt-Svc`, stored where the OS already keeps it:
 
 | OS | Who remembers `Alt-Svc: h3` | Persisted with `alt_svc_dir` |
 |---|---|---|
