@@ -117,18 +117,6 @@ fn continuation(prompt: &str, out: &mut String) {
     }
 }
 
-/// Longest grapheme prefix of `s` that fits in `cols`.
-fn fit(s: &str, cols: usize) -> &str {
-    let mut used = 0;
-    for (i, g) in s.grapheme_indices(true) {
-        used += display::grapheme_cols(g);
-        if used > cols {
-            return &s[..i];
-        }
-    }
-    s
-}
-
 /// How much of the frame a change needs repainted. Ordered, so merging pending
 /// changes keeps the larger.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -144,8 +132,8 @@ pub(crate) enum Repaint {
 #[derive(Debug)]
 pub(crate) struct Painter {
     prompt: String,
+    /// One ASCII byte per visible prompt column.
     cont: String,
-    prompt_cols: usize,
     placeholder: Option<String>,
     max_rows: usize,
     caps: Caps,
@@ -171,7 +159,6 @@ impl Painter {
         Self {
             prompt: String::new(),
             cont: String::new(),
-            prompt_cols: 0,
             placeholder: None,
             max_rows: DEFAULT_MAX_ROWS,
             caps: Caps::PLAIN,
@@ -196,14 +183,12 @@ impl Painter {
         self.max_rows = rows.max(1);
     }
 
-    /// Start a session at the terminal cursor's row. The prompt's gutter and width
-    /// are only recomputed when the prompt changes.
+    /// Start a session at the terminal cursor's row.
     pub(crate) fn begin(&mut self, prompt: &str, caps: Caps, (width, height): (usize, usize)) {
         if self.prompt != prompt {
             self.prompt.clear();
             self.prompt.push_str(prompt);
             continuation(prompt, &mut self.cont);
-            self.prompt_cols = display::prompt_cols(prompt);
         }
         self.caps = caps;
         self.width = width.max(1);
@@ -257,8 +242,7 @@ impl Painter {
     fn measure(&mut self, line: &mut LineBuf) -> (usize, Pos) {
         let unchanged = line.take_unchanged();
         let text = line.text();
-        let (width, prompt_cols, cont_cols) = (self.width, self.prompt_cols, self.cont.len());
-        let prefix = |row: usize| if row == 0 { prompt_cols } else { cont_cols };
+        let (width, prefix) = (self.width, self.cont.len());
 
         let total = memchr::memchr_iter(b'\n', text.as_bytes()).count() + 1;
         let cached = self.rows.len();
@@ -270,12 +254,12 @@ impl Painter {
             std::iter::repeat_n(Pos::ORIGIN, edited),
         );
         for (i, body) in text.split('\n').enumerate().skip(head).take(edited) {
-            self.rows[i] = layout(prefix(i), body, width);
+            self.rows[i] = layout(prefix, body, width);
         }
 
         let crow = line.cursor_row();
         let start = buffer::line_start(text, line.cursor);
-        (crow, layout(prefix(crow), &text[start..line.cursor], width))
+        (crow, layout(prefix, &text[start..line.cursor], width))
     }
 
     /// Screen rows taken by buffer rows `from..to`.
@@ -347,8 +331,8 @@ impl Painter {
                 f.push_str(&self.prompt);
                 let hint = text.is_empty() && !self.done;
                 if let Some(ph) = self.placeholder.as_deref().filter(|_| hint) {
-                    let room = self.width - 1 - self.prompt_cols % self.width;
-                    let ph = fit(ph, room);
+                    let room = self.width - 1 - self.cont.len() % self.width;
+                    let ph = &ph[..display::col_to_offset(ph, room)];
                     if !ph.is_empty() {
                         let _ = write!(f, "{PLACEHOLDER}{ph}{RESET}");
                     }
@@ -519,6 +503,8 @@ mod tests {
     fn continuation_gutter() {
         assert_eq!(gutter("> "), ". ");
         assert_eq!(gutter("\x1b[1m>>\x1b[0m "), ".. ");
+        assert_eq!(gutter("\x1b]0;title\x07$ "), ". ");
+        assert_eq!(gutter("\x1b]8;;http://x\x1b\\ln\x1b]8;;\x1b\\ "), ".. ");
         assert_eq!(gutter("你 "), ".. ");
     }
 
@@ -671,10 +657,10 @@ mod tests {
         let mut line = LineBuf::new("ab\ncd", 0);
         frame(&mut p, &mut line, Repaint::Full);
         p.begin("> ", Caps::PLAIN, (80, 24));
-        assert_eq!((p.cont.as_str(), p.prompt_cols), (". ", 2));
+        assert_eq!(p.cont, ". ");
         assert!(p.rows.is_empty(), "rows are per session");
         p.begin("$$$ ", Caps::PLAIN, (80, 24));
-        assert_eq!((p.cont.as_str(), p.prompt_cols), ("... ", 4));
+        assert_eq!(p.cont, "... ");
     }
 
     #[test]

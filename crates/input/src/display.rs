@@ -52,11 +52,6 @@ pub(crate) fn visible(s: &str, out: &mut String) {
     }
 }
 
-/// Columns of a prompt that may carry SGR/CSI or OSC escapes (zero-width).
-pub(crate) fn prompt_cols(s: &str) -> usize {
-    cols(&strip_escapes(s))
-}
-
 /// `s` without `ESC [ … final` and `ESC ] … (BEL | ESC \)` sequences.
 pub(crate) fn strip_escapes(s: &str) -> std::borrow::Cow<'_, str> {
     if !s.contains('\x1b') {
@@ -192,13 +187,6 @@ mod tests {
             assert!(!v.chars().any(char::is_control), "{v:?}");
             assert_eq!(cols(&v), cols(s), "{s:?}");
         }
-    }
-
-    #[test]
-    fn prompt_escapes_are_zero_width() {
-        assert_eq!(prompt_cols("\x1b[1;32m> \x1b[0m"), 2);
-        assert_eq!(prompt_cols("\x1b]0;title\x07$ "), 2);
-        assert_eq!(prompt_cols("\x1b]8;;http://x\x1b\\ln\x1b]8;;\x1b\\ "), 3);
     }
 
     #[test]
