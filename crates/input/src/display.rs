@@ -153,15 +153,14 @@ pub(crate) fn col_to_offset(line: &str, target_col: usize) -> usize {
     if plain_ascii(line) {
         return target_col.min(line.len());
     }
-    let mut col = 0usize;
-    for (i, g) in line.grapheme_indices(true) {
-        let w = grapheme_cols(g);
-        if col + w > target_col {
-            return i;
-        }
-        col += w;
-    }
-    line.len()
+    // The first grapheme that ends past the column.
+    line.grapheme_indices(true)
+        .scan(0, |col, (i, g)| {
+            *col += grapheme_cols(g);
+            Some((i, *col))
+        })
+        .find(|&(_, end)| end > target_col)
+        .map_or(line.len(), |(i, _)| i)
 }
 
 #[cfg(test)]

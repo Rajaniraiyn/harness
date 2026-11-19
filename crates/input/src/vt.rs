@@ -186,20 +186,15 @@ fn codepoint_key(cp: u32, mods: Mods) -> Option<KeyEvent> {
 /// xterm modifier parameter: `1 + bits` (Shift=1, Alt=2, Ctrl=4, Meta/Super=8).
 pub(crate) fn mods_from_param(param: u32) -> Mods {
     let bits = param.saturating_sub(1);
-    let mut m = Mods::NONE;
-    if bits & 1 != 0 {
-        m |= Mods::SHIFT;
-    }
-    if bits & 2 != 0 {
-        m |= Mods::ALT;
-    }
-    if bits & 4 != 0 {
-        m |= Mods::CTRL;
-    }
-    if bits & 8 != 0 {
-        m |= Mods::SUPER;
-    }
-    m
+    Mods::from_flags(
+        bits,
+        [
+            (1, Mods::SHIFT),
+            (2, Mods::ALT),
+            (4, Mods::CTRL),
+            (8, Mods::SUPER),
+        ],
+    )
 }
 
 /// Body of a bracketed paste, up to `CSI 201 ~`. Blocks: the host has promised the

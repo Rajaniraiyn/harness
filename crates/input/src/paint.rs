@@ -172,16 +172,17 @@ fn row_start(prefix: usize, body: &str, width: usize, k: usize) -> usize {
 /// boundary after a row filled to the margin shows on the next row, so the
 /// cursor stops before that row's last cell, as hosts' editors do.
 fn offset_at(prefix: usize, body: &str, width: usize, t: Pos) -> usize {
-    let mut best = None;
-    for (i, p) in cells(prefix, body, width) {
-        if p.row > t.row {
-            return best.unwrap_or(i);
-        }
-        if p.row == t.row && (best.is_none() || p.col <= t.col) {
-            best = Some(i);
-        }
+    let mut from_row = cells(prefix, body, width).skip_while(|&(_, p)| p.row < t.row);
+    let Some((first, p)) = from_row.next() else {
+        return body.len();
+    };
+    if p.row > t.row {
+        return first;
     }
-    best.unwrap_or(body.len())
+    from_row
+        .take_while(|&(_, p)| p.row == t.row && p.col <= t.col)
+        .last()
+        .map_or(first, |(i, _)| i)
 }
 
 /// Same-width gutter for continuation rows: prompt graphemes → `.`, whitespace kept.
@@ -363,8 +364,9 @@ impl Painter {
             std::iter::repeat_n(Pos::ORIGIN, edited),
         );
         let mut buf = std::mem::take(&mut self.row_buf);
-        for (i, r) in row_ranges(text).enumerate().skip(head).take(edited) {
-            self.rows[i] = layout(prefix, painted(line, r, &mut buf), width);
+        let rows = &mut self.rows[head..head + edited];
+        for (end, r) in rows.iter_mut().zip(buffer::row_ranges(text).skip(head)) {
+            *end = layout(prefix, painted(line, r, &mut buf), width);
         }
         let r = buffer::line_start(text, line.cursor)..buffer::line_end(text, line.cursor);
         let at = to_painted(line, r.clone(), line.cursor);
@@ -395,41 +397,34 @@ impl Painter {
     /// the run's goal column (see `goal`). `false` when already on the first /
     /// last screen row.
     pub(crate) fn move_rows(&mut self, line: &mut LineBuf, n: usize, dir: Dir) -> bool {
-        let (mut crow, cpos) = self.measure(line);
+        let (crow, cpos) = self.measure(line);
         let col = match self.goal {
             Some((at, col)) if at == line.cursor => col,
             _ => cpos.col,
         };
-        let mut srow = cpos.row;
-        let mut moved = false;
-        for _ in 0..n {
-            match dir {
-                Dir::Up if srow > 0 => srow -= 1,
-                Dir::Up if crow > 0 => {
-                    crow -= 1;
-                    srow = self.rows[crow].row;
-                }
-                Dir::Down if srow < self.rows[crow].row => srow += 1,
-                Dir::Down if crow + 1 < self.rows.len() => {
-                    crow += 1;
-                    srow = 0;
-                }
-                _ => break,
-            }
-            moved = true;
-        }
-        if moved {
-            let r = buffer::row_range(line.text(), crow);
-            let mut buf = std::mem::take(&mut self.row_buf);
-            let body = painted(line, r.clone(), &mut buf);
-            let t = Pos { row: srow, col };
-            let at = offset_at(self.cont.len(), body, self.width, t);
-            let pos = to_buffer(line, r, at);
-            self.row_buf = buf;
-            line.set_cursor(pos);
-            self.goal = Some((line.cursor, col));
-        }
-        moved
+        // One screen row on in `dir`, as (buffer row, screen row within it).
+        let rows = &self.rows;
+        let step = |&(crow, srow): &(usize, usize)| match dir {
+            Dir::Up if srow > 0 => Some((crow, srow - 1)),
+            Dir::Up if crow > 0 => Some((crow - 1, rows[crow - 1].row)),
+            Dir::Down if srow < rows[crow].row => Some((crow, srow + 1)),
+            Dir::Down if crow + 1 < rows.len() => Some((crow + 1, 0)),
+            _ => None,
+        };
+        let steps = std::iter::successors(Some((crow, cpos.row)), step);
+        let Some((crow, srow)) = steps.skip(1).take(n).last() else {
+            return false;
+        };
+        let r = buffer::row_range(line.text(), crow);
+        let mut buf = std::mem::take(&mut self.row_buf);
+        let body = painted(line, r.clone(), &mut buf);
+        let t = Pos { row: srow, col };
+        let at = offset_at(self.cont.len(), body, self.width, t);
+        let pos = to_buffer(line, r, at);
+        self.row_buf = buf;
+        line.set_cursor(pos);
+        self.goal = Some((line.cursor, col));
+        true
     }
 
     /// Repaint as much as `repaint` asks; a cursor-only repaint becomes a full one
@@ -466,19 +461,16 @@ impl Painter {
         f.push_str("\r\x1b[J");
 
         let mut gutter_shown = false;
-        let mut to = 0usize;
-        for (i, r) in row_ranges(text).enumerate() {
+        // The buffer rows in the window, each covering screen rows `from..to`.
+        let shown = buffer::row_ranges(text)
+            .zip(spans(&self.rows))
+            .enumerate()
+            .skip_while(|(_, (_, s))| s.end <= wtop)
+            .take_while(|(_, (_, s))| s.start < wend);
+        for (i, (r, span)) in shown {
+            let (from, to) = (span.start, span.end);
             let row_end = self.rows[i];
             let n = row_end.rows();
-            // This buffer row covers screen rows `from..to`.
-            let from = to;
-            to += n;
-            if to <= wtop {
-                continue;
-            }
-            if from >= wend {
-                break;
-            }
             let body = painted(line, r.clone(), &mut buf);
             // Its screen rows `k0..k1` are inside the window.
             let k0 = wtop.saturating_sub(from);
@@ -571,7 +563,7 @@ impl Painter {
                 f.push(' ');
                 room -= 1;
             }
-            room -= push_marked(f, &item.label, &item.label_marks, room, "");
+            room -= push_marked(f, &item.label, item.label_marks.iter().copied(), room, "");
             if !item.detail.is_empty() && room > 2 {
                 f.push_str("  ");
                 f.push_str(DIM);
@@ -669,11 +661,11 @@ impl Painter {
         // The text drawn at the window's top-left, from the old layout: buffer
         // row `ti`, byte `off` (its last painted frame is still on screen).
         let prefix = self.cont.len();
-        let (mut ti, mut from) = (0, 0);
-        while ti + 1 < self.rows.len() && from + self.rows[ti].rows() <= self.wtop {
-            from += self.rows[ti].rows();
-            ti += 1;
-        }
+        let last = self.rows.len().saturating_sub(1);
+        let (ti, from) = spans(&self.rows)
+            .enumerate()
+            .find(|(i, s)| s.end > self.wtop || *i == last)
+            .map_or((0, 0), |(i, s)| (i, s.start));
         let r = buffer::row_range(line.text(), ti);
         let mut buf = std::mem::take(&mut self.row_buf);
         let off = row_start(
@@ -702,13 +694,13 @@ impl Painter {
     }
 }
 
-/// Byte ranges of the rows of `text` (without their `\n`).
-fn row_ranges(text: &str) -> impl Iterator<Item = Range<usize>> + '_ {
-    let mut start = 0;
-    text.split('\n').map(move |row| {
-        let r = start..start + row.len();
-        start = r.end + 1;
-        r
+/// Screen rows each buffer row covers, given where each ends (`rows`),
+/// counted from the top of buffer row 0.
+fn spans(rows: &[Pos]) -> impl Iterator<Item = Range<usize>> + '_ {
+    rows.iter().scan(0, |top, end| {
+        let r = *top..*top + end.rows();
+        *top = r.end;
+        Some(r)
     })
 }
 
@@ -805,9 +797,15 @@ fn paint_run(
 /// Append `text`, display-safe, within `room` columns, graphemes starting at a
 /// byte in `marks` in bold (then `restore`, to resume a dim run: bold and dim
 /// share SGR 22). Returns the columns used.
-fn push_marked(f: &mut String, text: &str, marks: &[usize], room: usize, restore: &str) -> usize {
+fn push_marked(
+    f: &mut String,
+    text: &str,
+    marks: impl IntoIterator<Item = usize>,
+    room: usize,
+    restore: &str,
+) -> usize {
     let mut used = 0;
-    let mut marks = marks.iter().copied().peekable();
+    let mut marks = marks.into_iter().peekable();
     for (i, g) in text.grapheme_indices(true) {
         let w = display::grapheme_cols(g);
         if used + w > room {
@@ -833,31 +831,24 @@ fn push_marked(f: &mut String, text: &str, marks: &[usize], room: usize, restore
 fn push_tail(f: &mut String, text: &str, marks: &[usize], room: usize) -> usize {
     let cols = display::cols(text);
     if cols <= room {
-        return push_marked(f, text, marks, room, DIM);
+        return push_marked(f, text, marks.iter().copied(), room, DIM);
     }
     if room == 0 {
         return 0;
     }
-    let mut cut = cols + 1 - room;
-    let mut skip = text.len();
-    for (i, g) in text.grapheme_indices(true) {
-        if cut == 0 || cut > cols {
-            skip = i;
-            break;
-        }
-        cut = cut.saturating_sub(display::grapheme_cols(g));
-        if cut == 0 {
-            skip = i + g.len();
-            break;
-        }
-    }
+    // Whole graphemes off the start until the rest fits after the `…`.
+    let cut = cols + 1 - room;
+    let skip = text
+        .grapheme_indices(true)
+        .scan(0, |dropped, (i, g)| {
+            *dropped += display::grapheme_cols(g);
+            Some((*dropped, i + g.len()))
+        })
+        .find(|&(dropped, _)| dropped >= cut)
+        .map_or(text.len(), |(_, end)| end);
     f.push('…');
-    let shifted: Vec<usize> = marks
-        .iter()
-        .filter(|&&m| m >= skip)
-        .map(|m| m - skip)
-        .collect();
-    1 + push_marked(f, &text[skip..], &shifted, room - 1, DIM)
+    let shifted = marks.iter().filter(|&&m| m >= skip).map(|m| m - skip);
+    1 + push_marked(f, &text[skip..], shifted, room - 1, DIM)
 }
 
 #[cfg(any(test, kani))]
@@ -1096,14 +1087,14 @@ mod tests {
         assert_eq!(push_tail(&mut f, "very/long/folder/", &[], 8), 8);
         assert_eq!(f, "…folder/", "the nearest folders kept");
         f.clear();
-        assert_eq!(push_marked(&mut f, "main.rs", &[0, 3], 4, ""), 4);
+        assert_eq!(push_marked(&mut f, "main.rs", [0, 3], 4, ""), 4);
         assert_eq!(
             f, "\x1b[1mm\x1b[22mai\x1b[1mn\x1b[22m",
             "clipped at the room"
         );
         f.clear();
         assert_eq!(
-            push_marked(&mut f, "a\tb", &[], 10, ""),
+            push_marked(&mut f, "a\tb", [], 10, ""),
             6,
             "tab shown as spaces"
         );

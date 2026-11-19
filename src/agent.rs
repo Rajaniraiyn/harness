@@ -108,7 +108,6 @@ struct Mentions {
     /// The background load, until its result is first needed.
     loading: Option<rt::JoinHandle<Option<find::Files>>>,
     files: Option<find::Files>,
-    marks: Vec<usize>,
 }
 
 impl Mentions {
@@ -124,7 +123,6 @@ impl Mentions {
             rt: Some(rt),
             loading: Some(loading),
             files: None,
-            marks: Vec::new(),
         }
     }
 
@@ -134,7 +132,6 @@ impl Mentions {
             rt: None,
             loading: None,
             files: None,
-            marks: Vec::new(),
         }
     }
 
@@ -187,38 +184,40 @@ fn mention_text(path: &str, quote: &str) -> String {
 }
 
 impl Helper for Mentions {
-    fn suggest(&mut self, line: &str, cursor: usize, out: &mut Vec<Suggestion>) -> Option<usize> {
+    fn suggest(
+        &mut self,
+        line: &str,
+        cursor: usize,
+    ) -> Option<(usize, impl Iterator<Item = Suggestion>)> {
         let (start, query, quoted) = mention(&line[..cursor])?;
-        let mut marks = std::mem::take(&mut self.marks);
+        let quote = if quoted { "\"" } else { "" };
         let files = self.files()?;
         if query.is_empty() {
             // A new mention: pick up files git added or removed since.
             files.refresh();
         }
         files.search(query, MENTION_LIMIT);
-        let hits: Vec<String> = files
-            .hits()
-            .filter(|p| !p.contains('"'))
-            .map(str::to_owned)
-            .collect();
-        for path in hits {
-            let base = path.trim_end_matches('/').rfind('/').map_or(0, |i| i + 1);
-            let (folder, name) = path.split_at(base);
-            files.positions(query, &path, &mut marks);
-            let (in_folder, in_name): (Vec<usize>, Vec<usize>) =
-                marks.iter().partition(|&&m| m < base);
-            let in_name = in_name.into_iter().map(|m| m - base).collect();
-            let mut s = Suggestion::new(mention_text(&path, if quoted { "\"" } else { "" }))
-                .label(name)
-                .detail(folder)
-                .marks(in_name, in_folder);
-            if !path.ends_with('/') {
-                s = s.token(format!("@{name}"));
-            }
-            out.push(s);
-        }
-        self.marks = marks;
-        Some(start)
+        let hits = files.marked_hits(query).filter(|(p, _)| !p.contains('"'));
+        Some((
+            start,
+            hits.map(move |(path, mut marks)| {
+                let base = path.trim_end_matches('/').rfind('/').map_or(0, |i| i + 1);
+                let (folder, name) = path.split_at(base);
+                // Offsets ascend: the name's follow the folder's.
+                let in_name = marks.split_off(marks.partition_point(|&m| m < base));
+                // Collected in place: no new allocation.
+                let in_name = in_name.into_iter().map(|m| m - base).collect();
+                let s = Suggestion::new(mention_text(path, quote))
+                    .label(name)
+                    .detail(folder)
+                    .marks(in_name, marks);
+                if path.ends_with('/') {
+                    s
+                } else {
+                    s.token(format!("@{name}"))
+                }
+            }),
+        ))
     }
 
     fn accepted(&mut self, s: &Suggestion) {

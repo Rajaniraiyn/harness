@@ -181,10 +181,13 @@ impl Files {
     /// each folder once.
     fn index_entries(&mut self) {
         let mut prev = "";
-        let mut start = 0usize;
-        for path in self.paths.split('\0') {
+        let with_starts = self.paths.split('\0').scan(0, |start, path| {
+            let at = *start;
+            *start += path.len() + 1;
+            Some((at, path))
+        });
+        for (start, path) in with_starts {
             if path.is_empty() || path.len() > usize::from(u16::MAX) {
-                start += path.len() + 1;
                 continue;
             }
             for (i, _) in path.match_indices('/') {
@@ -195,7 +198,6 @@ impl Files {
             }
             self.entries.push(entry(start, path));
             prev = path;
-            start += path.len() + 1;
         }
     }
 
@@ -222,11 +224,10 @@ impl Files {
         let mut top = std::mem::take(&mut self.top);
         top.clear();
         if query.is_empty() {
-            let shallow = (0..self.entries.len() as u32).filter(|&i| {
-                let p = self.path_of(self.entries[i as usize]);
-                !p.trim_end_matches('/').contains('/')
-            });
-            top.extend(shallow.take(limit).map(|i| (0, i)));
+            let shallow = (0..)
+                .zip(&self.entries)
+                .filter(|&(_, &e)| !self.path_of(e).trim_end_matches('/').contains('/'));
+            top.extend(shallow.take(limit).map(|(i, _)| (0, i)));
             self.top = top;
             return;
         }
@@ -241,23 +242,23 @@ impl Files {
         // the query only grew), then rescore the best few exactly.
         let screen = score::Query::screen(query);
         let narrow = !self.last.is_empty() && query.starts_with(self.last.as_str());
-        let mut matched = std::mem::take(&mut self.matched);
+        let matched = std::mem::take(&mut self.matched);
         let mut next = Vec::with_capacity(if narrow { matched.len() } else { 0 });
         let mut pool = Vec::new();
         let wide = limit.saturating_mul(RESCORE_PER_HIT);
         let mut scratch = std::mem::take(&mut self.scratch);
-        let ids: Box<dyn Iterator<Item = u32>> = if narrow {
-            Box::new(matched.iter().copied())
-        } else {
-            Box::new(0..self.entries.len() as u32)
-        };
-        for id in ids {
+        let visit = |id: u32| {
             let e = self.entries[id as usize];
             let path = self.path_of(e);
             if let Some(s) = screen.score(path, usize::from(e.base), e.mask, &mut scratch, None) {
                 next.push(id);
                 keep(&mut pool, &self.entries, s, id, wide);
             }
+        };
+        if narrow {
+            matched.iter().copied().for_each(visit);
+        } else {
+            (0..self.entries.len() as u32).for_each(visit);
         }
         let q = score::Query::new(query);
         for &(_, id) in &pool {
@@ -272,7 +273,6 @@ impl Files {
             keep(&mut self.top, &self.entries, s, id, limit);
         }
         self.scratch = scratch;
-        matched.clear();
         self.matched = next;
         self.last.clear();
         self.last.push_str(query);
@@ -290,9 +290,43 @@ impl Files {
             .map(|&(_, id)| self.path_of(self.entries[id as usize]))
     }
 
+    /// [`Files::hits`], each with the byte offsets of the characters `query`
+    /// (the query searched) matches, as [`Files::positions`] gives them.
+    pub fn marked_hits<'a>(
+        &'a mut self,
+        query: &str,
+    ) -> impl Iterator<Item = (&'a str, Vec<usize>)> {
+        let q = score::Query::new(query);
+        let Self {
+            top,
+            entries,
+            paths,
+            scratch,
+            ..
+        } = self;
+        let (entries, paths) = (&*entries, paths.as_str());
+        top.iter().map(move |&(_, id)| {
+            let e = entries[id as usize];
+            let path = e.path(paths);
+            let mut pos = Vec::new();
+            if q.score(path, usize::from(e.base), e.mask, scratch, Some(&mut pos))
+                .is_none()
+            {
+                pos.clear();
+            }
+            (path, pos)
+        })
+    }
+
     fn path_of(&self, e: Entry) -> &str {
-        let start = e.start as usize;
-        &self.paths[start..start + usize::from(e.len)]
+        e.path(&self.paths)
+    }
+}
+
+impl Entry {
+    fn path(self, paths: &str) -> &str {
+        let start = self.start as usize;
+        &paths[start..start + usize::from(self.len)]
     }
 }
 
@@ -406,6 +440,9 @@ mod tests {
         let mut pos = Vec::new();
         f.positions("nmd", "c/notes.md", &mut pos);
         assert_eq!(pos, [2, 8, 9]);
+        f.search("nmd", 1);
+        let marked: Vec<_> = f.marked_hits("nmd").collect();
+        assert_eq!(marked, [("c/notes.md", pos.clone())], "same as `positions`");
         f.positions("zz", "c/notes.md", &mut pos);
         assert_eq!(pos.len(), 0, "no match, no positions");
     }

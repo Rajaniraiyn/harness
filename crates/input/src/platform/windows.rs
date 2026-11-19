@@ -442,31 +442,38 @@ impl Term {
 
     /// A key record the host serialized (win32-input-mode).
     fn record_key(&mut self, k: Win32Key) {
-        // Alt+Numpad composition delivers its character on the Alt key-up.
-        let alt_compose = !k.down && k.vk == VK_MENU && k.unit != 0;
-        if !k.down && !alt_compose {
-            return;
-        }
-        let Joined::Unit(ch) = join_utf16(&mut self.high, k.unit) else {
+        let Some((ch, repeat)) = self.typed(k) else {
             return;
         };
-        let repeat = usize::from(k.repeat.clamp(1, 64));
         if k.vk == 0 {
             // No key behind it: text the host synthesized (a remote
             // terminal's bytes, a paste), itself VT.
-            if let Some(c) = ch {
-                let mut utf8 = [0; 4];
-                let bytes = c.encode_utf8(&mut utf8).as_bytes();
-                for _ in 0..repeat {
-                    self.chars.extend(bytes);
-                }
-            }
-            return;
-        }
-        let key = if alt_compose {
-            ch.map(|c| KeyEvent::plain(KeyCode::Char(c)))
+            push_text(&mut self.chars, ch, repeat);
         } else {
+            self.queue_key(k, ch, repeat);
+        }
+    }
+
+    /// The character a key record types (joined across surrogate halves)
+    /// and how many times; `None` for a record that types nothing: key-ups,
+    /// except the Alt key-up that delivers an Alt+Numpad composition.
+    fn typed(&mut self, k: Win32Key) -> Option<(Option<char>, usize)> {
+        if !(k.down || k.vk == VK_MENU && k.unit != 0) {
+            return None;
+        }
+        let Joined::Unit(ch) = join_utf16(&mut self.high, k.unit) else {
+            return None;
+        };
+        Some((ch, usize::from(k.repeat.clamp(1, 64))))
+    }
+
+    /// Queue the key a record stands for, `repeat` times.
+    fn queue_key(&mut self, k: Win32Key, ch: Option<char>, repeat: usize) {
+        let key = if k.down {
             key_from_record(k.vk, ch, k.state)
+        } else {
+            // Alt+Numpad: the composed character alone.
+            ch.map(|c| KeyEvent::plain(KeyCode::Char(c)))
         };
         if let Some(key) = key {
             self.queue
@@ -525,38 +532,23 @@ impl Term {
             KEY_EVENT => {
                 // SAFETY: `EventType == KEY_EVENT` selects the `KeyEvent` member.
                 let k = unsafe { rec.Event.KeyEvent };
-                // SAFETY: the W API fills the `UnicodeChar` member.
-                let unit = unsafe { k.uChar.UnicodeChar };
-                // Alt+Numpad composition delivers its character on the Alt key-up.
-                let alt_compose = k.bKeyDown == 0 && k.wVirtualKeyCode == VK_MENU && unit != 0;
-                if k.bKeyDown == 0 && !alt_compose {
-                    return;
-                }
-                let Joined::Unit(ch) = join_utf16(&mut self.high, unit) else {
+                let k = Win32Key {
+                    vk: k.wVirtualKeyCode,
+                    // SAFETY: the W API fills the `UnicodeChar` member.
+                    unit: unsafe { k.uChar.UnicodeChar },
+                    down: k.bKeyDown != 0,
+                    state: k.dwControlKeyState,
+                    repeat: k.wRepeatCount,
+                };
+                let Some((ch, repeat)) = self.typed(k) else {
                     return;
                 };
                 if self.vt {
                     // The remote terminal's bytes; keys without a character
                     // (bare modifiers) carry nothing.
-                    if let Some(c) = ch {
-                        let repeat = usize::from(k.wRepeatCount.clamp(1, 64));
-                        let mut utf8 = [0; 4];
-                        let bytes = c.encode_utf8(&mut utf8).as_bytes();
-                        for _ in 0..repeat {
-                            self.bytes.extend(bytes);
-                        }
-                    }
-                    return;
-                }
-                let key = if alt_compose {
-                    ch.map(|c| KeyEvent::plain(KeyCode::Char(c)))
+                    push_text(&mut self.bytes, ch, repeat);
                 } else {
-                    key_from_record(k.wVirtualKeyCode, ch, k.dwControlKeyState)
-                };
-                if let Some(key) = key {
-                    let repeat = usize::from(k.wRepeatCount.clamp(1, 64));
-                    let keys = std::iter::repeat_n(key, repeat).map(Event::Key);
-                    self.queue.extend(keys);
+                    self.queue_key(k, ch, repeat);
                 }
             }
             WINDOW_BUFFER_SIZE_EVENT if !matches!(self.queue.back(), Some(Event::Resize)) => {
@@ -584,6 +576,17 @@ impl Term {
         self.wide.clear();
         self.wide.extend(s.encode_utf16());
         write_console(self.hout.0, &self.wide)
+    }
+}
+
+/// Append `ch`, UTF-8, `repeat` times: a record's text as terminal bytes.
+fn push_text(to: &mut Pending, ch: Option<char>, repeat: usize) {
+    if let Some(c) = ch {
+        let mut utf8 = [0; 4];
+        let bytes = c.encode_utf8(&mut utf8).as_bytes();
+        for _ in 0..repeat {
+            to.extend(bytes);
+        }
     }
 }
 
@@ -656,18 +659,15 @@ const VK_SCROLL: u16 = 0x91;
 /// One key-down record → key. Pure: `vk` virtual key, `ch` its (joined) character,
 /// `state` the `dwControlKeyState` bits.
 fn key_from_record(vk: u16, ch: Option<char>, state: u32) -> Option<KeyEvent> {
-    let alt = state & (LEFT_ALT_PRESSED | RIGHT_ALT_PRESSED) != 0;
-    let ctrl = state & (LEFT_CTRL_PRESSED | RIGHT_CTRL_PRESSED) != 0;
-    let mut mods = Mods::NONE;
-    if state & SHIFT_PRESSED != 0 {
-        mods |= Mods::SHIFT;
-    }
-    if alt {
-        mods |= Mods::ALT;
-    }
-    if ctrl {
-        mods |= Mods::CTRL;
-    }
+    const MODS: [(u32, Mods); 3] = [
+        (SHIFT_PRESSED, Mods::SHIFT),
+        (LEFT_ALT_PRESSED | RIGHT_ALT_PRESSED, Mods::ALT),
+        (LEFT_CTRL_PRESSED | RIGHT_CTRL_PRESSED, Mods::CTRL),
+    ];
+    let mods = Mods::from_flags(state, MODS);
+    // Shift is already applied to a character itself.
+    let char_mods = Mods::from_flags(state & !SHIFT_PRESSED, MODS);
+    let (alt, ctrl) = (mods.contains(Mods::ALT), mods.contains(Mods::CTRL));
     let named = match vk {
         VK_RETURN => Some(KeyCode::Enter),
         VK_TAB => Some(KeyCode::Tab),
@@ -695,13 +695,9 @@ fn key_from_record(vk: u16, ch: Option<char>, state: u32) -> Option<KeyEvent> {
     if let (Some(c), true) = (printable, ctrl && alt) {
         return Some(KeyEvent::plain(KeyCode::Char(c)));
     }
-    // Shift is already applied to the character itself.
-    let char_mods = Mods::NONE
-        | if alt { Mods::ALT } else { Mods::NONE }
-        | if ctrl { Mods::CTRL } else { Mods::NONE };
     if ctrl && (u16::from(b'A')..=u16::from(b'Z')).contains(&vk) {
         let letter = char::from(vk as u8).to_ascii_lowercase();
-        return Some(KeyEvent::new(KeyCode::Char(letter), mods | char_mods));
+        return Some(KeyEvent::new(KeyCode::Char(letter), mods));
     }
     if let Some(c) = printable {
         return Some(KeyEvent::new(KeyCode::Char(c), char_mods));

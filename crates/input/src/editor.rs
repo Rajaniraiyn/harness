@@ -24,15 +24,19 @@ pub trait Helper {
     }
 
     /// Live suggestions shown under the prompt while typing (`@` mentions,
-    /// commands, paths). Push candidates to `out` and return `Some(start)`:
-    /// accepting one replaces `line[start..cursor]` with its
-    /// [`insert`](Suggestion::insert) text. `None` hides the list.
+    /// commands, paths). `Some((start, candidates))`: accepting one replaces
+    /// `line[start..cursor]` with its [`insert`](Suggestion::insert) text.
+    /// `None` (or no candidates) hides the list.
     ///
     /// Called at most once per painted frame and only for the latest input, so
     /// keystrokes typed faster than the screen updates never run a query.
-    fn suggest(&mut self, line: &str, cursor: usize, out: &mut Vec<Suggestion>) -> Option<usize> {
-        let _ = (line, cursor, out);
-        None
+    fn suggest(
+        &mut self,
+        line: &str,
+        cursor: usize,
+    ) -> Option<(usize, impl Iterator<Item = Suggestion>)> {
+        let _ = (line, cursor);
+        None::<(usize, std::iter::Empty<Suggestion>)>
     }
 
     /// A suggestion was accepted into the line (e.g. to rank it higher next time).
@@ -400,14 +404,15 @@ impl<H: Helper> Editor<H> {
         let was_open = menu.is_open();
         menu.close();
         // Right after a token the mention is complete: nothing to suggest.
-        if !self.dismissed && !line.token_ends_at(line.cursor) {
-            let text = line.text();
-            match self.helper.suggest(text, line.cursor, &mut menu.items) {
-                Some(start) if start <= line.cursor && text.is_char_boundary(start) => {
-                    menu.start = start;
-                }
-                _ => menu.items.clear(),
-            }
+        let text = line.text();
+        if !self.dismissed
+            && !line.token_ends_at(line.cursor)
+            && let Some((start, items)) = self.helper.suggest(text, line.cursor)
+            && start <= line.cursor
+            && text.is_char_boundary(start)
+        {
+            menu.start = start;
+            menu.items.extend(items);
         }
         was_open || menu.is_open()
     }
@@ -534,12 +539,12 @@ fn cooked_line(prompt: &str) -> io::Result<Option<String>> {
     if io::stdin().lock().read_until(b'\n', &mut buf)? == 0 {
         return Ok(None);
     }
-    if buf.last() == Some(&b'\n') {
-        buf.pop();
-        if buf.last() == Some(&b'\r') {
-            buf.pop();
-        }
-    }
+    let ending = match buf[..] {
+        [.., b'\r', b'\n'] => 2,
+        [.., b'\n'] => 1,
+        _ => 0,
+    };
+    buf.truncate(buf.len() - ending);
     Ok(Some(String::from_utf8(buf).unwrap_or_else(|e| {
         String::from_utf8_lossy(e.as_bytes()).into_owned()
     })))
@@ -561,22 +566,21 @@ mod tests {
             &mut self,
             line: &str,
             cursor: usize,
-            out: &mut Vec<Suggestion>,
-        ) -> Option<usize> {
+        ) -> Option<(usize, impl Iterator<Item = Suggestion>)> {
             let word = line[..cursor].rsplit(' ').next()?;
             let query = word.strip_prefix('@')?;
-            for p in ["src/", "src/lib.rs", "src/main.rs", "README.md"] {
-                if p.starts_with(query) && p != query {
-                    let s = if p.ends_with('/') {
+            let hits = ["src/", "src/lib.rs", "src/main.rs", "README.md"]
+                .into_iter()
+                .filter(move |p| p.starts_with(query) && *p != query)
+                .map(|p| {
+                    if p.ends_with('/') {
                         Suggestion::new(format!("@{p}"))
                     } else {
                         let name = p.rsplit('/').next().unwrap_or(p);
                         Suggestion::new(format!("@{p} ")).token(format!("@{name}"))
-                    };
-                    out.push(s);
-                }
-            }
-            Some(cursor - word.len())
+                    }
+                });
+            Some((cursor - word.len(), hits))
         }
 
         fn accepted(&mut self, s: &Suggestion) {
