@@ -295,12 +295,19 @@ impl Driver {
         key
     }
 
-    /// Point a pending entry at a new waker.
-    fn set_waker(&self, shard: usize, key: Key, mut waker: Waker) {
-        if let Some(e) = self.shard(shard).timers.get_mut(&key) {
+    /// Point a pending entry at a new waker. `false` if [`fire`](Self::fire)
+    /// already took the entry (its deadline passed), so `waker` was not stored.
+    #[must_use]
+    fn set_waker(&self, shard: usize, key: Key, mut waker: Waker) -> bool {
+        let found = if let Some(e) = self.shard(shard).timers.get_mut(&key) {
             std::mem::swap(&mut e.0, &mut waker);
-        }
-        // The old waker drops here, outside the lock.
+            true
+        } else {
+            false
+        };
+        // The old (or unstored) waker drops here, outside the lock.
+        drop(waker);
+        found
     }
 
     #[cfg(test)]
@@ -503,8 +510,16 @@ impl Future for Sleep {
                 e.key = e
                     .driver
                     .insert(e.shard, Some(e.key), this.deadline, now, &e.waker);
-            } else if new_waker {
-                e.driver.set_waker(e.shard, e.key, e.waker.clone());
+            } else if new_waker && !e.driver.set_waker(e.shard, e.key, e.waker.clone()) {
+                // Fired after `now` was read, waking the old waker: the
+                // entry's deadline passed. Done, unless pushed back by `reset`.
+                if this.deadline <= e.key.0 {
+                    this.entry = None;
+                    return Poll::Ready(());
+                }
+                e.key = e
+                    .driver
+                    .insert(e.shard, Some(e.key), this.deadline, now, &e.waker);
             }
         } else {
             let driver = &DRIVERS[crate::runtime::current_qos() as usize];
@@ -960,6 +975,54 @@ mod tests {
         });
         rx.recv_timeout(Duration::from_secs(5))
             .expect("re-armed alarm never fired");
+    }
+
+    /// The driver fires an entry between a poll's clock read and its waker
+    /// swap (simulated by removing the entry, as `fire` does): the new waker
+    /// is not stored, so the poll must not return `Pending` on a dead entry.
+    #[test]
+    #[cfg_attr(miri, ignore = "OS timers")]
+    fn new_waker_after_fire_is_not_lost() {
+        let fire = |s: &Sleep| {
+            let e = s.entry.as_ref().expect("entry");
+            e.driver.remove(e.shard, e.key);
+        };
+        let a = Waker::noop();
+        let b = Waker::from(crate::task::ThreadWaker::current());
+        let mut s = sleep(Duration::from_secs(3600));
+        assert!(
+            Pin::new(&mut s)
+                .poll(&mut Context::from_waker(a))
+                .is_pending()
+        );
+        fire(&s);
+        assert!(
+            Pin::new(&mut s)
+                .poll(&mut Context::from_waker(&b))
+                .is_ready(),
+            "fired entry: done"
+        );
+        assert!(s.entry.is_none());
+
+        // Pushed back by `reset` before the fire: re-inserted for the new deadline.
+        let mut s = sleep(Duration::from_secs(3600));
+        assert!(
+            Pin::new(&mut s)
+                .poll(&mut Context::from_waker(a))
+                .is_pending()
+        );
+        s.reset(Instant::now() + Duration::from_secs(7200));
+        fire(&s);
+        assert!(
+            Pin::new(&mut s)
+                .poll(&mut Context::from_waker(&b))
+                .is_pending(),
+            "pushed back: still pending"
+        );
+        let e = s.entry.as_ref().expect("entry");
+        assert_eq!(e.key.0, s.deadline, "re-keyed to the new deadline");
+        assert!(e.driver.contains(e.shard, e.key), "re-inserted");
+        assert!(e.waker.will_wake(&b), "with the new waker");
     }
 
     /// One driver entry per sleep: re-keyed by an earlier `reset`, kept by a
