@@ -13,7 +13,8 @@
 //! - **Record layer** — [`Sspi`] seals / opens records *in place* over
 //!   caller buffers with `EncryptMessage` / `DecryptMessage` and handles
 //!   post-handshake messages (TLS 1.3 `NewSessionTicket` / `KeyUpdate`,
-//!   `SEC_I_RENEGOTIATE`) and `close_notify` (`SEC_I_CONTEXT_EXPIRED`).
+//!   `SEC_I_RENEGOTIATE`; a TLS 1.2 renegotiation is refused) and
+//!   `close_notify` (`SEC_I_CONTEXT_EXPIRED`).
 //!
 //! One [`Credential`] per client, so `SChannel`'s session cache (which
 //! hangs off the credential handle) resumes sessions across connections.
@@ -158,7 +159,11 @@ pub(crate) struct Session {
     /// NUL-terminated server name (`InitializeSecurityContextW` target).
     target: Box<[u16]>,
     sizes: Sizes,
-    /// A partial post-handshake message must resume before decryption.
+    /// `InitializeSecurityContextW` request flags (as the handshake ended).
+    flags: u32,
+    /// The negotiated protocol (`SP_PROT_*`, 0 if unknown).
+    protocol: u32,
+    /// A post-handshake message is unfinished: it resumes before decryption.
     in_handshake: bool,
 }
 
@@ -181,30 +186,58 @@ impl Drop for Session {
     }
 }
 
+/// What a post-handshake `InitializeSecurityContextW` status means.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Post {
+    /// The message is processed: back to application data.
+    Done,
+    /// TLS 1.3: further handshake messages follow.
+    More,
+    /// The message is not complete yet.
+    Incomplete,
+}
+
+/// Classify a post-handshake status. Before TLS 1.3, `CONTINUE_NEEDED`
+/// is a renegotiation, which is refused rather than re-verified: the
+/// server could present another certificate mid-connection (and HTTP/2
+/// forbids it, RFC 9113 §9.2.1), while we have no client certificate to
+/// offer, renegotiation's usual purpose. TLS 1.3 has no renegotiation.
+fn post_status(s: HRESULT, protocol: u32) -> Result<Post, NetError> {
+    let tls13 = protocol & id::SP_PROT_TLS1_3_CLIENT != 0;
+    match s {
+        SEC_E_OK => Ok(Post::Done),
+        SEC_E_INCOMPLETE_MESSAGE => Ok(Post::Incomplete),
+        SEC_I_CONTINUE_NEEDED if tls13 => Ok(Post::More),
+        SEC_I_CONTINUE_NEEDED => Err(NetError::Tls("TLS renegotiation refused".into())),
+        other => Err(tls_error(
+            "InitializeSecurityContextW (post-handshake)",
+            other,
+        )),
+    }
+}
+
 impl Session {
     /// Feed post-handshake bytes (`SEC_I_RENEGOTIATE`'s remainder) back to
-    /// `InitializeSecurityContextW`. Returns `None` when more bytes are
+    /// `InitializeSecurityContextW`; `in_handshake` stays set until
+    /// the message is processed. Returns `None` when more bytes are
     /// needed, else how many of `input` were consumed.
     fn post_handshake(
         &mut self,
         input: &mut [u8],
         reply: &mut Vec<u8>,
     ) -> Result<Option<usize>, NetError> {
+        let at = reply.len();
         let (s, extra) = isc(
             &self.cred,
             &mut self.ctx,
             &self.target,
+            self.flags,
             Input::Token(input),
             reply,
         );
-        match s {
-            SEC_E_OK | SEC_I_CONTINUE_NEEDED => Ok(Some(input.len() - extra)),
-            SEC_E_INCOMPLETE_MESSAGE => Ok(None),
-            other => Err(tls_error(
-                "InitializeSecurityContextW (post-handshake)",
-                other,
-            )),
-        }
+        let step = post_status(s, self.protocol).inspect_err(|_| reply.truncate(at))?;
+        self.in_handshake = step != Post::Done;
+        Ok((step != Post::Incomplete).then(|| input.len() - extra))
     }
 }
 
@@ -285,6 +318,7 @@ fn isc(
     cred: &Credential,
     ctx: &mut SecHandle,
     target: &[u16],
+    flags: u32,
     input: Input<'_>,
     out: &mut Vec<u8>,
 ) -> (HRESULT, usize) {
@@ -323,7 +357,7 @@ fn isc(
             &raw const cred.handle,
             old,
             target.as_ptr(),
-            ISC_FLAGS,
+            flags,
             0,
             0,
             &raw const in_desc,
@@ -387,7 +421,15 @@ pub(crate) async fn handshake(
     let mut out = Vec::new();
     let alpn: &[u8] = alpn_offer(offer);
     let mut ctx = Pending(SecHandle::default());
-    let (mut s, _) = isc(cred, &mut ctx.0, &target, Input::Alpn(alpn), &mut out);
+    let mut flags = ISC_FLAGS;
+    let (mut s, _) = isc(
+        cred,
+        &mut ctx.0,
+        &target,
+        flags,
+        Input::Alpn(alpn),
+        &mut out,
+    );
     let mut rx: Vec<u8> = Vec::with_capacity(16 * 1024);
     loop {
         if !out.is_empty() {
@@ -401,14 +443,27 @@ pub(crate) async fn handshake(
                     read_more(sock, &mut rx).await?;
                 }
             }
+            // The server asks for a client certificate, maybe optionally:
+            // go on without one over the same input (as WinHTTP and curl do);
+            // a server that insists then fails the handshake.
+            SEC_I_INCOMPLETE_CREDENTIALS if flags & id::ISC_REQ_USE_SUPPLIED_CREDS == 0 => {
+                flags |= id::ISC_REQ_USE_SUPPLIED_CREDS;
+            }
             SEC_I_INCOMPLETE_CREDENTIALS => {
                 return Err(NetError::Tls("server requires a client certificate".into()));
             }
             other => return Err(tls_error("InitializeSecurityContextW", other)),
         }
-        let (next, extra) = isc(cred, &mut ctx.0, &target, Input::Token(&mut rx), &mut out);
+        let (next, extra) = isc(
+            cred,
+            &mut ctx.0,
+            &target,
+            flags,
+            Input::Token(&mut rx),
+            &mut out,
+        );
         s = next;
-        if s != SEC_E_INCOMPLETE_MESSAGE {
+        if s != SEC_E_INCOMPLETE_MESSAGE && s != SEC_I_INCOMPLETE_CREDENTIALS {
             let used = rx.len() - extra;
             rx.drain(..used);
         }
@@ -423,8 +478,11 @@ pub(crate) async fn handshake(
             trailer: 0,
             max_plaintext: 0,
         },
+        flags,
+        protocol: 0,
         in_handshake: false,
     };
+    session.protocol = protocol(&session.ctx);
     if cred.verify == Verify::Os {
         verify_peer(&session.ctx, host).await?;
     }
@@ -467,6 +525,15 @@ fn stream_sizes(ctx: &SecHandle) -> Result<Sizes, NetError> {
         trailer: sizes.cbTrailer as usize,
         max_plaintext: sizes.cbMaximumMessage as usize,
     })
+}
+
+fn protocol(ctx: &SecHandle) -> u32 {
+    let mut info = id::SecPkgContext_ConnectionInfo::default();
+    // SAFETY: established context; `info` is this attribute's out-struct.
+    let s = unsafe {
+        id::QueryContextAttributesW(ctx, id::SECPKG_ATTR_CONNECTION_INFO, (&raw mut info).cast())
+    };
+    if s == SEC_E_OK { info.dwProtocol } else { 0 }
 }
 
 fn negotiated(ctx: &SecHandle) -> Alpn {
@@ -669,13 +736,14 @@ impl Session {
     /// [`NetError::Tls`] for a corrupt record or a failed post-handshake step.
     pub(crate) fn open(&mut self, data: &mut [u8], reply: &mut Vec<u8>) -> Result<Open, NetError> {
         if self.in_handshake {
-            return Ok(match self.post_handshake(data, reply)? {
-                Some(used) => {
-                    self.in_handshake = false;
-                    Open::Data { used, plain: 0..0 }
-                }
-                None => Open::Incomplete,
-            });
+            let Some(used) = self.post_handshake(data, reply)? else {
+                return Ok(Open::Incomplete);
+            };
+            // Finished without consuming: the bytes are records, decrypted
+            // now (no new bytes need arrive to get them opened).
+            if used > 0 || self.in_handshake {
+                return Ok(Open::Data { used, plain: 0..0 });
+            }
         }
         if data.is_empty() {
             return Ok(Open::Incomplete);
@@ -711,10 +779,8 @@ impl Session {
         if s == SEC_I_RENEGOTIATE {
             // TLS 1.3 NewSessionTicket / KeyUpdate (or a 1.2 renegotiation):
             // the remainder goes back through the handshake engine.
-            let rest = &mut data[used..];
-            match self.post_handshake(rest, reply)? {
-                Some(n) => used += n,
-                None => self.in_handshake = true,
+            if let Some(n) = self.post_handshake(&mut data[used..], reply)? {
+                used += n;
             }
         }
         Ok(Open::Data { used, plain })
@@ -735,6 +801,7 @@ impl Session {
                 &self.cred,
                 &mut self.ctx,
                 &self.target,
+                self.flags,
                 Input::Token(&mut []),
                 out,
             );
@@ -758,6 +825,28 @@ mod tests {
         assert_eq!(&b[10..], H2_LIST);
         assert_eq!(&ALPN_H1.0[10..], H1_LIST);
         assert_eq!(std::ptr::from_ref(&ALPN_H2).align_offset(4), 0, "aligned");
+    }
+
+    /// A post-handshake message stays in progress until `SEC_E_OK`; a
+    /// TLS 1.2 renegotiation (`CONTINUE_NEEDED`) is refused, TLS 1.3
+    /// messages (tickets, key updates) go on.
+    #[test]
+    fn post_handshake_statuses() {
+        let (tls12, tls13) = (id::SP_PROT_TLS1_2_CLIENT, id::SP_PROT_TLS1_3_CLIENT);
+        assert_eq!(post_status(SEC_E_OK, tls12).ok(), Some(Post::Done));
+        assert_eq!(
+            post_status(SEC_E_INCOMPLETE_MESSAGE, tls13).ok(),
+            Some(Post::Incomplete)
+        );
+        assert_eq!(
+            post_status(SEC_I_CONTINUE_NEEDED, tls13).ok(),
+            Some(Post::More)
+        );
+        assert!(
+            post_status(SEC_I_CONTINUE_NEEDED, tls12).is_err(),
+            "renegotiation"
+        );
+        assert!(post_status(SEC_I_INCOMPLETE_CREDENTIALS, tls13).is_err());
     }
 
     #[test]
