@@ -196,7 +196,13 @@ impl ProxyCache {
     fn complete(&self, origin: &Origin, target: &Target, (route, ttl): (Route, Duration)) {
         let route = Arc::new(route);
         let waiters = match target {
-            Target::Once(w) => crate::util::lock(w).take().into_iter().collect(),
+            Target::Once(w) => {
+                let waiter = crate::util::lock(w).take();
+                if let Some(waiter) = waiter {
+                    waiter(route);
+                }
+                return;
+            }
             Target::Slot(id) => {
                 let mut s = self.lock();
                 let mine = s

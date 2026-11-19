@@ -156,6 +156,9 @@ pub(super) struct Session {
 /// selects it (see the module docs).
 #[derive(Debug)]
 pub(crate) struct PlatformClient {
+    #[cfg(not(feature = "winsock-transport"))]
+    winhttp: WinHttp,
+    #[cfg(feature = "winsock-transport")]
     winhttp: Arc<WinHttp>,
     #[cfg(feature = "winsock-transport")]
     native: native::Native,
@@ -173,10 +176,12 @@ impl PlatformClient {
     /// Cheap: the OS session opens on first use.
     #[expect(clippy::unnecessary_wraps, reason = "uniform backend constructor")]
     pub(crate) fn new(options: Arc<ClientOptions>) -> Result<Self, NetError> {
-        let winhttp = Arc::new(WinHttp {
+        let winhttp = WinHttp {
             session: OnceLock::new(),
             options,
-        });
+        };
+        #[cfg(feature = "winsock-transport")]
+        let winhttp = Arc::new(winhttp);
         Ok(Self {
             #[cfg(feature = "winsock-transport")]
             native: native::Native::new(Arc::clone(&winhttp.options), Arc::clone(&winhttp)),
@@ -195,7 +200,7 @@ impl PlatformClient {
         #[cfg(feature = "winsock-transport")]
         let stack = &self.native;
         #[cfg(not(feature = "winsock-transport"))]
-        let stack = &*self.winhttp;
+        let stack = &self.winhttp;
         stack.start(req, body)
     }
 
@@ -205,7 +210,7 @@ impl PlatformClient {
         #[cfg(feature = "winsock-transport")]
         let stack = &self.native;
         #[cfg(not(feature = "winsock-transport"))]
-        let stack = &*self.winhttp;
+        let stack = &self.winhttp;
         stack.connect_ws(req).await
     }
 }
