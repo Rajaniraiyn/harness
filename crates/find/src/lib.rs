@@ -222,9 +222,9 @@ impl Files {
         let mut top = std::mem::take(&mut self.top);
         top.clear();
         if query.is_empty() {
-            let shallow = (0..).zip(&self.entries).filter(|&(_, &e)| {
-                !self.path_of(e).trim_end_matches('/').contains('/')
-            });
+            let shallow = (0..)
+                .zip(&self.entries)
+                .filter(|&(_, &e)| !self.path_of(e).trim_end_matches('/').contains('/'));
             top.extend(shallow.take(limit).map(|(i, _)| (0, i)));
             self.top = top;
             return;
@@ -288,9 +288,43 @@ impl Files {
             .map(|&(_, id)| self.path_of(self.entries[id as usize]))
     }
 
+    /// [`Files::hits`], each with the byte offsets of the characters `query`
+    /// (the query searched) matches, as [`Files::positions`] gives them.
+    pub fn marked_hits<'a>(
+        &'a mut self,
+        query: &str,
+    ) -> impl Iterator<Item = (&'a str, Vec<usize>)> {
+        let q = score::Query::new(query);
+        let Self {
+            top,
+            entries,
+            paths,
+            scratch,
+            ..
+        } = self;
+        let (entries, paths) = (&*entries, paths.as_str());
+        top.iter().map(move |&(_, id)| {
+            let e = entries[id as usize];
+            let path = e.path(paths);
+            let mut pos = Vec::new();
+            if q.score(path, usize::from(e.base), e.mask, scratch, Some(&mut pos))
+                .is_none()
+            {
+                pos.clear();
+            }
+            (path, pos)
+        })
+    }
+
     fn path_of(&self, e: Entry) -> &str {
-        let start = e.start as usize;
-        &self.paths[start..start + usize::from(e.len)]
+        e.path(&self.paths)
+    }
+}
+
+impl Entry {
+    fn path(self, paths: &str) -> &str {
+        let start = self.start as usize;
+        &paths[start..start + usize::from(self.len)]
     }
 }
 
@@ -404,6 +438,9 @@ mod tests {
         let mut pos = Vec::new();
         f.positions("nmd", "c/notes.md", &mut pos);
         assert_eq!(pos, [2, 8, 9]);
+        f.search("nmd", 1);
+        let marked: Vec<_> = f.marked_hits("nmd").collect();
+        assert_eq!(marked, [("c/notes.md", pos.clone())], "same as `positions`");
         f.positions("zz", "c/notes.md", &mut pos);
         assert_eq!(pos.len(), 0, "no match, no positions");
     }
