@@ -36,10 +36,8 @@ enum Command {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
-        // Only commands that do async work drive a future; `rt::run` polls it on
-        // this thread and parks while it is pending.
         Some(cmd) => rt::run(cmd.run_async()),
-        // The REPL is blocking stdin/stdout on the main thread: no runtime at all.
+        // The REPL uses blocking stdin and stdout.
         None => cli.agent.run(),
     }
 }

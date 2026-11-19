@@ -64,7 +64,9 @@ impl Ping {
         println!("PING {url} ({method})");
 
         let mut ok = 0u32;
-        let mut rtts = Vec::with_capacity(self.count as usize);
+        let mut min = Duration::MAX;
+        let mut sum = Duration::ZERO;
+        let mut max = Duration::ZERO;
 
         for i in 1..=self.count {
             let req = Request::new(method.clone(), url.clone());
@@ -102,7 +104,9 @@ impl Ping {
                         );
                     } else {
                         ok += 1;
-                        rtts.push(ttfb);
+                        min = min.min(ttfb);
+                        sum += ttfb;
+                        max = max.max(ttfb);
                         println!(
                             "  {i}: status={status} ttfb={} total={}{shown}",
                             fmt_dur(ttfb),
@@ -120,7 +124,7 @@ impl Ping {
             }
         }
 
-        let loss = self.count.saturating_sub(ok);
+        let loss = self.count - ok;
         let loss_pct = 100.0 * f64::from(loss) / f64::from(self.count);
         println!("--- {url} ping statistics ---");
         println!(
@@ -128,20 +132,16 @@ impl Ping {
             tx = self.count,
         );
 
-        if let Some((min, avg, max)) = rtt_stats(&rtts) {
-            println!(
-                "ttfb min/avg/max = {}/{}/{}",
-                fmt_dur(min),
-                fmt_dur(avg),
-                fmt_dur(max)
-            );
-        }
-
         if ok == 0 {
-            Err("all requests failed".into())
-        } else {
-            Ok(())
+            return Err("all requests failed".into());
         }
+        println!(
+            "ttfb min/avg/max = {}/{}/{}",
+            fmt_dur(min),
+            fmt_dur(sum / ok),
+            fmt_dur(max)
+        );
+        Ok(())
     }
 }
 
@@ -179,20 +179,6 @@ fn fmt_dur(d: Duration) -> String {
     } else {
         format!("{ms:.1}ms")
     }
-}
-
-fn rtt_stats(samples: &[Duration]) -> Option<(Duration, Duration, Duration)> {
-    let first = *samples.first()?;
-    let mut min = first;
-    let mut max = first;
-    let mut sum = Duration::ZERO;
-    for &s in samples {
-        min = min.min(s);
-        max = max.max(s);
-        sum += s;
-    }
-    let avg = sum / samples.len() as u32;
-    Some((min, avg, max))
 }
 
 #[cfg(test)]

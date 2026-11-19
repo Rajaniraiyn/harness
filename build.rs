@@ -9,15 +9,18 @@ fn main() {
     }
     let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("harness.manifest");
     println!("cargo:rerun-if-changed={}", manifest.display());
+    println!("cargo:rustc-link-arg-bins=/MANIFEST:EMBED");
+    println!(
+        "cargo:rustc-link-arg-bins=/MANIFESTINPUT:{}",
+        manifest.display()
+    );
     for arg in [
-        "/MANIFEST:EMBED".to_owned(),
-        format!("/MANIFESTINPUT:{}", manifest.display()),
         // trustInfo lives in the manifest file.
-        "/MANIFESTUAC:NO".to_owned(),
+        "/MANIFESTUAC:NO",
         // CET shadow stacks (hardware-enforced return addresses; no measurable cost).
-        "/CETCOMPAT".to_owned(),
+        "/CETCOMPAT",
         // Delay/implicit DLL loads only from System32 (no DLL planting from cwd/PATH).
-        "/DEPENDENTLOADFLAG:0x800".to_owned(),
+        "/DEPENDENTLOADFLAG:0x800",
     ] {
         println!("cargo:rustc-link-arg-bins={arg}");
     }
