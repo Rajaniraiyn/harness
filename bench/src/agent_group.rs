@@ -581,10 +581,17 @@ pub(crate) fn run(dir: &Path, runs: usize) -> String {
                 );
                 match run_child(dir, s, scenario, &base, Duration::from_secs(400)) {
                     Ok(o) => {
+                        let mut one = Rows::new();
                         if scenario == "agent" {
-                            session_rows(&o, &mut rows[i]);
+                            session_rows(&o, &mut one);
                         } else {
-                            soak_rows(&o, &mut rows[i]);
+                            soak_rows(&o, &mut one);
+                        }
+                        for ((row, metric), vs) in one {
+                            for v in vs {
+                                crate::raw(scenario, row, s.label, r, metric, v);
+                                push(&mut rows[i], row, metric, v);
+                            }
                         }
                     }
                     Err(e) => {

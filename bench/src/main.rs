@@ -10,7 +10,9 @@
 //! `startup`), scenarios (`tls_seq`) and / or systems (`winhttp-raw`); a trailing `*`
 //! matches a prefix. `BENCH_OUT=file.md` writes the table there instead of `RESULTS.md`.
 //! `BENCH_ONLY=agent` runs only the agent-workload group (`agent_group`), written to
-//! `AGENT_RESULTS.md`; it is never part of a default run.
+//! `AGENT_RESULTS.md`; it is never part of a default run. `BENCH_NETVAR=1` adds the
+//! `netvar/` builds (`nv-<opt>-<stack>`) to the `net` / `ws` groups; `BENCH_RAW=file`
+//! appends every per-run value (TSV) so runs can be paired across systems.
 
 #![expect(
     clippy::print_stdout,
@@ -154,7 +156,7 @@ fn main() {
                 .iter()
                 .map(|s| (!skip.contains(&s.label)).then(Samples::new))
                 .collect();
-            for _ in 0..runs_override.unwrap_or(runs) {
+            for run in 0..runs_override.unwrap_or(runs) {
                 for (s, col) in g.systems.iter().zip(&mut cols) {
                     let Some(samples) = col else { continue };
                     eprintln!("{} {scenario}", s.label);
@@ -167,6 +169,7 @@ fn main() {
                                     .push(wall_ms);
                             }
                             for (k, v) in out {
+                                raw(g.name, scenario, s.label, run, &k, v);
                                 samples.entry(k).or_default().push(v);
                             }
                         }
@@ -260,6 +263,7 @@ fn groups(runs: usize) -> [Group; 4] {
             control("sspi-rec", "bench-record", "sspi"),
         ]);
     }
+    net_systems.extend(netvar_systems());
     net_systems.extend([
         control("curl-cli", "bench-curl", ""),
         control("curl-norevoke", "bench-curl", "norevoke"),
@@ -286,7 +290,7 @@ fn groups(runs: usize) -> [Group; 4] {
         },
         Group {
             name: "ws",
-            systems: vec![
+            systems: [
                 sys("net", "bench-net", ""),
                 #[cfg(windows)]
                 sys("net-native", "bench-net-winsock", ""),
@@ -295,11 +299,48 @@ fn groups(runs: usize) -> [Group; 4] {
                 sys("async-tungstenite", "bench-async-tungstenite", ""),
                 #[cfg(windows)]
                 control("winhttp-raw", "bench-winhttp", ""),
-            ],
+            ]
+            .into_iter()
+            .chain(netvar_systems())
+            .collect(),
             scenarios: vec![("ws", &[], None), ("tls_ws", &[], None)],
         },
         h3::group(),
     ]
+}
+
+/// `BENCH_NETVAR=1` (Windows): the `netvar/` builds as extra `net` / `ws` columns
+/// (`nv-<opt>-<stack>`, built by [`agent_group::build_variants`]), for paired opt-level
+/// comparisons (`BENCH_ONLY=nv-*,tls_seq,...` + `BENCH_RAW`).
+fn netvar_systems() -> Vec<System> {
+    const NV: &[(&str, &str)] = &[
+        ("nv-3-winhttp", "bench-net-winhttp"),
+        ("nv-s-winhttp", "bench-net-s-winhttp"),
+        ("nv-z-winhttp", "bench-net-z-winhttp"),
+        ("nv-3-winsock", "bench-net-winsock"),
+        ("nv-s-winsock", "bench-net-s-winsock"),
+        ("nv-z-winsock", "bench-net-z-winsock"),
+    ];
+    if !cfg!(windows) || std::env::var("BENCH_NETVAR").as_deref() != Ok("1") {
+        return Vec::new();
+    }
+    NV.iter().map(|&(label, bin)| sys(label, bin, "")).collect()
+}
+
+/// `BENCH_RAW=file`: append every per-run value as `group scenario system run metric value`
+/// (tab-separated), so runs can be paired across systems.
+pub(crate) fn raw(group: &str, scenario: &str, system: &str, run: usize, metric: &str, v: f64) {
+    use std::io::Write as _;
+    let Some(path) = std::env::var_os("BENCH_RAW") else {
+        return;
+    };
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = writeln!(f, "{group}	{scenario}	{system}	{run}	{metric}	{v}");
+    }
 }
 
 const LEGEND: &str = r#"
