@@ -68,7 +68,7 @@ windows-sys = { workspace = true, features = [
 ] }
 
 [target.'cfg(all(target_os = "linux", not(target_os = "android")))'.dependencies]
-libloading = { workspace = true }
+dlopen2 = { workspace = true }
 
 [target.'cfg(target_os = "android")'.dependencies]
 jni = { workspace = true }
