@@ -922,6 +922,77 @@ mod tests {
         assert_eq!(&ends[..n], [(0, 1), (3, 4), (5, 6), (7, 7)]);
     }
 
+    /// Seeded random streams built from SSE tokens (fields, line endings,
+    /// a BOM, multi-byte and invalid UTF-8, NUL), each cut into random
+    /// chunks and also fed byte at a time: the events (and the last id /
+    /// retry) never depend on the split, and a small limit errs the same.
+    #[test]
+    fn random_streams_split_invariant() {
+        type Outcome = (Result<Vec<SseEvent>, String>, String, Option<u64>);
+        const TOKENS: [&[u8]; 18] = [
+            b"data:",
+            b"data: ",
+            b"id:",
+            b"id: ",
+            b"event:",
+            b"retry:",
+            b":",
+            b"x",
+            b"12",
+            b"\n",
+            b"\r",
+            b"\r\n",
+            b"\xef\xbb\xbf",
+            "é".as_bytes(),
+            b"\xff",
+            b"\0",
+            b" ",
+            b"yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy",
+        ];
+        let mut seed = 0x51_5e_5e_ed_u64;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let run = |max: usize, chunks: &mut dyn Iterator<Item = Bytes>| -> Outcome {
+            let mut dec = SseDecoder::with_max_event_bytes(max);
+            let mut out = Vec::new();
+            for c in chunks {
+                if let Err(e) = dec.push_into(c, &mut out) {
+                    return (Err(e.to_string()), String::new(), None);
+                }
+            }
+            (Ok(out), dec.last_event_id().to_owned(), dec.retry())
+        };
+        for _ in 0..4000 {
+            let raw: Vec<u8> = (0..rnd() % 40)
+                .flat_map(|_| {
+                    TOKENS[(rnd() % TOKENS.len() as u64) as usize]
+                        .iter()
+                        .copied()
+                })
+                .collect();
+            let max = if rnd() % 4 == 0 { 24 } else { 1 << 20 };
+            let whole = run(max, &mut std::iter::once(Bytes::copy_from_slice(&raw)));
+            let mut at = 0;
+            let mut cuts = Vec::new();
+            while at < raw.len() {
+                let n = (1 + rnd() % 9) as usize;
+                cuts.push(Bytes::copy_from_slice(&raw[at..(at + n).min(raw.len())]));
+                at += n;
+            }
+            assert_eq!(run(max, &mut cuts.into_iter()), whole, "{raw:?}");
+            let bytes = raw.iter().map(|b| Bytes::copy_from_slice(&[*b]));
+            assert_eq!(
+                run(max, &mut bytes.into_iter()),
+                whole,
+                "byte at a time {raw:?}"
+            );
+        }
+    }
+
     #[test]
     fn basic_event_multi_data() {
         let ev = parse_split_everywhere(b"event: message\ndata: hello\ndata: world\n\n");
