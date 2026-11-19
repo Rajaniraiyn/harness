@@ -46,7 +46,7 @@ use windows_sys::Win32::System::Threading::{
 };
 
 use crate::platform::{Builder, Runnable, Scheduler};
-use crate::queue::{Origin, Pace, Ramp, RunQueue};
+use crate::queue::{Kind, Origin, Pace, RunQueue};
 use crate::task::WorkerPool;
 
 /// How long a callback keeps draining before handing its thread back to the pool.
@@ -92,11 +92,11 @@ impl Scheduler for OsScheduler {
         // The async lane enforces the ceiling itself; an OS thread maximum
         // would starve the stand-in for a blocked worker.
         Self {
-            work: Lane::new(pool(private, None), qos, LaneKind::Async, parallel),
+            work: Lane::new(pool(private, None), qos, Kind::Async, parallel),
             blocking: Lane::new(
                 pool(private || blocking_max.is_some(), blocking_max),
                 qos,
-                LaneKind::Blocking,
+                Kind::Blocking,
                 b.blocking_concurrency.map_or(usize::MAX, NonZeroUsize::get),
             ),
         }
@@ -162,13 +162,6 @@ impl Drop for Pool {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LaneKind {
-    Async,
-    /// Callbacks may block: the pool is told so it can grow past the CPU count.
-    Blocking,
-}
-
 #[derive(Debug, Default)]
 struct Queue {
     tasks: RunQueue<Runnable>,
@@ -190,13 +183,14 @@ struct Lane {
     parallel: usize,
     /// Applied on the callback thread; only for private-pool lanes.
     qos: Option<Qos>,
-    kind: LaneKind,
+    /// Blocking callbacks are marked so the pool can grow past the CPU count.
+    kind: Kind,
     /// Closed after the work object (see `Drop`).
     pool: Option<Pool>,
 }
 
 impl Lane {
-    fn new(pool: Option<Pool>, qos: Qos, kind: LaneKind, parallel: usize) -> Arc<Self> {
+    fn new(pool: Option<Pool>, qos: Qos, kind: Kind, parallel: usize) -> Arc<Self> {
         let env = callback_env(pool.as_ref().map_or(0, |p| p.0), qos);
         // The work context must be the pointer `run_lane` hands to
         // `Arc::from_raw`, so it comes from `Arc::into_raw` (of the
@@ -241,7 +235,7 @@ impl Lane {
             tasks.into_iter().for_each(drop); // cancels the tasks, outside the lock
             return;
         }
-        tasks.into_iter().for_each(|t| q.tasks.push(t, origin));
+        q.tasks.push_all(tasks, origin);
         let submit = self.claim_submit(&mut q);
         drop(q);
         if submit {
@@ -249,13 +243,10 @@ impl Lane {
         }
     }
 
-    /// Whether queued work needs one more callback ([`Ramp`]); if so, counts it.
+    /// Whether queued work needs one more callback ([`Kind`]); if so, counts it.
     fn claim_submit(&self, q: &mut Queue) -> bool {
-        let ramp = match self.kind {
-            LaneKind::Async => Ramp::Chain,
-            LaneKind::Blocking => Ramp::PerJob,
-        };
-        let want = q.tasks.wants_consumer(q.starting, ramp) && q.live - q.blocked < self.parallel;
+        let want =
+            q.tasks.wants_consumer(q.starting, self.kind) && q.live - q.blocked < self.parallel;
         if want {
             q.starting += 1;
             q.live += 1;
@@ -312,7 +303,7 @@ unsafe extern "system" fn run_lane(instance: PTP_CALLBACK_INSTANCE, ctx: *mut c_
     // SAFETY: per the contract above.
     let lane = unsafe { Arc::from_raw(ctx.cast_const().cast::<Lane>()) };
     let work = lane.work;
-    if lane.kind == LaneKind::Blocking {
+    if lane.kind == Kind::Blocking {
         // SAFETY: `instance` is this callback's live instance.
         unsafe { CallbackMayRunLong(instance) };
     }
@@ -332,10 +323,7 @@ unsafe extern "system" fn run_lane(instance: PTP_CALLBACK_INSTANCE, ctx: *mut c_
         // A fair share among the callbacks live now (not the cap: a backlog
         // that only two threads drain is split two ways); blocking lanes take
         // one job at a time.
-        let consumers = match lane.kind {
-            LaneKind::Async => q.live - q.blocked,
-            LaneKind::Blocking => usize::MAX,
-        };
+        let consumers = lane.kind.consumers(q.live - q.blocked);
         let batch = pace.take(&mut q.tasks, consumers);
         if batch[0].is_none() {
             break;
@@ -345,15 +333,10 @@ unsafe extern "system" fn run_lane(instance: PTP_CALLBACK_INSTANCE, ctx: *mut c_
         if more {
             lane.submit();
         }
-        let mut n = 0;
-        for task in batch.into_iter().flatten() {
-            n += 1;
-            match lane.kind {
-                LaneKind::Async => crate::task::run_turn(task, Some(&lane)),
-                LaneKind::Blocking => task.run(),
-            }
-        }
-        let elapsed = pace.ran(n);
+        let elapsed = pace.run(batch, |task| match lane.kind {
+            Kind::Async => crate::task::run_turn(task, Some(&lane)),
+            Kind::Blocking => task.run(),
+        });
         q = lane.lock();
         if !q.tasks.is_empty() && elapsed >= SLICE {
             // Hand the thread back so the pool interleaves its other callbacks
