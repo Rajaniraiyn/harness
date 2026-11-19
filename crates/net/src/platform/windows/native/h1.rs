@@ -66,26 +66,12 @@ pub(crate) fn encode_request<'n, 'v>(
         out.extend_from_slice(value);
         out.extend_from_slice(b"\r\n");
     }
-    let len = body_len
-        .or_else(|| matches!(*method, Method::POST | Method::PUT | Method::PATCH).then_some(0));
-    if let Some(n) = len {
+    if let Some(len) = super::content_length(method, body_len, &mut [0; 20]) {
         out.extend_from_slice(b"Content-Length: ");
-        out.extend_from_slice(itoa(n as u64, &mut [0; 20]));
+        out.extend_from_slice(len);
         out.extend_from_slice(b"\r\n");
     }
     out.extend_from_slice(b"\r\n");
-}
-
-fn itoa(mut n: u64, buf: &mut [u8; 20]) -> &[u8] {
-    let mut i = buf.len();
-    loop {
-        i -= 1;
-        buf[i] = b'0' + (n % 10) as u8;
-        n /= 10;
-        if n == 0 {
-            return &buf[i..];
-        }
-    }
 }
 
 /// `host[:port]` for the `Host` header (default port omitted, IPv6 bracketed).
@@ -219,13 +205,7 @@ pub(crate) fn parse_head(head: &Bytes) -> Result<ResponseHead, NetError> {
         if name.is_empty() || !name.iter().copied().all(is_tchar) {
             return Err(bad("header name"));
         }
-        let mut v = &l[colon + 1..];
-        while let [b' ' | b'\t', rest @ ..] = v {
-            v = rest;
-        }
-        while let [rest @ .., b' ' | b'\t'] = v {
-            v = rest;
-        }
+        let v = trim(&l[colon + 1..]);
         let name = HeaderName::from_bytes(name).map_err(|_| bad("header name"))?;
         let start = v.as_ptr() as usize - base;
         let value = HeaderValue::from_maybe_shared(head.slice(start..start + v.len()))
@@ -303,13 +283,9 @@ fn last_token<'h>(headers: &'h HeaderMap, name: &HeaderName) -> Option<&'h [u8]>
     headers
         .get_all(name)
         .iter()
-        .filter_map(|v| {
-            v.as_bytes()
-                .split(|&b| b == b',')
-                .map(trim)
-                .rfind(|t| !t.is_empty())
-        })
-        .next_back()
+        .flat_map(|v| v.as_bytes().split(|&b| b == b','))
+        .map(trim)
+        .rfind(|t| !t.is_empty())
 }
 
 pub(crate) use crate::util::has_token;

@@ -358,8 +358,6 @@ impl Decoder {
         let mut out = Block::default();
         let mut at = 0;
         let mut list = 0usize;
-        let mut regular = false;
-        let mut first = true;
         while at < b.len() {
             let x = b[at];
             let (name, value) = if x & 0x80 != 0 {
@@ -367,7 +365,7 @@ impl Decoder {
                 self.entry(i)?
             } else if x & 0xe0 == 0x20 {
                 // Dynamic table size update: only at the start of a block.
-                if !first {
+                if list != 0 {
                     return Err(bad("table size update after a field"));
                 }
                 let n = integer(b, &mut at, 5)?;
@@ -396,7 +394,6 @@ impl Decoder {
                 }
                 (name, value)
             };
-            first = false;
             list += name.len() + value.len() + ENTRY_OVERHEAD;
             if list > max_list {
                 return Err(bad("header list too large"));
@@ -404,7 +401,7 @@ impl Decoder {
             let name = match name {
                 Name::Header(h) => h,
                 Name::Pseudo(p) => {
-                    if regular || &p[..] != b":status" || out.status.is_some() {
+                    if !out.headers.is_empty() || &p[..] != b":status" || out.status.is_some() {
                         return Err(bad("unexpected pseudo-header"));
                     }
                     let s = value.to_str().ok().and_then(|v| v.parse().ok());
@@ -415,7 +412,6 @@ impl Decoder {
                     continue;
                 }
             };
-            regular = true;
             if connection_specific(&name) || (name == http::header::TE && value != "trailers") {
                 return Err(bad("connection-specific header"));
             }
@@ -473,15 +469,8 @@ pub(crate) fn encode_request(
         Some(v) => literal(out, ACCEPT_ENCODING_INDEX, v.as_bytes()),
         None => {}
     }
-    let len = body_len.or_else(|| {
-        matches!(
-            *method,
-            http::Method::POST | http::Method::PUT | http::Method::PATCH
-        )
-        .then_some(0)
-    });
-    if let Some(n) = len {
-        literal(out, CONTENT_LENGTH_INDEX, n.to_string().as_bytes());
+    if let Some(len) = super::content_length(method, body_len, &mut [0; 20]) {
+        literal(out, CONTENT_LENGTH_INDEX, len);
     }
 }
 

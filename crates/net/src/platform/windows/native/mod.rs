@@ -40,7 +40,7 @@ use std::time::{Duration, Instant};
 
 use atomic_waker::AtomicWaker;
 use bytes::Buf;
-use http::{HeaderMap, HeaderName, Version, header};
+use http::{HeaderMap, HeaderName, Method, Version, header};
 
 use self::auth::{Answer, Handshake, Scheme};
 use self::h1::{BodyDecoder, Framing, Step};
@@ -57,6 +57,26 @@ use crate::policy;
 use crate::reactor::{BodyControl, ChunkSender, HeadInfo};
 use crate::response::Head;
 use crate::util::lock;
+
+/// Decimal Content-Length for the actual body, including zero for methods
+/// that send an explicit length even without a body.
+fn content_length<'a>(
+    method: &Method,
+    body_len: Option<usize>,
+    buf: &'a mut [u8; 20],
+) -> Option<&'a [u8]> {
+    let mut n = body_len
+        .or_else(|| matches!(*method, Method::POST | Method::PUT | Method::PATCH).then_some(0))?;
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            return Some(&buf[i..]);
+        }
+    }
+}
 
 /// Servers remembered for whether they challenge.
 const MAX_CHALLENGERS: usize = 16;
