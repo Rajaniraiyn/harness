@@ -26,6 +26,15 @@ impl Mods {
         self.0 & other.0 == other.0
     }
 
+    /// The modifiers of `table` whose flag bits are set in `flags` (a
+    /// platform's modifier word).
+    pub(crate) fn from_flags<const N: usize>(flags: u32, table: [(u32, Self); N]) -> Self {
+        table
+            .into_iter()
+            .filter(|&(bit, _)| flags & bit != 0)
+            .fold(Self::NONE, |m, (_, b)| m | b)
+    }
+
     /// Both sets of modifiers.
     #[must_use]
     pub const fn union(self, other: Self) -> Self {
