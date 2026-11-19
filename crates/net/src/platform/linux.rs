@@ -32,7 +32,7 @@ use crate::options::{ClientOptions, HttpVersionPref};
 use crate::policy::{ProxyOptions, ProxyUrl};
 use crate::reactor::{BodyControl, ChunkSender, Connection, HeadInfo, Pushed};
 use crate::response::Head;
-use crate::util::{append_header_line, has_token, oneshot, parse_status_line};
+use crate::util::{append_header_line, has_token, list, oneshot, parse_status_line};
 use crate::ws::WsMessage;
 
 /// curl decodes only when we set `ACCEPT_ENCODING`.
@@ -773,20 +773,23 @@ fn proxy_scheme(api: &Api, proxy: &ProxyUrl) -> Result<&'static str, NetError> {
 /// set? Only codings this build handles (others pass through on old curl;
 /// newer curl fails the transfer).
 fn curl_decodes(api: &Api, headers: &HeaderMap) -> bool {
-    let handles = |coding: &str| match coding {
-        "gzip" | "x-gzip" | "deflate" => api.features & CURL_VERSION_LIBZ != 0,
-        "br" => api.features & CURL_VERSION_BROTLI != 0,
-        "zstd" => api.features & CURL_VERSION_ZSTD != 0,
-        _ => false,
+    let handles = |coding: &[u8]| {
+        let is = |name: &[u8]| coding.eq_ignore_ascii_case(name);
+        let feature = if is(b"gzip") || is(b"x-gzip") || is(b"deflate") {
+            CURL_VERSION_LIBZ
+        } else if is(b"br") {
+            CURL_VERSION_BROTLI
+        } else if is(b"zstd") {
+            CURL_VERSION_ZSTD
+        } else {
+            return false;
+        };
+        api.features & feature != 0
     };
-    let mut codings = headers
-        .get_all(http::header::CONTENT_ENCODING)
-        .iter()
-        .flat_map(|v| v.to_str().unwrap_or("?").split(','))
-        .map(|c| c.trim().to_ascii_lowercase())
-        .filter(|c| !c.is_empty() && c != "identity")
+    let mut codings = list(headers, &http::header::CONTENT_ENCODING)
+        .filter(|c| !c.is_empty() && !c.eq_ignore_ascii_case(b"identity"))
         .peekable();
-    codings.peek().is_some() && codings.all(|c| handles(&c))
+    codings.peek().is_some() && codings.all(handles)
 }
 
 impl Drop for Easy {

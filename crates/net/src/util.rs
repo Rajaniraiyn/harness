@@ -20,15 +20,26 @@ pub(crate) fn parse_u64(v: &[u8]) -> Option<u64> {
     Some(v.iter().fold(0, |n, &d| n * 10 + u64::from(d - b'0')))
 }
 
+/// The elements of the comma-separated list field `name` across all its
+/// lines, trimmed (RFC 9110 §5.6.1); empty elements are kept. Borrowed
+/// from the map: no allocation.
+#[cfg(any(target_os = "linux", all(windows, feature = "winsock-transport")))]
+pub(crate) fn list<'h>(
+    headers: &'h HeaderMap,
+    name: &HeaderName,
+) -> impl DoubleEndedIterator<Item = &'h [u8]> + use<'h> {
+    headers
+        .get_all(name)
+        .into_iter()
+        .flat_map(|v| v.as_bytes().split(|&b| b == b','))
+        .map(<[u8]>::trim_ascii)
+}
+
 /// `true` when the field `name` lists `token` (case-insensitive), e.g.
 /// `Connection: close`.
 #[cfg(any(target_os = "linux", all(windows, feature = "winsock-transport")))]
 pub(crate) fn has_token(headers: &HeaderMap, name: &HeaderName, token: &[u8]) -> bool {
-    headers.get_all(name).iter().any(|v| {
-        v.as_bytes()
-            .split(|&b| b == b',')
-            .any(|t| t.trim_ascii().eq_ignore_ascii_case(token))
-    })
+    list(headers, name).any(|t| t.eq_ignore_ascii_case(token))
 }
 
 /// A URI host without IPv6 brackets (`[::1]` → `::1`).

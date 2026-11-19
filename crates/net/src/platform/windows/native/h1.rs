@@ -7,7 +7,7 @@ use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Version, header};
 
 use crate::error::NetError;
-use crate::util::parse_u64;
+use crate::util::{list, parse_u64};
 
 /// Largest response head accepted (`WinHTTP`'s default limit is 64 KiB).
 pub(crate) const MAX_HEAD: usize = 64 * 1024;
@@ -109,21 +109,13 @@ pub(crate) fn head_len(buf: &[u8]) -> Result<Option<usize>, NetError> {
             Ok(Some(end))
         }
     };
-    let mut from = 0;
-    while let Some(i) = memchr::memchr(b'\n', &buf[from..]) {
-        let at = from + i;
+    for at in memchr::memchr_iter(b'\n', buf) {
         // Blank line: "\n\n" or "\n\r\n".
-        match buf.get(at + 1) {
-            Some(b'\n') => return found(at + 2),
-            Some(b'\r') => match buf.get(at + 2) {
-                Some(b'\n') => return found(at + 3),
-                Some(_) => {}
-                None => break,
-            },
-            Some(_) => {}
-            None => break,
+        match buf[at + 1..] {
+            [b'\n', ..] => return found(at + 2),
+            [b'\r', b'\n', ..] => return found(at + 3),
+            _ => {}
         }
-        from = at + 1;
     }
     if buf.len() > MAX_HEAD {
         Err(bad("head too large"))
@@ -271,17 +263,13 @@ pub(crate) fn framing(
 /// # Errors
 /// Invalid or conflicting values.
 pub(crate) fn content_length(headers: &HeaderMap) -> Result<Option<u64>, NetError> {
-    let mut len: Option<u64> = None;
-    for v in headers.get_all(header::CONTENT_LENGTH) {
-        for part in v.as_bytes().split(|&b| b == b',') {
-            let n = parse_u64(trim(part)).ok_or_else(|| bad("content-length"))?;
-            if len.is_some_and(|l| l != n) {
-                return Err(bad("conflicting content-length"));
-            }
-            len = Some(n);
+    list(headers, &header::CONTENT_LENGTH).try_fold(None, |len, part| {
+        let n = parse_u64(part).ok_or_else(|| bad("content-length"))?;
+        if len.is_some_and(|l| l != n) {
+            return Err(bad("conflicting content-length"));
         }
-    }
-    Ok(len)
+        Ok(Some(n))
+    })
 }
 
 fn trim(mut v: &[u8]) -> &[u8] {
@@ -296,12 +284,7 @@ fn trim(mut v: &[u8]) -> &[u8] {
 
 /// Last comma-separated token of the (combined) field `name`.
 fn last_token<'h>(headers: &'h HeaderMap, name: &HeaderName) -> Option<&'h [u8]> {
-    headers
-        .get_all(name)
-        .iter()
-        .flat_map(|v| v.as_bytes().split(|&b| b == b','))
-        .map(trim)
-        .rfind(|t| !t.is_empty())
+    list(headers, name).rfind(|t| !t.is_empty())
 }
 
 pub(crate) use crate::util::has_token;

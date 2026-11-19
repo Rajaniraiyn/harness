@@ -56,12 +56,7 @@ impl Scheme {
 /// the token that came with it.
 pub(crate) fn challenge(headers: &HeaderMap, name: &HeaderName) -> Option<(Scheme, Vec<u8>)> {
     let mut found: Option<(Scheme, Vec<u8>)> = None;
-    for part in headers
-        .get_all(name)
-        .iter()
-        .flat_map(|v| v.as_bytes().split(|&b| b == b','))
-    {
-        let part = part.trim_ascii();
+    for part in crate::util::list(headers, name) {
         let (scheme, token) = part
             .iter()
             .position(|&b| b == b' ')

@@ -313,11 +313,7 @@ fn check_upgrade(h: &http::HeaderMap, sent: &http::HeaderMap, key: &[u8]) -> Res
     }
     // RFC 6455 §4.1: the subprotocol must be one we offered (exact match).
     if let Some(p) = h.get(header::SEC_WEBSOCKET_PROTOCOL)
-        && !sent
-            .get_all(header::SEC_WEBSOCKET_PROTOCOL)
-            .iter()
-            .flat_map(|v| v.as_bytes().split(|&b| b == b','))
-            .any(|t| t.trim_ascii() == p.as_bytes())
+        && !crate::util::list(sent, &header::SEC_WEBSOCKET_PROTOCOL).any(|t| t == p.as_bytes())
     {
         return Err(proto("server selected a subprotocol that was not offered"));
     }
