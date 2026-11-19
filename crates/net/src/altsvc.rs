@@ -23,6 +23,26 @@
 //! port or host is not usable here. A valid field without a usable `h3`
 //! replaces what was known (RFC 7838 §3), like `clear`.
 //!
+//! # Broken alternatives (RFC 7838 §2.4)
+//!
+//! An origin keeps advertising `h3` on a network that drops UDP, so a
+//! failed QUIC attempt is remembered: no HTTP/3 for that origin for 5 min,
+//! doubling each time the retry after a penalty fails again. Only evidence
+//! of a failed attempt counts ([`AltSvcCache::h3_failed`]): a response that
+//! arrived over TCP although QUIC was dialed for it. `WinHTTP` dials QUIC
+//! for every request that allows HTTP/3, pooled TCP connection or not
+//! (measured: the handshake budget is paid per request), so any other
+//! version is a failure; curl reuses a pooled HTTP/2 connection without
+//! trying, which is no evidence (`Connection::Pooled`). A redirected
+//! exchange reports its last hop only and is not counted.
+//!
+//! A penalty describes the network it was measured on and ends with it.
+//! Backends call [`network_changed`] when the default network may have
+//! changed, at no idle cost: Windows counts added / removed unicast
+//! addresses (`NotifyUnicastIpAddressChange`, registered with the first
+//! penalty); on Linux a new connection whose local address differs from
+//! the previous one's says the same, with nothing to keep open.
+//!
 //! Only `https` origins are learned, so an entry is a (host, port) pair:
 //! lookups compare against the request's own host, nothing is formatted or
 //! allocated. The file is read and written on `rt`'s blocking lane — read
@@ -170,14 +190,34 @@ pub(crate) struct AltSvcCache {
 
 type Entries = Vec<(Origin, Instant)>;
 
-/// A broken alternative (RFC 7838 §2.4): penalized until `until`;
-/// `strikes` doubles the next penalty.
+/// A broken alternative (RFC 7838 §2.4): penalized until `until` on the
+/// network it failed on; `strikes` doubles the next penalty.
 #[cfg(any(not(target_os = "android"), test))]
 #[derive(Debug)]
 struct Broken {
     origin: Origin,
     until: Instant,
     strikes: u32,
+    /// [`network`] when the attempt failed.
+    network: u64,
+}
+
+/// Default-network generation: penalties of an earlier one are void.
+#[cfg(any(not(target_os = "android"), test))]
+static NETWORK: AtomicU64 = AtomicU64::new(0);
+
+/// The current default-network generation. An HTTP/3 attempt takes it
+/// when it starts ([`AltSvcCache::h3_failed`]).
+#[cfg(any(not(target_os = "android"), test))]
+pub(crate) fn network() -> u64 {
+    NETWORK.load(Ordering::Relaxed)
+}
+
+/// The default network may have changed (a backend's signal, see the
+/// module docs): what QUIC did on the previous one says nothing now.
+#[cfg(any(windows, all(target_os = "linux", not(target_os = "android")), test))]
+pub(crate) fn network_changed() {
+    NETWORK.fetch_add(1, Ordering::Relaxed);
 }
 
 #[derive(Debug, Default)]
@@ -187,8 +227,8 @@ struct Learned {
     /// Origins whose advertisement was withdrawn here: a merge with the
     /// file must not bring them back (bounded like `h3`).
     withdrawn: Vec<Origin>,
-    /// Origins whose HTTP/3 attempt fell back to TCP on this network: not
-    /// tried again until the penalty ends (in memory only — the next
+    /// Origins whose HTTP/3 attempt failed: not tried again until the
+    /// penalty ends or the network changes (in memory only — the next
     /// process may be on another network). Bounded like `h3`.
     #[cfg(any(not(target_os = "android"), test))]
     broken: Vec<Broken>,
@@ -246,11 +286,11 @@ impl AltSvcCache {
         let Some((host, port)) = https_origin(uri) else {
             return false;
         };
-        let now = Instant::now();
+        let (now, network) = (Instant::now(), network());
         let mut l = self.learned();
         if l.broken
             .iter()
-            .any(|b| b.until > now && b.origin.is(host, port))
+            .any(|b| b.until > now && b.network == network && b.origin.is(host, port))
         {
             return false;
         }
@@ -329,43 +369,57 @@ impl AltSvcCache {
         }
     }
 
-    /// The protocol an HTTP/3 attempt to `uri`'s origin ended up using: TCP marks
-    /// the alternative broken here with a doubling penalty, so a network
-    /// that drops UDP pays the QUIC handshake budget once per penalty, not
-    /// once per request (the origin keeps advertising `h3`); QUIC clears it.
+    /// QUIC carried a response from `uri`'s origin: its penalty is over.
     #[cfg(any(not(target_os = "android"), test))]
-    pub(crate) fn tried_h3(&self, uri: &Uri, used: http::Version) {
+    pub(crate) fn h3_worked(&self, uri: &Uri) {
+        if LEARNS && let Some((host, port)) = https_origin(uri) {
+            self.learned().broken.retain(|b| !b.origin.is(host, port));
+        }
+    }
+
+    /// An HTTP/3 attempt to `uri`'s origin that began on network generation
+    /// `started` failed: QUIC was dialed, TCP answered. That starts a
+    /// penalty, and doubles it when this was the retry after one, so a
+    /// network that drops UDP pays the QUIC handshake budget once per
+    /// penalty, not once per request. Attempts that were already in flight
+    /// when the penalty began add nothing, and one that outlived its
+    /// network says nothing about this one.
+    #[cfg(any(not(target_os = "android"), test))]
+    pub(crate) fn h3_failed(&self, uri: &Uri, started: u64) {
         if !LEARNS {
             return;
         }
         let Some((host, port)) = https_origin(uri) else {
             return;
         };
+        // Watched from the first penalty on: until then no change can matter.
+        #[cfg(windows)]
+        crate::platform::watch_network();
+        let network = network();
+        if network != started {
+            return;
+        }
         let mut l = self.learned();
-        let at = l.broken.iter().position(|b| b.origin.is(host, port));
-        match (used == http::Version::HTTP_3, at) {
-            (true, Some(i)) => {
-                l.broken.swap_remove(i);
-            }
-            (true, None) => {}
-            (false, Some(i)) => {
-                let b = &mut l.broken[i];
+        l.broken.retain(|b| b.network == network);
+        let now = Instant::now();
+        if let Some(b) = l.broken.iter_mut().find(|b| b.origin.is(host, port)) {
+            if b.until <= now {
                 b.strikes = b.strikes.saturating_add(1);
                 b.until = penalty_end(b.strikes);
             }
-            (false, None) => {
-                if l.broken.len() >= CAPACITY
-                    && let Some(oldest) = (0..l.broken.len()).min_by_key(|&i| l.broken[i].until)
-                {
-                    l.broken.swap_remove(oldest);
-                }
-                l.broken.push(Broken {
-                    origin: Origin::new(host, port),
-                    until: penalty_end(1),
-                    strikes: 1,
-                });
-            }
+            return;
         }
+        if l.broken.len() >= CAPACITY
+            && let Some(oldest) = (0..l.broken.len()).min_by_key(|&i| l.broken[i].until)
+        {
+            l.broken.swap_remove(oldest);
+        }
+        l.broken.push(Broken {
+            origin: Origin::new(host, port),
+            until: penalty_end(1),
+            strikes: 1,
+            network,
+        });
     }
 
     /// Write what changed back on the blocking lane (merged with what
@@ -545,25 +599,49 @@ mod tests {
         h
     }
 
+    /// The one test that touches penalties: [`NETWORK`] is process-wide.
     #[test]
-    fn fallback_marks_h3_broken_until_quic_succeeds() {
+    fn failed_h3_is_broken_until_it_works_or_the_network_changes() {
+        if !LEARNS {
+            return;
+        }
         let cache = AltSvcCache::default();
         let u = uri("https://a.example/");
+        let strikes = |c: &AltSvcCache| c.learned().broken[0].strikes;
+        let expire = |c: &AltSvcCache| c.learned().broken[0].until = Instant::now();
         cache.observe(&u, &h3_headers("h3=\":443\"; ma=3600"));
         assert!(cache.knows_h3(&u));
-        cache.tried_h3(&u, http::Version::HTTP_2);
-        assert!(!cache.knows_h3(&u), "broken after a TCP fallback");
+        cache.h3_failed(&u, network());
+        assert!(!cache.knows_h3(&u), "broken after a failed attempt");
         // Re-advertised while broken: still not tried.
         cache.observe(&u, &h3_headers("h3=\":443\"; ma=3600"));
         assert!(!cache.knows_h3(&u));
-        {
-            let l = cache.learned();
-            assert_eq!(l.broken[0].strikes, 1);
-        }
-        cache.tried_h3(&u, http::Version::HTTP_2);
-        assert_eq!(cache.learned().broken[0].strikes, 2, "penalty doubles");
-        cache.tried_h3(&u, http::Version::HTTP_3);
+        // An attempt that was in flight when the penalty began: no new evidence.
+        cache.h3_failed(&u, network());
+        assert_eq!(strikes(&cache), 1);
+        // The retry after the penalty fails too: the penalty doubles.
+        expire(&cache);
+        assert!(cache.knows_h3(&u), "penalty over: retried");
+        cache.h3_failed(&u, network());
+        assert_eq!(strikes(&cache), 2);
+        assert!(!cache.knows_h3(&u));
+        cache.h3_worked(&u);
         assert!(cache.knows_h3(&u), "QUIC worked: penalty cleared");
+
+        // A penalty ends with the network it was measured on.
+        cache.h3_failed(&u, network());
+        assert!(!cache.knows_h3(&u));
+        let before = network();
+        network_changed();
+        assert!(cache.knows_h3(&u), "another network: tried again");
+        // An attempt that began on the previous network says nothing here.
+        cache.h3_failed(&u, before);
+        assert!(cache.knows_h3(&u));
+        // A failure here starts over at one strike.
+        cache.h3_failed(&u, network());
+        assert!(!cache.knows_h3(&u));
+        assert_eq!(strikes(&cache), 1);
+        assert_eq!(cache.learned().broken.len(), 1);
         assert!(penalty_end(u32::MAX) > Instant::now());
     }
 

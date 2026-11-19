@@ -113,6 +113,23 @@ pub(crate) struct HeadInfo {
     /// already describe the delivered bytes; `None`: unknown, decoded iff
     /// [`Exchange::decodes`].
     pub decoded: Option<bool>,
+    /// Where the response's connection came from (curl only: `WinHTTP`
+    /// dials QUIC for every request that allows HTTP/3).
+    #[cfg(all(target_os = "linux", not(target_os = "android")))]
+    pub connection: Connection,
+}
+
+/// The connection a response came over.
+#[cfg(all(target_os = "linux", not(target_os = "android")))]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Connection {
+    /// Opened for this transfer: the protocol it ended up with is how an
+    /// HTTP/3 attempt went.
+    #[default]
+    Dialed,
+    /// Open before this transfer: nothing was dialed, so no evidence
+    /// about HTTP/3.
+    Pooled,
 }
 
 /// `Content-Length` the delivered body must match: one valid value, no
@@ -192,6 +209,9 @@ struct State {
     control: Option<Control>,
     /// [`HeadInfo::url`], until the core takes it.
     url: Option<Uri>,
+    /// [`HeadInfo::connection`].
+    #[cfg(all(target_os = "linux", not(target_os = "android")))]
+    connection: Connection,
     /// `Content-Length` a clean close must have delivered.
     expected: Option<u64>,
     /// Body bytes accepted so far.
@@ -389,6 +409,10 @@ impl ChunkSender {
             s.version = head.version.or(s.version);
             s.head = HeadSlot::Ready(Ok(head));
             s.url = info.url;
+            #[cfg(all(target_os = "linux", not(target_os = "android")))]
+            {
+                s.connection = info.connection;
+            }
             s.expected = expected;
             drop(s);
             self.shared.waker.wake();
@@ -583,6 +607,12 @@ impl BodyStream {
     /// The effective response URL the backend reported ([`HeadInfo::url`]).
     pub(crate) fn take_url(&mut self) -> Option<Uri> {
         self.shared.lock().url.take()
+    }
+
+    /// [`HeadInfo::connection`] of the delivered head.
+    #[cfg(all(target_os = "linux", not(target_os = "android")))]
+    pub(crate) fn connection(&self) -> Connection {
+        self.shared.lock().connection
     }
 
     /// Stop the exchange now, as dropping the stream does: free buffered
@@ -995,6 +1025,8 @@ mod tests {
             HeadInfo {
                 url: Some(url.clone()),
                 decoded: Some(false),
+                #[cfg(all(target_os = "linux", not(target_os = "android")))]
+                connection: Connection::Dialed,
             },
         );
         let Poll::Ready(Ok(h)) = rx.poll_head(&mut cx) else {

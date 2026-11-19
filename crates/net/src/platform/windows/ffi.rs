@@ -10,7 +10,9 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use http::{HeaderMap, StatusCode, Version};
-use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, FALSE, FARPROC, GetLastError};
+use windows_sys::Win32::Foundation::{
+    ERROR_INSUFFICIENT_BUFFER, FALSE, FARPROC, GetLastError, HANDLE,
+};
 use windows_sys::Win32::Networking::WinHttp as wh;
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::w;
@@ -628,32 +630,71 @@ pub(super) struct ConnectivityHint {
 
 type ConnectivityHintFn = unsafe extern "system" fn(*mut ConnectivityHint) -> u32;
 
-/// `GetNetworkConnectivityHint` (iphlpapi, Windows 10 2004+; resolved on
-/// first use so older builds still load): the OS's cached view of the
-/// preferred interface, ~1 µs and no I/O. `None` when unavailable.
-pub(super) fn connectivity_hint() -> Option<ConnectivityHint> {
+/// An `iphlpapi.dll` export, loaded on first use: the DLL is no load-time
+/// import, and builds without the export still load.
+fn iphlpapi(name: &CStr) -> FARPROC {
     use windows_sys::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
+    // SAFETY: System32 DLL by name; the module stays loaded for the process.
+    let module = unsafe {
+        LoadLibraryExW(
+            w!("iphlpapi.dll"),
+            ptr::null_mut(),
+            LOAD_LIBRARY_SEARCH_SYSTEM32,
+        )
+    };
+    if module.is_null() {
+        return None;
+    }
+    // SAFETY: valid module + NUL-terminated ASCII name.
+    unsafe { GetProcAddress(module, name.as_ptr().cast()) }
+}
+
+/// `GetNetworkConnectivityHint` (Windows 10 2004+): the OS's cached view of
+/// the preferred interface, ~1 µs and no I/O. `None` when unavailable.
+pub(super) fn connectivity_hint() -> Option<ConnectivityHint> {
     static API: OnceLock<Option<ConnectivityHintFn>> = OnceLock::new();
     let f = (*API.get_or_init(|| {
-        // SAFETY: System32 DLL by name; the module stays loaded for the process.
-        let module = unsafe {
-            LoadLibraryExW(
-                w!("iphlpapi.dll"),
-                ptr::null_mut(),
-                LOAD_LIBRARY_SEARCH_SYSTEM32,
-            )
-        };
-        if module.is_null() {
-            return None;
-        }
-        // SAFETY: valid module + NUL-terminated ASCII name.
-        let p = unsafe { GetProcAddress(module, c"GetNetworkConnectivityHint".as_ptr().cast()) };
+        let p = iphlpapi(c"GetNetworkConnectivityHint");
         // SAFETY: the export has exactly this documented signature (netioapi.h).
         unsafe { std::mem::transmute::<FARPROC, Option<ConnectivityHintFn>>(p) }
     }))?;
     let mut hint = ConnectivityHint::default();
     // SAFETY: valid out-pointer to the documented struct layout.
     (unsafe { f(&raw mut hint) } == 0).then_some(hint)
+}
+
+/// `MIB_NOTIFICATION_TYPE` (netioapi.h): an address appeared / went away
+/// (the others: a parameter of an existing one changed, the initial call).
+pub(super) const MIB_ADD_INSTANCE: i32 = 1;
+pub(super) const MIB_DELETE_INSTANCE: i32 = 2;
+
+/// `PUNICAST_IPADDRESS_CHANGE_CALLBACK`: context, row (not read here),
+/// `MIB_NOTIFICATION_TYPE`.
+pub(super) type AddressChangeFn = unsafe extern "system" fn(*const c_void, *const c_void, i32);
+type NotifyAddressChangeFn = unsafe extern "system" fn(
+    family: u16,
+    callback: AddressChangeFn,
+    context: *const c_void,
+    initial: u8,
+    handle: *mut HANDLE,
+) -> u32;
+
+/// Have the OS call `callback` whenever this machine's unicast IP addresses
+/// change (`NotifyUnicastIpAddressChange`, both families), for the rest of
+/// the process: the registration is never cancelled. It runs on an OS
+/// thread and only on a change, so a stable network costs no wakeup.
+pub(super) fn notify_address_change(callback: AddressChangeFn) {
+    let p = iphlpapi(c"NotifyUnicastIpAddressChange");
+    // SAFETY: the export has exactly this documented signature (netioapi.h).
+    let notify = unsafe { std::mem::transmute::<FARPROC, Option<NotifyAddressChangeFn>>(p) };
+    let Some(notify) = notify else {
+        return;
+    };
+    let mut handle: HANDLE = ptr::null_mut();
+    // SAFETY: `AF_UNSPEC`, a callback of the documented type that needs no
+    // context, no initial call, and a valid out-pointer for the handle
+    // (the OS keeps the registration; it is meant to outlive every client).
+    let _ = unsafe { notify(0, callback, ptr::null(), 0, &raw mut handle) };
 }
 
 /// Add request headers as raw bytes (`WinHttpAddRequestHeadersEx`), or as

@@ -155,8 +155,9 @@ impl Client {
         // `Uri` clones share its buffer; Alt-Svc is learned against the
         // origin that actually answered (after redirects).
         let request_uri = altsvc::LEARNS.then(|| prepared.uri.clone());
+        // An HTTP/3 attempt, and the network it starts on.
         #[cfg(not(target_os = "android"))]
-        let tried_h3 = prepared.h3;
+        let h3_attempt = prepared.h3.then(altsvc::network);
         let exchange = Exchange {
             head_request: prepared.method == Method::HEAD,
             decodes: prepared.decompress || platform::ALWAYS_DECODES,
@@ -172,11 +173,21 @@ impl Client {
         inner.backend.start(prepared, tx)?;
         let head = poll_fn(|cx| body.poll_head(cx)).await?;
         if let Some(uri) = request_uri {
-            #[cfg(not(target_os = "android"))]
-            if tried_h3 && let Some(version) = head.version {
-                inner.alt_svc.tried_h3(&uri, version);
-            }
             let answered = body.take_url();
+            // The version is the last hop's: it tells how the attempt to
+            // this origin ended only when no redirect was followed.
+            #[cfg(not(target_os = "android"))]
+            if let (Some(started), None, Some(version)) = (h3_attempt, &answered, head.version) {
+                #[cfg(all(target_os = "linux", not(target_os = "android")))]
+                let dialed = body.connection() == reactor::Connection::Dialed;
+                #[cfg(not(all(target_os = "linux", not(target_os = "android"))))]
+                let dialed = true;
+                if version == http::Version::HTTP_3 {
+                    inner.alt_svc.h3_worked(&uri);
+                } else if dialed {
+                    inner.alt_svc.h3_failed(&uri, started);
+                }
+            }
             inner
                 .alt_svc
                 .observe(answered.as_ref().unwrap_or(&uri), &head.headers);

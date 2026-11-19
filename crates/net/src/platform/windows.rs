@@ -99,8 +99,31 @@ impl PlatformWebSocket {
 /// `WinHTTP` decodes only when we enable `WINHTTP_OPTION_DECOMPRESSION`.
 pub(crate) const ALWAYS_DECODES: bool = false;
 
-/// Upper bound on the QUIC handshake before `WinHTTP` falls back to TCP.
+/// Upper bound on one QUIC handshake before `WinHTTP` falls back to TCP.
+/// `WinHTTP` keeps no memory of a failed one: every request that allows
+/// HTTP/3 dials QUIC first and waits this long (measured 2.04 s per request
+/// against a host without UDP 443, 4.09 s once, also with an HTTP/2
+/// connection to it pooled). The broken-alternative penalty in `altsvc` is
+/// what bounds that to once per penalty.
 const QUIC_HANDSHAKE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// From the first HTTP/3 penalty on, tell `altsvc` when the default network
+/// may have changed, which ends the penalties measured before: joining or
+/// leaving a network (Wi-Fi, dock, VPN, tether) adds or removes a unicast
+/// address. One registration per process, made only once a penalty exists.
+pub(crate) fn watch_network() {
+    unsafe extern "system" fn changed(
+        _context: *const std::ffi::c_void,
+        _row: *const std::ffi::c_void,
+        kind: i32,
+    ) {
+        if kind == ffi::MIB_ADD_INSTANCE || kind == ffi::MIB_DELETE_INSTANCE {
+            crate::altsvc::network_changed();
+        }
+    }
+    static WATCH: std::sync::Once = std::sync::Once::new();
+    WATCH.call_once(|| ffi::notify_address_change(changed));
+}
 
 /// The `WinHTTP` session handle. Each transfer holds an `Arc`, so the session
 /// outlives every request even if the client is dropped mid-transfer.

@@ -11,7 +11,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{CStr, CString, c_char, c_int, c_long, c_short, c_uint, c_void};
 use std::ptr::{self, NonNull};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread::{self, JoinHandle};
@@ -24,7 +24,7 @@ use super::{Prepared, millis};
 use crate::error::{NetError, TimeoutPhase};
 use crate::options::{ClientOptions, HttpVersionPref};
 use crate::policy::{ProxyOptions, ProxyUrl};
-use crate::reactor::{BodyControl, ChunkSender, HeadInfo, Pushed};
+use crate::reactor::{BodyControl, ChunkSender, Connection, HeadInfo, Pushed};
 use crate::response::Head;
 use crate::util::{append_header_line, has_token, oneshot, parse_status_line};
 use crate::ws::WsMessage;
@@ -116,6 +116,10 @@ const CURLINFO_EFFECTIVE_URL: c_int = 0x10_0000 + 1;
 const CURLINFO_PRIVATE: c_int = 0x10_0000 + 21;
 const CURLINFO_RESPONSE_CODE: c_int = 0x20_0000 + 2;
 const CURLINFO_REDIRECT_COUNT: c_int = 0x20_0000 + 20;
+/// Connections opened for the transfer (0 = it reused a pooled one).
+const CURLINFO_NUM_CONNECTS: c_int = 0x20_0000 + 26;
+/// Local address of the transfer's connection, as text.
+const CURLINFO_LOCAL_IP: c_int = 0x10_0000 + 41;
 const CURLINFO_OS_ERRNO: c_int = 0x20_0000 + 25;
 const CURLINFO_HTTP_VERSION: c_int = 0x20_0000 + 46;
 const CURLINFO_ACTIVESOCKET: c_int = 0x50_0000 + 44;
@@ -344,7 +348,11 @@ impl Api {
         unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
     }
 
-    /// `CURL_HTTP_VERSION_3` = h3 raced against TCP with fallback.
+    /// `CURL_HTTP_VERSION_3` = h3 raced against TCP with fallback, on a new
+    /// connection only: a pooled HTTP/2 connection is reused as is. TCP
+    /// starts once QUIC stayed silent for curl's happy-eyeballs delay and
+    /// then needs two more round trips to win, so a new connection that
+    /// ends up on TCP is a QUIC failure, not a lost photo finish.
     fn http_version(&self, pref: HttpVersionPref, req: &Prepared) -> c_long {
         if pref == HttpVersionPref::Http1 {
             CURL_HTTP_VERSION_1_1
@@ -586,6 +594,22 @@ impl Easy {
         }
         // SAFETY: non-null, NUL-terminated, valid until the next call on this easy.
         unsafe { CStr::from_ptr(p) }.to_str().ok()?.parse().ok()
+    }
+
+    /// Whether the transfer opened its connection or reused a pooled one. A
+    /// new one tells [`local_address`] where it was bound.
+    fn connection(&self) -> Connection {
+        if self.info_long(CURLINFO_NUM_CONNECTS) == 0 {
+            return Connection::Pooled;
+        }
+        let mut p: *const c_char = ptr::null();
+        // SAFETY: CURLINFO_STRING query writes one `char *` owned by the easy.
+        let rc = unsafe { (self.api.easy_getinfo)(self.raw(), CURLINFO_LOCAL_IP, &raw mut p) };
+        if rc == CURLE_OK && !p.is_null() {
+            // SAFETY: non-null, NUL-terminated, valid until the next call on this easy.
+            local_address(unsafe { CStr::from_ptr(p) }.to_bytes());
+        }
+        Connection::Dialed
     }
 
     fn http_version(&self) -> Option<Version> {
@@ -869,6 +893,31 @@ impl ErrBuf {
     }
 }
 
+/// Default-network change detection without a netlink socket: a new
+/// connection bound to another local address than the previous one of its
+/// family means the route out changed (interface, Wi-Fi network, VPN), and
+/// [`crate::altsvc::network_changed`] voids the HTTP/3 penalties measured
+/// before. Seen exactly when it matters (the next connection), for the
+/// price of one swap per new connection and no wakeup ever. Loopback says
+/// nothing about the default network. A host that alternates between two
+/// routes (a split-tunnel VPN, a container bridge) reads as changing each
+/// time: its penalties then end early, which costs curl's head start for
+/// QUIC over TCP on a new connection, never a failure.
+fn local_address(ip: &[u8]) {
+    /// FNV-1a of the last address per family (v4, v6); 0 = none yet.
+    static LAST: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+    if ip.is_empty() || ip.starts_with(b"127.") || ip == b"::1" {
+        return;
+    }
+    let hash = ip.iter().fold(0xcbf2_9ce4_8422_2325_u64, |h, &b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    }) | 1;
+    let last = LAST[usize::from(ip.contains(&b':'))].swap(hash, Ordering::Relaxed);
+    if last != 0 && last != hash {
+        crate::altsvc::network_changed();
+    }
+}
+
 impl Drop for ErrBuf {
     fn drop(&mut self) {
         // SAFETY: from `Box::leak` in `new`; the easy (cleaned up first) no longer writes it.
@@ -888,6 +937,7 @@ impl Transfer {
         let info = HeadInfo {
             url: self.easy.redirected_url(),
             decoded: Some(self.decompress && curl_decodes(self.easy.api, &headers)),
+            connection: self.easy.connection(),
         };
         match Head::new(code, headers, self.easy.http_version()) {
             Ok(head) => self.tx.respond_with(head, info),
