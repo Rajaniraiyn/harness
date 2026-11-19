@@ -740,6 +740,6 @@ mod verify {
     #[kani::unwind(21)]
     fn decimal_no_overflow() {
         let input: [u8; 19] = kani::any();
-        let _ = parse_decimal(&input);
+        let _ = parse_u64(&input);
     }
 }
