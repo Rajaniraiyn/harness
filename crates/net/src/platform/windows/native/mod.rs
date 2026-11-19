@@ -447,7 +447,16 @@ impl Logon {
     }
 }
 
+/// A replay cannot repeat a side effect (RFC 9110 §9.2.2).
+fn idempotent(method: &http::Method) -> bool {
+    use http::Method as M;
+    [M::GET, M::HEAD, M::OPTIONS, M::TRACE, M::PUT, M::DELETE].contains(method)
+}
+
 /// Write `req` (with `logon`'s legs) and read the final response head.
+/// `retry` only when the peer cannot have acted on it: none of its bytes
+/// went out, or it is idempotent and nothing came back (a kept-alive
+/// connection the server closed meanwhile).
 pub(super) async fn send_and_read_head(
     conn: &mut Conn,
     req: &Prepared,
@@ -480,11 +489,18 @@ pub(super) async fn send_and_read_head(
         body.map(bytes::Bytes::len),
     );
     // The head goes out with the body's first write window.
+    let sent = conn.sent;
     conn.queue(&head)?;
     cancellable(flow, conn.write_all(body.map_or(&[][..], |b| b)))
         .await?
-        .map_err(|err| Failed { err, retry: true })?;
-    read_head(conn, flow, timer).await
+        .map_err(|err| Failed {
+            err,
+            retry: conn.sent == sent || idempotent(&req.method),
+        })?;
+    read_head(conn, flow, timer).await.map_err(|f| Failed {
+        retry: f.retry && idempotent(&req.method),
+        ..f
+    })
 }
 
 /// Read the final (non-1xx) response head; `retry` when nothing arrived.
@@ -663,6 +679,7 @@ async fn request_once(
                             && !req.headers.contains_key(header::AUTHORIZATION)
                             && shared.may_logon(origin, &header::WWW_AUTHENTICATE)
                             && auth::challenge(&b.headers, &header::WWW_AUTHENTICATE).is_some();
+                        // Replay-safe: a 401 is the server declining the request.
                         if logon && !retried {
                             shared.pool.require_h1(origin);
                             retried = true;

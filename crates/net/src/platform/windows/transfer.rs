@@ -13,6 +13,14 @@
 //! whatever the content type, and a quiet stream holds no read buffer (the
 //! buffer is allocated to the arrived size and handed over whole).
 //!
+//! Plaintext bulk is bounded by `WinHTTP` itself: it releases ~8 KiB per
+//! query (its own receive buffer), and a read asking for more than arrived
+//! waits to fill (measured: NDJSON lines then lag 250-440 ms), so faster
+//! reads would cost streaming latency. In a bulk burst both calls complete
+//! inline; appending those reads to one buffer handed over per burst was
+//! measured too (13x fewer chunks, plaintext +4%, TLS -7%, SSE -10%) and is
+//! not done.
+//!
 //! Idle timeout: `WinHTTP` checks its receive timeouts on a coarse internal
 //! tick (measured on loopback: any timeout up to 4 s fires after 4 s, 5 s
 //! after 8 s), so the transfer owns every receive wait with one `rt` timer
