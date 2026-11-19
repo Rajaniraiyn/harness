@@ -280,17 +280,17 @@ impl<'a> Query<'a> {
     /// scored left to right.
     fn window(&self, h: &[u8], b: Bounds, mut pos: Option<&mut Vec<usize>>) -> i32 {
         let q = self.q;
-        let mut qi = q.len();
-        let mut lo = b.start;
-        for i in (b.start..=b.end).rev() {
-            if self.eq(h[i], q[qi - 1]) {
-                qi -= 1;
-                if qi == 0 {
-                    lo = i;
-                    break;
-                }
+        // Back from the end, the query matched backwards: the window starts
+        // where its first character is.
+        let mut want = q.iter().rev();
+        let mut next = want.next();
+        let lo = h[b.start..=b.end].iter().rposition(|&c| {
+            if next.is_some_and(|&n| self.eq(c, n)) {
+                next = want.next();
             }
-        }
+            next.is_none()
+        });
+        let lo = b.start + lo.unwrap_or(0);
         if let Some(pos) = pos.as_deref_mut() {
             pos.clear();
         }
