@@ -521,8 +521,8 @@ fn live_native_rejects_bad_certificates() {
     });
 }
 
-/// A pooled h2 connection quiet past `AT_RISK` answers a PING before the
-/// next request goes out on it, and then serves that request.
+/// A pooled h2 connection quiet for a while serves the next request at
+/// once (no probe: only doubt, not quiet, costs a round trip).
 #[test]
 #[ignore = "network"]
 fn live_native_h2_reuse_after_quiet() {

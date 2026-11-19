@@ -12,14 +12,19 @@
 //! `REFUSED_STREAM` before a response make the request retryable on a new
 //! connection. Server push is disabled.
 //!
-//! Liveness without idle wakeups: a connection silent for [`AT_RISK`]
-//! (a NAT or firewall may have dropped the flow, the network may have
-//! changed) answers a `PING` before a new stream's HEADERS go out, and an
-//! active stream silent for [`STALL`] is probed; a `PING` unanswered for
-//! [`PING_TIMEOUT`] fails the connection (unsent requests retry on a new
-//! one). Each attached stream also honours the request's idle timeout.
-//! One driver timer serves all of it, plus the idle connection's expiry
-//! after [`IDLE_TIMEOUT`]; it is armed only for the nearest deadline.
+//! Liveness without idle wakeups, probing only on doubt. Reuse after a
+//! quiet spell sends at once: what usually kills a quiet connection (a new
+//! network, a resume from sleep) advances the [`crate::network`]
+//! generation, which retires it from reuse without a round trip. A
+//! connection becomes suspect when an active stream has been silent for
+//! [`STALL`]: it then answers a `PING`, new streams' HEADERS wait for the
+//! ACK, and an ACK missing for [`probe_wait`] (a few of this connection's
+//! measured round trips, from the SETTINGS exchange or the last `PING`)
+//! fails the connection (unsent requests retry on a new one). A read or
+//! write error fails it outright. Each attached stream also honours the
+//! request's idle timeout. One driver timer serves all of it, plus the
+//! idle connection's expiry after [`IDLE_TIMEOUT`]; it is armed only for
+//! the nearest deadline.
 
 use std::collections::VecDeque;
 use std::future::{Future, poll_fn};
@@ -36,7 +41,7 @@ use super::hpack::{self, Block};
 use super::inflate::{ACCEPT_ENCODING, Decoder as Inflate};
 use super::pool::IDLE_TIMEOUT;
 use super::stream::Conn;
-use super::{AT_RISK, Failed, Flow, PING_TIMEOUT};
+use super::{Failed, Flow, PING_TIMEOUT};
 use crate::error::{NetError, TimeoutPhase};
 use crate::platform::Prepared;
 use crate::reactor::ChunkSender;
@@ -53,6 +58,19 @@ const MAX_HEADER_LIST: usize = 64 * 1024;
 const MAX_WINDOW: i64 = (1 << 31) - 1;
 /// Silence on an active stream after which the connection is probed.
 const STALL: Duration = Duration::from_secs(30);
+/// Probe budget before any round trip was measured.
+const PROBE_UNKNOWN: Duration = Duration::from_secs(1);
+/// Least probe budget: scheduling jitter on either end, not the path.
+const PROBE_FLOOR: Duration = Duration::from_millis(250);
+
+/// How long a liveness `PING` may go unanswered: four round trips of this
+/// connection (`rtt`, its last measurement), within [`PROBE_FLOOR`] and
+/// [`PING_TIMEOUT`]; [`PROBE_UNKNOWN`] before any.
+fn probe_wait(rtt: Option<Duration>) -> Duration {
+    rtt.map_or(PROBE_UNKNOWN, |r| {
+        r.saturating_mul(4).clamp(PROBE_FLOOR, PING_TIMEOUT)
+    })
+}
 
 // ——————————————————————————————— frames ———————————————————————————————
 
@@ -360,6 +378,10 @@ struct State {
     last_rx: Instant,
     /// Our `PING` awaiting its ACK, sent at; new streams wait for the ACK.
     ping: Option<Instant>,
+    /// Our first SETTINGS (queued with the preface), until its ACK.
+    settings_sent: Option<Instant>,
+    /// Last measured round trip (SETTINGS or `PING` ACK).
+    rtt: Option<Duration>,
     /// The server reset a stream with `HTTP_1_1_REQUIRED`.
     h1_required: bool,
     /// The driver's waker, lent to attached streams' flow control.
@@ -430,6 +452,8 @@ impl H2Conn {
                 idle_since: now,
                 last_rx: now,
                 ping: None,
+                settings_sent: Some(now),
+                rtt: None,
                 h1_required: false,
                 driver_waker: None,
             }),
@@ -498,11 +522,6 @@ impl H2Conn {
                     err: NetError::Protocol("HTTP/2 connection is closing".into()),
                     retry: true,
                 });
-            }
-            let now = Instant::now();
-            if s.ping.is_none() && now.duration_since(s.last_rx) >= AT_RISK {
-                // Quiet too long to trust: the server answers a PING first.
-                s.send_ping(now);
             }
             let id = s.next_id;
             s.next_id += 2;
@@ -699,7 +718,7 @@ impl State {
     /// timeout, a stall probe, a stream's idle timeout, the idle expiry.
     fn deadline(&self) -> Option<Instant> {
         let mut at = match self.ping {
-            Some(t) => Some(t + PING_TIMEOUT),
+            Some(t) => Some(t + probe_wait(self.rtt)),
             None if self.active > 0 => Some(self.last_rx + STALL),
             None => None,
         };
@@ -718,7 +737,7 @@ impl State {
     /// Act on the deadlines passed at `now`; `Err` = the connection is dead.
     fn expire(&mut self, h2: &H2Conn, now: Instant) -> Result<(), NetError> {
         match self.ping {
-            Some(t) if now >= t + PING_TIMEOUT => {
+            Some(t) if now >= t + probe_wait(self.rtt) => {
                 return Err(NetError::timeout(TimeoutPhase::Idle));
             }
             None if self.active > 0 && now >= self.last_rx + STALL => self.send_ping(now),
@@ -1012,7 +1031,11 @@ fn frame(
             if fh.stream != 0 {
                 return Err(conn_err(PROTOCOL_ERROR, "SETTINGS on a stream"));
             }
-            if fh.flags & ACK == 0 {
+            if fh.flags & ACK != 0 {
+                if let Some(t) = s.settings_sent.take() {
+                    s.rtt = Some(now.saturating_duration_since(t));
+                }
+            } else {
                 let delta =
                     apply_settings(&mut s.peer, p).map_err(|c| conn_err(c, "bad SETTINGS"))?;
                 for (_, st) in s.streams.iter_mut() {
@@ -1029,9 +1052,9 @@ fn frame(
             if fh.flags & ACK == 0 {
                 frame_head(&mut s.ctrl, 8, PING, ACK, 0);
                 s.ctrl.extend_from_slice(p);
-            } else {
+            } else if let Some(t) = s.ping.take() {
                 // Alive: release the streams held for it.
-                s.ping = None;
+                s.rtt = Some(now.saturating_duration_since(t));
             }
         }
         GOAWAY => {
@@ -1359,63 +1382,102 @@ mod tests {
         }
     }
 
-    fn ack(h2: &H2Conn, now: Instant) {
+    /// Feed the driver one control frame with an ACK flag.
+    fn ack(h2: &H2Conn, kind: u8, now: Instant) {
         let mut r = Reader {
             hpack: hpack::Decoder::new(HEADER_TABLE),
             partial: None,
         };
+        let len = if kind == PING { 8 } else { 0 };
         let head = FrameHead {
-            len: 8,
-            kind: PING,
+            len,
+            kind,
             flags: ACK,
             stream: 0,
         };
+        let payload = Bytes::from_static(&[0; 8]).slice(..len);
         let mut s = h2.lock();
-        frame(h2, &mut s, &mut r, head, &Bytes::from_static(&[0; 8]), now).expect("ack");
+        frame(h2, &mut s, &mut r, head, &payload, now).expect("ack");
     }
 
-    /// A quiet connection holds new streams until a PING comes back, and
-    /// an unanswered PING kills it; a fresh one sends at once.
     #[test]
-    fn quiet_connection_pings_before_reuse() {
-        let flow = Arc::new(Flow::default());
-        let req = get("https://example.com/");
-        let h2 = H2Conn::new(crate::network::current());
-        drop(h2.open(&req, "example.com", &flow).expect("open"));
-        assert!(h2.lock().ping.is_none(), "fresh connection: no probe");
+    fn probe_wait_follows_the_round_trip() {
+        assert_eq!(probe_wait(None), PROBE_UNKNOWN, "nothing measured yet");
+        let ms = Duration::from_millis;
+        assert_eq!(
+            probe_wait(Some(ms(1))),
+            PROBE_FLOOR,
+            "loopback: jitter floor"
+        );
+        assert_eq!(probe_wait(Some(ms(200))), ms(800));
+        assert_eq!(probe_wait(Some(Duration::from_secs(5))), PING_TIMEOUT);
+    }
 
+    /// Reuse after any quiet spell sends at once: no probe, nothing held.
+    #[test]
+    fn quiet_connection_is_reused_without_a_probe() {
+        let flow = Arc::new(Flow::default());
         let h2 = H2Conn::new(crate::network::current());
-        let quiet = Instant::now().checked_sub(AT_RISK).expect("uptime");
-        h2.lock().last_rx = quiet;
-        let stream = h2.open(&req, "example.com", &flow).expect("open");
-        let sent = {
-            let s = h2.lock();
+        let long_ago = Instant::now().checked_sub(IDLE_TIMEOUT).expect("uptime");
+        h2.lock().last_rx = long_ago;
+        let stream = h2.open(&get("https://example.com/"), "example.com", &flow);
+        let s = h2.lock();
+        assert!(stream.is_ok() && s.ping.is_none(), "no probe on reuse");
+        assert_eq!(s.opening.len(), 1, "HEADERS queued, not held");
+    }
+
+    /// The SETTINGS exchange measures the round trip before any PING.
+    #[test]
+    fn settings_ack_measures_the_round_trip() {
+        let h2 = H2Conn::new(crate::network::current());
+        let sent = h2.lock().settings_sent.expect("queued with the preface");
+        ack(&h2, SETTINGS, sent + Duration::from_millis(40));
+        let s = h2.lock();
+        assert_eq!(s.rtt, Some(Duration::from_millis(40)));
+        assert!(s.settings_sent.is_none(), "measured once");
+    }
+
+    /// Doubt (an active stream silent for STALL) probes; new streams wait for
+    /// the ACK, which releases them and refreshes the round trip; a probe
+    /// unanswered for `probe_wait` fails the connection.
+    #[test]
+    fn stalled_connection_is_probed_within_its_round_trip() {
+        let h2 = H2Conn::new(crate::network::current());
+        let t0 = Instant::now();
+        {
+            let mut s = h2.lock();
+            s.active = 1;
+            s.last_rx = t0;
+            assert_eq!(s.deadline(), Some(t0 + STALL));
+            s.expire(&h2, t0 + STALL).expect("probe");
             assert!(
                 s.ctrl
                     .ends_with(&[0, 0, 8, PING, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
             );
-            s.ping.expect("ping outstanding")
-        };
-        assert_eq!(h2.lock().deadline(), Some(sent + PING_TIMEOUT));
-        ack(&h2, Instant::now());
-        assert!(h2.lock().ping.is_none(), "released");
-        drop(stream);
-
-        let h2 = H2Conn::new(crate::network::current());
-        h2.lock().last_rx = quiet;
-        drop(h2.open(&req, "example.com", &flow).expect("open"));
-        let sent = h2.lock().ping.expect("ping");
-        let mut s = h2.lock();
-        assert!(s.expire(&h2, sent + PING_TIMEOUT / 2).is_ok());
-        assert!(
-            matches!(
-                s.expire(&h2, sent + PING_TIMEOUT),
-                Err(NetError::Timeout {
-                    phase: TimeoutPhase::Idle
-                })
-            ),
-            "dead"
-        );
+            assert_eq!(s.ping, Some(t0 + STALL), "new streams held");
+            assert_eq!(s.deadline(), Some(t0 + STALL + PROBE_UNKNOWN));
+        }
+        ack(&h2, PING, t0 + STALL + Duration::from_millis(100));
+        {
+            let mut s = h2.lock();
+            assert!(s.ping.is_none(), "released");
+            assert_eq!(s.rtt, Some(Duration::from_millis(100)));
+            // The next probe is bounded by the measured round trip.
+            let t1 = t0 + 2 * STALL;
+            s.ping = Some(t1);
+            let wait = probe_wait(s.rtt);
+            assert_eq!(wait, Duration::from_millis(400));
+            assert!(s.expire(&h2, t1 + wait / 2).is_ok());
+            assert!(
+                matches!(
+                    s.expire(&h2, t1 + wait),
+                    Err(NetError::Timeout {
+                        phase: TimeoutPhase::Idle
+                    })
+                ),
+                "dead"
+            );
+        }
     }
 
     /// A connection from an earlier network generation takes no new stream
