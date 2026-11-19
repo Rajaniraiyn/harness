@@ -28,7 +28,7 @@ use std::future::Future;
 use std::iter;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU16, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{LazyLock, Mutex, MutexGuard, OnceLock};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
@@ -133,7 +133,7 @@ const SHARDS: usize = 16;
 /// Ordered sleeps of one [`Qos`] class plus their shared OS alarm.
 ///
 /// Sleeps live in [`SHARDS`] ordered maps (the inserting thread picks one).
-/// `armed` (ns since [`EPOCH`], `u64::MAX` = disarmed) is the latest instant
+/// `armed` (ns since [`epoch`], `u64::MAX` = disarmed) is the latest instant
 /// the alarm will fire by; an insert takes `arming` only to move it earlier.
 /// `fire` resets `armed` before scanning the shards and an insert checks it
 /// after its shard insert (both `SeqCst`), so every entry is either seen by
@@ -200,11 +200,15 @@ pub(crate) fn ones(mut mask: u16) -> impl Iterator<Item = usize> {
     })
 }
 
-/// Origin of the drivers' nanosecond clock.
-static EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
+/// Origin of the drivers' nanosecond clock. (A `OnceLock`: `LazyLock` adds a
+/// poisoning panic path `Instant::now` can never take.)
+fn epoch() -> Instant {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    *EPOCH.get_or_init(Instant::now)
+}
 
 fn nanos(t: Instant) -> u64 {
-    u64::try_from(t.saturating_duration_since(*EPOCH).as_nanos()).unwrap_or(u64::MAX - 1)
+    u64::try_from(t.saturating_duration_since(epoch()).as_nanos()).unwrap_or(u64::MAX - 1)
 }
 
 /// Shard indices handed out so far (one per inserting thread, round robin).
@@ -379,12 +383,14 @@ impl Driver {
         let mut next: Option<(Instant, Instant)> = None;
         for i in ones(self.occupied.load(Ordering::SeqCst)) {
             let mut s = self.shard(i);
-            let mut expired = iter::from_fn(|| {
-                let e = s.timers.first_entry().filter(|e| e.key().0 <= now)?;
-                Some(e.remove().0)
-            });
-            first = first.or_else(|| expired.next());
-            due.extend(expired);
+            while let Some(e) = s.timers.first_entry().filter(|e| e.key().0 <= now) {
+                let waker = e.remove().0;
+                if first.is_none() {
+                    first = Some(waker);
+                } else {
+                    due.push(waker);
+                }
+            }
             if s.timers.is_empty() {
                 self.occupied.fetch_and(!(1 << i), Ordering::SeqCst);
                 continue;

@@ -78,10 +78,13 @@ impl<T> Default for RunQueue<T> {
 impl<T> RunQueue<T> {
     /// Queue every task of `tasks` as `origin`.
     pub(crate) fn push_all(&mut self, tasks: impl IntoIterator<Item = T>, origin: Origin) {
-        match origin {
-            Origin::Woken => self.woken.extend(tasks),
-            Origin::Spawned => self.fresh.extend(tasks),
-        }
+        let fifo = match origin {
+            Origin::Woken => &mut self.woken,
+            Origin::Spawned => &mut self.fresh,
+        };
+        // One `push_back` per task: `extend` would add a reserving copy of
+        // the loop per iterator type for queues that are rarely short of room.
+        tasks.into_iter().for_each(|t| fifo.push_back(t));
     }
 
     #[cfg(any(test, kani))]
