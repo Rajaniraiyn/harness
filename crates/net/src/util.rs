@@ -36,10 +36,15 @@ pub(crate) fn list<'h>(
 }
 
 /// `true` when the field `name` lists `token` (case-insensitive), e.g.
-/// `Connection: close`.
+/// `Connection: close`. Nested `any`s, not [`list`]: the flattening
+/// adaptor costs ~0.5 KB per caller in the size reference.
 #[cfg(any(target_os = "linux", all(windows, feature = "winsock-transport")))]
 pub(crate) fn has_token(headers: &HeaderMap, name: &HeaderName, token: &[u8]) -> bool {
-    list(headers, name).any(|t| t.eq_ignore_ascii_case(token))
+    headers.get_all(name).iter().any(|v| {
+        v.as_bytes()
+            .split(|&b| b == b',')
+            .any(|t| t.trim_ascii().eq_ignore_ascii_case(token))
+    })
 }
 
 /// A URI host without IPv6 brackets (`[::1]` → `::1`).

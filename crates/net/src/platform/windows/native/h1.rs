@@ -263,13 +263,18 @@ pub(crate) fn framing(
 /// # Errors
 /// Invalid or conflicting values.
 pub(crate) fn content_length(headers: &HeaderMap) -> Result<Option<u64>, NetError> {
-    list(headers, &header::CONTENT_LENGTH).try_fold(None, |len, part| {
-        let n = parse_u64(part).ok_or_else(|| bad("content-length"))?;
-        if len.is_some_and(|l| l != n) {
-            return Err(bad("conflicting content-length"));
+    let mut len: Option<u64> = None;
+    // Nested loops, not `list(..).try_fold`: smaller code (no flattening adaptor).
+    for v in headers.get_all(header::CONTENT_LENGTH) {
+        for part in v.as_bytes().split(|&b| b == b',') {
+            let n = parse_u64(trim(part)).ok_or_else(|| bad("content-length"))?;
+            if len.is_some_and(|l| l != n) {
+                return Err(bad("conflicting content-length"));
+            }
+            len = Some(n);
         }
-        Ok(Some(n))
-    })
+    }
+    Ok(len)
 }
 
 fn trim(mut v: &[u8]) -> &[u8] {
