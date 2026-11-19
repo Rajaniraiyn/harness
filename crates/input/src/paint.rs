@@ -9,8 +9,10 @@
 //! and only rows the buffer reports as edited are measured again.
 //!
 //! When the buffer needs more screen rows than the budget (`max_rows`, capped by
-//! the terminal height), a window of whole buffer rows is painted; `↑`/`↓`/`↕` in
-//! the continuation gutter mark hidden content.
+//! the terminal height), a window of screen rows is painted: a wrapped buffer row
+//! taller than the budget is clipped rather than left to scroll the terminal.
+//! `↑`/`↓`/`↕` in the continuation gutter mark hidden content. Vertical motion
+//! ([`Painter::move_rows`]) also walks screen rows, so `↑`/`↓` follow soft wrap.
 //!
 //! Host integration: OSC 133 semantic prompt marks (`A`/`B` per row, `k=s` for
 //! continuation rows, `C`/`D` around commands) and synchronized output (`?2026`).
@@ -20,7 +22,7 @@ use std::fmt::Write as _;
 
 use unicode_segmentation::UnicodeSegmentation;
 
-use super::buffer::{self, LineBuf};
+use super::buffer::{self, Dir, LineBuf};
 use super::display;
 use crate::Helper;
 
@@ -72,36 +74,104 @@ impl Pos {
     }
 }
 
-/// Where soft-wrapped `body` (no `\n`) ends when it starts after `prefix` columns.
-/// Laying out `body[..cursor]` gives the cursor's position, since the cursor is
-/// always on a grapheme boundary.
-fn layout(prefix: usize, body: &str, width: usize) -> Pos {
-    let w = width.max(1);
-    let at = |x: usize| Pos {
+/// Position of column `x` of a soft-wrapped run at width `w`.
+fn at(x: usize, w: usize) -> Pos {
+    Pos {
         row: x / w,
         col: x % w,
-    };
-    if display::plain_ascii(body) {
-        return at(prefix + body.len());
     }
-    let mut p = at(prefix);
-    for g in body.graphemes(true) {
+}
+
+/// The grapheme boundaries of a soft-wrapped row, each with the screen position
+/// the cursor shows at there: the start of the grapheme after it, then the
+/// row's end (`body.len()`, where the next row would start).
+struct Cells<'a> {
+    w: usize,
+    end: Pos,
+    it: unicode_segmentation::GraphemeIndices<'a>,
+    /// `body.len()` until the end boundary is yielded.
+    len: Option<usize>,
+}
+
+impl Iterator for Cells<'_> {
+    /// (byte offset, position)
+    type Item = (usize, Pos);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let Some((i, g)) = self.it.next() else {
+            return self.len.take().map(|len| (len, self.end));
+        };
         let gw = display::grapheme_cols(g);
-        if p.col > 0 && p.col + gw > w {
-            p = Pos {
+        let p = &mut self.end;
+        if p.col > 0 && p.col + gw > self.w {
+            // Does not fit the rest of the row: the host wraps it, leaving a gap.
+            *p = Pos {
                 row: p.row + 1,
                 col: 0,
             };
         }
+        let start = *p;
         p.col += gw;
-        if p.col >= w {
-            p = Pos {
+        if p.col >= self.w {
+            *p = Pos {
                 row: p.row + 1,
                 col: 0,
             };
+        }
+        Some((i, start))
+    }
+}
+
+fn cells(prefix: usize, body: &str, width: usize) -> Cells<'_> {
+    let w = width.max(1);
+    Cells {
+        w,
+        end: at(prefix, w),
+        it: body.grapheme_indices(true),
+        len: Some(body.len()),
+    }
+}
+
+/// Where soft-wrapped `body` (no `\n`) ends when it starts after `prefix` columns.
+fn layout(prefix: usize, body: &str, width: usize) -> Pos {
+    cursor_pos(prefix, body, body.len(), width)
+}
+
+/// Where the cursor at grapheme boundary `cur` of row `body` shows: on the
+/// grapheme after it (so before a wide char that wrapped early it sits at the
+/// start of the next screen row, not in the gap), else at the row's end.
+/// Runs every frame, so ASCII (no early wraps) takes the arithmetic path.
+fn cursor_pos(prefix: usize, body: &str, cur: usize, width: usize) -> Pos {
+    if display::plain_ascii(body) {
+        return at(prefix + cur, width.max(1));
+    }
+    cells(prefix, body, width)
+        .find(|&(i, _)| i >= cur)
+        .map_or(Pos::ORIGIN, |(_, p)| p)
+}
+
+/// Byte offset of the first boundary on screen row `k` or later of `body`.
+fn row_start(prefix: usize, body: &str, width: usize, k: usize) -> usize {
+    cells(prefix, body, width)
+        .find(|&(_, p)| p.row >= k)
+        .map_or(body.len(), |(i, _)| i)
+}
+
+/// The grapheme boundary of `body` shown on screen row `t.row` nearest column
+/// `t.col` without passing it (the row's first when `t.col` is before it). The
+/// boundary after a row filled to the margin shows on the next row, so the
+/// cursor stops before that row's last cell, as hosts' editors do.
+fn offset_at(prefix: usize, body: &str, width: usize, t: Pos) -> usize {
+    let mut best = None;
+    for (i, p) in cells(prefix, body, width) {
+        if p.row > t.row {
+            return best.unwrap_or(i);
+        }
+        if p.row == t.row && (best.is_none() || p.col <= t.col) {
+            best = Some(i);
         }
     }
-    p
+    best.unwrap_or(body.len())
 }
 
 /// Same-width gutter for continuation rows: prompt graphemes → `.`, whitespace kept.
@@ -139,9 +209,14 @@ pub(crate) struct Painter {
     caps: Caps,
     width: usize,
     height: usize,
-    /// Visible buffer rows `top..end` of the last full frame.
-    top: usize,
-    end: usize,
+    /// First visible screen row, counted from the top of buffer row 0.
+    wtop: usize,
+    /// Visible screen rows of the last full frame; `None` forces a full repaint.
+    shown: Option<(usize, usize)>,
+    /// `(cursor, column)` left by the last vertical motion: while the cursor is
+    /// still there, the next one aims for the same column (so crossing a short
+    /// row does not lose it). Any other cursor change ends the run by itself.
+    goal: Option<(usize, usize)>,
     /// Terminal cursor, relative to the region's top-left.
     cursor: Pos,
     /// End of the last painted row.
@@ -164,8 +239,9 @@ impl Painter {
             caps: Caps::PLAIN,
             width: 80,
             height: 24,
-            top: 0,
-            end: usize::MAX,
+            wtop: 0,
+            shown: None,
+            goal: None,
             cursor: Pos::ORIGIN,
             last: Pos::ORIGIN,
             done: false,
@@ -193,7 +269,8 @@ impl Painter {
         self.caps = caps;
         self.width = width.max(1);
         self.height = height.max(1);
-        self.top = 0;
+        self.wtop = 0;
+        self.goal = None;
         self.last = Pos::ORIGIN;
         self.done = false;
         self.rows.clear();
@@ -259,34 +336,63 @@ impl Painter {
 
         let crow = line.cursor_row();
         let start = buffer::line_start(text, line.cursor);
-        (crow, layout(prefix, &text[start..line.cursor], width))
+        let body = &text[start..buffer::line_end(text, line.cursor)];
+        (crow, cursor_pos(prefix, body, line.cursor - start, width))
     }
 
-    /// Screen rows taken by buffer rows `from..to`.
-    fn screen_rows(&self, from: usize, to: usize) -> usize {
-        self.rows[from..to].iter().map(|p| p.rows()).sum()
+    /// Screen row where buffer row `i` starts, counted from buffer row 0.
+    fn row_top(&self, i: usize) -> usize {
+        self.rows[..i].iter().map(|p| p.rows()).sum()
     }
 
-    /// Visible window of buffer rows around `crow`, stable across calls.
-    fn window(&self, crow: usize) -> (usize, usize) {
+    /// Visible screen rows around screen row `cur` of `total`, stable across
+    /// calls: scrolls only as far as needed to show `cur`, and leaves no budget
+    /// unused while content above is hidden.
+    fn window(&self, cur: usize, total: usize) -> (usize, usize) {
         let budget = self.budget();
-        let total = self.rows.len();
-        let mut top = self.top.min(crow);
-        let mut used = self.screen_rows(top, crow + 1);
-        while used > budget && top < crow {
-            used -= self.rows[top].rows();
-            top += 1;
+        let mut top = self.wtop.min(cur);
+        if cur >= top + budget {
+            top = cur + 1 - budget;
         }
-        let mut end = crow + 1;
-        while end < total && used + self.rows[end].rows() <= budget {
-            used += self.rows[end].rows();
-            end += 1;
+        top = top.min(total.saturating_sub(budget));
+        (top, (top + budget).min(total))
+    }
+
+    /// Move the cursor up to `n` screen rows in `dir`, following soft wrap, to
+    /// the run's goal column (see `goal`). `false` when already on the first /
+    /// last screen row.
+    pub(crate) fn move_rows(&mut self, line: &mut LineBuf, n: usize, dir: Dir) -> bool {
+        let (mut crow, cpos) = self.measure(line);
+        let col = match self.goal {
+            Some((at, col)) if at == line.cursor => col,
+            _ => cpos.col,
+        };
+        let mut srow = cpos.row;
+        let mut moved = false;
+        for _ in 0..n {
+            match dir {
+                Dir::Up if srow > 0 => srow -= 1,
+                Dir::Up if crow > 0 => {
+                    crow -= 1;
+                    srow = self.rows[crow].row;
+                }
+                Dir::Down if srow < self.rows[crow].row => srow += 1,
+                Dir::Down if crow + 1 < self.rows.len() => {
+                    crow += 1;
+                    srow = 0;
+                }
+                _ => break,
+            }
+            moved = true;
         }
-        while top > 0 && used + self.rows[top - 1].rows() <= budget {
-            top -= 1;
-            used += self.rows[top].rows();
+        if moved {
+            let r = buffer::row_range(line.text(), crow);
+            let body = &line.text()[r.clone()];
+            let t = Pos { row: srow, col };
+            line.cursor = r.start + offset_at(self.cont.len(), body, self.width, t);
+            self.goal = Some((line.cursor, col));
         }
-        (top, end)
+        moved
     }
 
     /// Repaint as much as `repaint` asks; a cursor-only repaint becomes a full one
@@ -296,19 +402,21 @@ impl Painter {
             return;
         }
         let (crow, cpos) = self.measure(line);
-        let (top, end) = self.window(crow);
+        let cur = self.row_top(crow) + cpos.row;
+        let all = self.row_top(self.rows.len());
+        let (wtop, wend) = self.window(cur, all);
         let target = Pos {
-            row: self.screen_rows(top, crow) + cpos.row,
+            row: cur - wtop,
             col: cpos.col,
         };
-        if repaint == Repaint::Cursor && (top, end) == (self.top, self.end) {
+        if repaint == Repaint::Cursor && self.shown == Some((wtop, wend)) {
             self.move_to(target);
             return;
         }
 
         let text = line.text();
-        let total = self.rows.len();
-        let f = &mut self.frame;
+        let (width, prefix) = (self.width, self.cont.len());
+        let mut f = std::mem::take(&mut self.frame);
         if self.caps.sync {
             f.push_str("\x1b[?2026h");
         }
@@ -318,69 +426,106 @@ impl Painter {
         }
         f.push_str("\r\x1b[J");
 
-        let mut srow = 0usize;
-        for (i, body) in text.split('\n').enumerate().take(end).skip(top) {
-            if i > top {
+        let mut gutter_shown = false;
+        let mut to = 0usize;
+        for (i, body) in text.split('\n').enumerate() {
+            let row_end = self.rows[i];
+            let n = row_end.rows();
+            // This buffer row covers screen rows `from..to`.
+            let from = to;
+            to += n;
+            if to <= wtop {
+                continue;
+            }
+            if from >= wend {
+                break;
+            }
+            // Its screen rows `k0..k1` are inside the window.
+            let k0 = wtop.saturating_sub(from);
+            let k1 = (wend - from).min(n);
+            if from > wtop {
                 f.push_str("\r\n");
             }
-            if i == 0 {
-                if self.caps.osc133 {
-                    let cl = if total > 1 { "w" } else { "line" };
-                    let _ = write!(f, "\x1b]133;A;cl={cl}\x07");
-                }
-                f.push_str(&self.prompt);
-                let hint = text.is_empty() && !self.done;
-                if let Some(ph) = self.placeholder.as_deref().filter(|_| hint) {
-                    let room = self.width - 1 - self.cont.len() % self.width;
-                    let ph = &ph[..display::col_to_offset(ph, room)];
-                    if !ph.is_empty() {
-                        let _ = write!(f, "{PLACEHOLDER}{ph}{RESET}");
-                    }
-                }
+            let a = if k0 == 0 {
+                0
             } else {
-                if self.caps.osc133 {
-                    f.push_str("\x1b]133;A;k=s\x07");
-                }
-                let above = i == top && top > 0;
-                let below = i + 1 == end && end < total;
+                row_start(prefix, body, width, k0)
+            };
+            // A row clipped at the top continues mid-row, with no gutter.
+            if k0 == 0 {
+                // First gutter under hidden rows; last gutter above hidden rows.
+                let above = wtop > 0 && !gutter_shown;
+                let below = wend < all && to >= wend;
                 let mark = match (above, below) {
                     (true, true) => Some('↕'),
                     (true, false) => Some('↑'),
                     (false, true) => Some('↓'),
                     (false, false) => None,
                 };
-                match mark.filter(|_| !self.cont.is_empty()) {
-                    Some(m) => {
-                        let _ = write!(f, "{DIM}{m}{RESET}{}", &self.cont[1..]);
-                    }
-                    None => f.push_str(&self.cont),
-                }
+                self.lead(&mut f, i, text, mark);
+                gutter_shown = true;
             }
-            if self.caps.osc133 {
-                f.push_str("\x1b]133;B\x07");
-            }
+            let b = if k1 == n {
+                body.len()
+            } else {
+                row_start(prefix, body, width, k1)
+            };
             self.scratch.clear();
-            display::visible(body, &mut self.scratch);
-            helper.highlight(&self.scratch, f);
+            display::visible(&body[a..b], &mut self.scratch);
+            helper.highlight(&self.scratch, &mut f);
 
-            let row_end = self.rows[i];
-            if row_end.row > 0 && row_end.col == 0 {
+            if k1 == n && row_end.row > k0 && row_end.col == 0 {
                 // Ended exactly at the margin: leave pending-wrap for a real row.
                 f.push_str("\r\n");
             }
             self.last = Pos {
-                row: srow + row_end.row,
-                col: row_end.col,
+                row: from + k1 - 1 - wtop,
+                // A row clipped at the bottom ends in (or wrapping from) the last column.
+                col: if k1 == n { row_end.col } else { width - 1 },
             };
-            srow += row_end.rows();
         }
+        self.frame = f;
         self.cursor = self.last;
-        self.top = top;
-        self.end = end;
+        self.wtop = wtop;
+        self.shown = Some((wtop, wend));
         self.move_to(target);
         self.frame.push_str("\x1b[?25h");
         if self.caps.sync {
             self.frame.push_str("\x1b[?2026l");
+        }
+    }
+
+    /// What precedes buffer row `i` of `text`: the prompt (and placeholder) on
+    /// row 0, else the continuation gutter, its first cell replaced by `mark`
+    /// for hidden rows. Then the OSC 133 marks around it.
+    fn lead(&self, f: &mut String, i: usize, text: &str, mark: Option<char>) {
+        if i == 0 {
+            if self.caps.osc133 {
+                let cl = if self.rows.len() > 1 { "w" } else { "line" };
+                let _ = write!(f, "\x1b]133;A;cl={cl}\x07");
+            }
+            f.push_str(&self.prompt);
+            let hint = text.is_empty() && !self.done;
+            if let Some(ph) = self.placeholder.as_deref().filter(|_| hint) {
+                let room = self.width - 1 - self.cont.len() % self.width;
+                let ph = &ph[..display::col_to_offset(ph, room)];
+                if !ph.is_empty() {
+                    let _ = write!(f, "{PLACEHOLDER}{ph}{RESET}");
+                }
+            }
+        } else {
+            if self.caps.osc133 {
+                f.push_str("\x1b]133;A;k=s\x07");
+            }
+            match mark.filter(|_| !self.cont.is_empty()) {
+                Some(m) => {
+                    let _ = write!(f, "{DIM}{m}{RESET}{}", &self.cont[1..]);
+                }
+                None => f.push_str(&self.cont),
+            }
+        }
+        if self.caps.osc133 {
+            f.push_str("\x1b]133;B\x07");
         }
     }
 
@@ -413,7 +558,7 @@ impl Painter {
     /// Forget the drawn region: the next frame starts at the cursor's row.
     fn forget(&mut self) {
         self.cursor = Pos::ORIGIN;
-        self.end = usize::MAX;
+        self.shown = None;
     }
 
     pub(crate) fn clear_screen(&mut self) {
@@ -424,16 +569,37 @@ impl Painter {
     /// Hosts reflow soft-wrapped rows on resize. Recompute the cursor
     /// position at the new width using the last painted `line`.
     pub(crate) fn resize(&mut self, line: &mut LineBuf, (width, height): (usize, usize)) {
+        // The text drawn at the window's top-left, from the old layout: buffer
+        // row `ti`, byte `off` (its last painted frame is still on screen).
+        let prefix = self.cont.len();
+        let (mut ti, mut from) = (0, 0);
+        while ti + 1 < self.rows.len() && from + self.rows[ti].rows() <= self.wtop {
+            from += self.rows[ti].rows();
+            ti += 1;
+        }
+        let r = buffer::row_range(line.text(), ti);
+        let off = row_start(
+            prefix,
+            &line.text()[r.clone()],
+            self.width,
+            self.wtop - from,
+        );
+
         self.width = width.max(1);
         self.height = height.max(1);
         self.rows.clear();
         let (crow, cpos) = self.measure(line);
-        let top = self.top.min(crow);
+        let cur = self.row_top(crow) + cpos.row;
+        // Where that text lands after the host's reflow.
+        let body = &line.text()[r];
+        let top = self.row_top(ti) + cursor_pos(prefix, body, off, self.width).row;
+        self.wtop = top.min(cur);
         self.cursor = Pos {
-            row: self.screen_rows(top, crow) + cpos.row,
+            // The region cannot start above the screen.
+            row: (cur - self.wtop).min(self.height - 1),
             col: cpos.col,
         };
-        self.end = usize::MAX;
+        self.shown = None;
     }
 }
 
@@ -600,7 +766,7 @@ mod tests {
         let at = |c: char| text.find(c).expect("digit in text");
         let mut line = LineBuf::new(text, at('7'));
         let f = frame(&mut p, &mut line, Repaint::Full);
-        assert_eq!((p.top, p.end), (5, 8));
+        assert_eq!(p.shown, Some((5, 8)));
         assert!(
             f.contains("\x1b[2m↑\x1b[0m 5") && f.contains("\x1b[2m↓\x1b[0m 7"),
             "{f:?}"
@@ -611,13 +777,86 @@ mod tests {
         // Above the window: scrolls up by one.
         line.cursor = at('4');
         frame(&mut p, &mut line, Repaint::Cursor);
-        assert_eq!((p.top, p.end), (4, 7));
-        // A wrapped row eats budget: at width 4 the long row needs 4 screen rows.
+        assert_eq!(p.shown, Some((4, 7)));
+        // A wrapped row eats budget: at width 4 the long row needs 4 screen rows
+        // (3 full + the empty one after the margin); only its tail fits.
         let text = "0\n1234567890\n2";
         let mut p = session("> ", None, 3, Caps::PLAIN, 4);
         let mut line = LineBuf::new(text, text.len());
+        let f = frame(&mut p, &mut line, Repaint::Full);
+        assert_eq!(p.shown, Some((3, 6)));
+        assert_eq!(
+            f,
+            "\x1b[?25l\r\x1b[J7890\r\n\r\n\x1b[2m↑\x1b[0m 2\x1b[4G\x1b[?25h"
+        );
+    }
+
+    #[test]
+    fn row_taller_than_budget_is_clipped() {
+        // 2 + 30 cols at width 10 = 4 screen rows; budget 2.
+        let body = "abcdefghijklmnopqrstuvwxyz0123";
+        let mut p = session("> ", None, 2, Caps::PLAIN, 10);
+        let mut line = LineBuf::new(body, body.len());
+        let f = frame(&mut p, &mut line, Repaint::Full);
+        assert_eq!(p.shown, Some((2, 4)));
+        // Only rows 2 and 3 of the wrap (`stuvwxyz01`, `23`), soft-wrapped.
+        assert_eq!(f, "\x1b[?25l\r\x1b[Jstuvwxyz0123\x1b[3G\x1b[?25h");
+        // Back to the start: the prompt row and the next one.
+        line.cursor = 0;
+        let f = frame(&mut p, &mut line, Repaint::Cursor);
+        assert_eq!(p.shown, Some((0, 2)));
+        assert!(f.contains("> abcdefghijklmnopqr\x1b[1A\x1b[3G"), "{f:?}");
+    }
+
+    #[test]
+    fn vertical_motion_follows_soft_wrap() {
+        let mut p = painter("> ", 10);
+        // Row 0 wraps into 3 screen rows: `> abcdefgh` / `ijklmnopqr` / `st`.
+        let mut line = LineBuf::new("abcdefghijklmnopqrst\nxy", 5);
         frame(&mut p, &mut line, Repaint::Full);
-        assert_eq!((p.top, p.end), (2, 3));
+        // Down stays in the same buffer row: column 7 on screen row 1 → `p`.
+        assert!(p.move_rows(&mut line, 1, Dir::Down));
+        assert_eq!(line.cursor, 15);
+        // Down onto the short last screen row: clamps to its end.
+        assert!(p.move_rows(&mut line, 1, Dir::Down));
+        assert_eq!(line.cursor, 20);
+        // Down into the next buffer row, still aiming for column 7 → end of `xy`.
+        assert!(p.move_rows(&mut line, 1, Dir::Down));
+        assert_eq!(line.cursor, 23);
+        assert!(!p.move_rows(&mut line, 1, Dir::Down), "last row");
+        // Up again restores the goal column on the full row.
+        assert!(p.move_rows(&mut line, 2, Dir::Up));
+        assert_eq!(line.cursor, 15);
+        assert!(p.move_rows(&mut line, 5, Dir::Up));
+        assert_eq!(line.cursor, 5);
+        assert!(!p.move_rows(&mut line, 1, Dir::Up), "first row");
+    }
+
+    #[test]
+    fn vertical_motion_at_margin_and_wide_chars() {
+        // `> abcdefgh` fills the row exactly; the end shows on the next row.
+        let mut p = painter("> ", 10);
+        let mut line = LineBuf::new("abcdefgh", 8);
+        frame(&mut p, &mut line, Repaint::Full);
+        assert!(p.move_rows(&mut line, 1, Dir::Up));
+        assert_eq!(line.cursor, 0, "column 0 is in the prompt → first cell");
+        p.goal = Some((line.cursor, 9));
+        assert!(p.move_rows(&mut line, 1, Dir::Down));
+        assert_eq!(line.cursor, 8, "back to the end");
+        assert!(p.move_rows(&mut line, 1, Dir::Up));
+        assert_eq!(line.cursor, 7, "before `h`, not after it on the next row");
+
+        // `> ab` then `你` cannot fit the last column: it starts the next row,
+        // and the cursor before it is shown there, not in the gap.
+        let mut p = painter("> ", 5);
+        let mut line = LineBuf::new("ab你c", 2);
+        frame(&mut p, &mut line, Repaint::Full);
+        assert_eq!(p.cursor, Pos { row: 1, col: 0 });
+        assert!(p.move_rows(&mut line, 1, Dir::Up));
+        assert_eq!(line.cursor, 0, "column 0 → first cell after the prompt");
+        p.goal = Some((line.cursor, 1));
+        assert!(p.move_rows(&mut line, 1, Dir::Down));
+        assert_eq!(line.cursor, 2, "inside the wide char → its start");
     }
 
     #[test]

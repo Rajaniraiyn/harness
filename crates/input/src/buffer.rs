@@ -4,7 +4,7 @@ use std::ops::Range;
 
 use memchr::{memchr, memchr_iter, memrchr};
 
-use super::display::{self, col_to_offset, grapheme_end, next_grapheme, prev_grapheme};
+use super::display::{grapheme_end, next_grapheme, prev_grapheme};
 
 /// Vertical direction of a row motion.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -136,29 +136,6 @@ impl LineBuf {
         self.cursor = self.text.len();
     }
 
-    /// One row in `dir`, keeping the display column. `false` at the first / last row.
-    pub(crate) fn move_row(&mut self, dir: Dir) -> bool {
-        let start = line_start(&self.text, self.cursor);
-        let end = line_end(&self.text, self.cursor);
-        let (row_start, row_end) = match dir {
-            Dir::Up if start > 0 => (line_start(&self.text, start - 1), start - 1),
-            Dir::Down if end < self.text.len() => (end + 1, line_end(&self.text, end + 1)),
-            _ => return false,
-        };
-        let col = display::cols(&self.text[start..self.cursor]);
-        self.cursor = row_start + col_to_offset(&self.text[row_start..row_end], col);
-        true
-    }
-
-    /// Up to `n` rows in `dir`, keeping the display column.
-    pub(crate) fn move_rows(&mut self, n: usize, dir: Dir) {
-        for _ in 0..n {
-            if !self.move_row(dir) {
-                break;
-            }
-        }
-    }
-
     /// 0-based row containing the cursor.
     #[inline]
     pub(crate) fn cursor_row(&self) -> usize {
@@ -226,8 +203,20 @@ pub(crate) fn line_start(s: &str, cur: usize) -> usize {
     memrchr(b'\n', &s.as_bytes()[..cur]).map_or(0, |i| i + 1)
 }
 
-fn line_end(s: &str, cur: usize) -> usize {
+/// End (before the `\n`) of the row containing `cur`.
+pub(crate) fn line_end(s: &str, cur: usize) -> usize {
     memchr(b'\n', &s.as_bytes()[cur..]).map_or(s.len(), |i| cur + i)
+}
+
+/// Byte range of row `i` (without its `\n`); empty at the end past the last row.
+pub(crate) fn row_range(s: &str, i: usize) -> Range<usize> {
+    let start = match i.checked_sub(1) {
+        None => 0,
+        Some(n) => memchr_iter(b'\n', s.as_bytes())
+            .nth(n)
+            .map_or(s.len(), |p| p + 1),
+    };
+    start..line_end(s, start)
 }
 
 fn is_word(c: char) -> bool {
@@ -265,7 +254,9 @@ fn next_word(s: &str, mut cur: usize) -> usize {
 
 #[cfg(any(test, kani))]
 mod checks {
-    use super::{Dir, LineBuf, Unchanged, grapheme_end, next_word, prev_word, shell_continuation};
+    use super::{
+        LineBuf, Unchanged, grapheme_end, next_word, prev_word, row_range, shell_continuation,
+    };
 
     pub(super) fn word_hops() {
         let s = "hello, world_x";
@@ -293,14 +284,12 @@ mod checks {
         assert_eq!(b.cursor, 4, "cursor after the break");
     }
 
-    pub(super) fn vertical_and_line_kill() {
+    pub(super) fn rows_and_line_kill() {
         let mut b = LineBuf::new("ab\ncd", 3);
-        assert!(b.move_row(Dir::Up), "row 1 → row 0");
-        assert_eq!(b.cursor, 0, "column 0 kept");
-        b.cursor = 1;
-        assert!(b.move_row(Dir::Down), "row 0 → row 1");
-        assert_eq!(b.cursor, 4, "column 1 kept");
-        assert!(!b.move_row(Dir::Down), "last row");
+        assert_eq!(row_range(b.text(), 0), 0..2, "row 0");
+        assert_eq!(row_range(b.text(), 1), 3..5, "row 1");
+        assert_eq!(row_range(b.text(), 2), 5..5, "past the end");
+        assert_eq!(b.cursor_row(), 1, "cursor on row 1");
         b.cursor = b.text().len();
         assert!(b.delete_to_line_start(), "kills `cd`");
         assert_eq!(b.text(), "ab\n", "row 1 emptied");
@@ -313,8 +302,8 @@ mod checks {
             1 => b.move_right(),
             2 => b.move_word_left(),
             3 => b.move_word_right(),
-            4 => _ = b.move_row(Dir::Up),
-            5 => _ = b.move_row(Dir::Down),
+            4 => b.move_line_start(),
+            5 => b.move_line_end(),
             6 => _ = b.delete_left(),
             7 => _ = b.delete_right(),
             8 => _ = b.delete_word_left(),
@@ -365,7 +354,7 @@ mod checks {
 
 #[cfg(test)]
 mod tests {
-    use super::{Dir, LineBuf, checks, grapheme_end};
+    use super::{LineBuf, checks, grapheme_end};
 
     #[test]
     fn word_hops() {
@@ -376,7 +365,7 @@ mod tests {
     fn shell_cont_and_edits() {
         checks::shell_cont_parity();
         checks::take_continuation();
-        checks::vertical_and_line_kill();
+        checks::rows_and_line_kill();
     }
 
     #[test]
@@ -454,17 +443,6 @@ mod tests {
         b.replace_before_cursor(4, "checkout");
         assert_eq!(b.text(), "git checkout tail");
         assert_eq!(b.cursor, 12);
-    }
-
-    #[test]
-    fn rows_and_page_motion() {
-        let mut b = LineBuf::new("a\nb\nc\nd\ne", 0);
-        b.move_rows(3, Dir::Down);
-        assert_eq!(b.cursor_row(), 3);
-        b.move_rows(2, Dir::Up);
-        assert_eq!(b.cursor_row(), 1);
-        b.move_rows(10, Dir::Up);
-        assert_eq!(b.cursor_row(), 0);
     }
 }
 

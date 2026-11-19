@@ -290,16 +290,11 @@ impl<H: Helper> Editor<H> {
             Action::MoveLineEnd => moved(line, LineBuf::move_line_end),
             Action::MoveBufStart => moved(line, LineBuf::move_buf_start),
             Action::MoveBufEnd => moved(line, LineBuf::move_buf_end),
-            Action::PageUp => {
-                line.move_rows(self.paint.page_rows(), Dir::Up);
-                Cursor
-            }
-            Action::PageDown => {
-                line.move_rows(self.paint.page_rows(), Dir::Down);
-                Cursor
-            }
-            Action::MoveUp if line.move_row(Dir::Up) => Cursor,
-            Action::MoveDown if line.move_row(Dir::Down) => Cursor,
+            Action::PageUp => self.page(line, Dir::Up),
+            Action::PageDown => self.page(line, Dir::Down),
+            // Screen rows (soft wrap included); past the first / last one, history.
+            Action::MoveUp if self.paint.move_rows(line, 1, Dir::Up) => Cursor,
+            Action::MoveDown if self.paint.move_rows(line, 1, Dir::Down) => Cursor,
             Action::MoveUp | Action::HistoryPrev => self.history_step(line, Dir::Up),
             Action::MoveDown | Action::HistoryNext => self.history_step(line, Dir::Down),
             Action::DeleteLeft => edited(line, LineBuf::delete_left),
@@ -333,6 +328,13 @@ impl<H: Helper> Editor<H> {
         send(term, &mut self.paint)?;
         term.suspend()?;
         Ok(Repaint::Full)
+    }
+
+    /// One page of screen rows; no history at the ends.
+    fn page(&mut self, line: &mut LineBuf, dir: Dir) -> Repaint {
+        let n = self.paint.page_rows();
+        self.paint.move_rows(line, n, dir);
+        Repaint::Cursor
     }
 
     fn history_step(&mut self, line: &mut LineBuf, dir: Dir) -> Repaint {
