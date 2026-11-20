@@ -111,6 +111,11 @@ rust-version.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Windows: net's own HTTP/1.1, HTTP/2 and WebSocket over Winsock + SChannel
+# instead of WinHTTP (docs/DECISIONS.md §3).
+winsock = ["net/winsock-transport"]
+
 [dependencies]
 lexopt = "0.3"
 find = { workspace = true }

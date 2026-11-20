@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Profile-guided release build of `harness` (`mise run build-pgo`; `NIGHTLY=1`
-# for the build-min lane on top). Steps: instrumented build of the binary and
-# examples/pgo-train, a training run, `llvm-profdata merge`, then the optimized
-# build. Code the training never reached is optimized for size as cold.
+# for the build-min lane on top; `FEATURES=winsock` for the Winsock stack).
+# Steps: instrumented build of the binary and examples/pgo-train, a training
+# run, `llvm-profdata merge`, then the optimized build.
 #
 # Output: target/<host>/release/harness(.exe). Profiles: target/pgo/.
 set -euo pipefail
@@ -25,6 +25,8 @@ mkdir -p "$pgo/raw"
 # Shared flags: the same for both builds so function hashes line up.
 base=()
 build=(--release --target "$host")
+# FEATURES="winsock": the same pipeline for that stack.
+[ -n "${FEATURES:-}" ] && build+=(--features "$FEATURES")
 if [ -n "${NIGHTLY:-}" ]; then
   base+=(-Zlocation-detail=none)
   build+=(-Zbuild-std=std,panic_abort -Zbuild-std-features=optimize_for_size)

@@ -89,8 +89,18 @@ TLS handshake rate (WinHTTP 206/s, p99 31 ms vs reqwest 1,010/s); `net` adds
 
 Levers rejected for the WinHTTP build were judged on a build whose CPU is
 mostly inside WinHTTP. The Winsock stack does its own parsing, TLS framing
-and HTTP/2, so PGO, `net` at `"s"`, the nightly lane and rust-lld each need
-their own measurement there before they are ruled in or out.
+and HTTP/2, so each lever is measured again there (`--features winsock`;
+`FEATURES=winsock bash scripts/pgo.sh`). Measured 2026-11-20, AC power:
+
+| Lever on Winsock | Size | Effect |
+|---|---:|---|
+| plain (net at opt-level 3) | 790 KB | baseline |
+| net at `"s"` / `"z"` | −78 / −109 KB (bench build) | SSE −23% / −34%, TLS SSE −81% / −73%, TLS 4 MB −14% / −20%: rejected, net stays at 3 |
+| PGO | 838 KB | training phases: seq −5%, conc −2%, 4 MB −8%, find −12%, rest flat |
+| build-min (nightly) | 673 KB | 4 MB −7%, rest flat: pure win where nightly is allowed |
+| build-min + PGO | 733 KB | seq −7%, 4 MB −18%, find −20%, rest flat |
+
+Still to measure on Winsock: rust-lld (−1 KB on WinHTTP).
 
 ## Candidates, not yet measured
 

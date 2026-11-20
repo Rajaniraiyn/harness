@@ -145,7 +145,19 @@ async fn get(client: &net::Client, url: &str) -> usize {
     }
 }
 
+/// Elapsed time of the last step, printed as a sub-phase of the net phase.
+struct Lap(std::time::Instant);
+
+impl Lap {
+    #[expect(clippy::print_stderr, reason = "phase timings double as a benchmark")]
+    fn lap(&mut self, name: &str) {
+        eprintln!("  {name:9} {:>8.2} ms", self.0.elapsed().as_secs_f64() * 1e3);
+        self.0 = std::time::Instant::now();
+    }
+}
+
 async fn train_net(base: &str) {
+    let mut t = Lap(std::time::Instant::now());
     let client = net::Client::builder()
         .proxy(net::ProxyOptions::None)
         .build()
@@ -154,6 +166,7 @@ async fn train_net(base: &str) {
     for _ in 0..300 {
         get(&client, &small).await;
     }
+    t.lap("seq");
     let joins: Vec<_> = (0..64)
         .map(|_| {
             let (c, u) = (client.clone(), small.clone());
@@ -167,12 +180,15 @@ async fn train_net(base: &str) {
     for j in joins {
         j.await;
     }
+    t.lap("conc");
     for _ in 0..8 {
         assert_eq!(get(&client, &format!("{base}/big")).await, BIG, "big body");
     }
+    t.lap("big");
     for _ in 0..20 {
         get(&client, &format!("{base}/chunked")).await;
     }
+    t.lap("chunked");
     for _ in 0..5 {
         let res = client.send(net::Request::get(format!("{base}/sse"))).await.expect("sse");
         let mut events = res.events();
@@ -182,6 +198,7 @@ async fn train_net(base: &str) {
         }
         assert_eq!(n, SSE_EVENTS, "sse events");
     }
+    t.lap("sse");
     let payload = br#"{"model":"echo","messages":[{"role":"user","content":"hello"}],"stream":true}"#;
     for _ in 0..100 {
         let req = net::Request::post(format!("{base}/echo"))
@@ -191,9 +208,11 @@ async fn train_net(base: &str) {
             drain(res).await;
         }
     }
+    t.lap("post");
     for _ in 0..50 {
         get(&client, &format!("{base}/redirect")).await;
     }
+    t.lap("redirect");
     let hasty = net::Client::builder()
         .proxy(net::ProxyOptions::None)
         .timeout(Duration::from_millis(5))
@@ -206,6 +225,7 @@ async fn train_net(base: &str) {
     for _ in 0..2 {
         get(&client, "http://127.0.0.1:9/").await;
     }
+    t.lap("errors");
 }
 
 async fn train_rt() {
