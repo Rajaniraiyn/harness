@@ -2,18 +2,15 @@
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::num::NonZeroUsize;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use rt::{Builder, Interest, Registration, run, sleep, spawn};
 #[cfg(not(target_vendor = "apple"))]
-use {
-    rt::spawn_blocking,
-    std::num::NonZeroUsize,
-    std::sync::Arc,
-    std::sync::atomic::{AtomicUsize, Ordering},
-};
+use rt::spawn_blocking;
 
-#[cfg(not(target_vendor = "apple"))]
 fn nz(n: usize) -> NonZeroUsize {
     NonZeroUsize::new(n).expect("non-zero")
 }
@@ -60,7 +57,6 @@ fn spawn_blocking_bounded() {
 }
 
 #[test]
-#[cfg(not(target_vendor = "apple"))]
 fn worker_ceiling_applies() {
     let rt = Builder::new().worker_ceiling(nz(1)).build();
     let live = Arc::new(AtomicUsize::new(0));
@@ -101,10 +97,7 @@ fn nested_spawn_keeps_runtime_qos() {
 
 #[test]
 fn shutdown_cancels_queued() {
-    let rt = Builder::new();
-    #[cfg(not(target_vendor = "apple"))]
-    let rt = rt.worker_ceiling(nz(1));
-    let rt = rt.build();
+    let rt = Builder::new().worker_ceiling(nz(1)).build();
     let gate = rt.spawn_blocking(|| std::thread::sleep(Duration::from_millis(20)));
     let queued: Vec<_> = (0..4).map(|i| rt.spawn(async move { i })).collect();
     drop(rt);
@@ -196,7 +189,6 @@ fn abort_cancels_task_being_polled() {
 /// A task blocking on its own async child at a ceiling of one: the pool lets
 /// a stand-in run the child (and its timer wake) instead of deadlocking.
 #[test]
-#[cfg(not(target_vendor = "apple"))]
 fn nested_block_on_at_ceiling_one() {
     let rt = Builder::new().worker_ceiling(nz(1)).build();
     let (tx, rx) = std::sync::mpsc::channel();

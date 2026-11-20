@@ -145,10 +145,9 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "OS thread pool")]
     fn many_spawns_complete() {
-        let rt = Builder::new();
-        #[cfg(not(target_vendor = "apple"))]
-        let rt = rt.worker_ceiling(std::num::NonZeroUsize::MIN.saturating_add(1));
-        let rt = rt.build();
+        let rt = Builder::new()
+            .worker_ceiling(std::num::NonZeroUsize::MIN.saturating_add(1))
+            .build();
         let sum = rt.block_on(async {
             let hs: Vec<_> = (0..1000u64).map(|i| spawn(async move { i })).collect();
             let mut sum = 0;

@@ -38,9 +38,8 @@
 use std::ffi::c_void;
 use std::io;
 use std::num::NonZeroUsize;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
 
 use qos::Qos;
 use windows_sys::Win32::System::Threading::{
@@ -51,11 +50,9 @@ use windows_sys::Win32::System::Threading::{
 };
 
 use crate::platform::{Builder, Runnable, Scheduler};
-use crate::queue::{Kind, Origin, Pace, RunQueue};
+use crate::queue::lane::{LaneState, Submit};
+use crate::queue::{Kind, Origin};
 use crate::task::WorkerPool;
-
-/// How long a callback keeps draining before handing its thread back to the pool.
-const SLICE: Duration = Duration::from_millis(1);
 
 /// Callback environment on `pool` (0 = process default) at `qos`'s priority.
 ///
@@ -108,24 +105,24 @@ impl Scheduler for OsScheduler {
     }
 
     fn schedule(&self, task: Runnable) {
-        self.work.push(Origin::Woken, [task]);
+        LaneState::push(&self.work, Origin::Woken, [task]);
     }
 
     fn spawn(&self, task: Runnable) {
-        self.work.push(Origin::Spawned, [task]);
+        LaneState::push(&self.work, Origin::Spawned, [task]);
     }
 
     fn schedule_batch(&self, tasks: impl Iterator<Item = Runnable>) {
-        self.work.push(Origin::Woken, tasks);
+        LaneState::push(&self.work, Origin::Woken, tasks);
     }
 
     fn schedule_blocking(&self, task: Runnable) {
-        self.blocking.push(Origin::Spawned, [task]);
+        LaneState::push(&self.blocking, Origin::Spawned, [task]);
     }
 
     fn shutdown(&self) {
-        self.work.close();
-        self.blocking.close();
+        self.work.state.close();
+        self.blocking.state.close();
     }
 }
 
@@ -136,7 +133,7 @@ impl OsScheduler {
     }
 
     pub(super) fn blocking_cap(&self) -> usize {
-        self.blocking.parallel
+        self.blocking.state.parallel()
     }
 }
 
@@ -167,25 +164,11 @@ impl Drop for Pool {
     }
 }
 
-#[derive(Debug, Default)]
-struct Queue {
-    tasks: RunQueue<Runnable>,
-    /// Submitted callbacks that have not popped yet.
-    starting: usize,
-    /// Submitted callbacks that have not returned.
-    live: usize,
-    /// Of `live`, callbacks blocked inside a task (not counted against the cap).
-    blocked: usize,
-    closed: bool,
-}
-
-/// One work object + its run queue.
+/// One work object + shared lane state.
 #[derive(Debug)]
 struct Lane {
     work: PTP_WORK,
-    queue: Mutex<Queue>,
-    /// Max live callbacks.
-    parallel: usize,
+    state: LaneState,
     /// Applied on the callback thread; only for private-pool lanes.
     qos: Option<Qos>,
     /// Blocking callbacks are marked so the pool can grow past the CPU count.
@@ -215,8 +198,7 @@ impl Lane {
         unsafe {
             ctx.write(std::mem::MaybeUninit::new(Self {
                 work,
-                queue: Mutex::default(),
-                parallel: parallel.max(1),
+                state: LaneState::new(kind, parallel),
                 qos: pool.as_ref().and((qos != Qos::Default).then_some(qos)),
                 kind,
                 pool,
@@ -227,39 +209,13 @@ impl Lane {
         // SAFETY: initialized just above.
         unsafe { lane.assume_init() }
     }
+}
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, Queue> {
-        self.queue.lock().expect("rt: lane lock poisoned")
+impl Submit for Lane {
+    fn state(&self) -> &LaneState {
+        &self.state
     }
 
-    /// Queue `tasks` under one lock (cancelled instead once shut down).
-    fn push(self: &Arc<Self>, origin: Origin, tasks: impl IntoIterator<Item = Runnable>) {
-        let mut q = self.lock();
-        if q.closed {
-            drop(q);
-            tasks.into_iter().for_each(drop); // cancels the tasks, outside the lock
-            return;
-        }
-        q.tasks.push_all(tasks, origin);
-        let submit = self.claim_submit(&mut q);
-        drop(q);
-        if submit {
-            self.submit();
-        }
-    }
-
-    /// Whether queued work needs one more callback ([`Kind`]); if so, counts it.
-    fn claim_submit(&self, q: &mut Queue) -> bool {
-        let want =
-            q.tasks.wants_consumer(q.starting, self.kind) && q.live - q.blocked < self.parallel;
-        if want {
-            q.starting += 1;
-            q.live += 1;
-        }
-        want
-    }
-
-    /// Submit a callback claimed by [`claim_submit`](Self::claim_submit).
     fn submit(self: &Arc<Self>) {
         // The callback releases this count.
         let _ = Arc::into_raw(Arc::clone(self));
@@ -267,29 +223,21 @@ impl Lane {
         unsafe { SubmitThreadpoolWork(self.work) };
     }
 
-    fn close(&self) {
-        let queued = {
-            let mut q = self.lock();
-            q.closed = true;
-            std::mem::take(&mut q.tasks)
-        };
-        drop(queued); // cancel outside the lock: task drops may re-enter `push`
+    fn resubmit(self: Arc<Self>) {
+        let work = self.work;
+        let _ = Arc::into_raw(self);
+        // SAFETY: live work object (kept alive by the count just moved).
+        unsafe { SubmitThreadpoolWork(work) };
     }
 }
 
 impl WorkerPool for Arc<Lane> {
     fn block(&self) {
-        let mut q = self.lock();
-        q.blocked += 1;
-        let submit = self.claim_submit(&mut q);
-        drop(q);
-        if submit {
-            self.submit();
-        }
+        LaneState::block(self);
     }
 
     fn unblock(&self) {
-        self.lock().blocked -= 1;
+        self.state.unblock();
     }
 }
 
@@ -307,7 +255,6 @@ impl Drop for Lane {
 unsafe extern "system" fn run_lane(instance: PTP_CALLBACK_INSTANCE, ctx: *mut c_void, _: PTP_WORK) {
     // SAFETY: per the contract above.
     let lane = unsafe { Arc::from_raw(ctx.cast_const().cast::<Lane>()) };
-    let work = lane.work;
     if lane.kind == Kind::Blocking {
         // SAFETY: `instance` is this callback's live instance.
         unsafe { CallbackMayRunLong(instance) };
@@ -321,37 +268,5 @@ unsafe extern "system" fn run_lane(instance: PTP_CALLBACK_INSTANCE, ctx: *mut c_
         // Best-effort: failure leaves the OS default class.
         let _ = qos::set_current(q);
     }
-    let mut pace = Pace::new();
-    let mut q = lane.lock();
-    q.starting -= 1;
-    loop {
-        // A fair share among the callbacks live now (not the cap: a backlog
-        // that only two threads drain is split two ways); blocking lanes take
-        // one job at a time.
-        let consumers = lane.kind.consumers(q.live - q.blocked);
-        let batch = pace.take(&mut q.tasks, consumers);
-        if batch[0].is_none() {
-            break;
-        }
-        let more = lane.claim_submit(&mut q);
-        drop(q);
-        if more {
-            lane.submit();
-        }
-        let elapsed = pace.run(batch, |task| match lane.kind {
-            Kind::Async => crate::task::run_turn(task, Some(&lane)),
-            Kind::Blocking => task.run(),
-        });
-        q = lane.lock();
-        if !q.tasks.is_empty() && elapsed >= SLICE {
-            // Hand the thread back so the pool interleaves its other callbacks
-            // (timers, I/O); our submit count moves to the resubmit.
-            q.starting += 1;
-            drop(q);
-            let _ = Arc::into_raw(lane);
-            // SAFETY: live work object (kept alive by the count just moved).
-            return unsafe { SubmitThreadpoolWork(work) };
-        }
-    }
-    q.live -= 1;
+    LaneState::drain(lane);
 }

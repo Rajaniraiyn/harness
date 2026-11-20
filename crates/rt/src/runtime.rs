@@ -5,7 +5,6 @@ use std::cell::Cell;
 use std::fmt;
 use std::future::Future;
 use std::marker::PhantomData;
-#[cfg(not(target_vendor = "apple"))]
 use std::num::NonZeroUsize;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -318,14 +317,13 @@ impl fmt::Debug for Handle {
 }
 
 /// Intent-oriented builder. Each knob names the OSes that honor it; OS-only
-/// knobs are `cfg`-gated (GCD sizes and retires its own workers, so Apple
-/// targets have no sizing knobs).
+/// knobs are `cfg`-gated (GCD sizes its own blocking pool, so Apple targets
+/// omit `blocking_concurrency`).
 #[derive(Debug, Clone)]
 pub struct Builder {
     pub(crate) qos: Qos,
     #[cfg(not(target_vendor = "apple"))]
     pub(crate) blocking_concurrency: Option<NonZeroUsize>,
-    #[cfg(not(target_vendor = "apple"))]
     pub(crate) worker_ceiling: Option<NonZeroUsize>,
 }
 
@@ -336,7 +334,6 @@ impl Builder {
             qos: Qos::default(),
             #[cfg(not(target_vendor = "apple"))]
             blocking_concurrency: None,
-            #[cfg(not(target_vendor = "apple"))]
             worker_ceiling: None,
         }
     }
@@ -356,11 +353,9 @@ impl Builder {
         self
     }
 
-    /// Max async workers (Windows, Linux, Android). Default: available
-    /// parallelism. A worker blocked inside a task ([`crate::run`],
-    /// [`Runtime::block_on`]) does not count while it waits, so a stand-in
-    /// can run the tasks it waits for.
-    #[cfg(not(target_vendor = "apple"))]
+    /// Max async workers (all OSes). Default: available parallelism. A worker
+    /// blocked inside a task ([`crate::run`], [`Runtime::block_on`]) does not
+    /// count while it waits, so a stand-in can run the tasks it waits for.
     #[must_use]
     pub fn worker_ceiling(mut self, n: NonZeroUsize) -> Self {
         self.worker_ceiling = Some(n);
