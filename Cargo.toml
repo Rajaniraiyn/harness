@@ -143,24 +143,50 @@ lto = "fat"
 codegen-units = 1
 strip = "symbols"
 panic = "abort"
-
-# Size-optimize the CLI entry points and argument handling. The networking,
-# runtime, and input crates use the release profile's default optimization.
-[profile.release.package.harness]
-opt-level = "s"
-
-[profile.release.package.usage-rs]
+# Size by default; speed where bytes flow or keys repaint (measured, not guessed:
+# all-3 is 776 KB, this layout 682 KB). Generic code is compiled in the crate
+# that instantiates it, so `harness` carries the editor's `render<Mentions>`.
 opt-level = "z"
+
+# The data path: runtime, transports, and what parses or moves their bytes.
+[profile.release.package.rt]
+opt-level = 3
+
+[profile.release.package.net]
+opt-level = 3
+
+[profile.release.package.http]
+opt-level = 3
+
+[profile.release.package.bytes]
+opt-level = 3
+
+[profile.release.package.memchr]
+opt-level = 3
+
+# `register` / `wake` are neither generic nor inline: compiled here, called per chunk.
+[profile.release.package.atomic-waker]
+opt-level = 3
 
 [profile.release.build-override]
 opt-level = 3
 codegen-units = 16
 
-# Interactive crates: a frame or a keystroke's search is bounded by the human
-# and the terminal, not the CPU. Measured on a 93k-file index: "s" keeps the
-# per-keystroke time within noise of opt-level 3 and saves ~15 KB.
+# Interactive crates: a keystroke's search or repaint is bounded by the human
+# and the terminal, but "z" costs real CPU per key there. Measured: on a 93k-file
+# index "z" makes a typing session 51% slower than "s" (85 vs 56 ms), and a
+# 3000-key repaint 44% slower (429 vs 298 ms); "s" is within ~8% of opt-level 3.
 [profile.release.package.find]
 opt-level = "s"
 
 [profile.release.package.input]
+opt-level = "s"
+
+[profile.release.package.harness]
+opt-level = "s"
+
+[profile.release.package.unicode-segmentation]
+opt-level = "s"
+
+[profile.release.package.unicode-width]
 opt-level = "s"
