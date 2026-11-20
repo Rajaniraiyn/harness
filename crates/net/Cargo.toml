@@ -25,7 +25,6 @@ futures-core = { workspace = true }
 http = { workspace = true }
 memchr = { workspace = true }
 qos = { workspace = true }
-serde = { workspace = true, features = ["std"] }
 rt = { workspace = true }
 
 [target.'cfg(target_vendor = "apple")'.dependencies]

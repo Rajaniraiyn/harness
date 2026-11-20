@@ -1,7 +1,6 @@
 use http::{HeaderMap, HeaderName, HeaderValue, Method};
-use serde::Serialize;
 
-use crate::codec::{Format, Text};
+use crate::codec::{Encode, Text};
 use crate::error::NetError;
 use crate::options::RequestOptions;
 
@@ -93,15 +92,15 @@ impl Request {
         self.body(value.into().into_bytes())
     }
 
-    /// `value` encoded with `format`, sent with the format's `Content-Type`.
+    /// `value` encoded with `codec`, sent with the codec's `Content-Type`.
     /// An encoding error (or a content type no header can hold) is deferred
     /// like a bad header.
     #[must_use]
-    pub fn encoded<T: Serialize + ?Sized, F: Format>(mut self, value: &T, format: F) -> Self {
-        let content_type = format.content_type().map(|ct| {
+    pub fn encoded<T: ?Sized, C: Encode<T>>(mut self, value: &T, codec: C) -> Self {
+        let content_type = codec.content_type().map(|ct| {
             HeaderValue::from_str(ct).map_err(|_| NetError::Invalid(format!("content type {ct:?}")))
         });
-        match (format.encode(value), content_type.transpose()) {
+        match (codec.encode(value), content_type.transpose()) {
             (Ok(bytes), Ok(ct)) => {
                 if let Some(ct) = ct {
                     self.headers.insert(http::header::CONTENT_TYPE, ct);
@@ -130,22 +129,16 @@ mod tests {
     #[test]
     fn encoding_errors_are_deferred() {
         struct Bad(&'static str, bool);
-        impl Format for Bad {
+        impl Encode<()> for Bad {
             fn content_type(&self) -> Option<&'static str> {
                 Some(self.0)
             }
-            fn encode<T: Serialize + ?Sized>(&self, _: &T) -> Result<bytes::Bytes, NetError> {
+            fn encode(&self, (): &()) -> Result<bytes::Bytes, NetError> {
                 if self.1 {
                     Ok(bytes::Bytes::from_static(b"{}"))
                 } else {
                     Err(NetError::Protocol("unencodable".into()))
                 }
-            }
-            fn decode_slice<'de, T: serde::Deserialize<'de>>(
-                &self,
-                _: &'de [u8],
-            ) -> Result<T, NetError> {
-                Err(NetError::Protocol("unused".into()))
             }
         }
         let req = Request::post("https://x").encoded(&(), Bad("text/plain\nx: y", true));

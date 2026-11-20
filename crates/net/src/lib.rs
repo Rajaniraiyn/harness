@@ -7,7 +7,8 @@
 //! Futures and streams work with any executor. Deadlines use `rt` timers.
 //! Backends map the shared [`Timeouts`], [`Redirects`] and [`HttpVersionPref`]
 //! policies onto their native APIs. Platform-specific options are gated by
-//! target. A consumer's serde wire format plugs in through [`Format`]. Read
+//! target. A consumer's wire format (JSON, …) plugs in through [`Encode`] /
+//! [`Decode`]; this crate has no serialization dependency. Read
 //! SSE with [`Response::events`].
 //!
 //! [`Client`] is `Clone + Send + Sync`; `send` / `connect_ws` futures are
@@ -31,7 +32,7 @@ mod sse;
 mod util;
 mod ws;
 
-pub use codec::{Format, Text};
+pub use codec::{Decode, Encode, Text};
 pub use error::{IoError, NetError, TimeoutPhase};
 pub use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Version};
 pub use options::{

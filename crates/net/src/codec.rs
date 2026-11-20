@@ -1,74 +1,63 @@
 //! The body codec seam and the zero-copy UTF-8 body type.
 //!
-//! [`Format`] is the one place a wire format plugs in: JSON, CBOR, … are
-//! implemented by the consumer (this crate depends on serde's traits only,
-//! never on a parser). The same format value encodes request bodies
+//! A wire format plugs in through two small traits: [`Encode<T>`] turns a
+//! `T` into body bytes, [`Decode<T>`] turns body bytes into a `T`. The type
+//! parameter is on the trait, so each codec states its own bound: a serde
+//! JSON codec is `impl<T: Serialize> Encode<T> for Json`, an in-house one
+//! `impl<T: ToJson> Encode<T> for Json`. This crate depends on no
+//! serialization framework. One codec value encodes request bodies
 //! ([`crate::Request::encoded`]) and decodes response bodies
 //! ([`crate::Response::decode`]) and WebSocket messages
-//! ([`crate::WsMessage::decode`]). [`Text`] is validated UTF-8 that keeps
-//! the [`Bytes`] it was received in.
+//! ([`crate::WsMessage::decode`]). Turning a stream into frames (SSE
+//! events, lines) is a separate step from decoding one frame.
+//!
+//! [`Text`] is validated UTF-8 that keeps the [`Bytes`] it was received in.
 
 use std::borrow::{Borrow, Cow};
 use std::fmt;
 use std::ops::Deref;
 
 use bytes::Bytes;
-use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
 
 use crate::error::NetError;
 
-/// A consumer-owned wire format.
-///
-/// `Send + Sync`, so one format value can be shared by tasks encoding on
-/// other threads. `&F` is a format too: pass a format by value or by
-/// reference wherever one is taken.
-pub trait Format: Send + Sync {
+/// A codec that writes `T` as a body.
+pub trait Encode<T: ?Sized> {
     /// MIME type sent as `Content-Type` with an encoded request body.
     fn content_type(&self) -> Option<&'static str>;
 
-    /// Serialize `value`.
+    /// Encode `value`.
     ///
     /// # Errors
-    /// The format's serialization error.
-    fn encode<T: Serialize + ?Sized>(&self, value: &T) -> Result<Bytes, NetError>;
-
-    /// Deserialize an owned buffer. The default borrows it for
-    /// [`decode_slice`](Self::decode_slice); override when owning the buffer
-    /// saves a copy (e.g. a format that keeps `Bytes` slices).
-    ///
-    /// # Errors
-    /// The format's decode error.
-    fn decode<T: DeserializeOwned>(&self, bytes: Bytes) -> Result<T, NetError> {
-        self.decode_slice(&bytes)
-    }
-
-    /// Deserialize a value that may borrow from `slice`.
-    ///
-    /// # Errors
-    /// The format's decode error.
-    fn decode_slice<'de, T: Deserialize<'de>>(&self, slice: &'de [u8]) -> Result<T, NetError>;
+    /// The codec's encoding error.
+    fn encode(&self, value: &T) -> Result<Bytes, NetError>;
 }
 
-impl<F: Format + ?Sized> Format for &F {
+/// A codec that reads a `T` from a body.
+pub trait Decode<T> {
+    /// Decode `bytes` (owned: a codec may keep slices of it).
+    ///
+    /// # Errors
+    /// The codec's decode error.
+    fn decode(&self, bytes: Bytes) -> Result<T, NetError>;
+}
+
+impl<T: ?Sized, C: Encode<T> + ?Sized> Encode<T> for &C {
     #[inline]
     fn content_type(&self) -> Option<&'static str> {
         (**self).content_type()
     }
 
     #[inline]
-    fn encode<T: Serialize + ?Sized>(&self, value: &T) -> Result<Bytes, NetError> {
+    fn encode(&self, value: &T) -> Result<Bytes, NetError> {
         (**self).encode(value)
     }
+}
 
+impl<T, C: Decode<T> + ?Sized> Decode<T> for &C {
     #[inline]
-    fn decode<T: DeserializeOwned>(&self, bytes: Bytes) -> Result<T, NetError> {
+    fn decode(&self, bytes: Bytes) -> Result<T, NetError> {
         (**self).decode(bytes)
-    }
-
-    #[inline]
-    fn decode_slice<'de, T: Deserialize<'de>>(&self, slice: &'de [u8]) -> Result<T, NetError> {
-        (**self).decode_slice(slice)
     }
 }
 
@@ -231,25 +220,29 @@ mod tests {
         assert!(Text::try_from(Bytes::from_static(b"\xff")).is_err());
     }
 
-    /// `&F` forwards every method, the owned-buffer override included.
+    /// A codec for one type plugs in by reference too.
     #[test]
-    fn format_by_reference_forwards_decode() {
-        struct Owned;
-        impl Format for Owned {
+    fn codec_by_reference() {
+        struct Len;
+        impl Encode<str> for Len {
             fn content_type(&self) -> Option<&'static str> {
-                None
+                Some("text/x-len")
             }
-            fn encode<T: Serialize + ?Sized>(&self, _: &T) -> Result<Bytes, NetError> {
-                Ok(Bytes::new())
-            }
-            fn decode<T: DeserializeOwned>(&self, _: Bytes) -> Result<T, NetError> {
-                Err(NetError::Protocol("owned path".into()))
-            }
-            fn decode_slice<'de, T: Deserialize<'de>>(&self, _: &'de [u8]) -> Result<T, NetError> {
-                Err(NetError::Protocol("slice path".into()))
+            fn encode(&self, value: &str) -> Result<Bytes, NetError> {
+                Ok(Bytes::from(value.len().to_string()))
             }
         }
-        let r: Result<(), _> = Format::decode(&&Owned, Bytes::new());
-        assert!(matches!(r, Err(NetError::Protocol(m)) if m == "owned path"));
+        impl Decode<usize> for Len {
+            fn decode(&self, bytes: Bytes) -> Result<usize, NetError> {
+                Ok(bytes.len())
+            }
+        }
+        let by_ref = &Len;
+        assert_eq!(Encode::<str>::content_type(&by_ref), Some("text/x-len"));
+        assert_eq!(by_ref.encode("abc").unwrap(), "3");
+        assert_eq!(
+            Decode::<usize>::decode(&by_ref, Bytes::from_static(b"xy")).unwrap(),
+            2
+        );
     }
 }

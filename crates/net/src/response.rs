@@ -1,8 +1,7 @@
 use bytes::Bytes;
 use http::{HeaderMap, StatusCode, Version};
-use serde::de::DeserializeOwned;
 
-use crate::codec::{Format, Text};
+use crate::codec::{Decode, Text};
 use crate::error::NetError;
 use crate::reactor::BodyStream;
 use crate::sse::SseStream;
@@ -122,13 +121,13 @@ impl Response {
         Text::try_from(self.bytes().await?)
     }
 
-    /// Collect the body and decode it with `format`.
+    /// Collect the body and decode it with `codec`.
     ///
     /// # Errors
-    /// Body error or the format's decode error.
+    /// Body error or the codec's decode error.
     #[inline]
-    pub async fn decode<T: DeserializeOwned, F: Format>(self, format: F) -> Result<T, NetError> {
-        format.decode(self.bytes().await?)
+    pub async fn decode<T, C: Decode<T>>(self, codec: C) -> Result<T, NetError> {
+        codec.decode(self.bytes().await?)
     }
 
     /// Decode the body as a Server-Sent Events stream (portable over every OS backend).

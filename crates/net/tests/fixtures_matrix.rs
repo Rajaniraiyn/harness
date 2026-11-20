@@ -1,31 +1,34 @@
 //! Cross-cutting fixture matrix — no network.
 //!
-//! Shows consumer-owned [`Format`] (`serde_json` lives only in *this* test crate,
+//! Shows a consumer-owned codec (`serde_json` lives only in *this* test crate,
 //! not in `net`).
 
 use bytes::Bytes;
 use net::{
-    ClientOptions, Format, HttpVersionPref, NetError, ProxyOptions, Redirects, Request,
+    ClientOptions, Decode, Encode, HttpVersionPref, NetError, ProxyOptions, Redirects, Request,
     RequestOptions, SseDecoder, Text, WsMessage, parse_sse_bytes,
 };
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 /// Example consumer format — would live in the app, not in `net`.
 struct AppJson;
 
-impl Format for AppJson {
+impl<T: Serialize + ?Sized> Encode<T> for AppJson {
     fn content_type(&self) -> Option<&'static str> {
         Some("application/json")
     }
 
-    fn encode<T: Serialize + ?Sized>(&self, value: &T) -> Result<Bytes, NetError> {
+    fn encode(&self, value: &T) -> Result<Bytes, NetError> {
         serde_json::to_vec(value)
             .map(Bytes::from)
             .map_err(|e| NetError::Protocol(e.to_string()))
     }
+}
 
-    fn decode_slice<'de, T: Deserialize<'de>>(&self, slice: &'de [u8]) -> Result<T, NetError> {
-        serde_json::from_slice(slice).map_err(|e| NetError::Protocol(e.to_string()))
+impl<T: DeserializeOwned> Decode<T> for AppJson {
+    fn decode(&self, bytes: Bytes) -> Result<T, NetError> {
+        serde_json::from_slice(&bytes).map_err(|e| NetError::Protocol(e.to_string()))
     }
 }
 

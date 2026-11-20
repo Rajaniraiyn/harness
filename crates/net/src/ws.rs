@@ -1,9 +1,8 @@
 //! WebSocket messages, shared frame validation, and the connection API.
 
 use bytes::Bytes;
-use serde::de::DeserializeOwned;
 
-use crate::codec::{Format, Text};
+use crate::codec::{Decode, Text};
 use crate::error::NetError;
 use crate::platform::PlatformWebSocket;
 
@@ -45,14 +44,15 @@ impl WsMessage {
         Self::Binary(bytes.into())
     }
 
-    /// Decode a data frame with `format` (encode with
-    /// `WsMessage::Binary(format.encode(&value)?)`, or [`Self::text`]).
+    /// Decode a data frame with `codec` (encode with
+    /// `WsMessage::binary(codec.encode(&value)?)`, or [`Self::text`] after
+    /// `Text::try_from`).
     ///
     /// # Errors
-    /// Not a data frame, or the format's decode error.
-    pub fn decode<T: DeserializeOwned, F: Format>(self, format: F) -> Result<T, NetError> {
+    /// Not a data frame, or the codec's decode error.
+    pub fn decode<T, C: Decode<T>>(self, codec: C) -> Result<T, NetError> {
         match self {
-            Self::Text(b) | Self::Binary(b) => format.decode(b),
+            Self::Text(b) | Self::Binary(b) => codec.decode(b),
             other => Err(not_data(&other)),
         }
     }
