@@ -1,43 +1,18 @@
 //! Echo REPL and CLI subcommands.
 
 mod agent;
+mod cli;
 mod cmd;
 
 use std::process::ExitCode;
 
-use usage_rs::{Run, RunAsync, Subcommands};
-
-use agent::Agent;
-use cmd::ping::Ping;
-
-/// A small Rust harness — echo chat by default; use a command for tools.
-#[derive(usage_rs::Cli)]
-#[usage(
-    bin = "harness",
-    version,
-    unknown_flags = "error",
-    subcommand_precedence_over_arg
-)]
-struct Cli {
-    #[usage(flatten)]
-    agent: Agent,
-
-    #[usage(subcommand)]
-    command: Option<Command>,
-}
-
-#[derive(Subcommands)]
-#[usage(run_async)]
-enum Command {
-    /// HTTP latency check via the OS-native net client
-    Ping(Ping),
-}
+use cli::Cli;
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
-    match cli.command {
-        Some(cmd) => rt::run(cmd.run_async()),
+    match cli::parse() {
+        Ok(Cli::Ping(ping)) => rt::run(ping.run()),
         // The REPL drives its own async editor loop (`rt::run`).
-        None => cli.agent.run(),
+        Ok(Cli::Agent(agent)) => agent.run(),
+        Err(code) => code,
     }
 }

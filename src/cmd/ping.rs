@@ -4,36 +4,24 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use net::{Client, Method, Request};
-use usage_rs::{Args, RunAsync};
 
-/// HTTP ping a URL with the OS-native networking stack.
-#[derive(Args, Debug)]
+/// HTTP ping a URL with the OS-native networking stack (parsed in [`crate::cli`]).
 pub(crate) struct Ping {
-    /// URL to ping (`https://` assumed when the scheme is omitted)
-    url: String,
-
-    /// Number of requests
-    #[usage(short = 'c', long, default = "4")]
-    count: u32,
-
-    /// Seconds to wait between requests
-    #[usage(short = 'i', long, default = "1")]
-    interval: f64,
-
-    /// Per-request timeout in seconds
-    #[usage(short = 'W', long, default = "10")]
-    timeout: f64,
-
-    /// HTTP method (`GET` or `HEAD`)
-    #[usage(short = 'X', long, default = "GET")]
-    method: String,
+    /// URL to ping (`https://` assumed when the scheme is omitted).
+    pub(crate) url: String,
+    /// Number of requests.
+    pub(crate) count: u32,
+    /// Wait between requests.
+    pub(crate) interval: Duration,
+    /// Per-request timeout.
+    pub(crate) timeout: Duration,
+    /// HTTP method (`GET` or `HEAD`).
+    pub(crate) method: String,
 }
 
-impl RunAsync for Ping {
-    type Output = ExitCode;
-
+impl Ping {
     #[expect(clippy::print_stderr, reason = "CLI error output")]
-    async fn run_async(self) -> Self::Output {
+    pub(crate) async fn run(self) -> ExitCode {
         match self.run_inner().await {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
@@ -42,9 +30,7 @@ impl RunAsync for Ping {
             }
         }
     }
-}
 
-impl Ping {
     #[expect(clippy::print_stdout, reason = "CLI output")]
     async fn run_inner(self) -> Result<(), String> {
         if self.count == 0 {
@@ -52,8 +38,8 @@ impl Ping {
         }
         let method = parse_method(&self.method)?;
         let url = normalize_url(&self.url);
-        let timeout = seconds("--timeout", self.timeout)?.max(Duration::from_millis(1));
-        let interval = seconds("--interval", self.interval)?;
+        let timeout = self.timeout.max(Duration::from_millis(1));
+        let interval = self.interval;
 
         let client = Client::builder()
             .user_agent(format!("harness-ping/{}", env!("CARGO_PKG_VERSION")))
@@ -146,14 +132,6 @@ impl Ping {
     }
 }
 
-/// A non-negative, finite number of seconds that fits a [`Duration`].
-fn seconds(flag: &str, secs: f64) -> Result<Duration, String> {
-    if !secs.is_finite() || secs < 0.0 {
-        return Err(format!("{flag} must be a finite number of seconds >= 0"));
-    }
-    Duration::try_from_secs_f64(secs).map_err(|_| format!("{flag} is too large"))
-}
-
 fn parse_method(raw: &str) -> Result<Method, String> {
     let upper = raw.trim().to_ascii_uppercase();
     match Method::from_bytes(upper.as_bytes()) {
@@ -194,15 +172,6 @@ fn fixed(n: u128, places: u32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn durations_are_validated_not_panicked_on() {
-        assert_eq!(seconds("-W", 1.5), Ok(Duration::from_millis(1500)));
-        assert_eq!(seconds("-i", 0.0), Ok(Duration::ZERO));
-        for bad in [f64::INFINITY, f64::NAN, -1.0, 1e300] {
-            assert!(seconds("-W", bad).is_err(), "{bad}");
-        }
-    }
 
     #[test]
     fn durations_print_like_ping() {

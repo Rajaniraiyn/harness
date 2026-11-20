@@ -1,0 +1,296 @@
+//! Command line. `lexopt` lexes argv (`--flag=v`, `-c4`, `--`, non-UTF-8);
+//! help pages are compile-time strings; a mistyped flag gets the nearest
+//! known one. Errors print in the usual shape and exit with status 2.
+
+use std::process::ExitCode;
+use std::time::Duration;
+
+use lexopt::{Arg, Parser, ValueExt};
+
+use crate::agent::Agent;
+use crate::cmd::ping::Ping;
+
+/// What to run.
+pub(crate) enum Cli {
+    Agent(Agent),
+    Ping(Ping),
+}
+
+macro_rules! root_usage {
+    () => {
+        "Usage: harness [-m --model <MODEL>] [PROMPT] [SUBCOMMAND]"
+    };
+}
+
+macro_rules! ping_usage {
+    () => {
+        "Usage: harness ping [FLAGS] <URL>"
+    };
+}
+
+const VERSION: &str = concat!("harness ", env!("CARGO_PKG_VERSION"), "\n");
+
+const ROOT_HELP: &str = concat!(
+    "harness ",
+    env!("CARGO_PKG_VERSION"),
+    "\nA small Rust harness — echo chat by default; use a command for tools.\n\n",
+    root_usage!(),
+    "\n
+Commands:
+  ping  HTTP latency check via the OS-native net client
+  help  Print this message or the help of the given subcommand(s)
+
+Arguments:
+  [PROMPT]  First chat message
+
+Flags:
+  -m, --model <MODEL>  Model id shown in the banner
+                       [env: HARNESS_MODEL]
+                       (default: echo)
+  -h, --help           Print help
+  -V, --version        Print version
+"
+);
+
+const PING_HELP: &str = concat!(
+    "HTTP latency check via the OS-native net client\n\n",
+    ping_usage!(),
+    "\n
+Arguments:
+  <URL>  URL to ping (`https://` assumed when the scheme is omitted)
+
+Flags:
+  -c, --count <COUNT>        Number of requests
+                             (default: 4)
+  -i, --interval <INTERVAL>  Seconds to wait between requests
+                             (default: 1)
+  -W, --timeout <TIMEOUT>    Per-request timeout in seconds
+                             (default: 10)
+  -X, --method <METHOD>      HTTP method (`GET` or `HEAD`)
+                             (default: GET)
+  -h, --help                 Print help
+"
+);
+
+const ROOT_LONGS: &[&str] = &["model", "help", "version"];
+const PING_LONGS: &[&str] = &["count", "interval", "timeout", "method", "help"];
+
+/// Why parsing stopped short of something to run.
+enum Stop {
+    Print(&'static str),
+    Fail {
+        msg: String,
+        tip: Option<String>,
+        usage: &'static str,
+    },
+}
+
+impl Stop {
+    fn fail(msg: impl Into<String>, usage: &'static str) -> Self {
+        Self::Fail {
+            msg: msg.into(),
+            tip: None,
+            usage,
+        }
+    }
+
+    #[expect(clippy::print_stdout, reason = "help and version are the CLI's stdout")]
+    #[expect(clippy::print_stderr, reason = "the CLI reports its own usage errors")]
+    fn exit(self) -> ExitCode {
+        match self {
+            Self::Print(page) => {
+                print!("{page}");
+                ExitCode::SUCCESS
+            }
+            Self::Fail { msg, tip, usage } => {
+                let tip = tip.map_or_else(String::new, |t| format!("\n  tip: {t}\n"));
+                eprintln!("error: {msg}\n{tip}\n{usage}\n\nFor more information, try '--help'.");
+                ExitCode::from(2)
+            }
+        }
+    }
+}
+
+/// Parse `std::env::args_os`; `Err` carries the exit status of a help page,
+/// the version or a usage error (already printed).
+pub(crate) fn parse() -> Result<Cli, ExitCode> {
+    root(&mut Parser::from_env()).map_err(Stop::exit)
+}
+
+fn root(p: &mut Parser) -> Result<Cli, Stop> {
+    const USAGE: &str = root_usage!();
+    let mut model = None;
+    let mut prompt = None;
+    while let Some(arg) = p.next().map_err(|e| Stop::fail(e.to_string(), USAGE))? {
+        match arg {
+            Arg::Short('m') | Arg::Long("model") => model = Some(string(p, "--model", USAGE)?),
+            Arg::Short('h') | Arg::Long("help") => return Err(Stop::Print(ROOT_HELP)),
+            Arg::Short('V') | Arg::Long("version") => return Err(Stop::Print(VERSION)),
+            Arg::Value(v) if prompt.is_none() && v == "ping" => return ping(p).map(Cli::Ping),
+            Arg::Value(v) if prompt.is_none() && v == "help" => {
+                let sub = p.next().ok().flatten();
+                let ping = matches!(&sub, Some(Arg::Value(v)) if v == "ping");
+                return Err(Stop::Print(if ping { PING_HELP } else { ROOT_HELP }));
+            }
+            Arg::Value(v) if prompt.is_none() => {
+                prompt = Some(v.string().map_err(|e| Stop::fail(e.to_string(), USAGE))?);
+            }
+            other => return Err(unexpected(&other, ROOT_LONGS, USAGE)),
+        }
+    }
+    let model = model
+        .or_else(|| std::env::var("HARNESS_MODEL").ok())
+        .unwrap_or_else(|| "echo".to_owned());
+    Ok(Cli::Agent(Agent { model, prompt }))
+}
+
+fn ping(p: &mut Parser) -> Result<Ping, Stop> {
+    const USAGE: &str = ping_usage!();
+    let mut url = None;
+    let mut ping = Ping {
+        url: String::new(),
+        count: 4,
+        interval: Duration::from_secs(1),
+        timeout: Duration::from_secs(10),
+        method: "GET".to_owned(),
+    };
+    while let Some(arg) = p.next().map_err(|e| Stop::fail(e.to_string(), USAGE))? {
+        match arg {
+            Arg::Short('c') | Arg::Long("count") => {
+                let raw = string(p, "--count", USAGE)?;
+                ping.count = raw
+                    .parse()
+                    .map_err(|e| invalid("--count", &raw, &e, USAGE))?;
+            }
+            Arg::Short('i') | Arg::Long("interval") => {
+                ping.interval = duration(p, "--interval", USAGE)?;
+            }
+            Arg::Short('W') | Arg::Long("timeout") => {
+                ping.timeout = duration(p, "--timeout", USAGE)?;
+            }
+            Arg::Short('X') | Arg::Long("method") => ping.method = string(p, "--method", USAGE)?,
+            Arg::Short('h') | Arg::Long("help") => return Err(Stop::Print(PING_HELP)),
+            Arg::Value(v) if url.is_none() => {
+                url = Some(v.string().map_err(|e| Stop::fail(e.to_string(), USAGE))?);
+            }
+            other => return Err(unexpected(&other, PING_LONGS, USAGE)),
+        }
+    }
+    ping.url = url.ok_or_else(|| {
+        Stop::fail(
+            "the following required arguments were not provided:\n  <URL>",
+            USAGE,
+        )
+    })?;
+    Ok(ping)
+}
+
+/// The flag's value as UTF-8.
+fn string(p: &mut Parser, flag: &str, usage: &'static str) -> Result<String, Stop> {
+    p.value()
+        .and_then(ValueExt::string)
+        .map_err(|e| Stop::fail(format!("{flag}: {e}"), usage))
+}
+
+fn duration(p: &mut Parser, flag: &str, usage: &'static str) -> Result<Duration, Stop> {
+    let raw = string(p, flag, usage)?;
+    seconds(&raw).ok_or_else(|| invalid(flag, &raw, &"expected seconds, e.g. 1 or 0.5", usage))
+}
+
+fn invalid(flag: &str, raw: &str, why: &dyn std::fmt::Display, usage: &'static str) -> Stop {
+    Stop::fail(format!("invalid value '{raw}' for '{flag}': {why}"), usage)
+}
+
+/// Decimal seconds (`2`, `0.5`, `.25`; up to nanoseconds) as a [`Duration`];
+/// `None` for anything else (signs, exponents, `inf`, overflow).
+pub(crate) fn seconds(s: &str) -> Option<Duration> {
+    let (int, frac) = s.split_once('.').unwrap_or((s, ""));
+    let digits = |t: &str| t.bytes().all(|b| b.is_ascii_digit());
+    if (int.is_empty() && frac.is_empty()) || !digits(int) || !digits(frac) || frac.len() > 9 {
+        return None;
+    }
+    let secs = if int.is_empty() { 0 } else { int.parse().ok()? };
+    let nanos = frac
+        .bytes()
+        .chain(std::iter::repeat(b'0'))
+        .take(9)
+        .fold(0, |n, b| n * 10 + u32::from(b - b'0'));
+    Some(Duration::new(secs, nanos))
+}
+
+/// `unexpected argument` with the nearest known long flag as a tip.
+fn unexpected(arg: &Arg<'_>, longs: &[&str], usage: &'static str) -> Stop {
+    let (shown, tip) = match arg {
+        Arg::Long(name) => {
+            let near = longs
+                .iter()
+                .map(|known| (distance(name, known), known))
+                .filter(|&(d, known)| d <= 2 && d < known.len())
+                .min_by_key(|&(d, _)| d);
+            let tip = near.map(|(_, known)| format!("a similar argument exists: '--{known}'"));
+            (format!("--{name}"), tip)
+        }
+        Arg::Short(c) => (format!("-{c}"), None),
+        Arg::Value(v) => (v.to_string_lossy().into_owned(), None),
+    };
+    Stop::Fail {
+        msg: format!("unexpected argument '{shown}' found"),
+        tip,
+        usage,
+    }
+}
+
+/// Optimal string alignment distance: edits, with an adjacent swap as one.
+fn distance(a: &str, b: &str) -> usize {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    // Rows i-2, i-1, i of the edit matrix; after each row it moves to `rows[1]`.
+    let mut rows = [vec![0; b.len() + 1], (0..=b.len()).collect(), vec![0; b.len() + 1]];
+    for i in 1..=a.len() {
+        let [two, one, cur] = &mut rows;
+        cur[0] = i;
+        for j in 1..=b.len() {
+            let cost = usize::from(a[i - 1] != b[j - 1]);
+            cur[j] = (one[j] + 1).min(cur[j - 1] + 1).min(one[j - 1] + cost);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                cur[j] = cur[j].min(two[j - 2] + 1);
+            }
+        }
+        rows.rotate_left(1);
+    }
+    rows[1][b.len()]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seconds_are_decimal_and_bounded() {
+        let ms = Duration::from_millis;
+        assert_eq!(seconds("1.5"), Some(ms(1500)), "decimal");
+        assert_eq!(seconds("0"), Some(Duration::ZERO), "zero");
+        assert_eq!(seconds(".25"), Some(ms(250)), "leading dot");
+        assert_eq!(seconds("2."), Some(ms(2000)), "trailing dot");
+        assert_eq!(seconds("0.000000001"), Some(Duration::from_nanos(1)), "nanos");
+        for bad in ["", ".", "-1", "+1", "1e3", "inf", "NaN", "1.2.3", "0.0000000001", "99999999999999999999"] {
+            assert_eq!(seconds(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn typos_get_the_nearest_flag() {
+        assert_eq!(distance("modle", "model"), 1, "swap is one edit");
+        assert_eq!(distance("cont", "count"), 1, "one deletion");
+        assert_eq!(distance("", "help"), 4, "empty");
+        assert_eq!(distance("help", "help"), 0, "same");
+        assert_eq!(distance("intervl", "interval"), 1, "one insertion");
+        assert_eq!(distance("tiemout", "timeout"), 1, "swap");
+        assert_eq!(distance("method", "count"), 6, "far");
+        let tip = |name| match unexpected(&Arg::Long(name), PING_LONGS, "") {
+            Stop::Fail { tip, .. } => tip,
+            Stop::Print(_) => None,
+        };
+        assert_eq!(tip("cont").as_deref(), Some("a similar argument exists: '--count'"), "near");
+        assert_eq!(tip("zzzzzz"), None, "nothing near");
+    }
+}

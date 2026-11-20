@@ -3,27 +3,19 @@
 use std::io::{self, IsTerminal};
 use std::process::ExitCode;
 
-use usage_rs::{Args, Run};
-
 use input::{Editor, Helper, Suggestion};
 
-/// Echo REPL options.
-#[derive(Args, Debug)]
+/// Echo REPL options (parsed in [`crate::cli`]).
 pub(crate) struct Agent {
-    /// Model id shown in the banner
-    #[usage(short = 'm', long, default = "echo", env = "HARNESS_MODEL")]
-    model: String,
-
-    /// First chat message
-    #[usage(value_name = "PROMPT")]
-    prompt: Option<String>,
+    /// Model id shown in the banner.
+    pub(crate) model: String,
+    /// First chat message.
+    pub(crate) prompt: Option<String>,
 }
 
-impl Run for Agent {
-    type Output = ExitCode;
-
+impl Agent {
     #[expect(clippy::print_stderr, reason = "the CLI reports its own errors")]
-    fn run(self) -> Self::Output {
+    pub(crate) fn run(self) -> ExitCode {
         match self.run_inner() {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
@@ -32,9 +24,7 @@ impl Run for Agent {
             }
         }
     }
-}
 
-impl Agent {
     #[expect(clippy::print_stdout, reason = "the REPL's replies are its stdout")]
     fn run_inner(self) -> io::Result<()> {
         let model = match self.model.trim() {
