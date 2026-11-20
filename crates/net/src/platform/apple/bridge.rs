@@ -5,12 +5,12 @@
 //! | Rust | Foundation | Glue |
 //! |---|---|---|
 //! | `Drop` / move | `retain` / `release` | [`Retained`] — release on Drop |
-//! | owned [`Bytes`] | NoCopy `NSData` / UTF-8 `NSString` | deallocator block owns the `Bytes` |
-//! | `&str` (pool) | `NSString` UTF-8 storage | [`NsUtf8::utf8`] inside [`autoreleasepool`] |
-//! | [`Bytes`] as owner | immutable `NSData` | [`bytes_from_nsdata`] retains into [`ImmNsData`] |
+//! | owned [`Bytes`] | `NoCopy` `NSData` / UTF-8 `NSString` | deallocator block owns the `Bytes` |
+//! | `&str` (pool) | `NSString` UTF-8 storage | [`NsUtf8::utf8`] inside `autoreleasepool` |
+//! | [`Bytes`] as owner | immutable `NSData` | [`bytes_from_nsdata`] retains into `ImmNsData` |
 //!
 //! Call sites should move values through these helpers instead of hand-rolling
-//! `RcBlock` deallocators or `to_string()` on `NSString`. Keep NoCopy string
+//! `RcBlock` deallocators or `to_string()` on `NSString`. Keep `NoCopy` string
 //! conversion off hot header/URL paths — its block glue is large in `__TEXT`.
 
 use std::ffi::c_void;
@@ -22,7 +22,7 @@ use objc2::AnyThread;
 use objc2::rc::{AutoreleasePool, Retained};
 use objc2_foundation::{NSData, NSString, NSUTF8StringEncoding};
 
-/// Owned Rust bytes → Foundation NoCopy buffer.
+/// Owned Rust bytes → Foundation `NoCopy` buffer.
 ///
 /// When the Foundation object is released, the deallocator block drops the
 /// [`Bytes`] — no manual lifetime tracking at the call site.
@@ -48,7 +48,7 @@ impl IntoNsData for Bytes {
     }
 }
 
-/// Owned UTF-8 [`Bytes`] → NoCopy `NSString` (WS text and similar).
+/// Owned UTF-8 [`Bytes`] → `NoCopy` `NSString` (WS text and similar).
 ///
 /// Prefer [`IntoNsData`] whenever the API accepts `NSData`. This path exists
 /// because `NSURLSessionWebSocketMessage` text frames require `NSString`.
@@ -67,7 +67,7 @@ impl IntoNsString for Bytes {
             let _owner = &self;
         });
         // SAFETY: UTF-8 for the `NSString` lifetime (held by `dealloc`);
-        // NoCopy does not mutate the buffer.
+        // `NoCopy` does not mutate the buffer.
         unsafe {
             NSString::initWithBytesNoCopy_length_encoding_deallocator(
                 NSString::alloc(),
@@ -108,7 +108,7 @@ impl NsUtf8 for NSString {
     }
 }
 
-/// Immutable `NSData` as a [`Bytes`] owner — `Drop` releases the ObjC object.
+/// Immutable `NSData` as a [`Bytes`] owner — `Drop` releases the Objective-C object.
 struct ImmNsData(Retained<NSData>);
 
 // SAFETY: built from an immutable `NSData` retain/copy; bytes are never mutated.
