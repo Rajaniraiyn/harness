@@ -139,27 +139,29 @@ define_class!(
                 dyn Fn(NSURLSessionAuthChallengeDisposition, *mut NSURLCredential),
             >,
         ) {
-            let server_trust = ns_string!("NSURLAuthenticationMethodServerTrust");
-            let space = challenge.protectionSpace();
-            let is_server_trust = space
-                .authenticationMethod()
-                .isEqual(Some(server_trust as &AnyObject));
-            if self.ivars().accept_invalid_certs && is_server_trust {
-                // credentialForTrust: / serverTrust are Security-gated in objc2;
-                // call via msg_send so we don't pull in the Security crate.
-                // SAFETY: `serverTrust` returns a SecTrustRef (+0) for server-trust challenges.
-                let trust: *mut AnyObject = unsafe { msg_send![&*space, serverTrust] };
-                // SAFETY: `credentialForTrust:` accepts that SecTrustRef; returns +0 credential.
-                let cred: *mut NSURLCredential =
-                    unsafe { msg_send![NSURLCredential::class(), credentialForTrust: trust] };
-                completion_handler
-                    .call((NSURLSessionAuthChallengeDisposition::UseCredential, cred));
-            } else {
-                completion_handler.call((
-                    NSURLSessionAuthChallengeDisposition::PerformDefaultHandling,
-                    std::ptr::null_mut(),
-                ));
-            }
+            autoreleasepool(|_| {
+                let server_trust = ns_string!("NSURLAuthenticationMethodServerTrust");
+                let space = challenge.protectionSpace();
+                let is_server_trust = space
+                    .authenticationMethod()
+                    .isEqual(Some(server_trust as &AnyObject));
+                if self.ivars().accept_invalid_certs && is_server_trust {
+                    // credentialForTrust: / serverTrust are Security-gated in objc2;
+                    // call via msg_send so we don't pull in the Security crate.
+                    // SAFETY: `serverTrust` returns a SecTrustRef (+0) for server-trust challenges.
+                    let trust: *mut AnyObject = unsafe { msg_send![&*space, serverTrust] };
+                    // SAFETY: `credentialForTrust:` accepts that SecTrustRef; returns +0 credential.
+                    let cred: *mut NSURLCredential =
+                        unsafe { msg_send![NSURLCredential::class(), credentialForTrust: trust] };
+                    completion_handler
+                        .call((NSURLSessionAuthChallengeDisposition::UseCredential, cred));
+                } else {
+                    completion_handler.call((
+                        NSURLSessionAuthChallengeDisposition::PerformDefaultHandling,
+                        std::ptr::null_mut(),
+                    ));
+                }
+            });
         }
     }
 
@@ -171,25 +173,27 @@ define_class!(
             task: &NSURLSessionTask,
             error: Option<&NSError>,
         ) {
-            rt::os_callback(|| {
-                let id = task.taskIdentifier();
-                let pending = self.ivars().pending().remove(&id);
-                if let Some(pending) = pending {
-                    match error {
-                        Some(err) => pending.tx.fail(map_ns_error(err)),
-                        None => pending.tx.close(),
+            autoreleasepool(|_| {
+                rt::os_callback(|| {
+                    let id = task.taskIdentifier();
+                    let pending = self.ivars().pending().remove(&id);
+                    if let Some(pending) = pending {
+                        match error {
+                            Some(err) => pending.tx.fail(map_ns_error(err)),
+                            None => pending.tx.close(),
+                        }
+                        return;
                     }
-                    return;
-                }
-                // A WebSocket task that ends before opening: rejected upgrade,
-                // transport failure or cancellation.
-                let opening = self.ivars().opening().remove(&id);
-                if let Some(opened) = opening {
-                    opened.complete(Err(error.map_or_else(
-                        || NetError::Protocol("websocket closed before the handshake".into()),
-                        map_ns_error,
-                    )));
-                }
+                    // A WebSocket task that ends before opening: rejected upgrade,
+                    // transport failure or cancellation.
+                    let opening = self.ivars().opening().remove(&id);
+                    if let Some(opened) = opening {
+                        opened.complete(Err(error.map_or_else(
+                            || NetError::Protocol("websocket closed before the handshake".into()),
+                            map_ns_error,
+                        )));
+                    }
+                });
             });
         }
 
@@ -202,17 +206,19 @@ define_class!(
             request: &NSURLRequest,
             completion_handler: &Block<dyn Fn(*mut NSURLRequest)>,
         ) {
-            let mut next = None;
-            rt::os_callback(|| {
-                next = self
-                    .ivars()
-                    .get(task)
-                    .and_then(|p| redirect_request(&p, task, response, request));
+            autoreleasepool(|_| {
+                let mut next = None;
+                rt::os_callback(|| {
+                    next = self
+                        .ivars()
+                        .get(task)
+                        .and_then(|p| redirect_request(&p, task, response, request));
+                });
+                let ptr = next.as_deref().map_or(std::ptr::null_mut(), |r| {
+                    std::ptr::from_ref::<NSURLRequest>(r).cast_mut()
+                });
+                completion_handler.call((ptr,));
             });
-            let ptr = next.as_deref().map_or(std::ptr::null_mut(), |r| {
-                std::ptr::from_ref::<NSURLRequest>(r).cast_mut()
-            });
-            completion_handler.call((ptr,));
         }
 
         /// Runs before `didCompleteWithError`, so the body is still open.
@@ -223,23 +229,23 @@ define_class!(
             task: &NSURLSessionTask,
             metrics: &NSURLSessionTaskMetrics,
         ) {
-            rt::os_callback(|| {
-                let Some(pending) = self.ivars().get(task) else {
-                    return;
-                };
-                let version = metrics
-                    .transactionMetrics()
-                    .lastObject()
-                    .and_then(|t| t.networkProtocolName())
-                    .and_then(|name| {
-                        autoreleasepool(|pool| {
+            autoreleasepool(|pool| {
+                rt::os_callback(|| {
+                    let Some(pending) = self.ivars().get(task) else {
+                        return;
+                    };
+                    let version = metrics
+                        .transactionMetrics()
+                        .lastObject()
+                        .and_then(|t| t.networkProtocolName())
+                        .and_then(|name| {
                             // SAFETY: `name` is an immutable `NSString` held across the pool.
                             super::alpn_version(unsafe { name.to_str(pool) })
-                        })
-                    });
-                if let Some(version) = version {
-                    pending.tx.set_version(version);
-                }
+                        });
+                    if let Some(version) = version {
+                        pending.tx.set_version(version);
+                    }
+                });
             });
         }
     }
@@ -252,11 +258,13 @@ define_class!(
             task: &NSURLSessionWebSocketTask,
             _protocol: Option<&NSString>,
         ) {
-            rt::os_callback(|| {
-                let opening = self.ivars().opening().remove(&task.taskIdentifier());
-                if let Some(opened) = opening {
-                    opened.complete(Ok(()));
-                }
+            autoreleasepool(|_| {
+                rt::os_callback(|| {
+                    let opening = self.ivars().opening().remove(&task.taskIdentifier());
+                    if let Some(opened) = opening {
+                        opened.complete(Ok(()));
+                    }
+                });
             });
         }
     }
@@ -270,23 +278,25 @@ define_class!(
             response: &NSURLResponse,
             completion_handler: &Block<dyn Fn(NSURLSessionResponseDisposition)>,
         ) {
-            rt::os_callback(|| {
-                if let Some(pending) = self.ivars().get(task) {
-                    match parse_response(response) {
-                        Ok(head) => pending.tx.respond_with(
-                            head,
-                            HeadInfo {
-                                url: pending.redirected_url(),
-                                // `CFNetwork` decodes gzip / deflate / br
-                                // regardless of `Accept-Encoding`.
-                                decoded: true,
-                            },
-                        ),
-                        Err(e) => pending.tx.fail(e),
+            autoreleasepool(|pool| {
+                rt::os_callback(|| {
+                    if let Some(pending) = self.ivars().get(task) {
+                        match parse_response(response, pool) {
+                            Ok(head) => pending.tx.respond_with(
+                                head,
+                                HeadInfo {
+                                    url: pending.redirected_url(),
+                                    // `CFNetwork` decodes gzip / deflate / br
+                                    // regardless of `Accept-Encoding`.
+                                    decoded: true,
+                                },
+                            ),
+                            Err(e) => pending.tx.fail(e),
+                        }
                     }
-                }
+                });
+                completion_handler.call((NSURLSessionResponseDisposition::Allow,));
             });
-            completion_handler.call((NSURLSessionResponseDisposition::Allow,));
         }
 
         #[unsafe(method(URLSession:dataTask:didReceiveData:))]
@@ -296,28 +306,38 @@ define_class!(
             task: &NSURLSessionDataTask,
             data: &NSData,
         ) {
-            rt::os_callback(|| {
-                let Some(pending) = self.ivars().get(task) else {
-                    return;
-                };
-                if data.len() < COALESCE_MAX {
-                    // Enumerate byte ranges so discontiguous `_NSDispatchData`
-                    // from CFNetwork never triggers `-[NSData bytes]` flattening.
-                    let block = StackBlock::new(
-                        |bytes: NonNull<c_void>, range: NSRange, _stop: NonNull<objc2::runtime::Bool>| {
-                            if range.length > 0 {
-                                // SAFETY: Foundation passes a valid contiguous slice for `range.length`.
-                                let slice = unsafe {
-                                    std::slice::from_raw_parts(bytes.as_ptr().cast::<u8>(), range.length)
-                                };
-                                pending.tx.push(slice);
-                            }
-                        },
-                    );
-                    data.enumerateByteRangesUsingBlock(&block);
-                } else {
-                    pending.tx.push(nsdata_to_bytes(data));
-                }
+            autoreleasepool(|_| {
+                rt::os_callback(|| {
+                    let Some(pending) = self.ivars().get(task) else {
+                        return;
+                    };
+                    if data.is_empty() {
+                        return;
+                    }
+                    if data.len() < COALESCE_MAX {
+                        // Enumerate byte ranges so discontiguous `_NSDispatchData`
+                        // from CFNetwork never triggers `-[NSData bytes]` flattening.
+                        let block = StackBlock::new(
+                            |bytes: NonNull<c_void>,
+                             range: NSRange,
+                             _stop: NonNull<objc2::runtime::Bool>| {
+                                if range.length > 0 {
+                                    // SAFETY: Foundation passes a valid contiguous slice for `range.length`.
+                                    let slice = unsafe {
+                                        std::slice::from_raw_parts(
+                                            bytes.as_ptr().cast::<u8>(),
+                                            range.length,
+                                        )
+                                    };
+                                    pending.tx.push(slice);
+                                }
+                            },
+                        );
+                        data.enumerateByteRangesUsingBlock(&block);
+                    } else {
+                        pending.tx.push(nsdata_to_bytes(data));
+                    }
+                });
             });
         }
     }
@@ -365,7 +385,11 @@ fn redirect_request(
             strip_credentials,
         } => {
             let next = objc2_foundation::NSMutableCopying::mutableCopy(request);
-            next.setHTTPMethod(&NSString::from_str(method.as_str()));
+            if let Some(m) = static_method(&method) {
+                next.setHTTPMethod(m);
+            } else {
+                next.setHTTPMethod(&NSString::from_str(method.as_str()));
+            }
             if drop_body {
                 next.setHTTPBody(None);
             }
@@ -439,25 +463,30 @@ impl PlatformClient {
     /// Create + resume the data task synchronously: `ObjC` values are `!Send`
     /// and must not live across an `.await`.
     pub(crate) fn start(&self, req: Prepared, tx: ChunkSender) -> Result<(), NetError> {
-        let s = self.session();
-        let ns_req = self.url_request(&req)?;
-        let task = s.session.dataTaskWithRequest(&ns_req);
-        tx.set_control(Arc::new(TaskControl(task.clone())));
-        let pending = Arc::new(PendingHttp {
-            tx,
-            redirects: req.redirects,
-            hop: Mutex::new(Hop {
-                count: 0,
-                method: req.method,
-                uri: req.uri,
-            }),
-        });
-        s.delegate
-            .ivars()
-            .pending()
-            .insert(task.taskIdentifier(), pending);
-        task.resume();
-        Ok(())
+        autoreleasepool(|_| {
+            let s = self.session();
+            let ns_req = self.url_request(&req)?;
+            let task = s.session.dataTaskWithRequest(&ns_req);
+            tx.set_control(Arc::new(TaskControl {
+                task: task.clone(),
+                paused: Mutex::new(false),
+            }));
+            let pending = Arc::new(PendingHttp {
+                tx,
+                redirects: req.redirects,
+                hop: Mutex::new(Hop {
+                    count: 0,
+                    method: req.method,
+                    uri: req.uri,
+                }),
+            });
+            s.delegate
+                .ivars()
+                .pending()
+                .insert(task.taskIdentifier(), pending);
+            task.resume();
+            Ok(())
+        })
     }
 
     /// Resolves on `didOpenWithProtocol`; dropping the future drops the
@@ -474,62 +503,84 @@ impl PlatformClient {
         &self,
         req: &Prepared,
     ) -> Result<(PlatformWebSocket, oneshot::Receiver<()>), NetError> {
-        let s = self.session();
-        let ns_req = self.url_request(req)?;
-        let task = s.session.webSocketTaskWithRequest(&ns_req);
-        // The core's message cap (NSURLSession's default is 1 MiB).
-        let max = isize::try_from(self.options.max_ws_message).unwrap_or(isize::MAX);
-        task.setMaximumMessageSize(max);
-        let (tx, rx) = oneshot::channel();
-        s.delegate
-            .ivars()
-            .opening()
-            .insert(task.taskIdentifier(), tx);
-        task.resume();
-        Ok((PlatformWebSocket { task }, rx))
+        autoreleasepool(|_| {
+            let s = self.session();
+            let ns_req = self.url_request(req)?;
+            let task = s.session.webSocketTaskWithRequest(&ns_req);
+            // The core's message cap (NSURLSession's default is 1 MiB).
+            let max = isize::try_from(self.options.max_ws_message).unwrap_or(isize::MAX);
+            task.setMaximumMessageSize(max);
+            let (tx, rx) = oneshot::channel();
+            s.delegate
+                .ivars()
+                .opening()
+                .insert(task.taskIdentifier(), tx);
+            task.resume();
+            Ok((PlatformWebSocket { task }, rx))
+        })
     }
 
     fn url_request(&self, req: &Prepared) -> Result<Retained<NSMutableURLRequest>, NetError> {
-        autoreleasepool(|_| self.url_request_inner(req))
-    }
-
-    fn url_request_inner(&self, req: &Prepared) -> Result<Retained<NSMutableURLRequest>, NetError> {
         let url = NSURL::URLWithString(&NSString::from_str(&req.url))
             .ok_or_else(|| NetError::Invalid(format!("invalid url: {}", req.url)))?;
         let ns_req = NSMutableURLRequest::requestWithURL(&url);
-        ns_req.setHTTPMethod(&NSString::from_str(req.method.as_str()));
-        ns_req.setHTTPShouldHandleCookies(req.use_cookies);
-        ns_req.setNetworkServiceType(qos_to_network_service(self.options.network_qos));
+        if req.method != Method::GET {
+            if let Some(m) = static_method(&req.method) {
+                ns_req.setHTTPMethod(m);
+            } else {
+                ns_req.setHTTPMethod(&NSString::from_str(req.method.as_str()));
+            }
+        }
+        if !req.use_cookies {
+            ns_req.setHTTPShouldHandleCookies(false);
+        }
+        let service = qos_to_network_service(self.options.network_qos);
+        if service != NSURLRequestNetworkServiceType::NetworkServiceTypeDefault {
+            ns_req.setNetworkServiceType(service);
+        }
         // `h3` = `Http3`; everything else is left to CFNetwork's own
         // Alt-Svc discovery (core learns nothing on Apple).
         if req.h3 {
             ns_req.setAssumesHTTP3Capable(true);
         }
         ns_req.setTimeoutInterval(req.timeouts.idle.map_or(UNLIMITED, |d| d.as_secs_f64()));
-        // `setValue` replaces, so repeated fields are joined (RFC 9110 §5.3;
-        // `Cookie` with `; `, RFC 6265 §5.4). An `NSString` needs UTF-8:
-        // other bytes are rejected, never dropped.
-        let mut joined = String::new();
-        for name in req.headers.keys() {
-            let sep = if name == http::header::COOKIE {
-                "; "
-            } else {
-                ", "
-            };
-            joined.clear();
-            for (i, value) in req.headers.get_all(name).iter().enumerate() {
-                let v = std::str::from_utf8(value.as_bytes()).map_err(|_| {
+        if !req.headers.is_empty() {
+            // `setValue` replaces, so repeated fields are joined (RFC 9110 §5.3;
+            // `Cookie` with `; `, RFC 6265 §5.4). An `NSString` needs UTF-8:
+            // other bytes are rejected, never dropped.
+            let mut joined = String::new();
+            for name in req.headers.keys() {
+                let mut values = req.headers.get_all(name).iter();
+                let Some(first) = values.next() else {
+                    continue;
+                };
+                let first_str = std::str::from_utf8(first.as_bytes()).map_err(|_| {
                     NetError::Invalid(format!("header {name}: NSURLRequest needs UTF-8"))
                 })?;
-                if i > 0 {
-                    joined.push_str(sep);
-                }
-                joined.push_str(v);
+                let val_str = if let Some(second) = values.next() {
+                    let sep = if name == http::header::COOKIE {
+                        "; "
+                    } else {
+                        ", "
+                    };
+                    joined.clear();
+                    joined.push_str(first_str);
+                    for value in std::iter::once(second).chain(values) {
+                        let v = std::str::from_utf8(value.as_bytes()).map_err(|_| {
+                            NetError::Invalid(format!("header {name}: NSURLRequest needs UTF-8"))
+                        })?;
+                        joined.push_str(sep);
+                        joined.push_str(v);
+                    }
+                    joined.as_str()
+                } else {
+                    first_str
+                };
+                ns_req.setValue_forHTTPHeaderField(
+                    Some(&NSString::from_str(val_str)),
+                    &NSString::from_str(name.as_str()),
+                );
             }
-            ns_req.setValue_forHTTPHeaderField(
-                Some(&NSString::from_str(&joined)),
-                &NSString::from_str(name.as_str()),
-            );
         }
         if let Some(body) = &req.body {
             ns_req.setHTTPBody(Some(&bytes_to_nsdata(body.clone())));
@@ -551,6 +602,10 @@ fn ensure_foundation_loaded() {
 
 fn open_session(options: &ClientOptions) -> AppleSession {
     ensure_foundation_loaded();
+    autoreleasepool(|_| open_session_inner(options))
+}
+
+fn open_session_inner(options: &ClientOptions) -> AppleSession {
     let config = if options.url_cache {
         NSURLSessionConfiguration::defaultSessionConfiguration()
     } else {
@@ -630,35 +685,41 @@ impl PlatformWebSocket {
     }
 
     fn start_send(&self, message: WsMessage) -> Result<oneshot::Receiver<()>, NetError> {
-        let ns_msg = match message {
-            WsMessage::Text(bytes) => {
-                // Core validated UTF-8.
-                let text = String::from_utf8_lossy(&bytes);
-                NSURLSessionWebSocketMessage::initWithString(
+        autoreleasepool(|_| {
+            let ns_msg = match message {
+                WsMessage::Text(bytes) => {
+                    // Core validated UTF-8.
+                    let text = String::from_utf8_lossy(&bytes);
+                    NSURLSessionWebSocketMessage::initWithString(
+                        NSURLSessionWebSocketMessage::alloc(),
+                        &NSString::from_str(&text),
+                    )
+                }
+                WsMessage::Binary(bytes) => NSURLSessionWebSocketMessage::initWithData(
                     NSURLSessionWebSocketMessage::alloc(),
-                    &NSString::from_str(&text),
-                )
-            }
-            WsMessage::Binary(bytes) => NSURLSessionWebSocketMessage::initWithData(
-                NSURLSessionWebSocketMessage::alloc(),
-                &bytes_to_nsdata(bytes),
-            ),
-            WsMessage::Ping(_) | WsMessage::Pong(_) | WsMessage::Close(_) => {
-                return Err(NetError::Unsupported(
-                    "NSURLSessionWebSocketTask control frames are handled by the OS",
-                ));
-            }
-        };
-        let (tx, rx) = oneshot::channel();
-        let block = RcBlock::new(move |err: *mut NSError| {
-            rt::os_callback(|| {
-                // SAFETY: Foundation passes null or a valid NSError for this call.
-                tx.complete(unsafe { err.as_ref() }.map_or(Ok(()), |e| Err(map_ns_error(e))));
+                    &bytes_to_nsdata(bytes),
+                ),
+                WsMessage::Ping(_) | WsMessage::Pong(_) | WsMessage::Close(_) => {
+                    return Err(NetError::Unsupported(
+                        "NSURLSessionWebSocketTask control frames are handled by the OS",
+                    ));
+                }
+            };
+            let (tx, rx) = oneshot::channel();
+            let block = RcBlock::new(move |err: *mut NSError| {
+                autoreleasepool(|_| {
+                    rt::os_callback(|| {
+                        // SAFETY: Foundation passes null or a valid NSError for this call.
+                        tx.complete(
+                            unsafe { err.as_ref() }.map_or(Ok(()), |e| Err(map_ns_error(e))),
+                        );
+                    });
+                });
             });
-        });
-        // SAFETY: valid message; the block is copied by the callee and called once.
-        unsafe { self.task.sendMessage_completionHandler(&ns_msg, &block) };
-        Ok(rx)
+            // SAFETY: valid message; the block is copied by the callee and called once.
+            unsafe { self.task.sendMessage_completionHandler(&ns_msg, &block) };
+            Ok(rx)
+        })
     }
 
     pub(crate) async fn recv(&self) -> Result<WsMessage, NetError> {
@@ -666,25 +727,31 @@ impl PlatformWebSocket {
     }
 
     fn start_recv(&self) -> oneshot::Receiver<WsMessage> {
-        let (tx, rx) = oneshot::channel();
-        let block = RcBlock::new(
-            move |msg: *mut NSURLSessionWebSocketMessage, err: *mut NSError| {
-                // SAFETY: Foundation passes null or valid objects for this call.
-                let msg = unsafe { msg.as_ref() };
-                // SAFETY: as above.
-                let err = unsafe { err.as_ref() };
-                rt::os_callback(|| {
-                    tx.complete(match (msg, err) {
-                        (_, Some(e)) => Err(map_ns_error(e)),
-                        (Some(m), None) => ws_message_from_ns(m),
-                        (None, None) => Err(NetError::Protocol("empty websocket message".into())),
+        autoreleasepool(|_| {
+            let (tx, rx) = oneshot::channel();
+            let block = RcBlock::new(
+                move |msg: *mut NSURLSessionWebSocketMessage, err: *mut NSError| {
+                    autoreleasepool(|_| {
+                        // SAFETY: Foundation passes null or valid objects for this call.
+                        let msg = unsafe { msg.as_ref() };
+                        // SAFETY: as above.
+                        let err = unsafe { err.as_ref() };
+                        rt::os_callback(|| {
+                            tx.complete(match (msg, err) {
+                                (_, Some(e)) => Err(map_ns_error(e)),
+                                (Some(m), None) => ws_message_from_ns(m),
+                                (None, None) => {
+                                    Err(NetError::Protocol("empty websocket message".into()))
+                                }
+                            });
+                        });
                     });
-                });
-            },
-        );
-        // SAFETY: the block is copied by the callee and called at most once.
-        unsafe { self.task.receiveMessageWithCompletionHandler(&block) };
-        rx
+                },
+            );
+            // SAFETY: the block is copied by the callee and called at most once.
+            unsafe { self.task.receiveMessageWithCompletionHandler(&block) };
+            rx
+        })
     }
 
     #[expect(
@@ -693,9 +760,13 @@ impl PlatformWebSocket {
         reason = "backend contract (awaits elsewhere)"
     )]
     pub(crate) async fn close(&self, code: u16, reason: &str) -> Result<(), NetError> {
-        let data = NSData::with_bytes(reason.as_bytes());
-        self.task
-            .cancelWithCloseCode_reason(NSURLSessionWebSocketCloseCode(code as isize), Some(&data));
+        autoreleasepool(|_| {
+            let data = NSData::with_bytes(reason.as_bytes());
+            self.task.cancelWithCloseCode_reason(
+                NSURLSessionWebSocketCloseCode(code as isize),
+                Some(&data),
+            );
+        });
         Ok(())
     }
 }
@@ -736,9 +807,17 @@ fn bytes_to_nsdata(bytes: Bytes) -> Retained<NSData> {
     }
 }
 
-/// [`BodyControl`] over `NSURLSessionTask` suspend / resume / cancel, which
-/// Apple documents as thread-safe.
-struct TaskControl(Retained<NSURLSessionDataTask>);
+/// [`BodyControl`] over `NSURLSessionTask` suspend / resume / cancel.
+///
+/// `BodyControl::set_paused` is level-triggered and may be called concurrently
+/// by the delegate and consumer, whereas `NSURLSessionTask`'s `suspend`/`resume`
+/// are reference-counted. Serialising transitions behind `paused` keeps the
+/// task's suspend count in `{0, 1}` so overlapping flow-control updates cannot
+/// double-suspend and deadlock a fast stream.
+struct TaskControl {
+    task: Retained<NSURLSessionDataTask>,
+    paused: Mutex<bool>,
+}
 
 // SAFETY: only the thread-safe suspend / resume / cancel are called.
 unsafe impl Send for TaskControl {}
@@ -747,15 +826,20 @@ unsafe impl Sync for TaskControl {}
 
 impl BodyControl for TaskControl {
     fn set_paused(&self, paused: bool) {
+        let mut current = crate::util::lock(&self.paused);
+        if *current == paused {
+            return;
+        }
+        *current = paused;
         if paused {
-            self.0.suspend();
+            self.task.suspend();
         } else {
-            self.0.resume();
+            self.task.resume();
         }
     }
 
     fn cancel(&self) {
-        self.0.cancel();
+        self.task.cancel();
     }
 }
 
@@ -779,7 +863,10 @@ fn ws_message_from_ns(msg: &NSURLSessionWebSocketMessage) -> Result<WsMessage, N
     }
 }
 
-fn parse_response(response: &NSURLResponse) -> Result<Head, NetError> {
+fn parse_response(
+    response: &NSURLResponse,
+    pool: objc2::rc::AutoreleasePool<'_>,
+) -> Result<Head, NetError> {
     let http = response
         .downcast_ref::<NSHTTPURLResponse>()
         .ok_or_else(|| NetError::Protocol("non-HTTP response".into()))?;
@@ -788,22 +875,20 @@ fn parse_response(response: &NSURLResponse) -> Result<Head, NetError> {
     let typed: &NSDictionary<NSString, AnyObject> =
         unsafe { &*(std::ptr::from_ref(&*dict).cast()) };
     let headers = RefCell::new(HeaderMap::with_capacity(typed.count()));
-    autoreleasepool(|pool| {
-        let append = StackBlock::new(|key: NonNull<NSString>, val: NonNull<AnyObject>, _| {
-            // SAFETY: Foundation keeps the key live during the callback.
-            let key = unsafe { key.as_ref() };
-            // SAFETY: Foundation keeps the value live during the callback.
-            let val = unsafe { val.as_ref() };
-            if let Some(val) = val.downcast_ref::<NSString>() {
-                // SAFETY: the `&str`s are used only inside this pool.
-                let k = unsafe { key.to_str(pool) };
-                // SAFETY: as above.
-                let v = unsafe { val.to_str(pool) };
-                try_append_header_bytes(&mut headers.borrow_mut(), k.as_bytes(), v.as_bytes());
-            }
-        });
-        typed.enumerateKeysAndObjectsUsingBlock(&append);
+    let append = StackBlock::new(|key: NonNull<NSString>, val: NonNull<AnyObject>, _| {
+        // SAFETY: Foundation keeps the key live during the callback.
+        let key = unsafe { key.as_ref() };
+        // SAFETY: Foundation keeps the value live during the callback.
+        let val = unsafe { val.as_ref() };
+        if let Some(val) = val.downcast_ref::<NSString>() {
+            // SAFETY: the `&str`s are used only inside this pool.
+            let k = unsafe { key.to_str(pool) };
+            // SAFETY: as above.
+            let v = unsafe { val.to_str(pool) };
+            try_append_header_bytes(&mut headers.borrow_mut(), k.as_bytes(), v.as_bytes());
+        }
     });
+    typed.enumerateKeysAndObjectsUsingBlock(&append);
     let status = u16::try_from(http.statusCode()).unwrap_or(0);
     // The negotiated protocol is public only through task metrics, after
     // the body (`did_finish_metrics` → `ChunkSender::set_version`).
@@ -824,6 +909,19 @@ fn map_ns_error(err: &NSError) -> NetError {
         -1009 | -1004 | -1005 | -1020 => NetError::Connect(desc),
         _ => NetError::backend("NSURLErrorDomain", code as i64, desc),
     }
+}
+
+fn static_method(method: &Method) -> Option<&'static NSString> {
+    Some(match *method {
+        Method::GET => ns_string!("GET"),
+        Method::POST => ns_string!("POST"),
+        Method::PUT => ns_string!("PUT"),
+        Method::DELETE => ns_string!("DELETE"),
+        Method::HEAD => ns_string!("HEAD"),
+        Method::PATCH => ns_string!("PATCH"),
+        Method::OPTIONS => ns_string!("OPTIONS"),
+        _ => return None,
+    })
 }
 
 fn qos_to_network_service(qos: qos::Qos) -> NSURLRequestNetworkServiceType {
