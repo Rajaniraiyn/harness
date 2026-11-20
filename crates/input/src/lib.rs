@@ -10,8 +10,7 @@
 //! Display width and cursor motion follow what hosts paint: grapheme clusters
 //! (emoji ZWJ, combining marks) and Unicode terminal columns (CJK/emoji).
 //!
-//! Customize keys, completion, live suggestions (`@` mentions) and highlighting
-//! through [`Helper`]:
+//! Customize keys and live suggestions (`@` mentions) through [`Helper`]:
 //!
 //! ```no_run
 //! use input::{Action, Editor, Helper, KeyCode, KeyEvent, Mods, default_action};

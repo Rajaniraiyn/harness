@@ -11,7 +11,7 @@ start, leaks and binary size before throughput. Evaluate changes as defaults.
 panic = abort, strip); opt-level 3 for the data path (rt, net, http, bytes,
 memchr, atomic-waker); `"s"` for the typing path (harness, input, find,
 unicode-segmentation, unicode-width). Generic code compiles in the crate that
-instantiates it, so `harness` carries the editor's `render<Mentions>` and stays
+instantiates it, so `harness` carries the editor's `Editor<Mentions>` and stays
 `"s"`: `"z"` there measured 44% slower repaint, and `"z"` on find 51% slower
 typing search. harness.exe 776 KB (all 3) → 726 KB (previous layout) → 681 KB
 (this layout), then 522 KB after replacing usage-rs (139 KB) with lexopt.

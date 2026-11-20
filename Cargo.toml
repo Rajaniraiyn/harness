@@ -154,7 +154,7 @@ strip = "symbols"
 panic = "abort"
 # Size by default; speed where bytes flow or keys repaint (measured, not guessed:
 # all-3 is 776 KB, this layout 682 KB). Generic code is compiled in the crate
-# that instantiates it, so `harness` carries the editor's `render<Mentions>`.
+# that instantiates it, so `harness` carries the editor's `Editor<Mentions>`.
 opt-level = "z"
 
 # The data path: runtime, transports, and what parses or moves their bytes.

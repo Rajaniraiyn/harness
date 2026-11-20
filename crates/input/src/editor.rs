@@ -17,12 +17,6 @@ pub trait Helper {
         default_action(key)
     }
 
-    /// Tab completion: `Some((start, text))` replaces `line[start..cursor]` with `text`.
-    fn complete(&mut self, line: &str, cursor: usize) -> Option<(usize, String)> {
-        let _ = (line, cursor);
-        None
-    }
-
     /// Live suggestions shown under the prompt while typing (`@` mentions,
     /// commands, paths). `Some((start, candidates))`: accepting one replaces
     /// `line[start..cursor]` with its [`insert`](Suggestion::insert) text.
@@ -42,14 +36,6 @@ pub trait Helper {
     /// A suggestion was accepted into the line (e.g. to rank it higher next time).
     fn accepted(&mut self, suggestion: &Suggestion) {
         let _ = suggestion;
-    }
-
-    /// Append one painted run of input to `out`, optionally styled: a row, or
-    /// the part of a row between tokens (tokens are painted by the editor).
-    /// `row` is already display-safe (no control characters, tabs expanded);
-    /// add only zero-width SGR sequences — the cursor math assumes its width.
-    fn highlight(&self, row: &str, out: &mut String) {
-        out.push_str(row);
     }
 }
 
@@ -133,7 +119,7 @@ impl Default for Editor {
 }
 
 impl Editor {
-    /// An editor with the default key map and no completion or highlighting.
+    /// An editor with the default key map and no suggestions.
     pub fn new() -> Self {
         Self::with_helper(())
     }
@@ -156,30 +142,9 @@ impl<H: Helper> Editor<H> {
         }
     }
 
-    /// The helper.
-    pub fn helper(&self) -> &H {
-        &self.helper
-    }
-
-    /// The helper, mutably (e.g. to update completion candidates).
-    pub fn helper_mut(&mut self) -> &mut H {
-        &mut self.helper
-    }
-
-    /// Exit status of whatever ran for the last accepted line (OSC 133 `D`).
-    pub fn set_status(&mut self, status: i32) {
-        self.status = status;
-    }
-
     /// Dim hint shown while the buffer is empty.
     pub fn set_placeholder(&mut self, text: impl Into<String>) {
         self.paint.set_placeholder(Some(text.into()));
-    }
-
-    /// Screen rows the editor may occupy (default 8, also capped by the terminal
-    /// height). Taller input scrolls; `↑`/`↓` in the gutter mark hidden rows.
-    pub fn set_max_height(&mut self, rows: usize) {
-        self.paint.set_max_rows(rows);
     }
 
     /// Read one line, blocking the calling thread: [`read_line`](Self::read_line)
@@ -242,7 +207,7 @@ impl<H: Helper> Editor<H> {
                 if self.suggest(line) {
                     repaint = Repaint::Full;
                 }
-                self.paint.render(line, &self.helper, repaint);
+                self.paint.render(line, repaint);
                 send(term, &mut self.paint)?;
                 wait_input(term).await?;
                 continue;
@@ -252,7 +217,7 @@ impl<H: Helper> Editor<H> {
                 Event::Resize => {
                     // Reflow is derived from what is on screen: show it first.
                     let repaint = std::mem::replace(&mut pending, Repaint::Full);
-                    self.paint.render(line, &self.helper, repaint);
+                    self.paint.render(line, repaint);
                     send(term, &mut self.paint)?;
                     self.paint.resize(line, term.size());
                     continue;
@@ -264,7 +229,7 @@ impl<H: Helper> Editor<H> {
                 }
                 #[cfg(unix)]
                 Event::Eof => {
-                    self.paint.finish(line, &self.helper, "");
+                    self.paint.finish(line, "");
                     // After a hangup the final frame cannot be written (EIO):
                     // still end of input, not an error.
                     let _ = send(term, &mut self.paint);
@@ -301,7 +266,7 @@ impl<H: Helper> Editor<H> {
             }
             Action::Accept if line.take_shell_continuation() => Full,
             Action::Accept => {
-                self.paint.finish(line, &self.helper, "");
+                self.paint.finish(line, "");
                 self.paint.mark_executed();
                 send(term, &mut self.paint)?;
                 self.executed = true;
@@ -312,7 +277,7 @@ impl<H: Helper> Editor<H> {
                 return Ok(Flow::Done(Some(text)));
             }
             Action::Interrupt => {
-                self.paint.finish(line, &self.helper, "^C");
+                self.paint.finish(line, "^C");
                 send(term, &mut self.paint)?;
                 self.status = 130;
                 return Err(io::ErrorKind::Interrupted.into());
@@ -321,7 +286,7 @@ impl<H: Helper> Editor<H> {
             Action::Eof | Action::Suspend
                 if line.text().is_empty() && (is_eof || cfg!(windows)) =>
             {
-                self.paint.finish(line, &self.helper, "");
+                self.paint.finish(line, "");
                 send(term, &mut self.paint)?;
                 return Ok(Flow::Done(None));
             }
@@ -352,14 +317,10 @@ impl<H: Helper> Editor<H> {
             Action::DeleteWordRight => edited(line, LineBuf::delete_word_right),
             Action::DeleteToLineStart => edited(line, LineBuf::delete_to_line_start),
             Action::DeleteToLineEnd => edited(line, LineBuf::delete_to_line_end),
+            // With no suggestions showing there is nothing to complete.
             Action::Complete => {
-                if let Some((start, text)) = self.helper.complete(line.text(), line.cursor) {
-                    line.replace_before_cursor(start, &text);
-                    Full
-                } else {
-                    self.paint.push("\x07");
-                    Nothing
-                }
+                self.paint.push("\x07");
+                Nothing
             }
             // With no suggestions showing there is nothing to dismiss or step.
             Action::Dismiss | Action::CompletePrev => Nothing,
@@ -375,7 +336,7 @@ impl<H: Helper> Editor<H> {
     /// Ctrl+Z on a non-empty buffer: stop the job, repaint on resume.
     #[cfg(unix)]
     fn suspend(&mut self, term: &mut Term, line: &mut LineBuf) -> io::Result<Repaint> {
-        self.paint.render(line, &self.helper, Repaint::Full);
+        self.paint.render(line, Repaint::Full);
         self.paint.leave("");
         send(term, &mut self.paint)?;
         term.suspend()?;
@@ -619,7 +580,7 @@ mod tests {
         ed.menu_action(&Action::Accept, &mut line);
         assert_eq!(line.text(), "see @src/main.rs ");
         assert_eq!(line.tokens_in(0..line.text().len()).len(), 1);
-        assert_eq!(ed.helper().accepted, ["@src/", "@src/main.rs "]);
+        assert_eq!(ed.helper.accepted, ["@src/", "@src/main.rs "]);
         ed.suggest(&line);
         assert!(!ed.paint.menu.is_open(), "closed after the space");
         // Backspace: the space, then the token turns back into text and its

@@ -26,7 +26,6 @@ use unicode_segmentation::UnicodeSegmentation;
 use super::buffer::{self, Dir, LineBuf};
 use super::display;
 use super::menu::{self, Menu};
-use crate::Helper;
 
 /// Default screen-row budget.
 pub(crate) const DEFAULT_MAX_ROWS: usize = 8;
@@ -242,7 +241,6 @@ pub(crate) struct Painter {
     pub(crate) menu: Menu,
     /// The last frame painted suggestion rows below the input.
     menu_shown: bool,
-    scratch: String,
     frame: String,
 }
 
@@ -266,17 +264,12 @@ impl Painter {
             row_buf: String::new(),
             menu: Menu::new(),
             menu_shown: false,
-            scratch: String::new(),
             frame: String::new(),
         }
     }
 
     pub(crate) fn set_placeholder(&mut self, text: Option<String>) {
         self.placeholder = text.filter(|p| !p.is_empty());
-    }
-
-    pub(crate) fn set_max_rows(&mut self, rows: usize) {
-        self.max_rows = rows.max(1);
     }
 
     /// Start a session at the terminal cursor's row.
@@ -429,7 +422,7 @@ impl Painter {
 
     /// Repaint as much as `repaint` asks; a cursor-only repaint becomes a full one
     /// when the visible window has to scroll.
-    pub(crate) fn render(&mut self, line: &mut LineBuf, helper: &impl Helper, repaint: Repaint) {
+    pub(crate) fn render(&mut self, line: &mut LineBuf, repaint: Repaint) {
         if repaint == Repaint::Nothing {
             return;
         }
@@ -497,14 +490,7 @@ impl Painter {
             } else {
                 row_start(prefix, body, width, k1)
             };
-            paint_run(
-                &mut f,
-                body,
-                a..b,
-                token_spans(line, r),
-                helper,
-                &mut self.scratch,
-            );
+            paint_run(&mut f, body, a..b, token_spans(line, r));
 
             if k1 == n && row_end.row > k0 && row_end.col == 0 {
                 // Ended exactly at the margin: leave pending-wrap for a real row.
@@ -627,9 +613,9 @@ impl Painter {
     }
 
     /// Final frame (no placeholder), then park below the region with `suffix`.
-    pub(crate) fn finish(&mut self, line: &mut LineBuf, helper: &impl Helper, suffix: &str) {
+    pub(crate) fn finish(&mut self, line: &mut LineBuf, suffix: &str) {
         self.done = true;
-        self.render(line, helper, Repaint::Full);
+        self.render(line, Repaint::Full);
         self.leave(suffix);
     }
 
@@ -763,35 +749,26 @@ fn token_spans(line: &LineBuf, r: Range<usize>) -> impl Iterator<Item = Range<us
 }
 
 /// Append `body[run]` made display-safe: token labels in the token style, the
-/// text between them through [`Helper::highlight`].
+/// text between them as is.
 fn paint_run(
     f: &mut String,
     body: &str,
     run: Range<usize>,
     tokens: impl Iterator<Item = Range<usize>>,
-    helper: &impl Helper,
-    scratch: &mut String,
 ) {
-    let mut plain = |f: &mut String, s: &str| {
-        if !s.is_empty() {
-            scratch.clear();
-            display::visible(s, scratch);
-            helper.highlight(scratch, f);
-        }
-    };
     let mut at = run.start;
     for t in tokens {
         let (lo, hi) = (t.start.max(run.start), t.end.min(run.end));
         if lo >= hi {
             continue;
         }
-        plain(f, &body[at..lo]);
+        display::visible(&body[at..lo], f);
         f.push_str(TOKEN);
         display::visible(&body[lo..hi], f);
         f.push_str(RESET);
         at = hi;
     }
-    plain(f, &body[at..run.end]);
+    display::visible(&body[at..run.end], f);
 }
 
 /// Append `text`, display-safe, within `room` columns, graphemes starting at a
@@ -895,13 +872,13 @@ mod tests {
     ) -> Painter {
         let mut p = Painter::new();
         p.set_placeholder(placeholder.map(str::to_owned));
-        p.set_max_rows(max_rows);
+        p.max_rows = max_rows;
         p.begin(prompt, caps, (width, 24));
         p
     }
 
     fn frame(p: &mut Painter, line: &mut LineBuf, repaint: Repaint) -> String {
-        p.render(line, &(), repaint);
+        p.render(line, repaint);
         let f = p.frame().to_owned();
         p.clear_frame();
         f
@@ -989,7 +966,7 @@ mod tests {
              \x1b]133;A;k=s\x07. \x1b]133;B\x07cd\
              \x1b[5G\x1b[?25h\x1b[?2026l"
         );
-        p.finish(&mut line, &(), "");
+        p.finish(&mut line, "");
         p.mark_executed();
         assert!(p.frame().ends_with("\r\n\x1b]133;C\x07"), "{:?}", p.frame());
         assert_eq!(Caps::for_term(Some(OsStr::new("linux"))), Caps::PLAIN);
@@ -1018,7 +995,7 @@ mod tests {
         );
         // The cursor is back on the input row: the next frame climbs nothing.
         assert!(frame(&mut p, &mut line, Repaint::Full).starts_with("\x1b[?25l\r\x1b[J"));
-        p.finish(&mut line, &(), "");
+        p.finish(&mut line, "");
         let f = p.frame().to_owned();
         assert!(!f.contains("src/"), "final frame has no suggestions: {f:?}");
         // Short terminal: suggestion rows leave at least one input row, and a
@@ -1116,7 +1093,7 @@ mod tests {
             frame(&mut p, &mut line, Repaint::Full),
             "\x1b[?25l\r\x1b[J> \x1b[2;3mmes\x1b[0m\x1b[3G\x1b[?25h"
         );
-        p.finish(&mut line, &(), "");
+        p.finish(&mut line, "");
         assert!(!p.frame().contains("mes"), "{:?}", p.frame());
     }
 
