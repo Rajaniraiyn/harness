@@ -25,6 +25,10 @@ fn main() {
         // start: an idle REPL measured 4.43 -> 4.02 MB working set, 824 -> 712 KB
         // private, start time unchanged; +2.5 KB for the delay-load helper.
         "/DELAYLOAD:winhttp.dll",
+        // std imports ProcessPrng for RandomState; nothing in the default
+        // build seeds one, so the DLL (and a loader thread) never loads:
+        // idle working set another -144 KB.
+        "/DELAYLOAD:bcryptprimitives.dll",
         "delayimp.lib",
     ] {
         println!("cargo:rustc-link-arg-bins={arg}");
