@@ -158,29 +158,10 @@ fn drain(fd: BorrowedFd<'_>) {
     while rustix::io::read(fd, &mut buf).is_ok_and(|n| n > 0) {}
 }
 
-/// Non-blocking poll (zero timeout, no `clock_gettime`).
-fn poll_now(fds: &mut [PollFd<'_>]) -> io::Result<bool> {
-    let zero = Timespec::default();
+/// Poll `fds`; `None` waits forever, `Some(&Timespec::default())` is non-blocking.
+fn poll_fds(fds: &mut [PollFd<'_>], timeout: Option<&Timespec>) -> io::Result<bool> {
     loop {
-        match poll(fds, Some(&zero)) {
-            Ok(n) => return Ok(n > 0),
-            Err(Errno::INTR) => {}
-            Err(e) => return Err(e.into()),
-        }
-    }
-}
-
-/// Poll `fds`; `None` waits forever. `Ok(false)` = timed out.
-fn poll_in(fds: &mut [PollFd<'_>], deadline: Option<Instant>) -> io::Result<bool> {
-    loop {
-        let timeout = deadline.map(|d| {
-            let left = d.saturating_duration_since(Instant::now());
-            Timespec::try_from(left).unwrap_or(Timespec {
-                tv_sec: i32::MAX.into(),
-                tv_nsec: 0,
-            })
-        });
-        match poll(fds, timeout.as_ref()) {
+        match poll(fds, timeout) {
             Ok(n) => return Ok(n > 0),
             Err(Errno::INTR) => {}
             Err(e) => return Err(e.into()),
@@ -346,7 +327,7 @@ impl Term {
             PollFd::from_borrowed_fd(stdin(), PollFlags::IN),
             PollFd::from_borrowed_fd(self.wake, PollFlags::IN),
         ];
-        poll_now(&mut fds)
+        poll_fds(&mut fds, Some(&Timespec::default()))
     }
 
     /// `Ready` once [`try_read`](Self::try_read) has something; otherwise the
@@ -416,7 +397,7 @@ impl Term {
                 PollFd::from_borrowed_fd(stdin(), PollFlags::IN),
                 PollFd::from_borrowed_fd(self.wake, PollFlags::IN),
             ];
-            if !poll_now(&mut fds)? {
+            if !poll_fds(&mut fds, Some(&Timespec::default()))? {
                 return Ok(None);
             }
             let (input, woke) = (!fds[0].revents().is_empty(), !fds[1].revents().is_empty());
@@ -510,7 +491,7 @@ fn write_all(mut bytes: &[u8]) -> io::Result<()> {
             Ok(n) => bytes = &bytes[n..],
             Err(Errno::INTR) => {}
             Err(Errno::AGAIN) => {
-                poll_in(
+                poll_fds(
                     &mut [PollFd::from_borrowed_fd(stdout(), PollFlags::OUT)],
                     None,
                 )?;
