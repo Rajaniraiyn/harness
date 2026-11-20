@@ -147,7 +147,7 @@ pub(crate) trait Schedule: Send + Sync + 'static {
         1
     }
 
-    /// Runtime exposed as [`Handle::try_current`] while polling.
+    /// Runtime entered while polling, the target of nested spawns.
     fn handle(&self) -> Option<&Handle> {
         None
     }

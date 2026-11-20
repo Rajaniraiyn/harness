@@ -29,9 +29,10 @@
 //! `WaitOnAddress` / ulock under the hood).
 //!
 //! Free functions ([`spawn`], [`spawn_blocking`]) target the current
-//! [`Handle`]: the runtime entered via [`Runtime::block_on`] /
-//! [`Handle::enter`], the runtime of the running task, or else one
-//! process-wide default runtime whose workers start on demand.
+//! runtime: the running task's, or the one driving [`Runtime::block_on`]
+//! on this thread, or else one process-wide default runtime whose workers
+//! start on demand. [`run`] enters no runtime: it only parks the calling
+//! thread, so spawns from its future follow the same rule.
 //!
 //! Use [`qos`] for scheduling intent.
 
@@ -48,7 +49,7 @@ pub use io::{Interest, OwnedIo, ReadyEvent, Registration};
 pub use platform::apple::{main_queue, run_on_main};
 #[cfg(windows)]
 pub use platform::windows::HandleWait;
-pub use runtime::{Builder, Handle, Runtime};
+pub use runtime::{Builder, Runtime};
 pub use task::JoinHandle;
 pub use time::{Elapsed, Sleep, Timeout, sleep, sleep_until, timeout};
 

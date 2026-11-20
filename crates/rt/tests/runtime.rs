@@ -105,12 +105,9 @@ fn shutdown_cancels_queued() {
     #[cfg(not(target_vendor = "apple"))]
     let rt = rt.worker_ceiling(nz(1));
     let rt = rt.build();
-    let h = rt.handle();
-    let gate = h.spawn_blocking(|| std::thread::sleep(Duration::from_millis(20)));
-    let queued: Vec<_> = (0..4).map(|i| h.spawn(async move { i })).collect();
+    let gate = rt.spawn_blocking(|| std::thread::sleep(Duration::from_millis(20)));
+    let queued: Vec<_> = (0..4).map(|i| rt.spawn(async move { i })).collect();
     drop(rt);
-    let late = h.spawn(async { 1 });
-    assert!(late.is_finished(), "spawn after shutdown must cancel");
     // Queued work either ran before shutdown or was cancelled — never hangs.
     let deadline = Instant::now() + Duration::from_secs(5);
     while !(gate.is_finished() && queued.iter().all(rt::JoinHandle::is_finished)) {

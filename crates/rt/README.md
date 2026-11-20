@@ -18,7 +18,7 @@ The blocking entry point (`rt::run`) parks with `std::thread`.
 
 - **One allocation per task** — header (state, join waker, vtable) + future/output in one `Arc`; it is the waker, the queue entry (`Runnable`, a thin pointer) and the `JoinHandle` target. Phases `IDLE/SCHEDULED/RUNNING/NOTIFIED/COMPLETE`: N wakes queue one job, wakes after completion are no-ops, the poll budget (64) only counts self-wakes and re-queues without an extra wake.
 - **`JoinHandle<T>: Future<Output = T>`** — resumes the task's panic in the awaiter; panics if the task was cancelled (runtime dropped). Dropping detaches.
-- **Handle-scoped** — tasks carry their runtime, so nested `rt::spawn` stays on it. Without one, a single lazily created process default runtime is used.
+- **Runtime-scoped** — tasks carry their runtime, so nested `rt::spawn` stays on it. Without one, a single lazily created process default runtime is used.
 - **Worker turns** — an async-lane job runs as a turn: a task it wakes or spawns onto its own runtime goes into the thread's LIFO slot and runs next (≤ 256 per turn, a newer offer pushes the older one to the OS queue, a parking worker hands its slot back). Spawn→join and ping-pong never touch the OS queue.
 - **Lane queues** (Windows, Linux) — woken tasks run before newly spawned ones (every 61st pop prefers a new one); consumers take batches once tasks prove cheap, a fair share among the consumers draining at that moment (not the pool ceiling); Windows submits one callback at a time while a backlog persists and hands threads back to the pool every 1 ms.
 - **Wake batches** — an OS callback that wakes many tasks at once (timer expiry, IOCP / epoll batch) queues them up to 64 per lane lock; a lone wake still costs one lock, a burst of thousands one per 64.

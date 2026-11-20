@@ -1,4 +1,5 @@
-//! Intent-oriented [`Runtime`] / [`Handle`] / [`Builder`].
+//! Intent-oriented [`Runtime`] / [`Builder`], and the shared handle that
+//! tasks, timers and wake batches use to reach their runtime.
 
 use std::cell::Cell;
 use std::fmt;
@@ -22,8 +23,8 @@ const WAKE_BATCH: usize = 64;
 
 /// Owned async runtime. Dropping it closes the runtime: queued tasks are
 /// cancelled, and so is every other task the next time it is woken (its
-/// future drops, its [`JoinHandle`] resolves as cancelled). Outstanding
-/// [`Handle`]s then spawn into a closed runtime (tasks are cancelled).
+/// future drops, its [`JoinHandle`] resolves as cancelled). A task of the
+/// closed runtime that spawns gets a cancelled task back.
 ///
 /// A task pending with no wake to come keeps its future until its wakers
 /// drop, and its `JoinHandle` stays pending: cancel such tasks with
@@ -33,9 +34,10 @@ pub struct Runtime {
     handle: Handle,
 }
 
-/// Cheap cloneable handle into a [`Runtime`].
+/// Cheap cloneable reference to a runtime: what each task carries, so a
+/// spawn from inside a task stays on the task's runtime.
 #[derive(Clone)]
-pub struct Handle {
+pub(crate) struct Handle {
     pub(crate) inner: Arc<RuntimeInner>,
 }
 
@@ -51,18 +53,19 @@ impl Runtime {
         Builder::new().build()
     }
 
-    /// A handle that spawns onto this runtime.
-    pub fn handle(&self) -> Handle {
-        self.handle.clone()
+    #[cfg(test)]
+    pub(crate) fn handle(&self) -> &Handle {
+        &self.handle
     }
 
-    /// Drive `future` on this thread with this runtime as [`Handle::current`].
+    /// Drive `future` on this thread; [`crate::spawn`] and
+    /// [`crate::spawn_blocking`] called from it target this runtime.
     pub fn block_on<F: Future>(&self, future: F) -> F::Output {
         let _enter = self.handle.enter_guard();
         crate::run(future)
     }
 
-    /// [`Handle::spawn`] on this runtime.
+    /// Spawn `future` onto this runtime's async lane.
     pub fn spawn<F>(&self, future: F) -> JoinHandle<F::Output>
     where
         F: Future + Send + 'static,
@@ -71,7 +74,7 @@ impl Runtime {
         self.handle.spawn(future)
     }
 
-    /// [`Handle::spawn_blocking`] on this runtime.
+    /// Run blocking `f` on this runtime's blocking lane.
     pub fn spawn_blocking<F, R>(&self, f: F) -> JoinHandle<R>
     where
         F: FnOnce() -> R + Send + 'static,
@@ -240,19 +243,8 @@ fn default_handle() -> &'static Handle {
 }
 
 impl Handle {
-    /// Entered handle, else the process-wide default runtime.
-    pub fn current() -> Self {
-        with_current(Handle::clone)
-    }
-
-    /// Handle entered via [`Handle::enter`] / [`Runtime::block_on`] or the
-    /// running task's runtime, if any.
-    pub fn try_current() -> Option<Self> {
-        entered().cloned()
-    }
-
     /// Spawn `future` onto this runtime's async lane.
-    pub fn spawn<F>(&self, future: F) -> JoinHandle<F::Output>
+    pub(crate) fn spawn<F>(&self, future: F) -> JoinHandle<F::Output>
     where
         F: Future + Send + 'static,
         F::Output: Send + 'static,
@@ -265,7 +257,7 @@ impl Handle {
     }
 
     /// Run blocking `f` on this runtime's blocking lane.
-    pub fn spawn_blocking<F, R>(&self, f: F) -> JoinHandle<R>
+    pub(crate) fn spawn_blocking<F, R>(&self, f: F) -> JoinHandle<R>
     where
         F: FnOnce() -> R + Send + 'static,
         R: Send + 'static,
@@ -273,12 +265,6 @@ impl Handle {
         let (task, join) = task::new(Blocking::new(f), self.clone());
         self.inner.sched.schedule_blocking(task);
         join
-    }
-
-    /// Make this the current handle for the duration of `f` (restored on unwind).
-    pub fn enter<R>(&self, f: impl FnOnce() -> R) -> R {
-        let _enter = self.enter_guard();
-        f()
     }
 
     /// From a task of this runtime inside a worker turn: the LIFO slot.
@@ -412,20 +398,21 @@ mod tests {
     /// The fallback runtime is one process-global instance.
     #[test]
     fn current_falls_back_to_single_default() {
-        let a = Handle::current();
-        let b = Handle::current();
+        let a = with_current(Handle::clone);
+        let b = with_current(Handle::clone);
         assert!(Arc::ptr_eq(&a.inner, &b.inner), "one default runtime");
-        assert!(Handle::try_current().is_none(), "nothing entered");
+        assert!(entered().is_none(), "nothing entered");
     }
 
-    /// `enter` restores TLS on unwind.
+    /// Entering restores TLS on unwind.
     #[test]
     fn enter_is_panic_safe() {
         let rt = Builder::new().build();
-        let h = rt.handle();
-        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| h.enter(|| panic!("x"))));
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            rt.block_on(async { panic!("x") })
+        }));
         assert!(r.is_err(), "panic propagates");
-        assert!(Handle::try_current().is_none(), "TLS restored");
+        assert!(entered().is_none(), "TLS restored");
     }
 
     /// Wakes deferred by `batch_wakes` all run: across a batch overflow and
@@ -472,13 +459,25 @@ mod tests {
         assert!(BATCH.get().is_null(), "batch closed");
     }
 
+    /// A task of a dropped runtime that spawns gets a cancelled task back.
+    #[test]
+    #[cfg_attr(miri, ignore = "OS thread pool")]
+    fn spawn_after_shutdown_is_cancelled() {
+        let rt = Runtime::new();
+        let h = rt.handle().clone();
+        drop(rt);
+        assert!(h.spawn(async { 1 }).is_finished(), "cancelled at once");
+    }
+
     /// Tasks see their own runtime, so nested spawns stay on it.
     #[test]
     #[cfg_attr(miri, ignore = "OS thread pool")]
     fn nested_spawn_stays_on_runtime() {
         let rt = Builder::new().build();
         let inner = Arc::clone(&rt.handle().inner);
-        let same = rt.block_on(rt.spawn(async { crate::spawn(async { Handle::current() }).await }));
+        let same = rt.block_on(rt.spawn(async {
+            crate::spawn(async { with_current(Handle::clone) }).await
+        }));
         assert!(
             Arc::ptr_eq(&same.inner, &inner),
             "nested spawn on the same runtime"
