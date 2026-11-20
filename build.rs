@@ -43,9 +43,13 @@ fn main() {
     ] {
         println!("cargo:rustc-link-arg-bins={arg}");
     }
-    // The Winsock stack's QUIC packet protection (and WebSocket keys) use
-    // BCrypt: loaded on the first HTTP/3 or WebSocket connection, not at start.
+    // The Winsock stack loads its DLLs on first use, not at start: sockets
+    // (ws2_32) on the first connect or lookup, SChannel (secur32) and
+    // certificate checks (crypt32) on the first TLS handshake, BCrypt on the
+    // first HTTP/3 or WebSocket connection.
     if std::env::var_os("CARGO_FEATURE_WINSOCK").is_some() {
-        println!("cargo:rustc-link-arg-bins=/DELAYLOAD:bcrypt.dll");
+        for dll in ["ws2_32.dll", "secur32.dll", "crypt32.dll", "bcrypt.dll"] {
+            println!("cargo:rustc-link-arg-bins=/DELAYLOAD:{dll}");
+        }
     }
 }
