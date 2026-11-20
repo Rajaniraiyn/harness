@@ -496,7 +496,11 @@ mod tests {
             .timeout(secs(3))
             .connect_timeout(secs(1));
         assert_eq!(
-            (opts.timeouts.total, opts.timeouts.connect, opts.timeouts.idle),
+            (
+                opts.timeouts.total,
+                opts.timeouts.connect,
+                opts.timeouts.idle
+            ),
             (Some(secs(3)), Some(secs(1)), None),
             "one deadline each"
         );

@@ -35,7 +35,6 @@ struct Msg {
     body: String,
 }
 
-
 #[test]
 fn sse_fixture_matrix() {
     let raw = Bytes::from_static(b"event: x\ndata: one\ndata: two\n\n:comment\n\ndata: z\n\n");

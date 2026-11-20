@@ -39,12 +39,12 @@ use self::tls::{Alpn, Credential};
 use super::{Origin, WinHttp};
 use crate::error::{NetError, TimeoutPhase};
 use crate::options::{ClientOptions, HttpVersionPref};
-use crate::windows::Autologon;
 use crate::platform::Prepared;
 use crate::policy;
 use crate::reactor::{BodyControl, ChunkSender, HeadInfo};
 use crate::response::Head;
 use crate::util::{has_token, lock};
+use crate::windows::Autologon;
 
 /// Decimal Content-Length for the actual body, including zero for methods
 /// that send an explicit length even without a body.

@@ -25,9 +25,9 @@ use self::ffi::{Handle, Hinternet};
 use super::Prepared;
 use crate::error::NetError;
 use crate::options::{ClientOptions, HttpVersionPref, NetworkAccess};
-use crate::windows::Autologon;
 use crate::policy::{self, CREDENTIAL_HEADERS, ProxyOptions};
 use crate::reactor::ChunkSender;
+use crate::windows::Autologon;
 
 #[cfg(not(feature = "winsock-transport"))]
 use self::ws::PlatformWebSocket as WinHttpWebSocket;
