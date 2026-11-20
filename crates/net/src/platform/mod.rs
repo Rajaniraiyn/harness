@@ -145,7 +145,10 @@ fn require_plaintext_proxy(
     reason: &'static str,
 ) -> Result<(), crate::NetError> {
     if let crate::ProxyOptions::Custom(c) = proxy
-        && c.http.iter().chain(&c.https).any(|p| p.tls)
+        && c.http
+            .iter()
+            .chain(&c.https)
+            .any(|p| p.scheme == crate::ProxyScheme::Https)
     {
         return Err(crate::NetError::Unsupported(reason));
     }

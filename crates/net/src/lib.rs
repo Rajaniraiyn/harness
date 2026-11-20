@@ -35,7 +35,7 @@ pub use codec::{Format, Text};
 pub use error::{IoError, NetError, TimeoutPhase};
 pub use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Version};
 pub use options::{ClientOptions, HttpVersionPref, RequestOptions};
-pub use policy::{CustomProxy, ProxyOptions, ProxyUrl, Redirects, Timeouts};
+pub use policy::{CustomProxy, ProxyOptions, ProxyScheme, ProxyUrl, Redirects, Timeouts};
 pub use reactor::BodyStream;
 pub use request::Request;
 pub use response::Response;

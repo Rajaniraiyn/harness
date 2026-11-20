@@ -29,7 +29,7 @@ use super::curl_gate::{
 use super::{Prepared, millis};
 use crate::error::{NetError, TimeoutPhase};
 use crate::options::{ClientOptions, HttpVersionPref};
-use crate::policy::{ProxyOptions, ProxyUrl};
+use crate::policy::{ProxyOptions, ProxyScheme, ProxyUrl};
 use crate::reactor::{BodyControl, ChunkSender, Connection, HeadInfo, Pushed};
 use crate::response::Head;
 use crate::util::{append_header_line, has_token, list, oneshot, parse_status_line};
@@ -755,7 +755,7 @@ fn curl_bypass(patterns: &[Box<str>]) -> String {
 /// (`CURLPROXY_HTTPS`), only where curl reports `CURL_VERSION_HTTPS_PROXY`
 /// (≥ 7.52 with a TLS backend that has it), never silently plaintext.
 fn proxy_scheme(api: &Api, proxy: &ProxyUrl) -> Result<&'static str, NetError> {
-    if !proxy.tls {
+    if proxy.scheme == ProxyScheme::Http {
         Ok("http")
     } else if api.features & CURL_VERSION_HTTPS_PROXY != 0 {
         Ok("https")

@@ -24,7 +24,7 @@ use super::tls::Alpn;
 use super::{Flow, IdleTimer, Shared, cancellable, discard_body, h1, read_head};
 use crate::error::{NetError, TimeoutPhase};
 use crate::platform::Prepared;
-use crate::policy::{ProxyOptions, ProxyUrl};
+use crate::policy::{ProxyOptions, ProxyScheme, ProxyUrl};
 
 fn is_loopback(host: &str) -> bool {
     host.eq_ignore_ascii_case("localhost")
@@ -35,7 +35,7 @@ fn is_loopback(host: &str) -> bool {
 
 /// A proxy as the origin of its own (plain) connection.
 fn proxy_origin(p: &ProxyUrl) -> Result<Origin, NetError> {
-    if p.tls {
+    if p.scheme == ProxyScheme::Https {
         return Err(NetError::Unsupported("https:// proxies"));
     }
     Ok(Origin {

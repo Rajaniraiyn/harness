@@ -417,17 +417,32 @@ impl CustomProxy {
     }
 }
 
-/// An HTTP proxy: `[http://|https://]host[:port]` (scheme default `http`,
-/// port default 8080). `Display` is `host:port`.
+/// How a client talks to its proxy.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ProxyScheme {
+    /// `http://`: plaintext to the proxy (HTTPS targets tunnel through
+    /// `CONNECT`).
+    #[default]
+    Http,
+    /// `https://`: TLS to the proxy itself. Backends that cannot do that
+    /// fail with [`NetError::Unsupported`] instead of going plaintext.
+    Https,
+}
+
+/// An HTTP proxy: `[http://|https://]host[:port][/]` (scheme default
+/// `http`, port default 8080). Credentials, a path or a query in the URL
+/// are rejected, never silently dropped (proxy authentication goes through
+/// the OS: Negotiate / NTLM, or a proxy-authorization header). `Display` is
+/// `host:port`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ProxyUrl {
     /// Host name or IP literal (IPv6 without brackets).
     pub host: Box<str>,
     /// TCP port.
     pub port: u16,
-    /// `https://`: TLS to the proxy itself. Backends that cannot do that
-    /// fail with [`NetError::Unsupported`] instead of going plaintext.
-    pub tls: bool,
+    /// Plaintext or TLS to the proxy.
+    pub scheme: ProxyScheme,
 }
 
 impl std::fmt::Display for ProxyUrl {
@@ -454,14 +469,42 @@ impl std::str::FromStr for ProxyUrl {
         };
         let bad = || NetError::Invalid(format!("proxy url {raw:?}"));
         let uri: Uri = full.parse().map_err(|_| bad())?;
-        if !matches!(uri.scheme_str(), Some("http" | "https")) {
+        let scheme = match uri.scheme_str() {
+            Some(s) if s.eq_ignore_ascii_case("http") => ProxyScheme::Http,
+            Some(s) if s.eq_ignore_ascii_case("https") => ProxyScheme::Https,
+            _ => return Err(bad()),
+        };
+        let authority = uri.authority().ok_or_else(bad)?;
+        if authority.as_str().contains('@')
+            || !matches!(uri.path(), "" | "/")
+            || uri.query().is_some()
+        {
             return Err(bad());
         }
-        let host = uri.host().filter(|h| !h.is_empty()).ok_or_else(bad)?;
+        let host = authority.host();
+        let v6 = host.strip_prefix('[').and_then(|h| h.strip_suffix(']'));
+        let valid = match v6 {
+            Some(ip) => ip.parse::<std::net::Ipv6Addr>().is_ok(),
+            None => {
+                !host.is_empty()
+                    && host
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'))
+            }
+        };
+        // `port_u16` is `None` for an absent port and for one past 65535.
+        let port = match authority.port_u16() {
+            Some(port) => port,
+            None if authority.as_str().len() > host.len() => return Err(bad()),
+            None => 8080,
+        };
+        if !valid {
+            return Err(bad());
+        }
         Ok(Self {
-            host: crate::util::unbracket(host).into(),
-            port: uri.port_u16().unwrap_or(8080),
-            tls: uri.scheme_str() == Some("https"),
+            host: v6.unwrap_or(host).into(),
+            port,
+            scheme,
         })
     }
 }
@@ -504,6 +547,62 @@ impl ProxyOptions {
 
 #[cfg(test)]
 mod tests {
+    use super::{ProxyScheme, ProxyUrl};
+
+    /// Arbitrary input never panics; what parses is a usable proxy whose
+    /// `Display` parses back to itself.
+    #[test]
+    fn proxy_url_parse_is_total() {
+        const TOKENS: &[&str] = &[
+            "http://",
+            "https://",
+            "HTTP://",
+            "socks5://",
+            "[",
+            "]",
+            "::1",
+            ":",
+            "@",
+            "/",
+            "?",
+            "#",
+            "%",
+            "proxy",
+            "a.b",
+            "8080",
+            "0",
+            "65535",
+            "99999",
+            " ",
+            "\t",
+            "\u{e9}",
+            "-",
+            "*",
+        ];
+        let mut s = 0x2545_f491_4f6c_dd1du64;
+        let mut rnd = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        for _ in 0..20_000 {
+            let raw: String = (0..rnd() % 8)
+                .map(|_| TOKENS[(rnd() % TOKENS.len() as u64) as usize])
+                .collect();
+            if let Ok(p) = raw.parse::<ProxyUrl>() {
+                assert!(!p.host.is_empty(), "{raw:?}");
+                let scheme = if p.scheme == ProxyScheme::Https {
+                    "https"
+                } else {
+                    "http"
+                };
+                let back: ProxyUrl = format!("{scheme}://{p}").parse().expect("display reparses");
+                assert_eq!(back, p, "{raw:?}");
+            }
+        }
+    }
+
     #[test]
     fn bypass_patterns() {
         let proxy = |bypass: &[&str]| super::CustomProxy {
@@ -606,6 +705,18 @@ mod tests {
         assert_eq!(u.to_string(), "[::1]:8080");
         assert!("socks5://h:1".parse::<ProxyUrl>().is_err());
         assert!(ProxyOptions::custom(None, None, None).is_err());
+        let u: ProxyUrl = "HTTPS://Proxy.example:443/".parse().unwrap();
+        assert_eq!((u.scheme, u.port), (ProxyScheme::Https, 443));
+        for bad in [
+            "http://user:pass@proxy:3128",
+            "http://proxy:3128/path",
+            "http://proxy:3128/?q",
+            "http://:3128",
+            "http://proxy:99999",
+            "",
+        ] {
+            assert!(bad.parse::<ProxyUrl>().is_err(), "{bad}");
+        }
     }
 
     #[test]
