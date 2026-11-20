@@ -79,6 +79,10 @@ threads, tail latency).
 | WinHTTP: declared bodies read 64 KiB (TLS 32 KiB) at a time, not 8 KiB | 4 MB: +52–71% plaintext, +24% TLS throughput; CPU −45% / −32%; private −10% | `transfer.rs` (`9dc27e9`) |
 | Winsock: 128 idle connections per origin (was 32) | 64-way concurrent 10.9k → 62k req/s, TLS 10.8k → 55k | `native/pool.rs` (`3d19068`) |
 | rt async lane on a private pool | WinHTTP 64-way concurrent 10.5k → 78k req/s | `tpool.rs` (`89fcf95`) |
+| WinHTTP: owed body bytes read with `WinHttpReadDataEx` (no fill), no query | seq cycles/op −8%, req/s +9%; TLS seq −4%; TLS 4 MB 394 → 645 MB/s | `transfer.rs`, `ffi::read_data` |
+| WinHTTP: reads own a `Claim`, read buffer without a lock | −512 B; per-chunk cost flat | `transfer.rs` |
+| Rejected: undeclared (SSE) bodies read direct with `ReadDataEx` (8 KiB) | SSE / TLS SSE inside drift (8 paired runs); would hold a buffer on every quiet stream | — |
+| Rejected: no transfer deadline timers at all (probe) | seq / conc cycles unchanged: timers are not the WinHTTP overhead | — |
 
 WinHTTP's private memory at 64-way concurrency (63–79 MB) is a transient,
 not retention: sampled every 250 ms after a burst it holds ~70 MB for about
@@ -89,8 +93,9 @@ The peak itself is inside async WinHTTP (sync WinHTTP on 64 threads: 11 MB).
 
 Open, measured: TLS handshake rate (WinHTTP and the Winsock stack both
 ~390–420/s on SChannel vs reqwest 970/s, at lower process CPU than reqwest:
-the wait is outside the process); `net` on WinHTTP uses ~23% more cycles per
-sequential request than synchronous WinHTTP (218k vs 177k). See DECISIONS.md §3.
+the wait is outside the process); `net` on WinHTTP uses ~16% more cycles per
+sequential request than synchronous WinHTTP (205k vs 177k; 218k before the
+`ReadDataEx` change). See DECISIONS.md §3.
 
 ### The Winsock stack
 
