@@ -443,13 +443,7 @@ impl PlatformClient {
     pub(crate) fn start(&self, req: Prepared, tx: ChunkSender) -> Result<(), NetError> {
         autoreleasepool(|_| {
             let s = self.session();
-            let redirects = req.redirects;
-            let hop = Hop {
-                count: 0,
-                method: req.method.clone(),
-                uri: req.uri.clone(),
-            };
-            let ns_req = self.url_request(req)?;
+            let (ns_req, redirects, hop) = self.url_request(req)?;
             let task = s.session.dataTaskWithRequest(&ns_req);
             tx.set_control(Arc::new(TaskControl {
                 task: task.clone(),
@@ -484,7 +478,7 @@ impl PlatformClient {
         autoreleasepool(|_| {
             let s = self.session();
             let max = isize::try_from(self.options.max_ws_message).unwrap_or(isize::MAX);
-            let ns_req = self.url_request(req)?;
+            let (ns_req, _, _) = self.url_request(req)?;
             let task = s.session.webSocketTaskWithRequest(&ns_req);
             // The core's message cap (NSURLSession's default is 1 MiB).
             task.setMaximumMessageSize(max);
@@ -498,19 +492,33 @@ impl PlatformClient {
         })
     }
 
-    fn url_request(&self, req: Prepared) -> Result<Retained<NSMutableURLRequest>, NetError> {
+    fn url_request(
+        &self,
+        req: Prepared,
+    ) -> Result<(Retained<NSMutableURLRequest>, Redirects, Hop), NetError> {
+        let Prepared {
+            method,
+            url,
+            uri,
+            headers,
+            body,
+            redirects,
+            timeouts,
+            use_cookies,
+            h3,
+        } = req;
         // `Bytes::from(String)` keeps the UTF-8 buffer; NoCopy `NSString` borrows it.
-        let url = NSURL::URLWithString(&bytes_to_nsstring(Bytes::from(req.url)))
-            .ok_or_else(|| NetError::Invalid(format!("invalid url: {}", req.uri)))?;
-        let ns_req = NSMutableURLRequest::requestWithURL(&url);
-        if req.method != Method::GET {
-            if let Some(m) = static_method(&req.method) {
+        let ns_url = NSURL::URLWithString(&bytes_to_nsstring(Bytes::from(url)))
+            .ok_or_else(|| NetError::Invalid(format!("invalid url: {uri}")))?;
+        let ns_req = NSMutableURLRequest::requestWithURL(&ns_url);
+        if method != Method::GET {
+            if let Some(m) = static_method(&method) {
                 ns_req.setHTTPMethod(m);
             } else {
-                ns_req.setHTTPMethod(&str_to_nsstring(req.method.as_str()));
+                ns_req.setHTTPMethod(&str_to_nsstring(method.as_str()));
             }
         }
-        if !req.use_cookies {
+        if !use_cookies {
             ns_req.setHTTPShouldHandleCookies(false);
         }
         let service = qos_to_network_service(self.options.network_qos);
@@ -519,41 +527,43 @@ impl PlatformClient {
         }
         // `h3` = `Http3`; everything else is left to CFNetwork's own
         // Alt-Svc discovery (core learns nothing on Apple).
-        if req.h3 {
+        if h3 {
             ns_req.setAssumesHTTP3Capable(true);
         }
-        ns_req.setTimeoutInterval(req.timeouts.idle.map_or(UNLIMITED, |d| d.as_secs_f64()));
-        if !req.headers.is_empty() {
+        ns_req.setTimeoutInterval(timeouts.idle.map_or(UNLIMITED, |d| d.as_secs_f64()));
+        if !headers.is_empty() {
             // `setValue` replaces, so repeated fields are joined (RFC 9110 §5.3;
             // `Cookie` with `; `, RFC 6265 §5.4). An `NSString` needs UTF-8:
             // other bytes are rejected, never dropped.
-            let mut joined = String::new();
-            for name in req.headers.keys() {
-                let mut values = req.headers.get_all(name).iter();
+            let mut joined = Vec::new();
+            for name in headers.keys() {
+                let mut values = headers.get_all(name).iter();
                 let Some(first) = values.next() else {
                     continue;
                 };
                 let first_bytes = first.as_bytes();
-                std::str::from_utf8(first_bytes).map_err(|_| {
-                    NetError::Invalid(format!("header {name}: NSURLRequest needs UTF-8"))
-                })?;
+                if std::str::from_utf8(first_bytes).is_err() {
+                    return Err(NetError::Invalid(format!(
+                        "header {name}: NSURLRequest needs UTF-8"
+                    )));
+                }
                 let val = if let Some(second) = values.next() {
-                    let sep = if name == http::header::COOKIE {
-                        "; "
+                    let sep: &[u8] = if name == http::header::COOKIE {
+                        b"; "
                     } else {
-                        ", "
+                        b", "
                     };
                     joined.clear();
-                    joined.push_str(unsafe {
-                        // SAFETY: validated as UTF-8 just above.
-                        std::str::from_utf8_unchecked(first_bytes)
-                    });
+                    joined.extend_from_slice(first_bytes);
                     for value in std::iter::once(second).chain(values) {
-                        let v = std::str::from_utf8(value.as_bytes()).map_err(|_| {
-                            NetError::Invalid(format!("header {name}: NSURLRequest needs UTF-8"))
-                        })?;
-                        joined.push_str(sep);
-                        joined.push_str(v);
+                        let v = value.as_bytes();
+                        if std::str::from_utf8(v).is_err() {
+                            return Err(NetError::Invalid(format!(
+                                "header {name}: NSURLRequest needs UTF-8"
+                            )));
+                        }
+                        joined.extend_from_slice(sep);
+                        joined.extend_from_slice(v);
                     }
                     bytes_to_nsstring(Bytes::from(std::mem::take(&mut joined)))
                 } else {
@@ -562,10 +572,18 @@ impl PlatformClient {
                 set_http_header(&ns_req, name, Some(&val));
             }
         }
-        if let Some(body) = req.body {
+        if let Some(body) = body {
             ns_req.setHTTPBody(Some(&bytes_to_nsdata(body)));
         }
-        Ok(ns_req)
+        Ok((
+            ns_req,
+            redirects,
+            Hop {
+                count: 0,
+                method,
+                uri,
+            },
+        ))
     }
 }
 
@@ -755,7 +773,8 @@ impl PlatformWebSocket {
 /// Immutable `NSData` snapshot — safe to move across threads as `Bytes` owner.
 struct ImmNsData(Retained<NSData>);
 
-// SAFETY: built only from `NSData::copy()`; bytes are never mutated afterward.
+// SAFETY: built only from a retained immutable `NSData`; bytes are never
+// mutated afterward (CFNetwork / Foundation give us immutable buffers).
 unsafe impl Send for ImmNsData {}
 // SAFETY: as above (read-only).
 unsafe impl Sync for ImmNsData {}
@@ -768,8 +787,13 @@ impl AsRef<[u8]> for ImmNsData {
 }
 
 fn nsdata_to_bytes(data: &NSData) -> Bytes {
-    use objc2_foundation::NSCopying;
-    Bytes::from_owner(ImmNsData(data.copy()))
+    // Retain the immutable `NSData` CFNetwork / Foundation handed us — `copy`
+    // would also just bump the retain count for these classes, but retain is
+    // the honest ownership transfer into `Bytes`.
+    // SAFETY: `data` is a live Objective-C object for this call.
+    let owned = unsafe { Retained::retain(std::ptr::from_ref(data).cast_mut()) }
+        .expect("net: retain NSData");
+    Bytes::from_owner(ImmNsData(owned))
 }
 
 /// Zero-copy `NSData` over `bytes`; the deallocator block owns the buffer.
@@ -890,11 +914,12 @@ fn ws_message_from_ns(msg: &NSURLSessionWebSocketMessage) -> Result<WsMessage, N
             let s = msg
                 .string()
                 .ok_or_else(|| NetError::Protocol("websocket text missing".into()))?;
-            // One UTF-8 copy via the autorelease pool — no intermediate `String`.
-            Ok(WsMessage::Text(autoreleasepool(|pool| {
-                // SAFETY: `s` is an immutable `NSString` held for this pool.
-                Bytes::copy_from_slice(unsafe { s.to_str(pool) }.as_bytes())
-            })))
+            // Prefer UTF-8 `NSData` (often shared with the string's storage) over
+            // a pool `to_str` + `Bytes` copy.
+            let data = s
+                .dataUsingEncoding(objc2_foundation::NSUTF8StringEncoding)
+                .ok_or_else(|| NetError::Protocol("websocket text is not UTF-8".into()))?;
+            Ok(WsMessage::Text(nsdata_to_bytes(&data)))
         }
         NSURLSessionWebSocketMessageType::Data => {
             let data = msg
