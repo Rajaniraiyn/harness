@@ -77,15 +77,17 @@ run = "cargo clippy --workspace --all-targets -- -D warnings"
 
 [tasks.check-targets]
 description = "Clippy every OS backend from any host (no linkers needed)"
-run = """
-cargo clippy --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings
-cargo clippy --workspace --all-targets --target aarch64-pc-windows-msvc -- -D warnings
-cargo clippy --workspace --all-targets --target x86_64-unknown-linux-gnu -- -D warnings
-cargo clippy --workspace --all-targets --target aarch64-unknown-linux-gnu -- -D warnings
-cargo clippy --workspace --all-targets --target aarch64-apple-darwin -- -D warnings
-cargo clippy --workspace --all-targets --target aarch64-apple-ios -- -D warnings
-cargo clippy --workspace --all-targets --target aarch64-linux-android -- -D warnings
-"""
+# One command per target: a failing target fails the task (a multi-line script
+# reported only its last command).
+run = [
+  "cargo clippy --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings",
+  "cargo clippy --workspace --all-targets --target aarch64-pc-windows-msvc -- -D warnings",
+  "cargo clippy --workspace --all-targets --target x86_64-unknown-linux-gnu -- -D warnings",
+  "cargo clippy --workspace --all-targets --target aarch64-unknown-linux-gnu -- -D warnings",
+  "cargo clippy --workspace --all-targets --target aarch64-apple-darwin -- -D warnings",
+  "cargo clippy --workspace --all-targets --target aarch64-apple-ios -- -D warnings",
+  "cargo clippy --workspace --all-targets --target aarch64-linux-android -- -D warnings",
+]
 
 [tasks.kani]
 description = "Kani proofs (qos, input, rt lib, net lib)"
