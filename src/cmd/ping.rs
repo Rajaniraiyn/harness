@@ -125,10 +125,11 @@ impl Ping {
         }
 
         let loss = self.count - ok;
-        let loss_pct = 100.0 * f64::from(loss) / f64::from(self.count);
+        let count = u128::from(self.count);
+        let loss_pct = fixed((1000 * u128::from(loss) + count / 2) / count, 1);
         println!("--- {url} ping statistics ---");
         println!(
-            "{tx} requests transmitted, {ok} received, {loss_pct:.1}% loss",
+            "{tx} requests transmitted, {ok} received, {loss_pct}% loss",
             tx = self.count,
         );
 
@@ -170,15 +171,24 @@ fn normalize_url(url: &str) -> String {
     }
 }
 
+/// Milliseconds with 3 / 2 / 1 decimals below 1 / 100 ms / above, rounded half
+/// up. Integer fixed point: float `Display` would link the float formatter.
 fn fmt_dur(d: Duration) -> String {
-    let ms = d.as_secs_f64() * 1000.0;
-    if ms < 1.0 {
-        format!("{ms:.3}ms")
-    } else if ms < 100.0 {
-        format!("{ms:.2}ms")
-    } else {
-        format!("{ms:.1}ms")
-    }
+    let us = d.as_micros();
+    let (scale, places) = match us {
+        0..1_000 => (1, 3),
+        1_000..100_000 => (10, 2),
+        _ => (100, 1),
+    };
+    let mut s = fixed((us + scale / 2) / scale, places);
+    s.push_str("ms");
+    s
+}
+
+/// `n / 10^places` with exactly `places` decimals.
+fn fixed(n: u128, places: u32) -> String {
+    let unit = 10u128.pow(places);
+    format!("{}.{:0w$}", n / unit, n % unit, w = places as usize)
 }
 
 #[cfg(test)]
@@ -192,5 +202,19 @@ mod tests {
         for bad in [f64::INFINITY, f64::NAN, -1.0, 1e300] {
             assert!(seconds("-W", bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn durations_print_like_ping() {
+        let us = Duration::from_micros;
+        assert_eq!(fmt_dur(us(0)), "0.000ms");
+        assert_eq!(fmt_dur(us(999)), "0.999ms");
+        assert_eq!(fmt_dur(us(1_234)), "1.23ms");
+        assert_eq!(fmt_dur(us(1_235)), "1.24ms");
+        assert_eq!(fmt_dur(us(99_994)), "99.99ms");
+        assert_eq!(fmt_dur(us(99_995)), "100.00ms");
+        assert_eq!(fmt_dur(us(123_456)), "123.5ms");
+        assert_eq!(fixed(333, 1), "33.3");
+        assert_eq!(fixed(5, 3), "0.005");
     }
 }
