@@ -6,12 +6,17 @@
 //! OS may still touch (request body, read buffer) lives in the context, so it
 //! outlives every in-flight operation. The body control holds only a `Weak`.
 //!
-//! Reads, one rule for every body ([`crate::util::read_len`]):
-//! `WinHttpQueryDataAvailable` completes once bytes have arrived, then
-//! `WinHttpReadData` takes exactly those, bounded by the consumer's
-//! backpressure room. A flushed event / line / chunk is delivered at once,
-//! whatever the content type, and a quiet stream holds no read buffer (the
-//! buffer is allocated to the arrived size and handed over whole).
+//! Reads ([`crate::util::read_len`]): `WinHttpQueryDataAvailable` completes
+//! once bytes have arrived, then `WinHttpReadData` takes exactly those,
+//! bounded by the consumer's backpressure room. A flushed event / line /
+//! chunk is delivered at once, whatever the content type, and a quiet stream
+//! holds no read buffer (the buffer is allocated to the arrived size and
+//! handed over whole). One exception: while a declared `Content-Length` still
+//! has more than [`QUERY_RELEASE`] bytes to come, a read asks for up to
+//! [`BULK_READ`] ([`BULK_READ_TLS`]) of them directly. Those bytes are owed,
+//! so the read cannot wait on a quiet stream, and a bulk body costs one call
+//! per 64 (32) KiB instead of two per 8 KiB (4 MB bodies used ~2.7x the CPU
+//! of a synchronous client before).
 //!
 //! Plaintext bulk is bounded by `WinHTTP` itself: it releases ~8 KiB per
 //! query (its own receive buffer), and a read asking for more than arrived
@@ -51,7 +56,7 @@ use std::ffi::c_void;
 use std::future::Future;
 use std::pin::Pin;
 use std::ptr;
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Wake, Waker};
 use std::time::{Duration, Instant};
@@ -96,6 +101,17 @@ const FRESH: u8 = 1 << 4;
 /// The request head is written (`REQUEST_SENT`): the connect phase is over.
 const SENT: u8 = 1 << 5;
 
+/// What `WinHTTP` releases per `WinHttpQueryDataAvailable` (its receive buffer).
+const QUERY_RELEASE: usize = 8 * 1024;
+/// Largest direct read of a declared body, plaintext / TLS. Measured on 4 MB
+/// bodies (vs the query-only rule): plaintext 64 KiB 1.6x the throughput at
+/// half the CPU; TLS keeps its throughput up to 32 KiB (-14% CPU) and loses
+/// a quarter at 64 KiB, where `WinHTTP` stops decrypting ahead of our reads.
+const BULK_READ: usize = 64 * 1024;
+const BULK_READ_TLS: usize = 32 * 1024;
+/// [`Transfer::left`] for a body without a declared length.
+const UNKNOWN: u64 = u64::MAX;
+
 pub(super) struct Transfer {
     /// Request handle (closed once, via the gate).
     gate: Gate,
@@ -114,6 +130,10 @@ pub(super) struct Transfer {
     /// hand-off safe Rust (it is never contended).
     buf: Mutex<BytesMut>,
     flags: AtomicU8,
+    /// Declared body bytes still to read, or [`UNKNOWN`].
+    left: AtomicU64,
+    /// A `HEAD` request: a `Content-Length` describes a body that never comes.
+    head: bool,
     /// Pending [`Transfer::pump`] requests (trampoline: one pumper at a time).
     pumps: AtomicUsize,
     /// The request again, until a response byte arrives ([`policy::resend`]).
@@ -214,6 +234,8 @@ fn open(
         body_tx,
         buf: Mutex::new(BytesMut::new()),
         flags: AtomicU8::new(0),
+        left: AtomicU64::new(UNKNOWN),
+        head: req.method == http::Method::HEAD,
         pumps: AtomicUsize::new(0),
         resend: Mutex::new((attempt <= policy::MAX_RESENDS).then(|| Resend {
             req,
@@ -447,6 +469,7 @@ impl Transfer {
 
         // WinHTTP removes `Content-Encoding` / `Content-Length` itself when
         // it decodes: the headers always describe the delivered bytes.
+        self.left.store(self.declared(&head), Ordering::Relaxed);
         self.body_tx.respond_with(
             head,
             HeadInfo {
@@ -456,6 +479,20 @@ impl Transfer {
         );
         self.flags.fetch_or(READING, Ordering::AcqRel);
         self.pump();
+    }
+
+    /// Bytes the response still owes us, when that is known up front.
+    fn declared(&self, head: &Head) -> u64 {
+        let bodiless = self.head
+            || head.status.is_informational()
+            || matches!(head.status.as_u16(), 204 | 304);
+        if bodiless {
+            return UNKNOWN;
+        }
+        head.headers
+            .get(http::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok()?.trim().parse().ok())
+            .unwrap_or(UNKNOWN)
     }
 
     /// Keep one read in flight unless paused / busy / done. Trampolined: a
@@ -490,6 +527,13 @@ impl Transfer {
             Err(f) if f & (READING | BUSY) == READING => return self.disarm(),
             Err(_) => return,
         }
+        // Bytes owed by a declared length: ask for them directly.
+        let owed = usize::try_from(self.left.load(Ordering::Relaxed)).unwrap_or(usize::MAX);
+        let bulk = if self.secure { BULK_READ_TLS } else { BULK_READ };
+        let direct = owed.min(bulk).min(self.body_tx.room());
+        if owed != usize::MAX && direct > QUERY_RELEASE {
+            return self.read(direct);
+        }
         let rc = self.gate.call(|h| {
             // SAFETY: valid request handle; the count arrives with DATA_AVAILABLE.
             ffi::pending(unsafe { wh::WinHttpQueryDataAvailable(h, ptr::null_mut()) })
@@ -504,7 +548,12 @@ impl Transfer {
         if arrived == 0 {
             return self.finish();
         }
-        let len = crate::util::read_len(arrived, self.body_tx.room());
+        self.read(crate::util::read_len(arrived, self.body_tx.room()));
+    }
+
+    /// `WinHttpReadData` of `len` bytes ([`BUSY`] held): bytes that arrived
+    /// or are owed by the declared length, so it never waits on a quiet stream.
+    fn read(&self, len: usize) {
         let dst = {
             let mut buf = crate::util::lock(&self.buf);
             *buf = BytesMut::with_capacity(len);
@@ -513,8 +562,9 @@ impl Transfer {
         let rc = self.gate.call(|h| {
             // SAFETY: `dst` has `len` spare bytes owned by this read (BUSY)
             // and lives in the lent context until READ_COMPLETE or
-            // HANDLE_CLOSING. `len` ≤ the DWORD `arrived`: those bytes are
-            // there, so the read completes without waiting for more.
+            // HANDLE_CLOSING. `len` ≤ the DWORD `arrived`, or ≤ the bytes
+            // the declared length still owes: the read never waits on bytes
+            // that may not come.
             ffi::pending(unsafe { wh::WinHttpReadData(h, dst.cast(), len as u32, ptr::null_mut()) })
         });
         if let Some(Err(code)) = rc {
@@ -530,10 +580,22 @@ impl Transfer {
             let mut buf = crate::util::lock(&self.buf);
             let n = n.min(buf.capacity());
             // SAFETY: WinHTTP initialised `n` bytes of the spare capacity
-            // lent by `on_available` (the buffer was empty then).
+            // lent by `read` (the buffer was empty then).
             unsafe { buf.set_len(n) };
-            std::mem::take(&mut *buf).freeze()
+            let full = std::mem::take(&mut *buf);
+            // A bulk read cut short (the body's end) keeps no idle capacity;
+            // chunks under the coalescing size are copied by the core anyway.
+            if n >= crate::reactor::COALESCE_MAX && n * 2 < full.capacity() {
+                Bytes::copy_from_slice(&full)
+            } else {
+                full.freeze()
+            }
         };
+        let _ = self
+            .left
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |l| {
+                (l != UNKNOWN).then(|| l.saturating_sub(n as u64))
+            });
         // Sized to what arrived, so handed over whole: the core copies a
         // small chunk into its coalescing tip, a large one passes zero-copy.
         self.body_tx.push(chunk);

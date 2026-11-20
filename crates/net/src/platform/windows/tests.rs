@@ -845,7 +845,8 @@ fn loopback_truncated_body_is_an_error() {
     )];
     // HEAD carries no body whatever Content-Length says.
     static HEAD: &[Step] = &[
-        Step::Write(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n"),
+        // Large enough for a direct read of the "owed" bytes: none come.
+        Step::Write(b"HTTP/1.1 200 OK\r\nContent-Length: 1048576\r\n\r\n"),
         Step::Hold,
     ];
     let _g = serial();
@@ -873,6 +874,57 @@ fn loopback_truncated_body_is_an_error() {
             .await
             .expect("head");
         assert_eq!(drain(&mut r.into_body()).await, (0, None));
+    });
+    wait_zero(&LIVE_TRANSFERS, "transfers");
+}
+
+/// A declared body is read directly in bulk ([`super::transfer`]): every byte
+/// arrives, in order, while a slow consumer keeps the room small; a body cut
+/// short of its declared length fails instead of hanging.
+#[test]
+fn loopback_declared_body_reads_in_bulk() {
+    const LEN: usize = 2 << 20;
+    let pattern = |i: usize| (i % 251) as u8;
+    let _g = serial();
+    let c = loopback();
+    let port = loopback_server(move |mut conn| {
+        while let Some(head) = read_head(&mut conn) {
+            let (len, send) = if head.contains("/short") {
+                (1 << 20, 300_000)
+            } else {
+                (LEN, LEN)
+            };
+            let body: Vec<u8> = (0..send).map(pattern).collect();
+            let _ = write!(conn, "HTTP/1.1 200 OK\r\nContent-Length: {len}\r\n\r\n");
+            let _ = conn.write_all(&body);
+            if send < len {
+                return;
+            }
+        }
+    });
+    block_on(async {
+        let r = c
+            .send(Request::get(format!("http://127.0.0.1:{port}/full")))
+            .await
+            .expect("head");
+        let mut body = r.into_body();
+        let mut at = 0;
+        while let Some(chunk) = next(&mut body).await {
+            let chunk = chunk.expect("chunk");
+            let in_order = chunk.iter().enumerate().all(|(i, &b)| b == pattern(at + i));
+            assert!(in_order, "byte order at {at}");
+            at += chunk.len();
+            rt::sleep(Duration::from_micros(200)).await;
+        }
+        assert_eq!(at, LEN, "whole declared body");
+
+        let r = c
+            .send(Request::get(format!("http://127.0.0.1:{port}/short")))
+            .await
+            .expect("head");
+        let (n, err) = drain(&mut r.into_body()).await;
+        assert!(n <= 300_000, "only what was sent: {n}");
+        assert!(err.is_some(), "a body short of its declared length fails");
     });
     wait_zero(&LIVE_TRANSFERS, "transfers");
 }
