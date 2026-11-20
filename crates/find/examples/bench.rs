@@ -40,8 +40,7 @@ fn main() {
             times.iter().max().copied().unwrap_or_default()
         );
     }
-    files.search(&query, 5);
-    for hit in files.hits() {
+    for hit in files.search(&query, 5).paths() {
         println!("  {hit}");
     }
 }

@@ -183,8 +183,10 @@ impl Helper for Mentions {
             // A new mention: pick up files git added or removed since.
             files.refresh();
         }
-        files.search(query, MENTION_LIMIT);
-        let hits = files.marked_hits(query).filter(|(p, _)| !p.contains('"'));
+        let hits = files
+            .search(query, MENTION_LIMIT)
+            .marked()
+            .filter(|(p, _)| !p.contains('"'));
         Some((
             start,
             hits.map(move |(path, mut marks)| {

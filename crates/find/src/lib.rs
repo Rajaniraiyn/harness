@@ -12,8 +12,7 @@
 //!
 //! ```no_run
 //! let mut files = find::Files::open(std::path::Path::new(".")).expect("a git work tree");
-//! files.search("mainrs", 20);
-//! for path in files.hits() {
+//! for path in files.search("mainrs", 20).paths() {
 //!     println!("{path}");
 //! }
 //! ```
@@ -208,11 +207,16 @@ impl Files {
         self.entries.is_empty()
     }
 
-    /// Rank candidates for `query` and keep the best `limit` for [`Files::hits`].
+    /// The best `limit` candidates for `query`, best first.
     /// Matching is fuzzy (an in-order subsequence), case-insensitive unless the
     /// query has an uppercase letter, and prefers matches in the last segment.
     /// An empty query lists the top-level entries in index order.
-    pub fn search(&mut self, query: &str, limit: usize) {
+    pub fn search<'f, 'q>(&'f mut self, query: &'q str, limit: usize) -> Hits<'f, 'q> {
+        self.rank(query, limit);
+        Hits { files: self, query }
+    }
+
+    fn rank(&mut self, query: &str, limit: usize) {
         let mut top = std::mem::take(&mut self.top);
         top.clear();
         if query.is_empty() {
@@ -277,28 +281,40 @@ impl Files {
             .push((query.to_owned(), limit, self.top.clone(), now));
     }
 
-    /// Paths of the last [`Files::search`], best first. Folders end with `/`.
-    pub fn hits(&self) -> impl Iterator<Item = &str> {
-        self.top
+    fn path_of(&self, e: Entry) -> &str {
+        e.path(&self.paths)
+    }
+}
+
+/// The results of one [`Files::search`], best first; folders end with `/`.
+#[derive(Debug)]
+pub struct Hits<'f, 'q> {
+    files: &'f mut Files,
+    query: &'q str,
+}
+
+impl<'f> Hits<'f, '_> {
+    /// The paths.
+    pub fn paths(self) -> impl Iterator<Item = &'f str> {
+        let files: &'f Files = self.files;
+        files
+            .top
             .iter()
-            .map(|&(_, id)| self.path_of(self.entries[id as usize]))
+            .map(|&(_, id)| files.path_of(files.entries[id as usize]))
     }
 
-    /// [`Files::hits`], each with the byte offsets of the characters `query`
-    /// (the query searched) matches, for highlighting.
-    pub fn marked_hits<'a>(
-        &'a mut self,
-        query: &str,
-    ) -> impl Iterator<Item = (&'a str, Vec<usize>)> {
-        let q = score::Query::new(query);
-        let Self {
+    /// The paths, each with the byte offsets of the characters the query
+    /// matched, for highlighting.
+    pub fn marked(self) -> impl Iterator<Item = (&'f str, Vec<usize>)> {
+        let q = score::Query::new(self.query);
+        let Files {
             top,
             entries,
             masks,
             paths,
             scratch,
             ..
-        } = self;
+        } = self.files;
         let (entries, masks, paths) = (&*entries, &*masks, paths.as_str());
         top.iter().map(move |&(_, id)| {
             let e = entries[id as usize];
@@ -312,10 +328,6 @@ impl Files {
             }
             (path, pos)
         })
-    }
-
-    fn path_of(&self, e: Entry) -> &str {
-        e.path(&self.paths)
     }
 }
 
@@ -418,8 +430,7 @@ mod tests {
     }
 
     fn search(f: &mut Files, q: &str) -> Vec<String> {
-        f.search(q, 5);
-        f.hits().map(str::to_owned).collect()
+        f.search(q, 5).paths().map(str::to_owned).collect()
     }
 
     #[test]
@@ -488,11 +499,8 @@ mod tests {
         assert_eq!(search(&mut f, "notes")[0], "c/notes.md", "boosted first");
         f.boost("missing.md");
         assert_eq!(f.boosted, ["c/notes.md"], "unknown paths ignored");
-        f.search("nmd", 1);
-        let marked: Vec<_> = f.marked_hits("nmd").collect();
+        let marked: Vec<_> = f.search("nmd", 1).marked().collect();
         assert_eq!(marked, [("c/notes.md", vec![2, 8, 9])], "byte offsets");
-        let marked: Vec<_> = f.marked_hits("zz").collect();
-        assert_eq!(marked, [("c/notes.md", vec![])], "no match, no marks");
     }
 
     #[test]

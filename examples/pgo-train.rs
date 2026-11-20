@@ -260,12 +260,11 @@ fn train_find() {
     let Some(mut files) = find::Files::open(&workspace()) else { return };
     for query in ["srcmain", "cargotoml", "rtlib", "netwin", "inputpaint", "findscore", "readme"] {
         for end in 1..=query.len() {
-            files.search(&query[..end], 50);
-            for (path, marks) in files.marked_hits(&query[..end]).take(8) {
+            for (path, marks) in files.search(&query[..end], 50).marked().take(8) {
                 std::hint::black_box((path, marks));
             }
         }
-        let first = files.hits().next().map(str::to_owned);
+        let first = files.search(query, 50).paths().next().map(str::to_owned);
         if let Some(first) = first {
             files.boost(&first);
         }
