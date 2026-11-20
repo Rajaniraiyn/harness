@@ -6,8 +6,10 @@
 //!
 //! Futures and streams work with any executor. Deadlines use `rt` timers.
 //! Backends map the shared [`Timeouts`], [`Redirects`] and [`HttpVersionPref`]
-//! policies onto their native APIs. Platform-specific options are gated by
-//! target. A consumer's wire format (JSON, …) plugs in through [`Encode`] /
+//! policies onto their native APIs. Options with no portable counterpart
+//! are set through `ClientOptionsExt` in [`windows`], `apple` or `android`
+//! (`use net::windows::ClientOptionsExt as _`), so the crate root is the
+//! same on every target. A consumer's wire format (JSON, …) plugs in through [`Encode`] /
 //! [`Decode`]; this crate has no serialization dependency. Read
 //! SSE with [`Response::events`].
 //!
@@ -47,16 +49,24 @@ pub use response::Response;
 pub use sse::{DEFAULT_MAX_EVENT_BYTES, SseDecoder, SseEvent, SseStream, parse_sse_bytes};
 pub use ws::{WsConnection, WsMessage};
 
-/// Android-only API: supplying the Java VM and app `Context`.
+/// Android-only API: supplying the Java VM and app `Context`, and the
+/// options with no portable counterpart.
 #[cfg(target_os = "android")]
 pub mod android {
+    pub use crate::options::android::ClientOptionsExt;
     pub use crate::platform::android::{clear_runtime, register_runtime};
 }
 
-/// Windows-only API.
+/// Apple-only API: the `NSURLSession` options with no portable counterpart.
+#[cfg(target_vendor = "apple")]
+pub mod apple {
+    pub use crate::options::apple::ClientOptionsExt;
+}
+
+/// Windows-only API: the options with no portable counterpart.
 #[cfg(windows)]
 pub mod windows {
-    pub use crate::options::Autologon;
+    pub use crate::options::windows::{Autologon, ClientOptionsExt};
 }
 
 use std::future::poll_fn;

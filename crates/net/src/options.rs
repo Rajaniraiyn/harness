@@ -26,6 +26,43 @@ macro_rules! setters {
     (@wrap $v:ident, $wrap:ident) => { $wrap($v) };
 }
 
+/// Generates an OS module's `ClientOptionsExt`: the same setters as
+/// [`setters!`], as a sealed trait implemented for [`ClientOptions`] only, so
+/// the inherent API of [`ClientOptions`] is the same on every target. A
+/// field's attributes (docs, `cfg`) go on both the trait method and its impl.
+#[cfg(any(windows, target_vendor = "apple", target_os = "android"))]
+macro_rules! os_setters {
+    ($(#[$tm:meta])* { $( $(#[$m:meta])* $field:ident : $t:ty $(=> $wrap:ident)? ),* $(,)? }) => {
+        $(#[$tm])*
+        pub trait ClientOptionsExt: crate::options::sealed::Sealed {
+            $(
+                $(#[$m])*
+                #[must_use]
+                fn $field(self, v: $t) -> Self;
+            )*
+        }
+
+        impl ClientOptionsExt for crate::ClientOptions {
+            $(
+                $(#[$m])*
+                #[inline]
+                fn $field(mut self, v: $t) -> Self {
+                    self.$field = setters!(@wrap v $(, $wrap)?);
+                    self
+                }
+            )*
+        }
+    };
+}
+
+#[cfg(any(windows, target_vendor = "apple", target_os = "android"))]
+mod sealed {
+    /// Only [`crate::ClientOptions`] implements the OS extension traits, so
+    /// they can grow without breaking anyone.
+    pub trait Sealed {}
+    impl Sealed for crate::ClientOptions {}
+}
+
 /// Preferred HTTP version.
 ///
 /// `Auto` lets the stack negotiate HTTP/2 via ALPN and uses HTTP/3 only for
@@ -82,20 +119,6 @@ pub enum CookiePolicy {
     Skip,
 }
 
-/// `WINHTTP_OPTION_AUTOLOGON_POLICY`: when to send default credentials.
-#[cfg(windows)]
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum Autologon {
-    /// Intranet hosts only (WinHTTP default).
-    #[default]
-    Intranet,
-    /// Never.
-    Never,
-    /// Any host.
-    Always,
-}
-
 /// Session-level options shared by every request on a [`crate::Client`],
 /// and the builder that creates it ([`crate::Client::builder`] …
 /// [`Self::build`]). Each option is set through its setter, which documents
@@ -136,7 +159,7 @@ pub struct ClientOptions {
     #[cfg(target_os = "ios")]
     pub(crate) multipath_handover: bool,
     #[cfg(windows)]
-    pub(crate) autologon: Autologon,
+    pub(crate) autologon: windows::Autologon,
     #[cfg(target_os = "android")]
     pub(crate) traffic_stats_tag: Option<i32>,
 }
@@ -170,7 +193,7 @@ impl Default for ClientOptions {
             #[cfg(target_os = "ios")]
             multipath_handover: false,
             #[cfg(windows)]
-            autologon: Autologon::default(),
+            autologon: windows::Autologon::default(),
             #[cfg(target_os = "android")]
             traffic_stats_tag: None,
         }
@@ -360,33 +383,68 @@ impl NetworkAccess {
     }
 }
 
+/// Apple-only options (`net::apple`).
 #[cfg(target_vendor = "apple")]
-setters!(ClientOptions {
-    /// `waitsForConnectivity`.
-    waits_for_connectivity: bool,
-    /// Cellular access.
-    allows_cellular: bool,
-    /// Shared `NSURLCache`.
-    url_cache: bool,
-});
+pub(crate) mod apple {
+    os_setters!(
+        /// `NSURLSessionConfiguration` knobs with no portable counterpart.
+        {
+            /// Wait for connectivity instead of failing (`waitsForConnectivity`;
+            /// default off).
+            waits_for_connectivity: bool,
+            /// Allow cellular interfaces at all (`allowsCellularAccess`;
+            /// default on). Finer than the portable
+            /// [`ClientOptions::allows_expensive`](crate::ClientOptions::allows_expensive),
+            /// which also covers personal hotspots and is the knob to prefer.
+            allows_cellular: bool,
+            /// Use the shared `NSURLCache` (default off: an ephemeral
+            /// session, no cache).
+            url_cache: bool,
+            /// iOS: Multipath TCP handover between Wi-Fi and cellular (needs
+            /// the Multipath entitlement; default off).
+            #[cfg(target_os = "ios")]
+            multipath_handover: bool,
+        }
+    );
+}
 
-#[cfg(target_os = "ios")]
-setters!(ClientOptions {
-    /// Multipath TCP handover.
-    multipath_handover: bool,
-});
-
+/// Windows-only options (`net::windows`).
 #[cfg(windows)]
-setters!(ClientOptions {
-    /// Default-credential policy.
-    autologon: Autologon,
-});
+pub(crate) mod windows {
+    /// `WINHTTP_OPTION_AUTOLOGON_POLICY`: when to send default credentials.
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+    #[non_exhaustive]
+    pub enum Autologon {
+        /// Intranet hosts only (WinHTTP default).
+        #[default]
+        Intranet,
+        /// Never.
+        Never,
+        /// Any host.
+        Always,
+    }
 
+    os_setters!(
+        /// Options with no portable counterpart.
+        {
+            /// When to send the logged-on user's credentials (Negotiate / NTLM;
+            /// default [`Autologon::Intranet`]).
+            autologon: Autologon,
+        }
+    );
+}
+
+/// Android-only options (`net::android`).
 #[cfg(target_os = "android")]
-setters!(ClientOptions {
-    /// `TrafficStats` tag.
-    traffic_stats_tag: i32 => Some,
-});
+pub(crate) mod android {
+    os_setters!(
+        /// Options with no portable counterpart.
+        {
+            /// `TrafficStats` tag for this client's sockets (default none).
+            traffic_stats_tag: i32 => Some,
+        }
+    );
+}
 
 /// Per-request overrides of [`ClientOptions`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

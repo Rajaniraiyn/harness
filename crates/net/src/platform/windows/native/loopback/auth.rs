@@ -15,6 +15,7 @@ use windows_sys::Win32::Security::Credentials::SecHandle;
 use super::super::auth::{base64, take_token, unbase64};
 use super::super::tls::{buf, desc};
 use crate::platform::windows::tests::{Head, Wire};
+use crate::windows::ClientOptionsExt as _;
 use crate::{Client, Request};
 
 /// Server side of `Negotiate` (one per connection).

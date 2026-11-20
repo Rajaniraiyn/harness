@@ -23,9 +23,12 @@ OS-native HTTP and WebSocket client with system TLS.
 
 ## Options and policies
 
-`ClientOptions` is the builder. Portable fields come first; OS knobs are
-`#[cfg]`-gated fields with setters on the same struct (no closures, no
-per-OS modules):
+`ClientOptions` is the builder: each option has one setter, and nothing
+reads options back. Its methods are the same on every target; an option with
+no portable counterpart is a setter of the sealed `ClientOptionsExt` trait in
+`net::windows` (`autologon`), `net::apple` (`waits_for_connectivity`,
+`allows_cellular`, `url_cache`, iOS `multipath_handover`) or `net::android`
+(`traffic_stats_tag`):
 
 ```rust
 let client = net::Client::builder()
@@ -35,7 +38,10 @@ let client = net::Client::builder()
     .decompress(true)                           // native decoding, headers normalized
     .build()?;
 #[cfg(target_vendor = "apple")]
-let client = net::Client::builder().waits_for_connectivity(true).build()?;
+let client = {
+    use net::apple::ClientOptionsExt as _;
+    net::Client::builder().waits_for_connectivity(true).build()?
+};
 let req = net::Request::get(url).options(net::RequestOptions::new().cookies(net::CookiePolicy::Skip));
 ```
 

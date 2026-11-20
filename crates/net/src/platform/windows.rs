@@ -24,7 +24,8 @@ use windows_sys::Win32::Networking::WinHttp as wh;
 use self::ffi::{Handle, Hinternet};
 use super::Prepared;
 use crate::error::NetError;
-use crate::options::{Autologon, ClientOptions, HttpVersionPref, NetworkAccess};
+use crate::options::{ClientOptions, HttpVersionPref, NetworkAccess};
+use crate::windows::Autologon;
 use crate::policy::{self, CREDENTIAL_HEADERS, ProxyOptions};
 use crate::reactor::ChunkSender;
 
