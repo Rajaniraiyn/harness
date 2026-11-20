@@ -460,49 +460,42 @@ impl std::str::FromStr for ProxyUrl {
 
     fn from_str(raw: &str) -> Result<Self, NetError> {
         let raw = raw.trim();
-        let with_scheme;
-        let full = if raw.contains("://") {
-            raw
-        } else {
-            with_scheme = format!("http://{raw}");
-            &with_scheme
-        };
         let bad = || NetError::Invalid(format!("proxy url {raw:?}"));
-        let uri: Uri = full.parse().map_err(|_| bad())?;
-        let scheme = match uri.scheme_str() {
-            Some(s) if s.eq_ignore_ascii_case("http") => ProxyScheme::Http,
-            Some(s) if s.eq_ignore_ascii_case("https") => ProxyScheme::Https,
-            _ => return Err(bad()),
+        let (scheme, rest) = match raw.split_once("://") {
+            None => (ProxyScheme::Http, raw),
+            Some((s, rest)) if s.eq_ignore_ascii_case("http") => (ProxyScheme::Http, rest),
+            Some((s, rest)) if s.eq_ignore_ascii_case("https") => (ProxyScheme::Https, rest),
+            Some(_) => return Err(bad()),
         };
-        let authority = uri.authority().ok_or_else(bad)?;
-        if authority.as_str().contains('@')
-            || !matches!(uri.path(), "" | "/")
-            || uri.query().is_some()
+        // Nothing but an optional `/` after the authority.
+        let authority = rest.strip_suffix('/').unwrap_or(rest);
+        // `host[:port]` / `[v6][:port]`; userinfo, a path or a query fails
+        // the host or port check.
+        let (host, port, chars): (_, _, fn(u8) -> bool) = if let Some(v6) =
+            authority.strip_prefix('[')
         {
+            let (ip, port) = v6.split_once(']').ok_or_else(bad)?;
+            (ip, port, |b| {
+                b.is_ascii_hexdigit() || b == b':' || b == b'.'
+            })
+        } else {
+            let (host, port) = authority.split_at(authority.find(':').unwrap_or(authority.len()));
+            (host, port, |b| {
+                b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_')
+            })
+        };
+        if host.is_empty() || !host.bytes().all(chars) {
             return Err(bad());
         }
-        let host = authority.host();
-        let v6 = host.strip_prefix('[').and_then(|h| h.strip_suffix(']'));
-        let valid = match v6 {
-            Some(ip) => ip.parse::<std::net::Ipv6Addr>().is_ok(),
-            None => {
-                !host.is_empty()
-                    && host
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'))
-            }
+        let port = match port.strip_prefix(':') {
+            None if port.is_empty() => 8080,
+            Some(digits) => crate::util::parse_u64(digits.as_bytes())
+                .and_then(|p| u16::try_from(p).ok())
+                .ok_or_else(bad)?,
+            None => return Err(bad()),
         };
-        // `port_u16` is `None` for an absent port and for one past 65535.
-        let port = match authority.port_u16() {
-            Some(port) => port,
-            None if authority.as_str().len() > host.len() => return Err(bad()),
-            None => 8080,
-        };
-        if !valid {
-            return Err(bad());
-        }
         Ok(Self {
-            host: v6.unwrap_or(host).into(),
+            host: host.into(),
             port,
             scheme,
         })
