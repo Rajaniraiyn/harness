@@ -158,6 +158,18 @@ fn drain(fd: BorrowedFd<'_>) {
     while rustix::io::read(fd, &mut buf).is_ok_and(|n| n > 0) {}
 }
 
+/// Non-blocking poll (zero timeout, no `clock_gettime`).
+fn poll_now(fds: &mut [PollFd<'_>]) -> io::Result<bool> {
+    let zero = Timespec::default();
+    loop {
+        match poll(fds, Some(&zero)) {
+            Ok(n) => return Ok(n > 0),
+            Err(Errno::INTR) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
 /// Poll `fds`; `None` waits forever. `Ok(false)` = timed out.
 fn poll_in(fds: &mut [PollFd<'_>], deadline: Option<Instant>) -> io::Result<bool> {
     loop {
@@ -334,7 +346,7 @@ impl Term {
             PollFd::from_borrowed_fd(stdin(), PollFlags::IN),
             PollFd::from_borrowed_fd(self.wake, PollFlags::IN),
         ];
-        poll_in(&mut fds, Some(Instant::now()))
+        poll_now(&mut fds)
     }
 
     /// `Ready` once [`try_read`](Self::try_read) has something; otherwise the
@@ -400,12 +412,11 @@ impl Term {
                 Decoded::Nothing | Decoded::Win32(_) | Decoded::Report(_) => continue,
                 Decoded::NeedMore => {}
             }
-            let deadline = Some(Instant::now());
             let mut fds = [
                 PollFd::from_borrowed_fd(stdin(), PollFlags::IN),
                 PollFd::from_borrowed_fd(self.wake, PollFlags::IN),
             ];
-            if !poll_in(&mut fds, deadline)? {
+            if !poll_now(&mut fds)? {
                 return Ok(None);
             }
             let (input, woke) = (!fds[0].revents().is_empty(), !fds[1].revents().is_empty());

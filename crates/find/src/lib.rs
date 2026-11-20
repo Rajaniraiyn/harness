@@ -41,14 +41,14 @@ const RESCORE_PER_HIT: usize = 8;
 type Recent = (String, usize, Vec<(i32, u32)>, Instant);
 
 /// One candidate: a byte range of [`Files::paths`].
+/// Character-class masks live in the parallel [`Files::masks`] array so full
+/// scans stream 4 bytes/entry (and 4-wide NEON on aarch64) instead of 12.
 #[derive(Clone, Copy, Debug)]
 struct Entry {
     start: u32,
     len: u16,
     /// Offset of the last segment (the folder name for folders).
     base: u16,
-    /// Characters present, for the subset prefilter.
-    mask: u32,
 }
 
 /// File and folder candidates of one work tree, plus the last search's results.
@@ -62,6 +62,8 @@ pub struct Files {
     sha_len: usize,
     paths: String,
     entries: Vec<Entry>,
+    /// Parallel subset-prefilter masks (`masks.len() == entries.len()`).
+    masks: Vec<u32>,
     /// The last query and every entry it matched, so a longer query only
     /// rescans those.
     last: String,
@@ -94,6 +96,7 @@ impl Files {
             sha_len,
             paths: String::new(),
             entries: Vec::new(),
+            masks: Vec::new(),
             last: String::new(),
             matched: Vec::new(),
             top: Vec::new(),
@@ -128,6 +131,7 @@ impl Files {
         self.stamp = meta.map_or((0, None), |m| (m.len(), m.modified().ok()));
         self.paths = paths;
         self.entries.clear();
+        self.masks.clear();
         self.index_entries();
         self.last.clear();
         self.matched.clear();
@@ -180,9 +184,11 @@ impl Files {
                 let dir = &path[..=i];
                 if !prev.starts_with(dir) {
                     self.entries.push(entry(start, dir));
+                    self.masks.push(score::mask(dir.as_bytes()));
                 }
             }
             self.entries.push(entry(start, path));
+            self.masks.push(score::mask(path.as_bytes()));
             prev = path;
         }
     }
@@ -233,24 +239,26 @@ impl Files {
         let mut pool = Vec::new();
         let wide = limit.saturating_mul(RESCORE_PER_HIT);
         let mut scratch = std::mem::take(&mut self.scratch);
-        let visit = |id: u32| {
+        let mut visit = |id: u32| {
             let e = self.entries[id as usize];
+            let mask = self.masks[id as usize];
             let path = self.path_of(e);
-            if let Some(s) = screen.score(path, usize::from(e.base), e.mask, &mut scratch, None) {
+            if let Some(s) = screen.score(path, usize::from(e.base), mask, &mut scratch, None) {
                 next.push(id);
                 keep(&mut pool, &self.entries, s, id, wide);
             }
         };
         if narrow {
-            matched.iter().copied().for_each(visit);
+            matched.iter().copied().for_each(&mut visit);
         } else {
-            (0..self.entries.len() as u32).for_each(visit);
+            for_each_mask_match(&self.masks, screen.mask(), &mut visit);
         }
         let q = score::Query::new(query);
         for &(_, id) in &pool {
             let e = self.entries[id as usize];
+            let mask = self.masks[id as usize];
             let path = self.path_of(e);
-            let Some(mut s) = q.score(path, usize::from(e.base), e.mask, &mut scratch, None) else {
+            let Some(mut s) = q.score(path, usize::from(e.base), mask, &mut scratch, None) else {
                 continue;
             };
             if self.boost_ids.contains(&id) {
@@ -286,16 +294,18 @@ impl Files {
         let Self {
             top,
             entries,
+            masks,
             paths,
             scratch,
             ..
         } = self;
-        let (entries, paths) = (&*entries, paths.as_str());
+        let (entries, masks, paths) = (&*entries, &*masks, paths.as_str());
         top.iter().map(move |&(_, id)| {
             let e = entries[id as usize];
+            let mask = masks[id as usize];
             let path = e.path(paths);
             let mut pos = Vec::new();
-            if q.score(path, usize::from(e.base), e.mask, scratch, Some(&mut pos))
+            if q.score(path, usize::from(e.base), mask, scratch, Some(&mut pos))
                 .is_none()
             {
                 pos.clear();
@@ -337,7 +347,56 @@ fn entry(start: usize, path: &str) -> Entry {
         start: start as u32,
         len: path.len() as u16,
         base: base as u16,
-        mask: score::mask(path.as_bytes()),
+    }
+}
+
+/// Invoke `visit(id)` for every index where `qmask & !masks[id] == 0`.
+/// On aarch64 NEON, tests 4 masks at once (`vbicq_u32` + `vminvq_u32`) so
+/// non-matching quads never touch `entries` or `paths`.
+#[inline]
+fn for_each_mask_match(masks: &[u32], qmask: u32, visit: &mut impl FnMut(u32)) {
+    #[cfg(all(
+        not(any(kani, miri)),
+        target_arch = "aarch64",
+        target_feature = "neon"
+    ))]
+    {
+        use std::arch::aarch64::{vbicq_u32, vdupq_n_u32, vld1q_u32, vminvq_u32};
+        // SAFETY: `neon` target feature is enabled by cfg above.
+        let q = unsafe { vdupq_n_u32(qmask) };
+        let (chunks, tail) = masks.as_chunks::<4>();
+        for (chunk_idx, chunk) in chunks.iter().enumerate() {
+            // SAFETY: `chunk` is `&[u32; 4]` (4 readable elements) and `neon` is enabled.
+            let m = unsafe { vld1q_u32(chunk.as_ptr()) };
+            // SAFETY: `neon` target feature is enabled.
+            let miss = unsafe { vbicq_u32(q, m) };
+            // SAFETY: `neon` target feature is enabled; min == 0 iff at least one lane matched.
+            if unsafe { vminvq_u32(miss) } == 0 {
+                let base = chunk_idx * 4;
+                for (lane, &mask) in chunk.iter().enumerate() {
+                    if qmask & !mask == 0 {
+                        visit((base + lane) as u32);
+                    }
+                }
+            }
+        }
+        let tail_start = chunks.len() * 4;
+        for (off, &mask) in tail.iter().enumerate() {
+            if qmask & !mask == 0 {
+                visit((tail_start + off) as u32);
+            }
+        }
+    }
+
+    #[cfg(not(all(
+        not(any(kani, miri)),
+        target_arch = "aarch64",
+        target_feature = "neon"
+    )))]
+    for (i, &m) in masks.iter().enumerate() {
+        if qmask & !m == 0 {
+            visit(i as u32);
+        }
     }
 }
 

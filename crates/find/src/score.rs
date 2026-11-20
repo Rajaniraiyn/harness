@@ -100,6 +100,12 @@ impl<'a> Query<'a> {
         }
     }
 
+    /// Character-class subset bitmask of the query.
+    #[inline]
+    pub(crate) fn mask(&self) -> u32 {
+        self.mask
+    }
+
     #[inline]
     fn eq(&self, hay: u8, q: u8) -> bool {
         if self.exact_case {

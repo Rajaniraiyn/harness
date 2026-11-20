@@ -127,7 +127,7 @@ impl Mentions {
 
     /// The listing, waiting for the background load the first time.
     fn files(&mut self) -> Option<&mut find::Files> {
-        if let (Some(load), Some(rt)) = (self.loading.take(), &self.rt) {
+        if let (Some(load), Some(rt)) = (self.loading.take(), self.rt.take()) {
             self.files = rt.block_on(load);
         }
         self.files.as_mut()
