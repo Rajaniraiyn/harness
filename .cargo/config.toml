@@ -6,3 +6,10 @@
 #   export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-fuse-ld=mold"
 #
 # or run a single command under it: `mold -run cargo build`.
+
+# Apple deployment targets: macOS 12 / iOS 15 enables chained fixups
+# (LC_DYLD_CHAINED_FIXUPS, dropping __stub_helper + __la_symbol_ptr) cleanly
+# without forcing an unpinned -Wl,-fixup_chains onto rustc's 11.0 default.
+[env]
+MACOSX_DEPLOYMENT_TARGET = { value = "12.0", force = false }
+IPHONEOS_DEPLOYMENT_TARGET = { value = "15.0", force = false }
