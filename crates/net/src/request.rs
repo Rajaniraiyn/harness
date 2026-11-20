@@ -1,15 +1,15 @@
 use http::{HeaderMap, HeaderName, HeaderValue, Method};
 use serde::Serialize;
 
-use crate::codec::{Encoded, Format, IntoBody, Text};
+use crate::codec::{Format, Text};
 use crate::error::NetError;
 use crate::options::RequestOptions;
 
 /// Outgoing HTTP or WebSocket request.
 ///
-/// Builder methods never panic; an invalid header is recorded and returned
-/// by [`crate::Client::send`] / [`crate::Client::connect_ws`] (or eagerly via
-/// [`Request::validate`]).
+/// Builder methods never fail: the first invalid header or body encoding
+/// is recorded and returned by [`crate::Client::send`] /
+/// [`crate::Client::connect_ws`] (or eagerly by [`Request::validate`]).
 #[derive(Debug, Clone)]
 pub struct Request {
     /// HTTP method (ignored for WebSocket upgrades).
@@ -69,57 +69,50 @@ impl Request {
     /// First error recorded by a builder method, if any.
     ///
     /// # Errors
-    /// [`NetError::Invalid`] naming the first bad header.
+    /// [`NetError::Invalid`] naming the first bad header, or the encoding
+    /// error of [`Self::encoded`].
     pub fn validate(&self) -> Result<(), NetError> {
         self.error.clone().map_or(Ok(()), Err)
     }
 
-    /// Raw body bytes.
+    /// Body bytes, sent as they are (no `Content-Type` is added).
     #[must_use]
     pub fn body(mut self, body: impl Into<bytes::Bytes>) -> Self {
         self.body = Some(body.into());
         self
     }
 
-    /// Attach any [`IntoBody`] (raw bytes, [`Text`], [`Encoded`] + consumer [`Format`], …).
-    ///
-    /// # Errors
-    /// The body encoding failed.
-    pub fn body_with(mut self, body: impl IntoBody) -> Result<Self, NetError> {
-        let (bytes, ct) = body.into_body()?;
-        if let Some(ct) = ct {
-            // `from_static` panics on bytes a header value cannot hold.
-            if !ct.bytes().all(|b| b == b'\t' || (b' '..=b'~').contains(&b)) {
-                return Err(NetError::Invalid(format!("content type {ct:?}")));
-            }
-            self.headers
-                .insert(http::header::CONTENT_TYPE, HeaderValue::from_static(ct));
-        }
-        self.body = Some(bytes);
-        Ok(self)
-    }
-
-    /// UTF-8 body from [`Text`] / `&str` / `String`.
+    /// UTF-8 body from [`Text`] / `&str` / `String`, as
+    /// `text/plain; charset=utf-8`.
     #[must_use]
     pub fn text(mut self, value: impl Into<Text>) -> Self {
-        let text = value.into();
         self.headers.insert(
             http::header::CONTENT_TYPE,
             HeaderValue::from_static(Text::CONTENT_TYPE),
         );
-        self.body(text.into_bytes())
+        self.body(value.into().into_bytes())
     }
 
-    /// Serialize `value` with a consumer [`Format`] (serde types → [`bytes::Bytes`]).
-    ///
-    /// # Errors
-    /// The format's serialization error.
-    pub fn serialized<T: Serialize + ?Sized, F: Format>(
-        self,
-        value: &T,
-        format: F,
-    ) -> Result<Self, NetError> {
-        self.body_with(Encoded::new(value, format))
+    /// `value` encoded with `format`, sent with the format's `Content-Type`.
+    /// An encoding error (or a content type no header can hold) is deferred
+    /// like a bad header.
+    #[must_use]
+    pub fn encoded<T: Serialize + ?Sized, F: Format>(mut self, value: &T, format: F) -> Self {
+        let content_type = format.content_type().map(|ct| {
+            HeaderValue::from_str(ct).map_err(|_| NetError::Invalid(format!("content type {ct:?}")))
+        });
+        match (format.encode(value), content_type.transpose()) {
+            (Ok(bytes), Ok(ct)) => {
+                if let Some(ct) = ct {
+                    self.headers.insert(http::header::CONTENT_TYPE, ct);
+                }
+                self.body = Some(bytes);
+            }
+            (Err(e), _) | (_, Err(e)) => {
+                self.error.get_or_insert(e);
+            }
+        }
+        self
     }
 
     /// Replace the per-request overrides.
@@ -135,17 +128,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn invalid_codec_content_type_is_an_error() {
-        struct Bad;
-        impl IntoBody for Bad {
-            fn into_body(self) -> Result<(bytes::Bytes, Option<&'static str>), NetError> {
-                Ok((bytes::Bytes::new(), Some("text/plain\nx: y")))
+    fn encoding_errors_are_deferred() {
+        struct Bad(&'static str, bool);
+        impl Format for Bad {
+            fn content_type(&self) -> Option<&'static str> {
+                Some(self.0)
+            }
+            fn encode<T: Serialize + ?Sized>(&self, _: &T) -> Result<bytes::Bytes, NetError> {
+                if self.1 {
+                    Ok(bytes::Bytes::from_static(b"{}"))
+                } else {
+                    Err(NetError::Protocol("unencodable".into()))
+                }
+            }
+            fn decode_slice<'de, T: serde::Deserialize<'de>>(
+                &self,
+                _: &'de [u8],
+            ) -> Result<T, NetError> {
+                Err(NetError::Protocol("unused".into()))
             }
         }
-        assert!(matches!(
-            Request::post("https://x").body_with(Bad),
-            Err(NetError::Invalid(_))
-        ));
+        let req = Request::post("https://x").encoded(&(), Bad("text/plain\nx: y", true));
+        assert!(matches!(req.validate(), Err(NetError::Invalid(_))));
+        assert!(req.body.is_none());
+        let req = Request::post("https://x").encoded(&(), Bad("a/b", false));
+        assert!(matches!(req.validate(), Err(NetError::Protocol(_))));
+        let req = Request::post("https://x").encoded(&(), Bad("a/b", true));
+        assert!(req.validate().is_ok());
+        assert_eq!(req.headers.get(http::header::CONTENT_TYPE).unwrap(), "a/b");
     }
 
     #[test]

@@ -1,7 +1,6 @@
 //! WebSocket messages, shared frame validation, and the connection API.
 
 use bytes::Bytes;
-use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use crate::codec::{Format, Text};
@@ -25,12 +24,6 @@ pub enum WsMessage {
 }
 
 impl WsMessage {
-    /// `true` for text / binary data frames.
-    #[inline]
-    pub const fn is_data(&self) -> bool {
-        matches!(self, Self::Text(_) | Self::Binary(_))
-    }
-
     /// Payload of data / ping / pong frames.
     #[inline]
     pub fn payload(&self) -> Option<&Bytes> {
@@ -52,47 +45,26 @@ impl WsMessage {
         Self::Binary(bytes.into())
     }
 
-    /// Serialize into a text frame with a pluggable (UTF-8 producing) [`Format`].
-    ///
-    /// # Errors
-    /// The format's serialization error.
-    pub fn encode_text<T: Serialize + ?Sized, F: Format>(
-        value: &T,
-        format: &F,
-    ) -> Result<Self, NetError> {
-        format.to_bytes(value).map(Self::Text)
-    }
-
-    /// Serialize into a binary frame with a pluggable [`Format`].
-    ///
-    /// # Errors
-    /// The format's serialization error.
-    pub fn encode_binary<T: Serialize + ?Sized, F: Format>(
-        value: &T,
-        format: &F,
-    ) -> Result<Self, NetError> {
-        format.to_bytes(value).map(Self::Binary)
-    }
-
-    /// Deserialize a data frame with a pluggable [`Format`].
+    /// Decode a data frame with `format` (encode with
+    /// `WsMessage::Binary(format.encode(&value)?)`, or [`Self::text`]).
     ///
     /// # Errors
     /// Not a data frame, or the format's decode error.
-    pub fn decode<T: DeserializeOwned, F: Format>(self, format: &F) -> Result<T, NetError> {
+    pub fn decode<T: DeserializeOwned, F: Format>(self, format: F) -> Result<T, NetError> {
         match self {
-            Self::Text(b) | Self::Binary(b) => format.from_bytes(b),
+            Self::Text(b) | Self::Binary(b) => format.decode(b),
             other => Err(not_data(&other)),
         }
     }
 
-    /// Data frame as UTF-8.
+    /// A data frame's payload as UTF-8 (no copy).
     ///
     /// # Errors
     /// Not a data frame, or invalid UTF-8.
-    pub fn as_text(&self) -> Result<Text, NetError> {
+    pub fn into_text(self) -> Result<Text, NetError> {
         match self {
-            Self::Text(b) | Self::Binary(b) => Text::decode(b.clone()),
-            other => Err(not_data(other)),
+            Self::Text(b) | Self::Binary(b) => Text::try_from(b),
+            other => Err(not_data(&other)),
         }
     }
 }
@@ -224,17 +196,6 @@ impl WsConnection {
     /// Socket closed or failed.
     pub async fn recv(&self) -> Result<WsMessage, NetError> {
         self.inner.recv().await
-    }
-
-    /// Recv + decode in one step.
-    ///
-    /// # Errors
-    /// Socket error or the format's decode error.
-    pub async fn recv_decoded<T: DeserializeOwned, F: Format>(
-        &self,
-        format: &F,
-    ) -> Result<T, NetError> {
-        self.recv().await?.decode(format)
     }
 
     /// Send a close frame (`code` must be sendable per RFC 6455).

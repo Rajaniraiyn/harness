@@ -68,7 +68,7 @@ async fn run(urls: &[String]) -> Result<(), String> {
     let t = Instant::now();
     let res = client.send(net::Request::get(&urls[2])).await.map_err(e)?;
     check(&res)?;
-    let mut body = res.into_body();
+    let mut body = res.body;
     let (mut n, mut chunks) = (0, 0);
     while let Some(chunk) = next(&mut body).await {
         n += chunk.map_err(e)?.len();

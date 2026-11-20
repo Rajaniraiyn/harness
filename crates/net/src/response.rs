@@ -2,7 +2,7 @@ use bytes::Bytes;
 use http::{HeaderMap, StatusCode, Version};
 use serde::de::DeserializeOwned;
 
-use crate::codec::{Format, FromBody, Text};
+use crate::codec::{Format, Text};
 use crate::error::NetError;
 use crate::reactor::BodyStream;
 use crate::sse::SseStream;
@@ -51,19 +51,13 @@ impl Response {
         self.body.version()
     }
 
-    /// Take the body stream.
-    #[inline]
-    pub fn into_body(self) -> BodyStream {
-        self.body
-    }
-
     /// Collect the whole body.
     ///
     /// # Errors
     /// The body stream's error.
     #[inline]
     pub async fn bytes(self) -> Result<Bytes, NetError> {
-        self.bytes_limited(None).await
+        self.collect(None).await
     }
 
     /// Collect the whole body, failing with [`NetError::BodyLimit`] past `max` bytes.
@@ -73,7 +67,12 @@ impl Response {
     ///
     /// # Errors
     /// The body stream's error, or [`NetError::BodyLimit`].
-    pub async fn bytes_limited(self, max: Option<u64>) -> Result<Bytes, NetError> {
+    #[inline]
+    pub async fn bytes_limited(self, max: u64) -> Result<Bytes, NetError> {
+        self.collect(Some(max)).await
+    }
+
+    async fn collect(self, max: Option<u64>) -> Result<Bytes, NetError> {
         let hint = crate::reactor::expected_len(self.status, &self.headers)
             .map(|n| max.map_or(n, |m| n.min(m)))
             .and_then(|n| usize::try_from(n).ok())
@@ -120,28 +119,16 @@ impl Response {
     /// Body error, or [`NetError::Protocol`] for invalid UTF-8.
     #[inline]
     pub async fn text(self) -> Result<Text, NetError> {
-        self.body_as().await
+        Text::try_from(self.bytes().await?)
     }
 
-    /// Collect the body into any [`FromBody`].
-    ///
-    /// # Errors
-    /// Body error or the conversion's error.
-    #[inline]
-    pub async fn body_as<T: FromBody>(self) -> Result<T, NetError> {
-        T::from_body(self.bytes().await?)
-    }
-
-    /// Collect and decode the body with `format`.
+    /// Collect the body and decode it with `format`.
     ///
     /// # Errors
     /// Body error or the format's decode error.
     #[inline]
-    pub async fn deserialize<T: DeserializeOwned, F: Format>(
-        self,
-        format: F,
-    ) -> Result<T, NetError> {
-        format.from_bytes(self.bytes().await?)
+    pub async fn decode<T: DeserializeOwned, F: Format>(self, format: F) -> Result<T, NetError> {
+        format.decode(self.bytes().await?)
     }
 
     /// Decode the body as a Server-Sent Events stream (portable over every OS backend).
@@ -177,7 +164,7 @@ mod tests {
         assert_eq!(b.len(), big.len() + 4);
         assert_eq!(&b[..2], b"ab");
         assert!(matches!(
-            rt::run(response(&[b"ab", b"cd"]).bytes_limited(Some(3))),
+            rt::run(response(&[b"ab", b"cd"]).bytes_limited(3)),
             Err(NetError::BodyLimit(3))
         ));
         assert!(rt::run(response(&[]).bytes()).unwrap().is_empty());

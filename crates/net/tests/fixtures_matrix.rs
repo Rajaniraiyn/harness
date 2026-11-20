@@ -5,8 +5,8 @@
 
 use bytes::Bytes;
 use net::{
-    ClientOptions, Format, FrameDecoder, HttpVersionPref, IntoBody, NetError, ProxyOptions,
-    Redirects, Request, RequestOptions, SseDecoder, Text, WsMessage, parse_sse_bytes,
+    ClientOptions, Format, HttpVersionPref, NetError, ProxyOptions, Redirects, Request,
+    RequestOptions, SseDecoder, Text, WsMessage, parse_sse_bytes,
 };
 use serde::{Deserialize, Serialize};
 
@@ -18,13 +18,13 @@ impl Format for AppJson {
         Some("application/json")
     }
 
-    fn to_bytes<T: Serialize + ?Sized>(&self, value: &T) -> Result<Bytes, NetError> {
+    fn encode<T: Serialize + ?Sized>(&self, value: &T) -> Result<Bytes, NetError> {
         serde_json::to_vec(value)
             .map(Bytes::from)
             .map_err(|e| NetError::Protocol(e.to_string()))
     }
 
-    fn from_slice<'de, T: Deserialize<'de>>(&self, slice: &'de [u8]) -> Result<T, NetError> {
+    fn decode_slice<'de, T: Deserialize<'de>>(&self, slice: &'de [u8]) -> Result<T, NetError> {
         serde_json::from_slice(slice).map_err(|e| NetError::Protocol(e.to_string()))
     }
 }
@@ -44,7 +44,7 @@ fn options_shared_http_version_default() {
 
 #[test]
 fn request_options_builder_portable() {
-    let opts = RequestOptions::new()
+    let opts = RequestOptions::default()
         .redirects(Redirects::NONE)
         .skip_cookies(true)
         .timeout(std::time::Duration::from_secs(1));
@@ -56,15 +56,19 @@ fn request_options_builder_portable() {
 #[test]
 fn sse_fixture_matrix() {
     let raw = Bytes::from_static(b"event: x\ndata: one\ndata: two\n\n:comment\n\ndata: z\n\n");
-    let events = parse_sse_bytes(&raw).unwrap();
+    let events = parse_sse_bytes(raw.clone()).unwrap();
     assert_eq!(events.len(), 2);
     assert_eq!(events[0].event(), Some("x"));
     assert_eq!(events[0].data_str().unwrap(), "one\ntwo");
     assert_eq!(events[1].data_str().unwrap(), "z");
 
     let mut dec = SseDecoder::default();
-    let frames = dec.push(raw).unwrap();
-    assert_eq!(frames.len(), 2);
+    dec.feed(raw);
+    let mut frames = 0;
+    while dec.next_event().unwrap().is_some() {
+        frames += 1;
+    }
+    assert_eq!(frames, 2);
 }
 
 #[test]
@@ -75,7 +79,7 @@ fn text_and_ws_codec_fixture() {
         WsMessage::Text(b) => assert_eq!(b.as_ref(), b"hi"),
         _ => panic!("expected text"),
     }
-    let round = msg.as_text().unwrap();
+    let round = msg.into_text().unwrap();
     assert_eq!(round.as_str(), "hi");
 
     let bin = WsMessage::binary(Bytes::from_static(b"\x00\x01"));
@@ -83,7 +87,7 @@ fn text_and_ws_codec_fixture() {
 }
 
 #[test]
-fn request_text_and_into_body() {
+fn request_text_body() {
     let req = Request::post("https://example.com/x").text("body");
     assert_eq!(
         req.headers
@@ -92,10 +96,6 @@ fn request_text_and_into_body() {
         Some("text/plain; charset=utf-8")
     );
     assert_eq!(req.body.as_deref(), Some(b"body".as_slice()));
-
-    let (bytes, ct) = Text::from_static("z").into_body().unwrap();
-    assert_eq!(bytes.as_ref(), b"z");
-    assert!(ct.is_some());
 }
 
 #[test]
@@ -104,9 +104,8 @@ fn consumer_format_plugs_into_request_and_ws() {
         id: 9,
         body: "ok".into(),
     };
-    let req = Request::post("https://example.com")
-        .serialized(&msg, AppJson)
-        .unwrap();
+    let req = Request::post("https://example.com").encoded(&msg, AppJson);
+    assert!(req.validate().is_ok());
     assert!(
         req.headers
             .get(http::header::CONTENT_TYPE)
@@ -115,10 +114,10 @@ fn consumer_format_plugs_into_request_and_ws() {
             .unwrap()
             .starts_with("application/json")
     );
-    let back: Msg = AppJson.from_bytes(req.body.unwrap()).unwrap();
+    let back: Msg = AppJson.decode(req.body.unwrap()).unwrap();
     assert_eq!(back, msg);
 
-    let frame = WsMessage::encode_text(&msg, &AppJson).unwrap();
+    let frame = WsMessage::Binary(AppJson.encode(&msg).unwrap());
     let decoded: Msg = frame.decode(&AppJson).unwrap();
     assert_eq!(decoded, msg);
 }
@@ -156,7 +155,7 @@ fn empty_body_stream_ends() {
 fn sse_whatwg_line_endings() {
     let raw =
         Bytes::from_static(b"\xEF\xBB\xBFid: 1\rdata: a\r\ndata: b\n\nretry: 10\ndata: c\r\r");
-    let events = parse_sse_bytes(&raw).unwrap();
+    let events = parse_sse_bytes(raw).unwrap();
     assert_eq!(events.len(), 2);
     assert_eq!(events[0].data_str().unwrap(), "a\nb");
     assert_eq!(events[0].id(), Some("1"));

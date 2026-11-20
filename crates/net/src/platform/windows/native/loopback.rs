@@ -324,7 +324,7 @@ fn streams_big_body_with_backpressure_and_cancel() {
     let url = format!("http://127.0.0.1:{port}/big");
     rt::run(async {
         let r = c.send(Request::get(url.clone())).await.expect("big");
-        let mut body = r.into_body();
+        let mut body = r.body;
         let mut n = 0;
         let mut chunks = 0;
         while let Some(chunk) = std::future::poll_fn(|cx| {

@@ -7,8 +7,8 @@
 //! Futures and streams work with any executor. Deadlines use `rt` timers.
 //! Backends map the shared [`Timeouts`], [`Redirects`] and [`HttpVersionPref`]
 //! policies onto their native APIs. Platform-specific options are gated by
-//! target. Body codecs use serde through [`Format`]. Read SSE with
-//! [`Response::events`].
+//! target. A consumer's serde wire format plugs in through [`Format`]. Read
+//! SSE with [`Response::events`].
 //!
 //! [`Client`] is `Clone + Send + Sync`; `send` / `connect_ws` futures are
 //! `Send`. Dropping a `send` future, a [`Response`] or its [`BodyStream`]
@@ -31,7 +31,7 @@ mod sse;
 mod util;
 mod ws;
 
-pub use codec::{Encoded, Format, FrameDecoder, FromBody, IntoBody, Raw, Text};
+pub use codec::{Format, Text};
 pub use error::{IoError, NetError, TimeoutPhase};
 pub use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Version};
 pub use options::{ClientOptions, HttpVersionPref, RequestOptions};
@@ -39,9 +39,7 @@ pub use policy::{CustomProxy, ProxyOptions, ProxyUrl, Redirects, Timeouts};
 pub use reactor::BodyStream;
 pub use request::Request;
 pub use response::Response;
-pub use sse::{
-    DEFAULT_MAX_EVENT_BYTES, SseDecoder, SseEvent, SseStream, parse_bytes as parse_sse_bytes,
-};
+pub use sse::{DEFAULT_MAX_EVENT_BYTES, SseDecoder, SseEvent, SseStream, parse_sse_bytes};
 pub use ws::{WsConnection, WsMessage};
 
 /// Android-only API: supplying the Java VM and app `Context`.

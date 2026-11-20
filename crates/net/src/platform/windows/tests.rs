@@ -372,7 +372,7 @@ fn live_streaming_cancel_frees_transfer() {
     block_on(async {
         // 1. Drop mid-body.
         let r = c.send(Request::get(BIG)).await.expect("big");
-        let mut body = r.into_body();
+        let mut body = r.body;
         let mut got = 0usize;
         while got < 1_000_000 {
             got += next(&mut body).await.expect("chunk").expect("ok").len();
@@ -404,7 +404,7 @@ fn live_backpressure_full_download() {
     let total = block_on(async {
         let r = c.send(Request::get(BIG)).await.expect("big");
         eprintln!("10 MB: {} {:?}", r.status, r.version());
-        let mut body = r.into_body();
+        let mut body = r.body;
         let (mut total, mut chunks) = (0usize, 0usize);
         while let Some(chunk) = next(&mut body).await {
             total += chunk.expect("chunk").len();
@@ -981,11 +981,11 @@ fn loopback_truncated_body_is_an_error() {
     for (what, script) in [("content-length", SHORT), ("chunked", CHUNKED)] {
         let (port, _) = script_server(script);
         let (n, err) = block_on(async {
-            let r = c
+            let mut r = c
                 .send(Request::get(format!("http://127.0.0.1:{port}/")))
                 .await
                 .expect("head");
-            drain(&mut r.into_body()).await
+            drain(&mut r.body).await
         });
         eprintln!("{what}: {n} bytes, {err:?}");
         assert!(n <= 2, "{what}");
@@ -993,14 +993,14 @@ fn loopback_truncated_body_is_an_error() {
     }
     let (port, _) = script_server(HEAD);
     block_on(async {
-        let r = c
+        let mut r = c
             .send(Request::new(
                 crate::Method::HEAD,
                 format!("http://127.0.0.1:{port}/"),
             ))
             .await
             .expect("head");
-        assert_eq!(drain(&mut r.into_body()).await, (0, None));
+        assert_eq!(drain(&mut r.body).await, (0, None));
     });
     wait_zero(&LIVE_TRANSFERS, "transfers");
 }
@@ -1034,7 +1034,7 @@ fn loopback_declared_body_reads_in_bulk() {
             .send(Request::get(format!("http://127.0.0.1:{port}/full")))
             .await
             .expect("head");
-        let mut body = r.into_body();
+        let mut body = r.body;
         let mut at = 0;
         while let Some(chunk) = next(&mut body).await {
             let chunk = chunk.expect("chunk");
@@ -1045,11 +1045,11 @@ fn loopback_declared_body_reads_in_bulk() {
         }
         assert_eq!(at, LEN, "whole declared body");
 
-        let r = c
+        let mut r = c
             .send(Request::get(format!("http://127.0.0.1:{port}/short")))
             .await
             .expect("head");
-        let (n, err) = drain(&mut r.into_body()).await;
+        let (n, err) = drain(&mut r.body).await;
         assert!(n <= 300_000, "only what was sent: {n}");
         assert!(err.is_some(), "a body short of its declared length fails");
     });
@@ -1083,7 +1083,7 @@ fn loopback_total_deadline_cancels_without_polling() {
     assert!(closed < 2_000, "{closed} ms");
     // Whatever was queued (at most the two bytes that arrived), then the
     // timeout.
-    let mut body = r.into_body();
+    let mut body = r.body;
     let (n, err) = block_on(drain(&mut body));
     eprintln!("after the deadline: {n} bytes, {err:?}");
     assert!(n <= 2);
@@ -1143,7 +1143,7 @@ fn loopback_ndjson_trickle_is_delivered_per_line() {
             .send(Request::get(format!("http://127.0.0.1:{port}/stream")))
             .await
             .expect("head");
-        let mut body = r.into_body();
+        let mut body = r.body;
         let first = next(&mut body).await.expect("chunk").expect("ok");
         let at = t0.elapsed();
         (first, at, drain(&mut body).await)

@@ -64,7 +64,7 @@ impl Ping {
                     let ttfb = start.elapsed();
                     // A probe counts once its whole body arrived; bytes are
                     // counted as they stream, nothing is buffered.
-                    let mut body = resp.into_body();
+                    let mut body = resp.body;
                     let mut bytes = 0usize;
                     let mut failed = None;
                     while let Some(chunk) = body.next_chunk().await {

@@ -26,7 +26,7 @@ use std::task::{Context, Poll};
 use bytes::{Bytes, BytesMut};
 use futures_core::Stream;
 
-use crate::codec::{FrameDecoder, Text};
+use crate::codec::Text;
 use crate::error::NetError;
 use crate::reactor::BodyStream;
 
@@ -403,7 +403,7 @@ enum Data {
     Many(BytesMut),
 }
 
-/// Incremental SSE [`FrameDecoder`] over raw chunks (no async).
+/// Incremental SSE decoder over raw chunks (no async).
 ///
 /// Pull-based: [`SseDecoder::feed`] hands over a chunk and
 /// [`SseDecoder::next_event`] scans it lazily, one event per call — no
@@ -721,23 +721,6 @@ impl State {
     }
 }
 
-impl FrameDecoder for SseDecoder {
-    type Frame = SseEvent;
-
-    fn push_into(&mut self, chunk: Bytes, out: &mut Vec<Self::Frame>) -> Result<(), NetError> {
-        self.feed(chunk);
-        while let Some(ev) = self.next_event()? {
-            out.push(ev);
-        }
-        Ok(())
-    }
-
-    fn finish(&mut self) -> Result<Option<Self::Frame>, NetError> {
-        self.reset_pending();
-        Ok(None)
-    }
-}
-
 /// Incremental SSE decoder over a [`BodyStream`].
 ///
 /// Events are decoded straight out of each body chunk: once a chunk is in
@@ -810,14 +793,18 @@ impl Stream for SseStream {
     }
 }
 
-/// Decode a complete buffered SSE payload.
+/// Decode a complete buffered SSE payload (an unterminated last event is
+/// discarded, as at the end of a stream).
 ///
 /// # Errors
 /// A line or event above [`DEFAULT_MAX_EVENT_BYTES`].
-pub fn parse_bytes(bytes: &Bytes) -> Result<Vec<SseEvent>, NetError> {
+pub fn parse_sse_bytes(bytes: Bytes) -> Result<Vec<SseEvent>, NetError> {
     let mut dec = SseDecoder::default();
-    let out = dec.push(bytes.clone())?;
-    dec.finish()?;
+    dec.feed(bytes);
+    let mut out = Vec::new();
+    while let Some(ev) = dec.next_event()? {
+        out.push(ev);
+    }
     Ok(out)
 }
 
@@ -873,8 +860,29 @@ mod proofs {
 mod tests {
     use super::*;
 
+    /// Feed-and-drain in one call, for tests that push chunk by chunk.
+    trait Push {
+        fn push_into(&mut self, chunk: Bytes, out: &mut Vec<SseEvent>) -> Result<(), NetError>;
+
+        fn push(&mut self, chunk: Bytes) -> Result<Vec<SseEvent>, NetError> {
+            let mut out = Vec::new();
+            self.push_into(chunk, &mut out)?;
+            Ok(out)
+        }
+    }
+
+    impl Push for SseDecoder {
+        fn push_into(&mut self, chunk: Bytes, out: &mut Vec<SseEvent>) -> Result<(), NetError> {
+            self.feed(chunk);
+            while let Some(ev) = self.next_event()? {
+                out.push(ev);
+            }
+            Ok(())
+        }
+    }
+
     fn parse(raw: &[u8]) -> Vec<SseEvent> {
-        parse_bytes(&Bytes::copy_from_slice(raw)).unwrap()
+        parse_sse_bytes(Bytes::copy_from_slice(raw)).unwrap()
     }
 
     /// Feed `raw` split at every possible position; result must not change.
@@ -1071,7 +1079,7 @@ mod tests {
         let mut dec = SseDecoder::default();
         dec.push(Bytes::from_static(b"id: 42\n")).unwrap();
         assert_eq!(dec.last_event_id(), "42");
-        dec.finish().unwrap();
+        dec.reset_pending();
         assert_eq!(dec.last_event_id(), "42", "last id outlives the stream");
     }
 

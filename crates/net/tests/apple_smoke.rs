@@ -19,7 +19,7 @@ fn get_example_com() {
             .expect("send");
         assert!(response.status.is_success());
 
-        let mut body = response.into_body();
+        let mut body = response.body;
         let mut total = 0usize;
         while let Some(chunk) = body.next().await {
             total += chunk.expect("chunk").len();
