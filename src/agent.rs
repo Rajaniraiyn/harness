@@ -92,11 +92,10 @@ const MENTION_LIMIT: usize = 50;
 /// line keeps the full path) and rank higher for the rest of the session.
 #[derive(Debug)]
 struct Mentions {
-    /// Runs the load on the OS thread pool (Win32 thread pool, GCD) at
-    /// background QoS; idle once it is done.
-    rt: Option<rt::Runtime>,
-    /// The background load, until its result is first needed.
-    loading: Option<rt::JoinHandle<Option<find::Files>>>,
+    /// The background load and the background-QoS runtime it runs on (the
+    /// OS thread pool: Win32 thread pool, GCD), until its result is first
+    /// needed; both drop then.
+    loading: Option<(rt::Runtime, rt::JoinHandle<Option<find::Files>>)>,
     files: Option<find::Files>,
 }
 
@@ -110,8 +109,7 @@ impl Mentions {
                 .and_then(|dir| find::Files::open(&dir))
         });
         Self {
-            rt: Some(rt),
-            loading: Some(loading),
+            loading: Some((rt, loading)),
             files: None,
         }
     }
@@ -119,7 +117,6 @@ impl Mentions {
     /// No mentions (input is not a terminal).
     fn none() -> Self {
         Self {
-            rt: None,
             loading: None,
             files: None,
         }
@@ -127,7 +124,7 @@ impl Mentions {
 
     /// The listing, waiting for the background load the first time.
     fn files(&mut self) -> Option<&mut find::Files> {
-        if let (Some(load), Some(rt)) = (self.loading.take(), self.rt.take()) {
+        if let Some((rt, load)) = self.loading.take() {
             self.files = rt.block_on(load);
         }
         self.files.as_mut()
