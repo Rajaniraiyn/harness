@@ -575,8 +575,8 @@ pub(super) fn remove_credential_headers(request: Hinternet) {
 
 // —— Newer-build entry points, resolved at runtime ——
 //
-// `WinHttpQueryHeadersEx` / `WinHttpAddRequestHeadersEx` only exist on newer
-// winhttp.dll builds (Server 2022 / Windows 11 era). Importing them statically
+// `WinHttpQueryHeadersEx` / `WinHttpAddRequestHeadersEx` / `WinHttpReadDataEx`
+// only exist on newer winhttp.dll builds (Server 2022 / Windows 11 era). Importing them statically
 // would stop the binary from loading on Windows 10, so resolve them once and
 // fall back to the classic wide-string APIs.
 
@@ -602,9 +602,20 @@ type AddRequestHeadersExFn = unsafe extern "system" fn(
     *const wh::WINHTTP_EXTENDED_HEADER,
 ) -> u32;
 
+type ReadDataExFn = unsafe extern "system" fn(
+    *mut c_void,
+    *mut c_void,
+    u32,
+    *mut u32,
+    u64,
+    u32,
+    *const c_void,
+) -> u32;
+
 struct ExApi {
-    query_headers_ex: Option<QueryHeadersExFn>,
-    add_request_headers_ex: Option<AddRequestHeadersExFn>,
+    query_headers: Option<QueryHeadersExFn>,
+    add_request_headers: Option<AddRequestHeadersExFn>,
+    read_data: Option<ReadDataExFn>,
 }
 
 fn ex_api() -> &'static ExApi {
@@ -620,21 +631,51 @@ fn ex_api() -> &'static ExApi {
                 unsafe { GetProcAddress(module, name.as_ptr().cast()) }
             }
         };
-        let (q, a) = (
+        let (q, a, r) = (
             resolve(c"WinHttpQueryHeadersEx"),
             resolve(c"WinHttpAddRequestHeadersEx"),
+            resolve(c"WinHttpReadDataEx"),
         );
         ExApi {
             // SAFETY: the export has exactly this documented signature (winhttp.h).
-            query_headers_ex: unsafe {
+            query_headers: unsafe {
                 std::mem::transmute::<FARPROC, Option<QueryHeadersExFn>>(q)
             },
             // SAFETY: as above.
-            add_request_headers_ex: unsafe {
+            add_request_headers: unsafe {
                 std::mem::transmute::<FARPROC, Option<AddRequestHeadersExFn>>(a)
             },
+            // SAFETY: as above.
+            read_data: unsafe { std::mem::transmute::<FARPROC, Option<ReadDataExFn>>(r) },
         }
     })
+}
+
+/// Whether [`read_data`] completes with the bytes that have arrived
+/// (`WinHttpReadDataEx` without `WINHTTP_READ_DATA_EX_FLAG_FILL_BUFFER`) rather
+/// than waiting to fill its buffer (`WinHttpReadData`, before Server 2022).
+pub(super) fn reads_partial() -> bool {
+    ex_api().read_data.is_some()
+}
+
+/// Start an async read of up to `len` body bytes into `dst`; completes with
+/// `READ_COMPLETE` (see [`reads_partial`] for when). `Err` carries the Win32 code.
+///
+/// # Safety
+/// `h` is a live request handle with headers received, and `dst` has `len`
+/// writable bytes that stay valid until `READ_COMPLETE` or `HANDLE_CLOSING`.
+pub(super) unsafe fn read_data(h: Hinternet, dst: *mut u8, len: u32) -> Result<(), u32> {
+    use windows_sys::Win32::Foundation::{ERROR_IO_PENDING, ERROR_SUCCESS};
+    match ex_api().read_data {
+        // SAFETY: the caller's contract; no flags, no properties.
+        Some(read) => match unsafe { read(h, dst.cast(), len, ptr::null_mut(), 0, 0, ptr::null()) }
+        {
+            ERROR_SUCCESS | ERROR_IO_PENDING => Ok(()),
+            code => Err(code),
+        },
+        // SAFETY: the caller's contract; the count arrives with READ_COMPLETE.
+        None => pending(unsafe { wh::WinHttpReadData(h, dst.cast(), len, ptr::null_mut()) }),
+    }
 }
 
 /// `NL_NETWORK_CONNECTIVITY_HINT` (netioapi.h).
@@ -776,7 +817,7 @@ pub(super) fn add_request_headers(request: Hinternet, headers: &HeaderMap) -> Re
     if headers.is_empty() {
         return Ok(());
     }
-    let Some(add_ex) = ex_api().add_request_headers_ex else {
+    let Some(add_ex) = ex_api().add_request_headers else {
         return add_request_headers_wide(request, headers);
     };
     // One arena of NUL-terminated names / values, then a pointer table into it
@@ -888,7 +929,7 @@ pub(super) fn query_headers(request: Hinternet) -> Result<HeaderMap, NetError> {
 const HEADER_SCRATCH_WORDS: usize = 4096 / size_of::<usize>();
 
 fn query_headers_ex(request: Hinternet) -> Option<HeaderMap> {
-    let query = ex_api().query_headers_ex?;
+    let query = ex_api().query_headers?;
     let mut stack = [MaybeUninit::<usize>::uninit(); HEADER_SCRATCH_WORDS];
     let mut heap: Vec<MaybeUninit<usize>> = Vec::new();
     let mut len = size_of_val(&stack) as u32;

@@ -11,17 +11,23 @@
 //! bounded by the consumer's backpressure room. A flushed event / line /
 //! chunk is delivered at once, whatever the content type, and a quiet stream
 //! holds no read buffer (the buffer is allocated to the arrived size and
-//! handed over whole). One exception: while a declared `Content-Length` still
-//! has more than [`QUERY_RELEASE`] bytes to come, a read asks for up to
-//! [`BULK_READ`] ([`BULK_READ_TLS`]) of them directly. Those bytes are owed,
-//! so the read cannot wait on a quiet stream, and a bulk body costs one call
-//! per 64 (32) KiB instead of two per 8 KiB (4 MB bodies used ~2.7x the CPU
-//! of a synchronous client before).
+//! handed over whole). One exception: bytes a declared `Content-Length` still
+//! owes are read directly, up to [`BULK_READ`] ([`BULK_READ_TLS`]) at a time,
+//! with no query: they are owed, so the read cannot wait on a quiet stream,
+//! and a body costs one call per chunk instead of two (4 MB bodies used
+//! ~2.7x the CPU of a synchronous client before). Where `WinHttpReadDataEx`
+//! exists ([`ffi::reads_partial`]) a read completes with what has arrived, so
+//! every owed byte goes direct: a small response costs one call less
+//! (measured: sequential requests -8% cycles, +9% req/s; TLS 4 MB +64%
+//! throughput), and a body that trickles or stalls still delivers each piece
+//! (and keeps pushing the idle deadline back). `WinHttpReadData` waits to
+//! fill its buffer instead, so before Server 2022 only reads of more than
+//! [`QUERY_RELEASE`] owed bytes go direct.
 //!
 //! Plaintext bulk is bounded by `WinHTTP` itself: it releases ~8 KiB per
-//! query (its own receive buffer), and a read asking for more than arrived
-//! waits to fill (measured: NDJSON lines then lag 250-440 ms), so faster
-//! reads would cost streaming latency. In a bulk burst both calls complete
+//! query (its own receive buffer), and a filling read asking for more than
+//! arrived waits (measured: NDJSON lines then lag 250-440 ms), so undeclared
+//! bodies keep the query. In a bulk burst both calls complete
 //! inline; appending those reads to one buffer handed over per burst was
 //! measured too (13x fewer chunks, plaintext +4%, TLS -7%, SSE -10%) and is
 //! not done.
@@ -301,7 +307,7 @@ impl<'t> Claim<'t> {
             // claim) or HANDLE_CLOSING. `len` ≤ the DWORD `arrived`, or ≤
             // the bytes the declared length still owes: the read never waits
             // on bytes that may not come.
-            ffi::pending(unsafe { wh::WinHttpReadData(h, dst.cast(), len as u32, ptr::null_mut()) })
+            unsafe { ffi::read_data(h, dst, len as u32) }
         });
         if let Some(Err(code)) = rc {
             t.fail(ffi::map_error("WinHttpReadData", code));
@@ -688,7 +694,13 @@ impl Transfer {
             BULK_READ
         };
         let direct = owed.min(bulk).min(self.body_tx.room());
-        if owed != usize::MAX && direct > QUERY_RELEASE {
+        // A filling read only for more than a query would release.
+        let least = if ffi::reads_partial() {
+            0
+        } else {
+            QUERY_RELEASE
+        };
+        if owed != usize::MAX && direct > least {
             claim.read(direct);
         } else {
             claim.query();
