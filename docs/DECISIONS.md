@@ -76,7 +76,8 @@ budget on stable.
 
 **State:** WinHTTP is the default; our own Winsock stack (h1, h2, WS, proxies,
 SChannel TLS, SSPI Negotiate/NTLM) sits behind the non-default
-`winsock-transport` feature. WinHTTP still carries HTTP/3 either way.
+`winsock-transport` feature. HTTP/3 is WinHTTP's in the default build and
+our own QUIC in the Winsock build (§7).
 
 | Agent workload (`bench/AGENT_RESULTS.md`) | WinHTTP | Winsock |
 |---|---:|---:|
@@ -213,6 +214,105 @@ might replace part of our resend path on WinHTTP.
   - h2 connection credit recovery.
 - **Process durability and sessions** (hibernate, snapshot, CRIU-style
   restore): researched, deliberately not built.
+
+## 7. HTTP/3 on Windows: WinHTTP, MsQuic, or our own QUIC
+
+**State (2026-11-21):** the Winsock build speaks HTTP/3 itself
+(`native/quic/`): a client QUIC v1 connection as a sans-I/O state machine,
+one connected Winsock UDP socket per connection on `rt`'s reactor, TLS 1.3
+from SChannel's QUIC mode, BCrypt AES-GCM / AES-ECB packet protection,
+HTTP/3 shaped like our HTTP/2 layer (one driver task per connection,
+requests send inline under the lock), QPACK with table capacity 0. WinHTTP
+is only the proxy resolver there. The default build keeps WinHTTP's HTTP/3.
+
+**Why not WinHTTP's HTTP/3:** it does not multiplex. Counting connections at
+the server, 64 concurrent requests open 64 QUIC connections (MsQuic and
+quinn: 1), with raw synchronous WinHTTP as with `net`, and whatever
+`MAX_CONNS_PER_SERVER` (1, 4), `DISABLE_STREAM_QUEUE` or
+`FIRST_AVAILABLE_CONNECTION` say. Each request then pays its own packets,
+ACKs and connection state; that, not QUIC itself, is the 4.5x CPU gap to
+MsQuic. Nothing in our layer changes it (connect handle reuse does not
+either: raw WinHTTP shares one connect handle and opens 64 connections).
+
+**Why not MsQuic:** Windows ships no user-mode `msquic.dll` (only
+`drivers\msquic.sys` for http.sys), so it would be a shipped DLL (+631 KB
+bench binary), 36 threads, 17.8 MB private in the handshake test and 14.6 ms
+startup when loaded eagerly. Loading it on first HTTP/3 use fixes only the
+start.
+
+**Why our own QUIC is small enough:** SChannel already does the TLS 1.3
+handshake in QUIC mode (`ISC_REQ_MESSAGES`, transport parameters as a generic
+extension, traffic secrets per epoch: the calls MsQuic's SChannel backend
+makes), BCrypt the crypto, rt the reactor and timers. Ours is the transport
+(packet spaces, ACK ranges, RFC 9002 loss recovery and PTO with the client
+anti-deadlock probe, NewReno, flow control, Retry, peer key update,
+idle / close) and HTTP/3 framing: ~3,500 lines.
+
+Loopback against `bench-h3-server` (quinn + h3), h3 group, 5 runs, medians,
+all columns in one run (`bench/H3_RESULTS.md`, 2026-11-21; native = the
+Winsock build):
+
+| | net-h3 (WinHTTP) | native-h3 (ours) | MsQuic | quinn |
+|---|---:|---:|---:|---:|
+| first request, ms from `main` | 29.6 | **7.9** | 30.1 | 34.6 |
+| sequential, cycles/op | 316k | **134k** | 178k | 154k |
+| sequential, req/s | 5.7k | **13.5k** | 10.4k | 12.5k |
+| sequential, p50 / p99 µs | 168 / 276 | 69 / **128** | 83 / 207 | **61** / 312 |
+| sequential, private / threads | 3.8 MB / 8 | **1.4 MB / 8** | 2.4 MB / 36 | 1.5 MB / 19 |
+| 64-way, cycles/op | 668k | 201k | **131k** | 195k |
+| 64-way, req/s | 16.5k | 31.0k | **37.2k** | 26.0k |
+| 64-way, private at burst end / settled | 35.4 / 11.9 MB | 11.5 / 7.9 MB | 7.3 MB | **2.6 MB** |
+| 64-way, threads | 72 | 23 | 36 | **19** |
+| 10 MB download, MB/s | 340 | 469 | 484 | **535** |
+| handshakes/s (new connection per GET) | 181 | 411 | 396 | **954** (0-RTT) |
+| handshake p99 µs | 14,172 | 3,995 | 4,238 | **3,682** |
+| 64-way through 2% loss, cycles/op | 663k | 143k | **129k** | 141k |
+| 10 MB through 2% loss, MB/s | 27.8 | 28.2 | 24.4 | **28.4** |
+| 10 MB with NAT rebinding, MB/s | 38.0 | **52.8** | 33.4 | 41.8 |
+| binary | (in winhttp.dll) | +125 KB harness.exe | +~600 KB DLL | 2.8 MB bench exe |
+
+harness.exe `--features winsock`: 788,480 -> 913,920 bytes; `bcrypt.dll`
+is delay-loaded (startup imports unchanged).
+
+The TLS handshake rate is SChannel's (quinn with rustls resumes with 0-RTT;
+SChannel's QUIC mode has no 0-RTT).
+
+**Bugs found on the way, fixed by design:** a request whose inline send was
+the only packet in flight waited for the driver's stale timer when that
+packet was lost (no PTO armed until the idle timeout). The timer now lives
+in the shared state and a requester pulls it in (`Sleep::reset` to an earlier
+deadline re-keys it and keeps the driver's waker): no driver wake per
+request. The bench server's h3 crate sends GOAWAY with the last *accepted*
+stream ID (an off-by-one); sent requests now wait for their answer or reset,
+and only those at or above the ID without an answer retry when the
+connection ends.
+
+**Known gaps, in order:** packets fixed at 1,200 bytes (no DPLPMTUD); no UDP
+send / receive offload (USO / URO matter for bulk only); no pacing; no 0-RTT;
+no migration (one connected socket, zero-length connection ID); no ECN; we
+never initiate a key update (AES-GCM's 2^23-packet limit per phase is far
+beyond agent sessions); one connection per origin; +125 KB of code at
+opt-level 3 (inlining barriers measured: -1.5 KB). Interop beyond quinn
+(Cloudflare, Google, the quic-interop-runner cases) is the gate before this
+is HTTP/3 for real origins; until then any failed handshake falls back to
+TCP within the QUIC handshake budget and the core penalizes the origin.
+
+**h2 vs h3 under loss is not measured yet, deliberately.** The loss front
+drops UDP only; its TCP relay copies bytes. Without admin rights there is no
+way to drop real TCP segments here (WinDivert / clumsy need a driver, no
+netem, WSL is not installed and installing it needs admin). The options
+that remain each measure something else: a model of TCP recovery (chop the
+stream into segments, delay what follows a "lost" one) reports the recovery
+time it was given; tunnelling the stream through a userspace TCP stack over
+the same lossy UDP channel (smoltcp) measures smoltcp, whose sender ignores
+SACK, has no RACK / TLP and floors RTO at 1 s (`RTTE_MIN_RTO`), where
+Windows' and Linux' senders have all three and a 200-300 ms floor: every
+multi-loss window would cost h2 a second, a result about 1990s TCP.
+**Plan:** WSL2 (one-time admin install), the h2/h3 server inside it, `tc
+netem loss 2% delay 10ms` on its interface, both clients connecting to the
+VM address: real Linux senders for TCP (SACK, RACK-TLP, CUBIC) and QUIC
+(quinn) through the same impairment, with the same added RTT (at ~0 RTT
+loss is nearly free for both and the result reduces to timer floors).
 
 ## Re-measuring
 

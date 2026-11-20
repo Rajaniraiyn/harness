@@ -83,6 +83,9 @@ threads, tail latency).
 | WinHTTP: reads own a `Claim`, read buffer without a lock | −512 B; per-chunk cost flat | `transfer.rs` |
 | Rejected: undeclared (SSE) bodies read direct with `ReadDataEx` (8 KiB) | SSE / TLS SSE inside drift (8 paired runs); would hold a buffer on every quiet stream | — |
 | Rejected: no transfer deadline timers at all (probe) | seq / conc cycles unchanged: timers are not the WinHTTP overhead | — |
+| Winsock: own QUIC + HTTP/3 instead of WinHTTP's (DECISIONS.md §7) | h3 seq 316k -> 134k cycles/op, 64-way 668k -> 201k, 16.5k -> 31.0k req/s, threads 72 -> 23, first request 29.6 -> 7.9 ms; +125 KB | `native/quic/` |
+| Rejected: WinHTTP HTTP/3 session options (`MAX_CONNS_PER_SERVER` 1 / 4, `DISABLE_STREAM_QUEUE`, `FIRST_AVAILABLE_CONNECTION`) | always 64 QUIC connections for 64 concurrent requests; cycles inside drift | — |
+| Rejected: run the task a WinHTTP callback wakes inline in the callback (`rt` worker turn on the WinHTTP thread) | seq h1 / h2 / h3 +0.8% / -1.7% / +3% cycles, context switches/op unchanged (2 / 5 / 4): the sequential consumer is a `block_on` thread, which no callback can run; 64-way mixed (h2 -8%, h3 +15%); and a task blocking there would stall WinHTTP's I/O thread | — |
 
 WinHTTP's private memory at 64-way concurrency (63–79 MB) is a transient,
 not retention: sampled every 250 ms after a burst it holds ~70 MB for about
@@ -95,7 +98,10 @@ Open, measured: TLS handshake rate (WinHTTP and the Winsock stack both
 ~390–420/s on SChannel vs reqwest 970/s, at lower process CPU than reqwest:
 the wait is outside the process); `net` on WinHTTP uses ~16% more cycles per
 sequential request than synchronous WinHTTP (205k vs 177k; 218k before the
-`ReadDataEx` change). See DECISIONS.md §3.
+`ReadDataEx` change). The extra hop is the wake of the thread awaiting the
+response (a `block_on` thread in the bench, the agent's main loop in the
+app): running the woken task inside the callback cannot remove it (measured,
+rejected above). See DECISIONS.md §3.
 
 ### The Winsock stack
 

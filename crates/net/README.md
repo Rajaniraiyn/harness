@@ -5,7 +5,7 @@ OS-native HTTP and WebSocket client with system TLS.
 | Target | Stack | Notes |
 |--------|--------|--------|
 | Apple | `NSURLSession` | H3 prefs (`Http1` → `Unsupported`: no public h2 switch; `Response::version()` = `None` until task metrics report it once the body ends), cookies, proxy (plain HTTP proxies only: `https://` → `Unsupported`), `networkServiceType` ← `network_qos`; session invalidated when the last `Client` drops (live bodies / sockets finish first) |
-| Windows | WinHTTP by default | `winsock-transport` uses Winsock and SChannel for HTTP/1.1, HTTP/2 and WebSockets. WinHTTP handles HTTP/3 and system proxy resolution. |
+| Windows | WinHTTP by default | `winsock-transport` uses Winsock and SChannel for HTTP/1.1, HTTP/2, WebSockets and HTTP/3 (own QUIC client: SChannel's QUIC-mode TLS 1.3, BCrypt packet protection, UDP on `rt`; see docs/DECISIONS.md §7). WinHTTP only resolves system proxies there. |
 | Linux | `dlopen` libcurl | One multi + reactor thread per client (HTTP and WebSocket), share SSL/cookie; the reactor outlives the last `Client` until live bodies / sockets end; redirects HTTP(S) only; `https://` proxies need curl with HTTPS-proxy support (≥ 7.52), else `Unsupported`; unset connect timeout = 60 s (WinHTTP's default, not curl's 300 s) |
 | Android | HttpEngine JNI (DEX shim) → `HttpURLConnection` fallback | One engine per engine-level config; shared worker pool; no WebSocket (no OS client) |
 
@@ -62,7 +62,7 @@ stays on TCP until its penalty ends or the network changes. Known =
 |---|---|---|
 | Apple | CFNetwork (per session); `Http3` → `assumesHTTP3Capable` | CFNetwork's own |
 | Android | `HttpEngine` (Cronet, incl. broken-QUIC tracking) | `setStoragePath` + `HTTP_CACHE_DISK_NO_HTTP` |
-| Windows | core cache (WinHTTP ignores `Alt-Svc`) → `WINHTTP_PROTOCOL_FLAG_HTTP3` | `alt-svc.txt`, read in the background from client creation, written in the background on drop |
+| Windows | core cache (WinHTTP ignores `Alt-Svc`) → `WINHTTP_PROTOCOL_FLAG_HTTP3`; Winsock build: our QUIC client (TCP fallback after the handshake budget) | `alt-svc.txt`, read in the background from client creation, written in the background on drop |
 | Linux | core cache → `CURL_HTTP_VERSION_3` (h3 raced with TCP) | same file |
 
 The core cache learns from the origin that actually answered (the backend

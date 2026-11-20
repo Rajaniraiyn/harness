@@ -112,6 +112,124 @@
 | rebind_big | wall_ms | 730 | – | – | 792 | – | – | 758 | 668 | 716 | – | – | – | 679 |  |
 | rebind_big | zero_rtt | – | – | – | – | – | – | – | 0.00 | – | – | – | – | 0.00 |  |
 
+## h3 — 2026-11-21: `native-h3` (own QUIC, Winsock build) next to the HTTP/3 clients
+
+| scenario | metric | net-h3 | native-h3 | native-h2 | winhttp-h3 | msquic-h3 | quinn-h3 | winner |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| cold | main_ms | 29.55 | 7.88 | 11.41 | 37.38 | 30.14 | 34.58 | native-h3 ×3.75 |
+| cold | process_ms | 40.56 | 17.60 | 21.59 | 48.17 | 38.51 | 45.49 | native-h3 ×2.30 |
+| cold | proto | 3.00 | 3.00 | 2.00 | 3.00 | 3.00 | 3.00 | native-h2 ×1.50 |
+| cold | zero_rtt | – | – | – | – | – | 0.00 |  |
+| seq | cpu_ms | 1109 | 406 | 359 | 1047 | 594 | 562 |  |
+| seq | cpu_ns_op | 110938 | 40625 | 35938 | 104688 | 59375 | 56250 | native-h2 ×3.09 |
+| seq | cswitch_op | 4.05 | 4.26 | 4.06 | 5.13 | – | – | tie |
+| seq | cycles_op | 316473 | 133879 | 104983 | 326824 | 178013 | 153584 | native-h2 ×3.01 |
+| seq | ops_s | 5731 | 13471 | 15682 | 5100 | 10414 | 12542 | native-h2 ×2.74 |
+| seq | p50_lat_us | 168 | 69.00 | 49.00 | 186 | 83.00 | 61.00 | native-h2 ×3.43 |
+| seq | p99_lat_us | 276 | 128 | 173 | 284 | 207 | 312 | native-h3 ×2.16 |
+| seq | peak_rss_kb | 14328 | 8784 | 9204 | 13900 | 10244 | 7072 | quinn-h3 ×2.03 |
+| seq | private_kb | 3776 | 1392 | 1420 | 3556 | 2420 | 1492 | native-h3 ×2.71 |
+| seq | proto | 3.00 | 3.00 | 2.00 | 3.00 | 3.00 | 3.00 | native-h2 ×1.50 |
+| seq | rss_kb | 13308 | 7760 | 8180 | 12880 | 10208 | 7072 | quinn-h3 ×1.88 |
+| seq | threads | 8.00 | 8.00 | 10.00 | 8.00 | 36.00 | 19.00 | tie |
+| seq | wall_ms | 1745 | 742 | 638 | 1961 | 960 | 797 |  |
+| seq | zero_rtt | – | – | – | – | – | 0.00 |  |
+| conc | cpu_ms | 4328 | 1516 | 875 | 5266 | 1016 | 1344 |  |
+| conc | cpu_ns_op | 216753 | 75903 | 43820 | 263703 | 50863 | 67295 | native-h2 ×4.95 |
+| conc | cswitch_op | 6.64 | 4.34 | 1.55 | 3.06 | – | – | native-h2 ×4.28 |
+| conc | cycles_op | 667819 | 201016 | 128948 | 763485 | 131063 | 194688 | native-h2 ×5.18 |
+| conc | ops_s | 16538 | 31019 | 47800 | 17695 | 37154 | 26010 | native-h2 ×2.89 |
+| conc | peak_rss_kb | 47288 | 17888 | 20560 | 33404 | 15064 | 8216 | quinn-h3 ×5.76 |
+| conc | private_kb | 35360 | 11516 | 13792 | 12548 | 7264 | 2632 | quinn-h3 ×13.43 |
+| conc | proto | 3.00 | 3.00 | 2.00 | 3.00 | 3.00 | 3.00 | native-h2 ×1.50 |
+| conc | rss_kb | 45024 | 17888 | 20560 | 21896 | 15060 | 8216 | quinn-h3 ×5.48 |
+| conc | settled_private_kb | 11940 | 7916 | 3748 | 7564 | – | – | native-h2 ×3.19 |
+| conc | threads | 72.00 | 23.00 | 24.00 | 29.00 | 36.00 | 19.00 | quinn-h3 ×3.79 |
+| conc | wall_ms | 1207 | 644 | 418 | 1128 | 537 | 768 |  |
+| conc | zero_rtt | – | – | – | – | – | 0.00 |  |
+| big | cpu_ms | 156 | 234 | 156 | 109 | 172 | 328 |  |
+| big | cpu_ns_op | 15625000 | 23437500 | 15625000 | 10937500 | 17187500 | 32812500 | winhttp-h3 ×1.43 |
+| big | cswitch_op | 1141 | 658 | 1613 | 905 | – | – | native-h3 ×1.73 |
+| big | cycles_op | 45184558 | 55902986 | 41176651 | 29494121 | 58066250 | 89751373 | winhttp-h3 ×1.53 |
+| big | mb_s | 340 | 469 | 319 | 466 | 484 | 535 | quinn-h3 ×1.57 |
+| big | ops_s | 32.45 | 44.68 | 30.37 | 44.46 | 46.20 | 51.00 | quinn-h3 ×1.57 |
+| big | peak_rss_kb | 13340 | 11328 | 10092 | 12964 | 11560 | 9016 | quinn-h3 ×1.48 |
+| big | private_kb | 2784 | 3776 | 1400 | 2612 | 3444 | 3428 | native-h2 ×1.99 |
+| big | proto | 3.00 | 3.00 | 2.00 | 3.00 | 3.00 | 3.00 | native-h2 ×1.50 |
+| big | rss_kb | 12320 | 10144 | 8160 | 11944 | 11232 | 9016 | native-h2 ×1.51 |
+| big | threads | 8.00 | 8.00 | 10.00 | 8.00 | 36.00 | 20.00 | tie |
+| big | wall_ms | 308 | 224 | 329 | 225 | 216 | 196 |  |
+| big | zero_rtt | – | – | – | – | – | 0.00 |  |
+| sse | cpu_ms | 15.62 | 15.62 | 15.62 | 15.62 | 0.00 | 0.00 |  |
+| sse | cpu_ns_op | 156 | 156 | 156 | 156 | 0.00 | 0.00 | msquic-h3 ×inf |
+| sse | cswitch_op | 0.00 | 0.00 | 0.00 | 0.00 | – | – | native-h2 ×3.63 |
+| sse | cycles_op | 226 | 308 | 210 | 156 | 243 | 475 | winhttp-h3 ×1.45 |
+| sse | ops_s | 9477775 | 9154491 | 5905314 | 13188262 | 9315150 | 12012445 | winhttp-h3 ×1.39 |
+| sse | peak_rss_kb | 13384 | 9372 | 10120 | 12844 | 10956 | 9676 | native-h3 ×1.43 |
+| sse | private_kb | 2824 | 1976 | 1404 | 2496 | 3088 | 4092 | native-h2 ×2.01 |
+| sse | proto | 3.00 | 3.00 | 2.00 | 3.00 | 3.00 | 3.00 | native-h2 ×1.50 |
+| sse | rss_kb | 12368 | 8348 | 8168 | 11828 | 10880 | 9676 | native-h2 ×1.51 |
+| sse | threads | 7.00 | 7.00 | 9.00 | 8.00 | 36.00 | 20.00 | tie |
+| sse | wall_ms | 10.55 | 10.92 | 16.93 | 7.58 | 10.74 | 8.32 |  |
+| sse | zero_rtt | – | – | – | – | – | 0.00 |  |
+| handshake | cpu_ms | 188 | 141 | 93.75 | 141 | 188 | 156 |  |
+| handshake | cpu_ns_op | 937500 | 703125 | 468750 | 703125 | 937500 | 781250 | native-h2 ×2.00 |
+| handshake | cswitch_op | 12.39 | 22.55 | 25.78 | 12.38 | – | – | tie |
+| handshake | cycles_op | 2495989 | 1701287 | 1668778 | 2484601 | 2473857 | 2301815 | native-h2 ×1.50 |
+| handshake | ops_s | 181 | 411 | 361 | 170 | 396 | 954 | quinn-h3 ×5.27 |
+| handshake | p50_lat_us | 5284 | 2319 | 2022 | 5354 | 2371 | 961 | quinn-h3 ×5.50 |
+| handshake | p99_lat_us | 14172 | 3995 | 20932 | 13317 | 4238 | 3682 | quinn-h3 ×3.85 |
+| handshake | peak_rss_kb | 13316 | 8672 | 9052 | 13012 | 25648 | 12692 | native-h3 ×1.54 |
+| handshake | private_kb | 2736 | 1268 | 1240 | 2644 | 17844 | 7096 | native-h2 ×2.21 |
+| handshake | proto | 3.00 | 3.00 | 2.00 | 3.00 | 3.00 | 3.00 | native-h2 ×1.50 |
+| handshake | rss_kb | 12296 | 7648 | 8028 | 11992 | 25648 | 12692 | native-h3 ×1.61 |
+| handshake | threads | 8.00 | 9.00 | 11.00 | 8.00 | 36.00 | 20.00 | tie |
+| handshake | wall_ms | 1105 | 486 | 554 | 1178 | 505 | 210 |  |
+| handshake | zero_rtt | – | – | – | – | – | 200 |  |
+| loss_conc | cpu_ms | 4672 | 938 | 859 | 5016 | 984 | 938 |  |
+| loss_conc | cpu_ns_op | 233968 | 46950 | 43038 | 251183 | 49298 | 46950 | native-h2 ×5.44 |
+| loss_conc | cswitch_op | 6.40 | 3.22 | 1.63 | 2.83 | – | – | native-h2 ×3.93 |
+| loss_conc | cycles_op | 662915 | 142732 | 118602 | 757070 | 129395 | 141195 | native-h2 ×5.59 |
+| loss_conc | ops_s | 14467 | 27801 | 40325 | 14822 | 35145 | 28737 | native-h2 ×2.79 |
+| loss_conc | peak_rss_kb | 54996 | 17724 | 19896 | 46068 | 15184 | 8284 | quinn-h3 ×6.64 |
+| loss_conc | private_kb | 33016 | 11352 | 13128 | 13896 | 7388 | 2688 | quinn-h3 ×12.28 |
+| loss_conc | proto | 3.00 | 3.00 | 2.00 | 3.00 | 3.00 | 3.00 | native-h2 ×1.50 |
+| loss_conc | rss_kb | 42680 | 17724 | 19896 | 23272 | 15184 | 8280 | quinn-h3 ×5.15 |
+| loss_conc | settled_private_kb | 13672 | 7544 | 4200 | 8520 | – | – | native-h2 ×3.26 |
+| loss_conc | threads | 70.00 | 23.00 | 24.00 | 27.00 | 36.00 | 19.00 | quinn-h3 ×3.68 |
+| loss_conc | wall_ms | 1380 | 718 | 495 | 1347 | 568 | 695 |  |
+| loss_conc | zero_rtt | – | – | – | – | – | 0.00 |  |
+| loss_big | cpu_ms | 1141 | 1297 | 219 | 656 | 1672 | 1875 |  |
+| loss_big | cpu_ns_op | 114062500 | 129687500 | 21875000 | 65625000 | 167187500 | 187500000 | native-h2 ×5.21 |
+| loss_big | cswitch_op | 9312 | 13143 | 2803 | 5252 | – | – | native-h2 ×3.32 |
+| loss_big | cycles_op | 345777095 | 431559082 | 61062148 | 176895904 | 427180787 | 527410442 | native-h2 ×5.66 |
+| loss_big | mb_s | 27.79 | 28.20 | 170 | 25.71 | 24.37 | 28.41 | native-h2 ×6.10 |
+| loss_big | ops_s | 2.65 | 2.69 | 16.17 | 2.45 | 2.32 | 2.71 | native-h2 ×6.10 |
+| loss_big | peak_rss_kb | 13272 | 9916 | 9172 | 12868 | 11388 | 7604 | quinn-h3 ×1.75 |
+| loss_big | private_kb | 2704 | 2524 | 1248 | 2504 | 3172 | 1804 | native-h2 ×2.17 |
+| loss_big | proto | 3.00 | 3.00 | 2.00 | 3.00 | 3.00 | 3.00 | native-h2 ×1.50 |
+| loss_big | rss_kb | 12252 | 8892 | 8028 | 11848 | 10960 | 7400 | quinn-h3 ×1.66 |
+| loss_big | threads | 8.00 | 8.00 | 10.00 | 8.00 | 36.00 | 20.00 | tie |
+| loss_big | wall_ms | 3773 | 3718 | 619 | 4078 | 4303 | 3691 |  |
+| loss_big | zero_rtt | – | – | – | – | – | 0.00 |  |
+| rebind_big | cpu_ms | 1109 | 1266 | – | 516 | 1469 | 1547 |  |
+| rebind_big | cpu_ns_op | 110937500 | 126562500 | – | 51562500 | 146875000 | 154687500 | winhttp-h3 ×2.15 |
+| rebind_big | cswitch_op | 10851 | 13340 | – | 5826 | – | – | winhttp-h3 ×1.86 |
+| rebind_big | cycles_op | 326413809 | 376983557 | – | 158792574 | 419683276 | 453339212 | winhttp-h3 ×2.06 |
+| rebind_big | mb_s | 38.02 | 52.83 | – | 38.20 | 33.40 | 41.77 | native-h3 ×1.39 |
+| rebind_big | ops_s | 3.63 | 5.04 | – | 3.64 | 3.19 | 3.98 | native-h3 ×1.39 |
+| rebind_big | peak_rss_kb | 13276 | 10300 | – | 12924 | 11704 | 8424 | quinn-h3 ×1.58 |
+| rebind_big | private_kb | 2720 | 2908 | – | 2568 | 3144 | 2216 | quinn-h3 ×1.23 |
+| rebind_big | proto | 3.00 | 3.00 | – | 3.00 | 3.00 | 3.00 | tie |
+| rebind_big | rss_kb | 12256 | 9276 | – | 11904 | 10936 | 7804 | quinn-h3 ×1.57 |
+| rebind_big | threads | 8.00 | 8.00 | – | 8.00 | 36.00 | 20.00 | tie |
+| rebind_big | wall_ms | 2758 | 1985 | – | 2745 | 3139 | 2510 |  |
+| rebind_big | zero_rtt | – | – | – | – | – | 0.00 |  |
+
+Same machine, 5 runs (median); `native-h2` cannot follow a rebinding (TCP cut
+after 1 MiB: expected failure). The table above is the 2026-11-18 run
+(WinHTTP's HTTP/3 then served the Winsock build too).
+
 ## startup & size
 
 | system | binary | startup_ms (noop, median of 20) | size_kb |
@@ -182,7 +300,7 @@ last response (1 / 2 / 3: verifies nothing fell back). `handshake` = `?close` on
 resumption / 0-RTT where the client does it; `zero_rtt` = connections that sent early data).
 `loss_*` = through a UDP relay dropping `BENCH_LOSS_PCT` (2) % of datagrams each way; its TCP
 relay is lossless (userspace cannot drop TCP segments), so h2 rows there are a no-loss
-reference, not a HoL comparison. `rebind_big` = through a relay that moves its upstream UDP
+reference, not a HoL comparison (why it stays so for now: `docs/DECISIONS.md` §7). `rebind_big` = through a relay that moves its upstream UDP
 socket to a new source port every `BENCH_REBIND_EVERY` (400) client datagrams (NAT rebinding
 as the server sees it) and cuts TCP connections after 1 MiB (what a rebinding does to TCP):
 h2 columns are expected to fail there.

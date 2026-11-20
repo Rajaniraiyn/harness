@@ -143,8 +143,8 @@ last response (1 / 2 / 3: verifies nothing fell back). `handshake` = `?close` on
 resumption / 0-RTT where the client does it; `zero_rtt` = connections that sent early data).
 `loss_*` = through a UDP relay dropping `BENCH_LOSS_PCT` (2) % of datagrams each way; its TCP
 relay is lossless (userspace cannot drop TCP segments), so h2 rows there are a no-loss
-reference, not a HoL comparison. `rebind_big` = through a relay that moves its upstream UDP
-socket to a new source port every `BENCH_REBIND_EVERY` (400) client datagrams (NAT rebinding
-as the server sees it) and cuts TCP connections after 1 MiB (what a rebinding does to TCP):
+reference, not a HoL comparison (docs/DECISIONS.md §7). `rebind_big` = through a relay
+that moves its upstream UDP socket to a new source port every `BENCH_REBIND_EVERY` (400)
+client datagrams (NAT rebinding as the server sees it) and cuts TCP connections after 1 MiB (what a rebinding does to TCP):
 h2 columns are expected to fail there.
 ";
