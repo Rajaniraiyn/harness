@@ -809,7 +809,7 @@ unsafe extern "system" fn callback(
         }
         _ => {}
     });
-    if !handled {
+    if handled.is_none() {
         // A waker (or waiter) panicked: end the transfer, contained again.
         rt::os_callback(|| ctx.fail(NetError::io("WinHTTP callback panicked")));
     }

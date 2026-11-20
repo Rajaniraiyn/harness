@@ -1128,9 +1128,7 @@ unsafe extern "C" fn write_cb(
         unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), total) }
     };
     // A panic must not unwind into curl: 0 aborts the transfer instead.
-    let mut taken = 0;
-    rt::os_callback(|| taken = write(t, data, total));
-    taken
+    rt::os_callback(|| write(t, data, total)).unwrap_or(0)
 }
 
 fn write(t: &mut Transfer, data: &[u8], total: usize) -> usize {
@@ -1167,11 +1165,7 @@ unsafe extern "C" fn header_cb(
     // SAFETY: curl passes `total` readable bytes.
     let line = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), total) };
     // The final head wakes the consumer; a panic aborts the transfer (0).
-    if rt::os_callback(|| header(t, line)) {
-        total
-    } else {
-        0
-    }
+    rt::os_callback(|| header(t, line)).map_or(0, |()| total)
 }
 
 fn header(t: &mut Transfer, line: &[u8]) {
@@ -1545,7 +1539,7 @@ impl Reactor {
         // One turn is one OS callback: the wakes of every transfer it serves
         // are queued in batches, and a panic in it ends the reactor (live
         // transfers then fail through their dropped senders).
-        while rt::os_callback(|| self.turn(rx)) && !self.finished() {
+        while rt::os_callback(|| self.turn(rx)).is_some() && !self.finished() {
             self.fds.clear();
             for ws in self.ws.values() {
                 // A failed socket may still flush its close (`want` is

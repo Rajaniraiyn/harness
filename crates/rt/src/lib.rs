@@ -92,9 +92,9 @@ where
 /// Run the body of an OS callback (an `extern "system"` completion
 /// routine, a C library hook) that may wake tasks: a panic stops here
 /// instead of unwinding into the OS, and the tasks it wakes are queued in
-/// batches when it returns instead of one lock per wake. Returns `false` if
-/// `f` panicked.
-pub fn os_callback(f: impl FnOnce()) -> bool {
+/// batches when it returns instead of one lock per wake. `None` if `f`
+/// panicked: the callback then answers the OS with its failure value.
+pub fn os_callback<R>(f: impl FnOnce() -> R) -> Option<R> {
     runtime::batch_wakes(|| task::contain(f))
 }
 
@@ -167,8 +167,8 @@ mod tests {
 
     #[test]
     fn os_callback_contains_panics() {
-        assert!(os_callback(|| {}), "ran");
-        assert!(!os_callback(|| panic!("callback")), "contained");
+        assert_eq!(os_callback(|| 7), Some(7), "ran");
+        assert_eq!(os_callback(|| -> u8 { panic!("callback") }), None, "contained");
     }
 
     #[test]

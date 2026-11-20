@@ -938,7 +938,7 @@ unsafe extern "system" fn callback(
     // SAFETY: the lend is live until this handle's HANDLE_CLOSING.
     let shared = unsafe { ffi::borrow::<WsShared>(context) };
     let handled = rt::os_callback(|| dispatch(&shared, h, status, info, len));
-    if !handled {
+    if handled.is_none() {
         // A waker panicked: fail everything, contained again.
         rt::os_callback(|| {
             shared.fail_upgrade(NetError::io("WinHTTP callback panicked"));

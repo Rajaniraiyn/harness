@@ -126,11 +126,11 @@ use state::{ABORT, COMPLETE, JOIN, RUNNING, SCHEDULED, phase};
 /// here instead of unwinding into the OS (a non-unwinding ABI) or killing the
 /// shared thread that delivers every other notification. The panic hook has
 /// already reported it, and there is no caller to hand it to. Costs nothing
-/// unless something panics (release builds abort on panic anyway). Returns
-/// `false` if `f` panicked.
+/// unless something panics (release builds abort on panic anyway). `None`
+/// if `f` panicked.
 #[inline]
-pub(crate) fn contain(f: impl FnOnce()) -> bool {
-    panic::catch_unwind(AssertUnwindSafe(f)).is_ok()
+pub(crate) fn contain<R>(f: impl FnOnce() -> R) -> Option<R> {
+    panic::catch_unwind(AssertUnwindSafe(f)).ok()
 }
 
 /// Where a task goes when it becomes runnable.
