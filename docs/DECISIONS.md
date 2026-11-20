@@ -104,7 +104,11 @@ intranet: the bench's agent server is local. Internet origins never wait;
 a local model server (Ollama, LM Studio) would, once per origin.
 
 The WinHTTP memory under concurrency is the OS heap, not our code: a minimal
-async WinHTTP client shows the same commit growth with the segment heap.
+async WinHTTP client shows the same commit growth with the segment heap. It
+is also transient (2026-11-21): ~0.5–0.75 s after the burst the heap
+decommits and private bytes settle at 9.6 MB (TLS 17.4 MB) vs Winsock's
+2.2 / 3.4 MB (`settled_private_kb`), so for an agent that idles between
+bursts the gap is ~7–14 MB, not ~60.
 
 **Gates passed:** the soak (flat, no leak), replay safety (one resend rule,
 Chromium's `ShouldResendRequest`), randomized parser input, client churn,

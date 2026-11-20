@@ -80,10 +80,17 @@ threads, tail latency).
 | Winsock: 128 idle connections per origin (was 32) | 64-way concurrent 10.9k → 62k req/s, TLS 10.8k → 55k | `native/pool.rs` (`3d19068`) |
 | rt async lane on a private pool | WinHTTP 64-way concurrent 10.5k → 78k req/s | `tpool.rs` (`89fcf95`) |
 
-Open, measured: WinHTTP's private memory at 64-way concurrency is 63–79 MB
-(the segment heap under async WinHTTP; Winsock 13–16 MB, legacy heap ~8 MB);
-TLS handshake rate (WinHTTP 206/s, p99 31 ms vs reqwest 1,010/s); `net` adds
-~33% CPU per sequential request over raw WinHTTP. See DECISIONS.md §3.
+WinHTTP's private memory at 64-way concurrency (63–79 MB) is a transient,
+not retention: sampled every 250 ms after a burst it holds ~70 MB for about
+0.5 s, then the segment heap decommits and it settles at ~9 MB (TLS ~17 MB),
+level with reqwest (9.4 / 12.7 MB). The bench reports both: `private_kb` at
+the burst's end, `settled_private_kb` after 2 s quiet (Winsock 2.2 / 3.4 MB).
+The peak itself is inside async WinHTTP (sync WinHTTP on 64 threads: 11 MB).
+
+Open, measured: TLS handshake rate (WinHTTP and the Winsock stack both
+~390–420/s on SChannel vs reqwest 970/s, at lower process CPU than reqwest:
+the wait is outside the process); `net` on WinHTTP uses ~23% more cycles per
+sequential request than synchronous WinHTTP (218k vs 177k). See DECISIONS.md §3.
 
 ### The Winsock stack
 
