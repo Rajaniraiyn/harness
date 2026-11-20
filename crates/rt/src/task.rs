@@ -1,4 +1,4 @@
-//! Tasks, join handles, and the `!Send` [`LocalSet`].
+//! Tasks and join handles.
 //!
 //! A task is one allocation (`Arc<Cell>`): header (state word, join waker,
 //! vtable) + scheduler + future / output. The `Arc` is the waker, the queue
@@ -24,12 +24,11 @@
 //!
 //! Cancellation: [`JoinHandle::abort`] sets the `ABORT` bit and wakes the
 //! task through its own scheduler, so the future always drops where it is
-//! polled (a `LocalSet` task on its thread); the next claim or re-poll sees
+//! polled; the next claim or re-poll sees
 //! the bit and completes the task as cancelled. Free unless used.
 
 use std::any::Any;
-use std::cell::{self, RefCell, UnsafeCell};
-use std::collections::VecDeque;
+use std::cell::{self, UnsafeCell};
 #[cfg(target_vendor = "apple")]
 use std::ffi::c_void;
 use std::fmt;
@@ -37,11 +36,10 @@ use std::future::Future;
 use std::marker::PhantomData;
 use std::mem::{self, ManuallyDrop};
 use std::panic::{self, AssertUnwindSafe};
-use std::pin::{Pin, pin};
+use std::pin::Pin;
 use std::ptr::NonNull;
-use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Wake, Waker};
 use std::thread::{self, Thread};
 
@@ -200,10 +198,7 @@ struct Cell<F: Future, S> {
 
 // SAFETY: `stage` is only accessed by the owner of the RUNNING phase (or, after
 // COMPLETE, by the single JoinHandle), so shared references never touch it
-// concurrently. Cells are only built by `spawn` (future and output `Send`) or
-// by `LocalSet` (future polled, cancelled and dropped only on its owner
-// thread; the output is only read by the JoinHandle, which is `Send` iff the
-// output is).
+// concurrently. Cells are only built by `spawn` (future and output `Send`).
 unsafe impl<F: Future, S: Send> Send for Cell<F, S> {}
 // SAFETY: as above.
 unsafe impl<F: Future, S: Sync> Sync for Cell<F, S> {}
@@ -487,8 +482,8 @@ impl<T> JoinHandle<T> {
 
     /// Cancel the task: it completes as cancelled (awaiting this handle then
     /// panics) unless it already finished. Its future is dropped by its own
-    /// scheduler, so by a worker or the owning `LocalSet` thread, after any
-    /// poll in progress returns. Cancelling a task of a dropped runtime
+    /// scheduler, so by a worker, after any poll in progress returns.
+    /// Cancelling a task of a dropped runtime
     /// drops its future right here (closed runtimes queue nothing).
     pub fn abort(&self) {
         let prev = self.header().state.fetch_or(ABORT, Ordering::AcqRel);
@@ -729,7 +724,7 @@ impl<F: FnOnce() -> R, R> Future for Blocking<F> {
 }
 
 // ---------------------------------------------------------------------------
-// Thread parking waker (`rt::run`, `LocalSet`)
+// Thread parking waker (`rt::run`)
 // ---------------------------------------------------------------------------
 
 /// Unparks one thread; `woken` filters spurious unparks and coalesces wakes.
@@ -776,256 +771,6 @@ impl Wake for ThreadWaker {
             self.thread.unpark();
         }
     }
-}
-
-// ---------------------------------------------------------------------------
-// LocalSet
-// ---------------------------------------------------------------------------
-
-/// Queues of one [`LocalSet`]; shared with wakers on any thread.
-struct LocalShared {
-    /// Owner-thread wakes: no lock.
-    local: RefCell<VecDeque<Runnable>>,
-    /// Cross-thread wakes; `true` once the set is gone.
-    remote: Mutex<(Vec<Runnable>, bool)>,
-    main: Arc<ThreadWaker>,
-}
-
-// SAFETY: `local` is only touched on the owner thread (`main.thread`), checked
-// in `schedule`, and by `LocalSet` (which is `!Send`).
-unsafe impl Sync for LocalShared {}
-
-impl LocalShared {
-    fn push(&self, task: Runnable) {
-        if thread::current().id() == self.main.thread.id() {
-            self.local.borrow_mut().push_back(task);
-            return;
-        }
-        let mut remote = self.remote.lock().expect("rt: local queue lock poisoned");
-        if remote.1 {
-            // A remote wake that raced the set's drop: the set completed the
-            // task before closing (its future is gone), so dropping this
-            // reference touches no `!Send` state. Outside the lock.
-            drop(remote);
-            debug_assert_eq!(
-                // SAFETY: we own a reference.
-                phase(unsafe { task.0.as_ref() }.state.load(Ordering::Acquire)),
-                COMPLETE,
-                "rt: task queued on a closed LocalSet"
-            );
-            drop(task);
-            return;
-        }
-        remote.0.push(task);
-        drop(remote);
-        self.main.thread.unpark();
-    }
-}
-
-struct LocalSched(Arc<LocalShared>);
-
-impl Schedule for LocalSched {
-    fn schedule(&self, task: Runnable) {
-        self.0.push(task);
-    }
-}
-
-/// Owned reference to a local task (the set's registry).
-struct TaskRef(NonNull<Header>);
-
-impl TaskRef {
-    fn header(&self) -> &Header {
-        // SAFETY: we hold a reference.
-        unsafe { self.0.as_ref() }
-    }
-
-    fn is_complete(&self) -> bool {
-        phase(self.header().state.load(Ordering::Acquire)) == COMPLETE
-    }
-
-    fn cancel(&self) {
-        // SAFETY: we hold a reference; called on the owner thread outside any poll.
-        unsafe { (self.header().vtable.cancel)(self.0) };
-    }
-}
-
-impl Drop for TaskRef {
-    fn drop(&mut self) {
-        // SAFETY: releases our reference.
-        unsafe { (self.header().vtable.drop_ref)(self.0) };
-    }
-}
-
-struct LocalInner {
-    shared: Arc<LocalShared>,
-    /// Every local task, so the set can drop unfinished futures on its own thread.
-    tasks: RefCell<Vec<TaskRef>>,
-}
-
-impl LocalInner {
-    fn spawn<F>(&self, future: F) -> JoinHandle<F::Output>
-    where
-        F: Future + 'static,
-        F::Output: 'static,
-    {
-        let cell = Cell::alloc(future, LocalSched(Arc::clone(&self.shared)));
-        let join = join_handle(&cell);
-        let mut tasks = self.tasks.borrow_mut();
-        if tasks.len() == tasks.capacity() {
-            tasks.retain(|t| !t.is_complete());
-        }
-        tasks.push(TaskRef(Cell::raw(Arc::clone(&cell))));
-        drop(tasks);
-        self.shared.push(Runnable(Cell::raw(cell)));
-        join
-    }
-
-    fn pop(&self) -> Option<Runnable> {
-        let next = self.shared.local.borrow_mut().pop_front();
-        next.or_else(|| {
-            let mut remote = self
-                .shared
-                .remote
-                .lock()
-                .expect("rt: local queue lock poisoned");
-            let mut local = self.shared.local.borrow_mut();
-            local.extend(remote.0.drain(..));
-            local.pop_front()
-        })
-    }
-}
-
-impl Drop for LocalInner {
-    fn drop(&mut self) {
-        // Complete every task here first, so no wake can queue it afterwards.
-        self.tasks.get_mut().iter().for_each(TaskRef::cancel);
-        let remote = {
-            let mut g = self
-                .shared
-                .remote
-                .lock()
-                .expect("rt: local queue lock poisoned");
-            g.1 = true;
-            mem::take(&mut g.0)
-        };
-        drop(remote);
-        let local = mem::take(&mut *self.shared.local.borrow_mut());
-        drop(local);
-    }
-}
-
-thread_local! {
-    static LOCAL: RefCell<Option<Rc<LocalInner>>> = const { RefCell::new(None) };
-}
-
-/// Runs `!Send` tasks on the current thread.
-///
-/// Dropping the set cancels its unfinished tasks (their futures drop here).
-pub struct LocalSet {
-    inner: Rc<LocalInner>,
-}
-
-struct LocalEnter(Option<Rc<LocalInner>>);
-
-impl Drop for LocalEnter {
-    fn drop(&mut self) {
-        let prev = self.0.take();
-        LOCAL.with(|slot| *slot.borrow_mut() = prev);
-    }
-}
-
-impl LocalSet {
-    /// Empty set owned by the calling thread.
-    pub fn new() -> Self {
-        Self {
-            inner: Rc::new(LocalInner {
-                shared: Arc::new(LocalShared {
-                    local: RefCell::new(VecDeque::new()),
-                    remote: Mutex::new((Vec::new(), false)),
-                    main: ThreadWaker::current(),
-                }),
-                tasks: RefCell::new(Vec::new()),
-            }),
-        }
-    }
-
-    /// Spawn a `!Send` future onto this set; it runs inside [`block_on`](Self::block_on).
-    pub fn spawn_local<F>(&self, future: F) -> JoinHandle<F::Output>
-    where
-        F: Future + 'static,
-        F::Output: 'static,
-    {
-        self.inner.spawn(future)
-    }
-
-    fn enter_guard(&self) -> LocalEnter {
-        LocalEnter(LOCAL.with(|slot| slot.replace(Some(Rc::clone(&self.inner)))))
-    }
-
-    /// Make this set the target of [`crate::spawn_local`] for the duration of `f`.
-    pub fn enter<R>(&self, f: impl FnOnce() -> R) -> R {
-        let _guard = self.enter_guard();
-        f()
-    }
-
-    /// Drive `future` to completion on this thread, interleaving local tasks.
-    ///
-    /// Local tasks still pending when `future` completes stay in the set.
-    pub fn block_on<F: Future>(&self, future: F) -> F::Output {
-        let _guard = self.enter_guard();
-        let mut future = pin!(future);
-        let main = &self.inner.shared.main;
-        let waker = Waker::from(Arc::clone(main));
-        let mut cx = Context::from_waker(&waker);
-        main.woken.store(true, Ordering::Relaxed);
-        loop {
-            if main.take()
-                && let Poll::Ready(out) = future.as_mut().poll(&mut cx)
-            {
-                return out;
-            }
-            let mut ran = false;
-            while let Some(task) = self.inner.pop() {
-                task.run();
-                ran = true;
-                if main.woken.load(Ordering::Relaxed) {
-                    break;
-                }
-            }
-            if !ran && !main.woken.load(Ordering::Acquire) {
-                let _unblock = block_turn();
-                thread::park();
-            }
-        }
-    }
-}
-
-impl Default for LocalSet {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl fmt::Debug for LocalSet {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("LocalSet")
-            .field("tasks", &self.inner.tasks.borrow().len())
-            .finish()
-    }
-}
-
-/// [`LocalSet::spawn_local`] on the set entered on this thread.
-pub(crate) fn spawn_local<F>(future: F) -> JoinHandle<F::Output>
-where
-    F: Future + 'static,
-    F::Output: 'static,
-{
-    LOCAL.with(|slot| {
-        let inner = slot.borrow().clone();
-        inner
-            .expect("rt::spawn_local called outside LocalSet::block_on / enter")
-            .spawn(future)
-    })
 }
 
 #[cfg(any(test, kani))]
@@ -1111,6 +856,7 @@ mod verify {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
     use std::sync::atomic::AtomicUsize;
 
     #[test]
@@ -1217,8 +963,8 @@ mod tests {
     #[test]
     fn completed_future_is_dropped_in_place() {
         struct Address {
-            polled_at: cell::Cell<*const Self>,
-            dropped_in_place: Rc<cell::Cell<bool>>,
+            polled_at: AtomicUsize,
+            dropped_in_place: Arc<AtomicBool>,
             panic_in_drop: bool,
             _pinned: std::marker::PhantomPinned,
         }
@@ -1227,30 +973,33 @@ mod tests {
             type Output = ();
 
             fn poll(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<()> {
-                self.polled_at.set(std::ptr::from_ref(&*self));
+                let at = std::ptr::from_ref(&*self).addr();
+                self.polled_at.store(at, Ordering::Relaxed);
                 Poll::Ready(())
             }
         }
 
         impl Drop for Address {
             fn drop(&mut self) {
-                self.dropped_in_place
-                    .set(std::ptr::eq(self.polled_at.get(), std::ptr::from_ref(self)));
+                let here = std::ptr::from_ref(self).addr();
+                let in_place = self.polled_at.load(Ordering::Relaxed) == here;
+                self.dropped_in_place.store(in_place, Ordering::Relaxed);
                 assert!(!self.panic_in_drop, "future destructor panicked");
             }
         }
 
-        let local = LocalSet::new();
+        let q = Queue::with_budget(1);
         for panic_in_drop in [false, true] {
-            let dropped_in_place = Rc::new(cell::Cell::new(false));
-            let join = local.spawn_local(Address {
-                polled_at: cell::Cell::new(std::ptr::null()),
-                dropped_in_place: Rc::clone(&dropped_in_place),
+            let dropped_in_place = Arc::new(AtomicBool::new(false));
+            let mut join = q.spawn(Address {
+                polled_at: AtomicUsize::new(0),
+                dropped_in_place: Arc::clone(&dropped_in_place),
                 panic_in_drop,
                 _pinned: std::marker::PhantomPinned,
             });
-            local.block_on(join);
-            assert!(dropped_in_place.get());
+            q.run_all();
+            assert_eq!(poll_now(&mut join), Poll::Ready(()));
+            assert!(dropped_in_place.load(Ordering::Relaxed));
         }
     }
 
@@ -1452,74 +1201,6 @@ mod tests {
         );
     }
 
-    /// A remote wake that loses the race with the set's drop finds the queue
-    /// closed: its (completed) task is freed, not leaked.
-    #[test]
-    fn late_remote_wake_after_set_drop_frees_task() {
-        let set = LocalSet::new();
-        let g = gate();
-        let h = set.spawn_local(Gate(Arc::clone(&g)));
-        set.block_on(yield_now());
-        let shared = Arc::clone(&set.inner.shared);
-        let alive = Arc::downgrade(&shared);
-        let ptr = set.inner.tasks.borrow()[0].0;
-        // The remote waker's half of the race: IDLE → SCHEDULED, then (after
-        // the drop below) the push.
-        let header = || {
-            // SAFETY: `h` holds a reference.
-            unsafe { ptr.as_ref() }
-        };
-        let s = header().state.load(Ordering::Acquire);
-        let woke = state::wake(s).expect("idle");
-        header()
-            .state
-            .compare_exchange(s, woke, Ordering::AcqRel, Ordering::Acquire)
-            .expect("no concurrent change");
-        // SAFETY: the queued reference the wake would have created.
-        unsafe { Arc::increment_strong_count(ptr.as_ptr().cast::<Cell<Gate, LocalSched>>()) };
-        let task = Runnable(ptr);
-        drop(set);
-        assert!(h.is_finished(), "completed by the drop");
-        thread::spawn(move || shared.push(task))
-            .join()
-            .expect("remote push");
-        drop((h, g));
-        // The task's scheduler holds the set's queues: freed with the task.
-        assert!(alive.upgrade().is_none(), "task leaked");
-    }
-
-    /// `abort` from another thread cancels a `!Send` local task on the set's
-    /// own thread (its future never drops elsewhere).
-    #[test]
-    fn local_abort_drops_on_owner_thread() {
-        struct OnOwner(thread::ThreadId, PhantomData<Rc<()>>);
-        impl Drop for OnOwner {
-            fn drop(&mut self) {
-                assert_eq!(thread::current().id(), self.0, "dropped off its thread");
-            }
-        }
-        let set = LocalSet::new();
-        let guard = OnOwner(thread::current().id(), PhantomData);
-        let h = set.spawn_local(async move {
-            let _guard = guard;
-            std::future::pending::<()>().await;
-        });
-        set.block_on(yield_now());
-        let h = thread::spawn(move || {
-            h.abort();
-            h
-        })
-        .join()
-        .expect("aborter");
-        set.block_on(async {
-            while !h.is_finished() {
-                yield_now().await;
-            }
-        });
-        let joined = panic::catch_unwind(AssertUnwindSafe(|| set.block_on(h)));
-        assert!(joined.is_err(), "cancelled");
-    }
-
     /// A panicking task resolves its `JoinHandle` by resuming the panic.
     #[test]
     fn panic_propagates_to_join() {
@@ -1563,73 +1244,5 @@ mod tests {
         q.run_all();
         drop(h);
         assert_eq!(Arc::strong_count(&out), 1, "output dropped with the handle");
-    }
-
-    /// ≥3 pending local tasks woken in any order (from another thread) all make progress.
-    #[test]
-    fn local_set_many_pending_tasks() {
-        let set = LocalSet::new();
-        let gates: Vec<_> = (0..4).map(|_| gate()).collect();
-        let handles: Vec<_> = gates
-            .iter()
-            .map(|g| set.spawn_local(Gate(Arc::clone(g))))
-            .collect();
-        let out = set.block_on(async move {
-            yield_now().await;
-            let t = thread::spawn(move || gates.iter().rev().for_each(open));
-            let mut sum = 0;
-            for h in handles {
-                h.await;
-                sum += 1;
-            }
-            t.join().expect("opener");
-            sum
-        });
-        assert_eq!(out, 4);
-    }
-
-    #[test]
-    fn local_spawn_nested_and_not_send() {
-        let set = LocalSet::new();
-        let v = set.block_on(async {
-            let rc = Rc::new(5);
-            let rc2 = Rc::clone(&rc);
-            crate::spawn_local(async move { *rc2 + 1 }).await + *rc
-        });
-        assert_eq!(v, 11);
-    }
-
-    #[test]
-    fn local_set_drop_cancels_pending() {
-        let set = LocalSet::new();
-        let g = gate();
-        let h = set.spawn_local(Gate(Arc::clone(&g)));
-        set.block_on(yield_now());
-        drop(set);
-        assert!(h.is_finished());
-        // A late wake from the parked future's waker is a no-op.
-        open(&g);
-    }
-
-    #[test]
-    fn local_enter_restores_on_panic() {
-        let set = LocalSet::new();
-        let r = panic::catch_unwind(AssertUnwindSafe(|| set.enter(|| panic!("x"))));
-        assert!(r.is_err());
-        assert!(LOCAL.with(|l| l.borrow().is_none()));
-    }
-
-    pub(super) async fn yield_now() {
-        let mut yielded = false;
-        std::future::poll_fn(|cx| {
-            if yielded {
-                Poll::Ready(())
-            } else {
-                yielded = true;
-                cx.waker().wake_by_ref();
-                Poll::Pending
-            }
-        })
-        .await;
     }
 }

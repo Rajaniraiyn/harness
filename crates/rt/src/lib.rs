@@ -44,8 +44,8 @@
 //! trip) and one timer driver per [`qos::Qos`] class (ordered sleeps, one OS
 //! alarm armed for the earliest deadline).
 //!
-//! Blocking entry points ([`run`], [`LocalSet::block_on`]) park with
-//! `std::thread` (futex / `WaitOnAddress` / ulock under the hood).
+//! The blocking entry point ([`run`]) parks with `std::thread` (futex /
+//! `WaitOnAddress` / ulock under the hood).
 //!
 //! Free functions ([`spawn`], [`spawn_blocking`]) target the current
 //! [`Handle`]: the runtime entered via [`Runtime::block_on`] /
@@ -71,7 +71,7 @@ pub use platform::apple::{main_queue, run_on_main};
 pub use platform::windows::HandleWait;
 pub use rt_macros::main;
 pub use runtime::{Builder, Handle, Runtime};
-pub use task::{JoinHandle, LocalSet};
+pub use task::JoinHandle;
 pub use time::{Elapsed, Sleep, Timeout, sleep, sleep_until, timeout};
 
 use std::future::Future;
@@ -119,19 +119,6 @@ where
 /// `f` panicked.
 pub fn os_callback(f: impl FnOnce()) -> bool {
     runtime::batch_wakes(|| task::contain(f))
-}
-
-/// Spawn a `!Send` future onto the entered [`LocalSet`].
-///
-/// # Panics
-///
-/// Outside [`LocalSet::block_on`] / [`LocalSet::enter`].
-pub fn spawn_local<F>(future: F) -> JoinHandle<F::Output>
-where
-    F: Future + 'static,
-    F::Output: 'static,
-{
-    task::spawn_local(future)
 }
 
 #[cfg(test)]

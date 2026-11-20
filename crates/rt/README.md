@@ -15,7 +15,7 @@ async fn main() { /* … */ }
 | Windows | Thread Pool | socket notifications / one TP timer + high-res wait per driver |
 | Linux, Android | lazy pool, shared injector | epoll / one timerfd per driver |
 
-Blocking entry points (`rt::run`, `LocalSet::block_on`) park with `std::thread`.
+The blocking entry point (`rt::run`) parks with `std::thread`.
 
 ## Design
 
