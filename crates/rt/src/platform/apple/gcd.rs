@@ -97,16 +97,14 @@ impl Submit for Lane {
     }
 
     fn submit(self: &Arc<Self>) {
-        let ctx = Arc::into_raw(Arc::clone(self)).cast_mut().cast::<c_void>();
         // SAFETY: `run_lane` reclaims the `Arc<Lane>` strong count exactly once.
-        unsafe { self.queue_obj.exec_async_f(ctx, run_lane) };
+        unsafe { exec_arc(&self.queue_obj, Arc::clone(self), run_lane) };
     }
 
     fn resubmit(self: Arc<Self>) {
         let queue_obj = self.queue_obj.clone();
-        let raw = Arc::into_raw(self).cast_mut().cast::<c_void>();
         // SAFETY: moves our `Arc<Lane>` strong count to the resubmitted callback.
-        unsafe { queue_obj.exec_async_f(raw, run_lane) };
+        unsafe { exec_arc(&queue_obj, self, run_lane) };
     }
 }
 
@@ -130,4 +128,15 @@ extern "C" fn run_blocking(ctx: *mut c_void) {
     // SAFETY: `ctx` came from `Runnable::into_raw` in `schedule_blocking`; GCD calls this once.
     let task = unsafe { Runnable::from_raw(ctx) };
     crate::task::contain(|| task.run());
+}
+
+/// Hand an `Arc<T>` to GCD; the trampoline rebuilds it and `Drop`s when done
+/// (retain/release without Objective-C).
+///
+/// # Safety
+/// `f` must call [`Arc::from_raw`] on `ctx` exactly once.
+unsafe fn exec_arc<T>(queue: &DispatchQueue, arc: Arc<T>, f: extern "C" fn(*mut c_void)) {
+    let ctx = Arc::into_raw(arc).cast_mut().cast::<c_void>();
+    // SAFETY: caller guarantees `f` reclaims `ctx` once; queue retains until then.
+    unsafe { queue.exec_async_f(ctx, f) };
 }

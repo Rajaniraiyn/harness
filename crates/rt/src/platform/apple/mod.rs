@@ -4,6 +4,11 @@
 //! runtime never touches the main queue: UI work hops there with
 //! `dispatch2::DispatchQueue::main()`, and a thread parked in [`crate::run`]
 //! on the main thread does not drain it.
+//!
+//! Ownership: GCD callbacks take an `Arc` via `Arc::into_raw`; the `extern "C"`
+//! trampoline rebuilds it with `Arc::from_raw` and drops it when the block
+//! returns — the same retain/release story as Foundation's `Retained`, without
+//! an Objective-C++ shim.
 
 mod gcd;
 mod reactor;
