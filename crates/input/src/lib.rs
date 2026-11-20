@@ -38,6 +38,7 @@ mod bind;
 mod buffer;
 mod display;
 mod editor;
+mod history;
 mod keys;
 mod menu;
 mod paint;

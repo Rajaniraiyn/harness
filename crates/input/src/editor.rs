@@ -4,6 +4,7 @@ use std::io::{self, BufRead, IsTerminal, Write};
 
 use super::bind::{Action, default_action};
 use super::buffer::{Dir, LineBuf};
+use super::history::History;
 use super::keys::KeyEvent;
 use super::menu::Suggestion;
 use super::paint::{Caps, Painter, Repaint};
@@ -88,9 +89,7 @@ enum Flow {
 /// Terminal state is probed once, on the first `read_line`.
 pub struct Editor<H = ()> {
     helper: H,
-    history: Vec<String>,
-    hist_idx: usize,
-    draft: String,
+    history: History,
     status: i32,
     /// An OSC 133 `C` was sent; the next prompt closes it with `D`.
     executed: bool,
@@ -130,9 +129,7 @@ impl<H: Helper> Editor<H> {
     pub fn with_helper(helper: H) -> Self {
         Self {
             helper,
-            history: Vec::new(),
-            hist_idx: 0,
-            draft: String::new(),
+            history: History::default(),
             status: 0,
             executed: false,
             paint: Painter::new(),
@@ -179,8 +176,7 @@ impl<H: Helper> Editor<H> {
         if std::mem::take(&mut self.executed) {
             self.paint.mark_finished(self.status);
         }
-        self.hist_idx = self.history.len();
-        self.draft.clear();
+        self.history.rewind();
         self.suggested = None;
         self.dismissed = false;
         self.edit(&mut term, &mut LineBuf::default()).await
@@ -261,9 +257,7 @@ impl<H: Helper> Editor<H> {
                 send(term, &mut self.paint)?;
                 self.executed = true;
                 let text = line.take();
-                if !text.is_empty() && self.history.last() != Some(&text) {
-                    self.history.push(text.clone());
-                }
+                self.history.push(&text);
                 return Ok(Flow::Done(Some(text)));
             }
             Action::Interrupt => {
@@ -416,27 +410,13 @@ impl<H: Helper> Editor<H> {
     }
 
     fn history_step(&mut self, line: &mut LineBuf, dir: Dir) -> Repaint {
-        match dir {
-            Dir::Up => {
-                if self.hist_idx == 0 {
-                    return Repaint::Nothing;
-                }
-                if self.hist_idx == self.history.len() {
-                    self.draft.clear();
-                    self.draft.push_str(line.text());
-                }
-                self.hist_idx -= 1;
+        match self.history.step(dir, line.text()) {
+            Some(entry) => {
+                line.set(entry);
+                Repaint::Full
             }
-            Dir::Down => {
-                if self.hist_idx >= self.history.len() {
-                    return Repaint::Nothing;
-                }
-                self.hist_idx += 1;
-            }
+            None => Repaint::Nothing,
         }
-        let entry = self.history.get(self.hist_idx).unwrap_or(&self.draft);
-        line.set(entry);
-        Repaint::Full
     }
 }
 
