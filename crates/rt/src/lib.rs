@@ -6,25 +6,6 @@
 //! assert_eq!(rt::run(async { 1 + 1 }), 2);
 //! ```
 //!
-//! ```ignore
-//! #[rt::main]
-//! async fn main() {
-//!     rt::sleep(std::time::Duration::from_millis(1)).await;
-//! }
-//! ```
-//!
-//! The entry macro rejects unsafe and generic signatures.
-//!
-//! ```compile_fail
-//! #[rt::main]
-//! async unsafe fn main() {}
-//! ```
-//!
-//! ```compile_fail
-//! #[rt::main]
-//! async fn main<T>() {}
-//! ```
-//!
 //! # Panics
 //!
 //! With unwinding enabled, awaiting a [`JoinHandle`] resumes the task's
@@ -67,7 +48,6 @@ pub use io::{Interest, OwnedIo, ReadyEvent, Registration};
 pub use platform::apple::{main_queue, run_on_main};
 #[cfg(windows)]
 pub use platform::windows::HandleWait;
-pub use rt_macros::main;
 pub use runtime::{Builder, Handle, Runtime};
 pub use task::JoinHandle;
 pub use time::{Elapsed, Sleep, Timeout, sleep, sleep_until, timeout};

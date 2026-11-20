@@ -11,14 +11,9 @@ workspace = true
 [package.metadata.kani]
 flags = "--output-format=terse"
 
-[[test]]
-name = "main_renamed"
-harness = false
-
 [dependencies]
 atomic-waker = { workspace = true }
 qos = { workspace = true }
-rt-macros = { workspace = true }
 
 [target.'cfg(target_vendor = "apple")'.dependencies]
 dispatch2 = { workspace = true, features = ["std"] }

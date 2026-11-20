@@ -4,9 +4,6 @@ Async runtime backed by OS schedulers.
 
 ```rust
 rt::run(async { /* … */ });
-
-#[rt::main]
-async fn main() { /* … */ }
 ```
 
 | OS | Scheduler | I/O / timers |

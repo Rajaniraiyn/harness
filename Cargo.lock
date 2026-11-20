@@ -355,17 +355,8 @@ dependencies = [
  "atomic-waker",
  "dispatch2",
  "qos",
- "rt-macros",
  "rustix",
  "windows-sys",
-]
-
-[[package]]
-name = "rt-macros"
-version = "0.1.0"
-dependencies = [
- "quote",
- "syn 3.0.10",
 ]
 
 [[package]]
