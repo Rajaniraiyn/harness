@@ -171,7 +171,11 @@ mod tests {
     #[test]
     fn os_callback_contains_panics() {
         assert_eq!(os_callback(|| 7), Some(7), "ran");
-        assert_eq!(os_callback(|| -> u8 { panic!("callback") }), None, "contained");
+        assert_eq!(
+            os_callback(|| -> u8 { panic!("callback") }),
+            None,
+            "contained"
+        );
     }
 
     #[test]

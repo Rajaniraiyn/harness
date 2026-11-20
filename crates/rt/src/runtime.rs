@@ -475,9 +475,9 @@ mod tests {
     fn nested_spawn_stays_on_runtime() {
         let rt = Builder::new().build();
         let inner = Arc::clone(&rt.handle().inner);
-        let same = rt.block_on(rt.spawn(async {
-            crate::spawn(async { with_current(Handle::clone) }).await
-        }));
+        let same = rt.block_on(
+            rt.spawn(async { crate::spawn(async { with_current(Handle::clone) }).await }),
+        );
         assert!(
             Arc::ptr_eq(&same.inner, &inner),
             "nested spawn on the same runtime"
