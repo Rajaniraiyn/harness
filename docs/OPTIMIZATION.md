@@ -1,0 +1,128 @@
+# Optimization playbook
+
+Every lever we have tried or want to try for the release binary, by OS, with
+its status and the numbers behind it. Priorities: RAM (RSS), idle CPU, startup,
+binary size, then throughput; compile time is expendable. Open choices with a
+cost on both sides live in [DECISIONS.md](DECISIONS.md).
+
+**Hill-climbing rule:** one lever per step, on top of the current default;
+measure size with `scripts/size-report.sh`, CPU with paired, interleaved runs
+(`bench/`; machine drift is ±5–10% even over 20 rounds, so pair a no-op change
+as a control), RSS on an idle REPL. Record the result here, then keep or revert.
+
+## Lanes
+
+| Command | Toolchain | What | harness.exe (Windows) |
+|---|---|---|---:|
+| `mise run build` | stable | default release | 522 KB |
+| `mise run build-pgo` | stable | + PGO (`scripts/pgo.sh`) | 555 KB |
+| `mise run build-min` | nightly | std rebuilt: `optimize_for_size`, `-Zlocation-detail=none` | 431 KB |
+| `mise run build-min-pgo` | nightly | build-min + PGO | 460 KB |
+
+Stable is what ships. The nightly and PGO lanes stay buildable so either can
+become the default without rework (see DECISIONS.md §2, §4).
+
+## Measured state (Windows 11, 2026-11-20)
+
+| Metric | Value |
+|---|---|
+| harness.exe, stable | 524,800 bytes |
+| idle REPL (stdin piped): working set / private | 3.9 MB / 0.7 MB |
+| idle interactive console with the @-mention index: working set / private | 4.2 MB / 0.9 MB |
+| idle CPU, context switches (5 s) | 0 ms, 0 |
+| modules loaded while idle | 6 (exe, ntdll, kernel32, kernelbase, ucrtbase, vcruntime140) |
+| `--help` / `--version` | ≈ process-creation time (6–19 ms depending on machine load) |
+
+## In place (all OSes unless noted)
+
+| Lever | Effect (measured) | Where |
+|---|---|---|
+| fat LTO, codegen-units 1, panic = abort, strip | baseline | `Cargo.toml` |
+| opt-level layout: `"z"` default, 3 on the data path, `"s"` on the typing path | −45 KB vs the old layout; data path speed kept; typing 44–51% faster than `"z"` | `Cargo.toml` |
+| lexopt + compile-time help instead of usage-rs | −145 KB (usage-argv 139 KB incl. a 40 KB KDL spec writer) | `src/cli.rs` |
+| no float formatting (`{:.3}` on f64) | −15 KB | `src/cmd/ping.rs` |
+| durations parsed as decimal seconds, no float parsing | (part of the lexopt change) | `src/cli.rs` |
+| rt's async lane on a private thread pool (Windows) | 64-way concurrent requests 7.5× faster; no idle cost beyond 1 thread | `crates/rt/src/platform/windows/tpool.rs` |
+| delay-load `winhttp.dll` (Windows) | idle working set −0.41 MB, private −112 KB; +2.5 KB | `build.rs` |
+| delay-load `bcryptprimitives.dll` (Windows) | idle working set −144 KB, one loader thread fewer | `build.rs` |
+| segment heap (Windows manifest) | agent soak flat at 6.3–7.4 MB vs the legacy heap creeping | `harness.manifest` |
+| libcurl through `dlopen` (Linux) | not a startup import | `crates/net` (dlopen2) |
+
+## Measured and rejected (Windows)
+
+| Lever | Result |
+|---|---|
+| `+crt-static` | +97 KB; startup and idle RSS unchanged |
+| mimalloc | +106 KB; idle private 0.8 → 4.4 MB; slower start |
+| `/MERGE:.rdata=.text` | −512 B, makes read-only data executable |
+| `/OPT:ICF=10` | 0 (rustc already passes `/OPT:REF,ICF`) |
+| rust-lld instead of link.exe | −1 KB |
+| http at `"s"` | −3.5 KB; throughput inconclusive, CPU ranks above size |
+| `-Cllvm-args=-enable-machine-outliner=always` | compile error on x86_64 MSVC (`.seh_endepilogue`) |
+| `-Cllvm-args=-pgo-cold-func-opt=…` | rejected by rustc (clang-only option) |
+| hot/cold splitting, MFS, ext-TSP flags | no size change; MFS is ELF-only |
+| `-Cpanic=immediate-abort` (nightly) | −20 KB more, but a panic becomes a silent crash |
+| `-Ztrim-paths`, `-Zfmt-debug=shallow` (nightly, on top of build-min) | 0 |
+| `target-cpu=native` / `x86-64-v3` | not portable; no size win |
+| bypassing `std::io::stdout` | ~3–5 KB; the panic path keeps std's stderr anyway |
+
+## Candidates, not yet measured
+
+Bin-only linker arguments go in the root `build.rs` as
+`cargo:rustc-link-arg-bins=…` (target-gated), so build scripts and proc macros
+are never linked with them. Measure each with `scripts/size-report.sh` on that
+OS before and after.
+
+### Linux (glibc)
+
+| Lever | Flags | Expected | Risk / prerequisite |
+|---|---|---|---|
+| Packed relative relocations (RELR) | `-Wl,-z,pack-relative-relocs` | reported 9–19% smaller files elsewhere (vtables, `&str` statics, panic locations are RELATIVE relocations); fewer pages touched at load | needs glibc ≥ 2.36 at run time (Ubuntu 22.04 has 2.35: the binary would not start) and lld ≥ 15 or binutils ≥ 2.38. Candidate for a "modern Linux" lane, not the default |
+| Identical code folding | `-Wl,--icf=safe` (or `all`) | a few % of `.text` | lld only: x86_64-linux-gnu links with rust-lld by default (Rust ≥ 1.90), aarch64 still uses the system `cc`/ld.bfd, where the flag is an error. `all` breaks function-pointer equality |
+| PGO | `mise run build-pgo` | as on Windows: faster hot paths, slightly bigger | train on Linux; profiles are per target |
+| Call-graph ordering from PGO | lld uses the profile's call-graph section; newer lld: `--bp-startup-sort=function` | fewer startup page faults | lld version; unmeasured |
+| BOLT | `-Wl,-q` then `llvm-bolt` (cargo-pgo) | rustc gets a few % on top of PGO | x86_64 ELF only; strip after BOLT; low payoff for a ~0.5 MB binary |
+| Startup imports | check `needed:` in `size-report.sh` | should be libc, libm, libgcc_s only (libcurl is `dlopen`ed) | — |
+| Rejected up front | static musl (no `dlopen` for libcurl), non-PIE / `relocation-model=static` (no ASLR), `-z norelro` (security) | | |
+
+### Android
+
+| Lever | Flags | Expected | Risk / prerequisite |
+|---|---|---|---|
+| Packed relocations | `-Wl,-z,pack-relative-relocs` (API ≥ 30) or `-Wl,--pack-dyn-relocs=android` (any API, lld) | as Linux | minSdk decides which |
+| 16 KB page alignment | `-Wl,-z,max-page-size=16384` | required for 16 KB-page devices (Android 15+); NDK r28+ does it by default | older NDKs: check `llvm-readobj --program-headers` alignment |
+| ICF | `-Wl,--icf=safe` | as Linux | NDK links with lld, so available |
+| PGO | per target, trained on a device | | needs a device run of the training workload |
+
+### macOS / iOS
+
+| Lever | Flags | Expected | Risk / prerequisite |
+|---|---|---|---|
+| Chained fixups | deployment target ≥ macOS 12 / iOS 15 (`MACOSX_DEPLOYMENT_TARGET=12.0`); rustc's aarch64-apple-darwin default is 11.0 | smaller `__LINKEDIT`, faster dyld binding | drops macOS 11; numbers unverified |
+| Drop unused dylibs | `-Wl,-dead_strip_dylibs` | fewer dylibs mapped at start | a dylib loaded only for its initializers would vanish; check `dylibs:` in `size-report.sh` |
+| ICF | `-Wl,-icf` (ld-prime, unverified) or lld's `--icf=safe` | a few % of `__text` | linker-specific |
+| Machine outliner | already on for minsize (`"z"`) functions on AArch64 | — | nothing to do; verify with a size diff of `"z"` vs `"s"` crates |
+| PGO + order file | `mise run build-pgo`; `-Wl,-order_file` from the profile | startup page faults | unmeasured |
+| Already default | `-dead_strip`; `-Wl,-x` is redundant with strip | | |
+
+### Windows, remaining
+
+| Lever | Expected | Notes |
+|---|---|---|
+| Fewer CRT API-set imports | a few loader lookups | `api-ms-win-crt-*` come from std/vcruntime; only `+crt-static` removes them (rejected above) |
+| PGO with rust-lld | lld-link honours call-graph ordering; link.exe does not | try `-Clinker=rust-lld` together with `build-pgo` |
+| `/DELAYLOAD` for other DLLs | only DLLs not needed at start qualify; today's startup set is the minimum | re-check `imports:` whenever a dependency is added |
+
+## Tools
+
+- `scripts/size-report.sh [binary] [baseline]`: sections, startup imports
+  vs delay-loads (PE), needed libs and relocation counts (ELF), dylibs
+  (Mach-O), and the per-section delta. Needs `rustup component add llvm-tools`.
+- `cargo bloat --release --crates` / `-n 40` and `cargo llvm-lines --release`
+  (installed through `mise.local.toml`): what takes space, and which generics
+  multiply. Generic code is attributed to the crate that instantiates it.
+- `scripts/pgo.sh` (`mise run build-pgo`): its training run prints phase
+  timings, so plain-vs-PGO comparisons need no extra harness.
+- Per-crate opt-levels for an experiment: `cargo build --release --config
+  'profile.release.package.<crate>.opt-level="s"'` (environment variables do
+  not reach package overrides).

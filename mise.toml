@@ -24,13 +24,13 @@ tags = ["release"]
 run = "cargo build --release"
 
 [tasks.build-min]
-description = "Smallest release binary (nightly): std rebuilt with our profile, size-optimized, immediate-abort panics"
-# Measured on Windows: 522 KB (stable `build`) -> 406 KB. build-std -44 KB,
-# optimize_for_size std -32 KB, panic=immediate-abort -38 KB. Idle RSS,
-# startup and the find typing session unchanged or faster. Trade-off: a panic
-# exits without a message. Output: target/<host>/release/harness(.exe).
+description = "Smallest release binary (nightly): std rebuilt with our profile, size-optimized, no panic locations"
+# Measured on Windows: 522 KB (stable `build`) -> 431 KB. Panic messages stay;
+# file/line print as <redacted>. Idle RSS, startup and find typing unchanged
+# or faster. -Cpanic=immediate-abort would save 20 KB more but makes a panic a
+# silent crash (rejected, docs/DECISIONS.md §2). Output: target/<host>/release/.
 depends = ["build-min-setup"]
-env = { RUSTFLAGS = "-Zunstable-options -Cpanic=immediate-abort" }
+env = { RUSTFLAGS = "-Zlocation-detail=none" }
 run = "cargo +nightly build --release --target host-tuple -Zbuild-std=std,panic_abort -Zbuild-std-features=optimize_for_size"
 
 [tasks.build-min-setup]

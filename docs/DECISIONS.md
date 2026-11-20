@@ -7,11 +7,17 @@ start, leaks and binary size before throughput. Evaluate changes as defaults.
 
 ## 1. Release optimization level
 
-**State:** workspace release profile is opt-level 3 for the library crates
-(fat LTO, codegen-units 1, panic = abort, strip); `harness` is `"s"`,
-`usage-rs` `"z"`.
+**State (2026-11-20):** `"z"` by default (fat LTO, codegen-units 1,
+panic = abort, strip); opt-level 3 for the data path (rt, net, http, bytes,
+memchr, atomic-waker); `"s"` for the typing path (harness, input, find,
+unicode-segmentation, unicode-width). Generic code compiles in the crate that
+instantiates it, so `harness` carries the editor's `render<Mentions>` and stays
+`"s"`: `"z"` there measured 44% slower repaint, and `"z"` on find 51% slower
+typing search. harness.exe 776 KB (all 3) → 726 KB (previous layout) → 681 KB
+(this layout), then 522 KB after replacing usage-rs (139 KB) with lexopt.
+Details and the rejected levers: [OPTIMIZATION.md](OPTIMIZATION.md).
 
-**Candidate:** net, rt, qos, http, bytes, memchr and the program crate at `"s"`.
+**Candidate (still open):** net, rt, qos, http, bytes, memchr at `"s"` as well.
 
 | Fixed `net-ref` build | opt-level 3 baseline | `"s"` set |
 |---|---:|---:|
@@ -32,6 +38,13 @@ network time per event) ever shows up in a real agent profile. If not, adopt.
 
 Only Winsock needs it to meet the 500 KB net-client budget; the default
 WinHTTP build is under budget on stable.
+
+**Opt-in lane today:** `mise run build-min` = `-Zbuild-std=std,panic_abort
+-Zbuild-std-features=optimize_for_size -Zlocation-detail=none`: harness.exe
+522 KB → 431 KB, panic messages kept (file/line `<redacted>`), idle RSS, startup
+and find typing unchanged or faster. `-Ztrim-paths` adds nothing on top;
+`-Cpanic=immediate-abort` would save 20 KB more and stays rejected (below).
+Releases still ship from stable.
 
 **Candidate set:** `-Zbuild-std=std,panic_abort -Zbuild-std-features=panic-unwind`
 (no backtrace), `-Zlocation-detail=none`, `-Ztrim-paths`, plus the `"s"` set.
@@ -87,9 +100,19 @@ for the heap measurements.
 **Settles it:** those three gates, plus §2 (Winsock is only under 500 KB on
 nightly).
 
-## 4. PGO: rejected, recheck if the toolchain changes
+## 4. PGO: opt-in lane, not the default
 
-Stable PGO added 21–26 KB at O3 and 32–79 KB with net at `"s"`.
+**State (2026-11-20):** `mise run build-pgo` (and `build-min-pgo` on nightly)
+runs `scripts/pgo.sh`: an instrumented build with the exact release profile,
+the `examples/pgo-train` workload (net + rt over loopback HTTP, find typing,
+the real binary), `llvm-profdata merge`, the optimized build, and a count of
+profile hash mismatches (0 so far). With today's layout: find typing −18%,
+rt scheduling −6%, net and process start flat; harness.exe 521 → 555 KB
+(nightly 406 → 427 KB). Stable rustc cannot optimize cold code for size:
+`-pgo-cold-func-opt` is a clang option and rustc rejects it, so PGO trades
+size for speed here and stays opt-in.
+
+Earlier measurements: stable PGO added 21–26 KB at O3 and 32–79 KB with net at `"s"`.
 Nightly PGO reduced the O3 build-std sizes, but its binaries were larger than
 the corresponding size-optimized builds. Winsock request and WebSocket
 round trips used about 7% fewer cycles with PGO. Each release and target
@@ -168,6 +191,10 @@ might replace part of our resend path on WinHTTP.
   restore): researched, deliberately not built.
 
 ## Re-measuring
+
+- **Any binary, any OS:** `bash scripts/size-report.sh [binary] [baseline]`
+  (sections, imports / delay-loads, ELF relocations, Mach-O dylibs).
+- **Per-OS levers and their status:** [OPTIMIZATION.md](OPTIMIZATION.md).
 
 - **Sizes:** `bench/netref` is a fixed program, `net-ref`, with `net-ref-base`
   as the same program without net. Build it with

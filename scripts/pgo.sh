@@ -26,7 +26,7 @@ mkdir -p "$pgo/raw"
 base=()
 build=(--release --target "$host")
 if [ -n "${NIGHTLY:-}" ]; then
-  base+=(-Zunstable-options -Cpanic=immediate-abort)
+  base+=(-Zlocation-detail=none)
   build+=(-Zbuild-std=std,panic_abort -Zbuild-std-features=optimize_for_size)
 fi
 
