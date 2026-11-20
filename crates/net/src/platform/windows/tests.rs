@@ -537,10 +537,16 @@ fn ws_accept_rfc_example() {
     );
 }
 
-/// Loopback server: every connection runs `serve` on its own thread.
-fn loopback_server(serve: impl Fn(TcpStream) + Clone + Send + 'static) -> u16 {
+/// A listener on a free loopback port, and the port.
+pub(super) fn listen() -> (std::net::TcpListener, u16) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
     let port = listener.local_addr().expect("addr").port();
+    (listener, port)
+}
+
+/// Loopback server: every connection runs `serve` on its own thread.
+pub(super) fn loopback_server(serve: impl Fn(TcpStream) + Clone + Send + 'static) -> u16 {
+    let (listener, port) = listen();
     std::thread::spawn(move || {
         for conn in listener.incoming().flatten() {
             let serve = serve.clone();
@@ -572,6 +578,18 @@ fn header<'h>(head: &'h str, name: &str) -> Option<&'h str> {
     })
 }
 
+/// Read a WebSocket upgrade request from `conn` and accept it (`101`);
+/// nothing after the request head is consumed.
+pub(super) fn accept_ws(conn: &mut TcpStream) {
+    let head = read_head(conn).expect("upgrade");
+    let accept = ws_accept(header(&head, "sec-websocket-key").expect("key"));
+    write!(
+        conn,
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+    )
+    .expect("101");
+}
+
 #[derive(Clone, Copy)]
 enum WsCloseReply {
     Echo,
@@ -584,13 +602,7 @@ enum WsCloseReply {
 /// close reply until the client disconnects.
 fn ws_echo_server(close_reply: WsCloseReply) -> u16 {
     loopback_server(move |mut conn| {
-        let head = read_head(&mut conn).expect("head");
-        let accept = ws_accept(header(&head, "sec-websocket-key").expect("key"));
-        write!(
-            conn,
-            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
-        )
-        .expect("101");
+        accept_ws(&mut conn);
         loop {
             let mut hdr = [0u8; 2];
             if conn.read_exact(&mut hdr).is_err() {

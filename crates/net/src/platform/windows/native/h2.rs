@@ -1797,8 +1797,7 @@ mod tests {
     fn peer<T: Send + 'static>(
         serve: impl FnOnce(std::net::TcpStream) -> T + Send + 'static,
     ) -> (u16, std::thread::JoinHandle<T>) {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        let port = listener.local_addr().expect("addr").port();
+        let (listener, port) = crate::platform::windows::tests::listen();
         let t = std::thread::spawn(move || serve(listener.accept().expect("accept").0));
         (port, t)
     }

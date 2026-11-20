@@ -4,7 +4,7 @@
 //! proxies (`407`), with the body counted per leg.
 
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::ptr::{null, null_mut};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -175,8 +175,7 @@ pub(super) fn read_request(
 /// and answers `ok <request line> <body>` once authenticated, then closes
 /// the connection (so the next request starts a fresh one).
 fn negotiate_server(status: u16) -> (u16, Arc<Mutex<Vec<Leg>>>) {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-    let port = listener.local_addr().expect("addr").port();
+    let (listener, port) = crate::platform::windows::tests::listen();
     let legs = Arc::new(Mutex::new(Vec::new()));
     let seen = Arc::clone(&legs);
     let (ask, answer) = if status == 407 {
@@ -331,8 +330,7 @@ fn forward_proxy_absolute_form_with_negotiate() {
 /// answered on the same connection before the upgrade goes through.
 #[test]
 fn connect_tunnel_with_proxy_negotiate() {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-    let port = listener.local_addr().expect("addr").port();
+    let (listener, port) = crate::platform::windows::tests::listen();
     let seen = Arc::new(Mutex::new(Vec::new()));
     let log = Arc::clone(&seen);
     std::thread::spawn(move || {

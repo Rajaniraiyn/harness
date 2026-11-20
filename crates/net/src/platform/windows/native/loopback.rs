@@ -2,11 +2,12 @@
 //! timeouts and cancellation through the public `Client` API.
 
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use crate::platform::windows::tests::{accept_ws, listen, loopback_server};
 use crate::{Client, NetError, Request, TimeoutPhase};
 
 mod auth;
@@ -24,16 +25,11 @@ type Handler = Arc<dyn Fn(&Seen) -> Vec<u8> + Send + Sync>;
 
 /// Loopback HTTP/1.1 server; returns its port and the accepted-connection count.
 pub(super) fn server(handler: Handler) -> (u16, Arc<AtomicUsize>) {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-    let port = listener.local_addr().expect("addr").port();
     let accepts = Arc::new(AtomicUsize::new(0));
     let count = Arc::clone(&accepts);
-    std::thread::spawn(move || {
-        for conn in listener.incoming().flatten() {
-            count.fetch_add(1, Ordering::SeqCst);
-            let h = Arc::clone(&handler);
-            std::thread::spawn(move || serve(conn, &h));
-        }
+    let port = loopback_server(move |conn| {
+        count.fetch_add(1, Ordering::SeqCst);
+        serve(conn, &handler);
     });
     (port, accepts)
 }
@@ -383,8 +379,7 @@ fn streams_big_body_with_backpressure_and_cancel() {
 /// request, no timer tick), and the watcher then exits.
 #[test]
 fn parked_connection_closed_by_server_is_evicted() {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-    let port = listener.local_addr().expect("addr").port();
+    let (listener, port) = listen();
     std::thread::spawn(move || {
         let (mut conn, _) = listener.accept().expect("accept");
         let mut buf = [0u8; 1024];
@@ -481,18 +476,10 @@ fn websocket_probe_on_use() {
         Silent,
     }
     fn peer(kind: Peer) -> u16 {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-        let port = listener.local_addr().expect("addr").port();
+        let (listener, port) = listen();
         std::thread::spawn(move || {
             let (mut conn, _) = listener.accept().expect("accept");
-            let mut buf = Vec::new();
-            let (head, _) = auth::read_request(&mut conn, &mut buf, |_| false).expect("upgrade");
-            let key = head.field("sec-websocket-key").expect("key");
-            let accept = super::ws::accept_key(key.as_bytes()).expect("sha1");
-            let reply = format!(
-                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
-            );
-            conn.write_all(reply.as_bytes()).expect("101");
+            accept_ws(&mut conn);
             loop {
                 // Client frames: masked, short payloads only.
                 let mut hdr = [0u8; 6];
@@ -561,20 +548,12 @@ fn websocket_probe_on_use() {
 #[test]
 fn websocket_ping_flood_is_bounded_by_the_peer() {
     const FLOOD: usize = 16 << 20;
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-    let port = listener.local_addr().expect("addr").port();
+    let (listener, port) = listen();
     let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let flag = Arc::clone(&done);
     let peer = std::thread::spawn(move || {
         let (mut conn, _) = listener.accept().expect("accept");
-        let mut buf = Vec::new();
-        let (head, _) = auth::read_request(&mut conn, &mut buf, |_| false).expect("upgrade");
-        let key = head.field("sec-websocket-key").expect("key");
-        let accept = super::ws::accept_key(key.as_bytes()).expect("sha1");
-        let reply = format!(
-            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
-        );
-        conn.write_all(reply.as_bytes()).expect("101");
+        accept_ws(&mut conn);
         conn.set_write_timeout(Some(Duration::from_secs(1)))
             .expect("timeout");
         let batch = [0x89u8, 0].repeat(32 << 10);
@@ -611,18 +590,10 @@ fn websocket_ping_flood_is_bounded_by_the_peer() {
 /// socket fails cleanly when the peer goes away.
 #[test]
 fn websocket_frame_length_is_not_preallocated() {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-    let port = listener.local_addr().expect("addr").port();
+    let (listener, port) = listen();
     std::thread::spawn(move || {
         let (mut conn, _) = listener.accept().expect("accept");
-        let mut buf = Vec::new();
-        let (head, _) = auth::read_request(&mut conn, &mut buf, |_| false).expect("upgrade");
-        let key = head.field("sec-websocket-key").expect("key");
-        let accept = super::ws::accept_key(key.as_bytes()).expect("sha1");
-        let reply = format!(
-            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
-        );
-        conn.write_all(reply.as_bytes()).expect("101");
+        accept_ws(&mut conn);
         let mut frame = vec![0x82, 127];
         frame.extend_from_slice(&(1u64 << 62).to_be_bytes());
         frame.extend_from_slice(b"some");

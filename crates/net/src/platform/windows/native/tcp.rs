@@ -629,8 +629,7 @@ mod tests {
 
     #[test]
     fn resolves_and_connects_loopback() {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        let port = l.local_addr().expect("addr").port();
+        let (l, port) = crate::platform::windows::tests::listen();
         rt::run(async {
             let addrs = resolve("localhost", port).await.expect("resolve");
             assert!(addrs.iter().all(|a| a.port() == port), "{addrs:?}");
