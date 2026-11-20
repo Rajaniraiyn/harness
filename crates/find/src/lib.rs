@@ -353,6 +353,12 @@ fn entry(start: usize, path: &str) -> Entry {
 /// Invoke `visit(id)` for every index where `qmask & !masks[id] == 0`.
 /// On aarch64 NEON, tests 4 masks at once (`vbicq_u32` + `vminvq_u32`) so
 /// non-matching quads never touch `entries` or `paths`.
+///
+/// Intrinsics, not a portable chunked loop: this crate builds at opt-level
+/// `"s"`, where LLVM's loop and SLP vectorizers are off, so an
+/// `as_chunks::<4 | 8>()` any-match stays scalar on both arches (checked in
+/// the aarch64 asm) and measured 10–50% slower than the plain loop on x86_64
+/// (100k masks: 22–236 µs plain, 30–262 µs chunked).
 #[inline]
 fn for_each_mask_match(masks: &[u32], qmask: u32, visit: &mut impl FnMut(u32)) {
     #[cfg(all(
