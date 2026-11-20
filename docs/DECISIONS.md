@@ -86,6 +86,26 @@ SChannel TLS, SSPI Negotiate/NTLM) sits behind the non-default
 | idle handles | 366 | 163 |
 | 30k-turn soak, private / handles / threads | 6.3 MB / 370 / 7 | 4.9 MB / 231 / 11 |
 
+Under load (bench `net` group, 2026-11-20, after the Winsock idle-pool fix
+`32df7de` and WinHTTP bulk reads `5aa7bf8`; same machine and run):
+
+| Scenario | WinHTTP | Winsock |
+|---|---:|---:|
+| 64-way concurrent, req/s / CPU per req / private | 42k / 211 µs / 63 MB | 62k / 78 µs / 13 MB |
+| 64-way concurrent TLS, req/s / private | 38k / 79 MB | 55k / 16 MB |
+| sequential, CPU per req | 89 µs | 22 µs |
+| 4 MB download, MB/s (before bulk reads) | 934 | 2,017 |
+| agent turn, Mcycles / idle wakeups/s / soak B/turn | 129 / 0.89 / 672 | 81 / 0.30 / 308 |
+| agent cold first turn | 71 ms | 142 ms* |
+
+\* Winsock waits up to 100 ms for `100 Continue` before a first large upload
+to an origin that may ask for Windows credentials, and `localhost` counts as
+intranet: the bench's agent server is local. Internet origins never wait;
+a local model server (Ollama, LM Studio) would, once per origin.
+
+The WinHTTP memory under concurrency is the OS heap, not our code: a minimal
+async WinHTTP client shows the same commit growth with the segment heap.
+
 **Gates passed:** the soak (flat, no leak), replay safety (one resend rule,
 Chromium's `ShouldResendRequest`), randomized parser input, client churn,
 the live tests including real h2. See the [agent benchmark](../bench/AGENT_RESULTS.md#heap-retention)

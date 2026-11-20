@@ -66,6 +66,32 @@ become the default without rework (see DECISIONS.md §2, §4).
 | `target-cpu=native` / `x86-64-v3` | not portable; no size win |
 | bypassing `std::io::stdout` | ~3–5 KB; the panic path keeps std's stderr anyway |
 
+## Under load
+
+Idle and startup are only two columns. Every lever is also judged on the
+bench `net`, `rt` and `agent` groups: sequential, 64-way concurrent, 4 MB
+bodies, SSE, WebSocket, TLS variants, the agent turn mix and a 1,000-turn
+soak (CPU per operation, throughput, peak and steady RSS, private bytes,
+threads, tail latency).
+
+| Lever (load) | Effect | Where |
+|---|---|---|
+| WinHTTP: declared bodies read 64 KiB (TLS 32 KiB) at a time, not 8 KiB | 4 MB: +52–71% plaintext, +24% TLS throughput; CPU −45% / −32%; private −10% | `transfer.rs` (`5aa7bf8`) |
+| Winsock: 128 idle connections per origin (was 32) | 64-way concurrent 10.9k → 62k req/s, TLS 10.8k → 55k | `native/pool.rs` (`32df7de`) |
+| rt async lane on a private pool | WinHTTP 64-way concurrent 10.5k → 78k req/s | `tpool.rs` (`71f249f`) |
+
+Open, measured: WinHTTP's private memory at 64-way concurrency is 63–79 MB
+(the segment heap under async WinHTTP; Winsock 13–16 MB, legacy heap ~8 MB);
+TLS handshake rate (WinHTTP 206/s, p99 31 ms vs reqwest 1,010/s); `net` adds
+~33% CPU per sequential request over raw WinHTTP. See DECISIONS.md §3.
+
+### The Winsock stack
+
+Levers rejected for the WinHTTP build were judged on a build whose CPU is
+mostly inside WinHTTP. The Winsock stack does its own parsing, TLS framing
+and HTTP/2, so PGO, `net` at `"s"`, the nightly lane and rust-lld each need
+their own measurement there before they are ruled in or out.
+
 ## Candidates, not yet measured
 
 Bin-only linker arguments go in the root `build.rs` as
