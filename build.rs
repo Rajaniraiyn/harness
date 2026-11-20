@@ -21,6 +21,11 @@ fn main() {
         "/CETCOMPAT",
         // Delay/implicit DLL loads only from System32 (no DLL planting from cwd/PATH).
         "/DEPENDENTLOADFLAG:0x800",
+        // WinHTTP (and what it pulls in) loads on the first request, not at
+        // start: an idle REPL measured 4.43 -> 4.02 MB working set, 824 -> 712 KB
+        // private, start time unchanged; +2.5 KB for the delay-load helper.
+        "/DELAYLOAD:winhttp.dll",
+        "delayimp.lib",
     ] {
         println!("cargo:rustc-link-arg-bins={arg}");
     }
