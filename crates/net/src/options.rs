@@ -55,6 +55,33 @@ pub enum HttpVersionPref {
     Http3,
 }
 
+/// Whether a client uses networks the user asked to save data on (Apple Low
+/// Data Mode, Android Data Saver, Windows near / over its data limit).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ConstrainedNetworks {
+    /// Denied for [`qos::Qos::Background`] clients (deferrable traffic
+    /// waits for a better network, as the OSes' own background transfer
+    /// services do), allowed for every other class.
+    #[default]
+    Auto,
+    /// Always allowed.
+    Allow,
+    /// Always denied.
+    Deny,
+}
+
+/// How one request uses the client's cookie jar.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum CookiePolicy {
+    /// As the client: the jar when [`ClientOptions::use_cookies`] is on.
+    #[default]
+    Inherit,
+    /// No jar for this request: none sent, none stored.
+    Skip,
+}
+
 /// `WINHTTP_OPTION_AUTOLOGON_POLICY`: when to send default credentials.
 #[cfg(windows)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -125,7 +152,7 @@ pub struct ClientOptions {
     /// traffic (sync, prefetch, telemetry) [`qos::Qos::Background`]: it
     /// then yields the link (Windows LEDBAT socket hint, Apple
     /// `NetworkServiceTypeBackground`, Android `IDLE` request priority) and
-    /// skips data-saver networks ([`Self::allows_constrained`]).
+    /// skips data-saver networks ([`Self::constrained_networks`]).
     ///
     /// Any other class sets the backend's own transfer threads / queues to
     /// it (Apple delegate queue, Linux curl reactor, Android workers);
@@ -142,16 +169,14 @@ pub struct ClientOptions {
     pub allows_expensive: bool,
     /// Use networks the user asked to save data on: Apple Low Data Mode,
     /// Android Data Saver (unless the app is exempt), Windows near / over its
-    /// data limit. `None` = denied for [`qos::Qos::Background`] (deferrable
-    /// traffic waits for a better network, as the OSes' own background
-    /// transfer services do), allowed otherwise.
+    /// data limit. Default [`ConstrainedNetworks::Auto`].
     ///
     /// A denied request fails with [`crate::NetError::Connect`] (Apple:
     /// natively, or waits under `waits_for_connectivity`; Windows / Android:
     /// one OS query when the request starts, only while something is
     /// denied). A cost the OS cannot report counts as allowed on every
     /// backend; Linux has no cheap signal and always allows.
-    pub allows_constrained: Option<bool>,
+    pub constrained_networks: ConstrainedNetworks,
     /// Apple: wait for connectivity instead of failing (`waitsForConnectivity`).
     #[cfg(target_vendor = "apple")]
     pub waits_for_connectivity: bool,
@@ -194,7 +219,7 @@ impl Default for ClientOptions {
             accept_invalid_certs: false,
             network_qos: qos::Qos::Default,
             allows_expensive: true,
-            allows_constrained: None,
+            constrained_networks: ConstrainedNetworks::Auto,
             #[cfg(target_vendor = "apple")]
             waits_for_connectivity: false,
             #[cfg(target_vendor = "apple")]
@@ -283,7 +308,7 @@ setters!(ClientOptions {
     /// Expensive-network access.
     allows_expensive: bool,
     /// Data-saver (constrained) network access.
-    allows_constrained: bool => Some,
+    constrained_networks: ConstrainedNetworks,
 });
 
 impl ClientOptions {
@@ -311,14 +336,16 @@ impl ClientOptions {
         self
     }
 
-    /// [`Self::allows_expensive`] / [`Self::allows_constrained`] with `None` resolved.
+    /// [`Self::allows_expensive`] / [`Self::constrained_networks`] resolved.
     #[cfg(any(not(target_os = "linux"), test))]
     pub(crate) fn network_access(&self) -> NetworkAccess {
         NetworkAccess {
             expensive: self.allows_expensive,
-            constrained: self
-                .allows_constrained
-                .unwrap_or(self.network_qos != qos::Qos::Background),
+            constrained: match self.constrained_networks {
+                ConstrainedNetworks::Auto => self.network_qos != qos::Qos::Background,
+                ConstrainedNetworks::Allow => true,
+                ConstrainedNetworks::Deny => false,
+            },
         }
     }
 }
@@ -346,9 +373,7 @@ impl NetworkAccess {
     #[cfg(any(windows, target_os = "android"))]
     pub(crate) const fn deny(self, cost: NetworkAccess) -> Option<&'static str> {
         if cost.constrained && !self.constrained {
-            Some(
-                "network is constrained: data saver / near its data limit (allows_constrained = false)",
-            )
+            Some("network is constrained: data saver / near its data limit (constrained_networks)")
         } else if cost.expensive && !self.expensive {
             Some("network is expensive: metered / roaming (allows_expensive = false)")
         } else {
@@ -393,9 +418,8 @@ pub struct RequestOptions {
     pub redirects: Option<Redirects>,
     /// Deadlines; unset fields fall back to the client's.
     pub timeouts: Timeouts,
-    /// Skip the cookie jar for this request (`false` never re-enables a
-    /// client with cookies off).
-    pub skip_cookies: bool,
+    /// Cookie jar use (a request can opt out, never back in).
+    pub cookies: CookiePolicy,
 }
 
 impl RequestOptions {
@@ -411,8 +435,8 @@ setters!(RequestOptions {
     redirects: Redirects => Some,
     /// Deadlines.
     timeouts: Timeouts,
-    /// Bypass the cookie jar.
-    skip_cookies: bool,
+    /// Cookie jar use.
+    cookies: CookiePolicy,
 });
 
 impl RequestOptions {
@@ -446,7 +470,7 @@ mod tests {
         );
         let explicit = ClientOptions::default()
             .network_qos(qos::Qos::Background)
-            .allows_constrained(true)
+            .constrained_networks(ConstrainedNetworks::Allow)
             .allows_expensive(false)
             .network_access();
         assert_eq!(

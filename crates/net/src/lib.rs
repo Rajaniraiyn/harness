@@ -34,7 +34,9 @@ mod ws;
 pub use codec::{Format, Text};
 pub use error::{IoError, NetError, TimeoutPhase};
 pub use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Version};
-pub use options::{ClientOptions, HttpVersionPref, RequestOptions};
+pub use options::{
+    ClientOptions, ConstrainedNetworks, CookiePolicy, HttpVersionPref, RequestOptions,
+};
 pub use policy::{CustomProxy, ProxyOptions, ProxyScheme, ProxyUrl, Redirects, Timeouts};
 pub use reactor::BodyStream;
 pub use request::Request;
@@ -268,7 +270,7 @@ impl Client {
             body,
             redirects: req_opts.redirects.unwrap_or(opts.redirects),
             timeouts: req_opts.timeouts.or(opts.timeouts).into(),
-            use_cookies: opts.use_cookies && !req_opts.skip_cookies,
+            use_cookies: opts.use_cookies && req_opts.cookies == options::CookiePolicy::Inherit,
             #[cfg(not(target_os = "android"))]
             h3,
         })

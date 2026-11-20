@@ -33,7 +33,7 @@ let client = net::Client::builder()
     .build()?;
 #[cfg(target_vendor = "apple")]
 let client = net::Client::builder().waits_for_connectivity(true).build()?;
-let req = net::Request::get(url).options(net::RequestOptions::new().skip_cookies(true));
+let req = net::Request::get(url).options(net::RequestOptions::new().cookies(net::CookiePolicy::Skip));
 ```
 
 The backends map the shared policies to native APIs. See
@@ -90,7 +90,7 @@ Every `HttpEngine` call is in `Shim.java`, so `javac` checks it against `android
 
 - **Engines** are keyed by engine-level settings (`decompress` → Brotli, `http_version`, `alt_svc_dir`) and shared by the clients that match. An engine lives while a client that used it or a request on it does, then `HttpEngine.shutdown` runs on a short-lived thread (it may block; never under a lock, on the app's thread or on the engine's network thread). `Http1` builds an engine with HTTP/2 and QUIC off, `Http2` one with QUIC off. A storage directory belongs to the engine that uses it until that engine's shutdown returns; another engine naming it meanwhile runs memory-only.
 - **Redirects** go through the shared policy at each hop on both paths. `HttpEngine` follows natively when the next hop needs no header change, else the request is re-issued. A 3xx that is not followed arrives without its body (`HttpEngine` cannot read one).
-- **Cookies** use the app's `CookieHandler.getDefault()` when it set one, else a private `CookieManager` (`ACCEPT_ORIGINAL_SERVER`); `net` never installs or swaps the process handler. Cookies are read and stored with each hop's URL. `HttpURLConnection` applies an app-installed default handler by itself, so `skip_cookies` cannot suppress that handler on the fallback path.
+- **Cookies** use the app's `CookieHandler.getDefault()` when it set one, else a private `CookieManager` (`ACCEPT_ORIGINAL_SERVER`); `net` never installs or swaps the process handler. Cookies are read and stored with each hop's URL. `HttpURLConnection` applies an app-installed default handler by itself, so `CookiePolicy::Skip` cannot suppress that handler on the fallback path.
 - **Proxies**: `HttpEngine` has no proxy API, so `ProxyOptions::None` / `Custom` use `HttpURLConnection` (plain HTTP proxies only: an `https://` proxy fails `Client` creation with `Unsupported`; the bypass list is honored).
 - **Timeouts**: `connect` / `idle` apply on `HttpURLConnection` only; `HttpEngine` has neither knob (`total` applies everywhere).
 - **Traffic tags**: `traffic_stats_tag` goes on each `UrlRequest` (`setTrafficStatsTag`); the fallback sets and restores the worker thread's tag.
@@ -120,9 +120,9 @@ interactive traffic at `Default`.
 
 ## Data cost (metered / data saver)
 
-`allows_expensive` defaults to `true`. When `allows_constrained` is
-`None`, clients using `Qos::Background` skip constrained networks and
-other clients use them.
+`allows_expensive` defaults to `true`. With `constrained_networks` at its
+default, `ConstrainedNetworks::Auto`, clients using `Qos::Background` skip
+constrained networks and other clients use them.
 
 | OS | Expensive | Constrained | Enforcement |
 |---|---|---|---|

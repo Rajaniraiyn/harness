@@ -46,10 +46,10 @@ fn options_shared_http_version_default() {
 fn request_options_builder_portable() {
     let opts = RequestOptions::default()
         .redirects(Redirects::NONE)
-        .skip_cookies(true)
+        .cookies(net::CookiePolicy::Skip)
         .timeout(std::time::Duration::from_secs(1));
     assert_eq!(opts.redirects, Some(Redirects::NONE));
-    assert!(opts.skip_cookies);
+    assert_eq!(opts.cookies, net::CookiePolicy::Skip);
     assert_eq!(opts.timeouts.total, Some(std::time::Duration::from_secs(1)));
 }
 
