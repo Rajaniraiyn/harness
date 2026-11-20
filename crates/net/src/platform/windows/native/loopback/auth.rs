@@ -4,7 +4,6 @@
 //! proxies (`407`), with the body counted per leg.
 
 use std::io::{Read, Write};
-use std::net::TcpStream;
 use std::ptr::{null, null_mut};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -15,6 +14,7 @@ use windows_sys::Win32::Security::Credentials::SecHandle;
 
 use super::super::auth::{base64, take_token, unbase64};
 use super::super::tls::{buf, desc};
+use crate::platform::windows::tests::{Head, Wire};
 use crate::{Client, Request};
 
 /// Server side of `Negotiate` (one per connection).
@@ -106,71 +106,6 @@ struct Leg {
     authorized: bool,
 }
 
-pub(super) struct Head {
-    line: String,
-    fields: Vec<(String, String)>,
-}
-
-impl Head {
-    /// A field's value (`name` lowercase).
-    pub(super) fn field(&self, name: &str) -> Option<&str> {
-        self.fields
-            .iter()
-            .find(|f| f.0 == name)
-            .map(|f| f.1.as_str())
-    }
-}
-
-/// Read a head (and its `Content-Length` body) from `conn`. A request that
-/// expects `100 Continue` gets it first, unless `decline` says to answer
-/// without the body (`None` body: it was never sent).
-pub(super) fn read_request(
-    conn: &mut TcpStream,
-    buf: &mut Vec<u8>,
-    decline: impl Fn(&Head) -> bool,
-) -> Option<(Head, Option<Vec<u8>>)> {
-    let end = loop {
-        if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            break i + 4;
-        }
-        let mut chunk = [0u8; 4096];
-        match conn.read(&mut chunk) {
-            Ok(0) | Err(_) => return None,
-            Ok(n) => buf.extend_from_slice(&chunk[..n]),
-        }
-    };
-    let text = String::from_utf8_lossy(&buf[..end]).into_owned();
-    let mut lines = text.split("\r\n");
-    let line = lines.next().unwrap_or_default().to_owned();
-    let fields: Vec<(String, String)> = lines
-        .filter_map(|l| l.split_once(':'))
-        .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_owned()))
-        .collect();
-    let len: usize = fields
-        .iter()
-        .find(|f| f.0 == "content-length")
-        .and_then(|f| f.1.parse().ok())
-        .unwrap_or(0);
-    let head = Head { line, fields };
-    if head.field("expect") == Some("100-continue") {
-        if decline(&head) {
-            buf.drain(..end);
-            return Some((head, None));
-        }
-        conn.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").ok()?;
-    }
-    while buf.len() < end + len {
-        let mut chunk = [0u8; 4096];
-        match conn.read(&mut chunk) {
-            Ok(0) | Err(_) => return None,
-            Ok(n) => buf.extend_from_slice(&chunk[..n]),
-        }
-    }
-    let body = buf[end..end + len].to_vec();
-    buf.drain(..end + len);
-    Some((head, Some(body)))
-}
-
 /// A server that wants `Negotiate` with `status` (`407`: as a forwarding proxy)
 /// and answers `ok <request line> <body>` once authenticated, then closes
 /// the connection (so the next request starts a fresh one).
@@ -184,9 +119,9 @@ fn negotiate_server(status: u16) -> (u16, Arc<Mutex<Vec<Leg>>>) {
         ("WWW-Authenticate", "authorization")
     };
     std::thread::spawn(move || {
-        for mut conn in listener.incoming().flatten() {
+        for conn in listener.incoming().flatten() {
+            let mut conn = Wire::new(conn);
             let mut acceptor = Acceptor::new();
-            let mut buf = Vec::new();
             let token_of = |head: &Head| {
                 head.field(answer)
                     .and_then(|v| v.strip_prefix("Negotiate "))
@@ -194,9 +129,7 @@ fn negotiate_server(status: u16) -> (u16, Arc<Mutex<Vec<Leg>>>) {
             };
             // Like http.sys: an unauthenticated request is declined before
             // its body is read.
-            while let Some((head, body)) =
-                read_request(&mut conn, &mut buf, |h| token_of(h).is_none())
-            {
+            while let Some((head, body)) = conn.request(|h| token_of(h).is_none()) {
                 let token = token_of(&head);
                 // A declined body was never sent: the connection is done after the reply.
                 let owed = body.is_none();
@@ -213,7 +146,7 @@ fn negotiate_server(status: u16) -> (u16, Arc<Mutex<Vec<Leg>>>) {
                         let (accepted, out) = acceptor.step(t);
                         if accepted {
                             let text =
-                                format!("ok {} {}", head.line, String::from_utf8_lossy(&body));
+                                format!("ok {} {}", head.line(), String::from_utf8_lossy(&body));
                             format!(
                                 "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{text}",
                                 text.len()
@@ -334,18 +267,15 @@ fn connect_tunnel_with_proxy_negotiate() {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let log = Arc::clone(&seen);
     std::thread::spawn(move || {
-        let (mut conn, _) = listener.accept().expect("accept");
+        let mut conn = Wire::new(listener.accept().expect("accept").0);
         let mut acceptor = Acceptor::new();
-        let mut buf = Vec::new();
         // The tunnel, authenticated.
         loop {
-            let (head, _) = read_request(&mut conn, &mut buf, |_| false).expect("CONNECT");
-            log.lock().expect("log").push(head.line.clone());
+            let (head, _) = conn.request(|_| false).expect("CONNECT");
+            log.lock().expect("log").push(head.line().to_owned());
             let token = head
-                .fields
-                .iter()
-                .find(|f| f.0 == "proxy-authorization")
-                .and_then(|f| f.1.strip_prefix("Negotiate "))
+                .field("proxy-authorization")
+                .and_then(|v| v.strip_prefix("Negotiate "))
                 .and_then(|t| unbase64(t.as_bytes()));
             let reply = match token.map(|t| acceptor.step(t)) {
                 None => {
@@ -364,14 +294,9 @@ fn connect_tunnel_with_proxy_negotiate() {
             }
         }
         // Inside the tunnel: the upgrade, answered as the origin.
-        let (head, _) = read_request(&mut conn, &mut buf, |_| false).expect("upgrade");
-        log.lock().expect("log").push(head.line.clone());
-        let key = head
-            .fields
-            .iter()
-            .find(|f| f.0 == "sec-websocket-key")
-            .map(|f| f.1.clone())
-            .expect("key");
+        let (head, _) = conn.request(|_| false).expect("upgrade");
+        log.lock().expect("log").push(head.line().to_owned());
+        let key = head.field("sec-websocket-key").expect("key").to_owned();
         let accept = super::super::ws::accept_key(key.as_bytes()).expect("sha1");
         let reply = format!(
             "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"

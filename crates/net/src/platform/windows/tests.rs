@@ -545,44 +545,159 @@ pub(super) fn listen() -> (std::net::TcpListener, u16) {
 }
 
 /// Loopback server: every connection runs `serve` on its own thread.
-pub(super) fn loopback_server(serve: impl Fn(TcpStream) + Clone + Send + 'static) -> u16 {
+pub(super) fn loopback_server(serve: impl Fn(Wire) + Clone + Send + 'static) -> u16 {
     let (listener, port) = listen();
     std::thread::spawn(move || {
         for conn in listener.incoming().flatten() {
             let serve = serve.clone();
-            std::thread::spawn(move || serve(conn));
+            std::thread::spawn(move || serve(Wire::new(conn)));
         }
     });
     port
 }
 
-/// One request head, through its blank line (`None` if the peer went away
-/// first). Byte by byte, so nothing after the head is consumed.
-fn read_head(conn: &mut TcpStream) -> Option<String> {
-    let mut head = Vec::new();
-    let mut byte = [0u8];
-    while !head.ends_with(b"\r\n\r\n") {
-        if conn.read(&mut byte).ok()? != 1 {
-            return None;
-        }
-        head.push(byte[0]);
-    }
-    Some(String::from_utf8_lossy(&head).into_owned())
+/// The server side of one test connection, the one HTTP/1.1 request reader
+/// of every loopback server: bytes read past a request head stay buffered
+/// for the next read, so a head, its body and whatever follows (the next
+/// request, WebSocket frames) can be read in any mix.
+pub(super) struct Wire {
+    conn: TcpStream,
+    buf: Vec<u8>,
 }
 
-/// The value of header `name` in `head`.
-fn header<'h>(head: &'h str, name: &str) -> Option<&'h str> {
-    head.lines().find_map(|l| {
-        let (n, v) = l.split_once(':')?;
-        n.eq_ignore_ascii_case(name).then(|| v.trim())
-    })
+/// One request head as a test server read it (the text through the blank line).
+pub(super) struct Head(String);
+
+impl std::ops::Deref for Head {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Head {
+    /// The request line.
+    #[cfg(feature = "winsock-transport")]
+    pub(super) fn line(&self) -> &str {
+        self.0.split("\r\n").next().unwrap_or_default()
+    }
+
+    /// A field's value (`name` in any case).
+    pub(super) fn field(&self, name: &str) -> Option<&str> {
+        self.0.split("\r\n").skip(1).find_map(|l| {
+            let (n, v) = l.split_once(':')?;
+            n.trim().eq_ignore_ascii_case(name).then(|| v.trim())
+        })
+    }
+
+    /// The declared `Content-Length` (0 without one).
+    pub(super) fn len(&self) -> usize {
+        self.field("content-length")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0)
+    }
+}
+
+impl Wire {
+    pub(super) fn new(conn: TcpStream) -> Self {
+        Self {
+            conn,
+            buf: Vec::new(),
+        }
+    }
+
+    /// Buffer more bytes; `false` once the peer is gone.
+    fn fill(&mut self) -> bool {
+        let mut chunk = [0u8; 4096];
+        match self.conn.read(&mut chunk) {
+            Ok(0) | Err(_) => false,
+            Ok(n) => {
+                self.buf.extend_from_slice(&chunk[..n]);
+                true
+            }
+        }
+    }
+
+    /// The next request head (`None` if the peer went away first).
+    pub(super) fn head(&mut self) -> Option<Head> {
+        let end = loop {
+            if let Some(i) = self.buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break i + 4;
+            }
+            if !self.fill() {
+                return None;
+            }
+        };
+        let text = String::from_utf8_lossy(&self.buf[..end]).into_owned();
+        self.buf.drain(..end);
+        Some(Head(text))
+    }
+
+    /// The `Content-Length` body of `head` (`None` if it was cut short).
+    pub(super) fn body(&mut self, head: &Head) -> Option<Vec<u8>> {
+        let len = head.len();
+        while self.buf.len() < len {
+            if !self.fill() {
+                return None;
+            }
+        }
+        Some(self.buf.drain(..len).collect())
+    }
+
+    /// The socket, for its options.
+    #[cfg(feature = "winsock-transport")]
+    pub(super) fn stream(&self) -> &TcpStream {
+        &self.conn
+    }
+
+    /// A request and its body. One that expects `100 Continue` gets it
+    /// first, unless `decline` says to answer without the body (`None` body:
+    /// it was never sent).
+    #[cfg(feature = "winsock-transport")]
+    pub(super) fn request(
+        &mut self,
+        decline: impl Fn(&Head) -> bool,
+    ) -> Option<(Head, Option<Vec<u8>>)> {
+        let head = self.head()?;
+        if head.field("expect") == Some("100-continue") {
+            if decline(&head) {
+                return Some((head, None));
+            }
+            self.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").ok()?;
+        }
+        let body = self.body(&head)?;
+        Some((head, Some(body)))
+    }
+}
+
+impl Read for Wire {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        if self.buf.is_empty() {
+            return self.conn.read(out);
+        }
+        let n = out.len().min(self.buf.len());
+        out[..n].copy_from_slice(&self.buf[..n]);
+        self.buf.drain(..n);
+        Ok(n)
+    }
+}
+
+impl Write for Wire {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.conn.write(data)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.conn.flush()
+    }
 }
 
 /// Read a WebSocket upgrade request from `conn` and accept it (`101`);
 /// nothing after the request head is consumed.
-pub(super) fn accept_ws(conn: &mut TcpStream) {
-    let head = read_head(conn).expect("upgrade");
-    let accept = ws_accept(header(&head, "sec-websocket-key").expect("key"));
+pub(super) fn accept_ws(conn: &mut Wire) {
+    let head = conn.head().expect("upgrade");
+    let accept = ws_accept(head.field("sec-websocket-key").expect("key"));
     write!(
         conn,
         "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
@@ -754,7 +869,7 @@ fn script_server(script: &'static [Step]) -> (u16, Arc<Seen>) {
     let s = Arc::clone(&seen);
     let port = loopback_server(move |mut conn| {
         let t0 = Instant::now();
-        if read_head(&mut conn).is_none() {
+        if conn.head().is_none() {
             return;
         }
         s.requests.fetch_add(1, Ordering::SeqCst);
@@ -900,7 +1015,7 @@ fn loopback_declared_body_reads_in_bulk() {
     let _g = serial();
     let c = loopback();
     let port = loopback_server(move |mut conn| {
-        while let Some(head) = read_head(&mut conn) {
+        while let Some(head) = conn.head() {
             let (len, send) = if head.contains("/short") {
                 (1 << 20, 300_000)
             } else {
@@ -1228,7 +1343,7 @@ fn idle_timeout_is_precise() {
     }
     // A body trickling one byte per 200 ms makes progress: never idle.
     let port = loopback_server(|mut conn| {
-        if read_head(&mut conn).is_some() {
+        if conn.head().is_some() {
             let _ = conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\n");
             for _ in 0..8 {
                 std::thread::sleep(Duration::from_millis(200));
@@ -1258,21 +1373,6 @@ enum Close {
     AfterSecond,
 }
 
-/// Read a request's `Content-Length` body; `true` if it all arrived.
-fn read_body(conn: &mut TcpStream, head: &str) -> bool {
-    let len: u64 = head
-        .lines()
-        .find_map(|l| {
-            l.to_ascii_lowercase()
-                .strip_prefix("content-length:")?
-                .trim()
-                .parse()
-                .ok()
-        })
-        .unwrap_or(0);
-    std::io::copy(&mut conn.take(len), &mut std::io::sink()).is_ok_and(|n| n == len)
-}
-
 /// Loopback server logging `METHOD path` of every request it processed
 /// (read whole) or, for [`Close::MidUpload`], started reading.
 fn closing_server(close: Close) -> (u16, Arc<Mutex<Vec<String>>>) {
@@ -1280,7 +1380,7 @@ fn closing_server(close: Close) -> (u16, Arc<Mutex<Vec<String>>>) {
     let seen = Arc::clone(&log);
     let port = loopback_server(move |mut conn| {
         let line = |head: &str| head.split(' ').take(2).collect::<Vec<_>>().join(" ");
-        let Some(head) = read_head(&mut conn) else {
+        let Some(head) = conn.head() else {
             return;
         };
         if matches!(close, Close::MidUpload) {
@@ -1288,7 +1388,7 @@ fn closing_server(close: Close) -> (u16, Arc<Mutex<Vec<String>>>) {
             let _ = conn.read(&mut [0u8; 1024]);
             return;
         }
-        if !read_body(&mut conn, &head) {
+        if conn.body(&head).is_none() {
             return;
         }
         crate::util::lock(&seen).push(line(&head));
@@ -1296,8 +1396,8 @@ fn closing_server(close: Close) -> (u16, Arc<Mutex<Vec<String>>>) {
         match close {
             Close::Stale(ms) => std::thread::sleep(Duration::from_millis(ms)),
             Close::AfterSecond => {
-                if let Some(head) = read_head(&mut conn)
-                    && read_body(&mut conn, &head)
+                if let Some(head) = conn.head()
+                    && conn.body(&head).is_some()
                 {
                     crate::util::lock(&seen).push(line(&head));
                 }
@@ -1439,7 +1539,7 @@ fn connect_deadline_until_the_head_is_written() {
     assert!(took < Duration::from_millis(1_500), "{took:?}");
 
     let slow = loopback_server(|mut conn| {
-        if read_head(&mut conn).is_some() {
+        if conn.head().is_some() {
             std::thread::sleep(Duration::from_millis(1_200));
             let _ = conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
         }

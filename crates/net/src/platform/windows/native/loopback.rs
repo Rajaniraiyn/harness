@@ -2,12 +2,11 @@
 //! timeouts and cancellation through the public `Client` API.
 
 use std::io::{Read, Write};
-use std::net::TcpStream;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use crate::platform::windows::tests::{accept_ws, listen, loopback_server};
+use crate::platform::windows::tests::{Wire, accept_ws, listen, loopback_server};
 use crate::{Client, NetError, Request, TimeoutPhase};
 
 mod auth;
@@ -34,43 +33,16 @@ pub(super) fn server(handler: Handler) -> (u16, Arc<AtomicUsize>) {
     (port, accepts)
 }
 
-fn serve(mut conn: TcpStream, handler: &Handler) {
-    let mut buf = Vec::new();
-    loop {
-        let end = loop {
-            if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                break i + 4;
-            }
-            let mut chunk = [0u8; 4096];
-            match conn.read(&mut chunk) {
-                Ok(0) | Err(_) => return,
-                Ok(n) => buf.extend_from_slice(&chunk[..n]),
-            }
-        };
-        let head = String::from_utf8_lossy(&buf[..end]).into_owned();
-        let len: usize = head
-            .lines()
-            .find_map(|l| {
-                let (k, v) = l.split_once(':')?;
-                k.eq_ignore_ascii_case("content-length")
-                    .then(|| v.trim().parse().ok())?
-            })
-            .unwrap_or(0);
-        while buf.len() < end + len {
-            let mut chunk = [0u8; 4096];
-            match conn.read(&mut chunk) {
-                Ok(0) | Err(_) => return,
-                Ok(n) => buf.extend_from_slice(&chunk[..n]),
-            }
-        }
+fn serve(mut conn: Wire, handler: &Handler) {
+    while let Some(head) = conn.head() {
+        let Some(body) = conn.body(&head) else { return };
         let mut parts = head.split(' ');
         let seen = Seen {
             method: parts.next().unwrap_or("").to_owned(),
             path: parts.next().unwrap_or("").to_owned(),
-            body: buf[end..end + len].to_vec(),
-            head: head.clone(),
+            body,
+            head: head.to_string(),
         };
-        buf.drain(..end + len);
         let resp = handler(&seen);
         if conn.write_all(&resp).is_err() {
             return;
@@ -381,7 +353,7 @@ fn streams_big_body_with_backpressure_and_cancel() {
 fn parked_connection_closed_by_server_is_evicted() {
     let (listener, port) = listen();
     std::thread::spawn(move || {
-        let (mut conn, _) = listener.accept().expect("accept");
+        let mut conn = Wire::new(listener.accept().expect("accept").0);
         let mut buf = [0u8; 1024];
         let _ = conn.read(&mut buf);
         conn.write_all(&ok("x")).expect("write");
@@ -478,7 +450,7 @@ fn websocket_probe_on_use() {
     fn peer(kind: Peer) -> u16 {
         let (listener, port) = listen();
         std::thread::spawn(move || {
-            let (mut conn, _) = listener.accept().expect("accept");
+            let mut conn = Wire::new(listener.accept().expect("accept").0);
             accept_ws(&mut conn);
             loop {
                 // Client frames: masked, short payloads only.
@@ -552,9 +524,10 @@ fn websocket_ping_flood_is_bounded_by_the_peer() {
     let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let flag = Arc::clone(&done);
     let peer = std::thread::spawn(move || {
-        let (mut conn, _) = listener.accept().expect("accept");
+        let mut conn = Wire::new(listener.accept().expect("accept").0);
         accept_ws(&mut conn);
-        conn.set_write_timeout(Some(Duration::from_secs(1)))
+        conn.stream()
+            .set_write_timeout(Some(Duration::from_secs(1)))
             .expect("timeout");
         let batch = [0x89u8, 0].repeat(32 << 10);
         let mut sent = 0;
@@ -592,7 +565,7 @@ fn websocket_ping_flood_is_bounded_by_the_peer() {
 fn websocket_frame_length_is_not_preallocated() {
     let (listener, port) = listen();
     std::thread::spawn(move || {
-        let (mut conn, _) = listener.accept().expect("accept");
+        let mut conn = Wire::new(listener.accept().expect("accept").0);
         accept_ws(&mut conn);
         let mut frame = vec![0x82, 127];
         frame.extend_from_slice(&(1u64 << 62).to_be_bytes());
