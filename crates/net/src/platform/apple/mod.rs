@@ -14,8 +14,8 @@
 //! through Alt-Svc under `Http2`.
 //!
 //! Ownership at the Foundation boundary lives in [`bridge`]: `Retained` for
-//! ObjC objects, NoCopy `Bytes`→`NSData`/`NSString`, and pool-scoped UTF-8
-//! views — so call sites do not hand-roll deallocators or `to_string()`.
+//! Objective-C objects, `NoCopy` `Bytes`→`NSData`/`NSString`, and pool-scoped
+//! UTF-8 views — so call sites do not hand-roll deallocators or `to_string()`.
 
 mod bridge;
 
