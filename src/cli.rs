@@ -277,6 +277,55 @@ mod tests {
         }
     }
 
+    /// xorshift64: deterministic, so a failure names a reproducible input.
+    fn rng(mut s: u64) -> impl FnMut() -> u64 {
+        move || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        }
+    }
+
+    /// Any argv parses to a command or a usage stop without panicking, and
+    /// a parsed ping always has its URL.
+    #[test]
+    fn any_argv_parses_or_stops() {
+        const ARGS: &[&str] = &[
+            "ping", "help", "-m", "--model", "--model=x", "-h", "--help", "-V", "-c", "-c4", "--count",
+            "--count=0", "-i", "-i0.5", "--interval", "-W", "--timeout=.25", "-X", "--method",
+            "HEAD", "--", "-", "--modle", "--x=", "1", "99999999999999999999", "1e3", "https://h/",
+            "\u{e9}", "",
+        ];
+        let mut rnd = rng(0x9e37_79b9_7f4a_7c15);
+        for _ in 0..20_000 {
+            let argv: Vec<&str> =
+                (0..rnd() % 7).map(|_| ARGS[(rnd() % ARGS.len() as u64) as usize]).collect();
+            if let Ok(Cli::Ping(ping)) = root(&mut Parser::from_args(&argv)) {
+                assert!(!ping.url.is_empty() || argv.contains(&""), "{argv:?}");
+            }
+        }
+    }
+
+    /// What `seconds` accepts prints back (`secs.nanos`) to the same value,
+    /// and every plain digit string up to `u64::MAX` is accepted.
+    #[test]
+    fn seconds_round_trip() {
+        let mut rnd = rng(0x2545_f491_4f6c_dd1d);
+        for _ in 0..20_000 {
+            let s: String = (0..rnd() % 24)
+                .map(|_| b"0123456789.-+e "[(rnd() % 15) as usize] as char)
+                .collect();
+            if let Some(d) = seconds(&s) {
+                let back = format!("{}.{:09}", d.as_secs(), d.subsec_nanos());
+                assert_eq!(seconds(&back), Some(d), "{s:?}");
+            }
+            if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) {
+                assert_eq!(seconds(&s).is_some(), s.parse::<u64>().is_ok(), "{s:?}");
+            }
+        }
+    }
+
     #[test]
     fn typos_get_the_nearest_flag() {
         assert_eq!(distance("modle", "model"), 1, "swap is one edit");

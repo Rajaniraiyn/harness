@@ -579,6 +579,72 @@ mod tests {
         assert_eq!(p(b"h3=\":99999\""), Advert::Invalid);
     }
 
+    /// Arbitrary field values and store files never panic; an `H3` verdict
+    /// always names `h3` on the origin's own port, and a loaded store keeps
+    /// one entry per origin, bounded like a learned one.
+    #[test]
+    fn parse_and_load_are_total() {
+        const TOKENS: &[&[u8]] = &[
+            b"h3",
+            b"h3-29",
+            b"h2",
+            b"=",
+            b"\"",
+            b":",
+            b"443",
+            b"8443",
+            b"99999",
+            b";",
+            b",",
+            b" ",
+            b"ma",
+            b"=60",
+            b"persist=1",
+            b"clear",
+            b"a.example",
+            b"[::1]",
+            b"\xff",
+            b"https://",
+            b"\n",
+            b"18446744073709551615",
+        ];
+        let mut s = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rnd = move || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        let dir = std::env::temp_dir().join(format!("net-altsvc-fuzz-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(FILE);
+        for i in 0..20_000 {
+            let raw: Vec<u8> = (0..rnd() % 12)
+                .flat_map(|_| {
+                    TOKENS[(rnd() % TOKENS.len() as u64) as usize]
+                        .iter()
+                        .copied()
+                })
+                .collect();
+            if let Advert::H3(_) = parse(&raw, "a.example", 443) {
+                let text = String::from_utf8_lossy(&raw);
+                assert!(text.contains("h3=") && text.contains(":443"), "{text:?}");
+            }
+            if i % 20 == 0 {
+                std::fs::write(&file, &raw).unwrap();
+                let entries = load(&file);
+                assert!(entries.len() <= CAPACITY, "bounded");
+                for (n, (o, _)) in entries.iter().enumerate() {
+                    assert!(
+                        !entries[..n].iter().any(|(p, _)| p == o),
+                        "one entry per origin"
+                    );
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn h3_headers(v: &'static str) -> HeaderMap {
         let mut h = HeaderMap::new();
         h.insert(http::header::ALT_SVC, http::HeaderValue::from_static(v));
