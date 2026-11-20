@@ -35,7 +35,7 @@ use objc2::{AnyThread, DefinedClass, define_class, msg_send};
 use objc2_foundation::{
     NSData, NSDictionary, NSError, NSHTTPURLResponse, NSMutableDictionary, NSMutableURLRequest,
     NSNumber, NSObject, NSObjectProtocol, NSOperationQueue, NSQualityOfService, NSRange, NSString,
-    NSURL, NSURLAuthenticationChallenge, NSURLCredential, NSURLRequest, NSURLRequestCachePolicy,
+    NSURLAuthenticationChallenge, NSURLCredential, NSURLRequest, NSURLRequestCachePolicy,
     NSURLRequestNetworkServiceType, NSURLResponse, NSURLSession,
     NSURLSessionAuthChallengeDisposition, NSURLSessionConfiguration, NSURLSessionDataDelegate,
     NSURLSessionDataTask, NSURLSessionDelegate, NSURLSessionResponseDisposition, NSURLSessionTask,
@@ -44,7 +44,10 @@ use objc2_foundation::{
     NSURLSessionWebSocketTask, ns_string,
 };
 
-use self::bridge::{IntoNsData, IntoNsString, NsUtf8, bytes_from_nsdata};
+use self::bridge::{
+    IntoNsData, IntoNsString, NsUtf8, Utf8Bytes, bytes_from_nsdata, bytes_from_ptr, nsstring_from_str,
+    nsurl_from_str, opt_ref,
+};
 use super::Prepared;
 
 /// An unset timeout means "no limit" on every backend: replaces NSURLSession's
@@ -304,12 +307,7 @@ define_class!(
                              _stop: NonNull<objc2::runtime::Bool>| {
                                 if range.length > 0 {
                                     // SAFETY: Foundation passes a valid contiguous slice for `range.length`.
-                                    let slice = unsafe {
-                                        std::slice::from_raw_parts(
-                                            bytes.as_ptr().cast::<u8>(),
-                                            range.length,
-                                        )
-                                    };
+                                    let slice = unsafe { bytes_from_ptr(bytes, range.length) };
                                     pending.tx.push(slice);
                                 }
                             },
@@ -373,7 +371,7 @@ fn redirect_request(
             if let Some(m) = static_method(&method) {
                 next.setHTTPMethod(m);
             } else {
-                next.setHTTPMethod(&NSString::from_str(method.as_str()));
+                next.setHTTPMethod(&nsstring_from_str(method.as_str()));
             }
             if drop_body {
                 next.setHTTPBody(None);
@@ -383,7 +381,7 @@ fn redirect_request(
                 .iter()
                 .filter(|_| strip_credentials);
             for name in body.chain(credentials) {
-                next.setValue_forHTTPHeaderField(None, &NSString::from_str(name.as_str()));
+                next.setValue_forHTTPHeaderField(None, &nsstring_from_str(name.as_str()));
             }
             *hop = Hop {
                 count: hop.count + 1,
@@ -511,14 +509,14 @@ impl PlatformClient {
         req: &Prepared,
         body: Option<Bytes>,
     ) -> Result<Retained<NSMutableURLRequest>, NetError> {
-        let url = NSURL::URLWithString(&NSString::from_str(&req.url))
+        let url = nsurl_from_str(&req.url)
             .ok_or_else(|| NetError::Invalid(format!("invalid url: {}", req.url)))?;
         let ns_req = NSMutableURLRequest::requestWithURL(&url);
         if req.method != Method::GET {
             if let Some(m) = static_method(&req.method) {
                 ns_req.setHTTPMethod(m);
             } else {
-                ns_req.setHTTPMethod(&NSString::from_str(req.method.as_str()));
+                ns_req.setHTTPMethod(&nsstring_from_str(req.method.as_str()));
             }
         }
         if !req.use_cookies {
@@ -567,8 +565,8 @@ impl PlatformClient {
                     first_str
                 };
                 ns_req.setValue_forHTTPHeaderField(
-                    Some(&NSString::from_str(val_str)),
-                    &NSString::from_str(name.as_str()),
+                    Some(&nsstring_from_str(val_str)),
+                    &nsstring_from_str(name.as_str()),
                 );
             }
         }
@@ -684,9 +682,11 @@ impl PlatformWebSocket {
             let ns_msg = match message {
                 // Text frames require `NSString`; move owned UTF-8 into a NoCopy
                 // string (single call site — keep this off the general path).
+                // Text frames require `NSString`; core already validated UTF-8.
                 WsMessage::Text(bytes) => NSURLSessionWebSocketMessage::initWithString(
                     NSURLSessionWebSocketMessage::alloc(),
-                    &bytes.into_nsstring(),
+                    // SAFETY: `WsMessage::Text` is UTF-8 by construction in the core.
+                    &unsafe { Utf8Bytes::from_utf8_unchecked(bytes) }.into_nsstring(),
                 ),
                 WsMessage::Binary(bytes) => NSURLSessionWebSocketMessage::initWithData(
                     NSURLSessionWebSocketMessage::alloc(),
@@ -703,9 +703,7 @@ impl PlatformWebSocket {
                 autoreleasepool(|_| {
                     rt::os_callback(|| {
                         // SAFETY: Foundation passes null or a valid NSError for this call.
-                        tx.complete(
-                            unsafe { err.as_ref() }.map_or(Ok(()), |e| Err(map_ns_error(e))),
-                        );
+                        tx.complete(unsafe { opt_ref(err) }.map_or(Ok(()), |e| Err(map_ns_error(e))));
                     });
                 });
             });
@@ -726,9 +724,9 @@ impl PlatformWebSocket {
                 move |msg: *mut NSURLSessionWebSocketMessage, err: *mut NSError| {
                     autoreleasepool(|pool| {
                         // SAFETY: Foundation passes null or valid objects for this call.
-                        let msg = unsafe { msg.as_ref() };
+                        let msg = unsafe { opt_ref(msg) };
                         // SAFETY: as above.
-                        let err = unsafe { err.as_ref() };
+                        let err = unsafe { opt_ref(err) };
                         rt::os_callback(|| {
                             tx.complete(match (msg, err) {
                                 (_, Some(e)) => Err(map_ns_error(e)),
@@ -865,11 +863,7 @@ fn map_ns_error(err: &NSError) -> NetError {
         -1007 => NetError::TooManyRedirects,
         _ => {
             // Only arms that surface a message pay for the UTF-8 view.
-            let desc = autoreleasepool(|pool| {
-                let s = err.localizedDescription();
-                // SAFETY: `s` is an immutable `NSString` held for this pool.
-                unsafe { s.utf8(pool) }.to_owned()
-            });
+            let desc = err.localizedDescription().to_owned_string();
             match code {
                 -1003 | -1006 => NetError::Dns(desc),
                 -1206..=-1200 => NetError::Tls(desc),
@@ -929,13 +923,13 @@ fn apply_proxy(config: &NSURLSessionConfiguration, proxy: &ProxyOptions) {
         for (url, enable, host, port) in entries {
             if let Some(url) = url {
                 dict.insert(enable, &NSNumber::numberWithBool(true));
-                dict.insert(host, &NSString::from_str(&url.host));
+                dict.insert(host, &*nsstring_from_str(&url.host));
                 dict.insert(port, &NSNumber::numberWithInt(i32::from(url.port)));
             }
         }
         if !c.bypass.is_empty() {
             let parts: Vec<Retained<NSString>> =
-                c.bypass.iter().map(|b| NSString::from_str(b)).collect();
+                c.bypass.iter().map(|b| nsstring_from_str(b)).collect();
             let refs: Vec<&NSString> = parts.iter().map(|s| &**s).collect();
             dict.insert(
                 ns_string!("ExceptionsList"),
