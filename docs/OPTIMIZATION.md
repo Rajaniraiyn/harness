@@ -112,7 +112,7 @@ and HTTP/2, so each lever is measured again there (`--features winsock`;
 | build-min (nightly) | 673 KB | 4 MB −7%, rest flat: pure win where nightly is allowed |
 | build-min + PGO | 733 KB | seq −7%, 4 MB −18%, find −20%, rest flat |
 
-Still to measure on Winsock: rust-lld (−1 KB on WinHTTP).
+rust-lld on Winsock (2026-11-21): 787,968 → 785,920 bytes (−2 KB: .rdata −2.2 KB, .text −211 B), same imports, delay-loads and manifest. Not adopted: still a toolchain switch for 0.26% (−1 KB on WinHTTP).
 
 ## Candidates, not yet measured
 
