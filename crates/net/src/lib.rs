@@ -142,12 +142,6 @@ impl Client {
         })
     }
 
-    /// Options this client was built with.
-    #[inline]
-    pub fn options(&self) -> &ClientOptions {
-        &self.inner.options
-    }
-
     /// Perform an HTTP request; the body streams via [`Response::body`].
     ///
     /// Resolves once the final status + headers arrive. Dropping the future

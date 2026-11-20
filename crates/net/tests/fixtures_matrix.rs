@@ -4,10 +4,7 @@
 //! not in `net`).
 
 use bytes::Bytes;
-use net::{
-    ClientOptions, Decode, Encode, HttpVersionPref, NetError, ProxyOptions, Redirects, Request,
-    RequestOptions, SseDecoder, Text, WsMessage, parse_sse_bytes,
-};
+use net::{Decode, Encode, NetError, Request, SseDecoder, Text, WsMessage, parse_sse_bytes};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
@@ -38,23 +35,6 @@ struct Msg {
     body: String,
 }
 
-#[test]
-fn options_shared_http_version_default() {
-    let opts = ClientOptions::default();
-    assert_eq!(opts.http_version, HttpVersionPref::Auto);
-    assert!(matches!(opts.proxy, ProxyOptions::System));
-}
-
-#[test]
-fn request_options_builder_portable() {
-    let opts = RequestOptions::default()
-        .redirects(Redirects::NONE)
-        .cookies(net::CookiePolicy::Skip)
-        .timeout(std::time::Duration::from_secs(1));
-    assert_eq!(opts.redirects, Some(Redirects::NONE));
-    assert_eq!(opts.cookies, net::CookiePolicy::Skip);
-    assert_eq!(opts.timeouts.total, Some(std::time::Duration::from_secs(1)));
-}
 
 #[test]
 fn sse_fixture_matrix() {

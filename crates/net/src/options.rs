@@ -96,9 +96,12 @@ pub enum Autologon {
     Always,
 }
 
-/// Session-level options shared by every request on a [`crate::Client`].
+/// Session-level options shared by every request on a [`crate::Client`],
+/// and the builder that creates it ([`crate::Client::builder`] …
+/// [`Self::build`]). Each option is set through its setter, which documents
+/// it; OS-only options through the `ClientOptionsExt` trait of `net::windows`,
+/// `net::apple` or `net::android`.
 #[derive(Debug, Clone)]
-#[non_exhaustive]
 #[cfg_attr(
     any(target_vendor = "apple", test, net_test_tls),
     expect(
@@ -107,97 +110,35 @@ pub enum Autologon {
     )
 )]
 pub struct ClientOptions {
-    /// Prefix for request URLs without a scheme.
-    pub base_url: Option<String>,
-    /// `User-Agent` (default `net/<version>`); a request header overrides it.
-    pub user_agent: Option<String>,
-    /// Sent unless the request sets the same header.
-    pub default_headers: Vec<(String, String)>,
-    /// Proxy selection.
-    pub proxy: ProxyOptions,
-    /// OS cookie jar: `NSHTTPCookieStorage`, WinHTTP session cookies, curl
-    /// in-memory engine, `java.net.CookieManager`.
-    pub use_cookies: bool,
-    /// Redirect policy (a request may override it).
-    pub redirects: Redirects,
-    /// Deadlines (a request may override each field).
-    pub timeouts: Timeouts,
-    /// Ask for compressed bodies and decode them natively. Decoded responses
-    /// have `Content-Encoding` / `Content-Length` removed.
-    pub decompress: bool,
-    /// Preferred HTTP version.
-    pub http_version: HttpVersionPref,
-    /// Persist learned HTTP/3 support across runs in this directory (a
-    /// relative path is under the per-user cache: `%LOCALAPPDATA%`,
-    /// `$XDG_CACHE_HOME` / `~/.cache`, Android `Context.getCacheDir()`).
-    /// Windows / Linux: `alt-svc.txt`, read in the background from client
-    /// creation and written in the background when the client drops. Android: `HttpEngine` storage (QUIC server info).
-    /// Apple: unused (`CFNetwork` keeps its own). `None` = memory only.
-    pub alt_svc_dir: Option<PathBuf>,
-    /// Concurrent connections per host (`None` = OS default).
-    pub max_connections_per_host: Option<NonZeroUsize>,
-    /// Largest WebSocket message `recv` assembles (default 16 MiB); a bigger
-    /// one fails the socket with [`crate::NetError::BodyLimit`] (close 1009)
-    /// before the receive buffer grows past it.
-    pub max_ws_message: u64,
-    /// Accept any server certificate. Exists only in this crate's tests
-    /// and builds with `--cfg net_test_tls` (local self-signed servers):
-    /// shipping builds cannot turn verification off.
+    pub(crate) base_url: Option<String>,
+    pub(crate) user_agent: Option<String>,
+    pub(crate) default_headers: Vec<(String, String)>,
+    pub(crate) proxy: ProxyOptions,
+    pub(crate) use_cookies: bool,
+    pub(crate) redirects: Redirects,
+    pub(crate) timeouts: Timeouts,
+    pub(crate) decompress: bool,
+    pub(crate) http_version: HttpVersionPref,
+    pub(crate) alt_svc_dir: Option<PathBuf>,
+    pub(crate) max_connections_per_host: Option<NonZeroUsize>,
+    pub(crate) max_ws_message: u64,
     #[cfg(any(test, net_test_tls))]
-    pub accept_invalid_certs: bool,
-    /// Scheduling intent of this client's transfers. The default,
-    /// [`qos::Qos::Default`], adds none: transfers run at the class of
-    /// whatever drives them (the calling thread / `rt` runtime), so an
-    /// interactive stream is never demoted by `net`. Mark deferrable
-    /// traffic (sync, prefetch, telemetry) [`qos::Qos::Background`]: it
-    /// then yields the link (Windows LEDBAT socket hint, Apple
-    /// `NetworkServiceTypeBackground`, Android `IDLE` request priority) and
-    /// skips data-saver networks ([`Self::constrained_networks`]).
-    ///
-    /// Any other class sets the backend's own transfer threads / queues to
-    /// it (Apple delegate queue, Linux curl reactor, Android workers);
-    /// `UserInitiated` and above also raise the request priority (Apple
-    /// `ResponsiveData`, Android `HIGHEST`). Windows owns no transfer
-    /// thread: the work runs on `rt` (Winsock) or as `rt` wakeups from
-    /// `WinHTTP` callbacks, so CPU class there is the runtime's own.
-    /// Under `Default` a backend thread is created by, and inherits the
-    /// class of, the thread that starts its first transfer.
-    pub network_qos: qos::Qos,
-    /// Use networks the OS reports as expensive: Apple cellular / personal
-    /// hotspot, Windows metered (fixed / variable cost) or roaming, Android
-    /// metered. Default `true` (every OS's default).
-    pub allows_expensive: bool,
-    /// Use networks the user asked to save data on: Apple Low Data Mode,
-    /// Android Data Saver (unless the app is exempt), Windows near / over its
-    /// data limit. Default [`ConstrainedNetworks::Auto`].
-    ///
-    /// A denied request fails with [`crate::NetError::Connect`] (Apple:
-    /// natively, or waits under `waits_for_connectivity`; Windows / Android:
-    /// one OS query when the request starts, only while something is
-    /// denied). A cost the OS cannot report counts as allowed on every
-    /// backend; Linux has no cheap signal and always allows.
-    pub constrained_networks: ConstrainedNetworks,
-    /// Apple: wait for connectivity instead of failing (`waitsForConnectivity`).
+    pub(crate) accept_invalid_certs: bool,
+    pub(crate) network_qos: qos::Qos,
+    pub(crate) allows_expensive: bool,
+    pub(crate) constrained_networks: ConstrainedNetworks,
     #[cfg(target_vendor = "apple")]
-    pub waits_for_connectivity: bool,
-    /// Apple: allow cellular interfaces at all (`allowsCellularAccess`).
-    /// Finer than the portable [`Self::allows_expensive`], which also
-    /// covers personal hotspots and is the knob to prefer.
+    pub(crate) waits_for_connectivity: bool,
     #[cfg(target_vendor = "apple")]
-    pub allows_cellular: bool,
-    /// Apple: use the shared `NSURLCache` (off = ephemeral session, no cache).
+    pub(crate) allows_cellular: bool,
     #[cfg(target_vendor = "apple")]
-    pub url_cache: bool,
-    /// iOS: Multipath TCP handover between Wi-Fi and cellular (needs the
-    /// Multipath entitlement; off by default).
+    pub(crate) url_cache: bool,
     #[cfg(target_os = "ios")]
-    pub multipath_handover: bool,
-    /// Windows: default-credential policy.
+    pub(crate) multipath_handover: bool,
     #[cfg(windows)]
-    pub autologon: Autologon,
-    /// Android: `TrafficStats` tag for this client's sockets.
+    pub(crate) autologon: Autologon,
     #[cfg(target_os = "android")]
-    pub traffic_stats_tag: Option<i32>,
+    pub(crate) traffic_stats_tag: Option<i32>,
 }
 
 impl Default for ClientOptions {
@@ -243,7 +184,8 @@ impl ClientOptions {
         Self::default()
     }
 
-    /// Add a default header (validated by [`Self::build`]).
+    /// Add a header sent unless the request sets the same one (validated
+    /// by [`Self::build`]).
     #[inline]
     #[must_use]
     pub fn default_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
@@ -251,7 +193,7 @@ impl ClientOptions {
         self
     }
 
-    /// Prefix for scheme-less request URLs.
+    /// Prefix for request URLs without a scheme (must be absolute).
     #[inline]
     #[must_use]
     pub fn base_url(mut self, url: impl Into<String>) -> Self {
@@ -259,7 +201,13 @@ impl ClientOptions {
         self
     }
 
-    /// Persist learned HTTP/3 support (see [`Self::alt_svc_dir`]).
+    /// Persist learned HTTP/3 support across runs in this directory (a
+    /// relative path is under the per-user cache: `%LOCALAPPDATA%`,
+    /// `$XDG_CACHE_HOME` / `~/.cache`, Android `Context.getCacheDir()`).
+    /// Windows / Linux: `alt-svc.txt`, read in the background from client
+    /// creation and written in the background when the client drops.
+    /// Android: `HttpEngine` storage (QUIC server info). Apple: unused
+    /// (`CFNetwork` keeps its own). Unset = memory only.
     #[inline]
     #[must_use]
     pub fn alt_svc_dir(mut self, dir: impl Into<PathBuf>) -> Self {
@@ -267,7 +215,7 @@ impl ClientOptions {
         self
     }
 
-    /// `User-Agent` header.
+    /// `User-Agent` (default `net/<version>`); a request header overrides it.
     #[inline]
     #[must_use]
     pub fn user_agent(mut self, ua: impl Into<String>) -> Self {
@@ -287,27 +235,57 @@ impl ClientOptions {
 }
 
 setters!(ClientOptions {
-    /// Proxy selection.
+    /// Proxy selection (default [`ProxyOptions::System`]).
     proxy: ProxyOptions,
-    /// OS cookie jar on / off.
+    /// OS cookie jar (default on): `NSHTTPCookieStorage`, WinHTTP session
+    /// cookies, curl in-memory engine, `java.net.CookieManager`.
     use_cookies: bool,
-    /// Redirect policy.
+    /// Redirect policy (a request may override it).
     redirects: Redirects,
-    /// All deadlines at once.
+    /// All deadlines at once (a request may override each field).
     timeouts: Timeouts,
-    /// Native decompression.
+    /// Ask for compressed bodies and decode them natively (default on).
+    /// Decoded responses have `Content-Encoding` / `Content-Length` removed.
     decompress: bool,
     /// Preferred HTTP version.
     http_version: HttpVersionPref,
-    /// Connections per host.
+    /// Concurrent connections per host (unset = OS default).
     max_connections_per_host: NonZeroUsize => Some,
-    /// WebSocket message cap.
+    /// Largest WebSocket message `recv` assembles (default 16 MiB); a bigger
+    /// one fails the socket with [`crate::NetError::BodyLimit`] (close 1009)
+    /// before the receive buffer grows past it.
     max_ws_message: u64,
-    /// Transfer QoS.
+    /// Scheduling intent of this client's transfers. The default,
+    /// [`qos::Qos::Default`], adds none: transfers run at the class of
+    /// whatever drives them (the calling thread / `rt` runtime), so an
+    /// interactive stream is never demoted by `net`. Mark deferrable
+    /// traffic (sync, prefetch, telemetry) [`qos::Qos::Background`]: it
+    /// then yields the link (Windows LEDBAT socket hint, Apple
+    /// `NetworkServiceTypeBackground`, Android `IDLE` request priority) and
+    /// skips data-saver networks ([`Self::constrained_networks`]).
+    ///
+    /// Any other class sets the backend's own transfer threads / queues to
+    /// it (Apple delegate queue, Linux curl reactor, Android workers);
+    /// `UserInitiated` and above also raise the request priority (Apple
+    /// `ResponsiveData`, Android `HIGHEST`). Windows owns no transfer
+    /// thread: the work runs on `rt` (Winsock) or as `rt` wakeups from
+    /// `WinHTTP` callbacks, so CPU class there is the runtime's own.
+    /// Under `Default` a backend thread is created by, and inherits the
+    /// class of, the thread that starts its first transfer.
     network_qos: qos::Qos,
-    /// Expensive-network access.
+    /// Use networks the OS reports as expensive: Apple cellular / personal
+    /// hotspot, Windows metered (fixed / variable cost) or roaming, Android
+    /// metered. Default `true` (every OS's default).
     allows_expensive: bool,
-    /// Data-saver (constrained) network access.
+    /// Use networks the user asked to save data on: Apple Low Data Mode,
+    /// Android Data Saver (unless the app is exempt), Windows near / over its
+    /// data limit. Default [`ConstrainedNetworks::Auto`].
+    ///
+    /// A denied request fails with [`crate::NetError::Connect`] (Apple:
+    /// natively, or waits under `waits_for_connectivity`; Windows / Android:
+    /// one OS query when the request starts, only while something is
+    /// denied). A cost the OS cannot report counts as allowed on every
+    /// backend; Linux has no cheap signal and always allows.
     constrained_networks: ConstrainedNetworks,
 });
 
@@ -412,14 +390,11 @@ setters!(ClientOptions {
 
 /// Per-request overrides of [`ClientOptions`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-#[non_exhaustive]
 pub struct RequestOptions {
-    /// Redirect policy (`None` = client's).
-    pub redirects: Option<Redirects>,
-    /// Deadlines; unset fields fall back to the client's.
-    pub timeouts: Timeouts,
-    /// Cookie jar use (a request can opt out, never back in).
-    pub cookies: CookiePolicy,
+    /// `None` = the client's.
+    pub(crate) redirects: Option<Redirects>,
+    pub(crate) timeouts: Timeouts,
+    pub(crate) cookies: CookiePolicy,
 }
 
 impl RequestOptions {
@@ -431,11 +406,11 @@ impl RequestOptions {
 }
 
 setters!(RequestOptions {
-    /// Redirect policy.
+    /// Redirect policy instead of the client's.
     redirects: Redirects => Some,
-    /// Deadlines.
+    /// Deadlines; unset fields fall back to the client's.
     timeouts: Timeouts,
-    /// Cookie jar use.
+    /// Cookie jar use (a request can opt out, never back in).
     cookies: CookiePolicy,
 });
 
@@ -452,6 +427,29 @@ impl RequestOptions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn setters_set_and_defaults_hold() {
+        let opts = ClientOptions::default();
+        assert_eq!(opts.http_version, HttpVersionPref::Auto, "auto");
+        assert!(matches!(opts.proxy, ProxyOptions::System), "system proxy");
+        let secs = Duration::from_secs;
+        let opts = ClientOptions::default()
+            .timeout(secs(3))
+            .connect_timeout(secs(1));
+        assert_eq!(
+            (opts.timeouts.total, opts.timeouts.connect, opts.timeouts.idle),
+            (Some(secs(3)), Some(secs(1)), None),
+            "one deadline each"
+        );
+        let req = RequestOptions::default()
+            .redirects(Redirects::NONE)
+            .cookies(CookiePolicy::Skip)
+            .timeout(secs(1));
+        assert_eq!(req.redirects, Some(Redirects::NONE), "redirects");
+        assert_eq!(req.cookies, CookiePolicy::Skip, "cookies");
+        assert_eq!(req.timeouts.total, Some(secs(1)), "total");
+    }
 
     #[test]
     fn network_access_defaults() {
