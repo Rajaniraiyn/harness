@@ -237,6 +237,20 @@ struct Stream {
 }
 
 impl Stream {
+    /// The first lost range still unacknowledged, trimmed to `tx_base`: a
+    /// range lost twice (PTO probes requeue without removing) may since
+    /// have been acknowledged through its other copy.
+    fn next_lost(&mut self) -> Option<(u64, u64)> {
+        while let Some(r) = self.tx_lost.first_mut() {
+            r.0 = r.0.max(self.tx_base);
+            if r.0 < r.1 {
+                return Some(*r);
+            }
+            self.tx_lost.remove(0);
+        }
+        None
+    }
+
     fn has_tx(&self) -> bool {
         !self.tx_lost.is_empty()
             || self.tx_next < self.tx_base + self.tx.len() as u64
@@ -1490,7 +1504,7 @@ impl Conn {
                 continue;
             };
             let space = limit - out.len();
-            let (off, end, retx) = if let Some(&(o, e)) = s.tx_lost.first() {
+            let (off, end, retx) = if let Some((o, e)) = s.next_lost() {
                 (o, e, true)
             } else {
                 let queued_end = s.tx_base + s.tx.len() as u64;
@@ -1710,6 +1724,273 @@ mod tests {
         add_range(&mut r, 3, 4);
         assert_eq!(r, vec![(1, 7)], "all");
         assert!(in_ranges(&r, 4) && !in_ranges(&r, 8), "membership");
+    }
+
+    /// Xorshift64: reproducible pseudo-random input.
+    pub(super) struct Rng(pub(super) u64);
+
+    impl Rng {
+        pub(super) fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        pub(super) fn below(&mut self, n: u64) -> u64 {
+            self.next() % n.max(1)
+        }
+
+        /// A varint value biased to the edges parsers get wrong.
+        pub(super) fn edge(&mut self) -> u64 {
+            const EDGES: [u64; 14] = [
+                0,
+                1,
+                2,
+                3,
+                4,
+                7,
+                63,
+                64,
+                16_383,
+                16_384,
+                (1 << 30) - 1,
+                1 << 30,
+                (1 << 62) - 2,
+                (1 << 62) - 1,
+            ];
+            match self.below(4) {
+                0 => EDGES[self.below(EDGES.len() as u64) as usize],
+                1 => self.below(1 << 62),
+                _ => self.below(4096),
+            }
+        }
+
+        pub(super) fn bytes(&mut self, n: usize) -> Vec<u8> {
+            (0..n).map(|_| self.next() as u8).collect()
+        }
+    }
+
+    const TEST_LOCAL: Local = Local {
+        idle_ms: 30_000,
+        max_data: 1 << 20,
+        stream_window: 64 << 10,
+        max_streams_uni: 4,
+    };
+
+    /// A connection past the handshake with fake 1-RTT keys, and the
+    /// server's sealing keys for them.
+    fn established() -> (Conn, DirKeys) {
+        use crate::platform::windows::native::tls::Verify;
+        let cred = Arc::new(Credential::new(Verify::Skip).expect("credential"));
+        let mut c = Conn::new(cred, "localhost", TEST_LOCAL, Instant::now()).expect("conn");
+        let s2c = [7u8; 32];
+        c.spaces[2].rx = Some(DirKeys::from_secret(crypto::Suite::Aes128, &s2c).expect("keys"));
+        c.spaces[2].tx = Some(DirKeys::from_secret(crypto::Suite::Aes128, &[9; 32]).expect("keys"));
+        c.state = State::Established;
+        c.confirmed = true;
+        c.drop_space(Level::Initial);
+        c.drop_space(Level::Handshake);
+        c.peer.max_stream_data_bidi_remote = 1 << 16;
+        c.peer.max_stream_data_uni = 1 << 16;
+        c.tx_max_data = 1 << 20;
+        c.peer_max_bidi = 8;
+        c.peer_max_uni = 3;
+        let server = DirKeys::from_secret(crypto::Suite::Aes128, &s2c).expect("keys");
+        (c, server)
+    }
+
+    /// A 1-RTT packet from the server (zero-length destination ID).
+    fn short_packet(keys: &DirKeys, pn: u64, payload: &[u8]) -> Vec<u8> {
+        let mut out = vec![0x40 | 3];
+        let pn_at = out.len();
+        packet::put_pn(&mut out, pn, 4);
+        out.extend_from_slice(payload);
+        let min = pn_at + 4 + packet::min_payload(4);
+        if out.len() < min {
+            out.resize(min, 0);
+        }
+        out.extend_from_slice(&[0; TAG]);
+        let end = out.len();
+        packet::seal(&mut out, 0, end, None, pn_at, pn, keys).expect("seal");
+        out
+    }
+
+    /// One frame, well-formed in shape. `hostile`: any values (most are
+    /// errors that close the connection); else values a correct peer might
+    /// send, so the connection lives long enough to reach deep states.
+    /// `sent` = packets we sent in the space (ACK bounds).
+    pub(super) fn random_frame(rng: &mut Rng, out: &mut Vec<u8>, hostile: bool, sent: u64) {
+        use packet::put_varint as v;
+        let ids: &[u64] = if hostile {
+            &[0, 4, 8, 1, 2, 3, 6, 7, 11, 15, 19, 100, (1 << 62) - 1]
+        } else {
+            &[0, 4, 8, 12, 3, 7, 11, 15]
+        };
+        let sid = ids[rng.below(ids.len() as u64) as usize];
+        let val = |rng: &mut Rng, sane: u64| if hostile { rng.edge() } else { rng.below(sane) };
+        match rng.below(if hostile { 22 } else { 19 }) {
+            0 => out.push(0),
+            2 | 3 if hostile || sent > 0 => {
+                let largest = if hostile { rng.edge() } else { rng.below(sent) };
+                let first = val(rng, 4).min(largest);
+                let mut lo = largest - first;
+                let mut gaps = Vec::new();
+                for _ in 0..rng.below(5) {
+                    let (gap, len) = (rng.below(4), rng.below(4));
+                    if !hostile && lo < gap + len + 2 {
+                        break;
+                    }
+                    gaps.push((gap, len));
+                    lo = lo.saturating_sub(gap + len + 2);
+                }
+                out.push(2);
+                v(out, largest);
+                v(out, val(rng, 1000));
+                v(out, gaps.len() as u64);
+                v(out, first);
+                for (gap, len) in gaps {
+                    v(out, gap);
+                    v(out, len);
+                }
+            }
+            4 if hostile || rng.below(6) == 0 => frame::put_simple(out, 0x04, &[sid, val(rng, 16), val(rng, 70_000)]),
+            1..=4 => out.push(1),
+            5 => frame::put_simple(out, 0x05, &[sid, val(rng, 16)]),
+            6 => {
+                let n = rng.below(40) as usize;
+                frame::put_crypto_header(out, val(rng, 2000), n);
+                out.extend(rng.bytes(n));
+            }
+            7..=11 => {
+                let n = rng.below(300) as usize;
+                let off = if hostile && rng.below(2) == 0 { rng.edge() } else { rng.below(66_000) };
+                frame::put_stream_header(out, sid, off, n, rng.below(if hostile { 4 } else { 80 }) == 0);
+                out.extend(rng.bytes(n));
+            }
+            12 => frame::put_simple(out, 0x10, &[val(rng, 1 << 24)]),
+            13 => frame::put_simple(out, 0x11, &[sid, val(rng, 1 << 24)]),
+            14 => frame::put_simple(out, 0x12 + rng.below(2), &[val(rng, 64)]),
+            15 => match rng.below(2) {
+                0 => frame::put_simple(out, 0x15, &[sid, val(rng, 1 << 20)]),
+                _ => frame::put_simple(out, [0x14, 0x16, 0x17][rng.below(3) as usize], &[val(rng, 1 << 20)]),
+            },
+            16 => {
+                let seq = val(rng, 8);
+                frame::put_simple(out, 0x18, &[seq, if hostile { rng.edge() } else { rng.below(seq + 1) }]);
+                let n = if hostile { rng.below(22) as u8 } else { 1 + rng.below(20) as u8 };
+                out.push(n);
+                out.extend(rng.bytes(usize::from(n) + 16));
+            }
+            17 => {
+                out.push(0x1a + rng.below(2) as u8);
+                out.extend(rng.bytes(8));
+            }
+            18 => out.push(0x1e),
+            19 => frame::put_simple(out, 0x19, &[rng.edge()]),
+            20 => {
+                let n = rng.below(20);
+                frame::put_simple(out, 0x1c + rng.below(2), &[rng.edge(), 0, n]);
+                out.extend(rng.bytes(n as usize));
+            }
+            _ => {
+                let n = rng.below(12) as usize;
+                out.extend(rng.bytes(n));
+            }
+        }
+    }
+
+    /// Bytes a connection holds for the peer's streams (reassembly).
+    fn rx_buffered(c: &Conn) -> usize {
+        c.streams
+            .values()
+            .map(|s| s.rx.ready.len() + s.rx.pending.values().map(Vec::len).sum::<usize>())
+            .sum()
+    }
+
+    /// Authenticated 1-RTT packets of hostile frames: no panic, and what
+    /// the connection buffers stays inside the windows it granted.
+    #[test]
+    fn hostile_frames_never_panic() {
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        let mut out = Vec::new();
+        for round in 0..300 {
+            let (mut c, keys) = established();
+            let t0 = Instant::now();
+            for _ in 0..4 {
+                let _ = c.open_bidi().map(|id| c.write(id, &rng.bytes(3000), true));
+            }
+            for pn in 0..60u64 {
+                let mut payload = Vec::new();
+                let hostile = rng.below(40) == 0;
+                for _ in 0..=rng.below(6) {
+                    let sent = c.spaces[2].next_pn;
+                    random_frame(&mut rng, &mut payload, hostile, sent);
+                }
+                let now = t0 + Duration::from_millis(pn * 3);
+                let mut d = short_packet(&keys, pn + rng.below(3), &payload);
+                c.recv(&mut d, now);
+                while c.poll_transmit(&mut out, now) {
+                    assert!(out.len() <= MAX_DATAGRAM, "datagram size");
+                }
+                for ev in c.events().collect::<Vec<_>>() {
+                    if let Event::Readable(id) | Event::NewUni(id) = ev
+                        && rng.below(2) == 0
+                    {
+                        let _ = c.read(id);
+                    }
+                }
+                if rng.below(8) == 0 {
+                    c.on_timeout(now + Duration::from_secs(1));
+                }
+                let windows = TEST_LOCAL.stream_window as usize * (8 + 4);
+                assert!(rx_buffered(&c) <= windows, "round {round}: {} buffered", rx_buffered(&c));
+                if c.closed().is_some() {
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Garbage datagrams (and garbage after a valid header) are dropped
+    /// without panicking, at every packet-number space.
+    #[test]
+    fn garbage_datagrams_never_panic() {
+        use crate::platform::windows::native::tls::Verify;
+        let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+        let cred = Arc::new(Credential::new(Verify::Skip).expect("credential"));
+        let mut c = Conn::new(Arc::clone(&cred), "localhost", TEST_LOCAL, Instant::now()).expect("conn");
+        for i in 0..20_000 {
+            let n = rng.below(1400) as usize;
+            let mut d = rng.bytes(n);
+            if let Some(b) = d.first_mut() {
+                // Mostly long headers with plausible versions.
+                match rng.below(4) {
+                    0 => *b |= 0xc0,
+                    1 => {
+                        *b |= 0xc0;
+                        if d.len() > 5 {
+                            d[1..5].copy_from_slice(&packet::VERSION.to_be_bytes());
+                        }
+                    }
+                    2 => *b = (*b & 0x3f) | 0x40,
+                    _ => {}
+                }
+            }
+            c.recv(&mut d, Instant::now());
+            let mut out = Vec::new();
+            while c.poll_transmit(&mut out, Instant::now()) {}
+            if c.closed().is_some() || i % 2000 == 0 {
+                c = Conn::new(Arc::clone(&cred), "localhost", TEST_LOCAL, Instant::now()).expect("conn");
+            }
+        }
+        let (mut c, _) = established();
+        for _ in 0..5_000 {
+            let n = rng.below(200) as usize;
+            let mut d = vec![0x40 | rng.below(64) as u8];
+            d.extend(rng.bytes(n));
+            c.recv(&mut d, Instant::now());
+        }
     }
 
     #[test]
