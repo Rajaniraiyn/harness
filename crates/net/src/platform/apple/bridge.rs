@@ -40,9 +40,9 @@ pub(super) struct Utf8Bytes(Bytes);
 
 impl Utf8Bytes {
     /// Validate UTF-8; on failure return the buffer unchanged.
-    #[expect(
-        dead_code,
-        reason = "safe construction API; WS text uses from_utf8_unchecked"
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "safe construction API; WS text uses from_utf8_unchecked")
     )]
     pub(super) fn new(bytes: Bytes) -> Result<Self, Bytes> {
         match std::str::from_utf8(&bytes) {
@@ -59,14 +59,14 @@ impl Utf8Bytes {
     }
 
     #[inline]
-    #[expect(dead_code, reason = "safe view API paired with new()")]
+    #[cfg_attr(not(test), expect(dead_code, reason = "safe view API paired with new()"))]
     pub(super) fn as_str(&self) -> &str {
         // SAFETY: maintained by constructors.
         unsafe { std::str::from_utf8_unchecked(&self.0) }
     }
 
     #[inline]
-    #[expect(dead_code, reason = "safe unwrap API paired with new()")]
+    #[cfg_attr(not(test), expect(dead_code, reason = "safe unwrap API paired with new()"))]
     pub(super) fn into_bytes(self) -> Bytes {
         self.0
     }
