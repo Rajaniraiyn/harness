@@ -41,31 +41,17 @@ impl Interest {
 /// Observed readiness. Errors / hang-ups report both readable and writable so
 /// the next I/O call surfaces them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Ready(pub(crate) u8);
+pub(crate) struct Ready(pub(crate) u8);
 
 impl Ready {
-    /// Nothing ready.
-    pub const EMPTY: Self = Self(0);
     /// Readable (or error / hang-up).
-    pub const READABLE: Self = Self(0b01);
+    pub(crate) const READABLE: Self = Self(0b01);
     /// Writable (or error / hang-up).
-    pub const WRITABLE: Self = Self(0b10);
-
-    /// Read side ready.
-    #[inline]
-    pub const fn is_readable(self) -> bool {
-        self.0 & Self::READABLE.0 != 0
-    }
-
-    /// Write side ready.
-    #[inline]
-    pub const fn is_writable(self) -> bool {
-        self.0 & Self::WRITABLE.0 != 0
-    }
+    pub(crate) const WRITABLE: Self = Self(0b10);
 
     /// Raw bits (`READABLE = 1`, `WRITABLE = 2`).
     #[inline]
-    pub const fn bits(self) -> u8 {
+    pub(crate) const fn bits(self) -> u8 {
         self.0
     }
 }
@@ -76,14 +62,6 @@ impl Ready {
 pub struct ReadyEvent {
     ready: Ready,
     tick: u32,
-}
-
-impl ReadyEvent {
-    /// The ready directions.
-    #[inline]
-    pub const fn ready(self) -> Ready {
-        self.ready
-    }
 }
 
 /// Ready bits (low 2) and armed bits (next 2) of the state word; tick above.
@@ -282,11 +260,11 @@ impl Registration {
         &self,
         cx: &mut Context<'_>,
         interest: Interest,
-        mut op: impl FnMut(Ready) -> io::Result<R>,
+        mut op: impl FnMut() -> io::Result<R>,
     ) -> Poll<io::Result<R>> {
         loop {
             let ev = ready!(self.poll_ready(cx, interest))?;
-            match op(ev.ready) {
+            match op() {
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => self.clear_ready(ev),
                 r => return Poll::Ready(r),
             }
@@ -344,10 +322,7 @@ mod checks {
         );
         cell.mark(Ready::READABLE.0 | Ready::WRITABLE.0, 0);
         let r = ready(&cell, Interest::READABLE).expect("readable");
-        assert!(
-            r.ready().is_readable() && !r.ready().is_writable(),
-            "masked by interest"
-        );
+        assert_eq!(r.ready, Ready::READABLE, "masked by interest");
         assert!(ready(&cell, Interest::READABLE).is_some(), "sticky");
         cell.clear(r);
         assert!(ready(&cell, Interest::READABLE).is_none(), "cleared");

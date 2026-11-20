@@ -268,8 +268,8 @@ fn socket_readiness() {
         io.read(&mut b).map(|_| b[0])
     };
     let (a, b) = run(async {
-        let a = std::future::poll_fn(|cx| reg.poll_io(cx, Interest::READABLE, |_| read1())).await;
-        let b = std::future::poll_fn(|cx| reg.poll_io(cx, Interest::READABLE, |_| read1())).await;
+        let a = std::future::poll_fn(|cx| reg.poll_io(cx, Interest::READABLE, &mut read1)).await;
+        let b = std::future::poll_fn(|cx| reg.poll_io(cx, Interest::READABLE, &mut read1)).await;
         (a.expect("first byte"), b.expect("second byte"))
     });
     assert_eq!((a, b), (b'a', b'b'), "both bytes, in order");

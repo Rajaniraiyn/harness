@@ -100,7 +100,7 @@ impl Socket {
             r => return Poll::Ready(r),
         }
         self.reg
-            .poll_io(cx, Interest::READABLE, |_| self.try_recv(buf))
+            .poll_io(cx, Interest::READABLE, || self.try_recv(buf))
     }
 
     /// Send a prefix of `buf`.
@@ -110,7 +110,7 @@ impl Socket {
             r => return Poll::Ready(r),
         }
         self.reg
-            .poll_io(cx, Interest::WRITABLE, |_| self.try_send(buf))
+            .poll_io(cx, Interest::WRITABLE, || self.try_send(buf))
     }
 
     /// Send all of `buf`.
