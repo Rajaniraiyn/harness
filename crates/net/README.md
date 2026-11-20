@@ -94,7 +94,7 @@ Every `HttpEngine` call is in `Shim.java`, so `javac` checks it against `android
 - **Proxies**: `HttpEngine` has no proxy API, so `ProxyOptions::None` / `Custom` use `HttpURLConnection` (plain HTTP proxies only: an `https://` proxy fails `Client` creation with `Unsupported`; the bypass list is honored).
 - **Timeouts**: `connect` / `idle` apply on `HttpURLConnection` only; `HttpEngine` has neither knob (`total` applies everywhere).
 - **Traffic tags**: `traffic_stats_tag` goes on each `UrlRequest` (`setTrafficStatsTag`); the fallback sets and restores the worker thread's tag.
-- **Runtime**: `JNI_OnLoad` (`System.loadLibrary`) or `android_register` (unsafe: raw `JavaVM*` + `Context`) provides the VM; otherwise it is found via `JNI_GetCreatedJavaVMs` (API 31+), and the context via `ActivityThread.currentApplication()`. Without a VM or a context, `Client` creation fails with `NetError::Unsupported`.
+- **Runtime**: `JNI_OnLoad` (`System.loadLibrary`) or `net::android::register_runtime` (unsafe: raw `JavaVM*` + `Context`) provides the VM; otherwise it is found via `JNI_GetCreatedJavaVMs` (API 31+), and the context via `ActivityThread.currentApplication()`. Without a VM or a context, `Client` creation fails with `NetError::Unsupported`.
 
 ## Network-transfer QoS
 

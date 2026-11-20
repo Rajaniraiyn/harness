@@ -45,8 +45,11 @@ mod task;
 mod time;
 
 pub use io::{Interest, OwnedIo, ReadyEvent, Registration};
+/// Windows-only API.
 #[cfg(windows)]
-pub use platform::windows::HandleWait;
+pub mod windows {
+    pub use crate::platform::windows::HandleWait;
+}
 pub use runtime::{Builder, Runtime};
 pub use task::JoinHandle;
 pub use time::{Elapsed, Sleep, Timeout, sleep, sleep_until, timeout};

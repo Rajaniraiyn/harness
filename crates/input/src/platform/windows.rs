@@ -209,7 +209,7 @@ pub(crate) struct Term {
     chars: Pending,
     /// Thread Pool wait on the input handle (signaled while input is
     /// pending), created on the first async wait.
-    signaled: Option<rt::HandleWait>,
+    signaled: Option<rt::windows::HandleWait>,
 }
 
 impl std::fmt::Debug for Term {
@@ -345,7 +345,7 @@ impl Term {
             // SAFETY: the standard input handle stays open for the process;
             // the wait never closes it.
             let h = unsafe { std::os::windows::io::BorrowedHandle::borrow_raw(self.hin.0) };
-            self.signaled = Some(rt::HandleWait::new(h)?);
+            self.signaled = Some(rt::windows::HandleWait::new(h)?);
         }
         let Some(signaled) = &self.signaled else {
             return Poll::Ready(Ok(()));

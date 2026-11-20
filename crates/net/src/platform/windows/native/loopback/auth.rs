@@ -222,7 +222,7 @@ fn server_negotiate_ntlm_legs() {
     // Autologon::Never: the challenge goes to the caller.
     let never = Client::builder()
         .proxy(crate::ProxyOptions::None)
-        .autologon(crate::Autologon::Never)
+        .autologon(crate::windows::Autologon::Never)
         .timeout(Duration::from_secs(20))
         .build()
         .expect("client");

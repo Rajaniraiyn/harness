@@ -34,8 +34,6 @@ mod ws;
 pub use codec::{Encoded, Format, FrameDecoder, FromBody, IntoBody, Raw, Text};
 pub use error::{IoError, NetError, TimeoutPhase};
 pub use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Version};
-#[cfg(windows)]
-pub use options::Autologon;
 pub use options::{ClientOptions, HttpVersionPref, RequestOptions};
 pub use policy::{CustomProxy, ProxyOptions, ProxyUrl, Redirects, Timeouts};
 pub use reactor::BodyStream;
@@ -46,10 +44,17 @@ pub use sse::{
 };
 pub use ws::{WsConnection, WsMessage};
 
+/// Android-only API: supplying the Java VM and app `Context`.
 #[cfg(target_os = "android")]
-pub use platform::android::{
-    clear_runtime as android_clear_runtime, register_runtime as android_register,
-};
+pub mod android {
+    pub use crate::platform::android::{clear_runtime, register_runtime};
+}
+
+/// Windows-only API.
+#[cfg(windows)]
+pub mod windows {
+    pub use crate::options::Autologon;
+}
 
 use std::future::poll_fn;
 use std::sync::Arc;

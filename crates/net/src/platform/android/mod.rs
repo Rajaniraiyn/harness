@@ -179,7 +179,7 @@ impl PlatformClient {
             })
             .map_err(|_| {
                 NetError::Unsupported(
-                    "android: no app Context (call android_register, or create the client \
+                    "android: no app Context (call net::android::register_runtime, or create the client \
                      in a process with a running Application)",
                 )
             })?;
