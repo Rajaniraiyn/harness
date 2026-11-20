@@ -1,5 +1,6 @@
 //! `harness ping` — HTTP RTT probe using [`net::Client`].
 
+use std::num::NonZeroU32;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
@@ -7,16 +8,16 @@ use net::{Client, Method, Request};
 
 /// HTTP ping a URL with the OS-native networking stack (parsed in [`crate::cli`]).
 pub(crate) struct Ping {
-    /// URL to ping (`https://` assumed when the scheme is omitted).
+    /// URL to ping (with a scheme: the CLI adds `https://`).
     pub(crate) url: String,
     /// Number of requests.
-    pub(crate) count: u32,
+    pub(crate) count: NonZeroU32,
     /// Wait between requests.
     pub(crate) interval: Duration,
     /// Per-request timeout.
     pub(crate) timeout: Duration,
-    /// HTTP method (`GET` or `HEAD`).
-    pub(crate) method: String,
+    /// `GET` or `HEAD`.
+    pub(crate) method: Method,
 }
 
 impl Ping {
@@ -33,11 +34,8 @@ impl Ping {
 
     #[expect(clippy::print_stdout, reason = "CLI output")]
     async fn run_inner(self) -> Result<(), String> {
-        if self.count == 0 {
-            return Err("--count must be >= 1".into());
-        }
-        let method = parse_method(&self.method)?;
-        let url = normalize_url(&self.url);
+        let Self { url, method, .. } = &self;
+        let count = self.count.get();
         let timeout = self.timeout.max(Duration::from_millis(1));
         let interval = self.interval;
 
@@ -54,7 +52,7 @@ impl Ping {
         let mut sum = Duration::ZERO;
         let mut max = Duration::ZERO;
 
-        for i in 1..=self.count {
+        for i in 1..=count {
             let req = Request::new(method.clone(), url.clone());
 
             let start = Instant::now();
@@ -77,7 +75,7 @@ impl Ping {
                         }
                     }
                     let total = start.elapsed();
-                    let shown = if method == Method::HEAD {
+                    let shown = if *method == Method::HEAD {
                         String::new()
                     } else {
                         format!(" bytes={bytes}")
@@ -105,19 +103,16 @@ impl Ping {
                 }
             }
 
-            if i < self.count && !interval.is_zero() {
+            if i < count && !interval.is_zero() {
                 rt::sleep(interval).await;
             }
         }
 
-        let loss = self.count - ok;
-        let count = u128::from(self.count);
-        let loss_pct = fixed((1000 * u128::from(loss) + count / 2) / count, 1);
+        let loss = count - ok;
+        let sent = u128::from(count);
+        let loss_pct = fixed((1000 * u128::from(loss) + sent / 2) / sent, 1);
         println!("--- {url} ping statistics ---");
-        println!(
-            "{tx} requests transmitted, {ok} received, {loss_pct}% loss",
-            tx = self.count,
-        );
+        println!("{count} requests transmitted, {ok} received, {loss_pct}% loss");
 
         if ok == 0 {
             return Err("all requests failed".into());
@@ -129,23 +124,6 @@ impl Ping {
             fmt_dur(max)
         );
         Ok(())
-    }
-}
-
-fn parse_method(raw: &str) -> Result<Method, String> {
-    let upper = raw.trim().to_ascii_uppercase();
-    match Method::from_bytes(upper.as_bytes()) {
-        Ok(m) if m == Method::GET || m == Method::HEAD => Ok(m),
-        _ => Err(format!("unsupported method '{upper}' (use GET or HEAD)")),
-    }
-}
-
-fn normalize_url(url: &str) -> String {
-    let url = url.trim();
-    if url.contains("://") {
-        url.to_string()
-    } else {
-        format!("https://{url}")
     }
 }
 

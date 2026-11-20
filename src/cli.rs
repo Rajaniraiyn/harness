@@ -2,6 +2,7 @@
 //! help pages are compile-time strings; a mistyped flag gets the nearest
 //! known one. Errors print in the usual shape and exit with status 2.
 
+use std::num::NonZeroU32;
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -149,10 +150,10 @@ fn ping(p: &mut Parser) -> Result<Ping, Stop> {
     let mut url = None;
     let mut ping = Ping {
         url: String::new(),
-        count: 4,
+        count: NonZeroU32::new(4).expect("4 > 0"),
         interval: Duration::from_secs(1),
         timeout: Duration::from_secs(10),
-        method: "GET".to_owned(),
+        method: net::Method::GET,
     };
     while let Some(arg) = p.next().map_err(|e| Stop::fail(e.to_string(), USAGE))? {
         match arg {
@@ -168,7 +169,11 @@ fn ping(p: &mut Parser) -> Result<Ping, Stop> {
             Arg::Short('W') | Arg::Long("timeout") => {
                 ping.timeout = duration(p, "--timeout", USAGE)?;
             }
-            Arg::Short('X') | Arg::Long("method") => ping.method = string(p, "--method", USAGE)?,
+            Arg::Short('X') | Arg::Long("method") => {
+                let raw = string(p, "--method", USAGE)?;
+                ping.method = method(&raw)
+                    .ok_or_else(|| invalid("--method", &raw, &"use GET or HEAD", USAGE))?;
+            }
             Arg::Short('h') | Arg::Long("help") => return Err(Stop::Print(PING_HELP)),
             Arg::Value(v) if url.is_none() => {
                 url = Some(v.string().map_err(|e| Stop::fail(e.to_string(), USAGE))?);
@@ -176,13 +181,32 @@ fn ping(p: &mut Parser) -> Result<Ping, Stop> {
             other => return Err(unexpected(&other, PING_LONGS, USAGE)),
         }
     }
-    ping.url = url.ok_or_else(|| {
+    let url = url.ok_or_else(|| {
         Stop::fail(
             "the following required arguments were not provided:\n  <URL>",
             USAGE,
         )
     })?;
+    ping.url = with_scheme(&url);
     Ok(ping)
+}
+
+/// `GET` or `HEAD`, in any case.
+fn method(raw: &str) -> Option<net::Method> {
+    let raw = raw.trim();
+    [net::Method::GET, net::Method::HEAD]
+        .into_iter()
+        .find(|m| m.as_str().eq_ignore_ascii_case(raw))
+}
+
+/// `url` with `https://` in front when it names no scheme.
+fn with_scheme(url: &str) -> String {
+    let url = url.trim();
+    if url.contains("://") {
+        url.to_owned()
+    } else {
+        format!("https://{url}")
+    }
 }
 
 /// The flag's value as UTF-8.
@@ -263,6 +287,22 @@ fn distance(a: &str, b: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ping_values_are_checked_where_parsed() {
+        let parse = |argv: &[&str]| match root(&mut Parser::from_args(argv)) {
+            Ok(Cli::Ping(p)) => Some((p.url, p.method, p.count.get())),
+            _ => None,
+        };
+        assert_eq!(
+            parse(&["ping", "-X", "head", "-c", "2", " example.com "]),
+            Some(("https://example.com".to_owned(), net::Method::HEAD, 2)),
+            "scheme added, method in any case"
+        );
+        assert_eq!(parse(&["ping", "http://h/"]).map(|p| p.0), Some("http://h/".to_owned()));
+        assert_eq!(parse(&["ping", "-X", "POST", "h"]), None, "GET or HEAD only");
+        assert_eq!(parse(&["ping", "-c", "0", "h"]), None, "at least one request");
+    }
 
     #[test]
     fn seconds_are_decimal_and_bounded() {
