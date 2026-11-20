@@ -21,7 +21,7 @@ use dispatch2::{
 };
 use qos::Qos;
 
-use super::global_queue;
+use super::{arc_from_ctx, arc_into_ctx, ctx_ref, global_queue};
 use crate::io::Ready;
 use crate::platform::{Interest, IoSource, RegReady};
 use crate::task::contain;
@@ -89,9 +89,7 @@ impl IoSource for OsIo {
         });
         for (i, dir) in shared.dirs.iter().enumerate() {
             let Some(src) = &dir.source else { continue };
-            let ctx = Arc::into_raw(Arc::clone(&shared))
-                .cast_mut()
-                .cast::<c_void>();
+            let ctx = arc_into_ctx(Arc::clone(&shared));
             // SAFETY: one strong count per source; reclaimed by its cancel handler.
             unsafe { src.set_context(ctx) };
             src.set_event_handler_f(if i == 0 { fired::<0> } else { fired::<1> });
@@ -124,7 +122,7 @@ impl IoSource for OsIo {
 extern "C" fn fired<const D: usize>(ctx: *mut c_void) {
     // SAFETY: ctx holds a strong count; GCD runs the cancel handler (reclaim)
     // only after the last event handler returns.
-    let shared = unsafe { &*ctx.cast_const().cast::<Shared>() };
+    let shared = unsafe { ctx_ref::<Shared>(ctx) };
     let dir = &shared.dirs[D];
     if let Some(src) = &dir.source {
         src.suspend();
@@ -142,8 +140,8 @@ extern "C" fn fired<const D: usize>(ctx: *mut c_void) {
 }
 
 extern "C" fn canceled(ctx: *mut c_void) {
-    // SAFETY: matching `Arc::into_raw`; GCD runs this once after event handlers drain.
-    let shared = unsafe { Arc::from_raw(ctx.cast_const().cast::<Shared>()) };
+    // SAFETY: matching `arc_into_ctx`; GCD runs this once after event handlers drain.
+    let shared = unsafe { arc_from_ctx::<Shared>(ctx) };
     // The last count also closes the watched duplicate (and may drop wakers).
     contain(|| drop(shared));
 }

@@ -45,8 +45,8 @@ use objc2_foundation::{
 };
 
 use self::bridge::{
-    IntoNsData, IntoNsString, NsUtf8, Utf8Bytes, bytes_from_nsdata, bytes_from_ptr, nsstring_from_str,
-    nsurl_from_str, opt_ref,
+    IntoNsData, IntoNsString, NsUtf8, Utf8Bytes, bytes_from_nsdata, bytes_from_ptr, nn_ref,
+    nsstring_from_str, nsurl_from_str, opt_ref,
 };
 use super::Prepared;
 
@@ -157,13 +157,13 @@ define_class!(
             task: &NSURLSessionTask,
             error: Option<&NSError>,
         ) {
-            autoreleasepool(|_| {
+            autoreleasepool(|pool| {
                 rt::os_callback(|| {
                     let id = task.taskIdentifier();
                     let pending = self.ivars().pending().remove(&id);
                     if let Some(pending) = pending {
                         match error {
-                            Some(err) => pending.tx.fail(map_ns_error(err)),
+                            Some(err) => pending.tx.fail(map_ns_error_in(err, pool)),
                             None => pending.tx.close(),
                         }
                         return;
@@ -174,7 +174,7 @@ define_class!(
                     if let Some(opened) = opening {
                         opened.complete(Err(error.map_or_else(
                             || NetError::Protocol("websocket closed before the handshake".into()),
-                            map_ns_error,
+                            |e| map_ns_error_in(e, pool),
                         )));
                     }
                 });
@@ -451,10 +451,11 @@ impl PlatformClient {
             let body = req.body.take();
             let ns_req = self.url_request(&req, body)?;
             let task = s.session.dataTaskWithRequest(&ns_req);
-            tx.set_control(Arc::new(TaskControl {
-                task: task.clone(),
+            let control = Arc::new(TaskControl {
+                task,
                 paused: Mutex::new(false),
-            }));
+            });
+            tx.set_control(Arc::clone(&control) as Arc<dyn BodyControl>);
             let pending = Arc::new(PendingHttp {
                 tx,
                 redirects: req.redirects,
@@ -467,8 +468,8 @@ impl PlatformClient {
             s.delegate
                 .ivars()
                 .pending()
-                .insert(task.taskIdentifier(), pending);
-            task.resume();
+                .insert(control.task.taskIdentifier(), pending);
+            control.task.resume();
             Ok(())
         })
     }
@@ -680,12 +681,10 @@ impl PlatformWebSocket {
     fn start_send(&self, message: WsMessage) -> Result<oneshot::Receiver<()>, NetError> {
         autoreleasepool(|_| {
             let ns_msg = match message {
-                // Text frames require `NSString`; move owned UTF-8 into a NoCopy
-                // string (single call site — keep this off the general path).
-                // Text frames require `NSString`; core already validated UTF-8.
+                // `WsMessage::Text` is UTF-8; NoCopy `NSString` (not for headers).
                 WsMessage::Text(bytes) => NSURLSessionWebSocketMessage::initWithString(
                     NSURLSessionWebSocketMessage::alloc(),
-                    // SAFETY: `WsMessage::Text` is UTF-8 by construction in the core.
+                    // SAFETY: UTF-8 by construction in the core.
                     &unsafe { Utf8Bytes::from_utf8_unchecked(bytes) }.into_nsstring(),
                 ),
                 WsMessage::Binary(bytes) => NSURLSessionWebSocketMessage::initWithData(
@@ -700,10 +699,13 @@ impl PlatformWebSocket {
             };
             let (tx, rx) = oneshot::channel();
             let block = RcBlock::new(move |err: *mut NSError| {
-                autoreleasepool(|_| {
+                autoreleasepool(|pool| {
                     rt::os_callback(|| {
-                        // SAFETY: Foundation passes null or a valid NSError for this call.
-                        tx.complete(unsafe { opt_ref(err) }.map_or(Ok(()), |e| Err(map_ns_error(e))));
+                        // SAFETY: Foundation passes null or a valid NSError.
+                        tx.complete(
+                            unsafe { opt_ref(err) }
+                                .map_or(Ok(()), |e| Err(map_ns_error_in(e, pool))),
+                        );
                     });
                 });
             });
@@ -718,31 +720,29 @@ impl PlatformWebSocket {
     }
 
     fn start_recv(&self) -> oneshot::Receiver<WsMessage> {
-        autoreleasepool(|_| {
-            let (tx, rx) = oneshot::channel();
-            let block = RcBlock::new(
-                move |msg: *mut NSURLSessionWebSocketMessage, err: *mut NSError| {
-                    autoreleasepool(|pool| {
-                        // SAFETY: Foundation passes null or valid objects for this call.
-                        let msg = unsafe { opt_ref(msg) };
-                        // SAFETY: as above.
-                        let err = unsafe { opt_ref(err) };
-                        rt::os_callback(|| {
-                            tx.complete(match (msg, err) {
-                                (_, Some(e)) => Err(map_ns_error(e)),
-                                (Some(m), None) => ws_message_from_ns(m, pool),
-                                (None, None) => {
-                                    Err(NetError::Protocol("empty websocket message".into()))
-                                }
-                            });
+        let (tx, rx) = oneshot::channel();
+        let block = RcBlock::new(
+            move |msg: *mut NSURLSessionWebSocketMessage, err: *mut NSError| {
+                autoreleasepool(|pool| {
+                    // SAFETY: Foundation passes null or valid objects.
+                    let msg = unsafe { opt_ref(msg) };
+                    // SAFETY: as above.
+                    let err = unsafe { opt_ref(err) };
+                    rt::os_callback(|| {
+                        tx.complete(match (msg, err) {
+                            (_, Some(e)) => Err(map_ns_error_in(e, pool)),
+                            (Some(m), None) => ws_message_from_ns(m, pool),
+                            (None, None) => {
+                                Err(NetError::Protocol("empty websocket message".into()))
+                            }
                         });
                     });
-                },
-            );
-            // SAFETY: the block is copied by the callee and called at most once.
-            unsafe { self.task.receiveMessageWithCompletionHandler(&block) };
-            rx
-        })
+                });
+            },
+        );
+        // SAFETY: the block is copied by the callee and called at most once.
+        unsafe { self.task.receiveMessageWithCompletionHandler(&block) };
+        rx
     }
 
     #[expect(
@@ -752,7 +752,7 @@ impl PlatformWebSocket {
     )]
     pub(crate) async fn close(&self, code: u16, reason: &str) -> Result<(), NetError> {
         autoreleasepool(|_| {
-            let data = NSData::with_bytes(reason.as_bytes());
+            let data = Bytes::copy_from_slice(reason.as_bytes()).into_nsdata();
             self.task.cancelWithCloseCode_reason(
                 NSURLSessionWebSocketCloseCode(code as isize),
                 Some(&data),
@@ -834,12 +834,12 @@ fn parse_response(
         unsafe { &*(std::ptr::from_ref(&*dict).cast()) };
     let headers = RefCell::new(HeaderMap::with_capacity(typed.count()));
     let append = StackBlock::new(|key: NonNull<NSString>, val: NonNull<AnyObject>, _| {
-        // SAFETY: Foundation keeps the key live during the callback.
-        let key = unsafe { key.as_ref() };
-        // SAFETY: Foundation keeps the value live during the callback.
-        let val = unsafe { val.as_ref() };
+        // SAFETY: Foundation keeps key/value live for this callback.
+        let key = unsafe { nn_ref(key) };
+        // SAFETY: as above.
+        let val = unsafe { nn_ref(val) };
         if let Some(val) = val.downcast_ref::<NSString>() {
-            // SAFETY: the `&str`s are used only inside this pool.
+            // SAFETY: `&str`s used only inside this pool.
             let k = unsafe { key.utf8(pool) };
             // SAFETY: as above.
             let v = unsafe { val.utf8(pool) };
@@ -854,7 +854,7 @@ fn parse_response(
 }
 
 /// `NSURLErrorDomain` codes → taxonomy.
-fn map_ns_error(err: &NSError) -> NetError {
+fn map_ns_error_in(err: &NSError, pool: objc2::rc::AutoreleasePool<'_>) -> NetError {
     let code = err.code();
     match code {
         // `timeoutInterval` is an idle timeout.
@@ -862,8 +862,7 @@ fn map_ns_error(err: &NSError) -> NetError {
         -999 => NetError::Cancelled,
         -1007 => NetError::TooManyRedirects,
         _ => {
-            // Only arms that surface a message pay for the UTF-8 view.
-            let desc = err.localizedDescription().to_owned_string();
+            let desc = err.localizedDescription().to_owned_string_in(pool);
             match code {
                 -1003 | -1006 => NetError::Dns(desc),
                 -1206..=-1200 => NetError::Tls(desc),

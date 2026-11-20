@@ -19,7 +19,7 @@ use std::thread;
 use dispatch2::{DispatchQueue, DispatchRetained};
 use qos::Qos;
 
-use super::global_queue;
+use super::{arc_from_ctx, arc_into_ctx, global_queue};
 use crate::platform::{Builder, Runnable, Scheduler};
 use crate::queue::lane::{LaneState, Submit};
 use crate::queue::{Kind, Origin};
@@ -119,8 +119,8 @@ impl WorkerPool for Arc<Lane> {
 }
 
 extern "C" fn run_lane(ctx: *mut c_void) {
-    // SAFETY: `ctx` came from `Arc::into_raw` in `Lane::submit`; GCD calls this once.
-    let lane = unsafe { Arc::from_raw(ctx.cast_const().cast::<Lane>()) };
+    // SAFETY: `ctx` came from `arc_into_ctx` in `Lane::submit`; GCD calls this once.
+    let lane = unsafe { arc_from_ctx::<Lane>(ctx) };
     crate::task::contain(|| LaneState::drain(lane));
 }
 
@@ -130,13 +130,12 @@ extern "C" fn run_blocking(ctx: *mut c_void) {
     crate::task::contain(|| task.run());
 }
 
-/// Hand an `Arc<T>` to GCD; the trampoline rebuilds it and `Drop`s when done
-/// (retain/release without Objective-C).
+/// Hand an `Arc<T>` to GCD; the trampoline rebuilds it and `Drop`s when done.
 ///
 /// # Safety
-/// `f` must call [`Arc::from_raw`] on `ctx` exactly once.
+/// `f` must call [`arc_from_ctx`] on `ctx` exactly once.
 unsafe fn exec_arc<T>(queue: &DispatchQueue, arc: Arc<T>, f: extern "C" fn(*mut c_void)) {
-    let ctx = Arc::into_raw(arc).cast_mut().cast::<c_void>();
+    let ctx = arc_into_ctx(arc);
     // SAFETY: caller guarantees `f` reclaims `ctx` once; queue retains until then.
     unsafe { queue.exec_async_f(ctx, f) };
 }
