@@ -87,7 +87,7 @@ SChannel TLS, SSPI Negotiate/NTLM) sits behind the non-default
 | 30k-turn soak, private / handles / threads | 6.3 MB / 370 / 7 | 4.9 MB / 231 / 11 |
 
 Under load (bench `net` group, 2026-11-20, after the Winsock idle-pool fix
-`32df7de` and WinHTTP bulk reads `5aa7bf8`; same machine and run):
+`3d19068` and WinHTTP bulk reads `9dc27e9`; same machine and run):
 
 | Scenario | WinHTTP | Winsock |
 |---|---:|---:|

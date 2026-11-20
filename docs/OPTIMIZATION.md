@@ -76,9 +76,9 @@ threads, tail latency).
 
 | Lever (load) | Effect | Where |
 |---|---|---|
-| WinHTTP: declared bodies read 64 KiB (TLS 32 KiB) at a time, not 8 KiB | 4 MB: +52–71% plaintext, +24% TLS throughput; CPU −45% / −32%; private −10% | `transfer.rs` (`5aa7bf8`) |
-| Winsock: 128 idle connections per origin (was 32) | 64-way concurrent 10.9k → 62k req/s, TLS 10.8k → 55k | `native/pool.rs` (`32df7de`) |
-| rt async lane on a private pool | WinHTTP 64-way concurrent 10.5k → 78k req/s | `tpool.rs` (`71f249f`) |
+| WinHTTP: declared bodies read 64 KiB (TLS 32 KiB) at a time, not 8 KiB | 4 MB: +52–71% plaintext, +24% TLS throughput; CPU −45% / −32%; private −10% | `transfer.rs` (`9dc27e9`) |
+| Winsock: 128 idle connections per origin (was 32) | 64-way concurrent 10.9k → 62k req/s, TLS 10.8k → 55k | `native/pool.rs` (`3d19068`) |
+| rt async lane on a private pool | WinHTTP 64-way concurrent 10.5k → 78k req/s | `tpool.rs` (`89fcf95`) |
 
 Open, measured: WinHTTP's private memory at 64-way concurrency is 63–79 MB
 (the segment heap under async WinHTTP; Winsock 13–16 MB, legacy heap ~8 MB);
