@@ -92,8 +92,9 @@ pub(crate) enum Redirect {
 }
 
 /// Decide one redirect hop (`hops` = redirects already followed). Backends
-/// whose stack asks per hop (Apple, Android) call this; curl and WinHTTP
-/// get the same policy through native options.
+/// whose stack asks per hop (Apple, Android) or that follow redirects
+/// themselves (the Winsock transport, through `follow`) call this; curl
+/// and WinHTTP get the same policy through native options.
 #[cfg(any(
     target_vendor = "apple",
     feature = "winsock-transport",

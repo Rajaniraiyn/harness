@@ -3,7 +3,7 @@
 //! | Target | Primitive |
 //! |--------|-----------|
 //! | Apple | `NSURLSession` + serial delegate `NSOperationQueue` |
-//! | Windows | WinHTTP (async callbacks) |
+//! | Windows | WinHTTP (async callbacks); `winsock-transport`: own HTTP/1.1, HTTP/2 and WebSocket over Winsock + `SChannel` (`windows/native`) |
 //! | Linux | `libcurl.so` via `dlopen` (one multi handle + reactor thread) |
 //! | Android | JNI → `HttpEngine` `UrlRequest` (DEX shim) / `HttpURLConnection` |
 //!

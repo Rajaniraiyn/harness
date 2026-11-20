@@ -32,7 +32,8 @@ pub enum NetError {
     Tls(String),
     /// More redirects than [`crate::Redirects::max`].
     TooManyRedirects,
-    /// Buffered body exceeded `max_response_buffer` (or a `bytes_limited` cap).
+    /// A body exceeded its [`crate::Response::bytes_limited`] cap, or a
+    /// WebSocket message [`crate::ClientOptions::max_ws_message`].
     BodyLimit(u64),
     /// The caller dropped / cancelled the operation.
     Cancelled,

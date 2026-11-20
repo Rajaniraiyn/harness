@@ -67,7 +67,8 @@ pub(crate) const DEFAULT_USER_AGENT: &str = concat!("net/", env!("CARGO_PKG_VERS
 ///
 /// Cheap to [`Clone`] (one `Arc`). Concurrent `send` calls share one OS
 /// session (`NSURLSession` / WinHTTP / curl multi / `HttpEngine`) — connection
-/// reuse and HTTP/2–3 multiplexing are handled by the stack.
+/// reuse and HTTP/2–3 multiplexing are handled by the stack (with
+/// `winsock-transport`, by this crate's own connection pool).
 #[derive(Clone)]
 pub struct Client {
     inner: Arc<Inner>,
