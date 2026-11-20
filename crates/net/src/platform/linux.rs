@@ -15,7 +15,7 @@ use std::ffi::{CStr, CString, c_char, c_int, c_long, c_short, c_uint, c_void};
 use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::{self, JoinHandle};
 
 use bytes::{Bytes, BytesMut};
@@ -2131,7 +2131,7 @@ impl Drop for PlatformClient {
         let rt = self
             .runtime
             .get_mut()
-            .expect("curl runtime lock poisoned")
+            .unwrap_or_else(PoisonError::into_inner)
             .take();
         let Some(mut rt) = rt else {
             return;

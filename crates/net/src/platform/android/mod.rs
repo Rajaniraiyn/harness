@@ -9,7 +9,7 @@ mod runtime;
 mod xfer;
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 
 use http::{HeaderMap, Version};
 use jni::objects::{Global, JObject};
@@ -87,7 +87,7 @@ impl TransferHooks {
             if !self.tx.is_paused() {
                 return true;
             }
-            g = self.gate.1.wait(g).expect("android gate lock poisoned");
+            g = self.gate.1.wait(g).unwrap_or_else(PoisonError::into_inner);
         }
     }
 
