@@ -440,10 +440,11 @@ impl PlatformClient {
 
     /// Create + resume the data task synchronously: `ObjC` values are `!Send`
     /// and must not live across an `.await`.
-    pub(crate) fn start(&self, req: Prepared, tx: ChunkSender) -> Result<(), NetError> {
+    pub(crate) fn start(&self, mut req: Prepared, tx: ChunkSender) -> Result<(), NetError> {
         autoreleasepool(|_| {
             let s = self.session();
-            let ns_req = self.url_request(&req)?;
+            let body = req.body.take();
+            let ns_req = self.url_request(&req, body)?;
             let task = s.session.dataTaskWithRequest(&ns_req);
             tx.set_control(Arc::new(TaskControl {
                 task: task.clone(),
@@ -470,8 +471,7 @@ impl PlatformClient {
     /// Resolves on `didOpenWithProtocol`; dropping the future drops the
     /// socket, whose `Drop` cancels the pending handshake.
     pub(crate) async fn connect_ws(&self, req: Prepared) -> Result<PlatformWebSocket, NetError> {
-        let (socket, opened) = self.start_ws(&req)?;
-        drop(req);
+        let (socket, opened) = self.start_ws(req)?;
         opened.await?;
         Ok(socket)
     }
@@ -479,14 +479,15 @@ impl PlatformClient {
     /// Sync half of [`Self::connect_ws`]: no `ObjC` value across the `.await`.
     fn start_ws(
         &self,
-        req: &Prepared,
+        mut req: Prepared,
     ) -> Result<(PlatformWebSocket, oneshot::Receiver<()>), NetError> {
         autoreleasepool(|_| {
             let s = self.session();
-            let ns_req = self.url_request(req)?;
+            let body = req.body.take();
+            let max = isize::try_from(self.options.max_ws_message).unwrap_or(isize::MAX);
+            let ns_req = self.url_request(&req, body)?;
             let task = s.session.webSocketTaskWithRequest(&ns_req);
             // The core's message cap (NSURLSession's default is 1 MiB).
-            let max = isize::try_from(self.options.max_ws_message).unwrap_or(isize::MAX);
             task.setMaximumMessageSize(max);
             let (tx, rx) = oneshot::channel();
             s.delegate
@@ -498,7 +499,11 @@ impl PlatformClient {
         })
     }
 
-    fn url_request(&self, req: &Prepared) -> Result<Retained<NSMutableURLRequest>, NetError> {
+    fn url_request(
+        &self,
+        req: &Prepared,
+        body: Option<Bytes>,
+    ) -> Result<Retained<NSMutableURLRequest>, NetError> {
         let url = NSURL::URLWithString(&NSString::from_str(&req.url))
             .ok_or_else(|| NetError::Invalid(format!("invalid url: {}", req.url)))?;
         let ns_req = NSMutableURLRequest::requestWithURL(&url);
@@ -560,8 +565,9 @@ impl PlatformClient {
                 );
             }
         }
-        if let Some(body) = &req.body {
-            ns_req.setHTTPBody(Some(&bytes_to_nsdata(body.clone())));
+        // Owned `Bytes` → NoCopy `NSData` (NSURLSession copies on resume).
+        if let Some(body) = body {
+            ns_req.setHTTPBody(Some(&bytes_to_nsdata(body)));
         }
         Ok(ns_req)
     }
@@ -669,14 +675,12 @@ impl PlatformWebSocket {
     fn start_send(&self, message: WsMessage) -> Result<oneshot::Receiver<()>, NetError> {
         autoreleasepool(|_| {
             let ns_msg = match message {
-                WsMessage::Text(bytes) => {
-                    // Core validated UTF-8 — no lossy realloc.
-                    NSURLSessionWebSocketMessage::initWithString(
-                        NSURLSessionWebSocketMessage::alloc(),
-                        // SAFETY: `WsMessage::Text` is UTF-8 by construction.
-                        &NSString::from_str(unsafe { std::str::from_utf8_unchecked(&bytes) }),
-                    )
-                }
+                // Text frames require `NSString`; move owned UTF-8 into a NoCopy
+                // string (single call site — keep this off the general path).
+                WsMessage::Text(bytes) => NSURLSessionWebSocketMessage::initWithString(
+                    NSURLSessionWebSocketMessage::alloc(),
+                    &bytes_to_nsstring(bytes),
+                ),
                 WsMessage::Binary(bytes) => NSURLSessionWebSocketMessage::initWithData(
                     NSURLSessionWebSocketMessage::alloc(),
                     &bytes_to_nsdata(bytes),
@@ -713,7 +717,7 @@ impl PlatformWebSocket {
             let (tx, rx) = oneshot::channel();
             let block = RcBlock::new(
                 move |msg: *mut NSURLSessionWebSocketMessage, err: *mut NSError| {
-                    autoreleasepool(|_| {
+                    autoreleasepool(|pool| {
                         // SAFETY: Foundation passes null or valid objects for this call.
                         let msg = unsafe { msg.as_ref() };
                         // SAFETY: as above.
@@ -721,7 +725,7 @@ impl PlatformWebSocket {
                         rt::os_callback(|| {
                             tx.complete(match (msg, err) {
                                 (_, Some(e)) => Err(map_ns_error(e)),
-                                (Some(m), None) => ws_message_from_ns(m),
+                                (Some(m), None) => ws_message_from_ns(m, pool),
                                 (None, None) => {
                                     Err(NetError::Protocol("empty websocket message".into()))
                                 }
@@ -774,6 +778,7 @@ fn nsdata_to_bytes(data: &NSData) -> Bytes {
 }
 
 /// Zero-copy `NSData` over `bytes`; the deallocator block owns the buffer.
+#[inline(never)]
 fn bytes_to_nsdata(bytes: Bytes) -> Retained<NSData> {
     let Some(ptr) = NonNull::new(bytes.as_ptr().cast_mut().cast::<c_void>()) else {
         return NSData::new();
@@ -787,6 +792,33 @@ fn bytes_to_nsdata(bytes: Bytes) -> Retained<NSData> {
     unsafe {
         NSData::initWithBytesNoCopy_length_deallocator(NSData::alloc(), ptr, len, Some(&dealloc))
     }
+}
+
+/// Zero-copy UTF-8 `NSString` over owned `bytes` (WS text only).
+///
+/// Kept `inline(never)` and off the general header/URL path so the block glue
+/// does not tip a Mach-O `__TEXT` page. Core validates UTF-8 for `WsMessage::Text`.
+#[inline(never)]
+fn bytes_to_nsstring(bytes: Bytes) -> Retained<NSString> {
+    let Some(ptr) = NonNull::new(bytes.as_ptr().cast_mut().cast::<c_void>()) else {
+        return NSString::new();
+    };
+    let len = bytes.len();
+    let dealloc = RcBlock::new(move |_: NonNull<c_void>, _: usize| {
+        let _owner = &bytes;
+    });
+    // SAFETY: UTF-8 for the `NSString` lifetime (held by `dealloc`); NoCopy
+    // does not mutate the buffer.
+    unsafe {
+        NSString::initWithBytesNoCopy_length_encoding_deallocator(
+            NSString::alloc(),
+            ptr,
+            len,
+            objc2_foundation::NSUTF8StringEncoding,
+            Some(&dealloc),
+        )
+    }
+    .expect("net: NSString UTF-8 NoCopy init")
 }
 
 /// [`BodyControl`] over `NSURLSessionTask` suspend / resume / cancel.
@@ -825,13 +857,25 @@ impl BodyControl for TaskControl {
     }
 }
 
-fn ws_message_from_ns(msg: &NSURLSessionWebSocketMessage) -> Result<WsMessage, NetError> {
+fn ws_message_from_ns(
+    msg: &NSURLSessionWebSocketMessage,
+    pool: objc2::rc::AutoreleasePool<'_>,
+) -> Result<WsMessage, NetError> {
     match msg.r#type() {
         NSURLSessionWebSocketMessageType::String => {
             let s = msg
                 .string()
                 .ok_or_else(|| NetError::Protocol("websocket text missing".into()))?;
-            Ok(WsMessage::Text(Bytes::from(s.to_string())))
+            // Prefer UTF-8 `NSData` when Foundation can share storage; else one
+            // pool `to_str` copy (never `NSString::to_string`).
+            if let Some(data) = s.dataUsingEncoding(objc2_foundation::NSUTF8StringEncoding) {
+                Ok(WsMessage::Text(nsdata_to_bytes(&data)))
+            } else {
+                // SAFETY: `s` is an immutable `NSString` held for this pool.
+                Ok(WsMessage::Text(Bytes::copy_from_slice(
+                    unsafe { s.to_str(pool) }.as_bytes(),
+                )))
+            }
         }
         NSURLSessionWebSocketMessageType::Data => {
             let data = msg
@@ -880,16 +924,25 @@ fn parse_response(
 /// `NSURLErrorDomain` codes → taxonomy.
 fn map_ns_error(err: &NSError) -> NetError {
     let code = err.code();
-    let desc = err.localizedDescription().to_string();
     match code {
         // `timeoutInterval` is an idle timeout.
         -1001 => NetError::timeout(TimeoutPhase::Idle),
         -999 => NetError::Cancelled,
-        -1003 | -1006 => NetError::Dns(desc),
         -1007 => NetError::TooManyRedirects,
-        -1206..=-1200 => NetError::Tls(desc),
-        -1009 | -1004 | -1005 | -1020 => NetError::Connect(desc),
-        _ => NetError::backend("NSURLErrorDomain", code as i64, desc),
+        _ => {
+            // Only arms that surface a message pay for the UTF-8 view.
+            let desc = autoreleasepool(|pool| {
+                let s = err.localizedDescription();
+                // SAFETY: `s` is an immutable `NSString` held for this pool.
+                unsafe { s.to_str(pool) }.to_owned()
+            });
+            match code {
+                -1003 | -1006 => NetError::Dns(desc),
+                -1206..=-1200 => NetError::Tls(desc),
+                -1009 | -1004 | -1005 | -1020 => NetError::Connect(desc),
+                _ => NetError::backend("NSURLErrorDomain", code as i64, desc),
+            }
+        }
     }
 }
 
