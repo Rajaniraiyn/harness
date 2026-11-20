@@ -1342,7 +1342,6 @@ dependencies = [
  "objc2-foundation",
  "qos",
  "rt",
- "serde",
  "windows-sys 0.61.2",
 ]
 
