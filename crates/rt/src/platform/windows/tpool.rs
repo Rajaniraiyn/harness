@@ -52,7 +52,6 @@ use windows_sys::Win32::System::Threading::{
 use crate::platform::{Builder, Runnable, Scheduler};
 use crate::queue::lane::{LaneState, Submit};
 use crate::queue::{Kind, Origin};
-use crate::task::WorkerPool;
 
 /// Callback environment on `pool` (0 = process default) at `qos`'s priority.
 ///
@@ -228,16 +227,6 @@ impl Submit for Lane {
         let _ = Arc::into_raw(self);
         // SAFETY: live work object (kept alive by the count just moved).
         unsafe { SubmitThreadpoolWork(work) };
-    }
-}
-
-impl WorkerPool for Arc<Lane> {
-    fn block(&self) {
-        LaneState::block(self);
-    }
-
-    fn unblock(&self) {
-        self.state.unblock();
     }
 }
 

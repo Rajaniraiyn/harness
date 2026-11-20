@@ -23,7 +23,6 @@ use super::{arc_from_ctx, arc_into_ctx, global_queue};
 use crate::platform::{Builder, Runnable, Scheduler};
 use crate::queue::lane::{LaneState, Submit};
 use crate::queue::{Kind, Origin};
-use crate::task::WorkerPool;
 
 /// Async batched lane + direct blocking lane on the runtime's `QoS` class.
 #[derive(Debug)]
@@ -105,16 +104,6 @@ impl Submit for Lane {
         let queue_obj = self.queue_obj.clone();
         // SAFETY: moves our `Arc<Lane>` strong count to the resubmitted callback.
         unsafe { exec_arc(&queue_obj, self, run_lane) };
-    }
-}
-
-impl WorkerPool for Arc<Lane> {
-    fn block(&self) {
-        LaneState::block(self);
-    }
-
-    fn unblock(&self) {
-        self.state.unblock();
     }
 }
 
