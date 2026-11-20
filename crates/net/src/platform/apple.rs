@@ -16,6 +16,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::ptr::NonNull;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
@@ -28,15 +29,14 @@ use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{AnyThread, DefinedClass, define_class, msg_send};
 use objc2_foundation::{
     NSData, NSDictionary, NSError, NSHTTPURLResponse, NSMutableDictionary, NSMutableURLRequest,
-    NSNumber, NSObject, NSObjectProtocol, NSOperationQueue, NSQualityOfService, NSString, NSURL,
-    NSURLAuthenticationChallenge, NSURLAuthenticationMethodServerTrust, NSURLCredential,
-    NSURLRequest, NSURLRequestCachePolicy, NSURLRequestNetworkServiceType, NSURLResponse,
-    NSURLSession, NSURLSessionAuthChallengeDisposition, NSURLSessionConfiguration,
-    NSURLSessionDataDelegate, NSURLSessionDataTask, NSURLSessionDelegate,
-    NSURLSessionResponseDisposition, NSURLSessionTask, NSURLSessionTaskDelegate,
-    NSURLSessionTaskMetrics, NSURLSessionWebSocketCloseCode, NSURLSessionWebSocketDelegate,
-    NSURLSessionWebSocketMessage, NSURLSessionWebSocketMessageType, NSURLSessionWebSocketTask,
-    ns_string,
+    NSNumber, NSObject, NSObjectProtocol, NSOperationQueue, NSQualityOfService, NSRange, NSString,
+    NSURL, NSURLAuthenticationChallenge, NSURLCredential, NSURLRequest, NSURLRequestCachePolicy,
+    NSURLRequestNetworkServiceType, NSURLResponse, NSURLSession,
+    NSURLSessionAuthChallengeDisposition, NSURLSessionConfiguration, NSURLSessionDataDelegate,
+    NSURLSessionDataTask, NSURLSessionDelegate, NSURLSessionResponseDisposition, NSURLSessionTask,
+    NSURLSessionTaskDelegate, NSURLSessionTaskMetrics, NSURLSessionWebSocketCloseCode,
+    NSURLSessionWebSocketDelegate, NSURLSessionWebSocketMessage, NSURLSessionWebSocketMessageType,
+    NSURLSessionWebSocketTask, ns_string,
 };
 
 use super::Prepared;
@@ -75,19 +75,44 @@ struct Hop {
     uri: Uri,
 }
 
+/// Identity hasher for `NSURLSessionTask.taskIdentifier` (`usize` keys):
+/// avoids `SipHash` on every `didReceiveData:` chunk without pulling a crate.
+#[derive(Default)]
+struct TaskIdHasher(u64);
+
+impl Hasher for TaskIdHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = self.0.wrapping_mul(0x100).wrapping_add(u64::from(b));
+        }
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.0 = i as u64;
+    }
+}
+
+type TaskMap<V> = HashMap<usize, V, BuildHasherDefault<TaskIdHasher>>;
+
 struct DelegateIvars {
-    pending: Mutex<HashMap<usize, Arc<PendingHttp>>>,
+    pending: Mutex<TaskMap<Arc<PendingHttp>>>,
     /// WebSocket tasks awaiting `didOpenWithProtocol` (or failure).
-    opening: Mutex<HashMap<usize, oneshot::Sender<()>>>,
+    opening: Mutex<TaskMap<oneshot::Sender<()>>>,
     accept_invalid_certs: bool,
 }
 
 impl DelegateIvars {
-    fn pending(&self) -> MutexGuard<'_, HashMap<usize, Arc<PendingHttp>>> {
+    fn pending(&self) -> MutexGuard<'_, TaskMap<Arc<PendingHttp>>> {
         crate::util::lock(&self.pending)
     }
 
-    fn opening(&self) -> MutexGuard<'_, HashMap<usize, oneshot::Sender<()>>> {
+    fn opening(&self) -> MutexGuard<'_, TaskMap<oneshot::Sender<()>>> {
         crate::util::lock(&self.opening)
     }
 
@@ -114,8 +139,7 @@ define_class!(
                 dyn Fn(NSURLSessionAuthChallengeDisposition, *mut NSURLCredential),
             >,
         ) {
-            // SAFETY: the constant is a valid NSString static.
-            let server_trust = unsafe { NSURLAuthenticationMethodServerTrust };
+            let server_trust = ns_string!("NSURLAuthenticationMethodServerTrust");
             let space = challenge.protectionSpace();
             let is_server_trust = space
                 .authenticationMethod()
@@ -207,7 +231,12 @@ define_class!(
                     .transactionMetrics()
                     .lastObject()
                     .and_then(|t| t.networkProtocolName())
-                    .and_then(|name| super::alpn_version(&name.to_string()));
+                    .and_then(|name| {
+                        autoreleasepool(|pool| {
+                            // SAFETY: `name` is an immutable `NSString` held across the pool.
+                            super::alpn_version(unsafe { name.to_str(pool) })
+                        })
+                    });
                 if let Some(version) = version {
                     pending.tx.set_version(version);
                 }
@@ -272,8 +301,20 @@ define_class!(
                     return;
                 };
                 if data.len() < COALESCE_MAX {
-                    // SAFETY: Foundation does not mutate delivered data during the callback.
-                    pending.tx.push(unsafe { data.as_bytes_unchecked() });
+                    // Enumerate byte ranges so discontiguous `_NSDispatchData`
+                    // from CFNetwork never triggers `-[NSData bytes]` flattening.
+                    let block = StackBlock::new(
+                        |bytes: NonNull<c_void>, range: NSRange, _stop: NonNull<objc2::runtime::Bool>| {
+                            if range.length > 0 {
+                                // SAFETY: Foundation passes a valid contiguous slice for `range.length`.
+                                let slice = unsafe {
+                                    std::slice::from_raw_parts(bytes.as_ptr().cast::<u8>(), range.length)
+                                };
+                                pending.tx.push(slice);
+                            }
+                        },
+                    );
+                    data.enumerateByteRangesUsingBlock(&block);
                 } else {
                     pending.tx.push(nsdata_to_bytes(data));
                 }
@@ -285,8 +326,8 @@ define_class!(
 impl SessionDelegate {
     fn new(options: &ClientOptions) -> Retained<Self> {
         let this = Self::alloc().set_ivars(DelegateIvars {
-            pending: Mutex::new(HashMap::new()),
-            opening: Mutex::new(HashMap::new()),
+            pending: Mutex::new(TaskMap::default()),
+            opening: Mutex::new(TaskMap::default()),
             accept_invalid_certs: options.accepts_invalid_certs(),
         });
         // SAFETY: NSObject's designated initialiser on a freshly allocated instance.
@@ -449,6 +490,10 @@ impl PlatformClient {
     }
 
     fn url_request(&self, req: &Prepared) -> Result<Retained<NSMutableURLRequest>, NetError> {
+        autoreleasepool(|_| self.url_request_inner(req))
+    }
+
+    fn url_request_inner(&self, req: &Prepared) -> Result<Retained<NSMutableURLRequest>, NetError> {
         let url = NSURL::URLWithString(&NSString::from_str(&req.url))
             .ok_or_else(|| NetError::Invalid(format!("invalid url: {}", req.url)))?;
         let ns_req = NSMutableURLRequest::requestWithURL(&url);
@@ -493,7 +538,19 @@ impl PlatformClient {
     }
 }
 
+/// Load `Foundation.framework` lazily via `dlopen2` on first network session so
+/// idle CLI / REPL processes don't map Foundation + CoreFoundation + Swift at
+/// startup when linked with `-Wl,-dead_strip_dylibs`.
+fn ensure_foundation_loaded() {
+    static LOADED: OnceLock<dlopen2::raw::Library> = OnceLock::new();
+    LOADED.get_or_init(|| {
+        dlopen2::raw::Library::open("/System/Library/Frameworks/Foundation.framework/Foundation")
+            .expect("net: failed to load Foundation.framework")
+    });
+}
+
 fn open_session(options: &ClientOptions) -> AppleSession {
+    ensure_foundation_loaded();
     let config = if options.url_cache {
         NSURLSessionConfiguration::defaultSessionConfiguration()
     } else {
@@ -780,6 +837,9 @@ fn qos_to_network_service(qos: qos::Qos) -> NSURLRequestNetworkServiceType {
 }
 
 fn apply_proxy(config: &NSURLSessionConfiguration, proxy: &ProxyOptions) {
+    if matches!(proxy, ProxyOptions::System) {
+        return;
+    }
     let dict = NSMutableDictionary::<NSString, AnyObject>::new();
     match proxy {
         // An empty dictionary disables system proxy lookup for this session.

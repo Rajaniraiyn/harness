@@ -30,6 +30,7 @@ rt = { workspace = true }
 
 [target.'cfg(target_vendor = "apple")'.dependencies]
 block2 = { workspace = true }
+dlopen2 = { workspace = true }
 objc2 = { workspace = true }
 objc2-foundation = { workspace = true, features = [
     "alloc",
@@ -40,6 +41,7 @@ objc2-foundation = { workspace = true, features = [
     "NSError",
     "NSObject",
     "NSOperation",
+    "NSRange",
     "NSString",
     "NSURL",
     "NSURLAuthenticationChallenge",

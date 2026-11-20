@@ -719,7 +719,9 @@ mod tests {
         saved(cache);
         assert!(!loaded(&opts).knows_h3(&a));
         // Absurd expiries in the file are never a panic.
-        std::fs::write(dir.join(FILE), "https://c:443 9999999999999999999\n").unwrap();
+        std::fs::create_dir_all(&dir).expect("create temp alt-svc dir");
+        std::fs::write(dir.join(FILE), "https://c:443 9999999999999999999\n")
+            .expect("write alt-svc fixture");
         let _ = loaded(&opts).knows_h3(&uri("https://c/"));
         let _ = std::fs::remove_dir_all(&dir);
     }
