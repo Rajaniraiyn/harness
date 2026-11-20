@@ -23,6 +23,20 @@ description = "Build the release binary"
 tags = ["release"]
 run = "cargo build --release"
 
+[tasks.build-min]
+description = "Smallest release binary (nightly): std rebuilt with our profile, size-optimized, immediate-abort panics"
+# Measured on Windows: 522 KB (stable `build`) -> 406 KB. build-std -44 KB,
+# optimize_for_size std -32 KB, panic=immediate-abort -38 KB. Idle RSS,
+# startup and the find typing session unchanged or faster. Trade-off: a panic
+# exits without a message. Output: target/<host>/release/harness(.exe).
+depends = ["build-min-setup"]
+env = { RUSTFLAGS = "-Zunstable-options -Cpanic=immediate-abort" }
+run = "cargo +nightly build --release --target host-tuple -Zbuild-std=std,panic_abort -Zbuild-std-features=optimize_for_size"
+
+[tasks.build-min-setup]
+description = "Install the nightly toolchain + rust-src for build-min"
+run = "rustup toolchain install nightly --profile minimal --component rust-src"
+
 [tasks.start]
 description = "Run the release binary"
 tags = ["release"]
