@@ -288,6 +288,7 @@ mod imp {
                     }
                 });
                 p.finish(per * CONC_CLIENTS);
+                bench::settled_memory();
             }
             "big" => {
                 let p = Probe::start();

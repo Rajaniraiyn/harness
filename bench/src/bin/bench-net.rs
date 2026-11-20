@@ -169,6 +169,7 @@ fn main() {
                     j.await;
                 }
                 p.finish(per * CONC_CLIENTS);
+                bench::settled_memory();
             }
             "big" => {
                 let url = format!("{base}/big");

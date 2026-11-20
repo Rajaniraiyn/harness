@@ -217,6 +217,20 @@ pub fn memory() {
     report("threads", f64::from(sys::threads()));
 }
 
+/// After a concurrency burst: `settled_private_kb`, the private bytes once the process
+/// has been quiet for [`SETTLE`]. `private_kb` is read the moment the burst ends, before
+/// the heap decommits what it freed (measured on Windows with the segment heap: `net`
+/// on WinHTTP at 64-way concurrency drops from ~70 MB to ~9 MB 0.5-0.75 s later).
+pub fn settled_memory() {
+    std::thread::sleep(SETTLE);
+    if let Some(private) = sys::private_rss() {
+        report("settled_private_kb", (private / 1024) as f64);
+    }
+}
+
+/// How long [`settled_memory`] waits.
+pub const SETTLE: Duration = Duration::from_secs(2);
+
 /// Report `p50_<unit>` / `p99_<unit>` of `samples` (sorted in place).
 pub fn percentiles(name: &str, samples: &mut [u64]) {
     if samples.is_empty() {
@@ -980,6 +994,7 @@ pub mod blocking {
                     }
                 });
                 p.finish(per * CONC_CLIENTS);
+                crate::settled_memory();
             }
             "big" => {
                 let url = format!("{base}/big");
@@ -1081,6 +1096,7 @@ pub mod asynch {
                 let p = Probe::start();
                 conc(small, per).await;
                 p.finish(per * CONC_CLIENTS);
+                crate::settled_memory();
             }
             "big" => {
                 let url = format!("{base}/big");
