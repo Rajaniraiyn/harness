@@ -75,7 +75,6 @@ errno = { version = "0.3", default-features = false }
 rustix = { version = "1", default-features = false, features = ["std"] }
 serde = { version = "1", default-features = false }
 serde_json = { version = "1", default-features = false }
-proc-macro2 = "1"
 quote = "1"
 syn = "3" # shared with dlopen2_derive (jni still pulls syn 2 on Android only)
 # Apple (objc2-ecosystem): net → objc2/block2; rt/qos → dispatch2.
