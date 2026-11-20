@@ -134,6 +134,9 @@ pub(super) struct Transfer {
     left: AtomicU64,
     /// A `HEAD` request: a `Content-Length` describes a body that never comes.
     head: bool,
+    /// The response head of a small declared body, held until its bytes are
+    /// read so the consumer wakes once for the whole response.
+    held: Mutex<Option<(Head, HeadInfo)>>,
     /// Pending [`Transfer::pump`] requests (trampoline: one pumper at a time).
     pumps: AtomicUsize,
     /// The request again, until a response byte arrives ([`policy::resend`]).
@@ -236,6 +239,7 @@ fn open(
         flags: AtomicU8::new(0),
         left: AtomicU64::new(UNKNOWN),
         head: req.method == http::Method::HEAD,
+        held: Mutex::new(None),
         pumps: AtomicUsize::new(0),
         resend: Mutex::new((attempt <= policy::MAX_RESENDS).then(|| Resend {
             req,
@@ -382,13 +386,23 @@ impl Transfer {
     /// `WinHTTP` operation; `HANDLE_CLOSING` frees the context.
     fn fail(&self, err: NetError) {
         if self.mark_done() {
+            // A held head was a real response: the error belongs to its body.
+            self.release();
             self.body_tx.fail(err);
             self.gate.close();
         }
     }
 
+    /// Deliver a [`Transfer::held`] head (before any body byte or end).
+    fn release(&self) {
+        if let Some((head, info)) = crate::util::lock(&self.held).take() {
+            self.body_tx.respond_with(head, info);
+        }
+    }
+
     fn finish(&self) {
         if self.mark_done() {
+            self.release();
             self.body_tx.close();
             self.gate.close();
         }
@@ -469,14 +483,18 @@ impl Transfer {
 
         // WinHTTP removes `Content-Encoding` / `Content-Length` itself when
         // it decodes: the headers always describe the delivered bytes.
-        self.left.store(self.declared(&head), Ordering::Relaxed);
-        self.body_tx.respond_with(
-            head,
-            HeadInfo {
-                url,
-                decoded: Some(false),
-            },
-        );
+        let declared = self.declared(&head);
+        self.left.store(declared, Ordering::Relaxed);
+        let info = HeadInfo {
+            url,
+            decoded: Some(false),
+        };
+        // A small declared body arrives with its head: deliver both at once.
+        if (1..=QUERY_RELEASE as u64).contains(&declared) {
+            *crate::util::lock(&self.held) = Some((head, info));
+        } else {
+            self.body_tx.respond_with(head, info);
+        }
         self.flags.fetch_or(READING, Ordering::AcqRel);
         self.pump();
     }
@@ -591,14 +609,20 @@ impl Transfer {
                 full.freeze()
             }
         };
-        let _ = self
+        let owed = self
             .left
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |l| {
                 (l != UNKNOWN).then(|| l.saturating_sub(n as u64))
-            });
+            })
+            .map(|l| l.saturating_sub(n as u64));
         // Sized to what arrived, so handed over whole: the core copies a
         // small chunk into its coalescing tip, a large one passes zero-copy.
+        self.release();
         self.body_tx.push(chunk);
+        if owed == Ok(0) {
+            // The declared body is complete: no query round trip to learn so.
+            return self.finish();
+        }
         self.flags.fetch_and(!BUSY, Ordering::AcqRel);
         self.pump();
     }
