@@ -271,7 +271,7 @@ Winsock build):
 | 10 MB with NAT rebinding, MB/s | 38.0 | **52.8** | 33.4 | 41.8 |
 | binary | (in winhttp.dll) | +125 KB harness.exe | +~600 KB DLL | 2.8 MB bench exe |
 
-harness.exe `--features winsock`: 788,480 -> 913,920 bytes; `bcrypt.dll`
+harness.exe `--features winsock`: 786,944 -> 912,896 bytes; `bcrypt.dll`
 is delay-loaded (startup imports unchanged).
 
 The TLS handshake rate is SChannel's (quinn with rustls resumes with 0-RTT;
