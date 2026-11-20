@@ -207,7 +207,7 @@ pub(crate) enum Repaint {
     Full,
 }
 
-/// Paints one editing session at a time; reused across `readline` calls so its
+/// Paints one editing session at a time; reused across `read_line` calls so its
 /// buffers keep their capacity.
 #[derive(Debug)]
 pub(crate) struct Painter {

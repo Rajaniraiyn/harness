@@ -41,7 +41,7 @@ pub trait Helper {
 
 impl Helper for () {}
 
-/// How `readline` talks to the terminal, decided on first use.
+/// How `read_line` talks to the terminal, decided on first use.
 #[derive(Debug)]
 #[expect(
     clippy::large_enum_variant,
@@ -84,8 +84,8 @@ enum Flow {
 /// Interactive line editor with history and terminal-host integration.
 ///
 /// When stdin or stdout is not a terminal (or `TERM=dumb`, or a console without
-/// VT support), `readline` reads a plain line with no raw mode and no escapes.
-/// Terminal state is probed once, on the first `readline`.
+/// VT support), `read_line` reads a plain line with no raw mode and no escapes.
+/// Terminal state is probed once, on the first `read_line`.
 pub struct Editor<H = ()> {
     helper: H,
     history: Vec<String>,
@@ -145,16 +145,6 @@ impl<H: Helper> Editor<H> {
     /// Dim hint shown while the buffer is empty.
     pub fn set_placeholder(&mut self, text: impl Into<String>) {
         self.paint.set_placeholder(Some(text.into()));
-    }
-
-    /// Read one line, blocking the calling thread: [`read_line`](Self::read_line)
-    /// driven to completion.
-    ///
-    /// # Errors
-    ///
-    /// As [`read_line`](Self::read_line).
-    pub fn readline(&mut self, prompt: &str) -> io::Result<Option<String>> {
-        rt::run(self.read_line(prompt))
     }
 
     /// Read one line. `Ok(None)` at end of input; `Err(Interrupted)` on Ctrl+C.

@@ -109,17 +109,15 @@ impl Client {
         Self::with_options(ClientOptions::default())
     }
 
-    /// Options builder; finish with [`ClientOptions::build`].
+    /// Options builder; finish with [`ClientOptions::build`]. Stored
+    /// [`ClientOptions`] build the same way.
     #[inline]
     pub fn builder() -> ClientOptions {
         ClientOptions::default()
     }
 
     /// Validate `options` (headers, base URL) and create the client.
-    ///
-    /// # Errors
-    /// [`NetError::Invalid`] for bad headers / base URL; backend unavailable.
-    pub fn with_options(options: ClientOptions) -> Result<Self, NetError> {
+    fn with_options(options: ClientOptions) -> Result<Self, NetError> {
         let defaults = default_headers(&options)?;
         if let Some(base) = &options.base_url
             && !has_scheme(base)

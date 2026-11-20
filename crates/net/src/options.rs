@@ -250,10 +250,11 @@ impl ClientOptions {
         self
     }
 
-    /// Validate and create the client.
+    /// Validate the options (headers, base URL) and create the client.
     ///
     /// # Errors
-    /// See [`crate::Client::with_options`].
+    /// [`crate::NetError::Invalid`] for a bad header or a relative base URL;
+    /// the OS backend is unavailable (e.g. no libcurl).
     #[inline]
     pub fn build(self) -> Result<crate::Client, crate::NetError> {
         crate::Client::with_options(self)

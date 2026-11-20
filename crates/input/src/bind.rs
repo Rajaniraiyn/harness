@@ -17,7 +17,7 @@ pub enum Action {
     Newline,
     /// Submit the buffer (a trailing unescaped `\` continues onto a new line instead).
     Accept,
-    /// Abandon the line: `readline` returns `Err(ErrorKind::Interrupted)`.
+    /// Abandon the line: `read_line` returns `Err(ErrorKind::Interrupted)`.
     Interrupt,
     /// End of input on an empty buffer, else delete forward (Ctrl+D).
     Eof,

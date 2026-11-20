@@ -27,9 +27,11 @@
 //! }
 //!
 //! let mut ed = Editor::with_helper(Mine);
-//! while let Some(line) = ed.readline("> ").unwrap() {
-//!     println!("{line}");
-//! }
+//! rt::run(async {
+//!     while let Some(line) = ed.read_line("> ").await.unwrap() {
+//!         println!("{line}");
+//!     }
+//! });
 //! ```
 
 mod bind;
