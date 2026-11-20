@@ -21,14 +21,19 @@
 //! lane after running a task that dropped the runtime. Shutdown cancels the
 //! queued tasks; later pushes cancel immediately.
 //!
-//! Pool choice: plain settings use the process default pool (no extra
-//! threads; `UserInitiated`+ only raises the callback priority). A worker
-//! ceiling or `Utility`/`Background` get private pools whose
-//! threads carry the runtime's [`Qos`] — shared threads are never mutated
-//! (`Background` mode is entered per callback: the pool fails fast on a
-//! callback that returns in it).
-//! Blocking work then also gets its own pool so it cannot starve the async
-//! ceiling; `blocking_concurrency` caps it.
+//! Pool choice: the async lane always has a private pool. The process
+//! default pool also runs the OS's own work items (WinHTTP's proxy
+//! resolution, RPC, Winsock completions); a task blocked inside an OS call
+//! that waits on one of those (`WinHttpSendRequest` holds a lock across its
+//! auto-proxy work item) would otherwise sit on the very threads that item
+//! needs, and the default pool adds threads slowly: 64 concurrent first
+//! requests stalled 1-2 s. Private threads carry the runtime's [`Qos`]
+//! (`UserInitiated`+ only raises the callback priority) — shared threads are
+//! never mutated (`Background` mode is entered per callback: the pool fails
+//! fast on a callback that returns in it). The blocking lane stays on the
+//! default pool (its callbacks are `CallbackMayRunLong`, so the pool adds a
+//! thread for them) unless `Utility`/`Background` threads must carry the
+//! class or `blocking_concurrency` caps it.
 
 use std::ffi::c_void;
 use std::io;
@@ -81,7 +86,7 @@ impl Scheduler for OsScheduler {
     fn new(b: &Builder) -> Self {
         let qos = b.qos;
         let to_u32 = |n: NonZeroUsize| u32::try_from(n.get()).unwrap_or(u32::MAX);
-        let private = b.worker_ceiling.is_some() || matches!(qos, Qos::Utility | Qos::Background);
+        let low = matches!(qos, Qos::Utility | Qos::Background);
         // Pool creation fails only on resource exhaustion: degrade to the default pool.
         let pool = |on: bool, max| on.then(|| Pool::new(max).ok()).flatten();
         let blocking_max = b.blocking_concurrency.map(to_u32);
@@ -92,9 +97,9 @@ impl Scheduler for OsScheduler {
         // The async lane enforces the ceiling itself; an OS thread maximum
         // would starve the stand-in for a blocked worker.
         Self {
-            work: Lane::new(pool(private, None), qos, Kind::Async, parallel),
+            work: Lane::new(pool(true, None), qos, Kind::Async, parallel),
             blocking: Lane::new(
-                pool(private || blocking_max.is_some(), blocking_max),
+                pool(low || blocking_max.is_some(), blocking_max),
                 qos,
                 Kind::Blocking,
                 b.blocking_concurrency.map_or(usize::MAX, NonZeroUsize::get),

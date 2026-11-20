@@ -102,8 +102,8 @@ fn builder_ceiling_applies() {
     });
     assert_eq!(peak.load(Ordering::SeqCst), 1, "ceiling of one worker");
     assert!(
-        !Builder::new().build().handle().inner.sched.is_private(),
-        "plain settings share the default pool"
+        Builder::new().build().handle().inner.sched.is_private(),
+        "the async lane never shares the default pool with OS work items"
     );
 }
 
