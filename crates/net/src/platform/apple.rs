@@ -935,46 +935,44 @@ fn qos_to_network_service(qos: qos::Qos) -> NSURLRequestNetworkServiceType {
 }
 
 fn apply_proxy(config: &NSURLSessionConfiguration, proxy: &ProxyOptions) {
-    if matches!(proxy, ProxyOptions::System) {
-        return;
-    }
-    let dict = NSMutableDictionary::<NSString, AnyObject>::new();
-    match proxy {
+    let custom = match proxy {
+        ProxyOptions::System => return,
         // An empty dictionary disables system proxy lookup for this session.
-        ProxyOptions::None => {}
-        ProxyOptions::Custom(c) => {
-            let entries = [
-                (
-                    c.http.as_ref(),
-                    ns_string!("HTTPEnable"),
-                    ns_string!("HTTPProxy"),
-                    ns_string!("HTTPPort"),
-                ),
-                (
-                    c.https.as_ref(),
-                    ns_string!("HTTPSEnable"),
-                    ns_string!("HTTPSProxy"),
-                    ns_string!("HTTPSPort"),
-                ),
-            ];
-            for (url, enable, host, port) in entries {
-                if let Some(url) = url {
-                    dict.insert(enable, &NSNumber::numberWithBool(true));
-                    dict.insert(host, &NSString::from_str(&url.host));
-                    dict.insert(port, &NSNumber::numberWithInt(i32::from(url.port)));
-                }
-            }
-            if !c.bypass.is_empty() {
-                let parts: Vec<Retained<NSString>> =
-                    c.bypass.iter().map(|b| NSString::from_str(b)).collect();
-                let refs: Vec<&NSString> = parts.iter().map(|s| &**s).collect();
-                dict.insert(
-                    ns_string!("ExceptionsList"),
-                    &objc2_foundation::NSArray::from_slice(&refs),
-                );
+        ProxyOptions::None => None,
+        ProxyOptions::Custom(c) => Some(c),
+    };
+    let dict = NSMutableDictionary::<NSString, AnyObject>::new();
+    if let Some(c) = custom {
+        let entries = [
+            (
+                c.http.as_ref(),
+                ns_string!("HTTPEnable"),
+                ns_string!("HTTPProxy"),
+                ns_string!("HTTPPort"),
+            ),
+            (
+                c.https.as_ref(),
+                ns_string!("HTTPSEnable"),
+                ns_string!("HTTPSProxy"),
+                ns_string!("HTTPSPort"),
+            ),
+        ];
+        for (url, enable, host, port) in entries {
+            if let Some(url) = url {
+                dict.insert(enable, &NSNumber::numberWithBool(true));
+                dict.insert(host, &NSString::from_str(&url.host));
+                dict.insert(port, &NSNumber::numberWithInt(i32::from(url.port)));
             }
         }
-        _ => return, // System
+        if !c.bypass.is_empty() {
+            let parts: Vec<Retained<NSString>> =
+                c.bypass.iter().map(|b| NSString::from_str(b)).collect();
+            let refs: Vec<&NSString> = parts.iter().map(|s| &**s).collect();
+            dict.insert(
+                ns_string!("ExceptionsList"),
+                &objc2_foundation::NSArray::from_slice(&refs),
+            );
+        }
     }
     // SAFETY: NSMutableDictionary is a subclass of NSDictionary.
     let as_dict: &NSDictionary = unsafe { &*(std::ptr::from_ref(&*dict).cast::<NSDictionary>()) };
