@@ -1,5 +1,5 @@
 //! Platform binary hardening: Windows/MSVC manifest + delay-load; macOS
-//! dead_strip / export hiding. No-op elsewhere.
+//! `dead_strip` / export hiding. No-op elsewhere.
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
