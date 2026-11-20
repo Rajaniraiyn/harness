@@ -14,6 +14,10 @@
 //! `netvar/` builds (`nv-<opt>-<stack>`) to the `net` / `ws` groups (`BENCH_PREBUILT=1`
 //! runs the binaries already next to the driver without rebuilding them); `BENCH_RAW=file`
 //! appends every per-run value (TSV) so runs can be paired across systems.
+//! `BENCH_BASE=dir` pairs a change against a baseline: every selected system whose binary
+//! is also in `dir` gets a twin column `<label>@base` run from there, interleaved run by
+//! run, and a closing `pairs` table gives cand / base per metric with the spread of the
+//! per-run ratios (`cycles_op` first: `cpu_ns_op` moves in 15.6 ms ticks on Windows).
 
 #![expect(
     clippy::print_stdout,
@@ -41,6 +45,8 @@ struct System {
     flavor: &'static str,
     /// A floor or non-Rust reference: shown (marked `*`), never the "best other".
     control: bool,
+    /// A `BENCH_BASE` twin: the same binary from the baseline directory.
+    base: bool,
 }
 
 const fn sys(label: &'static str, bin: &'static str, flavor: &'static str) -> System {
@@ -49,6 +55,7 @@ const fn sys(label: &'static str, bin: &'static str, flavor: &'static str) -> Sy
         bin,
         flavor,
         control: false,
+        base: false,
     }
 }
 
@@ -132,6 +139,8 @@ fn main() {
             return;
         }
     }
+    let baseline = std::env::var_os("BENCH_BASE").map(PathBuf::from);
+    let mut pairs = String::new();
     let (base, tls_base) = server::start();
     let h3 = h3::Bases::start(&dir);
     let t_all = Instant::now();
@@ -146,6 +155,9 @@ fn main() {
         }
         g.scenarios.retain(|s| !names_scenario || hit(s.0));
         g.systems.retain(|s| !names_system || hit(s.label));
+        if let Some(b) = &baseline {
+            g.systems = twin(g.systems, b);
+        }
         let _ = writeln!(md, "\n## {}\n", g.name);
         table_head(&mut md, &g.systems);
         for &(scenario, skip, runs_override) in &g.scenarios {
@@ -156,37 +168,23 @@ fn main() {
                 _ if scenario.starts_with("tls_") => &tls_base,
                 _ => &base,
             };
-            let mut cols: Vec<Option<Samples>> = g
-                .systems
-                .iter()
-                .map(|s| (!skip.contains(&s.label)).then(Samples::new))
-                .collect();
-            for run in 0..runs_override.unwrap_or(runs) {
-                for (s, col) in g.systems.iter().zip(&mut cols) {
-                    let Some(samples) = col else { continue };
-                    eprintln!("{} {scenario}", s.label);
-                    match run_child(&dir, s, scenario, arg) {
-                        Ok((out, wall_ms)) => {
-                            if scenario.ends_with("cold") {
-                                samples
-                                    .entry("process_ms".into())
-                                    .or_default()
-                                    .push(wall_ms);
-                            }
-                            for (k, v) in out {
-                                raw(g.name, scenario, s.label, run, &k, v);
-                                samples.entry(k).or_default().push(v);
-                            }
-                        }
-                        Err(e) => {
-                            eprintln!("  {e}");
-                            *col = None;
-                        }
-                    }
-                }
-            }
+            let runs = runs_override.unwrap_or(runs);
+            let cols = collect(
+                &dir,
+                baseline.as_deref(),
+                g.name,
+                &g.systems,
+                (scenario, skip),
+                arg,
+                runs,
+            );
             table_rows(&mut md, scenario, &g.systems, &cols);
+            pair_rows(&mut pairs, scenario, &g.systems, &cols);
         }
+    }
+    if !pairs.is_empty() {
+        md.push_str(PAIRS_HEAD);
+        md.push_str(&pairs);
     }
     if only.is_empty() || group("startup") {
         startup(&mut md, &dir, &base);
@@ -330,6 +328,124 @@ fn netvar_systems() -> Vec<System> {
         return Vec::new();
     }
     NV.iter().map(|&(label, bin)| sys(label, bin, "")).collect()
+}
+
+/// Every run of one scenario, systems interleaved per run (`BENCH_BASE` twins from
+/// `baseline`); a system that fails or is unsupported drops out (`None`).
+fn collect(
+    dir: &Path,
+    baseline: Option<&Path>,
+    group: &str,
+    systems: &[System],
+    (scenario, skip): (&str, &[&str]),
+    arg: &str,
+    runs: usize,
+) -> Vec<Option<Samples>> {
+    let mut cols: Vec<Option<Samples>> = systems
+        .iter()
+        .map(|s| (!skip.contains(&s.label)).then(Samples::new))
+        .collect();
+    for run in 0..runs {
+        for (s, col) in systems.iter().zip(&mut cols) {
+            let Some(samples) = col else { continue };
+            eprintln!("{} {scenario}", s.label);
+            let from = if s.base { baseline.unwrap_or(dir) } else { dir };
+            match run_child(from, s, scenario, arg) {
+                Ok((out, wall_ms)) => {
+                    if scenario.ends_with("cold") {
+                        samples
+                            .entry("process_ms".into())
+                            .or_default()
+                            .push(wall_ms);
+                    }
+                    for (k, v) in out {
+                        raw(group, scenario, s.label, run, &k, v);
+                        samples.entry(k).or_default().push(v);
+                    }
+                }
+                Err(e) => {
+                    eprintln!("  {e}");
+                    *col = None;
+                }
+            }
+        }
+    }
+    cols
+}
+
+/// Each system whose binary is also in `baseline` followed by its `@base` twin (a control,
+/// so never the winner).
+fn twin(systems: Vec<System>, baseline: &Path) -> Vec<System> {
+    let mut out = Vec::with_capacity(2 * systems.len());
+    for s in systems {
+        let t = exe(baseline, s.bin).is_file().then(|| System {
+            label: Box::leak(format!("{}@base", s.label).into_boxed_str()),
+            control: true,
+            base: true,
+            ..sys(s.label, s.bin, s.flavor)
+        });
+        out.push(s);
+        out.extend(t);
+    }
+    out
+}
+
+const PAIRS_HEAD: &str = "
+## pairs (cand / base)
+
+Ratio of medians; `runs` = min..max of the per-run ratios (run i of each side ran back to back). `better` / `worse` = every run agrees and the medians differ by 3% or more, `~` = under 3% (drift), `±` = the runs disagree.
+
+| scenario | metric | system | base | cand | ratio | runs | verdict |
+|---|---|---|---:|---:|---:|---|---|
+";
+
+/// The `pairs` rows of one scenario: every metric both a system and its `@base` twin report.
+fn pair_rows(md: &mut String, scenario: &str, systems: &[System], cols: &[Option<Samples>]) {
+    for (i, s) in systems.iter().enumerate() {
+        let (Some(Some(cand)), Some(Some(base))) = (cols.get(i), cols.get(i + 1)) else {
+            continue;
+        };
+        if s.base || !systems[i + 1].base {
+            continue;
+        }
+        // Headline first: cycles, then the rest alphabetically.
+        let mut metrics: Vec<&String> = cand.keys().filter(|m| base.contains_key(*m)).collect();
+        metrics.sort_by_key(|m| (!m.starts_with("cycles"), *m));
+        for m in metrics {
+            let (c, b) = (&cand[m], &base[m]);
+            let ratios: Vec<f64> = c
+                .iter()
+                .zip(b)
+                .filter(|(_, b)| **b != 0.0)
+                .map(|(c, b)| c / b)
+                .collect();
+            let (mc, mb) = (median(&mut c.clone()), median(&mut b.clone()));
+            if ratios.is_empty() || mb == 0.0 {
+                continue;
+            }
+            let lo = ratios.iter().copied().fold(f64::INFINITY, f64::min);
+            let hi = ratios.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let up = higher_is_better(m);
+            // Under 3% is inside the machine's run-to-run drift even when every run agrees.
+            let verdict = if (mc / mb - 1.0).abs() < 0.03 {
+                "~"
+            } else if lo > 1.0 {
+                if up { "better" } else { "worse" }
+            } else if hi < 1.0 {
+                if up { "worse" } else { "better" }
+            } else {
+                "±"
+            };
+            let _ = writeln!(
+                md,
+                "| {scenario} | {m} | {} | {} | {} | {:.3} | {lo:.3}..{hi:.3} | {verdict} |",
+                s.label,
+                fmt(mb),
+                fmt(mc),
+                mc / mb
+            );
+        }
+    }
 }
 
 /// `BENCH_RAW=file`: append every per-run value as `group scenario system run metric value`

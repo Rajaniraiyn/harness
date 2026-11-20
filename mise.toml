@@ -116,7 +116,7 @@ depends = ["check-targets", "test", "miri", "kani"]
 run = "echo verify-ok"
 
 [tasks.bench]
-description = "Benchmarks: rt/net vs tokio/reqwest/ureq (release; writes bench/RESULTS.md). Env: BENCH_RUNS, BENCH_SCALE, BENCH_IDLE_SECS, BENCH_INTERNET=1, BENCH_ONLY"
+description = "Benchmarks: rt/net vs tokio/reqwest/ureq (release; writes bench/RESULTS.md). Env: BENCH_RUNS, BENCH_SCALE, BENCH_IDLE_SECS, BENCH_INTERNET=1, BENCH_ONLY, BENCH_BASE=dir (paired vs a baseline)"
 dir = "{{ config_root }}/bench"
 # `cargo run` would rebuild the driver while it builds sibling bins: deadlock on the build lock.
 run = "cargo build --release --bins && ./target/release/bench"
