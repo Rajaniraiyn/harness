@@ -173,15 +173,18 @@ pub struct Probe {
     wall: Instant,
     cpu: Duration,
     cycles: Option<u64>,
+    cswitches: Option<u64>,
 }
 
 impl Probe {
     /// Start measuring.
     pub fn start() -> Self {
+        let cswitches = sys::cswitches();
         Self {
             wall: Instant::now(),
             cpu: sys::cpu_time(),
             cycles: sys::cycles(),
+            cswitches,
         }
     }
 
@@ -201,6 +204,9 @@ impl Probe {
             report("cpu_ns_op", cpu.as_nanos() as f64 / ops as f64);
             if let (Some(a), Some(b)) = (self.cycles, sys::cycles()) {
                 report("cycles_op", b.saturating_sub(a) as f64 / ops as f64);
+            }
+            if let (Some(a), Some(b)) = (self.cswitches, sys::cswitches()) {
+                report("cswitch_op", b.saturating_sub(a) as f64 / ops as f64);
             }
         }
         memory();
@@ -444,6 +450,60 @@ pub mod sys {
             (unsafe { QueryProcessCycleTime(GetCurrentProcess(), &raw mut c) } != 0).then_some(c)
         }
 
+        #[link(name = "ntdll")]
+        unsafe extern "system" {
+            fn NtQuerySystemInformation(class: u32, info: *mut u8, len: u32, ret: *mut u32)
+            -> i32;
+        }
+
+        /// Context switches of this process's live threads (one
+        /// `SystemProcessInformation` snapshot; x64 layout, as in the driver's
+        /// `procinfo`). Threads that exited are not counted.
+        pub(super) fn cswitches() -> Option<u64> {
+            const STATUS_INFO_LENGTH_MISMATCH: i32 =
+                i32::from_ne_bytes(0xC000_0004_u32.to_ne_bytes());
+            let u32_at = |b: &[u8], o: usize| -> u64 {
+                b.get(o..o + 4)
+                    .map_or(0, |v| u64::from(u32::from_le_bytes([v[0], v[1], v[2], v[3]])))
+            };
+            let mut buf = vec![0u8; 1 << 20];
+            loop {
+                let mut ret = 0;
+                // SAFETY: `buf` is a valid writable buffer of the given length.
+                let st = unsafe {
+                    NtQuerySystemInformation(5, buf.as_mut_ptr(), buf.len() as u32, &raw mut ret)
+                };
+                if st == STATUS_INFO_LENGTH_MISMATCH {
+                    let len = (ret as usize).max(buf.len()) * 2;
+                    buf.resize(len, 0);
+                    continue;
+                }
+                if st < 0 {
+                    return None;
+                }
+                break;
+            }
+            // SAFETY: trivially safe query.
+            let me = u64::from(unsafe { GetCurrentProcessId() });
+            let mut off = 0;
+            loop {
+                let p = &buf[off..];
+                let next = u32_at(p, 0);
+                let threads = u32_at(p, 4);
+                if u64::from_le_bytes(p[80..88].try_into().ok()?) == me {
+                    return Some(
+                        (0..threads as usize)
+                            .map(|t| u32_at(p, 256 + t * 80 + 64))
+                            .sum(),
+                    );
+                }
+                if next == 0 {
+                    return None;
+                }
+                off += next as usize;
+            }
+        }
+
         fn mem() -> PROCESS_MEMORY_COUNTERS {
             // SAFETY: returns this process's pseudo-handle; no preconditions.
             mem_of(unsafe { GetCurrentProcess() })
@@ -527,6 +587,11 @@ pub mod sys {
             tv(r.ru_utime) + tv(r.ru_stime)
         }
 
+        pub(super) fn cswitches() -> Option<u64> {
+            let r = rusage();
+            Some((r.ru_nvcsw + r.ru_nivcsw) as u64)
+        }
+
         #[cfg(any(target_os = "linux", target_os = "android"))]
         fn status(key: &str) -> u64 {
             let s = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
@@ -604,6 +669,12 @@ pub mod sys {
         return imp::cycles();
         #[cfg(not(windows))]
         None
+    }
+
+    /// Context switches of this process (Windows: its live threads; Unix:
+    /// voluntary + involuntary, `getrusage`).
+    pub fn cswitches() -> Option<u64> {
+        imp::cswitches()
     }
 
     /// CPU time and peak working set (bytes) of an exited child (its handle stays open
