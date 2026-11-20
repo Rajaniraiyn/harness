@@ -12,6 +12,7 @@ mod h2;
 mod hpack;
 mod inflate;
 mod pool;
+mod quic;
 mod route;
 mod stream;
 mod tcp;
@@ -36,7 +37,7 @@ use self::inflate::{Coding, Decoder};
 use self::pool::{Lookup, Pool};
 use self::stream::Conn;
 use self::tls::{Alpn, Credential};
-use super::{Origin, WinHttp};
+use super::{Origin, QUIC_HANDSHAKE, WinHttp};
 use crate::error::{NetError, TimeoutPhase};
 use crate::options::{ClientOptions, HttpVersionPref};
 use crate::platform::Prepared;
@@ -103,6 +104,10 @@ pub(super) struct Shared {
     /// One credential per client: `SChannel`'s session cache hangs off it.
     cred: OnceLock<Result<Arc<Credential>, NetError>>,
     pool: Arc<Pool>,
+    /// The QUIC credential (TLS 1.3 only, AES-GCM suites).
+    quic_cred: OnceLock<Result<Arc<quic::Credential>, NetError>>,
+    /// One HTTP/3 connection per origin.
+    h3: Mutex<std::collections::HashMap<Origin, Arc<quic::H3Conn>>>,
     /// Peers that challenged with `Negotiate` / `NTLM` (newest last):
     /// fresh connections to them answer up front, so a request body goes
     /// out once. `None`: a server that answered without a challenge.
@@ -117,16 +122,19 @@ impl Native {
                 options,
                 winhttp,
                 cred: OnceLock::new(),
+                quic_cred: OnceLock::new(),
+                h3: Mutex::default(),
                 challengers: Mutex::default(),
             }),
         }
     }
 
-    /// Serve `req` (HTTP/3 goes to `WinHTTP`).
+    /// Serve `req` (HTTP/3 over our QUIC client, falling back to TCP).
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "the backend contract: the WinHTTP stack's start can fail"
+    )]
     pub(super) fn start(&self, req: Prepared, body: ChunkSender) -> Result<(), NetError> {
-        if req.h3 {
-            return self.shared.winhttp.start(req, body);
-        }
         drop(rt::spawn(run(Arc::clone(&self.shared), req, body)));
         Ok(())
     }
@@ -167,15 +175,75 @@ impl Shared {
             .map_err(Clone::clone)
     }
 
-    /// The origin's HTTP/2 connection, a pooled HTTP/1.1 one (`true` =
-    /// reused) or a fresh one (h2 when ALPN picks it), within the origin's
-    /// connection cap.
+    fn quic_cred(&self) -> Result<&Arc<quic::Credential>, NetError> {
+        self.quic_cred
+            .get_or_init(|| {
+                quic::Credential::new(if self.options.accepts_invalid_certs() {
+                    tls::Verify::Skip
+                } else {
+                    tls::Verify::Os
+                })
+                .map(Arc::new)
+            })
+            .as_ref()
+            .map_err(Clone::clone)
+    }
+
+    /// The origin's HTTP/3 connection, opened if needed, once usable within
+    /// the QUIC handshake budget (a quarter of the connect deadline, at
+    /// most [`QUIC_HANDSHAKE`]). An error means: use TCP.
+    async fn h3_link(&self, origin: &Origin, req: &Prepared, flow: &Flow) -> Result<Arc<quic::H3Conn>, NetError> {
+        let pooled = lock(&self.h3).get(origin).filter(|c| c.is_open()).cloned();
+        let conn = if let Some(c) = pooled {
+            c
+        } else {
+            let addrs = cancellable(flow, tcp::resolve(&origin.host, origin.port)).await??;
+            let addr = *addrs
+                .first()
+                .ok_or_else(|| NetError::Dns(format!("{}: no addresses", origin.host)))?;
+            let mut pool = lock(&self.h3);
+            if let Some(c) = pool.get(origin).filter(|c| c.is_open()) {
+                Arc::clone(c)
+            } else {
+                let c = quic::H3Conn::connect(Arc::clone(self.quic_cred()?), &origin.host, addr)?;
+                pool.insert(origin.clone(), Arc::clone(&c));
+                c
+            }
+        };
+        let budget = (req.timeouts.connect / 4).min(QUIC_HANDSHAKE);
+        let ready = rt::timeout(budget, cancellable(flow, poll_fn(|cx| conn.poll_ready(cx)))).await;
+        let err = match ready {
+            Ok(Ok(Ok(()))) => return Ok(conn),
+            Ok(Ok(Err(e)) | Err(e)) => e,
+            Err(_) => NetError::timeout(TimeoutPhase::Connect),
+        };
+        conn.abort();
+        let mut pool = lock(&self.h3);
+        if pool.get(origin).is_some_and(|c| Arc::ptr_eq(c, &conn)) {
+            pool.remove(origin);
+        }
+        Err(err)
+    }
+
+    /// The origin's HTTP/3 connection (`req.h3`, while QUIC works), else
+    /// its HTTP/2 connection, a pooled HTTP/1.1 one (`true` = reused) or a
+    /// fresh one (h2 when ALPN picks it), within the origin's connection cap.
     async fn link(
         self: &Arc<Self>,
         origin: &Origin,
         req: &Prepared,
         flow: &Flow,
     ) -> Result<Link, NetError> {
+        if req.h3 && origin.secure && self.options.http_version != HttpVersionPref::Http1 {
+            match self.h3_link(origin, req, flow).await {
+                Ok(c) => return Ok(Link::H3(c)),
+                // The consumer is gone: nothing to fall back for.
+                Err(NetError::Cancelled) => return Err(NetError::Cancelled),
+                // QUIC failed on this path: TCP serves it (the core sees
+                // the version and penalizes HTTP/3 for the origin).
+                Err(_) => {}
+            }
+        }
         let best = if origin.secure && self.options.http_version != HttpVersionPref::Http1 {
             Alpn::H2
         } else {
@@ -262,6 +330,7 @@ impl Shared {
 enum Link {
     H1(Conn, bool),
     H2(Arc<H2Conn>),
+    H3(Arc<quic::H3Conn>),
 }
 
 async fn run(shared: Arc<Shared>, req: Prepared, tx: ChunkSender) {
@@ -707,6 +776,7 @@ enum Got {
         version: Version,
     },
     H2(h2::StreamRef),
+    H3(quic::StreamRef),
 }
 
 /// An HTTP/2 stream's response head, bounded by the idle timeout.
@@ -730,9 +800,31 @@ async fn h2_head(
     .await
 }
 
+/// An HTTP/3 stream's response head, bounded by the idle timeout.
+async fn h3_head(
+    stream: &quic::StreamRef,
+    flow: &Flow,
+    timer: &mut IdleTimer,
+) -> Result<hpack::Block, Failed> {
+    timer.arm();
+    poll_fn(|cx| {
+        if let Err(e) = flow.check(cx) {
+            return Poll::Ready(Err(Failed::from(e)));
+        }
+        match stream.poll_head(cx) {
+            Poll::Pending if timer.poll_expired(cx) => {
+                Poll::Ready(Err(NetError::timeout(TimeoutPhase::Idle).into()))
+            }
+            r => r,
+        }
+    })
+    .await
+}
+
 /// Send `req` once (one retry on a fresh connection when that is safe,
 /// `Negotiate` / `NTLM` legs on the same connection) and return the final
 /// head.
+#[expect(clippy::too_many_lines, reason = "one arm per protocol, retries inline")]
 async fn request_once(
     shared: &Arc<Shared>,
     req: &Prepared,
@@ -746,6 +838,22 @@ async fn request_once(
     let mut resent = 0u8;
     'link: loop {
         match shared.link(origin, req, flow).await? {
+            Link::H3(conn) => {
+                let authority = h1::host_header(&origin.host, origin.port, origin.default_port());
+                let stream = match conn.open(req, &authority, flow) {
+                    Ok(s) => s,
+                    Err(e) if e.retry && !retried => {
+                        retried = true;
+                        continue;
+                    }
+                    Err(e) => return Err(e.err),
+                };
+                match h3_head(&stream, flow, timer).await {
+                    Ok(b) => return Ok((b.status.unwrap_or(0), b.headers, Got::H3(stream))),
+                    Err(e) if e.retry && !retried => retried = true,
+                    Err(e) => return Err(e.err),
+                }
+            }
             Link::H2(conn) => {
                 let authority = h1::host_header(&origin.host, origin.port, origin.default_port());
                 let stream = match conn.open(req, &authority, flow) {
@@ -886,6 +994,7 @@ async fn exchange(
         let version = match &got {
             Got::H1 { version, .. } => *version,
             Got::H2(_) => Version::HTTP_2,
+            Got::H3(_) => Version::HTTP_3,
         };
         tx.respond_with(
             Head {
@@ -901,6 +1010,10 @@ async fn exchange(
         );
         return match got {
             Got::H2(stream) => {
+                stream.attach(tx, inflate);
+                Ok(false)
+            }
+            Got::H3(stream) => {
                 stream.attach(tx, inflate);
                 Ok(false)
             }

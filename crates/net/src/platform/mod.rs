@@ -79,6 +79,10 @@ pub(crate) struct Prepared {
     pub body: Option<Bytes>,
     pub redirects: Redirects,
     pub timeouts: Deadlines,
+    #[cfg_attr(
+        all(windows, feature = "winsock-transport", not(test)),
+        expect(dead_code, reason = "the Winsock stack keeps no cookie store")
+    )]
     pub use_cookies: bool,
     /// Ask for compressed content and decode it (caller set no `Accept-Encoding`).
     /// Apple and Android decide per client: `CFNetwork` and `HttpEngine`

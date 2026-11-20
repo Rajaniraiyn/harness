@@ -1,0 +1,126 @@
+//! Transport parameters (RFC 9000 §18).
+
+use super::packet::{Reader, put_varint, varint_len};
+
+/// The server's transport parameters we act on (defaults per §18.2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Peer {
+    pub(crate) original_dcid: Option<Vec<u8>>,
+    pub(crate) initial_scid: Option<Vec<u8>>,
+    pub(crate) retry_scid: Option<Vec<u8>>,
+    pub(crate) idle_ms: u64,
+    pub(crate) max_udp_payload: u64,
+    pub(crate) max_data: u64,
+    /// Limit on streams we open (their `bidi_remote`).
+    pub(crate) max_stream_data_bidi_remote: u64,
+    pub(crate) max_stream_data_uni: u64,
+    pub(crate) max_streams_bidi: u64,
+    pub(crate) max_streams_uni: u64,
+    pub(crate) ack_delay_exponent: u64,
+    pub(crate) max_ack_delay_ms: u64,
+}
+
+impl Default for Peer {
+    fn default() -> Self {
+        Self {
+            original_dcid: None,
+            initial_scid: None,
+            retry_scid: None,
+            idle_ms: 0,
+            max_udp_payload: 65_527,
+            max_data: 0,
+            max_stream_data_bidi_remote: 0,
+            max_stream_data_uni: 0,
+            max_streams_bidi: 0,
+            max_streams_uni: 0,
+            ack_delay_exponent: 3,
+            max_ack_delay_ms: 25,
+        }
+    }
+}
+
+/// Parse the server's parameters; `None` = `TRANSPORT_PARAMETER_ERROR`.
+pub(crate) fn parse(b: &[u8]) -> Option<Peer> {
+    let mut p = Peer::default();
+    let mut r = Reader::new(b);
+    while r.left() > 0 {
+        let id = r.varint()?;
+        let len = usize::try_from(r.varint()?).ok()?;
+        let val = r.bytes(len)?;
+        let int = || Reader::new(val).varint();
+        match id {
+            0x00 => p.original_dcid = Some(val.to_vec()),
+            0x01 => p.idle_ms = int()?,
+            0x03 => p.max_udp_payload = int()?,
+            0x04 => p.max_data = int()?,
+            0x06 => p.max_stream_data_bidi_remote = int()?,
+            0x07 => p.max_stream_data_uni = int()?,
+            0x08 => p.max_streams_bidi = int()?,
+            0x09 => p.max_streams_uni = int()?,
+            0x0a => p.ack_delay_exponent = int()?,
+            0x0b => p.max_ack_delay_ms = int()?,
+            0x0f => p.initial_scid = Some(val.to_vec()),
+            0x10 => p.retry_scid = Some(val.to_vec()),
+            _ => {} // unknown / unused (incl. reserved greasing ids)
+        }
+    }
+    (p.max_udp_payload >= 1200 && p.ack_delay_exponent <= 20 && p.max_ack_delay_ms < 1 << 14)
+        .then_some(p)
+}
+
+/// Our flow-control windows.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Local {
+    pub(crate) idle_ms: u64,
+    pub(crate) max_data: u64,
+    pub(crate) stream_window: u64,
+    pub(crate) max_streams_uni: u64,
+}
+
+fn put_int(out: &mut Vec<u8>, id: u64, v: u64) {
+    put_varint(out, id);
+    put_varint(out, varint_len(v) as u64);
+    put_varint(out, v);
+}
+
+/// Encode a client's parameters (zero-length source connection ID).
+pub(crate) fn encode(l: &Local) -> Vec<u8> {
+    let mut out = Vec::with_capacity(64);
+    put_int(&mut out, 0x01, l.idle_ms);
+    put_int(&mut out, 0x03, 1472);
+    put_int(&mut out, 0x04, l.max_data);
+    put_int(&mut out, 0x05, l.stream_window);
+    put_int(&mut out, 0x06, l.stream_window);
+    put_int(&mut out, 0x07, l.stream_window);
+    put_int(&mut out, 0x09, l.max_streams_uni);
+    // disable_active_migration: one connected socket, zero-length CID.
+    put_varint(&mut out, 0x0c);
+    put_varint(&mut out, 0);
+    // initial_source_connection_id: empty.
+    put_varint(&mut out, 0x0f);
+    put_varint(&mut out, 0);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_and_rejects() {
+        let mut b = Vec::new();
+        put_int(&mut b, 0x04, 1_000_000);
+        put_int(&mut b, 0x08, 100);
+        put_varint(&mut b, 0x0f);
+        put_varint(&mut b, 2);
+        b.extend_from_slice(&[9, 9]);
+        put_int(&mut b, 0x1b2a, 5); // unknown
+        let p = parse(&b).expect("valid");
+        assert_eq!(p.max_data, 1_000_000, "max_data");
+        assert_eq!(p.max_streams_bidi, 100, "streams");
+        assert_eq!(p.initial_scid.as_deref(), Some(&[9u8, 9][..]), "scid");
+        put_int(&mut b, 0x03, 1000);
+        assert!(parse(&b).is_none(), "max_udp_payload < 1200");
+        assert!(parse(&[0x04, 0x05, 0x01]).is_none(), "truncated");
+    }
+}

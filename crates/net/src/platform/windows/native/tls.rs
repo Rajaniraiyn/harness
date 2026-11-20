@@ -268,9 +268,9 @@ pub(super) fn desc(b: &mut [id::SecBuffer]) -> id::SecBufferDesc {
 /// `SEC_APPLICATION_PROTOCOLS` with one ALPN list, 4-byte aligned:
 /// `u32 lists_size | i32 ext (ALPN) | u16 list_size | list`.
 #[repr(C, align(4))]
-struct AlpnBuffer<const N: usize>([u8; N]);
+pub(super) struct AlpnBuffer<const N: usize>(pub(super) [u8; N]);
 
-const fn alpn_buffer<const N: usize>(list: &[u8]) -> AlpnBuffer<N> {
+pub(super) const fn alpn_buffer<const N: usize>(list: &[u8]) -> AlpnBuffer<N> {
     let mut b = [0u8; N];
     let lists = (N - 4) as u32;
     let ext = id::SecApplicationProtocolNegotiationExt_ALPN as u32;
@@ -558,7 +558,7 @@ fn negotiated(ctx: &SecHandle) -> Alpn {
 }
 
 /// The server's certificate context (freed on drop).
-struct Cert(*const cr::CERT_CONTEXT);
+pub(super) struct Cert(*const cr::CERT_CONTEXT);
 
 // SAFETY: a certificate context is reference counted and immutable; it may
 // be used and freed on any thread.
@@ -576,13 +576,13 @@ impl Drop for Cert {
 /// building may fetch missing intermediates (AIA) or revocation data the
 /// OS policy asks for, so it runs on `rt`'s blocking lane (the OS thread
 /// pool), never on an async worker.
-async fn verify_peer(ctx: &SecHandle, host: &str) -> Result<(), NetError> {
+pub(super) async fn verify_peer(ctx: &SecHandle, host: &str) -> Result<(), NetError> {
     let cert = remote_cert(ctx)?;
     let host = host.to_owned();
     rt::spawn_blocking(move || verify_chain(&cert, &host)).await
 }
 
-fn remote_cert(ctx: &SecHandle) -> Result<Cert, NetError> {
+pub(super) fn remote_cert(ctx: &SecHandle) -> Result<Cert, NetError> {
     let mut cert: *mut cr::CERT_CONTEXT = null_mut();
     // SAFETY: established context; out-pointer to a certificate context.
     let s = unsafe {
@@ -599,7 +599,7 @@ fn remote_cert(ctx: &SecHandle) -> Result<Cert, NetError> {
 }
 
 /// Build `cert`'s chain and apply the SSL policy for `host` (blocking).
-fn verify_chain(cert: &Cert, host: &str) -> Result<(), NetError> {
+pub(super) fn verify_chain(cert: &Cert, host: &str) -> Result<(), NetError> {
     struct Chain(*const cr::CERT_CHAIN_CONTEXT);
     impl Drop for Chain {
         fn drop(&mut self) {
@@ -685,7 +685,7 @@ fn verify_chain(cert: &Cert, host: &str) -> Result<(), NetError> {
     }
 }
 
-fn tls_error(api: &str, s: HRESULT) -> NetError {
+pub(super) fn tls_error(api: &str, s: HRESULT) -> NetError {
     NetError::Tls(format!("{api}: {}", std::io::Error::from_raw_os_error(s)))
 }
 

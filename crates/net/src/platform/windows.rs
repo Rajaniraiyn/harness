@@ -1,6 +1,7 @@
 //! Windows uses one lazy async `WinHTTP` session per client. With
-//! `winsock-transport`, the native stack handles HTTP/1.1, HTTP/2 and
-//! WebSocket, and uses `WinHTTP` for HTTP/3 and system proxy resolution.
+//! `winsock-transport`, the native stack handles HTTP/1.1, HTTP/2, HTTP/3
+//! (its own QUIC) and WebSocket, and uses `WinHTTP` only for system proxy
+//! resolution.
 //!
 //! `WinHTTP` rewrites redirect methods like browsers and forwards credentials
 //! across origins. The `REDIRECT` callback strips those credentials. See
@@ -11,6 +12,7 @@ mod ffi;
 mod native;
 #[cfg(feature = "winsock-transport")]
 mod proxy;
+#[cfg(not(feature = "winsock-transport"))]
 mod transfer;
 #[cfg(not(feature = "winsock-transport"))]
 mod ws;
@@ -21,11 +23,17 @@ use std::sync::{Arc, OnceLock};
 use http::Uri;
 use windows_sys::Win32::Networking::WinHttp as wh;
 
-use self::ffi::{Handle, Hinternet};
+#[cfg(not(feature = "winsock-transport"))]
+use self::ffi::Hinternet;
+use self::ffi::Handle;
 use super::Prepared;
 use crate::error::NetError;
-use crate::options::{ClientOptions, HttpVersionPref, NetworkAccess};
-use crate::policy::{self, CREDENTIAL_HEADERS, ProxyOptions};
+#[cfg(not(feature = "winsock-transport"))]
+use crate::options::HttpVersionPref;
+use crate::options::{ClientOptions, NetworkAccess};
+#[cfg(not(feature = "winsock-transport"))]
+use crate::policy::CREDENTIAL_HEADERS;
+use crate::policy::{self, ProxyOptions};
 use crate::reactor::ChunkSender;
 use crate::windows::Autologon;
 
@@ -86,7 +94,7 @@ impl PlatformWebSocket {
 /// against a host without UDP 443, 4.09 s once, also with an HTTP/2
 /// connection to it pooled). The broken-alternative penalty in `altsvc` is
 /// what bounds that to once per penalty.
-const QUIC_HANDSHAKE: std::time::Duration = std::time::Duration::from_secs(2);
+pub(super) const QUIC_HANDSHAKE: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Advance [`crate::network`] when the default network may have changed:
 /// joining or leaving a network (Wi-Fi, dock, VPN, tether) adds or removes a
@@ -127,6 +135,7 @@ pub(crate) fn watch_network() {
 pub(super) struct Session {
     handle: Handle,
     /// This `winhttp.dll` speaks HTTP/3 (probed once at open).
+    #[cfg(not(feature = "winsock-transport"))]
     h3: bool,
     /// System-proxy answers for the native stack ([`ProxyOptions::System`]).
     #[cfg(feature = "winsock-transport")]
@@ -170,7 +179,7 @@ impl PlatformClient {
         })
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(feature = "winsock-transport")))]
     fn session(&self) -> Result<&Arc<Session>, NetError> {
         self.winhttp.session()
     }
@@ -205,6 +214,7 @@ impl WinHttp {
     }
 
     /// Hand the request to `WinHTTP`; head and body arrive through `body`.
+    #[cfg(not(feature = "winsock-transport"))]
     fn start(&self, req: Prepared, body: ChunkSender) -> Result<(), NetError> {
         transfer::start(self.session()?, &self.options, req, body)
     }
@@ -278,7 +288,10 @@ fn open_session(options: &ClientOptions) -> Result<Session, NetError> {
     };
     let handle = Handle::new(raw, "WinHttpOpen")?;
     let h = handle.raw();
+    // The native stack only resolves proxies through this session.
+    #[cfg(not(feature = "winsock-transport"))]
     let h3 = enable_protocols(h, options.http_version);
+    #[cfg(not(feature = "winsock-transport"))]
     if h3 {
         // Session-only option. A QUIC handshake is one round trip plus a
         // retransmit or two: `QUIC_HANDSHAKE` covers ~600 ms RTT paths and
@@ -292,6 +305,7 @@ fn open_session(options: &ClientOptions) -> Result<Session, NetError> {
     }
     let session = Session {
         handle,
+        #[cfg(not(feature = "winsock-transport"))]
         h3,
         #[cfg(feature = "winsock-transport")]
         proxies: matches!(options.proxy, ProxyOptions::System).then(proxy::ProxyCache::default),
@@ -341,6 +355,7 @@ const SOCKET_PRIORITY_HINT_VERY_LOW: u32 = 0;
 /// HTTP/3 (it rejects a mask naming it otherwise). The session mask keeps
 /// HTTP/2 only: HTTP/3 is per request (`Prepared::h3`), so a penalized
 /// origin stays on TCP under `Http3` too.
+#[cfg(not(feature = "winsock-transport"))]
 fn enable_protocols(h: Hinternet, pref: HttpVersionPref) -> bool {
     use wh::{WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL as ENABLE, WINHTTP_PROTOCOL_FLAG_HTTP2 as H2};
     if pref == HttpVersionPref::Http1 {
@@ -352,12 +367,14 @@ fn enable_protocols(h: Hinternet, pref: HttpVersionPref) -> bool {
 }
 
 /// Security flags for `accept_invalid_certs`.
+#[cfg(not(feature = "winsock-transport"))]
 const INSECURE_FLAGS: u32 = wh::SECURITY_FLAG_IGNORE_UNKNOWN_CA
     | wh::SECURITY_FLAG_IGNORE_CERT_DATE_INVALID
     | wh::SECURITY_FLAG_IGNORE_CERT_CN_INVALID
     | wh::SECURITY_FLAG_IGNORE_CERT_WRONG_USAGE;
 
 /// An opened, fully configured request (callback and context not yet set).
+#[cfg(not(feature = "winsock-transport"))]
 struct Opened {
     /// Connect handle — must outlive `request`.
     connect: Handle,
@@ -367,10 +384,10 @@ struct Opened {
     strip_origin: Option<Origin>,
 }
 
+#[cfg(not(feature = "winsock-transport"))]
 impl Opened {
     /// Status callback flags: `base`, plus `REDIRECT` when credentials may
     /// need stripping.
-    #[cfg(not(feature = "winsock-transport"))]
     fn callback_flags(&self, base: u32) -> u32 {
         if self.strip_origin.is_some() {
             base | wh::WINHTTP_CALLBACK_FLAG_REDIRECT
@@ -383,6 +400,7 @@ impl Opened {
 /// Open + configure a request on a fresh connect handle (`WinHttpConnect`
 /// does no I/O; `WinHTTP` pools and reuses connections per session, so
 /// back-to-back requests to one origin skip TCP + TLS).
+#[cfg(not(feature = "winsock-transport"))]
 fn open_request(
     session: &Session,
     req: &Prepared,
@@ -438,6 +456,7 @@ fn open_request(
 }
 
 /// Per-request policy mapping (before the callback / context exist).
+#[cfg(not(feature = "winsock-transport"))]
 fn configure(
     h: Hinternet,
     session: &Session,
@@ -512,6 +531,7 @@ impl Origin {
     /// `REDIRECT` callback: drop credential headers when the next hop
     /// (`next`, unparsable = foreign) leaves this origin. Once stripped they
     /// stay stripped, as in fetch.
+    #[cfg(not(feature = "winsock-transport"))]
     fn on_redirect(&self, gate: &ffi::Gate, next: Option<&Uri>) {
         let this = policy::Origin {
             secure: self.secure,

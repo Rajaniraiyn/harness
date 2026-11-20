@@ -1,5 +1,15 @@
 //! Thin `WinHTTP` helpers: owned handles, the close gate, callback contexts,
 //! option setters, URL cracking, header marshalling and error mapping.
+//! The Winsock build uses `WinHTTP` only to resolve proxies, so most of
+//! these serve the default build alone.
+
+#![cfg_attr(
+    feature = "winsock-transport",
+    expect(
+        dead_code,
+        reason = "transfer helpers of the WinHTTP build; the Winsock build resolves proxies only"
+    )
+)]
 
 use std::borrow::Cow;
 use std::ffi::{CStr, c_void};

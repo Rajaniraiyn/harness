@@ -137,7 +137,7 @@ const HUFFMAN: Huffman = {
 
 /// Decode a Huffman string (RFC 7541 §5.2): padding must be < 8 bits of
 /// the EOS prefix (all ones); an encoded EOS is an error.
-fn huffman_decode(src: &[u8], out: &mut Vec<u8>) -> Result<(), NetError> {
+pub(super) fn huffman_decode(src: &[u8], out: &mut Vec<u8>) -> Result<(), NetError> {
     let h = &HUFFMAN;
     let (mut code, mut first, mut index, mut len) = (0i32, 0i32, 0i32, 0usize);
     // Bits consumed since the last symbol, all ones so far.
@@ -173,7 +173,7 @@ fn huffman_decode(src: &[u8], out: &mut Vec<u8>) -> Result<(), NetError> {
 }
 
 /// Prefix integer (RFC 7541 §5.1) at `b[*at..]` with an `n`-bit prefix.
-fn integer(b: &[u8], at: &mut usize, n: u32) -> Result<usize, NetError> {
+pub(super) fn integer(b: &[u8], at: &mut usize, n: u32) -> Result<usize, NetError> {
     let max = (1usize << n) - 1;
     let first = *b.get(*at).ok_or_else(|| bad("truncated integer"))?;
     *at += 1;
@@ -196,7 +196,7 @@ fn integer(b: &[u8], at: &mut usize, n: u32) -> Result<usize, NetError> {
     }
 }
 
-fn encode_integer(out: &mut Vec<u8>, flags: u8, n: u32, mut v: usize) {
+pub(super) fn encode_integer(out: &mut Vec<u8>, flags: u8, n: u32, mut v: usize) {
     let max = (1usize << n) - 1;
     if v < max {
         out.push(flags | v as u8);
@@ -216,7 +216,7 @@ const ENTRY_OVERHEAD: usize = 32;
 
 /// A field name: pseudo-headers (`:status`) are not `HeaderName`s.
 #[derive(Clone, Debug)]
-enum Name {
+pub(super) enum Name {
     Pseudo(Bytes),
     Header(HeaderName),
     /// Not a valid HTTP/2 field name: kept (the table stays in sync), but
@@ -233,7 +233,7 @@ impl Name {
     }
 
     /// From wire bytes: lowercase only (RFC 9113 §8.2.1).
-    fn parse(raw: Bytes) -> Self {
+    pub(super) fn parse(raw: Bytes) -> Self {
         if raw.is_empty() || raw.iter().any(u8::is_ascii_uppercase) {
             return Self::Invalid(raw);
         }
@@ -274,7 +274,7 @@ pub(crate) struct Block {
 
 impl Block {
     /// Add one decoded field; `Err` names what makes the list malformed.
-    fn add(&mut self, name: Name, value: Bytes) -> Result<(), &'static str> {
+    pub(super) fn add(&mut self, name: Name, value: Bytes) -> Result<(), &'static str> {
         let name = match name {
             Name::Header(h) => h,
             Name::Invalid(_) => return Err("header name"),
@@ -298,7 +298,7 @@ impl Block {
 }
 
 /// Headers HTTP/2 forbids (RFC 9113 §8.2.2).
-fn connection_specific(name: &HeaderName) -> bool {
+pub(super) fn connection_specific(name: &HeaderName) -> bool {
     use http::header;
     *name == header::CONNECTION
         || *name == header::TRANSFER_ENCODING

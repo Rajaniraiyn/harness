@@ -1158,6 +1158,7 @@ fn loopback_ndjson_trickle_is_delivered_per_line() {
 /// The head reports where `WinHTTP`'s own redirects ended (Alt-Svc is
 /// learned against that origin).
 #[test]
+#[cfg(not(feature = "winsock-transport"))]
 fn native_redirect_reports_effective_url() {
     use crate::reactor::BodyStream;
     static OK: &[Step] = &[Step::Write(
@@ -1195,6 +1196,7 @@ fn native_redirect_reports_effective_url() {
 /// The per-request HTTP/3 options are accepted where the build has HTTP/3
 /// (probed once per session; without it the request stays on TCP).
 #[test]
+#[cfg(not(feature = "winsock-transport"))]
 fn h3_request_options_apply() {
     let c = loopback();
     let session = c.inner.backend.session().expect("session");

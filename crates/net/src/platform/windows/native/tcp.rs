@@ -31,7 +31,7 @@ use crate::error::NetError;
 const ATTEMPT_DELAY: Duration = Duration::from_millis(250);
 
 /// `WSAStartup` once per process (never paired with `WSACleanup`, like std).
-fn startup() -> io::Result<()> {
+pub(super) fn startup() -> io::Result<()> {
     static INIT: OnceLock<i32> = OnceLock::new();
     let rc = *INIT.get_or_init(|| {
         let mut data = MaybeUninit::<ws::WSADATA>::zeroed();
@@ -45,7 +45,7 @@ fn startup() -> io::Result<()> {
     }
 }
 
-fn last_error() -> io::Error {
+pub(super) fn last_error() -> io::Error {
     // SAFETY: no preconditions.
     io::Error::from_raw_os_error(unsafe { ws::WSAGetLastError() })
 }
@@ -211,7 +211,7 @@ impl Socket {
 }
 
 /// `sockaddr_in` / `sockaddr_in6` for `addr`.
-fn sockaddr(addr: &SocketAddr) -> (ws::SOCKADDR_INET, i32) {
+pub(super) fn sockaddr(addr: &SocketAddr) -> (ws::SOCKADDR_INET, i32) {
     let mut sa = ws::SOCKADDR_INET::default();
     match addr {
         SocketAddr::V4(a) => {

@@ -434,7 +434,7 @@ impl ChunkSender {
 
     /// Bytes the consumer takes before the backend is paused: the most a
     /// read should ask for ([`crate::util::read_len`]).
-    #[cfg(windows)]
+    #[cfg(all(windows, not(feature = "winsock-transport")))]
     pub(crate) fn room(&self) -> usize {
         self.shared
             .high_water

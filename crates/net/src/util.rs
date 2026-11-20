@@ -63,7 +63,7 @@ pub(crate) const fn bodyless(status: u16) -> bool {
 /// `arrived` (a transport that cannot tell passes the buffer space it has),
 /// bounded by the consumer's backpressure `room`; never zero, so a read
 /// always makes progress. No content-type cases, no timing heuristics.
-#[cfg(windows)]
+#[cfg(all(windows, not(feature = "winsock-transport")))]
 pub(crate) const fn read_len(arrived: usize, room: usize) -> usize {
     let n = if arrived < room { arrived } else { room };
     if n == 0 { 1 } else { n }

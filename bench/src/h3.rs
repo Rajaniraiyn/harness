@@ -77,6 +77,7 @@ pub(crate) fn group() -> Group {
     systems.extend([sys("net-h2", net, "h2"), sys("net-h1", net, "h1")]);
     if cfg!(windows) {
         systems.extend([
+            sys("native-h3", "bench-net-proto-winsock", "h3"),
             sys("native-h2", "bench-net-proto-winsock", "h2"),
             sys("native-h1", "bench-net-proto-winsock", "h1"),
             sys("winhttp-h3", "bench-winhttp-proto", "h3"),
@@ -130,7 +131,7 @@ h3: one origin (`bench-h3-server`: quinn + h3 on UDP, hyper h1 / h2 on TCP, rust
 self-signed cert, same port) and one client per column with the protocol forced: `net-*`
 = `net` (WinHTTP) with `HttpVersionPref::Http1` / default `Auto` (ALPN h2) / `h3_hint(origin)`;
 `native-*` = `net` built with `winsock-transport` (own h1 / h2 framing, SChannel;
-Windows);
+own QUIC + HTTP/3 over Winsock UDP with SChannel's QUIC TLS; Windows);
 `winhttp-*` = raw synchronous WinHTTP with `ENABLE_HTTP_PROTOCOL` = 0 / HTTP2 / HTTP2|HTTP3;
 `msquic-h3` = MsQuic (SChannel + BCrypt, built from source) + `h3` crate via `h3-msquic-async`;
 `quinn-h3` = quinn + h3 + rustls, 0-RTT on reconnect; `reqwest-*` = reqwest 0.13 `http1_only` /
