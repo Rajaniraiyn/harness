@@ -1,4 +1,5 @@
-//! Windows/MSVC: embed the app manifest and harden the binary. No-op elsewhere.
+//! Platform binary hardening: Windows/MSVC manifest + delay-load; macOS
+//! dead_strip / export hiding. No-op elsewhere.
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
@@ -8,6 +9,9 @@ fn main() {
         // Drop unused system dylibs (libiconv.2.dylib pulled by std, plus
         // Foundation.framework which `net` loads lazily on first session).
         println!("cargo:rustc-link-arg-bins=-Wl,-dead_strip_dylibs");
+        // No plugins / dylib clients: hide every global so dead_strip and the
+        // exports trie stay minimal (measured: LC_DYLD_EXPORTS_TRIE shrinks).
+        println!("cargo:rustc-link-arg-bins=-Wl,-no_exported_symbols");
         return;
     }
     if os != "windows" || env != "msvc" {
