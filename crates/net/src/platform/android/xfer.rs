@@ -1690,17 +1690,12 @@ fn run_hop<'a>(
 /// for its scheme, or bypassed). `https://` proxies never get here
 /// (`PlatformClient::new` rejects them).
 fn custom_proxy<'p>(c: &'p CustomProxy, target: &Uri) -> Option<&'p ProxyUrl> {
-    let host = target.host()?.trim_start_matches('[').trim_end_matches(']');
-    let host = host.to_ascii_lowercase();
-    let bypassed = c.bypass.iter().any(|p| match &**p {
-        "*" => true,
-        "<local>" => !host.contains('.') && !host.contains(':'),
-        p => p.strip_prefix("*.").map_or(host == p, |domain| {
-            host.strip_suffix(domain)
-                .is_some_and(|sub| sub.ends_with('.'))
-        }),
-    });
-    if bypassed { None } else { c.for_target(target) }
+    let host = crate::util::unbracket(target.host()?).to_ascii_lowercase();
+    if c.bypasses(&host) {
+        None
+    } else {
+        c.for_target(target)
+    }
 }
 
 fn no_proxy<'a>(env: &mut Env<'a>) -> Result<JObject<'a>, NetError> {

@@ -391,6 +391,21 @@ pub struct CustomProxy {
 }
 
 impl CustomProxy {
+    /// `host` (lowercase, no IPv6 brackets) matches a [`Self::bypass`]
+    /// entry: `host`, `*.domain` (any subdomain), `<local>` (single-label
+    /// names), `*`.
+    #[cfg(any(feature = "winsock-transport", target_os = "android", test))]
+    pub(crate) fn bypasses(&self, host: &str) -> bool {
+        self.bypass.iter().any(|p| match &**p {
+            "*" => true,
+            "<local>" => !host.contains(['.', ':']),
+            p => p.strip_prefix("*.").map_or(host == p, |d| {
+                host.strip_suffix(d)
+                    .is_some_and(|sub| sub.ends_with('.') && sub.len() > 1)
+            }),
+        })
+    }
+
     /// Proxy for `target` (`https` / `wss` use the `https` proxy, else `http`).
     #[inline]
     pub fn for_target(&self, target: &Uri) -> Option<&ProxyUrl> {
@@ -444,7 +459,7 @@ impl std::str::FromStr for ProxyUrl {
         }
         let host = uri.host().filter(|h| !h.is_empty()).ok_or_else(bad)?;
         Ok(Self {
-            host: host.trim_start_matches('[').trim_end_matches(']').into(),
+            host: crate::util::unbracket(host).into(),
             port: uri.port_u16().unwrap_or(8080),
             tls: uri.scheme_str() == Some("https"),
         })
@@ -489,6 +504,24 @@ impl ProxyOptions {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn bypass_patterns() {
+        let proxy = |bypass: &[&str]| super::CustomProxy {
+            http: None,
+            https: None,
+            bypass: bypass.iter().map(|&b| b.into()).collect(),
+        };
+        let b = proxy(&["corp.example", "*.internal", "<local>"]);
+        assert!(b.bypasses("corp.example"));
+        assert!(!b.bypasses("www.corp.example"));
+        assert!(b.bypasses("a.b.internal"));
+        assert!(!b.bypasses("internal.example"));
+        assert!(!b.bypasses("xinternal.example"));
+        assert!(b.bypasses("intranet"));
+        assert!(!b.bypasses("example.com"));
+        assert!(proxy(&["*"]).bypasses("anything.com"));
+    }
+
     use super::*;
     use http::Method;
 

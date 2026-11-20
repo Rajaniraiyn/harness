@@ -33,19 +33,6 @@ fn is_loopback(host: &str) -> bool {
             .is_ok_and(|ip| ip.is_loopback())
 }
 
-/// `host` matches an explicit bypass entry: `host`, `*.domain` (any
-/// subdomain), `<local>` (single-label names), `*`.
-fn bypassed(bypass: &[Box<str>], host: &str) -> bool {
-    bypass.iter().any(|p| match &**p {
-        "*" => true,
-        "<local>" => !host.contains(['.', ':']),
-        p => p.strip_prefix("*.").map_or(host == p, |d| {
-            host.strip_suffix(d)
-                .is_some_and(|sub| sub.ends_with('.') && sub.len() > 1)
-        }),
-    })
-}
-
 /// A proxy as the origin of its own (plain) connection.
 fn proxy_origin(p: &ProxyUrl) -> Result<Origin, NetError> {
     if p.tls {
@@ -75,7 +62,7 @@ impl Shared {
             ProxyOptions::None => None,
             ProxyOptions::Custom(c) => c
                 .for_target(&req.uri)
-                .filter(|_| !bypassed(&c.bypass, &origin.host))
+                .filter(|_| !c.bypasses(&origin.host))
                 .map(proxy_origin)
                 .transpose()?,
             ProxyOptions::System => {
@@ -228,22 +215,6 @@ async fn failover(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn bypass_patterns() {
-        let b: Vec<Box<str>> = ["corp.example", "*.internal", "<local>"]
-            .into_iter()
-            .map(Into::into)
-            .collect();
-        assert!(bypassed(&b, "corp.example"));
-        assert!(!bypassed(&b, "www.corp.example"));
-        assert!(bypassed(&b, "a.b.internal"));
-        assert!(!bypassed(&b, "internal.example"));
-        assert!(!bypassed(&b, "xinternal.example"));
-        assert!(bypassed(&b, "intranet"));
-        assert!(!bypassed(&b, "example.com"));
-        assert!(bypassed(&["*".into()], "anything.com"));
-    }
 
     #[test]
     fn system_hops_parse() {
