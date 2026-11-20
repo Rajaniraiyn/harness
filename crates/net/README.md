@@ -11,7 +11,10 @@ OS-native HTTP and WebSocket client with system TLS.
 
 ## Features
 
-- **SSE** — portable `Response::events()` / `SseStream` over `BodyStream` on every OS.
+- **SSE and other framed bodies** — `Response::events()` (an `SseStream`) on every OS; any
+  `FrameDecoder` frames a body with `BodyStream::frames` (`LineDecoder` for JSON Lines / NDJSON).
+- **Codecs** — a wire format (JSON, …) plugs in as `Encode<T>` / `Decode<T>`:
+  `Request::encoded`, `Response::decode`, `WsMessage::decode`. `net` has no serde dependency.
 - **HTTP/2 / HTTP/3** — wired where the OS stack allows (`http_version` Auto/Http3,
   `alt_svc_dir`; see below).
 - **WebSocket** — Apple, Windows, Linux (curl ≥ 7.86). Android returns `NetError::Unsupported`.

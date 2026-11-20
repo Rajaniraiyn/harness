@@ -20,15 +20,12 @@
 
 use std::fmt;
 use std::ops::Range;
-use std::pin::Pin;
-use std::task::{Context, Poll};
 
 use bytes::{Bytes, BytesMut};
-use futures_core::Stream;
 
 use crate::codec::Text;
 use crate::error::NetError;
-use crate::reactor::BodyStream;
+use crate::frames::{FrameDecoder, Frames};
 
 /// Default cap on a single line / event payload.
 pub const DEFAULT_MAX_EVENT_BYTES: usize = 1024 * 1024;
@@ -721,77 +718,30 @@ impl State {
     }
 }
 
-/// Incremental SSE decoder over a [`BodyStream`].
-///
-/// Events are decoded straight out of each body chunk: once a chunk is in
-/// hand, `poll_next` takes no lock and touches no waker until it is drained.
-#[derive(Debug)]
-pub struct SseStream {
-    body: BodyStream,
-    decoder: SseDecoder,
-    done: bool,
-}
+impl FrameDecoder for SseDecoder {
+    type Frame = SseEvent;
 
-impl SseStream {
-    /// Decode `body` with default limits.
     #[inline]
-    pub fn new(body: BodyStream) -> Self {
-        Self::with_decoder(body, SseDecoder::default())
+    fn feed(&mut self, chunk: Bytes) {
+        Self::feed(self, chunk);
     }
 
-    /// Decode `body` with a configured decoder.
     #[inline]
-    pub fn with_decoder(body: BodyStream, decoder: SseDecoder) -> Self {
-        Self {
-            body,
-            decoder,
-            done: false,
-        }
+    fn next_frame(&mut self) -> Result<Option<SseEvent>, NetError> {
+        self.next_event()
     }
 
-    /// Decoder state (last event id / retry) for reconnect logic.
-    #[inline]
-    pub fn decoder(&self) -> &SseDecoder {
-        &self.decoder
-    }
-
-    /// Terminal error: nothing follows it, so the transfer is released now
-    /// (not when the caller drops an exhausted stream).
-    #[cold]
-    fn end(&mut self, err: NetError) -> NetError {
-        self.decoder.reset_pending();
-        self.done = true;
-        self.body.cancel();
-        err
+    /// An unterminated event is discarded (per spec).
+    fn finish(&mut self) -> Result<Option<SseEvent>, NetError> {
+        self.reset_pending();
+        Ok(None)
     }
 }
 
-impl Stream for SseStream {
-    type Item = Result<SseEvent, NetError>;
-
-    /// Drain the decoder, pulling a chunk whenever it runs dry, until an
-    /// event, the end or `Pending`.
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let this = self.get_mut();
-        loop {
-            match this.decoder.next_event() {
-                Ok(Some(ev)) => return Poll::Ready(Some(Ok(ev))),
-                Err(e) => return Poll::Ready(Some(Err(this.end(e)))),
-                Ok(None) if this.done => return Poll::Ready(None),
-                Ok(None) => {}
-            }
-            match Pin::new(&mut this.body).poll_next(cx) {
-                Poll::Ready(Some(Ok(chunk))) => this.decoder.feed(chunk),
-                Poll::Ready(Some(Err(e))) => return Poll::Ready(Some(Err(this.end(e)))),
-                Poll::Ready(None) => {
-                    this.decoder.reset_pending();
-                    this.done = true;
-                }
-                Poll::Pending => return Poll::Pending,
-            }
-        }
-    }
-}
+/// The events of a response body ([`crate::Response::events`]); its
+/// [`decoder`](Frames::decoder) has the last event id and retry for a
+/// reconnect.
+pub type SseStream = Frames<SseDecoder>;
 
 /// Decode a complete buffered SSE payload (an unterminated last event is
 /// discarded, as at the end of a stream).
@@ -1181,9 +1131,13 @@ mod tests {
 
     #[test]
     fn stream_over_body() {
-        use std::task::Waker;
+        use futures_core::Stream;
+        use std::pin::Pin;
+        use std::task::{Context, Poll, Waker};
+
+        use crate::reactor::BodyStream;
         let (tx, rx) = BodyStream::pair();
-        let mut s = SseStream::new(rx);
+        let mut s = rx.frames(SseDecoder::default());
         let mut cx = Context::from_waker(Waker::noop());
         tx.push(&b"data: a\n\ndata: b\r\n\r\nda"[..]);
         tx.push(&b"ta: c\n\n"[..]);
@@ -1197,11 +1151,14 @@ mod tests {
 
     #[test]
     fn terminal_error_releases_the_transfer() {
+        use std::pin::Pin;
         use std::sync::Arc;
         use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::task::Waker;
+        use std::task::{Context, Poll, Waker};
 
-        use crate::reactor::BodyControl;
+        use futures_core::Stream;
+
+        use crate::reactor::{BodyControl, BodyStream};
 
         #[derive(Default)]
         struct Cancels(AtomicUsize);
@@ -1214,7 +1171,7 @@ mod tests {
         let (tx, rx) = BodyStream::pair();
         let probe = Arc::new(Cancels::default());
         tx.set_control(Arc::clone(&probe) as Arc<dyn BodyControl>);
-        let mut s = SseStream::with_decoder(rx, SseDecoder::with_max_event_bytes(8));
+        let mut s = rx.frames(SseDecoder::with_max_event_bytes(8));
         tx.push(&b"data: far too long for the cap\n\n"[..]);
         let mut cx = Context::from_waker(Waker::noop());
         assert!(matches!(

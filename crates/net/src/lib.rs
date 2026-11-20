@@ -20,6 +20,7 @@
 mod altsvc;
 mod codec;
 mod error;
+mod frames;
 #[cfg(any(not(target_os = "android"), test))]
 mod network;
 mod options;
@@ -34,6 +35,7 @@ mod ws;
 
 pub use codec::{Decode, Encode, Text};
 pub use error::{IoError, NetError, TimeoutPhase};
+pub use frames::{DEFAULT_MAX_LINE_BYTES, FrameDecoder, Frames, LineDecoder};
 pub use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Version};
 pub use options::{
     ClientOptions, ConstrainedNetworks, CookiePolicy, HttpVersionPref, RequestOptions,

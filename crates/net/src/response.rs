@@ -4,7 +4,7 @@ use http::{HeaderMap, StatusCode, Version};
 use crate::codec::{Decode, Text};
 use crate::error::NetError;
 use crate::reactor::BodyStream;
-use crate::sse::SseStream;
+use crate::sse::{SseDecoder, SseStream};
 
 /// Final response head delivered by a backend.
 #[derive(Debug)]
@@ -133,7 +133,7 @@ impl Response {
     /// Decode the body as a Server-Sent Events stream (portable over every OS backend).
     #[inline]
     pub fn events(self) -> SseStream {
-        SseStream::new(self.body)
+        self.body.frames(SseDecoder::default())
     }
 }
 
