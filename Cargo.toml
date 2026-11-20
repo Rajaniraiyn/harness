@@ -119,6 +119,10 @@ net = { workspace = true }
 qos = { workspace = true }
 rt = { workspace = true }
 
+[dev-dependencies]
+# examples/pgo-train.rs polls response bodies.
+futures-core = { workspace = true }
+
 [profile.dev]
 opt-level = 0
 debug = "line-tables-only"

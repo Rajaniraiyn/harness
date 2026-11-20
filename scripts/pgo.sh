@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# Profile-guided release build of `harness` (`mise run build-pgo`; `NIGHTLY=1`
+# for the build-min lane on top). Steps: instrumented build of the binary and
+# examples/pgo-train, a training run, `llvm-profdata merge`, then the optimized
+# build. Code the training never reached is optimized for size as cold.
+#
+# Output: target/<host>/release/harness(.exe). Profiles: target/pgo/.
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+toolchain=${NIGHTLY:+nightly}
+toolchain=${toolchain:-stable}
+host=$(rustc "+$toolchain" -vV | sed -n 's/^host: //p')
+sysroot=$(rustc "+$toolchain" --print sysroot)
+profdata="$sysroot/lib/rustlib/$host/bin/llvm-profdata"
+[ -x "$profdata" ] || [ -x "$profdata.exe" ] || {
+  echo "llvm-profdata missing: rustup +$toolchain component add llvm-tools" >&2
+  exit 1
+}
+
+pgo="$(pwd -W 2>/dev/null || pwd)/target/pgo"
+rm -rf "$pgo"
+mkdir -p "$pgo/raw"
+
+# Shared flags: the same for both builds so function hashes line up.
+base=()
+build=(--release --target "$host")
+if [ -n "${NIGHTLY:-}" ]; then
+  base+=(-Zunstable-options -Cpanic=immediate-abort)
+  build+=(-Zbuild-std=std,panic_abort -Zbuild-std-features=optimize_for_size)
+fi
+
+echo "== instrumented build"
+RUSTFLAGS="${base[*]} -Cprofile-generate=$pgo/raw -Cllvm-args=-vp-counters-per-site=8" \
+  cargo "+$toolchain" build "${build[@]}" --bin harness --example pgo-train
+
+echo "== training"
+"target/$host/release/examples/pgo-train"
+
+echo "== merge"
+"$profdata" merge -o "$pgo/harness.profdata" "$pgo"/raw/*.profraw
+
+echo "== optimized build"
+RUSTFLAGS="${base[*]} -Cprofile-use=$pgo/harness.profdata -Cllvm-args=-pgo-warn-missing-function=false ${PGO_LLVM_ARGS:-}" \
+  cargo "+$toolchain" build "${build[@]}" --bin harness --example pgo-train 2>&1 | tee "$pgo/use.log"
+
+# Profiles match functions by symbol and control-flow hash: a mismatch means
+# the training build differed from this one and that profile was dropped.
+mismatches=$(grep -c "control flow change\|hash mismatch" "$pgo/use.log" || true)
+echo "profile hash mismatches: $mismatches"
+ls -l "target/$host/release/harness"*
