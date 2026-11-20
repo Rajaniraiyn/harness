@@ -161,20 +161,6 @@ impl Files {
         self.recent.clear();
     }
 
-    /// Byte offsets in `path` of the characters `query` matches, for
-    /// highlighting a hit. Empty when it does not match.
-    pub fn positions(&mut self, query: &str, path: &str, out: &mut Vec<usize>) {
-        out.clear();
-        let base = path.trim_end_matches('/').rfind('/').map_or(0, |i| i + 1);
-        let q = score::Query::new(query);
-        let mask = score::mask(path.as_bytes());
-        if q.score(path, base, mask, &mut self.scratch, Some(out))
-            .is_none()
-        {
-            out.clear();
-        }
-    }
-
     /// Entries for the `\0`-separated sorted paths in `self.paths`: each file,
     /// then every folder the first time a path enters it. Sorted paths that
     /// share a prefix are contiguous, so comparing with the previous path finds
@@ -291,7 +277,7 @@ impl Files {
     }
 
     /// [`Files::hits`], each with the byte offsets of the characters `query`
-    /// (the query searched) matches, as [`Files::positions`] gives them.
+    /// (the query searched) matches, for highlighting.
     pub fn marked_hits<'a>(
         &'a mut self,
         query: &str,
@@ -426,7 +412,7 @@ mod tests {
     }
 
     #[test]
-    fn boost_and_positions() {
+    fn boost_and_marks() {
         let mut f = files(&["a/notes.md", "b/notes.md", "c/notes.md"]);
         assert_eq!(
             search(&mut f, "notes")[0],
@@ -437,14 +423,11 @@ mod tests {
         assert_eq!(search(&mut f, "notes")[0], "c/notes.md", "boosted first");
         f.boost("missing.md");
         assert_eq!(f.boosted, ["c/notes.md"], "unknown paths ignored");
-        let mut pos = Vec::new();
-        f.positions("nmd", "c/notes.md", &mut pos);
-        assert_eq!(pos, [2, 8, 9]);
         f.search("nmd", 1);
         let marked: Vec<_> = f.marked_hits("nmd").collect();
-        assert_eq!(marked, [("c/notes.md", pos.clone())], "same as `positions`");
-        f.positions("zz", "c/notes.md", &mut pos);
-        assert_eq!(pos.len(), 0, "no match, no positions");
+        assert_eq!(marked, [("c/notes.md", vec![2, 8, 9])], "byte offsets");
+        let marked: Vec<_> = f.marked_hits("zz").collect();
+        assert_eq!(marked, [("c/notes.md", vec![])], "no match, no marks");
     }
 
     #[test]
