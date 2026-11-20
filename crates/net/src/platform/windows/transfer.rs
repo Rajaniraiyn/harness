@@ -49,9 +49,14 @@
 //!   progress (the body's `REQUEST_SENT` and `SENDREQUEST_COMPLETE` both
 //!   wait for the response).
 //!
-//! Hot path per body chunk: one uncontended lock on the read buffer when the
-//! read is issued and one when it completes; flow and phase are atomics.
+//! Reads are owned by a [`Claim`]: proof of holding [`BUSY`], minted when
+//! the pump wins it, lent to `WinHTTP` with the query / read, minted again by
+//! that operation's completion, and ended by releasing `BUSY` or by the
+//! transfer's end. Issuing a read or touching the read buffer without one
+//! does not compile, so the buffer needs no lock: the hot path per body
+//! chunk is atomics only (flow, phase, `BUSY`).
 
+use std::cell::UnsafeCell;
 use std::ffi::c_void;
 use std::future::Future;
 use std::pin::Pin;
@@ -93,7 +98,8 @@ const READING: u8 = 1;
 const DONE: u8 = 1 << 1;
 /// Consumer asked us to stop reading (level from the core).
 const PAUSED: u8 = 1 << 2;
-/// A query / read owns the buffer (in flight, or its completion is being handled).
+/// A query / read owns the buffer (in flight, or its completion is being
+/// handled): held by exactly one [`Claim`].
 const BUSY: u8 = 1 << 3;
 /// The request opened a connection (`CONNECTED_TO_SERVER`); without it,
 /// `WinHTTP` reused a kept-alive one.
@@ -126,9 +132,8 @@ pub(super) struct Transfer {
     /// The last URL `WinHTTP` redirected to (it follows natively).
     redirected: Option<Mutex<Option<Uri>>>,
     body_tx: ChunkSender,
-    /// Exclusively owned by whoever set [`BUSY`]; the mutex only makes that
-    /// hand-off safe Rust (it is never contended).
-    buf: Mutex<BytesMut>,
+    /// The read buffer, reachable only through a [`Claim`].
+    buf: ReadBuf,
     flags: AtomicU8,
     /// Declared body bytes still to read, or [`UNKNOWN`].
     left: AtomicU64,
@@ -186,6 +191,148 @@ impl Wake for DeadlineWake {
     }
 }
 
+/// [`Transfer::buf`]: no lock, because only the holder of the transfer's one
+/// [`Claim`] reaches it.
+struct ReadBuf(UnsafeCell<BytesMut>);
+
+// SAFETY: the buffer is touched only through `Claim::prepare` / `Claim::take`,
+// and at most one claim per transfer exists at a time (see `Claim`). Its
+// hand-offs are ordered: lend → completion by `WinHTTP`'s own hand-off of the
+// operation (the edge it relies on to fill the buffer), free → next claim by
+// `BUSY` (Release / Acquire).
+unsafe impl Sync for ReadBuf {}
+
+/// Proof of holding [`BUSY`] for one transfer: the only way to issue a query
+/// or read, or to touch its buffer. Minted by [`Transfer::claim`], lent to
+/// `WinHTTP` with the operation ([`Claim::lend`]) and minted again by that
+/// operation's completion ([`Claim::resume`]); it ends by [`Claim::free`] or
+/// with the transfer ([`Claim::finish`], [`Claim::fail`]: `BUSY` then stays
+/// set for good). Every exit consumes it.
+#[must_use]
+struct Claim<'t>(&'t Transfer);
+
+impl<'t> Claim<'t> {
+    /// The claim lent with the operation this notification completes.
+    ///
+    /// # Safety
+    /// Only for `DATA_AVAILABLE` / `READ_COMPLETE` of `ctx`'s request handle
+    /// (before its `HANDLE_CLOSING`): each completes exactly one query /
+    /// read, and those are issued only through [`Claim::lend`].
+    unsafe fn resume(ctx: &'t Transfer) -> Self {
+        Self(ctx)
+    }
+
+    /// Hand the claim to `WinHTTP` with the operation about to be issued:
+    /// its completion owns it from here, possibly inline on this thread.
+    fn lend(self) -> &'t Transfer {
+        self.0
+    }
+
+    /// Clear [`BUSY`]: the next read may be claimed.
+    fn free(self) -> &'t Transfer {
+        self.0.flags.fetch_and(!BUSY, Ordering::Release);
+        self.0
+    }
+
+    fn finish(self) {
+        self.0.finish();
+    }
+
+    fn fail(self, err: NetError) {
+        self.0.fail(err);
+    }
+
+    /// A fresh buffer of `len` bytes for the next read: its spare capacity.
+    fn prepare(&mut self, len: usize) -> *mut u8 {
+        // SAFETY: this claim is the buffer's only accessor (see `ReadBuf`);
+        // the `&mut` ends with this call.
+        let buf = unsafe { &mut *self.0.buf.0.get() };
+        *buf = BytesMut::with_capacity(len);
+        buf.spare_capacity_mut().as_mut_ptr().cast()
+    }
+
+    /// The `n` bytes the completed read wrote.
+    fn take(&mut self, n: usize) -> Bytes {
+        // SAFETY: as in `prepare`; `WinHTTP` is done with the buffer.
+        let buf = unsafe { &mut *self.0.buf.0.get() };
+        let n = n.min(buf.capacity());
+        // SAFETY: WinHTTP initialised `n` bytes of the spare capacity lent
+        // by `read` (the buffer was empty then).
+        unsafe { buf.set_len(n) };
+        let full = std::mem::take(buf);
+        // A bulk read cut short (the body's end) keeps no idle capacity;
+        // chunks under the coalescing size are copied by the core anyway.
+        if n >= crate::reactor::COALESCE_MAX && n * 2 < full.capacity() {
+            Bytes::copy_from_slice(&full)
+        } else {
+            full.freeze()
+        }
+    }
+
+    /// `WinHttpQueryDataAvailable`: `DATA_AVAILABLE` once bytes have arrived.
+    fn query(self) {
+        let t = self.lend();
+        let rc = t.gate.call(|h| {
+            // SAFETY: valid request handle; the count arrives with DATA_AVAILABLE.
+            ffi::pending(unsafe { wh::WinHttpQueryDataAvailable(h, ptr::null_mut()) })
+        });
+        if let Some(Err(code)) = rc {
+            t.fail(ffi::map_error("WinHttpQueryDataAvailable", code));
+        }
+    }
+
+    /// `DATA_AVAILABLE`: read what arrived, within the room.
+    fn on_available(self, arrived: usize) {
+        if arrived == 0 {
+            return self.finish();
+        }
+        let len = crate::util::read_len(arrived, self.0.body_tx.room());
+        self.read(len);
+    }
+
+    /// `WinHttpReadData` of `len` bytes: bytes that arrived or are owed by
+    /// the declared length, so it never waits on a quiet stream.
+    fn read(mut self, len: usize) {
+        let dst = self.prepare(len);
+        let t = self.lend();
+        let rc = t.gate.call(|h| {
+            // SAFETY: `dst` has `len` spare bytes in the lent context's
+            // buffer, untouched until this read's completion (which owns the
+            // claim) or HANDLE_CLOSING. `len` ≤ the DWORD `arrived`, or ≤
+            // the bytes the declared length still owes: the read never waits
+            // on bytes that may not come.
+            ffi::pending(unsafe { wh::WinHttpReadData(h, dst.cast(), len as u32, ptr::null_mut()) })
+        });
+        if let Some(Err(code)) = rc {
+            t.fail(ffi::map_error("WinHttpReadData", code));
+        }
+    }
+
+    /// `READ_COMPLETE` of `n` bytes.
+    fn on_read(mut self, n: usize) {
+        if n == 0 {
+            return self.finish();
+        }
+        let chunk = self.take(n);
+        let t = self.0;
+        let owed = t
+            .left
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |l| {
+                (l != UNKNOWN).then(|| l.saturating_sub(n as u64))
+            })
+            .map(|l| l.saturating_sub(n as u64));
+        // Sized to what arrived, so handed over whole: the core copies a
+        // small chunk into its coalescing tip, a large one passes zero-copy.
+        t.release();
+        t.body_tx.push(chunk);
+        if owed == Ok(0) {
+            // The declared body is complete: no query round trip to learn so.
+            return self.finish();
+        }
+        self.free().pump();
+    }
+}
+
 /// Start a request. Errors before the OS owns the context are returned
 /// directly; later ones arrive through `body_tx`.
 pub(super) fn start(
@@ -235,7 +382,7 @@ fn open(
         strip_origin,
         redirected: follows.then(Mutex::default),
         body_tx,
-        buf: Mutex::new(BytesMut::new()),
+        buf: ReadBuf(UnsafeCell::new(BytesMut::new())),
         flags: AtomicU8::new(0),
         left: AtomicU64::new(UNKNOWN),
         head: req.method == http::Method::HEAD,
@@ -532,100 +679,44 @@ impl Transfer {
     }
 
     fn issue_read(&self) {
-        // Claim the buffer only when reading is allowed.
-        let claimed = self
+        let Some(claim) = self.claim() else { return };
+        // Bytes owed by a declared length: ask for them directly.
+        let owed = usize::try_from(self.left.load(Ordering::Relaxed)).unwrap_or(usize::MAX);
+        let bulk = if self.secure {
+            BULK_READ_TLS
+        } else {
+            BULK_READ
+        };
+        let direct = owed.min(bulk).min(self.body_tx.room());
+        if owed != usize::MAX && direct > QUERY_RELEASE {
+            claim.read(direct);
+        } else {
+            claim.query();
+        }
+    }
+
+    /// Win [`BUSY`] when reading is allowed; the network wait starts now.
+    fn claim(&self) -> Option<Claim<'_>> {
+        let won = self
             .flags
             .try_update(Ordering::AcqRel, Ordering::Acquire, |f| {
                 (f & (READING | DONE | PAUSED | BUSY) == READING).then_some(f | BUSY)
             });
-        match claimed {
-            Ok(_) => self.arm_idle(),
+        match won {
+            Ok(_) => {
+                self.arm_idle();
+                Some(Claim(self))
+            }
             // Paused or done with nothing in flight: no network wait. Only
             // the pumper sets BUSY, so this cannot race a new read.
-            Err(f) if f & (READING | BUSY) == READING => return self.disarm(),
-            Err(_) => return,
-        }
-        // Bytes owed by a declared length: ask for them directly.
-        let owed = usize::try_from(self.left.load(Ordering::Relaxed)).unwrap_or(usize::MAX);
-        let bulk = if self.secure { BULK_READ_TLS } else { BULK_READ };
-        let direct = owed.min(bulk).min(self.body_tx.room());
-        if owed != usize::MAX && direct > QUERY_RELEASE {
-            return self.read(direct);
-        }
-        let rc = self.gate.call(|h| {
-            // SAFETY: valid request handle; the count arrives with DATA_AVAILABLE.
-            ffi::pending(unsafe { wh::WinHttpQueryDataAvailable(h, ptr::null_mut()) })
-        });
-        if let Some(Err(code)) = rc {
-            self.fail(ffi::map_error("WinHttpQueryDataAvailable", code));
-        }
-    }
-
-    /// `DATA_AVAILABLE` ([`BUSY`] held): read what arrived, within the room.
-    fn on_available(&self, arrived: usize) {
-        if arrived == 0 {
-            return self.finish();
-        }
-        self.read(crate::util::read_len(arrived, self.body_tx.room()));
-    }
-
-    /// `WinHttpReadData` of `len` bytes ([`BUSY`] held): bytes that arrived
-    /// or are owed by the declared length, so it never waits on a quiet stream.
-    fn read(&self, len: usize) {
-        let dst = {
-            let mut buf = crate::util::lock(&self.buf);
-            *buf = BytesMut::with_capacity(len);
-            buf.spare_capacity_mut().as_mut_ptr()
-        };
-        let rc = self.gate.call(|h| {
-            // SAFETY: `dst` has `len` spare bytes owned by this read (BUSY)
-            // and lives in the lent context until READ_COMPLETE or
-            // HANDLE_CLOSING. `len` ≤ the DWORD `arrived`, or ≤ the bytes
-            // the declared length still owes: the read never waits on bytes
-            // that may not come.
-            ffi::pending(unsafe { wh::WinHttpReadData(h, dst.cast(), len as u32, ptr::null_mut()) })
-        });
-        if let Some(Err(code)) = rc {
-            self.fail(ffi::map_error("WinHttpReadData", code));
-        }
-    }
-
-    fn on_read(&self, n: usize) {
-        if n == 0 {
-            return self.finish();
-        }
-        let chunk = {
-            let mut buf = crate::util::lock(&self.buf);
-            let n = n.min(buf.capacity());
-            // SAFETY: WinHTTP initialised `n` bytes of the spare capacity
-            // lent by `read` (the buffer was empty then).
-            unsafe { buf.set_len(n) };
-            let full = std::mem::take(&mut *buf);
-            // A bulk read cut short (the body's end) keeps no idle capacity;
-            // chunks under the coalescing size are copied by the core anyway.
-            if n >= crate::reactor::COALESCE_MAX && n * 2 < full.capacity() {
-                Bytes::copy_from_slice(&full)
-            } else {
-                full.freeze()
+            Err(f) if f & (READING | BUSY) == READING => {
+                self.disarm();
+                None
             }
-        };
-        let owed = self
-            .left
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |l| {
-                (l != UNKNOWN).then(|| l.saturating_sub(n as u64))
-            })
-            .map(|l| l.saturating_sub(n as u64));
-        // Sized to what arrived, so handed over whole: the core copies a
-        // small chunk into its coalescing tip, a large one passes zero-copy.
-        self.release();
-        self.body_tx.push(chunk);
-        if owed == Ok(0) {
-            // The declared body is complete: no query round trip to learn so.
-            return self.finish();
+            Err(_) => None,
         }
-        self.flags.fetch_and(!BUSY, Ordering::AcqRel);
-        self.pump();
     }
+
     /// `REDIRECT`: remember where, strip credentials
     /// when leaving the origin.
     fn on_redirect(&self, next: Option<Uri>) {
@@ -675,11 +766,20 @@ unsafe extern "system" fn callback(
         }
         wh::WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE => ctx.on_send_complete(),
         wh::WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE => ctx.on_headers(),
-        wh::WINHTTP_CALLBACK_STATUS_DATA_AVAILABLE if !info.is_null() => {
-            // SAFETY: DATA_AVAILABLE passes a DWORD byte count.
-            ctx.on_available(unsafe { info.cast::<u32>().read_unaligned() } as usize);
+        wh::WINHTTP_CALLBACK_STATUS_DATA_AVAILABLE => {
+            // SAFETY: DATA_AVAILABLE completes the query its claim was lent with.
+            let claim = unsafe { Claim::resume(&ctx) };
+            if info.is_null() {
+                claim.fail(NetError::backend("WinHTTP", 0, "no byte count"));
+            } else {
+                // SAFETY: DATA_AVAILABLE passes a DWORD byte count.
+                claim.on_available(unsafe { info.cast::<u32>().read_unaligned() } as usize);
+            }
         }
-        wh::WINHTTP_CALLBACK_STATUS_READ_COMPLETE => ctx.on_read(info_len as usize),
+        wh::WINHTTP_CALLBACK_STATUS_READ_COMPLETE => {
+            // SAFETY: READ_COMPLETE completes the read its claim was lent with.
+            unsafe { Claim::resume(&ctx) }.on_read(info_len as usize);
+        }
         wh::WINHTTP_CALLBACK_STATUS_REDIRECT => {
             // SAFETY: REDIRECT passes the new URL (`info_len` UTF-16 units).
             ctx.on_redirect(unsafe { ffi::redirect_target(info.cast(), info_len) });
