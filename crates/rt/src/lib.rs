@@ -56,8 +56,6 @@
 
 mod io;
 mod platform;
-// GCD queues its own work.
-#[cfg(not(target_vendor = "apple"))]
 mod queue;
 mod runtime;
 pub mod sync;

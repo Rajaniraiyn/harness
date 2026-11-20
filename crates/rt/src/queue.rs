@@ -34,6 +34,10 @@ pub(crate) enum Kind {
     /// every thread to contend).
     Async,
     /// Jobs that may block: one consumer per queued job, one job per pop.
+    #[cfg_attr(
+        all(target_vendor = "apple", not(test)),
+        expect(dead_code, reason = "Apple submits blocking jobs directly to GCD")
+    )]
     Blocking,
 }
 
