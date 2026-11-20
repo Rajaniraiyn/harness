@@ -33,7 +33,7 @@ if [ -n "${NIGHTLY:-}" ]; then
 fi
 
 echo "== instrumented build"
-RUSTFLAGS="${base[*]} -Cprofile-generate=$pgo/raw -Cllvm-args=-vp-counters-per-site=8" \
+RUSTFLAGS="${base[*]-} -Cprofile-generate=$pgo/raw -Cllvm-args=-vp-counters-per-site=8" \
   cargo "+$toolchain" build "${build[@]}" --bin harness --example pgo-train
 
 echo "== training"
@@ -43,7 +43,7 @@ echo "== merge"
 "$profdata" merge -o "$pgo/harness.profdata" "$pgo"/raw/*.profraw
 
 echo "== optimized build"
-RUSTFLAGS="${base[*]} -Cprofile-use=$pgo/harness.profdata -Cllvm-args=-pgo-warn-missing-function=false ${PGO_LLVM_ARGS:-}" \
+RUSTFLAGS="${base[*]-} -Cprofile-use=$pgo/harness.profdata -Cllvm-args=-pgo-warn-missing-function=false ${PGO_LLVM_ARGS:-}" \
   cargo "+$toolchain" build "${build[@]}" --bin harness --example pgo-train 2>&1 | tee "$pgo/use.log"
 
 # Profiles match functions by symbol and control-flow hash: a mismatch means

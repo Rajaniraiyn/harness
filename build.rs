@@ -4,6 +4,14 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
+    if os == "macos" {
+        // Drop unused system dylibs (e.g. libiconv.2.dylib pulled by std).
+        println!("cargo:rustc-link-arg-bins=-Wl,-dead_strip_dylibs");
+        // Chained fixups (macOS 12+): removes __stub_helper + __la_symbol_ptr
+        // and speeds up dyld binding.
+        println!("cargo:rustc-link-arg-bins=-Wl,-fixup_chains");
+        return;
+    }
     if os != "windows" || env != "msvc" {
         return;
     }
