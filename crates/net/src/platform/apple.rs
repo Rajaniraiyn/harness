@@ -16,7 +16,6 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::hash::{BuildHasherDefault, Hasher};
 use std::ptr::NonNull;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
@@ -75,44 +74,19 @@ struct Hop {
     uri: Uri,
 }
 
-/// Identity hasher for `NSURLSessionTask.taskIdentifier` (`usize` keys):
-/// avoids `SipHash` on every `didReceiveData:` chunk without pulling a crate.
-#[derive(Default)]
-struct TaskIdHasher(u64);
-
-impl Hasher for TaskIdHasher {
-    #[inline]
-    fn finish(&self) -> u64 {
-        self.0
-    }
-
-    fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.0 = self.0.wrapping_mul(0x100).wrapping_add(u64::from(b));
-        }
-    }
-
-    #[inline]
-    fn write_usize(&mut self, i: usize) {
-        self.0 = i as u64;
-    }
-}
-
-type TaskMap<V> = HashMap<usize, V, BuildHasherDefault<TaskIdHasher>>;
-
 struct DelegateIvars {
-    pending: Mutex<TaskMap<Arc<PendingHttp>>>,
+    pending: Mutex<HashMap<usize, Arc<PendingHttp>>>,
     /// WebSocket tasks awaiting `didOpenWithProtocol` (or failure).
-    opening: Mutex<TaskMap<oneshot::Sender<()>>>,
+    opening: Mutex<HashMap<usize, oneshot::Sender<()>>>,
     accept_invalid_certs: bool,
 }
 
 impl DelegateIvars {
-    fn pending(&self) -> MutexGuard<'_, TaskMap<Arc<PendingHttp>>> {
+    fn pending(&self) -> MutexGuard<'_, HashMap<usize, Arc<PendingHttp>>> {
         crate::util::lock(&self.pending)
     }
 
-    fn opening(&self) -> MutexGuard<'_, TaskMap<oneshot::Sender<()>>> {
+    fn opening(&self) -> MutexGuard<'_, HashMap<usize, oneshot::Sender<()>>> {
         crate::util::lock(&self.opening)
     }
 
@@ -346,8 +320,8 @@ define_class!(
 impl SessionDelegate {
     fn new(options: &ClientOptions) -> Retained<Self> {
         let this = Self::alloc().set_ivars(DelegateIvars {
-            pending: Mutex::new(TaskMap::default()),
-            opening: Mutex::new(TaskMap::default()),
+            pending: Mutex::new(HashMap::new()),
+            opening: Mutex::new(HashMap::new()),
             accept_invalid_certs: options.accepts_invalid_certs(),
         });
         // SAFETY: NSObject's designated initialiser on a freshly allocated instance.
@@ -590,8 +564,9 @@ impl PlatformClient {
 }
 
 /// Load `Foundation.framework` lazily via `dlopen2` on first network session so
-/// idle CLI / REPL processes don't map Foundation + CoreFoundation + Swift at
-/// startup when linked with `-Wl,-dead_strip_dylibs`.
+/// idle macOS CLI / REPL processes don't map Foundation + CoreFoundation + Swift
+/// at startup when linked with `-Wl,-dead_strip_dylibs`.
+#[cfg(target_os = "macos")]
 fn ensure_foundation_loaded() {
     static LOADED: OnceLock<dlopen2::raw::Library> = OnceLock::new();
     LOADED.get_or_init(|| {
@@ -599,6 +574,9 @@ fn ensure_foundation_loaded() {
             .expect("net: failed to load Foundation.framework")
     });
 }
+
+#[cfg(not(target_os = "macos"))]
+fn ensure_foundation_loaded() {}
 
 fn open_session(options: &ClientOptions) -> AppleSession {
     ensure_foundation_loaded();

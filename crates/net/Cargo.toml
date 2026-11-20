@@ -29,7 +29,6 @@ rt = { workspace = true }
 
 [target.'cfg(target_vendor = "apple")'.dependencies]
 block2 = { workspace = true }
-dlopen2 = { workspace = true }
 objc2 = { workspace = true }
 objc2-foundation = { workspace = true, features = [
     "alloc",
@@ -54,6 +53,9 @@ objc2-foundation = { workspace = true, features = [
     "NSObjCRuntime",
     "block2",
 ] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+dlopen2 = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [
