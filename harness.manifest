@@ -9,7 +9,12 @@
   </compatibility>
   <application xmlns="urn:schemas-microsoft-com:asm.v3">
     <windowsSettings>
-      <!-- Segment heap: lower RSS / fragmentation for the process heap (std's System allocator). -->
+      <!-- Segment heap: lower RSS / fragmentation for the process heap (std's System allocator).
+           Measured trade-off (bench/soak, 3000 agent turns): segment 6.3-7.4 MB private and flat,
+           legacy NT heap 7.5-7.9 MB and creeping. Its cost: under dozens of concurrent async
+           WinHTTP requests it commits fresh pages faster than it reuses freed ones (live heap
+           ~2 MB, commit up to ~70 MB, given back within ~0.5 s of the burst); the legacy heap
+           stays ~8 MB there. Agent traffic is few concurrent requests, so segment wins. -->
       <heapType xmlns="http://schemas.microsoft.com/SMI/2020/WindowsSettings">SegmentHeap</heapType>
       <activeCodePage xmlns="http://schemas.microsoft.com/SMI/2019/WindowsSettings">UTF-8</activeCodePage>
       <longPathAware xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">true</longPathAware>
