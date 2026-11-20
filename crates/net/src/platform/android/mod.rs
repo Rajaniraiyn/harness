@@ -24,10 +24,6 @@ use crate::ws::WsMessage;
 use runtime::lock;
 pub use runtime::{clear_runtime, register_runtime};
 
-/// `HttpURLConnection` decodes only what it asked for (and then strips the
-/// headers itself); `HttpEngine` reports decoding per head (`HeadInfo`).
-pub(crate) const ALWAYS_DECODES: bool = false;
-
 /// Request + client options, moved to the worker / JNI callbacks.
 pub(crate) struct NativeRequest {
     pub req: Prepared,

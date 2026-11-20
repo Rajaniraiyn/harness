@@ -90,27 +90,16 @@ pub(crate) trait BodyControl: Send + Sync + 'static {
 
 type Control = Arc<dyn BodyControl>;
 
-/// What the core knows about the request before the backend answers.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct Exchange {
-    /// `HEAD`: no body follows whatever `Content-Length` says.
-    pub head_request: bool,
-    /// The stack is asked to decode (`decompress`, or a stack that always
-    /// does): the default for [`HeadInfo::decoded`].
-    pub decodes: bool,
-}
-
 /// What a backend knows about a head beyond status / headers / version.
 #[derive(Debug, Default)]
 pub(crate) struct HeadInfo {
     /// Effective URL after followed redirects; `None` = the request URL
     /// (a backend that follows redirects natively must report it).
     pub url: Option<Uri>,
-    /// `Some(true)`: the stack decoded the body and left the wire's
-    /// `Content-Encoding` / `Content-Length`; `Some(false)`: the headers
-    /// already describe the delivered bytes; `None`: unknown, decoded iff
-    /// [`Exchange::decodes`].
-    pub decoded: Option<bool>,
+    /// `true`: the stack decoded the body and left the wire's
+    /// `Content-Encoding` / `Content-Length`; `false`: the headers
+    /// already describe the delivered bytes.
+    pub decoded: bool,
     /// Where the response's connection came from (curl only: `WinHTTP`
     /// dials QUIC for every request that allows HTTP/3).
     #[cfg(target_os = "linux")]
@@ -287,7 +276,8 @@ struct Shared {
     waker: AtomicWaker,
     /// Pause at this many buffered bytes ([`HIGH_WATER`]; tests use less).
     high_water: usize,
-    exchange: Exchange,
+    /// `HEAD`: no body follows whatever `Content-Length` says.
+    head_request: bool,
     /// Live [`ChunkSender`] clones; the last drop without close fails the stream.
     senders: AtomicUsize,
 }
@@ -395,7 +385,7 @@ impl ChunkSender {
         }
     }
 
-    /// Test shorthand: deliver the head with nothing known beyond it.
+    /// Test shorthand: deliver the head as the delivered bytes' own.
     #[cfg(test)]
     pub(crate) fn respond(&self, head: Head) {
         self.respond_with(head, HeadInfo::default());
@@ -404,14 +394,13 @@ impl ChunkSender {
     /// Deliver the final response head (once; later calls are ignored) with
     /// what the stack knows beyond it.
     pub(crate) fn respond_with(&self, mut head: Head, info: HeadInfo) {
-        if info.decoded.unwrap_or(self.shared.exchange.decodes) {
+        if info.decoded {
             crate::policy::strip_decoded(&mut head.headers);
         }
         // A length is checked only where it surely describes the delivered
         // bytes: no coding left, or the stack says it did not decode.
-        let sure = info.decoded == Some(false)
-            || !head.headers.contains_key(http::header::CONTENT_ENCODING);
-        let expected = (sure && !self.shared.exchange.head_request)
+        let sure = !info.decoded || !head.headers.contains_key(http::header::CONTENT_ENCODING);
+        let expected = (sure && !self.shared.head_request)
             .then(|| expected_len(head.status, &head.headers))
             .flatten();
         let mut s = self.shared.lock();
@@ -547,19 +536,20 @@ impl std::fmt::Debug for BodyStream {
 impl BodyStream {
     #[cfg(test)]
     pub(crate) fn pair() -> (ChunkSender, Self) {
-        Self::pair_for(Exchange::default())
+        Self::pair_for(&http::Method::GET)
     }
 
-    pub(crate) fn pair_for(exchange: Exchange) -> (ChunkSender, Self) {
-        Self::with_window(HIGH_WATER, exchange)
+    /// The body of a response to a `method` request.
+    pub(crate) fn pair_for(method: &http::Method) -> (ChunkSender, Self) {
+        Self::with_window(HIGH_WATER, method)
     }
 
-    fn with_window(high_water: usize, exchange: Exchange) -> (ChunkSender, Self) {
+    fn with_window(high_water: usize, method: &http::Method) -> (ChunkSender, Self) {
         let shared = Arc::new(Shared {
             state: Mutex::new(State::default()),
             waker: AtomicWaker::new(),
             high_water,
-            exchange,
+            head_request: method == http::Method::HEAD,
             senders: AtomicUsize::new(1),
         });
         (
@@ -649,7 +639,7 @@ impl BodyStream {
 
     /// An already-finished empty body.
     pub fn empty() -> Self {
-        let (tx, rx) = Self::pair_for(Exchange::default());
+        let (tx, rx) = Self::pair_for(&http::Method::GET);
         tx.close();
         rx
     }
@@ -738,7 +728,7 @@ mod tests {
 
     #[test]
     fn pressure_high_then_low() {
-        let (tx, mut rx) = BodyStream::with_window(8, Exchange::default());
+        let (tx, mut rx) = BodyStream::with_window(8, &http::Method::GET);
         let p = probe(&tx);
         assert_eq!(tx.push(Bytes::from_static(b"1234")), Pushed::Queued);
         assert_eq!(p.pauses.load(Ordering::SeqCst), 0);
@@ -756,7 +746,7 @@ mod tests {
 
     #[test]
     fn tiny_window_still_resumes() {
-        let (tx, mut rx) = BodyStream::with_window(3, Exchange::default());
+        let (tx, mut rx) = BodyStream::with_window(3, &http::Method::GET);
         let p = probe(&tx);
         tx.push(Bytes::from(vec![0u8; COALESCE_MAX]));
         assert!(tx.is_paused());
@@ -850,7 +840,7 @@ mod tests {
 
     #[test]
     fn concurrent_push_pop_accounting() {
-        let (tx, mut rx) = BodyStream::with_window(64, Exchange::default());
+        let (tx, mut rx) = BodyStream::with_window(64, &http::Method::GET);
         let p = probe(&tx);
         let producer = std::thread::spawn(move || {
             for _ in 0..20_000 {
@@ -874,7 +864,7 @@ mod tests {
 
     #[test]
     fn head_then_body_and_push_levels() {
-        let (tx, mut rx) = BodyStream::with_window(4, Exchange::default());
+        let (tx, mut rx) = BodyStream::with_window(4, &http::Method::GET);
         let mut cx = Context::from_waker(Waker::noop());
         assert!(rx.poll_head(&mut cx).is_pending());
         assert!(tx.head_pending());
@@ -991,20 +981,16 @@ mod tests {
         assert!(matches!(poll(&mut rx), Poll::Ready(None)));
 
         // No body expected: HEAD, 204 / 304, chunked framing.
-        let head = Exchange {
-            head_request: true,
-            decodes: false,
-        };
-        for (exchange, status, headers) in [
-            (head, 200, &cl[..]),
-            (Exchange::default(), 304, &cl[..]),
+        for (method, status, headers) in [
+            (http::Method::HEAD, 200, &cl[..]),
+            (http::Method::GET, 304, &cl[..]),
             (
-                Exchange::default(),
+                http::Method::GET,
                 200,
                 &[("content-length", "4"), ("transfer-encoding", "chunked")][..],
             ),
         ] {
-            let (tx, mut rx) = BodyStream::pair_for(exchange);
+            let (tx, mut rx) = BodyStream::pair_for(&method);
             tx.respond(head_with(status, headers));
             tx.close();
             assert!(matches!(poll(&mut rx), Poll::Ready(None)), "{status}");
@@ -1014,14 +1000,16 @@ mod tests {
     #[test]
     fn decoded_headers_follow_head_info() {
         let enc = [("content-encoding", "gzip"), ("content-length", "9")];
-        let decodes = Exchange {
-            head_request: false,
-            decodes: true,
-        };
         let mut cx = Context::from_waker(Waker::noop());
-        // Unknown → as requested: stripped, no length check.
-        let (tx, mut rx) = BodyStream::pair_for(decodes);
-        tx.respond(head_with(200, &enc));
+        // Decoded by the stack: stripped, no length check.
+        let (tx, mut rx) = BodyStream::pair();
+        tx.respond_with(
+            head_with(200, &enc),
+            HeadInfo {
+                decoded: true,
+                ..HeadInfo::default()
+            },
+        );
         tx.push(&b"decoded body"[..]);
         tx.close();
         let Poll::Ready(Ok(h)) = rx.poll_head(&mut cx) else {
@@ -1031,13 +1019,13 @@ mod tests {
         assert!(matches!(poll(&mut rx), Poll::Ready(Some(Ok(_)))));
         assert!(matches!(poll(&mut rx), Poll::Ready(None)));
         // The stack says it did not decode: headers stand and are checked.
-        let (tx, mut rx) = BodyStream::pair_for(decodes);
+        let (tx, mut rx) = BodyStream::pair();
         let url: Uri = "https://b.example/next".parse().unwrap();
         tx.respond_with(
             head_with(200, &enc),
             HeadInfo {
                 url: Some(url.clone()),
-                decoded: Some(false),
+                decoded: false,
                 #[cfg(target_os = "linux")]
                 connection: Connection::Dialed,
             },
@@ -1047,14 +1035,13 @@ mod tests {
         };
         assert_eq!(h.headers.len(), 2);
         assert_eq!(rx.take_url(), Some(url));
-        // Unknown and not stripped: the length may describe the wire, so it
-        // is not checked.
+        // Not decoded: the length describes the delivered bytes and is checked.
         let (tx, mut rx) = BodyStream::pair();
         tx.respond(head_with(200, &enc));
         tx.push(&b"x"[..]);
         tx.close();
         assert!(matches!(poll(&mut rx), Poll::Ready(Some(Ok(_)))));
-        assert!(matches!(poll(&mut rx), Poll::Ready(None)));
+        assert!(matches!(poll(&mut rx), Poll::Ready(Some(Err(_)))));
     }
 
     #[test]

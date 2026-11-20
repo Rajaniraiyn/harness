@@ -10,8 +10,7 @@
 //! # Backend contract
 //!
 //! `Client` prepares the request, enforces the total deadline and builds the
-//! response. `ALWAYS_DECODES` signals that the stack can decode even when the
-//! caller set `Accept-Encoding`. A `PlatformWebSocket` is `Send + Sync` and
+//! response. A `PlatformWebSocket` is `Send + Sync` and
 //! closes on drop. The core routes close frames through `close` and validates
 //! the code and reason.
 //!
@@ -22,7 +21,7 @@
 //!
 //! Use [`ChunkSender::respond_with`] to report the effective URL after native
 //! redirects where `altsvc::LEARNS` and whether the body was decoded. Set
-//! `decoded` to `Some(false)` if the OS already normalized the headers, as
+//! `decoded` to `false` if the OS already normalized the headers, as
 //! WinHTTP does. The core strips encoding and length headers for decoded
 //! bodies and checks any remaining `Content-Length` on clean close.
 //!
@@ -48,7 +47,7 @@
 //! | Policy | Apple | WinHTTP | curl | Android |
 //! |---|---|---|---|---|
 //! | `redirects` | delegate + `policy::redirect` | `MAX_HTTP_AUTOMATIC_REDIRECTS` + policy | `MAXREDIRS` + `POSTREDIR`, auth stripped by curl | `onRedirectReceived` + `redirect` |
-//! | `decompress` | always on (`decoded: Some(true)`) | `DECOMPRESSION` flags | `ACCEPT_ENCODING ""` (`decoded` = a coding this curl build handles) | `HttpEngine` always decodes (`Some(true)`); `HttpURLConnection` strips its own headers (`Some(false)`) |
+//! | `decompress` | always on (`decoded: true`) | `DECOMPRESSION` flags | `ACCEPT_ENCODING ""` (`decoded` = a coding this curl build handles) | `HttpEngine` always decodes (`true`); `HttpURLConnection` strips its own headers (`false`) |
 //! | `h3` | `assumesHTTP3Capable`; else native discovery | `HTTP3` flag | `HTTP_VERSION_3` (h3 raced with TCP; curl ≥ 7.88, `https` only) | — (`Http3` = QUIC on, native discovery) |
 //! | failed `h3` (penalty in `altsvc`) | `CFNetwork`'s own | any other version: QUIC is dialed per request | another version on a new connection (`HeadInfo::connection`) | `HttpEngine`'s own |
 //! | default-network change ([`crate::network`]: ends penalties, retires Winsock pooled connections) | — | `NotifyUnicastIpAddressChange` add / delete or a resume from sleep, registered by the first penalty or Winsock connection | a new connection's local address differs | — |
@@ -82,6 +81,9 @@ pub(crate) struct Prepared {
     pub timeouts: Deadlines,
     pub use_cookies: bool,
     /// Ask for compressed content and decode it (caller set no `Accept-Encoding`).
+    /// Apple and Android decide per client: `CFNetwork` and `HttpEngine`
+    /// always decode, `HttpURLConnection` follows [`crate::ClientOptions::decompress`].
+    #[cfg(not(any(target_vendor = "apple", target_os = "android")))]
     pub decompress: bool,
     /// Attempt HTTP/3 for this origin (`Http3`, or core-learned Alt-Svc on
     /// Windows / Linux). `HttpEngine` has no per-request switch.
@@ -153,24 +155,24 @@ fn require_plaintext_proxy(
 #[cfg(target_vendor = "apple")]
 mod apple;
 #[cfg(target_vendor = "apple")]
-pub(crate) use apple::{ALWAYS_DECODES, PlatformClient, PlatformWebSocket};
+pub(crate) use apple::{PlatformClient, PlatformWebSocket};
 
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub(crate) use windows::{ALWAYS_DECODES, PlatformClient, PlatformWebSocket, watch_network};
+pub(crate) use windows::{PlatformClient, PlatformWebSocket, watch_network};
 
 #[cfg(any(target_os = "linux", test))]
 mod curl_gate;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
-pub(crate) use linux::{ALWAYS_DECODES, PlatformClient, PlatformWebSocket};
+pub(crate) use linux::{PlatformClient, PlatformWebSocket};
 
 #[cfg(target_os = "android")]
 pub(crate) mod android;
 #[cfg(target_os = "android")]
-pub(crate) use android::{ALWAYS_DECODES, PlatformClient, PlatformWebSocket};
+pub(crate) use android::{PlatformClient, PlatformWebSocket};
 
 #[cfg(not(any(
     target_vendor = "apple",

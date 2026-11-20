@@ -895,7 +895,7 @@ async fn exchange(
             HeadInfo {
                 url: (hops > 0).then(|| req.uri.clone()),
                 // Decoded here, or delivered as received (headers describe it).
-                decoded: Some(inflate.is_some()),
+                decoded: inflate.is_some(),
             },
         );
         return match got {

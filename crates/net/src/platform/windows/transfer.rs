@@ -487,7 +487,7 @@ impl Transfer {
         self.left.store(declared, Ordering::Relaxed);
         let info = HeadInfo {
             url,
-            decoded: Some(false),
+            decoded: false,
         };
         // A small declared body arrives with its head: deliver both at once.
         if (1..=QUERY_RELEASE as u64).contains(&declared) {

@@ -53,9 +53,6 @@ use crate::response::Head;
 use crate::util::{oneshot, try_append_header_bytes};
 use crate::ws::WsMessage;
 
-/// `CFNetwork` decodes gzip / deflate / br regardless of `Accept-Encoding`.
-pub(crate) const ALWAYS_DECODES: bool = true;
-
 /// Per-task state the delegate needs.
 struct PendingHttp {
     tx: ChunkSender,
@@ -251,7 +248,9 @@ define_class!(
                             head,
                             HeadInfo {
                                 url: pending.redirected_url(),
-                                decoded: Some(ALWAYS_DECODES),
+                                // `CFNetwork` decodes gzip / deflate / br
+                                // regardless of `Accept-Encoding`.
+                                decoded: true,
                             },
                         ),
                         Err(e) => pending.tx.fail(e),

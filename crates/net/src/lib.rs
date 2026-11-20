@@ -59,7 +59,6 @@ use http::Uri;
 
 use crate::altsvc::AltSvcCache;
 use crate::platform::{PlatformClient, Prepared};
-use crate::reactor::Exchange;
 
 /// `User-Agent` sent when [`ClientOptions::user_agent`] is unset.
 pub(crate) const DEFAULT_USER_AGENT: &str = concat!("net/", env!("CARGO_PKG_VERSION"));
@@ -158,11 +157,7 @@ impl Client {
         // An HTTP/3 attempt, and the network it starts on.
         #[cfg(not(target_os = "android"))]
         let h3_attempt = (altsvc::LEARNS && prepared.h3).then(network::current);
-        let exchange = Exchange {
-            head_request: prepared.method == Method::HEAD,
-            decodes: prepared.decompress || platform::ALWAYS_DECODES,
-        };
-        let (tx, mut body) = BodyStream::pair_for(exchange);
+        let (tx, mut body) = BodyStream::pair_for(&prepared.method);
         if let Some(at) = prepared
             .timeouts
             .total
@@ -262,6 +257,7 @@ impl Client {
             _ => false,
         };
         Ok(Prepared {
+            #[cfg(not(any(target_vendor = "apple", target_os = "android")))]
             decompress: opts.decompress && !headers.contains_key(http::header::ACCEPT_ENCODING),
             method,
             url,
@@ -404,7 +400,9 @@ mod tests {
         assert_eq!(p.url, "https://api.example/v1/items");
         assert_eq!(p.redirects, Redirects::NONE);
         assert_eq!(p.timeouts.total, Some(std::time::Duration::from_secs(5)));
-        assert!(!p.use_cookies && !p.decompress && p.body.is_none());
+        assert!(!p.use_cookies && p.body.is_none());
+        #[cfg(not(any(target_vendor = "apple", target_os = "android")))]
+        assert!(!p.decompress, "the caller chose an encoding");
         assert_eq!(p.headers.get("user-agent").unwrap(), DEFAULT_USER_AGENT);
         assert!(
             client

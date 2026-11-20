@@ -434,7 +434,7 @@ impl Hop {
     fn head_info(&self) -> HeadInfo {
         HeadInfo {
             url: (self.hops > 0).then(|| self.req.uri.clone()),
-            decoded: Some(true),
+            decoded: true,
         }
     }
 }
@@ -1631,7 +1631,7 @@ fn run_hop<'a>(
         .map_or(READ_BUF, |n| n.clamp(1, READ_BUF));
     let info = HeadInfo {
         url: (*hops > 0).then(|| req.uri.clone()),
-        decoded: Some(false),
+        decoded: false,
     };
     hooks.respond(status, headers, version, info);
     let input = if code >= 400 {

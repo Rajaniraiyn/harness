@@ -35,9 +35,6 @@ use crate::response::Head;
 use crate::util::{append_header_line, has_token, list, oneshot, parse_status_line};
 use crate::ws::WsMessage;
 
-/// curl decodes only when we set `ACCEPT_ENCODING`.
-pub(crate) const ALWAYS_DECODES: bool = false;
-
 /// First TCP keepalive probe / probe interval (seconds).
 const KEEPALIVE_IDLE_SECS: c_long = 120;
 
@@ -1044,7 +1041,7 @@ impl Transfer {
         let headers = std::mem::take(&mut self.resp_headers);
         let info = HeadInfo {
             url: self.easy.redirected_url(),
-            decoded: Some(self.decompress && curl_decodes(self.easy.api, &headers)),
+            decoded: self.decompress && curl_decodes(self.easy.api, &headers),
             connection: self.easy.connection(),
         };
         match Head::new(code, headers, self.easy.http_version()) {

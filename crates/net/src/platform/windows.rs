@@ -79,9 +79,6 @@ impl PlatformWebSocket {
     }
 }
 
-/// `WinHTTP` decodes only when we enable `WINHTTP_OPTION_DECOMPRESSION`.
-pub(crate) const ALWAYS_DECODES: bool = false;
-
 /// Upper bound on one QUIC handshake before `WinHTTP` falls back to TCP.
 /// `WinHTTP` keeps no memory of a failed one: every request that allows
 /// HTTP/3 dials QUIC first and waits this long (measured 2.04 s per request
