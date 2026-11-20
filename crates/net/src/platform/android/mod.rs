@@ -19,9 +19,9 @@ use crate::error::NetError;
 use crate::options::ClientOptions;
 use crate::reactor::{BodyControl, ChunkSender, HeadInfo, Pushed};
 use crate::response::Head;
+use crate::util::lock;
 use crate::ws::WsMessage;
 
-use runtime::lock;
 pub use runtime::{clear_runtime, register_runtime};
 
 /// Request + client options, moved to the worker / JNI callbacks.

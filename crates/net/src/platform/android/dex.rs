@@ -8,8 +8,9 @@ use jni::objects::{Global, JObject, JValue};
 use jni::{Env, jni_sig, jni_str};
 
 use crate::error::NetError;
+use crate::util::lock;
 
-use super::runtime::{clear_exception, lock};
+use super::runtime::clear_exception;
 
 const SHIM_DEX: &[u8] = include_bytes!("shim.dex");
 

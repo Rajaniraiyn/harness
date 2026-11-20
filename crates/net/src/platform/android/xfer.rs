@@ -28,16 +28,14 @@ use jni::refs::LoaderContext;
 use jni::sys::{jboolean, jint, jlong};
 use jni::{Env, jni_sig, jni_str};
 
-use super::runtime::{
-    clear_exception, is_missing_class, java_vm, jerr, lock, pending_exception_class,
-};
+use super::runtime::{clear_exception, is_missing_class, java_vm, jerr, pending_exception_class};
 use super::{JavaRefs, NativeRequest, TransferHooks};
 use crate::error::NetError;
 use crate::options::{ClientOptions, HttpVersionPref, NetworkAccess};
 use crate::platform::{Prepared, millis};
 use crate::policy::{self, CustomProxy, ProxyOptions, ProxyUrl};
 use crate::reactor::{HeadInfo, expected_len};
-use crate::util::try_append_header_bytes;
+use crate::util::{lock, try_append_header_bytes};
 
 use super::dex::shim_loader;
 

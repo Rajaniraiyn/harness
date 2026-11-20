@@ -32,11 +32,11 @@ use windows_sys::Win32::Security::Cryptography as cr;
 
 use super::auth::base64;
 use super::stream::{Conn, MAX_BACKLOG};
-use super::{AT_RISK, Flow, IdleTimer, Logon, PING_TIMEOUT, Shared, Timer, h1, send_and_read_head};
+use super::{AT_RISK, Flow, IdleTimer, Logon, PING_TIMEOUT, Shared, Timer, send_and_read_head};
 use crate::error::{NetError, TimeoutPhase};
 use crate::platform::Prepared;
 use crate::policy;
-use crate::util::Waiters;
+use crate::util::{Waiters, has_token};
 use crate::ws::{CLOSE_TIMEOUT, CLOSE_TOO_BIG, WsMessage, closed, parse_close, received};
 
 const GUID: &[u8] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
@@ -298,7 +298,7 @@ fn check_upgrade(h: &http::HeaderMap, sent: &http::HeaderMap, key: &[u8]) -> Res
     let upgrade = h
         .get(header::UPGRADE)
         .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"websocket"));
-    if !upgrade || !h1::has_token(h, &header::CONNECTION, b"upgrade") {
+    if !upgrade || !has_token(h, &header::CONNECTION, b"upgrade") {
         return Err(proto("101 without Upgrade: websocket"));
     }
     let accept = accept_key(key)?;

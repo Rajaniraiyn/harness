@@ -7,7 +7,7 @@ use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Version, header};
 
 use crate::error::NetError;
-use crate::util::{list, parse_u64};
+use crate::util::{has_token, list, parse_u64};
 
 /// Largest response head accepted (`WinHTTP`'s default limit is 64 KiB).
 pub(crate) const MAX_HEAD: usize = 64 * 1024;
@@ -291,8 +291,6 @@ fn trim(mut v: &[u8]) -> &[u8] {
 fn last_token<'h>(headers: &'h HeaderMap, name: &HeaderName) -> Option<&'h [u8]> {
     list(headers, name).rfind(|t| !t.is_empty())
 }
-
-pub(crate) use crate::util::has_token;
 
 /// The connection may be reused after this response (RFC 9112 §9.3):
 /// never after `Transfer-Encoding` with `Content-Length` or in HTTP/1.0,

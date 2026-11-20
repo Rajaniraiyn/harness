@@ -502,14 +502,14 @@ pub(super) fn set_option<T: Copy>(h: Hinternet, option: u32, value: &T) -> Resul
 }
 
 /// [`set_option`] that must succeed.
-pub(super) fn require<T: Copy>(h: Hinternet, option: u32, value: T) -> Result<(), NetError> {
+pub(super) fn require(h: Hinternet, option: u32, value: u32) -> Result<(), NetError> {
     set_option(h, option, &value).map_err(|c| map_error("WinHttpSetOption", c))
 }
 
 /// Best-effort tuning knob: unsupported on older builds
 /// (`ERROR_WINHTTP_INVALID_OPTION`) or wrong handle type is fine.
 #[inline]
-pub(super) fn tune<T: Copy>(h: Hinternet, option: u32, value: T) {
+pub(super) fn tune(h: Hinternet, option: u32, value: u32) {
     let _ = set_option(h, option, &value);
 }
 

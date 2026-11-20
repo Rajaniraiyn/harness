@@ -43,7 +43,7 @@ use crate::platform::Prepared;
 use crate::policy;
 use crate::reactor::{BodyControl, ChunkSender, HeadInfo};
 use crate::response::Head;
-use crate::util::lock;
+use crate::util::{has_token, lock};
 
 /// Decimal Content-Length for the actual body, including zero for methods
 /// that send an explicit length even without a body.
@@ -739,7 +739,7 @@ async fn request_once(
     flow: &Arc<Flow>,
     timer: &mut IdleTimer,
 ) -> Result<(u16, HeaderMap, Got), NetError> {
-    let close_requested = h1::has_token(&req.headers, &header::CONNECTION, b"close");
+    let close_requested = has_token(&req.headers, &header::CONNECTION, b"close");
     let mut retried = false;
     // Sends lost on a reused connection (`policy::resend`).
     let mut resent = 0u8;

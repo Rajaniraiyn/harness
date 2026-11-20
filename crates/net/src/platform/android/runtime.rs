@@ -9,8 +9,7 @@ use jni::sys::{JNI_OK, JNI_VERSION_1_6, jint, jsize};
 use jni::{Env, JavaVM, jni_sig, jni_str};
 
 use crate::error::NetError;
-
-pub(crate) use crate::util::lock;
+use crate::util::lock;
 
 impl From<jni::errors::Error> for NetError {
     fn from(e: jni::errors::Error) -> Self {
