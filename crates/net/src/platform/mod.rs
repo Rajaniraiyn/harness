@@ -139,7 +139,7 @@ pub(crate) fn millis(d: Duration, max: u64) -> u64 {
         .clamp(1, max)
 }
 
-#[cfg(any(target_vendor = "apple", target_os = "android"))]
+#[cfg(not(target_os = "linux"))]
 fn require_plaintext_proxy(
     proxy: &crate::ProxyOptions,
     reason: &'static str,

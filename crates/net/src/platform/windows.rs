@@ -25,7 +25,7 @@ use self::ffi::{Handle, Hinternet};
 use super::Prepared;
 use crate::error::NetError;
 use crate::options::{Autologon, ClientOptions, HttpVersionPref, NetworkAccess};
-use crate::policy::{CREDENTIAL_HEADERS, ProxyOptions};
+use crate::policy::{self, CREDENTIAL_HEADERS, ProxyOptions};
 use crate::reactor::ChunkSender;
 
 #[cfg(not(feature = "winsock-transport"))]
@@ -244,10 +244,8 @@ fn cost(hint: ffi::ConnectivityHint) -> NetworkAccess {
 fn open_session(options: &ClientOptions) -> Result<Session, NetError> {
     let (access, proxy, bypass) = match &options.proxy {
         ProxyOptions::Custom(c) => {
-            if c.http.iter().chain(&c.https).any(|p| p.tls) {
-                // WinHTTP speaks plaintext HTTP to a named proxy.
-                return Err(NetError::Unsupported("https:// proxies on WinHTTP"));
-            }
+            // WinHTTP speaks plaintext HTTP to a named proxy.
+            super::require_plaintext_proxy(&options.proxy, "https:// proxies on WinHTTP")?;
             let list = match (&c.http, &c.https) {
                 (Some(h), Some(s)) if h != s => format!("http={h};https={s}"),
                 (Some(p), _) | (None, Some(p)) => p.to_string(),
@@ -481,8 +479,7 @@ fn configure(
     ffi::add_request_headers(h, &req.headers)
 }
 
-/// `(secure, host, port)` of a URL, `ws(s)` folded onto `http(s)`, host
-/// lowercase without IPv6 brackets.
+/// [`policy::Origin`] owned, with the host lowercased: a map key.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct Origin {
     secure: bool,
@@ -498,18 +495,11 @@ impl Origin {
     }
 
     fn of(uri: &Uri) -> Option<Self> {
-        let secure = matches!(
-            uri.scheme_str()?.to_ascii_lowercase().as_str(),
-            "https" | "wss"
-        );
-        let host = uri.host().filter(|h| !h.is_empty())?;
+        let policy::Origin { secure, host, port } = policy::Origin::of(uri)?;
         Some(Self {
             secure,
-            host: host
-                .trim_start_matches('[')
-                .trim_end_matches(']')
-                .to_ascii_lowercase(),
-            port: uri.port_u16().unwrap_or(if secure { 443 } else { 80 }),
+            host: host.to_ascii_lowercase(),
+            port,
         })
     }
 
@@ -522,7 +512,12 @@ impl Origin {
     /// (`next`, unparsable = foreign) leaves this origin. Once stripped they
     /// stay stripped, as in fetch.
     fn on_redirect(&self, gate: &ffi::Gate, next: Option<&Uri>) {
-        if next.and_then(Self::of).as_ref() != Some(self) {
+        let this = policy::Origin {
+            secure: self.secure,
+            host: &self.host,
+            port: self.port,
+        };
+        if next.and_then(policy::Origin::of) != Some(this) {
             gate.call(ffi::remove_credential_headers);
         }
     }

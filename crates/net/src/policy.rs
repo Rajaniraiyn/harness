@@ -142,13 +142,7 @@ pub(crate) const CREDENTIAL_HEADERS: [http::HeaderName; 3] = [
 /// A URL's origin as every backend compares it (RFC 6454): `ws(s)` folded
 /// onto `http(s)`, the default port explicit, the host without IPv6
 /// brackets and compared case-insensitively.
-#[cfg(any(
-    target_vendor = "apple",
-    feature = "winsock-transport",
-    target_os = "android",
-    test,
-    kani
-))]
+#[cfg(any(not(target_os = "linux"), test, kani))]
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Origin<'a> {
     /// `https` / `wss`.
@@ -158,13 +152,7 @@ pub(crate) struct Origin<'a> {
     pub port: u16,
 }
 
-#[cfg(any(
-    target_vendor = "apple",
-    feature = "winsock-transport",
-    target_os = "android",
-    test,
-    kani
-))]
+#[cfg(any(not(target_os = "linux"), test, kani))]
 impl<'a> Origin<'a> {
     /// `None` without a scheme or a host.
     pub(crate) fn of(uri: &'a Uri) -> Option<Self> {
@@ -179,13 +167,7 @@ impl<'a> Origin<'a> {
     }
 }
 
-#[cfg(any(
-    target_vendor = "apple",
-    feature = "winsock-transport",
-    target_os = "android",
-    test,
-    kani
-))]
+#[cfg(any(not(target_os = "linux"), test, kani))]
 impl PartialEq for Origin<'_> {
     fn eq(&self, other: &Self) -> bool {
         self.secure == other.secure
@@ -194,13 +176,7 @@ impl PartialEq for Origin<'_> {
     }
 }
 
-#[cfg(any(
-    target_vendor = "apple",
-    feature = "winsock-transport",
-    target_os = "android",
-    test,
-    kani
-))]
+#[cfg(any(not(target_os = "linux"), test, kani))]
 impl Eq for Origin<'_> {}
 
 /// Headers describing a request body, dropped with it when a redirect
