@@ -34,6 +34,16 @@
 //! default pool (its callbacks are `CallbackMayRunLong`, so the pool adds a
 //! thread for them) unless `Utility`/`Background` threads must carry the
 //! class or `blocking_concurrency` caps it.
+//!
+//! Known cost: a pool worker is released without the priority boost a thread
+//! woken from its own wait gets, so while other processes keep every core busy
+//! at normal priority a submit waits for a quantum (`examples/wake_latency.rs`
+//! with `load` beside it: submit to callback p50 3 ms, 38% of socket wakes
+//! over 5 ms; a thread parked on a condition variable p50 7 µs, worst 38 µs).
+//! On an idle machine the two are within each other's spread. Our own parked
+//! threads (the Linux lane, `LaneState::run_thread`) were measured as the
+//! async lane and rejected: `fanout` ×2.9 cycles/op and ×3.3 peak RSS,
+//! `timers` ×1.9, Winsock sequential requests ×1.2 and 64-way ×1.45 cycles/op.
 
 use std::ffi::c_void;
 use std::io;
