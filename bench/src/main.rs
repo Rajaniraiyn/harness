@@ -8,7 +8,8 @@
 //! `BENCH_INTERNET=1` adds a real-internet TTFB against `https://example.com`,
 //! `BENCH_ONLY=a,b,...` keeps what any token names: whole groups (`rt`, `net`, `ws`,
 //! `startup`), scenarios (`tls_seq`) and / or systems (`winhttp-raw`); a trailing `*`
-//! matches a prefix. `BENCH_OUT=file.md` writes the table there instead of `RESULTS.md`.
+//! matches a prefix; with a group token, other groups never run (`h3,cold,net-h3` = the
+//! h3 group's `cold` row for `net-h3` only). `BENCH_OUT=file.md` writes the table there instead of `RESULTS.md`.
 //! `BENCH_ONLY=agent` runs only the agent-workload group (`agent_group`), written to
 //! `AGENT_RESULTS.md`; it is never part of a default run. `BENCH_NETVAR=1` adds the
 //! `netvar/` builds (`nv-<opt>-<stack>`) to the `net` / `ws` groups (`BENCH_PREBUILT=1`
@@ -153,7 +154,12 @@ fn main() {
         // Tokens naming this group's scenarios / systems narrow it; a group nothing names is skipped.
         let names_scenario = g.scenarios.iter().any(|s| hit(s.0));
         let names_system = g.systems.iter().any(|s| hit(s.label));
-        if !only.is_empty() && !group(g.name) && !names_scenario && !names_system {
+        // A group token confines the run to the named groups (`h3,cold` = h3's cold only).
+        let groups_named = only.iter().any(|t| GROUPS.contains(&t.as_str()));
+        if !only.is_empty()
+            && !group(g.name)
+            && (groups_named || (!names_scenario && !names_system))
+        {
             continue;
         }
         g.scenarios.retain(|s| !names_scenario || hit(s.0));
@@ -175,7 +181,7 @@ fn main() {
             let cols = collect(
                 &dir,
                 baseline.as_deref(),
-                g.name,
+                (g.name, (g.name == "h3").then_some(&h3)),
                 &g.systems,
                 (scenario, skip),
                 arg,
@@ -208,6 +214,7 @@ fn main() {
 }
 
 /// The `rt`, `net`, `ws` and `h3` groups (`net` scenarios depend on `BENCH_INTERNET` and the OS).
+#[expect(clippy::too_many_lines, reason = "one table of systems and scenarios")]
 fn groups(runs: usize) -> [Group; 4] {
     let internet = std::env::var("BENCH_INTERNET").is_ok_and(|v| v == "1");
     let mut rt_systems = vec![
@@ -334,11 +341,13 @@ fn netvar_systems() -> Vec<System> {
 }
 
 /// Every run of one scenario, systems interleaved per run (`BENCH_BASE` twins from
-/// `baseline`); a system that fails or is unsupported drops out (`None`).
+/// `baseline`); a system that fails or is unsupported drops out (`None`). With the h3
+/// server (`server`), each run also reports `tcp_conns` / `quic_conns`: the connections
+/// the server accepted while that child ran.
 fn collect(
     dir: &Path,
     baseline: Option<&Path>,
-    group: &str,
+    (group, server): (&str, Option<&h3::Bases>),
     systems: &[System],
     (scenario, skip): (&str, &[&str]),
     arg: &str,
@@ -360,8 +369,13 @@ fn collect(
             let Some(samples) = col else { continue };
             eprintln!("{} {scenario}", s.label);
             let from = if s.base { baseline.unwrap_or(dir) } else { dir };
+            let before = server.and_then(h3::Bases::conns);
             match run_child(from, s, scenario, arg) {
-                Ok((out, wall_ms)) => {
+                Ok((mut out, wall_ms)) => {
+                    if let (Some(a), Some(b)) = (before, server.and_then(h3::Bases::conns)) {
+                        out.push(("tcp_conns".into(), b.0 - a.0));
+                        out.push(("quic_conns".into(), b.1 - a.1));
+                    }
                     if scenario.ends_with("cold") {
                         samples
                             .entry("process_ms".into())

@@ -14,21 +14,26 @@
 //!   `BENCH_REBIND_EVERY` (400) client datagrams — a NAT rebinding as the server sees
 //!   it — and cuts relayed TCP connections after 1 MiB (what a rebinding does to TCP).
 //!
+//! `POST /upload` reads the request body and answers its length in bytes (text).
+//!
 //! Prints `direct <port>`, `loss <port>`, `rebind <port>` on stdout, then serves until
-//! stdin closes (the driver exiting). Relay counters go to stderr every second.
+//! stdin closes (the driver exiting). A `stats` line on stdin answers
+//! `stats <tcp> <quic>`: connections accepted so far (TCP, QUIC incoming), so the
+//! driver counts the connections each client run opened. Relay counters go to stderr
+//! every second.
 
 #![expect(clippy::print_stdout, clippy::print_stderr, reason = "child protocol")]
 
 use std::collections::HashMap;
 use std::convert::Infallible;
-use std::io::{Read as _, Write as _};
+use std::io::Write as _;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use bench::{BIG_LEN, SMALL_BODY, SSE_EVENTS};
-use bytes::Bytes;
+use bytes::{Buf as _, Bytes};
 use http_body_util::{BodyExt as _, Full, StreamBody, combinators::BoxBody};
 use hyper::body::Frame;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -41,6 +46,8 @@ static DROPPED: AtomicU64 = AtomicU64::new(0);
 static RELAYED: AtomicU64 = AtomicU64::new(0);
 static REBINDS: AtomicU64 = AtomicU64::new(0);
 static TCP_CUTS: AtomicU64 = AtomicU64::new(0);
+static TCP_CONNS: AtomicU64 = AtomicU64::new(0);
+static QUIC_CONNS: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy)]
 enum Mode {
@@ -88,7 +95,17 @@ async fn main() {
     println!("direct {port}\nloss {loss}\nrebind {rebind}");
     let _ = std::io::stdout().flush();
     std::thread::spawn(|| {
-        let _ = std::io::stdin().read_to_end(&mut Vec::new());
+        for line in std::io::stdin().lines() {
+            let Ok(line) = line else { break };
+            if line.trim() == "stats" {
+                println!(
+                    "stats {} {}",
+                    TCP_CONNS.load(Ordering::SeqCst),
+                    QUIC_CONNS.load(Ordering::SeqCst)
+                );
+                let _ = std::io::stdout().flush();
+            }
+        }
         std::process::exit(0);
     });
     let mut last = (0, 0, 0, 0);
@@ -178,6 +195,8 @@ enum Route {
     Small,
     Big,
     Sse,
+    /// `/upload`: the request body's length (filled in once it is read).
+    Upload(usize),
     NotFound,
 }
 
@@ -186,6 +205,7 @@ fn route(uri: &http::Uri) -> (Route, bool) {
         "/small" => Route::Small,
         "/big" => Route::Big,
         "/sse" => Route::Sse,
+        "/upload" => Route::Upload(0),
         _ => Route::NotFound,
     };
     (r, uri.query().is_some_and(|q| q.contains("close")))
@@ -198,6 +218,13 @@ fn quic_server(
     certs: Vec<CertificateDer<'static>>,
     key: PrivateKeyDer<'static>,
 ) {
+    let state = quinn::udp::UdpSocketState::new((&udp).into()).expect("udp state");
+    if debug() {
+        eprintln!(
+            "  [h3-server] udp rcvbuf {:?}",
+            state.recv_buffer_size((&udp).into())
+        );
+    }
     let mut tls = tls_config(certs, key, &[b"h3"]);
     tls.max_early_data_size = u32::MAX; // 0-RTT for resuming clients
     let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls).expect("quic tls");
@@ -217,6 +244,7 @@ fn quic_server(
     .expect("quic endpoint");
     tokio::spawn(async move {
         while let Some(incoming) = endpoint.accept().await {
+            QUIC_CONNS.fetch_add(1, Ordering::SeqCst);
             if debug() {
                 eprintln!("  [h3-server] incoming from {}", incoming.remote_address());
             }
@@ -261,10 +289,16 @@ async fn h3_conn(conn: quinn::Connection) -> Result<(), Box<dyn std::error::Erro
                         // unread receive side is STOP_SENDING'd (code 0) on drop, and
                         // WinHTTP answers that by closing the whole connection with
                         // H3_REQUEST_CANCELLED (BENCH_H3_STOP_SENDING=1 keeps it).
+                        let mut received = 0;
                         if std::env::var_os("BENCH_H3_STOP_SENDING").is_none() {
-                            while let Ok(Some(_)) = stream.recv_data().await {}
+                            while let Ok(Some(b)) = stream.recv_data().await {
+                                received += b.remaining();
+                            }
                         }
-                        let (route, close) = route(req.uri());
+                        let (mut route, close) = route(req.uri());
+                        if let Route::Upload(n) = &mut route {
+                            *n = received;
+                        }
                         match h3_respond(&mut stream, route).await {
                             Ok(()) if close => {
                                 let _ = tx.send(());
@@ -290,6 +324,18 @@ async fn h3_conn(conn: quinn::Connection) -> Result<(), Box<dyn std::error::Erro
     }
     // Let the client close (its last response may still be unacknowledged).
     let _ = tokio::time::timeout(Duration::from_secs(3), quic.closed()).await;
+    if debug() {
+        let st = quic.stats();
+        eprintln!(
+            "  [h3-server] closed: rx {} datagrams / {} B, tx {}, lost {} ({} B), congestion events {}",
+            st.udp_rx.datagrams,
+            st.udp_rx.bytes,
+            st.udp_tx.datagrams,
+            st.path.lost_packets,
+            st.path.lost_bytes,
+            st.path.congestion_events
+        );
+    }
     Ok(())
 }
 
@@ -332,6 +378,13 @@ async fn h3_respond<S: h3::quic::BidiStream<Bytes>>(
                 stream.send_data(c.clone()).await?;
             }
         }
+        Route::Upload(n) => {
+            let count = Bytes::from(n.to_string());
+            stream
+                .send_response(resp("text/plain", Some(count.len())))
+                .await?;
+            stream.send_data(count).await?;
+        }
         Route::NotFound => {
             let r = http::Response::builder().status(404).body(()).expect("404");
             stream.send_response(r).await?;
@@ -348,6 +401,7 @@ async fn tcp_server(listener: TcpListener, tls: rustls::ServerConfig) {
         let Ok((tcp, _)) = listener.accept().await else {
             continue;
         };
+        TCP_CONNS.fetch_add(1, Ordering::SeqCst);
         let acceptor = acceptor.clone();
         tokio::spawn(async move {
             let _ = tcp.set_nodelay(true);
@@ -359,7 +413,14 @@ async fn tcp_server(listener: TcpListener, tls: rustls::ServerConfig) {
             let svc =
                 hyper::service::service_fn(move |req: http::Request<hyper::body::Incoming>| {
                     let close = Arc::clone(&svc_close);
-                    async move { Ok::<_, Infallible>(tcp_respond(req.uri(), &close)) }
+                    async move {
+                        let (parts, mut body) = req.into_parts();
+                        let mut received = 0;
+                        while let Some(Ok(f)) = body.frame().await {
+                            received += f.data_ref().map_or(0, Bytes::len);
+                        }
+                        Ok::<_, Infallible>(tcp_respond(&parts.uri, &close, received))
+                    }
                 });
             let mut builder =
                 hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new());
@@ -380,7 +441,7 @@ async fn tcp_server(listener: TcpListener, tls: rustls::ServerConfig) {
     }
 }
 
-fn tcp_respond(uri: &http::Uri, close: &Notify) -> http::Response<Body> {
+fn tcp_respond(uri: &http::Uri, close: &Notify, received: usize) -> http::Response<Body> {
     let (route, closing) = route(uri);
     let mut b = http::Response::builder().status(200);
     if closing {
@@ -402,6 +463,10 @@ fn tcp_respond(uri: &http::Uri, close: &Notify) -> http::Response<Body> {
                 .iter()
                 .map(|c| Ok::<_, Infallible>(Frame::data(c.clone())));
             StreamBody::new(futures_util::stream::iter(frames)).boxed()
+        }
+        Route::Upload(_) => {
+            b = b.header("content-type", "text/plain");
+            Full::new(Bytes::from(received.to_string())).boxed()
         }
         Route::NotFound => {
             b = b.status(404);

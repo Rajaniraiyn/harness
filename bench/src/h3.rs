@@ -3,9 +3,10 @@
 //! `h3/`: quinn + h3 on UDP, hyper h1 + h2 on TCP, same port), run as a child for the
 //! driver's lifetime; it exits when its stdin (held here) closes.
 
-use std::io::{BufRead as _, BufReader};
+use std::io::{BufRead as _, BufReader, Write as _};
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::Mutex;
 
 use super::{Group, System, control, exe, sys};
 
@@ -15,6 +16,8 @@ pub(crate) struct Bases {
     direct: String,
     loss: String,
     rebind: String,
+    /// The server's stdin / stdout: `stats` → `stats <tcp> <quic>`.
+    stats: Mutex<Option<(ChildStdin, BufReader<ChildStdout>)>>,
     _child: Option<Child>,
 }
 
@@ -24,6 +27,7 @@ impl Bases {
             direct: String::new(),
             loss: String::new(),
             rebind: String::new(),
+            stats: Mutex::new(None),
             _child: None,
         };
         let Ok(mut child) = Command::new(exe(dir, "bench-h3-server"))
@@ -36,9 +40,15 @@ impl Bases {
             return none();
         };
         let mut ports = std::collections::HashMap::new();
-        if let Some(out) = child.stdout.take() {
-            for line in BufReader::new(out).lines().map_while(Result::ok).take(3) {
-                if let Some((k, v)) = line.split_once(' ') {
+        let mut out = child.stdout.take().map(BufReader::new);
+        if let Some(out) = &mut out {
+            let mut line = String::new();
+            for _ in 0..3 {
+                line.clear();
+                if out.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                if let Some((k, v)) = line.trim().split_once(' ') {
                     ports.insert(k.to_owned(), format!("https://127.0.0.1:{v}"));
                 }
             }
@@ -48,8 +58,21 @@ impl Bases {
             direct: get("direct"),
             loss: get("loss"),
             rebind: get("rebind"),
+            stats: Mutex::new(child.stdin.take().zip(out)),
             _child: Some(child),
         }
+    }
+
+    /// Connections the server has accepted so far: (TCP, QUIC).
+    pub(crate) fn conns(&self) -> Option<(f64, f64)> {
+        let mut g = self.stats.lock().ok()?;
+        let (stdin, out) = g.as_mut()?;
+        stdin.write_all(b"stats\n").ok()?;
+        stdin.flush().ok()?;
+        let mut line = String::new();
+        out.read_line(&mut line).ok()?;
+        let mut it = line.trim().strip_prefix("stats ")?.split(' ');
+        Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?))
     }
 
     /// The base URL for an `h3` scenario (`loss_*` / `rebind_*` go through a front).
@@ -117,6 +140,9 @@ pub(crate) fn group() -> Group {
             ("seq", plain, None),
             ("conc", plain, None),
             ("big", skip(true, false, true), None),
+            ("burst", plain, None),
+            ("up1m", plain, None),
+            ("up10m", plain, None),
             ("sse", plain, None),
             ("handshake", skip(true, true, false), None),
             ("loss_conc", skip(false, false, false), None),
@@ -141,6 +167,12 @@ client migration; `big` / `rebind_big` only, `migrations` = count). `proto` = pr
 last response (1 / 2 / 3: verifies nothing fell back). `handshake` = `?close` on every GET
 (h1 `Connection: close`, h2 / h3 server GOAWAY), so each GET is a new connection (session
 resumption / 0-RTT where the client does it; `zero_rtt` = connections that sent early data).
+`burst` = 40 rounds of 64 concurrent GETs, 50 ms idle between rounds (`p50/p99_lat_us` =
+one round, first request to last response; ops = requests); `up1m` / `up10m` = sequential
+POSTs of 1 MiB (50) / 10 MiB (10) to `/upload`, which answers the byte count it read (one
+warm-up POST first; `lat_us` per POST). `tcp_conns` / `quic_conns` = connections the server
+accepted while that run's process lived (counted by the server, warm-up included).
+`peak_commit_kb` = peak private commit (Windows `PeakPagefileUsage`).
 `loss_*` = through a UDP relay dropping `BENCH_LOSS_PCT` (2) % of datagrams each way; its TCP
 relay is lossless (userspace cannot drop TCP segments), so h2 rows there are a no-loss
 reference, not a HoL comparison (docs/DECISIONS.md §7). `rebind_big` = through a relay

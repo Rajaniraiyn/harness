@@ -16,6 +16,16 @@ static PROTO: AtomicU32 = AtomicU32::new(0);
 
 struct Client(net::Client);
 
+fn record_proto(res: &net::Response) {
+    let proto = match res.version() {
+        Some(net::Version::HTTP_3) => 3,
+        Some(net::Version::HTTP_2) => 2,
+        Some(_) => 1,
+        None => 0,
+    };
+    PROTO.store(proto, Ordering::Relaxed);
+}
+
 impl bench::asynch::Client for Client {
     async fn get(&self, url: &str, header: Option<Header>, mut sink: impl FnMut(&[u8])) -> u64 {
         let t = Instant::now();
@@ -27,18 +37,31 @@ impl bench::asynch::Client for Client {
         let res = self.0.send(net::Request::get(url)).await.expect("send");
         assert!(res.status.is_success(), "status {}", res.status);
         let ttfb = bench::ns_since(t);
-        let proto = match res.version() {
-            Some(net::Version::HTTP_3) => 3,
-            Some(net::Version::HTTP_2) => 2,
-            Some(_) => 1,
-            None => 0,
-        };
-        PROTO.store(proto, Ordering::Relaxed);
+        record_proto(&res);
         let mut body = res.body;
         while let Some(chunk) = poll_fn(|cx| Pin::new(&mut body).poll_next(cx)).await {
             sink(&chunk.expect("body"));
         }
         ttfb
+    }
+
+    async fn post(&self, url: &str, body: &'static [u8]) -> usize {
+        let res = self
+            .0
+            .send(net::Request::post(url).body(body))
+            .await
+            .expect("send");
+        assert!(res.status.is_success(), "status {}", res.status);
+        record_proto(&res);
+        let mut count = Vec::new();
+        let mut body = res.body;
+        while let Some(chunk) = poll_fn(|cx| Pin::new(&mut body).poll_next(cx)).await {
+            count.extend_from_slice(&chunk.expect("body"));
+        }
+        std::str::from_utf8(&count)
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .expect("upload count")
     }
 }
 

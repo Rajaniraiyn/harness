@@ -19,6 +19,39 @@ pub const SSE_EVENTS: usize = 100_000;
 pub const WS_MSG: &[u8] = b"0123456789abcdef0123456789abcdef";
 /// Concurrent clients in the `conc` scenario.
 pub const CONC_CLIENTS: usize = 64;
+/// Idle gap between two `burst` rounds of [`CONC_CLIENTS`] GETs: long enough for
+/// delayed-ACK and pool timers to fire and worker threads to park, short of any
+/// keep-alive / idle timeout.
+pub const BURST_GAP: Duration = Duration::from_millis(50);
+/// Body length of one `up1m` POST (`up10m` posts [`BIG_LEN`]).
+pub const UP_SMALL_LEN: usize = 1024 * 1024;
+
+/// The first `len` bytes of the upload body (`len` <= [`BIG_LEN`]), allocated once.
+pub fn upload_body(len: usize) -> &'static [u8] {
+    static B: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    &B.get_or_init(|| vec![b'u'; BIG_LEN])[..len]
+}
+
+/// The `up*` body length and request count of a scenario.
+fn upload(scenario: &str, sizes: &Sizes) -> (usize, usize) {
+    if scenario == "up10m" {
+        (BIG_LEN, sizes.up_big)
+    } else {
+        (UP_SMALL_LEN, sizes.up_small)
+    }
+}
+
+/// Runtime-agnostic sleep: a helper thread sets a [`Signal`] after `d` (the
+/// `burst` gaps; spawning it costs every client the same).
+pub async fn sleep(d: Duration) {
+    let s = std::sync::Arc::new(Signal::default());
+    let t = std::sync::Arc::clone(&s);
+    std::thread::spawn(move || {
+        std::thread::sleep(d);
+        t.notify();
+    });
+    s.wait().await;
+}
 
 /// Scenario sizes, scaled by `BENCH_SCALE` (default 1.0) for quick runs.
 #[derive(Debug, Clone, Copy)]
@@ -43,6 +76,12 @@ pub struct Sizes {
     pub ws: usize,
     /// Small GETs, each on a new connection (`Connection: close`).
     pub handshake: usize,
+    /// `burst` rounds of [`CONC_CLIENTS`] concurrent GETs, [`BURST_GAP`] apart.
+    pub burst: usize,
+    /// `up1m` POSTs of [`UP_SMALL_LEN`].
+    pub up_small: usize,
+    /// `up10m` POSTs of [`BIG_LEN`].
+    pub up_big: usize,
 }
 
 impl Sizes {
@@ -64,6 +103,9 @@ impl Sizes {
             big: n(10),
             ws: n(20_000),
             handshake: n(200),
+            burst: n(40),
+            up_small: n(50),
+            up_big: n(10),
         }
     }
 }
@@ -272,6 +314,8 @@ pub fn memory() {
     if let Some(private) = sys::private_rss() {
         report("private_kb", (private / 1024) as f64);
     }
+    #[cfg(windows)]
+    report("peak_commit_kb", (sys::peak_commit() / 1024) as f64);
     report("threads", f64::from(sys::threads()));
 }
 
@@ -578,6 +622,10 @@ pub mod sys {
             mem().PeakWorkingSetSize as u64
         }
 
+        pub(super) fn peak_commit() -> u64 {
+            mem().PeakPagefileUsage as u64
+        }
+
         /// Private working set (Task Manager's "Memory"): RSS minus shared
         /// image / mapped pages. `None` before Windows 10 1809.
         pub(super) fn private_rss() -> Option<u64> {
@@ -721,6 +769,12 @@ pub mod sys {
         return imp::cycles();
         #[cfg(not(windows))]
         None
+    }
+
+    /// Peak private commit ("Peak Private Bytes"), bytes.
+    #[cfg(windows)]
+    pub fn peak_commit() -> u64 {
+        imp::peak_commit()
     }
 
     /// Context switches of this process (Windows: its live threads; Unix:
@@ -1080,6 +1134,12 @@ pub mod blocking {
         /// GET `url` with an optional extra `header` ([`CLOSE`] only), feeding the body
         /// to `sink`; returns the time to headers in ns.
         fn get(&self, url: &str, header: Option<Header>, sink: &mut dyn FnMut(&[u8])) -> u64;
+
+        /// POST `body` to `url`; returns the byte count the server echoes (`/upload`).
+        fn post(&self, url: &str, body: &'static [u8]) -> usize {
+            let _ = (url, body);
+            crate::unsupported("upload")
+        }
     }
 
     fn get(c: &impl Client, url: &str, header: Option<Header>) -> (u64, usize) {
@@ -1142,6 +1202,23 @@ pub mod blocking {
                 report("mb_s", bytes as f64 / 1e6 / p.elapsed().as_secs_f64());
                 p.finish(sizes.big);
             }
+            "burst" => burst(c, &small, sizes.burst),
+            "up1m" | "up10m" => {
+                let (len, n) = crate::upload(&args.scenario, &sizes);
+                let (url, body) = (format!("{base}/upload"), crate::upload_body(len));
+                assert_eq!(c.post(&url, body), len, "server count"); // warm-up
+                let mut lat = Vec::with_capacity(n);
+                let p = Probe::start();
+                for _ in 0..n {
+                    let t = Instant::now();
+                    assert_eq!(c.post(&url, body), len, "server count");
+                    lat.push(ns_since(t) / 1000);
+                }
+                report("mb_s", (n * len) as f64 / 1e6 / p.elapsed().as_secs_f64());
+                p.finish(n);
+                percentiles("lat_us", &mut lat);
+                crate::settled_memory();
+            }
             "sse" => {
                 get(c, &small, None); // warm-up: cold has its own row
                 let p = Probe::start();
@@ -1157,6 +1234,36 @@ pub mod blocking {
             }
             other => crate::unsupported(other),
         }
+    }
+
+    /// `burst`: one persistent thread per client, so the rounds measure the
+    /// client, not 64 thread spawns each.
+    fn burst(c: &impl Client, small: &str, rounds: usize) {
+        get(c, small, None);
+        let gate = std::sync::Barrier::new(CONC_CLIENTS + 1);
+        let mut lat = Vec::with_capacity(rounds);
+        let p = Probe::start();
+        std::thread::scope(|s| {
+            for _ in 0..CONC_CLIENTS {
+                s.spawn(|| {
+                    for _ in 0..rounds {
+                        gate.wait();
+                        get(c, small, None);
+                        gate.wait();
+                    }
+                });
+            }
+            for _ in 0..rounds {
+                let t = Instant::now();
+                gate.wait();
+                gate.wait();
+                lat.push(ns_since(t) / 1000);
+                std::thread::sleep(crate::BURST_GAP);
+            }
+        });
+        p.finish(rounds * CONC_CLIENTS);
+        percentiles("lat_us", &mut lat);
+        crate::settled_memory();
     }
 
     /// Drain `body` into `sink` through a stack buffer.
@@ -1189,6 +1296,12 @@ pub mod asynch {
             header: Option<Header>,
             sink: impl FnMut(&[u8]),
         ) -> impl Future<Output = u64>;
+
+        /// POST `body` to `url`; returns the byte count the server echoes (`/upload`).
+        fn post(&self, url: &str, body: &'static [u8]) -> impl Future<Output = usize> {
+            let _ = (url, body);
+            async { crate::unsupported("upload") }
+        }
     }
 
     async fn get(c: &impl Client, url: &str, header: Option<Header>) -> (u64, usize) {
@@ -1198,12 +1311,12 @@ pub mod asynch {
     }
 
     /// Run `args.scenario`; `conc(url, per)` runs [`CONC_CLIENTS`] tasks of `per` GETs
-    /// each on the adapter's runtime and awaits them.
+    /// each on the adapter's runtime and awaits them (`burst` calls it once per round).
     pub async fn run<C: Client>(
         t0: Instant,
         args: &Args,
         c: &C,
-        conc: impl AsyncFnOnce(String, usize),
+        conc: impl AsyncFn(String, usize),
     ) {
         let sizes = Sizes::from_env();
         let base = &args.arg;
@@ -1246,6 +1359,36 @@ pub mod asynch {
                 assert_eq!(bytes, sizes.big * crate::BIG_LEN, "short body");
                 report("mb_s", bytes as f64 / 1e6 / p.elapsed().as_secs_f64());
                 p.finish(sizes.big);
+            }
+            "burst" => {
+                get(c, &small, None).await;
+                let mut lat = Vec::with_capacity(sizes.burst);
+                let p = Probe::start();
+                for _ in 0..sizes.burst {
+                    let t = Instant::now();
+                    conc(small.clone(), 1).await;
+                    lat.push(ns_since(t) / 1000);
+                    crate::sleep(crate::BURST_GAP).await;
+                }
+                p.finish(sizes.burst * CONC_CLIENTS);
+                percentiles("lat_us", &mut lat);
+                crate::settled_memory();
+            }
+            "up1m" | "up10m" => {
+                let (len, n) = crate::upload(&args.scenario, &sizes);
+                let (url, body) = (format!("{base}/upload"), crate::upload_body(len));
+                assert_eq!(c.post(&url, body).await, len, "server count"); // warm-up
+                let mut lat = Vec::with_capacity(n);
+                let p = Probe::start();
+                for _ in 0..n {
+                    let t = Instant::now();
+                    assert_eq!(c.post(&url, body).await, len, "server count");
+                    lat.push(ns_since(t) / 1000);
+                }
+                report("mb_s", (n * len) as f64 / 1e6 / p.elapsed().as_secs_f64());
+                p.finish(n);
+                percentiles("lat_us", &mut lat);
+                crate::settled_memory();
             }
             "sse" => {
                 get(c, &small, None).await; // warm-up: cold has its own row
