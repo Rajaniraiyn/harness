@@ -540,13 +540,6 @@ impl<T> fmt::Debug for JoinHandle<T> {
     }
 }
 
-fn join_handle<F: Future + 'static, S: Schedule>(cell: &Arc<Cell<F, S>>) -> JoinHandle<F::Output> {
-    JoinHandle {
-        raw: Cell::raw(Arc::clone(cell)),
-        _out: PhantomData,
-    }
-}
-
 /// New task in the `SCHEDULED` phase: queue the `Runnable` exactly once.
 pub(crate) fn new<F, S>(future: F, sched: S) -> (Runnable, JoinHandle<F::Output>)
 where
@@ -555,7 +548,10 @@ where
     S: Schedule,
 {
     let cell = Cell::alloc(future, sched);
-    let join = join_handle(&cell);
+    let join = JoinHandle {
+        raw: Cell::raw(Arc::clone(&cell)),
+        _out: PhantomData,
+    };
     (Runnable(Cell::raw(cell)), join)
 }
 
