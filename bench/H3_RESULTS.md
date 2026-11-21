@@ -683,7 +683,88 @@ Not done this round, with what was measured:
   (`EXPECT_FLOOR`, loopback counts as intranet); the floor guards
   http.sys resetting a body that races its challenge. Open.
 - **LiteSpeed**: the live interop's 1 MiB POST to `www.litespeedtech.com`
-  over h3 times out with and without send offload (GET is fine). Open.
+  over h3 times out with and without send offload (GET is fine). Fixed in
+  round 3 below (path reordering, not offload).
+
+## Winsock round 3 (2026-11-21, late): h2 hand-off, h3 receive, QUIC ACKs, LiteSpeed
+
+`bench-net-proto-winsock` from `ws3` against the same binary from main
+(8bd824e's `native/` = 16bdfa7's), 7 paired runs per chunk
+(`cold,seq,conc,burst` / `up1m,up10m,big,sse` / `handshake,loss_conc,loss_big`),
+native h1 / h2 / h3 columns, plus an A/A twin of the second chunk and of
+`burst`. A/A floors this round (2 SE of the median ratio, cycles/op):
+`big` ±4-15%, `burst` ±6-17%, `up1m` ±11-18%, `up10m` ±13-35%, `sse`
+±9-14% (one A/A sse cell read 0.79). Every cell not named below is `~`.
+
+| scenario | metric | before | after | ratio |
+|---|---|---:|---:|---:|
+| up10m h3 | cswitch/op | 172-232 | **69** | 0.40 ±15% |
+| | cycles/op | 84.3M | 67.4M | 0.80 ±13% (runs disagree) |
+| up1m h3 | cswitch/op | 26-38 | **11** | 0.43 ±3% |
+| sse h3 (`BENCH_SCALE=10`, 9 runs) | cycles/event | 288 | 255 | 0.89 ±10% (runs disagree) |
+| sse h2 (same) | cycles/event | 198 | 180 | 0.91 ±7% (runs disagree) |
+| LiteSpeed 1 MiB POST over h3 (live) | | timed out (20 s) | **~2 s** | |
+
+(The `up*` rows: the first pair is the full candidate against main, the
+"after" figure is the final ACK threshold cap against the first cut, 9
+runs; the machine was in its slower state for that run, see below.)
+
+What changed, one commit each:
+
+- **One consumer wake per receive batch** (`reactor.rs` `push_quiet` /
+  `wake`, `h2.rs` `Reader::fed`, `h3.rs` `request_items`): h2 woke the
+  body's consumer for every 16 KiB DATA frame of a 128 KiB TLS read, h3
+  for every DATA piece of a stream read; now once per batch and stream.
+  No resolved change on any row (big h2 0.98 ±14%, burst h2 0.92-0.94
+  ±5-14%, sse h2 0.91 ±7%): kept as the cheaper hand-off by construction.
+- **h3 frame headers parsed in place** (`h3.rs` `Frames`): a header that
+  started inside a read made the reader copy the rest of the read and then
+  copy the DATA payload out again; DATA is now always a slice of the
+  stream's bytes, only a split header (<= 16 B) buffers. sse h3 0.89 ±10%,
+  not resolved.
+- **Adaptive reordering threshold + undo of a spurious window cut**
+  (`quic/conn.rs` `spurious`, `lost_recent`, `undo`): the LiteSpeed POST
+  (target 4). Traced with frame / loss logging: its path (RTT ~230 ms)
+  reorders 3-7 packets per window; 23 of the 28 packets the fixed
+  threshold of 3 declared lost in one POST were acknowledged later, and
+  each halved the window (it stayed at 3-15 KB, ~35 KB/s). An ACK covering
+  a packet declared lost now raises the 1-RTT packet threshold to the
+  reordering it proves (<= 32) and, once every loss of the recovery
+  episode is shown late, restores the window from before it. The 1 MiB
+  POST finishes in ~2 s; `www.litespeedtech.com` is back in the live
+  upload list, which passes for all seven servers. Loopback and loss
+  rows `~` (loss_big h3 MB/s read 0.71 ±27% with the runs disagreeing:
+  a download, where the client's own loss detection only covers its few
+  control packets).
+- **ACK_FREQUENCY to servers that take it** (`quic/conn.rs`
+  `AckFrequency`, `params.rs` `min_ack_delay`; draft-ietf-quic-ack-frequency,
+  quinn advertises it): an ACK every quarter of the congestion window
+  (steps of 2^n, at most every 256 packets), the server's own
+  `max_ack_delay`, reordering threshold 1. A cap of 32 packets left up10m
+  at 162-172 cswitch per POST; 256 takes it to 69 (target < 100) and up1m
+  to 11. Of the public servers in the interop list none was checked for
+  `min_ack_delay`; without it nothing is sent.
+
+**h2 `big` "pinned vs unpinned" (target 1) is not a hand-off problem.**
+Per-run values show two states of the machine, not of the client: in
+every chunk the first 3-4 runs of `big` reach 1,050-1,250 MB/s at
+550-660 cswitch/op (h2) and the later ones 150-320 MB/s at 1,200-1,900,
+for base and candidate alike and for every client: native h1 1,100-1,860
+-> 410-630, native h3 570-710 -> 250-480, and reqwest's h2 (hyper + rustls)
+490-690 -> 170-260 in a separate 9-run check. The bench pins its children
+to P-cores in both states; the earlier unpinned probes were short runs on
+an idle machine. h2 drops furthest in the slow state (its h2 server side
+costs most), but so does reqwest's. Not fixed in the client; the slow
+state (a laptop under sustained load) is what the `±` of `big` / `up*`
+cells reflects.
+
+**h3 SSE (target 2)** stays open: 255 vs 180 cycles/event (h2) at
+`BENCH_SCALE=10`. A WPR profile of it could not be taken this round
+(`wpr -start CPU` failed with 0xc00ce508 on the elevated runner).
+
+Size (harness.exe, release, stable, against origin/main d6b137d): default
+508,416 B, unchanged; `--features winsock` 880,128 -> 883,712 B (+3,584
+for the four commits together).
 
 ## WinHTTP: per-process options, and a fair TLS comparison (2026-11-21)
 
