@@ -19,9 +19,10 @@
 //! OS queue round trip for spawn→join or ping-pong handoffs. The slot holds one
 //! task (a newer offer pushes the older one to the OS queue, so fan-out still
 //! scales across the pool), a turn runs at most [`TURN_BUDGET`] slot tasks
-//! before handing the rest back, and a worker that parks hands its slot back
-//! first ([`ThreadWaker::wait`]) and tells its pool ([`WorkerPool`]), which
-//! may start a stand-in so a task blocking on its own child cannot deadlock.
+//! before handing the rest back, and a worker that blocks in [`crate::run`]
+//! gives its slot up ([`off_turn`]) and, when it parks, tells its pool
+//! ([`WorkerPool`]), which may start a stand-in so a task blocking on its own
+//! child cannot deadlock.
 //!
 //! Cancellation: [`JoinHandle::abort`] sets the `ABORT` bit and wakes the
 //! task through its own scheduler, so the future always drops where it is
@@ -710,18 +711,40 @@ impl Drop for Unblock {
     }
 }
 
-/// This worker is about to block: hand the slot's task back to its scheduler
-/// and, inside a turn, tell the pool until the guard drops.
+/// This worker is about to park (its slot is already off: [`off_turn`]):
+/// inside a turn, tell the pool until the guard drops.
 fn block_turn() -> Unblock {
-    if let Some(t) = SLOT.with(take_slot) {
-        t.requeue();
-    }
     let pool = POOL.get();
     if let Some(p) = pool {
         // SAFETY: as in `Unblock::drop`.
         unsafe { p.as_ref() }.block();
     }
     Unblock(pool)
+}
+
+/// Run `f`, a blocking [`crate::run`] loop, outside this thread's worker
+/// turn: the slot is off meanwhile (a task in it goes back to its scheduler
+/// first), so what `f`'s future spawns or wakes goes to its own runtime's
+/// queue, never into the interrupted turn (another runtime's, maybe of
+/// another class). [`POOL`] stays, so parking still lends a stand-in.
+pub(crate) fn off_turn<R>(f: impl FnOnce() -> R) -> R {
+    /// Reopens the turn's slot, empty, also on unwind.
+    struct Back(bool);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            if self.0 {
+                SLOT.set(Slot::Empty);
+            }
+        }
+    }
+    let on = SLOT.with(|slot| {
+        if let Some(t) = take_slot(slot) {
+            t.requeue();
+        }
+        !matches!(slot.replace(Slot::Off), Slot::Off)
+    });
+    let _back = Back(on);
+    f()
 }
 
 /// `f` as a single-poll future (blocking lane).
@@ -773,9 +796,9 @@ impl ThreadWaker {
         self.woken.swap(false, Ordering::Acquire)
     }
 
-    /// Park until woken (owner thread only). Inside a worker turn, first hands
-    /// the LIFO slot back and lets the pool start a stand-in, so a task
-    /// blocking on its own child cannot deadlock, even at a ceiling of one.
+    /// Park until woken (owner thread only, inside [`off_turn`]). Inside a
+    /// worker turn, first lets the pool start a stand-in, so a task blocking
+    /// on its own child cannot deadlock, even at a ceiling of one.
     pub(crate) fn wait(&self) {
         if self.take() {
             return;

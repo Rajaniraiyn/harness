@@ -554,6 +554,30 @@ mod tests {
         assert!(h.spawn(async { 1 }).is_finished(), "cancelled at once");
     }
 
+    /// `block_on` of another runtime inside a task: what its future spawns
+    /// runs on that runtime's workers, not in the interrupted turn's slot.
+    #[test]
+    #[cfg_attr(miri, ignore = "OS thread pool")]
+    fn nested_block_on_keeps_tasks_on_their_runtime() {
+        let (a, b) = (Arc::new(Runtime::new()), Arc::new(Runtime::new()));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let inner = Arc::clone(&b);
+        let outer = a.spawn(async move {
+            let here = std::thread::current().id();
+            inner.block_on(async {
+                drop(crate::spawn(async move {
+                    let _ = tx.send(std::thread::current().id());
+                }));
+            });
+            here
+        });
+        let a_thread = crate::run(outer);
+        let b_thread = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the inner runtime's task ran");
+        assert_ne!(a_thread, b_thread, "not on the outer runtime's worker");
+    }
+
     /// Tasks see their own runtime, so nested spawns stay on it.
     #[test]
     #[cfg_attr(miri, ignore = "OS thread pool")]

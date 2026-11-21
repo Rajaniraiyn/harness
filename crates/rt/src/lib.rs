@@ -64,14 +64,18 @@ pub fn run<F: Future>(future: F) -> F::Output {
     let notify = task::ThreadWaker::current();
     let waker = Waker::from(std::sync::Arc::clone(&notify));
     let mut cx = Context::from_waker(&waker);
-    loop {
-        // A timeout dropped by this poll leaves the alarm armed until the
-        // poll returns, so one re-armed by it costs nothing.
-        if let Poll::Ready(out) = time::defer_disarm(|| future.as_mut().poll(&mut cx)) {
-            return out;
+    // Called from a task, this blocks a worker turn: the turn's LIFO slot is
+    // not this future's to fill.
+    task::off_turn(|| {
+        loop {
+            // A timeout dropped by this poll leaves the alarm armed until the
+            // poll returns, so one re-armed by it costs nothing.
+            if let Poll::Ready(out) = time::defer_disarm(|| future.as_mut().poll(&mut cx)) {
+                return out;
+            }
+            notify.wait();
         }
-        notify.wait();
-    }
+    })
 }
 
 /// Spawn onto the current runtime (see crate docs).
