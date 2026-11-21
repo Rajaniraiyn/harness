@@ -17,7 +17,7 @@
     reason = "QUIC wire flags (FIN, application close, key phase) are booleans on the wire"
 )]
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -120,8 +120,9 @@ struct Recv {
     base: u64,
     /// In-order bytes not yet taken.
     ready: Vec<u8>,
-    /// Out-of-order segments past `base + ready.len()`.
-    pending: BTreeMap<u64, Vec<u8>>,
+    /// Out-of-order segments past `base + ready.len()`: (offset, bytes),
+    /// ascending and disjoint, at most [`MAX_HOLES`].
+    pending: Vec<(u64, Vec<u8>)>,
     /// Highest offset seen (flow control).
     highest: u64,
 }
@@ -148,21 +149,20 @@ impl Recv {
         } else {
             (off, data)
         };
-        let before = self
-            .pending
-            .range(..off)
-            .next_back()
-            .filter(|(o, s)| **o + s.len() as u64 >= off)
-            .map(|(o, _)| *o);
-        let touches = off == have || before.is_some() || self.pending.range(off..=end).next().is_some();
+        let i = self.pending.partition_point(|p| p.0 < off);
+        let before = i
+            .checked_sub(1)
+            .filter(|&j| self.pending[j].0 + self.pending[j].1.len() as u64 >= off);
+        let touches = off == have || before.is_some() || self.pending.get(i).is_some_and(|p| p.0 <= end);
         if !touches && self.pending.len() >= MAX_HOLES {
             return false;
         }
         self.highest = self.highest.max(end);
         // Merge into one segment from `start`: the predecessor (or the
         // in-order bytes), the new data, every successor it reaches.
+        let first = before.unwrap_or(i);
         let (start, mut seg) = match before {
-            Some(o) => (o, self.pending.remove(&o).unwrap_or_default()),
+            Some(j) => (self.pending[j].0, std::mem::take(&mut self.pending[j].1)),
             None if off == have => (self.base, std::mem::take(&mut self.ready)),
             None => (off, Vec::new()),
         };
@@ -170,21 +170,23 @@ impl Recv {
         if end > seg_end {
             seg.extend_from_slice(&data[(seg_end - off) as usize..]);
         }
-        loop {
+        let mut last = before.map_or(i, |j| j + 1);
+        while let Some((o, next)) = self.pending.get(last) {
             let cur = start + seg.len() as u64;
-            let Some((&o, _)) = self.pending.range(start..=cur).next() else {
+            if *o > cur {
                 break;
-            };
-            let next = self.pending.remove(&o).unwrap_or_default();
+            }
             let next_end = o + next.len() as u64;
             if next_end > cur {
                 seg.extend_from_slice(&next[(cur - o) as usize..]);
             }
+            last += 1;
         }
+        self.pending.drain(first..last);
         if start == self.base {
             self.ready = seg;
         } else {
-            self.pending.insert(start, seg);
+            self.pending.insert(first, (start, seg));
         }
         true
     }
@@ -2194,7 +2196,7 @@ mod tests {
     fn rx_buffered(c: &Conn) -> usize {
         c.streams
             .values()
-            .map(|s| s.rx.ready.len() + s.rx.pending.values().map(Vec::len).sum::<usize>())
+            .map(|s| s.rx.ready.len() + s.rx.pending.iter().map(|p| p.1.len()).sum::<usize>())
             .sum()
     }
 
@@ -2315,7 +2317,7 @@ mod tests {
                     assert!(rx.pending.len() >= MAX_HOLES, "refused below the cap");
                     refused += 1;
                 }
-                let held = rx.ready.len() + rx.pending.values().map(Vec::len).sum::<usize>();
+                let held = rx.ready.len() + rx.pending.iter().map(|p| p.1.len()).sum::<usize>();
                 assert!(held <= window, "held {held} > window {window}");
                 assert!(rx.pending.len() <= MAX_HOLES, "holes");
                 if rng.below(4) == 0 {

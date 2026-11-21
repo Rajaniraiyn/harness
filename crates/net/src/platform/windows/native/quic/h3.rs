@@ -872,24 +872,24 @@ impl H3Conn {
     }
 }
 
-/// A SETTINGS payload: identifier / value pairs, each identifier once,
-/// none of HTTP/2's (RFC 9114 §7.2.4). We act on none of them.
+/// A SETTINGS payload: identifier / value pairs, none of HTTP/2's, no
+/// defined identifier twice (RFC 9114 §7.2.4; reserved / unknown ones,
+/// which we ignore, are not tracked). We act on none of them.
 fn check_settings(p: &[u8]) -> Result<(), u64> {
     let mut r = Reader::new(p);
-    let mut ids = Vec::new();
+    let mut seen = 0u64;
     while r.left() > 0 {
         let (Some(id), Some(_)) = (r.varint(), r.varint()) else {
             return Err(H3_FRAME_ERROR);
         };
-        if (0x02..=0x05).contains(&id) {
+        if (0x02..=0x05).contains(&id) || (id < 64 && seen & (1 << id) != 0) {
             return Err(H3_SETTINGS_ERROR);
         }
-        ids.push(id);
+        if id < 64 {
+            seen |= 1 << id;
+        }
     }
-    ids.sort_unstable();
-    let n = ids.len();
-    ids.dedup();
-    if ids.len() == n { Ok(()) } else { Err(H3_SETTINGS_ERROR) }
+    Ok(())
 }
 
 fn set_head(req: &mut Req, r: Result<Block, Failed>) {
