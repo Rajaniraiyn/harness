@@ -297,6 +297,221 @@ flusher sending outside the lock: 64-way 177k -> 97k, 2% loss 64-way 142k ->
 run (± on mb_s); its context switches/op rose (684 -> 958) while
 cycles/op fell 9%.
 
+## HTTP/2 vs HTTP/3 by stack (2026-11-21)
+
+The 2x2 matrix {WinHTTP, Winsock} x {HTTP/2, HTTP/3}, HTTP/1.1 as reference,
+one server (`bench-h3-server`: hyper h1 / h2 on TCP, quinn + h3 on UDP, same
+port), one machine, one binary per stack: `bench-net-proto` from `netvar/`
+at net opt-level 3, WinHTTP build and `winsock-transport` build, at commit
+0e151bf (integ + the two net fixes below). 9 runs per cell, every column run
+next to an A/A twin (`BENCH_BASE` = a copy of the same binaries), columns
+interleaved and alternated per run, three chunks (`cold,seq,conc,burst` /
+`up1m,up10m,big,sse` / `handshake,loss_conc,loss_big`) under the bench lock.
+Medians; "x" ratios are medians of per-run paired ratios (same run index).
+
+    BENCH_PREBUILT=1 BENCH_RUNS=9 BENCH_BASE=<copy> BENCH_RAW=raw.tsv \
+    BENCH_H3_NET_BIN=bench-net-proto-winhttp \
+    BENCH_ONLY=h3,<scenarios>,net-h3,net-h2,net-h1,native-h3,native-h2,native-h1 \
+    target/release/bench
+
+New in this round: `burst` (40 rounds of 64 concurrent GETs, 50 ms idle
+between), `up1m` / `up10m` (sequential POSTs of 1 MiB / 10 MiB to `/upload`,
+which answers the byte count), connections counted at the server per run
+(`tcp_conns` / `quic_conns`), `peak_commit_kb` (peak private commit).
+
+**Noise floor** (A/A twin, cycles/op, `resolves` = 2 SE of the median
+ratio): handshake ±1-7%, big / loss_big / up1m ±3-10%, seq / burst / sse
+±6-19%, conc ±5-23% (one cell ±26%); every A/A median ratio is within
+0.89-1.11. Differences below are called only where they exceed both the
+paired `resolves` and the A/A floor of the cells involved; `~` = not
+resolved.
+
+### Matrix
+
+WinHTTP = `net` default build (WinHTTP for h1 / h2 / h3); Winsock = `net`
+with `winsock-transport` (own h1 / h2 over SChannel, own QUIC + HTTP/3).
+
+| scenario | metric | WinHTTP h1 | WinHTTP h2 | WinHTTP h3 | Winsock h1 | Winsock h2 | Winsock h3 |
+|---|---|---:|---:|---:|---:|---:|---:|
+| cold (1 GET incl. handshake) | ms from `main` | 24.0 | 25.0 | 29.7 | 8.7 | 8.1 | **7.0** |
+| seq (10k keep-alive GETs) | cycles/op | 332k | 434k | 374k | 163k | 149k | **122k** |
+| | p50 / p99 µs | 113 / 357 | 153 / 464 | 209 / 402 | 79 / 322 | 95 / 454 | **73** / 388 |
+| | req/s | 7.5k | 5.9k | 4.6k | **10.2k** | 8.3k | 9.4k |
+| | cswitch/op | 2.0 | 5.0 | 4.1 | 4.0 | 4.0 | 4.1 |
+| | private KB | 3,904 | 4,224 | 3,744 | 1,444 | 1,396 | **1,324** |
+| conc (64-way, cold pool) | cycles/op | 349k | 346k | 532k | 123k | 101k | **80k** |
+| | req/s | 23.6k | 35.0k | 19.4k | 20.6k | **35.6k** | 27.1k |
+| | cswitch/op | 2.0 | 2.0 | 5.6 | 1.65 | **1.13** | 1.35 |
+| | peak commit / settled KB | 44,944 / 26,604 | 96,784 / 30,384 | 62,308 / 28,416 | **10,296** / 5,320 | 13,528 / **4,140** | 11,764 / 6,196 |
+| | connections | 64 TCP | 60 TCP | 58 QUIC | 64 TCP | 31 TCP | **1 QUIC** |
+| burst (40 x 64-way, 50 ms gaps) | cycles/op | 715k | 648k | 883k | 332k | **167k** | 200k |
+| | round p50 / p99 ms | 6.8 / 18.6 | 8.2 / 16.6 | 10.6 / 15.9 | 5.8 / 12.8 | **3.2 / 11.4** | 4.4 / 12.6 |
+| | cswitch/op | 1.45 | 1.52 | 5.67 | 2.95 | **1.95** | 3.09 |
+| | peak commit / settled KB | 10,496 / 6,468 | 13,080 / 4,048 | 8,456 / 3,940 | 5,328 / 2,776 | 3,504 / **1,404** | **3,464** / 1,440 |
+| | connections | 64 TCP | 1 TCP | 1 QUIC | 53 TCP | 1 TCP | 1 QUIC |
+| big (10 x 10 MiB down) | cycles/op | 42.5M | 66.6M | 43.2M | **17.6M** | 44.9M | 44.8M |
+| | MB/s | 495 | 351 | 416 | **719** | 196 | 531 |
+| | cswitch/op | 572 | 1,528 | 1,020 | **433** | 1,901 | 806 |
+| | peak commit KB | 4,632 | 5,136 | 4,328 | **2,692** | 4,084 | 4,844 |
+| up1m (50 x 1 MiB POST) | cycles/op | **1.36M** | 2.52M | 2.80M | 1.41M | 1.44M | 14.2M |
+| | MB/s | 991 | 1,026 | 5.8 | 646 | **1,526** | 247 |
+| | p50 / p99 µs | 799 / 1,629 | 1,000 / 1,365 | 48,718 / 586,541 | **586** / 15,423 | 655 / **933** | 3,984 / 6,618 |
+| | cswitch/op | **2.0** | 25 | 16 | 4.7 | 12 | 171 |
+| up10m (10 x 10 MiB POST) | cycles/op | **16.6M** | 20.9M | 22.3M | 22.5M | 19.1M | 125M |
+| | MB/s | 549 | **791** | 4.6 | 449 | 457 | 230 |
+| | p50 / p99 ms | 18.9 / 28.8 | 10.6 / **21.6** | 2,175 / 3,426 | 20.7 / 36.3 | **8.2** / 49.5 | 41.8 / 53.1 |
+| | peak commit KB | 35,288 | 15,624 | 14,248 | **12,928** | 12,876 | 33,972 |
+| sse (100k events, 2.9 MB) | cycles/event | 220 | 254 | 231 | **164** | 179 | 259 |
+| | Mevents/s | **22.7** | 14.7 | 12.8 | 17.2 | 21.1 | 10.5 |
+| | private KB | 2,968 | 3,260 | 2,992 | **1,284** | 1,508 | 1,384 |
+| handshake (200 GETs, new conn each) | cycles/op | 3.18M | 3.60M | 2.33M | **1.36M** | 1.71M | 1.71M |
+| | p50 / p99 µs | 2,607 / 3,257 | 2,693 / 3,671 | 5,315 / 10,365 | **2,002** / 21,003 | 2,037 / 22,824 | 2,350 / **3,227** |
+| | handshakes/s | 377 | 362 | 187 | 397 | 347 | **415** |
+| | cswitch/op | **11.0** | 20.0 | 12.9 | 25.8 | 30.7 | 22.4 |
+| loss_conc (64-way, 2% UDP loss) | cycles/op | | 331k | 493k | | 99k | **73k** |
+| | req/s | | **43.1k** | 13.7k | | 35.0k | 22.5k |
+| | connections | | 64 TCP | 64 QUIC | | 60 TCP | 1 QUIC |
+| loss_big (10 MiB, 2% UDP loss) | MB/s | | 164 | 29.8 | | 173 | 35.5 |
+| | cycles/op | | 97M | 303M | | 55.6M | 337M |
+
+`loss_*`: the relay drops UDP only; its TCP path is lossless (§7 of
+`docs/DECISIONS.md`), so the h2 cells there are a no-loss reference, not an
+h2-vs-h3-under-loss result.
+
+### Paired ratios (cycles/op unless noted; range = per-run min..max)
+
+| scenario | Winsock / WinHTTP, h2 | Winsock / WinHTTP, h3 | WinHTTP h3 / h2 | Winsock h3 / h2 |
+|---|---:|---:|---:|---:|
+| cold (ms) | 0.32 (0.26..0.45) ±9% | 0.24 (0.15..0.31) ±6% | 1.20 ±10% | 0.85 ±13% ~ |
+| seq | 0.28 ±14% | 0.34 ±42% | 0.84 ±22% ~ | 1.02 ±16% ~ |
+| seq p50 latency | 0.45 ±34% | 0.36 ±39% | 1.36 ±18% | 1.19 ±6% |
+| conc | 0.30 ±5% | 0.16 ±12% | 1.53 ±11% | 0.86 ±16% ~ |
+| burst | 0.26 ±4% | 0.23 ±4% | 1.40 ±10% | 1.13 ±9% |
+| burst round p50 | 0.40 ±7% | 0.43 ±11% | 1.32 ±15% | 1.27 ±14% |
+| big | 0.65 ±14% | 1.10 ±6% ~ | 0.63 ±4% | 1.01 ±13% ~ |
+| up1m | 0.58 ±4% | 5.1 ±15% | 1.11 ±21% ~ | 9.4 ±4% |
+| up10m | 0.80 ±24% ~ | 6.4 ±32% | 0.94 ±36% ~ | 7.2 ±15% |
+| sse | 0.73 ±5% | 1.12 ±3% | 0.89 ±3% | 1.43 ±19% |
+| handshake | 0.47 ±3% | 0.72 ±4% | 0.64 ±1% | 0.99 ±4% ~ |
+| handshake p50 | 0.76 ±1% | 0.44 ±1% | 1.96 ±1% | 1.15 ±2% |
+| loss_conc | 0.27 ±16% | 0.15 ±10% | 1.46 ±4% | 0.74 ±13% |
+
+### Where each wins, and why
+
+- **Winsock beats WinHTTP on every request / response, concurrency,
+  handshake and memory cell, on both protocols**: 0.16-0.47x the cycles,
+  0.24-0.32x the cold first-request time, a third to a seventh of the
+  private memory, settled memory after a 64-way burst 4-6 MB vs 27-30 MB.
+  Exceptions: h3 uploads (5-6x WinHTTP h3's cycles, though WinHTTP h3 moves
+  40x fewer bytes per second), h3 SSE (1.12x), and 10 MB transfers where
+  h1 / h2 / h3 downloads and h1 / h2 uploads are within noise or mixed
+  (Winsock h1 is the fastest download of all: 719 MB/s at 17.6M cycles;
+  Winsock h2 the fastest 1 MiB upload: 1,526 MB/s).
+- **WinHTTP's HTTP/3 is worse than its HTTP/2 almost everywhere**: 1.5x the
+  cycles and 2.8x the context switches at 64-way (58 QUIC connections: it
+  does not multiplex), 1.4x / 3.7x in bursts, handshake p50 2x, and its
+  uploads are broken for practical purposes: 5.8 MB/s at 1 MiB, 4.6 MB/s
+  at 10 MiB, p99 0.6 s / 3.4 s, with low CPU (the stack waits, not works).
+  It is cheaper only on handshakes (0.64x cycles: no TCP) and 10 MB
+  downloads (0.63x). WinHTTP's h2 did not multiplex a cold 64-way start
+  either (60 TCP connections); with a warm connection (`burst`) it did (1).
+- **Winsock h3 vs h2** is a wash on CPU for request / response
+  (seq 1.02, conc 0.86, handshake 0.99, all inside noise), wins cold
+  64-way on connections (1 QUIC vs 31 TCP: the h2 path dials one
+  connection per waiting request until the first one's ALPN is known) and
+  memory under loss, wins first-request time a little (7.0 vs 8.1 ms, not
+  resolved), and loses where packets dominate: SSE 1.43x cycles/event and
+  half the event rate, warm bursts 1.13x cycles and 1.27x round latency
+  (cswitch 3.1 vs 2.0), and uploads by far: 9.4x the cycles at 1 MiB, 7.2x
+  at 10 MiB, 171 / 391 context switches per POST: every ~1.2 KB packet is
+  its own AEAD, its own `WSASendTo` and, under the window, its own wake
+  (there is no UDP send offload yet). 10 MiB h3 uploads also peak at 34 MB
+  commit (the body is copied into the request's frame buffer, then into
+  the stream's send ring).
+- **TCP handshake tail on Winsock**: h1 / h2 handshake p99 21-23 ms vs
+  3.2-3.7 ms for Winsock h3 and for WinHTTP: something on the Winsock TCP
+  connect path (not seen with QUIC's connected UDP socket) has a ~20 ms
+  outlier in the slowest 1-2% of connects.
+
+### Bugs found (fixed on this branch, separate commits)
+
+- `013d582` QUIC: the stream send buffer was a `Vec` and every ACK drained
+  the acknowledged prefix from its front, moving everything still queued:
+  a 10 MiB POST over own h3 ran at 4 MB/s and 7.6 G cycles; now a
+  `VecDeque` (240 MB/s, 172 M cycles in the same probe).
+- `59d557d` h2 / h3 body flow control: the driver registered in the body's
+  `Flow` once, as an `AtomicWaker`, whose first wake consumes the
+  registration; the second pause / resume of a fast consumer then woke
+  nobody and an h2 body sat on an exhausted stream window until the 30 s
+  stall probe (SSE over Winsock h2: 30 s in 9 of 14 runs before, 13-18 ms
+  in 8 of 8 after). h3 had the same hole (data waited in QUIC's window for
+  the next packet or timer).
+
+### Binary size
+
+| build | harness.exe (release, stable) |
+|---|---:|
+| default (WinHTTP: h1 / h2 / h3 all in `winhttp.dll`) | 524,800 B |
+| `--features winsock` (own h1 / h2 / h3) | 915,968 B (+391,168) |
+
+What each protocol costs inside the Winsock build (cargo-bloat, symbols of
+an unstripped build of the same code; inlined code counts toward its
+caller, so these are lower bounds, and there is no cfg to compile HTTP/3
+out): own QUIC + HTTP/3 122.1 KB of functions (h3 layer 61.0 KB,
+connection 45.8 KB, TLS glue 5.7 KB, BCrypt packet protection 3.9 KB,
+QPACK 3.1 KB, packet codec 2.2 KB), matching the +125 KB measured when it
+landed (a241b52); HTTP/2 + HPACK 44.6 KB; HTTP/1.1 framing 4.5 KB; the
+TCP SChannel record glue 6.5 KB; all of net 376 KB. The two fixes above
+cost +1,024 B. In the default build the protocols cost 0 bytes: HTTP/3 is
+an `ENABLE_HTTP_PROTOCOL` flag.
+
+### Implications
+
+- **Default stack**: the matrix strengthens the case for Winsock
+  (`docs/DECISIONS.md` §3); it costs 391 KB and needs the §3 gates, not
+  more performance work. HTTP/3 uploads are the one place it is worse
+  than WinHTTP h2, and that is our missing send offload (below).
+- **Protocol preference**: on WinHTTP, never prefer h3 (no multiplexing,
+  2x handshake latency, uploads at 5 MB/s): keep it to h2, and do not race
+  h3 there. On Winsock, h3 is not a CPU win for request / response and is
+  a loss for streams and uploads until the send path is batched, so the
+  default stays h2 with h3 opt-in / Alt-Svc: racing h3 against TCP
+  (happy-eyeballs) is safe to keep, since a raced h3 connection that wins
+  costs no more for the agent's typical turn (one ~100 KB POST, then SSE)
+  than a few hundred µs of CPU, and it brings the cold 64-way coalescing
+  (1 connection) and the loss / NAT-rebinding behaviour measured above.
+  Preferring h3 outright should wait for the send path; TCP-under-loss is
+  still unmeasured here.
+
+### Follow-up targets, with expected gains
+
+1. **QUIC send batching + UDP send offload (USO, `UDP_SEND_MSG_SIZE`)**:
+   coalesce the datagrams one flush builds into one `WSASendMsg` (one
+   syscall, one wake per window instead of per packet). up10m h3 is ~12
+   cycles/byte vs ~1.9 for h2: expect 125M -> ~35-45M cycles, 230 ->
+   600+ MB/s, cswitch 391 -> under 100 per POST; SSE / burst h3 gain a
+   little (their ACK traffic batches too).
+2. **h3 request body without the two copies** (`open` copies the body
+   into the frame `Vec`, `write` copies that into the send ring): keep the
+   body as `Bytes` and frame around it. up10m peak commit 34 -> ~13 MB (h2's),
+   a few % cycles.
+3. **h2 dial coalescing on Winsock**: a cold 64-way start opens 31-64 TCP +
+   TLS connections (60 under the loss relay), h3 opens 1; wait for the
+   in-flight dial to an origin whose ALPN may be h2. Expect conc h2 cycles
+   101k -> ~75k (h3's 80k is the reference), settled memory -2 MB, 30-60
+   fewer handshakes per cold burst.
+4. **Winsock h2 downloads**: 196 MB/s and 1,901 cswitch/op vs h1's 719 MB/s
+   and 433: the 1 MiB stream window re-granted at 1/4 against the 256 KiB
+   consumer pause makes many pause / resume rounds. A larger stream window
+   (4-8 MiB, connection 16 MiB) re-granted at 1/2: expect big h2 -> 600+
+   MB/s, 45M -> ~20M cycles.
+5. **h3 streaming receive cost** (SSE 259 vs 179 cycles/event, burst round
+   p50 4.4 vs 3.2 ms): per-datagram decrypt and ACK frequency while a
+   stream arrives; target -20-30% to reach h2.
+6. **Winsock TCP connect tail** (handshake p99 21-23 ms vs 3.2 ms for h3):
+   find the ~20 ms outlier (connect path, credential / session cache);
+   target p99 ~4 ms.
+
 ## startup & size
 
 | system | binary | startup_ms (noop, median of 20) | size_kb |

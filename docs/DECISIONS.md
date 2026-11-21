@@ -400,6 +400,34 @@ A failed handshake still falls back to TCP within the QUIC handshake
 budget and the core penalizes the origin; the quic-interop-runner cases
 (resumption, key update, migration) are not run.
 
+**h2 vs h3 by stack (2026-11-21, `bench/H3_RESULTS.md`, "HTTP/2 vs
+HTTP/3 by stack"):** the 2x2 matrix, 9 paired runs with A/A twins.
+
+| cycles/op (or as noted) | WinHTTP h2 | WinHTTP h3 | Winsock h2 | Winsock h3 |
+|---|---:|---:|---:|---:|
+| first request, ms | 25.0 | 29.7 | 8.1 | **7.0** |
+| sequential | 434k | 374k | 149k | **122k** |
+| 64-way from cold / connections | 346k / 60 | 532k / 58 | 101k / 31 | **80k / 1** |
+| 64-way bursts, 50 ms apart | 648k | 883k | **167k** | 200k |
+| 10 MiB download, MB/s | 351 | 416 | 196 | **531** |
+| 10 MiB upload, MB/s | **791** | 4.6 | 457 | 230 |
+| SSE, cycles/event | 254 | 231 | **179** | 259 |
+| new connection per GET, p50 µs | 2,693 | 5,315 | **2,037** | 2,350 |
+
+Winsock wins every request / response and memory cell on both
+protocols. WinHTTP's h3 is worse than its h2 nearly everywhere (no
+multiplexing, 2x handshake latency, uploads at ~5 MB/s): the default
+build should not prefer or race h3. On Winsock, h3 equals h2 on CPU for
+request / response, wins cold concurrency (one connection) and loses
+streams (SSE 1.4x) and uploads (7-9x cycles: one AEAD + one `WSASendTo`
+per packet, no send offload yet), so h2 stays the default preference
+with h3 by hint / Alt-Svc, raced against TCP; preferring h3 outright
+waits for batched sends + USO. Found and fixed on the way: a quadratic
+QUIC send buffer (10 MiB POST 4 -> 240 MB/s) and a lost driver wake that
+stalled paused h2 bodies for the 30 s stall probe. Sizes: harness.exe
+524,800 B default, 915,968 B Winsock; own QUIC + HTTP/3 is ~122 KB of
+that, h2 + HPACK ~45 KB (cargo-bloat).
+
 **h2 vs h3 under loss is not measured yet, deliberately.** The loss front
 drops UDP only; its TCP relay copies bytes. Without admin rights there is no
 way to drop real TCP segments here (WinDivert / clumsy need a driver, no
