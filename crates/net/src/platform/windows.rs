@@ -301,7 +301,9 @@ fn open_session(options: &ClientOptions) -> Result<Session, NetError> {
     Ok(session)
 }
 
-/// Session options for WinHTTP's own connections (not the native stack's).
+/// Session options for WinHTTP's own connections (not the native stack's). They
+/// go on before the session's first `WinHttpConnect`: several fail after it
+/// (measured: `DISABLE_GLOBAL_POOLING`, `USE_SESSION_SCH_CRED`, `USE_LOOKASIDE`).
 #[cfg(not(feature = "winsock-transport"))]
 fn tune_transfers(h: ffi::Hinternet, options: &ClientOptions) {
     if let Some(n) = options.max_connections_per_host {

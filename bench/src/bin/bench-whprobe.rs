@@ -342,6 +342,9 @@ mod imp {
                 }
             };
             drain();
+            // `cTimes` is an input, the entries to fill: `WinHttpRequestTimeLast`
+            // (36) works, 0 (the zeroed struct) fails with
+            // ERROR_INVALID_PARAMETER (87).
             let mut t = wh::WINHTTP_REQUEST_TIMES {
                 cTimes: 36,
                 rgullTimes: [0; 64],
@@ -416,6 +419,8 @@ mod imp {
     /// not `INVALID_OPTION` (12009) / `INCORRECT_HANDLE_TYPE` (12018) shows where the
     /// id lives); then set with a DWORD 0 for ids the SDK does not name, on each
     /// handle kind; then `FEATURE_SUPPORTED` for feature ids 0..=120.
+    /// Querying id 187 (unnamed; its feature id 68 reports supported) crashes the
+    /// process inside WinHTTP on 10.0.26100.8951, so it is always skipped.
     fn ids(base: &str, from: u32, to: u32, skip: &[u32]) {
         let authority = base.split_once("://").expect("url").1;
         let (host, port) = authority.rsplit_once(':').expect("host:port");
@@ -652,9 +657,10 @@ mod imp {
         let mode = a[2].as_str();
         if mode == "ids" {
             let num = |i: usize| a.get(i).and_then(|v| v.parse().ok());
-            let skip: Vec<u32> = a.get(5).map_or(vec![], |v| {
+            let mut skip: Vec<u32> = a.get(5).map_or(vec![], |v| {
                 v.split(',').filter_map(|x| x.parse().ok()).collect()
             });
+            skip.push(187);
             ids(base, num(3).unwrap_or(1), num(4).unwrap_or(260), &skip);
             return;
         }
@@ -717,6 +723,9 @@ mod imp {
                 println!("{k} set {}", set_u32(session.0, opt, 1));
             }
         }
+        // Session options go on before the first `WinHttpConnect`: after it,
+        // DISABLE_GLOBAL_POOLING, USE_SESSION_SCH_CRED and USE_LOOKASIDE (and
+        // others) fail.
         for (id, v) in dwords(opts, 'S') {
             println!("S{id}={v} set {}", set_u32(session.0, id, v));
         }
