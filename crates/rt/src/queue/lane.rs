@@ -9,8 +9,10 @@
 //! [`Kind`]) and fewer than `parallel` are live, not counting those blocked
 //! inside a task ([`WorkerPool`]), so a spawn storm costs a handful of starts
 //! and a burst still fans out. A consumer that pops with a backlog left asks
-//! for the next one. Every decision is made under the lane lock; the start or
-//! unpark it decides on runs after the lock is released.
+//! for the next one. Neither asks while the backlog is cheap tasks the
+//! draining consumers take in their next batch ([`RunQueue::wants_consumer`]).
+//! Every decision is made under the lane lock; the start or unpark it decides
+//! on runs after the lock is released.
 //!
 //! Two kinds of consumer ([`Submit::YIELD_AFTER`]):
 //! - **callbacks** (Windows, Apple): an OS callback per submit runs
@@ -147,7 +149,10 @@ impl LaneState {
     /// Whether the queue wants one more consumer: a parked one if any is
     /// left to unpark, else a new one under the cap. Counts it.
     fn claim<S: Submit>(&self, q: &mut Queue) -> Claim {
-        if !q.tasks.wants_consumer(q.starting, self.kind) {
+        if !q
+            .tasks
+            .wants_consumer(q.starting, q.live - q.parked - q.blocked, self.kind)
+        {
             Claim::None
         } else if S::YIELD_AFTER.is_none() && q.unparking < q.parked {
             q.unparking += 1;

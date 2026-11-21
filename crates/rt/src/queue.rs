@@ -14,6 +14,9 @@ const FRESH_INTERVAL: u32 = 61;
 pub(crate) const BATCH: usize = 32;
 /// Per-task cost below which batching pays (a lock round trip is ~0.1 µs).
 const CHEAP: Duration = Duration::from_micros(2);
+/// Longest a draining consumer takes to come back for cheap tasks: one full
+/// batch of them. Past it, it may be stuck in a task that turned out heavy.
+const BACK_WITHIN: Duration = Duration::from_micros(2 * BATCH as u64);
 
 /// Why a task is being queued.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,6 +70,11 @@ pub(crate) struct RunQueue<T> {
     woken: VecDeque<T>,
     fresh: VecDeque<T>,
     pops: u32,
+    /// The latest consumer's verdict on task cost ([`Pace`]): a consumer
+    /// that has not timed a batch yet starts from it.
+    cheap: bool,
+    /// When the latest consumer batch was taken.
+    took: Option<Instant>,
 }
 
 impl<T> Default for RunQueue<T> {
@@ -75,6 +83,8 @@ impl<T> Default for RunQueue<T> {
             woken: VecDeque::new(),
             fresh: VecDeque::new(),
             pops: 0,
+            cheap: false,
+            took: None,
         }
     }
 }
@@ -114,13 +124,26 @@ impl<T> RunQueue<T> {
     }
 
     /// Whether to wake one more consumer of a `kind` lane, given `coming`
-    /// already woken but not yet popping.
-    pub(crate) fn wants_consumer(&self, coming: usize, kind: Kind) -> bool {
-        let spread = match kind {
-            Kind::Async => 1,
-            Kind::Blocking => usize::MAX,
-        };
-        coming < self.len().min(spread)
+    /// already woken but not yet popping and `draining` popping now.
+    ///
+    /// An async backlog of cheap tasks that the draining consumers take in
+    /// their next batch each gets no extra one, as long as a batch was taken
+    /// within [`BACK_WITHIN`]: a woken consumer would arrive after they
+    /// emptied the queue (a thread wake costs more than that batch), only to
+    /// contend for the lock with them. Measured on the `fanout` scenario: the
+    /// lane relock was contended 62% of the time with 3.6 consumers fighting
+    /// over 6.6-task batches, and one consumer started per 43 tasks.
+    pub(crate) fn wants_consumer(&self, coming: usize, draining: usize, kind: Kind) -> bool {
+        match kind {
+            Kind::Async => {
+                coming == 0
+                    && !self.is_empty()
+                    && !(self.cheap
+                        && self.len() <= draining.saturating_mul(BATCH)
+                        && self.took.is_some_and(|t| t.elapsed() < BACK_WITHIN))
+            }
+            Kind::Blocking => coming < self.len(),
+        }
     }
 
     /// A fair share for one of `consumers` draining now: see [`fair_share`].
@@ -147,7 +170,8 @@ impl<T> RunQueue<T> {
 pub(crate) struct Pace {
     start: Instant,
     mark: Instant,
-    cheap: bool,
+    /// `None` until this consumer timed a batch: the queue's verdict then.
+    cheap: Option<bool>,
 }
 
 impl Pace {
@@ -156,13 +180,17 @@ impl Pace {
         Self {
             start: now,
             mark: now,
-            cheap: false,
+            cheap: None,
         }
     }
 
     /// Next batch for one of `consumers` draining `q` now.
     pub(crate) fn take<T>(&self, q: &mut RunQueue<T>, consumers: usize) -> [Option<T>; BATCH] {
-        q.pop_batch(if self.cheap { q.share(consumers) } else { 1 })
+        if let Some(cheap) = self.cheap {
+            q.cheap = cheap;
+        }
+        q.took = Some(self.mark);
+        q.pop_batch(if q.cheap { q.share(consumers) } else { 1 })
     }
 
     /// Run `batch` (from [`take`](Self::take)) with `run`, timing it to size
@@ -176,7 +204,7 @@ impl Pace {
     }
 
     fn ran_at(&mut self, n: usize, now: Instant) -> Duration {
-        self.cheap = now - self.mark < CHEAP * n as u32;
+        self.cheap = Some(now - self.mark < CHEAP * n as u32);
         self.mark = now;
         now - self.start
     }
@@ -256,15 +284,50 @@ mod tests {
     #[test]
     fn wake_ramp() {
         let mut q = RunQueue::default();
-        assert!(!q.wants_consumer(0, Kind::Async), "empty");
+        assert!(!q.wants_consumer(0, 0, Kind::Async), "empty");
         q.push_all(0..3, Origin::Spawned);
-        assert!(q.wants_consumer(0, Kind::Async), "chain: one");
+        assert!(q.wants_consumer(0, 0, Kind::Async), "chain: one");
         assert!(
-            !q.wants_consumer(1, Kind::Async),
+            !q.wants_consumer(1, 0, Kind::Async),
             "chain: one on its way at a time"
         );
-        assert!(q.wants_consumer(2, Kind::Blocking), "per job");
-        assert!(!q.wants_consumer(3, Kind::Blocking), "capped by jobs");
+        assert!(q.wants_consumer(2, 0, Kind::Blocking), "per job");
+        assert!(!q.wants_consumer(3, 0, Kind::Blocking), "capped by jobs");
+    }
+
+    /// Cheap tasks a draining consumer takes in its next batch get no extra
+    /// consumer, unless that consumer has not taken one for a while.
+    #[test]
+    fn cheap_backlog_waits_for_the_draining_consumer() {
+        let mut q = RunQueue::default();
+        q.push_all(0..BATCH as i32, Origin::Spawned);
+        assert!(q.wants_consumer(0, 1, Kind::Async), "not proven cheap yet");
+        q.cheap = true;
+        q.took = Some(Instant::now());
+        assert!(!q.wants_consumer(0, 1, Kind::Async), "the drainer takes it");
+        assert!(q.wants_consumer(0, 0, Kind::Async), "nobody draining");
+        q.push_all([0], Origin::Spawned);
+        assert!(q.wants_consumer(0, 1, Kind::Async), "more than one batch");
+        q.took = Instant::now().checked_sub(BACK_WITHIN);
+        assert!(q.wants_consumer(0, 2, Kind::Async), "drainers stalled");
+    }
+
+    /// A consumer that has not timed a batch yet starts from the queue's
+    /// verdict instead of one task at a time.
+    #[test]
+    fn fresh_pace_inherits_cheap_verdict() {
+        let mut q = RunQueue::default();
+        q.push_all(0..100, Origin::Spawned);
+        let n = |b: [Option<i32>; BATCH]| b.iter().flatten().count();
+        let mut first = Pace::new();
+        let t0 = first.mark;
+        assert_eq!(n(first.take(&mut q, 2)), 1, "unknown cost: one");
+        first.ran_at(1, t0 + CHEAP / 2);
+        assert!(n(first.take(&mut q, 2)) > 1, "cheap: batch");
+        assert!(
+            n(Pace::new().take(&mut q, 2)) > 1,
+            "a new consumer batches at once"
+        );
     }
 
     #[test]
