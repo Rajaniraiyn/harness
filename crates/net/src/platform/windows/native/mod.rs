@@ -37,7 +37,7 @@ use self::inflate::{Coding, Decoder};
 use self::pool::{Lookup, Pool};
 use self::stream::Conn;
 use self::tls::{Alpn, Credential};
-use super::{Origin, QUIC_HANDSHAKE, WinHttp};
+use super::{Origin, WinHttp, quic_handshake_budget};
 use crate::error::{NetError, TimeoutPhase};
 use crate::options::{ClientOptions, HttpVersionPref};
 use crate::platform::Prepared;
@@ -159,37 +159,32 @@ fn intranet(host: &str) -> bool {
 }
 
 impl Shared {
+    /// How server certificates are checked (TLS and QUIC alike).
+    fn verify(&self) -> tls::Verify {
+        if self.options.accepts_invalid_certs() {
+            tls::Verify::Skip
+        } else {
+            tls::Verify::Os
+        }
+    }
+
     fn cred(&self) -> Result<&Arc<Credential>, NetError> {
         self.cred
-            .get_or_init(|| {
-                Credential::new(if self.options.accepts_invalid_certs() {
-                    tls::Verify::Skip
-                } else {
-                    tls::Verify::Os
-                })
-                .map(Arc::new)
-            })
+            .get_or_init(|| Credential::new(self.verify()).map(Arc::new))
             .as_ref()
             .map_err(Clone::clone)
     }
 
     fn quic_cred(&self) -> Result<&Arc<quic::Credential>, NetError> {
         self.quic_cred
-            .get_or_init(|| {
-                quic::Credential::new(if self.options.accepts_invalid_certs() {
-                    tls::Verify::Skip
-                } else {
-                    tls::Verify::Os
-                })
-                .map(Arc::new)
-            })
+            .get_or_init(|| quic::Credential::new(self.verify()).map(Arc::new))
             .as_ref()
             .map_err(Clone::clone)
     }
 
     /// The origin's HTTP/3 connection, opened if needed, once usable within
-    /// the QUIC handshake budget (a quarter of the connect deadline, at
-    /// most [`QUIC_HANDSHAKE`]). An error means: use TCP.
+    /// the QUIC handshake budget ([`quic_handshake_budget`]). An error
+    /// means: use TCP.
     async fn h3_link(&self, origin: &Origin, req: &Prepared, flow: &Flow) -> Result<Arc<quic::H3Conn>, NetError> {
         let pooled = lock(&self.h3).get(origin).filter(|c| c.is_open()).cloned();
         let conn = if let Some(c) = pooled {
@@ -208,7 +203,7 @@ impl Shared {
                 c
             }
         };
-        let budget = (req.timeouts.connect / 4).min(QUIC_HANDSHAKE);
+        let budget = quic_handshake_budget(req.timeouts.connect);
         let ready = rt::timeout(budget, cancellable(flow, poll_fn(|cx| conn.poll_ready(cx)))).await;
         let err = match ready {
             Ok(Ok(Ok(()))) => return Ok(conn),
@@ -597,7 +592,7 @@ pub(super) async fn send_and_read_head(
             .path_and_query()
             .map_or("/", http::uri::PathAndQuery::as_str)
     };
-    let host = h1::host_header(&origin.host, origin.port, origin.default_port());
+    let host = origin.authority();
     let body = req.body.as_ref().filter(|_| logon.with_body());
     let accept = req
         .decompress
@@ -777,18 +772,19 @@ enum Got {
     H3(quic::StreamRef),
 }
 
-/// An HTTP/2 stream's response head, bounded by the idle timeout.
-async fn h2_head(
-    stream: &h2::StreamRef,
+/// A multiplexed stream's response head (`poll_head` of an HTTP/2 or
+/// HTTP/3 stream), bounded by the idle timeout.
+async fn stream_head(
     flow: &Flow,
     timer: &mut IdleTimer,
+    poll_head: impl Fn(&Context<'_>) -> Poll<Result<hpack::Block, Failed>>,
 ) -> Result<hpack::Block, Failed> {
     timer.arm();
     poll_fn(|cx| {
         if let Err(e) = flow.check(cx) {
             return Poll::Ready(Err(Failed::from(e)));
         }
-        match stream.poll_head(cx) {
+        match poll_head(cx) {
             Poll::Pending if timer.poll_expired(cx) => {
                 Poll::Ready(Err(NetError::timeout(TimeoutPhase::Idle).into()))
             }
@@ -798,25 +794,12 @@ async fn h2_head(
     .await
 }
 
-/// An HTTP/3 stream's response head, bounded by the idle timeout.
-async fn h3_head(
-    stream: &quic::StreamRef,
-    flow: &Flow,
-    timer: &mut IdleTimer,
-) -> Result<hpack::Block, Failed> {
-    timer.arm();
-    poll_fn(|cx| {
-        if let Err(e) = flow.check(cx) {
-            return Poll::Ready(Err(Failed::from(e)));
-        }
-        match stream.poll_head(cx) {
-            Poll::Pending if timer.poll_expired(cx) => {
-                Poll::Ready(Err(NetError::timeout(TimeoutPhase::Idle).into()))
-            }
-            r => r,
-        }
-    })
-    .await
+impl Origin {
+    /// `host[:port]` as `Host` / `:authority` carry it (port only when not
+    /// the scheme's default).
+    fn authority(&self) -> String {
+        h1::host_header(&self.host, self.port, if self.secure { 443 } else { 80 })
+    }
 }
 
 /// Send `req` once (one retry on a fresh connection when that is safe,
@@ -837,7 +820,7 @@ async fn request_once(
     'link: loop {
         match shared.link(origin, req, flow).await? {
             Link::H3(conn) => {
-                let authority = h1::host_header(&origin.host, origin.port, origin.default_port());
+                let authority = origin.authority();
                 let stream = match conn.open(req, &authority, flow) {
                     Ok(s) => s,
                     Err(e) if e.retry && !retried => {
@@ -846,14 +829,14 @@ async fn request_once(
                     }
                     Err(e) => return Err(e.err),
                 };
-                match h3_head(&stream, flow, timer).await {
+                match stream_head(flow, timer, |cx| stream.poll_head(cx)).await {
                     Ok(b) => return Ok((b.status.unwrap_or(0), b.headers, Got::H3(stream))),
                     Err(e) if e.retry && !retried => retried = true,
                     Err(e) => return Err(e.err),
                 }
             }
             Link::H2(conn) => {
-                let authority = h1::host_header(&origin.host, origin.port, origin.default_port());
+                let authority = origin.authority();
                 let stream = match conn.open(req, &authority, flow) {
                     Ok(s) => s,
                     Err(e) if e.retry && !retried => {
@@ -862,7 +845,7 @@ async fn request_once(
                     }
                     Err(e) => return Err(e.err),
                 };
-                match h2_head(&stream, flow, timer).await {
+                match stream_head(flow, timer, |cx| stream.poll_head(cx)).await {
                     Ok(b) => {
                         let status = b.status.unwrap_or(0);
                         // Connection-bound authentication needs HTTP/1.1.

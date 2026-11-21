@@ -45,15 +45,19 @@ pub(crate) use self::ws::PlatformWebSocket;
 #[cfg(feature = "winsock-transport")]
 pub(crate) use self::native::NativeWebSocket as PlatformWebSocket;
 
-/// Upper bound on one QUIC handshake before a request falls back to TCP
-/// (WinHTTP's, or the Winsock build's own QUIC client, which also stops at
-/// a quarter of the connect deadline). `WinHTTP` keeps no memory of a
-/// failed one: every request that allows
+/// How long one QUIC handshake may take before a request falls back to TCP
+/// (WinHTTP's QUIC, or the Winsock build's own): a quarter of the connect
+/// deadline, at most 2 s. A handshake is one round trip plus a retransmit or
+/// two, so 2 s covers ~600 ms RTT paths and keeps a UDP-hostile network's
+/// cost small, leaving the rest of the deadline to the TCP fallback.
+/// `WinHTTP` keeps no memory of a failed one: every request that allows
 /// HTTP/3 dials QUIC first and waits this long (measured 2.04 s per request
 /// against a host without UDP 443, 4.09 s once, also with an HTTP/2
 /// connection to it pooled). The broken-alternative penalty in `altsvc` is
 /// what bounds that to once per penalty.
-pub(super) const QUIC_HANDSHAKE: std::time::Duration = std::time::Duration::from_secs(2);
+pub(super) fn quic_handshake_budget(connect: std::time::Duration) -> std::time::Duration {
+    (connect / 4).min(std::time::Duration::from_secs(2))
+}
 
 /// Advance [`crate::network`] when the default network may have changed:
 /// joining or leaving a network (Wi-Fi, dock, VPN, tether) adds or removes a
@@ -256,13 +260,8 @@ fn open_session(options: &ClientOptions) -> Result<Session, NetError> {
     let h3 = enable_protocols(h, options.http_version);
     #[cfg(not(feature = "winsock-transport"))]
     if h3 {
-        // Session-only option. A QUIC handshake is one round trip plus a
-        // retransmit or two: `QUIC_HANDSHAKE` covers ~600 ms RTT paths and
-        // keeps a UDP-hostile network's one-time cost small (the origin is
-        // then marked broken, see `altsvc`); never more than a quarter of
-        // the connect deadline, leaving the rest to the TCP fallback.
-        let connect = super::Deadlines::from(options.timeouts).connect;
-        let budget = (connect / 4).min(QUIC_HANDSHAKE);
+        // Session-only option.
+        let budget = quic_handshake_budget(super::Deadlines::from(options.timeouts).connect);
         let ms = u32::try_from(budget.as_millis()).unwrap_or(u32::MAX);
         ffi::tune(h, wh::WINHTTP_OPTION_HTTP3_HANDSHAKE_TIMEOUT, ms.max(1));
     }
@@ -480,12 +479,6 @@ struct Origin {
 }
 
 impl Origin {
-    /// The scheme's default port (443 / 80).
-    #[cfg(feature = "winsock-transport")]
-    fn default_port(&self) -> u16 {
-        if self.secure { 443 } else { 80 }
-    }
-
     fn of(uri: &Uri) -> Option<Self> {
         let policy::Origin { secure, host, port } = policy::Origin::of(uri)?;
         Some(Self {
