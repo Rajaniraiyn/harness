@@ -133,7 +133,7 @@ pub(crate) fn redirect(
 }
 
 /// Headers removed on a cross-origin redirect.
-#[cfg(any(not(target_os = "linux"), test))]
+#[cfg(not(target_os = "linux"))]
 pub(crate) const CREDENTIAL_HEADERS: [http::HeaderName; 3] = [
     http::header::AUTHORIZATION,
     http::header::COOKIE,
@@ -688,7 +688,6 @@ mod tests {
         let ProxyOptions::Custom(c) = p else { panic!() };
         assert_eq!(c.http.as_ref().unwrap().to_string(), "proxy:3128");
         assert_eq!(c.for_target(&uri("https://x/")), c.http.as_ref());
-        assert_eq!(CREDENTIAL_HEADERS.len(), 3);
         assert_eq!(
             &*c.bypass,
             ["*.corp".into(), "localhost".into(), "<local>".into()]
@@ -729,16 +728,11 @@ mod tests {
     fn location_resolution() {
         let base = uri("https://a.example:8443/dir/page?q=1");
         let r = |l: &str| target(&base, l).map(|u| u.to_string());
-        assert_eq!(r("http://b/x").as_deref(), Some("http://b/x"));
-        assert_eq!(r("//c/y").as_deref(), Some("https://c/y"));
+        // Reference resolution itself: `resolves_references`.
         assert_eq!(r("/z#frag").as_deref(), Some("https://a.example:8443/z"));
         assert_eq!(
             r("next").as_deref(),
             Some("https://a.example:8443/dir/next")
-        );
-        assert_eq!(
-            r("?p=2").as_deref(),
-            Some("https://a.example:8443/dir/page?p=2")
         );
         assert_eq!(r("ws://a.example/"), None, "ws target for an http request");
         assert_eq!(r("ftp://a.example/"), None);

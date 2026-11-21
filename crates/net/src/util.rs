@@ -101,13 +101,8 @@ pub(crate) fn parse_status_line(line: &[u8]) -> Option<u16> {
     let rest = line.strip_prefix(b"HTTP/")?;
     let sp = memchr::memchr(b' ', rest)?;
     let code = parse_u64(rest.get(sp + 1..sp + 4)?)?;
-    if rest
-        .get(sp + 4)
-        .is_some_and(|&b| b != b' ' && b != b'\r' && b != b'\n')
-    {
-        return None;
-    }
-    u16::try_from(code).ok()
+    let ends = matches!(rest.get(sp + 4), None | Some(b' ' | b'\r' | b'\n'));
+    ends.then(|| u16::try_from(code).ok()).flatten()
 }
 
 /// Fire-once completion over [`rt::sync::oneshot`], carrying a
