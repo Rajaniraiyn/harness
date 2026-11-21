@@ -693,14 +693,15 @@ fn live_native_h2_multiplexed() {
 /// HTTP/3 through the whole Winsock stack (UDP send offload included)
 /// against public servers: a GET and a 1 MiB POST each, over QUIC. The
 /// status may be anything (most refuse a POST to `/`); the transport must
-/// carry the body. `NET_H3_INTEROP=host,...` overrides the list. Not
-/// listed: `www.litespeedtech.com` (`LiteSpeed` answers the GET; the 1 MiB
-/// POST times out, with or without send offload: open).
+/// carry the body. `NET_H3_INTEROP=host,...` overrides the list.
+/// `LiteSpeed`'s path reorders a few packets per window: before the
+/// reordering threshold adapted, every reorder halved the window and the
+/// 1 MiB POST did not finish in 20 s.
 #[test]
 #[ignore = "network: public HTTP/3 servers"]
 fn live_native_h3_upload_interop() {
     let list = std::env::var("NET_H3_INTEROP").unwrap_or_else(|_| {
-        "cloudflare-quic.com,www.google.com,www.facebook.com,quic.nginx.org,h2o.examp1e.net,caddyserver.com".into()
+        "cloudflare-quic.com,www.google.com,www.facebook.com,quic.nginx.org,h2o.examp1e.net,caddyserver.com,www.litespeedtech.com".into()
     });
     let c = Client::builder()
         .http_version(crate::HttpVersionPref::Http3)

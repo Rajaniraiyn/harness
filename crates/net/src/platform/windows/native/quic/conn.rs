@@ -42,6 +42,10 @@ pub(crate) const PROBE_DATAGRAM: usize = 1452;
 const INITIAL_RTT: Duration = Duration::from_millis(333);
 const GRANULARITY: Duration = Duration::from_millis(1);
 const PACKET_THRESHOLD: u64 = 3;
+/// The most the packet threshold grows to on a reordering path.
+const MAX_REORDER: u64 = 32;
+/// Packets declared lost that an ACK may still show were only late.
+const LOST_KEPT: usize = 64;
 const INITIAL_WINDOW: u64 = 10 * MAX_DATAGRAM as u64;
 const MIN_WINDOW: u64 = 2 * MAX_DATAGRAM as u64;
 /// ACK ranges remembered per space (older ones are dropped: the peer
@@ -462,6 +466,16 @@ pub(crate) struct Conn {
     in_flight: u64,
     recovery_start: Option<Instant>,
     hystart: HyStart,
+    /// Packet reordering threshold, application space (RFC 9002 §6.1.1:
+    /// 3, raised to the reordering an ACK proved; see [`Self::spurious`]).
+    reorder: u64,
+    /// Recently declared-lost 1-RTT packets: (number, largest acknowledged
+    /// when declared), oldest first, at most [`LOST_KEPT`].
+    lost_recent: VecDeque<(u64, u64)>,
+    /// The window before the current recovery episode and how many of its
+    /// losses are not yet shown to be late arrivals: once none is left,
+    /// the episode was reordering and the window is restored.
+    undo: Option<(u64, u64, u32)>,
     // Flow control.
     tx_max_data: u64,
     tx_data: u64,
@@ -535,6 +549,9 @@ impl Conn {
             in_flight: 0,
             recovery_start: None,
             hystart: HyStart::default(),
+            reorder: PACKET_THRESHOLD,
+            lost_recent: VecDeque::new(),
+            undo: None,
             tx_max_data: 0,
             tx_data: 0,
             rx_max_data: local.max_data,
@@ -1291,6 +1308,9 @@ impl Conn {
                 self.mtu_done = true;
             }
         }
+        if level == Level::App && !self.lost_recent.is_empty() {
+            self.spurious(ranges);
+        }
         let sp = &mut self.spaces[li];
         let mut acked: Vec<Sent> = Vec::new();
         // `sent` ascends, `ranges` descend: one merge pass, not sent x ranges.
@@ -1406,11 +1426,39 @@ impl Conn {
         srtt + (self.rttvar * 4).max(GRANULARITY)
     }
 
+    /// Packets declared lost that `ranges` acknowledge were only reordered:
+    /// raise the packet threshold to the reordering seen, and when every
+    /// loss of the current recovery episode was such a packet, undo its
+    /// window reduction (as TCP does on a DSACK, RFC 3708 / 4015). A path that
+    /// reorders a few packets (seen on the public internet) otherwise
+    /// halves the window every round trip.
+    fn spurious(&mut self, ranges: &[(u64, u64)]) {
+        let mut late = 0;
+        self.lost_recent.retain(|&(pn, largest)| {
+            if !in_ranges(ranges, pn) {
+                return true;
+            }
+            self.reorder = self.reorder.max(largest - pn + 1).min(MAX_REORDER);
+            late += 1;
+            false
+        });
+        if let Some((cwnd, ssthresh, left)) = &mut self.undo {
+            *left = left.saturating_sub(late);
+            if *left == 0 {
+                self.cwnd = self.cwnd.max(*cwnd);
+                self.ssthresh = *ssthresh;
+                self.recovery_start = None;
+                self.undo = None;
+            }
+        }
+    }
+
     fn detect_lost(&mut self, level: Level, now: Instant) {
         let li = level as usize;
         let Some(largest) = self.spaces[li].largest_acked else {
             return;
         };
+        let threshold = if level == Level::App { self.reorder } else { PACKET_THRESHOLD };
         let srtt = self.smoothed_rtt.unwrap_or(INITIAL_RTT);
         let delay = (self.latest_rtt.max(srtt) * 9 / 8).max(GRANULARITY);
         let mut lost: Vec<Sent> = Vec::new();
@@ -1420,7 +1468,7 @@ impl Conn {
             if s.pn > largest {
                 return true;
             }
-            if s.time + delay <= now || largest >= s.pn + PACKET_THRESHOLD {
+            if s.time + delay <= now || largest >= s.pn + threshold {
                 lost.push(Sent {
                     frames: std::mem::take(&mut s.frames),
                     ..*s
@@ -1437,14 +1485,26 @@ impl Conn {
             self.in_flight = self.in_flight.saturating_sub(s.size);
             newest = Some(newest.map_or(s.time, |n: Instant| n.max(s.time)));
             self.requeue(level, &s.frames);
+            if level == Level::App {
+                if self.lost_recent.len() == LOST_KEPT {
+                    self.lost_recent.pop_front();
+                }
+                self.lost_recent.push_back((s.pn, largest));
+            }
         }
+        let fresh = lost.len() as u32;
         if let Some(t) = newest
             && self.recovery_start.is_none_or(|r| t > r)
         {
+            // A new episode: what an undo restores, if its losses prove late.
+            self.undo = (level == Level::App).then_some((self.cwnd, self.ssthresh, 0));
             self.recovery_start = Some(now);
             self.hystart.on_loss();
             self.ssthresh = (self.cwnd / 2).max(MIN_WINDOW);
             self.cwnd = self.ssthresh;
+        }
+        if let Some((.., left)) = &mut self.undo {
+            *left += fresh;
         }
     }
 
@@ -2626,5 +2686,40 @@ mod tests {
         rx.insert(4, b"xx");
         assert!(rx.ready.is_empty(), "old bytes ignored");
         assert_eq!(rx.base, 8, "base");
+    }
+
+    /// Stream packets in flight (no PMTU probe): their numbers.
+    fn send_data(c: &mut Conn, n: usize) -> Vec<u64> {
+        c.mtu_done = true;
+        let id = c.open_bidi().expect("stream");
+        c.write(id, vec![7u8; n].into(), true);
+        let mut out = Vec::new();
+        while c.poll_transmit(&mut out, Instant::now()) {}
+        c.spaces[2].sent.iter().map(|s| s.pn).collect()
+    }
+
+    /// A packet declared lost by the packet threshold that an ACK then
+    /// shows only came late: the window cut is undone and the threshold
+    /// grows to the reordering seen. A real loss keeps the cut.
+    #[test]
+    fn reordering_undoes_the_window_cut() {
+        for late in [true, false] {
+            let (mut c, _) = established();
+            let pns = send_data(&mut c, 9000);
+            let last = *pns.last().expect("sent");
+            assert!(last >= 5, "enough packets: {pns:?}");
+            let now = Instant::now();
+            c.on_ack(Level::App, last, 0, &[(3, last), (0, 1)], now).expect("ack");
+            let cut = c.cwnd;
+            assert!(c.recovery_start.is_some() && c.ssthresh == cut, "packet 2 lost");
+            let ranges: &[(u64, u64)] = if late { &[(0, last)] } else { &[(3, last), (0, 1)] };
+            c.on_ack(Level::App, last, 0, ranges, now).expect("ack");
+            if late {
+                assert!(c.cwnd > cut && c.ssthresh == u64::MAX, "undone: {} vs {cut}", c.cwnd);
+                assert_eq!(c.reorder, last - 2 + 1, "threshold follows the reordering");
+            } else {
+                assert_eq!((c.cwnd, c.reorder), (cut, PACKET_THRESHOLD), "a real loss");
+            }
+        }
     }
 }
