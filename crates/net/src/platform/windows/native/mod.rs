@@ -23,7 +23,7 @@ use std::future::{Future, poll_fn};
 use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use atomic_waker::AtomicWaker;
@@ -346,29 +346,48 @@ async fn run(shared: Arc<Shared>, req: Prepared, tx: ChunkSender) {
 }
 
 /// Consumer-side flow control + cancellation ([`BodyControl`]): atomics
-/// plus one waker of the exchange task.
+/// plus one waker of the exchange task, and the connection driver's once a
+/// multiplexed body is attached to it.
 #[derive(Debug, Default)]
 pub(super) struct Flow {
     paused: AtomicBool,
     cancelled: AtomicBool,
+    /// The exchange task, re-registered on each of its polls.
     waker: AtomicWaker,
+    /// The HTTP/2 or HTTP/3 driver that owns the body after `attach`. Not
+    /// an `AtomicWaker`: a wake consumes that registration and a driver
+    /// registers once, so every resume after the first was lost (a paused
+    /// h2 body waited for the 30 s stall probe to grant window again).
+    driver: OnceLock<Waker>,
 }
 
 impl BodyControl for Flow {
     fn set_paused(&self, paused: bool) {
         self.paused.store(paused, Ordering::Release);
         if !paused {
-            self.waker.wake();
+            self.wake();
         }
     }
 
     fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
-        self.waker.wake();
+        self.wake();
     }
 }
 
 impl Flow {
+    fn wake(&self) {
+        self.waker.wake();
+        if let Some(d) = self.driver.get() {
+            d.wake_by_ref();
+        }
+    }
+
+    /// From now on, pause / resume / cancel also wake `driver`.
+    fn attach_driver(&self, driver: &Waker) {
+        let _ = self.driver.set(driver.clone());
+    }
+
     fn check(&self, cx: &Context<'_>) -> Result<(), NetError> {
         self.waker.register(cx.waker());
         if self.cancelled.load(Ordering::Acquire) {

@@ -1050,7 +1050,7 @@ impl StreamRef {
             inflate,
         };
         req.seen = Instant::now();
-        req.flow.waker.register(&dummy_waker(&self.conn));
+        req.flow.attach_driver(&dummy_waker(&self.conn));
         drop(s);
         self.conn.driver.wake();
     }

@@ -611,7 +611,7 @@ impl StreamRef {
                 let st = s.streams.get_mut(self.id).expect("stream");
                 // Pause / resume / cancel from the consumer now wake the driver.
                 if let Some(w) = &driver {
-                    st.flow.waker.register(w);
+                    st.flow.attach_driver(w);
                 }
                 st.sink = Sink::Attached {
                     tx: tx.clone(),
@@ -1623,6 +1623,29 @@ mod tests {
             assert_eq!(unacked(&h2), 0, "attached: re-granted");
         });
         peer.join().expect("peer");
+    }
+
+    /// Every resume and the cancel reach the driver, not only the first
+    /// (an `AtomicWaker` registration is consumed by its wake).
+    #[test]
+    fn every_resume_wakes_the_driver() {
+        use crate::reactor::BodyControl as _;
+        use std::sync::atomic::AtomicUsize;
+        struct Count(AtomicUsize);
+        impl std::task::Wake for Count {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let count = Arc::new(Count(AtomicUsize::new(0)));
+        let flow = Flow::default();
+        flow.attach_driver(&Waker::from(Arc::clone(&count)));
+        for _ in 0..3 {
+            flow.set_paused(true);
+            flow.set_paused(false);
+        }
+        flow.cancel();
+        assert_eq!(count.0.load(Ordering::SeqCst), 4, "three resumes and a cancel");
     }
 
     /// Feed the driver one control frame with an ACK flag.
