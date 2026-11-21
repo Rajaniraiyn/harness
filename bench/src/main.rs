@@ -17,7 +17,10 @@
 //! `BENCH_BASE=dir` pairs a change against a baseline: every selected system whose binary
 //! is also in `dir` gets a twin column `<label>@base` run from there, interleaved run by
 //! run, and a closing `pairs` table gives cand / base per metric with the spread of the
-//! per-run ratios (`cycles_op` first: `cpu_ns_op` moves in 15.6 ms ticks on Windows).
+//! per-run ratios (`cycles_op` first: `cpu_ns_op` moves in 15.6 ms ticks on Windows) and
+//! the smallest change the runs resolve. Children run on the fastest core class of a hybrid
+//! CPU (`BENCH_ALL_CORES=1`: wherever the OS puts them; see `bench::foreground_speed`), and
+//! the rt scenarios repeat their measured round for at least a second.
 
 #![expect(
     clippy::print_stdout,
@@ -346,7 +349,14 @@ fn collect(
         .map(|s| (!skip.contains(&s.label)).then(Samples::new))
         .collect();
     for run in 0..runs {
-        for (s, col) in systems.iter().zip(&mut cols) {
+        // Odd runs go in reverse: a twin pair still runs back to back, each side first
+        // half the time (in a same-binary control the second process ran ~10% slower on
+        // `blocking`, every run).
+        let mut order: Vec<_> = systems.iter().zip(&mut cols).collect();
+        if run % 2 == 1 {
+            order.reverse();
+        }
+        for (s, col) in order {
             let Some(samples) = col else { continue };
             eprintln!("{} {scenario}", s.label);
             let from = if s.base { baseline.unwrap_or(dir) } else { dir };
@@ -393,10 +403,10 @@ fn twin(systems: Vec<System>, baseline: &Path) -> Vec<System> {
 const PAIRS_HEAD: &str = "
 ## pairs (cand / base)
 
-Ratio of medians; `runs` = min..max of the per-run ratios (run i of each side ran back to back). `better` / `worse` = every run agrees and the medians differ by 3% or more, `~` = under 3% (drift), `±` = the runs disagree.
+Ratio of medians; `runs` = min..max of the per-run ratios (run i of each side ran back to back, alternating which went first); `resolves` = the smallest change these runs resolve (two standard errors of the median ratio, from the spread of the per-run ratios: more runs resolve less). `better` / `worse` = every run agrees and the medians differ by 3% and by `resolves` or more, `~` = less than that, `±` = the runs disagree.
 
-| scenario | metric | system | base | cand | ratio | runs | verdict |
-|---|---|---|---:|---:|---:|---|---|
+| scenario | metric | system | base | cand | ratio | runs | resolves | verdict |
+|---|---|---|---:|---:|---:|---|---:|---|
 ";
 
 /// The `pairs` rows of one scenario: every metric both a system and its `@base` twin report.
@@ -425,9 +435,15 @@ fn pair_rows(md: &mut String, scenario: &str, systems: &[System], cols: &[Option
             }
             let lo = ratios.iter().copied().fold(f64::INFINITY, f64::min);
             let hi = ratios.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            // The smallest change these runs resolve: two standard errors of the median
+            // ratio, from the ratios' median absolute deviation (normal approximation:
+            // SE = 1.253 * 1.4826 * MAD / sqrt(n)).
+            let mr = median(&mut ratios.clone());
+            let mad = median(&mut ratios.iter().map(|r| (r - mr).abs()).collect::<Vec<_>>());
+            let resolves = 3.72 * mad / mr / (ratios.len() as f64).sqrt();
             let up = higher_is_better(m);
-            // Under 3% is inside the machine's run-to-run drift even when every run agrees.
-            let verdict = if (mc / mb - 1.0).abs() < 0.03 {
+            // Under 3% is inside the machine's drift even when every run agrees.
+            let verdict = if (mc / mb - 1.0).abs() < resolves.max(0.03) {
                 "~"
             } else if lo > 1.0 {
                 if up { "better" } else { "worse" }
@@ -438,11 +454,12 @@ fn pair_rows(md: &mut String, scenario: &str, systems: &[System], cols: &[Option
             };
             let _ = writeln!(
                 md,
-                "| {scenario} | {m} | {} | {} | {} | {:.3} | {lo:.3}..{hi:.3} | {verdict} |",
+                "| {scenario} | {m} | {} | {} | {} | {:.3} | {lo:.3}..{hi:.3} | ±{:.1}% | {verdict} |",
                 s.label,
                 fmt(mb),
                 fmt(mc),
-                mc / mb
+                mc / mb,
+                resolves * 100.0
             );
         }
     }

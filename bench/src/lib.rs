@@ -120,7 +120,59 @@ pub fn foreground_speed() {
                 size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
             );
         }
+        fastest_cores();
     }
+}
+
+/// On a hybrid CPU, keep the process on its fastest core class. Which class the OS
+/// puts a process's threads on sticks for the life of the process, so without this the
+/// per-op cost of one runtime splits into two clusters between runs (measured on a
+/// 6P + 4E laptop: rt `fanout` 860 or 1,090 cycles/op), and a paired comparison
+/// resolves nothing smaller than that gap. `BENCH_ALL_CORES=1` keeps the OS placement.
+#[cfg(windows)]
+fn fastest_cores() {
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetSystemCpuSetInformation(
+            info: *mut u8,
+            len: u32,
+            ret: *mut u32,
+            process: isize,
+            flags: u32,
+        ) -> i32;
+        fn SetProcessDefaultCpuSets(process: isize, ids: *const u32, count: u32) -> i32;
+    }
+    if std::env::var_os("BENCH_ALL_CORES").is_some_and(|v| v == "1") {
+        return;
+    }
+    let mut buf = vec![0u8; 64 << 10];
+    let mut len = 0;
+    // SAFETY: `buf` is writable for its length; no process filter (0).
+    let ok =
+        unsafe { GetSystemCpuSetInformation(buf.as_mut_ptr(), buf.len() as u32, &raw mut len, 0, 0) };
+    if ok == 0 {
+        return;
+    }
+    // `SYSTEM_CPU_SET_INFORMATION`: Size u32 @0, Id u32 @8, EfficiencyClass u8 @18.
+    let mut sets = Vec::new();
+    let mut at = 0;
+    while at + 19 <= len as usize {
+        let size = u32::from_le_bytes(buf[at..at + 4].try_into().expect("4 bytes")) as usize;
+        let id = u32::from_le_bytes(buf[at + 8..at + 12].try_into().expect("4 bytes"));
+        sets.push((id, buf[at + 18]));
+        at += size.max(1);
+    }
+    let Some(fastest) = sets.iter().map(|s| s.1).max() else {
+        return;
+    };
+    let ids: Vec<u32> = sets.iter().filter(|s| s.1 == fastest).map(|s| s.0).collect();
+    if ids.len() == sets.len() {
+        return;
+    }
+    // SAFETY: current-process pseudo-handle; `ids` are CPU set ids the OS just listed.
+    unsafe { SetProcessDefaultCpuSets(GetCurrentProcess() as isize, ids.as_ptr(), ids.len() as u32) };
 }
 
 impl Args {
@@ -796,7 +848,9 @@ pub mod runtime {
         }
     }
 
-    /// Warm up at a tenth of `n`, measure `n`, then report the scenario's samples as `name`.
+    /// Warm up at a tenth of `n`, then measure rounds of `n` until [`ROUNDS_WALL`] has
+    /// passed; per-op metrics cover every measured round, percentiles the last round's
+    /// samples (reported as `name`).
     fn warm<E: Exec, F: Future<Output = Vec<u64>>>(
         rt: &E,
         n: usize,
@@ -805,10 +859,23 @@ pub mod runtime {
     ) {
         rt.block_on(f((n / 10).max(1)));
         let p = Probe::start();
-        let mut samples = rt.block_on(f(n));
-        p.finish(n);
+        let mut rounds = 0;
+        let mut samples = loop {
+            let samples = rt.block_on(f(n));
+            rounds += 1;
+            if p.elapsed() >= ROUNDS_WALL {
+                break samples;
+            }
+        };
+        p.finish(n * rounds);
         percentiles(name, &mut samples);
     }
+
+    /// Wall time the measured rounds of a scenario fill. One round of a fast scenario
+    /// is milliseconds (`blocking`: 10k calls in ~5 ms on `rt`), where a single
+    /// preemption, a core migration or a pool thread starting late moves the result
+    /// by tens of percent between processes.
+    const ROUNDS_WALL: Duration = Duration::from_secs(1);
 
     /// Spawn one, await it, repeat (spawn→complete→join latency).
     async fn spawn_seq<E: Exec>(n: usize) -> Vec<u64> {
