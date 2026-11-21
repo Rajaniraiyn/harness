@@ -213,7 +213,8 @@ struct State {
     /// Requests waiting for the handshake or a stream credit, in order.
     queued: VecDeque<u64>,
     next_req: u64,
-    uni: HashMap<u64, Uni>,
+    /// Peer uni streams (at most `LOCAL.max_streams_uni`): a Vec.
+    uni: Vec<(u64, Uni)>,
     control_open: bool,
     /// Peer control / QPACK streams seen (bit = stream type).
     critical: u8,
@@ -275,7 +276,7 @@ impl H3Conn {
                 by_stream: HashMap::new(),
                 queued: VecDeque::new(),
                 next_req: 0,
-                uni: HashMap::new(),
+                uni: Vec::new(),
                 control_open: false,
                 critical: 0,
                 goaway: None,
@@ -521,7 +522,7 @@ impl H3Conn {
                 },
                 Event::Readable(id) => self.readable(s, id),
                 Event::NewUni(id) => {
-                    s.uni.insert(id, Uni::default());
+                    s.uni.push((id, Uni::default()));
                 }
                 Event::StreamsAvailable => Self::start_queued(s),
                 Event::Writable(_) => {}
@@ -592,7 +593,7 @@ impl H3Conn {
     fn readable(&self, s: &mut State, id: u64) {
         if let Some(&rid) = s.by_stream.get(&id) {
             Self::request_data(s, rid, id);
-        } else if s.uni.contains_key(&id) {
+        } else if s.uni.iter().any(|u| u.0 == id) {
             self.uni_data(s, id);
         } else {
             // Unknown (e.g. a reset of a forgotten stream): drain.
@@ -717,7 +718,7 @@ impl H3Conn {
 
     fn uni_data(&self, s: &mut State, id: u64) {
         let (data, fin, reset) = s.conn.read(id);
-        let Some(u) = s.uni.get_mut(&id) else {
+        let Some((_, u)) = s.uni.iter_mut().find(|u| u.0 == id) else {
             return;
         };
         let mut data = data;
@@ -755,7 +756,7 @@ impl H3Conn {
             _ => {
                 // Push or unknown stream type: not ours to read.
                 s.conn.reset(id, H3_STREAM_CREATION_ERROR);
-                s.uni.remove(&id);
+                s.uni.retain(|u| u.0 != id);
                 return;
             }
         };
@@ -771,11 +772,11 @@ impl H3Conn {
     /// then GOAWAY (or unknown frames, already skipped).
     fn control_items(&self, s: &mut State, id: u64, items: Vec<Item>) -> Result<(), u64> {
         for item in items {
-            let settings = s.uni.get(&id).is_some_and(|u| u.settings);
+            let settings = s.uni.iter().any(|u| u.0 == id && u.1.settings);
             match item {
                 Item::Other(FRAME_SETTINGS, p) if !settings => {
                     check_settings(&p)?;
-                    if let Some(u) = s.uni.get_mut(&id) {
+                    if let Some((_, u)) = s.uni.iter_mut().find(|u| u.0 == id) {
                         u.settings = true;
                     }
                 }
