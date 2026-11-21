@@ -97,6 +97,17 @@ enum Flow {
 /// returns [`ErrorKind::Unsupported`](io::ErrorKind::Unsupported). Terminal
 /// state is probed once, on the first `read_line`.
 pub struct Editor<H = ()> {
+    s: Session<H>,
+    /// The line being edited. A `read_line` dropped before it finished (a
+    /// `select!` that took another branch) leaves its draft here for the next.
+    line: LineBuf,
+    /// Kept across lines, also when a read is dropped: type-ahead, the console
+    /// probe and the reactor registrations live in it.
+    tty: Option<Tty>,
+}
+
+/// What lines are edited with, borrowed apart from the terminal and the line.
+struct Session<H> {
     helper: H,
     history: History,
     /// An OSC 133 `C` was sent; the next prompt closes it with `D`.
@@ -108,13 +119,12 @@ pub struct Editor<H = ()> {
     suggested: Option<(u64, usize)>,
     /// Esc hid the suggestions; they return with the next edit.
     dismissed: bool,
-    tty: Option<Tty>,
 }
 
 impl<H> std::fmt::Debug for Editor<H> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Editor")
-            .field("history", &self.history.len())
+            .field("history", &self.s.history.len())
             .field("tty", &self.tty)
             .finish_non_exhaustive()
     }
@@ -143,13 +153,8 @@ impl<H: Helper> Editor<H> {
     /// An editor customized by `helper`.
     pub fn with_helper(helper: H) -> Self {
         Self {
-            helper,
-            history: History::default(),
-            executed: false,
-            status: None,
-            paint: Painter::new(),
-            suggested: None,
-            dismissed: false,
+            s: Session::new(helper),
+            line: LineBuf::default(),
             tty: None,
         }
     }
@@ -159,14 +164,14 @@ impl<H: Helper> Editor<H> {
     /// that command as passed or failed; a command left unreported closes with
     /// a bare `D` (status unknown).
     pub fn set_exit_status(&mut self, status: i32) {
-        if self.executed {
-            self.status = Some(status);
+        if self.s.executed {
+            self.s.status = Some(status);
         }
     }
 
     /// Dim hint shown while the buffer is empty.
     pub fn set_placeholder(&mut self, text: impl Into<String>) {
-        self.paint.set_placeholder(Some(text.into()));
+        self.s.paint.set_placeholder(Some(text.into()));
     }
 
     /// Read one line. `Ok(None)` at end of input; `Err(Interrupted)` on Ctrl+C.
@@ -180,31 +185,60 @@ impl<H: Helper> Editor<H> {
     ///
     /// I/O errors from the terminal, `ResourceBusy` while another editor is
     /// reading, and `Interrupted` when the line is abandoned with Ctrl+C.
+    ///
+    /// # Cancellation
+    ///
+    /// Dropping the future restores the terminal and keeps the half-typed
+    /// line and any type-ahead: the next call goes on with them, painting
+    /// afresh where the cursor is (what was drawn stays on screen).
     pub async fn read_line(&mut self, prompt: &str) -> io::Result<Option<String>> {
-        let mut tty = match self.tty.take() {
-            Some(tty) => tty,
-            None => Tty::detect()?,
-        };
-        let line = self.read_line_on(&mut tty, prompt).await;
-        self.tty = Some(tty);
-        line
-    }
-
-    async fn read_line_on(&mut self, tty: &mut Tty, prompt: &str) -> io::Result<Option<String>> {
-        let Tty::Interactive { term, caps } = tty else {
+        if self.tty.is_none() {
+            self.tty = Some(Tty::detect()?);
+        }
+        let Some(Tty::Interactive { term, caps }) = &mut self.tty else {
             return cooked_line(prompt);
         };
+        let read = self
+            .s
+            .read_line_on(term, *caps, prompt, &mut self.line)
+            .await;
+        // Finished, either way: the next line starts empty.
+        self.line = LineBuf::default();
+        read
+    }
+}
+
+impl<H: Helper> Session<H> {
+    fn new(helper: H) -> Self {
+        Self {
+            helper,
+            history: History::default(),
+            executed: false,
+            status: None,
+            paint: Painter::new(),
+            suggested: None,
+            dismissed: false,
+        }
+    }
+
+    async fn read_line_on(
+        &mut self,
+        term: &mut Term,
+        caps: Caps,
+        prompt: &str,
+        line: &mut LineBuf,
+    ) -> io::Result<Option<String>> {
         // Earlier `print!` output must land before the first frame.
         io::stdout().flush()?;
         let mut term = term.raw()?;
-        self.paint.begin(prompt, *caps, term.size());
+        self.paint.begin(prompt, caps, term.size());
         if std::mem::take(&mut self.executed) {
             self.paint.mark_finished(self.status.take());
         }
         self.history.rewind();
         self.suggested = None;
         self.dismissed = false;
-        self.edit(&mut term, &mut LineBuf::default()).await
+        self.edit(&mut term, line).await
     }
 
     /// Event loop. Everything already queued (key repeat, fast typing, pastes)
@@ -564,7 +598,7 @@ mod tests {
         }
     }
 
-    fn shown(ed: &Editor<Files>) -> Vec<&str> {
+    fn shown(ed: &Session<Files>) -> Vec<&str> {
         ed.paint
             .menu
             .items
@@ -575,7 +609,7 @@ mod tests {
 
     #[test]
     fn mention_suggest_cycle_accept_and_reopen() {
-        let mut ed = Editor::with_helper(Files::default());
+        let mut ed = Session::new(Files::default());
         let mut line = LineBuf::default();
         line.insert_str("see @");
         assert!(ed.suggest(&line), "opens on `@`");
@@ -633,7 +667,7 @@ mod tests {
 
     #[test]
     fn esc_hides_until_the_next_edit() {
-        let mut ed = Editor::with_helper(Files::default());
+        let mut ed = Session::new(Files::default());
         let mut line = LineBuf::default();
         line.insert_str("@");
         ed.suggest(&line);
