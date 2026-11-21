@@ -104,12 +104,12 @@ enum Retx {
     RetireConnectionId(u64),
 }
 
+/// An ack-eliciting packet in flight (ACK-only packets are not kept).
 #[derive(Debug)]
 struct Sent {
     pn: u64,
     time: Instant,
     size: u64,
-    eliciting: bool,
     frames: Vec<Retx>,
 }
 
@@ -252,7 +252,6 @@ struct Space {
     largest_acked: Option<u64>,
     loss_time: Option<Instant>,
     last_eliciting: Option<Instant>,
-    eliciting_in_flight: usize,
     /// Packets to send regardless of congestion (PTO probes).
     probes: u8,
     /// Undecryptable packets waiting for keys.
@@ -767,11 +766,8 @@ impl Conn {
         sp.rx = Some(rx);
         // Everything sent so far is void: resend the ClientHello from 0.
         for s in sp.sent.drain(..) {
-            if s.eliciting {
-                self.in_flight = self.in_flight.saturating_sub(s.size);
-            }
+            self.in_flight = self.in_flight.saturating_sub(s.size);
         }
-        sp.eliciting_in_flight = 0;
         sp.crypto_sent = 0;
         sp.crypto_lost.clear();
     }
@@ -1230,11 +1226,8 @@ impl Conn {
             }
             if j > 0 && ranges[j - 1].0 <= s.pn {
                 acked.push(Sent {
-                    pn: s.pn,
-                    time: s.time,
-                    size: s.size,
-                    eliciting: s.eliciting,
                     frames: std::mem::take(&mut s.frames),
+                    ..*s
                 });
                 false
             } else {
@@ -1246,7 +1239,6 @@ impl Conn {
         }
         if let Some(l) = acked.iter().find(|s| s.pn == largest)
             && newly_largest
-            && acked.iter().any(|s| s.eliciting)
         {
             let ack_delay = if level == Level::App {
                 Duration::from_micros(delay.saturating_mul(1 << self.peer.ack_delay_exponent))
@@ -1256,17 +1248,13 @@ impl Conn {
             self.rtt_sample(now.saturating_duration_since(l.time), ack_delay);
         }
         for s in &acked {
-            if s.eliciting {
-                self.spaces[li].eliciting_in_flight =
-                    self.spaces[li].eliciting_in_flight.saturating_sub(1);
-                self.in_flight = self.in_flight.saturating_sub(s.size);
-                // NewReno: no growth for packets sent during recovery.
-                if self.recovery_start.is_none_or(|r| s.time > r) {
-                    if self.cwnd < self.ssthresh {
-                        self.cwnd += s.size;
-                    } else {
-                        self.cwnd += self.mtu as u64 * s.size / self.cwnd;
-                    }
+            self.in_flight = self.in_flight.saturating_sub(s.size);
+            // NewReno: no growth for packets sent during recovery.
+            if self.recovery_start.is_none_or(|r| s.time > r) {
+                if self.cwnd < self.ssthresh {
+                    self.cwnd += s.size;
+                } else {
+                    self.cwnd += self.mtu as u64 * s.size / self.cwnd;
                 }
             }
             for f in &s.frames {
@@ -1351,11 +1339,8 @@ impl Conn {
             }
             if s.time + delay <= now || largest >= s.pn + PACKET_THRESHOLD {
                 lost.push(Sent {
-                    pn: s.pn,
-                    time: s.time,
-                    size: s.size,
-                    eliciting: s.eliciting,
                     frames: std::mem::take(&mut s.frames),
+                    ..*s
                 });
                 false
             } else {
@@ -1370,12 +1355,8 @@ impl Conn {
         }
         let mut newest = None;
         for s in &lost {
-            if s.eliciting {
-                self.spaces[li].eliciting_in_flight =
-                    self.spaces[li].eliciting_in_flight.saturating_sub(1);
-                self.in_flight = self.in_flight.saturating_sub(s.size);
-                newest = Some(newest.map_or(s.time, |n: Instant| n.max(s.time)));
-            }
+            self.in_flight = self.in_flight.saturating_sub(s.size);
+            newest = Some(newest.map_or(s.time, |n: Instant| n.max(s.time)));
             self.requeue(level, &s.frames);
         }
         if let Some(t) = newest
@@ -1438,9 +1419,7 @@ impl Conn {
             return;
         }
         for s in sp.sent.drain(..) {
-            if s.eliciting {
-                self.in_flight = self.in_flight.saturating_sub(s.size);
-            }
+            self.in_flight = self.in_flight.saturating_sub(s.size);
         }
         *sp = Space {
             next_pn: sp.next_pn,
@@ -1748,7 +1727,6 @@ impl Conn {
         }
         let size = (out.len() - start) as u64;
         if eliciting {
-            sp.eliciting_in_flight += 1;
             sp.last_eliciting = Some(now);
             self.in_flight += size;
             if !self.sent_since_recv {
@@ -1763,7 +1741,6 @@ impl Conn {
                 pn,
                 time: now,
                 size,
-                eliciting,
                 frames,
             });
         }
@@ -1953,7 +1930,7 @@ impl Conn {
         if let Some(t) = self.spaces.iter().filter_map(|s| s.loss_time).min() {
             return Some(t);
         }
-        let any_in_flight = self.spaces.iter().any(|s| s.eliciting_in_flight > 0);
+        let any_in_flight = self.spaces.iter().any(|s| !s.sent.is_empty());
         let peer_validated = self.confirmed || self.spaces[1].largest_acked.is_some();
         let backoff = 1u32 << self.pto_count.min(16);
         if !any_in_flight {
@@ -1970,7 +1947,7 @@ impl Conn {
         }
         let mut best: Option<Instant> = None;
         for (li, sp) in self.spaces.iter().enumerate() {
-            if sp.eliciting_in_flight == 0 {
+            if sp.sent.is_empty() {
                 continue;
             }
             if li == Level::App as usize && !self.confirmed {
@@ -2020,12 +1997,12 @@ impl Conn {
             // A black hole for the larger size (RFC 8899 §4.3): back down.
             self.mtu = MAX_DATAGRAM;
         }
-        let target = if self.spaces.iter().all(|s| s.eliciting_in_flight == 0) {
+        let target = if self.spaces.iter().all(|s| s.sent.is_empty()) {
             // Anti-deadlock: Handshake if we have its keys, else Initial.
             usize::from(self.spaces[1].tx.is_some())
         } else {
             (0..3)
-                .filter(|&i| self.spaces[i].eliciting_in_flight > 0)
+                .filter(|&i| !self.spaces[i].sent.is_empty())
                 .min_by_key(|&i| self.spaces[i].last_eliciting)
                 .unwrap_or(0)
         };
@@ -2034,7 +2011,6 @@ impl Conn {
         let frames: Vec<Retx> = self.spaces[target]
             .sent
             .iter()
-            .filter(|s| s.eliciting)
             .take(2)
             .flat_map(|s| s.frames.iter().copied())
             .collect();
