@@ -25,7 +25,8 @@ run = "cargo build --release"
 
 [tasks.build-min]
 description = "Smallest release binary (nightly): std rebuilt with our profile, no panic locations"
-# Measured on Windows (2026-11-21): 523,776 B (stable `build`) -> 459,264 B.
+# Measured on Windows (2026-11-22, nightly 1.102 of 2026-11-15): 508,928 B
+# (stable `build`) -> 442,880 B.
 # Panic messages stay; file/line print as <redacted>. The std feature
 # `optimize_for_size` (431 KB on 2026-11-20) no longer compiles std for
 # Windows on nightly 1.102 (docs/OPTIMIZATION.md, Lanes). -Cpanic=immediate-abort

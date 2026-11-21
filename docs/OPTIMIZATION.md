@@ -34,7 +34,7 @@ paired run instead of trusting these.
 |---|---|---|---:|
 | `mise run build` | stable | default release | 497 KiB (508,416 bytes at c1abbd4, 2026-11-22; the rows below 2026-11-20, at 522 KB) |
 | `mise run build-pgo` | stable | + PGO (`scripts/pgo.sh`) | 555 KB |
-| `mise run build-min` | nightly | std rebuilt, `-Zlocation-detail=none` | 459,264 bytes (2026-11-21; 431 KB with `optimize_for_size`, 2026-11-20) |
+| `mise run build-min` | nightly | std rebuilt, `-Zlocation-detail=none` | 442,880 bytes (2026-11-22, stable 508,928 then; 431 KB with `optimize_for_size`, 2026-11-20) |
 | `mise run build-min-pgo` | nightly | build-min + PGO | 460 KB |
 
 Stable is what ships. The nightly and PGO lanes stay buildable so either can
