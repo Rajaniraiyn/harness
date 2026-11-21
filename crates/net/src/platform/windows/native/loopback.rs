@@ -689,3 +689,45 @@ fn live_native_h2_multiplexed() {
         assert!(r.text().await.expect("body").contains("h2 body"));
     });
 }
+
+/// HTTP/3 through the whole Winsock stack (UDP send offload included)
+/// against public servers: a GET and a 1 MiB POST each, over QUIC. The
+/// status may be anything (most refuse a POST to `/`); the transport must
+/// carry the body. `NET_H3_INTEROP=host,...` overrides the list. Not
+/// listed: `www.litespeedtech.com` (`LiteSpeed` answers the GET; the 1 MiB
+/// POST times out, with or without send offload: open).
+#[test]
+#[ignore = "network: public HTTP/3 servers"]
+fn live_native_h3_upload_interop() {
+    let list = std::env::var("NET_H3_INTEROP").unwrap_or_else(|_| {
+        "cloudflare-quic.com,www.google.com,www.facebook.com,quic.nginx.org,h2o.examp1e.net,caddyserver.com".into()
+    });
+    let c = Client::builder()
+        .http_version(crate::HttpVersionPref::Http3)
+        .timeout(Duration::from_secs(20))
+        .build()
+        .expect("client");
+    let mut failed = Vec::new();
+    rt::run(async {
+        for host in list.split(',') {
+            let url = format!("https://{host}/");
+            let get = c.send(Request::get(&url)).await;
+            let post = c.send(Request::post(&url).body(vec![b'x'; 1 << 20])).await;
+            match (get, post) {
+                (Ok(g), Ok(p)) => {
+                    let (gv, pv, ps) = (g.version(), p.version(), p.status);
+                    let _ = p.bytes().await;
+                    eprintln!("{host}: GET {} {gv:?}, POST 1 MiB {ps} {pv:?}", g.status);
+                    if pv != Some(crate::Version::HTTP_3) {
+                        failed.push(host.to_owned());
+                    }
+                }
+                (g, p) => {
+                    eprintln!("{host}: GET {:?} / POST {:?}", g.err(), p.err());
+                    failed.push(host.to_owned());
+                }
+            }
+        }
+    });
+    assert!(failed.is_empty(), "not over HTTP/3: {failed:?}");
+}
