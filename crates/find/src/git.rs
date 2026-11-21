@@ -64,13 +64,31 @@ pub(crate) fn discover(dir: &Path) -> Option<Repo> {
 fn sha256(git_dir: &Path) -> bool {
     let common = std::fs::read_to_string(git_dir.join("commondir"))
         .map_or_else(|_| git_dir.to_path_buf(), |c| git_dir.join(c.trim()));
-    let Ok(config) = std::fs::read_to_string(common.join("config")) else {
-        return false;
-    };
-    config.lines().any(|l| {
-        let l: String = l.chars().filter(|c| !c.is_whitespace()).collect();
-        l.eq_ignore_ascii_case("objectformat=sha256")
-    })
+    std::fs::read_to_string(common.join("config")).is_ok_and(|c| object_format_sha256(&c))
+}
+
+/// `objectFormat` under `[extensions]` is `sha256` in git config text (the
+/// last setting wins; section and key names are case-insensitive, values may
+/// be quoted and followed by a `#` / `;` comment).
+fn object_format_sha256(config: &str) -> bool {
+    let mut in_extensions = false;
+    let mut sha256 = false;
+    for line in config.lines() {
+        let line = line.trim();
+        if let Some(section) = line.strip_prefix('[') {
+            let name = section.split(']').next().unwrap_or("").trim();
+            in_extensions = name.eq_ignore_ascii_case("extensions");
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        if in_extensions && key.trim().eq_ignore_ascii_case("objectformat") {
+            let value = value.split(['#', ';']).next().unwrap_or("").trim();
+            sha256 = value.trim_matches('"').eq_ignore_ascii_case("sha256");
+        }
+    }
+    sha256
 }
 
 fn be16(d: &[u8], at: usize) -> Option<u16> {
@@ -428,6 +446,27 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn object_format_is_read_from_extensions_only() {
+        let sha256 = object_format_sha256;
+        assert!(sha256(
+            "[core]\n\tbare = false\n[extensions]\n\tobjectFormat = sha256\n"
+        ));
+        assert!(sha256(
+            "[Extensions]\nobjectformat = \"sha256\" ; set by init\n"
+        ));
+        assert!(!sha256("[core]\nobjectFormat = sha256\n"), "other section");
+        assert!(!sha256("[extensions]\nobjectFormat = sha1\n"));
+        assert!(
+            !sha256("[extensions]\nobjectFormat = sha256\nobjectFormat = sha1\n"),
+            "last wins"
+        );
+        assert!(
+            !sha256("[extensions]\n# objectFormat = sha256\n"),
+            "comment"
+        );
     }
 
     #[test]
