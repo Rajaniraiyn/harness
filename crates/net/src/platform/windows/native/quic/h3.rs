@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 
 use atomic_waker::AtomicWaker;
 use bytes::Bytes;
+use windows_sys::Win32::Networking::WinSock::WSAEMSGSIZE;
 
 use super::conn::{Closed, Conn, Event};
 use super::packet::{Reader, put_varint};
@@ -35,8 +36,6 @@ use crate::platform::Prepared;
 use crate::reactor::ChunkSender;
 
 const H3_NO_ERROR: u64 = 0x100;
-/// A datagram longer than the receive slot (cut, dropped).
-const WSAEMSGSIZE: i32 = 10040;
 const H3_FRAME_UNEXPECTED: u64 = 0x105;
 const H3_REQUEST_CANCELLED: u64 = 0x10c;
 const FRAME_DATA: u64 = 0x00;
@@ -188,8 +187,6 @@ struct Req {
     trailers: bool,
     failed: Option<NetError>,
     flow: Arc<Flow>,
-    /// The requester went away before attaching.
-    discarded: bool,
     /// [`crate::Timeouts::idle`] for the body (the head's is the exchange's).
     idle: Option<Duration>,
     /// Last body bytes (or the attach): the idle clock.
@@ -347,7 +344,7 @@ impl H3Conn {
         qpack::encode_request(
             &mut block,
             &req.method,
-            ["https", authority, path],
+            [authority, path],
             &req.headers,
             req.body.as_ref().map(Bytes::len),
             req.decompress.then_some(ACCEPT_ENCODING),
@@ -389,7 +386,6 @@ impl H3Conn {
                 trailers: false,
                 failed: None,
                 flow: Arc::clone(flow),
-                discarded: false,
                 idle: req.timeouts.idle,
                 seen: Instant::now(),
             },
@@ -425,13 +421,8 @@ impl H3Conn {
             }
         }
         while let Some(&rid) = s.queued.front() {
-            let Some(req) = s.reqs.get(&rid) else {
+            if !s.reqs.contains_key(&rid) {
                 s.queued.pop_front();
-                continue;
-            };
-            if req.discarded {
-                s.queued.pop_front();
-                s.reqs.remove(&rid);
                 continue;
             }
             let Some(id) = s.conn.open_bidi() else {
@@ -695,12 +686,7 @@ impl H3Conn {
                     finish(&tx, inflate.as_ref());
                     retire(s, rid);
                 }
-                other => {
-                    req.sink = other;
-                    if req.discarded {
-                        retire(s, rid);
-                    }
-                }
+                other => req.sink = other,
             }
         }
     }
@@ -907,9 +893,6 @@ fn abort_req(s: &mut State, rid: u64, f: Failed) {
     };
     if matches!(req.head, HeadSlot::Pending(_)) {
         set_head(req, Err(f));
-        if req.discarded {
-            retire(s, rid);
-        }
         return;
     }
     if let Sink::Attached { tx, .. } = std::mem::replace(&mut req.sink, Sink::Discard) {
@@ -918,9 +901,6 @@ fn abort_req(s: &mut State, rid: u64, f: Failed) {
     } else {
         req.failed = Some(f.err);
         req.remote_done = true;
-        if req.discarded {
-            retire(s, rid);
-        }
     }
 }
 
@@ -975,6 +955,7 @@ async fn drive(h3: Arc<H3Conn>) {
                         s.conn.recv(d, now);
                     }
                 }
+                // A datagram longer than the receive slot: cut, dropped.
                 Poll::Ready(Err(e)) if e.raw_os_error() == Some(WSAEMSGSIZE) => {}
                 _ => break,
             }
@@ -1119,15 +1100,7 @@ impl Drop for StreamRef {
             return;
         }
         let mut s = self.conn.lock();
-        if let Some(req) = s.reqs.get_mut(&self.rid) {
-            req.sink = Sink::Discard;
-            if req.remote_done || req.stream.is_none() {
-                retire(&mut s, self.rid);
-            } else {
-                req.discarded = true;
-                retire(&mut s, self.rid);
-            }
-        }
+        retire(&mut s, self.rid);
         drop(self.conn.flush(s));
         self.conn.driver.wake();
     }

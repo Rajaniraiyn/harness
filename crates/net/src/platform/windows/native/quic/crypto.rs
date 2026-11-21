@@ -95,7 +95,9 @@ fn extract(suite: Suite, salt: &[u8], ikm: &[u8], prk: &mut [u8]) -> Result<(), 
     hmac(suite, salt, &[ikm], prk)
 }
 
-/// TLS 1.3 `HKDF-Expand-Label(secret, "tls13 " + label, "", out.len())`.
+/// TLS 1.3 `HKDF-Expand-Label(secret, "tls13 " + label, "", out.len())`,
+/// for outputs up to one hash long (every QUIC key, IV, mask and secret):
+/// one HMAC block, `T(1)`.
 pub(crate) fn expand_label(
     suite: Suite,
     secret: &[u8],
@@ -111,25 +113,10 @@ pub(crate) fn expand_label(
     info[9 + label.len()] = 0; // empty context
     let info = &info[..10 + label.len()];
     let hash = suite.hash_len();
+    debug_assert!(out.len() <= hash, "expand_label: one block only");
     let mut t = [0u8; 48];
-    let mut prev = 0;
-    let mut done = 0;
-    let mut counter = 1u8;
-    while done < out.len() {
-        let mut next = [0u8; 48];
-        hmac(
-            suite,
-            secret,
-            &[&t[..prev], info, &[counter]],
-            &mut next[..hash],
-        )?;
-        t = next;
-        prev = hash;
-        let take = hash.min(out.len() - done);
-        out[done..done + take].copy_from_slice(&t[..take]);
-        done += take;
-        counter += 1;
-    }
+    hmac(suite, secret, &[info, &[1]], &mut t[..hash])?;
+    out.copy_from_slice(&t[..out.len()]);
     Ok(())
 }
 

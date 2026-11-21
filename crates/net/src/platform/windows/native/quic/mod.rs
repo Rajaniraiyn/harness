@@ -243,7 +243,7 @@ mod live {
                         super::qpack::encode_request(
                             &mut block,
                             &http::Method::GET,
-                            ["https", host, "/"],
+                            [host, "/"],
                             &http::HeaderMap::new(),
                             None,
                             None,

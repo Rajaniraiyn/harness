@@ -130,7 +130,6 @@ const STATIC: [(&str, &str); 99] = [
 const METHOD_GET: usize = 17;
 const METHOD_POST: usize = 20;
 const METHOD_NAME: usize = 15;
-const SCHEME_HTTP: usize = 22;
 const SCHEME_HTTPS: usize = 23;
 const PATH_ROOT: usize = 1;
 const AUTHORITY: usize = 0;
@@ -153,7 +152,7 @@ fn name_ref(out: &mut Vec<u8>, index: usize, value: &[u8]) {
 pub(crate) fn encode_request(
     out: &mut Vec<u8>,
     method: &http::Method,
-    [scheme, authority, path]: [&str; 3],
+    [authority, path]: [&str; 2],
     headers: &HeaderMap,
     body_len: Option<usize>,
     accept_encoding: Option<&str>,
@@ -164,7 +163,7 @@ pub(crate) fn encode_request(
         http::Method::POST => indexed(out, METHOD_POST),
         ref m => name_ref(out, METHOD_NAME, m.as_str().as_bytes()),
     }
-    indexed(out, if scheme == "https" { SCHEME_HTTPS } else { SCHEME_HTTP });
+    indexed(out, SCHEME_HTTPS); // HTTP/3 is https only (RFC 9114 §3.1)
     if path == "/" {
         indexed(out, PATH_ROOT);
     } else {
@@ -334,7 +333,7 @@ mod tests {
         encode_request(
             &mut out,
             &http::Method::GET,
-            ["https", "example.com", "/a?b"],
+            ["example.com", "/a?b"],
             &h,
             None,
             Some("gzip"),

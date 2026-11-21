@@ -193,19 +193,18 @@ impl Udp {
         self.reg.poll_io(cx, Interest::READABLE, || self.try_recv(buf))
     }
 
-    /// Send one datagram; `false` = the socket buffer is full (the
-    /// datagram is dropped: QUIC treats it as lost).
-    pub(crate) fn send(&self, datagram: &[u8]) -> io::Result<bool> {
+    /// Send one datagram. A full socket buffer, or a datagram over the
+    /// local link's MTU (a PMTU probe; DF is set), drops it: QUIC treats
+    /// it as lost.
+    pub(crate) fn send(&self, datagram: &[u8]) -> io::Result<()> {
         // SAFETY: `datagram` is readable for its length.
         let n = unsafe { ws::send(self.raw(), datagram.as_ptr(), datagram.len() as i32, 0) };
         if n == ws::SOCKET_ERROR {
             let e = last_error();
-            // Over the local link's MTU (a PMTU probe; DF is set): lost.
-            if e.kind() == io::ErrorKind::WouldBlock || e.raw_os_error() == Some(ws::WSAEMSGSIZE) {
-                return Ok(false);
+            if e.kind() != io::ErrorKind::WouldBlock && e.raw_os_error() != Some(ws::WSAEMSGSIZE) {
+                return Err(e);
             }
-            return Err(e);
         }
-        Ok(true)
+        Ok(())
     }
 }

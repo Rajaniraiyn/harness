@@ -73,9 +73,6 @@ pub(crate) struct Progress {
     pub(crate) out: [Vec<u8>; 3],
     /// New secrets, in derivation order.
     pub(crate) secrets: Vec<Secret>,
-    /// The handshake finished in this step (certificate not yet verified:
-    /// [`Tls::verify`]).
-    pub(crate) complete: bool,
 }
 
 /// Outbound TLS 1.3-only `SChannel` credential for QUIC (one per client: its
@@ -322,7 +319,7 @@ impl Tls {
         Ok(used)
     }
 
-    /// The server-certificate check to run after [`Progress::complete`]
+    /// The server-certificate check to run once [`Self::is_complete`]
     /// (`None`: `accept_invalid_certs`). Chain building may fetch, so the
     /// caller runs it on `rt`'s blocking lane.
     pub(crate) fn verify_job(
@@ -469,7 +466,6 @@ impl Tls {
                 return Err(NetError::Tls("QUIC: server sent no transport parameters".into()));
             }
             self.complete = true;
-            p.complete = true;
             self.tp = None;
         } else if !first {
             // Sent with the ClientHello; SChannel wants it only once.
