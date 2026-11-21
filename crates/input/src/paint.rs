@@ -28,41 +28,94 @@ use super::{display, grapheme};
 /// Default screen-row budget.
 pub(crate) const DEFAULT_MAX_ROWS: usize = 8;
 
-const DIM: &str = "\x1b[2m";
-const PLACEHOLDER: &str = "\x1b[2;3m";
-const RESET: &str = "\x1b[0m";
-const REVERSE: &str = "\x1b[7m";
-const BOLD: &str = "\x1b[1m";
-/// Ends bold and dim (SGR 22), keeping other attributes such as reverse.
-const NORMAL_INTENSITY: &str = "\x1b[22m";
 /// Gutter marks for rows hidden (above, below): none, `↓`, `↑`, `↕`.
 const HIDDEN_MARKS: [Option<char>; 4] = [None, Some('↓'), Some('↑'), Some('↕')];
-/// Accepted mentions and other tokens.
-const TOKEN: &str = "\x1b[36m";
+
+/// SGR that follows the host palette (16-color indexes + attributes). Strings
+/// are empty when color is off so paint sites stay branch-free and frames stay
+/// small under `NO_COLOR`.
+#[derive(Clone, Copy, Debug)]
+struct Style {
+    reset: &'static str,
+    dim: &'static str,
+    placeholder: &'static str,
+    /// Attached `@` mention: bold theme cyan (solid chip).
+    token: &'static str,
+    /// Open `@` query while suggesting: underline + cyan (incomplete; reverse
+    /// is reserved for the selected menu row so the two never compete).
+    active: &'static str,
+    /// Selected suggestion row: reverse video (theme fg/bg swap).
+    sel: &'static str,
+    /// Detail on the selected row: dim + reverse.
+    sel_dim: &'static str,
+    /// Matched characters in a suggestion: bold.
+    mark: &'static str,
+}
+
+impl Style {
+    const OFF: Self = Self {
+        reset: "",
+        dim: "",
+        placeholder: "",
+        token: "",
+        active: "",
+        sel: "",
+        sel_dim: "",
+        mark: "",
+    };
+
+    /// Semantic ANSI — palette indexes + attributes only, so themes map them.
+    /// Same vocabulary terminals already use: underline = incomplete, bold =
+    /// committed, reverse = selection (menu only).
+    const ON: Self = Self {
+        reset: "\x1b[0m",
+        dim: "\x1b[2m",
+        placeholder: "\x1b[2;3m",
+        token: "\x1b[1;36m",
+        active: "\x1b[4;36m",
+        sel: "\x1b[7m",
+        sel_dim: "\x1b[2;7m",
+        mark: "\x1b[1m",
+    };
+}
 
 /// Optional escape families. Basic cursor motion / erase (VT100) is always assumed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Caps {
     pub(crate) osc133: bool,
     pub(crate) sync: bool,
+    /// Emit SGR; off when `NO_COLOR` is set.
+    pub(crate) color: bool,
 }
 
 impl Caps {
-    /// Neither family.
+    /// No optional families and no SGR.
     pub(crate) const PLAIN: Self = Self {
         osc133: false,
         sync: false,
+        color: false,
     };
 
-    /// From `$TERM`: the Linux VT prints unknown OSC payloads, so it gets neither.
+    /// From `$TERM` and `$NO_COLOR`: Linux VT skips OSC (it prints payloads);
+    /// `NO_COLOR` skips SGR; otherwise OSC 133 + sync + palette SGR.
+    /// `TERM=dumb` never reaches here — [`crate::Editor`] rejects it up front.
     pub(crate) fn for_term(term: Option<&OsStr>) -> Self {
-        if term.is_some_and(|t| t == "linux") {
-            return Self::PLAIN;
-        }
+        Self::for_env(term, std::env::var_os("NO_COLOR"))
+    }
+
+    /// `for_term` with an injectable `NO_COLOR` value (tests).
+    pub(crate) fn for_env(term: Option<&OsStr>, no_color: Option<std::ffi::OsString>) -> Self {
+        let linux = term.is_some_and(|t| t == "linux");
+        let color = no_color.is_none_or(|v| v.is_empty());
         Self {
-            osc133: true,
-            sync: true,
+            osc133: !linux,
+            sync: !linux,
+            color,
         }
+    }
+
+    fn style(self) -> Style {
+        if self.color { Style::ON } else { Style::OFF }
     }
 }
 
@@ -434,6 +487,14 @@ impl Painter {
         let cur = self.row_top(crow) + cpos.row;
         let all = self.row_top(self.rows.len());
         let (wtop, wend) = self.window(cur, all);
+        // With suggestions open, end the input window on the cursor's screen row
+        // so the list sits directly under the active `@` instead of under later
+        // multiline rows (those reappear when the list closes).
+        let wend = if self.menu_rows() > 0 {
+            (cur + 1).clamp(wtop + 1, wend)
+        } else {
+            wend
+        };
         let target = Pos {
             row: cur - wtop,
             col: cpos.col,
@@ -446,6 +507,8 @@ impl Painter {
         let line = &*line;
         let text = line.text();
         let (width, prefix) = (self.width, self.cont.len());
+        let style = self.caps.style();
+        let active = self.active_mention(line);
         let mut f = std::mem::take(&mut self.frame);
         let mut buf = std::mem::take(&mut self.row_buf);
         if self.caps.sync {
@@ -486,7 +549,7 @@ impl Painter {
                 let above = wtop > 0 && !gutter_shown;
                 let below = wend < all && to >= wend;
                 let mark = HIDDEN_MARKS[usize::from(above) << 1 | usize::from(below)];
-                self.lead(&mut f, i, text, mark);
+                self.lead(&mut f, i, text, mark, style);
                 gutter_shown = true;
             }
             let b = if k1 == n {
@@ -494,7 +557,8 @@ impl Painter {
             } else {
                 row_start(prefix, body, width, k1)
             };
-            paint_run(&mut f, body, a..b, token_spans(line, r));
+            let query = active_in_painted(line, r.clone(), active.as_ref());
+            paint_run(&mut f, body, a..b, token_spans(line, r), query.as_ref(), style);
 
             if k1 == n && row_end.row > k0 && row_end.col == 0 {
                 // Ended exactly at the margin: leave pending-wrap for a real row.
@@ -508,7 +572,7 @@ impl Painter {
         }
         let rows = self.menu_rows();
         if rows > 0 {
-            self.paint_menu(&mut f, line, &mut buf, rows);
+            self.paint_menu(&mut f, line, &mut buf, rows, style);
         }
         self.menu_shown = rows > 0;
         self.row_buf = buf;
@@ -526,11 +590,30 @@ impl Painter {
         }
     }
 
+    /// Buffer range of the open `@` query (`menu.start..cursor`), if any.
+    fn active_mention(&self, line: &LineBuf) -> Option<Range<usize>> {
+        if self.menu_rows() == 0 {
+            return None;
+        }
+        let start = self.menu.start;
+        let end = line.cursor;
+        (start < end && end <= line.text().len() && line.text().is_char_boundary(start))
+            .then_some(start..end)
+    }
+
     /// Suggestion rows under the input, starting under the replaced text: the
-    /// label with its marks in bold, the detail dimmed and trimmed from the
-    /// left, the selection in reverse video, and `n/total` on the last row when
-    /// the list scrolls. Every row stays short of the last column, so none wraps.
-    fn paint_menu(&mut self, f: &mut String, line: &LineBuf, buf: &mut String, rows: usize) {
+    /// label with matched characters bold, the detail dimmed and trimmed from
+    /// the left, the selection in reverse with a `›` marker, and `n/total` on
+    /// the last row when the list scrolls. Every row stays short of the last
+    /// column, so none wraps.
+    fn paint_menu(
+        &mut self,
+        f: &mut String,
+        line: &LineBuf,
+        buf: &mut String,
+        rows: usize,
+        s: Style,
+    ) {
         let text = line.text();
         let start = self.menu.start.min(text.len());
         let r = buffer::line_start(text, start)..buffer::line_end(text, start);
@@ -544,29 +627,35 @@ impl Painter {
         for (k, (item, selected)) in self.menu.visible(rows).enumerate() {
             let last = k + 1 == rows;
             let mut room = room.saturating_sub(if last { hint_cols } else { 0 });
+            let (row, detail) = if selected {
+                (s.sel, s.sel_dim)
+            } else {
+                ("", s.dim)
+            };
             f.push_str("\r\n");
             f.extend(std::iter::repeat_n(' ', indent));
-            if selected {
-                f.push_str(REVERSE);
+            f.push_str(row);
+            if room > 0 {
+                f.push(if selected { '›' } else { ' ' });
+                room -= 1;
             }
             if room > 0 {
                 f.push(' ');
                 room -= 1;
             }
-            room -= push_marked(f, &item.label, item.label_marks.iter().copied(), room, "");
+            room -= push_marked(f, &item.label, item.label_marks.iter().copied(), room, s, row);
             if !item.detail.is_empty() && room > 2 {
                 f.push_str("  ");
-                f.push_str(DIM);
-                push_tail(f, &item.detail, &item.detail_marks, room - 2);
-                f.push_str(NORMAL_INTENSITY);
+                f.push_str(detail);
+                push_tail(f, &item.detail, &item.detail_marks, room - 2, s, detail);
                 room = 0;
             }
             if selected && room > 0 {
                 f.push(' ');
             }
-            f.push_str(RESET);
+            f.push_str(s.reset);
             if let Some(h) = hint.as_deref().filter(|_| last) {
-                let _ = write!(f, "{DIM}{h}{RESET}");
+                let _ = write!(f, "{}{h}{}", s.dim, s.reset);
             }
         }
     }
@@ -574,7 +663,7 @@ impl Painter {
     /// What precedes buffer row `i` of `text`: the prompt (and placeholder) on
     /// row 0, else the continuation gutter, its first cell replaced by `mark`
     /// for hidden rows. Then the OSC 133 marks around it.
-    fn lead(&self, f: &mut String, i: usize, text: &str, mark: Option<char>) {
+    fn lead(&self, f: &mut String, i: usize, text: &str, mark: Option<char>, s: Style) {
         if i == 0 {
             if self.caps.osc133 {
                 let cl = if self.rows.len() > 1 { "w" } else { "line" };
@@ -586,7 +675,7 @@ impl Painter {
                 let room = self.width - 1 - self.cont.len() % self.width;
                 let ph = &ph[..display::col_to_offset(ph, room)];
                 if !ph.is_empty() {
-                    let _ = write!(f, "{PLACEHOLDER}{ph}{RESET}");
+                    let _ = write!(f, "{}{ph}{}", s.placeholder, s.reset);
                 }
             }
         } else {
@@ -595,7 +684,7 @@ impl Painter {
             }
             match mark.filter(|_| !self.cont.is_empty()) {
                 Some(m) => {
-                    let _ = write!(f, "{DIM}{m}{RESET}{}", &self.cont[1..]);
+                    let _ = write!(f, "{}{m}{}{}", s.dim, s.reset, &self.cont[1..]);
                 }
                 None => f.push_str(&self.cont),
             }
@@ -752,13 +841,27 @@ fn token_spans(line: &LineBuf, r: Range<usize>) -> impl Iterator<Item = Range<us
     })
 }
 
-/// Append `body[run]` made display-safe: token labels in the token style, the
-/// text between them as is.
+/// Open `@` query clipped to row `r`, in painted-body offsets.
+fn active_in_painted(
+    line: &LineBuf,
+    r: Range<usize>,
+    active: Option<&Range<usize>>,
+) -> Option<Range<usize>> {
+    let active = active?;
+    let lo = active.start.max(r.start);
+    let hi = active.end.min(r.end);
+    (lo < hi).then(|| to_painted(line, r.clone(), lo)..to_painted(line, r, hi))
+}
+
+/// Append `body[run]` made display-safe: token labels in theme cyan, the open
+/// `@` query underlined, the text between them as is.
 fn paint_run(
     f: &mut String,
     body: &str,
     run: Range<usize>,
     tokens: impl Iterator<Item = Range<usize>>,
+    active: Option<&Range<usize>>,
+    s: Style,
 ) {
     let mut at = run.start;
     for t in tokens {
@@ -766,23 +869,51 @@ fn paint_run(
         if lo >= hi {
             continue;
         }
-        display::visible(&body[at..lo], f);
-        f.push_str(TOKEN);
+        paint_plain(f, body, at..lo, active, s);
+        f.push_str(s.token);
         display::visible(&body[lo..hi], f);
-        f.push_str(RESET);
+        f.push_str(s.reset);
         at = hi;
     }
-    display::visible(&body[at..run.end], f);
+    paint_plain(f, body, at..run.end, active, s);
+}
+
+/// Plain run of `body[span]`, with `active` (painted offsets) in the query style.
+fn paint_plain(
+    f: &mut String,
+    body: &str,
+    span: Range<usize>,
+    active: Option<&Range<usize>>,
+    s: Style,
+) {
+    if span.start >= span.end {
+        return;
+    }
+    let Some(a) = active else {
+        display::visible(&body[span], f);
+        return;
+    };
+    let lo = a.start.max(span.start);
+    let hi = a.end.min(span.end);
+    if lo >= hi {
+        display::visible(&body[span], f);
+        return;
+    }
+    display::visible(&body[span.start..lo], f);
+    f.push_str(s.active);
+    display::visible(&body[lo..hi], f);
+    f.push_str(s.reset);
+    display::visible(&body[hi..span.end], f);
 }
 
 /// Append `text`, display-safe, within `room` columns, graphemes starting at a
-/// byte in `marks` in bold (then `restore`, to resume a dim run: bold and dim
-/// share SGR 22). Returns the columns used.
+/// byte in `marks` bold (then `restore` after a full reset). Returns columns used.
 fn push_marked(
     f: &mut String,
     text: &str,
     marks: impl IntoIterator<Item = usize>,
     room: usize,
+    s: Style,
     restore: &str,
 ) -> usize {
     let mut used = 0;
@@ -793,13 +924,13 @@ fn push_marked(
             break;
         }
         while marks.next_if(|&m| m < i).is_some() {}
-        let bold = marks.next_if(|&m| m < i + g.len()).is_some();
-        if bold {
-            f.push_str(BOLD);
+        let hit = marks.next_if(|&m| m < i + g.len()).is_some();
+        if hit {
+            f.push_str(s.mark);
         }
         display::visible(g, f);
-        if bold {
-            f.push_str(NORMAL_INTENSITY);
+        if hit {
+            f.push_str(s.reset);
             f.push_str(restore);
         }
         used += w;
@@ -807,12 +938,20 @@ fn push_marked(
     used
 }
 
-/// [`push_marked`] for a dimmed folder: when too long, its start is dropped
-/// for a leading `…`, keeping the folders nearest the file.
-fn push_tail(f: &mut String, text: &str, marks: &[usize], room: usize) -> usize {
+/// [`push_marked`] for a folder: when too long, its start is dropped for a
+/// leading `…`, keeping the folders nearest the file. `restore` is the row
+/// style re-applied after each match (dim, or dim+reverse when selected).
+fn push_tail(
+    f: &mut String,
+    text: &str,
+    marks: &[usize],
+    room: usize,
+    s: Style,
+    restore: &str,
+) -> usize {
     let cols = display::cols(text);
     if cols <= room {
-        return push_marked(f, text, marks.iter().copied(), room, DIM);
+        return push_marked(f, text, marks.iter().copied(), room, s, restore);
     }
     if room == 0 {
         return 0;
@@ -828,7 +967,7 @@ fn push_tail(f: &mut String, text: &str, marks: &[usize], room: usize) -> usize 
         .map_or(text.len(), |(_, end)| end);
     f.push('…');
     let shifted = marks.iter().filter(|&&m| m >= skip).map(|m| m - skip);
-    1 + push_marked(f, &text[skip..], shifted, room - 1, DIM)
+    1 + push_marked(f, &text[skip..], shifted, room - 1, s, restore)
 }
 
 #[cfg(any(test, kani))]
@@ -862,8 +1001,15 @@ mod tests {
     use super::*;
     use crate::Suggestion;
 
+    /// Palette SGR on; no OSC/sync — style asserts without host probes.
+    const STYLED: Caps = Caps {
+        osc133: false,
+        sync: false,
+        color: true,
+    };
+
     fn painter(prompt: &str, width: usize) -> Painter {
-        session(prompt, None, DEFAULT_MAX_ROWS, Caps::PLAIN, width)
+        session(prompt, None, DEFAULT_MAX_ROWS, STYLED, width)
     }
 
     fn session(
@@ -959,7 +1105,7 @@ mod tests {
 
     #[test]
     fn multiline_rows_and_osc133() {
-        let caps = Caps::for_term(None);
+        let caps = Caps::for_env(None, None);
         let mut p = session("> ", None, 8, caps, 80);
         let mut line = LineBuf::new("ab\ncd", 5);
         assert_eq!(
@@ -978,13 +1124,25 @@ mod tests {
         p.clear_frame();
         p.mark_finished(None);
         assert_eq!(p.frame(), "\x1b]133;D\x07");
-        assert_eq!(Caps::for_term(Some(OsStr::new("linux"))), Caps::PLAIN);
+        assert_eq!(
+            Caps::for_env(Some(OsStr::new("linux")), None),
+            Caps {
+                osc133: false,
+                sync: false,
+                color: true,
+            }
+        );
+        assert!(
+            !Caps::for_env(None, Some("1".into())).color,
+            "NO_COLOR disables SGR"
+        );
     }
 
     #[test]
     fn suggestions_paint_below_and_clear_on_finish() {
         let mut p = painter("> ", 20);
         let mut line = LineBuf::new("@s", 2);
+        p.menu.start = 0;
         p.menu.items = vec![
             Suggestion::new("@src/")
                 .label("src/")
@@ -993,13 +1151,13 @@ mod tests {
                 .label("main.rs")
                 .detail("src/"),
         ];
-        // Under the `@` (column 2): the selection reversed with its matched `s`
-        // bold, the next row's folder dimmed.
+        // Under the `@` (column 2): open query underlined cyan, selection
+        // reverse with `›` and matched `s` bold, next row's folder dimmed.
         assert_eq!(
             frame(&mut p, &mut line, Repaint::Full),
-            "\x1b[?25l\r\x1b[J> @s\
-             \r\n  \x1b[7m \x1b[1ms\x1b[22mrc/ \x1b[0m\
-             \r\n   main.rs  \x1b[2msrc/\x1b[22m\x1b[0m\
+            "\x1b[?25l\r\x1b[J> \x1b[4;36m@s\x1b[0m\
+             \r\n  \x1b[7m› \x1b[1ms\x1b[0m\x1b[7mrc/ \x1b[0m\
+             \r\n    main.rs  \x1b[2msrc/\x1b[0m\
              \x1b[2A\x1b[5G\x1b[?25h"
         );
         // The cursor is back on the input row: the next frame climbs nothing.
@@ -1009,8 +1167,8 @@ mod tests {
         assert!(!f.contains("src/"), "final frame has no suggestions: {f:?}");
         // Short terminal: suggestion rows leave at least one input row, and a
         // scrolling list shows where the selection is.
-        let mut p = session("> ", None, 8, Caps::PLAIN, 20);
-        p.begin("> ", Caps::PLAIN, (20, 2));
+        let mut p = session("> ", None, 8, STYLED, 20);
+        p.begin("> ", STYLED, (20, 2));
         p.menu.items = ["a", "b", "c"].map(Suggestion::new).to_vec();
         let f = frame(&mut p, &mut line, Repaint::Full);
         assert_eq!(
@@ -1022,6 +1180,43 @@ mod tests {
     }
 
     #[test]
+    fn suggestions_sit_under_cursor_mid_multiline() {
+        // Mentions on a middle row hide later rows while the list is open, so
+        // the popup stays under the `@` instead of under the last line.
+        let mut p = painter("> ", 40);
+        let text = "alpha\nsee @s\nomega";
+        let at = text.find('@').unwrap();
+        let mut line = LineBuf::new(text, at + 2);
+        p.menu.start = at;
+        p.menu.items = vec![
+            Suggestion::new("@src/")
+                .label("src/")
+                .marks(vec![0], vec![]),
+        ];
+        let f = frame(&mut p, &mut line, Repaint::Full);
+        assert!(
+            f.contains("see \x1b[4;36m@s\x1b[0m"),
+            "active query underlined: {f:?}"
+        );
+        assert!(
+            f.contains("\x1b[2m↓\x1b[0m"),
+            "rows below the mention stay hidden: {f:?}"
+        );
+        assert!(
+            !f.contains("omega"),
+            "later multiline rows wait until the list closes: {f:?}"
+        );
+        assert!(
+            f.contains("› \x1b[1ms\x1b[0m"),
+            "suggestion under the mention row: {f:?}"
+        );
+        p.menu.close();
+        let f = frame(&mut p, &mut line, Repaint::Full);
+        assert!(f.contains("omega"), "full buffer returns: {f:?}");
+        assert!(!f.contains('›'), "list gone: {f:?}");
+    }
+
+    #[test]
     fn tokens_paint_as_labels_and_map_offsets() {
         let text = "see @src/deep/main.rs ok";
         let mut line = LineBuf::new(text, text.len());
@@ -1029,7 +1224,7 @@ mod tests {
         let mut p = painter("> ", 80);
         let f = frame(&mut p, &mut line, Repaint::Full);
         assert!(
-            f.contains("see \x1b[36m@main.rs\x1b[0m ok\x1b[18G"),
+            f.contains("see \x1b[1;36m@main.rs\x1b[0m ok\x1b[18G"),
             "{f:?}"
         );
         assert_eq!(
@@ -1069,24 +1264,25 @@ mod tests {
 
     #[test]
     fn marked_text_trims_and_bolds() {
+        let s = Style::ON;
         let mut f = String::new();
-        assert_eq!(push_tail(&mut f, "very/long/folder/", &[], 8), 8);
+        assert_eq!(push_tail(&mut f, "very/long/folder/", &[], 8, s, s.dim), 8);
         assert_eq!(f, "…folder/", "the nearest folders kept");
         f.clear();
-        assert_eq!(push_marked(&mut f, "main.rs", [0, 3], 4, ""), 4);
+        assert_eq!(push_marked(&mut f, "main.rs", [0, 3], 4, s, ""), 4);
         assert_eq!(
-            f, "\x1b[1mm\x1b[22mai\x1b[1mn\x1b[22m",
+            f, "\x1b[1mm\x1b[0mai\x1b[1mn\x1b[0m",
             "clipped at the room"
         );
         f.clear();
         assert_eq!(
-            push_marked(&mut f, "a\tb", [], 10, ""),
+            push_marked(&mut f, "a\tb", [], 10, s, ""),
             6,
             "tab shown as spaces"
         );
         f.clear();
         assert_eq!(
-            push_tail(&mut f, "ab/", &[], 8),
+            push_tail(&mut f, "ab/", &[], 8, s, s.dim),
             3,
             "short folders untouched"
         );
@@ -1095,7 +1291,7 @@ mod tests {
 
     #[test]
     fn placeholder_fits_and_cursor_stays_at_prompt() {
-        let mut p = session("> ", Some("message"), 8, Caps::PLAIN, 6);
+        let mut p = session("> ", Some("message"), 8, STYLED, 6);
         let mut line = LineBuf::default();
         // 6 cols - 2 prompt - 1 spare = 3 visible placeholder cols.
         assert_eq!(
@@ -1108,7 +1304,7 @@ mod tests {
 
     #[test]
     fn window_scrolls_by_screen_rows() {
-        let mut p = session("> ", None, 3, Caps::PLAIN, 80);
+        let mut p = session("> ", None, 3, STYLED, 80);
         let text = "0\n1\n2\n3\n4\n5\n6\n7\n8\n9";
         let at = |c: char| text.find(c).expect("digit in text");
         let mut line = LineBuf::new(text, at('7'));
@@ -1128,7 +1324,7 @@ mod tests {
         // A wrapped row eats budget: at width 4 the long row needs 4 screen rows
         // (3 full + the empty one after the margin); only its tail fits.
         let text = "0\n1234567890\n2";
-        let mut p = session("> ", None, 3, Caps::PLAIN, 4);
+        let mut p = session("> ", None, 3, STYLED, 4);
         let mut line = LineBuf::new(text, text.len());
         let f = frame(&mut p, &mut line, Repaint::Full);
         assert_eq!(p.shown, Some((3, 6)));
@@ -1142,7 +1338,7 @@ mod tests {
     fn row_taller_than_budget_is_clipped() {
         // 2 + 30 cols at width 10 = 4 screen rows; budget 2.
         let body = "abcdefghijklmnopqrstuvwxyz0123";
-        let mut p = session("> ", None, 2, Caps::PLAIN, 10);
+        let mut p = session("> ", None, 2, STYLED, 10);
         let mut line = LineBuf::new(body, body.len());
         let f = frame(&mut p, &mut line, Repaint::Full);
         assert_eq!(p.shown, Some((2, 4)));
