@@ -206,7 +206,8 @@ fn clear_state(s: u32, ev: ReadyEvent) -> Option<u32> {
 /// the OS is done with it. Access it through `AsFd` or `AsRawFd` on POSIX
 /// and `AsSocket` or `AsRawSocket` on Windows. Each direction has its own
 /// waiter, so separate tasks can wait for [`Interest::READABLE`] and
-/// [`Interest::WRITABLE`].
+/// [`Interest::WRITABLE`]; one waiter per direction (a second one replaces
+/// the first's waker, and a waiter for both occupies both).
 #[derive(Debug)]
 pub struct Registration {
     ready: Arc<RegReady>,
@@ -247,11 +248,9 @@ impl Registration {
         cx: &mut Context<'_>,
         interest: Interest,
     ) -> Poll<io::Result<ReadyEvent>> {
-        if !self.interest.contains(interest) || interest.0 == 0 {
-            return Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "interest outside the registration's interest",
-            )));
+        if !self.interest.contains(interest) {
+            // A caller bug, reported without allocating a message.
+            return Poll::Ready(Err(io::ErrorKind::InvalidInput.into()));
         }
         if let Poll::Ready(ev) = self.ready.poll(cx, interest) {
             return Poll::Ready(Ok(ev));
@@ -271,6 +270,11 @@ impl Registration {
     }
 
     /// Run `op` when ready; on `WouldBlock`, clear readiness and wait again.
+    ///
+    /// `op` must not block (the object is nonblocking), and `interest` should
+    /// be the one direction `op` performs: a `WouldBlock` clears every
+    /// direction of the snapshot, and an edge-triggered backend reports a
+    /// cleared one again only on its next edge.
     ///
     /// # Errors
     /// `op`'s error, or a failed re-arm.
