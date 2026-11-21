@@ -68,7 +68,7 @@ impl ReadyEvent {
     /// Readable, or an error / hang-up (which report both directions).
     #[must_use]
     #[inline]
-    pub const fn is_readable(&self) -> bool {
+    pub const fn is_readable(self) -> bool {
         self.ready.0 & Ready::READABLE.0 != 0
     }
 }
