@@ -24,10 +24,9 @@
 //! may start a stand-in so a task blocking on its own child cannot deadlock.
 //!
 //! Cancellation: [`JoinHandle::abort`] sets the `ABORT` bit and wakes the
-//! task through its own scheduler; the next claim or re-poll sees the bit and
-//! completes the task as cancelled. Free unless used. On a live runtime the
-//! future drops on a worker; on a closed one, on whichever thread woke or
-//! aborted it (closed lanes queue nothing).
+//! task through its own scheduler, so the future always drops where it is
+//! polled; the next claim or re-poll sees
+//! the bit and completes the task as cancelled. Free unless used.
 
 use std::any::Any;
 use std::cell::{self, UnsafeCell};
@@ -133,7 +132,20 @@ use state::{ABORT, COMPLETE, JOIN, RUNNING, SCHEDULED, WAITER, phase};
 /// if `f` panicked.
 #[inline]
 pub(crate) fn contain<R>(f: impl FnOnce() -> R) -> Option<R> {
-    panic::catch_unwind(AssertUnwindSafe(f)).ok()
+    panic::catch_unwind(AssertUnwindSafe(f))
+        .map_err(discard)
+        .ok()
+}
+
+/// Drop a caught panic's payload inside a boundary of its own: a payload
+/// whose destructor panics again (`panic_any` of such a type) must not
+/// unwind out of [`contain`]. That second payload is leaked, not dropped,
+/// so no user code runs a third time.
+#[cold]
+fn discard(payload: Panic) {
+    if let Err(again) = panic::catch_unwind(AssertUnwindSafe(|| drop(payload))) {
+        mem::forget(again);
+    }
 }
 
 /// Where a task goes when it becomes runnable.
@@ -1235,6 +1247,18 @@ mod tests {
         assert_eq!(Arc::strong_count(&joiner), 1, "released with the handle");
         open(&g);
         q.run_all();
+    }
+
+    /// A panic whose payload panics again when dropped stays contained.
+    #[test]
+    fn contain_survives_a_panicking_payload() {
+        struct Bomb;
+        impl Drop for Bomb {
+            fn drop(&mut self) {
+                panic!("payload destructor panicked (expected by this test)");
+            }
+        }
+        assert!(contain(|| panic::panic_any(Bomb)).is_none(), "contained");
     }
 
     /// A panicking task resolves its `JoinHandle` by resuming the panic.
