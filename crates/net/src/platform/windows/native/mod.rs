@@ -696,8 +696,10 @@ pub(super) async fn read_head(
     continues: bool,
 ) -> Result<h1::ResponseHead, Failed> {
     let mut received = false;
+    let mut scanned = 0;
     loop {
-        if let Some(n) = h1::head_len(&conn.rx)? {
+        if let Some(n) = h1::head_len(&conn.rx, scanned)? {
+            scanned = 0;
             let bytes = conn.rx.split_to(n).freeze();
             let head = h1::parse_head(&bytes)?;
             // Interim responses (100 Continue, 103 Early Hints) are skipped.
@@ -710,6 +712,7 @@ pub(super) async fn read_head(
             }
             return Ok(head);
         }
+        scanned = h1::rescan_from(&conn.rx);
         match fill(conn, flow, timer).await {
             Ok(0) => {
                 return Err(Failed {

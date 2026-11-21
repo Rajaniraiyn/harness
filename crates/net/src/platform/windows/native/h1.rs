@@ -97,10 +97,13 @@ pub(crate) fn host_header(host: &str, port: u16, default_port: u16) -> String {
 
 /// Length of the response head at the front of `buf` (through the blank
 /// line), `None` if incomplete. Accepts CRLF and bare LF line ends.
+/// `scanned`: a prefix an earlier call found no blank line in (see
+/// [`rescan_from`]), so a head trickling in is scanned once, not once per
+/// read.
 ///
 /// # Errors
 /// No complete head within [`MAX_HEAD`] bytes.
-pub(crate) fn head_len(buf: &[u8]) -> Result<Option<usize>, NetError> {
+pub(crate) fn head_len(buf: &[u8], scanned: usize) -> Result<Option<usize>, NetError> {
     // Also when the whole head came in one read.
     let found = |end| {
         if end > MAX_HEAD {
@@ -109,7 +112,8 @@ pub(crate) fn head_len(buf: &[u8]) -> Result<Option<usize>, NetError> {
             Ok(Some(end))
         }
     };
-    for at in memchr::memchr_iter(b'\n', buf) {
+    let from = scanned.min(buf.len());
+    for at in memchr::memchr_iter(b'\n', &buf[from..]).map(|i| from + i) {
         // Blank line: "\n\n" or "\n\r\n".
         match buf[at + 1..] {
             [b'\n', ..] => return found(at + 2),
@@ -122,6 +126,12 @@ pub(crate) fn head_len(buf: &[u8]) -> Result<Option<usize>, NetError> {
     } else {
         Ok(None)
     }
+}
+
+/// Where the next [`head_len`] of `buf`, grown, may start: a blank line
+/// spans at most three bytes, so a `\n` in the last two may still begin one.
+pub(crate) fn rescan_from(buf: &[u8]) -> usize {
+    buf.len().saturating_sub(2)
 }
 
 /// A parsed response head.
@@ -532,7 +542,7 @@ mod tests {
 
     fn head(s: &str) -> Result<ResponseHead, NetError> {
         let b = Bytes::copy_from_slice(s.as_bytes());
-        let n = head_len(&b)?.expect("complete");
+        let n = head_len(&b, 0)?.expect("complete");
         parse_head(&b.slice(..n))
     }
 
@@ -559,15 +569,34 @@ mod tests {
         ] {
             assert!(head(bad).is_err(), "{bad:?}");
         }
-        assert_eq!(head_len(b"HTTP/1.1 200 OK\r\nA: b\r\n").expect("ok"), None);
-        assert_eq!(head_len(b"HTTP/1.1 200 OK\r\n\r").expect("ok"), None);
-        assert!(head_len(&vec![b'a'; MAX_HEAD + 1]).is_err());
+        assert_eq!(head_len(b"HTTP/1.1 200 OK\r\nA: b\r\n", 0).expect("ok"), None);
+        assert_eq!(head_len(b"HTTP/1.1 200 OK\r\n\r", 0).expect("ok"), None);
+        assert!(head_len(&vec![b'a'; MAX_HEAD + 1], 0).is_err());
         let mut whole = b"HTTP/1.1 200 OK\r\nx: ".to_vec();
         whole.resize(MAX_HEAD, b'a');
         whole.extend_from_slice(b"\r\n\r\n");
-        assert!(head_len(&whole).is_err(), "too large, though complete");
+        assert!(head_len(&whole, 0).is_err(), "too large, though complete");
         whole.drain(20..30);
-        assert_eq!(head_len(&whole).expect("fits"), Some(MAX_HEAD - 6));
+        assert_eq!(head_len(&whole, 0).expect("fits"), Some(MAX_HEAD - 6));
+        // Fed a byte at a time, scanning only what is new: the same answer.
+        for text in [
+            "HTTP/1.1 200 OK\r\nA: b\r\n\r\nbody",
+            "HTTP/1.0 204\n\nx",
+            "HTTP/1.1 200 OK\n\r\n",
+        ] {
+            let whole = head_len(text.as_bytes(), 0).expect("ok");
+            let mut scanned = 0;
+            let mut found = None;
+            for end in 1..=text.len() {
+                let part = &text.as_bytes()[..end];
+                if let Some(n) = head_len(part, scanned).expect("ok") {
+                    found = Some(n);
+                    break;
+                }
+                scanned = rescan_from(part);
+            }
+            assert_eq!(found, whole, "{text:?}");
+        }
     }
 
     #[test]
@@ -713,7 +742,7 @@ mod tests {
                 .collect();
             let _ = decode_all(Framing::Chunked, &input, || (rnd() % 7) as usize);
             let b = Bytes::from(input);
-            if let Ok(Some(n)) = head_len(&b) {
+            if let Ok(Some(n)) = head_len(&b, 0) {
                 let _ = parse_head(&b.slice(..n));
             }
         }
@@ -769,7 +798,7 @@ mod verify {
     #[kani::unwind(10)]
     fn head_len_in_bounds() {
         let input: [u8; 8] = kani::any();
-        if let Ok(Some(n)) = head_len(&input) {
+        if let Ok(Some(n)) = head_len(&input, 0) {
             assert!(n <= input.len());
         }
     }
