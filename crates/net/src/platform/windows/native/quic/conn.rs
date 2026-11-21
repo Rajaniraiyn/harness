@@ -1674,7 +1674,9 @@ impl Conn {
                     sp.crypto_rx.consume(used);
                 }
                 Err(e) => {
-                    self.fail(Closed::Tls(e.to_string()), 0x100 + 80, false);
+                    // The TLS alert, else internal_error (80).
+                    let code = 0x100 + self.tls.alert().map_or(80, u64::from);
+                    self.fail(Closed::Tls(e.to_string()), code, false);
                     return;
                 }
             }

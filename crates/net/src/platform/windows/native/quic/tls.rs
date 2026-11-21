@@ -35,6 +35,12 @@ const CLIENT_HELLO: u16 = 1;
 const ENCRYPTED_EXTENSIONS: u16 = 8;
 /// One `SEC_TRAFFIC_SECRETS` with room for a 64-byte secret.
 const SECRET_BUF: usize = size_of::<id::SEC_TRAFFIC_SECRETS>() + 64;
+/// Where a slot's secret bytes start.
+const SECRET_AT: usize = std::mem::offset_of!(id::SEC_TRAFFIC_SECRETS, TrafficSecret);
+const _: () = assert!(
+    SECRET_BUF.is_multiple_of(align_of::<id::SEC_TRAFFIC_SECRETS>()) && SECRET_AT + 48 <= SECRET_BUF,
+    "every slot aligned for the struct, room for a 48-byte secret"
+);
 /// Secrets one call may return (handshake + application, both directions).
 const SECRETS: usize = 4;
 
@@ -205,6 +211,9 @@ pub(crate) struct Tls {
     /// `EncryptedExtensions` back and hand the extension out on a later
     /// call with less input, so that call's input does not bound it.
     fed: usize,
+    /// The TLS alert `SChannel` raised, which the connection close carries
+    /// (`CRYPTO_ERROR` 0x100 + alert, RFC 9001 §4.8).
+    alert: Option<u8>,
 }
 
 // SAFETY: an SSPI context may move between threads; one owner uses it at a time.
@@ -273,12 +282,18 @@ impl Tls {
             read: Level::Handshake,
             complete: false,
             fed: 0,
+            alert: None,
         }
     }
 
     /// The server's transport parameters (after `EncryptedExtensions`).
     pub(crate) fn peer_transport_params(&self) -> Option<&[u8]> {
         self.peer_tp.as_deref()
+    }
+
+    /// The alert of the failure [`Self::feed`] returned, if TLS raised one.
+    pub(crate) fn alert(&self) -> Option<u8> {
+        self.alert
     }
 
     pub(crate) fn is_complete(&self) -> bool {
@@ -308,10 +323,18 @@ impl Tls {
             let (s, extra) = self.step(Some(&mut input), p)?;
             match s {
                 SEC_E_INCOMPLETE_MESSAGE => break,
-                SEC_I_GENERIC_EXTENSION_RECEIVED => {} // re-run on the same bytes
+                // Re-run on the same bytes, now without the subscription.
+                SEC_I_GENERIC_EXTENSION_RECEIVED if self.peer_tp.is_some() => {}
+                SEC_I_GENERIC_EXTENSION_RECEIVED => {
+                    return Err(NetError::Tls("QUIC: unreadable transport parameters".into()));
+                }
                 SEC_E_OK | SEC_I_CONTINUE_NEEDED | SEC_I_CONTINUE_NEEDED_MESSAGE_OK => {
-                    used += input.len() - extra;
-                    self.fed += input.len() - extra;
+                    let n = input.len().saturating_sub(extra);
+                    if n == 0 {
+                        break; // nothing taken: the same call again would loop
+                    }
+                    used += n;
+                    self.fed += n;
                 }
                 other => return Err(tls_error("InitializeSecurityContextW(QUIC)", other)),
             }
@@ -406,7 +429,7 @@ impl Tls {
         let sec_base = secrets.as_mut_ptr().cast::<u8>();
         for i in 0..SECRETS {
             // SAFETY: inside `secrets` (SECRETS * SECRET_BUF bytes, 8-aligned
-            // base; SECRET_BUF keeps each slot 2-aligned as the struct needs).
+            // base; SECRET_BUF keeps each slot aligned as the struct needs).
             let at = unsafe { sec_base.add(i * SECRET_BUF) };
             outs.push(buf(id::SECBUFFER_TRAFFIC_SECRETS, at, SECRET_BUF));
         }
@@ -438,6 +461,7 @@ impl Tls {
             )
         };
         if outs[1].cbBuffer >= 2 && outs[1].BufferType == id::SECBUFFER_ALERT {
+            self.alert = Some(alert[1]);
             return Err(NetError::Tls(format!("QUIC TLS alert {}", alert[1])));
         }
         match s {
@@ -481,7 +505,7 @@ impl Tls {
             if o.BufferType != id::SECBUFFER_TRAFFIC_SECRETS {
                 continue;
             }
-            // SAFETY: SChannel wrote a SEC_TRAFFIC_SECRETS into this slot.
+            // SAFETY: SChannel wrote a SEC_TRAFFIC_SECRETS into this aligned slot.
             let t = unsafe { &*o.pvBuffer.cast::<id::SEC_TRAFFIC_SECRETS>() };
             if t.TrafficSecretType == id::SecTrafficSecret_None {
                 continue;
@@ -489,9 +513,16 @@ impl Tls {
             let suite = suite_of(t)?;
             let len = usize::from(t.TrafficSecretSize);
             let mut bytes = [0u8; 48];
-            // SAFETY: the secret's bytes follow the struct inside the slot.
-            let src = unsafe { std::slice::from_raw_parts(t.TrafficSecret.as_ptr(), len.min(48)) };
-            bytes[..src.len()].copy_from_slice(src);
+            if len > bytes.len() {
+                return Err(NetError::Tls(format!("QUIC: {len}-byte traffic secret")));
+            }
+            let at = o.pvBuffer.cast::<u8>().cast_const().wrapping_add(SECRET_AT);
+            // SAFETY: the secret's bytes follow the struct's head inside the
+            // slot (its declared one-byte array is their first), read through
+            // the slot's pointer, not that array's: `SECRET_AT + 48 <=
+            // SECRET_BUF`.
+            let src = unsafe { std::slice::from_raw_parts(at, len) };
+            bytes[..len].copy_from_slice(src);
             let write = t.TrafficSecretType == id::SecTrafficSecret_Client;
             let level = if write {
                 let l = if self.write == Level::Initial {
