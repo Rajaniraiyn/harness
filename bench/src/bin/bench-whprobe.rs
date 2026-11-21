@@ -670,6 +670,11 @@ mod imp {
         let authority = base.split_once("://").expect("url").1;
         let (host, port) = authority.rsplit_once(':').expect("host:port");
         let (host, port) = (wide(host), port.parse::<u16>().expect("port"));
+        // `workers=N`: WORKER_THREAD_COUNT, process-global, on the NULL handle
+        // before any session.
+        if let Some(v) = val(opts, "workers") {
+            println!("workers={v} set {}", set_u32(null_mut(), wh::WINHTTP_OPTION_WORKER_THREAD_COUNT, v));
+        }
         // `autoproxy`: the system's proxy settings (the default build of `net`).
         let access = if has(opts, "autoproxy") {
             wh::WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY
