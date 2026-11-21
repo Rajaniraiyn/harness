@@ -355,24 +355,32 @@ impl Driver {
     }
 
     /// Cancel the alarm if no sleep is left (the last one was dropped).
+    fn disarm_if_idle(&self) {
+        if self.occupied.load(Ordering::SeqCst) == 0 {
+            self.disarm();
+        }
+    }
+
+    /// [`disarm_if_idle`](Self::disarm_if_idle) past its first check.
     ///
     /// Races: an insert sets its shard bit before reading `armed` (both
     /// `SeqCst`). If this check sees no bit after storing `u64::MAX`, any
     /// later insert sees `u64::MAX` and arms after the disarm (`arming`
-    /// serializes them); if it sees one, the alarm is left pending and its
-    /// expiry re-arms for the entries as usual.
-    fn disarm_if_idle(&self) {
-        if self.occupied.load(Ordering::SeqCst) != 0 {
-            return;
-        }
+    /// serializes them). If it sees one, the alarm stays pending, and so
+    /// does its bound: that insert may have read the old bound and rightly
+    /// skipped arming, and a later one that saw `u64::MAX` would replace the
+    /// pending alarm with its own, later expiry. `fire` resets `armed` under
+    /// `arming` too, so the restored bound is still the pending alarm's.
+    fn disarm(&self) {
         let _arming = self.arming.lock().expect("rt: timer lock poisoned");
-        if self.armed.load(Ordering::SeqCst) == u64::MAX {
+        let bound = self.armed.load(Ordering::SeqCst);
+        if bound == u64::MAX {
             return; // never armed, already fired, or already disarmed
         }
         self.armed.store(u64::MAX, Ordering::SeqCst);
-        if self.occupied.load(Ordering::SeqCst) == 0
-            && let Some(alarm) = self.alarm.get()
-        {
+        if self.occupied.load(Ordering::SeqCst) != 0 {
+            self.armed.store(bound, Ordering::SeqCst);
+        } else if let Some(alarm) = self.alarm.get() {
             alarm.disarm();
         }
     }
@@ -384,7 +392,12 @@ impl Driver {
     /// scanned. An insert sets the bit before checking `armed` (`SeqCst`),
     /// so if this scan misses the insert it can arm the alarm itself.
     pub(crate) fn fire(&'static self) {
-        self.armed.store(u64::MAX, Ordering::SeqCst);
+        // Under `arming`: a disarm that restores the bound it found must
+        // not resurrect this expired one.
+        {
+            let _arming = self.arming.lock().expect("rt: timer lock poisoned");
+            self.armed.store(u64::MAX, Ordering::SeqCst);
+        }
         let now = Instant::now();
         let mut first = None;
         let mut due = Vec::new();
@@ -755,6 +768,34 @@ mod tests {
             DRIVER.remove(0, key);
         });
         assert_eq!(EMPTIED.get(), 0, "scope closed");
+    }
+
+    /// A disarm that finds an insert came back keeps the pending alarm's
+    /// bound: a later insert must not replace that alarm with its own,
+    /// later expiry (postponing the insert that relied on the bound).
+    #[test]
+    #[cfg_attr(miri, ignore = "OS timers")]
+    fn a_raced_disarm_keeps_the_pending_bound() {
+        static DRIVER: Driver = Driver::new(Qos::Background);
+        let now = Instant::now();
+        let at = |s| now + Duration::from_secs(s);
+        let a = DRIVER.insert(0, None, at(60), now, Waker::noop());
+        let bound = DRIVER.armed.load(Ordering::SeqCst);
+        // The last sleep goes, and one at a later bound comes back before
+        // the (deferred) disarm runs: it skipped arming.
+        defer_disarm(|| DRIVER.remove(0, a));
+        let b = DRIVER.insert(0, None, at(61), now, Waker::noop());
+        DRIVER.disarm();
+        assert_eq!(DRIVER.armed.load(Ordering::SeqCst), bound, "bound kept");
+        let c = DRIVER.insert(0, None, at(120), now, Waker::noop());
+        assert_eq!(
+            DRIVER.armed.load(Ordering::SeqCst),
+            bound,
+            "a later sleep does not re-arm"
+        );
+        DRIVER.remove(0, b);
+        DRIVER.remove(0, c);
+        assert_eq!(DRIVER.armed.load(Ordering::SeqCst), u64::MAX, "disarmed");
     }
 
     #[test]
