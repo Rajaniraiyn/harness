@@ -259,7 +259,8 @@ impl Driver {
 
     /// Make the alarm fire by `deadline + leeway` (no-op if it already will).
     fn arm_by(&'static self, deadline: Instant, leeway: Duration) {
-        let latest = nanos(deadline.checked_add(leeway).unwrap_or(deadline));
+        let by = deadline.checked_add(leeway).unwrap_or(deadline);
+        let latest = nanos(by);
         if latest >= self.armed.load(Ordering::SeqCst) {
             return;
         }
@@ -270,10 +271,14 @@ impl Driver {
                 .alarm
                 .get_or_init(|| platform::OsTimer::new(self, self.qos));
             // Read the clock last: waiting for the lock or scanning shards
-            // must not push the expiry back.
+            // must not push the expiry back. Past the deadline, the window
+            // shrinks to what is left of it: elapsed slack is not granted
+            // again from now.
+            let now = Instant::now();
+            let start = deadline.max(now);
             alarm.arm(Arm {
-                delay: deadline.saturating_duration_since(Instant::now()),
-                leeway,
+                delay: start - now,
+                leeway: by.saturating_duration_since(start),
             });
         }
     }
