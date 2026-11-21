@@ -90,7 +90,7 @@ impl Request {
             http::header::CONTENT_TYPE,
             HeaderValue::from_static(Text::CONTENT_TYPE),
         );
-        self.body(value.into().into_bytes())
+        self.body(bytes::Bytes::from(value.into()))
     }
 
     /// `value` encoded with `codec` as the body, with the codec's

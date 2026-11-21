@@ -35,7 +35,7 @@ impl WsMessage {
     /// Text frame.
     #[inline]
     pub fn text(value: impl Into<Text>) -> Self {
-        Self::Text(value.into().into_bytes())
+        Self::Text(Bytes::from(value.into()))
     }
 
     /// Binary frame.

@@ -43,15 +43,16 @@ const GUID: &[u8] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
 // ——————————————————————————————— pure framing ———————————————————————————————
 
-/// Frame opcodes (RFC 6455 §5.2).
+/// Frame opcodes (RFC 6455 §5.2), as their wire values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
 pub(crate) enum Op {
-    Continuation,
-    Text,
-    Binary,
-    Close,
-    Ping,
-    Pong,
+    Continuation = 0,
+    Text = 1,
+    Binary = 2,
+    Close = 8,
+    Ping = 9,
+    Pong = 10,
 }
 
 impl Op {
@@ -65,17 +66,6 @@ impl Op {
             10 => Self::Pong,
             _ => return None,
         })
-    }
-
-    fn bits(self) -> u8 {
-        match self {
-            Self::Continuation => 0,
-            Self::Text => 1,
-            Self::Binary => 2,
-            Self::Close => 8,
-            Self::Ping => 9,
-            Self::Pong => 10,
-        }
     }
 
     fn is_control(self) -> bool {
@@ -151,7 +141,7 @@ pub(crate) fn parse_head(b: &[u8]) -> Result<Option<FrameHead>, NetError> {
 
 /// Client frame header for a `len`-byte payload with `mask` (2–14 bytes).
 pub(crate) fn encode_head(op: Op, len: usize, mask: [u8; 4], out: &mut [u8; 14]) -> usize {
-    out[0] = 0x80 | op.bits();
+    out[0] = 0x80 | op as u8;
     let n = if len < 126 {
         out[1] = 0x80 | len as u8;
         2
