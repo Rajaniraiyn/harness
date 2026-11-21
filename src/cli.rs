@@ -160,22 +160,12 @@ fn root(p: &mut Parser) -> Result<Cli, Stop> {
 /// `help [SUBCOMMAND]`: that subcommand's page, or the root one.
 fn help(p: &mut Parser) -> Stop {
     const USAGE: &str = "Usage: harness help [SUBCOMMAND]";
-    let mut page = ROOT_HELP;
-    let mut named = false;
+    let mut page = None;
     loop {
         match p.next() {
-            Ok(None) => return Stop::Print(page),
-            Ok(Some(Arg::Value(v))) if !named => {
-                named = true;
-                page = match v.to_str() {
-                    Some("ping") => PING_HELP,
-                    Some("help") => ROOT_HELP,
-                    _ => {
-                        let v = v.to_string_lossy();
-                        return Stop::fail(format!("unrecognized subcommand '{v}'"), USAGE);
-                    }
-                };
-            }
+            Ok(None) => return Stop::Print(page.unwrap_or(ROOT_HELP)),
+            Ok(Some(Arg::Value(v))) if page.is_none() && v == "ping" => page = Some(PING_HELP),
+            Ok(Some(Arg::Value(v))) if page.is_none() && v == "help" => page = Some(ROOT_HELP),
             Ok(Some(other)) => return unexpected(&other, &[], USAGE),
             Err(e) => return Stop::fail(e.to_string(), USAGE),
         }
@@ -233,20 +223,17 @@ fn ping(p: &mut Parser) -> Result<Ping, Stop> {
             other => return Err(unexpected(&other, PING_LONGS, USAGE)),
         }
     }
-    let url = url.ok_or_else(|| {
-        Stop::fail(
-            "the following required arguments were not provided:\n  <URL>",
-            USAGE,
-        )
-    })?;
-    let url = url.trim();
-    if url
-        .split_once("://")
-        .map_or(url, |(_, rest)| rest)
-        .is_empty()
-    {
-        return Err(invalid("<URL>", url, &"expected a host", USAGE));
-    }
+    // A blank URL or a bare scheme names no host: as good as none.
+    let url = url
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| !u.is_empty() && !u.ends_with("://"))
+        .ok_or_else(|| {
+            Stop::fail(
+                "the following required arguments were not provided:\n  <URL>",
+                USAGE,
+            )
+        })?;
     ping.url = with_scheme(url);
     Ok(ping)
 }
