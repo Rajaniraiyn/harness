@@ -11,6 +11,11 @@
 //! servers (TLS 1.3 / 1.2-only / `KeyUpdate`-sending) and prints the key-export probes,
 //! in-memory seal/open throughput and end-to-end tables.
 
+#![expect(
+    clippy::fn_params_excessive_bools,
+    reason = "control harness: one flag per call site (TLS 1.3 only, close, decrypt into)"
+)]
+
 #[cfg(windows)]
 #[path = "../vendor/record_bcrypt.rs"]
 #[allow(
@@ -426,7 +431,7 @@ mod conn {
     /// `QueryContextAttributesW` into `out`.
     pub(crate) fn query<T>(ctx: &SecHandle, attr: SECPKG_ATTR, out: &mut T) -> i32 {
         // SAFETY: live context; `out` is the attribute's out-struct (caller's choice of T).
-        unsafe { QueryContextAttributesW(ctx, attr, (out as *mut T).cast()) }
+        unsafe { QueryContextAttributesW(ctx, attr, std::ptr::from_mut::<T>(out).cast()) }
     }
 
     /// Read raw bytes into memory until `until(all so far)`; keeps what `rx` held first.
@@ -498,9 +503,9 @@ mod conn {
 
         /// Stream-mode ISC loop over `rx`; also offers `SECBUFFER_TRAFFIC_SECRETS` outputs.
         fn handshake(&mut self) {
+            const W: usize = (size_of::<SEC_TRAFFIC_SECRETS>() + 64).div_ceil(4);
             let target: Vec<u16> = "127.0.0.1\0".encode_utf16().collect();
             let mut first = self.ctx.dwLower == 0 && self.ctx.dwUpper == 0;
-            const W: usize = (size_of::<SEC_TRAFFIC_SECRETS>() + 64).div_ceil(4);
             let mut slots = [[0u32; W]; 4];
             loop {
                 let pending = self.rx.pending();
@@ -1224,11 +1229,11 @@ mod lab {
                     get(&mut *c, "/small", false);
                 }
             });
-            put("tls_seq | ops_s".into(), i, n as f64 / wall.as_secs_f64());
+            put("tls_seq | ops_s".into(), i, f64::from(n) / wall.as_secs_f64());
             put(
                 "tls_seq | client kcycles/op".into(),
                 i,
-                cpu as f64 / 1e3 / n as f64,
+                cpu as f64 / 1e3 / f64::from(n),
             );
             // handshake: 200 fresh connections (cred reused: resumption allowed).
             let n = 200;
