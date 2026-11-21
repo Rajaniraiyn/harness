@@ -330,6 +330,8 @@ resolved.
 
 WinHTTP = `net` default build (WinHTTP for h1 / h2 / h3); Winsock = `net`
 with `winsock-transport` (own h1 / h2 over SChannel, own QUIC + HTTP/3).
+Winsock h3 uploads, h1 / h2 handshake tails and the h2 cold start changed
+since: see [the follow-up round](#winsock-follow-up-round-2026-11-21-later-targets-1-3-and-6).
 
 | scenario | metric | WinHTTP h1 | WinHTTP h2 | WinHTTP h3 | Winsock h1 | Winsock h2 | Winsock h3 |
 |---|---|---:|---:|---:|---:|---:|---:|
@@ -582,6 +584,95 @@ cycles/op on one connection each (plus ~150k vs ~10k/op in the System
 process: `kcycles_op`), sequential 346k vs 124k, handshake p50 10.7 vs
 4.0 ms, cold 49.5 vs 13.5 ms. The earlier 5 MB/s h3 upload was the
 benchmark server's 64 KiB UDP receive buffer (330de93), not WinHTTP.
+
+### Winsock follow-up round (2026-11-21, later): targets 1-3 and 6
+
+Paired runs, `bench-net-proto-winsock` from the round's commits against the
+same binary from main before it, 7 runs (`BENCH_BASE` twin), Winsock columns
+only, same server binary for both sides. Ratio = cand / base of medians;
+± = the paired `resolves` (2 SE). These replace the Winsock cells of the
+matrix above for the rows they name.
+
+| scenario | metric | Winsock before | after | ratio |
+|---|---|---:|---:|---:|
+| up10m h3 | cycles/op | 122M | **39.6M** | 0.325 ±4% |
+| | peak commit KB | 35,216 | **13,160** | 0.374 ±3% |
+| | private KB | 13,408 | 11,692 | 0.87 ±7% |
+| | cswitch/op | 573 | 453 | 0.79 ±24% ~ |
+| up1m h3 | cycles/op | 13.8M | **4.90M** | 0.356 ±32% |
+| | MB/s | 171 | 217 | 1.26 ±24% |
+| | p50 µs | 5,595 | 4,663 | 0.83 ±17% |
+| | peak commit KB | 15,024 | 13,152 | 0.875 ±8% |
+| handshake h1 | p99 µs | 25,872 | **5,655** | 0.22 ±36% |
+| handshake h2 | p99 µs | 27,249 | **6,630** | 0.24 ±5% |
+| conc h2 | TCP connections | 14 (31 in the matrix) | **1** | 0.07 |
+| | private KB | 11,776 | 10,952 | 0.93 ±5% |
+| | cycles/op | 95.5k | 90.9k | 0.95 ±11% ~ |
+| seq, burst, big, sse, cold (h1 / h2 / h3) | all | | | `~` |
+
+h3 upload throughput in that run was still capped by the server: its UDP
+sockets had the 64 KiB default receive buffer (fixed in `e56f5b4`). With
+8 MiB buffers and 16 / 32 MiB quinn windows the same client uploads 10 MiB
+at 280 MB/s (5 runs, ±32%) and single probes reach 620-720 MB/s at
+31-40M cycles; WinHTTP-matrix figures for h3 uploads predate both fixes.
+
+What changed, one commit each:
+
+- **Send queue holds the caller's `Bytes`** (`quic/conn.rs` `TxQueue`): a
+  request body is queued as the caller's buffer behind its HEADERS frame,
+  copied only into packets; acknowledged prefixes drop or trim front
+  buffers. The two copies (frame `Vec`, then a doubling `VecDeque<u8>`)
+  were the 34 MB peak.
+- **UDP send offload** (`quic/udp.rs`, `h3.rs` `send_all`): where
+  `UDP_SEND_MSG_SIZE` is readable on the socket, each run of equal-size
+  datagrams of a flush (and one shorter one closing it), up to 65,000
+  bytes, is one `WSASendMsg` with the segment size as control data; else,
+  or if a send refuses it, one send per datagram. A WPR profile of the
+  upload afterwards: AEAD ~2% of samples, the send syscall (which on
+  loopback includes the receiver's path) most of the rest; the client
+  mostly waits. A cap of 16 segments per send left the loss count
+  unchanged (34-82 vs 33-56 loss events per 10 x 10 MiB) and was not kept:
+  the losses were the server's 64 KiB receive buffer, not burst size.
+- **h2 dial coalescing** (`native/pool.rs`): until an origin is known to
+  answer HTTP/1.1, its first h2-offering dial holds the claim and the
+  requests behind it wait for its ALPN answer; HTTP/1.1 marks the origin
+  so every request (now and later) dials its own.
+- **TCP connect tail** (`native/tcp.rs`): the connect's
+  `getsockopt(SO_ERROR)` blocked 11-25 ms in 1-8% of fresh loopback
+  connects (400-connect probe: readiness after 2-20 µs, `select` and
+  `WSAPoll` writable at once, then `SO_ERROR` 15 ms; raw .NET
+  connects to the same server: p99 0.14 ms). The connect now waits on both
+  directions: writable alone is success; a failure's error notification
+  marks both, so only then is `SO_ERROR` read. Probe p99 20.2 -> 0.24 ms,
+  connects over 5 ms 32 -> 1 of 400; the first send after it is fast.
+- **HyStart++** (`quic/hystart.rs`, RFC 9406): slow start ends on a growing
+  round trip (CSS for 5 rounds, then congestion avoidance) instead of only
+  on loss. Loopback up1m / up10m / big / conc / loss_* within noise
+  (A/A twin floors: conc ±4%, up1m ±14%, up10m ±11-26%, big ±15%,
+  loss_big ±7%); over the new `delay` front (20 ms RTT, 100 MB/s, 10 ms
+  tail-drop queue) delay_up10m 31 -> 33 MB/s and delay_big 23 MB/s both
+  ways, not resolved: that relay releases ACKs in batches (its threads wake
+  per datagram), so a window's worth arrives at once and overflows the
+  queue whatever slow start does. Kept on its unit tests and no regression.
+
+Size (harness.exe, release, stable, against main 5fe8fd7+): default
+509,440 B, unchanged; `--features winsock` 874,496 -> 877,056 B (+2,560:
+send offload, the send queue, HyStart++, the connect change).
+
+Not done this round, with what was measured:
+
+- **h2 download window (target 4)**: unpinned probes of `big` over h2 run
+  at 880-905 MB/s, 26-27M cycles, 512-614 cswitch/op, while the bench (its
+  children on the fastest core class) measures 180-200 MB/s and ~1,850
+  cswitch: the gap is the consumer / driver hand-off under core
+  restriction, not the window (unchanged here).
+- **h3 SSE (target 5)**: 272 vs 191 cycles/event (h2) in this run; the
+  profile at the default scale held too few samples. Open.
+- **100-continue**: still one wait per intranet origin at the 100 ms floor
+  (`EXPECT_FLOOR`, loopback counts as intranet); the floor guards
+  http.sys resetting a body that races its challenge. Open.
+- **LiteSpeed**: the live interop's 1 MiB POST to `www.litespeedtech.com`
+  over h3 times out with and without send offload (GET is fine). Open.
 
 ## startup & size
 
