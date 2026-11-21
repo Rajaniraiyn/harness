@@ -16,9 +16,40 @@ use super::super::tcp::{last_error, sockaddr, startup};
 /// `SIO_UDP_CONNRESET` (`_WSAIOW(IOC_VENDOR, 12)`).
 const SIO_UDP_CONNRESET: u32 = 0x9800_000C;
 
+const _: () = assert!(size_of::<ws::CMSGHDR>() == 16, "the control-buffer layout `try_recv` reads");
+
+/// Largest receive the stack may coalesce (URO) into one buffer.
+pub(crate) const MAX_COALESCED: usize = 65_000;
+
 #[derive(Debug)]
 pub(crate) struct Udp {
     reg: Registration,
+    /// Receive offload is on: receives go through `WSARecvMsg`, which
+    /// reports the segment size of a coalesced batch.
+    recvmsg: ws::LPFN_WSARECVMSG,
+}
+
+/// `WSARecvMsg`, an extension function: looked up through a socket.
+fn recvmsg_fn(s: ws::SOCKET) -> ws::LPFN_WSARECVMSG {
+    let guid = ws::WSAID_WSARECVMSG;
+    let mut f: ws::LPFN_WSARECVMSG = None;
+    let mut n = 0u32;
+    // SAFETY: the documented extension-function lookup; `f` is a function
+    // pointer slot of the size passed.
+    let r = unsafe {
+        ws::WSAIoctl(
+            s,
+            ws::SIO_GET_EXTENSION_FUNCTION_POINTER,
+            (&raw const guid).cast(),
+            size_of_val(&guid) as u32,
+            (&raw mut f).cast(),
+            size_of_val(&f) as u32,
+            &raw mut n,
+            null_mut(),
+            None,
+        )
+    };
+    if r == 0 { f } else { None }
 }
 
 impl Udp {
@@ -85,26 +116,76 @@ impl Udp {
         if unsafe { ws::connect(raw, (&raw const sa).cast(), len) } != 0 {
             return Err(last_error());
         }
+        // UDP receive offload (Windows 11): the stack may hand a burst of
+        // equal-size datagrams from the peer over in one receive. Optional:
+        // without it (older Windows, or the option refused) one each.
+        let max = MAX_COALESCED as u32;
+        // SAFETY: valid socket; a 4-byte DWORD option.
+        let uro = unsafe {
+            ws::setsockopt(raw, ws::IPPROTO_UDP, ws::UDP_RECV_MAX_COALESCED_SIZE, (&raw const max).cast(), 4)
+        } == 0;
+        let recvmsg = if uro { recvmsg_fn(raw) } else { None };
         let reg = Registration::new(owned, Interest::READ_WRITE)?;
-        Ok(Self { reg })
+        Ok(Self { reg, recvmsg })
+    }
+
+    /// Receives may hold several datagrams ([`MAX_COALESCED`] bytes).
+    pub(crate) fn coalesces(&self) -> bool {
+        self.recvmsg.is_some()
     }
 
     fn raw(&self) -> ws::SOCKET {
         self.reg.as_raw_socket() as ws::SOCKET
     }
 
-    fn try_recv(&self, buf: &mut [u8]) -> io::Result<usize> {
-        // SAFETY: `buf` is writable for its length.
-        let n = unsafe { ws::recv(self.raw(), buf.as_mut_ptr(), buf.len() as i32, 0) };
-        if n == ws::SOCKET_ERROR {
-            Err(last_error())
-        } else {
-            Ok(n as usize)
+    /// (bytes, segment size): a coalesced receive is datagrams of the
+    /// segment size back to back, the last one possibly shorter.
+    fn try_recv(&self, buf: &mut [u8]) -> io::Result<(usize, usize)> {
+        let Some(recvmsg) = self.recvmsg else {
+            // SAFETY: `buf` is writable for its length.
+            let n = unsafe { ws::recv(self.raw(), buf.as_mut_ptr(), buf.len() as i32, 0) };
+            return if n == ws::SOCKET_ERROR {
+                Err(last_error())
+            } else {
+                Ok((n as usize, n as usize))
+            };
+        };
+        let mut data = ws::WSABUF {
+            len: buf.len() as u32,
+            buf: buf.as_mut_ptr(),
+        };
+        // One CMSGHDR (16 bytes) + its u32, 8-aligned.
+        let mut control = [0u64; 4];
+        let mut msg = ws::WSAMSG {
+            name: null_mut(),
+            namelen: 0,
+            lpBuffers: &raw mut data,
+            dwBufferCount: 1,
+            Control: ws::WSABUF {
+                len: size_of_val(&control) as u32,
+                buf: control.as_mut_ptr().cast(),
+            },
+            dwFlags: 0,
+        };
+        let mut n = 0u32;
+        // SAFETY: `msg` and the buffers it points at live across the call;
+        // non-overlapped, so it completes (or fails) before returning.
+        if unsafe { recvmsg(self.raw(), &raw mut msg, &raw mut n, null_mut(), None) } != 0 {
+            return Err(last_error());
         }
+        let n = n as usize;
+        // The control buffer as the stack wrote it (64-bit, little-endian):
+        // CMSGHDR { cmsg_len: usize, cmsg_level: i32, cmsg_type: i32 } in
+        // words 0-1, its u32 data at the next 8-aligned offset (word 2).
+        let (level, ty, value) = (control[1] as u32 as i32, (control[1] >> 32) as u32, control[2] as u32);
+        let coalesced = msg.Control.len >= 20 && level == ws::IPPROTO_UDP && ty == ws::UDP_COALESCED_INFO;
+        let seg = if coalesced && value > 0 { value as usize } else { n };
+        Ok((n, seg))
     }
 
-    /// The next datagram, or `Pending` (readiness armed) when none is queued.
-    pub(crate) fn poll_recv(&self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
+    /// The next datagram (or coalesced batch: bytes, segment size), or
+    /// `Pending` (readiness armed) when none is queued.
+    pub(crate) fn poll_recv(&self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<(usize, usize)>> {
         match self.try_recv(buf) {
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
             r => return Poll::Ready(r),

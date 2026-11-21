@@ -960,14 +960,20 @@ async fn drive(h3: Arc<H3Conn>) {
     // The peer sends at most the max_udp_payload we announce: a longer
     // datagram is cut and dropped.
     let max = super::params::MAX_UDP_PAYLOAD as usize;
-    let mut buf = vec![0u8; max];
+    let mut buf = vec![0u8; if h3.sock.coalesces() { super::udp::MAX_COALESCED } else { max }];
     poll_fn(|cx| {
         h3.driver.register(cx.waker());
         let mut s = h3.lock();
         // Receive everything queued.
         loop {
             match h3.sock.poll_recv(cx, &mut buf) {
-                Poll::Ready(Ok(n)) => s.conn.recv(&mut buf[..n], Instant::now()),
+                Poll::Ready(Ok((n, seg))) => {
+                    // A coalesced receive: datagrams of `seg` bytes.
+                    let now = Instant::now();
+                    for d in buf[..n].chunks_mut(seg.clamp(1, max)) {
+                        s.conn.recv(d, now);
+                    }
+                }
                 Poll::Ready(Err(e)) if e.raw_os_error() == Some(WSAEMSGSIZE) => {}
                 _ => break,
             }
