@@ -336,13 +336,21 @@ impl Attempt {
         })
     }
 
-    /// Writable = connected or failed; `SO_ERROR` tells which.
+    /// Writable alone = connected. A failed connect also reports readable
+    /// (an error notification marks both directions, and a client socket
+    /// that sent nothing has nothing to read otherwise), and only then is
+    /// `SO_ERROR` asked for the reason: on a fresh connection that call can
+    /// block for a scheduler tick (10-25 ms in 1-8% of loopback connects)
+    /// while the readiness says connected within microseconds.
     fn poll(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let ev = match self.sock.reg.poll_ready(cx, Interest::WRITABLE) {
+        let ev = match self.sock.reg.poll_ready(cx, Interest::READ_WRITE) {
             Poll::Ready(Ok(ev)) => ev,
             Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
             Poll::Pending => return Poll::Pending,
         };
+        if !ev.is_readable() {
+            return Poll::Ready(Ok(()));
+        }
         let mut err: i32 = 0;
         let mut len = size_of::<i32>() as i32;
         // SAFETY: valid socket; `err` / `len` are a 4-byte out-buffer.
@@ -361,8 +369,7 @@ impl Attempt {
         if err != 0 {
             return Poll::Ready(Err(io::Error::from_raw_os_error(err)));
         }
-        // Readiness stays set for the first send; nothing to clear.
-        let _ = ev;
+        // Readable and no error: the server spoke first. Connected.
         Poll::Ready(Ok(()))
     }
 }

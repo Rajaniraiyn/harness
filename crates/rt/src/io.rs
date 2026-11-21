@@ -64,6 +64,15 @@ pub struct ReadyEvent {
     tick: u32,
 }
 
+impl ReadyEvent {
+    /// Readable, or an error / hang-up (which report both directions).
+    #[must_use]
+    #[inline]
+    pub const fn is_readable(&self) -> bool {
+        self.ready.0 & Ready::READABLE.0 != 0
+    }
+}
+
 /// Ready bits (low 2) and armed bits (next 2) of the state word; tick above.
 const READY: u32 = 0b0011;
 const ARMED_SHIFT: u32 = 2;
