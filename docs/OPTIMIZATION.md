@@ -21,7 +21,12 @@ second process ran ~13% slower on `blocking` in every run); and the pairs
 table reports its resolution. Now, at 10 runs: spawn and pingpong resolve
 ±0.5%, blocking and timers ±8%, fanout ±17%. fanout is rt's own bimodality,
 not the bench's: within one process its rounds sit at ~850, ~1,100 or ~335
-cycles/op depending on how many consumers contend for the lane lock.
+cycles/op depending on how many consumers contend for the lane lock (see
+"The rt lanes" below). A later A/A run (same binary twice, 10 runs, other
+agents' builds on the machine) resolved spawn ±1.2%, pingpong ±3.4%, cpu
+±1.4%, blocking ±10%, timers ±14%, fanout ±23%; net seq ±4% (Winsock
+±1.6%), conc ±3–4%, TLS handshakes ±11–20%: re-run an A/A beside any
+paired run instead of trusting these.
 
 ## Lanes
 
@@ -252,6 +257,40 @@ sequential request than synchronous WinHTTP (205k vs 177k; 218k before the
 response (a `block_on` thread in the bench, the agent's main loop in the
 app): running the woken task inside the callback cannot remove it (measured,
 rejected above). See DECISIONS.md §3.
+
+### The rt lanes (Windows, 2026-11-21)
+
+Lane-lock contention, counted in a probe build (try-lock first, then time
+the wait; not committed). `fanout`, one process, 7.1M tasks: producer pushes
+7.1M (11% contended, 235 ms waiting), consumer relocks after a batch 1.07M
+(62% contended, 260 ms), 3.6 consumers draining on average over 6.6-task
+batches, and 165k consumer starts (`SubmitThreadpoolWork`), one per 43
+tasks: consumers outran the one producer, found the queue empty, retired,
+and the next push started another. The over-provisioned consumers fighting
+over crumbs were the cost, not the producer's lock.
+
+Late wakes: `examples/wake_latency.rs` times one event at a time. Idle
+machine, readiness → task poll through the lane and a `block_on` thread are
+within each other's spread (both p50 ~130 µs at a 3 ms gap from deep idle,
+p99 ~300 µs, a > 5 ms outlier in 0–0.3% of 3,000-event runs, varying from
+run to run with the rest of the machine). With another process spinning 16
+threads, the Thread Pool is the late hop: a bare work object's submit →
+callback p50 3.0–3.9 ms, > 5 ms in 35–43% of wakes; socket readiness → task
+poll p90 15 ms (38% > 5 ms), against p50 7 µs / worst 38 µs for a thread
+parked on a condition variable and a worst 2.3 ms for the `block_on` path.
+A pool worker is released without the wait-satisfaction priority boost a
+parked thread gets, so it waits out a quantum behind equal-priority work;
+a callback that raises its own thread to `ABOVE_NORMAL` is clean, and
+`TP_CALLBACK_PRIORITY_HIGH` cuts the p50 to 25 µs but keeps a 0.6–0.8%
+> 5 ms tail even unloaded. `SetThreadpoolThreadMinimum(1)` changed nothing
+(two pool threads served every event already: no thread creation involved).
+
+| Lever (rt lanes) | Effect | Where |
+|---|---|---|
+| The last consumer's cheap/heavy verdict lives in the queue (a fresh consumer batches at once), and a cheap async backlog the draining consumers take in their next batch asks for no extra consumer while one took a batch in the last 64 µs | fanout 1,352 → 1,042 cycles/op (0.77, runs 0.65–1.00, 12 runs), context switches/op halved; timers 0.89; spawn, pingpong, blocking, cpu flat | `queue.rs` `wants_consumer` |
+| Rejected: async lane on our own parked threads (the Linux lane: `Condvar` park, unpark per wake) | late-wake tail gone under load (readiness → poll worst 0.57 ms vs p90 15 ms), parity idle; but fanout ×2.95 cycles/op and ×3.3 peak RSS, timers ×1.86, Winsock seq ×1.17 and TLS seq ×1.23 cycles/op, 64-way ×1.45 (10 paired runs) | — |
+| Rejected: displaced spawns and in-turn wakes deferred into the thread's wake batch (one lock per 64 pushes) | producer locks 7.1M → 189k, but fanout unchanged (consumer relock contention rose to 750–980 ms waiting), spawn +13%, pingpong +11% (a batch scope per task) | — |
+| Rejected: `SetThreadpoolThreadMinimum(1)` on the async pool | late-wake tail unchanged | — |
 
 ### The Winsock stack
 
