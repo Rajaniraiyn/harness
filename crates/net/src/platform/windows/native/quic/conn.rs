@@ -39,6 +39,9 @@ pub(crate) const MAX_DATAGRAM: usize = 1200;
 /// The one larger size DPLPMTUD (RFC 9000 §14.3, RFC 8899) tries: a
 /// 1500-byte MTU less IPv6 + UDP headers, so it holds on either family.
 pub(crate) const PROBE_DATAGRAM: usize = 1452;
+/// Transport error for a key update out of turn or that cannot follow
+/// (RFC 9000 §20.1).
+const KEY_UPDATE_ERROR: u64 = 0x0e;
 const INITIAL_RTT: Duration = Duration::from_millis(333);
 const GRANULARITY: Duration = Duration::from_millis(1);
 const PACKET_THRESHOLD: u64 = 3;
@@ -854,10 +857,11 @@ impl Conn {
             let end = h.end;
             if h.version == 0 {
                 // Version Negotiation: we only speak v1. Only before any
-                // server packet, echoing our IDs, not listing v1 (§6.2).
+                // server packet, echoing our IDs (ours is empty), not
+                // listing v1 (§6.2).
                 let lists_v1 = h.token.as_chunks::<4>().0.contains(&packet::VERSION.to_be_bytes());
-                if self.state == State::Handshake
-                    && self.spaces[0].rx_largest.is_none()
+                if self.before_server_initial()
+                    && h.dcid.is_empty()
                     && h.scid == &self.original_dcid[..]
                     && !lists_v1
                 {
@@ -894,15 +898,23 @@ impl Conn {
         }
     }
 
+    /// No server Initial was ever accepted: the one state where Version
+    /// Negotiation and Retry may still act (the Initial space's own record
+    /// of that goes when its keys are dropped; the server's ID stays).
+    fn before_server_initial(&self) -> bool {
+        self.state == State::Handshake && self.server_scid.is_none()
+    }
+
     fn on_retry(&mut self, packet: &[u8]) {
         // Only one Retry, only before any server Initial.
-        if self.retry_scid.is_some() || self.spaces[0].rx_largest.is_some() {
+        if self.retry_scid.is_some() || !self.before_server_initial() {
             return;
         }
         let Some(h) = packet::parse_header(packet, 0) else {
             return;
         };
-        if h.token.len() <= TAG || !crypto::retry_valid(&self.original_dcid, packet) {
+        // A Retry must pick a new connection ID (RFC 9000 §17.2.5.2).
+        if h.token.len() <= TAG || h.scid == &self.original_dcid[..] || !crypto::retry_valid(&self.original_dcid, packet) {
             return;
         }
         let token = h.token[..h.token.len() - TAG].to_vec();
@@ -977,19 +989,22 @@ impl Conn {
         }
         if next_key.is_some() && !self.confirmed {
             // A key update before the handshake is confirmed (RFC 9001 §6.1).
-            self.fail(Closed::Local { code: 0x0e, app: false }, 0x0e, false);
+            self.fail(Closed::Local { code: KEY_UPDATE_ERROR, app: false }, KEY_UPDATE_ERROR, false);
             return true;
         }
         if let Some((k, secret)) = next_key {
-            // Peer updated: rotate both directions.
+            // Peer updated: rotate both directions, or neither (sending the
+            // new phase bit under the old key would desynchronize us).
+            let Some(Ok((tk, ts))) = self.spaces[li].tx.as_ref().map(DirKeys::next_phase) else {
+                self.fail(Closed::Local { code: KEY_UPDATE_ERROR, app: false }, KEY_UPDATE_ERROR, false);
+                return true;
+            };
             self.key_phase = !self.key_phase;
             if let Some(rx) = self.spaces[li].rx.as_mut() {
                 rx.set_phase(k, secret);
             }
-            if let Some(tx) = self.spaces[li].tx.as_mut()
-                && let Ok((k, s)) = tx.next_phase()
-            {
-                tx.set_phase(k, s);
+            if let Some(tx) = self.spaces[li].tx.as_mut() {
+                tx.set_phase(tk, ts);
             }
         }
         if level == Level::Initial && self.server_scid.is_none() {
@@ -2719,8 +2734,39 @@ mod tests {
         assert!(c.closed.is_none(), "lists v1: ignored");
         c.recv(&mut vn(&[1, 2, 3], &[0x6b33_43cf]), Instant::now());
         assert!(c.closed.is_none(), "not our ID: ignored");
+        let mut to_other = vn(&odcid, &[0x6b33_43cf]);
+        to_other[5] = 1;
+        to_other.insert(6, 9);
+        c.recv(&mut to_other, Instant::now());
+        assert!(c.closed.is_none(), "not to our (empty) ID: ignored");
         c.recv(&mut vn(&odcid, &[0x6b33_43cf]), Instant::now());
         assert_eq!(c.closed, Some(Closed::Version), "genuine");
+    }
+
+    /// A Retry acts once, before any server Initial; the record of one
+    /// outlives the Initial keys (RFC 9001 A.4's packet).
+    #[test]
+    fn retry_only_before_the_server_initial() {
+        use crate::platform::windows::native::tls::Verify;
+        let hex = |s: &str| -> Vec<u8> {
+            (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).expect("hex")).collect()
+        };
+        let retry = hex("ff000000010008f067a5502a4262b5746f6b656e04a265ba2eff4d829058fb3f0f2496ba");
+        for answered in [false, true] {
+            let cred = Arc::new(Credential::new(Verify::Skip).expect("credential"));
+            let mut c = Conn::new(cred, "localhost", TEST_LOCAL, Instant::now()).expect("conn");
+            c.original_dcid = hex("8394c8f03e515708");
+            c.dcid.clone_from(&c.original_dcid);
+            if answered {
+                // A server Initial was accepted, then its space dropped.
+                c.server_scid = Some(vec![5; 8]);
+                c.drop_space(Level::Initial);
+            }
+            c.recv(&mut retry.clone(), Instant::now());
+            let took = c.dcid == hex("f067a5502a4262b5");
+            assert_eq!(took, !answered, "answered: {answered}");
+            assert_eq!(c.token == b"token", !answered);
+        }
     }
 
     #[test]
