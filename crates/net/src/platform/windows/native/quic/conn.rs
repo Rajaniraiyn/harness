@@ -1836,15 +1836,15 @@ impl Conn {
             }
             frame::put_stream_header(out, id, off, n, fin);
             let from = (off - s.tx_base) as usize;
-            let (a, b) = s.tx.as_slices();
-            let (a, b) = if from >= a.len() {
-                (&b[from - a.len()..], &[][..])
+            let (front, back) = s.tx.as_slices();
+            let (front, back) = if from >= front.len() {
+                (&back[from - front.len()..], &[][..])
             } else {
-                (&a[from..], b)
+                (&front[from..], back)
             };
-            let k = n.min(a.len());
-            out.extend_from_slice(&a[..k]);
-            out.extend_from_slice(&b[..n - k]);
+            let split = n.min(front.len());
+            out.extend_from_slice(&front[..split]);
+            out.extend_from_slice(&back[..n - split]);
             if retx {
                 let first = &mut s.tx_lost[0];
                 first.0 += n as u64;
