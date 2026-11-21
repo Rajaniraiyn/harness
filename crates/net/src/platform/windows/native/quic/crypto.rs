@@ -127,9 +127,6 @@ struct Key(cr::BCRYPT_KEY_HANDLE);
 // SAFETY: BCrypt key handles may be used from any thread; operations on one
 // handle are serialized by `&mut` / single-owner use.
 unsafe impl Send for Key {}
-// SAFETY: `BCryptEncrypt` / `BCryptDecrypt` on a symmetric key do not mutate
-// shared state for GCM / ECB (no chaining IV kept in the key: IVs are per call).
-unsafe impl Sync for Key {}
 
 impl Key {
     fn new(alg: cr::BCRYPT_ALG_HANDLE, secret: &[u8]) -> Result<Self, NetError> {
@@ -279,12 +276,19 @@ impl PacketKey {
 
 /// One direction's keys of one packet-number space: payload key, header key,
 /// and (1-RTT) the secret the next key phase derives from.
-#[derive(Debug)]
 pub(crate) struct DirKeys {
     pub(crate) suite: Suite,
     pub(crate) packet: PacketKey,
     pub(crate) header: HeaderKey,
     secret: [u8; 48],
+}
+
+/// Never the secret: a connection's `Debug` (a test's timeout message)
+/// would print it.
+impl std::fmt::Debug for DirKeys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DirKeys").field("suite", &self.suite).finish_non_exhaustive()
+    }
 }
 
 impl DirKeys {
@@ -467,6 +471,13 @@ mod tests {
         let n = server.packet.open(pn, header, payload).expect("authenticates");
         assert_eq!(&payload[..4], &hex("02000000")[..], "ACK frame first");
         assert_eq!(n, payload.len() - TAG, "plaintext length");
+    }
+
+    #[test]
+    fn debug_leaves_secrets_out() {
+        let k = DirKeys::from_secret(Suite::Aes128, &[0xab; 32]).expect("keys");
+        let shown = format!("{k:?}");
+        assert!(!shown.contains("171") && !shown.contains("ab"), "{shown}");
     }
 
     /// RFC 9001 A.4: the Retry integrity tag.

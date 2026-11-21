@@ -55,8 +55,8 @@ pub(crate) enum Level {
     App = 2,
 }
 
-/// A traffic secret `SChannel` derived.
-#[derive(Debug, Clone, Copy)]
+/// A traffic secret `SChannel` derived (its `Debug` leaves the bytes out).
+#[derive(Clone, Copy)]
 pub(crate) struct Secret {
     pub(crate) level: Level,
     /// Ours (client → server) or the server's.
@@ -64,6 +64,16 @@ pub(crate) struct Secret {
     pub(crate) suite: Suite,
     pub(crate) bytes: [u8; 48],
     pub(crate) len: usize,
+}
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Secret")
+            .field("level", &self.level)
+            .field("write", &self.write)
+            .field("suite", &self.suite)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Secret {
