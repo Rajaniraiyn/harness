@@ -88,6 +88,8 @@ enum Wrap {
     Body,
     /// Waiting for the gzip trailer.
     Trailer,
+    /// After a gzip member: another one may follow (RFC 1952 §2.2).
+    Member,
     Done,
 }
 
@@ -166,7 +168,7 @@ impl Decoder {
     /// # Errors
     /// Truncated compressed data.
     pub(crate) fn finish(&self) -> Result<(), NetError> {
-        if self.wrap == Wrap::Done {
+        if matches!(self.wrap, Wrap::Done | Wrap::Member) {
             Ok(())
         } else {
             Err(bad("truncated"))
@@ -232,9 +234,21 @@ impl Decoder {
                     if crc != self.crc || len != self.size {
                         return Err(bad("checksum mismatch"));
                     }
-                    self.wrap = Wrap::Done;
-                    // Anything after the stream (trailing garbage) is ignored.
-                    return Ok(data.len());
+                    at += 8;
+                    self.wrap = Wrap::Member;
+                }
+                Wrap::Member => {
+                    let Some(magic) = data.get(at..at + 2) else {
+                        return Ok(at);
+                    };
+                    if magic != [0x1f, 0x8b] {
+                        // Not another member: trailing garbage, ignored.
+                        self.wrap = Wrap::Done;
+                        return Ok(data.len());
+                    }
+                    *self.inflate = DecompressorOxide::default();
+                    (self.crc, self.size) = (0, 0);
+                    self.wrap = Wrap::Header;
                 }
                 Wrap::Done => return Ok(data.len()),
             }
@@ -425,6 +439,39 @@ mod tests {
         assert!(
             decode(Coding::Gzip, &GZ[..GZ.len() - 1], 7).is_err(),
             "truncated"
+        );
+    }
+
+    /// Members back to back are one body (RFC 1952 §2.2), in any split; a
+    /// second member cut short is truncation; bytes that are no member
+    /// after one are ignored, as before.
+    #[test]
+    fn gzip_members_concatenate() {
+        let two = [GZ, GZ].concat();
+        let text = b"hello hello hello hello\n".repeat(2);
+        for split in 1..=two.len() {
+            assert_eq!(
+                decode(Coding::Gzip, &two, split).expect("decode"),
+                text,
+                "split {split}"
+            );
+        }
+        assert!(
+            decode(Coding::Gzip, &two[..two.len() - 3], 5).is_err(),
+            "second cut"
+        );
+        let mut tail = GZ.to_vec();
+        tail.extend_from_slice(b"\n\n");
+        assert_eq!(
+            decode(Coding::Gzip, &tail, 4).expect("garbage"),
+            b"hello hello hello hello\n"
+        );
+        let mut bad = two;
+        let at = bad.len() - 8;
+        bad[at] ^= 1;
+        assert!(
+            decode(Coding::Gzip, &bad, 9).is_err(),
+            "second member's checksum"
         );
     }
 
