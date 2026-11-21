@@ -1608,3 +1608,56 @@ fn stale_keepalive_race_is_bounded() {
         stuck.load(Ordering::Relaxed)
     );
 }
+
+/// Winsock build, `Http3`: real origins answer over our QUIC; an origin
+/// with no UDP listener (silently dropped, as on a network blocking UDP)
+/// falls back to TCP within the handshake budget once, then goes straight
+/// to TCP while penalized.
+#[cfg(feature = "winsock-transport")]
+#[test]
+#[ignore = "network"]
+fn live_winsock_http3_and_udp_fallback() {
+    let _g = serial();
+    let client = builder()
+        .http_version(HttpVersionPref::Http3)
+        .timeout(Duration::from_secs(30))
+        .build()
+        .expect("client");
+    block_on(async {
+        for url in [
+            "https://cloudflare-quic.com/",
+            "https://www.google.com/",
+            "https://quic.nginx.org/",
+        ] {
+            let start = Instant::now();
+            let resp = client.send(Request::get(url)).await.expect(url);
+            let (v, s) = (resp.version(), resp.status);
+            let n = resp.bytes().await.expect("body").len();
+            eprintln!("{url}: {v:?} {s} {n} B in {:?}", start.elapsed());
+            assert_eq!(v, Some(Version::HTTP_3), "{url}");
+        }
+        // No HTTP/3 there: UDP 443 goes unanswered.
+        let tcp_only = "https://github.com/";
+        let mut times = Vec::new();
+        for _ in 0..2 {
+            let start = Instant::now();
+            let resp = client.send(Request::get(tcp_only)).await.expect(tcp_only);
+            let v = resp.version();
+            drop(resp.bytes().await);
+            times.push(start.elapsed());
+            assert_ne!(v, Some(Version::HTTP_3), "no QUIC there");
+        }
+        eprintln!("{tcp_only} via TCP: first {:?}, then {:?}", times[0], times[1]);
+        assert!(times[0] < Duration::from_secs(5), "fallback within the budget");
+        assert!(times[1] < times[0], "penalized: no second QUIC wait");
+        // Its edge refuses SChannel's QUIC ClientHello (TLS internal_error;
+        // MsQuic on SChannel too): TCP at once, no budget spent.
+        let start = Instant::now();
+        let resp = client.send(Request::get("https://www.apple.com/")).await.expect("apple");
+        let v = resp.version();
+        drop(resp.bytes().await);
+        eprintln!("www.apple.com: {v:?} in {:?}", start.elapsed());
+        assert!(start.elapsed() < Duration::from_secs(2), "refused handshake falls back fast");
+    });
+    wait_zero(&LIVE_TRANSFERS, "transfers");
+}

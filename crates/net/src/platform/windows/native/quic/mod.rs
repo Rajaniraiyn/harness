@@ -154,4 +154,162 @@ mod live {
             sock.send(&out).expect("send close");
         }
     }
+
+    /// Public HTTP/3 servers, one per stack where known. Override with
+    /// `NET_QUIC_INTEROP=host[:port],...`. Not listed: `www.apple.com`,
+    /// `www.microsoft.com` (their Akamai edges answer `SChannel`'s QUIC
+    /// `ClientHello` with TLS `internal_error`, `MsQuic` on `SChannel` alike) and
+    /// `aws.amazon.com` (`handshake_failure`; `MsQuic`: no answer): the TCP
+    /// fallback serves them.
+    const INTEROP: &[&str] = &[
+        "cloudflare-quic.com",          // Cloudflare (quiche)
+        "www.cloudflare.com",           // Cloudflare
+        "www.google.com",               // Google (GFE)
+        "www.youtube.com",              // Google
+        "www.facebook.com",             // Meta (mvfst)
+        "www.instagram.com",            // Meta
+        "www.bing.com",                 // Microsoft
+        "quic.nginx.org",               // nginx
+        "www.litespeedtech.com",        // LiteSpeed (lsquic)
+        "h2o.examp1e.net",              // h2o (quicly)
+        "www.fastly.com",               // Fastly
+        "www.akamai.com",               // Akamai
+        "d1.awsstatic.com",             // CloudFront (s2n-quic)
+        "www.amazon.com",               // Amazon
+        "caddyserver.com",              // Caddy (quic-go)
+        "interop.seemann.io",           // quic-go
+        "www.haproxy.org",              // HAProxy
+        "quic.aiortc.org",              // aioquic
+        "nghttp2.org:4433",             // ngtcp2
+        "test.privateoctopus.com:4433", // picoquic
+    ];
+
+    /// One HTTP/3 GET / over our connection (no h3 layer: raw streams), so
+    /// a failure names the transport close or the frame at fault.
+    fn exchange(target: &str) -> Result<String, String> {
+        use std::net::ToSocketAddrs;
+        let (host, port) = target.rsplit_once(':').map_or((target, 443), |(h, p)| (h, p.parse().unwrap_or(443)));
+        let addr = (host, port)
+            .to_socket_addrs()
+            .map_err(|e| format!("resolve: {e}"))?
+            .find(std::net::SocketAddr::is_ipv4)
+            .ok_or("no IPv4 address")?;
+        let sock = UdpSocket::bind("0.0.0.0:0").map_err(|e| e.to_string())?;
+        sock.connect(addr).map_err(|e| e.to_string())?;
+        let cred = Arc::new(Credential::new(Verify::Os).map_err(|e| e.to_string())?);
+        let t0 = Instant::now();
+        let mut conn = Conn::new(cred, host, local(), t0).map_err(|e| e.to_string())?;
+        let deadline = t0 + Duration::from_secs(8);
+        let mut out = Vec::new();
+        let mut buf = vec![0u8; 65_536];
+        let mut handshake = None;
+        let mut stream = None;
+        let mut response = Vec::new();
+        loop {
+            let now = Instant::now();
+            if now > deadline {
+                return Err(format!("timed out (handshake {handshake:?}): {:?}", conn.closed()));
+            }
+            while conn.poll_transmit(&mut out, now) {
+                sock.send(&out).map_err(|e| format!("send: {e}"))?;
+            }
+            if let Some(c) = conn.closed() {
+                return Err(format!("closed after {:?}: {c:?}", now - t0));
+            }
+            let wait = conn
+                .timeout()
+                .map_or(Duration::from_millis(100), |t| t.saturating_duration_since(now))
+                .clamp(Duration::from_millis(1), Duration::from_millis(200));
+            sock.set_read_timeout(Some(wait)).map_err(|e| e.to_string())?;
+            match sock.recv(&mut buf) {
+                Ok(n) => conn.recv(&mut buf[..n], Instant::now()),
+                Err(_) => conn.on_timeout(Instant::now()),
+            }
+            for ev in conn.events().collect::<Vec<_>>() {
+                match ev {
+                    Event::HandshakeComplete => {
+                        handshake = Some(t0.elapsed());
+                        let verdict = match conn.tls().verify_job() {
+                            Ok(Some(job)) => job(),
+                            Ok(None) => Ok(()),
+                            Err(e) => Err(e),
+                        };
+                        conn.verified(verdict.clone());
+                        verdict.map_err(|e| format!("certificate: {e}"))?;
+                        let control = conn.open_uni().ok_or("no uni stream credit")?;
+                        conn.write(control, &[0x00, 0x04, 0x00], false);
+                        let id = conn.open_bidi().ok_or("no bidi stream credit")?;
+                        let mut block = Vec::new();
+                        super::qpack::encode_request(
+                            &mut block,
+                            &http::Method::GET,
+                            ["https", host, "/"],
+                            &http::HeaderMap::new(),
+                            None,
+                            None,
+                        );
+                        let mut frames = vec![0x01];
+                        super::packet::put_varint(&mut frames, block.len() as u64);
+                        frames.extend_from_slice(&block);
+                        conn.write(id, &frames, true);
+                        stream = Some(id);
+                    }
+                    Event::Readable(id) if Some(id) == stream => {
+                        let (data, fin, reset) = conn.read(id);
+                        response.extend_from_slice(&data);
+                        if let Some(code) = reset {
+                            return Err(format!("request reset {code:#x}"));
+                        }
+                        if fin {
+                            return summarize(&response, handshake, t0.elapsed());
+                        }
+                    }
+                    Event::Readable(id) | Event::NewUni(id) => drop(conn.read(id)),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// `status, bytes, handshake time, total` from a whole response stream.
+    fn summarize(resp: &[u8], hs: Option<Duration>, total: Duration) -> Result<String, String> {
+        let mut r = super::packet::Reader::new(resp);
+        // Skip reserved (greased) frame types before HEADERS.
+        let head = loop {
+            let (Some(ty), Some(len)) = (r.varint(), r.varint()) else {
+                return Err("no HEADERS".into());
+            };
+            let payload = r.bytes(usize::try_from(len).map_err(|e| e.to_string())?).ok_or("short frame")?;
+            match ty {
+                0x01 => break payload,
+                t if t >= 0x21 && (t - 0x21) % 0x1f == 0 => {}
+                t => return Err(format!("frame {t:#x} before HEADERS")),
+            }
+        };
+        let block = super::qpack::decode(head, 1 << 16).map_err(|e| e.to_string())?;
+        Ok(format!(
+            "{:?} {} B, handshake {hs:?}, total {total:?}",
+            block.status,
+            resp.len()
+        ))
+    }
+
+    /// The interop matrix against public servers (UDP 443 must be open).
+    #[test]
+    #[ignore = "network: public HTTP/3 servers"]
+    fn interop_public_servers() {
+        let list = std::env::var("NET_QUIC_INTEROP").ok();
+        let targets: Vec<&str> = list.as_deref().map_or_else(|| INTEROP.to_vec(), |l| l.split(',').collect());
+        let mut failed = Vec::new();
+        for t in targets {
+            match exchange(t) {
+                Ok(s) => eprintln!("PASS {t}: {s}"),
+                Err(e) => {
+                    eprintln!("FAIL {t}: {e}");
+                    failed.push(t);
+                }
+            }
+        }
+        assert!(failed.is_empty(), "failed: {failed:?}");
+    }
 }
