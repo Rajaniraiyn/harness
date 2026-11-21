@@ -230,7 +230,11 @@ impl Files {
             return;
         }
         // Screen every candidate cheaply (narrowing the previous matches when
-        // the query only grew), then rescore the best few exactly.
+        // the query only grew), then rescore the best few exactly. A query that
+        // ends in `/` (Tab into a folder) only considers that folder and its
+        // descendants, so the list is a directory browse rather than a fresh
+        // fuzzy over the whole tree.
+        let under = query.ends_with('/').then_some(query);
         let screen = score::Query::screen(query);
         let narrow = !self.last.is_empty() && query.starts_with(self.last.as_str());
         let matched = std::mem::take(&mut self.matched);
@@ -242,6 +246,12 @@ impl Files {
             let e = self.entries[id as usize];
             let mask = self.masks[id as usize];
             let path = self.path_of(e);
+            if let Some(pre) = under
+                && path != pre
+                && !path.starts_with(pre)
+            {
+                return;
+            }
             if let Some(s) = screen.score(path, usize::from(e.base), mask, &mut scratch, None) {
                 next.push(id);
                 keep(&mut pool, &self.entries, s, id, wide);
@@ -505,5 +515,25 @@ mod tests {
         );
         assert_eq!(search(&mut f, "readme").len(), 2, "lowercase folds");
         assert_eq!(search(&mut f, ""), ["README.md", "src/"], "top level only");
+    }
+
+    #[test]
+    fn trailing_slash_browses_that_folder() {
+        let mut f = files(&[
+            "src/lib.rs",
+            "src/main.rs",
+            "crates/input/src/paint.rs",
+            "docs/src.md",
+        ]);
+        let hits = search(&mut f, "src/");
+        assert!(
+            hits.iter().all(|p| p == "src/" || p.starts_with("src/")),
+            "only the folder and its descendants: {hits:?}"
+        );
+        assert!(
+            !hits.iter().any(|p| p.starts_with("crates/") || p == "docs/src.md"),
+            "no fuzzy hits outside the folder: {hits:?}"
+        );
+        assert_eq!(hits[0], "src/", "folder itself ranks first: {hits:?}");
     }
 }
