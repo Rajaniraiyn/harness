@@ -1,8 +1,10 @@
 //! Wake latency probe (Windows): how long a wake takes to reach the code it
 //! wakes, one event at a time, as a histogram.
 //!
-//! `wake_latency <mode> [events] [gap_us]`, an event every `gap_us`
-//! (slept from 2 ms up, spun below):
+//! `wake_latency <mode> [events] [gap_us] [idle_s]`, an event every `gap_us`
+//! (slept from 2 ms up, spun below); with `idle_s`, it then sits idle for
+//! 20 s (spare threads time out) and reports the process's CPU time over
+//! the next `idle_s` seconds and its pid (for an outside thread count):
 //! - `task`: readiness → poll. 64 loopback TCP pairs, each client registered
 //!   readable with `rt` and read by a spawned task; one byte goes to a random
 //!   pair, timed from just before the write to the task's read.
@@ -34,7 +36,7 @@ mod win {
     use std::time::{Duration, Instant};
 
     use windows_sys::Win32::System::Threading::{
-        CreateThreadpool, CreateThreadpoolWork, GetCurrentProcess,
+        CreateThreadpool, CreateThreadpoolWork, GetCurrentProcess, GetProcessTimes,
         PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
         PROCESS_POWER_THROTTLING_STATE, PTP_CALLBACK_INSTANCE, PTP_WORK, ProcessPowerThrottling,
         SetProcessInformation, SubmitThreadpoolWork, TP_CALLBACK_ENVIRON_V3,
@@ -259,5 +261,36 @@ mod win {
             over(1),
             over(5),
         );
+        let idle = arg(3, 0);
+        if idle > 0 {
+            println!("pid {}", std::process::id());
+            std::thread::sleep(Duration::from_secs(20));
+            let start = cpu_100ns();
+            std::thread::sleep(Duration::from_secs(idle));
+            println!(
+                "idle {idle}s after: {:.1} ms CPU",
+                cpu_100ns().saturating_sub(start) as f64 / 1e4
+            );
+        }
+    }
+
+    /// User + kernel time this process has used, 100 ns units.
+    fn cpu_100ns() -> u64 {
+        use windows_sys::Win32::Foundation::FILETIME;
+        let (mut created, mut exited, mut kernel, mut user) = Default::default();
+        // SAFETY: no preconditions.
+        let process = unsafe { GetCurrentProcess() };
+        // SAFETY: current-process pseudo-handle and four valid out pointers.
+        unsafe {
+            GetProcessTimes(
+                process,
+                &raw mut created,
+                &raw mut exited,
+                &raw mut kernel,
+                &raw mut user,
+            )
+        };
+        let ft = |f: FILETIME| u64::from(f.dwHighDateTime) << 32 | u64::from(f.dwLowDateTime);
+        ft(kernel) + ft(user)
     }
 }
