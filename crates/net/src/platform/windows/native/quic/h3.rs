@@ -36,6 +36,7 @@ use super::super::{Failed, Flow};
 use crate::error::{NetError, TimeoutPhase};
 use crate::platform::Prepared;
 use crate::reactor::ChunkSender;
+use crate::util::Waiters;
 
 const H3_NO_ERROR: u64 = 0x100;
 const H3_FRAME_UNEXPECTED: u64 = 0x105;
@@ -224,8 +225,9 @@ struct State {
     critical: u8,
     goaway: Option<u64>,
     error: Option<NetError>,
-    /// Requesters waiting for the connection to be usable.
-    ready_wakers: Vec<Waker>,
+    /// Requesters waiting for the connection to be usable (one entry per
+    /// task, however often it polls).
+    ready_wakers: Waiters,
     /// Handshake budget for [`H3Conn::poll_ready`].
     ready: Option<Result<(), NetError>>,
     out: Vec<u8>,
@@ -285,7 +287,7 @@ impl H3Conn {
                 critical: 0,
                 goaway: None,
                 error: None,
-                ready_wakers: Vec::new(),
+                ready_wakers: Waiters::default(),
                 ready: None,
                 out: Vec::with_capacity(super::conn::MAX_DATAGRAM),
                 batch: Vec::new(),
@@ -321,7 +323,7 @@ impl H3Conn {
         if let Some(r) = &s.ready {
             Poll::Ready(r.clone())
         } else {
-            s.ready_wakers.push(cx.waker().clone());
+            s.ready_wakers.register(cx);
             Poll::Pending
         }
     }
@@ -566,9 +568,7 @@ impl H3Conn {
         let ok = r.is_ok();
         s.conn.verified(r.clone());
         s.ready = Some(r);
-        for w in s.ready_wakers.drain(..) {
-            w.wake();
-        }
+        s.ready_wakers.take().wake();
         if ok {
             Self::start_queued(s);
         }
@@ -579,9 +579,7 @@ impl H3Conn {
         s.error.get_or_insert_with(|| err.clone());
         if s.ready.is_none() {
             s.ready = Some(Err(err.clone()));
-            for w in s.ready_wakers.drain(..) {
-                w.wake();
-            }
+            s.ready_wakers.take().wake();
         }
         let rids: Vec<u64> = s.reqs.keys().copied().collect();
         let goaway = s.goaway;

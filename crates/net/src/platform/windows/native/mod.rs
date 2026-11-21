@@ -214,7 +214,10 @@ impl Shared {
         let ready = rt::timeout(budget, cancellable(flow, poll_fn(|cx| conn.poll_ready(cx)))).await;
         let err = match ready {
             Ok(Ok(Ok(()))) => return Ok(conn),
-            Ok(Ok(Err(e)) | Err(e)) => e,
+            // Only this request's consumer left: the handshake is shared by
+            // every request waiting on it, so it goes on for them.
+            Ok(Err(e)) => return Err(e),
+            Ok(Ok(Err(e))) => e,
             Err(_) => NetError::timeout(TimeoutPhase::Connect),
         };
         conn.abort();
@@ -1073,5 +1076,64 @@ mod tests {
         assert_eq!(super::expect_wait(Some(ms(5))), super::EXPECT_FLOOR);
         assert_eq!(super::expect_wait(Some(ms(40))), ms(160));
         assert_eq!(super::expect_wait(Some(ms(600))), super::EXPECT_WAIT);
+    }
+
+    /// A request that goes away while an HTTP/3 handshake is in progress
+    /// leaves it to the other requests waiting on it: they keep waiting
+    /// for the budget rather than failing (and falling back) at once.
+    #[test]
+    fn a_cancelled_waiter_leaves_the_shared_handshake() {
+        use std::sync::Arc;
+
+        use futures_util::future::join;
+
+        use crate::platform::windows::PlatformClient;
+        use crate::reactor::BodyControl as _;
+        // Nobody answers on this port: the handshake runs out its budget.
+        let hole = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
+        let port = hole.local_addr().expect("addr").port();
+        let client = PlatformClient::new(Arc::default()).expect("client");
+        let shared = &client.native.shared;
+        let url = format!("https://127.0.0.1:{port}/");
+        let req = crate::platform::Prepared {
+            method: http::Method::GET,
+            uri: url.parse().expect("uri"),
+            url,
+            headers: http::HeaderMap::new(),
+            body: None,
+            redirects: crate::Redirects::default(),
+            timeouts: crate::Timeouts {
+                connect: Some(Duration::from_millis(1600)),
+                ..Default::default()
+            }
+            .into(),
+            use_cookies: false,
+            decompress: false,
+            h3: true,
+        };
+        let origin = super::Origin::require(&req).expect("origin");
+        let budget = super::quic_handshake_budget(req.timeouts.connect);
+        let (a, b) = (super::Flow::default(), super::Flow::default());
+        let start = std::time::Instant::now();
+        let (gone, waited) = rt::run(async {
+            let cancel = async {
+                rt::sleep(Duration::from_millis(50)).await;
+                a.cancel();
+            };
+            let other = async {
+                rt::sleep(Duration::from_millis(10)).await;
+                let r = shared.h3_link(&origin, &req, &b).await;
+                (r, start.elapsed())
+            };
+            let ((gone, ()), waited) = join(join(shared.h3_link(&origin, &req, &a), cancel), other).await;
+            (gone, waited)
+        });
+        assert!(matches!(gone, Err(crate::NetError::Cancelled)), "{gone:?}");
+        let (r, at) = waited;
+        assert!(
+            matches!(r, Err(crate::NetError::Timeout { .. })),
+            "the other waiter's own budget ends it: {r:?}"
+        );
+        assert!(at >= budget, "waited {at:?} of {budget:?}");
     }
 }
