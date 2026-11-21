@@ -79,9 +79,10 @@ pub(super) enum Admit {
 }
 
 /// The gate key of an `https` URL (FNV-1a over the lowercased host and
-/// the port).
+/// the port); `None` for anything else: HTTP/3 is `https` only, and a
+/// cleartext request must never share an `https` origin's pilot.
 pub(super) fn origin_key(uri: &Uri) -> Option<u64> {
-    let o = crate::policy::Origin::of(uri)?;
+    let o = crate::policy::Origin::of(uri).filter(|o| o.secure)?;
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     let host = o.host.bytes().map(|b| b.to_ascii_lowercase());
     for b in host.chain(o.port.to_le_bytes()) {
@@ -185,4 +186,16 @@ fn dialing(inner: &[(u64, State)], origin: u64) -> Option<usize> {
 /// the origin once per waiter, in turn).
 fn shared(err: &NetError) -> bool {
     !matches!(err, NetError::Cancelled | NetError::Invalid(_))
+}
+
+#[cfg(test)]
+mod tests {
+    /// Only `https` origins are gated, one key per origin.
+    #[test]
+    fn keys_are_https_origins() {
+        let key = |u: &str| super::origin_key(&u.parse().unwrap());
+        assert_eq!(key("http://a.example:443/"), None, "cleartext is never gated");
+        assert_eq!(key("https://A.example/x"), key("https://a.example:443/y"));
+        assert_ne!(key("https://a.example/"), key("https://a.example:8443/"));
+    }
 }
