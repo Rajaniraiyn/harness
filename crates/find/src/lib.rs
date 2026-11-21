@@ -55,7 +55,7 @@ struct Entry {
 pub struct Files {
     index: PathBuf,
     /// Index file length and mtime when loaded: reload when either changes.
-    stamp: (u64, Option<SystemTime>),
+    stamp: Stamp,
     /// Work-tree-relative path of the directory the paths are relative to (`a/b/`).
     prefix: String,
     sha_len: usize,
@@ -83,7 +83,7 @@ impl Files {
     pub fn open(dir: &Path) -> Option<Self> {
         let repo = git::discover(dir)?;
         let mut files = Self::empty(repo.index, repo.prefix, repo.sha_len);
-        files.load(std::fs::metadata(&files.index).ok().as_ref())?;
+        files.load()?;
         Some(files)
     }
 
@@ -109,24 +109,32 @@ impl Files {
     /// Reload if git rewrote its index since the last load. Cheap (one `stat`):
     /// call it when a new mention starts, not per keystroke.
     pub fn refresh(&mut self) {
-        let meta = std::fs::metadata(&self.index).ok();
-        if stamp(meta.as_ref()) != self.stamp {
+        if std::fs::metadata(&self.index).ok().as_ref().map(stamp) != Some(self.stamp) {
             // A failed reload keeps the previous listing.
-            let _ = self.load(meta.as_ref());
+            let _ = self.load();
         }
     }
 
-    /// Read the index (`meta`: its metadata); on failure the previous
-    /// listing stays.
-    fn load(&mut self, meta: Option<&std::fs::Metadata>) -> Option<()> {
-        if meta.is_some_and(|m| m.len() > MAX_INDEX) {
+    /// Read the index; on failure the previous listing stays.
+    fn load(&mut self) -> Option<()> {
+        use std::io::Read;
+        // Size, stamp and bytes all from one open file: git replaces the
+        // index by rename, so a path lookup may see another one.
+        let file = std::fs::File::open(&self.index).ok()?;
+        let meta = file.metadata().ok()?;
+        if meta.len() > MAX_INDEX {
             return None;
         }
-        let data = std::fs::read(&self.index).ok()?;
+        let mut data = Vec::with_capacity(meta.len() as usize);
+        // One byte past the cap catches an index that grew since `metadata`.
+        file.take(MAX_INDEX + 1).read_to_end(&mut data).ok()?;
+        if data.len() as u64 > MAX_INDEX {
+            return None;
+        }
         let mut paths = String::with_capacity(data.len() / 2);
         git::read_index(&data, self.sha_len, &self.prefix, &mut paths)?;
         drop(data);
-        self.stamp = stamp(meta);
+        self.stamp = stamp(&meta);
         self.paths = paths;
         self.entries.clear();
         self.masks.clear();
@@ -349,8 +357,10 @@ impl Entry {
 }
 
 /// What a reload is keyed on: the index file's size and mtime.
-fn stamp(meta: Option<&std::fs::Metadata>) -> (u64, Option<SystemTime>) {
-    meta.map_or((0, None), |m| (m.len(), m.modified().ok()))
+type Stamp = (u64, Option<SystemTime>);
+
+fn stamp(meta: &std::fs::Metadata) -> Stamp {
+    (meta.len(), meta.modified().ok())
 }
 
 /// Insert into the best-first `top` list of at most `limit`. Ties go to the
@@ -503,6 +513,29 @@ mod tests {
         // Typing back to an earlier query reuses its results.
         assert_eq!(search(&mut f, "be"), grown[1]);
         assert!(f.recent.iter().any(|r| r.0 == "be"), "cached");
+    }
+
+    #[test]
+    fn refresh_swaps_in_a_valid_index_only() {
+        let dir = std::env::temp_dir().join(format!("find-refresh-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let index = dir.join("index");
+        std::fs::write(&index, git::test_index(&["a.rs"])).expect("write");
+        let mut f = Files::empty(index.clone(), String::new(), 20);
+        f.load().expect("valid");
+        assert_eq!(f.iter().collect::<Vec<_>>(), ["a.rs"]);
+        // Malformed (no checksum): the listing stays.
+        std::fs::write(&index, b"DIRC\0\0\0\x02\0\0\0\0").expect("write");
+        f.refresh();
+        assert_eq!(f.iter().collect::<Vec<_>>(), ["a.rs"], "kept");
+        std::fs::write(&index, git::test_index(&["a.rs", "b/c.rs"])).expect("write");
+        f.refresh();
+        assert_eq!(
+            f.iter().collect::<Vec<_>>(),
+            ["a.rs", "b/", "b/c.rs"],
+            "reloaded"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

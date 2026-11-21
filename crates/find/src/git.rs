@@ -189,20 +189,30 @@ pub(crate) fn read_index(d: &[u8], sha_len: usize, prefix: &str, out: &mut Strin
     (pos == d.len()).then_some(())
 }
 
+/// A v2 index of `paths` (sorted) with a zero SHA-1 trailer.
+#[cfg(test)]
+pub(crate) fn test_index(paths: &[&str]) -> Vec<u8> {
+    let mut d = tests::header(2, paths.len() as u32);
+    for p in paths {
+        d.extend(tests::v2_entry(p, 0o100_644, 0));
+    }
+    tests::sealed(&d)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const STAGE_SHIFT: u16 = 12;
 
-    fn header(version: u32, n: u32) -> Vec<u8> {
+    pub(super) fn header(version: u32, n: u32) -> Vec<u8> {
         let mut d = b"DIRC".to_vec();
         d.extend(version.to_be_bytes());
         d.extend(n.to_be_bytes());
         d
     }
 
-    fn stat(mode: u32, stage: u16, name_len: usize) -> Vec<u8> {
+    pub(super) fn stat(mode: u32, stage: u16, name_len: usize) -> Vec<u8> {
         let mut e = vec![0u8; 24];
         e.extend(mode.to_be_bytes());
         e.extend([0u8; 12]);
@@ -211,7 +221,7 @@ mod tests {
         e
     }
 
-    fn v2_entry(path: &str, mode: u32, stage: u16) -> Vec<u8> {
+    pub(super) fn v2_entry(path: &str, mode: u32, stage: u16) -> Vec<u8> {
         let mut e = stat(mode, stage, path.len());
         e.extend(path.as_bytes());
         let padded = (e.len() + 8) & !7;
@@ -220,7 +230,7 @@ mod tests {
     }
 
     /// `d` with its (unchecked) SHA-1 trailer.
-    fn sealed(d: &[u8]) -> Vec<u8> {
+    pub(super) fn sealed(d: &[u8]) -> Vec<u8> {
         [d, &[0u8; 20]].concat()
     }
 
