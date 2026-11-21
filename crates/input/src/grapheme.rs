@@ -445,20 +445,31 @@ mod tests {
             ("\u{1f600}\u{200d}", ""),
             ("\u{915}\u{94d}", ""),
         ];
-        let mut s = String::new();
-        for ch in (0..=0x10_ffff).filter_map(char::from_u32) {
-            for (before, after) in contexts {
-                s.clear();
-                s.push_str(before);
-                s.push(ch);
-                s.push_str(after);
-                assert!(
-                    ours(&s).into_iter().eq(s.graphemes(true)),
-                    "U+{:04X} in {s:?}",
-                    u32::from(ch)
-                );
+        // Every code point, split across the cores: ~13M segmentations.
+        let check = |range: std::ops::Range<u32>| {
+            let mut s = String::new();
+            for ch in range.filter_map(char::from_u32) {
+                for (before, after) in contexts {
+                    s.clear();
+                    s.push_str(before);
+                    s.push(ch);
+                    s.push_str(after);
+                    assert!(
+                        graphemes(&s).eq(s.graphemes(true)),
+                        "U+{:04X} in {s:?}",
+                        u32::from(ch)
+                    );
+                }
             }
-        }
+        };
+        let end = 0x11_0000_u32;
+        let parts = std::thread::available_parallelism().map_or(1, |n| n.get() as u32);
+        let step = end.div_ceil(parts);
+        std::thread::scope(|scope| {
+            for lo in (0..end).step_by(step as usize) {
+                scope.spawn(move || check(lo..(lo + step).min(end)));
+            }
+        });
     }
 
     #[test]
