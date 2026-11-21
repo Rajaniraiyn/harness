@@ -355,7 +355,7 @@ impl Term {
             if !self.queue.is_empty()
                 || self.bytes.ready()
                 || self.chars.ready()
-                || self.pending() > 0
+                || self.pending()? > 0
             {
                 return Poll::Ready(Ok(()));
             }
@@ -376,18 +376,22 @@ impl Term {
                 return Ok(Some(ev));
             }
             // Counts key-up records too; `fill` consumes them without blocking.
-            if self.pending() == 0 {
+            if self.pending()? == 0 {
                 return Ok(None);
             }
             self.fill()?;
         }
     }
 
-    fn pending(&self) -> u32 {
+    /// Input records waiting. A failure is an error, not an empty queue:
+    /// the wait after it could never report it.
+    fn pending(&self) -> io::Result<u32> {
         let mut n = 0;
         // SAFETY: console input handle; `n` is a valid out-param.
-        unsafe { GetNumberOfConsoleInputEvents(self.hin.0, &raw mut n) };
-        n
+        if unsafe { GetNumberOfConsoleInputEvents(self.hin.0, &raw mut n) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(n)
     }
 
     fn fill(&mut self) -> io::Result<()> {
@@ -410,7 +414,7 @@ impl Term {
             }
             // A burst may span reads: an Enter with input already waiting behind it
             // must not be judged (Accept vs pasted newline) until the burst is in.
-            if !self.queue.back().is_some_and(is_plain_enter) || self.pending() == 0 {
+            if !self.queue.back().is_some_and(is_plain_enter) || self.pending()? == 0 {
                 break;
             }
         }
