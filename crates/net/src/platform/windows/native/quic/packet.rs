@@ -356,3 +356,45 @@ mod tests {
         assert_eq!(pn_len(0x00ac_e8fe, Some(0x00ab_e8b3)), 3, "A.2 example 2");
     }
 }
+
+#[cfg(kani)]
+mod verify {
+    use super::*;
+
+    /// Varints never read past their input and stay below 2^62.
+    #[kani::proof]
+    #[kani::unwind(9)]
+    fn varint_total() {
+        let b: [u8; 8] = kani::any();
+        let n: usize = kani::any();
+        kani::assume(n <= 8);
+        let mut r = Reader::new(&b[..n]);
+        if let Some(v) = r.varint() {
+            assert!(v < 1 << 62 && r.at <= n);
+        }
+    }
+
+    /// Any 24-byte datagram: a parsed header lies inside it.
+    #[kani::proof]
+    #[kani::unwind(25)]
+    fn header_in_bounds() {
+        let b: [u8; 24] = kani::any();
+        let n: usize = kani::any();
+        kani::assume(n <= 24);
+        if let Some(h) = parse_header(&b[..n], 0) {
+            assert!(h.pn_at <= h.end && h.end <= n);
+        }
+    }
+
+    /// Packet-number reconstruction never overflows.
+    #[kani::proof]
+    fn decode_pn_total() {
+        let largest: Option<u64> = kani::any();
+        kani::assume(largest.is_none_or(|l| l < 1 << 62));
+        let bits: u32 = kani::any();
+        kani::assume(bits == 8 || bits == 16 || bits == 24 || bits == 32);
+        let t: u64 = kani::any();
+        kani::assume(t < 1 << bits);
+        let _ = decode_pn(largest, t, bits);
+    }
+}

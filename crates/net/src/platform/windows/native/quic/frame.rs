@@ -436,3 +436,19 @@ mod tests {
         assert_eq!(parse(&mut Reader::new(&[0x40, 0x30])), Err(FRAME_ENCODING_ERROR), "unknown");
     }
 }
+
+#[cfg(kani)]
+mod verify {
+    use super::*;
+
+    /// Any 12 bytes: a frame parses inside them (with progress) or errors.
+    #[kani::proof]
+    #[kani::unwind(13)]
+    fn parse_progresses_in_bounds() {
+        let b: [u8; 12] = kani::any();
+        let mut r = Reader::new(&b);
+        if parse(&mut r).is_ok() {
+            assert!(r.at > 0 && r.at <= b.len());
+        }
+    }
+}
