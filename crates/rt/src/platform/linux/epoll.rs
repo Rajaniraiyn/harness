@@ -12,7 +12,8 @@
 
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
-use std::sync::{Arc, Mutex, MutexGuard, Once, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread;
 
 use qos::Qos;
@@ -81,6 +82,8 @@ impl Drop for OsIo {
 }
 
 pub(super) struct Reactor {
+    /// The `rt-epoll` thread was started (or is being started).
+    started: AtomicBool,
     epfd: OwnedFd,
     slab: Mutex<Slab>,
     /// Signals queued [`launch`] jobs.
@@ -149,20 +152,13 @@ impl Slab {
 /// Process reactor; the epoll thread starts with the first registration.
 pub(super) fn reactor() -> io::Result<&'static Reactor> {
     static R: OnceLock<Result<Reactor, Errno>> = OnceLock::new();
-    static START: Once = Once::new();
     let r = R
         .get_or_init(Reactor::new)
         .as_ref()
         .map_err(|&e| io::Error::from(e))?;
-    // Inherits the class of the first caller: one this crate never moved
-    // (pool workers start it before changing theirs; see `pool`).
-    START.call_once(|| {
-        thread::Builder::new()
-            .name("rt-epoll".into())
-            .stack_size(REACTOR_STACK)
-            .spawn(move || r.run())
-            .expect("rt: failed to spawn rt-epoll thread");
-    });
+    if !r.started.load(Ordering::Acquire) {
+        r.start()?;
+    }
     Ok(r)
 }
 
@@ -184,8 +180,31 @@ pub(super) fn launch(job: Launch) -> Result<(), Launch> {
 }
 
 impl Reactor {
+    /// Start the `rt-epoll` thread, once; a thread that failed to start
+    /// leaves the start to the next caller, which gets the error meanwhile.
+    /// It inherits the class of its creator: one this crate never moved
+    /// (pool workers start it before changing theirs; see `pool`).
+    #[cold]
+    fn start(&'static self) -> io::Result<()> {
+        if self
+            .started
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Ok(());
+        }
+        let spawned = thread::Builder::new()
+            .name("rt-epoll".into())
+            .stack_size(REACTOR_STACK)
+            .spawn(move || self.run());
+        spawned.map(drop).inspect_err(|_| {
+            self.started.store(false, Ordering::Release);
+        })
+    }
+
     fn new() -> Result<Self, Errno> {
         let r = Self {
+            started: AtomicBool::new(false),
             epfd: epoll::create(epoll::CreateFlags::CLOEXEC)?,
             slab: Mutex::new(Slab::default()),
             launch_fd: eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK)?,
