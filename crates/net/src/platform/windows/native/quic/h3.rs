@@ -752,7 +752,11 @@ impl H3Conn {
                         Sink::Buffer(v) => v.push(d),
                         Sink::Attached { tx, inflate } => {
                             if let Err(e) = deliver(tx, inflate.as_mut(), d) {
+                                // The rest would only be decoded to be
+                                // dropped: reset the stream.
                                 tx.fail(e);
+                                retire(s, rid);
+                                return false;
                             }
                         }
                         Sink::Discard => {}
@@ -1132,12 +1136,16 @@ impl StreamRef {
             return;
         };
         if let Sink::Buffer(chunks) = std::mem::replace(&mut req.sink, Sink::Discard) {
-            for c in chunks {
-                if let Err(e) = deliver(tx, inflate.as_mut(), c) {
-                    tx.fail(e);
-                }
-            }
+            let corrupt = chunks.into_iter().try_for_each(|c| deliver(tx, inflate.as_mut(), c));
             tx.wake();
+            if let Err(e) = corrupt {
+                // The rest would only be decoded to be dropped: reset the
+                // stream (if it is still open).
+                tx.fail(e);
+                retire(&mut s, self.rid);
+                drop(self.conn.flush(s));
+                return;
+            }
         }
         if req.remote_done {
             match req.failed.take() {

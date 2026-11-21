@@ -599,16 +599,27 @@ impl StreamRef {
                 tx.close();
                 return;
             };
+            let mut corrupt = false;
             if let Sink::Buffer(chunks) = std::mem::replace(&mut st.sink, Sink::Discard) {
                 for c in chunks {
                     if let Err(e) = deliver(tx, inflate.as_mut(), c) {
                         tx.fail(e);
+                        corrupt = true;
+                        break;
                     }
                 }
                 tx.wake();
             }
             let done = st.remote_done;
-            if done {
+            if corrupt {
+                // The rest would only be decoded to be dropped: the driver
+                // resets the stream (or it is already over).
+                if done {
+                    retire(&mut s, self.id);
+                } else {
+                    st.discarded = true;
+                }
+            } else if done {
                 match st.failed.take() {
                     Some(e) => tx.fail(e),
                     None => finish(tx, inflate.as_ref()),
@@ -1653,6 +1664,30 @@ mod tests {
         stream.attach(&tx, None);
         assert!(was_reset(&h2, 1, CANCEL), "upload cancelled");
         assert!(h2.lock().streams.is_empty() && h2.lock().active == 0);
+    }
+
+    /// A corrupt compressed body fails at once and its stream is given up
+    /// (the driver resets it), so the rest is not downloaded to be dropped.
+    #[test]
+    fn corrupt_compressed_body_stops_the_stream() {
+        let flow = Arc::new(Flow::default());
+        let h2 = H2Conn::new(crate::network::current());
+        let mut r = reader();
+        let stream = h2.open(&get("https://a/"), "a", &flow).expect("open");
+        written(&h2, 1);
+        feed(&h2, &mut r, (HEADERS, END_HEADERS, 1), &[0x88]).expect("head");
+        assert!(matches!(poll_head(&stream), Poll::Ready(Ok(_))));
+        feed(&h2, &mut r, (DATA, 0, 1), b"not gzip at all").expect("buffered");
+        let (tx, mut body) = crate::reactor::BodyStream::pair();
+        stream.attach(&tx, Some(Inflate::new(super::super::inflate::Coding::Gzip)));
+        assert!(matches!(rt::run(body.next_chunk()), Some(Err(_))));
+        assert!(
+            h2.lock().streams.get(1).is_some_and(|st| st.discarded),
+            "given up"
+        );
+        h2.lock().reap_cancelled();
+        assert!(was_reset(&h2, 1, CANCEL));
+        assert!(h2.lock().streams.is_empty());
     }
 
     /// A malformed response head (here a duplicate `:status`, a 101, an
