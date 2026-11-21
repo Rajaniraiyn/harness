@@ -37,56 +37,11 @@ use crate::policy::{self, ProxyOptions};
 use crate::reactor::ChunkSender;
 use crate::windows::Autologon;
 
+/// A WebSocket on `WinHTTP`, or on the native transport.
 #[cfg(not(feature = "winsock-transport"))]
-use self::ws::PlatformWebSocket as WinHttpWebSocket;
-
-/// A WebSocket on `WinHTTP` or on the native transport.
-#[derive(Debug)]
-pub(crate) enum PlatformWebSocket {
-    #[cfg(not(feature = "winsock-transport"))]
-    WinHttp(WinHttpWebSocket),
-    #[cfg(feature = "winsock-transport")]
-    Native(Box<native::NativeWebSocket>),
-}
-
-impl PlatformWebSocket {
-    pub(crate) async fn send(&self, msg: crate::ws::WsMessage) -> Result<(), NetError> {
-        match self {
-            #[cfg(not(feature = "winsock-transport"))]
-            Self::WinHttp(w) => w.send(msg).await,
-            #[cfg(feature = "winsock-transport")]
-            Self::Native(n) => n.send(msg).await,
-        }
-    }
-
-    pub(crate) async fn recv(&self) -> Result<crate::ws::WsMessage, NetError> {
-        match self {
-            #[cfg(not(feature = "winsock-transport"))]
-            Self::WinHttp(w) => w.recv().await,
-            #[cfg(feature = "winsock-transport")]
-            Self::Native(n) => n.recv().await,
-        }
-    }
-
-    pub(crate) async fn close(&self, code: u16, reason: &str) -> Result<(), NetError> {
-        match self {
-            #[cfg(not(feature = "winsock-transport"))]
-            Self::WinHttp(w) => w.close(code, reason).await,
-            #[cfg(feature = "winsock-transport")]
-            Self::Native(n) => n.close(code, reason).await,
-        }
-    }
-    /// Receive tasks parked on the socket (tests).
-    #[cfg(test)]
-    pub(crate) fn waiting(&self) -> usize {
-        match self {
-            #[cfg(not(feature = "winsock-transport"))]
-            Self::WinHttp(w) => w.waiting(),
-            #[cfg(feature = "winsock-transport")]
-            Self::Native(n) => n.waiting(),
-        }
-    }
-}
+pub(crate) use self::ws::PlatformWebSocket;
+#[cfg(feature = "winsock-transport")]
+pub(crate) use self::native::NativeWebSocket as PlatformWebSocket;
 
 /// Upper bound on one QUIC handshake before a request falls back to TCP
 /// (WinHTTP's, or the Winsock build's own QUIC client, which also stops at
@@ -223,9 +178,7 @@ impl WinHttp {
 
     #[cfg(not(feature = "winsock-transport"))]
     async fn connect_ws(&self, req: Prepared) -> Result<PlatformWebSocket, NetError> {
-        ws::connect(self.session()?, &self.options, req)
-            .await
-            .map(PlatformWebSocket::WinHttp)
+        ws::connect(self.session()?, &self.options, req).await
     }
 }
 

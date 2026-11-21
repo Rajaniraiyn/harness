@@ -484,7 +484,7 @@ fn websocket_probe_on_use() {
                 .connect_ws(Request::get(format!("ws://127.0.0.1:{port}/")))
                 .await
                 .expect("upgrade");
-            let crate::platform::PlatformWebSocket::Native(native_ws) = &ws.inner;
+            let native_ws = &ws.inner;
             let at = native_ws.quiet(Duration::from_millis(200)).expect("uptime");
             ws.send(WsMessage::text("hi")).await.expect("send");
             assert!(native_ws.probe_until(at), "a ping went out with the send");

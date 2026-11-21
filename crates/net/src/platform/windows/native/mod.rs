@@ -143,13 +143,11 @@ impl Native {
         &self,
         req: Prepared,
     ) -> Result<super::PlatformWebSocket, NetError> {
-        ws::connect(&self.shared, req)
-            .await
-            .map(|w| super::PlatformWebSocket::Native(Box::new(w)))
+        ws::connect(&self.shared, req).await
     }
 }
 
-pub(super) use self::ws::NativeWebSocket;
+pub(crate) use self::ws::NativeWebSocket;
 
 /// [`Autologon::Intranet`]: single-label names (`http://intranet/`) and
 /// loopback count as the local intranet.
