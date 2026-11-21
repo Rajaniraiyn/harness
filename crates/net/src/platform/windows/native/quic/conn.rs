@@ -482,6 +482,9 @@ pub(crate) struct Conn {
     // NewReno.
     cwnd: u64,
     ssthresh: u64,
+    /// Congestion avoidance: bytes acknowledged toward the next datagram of
+    /// window (one per window acknowledged, however small each ACK).
+    ca_acked: u64,
     in_flight: u64,
     recovery_start: Option<Instant>,
     hystart: HyStart,
@@ -604,6 +607,7 @@ impl Conn {
             min_rtt: Duration::MAX,
             pto_count: 0,
             cwnd: INITIAL_WINDOW,
+            ca_acked: 0,
             ssthresh: u64::MAX,
             in_flight: 0,
             recovery_start: None,
@@ -1427,6 +1431,7 @@ impl Conn {
             }
         }
         // NewReno: no growth for packets sent during recovery.
+        let before = self.in_flight;
         let mut grow = 0;
         for s in &acked {
             self.in_flight = self.in_flight.saturating_sub(s.size);
@@ -1439,13 +1444,26 @@ impl Conn {
                 }
             }
         }
-        if self.cwnd < self.ssthresh {
+        let mtu = self.mtu as u64;
+        let slow_start = self.cwnd < self.ssthresh;
+        // Only a window in use grows (RFC 9002 §7.8): a connection idling
+        // between small requests would otherwise reach a window it never
+        // sent, then burst it out at the next upload. In slow start half
+        // of it in flight counts (the ACK clock doubles it; Linux's rule).
+        if (slow_start && 2 * before < self.cwnd) || (!slow_start && before + mtu < self.cwnd) {
+            grow = 0;
+        }
+        if slow_start {
             if level == Level::App && self.hystart.on_ack(largest, self.spaces[li].next_pn) {
                 self.ssthresh = self.cwnd;
             }
-            self.cwnd += self.hystart.increase(grow, self.mtu as u64);
+            self.cwnd += self.hystart.increase(grow, mtu);
         } else {
-            self.cwnd += self.mtu as u64 * grow / self.cwnd;
+            self.ca_acked += grow;
+            if self.ca_acked >= self.cwnd {
+                self.ca_acked -= self.cwnd;
+                self.cwnd += mtu;
+            }
         }
         if level != Level::Initial {
             self.pto_count = 0;
@@ -1600,6 +1618,7 @@ impl Conn {
             self.hystart.on_loss();
             self.ssthresh = (self.cwnd / 2).max(MIN_WINDOW);
             self.cwnd = self.ssthresh;
+            self.ca_acked = 0;
         }
         if let Some((.., left)) = &mut self.undo {
             *left += fresh;
@@ -2880,6 +2899,47 @@ mod tests {
         c.stream_acked(id, 1000, 1000, false);
         assert_eq!(st(&c).tx_base, 2000, "still advances");
         assert!(st(&c).tx_acked.is_empty(), "{:?}", st(&c).tx_acked);
+    }
+
+    /// One more ack-eliciting 1-RTT packet of `size` in flight (no frames).
+    fn in_flight(c: &mut Conn, size: u64) -> u64 {
+        let sp = &mut c.spaces[2];
+        let pn = sp.next_pn;
+        sp.next_pn += 1;
+        sp.sent.push_back(Sent { pn, time: Instant::now(), size, frames: Vec::new() });
+        c.in_flight += size;
+        pn
+    }
+
+    /// The window grows only while in use (RFC 9002 §7.8), and in
+    /// congestion avoidance by a datagram per window acknowledged however
+    /// large the window (no per-ACK increment rounding to nothing).
+    #[test]
+    fn window_grows_only_in_use() {
+        let mtu = MAX_DATAGRAM as u64;
+        let (mut c, _) = established();
+        let now = Instant::now();
+        for _ in 0..200 {
+            let pn = in_flight(&mut c, mtu);
+            c.on_ack(Level::App, pn, 0, &[(pn, pn)], now).expect("ack");
+        }
+        assert_eq!(c.cwnd, INITIAL_WINDOW, "one small request at a time: application-limited");
+        let pns: Vec<u64> = (0..10).map(|_| in_flight(&mut c, mtu)).collect();
+        for pn in pns {
+            c.on_ack(Level::App, pn, 0, &[(pn, pn)], now).expect("ack");
+        }
+        assert!(c.cwnd > INITIAL_WINDOW, "a full window grows it");
+
+        let (mut c, _) = established();
+        c.ssthresh = 0;
+        c.cwnd = 4_000_000;
+        let mut pns: VecDeque<u64> = (0..c.cwnd / mtu).map(|_| in_flight(&mut c, mtu)).collect();
+        for _ in 0..=c.cwnd / mtu {
+            let pn = pns.pop_front().expect("in flight");
+            c.on_ack(Level::App, pn, 0, &[(pn, pn)], now).expect("ack");
+            pns.push_back(in_flight(&mut c, mtu));
+        }
+        assert_eq!(c.cwnd, 4_000_000 + mtu, "a window acknowledged: one datagram more");
     }
 
     /// A packet declared lost by the packet threshold that an ACK then
