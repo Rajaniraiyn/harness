@@ -14,8 +14,9 @@
 //! periodic wakeups when idle, no spinning. The default ceiling is
 //! `available_parallelism` (cgroup CPU quota and affinity aware); a worker
 //! blocked inside a task (`rt::run` in a task) does not count against it
-//! while it waits, so a stand-in can run what it waits for. Workers apply the runtime `Qos` once at start (timer slack /
-//! nice / `SCHED_IDLE` mapping lives in `qos`).
+//! while it waits, so a stand-in can run what it waits for. Workers apply
+//! the runtime `Qos` once at start (the timer slack / nice / `SCHED_IDLE`
+//! mapping lives in `qos`).
 //!
 //! Class inheritance: a new thread inherits its creator's nice value, policy
 //! and timer slack, and an unprivileged thread cannot raise them back. So the

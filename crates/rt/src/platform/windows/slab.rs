@@ -9,8 +9,8 @@
 //! event (its registration is gone); a slot whose value it did clone stays
 //! alive in that clone. Slots never move or free: memory is the high-water
 //! mark of live registrations, in chunks that double (64, 128, … slots), so
-//! a process with a few sockets holds one 64-slot chunk. A slot whose generation would wrap is retired,
-//! never reused, so a token cannot come back to life however long a stale
+//! a process with a few sockets holds one 64-slot chunk. A slot whose
+//! generation would wrap is retired, never reused, so a token cannot come back to life however long a stale
 //! one waits.
 
 use std::sync::{Mutex, MutexGuard, OnceLock};

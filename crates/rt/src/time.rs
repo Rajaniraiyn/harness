@@ -3,10 +3,11 @@
 //! A [`Sleep`] is an entry in one of its driver's ordered maps (`(deadline,
 //! id)` → waker, sharded by inserting thread), inserted on the first pending
 //! poll, re-keyed on [`Sleep::reset`] and removed on drop: an O(log n) map op
-//! under one short, rarely contended lock, no OS object per sleep. The driver keeps its OS alarm ([`Timer`](platform::Timer)) armed
-//! for the entry with the earliest latest-acceptable instant (`deadline +
-//! leeway`), so a new sleep makes a syscall only when it moves that instant
-//! earlier, and nearby sleeps share one expiry. On expiry the driver wakes
+//! under one short, rarely contended lock, no OS object per sleep. The
+//! driver keeps its OS alarm ([`Timer`](platform::Timer)) armed for the
+//! entry with the earliest latest-acceptable instant (`deadline + leeway`),
+//! so a new sleep makes a syscall only when it moves that instant earlier,
+//! and nearby sleeps share one expiry. On expiry the driver wakes
 //! every entry whose deadline passed and re-arms for the next ([`next_alarm`]:
 //! the earliest latest-acceptable instant, which a later deadline with less
 //! leeway can hold); an early OS fire just re-arms. With no entries the driver
