@@ -13,13 +13,14 @@ memchr, atomic-waker); `"s"` for the typing path (harness, input, find,
 unicode-segmentation, unicode-width). Generic code compiles in the crate that
 instantiates it, so `harness` carries the editor's `Editor<Mentions>` and stays
 `"s"`: `"z"` there measured 44% slower repaint, and `"z"` on find 51% slower
-typing search. harness.exe 776 KB (all 3) → 726 KB (previous layout) → 681 KB
-(this layout), then 522 KB after replacing usage-rs (139 KB) with lexopt.
+typing search. harness.exe 776 KB (all 3) → 726 KB (previous layout) → 682 KB
+(this layout), then 522 KB after replacing usage-rs with lexopt (−145 KB) and
+dropping float formatting (−15 KB); 524,800 bytes at the 2026-11-21 tip.
 Details and the rejected levers: [OPTIMIZATION.md](OPTIMIZATION.md).
 
 **Candidate (still open):** net, rt, qos, http, bytes, memchr at `"s"` as well.
 
-| Fixed `net-ref` build | opt-level 3 baseline | `"s"` set |
+| Fixed `net-ref` build (2026-11-19, before Winsock's own QUIC) | opt-level 3 baseline | `"s"` set |
 |---|---:|---:|
 | net-ref, WinHTTP (default) | 420 KB | 354 KB |
 | net-ref, `winsock-transport` | 690 KB | 553 KB |
@@ -37,25 +38,30 @@ network time per event) ever shows up in a real agent profile. If not, adopt.
 ## 2. Nightly for release builds (`build-std`)
 
 Only Winsock needs it to meet the 500 KB net-client budget; the default
-WinHTTP build is under budget on stable.
+WinHTTP build is under budget on stable. (The Winsock sizes in this section
+predate its own QUIC, a241b52, which added ~125 KB at opt-level 3; on today's
+code nightly alone likely no longer brings Winsock under 500 KB: remeasure
+before deciding.)
 
 **Opt-in lane today:** `mise run build-min` = `-Zbuild-std=std,panic_abort
 -Zbuild-std-features=optimize_for_size -Zlocation-detail=none`: harness.exe
-522 KB → 431 KB, panic messages kept (file/line `<redacted>`), idle RSS, startup
+522 KB → 431 KB (2026-11-20), panic messages kept (file/line `<redacted>`), idle RSS, startup
 and find typing unchanged or faster. `-Ztrim-paths` adds nothing on top;
 `-Cpanic=immediate-abort` would save 20 KB more and stays rejected (below).
 Releases still ship from stable.
 
 **Candidate set:** `-Zbuild-std=std,panic_abort -Zbuild-std-features=panic-unwind`
 (no backtrace), `-Zlocation-detail=none`, `-Ztrim-paths`, plus the `"s"` set.
-WinHTTP 281 KB, Winsock 464 KB. No CPU cost of its own beyond `"s"`.
+WinHTTP 281 KB, Winsock 464 KB (net-ref, before own QUIC). No CPU cost of its
+own beyond `"s"`.
 
 Diagnostics: panic messages kept; file/line shown as `<redacted>`; no
 backtrace (already unsymbolized, because releases are stripped).
 
 Rejected even on nightly:
 
-- **`-Cpanic=immediate-abort`:** saves a further 48–56 KB, but a panic
+- **`-Cpanic=immediate-abort`:** saves a further 48–56 KB on the net-ref
+  candidate set (20 KB on harness.exe build-min), but a panic
   becomes a silent illegal-instruction crash with no hook.
 - **`-Zfmt-debug=none|shallow`:** saves 4–8 KB but changes `{:?}` output,
   which a WebSocket protocol-error message and callers logging `NetError` use.
@@ -81,8 +87,8 @@ our own QUIC in the Winsock build (§7).
 
 | Agent workload (`bench/AGENT_RESULTS.md`) | WinHTTP | Winsock |
 |---|---:|---:|
-| net-ref size, `"s"` set | 354 KB | 553 KB |
-| cold start (first turn) | ~53 ms | ~22 ms |
+| net-ref size, `"s"` set (before own QUIC) | 354 KB | 553 KB |
+| cold start, ms from `main` to the first event | ~53 ms | ~22 ms |
 | idle private memory | 3.3 MB | 1.8 MB |
 | idle handles | 366 | 163 |
 | 30k-turn soak, private / handles / threads | 6.3 MB / 370 / 7 | 4.9 MB / 231 / 11 |
@@ -132,8 +138,8 @@ runs `scripts/pgo.sh`: an instrumented build with the exact release profile,
 the `examples/pgo-train` workload (net + rt over loopback HTTP, find typing,
 the real binary), `llvm-profdata merge`, the optimized build, and a count of
 profile hash mismatches (0 so far). With today's layout: find typing −18%,
-rt scheduling −6%, net and process start flat; harness.exe 521 → 555 KB
-(nightly 406 → 427 KB). Stable rustc cannot optimize cold code for size:
+rt scheduling −6%, net and process start flat; harness.exe 522 → 555 KB
+(nightly build-min 431 → 460 KB). Stable rustc cannot optimize cold code for size:
 `-pgo-cold-func-opt` is a clang option and rustc rejects it, so PGO trades
 size for speed here and stays opt-in.
 
@@ -230,13 +236,13 @@ the server, 64 concurrent requests open 64 QUIC connections (MsQuic and
 quinn: 1), with raw synchronous WinHTTP as with `net`, and whatever
 `MAX_CONNS_PER_SERVER` (1, 4), `DISABLE_STREAM_QUEUE` or
 `FIRST_AVAILABLE_CONNECTION` say. Each request then pays its own packets,
-ACKs and connection state; that, not QUIC itself, is the 4.5x CPU gap to
-MsQuic. Nothing in our layer changes it (connect handle reuse does not
+ACKs and connection state; that, not QUIC itself, is the 5x CPU gap to
+MsQuic at 64-way (1.8x sequential, table below). Nothing in our layer changes it (connect handle reuse does not
 either: raw WinHTTP shares one connect handle and opens 64 connections).
 
 **Why not MsQuic:** Windows ships no user-mode `msquic.dll` (only
-`drivers\msquic.sys` for http.sys), so it would be a shipped DLL (+631 KB
-bench binary), 36 threads, 17.8 MB private in the handshake test and 14.6 ms
+`drivers\msquic.sys` for http.sys), so it would be a shipped DLL (the
+bench binary that loads it is +631 KB), 36 threads, 17.8 MB private in the handshake test and 14.6 ms
 startup when loaded eagerly. Loading it on first HTTP/3 use fixes only the
 start.
 
@@ -246,7 +252,8 @@ extension, traffic secrets per epoch: the calls MsQuic's SChannel backend
 makes), BCrypt the crypto, rt the reactor and timers. Ours is the transport
 (packet spaces, ACK ranges, RFC 9002 loss recovery and PTO with the client
 anti-deadlock probe, NewReno, flow control, Retry, peer key update,
-idle / close) and HTTP/3 framing: ~3,500 lines.
+idle / close) and HTTP/3 framing: ~4,000 lines of code (non-blank,
+non-comment, tests excluded).
 
 Loopback against `bench-h3-server` (quinn + h3), h3 group, 5 runs, medians,
 all columns in one run (`bench/H3_RESULTS.md`, 2026-11-21; native = the
@@ -271,8 +278,9 @@ Winsock build):
 | 10 MB with NAT rebinding, MB/s | 38.0 | **52.8** | 33.4 | 41.8 |
 | binary | (in winhttp.dll) | +125 KB harness.exe | +~600 KB DLL | 2.8 MB bench exe |
 
-harness.exe `--features winsock`: 786,944 -> 912,896 bytes; `bcrypt.dll`
-is delay-loaded (startup imports unchanged).
+harness.exe `--features winsock`: 786,944 -> 912,896 bytes (909,312 on the
+rebased tip); `bcrypt.dll` is delay-loaded, and since 2026-11-21 so are
+`ws2_32`, `secur32` and `crypt32` (no socket or SChannel DLL at start).
 
 The TLS handshake rate is SChannel's (quinn with rustls resumes with 0-RTT;
 SChannel's QUIC mode has no 0-RTT).

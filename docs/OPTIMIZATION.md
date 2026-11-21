@@ -7,14 +7,27 @@ cost on both sides live in [DECISIONS.md](DECISIONS.md).
 
 **Hill-climbing rule:** one lever per step, on top of the current default;
 measure size with `scripts/size-report.sh`, CPU with paired, interleaved runs
-(`bench/`; machine drift is ±5–10% even over 20 rounds, so pair a no-op change
-as a control), RSS on an idle REPL. Record the result here, then keep or revert.
+(`bench/`, `BENCH_BASE=dir`: the pairs table says what the runs resolve, two
+standard errors of the median ratio, and calls anything smaller `~`), RSS on
+an idle REPL. Record the result here, then keep or revert.
+
+The bench's own noise, measured with a same-binary control (bench-rt against
+a copy of itself, 10 runs, cycles/op): it was ±9–17% on the rt group until
+four fixes (2026-11-21): the rt scenarios repeat their round for at least a
+second (`blocking` was one ~5 ms round); children run on the fastest core
+class of a hybrid CPU (`BENCH_ALL_CORES=1` opts out: pingpong spread 3.6 →
+0.4%, blocking 11.5 → 6.6%); paired runs alternate which side goes first (the
+second process ran ~13% slower on `blocking` in every run); and the pairs
+table reports its resolution. Now, at 10 runs: spawn and pingpong resolve
+±0.5%, blocking and timers ±8%, fanout ±17%. fanout is rt's own bimodality,
+not the bench's: within one process its rounds sit at ~850, ~1,100 or ~335
+cycles/op depending on how many consumers contend for the lane lock.
 
 ## Lanes
 
 | Command | Toolchain | What | harness.exe (Windows) |
 |---|---|---|---:|
-| `mise run build` | stable | default release | 522 KB |
+| `mise run build` | stable | default release | 513 KiB (524,800 bytes, 2026-11-21; the rows below 2026-11-20, at 522 KB) |
 | `mise run build-pgo` | stable | + PGO (`scripts/pgo.sh`) | 555 KB |
 | `mise run build-min` | nightly | std rebuilt: `optimize_for_size`, `-Zlocation-detail=none` | 431 KB |
 | `mise run build-min-pgo` | nightly | build-min + PGO | 460 KB |
@@ -22,16 +35,31 @@ as a control), RSS on an idle REPL. Record the result here, then keep or revert.
 Stable is what ships. The nightly and PGO lanes stay buildable so either can
 become the default without rework (see DECISIONS.md §2, §4).
 
-## Measured state (Windows 11, 2026-11-20)
+## Measured state (Windows 11, 2026-11-21)
 
-| Metric | Value |
-|---|---|
-| harness.exe, stable | 524,800 bytes |
-| idle REPL (stdin piped): working set / private | 3.9 MB / 0.7 MB |
-| idle interactive console with the @-mention index: working set / private | 4.2 MB / 0.9 MB |
-| idle CPU, context switches (5 s) | 0 ms, 0 |
-| modules loaded while idle | 6 (exe, ntdll, kernel32, kernelbase, ucrtbase, vcruntime140) |
-| `--help` / `--version` | ≈ process-creation time (6–19 ms depending on machine load) |
+Idle REPL = stdin piped, sampled after 1 s and again 5 s later; medians of 7
+runs, both builds interleaved. Agent rows: `BENCH_ONLY=agent
+BENCH_AGENT_ONLY=net,net-winsock`, 5 sessions + 2 soaks of 1,000 turns
+(children on the fastest core class, see the bench noise note above).
+
+| Metric | default (WinHTTP) | `--features winsock` |
+|---|---:|---:|
+| harness.exe, stable | 524,800 bytes | 908,288 bytes |
+| idle REPL: working set / private | 3.9 MB / 0.7 MB | 3.9 MB / 0.7 MB (was 4.6 / 0.9 before the delay-loads) |
+| idle REPL: CPU / context switches over 5 s / threads | 0 ms / ≤ 1 / 4 | 0 ms / ≤ 1 / 4 |
+| modules loaded while idle | 6 (exe, ntdll, kernel32, kernelbase, ucrtbase, vcruntime140) | the same 6 (was 11) |
+| `--help` / `--version` | ≈ process creation: 4.6 ms quiet, ~7 ms under load | the same (was +0.9 ms) |
+| idle interactive console with the @-mention index: working set / private (2026-11-20) | 4.2 MB / 0.9 MB | — |
+| agent session: cold first event, ms from spawn / from `main` | 69 / 35 | 162 / 122\* |
+| agent warm turn: Mcycles / context switches / client-added ms | 66 / 369 / 1.6 | 46 / 574 / 1.3 |
+| agent turn event lag p50 / p99 µs | 239 / 1,127 | 188 / 332 |
+| agent idle (20 s): Mcycles / wakeups/s / private / handles | 3.4 / 0.89 / 3.2 MB / 366 | 1.4 / 0.30 / 1.8 MB / 186 |
+| 1,000-turn soak: private B/turn / handles per 100 turns / end private | 739 / 0.02 / 3.8 MB | 217 / −1.1 / 0.8 MB |
+| stale pooled connection after a server FIN | ok (no app retry) | ok |
+
+\* The Winsock build waits up to 100 ms for `100 Continue` before the first
+large upload to an origin that may ask for Windows credentials, and the
+bench's `localhost` server counts as intranet (DECISIONS.md §3).
 
 ## In place (all OSes unless noted)
 
@@ -45,6 +73,7 @@ become the default without rework (see DECISIONS.md §2, §4).
 | rt's async lane on a private thread pool (Windows) | 64-way concurrent requests 7.5× faster; no idle cost beyond 1 thread | `crates/rt/src/platform/windows/tpool.rs` |
 | delay-load `winhttp.dll` (Windows) | idle working set −0.41 MB, private −112 KB; +2.5 KB | `build.rs` |
 | delay-load `bcryptprimitives.dll` (Windows) | idle working set −144 KB, one loader thread fewer | `build.rs` |
+| delay-load `ws2_32`, `secur32`, `crypt32`, `bcrypt` (Winsock build) | idle working set 4556 → 3868 KB, private 884 → 732 KB, modules 11 → 6, `--version` 5.5 → 4.7 ms; +1 KB | `build.rs` |
 | segment heap (Windows manifest) | agent soak flat at 6.3–7.4 MB vs the legacy heap creeping | `harness.manifest` |
 | libcurl through `dlopen` (Linux) | not a startup import | `crates/net` (dlopen2) |
 
@@ -108,7 +137,9 @@ rejected above). See DECISIONS.md §3.
 Levers rejected for the WinHTTP build were judged on a build whose CPU is
 mostly inside WinHTTP. The Winsock stack does its own parsing, TLS framing
 and HTTP/2, so each lever is measured again there (`--features winsock`;
-`FEATURES=winsock bash scripts/pgo.sh`). Measured 2026-11-20, AC power:
+`FEATURES=winsock bash scripts/pgo.sh`). Measured 2026-11-20, AC power,
+before the Winsock build had its own QUIC (a241b52, +125 KB; 909,312 bytes
+plain on the 2026-11-21 tip):
 
 | Lever on Winsock | Size | Effect |
 |---|---:|---|
@@ -173,7 +204,8 @@ OS before and after.
   vs delay-loads (PE), needed libs and relocation counts (ELF), dylibs
   (Mach-O), and the per-section delta. Needs `rustup component add llvm-tools`.
 - `cargo bloat --release --crates` / `-n 40` and `cargo llvm-lines --release`
-  (installed through `mise.local.toml`): what takes space, and which generics
+  (`cargo install cargo-bloat cargo-llvm-lines`, or a local, gitignored
+  `mise.local.toml`): what takes space, and which generics
   multiply. Generic code is attributed to the crate that instantiates it.
 - `scripts/pgo.sh` (`mise run build-pgo`): its training run prints phase
   timings, so plain-vs-PGO comparisons need no extra harness.
