@@ -25,6 +25,8 @@ const SEQ_TIMEOUT: Duration = Duration::from_millis(100);
 pub(crate) trait ByteSource {
     /// Next byte. `timeout: None` waits indefinitely. `Ok(None)` = timed out or end of input.
     fn next_byte(&mut self, timeout: Option<Duration>) -> std::io::Result<Option<u8>>;
+    /// Give back the byte the last `next_byte` returned, to start the next key.
+    fn unread(&mut self);
 }
 
 /// Decode one key starting with `first`. `Ok(None)`: a recognized sequence with no
@@ -236,7 +238,13 @@ fn decode_utf8(first: u8, src: &mut impl ByteSource) -> std::io::Result<Option<K
     let mut buf = [first, 0, 0, 0];
     for slot in &mut buf[1..width] {
         match src.next_byte(Some(SEQ_TIMEOUT))? {
-            Some(b) => *slot = b,
+            Some(b) if b & 0xc0 == 0x80 => *slot = b,
+            // Not a continuation (an 8-bit Meta key, a stray byte): drop the
+            // lead alone, the byte starts the next key.
+            Some(_) => {
+                src.unread();
+                return Ok(None);
+            }
             None => return Ok(None),
         }
     }
@@ -306,6 +314,10 @@ impl ByteSource for Replay<'_> {
         }
         (self.stalled, self.wanted) = (true, timeout);
         Err(std::io::ErrorKind::WouldBlock.into())
+    }
+
+    fn unread(&mut self) {
+        self.used -= 1;
     }
 }
 
@@ -702,6 +714,10 @@ pub(crate) mod tests {
                 self.j = 0;
             }
         }
+
+        fn unread(&mut self) {
+            self.j -= 1;
+        }
     }
 
     fn keys_b(bursts: &[&[u8]]) -> Vec<KeyEvent> {
@@ -870,6 +886,19 @@ pub(crate) mod tests {
         );
         // Invalid lead byte dropped.
         assert_eq!(keys(b"\xffa"), vec![KeyEvent::plain(KeyCode::Char('a'))]);
+        // A lead byte without its continuation (8-bit Meta: Alt+a is `0xE1`)
+        // drops alone; the next keys survive, blocking or not.
+        let ab = [
+            KeyEvent::plain(KeyCode::Char('a')),
+            KeyEvent::plain(KeyCode::Char('b')),
+        ];
+        assert_eq!(keys(b"\xe1ab"), ab);
+        assert_eq!(keys(b"\xe1\x81ab"), ab, "two of three bytes");
+        let mut p = Pending::default();
+        p.extend(b"\xe1ab");
+        assert_eq!(p.next_key().expect("decode"), Decoded::Nothing);
+        assert_eq!(p.next_key().expect("decode"), Decoded::Key(ab[0].clone()));
+        assert_eq!(p.next_key().expect("decode"), Decoded::Key(ab[1].clone()));
     }
 
     #[test]
@@ -906,6 +935,10 @@ mod checks {
             let b = self.bytes.get(self.pos).copied();
             self.pos += usize::from(b.is_some());
             Ok(b)
+        }
+
+        fn unread(&mut self) {
+            self.pos -= 1;
         }
     }
 
