@@ -29,7 +29,10 @@ fn main() {
         "/MANIFESTUAC:NO",
         // CET shadow stacks (hardware-enforced return addresses; no measurable cost).
         "/CETCOMPAT",
-        // Delay/implicit DLL loads only from System32 (no DLL planting from cwd/PATH).
+        // The loader resolves implicit imports from System32 only (no DLL
+        // planting from cwd/PATH). Delay loads follow it only as far as the
+        // delay helper passes the image's DependentLoadFlags on: not verified
+        // here, so the delay-loaded DLLs below are not covered by this claim.
         "/DEPENDENTLOADFLAG:0x800",
         // No COFF group table (the POGO debug-directory entry, ~1 KB):
         // only size tools and MSVC PGO read it, never the loader.
