@@ -483,22 +483,7 @@ impl Painter {
         if repaint == Repaint::Nothing {
             return;
         }
-        let (crow, cpos) = self.measure(line);
-        let cur = self.row_top(crow) + cpos.row;
-        let all = self.row_top(self.rows.len());
-        let (wtop, wend) = self.window(cur, all);
-        // With suggestions open, end the input window on the cursor's screen row
-        // so the list sits directly under the active `@` instead of under later
-        // multiline rows (those reappear when the list closes).
-        let wend = if self.menu_rows() > 0 {
-            (cur + 1).clamp(wtop + 1, wend)
-        } else {
-            wend
-        };
-        let target = Pos {
-            row: cur - wtop,
-            col: cpos.col,
-        };
+        let (wtop, wend, all, target) = self.visible_rows(line);
         if repaint == Repaint::Cursor && self.shown == Some((wtop, wend)) {
             self.move_to(target);
             return;
@@ -558,7 +543,14 @@ impl Painter {
                 row_start(prefix, body, width, k1)
             };
             let query = active_in_painted(line, r.clone(), active.as_ref());
-            paint_run(&mut f, body, a..b, token_spans(line, r), query.as_ref(), style);
+            paint_run(
+                &mut f,
+                body,
+                a..b,
+                token_spans(line, r),
+                query.as_ref(),
+                style,
+            );
 
             if k1 == n && row_end.row > k0 && row_end.col == 0 {
                 // Ended exactly at the margin: leave pending-wrap for a real row.
@@ -588,6 +580,28 @@ impl Painter {
         if self.caps.sync {
             self.frame.push_str("\x1b[?2026l");
         }
+    }
+
+    /// The screen rows of the input to show (`wtop..wend` of `all`) and where the
+    /// cursor lands inside them.
+    fn visible_rows(&mut self, line: &mut LineBuf) -> (usize, usize, usize, Pos) {
+        let (crow, cpos) = self.measure(line);
+        let cur = self.row_top(crow) + cpos.row;
+        let all = self.row_top(self.rows.len());
+        let (wtop, wend) = self.window(cur, all);
+        // With suggestions open, end the input window on the cursor's screen row
+        // so the list sits directly under the active `@` instead of under later
+        // multiline rows (those reappear when the list closes).
+        let wend = if self.menu_rows() > 0 {
+            (cur + 1).clamp(wtop + 1, wend)
+        } else {
+            wend
+        };
+        let target = Pos {
+            row: cur - wtop,
+            col: cpos.col,
+        };
+        (wtop, wend, all, target)
     }
 
     /// Buffer range of the open `@` query (`menu.start..cursor`), if any.
@@ -643,7 +657,14 @@ impl Painter {
                 f.push(' ');
                 room -= 1;
             }
-            room -= push_marked(f, &item.label, item.label_marks.iter().copied(), room, s, row);
+            room -= push_marked(
+                f,
+                &item.label,
+                item.label_marks.iter().copied(),
+                room,
+                s,
+                row,
+            );
             if !item.detail.is_empty() && room > 2 {
                 f.push_str("  ");
                 f.push_str(detail);
@@ -1270,10 +1291,7 @@ mod tests {
         assert_eq!(f, "…folder/", "the nearest folders kept");
         f.clear();
         assert_eq!(push_marked(&mut f, "main.rs", [0, 3], 4, s, ""), 4);
-        assert_eq!(
-            f, "\x1b[1mm\x1b[0mai\x1b[1mn\x1b[0m",
-            "clipped at the room"
-        );
+        assert_eq!(f, "\x1b[1mm\x1b[0mai\x1b[1mn\x1b[0m", "clipped at the room");
         f.clear();
         assert_eq!(
             push_marked(&mut f, "a\tb", [], 10, s, ""),

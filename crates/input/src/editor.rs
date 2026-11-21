@@ -60,18 +60,19 @@ enum Tty {
 
 impl Tty {
     fn detect() -> io::Result<Self> {
+        // Pipes use cooked input whatever `TERM` says (CI and editors' shells
+        // often export `TERM=dumb`).
+        if !(io::stdin().is_terminal() && io::stdout().is_terminal()) {
+            return Ok(Self::Cooked);
+        }
         let term_env = std::env::var_os("TERM");
-        // `TERM=dumb` cannot drive the line editor; reject for now (no cooked
-        // fallback). Pipes still use cooked input.
+        // A `TERM=dumb` terminal cannot drive the line editor; reject for now
+        // (no cooked fallback on a terminal).
         if term_env.as_deref() == Some(OsStr::new("dumb")) {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "TERM=dumb is not supported",
             ));
-        }
-        let interactive = io::stdin().is_terminal() && io::stdout().is_terminal();
-        if !interactive {
-            return Ok(Self::Cooked);
         }
         Ok(match Term::open()? {
             Some(term) => Self::Interactive {
@@ -420,19 +421,14 @@ impl<H: Helper> Editor<H> {
                 let folder = pick.insert.trim_end().ends_with('/');
                 // Tab into a folder keeps the `@` query open; Enter attaches it.
                 let descend = matches!(action, Complete) && folder;
-                let insert = if descend {
-                    pick.insert.clone()
-                } else if folder {
-                    let mut s = pick.insert.trim_end().to_owned();
-                    s.push(' ');
-                    s
+                // An attached folder ends in a space, like an attached file.
+                let insert = if folder && !descend {
+                    format!("{} ", pick.insert.trim_end())
                 } else {
                     pick.insert.clone()
                 };
                 line.replace_before_cursor(start, &insert);
-                if !descend
-                    && let Some(label) = &pick.token
-                {
+                if !descend && let Some(label) = &pick.token {
                     let end = start + insert.trim_end().len();
                     line.add_token(start..end, label.clone());
                 }
@@ -586,7 +582,7 @@ mod tests {
         // Tab into a folder: no token yet, keep suggesting inside it.
         assert!(ed.menu_action(&Action::Complete, &mut line).is_some());
         assert_eq!(line.text(), "see @src/");
-        assert!(line.tokens_in(0..line.text().len()).is_empty());
+        assert_eq!(line.tokens_in(0..line.text().len()), []);
         ed.suggest(&line);
         assert_eq!(shown(&ed), ["lib.rs", "main.rs"]);
         // Cycle and accept a file with Enter: a token plus a space.
@@ -608,7 +604,11 @@ mod tests {
         ed.suggest(&line);
         assert!(line.delete_left());
         ed.suggest(&line);
-        assert_eq!(shown(&ed), ["main.rs"], "editing the mention suggests again");
+        assert_eq!(
+            shown(&ed),
+            ["main.rs"],
+            "editing the mention suggests again"
+        );
 
         // Enter on a folder attaches it as a token (Tab would have descended).
         let mut line = LineBuf::default();
