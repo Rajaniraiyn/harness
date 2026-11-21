@@ -49,6 +49,7 @@ async fn main() {
         .scenario
         .trim_start_matches("loss_")
         .trim_start_matches("rebind_")
+        .trim_start_matches("delay_")
         .to_owned();
     let mut b = reqwest::Client::builder()
         .no_proxy()

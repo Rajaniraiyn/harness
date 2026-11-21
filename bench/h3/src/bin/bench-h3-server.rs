@@ -12,11 +12,14 @@
 //!   userspace cannot drop TCP segments);
 //! - `rebind`: moves its upstream UDP socket to a new source port every
 //!   `BENCH_REBIND_EVERY` (400) client datagrams — a NAT rebinding as the server sees
-//!   it — and cuts relayed TCP connections after 1 MiB (what a rebinding does to TCP).
+//!   it — and cuts relayed TCP connections after 1 MiB (what a rebinding does to TCP);
+//! - `delay`: a bottleneck path for UDP: 10 ms each way, 100 MB/s, a 10 ms tail-drop
+//!   queue (see [`delay_front`]), so congestion control meets a real BDP and queue.
 //!
 //! `POST /upload` reads the request body and answers its length in bytes (text).
 //!
-//! Prints `direct <port>`, `loss <port>`, `rebind <port>` on stdout, then serves until
+//! Prints `direct <port>`, `loss <port>`, `rebind <port>`, `delay <port>` on stdout,
+//! then serves until
 //! stdin closes (the driver exiting). A `stats` line on stdin answers
 //! `stats <tcp> <quic>`: connections accepted so far (TCP, QUIC incoming), so the
 //! driver counts the connections each client run opened. Relay counters go to stderr
@@ -92,7 +95,8 @@ async fn main() {
         },
     )
     .await;
-    println!("direct {port}\nloss {loss}\nrebind {rebind}");
+    let delay = delay_front(upstream).await;
+    println!("direct {port}\nloss {loss}\nrebind {rebind}\ndelay {delay}");
     let _ = std::io::stdout().flush();
     std::thread::spawn(|| {
         for line in std::io::stdin().lines() {
@@ -250,6 +254,10 @@ fn quic_server(
     let mut transport = quinn::TransportConfig::default();
     transport
         .max_concurrent_bidi_streams(1024u32.into())
+        // Multi-MB windows as production servers use, so the `delay` front's
+        // bottleneck (2 MB BDP), not flow control, limits an upload.
+        .stream_receive_window((16u32 << 20).into())
+        .receive_window((32u32 << 20).into())
         .max_idle_timeout(Some(Duration::from_secs(10).try_into().expect("idle")));
     server.transport_config(Arc::new(transport));
     server.migration(true);
@@ -638,4 +646,137 @@ async fn session(
         reader,
         datagrams: 0,
     })
+}
+
+// ---------------------------------------------------------------- delay front
+
+/// A bottleneck link one way: datagrams leave at `rate` bytes/s after a fixed
+/// `delay`; one that would wait in the queue longer than `queue` is dropped (a
+/// tail-drop router buffer), so a sender overshooting the path sees loss the way it
+/// would on a real one.
+struct Link {
+    q: std::sync::Mutex<LinkQueue>,
+    cv: std::sync::Condvar,
+    rate: f64,
+    delay: Duration,
+    queue: Duration,
+}
+
+struct LinkQueue {
+    /// (due, datagram, destination): `None` = upstream (the session's socket).
+    items: std::collections::VecDeque<(std::time::Instant, Vec<u8>, Dest)>,
+    /// When the bottleneck finishes serializing what is queued.
+    busy_until: std::time::Instant,
+}
+
+#[derive(Clone)]
+enum Dest {
+    Up(Arc<std::net::UdpSocket>),
+    Down(Arc<std::net::UdpSocket>, SocketAddr),
+}
+
+impl Link {
+    fn new(rate: f64, delay: Duration, queue: Duration) -> Arc<Self> {
+        let link = Arc::new(Self {
+            q: std::sync::Mutex::new(LinkQueue {
+                items: std::collections::VecDeque::new(),
+                busy_until: std::time::Instant::now(),
+            }),
+            cv: std::sync::Condvar::new(),
+            rate,
+            delay,
+            queue,
+        });
+        let l = Arc::clone(&link);
+        std::thread::spawn(move || l.run());
+        link
+    }
+
+    fn push(&self, d: &[u8], dest: Dest) {
+        let now = std::time::Instant::now();
+        let mut q = self.q.lock().expect("link");
+        let start = q.busy_until.max(now);
+        if start - now > self.queue {
+            DROPPED.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        let done = start + Duration::from_secs_f64(d.len() as f64 / self.rate);
+        q.busy_until = done;
+        q.items.push_back((done + self.delay, d.to_vec(), dest));
+        drop(q);
+        self.cv.notify_one();
+    }
+
+    /// Deliver each datagram at its due time (`thread::sleep` is a
+    /// high-resolution wait on Windows).
+    fn run(&self) {
+        loop {
+            let mut q = self.q.lock().expect("link");
+            let Some(&(due, ..)) = q.items.front() else {
+                drop(self.cv.wait(q).expect("link"));
+                continue;
+            };
+            let now = std::time::Instant::now();
+            if due > now {
+                drop(q);
+                std::thread::sleep(due - now);
+                continue;
+            }
+            let (_, d, dest) = q.items.pop_front().expect("front");
+            drop(q);
+            RELAYED.fetch_add(1, Ordering::Relaxed);
+            let _ = match dest {
+                Dest::Up(s) => s.send(&d),
+                Dest::Down(s, to) => s.send_to(&d, to),
+            };
+        }
+    }
+}
+
+/// The `delay` front: UDP through a [`Link`] each way (`BENCH_DELAY_MS` one-way, 10;
+/// `BENCH_DELAY_MBPS` megabytes/s, 100; `BENCH_DELAY_QUEUE_MS` of queue, 10); TCP is
+/// relayed without delay (h2 rows over it are no reference). Returns the port.
+async fn delay_front(upstream: SocketAddr) -> u16 {
+    let (port, udp, tcp) = bind_pair().await;
+    let rate = env_u64("BENCH_DELAY_MBPS", 100) as f64 * 1e6;
+    let delay = Duration::from_millis(env_u64("BENCH_DELAY_MS", 10));
+    let queue = Duration::from_millis(env_u64("BENCH_DELAY_QUEUE_MS", 10));
+    let (c2s, s2c) = (Link::new(rate, delay, queue), Link::new(rate, delay, queue));
+    // Relay threads block (`udp_rcvbuf` leaves sockets non-blocking for tokio).
+    udp.set_nonblocking(false).expect("blocking");
+    let front = Arc::new(udp);
+    std::thread::spawn(move || {
+        let mut sessions: HashMap<SocketAddr, Arc<std::net::UdpSocket>> = HashMap::new();
+        let mut buf = vec![0; 65_536];
+        loop {
+            let Ok((n, client)) = front.recv_from(&mut buf) else {
+                continue;
+            };
+            let up = sessions.entry(client).or_insert_with(|| {
+                let up = Arc::new(std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind"));
+                up.connect(upstream).expect("connect");
+                udp_rcvbuf(&*up);
+                up.set_nonblocking(false).expect("blocking");
+                let (r, f, back) = (Arc::clone(&up), Arc::clone(&front), Arc::clone(&s2c));
+                std::thread::spawn(move || {
+                    let mut buf = vec![0; 65_536];
+                    while let Ok(n) = r.recv(&mut buf) {
+                        back.push(&buf[..n], Dest::Down(Arc::clone(&f), client));
+                    }
+                });
+                up
+            });
+            c2s.push(&buf[..n], Dest::Up(Arc::clone(up)));
+        }
+    });
+    tokio::spawn(async move {
+        while let Ok((mut down, _)) = tcp.accept().await {
+            tokio::spawn(async move {
+                if let Ok(mut up) = TcpStream::connect(upstream).await {
+                    let _ = tokio::io::copy_bidirectional(&mut down, &mut up).await;
+                }
+            });
+        }
+    });
+    port
 }

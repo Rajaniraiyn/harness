@@ -72,6 +72,7 @@ fn main() {
         .scenario
         .trim_start_matches("loss_")
         .trim_start_matches("rebind_")
+        .trim_start_matches("delay_")
         .to_owned();
     let runtime = rt::Runtime::new();
     let mut builder = net::Client::builder()

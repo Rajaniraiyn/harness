@@ -16,6 +16,7 @@ pub(crate) struct Bases {
     direct: String,
     loss: String,
     rebind: String,
+    delay: String,
     /// The server's stdin / stdout: `stats` → `stats <tcp> <quic>`.
     stats: Mutex<Option<(ChildStdin, BufReader<ChildStdout>)>>,
     _child: Option<Child>,
@@ -27,6 +28,7 @@ impl Bases {
             direct: String::new(),
             loss: String::new(),
             rebind: String::new(),
+            delay: String::new(),
             stats: Mutex::new(None),
             _child: None,
         };
@@ -43,7 +45,7 @@ impl Bases {
         let mut out = child.stdout.take().map(BufReader::new);
         if let Some(out) = &mut out {
             let mut line = String::new();
-            for _ in 0..3 {
+            for _ in 0..4 {
                 line.clear();
                 if out.read_line(&mut line).unwrap_or(0) == 0 {
                     break;
@@ -58,6 +60,7 @@ impl Bases {
             direct: get("direct"),
             loss: get("loss"),
             rebind: get("rebind"),
+            delay: get("delay"),
             stats: Mutex::new(child.stdin.take().zip(out)),
             _child: Some(child),
         }
@@ -81,6 +84,8 @@ impl Bases {
             &self.loss
         } else if scenario.starts_with("rebind_") {
             &self.rebind
+        } else if scenario.starts_with("delay_") {
+            &self.delay
         } else {
             &self.direct
         }
@@ -148,6 +153,8 @@ pub(crate) fn group() -> Group {
             ("loss_conc", skip(false, false, false), None),
             ("loss_big", skip(false, false, false), None),
             ("rebind_big", skip(false, false, true), None),
+            ("delay_big", skip(false, false, true), None),
+            ("delay_up10m", skip(false, false, true), None),
         ],
     }
 }

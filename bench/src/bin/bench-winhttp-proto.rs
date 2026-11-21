@@ -237,6 +237,7 @@ mod imp {
     fn bench_scenario(s: &str) -> String {
         s.trim_start_matches("loss_")
             .trim_start_matches("rebind_")
+        .trim_start_matches("delay_")
             .to_owned()
     }
 }

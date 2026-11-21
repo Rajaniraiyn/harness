@@ -138,6 +138,7 @@ async fn main() {
         .scenario
         .trim_start_matches("loss_")
         .trim_start_matches("rebind_")
+        .trim_start_matches("delay_")
         .to_owned();
     let client = Arc::new(Client::new(&args.arg, &args.flavor));
     let c = Arc::clone(&client);
