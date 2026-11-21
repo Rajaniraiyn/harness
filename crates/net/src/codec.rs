@@ -65,9 +65,25 @@ impl<T, C: Decode<T> + ?Sized> Decode<T> for &C {
 ///
 /// Invariant: the bytes are valid UTF-8. Every constructor checks or
 /// inherits it (`&str`, `String`, [`TryFrom<Bytes>`]).
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Text {
     bytes: Bytes,
+}
+
+/// As `str`, which [`Borrow<str>`] requires: `Bytes` hashes as `[u8]`, so a
+/// derived impl made `map.get("key")` miss an equal `Text` key.
+impl std::hash::Hash for Text {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.as_str().hash(state);
+    }
+}
+
+/// As a string (`"…"`), not a byte list.
+impl fmt::Debug for Text {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self.as_str(), f)
+    }
 }
 
 impl Text {
@@ -203,6 +219,15 @@ impl From<Text> for String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `Borrow<str>` lookups find `Text` keys, and `Debug` reads as text.
+    #[test]
+    fn text_keys_borrow_as_str() {
+        let mut map = std::collections::HashMap::new();
+        map.insert(Text::from("event"), 1);
+        assert_eq!(map.get("event"), Some(&1));
+        assert_eq!(format!("{:?}", Text::from("a\"b")), r#""a\"b""#);
+    }
 
     #[test]
     fn text_roundtrip_zero_copy() {
