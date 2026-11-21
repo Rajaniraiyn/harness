@@ -174,21 +174,35 @@ struct Resend {
     attempt: u8,
 }
 
-/// The current phase's deadline (connect until [`SENT`], then idle). The
-/// timer holds only a `Weak` to the transfer, so it never keeps one alive.
+/// The current phase's deadline (connect until [`SENT`], then idle), with
+/// the phase it was armed for: an expiry is reported against that phase,
+/// whatever moved on since. The timer holds only a `Weak` to the transfer,
+/// so it never keeps one alive.
 struct Deadline {
-    sleep: Mutex<Option<rt::Sleep>>,
+    sleep: Mutex<Option<(rt::Sleep, u8)>>,
     waker: Waker,
 }
 
 impl Deadline {
-    /// A timer for `at`, registered to wake [`Transfer::on_deadline`].
-    fn register(&self, at: Instant) -> rt::Sleep {
+    /// A timer for `at`, registered to wake [`Transfer::on_deadline`];
+    /// `None` when `at` has passed already (nothing would wake then).
+    fn register(&self, at: Instant) -> Option<rt::Sleep> {
         let mut sleep = rt::sleep_until(at);
         // Pending (the deadline is ahead): the poll registers it.
-        let _ = Pin::new(&mut sleep).poll(&mut Context::from_waker(&self.waker));
-        sleep
+        let pending = Pin::new(&mut sleep)
+            .poll(&mut Context::from_waker(&self.waker))
+            .is_pending();
+        pending.then_some(sleep)
     }
+}
+
+/// The timeout a deadline armed for `phase` (`0` / [`SENT`]) reports.
+fn expired(phase: u8) -> NetError {
+    NetError::timeout(if phase & SENT == 0 {
+        TimeoutPhase::Connect
+    } else {
+        TimeoutPhase::Idle
+    })
 }
 
 struct DeadlineWake(Weak<Transfer>);
@@ -490,20 +504,33 @@ impl Transfer {
     /// the slot lock, so a phase change ([`SENT`]) seen by one caller is
     /// seen by the next.
     fn arm(&self, phase: u8, after: Option<Duration>) {
-        let mut slot = crate::util::lock(&self.deadline.sleep);
-        let f = self.flags.load(Ordering::Acquire);
-        if f & DONE != 0 || f & SENT != phase {
-            return;
-        }
-        let Some(after) = after else {
-            *slot = None;
-            return;
+        let passed = {
+            let mut slot = crate::util::lock(&self.deadline.sleep);
+            let f = self.flags.load(Ordering::Acquire);
+            if f & DONE != 0 || f & SENT != phase {
+                return;
+            }
+            // No limit, or one past what `Instant` can hold (the same).
+            let Some(at) = after.and_then(|after| Instant::now().checked_add(after)) else {
+                *slot = None;
+                return;
+            };
+            match &mut *slot {
+                Some((sleep, armed)) if !sleep.is_elapsed() => {
+                    sleep.reset(at);
+                    *armed = phase;
+                    false
+                }
+                // None, or fired (no longer registered).
+                _ => {
+                    *slot = self.deadline.register(at).map(|s| (s, phase));
+                    slot.is_none()
+                }
+            }
         };
-        let at = Instant::now() + after;
-        match &mut *slot {
-            Some(sleep) if !sleep.is_elapsed() => sleep.reset(at),
-            // None, or fired (no longer registered).
-            _ => *slot = Some(self.deadline.register(at)),
+        // A zero budget: no timer would ever fire for it.
+        if passed {
+            self.fail(expired(phase));
         }
     }
 
@@ -633,20 +660,14 @@ impl Transfer {
     /// The timer fired: fail if the deadline really passed (it may have
     /// been pushed back since; then the poll re-registers it).
     fn on_deadline(&self) {
-        let expired = crate::util::lock(&self.deadline.sleep)
+        let phase = crate::util::lock(&self.deadline.sleep)
             .as_mut()
-            .is_some_and(|sleep| {
-                Pin::new(sleep)
-                    .poll(&mut Context::from_waker(&self.deadline.waker))
-                    .is_ready()
+            .and_then(|(sleep, phase)| {
+                let mut cx = Context::from_waker(&self.deadline.waker);
+                Pin::new(sleep).poll(&mut cx).is_ready().then_some(*phase)
             });
-        if expired {
-            let phase = if self.flags.load(Ordering::Acquire) & SENT == 0 {
-                TimeoutPhase::Connect
-            } else {
-                TimeoutPhase::Idle
-            };
-            self.fail(NetError::timeout(phase));
+        if let Some(phase) = phase {
+            self.fail(expired(phase));
         }
     }
 
@@ -664,7 +685,9 @@ impl Transfer {
 
     /// Deliver a [`Transfer::held`] head (before any body byte or end).
     fn release(&self) {
-        if let Some((head, info)) = crate::util::lock(&self.held).take() {
+        // Taken in its own statement: the lock is not held through the wake.
+        let held = crate::util::lock(&self.held).take();
+        if let Some((head, info)) = held {
             self.body_tx.respond_with(head, info);
         }
     }
@@ -691,8 +714,12 @@ impl Transfer {
                 | wh::ERROR_WINHTTP_INVALID_SERVER_RESPONSE
                 | wh::ERROR_WINHTTP_OPERATION_CANCELLED
         );
-        if policy::resend(reused, lost)
-            && let Some(again) = crate::util::lock(&self.resend).take()
+        // Taken in its own statement: the lock is not held through the
+        // close and reopen below.
+        let again = policy::resend(reused, lost)
+            .then(|| crate::util::lock(&self.resend).take())
+            .flatten();
+        if let Some(again) = again
             && self.mark_done()
         {
             // This attempt ends quietly; the consumer's sender moves on.

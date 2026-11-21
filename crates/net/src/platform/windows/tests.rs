@@ -1561,6 +1561,41 @@ fn connect_deadline_until_the_head_is_written() {
     wait_zero(&LIVE_TRANSFERS, "transfers");
 }
 
+/// Budgets at the edges: a zero connect budget fails at once (its timer
+/// was already due, so nothing would have woken it), and an upgrade whose
+/// `101` never comes fails within the connect budget, with `idle` unset
+/// (`WinHTTP`'s receive timeout is then off).
+#[test]
+fn deadlines_at_the_edges_still_fire() {
+    let _g = serial();
+    let silent = loopback_server(|mut conn| {
+        let _ = conn.read(&mut [0u8; 4096]);
+        std::thread::sleep(Duration::from_secs(10));
+    });
+    let zero = builder()
+        .proxy(crate::ProxyOptions::None)
+        .connect_timeout(Duration::ZERO)
+        .timeout(Duration::from_secs(20))
+        .build()
+        .expect("client");
+    let t0 = Instant::now();
+    let r = block_on(zero.send(Request::get(format!("http://127.0.0.1:{silent}/"))));
+    assert_eq!(r.err(), Some(NetError::timeout(TimeoutPhase::Connect)));
+    assert!(t0.elapsed() < Duration::from_secs(2), "{:?}", t0.elapsed());
+
+    let c = builder()
+        .proxy(crate::ProxyOptions::None)
+        .connect_timeout(Duration::from_millis(500))
+        .build()
+        .expect("client");
+    let t0 = Instant::now();
+    let r = block_on(c.connect_ws(Request::get(format!("ws://127.0.0.1:{silent}/"))));
+    assert_eq!(r.err(), Some(NetError::timeout(TimeoutPhase::Connect)));
+    assert!(t0.elapsed() < Duration::from_millis(1_500), "{:?}", t0.elapsed());
+    wait_zero(&LIVE_TRANSFERS, "transfers");
+    wait_zero(&LIVE_WS, "sockets");
+}
+
 /// `WinHTTP` can accept a request that met a kept-alive connection the
 /// server was closing and never report on it again (about 1 in 4,000 such
 /// races here, reproduced without this crate). The connect deadline bounds
