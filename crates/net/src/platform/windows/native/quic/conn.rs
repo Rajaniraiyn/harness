@@ -1166,8 +1166,13 @@ impl Conn {
             sp.largest_acked = Some(largest);
         }
         let mut acked: Vec<Sent> = Vec::new();
+        // `sent` ascends, `ranges` descend: one merge pass, not sent x ranges.
+        let mut j = ranges.len();
         sp.sent.retain_mut(|s| {
-            if in_ranges(ranges, s.pn) {
+            while j > 0 && ranges[j - 1].1 < s.pn {
+                j -= 1;
+            }
+            if j > 0 && ranges[j - 1].0 <= s.pn {
                 acked.push(Sent {
                     pn: s.pn,
                     time: s.time,
@@ -1661,14 +1666,17 @@ impl Conn {
                 self.idle_deadline = Some(now + self.idle_timeout());
             }
         }
-        let sp = &mut self.spaces[li];
-        sp.sent.push_back(Sent {
-            pn,
-            time: now,
-            size,
-            eliciting,
-            frames,
-        });
+        // ACK-only packets are neither in flight nor retransmitted: nothing
+        // to remember (a download's ACKs would pile up unacknowledged).
+        if eliciting {
+            self.spaces[li].sent.push_back(Sent {
+                pn,
+                time: now,
+                size,
+                eliciting,
+                frames,
+            });
+        }
         true
     }
 
