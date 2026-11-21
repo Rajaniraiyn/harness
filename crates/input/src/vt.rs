@@ -194,15 +194,17 @@ pub(crate) fn mods_from_param(param: u32) -> Mods {
     )
 }
 
+/// Bracketed paste end marker.
+const PASTE_END: &[u8] = b"\x1b[201~";
+
 /// Body of a bracketed paste, up to `CSI 201 ~`. Blocks: the host has promised the
 /// end marker, and splitting a paste back into keys could submit half of it.
 fn read_paste(src: &mut impl ByteSource) -> std::io::Result<String> {
-    const END: &[u8] = b"\x1b[201~";
     let mut data = Vec::with_capacity(256);
     while let Some(b) = src.next_byte(None)? {
         data.push(b);
-        if data.ends_with(END) {
-            data.truncate(data.len() - END.len());
+        if data.ends_with(PASTE_END) {
+            data.truncate(data.len() - PASTE_END.len());
             break;
         }
     }
@@ -378,12 +380,14 @@ impl Pending {
         if !self.ready() {
             return Ok(Decoded::NeedMore);
         }
-        // A paste in progress waits for its end marker, which starts with
-        // ESC: new bytes without one cannot finish it (no re-scan).
+        // A paste in progress (the only untimed stall) waits for its end
+        // marker: new bytes without it cannot finish it, so only they are
+        // scanned, not the whole paste again (colored logs have ESC in every
+        // read).
         if let Some(s) = &mut self.stall
             && s.deadline.is_none()
-            // The marker (`ESC [ 2 0 1 ~`) may straddle reads: look back 5.
-            && memchr::memchr(0x1b, &self.buf[s.len.saturating_sub(5).max(self.pos)..]).is_none()
+            // The marker may straddle reads: look back 5.
+            && !ends_paste(&self.buf[s.len.saturating_sub(5).max(self.pos)..])
         {
             s.len = self.buf.len();
             return Ok(Decoded::NeedMore);
@@ -434,6 +438,11 @@ impl Pending {
             Err(e) => Err(e),
         }
     }
+}
+
+/// `bytes` hold the whole paste end marker.
+fn ends_paste(bytes: &[u8]) -> bool {
+    memchr::memchr_iter(0x1b, bytes).any(|i| bytes[i..].starts_with(PASTE_END))
 }
 
 /// A key record serialized by the console host in win32-input-mode
@@ -660,6 +669,25 @@ pub(crate) mod tests {
             Decoded::Key(KeyEvent::plain(KeyCode::Char('x')))
         );
         assert!(!p.ready());
+    }
+
+    /// A colored paste (ESC in every read) is scanned once, not re-decoded
+    /// from its start per read: quadratic before, about a second here.
+    #[test]
+    fn colored_paste_is_scanned_once() {
+        let line = "\x1b[31merror\x1b[0m: x\n";
+        let body = line.repeat(1 << 14);
+        let mut p = Pending::default();
+        p.extend(b"\x1b[200~");
+        for chunk in body.as_bytes().chunks(4096) {
+            p.extend(chunk);
+            assert_eq!(p.next_key().expect("decode"), Decoded::NeedMore);
+        }
+        p.extend(PASTE_END);
+        assert_eq!(
+            p.next_key().expect("decode"),
+            Decoded::Key(KeyEvent::plain(KeyCode::Paste(body)))
+        );
     }
 
     /// Past every deadline a test sets.
