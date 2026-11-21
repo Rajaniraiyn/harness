@@ -126,7 +126,7 @@ impl Shared {
         let authority = h1::host_header(&origin.host, origin.port, 0);
         let mut timer = IdleTimer::new(None);
         let mut logon: Option<Handshake> = None;
-        let mut answer = self.preauth(proxy, &mut logon);
+        let mut answer = self.preauth(proxy, &header::PROXY_AUTHENTICATE, &mut logon);
         loop {
             let mut head = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n");
             if let Some(a) = &answer {

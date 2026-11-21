@@ -108,10 +108,12 @@ pub(super) struct Shared {
     quic_cred: OnceLock<Result<Arc<quic::Credential>, NetError>>,
     /// One HTTP/3 connection per origin.
     h3: Mutex<crate::platform::windows::vecmap::VecMap<Origin, Arc<quic::H3Conn>>>,
-    /// Peers that challenged with `Negotiate` / `NTLM` (newest last):
-    /// fresh connections to them answer up front, so a request body goes
-    /// out once. `None`: a server that answered without a challenge.
-    challengers: Mutex<Vec<(Origin, Option<Scheme>)>>,
+    /// Peers that challenged with `Negotiate` / `NTLM` (newest last), and
+    /// whether as a proxy: fresh connections to them answer up front, so a
+    /// request body goes out once. `None`: a server that answered without
+    /// a challenge. The role is part of the key, as the logon policy
+    /// differs: a proxy's challenge never lets an origin be answered.
+    challengers: Mutex<Vec<(Origin, bool, Option<Scheme>)>>,
 }
 
 impl Native {
@@ -282,25 +284,42 @@ impl Shared {
         }
     }
 
-    fn remember(&self, peer: &Origin, scheme: Option<Scheme>) {
+    /// Remember how `peer` answered in the role its `challenge` header
+    /// names.
+    fn remember(&self, peer: &Origin, challenge: &HeaderName, scheme: Option<Scheme>) {
+        let proxy = *challenge == header::PROXY_AUTHENTICATE;
         let mut known = lock(&self.challengers);
-        known.retain(|c| c.0 != *peer);
+        known.retain(|c| (&c.0, c.1) != (peer, proxy));
         if known.len() == MAX_CHALLENGERS {
             known.remove(0);
         }
-        known.push((peer.clone(), scheme));
+        known.push((peer.clone(), proxy, scheme));
     }
 
     /// `origin` may challenge for credentials we would send, and has not
     /// shown whether it does: a large body then waits for its go-ahead.
     fn may_challenge(&self, origin: &Origin) -> bool {
         self.may_logon(origin, &header::WWW_AUTHENTICATE)
-            && !lock(&self.challengers).iter().any(|c| c.0 == *origin)
+            && !lock(&self.challengers)
+                .iter()
+                .any(|c| (&c.0, c.1) == (origin, false))
     }
 
-    /// The first leg for a fresh connection to a known challenger.
-    fn preauth(&self, peer: &Origin, hs: &mut Option<Handshake>) -> Option<Answer> {
-        let scheme = lock(&self.challengers).iter().find(|c| c.0 == *peer)?.1?;
+    /// The first leg for a fresh connection to a known challenger in the
+    /// role `challenge` names, if the policy still lets us answer it.
+    fn preauth(
+        &self,
+        peer: &Origin,
+        challenge: &HeaderName,
+        hs: &mut Option<Handshake>,
+    ) -> Option<Answer> {
+        if !self.may_logon(peer, challenge) {
+            return None;
+        }
+        let proxy = *challenge == header::PROXY_AUTHENTICATE;
+        let known = lock(&self.challengers);
+        let scheme = known.iter().find(|c| (&c.0, c.1) == (peer, proxy))?.2?;
+        drop(known);
         hs.insert(Handshake::new(scheme, &peer.host).ok()?)
             .step(Vec::new())
     }
@@ -319,7 +338,7 @@ impl Shared {
             return None;
         }
         let (scheme, token) = auth::challenge(headers, name)?;
-        self.remember(peer, Some(scheme));
+        self.remember(peer, name, Some(scheme));
         if hs.as_ref().is_none_or(|h| h.scheme() != scheme) {
             *hs = Some(Handshake::new(scheme, &peer.host).ok()?);
         }
@@ -536,7 +555,7 @@ impl Logon {
     /// Answer known challengers up front (a fresh connection).
     fn preauth(&mut self, shared: &Shared, req: &Prepared, origin: &Origin, via: Option<&Origin>) {
         if !req.headers.contains_key(header::AUTHORIZATION) {
-            self.answers[0] = shared.preauth(origin, &mut self.server);
+            self.answers[0] = shared.preauth(origin, &header::WWW_AUTHENTICATE, &mut self.server);
             self.expect = self.answers[0].is_none()
                 && req
                     .body
@@ -548,7 +567,7 @@ impl Logon {
         if let Some(p) = via
             && !req.headers.contains_key(header::PROXY_AUTHORIZATION)
         {
-            self.answers[1] = shared.preauth(p, &mut self.proxy);
+            self.answers[1] = shared.preauth(p, &header::PROXY_AUTHENTICATE, &mut self.proxy);
         }
     }
 
@@ -936,7 +955,7 @@ async fn request_once(
                         && h1::keep_alive(head.version, &head.headers);
                     if expected && head.status != 401 {
                         // Answered without a challenge: no more waiting.
-                        shared.remember(origin, None);
+                        shared.remember(origin, &header::WWW_AUTHENTICATE, None);
                         if head.status == 417 && !retried {
                             // Expectation refused (RFC 9110 §10.1.1): again,
                             // without; replay-safe even if the bounded wait
@@ -1078,6 +1097,25 @@ mod tests {
         assert_eq!(super::expect_wait(Some(ms(5))), super::EXPECT_FLOOR);
         assert_eq!(super::expect_wait(Some(ms(40))), ms(160));
         assert_eq!(super::expect_wait(Some(ms(600))), super::EXPECT_WAIT);
+    }
+
+    /// What a peer's challenge as a proxy taught is never used to answer
+    /// it as an origin server, which the default policy keeps credentials
+    /// from outside the intranet; as a proxy it still is.
+    #[test]
+    fn a_proxy_challenge_never_preauthorizes_an_origin() {
+        use http::header::{PROXY_AUTHENTICATE, WWW_AUTHENTICATE};
+
+        use crate::platform::windows::PlatformClient;
+        let client = PlatformClient::new(std::sync::Arc::default()).expect("client");
+        let shared = &client.native.shared;
+        let uri = "http://proxy.example.com:8080/".parse().expect("uri");
+        let peer = super::Origin::of(&uri).expect("origin");
+        shared.remember(&peer, &PROXY_AUTHENTICATE, Some(super::Scheme::Ntlm));
+        let origin = shared.preauth(&peer, &WWW_AUTHENTICATE, &mut None);
+        assert!(origin.is_none(), "origin role");
+        let proxy = shared.preauth(&peer, &PROXY_AUTHENTICATE, &mut None);
+        assert!(proxy.is_some(), "proxy role");
     }
 
     /// A request that goes away while an HTTP/3 handshake is in progress
