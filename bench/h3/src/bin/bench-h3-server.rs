@@ -127,10 +127,28 @@ async fn main() {
     }
 }
 
+/// UDP receive buffer of every socket here, as a production QUIC server sets it
+/// (quic-go asks for 7 MiB, MsQuic's server several MiB). The Windows default,
+/// 64 KiB, drops datagrams whenever a client sends faster than one tokio task
+/// drains them: WinHTTP's kernel-mode QUIC (http.sys + msquic.sys, send offload)
+/// lost 181 of 7,537 packets on ten 1 MiB uploads and took 1.18 s for them
+/// (0 lost, 99 ms at 8 MiB); a real path paces and its server buffers.
+const UDP_RCVBUF: usize = 8 << 20;
+
+fn udp_rcvbuf<'a, S>(socket: &'a S)
+where
+    &'a S: Into<quinn::udp::UdpSockRef<'a>>,
+{
+    if let Ok(state) = quinn::udp::UdpSocketState::new(socket.into()) {
+        let _ = state.set_recv_buffer_size(socket.into(), UDP_RCVBUF);
+    }
+}
+
 /// A UDP socket and a TCP listener on the same `127.0.0.1` port.
 async fn bind_pair() -> (u16, std::net::UdpSocket, TcpListener) {
     loop {
         let udp = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind udp");
+        udp_rcvbuf(&udp);
         let port = udp.local_addr().expect("udp addr").port();
         if let Ok(tcp) = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await {
             return (port, udp, tcp);
@@ -600,6 +618,7 @@ async fn session(
     pct: u32,
 ) -> std::io::Result<Session> {
     let up = Arc::new(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await?);
+    udp_rcvbuf(&*up);
     up.connect(upstream).await?;
     let (r, f) = (Arc::clone(&up), Arc::clone(front));
     let mut rng = Rng(0xD1B5_4A32_D192_ED03 ^ u64::from(client.port()));
