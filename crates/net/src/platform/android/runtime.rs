@@ -91,8 +91,8 @@ fn created_vm() -> Option<*mut jni::sys::JavaVM> {
     let lib = unsafe { Library::open(Some("libnativehelper.so"), RTLD_NOW) }.ok()?;
     // SAFETY: `JNI_GetCreatedJavaVMs` has exactly this C signature (jni.h).
     let get: GetCreated = *unsafe { lib.get::<GetCreated>(c"JNI_GetCreatedJavaVMs") }.ok()?;
-    // Never closed: `get` stays valid (the VM outlives us).
-    let _ = lib.into_raw();
+    // `lib` lives through the call and is released on return: the VM
+    // pointer belongs to the runtime, not to this reference.
     let mut vm = std::ptr::null_mut();
     let mut n: jsize = 0;
     // SAFETY: room for one VM, as `bufLen` says.

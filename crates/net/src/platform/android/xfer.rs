@@ -1647,32 +1647,18 @@ fn run_hop<'a>(
         decoded: false,
     };
     hooks.respond(status, headers, version, info);
-    let input = if code >= 400 {
-        let err = env
-            .call_method(
-                conn,
-                jni_str!("getErrorStream"),
-                jni_sig!(() -> java.io.InputStream),
-                &[],
-            )
-            .and_then(jni::JValueOwned::l);
-        clear_exception(env);
-        err.ok().filter(|s| !s.is_null())
+    // An error status's body comes from `getErrorStream`; null there is
+    // an empty body (`getInputStream` would throw for the status itself,
+    // turning a valid HTTP error into a body failure).
+    let name = if code >= 400 {
+        jni_str!("getErrorStream")
     } else {
-        None
+        jni_str!("getInputStream")
     };
-    *stream = match input {
-        Some(s) => s,
-        None => env
-            .call_method(
-                conn,
-                jni_str!("getInputStream"),
-                jni_sig!(() -> java.io.InputStream),
-                &[],
-            )
-            .map_err(|e| jerr(env, e))?
-            .l()?,
-    };
+    *stream = env
+        .call_method(conn, name, jni_sig!(() -> java.io.InputStream), &[])
+        .map_err(|e| jerr(env, e))?
+        .l()?;
     if stream.is_null() {
         return Ok(false);
     }
