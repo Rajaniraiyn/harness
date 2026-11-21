@@ -598,6 +598,7 @@ impl StreamRef {
                         tx.fail(e);
                     }
                 }
+                tx.wake();
             }
             let done = st.remote_done;
             if done {
@@ -898,10 +899,27 @@ struct Partial {
 struct Reader {
     hpack: hpack::Decoder,
     partial: Option<Partial>,
+    /// Streams given DATA by this batch of frames: their consumers are
+    /// woken once, after it (one wake per receive, not per frame).
+    fed: Vec<u32>,
 }
 
-/// Process every complete frame in `io.rx`.
+/// Process every complete frame in `io.rx`, then wake the consumers that
+/// got DATA.
 fn read_frames(h2: &H2Conn, io: &mut Conn, r: &mut Reader) -> Result<(), (u32, NetError)> {
+    let res = parse_frames(h2, io, r);
+    if !r.fed.is_empty() {
+        let s = h2.lock();
+        for id in r.fed.drain(..) {
+            if let Some(Sink::Attached { tx, .. }) = s.streams.get(id).map(|st| &st.sink) {
+                tx.wake();
+            }
+        }
+    }
+    res
+}
+
+fn parse_frames(h2: &H2Conn, io: &mut Conn, r: &mut Reader) -> Result<(), (u32, NetError)> {
     let now = Instant::now();
     loop {
         let Some(fh) = parse_frame_head(&io.rx) else {
@@ -991,6 +1009,8 @@ fn frame(
                         if let Err(e) = deliver(tx, inflate.as_mut(), data) {
                             tx.fail(e);
                             st.discarded = true;
+                        } else if r.fed.last() != Some(&id) {
+                            r.fed.push(id);
                         }
                     }
                     Sink::Discard => {}
@@ -1264,6 +1284,7 @@ async fn drive(h2: Arc<H2Conn>, mut io: Conn) {
     let mut reader = Reader {
         hpack: hpack::Decoder::new(HEADER_TABLE),
         partial: None,
+        fed: Vec::new(),
     };
     // Armed only while a deadline exists (see `State::deadline`).
     let mut timer = Timer::default();
@@ -1427,6 +1448,7 @@ mod tests {
         Reader {
             hpack: hpack::Decoder::new(HEADER_TABLE),
             partial: None,
+            fed: Vec::new(),
         }
     }
 

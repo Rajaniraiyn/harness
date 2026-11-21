@@ -629,50 +629,15 @@ impl H3Conn {
             Self::frame_error(s, rid, id, code);
             return;
         }
-        for item in items {
-            let Some(req) = s.reqs.get_mut(&rid) else {
-                return;
-            };
-            match item {
-                Item::Headers(b) => {
-                    if matches!(req.head, HeadSlot::Pending(_)) {
-                        match qpack::decode(&b, MAX_FIELD_SECTION as usize) {
-                            Ok(block) if block.status.is_some_and(|c| c < 200) => {} // 1xx
-                            Ok(block) => set_head(req, Ok(block)),
-                            Err(e) => {
-                                s.conn.reset(id, 0x200); // QPACK_DECOMPRESSION_FAILED
-                                abort_req(s, rid, e.into());
-                                return;
-                            }
-                        }
-                    } else if std::mem::replace(&mut req.trailers, true) {
-                        Self::frame_error(s, rid, id, H3_FRAME_UNEXPECTED);
-                        return;
-                    }
-                    // Trailers: ignored.
-                }
-                Item::Data(d) => {
-                    req.seen = Instant::now();
-                    if matches!(req.head, HeadSlot::Pending(_)) || req.trailers {
-                        Self::frame_error(s, rid, id, H3_FRAME_UNEXPECTED);
-                        return;
-                    }
-                    match &mut req.sink {
-                        Sink::Buffer(v) => v.push(d),
-                        Sink::Attached { tx, inflate } => {
-                            if let Err(e) = deliver(tx, inflate.as_mut(), d) {
-                                tx.fail(e);
-                            }
-                        }
-                        Sink::Discard => {}
-                    }
-                }
-                // SETTINGS / GOAWAY belong on the control stream.
-                Item::Other(..) => {
-                    Self::frame_error(s, rid, id, H3_FRAME_UNEXPECTED);
-                    return;
-                }
-            }
+        // Every DATA piece of this read is queued, then the consumer is
+        // woken once.
+        let fed = items.iter().any(|i| matches!(i, Item::Data(_)));
+        let more = Self::request_items(s, rid, id, items);
+        if fed && let Some(Req { sink: Sink::Attached { tx, .. }, .. }) = s.reqs.get(&rid) {
+            tx.wake();
+        }
+        if !more {
+            return;
         }
         let Some(req) = s.reqs.get_mut(&rid) else {
             return;
@@ -709,6 +674,56 @@ impl H3Conn {
                 other => req.sink = other,
             }
         }
+    }
+
+    /// Act on one read's frames; `false`: the request ended on an error.
+    fn request_items(s: &mut State, rid: u64, id: u64, items: Vec<Item>) -> bool {
+        for item in items {
+            let Some(req) = s.reqs.get_mut(&rid) else {
+                return false;
+            };
+            match item {
+                Item::Headers(b) => {
+                    if matches!(req.head, HeadSlot::Pending(_)) {
+                        match qpack::decode(&b, MAX_FIELD_SECTION as usize) {
+                            Ok(block) if block.status.is_some_and(|c| c < 200) => {} // 1xx
+                            Ok(block) => set_head(req, Ok(block)),
+                            Err(e) => {
+                                s.conn.reset(id, 0x200); // QPACK_DECOMPRESSION_FAILED
+                                abort_req(s, rid, e.into());
+                                return false;
+                            }
+                        }
+                    } else if std::mem::replace(&mut req.trailers, true) {
+                        Self::frame_error(s, rid, id, H3_FRAME_UNEXPECTED);
+                        return false;
+                    }
+                    // Trailers: ignored.
+                }
+                Item::Data(d) => {
+                    req.seen = Instant::now();
+                    if matches!(req.head, HeadSlot::Pending(_)) || req.trailers {
+                        Self::frame_error(s, rid, id, H3_FRAME_UNEXPECTED);
+                        return false;
+                    }
+                    match &mut req.sink {
+                        Sink::Buffer(v) => v.push(d),
+                        Sink::Attached { tx, inflate } => {
+                            if let Err(e) = deliver(tx, inflate.as_mut(), d) {
+                                tx.fail(e);
+                            }
+                        }
+                        Sink::Discard => {}
+                    }
+                }
+                // SETTINGS / GOAWAY belong on the control stream.
+                Item::Other(..) => {
+                    Self::frame_error(s, rid, id, H3_FRAME_UNEXPECTED);
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     /// A malformed request stream: an oversized field section resets the
@@ -1053,6 +1068,7 @@ impl StreamRef {
                     tx.fail(e);
                 }
             }
+            tx.wake();
         }
         if req.remote_done {
             match req.failed.take() {

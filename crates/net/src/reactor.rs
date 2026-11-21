@@ -440,9 +440,32 @@ impl ChunkSender {
             .high_water
             .saturating_sub(self.shared.lock().buffered)
     }
-    /// Queue body bytes while the stream is open (one lock); see [`Pushed`].
+    /// Queue body bytes while the stream is open (one lock) and wake the
+    /// consumer; see [`Pushed`].
     pub(crate) fn push<'a>(&self, chunk: impl Into<Chunk<'a>>) -> Pushed {
         let chunk = chunk.into();
+        let wake = !chunk.as_slice().is_empty();
+        let pushed = self.queue(chunk);
+        if wake && pushed != Pushed::Closed {
+            self.wake();
+        }
+        pushed
+    }
+
+    /// [`Self::push`] without the wake: a backend that hands over a batch
+    /// (every frame of one receive) calls [`Self::wake`] once after it, so
+    /// a consumer that keeps up is woken once per batch, not per frame.
+    #[cfg(all(windows, feature = "winsock-transport"))]
+    pub(crate) fn push_quiet<'a>(&self, chunk: impl Into<Chunk<'a>>) -> Pushed {
+        self.queue(chunk.into())
+    }
+
+    /// Wake the consumer (after [`Self::push_quiet`]).
+    pub(crate) fn wake(&self) {
+        self.shared.waker.wake();
+    }
+
+    fn queue(&self, chunk: Chunk<'_>) -> Pushed {
         let len = chunk.as_slice().len();
         let shared = &*self.shared;
         let (full, pause) = {
@@ -464,9 +487,6 @@ impl ChunkSender {
             };
             (full, pause)
         };
-        if len > 0 {
-            shared.waker.wake();
-        }
         if let Some(control) = pause {
             shared.apply_flow(&control, true);
         }
@@ -724,6 +744,32 @@ mod tests {
         let p = Arc::new(Probe::default());
         tx.set_control(Arc::clone(&p) as Arc<dyn BodyControl>);
         p
+    }
+
+    /// A batch pushed quietly wakes the consumer once, on [`ChunkSender::wake`].
+    #[cfg(all(windows, feature = "winsock-transport"))]
+    #[test]
+    fn quiet_batch_wakes_once() {
+        struct Count(AtomicUsize);
+        impl std::task::Wake for Count {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let (tx, mut rx) = BodyStream::pair();
+        let count = Arc::new(Count(AtomicUsize::new(0)));
+        let waker = Waker::from(Arc::clone(&count));
+        let mut cx = Context::from_waker(&waker);
+        assert!(Pin::new(&mut rx).poll_next(&mut cx).is_pending(), "empty");
+        for _ in 0..8 {
+            tx.push_quiet(Bytes::from(vec![1; COALESCE_MAX]));
+        }
+        assert_eq!(count.0.load(Ordering::SeqCst), 0, "no wake per chunk");
+        tx.wake();
+        assert_eq!(count.0.load(Ordering::SeqCst), 1, "one wake per batch");
+        for _ in 0..8 {
+            assert!(matches!(poll(&mut rx), Poll::Ready(Some(Ok(_)))), "queued");
+        }
     }
 
     #[test]

@@ -294,7 +294,9 @@ fn gzip_header(d: &[u8]) -> Result<Option<usize>, NetError> {
     Ok((d.len() >= at).then_some(at))
 }
 
-/// Push a body chunk to `tx`, through `inflate` for an encoded body (h2, h3).
+/// Queue a body chunk on `tx`, through `inflate` for an encoded body (h2,
+/// h3), without waking the consumer: the caller wakes it once per batch
+/// ([`ChunkSender::wake`]).
 pub(super) fn deliver(
     tx: &ChunkSender,
     inflate: Option<&mut Decoder>,
@@ -302,10 +304,10 @@ pub(super) fn deliver(
 ) -> Result<(), NetError> {
     if let Some(z) = inflate {
         z.feed(&chunk, |b| {
-            tx.push(b);
+            tx.push_quiet(b);
         })
     } else {
-        tx.push(chunk);
+        tx.push_quiet(chunk);
         Ok(())
     }
 }
