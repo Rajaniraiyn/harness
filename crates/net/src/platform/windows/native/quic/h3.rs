@@ -46,6 +46,7 @@ const FRAME_HEADERS: u64 = 0x01;
 const FRAME_SETTINGS: u64 = 0x04;
 const FRAME_GOAWAY: u64 = 0x07;
 const H3_FRAME_ERROR: u64 = 0x106;
+const H3_MESSAGE_ERROR: u64 = 0x10e;
 const H3_EXCESSIVE_LOAD: u64 = 0x107;
 const H3_ID_ERROR: u64 = 0x108;
 const H3_SETTINGS_ERROR: u64 = 0x109;
@@ -160,6 +161,11 @@ impl Frames {
         Ok(())
     }
 
+    /// Between frames: a stream may end only here (RFC 9114 §7.1).
+    fn at_boundary(&self) -> bool {
+        self.buf.is_empty() && self.data_left == 0 && self.skip_left == 0 && self.keep.is_none()
+    }
+
     fn kept(ty: u64, payload: Vec<u8>) -> Item {
         if ty == FRAME_HEADERS {
             Item::Headers(payload)
@@ -190,6 +196,9 @@ struct Req {
     head: HeadSlot,
     sink: Sink,
     frames: Frames,
+    /// DATA still due by `content-length`, from the final head (`Some(0)`:
+    /// no body; from the start for `HEAD`).
+    remaining: Option<u64>,
     remote_done: bool,
     /// A second HEADERS (trailers) arrived: nothing may follow.
     trailers: bool,
@@ -389,6 +398,7 @@ impl H3Conn {
                 head: HeadSlot::Pending(None),
                 sink: Sink::Buffer(Vec::new()),
                 frames: Frames::default(),
+                remaining: (req.method == http::Method::HEAD).then_some(0),
                 remote_done: false,
                 trailers: false,
                 failed: None,
@@ -668,6 +678,14 @@ impl H3Conn {
             return;
         }
         if fin {
+            if !req.frames.at_boundary() {
+                Self::frame_error(s, rid, id, H3_FRAME_ERROR);
+                return;
+            }
+            if req.remaining.is_some_and(|n| n > 0) {
+                Self::malformed(s, rid, id, "body shorter than its content-length");
+                return;
+            }
             let retry = unprocessed(None);
             req.remote_done = true;
             if matches!(req.head, HeadSlot::Pending(_)) {
@@ -700,7 +718,19 @@ impl H3Conn {
                     if matches!(req.head, HeadSlot::Pending(_)) {
                         match qpack::decode(&b, MAX_FIELD_SECTION as usize) {
                             Ok(block) if block.status.is_some_and(|c| c < 200) => {} // 1xx
-                            Ok(block) => set_head(req, Ok(block)),
+                            Ok(block) => {
+                                let Some(status) = block.status else {
+                                    Self::malformed(s, rid, id, "no :status");
+                                    return false;
+                                };
+                                let Ok(remaining) = super::super::h1::announced_len(req.remaining, status, &block.headers)
+                                else {
+                                    Self::malformed(s, rid, id, "bad content-length");
+                                    return false;
+                                };
+                                req.remaining = remaining;
+                                set_head(req, Ok(block));
+                            }
                             Err(e) => {
                                 s.conn.reset(id, 0x200); // QPACK_DECOMPRESSION_FAILED
                                 abort_req(s, rid, e.into());
@@ -719,6 +749,12 @@ impl H3Conn {
                         Self::frame_error(s, rid, id, H3_FRAME_UNEXPECTED);
                         return false;
                     }
+                    let left = req.remaining.map(|n| n.checked_sub(d.len() as u64));
+                    if left == Some(None) {
+                        Self::malformed(s, rid, id, "body beyond its content-length");
+                        return false;
+                    }
+                    req.remaining = left.flatten();
                     match &mut req.sink {
                         Sink::Buffer(v) => v.push(d),
                         Sink::Attached { tx, inflate } => {
@@ -748,6 +784,12 @@ impl H3Conn {
             s.conn.close(code);
         }
         abort_req(s, rid, NetError::Protocol(format!("HTTP/3 frame error {code:#x}")).into());
+    }
+
+    /// A malformed response (RFC 9114 §4.1.2): reset its stream, fail it.
+    fn malformed(s: &mut State, rid: u64, id: u64, what: &str) {
+        s.conn.reset(id, H3_MESSAGE_ERROR);
+        abort_req(s, rid, NetError::Protocol(format!("HTTP/3 malformed response: {what}")).into());
     }
 
     fn uni_data(&self, s: &mut State, id: u64) {
@@ -1217,6 +1259,28 @@ mod tests {
         assert_eq!(check_settings(&[0x06, 0x01, 0x06, 0x02]), Err(H3_SETTINGS_ERROR), "duplicate");
         assert_eq!(check_settings(&[0x02, 0x00]), Err(H3_SETTINGS_ERROR), "HTTP/2 setting");
         assert_eq!(check_settings(&[0x21, 0x00, 0x06, 0x40, 0x00]), Ok(()), "grease + size");
+    }
+
+    /// A stream may end only between frames: never inside a frame header,
+    /// a HEADERS payload, a DATA payload or a skipped frame's.
+    #[test]
+    fn frames_end_only_on_a_boundary() {
+        let parts = [
+            frame(FRAME_HEADERS, b"hdrs"),
+            frame(0x21, b"grease"),
+            frame(FRAME_DATA, b"hello"),
+            frame(FRAME_DATA, b""),
+        ];
+        let wire = parts.concat();
+        let mut ends = vec![0];
+        for p in &parts {
+            ends.push(ends.last().expect("end") + p.len());
+        }
+        for cut in 0..=wire.len() {
+            let mut f = Frames::default();
+            f.feed(&Bytes::copy_from_slice(&wire[..cut]), &mut Vec::new()).expect("feed");
+            assert_eq!(f.at_boundary(), ends.contains(&cut), "cut {cut}");
+        }
     }
 
     #[test]

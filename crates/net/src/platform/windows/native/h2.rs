@@ -1222,11 +1222,9 @@ fn headers(
             // Interim (100 / 103): wait for the final head. HTTP/2 has no 101.
             Some(100 | 102..=199) if !end_stream => return Ok(()),
             Some(status @ 200..) => {
-                let remaining = if st.remaining.is_some() || crate::util::bodyless(status) {
-                    Some(0)
-                } else if let Ok(n) = super::h1::content_length(&decoded.headers) {
-                    n
-                } else {
+                let Ok(remaining) =
+                    super::h1::announced_len(st.remaining, status, &decoded.headers)
+                else {
                     malformed(s, id, h2_error(PROTOCOL_ERROR, "bad content-length"));
                     return Ok(());
                 };

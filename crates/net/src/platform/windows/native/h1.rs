@@ -258,6 +258,27 @@ pub(crate) fn framing(
     })
 }
 
+/// The body length a final h2 / h3 response head announces, which DATA
+/// must match: `prior` when the request fixed it (`Some(0)` for `HEAD`),
+/// none for a 1xx / 204 / 304, else its `Content-Length` (`None`: until
+/// the stream ends).
+///
+/// # Errors
+/// Invalid or conflicting `Content-Length`.
+pub(crate) fn announced_len(
+    prior: Option<u64>,
+    status: u16,
+    headers: &HeaderMap,
+) -> Result<Option<u64>, NetError> {
+    if prior.is_some() {
+        return Ok(prior);
+    }
+    if crate::util::bodyless(status) {
+        return Ok(Some(0));
+    }
+    content_length(headers)
+}
+
 /// The `Content-Length` of a response (repeated equal values collapse).
 ///
 /// # Errors
@@ -602,6 +623,14 @@ mod tests {
         );
         assert_eq!(framing(&get, 304, &h(&[])).ok(), Some(Framing::Empty));
         assert_eq!(framing(&get, 200, &h(&[])).ok(), Some(Framing::Close));
+        // h2 / h3: what DATA must add up to.
+        let cl = h(&[("content-length", "10")]);
+        assert_eq!(announced_len(None, 200, &cl).ok(), Some(Some(10)));
+        assert_eq!(announced_len(Some(0), 200, &cl).ok(), Some(Some(0)), "HEAD");
+        assert_eq!(announced_len(None, 304, &cl).ok(), Some(Some(0)));
+        assert_eq!(announced_len(None, 204, &h(&[])).ok(), Some(Some(0)));
+        assert_eq!(announced_len(None, 200, &h(&[])).ok(), Some(None));
+        assert!(announced_len(None, 200, &h(&[("content-length", "x")])).is_err());
         assert!(keep_alive(Version::HTTP_11, &h(&[])));
         assert!(!keep_alive(
             Version::HTTP_11,

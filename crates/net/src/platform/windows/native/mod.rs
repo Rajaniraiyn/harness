@@ -1125,7 +1125,8 @@ mod tests {
                 let r = shared.h3_link(&origin, &req, &b).await;
                 (r, start.elapsed())
             };
-            let ((gone, ()), waited) = join(join(shared.h3_link(&origin, &req, &a), cancel), other).await;
+            let ((gone, ()), waited) =
+                join(join(shared.h3_link(&origin, &req, &a), cancel), other).await;
             (gone, waited)
         });
         assert!(matches!(gone, Err(crate::NetError::Cancelled)), "{gone:?}");
