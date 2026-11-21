@@ -67,15 +67,13 @@ impl Shared {
                 .transpose()?,
             ProxyOptions::System => {
                 let session = self.winhttp.session()?;
-                if let Some(cache) = &session.proxies {
-                    let (tx, rx) = rt::sync::oneshot::channel();
-                    cache.route(session, origin, move |r| {
-                        let _ = tx.complete(r);
-                    });
-                    let route = rx.await.map_err(|_| NetError::Cancelled)?;
-                    return failover(cache, &route, origin).await;
-                }
-                None
+                let cache = &session.proxies;
+                let (tx, rx) = rt::sync::oneshot::channel();
+                cache.route(session, origin, move |r| {
+                    let _ = tx.complete(r);
+                });
+                let route = rx.await.map_err(|_| NetError::Cancelled)?;
+                return failover(cache, &route, origin).await;
             }
         };
         connect_hop(origin, proxy).await

@@ -143,7 +143,7 @@ pub(crate) fn millis(d: Duration, max: u64) -> u64 {
         .clamp(1, max)
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", feature = "winsock-transport")))]
 fn require_plaintext_proxy(
     proxy: &crate::ProxyOptions,
     reason: &'static str,

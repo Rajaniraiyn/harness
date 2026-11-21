@@ -432,9 +432,7 @@ unsafe extern "system" fn callback(
         } else {
             failed()
         };
-        if let Some(cache) = &ctx.session.proxies {
-            cache.complete(&ctx.origin, &ctx.target, result);
-        }
+        ctx.session.proxies.complete(&ctx.origin, &ctx.target, result);
     });
 }
 

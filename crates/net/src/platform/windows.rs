@@ -33,7 +33,9 @@ use crate::options::HttpVersionPref;
 use crate::options::{ClientOptions, NetworkAccess};
 #[cfg(not(feature = "winsock-transport"))]
 use crate::policy::CREDENTIAL_HEADERS;
-use crate::policy::{self, ProxyOptions};
+#[cfg(not(feature = "winsock-transport"))]
+use crate::policy::ProxyOptions;
+use crate::policy;
 use crate::reactor::ChunkSender;
 use crate::windows::Autologon;
 
@@ -94,9 +96,10 @@ pub(super) struct Session {
     /// This `winhttp.dll` speaks HTTP/3 (probed once at open).
     #[cfg(not(feature = "winsock-transport"))]
     h3: bool,
-    /// System-proxy answers for the native stack ([`ProxyOptions::System`]).
+    /// System-proxy answers for the native stack, the only thing it opens
+    /// a session for (`ProxyOptions::System`).
     #[cfg(feature = "winsock-transport")]
-    proxies: Option<proxy::ProxyCache>,
+    proxies: proxy::ProxyCache,
 }
 
 /// Windows client: `WinHTTP`, under the native stack when the build
@@ -208,6 +211,11 @@ fn cost(hint: ffi::ConnectivityHint) -> NetworkAccess {
 }
 
 fn open_session(options: &ClientOptions) -> Result<Session, NetError> {
+    // The native stack routes custom and no-proxy itself and opens a session
+    // only to resolve the system proxy.
+    #[cfg(feature = "winsock-transport")]
+    let (access, proxy, bypass) = (wh::WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, None, None);
+    #[cfg(not(feature = "winsock-transport"))]
     let (access, proxy, bypass) = match &options.proxy {
         ProxyOptions::Custom(c) => {
             // WinHTTP speaks plaintext HTTP to a named proxy.
@@ -263,7 +271,7 @@ fn open_session(options: &ClientOptions) -> Result<Session, NetError> {
         #[cfg(not(feature = "winsock-transport"))]
         h3,
         #[cfg(feature = "winsock-transport")]
-        proxies: matches!(options.proxy, ProxyOptions::System).then(proxy::ProxyCache::default),
+        proxies: proxy::ProxyCache::default(),
     };
 
     let autologon = match options.autologon {
@@ -271,7 +279,23 @@ fn open_session(options: &ClientOptions) -> Result<Session, NetError> {
         Autologon::Always => wh::WINHTTP_AUTOLOGON_SECURITY_LEVEL_LOW,
         _ => wh::WINHTTP_AUTOLOGON_SECURITY_LEVEL_MEDIUM,
     };
+    // Also governs credentials for a PAC download, so the native stack keeps it.
     ffi::tune(h, wh::WINHTTP_OPTION_AUTOLOGON_POLICY, autologon);
+    #[cfg(not(feature = "winsock-transport"))]
+    tune_transfers(h, options);
+    // Our callbacks only flip atomics, take uncontended locks, issue async
+    // WinHTTP calls (a resolved proxy route starts its waiting requests) and
+    // wake wakers: let WinHTTP run them inline on its I/O threads. That
+    // assumes wakers do not block — true for `rt` (a `SubmitThreadpoolWork`)
+    // and the common executors; a panicking one is contained at the
+    // callback boundary.
+    ffi::tune(h, wh::WINHTTP_OPTION_ASSURED_NON_BLOCKING_CALLBACKS, 1u32);
+    Ok(session)
+}
+
+/// Session options for WinHTTP's own connections (not the native stack's).
+#[cfg(not(feature = "winsock-transport"))]
+fn tune_transfers(h: ffi::Hinternet, options: &ClientOptions) {
     if let Some(n) = options.max_connections_per_host {
         let n = u32::try_from(n.get()).unwrap_or(u32::MAX);
         ffi::tune(h, wh::WINHTTP_OPTION_MAX_CONNS_PER_SERVER, n);
@@ -293,17 +317,10 @@ fn open_session(options: &ClientOptions) -> Result<Session, NetError> {
             SOCKET_PRIORITY_HINT_VERY_LOW,
         );
     }
-    // Our callbacks only flip atomics, take uncontended locks, issue async
-    // WinHTTP calls (a resolved proxy route starts its waiting requests) and
-    // wake wakers: let WinHTTP run them inline on its I/O threads. That
-    // assumes wakers do not block — true for `rt` (a `SubmitThreadpoolWork`)
-    // and the common executors; a panicking one is contained at the
-    // callback boundary.
-    ffi::tune(h, wh::WINHTTP_OPTION_ASSURED_NON_BLOCKING_CALLBACKS, 1u32);
-    Ok(session)
 }
 
 /// `SocketPriorityHintVeryLow` (ws2def.h), the value WinHTTP passes to `SIO_PRIORITY_HINT`.
+#[cfg(not(feature = "winsock-transport"))]
 const SOCKET_PRIORITY_HINT_VERY_LOW: u32 = 0;
 
 /// Session `ENABLE_HTTP_PROTOCOL` for `pref`; `true` when the build has
