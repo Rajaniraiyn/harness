@@ -90,7 +90,7 @@ fn varint(d: &[u8]) -> Option<(usize, usize)> {
     while c & 0x80 != 0 {
         i += 1;
         c = *d.get(i)?;
-        v = (v.checked_add(1)? << 7) | usize::from(c & 0x7f);
+        v = v.checked_add(1)?.checked_mul(128)? | usize::from(c & 0x7f);
     }
     Some((v, i + 1))
 }
@@ -98,9 +98,13 @@ fn varint(d: &[u8]) -> Option<(usize, usize)> {
 /// Append each indexed path under `prefix` (with the prefix removed) to `out`,
 /// `\0`-terminated, in index order. Unmerged entries (stages 1–3 of one path)
 /// appear once; non-UTF-8 paths and files sparse checkout left out are skipped.
-/// `None` for a malformed index and for a split index (`core.splitIndex`),
-/// whose entries are mostly in a shared file this does not read.
+/// `None` for a malformed index (so a reload keeps the previous listing), for
+/// a split index (`core.splitIndex`), whose entries are mostly in a shared
+/// file this does not read, and for any other required extension it does
+/// not know.
 pub(crate) fn read_index(d: &[u8], sha_len: usize, prefix: &str, out: &mut String) -> Option<()> {
+    // Entries and extensions fill exactly what precedes the trailing checksum.
+    let d = d.get(..d.len().checked_sub(sha_len)?)?;
     if d.get(..4)? != b"DIRC" {
         return None;
     }
@@ -114,6 +118,9 @@ pub(crate) fn read_index(d: &[u8], sha_len: usize, prefix: &str, out: &mut Strin
     // v4 paths are deltas against the previous one.
     let mut path: Vec<u8> = Vec::new();
     let mut last_kept: Option<std::ops::Range<usize>> = None;
+    // Listed bytes: a bounded multiple of the input, and offsets that fit the
+    // `u32` in each `Entry`.
+    let budget = d.len().saturating_mul(MAX_EXPANSION).min(u32::MAX as usize);
     for _ in 0..count {
         let start = pos;
         let mode = be32(d, start + 24)?;
@@ -129,10 +136,9 @@ pub(crate) fn read_index(d: &[u8], sha_len: usize, prefix: &str, out: &mut Strin
             pos += n;
             let len = memchr(0, d.get(pos..)?)?;
             path.truncate(path.len().checked_sub(strip)?);
+            // At most the input's own bytes; one over `MAX_PATH` is skipped
+            // below like in v2/v3, the deltas after it still apply.
             path.extend_from_slice(&d[pos..pos + len]);
-            if path.len() > MAX_PATH {
-                return None;
-            }
             pos += len + 1;
             &path
         } else {
@@ -151,10 +157,16 @@ pub(crate) fn read_index(d: &[u8], sha_len: usize, prefix: &str, out: &mut Strin
         let Ok(rel) = std::str::from_utf8(rel) else {
             continue;
         };
-        if last_kept.as_ref().is_some_and(|r| out[r.clone()] == *rel) {
-            continue;
+        if let Some(r) = &last_kept {
+            match rel.cmp(&out[r.clone()]) {
+                std::cmp::Ordering::Greater => {}
+                // Unmerged stages of one path.
+                std::cmp::Ordering::Equal => continue,
+                // Git keeps entries sorted, and lookups binary-search them.
+                std::cmp::Ordering::Less => return None,
+            }
         }
-        if out.len() + rel.len() > d.len().saturating_mul(MAX_EXPANSION) {
+        if out.len() + rel.len() + 1 > budget {
             return None;
         }
         let at = out.len();
@@ -162,16 +174,19 @@ pub(crate) fn read_index(d: &[u8], sha_len: usize, prefix: &str, out: &mut Strin
         last_kept = Some(at..out.len());
         out.push('\0');
     }
-    // Extensions follow the entries (signature, size, body) up to the trailing
-    // checksum; a `link` extension makes this a split index.
-    let end = d.len().saturating_sub(sha_len);
-    while pos + 8 <= end {
-        if &d[pos..pos + 4] == b"link" {
+    // Extensions (signature, size, body) follow the entries. One whose
+    // signature does not start with `A`–`Z` is required: `link` (a split
+    // index) or one unknown here changes what the entries mean; `sdir` only
+    // marks the sparse directory entries skipped above.
+    while pos < d.len() {
+        let sig = d.get(pos..pos + 4)?;
+        if !sig[0].is_ascii_uppercase() && sig != b"sdir" {
             return None;
         }
-        pos += 8 + be32(d, pos + 4)? as usize;
+        let size = be32(d, pos + 4)? as usize;
+        pos = pos.checked_add(8)?.checked_add(size)?;
     }
-    Some(())
+    (pos == d.len()).then_some(())
 }
 
 #[cfg(test)]
@@ -204,9 +219,14 @@ mod tests {
         e
     }
 
+    /// `d` with its (unchecked) SHA-1 trailer.
+    fn sealed(d: &[u8]) -> Vec<u8> {
+        [d, &[0u8; 20]].concat()
+    }
+
     fn read(d: &[u8], prefix: &str) -> Vec<String> {
         let mut out = String::new();
-        read_index(d, 20, prefix, &mut out).expect("valid index");
+        read_index(&sealed(d), 20, prefix, &mut out).expect("valid index");
         out.split_terminator('\0').map(str::to_owned).collect()
     }
 
@@ -255,10 +275,11 @@ mod tests {
             let mut d = header(3, 3);
             d.extend(entry("kept.rs", 0, sha_len));
             d.extend(entry("sparse.rs", SKIP_WORKTREE, sha_len));
-            d.extend(entry("intent.rs", 0x2000, sha_len));
+            d.extend(entry("t-intent.rs", 0x2000, sha_len));
+            d.extend(vec![0u8; sha_len]);
             let mut out = String::new();
             read_index(&d, sha_len, "", &mut out).expect("valid");
-            assert_eq!(out, "kept.rs\0intent.rs\0", "sha {sha_len}");
+            assert_eq!(out, "kept.rs\0t-intent.rs\0", "sha {sha_len}");
         }
     }
 
@@ -274,18 +295,62 @@ mod tests {
         plain.extend(b"TREE");
         plain.extend(3u32.to_be_bytes());
         plain.extend([1, 2, 3]);
-        plain.extend([0u8; 20]);
         assert_eq!(read(&plain, ""), ["a.rs"], "over MAX_PATH skipped");
-        let mut split = d;
-        split.extend(b"link");
-        split.extend(20u32.to_be_bytes());
-        split.extend([0u8; 20]);
-        split.extend([0u8; 20]);
         let mut out = String::new();
+        for (sig, what) in [(b"link", "split index"), (b"zzzz", "unknown required")] {
+            let mut ext = d.clone();
+            ext.extend(sig);
+            ext.extend(20u32.to_be_bytes());
+            ext.extend([0u8; 20]);
+            assert!(
+                read_index(&sealed(&ext), 20, "", &mut out).is_none(),
+                "{what}"
+            );
+        }
+        // Framing: an extension past the checksum, or bytes left over.
+        let mut long = d.clone();
+        long.extend(b"TREE");
+        long.extend(30u32.to_be_bytes());
+        long.extend([0u8; 20]);
         assert!(
-            read_index(&split, 20, "", &mut out).is_none(),
-            "split index"
+            read_index(&sealed(&long), 20, "", &mut out).is_none(),
+            "overlong"
         );
+        let mut tail = d;
+        tail.extend([0u8; 3]);
+        assert!(
+            read_index(&sealed(&tail), 20, "", &mut out).is_none(),
+            "trailing bytes"
+        );
+    }
+
+    #[test]
+    fn v4_long_path_is_skipped_not_fatal() {
+        let long = "d/".repeat(2100);
+        let mut d = header(4, 3);
+        for (strip, suffix) in [(0usize, long.as_str()), (long.len(), "a.rs"), (4, "b.rs")] {
+            d.extend(stat(0o100_644, 0, 0));
+            // Single-byte varints cover 0..=127 only.
+            if strip < 0x80 {
+                d.push(strip as u8);
+            } else {
+                let hi = (strip >> 7) - 1;
+                assert!(hi < 0x80);
+                d.extend([0x80 | hi as u8, (strip & 0x7f) as u8]);
+            }
+            d.extend(suffix.as_bytes());
+            d.push(0);
+        }
+        assert_eq!(read(&d, ""), ["a.rs", "b.rs"]);
+    }
+
+    #[test]
+    fn unsorted_entries_are_malformed() {
+        let mut d = header(2, 2);
+        d.extend(v2_entry("b.rs", 0o100_644, 0));
+        d.extend(v2_entry("a.rs", 0o100_644, 0));
+        let mut out = String::new();
+        assert!(read_index(&sealed(&d), 20, "", &mut out).is_none());
     }
 
     #[test]
@@ -320,6 +385,7 @@ mod tests {
         for p in ["a/b.rs", "a/c.rs", "zz"] {
             valid.extend(v2_entry(p, 0o100_644, 0));
         }
+        valid.extend([0u8; 20]);
         let mut v4 = header(4, 2);
         for (strip, suffix) in [(0u8, "src/a.rs"), (4, "b.rs")] {
             v4.extend(stat(0o100_644, 0, 0));
@@ -327,6 +393,7 @@ mod tests {
             v4.extend(suffix.as_bytes());
             v4.push(0);
         }
+        v4.extend([0u8; 20]);
         for round in 0..20_000 {
             let mut d: Vec<u8> = match round % 3 {
                 0 => (0..next() % 160).map(|_| next() as u8).collect(),
@@ -359,6 +426,9 @@ mod tests {
         // 0x80 0x00 encodes 128 (continuation adds one before shifting).
         assert_eq!(varint(&[0x80, 0x00]), Some((128, 2)));
         assert_eq!(varint(&[0x80]), None, "truncated");
+        // Overflow is caught at the shift too, not only at the `+ 1`.
+        let wide = [[0xff; 9].as_slice(), &[0x7f]].concat();
+        assert_eq!(varint(&wide), None, "past usize");
     }
 
     #[test]
@@ -366,8 +436,13 @@ mod tests {
         let mut out = String::new();
         assert!(read_index(b"nope", 20, "", &mut out).is_none());
         assert!(read_index(&header(9, 0), 20, "", &mut out).is_none());
+        assert!(
+            read_index(&header(2, 0), 20, "", &mut out).is_none(),
+            "no checksum"
+        );
+        assert!(read_index(&sealed(&header(2, 0)), 20, "", &mut out).is_some());
         let mut d = header(2, 1);
-        d.extend([0u8; 10]);
+        d.extend([0u8; 30]);
         assert!(
             read_index(&d, 20, "", &mut out).is_none(),
             "truncated entry"
