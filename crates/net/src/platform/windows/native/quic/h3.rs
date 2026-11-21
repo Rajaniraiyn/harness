@@ -66,15 +66,20 @@ const LOCAL: Local = Local {
     max_streams_uni: 16,
 };
 
-/// Incremental HTTP/3 frame reader for one stream.
+/// Incremental HTTP/3 frame reader for one stream. DATA payloads are
+/// sliced out of the bytes fed (never copied); only a frame header split
+/// across reads, and the payload of a HEADERS / control frame, buffer.
 #[derive(Debug, Default)]
 struct Frames {
-    /// Partial frame header / HEADERS payload.
+    /// A partial frame header, or the payload of the frame `keep` names.
     buf: Vec<u8>,
     /// Bytes left in the current DATA frame (streamed, not buffered).
     data_left: u64,
     /// Bytes left in a skipped frame.
     skip_left: u64,
+    /// A HEADERS / SETTINGS / GOAWAY frame being collected in `buf`: its
+    /// type and the payload bytes still due.
+    keep: Option<(u64, u64)>,
 }
 
 enum Item {
@@ -83,84 +88,83 @@ enum Item {
     Other(u64, Vec<u8>),
 }
 
+/// The longest frame header: two 8-byte varints.
+const MAX_FRAME_HEAD: usize = 16;
+
 impl Frames {
     /// Feed stream bytes; emit complete HEADERS / other frames and DATA
     /// payload pieces.
     fn feed(&mut self, data: &Bytes, out: &mut Vec<Item>) -> Result<(), u64> {
         let mut at = 0;
         while at < data.len() {
+            let rest = data.len() - at;
             if self.data_left > 0 {
-                let n = (self.data_left as usize).min(data.len() - at);
+                let n = (self.data_left as usize).min(rest);
                 out.push(Item::Data(data.slice(at..at + n)));
                 self.data_left -= n as u64;
                 at += n;
                 continue;
             }
             if self.skip_left > 0 {
-                let n = (self.skip_left as usize).min(data.len() - at);
+                let n = (self.skip_left as usize).min(rest);
                 self.skip_left -= n as u64;
                 at += n;
                 continue;
             }
-            self.buf.extend_from_slice(&data[at..]);
-            at = data.len();
-            loop {
-                let mut r = Reader::new(&self.buf);
-                let (Some(ty), Some(len)) = (r.varint(), r.varint()) else {
-                    break;
-                };
-                let head = r.at;
-                if ty == FRAME_DATA {
-                    // Stream the payload: what is buffered now, then direct.
-                    let have = (self.buf.len() - head) as u64;
-                    let n = have.min(len) as usize;
-                    if n > 0 {
-                        out.push(Item::Data(Bytes::copy_from_slice(&self.buf[head..head + n])));
+            if let Some((ty, left)) = &mut self.keep {
+                let n = (*left as usize).min(rest);
+                self.buf.extend_from_slice(&data[at..at + n]);
+                *left -= n as u64;
+                at += n;
+                if *left == 0 {
+                    let ty = *ty;
+                    self.keep = None;
+                    out.push(Self::kept(ty, std::mem::take(&mut self.buf)));
+                }
+                continue;
+            }
+            // A frame header: what an earlier read left in `buf`, then at
+            // most enough of `data` to complete it.
+            let had = self.buf.len();
+            let n = rest.min(MAX_FRAME_HEAD - had);
+            self.buf.extend_from_slice(&data[at..at + n]);
+            let mut r = Reader::new(&self.buf);
+            let (Some(ty), Some(len)) = (r.varint(), r.varint()) else {
+                at += n; // incomplete: the rest of `data` was all header
+                continue;
+            };
+            at += r.at - had;
+            self.buf.clear();
+            match ty {
+                // HTTP/2 frame types with no HTTP/3 meaning (§7.2.8),
+                // and MAX_PUSH_ID, which only clients send.
+                0x02 | 0x06 | 0x08 | 0x09 | 0x0d => return Err(H3_FRAME_UNEXPECTED),
+                // Push is never enabled (no MAX_PUSH_ID sent).
+                0x03 | 0x05 => return Err(H3_ID_ERROR),
+                FRAME_DATA => self.data_left = len,
+                FRAME_HEADERS | FRAME_SETTINGS | FRAME_GOAWAY => {
+                    if len > MAX_FIELD_SECTION {
+                        return Err(H3_EXCESSIVE_LOAD);
                     }
-                    self.data_left = len - n as u64;
-                    self.buf.drain(..head + n);
-                    if self.data_left > 0 {
-                        break;
+                    if len == 0 {
+                        out.push(Self::kept(ty, Vec::new()));
+                    } else {
+                        self.keep = Some((ty, len));
                     }
-                    continue;
                 }
-                match ty {
-                    // HTTP/2 frame types with no HTTP/3 meaning (§7.2.8),
-                    // and MAX_PUSH_ID, which only clients send.
-                    0x02 | 0x06 | 0x08 | 0x09 | 0x0d => return Err(H3_FRAME_UNEXPECTED),
-                    // Push is never enabled (no MAX_PUSH_ID sent).
-                    0x03 | 0x05 => return Err(H3_ID_ERROR),
-                    _ => {}
-                }
-                let keep = ty == FRAME_HEADERS || ty == FRAME_SETTINGS || ty == FRAME_GOAWAY;
-                if keep && len > MAX_FIELD_SECTION {
-                    return Err(H3_EXCESSIVE_LOAD);
-                }
-                if !keep {
-                    // Unknown / reserved frame types are skipped (RFC 9114 §9).
-                    let have = (self.buf.len() - head) as u64;
-                    let n = have.min(len) as usize;
-                    self.skip_left = len - n as u64;
-                    self.buf.drain(..head + n);
-                    if self.skip_left > 0 {
-                        break;
-                    }
-                    continue;
-                }
-                let end = head + len as usize;
-                if self.buf.len() < end {
-                    break;
-                }
-                let payload = self.buf[head..end].to_vec();
-                self.buf.drain(..end);
-                out.push(if ty == FRAME_HEADERS {
-                    Item::Headers(payload)
-                } else {
-                    Item::Other(ty, payload)
-                });
+                // Unknown / reserved frame types are skipped (RFC 9114 §9).
+                _ => self.skip_left = len,
             }
         }
         Ok(())
+    }
+
+    fn kept(ty: u64, payload: Vec<u8>) -> Item {
+        if ty == FRAME_HEADERS {
+            Item::Headers(payload)
+        } else {
+            Item::Other(ty, payload)
+        }
     }
 }
 
