@@ -35,6 +35,8 @@ use crate::platform::Prepared;
 use crate::reactor::ChunkSender;
 
 const H3_NO_ERROR: u64 = 0x100;
+/// A datagram longer than the receive slot (cut, dropped).
+const WSAEMSGSIZE: i32 = 10040;
 const H3_FRAME_UNEXPECTED: u64 = 0x105;
 const H3_REQUEST_CANCELLED: u64 = 0x10c;
 const FRAME_DATA: u64 = 0x00;
@@ -222,6 +224,13 @@ struct State {
     /// Handshake budget for [`H3Conn::poll_ready`].
     ready: Option<Result<(), NetError>>,
     out: Vec<u8>,
+    /// Datagrams of one flush pass, back to back, and where each ends.
+    batch: Vec<u8>,
+    ends: Vec<usize>,
+    /// A flush is sending (outside the lock); `flush_again`: someone
+    /// queued more meanwhile.
+    flushing: bool,
+    flush_again: bool,
     idle_since: Instant,
     /// The certificate check, while it runs.
     verify: Option<rt::JoinHandle<Result<(), NetError>>>,
@@ -274,6 +283,10 @@ impl H3Conn {
                 ready_wakers: Vec::new(),
                 ready: None,
                 out: Vec::with_capacity(super::conn::MAX_DATAGRAM),
+                batch: Vec::new(),
+                ends: Vec::new(),
+                flushing: false,
+                flush_again: false,
                 idle_since: now,
                 verify: None,
                 timer: None,
@@ -283,10 +296,7 @@ impl H3Conn {
             open: AtomicBool::new(true),
             network: crate::network::current(),
         });
-        {
-            let mut s = h3.lock();
-            h3.flush(&mut s);
-        }
+        drop(h3.flush(h3.lock()));
         drop(rt::spawn(drive(Arc::clone(&h3))));
         Ok(h3)
     }
@@ -385,8 +395,7 @@ impl H3Conn {
         );
         s.queued.push_back(rid);
         Self::start_queued(&mut s);
-        self.flush(&mut s);
-        drop(s);
+        drop(self.flush(s));
         Ok(StreamRef {
             conn: Arc::clone(self),
             rid,
@@ -436,24 +445,68 @@ impl H3Conn {
         }
     }
 
-    /// Send everything the connection has ready.
-    fn flush(&self, s: &mut State) {
-        let now = Instant::now();
-        let mut out = std::mem::take(&mut s.out);
-        while s.conn.poll_transmit(&mut out, now) {
-            if let Err(e) = self.sock.send(&out) {
+    /// Send everything the connection has ready, the syscalls outside the
+    /// lock. One flusher at a time: a caller that finds one sending leaves
+    /// its frames to it, and they share its next pass's packets (64
+    /// requests issued together coalesce instead of taking a datagram
+    /// each). Returns the guard, taken again.
+    fn flush<'a>(&'a self, mut s: MutexGuard<'a, State>) -> MutexGuard<'a, State> {
+        if s.flushing {
+            s.flush_again = true;
+            return s;
+        }
+        s.flushing = true;
+        let mut batch = std::mem::take(&mut s.batch);
+        loop {
+            s.flush_again = false;
+            let now = Instant::now();
+            batch.clear();
+            let mut ends = std::mem::take(&mut s.ends);
+            ends.clear();
+            let mut out = std::mem::take(&mut s.out);
+            while s.conn.poll_transmit(&mut out, now) {
+                batch.extend_from_slice(&out);
+                ends.push(batch.len());
+            }
+            s.out = out;
+            // Pull the timer in if what was sent needs an earlier deadline;
+            // the timer then wakes the driver itself.
+            let st = &mut *s;
+            if let (Some(t), Some(at)) = (st.timer.as_deref_mut(), st.conn.timeout())
+                && at < t.deadline()
+            {
+                t.reset(at);
+            }
+            if ends.is_empty() {
+                s.ends = ends;
+                break;
+            }
+            drop(s);
+            let failed = self.send_all(&batch, &ends);
+            s = self.lock();
+            s.ends = ends;
+            if let Some(e) = failed {
                 s.error.get_or_insert(NetError::Connect(format!("QUIC send: {e}")));
+            }
+            if !s.flush_again {
                 break;
             }
         }
-        s.out = out;
-        // Pull the timer in if what was sent needs an earlier deadline;
-        // the timer then wakes the driver itself.
-        if let (Some(t), Some(at)) = (s.timer.as_deref_mut(), s.conn.timeout())
-            && at < t.deadline()
-        {
-            t.reset(at);
+        s.batch = batch;
+        s.flushing = false;
+        s
+    }
+
+    /// Send the datagrams `batch[..ends[0]]`, `batch[ends[0]..ends[1]]`, ...
+    fn send_all(&self, batch: &[u8], ends: &[usize]) -> Option<std::io::Error> {
+        let mut from = 0;
+        for &end in ends {
+            if let Err(e) = self.sock.send(&batch[from..end]) {
+                return Some(e);
+            }
+            from = end;
         }
+        None
     }
 
     /// Act on the connection's events: streams' data, handshake, closure.
@@ -904,13 +957,20 @@ fn finish(tx: &ChunkSender, inflate: Option<&Inflate>) {
 
 /// The connection's driver: receive, timers, certificate check, idle close.
 async fn drive(h3: Arc<H3Conn>) {
-    let mut buf = vec![0u8; 65_536];
+    // The peer sends at most the max_udp_payload we announce: a longer
+    // datagram is cut and dropped.
+    let max = super::params::MAX_UDP_PAYLOAD as usize;
+    let mut buf = vec![0u8; max];
     poll_fn(|cx| {
         h3.driver.register(cx.waker());
         let mut s = h3.lock();
         // Receive everything queued.
-        while let Poll::Ready(Ok(n)) = h3.sock.poll_recv(cx, &mut buf) {
-            s.conn.recv(&mut buf[..n], Instant::now());
+        loop {
+            match h3.sock.poll_recv(cx, &mut buf) {
+                Poll::Ready(Ok(n)) => s.conn.recv(&mut buf[..n], Instant::now()),
+                Poll::Ready(Err(e)) if e.raw_os_error() == Some(WSAEMSGSIZE) => {}
+                _ => break,
+            }
         }
         let now = Instant::now();
         if s.conn.timeout().is_some_and(|t| t <= now) {
@@ -926,7 +986,7 @@ async fn drive(h3: Arc<H3Conn>) {
         H3Conn::check_flows(&mut s);
         let idle_at = H3Conn::check_idle(&mut s, now);
         H3Conn::start_queued(&mut s);
-        h3.flush(&mut s);
+        s = h3.flush(s);
         // An unused connection closes after IDLE (or when abandoned).
         if s.reqs.is_empty()
             && s.queued.is_empty()
@@ -935,7 +995,7 @@ async fn drive(h3: Arc<H3Conn>) {
         {
             h3.open.store(false, Ordering::Release);
             s.conn.close(H3_NO_ERROR);
-            h3.flush(&mut s);
+            s = h3.flush(s);
         }
         if s.conn.closed().is_some() || (s.conn.is_closing() && s.reqs.is_empty()) {
             let err = s.error.clone().unwrap_or(NetError::Protocol("HTTP/3 connection closed".into()));
@@ -1017,7 +1077,7 @@ impl StreamRef {
                 None => finish(tx, inflate.as_ref()),
             }
             retire(&mut s, self.rid);
-            self.conn.flush(&mut s);
+            drop(self.conn.flush(s));
             return;
         }
         req.sink = Sink::Attached {
@@ -1061,8 +1121,7 @@ impl Drop for StreamRef {
                 retire(&mut s, self.rid);
             }
         }
-        self.conn.flush(&mut s);
-        drop(s);
+        drop(self.conn.flush(s));
         self.conn.driver.wake();
     }
 }

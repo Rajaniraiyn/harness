@@ -85,6 +85,10 @@ pub(crate) fn parse(b: &[u8]) -> Option<Peer> {
         .then_some(p)
 }
 
+/// The largest datagram we take (`max_udp_payload_size`): a 1500-byte
+/// Ethernet MTU less IPv4 + UDP headers.
+pub(crate) const MAX_UDP_PAYLOAD: u64 = 1472;
+
 /// Our flow-control windows.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Local {
@@ -104,7 +108,7 @@ fn put_int(out: &mut Vec<u8>, id: u64, v: u64) {
 pub(crate) fn encode(l: &Local) -> Vec<u8> {
     let mut out = Vec::with_capacity(64);
     put_int(&mut out, 0x01, l.idle_ms);
-    put_int(&mut out, 0x03, 1472);
+    put_int(&mut out, 0x03, MAX_UDP_PAYLOAD);
     put_int(&mut out, 0x04, l.max_data);
     put_int(&mut out, 0x05, l.stream_window);
     put_int(&mut out, 0x06, l.stream_window);
