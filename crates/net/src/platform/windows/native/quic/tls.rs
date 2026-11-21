@@ -204,6 +204,10 @@ pub(crate) struct Tls {
     /// The level the next server secret installs.
     read: Level,
     complete: bool,
+    /// Handshake bytes `SChannel` consumed so far: it may hold a complete
+    /// `EncryptedExtensions` back and hand the extension out on a later
+    /// call with less input, so that call's input does not bound it.
+    fed: usize,
 }
 
 // SAFETY: an SSPI context may move between threads; one owner uses it at a time.
@@ -271,6 +275,7 @@ impl Tls {
             write: Level::Initial,
             read: Level::Handshake,
             complete: false,
+            fed: 0,
         }
     }
 
@@ -309,6 +314,7 @@ impl Tls {
                 SEC_I_GENERIC_EXTENSION_RECEIVED => {} // re-run on the same bytes
                 SEC_E_OK | SEC_I_CONTINUE_NEEDED | SEC_I_CONTINUE_NEEDED_MESSAGE_OK => {
                     used += input.len() - extra;
+                    self.fed += input.len() - extra;
                 }
                 other => return Err(tls_error("InitializeSecurityContextW(QUIC)", other)),
             }
@@ -378,8 +384,8 @@ impl Tls {
         };
         let subscribe = !first && self.peer_tp.is_none();
         // The extension comes back as `SUBSCRIBE_..._EXTENSION` header (4)
-        // + the extension body; it is never larger than the input.
-        let mut ext = vec![0u8; if subscribe { in_len.max(64) } else { 0 }];
+        // + the extension body: never larger than all handshake input so far.
+        let mut ext = vec![0u8; if subscribe { (self.fed + in_len).max(64) } else { 0 }];
         if subscribe {
             ins.push(buf(
                 id::SECBUFFER_SUBSCRIBE_GENERIC_TLS_EXTENSION,
