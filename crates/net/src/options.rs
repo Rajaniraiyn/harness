@@ -466,7 +466,7 @@ impl RequestOptions {
 setters!(RequestOptions {
     /// Redirect policy instead of the client's.
     redirects: Redirects => Some,
-    /// Deadlines; unset fields fall back to the client's.
+    /// Timeouts; unset fields fall back to the client's.
     timeouts: Timeouts,
     /// Cookie jar use (a request can opt out, never back in).
     cookies: CookiePolicy,

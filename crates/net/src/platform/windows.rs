@@ -261,7 +261,7 @@ fn open_session(options: &ClientOptions) -> Result<Session, NetError> {
     #[cfg(not(feature = "winsock-transport"))]
     if h3 {
         // Session-only option.
-        let budget = quic_handshake_budget(super::Deadlines::from(options.timeouts).connect);
+        let budget = quic_handshake_budget(options.timeouts.connect.unwrap_or(super::DEFAULT_CONNECT));
         let ms = u32::try_from(budget.as_millis()).unwrap_or(u32::MAX);
         ffi::tune(h, wh::WINHTTP_OPTION_HTTP3_HANDSHAKE_TIMEOUT, ms.max(1));
     }

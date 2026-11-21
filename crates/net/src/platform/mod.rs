@@ -78,7 +78,7 @@ pub(crate) struct Prepared {
     /// Non-empty body for methods that carry one.
     pub body: Option<Bytes>,
     pub redirects: Redirects,
-    pub timeouts: Deadlines,
+    pub timeouts: EffectiveTimeouts,
     #[cfg_attr(
         all(windows, feature = "winsock-transport", not(test)),
         expect(dead_code, reason = "the Winsock stack keeps no cookie store")
@@ -97,7 +97,7 @@ pub(crate) struct Prepared {
 
 /// [`Timeouts`] with the connect default applied once, in the core.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Deadlines {
+pub(crate) struct EffectiveTimeouts {
     /// Core-enforced; `None` = no limit.
     pub total: Option<Duration>,
     /// [`Timeouts::connect`], or [`DEFAULT_CONNECT`] (unused on Apple: no
@@ -111,7 +111,7 @@ pub(crate) struct Deadlines {
 /// route fails alike on every backend that has a connect phase.
 pub(crate) const DEFAULT_CONNECT: Duration = Duration::from_secs(60);
 
-impl From<Timeouts> for Deadlines {
+impl From<Timeouts> for EffectiveTimeouts {
     fn from(t: Timeouts) -> Self {
         Self {
             total: t.total,

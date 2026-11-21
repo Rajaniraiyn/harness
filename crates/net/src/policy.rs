@@ -7,7 +7,7 @@ use http::{HeaderMap, Uri};
 
 use crate::error::NetError;
 
-/// Deadlines. `None` = no limit.
+/// Per-phase timeouts. `None` = no limit, except `connect` (60 s).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct Timeouts {
     /// Whole exchange (headers + body). Enforced by the core with an `rt`

@@ -586,7 +586,7 @@ impl Easy {
     }
 
     /// Native connect + idle deadlines (the total deadline is core-enforced).
-    fn timeouts(&self, t: super::Deadlines) -> Result<(), NetError> {
+    fn timeouts(&self, t: super::EffectiveTimeouts) -> Result<(), NetError> {
         let connect = millis(t.connect, i32::MAX as u64) as c_long;
         self.long(CURLOPT_CONNECTTIMEOUT_MS, connect)?;
         if let Some(d) = t.idle {
@@ -2064,7 +2064,7 @@ impl PlatformClient {
             // SAFETY: slist owned by the `Ws` entry, freed after the easy.
             unsafe { easy.ptr(CURLOPT_HTTPHEADER, headers.raw) }?;
         }
-        easy.timeouts(super::Deadlines {
+        easy.timeouts(super::EffectiveTimeouts {
             idle: None, // a connect-only handle would trip LOW_SPEED once idle
             ..req.timeouts
         })?;
