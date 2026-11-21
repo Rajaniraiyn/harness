@@ -316,6 +316,13 @@ fn tune_transfers(h: ffi::Hinternet, options: &ClientOptions) {
     // and a 25 ms p99 (vs 5 ms) in our measurements.
     ffi::tune(h, wh::WINHTTP_OPTION_IPV6_FAST_FALLBACK, 1u32);
     ffi::tune(h, wh::WINHTTP_OPTION_TLS_FALSE_START, 1u32);
+    // Unverified TLS (test builds) skips the server chain build too, as the
+    // Winsock stack's `Verify::Skip` does. The first build in a process loads
+    // the chain engine: measured, a process's first request (h1 / h2) 23 ->
+    // 12 ms and 55M -> 27M cycles, its first h3 connect 17.4 -> 6.6 ms.
+    if options.accepts_invalid_certs() {
+        ffi::tune(h, wh::WINHTTP_OPTION_DISABLE_CERT_CHAIN_BUILDING, 1u32);
+    }
     // Deferrable traffic yields to everything else on the link (the socket
     // `VeryLow` priority hint, i.e. LEDBAT-style background transport).
     if options.network_qos == qos::Qos::Background {
