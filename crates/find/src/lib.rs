@@ -236,7 +236,12 @@ impl Files {
         // fuzzy over the whole tree.
         let under = query.ends_with('/').then_some(query);
         let screen = score::Query::screen(query);
-        let narrow = !self.last.is_empty() && query.starts_with(self.last.as_str());
+        // Narrow only when the previous matches are a superset: a grown query
+        // matches a subset of the fuzzy hits, but leaves the folder the last
+        // one browsed (`src/` → `src/m`) unless it still ends in `/`.
+        let narrow = !self.last.is_empty()
+            && query.starts_with(self.last.as_str())
+            && (under.is_some() || !self.last.ends_with('/'));
         let matched = std::mem::take(&mut self.matched);
         let mut next = Vec::with_capacity(if narrow { matched.len() } else { 0 });
         let mut pool = Vec::new();
@@ -484,6 +489,17 @@ mod tests {
         );
         // Shrinking the query rescans everything.
         assert_eq!(search(&mut f, "g"), search(&mut fresh, "g"));
+        // Leaving a browsed folder searches the whole tree again; descending
+        // further narrows.
+        let tree = ["src/lib.rs", "crates/input/src/main_view.rs", "src/x/y.rs"];
+        let mut typed = files(&tree);
+        for q in ["s", "src", "src/", "src/m", "src/", "src/x/", "src/x/y"] {
+            assert_eq!(
+                search(&mut typed, q),
+                search(&mut files(&tree), q),
+                "typing {q}"
+            );
+        }
         // Typing back to an earlier query reuses its results.
         assert_eq!(search(&mut f, "be"), grown[1]);
         assert!(f.recent.iter().any(|r| r.0 == "be"), "cached");
@@ -531,7 +547,9 @@ mod tests {
             "only the folder and its descendants: {hits:?}"
         );
         assert!(
-            !hits.iter().any(|p| p.starts_with("crates/") || p == "docs/src.md"),
+            !hits
+                .iter()
+                .any(|p| p.starts_with("crates/") || p == "docs/src.md"),
             "no fuzzy hits outside the folder: {hits:?}"
         );
         assert_eq!(hits[0], "src/", "folder itself ranks first: {hits:?}");
