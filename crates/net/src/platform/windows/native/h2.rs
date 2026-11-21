@@ -47,6 +47,8 @@ const MAX_FRAME: usize = 16_384;
 const HEADER_TABLE: usize = 4096;
 const MAX_HEADER_LIST: usize = 64 * 1024;
 const MAX_WINDOW: i64 = (1 << 31) - 1;
+/// The last client stream id (RFC 9113 §5.1.1: ids are 31 bits, odd).
+const MAX_STREAM_ID: u32 = (1 << 31) - 1;
 /// Silence on an active stream after which the connection is probed.
 const STALL: Duration = Duration::from_secs(30);
 /// Probe budget before any round trip was measured.
@@ -511,7 +513,12 @@ impl H2Conn {
                     retry: true,
                 });
             }
-            if s.goaway || s.closing || !self.is_open() || s.next_id > MAX_WINDOW as u32 {
+            if s.next_id > MAX_STREAM_ID {
+                // Ids exhausted: no new streams here; it goes once drained.
+                self.open.store(false, Ordering::Release);
+                s.closing = true;
+            }
+            if s.goaway || s.closing || !self.is_open() {
                 return Err(Failed {
                     err: NetError::Protocol("HTTP/2 connection is closing".into()),
                     retry: true,
@@ -881,13 +888,6 @@ impl State {
     }
 }
 
-/// Fail a stream whose head was already handed over.
-fn fail_stream(st: Stream, err: NetError) {
-    if let Sink::Attached { tx, .. } = st.sink {
-        tx.fail(err);
-    }
-}
-
 /// Header block being assembled across CONTINUATION frames.
 struct Partial {
     stream: u32,
@@ -977,6 +977,9 @@ fn frame(
                 return Err(conn_err(PROTOCOL_ERROR, "DATA on stream 0"));
             }
             s.conn_unacked += fh.len as u32;
+            if s.conn_unacked > CONN_WINDOW {
+                return Err(conn_err(FLOW_CONTROL_ERROR, "connection window exceeded"));
+            }
             let range = unpad(DATA, fh.flags, p).map_err(|c| conn_err(c, "bad padding"))?;
             let id = fh.stream;
             let Some(st) = s.streams.get_mut(id).filter(|st| !st.remote_done) else {
@@ -985,9 +988,8 @@ fn frame(
             st.unacked += fh.len as u32;
             if i64::from(st.unacked) > i64::from(STREAM_WINDOW) {
                 s.reset(id, FLOW_CONTROL_ERROR);
-                if let Some(st) = s.streams.remove(id) {
-                    fail_stream(st, h2_error(FLOW_CONTROL_ERROR, "stream window exceeded"));
-                }
+                let err = h2_error(FLOW_CONTROL_ERROR, "stream window exceeded");
+                abort(s, id, Failed { err, retry: false });
                 return Ok(());
             }
             let data = p.slice(range);
@@ -1087,6 +1089,9 @@ fn frame(
             if p.len() != 8 {
                 return Err(conn_err(FRAME_SIZE_ERROR, "PING size"));
             }
+            if fh.stream != 0 {
+                return Err(conn_err(PROTOCOL_ERROR, "PING on a stream"));
+            }
             if fh.flags & ACK == 0 {
                 frame_head(&mut s.ctrl, 8, PING, ACK, 0);
                 s.ctrl.extend_from_slice(p);
@@ -1101,8 +1106,12 @@ fn frame(
             }
             let last = u32::from_be_bytes([p[0], p[1], p[2], p[3]]) & 0x7fff_ffff;
             s.goaway = true;
+            // The socket goes once the streams it may still answer finish.
+            s.closing = true;
             h2.open.store(false, Ordering::Release);
-            for id in s.streams.ids(|id, _| id > last) {
+            // Above `last`: not processed. Not yet written: never will be
+            // here (whatever id it was given).
+            for id in s.streams.ids(|id, st| id > last || st.request.is_some()) {
                 refuse(s, id);
             }
         }
@@ -1131,9 +1140,8 @@ fn frame(
                             FLOW_CONTROL_ERROR
                         },
                     );
-                    if let Some(st) = s.streams.remove(id) {
-                        fail_stream(st, h2_error(FLOW_CONTROL_ERROR, "bad WINDOW_UPDATE"));
-                    }
+                    let err = h2_error(FLOW_CONTROL_ERROR, "bad WINDOW_UPDATE");
+                    abort(s, id, Failed { err, retry: false });
                 }
             }
         }
@@ -1186,11 +1194,9 @@ fn abort(s: &mut State, id: u32, e: Failed) {
         Sink::Buffer(_) => st.failed = Some(err),
         Sink::Attached { tx, .. } => {
             tx.fail(err);
-            s.streams.remove(id);
+            retire(s, id);
         }
-        Sink::Discard => {
-            s.streams.remove(id);
-        }
+        Sink::Discard => retire(s, id),
     }
 }
 
@@ -1543,6 +1549,83 @@ mod tests {
         );
     }
 
+    /// The driver wrote `id`'s HEADERS (what `write_streams` records).
+    fn written(h2: &H2Conn, id: u32) {
+        let mut s = h2.lock();
+        s.opening.retain(|&o| o != id);
+        s.active += 1;
+        let st = s.streams.get_mut(id).expect("stream");
+        st.request = None;
+        st.counted = true;
+    }
+
+    /// A stream ended by the peer's protocol violation frees its
+    /// concurrency slot like any other (one path removes streams); GOAWAY
+    /// hands back every request not yet written, whatever its id, and the
+    /// connection goes once the rest finish; the connection window is
+    /// enforced across streams.
+    #[test]
+    fn violations_and_goaway_retire_streams() {
+        let flow = Arc::new(Flow::default());
+        let h2 = H2Conn::new(crate::network::current());
+        let mut r = reader();
+        let flood = h2.open(&get("https://a/"), "a", &flow).expect("open");
+        written(&h2, 1);
+        feed(&h2, &mut r, (HEADERS, END_HEADERS, 1), &[0x88]).expect("head");
+        let chunk = vec![0; MAX_FRAME];
+        for _ in 0..=STREAM_WINDOW as usize / MAX_FRAME {
+            feed(&h2, &mut r, (DATA, 0, 1), &chunk).expect("a stream error");
+        }
+        assert!(was_reset(&h2, 1, FLOW_CONTROL_ERROR));
+        assert_eq!(h2.lock().active, 0, "slot freed");
+        assert!(
+            matches!(poll_head(&flood), Poll::Ready(Ok(_))),
+            "the head stays readable"
+        );
+        drop(flood);
+        let bad = h2.open(&get("https://a/"), "a", &flow).expect("open");
+        written(&h2, 3);
+        feed(&h2, &mut r, (WINDOW_UPDATE, 0, 3), &[0; 4]).expect("a stream error");
+        assert_eq!(h2.lock().active, 0, "slot freed");
+        assert!(matches!(
+            poll_head(&bad),
+            Poll::Ready(Err(Failed { retry: false, .. }))
+        ));
+        drop(bad);
+
+        let sent = h2.open(&get("https://a/"), "a", &flow).expect("open");
+        let unsent = h2.open(&get("https://a/"), "a", &flow).expect("open");
+        written(&h2, 5);
+        let mut goaway = 7u32.to_be_bytes().to_vec(); // above both
+        goaway.extend_from_slice(&NO_ERROR.to_be_bytes());
+        feed(&h2, &mut r, (GOAWAY, 0, 0), &goaway).expect("goaway");
+        assert!(
+            matches!(
+                poll_head(&unsent),
+                Poll::Ready(Err(Failed { retry: true, .. }))
+            ),
+            "never written"
+        );
+        assert!(poll_head(&sent).is_pending(), "may still be answered");
+        assert!(h2.lock().closing && !h2.is_open(), "goes once drained");
+        assert!(
+            h2.open(&get("https://a/"), "a", &flow).is_err(),
+            "no new streams"
+        );
+
+        let h2 = H2Conn::new(crate::network::current());
+        let mut r = reader();
+        let mut overflow = Ok(());
+        for i in 0..=CONN_WINDOW as usize / MAX_FRAME {
+            // Streams long closed: no stream window, the connection's counts.
+            overflow = feed(&h2, &mut r, (DATA, 0, 2 * i as u32 + 1), &chunk);
+            if overflow.is_err() {
+                break;
+            }
+        }
+        assert_eq!(overflow, Err(FLOW_CONTROL_ERROR));
+    }
+
     /// A malformed response head (here a duplicate `:status`, a 101, an
     /// uppercase name) resets only its stream; the whole block is decoded,
     /// so entries it added to the HPACK table serve the next stream.
@@ -1665,7 +1748,11 @@ mod tests {
             flow.set_paused(false);
         }
         flow.cancel();
-        assert_eq!(count.0.load(Ordering::SeqCst), 4, "three resumes and a cancel");
+        assert_eq!(
+            count.0.load(Ordering::SeqCst),
+            4,
+            "three resumes and a cancel"
+        );
     }
 
     /// Feed the driver one control frame with an ACK flag.
