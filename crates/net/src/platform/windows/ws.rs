@@ -25,7 +25,6 @@
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::future::poll_fn;
-use std::pin::pin;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering, fence};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -136,9 +135,6 @@ pub(super) struct WsShared {
     aborted: AtomicBool,
     /// [`PlatformWebSocket`] dropped: tear down once the send slot is free.
     dropped: AtomicBool,
-    /// The upgrade request is written (`SENDREQUEST_COMPLETE`): the connect
-    /// phase is over.
-    sent: AtomicBool,
     /// Pending receive-pump requests (trampoline: one pumper at a time).
     recv_pumps: AtomicUsize,
     state: Mutex<WsState>,
@@ -211,7 +207,6 @@ pub(super) async fn connect(
         connect_tx,
         aborted: AtomicBool::new(false),
         dropped: AtomicBool::new(false),
-        sent: AtomicBool::new(false),
         recv_pumps: AtomicUsize::new(0),
         state: Mutex::new(WsState {
             send: SendOp::Idle,
@@ -251,17 +246,15 @@ pub(super) async fn connect(
     if let Some(Err(code)) = sent {
         shared.fail_upgrade(ffi::map_error("WinHttpSendRequest", code));
     }
-    // The connect deadline holds until the upgrade request is written, as
-    // for a request (`transfer`): `WinHTTP` can take one onto a kept-alive
-    // connection the server is closing and never report on it.
-    let mut done = pin!(finished(connect_rx));
-    match rt::timeout(req.timeouts.connect, done.as_mut()).await {
-        Ok(r) => r?,
-        Err(_) if !shared.sent.load(Ordering::Acquire) => {
-            return Err(NetError::timeout(crate::TimeoutPhase::Connect));
-        }
-        Err(_) => done.await?,
-    }
+    // The connect deadline covers the whole handshake, the `101` too: a
+    // request's head ends its connect phase (`transfer`), but an upgrade
+    // that is never answered would otherwise wait on `WinHTTP`'s receive
+    // timeout, which `idle: None` turns off. (`WinHTTP` can also take the
+    // request onto a kept-alive connection the server is closing and never
+    // report on it.)
+    rt::timeout(req.timeouts.connect, finished(connect_rx))
+        .await
+        .map_err(|_| NetError::timeout(crate::TimeoutPhase::Connect))??;
     guard.disarm();
     Ok(PlatformWebSocket { shared })
 }
@@ -300,7 +293,6 @@ impl WsShared {
     }
 
     fn on_upgrade_sent(&self) {
-        self.sent.store(true, Ordering::Release);
         if let Err(err) = self.upgrade.receive_response() {
             self.fail_upgrade(err);
         }
@@ -450,11 +442,12 @@ impl WsShared {
     ) -> Poll<Result<(), NetError>> {
         {
             let mut s = self.state();
-            if s.peer_closed {
-                return Poll::Ready(Ok(()));
-            }
+            // First: a malformed peer close sets both.
             if let Some(err) = &s.error {
                 return Poll::Ready(Err(err.clone()));
+            }
+            if s.peer_closed {
+                return Poll::Ready(Ok(()));
             }
             s.close_waiters.join(cx, &mut reg.slot);
         }
@@ -684,10 +677,12 @@ impl WsShared {
         });
         // `WINHTTP_WEB_SOCKET_EMPTY_CLOSE_STATUS` (1005) = no status.
         let close = match rc {
-            Some(0) if code != 1005 => {
+            Some(0) if code == 1005 => Ok(None),
+            Some(0) => {
                 crate::ws::close_status(code, &reason[..(len as usize).min(reason.len())]).map(Some)
             }
-            _ => Ok(None),
+            Some(code) => Err(ffi::map_error("WinHttpWebSocketQueryCloseStatus", code)),
+            None => Err(closed()),
         };
         let (waiters, close_waiters) = {
             let mut s = self.state();
@@ -718,8 +713,12 @@ impl WsShared {
         let (op, err) = if info.is_null() {
             (-1, NetError::backend("WinHTTP", 0, "websocket error"))
         } else {
-            // SAFETY: websocket handles pass a WINHTTP_WEB_SOCKET_ASYNC_RESULT.
-            let r = unsafe { &*info.cast::<wh::WINHTTP_WEB_SOCKET_ASYNC_RESULT>() };
+            // SAFETY: websocket handles pass a WINHTTP_WEB_SOCKET_ASYNC_RESULT
+            // (read like every other OS payload: no alignment assumed).
+            let r = unsafe {
+                info.cast::<wh::WINHTTP_WEB_SOCKET_ASYNC_RESULT>()
+                    .read_unaligned()
+            };
             let api = match r.Operation {
                 wh::WINHTTP_WEB_SOCKET_SEND_OPERATION => "WinHttpWebSocketSend",
                 wh::WINHTTP_WEB_SOCKET_RECEIVE_OPERATION => "WinHttpWebSocketReceive",
@@ -824,28 +823,30 @@ impl PlatformWebSocket {
         poll_fn(|cx| self.shared.poll_recv(cx, &mut reg)).await
     }
 
-    /// Close handshake: our close frame, then the peer's (at most
-    /// [`CLOSE_TIMEOUT`]; then the connection is dropped). `code` / `reason`
-    /// are validated by the core.
+    /// Close handshake: our close frame (once the send lane is free), then
+    /// the peer's, within [`CLOSE_TIMEOUT`] for all of it; then the
+    /// connection is dropped. `code` / `reason` are validated by the core.
     pub(crate) async fn close(&self, code: u16, reason: &str) -> Result<(), NetError> {
-        let mut reason = Bytes::copy_from_slice(reason.as_bytes());
-        let rx = poll_fn(|cx| {
-            self.shared
-                .poll_start_send(cx, SendOp::Close, 0, code, &mut reason)
-        })
-        .await?;
-        if let Some(rx) = rx {
-            finished(rx).await?;
-        }
-        let mut reg = Registration::new(&self.shared, Lane::Close);
-        let peer = poll_fn(|cx| self.shared.poll_peer_close(cx, &mut reg));
-        if let Ok(done) = rt::timeout(CLOSE_TIMEOUT, peer).await {
+        let handshake = async {
+            let mut reason = Bytes::copy_from_slice(reason.as_bytes());
+            let rx = poll_fn(|cx| {
+                self.shared
+                    .poll_start_send(cx, SendOp::Close, 0, code, &mut reason)
+            })
+            .await?;
+            if let Some(rx) = rx {
+                finished(rx).await?;
+            }
+            let mut reg = Registration::new(&self.shared, Lane::Close);
+            poll_fn(|cx| self.shared.poll_peer_close(cx, &mut reg)).await
+        };
+        if let Ok(done) = rt::timeout(CLOSE_TIMEOUT, handshake).await {
             return done;
         }
         if let Some(socket) = self.shared.socket.get() {
             socket.close();
         }
-        Err(NetError::timeout(crate::TimeoutPhase::Idle))
+        Err(NetError::timeout(crate::TimeoutPhase::Total))
     }
 }
 
@@ -954,6 +955,12 @@ fn dispatch(shared: &Arc<WsShared>, h: Hinternet, status: u32, info: *mut c_void
             };
             shared.on_read(st);
         }
+        // Without its status the receive lane would stay busy for good.
+        wh::WINHTTP_CALLBACK_STATUS_READ_COMPLETE => shared.recv_failed(NetError::backend(
+            "WinHTTP",
+            0,
+            "websocket read completed without a status",
+        )),
         wh::WINHTTP_CALLBACK_STATUS_WRITE_COMPLETE
         | wh::WINHTTP_CALLBACK_STATUS_CLOSE_COMPLETE
         | wh::WINHTTP_CALLBACK_STATUS_SHUTDOWN_COMPLETE => shared.send_finished(Ok(())),
