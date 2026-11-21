@@ -636,8 +636,12 @@ impl Painter {
         let indent = anchor.min(self.width / 2);
         let room = self.width.saturating_sub(indent + 1);
         let (sel, total) = self.menu.position();
-        let hint = (total > rows).then(|| format!(" {}/{total}", sel + 1));
-        let hint_cols = hint.as_deref().map_or(0, display::cols);
+        // Only where it fits whole: a clipped or wrapping hint would move
+        // the cursor off the row the painter counts.
+        let hint = (total > rows)
+            .then(|| format!(" {}/{total}", sel + 1))
+            .filter(|h| h.len() <= room);
+        let hint_cols = hint.as_deref().map_or(0, str::len);
         for (k, (item, selected)) in self.menu.visible(rows).enumerate() {
             let last = k + 1 == rows;
             let mut room = room.saturating_sub(if last { hint_cols } else { 0 });
@@ -1198,6 +1202,12 @@ mod tests {
             "one suggestion row fits: {f:?}"
         );
         assert!(f.contains("\x1b[2m 1/3\x1b[0m"), "{f:?}");
+        // Too narrow for the hint (` 1/3` past the last column): left out.
+        let mut p = session("> ", None, 8, STYLED, 4);
+        p.begin("> ", STYLED, (4, 2));
+        p.menu.items = ["a", "b", "c"].map(Suggestion::new).to_vec();
+        let f = frame(&mut p, &mut line, Repaint::Full);
+        assert!(!f.contains("1/3"), "{f:?}");
     }
 
     #[test]
