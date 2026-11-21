@@ -31,9 +31,10 @@ pub(crate) fn current() -> u64 {
 /// module docs); wakes the tasks watching for it.
 #[cfg(any(windows, target_os = "linux"))]
 pub(crate) fn changed() {
-    GENERATION.fetch_add(1, Ordering::AcqRel);
     #[cfg(all(windows, feature = "winsock-transport"))]
-    watch::wake();
+    watch::changed();
+    #[cfg(not(all(windows, feature = "winsock-transport")))]
+    GENERATION.fetch_add(1, Ordering::AcqRel);
 }
 
 #[cfg(all(windows, feature = "winsock-transport"))]
@@ -42,50 +43,52 @@ pub(crate) use watch::OnChange;
 #[cfg(all(windows, feature = "winsock-transport"))]
 mod watch {
     use std::sync::Mutex;
-    use std::task::{Context, Waker};
+    use std::task::Context;
 
-    use crate::util::{Waiters, lock};
+    use crate::util::{Slot, Waiters, lock};
 
     /// Tasks holding network-bound state (the pool's idle watcher, HTTP/2
-    /// drivers), woken once per change. Each deregisters when it ends.
+    /// drivers), woken once per change. Each leaves when it ends. The
+    /// generation advances under this lock, so a registration made at
+    /// generation `g` is still in the list exactly while `g` is current.
     static WAITERS: Mutex<Waiters> = Mutex::new(Waiters::new());
 
-    pub(super) fn wake() {
-        let w = lock(&WAITERS).take();
+    pub(super) fn changed() {
+        let w = {
+            let mut waiters = lock(&WAITERS);
+            super::GENERATION.fetch_add(1, super::Ordering::AcqRel);
+            waiters.take()
+        };
         w.wake();
     }
 
     /// A task's registration for the next change: re-armed by
-    /// [`Self::register`] after each one, removed on drop.
+    /// [`Self::register`] after each one, removed on drop. Two of them in
+    /// one task each hold their own entry.
     #[derive(Debug, Default)]
-    pub(crate) struct OnChange(Option<(Waker, u64)>);
+    pub(crate) struct OnChange {
+        slot: Slot,
+        /// The generation it joined at.
+        generation: u64,
+    }
 
     impl OnChange {
         /// Wake `cx`'s task on the next change. Call before reading
         /// [`super::current`], so no change falls between the two.
         pub(crate) fn register(&mut self, cx: &Context<'_>) {
-            let now = super::current();
-            if self
-                .0
-                .as_ref()
-                .is_some_and(|(w, g)| *g == now && w.will_wake(cx.waker()))
-            {
+            // Still listed: no change since it joined, and the same task.
+            if self.generation == super::current() && self.slot.holds(cx.waker()) {
                 return;
             }
             let mut waiters = lock(&WAITERS);
-            if let Some((old, _)) = &self.0 {
-                waiters.remove(old);
-            }
-            waiters.register(cx);
-            self.0 = Some((cx.waker().clone(), now));
+            waiters.join(cx, &mut self.slot);
+            self.generation = super::current();
         }
     }
 
     impl Drop for OnChange {
         fn drop(&mut self) {
-            if let Some((w, _)) = &self.0 {
-                lock(&WAITERS).remove(w);
-            }
+            lock(&WAITERS).leave(&mut self.slot);
         }
     }
 }

@@ -29,7 +29,7 @@ use std::pin::pin;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering, fence};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
-use std::task::{Context, Poll, Waker};
+use std::task::{Context, Poll};
 
 use bytes::{Bytes, BytesMut};
 use windows_sys::Win32::Networking::WinHttp as wh;
@@ -39,7 +39,7 @@ use super::{Opened, Origin, Session, open_request};
 use crate::error::NetError;
 use crate::options::ClientOptions;
 use crate::platform::Prepared;
-use crate::util::Waiters;
+use crate::util::{Slot, Waiters};
 use crate::ws::{CLOSE_TIMEOUT, CLOSE_TOO_BIG, WsMessage, closed};
 use rt::sync::oneshot;
 
@@ -456,8 +456,7 @@ impl WsShared {
             if let Some(err) = &s.error {
                 return Poll::Ready(Err(err.clone()));
             }
-            s.close_waiters.register(cx);
-            reg.track(cx);
+            s.close_waiters.join(cx, &mut reg.slot);
         }
         self.pump_recv();
         Poll::Pending
@@ -483,8 +482,7 @@ impl WsShared {
             {
                 return Poll::Ready(Err(closed()));
             }
-            s.recv_waiters.register(cx);
-            reg.track(cx);
+            s.recv_waiters.join(cx, &mut reg.slot);
         }
         self.pump_recv();
         Poll::Pending
@@ -858,13 +856,13 @@ enum Lane {
     Close,
 }
 
-/// The waker a pending poll left in a waiter list; removed when its future
-/// is dropped (cancelled), so a stale waiter neither keeps a receive
-/// wanted nor gets woken.
+/// A pending future's entry in a waiter list; it leaves when the future is
+/// dropped (cancelled), so a stale waiter neither keeps a receive wanted
+/// nor gets woken, and a sibling future of the same task keeps its own.
 struct Registration<'a> {
     shared: &'a WsShared,
     lane: Lane,
-    waker: Option<Waker>,
+    slot: Slot,
 }
 
 impl<'a> Registration<'a> {
@@ -872,26 +870,20 @@ impl<'a> Registration<'a> {
         Self {
             shared,
             lane,
-            waker: None,
-        }
-    }
-
-    /// Remember `cx`'s waker (called under the state lock, after `register`).
-    fn track(&mut self, cx: &Context<'_>) {
-        if !self.waker.as_ref().is_some_and(|w| w.will_wake(cx.waker())) {
-            self.waker = Some(cx.waker().clone());
+            slot: Slot::default(),
         }
     }
 }
 
 impl Drop for Registration<'_> {
     fn drop(&mut self) {
-        if let Some(w) = self.waker.take() {
-            let mut s = self.shared.state();
-            match self.lane {
-                Lane::Recv => s.recv_waiters.remove(&w),
-                Lane::Close => s.close_waiters.remove(&w),
-            }
+        if !self.slot.joined() {
+            return; // never parked (the usual ready receive): no lock
+        }
+        let mut s = self.shared.state();
+        match self.lane {
+            Lane::Recv => s.recv_waiters.leave(&mut self.slot),
+            Lane::Close => s.close_waiters.leave(&mut self.slot),
         }
     }
 }

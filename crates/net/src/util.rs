@@ -149,11 +149,42 @@ pub(crate) mod oneshot {
 
 /// Tasks parked on one side of a socket. The usual single waiter lives
 /// inline, so register → take → wake never allocates.
+///
+/// Two ways in. [`Self::register`] is for a waiter that stays until the
+/// next [`Self::take`]: one entry per task, however often it polls. A
+/// future that can be dropped while parked joins with its own [`Slot`]
+/// ([`Self::join`] / [`Self::leave`]): one entry per slot, so two futures
+/// of one task (one waker) each own an entry, and dropping one never
+/// unregisters the other.
 #[cfg(windows)]
 #[derive(Default)]
 pub(crate) struct Waiters {
     first: Option<std::task::Waker>,
     rest: Vec<std::task::Waker>,
+    /// Bumped by every [`Self::take`]: a [`Slot`] joined in an earlier
+    /// epoch was taken (and woken) with it and owns no entry any more.
+    epoch: u64,
+}
+
+/// A future's entry in a [`Waiters`] list ([`Waiters::join`]).
+#[cfg(windows)]
+#[derive(Debug, Default)]
+pub(crate) struct Slot(Option<(std::task::Waker, u64)>);
+
+#[cfg(windows)]
+impl Slot {
+    /// Joined some list once (its entry may have been taken since).
+    #[cfg(not(feature = "winsock-transport"))]
+    pub(crate) fn joined(&self) -> bool {
+        self.0.is_some()
+    }
+
+    /// Joined with `w` (in some epoch: only the list knows whether the
+    /// entry is still there).
+    #[cfg(feature = "winsock-transport")]
+    pub(crate) fn holds(&self, w: &std::task::Waker) -> bool {
+        self.0.as_ref().is_some_and(|(mine, _)| mine.will_wake(w))
+    }
 }
 
 #[cfg(windows)]
@@ -164,9 +195,12 @@ impl Waiters {
         Self {
             first: None,
             rest: Vec::new(),
+            epoch: 0,
         }
     }
 
+    /// Wake `cx`'s task at the next [`Self::take`] (once, however often it
+    /// registers).
     pub(crate) fn register(&mut self, cx: &std::task::Context<'_>) {
         let w = cx.waker();
         match &self.first {
@@ -174,6 +208,45 @@ impl Waiters {
             Some(f) if f.will_wake(w) => {}
             Some(_) if self.rest.iter().any(|r| r.will_wake(w)) => {}
             Some(_) => self.rest.push(w.clone()),
+        }
+    }
+
+    /// Park the future that owns `slot`: a re-poll keeps its one entry, a
+    /// new waker replaces it.
+    pub(crate) fn join(&mut self, cx: &std::task::Context<'_>, slot: &mut Slot) {
+        let w = cx.waker();
+        if let Some((mine, epoch)) = &slot.0
+            && *epoch == self.epoch
+        {
+            if mine.will_wake(w) {
+                return;
+            }
+            let old = mine.clone();
+            self.remove_one(&old);
+        }
+        if self.first.is_none() {
+            self.first = Some(w.clone());
+        } else {
+            self.rest.push(w.clone());
+        }
+        slot.0 = Some((w.clone(), self.epoch));
+    }
+
+    /// The future that owns `slot` is gone: drop its entry, if it still has one.
+    pub(crate) fn leave(&mut self, slot: &mut Slot) {
+        if let Some((mine, epoch)) = slot.0.take()
+            && epoch == self.epoch
+        {
+            self.remove_one(&mine);
+        }
+    }
+
+    /// One entry of `w` (of several, when one task joined more than once).
+    fn remove_one(&mut self, w: &std::task::Waker) {
+        if self.first.as_ref().is_some_and(|f| f.will_wake(w)) {
+            self.first = self.rest.pop();
+        } else if let Some(i) = self.rest.iter().position(|r| r.will_wake(w)) {
+            self.rest.swap_remove(i);
         }
     }
 
@@ -189,10 +262,16 @@ impl Waiters {
 
     /// Move the waiters out (woken after the state lock is released).
     pub(crate) fn take(&mut self) -> Self {
-        std::mem::take(self)
+        self.epoch = self.epoch.wrapping_add(1);
+        Self {
+            first: self.first.take(),
+            rest: std::mem::take(&mut self.rest),
+            epoch: 0,
+        }
     }
 
-    /// Forget `w` (its future was dropped).
+    /// Forget `w` (a [`Self::register`]ed future was dropped).
+    #[cfg(feature = "winsock-transport")]
     pub(crate) fn remove(&mut self, w: &std::task::Waker) {
         if self.first.as_ref().is_some_and(|f| f.will_wake(w)) {
             self.first = self.rest.pop();
@@ -253,6 +332,68 @@ mod tests {
         assert_eq!(parse_status_line(b"HTTP/1.1 20 OK"), None);
         assert_eq!(parse_status_line(b"HTTP/1.1 2000 OK"), None);
         assert_eq!(parse_status_line(b"Content-Type: x"), None);
+    }
+
+    #[cfg(windows)]
+    mod waiters {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::task::{Context, Wake, Waker};
+
+        use crate::util::{Slot, Waiters};
+
+        struct Count(AtomicUsize);
+        impl Wake for Count {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        fn task() -> (Arc<Count>, Waker) {
+            let count = Arc::new(Count(AtomicUsize::new(0)));
+            (Arc::clone(&count), Waker::from(count))
+        }
+
+        /// Two futures of one task (one waker): dropping either leaves the
+        /// other parked (a waker-keyed removal lost the survivor's wakeup).
+        #[test]
+        fn sibling_slots_keep_their_own_entry() {
+            let (count, waker) = task();
+            let cx = Context::from_waker(&waker);
+            let mut w = Waiters::default();
+            let (mut a, mut b) = (Slot::default(), Slot::default());
+            w.join(&cx, &mut a);
+            w.join(&cx, &mut b);
+            w.join(&cx, &mut b); // a re-poll keeps one entry
+            assert_eq!(w.len(), 2);
+            w.leave(&mut a);
+            assert_eq!(w.len(), 1);
+            w.take().wake();
+            assert_eq!(count.0.load(Ordering::SeqCst), 1, "the survivor is woken");
+            // Taken (and woken) already: leaving now removes nobody else's.
+            let mut c = Slot::default();
+            w.join(&cx, &mut c);
+            w.leave(&mut b);
+            assert_eq!(w.len(), 1, "c's entry survives b's late leave");
+            w.leave(&mut c);
+            assert!(w.is_empty());
+        }
+
+        /// A future re-polled from another task moves its entry: the old
+        /// waker is neither kept nor woken.
+        #[test]
+        fn a_new_waker_replaces_the_entry() {
+            let (old, old_waker) = task();
+            let (new, new_waker) = task();
+            let mut w = Waiters::default();
+            let mut slot = Slot::default();
+            w.join(&Context::from_waker(&old_waker), &mut slot);
+            w.join(&Context::from_waker(&new_waker), &mut slot);
+            assert_eq!(w.len(), 1);
+            w.take().wake();
+            assert_eq!(old.0.load(Ordering::SeqCst), 0);
+            assert_eq!(new.0.load(Ordering::SeqCst), 1);
+        }
     }
 
     #[test]
