@@ -1,11 +1,18 @@
 //! Interactive line editing for Unix terminals and Windows consoles.
 //!
 //! - Unix: termios raw mode, VT key decoding (lone `Esc` disambiguated by a short
-//!   timeout), SIGWINCH resize, Ctrl+Z job control, bracketed paste.
-//! - Windows: console input records (exact modifiers, resize events) and VT output.
-//! - Both: terminal restored on panic (also with `panic = "abort"`), fatal signals
-//!   and console close; multiline buffer with soft-wrap-exact painting, one write
-//!   per frame, OSC 133 semantic prompts, synchronized output.
+//!   timeout), SIGWINCH resize, Ctrl+Z job control, bracketed paste; readiness
+//!   from the runtime's reactor.
+//! - Windows: console input records (exact modifiers, resize events), or VT
+//!   input (win32-input-mode where the host confirms it), and VT output.
+//! - Both: terminal restored on panic (also with `panic = "abort"`), on
+//!   SIGTERM / SIGHUP / SIGINT / SIGQUIT left at their default, and on console
+//!   close; multiline buffer with soft-wrap-exact painting, one frame per
+//!   burst of keys (written whole, retried on short writes), OSC 133 semantic
+//!   prompts, synchronized output.
+//!
+//! Without a terminal on both stdin and stdout ([`Editor::is_interactive`])
+//! lines are read plainly, with no escapes.
 //!
 //! Display width and cursor motion follow what hosts paint: grapheme clusters
 //! (emoji ZWJ, combining marks) and Unicode terminal columns (CJK/emoji).

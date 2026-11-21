@@ -8,7 +8,8 @@
 //! Memory is one string of paths plus 12 bytes per candidate. A search scans
 //! candidates once (a character-class prefilter, then a SIMD subsequence check,
 //! then a bounded optimal-placement score); a query that only grew rescans just
-//! the previous matches, and recent results are reused for a few seconds.
+//! the previous matches, and the last 32 queries' results are reused for 5
+//! seconds (typing back over them).
 //!
 //! ```no_run
 //! let mut files = find::Files::open(std::path::Path::new(".")).expect("a git work tree");

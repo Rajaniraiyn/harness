@@ -10,12 +10,12 @@ start, leaks and binary size before throughput. Evaluate changes as defaults.
 **State (2026-11-20):** `"z"` by default (fat LTO, codegen-units 1,
 panic = abort, strip); opt-level 3 for the data path (rt, net, http, bytes,
 memchr, atomic-waker); `"s"` for the typing path (harness, input, find,
-unicode-segmentation, unicode-width). Generic code compiles in the crate that
+unicode-width). Generic code compiles in the crate that
 instantiates it, so `harness` carries the editor's `Editor<Mentions>` and stays
 `"s"`: `"z"` there measured 44% slower repaint, and `"z"` on find 51% slower
 typing search. harness.exe 776 KB (all 3) → 726 KB (previous layout) → 682 KB
 (this layout), then 522 KB after replacing usage-rs with lexopt (−145 KB) and
-dropping float formatting (−15 KB); 524,800 bytes at the 2026-11-21 tip.
+dropping float formatting (−15 KB); 508,416 bytes at c1abbd4 (2026-11-22).
 Details and the rejected levers: [OPTIMIZATION.md](OPTIMIZATION.md).
 
 **Candidate (still open):** net, rt, qos, http, bytes, memchr at `"s"` as well.

@@ -5,8 +5,10 @@
 //! into one [`Class`] per run of code points, 4 bytes a run
 //! (`scripts/gen-grapheme.py` regenerates it from the UCD). The rules are
 //! GB3–GB13 and GB999 of UAX #29 for extended clusters, the `GB9c` conjunct
-//! rule included. Checked against `GraphemeBreakTest.txt` when generated and
-//! against `unicode-segmentation` (same Unicode version) by the tests below.
+//! rule included. Checked once against `GraphemeBreakTest.txt` 17.0.0 when
+//! generated (the file is not kept), and on every test run against
+//! `unicode-segmentation` of the same Unicode version, on every code point
+//! and on random strings.
 
 mod table;
 

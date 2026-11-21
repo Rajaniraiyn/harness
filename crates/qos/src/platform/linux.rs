@@ -22,7 +22,7 @@ struct Knobs {
     /// Absolute nice value (Android: `THREAD_PRIORITY_*` bands).
     nice: i32,
     /// `PR_SET_TIMERSLACK` in ns: lets the kernel coalesce wakeups; 0 restores
-    /// the inherited default (50 µs).
+    /// the thread's default (the slack it inherited when created).
     slack_ns: u64,
     /// Linux scheduler policy: `SCHED_IDLE` runs only on otherwise idle CPUs,
     /// `SCHED_BATCH` skips wakeup preemption.
