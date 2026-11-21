@@ -427,7 +427,13 @@ struct State {
     data: Data,
     data_len: usize,
     event: Option<Held<Text>>,
+    /// The last event ID buffer (WHATWG): set by `id` fields.
     last_id: Option<Held<Text>>,
+    /// `last_id` changed since the last dispatch.
+    id_changed: bool,
+    /// The last event ID string: the buffer as of the last blank line, so
+    /// an id whose block never ended is no reconnect cursor.
+    committed_id: Option<Held<Text>>,
     retry: Option<u64>,
     pending_retry: Option<u64>,
 }
@@ -453,15 +459,19 @@ impl SseDecoder {
                 data_len: 0,
                 event: None,
                 last_id: None,
+                id_changed: false,
+                committed_id: None,
                 retry: None,
                 pending_retry: None,
             },
         }
     }
 
-    /// Current last-event-id (send as `Last-Event-ID` when reconnecting).
+    /// Current last-event-id (send as `Last-Event-ID` when reconnecting):
+    /// the `id` in effect at the last dispatched block (blank line), so an
+    /// event cut off mid-block is fetched again.
     pub fn last_event_id(&self) -> &str {
-        self.st.last_id.as_ref().map_or("", |h| h.get(&self.chunk))
+        self.st.committed_id.as_ref().map_or("", |h| h.get(&self.chunk))
     }
 
     /// Latest valid `retry` (reconnection time, ms).
@@ -546,6 +556,9 @@ impl SseDecoder {
         st.data = Data::Empty;
         st.data_len = 0;
         st.event = None;
+        if std::mem::take(&mut st.id_changed) {
+            st.last_id.clone_from(&st.committed_id);
+        }
     }
 }
 
@@ -555,7 +568,8 @@ impl State {
         if let Data::One(value) = &mut self.data {
             value.detach(|s| chunk.slice(s.range()));
         }
-        for text in [&mut self.event, &mut self.last_id].into_iter().flatten() {
+        let texts = [&mut self.event, &mut self.last_id, &mut self.committed_id];
+        for text in texts.into_iter().flatten() {
             text.detach(|s| Text::lossy(chunk, &chunk[s.range()]));
         }
     }
@@ -626,7 +640,8 @@ impl State {
                     }
                 }
             }
-            b"event" => self.event = Some(src.text(value, at)),
+            // Empty is the default type, as absent (WHATWG).
+            b"event" => self.event = (!value.is_empty()).then(|| src.text(value, at)),
             b"id" => {
                 // One pass over the (short) value: ASCII without NUL is the
                 // norm and needs no further checks.
@@ -634,8 +649,10 @@ impl State {
                 if plain && let Src::Chunk(base) = src {
                     self.last_id =
                         (!value.is_empty()).then(|| Held::At(Span::new(base + at, value.len())));
+                    self.id_changed = true;
                 } else if !value.contains(&0) {
                     self.last_id = (!value.is_empty()).then(|| src.text(value, at));
+                    self.id_changed = true;
                 }
             }
             b"retry" if !value.is_empty() && value.iter().all(u8::is_ascii_digit) => {
@@ -652,9 +669,13 @@ impl State {
         Ok(())
     }
 
-    /// Blank line: build the pending event, if it has data.
+    /// Blank line: commit the id, and build the pending event if it has
+    /// data.
     #[inline]
     fn dispatch(&mut self, chunk: &Bytes) -> Option<SseEvent> {
+        if std::mem::take(&mut self.id_changed) {
+            self.committed_id.clone_from(&self.last_id);
+        }
         let event = self.event.take();
         self.data_len = 0;
         let data = std::mem::take(&mut self.data);
@@ -1027,10 +1048,39 @@ mod tests {
             (Some("1"), None, &b"c"[..])
         );
         let mut dec = SseDecoder::default();
-        dec.push(Bytes::from_static(b"id: 42\n")).unwrap();
-        assert_eq!(dec.last_event_id(), "42");
+        dec.push(Bytes::from_static(b"id: 42\n\n")).unwrap();
+        assert_eq!(dec.last_event_id(), "42", "an id-only block commits");
         dec.reset_pending();
         assert_eq!(dec.last_event_id(), "42", "last id outlives the stream");
+    }
+
+    /// The reconnect cursor moves at a blank line only: an event cut off
+    /// mid-block is not skipped on reconnect (WHATWG "dispatch the event").
+    #[test]
+    fn last_event_id_commits_at_dispatch() {
+        let mut dec = SseDecoder::default();
+        let out = dec
+            .push(Bytes::from_static(b"id: 1\ndata: a\n\nid: 2\ndata: b\n"))
+            .unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(dec.last_event_id(), "1", "block 2 has not ended");
+        dec.reset_pending(); // the stream ends mid-block
+        assert_eq!(dec.last_event_id(), "1");
+        let out = dec.push(Bytes::from_static(b"data: c\n\n")).unwrap();
+        assert_eq!(out[0].id(), Some("1"), "the cut-off id is gone");
+        // An empty id resets the cursor, at its blank line.
+        dec.push(Bytes::from_static(b"id\n")).unwrap();
+        assert_eq!(dec.last_event_id(), "1");
+        dec.push(Bytes::from_static(b"\n")).unwrap();
+        assert_eq!(dec.last_event_id(), "");
+    }
+
+    /// `event:` with an empty value is the default type, as absent.
+    #[test]
+    fn empty_event_type_is_the_default() {
+        let ev = parse_split_everywhere(b"event:\ndata: x\n\nevent: a\nevent\ndata: y\n\n");
+        assert_eq!((ev[0].event(), ev[0].event_type()), (None, "message"));
+        assert_eq!(ev[1].event_type(), "message");
     }
 
     #[test]
