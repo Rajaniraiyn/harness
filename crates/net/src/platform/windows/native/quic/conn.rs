@@ -356,6 +356,8 @@ struct Stream {
     tx_next: u64,
     tx_fin: bool,
     tx_fin_sent: bool,
+    /// The packet carrying FIN was acknowledged (or the half was reset);
+    /// with [`Stream::sent_all`], the send half is done.
     tx_fin_acked: bool,
     tx_lost: Vec<(u64, u64)>,
     tx_acked: Vec<(u64, u64)>,
@@ -384,9 +386,15 @@ impl Stream {
         n
     }
 
+    /// Every byte and the FIN acknowledged (or the half reset): a FIN may
+    /// be acknowledged before earlier bytes still to be retransmitted.
+    fn sent_all(&self) -> bool {
+        self.tx_fin_acked && self.tx.is_empty()
+    }
+
     /// Abandon the send half: `RESET_STREAM` with the final size sent so far.
     fn reset_send(&mut self, id: u64, code: u64) -> Option<Retx> {
-        if self.tx_fin_acked {
+        if self.sent_all() {
             return None;
         }
         // Nothing below `tx_next` is sent again (late losses included).
@@ -784,7 +792,7 @@ impl Conn {
         };
         let uni = id & 2 != 0;
         let ours = id & 1 == 0;
-        let send_done = (uni && !ours) || s.tx_fin_acked;
+        let send_done = (uni && !ours) || s.sent_all();
         let recv_done = (uni && ours) || (s.rx_done && s.rx_fin.is_some());
         if send_done && recv_done {
             self.streams.remove(&id);
@@ -1449,8 +1457,11 @@ impl Conn {
         let Some(s) = self.streams.get_mut(&id) else {
             return;
         };
-        if len > 0 {
-            add_range(&mut s.tx_acked, off, off + len - 1);
+        // Only what is still held: a late ACK of a copy of bytes already
+        // freed would otherwise sit below `tx_base` and pin the prefix.
+        let lo = off.max(s.tx_base);
+        if off + len > lo {
+            add_range(&mut s.tx_acked, lo, off + len - 1);
         }
         if fin {
             s.tx_fin_acked = true;
@@ -1466,8 +1477,7 @@ impl Conn {
             s.tx_acked.pop();
             self.events.push(Event::Writable(id));
         }
-        let all = s.tx_fin_acked && s.tx.is_empty();
-        if all {
+        if s.sent_all() {
             self.gc(id);
         }
     }
@@ -2783,6 +2793,43 @@ mod tests {
         let mut out = Vec::new();
         while c.poll_transmit(&mut out, Instant::now()) {}
         c.spaces[2].sent.iter().map(|s| s.pn).collect()
+    }
+
+    /// The packet carrying a request body's FIN acknowledged before an
+    /// earlier one, and the response read meanwhile: the stream (and the
+    /// bytes still to retransmit) stays until those are acknowledged too.
+    /// A late ACK of bytes already freed does not pin the send buffer.
+    #[test]
+    fn fin_acked_first_keeps_the_upload() {
+        fn st(c: &Conn) -> &Stream {
+            c.streams.get(&0).expect("stream")
+        }
+        let (mut c, keys) = established();
+        let pns = send_data(&mut c, 3000);
+        let id = 0;
+        let last = *pns.last().expect("sent");
+        assert!(last >= 2, "several packets: {pns:?}");
+        let now = Instant::now();
+        c.on_ack(Level::App, last, 0, &[(last, last)], now).expect("ack");
+        assert!(st(&c).tx_fin_acked, "FIN acknowledged");
+        let mut f = Vec::new();
+        frame::put_stream_header(&mut f, id, 0, 2, true);
+        f.extend(b"ok");
+        deliver(&mut c, &keys, &mut 0, &f);
+        assert_eq!(c.read(id), (b"ok".to_vec(), true, None), "response read");
+        assert!(c.streams.contains_key(&id), "upload still owed");
+        assert!(!st(&c).sent_all(), "a reset would still be due");
+        c.on_ack(Level::App, last, 0, &[(0, last)], now).expect("ack");
+        assert!(!c.streams.contains_key(&id), "both halves done");
+
+        let (mut c, _) = established();
+        send_data(&mut c, 3000);
+        c.stream_acked(id, 0, 1000, false);
+        assert_eq!(st(&c).tx_base, 1000, "prefix freed");
+        c.stream_acked(id, 0, 500, false); // the late copy of freed bytes
+        c.stream_acked(id, 1000, 1000, false);
+        assert_eq!(st(&c).tx_base, 2000, "still advances");
+        assert!(st(&c).tx_acked.is_empty(), "{:?}", st(&c).tx_acked);
     }
 
     /// A packet declared lost by the packet threshold that an ACK then
