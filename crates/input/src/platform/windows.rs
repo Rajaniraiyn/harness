@@ -429,12 +429,17 @@ impl Term {
         loop {
             match self.bytes.next_key()? {
                 Decoded::Key(key) => self.queue.push_back(Event::Key(key)),
-                Decoded::Win32(key) => self.record_key(key),
+                Decoded::Win32(key) => self.record_key(key)?,
                 Decoded::Report(report) => self.report(report),
                 Decoded::Nothing => {}
                 Decoded::NeedMore => break,
             }
         }
+        self.decode_chars()
+    }
+
+    /// Queue the keys in the synthesized characters so far.
+    fn decode_chars(&mut self) -> io::Result<()> {
         loop {
             match self.chars.next_key()? {
                 Decoded::Key(key) => self.queue.push_back(Event::Key(key)),
@@ -445,17 +450,21 @@ impl Term {
     }
 
     /// A key record the host serialized (win32-input-mode).
-    fn record_key(&mut self, k: Win32Key) {
+    fn record_key(&mut self, k: Win32Key) -> io::Result<()> {
         let Some((ch, repeat)) = self.typed(k) else {
-            return;
+            return Ok(());
         };
         if k.vk == 0 {
             // No key behind it: text the host synthesized (a remote
             // terminal's bytes, a paste), itself VT.
             push_text(&mut self.chars, ch, repeat);
         } else {
+            // Text synthesized before this key goes first: an Enter must
+            // see the characters typed ahead of it.
+            self.decode_chars()?;
             self.queue_key(k, ch, repeat);
         }
+        Ok(())
     }
 
     /// The character a key record types (joined across surrogate halves)
@@ -866,6 +875,21 @@ mod tests {
         }
         feed(&mut t, &text);
         assert_eq!(keys(&mut t), [KeyEvent::new(KeyCode::Enter, Mods::SHIFT)]);
+    }
+
+    /// Synthesized text and physical keys keep their arrival order.
+    #[test]
+    fn synthesized_text_precedes_a_later_key() {
+        let mut t = vt_term();
+        // vk 0 'a', then a physical Enter down, in one batch.
+        feed(&mut t, "\x1b[0;0;97;1;0;1_\x1b[13;28;13;1;0;1_");
+        assert_eq!(
+            keys(&mut t),
+            [
+                KeyEvent::plain(KeyCode::Char('a')),
+                KeyEvent::plain(KeyCode::Enter)
+            ]
+        );
     }
 
     #[test]
