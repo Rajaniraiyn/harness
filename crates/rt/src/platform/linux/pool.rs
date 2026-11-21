@@ -38,8 +38,8 @@ use std::time::Duration;
 use qos::Qos;
 
 use crate::platform::{Builder, Runnable, Scheduler};
-use crate::queue::lane::{self, LaneState, Submit};
-use crate::queue::{Kind, Origin, Pace};
+use crate::queue::lane::{LaneState, Submit};
+use crate::queue::{Kind, Origin};
 
 /// How long an idle worker lingers before it exits.
 const IDLE: Duration = Duration::from_secs(10);
@@ -55,30 +55,20 @@ pub(crate) struct OsScheduler {
 }
 
 impl Scheduler for OsScheduler {
+    type Work = Threads;
+
     fn new(b: &Builder) -> Self {
-        let max = b.worker_ceiling.map_or_else(
-            || thread::available_parallelism().map_or(4, NonZeroUsize::get),
-            NonZeroUsize::get,
-        );
         let blocking = b
             .blocking_concurrency
             .map_or(DEFAULT_BLOCKING_MAX, NonZeroUsize::get);
         Self {
-            pool: Threads::lane("rt-worker", IDLE, b.qos, Kind::Async, max),
+            pool: Threads::lane("rt-worker", IDLE, b.qos, Kind::Async, b.workers()),
             blocking: Threads::lane("rt-blocking", IDLE, b.qos, Kind::Blocking, blocking),
         }
     }
 
-    fn schedule(&self, task: Runnable) {
-        LaneState::push(&self.pool, Origin::Woken, [task]);
-    }
-
-    fn spawn(&self, task: Runnable) {
-        LaneState::push(&self.pool, Origin::Spawned, [task]);
-    }
-
-    fn schedule_batch(&self, tasks: impl Iterator<Item = Runnable>) {
-        LaneState::push(&self.pool, Origin::Woken, tasks);
+    fn work(&self) -> &Arc<Threads> {
+        &self.pool
     }
 
     fn schedule_blocking(&self, task: Runnable) {
@@ -94,7 +84,7 @@ impl Scheduler for OsScheduler {
 }
 
 /// A lane's threads: started on demand, parked on the lane lock when idle.
-struct Threads {
+pub(crate) struct Threads {
     state: LaneState,
     name: &'static str,
     /// How long a parked thread lingers before it exits.
@@ -137,29 +127,13 @@ impl Threads {
     }
 
     fn work(lane: &Arc<Self>) {
-        let mut pace = Pace::new();
-        let (live, mut q) = lane.state.arrive();
-        loop {
-            let Some(drained) = LaneState::consume(lane, q, &mut pace) else {
-                unreachable!("rt: thread lanes never yield");
-            };
-            q = drained;
-            if q.is_closed() {
-                break;
-            }
-            let timed_out;
-            (q, timed_out) = lane::park(q, |q| {
-                let (q, t) = lane
-                    .cvar
-                    .wait_timeout(q, lane.idle)
-                    .expect("rt: pool lock poisoned");
-                (q, t.timed_out())
-            });
-            if timed_out && q.is_empty() {
-                break;
-            }
-        }
-        live.retire(&mut q);
+        LaneState::run_thread(lane, |q| {
+            let (q, t) = lane
+                .cvar
+                .wait_timeout(q, lane.idle)
+                .expect("rt: pool lock poisoned");
+            (q, t.timed_out())
+        });
     }
 }
 

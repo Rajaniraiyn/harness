@@ -2,7 +2,7 @@
 //! creation, balancing and blocking detection are the OS's).
 //!
 //! Each runtime has two [`Lane`]s (async, blocking). A lane is one `PTP_WORK`
-//! plus a FIFO of thin [`Runnable`] pointers. A callback drains the FIFO until
+//! plus a [`LaneState`] (its run queue). A callback drains the queue until
 //! it is empty, so a push submits a callback only while the queue holds more
 //! tasks than callbacks about to start (`starting`) and fewer than the lane's
 //! `parallel` cap are live: a spawn storm costs a handful of submits, not one
@@ -39,7 +39,6 @@ use std::ffi::c_void;
 use std::io;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
-use std::thread;
 
 use qos::Qos;
 use windows_sys::Win32::System::Threading::{
@@ -79,6 +78,8 @@ pub(crate) struct OsScheduler {
 }
 
 impl Scheduler for OsScheduler {
+    type Work = Lane;
+
     fn new(b: &Builder) -> Self {
         let qos = b.qos;
         let to_u32 = |n: NonZeroUsize| u32::try_from(n.get()).unwrap_or(u32::MAX);
@@ -86,14 +87,10 @@ impl Scheduler for OsScheduler {
         // Pool creation fails only on resource exhaustion: degrade to the default pool.
         let pool = |on: bool, max| on.then(|| Pool::new(max).ok()).flatten();
         let blocking_max = b.blocking_concurrency.map(to_u32);
-        let parallel = b.worker_ceiling.map_or_else(
-            || thread::available_parallelism().map_or(4, NonZeroUsize::get),
-            NonZeroUsize::get,
-        );
         // The async lane enforces the ceiling itself; an OS thread maximum
         // would starve the stand-in for a blocked worker.
         Self {
-            work: Lane::new(pool(true, None), qos, Kind::Async, parallel),
+            work: Lane::new(pool(true, None), qos, Kind::Async, b.workers()),
             blocking: Lane::new(
                 pool(low || blocking_max.is_some(), blocking_max),
                 qos,
@@ -103,16 +100,8 @@ impl Scheduler for OsScheduler {
         }
     }
 
-    fn schedule(&self, task: Runnable) {
-        LaneState::push(&self.work, Origin::Woken, [task]);
-    }
-
-    fn spawn(&self, task: Runnable) {
-        LaneState::push(&self.work, Origin::Spawned, [task]);
-    }
-
-    fn schedule_batch(&self, tasks: impl Iterator<Item = Runnable>) {
-        LaneState::push(&self.work, Origin::Woken, tasks);
+    fn work(&self) -> &Arc<Lane> {
+        &self.work
     }
 
     fn schedule_blocking(&self, task: Runnable) {
@@ -165,7 +154,7 @@ impl Drop for Pool {
 
 /// One work object + shared lane state.
 #[derive(Debug)]
-struct Lane {
+pub(crate) struct Lane {
     work: PTP_WORK,
     state: LaneState,
     /// Applied on the callback thread; only for private-pool lanes.

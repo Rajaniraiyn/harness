@@ -20,27 +20,32 @@ use std::sync::Arc;
 use qos::Qos;
 
 pub(crate) use crate::io::{Interest, RegReady};
+use crate::queue::Origin;
+use crate::queue::lane::{LaneState, Submit};
 pub(crate) use crate::runtime::Builder;
 pub(crate) use crate::task::Runnable;
 pub(crate) use crate::time::{Arm, Driver};
 
-/// Async + blocking lanes. Built once per runtime.
+/// Async + blocking lanes. Built once per runtime. The async lane is a
+/// [`LaneState`] lane on every backend; the blocking lane is the backend's.
 pub(crate) trait Scheduler: Send + Sync + Sized + 'static {
-    /// Whether wakes from one OS callback are queued together
-    /// ([`schedule_batch`](Self::schedule_batch)); `false` where every task
-    /// is its own OS submission anyway, so batching would only delay wakes.
-    const BATCHES: bool = true;
+    /// The async lane's type.
+    type Work: Submit;
     /// Build from the portable [`Builder`] (plus its cfg-gated OS fields).
     fn new(builder: &Builder) -> Self;
+    /// The async lane.
+    fn work(&self) -> &Arc<Self::Work>;
     /// Queue a woken task on the async lane.
-    fn schedule(&self, task: Runnable);
-    /// Queue a new task on the async lane (behind woken ones where the backend can).
-    fn spawn(&self, task: Runnable) {
-        self.schedule(task);
+    fn schedule(&self, task: Runnable) {
+        LaneState::push(self.work(), Origin::Woken, [task]);
     }
-    /// Queue woken tasks on the async lane, under one lock where the backend has one.
+    /// Queue a new task on the async lane (behind woken ones).
+    fn spawn(&self, task: Runnable) {
+        LaneState::push(self.work(), Origin::Spawned, [task]);
+    }
+    /// Queue woken tasks on the async lane under one lock.
     fn schedule_batch(&self, tasks: impl Iterator<Item = Runnable>) {
-        tasks.for_each(|t| self.schedule(t));
+        LaneState::push(self.work(), Origin::Woken, tasks);
     }
     /// Queue a task on the blocking lane (runs once, may block for long).
     fn schedule_blocking(&self, task: Runnable);

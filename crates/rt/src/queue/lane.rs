@@ -73,16 +73,6 @@ pub(crate) struct Queue {
 }
 
 impl Queue {
-    #[cfg(any(target_os = "linux", target_os = "android", test))]
-    pub(crate) fn is_closed(&self) -> bool {
-        self.closed
-    }
-
-    #[cfg(any(target_os = "linux", target_os = "android", test))]
-    pub(crate) fn is_empty(&self) -> bool {
-        self.tasks.is_empty()
-    }
-
     /// Consumers submitted that have not retired.
     #[cfg(all(test, any(target_os = "linux", target_os = "android")))]
     pub(crate) fn live(&self) -> usize {
@@ -296,22 +286,41 @@ impl LaneState {
     }
 }
 
-/// Park a thread consumer with `wait` (which releases the lock while it
-/// waits and returns whether it timed out) until a push unparks it or it
-/// times out. An unpark consumed by a consumer that timed out meanwhile is
-/// not lost: the woken one finds the queue under the same lock.
-#[cfg(any(target_os = "linux", target_os = "android", test))]
-pub(crate) fn park<'a>(
-    mut q: MutexGuard<'a, Queue>,
-    wait: impl FnOnce(MutexGuard<'a, Queue>) -> (MutexGuard<'a, Queue>, bool),
-) -> (MutexGuard<'a, Queue>, bool) {
-    q.parked += 1;
-    let (mut q, timed_out) = wait(q);
-    q.parked -= 1;
-    let unparking = q.unparking.saturating_sub(1).min(q.parked);
-    q.starting -= q.unparking - unparking;
-    q.unparking = unparking;
-    (q, timed_out)
+impl LaneState {
+    /// One thread consumer, owning one count of `lane`: drain, park with
+    /// `wait` (which releases the lock while it waits and returns whether it
+    /// timed out) until a push unparks it, and retire once the lane closes or
+    /// a wait times out with nothing queued. An unpark consumed by a consumer
+    /// that timed out meanwhile is not lost: the woken one finds the queue
+    /// under the same lock.
+    #[cfg(any(target_os = "linux", target_os = "android", test))]
+    pub(crate) fn run_thread<'a, S: Submit>(
+        lane: &'a Arc<S>,
+        mut wait: impl FnMut(MutexGuard<'a, Queue>) -> (MutexGuard<'a, Queue>, bool),
+    ) {
+        let mut pace = Pace::new();
+        let (live, mut q) = lane.state().arrive();
+        loop {
+            let Some(drained) = Self::consume(lane, q, &mut pace) else {
+                unreachable!("rt: thread lanes never yield");
+            };
+            q = drained;
+            if q.closed {
+                break;
+            }
+            q.parked += 1;
+            let timed_out;
+            (q, timed_out) = wait(q);
+            q.parked -= 1;
+            let unparking = q.unparking.saturating_sub(1).min(q.parked);
+            q.starting -= q.unparking - unparking;
+            q.unparking = unparking;
+            if timed_out && q.tasks.is_empty() {
+                break;
+            }
+        }
+        live.retire(&mut q);
+    }
 }
 
 impl<S: Submit> WorkerPool for Arc<S> {
@@ -364,26 +373,13 @@ mod tests {
         fn submit(self: &Arc<Self>) {
             let lane = Arc::clone(self);
             thread::spawn(move || {
-                let mut pace = Pace::new();
-                let (live, mut q) = lane.0.arrive();
-                loop {
-                    q = LaneState::consume(&lane, q, &mut pace).expect("threads never yield");
-                    if q.is_closed() {
-                        break;
-                    }
-                    let timed_out;
-                    (q, timed_out) = park(q, |q| {
-                        let (q, t) = lane
-                            .1
-                            .wait_timeout(q, Duration::from_millis(1))
-                            .expect("wait");
-                        (q, t.timed_out())
-                    });
-                    if timed_out && q.is_empty() {
-                        break;
-                    }
-                }
-                live.retire(&mut q);
+                LaneState::run_thread(&lane, |q| {
+                    let (q, t) = lane
+                        .1
+                        .wait_timeout(q, Duration::from_millis(1))
+                        .expect("wait");
+                    (q, t.timed_out())
+                });
             });
         }
 
@@ -477,7 +473,7 @@ mod tests {
             .map(|_| spawn(&lane, async { thread::sleep(Duration::from_micros(100)) }))
             .collect();
         hs.into_iter().for_each(crate::run);
-        assert!(lane.state().lock().is_empty(), "drained");
+        assert!(lane.state().lock().tasks.is_empty(), "drained");
     }
 
     /// A consumer blocked inside a task gets a stand-in past the cap.

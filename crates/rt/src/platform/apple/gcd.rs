@@ -4,25 +4,23 @@
 //! Why a batched lane over GCD:
 //! - One `dispatch_async_f` drains a [`Pace`]d batch of tasks (up to `SLICE`)
 //!   instead of paying a libdispatch continuation + root-queue push per wake.
-//! - Woken tasks run before newly spawned ones (`RunQueue`), and `BATCHES = true`
-//!   queues a wake burst under one lock.
+//! - Woken tasks run before newly spawned ones (`RunQueue`), and a wake burst
+//!   is queued under one lock.
 //! - Concurrency is bounded to `worker_ceiling` (default `available_parallelism`,
 //!   excluding callbacks blocked inside `rt::run`, which hand off to a stand-in),
 //!   preventing GCD's 64-thread fan-out spikes on bursty spawns.
 
 use std::ffi::c_void;
-use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread;
 
 use dispatch2::{DispatchQueue, DispatchRetained};
 use qos::Qos;
 
 use super::{arc_from_ctx, arc_into_ctx, global_queue};
 use crate::platform::{Builder, Runnable, Scheduler};
+use crate::queue::Kind;
 use crate::queue::lane::{LaneState, Submit};
-use crate::queue::{Kind, Origin};
 
 /// Async batched lane + direct blocking lane on the runtime's `QoS` class.
 #[derive(Debug)]
@@ -33,28 +31,18 @@ pub(crate) struct OsScheduler {
 }
 
 impl Scheduler for OsScheduler {
+    type Work = Lane;
+
     fn new(b: &Builder) -> Self {
-        let parallel = b.worker_ceiling.map_or_else(
-            || thread::available_parallelism().map_or(4, NonZeroUsize::get),
-            NonZeroUsize::get,
-        );
         Self {
-            work: Lane::new(b.qos, parallel),
+            work: Lane::new(b.qos, b.workers()),
             blocking: global_queue(b.qos),
             closed: AtomicBool::new(false),
         }
     }
 
-    fn schedule(&self, task: Runnable) {
-        LaneState::push(&self.work, Origin::Woken, [task]);
-    }
-
-    fn spawn(&self, task: Runnable) {
-        LaneState::push(&self.work, Origin::Spawned, [task]);
-    }
-
-    fn schedule_batch(&self, tasks: impl Iterator<Item = Runnable>) {
-        LaneState::push(&self.work, Origin::Woken, tasks);
+    fn work(&self) -> &Arc<Lane> {
+        &self.work
     }
 
     /// GCD grows its global pool when workers block, so blocking work shares it.
@@ -76,7 +64,7 @@ impl Scheduler for OsScheduler {
 
 /// Private concurrent GCD queue + shared lane state for the async lane.
 #[derive(Debug)]
-struct Lane {
+pub(crate) struct Lane {
     queue_obj: DispatchRetained<DispatchQueue>,
     state: LaneState,
 }

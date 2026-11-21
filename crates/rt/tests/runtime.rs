@@ -7,9 +7,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use rt::{Builder, Interest, Registration, run, sleep, spawn};
 #[cfg(not(target_vendor = "apple"))]
 use rt::spawn_blocking;
+use rt::{Builder, Interest, Registration, run, sleep, spawn};
 
 fn nz(n: usize) -> NonZeroUsize {
     NonZeroUsize::new(n).expect("non-zero")

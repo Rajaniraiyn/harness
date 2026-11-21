@@ -156,8 +156,7 @@ thread_local! {
 /// The batch adapts to the burst: a lone wake is queued when `f` returns, a
 /// burst of thousands costs one lock per 64. Wakes from inside a worker turn
 /// keep using the LIFO slot. A nested call (timer expiries inside an epoll
-/// batch) joins the open batch. Flushed on unwind too. A scheduler without
-/// batches ([`Scheduler::BATCHES`]) queues each wake at once. Alarms left
+/// batch) joins the open batch. Flushed on unwind too. Alarms left
 /// without sleeps are disarmed once, when `f` returns
 /// ([`crate::time::defer_disarm`]).
 pub(crate) fn batch_wakes<R>(f: impl FnOnce() -> R) -> R {
@@ -171,7 +170,7 @@ pub(crate) fn batch_wakes<R>(f: impl FnOnce() -> R) -> R {
         }
     }
     let f = || crate::time::defer_disarm(f);
-    if !platform::OsScheduler::BATCHES || !BATCH.get().is_null() {
+    if !BATCH.get().is_null() {
         return f();
     }
     let mut batch = WakeBatch {
@@ -360,6 +359,15 @@ impl Builder {
     pub fn worker_ceiling(mut self, n: NonZeroUsize) -> Self {
         self.worker_ceiling = Some(n);
         self
+    }
+
+    /// The async lane's worker cap: [`Self::worker_ceiling`], else the
+    /// available parallelism.
+    pub(crate) fn workers(&self) -> usize {
+        self.worker_ceiling.map_or_else(
+            || std::thread::available_parallelism().map_or(4, NonZeroUsize::get),
+            NonZeroUsize::get,
+        )
     }
 
     /// Start the runtime.
