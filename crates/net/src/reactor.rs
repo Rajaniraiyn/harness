@@ -397,10 +397,9 @@ impl ChunkSender {
         if info.decoded {
             crate::policy::strip_decoded(&mut head.headers);
         }
-        // A length is checked only where it surely describes the delivered
-        // bytes: no coding left, or the stack says it did not decode.
-        let sure = !info.decoded || !head.headers.contains_key(http::header::CONTENT_ENCODING);
-        let expected = (sure && !self.shared.head_request)
+        // The length checked is the delivered bytes': a decoded body's head
+        // no longer carries its wire length (`strip_decoded`).
+        let expected = (!self.shared.head_request)
             .then(|| expected_len(head.status, &head.headers))
             .flatten();
         let mut s = self.shared.lock();
@@ -696,12 +695,6 @@ impl Stream for BodyStream {
             shared.apply_flow(&control, false);
         }
         Poll::Ready(Some(item))
-    }
-
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        let s = self.shared.lock();
-        let n = s.ready.len() + usize::from(!s.tip.is_empty());
-        (n, if s.closed { Some(n) } else { None })
     }
 }
 
