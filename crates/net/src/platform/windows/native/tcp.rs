@@ -582,26 +582,19 @@ pub(crate) async fn resolve(host: &str, port: u16) -> Result<Vec<SocketAddr>, Ne
     });
     let lent = Arc::into_raw(Arc::clone(&lookup));
     let rc = start_lookup(&name, &lookup);
-    let list = match rc {
-        ws::WSA_IO_PENDING => {
-            let guard = CancelOnDrop(Some(&lookup));
-            let r = rx.await.unwrap_or(Err(ws::WSA_E_CANCELLED));
-            std::mem::forget(guard);
-            r.map_err(|code| dns_error(host, code))?
-        }
-        0 => {
-            // Completed inline: documented not to happen with a completion
-            // routine; if it does, the lent count stays leaked rather than
-            // risk a second reclaim.
-            // SAFETY: the call returned, so `result` is final.
-            AddrList(unsafe { *lookup.result.get() })
-        }
-        code => {
-            // SAFETY: failed synchronously: no completion will reclaim it.
-            drop(unsafe { Arc::from_raw(lent) });
-            return Err(dns_error(host, code));
-        }
-    };
+    // Pending: the OS calls the routine, which may be cancelled meanwhile.
+    let guard = CancelOnDrop((rc == ws::WSA_IO_PENDING).then_some(&*lookup));
+    if guard.0.is_none() {
+        // Done inline, or failed: the OS calls no routine for that (its
+        // documented example calls it itself), so call it here. One owner
+        // of the lent count and the list either way.
+        // SAFETY: the count lent above, which nothing else reclaims; the
+        // call returned, so `result` is final.
+        unsafe { on_resolved(rc as u32, 0, lent.cast()) };
+    }
+    let r = rx.await.unwrap_or(Err(ws::WSA_E_CANCELLED));
+    std::mem::forget(guard);
+    let list = r.map_err(|code| dns_error(host, code))?;
     let addrs = list.addrs(port);
     if addrs.is_empty() {
         return Err(NetError::Dns(format!("{host}: no addresses")));
