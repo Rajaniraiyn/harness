@@ -76,7 +76,7 @@ use bytes::{Bytes, BytesMut};
 use http::Uri;
 use windows_sys::Win32::Networking::WinHttp as wh;
 
-use super::dial::Ticket;
+use super::dial::{self, Admit, Ended};
 use super::ffi::{self, Gate, Hinternet};
 use super::{Opened, Origin, Session, open_request};
 use crate::error::{NetError, TimeoutPhase};
@@ -113,6 +113,11 @@ const BUSY: u8 = 1 << 3;
 const FRESH: u8 = 1 << 4;
 /// The request head is written (`REQUEST_SENT`): the connect phase is over.
 const SENT: u8 = 1 << 5;
+/// The first HTTP/3 request to a cold origin ([`super::dial`]): its connection
+/// releases the requests held for it.
+const PILOT: u8 = 1 << 6;
+/// Sent to a warm origin: a fresh connection cools it.
+const WARM: u8 = 1 << 7;
 
 /// What `WinHTTP` releases per `WinHttpQueryDataAvailable` (its receive buffer).
 const QUERY_RELEASE: usize = 8 * 1024;
@@ -158,8 +163,8 @@ pub(super) struct Transfer {
     /// [`crate::Timeouts::idle`].
     idle: Option<Duration>,
     deadline: Deadline,
-    /// The origin dial this request reports to ([`super::dial`]).
-    dial: Ticket,
+    /// Its origin's dial key ([`super::dial`]), when it tries HTTP/3.
+    dial: Option<u64>,
 }
 
 /// What a resend needs; `attempt` counts the sends so far.
@@ -342,60 +347,35 @@ impl<'t> Claim<'t> {
     }
 }
 
-/// Start a request, through its origin's dial gate when it tries HTTP/3.
-/// Errors before the OS owns the context are returned directly; later ones
-/// arrive through `body_tx`.
+/// Start a request. Errors before the OS owns the context are returned
+/// directly; later ones arrive through `body_tx`.
 pub(super) fn start(
     session: &Arc<Session>,
     options: &Arc<ClientOptions>,
     req: Prepared,
     body_tx: ChunkSender,
 ) -> Result<(), NetError> {
-    let quic = req.h3 && session.h3;
-    let (req, body_tx, ticket) = match quic.then(|| Origin::of(&req.uri)).flatten() {
-        None => (req, body_tx, Ticket::Free),
-        Some(origin) => match session.dials.enter(origin, req, body_tx, options) {
-            Some(admitted) => admitted,
-            None => return Ok(()),
-        },
-    };
-    resend(session, options, req, body_tx, 1, ticket)
+    open(session, options, req, body_tx, 1, 0)
 }
 
-/// Send an admitted request as send number `attempt`
-/// ([`policy::resend`]); a failure here ends a pilot's dial.
-fn resend(
-    session: &Arc<Session>,
-    options: &Arc<ClientOptions>,
-    req: Prepared,
-    body_tx: ChunkSender,
-    attempt: u8,
-    dial: Ticket,
-) -> Result<(), NetError> {
-    let pilot = match &dial {
-        Ticket::Pilot(origin, id) => Some((origin.clone(), *id)),
-        _ => None,
-    };
-    open(session, options, req, body_tx, attempt, dial).inspect_err(|err| {
-        if let Some((origin, id)) = &pilot {
-            session.dials.ended(session, origin, *id, Some(err));
-        }
-    })
-}
-
+/// [`start`] as send number `attempt` ([`policy::resend`]); `role` = the
+/// [`PILOT`] / [`WARM`] flag a resend keeps (the first send asks the gate).
 fn open(
     session: &Arc<Session>,
     options: &Arc<ClientOptions>,
     req: Prepared,
     body_tx: ChunkSender,
     attempt: u8,
-    dial: Ticket,
+    role: u8,
 ) -> Result<(), NetError> {
-    let body_len = req.body.as_ref().map_or(Ok(0), |b| {
-        u32::try_from(b.len()).map_err(|_| {
-            NetError::Invalid("request body of 4 GiB or more is not supported by WinHTTP".into())
-        })
-    })?;
+    let dial = (req.h3 && session.h3)
+        .then(|| dial::origin_key(&req.uri))
+        .flatten();
+    if req.body.as_ref().is_some_and(|b| u32::try_from(b.len()).is_err()) {
+        return Err(NetError::Invalid(
+            "request body of 4 GiB or more is not supported by WinHTTP".into(),
+        ));
+    }
     let opened = open_request(session, &req, options)?;
     // `REDIRECT` reports the effective URL (and strips credentials).
     let follows = req.redirects.follows();
@@ -406,7 +386,7 @@ fn open(
     };
     // A request body delays `REQUEST_SENT` until the response: such a pilot
     // opens its dial when the connection is ready to send instead.
-    if matches!(dial, Ticket::Pilot(..)) && req.body.is_some() {
+    if dial.is_some() && req.body.is_some() {
         flags |= wh::WINHTTP_CALLBACK_STATUS_SENDING_REQUEST;
     }
     // Callback first: a close before the context is set reports context 0 (ignored).
@@ -427,7 +407,7 @@ fn open(
         redirected: follows.then(Mutex::default),
         body_tx,
         buf: ReadBuf(UnsafeCell::new(BytesMut::new())),
-        flags: AtomicU8::new(0),
+        flags: AtomicU8::new(role),
         left: AtomicU64::new(UNKNOWN),
         head: req.method == http::Method::HEAD,
         held: Mutex::new(None),
@@ -448,32 +428,28 @@ fn open(
     #[cfg(test)]
     super::LIVE_TRANSFERS.fetch_add(1, Ordering::SeqCst);
 
-    let lent = match ffi::set_context(ctx.gate.raw(), &ctx) {
-        Ok(lent) => lent,
-        Err(err) => {
-            ctx.gate.close();
-            return Err(err);
-        }
-    };
+    if let Err(err) = ffi::set_context(ctx.gate.raw(), &ctx) {
+        ctx.gate.close();
+        return Err(err);
+    }
     // From here on every exit path goes through `gate.close()` → HANDLE_CLOSING.
     ctx.body_tx
         .set_control(Arc::new(Control(Arc::downgrade(&ctx))));
 
-    let body_ptr = ctx
-        .body
-        .as_ref()
-        .map_or(ptr::null(), |b| b.as_ptr().cast::<c_void>());
-    let sent = ctx.gate.call(|h| {
-        // SAFETY: valid request; `body` lives in the lent context until
-        // HANDLE_CLOSING; headers were added up front.
-        ffi::pending(unsafe {
-            wh::WinHttpSendRequest(h, ptr::null(), 0, body_ptr, body_len, body_len, lent)
-        })
-    });
-    match sent {
-        Some(Err(code)) => ctx.fail(ffi::map_error("WinHttpSendRequest", code)),
-        _ => ctx.arm_connect(),
+    if let Some(origin) = dial.filter(|_| attempt == 1) {
+        let role = match session.dials.enter(origin, &ctx) {
+            Admit::Held => return Ok(()),
+            Admit::Pilot => PILOT,
+            Admit::Warm => WARM,
+            Admit::Free => 0,
+        };
+        // Cancelled already (inside `set_control`, or since): a pilot ends
+        // the dial it just opened.
+        if ctx.flags.fetch_or(role, Ordering::AcqRel) & DONE != 0 {
+            ctx.end_dial(None);
+        }
     }
+    ctx.send();
     Ok(())
 }
 
@@ -533,6 +509,29 @@ impl Transfer {
 
     /// `WinHttpSendRequest` returned: the connect phase runs until the
     /// head is written (already, for a reused connection: no timer).
+    /// `WinHttpSendRequest` (held requests: when their dial releases them).
+    fn send(self: &Arc<Self>) {
+        if self.flags.load(Ordering::Acquire) & DONE != 0 {
+            return;
+        }
+        let (body_ptr, body_len) = self.body.as_ref().map_or((ptr::null(), 0), |b| {
+            // `open` refused bodies of 4 GiB or more.
+            (b.as_ptr().cast::<c_void>(), b.len() as u32)
+        });
+        let lent = Arc::as_ptr(self) as usize;
+        let sent = self.gate.call(|h| {
+            // SAFETY: valid request; `body` lives in the lent context until
+            // HANDLE_CLOSING; headers were added up front.
+            ffi::pending(unsafe {
+                wh::WinHttpSendRequest(h, ptr::null(), 0, body_ptr, body_len, body_len, lent)
+            })
+        });
+        match sent {
+            Some(Err(code)) => self.fail(ffi::map_error("WinHttpSendRequest", code)),
+            _ => self.arm_connect(),
+        }
+    }
+
     fn arm_connect(&self) {
         self.arm(0, Some(self.connect));
     }
@@ -551,26 +550,50 @@ impl Transfer {
         }
     }
 
-    /// The connection is chosen: a pilot tells its dial the protocol. A
-    /// transfer already over (cancelled, its dial handed on) says nothing.
+    /// The connection is chosen: a pilot sends the requests held for it.
+    /// A transfer already over (cancelled, its dial handed on) says nothing.
     fn open_dial(&self) {
-        let Ticket::Pilot(origin, id) = &self.dial else {
+        let (Some(origin), PILOT) = (self.dial, self.flags.load(Ordering::Acquire) & (PILOT | DONE))
+        else {
             return;
         };
-        if self.flags.load(Ordering::Acquire) & DONE != 0 {
+        let Some(Some(protocol)) = self.gate.call(ffi::protocol_used) else {
+            return;
+        };
+        // Claim the pilot's part: a racing end, or a later one, must not
+        // touch this dial again (or a newer one).
+        if !self.claim_pilot() {
             return;
         }
-        if let Some(Some(protocol)) = self.gate.call(ffi::protocol_used) {
-            let session = &self.session.1;
-            session.dials.opened(session, origin, *id, protocol);
+        let quic = protocol & wh::WINHTTP_PROTOCOL_FLAG_HTTP3 != 0;
+        for t in self.session.1.dials.opened(origin, protocol) {
+            if quic {
+                t.flags.fetch_or(WARM, Ordering::AcqRel);
+            } else {
+                // TCP answered: the waiters follow it there, without HTTP/3
+                // (a resend too).
+                t.gate.call(|h| {
+                    ffi::set_option(h, wh::WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL, &wh::WINHTTP_PROTOCOL_FLAG_HTTP2)
+                });
+                if let Some(again) = crate::util::lock(&t.resend).as_mut() {
+                    again.req.h3 = false;
+                }
+            }
+            t.send();
         }
+    }
+
+    /// Take the [`PILOT`] role: `true` once, for whoever acts on the dial.
+    fn claim_pilot(&self) -> bool {
+        self.flags.fetch_and(!PILOT, Ordering::AcqRel) & PILOT != 0
     }
 
     /// `CONNECTED_TO_SERVER`: a request to a warm origin found no pooled
     /// connection, so the origin is cold again.
     fn on_connected(&self) {
-        self.flags.fetch_or(FRESH, Ordering::AcqRel);
-        if let Ticket::Warm(origin) = &self.dial {
+        if self.flags.fetch_or(FRESH, Ordering::AcqRel) & WARM != 0
+            && let Some(origin) = self.dial
+        {
             self.session.1.dials.cooled(origin);
         }
     }
@@ -578,10 +601,27 @@ impl Transfer {
     /// The transfer is over: a pilot whose head never went out ends its
     /// dial (`failed` = its error).
     fn end_dial(&self, failed: Option<&NetError>) {
-        if let Ticket::Pilot(origin, id) = &self.dial {
-            let failed = failed.filter(|_| self.flags.load(Ordering::Acquire) & SENT == 0);
-            let session = &self.session.1;
-            session.dials.ended(session, origin, *id, failed);
+        let Some(origin) = self.dial.filter(|_| self.claim_pilot()) else {
+            return;
+        };
+        let failed = failed.filter(|_| self.flags.load(Ordering::Acquire) & SENT == 0);
+        match self.session.1.dials.ended(origin, failed) {
+            Ended::None => {}
+            Ended::Fail(waiting) => {
+                if let Some(err) = failed {
+                    for t in waiting {
+                        t.fail(err.clone());
+                    }
+                }
+            }
+            Ended::Pilot(t) => {
+                // A waiter cancelled while held hands the origin on in turn.
+                if t.flags.fetch_or(PILOT, Ordering::AcqRel) & DONE == 0 {
+                    t.send();
+                } else {
+                    t.end_dial(None);
+                }
+            }
         }
     }
 
@@ -663,8 +703,9 @@ impl Transfer {
                 options,
                 attempt,
             } = again;
-            let dial = self.dial.clone();
-            if let Err(err) = resend(&self.session.1, &options, req, tx.clone(), attempt + 1, dial) {
+            let role = self.flags.load(Ordering::Acquire) & (PILOT | WARM);
+            if let Err(err) = open(&self.session.1, &options, req, tx.clone(), attempt + 1, role) {
+                self.end_dial(Some(&err));
                 tx.fail(err);
             }
             return;

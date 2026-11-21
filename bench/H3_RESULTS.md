@@ -572,11 +572,22 @@ gate: ~7 MB, or 35-50 MB when the 2 s settle ends before the segment heap
 decommits (base 49,956 in one run, the gated build 34-42 MB in three of
 five in the first pair). It does not follow the connection count.
 
-Size: harness.exe default build 500,224 -> 509,440 B (+9,216, on
-e10d9f1; text +8.7 KB on db3e1b6, cargo-bloat: `transfer::start` with the gate inlined +1.8 KB,
-the callback +1.5 KB, the session's drop of held requests +1.3 KB,
-`open_dial` +1.2 KB, `Dials::ended` +1.0 KB, the restart loop +0.7 KB).
-The Winsock build compiles none of it.
+Size: harness.exe default build 500,224 B without the gate. The first
+version cost 9,216 B (cargo-bloat: the gate inlined into `transfer::start`
++1.8 KB, the callback +1.5 KB, the session's drop of held requests
++1.3 KB, `open_dial` +1.2 KB, `Dials::ended` +1.0 KB, the restart loop
++0.7 KB). That version held each waiting request as its `Prepared`
+request and started it again on release. The current one costs 4,608 B
+(504,832 B; +4.7 KB of functions). A waiting request is now opened like
+any other (handle, callback, context) and only its `WinHttpSendRequest`
+waits: the dial holds `Arc<Transfer>`s, and release is
+`Transfer::send`. The pilot / warm role is two bits of the transfer's
+flags. Origins are a 64-bit FNV key instead of owned host strings, in
+one list for dialing, warm and serial origins. Paired against the first
+version (5 runs + A/A, every scenario above, net-h3 / net-h2): no regression
+outside its A/A range (the machine was loaded: conc h3 7.9k req/s against
+19.8k above, so this pair resolves only large changes). A waiting request's connect deadline starts when
+it is sent, as before. The Winsock build compiles none of it.
 
 What is left between WinHTTP h3 and ours (native-h3, same pair) is per-request cost
 inside WinHTTP and msquic.sys, not connections: 64-way 540k vs 90k

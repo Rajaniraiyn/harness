@@ -1695,3 +1695,29 @@ fn concurrent_first_requests_share_one_dial() {
     assert!(n <= 2, "{n} connections for 8 requests: {errors:?}");
     wait_zero(&LIVE_TRANSFERS, "transfers");
 }
+
+/// A pilot cancelled as it starts (its deadline already passed) still ends
+/// its dial: the next HTTP/3 request to the origin is not held forever.
+#[test]
+#[cfg(not(feature = "winsock-transport"))]
+fn cancelled_pilot_ends_its_dial() {
+    let _g = serial();
+    let port = loopback_server(drop);
+    let c = builder()
+        .proxy(crate::ProxyOptions::None)
+        .http_version(HttpVersionPref::Http3)
+        .build()
+        .expect("client");
+    let url = format!("https://127.0.0.1:{port}/");
+    for _ in 0..20 {
+        let early = RequestOptions::new().timeout(Duration::from_nanos(1));
+        assert!(block_on(c.send(Request::get(url.clone()).options(early))).is_err());
+        let next = RequestOptions::new().timeout(Duration::from_secs(10));
+        let err = block_on(c.send(Request::get(url.clone()).options(next))).err();
+        assert!(
+            !matches!(err, Some(NetError::Timeout { .. }) | None),
+            "held behind a dead dial: {err:?}"
+        );
+    }
+    wait_zero(&LIVE_TRANSFERS, "transfers");
+}

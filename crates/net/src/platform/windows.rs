@@ -104,7 +104,7 @@ pub(super) struct Session {
     /// This `winhttp.dll` speaks HTTP/3 (probed once at open).
     #[cfg(not(feature = "winsock-transport"))]
     h3: bool,
-    /// One dial per origin at a time for HTTP/2 and HTTP/3.
+    /// One QUIC dial per origin at a time.
     #[cfg(not(feature = "winsock-transport"))]
     dials: dial::Dials,
     /// System-proxy answers for the native stack, the only thing it opens

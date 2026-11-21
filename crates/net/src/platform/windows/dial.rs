@@ -14,71 +14,49 @@
 //! (measured: 35k vs 21-32k ops/s, more CPU per request on one), and costs
 //! only memory for it.
 //!
-//! The first HTTP/3 request to a cold origin is the pilot and goes at once.
-//! Others wait until its head is written (`REQUEST_SENT`: a connection
-//! exists and `HTTP_PROTOCOL_USED` names it), then all go. From then on the
-//! origin is warm: its requests go at once, no bookkeeping, until one of
-//! them opens a connection itself (`CONNECTED_TO_SERVER`: the pooled one is
-//! gone), which makes it cold again. An HTTP/1.x connection marks the origin
-//! serial, never gated; a TCP one (the QUIC handshake budget ran out) sends
-//! the waiters without HTTP/3, onto it, and leaves the origin cold. A pilot
-//! with a request body opens the dial at `SENDING_REQUEST` instead (its
-//! `REQUEST_SENT` waits for the response). A pilot that fails before its
-//! head is written fails its waiters with its error (they would meet the
-//! same origin); one cancelled, or refused for its own request, hands the
-//! origin to the first waiter as the next pilot.
+//! The first HTTP/3 request to a cold origin is the pilot and is sent at
+//! once. Others are opened but not sent until its head is written
+//! (`REQUEST_SENT`: a connection exists and `HTTP_PROTOCOL_USED` names it),
+//! then all are sent. From then on the origin is warm: its requests go at
+//! once, no bookkeeping, until one of them opens a connection itself
+//! (`CONNECTED_TO_SERVER`: the pooled one is gone), which makes it cold
+//! again. An HTTP/1.x connection marks the origin serial, never gated; a
+//! TCP one (the QUIC handshake budget ran out) sends the waiters without
+//! HTTP/3, onto it, and leaves the origin cold. A pilot with a request body
+//! opens the dial at `SENDING_REQUEST` instead (its `REQUEST_SENT` waits for
+//! the response). A pilot that fails before its head is written fails its
+//! waiters with its error (they would meet the same origin); one cancelled,
+//! or refused for its own request, hands the origin to the first waiter as
+//! the next pilot. A waiter's connect deadline starts when it is sent.
 //!
-//! Known gap: a waiter's connect deadline starts when it is sent (the total
-//! deadline holds throughout).
+//! Origins are told apart by a 64-bit hash of host and port (a collision
+//! only shares a gate).
 
 use std::sync::{Arc, Mutex};
 
+use http::Uri;
 use windows_sys::Win32::Networking::WinHttp::WINHTTP_PROTOCOL_FLAG_HTTP3;
 
-use super::{Origin, Session, transfer};
+use super::transfer::Transfer;
 use crate::error::NetError;
-use crate::options::ClientOptions;
-use crate::platform::Prepared;
-use crate::reactor::ChunkSender;
 
-/// A request held for its origin's dial.
-struct Waiter {
-    req: Prepared,
-    body: ChunkSender,
-    options: Arc<ClientOptions>,
-}
-
-/// A cold origin's dial in flight.
-struct Entry {
-    origin: Origin,
-    /// Tells this dial's pilot from a later one's.
-    id: u64,
-    waiting: Vec<Waiter>,
-}
-
-/// What a dial learned about an origin.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Known {
+/// What the gate knows of an origin.
+enum State {
+    /// Its pilot is dialing; these requests wait for it.
+    Dialing(Vec<Arc<Transfer>>),
     /// An HTTP/3 connection is pooled.
     Warm,
     /// HTTP/1.x: nothing multiplexes.
     Serial,
 }
 
-/// Origins remembered; the oldest is forgotten first.
+/// Origins remembered beside those dialing; the oldest is forgotten first.
 const KNOWN_MAX: usize = 16;
 
-/// Per-session dial state.
+/// Per-session dial state: (origin, state).
 #[derive(Default)]
 pub(super) struct Dials {
-    inner: Mutex<Inner>,
-}
-
-#[derive(Default)]
-struct Inner {
-    dials: Vec<Entry>,
-    known: Vec<(Origin, Known)>,
-    next: u64,
+    inner: Mutex<Vec<(u64, State)>>,
 }
 
 impl std::fmt::Debug for Dials {
@@ -88,121 +66,118 @@ impl std::fmt::Debug for Dials {
 }
 
 /// How a request went through the gate.
-#[derive(Debug, Clone)]
-pub(super) enum Ticket {
-    /// Not gated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Admit {
+    /// Send now; nothing to report.
     Free,
-    /// Pilots dial `id` to its origin.
-    Pilot(Origin, u64),
-    /// Sent to a warm origin: a fresh connection cools it.
-    Warm(Origin),
+    /// Send now and tell the dial how it went.
+    Pilot,
+    /// Send now; a fresh connection cools the origin.
+    Warm,
+    /// Held: the pilot sends it.
+    Held,
+}
+
+/// The gate key of an `https` URL (FNV-1a over the lowercased host and
+/// the port).
+pub(super) fn origin_key(uri: &Uri) -> Option<u64> {
+    let o = crate::policy::Origin::of(uri)?;
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let host = o.host.bytes().map(|b| b.to_ascii_lowercase());
+    for b in host.chain(o.port.to_le_bytes()) {
+        h = (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);
+    }
+    Some(h)
 }
 
 impl Dials {
-    /// Admit HTTP/3 `req` to `origin`: `Some` = send it now under the
-    /// ticket, `None` = held until the pilot's dial settles.
-    pub(super) fn enter(
-        &self,
-        origin: Origin,
-        req: Prepared,
-        body: ChunkSender,
-        options: &Arc<ClientOptions>,
-    ) -> Option<(Prepared, ChunkSender, Ticket)> {
+    /// Admit `t`, an HTTP/3 request to `origin` opened but not sent.
+    pub(super) fn enter(&self, origin: u64, t: &Arc<Transfer>) -> Admit {
         let mut inner = crate::util::lock(&self.inner);
-        if let Some((_, known)) = inner.known.iter().find(|(o, _)| *o == origin) {
-            let ticket = match known {
-                Known::Warm => Ticket::Warm(origin),
-                Known::Serial => Ticket::Free,
-            };
-            return Some((req, body, ticket));
-        }
-        if let Some(e) = inner.dials.iter_mut().find(|e| e.origin == origin) {
-            e.waiting.push(Waiter {
-                req,
-                body,
-                options: Arc::clone(options),
-            });
-            return None;
-        }
-        let id = inner.next;
-        inner.next += 1;
-        inner.dials.push(Entry {
-            origin: origin.clone(),
-            id,
-            waiting: Vec::new(),
-        });
-        Some((req, body, Ticket::Pilot(origin, id)))
-    }
-
-    /// Pilot `id` wrote its head on a connection of `protocol`
-    /// (`WINHTTP_PROTOCOL_FLAG_*`, 0 = HTTP/1.x): release the waiters.
-    pub(super) fn opened(&self, session: &Arc<Session>, origin: &Origin, id: u64, protocol: u32) {
-        // QUIC was asked for but TCP answered: the waiters follow it there.
-        let quic = protocol & WINHTTP_PROTOCOL_FLAG_HTTP3 != 0;
-        let mut waiting = {
-            let mut inner = crate::util::lock(&self.inner);
-            let Some(e) = take(&mut inner.dials, origin, id) else {
-                return;
-            };
-            if quic || protocol == 0 {
-                let known = if quic { Known::Warm } else { Known::Serial };
-                if inner.known.len() == KNOWN_MAX {
-                    inner.known.remove(0);
-                }
-                inner.known.push((origin.clone(), known));
+        match inner.iter_mut().find(|(o, _)| *o == origin) {
+            Some((_, State::Dialing(waiting))) => {
+                waiting.push(Arc::clone(t));
+                Admit::Held
             }
-            e.waiting
-        };
-        if !quic {
-            for w in &mut waiting {
-                w.req.h3 = false;
+            Some((_, State::Warm)) => Admit::Warm,
+            Some((_, State::Serial)) => Admit::Free,
+            None => {
+                inner.push((origin, State::Dialing(Vec::new())));
+                Admit::Pilot
             }
         }
-        // Through the gate again: now warm (or serial), or without HTTP/3.
-        restart(session, waiting);
     }
 
-    /// Pilot `id` ended before it wrote its head (`failed` = its error).
-    pub(super) fn ended(
-        &self,
-        session: &Arc<Session>,
-        origin: &Origin,
-        id: u64,
-        failed: Option<&NetError>,
-    ) {
-        let Some(e) = take(&mut crate::util::lock(&self.inner).dials, origin, id) else {
-            return;
+    /// The pilot to `origin` wrote its head on a connection of `protocol`
+    /// (`WINHTTP_PROTOCOL_FLAG_*`, 0 = HTTP/1.x). Returns the waiters to send.
+    pub(super) fn opened(&self, origin: u64, protocol: u32) -> Vec<Arc<Transfer>> {
+        let known = if protocol & WINHTTP_PROTOCOL_FLAG_HTTP3 != 0 {
+            Some(State::Warm)
+        } else {
+            (protocol == 0).then_some(State::Serial)
         };
-        match failed.filter(|e| shared(e)) {
-            Some(err) => e.waiting.into_iter().for_each(|w| w.body.fail(err.clone())),
-            // The first waiter pilots a new dial; the rest wait for it.
-            None => restart(session, e.waiting),
+        let mut inner = crate::util::lock(&self.inner);
+        let Some(i) = dialing(&inner, origin) else {
+            return Vec::new();
+        };
+        let (_, State::Dialing(waiting)) = inner.swap_remove(i) else {
+            return Vec::new();
+        };
+        if let Some(known) = known {
+            if inner.len() >= KNOWN_MAX
+                && let Some(i) = inner
+                    .iter()
+                    .position(|(_, s)| !matches!(s, State::Dialing(_)))
+            {
+                inner.remove(i);
+            }
+            inner.push((origin, known));
         }
+        waiting
+    }
+
+    /// The pilot to `origin` ended before its head was written (`failed` =
+    /// its error): the waiters to fail, or the next pilot (the rest keep
+    /// waiting for it).
+    pub(super) fn ended(&self, origin: u64, failed: Option<&NetError>) -> Ended {
+        let mut inner = crate::util::lock(&self.inner);
+        let Some(i) = dialing(&inner, origin) else {
+            return Ended::None;
+        };
+        let (_, State::Dialing(waiting)) = &mut inner[i] else {
+            return Ended::None;
+        };
+        if failed.is_some_and(shared) || waiting.is_empty() {
+            let (_, State::Dialing(waiting)) = inner.swap_remove(i) else {
+                return Ended::None;
+            };
+            return Ended::Fail(waiting);
+        }
+        Ended::Pilot(waiting.remove(0))
     }
 
     /// A request to warm `origin` opened a connection: the pooled one is
     /// gone, the next request pilots again.
-    pub(super) fn cooled(&self, origin: &Origin) {
+    pub(super) fn cooled(&self, origin: u64) {
         let mut inner = crate::util::lock(&self.inner);
-        inner
-            .known
-            .retain(|(o, k)| !(*k == Known::Warm && o == origin));
+        inner.retain(|(o, s)| *o != origin || !matches!(s, State::Warm));
     }
 }
 
-/// Start `waiting` again.
-fn restart(session: &Arc<Session>, waiting: Vec<Waiter>) {
-    for Waiter { req, body, options } in waiting {
-        if let Err(err) = transfer::start(session, &options, req, body.clone()) {
-            body.fail(err);
-        }
-    }
+/// What a pilot's early end leaves to do.
+pub(super) enum Ended {
+    None,
+    /// Fail these with the pilot's error (none: no waiters).
+    Fail(Vec<Arc<Transfer>>),
+    /// Send this one as the next pilot.
+    Pilot(Arc<Transfer>),
 }
 
-/// Remove dial `id` to `origin` (absent: it settled already).
-fn take(dials: &mut Vec<Entry>, origin: &Origin, id: u64) -> Option<Entry> {
-    let i = dials.iter().position(|e| e.id == id && e.origin == *origin)?;
-    Some(dials.swap_remove(i))
+/// Where `origin` is dialing.
+fn dialing(inner: &[(u64, State)], origin: u64) -> Option<usize> {
+    inner
+        .iter()
+        .position(|(o, s)| *o == origin && matches!(s, State::Dialing(_)))
 }
 
 /// A pilot's failure its waiters share: anything but its own cancellation
