@@ -26,7 +26,7 @@
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::io;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, Ordering};
 use std::task::{Context, Poll};
 
 use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
@@ -45,8 +45,14 @@ use super::Event;
 use crate::keys::{KeyCode, KeyEvent, Mods};
 use crate::vt::{Decoded, Pending, Report, Win32Key};
 
-/// Console modes are raw; the statics below describe how to undo that.
-static ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Whether console modes are raw (`RAW`: the statics below describe how to
+/// undo that) or a restore is reading those statics (`RESTORING`). The lease
+/// (`OWNED`) is released only once no restore reads them, so the next
+/// session cannot rewrite them under a restore on another thread.
+static ACTIVE: AtomicU8 = AtomicU8::new(IDLE);
+const IDLE: u8 = 0;
+const RAW: u8 = 1;
+const RESTORING: u8 = 2;
 /// A raw session exists (one per process at a time).
 static OWNED: AtomicBool = AtomicBool::new(false);
 static IN_H: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
@@ -99,22 +105,29 @@ enum VtInput {
 
 /// Restore the original console modes. Idempotent; safe from any thread.
 fn restore_console() {
-    if ACTIVE.swap(false, Ordering::AcqRel) {
-        let out = OUT_H.load(Ordering::Acquire);
-        if VT_KEYS.swap(false, Ordering::AcqRel) {
-            let _ = write_console(out, &VT_KEYS_OFF);
-        }
-        let _ = write_console(out, &EXIT_SEQ);
-        // SAFETY: handles and modes were captured from these same handles in `open`.
-        unsafe {
-            SetConsoleMode(
-                IN_H.load(Ordering::Acquire),
-                IN_MODE.load(Ordering::Acquire),
-            )
-        };
-        // SAFETY: as above.
-        unsafe { SetConsoleMode(out, OUT_MODE.load(Ordering::Acquire)) };
+    if ACTIVE
+        .compare_exchange(RAW, RESTORING, Ordering::AcqRel, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
     }
+    let out = OUT_H.load(Ordering::Acquire);
+    // Input first: echo and line editing come back even if a write stalls.
+    // SAFETY: handles and modes were captured from these same handles in `enter_raw`.
+    unsafe {
+        SetConsoleMode(
+            IN_H.load(Ordering::Acquire),
+            IN_MODE.load(Ordering::Acquire),
+        )
+    };
+    // The escapes while output still interprets VT.
+    if VT_KEYS.swap(false, Ordering::AcqRel) {
+        let _ = write_console(out, &VT_KEYS_OFF);
+    }
+    let _ = write_console(out, &EXIT_SEQ);
+    // SAFETY: as above.
+    unsafe { SetConsoleMode(out, OUT_MODE.load(Ordering::Acquire)) };
+    ACTIVE.store(IDLE, Ordering::Release);
 }
 
 /// Ctrl+Break, console close, logoff, shutdown: restore, then let the next
@@ -234,11 +247,24 @@ impl Term {
         let (Some(in_mode), Some(out_mode)) = (hin.mode(), hout.mode()) else {
             return Ok(None);
         };
-        // Probe VT output once; `enter_raw` sets it again per line.
-        if hout.set_mode(vt_out(out_mode)).is_err() {
-            return Ok(None);
+        // Probe VT output once (`enter_raw` sets it again per line), under
+        // the lease: another editor's raw session must not lose its modes.
+        // While one holds the console raw, VT output is on already.
+        if out_mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING == 0 {
+            if OWNED
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                return Err(busy());
+            }
+            let probed = hout.set_mode(vt_out(out_mode));
+            let back = hout.set_mode(out_mode);
+            OWNED.store(false, Ordering::Release);
+            if probed.is_err() {
+                return Ok(None);
+            }
+            back?;
         }
-        hout.set_mode(out_mode)?;
         install_ctrl_handler();
         super::install_panic_hook(restore_console);
         Ok(Some(Self {
@@ -262,10 +288,7 @@ impl Term {
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
         {
-            return Err(io::Error::new(
-                io::ErrorKind::ResourceBusy,
-                "console is already in use by another editor",
-            ));
+            return Err(busy());
         }
         // Original modes, read while we own the console: never another
         // editor's raw modes, and any change the host made since `open`.
@@ -278,7 +301,7 @@ impl Term {
         OUT_H.store(self.hout.0, Ordering::Release);
         IN_MODE.store(self.in_mode, Ordering::Release);
         OUT_MODE.store(self.out_mode, Ordering::Release);
-        ACTIVE.store(true, Ordering::Release);
+        ACTIVE.store(RAW, Ordering::Release);
         let mut r = self.hout.set_mode(vt_out(self.out_mode));
         // Ctrl+C as a key, resize events; VT input unless the host lacks it.
         self.vt = r.is_ok()
@@ -334,6 +357,11 @@ impl Term {
     #[expect(clippy::unused_self, reason = "same contract as the Unix backend")]
     pub(super) fn leave_raw(&mut self) {
         restore_console();
+        // A restore on another thread (console control handler, panic hook)
+        // may still read the statics: release once it is done.
+        while ACTIVE.load(Ordering::Acquire) == RESTORING {
+            std::thread::yield_now();
+        }
         OWNED.store(false, Ordering::Release);
     }
 
@@ -601,6 +629,13 @@ fn push_text(to: &mut Pending, ch: Option<char>, repeat: usize) {
             to.extend(bytes);
         }
     }
+}
+
+fn busy() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::ResourceBusy,
+        "console is already in use by another editor",
+    )
 }
 
 fn vt_out(mode: u32) -> u32 {
@@ -875,6 +910,23 @@ mod tests {
         }
         feed(&mut t, &text);
         assert_eq!(keys(&mut t), [KeyEvent::new(KeyCode::Enter, Mods::SHIFT)]);
+    }
+
+    /// A restore takes the raw state once and hands it back idle; a second
+    /// one is a no-op (no handles here: the console calls just fail).
+    #[test]
+    fn restore_runs_once_per_raw_session() {
+        ACTIVE.store(RAW, Ordering::Release);
+        restore_console();
+        assert_eq!(ACTIVE.load(Ordering::Acquire), IDLE);
+        ACTIVE.store(RESTORING, Ordering::Release);
+        restore_console();
+        assert_eq!(
+            ACTIVE.load(Ordering::Acquire),
+            RESTORING,
+            "a restore in progress is left alone"
+        );
+        ACTIVE.store(IDLE, Ordering::Release);
     }
 
     /// Synthesized text and physical keys keep their arrival order.
