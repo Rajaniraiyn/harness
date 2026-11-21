@@ -75,6 +75,7 @@ impl Agent {
                     break;
                 }
                 println!("{model}> {line}");
+                editor.set_exit_status(0);
             }
             Ok(())
         })

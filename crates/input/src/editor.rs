@@ -92,6 +92,8 @@ pub struct Editor<H = ()> {
     history: History,
     /// An OSC 133 `C` was sent; the next prompt closes it with `D`.
     executed: bool,
+    /// Exit status of the accepted line's command, from [`Editor::set_exit_status`].
+    status: Option<i32>,
     paint: Painter,
     /// Buffer revision and cursor the suggestions were computed for.
     suggested: Option<(u64, usize)>,
@@ -129,10 +131,21 @@ impl<H: Helper> Editor<H> {
             helper,
             history: History::default(),
             executed: false,
+            status: None,
             paint: Painter::new(),
             suggested: None,
             dismissed: false,
             tty: None,
+        }
+    }
+
+    /// Report the exit status of the command the last accepted line ran. The
+    /// next prompt passes it to the terminal (OSC 133 `D;status`), which marks
+    /// that command as passed or failed; a command left unreported closes with
+    /// a bare `D` (status unknown).
+    pub fn set_exit_status(&mut self, status: i32) {
+        if self.executed {
+            self.status = Some(status);
         }
     }
 
@@ -171,7 +184,7 @@ impl<H: Helper> Editor<H> {
         let mut term = term.raw()?;
         self.paint.begin(prompt, *caps, term.size());
         if std::mem::take(&mut self.executed) {
-            self.paint.mark_finished();
+            self.paint.mark_finished(self.status.take());
         }
         self.history.rewind();
         self.suggested = None;
@@ -253,6 +266,7 @@ impl<H: Helper> Editor<H> {
                 self.paint.mark_executed();
                 send(term, &mut self.paint)?;
                 self.executed = true;
+                self.status = None;
                 let text = line.take();
                 self.history.push(&text);
                 return Ok(Flow::Done(Some(text)));

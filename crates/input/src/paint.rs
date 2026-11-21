@@ -304,11 +304,16 @@ impl Painter {
         self.frame.push_str(s);
     }
 
-    /// OSC 133 `D`: previous command finished (only after an earlier `C`).
-    /// No exit status: the editor never learns the command's.
-    pub(crate) fn mark_finished(&mut self) {
+    /// OSC 133 `D`: previous command finished (only after an earlier `C`),
+    /// with its exit status when the caller reported one.
+    pub(crate) fn mark_finished(&mut self, status: Option<i32>) {
         if self.caps.osc133 {
-            self.frame.push_str("\x1b]133;D\x07");
+            match status {
+                Some(status) => {
+                    let _ = write!(self.frame, "\x1b]133;D;{status}\x07");
+                }
+                None => self.frame.push_str("\x1b]133;D\x07"),
+            }
         }
     }
 
@@ -970,6 +975,12 @@ mod tests {
         p.finish(&mut line, "");
         p.mark_executed();
         assert!(p.frame().ends_with("\r\n\x1b]133;C\x07"), "{:?}", p.frame());
+        p.clear_frame();
+        p.mark_finished(Some(130));
+        assert_eq!(p.frame(), "\x1b]133;D;130\x07");
+        p.clear_frame();
+        p.mark_finished(None);
+        assert_eq!(p.frame(), "\x1b]133;D\x07");
         assert_eq!(Caps::for_term(Some(OsStr::new("linux"))), Caps::PLAIN);
     }
 
