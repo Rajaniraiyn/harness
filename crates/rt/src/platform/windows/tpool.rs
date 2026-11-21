@@ -27,10 +27,10 @@
 //! that waits on one of those (`WinHttpSendRequest` holds a lock across its
 //! auto-proxy work item) would otherwise sit on the very threads that item
 //! needs, and the default pool adds threads slowly: 64 concurrent first
-//! requests stalled 1-2 s. Private threads carry the runtime's [`Qos`]
-//! (`UserInitiated`+ only raises the callback priority) — shared threads are
-//! never mutated (`Background` mode is entered per callback: the pool fails
-//! fast on a callback that returns in it). The blocking lane stays on the
+//! requests stalled 1-2 s. Private threads carry the runtime's [`Qos`].
+//! Shared threads are never mutated: on them `UserInitiated`+ only raises
+//! the callback priority. `Background` mode is entered per callback (the
+//! pool fails fast on a callback that returns in it). The blocking lane stays on the
 //! default pool (its callbacks are `CallbackMayRunLong`, so the pool adds a
 //! thread for them) unless `Utility`/`Background` threads must carry the
 //! class or `blocking_concurrency` caps it.
@@ -173,43 +173,32 @@ pub(crate) struct Lane {
     state: LaneState,
     /// Applied on the callback thread; only for private-pool lanes.
     qos: Option<Qos>,
-    /// Blocking callbacks are marked so the pool can grow past the CPU count.
-    kind: Kind,
     /// Closed after the work object (see `Drop`).
     pool: Option<Pool>,
 }
 
 impl Lane {
     fn new(pool: Option<Pool>, qos: Qos, kind: Kind, parallel: usize) -> Arc<Self> {
-        let env = callback_env(pool.as_ref().map_or(0, |p| p.0), qos);
-        // The work context must be the pointer `run_lane` hands to
-        // `Arc::from_raw`, so it comes from `Arc::into_raw` (of the
-        // same-layout `MaybeUninit<Self>`), before the lane exists.
-        let ctx = Arc::into_raw(Arc::<Self>::new_uninit()).cast_mut();
-        // SAFETY: each callback borrows the context under the strong count
-        // its submit took. `env` is copied.
-        let work = unsafe { CreateThreadpoolWork(Some(run_lane), ctx.cast(), &raw const env) };
-        if work == 0 {
-            let err = io::Error::last_os_error();
-            // SAFETY: reclaims the count leaked above (nothing was written).
-            drop(unsafe { Arc::from_raw(ctx.cast_const()) });
-            panic!("rt: CreateThreadpoolWork failed: {err}");
-        }
-        // SAFETY: we own the only reference (the OS has not run a callback:
-        // none was submitted), so writing the value in place is exclusive.
-        unsafe {
-            ctx.write(std::mem::MaybeUninit::new(Self {
+        Arc::new_cyclic(|lane: &std::sync::Weak<Self>| {
+            let env = callback_env(pool.as_ref().map_or(0, |p| p.0), qos);
+            // The work context is the address `submit`'s `Arc::into_raw`
+            // hands each callback.
+            let ctx = lane.as_ptr().cast_mut().cast();
+            // SAFETY: callbacks run only after a submit, which leaks a strong
+            // count of this address for them. `env` is copied.
+            let work = unsafe { CreateThreadpoolWork(Some(run_lane), ctx, &raw const env) };
+            assert!(
+                work != 0,
+                "rt: CreateThreadpoolWork failed: {}",
+                io::Error::last_os_error()
+            );
+            Self {
                 work,
                 state: LaneState::new(kind, parallel),
                 qos: pool.as_ref().and((qos != Qos::Default).then_some(qos)),
-                kind,
                 pool,
-            }));
-        }
-        // SAFETY: from `into_raw` above.
-        let lane = unsafe { Arc::from_raw(ctx.cast_const()) };
-        // SAFETY: initialized just above.
-        unsafe { lane.assume_init() }
+            }
+        })
     }
 }
 
@@ -247,7 +236,8 @@ impl Drop for Lane {
 unsafe extern "system" fn run_lane(instance: PTP_CALLBACK_INSTANCE, ctx: *mut c_void, _: PTP_WORK) {
     // SAFETY: per the contract above.
     let lane = unsafe { Arc::from_raw(ctx.cast_const().cast::<Lane>()) };
-    if lane.kind == Kind::Blocking {
+    // Blocking callbacks are marked so the pool can grow past the CPU count.
+    if lane.state.kind() == Kind::Blocking {
         // SAFETY: `instance` is this callback's live instance.
         unsafe { CallbackMayRunLong(instance) };
     }
@@ -260,5 +250,8 @@ unsafe extern "system" fn run_lane(instance: PTP_CALLBACK_INSTANCE, ctx: *mut c_
         // Best-effort: failure leaves the OS default class.
         let _ = qos::set_current(q);
     }
-    LaneState::drain(lane);
+    // No unwind may cross this non-unwinding ABI; a panic in the lane
+    // machinery itself (task panics are caught per poll) ends this consumer
+    // (its `Live` retires) but not the process.
+    crate::task::contain(|| LaneState::drain(lane));
 }

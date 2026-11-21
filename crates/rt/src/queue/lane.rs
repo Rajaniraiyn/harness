@@ -137,6 +137,11 @@ impl LaneState {
         }
     }
 
+    #[cfg(windows)]
+    pub(crate) const fn kind(&self) -> Kind {
+        self.kind
+    }
+
     #[cfg(all(windows, test))]
     pub(crate) const fn parallel(&self) -> usize {
         self.parallel
