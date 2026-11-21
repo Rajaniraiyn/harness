@@ -64,6 +64,9 @@ mod state {
     pub(super) const JOIN: u32 = 0b1000;
     /// [`JoinHandle::abort`](super::JoinHandle::abort) asked to cancel (sticky).
     pub(super) const ABORT: u32 = 0b1_0000;
+    /// The `JoinHandle` registered a waker (set once, by the handle only):
+    /// a handle dropped early must take it back.
+    pub(super) const WAITER: u32 = 0b10_0000;
 
     #[inline]
     pub(super) const fn phase(s: u32) -> u32 {
@@ -119,7 +122,7 @@ mod state {
     }
 }
 
-use state::{ABORT, COMPLETE, JOIN, RUNNING, SCHEDULED, phase};
+use state::{ABORT, COMPLETE, JOIN, RUNNING, SCHEDULED, WAITER, phase};
 
 /// Run `f`, an OS callback body or a waker call inside one: a panic stops
 /// here instead of unwinding into the OS (a non-unwinding ABI) or killing the
@@ -508,7 +511,12 @@ impl<T> Future for JoinHandle<T> {
     type Output = T;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<T> {
-        if !self.is_finished() {
+        let s = self.header().state.load(Ordering::Acquire);
+        if phase(s) != COMPLETE {
+            if s & WAITER == 0 {
+                // Only this handle sets it; the transitions keep it.
+                self.header().state.fetch_or(WAITER, Ordering::Relaxed);
+            }
             self.header().join.register(cx.waker());
             if !self.is_finished() {
                 return Poll::Pending;
@@ -526,14 +534,20 @@ impl<T> Future for JoinHandle<T> {
 impl<T> Drop for JoinHandle<T> {
     fn drop(&mut self) {
         let prev = self.header().state.fetch_and(!JOIN, Ordering::AcqRel);
-        let out = if phase(prev) == COMPLETE {
-            self.take()
+        let (out, waker) = if phase(prev) == COMPLETE {
+            (self.take(), None)
+        } else if prev & WAITER != 0 {
+            // Detached while pending: the task no longer wakes the joiner
+            // (`complete` sees no JOIN), so its waker (often a whole other
+            // task) goes now instead of living as long as this task.
+            (None, self.header().join.take())
         } else {
-            None
+            (None, None)
         };
-        // SAFETY: releases our reference. First, so a panicking output
-        // destructor cannot skip it (the output is ours now).
+        // SAFETY: releases our reference. First, so a panicking output or
+        // waker destructor cannot skip it (both are ours now).
         unsafe { (self.header().vtable.drop_ref)(self.raw) };
+        drop(waker);
         drop(out);
     }
 }
@@ -1185,6 +1199,34 @@ mod tests {
             1,
             "task freed (its scheduler dropped)"
         );
+    }
+
+    /// Dropping a handle that registered a waker, while its task is still
+    /// pending, releases that waker at once (not when the task ends).
+    #[test]
+    fn detached_join_releases_its_waker() {
+        struct Count;
+        #[expect(clippy::manual_noop_waker, reason = "its strong count is the point")]
+        impl Wake for Count {
+            fn wake(self: Arc<Self>) {}
+        }
+        let q = Queue::with_budget(1);
+        let g = gate();
+        let mut h = q.spawn(Gate(Arc::clone(&g)));
+        q.run_all();
+        let joiner = Arc::new(Count);
+        let w = Waker::from(Arc::clone(&joiner));
+        assert!(
+            Pin::new(&mut h)
+                .poll(&mut Context::from_waker(&w))
+                .is_pending()
+        );
+        drop(w);
+        assert_eq!(Arc::strong_count(&joiner), 2, "the task holds the waker");
+        drop(h);
+        assert_eq!(Arc::strong_count(&joiner), 1, "released with the handle");
+        open(&g);
+        q.run_all();
     }
 
     /// A panicking task resolves its `JoinHandle` by resuming the panic.
