@@ -40,10 +40,14 @@
 //! at normal priority a submit waits for a quantum (`examples/wake_latency.rs`
 //! with `load` beside it: submit to callback p50 3 ms, 38% of socket wakes
 //! over 5 ms; a thread parked on a condition variable p50 7 µs, worst 38 µs).
-//! On an idle machine the two are within each other's spread. Our own parked
-//! threads (the Linux lane, `LaneState::run_thread`) were measured as the
-//! async lane and rejected: `fanout` ×2.9 cycles/op and ×3.3 peak RSS,
-//! `timers` ×1.9, Winsock sequential requests ×1.2 and 64-way ×1.45 cycles/op.
+//! On an idle machine the two are within each other's spread. So a task
+//! woken by socket readiness runs on the port waiter that dequeued the
+//! notification when it can (`reactor.rs`), and only the rest of a readiness
+//! burst comes here. Our own parked threads as the whole async lane (the
+//! Linux lane, `LaneState::run_thread`) were measured and rejected: `fanout`
+//! ×2.9 cycles/op and ×3.3 peak RSS, `timers` ×1.9, Winsock sequential
+//! requests ×1.2 and 64-way ×1.45 cycles/op; as a separate readiness lane,
+//! Winsock requests +8–15% cycles (one more hop per wake).
 
 use std::ffi::c_void;
 use std::io;

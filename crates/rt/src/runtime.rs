@@ -13,7 +13,7 @@ use std::sync::{Arc, OnceLock};
 use qos::Qos;
 
 use crate::platform::{self, Scheduler};
-use crate::task::{self, Blocking, JoinHandle, Runnable, Schedule};
+use crate::task::{self, Blocking, JoinHandle, Runnable, Schedule, WorkerPool};
 
 /// Polls in a row a self-waking task gets before yielding its worker.
 const POLL_BUDGET: u32 = 64;
@@ -173,15 +173,97 @@ pub(crate) fn batch_wakes<R>(f: impl FnOnce() -> R) -> R {
     if !BATCH.get().is_null() {
         return f();
     }
-    let mut batch = WakeBatch {
-        handle: None,
-        tasks: [const { None }; WAKE_BATCH],
-        len: 0,
-    };
+    let mut batch = WakeBatch::new();
     // Every access goes through this one pointer (the TLS copy included).
     let b = &raw mut batch;
     let _close = Close(b, BATCH.replace(b));
     f()
+}
+
+impl WakeBatch {
+    const fn new() -> Self {
+        Self {
+            handle: None,
+            tasks: [const { None }; WAKE_BATCH],
+            len: 0,
+        }
+    }
+}
+
+/// The threads waiting on an OS queue (an I/O completion port) that may run
+/// a task they woke themselves, as long as one of them stays waiting.
+pub(crate) trait Waiters: WorkerPool + Sync {
+    /// Whether this thread may run a task now: it leaves the waiters, and
+    /// another one is (or starts) waiting in its place. `false`: queue it.
+    fn admit(&self) -> bool;
+    /// The task [`admit`](Self::admit) let this thread run returned.
+    fn release(&self);
+}
+
+/// [`batch_wakes`] for a thread of `waiters` (an I/O completion port's): the
+/// first task of the batch still open when `f` returns (a burst of more than
+/// one batch's worth has queued the earlier ones) is not queued but, once the
+/// rest are, run here as one worker turn if [`Waiters::admit`] lets it. A lone
+/// readiness wake then costs no thread hand-off; a burst still fans out to
+/// the async lane, so no task waits behind another's poll.
+#[cfg_attr(
+    not(windows),
+    expect(dead_code, reason = "only the Windows reactor has its own waiters")
+)]
+pub(crate) fn run_first<R>(waiters: &'static dyn Waiters, f: impl FnOnce() -> R) -> R {
+    /// Takes the batch's first task out, flushes the rest (also on unwind),
+    /// restores the previous batch pointer, then runs that task here.
+    struct Close(*mut WakeBatch, *mut WakeBatch, &'static dyn Waiters);
+    impl Drop for Close {
+        fn drop(&mut self) {
+            // SAFETY: the batch outlives this guard (declared before it); no
+            // other reference to it is live while a guard drops.
+            let first = unsafe {
+                let b = &mut *self.0;
+                let first = b.handle.clone().zip(b.tasks[0].take());
+                if b.len == 1 {
+                    // Nothing else to queue: no lane lock at all.
+                    b.handle = None;
+                    b.len = 0;
+                }
+                first
+            };
+            // SAFETY: as above.
+            unsafe { flush(self.0) };
+            BATCH.set(self.1);
+            if let Some((handle, task)) = first {
+                run_here(self.2, &handle, task);
+            }
+        }
+    }
+    let f = || crate::time::defer_disarm(f);
+    if !BATCH.get().is_null() {
+        return f();
+    }
+    let mut batch = WakeBatch::new();
+    // Every access goes through this one pointer (the TLS copy included).
+    let b = &raw mut batch;
+    let _close = Close(b, BATCH.replace(b), waiters);
+    f()
+}
+
+/// Run `task` (of `handle`'s runtime) as a worker turn of `waiters` on this
+/// thread if they admit it and the runtime runs at this thread's class
+/// (`Default`); else queue it on its lane, whose threads carry the class
+/// (switching per turn would cost two syscalls, the hop saved).
+fn run_here(waiters: &'static dyn Waiters, handle: &Handle, task: Runnable) {
+    /// Releases the admission, also on unwind.
+    struct Release(&'static dyn Waiters);
+    impl Drop for Release {
+        fn drop(&mut self) {
+            self.0.release();
+        }
+    }
+    if handle.inner.qos != Qos::Default || !waiters.admit() {
+        return handle.inner.sched.schedule(task);
+    }
+    let _release = Release(waiters);
+    task::run_turn(task, waiters);
 }
 
 /// Queue `b`'s tasks on their runtime, leaving `b` empty. Wakes the scheduler

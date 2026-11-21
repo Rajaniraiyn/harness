@@ -1,14 +1,36 @@
 //! Socket readiness via `ProcessSocketNotifications` (Windows 11 / Server 2022+).
 //!
 //! Each [`OsIo`] is a level-triggered, one-shot registration on one process
-//! IOCP: every notification disables it, so the drain thread reports both
+//! IOCP: every notification disables it, so the draining thread reports both
 //! directions disarmed and core re-enables only what a poll still waits for
 //! (enabling an already-ready socket queues a completion at once, so nothing
-//! is missed). Completions are drained in batches by one lazily started
-//! `rt-iocp` thread (64 KiB stack). The OS offers no way to bind the Thread
-//! Pool to this port, so the thread stays. The completion key is a leased
-//! `Arc<Key>`, reclaimed on the final `SOCK_NOTIFY_EVENT_REMOVE`, so keys
-//! are never stale.
+//! is missed).
+//!
+//! Drainers: the port's own waiters (`rt-iocp` threads) dequeue completions
+//! in batches, mark readiness, queue the woken tasks on their runtimes'
+//! async lanes, and run the first one themselves as a worker turn
+//! ([`runtime::run_first`]). A readiness wake then reaches its task through
+//! one thread wake, of a thread blocked in the kernel on the port, instead of
+//! a second hop to a Thread Pool worker, which the pool releases without the
+//! wake boost and which waits out a quantum while other processes keep every
+//! core busy (`tpool.rs`). Liveness: a drainer runs a task only while
+//! another one is waiting on the port ([`Drainers`]), so a task that blocks
+//! or computes for long never leaves completions undequeued; without a spare
+//! waiter the task goes to the lane as before and a spare starts. The
+//! port's concurrency value is the CPU count, and at most all but one
+//! drainer run tasks, so the kernel always releases the waiting one. Tasks
+//! of `Utility` / `Background` (and elevated) runtimes always go to their
+//! lane, whose threads carry the class. Drainers are not counted against a
+//! runtime's worker ceiling (a `block_on` thread is not either).
+//!
+//! Idle: one drainer waits forever, as the single drain thread did. A spare
+//! waits at most [`IDLE`] and exits once that passes twice with no task run
+//! in its stead, so steady traffic keeps it and an idle process returns to
+//! one blocked thread with no periodic wakeup.
+//!
+//! The completion key is a token into a generation [`Slab`]: with several
+//! drainers, one may still hold a dequeued notification for a registration
+//! whose final `REMOVE` another just dequeued (see `slab.rs`).
 //!
 //! Ownership: the registration owns its socket ([`OwnedSocket`]), so a socket
 //! has exactly one registration by construction. `SOCK_NOTIFY_REGISTRATION`
@@ -28,7 +50,9 @@ use std::io;
 use std::os::windows::io::{
     AsRawHandle, AsRawSocket, FromRawHandle, OwnedHandle, OwnedSocket, RawSocket,
 };
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Once, OnceLock};
+use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE, WAIT_TIMEOUT};
 use windows_sys::Win32::Networking::WinSock::{
@@ -49,8 +73,23 @@ use windows_sys::core::{s, w};
 
 use qos::Qos;
 
+use super::slab::Slab;
 use crate::io::Ready;
 use crate::platform::{Interest, IoSource, RegReady};
+use crate::runtime::{self, Waiters};
+use crate::task::WorkerPool;
+
+/// How long a spare drainer waits for a completion before it may exit.
+const IDLE: Duration = Duration::from_secs(10);
+/// Drainers run tasks of arbitrary futures: the worker stack (a reserve:
+/// only touched pages cost RSS).
+const STACK: usize = 1 << 20;
+
+// The completion key carries a 64-bit slab token.
+const _: () = assert!(
+    usize::BITS == 64,
+    "rt: the Windows reactor needs 64-bit completion keys"
+);
 
 /// Windows socket (`AsRawSocket`).
 pub(crate) type RawIo = RawSocket;
@@ -71,13 +110,20 @@ type ProcessSocketNotificationsFn = unsafe extern "system" fn(
 struct Port {
     iocp: OwnedHandle,
     psn: ProcessSocketNotificationsFn,
+    keys: Slab<Arc<Key>>,
+    drainers: Drainers,
 }
 
 fn port() -> io::Result<&'static Port> {
     static PORT: OnceLock<Result<Port, io::ErrorKind>> = OnceLock::new();
-    PORT.get_or_init(|| init().map_err(|e| e.kind()))
+    static FIRST: Once = Once::new();
+    let port = PORT
+        .get_or_init(|| init().map_err(|e| e.kind()))
         .as_ref()
-        .map_err(|&k| io::Error::from(k))
+        .map_err(|&k| io::Error::from(k))?;
+    let mut started = Ok(());
+    FIRST.call_once(|| started = port.drainers.start(port));
+    started.map(|()| port)
 }
 
 fn init() -> io::Result<Port> {
@@ -101,50 +147,226 @@ fn init() -> io::Result<Port> {
             sym,
         )
     };
-    // SAFETY: create a fresh port; at most one thread runs completions concurrently.
-    let iocp = unsafe { CreateIoCompletionPort(INVALID_HANDLE_VALUE, std::ptr::null_mut(), 0, 1) };
+    let cpus = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    // SAFETY: create a fresh port; the kernel runs up to `cpus` of its
+    // waiters at once (see `Drainers`).
+    let iocp = unsafe {
+        CreateIoCompletionPort(
+            INVALID_HANDLE_VALUE,
+            std::ptr::null_mut(),
+            0,
+            u32::try_from(cpus).unwrap_or(u32::MAX),
+        )
+    };
     if iocp.is_null() {
         return Err(io::Error::last_os_error());
     }
     // SAFETY: freshly created handle, owned from here on.
     let iocp = unsafe { OwnedHandle::from_raw_handle(iocp) };
-    // The port is never closed (process-lifetime static), so the raw value stays valid.
-    let raw = iocp.as_raw_handle() as usize;
-    std::thread::Builder::new()
-        .name("rt-iocp".into())
-        // Only a 64-entry batch buffer and a wake batch live on this stack.
-        .stack_size(64 * 1024)
-        .spawn(move || drain(raw as HANDLE))?;
-    Ok(Port { iocp, psn })
+    Ok(Port {
+        iocp,
+        psn,
+        keys: Slab::new(),
+        drainers: Drainers::new(cpus),
+    })
 }
 
-/// Dequeue notifications in batches forever.
-fn drain(iocp: HANDLE) {
+/// The port's drainer threads, in one word so that every transition sees
+/// the others: `threads`, of them `waiting` on the port, and `running` a
+/// task. Invariants, each kept by the one compare-and-swap that could break
+/// it:
+/// - a drainer starts a task only while another one is waiting ([`admit`]);
+/// - a waiter leaves (exits) only if another one stays waiting, or no
+///   drainer runs a task ([`retire`]): so a running task always has a
+///   waiter behind it, and `running < threads <= cpus` keeps the kernel's
+///   concurrency limit (it counts drainers not blocked in the kernel) from
+///   holding that waiter back;
+/// - the last drainer never exits.
+///
+/// Blocking inside a task is covered by the first invariant whatever the
+/// blocking is (`rt::run`, a std lock, a long computation), which is also
+/// why [`WorkerPool::block`] has nothing to add. A task blocked in a user-mode
+/// spin would only hold back other drainers, never the waiter.
+///
+/// [`admit`]: Waiters::admit
+/// [`retire`]: Drainers::retire
+#[derive(Debug)]
+struct Drainers {
+    state: AtomicU64,
+    /// A task ran on a drainer since the last spare timeout: keep the spare.
+    needed: AtomicBool,
+    cpus: usize,
+}
+
+/// `Drainers::state` fields, 21 bits each.
+const fn pack(threads: u64, waiting: u64, running: u64) -> u64 {
+    threads | waiting << 21 | running << 42
+}
+
+const fn unpack(s: u64) -> (u64, u64, u64) {
+    const M: u64 = (1 << 21) - 1;
+    (s & M, s >> 21 & M, s >> 42 & M)
+}
+
+/// The drainer state transitions, `(threads, waiting, running)` → next or
+/// `None` (refused); shared by [`Drainers`] and its model test.
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "every rule has the shape of the compare-and-swap closure"
+)]
+mod rule {
+    type S = (u64, u64, u64);
+
+    /// One more thread, up to `cpus`.
+    pub(super) fn start((t, w, r): S, cpus: u64) -> Option<S> {
+        (t < cpus).then_some((t + 1, w, r))
+    }
+
+    /// A thread that failed to start.
+    pub(super) fn unstart((t, w, r): S) -> Option<S> {
+        Some((t - 1, w, r))
+    }
+
+    /// A drainer enters the port.
+    pub(super) fn wait((t, w, r): S) -> Option<S> {
+        Some((t, w + 1, r))
+    }
+
+    /// A drainer leaves the port with completions (or to wait again).
+    pub(super) fn dequeue((t, w, r): S) -> Option<S> {
+        Some((t, w - 1, r))
+    }
+
+    /// A drainer that left the port runs a task: only with a waiter behind it.
+    pub(super) fn admit((t, w, r): S) -> Option<S> {
+        (w > 0).then_some((t, w, r + 1))
+    }
+
+    /// Its task returned.
+    pub(super) fn release((t, w, r): S) -> Option<S> {
+        Some((t, w, r - 1))
+    }
+
+    /// A waiter exits: never the last thread, and never the last waiter
+    /// while a task runs.
+    pub(super) fn retire((t, w, r): S) -> Option<S> {
+        (t > 1 && (w > 1 || r == 0)).then(|| (t - 1, w - 1, r))
+    }
+}
+
+impl Drainers {
+    const fn new(cpus: usize) -> Self {
+        Self {
+            state: AtomicU64::new(0),
+            needed: AtomicBool::new(false),
+            cpus,
+        }
+    }
+
+    fn update(&self, f: impl FnMut((u64, u64, u64)) -> Option<(u64, u64, u64)>) -> bool {
+        let mut f = f;
+        self.state
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |s| {
+                f(unpack(s)).map(|(t, w, r)| pack(t, w, r))
+            })
+            .is_ok()
+    }
+
+    /// Start one more drainer if the CPU count allows.
+    fn start(&self, port: &'static Port) -> io::Result<()> {
+        if !self.update(|s| rule::start(s, self.cpus as u64)) {
+            return Ok(());
+        }
+        let started = std::thread::Builder::new()
+            .name("rt-iocp".into())
+            .stack_size(STACK)
+            .spawn(move || drain(port));
+        started.map(drop).inspect_err(|_| {
+            self.update(rule::unstart);
+        })
+    }
+
+    /// A waiter whose wait timed out leaves, if the invariants allow.
+    fn retire(&self) -> bool {
+        self.update(rule::retire)
+    }
+}
+
+impl WorkerPool for Drainers {
+    fn block(&self) {}
+    fn unblock(&self) {}
+}
+
+impl Waiters for Drainers {
+    fn admit(&self) -> bool {
+        let admitted = self.update(rule::admit);
+        if admitted {
+            self.needed.store(true, Ordering::Relaxed);
+        }
+        admitted
+    }
+
+    fn release(&self) {
+        self.update(rule::release);
+    }
+}
+
+/// One drainer: dequeue notifications in batches until retired.
+fn drain(port: &'static Port) {
     let mut entries = [OVERLAPPED_ENTRY::default(); 64];
+    let d = &port.drainers;
     loop {
+        // The last drainer waits forever (no idle wakeups); a spare for
+        // `IDLE` at a time.
+        let spare = unpack(d.state.load(Ordering::Acquire)).0 > 1;
+        d.update(rule::wait);
         let mut n = 0u32;
         // SAFETY: `entries` holds `len` writable entries; port lives for the process.
         let ok = unsafe {
             GetQueuedCompletionStatusEx(
-                iocp,
+                port.iocp.as_raw_handle(),
                 entries.as_mut_ptr(),
                 entries.len() as u32,
                 &raw mut n,
-                INFINITE,
+                if spare {
+                    IDLE.as_millis() as u32
+                } else {
+                    INFINITE
+                },
                 0,
             )
         };
         if ok == 0 {
+            // Timed out (or failed): a spare not needed since its last
+            // timeout leaves; otherwise wait again.
+            if spare && !d.needed.swap(false, Ordering::Relaxed) && d.retire() {
+                return;
+            }
+            d.update(rule::dequeue);
             continue;
         }
-        // One lane lock per batch of woken tasks, not per completion.
-        crate::runtime::batch_wakes(|| mark_all(&entries[..n as usize]));
+        let none_waiting = {
+            let mut waiting = 0;
+            d.update(|s| {
+                waiting = s.1 - 1;
+                rule::dequeue(s)
+            });
+            waiting == 0
+        };
+        // Nobody left on the port: the first task goes to the lane this time
+        // (`admit` refuses), and a spare starts for the next one.
+        if none_waiting {
+            let _ = d.start(port);
+        }
+        // One lane lock per batch of woken tasks, not per completion; the
+        // first one runs here.
+        runtime::run_first(d, || mark_all(port, &entries[..n as usize]));
     }
 }
 
-/// Completion key: the readiness cell and the socket, closed with the last
-/// count (the port's lease, released on the final `REMOVE`, or the
-/// [`OsIo`]'s, whichever goes last).
+/// A registration's readiness cell and socket, closed with the last count
+/// (the slab's, taken on the final `REMOVE`, or the [`OsIo`]'s, whichever
+/// goes last).
 #[derive(Debug)]
 struct Key {
     ready: Arc<RegReady>,
@@ -152,27 +374,26 @@ struct Key {
 }
 
 /// Report one dequeued batch of notifications.
-fn mark_all(entries: &[OVERLAPPED_ENTRY]) {
+fn mark_all(port: &Port, entries: &[OVERLAPPED_ENTRY]) {
     for e in entries {
-        let key = e.lpCompletionKey as *const Key;
-        if key.is_null() {
-            continue;
-        }
+        let token = e.lpCompletionKey as u64;
         let events = e.dwNumberOfBytesTransferred;
-        // SAFETY: the key's lease is released only below, on its final REMOVE.
-        let k = unsafe { &*key };
+        // REMOVE is the last notification for a registration: its slot goes
+        // (the key's last count may close the socket, after the mark).
+        // Anything else for a token already removed is stale: skipped.
+        let key = if events & SOCK_NOTIFY_EVENT_REMOVE != 0 {
+            port.keys.remove(token)
+        } else {
+            port.keys.get(token)
+        };
+        let Some(key) = key else { continue };
         // One-shot: the registration is now disabled in both directions.
-        // Waking runs arbitrary wakers: a panic must not end the shared
-        // drain thread (nor unwind into the OS).
+        // Waking runs arbitrary wakers: a panic must not end a drainer (nor
+        // unwind into the OS).
         crate::task::contain(|| {
-            k.ready
+            key.ready
                 .mark(ready_bits(events), Interest::READ_WRITE.bits());
         });
-        if events & SOCK_NOTIFY_EVENT_REMOVE != 0 {
-            // SAFETY: REMOVE is the last notification for this key: reclaim
-            // the strong count leased in `OsIo::new` (may close the socket).
-            drop(unsafe { Arc::from_raw(key) });
-        }
     }
 }
 
@@ -205,8 +426,10 @@ fn filter(interest: Interest) -> u16 {
 /// One socket's `ProcessSocketNotifications` registration.
 #[derive(Debug)]
 pub(crate) struct OsIo {
-    /// Completion key: one strong count leased to the port in [`OsIo::new`].
     key: Arc<Key>,
+    /// The completion key: `key`'s slot in the port's slab, which holds a
+    /// second count until the final `REMOVE`.
+    token: u64,
     port: &'static Port,
 }
 
@@ -224,13 +447,19 @@ impl IoSource for OsIo {
             ready: Arc::clone(ready),
             socket,
         });
-        let lease = Arc::into_raw(Arc::clone(&key));
-        if let Err(e) = ctl(port, &key, SOCK_NOTIFY_OP_ENABLE, filter(interest)) {
-            // SAFETY: registration failed, so no notification will carry `lease`.
-            drop(unsafe { Arc::from_raw(lease) });
+        // In the slab before the first ENABLE: a completion may follow at once.
+        let token = port.keys.insert(Arc::clone(&key)).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::OutOfMemory,
+                "rt: too many socket registrations",
+            )
+        })?;
+        if let Err(e) = ctl(port, &key, token, SOCK_NOTIFY_OP_ENABLE, filter(interest)) {
+            // Moves the generation on: a stray notification would be stale.
+            drop(port.keys.remove(token));
             return Err(e);
         }
-        Ok(Self { key, port })
+        Ok(Self { key, token, port })
     }
 
     fn raw(&self) -> RawIo {
@@ -243,17 +472,18 @@ impl IoSource for OsIo {
         ctl(
             self.port,
             &self.key,
+            self.token,
             SOCK_NOTIFY_OP_ENABLE,
             filter(interest),
         )
     }
 }
 
-/// Apply `operation` to `key`'s socket, with `key` as the completion key.
-fn ctl(port: &Port, key: &Arc<Key>, operation: u32, events: u16) -> io::Result<()> {
+/// Apply `operation` to `key`'s socket, with `token` as the completion key.
+fn ctl(port: &Port, key: &Key, token: u64, operation: u32, events: u16) -> io::Result<()> {
     let mut reg = SOCK_NOTIFY_REGISTRATION {
         socket: key.socket.as_raw_socket() as SOCKET,
-        completionKey: Arc::as_ptr(key).cast_mut().cast(),
+        completionKey: token as usize as *mut std::ffi::c_void,
         eventFilter: events,
         operation: operation as u8,
         triggerFlags: (SOCK_NOTIFY_TRIGGER_LEVEL | SOCK_NOTIFY_TRIGGER_ONESHOT) as u8,
@@ -279,15 +509,111 @@ fn ctl(port: &Port, key: &Arc<Key>, operation: u32, events: u16) -> io::Result<(
 }
 
 impl Drop for OsIo {
-    /// Request removal and return: the drain thread closes the socket once
-    /// it dequeues the final `REMOVE` and releases the lease.
+    /// Request removal and return: the drainer that dequeues the final
+    /// `REMOVE` frees the slot, and the socket closes with the key's last count.
     fn drop(&mut self) {
-        if let Err(e) = ctl(self.port, &self.key, SOCK_NOTIFY_OP_REMOVE, 0) {
+        if let Err(e) = ctl(self.port, &self.key, self.token, SOCK_NOTIFY_OP_REMOVE, 0) {
             // The socket is ours and open, so the registration exists; were it
-            // somehow gone, a notification could still be queued for the key,
-            // so its lease (and the socket) must stay: leak them.
+            // somehow gone, a notification could still be queued for the
+            // token, so its slot (and the socket) must stay: leak them.
             debug_assert!(false, "rt: SOCK_NOTIFY_OP_REMOVE failed: {e}");
-            std::mem::forget(Arc::clone(&self.key));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rule;
+
+    /// Where one modelled drainer is.
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+    enum At {
+        /// Not started (or exited).
+        Gone,
+        /// Started, not yet on the port.
+        Starting,
+        Waiting,
+        /// Off the port with completions, deciding.
+        Dequeued,
+        Running,
+    }
+
+    /// Every interleaving of three drainers (CPU count 3), from one started
+    /// thread: whenever a drainer runs a task another one waits on the port
+    /// (or is about to), the last thread never exits, and `running` stays
+    /// below `threads` (the kernel's concurrency limit never holds the
+    /// waiter back).
+    #[test]
+    fn a_running_task_always_leaves_a_waiter() {
+        use std::collections::{HashSet, VecDeque};
+        type World = ((u64, u64, u64), [At; 3]);
+        let start: World = ((1, 0, 0), [At::Starting, At::Gone, At::Gone]);
+        let mut seen = HashSet::from([start]);
+        let mut todo = VecDeque::from([start]);
+        while let Some((s, at)) = todo.pop_front() {
+            let (t, w, r) = s;
+            let live = at.iter().filter(|&&a| a != At::Gone).count() as u64;
+            assert_eq!(t, live, "threads counted: {at:?}");
+            assert_eq!(
+                w,
+                at.iter().filter(|&&a| a == At::Waiting).count() as u64,
+                "waiting"
+            );
+            assert_eq!(
+                r,
+                at.iter().filter(|&&a| a == At::Running).count() as u64,
+                "running"
+            );
+            assert!(t >= 1, "the last thread never exits");
+            if r > 0 {
+                assert!(
+                    at.iter()
+                        .any(|&a| matches!(a, At::Waiting | At::Starting | At::Dequeued)),
+                    "a running task leaves a waiter: {at:?}"
+                );
+                assert!(r < t, "concurrency: {s:?}");
+            }
+            for i in 0..3 {
+                let mut next = Vec::new();
+                let set = |a: At| {
+                    let mut n = at;
+                    n[i] = a;
+                    n
+                };
+                match at[i] {
+                    At::Gone => {}
+                    At::Starting => next.push((rule::wait(s), set(At::Waiting))),
+                    At::Waiting => {
+                        next.push((rule::dequeue(s), set(At::Dequeued)));
+                        next.push((rule::retire(s), set(At::Gone)));
+                    }
+                    At::Dequeued => {
+                        // Nobody waiting: a spare starts (in a free slot).
+                        if s.1 == 0
+                            && let Some(j) = at.iter().position(|&a| a == At::Gone)
+                            && let Some(n) = rule::start(s, 3)
+                        {
+                            let mut started = set(At::Dequeued);
+                            started[j] = At::Starting;
+                            next.push((Some(n), started));
+                        }
+                        next.push((rule::admit(s), set(At::Running)));
+                        next.push((rule::wait(s), set(At::Waiting)));
+                    }
+                    At::Running => next.push((rule::release(s), set(At::Dequeued))),
+                }
+                for (n, a) in next {
+                    if let Some(n) = n
+                        && seen.insert((n, a))
+                    {
+                        todo.push_back((n, a));
+                    }
+                }
+            }
+        }
+        assert!(
+            seen.iter().any(|(s, _)| s.2 == 2),
+            "explored two tasks running at once"
+        );
     }
 }

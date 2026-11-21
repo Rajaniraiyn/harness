@@ -2,6 +2,7 @@
 //! socket readiness.
 
 mod reactor;
+mod slab;
 mod timer;
 mod tpool;
 mod wait;
