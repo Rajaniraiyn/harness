@@ -108,8 +108,8 @@ impl Ping {
         }
 
         let loss = count - ok;
-        let sent = u128::from(count);
-        let loss_pct = fixed((1000 * u128::from(loss) + sent / 2) / sent, 1);
+        let sent = u64::from(count);
+        let loss_pct = fixed((1000 * u64::from(loss) + sent / 2) / sent, 1);
         println!("--- {url} ping statistics ---");
         println!("{count} requests transmitted, {ok} received, {loss_pct}% loss");
 
@@ -127,22 +127,23 @@ impl Ping {
 }
 
 /// Milliseconds with 3 / 2 / 1 decimals below 1 / 100 ms / above, rounded half
-/// up. Integer fixed point: float `Display` would link the float formatter.
+/// up. Integer fixed point: float `Display` would link the float formatter,
+/// and `u128` its own formatter and division helpers.
 fn fmt_dur(d: Duration) -> String {
-    let us = d.as_micros();
+    let us = u64::try_from(d.as_micros()).unwrap_or(u64::MAX);
     let (scale, places) = match us {
         0..1_000 => (1, 3),
         1_000..100_000 => (10, 2),
         _ => (100, 1),
     };
-    let mut s = fixed((us + scale / 2) / scale, places);
+    let mut s = fixed(us.saturating_add(scale / 2) / scale, places);
     s.push_str("ms");
     s
 }
 
 /// `n / 10^places` with exactly `places` decimals.
-fn fixed(n: u128, places: u32) -> String {
-    let unit = 10u128.pow(places);
+fn fixed(n: u64, places: u32) -> String {
+    let unit = 10u64.pow(places);
     format!("{}.{:0w$}", n / unit, n % unit, w = places as usize)
 }
 
@@ -160,6 +161,7 @@ mod tests {
         assert_eq!(fmt_dur(us(99_994)), "99.99ms");
         assert_eq!(fmt_dur(us(99_995)), "100.00ms");
         assert_eq!(fmt_dur(us(123_456)), "123.5ms");
+        assert_eq!(fmt_dur(Duration::MAX), "18446744073709551.6ms", "saturates");
         assert_eq!(fixed(333, 1), "33.3");
         assert_eq!(fixed(5, 3), "0.005");
     }
