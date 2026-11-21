@@ -23,10 +23,10 @@
 //! lane, whose threads carry the class. Drainers are not counted against a
 //! runtime's worker ceiling (a `block_on` thread is not either).
 //!
-//! Idle: one drainer waits forever, as the single drain thread did. A spare
-//! waits at most [`IDLE`] and exits once that passes twice with no task run
-//! in its stead, so steady traffic keeps it and an idle process returns to
-//! one blocked thread with no periodic wakeup.
+//! Idle: one drainer waits forever. A spare waits at most [`IDLE`] at a time
+//! and exits at a timeout unless some drainer ran a task since the last
+//! spare timeout (`Drainers::needed`), so steady traffic keeps it and an idle
+//! process returns to one blocked thread with no periodic wakeup.
 //!
 //! The completion key is a token into a generation [`Slab`]: with several
 //! drainers, one may still hold a dequeued notification for a registration
@@ -51,10 +51,10 @@ use std::os::windows::io::{
     AsRawHandle, AsRawSocket, FromRawHandle, OwnedHandle, OwnedSocket, RawSocket,
 };
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Once, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
-use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE, WAIT_TIMEOUT};
+use windows_sys::Win32::Foundation::{GetLastError, HANDLE, INVALID_HANDLE_VALUE, WAIT_TIMEOUT};
 use windows_sys::Win32::Networking::WinSock::{
     SOCK_NOTIFY_EVENT_ERR, SOCK_NOTIFY_EVENT_HANGUP, SOCK_NOTIFY_EVENT_IN, SOCK_NOTIFY_EVENT_OUT,
     SOCK_NOTIFY_EVENT_REMOVE, SOCK_NOTIFY_OP_ENABLE, SOCK_NOTIFY_OP_REMOVE,
@@ -115,15 +115,19 @@ struct Port {
 }
 
 fn port() -> io::Result<&'static Port> {
-    static PORT: OnceLock<Result<Port, io::ErrorKind>> = OnceLock::new();
-    static FIRST: Once = Once::new();
+    /// A failed `init`: its kind, and the OS code when there was one.
+    type Failed = (io::ErrorKind, Option<i32>);
+    static PORT: OnceLock<Result<Port, Failed>> = OnceLock::new();
     let port = PORT
-        .get_or_init(|| init().map_err(|e| e.kind()))
+        .get_or_init(|| init().map_err(|e| (e.kind(), e.raw_os_error())))
         .as_ref()
-        .map_err(|&k| io::Error::from(k))?;
-    let mut started = Ok(());
-    FIRST.call_once(|| started = port.drainers.start(port));
-    started.map(|()| port)
+        .map_err(|&(kind, code)| code.map_or_else(|| kind.into(), io::Error::from_raw_os_error))?;
+    // The first drainer, started by whoever sees none (again, after a thread
+    // that failed to start): a port without one would never be drained.
+    if unpack(port.drainers.state.load(Ordering::Acquire)).0 == 0 {
+        port.drainers.start_with(port, rule::first)?;
+    }
+    Ok(port)
 }
 
 fn init() -> io::Result<Port> {
@@ -222,6 +226,11 @@ mod rule {
         (t < cpus).then_some((t + 1, w, r))
     }
 
+    /// The first thread: only while there is none.
+    pub(super) fn first((t, w, r): S) -> Option<S> {
+        (t == 0).then_some((1, w, r))
+    }
+
     /// A thread that failed to start.
     pub(super) fn unstart((t, w, r): S) -> Option<S> {
         Some((t - 1, w, r))
@@ -274,7 +283,16 @@ impl Drainers {
 
     /// Start one more drainer if the CPU count allows.
     fn start(&self, port: &'static Port) -> io::Result<()> {
-        if !self.update(|s| rule::start(s, self.cpus as u64)) {
+        self.start_with(port, |s| rule::start(s, self.cpus as u64))
+    }
+
+    /// Start one more drainer if `rule` counts it.
+    fn start_with(
+        &self,
+        port: &'static Port,
+        rule: impl FnMut((u64, u64, u64)) -> Option<(u64, u64, u64)>,
+    ) -> io::Result<()> {
+        if !self.update(rule) {
             return Ok(());
         }
         let started = std::thread::Builder::new()
@@ -337,8 +355,17 @@ fn drain(port: &'static Port) {
             )
         };
         if ok == 0 {
-            // Timed out (or failed): a spare not needed since its last
-            // timeout leaves; otherwise wait again.
+            // SAFETY: reads this thread's last error, nothing else.
+            let err = unsafe { GetLastError() };
+            // Anything but a timeout would only fail again at once: a busy
+            // loop in place of the port's only consumer. Fail loudly.
+            assert!(
+                err == WAIT_TIMEOUT,
+                "rt: GetQueuedCompletionStatusEx failed: {}",
+                io::Error::from_raw_os_error(err as i32)
+            );
+            // A spare not needed since its last timeout leaves; otherwise
+            // wait again.
             if spare && !d.needed.swap(false, Ordering::Relaxed) && d.retire() {
                 return;
             }
@@ -451,12 +478,10 @@ impl IoSource for OsIo {
             arming: Mutex::new(()),
         });
         // In the slab before the first ENABLE: a completion may follow at once.
-        let token = port.keys.insert(Arc::clone(&key)).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::OutOfMemory,
-                "rt: too many socket registrations",
-            )
-        })?;
+        let token = port
+            .keys
+            .insert(Arc::clone(&key))
+            .ok_or(io::ErrorKind::OutOfMemory)?;
         if let Err(e) = ctl(port, &key, token, SOCK_NOTIFY_OP_ENABLE, filter(interest)) {
             // Moves the generation on: a stray notification would be stale.
             drop(port.keys.remove(token));
@@ -634,5 +659,17 @@ mod tests {
             seen.iter().any(|(s, _)| s.2 == 2),
             "explored two tasks running at once"
         );
+    }
+
+    /// Only a port with no drainer starts its first one: racing callers
+    /// start one, and a thread that failed to start (`unstart`) lets the
+    /// next caller try again.
+    #[test]
+    fn the_first_drainer_starts_once_and_after_a_failure() {
+        let none = (0, 0, 0);
+        let one = rule::first(none).expect("first start");
+        assert_eq!(rule::first(one), None, "a racing caller starts none");
+        assert_eq!(rule::unstart(one), Some(none), "a failed start");
+        assert!(rule::first(none).is_some(), "retried by the next caller");
     }
 }
