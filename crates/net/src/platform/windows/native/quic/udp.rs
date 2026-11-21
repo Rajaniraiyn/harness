@@ -14,9 +14,6 @@ use windows_sys::Win32::Networking::WinSock as ws;
 
 use super::super::tcp::{last_error, sockaddr, startup};
 
-/// `SIO_UDP_CONNRESET` (`_WSAIOW(IOC_VENDOR, 12)`).
-const SIO_UDP_CONNRESET: u32 = 0x9800_000C;
-
 const _: () = assert!(size_of::<ws::CMSGHDR>() == 16, "the control-buffer layout `try_recv` reads");
 
 /// Largest receive the stack may coalesce (URO) into one buffer, and the
@@ -88,24 +85,27 @@ impl Udp {
         if unsafe { ws::ioctlsocket(raw, ws::FIONBIO, &raw mut on) } != 0 {
             return Err(last_error());
         }
-        // An ICMP port-unreachable must not surface as WSAECONNRESET on the
-        // next receive (QUIC treats it as loss; the idle timer decides).
-        let off = 0u32;
-        let mut ret = 0u32;
-        // SAFETY: valid socket; the ioctl takes a 4-byte BOOL.
-        unsafe {
-            ws::WSAIoctl(
-                raw,
-                SIO_UDP_CONNRESET,
-                (&raw const off).cast(),
-                4,
-                null_mut(),
-                0,
-                &raw mut ret,
-                null_mut(),
-                None,
-            )
-        };
+        // An ICMP port unreachable or TTL exceeded must not surface as
+        // WSAECONNRESET / WSAENETRESET on the next receive (QUIC treats it
+        // as loss; the idle timer decides).
+        for ioctl in [ws::SIO_UDP_CONNRESET, ws::SIO_UDP_NETRESET] {
+            let off = 0u32;
+            let mut ret = 0u32;
+            // SAFETY: valid socket; the ioctl takes a 4-byte BOOL.
+            unsafe {
+                ws::WSAIoctl(
+                    raw,
+                    ioctl,
+                    (&raw const off).cast(),
+                    4,
+                    null_mut(),
+                    0,
+                    &raw mut ret,
+                    null_mut(),
+                    None,
+                )
+            };
+        }
         // Datagrams are sized by our own DPLPMTUD (conn.rs): never
         // fragment them.
         let one: i32 = 1;
@@ -226,8 +226,13 @@ impl Udp {
         }
         for d in run.chunks(seg.max(1)) {
             // SAFETY: `d` is readable for its length.
-            let n = unsafe { ws::send(self.raw(), d.as_ptr(), d.len() as i32, 0) };
-            dropped_ok(if n == ws::SOCKET_ERROR { Err(last_error()) } else { Ok(()) })?;
+            if unsafe { ws::send(self.raw(), d.as_ptr(), d.len() as i32, 0) } == ws::SOCKET_ERROR {
+                let e = last_error();
+                if e.kind() == io::ErrorKind::WouldBlock {
+                    return Ok(()); // the buffer is full: the rest are lost too
+                }
+                dropped_ok(Err(e))?;
+            }
         }
         Ok(())
     }
@@ -273,5 +278,51 @@ fn dropped_ok(r: io::Result<()>) -> io::Result<()> {
     match r {
         Err(e) if e.kind() != io::ErrorKind::WouldBlock && e.raw_os_error() != Some(ws::WSAEMSGSIZE) => Err(e),
         _ => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::poll_fn;
+    use std::net::UdpSocket;
+    use std::task::Poll;
+    use std::time::Duration;
+
+    use super::Udp;
+
+    /// The next receive's result, or `None` once nothing arrives for 200 ms.
+    fn next(sock: &Udp, buf: &mut [u8]) -> Option<std::io::Result<(usize, usize)>> {
+        rt::run(async {
+            let recv = poll_fn(|cx| sock.poll_recv(cx, buf));
+            rt::timeout(Duration::from_millis(200), recv).await.ok()
+        })
+    }
+
+    /// A datagram longer than the receive buffer is reported as cut (never
+    /// as a datagram of its first bytes), and the next one arrives whole;
+    /// an ICMP port unreachable about an earlier send is not an error.
+    #[test]
+    fn cut_datagrams_and_icmp_errors_are_loss() {
+        let peer = UdpSocket::bind("127.0.0.1:0").expect("bind");
+        let sock = Udp::connect(&peer.local_addr().expect("addr")).expect("connect");
+        sock.send(b"hi", 2).expect("send");
+        let mut probe = [0u8; 8];
+        let (_, from) = peer.recv_from(&mut probe).expect("recv");
+        let mut buf = [0u8; 100];
+        peer.send_to(&[7; 200], from).expect("long");
+        peer.send_to(&[9; 50], from).expect("short");
+        let cut = next(&sock, &mut buf).expect("a result").expect_err("cut");
+        assert_eq!(cut.raw_os_error(), Some(super::ws::WSAEMSGSIZE), "{cut}");
+        let (n, seg) = next(&sock, &mut buf).expect("a result").expect("datagram");
+        assert_eq!((n, seg), (50, 50));
+        assert!(buf[..n].iter().all(|&b| b == 9));
+        // Nobody listens there any more: the stack gets a port unreachable.
+        drop(peer);
+        sock.send(b"gone", 4).expect("send");
+        assert!(next(&sock, &mut buf).is_none(), "silence, not an error");
+        assert!(matches!(
+            rt::run(poll_fn(|cx| Poll::Ready(sock.poll_recv(cx, &mut buf)))),
+            Poll::Pending
+        ));
     }
 }

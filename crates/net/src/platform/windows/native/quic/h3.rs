@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use atomic_waker::AtomicWaker;
 use bytes::Bytes;
-use windows_sys::Win32::Networking::WinSock::WSAEMSGSIZE;
+use windows_sys::Win32::Networking::WinSock::{WSAECONNRESET, WSAEMSGSIZE, WSAENETRESET};
 
 use super::conn::{Closed, Conn, Event};
 use super::packet::{Reader, put_varint};
@@ -488,7 +488,8 @@ impl H3Conn {
             s = self.lock();
             s.ends = ends;
             if let Some(e) = failed {
-                s.error.get_or_insert(NetError::Connect(format!("QUIC send: {e}")));
+                self.socket_failed(&mut s, &NetError::Connect(format!("QUIC send: {e}")));
+                break;
             }
             if !s.flush_again {
                 break;
@@ -527,6 +528,15 @@ impl H3Conn {
         None
     }
 
+    /// The socket failed (not a datagram dropped: those are loss): the
+    /// connection ends for every request at once, with the OS error, rather
+    /// than at a PTO or the idle timeout, and the pool stops handing it out.
+    fn socket_failed(&self, s: &mut State, err: &NetError) {
+        s.conn.abandon();
+        self.fail_all(s, err);
+        self.driver.wake();
+    }
+
     /// Act on the connection's events: streams' data, handshake, closure.
     fn process(&self, s: &mut State) {
         let events: Vec<Event> = s.conn.events().collect();
@@ -559,6 +569,7 @@ impl H3Conn {
                 Closed::Tls(t) => NetError::Tls(t),
                 Closed::Version => NetError::Connect("QUIC version not supported".into()),
                 Closed::Reset => NetError::Protocol("HTTP/3 connection reset by the server (stateless reset)".into()),
+                Closed::Abandoned => NetError::Connect("QUIC socket failed".into()),
             };
             self.fail_all(s, &err);
         }
@@ -968,15 +979,26 @@ async fn drive(h3: Arc<H3Conn>) {
         loop {
             match h3.sock.poll_recv(cx, &mut buf) {
                 Poll::Ready(Ok((n, seg))) => {
-                    // A coalesced receive: datagrams of `seg` bytes.
+                    // A coalesced receive: datagrams of `seg` bytes. Ones
+                    // over our announced size are dropped whole (cutting
+                    // them at `max` would make datagrams of their pieces).
                     let now = Instant::now();
-                    for d in buf[..n].chunks_mut(seg.clamp(1, max)) {
-                        s.conn.recv(d, now);
+                    if (1..=max).contains(&seg) {
+                        for d in buf[..n].chunks_mut(seg) {
+                            s.conn.recv(d, now);
+                        }
                     }
                 }
-                // A datagram longer than the receive slot: cut, dropped.
-                Poll::Ready(Err(e)) if e.raw_os_error() == Some(WSAEMSGSIZE) => {}
-                _ => break,
+                // A datagram longer than the receive slot (cut, dropped), or
+                // an ICMP error about an earlier one: loss, not a failure.
+                Poll::Ready(Err(e))
+                    if matches!(e.raw_os_error(), Some(WSAEMSGSIZE | WSAECONNRESET | WSAENETRESET)) => {}
+                Poll::Ready(Err(e)) => {
+                    // Nothing armed the readiness: stop here, for everyone.
+                    h3.socket_failed(&mut s, &NetError::Connect(format!("QUIC receive: {e}")));
+                    break;
+                }
+                Poll::Pending => break,
             }
         }
         let now = Instant::now();

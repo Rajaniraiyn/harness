@@ -102,6 +102,8 @@ pub(crate) enum Closed {
     Version,
     /// A stateless reset: the server lost the connection's state.
     Reset,
+    /// The socket failed under it ([`Conn::abandon`]).
+    Abandoned,
 }
 
 /// Something to retransmit if the packet carrying it is lost.
@@ -799,6 +801,14 @@ impl Conn {
         self.closed = Some(Closed::Local { code, app: true });
         self.close_frame = Some((code, true));
         self.state = State::Closing;
+    }
+
+    /// The path is gone (a socket error): closed at once, without a
+    /// `CONNECTION_CLOSE` nobody could send.
+    pub(crate) fn abandon(&mut self) {
+        self.closed.get_or_insert(Closed::Abandoned);
+        self.close_frame = None;
+        self.state = State::Closed;
     }
 
     fn fail(&mut self, why: Closed, code: u64, app: bool) {
