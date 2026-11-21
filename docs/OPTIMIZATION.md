@@ -35,6 +35,15 @@ cycles/op depending on how many consumers contend for the lane lock.
 Stable is what ships. The nightly and PGO lanes stay buildable so either can
 become the default without rework (see DECISIONS.md §2, §4).
 
+`build-min` is broken on nightly 1.102.0 (2026-11-19): with
+`-Zbuild-std-features=optimize_for_size` std itself fails to compile for
+Windows (`os::windows::net` imports `bind`, `connect`, `listen`, … that the
+feature leaves out). Without that feature (`-Zbuild-std=std,panic_abort
+-Zlocation-detail=none`), 2026-11-21: default 459,264 bytes (−64.5 KB vs
+stable: `.rdata` −29 KB, mostly the EH tables and panic locations; `.text`
+−34.5 KB), Winsock 824,832 (−89 KB); `-Zfmt-debug=none` would take 5 KB more
+(rejected, DECISIONS.md §2). Plain nightly without `build-std`: −512 B.
+
 ## Measured state (Windows 11, 2026-11-21)
 
 Idle REPL = stdin piped, sampled after 1 s and again 5 s later; medians of 7
@@ -44,7 +53,7 @@ BENCH_AGENT_ONLY=net,net-winsock`, 5 sessions + 2 soaks of 1,000 turns
 
 | Metric | default (WinHTTP) | `--features winsock` |
 |---|---:|---:|
-| harness.exe, stable | 524,800 bytes | 908,288 bytes |
+| harness.exe, stable | 523,776 bytes (524,800 before `/NOCOFFGRPINFO`) | 898,048 bytes (914,944 before `/NOCOFFGRPINFO` and `VecMap`) |
 | idle REPL: working set / private | 3.9 MB / 0.7 MB | 3.9 MB / 0.7 MB (was 4.6 / 0.9 before the delay-loads) |
 | idle REPL: CPU / context switches over 5 s / threads | 0 ms / ≤ 1 / 4 | 0 ms / ≤ 1 / 4 |
 | modules loaded while idle | 6 (exe, ntdll, kernel32, kernelbase, ucrtbase, vcruntime140) | the same 6 (was 11) |
@@ -71,6 +80,7 @@ bench's `localhost` server counts as intranet (DECISIONS.md §3).
 | no float formatting (`{:.3}` on f64) | −15 KB | `src/cmd/ping.rs` |
 | durations parsed as decimal seconds, no float parsing | (part of the lexopt change) | `src/cli.rs` |
 | rt's async lane on a private thread pool (Windows) | 64-way concurrent requests 7.5× faster; no idle cost beyond 1 thread | `crates/rt/src/platform/windows/tpool.rs` |
+| `/NOCOFFGRPINFO` (Windows) | −1,024 B on both builds: no POGO (COFF group) debug-directory entry, which only size tools and MSVC PGO read | `build.rs` |
 | delay-load `winhttp.dll` (Windows) | idle working set −0.41 MB, private −112 KB; +2.5 KB | `build.rs` |
 | delay-load `bcryptprimitives.dll` (Windows) | idle working set −144 KB, one loader thread fewer | `build.rs` |
 | delay-load `ws2_32`, `secur32`, `crypt32`, `bcrypt` (Winsock build) | idle working set 4556 → 3868 KB, private 884 → 732 KB, modules 11 → 6, `--version` 5.5 → 4.7 ms; +1 KB | `build.rs` |
@@ -94,6 +104,92 @@ bench's `localhost` server counts as intranet (DECISIONS.md §3).
 | `-Ztrim-paths`, `-Zfmt-debug=shallow` (nightly, on top of build-min) | 0 |
 | `target-cpu=native` / `x86-64-v3` | not portable; no size win |
 | bypassing `std::io::stdout` | ~3–5 KB; the panic path keeps std's stderr anyway |
+| `/MERGE:.pdata=.rdata` (2026-11-21) | −512 B default, 0 Winsock: only padding luck at the 512 B file alignment |
+| `/DEBUG:NONE` after rustc's `/DEBUG` | 0 bytes at file alignment (drops the CodeView entry); loses the PDB that `samply` and crash dumps symbolize with |
+| `/emittoolversioninfo:no` (no Rich header), `/Brepro` | 0: the headers stay one 1,024 B block |
+| `/volatileMetadata:no` | not a link.exe option (LNK4044); `__volatile_metadata` (1.1 KB) helps x64 emulation on Arm64 anyway |
+| `/MERGE:.rsrc=.rdata` | LNK1272: link.exe refuses |
+| `/FILEALIGN:4096` | +16 KB |
+| `#[cold]` on cold `net` functions (`altsvc::load` / `save`, `Client::with_options`, `default_headers`) | +512 B: `cold` lowers the inline threshold at call sites but does not optimize the body for size |
+
+## Size anatomy (Windows x64, 2026-11-21)
+
+Where the bytes of `harness.exe` go, cross-checked with four tools:
+`scripts/size-report.sh` (sections), cargo-bloat (`.text` per function,
+from the PDB), a link.exe map (`/MAP /MAPINFO:EXPORTS`, every `.rdata`
+symbol) and a string scan of `.rdata`. The baseline is the integ tip before
+the levers below: 524,800 bytes default, 914,944 bytes Winsock.
+
+| Section (default build) | Bytes | What |
+|---|---:|---|
+| `.text` | 393,559 | code, by crate below |
+| `.rdata` | 111,398 | constants, see below |
+| `.pdata` | 9,804 | x64 unwind index, 12 B per non-leaf function (required by the ABI) |
+| `.data` | 4,608 | statics |
+| `.reloc` | 1,548 | 695 `DIR64` base relocations (ASLR) |
+| `.rsrc` | 1,336 | the manifest |
+| headers + padding | ~2,500 | 1,024 B headers, sections padded to 512 B |
+
+`.rdata` (default), from the map: unicode-segmentation's grapheme tables
+~24 KB (`grapheme_cat_table` alone is 18.6 KB: 1,550 `(char, char, cat)`
+entries at 12 B), compiler jump and lookup tables ~13 KB, `.xdata` unwind
+codes 13.6 KB, C++-style EH tables (`$ip2state`, `$cppxdata`,
+`$stateUnwindMap`) 12.7 KB, unicode-width tables 9 KB, core's Unicode
+tables 5 KB (`alphabetic`, the printable/`cn` set and `grapheme_extend` for
+`{:?}` escaping, `n`, white space), printable strings 29 KB (6.8 KB of it
+source paths in panic locations), imports and delay-load thunks ~6 KB,
+load config, TLS and volatile metadata ~2 KB. The EH tables exist although
+we build with `panic = abort`: they belong to the landing pads of the
+prebuilt std (compiled with unwinding) and of std code inlined into ours.
+Only rebuilding std removes them.
+
+`.text` per crate (cargo-bloat `--crates --split-std`; generic code counts
+where it is instantiated): harness 64 KB (`harness::main` 60 KB: the REPL,
+editor and `ping` inlined into one function), std 49, core 47, rt 45, input
+36, net 26, alloc 26, http 24 (`HeaderName::from_bytes` 12.7 KB at opt-level
+3), find 12, memchr 6, bytes 5, lexopt 4.5, unicode-segmentation 3.6.
+By concern: async state machines 36 KB, std path/fs/env 24 KB, `core::fmt`
+20 KB, str/pattern/Unicode 19 KB, std io/stdio 14 KB, thread/sync 8 KB,
+backtrace printing and demangling 8 KB, panic machinery 8 KB, the timer
+B-tree 4 KB. Monomorphized families with several copies sum to 50 KB, but
+nearly all are distinct bodies (`rt::task::Cell::run` per future, drop glue
+per type); true duplication is small (`decode_error_kind` ×4, 2.5 KB).
+
+Winsock `.text` (746 KB): net 250 KB (`native::exchange` 66 KB,
+`H3Conn::flush` 20 KB, the connect deadline's poll 22 KB, the h3 and h2
+drivers 16 + 15 KB, `Conn::on_payload` 14 KB), rt 99, core 70, harness 65,
+std 55, alloc 38, input 36, http 24, find 12, miniz_oxide 9, memchr 9,
+hashbrown 8.5 (removed below).
+
+What this rules in and out:
+
+- Linker: `/OPT:REF,ICF` folds 149 symbols and discards almost nothing
+  (`/VERBOSE:REF,ICF`): fat LTO already removed the dead code. Only header
+  and debug-directory bytes are left (`/NOCOFFGRPINFO` taken).
+- `cargo llvm-lines` counts pre-LTO IR: its top entries
+  (`Command::spawn`, `to_lowercase`, float formatting) are not in the
+  binary at all. Use it for generic fan-out, not for final size.
+- Cold code in opt-level-3 crates is the largest stable-only lever left:
+  `net` at `"z"` saves 27.5 KB (default) and 155 KB (Winsock), much of it
+  setup and error paths that never run per byte. Per-function
+  `#[optimize(size)]` is nightly-only, and `#[cold]` does not shrink bodies
+  (measured below); a hot/cold crate split is the stable route.
+- `-Zprint-type-sizes`: the largest futures are a Winsock request task
+  (2.6 KB), `exchange` (2.2 KB) and the h3 `State` (2.9 KB); the REPL's
+  editor future is 608 B. None is large enough to cost copies.
+- The default build carries nothing of the Winsock stack: no `native`,
+  QUIC, HPACK, miniz_oxide or hashbrown symbols and no QUIC strings, the
+  same imports, and it is 2,048 B smaller than before the QUIC work
+  (92f9dcc).
+
+Biggest remaining contributors, by tool: unicode-segmentation tables
+(~24 KB `.rdata`; a packed table would be about a third), std's landing-pad
+EH tables plus backtrace printing (~25 KB, nightly `build-std` only), cold
+code compiled at opt-level 3 (above), `HeaderName::from_bytes` (12.7 KB).
+
+Tools not used: Microsoft SizeBench is a Store-only GUI app
+(`winget` id 9NDF4N1WG7D6), and rustup's llvm-tools have no
+`llvm-pdbutil`; cargo-bloat reads the same PDB.
 
 ## Under load
 
@@ -117,6 +213,7 @@ threads, tail latency).
 | Winsock QUIC: one flusher at a time, datagrams sent outside the connection lock (concurrent requests share packets) | h3 64-way 177k -> 97k cycles/op, context switches/op 4.1 -> 1.8; 2% loss 64-way 142k -> 92k | `quic/h3.rs` (`60a9df5`) |
 | Winsock QUIC: UDP receive offload (`UDP_RECV_MAX_COALESCED_SIZE`, `WSARecvMsg`) | 10 MB download -14% cycles/op, 536 -> 642 MB/s; rest within drift | `quic/udp.rs` (`4c429d0`) |
 | Winsock QUIC: reassembly on a sorted `Vec` (≤ 128 holes), peer uni streams in a `Vec`, SETTINGS without a sort | -15.9 KB (`BTreeMap<u64, Vec<u8>>` and `quicksort<u64>` code gone) | `quic/conn.rs`, `quic/h3.rs` (`602be9a`, `6d3f821`) |
+| Winsock: one struct-of-arrays `VecMap` (keys scanned in a `Vec`, values beside them) instead of five `HashMap`s (QUIC streams, HTTP/3 requests and stream ids, HTTP/3 pool, proxy routes); fresh ids push without a scan, MAX_DATA wakes streams in one pass, proxy eviction takes the soonest-expiring route, the pool drops closed connections | −15.5 KB (hashbrown, SipHash, `RandomState` gone). h3 paired, 8 runs: seq 106.8k → 104.4k cycles/op, 64-way 71.3k → 68.5k, handshake, SSE, loss and rebind all `~`; `big` cswitch/op flagged +12% at 8 runs, `~` (+5%, ±11%) at 16, cycles flat; RSS / private flat | `platform/windows/vecmap.rs` |
 | Rejected: QUIC receive outside the connection lock too (arena of datagrams, then one locked pass) | 64-way a little better than sending-only (83k vs 97k), but 10 MB +30% and handshake +12% context switches/op | — |
 | Rejected: QUIC pacing; 0-RTT | requests and ACKs stay in the initial window; SChannel's QUIC mode has no early secrets | — |
 | Rejected: WinHTTP HTTP/3 session options (`MAX_CONNS_PER_SERVER` 1 / 4, `DISABLE_STREAM_QUEUE`, `FIRST_AVAILABLE_CONNECTION`) | always 64 QUIC connections for 64 concurrent requests; cycles inside drift | — |
