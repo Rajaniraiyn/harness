@@ -261,7 +261,8 @@ mod live {
                             return Err(format!("request reset {code:#x}"));
                         }
                         if fin {
-                            return summarize(&response, handshake, t0.elapsed());
+                            let mtu = conn.mtu();
+                            return summarize(&response, handshake, t0.elapsed()).map(|r| format!("{r}, mtu {mtu}"));
                         }
                     }
                     Event::Readable(id) | Event::NewUni(id) => drop(conn.read(id)),

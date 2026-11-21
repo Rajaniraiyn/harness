@@ -101,8 +101,8 @@ impl Udp {
                 None,
             )
         };
-        // Path MTU discovery is not done: datagrams stay at the QUIC
-        // minimum, so fragmentation never helps; forbid it.
+        // Datagrams are sized by our own DPLPMTUD (conn.rs): never
+        // fragment them.
         let one: i32 = 1;
         let (level, opt) = if peer.is_ipv4() {
             (ws::IPPROTO_IP, ws::IP_DONTFRAGMENT)
@@ -200,7 +200,8 @@ impl Udp {
         let n = unsafe { ws::send(self.raw(), datagram.as_ptr(), datagram.len() as i32, 0) };
         if n == ws::SOCKET_ERROR {
             let e = last_error();
-            if e.kind() == io::ErrorKind::WouldBlock {
+            // Over the local link's MTU (a PMTU probe; DF is set): lost.
+            if e.kind() == io::ErrorKind::WouldBlock || e.raw_os_error() == Some(ws::WSAEMSGSIZE) {
                 return Ok(false);
             }
             return Err(e);

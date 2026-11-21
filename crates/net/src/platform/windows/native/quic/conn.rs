@@ -28,8 +28,11 @@ use super::params::{self, Local, Peer};
 use super::tls::{Credential, Level, Progress, Tls};
 use crate::error::NetError;
 
-/// Datagram size we send (no path MTU discovery: the QUIC minimum).
+/// Datagram size we start with (the QUIC minimum, RFC 9000 §14).
 pub(crate) const MAX_DATAGRAM: usize = 1200;
+/// The one larger size DPLPMTUD (RFC 9000 §14.3, RFC 8899) tries: a
+/// 1500-byte MTU less IPv6 + UDP headers, so it holds on either family.
+pub(crate) const PROBE_DATAGRAM: usize = 1452;
 const INITIAL_RTT: Duration = Duration::from_millis(333);
 const GRANULARITY: Duration = Duration::from_millis(1);
 const PACKET_THRESHOLD: u64 = 3;
@@ -407,6 +410,11 @@ pub(crate) struct Conn {
     /// An ack-eliciting packet went out since the last receive (idle rule).
     sent_since_recv: bool,
     loss_timer: Option<Instant>,
+    /// Datagram size in use; the outstanding PMTU probe (packet number,
+    /// size); whether probing is over (adopted, lost or not tried).
+    mtu: usize,
+    mtu_probe: Option<(u64, usize)>,
+    mtu_done: bool,
     /// The packet being processed ended a stream (ACK may wait).
     fin_in_packet: bool,
 }
@@ -473,12 +481,21 @@ impl Conn {
             idle_deadline: Some(now + Duration::from_millis(local.idle_ms)),
             sent_since_recv: false,
             loss_timer: None,
+            mtu: MAX_DATAGRAM,
+            mtu_probe: None,
+            mtu_done: false,
             fin_in_packet: false,
         };
         c.spaces[0].tx = Some(tx);
         c.spaces[0].rx = Some(rx);
         c.apply(progress);
         Ok(c)
+    }
+
+    /// Datagram size in use (DPLPMTUD).
+    #[cfg(test)]
+    pub(crate) fn mtu(&self) -> usize {
+        self.mtu
     }
 
     pub(crate) fn is_established(&self) -> bool {
@@ -1189,6 +1206,19 @@ impl Conn {
         if newly_largest {
             sp.largest_acked = Some(largest);
         }
+        if level == Level::App
+            && let Some((probe, size)) = self.mtu_probe
+        {
+            if in_ranges(ranges, probe) {
+                self.mtu = size; // the path carries it
+                self.mtu_probe = None;
+                self.mtu_done = true;
+            } else if largest >= probe + PACKET_THRESHOLD {
+                self.mtu_probe = None; // lost: stay at the minimum
+                self.mtu_done = true;
+            }
+        }
+        let sp = &mut self.spaces[li];
         let mut acked: Vec<Sent> = Vec::new();
         // `sent` ascends, `ranges` descend: one merge pass, not sent x ranges.
         let mut j = ranges.len();
@@ -1233,7 +1263,7 @@ impl Conn {
                     if self.cwnd < self.ssthresh {
                         self.cwnd += s.size;
                     } else {
-                        self.cwnd += MAX_DATAGRAM as u64 * s.size / self.cwnd;
+                        self.cwnd += self.mtu as u64 * s.size / self.cwnd;
                     }
                 }
             }
@@ -1528,7 +1558,7 @@ impl Conn {
                 // 1-RTT keys exist before the handshake ends: nothing to say yet.
                 continue;
             }
-            let room = MAX_DATAGRAM.saturating_sub(out.len());
+            let room = self.mtu.saturating_sub(out.len());
             if room < 64 {
                 break;
             }
@@ -1543,7 +1573,40 @@ impl Conn {
             }
         }
         debug_assert!(!initial || out.len() >= MIN_INITIAL, "Initial datagrams are padded");
+        if out.is_empty() && self.state == State::Established && self.confirmed && !self.mtu_done && self.mtu_probe.is_none() {
+            return self.mtu_probe(out);
+        }
         !out.is_empty()
+    }
+
+    /// A PMTU probe: PING padded to [`PROBE_DATAGRAM`] (capped by the
+    /// peer's `max_udp_payload_size`). Not retransmitted, not counted in
+    /// flight: its loss says only that the path is narrower (RFC 8899 §3).
+    fn mtu_probe(&mut self, out: &mut Vec<u8>) -> bool {
+        let size = PROBE_DATAGRAM.min(usize::try_from(self.peer.max_udp_payload).unwrap_or(usize::MAX));
+        let sp = &self.spaces[Level::App as usize];
+        let Some(keys) = sp.tx.as_ref().filter(|_| size > self.mtu) else {
+            self.mtu_done = true;
+            return false;
+        };
+        let pn = sp.next_pn;
+        let pn_len = packet::pn_len(pn, sp.largest_acked);
+        out.push(0x40 | if self.key_phase { 0x04 } else { 0 } | (pn_len as u8 - 1));
+        out.extend_from_slice(&self.dcid);
+        let pn_at = out.len();
+        packet::put_pn(out, pn, pn_len);
+        out.push(0x01); // PING
+        out.resize(size - TAG, 0);
+        out.extend_from_slice(&[0; TAG]);
+        let end = out.len();
+        if packet::seal(out, 0, end, None, pn_at, pn, keys).is_err() {
+            out.clear();
+            self.mtu_done = true;
+            return false;
+        }
+        self.spaces[Level::App as usize].next_pn += 1;
+        self.mtu_probe = Some((pn, size));
+        true
     }
 
     /// Append one packet of `level` to the datagram in `out` if there is
@@ -1554,7 +1617,7 @@ impl Conn {
         let established = self.state == State::Established;
         let cc_room = self.cwnd.saturating_sub(self.in_flight);
         let probing = self.spaces[li].probes > 0;
-        let can_elicit = probing || cc_room >= MAX_DATAGRAM as u64;
+        let can_elicit = probing || cc_room >= self.mtu as u64;
         let sp = &self.spaces[li];
         let want_ack = sp.ack_pending || sp.ack_deadline.is_some_and(|d| d <= now);
         let want_crypto = sp.has_crypto() && can_elicit;
@@ -1595,7 +1658,7 @@ impl Conn {
         }
         let pn_at = out.len();
         packet::put_pn(out, pn, pn_len);
-        let limit = MAX_DATAGRAM - TAG;
+        let limit = self.mtu - TAG;
         let mut frames: Vec<Retx> = Vec::new();
         let mut eliciting = false;
         // ACK first.
@@ -1951,6 +2014,10 @@ impl Conn {
             return;
         }
         self.pto_count += 1;
+        if self.pto_count >= 3 && self.mtu > MAX_DATAGRAM {
+            // A black hole for the larger size (RFC 8899 §4.3): back down.
+            self.mtu = MAX_DATAGRAM;
+        }
         let target = if self.spaces.iter().all(|s| s.eliciting_in_flight == 0) {
             // Anti-deadlock: Handshake if we have its keys, else Initial.
             usize::from(self.spaces[1].tx.is_some())
@@ -2156,7 +2223,7 @@ mod tests {
                 let mut d = short_packet(&keys, pn + rng.below(3), &payload);
                 c.recv(&mut d, now);
                 while c.poll_transmit(&mut out, now) {
-                    assert!(out.len() <= MAX_DATAGRAM, "datagram size");
+                    assert!(out.len() <= PROBE_DATAGRAM, "datagram size");
                 }
                 for ev in c.events().collect::<Vec<_>>() {
                     if let Event::Readable(id) | Event::NewUni(id) = ev
@@ -2421,6 +2488,42 @@ mod tests {
         while c.poll_transmit(&mut out, Instant::now()) {}
         let r = c.on_ack(Level::App, 0, (1 << 62) - 1, &[(0, 0)], Instant::now());
         assert_eq!(r, Ok(()), "acked");
+    }
+
+    /// DPLPMTUD: one PING probe at 1452 B after confirmation; acknowledged,
+    /// it becomes the datagram size; lost, the size stays at 1200.
+    #[test]
+    fn pmtu_probe_adopts_or_stays() {
+        for acked in [true, false] {
+            let (mut c, keys) = established();
+            let mut out = Vec::new();
+            assert!(c.poll_transmit(&mut out, Instant::now()), "probe sent");
+            assert_eq!(out.len(), PROBE_DATAGRAM, "probe size");
+            let (probe, _) = c.mtu_probe.expect("outstanding");
+            assert!(!c.poll_transmit(&mut out, Instant::now()), "one probe");
+            let id = c.open_bidi().expect("stream");
+            c.write(id, &vec![1u8; 5000], true);
+            let mut sent = Vec::new();
+            while c.poll_transmit(&mut out, Instant::now()) {
+                sent.push(out.len());
+            }
+            assert!(sent.iter().all(|&n| n <= MAX_DATAGRAM), "1200 until acknowledged: {sent:?}");
+            let largest = c.spaces[2].next_pn - 1;
+            let mut f = Vec::new();
+            let ranges: Vec<(u64, u64)> =
+                if acked { vec![(0, largest)] } else { vec![(probe + 1, largest)] };
+            frame::put_ack(&mut f, &ranges, 0);
+            let mut d = short_packet(&keys, 0, &f);
+            c.recv(&mut d, Instant::now());
+            assert!(c.closed.is_none(), "{:?}", c.closed);
+            assert_eq!(c.mtu, if acked { PROBE_DATAGRAM } else { MAX_DATAGRAM }, "acked {acked}");
+            c.write(id, &[], true);
+            let id = c.open_bidi().expect("stream");
+            c.write(id, &vec![2u8; 5000], true);
+            while c.poll_transmit(&mut out, Instant::now()) {
+                assert!(out.len() <= c.mtu, "within the size in use");
+            }
+        }
     }
 
     #[test]
