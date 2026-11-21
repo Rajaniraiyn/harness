@@ -42,11 +42,13 @@
 //! and reports a send timeout on an established connection as `Idle`, not
 //! `Connect`; curl measures `idle` as a speed below 1 byte/s over the period.
 //!
-//! Redirects: curl < 8.13 keeps a custom method on 303 (no `GET` rewrite).
+//! Redirects: every backend applies `policy::redirect` (method rewrite,
+//! hop limit, credentials kept on their origin); curl and Winsock follow
+//! in the core, one request per hop.
 //!
 //! | Policy | Apple | WinHTTP | curl | Android |
 //! |---|---|---|---|---|
-//! | `redirects` | delegate + `policy::redirect` | `MAX_HTTP_AUTOMATIC_REDIRECTS` + policy | `MAXREDIRS` + `POSTREDIR`, auth stripped by curl | `onRedirectReceived` + `redirect` |
+//! | `redirects` | delegate + `policy::redirect` | `MAX_HTTP_AUTOMATIC_REDIRECTS` + policy | core: `policy::next_hop`, a new easy per hop (proxy route decided per hop) | `onRedirectReceived` + `redirect` |
 //! | `decompress` | always on (`decoded: true`) | `DECOMPRESSION` flags | `ACCEPT_ENCODING ""` (`decoded` = a coding this curl build handles) | `HttpEngine` always decodes (`true`); `HttpURLConnection` strips its own headers (`false`) |
 //! | `h3` | `assumesHTTP3Capable`; else native discovery | `HTTP3` flag (Winsock: own QUIC connection per origin) | `HTTP_VERSION_3` (h3 raced with TCP; curl ≥ 7.88, `https` only) | — (`Http3` = QUIC on, native discovery) |
 //! | failed `h3` (penalty in `altsvc`) | `CFNetwork`'s own | any other version: QUIC is dialed per request | another version on a new connection (`HeadInfo::connection`) | `HttpEngine`'s own |

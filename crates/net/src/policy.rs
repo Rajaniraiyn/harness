@@ -70,6 +70,7 @@ impl Default for Redirects {
 /// Outcome of [`redirect`] for one hop.
 #[cfg(any(
     target_vendor = "apple",
+    target_os = "linux",
     feature = "winsock-transport",
     target_os = "android",
     test,
@@ -97,6 +98,7 @@ pub(crate) enum Redirect {
 /// and WinHTTP get the same policy through native options.
 #[cfg(any(
     target_vendor = "apple",
+    target_os = "linux",
     feature = "winsock-transport",
     target_os = "android",
     test,
@@ -132,18 +134,48 @@ pub(crate) fn redirect(
     }
 }
 
-/// Headers removed on a cross-origin redirect.
-#[cfg(not(target_os = "linux"))]
-pub(crate) const CREDENTIAL_HEADERS: [http::HeaderName; 3] = [
+/// Credential headers by name: hidden from `Debug`, never sent to another
+/// origin on a redirect, never indexed by HPACK / QPACK. The API-key names
+/// are the ones model providers use (`x-api-key`: Anthropic, `api-key`:
+/// Azure, `x-goog-api-key`: Google). Any other header joins them
+/// once its value is marked sensitive ([`is_credential`]).
+pub(crate) static CREDENTIAL_HEADERS: [http::HeaderName; 6] = [
     http::header::AUTHORIZATION,
     http::header::COOKIE,
     http::header::PROXY_AUTHORIZATION,
+    http::HeaderName::from_static("x-api-key"),
+    http::HeaderName::from_static("api-key"),
+    http::HeaderName::from_static("x-goog-api-key"),
 ];
+
+/// A credential: a [`CREDENTIAL_HEADERS`] name, or a value the caller
+/// marked sensitive ([`http::HeaderValue::set_sensitive`]).
+#[inline]
+pub(crate) fn is_credential(name: &http::HeaderName, value: &http::HeaderValue) -> bool {
+    value.is_sensitive() || CREDENTIAL_HEADERS.contains(name)
+}
+
+/// Remove every credential header ([`is_credential`]; all values of a name
+/// one of whose values is sensitive).
+#[cfg(any(target_os = "linux", feature = "winsock-transport", target_os = "android"))]
+pub(crate) fn strip_credentials(headers: &mut HeaderMap) {
+    for name in &CREDENTIAL_HEADERS {
+        headers.remove(name);
+    }
+    // Rare (a caller-marked custom header): only then a scan and a list.
+    let marked: Vec<http::HeaderName> = headers
+        .iter()
+        .filter(|(_, v)| v.is_sensitive())
+        .map(|(n, _)| n.clone())
+        .collect();
+    for name in marked {
+        headers.remove(name);
+    }
+}
 
 /// A URL's origin as every backend compares it (RFC 6454): `ws(s)` folded
 /// onto `http(s)`, the default port explicit, the host without IPv6
 /// brackets and compared case-insensitively.
-#[cfg(any(not(target_os = "linux"), test, kani))]
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Origin<'a> {
     /// `https` / `wss`.
@@ -153,7 +185,6 @@ pub(crate) struct Origin<'a> {
     pub port: u16,
 }
 
-#[cfg(any(not(target_os = "linux"), test, kani))]
 impl<'a> Origin<'a> {
     /// `None` without a scheme or a host.
     pub(crate) fn of(uri: &'a Uri) -> Option<Self> {
@@ -168,7 +199,6 @@ impl<'a> Origin<'a> {
     }
 }
 
-#[cfg(any(not(target_os = "linux"), test, kani))]
 impl PartialEq for Origin<'_> {
     fn eq(&self, other: &Self) -> bool {
         self.secure == other.secure
@@ -177,13 +207,13 @@ impl PartialEq for Origin<'_> {
     }
 }
 
-#[cfg(any(not(target_os = "linux"), test, kani))]
 impl Eq for Origin<'_> {}
 
 /// Headers describing a request body, dropped with it when a redirect
 /// rewrites the method to `GET`.
 #[cfg(any(
     target_vendor = "apple",
+    target_os = "linux",
     feature = "winsock-transport",
     target_os = "android"
 ))]
@@ -195,11 +225,9 @@ pub(crate) const BODY_HEADERS: [http::HeaderName; 5] = [
     http::header::CONTENT_LOCATION,
 ];
 
-/// Follow one redirect of `req` (`hops` = redirects already followed) per
-/// [`redirect`]: `Ok(true)` = `req` now targets `location` resolved against
-/// it ([`target`]), with method / body / body headers / credentials
-/// rewritten and `hops` incremented; `Ok(false)` = deliver the response
-/// (not a followable redirect, or no usable `Location`).
+/// Follow one redirect of `req` (`hops` = redirects already followed):
+/// [`next_hop`], then [`Hop::apply`]. `Ok(true)` = `req` is the next hop's
+/// request; `Ok(false)` = deliver the response.
 ///
 /// # Errors
 /// [`NetError::TooManyRedirects`].
@@ -210,39 +238,79 @@ pub(crate) fn follow(
     status: u16,
     location: Option<&str>,
 ) -> Result<bool, NetError> {
-    let Some(next) = location.and_then(|l| target(&req.uri, l)) else {
+    let Some(hop) = next_hop(req, *hops, status, location)? else {
         return Ok(false);
     };
-    let (method, drop_body, strip_credentials) =
-        match redirect(req.redirects, *hops, status, &req.method, &req.uri, &next) {
-            Redirect::Stop => return Ok(false),
-            Redirect::TooMany => return Err(NetError::TooManyRedirects),
-            Redirect::Follow {
-                method,
-                drop_body,
-                strip_credentials,
-            } => (method, drop_body, strip_credentials),
-        };
-    if drop_body {
-        req.body = None;
-        for h in &BODY_HEADERS {
-            req.headers.remove(h);
-        }
-    }
-    if strip_credentials {
-        for h in &CREDENTIAL_HEADERS {
-            req.headers.remove(h);
-        }
-    }
-    req.method = method;
-    req.url = next.to_string();
-    req.uri = next;
-    *hops += 1;
+    hop.apply(req, hops);
     Ok(true)
 }
 
+/// The next request after a `status` response to `req` per [`redirect`]:
+/// `None` = deliver the response (not a followable redirect, or no usable
+/// `Location`, resolved against `req` by [`target`]).
+///
+/// # Errors
+/// [`NetError::TooManyRedirects`].
+#[cfg(any(target_os = "linux", feature = "winsock-transport", target_os = "android"))]
+pub(crate) fn next_hop(
+    req: &crate::platform::Prepared,
+    hops: u32,
+    status: u16,
+    location: Option<&str>,
+) -> Result<Option<Hop>, NetError> {
+    let Some(uri) = location.and_then(|l| target(&req.uri, l)) else {
+        return Ok(None);
+    };
+    match redirect(req.redirects, hops, status, &req.method, &req.uri, &uri) {
+        Redirect::Stop => Ok(None),
+        Redirect::TooMany => Err(NetError::TooManyRedirects),
+        Redirect::Follow {
+            method,
+            drop_body,
+            strip_credentials,
+        } => Ok(Some(Hop {
+            uri,
+            method,
+            drop_body,
+            strip_credentials,
+        })),
+    }
+}
+
+/// A decided redirect ([`next_hop`]), applied once the current hop's
+/// request is done with (its body may still be uploading until then).
+#[cfg(any(target_os = "linux", feature = "winsock-transport", target_os = "android"))]
+#[derive(Debug)]
+pub(crate) struct Hop {
+    uri: Uri,
+    method: http::Method,
+    drop_body: bool,
+    strip_credentials: bool,
+}
+
+#[cfg(any(target_os = "linux", feature = "winsock-transport", target_os = "android"))]
+impl Hop {
+    /// Rewrite `req` into the next hop's request (method, URL, body and
+    /// body headers, credentials) and count the hop.
+    pub(crate) fn apply(self, req: &mut crate::platform::Prepared, hops: &mut u32) {
+        if self.drop_body {
+            req.body = None;
+            for h in &BODY_HEADERS {
+                req.headers.remove(h);
+            }
+        }
+        if self.strip_credentials {
+            strip_credentials(&mut req.headers);
+        }
+        req.method = self.method;
+        req.url = self.uri.to_string();
+        req.uri = self.uri;
+        *hops += 1;
+    }
+}
+
 /// A response's `Location` value, when it is text.
-#[cfg(any(feature = "winsock-transport", target_os = "android"))]
+#[cfg(any(target_os = "linux", feature = "winsock-transport", target_os = "android"))]
 pub(crate) fn location(headers: &HeaderMap) -> Option<&str> {
     headers.get(http::header::LOCATION)?.to_str().ok()
 }
@@ -250,7 +318,12 @@ pub(crate) fn location(headers: &HeaderMap) -> Option<&str> {
 /// The absolute URL a `Location` value points to from `base` (RFC 3986
 /// §5.2, fragment dropped), when its scheme fits `base`'s: `http(s)` for
 /// HTTP, `ws(s)` for a WebSocket upgrade (an `http(s)` target maps onto it).
-#[cfg(any(feature = "winsock-transport", target_os = "android", test))]
+#[cfg(any(
+    target_os = "linux",
+    feature = "winsock-transport",
+    target_os = "android",
+    test
+))]
 pub(crate) fn target(base: &Uri, location: &str) -> Option<Uri> {
     let next = resolve_reference(base, location.trim())?;
     let ws = matches!(base.scheme_str(), Some("ws" | "wss"));
@@ -265,44 +338,74 @@ pub(crate) fn target(base: &Uri, location: &str) -> Option<Uri> {
     Uri::from_parts(parts).ok()
 }
 
-/// RFC 3986 §5.2 resolution of `reference` against `base` (fragment dropped).
-#[cfg(any(feature = "winsock-transport", target_os = "android", test))]
+/// RFC 3986 §5.2.2 (strict) resolution of `reference` against `base`,
+/// fragment dropped; `None` when the result is no URL with an authority.
+#[cfg(any(
+    target_os = "linux",
+    feature = "winsock-transport",
+    target_os = "android",
+    test
+))]
 fn resolve_reference(base: &Uri, reference: &str) -> Option<Uri> {
     let reference = reference.split('#').next().unwrap_or("");
-    if crate::has_scheme(reference) {
-        return reference.parse().ok();
-    }
-    let scheme = base.scheme_str()?;
-    let authority = base.authority()?.as_str();
-    let out = if let Some(rest) = reference.strip_prefix("//") {
-        format!("{scheme}://{rest}")
+    let (scheme, rest, absolute) = match split_scheme(reference) {
+        Some((scheme, rest)) => (scheme, rest, true),
+        None => (base.scheme_str()?, reference, false),
+    };
+    let (authority, rest, relative) = match rest.strip_prefix("//") {
+        Some(r) => {
+            let (authority, rest) = r.split_at(r.find(['/', '?']).unwrap_or(r.len()));
+            (authority, rest, false)
+        }
+        // `g:h`: a scheme without an authority names no HTTP resource.
+        None if absolute => return None,
+        None => (base.authority()?.as_str(), rest, true),
+    };
+    let (path, query) = match rest.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (rest, None),
+    };
+    let (path, query) = if !relative || path.starts_with('/') {
+        (remove_dot_segments(path), query)
+    } else if path.is_empty() {
+        // The base path as written; the base query unless one is given.
+        (base.path().to_owned(), query.or_else(|| base.query()))
     } else {
         let base_path = base.path();
-        let (path, query) = match reference.split_once('?') {
-            Some((p, q)) => (p, Some(q)),
-            None => (reference, None),
-        };
-        let merged = if path.is_empty() {
-            base_path.to_owned()
-        } else if path.starts_with('/') {
-            path.to_owned()
-        } else {
-            let dir = base_path.rfind('/').map_or("/", |i| &base_path[..=i]);
-            format!("{dir}{path}")
-        };
-        let mut s = format!("{scheme}://{authority}{}", remove_dot_segments(&merged));
-        // An empty reference keeps the base query.
-        if let Some(q) = query.or_else(|| if path.is_empty() { base.query() } else { None }) {
-            s.push('?');
-            s.push_str(q);
-        }
-        s
+        let dir = base_path.rfind('/').map_or("/", |i| &base_path[..=i]);
+        (remove_dot_segments(&format!("{dir}{path}")), query)
     };
+    let mut out = format!("{scheme}://{authority}{path}");
+    if let Some(q) = query {
+        out.push('?');
+        out.push_str(q);
+    }
     out.parse().ok()
 }
 
+/// `scheme` and the rest of `reference` when it starts with one (RFC 3986
+/// §3.1: `ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ) ":"`).
+#[cfg(any(
+    target_os = "linux",
+    feature = "winsock-transport",
+    target_os = "android",
+    test
+))]
+fn split_scheme(reference: &str) -> Option<(&str, &str)> {
+    let (scheme, rest) = reference.split_once(':')?;
+    let mut bytes = scheme.bytes();
+    (bytes.next()?.is_ascii_alphabetic()
+        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')))
+    .then_some((scheme, rest))
+}
+
 /// RFC 3986 §5.2.4.
-#[cfg(any(feature = "winsock-transport", target_os = "android", test))]
+#[cfg(any(
+    target_os = "linux",
+    feature = "winsock-transport",
+    target_os = "android",
+    test
+))]
 fn remove_dot_segments(path: &str) -> String {
     let mut out: Vec<&str> = Vec::new();
     let mut segments = path.split('/').peekable();
@@ -394,7 +497,12 @@ impl CustomProxy {
     /// `host` (lowercase, no IPv6 brackets) matches a [`Self::bypass`]
     /// entry: `host`, `*.domain` (any subdomain), `<local>` (single-label
     /// names), `*`.
-    #[cfg(any(feature = "winsock-transport", target_os = "android", test))]
+    #[cfg(any(
+    target_os = "linux",
+    feature = "winsock-transport",
+    target_os = "android",
+    test
+))]
     pub(crate) fn bypasses(&self, host: &str) -> bool {
         self.bypass.iter().any(|p| match &**p {
             "*" => true,
@@ -760,6 +868,71 @@ mod tests {
         assert_eq!(r("").as_deref(), Some("https://a.example/b/c/d?q"));
         assert_eq!(r("http://x.example/").as_deref(), Some("http://x.example/"));
         assert_eq!(r("../../../g").as_deref(), Some("https://a.example/g"));
+    }
+
+    /// RFC 3986 §5.4.1 and §5.4.2, base `http://a/b/c/d;p?q` (fragments are
+    /// dropped: a redirect target never carries one on the wire).
+    #[test]
+    fn rfc3986_reference_examples() {
+        let base = uri("http://a/b/c/d;p?q");
+        let cases = [
+            ("g:h", None), // no authority: no HTTP resource
+            ("g", Some("http://a/b/c/g")),
+            ("./g", Some("http://a/b/c/g")),
+            ("g/", Some("http://a/b/c/g/")),
+            ("/g", Some("http://a/g")),
+            ("//g", Some("http://g/")),
+            ("?y", Some("http://a/b/c/d;p?y")),
+            ("g?y", Some("http://a/b/c/g?y")),
+            ("#s", Some("http://a/b/c/d;p?q")),
+            ("g#s", Some("http://a/b/c/g")),
+            ("g?y#s", Some("http://a/b/c/g?y")),
+            (";x", Some("http://a/b/c/;x")),
+            ("g;x", Some("http://a/b/c/g;x")),
+            ("g;x?y#s", Some("http://a/b/c/g;x?y")),
+            ("", Some("http://a/b/c/d;p?q")),
+            (".", Some("http://a/b/c/")),
+            ("./", Some("http://a/b/c/")),
+            ("..", Some("http://a/b/")),
+            ("../", Some("http://a/b/")),
+            ("../g", Some("http://a/b/g")),
+            ("../..", Some("http://a/")),
+            ("../../", Some("http://a/")),
+            ("../../g", Some("http://a/g")),
+            // Abnormal.
+            ("../../../g", Some("http://a/g")),
+            ("../../../../g", Some("http://a/g")),
+            ("/./g", Some("http://a/g")),
+            ("/../g", Some("http://a/g")),
+            ("g.", Some("http://a/b/c/g.")),
+            (".g", Some("http://a/b/c/.g")),
+            ("g..", Some("http://a/b/c/g..")),
+            ("..g", Some("http://a/b/c/..g")),
+            ("./../g", Some("http://a/b/g")),
+            ("./g/.", Some("http://a/b/c/g/")),
+            ("g/./h", Some("http://a/b/c/g/h")),
+            ("g/../h", Some("http://a/b/c/h")),
+            ("g;x=1/./y", Some("http://a/b/c/g;x=1/y")),
+            ("g;x=1/../y", Some("http://a/b/c/y")),
+            ("g?y/./x", Some("http://a/b/c/g?y/./x")),
+            ("g?y/../x", Some("http://a/b/c/g?y/../x")),
+            ("g#s/./x", Some("http://a/b/c/g")),
+            ("g#s/../x", Some("http://a/b/c/g")),
+            ("http:g", None), // strict: absolute, and without an authority
+            // An absolute or network-path reference is normalized too.
+            ("http://x/a/../b", Some("http://x/b")),
+            ("//x/./c", Some("http://x/c")),
+            // `https:/x` (sent by some servers) is refused, not merged.
+            ("https:/x", None),
+        ];
+        for (reference, want) in cases {
+            let got = resolve_reference(&base, reference).map(|u| u.to_string());
+            assert_eq!(got.as_deref(), want, "{reference:?}");
+        }
+        // An empty or query-only reference keeps the base path as written.
+        let dotted = uri("http://a/b/./c");
+        let r = |s: &str| resolve_reference(&dotted, s).map(|u| u.to_string());
+        assert_eq!(r("?y").as_deref(), Some("http://a/b/./c?y"));
     }
 
     #[test]

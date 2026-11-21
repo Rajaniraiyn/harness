@@ -832,7 +832,12 @@ fn parse_response(
     // SAFETY: HTTP header dictionaries have NSString keys (values checked below).
     let typed: &NSDictionary<NSString, AnyObject> =
         unsafe { &*(std::ptr::from_ref(&*dict).cast()) };
-    let headers = RefCell::new(HeaderMap::with_capacity(typed.count()));
+    // `with_capacity` panics past `http`'s own limit.
+    let cap = typed.count().min(crate::util::MAX_HEAD_FIELDS);
+    let headers = RefCell::new(
+        HeaderMap::try_with_capacity(cap).map_err(|_| crate::util::head_too_large())?,
+    );
+    let overflow = std::cell::Cell::new(false);
     let append = StackBlock::new(|key: NonNull<NSString>, val: NonNull<AnyObject>, _| {
         // SAFETY: Foundation keeps key/value live for this callback.
         let key = unsafe { nn_ref(key) };
@@ -843,10 +848,17 @@ fn parse_response(
             let k = unsafe { key.utf8(pool) };
             // SAFETY: as above.
             let v = unsafe { val.utf8(pool) };
-            try_append_header_bytes(&mut headers.borrow_mut(), k.as_bytes(), v.as_bytes());
+            if try_append_header_bytes(&mut headers.borrow_mut(), k.as_bytes(), v.as_bytes())
+                .is_err()
+            {
+                overflow.set(true);
+            }
         }
     });
     typed.enumerateKeysAndObjectsUsingBlock(&append);
+    if overflow.get() {
+        return Err(crate::util::head_too_large());
+    }
     let status = u16::try_from(http.statusCode()).unwrap_or(0);
     // The negotiated protocol is public only through task metrics, after
     // the body (`did_finish_metrics` → `ChunkSender::set_version`).

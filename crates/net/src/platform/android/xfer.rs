@@ -481,14 +481,15 @@ fn reclaim(ptr: jlong) -> Option<Arc<Session>> {
     (ptr != 0).then(|| unsafe { Arc::from_raw(ptr as *const Session) })
 }
 
-/// Flat `[name, value, …]` Java array → `HeaderMap` (local refs freed as read).
+/// Flat `[name, value, …]` Java array → `HeaderMap` (local refs freed as
+/// read); the inner error is a head over [`crate::util::MAX_HEAD_FIELDS`].
 fn read_headers(
     env: &mut Env<'_>,
     flat: &JObjectArray<'_, JString<'_>>,
-) -> Result<HeaderMap, jni::errors::Error> {
+) -> Result<Result<HeaderMap, NetError>, jni::errors::Error> {
     let mut map = HeaderMap::new();
     if flat.is_null() {
-        return Ok(map);
+        return Ok(Ok(map));
     }
     let n = flat.len(env)?;
     for i in (0..n.saturating_sub(1)).step_by(2) {
@@ -497,9 +498,11 @@ fn read_headers(
         let (k, v) = (name.try_to_string(env)?, value.try_to_string(env)?);
         env.delete_local_ref(name);
         env.delete_local_ref(value);
-        try_append_header_bytes(&mut map, k.as_bytes(), v.as_bytes());
+        if let Err(e) = try_append_header_bytes(&mut map, k.as_bytes(), v.as_bytes()) {
+            return Ok(Err(e));
+        }
     }
-    Ok(map)
+    Ok(Ok(map))
 }
 
 fn opt_string(env: &mut Env<'_>, s: &JString<'_>) -> Result<Option<String>, jni::errors::Error> {
@@ -602,7 +605,13 @@ impl ShimCallbackNativeInterface for ShimCallbackAPI {
         let Some(s) = session_ref(ptr) else {
             return Ok(false);
         };
-        let headers = read_headers(env, &headers)?;
+        let headers = match read_headers(env, &headers)? {
+            Ok(headers) => headers,
+            Err(e) => {
+                s.hooks.on_failure(e);
+                return Ok(false);
+            }
+        };
         let url = url.try_to_string(env)?;
         if let Some(jar) = &s.jar {
             jar.store(env, &url, &headers);
@@ -624,7 +633,13 @@ impl ShimCallbackNativeInterface for ShimCallbackAPI {
         protocol: JString<'l>,
     ) -> Result<(), Self::Error> {
         if let Some(s) = session_ref(ptr) {
-            let headers = read_headers(env, &headers)?;
+            let headers = match read_headers(env, &headers)? {
+                Ok(headers) => headers,
+                Err(e) => {
+                    s.hooks.on_failure(e);
+                    return Ok(());
+                }
+            };
             if let Some(jar) = &s.jar {
                 let url = url.try_to_string(env)?;
                 jar.store(env, &url, &headers);
@@ -1583,7 +1598,7 @@ fn run_hop<'a>(
             .cast_local::<JString<'_>>(val)
             .map_err(|e| jerr(env, e))?;
         match (opt_string(env, &key)?, opt_string(env, &val)?) {
-            (Some(k), Some(v)) => try_append_header_bytes(&mut headers, k.as_bytes(), v.as_bytes()),
+            (Some(k), Some(v)) => try_append_header_bytes(&mut headers, k.as_bytes(), v.as_bytes())?,
             (None, Some(line)) if i == 0 => {
                 version = if line.starts_with("HTTP/1.0") {
                     Some(Version::HTTP_10)

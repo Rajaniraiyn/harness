@@ -15,8 +15,6 @@ pub(crate) mod since {
     pub(crate) const FLOOR: u32 = 0x07_44_00;
     /// `CURLOPT_PREREQFUNCTION` (7.80).
     pub(crate) const PREREQ: u32 = 0x07_50_00;
-    /// `CURLOPT_REDIR_PROTOCOLS_STR` (7.85).
-    pub(crate) const REDIR_PROTOCOLS_STR: u32 = 0x07_55_00;
     /// `curl_ws_*` (7.86, experimental until 8.11).
     pub(crate) const WEBSOCKET: u32 = 0x07_56_00;
     /// `CURL_HTTP_VERSION_3` falls back to TCP (7.88; h3-only before).
@@ -26,8 +24,6 @@ pub(crate) mod since {
     pub(crate) const SHARED_RECV_BUFFER: u32 = 0x08_07_00;
     /// `CURLSSLOPT_EARLYDATA` (8.11).
     pub(crate) const EARLY_DATA: u32 = 0x08_0b_00;
-    /// `CURLFOLLOW_OBEYCODE` (8.13).
-    pub(crate) const FOLLOW_OBEYCODE: u32 = 0x08_0d_00;
 }
 
 /// A `version_num`, displayed as `major.minor.patch`.
@@ -124,12 +120,10 @@ mod tests {
         let table = [
             (since::FLOOR, "7.68.0"),
             (since::PREREQ, "7.80.0"),
-            (since::REDIR_PROTOCOLS_STR, "7.85.0"),
             (since::WEBSOCKET, "7.86.0"),
             (since::H3_FALLBACK, "7.88.0"),
             (since::SHARED_RECV_BUFFER, "8.7.0"),
             (since::EARLY_DATA, "8.11.0"),
-            (since::FOLLOW_OBEYCODE, "8.13.0"),
         ];
         for (num, text) in table {
             assert_eq!(CurlVersion(num).to_string(), text, "{num:#08x}");

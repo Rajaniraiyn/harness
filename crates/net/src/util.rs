@@ -3,10 +3,17 @@
 
 use http::{HeaderMap, HeaderName, HeaderValue};
 
+use crate::error::NetError;
+
 /// Lock `m`. One policy for every lock in the crate: a poisoned lock is
 /// recovered, not propagated. The guarded state is plain data kept valid
 /// between statements, and a panic contained at an OS callback boundary
 /// must not turn every later callback on that object into another panic.
+///
+/// Release builds abort on panic (`panic = "abort"`), so containment and
+/// poison recovery — here and at every `rt::os_callback` boundary — act
+/// in unwinding builds (tests, dev) only; a shipped build must not panic
+/// on any input, which is why every parser below is total.
 pub(crate) fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
@@ -69,30 +76,97 @@ pub(crate) const fn read_len(arrived: usize, room: usize) -> usize {
     if n == 0 { 1 } else { n }
 }
 
-/// Append a raw header; invalid names / values (CTL bytes, empty name) are skipped.
+/// Most fields one response head may carry (names and repeats together).
+/// The OS stacks bound a head by bytes (curl < 8.3 not even that); this
+/// bounds the map built from it, which `http` would grow until it panics
+/// at 32,768 names: an abort, in a release build, chosen by the server.
+pub(crate) const MAX_HEAD_FIELDS: usize = 1024;
+
+/// The error for a head over [`MAX_HEAD_FIELDS`].
+#[cold]
+pub(crate) fn head_too_large() -> NetError {
+    NetError::Protocol(format!("response head over {MAX_HEAD_FIELDS} fields"))
+}
+
+/// Append a raw header; invalid names / values (CTL bytes, empty name) are
+/// skipped.
+///
+/// # Errors
+/// The head is over [`MAX_HEAD_FIELDS`] ([`head_too_large`]).
 #[inline]
-pub(crate) fn try_append_header_bytes(map: &mut HeaderMap, name: &[u8], value: &[u8]) {
-    if let (Ok(n), Ok(v)) = (HeaderName::from_bytes(name), HeaderValue::from_bytes(value)) {
-        map.append(n, v);
+pub(crate) fn try_append_header_bytes(
+    map: &mut HeaderMap,
+    name: &[u8],
+    value: &[u8],
+) -> Result<(), NetError> {
+    let (Ok(n), Ok(v)) = (HeaderName::from_bytes(name), HeaderValue::from_bytes(value)) else {
+        return Ok(());
+    };
+    if map.len() >= MAX_HEAD_FIELDS {
+        return Err(head_too_large());
     }
+    map.try_append(n, v).map(drop).map_err(|_| head_too_large())
 }
 
 /// Parse a single raw `Name: value` header line (optionally CRLF-terminated) into `map`.
 /// Works on bytes — non-UTF-8 (obs-text) values are kept.
+///
+/// # Errors
+/// As [`try_append_header_bytes`].
 #[cfg(any(windows, target_os = "linux", test, kani))]
-pub(crate) fn append_header_line(map: &mut HeaderMap, line: &[u8]) {
+pub(crate) fn append_header_line(map: &mut HeaderMap, line: &[u8]) -> Result<(), NetError> {
     let line = line.strip_suffix(b"\n").unwrap_or(line);
     let line = line.strip_suffix(b"\r").unwrap_or(line);
     let Some(colon) = memchr::memchr(b':', line) else {
-        return;
+        return Ok(());
     };
     let name = &line[..colon];
     let value = line[colon + 1..].trim_ascii();
     // RFC 9112 §5.1: no whitespace between field name and colon.
     if name.is_empty() || name.last().is_some_and(u8::is_ascii_whitespace) {
-        return;
+        return Ok(());
     }
-    try_append_header_bytes(map, name, value);
+    try_append_header_bytes(map, name, value)
+}
+
+/// A header map for `Debug`, credential values
+/// ([`crate::policy::is_credential`]) hidden.
+pub(crate) struct RedactedHeaders<'a>(pub(crate) &'a HeaderMap);
+
+impl std::fmt::Debug for RedactedHeaders<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut map = f.debug_map();
+        for (name, value) in self.0 {
+            if crate::policy::is_credential(name, value) {
+                map.entry(name, &format_args!("<redacted>"));
+            } else {
+                map.entry(name, value);
+            }
+        }
+        map.finish()
+    }
+}
+
+/// A URL for `Debug`, its userinfo (`user:password@`) hidden.
+pub(crate) struct RedactedUrl<'a>(pub(crate) &'a str);
+
+impl std::fmt::Debug for RedactedUrl<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let url = self.0;
+        let start = url.find("://").map_or(0, |i| i + 3);
+        let end = url[start..]
+            .find(['/', '?', '#'])
+            .map_or(url.len(), |i| start + i);
+        match url[start..end].rfind('@') {
+            Some(at) => write!(
+                f,
+                "\"{}<redacted>@{}\"",
+                &url[..start],
+                url[start + at + 1..].escape_debug()
+            ),
+            None => std::fmt::Debug::fmt(url, f),
+        }
+    }
 }
 
 /// Status code from an `HTTP/x[.y] NNN reason` line.
@@ -312,7 +386,7 @@ mod tests {
             b"Set-Cookie: a=1\r\n",
             b"Set-Cookie: b=2\n",
         ] {
-            append_header_line(&mut map, line);
+            append_header_line(&mut map, line).unwrap();
         }
         assert_eq!(map.get("content-type").unwrap(), "text/plain");
         assert_eq!(map.get("x-empty").unwrap(), "");
@@ -321,6 +395,37 @@ mod tests {
         assert_eq!(map.get_all("set-cookie").iter().count(), 2);
         assert!(!map.contains_key("bad"));
         assert_eq!(map.len(), 6);
+    }
+
+    /// A server choosing the head's size gets an error, not an abort: past
+    /// 32,768 distinct names `HeaderMap::append` panics.
+    #[test]
+    fn head_field_cap() {
+        let mut map = HeaderMap::new();
+        let mut err = None;
+        for i in 0..40_000 {
+            if let Err(e) = append_header_line(&mut map, format!("h{i}: v\r\n").as_bytes()) {
+                err = Some(e);
+                break;
+            }
+        }
+        assert!(matches!(err, Some(NetError::Protocol(_))), "{err:?}");
+        assert_eq!(map.len(), super::MAX_HEAD_FIELDS);
+        // Repeats of one name count too.
+        let mut map = HeaderMap::new();
+        let over = (0..=super::MAX_HEAD_FIELDS)
+            .map(|_| super::try_append_header_bytes(&mut map, b"set-cookie", b"a=1"))
+            .filter(Result::is_err)
+            .count();
+        assert_eq!(over, 1);
+    }
+
+    #[test]
+    fn redacted_url() {
+        let f = |u: &str| format!("{:?}", super::RedactedUrl(u));
+        assert_eq!(f("https://u:p@h.example/x@y"), "\"https://<redacted>@h.example/x@y\"");
+        assert_eq!(f("https://h.example/a@b"), "\"https://h.example/a@b\"");
+        assert_eq!(f("/path"), "\"/path\"");
     }
 
     #[test]
@@ -442,7 +547,7 @@ mod verify {
     fn append_header_line_total() {
         let line: [u8; 8] = kani::any();
         let mut map = http::HeaderMap::new();
-        super::append_header_line(&mut map, &line);
+        let _ = super::append_header_line(&mut map, &line);
         assert!(map.len() <= 1);
     }
 }

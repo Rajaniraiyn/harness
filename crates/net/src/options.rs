@@ -135,7 +135,7 @@ pub enum CookiePolicy {
 pub struct ClientOptions {
     pub(crate) base_url: Option<String>,
     pub(crate) user_agent: Option<String>,
-    pub(crate) default_headers: Vec<(String, String)>,
+    pub(crate) default_headers: DefaultHeaders,
     pub(crate) proxy: ProxyOptions,
     pub(crate) use_cookies: bool,
     pub(crate) redirects: Redirects,
@@ -164,12 +164,23 @@ pub struct ClientOptions {
     pub(crate) traffic_stats_tag: Option<i32>,
 }
 
+/// [`ClientOptions::default_header`]s as given. `Debug` shows their names
+/// only: the values are often credentials.
+#[derive(Clone, Default)]
+pub(crate) struct DefaultHeaders(pub(crate) Vec<(String, String)>);
+
+impl std::fmt::Debug for DefaultHeaders {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list().entries(self.0.iter().map(|(name, _)| name)).finish()
+    }
+}
+
 impl Default for ClientOptions {
     fn default() -> Self {
         Self {
             base_url: None,
             user_agent: None,
-            default_headers: Vec::new(),
+            default_headers: DefaultHeaders::default(),
             proxy: ProxyOptions::System,
             use_cookies: true,
             redirects: Redirects::default(),
@@ -212,7 +223,7 @@ impl ClientOptions {
     #[inline]
     #[must_use]
     pub fn default_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
-        self.default_headers.push((name.into(), value.into()));
+        self.default_headers.0.push((name.into(), value.into()));
         self
     }
 

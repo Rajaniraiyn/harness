@@ -35,7 +35,7 @@ use bytes::{Bytes, BytesMut};
 use windows_sys::Win32::Networking::WinHttp as wh;
 
 use super::ffi::{self, Gate, Hinternet};
-use super::{Opened, Origin, Session, open_request};
+use super::{Opened, Session, Strip, open_request};
 use crate::error::NetError;
 use crate::options::ClientOptions;
 use crate::platform::Prepared;
@@ -130,7 +130,7 @@ pub(super) struct WsShared {
     /// Connect + session handles, dropped after both `WinHTTP` handles are gone.
     _session: (ffi::Handle, Arc<Session>),
     /// Strip credentials on upgrade redirects that leave this origin.
-    strip_origin: Option<Origin>,
+    strip: Option<Strip>,
     connect_tx: Done,
     /// The `connect_ws` future went away before completion.
     aborted: AtomicBool,
@@ -197,7 +197,7 @@ pub(super) async fn connect(
     let Opened {
         connect,
         request,
-        strip_origin,
+        strip,
         ..
     } = opened;
 
@@ -207,7 +207,7 @@ pub(super) async fn connect(
         socket: OnceLock::new(),
         max_message: usize::try_from(options.max_ws_message).unwrap_or(usize::MAX),
         _session: (connect, Arc::clone(session)),
-        strip_origin,
+        strip,
         connect_tx,
         aborted: AtomicBool::new(false),
         dropped: AtomicBool::new(false),
@@ -963,10 +963,12 @@ fn dispatch(shared: &Arc<WsShared>, h: Hinternet, status: u32, info: *mut c_void
         }
         wh::WINHTTP_CALLBACK_STATUS_REQUEST_ERROR => shared.on_error(h, info),
         wh::WINHTTP_CALLBACK_STATUS_REDIRECT => {
-            if let Some(origin) = &shared.strip_origin {
+            if let Some(strip) = &shared.strip {
                 // SAFETY: REDIRECT passes the new URL (`len` UTF-16 units).
                 let next = unsafe { ffi::redirect_target(info.cast(), len) };
-                origin.on_redirect(&shared.upgrade, next.as_ref());
+                if let Err(err) = strip.on_redirect(&shared.upgrade, next.as_ref()) {
+                    shared.fail_upgrade(err);
+                }
             }
         }
         _ => {}

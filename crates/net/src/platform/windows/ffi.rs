@@ -562,25 +562,35 @@ pub(super) fn set_timeouts(
     Ok(())
 }
 
-/// Remove `Authorization` / `Cookie` / `Proxy-Authorization` from a request
-/// (`REPLACE` with an empty value deletes the header).
-pub(super) fn remove_credential_headers(request: Hinternet) {
-    const NAMES: [&[u16]; 3] = [
-        &ascii_wide(b"Authorization:\0"),
-        &ascii_wide(b"Cookie:\0"),
-        &ascii_wide(b"Proxy-Authorization:\0"),
-    ];
-    for name in NAMES {
-        // SAFETY: NUL-terminated literal; absent headers are a no-op error.
-        unsafe {
+/// Remove the headers `names` from a request (`REPLACE` with no value
+/// deletes one; an absent one is fine).
+///
+/// # Errors
+/// Any other failure: the header may still be sent.
+#[cfg(not(feature = "winsock-transport"))]
+pub(super) fn remove_headers<'a>(
+    request: Hinternet,
+    names: impl Iterator<Item = &'a http::HeaderName>,
+) -> Result<(), NetError> {
+    let mut wide = Vec::new();
+    for name in names {
+        wide.clear();
+        wide.extend(name.as_str().bytes().map(u16::from));
+        wide.extend([u16::from(b':'), 0]);
+        // SAFETY: NUL-terminated name.
+        let ok = unsafe {
             wh::WinHttpAddRequestHeaders(
                 request,
-                name.as_ptr(),
+                wide.as_ptr(),
                 u32::MAX,
                 wh::WINHTTP_ADDREQ_FLAG_REPLACE,
             )
         };
+        if ok == FALSE && last_code() != wh::ERROR_WINHTTP_HEADER_NOT_FOUND {
+            return Err(last_error("WinHttpAddRequestHeaders"));
+        }
     }
+    Ok(())
 }
 
 // —— Newer-build entry points, resolved at runtime ——
@@ -928,7 +938,7 @@ pub(super) fn query_status(request: Hinternet) -> Result<StatusCode, NetError> {
 /// All response headers as raw bytes.
 pub(super) fn query_headers(request: Hinternet) -> Result<HeaderMap, NetError> {
     match query_headers_ex(request) {
-        Some(map) => Ok(map),
+        Some(map) => map,
         None => query_headers_raw(request),
     }
 }
@@ -936,7 +946,8 @@ pub(super) fn query_headers(request: Hinternet) -> Result<HeaderMap, NetError> {
 /// Scratch for `WinHttpQueryHeadersEx`: covers typical responses in one call.
 const HEADER_SCRATCH_WORDS: usize = 4096 / size_of::<usize>();
 
-fn query_headers_ex(request: Hinternet) -> Option<HeaderMap> {
+/// `None` = the extended query is unavailable: use the classic one.
+fn query_headers_ex(request: Hinternet) -> Option<Result<HeaderMap, NetError>> {
     let query = ex_api().query_headers?;
     let mut stack = [MaybeUninit::<usize>::uninit(); HEADER_SCRATCH_WORDS];
     let mut heap: Vec<MaybeUninit<usize>> = Vec::new();
@@ -968,9 +979,14 @@ fn query_headers_ex(request: Hinternet) -> Option<HeaderMap> {
         };
         match rc {
             0 => {
-                let mut map = HeaderMap::with_capacity(count as usize);
+                // Capacity from the native count, within the field cap
+                // (`with_capacity` panics past `http`'s own limit).
+                let cap = (count as usize).min(crate::util::MAX_HEAD_FIELDS);
+                let Ok(mut map) = HeaderMap::try_with_capacity(cap) else {
+                    return Some(Err(crate::util::head_too_large()));
+                };
                 if count == 0 {
-                    return Some(map);
+                    return Some(Ok(map));
                 }
                 // SAFETY: WinHTTP wrote `count` entries into `buf` (alive here).
                 let entries = unsafe { std::slice::from_raw_parts(headers, count as usize) };
@@ -983,9 +999,11 @@ fn query_headers_ex(request: Hinternet) -> Option<HeaderMap> {
                     let name = unsafe { CStr::from_ptr(name.cast()) };
                     // SAFETY: as above.
                     let value = unsafe { CStr::from_ptr(value.cast()) };
-                    try_append_header_bytes(&mut map, name.to_bytes(), value.to_bytes());
+                    if let Err(e) = try_append_header_bytes(&mut map, name.to_bytes(), value.to_bytes()) {
+                        return Some(Err(e));
+                    }
                 }
-                return Some(map);
+                return Some(Ok(map));
             }
             ERROR_INSUFFICIENT_BUFFER if heap.len() * size_of::<usize>() < len as usize => {
                 heap = vec![MaybeUninit::uninit(); (len as usize).div_ceil(size_of::<usize>())];
@@ -1032,7 +1050,7 @@ fn query_headers_raw(request: Hinternet) -> Result<HeaderMap, NetError> {
     let mut map = HeaderMap::new();
     // First line is the status line.
     for line in text.split("\r\n").skip(1) {
-        append_header_line(&mut map, line.as_bytes());
+        append_header_line(&mut map, line.as_bytes())?;
     }
     Ok(map)
 }

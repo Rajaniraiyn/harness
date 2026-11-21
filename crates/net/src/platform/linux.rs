@@ -6,6 +6,12 @@
 //! sleeps in `curl_multi_poll` until curl's timer, a socket event or a
 //! wakeup. It polls upgraded `WebSockets` as extra file descriptors.
 //!
+//! Redirects are followed here, not by curl: each hop is a new easy built
+//! from the policy's next request, so credentials stay on their origin on
+//! every curl version (curl strips only `Authorization` / `Cookie`, and
+//! below 7.83 not on a port or scheme change: CVE-2022-27776), and the
+//! proxy route is decided per hop.
+//!
 //! Floor: libcurl 7.68 (`curl_multi_poll` 7.66, `curl_multi_wakeup` 7.68);
 //! an older library is [`NetError::Unsupported`]. Newer features are gated
 //! by version in [`since`]; `WebSockets` also need a build with `ws`.
@@ -29,7 +35,7 @@ use super::curl_gate::{
 use super::{Prepared, millis};
 use crate::error::{NetError, TimeoutPhase};
 use crate::options::{ClientOptions, HttpVersionPref};
-use crate::policy::{ProxyOptions, ProxyScheme, ProxyUrl};
+use crate::policy::{self, ProxyOptions, ProxyScheme, ProxyUrl};
 use crate::reactor::{BodyControl, ChunkSender, Connection, HeadInfo, Pushed};
 use crate::response::Head;
 use crate::util::{append_header_line, has_token, list, oneshot, parse_status_line};
@@ -94,7 +100,6 @@ const CURLOPT_ACCEPT_ENCODING: StrOpt = StrOpt(10102);
 const CURLOPT_PRIVATE: PtrOpt = PtrOpt(10103);
 const CURLOPT_NOPROXY: StrOpt = StrOpt(10177);
 const CURLOPT_PREREQDATA: PtrOpt = PtrOpt(10313);
-const CURLOPT_REDIR_PROTOCOLS_STR: StrOpt = StrOpt(10319);
 const CURLOPT_LOW_SPEED_LIMIT: LongOpt = LongOpt(19);
 const CURLOPT_LOW_SPEED_TIME: LongOpt = LongOpt(20);
 const CURLOPT_CONNECTTIMEOUT_MS: LongOpt = LongOpt(156);
@@ -105,17 +110,13 @@ const CURLOPT_POSTFIELDSIZE_LARGE: OffOpt = OffOpt(30120);
 const CURLOPT_NOBODY: LongOpt = LongOpt(44);
 const CURLOPT_BUFFERSIZE: LongOpt = LongOpt(98);
 const CURLOPT_POST: LongOpt = LongOpt(47);
-const CURLOPT_FOLLOWLOCATION: LongOpt = LongOpt(52);
 const CURLOPT_SSL_VERIFYPEER: LongOpt = LongOpt(64);
-const CURLOPT_MAXREDIRS: LongOpt = LongOpt(68);
 const CURLOPT_FORBID_REUSE: LongOpt = LongOpt(75);
 const CURLOPT_SSL_VERIFYHOST: LongOpt = LongOpt(81);
 const CURLOPT_HTTP_VERSION: LongOpt = LongOpt(84);
 const CURLOPT_NOSIGNAL: LongOpt = LongOpt(99);
 const CURLOPT_CONNECT_ONLY: LongOpt = LongOpt(141);
-const CURLOPT_POSTREDIR: LongOpt = LongOpt(161);
 /// Deprecated by `REDIR_PROTOCOLS_STR` (7.85); only used below that.
-const CURLOPT_REDIR_PROTOCOLS: LongOpt = LongOpt(182);
 const CURLOPT_TCP_KEEPALIVE: LongOpt = LongOpt(213);
 const CURLOPT_TCP_KEEPIDLE: LongOpt = LongOpt(214);
 const CURLOPT_TCP_KEEPINTVL: LongOpt = LongOpt(215);
@@ -123,10 +124,8 @@ const CURLOPT_PIPEWAIT: LongOpt = LongOpt(237);
 const CURLOPT_SUPPRESS_CONNECT_HEADERS: LongOpt = LongOpt(265);
 const CURLOPT_SSL_OPTIONS: LongOpt = LongOpt(216);
 
-const CURLINFO_EFFECTIVE_URL: c_int = 0x10_0000 + 1;
 const CURLINFO_PRIVATE: c_int = 0x10_0000 + 21;
 const CURLINFO_RESPONSE_CODE: c_int = 0x20_0000 + 2;
-const CURLINFO_REDIRECT_COUNT: c_int = 0x20_0000 + 20;
 /// Connections opened for the transfer (0 = it reused a pooled one).
 const CURLINFO_NUM_CONNECTS: c_int = 0x20_0000 + 26;
 /// Local address of the transfer's connection, as text.
@@ -145,15 +144,9 @@ const CURL_VERSION_LIBZ: c_int = 1 << 3;
 const CURL_VERSION_HTTPS_PROXY: c_int = 1 << 21;
 const CURL_VERSION_BROTLI: c_int = 1 << 23;
 const CURL_VERSION_ZSTD: c_int = 1 << 26;
-/// `FOLLOWLOCATION = CURLFOLLOW_OBEYCODE` (curl ≥ 8.13): custom methods switch per RFC on 301–303.
-const CURLFOLLOW_OBEYCODE: c_long = 2;
 const CURLSSLOPT_EARLYDATA: c_long = 1 << 6;
 const CURL_ERROR_SIZE: usize = 256;
 const CURL_PREREQFUNC_OK: c_int = 0;
-const CURL_REDIR_POST_301: c_long = 1;
-const CURL_REDIR_POST_302: c_long = 2;
-const CURLPROTO_HTTP: c_long = 1 << 0;
-const CURLPROTO_HTTPS: c_long = 1 << 1;
 const CURL_WRITEFUNC_PAUSE: usize = 0x1000_0001;
 const CURLPAUSE_CONT: c_int = 0;
 const CURLMOPT_MAX_HOST_CONNECTIONS: c_int = 7;
@@ -551,11 +544,8 @@ impl Easy {
         }
     }
 
-    fn set_url(&self, mut url: String) -> Result<(), NetError> {
-        url.push('\0');
-        let url = CStr::from_bytes_with_nul(url.as_bytes())
-            .map_err(|_| NetError::Invalid("url contains NUL".into()))?;
-        self.str(CURLOPT_URL, url)
+    fn set_url(&self, url: &str) -> Result<(), NetError> {
+        self.str(CURLOPT_URL, &cstring(url, "url")?)
     }
 
     /// # Safety
@@ -625,37 +615,6 @@ impl Easy {
         }
     }
 
-    /// Native redirect following (`redirects.follows()`).
-    fn follow(&self, redirects: crate::Redirects, method: &http::Method) -> Result<(), NetError> {
-        let custom = !matches!(
-            *method,
-            http::Method::GET | http::Method::HEAD | http::Method::POST
-        );
-        // GET / HEAD / POST: curl's defaults are the policy (301/302 POST
-        // → GET, 303 → GET or HEAD, 307/308 keep), and Authorization /
-        // Cookie are not sent to another origin.
-        // Custom methods carry their body, even an empty one, as
-        // POSTFIELDS (curl's POST state): keep it on 301/302 as the policy
-        // does; OBEYCODE (≥ 8.13) turns them into GET on 303. Older curl
-        // keeps the method on 303.
-        let obey = custom && self.api.version_num >= since::FOLLOW_OBEYCODE;
-        self.long(
-            CURLOPT_FOLLOWLOCATION,
-            if obey { CURLFOLLOW_OBEYCODE } else { 1 },
-        )?;
-        if custom {
-            self.long(CURLOPT_POSTREDIR, CURL_REDIR_POST_301 | CURL_REDIR_POST_302)?;
-        }
-        self.long(CURLOPT_MAXREDIRS, c_long::from(redirects.max))?;
-        // Never follow to FTP(S) (curl's default redirect set).
-        if self.api.version_num >= since::REDIR_PROTOCOLS_STR {
-            self.str(CURLOPT_REDIR_PROTOCOLS_STR, c"http,https")?;
-        } else {
-            self.long(CURLOPT_REDIR_PROTOCOLS, CURLPROTO_HTTP | CURLPROTO_HTTPS)?;
-        }
-        Ok(())
-    }
-
     fn info_long(&self, info: c_int) -> c_long {
         let mut v: c_long = 0;
         // SAFETY: CURLINFO_LONG query writes one `long`.
@@ -668,21 +627,6 @@ impl Easy {
         // SAFETY: CURLINFO_ACTIVESOCKET writes one `curl_socket_t` (int on Linux).
         let rc = unsafe { (self.api.easy_getinfo)(self.raw(), CURLINFO_ACTIVESOCKET, &raw mut s) };
         (rc == CURLE_OK && s >= 0).then_some(s)
-    }
-
-    /// `CURLINFO_EFFECTIVE_URL` after followed redirects (`None` = none followed).
-    fn redirected_url(&self) -> Option<http::Uri> {
-        if self.info_long(CURLINFO_REDIRECT_COUNT) <= 0 {
-            return None;
-        }
-        let mut p: *const c_char = ptr::null();
-        // SAFETY: CURLINFO_STRING query writes one `char *` owned by the easy.
-        let rc = unsafe { (self.api.easy_getinfo)(self.raw(), CURLINFO_EFFECTIVE_URL, &raw mut p) };
-        if rc != CURLE_OK || p.is_null() {
-            return None;
-        }
-        // SAFETY: non-null, NUL-terminated, valid until the next call on this easy.
-        unsafe { CStr::from_ptr(p) }.to_str().ok()?.parse().ok()
     }
 
     /// Whether the transfer opened its connection or reused a pooled one. A
@@ -715,40 +659,28 @@ impl Easy {
         match proxy {
             // Explicit configuration: `*_proxy` / `no_proxy` env never apply
             // (curl reads them only while PROXY / NOPROXY are unset).
+            // The route is decided here, per hop (redirects are followed by
+            // the core), with the one bypass matcher every backend uses:
+            // curl's NOPROXY has no `<local>` and matches a bare host's
+            // subdomains too.
             ProxyOptions::Custom(c) => {
-                let Some(p) = c.for_target(target) else {
-                    // None for this scheme: direct (a build without proxy
-                    // support reads no proxy environment either).
+                let host = target
+                    .host()
+                    .map_or_else(String::new, |h| crate::util::unbracket(h).to_ascii_lowercase());
+                let Some(p) = c.for_target(target).filter(|_| !c.bypasses(&host)) else {
+                    // Direct (a build without proxy support reads no proxy
+                    // environment either).
                     return self.str_if_built(CURLOPT_PROXY, c"");
                 };
                 let url = format!("{}://{p}", proxy_scheme(self.api, p)?);
                 self.str(CURLOPT_PROXY, &cstring(&url, "proxy")?)?;
-                // Always set: an empty string suppresses the no_proxy environment.
-                self.str(
-                    CURLOPT_NOPROXY,
-                    &cstring(&curl_bypass(&c.bypass), "proxy bypass")?,
-                )
+                // Empty: no `no_proxy` environment either.
+                self.str(CURLOPT_NOPROXY, c"")
             }
             ProxyOptions::None => self.str_if_built(CURLOPT_PROXY, c""),
             _ => Ok(()), // System: curl honours *_proxy env vars
         }
     }
-}
-
-fn curl_bypass(patterns: &[Box<str>]) -> String {
-    // libcurl recognises the wildcard only as the entire option value.
-    if patterns.iter().any(|p| &**p == "*") {
-        return "*".into();
-    }
-    let mut list = String::new();
-    // curl uses .domain for domain matching and has no <local> equivalent.
-    for (i, pat) in patterns.iter().filter(|p| &***p != "<local>").enumerate() {
-        if i != 0 {
-            list.push(',');
-        }
-        list.push_str(pat.strip_prefix('*').unwrap_or(pat));
-    }
-    list
 }
 
 /// Scheme curl uses to reach an explicit proxy: `https` = TLS to the proxy
@@ -952,14 +884,22 @@ struct Transfer {
     easy: Easy,
     id: usize,
     req_headers: SList,
-    /// `CURLOPT_POSTFIELDS` points into this (not copied by curl).
-    req_body: Option<Bytes>,
+    /// This hop's request; `CURLOPT_POSTFIELDS` points into its body (not
+    /// copied by curl). Kept for the next hop of a redirect.
+    req: Prepared,
+    /// Redirects followed before this hop.
+    hops: u32,
+    /// The redirect this hop's response decided ([`policy::next_hop`]): its
+    /// body is read off, and the next hop starts once curl is done.
+    next: Option<policy::Hop>,
     tx: ChunkSender,
     /// Final head not delivered yet.
     head_pending: bool,
+    /// Head bytes seen so far (all blocks, 1xx included): [`MAX_HEAD_BYTES`];
+    /// then the bytes read off a redirect's body.
+    head_bytes: usize,
     resp_headers: HeaderMap,
     status: Option<u16>,
-    redirects: crate::Redirects,
     /// `CURLOPT_ACCEPT_ENCODING` set: curl decodes the codings it knows.
     decompress: bool,
     /// Whether `write_cb` takes body bytes.
@@ -1035,12 +975,13 @@ impl Transfer {
         if !std::mem::take(&mut self.head_pending) {
             return;
         }
-        let code = self
-            .status
-            .unwrap_or_else(|| self.easy.info_long(CURLINFO_RESPONSE_CODE) as u16);
+        // A `long`: past `u16` is no status (`Head::new` rejects 0).
+        let code = self.status.unwrap_or_else(|| {
+            u16::try_from(self.easy.info_long(CURLINFO_RESPONSE_CODE)).unwrap_or(0)
+        });
         let headers = std::mem::take(&mut self.resp_headers);
         let info = HeadInfo {
-            url: self.easy.redirected_url(),
+            url: (self.hops > 0).then(|| self.req.uri.clone()),
             decoded: self.decompress && curl_decodes(self.easy.api, &headers),
             connection: self.easy.connection(),
         };
@@ -1062,14 +1003,38 @@ impl Transfer {
         map_code(code, msg, errno, phase)
     }
 
-    fn finish(&mut self, result: CurlCode) {
+    /// The easy is off the multi: deliver the outcome, or hand back the
+    /// next hop of a redirect (whatever ended its read-off body).
+    fn finish(mut self, result: CurlCode) -> Option<NextHop> {
+        if let Some(next) = self.next.take()
+            && !self.tx.is_closed()
+        {
+            let Self {
+                easy,
+                mut req,
+                mut hops,
+                tx,
+                ..
+            } = self;
+            drop(easy); // before the buffers it points at
+            next.apply(&mut req, &mut hops);
+            return Some(NextHop { req, hops, tx });
+        }
         if result == CURLE_OK {
             self.finalize_head();
             self.tx.close();
         } else if !self.tx.is_closed() {
             self.tx.fail(self.error(result));
         }
+        None
     }
+}
+
+/// A redirect's next request, for the same consumer ([`Transfer::finish`]).
+struct NextHop {
+    req: Prepared,
+    hops: u32,
+    tx: ChunkSender,
 }
 
 /// Heap transfer whose address curl holds (WRITEDATA / HEADERDATA); freed on drop.
@@ -1090,6 +1055,15 @@ impl TransferBox {
         // SAFETY: unique owner; caller excludes callback aliasing.
         unsafe { self.0.as_mut() }
     }
+
+    /// The transfer itself, once its easy is off the multi (no callback
+    /// can reach it any more).
+    fn into_inner(self) -> Transfer {
+        let raw = self.0;
+        std::mem::forget(self);
+        // SAFETY: allocated by `Box::leak` in `new`; ownership moves out once.
+        *unsafe { Box::from_raw(raw.as_ptr()) }
+    }
 }
 
 impl Drop for TransferBox {
@@ -1099,16 +1073,13 @@ impl Drop for TransferBox {
     }
 }
 
-/// Is this header block the final response (not 1xx / a redirect curl follows)?
-fn is_final_block(code: u16, headers: &HeaderMap, redirects: crate::Redirects) -> bool {
-    if code < 200 {
-        return false;
-    }
-    !(redirects.follows()
-        && (300..400).contains(&code)
-        && code != 304
-        && headers.contains_key(http::header::LOCATION))
-}
+/// Most bytes one hop's head may take (all its blocks): Chromium's bound.
+/// curl < 8.3 has none of its own (CVE-2023-38039); 8.3+ allows 300 KB.
+const MAX_HEAD_BYTES: usize = 256 * 1024;
+
+/// Most body bytes read off a redirect to keep its connection; past them
+/// the connection is dropped instead (the next hop starts either way).
+const MAX_REDIRECT_BODY: usize = 64 * 1024;
 
 /// # Safety
 /// curl callback: `userdata` is the `Transfer` registered as WRITEDATA.
@@ -1132,6 +1103,15 @@ unsafe extern "C" fn write_cb(
 }
 
 fn write(t: &mut Transfer, data: &[u8], total: usize) -> usize {
+    if t.next.is_some() {
+        // A redirect's body: read off, never delivered.
+        t.head_bytes = t.head_bytes.saturating_add(total);
+        return if t.head_bytes > MAX_HEAD_BYTES + MAX_REDIRECT_BODY {
+            0
+        } else {
+            total
+        };
+    }
     t.finalize_head();
     if t.intake != Intake::Open {
         // curl delivers these bytes again once unpaused.
@@ -1164,29 +1144,41 @@ unsafe extern "C" fn header_cb(
     }
     // SAFETY: curl passes `total` readable bytes.
     let line = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), total) };
-    // The final head wakes the consumer; a panic aborts the transfer (0).
-    rt::os_callback(|| header(t, line)).map_or(0, |()| total)
+    // The final head wakes the consumer; a failed head or a panic aborts
+    // the transfer (0).
+    let ok = rt::os_callback(|| {
+        header(t, line).map_err(|e| t.tx.fail(e)).is_ok()
+    });
+    if ok == Some(true) { total } else { 0 }
 }
 
-fn header(t: &mut Transfer, line: &[u8]) {
+/// One head line: a status line, a field, or the blank line ending a
+/// block, where a final block is delivered or decides a redirect (followed
+/// here, never by curl: one policy, and credentials stay on their origin).
+fn header(t: &mut Transfer, line: &[u8]) -> Result<(), NetError> {
+    t.head_bytes = t.head_bytes.saturating_add(line.len());
+    if t.head_bytes > MAX_HEAD_BYTES {
+        return Err(NetError::Protocol(format!(
+            "response head over {MAX_HEAD_BYTES} bytes"
+        )));
+    }
     if line == b"\r\n" || line == b"\n" {
-        match t.status {
-            Some(c) if is_final_block(c, &t.resp_headers, t.redirects) => t.finalize_head(),
-            // curl follows this redirect: the next hop connects anew.
-            Some(300..) => {
-                if let Some(up) = &mut t.connected {
-                    *up = false;
-                }
+        // 1xx blocks are interim: another follows.
+        if let Some(code @ 200..) = t.status {
+            let location = policy::location(&t.resp_headers);
+            match policy::next_hop(&t.req, t.hops, code, location)? {
+                Some(next) => t.next = Some(next),
+                None => t.finalize_head(),
             }
-            _ => {}
         }
     } else if let Some(code) = parse_status_line(line) {
-        // New response (1xx, redirect hop, final) — start over.
+        // A new block (after a 1xx): start over.
         t.status = Some(code);
         t.resp_headers.clear();
     } else {
-        append_header_line(&mut t.resp_headers, line);
+        append_header_line(&mut t.resp_headers, line)?;
     }
+    Ok(())
 }
 
 /// # Safety
@@ -1523,6 +1515,8 @@ impl Shares {
 
 struct Reactor {
     api: &'static Api,
+    /// For the next hop of a redirect ([`transfer`]).
+    options: Arc<ClientOptions>,
     multi: RawMulti,
     shares: Shares,
     handle: Arc<Handle>,
@@ -1593,23 +1587,7 @@ impl Reactor {
     fn command(&mut self, cmd: Cmd) {
         match cmd {
             Cmd::Shutdown => self.closing = true,
-            Cmd::Start(mut tb) => {
-                // SAFETY: not yet on the multi → no callbacks can alias.
-                let t = unsafe { tb.get() };
-                // A cancellation posted before Start may already have been consumed.
-                if t.tx.is_closed() {
-                    return;
-                }
-                t.easy.attach_share(self.shares.get(t.jar));
-                let (id, easy) = (t.id, t.easy.raw());
-                // SAFETY: valid easy + multi, reactor thread.
-                let rc = unsafe { (self.api.multi_add)(self.multi, easy) };
-                if rc == 0 {
-                    self.http.insert(id, tb);
-                } else {
-                    t.tx.fail(NetError::io(format!("curl_multi_add_handle failed ({rc})")));
-                }
-            }
+            Cmd::Start(tb) => self.add(tb),
             Cmd::Flow(id) => {
                 if let Some(tb) = self.http.get_mut(&id) {
                     // SAFETY: outside curl callbacks; reference dropped before easy_pause.
@@ -1627,9 +1605,9 @@ impl Reactor {
             Cmd::Cancel(id) => {
                 if let Some(mut tb) = self.http.remove(&id) {
                     // SAFETY: outside curl callbacks.
-                    let t = unsafe { tb.get() };
-                    self.remove(t.easy.raw());
-                    t.finish(CURLE_ABORTED_BY_CALLBACK);
+                    self.remove(unsafe { tb.get() }.easy.raw());
+                    // A cancelled consumer is closed: no next hop.
+                    let _ = tb.into_inner().finish(CURLE_ABORTED_BY_CALLBACK);
                 }
             }
             Cmd::WsConnect(ws) => {
@@ -1699,6 +1677,36 @@ impl Reactor {
         }
     }
 
+    /// Put a transfer on the multi.
+    fn add(&mut self, mut tb: TransferBox) {
+        // SAFETY: not yet on the multi → no callbacks can alias.
+        let t = unsafe { tb.get() };
+        // A cancellation posted before Start may already have been consumed.
+        if t.tx.is_closed() {
+            return;
+        }
+        t.easy.attach_share(self.shares.get(t.jar));
+        let (id, easy) = (t.id, t.easy.raw());
+        // SAFETY: valid easy + multi, reactor thread.
+        let rc = unsafe { (self.api.multi_add)(self.multi, easy) };
+        if rc == 0 {
+            self.http.insert(id, tb);
+        } else {
+            t.tx.fail(NetError::io(format!("curl_multi_add_handle failed ({rc})")));
+        }
+    }
+
+    /// Start a redirect's next hop under the same id (cancellation and
+    /// flow control keep addressing it).
+    fn follow(&mut self, id: usize, next: NextHop) {
+        let NextHop { req, hops, tx } = next;
+        let fail = tx.clone();
+        match transfer(self.api, &self.options, id, req, hops, tx) {
+            Ok(tb) => self.add(tb),
+            Err(e) => fail.fail(e),
+        }
+    }
+
     fn remove(&self, easy: RawEasy) {
         // SAFETY: easy was added to this multi; removing twice is harmless.
         let _ = unsafe { (self.api.multi_remove)(self.multi, easy) };
@@ -1723,10 +1731,12 @@ impl Reactor {
             // SAFETY: CURLINFO_PRIVATE writes one pointer (we stored the id).
             let _ = unsafe { (self.api.easy_getinfo)(easy, CURLINFO_PRIVATE, &raw mut id) };
             let id = id as usize;
-            if let Some(mut tb) = self.http.remove(&id) {
+            if let Some(tb) = self.http.remove(&id) {
                 self.remove(easy);
-                // SAFETY: removed from multi → no callbacks.
-                unsafe { tb.get() }.finish(result);
+                // Removed from the multi → no callbacks.
+                if let Some(next) = tb.into_inner().finish(result) {
+                    self.follow(id, next);
+                }
             } else if self
                 .ws
                 .get(&id)
@@ -1811,10 +1821,13 @@ impl Reactor {
         *self.handle.wake() = None;
         for (_, mut tb) in self.http.drain() {
             // SAFETY: reactor thread, outside callbacks.
-            let t = unsafe { tb.get() };
+            let easy = unsafe { tb.get() }.easy.raw();
             // SAFETY: valid easy + multi.
-            let _ = unsafe { (self.api.multi_remove)(self.multi, t.easy.raw()) };
-            t.finish(CURLE_ABORTED_BY_CALLBACK);
+            let _ = unsafe { (self.api.multi_remove)(self.multi, easy) };
+            // The client is gone: a pending redirect ends here too.
+            if let Some(next) = tb.into_inner().finish(CURLE_ABORTED_BY_CALLBACK) {
+                next.tx.fail(NetError::Cancelled);
+            }
         }
         for (_, mut ws) in self.ws.drain() {
             // SAFETY: valid easy + multi (no-op if already removed).
@@ -1887,6 +1900,7 @@ impl PlatformClient {
         });
         let reactor = SendReactor(Reactor {
             api,
+            options: Arc::clone(&self.options),
             multi: multi.as_ptr(),
             shares,
             handle: Arc::clone(&handle),
@@ -1917,134 +1931,12 @@ impl PlatformClient {
             id,
             handle: Arc::clone(&handle),
         }));
-        handle.post(Cmd::Start(self.transfer(curl()?, id, req, tx)?))
-    }
-
-    fn transfer(
-        &self,
-        api: &'static Api,
-        id: usize,
-        mut req: Prepared,
-        tx: ChunkSender,
-    ) -> Result<TransferBox, NetError> {
-        let mut req_headers = SList::from_headers(api, &req.headers)?;
-        let body_len = req.body.as_ref().map_or(0, Bytes::len);
-        if body_len > EXPECT_THRESHOLD && !req.headers.contains_key(http::header::EXPECT) {
-            // The body is already in memory and no other OS stack sends
-            // `Expect`: skip the 100-continue round trip (or 1 s stall).
-            req_headers.append(c"Expect:")?;
-        }
-        let mut tb = TransferBox::new(Transfer {
-            easy: Easy::new(api)?,
-            id,
-            req_headers,
-            req_body: req.body.take(),
-            tx,
-            head_pending: true,
-            resp_headers: HeaderMap::new(),
-            status: None,
-            redirects: req.redirects,
-            decompress: req.decompress,
-            intake: Intake::Open,
-            connected: (api.version_num >= since::PREREQ).then_some(false),
-            jar: Jar::of(&req),
-            errbuf: ErrBuf::new(),
-        });
-        let raw = tb.0.as_ptr();
-        // SAFETY: freshly created, not on any multi → no callback aliasing.
-        let t = unsafe { tb.get() };
-        let e = &t.easy;
-        e.set_url(std::mem::take(&mut req.url))?;
-        // SAFETY: id smuggled as an opaque pointer value; never dereferenced.
-        unsafe { e.ptr(CURLOPT_PRIVATE, id as *const c_void) }?;
-        // SAFETY: writable `CURL_ERROR_SIZE` block owned by the transfer, freed after the easy.
-        unsafe { e.ptr(CURLOPT_ERRORBUFFER, t.errbuf.as_mut_ptr().cast()) }?;
-        e.data_callback(CURLOPT_WRITEFUNCTION, write_cb)?;
-        e.data_callback(CURLOPT_HEADERFUNCTION, header_cb)?;
-        // SAFETY: the transfer box outlives the easy (easy is its first field).
-        unsafe { e.ptr(CURLOPT_WRITEDATA, raw.cast()) }?;
-        // SAFETY: as above.
-        unsafe { e.ptr(CURLOPT_HEADERDATA, raw.cast()) }?;
-        if t.connected.is_some() {
-            e.prereq_callback(prereq_cb)?;
-            // SAFETY: as above.
-            unsafe { e.ptr(CURLOPT_PREREQDATA, raw.cast()) }?;
-        }
-        if !t.req_headers.raw.is_null() {
-            // SAFETY: slist owned by the transfer, freed after the easy.
-            unsafe { e.ptr(CURLOPT_HTTPHEADER, t.req_headers.raw) }?;
-        }
-
-        match req.method.as_str() {
-            "GET" => {} // default on a fresh easy handle
-            "HEAD" => e.long(CURLOPT_NOBODY, 1)?,
-            "POST" => e.long(CURLOPT_POST, 1)?,
-            m => e.str(CURLOPT_CUSTOMREQUEST, &cstring(m, "method")?)?,
-        }
-        if let Some(body) = &t.req_body {
-            // SAFETY: body bytes owned by the transfer (not copied by curl).
-            unsafe { e.ptr(CURLOPT_POSTFIELDS, body.as_ptr().cast()) }?;
-            e.off(CURLOPT_POSTFIELDSIZE_LARGE, body.len() as i64)?;
-        } else if sends_empty_body(&req.method) {
-            // `Content-Length: 0` (a POST without POSTFIELDS would read
-            // stdin; other methods would send no length).
-            // SAFETY: static empty string.
-            unsafe { e.ptr(CURLOPT_POSTFIELDS, c"".as_ptr().cast()) }?;
-            e.off(CURLOPT_POSTFIELDSIZE_LARGE, 0)?;
-        }
-
-        if req.redirects.follows() {
-            e.follow(req.redirects, &req.method)?;
-        }
-        if t.decompress {
-            e.str(CURLOPT_ACCEPT_ENCODING, c"")?; // every encoding curl supports
-        }
-        let version = api.http_version(self.options.http_version, &req);
-        e.long(CURLOPT_HTTP_VERSION, version)?;
-        if matches!(version, CURL_HTTP_VERSION_2TLS | CURL_HTTP_VERSION_3) {
-            e.long(CURLOPT_PIPEWAIT, 1)?; // prefer multiplexing over new connections
-        }
-        if api.version_num >= since::SHARED_RECV_BUFFER {
-            e.long(CURLOPT_BUFFERSIZE, READ_SIZE)?;
-        }
-        if early_data(api, &req) {
-            e.long(CURLOPT_SSL_OPTIONS, CURLSSLOPT_EARLYDATA)?;
-        }
-        e.long(CURLOPT_SUPPRESS_CONNECT_HEADERS, 1)?;
-        // Dead peers are found on every OS. curl's 60 s default would wake
-        // the radio on every pooled socket; connections idle past curl's
-        // 118 s MAXAGE are never reused anyway.
-        e.long(CURLOPT_TCP_KEEPALIVE, 1)?;
-        e.long(CURLOPT_TCP_KEEPIDLE, KEEPALIVE_IDLE_SECS)?;
-        e.long(CURLOPT_TCP_KEEPINTVL, KEEPALIVE_IDLE_SECS)?;
-        if has_token(&req.headers, &http::header::CONNECTION, b"close") {
-            // The portable "do not reuse": curl would otherwise pool it.
-            e.long(CURLOPT_FORBID_REUSE, 1)?;
-        }
-        e.timeouts(req.timeouts)?;
-        self.common(e, &req)?;
-        Ok(tb)
-    }
-
-    /// Options shared by HTTP transfers and WebSocket upgrades.
-    fn common(&self, e: &Easy, req: &Prepared) -> Result<(), NetError> {
-        if self.options.accepts_invalid_certs() {
-            e.long(CURLOPT_SSL_VERIFYPEER, 0)?;
-            e.long(CURLOPT_SSL_VERIFYHOST, 0)?;
-        }
-        e.set_proxy(&self.options.proxy, &req.uri)?;
-        if req.use_cookies {
-            // Empty COOKIEFILE enables the in-memory cookie engine (no disk
-            // jar). Cookies are on by default: a build without them still
-            // serves requests, cookie-less.
-            e.str_if_built(CURLOPT_COOKIEFILE, c"")?;
-        }
-        Ok(())
+        handle.post(Cmd::Start(transfer(curl()?, &self.options, id, req, 0, tx)?))
     }
 
     pub(crate) async fn connect_ws(
         &self,
-        mut req: Prepared,
+        req: Prepared,
     ) -> Result<PlatformWebSocket, NetError> {
         let api = curl()?;
         if api.ws_send.is_none() || api.ws_recv.is_none() {
@@ -2056,7 +1948,7 @@ impl PlatformClient {
         let easy = Easy::new(api)?;
         let headers = SList::from_headers(api, &req.headers)?;
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        easy.set_url(std::mem::take(&mut req.url))?;
+        easy.set_url(&req.url)?;
         easy.long(CURLOPT_CONNECT_ONLY, 2)?;
         // SAFETY: opaque id value, never dereferenced.
         unsafe { easy.ptr(CURLOPT_PRIVATE, id as *const c_void) }?;
@@ -2068,7 +1960,7 @@ impl PlatformClient {
             idle: None, // a connect-only handle would trip LOW_SPEED once idle
             ..req.timeouts
         })?;
-        self.common(&easy, &req)?;
+        common(&self.options, &easy, &req)?;
         let jar = Jar::of(&req);
         drop(req);
         let (reply, rx) = oneshot::channel();
@@ -2093,6 +1985,131 @@ impl PlatformClient {
         std::mem::forget(pending);
         socket
     }
+}
+
+/// One hop of an HTTP exchange (`hops` = redirects followed before it),
+/// ready for the multi.
+fn transfer(
+    api: &'static Api,
+    options: &ClientOptions,
+    id: usize,
+    req: Prepared,
+    hops: u32,
+    tx: ChunkSender,
+) -> Result<TransferBox, NetError> {
+    let mut req_headers = SList::from_headers(api, &req.headers)?;
+    let body_len = req.body.as_ref().map_or(0, Bytes::len);
+    if body_len > EXPECT_THRESHOLD && !req.headers.contains_key(http::header::EXPECT) {
+        // The body is already in memory and no other OS stack sends
+        // `Expect`: skip the 100-continue round trip (or 1 s stall).
+        req_headers.append(c"Expect:")?;
+    }
+    let mut tb = TransferBox::new(Transfer {
+        easy: Easy::new(api)?,
+        id,
+        req_headers,
+        jar: Jar::of(&req),
+        decompress: req.decompress,
+        req,
+        hops,
+        next: None,
+        tx,
+        head_pending: true,
+        head_bytes: 0,
+        resp_headers: HeaderMap::new(),
+        status: None,
+        intake: Intake::Open,
+        connected: (api.version_num >= since::PREREQ).then_some(false),
+        errbuf: ErrBuf::new(),
+    });
+    let raw = tb.0.as_ptr();
+    // SAFETY: freshly created, not on any multi → no callback aliasing.
+    let t = unsafe { tb.get() };
+    let e = &t.easy;
+    let req = &t.req;
+    e.set_url(&req.url)?;
+    // SAFETY: id smuggled as an opaque pointer value; never dereferenced.
+    unsafe { e.ptr(CURLOPT_PRIVATE, id as *const c_void) }?;
+    // SAFETY: writable `CURL_ERROR_SIZE` block owned by the transfer, freed after the easy.
+    unsafe { e.ptr(CURLOPT_ERRORBUFFER, t.errbuf.as_mut_ptr().cast()) }?;
+    e.data_callback(CURLOPT_WRITEFUNCTION, write_cb)?;
+    e.data_callback(CURLOPT_HEADERFUNCTION, header_cb)?;
+    // SAFETY: the transfer box outlives the easy (easy is its first field).
+    unsafe { e.ptr(CURLOPT_WRITEDATA, raw.cast()) }?;
+    // SAFETY: as above.
+    unsafe { e.ptr(CURLOPT_HEADERDATA, raw.cast()) }?;
+    if t.connected.is_some() {
+        e.prereq_callback(prereq_cb)?;
+        // SAFETY: as above.
+        unsafe { e.ptr(CURLOPT_PREREQDATA, raw.cast()) }?;
+    }
+    if !t.req_headers.raw.is_null() {
+        // SAFETY: slist owned by the transfer, freed after the easy.
+        unsafe { e.ptr(CURLOPT_HTTPHEADER, t.req_headers.raw) }?;
+    }
+
+    match req.method.as_str() {
+        "GET" => {} // default on a fresh easy handle
+        "HEAD" => e.long(CURLOPT_NOBODY, 1)?,
+        "POST" => e.long(CURLOPT_POST, 1)?,
+        m => e.str(CURLOPT_CUSTOMREQUEST, &cstring(m, "method")?)?,
+    }
+    if let Some(body) = &req.body {
+        // SAFETY: body bytes owned by the transfer (not copied by curl).
+        unsafe { e.ptr(CURLOPT_POSTFIELDS, body.as_ptr().cast()) }?;
+        e.off(CURLOPT_POSTFIELDSIZE_LARGE, body.len() as i64)?;
+    } else if sends_empty_body(&req.method) {
+        // `Content-Length: 0` (a POST without POSTFIELDS would read
+        // stdin; other methods would send no length).
+        // SAFETY: static empty string.
+        unsafe { e.ptr(CURLOPT_POSTFIELDS, c"".as_ptr().cast()) }?;
+        e.off(CURLOPT_POSTFIELDSIZE_LARGE, 0)?;
+    }
+
+    if t.decompress {
+        e.str(CURLOPT_ACCEPT_ENCODING, c"")?; // every encoding curl supports
+    }
+    let version = api.http_version(options.http_version, req);
+    e.long(CURLOPT_HTTP_VERSION, version)?;
+    if matches!(version, CURL_HTTP_VERSION_2TLS | CURL_HTTP_VERSION_3) {
+        e.long(CURLOPT_PIPEWAIT, 1)?; // prefer multiplexing over new connections
+    }
+    if api.version_num >= since::SHARED_RECV_BUFFER {
+        e.long(CURLOPT_BUFFERSIZE, READ_SIZE)?;
+    }
+    if early_data(api, req) {
+        e.long(CURLOPT_SSL_OPTIONS, CURLSSLOPT_EARLYDATA)?;
+    }
+    e.long(CURLOPT_SUPPRESS_CONNECT_HEADERS, 1)?;
+    // Dead peers are found on every OS. curl's 60 s default would wake
+    // the radio on every pooled socket; connections idle past curl's
+    // 118 s MAXAGE are never reused anyway.
+    e.long(CURLOPT_TCP_KEEPALIVE, 1)?;
+    e.long(CURLOPT_TCP_KEEPIDLE, KEEPALIVE_IDLE_SECS)?;
+    e.long(CURLOPT_TCP_KEEPINTVL, KEEPALIVE_IDLE_SECS)?;
+    if has_token(&req.headers, &http::header::CONNECTION, b"close") {
+        // The portable "do not reuse": curl would otherwise pool it.
+        e.long(CURLOPT_FORBID_REUSE, 1)?;
+    }
+    e.timeouts(req.timeouts)?;
+    common(options, e, req)?;
+    Ok(tb)
+}
+
+/// Options shared by HTTP transfers and WebSocket upgrades.
+fn common(options: &ClientOptions, e: &Easy, req: &Prepared) -> Result<(), NetError> {
+    if options.accepts_invalid_certs() {
+        e.long(CURLOPT_SSL_VERIFYPEER, 0)?;
+        e.long(CURLOPT_SSL_VERIFYHOST, 0)?;
+    }
+    e.set_proxy(&options.proxy, &req.uri)?;
+    if req.use_cookies {
+        // Empty COOKIEFILE enables the in-memory cookie engine (no disk
+        // jar). Cookies are on by default: a build without them still
+        // serves requests, cookie-less.
+        e.str_if_built(CURLOPT_COOKIEFILE, c"")?;
+    }
+    Ok(())
 }
 
 /// Aborts a WebSocket handshake whose `connect_ws` future was dropped.
@@ -2209,30 +2226,132 @@ impl Drop for PlatformWebSocket {
 mod tests {
     use super::*;
 
-    #[test]
-    fn proxy_bypass_wildcard_overrides_the_list() {
-        assert_eq!(curl_bypass(&["*".into()]), "*");
-        let hosts = ["localhost".into(), "*.example.com".into(), "<local>".into()];
-        assert_eq!(curl_bypass(&hosts), "localhost,.example.com");
-        let mut hosts = Vec::from(hosts);
-        hosts.push("*".into());
-        assert_eq!(curl_bypass(&hosts), "*");
+    fn get(url: &str) -> Prepared {
+        Prepared {
+            method: http::Method::GET,
+            url: url.into(),
+            uri: url.parse().unwrap(),
+            headers: HeaderMap::new(),
+            body: None,
+            redirects: crate::Redirects::default(),
+            timeouts: crate::Timeouts::default().into(),
+            use_cookies: false,
+            decompress: false,
+            h3: false,
+        }
+    }
+
+    /// A fresh transfer for `req` (`hops` followed) and its consumer side.
+    fn fresh(req: Prepared, hops: u32) -> (Transfer, crate::reactor::BodyStream) {
+        let (tx, body) = crate::reactor::BodyStream::pair();
+        let tb = transfer(curl().unwrap(), &ClientOptions::default(), 1, req, hops, tx).unwrap();
+        (tb.into_inner(), body)
+    }
+
+    /// Feed head `lines` (each gets its CRLF) to a fresh transfer for `req`.
+    fn feed(
+        req: Prepared,
+        lines: &[&str],
+    ) -> (Transfer, crate::reactor::BodyStream, Result<(), NetError>) {
+        let (mut t, body) = fresh(req, 0);
+        let r = lines
+            .iter()
+            .try_for_each(|l| header(&mut t, format!("{l}\r\n").as_bytes()));
+        (t, body, r)
+    }
+
+    fn head(
+        body: &mut crate::reactor::BodyStream,
+    ) -> Option<Result<crate::response::Head, NetError>> {
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        match body.poll_head(&mut cx) {
+            std::task::Poll::Ready(h) => Some(h),
+            std::task::Poll::Pending => None,
+        }
     }
 
     #[test]
-    fn final_block_rules() {
-        const F: crate::Redirects = crate::Redirects { max: 10 };
-        let mut h = HeaderMap::new();
-        assert!(!is_final_block(100, &h, F));
-        assert!(is_final_block(200, &h, F));
-        assert!(
-            is_final_block(302, &h, F),
-            "no Location → curl won't follow"
-        );
-        h.insert(http::header::LOCATION, "/x".parse().unwrap());
-        assert!(!is_final_block(302, &h, F));
-        assert!(is_final_block(302, &h, crate::Redirects::NONE));
-        assert!(is_final_block(304, &h, F));
+    fn head_blocks() {
+        // 1xx is interim; the final block is delivered.
+        let lines = ["HTTP/1.1 100 Continue", "", "HTTP/1.1 200 OK", "x: 1", ""];
+        let (_t, mut body, r) = feed(get("http://a.example/"), &lines);
+        r.unwrap();
+        let h = head(&mut body).unwrap().unwrap();
+        assert_eq!(h.status, 200);
+        assert_eq!(h.headers.get("x").unwrap(), "1");
+        assert_eq!(h.headers.len(), 1, "the 1xx block's fields are gone");
+        // A 3xx without Location, or with redirects off, is final.
+        let (_t, mut body, r) = feed(get("http://a.example/"), &["HTTP/1.1 302 Found", ""]);
+        r.unwrap();
+        assert_eq!(head(&mut body).unwrap().unwrap().status, 302);
+        let mut req = get("http://a.example/");
+        req.redirects = crate::Redirects::NONE;
+        let (t, mut body, r) = feed(req, &["HTTP/1.1 302 Found", "Location: /x", ""]);
+        r.unwrap();
+        assert!(t.next.is_none());
+        assert_eq!(head(&mut body).unwrap().unwrap().status, 302);
+    }
+
+    /// Redirects are followed by the core, never by curl: credentials stay
+    /// on their origin on every curl (CVE-2022-27776 below 7.83; API-key
+    /// headers on every version).
+    #[test]
+    fn redirect_hops_strip_credentials_off_origin() {
+        let mut req = get("https://api.example/v1");
+        req.headers.insert("x-api-key", "k".parse().unwrap());
+        req.headers
+            .insert(http::header::AUTHORIZATION, "Bearer t".parse().unwrap());
+        req.headers.insert("x-keep", "v".parse().unwrap());
+        // Same host, another port: another origin.
+        let lines = [
+            "HTTP/1.1 307 Temporary Redirect",
+            "Location: https://api.example:8443/v2",
+            "",
+        ];
+        let (t, mut body, r) = feed(req, &lines);
+        r.unwrap();
+        assert!(head(&mut body).is_none(), "a followed redirect is not delivered");
+        let next = t.finish(CURLE_OK).expect("next hop");
+        assert_eq!(next.hops, 1);
+        assert_eq!(next.req.uri, "https://api.example:8443/v2");
+        assert!(!next.req.headers.contains_key("x-api-key"));
+        assert!(!next.req.headers.contains_key(http::header::AUTHORIZATION));
+        assert_eq!(next.req.headers.get("x-keep").unwrap(), "v");
+        // Same origin: kept.
+        let mut req = get("https://api.example/v1");
+        req.headers.insert("x-api-key", "k".parse().unwrap());
+        let (t, _body, r) = feed(req, &["HTTP/1.1 301 Moved", "Location: /v2", ""]);
+        r.unwrap();
+        let next = t.finish(CURLE_OK).unwrap();
+        assert!(next.req.headers.contains_key("x-api-key"));
+    }
+
+    #[test]
+    fn redirect_limit_fails_the_head() {
+        let mut req = get("http://a.example/");
+        req.redirects = crate::Redirects { max: 1 };
+        let (mut t, _body) = fresh(req, 1);
+        let r = ["HTTP/1.1 302 Found", "Location: /x", ""]
+            .iter()
+            .try_for_each(|l| header(&mut t, format!("{l}\r\n").as_bytes()));
+        assert!(matches!(r, Err(NetError::TooManyRedirects)), "{r:?}");
+    }
+
+    /// A server choosing the head's size gets an error, not unbounded
+    /// memory (curl < 8.3 sets no bound) or an abort (`HeaderMap` panics
+    /// past 32,768 names).
+    #[test]
+    fn head_is_bounded() {
+        let (mut t, _body) = fresh(get("http://a/"), 0);
+        header(&mut t, b"HTTP/1.1 200 OK\r\n").unwrap();
+        let fields = (0..40_000)
+            .map(|i| header(&mut t, format!("h{i}:\r\n").as_bytes()))
+            .position(|r| r.is_err());
+        assert_eq!(fields, Some(crate::util::MAX_HEAD_FIELDS));
+        let (mut t, _body) = fresh(get("http://a/"), 0);
+        let long = format!("x: {}\r\n", "v".repeat(8 * 1024));
+        let lines = (0..64).position(|_| header(&mut t, long.as_bytes()).is_err());
+        assert_eq!(lines, Some(MAX_HEAD_BYTES / long.len()));
     }
 
     #[test]

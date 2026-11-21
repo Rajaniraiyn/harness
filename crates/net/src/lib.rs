@@ -133,8 +133,10 @@ impl Client {
     }
 
     /// Validate `options` (headers, base URL) and create the client.
-    fn with_options(options: ClientOptions) -> Result<Self, NetError> {
+    fn with_options(mut options: ClientOptions) -> Result<Self, NetError> {
         let defaults = default_headers(&options)?;
+        // Only the validated map is used from here on.
+        options.default_headers = options::DefaultHeaders::default();
         if let Some(base) = &options.base_url
             && !has_scheme(base)
         {
@@ -255,7 +257,9 @@ impl Client {
         for name in inner.defaults.keys() {
             if !headers.contains_key(name) {
                 for v in inner.defaults.get_all(name) {
-                    headers.append(name.clone(), v.clone());
+                    headers
+                        .try_append(name.clone(), v.clone())
+                        .map_err(|_| NetError::Invalid("too many request headers".into()))?;
                 }
             }
         }
@@ -337,12 +341,15 @@ fn default_headers(options: &ClientOptions) -> Result<HeaderMap, NetError> {
     let v =
         HeaderValue::try_from(ua).map_err(|_| NetError::Invalid(format!("user agent {ua:?}")))?;
     map.insert(http::header::USER_AGENT, v);
-    for (name, value) in &options.default_headers {
+    for (name, value) in &options.default_headers.0 {
         let n = HeaderName::try_from(name.as_str())
             .map_err(|_| NetError::Invalid(format!("default header name {name:?}")))?;
-        let v = HeaderValue::try_from(value.as_str())
+        let mut v = HeaderValue::try_from(value.as_str())
             .map_err(|_| NetError::Invalid(format!("default header value for {name:?}")))?;
-        map.append(n, v);
+        // As `Request::header`: `Debug` hides it, redirects keep it home.
+        v.set_sensitive(policy::CREDENTIAL_HEADERS.contains(&n));
+        map.try_append(n, v)
+            .map_err(|_| NetError::Invalid("too many default headers".into()))?;
     }
     Ok(map)
 }
@@ -372,6 +379,20 @@ mod tests {
         assert!(n("ftp://a", true).is_err());
         assert!(n("ws://a", false).is_err());
         assert_eq!(n("https://a", false).unwrap(), "https://a");
+    }
+
+    /// Default credentials never reach a log line: not through the
+    /// options, nor through the validated map a request inherits.
+    #[test]
+    fn default_credentials_hidden_from_debug() {
+        let options = ClientOptions::default()
+            .default_header("authorization", "Bearer s3cret")
+            .default_header("x-keep", "visible");
+        let shown = format!("{options:?}");
+        assert!(!shown.contains("s3cret") && shown.contains("authorization"), "{shown}");
+        let map = default_headers(&options).unwrap();
+        assert!(map.get(http::header::AUTHORIZATION).unwrap().is_sensitive());
+        assert!(!map.get("x-keep").unwrap().is_sensitive());
     }
 
     #[test]

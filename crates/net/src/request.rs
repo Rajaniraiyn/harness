@@ -4,12 +4,16 @@ use crate::codec::{Encode, Text};
 use crate::error::NetError;
 use crate::options::RequestOptions;
 
-/// Outgoing HTTP or WebSocket request: plain data. What a caller inspects,
-/// logs, clones and retries is exactly what is sent; the builder methods
-/// that convert (`header`, `encoded`) fail where they are called. Only the
-/// URL is checked at [`crate::Client::send`] / [`crate::Client::connect_ws`],
-/// since its meaning depends on the client's `base_url`.
-#[derive(Debug, Clone)]
+/// Outgoing HTTP or WebSocket request: plain data, which a caller can
+/// inspect, clone and retry. The builder methods that convert (`header`,
+/// `encoded`) fail where they are called. Sending checks the URL (its
+/// meaning depends on the client's `base_url`), adds the client's default
+/// headers and drops a `GET` / `HEAD` body.
+///
+/// `Debug` (a log line) hides credentials: header values that are
+/// credentials ([`Self::header`]), URL userinfo, and the body, shown by
+/// length only.
+#[derive(Clone)]
 pub struct Request {
     /// HTTP method (ignored for WebSocket upgrades).
     pub method: Method,
@@ -23,13 +27,17 @@ pub struct Request {
     pub options: RequestOptions,
 }
 
-/// Headers whose values never show in `Debug` output (logs of a request).
-const SENSITIVE: [HeaderName; 4] = [
-    http::header::AUTHORIZATION,
-    http::header::PROXY_AUTHORIZATION,
-    http::header::COOKIE,
-    HeaderName::from_static("x-api-key"),
-];
+impl std::fmt::Debug for Request {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Request")
+            .field("method", &self.method)
+            .field("url", &crate::util::RedactedUrl(&self.url))
+            .field("headers", &crate::util::RedactedHeaders(&self.headers))
+            .field("body", &self.body.as_ref().map(bytes::Bytes::len))
+            .field("options", &self.options)
+            .finish()
+    }
+}
 
 impl Request {
     /// `GET url`.
@@ -54,8 +62,11 @@ impl Request {
     }
 
     /// Set (replace) a header from strings or typed values; `headers.append`
-    /// adds a repeated one. Credential values (`authorization`, `cookie`,
-    /// `x-api-key`, …) are marked sensitive, so `Debug` hides them.
+    /// adds a repeated one. Credentials (`authorization`, `cookie`,
+    /// `x-api-key`, `api-key`, `x-goog-api-key`, …) are marked sensitive:
+    /// `Debug` hides them, and a redirect to another origin drops them. Any
+    /// other header becomes one with
+    /// [`HeaderValue::set_sensitive`](http::HeaderValue::set_sensitive).
     ///
     /// # Errors
     /// [`NetError::Invalid`] for a name or value no header can hold.
@@ -68,7 +79,7 @@ impl Request {
             HeaderName::try_from(name).map_err(|_| NetError::Invalid("header name".into()))?;
         let mut value = HeaderValue::try_from(value)
             .map_err(|_| NetError::Invalid(format!("header value for {name:?}")))?;
-        if SENSITIVE.contains(&name) {
+        if crate::policy::CREDENTIAL_HEADERS.contains(&name) {
             value.set_sensitive(true);
         }
         self.headers.insert(name, value);
@@ -186,5 +197,27 @@ mod tests {
             "{shown}"
         );
         assert!(shown.contains("visible"), "{shown}");
+    }
+
+    /// Debug hides credentials however they got in: inserted straight into
+    /// the public map, marked sensitive by the caller, or in the URL.
+    #[test]
+    fn debug_redacts_every_path_in() {
+        let mut req = Request::post("https://user:pa55@x.example/p?q").body("b0dy");
+        req.headers.insert(
+            http::header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer s3cret"),
+        );
+        let mut custom = HeaderValue::from_static("t0ken");
+        custom.set_sensitive(true);
+        req.headers.insert("x-custom-auth", custom);
+        req.headers
+            .insert("api-key", HeaderValue::from_static("azur3"));
+        let shown = format!("{req:?}");
+        for secret in ["s3cret", "t0ken", "azur3", "pa55", "user", "b0dy"] {
+            assert!(!shown.contains(secret), "{secret} in {shown}");
+        }
+        assert!(shown.contains("x.example/p?q"), "{shown}");
+        assert!(shown.contains("x-custom-auth"), "{shown}");
     }
 }

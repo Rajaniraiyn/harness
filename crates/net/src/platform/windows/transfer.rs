@@ -78,7 +78,7 @@ use windows_sys::Win32::Networking::WinHttp as wh;
 
 use super::dial::{self, Admit, Ended};
 use super::ffi::{self, Gate, Hinternet};
-use super::{Opened, Origin, Session, open_request};
+use super::{Opened, Session, Strip, open_request};
 use crate::error::{NetError, TimeoutPhase};
 use crate::options::ClientOptions;
 use crate::platform::Prepared;
@@ -140,7 +140,7 @@ pub(super) struct Transfer {
     /// `https` request (the TLS part of [`ffi::connected`]).
     secure: bool,
     /// Strip credentials on redirects that leave this origin.
-    strip_origin: Option<Origin>,
+    strip: Option<Strip>,
     /// The last URL `WinHTTP` redirected to (it follows natively).
     redirected: Option<Mutex<Option<Uri>>>,
     body_tx: ChunkSender,
@@ -394,7 +394,7 @@ fn open(
     let Opened {
         connect,
         request,
-        strip_origin,
+        strip,
     } = opened;
 
     let timeouts = req.timeouts;
@@ -403,7 +403,7 @@ fn open(
         session: (connect, Arc::clone(session)),
         secure: req.uri.scheme() == Some(&http::uri::Scheme::HTTPS),
         body: req.body.clone(),
-        strip_origin,
+        strip,
         redirected: follows.then(Mutex::default),
         body_tx,
         buf: ReadBuf(UnsafeCell::new(BytesMut::new())),
@@ -848,8 +848,10 @@ impl Transfer {
     fn on_redirect(&self, next: Option<Uri>) {
         // A response arrived: no resending from here.
         drop(crate::util::lock(&self.resend).take());
-        if let Some(origin) = &self.strip_origin {
-            origin.on_redirect(&self.gate, next.as_ref());
+        if let Some(strip) = &self.strip
+            && let Err(err) = strip.on_redirect(&self.gate, next.as_ref())
+        {
+            return self.fail(err);
         }
         if let Some(r) = &self.redirected {
             *crate::util::lock(r) = next;

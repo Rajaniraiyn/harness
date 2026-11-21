@@ -37,8 +37,6 @@ use crate::options::HttpVersionPref;
 use crate::options::{ClientOptions, NetworkAccess};
 use crate::policy;
 #[cfg(not(feature = "winsock-transport"))]
-use crate::policy::CREDENTIAL_HEADERS;
-#[cfg(not(feature = "winsock-transport"))]
 use crate::policy::ProxyOptions;
 use crate::reactor::ChunkSender;
 use crate::windows::Autologon;
@@ -368,9 +366,8 @@ struct Opened {
     /// Connect handle — must outlive `request`.
     connect: Handle,
     request: Handle,
-    /// Origin of the request when credential headers must be stripped on a
-    /// cross-origin redirect.
-    strip_origin: Option<Origin>,
+    /// The credentials a redirect off the origin removes (`None`: none).
+    strip: Option<Strip>,
 }
 
 #[cfg(not(feature = "winsock-transport"))]
@@ -378,7 +375,7 @@ impl Opened {
     /// Status callback flags: `base`, plus `REDIRECT` when credentials may
     /// need stripping.
     fn callback_flags(&self, base: u32) -> u32 {
-        if self.strip_origin.is_some() {
+        if self.strip.is_some() {
             base | wh::WINHTTP_CALLBACK_FLAG_REDIRECT
         } else {
             base
@@ -434,13 +431,10 @@ fn open_request(
         "WinHttpOpenRequest",
     )?;
     configure(request.raw(), session, req, options)?;
-    let credentials = CREDENTIAL_HEADERS
-        .iter()
-        .any(|n| req.headers.contains_key(n));
     Ok(Opened {
         connect,
         request,
-        strip_origin: (credentials && req.redirects.follows()).then_some(origin),
+        strip: Strip::of(req, origin),
     })
 }
 
@@ -511,19 +505,69 @@ impl Origin {
         Self::of(&req.uri).ok_or_else(|| NetError::Invalid(format!("URL has no host: {}", req.url)))
     }
 
-    /// `REDIRECT` callback: drop credential headers when the next hop
-    /// (`next`, unparsable = foreign) leaves this origin. Once stripped they
-    /// stay stripped, as in fetch.
-    #[cfg(not(feature = "winsock-transport"))]
-    fn on_redirect(&self, gate: &ffi::Gate, next: Option<&Uri>) {
-        let this = policy::Origin {
-            secure: self.secure,
-            host: &self.host,
-            port: self.port,
-        };
-        if next.and_then(policy::Origin::of) != Some(this) {
-            gate.call(ffi::remove_credential_headers);
+}
+
+/// The credential headers of a request `WinHTTP` follows redirects for
+/// (it carries every caller header across hops), and the origin they
+/// belong to.
+#[cfg(not(feature = "winsock-transport"))]
+#[derive(Debug)]
+struct Strip {
+    origin: Origin,
+    /// Bit `i`: [`policy::CREDENTIAL_HEADERS`]`[i]` is present.
+    listed: u8,
+    /// Other names with a value marked sensitive (rare: no allocation
+    /// otherwise).
+    marked: Vec<http::HeaderName>,
+}
+
+#[cfg(not(feature = "winsock-transport"))]
+impl Strip {
+    fn of(req: &Prepared, origin: Origin) -> Option<Self> {
+        if !req.redirects.follows() {
+            return None;
         }
+        let listed = (policy::CREDENTIAL_HEADERS.iter().enumerate())
+            .filter(|(_, n)| req.headers.contains_key(*n))
+            .fold(0u8, |bits, (i, _)| bits | 1 << i);
+        let mut marked = Vec::new();
+        for (name, value) in &req.headers {
+            if value.is_sensitive()
+                && !policy::CREDENTIAL_HEADERS.contains(name)
+                && !marked.contains(name)
+            {
+                marked.push(name.clone());
+            }
+        }
+        (listed != 0 || !marked.is_empty()).then_some(Self {
+            origin,
+            listed,
+            marked,
+        })
+    }
+
+    /// `REDIRECT` callback: remove the credentials when the next hop
+    /// (`next`, unparsable = foreign) leaves the origin. Once stripped they
+    /// stay stripped, as in fetch.
+    ///
+    /// # Errors
+    /// A header could not be removed: the redirect must not proceed.
+    fn on_redirect(&self, gate: &ffi::Gate, next: Option<&Uri>) -> Result<(), NetError> {
+        let this = policy::Origin {
+            secure: self.origin.secure,
+            host: &self.origin.host,
+            port: self.origin.port,
+        };
+        if next.and_then(policy::Origin::of) == Some(this) {
+            return Ok(());
+        }
+        let listed = (policy::CREDENTIAL_HEADERS.iter().enumerate())
+            .filter(|(i, _)| self.listed & 1 << i != 0)
+            .map(|(_, n)| n);
+        let names = listed.chain(&self.marked);
+        // A closed request sends nothing more.
+        gate.call(|h| ffi::remove_headers(h, names))
+            .unwrap_or(Ok(()))
     }
 }
 
