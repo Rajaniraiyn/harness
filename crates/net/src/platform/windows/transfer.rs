@@ -652,18 +652,13 @@ impl Transfer {
         self.pump();
     }
 
-    /// Bytes the response still owes us, when that is known up front.
+    /// Bytes the response still owes us, when that is known up front (the
+    /// same rule the body is checked against, [`crate::reactor::expected_len`]).
     fn declared(&self, head: &Head) -> u64 {
-        let bodiless = self.head
-            || head.status.is_informational()
-            || matches!(head.status.as_u16(), 204 | 304);
-        if bodiless {
+        if self.head {
             return UNKNOWN;
         }
-        head.headers
-            .get(http::header::CONTENT_LENGTH)
-            .and_then(|v| v.to_str().ok()?.trim().parse().ok())
-            .unwrap_or(UNKNOWN)
+        crate::reactor::expected_len(head.status, &head.headers).unwrap_or(UNKNOWN)
     }
 
     /// Keep one read in flight unless paused / busy / done. Trampolined: a
