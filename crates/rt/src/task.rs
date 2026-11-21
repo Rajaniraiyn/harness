@@ -758,11 +758,13 @@ pub(crate) struct ThreadWaker {
 }
 
 impl ThreadWaker {
-    /// For the calling thread, initially woken.
+    /// For the calling thread, not yet woken: the caller polls once before
+    /// its first [`wait`](Self::wait), so only a wake from that poll on may
+    /// skip the park.
     pub(crate) fn current() -> Arc<Self> {
         Arc::new(Self {
             thread: thread::current(),
-            woken: AtomicBool::new(true),
+            woken: AtomicBool::new(false),
         })
     }
 
@@ -1029,7 +1031,6 @@ mod tests {
         let mut h = q.spawn(Gate(Arc::clone(&g)));
         q.run_all();
         let me = ThreadWaker::current();
-        me.take();
         let w = Waker::from(Arc::clone(&me));
         assert!(
             Pin::new(&mut h)

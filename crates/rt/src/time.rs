@@ -871,7 +871,6 @@ mod tests {
         let (mut a, mut b, mut c) = (sleep_until(at), sleep_until(at), sleep_until(at));
         let boom = Waker::from(std::sync::Arc::new(Boom));
         let me = crate::task::ThreadWaker::current();
-        me.take();
         let ok = Waker::from(std::sync::Arc::clone(&me));
         assert!(
             Pin::new(&mut a)

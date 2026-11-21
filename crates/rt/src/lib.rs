@@ -146,6 +146,26 @@ mod tests {
         drop(rt);
     }
 
+    /// A future pending on its first poll is polled again only once woken.
+    #[test]
+    #[cfg_attr(miri, ignore = "sleeps")]
+    fn run_polls_again_only_when_woken() {
+        let mut polls = 0;
+        run(std::future::poll_fn(|cx| {
+            polls += 1;
+            if polls > 1 {
+                return Poll::Ready(());
+            }
+            let waker = cx.waker().clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(10));
+                waker.wake();
+            });
+            Poll::Pending
+        }));
+        assert_eq!(polls, 2, "one poll per wake");
+    }
+
     #[test]
     fn os_callback_contains_panics() {
         assert_eq!(os_callback(|| 7), Some(7), "ran");
