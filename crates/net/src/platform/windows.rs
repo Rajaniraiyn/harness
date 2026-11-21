@@ -88,8 +88,10 @@ impl PlatformWebSocket {
     }
 }
 
-/// Upper bound on one QUIC handshake before `WinHTTP` falls back to TCP.
-/// `WinHTTP` keeps no memory of a failed one: every request that allows
+/// Upper bound on one QUIC handshake before a request falls back to TCP
+/// (WinHTTP's, or the Winsock build's own QUIC client, which also stops at
+/// a quarter of the connect deadline). `WinHTTP` keeps no memory of a
+/// failed one: every request that allows
 /// HTTP/3 dials QUIC first and waits this long (measured 2.04 s per request
 /// against a host without UDP 443, 4.09 s once, also with an HTTP/2
 /// connection to it pooled). The broken-alternative penalty in `altsvc` is

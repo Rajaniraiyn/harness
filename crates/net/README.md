@@ -23,14 +23,16 @@ OS-native HTTP and WebSocket client with system TLS.
 
 ## Options and policies
 
-`ClientOptions` is the builder: each option has one setter, and nothing
-reads options back. Its methods are the same on every target; an option with
+`ClientOptions` is the builder: options are set through setters (the
+deadlines also one at a time), and nothing reads them back. Its methods are the same on every target; an option with
 no portable counterpart is a setter of the sealed `ClientOptionsExt` trait in
 `net::windows` (`autologon`), `net::apple` (`waits_for_connectivity`,
 `allows_cellular`, `url_cache`, iOS `multipath_handover`) or `net::android`
 (`traffic_stats_tag`):
 
 ```rust
+use std::time::Duration;
+
 let client = net::Client::builder()
     .timeout(Duration::from_secs(30))           // total: core rt timer on every OS
     .connect_timeout(Duration::from_secs(5))    // native connect deadline
@@ -42,7 +44,7 @@ let client = {
     use net::apple::ClientOptionsExt as _;
     net::Client::builder().waits_for_connectivity(true).build()?
 };
-let req = net::Request::get(url).options(net::RequestOptions::new().cookies(net::CookiePolicy::Skip));
+let req = net::Request::get("https://example.com/").options(net::RequestOptions::new().cookies(net::CookiePolicy::Skip));
 ```
 
 The backends map the shared policies to native APIs. See
@@ -71,8 +73,9 @@ and port: WinHTTP's per-request flag and `CURL_HTTP_VERSION_3` dial QUIC at
 the origin's authority, so `h3=":8443"` is not reachable through them. A
 valid `Alt-Svc` without a usable `h3` withdraws the entry, like `clear`. The
 file is merged with what other clients saved and replaced through a unique
-temporary file. QUIC attempts get a 2 s handshake budget, `Auto`-promoted
-ones included, before WinHTTP falls back to TCP.
+temporary file. On Windows, QUIC attempts get a handshake budget of at
+most 2 s, `Auto`-promoted ones included, before the request falls back to
+TCP (WinHTTP's QUIC, or the Winsock build's own).
 
 curl's own `CURLOPT_ALTSVC` is not used: its cache lives in each easy handle
 (no `CURLSH` lock type), is re-parsed from the file on every set and written
@@ -175,7 +178,7 @@ let (ra, rb) = (a.await?, b.await?);
 | Layer | Role |
 |-------|------|
 | OS stack | Connection reuse + HTTP/2–3 multiplexing (not HTTP/1.1 pipelining) |
-| `net` | Shared session / curl multi / WinHTTP connect cache / Android worker pool |
+| `net` | Shared session (WinHTTP pools per session; Winsock build: own pool per origin) / curl multi / Android worker pool |
 | `rt` | `spawn` / `spawn_blocking` / `Builder::qos` for CPU scheduling |
 | `qos` | Maps Utility / UserInitiated onto GCD / priority / nice |
 
@@ -184,6 +187,5 @@ See `examples/rt_parallel.rs`. Tune per-host parallelism with the portable `max_
 **Backend notes under load**
 
 - Apple: many tasks in flight; one serial delegate queue keeps per-task data ordered.
-- WinHTTP: the connect-handle cache is exclusive per host:port for the life of a transfer (parallel same-host opens extra connects; H2 mux is per-request handle).
-- WinHTTP: bulk bodies use direct `WinHttpReadData` (completes when the buffer fills); `text/event-stream` bodies ask `WinHttpQueryDataAvailable` first, so a flushed event is delivered at once.
+- WinHTTP: bytes a declared `Content-Length` still owes are read directly (64 KiB, TLS 32 KiB; `WinHttpReadDataEx` where available); undeclared bodies (SSE, chunked) ask `WinHttpQueryDataAvailable` first, so a flushed event is delivered at once.
 - Android: engines (one per engine-level config) are shared while a client or request holds them; worker pools are process-wide; cookies are per request.

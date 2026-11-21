@@ -1,10 +1,10 @@
-//! HTTP/1.1, HTTP/2 and `WebSockets` over non-blocking Winsock, with
-//! `SChannel` TLS and SSPI authentication. The caller's `rt` runtime drives
-//! socket I/O and applies QoS and wake batching.
+//! HTTP/1.1, HTTP/2 and `WebSockets` over non-blocking Winsock, and HTTP/3
+//! over our own QUIC v1 ([`quic`]), with `SChannel` TLS and SSPI
+//! authentication. The caller's `rt` runtime drives socket I/O and applies
+//! QoS and wake batching.
 //!
-//! WinHTTP handles HTTP/3 and system proxy resolution. The native
-//! transport shares the redirect policy and uses `rt` timers for the
-//! connect and idle deadlines.
+//! WinHTTP only resolves system proxies. The native transport shares the
+//! redirect policy and uses `rt` timers for the connect and idle deadlines.
 
 mod auth;
 mod h1;
@@ -99,7 +99,7 @@ pub(super) struct Native {
 #[derive(Debug)]
 pub(super) struct Shared {
     options: Arc<ClientOptions>,
-    /// HTTP/3, and the system proxy resolver.
+    /// The system proxy resolver.
     winhttp: Arc<WinHttp>,
     /// One credential per client: `SChannel`'s session cache hangs off it.
     cred: OnceLock<Result<Arc<Credential>, NetError>>,

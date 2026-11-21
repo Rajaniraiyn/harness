@@ -86,8 +86,8 @@ pub enum HttpVersionPref {
     /// on this network is not tried again until its penalty ends or the
     /// network changes (Windows / Linux: the same broken-alternative rule
     /// as `Auto`; Apple / Android: `CFNetwork` / `HttpEngine`'s own), so a
-    /// network that drops UDP costs the QUIC handshake budget (`WinHTTP`:
-    /// ~2 s) once per penalty, not on every request. Android: `HttpEngine`
+    /// network that drops UDP costs the QUIC handshake budget (Windows:
+    /// at most 2 s) once per penalty, not on every request. Android: `HttpEngine`
     /// with QUIC on, which uses it once discovered.
     Http3,
 }

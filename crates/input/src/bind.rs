@@ -66,7 +66,7 @@ pub enum Action {
     HistoryPrev,
     /// Next history entry (or the draft being edited).
     HistoryNext,
-    /// Ask [`Helper::complete`](crate::Helper::complete) for a completion.
+    /// Accept the selected suggestion (Tab); the bell when none is showing.
     Complete,
     /// Hide the suggestion list until the next edit (Esc).
     Dismiss,

@@ -13,9 +13,10 @@ flags = "--output-format=terse"
 
 [features]
 default = []
-# Windows: selects the stack. With it, net's own HTTP/1.1, HTTP/2 and
-# WebSocket over Winsock + SChannel on rt's reactor, with proxies and
-# Negotiate / NTLM (WinHTTP only for HTTP/3); without it, WinHTTP for everything.
+# Windows: selects the stack. With it, net's own HTTP/1.1, HTTP/2, WebSocket
+# and HTTP/3 (own QUIC) over Winsock + SChannel on rt's reactor, with proxies
+# and Negotiate / NTLM (WinHTTP only resolves system proxies); without it,
+# WinHTTP for everything.
 winsock-transport = ["dep:miniz_oxide"]
 
 [dependencies]

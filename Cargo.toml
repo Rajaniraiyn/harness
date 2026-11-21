@@ -108,8 +108,8 @@ rust-version.workspace = true
 workspace = true
 
 [features]
-# Windows: net's own HTTP/1.1, HTTP/2 and WebSocket over Winsock + SChannel
-# instead of WinHTTP (docs/DECISIONS.md §3).
+# Windows: net's own HTTP/1.1, HTTP/2, WebSocket and HTTP/3 (own QUIC) over
+# Winsock + SChannel instead of WinHTTP (docs/DECISIONS.md §3, §7).
 winsock = ["net/winsock-transport"]
 
 [dependencies]

@@ -1,4 +1,4 @@
-//! Lane run queue (Windows and Linux lanes): woken tasks run before newly
+//! Lane run queue (every [`lane`]): woken tasks run before newly
 //! spawned ones, so in-flight work (timer / I/O wakes) is not stuck behind a
 //! spawn backlog; every [`FRESH_INTERVAL`]th pop prefers a new task so a
 //! stream of wakes cannot starve spawns. [`RunQueue::wants_consumer`] paces

@@ -12,8 +12,8 @@
 //! | Windows | none: WinHTTP never reads `Alt-Svc` (`WINHTTP_PROTOCOL_FLAG_HTTP3` is per request) | learned + optional file |
 //! | Linux | curl's cache is per *easy handle*, not shareable via `CURLSH`, re-read on every `CURLOPT_ALTSVC` set and written on every `curl_easy_cleanup` | learned + optional file |
 //!
-//! WinHTTP's HTTP/3 flag and curl's `CURL_HTTP_VERSION_3` dial the
-//! origin's own host and port. Record alternatives at that address for
+//! WinHTTP's HTTP/3 flag, the Winsock build's QUIC client and curl's
+//! `CURL_HTTP_VERSION_3` dial the origin's own host and port. Record alternatives at that address for
 //! the origin that answered after redirects. A valid field without usable
 //! `h3` withdraws the previous entry, as does `clear` (RFC 7838 §3).
 //!

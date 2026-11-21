@@ -2,12 +2,13 @@
 //!
 //! The default backends use `NSURLSession`, WinHTTP, dynamically loaded
 //! libcurl, or Android `HttpEngine`. On Windows, `winsock-transport` uses
-//! Winsock and `SChannel` for HTTP/1.1, HTTP/2 and `WebSockets`.
+//! Winsock and `SChannel` for HTTP/1.1, HTTP/2 and `WebSockets`, and its own
+//! QUIC for HTTP/3; WinHTTP then only resolves system proxies.
 //!
 //! Futures and streams work with any executor. Deadlines use `rt` timers.
 //! Backends map the shared [`Timeouts`], [`Redirects`] and [`HttpVersionPref`]
 //! policies onto their native APIs. Options with no portable counterpart
-//! are set through `ClientOptionsExt` in [`windows`], `apple` or `android`
+//! are set through `ClientOptionsExt` in `windows`, `apple` or `android`
 //! (`use net::windows::ClientOptionsExt as _`), so the crate root is the
 //! same on every target. A consumer's wire format (JSON, …) plugs in through [`Encode`] /
 //! [`Decode`]; this crate has no serialization dependency. Read

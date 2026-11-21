@@ -1,7 +1,7 @@
 //! [`knobs`] defines scheduler settings per class. Linux sets policy,
 //! niceness and the utilization clamp in one `sched_setattr` call.
-//! Android sets niceness and timer slack. Its framework retains control
-//! of scheduling groups.
+//! Android sets niceness. Both set timer slack; Android's framework retains
+//! control of scheduling groups.
 //!
 //! `sched_setattr` (with the uclamp fields) is a raw `libc` syscall: neither
 //! libc's struct nor rustix covers it. Everything else goes through rustix.
