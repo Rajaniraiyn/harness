@@ -99,18 +99,11 @@ mod state {
         }
     }
 
-    /// After a `Pending` poll with budget left: `RUNNING → IDLE`, `NOTIFIED → RUNNING` (re-poll).
-    pub(super) const fn pending(s: u32) -> u32 {
+    /// After a `Pending` poll: `RUNNING → IDLE`, `NOTIFIED → notified`
+    /// (`RUNNING`: re-poll with budget left; `SCHEDULED`: re-queue).
+    pub(super) const fn pending(s: u32, notified: u32) -> u32 {
         match phase(s) {
-            NOTIFIED => with(s, RUNNING),
-            _ => with(s, IDLE),
-        }
-    }
-
-    /// After a `Pending` poll with the budget spent: `RUNNING → IDLE`, `NOTIFIED → SCHEDULED` (re-queue).
-    pub(super) const fn pending_spent(s: u32) -> u32 {
-        match phase(s) {
-            NOTIFIED => with(s, SCHEDULED),
+            NOTIFIED => with(s, notified),
             _ => with(s, IDLE),
         }
     }
@@ -311,11 +304,10 @@ impl<F: Future + 'static, S: Schedule> Cell<F, S> {
                     budget -= 1;
                     let prev = this
                         .update(|s| {
-                            Some(if budget > 0 {
-                                state::pending(s)
-                            } else {
-                                state::pending_spent(s)
-                            })
+                            Some(state::pending(
+                                s,
+                                if budget > 0 { RUNNING } else { SCHEDULED },
+                            ))
                         })
                         .unwrap_or_else(|s| s);
                     match phase(prev) {
@@ -595,7 +587,7 @@ enum Slot {
 
 thread_local! {
     static SLOT: cell::Cell<Slot> = const { cell::Cell::new(Slot::Off) };
-    /// The pool running this thread's turn, if it lends stand-ins.
+    /// The pool running this thread's turn.
     static POOL: cell::Cell<Option<NonNull<dyn WorkerPool>>> = const { cell::Cell::new(None) };
 }
 
@@ -632,8 +624,28 @@ fn take_slot(slot: &cell::Cell<Slot>) -> Option<Runnable> {
 /// it hands over through the LIFO slot (at most [`TURN_BUDGET`]); a leftover
 /// is re-queued on its own scheduler. Never nests (OS callbacks don't).
 /// Alarms left without sleeps are disarmed once, at the end of the turn.
-pub(crate) fn run_turn(task: Runnable, pool: Option<&dyn WorkerPool>) {
-    crate::time::defer_disarm(|| turn(task, pool));
+pub(crate) fn run_turn(task: Runnable, pool: &dyn WorkerPool) {
+    // Erased to 'static for the TLS slot; cleared (by `EndTurn`, even on
+    // unwind) before `pool`'s borrow ends.
+    // SAFETY: only the lifetime changes; read only during this turn.
+    let pool = unsafe { mem::transmute::<&dyn WorkerPool, &'static dyn WorkerPool>(pool) };
+    crate::time::defer_disarm(|| {
+        SLOT.with(|slot| {
+            slot.set(Slot::Empty);
+            POOL.set(Some(NonNull::from(pool)));
+            let end = EndTurn(slot);
+            // Each run hands over the slot's task, if any; one still there
+            // after the budget is the rest.
+            let rest = (0..TURN_BUDGET).try_fold(task, |task, _| {
+                task.run();
+                take_slot(slot)
+            });
+            drop(end);
+            if let Some(t) = rest {
+                t.requeue();
+            }
+        });
+    });
 }
 
 /// Closes a worker turn, also on unwind: clears [`POOL`] (whose `'static`
@@ -648,30 +660,6 @@ impl Drop for EndTurn<'_> {
             Runnable(p).requeue();
         }
     }
-}
-
-fn turn(task: Runnable, pool: Option<&dyn WorkerPool>) {
-    // Erased to 'static for the TLS slot; cleared (by `EndTurn`, even on
-    // unwind) before `pool`'s borrow ends.
-    let pool = pool.map(|p| {
-        // SAFETY: only the lifetime changes; read only during this turn.
-        NonNull::from(unsafe { mem::transmute::<&dyn WorkerPool, &'static dyn WorkerPool>(p) })
-    });
-    SLOT.with(|slot| {
-        slot.set(Slot::Empty);
-        POOL.set(pool);
-        let end = EndTurn(slot);
-        // Each run hands over the slot's task, if any; one still there after
-        // the budget is the rest.
-        let rest = (0..TURN_BUDGET).try_fold(task, |task, _| {
-            task.run();
-            take_slot(slot)
-        });
-        drop(end);
-        if let Some(t) = rest {
-            t.requeue();
-        }
-    });
 }
 
 /// Reports the end of a [`block_turn`] to the turn's pool.
@@ -811,11 +799,7 @@ mod checks {
                 n.unwrap_or(s)
             }
             3 | 4 if owned => {
-                let n = if op == 3 {
-                    pending(s)
-                } else {
-                    pending_spent(s)
-                };
+                let n = pending(s, if op == 3 { RUNNING } else { SCHEDULED });
                 let want = match (phase(s), op) {
                     (RUNNING, _) => IDLE,
                     (_, 3) => RUNNING,
@@ -1096,6 +1080,13 @@ mod tests {
         }
     }
 
+    /// A pool that lends no stand-ins.
+    struct Pool;
+    impl WorkerPool for Pool {
+        fn block(&self) {}
+        fn unblock(&self) {}
+    }
+
     type Link = Pin<Box<dyn Future<Output = ()> + Send>>;
 
     /// Each link spawns the next onto `q`, `left` more times.
@@ -1117,7 +1108,7 @@ mod tests {
         let total = TURN_BUDGET + 10;
         let (r, _h) = new(link(q.clone(), total - 1, Arc::clone(&ran)), q.clone());
         assert_eq!(q.0.scheduled(), 0);
-        run_turn(r, None);
+        run_turn(r, &Pool);
         assert_eq!(
             ran.load(Ordering::SeqCst),
             TURN_BUDGET as usize,
@@ -1137,11 +1128,6 @@ mod tests {
     /// slot off, a slotted task handed back.
     #[test]
     fn turn_cleans_up_on_unwind() {
-        struct Pool;
-        impl WorkerPool for Pool {
-            fn block(&self) {}
-            fn unblock(&self) {}
-        }
         #[derive(Clone)]
         struct Boom(Lifo);
         impl Schedule for Boom {
@@ -1169,8 +1155,7 @@ mod tests {
             })
         };
         let (r, _h) = new(fut, boom);
-        let pool = Pool;
-        let res = panic::catch_unwind(AssertUnwindSafe(|| run_turn(r, Some(&pool))));
+        let res = panic::catch_unwind(AssertUnwindSafe(|| run_turn(r, &Pool)));
         assert!(res.is_err(), "scheduler panic propagates");
         assert!(POOL.get().is_none(), "pool pointer cleared");
         assert!(matches!(SLOT.get(), Slot::Off), "slot off");

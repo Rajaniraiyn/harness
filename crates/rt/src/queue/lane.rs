@@ -162,7 +162,10 @@ impl LaneState {
         }
     }
 
-    fn act<S: Submit>(lane: &Arc<S>, claim: Claim) {
+    /// Claim the consumer the queue wants, if any, and start it outside the lock.
+    fn ask<S: Submit>(lane: &Arc<S>, mut q: MutexGuard<'_, Queue>) {
+        let claim = lane.state().claim::<S>(&mut q);
+        drop(q);
         match claim {
             Claim::None => {}
             Claim::Unpark => lane.unpark(),
@@ -184,9 +187,7 @@ impl LaneState {
             return;
         }
         q.tasks.push_all(tasks, origin);
-        let claim = state.claim::<S>(&mut q);
-        drop(q);
-        Self::act(lane, claim);
+        Self::ask(lane, q);
     }
 
     pub(crate) fn close(&self) {
@@ -201,12 +202,9 @@ impl LaneState {
     /// The consumer running this turn blocks: a backlog it would have
     /// drained gets a stand-in.
     pub(crate) fn block<S: Submit>(lane: &Arc<S>) {
-        let state = lane.state();
-        let mut q = state.lock();
+        let mut q = lane.state().lock();
         q.blocked += 1;
-        let claim = state.claim::<S>(&mut q);
-        drop(q);
-        Self::act(lane, claim);
+        Self::ask(lane, q);
     }
 
     pub(crate) fn unblock(&self) {
@@ -248,11 +246,9 @@ impl LaneState {
             if batch[0].is_none() {
                 return Some(q);
             }
-            let more = state.claim::<S>(&mut q);
-            drop(q);
-            Self::act(lane, more);
+            Self::ask(lane, q);
             let elapsed = pace.run(batch, |task| match state.kind {
-                Kind::Async => crate::task::run_turn(task, Some(lane)),
+                Kind::Async => crate::task::run_turn(task, lane),
                 Kind::Blocking => task.run(),
             });
             q = state.lock();
@@ -273,14 +269,10 @@ impl LaneState {
     #[cfg(any(windows, target_vendor = "apple", test))]
     pub(crate) fn drain<S: Submit>(lane: Arc<S>) {
         let (live, q) = lane.state().arrive();
-        let yielded = if let Some(mut q) = Self::consume(&lane, q, &mut Pace::new()) {
+        if let Some(mut q) = Self::consume(&lane, q, &mut Pace::new()) {
             live.retire(&mut q);
-            false
         } else {
             live.hand_off();
-            true
-        };
-        if yielded {
             lane.resubmit();
         }
     }
