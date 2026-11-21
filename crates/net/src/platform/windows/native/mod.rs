@@ -262,7 +262,9 @@ impl Shared {
             self.pool.put_h2(origin, &h2);
             return Ok(Link::H2(h2));
         }
-        drop(open.claim);
+        if let Some(claim) = open.claim {
+            claim.speaks_h1();
+        }
         Ok(Link::H1(conn, false))
     }
 

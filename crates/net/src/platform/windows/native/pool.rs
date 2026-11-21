@@ -61,8 +61,12 @@ struct Entry {
     origin: Origin,
     idle: Vec<Idle>,
     h2: Option<H2Slot>,
-    /// Negotiated h2 before (later connects are coalesced).
+    /// Negotiated h2 before.
     speaks_h2: bool,
+    /// Answered an h2 offer with HTTP/1.1 before: requests dial their own
+    /// connections at once. Until an origin is known either way, its
+    /// first dial decides for every request that arrives meanwhile.
+    speaks_h1: bool,
     /// Needs HTTP/1.1 (connection-bound Windows authentication).
     h1_only: bool,
     /// Leases out: open connections, idle ones included.
@@ -99,6 +103,7 @@ impl State {
                 idle: Vec::new(),
                 h2: None,
                 speaks_h2: false,
+                speaks_h1: false,
                 h1_only: false,
                 open: 0,
                 waiting: Waiters::default(),
@@ -112,7 +117,7 @@ impl State {
     /// knowledge past [`MAX_ORIGINS`].
     fn prune(&mut self) {
         self.origins
-            .retain(|e| !e.is_empty() || e.speaks_h2 || e.h1_only);
+            .retain(|e| !e.is_empty() || e.speaks_h2 || e.speaks_h1 || e.h1_only);
         let mut excess = self.origins.len().saturating_sub(MAX_ORIGINS);
         self.origins.retain(|e| {
             let drop = excess > 0 && e.is_empty();
@@ -192,6 +197,17 @@ impl Drop for Lease {
 pub(crate) struct Claim {
     pool: Arc<Pool>,
     origin: Origin,
+}
+
+impl Claim {
+    /// The dial negotiated HTTP/1.1: the origin is known to (waiters, and
+    /// later requests, open their own connections).
+    pub(crate) fn speaks_h1(self) {
+        if let Some(e) = self.pool.lock().find(&self.origin) {
+            e.speaks_h1 = true;
+            e.speaks_h2 = false;
+        }
+    }
 }
 
 impl Drop for Claim {
@@ -291,7 +307,9 @@ impl Pool {
                 None if open < self.limit => {
                     e.open += 1;
                     crate::platform::watch_network();
-                    let claim = h2 && e.speaks_h2;
+                    // Requests meanwhile wait for this dial's ALPN answer
+                    // unless the origin is known to answer HTTP/1.1.
+                    let claim = h2 && !e.speaks_h1;
                     if claim {
                         e.h2 = Some(H2Slot::Connecting);
                     }
@@ -365,6 +383,7 @@ impl Pool {
             let mut s = self.lock();
             let e = s.entry(origin);
             e.speaks_h2 = true;
+            e.speaks_h1 = false;
             e.h2 = Some(H2Slot::Ready(Arc::clone(conn)));
             e.waiting.take()
         };
@@ -455,4 +474,52 @@ async fn watch(pool: Weak<Pool>) {
         }
     })
     .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn origin() -> Origin {
+        Origin {
+            secure: true,
+            host: "example.test".into(),
+            port: 443,
+        }
+    }
+
+    fn get(pool: &Arc<Pool>) -> Poll<Lookup> {
+        pool.poll_get(&origin(), Alpn::H2, &Context::from_waker(Waker::noop()))
+    }
+
+    fn open(p: Poll<Lookup>) -> Open {
+        match p {
+            Poll::Ready(Lookup::Open(o)) => o,
+            _ => panic!("expected room for a new connection"),
+        }
+    }
+
+    /// A cold origin's first h2-offering dial holds the others until its
+    /// ALPN answer; an HTTP/1.1 answer lets them (and later ones) dial.
+    #[test]
+    fn cold_dials_wait_for_the_first_alpn() {
+        let pool = Arc::new(Pool::new(None));
+        let first = open(get(&pool));
+        assert!(first.claim.is_some(), "unknown origin: the first dial decides");
+        assert!(get(&pool).is_pending(), "the rest wait for it");
+        first.claim.expect("claim").speaks_h1();
+        let second = open(get(&pool));
+        assert!(second.claim.is_none(), "known HTTP/1.1: no waiting");
+        assert!(open(get(&pool)).claim.is_none());
+    }
+
+    /// A failed first dial releases the waiters; the next one decides.
+    #[test]
+    fn failed_cold_dial_hands_over() {
+        let pool = Arc::new(Pool::new(None));
+        let first = open(get(&pool));
+        assert!(get(&pool).is_pending());
+        drop(first.claim);
+        assert!(open(get(&pool)).claim.is_some());
+    }
 }
