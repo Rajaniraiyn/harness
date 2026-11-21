@@ -128,7 +128,7 @@ async fn main() {
 }
 
 /// UDP receive buffer of every socket here, as a production QUIC server sets it
-/// (quic-go asks for 7 MiB, MsQuic's server several MiB). The Windows default,
+/// (quic-go asks for 7 MiB, `MsQuic`'s server several MiB). The Windows default,
 /// 64 KiB, drops datagrams whenever a client sends faster than one tokio task
 /// drains them: WinHTTP's kernel-mode QUIC (http.sys + msquic.sys, send offload)
 /// lost 181 of 7,537 packets on ten 1 MiB uploads and took 1.18 s for them
