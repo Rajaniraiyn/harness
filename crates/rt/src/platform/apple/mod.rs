@@ -27,7 +27,7 @@ pub(crate) use timer::OsTimer;
 /// Process-global concurrent queue for `qos` (shared by tasks, timers and I/O sources).
 #[inline]
 fn global_queue(qos: Qos) -> DispatchRetained<DispatchQueue> {
-    DispatchQueue::global_queue(GlobalQueueIdentifier::QualityOfService(qos.to_dispatch()))
+    DispatchQueue::global_queue(GlobalQueueIdentifier::QualityOfService(qos.into()))
 }
 
 /// Pack an `Arc<T>` for a GCD context pointer.
