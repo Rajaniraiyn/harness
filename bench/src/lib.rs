@@ -268,13 +268,16 @@ pub struct Probe {
     cpu: Duration,
     cycles: Option<u64>,
     cswitches: Option<u64>,
+    system: Option<u64>,
 }
 
 impl Probe {
     /// Start measuring.
     pub fn start() -> Self {
         let cswitches = sys::cswitches();
+        let system = sys::system_cycles();
         Self {
+            system,
             wall: Instant::now(),
             cpu: sys::cpu_time(),
             cycles: sys::cycles(),
@@ -301,6 +304,9 @@ impl Probe {
             }
             if let (Some(a), Some(b)) = (self.cswitches, sys::cswitches()) {
                 report("cswitch_op", b.saturating_sub(a) as f64 / ops as f64);
+            }
+            if let (Some(a), Some(b)) = (self.system, sys::system_cycles()) {
+                report("kcycles_op", b.saturating_sub(a) as f64 / ops as f64);
             }
         }
         memory();
@@ -552,16 +558,11 @@ pub mod sys {
             -> i32;
         }
 
-        /// Context switches of this process's live threads (one
-        /// `SystemProcessInformation` snapshot; x64 layout, as in the driver's
-        /// `procinfo`). Threads that exited are not counted.
-        pub(super) fn cswitches() -> Option<u64> {
+        /// One `SystemProcessInformation` snapshot (every process, x64 layout as in
+        /// the driver's `procinfo`).
+        fn snapshot() -> Option<Vec<u8>> {
             const STATUS_INFO_LENGTH_MISMATCH: i32 =
                 i32::from_ne_bytes(0xC000_0004_u32.to_ne_bytes());
-            let u32_at = |b: &[u8], o: usize| -> u64 {
-                b.get(o..o + 4)
-                    .map_or(0, |v| u64::from(u32::from_le_bytes([v[0], v[1], v[2], v[3]])))
-            };
             let mut buf = vec![0u8; 1 << 20];
             loop {
                 let mut ret = 0;
@@ -574,30 +575,49 @@ pub mod sys {
                     buf.resize(len, 0);
                     continue;
                 }
-                if st < 0 {
-                    return None;
-                }
-                break;
+                return (st >= 0).then_some(buf);
             }
-            // SAFETY: trivially safe query.
-            let me = u64::from(unsafe { GetCurrentProcessId() });
+        }
+
+        fn u32_at(b: &[u8], o: usize) -> u64 {
+            b.get(o..o + 4)
+                .map_or(0, |v| u64::from(u32::from_le_bytes([v[0], v[1], v[2], v[3]])))
+        }
+
+        /// The snapshot entry of process `pid`.
+        fn entry(buf: &[u8], pid: u64) -> Option<&[u8]> {
             let mut off = 0;
             loop {
-                let p = &buf[off..];
-                let next = u32_at(p, 0);
-                let threads = u32_at(p, 4);
-                if u64::from_le_bytes(p[80..88].try_into().ok()?) == me {
-                    return Some(
-                        (0..threads as usize)
-                            .map(|t| u32_at(p, 256 + t * 80 + 64))
-                            .sum(),
-                    );
+                let p = buf.get(off..)?;
+                if u64::from_le_bytes(p.get(80..88)?.try_into().ok()?) == pid {
+                    return Some(p);
                 }
-                if next == 0 {
-                    return None;
+                match u32_at(p, 0) {
+                    0 => return None,
+                    next => off += next as usize,
                 }
-                off += next as usize;
             }
+        }
+
+        /// Context switches of this process's live threads (threads that exited
+        /// are not counted).
+        pub(super) fn cswitches() -> Option<u64> {
+            let buf = snapshot()?;
+            // SAFETY: trivially safe query.
+            let p = entry(&buf, u64::from(unsafe { GetCurrentProcessId() }))?;
+            Some(
+                (0..u32_at(p, 4) as usize)
+                    .map(|t| u32_at(p, 256 + t * 80 + 64))
+                    .sum(),
+            )
+        }
+
+        /// CPU cycles of the System process (PID 4): kernel work done on no
+        /// process's behalf, e.g. http.sys / msquic.sys serving WinHTTP's HTTP/3.
+        pub(super) fn system_cycles() -> Option<u64> {
+            let buf = snapshot()?;
+            let p = entry(&buf, 4)?;
+            Some(u64::from_le_bytes(p.get(24..32)?.try_into().ok()?))
         }
 
         fn mem() -> PROCESS_MEMORY_COUNTERS {
@@ -781,6 +801,15 @@ pub mod sys {
     /// voluntary + involuntary, `getrusage`).
     pub fn cswitches() -> Option<u64> {
         imp::cswitches()
+    }
+
+    /// CPU cycles of the kernel's System process (Windows), where WinHTTP's
+    /// HTTP/3 runs (http.sys + msquic.sys) and no client process is charged.
+    pub fn system_cycles() -> Option<u64> {
+        #[cfg(windows)]
+        return imp::system_cycles();
+        #[cfg(not(windows))]
+        None
     }
 
     /// CPU time and peak working set (bytes) of an exited child (its handle stays open
