@@ -36,7 +36,7 @@ impl Ping {
     async fn run_inner(self) -> Result<(), String> {
         let Self { url, method, .. } = &self;
         let count = self.count.get();
-        let timeout = self.timeout.max(Duration::from_millis(1));
+        let timeout = self.timeout;
         let interval = self.interval;
 
         let client = Client::builder()
