@@ -5,10 +5,14 @@
 //! `keepalive=MS`, `rtt=MS`, `bg=K`, `warm` (one request before the burst),
 //! `perreq` (a connect handle per request instead of one shared), `up=BYTES` (POST
 //! that many bytes to `/upload`), `chunk=BYTES` (write it with `WinHttpWriteData`
-//! pieces instead of in `WinHttpSendRequest`). Synchronous
+//! pieces instead of in `WinHttpSendRequest`), `close` (`/small?close`: a new
+//! connection per request), `autoproxy` (system proxy settings), `S<id>=<v>` /
+//! `R<id>=<v>` (any DWORD option on the session / every request). Synchronous
 //! session, `threads` OS threads for `conc`.
 //! Prints the protocols seen, requests flagged `FIRST_REQUEST` (opened their
-//! connection), distinct local endpoints, and wall time.
+//! connection), distinct local endpoints, wall time, `bench::Probe` metrics,
+//! `REQUEST_TIMES` phases and the last request's QUIC statistics.
+//! `bench-whprobe <base> ids [from to skip,..]` probes option ids instead.
 
 #[cfg(windows)]
 fn main() {
@@ -660,11 +664,17 @@ mod imp {
         let authority = base.split_once("://").expect("url").1;
         let (host, port) = authority.rsplit_once(':').expect("host:port");
         let (host, port) = (wide(host), port.parse::<u16>().expect("port"));
-        // SAFETY: valid agent string; no proxy.
+        // `autoproxy`: the system's proxy settings (the default build of `net`).
+        let access = if has(opts, "autoproxy") {
+            wh::WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY
+        } else {
+            wh::WINHTTP_ACCESS_TYPE_NO_PROXY
+        };
+        // SAFETY: valid agent string; no proxy strings.
         let session = H(unsafe {
             wh::WinHttpOpen(
                 wide("whprobe").as_ptr(),
-                wh::WINHTTP_ACCESS_TYPE_NO_PROXY,
+                access,
                 null(),
                 null(),
                 0,
