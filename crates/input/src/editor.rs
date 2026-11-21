@@ -62,7 +62,7 @@ impl Tty {
     fn detect() -> io::Result<Self> {
         // Pipes use cooked input whatever `TERM` says (CI and editors' shells
         // often export `TERM=dumb`).
-        if !(io::stdin().is_terminal() && io::stdout().is_terminal()) {
+        if !Editor::is_interactive() {
             return Ok(Self::Cooked);
         }
         let term_env = std::env::var_os("TERM");
@@ -130,6 +130,12 @@ impl Editor {
     /// An editor with the default key map and no suggestions.
     pub fn new() -> Self {
         Self::with_helper(())
+    }
+
+    /// Whether [`read_line`](Editor::read_line) edits interactively: stdin
+    /// and stdout are both terminals. Otherwise it reads plain lines.
+    pub fn is_interactive() -> bool {
+        io::stdin().is_terminal() && io::stdout().is_terminal()
     }
 }
 

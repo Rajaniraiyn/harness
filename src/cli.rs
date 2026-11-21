@@ -171,7 +171,12 @@ fn ping(p: &mut Parser) -> Result<Ping, Stop> {
                 ping.timeout = seconds(&raw)
                     .filter(|t| *t >= Duration::from_millis(1))
                     .ok_or_else(|| {
-                        invalid("--timeout", &raw, &"expected seconds, at least 0.001", USAGE)
+                        invalid(
+                            "--timeout",
+                            &raw,
+                            &"expected seconds, at least 0.001",
+                            USAGE,
+                        )
                     })?;
             }
             Arg::Short('X') | Arg::Long("method") => {
@@ -322,8 +327,15 @@ mod tests {
             None,
             "at least one request"
         );
-        assert_eq!(parse(&["ping", "-W", "0", "h"]), None, "a timeout that can pass");
-        assert!(parse(&["ping", "-W", "0.001", "h"]).is_some(), "1 ms is enough");
+        assert_eq!(
+            parse(&["ping", "-W", "0", "h"]),
+            None,
+            "a timeout that can pass"
+        );
+        assert!(
+            parse(&["ping", "-W", "0.001", "h"]).is_some(),
+            "1 ms is enough"
+        );
     }
 
     #[test]

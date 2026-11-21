@@ -1,6 +1,6 @@
 //! Default agent — echo REPL with a model banner.
 
-use std::io::{self, IsTerminal};
+use std::io;
 use std::process::ExitCode;
 
 use input::{Editor, Helper, Suggestion};
@@ -31,7 +31,9 @@ impl Agent {
             "" => "echo",
             m => m,
         };
-        let interactive = io::stdin().is_terminal();
+        // The editor's own test: with stdout redirected it reads plain lines,
+        // and loading the listing would be wasted.
+        let interactive = Editor::is_interactive();
 
         println!("harness · {model}");
 
@@ -88,15 +90,15 @@ const MENTION_LIMIT: usize = 50;
 /// `@path` mentions: files and folders from the work tree's git index.
 ///
 /// The index loads on a background thread at background QoS as soon as the
-/// REPL starts, so the first `@` normally finds it ready; outside a git work
-/// tree there are no suggestions. Tab descends into a folder (query stays
-/// open); Enter attaches a file or folder as an `@name` token (the line keeps
-/// the full path). Attached paths rank higher for the rest of the session.
+/// REPL starts, so the first `@` normally finds it ready; until it is, and
+/// outside a git work tree, there are no suggestions. Tab descends into a
+/// folder (query stays open); Enter attaches a file or folder as an `@name`
+/// token (the line keeps the full path). Attached paths rank higher for the
+/// rest of the session.
 #[derive(Debug, Default)]
 struct Mentions {
-    /// The background load and the background-QoS runtime it runs on (the
-    /// OS thread pool: Win32 thread pool, GCD), until its result is first
-    /// needed; both drop then.
+    /// The background load and the background-QoS runtime it runs on, until
+    /// the first mention after it finished; both drop then.
     loading: Option<(rt::Runtime, rt::JoinHandle<Option<find::Files>>)>,
     files: Option<find::Files>,
 }
@@ -116,10 +118,17 @@ impl Mentions {
         }
     }
 
-    /// The listing, waiting for the background load the first time.
+    /// The listing; `None` while the background load still runs. Never
+    /// waits for it: a keystroke must not wait on background-QoS I/O.
     fn files(&mut self) -> Option<&mut find::Files> {
-        if let Some((rt, load)) = self.loading.take() {
-            self.files = rt.block_on(load);
+        if let Some((_, load)) = &self.loading {
+            if !load.is_finished() {
+                return None;
+            }
+            if let Some((rt, load)) = self.loading.take() {
+                // Finished: takes the result without waiting.
+                self.files = rt.block_on(load);
+            }
         }
         self.files.as_mut()
     }
@@ -127,9 +136,11 @@ impl Mentions {
 
 /// The `@` mention the cursor is in: where it starts, the query typed so far,
 /// and whether it is quoted. `@path` runs to whitespace; `@"a b/c` (not yet
-/// closed) may hold spaces. The `@` must start a word (`a@b` is not one).
+/// closed) may hold spaces and `@`s. The `@` must start a word (`a@b` is not
+/// one).
 fn mention(before: &str) -> Option<(usize, &str, bool)> {
-    for (at, _) in before.rmatch_indices('@') {
+    let mut last = None;
+    for (at, _) in before.match_indices('@') {
         let opens_word = before[..at]
             .chars()
             .next_back()
@@ -137,15 +148,17 @@ fn mention(before: &str) -> Option<(usize, &str, bool)> {
         if !opens_word {
             continue;
         }
-        let rest = &before[at + 1..];
-        return match rest.strip_prefix('"') {
-            Some(q) if !q.contains('"') => Some((at, q, true)),
-            Some(_) => None,
-            None if rest.contains(char::is_whitespace) => None,
-            None => Some((at, rest, false)),
-        };
+        // The first open quote runs to the cursor, whatever it holds.
+        if let Some(q) = before[at + 1..].strip_prefix('"')
+            && !q.contains('"')
+        {
+            return Some((at, q, true));
+        }
+        last = Some(at);
     }
-    None
+    let at = last?;
+    let rest = &before[at + 1..];
+    (!rest.starts_with('"') && !rest.contains(char::is_whitespace)).then_some((at, rest, false))
 }
 
 /// The text a candidate inserts: quoted when it has whitespace or the user
@@ -161,6 +174,17 @@ fn mention_text(path: &str, quote: &str) -> String {
         format!("@{q}{path}")
     } else {
         format!("@{q}{path}{q} ")
+    }
+}
+
+/// The path `mention_text` inserted, undoing it exactly once: the path may
+/// itself start with `@`.
+fn mentioned_path(insert: &str) -> &str {
+    let text = insert.trim_end();
+    let text = text.strip_prefix('@').unwrap_or(text);
+    match text.strip_prefix('"') {
+        Some(quoted) => quoted.strip_suffix('"').unwrap_or(quoted),
+        None => text,
     }
 }
 
@@ -188,7 +212,7 @@ impl Helper for Mentions {
                 let (folder, name) = path.split_at(base);
                 // Offsets ascend: the name's follow the folder's.
                 let in_name = marks.split_off(marks.partition_point(|&m| m < base));
-                // Collected in place: no new allocation.
+                // One allocation (`split_off`); the shift collects in place.
                 let in_name = in_name.into_iter().map(|m| m - base).collect();
                 // Files and folders both get a token label so Enter can attach
                 // either; Tab into a folder skips the token (editor).
@@ -202,11 +226,7 @@ impl Helper for Mentions {
     }
 
     fn accepted(&mut self, s: &Suggestion) {
-        let path = s
-            .insert
-            .trim_end()
-            .trim_start_matches('@')
-            .trim_matches('"');
+        let path = mentioned_path(&s.insert);
         if let Some(files) = self.files() {
             files.boost(path);
         }
@@ -215,7 +235,7 @@ impl Helper for Mentions {
 
 #[cfg(test)]
 mod tests {
-    use super::{mention, mention_text};
+    use super::{mention, mention_text, mentioned_path};
 
     #[test]
     fn mentions_start_words_and_quotes_hold_spaces() {
@@ -232,6 +252,17 @@ mod tests {
             "inner @ is text"
         );
         assert_eq!(mention("é @ü"), Some((3, "ü", false)), "non-ASCII");
+        assert_eq!(
+            mention("@\"my dir/a @b"),
+            Some((0, "my dir/a @b", true)),
+            "a word-start @ inside an open quote is text"
+        );
+        assert_eq!(
+            mention("@\"a b\" @c"),
+            Some((7, "c", false)),
+            "after a closed one"
+        );
+        assert_eq!(mention("@\"a b\" @\"c d"), Some((7, "c d", true)));
     }
 
     #[test]
@@ -245,6 +276,12 @@ mod tests {
             "@\"plain.rs\" ",
             "the user opened a quote"
         );
+        // Accepting recovers the path from what was inserted, once.
+        for path in ["src/a.rs", "@notes.md", "my dir/a b.rs", "my dir/", "src/"] {
+            for quote in ["", "\""] {
+                assert_eq!(mentioned_path(&mention_text(path, quote)), path, "{path}");
+            }
+        }
         // A quoted folder accepted mid-mention keeps the query going.
         let open = mention_text("my dir/", "");
         assert_eq!(mention(&open), Some((0, "my dir/", true)));
