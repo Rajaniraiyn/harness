@@ -243,9 +243,20 @@ mod tests {
     /// could never raise it back).
     #[test]
     fn workers_do_not_inherit_a_lowered_creator() {
-        // Linux nice is per thread: `getpriority(PRIO_PROCESS, 0)` reads the caller's.
-        let nice = || rustix::process::getpriority_process(None).expect("getpriority");
-        let base = thread::spawn(nice).join().expect("baseline thread");
+        // The calling thread's (nice, policy): `/proc/thread-self/stat`
+        // fields 19 and 41. Both, since `Background` is `SCHED_IDLE` on Linux,
+        // which keeps the nice value as it was, and a nice band on Android.
+        let class = || {
+            let stat = std::fs::read_to_string("/proc/thread-self/stat").expect("stat");
+            let fields: Vec<&str> = stat
+                .rsplit_once(')')
+                .expect("comm")
+                .1
+                .split_whitespace()
+                .collect();
+            (fields[16].to_owned(), fields[38].to_owned())
+        };
+        let base = thread::spawn(class).join().expect("baseline thread");
         let background = Threads::lane(
             "rt-test-bg",
             Duration::from_secs(1),
@@ -255,8 +266,8 @@ mod tests {
         );
         let default = pool(1, Duration::from_secs(1));
         let (lowered, started) = crate::run(spawn(&background, async move {
-            let started = crate::run(spawn(&default, async move { nice() }));
-            (nice(), started)
+            let started = crate::run(spawn(&default, async move { class() }));
+            (class(), started)
         }));
         assert_ne!(lowered, base, "background worker lowered");
         assert_eq!(started, base, "default worker kept the neutral class");
