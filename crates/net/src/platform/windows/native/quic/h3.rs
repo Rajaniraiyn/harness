@@ -972,15 +972,8 @@ async fn drive(h3: Arc<H3Conn>) {
             h3.fail_all(&mut s, &err);
             return Poll::Ready(());
         }
-        let mut deadline = match (s.conn.timeout(), idle_at) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        };
-        if s.reqs.is_empty() && s.conn.is_established() {
-            let idle = s.idle_since + IDLE;
-            deadline = Some(deadline.map_or(idle, |d| d.min(idle)));
-        }
-        if let Some(at) = deadline {
+        let unused = (s.reqs.is_empty() && s.conn.is_established()).then(|| s.idle_since + IDLE);
+        if let Some(at) = [s.conn.timeout(), idle_at, unused].into_iter().flatten().min() {
             let t = s.timer.get_or_insert_with(|| Box::new(rt::sleep_until(at)));
             t.reset(at);
             if Pin::new(&mut **t).poll(cx).is_ready() {
