@@ -350,6 +350,12 @@ impl Term {
             // Best effort: a console that took VT input also takes it back.
             let _ = self.hin.set_mode(self.raw_in());
         }
+        // Bytes already here came as VT input (keys typed with the probe's
+        // reply, a paste): decode them so, an unfinished key timing out,
+        // before records take over.
+        self.bytes.time_out();
+        self.chars.time_out();
+        let _ = self.decode_vt();
         self.bytes = Pending::default();
         self.chars = Pending::default();
     }
@@ -960,6 +966,18 @@ mod tests {
         feed(&mut t, "\x1b[?61;1c");
         assert_eq!(t.vt_input, VtInput::Off, "DA1 first: no win32-input-mode");
         assert!(!t.vt);
+
+        // Keys typed behind the reply that ends the probe still count.
+        let mut t = vt_term();
+        t.vt_input = VtInput::Probing(std::time::Instant::now() + PROBE_TIMEOUT);
+        feed(&mut t, "\x1b[?61;1cab");
+        assert_eq!(
+            keys(&mut t),
+            [
+                KeyEvent::plain(KeyCode::Char('a')),
+                KeyEvent::plain(KeyCode::Char('b'))
+            ]
+        );
 
         let mut t = vt_term();
         t.vt_input = VtInput::Probing(std::time::Instant::now());

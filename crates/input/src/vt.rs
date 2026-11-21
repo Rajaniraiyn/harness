@@ -375,6 +375,15 @@ impl Pending {
         }
     }
 
+    /// No more bytes will come for this stream: the next decode times out
+    /// where it stalled, whatever its deadline.
+    #[cfg(windows)]
+    pub(crate) fn time_out(&mut self) {
+        if self.deadline().is_some() {
+            self.expired = true;
+        }
+    }
+
     /// Decode the next key from the bytes that are here.
     pub(crate) fn next_key(&mut self) -> std::io::Result<Decoded> {
         if !self.ready() {
