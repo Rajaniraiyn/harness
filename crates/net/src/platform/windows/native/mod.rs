@@ -107,7 +107,7 @@ pub(super) struct Shared {
     /// The QUIC credential (TLS 1.3 only, AES-GCM suites).
     quic_cred: OnceLock<Result<Arc<quic::Credential>, NetError>>,
     /// One HTTP/3 connection per origin.
-    h3: Mutex<std::collections::HashMap<Origin, Arc<quic::H3Conn>>>,
+    h3: Mutex<crate::platform::windows::vecmap::VecMap<Origin, Arc<quic::H3Conn>>>,
     /// Peers that challenged with `Negotiate` / `NTLM` (newest last):
     /// fresh connections to them answer up front, so a request body goes
     /// out once. `None`: a server that answered without a challenge.
@@ -204,6 +204,8 @@ impl Shared {
                 Arc::clone(c)
             } else {
                 let c = quic::H3Conn::connect(Arc::clone(self.quic_cred()?), &origin.host, addr)?;
+                // Closed connections of other origins go too: the pool holds live ones.
+                pool.retain(|_, c| c.is_open());
                 pool.insert(origin.clone(), Arc::clone(&c));
                 c
             }

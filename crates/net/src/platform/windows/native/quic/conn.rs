@@ -17,7 +17,9 @@
     reason = "QUIC wire flags (FIN, application close, key phase) are booleans on the wire"
 )]
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
+
+use crate::platform::windows::vecmap::VecMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -399,7 +401,7 @@ pub(crate) struct Conn {
     max_stream_data_pending: Vec<u64>,
     control_pending: Vec<Retx>,
     path_response: Option<[u8; 8]>,
-    streams: HashMap<u64, Stream>,
+    streams: VecMap<u64, Stream>,
     send_queue: VecDeque<u64>,
     next_bidi: u64,
     next_uni: u64,
@@ -470,7 +472,7 @@ impl Conn {
             max_stream_data_pending: Vec::new(),
             control_pending: Vec::new(),
             path_response: None,
-            streams: HashMap::new(),
+            streams: VecMap::new(),
             send_queue: VecDeque::new(),
             next_bidi: 0,
             next_uni: 2,
@@ -549,7 +551,7 @@ impl Conn {
             rx_max: self.local.stream_window,
             ..Default::default()
         };
-        self.streams.insert(id, s);
+        self.streams.insert_new(id, s);
         Some(id)
     }
 
@@ -564,7 +566,7 @@ impl Conn {
             tx_max: self.peer.max_stream_data_uni,
             ..Default::default()
         };
-        self.streams.insert(id, s);
+        self.streams.insert_new(id, s);
         Some(id)
     }
 
@@ -963,10 +965,13 @@ impl Conn {
             Frame::MaxData(m) => {
                 if m > self.tx_max_data {
                     self.tx_max_data = m;
-                    let ids: Vec<u64> = self.streams.keys().copied().collect();
-                    for id in ids {
+                    // One pass (what `queue_send` checks, per stream).
+                    let established = self.state == State::Established;
+                    for (&id, s) in &self.streams {
                         self.events.push(Event::Writable(id));
-                        self.queue_send(id);
+                        if established && s.has_tx() && !self.send_queue.contains(&id) {
+                            self.send_queue.push_back(id);
+                        }
                     }
                 }
             }
@@ -1129,7 +1134,7 @@ impl Conn {
                 // Opening stream n implicitly opens every lower one.
                 for k in self.peer_uni_opened..=n {
                     let sid = k * 4 + 3;
-                    self.streams.insert(
+                    self.streams.insert_new(
                         sid,
                         Stream {
                             rx_max: self.local.stream_window,

@@ -9,7 +9,9 @@
 //! for SETTINGS and GOAWAY; QPACK and unknown peer streams are drained and
 //! ignored. Server push is never enabled (no `MAX_PUSH_ID`).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
+
+use crate::platform::windows::vecmap::VecMap;
 use std::future::poll_fn;
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -205,8 +207,8 @@ struct Uni {
 
 struct State {
     conn: Conn,
-    reqs: HashMap<u64, Req>,
-    by_stream: HashMap<u64, u64>,
+    reqs: VecMap<u64, Req>,
+    by_stream: VecMap<u64, u64>,
     /// Requests waiting for the handshake or a stream credit, in order.
     queued: VecDeque<u64>,
     next_req: u64,
@@ -269,8 +271,8 @@ impl H3Conn {
         let h3 = Arc::new(Self {
             state: Mutex::new(State {
                 conn,
-                reqs: HashMap::new(),
-                by_stream: HashMap::new(),
+                reqs: VecMap::new(),
+                by_stream: VecMap::new(),
                 queued: VecDeque::new(),
                 next_req: 0,
                 uni: Vec::new(),
@@ -374,7 +376,7 @@ impl H3Conn {
         }
         let rid = s.next_req;
         s.next_req += 1;
-        s.reqs.insert(
+        s.reqs.insert_new(
             rid,
             Req {
                 stream: None,
@@ -432,7 +434,7 @@ impl H3Conn {
             let req = s.reqs.get_mut(&rid).expect("queued request");
             let frames = req.request.take().unwrap_or_default();
             req.stream = Some(id);
-            s.by_stream.insert(id, rid);
+            s.by_stream.insert_new(id, rid);
             s.conn.write(id, &frames, true);
         }
     }

@@ -12,6 +12,8 @@ mod ffi;
 mod native;
 #[cfg(feature = "winsock-transport")]
 mod proxy;
+#[cfg(feature = "winsock-transport")]
+mod vecmap;
 #[cfg(not(feature = "winsock-transport"))]
 mod transfer;
 #[cfg(not(feature = "winsock-transport"))]

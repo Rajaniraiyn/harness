@@ -15,7 +15,7 @@
 //! replaces a newer one. A failed resolution goes direct for [`FAILED_TTL`]
 //! (what `WinHTTP`'s own auto-proxy does when no PAC / WPAD answers).
 
-use std::collections::HashMap;
+use super::vecmap::VecMap;
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -76,7 +76,7 @@ enum Slot {
 
 #[derive(Default)]
 struct State {
-    routes: HashMap<Origin, Slot>,
+    routes: VecMap<Origin, Slot>,
     /// Proxies that refused a connection, skipped until the instant.
     bad: Vec<(Box<[u16]>, Instant)>,
     /// Last resolution id handed out.
@@ -131,10 +131,17 @@ impl ProxyCache {
             let now = Instant::now();
             s.routes
                 .retain(|_, slot| !matches!(slot, Slot::Ready { until, .. } if *until <= now));
+            // The route expiring soonest (not the first in table order:
+            // removal reorders the table).
             let stale = s
                 .routes
                 .iter()
-                .find_map(|(o, slot)| matches!(slot, Slot::Ready { .. }).then(|| o.clone()));
+                .filter_map(|(o, slot)| match slot {
+                    Slot::Ready { until, .. } => Some((until, o)),
+                    Slot::Pending { .. } => None,
+                })
+                .min_by_key(|&(until, _)| *until)
+                .map(|(_, o)| o.clone());
             if let Some(o) = stale.filter(|_| s.routes.len() >= MAX_ORIGINS) {
                 s.routes.remove(&o);
             }
