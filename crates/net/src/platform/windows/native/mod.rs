@@ -327,6 +327,8 @@ enum Link {
 }
 
 async fn run(shared: Arc<Shared>, req: Prepared, tx: ChunkSender) {
+    #[cfg(test)]
+    let _live = super::Live::new(&super::LIVE_TRANSFERS);
     let flow = Arc::new(Flow::default());
     tx.set_control(Arc::clone(&flow) as Arc<dyn BodyControl>);
     match exchange(&shared, req, &tx, &flow).await {

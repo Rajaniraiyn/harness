@@ -515,11 +515,33 @@ const _: () = {
     assert_send_sync::<PlatformWebSocket>();
 };
 
-/// Live [`transfer::Transfer`] / WebSocket contexts — proves contexts are reclaimed.
+/// Live transfers / `WebSocket`s of either stack (`WinHTTP` contexts, native
+/// exchanges and sockets): proves they are reclaimed.
 #[cfg(test)]
 static LIVE_TRANSFERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 #[cfg(test)]
 static LIVE_WS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// One count of a `LIVE_*` counter, held for a native exchange's or
+/// socket's life (the WinHTTP contexts count in their own `Drop`).
+#[cfg(all(test, feature = "winsock-transport"))]
+#[derive(Debug)]
+struct Live(&'static std::sync::atomic::AtomicUsize);
+
+#[cfg(all(test, feature = "winsock-transport"))]
+impl Live {
+    fn new(counter: &'static std::sync::atomic::AtomicUsize) -> Self {
+        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self(counter)
+    }
+}
+
+#[cfg(all(test, feature = "winsock-transport"))]
+impl Drop for Live {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
 
 #[cfg(test)]
 mod tests;

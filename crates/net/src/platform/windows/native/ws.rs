@@ -349,6 +349,8 @@ struct State {
 /// Native WebSocket (no task, no thread).
 pub(crate) struct NativeWebSocket {
     state: Mutex<State>,
+    #[cfg(test)]
+    _live: super::super::Live,
 }
 
 impl std::fmt::Debug for NativeWebSocket {
@@ -555,6 +557,8 @@ impl NativeWebSocket {
                 last_rx: Instant::now(),
                 probe: None,
             }),
+            #[cfg(test)]
+            _live: super::super::Live::new(&super::super::LIVE_WS),
         }
     }
 
