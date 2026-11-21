@@ -699,6 +699,92 @@ pub(crate) mod tests {
         );
     }
 
+    /// `Pending` (never waits; expired at each gap) decodes random input
+    /// split into random bursts to the keys a blocking read of the same
+    /// bursts gives: its re-decode-on-stall design is exactly that.
+    #[test]
+    fn pending_matches_blocking_decode() {
+        const PIECES: &[&[u8]] = &[
+            b"a",
+            b"Z",
+            b"\r",
+            b"\n",
+            b"\t",
+            b"\x7f",
+            b"\x01",
+            b"\x1b",
+            b"\x1b[",
+            b"\x1b[A",
+            b"\x1b[1;5C",
+            b"\x1bO",
+            b"\x1bOP",
+            b"\x1b[3~",
+            b"\x1b[13;2u",
+            b"\x1b[<0;1;2M",
+            b"\x1b[200~",
+            b"\x1b[201~",
+            b"\xc3",
+            b"\xa9",
+            "é".as_bytes(),
+            "👍".as_bytes(),
+            b"\xe1",
+            b"\x1b\x1b[B",
+            b";",
+            b"2",
+        ];
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for round in 0..5_000 {
+            let bytes: Vec<u8> = (0..next() % 12)
+                .flat_map(|_| {
+                    PIECES[(next() % PIECES.len() as u64) as usize]
+                        .iter()
+                        .copied()
+                })
+                .collect();
+            let mut cuts: Vec<usize> = (0..next() % 4)
+                .map(|_| (next() as usize) % (bytes.len() + 1))
+                .collect();
+            cuts.sort_unstable();
+            let mut bursts: Vec<&[u8]> = Vec::new();
+            let mut at = 0;
+            for c in cuts.into_iter().chain([bytes.len()]) {
+                bursts.push(&bytes[at..c]);
+                at = c;
+            }
+            // Two gaps with no bytes between are one gap.
+            bursts.retain(|b| !b.is_empty());
+            // A paste left open waits forever here but ends with the input
+            // there: close any, both ways.
+            bursts.push(PASTE_END);
+            let want = keys_b(&bursts);
+            let mut p = Pending::default();
+            let mut got = Vec::new();
+            let drain = |p: &mut Pending, got: &mut Vec<KeyEvent>| loop {
+                match p.next_key().expect("decode") {
+                    Decoded::Key(k) => got.push(k),
+                    Decoded::NeedMore => break,
+                    _ => {}
+                }
+            };
+            for b in &bursts {
+                p.extend(b);
+                drain(&mut p, &mut got);
+                // The gap: a stalled key's wait times out.
+                while p.deadline().is_some() {
+                    p.expire(later());
+                    drain(&mut p, &mut got);
+                }
+            }
+            assert_eq!(got, want, "round {round}: {bursts:?}");
+        }
+    }
+
     /// Past every deadline a test sets.
     fn later() -> std::time::Instant {
         std::time::Instant::now() + Duration::from_secs(1)
