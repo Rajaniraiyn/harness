@@ -217,8 +217,12 @@ fn static_entry(index: usize) -> Result<(&'static str, &'static str), NetError> 
     STATIC.get(index).copied().ok_or_else(|| bad("static index"))
 }
 
-/// Decode a response field section.
-pub(crate) fn decode(b: &[u8]) -> Result<Block, NetError> {
+/// Decode a response field section of at most `limit` bytes decoded
+/// (RFC 9114 §4.2.2: names + values + 32 per field, the size our
+/// `SETTINGS_MAX_FIELD_SECTION_SIZE` announces): static references and
+/// Huffman expand, so the encoded bound alone does not cap memory.
+pub(crate) fn decode(b: &[u8], limit: usize) -> Result<Block, NetError> {
+    let mut size = 0usize;
     let mut at = 0;
     if integer(b, &mut at, 8)? != 0 {
         return Err(bad("dynamic table reference (capacity is 0)"));
@@ -248,6 +252,10 @@ pub(crate) fn decode(b: &[u8]) -> Result<Block, NetError> {
         } else {
             return Err(bad("post-base reference"));
         };
+        size += name.len() + value.len() + 32;
+        if size > limit {
+            return Err(bad("field section over SETTINGS_MAX_FIELD_SECTION_SIZE"));
+        }
         block.add(Name::parse(name), value).map_err(bad)?;
     }
     Ok(block)
@@ -275,18 +283,47 @@ mod tests {
         indexed(&mut b, 53);
         name_ref(&mut b, 4, b"13");
         b.extend_from_slice(&[0x23, b'x', b'-', b'a', 0x01, b'b']);
-        let block = decode(&b).expect("decodes");
+        let block = decode(&b, 1 << 16).expect("decodes");
         assert_eq!(block.status, Some(200), "status");
         assert_eq!(block.headers["content-type"], "text/plain", "ct");
         assert_eq!(block.headers["content-length"], "13", "cl");
         assert_eq!(block.headers["x-a"], "b", "literal");
     }
 
+    /// Random field sections: decoded or rejected, and what decodes
+    /// stays within the decoded-size limit.
+    #[test]
+    fn hostile_sections_are_bounded() {
+        let mut rng = super::super::fuzz::Rng(0x2545_f491_4f6c_dd1d);
+        for _ in 0..50_000 {
+            let mut b = vec![0, 0];
+            for _ in 0..rng.below(12) {
+                match rng.below(4) {
+                    0 => indexed(&mut b, rng.below(110) as usize),
+                    1 => name_ref(&mut b, rng.below(100) as usize, &rng.some(8)),
+                    2 => b.push(0xff), // a maximal static index, then more
+                    _ => b.extend(rng.some(6)),
+                }
+            }
+            let limit = 1 + rng.below(400) as usize;
+            if let Ok(block) = decode(&b, limit) {
+                let size: usize = block.headers.iter().map(|(k, v)| k.as_str().len() + v.len() + 32).sum();
+                assert!(size <= limit, "{size} > {limit}");
+            }
+        }
+        // 1-byte references to a 76-byte static entry stop at the limit.
+        let mut b = vec![0, 0];
+        for _ in 0..1000 {
+            indexed(&mut b, 85);
+        }
+        assert!(decode(&b, 1 << 12).is_err(), "amplification");
+    }
+
     #[test]
     fn rejects_dynamic_references() {
-        assert!(decode(&[1, 0]).is_err(), "required insert count");
-        assert!(decode(&[0, 0, 0x80]).is_err(), "dynamic indexed");
-        assert!(decode(&[0, 0, 0x10]).is_err(), "post-base");
+        assert!(decode(&[1, 0], 1 << 16).is_err(), "required insert count");
+        assert!(decode(&[0, 0, 0x80], 1 << 16).is_err(), "dynamic indexed");
+        assert!(decode(&[0, 0, 0x10], 1 << 16).is_err(), "post-base");
     }
 
     #[test]

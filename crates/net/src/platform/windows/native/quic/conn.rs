@@ -1946,6 +1946,7 @@ impl Conn {
 
 #[cfg(test)]
 mod tests {
+    use super::super::fuzz::Rng;
     use super::*;
 
     #[test]
@@ -1960,51 +1961,6 @@ mod tests {
         add_range(&mut r, 3, 4);
         assert_eq!(r, vec![(1, 7)], "all");
         assert!(in_ranges(&r, 4) && !in_ranges(&r, 8), "membership");
-    }
-
-    /// Xorshift64: reproducible pseudo-random input.
-    pub(super) struct Rng(pub(super) u64);
-
-    impl Rng {
-        pub(super) fn next(&mut self) -> u64 {
-            self.0 ^= self.0 << 13;
-            self.0 ^= self.0 >> 7;
-            self.0 ^= self.0 << 17;
-            self.0
-        }
-
-        pub(super) fn below(&mut self, n: u64) -> u64 {
-            self.next() % n.max(1)
-        }
-
-        /// A varint value biased to the edges parsers get wrong.
-        pub(super) fn edge(&mut self) -> u64 {
-            const EDGES: [u64; 14] = [
-                0,
-                1,
-                2,
-                3,
-                4,
-                7,
-                63,
-                64,
-                16_383,
-                16_384,
-                (1 << 30) - 1,
-                1 << 30,
-                (1 << 62) - 2,
-                (1 << 62) - 1,
-            ];
-            match self.below(4) {
-                0 => EDGES[self.below(EDGES.len() as u64) as usize],
-                1 => self.below(1 << 62),
-                _ => self.below(4096),
-            }
-        }
-
-        pub(super) fn bytes(&mut self, n: usize) -> Vec<u8> {
-            (0..n).map(|_| self.next() as u8).collect()
-        }
     }
 
     const TEST_LOCAL: Local = Local {

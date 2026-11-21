@@ -321,6 +321,31 @@ mod tests {
         assert_eq!(Reader::new(&[0x7b, 0xbd]).varint(), Some(15_293), "2-byte");
     }
 
+    /// Random bytes: headers stay inside the datagram, varints never
+    /// read past it, packet-number decoding never overflows.
+    #[test]
+    fn hostile_headers_stay_in_bounds() {
+        let mut rng = super::super::fuzz::Rng(0x9e37_79b9_7f4a_7c15);
+        for _ in 0..100_000 {
+            let n = rng.below(80) as usize;
+            let mut b = rng.bytes(n);
+            if let Some(f) = b.first_mut() {
+                *f |= 0x40;
+            }
+            if let Some(h) = parse_header(&b, rng.below(21) as usize) {
+                assert!(h.pn_at <= h.end && h.end <= b.len(), "{h:?} in {}", b.len());
+                assert!(h.dcid.len() <= 255 && h.scid.len() <= 255, "ids");
+            }
+            let mut r = Reader::new(&b);
+            while r.varint().is_some() {}
+            assert!(r.at <= b.len(), "reader past the end");
+            let largest = (rng.next() >> 2).checked_sub(1);
+            let bits = 8 * (1 + rng.below(4)) as u32;
+            let pn = decode_pn(largest, rng.next() & ((1 << bits) - 1), bits);
+            assert!(pn < 1 << 62 || largest.is_some_and(|l| l >= (1 << 62) - (1 << bits)), "pn {pn}");
+        }
+    }
+
     #[test]
     fn packet_number_decoding() {
         // RFC 9000 A.3.

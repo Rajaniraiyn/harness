@@ -372,6 +372,58 @@ mod tests {
         assert_eq!(r.left(), 0, "consumed");
     }
 
+    /// Random bytes: the parser always progresses or errors, never reads
+    /// past the payload; ACK ranges it returns are well-formed.
+    #[test]
+    fn hostile_frames_parse_or_error() {
+        let mut rng = super::super::fuzz::Rng(0x2545_f491_4f6c_dd1d);
+        for _ in 0..100_000 {
+            let n = rng.below(64) as usize;
+            let mut b = rng.bytes(n);
+            if let Some(f) = b.first_mut() {
+                *f &= 0x1f; // mostly known frame types
+            }
+            let mut r = Reader::new(&b);
+            while r.left() > 0 {
+                let at = r.at;
+                match parse(&mut r) {
+                    Ok(Frame::Ack { largest, ranges, .. }) => {
+                        assert_eq!(ranges[0].1, largest, "first range ends at largest");
+                        assert!(ranges.windows(2).all(|w| w[1].1 + 1 < w[0].0), "descending, gapped");
+                        assert!(ranges.iter().all(|&(lo, hi)| lo <= hi), "ordered");
+                    }
+                    Ok(Frame::Stream { offset, data, .. } | Frame::Crypto { offset, data }) => {
+                        assert!(offset + (data.len() as u64) < 1 << 62, "data limit");
+                    }
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+                assert!(r.at > at && r.at <= b.len(), "progress inside the payload");
+            }
+        }
+    }
+
+    #[test]
+    fn ack_ranges_roundtrip_randomly() {
+        let mut rng = super::super::fuzz::Rng(0xdead_beef_cafe_f00d);
+        for _ in 0..10_000 {
+            let mut ranges = Vec::new();
+            let mut hi = rng.below(1 << 40) + 1000;
+            for _ in 0..=rng.below(10) {
+                let lo = hi.saturating_sub(rng.below(50));
+                ranges.push((lo, hi));
+                let Some(next) = lo.checked_sub(2 + rng.below(50)) else { break };
+                hi = next;
+            }
+            let delay = rng.below(1 << 30);
+            let mut b = Vec::new();
+            put_ack(&mut b, &ranges, delay);
+            assert_eq!(b.len(), ack_len(&ranges, delay), "length");
+            let f = parse(&mut Reader::new(&b)).expect("parses");
+            assert_eq!(f, Frame::Ack { largest: ranges[0].1, delay, ranges }, "roundtrip");
+        }
+    }
+
     #[test]
     fn malformed_frames_are_errors() {
         // ACK whose first range goes below zero.

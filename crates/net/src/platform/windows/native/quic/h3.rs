@@ -41,6 +41,15 @@ const FRAME_DATA: u64 = 0x00;
 const FRAME_HEADERS: u64 = 0x01;
 const FRAME_SETTINGS: u64 = 0x04;
 const FRAME_GOAWAY: u64 = 0x07;
+const H3_FRAME_ERROR: u64 = 0x106;
+const H3_EXCESSIVE_LOAD: u64 = 0x107;
+const H3_ID_ERROR: u64 = 0x108;
+const H3_SETTINGS_ERROR: u64 = 0x109;
+const H3_STREAM_CREATION_ERROR: u64 = 0x103;
+const H3_CLOSED_CRITICAL_STREAM: u64 = 0x104;
+const STREAM_CONTROL: u64 = 0x00;
+const STREAM_QPACK_ENCODER: u64 = 0x02;
+const STREAM_QPACK_DECODER: u64 = 0x03;
 /// Largest response field section we buffer (our SETTINGS says so).
 const MAX_FIELD_SECTION: u64 = 64 << 10;
 /// Idle connections close after this (the pool's TCP idle limit).
@@ -112,9 +121,17 @@ impl Frames {
                     }
                     continue;
                 }
+                match ty {
+                    // HTTP/2 frame types with no HTTP/3 meaning (§7.2.8),
+                    // and MAX_PUSH_ID, which only clients send.
+                    0x02 | 0x06 | 0x08 | 0x09 | 0x0d => return Err(H3_FRAME_UNEXPECTED),
+                    // Push is never enabled (no MAX_PUSH_ID sent).
+                    0x03 | 0x05 => return Err(H3_ID_ERROR),
+                    _ => {}
+                }
                 let keep = ty == FRAME_HEADERS || ty == FRAME_SETTINGS || ty == FRAME_GOAWAY;
                 if keep && len > MAX_FIELD_SECTION {
-                    return Err(0x101); // H3_GENERAL_PROTOCOL_ERROR (excessive)
+                    return Err(H3_EXCESSIVE_LOAD);
                 }
                 if !keep {
                     // Unknown / reserved frame types are skipped (RFC 9114 §9).
@@ -165,6 +182,8 @@ struct Req {
     sink: Sink,
     frames: Frames,
     remote_done: bool,
+    /// A second HEADERS (trailers) arrived: nothing may follow.
+    trailers: bool,
     failed: Option<NetError>,
     flow: Arc<Flow>,
     /// The requester went away before attaching.
@@ -181,6 +200,8 @@ struct Uni {
     ty: Option<u64>,
     buf: Vec<u8>,
     frames: Frames,
+    /// Control stream: SETTINGS arrived.
+    settings: bool,
 }
 
 struct State {
@@ -192,6 +213,8 @@ struct State {
     next_req: u64,
     uni: HashMap<u64, Uni>,
     control_open: bool,
+    /// Peer control / QPACK streams seen (bit = stream type).
+    critical: u8,
     goaway: Option<u64>,
     error: Option<NetError>,
     /// Requesters waiting for the connection to be usable.
@@ -245,6 +268,7 @@ impl H3Conn {
                 next_req: 0,
                 uni: HashMap::new(),
                 control_open: false,
+                critical: 0,
                 goaway: None,
                 error: None,
                 ready_wakers: Vec::new(),
@@ -351,6 +375,7 @@ impl H3Conn {
                 sink: Sink::Buffer(Vec::new()),
                 frames: Frames::default(),
                 remote_done: false,
+                trailers: false,
                 failed: None,
                 flow: Arc::clone(flow),
                 discarded: false,
@@ -536,8 +561,7 @@ impl H3Conn {
         };
         let mut items = Vec::new();
         if let Err(code) = req.frames.feed(&Bytes::from(data), &mut items) {
-            s.conn.reset(id, code);
-            abort_req(s, rid, NetError::Protocol(format!("HTTP/3 frame error {code:#x}")).into());
+            Self::frame_error(s, rid, id, code);
             return;
         }
         for item in items {
@@ -547,7 +571,7 @@ impl H3Conn {
             match item {
                 Item::Headers(b) => {
                     if matches!(req.head, HeadSlot::Pending(_)) {
-                        match qpack::decode(&b) {
+                        match qpack::decode(&b, MAX_FIELD_SECTION as usize) {
                             Ok(block) if block.status.is_some_and(|c| c < 200) => {} // 1xx
                             Ok(block) => set_head(req, Ok(block)),
                             Err(e) => {
@@ -556,14 +580,16 @@ impl H3Conn {
                                 return;
                             }
                         }
+                    } else if std::mem::replace(&mut req.trailers, true) {
+                        Self::frame_error(s, rid, id, H3_FRAME_UNEXPECTED);
+                        return;
                     }
                     // Trailers: ignored.
                 }
                 Item::Data(d) => {
                     req.seen = Instant::now();
-                    if matches!(req.head, HeadSlot::Pending(_)) {
-                        s.conn.reset(id, H3_FRAME_UNEXPECTED);
-                        abort_req(s, rid, NetError::Protocol("HTTP/3 DATA before HEADERS".into()).into());
+                    if matches!(req.head, HeadSlot::Pending(_)) || req.trailers {
+                        Self::frame_error(s, rid, id, H3_FRAME_UNEXPECTED);
                         return;
                     }
                     match &mut req.sink {
@@ -576,7 +602,11 @@ impl H3Conn {
                         Sink::Discard => {}
                     }
                 }
-                Item::Other(..) => {}
+                // SETTINGS / GOAWAY belong on the control stream.
+                Item::Other(..) => {
+                    Self::frame_error(s, rid, id, H3_FRAME_UNEXPECTED);
+                    return;
+                }
             }
         }
         let Some(req) = s.reqs.get_mut(&rid) else {
@@ -621,8 +651,19 @@ impl H3Conn {
         }
     }
 
+    /// A malformed request stream: an oversized field section resets the
+    /// stream; anything else is a connection error (RFC 9114 §8).
+    fn frame_error(s: &mut State, rid: u64, id: u64, code: u64) {
+        if code == H3_EXCESSIVE_LOAD {
+            s.conn.reset(id, code);
+        } else {
+            s.conn.close(code);
+        }
+        abort_req(s, rid, NetError::Protocol(format!("HTTP/3 frame error {code:#x}")).into());
+    }
+
     fn uni_data(&self, s: &mut State, id: u64) {
-        let (data, fin, _) = s.conn.read(id);
+        let (data, fin, reset) = s.conn.read(id);
         let Some(u) = s.uni.get_mut(&id) else {
             return;
         };
@@ -635,51 +676,95 @@ impl H3Conn {
             };
             u.ty = Some(ty);
             data = u.buf.split_off(r.at);
-            u.buf.clear();
+            u.buf = Vec::new();
+            if matches!(ty, STREAM_CONTROL | STREAM_QPACK_ENCODER | STREAM_QPACK_DECODER) {
+                // One of each (RFC 9114 §6.2.1, RFC 9204 §4.2).
+                if s.critical & (1 << ty) != 0 {
+                    s.conn.close(H3_STREAM_CREATION_ERROR);
+                    return;
+                }
+                s.critical |= 1 << ty;
+            }
         }
         let ty = u.ty.unwrap_or(u64::MAX);
-        if ty == 0x00 {
-            let mut items = Vec::new();
-            if u.frames.feed(&Bytes::from(data), &mut items).is_err() {
-                s.conn.close(0x101);
-                return;
-            }
-            for item in items {
-                if let Item::Other(FRAME_GOAWAY, p) = item {
-                    let last = Reader::new(&p).varint().unwrap_or(0);
-                    s.goaway = Some(last);
-                    self.open.store(false, Ordering::Release);
-                    // Queued requests go to a new connection. Ones already
-                    // sent wait for their answer or reset: some servers
-                    // send the last accepted stream's ID rather than the
-                    // next one, so the ID alone is not proof. If the
-                    // connection closes first, those at or above the ID
-                    // were not processed and retry (`fail_all`).
-                    let rids: Vec<u64> = s
-                        .reqs
-                        .iter()
-                        .filter(|(_, r)| r.stream.is_none())
-                        .map(|(&k, _)| k)
-                        .collect();
-                    for rid in rids {
-                        abort_req(
-                            s,
-                            rid,
-                            Failed {
-                                err: NetError::Protocol("HTTP/3 GOAWAY".into()),
-                                retry: true,
-                            },
-                        );
-                    }
+        let result = match ty {
+            STREAM_CONTROL => {
+                let mut items = Vec::new();
+                match u.frames.feed(&Bytes::from(data), &mut items) {
+                    Ok(()) => self.control_items(s, id, items),
+                    Err(code) => Err(code),
                 }
             }
-            if fin {
-                s.conn.close(0x104); // H3_CLOSED_CRITICAL_STREAM
+            // With table capacity 0 the encoder may only set capacity 0
+            // (RFC 9204 §4.3.1); the decoder stream needs nothing from us.
+            STREAM_QPACK_ENCODER if data.iter().any(|&b| b != 0x20) => Err(0x201),
+            STREAM_QPACK_ENCODER | STREAM_QPACK_DECODER => Ok(()),
+            _ => {
+                // Push or unknown stream type: not ours to read.
+                s.conn.reset(id, H3_STREAM_CREATION_ERROR);
+                s.uni.remove(&id);
+                return;
             }
-        } else if ty != 0x02 && ty != 0x03 {
-            // Push or unknown stream type: not ours to read.
-            s.conn.reset(id, 0x103); // H3_STREAM_CREATION_ERROR
-            s.uni.remove(&id);
+        };
+        let code = match result {
+            Err(code) => code,
+            Ok(()) if fin || reset.is_some() => H3_CLOSED_CRITICAL_STREAM,
+            Ok(()) => return,
+        };
+        s.conn.close(code);
+    }
+
+    /// Frames on the server's control stream: SETTINGS first and once,
+    /// then GOAWAY (or unknown frames, already skipped).
+    fn control_items(&self, s: &mut State, id: u64, items: Vec<Item>) -> Result<(), u64> {
+        for item in items {
+            let settings = s.uni.get(&id).is_some_and(|u| u.settings);
+            match item {
+                Item::Other(FRAME_SETTINGS, p) if !settings => {
+                    check_settings(&p)?;
+                    if let Some(u) = s.uni.get_mut(&id) {
+                        u.settings = true;
+                    }
+                }
+                _ if !settings => return Err(0x10a), // H3_MISSING_SETTINGS
+                Item::Other(FRAME_GOAWAY, p) => {
+                    let mut r = Reader::new(&p);
+                    let last = r.varint().filter(|_| r.left() == 0).ok_or(H3_FRAME_ERROR)?;
+                    // A client-initiated bidirectional ID, never increasing.
+                    if last % 4 != 0 || s.goaway.is_some_and(|g| last > g) {
+                        return Err(H3_ID_ERROR);
+                    }
+                    self.on_goaway(s, last);
+                }
+                _ => return Err(H3_FRAME_UNEXPECTED),
+            }
+        }
+        Ok(())
+    }
+
+    fn on_goaway(&self, s: &mut State, last: u64) {
+        s.goaway = Some(last);
+        self.open.store(false, Ordering::Release);
+        // Queued requests go to a new connection. Ones already sent wait
+        // for their answer or reset: some servers send the last accepted
+        // stream's ID rather than the next one, so the ID alone is not
+        // proof. If the connection closes first, those at or above the ID
+        // were not processed and retry (`fail_all`).
+        let rids: Vec<u64> = s
+            .reqs
+            .iter()
+            .filter(|(_, r)| r.stream.is_none())
+            .map(|(&k, _)| k)
+            .collect();
+        for rid in rids {
+            abort_req(
+                s,
+                rid,
+                Failed {
+                    err: NetError::Protocol("HTTP/3 GOAWAY".into()),
+                    retry: true,
+                },
+            );
         }
     }
 
@@ -732,6 +817,26 @@ impl H3Conn {
             }
         }
     }
+}
+
+/// A SETTINGS payload: identifier / value pairs, each identifier once,
+/// none of HTTP/2's (RFC 9114 §7.2.4). We act on none of them.
+fn check_settings(p: &[u8]) -> Result<(), u64> {
+    let mut r = Reader::new(p);
+    let mut ids = Vec::new();
+    while r.left() > 0 {
+        let (Some(id), Some(_)) = (r.varint(), r.varint()) else {
+            return Err(H3_FRAME_ERROR);
+        };
+        if (0x02..=0x05).contains(&id) {
+            return Err(H3_SETTINGS_ERROR);
+        }
+        ids.push(id);
+    }
+    ids.sort_unstable();
+    let n = ids.len();
+    ids.dedup();
+    if ids.len() == n { Ok(()) } else { Err(H3_SETTINGS_ERROR) }
 }
 
 fn set_head(req: &mut Req, r: Result<Block, Failed>) {
@@ -999,6 +1104,45 @@ mod tests {
             assert_eq!(headers, vec![b"hdrs".to_vec(), b"trailer".to_vec()], "cut {cut}");
             assert_eq!(data, b"hello world", "cut {cut}");
         }
+    }
+
+    /// Random frame streams in random splits: no panic, partial frames
+    /// buffer at most one field section, DATA passes through unbuffered.
+    #[test]
+    fn hostile_frame_streams_are_bounded() {
+        let mut rng = super::super::fuzz::Rng(0x9e37_79b9_7f4a_7c15);
+        for _ in 0..3_000 {
+            let mut wire = Vec::new();
+            for _ in 0..rng.below(8) {
+                let ty = [0x00, 0x01, 0x04, 0x07, 0x21, 0x02, 0x05, 0x3f][rng.below(8) as usize];
+                let len = rng.below(3000) as usize;
+                put_varint(&mut wire, ty);
+                if rng.below(20) == 0 {
+                    put_varint(&mut wire, rng.next() >> 2); // absurd length
+                } else {
+                    put_varint(&mut wire, len as u64);
+                    wire.extend(rng.bytes(len));
+                }
+            }
+            let mut f = Frames::default();
+            let mut at = 0;
+            while at < wire.len() {
+                let n = (1 + rng.below(1500) as usize).min(wire.len() - at);
+                let mut items = Vec::new();
+                if f.feed(&Bytes::copy_from_slice(&wire[at..at + n]), &mut items).is_err() {
+                    break;
+                }
+                assert!(f.buf.len() <= MAX_FIELD_SECTION as usize + 1500 + 16, "buffered {}", f.buf.len());
+                at += n;
+            }
+        }
+        let mut rng = super::super::fuzz::Rng(7);
+        for _ in 0..20_000 {
+            let _ = check_settings(&rng.some(24));
+        }
+        assert_eq!(check_settings(&[0x06, 0x01, 0x06, 0x02]), Err(H3_SETTINGS_ERROR), "duplicate");
+        assert_eq!(check_settings(&[0x02, 0x00]), Err(H3_SETTINGS_ERROR), "HTTP/2 setting");
+        assert_eq!(check_settings(&[0x21, 0x00, 0x06, 0x40, 0x00]), Ok(()), "grease + size");
     }
 
     #[test]

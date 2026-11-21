@@ -123,6 +123,36 @@ pub(crate) fn encode(l: &Local) -> Vec<u8> {
 mod tests {
     use super::*;
 
+    /// Random and mutated parameter blocks: parsed or rejected, no panic;
+    /// what parses satisfies the §18.2 bounds.
+    #[test]
+    fn hostile_parameters() {
+        let mut rng = super::super::fuzz::Rng(0x9e37_79b9_7f4a_7c15);
+        let valid = encode(&Local {
+            idle_ms: 30_000,
+            max_data: 1 << 20,
+            stream_window: 1 << 16,
+            max_streams_uni: 3,
+        });
+        for i in 0..50_000 {
+            let mut b = if i % 2 == 0 { valid.clone() } else { rng.some(60) };
+            for _ in 0..rng.below(4) {
+                if !b.is_empty() {
+                    let at = rng.below(b.len() as u64) as usize;
+                    b[at] = rng.next() as u8;
+                }
+            }
+            if let Some(p) = parse(&b) {
+                assert!(p.max_udp_payload >= 1200 && p.ack_delay_exponent <= 20, "bounds");
+                assert!(p.original_dcid.as_ref().is_none_or(|c| c.len() <= 20), "cid length");
+            }
+        }
+        let mut dup = Vec::new();
+        put_int(&mut dup, 0x04, 1);
+        put_int(&mut dup, 0x04, 2);
+        assert!(parse(&dup).is_none(), "duplicate parameter");
+    }
+
     #[test]
     fn parses_and_rejects() {
         let mut b = Vec::new();
