@@ -61,8 +61,9 @@ impl Response {
 
     /// Collect the whole body, failing with [`NetError::BodyLimit`] past `max` bytes.
     /// A body that arrives as one chunk is returned as is (no copy); a
-    /// longer one is gathered into one buffer sized by `Content-Length`
-    /// (capped by `max`) that keeps no growth slack.
+    /// longer one is gathered into one buffer, grown towards
+    /// `Content-Length` (capped by `max`) as bytes arrive, and shrunk when
+    /// it ends with more than an eighth spare.
     ///
     /// # Errors
     /// The body stream's error, or [`NetError::BodyLimit`].
@@ -96,12 +97,15 @@ impl Response {
             match first.take() {
                 None if out.is_empty() => first = Some(chunk),
                 held => {
-                    if let Some(held) = held {
-                        let want = hint.max(held.len() + chunk.len());
-                        // A lying `Content-Length` must not abort the process.
-                        let _ = out.try_reserve_exact(want);
-                        out.extend_from_slice(&held);
+                    let held = held.unwrap_or_default();
+                    let need = out.len() + held.len() + chunk.len();
+                    if need > out.capacity() {
+                        let target = reserve_target(need, hint);
+                        out.try_reserve_exact(target - out.len()).map_err(|_| {
+                            NetError::io(format!("no memory for a {target}-byte body"))
+                        })?;
                     }
+                    out.extend_from_slice(&held);
                     out.extend_from_slice(&chunk);
                 }
             }
@@ -137,9 +141,44 @@ impl Response {
     }
 }
 
+/// The capacity to grow a collected body to once it needs `need` bytes:
+/// towards the declared length `hint` (`0`: none), but never more than
+/// twice what arrived (1 MiB at least) ahead of it, since a declared
+/// length is only the server's claim and a large heap block is committed
+/// memory; geometric past the claim.
+fn reserve_target(need: usize, hint: usize) -> usize {
+    const AHEAD_MIN: usize = 1 << 20;
+    let doubled = need.saturating_mul(2);
+    if hint >= need {
+        hint.min(doubled.max(AHEAD_MIN))
+    } else {
+        doubled
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A lying `Content-Length` commits nothing ahead of the bytes that
+    /// arrived; an honest one is reached in a few doublings, exactly.
+    #[test]
+    fn reservation_follows_arrival() {
+        assert_eq!(reserve_target(4, 4_000_000_000), 1 << 20);
+        assert_eq!(reserve_target(3 << 20, 4_000_000_000), 6 << 20);
+        assert_eq!(reserve_target(10, 100), 100, "a small claim at once");
+        let mut cap = 0;
+        let mut grows = 0;
+        for need in (16 * 1024..=10_000_000).step_by(16 * 1024) {
+            if need > cap {
+                cap = reserve_target(need, 10_000_000);
+                grows += 1;
+            }
+        }
+        assert!(cap <= 10_000_000 && grows <= 5, "{cap} after {grows}");
+        assert_eq!(reserve_target(50, 0), 100, "geometric without a claim");
+        assert_eq!(reserve_target(50, 40), 100, "and past one");
+    }
 
     fn response(chunks: &[&'static [u8]]) -> Response {
         let (tx, body) = BodyStream::pair();
