@@ -5,7 +5,8 @@
 //!
 //! Scope: three packet-number spaces with ACK ranges, CRYPTO reassembly
 //! into `SChannel`, RFC 9002 loss detection and PTO (with the client's
-//! anti-deadlock probe), `NewReno` congestion control, connection and
+//! anti-deadlock probe), `NewReno` congestion control with `HyStart++`
+//! (RFC 9406) leaving slow start on a growing round trip, connection and
 //! stream flow control, Retry, peer-initiated key updates, idle timeout,
 //! `CONNECTION_CLOSE`. The client's connection ID is zero-length (one
 //! connected socket per connection), so it never issues or retires IDs and
@@ -27,6 +28,7 @@ use bytes::{Buf, Bytes};
 
 use super::crypto::{self, DirKeys, PacketKey, TAG};
 use super::frame::{self, Frame, PROTOCOL_VIOLATION};
+use super::hystart::HyStart;
 use super::packet::{self, LongType, MIN_INITIAL, Reader};
 use super::params::{self, Local, Peer};
 use super::tls::{Credential, Level, Progress, Tls};
@@ -459,6 +461,7 @@ pub(crate) struct Conn {
     ssthresh: u64,
     in_flight: u64,
     recovery_start: Option<Instant>,
+    hystart: HyStart,
     // Flow control.
     tx_max_data: u64,
     tx_data: u64,
@@ -531,6 +534,7 @@ impl Conn {
             ssthresh: u64::MAX,
             in_flight: 0,
             recovery_start: None,
+            hystart: HyStart::default(),
             tx_max_data: 0,
             tx_data: 0,
             rx_max_data: local.max_data,
@@ -1316,23 +1320,32 @@ impl Conn {
             } else {
                 Duration::ZERO
             };
-            self.rtt_sample(now.saturating_duration_since(l.time), ack_delay);
+            let latest = now.saturating_duration_since(l.time);
+            self.rtt_sample(latest, ack_delay);
+            if self.cwnd < self.ssthresh {
+                self.hystart.on_rtt(latest);
+            }
         }
+        // NewReno: no growth for packets sent during recovery.
+        let mut grow = 0;
         for s in &acked {
             self.in_flight = self.in_flight.saturating_sub(s.size);
-            // NewReno: no growth for packets sent during recovery.
             if self.recovery_start.is_none_or(|r| s.time > r) {
-                if self.cwnd < self.ssthresh {
-                    self.cwnd += s.size;
-                } else {
-                    self.cwnd += self.mtu as u64 * s.size / self.cwnd;
-                }
+                grow += s.size;
             }
             for f in &s.frames {
                 if let Retx::Stream { id, off, len, fin } = *f {
                     self.stream_acked(id, off, u64::from(len), fin);
                 }
             }
+        }
+        if self.cwnd < self.ssthresh {
+            if level == Level::App && self.hystart.on_ack(largest, self.spaces[li].next_pn) {
+                self.ssthresh = self.cwnd;
+            }
+            self.cwnd += self.hystart.increase(grow, self.mtu as u64);
+        } else {
+            self.cwnd += self.mtu as u64 * grow / self.cwnd;
         }
         if level != Level::Initial {
             self.pto_count = 0;
@@ -1429,6 +1442,7 @@ impl Conn {
             && self.recovery_start.is_none_or(|r| t > r)
         {
             self.recovery_start = Some(now);
+            self.hystart.on_loss();
             self.ssthresh = (self.cwnd / 2).max(MIN_WINDOW);
             self.cwnd = self.ssthresh;
         }
