@@ -19,7 +19,7 @@ pub(crate) enum Cli {
 
 macro_rules! root_usage {
     () => {
-        "Usage: harness [-m --model <MODEL>] [PROMPT] [SUBCOMMAND]"
+        "Usage: harness [-m --model <MODEL>] [SUBCOMMAND | [--] PROMPT]"
     };
 }
 
@@ -39,10 +39,10 @@ const ROOT_HELP: &str = concat!(
     "\n
 Commands:
   ping  HTTP latency check via the OS-native net client
-  help  Print this message or the help of the given subcommand(s)
+  help  Print this message or the help of the given subcommand
 
 Arguments:
-  [PROMPT]  First chat message
+  [PROMPT]  First chat message (after `--` to start with `ping` or `help`)
 
 Flags:
   -m, --model <MODEL>  Model id shown in the banner
@@ -122,17 +122,29 @@ fn root(p: &mut Parser) -> Result<Cli, Stop> {
     const USAGE: &str = root_usage!();
     let mut model = None;
     let mut prompt = None;
-    while let Some(arg) = p.next().map_err(|e| Stop::fail(e.to_string(), USAGE))? {
+    loop {
+        // After `--` every word is the prompt's, even `ping` or `help`.
+        if let Some(mut raw) = p.try_raw_args()
+            && raw.peek().is_some_and(|a| a == "--")
+        {
+            raw.next();
+            for v in raw {
+                if prompt.is_some() {
+                    return Err(unexpected(&Arg::Value(v), ROOT_LONGS, USAGE));
+                }
+                prompt = Some(v.string().map_err(|e| Stop::fail(e.to_string(), USAGE))?);
+            }
+            break;
+        }
+        let Some(arg) = p.next().map_err(|e| Stop::fail(e.to_string(), USAGE))? else {
+            break;
+        };
         match arg {
             Arg::Short('m') | Arg::Long("model") => model = Some(string(p, "--model", USAGE)?),
             Arg::Short('h') | Arg::Long("help") => return Err(Stop::Print(ROOT_HELP)),
             Arg::Short('V') | Arg::Long("version") => return Err(Stop::Print(VERSION)),
             Arg::Value(v) if prompt.is_none() && v == "ping" => return ping(p).map(Cli::Ping),
-            Arg::Value(v) if prompt.is_none() && v == "help" => {
-                let sub = p.next().ok().flatten();
-                let ping = matches!(&sub, Some(Arg::Value(v)) if v == "ping");
-                return Err(Stop::Print(if ping { PING_HELP } else { ROOT_HELP }));
-            }
+            Arg::Value(v) if prompt.is_none() && v == "help" => return Err(help(p)),
             Arg::Value(v) if prompt.is_none() => {
                 prompt = Some(v.string().map_err(|e| Stop::fail(e.to_string(), USAGE))?);
             }
@@ -143,6 +155,31 @@ fn root(p: &mut Parser) -> Result<Cli, Stop> {
         .or_else(|| std::env::var("HARNESS_MODEL").ok())
         .unwrap_or_default();
     Ok(Cli::Agent(Agent { model, prompt }))
+}
+
+/// `help [SUBCOMMAND]`: that subcommand's page, or the root one.
+fn help(p: &mut Parser) -> Stop {
+    const USAGE: &str = "Usage: harness help [SUBCOMMAND]";
+    let mut page = ROOT_HELP;
+    let mut named = false;
+    loop {
+        match p.next() {
+            Ok(None) => return Stop::Print(page),
+            Ok(Some(Arg::Value(v))) if !named => {
+                named = true;
+                page = match v.to_str() {
+                    Some("ping") => PING_HELP,
+                    Some("help") => ROOT_HELP,
+                    _ => {
+                        let v = v.to_string_lossy();
+                        return Stop::fail(format!("unrecognized subcommand '{v}'"), USAGE);
+                    }
+                };
+            }
+            Ok(Some(other)) => return unexpected(&other, &[], USAGE),
+            Err(e) => return Stop::fail(e.to_string(), USAGE),
+        }
+    }
 }
 
 fn ping(p: &mut Parser) -> Result<Ping, Stop> {
@@ -168,8 +205,13 @@ fn ping(p: &mut Parser) -> Result<Ping, Stop> {
             }
             Arg::Short('W') | Arg::Long("timeout") => {
                 let raw = string(p, "--timeout", USAGE)?;
+                // At least a millisecond, and a deadline the clock can hold
+                // (past it the client would run with none).
                 ping.timeout = seconds(&raw)
-                    .filter(|t| *t >= Duration::from_millis(1))
+                    .filter(|t| {
+                        *t >= Duration::from_millis(1)
+                            && std::time::Instant::now().checked_add(*t).is_some()
+                    })
                     .ok_or_else(|| {
                         invalid(
                             "--timeout",
@@ -197,7 +239,15 @@ fn ping(p: &mut Parser) -> Result<Ping, Stop> {
             USAGE,
         )
     })?;
-    ping.url = with_scheme(&url);
+    let url = url.trim();
+    if url
+        .split_once("://")
+        .map_or(url, |(_, rest)| rest)
+        .is_empty()
+    {
+        return Err(invalid("<URL>", url, &"expected a host", USAGE));
+    }
+    ping.url = with_scheme(url);
     Ok(ping)
 }
 
@@ -211,7 +261,6 @@ fn method(raw: &str) -> Option<net::Method> {
 
 /// `url` with `https://` in front when it names no scheme.
 fn with_scheme(url: &str) -> String {
-    let url = url.trim();
     if url.contains("://") {
         url.to_owned()
     } else {
@@ -339,6 +388,47 @@ mod tests {
     }
 
     #[test]
+    fn dashdash_makes_command_names_a_prompt() {
+        let prompt = |argv: &[&str]| match root(&mut Parser::from_args(argv)) {
+            Ok(Cli::Agent(a)) => a.prompt,
+            _ => None,
+        };
+        assert_eq!(prompt(&["--", "ping"]).as_deref(), Some("ping"));
+        assert_eq!(prompt(&["-m", "x", "--", "help"]).as_deref(), Some("help"));
+        assert_eq!(prompt(&["--", "-V"]).as_deref(), Some("-V"));
+        assert_eq!(prompt(&["hi", "--"]).as_deref(), Some("hi"));
+        assert!(prompt(&["hi", "--", "there"]).is_none(), "one prompt");
+        assert!(matches!(
+            root(&mut Parser::from_args(&["ping", "h"])),
+            Ok(Cli::Ping(_))
+        ));
+    }
+
+    #[test]
+    fn help_names_one_known_subcommand() {
+        let page = |argv: &[&str]| match root(&mut Parser::from_args(argv)) {
+            Err(Stop::Print(page)) => Some(page),
+            _ => None,
+        };
+        assert_eq!(page(&["help"]), Some(ROOT_HELP));
+        assert_eq!(page(&["help", "ping"]), Some(PING_HELP));
+        assert_eq!(page(&["help", "nope"]), None, "unknown subcommand");
+        assert_eq!(page(&["help", "ping", "x"]), None, "one subcommand");
+    }
+
+    #[test]
+    fn ping_needs_a_host_and_a_holdable_timeout() {
+        let ok = |argv: &[&str]| matches!(root(&mut Parser::from_args(argv)), Ok(Cli::Ping(_)));
+        assert!(!ok(&["ping", " "]), "blank");
+        assert!(!ok(&["ping", "https://"]), "scheme only");
+        assert!(
+            !ok(&["ping", "-W", "18446744073709551615", "h"]),
+            "past the clock"
+        );
+        assert!(ok(&["ping", "-W", "86400", "h"]));
+    }
+
+    #[test]
     fn seconds_are_decimal_and_bounded() {
         let ms = Duration::from_millis;
         assert_eq!(seconds("1.5"), Some(ms(1500)), "decimal");
@@ -418,7 +508,7 @@ mod tests {
                 .map(|_| ARGS[(rnd() % ARGS.len() as u64) as usize])
                 .collect();
             if let Ok(Cli::Ping(ping)) = root(&mut Parser::from_args(&argv)) {
-                assert!(!ping.url.is_empty() || argv.contains(&""), "{argv:?}");
+                assert!(!ping.url.ends_with("://"), "{argv:?}");
             }
         }
     }
