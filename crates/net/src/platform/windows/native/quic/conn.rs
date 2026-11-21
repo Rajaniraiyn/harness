@@ -49,6 +49,9 @@ const CID_LIMIT: usize = 2;
 /// Not an error code: the frame could not be taken now, so the packet
 /// is dropped unacknowledged (the peer retransmits it).
 const UNACKED: u64 = u64::MAX;
+/// How long a lone 1-RTT packet waits for its ACK: below the default
+/// `max_ack_delay` (25 ms) we announce by omission.
+const ACK_DELAY: Duration = Duration::from_millis(20);
 /// Our ack-delay exponent (default 3: microseconds / 8).
 const ACK_DELAY_EXPONENT: u32 = 3;
 
@@ -231,7 +234,11 @@ struct Space {
     rx_ranges: Vec<(u64, u64)>,
     /// Packet numbers below this fell out of `rx_ranges`: treated as seen.
     rx_floor: u64,
+    /// An ACK is due now.
     ack_pending: bool,
+    /// One ack-eliciting packet arrived in order since our last ACK: ACK
+    /// by then (`max_ack_delay`) unless a packet we send first carries it.
+    ack_deadline: Option<Instant>,
     crypto_tx: Vec<u8>,
     crypto_sent: u64,
     crypto_lost: Vec<(u64, u64)>,
@@ -400,6 +407,8 @@ pub(crate) struct Conn {
     /// An ack-eliciting packet went out since the last receive (idle rule).
     sent_since_recv: bool,
     loss_timer: Option<Instant>,
+    /// The packet being processed ended a stream (ACK may wait).
+    fin_in_packet: bool,
 }
 
 impl Conn {
@@ -464,6 +473,7 @@ impl Conn {
             idle_deadline: Some(now + Duration::from_millis(local.idle_ms)),
             sent_since_recv: false,
             loss_timer: None,
+            fin_in_packet: false,
         };
         c.spaces[0].tx = Some(tx);
         c.spaces[0].rx = Some(rx);
@@ -822,6 +832,7 @@ impl Conn {
         }
         self.idle_deadline = Some(now + self.idle_timeout());
         self.sent_since_recv = false;
+        self.fin_in_packet = false;
         let eliciting = match self.on_payload(&buf[range], level, now) {
             Ok(e) => e,
             // Not acknowledged: the peer resends what it carried.
@@ -841,11 +852,23 @@ impl Conn {
         {
             sp.rx_floor = hi + 1;
         }
+        let in_order = sp.rx_largest.map_or(pn == 0, |l| pn == l + 1);
         if sp.rx_largest.is_none_or(|l| pn > l) {
             sp.rx_largest = Some(pn);
             sp.rx_largest_at = Some(now);
         }
-        sp.ack_pending |= eliciting;
+        if eliciting {
+            // RFC 9000 §13.2.1: Initial / Handshake at once; 1-RTT on the
+            // second eliciting packet, on a gap or reordering, or while a
+            // stream is still arriving (the sender may be waiting on it to
+            // grow its window). A lone packet that ended a stream waits up
+            // to max_ack_delay: the next request carries the ACK.
+            if level != Level::App || !in_order || sp.ack_deadline.is_some() || !self.fin_in_packet {
+                sp.ack_pending = true;
+            } else {
+                sp.ack_deadline = Some(now + ACK_DELAY);
+            }
+        }
         self.drive_tls(now);
         true
     }
@@ -1136,6 +1159,7 @@ impl Conn {
         }
         let n = if discard { s.discard_rx() } else { 0 };
         self.rx_data_highest += grew;
+        self.fin_in_packet |= fin;
         if self.rx_data_highest > conn_window {
             return Err(0x03);
         }
@@ -1532,7 +1556,7 @@ impl Conn {
         let probing = self.spaces[li].probes > 0;
         let can_elicit = probing || cc_room >= MAX_DATAGRAM as u64;
         let sp = &self.spaces[li];
-        let want_ack = sp.ack_pending;
+        let want_ack = sp.ack_pending || sp.ack_deadline.is_some_and(|d| d <= now);
         let want_crypto = sp.has_crypto() && can_elicit;
         let want_control = level == Level::App
             && established
@@ -1576,7 +1600,7 @@ impl Conn {
         let mut eliciting = false;
         // ACK first.
         let sp = &mut self.spaces[li];
-        if !sp.rx_ranges.is_empty() && (want_ack || probing || want_crypto || want_stream) {
+        if !sp.rx_ranges.is_empty() && (want_ack || probing || want_crypto || want_stream || want_control) {
             let delay = sp.rx_largest_at.map_or(0, |t| {
                 (now.saturating_duration_since(t).as_micros() as u64) >> ACK_DELAY_EXPONENT
             });
@@ -1584,6 +1608,7 @@ impl Conn {
             if out.len() + frame::ack_len(&sp.rx_ranges, delay) <= limit {
                 frame::put_ack(out, &sp.rx_ranges, delay);
                 sp.ack_pending = false;
+                sp.ack_deadline = None;
             }
         }
         // CRYPTO: lost ranges first, then new bytes.
@@ -1855,10 +1880,8 @@ impl Conn {
             return None;
         }
         self.loss_timer = self.loss_deadline();
-        match (self.loss_timer, self.idle_deadline) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        }
+        let ack = self.spaces[2].ack_deadline;
+        [self.loss_timer, self.idle_deadline, ack].into_iter().flatten().min()
     }
 
     fn loss_deadline(&self) -> Option<Instant> {
