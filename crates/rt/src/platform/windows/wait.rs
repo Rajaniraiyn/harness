@@ -1,9 +1,17 @@
 //! Waiting for a kernel object to be signaled, on the Thread Pool: no thread
 //! of ours blocks. Used for objects that are not sockets, such as a console
 //! input handle (signaled while input is pending).
+//!
+//! Teardown never waits on user code: a callback takes its own count of the
+//! shared state and leaves the pool's callback accounting
+//! (`DisassociateCurrentThreadFromCallback`) before it calls the waker, so
+//! [`HandleWait`]'s `Drop` waits only for that short prologue, even when the
+//! waker itself drops the wait (a closed runtime cancelling the woken task
+//! inline) or another thread drops it while holding a lock the waker needs.
 
 use std::ffi::c_void;
 use std::fmt;
+use std::mem::ManuallyDrop;
 use std::os::windows::io::{AsRawHandle, BorrowedHandle};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,8 +19,8 @@ use std::task::{Context, Poll};
 
 use atomic_waker::AtomicWaker;
 use windows_sys::Win32::System::Threading::{
-    CloseThreadpoolWait, CreateThreadpoolWait, PTP_CALLBACK_INSTANCE, PTP_WAIT, SetThreadpoolWait,
-    WaitForThreadpoolWaitCallbacks,
+    CloseThreadpoolWait, CreateThreadpoolWait, DisassociateCurrentThreadFromCallback,
+    PTP_CALLBACK_INSTANCE, PTP_WAIT, SetThreadpoolWait, WaitForThreadpoolWaitCallbacks,
 };
 
 use crate::task::contain;
@@ -29,7 +37,8 @@ struct Shared {
 
 /// Wakes a task when a kernel object (event, process, console input …) is
 /// signaled. Each wait is one-shot: [`poll_signaled`](Self::poll_signaled)
-/// queues it again when the task waits again.
+/// queues it again when the task waits again, and signals between two polls
+/// count as one.
 pub struct HandleWait {
     wait: PTP_WAIT,
     handle: BorrowedHandle<'static>,
@@ -102,13 +111,18 @@ impl HandleWait {
 impl Drop for HandleWait {
     fn drop(&mut self) {
         // SAFETY: live wait object: stop queueing, cancel what is pending,
-        // wait out a running callback, then free it and its context.
+        // wait out a callback still borrowing the context (callbacks leave
+        // the accounting before running the waker, so this never waits on a
+        // waker, nor on the callback this drop may be running in), then free
+        // it and the context's count.
         unsafe {
             SetThreadpoolWait(self.wait, std::ptr::null_mut(), std::ptr::null());
         }
         // SAFETY: as above.
         unsafe { WaitForThreadpoolWaitCallbacks(self.wait, 1) };
-        // SAFETY: no callback runs or will run.
+        // SAFETY: no callback borrows the context any more; one that left
+        // the accounting holds its own count. Allowed from such a callback:
+        // the OS frees the object after it returns.
         unsafe { CloseThreadpoolWait(self.wait) };
         let ctx = Arc::as_ptr(&self.shared);
         // SAFETY: the reference `new` gave the callback context.
@@ -117,17 +131,26 @@ impl Drop for HandleWait {
 }
 
 /// # Safety
-/// `ctx` is the `Arc<Shared>` pointer from [`HandleWait::new`], alive until
-/// the wait object is closed.
+/// `ctx` is the `Arc<Shared>` pointer from [`HandleWait::new`], alive while
+/// this callback is counted by the pool (`Drop` waits for that).
 unsafe extern "system" fn on_signaled(
-    _: PTP_CALLBACK_INSTANCE,
+    instance: PTP_CALLBACK_INSTANCE,
     ctx: *mut c_void,
     _: PTP_WAIT,
     _: u32,
 ) {
-    // SAFETY: per the contract above.
-    let shared = unsafe { &*ctx.cast_const().cast::<Shared>() };
-    contain(|| {
+    // SAFETY: per the contract above: borrow the context's count to take one
+    // of our own, which keeps `Shared` alive past the disassociation.
+    let shared = Arc::clone(&ManuallyDrop::new(unsafe {
+        Arc::from_raw(ctx.cast_const().cast::<Shared>())
+    }));
+    // SAFETY: `instance` is this callback's; from here on `Drop` no longer
+    // waits for it, and nothing below touches `ctx`.
+    unsafe { DisassociateCurrentThreadFromCallback(instance) };
+    contain(move || {
+        // In this order: a poll that consumes `fired` must find `armed`
+        // already clear, or it would skip the re-arm and lose the next
+        // signal. (The other order's cost: at worst one extra callback.)
         shared.armed.store(false, Ordering::Release);
         shared.fired.store(true, Ordering::Release);
         shared.waker.wake();
@@ -144,14 +167,63 @@ mod tests {
 
     use super::*;
 
-    #[test]
-    fn wakes_when_signaled_and_rearms() {
+    fn event() -> &'static OwnedHandle {
         // SAFETY: plain manual-reset event, unsignaled; owned below.
         let raw = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
         assert!(!raw.is_null(), "event");
         // SAFETY: fresh handle.
-        let event: &'static OwnedHandle =
-            Box::leak(Box::new(unsafe { OwnedHandle::from_raw_handle(raw) }));
+        Box::leak(Box::new(unsafe { OwnedHandle::from_raw_handle(raw) }))
+    }
+
+    /// A waker that drops the wait it was woken by, inline in the callback
+    /// (as a closed runtime cancelling the woken task does): no self-wait.
+    #[test]
+    fn dropped_by_its_own_waker() {
+        use std::sync::Mutex;
+        use std::sync::atomic::AtomicBool;
+        use std::task::{Wake, Waker};
+
+        struct Owner {
+            wait: Mutex<Option<HandleWait>>,
+            dropped: AtomicBool,
+        }
+        impl Wake for Owner {
+            fn wake(self: Arc<Self>) {
+                drop(self.wait.lock().expect("lock").take());
+                self.dropped.store(true, Ordering::Release);
+            }
+        }
+        let event = event();
+        let owner = Arc::new(Owner {
+            wait: Mutex::new(Some(HandleWait::new(event.as_handle()).expect("wait"))),
+            dropped: AtomicBool::new(false),
+        });
+        let waker = Waker::from(Arc::clone(&owner));
+        let pending = owner
+            .wait
+            .lock()
+            .expect("lock")
+            .as_ref()
+            .expect("wait")
+            .poll_signaled(&mut Context::from_waker(&waker));
+        assert!(pending.is_pending(), "armed");
+        drop(waker);
+        // SAFETY: live event handle (leaked above).
+        unsafe { SetEvent(event.as_raw_handle()) };
+        let start = std::time::Instant::now();
+        while !owner.dropped.load(Ordering::Acquire) {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "the drop waited for its own callback"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn wakes_when_signaled_and_rearms() {
+        let event = event();
+        let raw = event.as_raw_handle();
         let wait = HandleWait::new(event.as_handle()).expect("wait");
         let poll = |w: &HandleWait| crate::run(std::future::poll_fn(|cx| w.poll_signaled(cx)));
         let addr = raw as usize;
