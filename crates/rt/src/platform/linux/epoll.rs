@@ -238,7 +238,9 @@ impl Reactor {
                     contain(|| super::timerfd::expired(i));
                 }
                 for (r, bits) in fire.drain(..) {
-                    contain(|| r.mark(bits, 0));
+                    // The last count of `r` (its registration dropped
+                    // meanwhile) drops wakers too: inside the boundary.
+                    contain(move || r.mark(bits, 0));
                 }
             });
             if launches {

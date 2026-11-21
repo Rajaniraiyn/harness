@@ -417,9 +417,9 @@ fn mark_all(port: &Port, entries: &[OVERLAPPED_ENTRY]) {
         };
         let Some(key) = key else { continue };
         // One-shot: the registration is now disabled in both directions.
-        // Waking runs arbitrary wakers: a panic must not end a drainer (nor
-        // unwind into the OS).
-        crate::task::contain(|| {
+        // Waking runs arbitrary wakers, and the key's last count may drop
+        // some: a panic must not end a drainer (nor unwind into the OS).
+        crate::task::contain(move || {
             key.ready
                 .mark(ready_bits(events), Interest::READ_WRITE.bits());
         });

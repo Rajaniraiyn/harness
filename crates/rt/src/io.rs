@@ -12,6 +12,7 @@ use std::task::{Context, Poll, ready};
 use atomic_waker::AtomicWaker;
 
 use crate::platform::{self, IoSource as _};
+use crate::task::contain;
 
 /// Readiness interest bits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -119,13 +120,15 @@ impl RegReady {
     pub(crate) fn mark(&self, ready: u8, disarmed: u8) {
         let _ = self.update(|s| Some(mark_state(s, ready, disarmed)));
         // A direction that became ready, or was disarmed (its waiter must
-        // re-arm through a fresh poll), wakes that direction's waiter.
+        // re-arm through a fresh poll), wakes that direction's waiter. Each
+        // wake is contained on its own: a panicking reader's waker must not
+        // cost the writer its wake (its readiness is already published).
         let wake = ready | disarmed;
         if wake & Ready::READABLE.0 != 0 {
-            self.read.wake();
+            contain(|| self.read.wake());
         }
         if wake & Ready::WRITABLE.0 != 0 {
-            self.write.wake();
+            contain(|| self.write.wake());
         }
     }
 
@@ -415,6 +418,33 @@ mod tests {
         fn wake(self: Arc<Self>) {
             self.0.fetch_add(1, Ordering::SeqCst);
         }
+    }
+
+    /// A panicking read waker does not cost the writer its wake.
+    #[test]
+    fn a_panicking_reader_spares_the_writer() {
+        struct Boom;
+        impl Wake for Boom {
+            fn wake(self: Arc<Self>) {
+                panic!("read waker panicked (expected by this test)");
+            }
+        }
+        let cell = RegReady::new(Interest::READ_WRITE);
+        let (r, w) = (
+            Waker::from(Arc::new(Boom)),
+            Arc::new(Count(AtomicUsize::new(0))),
+        );
+        let ww = Waker::from(Arc::clone(&w));
+        assert!(
+            cell.poll(&mut Context::from_waker(&r), Interest::READABLE)
+                .is_pending()
+        );
+        assert!(
+            cell.poll(&mut Context::from_waker(&ww), Interest::WRITABLE)
+                .is_pending()
+        );
+        cell.mark(Ready::READABLE.0 | Ready::WRITABLE.0, 0);
+        assert_eq!(w.0.load(Ordering::SeqCst), 1, "writer woken");
     }
 
     /// A reader and a writer on different tasks keep their own wakeups.
