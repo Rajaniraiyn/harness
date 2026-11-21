@@ -20,6 +20,9 @@ pub(crate) struct Peer {
     pub(crate) max_streams_uni: u64,
     pub(crate) ack_delay_exponent: u64,
     pub(crate) max_ack_delay_ms: u64,
+    /// `min_ack_delay` (µs): the server takes `ACK_FREQUENCY` frames
+    /// (draft-ietf-quic-ack-frequency).
+    pub(crate) min_ack_delay_us: Option<u64>,
 }
 
 impl Default for Peer {
@@ -38,6 +41,7 @@ impl Default for Peer {
             max_streams_uni: 0,
             ack_delay_exponent: 3,
             max_ack_delay_ms: 25,
+            min_ack_delay_us: None,
         }
     }
 }
@@ -78,12 +82,18 @@ pub(crate) fn parse(b: &[u8]) -> Option<Peer> {
             0x0b => p.max_ack_delay_ms = int()?,
             0x0f => p.initial_scid = Some(cid()?),
             0x10 => p.retry_scid = Some(cid()?),
+            MIN_ACK_DELAY => p.min_ack_delay_us = Some(int()?),
             _ => {} // unknown / unused (incl. reserved greasing ids)
         }
     }
-    (p.max_udp_payload >= 1200 && p.ack_delay_exponent <= 20 && p.max_ack_delay_ms < 1 << 14)
+    // min_ack_delay above max_ack_delay is a TRANSPORT_PARAMETER_ERROR.
+    let min_ok = p.min_ack_delay_us.is_none_or(|m| m <= p.max_ack_delay_ms * 1000);
+    (p.max_udp_payload >= 1200 && p.ack_delay_exponent <= 20 && p.max_ack_delay_ms < 1 << 14 && min_ok)
         .then_some(p)
 }
+
+/// `min_ack_delay` (draft-ietf-quic-ack-frequency's provisional id).
+const MIN_ACK_DELAY: u64 = 0xff04_de1b;
 
 /// The largest datagram we take (`max_udp_payload_size`): a 1500-byte
 /// Ethernet MTU less IPv4 + UDP headers.

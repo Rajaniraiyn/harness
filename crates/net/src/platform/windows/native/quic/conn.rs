@@ -67,6 +67,8 @@ const UNACKED: u64 = u64::MAX;
 const ACK_DELAY: Duration = Duration::from_millis(20);
 /// Our ack-delay exponent (default 3: microseconds / 8).
 const ACK_DELAY_EXPONENT: u32 = 3;
+/// `ACK_FREQUENCY` frame type (draft-ietf-quic-ack-frequency).
+const ACK_FREQUENCY: u64 = 0xaf;
 
 /// Connection-level events for the layer above, drained with
 /// [`Conn::events`].
@@ -112,6 +114,8 @@ enum Retx {
     ResetStream { id: u64, code: u64, final_size: u64 },
     StopSending { id: u64, code: u64 },
     RetireConnectionId(u64),
+    /// The `ACK_FREQUENCY` request (re-sent as currently wanted).
+    AckFrequency,
 }
 
 /// An ack-eliciting packet in flight (ACK-only packets are not kept).
@@ -504,6 +508,46 @@ pub(crate) struct Conn {
     mtu_done: bool,
     /// The packet being processed ended a stream (ACK may wait).
     fin_in_packet: bool,
+    /// What the server was asked to acknowledge less often by
+    /// (`ACK_FREQUENCY`, when it takes them): see [`AckFrequency`].
+    ack_freq: AckFrequency,
+}
+
+/// The ack-eliciting threshold asked of the server: it acknowledges every
+/// `threshold + 1`-th packet (RFC 9000: every second) and after its
+/// `max_ack_delay` at the latest. A quarter of the congestion window
+/// between ACKs keeps the window clocked (four ACKs a round trip) while a
+/// bulk upload's ACK count, and the driver wakes they cost, drop with the
+/// window (up to 128x). Steps of 2^n - 1, so the request changes only when
+/// the window doubles or halves.
+#[derive(Debug)]
+struct AckFrequency {
+    /// The threshold asked for (1: the RFC 9000 default, nothing sent).
+    threshold: u64,
+    /// Sequence number of the next frame.
+    seq: u64,
+    /// A frame (new or lost) is due.
+    pending: bool,
+}
+
+/// Highest ack-eliciting threshold asked for (an ACK every 256 packets,
+/// ~370 KB: a window of 1,024 datagrams or more). 31 left a loopback
+/// 10 MiB upload at 172 context switches per POST, 255 at 69.
+const MAX_ACK_THRESHOLD: u64 = 255;
+
+impl Default for AckFrequency {
+    fn default() -> Self {
+        Self { threshold: 1, seq: 0, pending: false }
+    }
+}
+
+impl AckFrequency {
+    /// The threshold wanted for a window of `packets` datagrams.
+    fn wanted(packets: u64) -> u64 {
+        let quarter = (packets / 4).clamp(2, MAX_ACK_THRESHOLD + 1);
+        // Round down to 2^n, minus one: 1, 3, 7, ..., 255.
+        (1u64 << quarter.ilog2()) - 1
+    }
 }
 
 impl Conn {
@@ -575,6 +619,7 @@ impl Conn {
             mtu_probe: None,
             mtu_done: false,
             fin_in_packet: false,
+            ack_freq: AckFrequency::default(),
         };
         c.spaces[0].tx = Some(tx);
         c.spaces[0].rx = Some(rx);
@@ -1371,7 +1416,23 @@ impl Conn {
             self.pto_count = 0;
         }
         self.detect_lost(level, now);
+        if level == Level::App {
+            self.tune_ack_frequency();
+        }
         Ok(())
+    }
+
+    /// Ask the server (if it takes `ACK_FREQUENCY`) for the threshold the
+    /// window now wants.
+    fn tune_ack_frequency(&mut self) {
+        if self.peer.min_ack_delay_us.is_none() {
+            return;
+        }
+        let wanted = AckFrequency::wanted(self.cwnd / self.mtu as u64);
+        if wanted != self.ack_freq.threshold {
+            self.ack_freq.threshold = wanted;
+            self.ack_freq.pending = true;
+        }
     }
 
     fn stream_acked(&mut self, id: u64, off: u64, len: u64, fin: bool) {
@@ -1531,6 +1592,7 @@ impl Conn {
                     }
                 }
                 Retx::MaxData => self.max_data_pending = true,
+                Retx::AckFrequency => self.ack_freq.pending = true,
                 Retx::MaxStreamData(id) => {
                     if self.streams.contains_key(&id) && !self.max_stream_data_pending.contains(&id) {
                         self.max_stream_data_pending.push(id);
@@ -1748,6 +1810,7 @@ impl Conn {
             && (self.max_data_pending
                 || !self.max_stream_data_pending.is_empty()
                 || !self.control_pending.is_empty()
+                || self.ack_freq.pending
                 || self.path_response.is_some());
         let want_stream = level == Level::App && established && can_elicit && !self.send_queue.is_empty();
         if !(want_ack || want_crypto || want_control || want_stream || probing) {
@@ -1918,6 +1981,20 @@ impl Conn {
                 frames.push(Retx::MaxStreamData(id));
                 *eliciting = true;
             }
+        }
+        if self.ack_freq.pending
+            && let Some(min) = self.peer.min_ack_delay_us
+            && out.len() + 2 + 4 * 8 <= limit
+        {
+            // Sequence, ack-eliciting threshold, requested max_ack_delay
+            // (µs: the server's own, so PTOs are unchanged), reordering
+            // threshold 1 (acknowledge a gap at once, as RFC 9000 does).
+            let delay = (self.peer.max_ack_delay_ms * 1000).max(min);
+            frame::put_simple(out, ACK_FREQUENCY, &[self.ack_freq.seq, self.ack_freq.threshold, delay, 1]);
+            self.ack_freq.seq += 1;
+            self.ack_freq.pending = false;
+            frames.push(Retx::AckFrequency);
+            *eliciting = true;
         }
         while let Some(&r) = self.control_pending.last() {
             if out.len() + 25 > limit {
@@ -2719,6 +2796,33 @@ mod tests {
                 assert_eq!(c.reorder, last - 2 + 1, "threshold follows the reordering");
             } else {
                 assert_eq!((c.cwnd, c.reorder), (cut, PACKET_THRESHOLD), "a real loss");
+            }
+        }
+    }
+
+    /// `ACK_FREQUENCY` goes out only to a server that takes it, once per
+    /// threshold step, and again if the packet carrying it is lost.
+    #[test]
+    fn ack_frequency_follows_the_window() {
+        let wanted: Vec<u64> = [1, 10, 16, 40, 200, 10_000].map(AckFrequency::wanted).to_vec();
+        assert_eq!(wanted, [1, 1, 3, 7, 31, 255], "steps");
+        for takes in [false, true] {
+            let (mut c, _) = established();
+            c.peer.min_ack_delay_us = takes.then_some(1000);
+            c.cwnd = 100 * c.mtu as u64;
+            c.tune_ack_frequency();
+            assert_eq!(c.ack_freq.pending, takes, "requested only if supported");
+            send_data(&mut c, 100);
+            let carried = |c: &Conn| {
+                c.spaces[2].sent.iter().any(|s| s.frames.iter().any(|f| matches!(f, Retx::AckFrequency)))
+            };
+            assert_eq!((carried(&c), c.ack_freq.seq), (takes, u64::from(takes)), "sent once");
+            c.tune_ack_frequency();
+            assert!(!c.ack_freq.pending, "same step: nothing new");
+            if takes {
+                let frames: Vec<Retx> = c.spaces[2].sent.iter().flat_map(|s| s.frames.clone()).collect();
+                c.requeue(Level::App, &frames);
+                assert!(c.ack_freq.pending, "lost: sent again");
             }
         }
     }
