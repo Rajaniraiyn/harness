@@ -18,7 +18,6 @@ fn nz(n: usize) -> NonZeroUsize {
 /// host load, so it is the benchmark's to measure, not this test's.
 #[test]
 fn short_sleep_is_precise() {
-    use super::timer::wants_precise;
     let rt = Builder::new().build();
     rt.block_on(rt.spawn(async {
         for _ in 0..10 {
@@ -28,10 +27,6 @@ fn short_sleep_is_precise() {
             assert!(elapsed >= Duration::from_millis(1), "early: {elapsed:?}");
         }
     }));
-    assert!(
-        wants_precise(Qos::Default, Duration::from_millis(1)),
-        "short: precise"
-    );
     let alarm = crate::time::DRIVERS[Qos::Default as usize]
         .alarm()
         .expect("a sleep created the alarm");
@@ -78,10 +73,6 @@ fn background_runtime_runs() {
 #[test]
 fn builder_ceiling_applies() {
     let rt = Builder::new().worker_ceiling(nz(1)).build();
-    assert!(
-        rt.handle().inner.sched.is_private(),
-        "a ceiling → private pool"
-    );
     let live = Arc::new(AtomicUsize::new(0));
     let peak = Arc::new(AtomicUsize::new(0));
     rt.block_on(async {

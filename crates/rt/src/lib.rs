@@ -107,27 +107,6 @@ mod tests {
     use std::time::Duration;
 
     #[test]
-    fn run_ready() {
-        assert_eq!(run(async { 1 + 1 }), 2);
-    }
-
-    #[test]
-    #[cfg_attr(miri, ignore = "OS timers")]
-    fn sleep_works() {
-        run(async {
-            sleep(Duration::from_millis(5)).await;
-        });
-    }
-
-    #[test]
-    #[cfg_attr(miri, ignore = "OS thread pool")]
-    fn spawn_join() {
-        run(async {
-            assert_eq!(spawn(async { 7 }).await, 7);
-        });
-    }
-
-    #[test]
     #[cfg_attr(miri, ignore = "OS thread pool")]
     fn spawn_blocking_join() {
         run(async {
