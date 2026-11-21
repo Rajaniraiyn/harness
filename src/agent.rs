@@ -89,8 +89,9 @@ const MENTION_LIMIT: usize = 50;
 ///
 /// The index loads on a background thread at background QoS as soon as the
 /// REPL starts, so the first `@` normally finds it ready; outside a git work
-/// tree there are no suggestions. Accepted files become `@name` tokens (the
-/// line keeps the full path) and rank higher for the rest of the session.
+/// tree there are no suggestions. Tab descends into a folder (query stays
+/// open); Enter attaches a file or folder as an `@name` token (the line keeps
+/// the full path). Attached paths rank higher for the rest of the session.
 #[derive(Debug, Default)]
 struct Mentions {
     /// The background load and the background-QoS runtime it runs on (the
@@ -189,15 +190,13 @@ impl Helper for Mentions {
                 let in_name = marks.split_off(marks.partition_point(|&m| m < base));
                 // Collected in place: no new allocation.
                 let in_name = in_name.into_iter().map(|m| m - base).collect();
-                let s = Suggestion::new(mention_text(path, quote))
+                // Files and folders both get a token label so Enter can attach
+                // either; Tab into a folder skips the token (editor).
+                Suggestion::new(mention_text(path, quote))
                     .label(name)
                     .detail(folder)
-                    .marks(in_name, marks);
-                if path.ends_with('/') {
-                    s
-                } else {
-                    s.token(format!("@{name}"))
-                }
+                    .marks(in_name, marks)
+                    .token(format!("@{name}"))
             }),
         ))
     }

@@ -1,5 +1,6 @@
 //! Line editor: keys → [`Helper::action`] → buffer → painter → one write per burst.
 
+use std::ffi::OsStr;
 use std::io::{self, BufRead, IsTerminal, Write};
 
 use super::bind::{Action, default_action};
@@ -49,7 +50,7 @@ impl Helper for () {}
     reason = "one per editor; input buffers kept inline"
 )]
 enum Tty {
-    /// Not an interactive terminal (pipe, `TERM=dumb`, console without VT).
+    /// Not an interactive terminal (pipe, console without VT).
     Cooked,
     Interactive {
         term: Term,
@@ -60,9 +61,15 @@ enum Tty {
 impl Tty {
     fn detect() -> io::Result<Self> {
         let term_env = std::env::var_os("TERM");
-        let interactive = io::stdin().is_terminal()
-            && io::stdout().is_terminal()
-            && term_env.as_deref().is_none_or(|t| t != "dumb");
+        // `TERM=dumb` cannot drive the line editor; reject for now (no cooked
+        // fallback). Pipes still use cooked input.
+        if term_env.as_deref() == Some(OsStr::new("dumb")) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "TERM=dumb is not supported",
+            ));
+        }
+        let interactive = io::stdin().is_terminal() && io::stdout().is_terminal();
         if !interactive {
             return Ok(Self::Cooked);
         }
@@ -84,9 +91,10 @@ enum Flow {
 
 /// Interactive line editor with history and terminal-host integration.
 ///
-/// When stdin or stdout is not a terminal (or `TERM=dumb`, or a console without
-/// VT support), `read_line` reads a plain line with no raw mode and no escapes.
-/// Terminal state is probed once, on the first `read_line`.
+/// When stdin or stdout is not a terminal (or a console without VT support),
+/// `read_line` reads a plain line with no raw mode and no escapes. `TERM=dumb`
+/// returns [`ErrorKind::Unsupported`](io::ErrorKind::Unsupported). Terminal
+/// state is probed once, on the first `read_line`.
 pub struct Editor<H = ()> {
     helper: H,
     history: History,
@@ -372,8 +380,9 @@ impl<H: Helper> Editor<H> {
         was_open || menu.is_open()
     }
 
-    /// Keys that act on a showing suggestion list (VS Code style): ↑/↓ and
-    /// Tab/Shift+Tab move, Tab or Enter accepts, Esc hides. `None` passes the
+    /// Keys that act on a showing suggestion list: ↑/↓ and Shift+Tab move,
+    /// Tab descends into a folder (or attaches a file), Enter attaches the
+    /// selection (file or folder) as a token, Esc hides. `None` passes the
     /// action on.
     fn menu_action(&mut self, action: &Action, line: &mut LineBuf) -> Option<Repaint> {
         use Action::{
@@ -405,16 +414,32 @@ impl<H: Helper> Editor<H> {
                 menu.close();
                 self.dismissed = true;
             }
-            _ => {
+            Complete | Accept => {
                 let start = menu.start;
                 let pick = menu.take_selected();
-                line.replace_before_cursor(start, &pick.insert);
-                if let Some(label) = &pick.token {
-                    let end = start + pick.insert.trim_end().len();
+                let folder = pick.insert.trim_end().ends_with('/');
+                // Tab into a folder keeps the `@` query open; Enter attaches it.
+                let descend = matches!(action, Complete) && folder;
+                let insert = if descend {
+                    pick.insert.clone()
+                } else if folder {
+                    let mut s = pick.insert.trim_end().to_owned();
+                    s.push(' ');
+                    s
+                } else {
+                    pick.insert.clone()
+                };
+                line.replace_before_cursor(start, &insert);
+                if !descend
+                    && let Some(label) = &pick.token
+                {
+                    let end = start + insert.trim_end().len();
                     line.add_token(start..end, label.clone());
                 }
                 self.helper.accepted(&pick);
             }
+            // Other variants are rejected by the `matches!` above.
+            _ => {}
         }
         Some(Repaint::Full)
     }
@@ -514,12 +539,20 @@ mod tests {
                 .into_iter()
                 .filter(move |p| p.starts_with(query) && *p != query)
                 .map(|p| {
-                    if p.ends_with('/') {
-                        Suggestion::new(format!("@{p}"))
+                    let leaf = p.trim_end_matches('/').rsplit('/').next().unwrap_or(p);
+                    let name = if p.ends_with('/') {
+                        format!("{leaf}/")
                     } else {
-                        let name = p.rsplit('/').next().unwrap_or(p);
-                        Suggestion::new(format!("@{p} ")).token(format!("@{name}"))
-                    }
+                        leaf.to_owned()
+                    };
+                    let insert = if p.ends_with('/') {
+                        format!("@{p}")
+                    } else {
+                        format!("@{p} ")
+                    };
+                    Suggestion::new(insert)
+                        .label(name.clone())
+                        .token(format!("@{name}"))
                 });
             Some((cursor - word.len(), hits))
         }
@@ -549,12 +582,13 @@ mod tests {
 
         line.insert_str("s");
         ed.suggest(&line);
-        assert_eq!(shown(&ed), ["@src/", "@src/lib.rs", "@src/main.rs"]);
-        // Accepting a folder keeps suggesting inside it.
+        assert_eq!(shown(&ed), ["src/", "lib.rs", "main.rs"]);
+        // Tab into a folder: no token yet, keep suggesting inside it.
         assert!(ed.menu_action(&Action::Complete, &mut line).is_some());
         assert_eq!(line.text(), "see @src/");
+        assert!(line.tokens_in(0..line.text().len()).is_empty());
         ed.suggest(&line);
-        assert_eq!(shown(&ed), ["@src/lib.rs", "@src/main.rs"]);
+        assert_eq!(shown(&ed), ["lib.rs", "main.rs"]);
         // Cycle and accept a file with Enter: a token plus a space.
         ed.menu_action(&Action::MoveDown, &mut line);
         ed.menu_action(&Action::Accept, &mut line);
@@ -574,10 +608,20 @@ mod tests {
         ed.suggest(&line);
         assert!(line.delete_left());
         ed.suggest(&line);
+        assert_eq!(shown(&ed), ["main.rs"], "editing the mention suggests again");
+
+        // Enter on a folder attaches it as a token (Tab would have descended).
+        let mut line = LineBuf::default();
+        line.insert_str("@s");
+        ed.suggest(&line);
+        ed.menu_action(&Action::Accept, &mut line);
+        assert_eq!(line.text(), "@src/ ");
         assert_eq!(
-            shown(&ed),
-            ["@src/main.rs"],
-            "editing the mention suggests again"
+            line.tokens_in(0..line.text().len())
+                .iter()
+                .map(|t| t.label.as_str())
+                .collect::<Vec<_>>(),
+            ["@src/"]
         );
     }
 
@@ -595,7 +639,7 @@ mod tests {
         assert!(!ed.paint.menu.is_open(), "cursor motion keeps it hidden");
         line.insert_str("R");
         ed.suggest(&line);
-        assert_eq!(shown(&ed), ["@README.md"]);
+        assert_eq!(shown(&ed), ["README.md"]);
         // Without suggestions, menu keys fall through to their usual meaning.
         let mut line = LineBuf::default();
         line.insert_str("plain");
