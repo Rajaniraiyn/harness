@@ -24,7 +24,9 @@ use windows_sys::Win32::Foundation::{
     ERROR_INSUFFICIENT_BUFFER, FALSE, FARPROC, GetLastError, HANDLE,
 };
 use windows_sys::Win32::Networking::WinHttp as wh;
-use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+use windows_sys::Win32::System::LibraryLoader::{
+    GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+};
 use windows_sys::w;
 
 use crate::error::{NetError, TimeoutPhase};
@@ -641,8 +643,15 @@ struct ExApi {
 fn ex_api() -> &'static ExApi {
     static API: OnceLock<ExApi> = OnceLock::new();
     API.get_or_init(|| {
-        // SAFETY: winhttp.dll is already loaded (static imports); no refcount taken.
-        let module = unsafe { GetModuleHandleW(w!("winhttp.dll")) };
+        // By name from System32, not `GetModuleHandle`: winhttp.dll is
+        // delay-loaded (`/DELAYLOAD`), so it is mapped only once some WinHTTP
+        // call has run, and a lookup before that would cache "absent" for
+        // the process. The reference taken is never released (the module
+        // stays loaded anyway).
+        // SAFETY: System32 DLL by name.
+        let module = unsafe {
+            LoadLibraryExW(w!("winhttp.dll"), ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32)
+        };
         let resolve = |name: &CStr| -> FARPROC {
             if module.is_null() {
                 None
@@ -719,7 +728,6 @@ fn iphlpapi(name: &CStr) -> FARPROC {
 
 /// An export of the System32 DLL `dll` (loaded on first use, kept loaded).
 fn system_export(dll: windows_sys::core::PCWSTR, name: &CStr) -> FARPROC {
-    use windows_sys::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
     // SAFETY: System32 DLL by name; the module stays loaded for the process.
     let module = unsafe { LoadLibraryExW(dll, ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
     if module.is_null() {

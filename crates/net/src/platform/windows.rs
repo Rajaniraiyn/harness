@@ -404,9 +404,11 @@ const INSECURE_FLAGS: u32 = wh::SECURITY_FLAG_IGNORE_UNKNOWN_CA
 /// An opened, fully configured request (callback and context not yet set).
 #[cfg(not(feature = "winsock-transport"))]
 struct Opened {
-    /// Connect handle — must outlive `request`.
-    connect: Handle,
+    /// Declared first, so dropped first: a child handle closes before its
+    /// parent.
     request: Handle,
+    /// Connect handle: must outlive `request`.
+    connect: Handle,
     /// The credentials a redirect off the origin removes (`None`: none).
     strip: Option<Strip>,
 }
