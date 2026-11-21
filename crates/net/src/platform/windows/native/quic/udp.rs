@@ -89,13 +89,13 @@ impl Udp {
         Ok(Self { reg })
     }
 
-    fn raw(&self) -> ws::SOCKET {
+    fn as_raw(&self) -> ws::SOCKET {
         self.reg.as_raw_socket() as ws::SOCKET
     }
 
     fn try_recv(&self, buf: &mut [u8]) -> io::Result<usize> {
         // SAFETY: `buf` is writable for its length.
-        let n = unsafe { ws::recv(self.raw(), buf.as_mut_ptr(), buf.len() as i32, 0) };
+        let n = unsafe { ws::recv(self.as_raw(), buf.as_mut_ptr(), buf.len() as i32, 0) };
         if n == ws::SOCKET_ERROR {
             Err(last_error())
         } else {
@@ -116,7 +116,7 @@ impl Udp {
     /// datagram is dropped: QUIC treats it as lost).
     pub(crate) fn send(&self, datagram: &[u8]) -> io::Result<bool> {
         // SAFETY: `datagram` is readable for its length.
-        let n = unsafe { ws::send(self.raw(), datagram.as_ptr(), datagram.len() as i32, 0) };
+        let n = unsafe { ws::send(self.as_raw(), datagram.as_ptr(), datagram.len() as i32, 0) };
         if n == ws::SOCKET_ERROR {
             let e = last_error();
             if e.kind() == io::ErrorKind::WouldBlock {

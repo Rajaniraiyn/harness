@@ -15,10 +15,23 @@ use windows_sys::Win32::System::Threading::{
     THREAD_MODE_BACKGROUND_END, THREAD_POWER_THROTTLING_CURRENT_VERSION,
     THREAD_POWER_THROTTLING_EXECUTION_SPEED, THREAD_POWER_THROTTLING_STATE, THREAD_PRIORITY,
     THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_HIGHEST,
-    THREAD_PRIORITY_NORMAL, ThreadPowerThrottling,
+    THREAD_PRIORITY_NORMAL, TP_CALLBACK_PRIORITY, TP_CALLBACK_PRIORITY_HIGH,
+    TP_CALLBACK_PRIORITY_LOW, TP_CALLBACK_PRIORITY_NORMAL, ThreadPowerThrottling,
 };
 
 use crate::Qos;
+
+/// Thread-pool callback priority (`TP_CALLBACK_PRIORITY_*`) for a private pool.
+impl From<Qos> for TP_CALLBACK_PRIORITY {
+    #[inline]
+    fn from(qos: Qos) -> Self {
+        match qos {
+            Qos::Background | Qos::Utility => TP_CALLBACK_PRIORITY_LOW,
+            Qos::Default => TP_CALLBACK_PRIORITY_NORMAL,
+            Qos::UserInitiated | Qos::UserInteractive => TP_CALLBACK_PRIORITY_HIGH,
+        }
+    }
+}
 
 /// Set once if the OS predates thread power throttling (pre-1709).
 static NO_THROTTLING: AtomicBool = AtomicBool::new(false);

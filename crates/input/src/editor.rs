@@ -268,7 +268,7 @@ impl<H: Helper> Editor<H> {
             }
             // Ctrl+Z is job control on Unix, the console's EOF key on Windows.
             Action::Eof | Action::Suspend
-                if line.text().is_empty() && (is_eof || cfg!(windows)) =>
+                if line.is_empty() && (is_eof || cfg!(windows)) =>
             {
                 self.paint.finish(line, "");
                 send(term, &mut self.paint)?;
@@ -349,7 +349,7 @@ impl<H: Helper> Editor<H> {
         let was_open = menu.is_open();
         menu.close();
         // Right after a token the mention is complete: nothing to suggest.
-        let text = line.text();
+        let text: &str = line;
         if !self.dismissed
             && !line.token_ends_at(line.cursor)
             && let Some((start, items)) = self.helper.suggest(text, line.cursor)
@@ -410,7 +410,7 @@ impl<H: Helper> Editor<H> {
     }
 
     fn history_step(&mut self, line: &mut LineBuf, dir: Dir) -> Repaint {
-        match self.history.step(dir, line.text()) {
+        match self.history.step(dir, line.as_ref()) {
             Some(entry) => {
                 line.set(entry);
                 Repaint::Full
@@ -542,14 +542,14 @@ mod tests {
         assert_eq!(shown(&ed), ["@src/", "@src/lib.rs", "@src/main.rs"]);
         // Accepting a folder keeps suggesting inside it.
         assert!(ed.menu_action(&Action::Complete, &mut line).is_some());
-        assert_eq!(line.text(), "see @src/");
+        assert_eq!(line.as_ref(), "see @src/");
         ed.suggest(&line);
         assert_eq!(shown(&ed), ["@src/lib.rs", "@src/main.rs"]);
         // Cycle and accept a file with Enter: a token plus a space.
         ed.menu_action(&Action::MoveDown, &mut line);
         ed.menu_action(&Action::Accept, &mut line);
-        assert_eq!(line.text(), "see @src/main.rs ");
-        assert_eq!(line.tokens_in(0..line.text().len()).len(), 1);
+        assert_eq!(line.as_ref(), "see @src/main.rs ");
+        assert_eq!(line.tokens_in(0..line.len()).len(), 1);
         assert_eq!(ed.helper.accepted, ["@src/", "@src/main.rs "]);
         ed.suggest(&line);
         assert!(!ed.paint.menu.is_open(), "closed after the space");
@@ -559,8 +559,8 @@ mod tests {
         ed.suggest(&line);
         assert!(!ed.paint.menu.is_open(), "a whole token is not a query");
         assert!(line.delete_left());
-        assert_eq!(line.text(), "see @src/main.rs", "text kept");
-        assert_eq!(line.tokens_in(0..line.text().len()).len(), 0);
+        assert_eq!(line.as_ref(), "see @src/main.rs", "text kept");
+        assert_eq!(line.tokens_in(0..line.len()).len(), 0);
         ed.suggest(&line);
         assert!(line.delete_left());
         ed.suggest(&line);

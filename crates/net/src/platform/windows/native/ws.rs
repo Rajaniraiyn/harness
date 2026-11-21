@@ -55,31 +55,39 @@ pub(crate) enum Op {
 }
 
 impl Op {
-    fn from_bits(b: u8) -> Option<Self> {
-        Some(match b {
+    fn is_control(self) -> bool {
+        matches!(self, Self::Close | Self::Ping | Self::Pong)
+    }
+}
+
+impl TryFrom<u8> for Op {
+    type Error = ();
+
+    #[inline]
+    fn try_from(b: u8) -> Result<Self, ()> {
+        Ok(match b {
             0 => Self::Continuation,
             1 => Self::Text,
             2 => Self::Binary,
             8 => Self::Close,
             9 => Self::Ping,
             10 => Self::Pong,
-            _ => return None,
+            _ => return Err(()),
         })
     }
+}
 
-    fn bits(self) -> u8 {
-        match self {
-            Self::Continuation => 0,
-            Self::Text => 1,
-            Self::Binary => 2,
-            Self::Close => 8,
-            Self::Ping => 9,
-            Self::Pong => 10,
+impl From<Op> for u8 {
+    #[inline]
+    fn from(op: Op) -> Self {
+        match op {
+            Op::Continuation => 0,
+            Op::Text => 1,
+            Op::Binary => 2,
+            Op::Close => 8,
+            Op::Ping => 9,
+            Op::Pong => 10,
         }
-    }
-
-    fn is_control(self) -> bool {
-        matches!(self, Self::Close | Self::Ping | Self::Pong)
     }
 }
 
@@ -107,7 +115,7 @@ pub(crate) fn parse_head(b: &[u8]) -> Result<Option<FrameHead>, NetError> {
     if b0 & 0x70 != 0 {
         return Err(proto("reserved bits set (no extension negotiated)"));
     }
-    let op = Op::from_bits(b0 & 0x0f).ok_or_else(|| proto("unknown opcode"))?;
+    let op = Op::try_from(b0 & 0x0f).map_err(|()| proto("unknown opcode"))?;
     if b1 & 0x80 != 0 {
         return Err(proto("masked frame from the server"));
     }
@@ -151,7 +159,7 @@ pub(crate) fn parse_head(b: &[u8]) -> Result<Option<FrameHead>, NetError> {
 
 /// Client frame header for a `len`-byte payload with `mask` (2–14 bytes).
 pub(crate) fn encode_head(op: Op, len: usize, mask: [u8; 4], out: &mut [u8; 14]) -> usize {
-    out[0] = 0x80 | op.bits();
+    out[0] = 0x80 | u8::from(op);
     let n = if len < 126 {
         out[1] = 0x80 | len as u8;
         2

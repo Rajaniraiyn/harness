@@ -352,21 +352,23 @@ impl Handle {
     }
 
     #[inline]
-    pub(super) fn raw(&self) -> Hinternet {
+    pub(super) fn as_raw(&self) -> Hinternet {
         self.0
     }
 
     /// Give up ownership (the caller closes it, e.g. through a [`Gate`]).
     #[inline]
     pub(super) fn into_raw(self) -> Hinternet {
-        std::mem::ManuallyDrop::new(self).0
+        let raw = self.as_raw();
+        std::mem::forget(self);
+        raw
     }
 }
 
 impl Drop for Handle {
     fn drop(&mut self) {
         // SAFETY: exclusive owner of a live handle.
-        unsafe { wh::WinHttpCloseHandle(self.0) };
+        unsafe { wh::WinHttpCloseHandle(self.as_raw()) };
     }
 }
 
@@ -401,7 +403,7 @@ impl Gate {
     }
 
     #[inline]
-    pub(super) fn raw(&self) -> Hinternet {
+    pub(super) fn as_raw(&self) -> Hinternet {
         self.handle
     }
 

@@ -372,7 +372,7 @@ fn open(
         FLAGS
     };
     // Callback first: a close before the context is set reports context 0 (ignored).
-    ffi::set_callback(opened.request.raw(), callback, flags)?;
+    ffi::set_callback(opened.request.as_raw(), callback, flags)?;
     let Opened {
         connect,
         request,
@@ -409,7 +409,7 @@ fn open(
     #[cfg(test)]
     super::LIVE_TRANSFERS.fetch_add(1, Ordering::SeqCst);
 
-    let lent = match ffi::set_context(ctx.gate.raw(), &ctx) {
+    let lent = match ffi::set_context(ctx.gate.as_raw(), &ctx) {
         Ok(lent) => lent,
         Err(err) => {
             ctx.gate.close();

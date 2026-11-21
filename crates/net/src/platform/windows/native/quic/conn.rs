@@ -26,7 +26,7 @@ use super::frame::{self, Frame, PROTOCOL_VIOLATION};
 use super::packet::{self, LongType, MIN_INITIAL, Reader};
 use super::params::{self, Local, Peer};
 use super::tls::{Credential, Level, Progress, Tls};
-use crate::error::NetError;
+use crate::error::{NetError, TimeoutPhase};
 
 /// Datagram size we send (no path MTU discovery: the QUIC minimum).
 pub(crate) const MAX_DATAGRAM: usize = 1200;
@@ -73,6 +73,28 @@ pub(crate) enum Closed {
     Tls(String),
     /// The server answered with Version Negotiation.
     Version,
+}
+
+impl From<Closed> for NetError {
+    fn from(c: Closed) -> Self {
+        match c {
+            Closed::Idle => Self::timeout(TimeoutPhase::Idle),
+            Closed::Peer { code, app, reason } => Self::Protocol(format!(
+                "HTTP/3 connection closed by the server ({}{code:#x}{})",
+                if app { "application " } else { "" },
+                if reason.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {reason}")
+                }
+            )),
+            Closed::Local { code, .. } => {
+                Self::Protocol(format!("HTTP/3 connection error {code:#x}"))
+            }
+            Closed::Tls(t) => Self::Tls(t),
+            Closed::Version => Self::Connect("QUIC version not supported".into()),
+        }
+    }
 }
 
 /// Something to retransmit if the packet carrying it is lost.

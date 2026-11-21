@@ -28,7 +28,7 @@ impl Interest {
     /// `true` if every direction of `other` is in `self`.
     #[inline]
     pub const fn contains(self, other: Self) -> bool {
-        self.0 & other.0 == other.0
+        self.bits() & other.bits() == other.bits()
     }
 
     /// Raw bits (`READABLE = 1`, `WRITABLE = 2`).
@@ -38,10 +38,24 @@ impl Interest {
     }
 }
 
+impl From<Interest> for u8 {
+    #[inline]
+    fn from(i: Interest) -> Self {
+        i.bits()
+    }
+}
+
+impl From<u8> for Interest {
+    #[inline]
+    fn from(bits: u8) -> Self {
+        Self(bits & Self::READ_WRITE.bits())
+    }
+}
+
 /// Observed readiness. Errors / hang-ups report both readable and writable so
 /// the next I/O call surfaces them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Ready(pub(crate) u8);
+pub(crate) struct Ready(u8);
 
 impl Ready {
     /// Readable (or error / hang-up).
@@ -53,6 +67,20 @@ impl Ready {
     #[inline]
     pub(crate) const fn bits(self) -> u8 {
         self.0
+    }
+}
+
+impl From<Ready> for u8 {
+    #[inline]
+    fn from(r: Ready) -> Self {
+        r.bits()
+    }
+}
+
+impl From<u8> for Ready {
+    #[inline]
+    fn from(bits: u8) -> Self {
+        Self(bits & 0b11)
     }
 }
 
@@ -92,7 +120,7 @@ impl RegReady {
         Self {
             read: AtomicWaker::new(),
             write: AtomicWaker::new(),
-            state: AtomicU32::new(u32::from(armed.0) << ARMED_SHIFT),
+            state: AtomicU32::new(u32::from(armed.bits()) << ARMED_SHIFT),
         }
     }
 
@@ -107,15 +135,16 @@ impl RegReady {
     }
 
     /// OS event: `ready` bits observed; `disarmed` directions need a re-arm.
-    pub(crate) fn mark(&self, ready: u8, disarmed: u8) {
+    pub(crate) fn mark(&self, ready: Ready, disarmed: u8) {
+        let ready = ready.bits();
         let _ = self.update(|s| Some(mark_state(s, ready, disarmed)));
         // A direction that became ready, or was disarmed (its waiter must
         // re-arm through a fresh poll), wakes that direction's waiter.
         let wake = ready | disarmed;
-        if wake & Ready::READABLE.0 != 0 {
+        if wake & Ready::READABLE.bits() != 0 {
             self.read.wake();
         }
-        if wake & Ready::WRITABLE.0 != 0 {
+        if wake & Ready::WRITABLE.bits() != 0 {
             self.write.wake();
         }
     }
@@ -141,12 +170,12 @@ impl RegReady {
     /// Mark `interest` armed; returns every armed direction if any was new.
     fn arm(&self, interest: Interest) -> Option<Interest> {
         let prev = self.update(|s| arm_state(s, interest)).ok()?;
-        let armed = (prev >> ARMED_SHIFT) as u8 | interest.0;
-        Some(Interest(armed & Interest::READ_WRITE.0))
+        let armed = (prev >> ARMED_SHIFT) as u8 | interest.bits();
+        Some(Interest::from(armed))
     }
 
     fn disarm(&self, interest: Interest) {
-        let _ = self.update(|s| Some(s & !(u32::from(interest.0) << ARMED_SHIFT)));
+        let _ = self.update(|s| Some(s & !(u32::from(interest.bits()) << ARMED_SHIFT)));
     }
 
     /// Clear `ev`'s bits unless new readiness arrived since `ev` was taken.
@@ -161,15 +190,15 @@ const fn mark_state(s: u32, ready: u8, disarmed: u8) -> u32 {
 }
 
 fn snapshot_state(s: u32, interest: Interest) -> Option<ReadyEvent> {
-    let got = (s & READY) as u8 & interest.0;
+    let got = (s & READY) as u8 & interest.bits();
     (got != 0).then_some(ReadyEvent {
-        ready: Ready(got),
+        ready: Ready::from(got),
         tick: s >> 8,
     })
 }
 
 const fn arm_state(s: u32, interest: Interest) -> Option<u32> {
-    let want = (interest.0 as u32) << ARMED_SHIFT;
+    let want = (interest.bits() as u32) << ARMED_SHIFT;
     if s & want == want {
         None
     } else {
@@ -178,7 +207,7 @@ const fn arm_state(s: u32, interest: Interest) -> Option<u32> {
 }
 
 fn clear_state(s: u32, ev: ReadyEvent) -> Option<u32> {
-    (s >> 8 == ev.tick).then_some(s & !u32::from(ev.ready.0))
+    (s >> 8 == ev.tick).then_some(s & !u32::from(ev.ready.bits()))
 }
 
 /// A file descriptor (POSIX) / socket (Windows) registered with the OS
@@ -229,7 +258,7 @@ impl Registration {
         cx: &mut Context<'_>,
         interest: Interest,
     ) -> Poll<io::Result<ReadyEvent>> {
-        if !self.interest.contains(interest) || interest.0 == 0 {
+        if !self.interest.contains(interest) || interest.bits() == 0 {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "interest outside the registration's interest",
@@ -320,7 +349,7 @@ mod checks {
             ready(&cell, Interest::READABLE).is_none(),
             "fresh: nothing ready"
         );
-        cell.mark(Ready::READABLE.0 | Ready::WRITABLE.0, 0);
+        cell.mark(Ready::from(Ready::READABLE.bits() | Ready::WRITABLE.bits()), 0);
         let r = ready(&cell, Interest::READABLE).expect("readable");
         assert_eq!(r.ready, Ready::READABLE, "masked by interest");
         assert!(ready(&cell, Interest::READABLE).is_some(), "sticky");
@@ -334,9 +363,9 @@ mod checks {
 
     pub(super) fn clear_keeps_newer_readiness() {
         let cell = RegReady::new(Interest::READ_WRITE);
-        cell.mark(Ready::READABLE.0, 0);
+        cell.mark(Ready::READABLE, 0);
         let old = ready(&cell, Interest::READABLE).expect("readable");
-        cell.mark(Ready::READABLE.0, 0);
+        cell.mark(Ready::READABLE, 0);
         cell.clear(old);
         assert!(
             ready(&cell, Interest::READABLE).is_some(),
@@ -347,13 +376,13 @@ mod checks {
     /// Armed bits change only via arm (set) and mark's `disarmed` (clear);
     /// ready bits only via mark (set) and clear (unset).
     pub(super) fn bit_model(s: u32, op: u8, bits: u8) {
-        let i = Interest(bits & 0b11);
+        let i = Interest::from(bits);
         let next = match op {
             0 => mark_state(s, bits & 0b11, bits >> 2),
             1 => arm_state(s, i).unwrap_or(s),
             _ => {
                 let ev = ReadyEvent {
-                    ready: Ready(bits & 0b11),
+                    ready: Ready::from(bits),
                     tick: s >> 8,
                 };
                 clear_state(s, ev).unwrap_or(s)
@@ -378,7 +407,7 @@ mod checks {
             }
             1 => {
                 assert_eq!(r1, r0, "arm keeps ready");
-                assert_eq!(a1, a0 | u32::from(i.0), "arm sets armed");
+                assert_eq!(a1, a0 | u32::from(i.bits()), "arm sets armed");
             }
             _ => {
                 assert_eq!(a1, a0, "clear keeps armed");
@@ -419,13 +448,13 @@ mod tests {
             cell.poll(&mut Context::from_waker(&ww), Interest::WRITABLE)
                 .is_pending()
         );
-        cell.mark(Ready::READABLE.0, 0);
+        cell.mark(Ready::READABLE, 0);
         assert_eq!(
             (r.0.load(Ordering::SeqCst), w.0.load(Ordering::SeqCst)),
             (1, 0),
             "reader only"
         );
-        cell.mark(Ready::WRITABLE.0, 0);
+        cell.mark(Ready::WRITABLE, 0);
         assert_eq!(w.0.load(Ordering::SeqCst), 1, "writer woken");
     }
 

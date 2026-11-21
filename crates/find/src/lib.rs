@@ -257,7 +257,7 @@ impl Files {
         } else {
             for_each_mask_match(&self.masks, screen.mask(), &mut visit);
         }
-        let q = score::Query::new(query);
+        let q = score::Query::from(query);
         for &(_, id) in &pool {
             let e = self.entries[id as usize];
             let mask = self.masks[id as usize];
@@ -306,7 +306,7 @@ impl<'f> Hits<'f, '_> {
     /// The paths, each with the byte offsets of the characters the query
     /// matched, for highlighting.
     pub fn marked(self) -> impl Iterator<Item = (&'f str, Vec<usize>)> {
-        let q = score::Query::new(self.query);
+        let q = score::Query::from(self.query);
         let Files {
             top,
             entries,

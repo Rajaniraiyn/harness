@@ -27,8 +27,8 @@ impl Timer for OsTimer {
         // SAFETY: the context is a static driver (no ownership to release).
         unsafe { source.set_context(std::ptr::from_ref(driver).cast_mut().cast()) };
         source.set_event_handler_f(fired);
-        // Disarmed until the first `arm`.
-        source.set_timer(DispatchTime::FOREVER, DispatchTime::FOREVER.0, 0);
+        // Disarmed until the first `arm` (`u64::MAX` = no repeat).
+        source.set_timer(DispatchTime::FOREVER, u64::MAX, 0);
         source.resume();
         Self { source }
     }
@@ -37,13 +37,11 @@ impl Timer for OsTimer {
         let start = DispatchTime::try_from(arm.delay).unwrap_or(DispatchTime::FOREVER);
         let leeway = u64::try_from(arm.leeway.as_nanos()).unwrap_or(u64::MAX);
         // One-shot: no repeat interval.
-        self.source
-            .set_timer(start, DispatchTime::FOREVER.0, leeway);
+        self.source.set_timer(start, u64::MAX, leeway);
     }
 
     fn disarm(&self) {
-        self.source
-            .set_timer(DispatchTime::FOREVER, DispatchTime::FOREVER.0, 0);
+        self.source.set_timer(DispatchTime::FOREVER, u64::MAX, 0);
     }
 }
 

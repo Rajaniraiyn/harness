@@ -37,13 +37,13 @@ pub(crate) trait ByteSource {
 pub(crate) fn decode(first: u8, src: &mut impl ByteSource) -> std::io::Result<Option<KeyEvent>> {
     Ok(Some(match first {
         // CR = Enter (ICRNL is off); LF = Ctrl+J.
-        b'\r' => KeyEvent::plain(KeyCode::Enter),
+        b'\r' => KeyEvent::from(KeyCode::Enter),
         b'\n' => KeyEvent::new(KeyCode::Char('j'), Mods::CTRL),
-        b'\t' => KeyEvent::plain(KeyCode::Tab),
-        0x7f => KeyEvent::plain(KeyCode::Backspace),
+        b'\t' => KeyEvent::from(KeyCode::Tab),
+        0x7f => KeyEvent::from(KeyCode::Backspace),
         0x1b => return decode_esc(src),
         b if b < 0x20 => ctrl_byte(b),
-        b if b < 0x80 => KeyEvent::plain(KeyCode::Char(b as char)),
+        b if b < 0x80 => KeyEvent::from(KeyCode::Char(b as char)),
         b => return decode_utf8(b, src),
     }))
 }
@@ -61,14 +61,14 @@ fn ctrl_byte(b: u8) -> KeyEvent {
 
 fn decode_esc(src: &mut impl ByteSource) -> std::io::Result<Option<KeyEvent>> {
     let Some(b) = src.next_byte(Some(ESC_TIMEOUT))? else {
-        return Ok(Some(KeyEvent::plain(KeyCode::Esc)));
+        return Ok(Some(KeyEvent::from(KeyCode::Esc)));
     };
     Ok(match b {
         b'[' => decode_csi(src)?,
         b'O' => decode_ss3(src)?,
         // ESC ESC … — Alt+Esc, or Alt+<sequence> (some macOS Option mappings).
         0x1b => match src.next_byte(Some(ESC_TIMEOUT))? {
-            None => Some(KeyEvent::plain(KeyCode::Esc)),
+            None => Some(KeyEvent::from(KeyCode::Esc)),
             Some(b'[') => decode_csi(src)?,
             Some(b'O') => decode_ss3(src)?,
             Some(b) => decode_alt_byte(b, src)?,
@@ -80,8 +80,8 @@ fn decode_esc(src: &mut impl ByteSource) -> std::io::Result<Option<KeyEvent>> {
 
 fn decode_alt_byte(b: u8, src: &mut impl ByteSource) -> std::io::Result<Option<KeyEvent>> {
     let key = match b {
-        0x7f | 0x08 => Some(KeyEvent::plain(KeyCode::Backspace)),
-        0x1b => Some(KeyEvent::plain(KeyCode::Esc)),
+        0x7f | 0x08 => Some(KeyEvent::from(KeyCode::Backspace)),
+        0x1b => Some(KeyEvent::from(KeyCode::Esc)),
         b => decode(b, src)?,
     };
     Ok(key.map(|k| k.with(Mods::ALT)))
@@ -101,7 +101,7 @@ fn decode_ss3(src: &mut impl ByteSource) -> std::io::Result<Option<KeyEvent>> {
     }
     Ok(cursor_key(b)
         .or_else(|| (b == b'M').then_some(KeyCode::Enter))
-        .map(KeyEvent::plain))
+        .map(KeyEvent::from))
 }
 
 fn cursor_key(final_byte: u8) -> Option<KeyCode> {
@@ -156,7 +156,7 @@ fn decode_csi(src: &mut impl ByteSource) -> std::io::Result<Option<KeyEvent>> {
             6 => Some(KeyEvent::new(KeyCode::PageDown, mods)),
             // xterm modifyOtherKeys: `CSI 27 ; mods ; code ~`.
             27 => p(2).and_then(|cp| codepoint_key(cp, mods)),
-            200 => Some(KeyEvent::plain(KeyCode::Paste(read_paste(src)?))),
+            200 => Some(KeyEvent::from(KeyCode::Paste(read_paste(src)?))),
             _ => None,
         },
         // fixterms / kitty: `CSI code ; mods u`.
@@ -248,7 +248,7 @@ fn decode_utf8(first: u8, src: &mut impl ByteSource) -> std::io::Result<Option<K
     Ok(std::str::from_utf8(&buf[..width])
         .ok()
         .and_then(|s| s.chars().next())
-        .map(|c| KeyEvent::plain(KeyCode::Char(c))))
+        .map(|c| KeyEvent::from(KeyCode::Char(c))))
 }
 
 /// Terminal bytes decoded without ever waiting: a key whose bytes are all
@@ -605,14 +605,14 @@ pub(crate) mod tests {
         assert!(p.deadline().is_some(), "Esc waits for its gap");
         assert!(!p.ready(), "nothing new: no busy loop");
         p.expire();
-        assert_eq!(key(&mut p), Decoded::Key(KeyEvent::plain(KeyCode::Esc)));
+        assert_eq!(key(&mut p), Decoded::Key(KeyEvent::from(KeyCode::Esc)));
         assert_eq!(p.deadline(), None);
 
         // Esc then the rest of a sequence before the gap: one key.
         p.extend(b"\x1b");
         assert_eq!(key(&mut p), Decoded::NeedMore);
         p.extend(b"[A");
-        assert_eq!(key(&mut p), Decoded::Key(KeyEvent::plain(KeyCode::Up)));
+        assert_eq!(key(&mut p), Decoded::Key(KeyEvent::from(KeyCode::Up)));
 
         // A UTF-8 character split across reads.
         p.extend(&[0xc3]);
@@ -620,7 +620,7 @@ pub(crate) mod tests {
         p.extend(&[0xa9]);
         assert_eq!(
             key(&mut p),
-            Decoded::Key(KeyEvent::plain(KeyCode::Char('é')))
+            Decoded::Key(KeyEvent::from(KeyCode::Char('é')))
         );
 
         // A mouse report is consumed as nothing.
@@ -645,11 +645,11 @@ pub(crate) mod tests {
         p.extend(b"1~x");
         assert_eq!(
             key(&mut p),
-            Decoded::Key(KeyEvent::plain(KeyCode::Paste("hello".into())))
+            Decoded::Key(KeyEvent::from(KeyCode::Paste("hello".into())))
         );
         assert_eq!(
             key(&mut p),
-            Decoded::Key(KeyEvent::plain(KeyCode::Char('x')))
+            Decoded::Key(KeyEvent::from(KeyCode::Char('x')))
         );
         assert!(!p.ready());
     }
@@ -733,10 +733,10 @@ pub(crate) mod tests {
         assert_eq!(
             keys(b"\x1b[A\x1b[1;5C\x1b[1;3D\x1bOB"),
             vec![
-                KeyEvent::plain(KeyCode::Up),
+                KeyEvent::from(KeyCode::Up),
                 k(KeyCode::Right, Mods::CTRL),
                 k(KeyCode::Left, Mods::ALT),
-                KeyEvent::plain(KeyCode::Down),
+                KeyEvent::from(KeyCode::Down),
             ]
         );
     }
@@ -747,14 +747,14 @@ pub(crate) mod tests {
         assert_eq!(
             keys_b(&[b"\x1b", b"a"]),
             vec![
-                KeyEvent::plain(KeyCode::Esc),
-                KeyEvent::plain(KeyCode::Char('a'))
+                KeyEvent::from(KeyCode::Esc),
+                KeyEvent::from(KeyCode::Char('a'))
             ]
         );
         // ESC a in one burst → Alt+a.
         assert_eq!(keys(b"\x1ba"), vec![k(KeyCode::Char('a'), Mods::ALT)]);
         // ESC at end of input does not block or vanish.
-        assert_eq!(keys(b"\x1b"), vec![KeyEvent::plain(KeyCode::Esc)]);
+        assert_eq!(keys(b"\x1b"), vec![KeyEvent::from(KeyCode::Esc)]);
         // ESC ESC → Alt+Esc; ESC ESC [ A → Alt+Up.
         assert_eq!(keys_b(&[b"\x1b\x1b"]), vec![k(KeyCode::Esc, Mods::ALT)]);
         assert_eq!(keys(b"\x1b\x1b[A"), vec![k(KeyCode::Up, Mods::ALT)]);
@@ -763,7 +763,7 @@ pub(crate) mod tests {
             keys_b(&[b"\x1bO", b"x"]),
             vec![
                 k(KeyCode::Char('O'), Mods::ALT),
-                KeyEvent::plain(KeyCode::Char('x'))
+                KeyEvent::from(KeyCode::Char('x'))
             ]
         );
     }
@@ -772,7 +772,7 @@ pub(crate) mod tests {
     fn truncated_csi_is_dropped_not_misread() {
         assert_eq!(
             keys_b(&[b"\x1b[1;", b"q"]),
-            vec![KeyEvent::plain(KeyCode::Char('q'))]
+            vec![KeyEvent::from(KeyCode::Char('q'))]
         );
     }
 
@@ -787,7 +787,7 @@ pub(crate) mod tests {
                 k(KeyCode::Char('\\'), Mods::CTRL),
                 k(KeyCode::Char('h'), Mods::CTRL),
                 k(KeyCode::Char('j'), Mods::CTRL),
-                KeyEvent::plain(KeyCode::Backspace),
+                KeyEvent::from(KeyCode::Backspace),
             ]
         );
         assert_eq!(keys(b"\x1b\x7f"), vec![k(KeyCode::Backspace, Mods::ALT)]);
@@ -799,10 +799,10 @@ pub(crate) mod tests {
         assert_eq!(
             keys(b"\x1b[3~\x1b[1~\x1b[4~\x1b[5~\x1b[6;5~\x1b[3;3~\x1b[Z"),
             vec![
-                KeyEvent::plain(KeyCode::Delete),
-                KeyEvent::plain(KeyCode::Home),
-                KeyEvent::plain(KeyCode::End),
-                KeyEvent::plain(KeyCode::PageUp),
+                KeyEvent::from(KeyCode::Delete),
+                KeyEvent::from(KeyCode::Home),
+                KeyEvent::from(KeyCode::End),
+                KeyEvent::from(KeyCode::PageUp),
                 k(KeyCode::PageDown, Mods::CTRL),
                 k(KeyCode::Delete, Mods::ALT),
                 k(KeyCode::Tab, Mods::SHIFT),
@@ -830,7 +830,7 @@ pub(crate) mod tests {
                 k(KeyCode::Enter, Mods::CTRL),
                 k(KeyCode::Enter, Mods::ALT),
                 k(KeyCode::Char('a'), Mods::CTRL),
-                KeyEvent::plain(KeyCode::Backspace),
+                KeyEvent::from(KeyCode::Backspace),
             ]
         );
     }
@@ -840,7 +840,7 @@ pub(crate) mod tests {
         // SGR mouse, focus in, DA response, unknown final, then a real key.
         assert_eq!(
             keys(b"\x1b[<0;10;5M\x1b[I\x1b[?62;22c\x1b[2~x"),
-            vec![KeyEvent::plain(KeyCode::Char('x'))]
+            vec![KeyEvent::from(KeyCode::Char('x'))]
         );
     }
 
@@ -849,14 +849,14 @@ pub(crate) mod tests {
         assert_eq!(
             keys(b"\x1b[200~hello\r\nworld\x1b[201~!"),
             vec![
-                KeyEvent::plain(KeyCode::Paste("hello\nworld".into())),
-                KeyEvent::plain(KeyCode::Char('!')),
+                KeyEvent::from(KeyCode::Paste("hello\nworld".into())),
+                KeyEvent::from(KeyCode::Char('!')),
             ]
         );
         // Split across reads, with an ESC inside the body that is not the end marker.
         assert_eq!(
             keys_b(&[b"\x1b[200~a\x1b[2", b"01x\x1b[20", b"1~"]),
-            vec![KeyEvent::plain(KeyCode::Paste("a\x1b[201x".into()))]
+            vec![KeyEvent::from(KeyCode::Paste("a\x1b[201x".into()))]
         );
     }
 
@@ -865,8 +865,8 @@ pub(crate) mod tests {
         assert_eq!(
             keys("é👍".as_bytes()),
             vec![
-                KeyEvent::plain(KeyCode::Char('é')),
-                KeyEvent::plain(KeyCode::Char('👍')),
+                KeyEvent::from(KeyCode::Char('é')),
+                KeyEvent::from(KeyCode::Char('👍')),
             ]
         );
         assert_eq!(
@@ -874,7 +874,7 @@ pub(crate) mod tests {
             vec![k(KeyCode::Char('é'), Mods::ALT)]
         );
         // Invalid lead byte dropped.
-        assert_eq!(keys(b"\xffa"), vec![KeyEvent::plain(KeyCode::Char('a'))]);
+        assert_eq!(keys(b"\xffa"), vec![KeyEvent::from(KeyCode::Char('a'))]);
     }
 
     #[test]

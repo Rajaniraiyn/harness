@@ -37,6 +37,18 @@ use crate::policy::{self, ProxyOptions};
 use crate::reactor::ChunkSender;
 use crate::windows::Autologon;
 
+impl Autologon {
+    /// `WINHTTP_OPTION_AUTOLOGON_POLICY` level (HIGH = never, LOW = always).
+    #[inline]
+    fn security_level(self) -> u32 {
+        match self {
+            Self::Never => wh::WINHTTP_AUTOLOGON_SECURITY_LEVEL_HIGH,
+            Self::Always => wh::WINHTTP_AUTOLOGON_SECURITY_LEVEL_LOW,
+            _ => wh::WINHTTP_AUTOLOGON_SECURITY_LEVEL_MEDIUM,
+        }
+    }
+}
+
 #[cfg(not(feature = "winsock-transport"))]
 use self::ws::PlatformWebSocket as WinHttpWebSocket;
 
@@ -287,9 +299,7 @@ fn open_session(options: &ClientOptions) -> Result<Session, NetError> {
         )
     };
     let handle = Handle::new(raw, "WinHttpOpen")?;
-    let h = handle.raw();
-    // The native stack only resolves proxies through this session.
-    #[cfg(not(feature = "winsock-transport"))]
+    let h = handle.as_raw();
     let h3 = enable_protocols(h, options.http_version);
     #[cfg(not(feature = "winsock-transport"))]
     if h3 {
@@ -311,12 +321,7 @@ fn open_session(options: &ClientOptions) -> Result<Session, NetError> {
         proxies: matches!(options.proxy, ProxyOptions::System).then(proxy::ProxyCache::default),
     };
 
-    let autologon = match options.autologon {
-        Autologon::Never => wh::WINHTTP_AUTOLOGON_SECURITY_LEVEL_HIGH,
-        Autologon::Always => wh::WINHTTP_AUTOLOGON_SECURITY_LEVEL_LOW,
-        _ => wh::WINHTTP_AUTOLOGON_SECURITY_LEVEL_MEDIUM,
-    };
-    ffi::tune(h, wh::WINHTTP_OPTION_AUTOLOGON_POLICY, autologon);
+    ffi::tune(h, wh::WINHTTP_OPTION_AUTOLOGON_POLICY, options.autologon.security_level());
     if let Some(n) = options.max_connections_per_host {
         let n = u32::try_from(n.get()).unwrap_or(u32::MAX);
         ffi::tune(h, wh::WINHTTP_OPTION_MAX_CONNS_PER_SERVER, n);
@@ -421,7 +426,7 @@ fn open_request(
 
     // SAFETY: valid session handle; NUL-terminated host.
     let connect = Handle::new(
-        unsafe { wh::WinHttpConnect(session.handle.raw(), target.as_ptr(), origin.port, 0) },
+        unsafe { wh::WinHttpConnect(session.handle.as_raw(), target.as_ptr(), origin.port, 0) },
         "WinHttpConnect",
     )?;
     let method = ffi::method_wide(&req.method);
@@ -429,7 +434,7 @@ fn open_request(
     let request = Handle::new(
         unsafe {
             wh::WinHttpOpenRequest(
-                connect.raw(),
+                connect.as_raw(),
                 method.as_ptr(),
                 target[path_at..].as_ptr(),
                 ptr::null(),
@@ -444,7 +449,7 @@ fn open_request(
         },
         "WinHttpOpenRequest",
     )?;
-    configure(request.raw(), session, req, options)?;
+    configure(request.as_raw(), session, req, options)?;
     let credentials = CREDENTIAL_HEADERS
         .iter()
         .any(|n| req.headers.contains_key(n));

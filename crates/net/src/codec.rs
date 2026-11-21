@@ -88,23 +88,10 @@ impl Text {
         unsafe { std::str::from_utf8_unchecked(&self.bytes) }
     }
 
-    /// Borrow the bytes.
+    /// Borrow the `Bytes` handle (no copy).
     #[inline]
     pub fn as_bytes(&self) -> &Bytes {
         &self.bytes
-    }
-
-    /// The underlying bytes.
-    #[inline]
-    pub fn into_bytes(self) -> Bytes {
-        self.bytes
-    }
-
-    /// A `String`, reusing the buffer when this is its only owner.
-    #[inline]
-    pub fn into_string(self) -> String {
-        // SAFETY: the type's invariant: the bytes are valid UTF-8.
-        unsafe { String::from_utf8_unchecked(Vec::from(self.bytes)) }
     }
 
     /// `part` (a subslice of `src`) as text: a zero-copy slice when valid
@@ -145,6 +132,7 @@ impl AsRef<[u8]> for Text {
         &self.bytes
     }
 }
+
 
 impl Deref for Text {
     type Target = str;
@@ -204,6 +192,14 @@ impl From<Text> for Bytes {
     }
 }
 
+impl From<Text> for String {
+    #[inline]
+    fn from(t: Text) -> Self {
+        // SAFETY: the type's invariant: the bytes are valid UTF-8.
+        unsafe { String::from_utf8_unchecked(Vec::from(t.bytes)) }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -212,11 +208,10 @@ mod tests {
     fn text_roundtrip_zero_copy() {
         let raw = Bytes::from_static(b"hello");
         let text = Text::try_from(raw.clone()).unwrap();
-        assert_eq!(text.as_str(), "hello");
-        assert!(text.as_bytes() == &raw);
         assert_eq!(&*text, "hello");
-        assert!(text.clone().into_bytes() == raw);
-        assert_eq!(text.into_string(), "hello");
+        assert_eq!(text.as_bytes(), &raw);
+        assert_eq!(Bytes::from(text.clone()), raw);
+        assert_eq!(String::from(text), "hello");
         assert!(Text::try_from(Bytes::from_static(b"\xff")).is_err());
     }
 

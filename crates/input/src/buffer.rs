@@ -72,10 +72,6 @@ impl LineBuf {
         self.rev
     }
 
-    pub(crate) fn text(&self) -> &str {
-        &self.text
-    }
-
     /// Tokens starting in `range` (a row), in order.
     pub(crate) fn tokens_in(&self, range: Range<usize>) -> &[Token] {
         let lo = self.tokens.partition_point(|t| t.range.start < range.start);
@@ -322,6 +318,22 @@ pub(crate) fn line_end(s: &str, cur: usize) -> usize {
     memchr(b'\n', &s.as_bytes()[cur..]).map_or(s.len(), |i| cur + i)
 }
 
+impl AsRef<str> for LineBuf {
+    #[inline]
+    fn as_ref(&self) -> &str {
+        &self.text
+    }
+}
+
+impl std::ops::Deref for LineBuf {
+    type Target = str;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.text
+    }
+}
+
 /// Byte ranges of the rows of `s` (without their `\n`).
 pub(crate) fn row_ranges(s: &str) -> impl Iterator<Item = Range<usize>> + '_ {
     s.split('\n').scan(0, |start, row| {
@@ -404,19 +416,19 @@ mod checks {
     pub(super) fn take_continuation() {
         let mut b = LineBuf::new(r"foo\", 4);
         assert!(b.take_shell_continuation(), "trailing backslash is taken");
-        assert_eq!(b.text(), "foo\n", "backslash became a line break");
+        assert_eq!(b.as_ref(), "foo\n", "backslash became a line break");
         assert_eq!(b.cursor, 4, "cursor after the break");
     }
 
     pub(super) fn rows_and_line_kill() {
         let mut b = LineBuf::new("ab\ncd", 3);
-        assert_eq!(row_range(b.text(), 0), 0..2, "row 0");
-        assert_eq!(row_range(b.text(), 1), 3..5, "row 1");
-        assert_eq!(row_range(b.text(), 2), 5..5, "past the end");
+        assert_eq!(row_range(&b, 0), 0..2, "row 0");
+        assert_eq!(row_range(&b, 1), 3..5, "row 1");
+        assert_eq!(row_range(&b, 2), 5..5, "past the end");
         assert_eq!(b.cursor_row(), 1, "cursor on row 1");
-        b.cursor = b.text().len();
+        b.cursor = b.len();
         assert!(b.delete_to_line_start(), "kills `cd`");
-        assert_eq!(b.text(), "ab\n", "row 1 emptied");
+        assert_eq!(b.as_ref(), "ab\n", "row 1 emptied");
     }
 
     /// Apply edit/motion `op` (any value) to `b`.
@@ -443,14 +455,14 @@ mod checks {
         let mut b = LineBuf::new(text, cursor);
         b.take_unchanged();
         apply(&mut b, op);
-        assert!(b.cursor <= b.text().len(), "cursor {} past end", b.cursor);
+        assert!(b.cursor <= b.len(), "cursor {} past end", b.cursor);
         assert!(
-            b.text().is_char_boundary(b.cursor),
+            b.is_char_boundary(b.cursor),
             "cursor {} splits a char",
             b.cursor
         );
         assert_eq!(
-            grapheme_end(b.text(), b.cursor),
+            grapheme_end(&b, b.cursor),
             b.cursor,
             "cursor splits a grapheme"
         );
@@ -458,9 +470,9 @@ mod checks {
         let Unchanged { head, tail } = b.take_unchanged();
         assert_eq!(b.take_unchanged(), Unchanged::ALL, "take resets to clean");
         let old: Vec<&str> = text.split('\n').collect();
-        let new: Vec<&str> = b.text().split('\n').collect();
+        let new: Vec<&str> = b.split('\n').collect();
         if (head, tail) == (usize::MAX, usize::MAX) {
-            assert_eq!(text, b.text(), "text changed without being recorded");
+            assert_eq!(text, b.as_ref(), "text changed without being recorded");
             return;
         }
         assert!(
@@ -487,7 +499,7 @@ mod tests {
     }
 
     fn tokens(b: &LineBuf) -> Vec<(usize, usize)> {
-        b.tokens_in(0..b.text().len() + 1)
+        b.tokens_in(0..b.len() + 1)
             .iter()
             .map(|t| (t.range.start, t.range.end))
             .collect()
@@ -503,21 +515,21 @@ mod tests {
         assert_eq!(b.cursor, 9, "right jumps over it");
         b.cursor = 2;
         assert!(b.delete_right(), "delete takes the whole token");
-        assert_eq!((b.text(), b.cursor), ("a  b", 2));
+        assert_eq!((b.as_ref(), b.cursor), ("a  b", 2));
         assert_eq!(tokens(&b).len(), 0);
 
         // Backspace right after a token turns it back into text.
         let mut b = with_token("a @x/y.rs b", 9, 2..9);
         assert!(b.delete_left());
-        assert_eq!(b.text(), "a @x/y.rs b", "text unchanged");
+        assert_eq!(b.as_ref(), "a @x/y.rs b", "text unchanged");
         assert_eq!(tokens(&b).len(), 0, "now plain text");
         assert!(b.delete_left());
-        assert_eq!(b.text(), "a @x/y.r b", "then edits as usual");
+        assert_eq!(b.as_ref(), "a @x/y.r b", "then edits as usual");
 
         // A word delete that reaches into a token removes all of it.
         let mut b = with_token("a @x/y.rs b", 10, 2..9);
         assert!(b.delete_word_left());
-        assert_eq!((b.text(), b.cursor), ("a b", 2));
+        assert_eq!((b.as_ref(), b.cursor), ("a b", 2));
     }
 
     #[test]
@@ -525,7 +537,7 @@ mod tests {
         let mut b = with_token("a @x/y.rs b", 0, 2..9);
         b.insert_str("zz");
         assert_eq!(tokens(&b), [(4, 11)], "shifted by an insert before it");
-        b.cursor = b.text().len();
+        b.cursor = b.len();
         b.insert_str("!");
         assert_eq!(tokens(&b), [(4, 11)], "unmoved by an insert after it");
         assert!(b.delete_to_line_start());
@@ -571,7 +583,7 @@ mod tests {
                 );
                 assert!(t.windows(2).all(|w| w[0].1 <= w[1].0), "op {op}: {t:?}");
                 for &(lo, hi) in &t {
-                    let s = &b.text()[lo..hi];
+                    let s = &b[lo..hi];
                     assert!(
                         !s.contains('\n') && s.starts_with('@'),
                         "op {op} from {cur}: {s:?}"
@@ -597,7 +609,7 @@ mod tests {
     fn emoji_delete() {
         let mut b = LineBuf::new("a👍b", "a👍".len());
         assert!(b.delete_left(), "deletes the emoji");
-        assert_eq!(b.text(), "ab");
+        assert_eq!(b.as_ref(), "ab");
         assert_eq!(b.cursor, 1);
     }
 
@@ -608,20 +620,20 @@ mod tests {
     fn insert_joining_combining_mark() {
         let mut b = LineBuf::new("a\n\u{301}", 2);
         b.insert('e');
-        assert_eq!(b.text(), "a\ne\u{301}");
-        assert_eq!(b.cursor, b.text().len(), "after the joined cluster");
+        assert_eq!(b.as_ref(), "a\ne\u{301}");
+        assert_eq!(b.cursor, b.len(), "after the joined cluster");
         assert!(b.delete_left());
-        assert_eq!((b.text(), b.cursor), ("a\n", 2), "whole cluster deleted");
+        assert_eq!((b.as_ref(), b.cursor), ("a\n", 2), "whole cluster deleted");
     }
 
     #[test]
     fn completion_replace_joining_combining_mark() {
         let mut b = LineBuf::new("\u{301}", 0);
         b.replace_before_cursor(0, "cafe");
-        assert_eq!(b.text(), "cafe\u{301}");
-        assert_eq!(b.cursor, b.text().len(), "after `e\u{301}`, not inside it");
+        assert_eq!(b.as_ref(), "cafe\u{301}");
+        assert_eq!(b.cursor, b.len(), "after `e\u{301}`, not inside it");
         assert!(b.delete_left());
-        assert_eq!(b.text(), "caf");
+        assert_eq!(b.as_ref(), "caf");
     }
 
     #[test]
@@ -629,7 +641,7 @@ mod tests {
         // Removing the line break joins `a` with the mark after it.
         let mut b = LineBuf::new("a\n\u{301}", 2);
         assert!(b.delete_left());
-        assert_eq!((b.text(), b.cursor), ("a\u{301}", "a\u{301}".len()));
+        assert_eq!((b.as_ref(), b.cursor), ("a\u{301}", "a\u{301}".len()));
         // `\r` typed before `\n` forms one `\r\n` cluster.
         let mut b = LineBuf::new("a\nb", 1);
         b.insert('\r');
@@ -666,7 +678,7 @@ mod tests {
         b.set("git ch tail");
         b.cursor = 6;
         b.replace_before_cursor(4, "checkout");
-        assert_eq!(b.text(), "git checkout tail");
+        assert_eq!(b.as_ref(), "git checkout tail");
         assert_eq!(b.cursor, 12);
     }
 }
@@ -731,6 +743,6 @@ mod verify {
         let mut b = LineBuf::new(text, cursor);
         checks::apply(&mut b, kani::any());
         checks::apply(&mut b, kani::any());
-        assert!(b.text().is_char_boundary(b.cursor), "cursor splits a char");
+        assert!(b.is_char_boundary(b.cursor), "cursor splits a char");
     }
 }

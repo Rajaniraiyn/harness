@@ -35,7 +35,7 @@ impl WsMessage {
     /// Text frame.
     #[inline]
     pub fn text(value: impl Into<Text>) -> Self {
-        Self::Text(value.into().into_bytes())
+        Self::Text(Bytes::from(value.into()))
     }
 
     /// Binary frame.
@@ -53,24 +53,25 @@ impl WsMessage {
     pub fn decode<T, C: Decode<T>>(self, codec: C) -> Result<T, NetError> {
         match self {
             Self::Text(b) | Self::Binary(b) => codec.decode(b),
-            other => Err(not_data(&other)),
-        }
-    }
-
-    /// A data frame's payload as UTF-8 (no copy).
-    ///
-    /// # Errors
-    /// Not a data frame, or invalid UTF-8.
-    pub fn into_text(self) -> Result<Text, NetError> {
-        match self {
-            Self::Text(b) | Self::Binary(b) => Text::try_from(b),
-            other => Err(not_data(&other)),
+            other => Err(NetError::Protocol(format!(
+                "expected a websocket data frame, got {other:?}"
+            ))),
         }
     }
 }
 
-fn not_data(msg: &WsMessage) -> NetError {
-    NetError::Protocol(format!("expected a websocket data frame, got {msg:?}"))
+impl TryFrom<WsMessage> for Text {
+    type Error = NetError;
+
+    /// A data frame's payload as UTF-8 (no copy).
+    fn try_from(msg: WsMessage) -> Result<Self, NetError> {
+        match msg {
+            WsMessage::Text(b) | WsMessage::Binary(b) => Self::try_from(b),
+            other => Err(NetError::Protocol(format!(
+                "expected a websocket data frame, got {other:?}"
+            ))),
+        }
+    }
 }
 
 /// How long `close()` waits for the peer's close frame before dropping

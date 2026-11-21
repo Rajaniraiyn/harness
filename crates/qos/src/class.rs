@@ -24,22 +24,25 @@ pub enum Qos {
 }
 
 #[cfg(target_vendor = "apple")]
-impl Qos {
-    /// Matching GCD class, for queue selection.
+impl From<Qos> for DispatchQoS {
     #[inline]
-    pub fn to_dispatch(self) -> DispatchQoS {
-        match self {
-            Self::Background => DispatchQoS::Background,
-            Self::Utility => DispatchQoS::Utility,
-            Self::Default => DispatchQoS::Default,
-            Self::UserInitiated => DispatchQoS::UserInitiated,
-            Self::UserInteractive => DispatchQoS::UserInteractive,
+    fn from(qos: Qos) -> Self {
+        match qos {
+            Qos::Background => Self::Background,
+            Qos::Utility => Self::Utility,
+            Qos::Default => Self::Default,
+            Qos::UserInitiated => Self::UserInitiated,
+            Qos::UserInteractive => Self::UserInteractive,
         }
     }
+}
 
-    /// Raw `NSQualityOfService` value (`NSOperationQueue`, `NSURLSession` delegate queues).
+#[cfg(target_vendor = "apple")]
+impl Qos {
+    /// Raw `NSQualityOfService` (`NSOperationQueue`, `NSURLSession` queues).
     ///
-    /// `Default` maps to `NSQualityOfServiceDefault` (-1, "infer"), not GCD's default class.
+    /// `Default` maps to `NSQualityOfServiceDefault` (-1, "infer"), not GCD's
+    /// default class.
     #[inline]
     pub fn to_ns_quality_of_service(self) -> isize {
         match self {

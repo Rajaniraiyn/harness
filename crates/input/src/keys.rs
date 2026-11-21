@@ -16,14 +16,20 @@ impl Mods {
     /// Cmd / Win — only when the terminal forwards it.
     pub const SUPER: Self = Self(1 << 3);
 
+    /// Raw modifier bits.
+    #[inline]
+    pub const fn bits(self) -> u8 {
+        self.0
+    }
+
     /// True when no modifier is held.
     pub const fn is_empty(self) -> bool {
-        self.0 == 0
+        self.bits() == 0
     }
 
     /// True when every bit of `other` is held.
     pub const fn contains(self, other: Self) -> bool {
-        self.0 & other.0 == other.0
+        self.bits() & other.bits() == other.bits()
     }
 
     /// The modifiers of `table` whose flag bits are set in `flags` (a
@@ -38,7 +44,21 @@ impl Mods {
     /// Both sets of modifiers.
     #[must_use]
     pub const fn union(self, other: Self) -> Self {
-        Self(self.0 | other.0)
+        Self(self.bits() | other.bits())
+    }
+}
+
+impl From<u8> for Mods {
+    #[inline]
+    fn from(bits: u8) -> Self {
+        Self(bits)
+    }
+}
+
+impl From<Mods> for u8 {
+    #[inline]
+    fn from(m: Mods) -> Self {
+        m.bits()
     }
 }
 
@@ -106,9 +126,11 @@ impl KeyEvent {
     pub const fn new(code: KeyCode, mods: Mods) -> Self {
         Self { code, mods }
     }
+}
 
-    /// A key with no modifiers.
-    pub const fn plain(code: KeyCode) -> Self {
+impl From<KeyCode> for KeyEvent {
+    #[inline]
+    fn from(code: KeyCode) -> Self {
         Self::new(code, Mods::NONE)
     }
 }

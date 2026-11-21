@@ -81,8 +81,9 @@ pub(crate) struct Query<'a> {
     precise: bool,
 }
 
-impl<'a> Query<'a> {
-    pub(crate) fn new(q: &'a str) -> Self {
+impl<'a> From<&'a str> for Query<'a> {
+    #[inline]
+    fn from(q: &'a str) -> Self {
         Self {
             q: q.as_bytes(),
             exact_case: q.bytes().any(|b| b.is_ascii_uppercase()),
@@ -90,13 +91,15 @@ impl<'a> Query<'a> {
             precise: true,
         }
     }
+}
 
+impl<'a> Query<'a> {
     /// The same query scored by the greedy window only: a fast screen whose
     /// best candidates are then rescored precisely.
     pub(crate) fn screen(q: &'a str) -> Self {
         Self {
             precise: false,
-            ..Self::new(q)
+            ..Query::from(q)
         }
     }
 
@@ -346,13 +349,13 @@ mod tests {
 
     fn s(q: &str, path: &str) -> Option<i32> {
         let m = mask(path.as_bytes());
-        Query::new(q).score(path, base(path), m, &mut Scratch::default(), None)
+        Query::from(q).score(path, base(path), m, &mut Scratch::default(), None)
     }
 
     fn at(q: &str, path: &str) -> Vec<usize> {
         let mut pos = Vec::new();
         let m = mask(path.as_bytes());
-        Query::new(q).score(path, base(path), m, &mut Scratch::default(), Some(&mut pos));
+        Query::from(q).score(path, base(path), m, &mut Scratch::default(), Some(&mut pos));
         pos
     }
 
@@ -412,7 +415,7 @@ mod tests {
         for path in paths {
             let h = path.as_bytes();
             for q in queries {
-                let query = Query::new(q);
+                let query = Query::from(q);
                 let Some(b) = query.bounds(h, 0) else {
                     continue;
                 };

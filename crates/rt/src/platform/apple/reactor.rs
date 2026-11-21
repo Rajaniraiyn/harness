@@ -136,7 +136,7 @@ extern "C" fn fired<const D: usize>(ctx: *mut c_void) {
         }
     }
     // Wakers are arbitrary code; this is a non-unwinding C callback.
-    contain(|| shared.ready.mark(dir.bit, dir.bit));
+    contain(|| shared.ready.mark(Ready::from(dir.bit), dir.bit));
 }
 
 extern "C" fn canceled(ctx: *mut c_void) {

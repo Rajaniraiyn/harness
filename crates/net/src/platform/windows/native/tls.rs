@@ -270,6 +270,13 @@ pub(super) fn desc(b: &mut [id::SecBuffer]) -> id::SecBufferDesc {
 #[repr(C, align(4))]
 pub(super) struct AlpnBuffer<const N: usize>(pub(super) [u8; N]);
 
+impl<const N: usize> AsRef<[u8]> for AlpnBuffer<N> {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
 pub(super) const fn alpn_buffer<const N: usize>(list: &[u8]) -> AlpnBuffer<N> {
     let mut b = [0u8; N];
     let lists = (N - 4) as u32;
@@ -299,8 +306,8 @@ static ALPN_H1: AlpnBuffer<{ 10 + H1_LIST.len() }> = alpn_buffer(H1_LIST);
 /// The `SEC_APPLICATION_PROTOCOLS` blob offering `best` (and HTTP/1.1).
 fn alpn_offer(best: Alpn) -> &'static [u8] {
     match best {
-        Alpn::H2 => &ALPN_H2.0,
-        Alpn::Http1 => &ALPN_H1.0,
+        Alpn::H2 => ALPN_H2.as_ref(),
+        Alpn::Http1 => ALPN_H1.as_ref(),
     }
 }
 
@@ -391,12 +398,23 @@ fn isc(
 struct Pending(SecHandle);
 
 impl Pending {
+    #[inline]
+    fn as_raw(&self) -> &SecHandle {
+        &self.0
+    }
+
+    #[inline]
+    fn as_raw_mut(&mut self) -> &mut SecHandle {
+        &mut self.0
+    }
+
     fn live(&self) -> bool {
-        self.0.dwLower != 0 || self.0.dwUpper != 0
+        let h = self.as_raw();
+        h.dwLower != 0 || h.dwUpper != 0
     }
 
     fn take(&mut self) -> SecHandle {
-        std::mem::take(&mut self.0)
+        std::mem::take(self.as_raw_mut())
     }
 }
 
@@ -404,7 +422,7 @@ impl Drop for Pending {
     fn drop(&mut self) {
         if self.live() {
             // SAFETY: created by the first `isc`, deleted once.
-            unsafe { id::DeleteSecurityContext(&raw const self.0) };
+            unsafe { id::DeleteSecurityContext(self.as_raw()) };
         }
     }
 }
@@ -424,7 +442,7 @@ pub(crate) async fn handshake(
     let mut flags = ISC_FLAGS;
     let (mut s, _) = isc(
         cred,
-        &mut ctx.0,
+        ctx.as_raw_mut(),
         &target,
         flags,
         Input::Alpn(alpn),
@@ -456,7 +474,7 @@ pub(crate) async fn handshake(
         }
         let (next, extra) = isc(
             cred,
-            &mut ctx.0,
+            ctx.as_raw_mut(),
             &target,
             flags,
             Input::Token(&mut rx),
@@ -564,10 +582,17 @@ pub(super) struct Cert(*const cr::CERT_CONTEXT);
 // be used and freed on any thread.
 unsafe impl Send for Cert {}
 
+impl Cert {
+    #[inline]
+    fn as_ptr(&self) -> *const cr::CERT_CONTEXT {
+        self.0
+    }
+}
+
 impl Drop for Cert {
     fn drop(&mut self) {
         // SAFETY: returned by SECPKG_ATTR_REMOTE_CERT_CONTEXT, freed once.
-        unsafe { cr::CertFreeCertificateContext(self.0) };
+        unsafe { cr::CertFreeCertificateContext(self.as_ptr()) };
     }
 }
 
@@ -609,7 +634,7 @@ pub(super) fn verify_chain(cert: &Cert, host: &str) -> Result<(), NetError> {
     }
     // SAFETY: a valid certificate context; its store holds the server's
     // intermediates.
-    let store = unsafe { (*cert.0).hCertStore };
+    let store = unsafe { (*cert.as_ptr()).hCertStore };
     let mut usage = [cr::szOID_PKIX_KP_SERVER_AUTH.cast_mut()];
     let para = cr::CERT_CHAIN_PARA {
         cbSize: size_of::<cr::CERT_CHAIN_PARA>() as u32,
@@ -628,7 +653,7 @@ pub(super) fn verify_chain(cert: &Cert, host: &str) -> Result<(), NetError> {
     let ok = unsafe {
         cr::CertGetCertificateChain(
             null_mut(),
-            cert.0,
+            cert.as_ptr(),
             null(),
             store,
             &raw const para,
@@ -815,7 +840,7 @@ mod tests {
 
     #[test]
     fn alpn_buffer_layout() {
-        let b = &ALPN_H2.0;
+        let b = ALPN_H2.as_ref();
         assert_eq!(
             u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize,
             b.len() - 4
@@ -823,7 +848,7 @@ mod tests {
         assert_eq!(u32::from_le_bytes([b[4], b[5], b[6], b[7]]), 2, "ALPN ext");
         assert_eq!(usize::from(u16::from_le_bytes([b[8], b[9]])), H2_LIST.len());
         assert_eq!(&b[10..], H2_LIST);
-        assert_eq!(&ALPN_H1.0[10..], H1_LIST);
+        assert_eq!(&ALPN_H1.as_ref()[10..], H1_LIST);
         assert_eq!(std::ptr::from_ref(&ALPN_H2).align_offset(4), 0, "aligned");
     }
 

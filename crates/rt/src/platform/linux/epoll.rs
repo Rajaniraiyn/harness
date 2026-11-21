@@ -50,7 +50,7 @@ impl IoSource for OsIo {
     fn new(fd: OwnedIo, interest: Interest, ready: &Arc<RegReady>, _qos: Qos) -> io::Result<Self> {
         let r = reactor()?;
         let token = r.slab().insert(Arc::clone(ready));
-        if let Err(e) = r.add(fd.as_fd(), interest_to_events(interest), token) {
+        if let Err(e) = r.add(fd.as_fd(), interest.into(), token) {
             r.slab().remove(token);
             return Err(e);
         }
@@ -207,7 +207,7 @@ impl Reactor {
 
     fn run(&self) -> ! {
         let mut events: Vec<epoll::Event> = Vec::with_capacity(64);
-        let mut fire: Vec<(Arc<RegReady>, u8)> = Vec::new();
+        let mut fire: Vec<(Arc<RegReady>, Ready)> = Vec::new();
         loop {
             events.clear();
             match epoll::wait(&self.epfd, spare_capacity(&mut events), None) {
@@ -227,7 +227,7 @@ impl Reactor {
                     } else if let Some(i) = super::timerfd::driver_index(token) {
                         timers |= 1 << i;
                     } else if let Some(r) = slab.get(token) {
-                        fire.push((Arc::clone(r), events_to_ready(bits)));
+                        fire.push((Arc::clone(r), Ready::from(bits)));
                     }
                 }
             }
@@ -237,8 +237,8 @@ impl Reactor {
                 for i in crate::time::ones(timers) {
                     contain(|| super::timerfd::expired(i));
                 }
-                for (r, bits) in fire.drain(..) {
-                    contain(|| r.mark(bits, 0));
+                for (r, ready) in fire.drain(..) {
+                    contain(|| r.mark(ready, 0));
                 }
             });
             if launches {
@@ -248,30 +248,37 @@ impl Reactor {
     }
 }
 
-fn interest_to_events(interest: Interest) -> EventFlags {
-    let mut e = EventFlags::ET | EventFlags::RDHUP;
-    if interest.contains(Interest::READABLE) {
-        e |= EventFlags::IN;
+
+impl From<Interest> for EventFlags {
+    #[inline]
+    fn from(interest: Interest) -> Self {
+        let mut e = Self::ET | Self::RDHUP;
+        if interest.contains(Interest::READABLE) {
+            e |= Self::IN;
+        }
+        if interest.contains(Interest::WRITABLE) {
+            e |= Self::OUT;
+        }
+        e
     }
-    if interest.contains(Interest::WRITABLE) {
-        e |= EventFlags::OUT;
-    }
-    e
 }
 
-fn events_to_ready(events: EventFlags) -> u8 {
-    let both = Ready::READABLE.bits() | Ready::WRITABLE.bits();
-    let mut bits = 0u8;
-    if events.intersects(EventFlags::IN | EventFlags::RDHUP) {
-        bits |= Ready::READABLE.bits();
+impl From<EventFlags> for Ready {
+    #[inline]
+    fn from(events: EventFlags) -> Self {
+        let both = Self::READABLE.bits() | Self::WRITABLE.bits();
+        let mut bits = 0u8;
+        if events.intersects(EventFlags::IN | EventFlags::RDHUP) {
+            bits |= Self::READABLE.bits();
+        }
+        if events.contains(EventFlags::OUT) {
+            bits |= Self::WRITABLE.bits();
+        }
+        if events.intersects(EventFlags::ERR | EventFlags::HUP) {
+            bits |= both;
+        }
+        Self::from(bits)
     }
-    if events.contains(EventFlags::OUT) {
-        bits |= Ready::WRITABLE.bits();
-    }
-    if events.intersects(EventFlags::ERR | EventFlags::HUP) {
-        bits |= both;
-    }
-    bits
 }
 
 #[cfg(test)]
@@ -293,10 +300,10 @@ mod tests {
     #[test]
     fn err_hup_wake_both() {
         let both = Ready::READABLE.bits() | Ready::WRITABLE.bits();
-        assert_eq!(events_to_ready(EventFlags::HUP), both, "hup");
-        assert_eq!(events_to_ready(EventFlags::ERR), both, "err");
+        assert_eq!(Ready::from(EventFlags::HUP).bits(), both, "hup");
+        assert_eq!(Ready::from(EventFlags::ERR).bits(), both, "err");
         assert_eq!(
-            events_to_ready(EventFlags::RDHUP),
+            Ready::from(EventFlags::RDHUP).bits(),
             Ready::READABLE.bits(),
             "rdhup"
         );

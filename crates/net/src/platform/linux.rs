@@ -79,6 +79,18 @@ struct StrOpt(c_int);
 #[derive(Clone, Copy)]
 struct PtrOpt(c_int);
 
+macro_rules! curl_opt {
+    ($($t:ty),+ $(,)?) => {$(
+        impl $t {
+            #[inline]
+            const fn as_raw(self) -> c_int {
+                self.0
+            }
+        }
+    )+};
+}
+curl_opt!(LongOpt, OffOpt, StrOpt, PtrOpt);
+
 const CURLOPT_WRITEDATA: PtrOpt = PtrOpt(10001);
 const CURLOPT_URL: StrOpt = StrOpt(10002);
 const CURLOPT_PROXY: StrOpt = StrOpt(10004);
@@ -369,7 +381,7 @@ fn load_curl() -> Result<Api, NetError> {
             Err(e) => {
                 return Err(unsupported(format!(
                     "libcurl {name}: {e} (need libcurl ≥ {})",
-                    CurlVersion(since::FLOOR)
+                    CurlVersion::new(since::FLOOR)
                 )));
             }
         }
@@ -394,8 +406,8 @@ fn load_curl() -> Result<Api, NetError> {
         _ => {
             return Err(unsupported(format!(
                 "libcurl {} is below the {} floor (curl_multi_poll, curl_multi_wakeup)",
-                CurlVersion(version_num),
-                CurlVersion(since::FLOOR)
+                CurlVersion::new(version_num),
+                CurlVersion::new(since::FLOOR)
             )));
         }
     };
@@ -514,27 +526,27 @@ impl Easy {
     }
 
     #[inline]
-    fn raw(&self) -> RawEasy {
+    fn as_raw(&self) -> RawEasy {
         self.raw.as_ptr()
     }
 
     fn long(&self, opt: LongOpt, v: c_long) -> Result<(), NetError> {
         // SAFETY: `opt` is a CURLOPTTYPE_LONG option; variadic arg is a `long`.
         check(self.api, unsafe {
-            (self.api.easy_setopt)(self.raw(), opt.0, v)
+            (self.api.easy_setopt)(self.as_raw(), opt.as_raw(), v)
         })
     }
 
     fn off(&self, opt: OffOpt, v: i64) -> Result<(), NetError> {
         // SAFETY: `opt` is a CURLOPTTYPE_OFF_T option; arg is `curl_off_t` (i64).
         check(self.api, unsafe {
-            (self.api.easy_setopt)(self.raw(), opt.0, v)
+            (self.api.easy_setopt)(self.as_raw(), opt.as_raw(), v)
         })
     }
 
     fn set_str(&self, opt: StrOpt, v: &CStr) -> CurlCode {
         // SAFETY: CURLOPTTYPE_STRINGPOINT option; curl copies the string.
-        unsafe { (self.api.easy_setopt)(self.raw(), opt.0, v.as_ptr()) }
+        unsafe { (self.api.easy_setopt)(self.as_raw(), opt.as_raw(), v.as_ptr()) }
     }
 
     fn str(&self, opt: StrOpt, v: &CStr) -> Result<(), NetError> {
@@ -564,7 +576,7 @@ impl Easy {
     unsafe fn ptr(&self, opt: PtrOpt, v: *const c_void) -> Result<(), NetError> {
         // SAFETY: caller guarantees lifetime; option takes a pointer.
         check(self.api, unsafe {
-            (self.api.easy_setopt)(self.raw(), opt.0, v)
+            (self.api.easy_setopt)(self.as_raw(), opt.as_raw(), v)
         })
     }
 
@@ -573,7 +585,7 @@ impl Easy {
     fn data_callback(&self, opt: c_int, cb: DataCb) -> Result<(), NetError> {
         // SAFETY: `opt` is a write-callback option; fn items are 'static.
         check(self.api, unsafe {
-            (self.api.easy_setopt)(self.raw(), opt, cb)
+            (self.api.easy_setopt)(self.as_raw(), opt, cb)
         })
     }
 
@@ -581,7 +593,7 @@ impl Easy {
     fn prereq_callback(&self, cb: PrereqCb) -> Result<(), NetError> {
         // SAFETY: exact prototype of the option; fn items are 'static.
         check(self.api, unsafe {
-            (self.api.easy_setopt)(self.raw(), CURLOPT_PREREQFUNCTION, cb)
+            (self.api.easy_setopt)(self.as_raw(), CURLOPT_PREREQFUNCTION, cb)
         })
     }
 
@@ -607,7 +619,7 @@ impl Easy {
         let mut us: i64 = 0;
         // SAFETY: CURLINFO_OFF_T query writes one `curl_off_t`.
         let rc = unsafe {
-            (self.api.easy_getinfo)(self.raw(), CURLINFO_PRETRANSFER_TIME_T, &raw mut us)
+            (self.api.easy_getinfo)(self.as_raw(), CURLINFO_PRETRANSFER_TIME_T, &raw mut us)
         };
         if rc == CURLE_OK && us > 0 {
             TimeoutPhase::Idle
@@ -659,14 +671,14 @@ impl Easy {
     fn info_long(&self, info: c_int) -> c_long {
         let mut v: c_long = 0;
         // SAFETY: CURLINFO_LONG query writes one `long`.
-        let _ = unsafe { (self.api.easy_getinfo)(self.raw(), info, &raw mut v) };
+        let _ = unsafe { (self.api.easy_getinfo)(self.as_raw(), info, &raw mut v) };
         v
     }
 
     fn active_socket(&self) -> Option<Socket> {
         let mut s: Socket = -1;
         // SAFETY: CURLINFO_ACTIVESOCKET writes one `curl_socket_t` (int on Linux).
-        let rc = unsafe { (self.api.easy_getinfo)(self.raw(), CURLINFO_ACTIVESOCKET, &raw mut s) };
+        let rc = unsafe { (self.api.easy_getinfo)(self.as_raw(), CURLINFO_ACTIVESOCKET, &raw mut s) };
         (rc == CURLE_OK && s >= 0).then_some(s)
     }
 
@@ -677,7 +689,7 @@ impl Easy {
         }
         let mut p: *const c_char = ptr::null();
         // SAFETY: CURLINFO_STRING query writes one `char *` owned by the easy.
-        let rc = unsafe { (self.api.easy_getinfo)(self.raw(), CURLINFO_EFFECTIVE_URL, &raw mut p) };
+        let rc = unsafe { (self.api.easy_getinfo)(self.as_raw(), CURLINFO_EFFECTIVE_URL, &raw mut p) };
         if rc != CURLE_OK || p.is_null() {
             return None;
         }
@@ -693,7 +705,7 @@ impl Easy {
         }
         let mut p: *const c_char = ptr::null();
         // SAFETY: CURLINFO_STRING query writes one `char *` owned by the easy.
-        let rc = unsafe { (self.api.easy_getinfo)(self.raw(), CURLINFO_LOCAL_IP, &raw mut p) };
+        let rc = unsafe { (self.api.easy_getinfo)(self.as_raw(), CURLINFO_LOCAL_IP, &raw mut p) };
         if rc == CURLE_OK && !p.is_null() {
             // SAFETY: non-null, NUL-terminated, valid until the next call on this easy.
             local_address(unsafe { CStr::from_ptr(p) }.to_bytes());
@@ -792,7 +804,7 @@ fn curl_decodes(api: &Api, headers: &HeaderMap) -> bool {
 impl Drop for Easy {
     fn drop(&mut self) {
         // SAFETY: we own the handle; it was removed from any multi first.
-        unsafe { (self.api.easy_cleanup)(self.raw()) };
+        unsafe { (self.api.easy_cleanup)(self.as_raw()) };
     }
 }
 
@@ -866,6 +878,13 @@ static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
 #[derive(Clone, Copy)]
 struct MultiPtr(NonNull<c_void>);
 
+impl MultiPtr {
+    #[inline]
+    fn as_ptr(self) -> *mut c_void {
+        self.0.as_ptr()
+    }
+}
+
 // SAFETY: only `curl_multi_wakeup` is called through this from other threads,
 // which libcurl documents as thread-safe; `Handle::wake` guards against use
 // after `curl_multi_cleanup`.
@@ -890,7 +909,7 @@ impl Handle {
             .map_err(|_| NetError::io("curl reactor stopped"))?;
         if let Some(m) = *self.wake() {
             // SAFETY: multi is alive while `wake` is Some (checked under the lock).
-            let _ = unsafe { (self.api.wakeup)(m.0.as_ptr()) };
+            let _ = unsafe { (self.api.wakeup)(m.as_ptr()) };
         }
         Ok(())
     }
@@ -1307,7 +1326,7 @@ impl WsOpen {
             // SAFETY: open connect-only easy on the reactor thread; `rest` is valid.
             let rc = unsafe {
                 send(
-                    easy.raw(),
+                    easy.as_raw(),
                     rest.as_ptr().cast(),
                     rest.len(),
                     &raw mut written,
@@ -1351,7 +1370,7 @@ impl WsOpen {
             // SAFETY: `buf` is writable for its length; curl fills `n` / `meta`.
             let rc = unsafe {
                 recv(
-                    easy.raw(),
+                    easy.as_raw(),
                     self.buf.as_mut_ptr().cast(),
                     self.buf.len(),
                     &raw mut n,
@@ -1601,7 +1620,7 @@ impl Reactor {
                     return;
                 }
                 t.easy.attach_share(self.shares.get(t.jar));
-                let (id, easy) = (t.id, t.easy.raw());
+                let (id, easy) = (t.id, t.easy.as_raw());
                 // SAFETY: valid easy + multi, reactor thread.
                 let rc = unsafe { (self.api.multi_add)(self.multi, easy) };
                 if rc == 0 {
@@ -1618,7 +1637,7 @@ impl Reactor {
                         && !t.tx.is_paused()
                         && std::mem::replace(&mut t.intake, Intake::Open) == Intake::Paused
                     {
-                        let easy = t.easy.raw();
+                        let easy = t.easy.as_raw();
                         // SAFETY: may re-enter write_cb, which takes its own reference.
                         let _ = unsafe { (self.api.easy_pause)(easy, CURLPAUSE_CONT) };
                     }
@@ -1628,14 +1647,14 @@ impl Reactor {
                 if let Some(mut tb) = self.http.remove(&id) {
                     // SAFETY: outside curl callbacks.
                     let t = unsafe { tb.get() };
-                    self.remove(t.easy.raw());
+                    self.remove(t.easy.as_raw());
                     t.finish(CURLE_ABORTED_BY_CALLBACK);
                 }
             }
             Cmd::WsConnect(ws) => {
                 ws.easy.attach_share(self.shares.get(ws.jar));
                 // SAFETY: valid easy + multi.
-                let rc = unsafe { (self.api.multi_add)(self.multi, ws.easy.raw()) };
+                let rc = unsafe { (self.api.multi_add)(self.multi, ws.easy.as_raw()) };
                 if rc == 0 {
                     self.ws.insert(ws.id, *ws);
                 } else if let WsState::Connecting { reply, .. } = ws.state {
@@ -1657,7 +1676,7 @@ impl Reactor {
                         }
                         o.kill(NetError::Cancelled);
                     }
-                    self.remove(ws.easy.raw());
+                    self.remove(ws.easy.as_raw());
                 }
             }
         }
@@ -1786,7 +1805,7 @@ impl Reactor {
                 reply.complete(Ok(PlatformWebSocket { id, handle }));
             }
             Err(e) => {
-                self.remove(ws.easy.raw());
+                self.remove(ws.easy.as_raw());
                 reply.complete(Err(e));
             }
         }
@@ -1813,12 +1832,12 @@ impl Reactor {
             // SAFETY: reactor thread, outside callbacks.
             let t = unsafe { tb.get() };
             // SAFETY: valid easy + multi.
-            let _ = unsafe { (self.api.multi_remove)(self.multi, t.easy.raw()) };
+            let _ = unsafe { (self.api.multi_remove)(self.multi, t.easy.as_raw()) };
             t.finish(CURLE_ABORTED_BY_CALLBACK);
         }
         for (_, mut ws) in self.ws.drain() {
             // SAFETY: valid easy + multi (no-op if already removed).
-            let _ = unsafe { (self.api.multi_remove)(self.multi, ws.easy.raw()) };
+            let _ = unsafe { (self.api.multi_remove)(self.multi, ws.easy.as_raw()) };
             if let WsState::Open(o) = &mut ws.state {
                 o.kill(NetError::Cancelled);
             }

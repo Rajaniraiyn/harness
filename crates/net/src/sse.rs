@@ -193,19 +193,6 @@ impl SseEvent {
         self.repr.part(0).unwrap_or_default()
     }
 
-    /// `data` as owned bytes: zero-copy when it is most of a shared
-    /// buffer, else copied, so a kept payload never pins a much larger
-    /// chunk.
-    #[inline]
-    pub fn into_data(self) -> Bytes {
-        match self.repr {
-            Repr::Shared { buf, slots } if slots[0].range().len() * 2 >= buf.len() => {
-                buf.slice(slots[0].range())
-            }
-            repr => Bytes::copy_from_slice(repr.part(0).unwrap_or_default()),
-        }
-    }
-
     /// `data` as UTF-8.
     ///
     /// # Errors
@@ -246,6 +233,18 @@ impl SseEvent {
         self.repr
             .part(i)
             .map(|b| unsafe { std::str::from_utf8_unchecked(b) })
+    }
+}
+
+impl From<SseEvent> for Bytes {
+    #[inline]
+    fn from(ev: SseEvent) -> Self {
+        match ev.repr {
+            Repr::Shared { buf, slots } if slots[0].range().len() * 2 >= buf.len() => {
+                buf.slice(slots[0].range())
+            }
+            repr => Bytes::copy_from_slice(repr.part(0).unwrap_or_default()),
+        }
     }
 }
 
@@ -1089,7 +1088,7 @@ mod tests {
         let out = dec.push(chunk.clone()).unwrap();
         let range = chunk.as_ptr_range();
         assert!(range.contains(&out[0].data().as_ptr()), "zero-copy data");
-        assert_eq!(out[0].clone().into_data(), big.as_bytes());
+        assert_eq!(Bytes::from(out[0].clone()), big.as_bytes());
         let id = out[0].id().unwrap();
         assert!(range.contains(&id.as_ptr()), "zero-copy id");
         assert_eq!(id.as_ptr(), out[1].id().unwrap().as_ptr(), "inherited id");
@@ -1101,7 +1100,7 @@ mod tests {
         assert_eq!((out[3].data(), out[3].id()), (&b"s"[..], Some("9")));
         assert!(!range.contains(&out[3].data().as_ptr()));
         // Owned data shares the chunk only when it is most of it.
-        let small = out[0].clone().into_data();
+        let small = Bytes::from(out[0].clone());
         assert!(
             !range.contains(&small.as_ptr()),
             "copied out of a big chunk"
@@ -1113,7 +1112,7 @@ mod tests {
             "y".repeat(INLINE * 4)
         ));
         let ev = SseDecoder::default().push(alone.clone()).unwrap().remove(0);
-        assert!(alone.as_ptr_range().contains(&ev.into_data().as_ptr()));
+        assert!(alone.as_ptr_range().contains(&Bytes::from(ev).as_ptr()));
     }
 
     #[test]
@@ -1124,7 +1123,7 @@ mod tests {
         // Fed before `b` was pulled: the unscanned tail is kept in front.
         dec.feed(Bytes::from_static(b"ta: c\n\n"));
         let rest: Vec<_> = std::iter::from_fn(|| dec.next_event().unwrap())
-            .map(SseEvent::into_data)
+            .map(Bytes::from)
             .collect();
         assert_eq!(rest, [&b"b"[..], b"c"]);
     }
@@ -1144,7 +1143,7 @@ mod tests {
         tx.close();
         let mut got = Vec::new();
         while let Poll::Ready(Some(ev)) = Pin::new(&mut s).poll_next(&mut cx) {
-            got.push(ev.unwrap().into_data());
+            got.push(Bytes::from(ev.unwrap()));
         }
         assert_eq!(got, [&b"a"[..], b"b", b"c"]);
     }

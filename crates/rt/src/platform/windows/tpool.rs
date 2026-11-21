@@ -45,8 +45,7 @@ use qos::Qos;
 use windows_sys::Win32::System::Threading::{
     CallbackMayRunLong, CloseThreadpool, CloseThreadpoolWork, CreateThreadpool,
     CreateThreadpoolWork, PTP_CALLBACK_INSTANCE, PTP_POOL, PTP_WORK, SetThreadpoolThreadMaximum,
-    SubmitThreadpoolWork, TP_CALLBACK_ENVIRON_V3, TP_CALLBACK_PRIORITY_HIGH,
-    TP_CALLBACK_PRIORITY_LOW, TP_CALLBACK_PRIORITY_NORMAL,
+    SubmitThreadpoolWork, TP_CALLBACK_ENVIRON_V3,
 };
 
 use crate::platform::{Builder, Runnable, Scheduler};
@@ -61,11 +60,7 @@ pub(super) fn callback_env(pool: PTP_POOL, qos: Qos) -> TP_CALLBACK_ENVIRON_V3 {
     TP_CALLBACK_ENVIRON_V3 {
         Version: 3,
         Pool: pool,
-        CallbackPriority: match qos {
-            Qos::Background | Qos::Utility => TP_CALLBACK_PRIORITY_LOW,
-            Qos::Default => TP_CALLBACK_PRIORITY_NORMAL,
-            Qos::UserInitiated | Qos::UserInteractive => TP_CALLBACK_PRIORITY_HIGH,
-        },
+        CallbackPriority: qos.into(),
         Size: size_of::<TP_CALLBACK_ENVIRON_V3>() as u32,
         ..Default::default()
     }
@@ -153,13 +148,18 @@ impl Pool {
         }
         Ok(Self(raw))
     }
+
+    #[inline]
+    fn as_raw(&self) -> PTP_POOL {
+        self.0
+    }
 }
 
 impl Drop for Pool {
     fn drop(&mut self) {
         // SAFETY: exclusive owner; the lane's work object was closed first.
         // Allowed from a callback of this pool (the OS frees it asynchronously).
-        unsafe { CloseThreadpool(self.0) };
+        unsafe { CloseThreadpool(self.as_raw()) };
     }
 }
 
@@ -178,7 +178,7 @@ struct Lane {
 
 impl Lane {
     fn new(pool: Option<Pool>, qos: Qos, kind: Kind, parallel: usize) -> Arc<Self> {
-        let env = callback_env(pool.as_ref().map_or(0, |p| p.0), qos);
+        let env = callback_env(pool.as_ref().map_or(0, Pool::as_raw), qos);
         // The work context must be the pointer `run_lane` hands to
         // `Arc::from_raw`, so it comes from `Arc::into_raw` (of the
         // same-layout `MaybeUninit<Self>`), before the lane exists.

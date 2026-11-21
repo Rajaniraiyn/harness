@@ -184,7 +184,7 @@ pub(super) async fn connect(
     // The upgrade is a plain HTTP/1.1 exchange: no QUIC, no body decoding.
     (req.h3, req.decompress) = (false, false);
     let opened = open_request(session, &req, options)?;
-    let h = opened.request.raw();
+    let h = opened.request.as_raw();
     // SAFETY: valid request handle; this option takes no buffer.
     if unsafe { wh::WinHttpSetOption(h, wh::WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET, ptr::null(), 0) }
         == 0
@@ -234,7 +234,7 @@ pub(super) async fn connect(
     #[cfg(test)]
     super::LIVE_WS.fetch_add(1, Ordering::SeqCst);
 
-    let lent = match ffi::set_context(shared.upgrade.raw(), &shared) {
+    let lent = match ffi::set_context(shared.upgrade.as_raw(), &shared) {
         Ok(lent) => lent,
         Err(err) => {
             shared.upgrade.close();
@@ -328,10 +328,10 @@ impl WsShared {
         // callback, then the context (a second lend, reclaimed by the
         // socket's HANDLE_CLOSING). A failure drops — closes — the handle
         // while its context is still 0.
-        if let Err(err) = ffi::set_callback(socket.raw(), callback, FLAGS) {
+        if let Err(err) = ffi::set_callback(socket.as_raw(), callback, FLAGS) {
             return self.fail_upgrade(err);
         }
-        if let Err(err) = ffi::set_context(socket.raw(), self) {
+        if let Err(err) = ffi::set_context(socket.as_raw(), self) {
             return self.fail_upgrade(err);
         }
         // Publish: from here on the socket is closed only through its gate.
@@ -712,7 +712,7 @@ impl WsShared {
     }
 
     fn on_error(&self, h: Hinternet, info: *const c_void) {
-        let is_socket = self.socket.get().is_some_and(|g| g.raw() == h);
+        let is_socket = self.socket.get().is_some_and(|g| g.as_raw() == h);
         if !is_socket {
             // SAFETY: request handles pass a WINHTTP_ASYNC_RESULT.
             return self.fail_upgrade(unsafe { ffi::async_error(info) });

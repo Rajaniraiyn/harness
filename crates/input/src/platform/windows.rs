@@ -141,21 +141,27 @@ impl Handle {
         (!h.is_null() && h != INVALID_HANDLE_VALUE).then_some(Self(h))
     }
 
+    #[inline]
+    fn as_raw(self) -> HANDLE {
+        self.0
+    }
+
     /// `None` for handles that are not consoles (e.g. MSYS pty pipes).
     fn mode(self) -> Option<u32> {
         let mut mode = 0;
         // SAFETY: `mode` is a valid out-param; fails cleanly for non-console handles.
-        (unsafe { GetConsoleMode(self.0, &raw mut mode) } != 0).then_some(mode)
+        (unsafe { GetConsoleMode(self.as_raw(), &raw mut mode) } != 0).then_some(mode)
     }
 
     fn set_mode(self, mode: u32) -> io::Result<()> {
         // SAFETY: a console handle and a mode mask; failure is reported, not UB.
-        if unsafe { SetConsoleMode(self.0, mode) } == 0 {
+        if unsafe { SetConsoleMode(self.as_raw(), mode) } == 0 {
             return Err(io::Error::last_os_error());
         }
         Ok(())
     }
 }
+
 
 fn write_console(h: HANDLE, mut wide: &[u16]) -> io::Result<()> {
     // Chunked: old conhost rejects very large single writes. Frames are far smaller.
@@ -274,8 +280,8 @@ impl Term {
             return Err(io::Error::last_os_error());
         };
         (self.in_mode, self.out_mode) = (in_mode, out_mode);
-        IN_H.store(self.hin.0, Ordering::Release);
-        OUT_H.store(self.hout.0, Ordering::Release);
+        IN_H.store(self.hin.as_raw(), Ordering::Release);
+        OUT_H.store(self.hout.as_raw(), Ordering::Release);
         IN_MODE.store(self.in_mode, Ordering::Release);
         OUT_MODE.store(self.out_mode, Ordering::Release);
         ACTIVE.store(true, Ordering::Release);
@@ -322,7 +328,7 @@ impl Term {
         if self.vt {
             self.vt = false;
             if VT_KEYS.swap(false, Ordering::AcqRel) {
-                let _ = write_console(self.hout.0, &VT_KEYS_OFF);
+                let _ = write_console(self.hout.as_raw(), &VT_KEYS_OFF);
             }
             // Best effort: a console that took VT input also takes it back.
             let _ = self.hin.set_mode(self.raw_in());
@@ -344,7 +350,7 @@ impl Term {
         if self.signaled.is_none() {
             // SAFETY: the standard input handle stays open for the process;
             // the wait never closes it.
-            let h = unsafe { std::os::windows::io::BorrowedHandle::borrow_raw(self.hin.0) };
+            let h = unsafe { std::os::windows::io::BorrowedHandle::borrow_raw(self.hin.as_raw()) };
             self.signaled = Some(rt::windows::HandleWait::new(h)?);
         }
         let Some(signaled) = &self.signaled else {
@@ -386,7 +392,7 @@ impl Term {
     fn pending(&self) -> u32 {
         let mut n = 0;
         // SAFETY: console input handle; `n` is a valid out-param.
-        unsafe { GetNumberOfConsoleInputEvents(self.hin.0, &raw mut n) };
+        unsafe { GetNumberOfConsoleInputEvents(self.hin.as_raw(), &raw mut n) };
         n
     }
 
@@ -396,7 +402,7 @@ impl Term {
             let mut n = 0u32;
             // SAFETY: `recs` is valid for `recs.len()` records; blocks until ≥ 1.
             let ok = unsafe {
-                ReadConsoleInputW(self.hin.0, recs.as_mut_ptr(), recs.len() as u32, &raw mut n)
+                ReadConsoleInputW(self.hin.as_raw(), recs.as_mut_ptr(), recs.len() as u32, &raw mut n)
             };
             if ok == 0 {
                 return Err(io::Error::last_os_error());
@@ -473,7 +479,7 @@ impl Term {
             key_from_record(k.vk, ch, k.state)
         } else {
             // Alt+Numpad: the composed character alone.
-            ch.map(|c| KeyEvent::plain(KeyCode::Char(c)))
+            ch.map(|c| KeyEvent::from(KeyCode::Char(c)))
         };
         if let Some(key) = key {
             self.queue
@@ -562,7 +568,7 @@ impl Term {
     pub(crate) fn size(&self) -> (usize, usize) {
         let mut info = CONSOLE_SCREEN_BUFFER_INFO::default();
         // SAFETY: console output handle; `info` is a valid out-param.
-        if unsafe { GetConsoleScreenBufferInfo(self.hout.0, &raw mut info) } == 0
+        if unsafe { GetConsoleScreenBufferInfo(self.hout.as_raw(), &raw mut info) } == 0
             || info.dwSize.X <= 0
         {
             return (80, 24);
@@ -575,7 +581,7 @@ impl Term {
     pub(crate) fn write(&mut self, s: &str) -> io::Result<()> {
         self.wide.clear();
         self.wide.extend(s.encode_utf16());
-        write_console(self.hout.0, &self.wide)
+        write_console(self.hout.as_raw(), &self.wide)
     }
 }
 
@@ -693,7 +699,7 @@ fn key_from_record(vk: u16, ch: Option<char>, state: u32) -> Option<KeyEvent> {
     // AltGr (reported as Right Alt + Left Ctrl) or Ctrl+Alt producing a character:
     // the character is the key.
     if let (Some(c), true) = (printable, ctrl && alt) {
-        return Some(KeyEvent::plain(KeyCode::Char(c)));
+        return Some(KeyEvent::from(KeyCode::Char(c)));
     }
     if ctrl && (u16::from(b'A')..=u16::from(b'Z')).contains(&vk) {
         let letter = char::from(vk as u8).to_ascii_lowercase();
@@ -761,7 +767,7 @@ fn coalesce_paste(queue: &mut VecDeque<Event>) {
         let first = first.take();
         if run.chars().nth(1).is_some() {
             let text = std::mem::take(run);
-            queue.push_back(Event::Key(KeyEvent::plain(KeyCode::Paste(text))));
+            queue.push_back(Event::Key(KeyEvent::from(KeyCode::Paste(text))));
         } else {
             run.clear();
             queue.extend(first);
@@ -851,7 +857,7 @@ mod tests {
                 KeyEvent::new(KeyCode::Enter, Mods::SHIFT),
                 KeyEvent::new(KeyCode::Char('x'), Mods::ALT),
                 KeyEvent::new(KeyCode::Left, Mods::CTRL),
-                KeyEvent::plain(KeyCode::Char('@')),
+                KeyEvent::from(KeyCode::Char('@')),
             ],
             "key-ups skipped; AltGr is the character"
         );
@@ -915,10 +921,10 @@ mod tests {
             keys,
             [
                 KeyEvent::new(KeyCode::Enter, Mods::SHIFT),
-                KeyEvent::plain(KeyCode::Paste("a\nb😀".into())),
-                KeyEvent::plain(KeyCode::Char('x')),
-                KeyEvent::plain(KeyCode::Char('x')),
-                KeyEvent::plain(KeyCode::Char('x')),
+                KeyEvent::from(KeyCode::Paste("a\nb😀".into())),
+                KeyEvent::from(KeyCode::Char('x')),
+                KeyEvent::from(KeyCode::Char('x')),
+                KeyEvent::from(KeyCode::Char('x')),
             ]
         );
     }
@@ -1018,7 +1024,7 @@ mod tests {
     }
 
     fn key(code: KeyCode) -> Event {
-        Event::Key(KeyEvent::plain(code))
+        Event::Key(KeyEvent::from(code))
     }
 
     fn summary(q: &VecDeque<Event>) -> Vec<String> {

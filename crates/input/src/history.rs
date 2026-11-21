@@ -25,7 +25,8 @@ impl History {
     }
 
     /// Remember an accepted line, unless empty or a repeat of the newest.
-    pub(crate) fn push(&mut self, line: &str) {
+    pub(crate) fn push(&mut self, line: impl AsRef<str>) {
+        let line = line.as_ref();
         if !line.is_empty() && self.entries.last().is_none_or(|last| last != line) {
             self.entries.push(line.to_owned());
         }

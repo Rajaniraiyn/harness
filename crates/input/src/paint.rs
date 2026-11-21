@@ -343,8 +343,8 @@ impl Painter {
     /// layout of its row up to the cursor (free for ASCII).
     fn measure(&mut self, line: &mut LineBuf) -> (usize, Pos) {
         let unchanged = line.take_unchanged();
-        let line = &*line;
-        let text = line.text();
+        let line: &LineBuf = line;
+        let text: &str = line;
         let (width, prefix) = (self.width, self.cont.len());
 
         let total = memchr::memchr_iter(b'\n', text.as_bytes()).count() + 1;
@@ -408,7 +408,7 @@ impl Painter {
         let Some((crow, srow)) = steps.skip(1).take(n).last() else {
             return false;
         };
-        let r = buffer::row_range(line.text(), crow);
+        let r = buffer::row_range(line, crow);
         let mut buf = std::mem::take(&mut self.row_buf);
         let body = painted(line, r.clone(), &mut buf);
         let t = Pos { row: srow, col };
@@ -439,8 +439,8 @@ impl Painter {
             return;
         }
 
-        let line = &*line;
-        let text = line.text();
+        let line: &LineBuf = line;
+        let text: &str = line;
         let (width, prefix) = (self.width, self.cont.len());
         let mut f = std::mem::take(&mut self.frame);
         let mut buf = std::mem::take(&mut self.row_buf);
@@ -527,7 +527,7 @@ impl Painter {
     /// left, the selection in reverse video, and `n/total` on the last row when
     /// the list scrolls. Every row stays short of the last column, so none wraps.
     fn paint_menu(&mut self, f: &mut String, line: &LineBuf, buf: &mut String, rows: usize) {
-        let text = line.text();
+        let text: &str = line;
         let start = self.menu.start.min(text.len());
         let r = buffer::line_start(text, start)..buffer::line_end(text, start);
         let at = to_painted(line, r.clone(), start);
@@ -652,7 +652,7 @@ impl Painter {
             .enumerate()
             .find(|(i, s)| s.end > self.wtop || *i == last)
             .map_or((0, 0), |(i, s)| (i, s.start));
-        let r = buffer::row_range(line.text(), ti);
+        let r = buffer::row_range(line, ti);
         let mut buf = std::mem::take(&mut self.row_buf);
         let off = row_start(
             prefix,
@@ -693,7 +693,7 @@ fn spans(rows: &[Pos]) -> impl Iterator<Item = Range<usize>> + '_ {
 /// Row `r` of `line` as painted: tokens shown as their labels. Borrows the
 /// text when the row has none.
 fn painted<'a>(line: &'a LineBuf, r: Range<usize>, buf: &'a mut String) -> &'a str {
-    let text = line.text();
+    let text: &str = line;
     let tokens = line.tokens_in(r.clone());
     if tokens.is_empty() {
         return &text[r];
@@ -1206,11 +1206,11 @@ mod tests {
         // Edit the middle row; a newline insert shifts the rows after it.
         line.cursor = 8;
         line.insert('\n');
-        line.cursor = line.text().len();
+        line.cursor = line.as_ref().len();
         line.insert_str("你好你好你好");
         frame(&mut p, &mut line, Repaint::Full);
         // Prompt and gutter are both 2 columns wide.
-        let fresh: Vec<Pos> = line.text().split('\n').map(|b| layout(2, b, 10)).collect();
+        let fresh: Vec<Pos> = line.as_ref().split('\n').map(|b| layout(2, b, 10)).collect();
         assert_eq!(p.rows, fresh);
         // Cursor-only frames measure nothing new.
         line.cursor = 0;

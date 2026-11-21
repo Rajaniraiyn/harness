@@ -50,12 +50,22 @@ pub(super) struct Route(Box<[Hop]>);
 
 impl Route {
     pub(super) fn hop(&self, i: usize) -> &Hop {
-        &self.0[i]
+        &self[i]
     }
 
     #[cfg(test)]
     pub(super) fn new(hops: Vec<Hop>) -> Self {
         Self(hops.into_boxed_slice())
+    }
+}
+
+
+impl std::ops::Deref for Route {
+    type Target = [Hop];
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
     }
 }
 
@@ -163,7 +173,7 @@ impl ProxyCache {
     /// First usable hop at or after `from` (a proxy marked bad is skipped
     /// while a later hop exists).
     pub(super) fn pick(&self, route: &Route, from: usize) -> Option<usize> {
-        let hops = route.0.get(from..)?;
+        let hops = route.get(from..)?;
         let s = self.lock();
         let now = Instant::now();
         let bad = |h: &Hop| match h {
@@ -184,7 +194,7 @@ impl ProxyCache {
             s.bad.retain(|(b, until)| *until > now && b != p);
             s.bad.push((p.clone(), now + BAD_PROXY_FOR));
         }
-        if hop + 1 == route.0.len()
+        if hop + 1 == route.len()
             && matches!(s.routes.get(origin), Some(Slot::Ready { route: r, .. }) if Arc::ptr_eq(r, route))
         {
             s.routes.remove(origin);
@@ -276,7 +286,7 @@ impl Resolve {
     fn start(session: &Arc<Session>, origin: &Origin, target: Target) -> Result<(), Target> {
         let mut raw = ptr::null_mut();
         // SAFETY: async session handle; `raw` receives the resolver.
-        let rc = unsafe { wh::WinHttpCreateProxyResolver(session.handle.raw(), &raw mut raw) };
+        let rc = unsafe { wh::WinHttpCreateProxyResolver(session.handle.as_raw(), &raw mut raw) };
         if rc != 0 {
             return Err(target);
         }
@@ -285,7 +295,7 @@ impl Resolve {
         };
         let flags = wh::WINHTTP_CALLBACK_FLAG_REQUEST_ERROR
             | wh::WINHTTP_CALLBACK_FLAG_GETPROXYFORURL_COMPLETE;
-        if ffi::set_callback(resolver.raw(), callback, flags).is_err() {
+        if ffi::set_callback(resolver.as_raw(), callback, flags).is_err() {
             return Err(target);
         }
         let (auto_detect, pac) = ie_config();
@@ -323,7 +333,7 @@ impl Resolve {
         // SAFETY: valid resolver; `url` / `pac` live in the lent context
         // until the completion callback; `opts` is read during the call.
         let rc = unsafe {
-            wh::WinHttpGetProxyForUrlEx(ctx.resolver.raw(), ctx.url.as_ptr(), &raw const opts, lent)
+            wh::WinHttpGetProxyForUrlEx(ctx.resolver.as_raw(), ctx.url.as_ptr(), &raw const opts, lent)
         };
         if rc != ERROR_IO_PENDING {
             // SAFETY: no callback follows a synchronous failure.
@@ -338,7 +348,7 @@ impl Resolve {
     fn route(&self) -> (Route, Duration) {
         let mut result = wh::WINHTTP_PROXY_RESULT::default();
         // SAFETY: the resolver just completed; `result` receives OS memory.
-        let rc = unsafe { wh::WinHttpGetProxyResult(self.resolver.raw(), &raw mut result) };
+        let rc = unsafe { wh::WinHttpGetProxyResult(self.resolver.as_raw(), &raw mut result) };
         if rc != 0 {
             return failed();
         }

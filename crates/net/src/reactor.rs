@@ -152,8 +152,9 @@ pub(crate) enum Chunk<'a> {
     Borrowed(&'a [u8]),
 }
 
-impl Chunk<'_> {
-    fn as_slice(&self) -> &[u8] {
+impl AsRef<[u8]> for Chunk<'_> {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
         match self {
             Self::Owned(b) => b,
             Self::Borrowed(b) => b,
@@ -228,7 +229,7 @@ impl State {
     /// Queue `chunk`: a large one as its own item (owned: zero-copy), a
     /// small one appended to the tip.
     fn append(&mut self, chunk: Chunk<'_>) {
-        let bytes = chunk.as_slice();
+        let bytes = chunk.as_ref();
         if bytes.len() >= COALESCE_MAX {
             self.flush_tip();
             self.ready.push_back(Ok(match chunk {
@@ -443,7 +444,7 @@ impl ChunkSender {
     /// Queue body bytes while the stream is open (one lock); see [`Pushed`].
     pub(crate) fn push<'a>(&self, chunk: impl Into<Chunk<'a>>) -> Pushed {
         let chunk = chunk.into();
-        let len = chunk.as_slice().len();
+        let len = chunk.as_ref().len();
         let shared = &*self.shared;
         let (full, pause) = {
             let mut s = shared.lock();

@@ -523,7 +523,7 @@ impl PlatformClient {
         if !req.use_cookies {
             ns_req.setHTTPShouldHandleCookies(false);
         }
-        let service = qos_to_network_service(self.options.network_qos);
+        let service = network_service(self.options.network_qos);
         if service != NSURLRequestNetworkServiceType::NetworkServiceTypeDefault {
             ns_req.setNetworkServiceType(service);
         }
@@ -886,7 +886,10 @@ fn static_method(method: &Method) -> Option<&'static NSString> {
     })
 }
 
-fn qos_to_network_service(qos: qos::Qos) -> NSURLRequestNetworkServiceType {
+/// Local map: both `Qos` and `NSURLRequestNetworkServiceType` are foreign, so
+/// `From` is an orphan. Lossy (Utility/Default → Default).
+#[inline]
+fn network_service(qos: qos::Qos) -> NSURLRequestNetworkServiceType {
     match qos {
         qos::Qos::Background => NSURLRequestNetworkServiceType::NetworkServiceTypeBackground,
         qos::Qos::UserInitiated | qos::Qos::UserInteractive => {

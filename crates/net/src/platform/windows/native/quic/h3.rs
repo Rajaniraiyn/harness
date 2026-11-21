@@ -450,20 +450,7 @@ impl H3Conn {
             }
         }
         if let Some(c) = s.conn.closed().cloned() {
-            let err = match c {
-                Closed::Idle => NetError::timeout(TimeoutPhase::Idle),
-                Closed::Peer { code, app, reason } => NetError::Protocol(format!(
-                    "HTTP/3 connection closed by the server ({}{code:#x}{})",
-                    if app { "application " } else { "" },
-                    if reason.is_empty() { String::new() } else { format!(": {reason}") }
-                )),
-                Closed::Local { code, .. } => {
-                    NetError::Protocol(format!("HTTP/3 connection error {code:#x}"))
-                }
-                Closed::Tls(t) => NetError::Tls(t),
-                Closed::Version => NetError::Connect("QUIC version not supported".into()),
-            };
-            self.fail_all(s, &err);
+            self.fail_all(s, &NetError::from(c));
         }
     }
 

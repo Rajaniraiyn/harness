@@ -30,6 +30,21 @@ impl Utf8Bytes {
     pub(super) unsafe fn from_utf8_unchecked(bytes: Bytes) -> Self {
         Self(bytes)
     }
+
+}
+
+impl AsRef<[u8]> for Utf8Bytes {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl From<Utf8Bytes> for Bytes {
+    #[inline]
+    fn from(b: Utf8Bytes) -> Self {
+        b.0
+    }
 }
 
 /// Owned Rust bytes → Foundation `NoCopy` `NSData`.
@@ -63,7 +78,7 @@ pub(super) trait IntoNsString: Sized {
 impl IntoNsString for Utf8Bytes {
     #[inline]
     fn into_nsstring(self) -> Retained<NSString> {
-        nocopy_bytes(self.0, |ptr, len, dealloc| {
+        nocopy_bytes(Bytes::from(self), |ptr, len, dealloc| {
             // SAFETY: UTF-8 via [`Utf8Bytes`]; buffer owned by `dealloc`.
             unsafe {
                 NSString::initWithBytesNoCopy_length_encoding_deallocator(

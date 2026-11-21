@@ -166,7 +166,7 @@ fn mark_all(entries: &[OVERLAPPED_ENTRY]) {
         // drain thread (nor unwind into the OS).
         crate::task::contain(|| {
             k.ready
-                .mark(ready_bits(events), Interest::READ_WRITE.bits());
+                .mark(Ready::from(NotifyEvents(events)), Interest::READ_WRITE.bits());
         });
         if events & SOCK_NOTIFY_EVENT_REMOVE != 0 {
             // SAFETY: REMOVE is the last notification for this key: reclaim
@@ -176,19 +176,28 @@ fn mark_all(entries: &[OVERLAPPED_ENTRY]) {
     }
 }
 
-fn ready_bits(events: u32) -> u8 {
-    let mut bits = 0;
-    if events & SOCK_NOTIFY_EVENT_IN != 0 {
-        bits |= Ready::READABLE.bits();
+
+/// Windows socket notify event mask (completion port).
+struct NotifyEvents(u32);
+
+impl From<NotifyEvents> for Ready {
+    #[inline]
+    fn from(NotifyEvents(events): NotifyEvents) -> Self {
+        let mut bits = 0;
+        if events & SOCK_NOTIFY_EVENT_IN != 0 {
+            bits |= Self::READABLE.bits();
+        }
+        if events & SOCK_NOTIFY_EVENT_OUT != 0 {
+            bits |= Self::WRITABLE.bits();
+        }
+        // Errors / hangup / removal: wake both sides so the next I/O call reports it.
+        if events & (SOCK_NOTIFY_EVENT_ERR | SOCK_NOTIFY_EVENT_HANGUP | SOCK_NOTIFY_EVENT_REMOVE)
+            != 0
+        {
+            bits |= Self::READABLE.bits() | Self::WRITABLE.bits();
+        }
+        Self::from(bits)
     }
-    if events & SOCK_NOTIFY_EVENT_OUT != 0 {
-        bits |= Ready::WRITABLE.bits();
-    }
-    // Errors / hangup / removal: wake both sides so the next I/O call reports it.
-    if events & (SOCK_NOTIFY_EVENT_ERR | SOCK_NOTIFY_EVENT_HANGUP | SOCK_NOTIFY_EVENT_REMOVE) != 0 {
-        bits |= Ready::READABLE.bits() | Ready::WRITABLE.bits();
-    }
-    bits
 }
 
 fn filter(interest: Interest) -> u16 {

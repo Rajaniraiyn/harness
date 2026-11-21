@@ -61,14 +61,14 @@ pub(crate) struct Socket {
 }
 
 impl Socket {
-    fn raw(&self) -> ws::SOCKET {
+    fn as_raw(&self) -> ws::SOCKET {
         self.reg.as_raw_socket() as ws::SOCKET
     }
 
     fn try_recv(&self, buf: &mut [MaybeUninit<u8>]) -> io::Result<usize> {
         let len = buf.len().min(i32::MAX as usize) as i32;
         // SAFETY: `buf` is `len` writable bytes; recv only writes into them.
-        let n = unsafe { ws::recv(self.raw(), buf.as_mut_ptr().cast(), len, 0) };
+        let n = unsafe { ws::recv(self.as_raw(), buf.as_mut_ptr().cast(), len, 0) };
         if n == ws::SOCKET_ERROR {
             Err(last_error())
         } else {
@@ -80,7 +80,7 @@ impl Socket {
     pub(crate) fn try_send(&self, buf: &[u8]) -> io::Result<usize> {
         let len = buf.len().min(i32::MAX as usize) as i32;
         // SAFETY: `buf` is `len` readable bytes.
-        let n = unsafe { ws::send(self.raw(), buf.as_ptr(), len, 0) };
+        let n = unsafe { ws::send(self.as_raw(), buf.as_ptr(), len, 0) };
         if n == ws::SOCKET_ERROR {
             Err(last_error())
         } else {
@@ -130,7 +130,7 @@ impl Socket {
     pub(crate) fn is_stale(&self) -> bool {
         let mut b = [MaybeUninit::<u8>::uninit()];
         // SAFETY: one writable byte; MSG_PEEK leaves the queue untouched.
-        let n = unsafe { ws::recv(self.raw(), b.as_mut_ptr().cast(), 1, ws::MSG_PEEK) };
+        let n = unsafe { ws::recv(self.as_raw(), b.as_mut_ptr().cast(), 1, ws::MSG_PEEK) };
         // SAFETY: no preconditions.
         n != ws::SOCKET_ERROR || unsafe { ws::WSAGetLastError() } != ws::WSAEWOULDBLOCK
     }
@@ -152,12 +152,12 @@ impl Socket {
     /// Half-close the send side (best effort).
     pub(crate) fn shutdown_send(&self) {
         // SAFETY: valid socket.
-        unsafe { ws::shutdown(self.raw(), ws::SD_SEND) };
+        unsafe { ws::shutdown(self.as_raw(), ws::SD_SEND) };
     }
 
     pub(crate) fn shutdown_both(&self) {
         // SAFETY: valid socket.
-        unsafe { ws::shutdown(self.raw(), ws::SD_BOTH) };
+        unsafe { ws::shutdown(self.as_raw(), ws::SD_BOTH) };
     }
 
     /// The kernel's smoothed round-trip estimate (`SIO_TCP_INFO`, Windows 10
@@ -170,7 +170,7 @@ impl Socket {
         // output one `TCP_INFO_v0`, synchronous (no overlapped / routine).
         let r = unsafe {
             ws::WSAIoctl(
-                self.raw(),
+                self.as_raw(),
                 ws::SIO_TCP_INFO,
                 (&raw const version).cast(),
                 size_of::<u32>() as u32,
@@ -196,7 +196,7 @@ impl Socket {
         // buffer, synchronous (no overlapped / completion routine).
         unsafe {
             ws::WSAIoctl(
-                self.raw(),
+                self.as_raw(),
                 ws::SIO_SET_PRIORITY_HINT,
                 (&raw const very_low).cast(),
                 size_of::<i32>() as u32,
@@ -348,7 +348,7 @@ impl Attempt {
         // SAFETY: valid socket; `err` / `len` are a 4-byte out-buffer.
         let rc = unsafe {
             ws::getsockopt(
-                self.sock.raw(),
+                self.sock.as_raw(),
                 ws::SOL_SOCKET,
                 ws::SO_ERROR,
                 (&raw mut err).cast(),

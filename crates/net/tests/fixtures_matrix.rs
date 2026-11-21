@@ -61,8 +61,8 @@ fn text_and_ws_codec_fixture() {
         WsMessage::Text(b) => assert_eq!(b.as_ref(), b"hi"),
         _ => panic!("expected text"),
     }
-    let round = msg.into_text().unwrap();
-    assert_eq!(round.as_str(), "hi");
+    let round = Text::try_from(msg).unwrap();
+    assert_eq!(&*round, "hi");
 
     let bin = WsMessage::binary(Bytes::from_static(b"\x00\x01"));
     assert!(matches!(bin, WsMessage::Binary(_)));

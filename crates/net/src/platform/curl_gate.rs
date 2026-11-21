@@ -32,11 +32,31 @@ pub(crate) mod since {
 
 /// A `version_num`, displayed as `major.minor.patch`.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct CurlVersion(pub(crate) u32);
+pub(crate) struct CurlVersion(u32);
+
+impl CurlVersion {
+    #[inline]
+    pub(crate) const fn new(n: u32) -> Self {
+        Self(n)
+    }
+
+    #[inline]
+    pub(crate) const fn bits(self) -> u32 {
+        self.0
+    }
+}
+
+
+impl From<CurlVersion> for u32 {
+    #[inline]
+    fn from(v: CurlVersion) -> Self {
+        v.bits()
+    }
+}
 
 impl fmt::Display for CurlVersion {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let [_, major, minor, patch] = self.0.to_be_bytes();
+        let [_, major, minor, patch] = self.bits().to_be_bytes();
         write!(f, "{major}.{minor}.{patch}")
     }
 }
@@ -132,7 +152,7 @@ mod tests {
             (since::FOLLOW_OBEYCODE, "8.13.0"),
         ];
         for (num, text) in table {
-            assert_eq!(CurlVersion(num).to_string(), text, "{num:#08x}");
+            assert_eq!(CurlVersion::new(num).to_string(), text, "{num:#08x}");
         }
         assert!(
             table.windows(2).all(|w| w[0].0 < w[1].0),
