@@ -1,5 +1,7 @@
-//! POSIX tty: termios raw mode, `poll()` input with a self-pipe for SIGWINCH /
-//! SIGCONT, async-signal-safe restore on fatal signals, Ctrl+Z job control.
+//! POSIX tty: termios raw mode; readiness from rt's reactor on duplicates of
+//! stdin and of a self-pipe that SIGWINCH / SIGCONT write to (`poll(2)` only
+//! as a zero-timeout probe); async-signal-safe restore on SIGTERM, SIGHUP,
+//! SIGINT and SIGQUIT left at their default; Ctrl+Z job control.
 //!
 //! Syscalls go through `rustix` (raw syscalls on Linux, libc elsewhere);
 //! only signal dispositions use `libc`, which rustix has no stable API for.
@@ -36,15 +38,17 @@ const FATAL_SIGNALS: [libc::c_int; 4] = [libc::SIGTERM, libc::SIGHUP, libc::SIGI
 
 /// Cooked termios, readable from signal handlers.
 struct Saved(UnsafeCell<MaybeUninit<Termios>>);
-// SAFETY: written only by the lease holder in `CLAIMED` (restores read it only
-// after moving `RAW` → `RESTORING`), and the lease cannot go back to `FREE`
-// (letting another editor rewrite it) while a restore is `RESTORING`.
+// SAFETY: written only by the lease holder in `CLAIMED`; read only by whoever
+// moved the lease from `RAW` to `RESTORING`, or from `RAW`/`RESTORING` to
+// `FATAL`. The lease returns to `FREE` (letting another editor rewrite it)
+// only from `CLAIMED`, and `FATAL` never leaves.
 unsafe impl Sync for Saved {}
 
 static SAVED: Saved = Saved(UnsafeCell::new(MaybeUninit::uninit()));
 
 /// Terminal lease, one editor per process, plus the emergency-restore handoff:
-/// `FREE` → `CLAIMED` → `RAW` → `RESTORING` → `CLAIMED` → `FREE`.
+/// `FREE` → `CLAIMED` → `RAW` → `RESTORING` → `CLAIMED` → `FREE`, and from
+/// `RAW` or `RESTORING` to `FATAL` for good.
 static STATE: AtomicU8 = AtomicU8::new(FREE);
 /// No editor holds the terminal.
 const FREE: u8 = 0;
@@ -54,6 +58,10 @@ const CLAIMED: u8 = 1;
 const RAW: u8 = 2;
 /// A restore is reading `SAVED`.
 const RESTORING: u8 = 3;
+/// A fatal signal took the lease to restore the tty on the way out. The
+/// process is ending, so nothing releases it (a `leave_raw` waiting on
+/// another thread spins until the process is gone).
+const FATAL: u8 = 4;
 
 /// Self-pipe `(read, write)`, created once per process and never closed.
 static WAKE: OnceLock<(OwnedFd, OwnedFd)> = OnceLock::new();
@@ -75,17 +83,36 @@ fn restore_tty() {
         set_saved_modes();
         // Best effort: nothing useful to do on failure while restoring.
         let _ = rustix::io::write(stdout(), EXIT_SEQ);
-        STATE.store(CLAIMED, Ordering::Release);
+        // Unless a fatal signal took the lease meanwhile: `FATAL` stays.
+        let _ = STATE.compare_exchange(RESTORING, CLAIMED, Ordering::Release, Ordering::Relaxed);
     }
 }
 
-/// Put back the modes in `SAVED`. Only while `RESTORING` (or `RAW`), when
-/// they are the cooked modes and nothing rewrites them.
+/// Take the lease for a fatal signal's restore: from `RAW` (`Some(true)`:
+/// the escapes still need writing) or from a restore in progress on another
+/// thread or under this handler (`Some(false)`: that restore writes them).
+/// `None` when no tty is raw. Async-signal-safe.
+fn take_for_fatal(state: &AtomicU8) -> Option<bool> {
+    let mut seen = state.load(Ordering::Acquire);
+    loop {
+        if !matches!(seen, RAW | RESTORING) {
+            return None;
+        }
+        match state.compare_exchange_weak(seen, FATAL, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return Some(seen == RAW),
+            Err(now) => seen = now,
+        }
+    }
+}
+
+/// Put back the modes in `SAVED`. Only while holding `RESTORING` or
+/// `FATAL`, when they are the cooked modes and nothing rewrites them.
 fn set_saved_modes() {
-    // SAFETY: callers hold `RESTORING`, which keeps the lease, so nothing
-    // writes `SAVED` while this reference lives.
+    // SAFETY: callers hold `RESTORING` or `FATAL`; neither returns to `FREE`
+    // while this reference lives, so nothing writes `SAVED`.
     let saved: &MaybeUninit<Termios> = unsafe { &*SAVED.0.get() };
-    // SAFETY: `RAW`/`RESTORING` mean `SAVED` holds the termios from `enter_raw`.
+    // SAFETY: both states are entered only from `RAW`, so `SAVED` holds the
+    // termios from `enter_raw`.
     let saved = unsafe { saved.assume_init_ref() };
     let _ = tcsetattr(stdin(), OptionalActions::Now, saved);
 }
@@ -107,11 +134,14 @@ extern "C" fn on_wake(sig: libc::c_int) {
 }
 
 extern "C" fn on_fatal(sig: libc::c_int) {
-    restore_tty();
-    // Another thread (panic hook) or the interrupted code (`leave_raw`) is
-    // mid-restore: the process ends now, so put the modes back ourselves.
-    if STATE.load(Ordering::Acquire) == RESTORING {
+    // Also while another thread (panic hook) or the interrupted code
+    // (`leave_raw`) is mid-restore: the process ends now, so put the modes
+    // back ourselves, holding the lease so no new session rewrites `SAVED`.
+    if let Some(raw) = take_for_fatal(&STATE) {
         set_saved_modes();
+        if raw {
+            let _ = rustix::io::write(stdout(), EXIT_SEQ);
+        }
     }
     // SAFETY: async-signal-safe; with the default disposition back in place the
     // re-raised signal (blocked until this handler returns) terminates as usual.
@@ -500,4 +530,29 @@ fn write_all(mut bytes: &[u8]) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A fatal signal takes the lease from a raw tty or from a restore in
+    /// progress and keeps it: the interrupted restore cannot hand it back.
+    #[test]
+    fn fatal_restore_keeps_the_lease() {
+        for (from, writes) in [(RAW, Some(true)), (RESTORING, Some(false))] {
+            let state = AtomicU8::new(from);
+            assert_eq!(take_for_fatal(&state), writes, "from {from}");
+            assert_eq!(state.load(Ordering::Relaxed), FATAL, "from {from}");
+            let back =
+                state.compare_exchange(RESTORING, CLAIMED, Ordering::Release, Ordering::Relaxed);
+            assert!(back.is_err(), "FATAL stays");
+            assert_eq!(take_for_fatal(&state), None, "taken once");
+        }
+        for idle in [FREE, CLAIMED] {
+            let state = AtomicU8::new(idle);
+            assert_eq!(take_for_fatal(&state), None, "nothing raw in {idle}");
+            assert_eq!(state.load(Ordering::Relaxed), idle, "untouched");
+        }
+    }
 }
