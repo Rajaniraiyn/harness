@@ -190,8 +190,5 @@ opt-level = "s"
 [profile.release.package.harness]
 opt-level = "s"
 
-[profile.release.package.unicode-segmentation]
-opt-level = "s"
-
 [profile.release.package.unicode-width]
 opt-level = "s"

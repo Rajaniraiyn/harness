@@ -21,11 +21,9 @@ use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::ops::Range;
 
-use unicode_segmentation::UnicodeSegmentation;
-
 use super::buffer::{self, Dir, LineBuf};
-use super::display;
 use super::menu::{self, Menu};
+use super::{display, grapheme};
 
 /// Default screen-row budget.
 pub(crate) const DEFAULT_MAX_ROWS: usize = 8;
@@ -97,7 +95,7 @@ fn at(x: usize, w: usize) -> Pos {
 struct Cells<'a> {
     w: usize,
     end: Pos,
-    it: unicode_segmentation::GraphemeIndices<'a>,
+    it: grapheme::Indices<'a>,
     /// `body.len()` until the end boundary is yielded.
     len: Option<usize>,
 }
@@ -136,7 +134,7 @@ fn cells(prefix: usize, body: &str, width: usize) -> Cells<'_> {
     Cells {
         w,
         end: at(prefix, w),
-        it: body.grapheme_indices(true),
+        it: grapheme::indices(body),
         len: Some(body.len()),
     }
 }
@@ -187,7 +185,7 @@ fn offset_at(prefix: usize, body: &str, width: usize, t: Pos) -> usize {
 /// Same-width gutter for continuation rows: prompt graphemes → `.`, whitespace kept.
 fn continuation(prompt: &str, out: &mut String) {
     out.clear();
-    for g in display::strip_escapes(prompt).graphemes(true) {
+    for g in grapheme::graphemes(&display::strip_escapes(prompt)) {
         let fill = if g.chars().all(char::is_whitespace) {
             ' '
         } else {
@@ -789,7 +787,7 @@ fn push_marked(
 ) -> usize {
     let mut used = 0;
     let mut marks = marks.into_iter().peekable();
-    for (i, g) in text.grapheme_indices(true) {
+    for (i, g) in grapheme::indices(text) {
         let w = display::grapheme_cols(g);
         if used + w > room {
             break;
@@ -821,8 +819,7 @@ fn push_tail(f: &mut String, text: &str, marks: &[usize], room: usize) -> usize 
     }
     // Whole graphemes off the start until the rest fits after the `…`.
     let cut = cols + 1 - room;
-    let skip = text
-        .grapheme_indices(true)
+    let skip = grapheme::indices(text)
         .scan(0, |dropped, (i, g)| {
             *dropped += display::grapheme_cols(g);
             Some((*dropped, i + g.len()))

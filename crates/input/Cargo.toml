@@ -17,8 +17,11 @@ flags = "--output-format=terse"
 memchr = { workspace = true }
 # Waiting for input on the OS reactor (epoll, GCD, Thread Pool waits).
 rt = { workspace = true }
-unicode-segmentation = { workspace = true }
 unicode-width = { workspace = true }
+
+[dev-dependencies]
+# The reference our grapheme segmentation is tested against (same Unicode version).
+unicode-segmentation = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 # Signal dispositions only (rustix has no stable sigaction).

@@ -4,7 +4,7 @@
 //! control characters with `?` so pasted text cannot emit terminal escapes.
 //! [`cols`] measures the same representation.
 
-use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
+use crate::grapheme;
 use unicode_width::UnicodeWidthStr;
 
 /// Columns a tab occupies (fixed, not tab stops — the column math must not depend
@@ -31,7 +31,7 @@ pub(crate) fn cols(s: &str) -> usize {
     if plain_ascii(s) {
         return s.len();
     }
-    s.graphemes(true).map(grapheme_cols).sum()
+    grapheme::graphemes(s).map(grapheme_cols).sum()
 }
 
 /// Append `s` as painted: tabs expanded, control characters (C0, DEL, C1) → `?`.
@@ -97,10 +97,7 @@ pub(crate) fn prev_grapheme(s: &str, cur: usize) -> usize {
         }
         return cur - 1;
     }
-    prefix
-        .grapheme_indices(true)
-        .next_back()
-        .map_or(0, |(i, _)| i)
+    grapheme::prev_boundary(prefix, cur)
 }
 
 /// Byte index after the grapheme at `cur` (or `s.len()`).
@@ -118,10 +115,7 @@ pub(crate) fn next_grapheme(s: &str, cur: usize) -> usize {
         }
         return cur + 1;
     }
-    s[cur..]
-        .graphemes(true)
-        .next()
-        .map_or(s.len(), |g| cur + g.len())
+    cur + grapheme::next_boundary(&s[cur..], 0)
 }
 
 /// `cur` if it is a grapheme boundary, else the end of the grapheme containing
@@ -140,11 +134,10 @@ pub(crate) fn grapheme_end(s: &str, cur: usize) -> usize {
             cur
         };
     }
-    let mut gc = GraphemeCursor::new(cur, s.len(), true);
-    // The whole string is the chunk, so no pre-context is ever requested.
-    match gc.is_boundary(s, 0) {
-        Ok(false) => gc.next_boundary(s, 0).ok().flatten().unwrap_or(s.len()),
-        _ => cur,
+    if grapheme::is_boundary(s, cur) {
+        cur
+    } else {
+        grapheme::next_boundary(s, grapheme::prev_boundary(s, cur))
     }
 }
 
@@ -154,7 +147,7 @@ pub(crate) fn col_to_offset(line: &str, target_col: usize) -> usize {
         return target_col.min(line.len());
     }
     // The first grapheme that ends past the column.
-    line.grapheme_indices(true)
+    grapheme::indices(line)
         .scan(0, |col, (i, g)| {
             *col += grapheme_cols(g);
             Some((i, *col))
