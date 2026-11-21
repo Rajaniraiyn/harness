@@ -410,7 +410,6 @@ pub(crate) struct Conn {
     idle_deadline: Option<Instant>,
     /// An ack-eliciting packet went out since the last receive (idle rule).
     sent_since_recv: bool,
-    loss_timer: Option<Instant>,
     /// Datagram size in use; the outstanding PMTU probe (packet number,
     /// size); whether probing is over (adopted, lost or not tried).
     mtu: usize,
@@ -481,7 +480,6 @@ impl Conn {
             events: Vec::new(),
             idle_deadline: Some(now + Duration::from_millis(local.idle_ms)),
             sent_since_recv: false,
-            loss_timer: None,
             mtu: MAX_DATAGRAM,
             mtu_probe: None,
             mtu_done: false,
@@ -1332,7 +1330,6 @@ impl Conn {
         let mut lost: Vec<Sent> = Vec::new();
         let sp = &mut self.spaces[li];
         sp.loss_time = None;
-        let mut loss_time = None;
         sp.sent.retain_mut(|s| {
             if s.pn > largest {
                 return true;
@@ -1345,14 +1342,10 @@ impl Conn {
                 false
             } else {
                 let t = s.time + delay;
-                loss_time = Some(loss_time.map_or(t, |l: Instant| l.min(t)));
+                sp.loss_time = Some(sp.loss_time.map_or(t, |l: Instant| l.min(t)));
                 true
             }
         });
-        sp.loss_time = loss_time;
-        if lost.is_empty() {
-            return;
-        }
         let mut newest = None;
         for s in &lost {
             self.in_flight = self.in_flight.saturating_sub(s.size);
@@ -1917,13 +1910,12 @@ impl Conn {
     // ——————————————————————————— timers ———————————————————————————
 
     /// The next deadline (loss detection / PTO / idle).
-    pub(crate) fn timeout(&mut self) -> Option<Instant> {
+    pub(crate) fn timeout(&self) -> Option<Instant> {
         if self.state == State::Closed {
             return None;
         }
-        self.loss_timer = self.loss_deadline();
         let ack = self.spaces[2].ack_deadline;
-        [self.loss_timer, self.idle_deadline, ack].into_iter().flatten().min()
+        [self.loss_deadline(), self.idle_deadline, ack].into_iter().flatten().min()
     }
 
     fn loss_deadline(&self) -> Option<Instant> {
