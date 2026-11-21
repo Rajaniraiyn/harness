@@ -50,7 +50,7 @@ impl Agent {
         let mut editor = Editor::with_helper(if interactive {
             Mentions::load()
         } else {
-            Mentions::none()
+            Mentions::default()
         });
         if interactive {
             editor.set_placeholder("message");
@@ -90,7 +90,7 @@ const MENTION_LIMIT: usize = 50;
 /// REPL starts, so the first `@` normally finds it ready; outside a git work
 /// tree there are no suggestions. Accepted files become `@name` tokens (the
 /// line keeps the full path) and rank higher for the rest of the session.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct Mentions {
     /// The background load and the background-QoS runtime it runs on (the
     /// OS thread pool: Win32 thread pool, GCD), until its result is first
@@ -110,14 +110,6 @@ impl Mentions {
         });
         Self {
             loading: Some((rt, loading)),
-            files: None,
-        }
-    }
-
-    /// No mentions (input is not a terminal).
-    fn none() -> Self {
-        Self {
-            loading: None,
             files: None,
         }
     }

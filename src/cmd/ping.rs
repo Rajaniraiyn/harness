@@ -34,10 +34,14 @@ impl Ping {
 
     #[expect(clippy::print_stdout, reason = "CLI output")]
     async fn run_inner(self) -> Result<(), String> {
-        let Self { url, method, .. } = &self;
-        let count = self.count.get();
-        let timeout = self.timeout;
-        let interval = self.interval;
+        let Self {
+            url,
+            method,
+            count,
+            interval,
+            timeout,
+        } = self;
+        let count = count.get();
 
         let client = Client::builder()
             .user_agent(format!("harness-ping/{}", env!("CARGO_PKG_VERSION")))
@@ -75,28 +79,23 @@ impl Ping {
                         }
                     }
                     let total = start.elapsed();
-                    let shown = if *method == Method::HEAD {
+                    let shown = if method == Method::HEAD {
                         String::new()
                     } else {
                         format!(" bytes={bytes}")
                     };
-                    if let Some(err) = failed {
-                        println!(
-                            "  {i}: status={status} ttfb={} total={}{shown} error={err}",
-                            fmt_dur(ttfb),
-                            fmt_dur(total),
-                        );
-                    } else {
+                    let error = failed.map_or_else(String::new, |e| format!(" error={e}"));
+                    if error.is_empty() {
                         ok += 1;
                         min = min.min(ttfb);
                         sum += ttfb;
                         max = max.max(ttfb);
-                        println!(
-                            "  {i}: status={status} ttfb={} total={}{shown}",
-                            fmt_dur(ttfb),
-                            fmt_dur(total),
-                        );
                     }
+                    println!(
+                        "  {i}: status={status} ttfb={} total={}{shown}{error}",
+                        fmt_dur(ttfb),
+                        fmt_dur(total),
+                    );
                 }
                 Err(err) => {
                     println!("  {i}: error={err}");

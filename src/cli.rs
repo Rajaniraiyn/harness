@@ -141,7 +141,7 @@ fn root(p: &mut Parser) -> Result<Cli, Stop> {
     }
     let model = model
         .or_else(|| std::env::var("HARNESS_MODEL").ok())
-        .unwrap_or_else(|| "echo".to_owned());
+        .unwrap_or_default();
     Ok(Cli::Agent(Agent { model, prompt }))
 }
 
