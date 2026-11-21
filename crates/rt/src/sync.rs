@@ -102,7 +102,8 @@ pub mod oneshot {
             Ok(())
         }
 
-        /// `true` once a value was delivered (or the receiver took it).
+        /// `true` once a [`complete`](Self::complete) call won (its value
+        /// may still be on its way to the receiver).
         pub fn is_completed(&self) -> bool {
             self.inner.state.load(Ordering::Acquire) != EMPTY
         }
@@ -117,6 +118,14 @@ pub mod oneshot {
             {
                 i.waker.wake();
             }
+        }
+    }
+
+    impl<T> Drop for Receiver<T> {
+        /// The sender (often in a callback context) may outlive this by far:
+        /// the registered waker, often a whole task, goes now.
+        fn drop(&mut self) {
+            drop(self.inner.waker.take());
         }
     }
 
@@ -240,6 +249,30 @@ mod tests {
                 "round {i}"
             );
         }
+    }
+
+    /// A pending receiver dropped before the sender releases its waker.
+    #[test]
+    fn dropped_receiver_releases_its_waker() {
+        use std::future::Future;
+        use std::sync::Arc;
+        use std::task::{Context, Wake, Waker};
+        struct Count;
+        #[expect(clippy::manual_noop_waker, reason = "its strong count is the point")]
+        impl Wake for Count {
+            fn wake(self: Arc<Self>) {}
+        }
+        let (tx, mut rx) = oneshot::channel::<u8>();
+        let task = Arc::new(Count);
+        let w = Waker::from(Arc::clone(&task));
+        assert!(
+            std::pin::Pin::new(&mut rx)
+                .poll(&mut Context::from_waker(&w))
+                .is_pending()
+        );
+        drop((w, rx));
+        assert_eq!(Arc::strong_count(&task), 1, "released with the receiver");
+        drop(tx);
     }
 
     #[test]
