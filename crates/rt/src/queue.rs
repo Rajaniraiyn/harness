@@ -126,20 +126,23 @@ impl<T> RunQueue<T> {
     /// Whether to wake one more consumer of a `kind` lane, given `coming`
     /// already woken but not yet popping and `draining` popping now.
     ///
-    /// An async backlog of cheap tasks that the draining consumers take in
-    /// their next batch each gets no extra one, as long as a batch was taken
-    /// within [`BACK_WITHIN`]: a woken consumer would arrive after they
+    /// An async backlog of cheap new tasks that the draining consumers take
+    /// in their next batch each gets no extra one, as long as a batch was
+    /// taken within [`BACK_WITHIN`]: a woken consumer would arrive after they
     /// emptied the queue (a thread wake costs more than that batch), only to
     /// contend for the lock with them. Measured on the `fanout` scenario: the
     /// lane relock was contended 62% of the time with 3.6 consumers fighting
-    /// over 6.6-task batches, and one consumer started per 43 tasks.
+    /// over 6.6-task batches, and one consumer started per 43 tasks. Woken
+    /// tasks (I/O, timers: someone waits on them) always ask: holding a
+    /// timer burst for the drainers tripled its lateness in some processes.
     pub(crate) fn wants_consumer(&self, coming: usize, draining: usize, kind: Kind) -> bool {
         match kind {
             Kind::Async => {
                 coming == 0
                     && !self.is_empty()
                     && !(self.cheap
-                        && self.len() <= draining.saturating_mul(BATCH)
+                        && self.woken.is_empty()
+                        && self.fresh.len() <= draining.saturating_mul(BATCH)
                         && self.took.is_some_and(|t| t.elapsed() < BACK_WITHIN))
             }
             Kind::Blocking => coming < self.len(),
@@ -295,21 +298,29 @@ mod tests {
         assert!(!q.wants_consumer(3, 0, Kind::Blocking), "capped by jobs");
     }
 
-    /// Cheap tasks a draining consumer takes in its next batch get no extra
-    /// consumer, unless that consumer has not taken one for a while.
+    /// Cheap new tasks a draining consumer takes in its next batch get no
+    /// extra consumer, unless that consumer has not taken one for a while or
+    /// a woken task waits.
     #[test]
     fn cheap_backlog_waits_for_the_draining_consumer() {
         let mut q = RunQueue::default();
         q.push_all(0..BATCH as i32, Origin::Spawned);
         assert!(q.wants_consumer(0, 1, Kind::Async), "not proven cheap yet");
         q.cheap = true;
-        q.took = Some(Instant::now());
+        // A batch was just taken (fresh before each check: 64 µs is short).
+        let took = |q: &mut RunQueue<i32>| q.took = Some(Instant::now());
+        took(&mut q);
         assert!(!q.wants_consumer(0, 1, Kind::Async), "the drainer takes it");
         assert!(q.wants_consumer(0, 0, Kind::Async), "nobody draining");
         q.push_all([0], Origin::Spawned);
         assert!(q.wants_consumer(0, 1, Kind::Async), "more than one batch");
+        took(&mut q);
+        assert!(!q.wants_consumer(0, 2, Kind::Async), "two drainers take it");
         q.took = Instant::now().checked_sub(BACK_WITHIN);
         assert!(q.wants_consumer(0, 2, Kind::Async), "drainers stalled");
+        took(&mut q);
+        q.push_all([0], Origin::Woken);
+        assert!(q.wants_consumer(0, 2, Kind::Async), "a woken task waits");
     }
 
     /// A consumer that has not timed a batch yet starts from the queue's

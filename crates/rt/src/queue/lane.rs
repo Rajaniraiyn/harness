@@ -9,7 +9,7 @@
 //! [`Kind`]) and fewer than `parallel` are live, not counting those blocked
 //! inside a task ([`WorkerPool`]), so a spawn storm costs a handful of starts
 //! and a burst still fans out. A consumer that pops with a backlog left asks
-//! for the next one. Neither asks while the backlog is cheap tasks the
+//! for the next one. Neither asks while the backlog is cheap new tasks the
 //! draining consumers take in their next batch ([`RunQueue::wants_consumer`]).
 //! Every decision is made under the lane lock; the start or unpark it decides
 //! on runs after the lock is released.

@@ -285,9 +285,17 @@ a callback that raises its own thread to `ABOVE_NORMAL` is clean, and
 > 5 ms tail even unloaded. `SetThreadpoolThreadMinimum(1)` changed nothing
 (two pool threads served every event already: no thread creation involved).
 
+`timers` noise is bimodal per process, in the baseline too: p50 lateness
+sits at ~0.58 ms or ~1.4 ms (p99 ~1.3 or ~4–5 ms) depending on the process,
+so a 12-run pair moves ×0.6–×2.7 on it with nothing changed; cycles/op
+follow (±6–14% A/A). The expiries run on Thread Pool timer / wait
+callbacks, so the dispatch delay above applies to them too; not resolved
+in this round. `blocking` (±8–10%) is the same pool's callback dispatch.
+
 | Lever (rt lanes) | Effect | Where |
 |---|---|---|
-| The last consumer's cheap/heavy verdict lives in the queue (a fresh consumer batches at once), and a cheap async backlog the draining consumers take in their next batch asks for no extra consumer while one took a batch in the last 64 µs | fanout 1,352 → 1,042 cycles/op (0.77, runs 0.65–1.00, 12 runs), context switches/op halved; timers 0.89; spawn, pingpong, blocking, cpu flat | `queue.rs` `wants_consumer` |
+| The last consumer's cheap/heavy verdict lives in the queue (a fresh consumer batches at once), and a backlog of cheap new tasks the draining consumers take in their next batch asks for no extra consumer while one took a batch in the last 64 µs (a woken task always asks) | three paired 12-run sets: fanout 0.77 / 0.82 / 0.81 cycles/op (A/A 0.84, ±23%), context switches/op 0.50 / 0.49 / 0.53 (`better` in all three); spawn, pingpong, blocking, cpu, net seq / conc / TLS on both stacks flat; harness.exe size unchanged (508,416 / 880,128 B) | `queue.rs` `wants_consumer` |
+| Narrowed: the same rule for woken tasks too (the first version) | one 12-run set: timers p50 lateness ×2.7 (runs 0.14–6.1: inside the per-process bimodality below, not resolved), so woken tasks, which someone waits on, now always ask; the net and cpu rows above were measured on this first version | — |
 | Rejected: async lane on our own parked threads (the Linux lane: `Condvar` park, unpark per wake) | late-wake tail gone under load (readiness → poll worst 0.57 ms vs p90 15 ms), parity idle; but fanout ×2.95 cycles/op and ×3.3 peak RSS, timers ×1.86, Winsock seq ×1.17 and TLS seq ×1.23 cycles/op, 64-way ×1.45 (10 paired runs) | — |
 | Rejected: displaced spawns and in-turn wakes deferred into the thread's wake batch (one lock per 64 pushes) | producer locks 7.1M → 189k, but fanout unchanged (consumer relock contention rose to 750–980 ms waiting), spawn +13%, pingpong +11% (a batch scope per task) | — |
 | Rejected: `SetThreadpoolThreadMinimum(1)` on the async pool | late-wake tail unchanged | — |
