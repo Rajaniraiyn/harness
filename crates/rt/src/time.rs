@@ -615,6 +615,9 @@ impl<F: Future> Future for Timeout<F> {
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let (fut, delay) = self.project();
         if let Poll::Ready(v) = fut.poll(cx) {
+            // Done with the timer: its entry and waker go now, not with the
+            // `Timeout` (which a caller may keep).
+            *delay = None;
             return Poll::Ready(Ok(v));
         }
         match delay {
@@ -1103,6 +1106,29 @@ mod tests {
             drop(s);
             assert!(!d.contains(shard, new), "removed on drop");
         });
+    }
+
+    /// A timeout whose future wins after a pending poll removes its sleep.
+    #[test]
+    #[cfg_attr(miri, ignore = "OS timers")]
+    fn completed_timeout_releases_its_sleep() {
+        let mut first = true;
+        let mut t = timeout(
+            Duration::from_secs(60),
+            std::future::poll_fn(move |_| {
+                if std::mem::take(&mut first) {
+                    Poll::Pending
+                } else {
+                    Poll::Ready(())
+                }
+            }),
+        );
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut t = Pin::new(&mut t);
+        assert!(t.as_mut().poll(&mut cx).is_pending(), "armed");
+        assert!(t.delay.as_ref().is_some_and(|d| d.entry.is_some()));
+        assert_eq!(t.as_mut().poll(&mut cx), Poll::Ready(Ok(())));
+        assert!(t.delay.is_none(), "sleep removed on completion");
     }
 
     #[test]
