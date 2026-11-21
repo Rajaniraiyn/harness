@@ -237,7 +237,7 @@ mod live {
                         conn.verified(verdict.clone());
                         verdict.map_err(|e| format!("certificate: {e}"))?;
                         let control = conn.open_uni().ok_or("no uni stream credit")?;
-                        conn.write(control, &[0x00, 0x04, 0x00], false);
+                        conn.write(control, bytes::Bytes::from_static(&[0x00, 0x04, 0x00]), false);
                         let id = conn.open_bidi().ok_or("no bidi stream credit")?;
                         let mut block = Vec::new();
                         super::qpack::encode_request(
@@ -251,7 +251,7 @@ mod live {
                         let mut frames = vec![0x01];
                         super::packet::put_varint(&mut frames, block.len() as u64);
                         frames.extend_from_slice(&block);
-                        conn.write(id, &frames, true);
+                        conn.write(id, frames.into(), true);
                         stream = Some(id);
                     }
                     Event::Readable(id) if Some(id) == stream => {

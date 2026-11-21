@@ -23,6 +23,8 @@ use crate::platform::windows::vecmap::VecMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use bytes::{Buf, Bytes};
+
 use super::crypto::{self, DirKeys, PacketKey, TAG};
 use super::frame::{self, Frame, PROTOCOL_VIOLATION};
 use super::packet::{self, LongType, MIN_INITIAL, Reader};
@@ -266,13 +268,77 @@ impl Space {
     }
 }
 
+/// A stream's unacknowledged + unsent bytes: the writer's buffers as
+/// given, never copied until a packet takes them (a 10 MiB request body is
+/// the caller's `Bytes`, not a second and third copy). Freeing the
+/// acknowledged prefix drops or trims front buffers, O(1) each.
+#[derive(Debug, Default)]
+struct TxQueue {
+    chunks: VecDeque<Bytes>,
+    len: usize,
+}
+
+impl TxQueue {
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn push(&mut self, b: Bytes) {
+        if !b.is_empty() {
+            self.len += b.len();
+            self.chunks.push_back(b);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.chunks.clear();
+        self.len = 0;
+    }
+
+    /// Drop the first `n` bytes (acknowledged).
+    fn advance(&mut self, n: usize) {
+        let mut n = n.min(self.len);
+        self.len -= n;
+        while n > 0 {
+            let Some(front) = self.chunks.front_mut() else {
+                break;
+            };
+            if front.len() > n {
+                front.advance(n);
+                break;
+            }
+            n -= front.len();
+            self.chunks.pop_front();
+        }
+    }
+
+    /// Append bytes `from..from + n` to `out`.
+    fn copy_to(&self, out: &mut Vec<u8>, mut from: usize, mut n: usize) {
+        for c in &self.chunks {
+            if n == 0 {
+                break;
+            }
+            if from >= c.len() {
+                from -= c.len();
+                continue;
+            }
+            let k = (c.len() - from).min(n);
+            out.extend_from_slice(&c[from..from + k]);
+            from = 0;
+            n -= k;
+        }
+    }
+}
+
 /// One stream's state (both halves; a unidirectional stream uses one).
 #[derive(Debug, Default)]
 struct Stream {
-    /// Unacknowledged + unsent bytes from `tx_base`. A ring: freeing the
-    /// acknowledged prefix is O(freed), where a `Vec` moved every byte
-    /// still queued on each ACK (a 10 MB upload went quadratic).
-    tx: VecDeque<u8>,
+    /// Unacknowledged + unsent bytes from `tx_base`.
+    tx: TxQueue,
     tx_base: u64,
     /// Next new offset to send.
     tx_next: u64,
@@ -574,14 +640,14 @@ impl Conn {
 
     /// Queue `data` (and FIN) on stream `id`. Buffers everything (HTTP/3
     /// request bodies arrive whole); flow control bounds what is sent.
-    pub(crate) fn write(&mut self, id: u64, data: &[u8], fin: bool) {
+    pub(crate) fn write(&mut self, id: u64, data: Bytes, fin: bool) {
         let Some(s) = self.streams.get_mut(&id) else {
             return;
         };
         if s.tx_fin {
             return;
         }
-        s.tx.extend(data);
+        s.tx.push(data);
         s.tx_fin = fin;
         if s.has_tx() && self.state == State::Established && !self.send_queue.contains(&id) {
             self.send_queue.push_back(id);
@@ -1291,7 +1357,7 @@ impl Conn {
             && hi >= s.tx_base
         {
             let n = (hi + 1 - s.tx_base) as usize;
-            s.tx.drain(..n.min(s.tx.len()));
+            s.tx.advance(n);
             s.tx_base = hi + 1;
             s.tx_acked.pop();
             self.events.push(Event::Writable(id));
@@ -1835,16 +1901,7 @@ impl Conn {
                 continue;
             }
             frame::put_stream_header(out, id, off, n, fin);
-            let from = (off - s.tx_base) as usize;
-            let (front, back) = s.tx.as_slices();
-            let (front, back) = if from >= front.len() {
-                (&back[from - front.len()..], &[][..])
-            } else {
-                (&front[from..], back)
-            };
-            let split = n.min(front.len());
-            out.extend_from_slice(&front[..split]);
-            out.extend_from_slice(&back[..n - split]);
+            s.tx.copy_to(out, (off - s.tx_base) as usize, n);
             if retx {
                 let first = &mut s.tx_lost[0];
                 first.0 += n as u64;
@@ -2195,7 +2252,7 @@ mod tests {
             c.confirmed = round % 2 == 0;
             let t0 = Instant::now();
             for _ in 0..4 {
-                let _ = c.open_bidi().map(|id| c.write(id, &rng.bytes(3000), true));
+                let _ = c.open_bidi().map(|id| c.write(id, rng.bytes(3000).into(), true));
             }
             for pn in 0..60u64 {
                 let mut payload = Vec::new();
@@ -2271,6 +2328,39 @@ mod tests {
         }
     }
 
+    /// The send queue against a flat model: random writes, acknowledged
+    /// prefixes and reads at random offsets agree byte for byte.
+    #[test]
+    fn send_queue_matches_model() {
+        let mut rng = Rng(0x7e57_9a11);
+        for _ in 0..200 {
+            let (mut q, mut model) = (TxQueue::default(), Vec::<u8>::new());
+            for _ in 0..40 {
+                match rng.below(3) {
+                    0 => {
+                        let b = rng.some(3000);
+                        model.extend_from_slice(&b);
+                        q.push(b.into());
+                    }
+                    1 => {
+                        let n = rng.below(model.len() as u64 + 2) as usize;
+                        q.advance(n);
+                        model.drain(..n.min(model.len()));
+                    }
+                    _ => {
+                        let from = rng.below(model.len() as u64 + 1) as usize;
+                        let n = rng.below((model.len() - from) as u64 + 1) as usize;
+                        let mut out = vec![7];
+                        q.copy_to(&mut out, from, n);
+                        assert_eq!(&out[1..], &model[from..from + n]);
+                    }
+                }
+                assert_eq!(q.len(), model.len());
+                assert_eq!(q.chunks.iter().map(Bytes::len).sum::<usize>(), model.len());
+            }
+        }
+    }
+
     /// Random overlapping segments against a byte-array model: same bytes
     /// out, never more held than the window, holes capped, and data that
     /// fills a hole is never refused.
@@ -2328,7 +2418,7 @@ mod tests {
         let (mut c, keys) = established();
         let mut pn = 0;
         let id = c.open_bidi().expect("stream");
-        c.write(id, b"GET", true);
+        c.write(id, Bytes::from_static(b"GET"), true);
         let mut f = Vec::new();
         frame::put_stream_header(&mut f, id, 0, 1000, false);
         f.extend([1u8; 1000]);
@@ -2370,7 +2460,7 @@ mod tests {
         let (mut c, keys) = established();
         let mut pn = 0;
         let id = c.open_bidi().expect("stream");
-        c.write(id, &vec![0u8; 50_000], false);
+        c.write(id, vec![0u8; 50_000].into(), false);
         let mut out = Vec::new();
         while c.poll_transmit(&mut out, Instant::now()) {}
         let mut f = Vec::new();
@@ -2468,7 +2558,7 @@ mod tests {
         c.rtt_sample(Duration::from_millis(5), Duration::MAX);
         c.peer.ack_delay_exponent = 20;
         let id = c.open_bidi().expect("stream");
-        c.write(id, b"x", true);
+        c.write(id, Bytes::from_static(b"x"), true);
         let mut out = Vec::new();
         while c.poll_transmit(&mut out, Instant::now()) {}
         let r = c.on_ack(Level::App, 0, (1 << 62) - 1, &[(0, 0)], Instant::now());
@@ -2487,7 +2577,7 @@ mod tests {
             let (probe, _) = c.mtu_probe.expect("outstanding");
             assert!(!c.poll_transmit(&mut out, Instant::now()), "one probe");
             let id = c.open_bidi().expect("stream");
-            c.write(id, &vec![1u8; 5000], true);
+            c.write(id, vec![1u8; 5000].into(), true);
             let mut sent = Vec::new();
             while c.poll_transmit(&mut out, Instant::now()) {
                 sent.push(out.len());
@@ -2502,9 +2592,9 @@ mod tests {
             c.recv(&mut d, Instant::now());
             assert!(c.closed.is_none(), "{:?}", c.closed);
             assert_eq!(c.mtu, if acked { PROBE_DATAGRAM } else { MAX_DATAGRAM }, "acked {acked}");
-            c.write(id, &[], true);
+            c.write(id, Bytes::new(), true);
             let id = c.open_bidi().expect("stream");
-            c.write(id, &vec![2u8; 5000], true);
+            c.write(id, vec![2u8; 5000].into(), true);
             while c.poll_transmit(&mut out, Instant::now()) {
                 assert!(out.len() <= c.mtu, "within the size in use");
             }

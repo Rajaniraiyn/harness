@@ -179,8 +179,9 @@ enum Sink {
 struct Req {
     /// QUIC stream, once opened.
     stream: Option<u64>,
-    /// Encoded HEADERS (+ DATA) frames not yet written.
-    request: Option<Vec<u8>>,
+    /// The HEADERS frame (+ the DATA frame's header) and the body, not
+    /// yet written: the body is the caller's buffer, queued without a copy.
+    request: Option<(Bytes, Option<Bytes>)>,
     head: HeadSlot,
     sink: Sink,
     frames: Frames,
@@ -351,15 +352,13 @@ impl H3Conn {
             req.body.as_ref().map(Bytes::len),
             req.decompress.then_some(ACCEPT_ENCODING),
         );
-        let body_len = req.body.as_ref().map_or(0, Bytes::len);
-        let mut frames = Vec::with_capacity(block.len() + body_len + 16);
-        put_varint(&mut frames, FRAME_HEADERS);
-        put_varint(&mut frames, block.len() as u64);
-        frames.extend_from_slice(&block);
+        let mut head = Vec::with_capacity(block.len() + 24);
+        put_varint(&mut head, FRAME_HEADERS);
+        put_varint(&mut head, block.len() as u64);
+        head.extend_from_slice(&block);
         if let Some(b) = &req.body {
-            put_varint(&mut frames, FRAME_DATA);
-            put_varint(&mut frames, b.len() as u64);
-            frames.extend_from_slice(b);
+            put_varint(&mut head, FRAME_DATA);
+            put_varint(&mut head, b.len() as u64);
         }
         let mut s = self.lock();
         if let Some(e) = &s.error {
@@ -380,7 +379,7 @@ impl H3Conn {
             rid,
             Req {
                 stream: None,
-                request: Some(frames),
+                request: Some((head.into(), req.body.clone())),
                 head: HeadSlot::Pending(None),
                 sink: Sink::Buffer(Vec::new()),
                 frames: Frames::default(),
@@ -418,7 +417,7 @@ impl H3Conn {
                 put_varint(&mut settings, MAX_FIELD_SECTION);
                 put_varint(&mut b, settings.len() as u64);
                 b.extend_from_slice(&settings);
-                s.conn.write(id, &b, false);
+                s.conn.write(id, b.into(), false);
                 s.control_open = true;
             }
         }
@@ -432,10 +431,13 @@ impl H3Conn {
             };
             s.queued.pop_front();
             let req = s.reqs.get_mut(&rid).expect("queued request");
-            let frames = req.request.take().unwrap_or_default();
+            let (head, body) = req.request.take().unwrap_or_default();
             req.stream = Some(id);
             s.by_stream.insert_new(id, rid);
-            s.conn.write(id, &frames, true);
+            s.conn.write(id, head, body.is_none());
+            if let Some(body) = body {
+                s.conn.write(id, body, true);
+            }
         }
     }
 
