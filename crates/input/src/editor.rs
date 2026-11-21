@@ -180,6 +180,8 @@ impl<H: Helper> Editor<H> {
     /// Waiting for keys is asynchronous: the OS reactor (epoll, kqueue/GCD,
     /// the Windows Thread Pool) wakes the task, so other tasks on the same
     /// runtime — a streaming reply, a timer — run while the user types.
+    /// Without a terminal ([`Editor::is_interactive`]) the plain line is read
+    /// with a blocking read on the polling thread instead.
     ///
     /// # Errors
     ///
