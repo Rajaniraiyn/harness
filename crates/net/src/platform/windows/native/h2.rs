@@ -655,12 +655,17 @@ impl Drop for StreamRef {
     }
 }
 
-/// Forget a finished stream.
+/// Forget a finished stream. A response may complete before the request
+/// body went out (RFC 9113 §8.1): what is left of it is cancelled, so the
+/// server does not wait for it.
 fn retire(s: &mut State, id: u32) {
-    if let Some(st) = s.streams.remove(id)
-        && st.counted
-    {
-        s.active = s.active.saturating_sub(1);
+    if let Some(st) = s.streams.remove(id) {
+        if st.counted {
+            s.active = s.active.saturating_sub(1);
+        }
+        if st.request.is_none() && st.body.is_some() {
+            s.reset(id, CANCEL);
+        }
     }
     if s.streams.is_empty() {
         s.idle_since = Instant::now();
@@ -771,11 +776,14 @@ impl State {
                     && st.flow.cancelled.load(Ordering::Acquire))
         });
         for id in cancelled {
-            let started = self.streams.get(id).is_some_and(|st| st.request.is_none());
-            if started && !self.streams.get(id).is_some_and(|st| st.remote_done) {
+            let Some(st) = self.streams.get_mut(id) else {
+                continue;
+            };
+            if st.request.is_none() && !st.remote_done {
+                st.body = None; // the reset ends the upload too
                 self.reset(id, CANCEL);
             }
-            if let Some(st) = self.streams.get_mut(id)
+            if let Some(st) = self.streams.get(id)
                 && let Sink::Attached { tx, .. } = &st.sink
             {
                 tx.fail(NetError::Cancelled);
@@ -1624,6 +1632,27 @@ mod tests {
             }
         }
         assert_eq!(overflow, Err(FLOW_CONTROL_ERROR));
+    }
+
+    /// A response complete while the request body is still held back by
+    /// the send window: the stream retires and the rest of the upload is
+    /// cancelled rather than left open on the server.
+    #[test]
+    fn early_response_cancels_the_rest_of_the_upload() {
+        let flow = Arc::new(Flow::default());
+        let h2 = H2Conn::new(crate::network::current());
+        let mut r = reader();
+        let mut req = get("https://a/");
+        req.method = http::Method::POST;
+        req.body = Some(Bytes::from(vec![0; 100_000]));
+        let stream = h2.open(&req, "a", &flow).expect("open");
+        written(&h2, 1);
+        feed(&h2, &mut r, (HEADERS, END_HEADERS | END_STREAM, 1), &[0x88]).expect("head");
+        assert!(matches!(poll_head(&stream), Poll::Ready(Ok(_))));
+        let (tx, _body) = crate::reactor::BodyStream::pair();
+        stream.attach(&tx, None);
+        assert!(was_reset(&h2, 1, CANCEL), "upload cancelled");
+        assert!(h2.lock().streams.is_empty() && h2.lock().active == 0);
     }
 
     /// A malformed response head (here a duplicate `:status`, a 101, an
