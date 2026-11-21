@@ -282,6 +282,101 @@ harness.exe `--features winsock`: 786,944 -> 912,896 bytes (909,312 on the
 rebased tip); `bcrypt.dll` is delay-loaded, and since 2026-11-21 so are
 `ws2_32`, `secur32` and `crypt32` (no socket or SChannel DLL at start).
 
+**Second round (2026-11-21, commits after 55d6114):** hardening, interop,
+performance. Paired against 55d6114, 7 runs (`bench/H3_RESULTS.md`, last
+h3 section; a slower machine state than the table above, so compare
+ratios):
+
+| | native-h3 before | native-h3 now | MsQuic | quinn |
+|---|---:|---:|---:|---:|
+| sequential, cycles/op | 227k | **151k** (-34%) | 225k | 173k |
+| sequential, p50 / p99 µs | 135 / 563 | 81 / **399** | 107 / 468 | **71** / 396 |
+| 64-way, cycles/op | 177k | **101k** (-43%) | 147k | 168k |
+| 64-way, context switches/op | 4.3 | **1.8** | 3.2 | 2.3 |
+| 64-way through 2% loss, cycles/op | wedged | **85k** | 113k | 130k |
+| 10 MB download, cycles/op | 54.5M | **49.7M** | 60.4M | 110M |
+| SSE stream, cycles/op | 385 | **300** | 354 | 537 |
+| handshake, cycles/op | 1.70M | 1.72M | 2.46M | 2.33M |
+| binary (`--features winsock`) | 909,312 B | 915,968 B | | |
+
+What changed, each measured alone (5 runs, previous commit as base):
+1-RTT ACKs follow RFC 9000 §13.2.1 (at once on a second eliciting
+packet, a gap, or while a stream is still arriving; a lone packet that
+ended a stream waits up to 20 ms and the next request carries the ACK):
+seq -18%; one flusher at a time, datagrams sent outside the connection
+lock (requests issued together share packets instead of one datagram,
+one AEAD and one syscall each): 64-way -45%, 64-way under loss -36%;
+UDP receive offload (`UDP_RECV_MAX_COALESCED_SIZE` + `WSARecvMsg`): 10 MB
+-14% cycles, 536 -> 642 MB/s; ACK processing in one merge pass and no
+bookkeeping of ACK-only packets (neutral on loopback, bounds a download's
+memory); DPLPMTUD with one probe to 1452 B (neutral here: downloads and
+small requests are sized by the server; live, Google / CloudFront / Caddy
+/ LiteSpeed adopt 1452, Cloudflare 1350 and Meta 1404 by their
+`max_udp_payload_size`). Size: the hardening cost ~13 KB, the reassembly
+buffer on a sorted `Vec` instead of a `BTreeMap` and the peer's uni
+streams in a `Vec` took 15.9 KB back.
+
+**Hardening.** Xorshift tests in the repo's style feed every parser
+random and mutated input (headers, varints, packet numbers, frames,
+transport parameters, QPACK, HTTP/3 frame streams, SETTINGS) and feed a
+connection authenticated packets of plausible-then-hostile frames; Kani
+proofs for varints, headers, packet numbers and frames sit beside the
+hpack / h1 / h2 ones (like those, not run from this host: Kani needs
+Linux / macOS and the module is Windows-only). Found and fixed: a stream
+range lost twice (PTO probes requeue without removing) and acknowledged
+through its other copy underflowed `off - tx_base` (debug panic, release
+out-of-bounds slice) — and a reset stream could retransmit a late-lost
+range from its cleared buffer; overlapping out-of-order segments were
+held in full (gigabytes inside a 1 MB window): segments are now disjoint,
+holes capped at 128, a frame that would open the 129th leaves its packet
+unacknowledged; QPACK capped the encoded section only (static references
+decoded to 76x): the decoded size is held to the announced limit;
+abandoned or reset streams never returned the bytes the peer sent after
+our cancel to MAX_DATA, so enough cancelled downloads stalled a
+connection: the receive half lingers, discarding and crediting, until the
+final size is known; a huge ACK delay before confirmation overflowed a
+`Duration` (panic); STOP_SENDING dropped the response (RFC 9114 §4.1.1:
+only the request body stops); RESET_STREAM resent after its stream was
+forgotten said final size 0. Added: final-size checks, frame-type /
+packet-type rules, empty packets, key update before confirmation, stream
+and data limits (2^60 / 2^62), duplicate / mis-sized transport
+parameters, the fixed bit, connection-ID lengths, a changed server SCID,
+packet numbers below the tracked ACK ranges, Version Negotiation that
+must echo our ID and not list v1, stateless reset detection (it used to
+take the 30 s idle timeout), NEW_CONNECTION_ID tracking with
+`retire_prior_to` (moves to a newer ID, sends RETIRE_CONNECTION_ID,
+CONNECTION_ID_LIMIT_ERROR past 2), and the HTTP/3 control-stream rules
+(SETTINGS first and once, critical streams, push frames, GOAWAY IDs).
+Amplification (3x before validation) binds the server; the client side of
+it, padding every Initial datagram to 1,200 B and the anti-deadlock
+probe, was already in place. Fable and Codex reviewed the hardening
+design: both pushed for honouring `retire_prior_to` rather than keeping
+the handshake ID, Fable for "refuse only frames that open a new hole"
+(so filling holes never stalls) and 128 rather than 64 holes, Codex for
+checking the reset token on any undecryptable datagram.
+
+**Interop** (`quic::live::interop_public_servers`, ignored by default):
+20 public servers pass a raw HTTP/3 GET — Cloudflare, Google, YouTube,
+Meta, Instagram, Bing, nginx, LiteSpeed, h2o, Fastly, Akamai, CloudFront,
+Amazon, Caddy and interop.seemann.io (quic-go), HAProxy, aioquic, ngtcp2,
+picoquic. Found: aioquic's flight made SChannel hold EncryptedExtensions
+back and hand the transport parameters out on a later 9-byte call, past
+a buffer sized from that call (`SEC_E_EXT_BUFFER_TOO_SMALL`): it is sized
+by all handshake input now. www.apple.com and www.microsoft.com (Akamai
+edges) answer SChannel's QUIC ClientHello with TLS `internal_error` and
+aws.amazon.com with `handshake_failure`; MsQuic on SChannel fails the same
+way, so it is the ClientHello SChannel builds, not our transport: those go
+to TCP at once (199 ms to a response). `live_winsock_http3_and_udp_fallback`
+checks the client end to end: h3 from real origins, a UDP path nobody
+answers on TCP within the 2 s budget once and penalized after (67 ms).
+
+**Rejected in this round:** receiving outside the lock too (64-way a
+little better, 10 MB +30% and handshake +12% context switches); pacing
+(requests and ACKs stay inside the initial window; Fable agreed); 0-RTT:
+SChannel's QUIC mode exposes no early or resumption secret, so there is no
+safe way to it from here (MsQuic offers 0-RTT only on its OpenSSL build).
+UDP send offload is not done: only uploads would gain.
+
 The TLS handshake rate is SChannel's (quinn with rustls resumes with 0-RTT;
 SChannel's QUIC mode has no 0-RTT).
 
@@ -295,15 +390,15 @@ stream ID (an off-by-one); sent requests now wait for their answer or reset,
 and only those at or above the ID without an answer retry when the
 connection ends.
 
-**Known gaps, in order:** packets fixed at 1,200 bytes (no DPLPMTUD); no UDP
-send / receive offload (USO / URO matter for bulk only); no pacing; no 0-RTT;
-no migration (one connected socket, zero-length connection ID); no ECN; we
-never initiate a key update (AES-GCM's 2^23-packet limit per phase is far
-beyond agent sessions); one connection per origin; +125 KB of code at
-opt-level 3 (inlining barriers measured: -1.5 KB). Interop beyond quinn
-(Cloudflare, Google, the quic-interop-runner cases) is the gate before this
-is HTTP/3 for real origins; until then any failed handshake falls back to
-TCP within the QUIC handshake budget and the core penalizes the origin.
+**Known gaps, in order:** SChannel's ClientHello is refused by some Akamai
+edges (TCP serves them); DPLPMTUD tries one size (1452) and no search
+above it; no UDP send offload (uploads); no 0-RTT (SChannel); no migration
+(one connected socket, zero-length connection ID); no ECN; we never
+initiate a key update (AES-GCM's 2^23-packet limit per phase is far beyond
+agent sessions); one connection per origin; ~132 KB of code at opt-level 3.
+A failed handshake still falls back to TCP within the QUIC handshake
+budget and the core penalizes the origin; the quic-interop-runner cases
+(resumption, key update, migration) are not run.
 
 **h2 vs h3 under loss is not measured yet, deliberately.** The loss front
 drops UDP only; its TCP relay copies bytes. Without admin rights there is no

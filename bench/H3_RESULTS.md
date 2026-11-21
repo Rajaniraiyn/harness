@@ -230,6 +230,73 @@ Same machine, 5 runs (median); `native-h2` cannot follow a rebinding (TCP cut
 after 1 MiB: expected failure). The table above is the 2026-11-18 run
 (WinHTTP's HTTP/3 then served the Winsock build too).
 
+## h3 — 2026-11-21 (later): `native-h3` after the hardening / interop / performance round
+
+| scenario | metric | native-h3 | native-h3 @55d6114 | msquic-h3 | quinn-h3 | winner |
+|---|---|---:|---:|---:|---:|---|
+| cold | main_ms | 14.30 | 10.15 | 21.41 | 52.34 | **ours ×1.50** |
+| seq | cswitch_op | 4.10 | 4.13 | 6.10 | 3.97 | quinn-h3 ×1.03 |
+| seq | cycles_op | 150558 | 226609 | 224740 | 172671 | **ours ×1.15** |
+| seq | ops_s | 9492 | 5549 | 7636 | 9995 | quinn-h3 ×1.05 |
+| seq | p50_lat_us | 81.00 | 135 | 107 | 71.00 | quinn-h3 ×1.14 |
+| seq | p99_lat_us | 399 | 563 | 468 | 396 | tie |
+| seq | private_kb | 1308 | 1276 | 2352 | 1508 | **ours ×1.15** |
+| seq | threads | 8.00 | 8.00 | 36.00 | 20.00 | **ours ×2.50** |
+| conc | cswitch_op | 1.76 | 4.31 | 3.19 | 2.28 | **ours ×1.30** |
+| conc | cycles_op | 101324 | 177412 | 146592 | 168098 | **ours ×1.45** |
+| conc | ops_s | 34804 | 33739 | 35019 | 29935 | tie |
+| conc | private_kb | 11100 | 11620 | 7304 | 2768 | quinn-h3 ×4.01 |
+| conc | settled_private_kb | 3448 | 3464 | 3964 | 1960 | quinn-h3 ×1.76 |
+| conc | threads | 22.00 | 24.00 | 36.00 | 20.00 | quinn-h3 ×1.10 |
+| big | cswitch_op | 958 | 684 | 791 | 1194 | msquic-h3 ×1.21 |
+| big | cycles_op | 49672116 | 54541889 | 60403269 | 109784616 | **ours ×1.22** |
+| big | mb_s | 356 | 403 | 391 | 346 | msquic-h3 ×1.10 |
+| big | ops_s | 33.97 | 38.40 | 37.33 | 33.04 | msquic-h3 ×1.10 |
+| big | private_kb | 2692 | 3564 | 3632 | 5592 | **ours ×1.35** |
+| big | threads | 8.00 | 8.00 | 36.00 | 20.00 | **ours ×2.50** |
+| sse | cswitch_op | 0.00 | 0.00 | 0.00 | 0.01 | msquic-h3 ×1.35 |
+| sse | cycles_op | 300 | 385 | 354 | 537 | **ours ×1.18** |
+| sse | ops_s | 9498300 | 6217011 | 6143601 | 8410287 | **ours ×1.13** |
+| sse | private_kb | 1360 | 1924 | 2564 | 3584 | **ours ×1.89** |
+| sse | threads | 7.00 | 7.00 | 36.00 | 20.00 | **ours ×2.86** |
+| handshake | cswitch_op | 21.98 | 22.36 | 33.51 | 17.82 | quinn-h3 ×1.23 |
+| handshake | cycles_op | 1719851 | 1697997 | 2457221 | 2332821 | **ours ×1.36** |
+| handshake | ops_s | 412 | 409 | 386 | 910 | quinn-h3 ×2.21 |
+| handshake | p50_lat_us | 2343 | 2333 | 2386 | 985 | quinn-h3 ×2.38 |
+| handshake | p99_lat_us | 3612 | 4086 | 6830 | 4143 | **ours ×1.15** |
+| handshake | private_kb | 1320 | 1280 | 17568 | 7848 | **ours ×5.95** |
+| handshake | threads | 9.00 | 9.00 | 36.00 | 19.00 | **ours ×2.11** |
+| loss_conc | cswitch_op | 1.38 | – | 2.61 | 1.75 | **ours ×1.27** |
+| loss_conc | cycles_op | 85410 | – | 112572 | 129754 | **ours ×1.32** |
+| loss_conc | ops_s | 28225 | – | 37702 | 26868 | msquic-h3 ×1.34 |
+| loss_conc | private_kb | 11200 | – | 8412 | 2816 | quinn-h3 ×3.98 |
+| loss_conc | settled_private_kb | 6268 | – | 4704 | 2004 | quinn-h3 ×3.13 |
+| loss_conc | threads | 22.00 | – | 36.00 | 20.00 | quinn-h3 ×1.10 |
+| loss_big | cswitch_op | 13276 | 13425 | 10761 | 6782 | quinn-h3 ×1.96 |
+| loss_big | cycles_op | 387460193 | 370044724 | 413063430 | 433391660 | **ours ×1.07** |
+| loss_big | mb_s | 29.70 | 33.38 | 26.84 | 35.77 | quinn-h3 ×1.20 |
+| loss_big | ops_s | 2.83 | 3.18 | 2.56 | 3.41 | quinn-h3 ×1.20 |
+| loss_big | private_kb | 3156 | 2632 | 3164 | 1868 | quinn-h3 ×1.69 |
+| loss_big | threads | 8.00 | 8.00 | 36.00 | 19.00 | **ours ×2.38** |
+| rebind_big | cswitch_op | 13323 | 13652 | 13579 | 9902 | quinn-h3 ×1.35 |
+| rebind_big | cycles_op | 352057692 | 375785753 | 397224551 | 430188475 | **ours ×1.13** |
+| rebind_big | mb_s | 50.23 | 46.00 | 32.47 | 43.48 | **ours ×1.16** |
+| rebind_big | ops_s | 4.79 | 4.39 | 3.10 | 4.15 | **ours ×1.16** |
+| rebind_big | private_kb | 2552 | 2668 | 3332 | 2236 | quinn-h3 ×1.14 |
+| rebind_big | threads | 8.00 | 8.00 | 36.00 | 20.00 | **ours ×2.50** |
+
+Commit 6d3f821 against the previous native build (55d6114, `@55d6114`),
+paired and interleaved, 7 runs (median), MsQuic and quinn in the same run.
+This run's machine was slower than the table above (MsQuic seq 225k vs 178k
+cycles/op): compare within the table. `@55d6114` has no `loss_conc` row:
+it wedged (120 s child timeout; reproduced alone in 2 of 16 runs, the new
+build in 0 of 34). Per-change pairs (5 runs each, previous commit as base):
+delayed ACK for a stream-ending packet: seq 129k -> 106k cycles/op; one
+flusher sending outside the lock: 64-way 177k -> 97k, 2% loss 64-way 142k ->
+92k; URO: 10 MB cycles/op -14%, 536 -> 642 MB/s. `big` is noisy in this
+run (± on mb_s); its context switches/op rose (684 -> 958) while
+cycles/op fell 9%.
+
 ## startup & size
 
 | system | binary | startup_ms (noop, median of 20) | size_kb |

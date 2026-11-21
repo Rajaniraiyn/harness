@@ -113,6 +113,12 @@ threads, tail latency).
 | Rejected: undeclared (SSE) bodies read direct with `ReadDataEx` (8 KiB) | SSE / TLS SSE inside drift (8 paired runs); would hold a buffer on every quiet stream | — |
 | Rejected: no transfer deadline timers at all (probe) | seq / conc cycles unchanged: timers are not the WinHTTP overhead | — |
 | Winsock: own QUIC + HTTP/3 instead of WinHTTP's (DECISIONS.md §7) | h3 seq 316k -> 134k cycles/op, 64-way 668k -> 201k, 16.5k -> 31.0k req/s, threads 72 -> 23, first request 29.6 -> 7.9 ms; +125 KB | `native/quic/` |
+| Winsock QUIC: 1-RTT ACK waits (≤ 20 ms) only for a lone in-order packet that ended a stream; the next request carries it (RFC 9000 §13.2.1) | h3 seq 129k -> 106k cycles/op (-18%), p50 71 -> 62 µs, p99 389 -> 298 µs; 64-way -6% | `quic/conn.rs` (`05bd84c`) |
+| Winsock QUIC: one flusher at a time, datagrams sent outside the connection lock (concurrent requests share packets) | h3 64-way 177k -> 97k cycles/op, context switches/op 4.1 -> 1.8; 2% loss 64-way 142k -> 92k | `quic/h3.rs` (`60a9df5`) |
+| Winsock QUIC: UDP receive offload (`UDP_RECV_MAX_COALESCED_SIZE`, `WSARecvMsg`) | 10 MB download -14% cycles/op, 536 -> 642 MB/s; rest within drift | `quic/udp.rs` (`4c429d0`) |
+| Winsock QUIC: reassembly on a sorted `Vec` (≤ 128 holes), peer uni streams in a `Vec`, SETTINGS without a sort | -15.9 KB (`BTreeMap<u64, Vec<u8>>` and `quicksort<u64>` code gone) | `quic/conn.rs`, `quic/h3.rs` (`602be9a`, `6d3f821`) |
+| Rejected: QUIC receive outside the connection lock too (arena of datagrams, then one locked pass) | 64-way a little better than sending-only (83k vs 97k), but 10 MB +30% and handshake +12% context switches/op | — |
+| Rejected: QUIC pacing; 0-RTT | requests and ACKs stay in the initial window; SChannel's QUIC mode has no early secrets | — |
 | Rejected: WinHTTP HTTP/3 session options (`MAX_CONNS_PER_SERVER` 1 / 4, `DISABLE_STREAM_QUEUE`, `FIRST_AVAILABLE_CONNECTION`) | always 64 QUIC connections for 64 concurrent requests; cycles inside drift | — |
 | Rejected: run the task a WinHTTP callback wakes inline in the callback (`rt` worker turn on the WinHTTP thread) | seq h1 / h2 / h3 +0.8% / -1.7% / +3% cycles, context switches/op unchanged (2 / 5 / 4): the sequential consumer is a `block_on` thread, which no callback can run; 64-way mixed (h2 -8%, h3 +15%); and a task blocking there would stall WinHTTP's I/O thread | — |
 
