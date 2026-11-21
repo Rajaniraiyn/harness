@@ -138,7 +138,7 @@ impl Handshake {
             )
         };
         if s != SEC_E_OK {
-            return Err(NetError::os(s, "AcquireCredentialsHandleW"));
+            return Err(NetError::backend("SSPI", i64::from(s), "AcquireCredentialsHandleW"));
         }
         Ok(Self {
             scheme,
