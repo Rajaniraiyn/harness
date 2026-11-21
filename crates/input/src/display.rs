@@ -85,35 +85,39 @@ pub(crate) fn strip_escapes(s: &str) -> std::borrow::Cow<'_, str> {
 /// Byte index of the grapheme before `cur` (or 0).
 #[inline]
 pub(crate) fn prev_grapheme(s: &str, cur: usize) -> usize {
-    if cur == 0 {
-        return 0;
-    }
-    let prefix = &s[..cur];
-    if prefix.is_ascii() {
-        // Extended graphemes: only `\r\n` is multi-byte in ASCII.
-        let b = s.as_bytes();
-        if cur >= 2 && b[cur - 1] == b'\n' && b[cur - 2] == b'\r' {
-            return cur - 2;
+    let b = s.as_bytes();
+    // Two ASCII bytes before `cur`: no ASCII character extends a cluster or
+    // is a Prepend, so only `\r\n` joins. Decided from the neighbours, not
+    // the whole prefix: word motion steps this per character.
+    match cur {
+        0 => 0,
+        1 if b[0].is_ascii() => 0,
+        _ if b[cur - 1].is_ascii() && b[cur - 2].is_ascii() => {
+            if b[cur - 2] == b'\r' && b[cur - 1] == b'\n' {
+                cur - 2
+            } else {
+                cur - 1
+            }
         }
-        return cur - 1;
+        _ => grapheme::prev_boundary(s, cur),
     }
-    grapheme::prev_boundary(prefix, cur)
 }
 
 /// Byte index after the grapheme at `cur` (or `s.len()`).
 #[inline]
 pub(crate) fn next_grapheme(s: &str, cur: usize) -> usize {
+    let b = s.as_bytes();
     if cur >= s.len() {
         return s.len();
     }
-    // Whole-string check: a leading ASCII byte may still start a cluster with a
-    // following combining mark.
-    if s.is_ascii() {
-        let b = s.as_bytes();
-        if b[cur] == b'\r' && b.get(cur + 1) == Some(&b'\n') {
-            return cur + 2;
-        }
-        return cur + 1;
+    // An ASCII byte followed by another (or the end) is a cluster of its
+    // own, but for `\r\n`; a following non-ASCII mark may extend it.
+    if b[cur].is_ascii() && b.get(cur + 1).is_none_or(u8::is_ascii) {
+        return if b[cur] == b'\r' && b.get(cur + 1) == Some(&b'\n') {
+            cur + 2
+        } else {
+            cur + 1
+        };
     }
     cur + grapheme::next_boundary(&s[cur..], 0)
 }
@@ -192,6 +196,45 @@ mod tests {
         // Inside the wide emoji → snaps to its start.
         assert_eq!(col_to_offset(s, 2), 1);
         assert_eq!(col_to_offset(s, 3), after_emoji);
+    }
+
+    /// The neighbour-only fast paths agree with the full segmentation at
+    /// every boundary of mixed text.
+    #[test]
+    fn steps_match_full_segmentation() {
+        for s in [
+            "a\r\nb",
+            "ab\u{301}c",
+            "\u{600}a\r\n",
+            "e\u{301}\r\n\u{1F1E6}\u{1F1E8}x",
+            "x\u{200d}y",
+        ] {
+            let bounds: Vec<usize> = grapheme::indices(s)
+                .map(|(i, _)| i)
+                .chain([s.len()])
+                .collect();
+            for w in bounds.windows(2) {
+                assert_eq!(next_grapheme(s, w[0]), w[1], "next at {} in {s:?}", w[0]);
+                assert_eq!(prev_grapheme(s, w[1]), w[0], "prev at {} in {s:?}", w[1]);
+            }
+        }
+    }
+
+    /// Steps over a long ASCII line touch only their neighbours (each step
+    /// used to check the whole string: seconds for this).
+    #[test]
+    fn long_ascii_steps_are_local() {
+        let s = "x".repeat(1 << 20);
+        let (mut at, mut steps) = (s.len(), 0);
+        while at > 0 {
+            at = prev_grapheme(&s, at);
+            steps += 1;
+        }
+        while at < s.len() {
+            at = next_grapheme(&s, at);
+            steps += 1;
+        }
+        assert_eq!(steps, 2 << 20);
     }
 
     #[test]
