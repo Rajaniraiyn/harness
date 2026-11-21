@@ -18,10 +18,12 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{CStr, CString, c_char, c_int, c_long, c_short, c_uint, c_void};
+use std::future::poll_fn;
 use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::task::{Context, Poll};
 use std::thread::{self, JoinHandle};
 
 use bytes::{Bytes, BytesMut};
@@ -843,7 +845,80 @@ enum Cmd {
 
 enum WsOp {
     Send(Bytes, c_uint, oneshot::Sender<()>),
-    Recv(oneshot::Sender<WsMessage>),
+    /// A receive or close waits on the [`Inbox`]: read on.
+    Want,
+}
+
+/// A socket's received messages, shared by the reactor (which reads only
+/// while someone waits and nothing is ready) and the `recv` / `close`
+/// futures. A message read for a future that is then dropped stays here
+/// for the next one: cancelling a receive never loses a message.
+#[derive(Default)]
+struct Inbox(Mutex<InboxState>);
+
+#[derive(Default)]
+struct InboxState {
+    ready: VecDeque<WsMessage>,
+    /// No message follows the ready ones (after the peer's close: closed).
+    end: Option<NetError>,
+    /// The peer's close arrived.
+    peer_closed: bool,
+    /// `close()` waits for the peer's close: read on, dropping data.
+    closing: bool,
+    /// A [`WsOp::Want`] is posted and the reactor has not looked since.
+    asked: bool,
+    waiters: crate::util::Waiters,
+}
+
+impl Inbox {
+    fn state(&self) -> MutexGuard<'_, InboxState> {
+        crate::util::lock(&self.0)
+    }
+
+    /// Reactor: should it read on?
+    fn wants(&self) -> bool {
+        let mut s = self.state();
+        s.asked = false;
+        s.end.is_none() && (s.closing || (s.ready.is_empty() && !s.waiters.is_empty()))
+    }
+
+    /// Reactor: a message for the waiters (data after our close is dropped).
+    fn push(&self, msg: WsMessage) {
+        let waiters = {
+            let mut s = self.state();
+            let close = matches!(msg, WsMessage::Close(_));
+            if s.closing && !close {
+                return;
+            }
+            if close {
+                s.peer_closed = true;
+                s.end.get_or_insert_with(crate::ws::closed);
+            }
+            s.ready.push_back(msg);
+            s.waiters.take()
+        };
+        waiters.wake();
+    }
+
+    /// Reactor: the socket failed; nothing more arrives.
+    fn end(&self, err: NetError) {
+        let waiters = {
+            let mut s = self.state();
+            s.end.get_or_insert(err);
+            s.waiters.take()
+        };
+        waiters.wake();
+    }
+
+}
+
+impl InboxState {
+    /// Park `slot`'s future; `true` = ask the reactor to read (once per
+    /// wait, not per poll).
+    fn park(&mut self, cx: &Context<'_>, slot: &mut crate::util::Slot) -> bool {
+        self.waiters.join(cx, slot);
+        !std::mem::replace(&mut self.asked, true)
+    }
 }
 
 /// [`BodyControl`] for curl transfers: only posts commands to the reactor.
@@ -1220,7 +1295,7 @@ enum WsState {
 struct WsOpen {
     sock: Socket,
     sendq: VecDeque<(Bytes, c_uint, usize, oneshot::Sender<()>)>,
-    recvq: VecDeque<oneshot::Sender<WsMessage>>,
+    inbox: Arc<Inbox>,
     /// Reassembly of a fragmented data message and of a split control frame.
     data: BytesMut,
     data_flags: c_uint,
@@ -1240,12 +1315,12 @@ struct WsOpen {
 const WS_BUF: usize = 16 * 1024;
 
 impl WsOpen {
-    fn new(sock: Socket, max_message: usize) -> Self {
+    fn new(sock: Socket, max_message: usize, inbox: Arc<Inbox>) -> Self {
         Self {
             sock,
             max_message,
             sendq: VecDeque::new(),
-            recvq: VecDeque::new(),
+            inbox,
             data: BytesMut::new(),
             data_flags: 0,
             ctrl: BytesMut::new(),
@@ -1260,9 +1335,7 @@ impl WsOpen {
     /// Operations fail with `err` from now on; frames already queued (a
     /// close among them) still flush.
     fn fail(&mut self, err: NetError) {
-        for reply in self.recvq.drain(..) {
-            reply.complete(Err(err.clone()));
-        }
+        self.inbox.end(err.clone());
         self.dead.get_or_insert(err);
     }
 
@@ -1332,12 +1405,12 @@ impl WsOpen {
         }
     }
 
-    /// Answer queued receives (none once failed).
+    /// Read while the inbox wants a message (none once failed).
     fn receive(&mut self, easy: &Easy, recv: WsRecv) {
-        if !self.recvq.is_empty() && self.buf.is_empty() {
-            self.buf = vec![0; WS_BUF];
-        }
-        while !self.recvq.is_empty() && !self.peer_closed {
+        while !self.peer_closed && self.inbox.wants() {
+            if self.buf.is_empty() {
+                self.buf = vec![0; WS_BUF];
+            }
             let mut n = 0usize;
             let mut meta: *const WsFrame = ptr::null();
             // SAFETY: `buf` is writable for its length; curl fills `n` / `meta`.
@@ -1384,7 +1457,9 @@ impl WsOpen {
                     continue;
                 }
                 let payload = self.ctrl.split().freeze();
-                let msg = if flags & CURLWS_CLOSE != 0 {
+                // curl answers pings itself, as every other OS stack does:
+                // only the close is a message.
+                if flags & CURLWS_CLOSE != 0 {
                     let close = match crate::ws::parse_close(&payload) {
                         Ok(close) => close,
                         Err(e) => return self.kill(e),
@@ -1394,17 +1469,7 @@ impl WsOpen {
                     self.queue_close(close.as_ref().map_or_else(Bytes::new, |(code, _)| {
                         Bytes::copy_from_slice(&code.to_be_bytes())
                     }));
-                    WsMessage::Close(close)
-                } else if flags & CURLWS_PING != 0 {
-                    WsMessage::Ping(payload)
-                } else {
-                    WsMessage::Pong(payload)
-                };
-                self.deliver(msg);
-                if self.peer_closed {
-                    for reply in self.recvq.drain(..) {
-                        reply.complete(Err(crate::ws::closed()));
-                    }
+                    self.inbox.push(WsMessage::Close(close));
                 }
                 continue;
             }
@@ -1429,15 +1494,9 @@ impl WsOpen {
                 WsMessage::Binary(payload)
             };
             match crate::ws::received(msg) {
-                Ok(msg) => self.deliver(msg),
+                Ok(msg) => self.inbox.push(msg),
                 Err(e) => return self.kill(e),
             }
-        }
-    }
-
-    fn deliver(&mut self, msg: WsMessage) {
-        if let Some(reply) = self.recvq.pop_front() {
-            reply.complete(Ok(msg));
         }
     }
 }
@@ -1561,7 +1620,6 @@ impl Reactor {
                 )
             };
         }
-        self.shutdown();
     }
 
     /// Commands, then everything curl has ready.
@@ -1648,16 +1706,14 @@ impl Reactor {
         });
         let Some(o) = open else {
             let err = NetError::Protocol("websocket not open".into());
-            match op {
-                WsOp::Send(.., reply) => reply.complete(Err(err)),
-                WsOp::Recv(reply) => reply.complete(Err(err)),
+            if let WsOp::Send(.., reply) = op {
+                reply.complete(Err(err));
             }
             return;
         };
         if let Some(err) = o.dead.clone() {
-            match op {
-                WsOp::Send(.., reply) => reply.complete(Err(err)),
-                WsOp::Recv(reply) => reply.complete(Err(err)),
+            if let WsOp::Send(.., reply) = op {
+                reply.complete(Err(err));
             }
             return;
         }
@@ -1672,8 +1728,8 @@ impl Reactor {
                 }
                 o.sendq.push_back((buf, flags, 0, reply));
             }
-            WsOp::Recv(reply) if o.peer_closed => reply.complete(Err(crate::ws::closed())),
-            WsOp::Recv(reply) => o.recvq.push_back(reply),
+            // The turn's `service_ws` reads for it.
+            WsOp::Want => {}
         }
     }
 
@@ -1786,14 +1842,16 @@ impl Reactor {
         match outcome {
             Ok(sock) => {
                 let id = ws.id;
+                let inbox = Arc::new(Inbox::default());
+                let open = WsOpen::new(sock, max_message, Arc::clone(&inbox));
                 self.ws.insert(
                     id,
                     Ws {
-                        state: WsState::Open(Box::new(WsOpen::new(sock, max_message))),
+                        state: WsState::Open(Box::new(open)),
                         ..ws
                     },
                 );
-                reply.complete(Ok(PlatformWebSocket { id, handle }));
+                reply.complete(Ok(PlatformWebSocket { id, handle, inbox }));
             }
             Err(e) => {
                 self.remove(ws.easy.raw());
@@ -1815,12 +1873,17 @@ impl Reactor {
             }
         }
     }
+}
 
-    fn shutdown(&mut self) {
+/// The reactor owns the multi and the shares: they are freed when it
+/// ends, and also when its thread never started (a failed spawn drops the
+/// reactor unrun).
+impl Drop for Reactor {
+    fn drop(&mut self) {
         // Stop cross-thread wakeups before the multi is freed.
         *self.handle.wake() = None;
         for (_, mut tb) in self.http.drain() {
-            // SAFETY: reactor thread, outside callbacks.
+            // SAFETY: the sole owner (its thread, or unrun), outside callbacks.
             let easy = unsafe { tb.get() }.easy.raw();
             // SAFETY: valid easy + multi.
             let _ = unsafe { (self.api.multi_remove)(self.multi, easy) };
@@ -2164,6 +2227,7 @@ impl Drop for PlatformClient {
 pub(crate) struct PlatformWebSocket {
     id: usize,
     handle: Arc<Handle>,
+    inbox: Arc<Inbox>,
 }
 
 impl std::fmt::Debug for PlatformWebSocket {
@@ -2195,24 +2259,92 @@ impl PlatformWebSocket {
         self.op_send(buf, flags).await
     }
 
+    /// Next data or close message. Cancel-safe: a message read for this
+    /// future stays in the inbox if it is dropped.
     pub(crate) async fn recv(&self) -> Result<WsMessage, NetError> {
-        let (tx, rx) = oneshot::channel();
-        self.handle.post(Cmd::Ws(self.id, WsOp::Recv(tx)))?;
-        rx.await
+        let mut reg = Parked::new(&self.inbox);
+        poll_fn(|cx| {
+            let ask = {
+                let mut s = self.inbox.state();
+                if let Some(msg) = s.ready.pop_front() {
+                    return Poll::Ready(Ok(msg));
+                }
+                if let Some(err) = &s.end {
+                    return Poll::Ready(Err(err.clone()));
+                }
+                s.park(cx, &mut reg.slot)
+            };
+            if ask {
+                self.want()?;
+            }
+            Poll::Pending
+        })
+        .await
     }
 
+    /// Close handshake: our close frame, then the peer's, within
+    /// [`crate::ws::CLOSE_TIMEOUT`] for all of it (then the connection is
+    /// dropped with the socket). Messages that arrive meanwhile are
+    /// dropped; ones received before stay for `recv`.
     pub(crate) async fn close(&self, code: u16, reason: &str) -> Result<(), NetError> {
         let mut payload = Vec::with_capacity(2 + reason.len());
         payload.extend_from_slice(&code.to_be_bytes());
         payload.extend_from_slice(reason.as_bytes());
-        // Bounded like every backend's close; the socket is dropped with
-        // the connection afterwards.
-        rt::timeout(
-            crate::ws::CLOSE_TIMEOUT,
-            self.op_send(Bytes::from(payload), CURLWS_CLOSE),
-        )
-        .await
-        .unwrap_or_else(|_| Err(NetError::timeout(TimeoutPhase::Total)))
+        let handshake = async {
+            self.op_send(Bytes::from(payload), CURLWS_CLOSE).await?;
+            let mut reg = Parked::new(&self.inbox);
+            poll_fn(|cx| {
+                let ask = {
+                    let mut s = self.inbox.state();
+                    if s.peer_closed {
+                        return Poll::Ready(Ok(()));
+                    }
+                    if let Some(err) = &s.end {
+                        return Poll::Ready(Err(err.clone()));
+                    }
+                    s.closing = true;
+                    s.park(cx, &mut reg.slot)
+                };
+                if ask {
+                    self.want()?;
+                }
+                Poll::Pending
+            })
+            .await
+        };
+        rt::timeout(crate::ws::CLOSE_TIMEOUT, handshake)
+            .await
+            .unwrap_or_else(|_| Err(NetError::timeout(TimeoutPhase::Total)))
+    }
+
+    /// Parked on the inbox: wake the reactor to read.
+    fn want(&self) -> Result<(), NetError> {
+        self.handle.post(Cmd::Ws(self.id, WsOp::Want))
+    }
+}
+
+/// A `recv` / `close` future's waiter entry; it leaves when the future is
+/// dropped, so a stale waiter keeps no read going and a sibling future of
+/// the same task keeps its own.
+struct Parked<'a> {
+    inbox: &'a Inbox,
+    slot: crate::util::Slot,
+}
+
+impl<'a> Parked<'a> {
+    fn new(inbox: &'a Inbox) -> Self {
+        Self {
+            inbox,
+            slot: crate::util::Slot::default(),
+        }
+    }
+}
+
+impl Drop for Parked<'_> {
+    fn drop(&mut self) {
+        if self.slot.joined() {
+            self.inbox.state().waiters.leave(&mut self.slot);
+        }
     }
 }
 
@@ -2352,6 +2484,36 @@ mod tests {
         let long = format!("x: {}\r\n", "v".repeat(8 * 1024));
         let lines = (0..64).position(|_| header(&mut t, long.as_bytes()).is_err());
         assert_eq!(lines, Some(MAX_HEAD_BYTES / long.len()));
+    }
+
+    /// A message read for a receive that was then cancelled waits for the
+    /// next one; the reactor reads only while someone waits and nothing is
+    /// ready, or a close waits for the peer's frame.
+    #[test]
+    fn inbox_keeps_messages_across_cancelled_receives() {
+        let inbox = Inbox::default();
+        let cx = Context::from_waker(std::task::Waker::noop());
+        assert!(!inbox.wants(), "nobody waits");
+        let mut slot = crate::util::Slot::default();
+        assert!(inbox.state().park(&cx, &mut slot), "the first park asks");
+        let mut again = crate::util::Slot::default();
+        assert!(!inbox.state().park(&cx, &mut again), "one ask per wait");
+        assert!(inbox.wants());
+        inbox.push(WsMessage::Binary(Bytes::from_static(b"m")));
+        assert!(!inbox.wants(), "ready: no more reads");
+        // Both receives are cancelled before polling again.
+        inbox.state().waiters.leave(&mut slot);
+        inbox.state().waiters.leave(&mut again);
+        let msg = inbox.state().ready.pop_front();
+        assert_eq!(msg, Some(WsMessage::Binary(Bytes::from_static(b"m"))));
+        // Closing reads on and drops data; the peer's close ends it.
+        inbox.state().closing = true;
+        assert!(inbox.wants());
+        inbox.push(WsMessage::Text(Bytes::from_static(b"late")));
+        inbox.push(WsMessage::Close(None));
+        let s = inbox.state();
+        assert!(s.peer_closed && s.end.is_some());
+        assert_eq!(s.ready.len(), 1, "only the close");
     }
 
     #[test]

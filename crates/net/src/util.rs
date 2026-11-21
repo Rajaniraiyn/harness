@@ -230,7 +230,7 @@ pub(crate) mod oneshot {
 /// ([`Self::join`] / [`Self::leave`]): one entry per slot, so two futures
 /// of one task (one waker) each own an entry, and dropping one never
 /// unregisters the other.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 #[derive(Default)]
 pub(crate) struct Waiters {
     first: Option<std::task::Waker>,
@@ -241,11 +241,11 @@ pub(crate) struct Waiters {
 }
 
 /// A future's entry in a [`Waiters`] list ([`Waiters::join`]).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 #[derive(Debug, Default)]
 pub(crate) struct Slot(Option<(std::task::Waker, u64)>);
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 impl Slot {
     /// Joined some list once (its entry may have been taken since).
     #[cfg(not(feature = "winsock-transport"))]
@@ -261,7 +261,7 @@ impl Slot {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 impl Waiters {
     /// None (usable in a `static`).
     #[cfg(feature = "winsock-transport")]
@@ -275,6 +275,7 @@ impl Waiters {
 
     /// Wake `cx`'s task at the next [`Self::take`] (once, however often it
     /// registers).
+    #[cfg(windows)]
     pub(crate) fn register(&mut self, cx: &std::task::Context<'_>) {
         let w = cx.waker();
         match &self.first {
@@ -439,7 +440,7 @@ mod tests {
         assert_eq!(parse_status_line(b"Content-Type: x"), None);
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     mod waiters {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicUsize, Ordering};
