@@ -126,17 +126,29 @@ pub(crate) struct PlatformClient {
 /// `WinHTTP` client: options + the lazily opened session.
 #[derive(Debug)]
 pub(super) struct WinHttp {
-    /// `WinHttpOpen` deferred until the first `start` / `connect_ws`.
-    session: OnceLock<Result<Arc<Session>, NetError>>,
+    /// `WinHttpOpen` deferred until the first `start` / `connect_ws`. A
+    /// failure is not kept: the next request tries again.
+    session: OnceLock<Arc<Session>>,
+    /// Its proxy configuration, validated when the client is created.
+    access: Access,
     options: Arc<ClientOptions>,
 }
 
+/// `WinHttpOpen`'s access type, named proxy list and bypass list.
+#[derive(Debug)]
+struct Access {
+    kind: u32,
+    proxy: Option<Vec<u16>>,
+    bypass: Option<Vec<u16>>,
+}
+
 impl PlatformClient {
-    /// Cheap: the OS session opens on first use.
-    #[expect(clippy::unnecessary_wraps, reason = "uniform backend constructor")]
+    /// Cheap: the OS session opens on first use; options that cannot work
+    /// fail here.
     pub(crate) fn new(options: Arc<ClientOptions>) -> Result<Self, NetError> {
         let winhttp = WinHttp {
             session: OnceLock::new(),
+            access: access(&options)?,
             options,
         };
         #[cfg(feature = "winsock-transport")]
@@ -176,10 +188,12 @@ impl PlatformClient {
 
 impl WinHttp {
     fn session(&self) -> Result<&Arc<Session>, NetError> {
-        self.session
-            .get_or_init(|| open_session(&self.options).map(Arc::new))
-            .as_ref()
-            .map_err(Clone::clone)
+        if let Some(session) = self.session.get() {
+            return Ok(session);
+        }
+        let session = Arc::new(open_session(&self.options, &self.access)?);
+        // A racing first request's session, if it won, is the one kept.
+        Ok(self.session.get_or_init(|| session))
     }
 
     /// Hand the request to `WinHTTP`; head and body arrive through `body`.
@@ -219,42 +233,69 @@ fn cost(hint: ffi::ConnectivityHint) -> NetworkAccess {
     }
 }
 
-fn open_session(options: &ClientOptions) -> Result<Session, NetError> {
-    // The native stack routes custom and no-proxy itself and opens a session
-    // only to resolve the system proxy.
-    #[cfg(feature = "winsock-transport")]
-    let (access, proxy, bypass) = (wh::WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, None, None);
-    #[cfg(not(feature = "winsock-transport"))]
-    let (access, proxy, bypass) = match &options.proxy {
-        ProxyOptions::Custom(c) => {
-            // WinHTTP speaks plaintext HTTP to a named proxy.
-            super::require_plaintext_proxy(&options.proxy, "https:// proxies on WinHTTP")?;
-            let list = match (&c.http, &c.https) {
-                (Some(h), Some(s)) if h != s => format!("http={h};https={s}"),
-                (Some(p), _) | (None, Some(p)) => p.to_string(),
-                (None, None) => {
-                    return Err(NetError::Invalid("custom proxy needs http or https".into()));
-                }
-            };
-            let bypass = (!c.bypass.is_empty()).then(|| ffi::wide(&c.bypass.join(";")));
-            (
-                wh::WINHTTP_ACCESS_TYPE_NAMED_PROXY,
-                Some(ffi::wide(&list)),
-                bypass,
-            )
-        }
-        ProxyOptions::None => (wh::WINHTTP_ACCESS_TYPE_NO_PROXY, None, None),
-        _ => (wh::WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, None, None),
+/// The session's proxy configuration for `options`.
+#[cfg(feature = "winsock-transport")]
+#[expect(clippy::unnecessary_wraps, reason = "one signature for both stacks")]
+fn access(_: &ClientOptions) -> Result<Access, NetError> {
+    // The native stack routes custom and no-proxy itself and opens a
+    // session only to resolve the system proxy.
+    Ok(Access {
+        kind: wh::WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+        proxy: None,
+        bypass: None,
+    })
+}
+
+/// The session's proxy configuration for `options`.
+#[cfg(not(feature = "winsock-transport"))]
+fn access(options: &ClientOptions) -> Result<Access, NetError> {
+    let ProxyOptions::Custom(c) = &options.proxy else {
+        let kind = if matches!(options.proxy, ProxyOptions::None) {
+            wh::WINHTTP_ACCESS_TYPE_NO_PROXY
+        } else {
+            wh::WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY
+        };
+        return Ok(Access {
+            kind,
+            proxy: None,
+            bypass: None,
+        });
     };
+    // WinHTTP speaks plaintext HTTP to a named proxy.
+    super::require_plaintext_proxy(&options.proxy, "https:// proxies on WinHTTP")?;
+    let list = proxy_list(c)
+        .ok_or_else(|| NetError::Invalid("custom proxy needs http or https".into()))?;
+    Ok(Access {
+        kind: wh::WINHTTP_ACCESS_TYPE_NAMED_PROXY,
+        proxy: Some(ffi::wide(&list)),
+        bypass: (!c.bypass.is_empty()).then(|| ffi::wide(&c.bypass.join(";"))),
+    })
+}
+
+/// `WinHTTP`'s named-proxy list routing as [`policy::CustomProxy::for_target`]
+/// does: a bare entry serves both schemes, so an `https`-only proxy is
+/// named for `https` (plain `http` goes direct, as on every other OS),
+/// and an `http`-only one serves `https` too.
+#[cfg(not(feature = "winsock-transport"))]
+fn proxy_list(c: &policy::CustomProxy) -> Option<String> {
+    Some(match (&c.http, &c.https) {
+        (Some(h), Some(s)) if h != s => format!("http={h};https={s}"),
+        (Some(p), _) => p.to_string(),
+        (None, Some(s)) => format!("https={s}"),
+        (None, None) => return None,
+    })
+}
+
+fn open_session(options: &ClientOptions, access: &Access) -> Result<Session, NetError> {
     let ptr_of = |w: &Option<Vec<u16>>| w.as_ref().map_or(ptr::null(), Vec::as_ptr);
     // No agent string: every request carries the core's `User-Agent` header.
     // SAFETY: NUL-terminated strings (or null) that outlive the call.
     let raw = unsafe {
         wh::WinHttpOpen(
             ptr::null(),
-            access,
-            ptr_of(&proxy),
-            ptr_of(&bypass),
+            access.kind,
+            ptr_of(&access.proxy),
+            ptr_of(&access.bypass),
             wh::WINHTTP_FLAG_ASYNC,
         )
     };
@@ -658,5 +699,29 @@ mod cost_tests {
         );
         // Resolved at run time (None before Windows 10 2004); must not crash.
         let _ = super::ffi::connectivity_hint();
+    }
+}
+
+#[cfg(all(test, not(feature = "winsock-transport")))]
+mod proxy_tests {
+    use super::proxy_list;
+    use crate::policy::CustomProxy;
+
+    /// The named-proxy list routes each scheme as `CustomProxy::for_target`
+    /// does on every other backend.
+    #[test]
+    fn named_proxy_list_matches_for_target() {
+        let p = |http: Option<&str>, https: Option<&str>| {
+            proxy_list(&CustomProxy {
+                http: http.map(|h| h.parse().unwrap()),
+                https: https.map(|h| h.parse().unwrap()),
+                bypass: Vec::new(),
+            })
+        };
+        assert_eq!(p(Some("h:1"), Some("s:2")).as_deref(), Some("http=h:1;https=s:2"));
+        assert_eq!(p(Some("h:1"), Some("h:1")).as_deref(), Some("h:1"));
+        assert_eq!(p(Some("h:1"), None).as_deref(), Some("h:1"), "https falls back to http");
+        assert_eq!(p(None, Some("s:2")).as_deref(), Some("https=s:2"), "http goes direct");
+        assert_eq!(p(None, None), None);
     }
 }
