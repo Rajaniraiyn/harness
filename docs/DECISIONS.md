@@ -242,8 +242,22 @@ written (`platform/windows/dial.rs`), so a cold 64-way start opens 1
 connection: +14-29% req/s, same cycles/op (`bench/H3_RESULTS.md`, "WinHTTP
 HTTP/3 dial coalescing"). The CPU gap stays: 540k cycles/op at 64-way on
 one connection vs 90k for ours, plus 150k/op in the System process
-(msquic.sys; ours 10k); 2.8x sequential, 1.7x handshake p50. HTTP/2 is not gated: one
-TCP connection serves 64-way slower than WinHTTP's own fan-out.
+(msquic.sys; ours 10k); 2.8x sequential, 3.4x handshake p50 (8.3 vs 2.4 ms;
+~8.8M handshake cycles with the System process's 7.4M, vs 2.6M). HTTP/2 is not
+gated: one TCP connection serves 64-way slower than WinHTTP's own fan-out,
+because WinHTTP serializes request heads per h2 connection (`REQUEST_TIMES`:
+p50 664 µs before header compression starts at 64-way, 2 µs sequential).
+
+**Fair comparison (2026-11-21):** in the bench's `accept_invalid_certs` mode,
+WinHTTP used to build the certificate chain that the Winsock stack's
+`Verify::Skip` never builds. The first build in a process loads the chain
+engine. `net` now sets `DISABLE_CERT_CHAIN_BUILDING` in that mode only.
+WinHTTP's first request dropped from 24-33 to 16-22 ms (ours: 7-11 ms), and its
+handshake cycles fell 40-59%. Its 64-way cost did not change. The numbers above
+and the first-request row below are the fair ones (`bench/H3_RESULTS.md`,
+"WinHTTP: per-process options, and a fair TLS comparison"). No other per-process
+WinHTTP option, manifest setting or heap call measured lowers WinHTTP's HTTP/3
+cost (same section).
 
 **Why not MsQuic:** Windows ships no user-mode `msquic.dll` (only
 `drivers\msquic.sys` for http.sys), so it would be a shipped DLL (the
@@ -266,7 +280,7 @@ Winsock build):
 
 | | net-h3 (WinHTTP) | native-h3 (ours) | MsQuic | quinn |
 |---|---:|---:|---:|---:|
-| first request, ms from `main` | 29.6 | **7.9** | 30.1 | 34.6 |
+| first request, ms from `main` | 29.6 (21.8 fair\*) | **7.9** (7.1\*) | 30.1 | 34.6 |
 | sequential, cycles/op | 316k | **134k** | 178k | 154k |
 | sequential, req/s | 5.7k | **13.5k** | 10.4k | 12.5k |
 | sequential, p50 / p99 µs | 168 / 276 | 69 / **128** | 83 / 207 | **61** / 312 |
@@ -282,6 +296,11 @@ Winsock build):
 | 10 MB through 2% loss, MB/s | 27.8 | 28.2 | 24.4 | **28.4** |
 | 10 MB with NAT rebinding, MB/s | 38.0 | **52.8** | 33.4 | 41.8 |
 | binary | (in winhttp.dll) | +125 KB harness.exe | +~600 KB DLL | 2.8 MB bench exe |
+
+\* Re-measured with WinHTTP's chain build off in insecure mode (fair; 7-run
+pair, a later machine state). The handshake rows of this table predate the
+change. In that pair, WinHTTP h3 handshake cycles fell 2.77M -> 1.39M per op,
+plus 7.4M in the System process; its p50 stayed at 7.5-8.3 ms.
 
 harness.exe `--features winsock`: 786,944 -> 912,896 bytes (909,312 on the
 rebased tip); `bcrypt.dll` is delay-loaded, and since 2026-11-21 so are

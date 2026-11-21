@@ -685,6 +685,149 @@ Not done this round, with what was measured:
 - **LiteSpeed**: the live interop's 1 MiB POST to `www.litespeedtech.com`
   over h3 times out with and without send offload (GET is fine). Open.
 
+## WinHTTP: per-process options, and a fair TLS comparison (2026-11-21)
+
+**The comparison was unfair to WinHTTP.** Every `bench-net-proto` run uses
+`accept_invalid_certs`. The Winsock stack then skips verification
+(`Verify::Skip`, no `CertGetCertificateChain`). WinHTTP only ignored the
+errors, so it still built the chain of the bench server's self-signed
+certificate. The first build in a process loads the chain engine.
+`REQUEST_TIMES` (bench-whprobe, first request of a process, h1) puts ~10 ms
+between TLS leg 2's end and the connection being acquired. With
+`WINHTTP_OPTION_DISABLE_CERT_CHAIN_BUILDING` on the session, that gap is gone.
+`net` now sets it, in that mode only (b666b8f). The production build never
+skips verification (`accepts_invalid_certs` is `cfg(test / net_test_tls)`), and
+with a real certificate WinHTTP must build the chain, as our `Verify::Os` does.
+
+Paired: the candidate against the same tree without the option, `netvar`
+builds, 7 runs, then an A/A (the candidate against a copy of itself). The
+`native-*` binary is identical in both arms, so its column is a second A/A.
+
+| scenario | metric | net-h1 | net-h2 | net-h3 | native-h1 | native-h2 | native-h3 |
+|---|---|---:|---:|---:|---:|---:|---:|
+| cold | ms from `main`, before | 24.2 | 26.6 | 33.2 | | | |
+| | now | 17.0 (x0.68) | 16.4 (x0.64) | 21.8 (x0.70) | 10.3 | 11.3 | **7.1** |
+| handshake | cycles/op, before | 3.31M | 3.97M | 2.77M | | | |
+| | now | 2.10M (x0.60) | 2.33M (x0.59) | 1.39M (x0.41) | **1.42M** | 1.65M | 1.92M |
+| | + System process (msquic.sys) cycles/op, now | 1.0M | 0.8M | 7.4M | 1.1M | 0.7M | 0.7M |
+| | p50 µs, before | 2,638 | 2,714 | 7,453 | | | |
+| | now | 2,227 (x0.85) | 2,287 (x0.84) | 8,301 (x0.99) | **2,031** | 2,041 | 2,413 |
+| | peak commit KB | 3,184 (x0.73) | 3,564 (x0.77) | 2,972 (x0.71) | 2,648 | 2,732 | 2,748 |
+| conc | cycles/op, now | 382k (x0.93) | 365k (x1.01) | 519k (x0.96) | 144k | 93k | **86k** |
+| | req/s | 18.9k | 32.4k | 22.2k | 21.6k | **33.9k** | 24.3k |
+| | threads | 33 (48 before) | 38 (54 before) | 35 | **20** | 24 | 22 |
+| | peak commit MB | 37.0 | 84.6 | 60.3 | **10.8** | 11.7 | 12.1 |
+
+A/A ratios for the rows that moved: cold 0.89-1.17 (per run 0.53..2.64), handshake
+cycles 0.97-1.01, handshake p50 0.98-1.01, peak commit 0.99-1.02. The `native-*` arms
+stay at 0.97-1.06, except in conc (0.86-1.10). In conc the before and now columns
+overlap (the 64 connections already exist after the first few handshakes).
+Before this change, a 64-way h1 / h2 start also held 15-16 more threads: the chain
+builds.
+
+So the fair gap is smaller, but it is still there. A WinHTTP process's first request
+takes 16-22 ms against 7-11 ms for ours. h1 / h2 handshakes cost 1.4-1.5x ours in
+cycles, and their p50 is 10-12% above ours. h3 handshakes cost ~8.8M cycles in total
+(1.4M in the process + 7.4M in the System process) against 2.6M, at 3.4x the p50.
+Steady-state per-request cost is unchanged: 64-way 2.6-6x ours.
+
+### Where WinHTTP's time goes (`REQUEST_TIMES`, `bench-whprobe`)
+
+The probe now prints `WINHTTP_OPTION_REQUEST_TIMES`. `cTimes` must be 36 on
+input (0 fails with 87). It prints the per-phase first / p50 / p99, the
+median offset of every entry from `SendRequestStart`, the msquic
+`QUIC_STATISTICS` handshake timing, and `QUIC_STREAM_STATS`. All numbers
+below are with the chain build off.
+
+- **Cold first request** (fresh process, NO_PROXY): `ProxyDetection` takes
+  0.8-4.7 ms on the first request even without a proxy; later requests skip it.
+  TCP connect takes 0.2 ms. TLS leg 1 takes 1.0 ms and leg 2 takes 2-3 ms; both
+  drop to ~1.0 / 0.35 ms on later connections in the same process. h3:
+  `ConnectionEstablishment` takes 13 ms for the first connection in a process,
+  and p50 7.2 ms for later ones (`?close`, a new connection per request).
+- **64 h2 streams on one connection are slower than 64 connections**
+  because WinHTTP serializes request heads per connection. At 64-way on one
+  connection, `SendRequestStart` -> `SendRequestHeadersCompressionStart` waits
+  p50 664 µs (sequential: 2 µs). The send phase is p50 703 / p99 1,449 µs,
+  against 23 / 50 µs sequential. `StreamWait` stays 0: this is not a stream
+  limit (the server allows 1024). Receives do not queue (48 µs). HPACK
+  encoding and the write path take one request at a time.
+- **h3 handshake.** Over TCP, connect + TLS on a warm process take p50 1.8 ms.
+  Over QUIC, the whole handshake sits inside `ConnectionEstablishment`: p50
+  7.2 ms. msquic's `QUIC_STATISTICS` puts ~4.3 ms between the connection's
+  start and the server's first flight (`InitialFlightEnd`, in 100 ns units)
+  on a 0.25 ms RTT loopback. The client spends that time before or while
+  sending its ClientHello in kernel mode. The remaining ~3 ms is http.sys /
+  webio setup around it. TLS resumption works (`ResumptionSucceeded` = 1 from
+  the second connection on), but it saves nothing measurable.
+
+### Per-process options tried (none kept)
+
+All paired against the chain-build build above, 5 runs, each with an A/A.
+"Within A/A" means inside the A/A min..max. Options were set on the session
+before its first `WinHttpConnect`: `DISABLE_GLOBAL_POOLING`,
+`USE_SESSION_SCH_CRED` and `USE_LOOKASIDE` fail with an error once a connect
+handle exists.
+
+- **One batch:** resolve timeout 0 (as .NET does), `USE_SESSION_SCH_CRED`
+  (196), `DISABLE_GLOBAL_POOLING` (195), `HTTP2_RECEIVE_WINDOW` (183;
+  8 MiB / 4 MiB update), `USE_LOOKASIDE` (203). Mixed. conc h2 rose to
+  x1.22 req/s, x0.83 cycles, but with settled memory x1.27 and peak commit
+  x1.10. burst h1 got worse: cycles x1.19, settled x1.20, p99 x1.9. conc h3
+  req/s fell to x0.75. Everything else stayed within A/A. Rejected.
+- **`HTTP2_RECEIVE_WINDOW` alone** (h2): `big` MB/s x0.94 (A/A 0.83).
+  conc req/s x1.28 (0.79..1.42), but peak commit x1.18 (1.01..1.34) every
+  run. No download gain; a memory cost. Rejected.
+- **`WORKER_THREAD_COUNT` = 4** (NULL handle, before `WinHttpOpen`): threads
+  stay at 32-40 at 64-way, and every metric stays within A/A. The modern
+  thread pool ignores it.
+- **`HeapSetInformation(NULL, HeapOptimizeResources)`** right after a
+  burst: it succeeds and costs 0.3-1.4 ms. Private bytes right after: conc
+  h2 ~72 -> 65 MB. Settled private 2 s later: no lower (h3 x1.18, h1 / h2
+  within A/A). What the segment heap keeps after a WinHTTP burst is not its
+  cache. Rejected.
+- **Legacy NT heap** (manifest without `heapType`), against the segment
+  heap:
+
+  | | 64-way peak commit | 64-way settled | seq private | burst settled | burst peak |
+  |---|---:|---:|---:|---:|---:|
+  | h1 | 41.0 -> 13.5 MB | 28.1 -> 10.0 MB | x0.70 | x1.54 | x1.18 |
+  | h2 | 87.8 -> 22.8 MB | 28.3 -> 12.1 MB | x0.70 | x1.81 | x1.12 |
+  | h3 | 56.3 -> 11.0 MB | 34.8 -> 7.7 MB | x0.78 | x1.70 | x1.15 |
+
+  conc h1 cycles x1.12; everything else within A/A. It is the trade-off
+  `harness.manifest` documents. The segment heap's 64-way settle now reads
+  28-35 MB at 2 s (the manifest comment says ~9 MB within 0.5 s). Kept as
+  is: the agent soak decided this, and it was not re-run here.
+- **Raw option ids.** `bench-whprobe <base> ids` queries ids 1..300 on a
+  session, a connect handle, a request and a responded request, and sets a
+  DWORD 0 on the ids the SDK (10.0.26100) does not name. `FEATURE_SUPPORTED`
+  (an 8-byte buffer, NULL handle) reports features 1..97 (the SDK names
+  them up to 91). These unnamed ids accept a DWORD:
+  - 109, 198 (request);
+  - 119, 213 (session);
+  - 121, 149, 174-176 (every handle);
+  - 132 (session or request; default 0xFFFFFFFF).
+
+  Raw synchronous h3, 7 rounds: none moves cycles/op beyond A/A (seq A/A
+  0.96, conc 1.17). Exceptions: 109 (request) costs x1.18, and 132 = 0
+  forces HTTP/1.1 with a new connection per request (x45). Querying id 187
+  crashes the process. Also within A/A: `HTTP3_KEEPALIVE`,
+  `HTTP3_INITIAL_RTT`, `DISABLE_STREAM_QUEUE`, `FIRST_AVAILABLE_CONNECTION`,
+  `DISABLE_GLOBAL_POOLING`, and a connect handle per request vs one shared.
+
+Machine-wide only, documented here, not set: the MsQuic registry
+(`HKLM\SYSTEM\CurrentControlSet\Services\MsQuic\Parameters`, present with an
+empty `Apps` subkey on this machine; MsQuic reads `QUIC_SETTINGS` defaults such as
+`MaxAckDelayMs`, `InitialRttMs`, `StreamRecvWindowDefault`,
+`ConnFlowControlWindow`, `PacingEnabled`, `MaxWorkerQueueDelayMs` from it).
+No per-process or per-socket QUIC knob reaches msquic.sys through WinHTTP
+beyond `HTTP3_KEEPALIVE`, `HTTP3_HANDSHAKE_TIMEOUT` and `HTTP3_INITIAL_RTT`.
+http.sys's `Http3*` values under `Services\HTTP\Parameters` are server-side.
+.NET does not use this path: `SocketsHttpHandler` loads the user-mode
+`msquic.dll` it ships (2.5.12 in Microsoft.NETCore.App 10.0.15; the in-box
+driver is msquic.sys 2.5.9).
+
 ## startup & size
 
 | system | binary | startup_ms (noop, median of 20) | size_kb |
