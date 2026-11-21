@@ -24,9 +24,10 @@
 //! may start a stand-in so a task blocking on its own child cannot deadlock.
 //!
 //! Cancellation: [`JoinHandle::abort`] sets the `ABORT` bit and wakes the
-//! task through its own scheduler, so the future always drops where it is
-//! polled; the next claim or re-poll sees
-//! the bit and completes the task as cancelled. Free unless used.
+//! task through its own scheduler; the next claim or re-poll sees the bit and
+//! completes the task as cancelled. Free unless used. On a live runtime the
+//! future drops on a worker; on a closed one, on whichever thread woke or
+//! aborted it (closed lanes queue nothing).
 
 use std::any::Any;
 use std::cell::{self, UnsafeCell};
@@ -200,12 +201,16 @@ struct Cell<F: Future, S> {
 
 // SAFETY: `stage` is only accessed by the owner of the RUNNING phase (or, after
 // COMPLETE, by the single JoinHandle), so shared references never touch it
-// concurrently. Cells are only built by `spawn` (future and output `Send`).
-unsafe impl<F: Future, S: Send> Send for Cell<F, S> {}
+// concurrently; the future and its output only ever move between threads
+// (hence `Send`, and no `Sync` for `Sync`).
+unsafe impl<F: Future + Send, S: Send> Send for Cell<F, S> where F::Output: Send {}
 // SAFETY: as above.
-unsafe impl<F: Future, S: Sync> Sync for Cell<F, S> {}
+unsafe impl<F: Future + Send, S: Sync> Sync for Cell<F, S> where F::Output: Send {}
 
-impl<F: Future + 'static, S: Schedule> Cell<F, S> {
+impl<F: Future + Send + 'static, S: Schedule> Cell<F, S>
+where
+    F::Output: Send,
+{
     const VTABLE: VTable = VTable {
         run: Self::run,
         cancel: Self::cancel,
@@ -376,7 +381,10 @@ impl<F: Future + 'static, S: Schedule> Cell<F, S> {
     }
 }
 
-impl<F: Future + 'static, S: Schedule> Wake for Cell<F, S> {
+impl<F: Future + Send + 'static, S: Schedule> Wake for Cell<F, S>
+where
+    F::Output: Send,
+{
     fn wake(self: Arc<Self>) {
         self.wake_by_ref();
     }
