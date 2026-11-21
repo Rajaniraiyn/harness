@@ -29,7 +29,7 @@ use super::qpack;
 use super::tls::Credential;
 use super::udp::Udp;
 use super::super::hpack::Block;
-use super::super::inflate::{ACCEPT_ENCODING, Decoder as Inflate};
+use super::super::inflate::{ACCEPT_ENCODING, Decoder as Inflate, deliver, finish};
 use super::super::{Failed, Flow};
 use crate::error::{NetError, TimeoutPhase};
 use crate::platform::Prepared;
@@ -915,24 +915,6 @@ fn retire(s: &mut State, rid: u64) {
     }
     if s.reqs.is_empty() {
         s.idle_since = Instant::now();
-    }
-}
-
-fn deliver(tx: &ChunkSender, inflate: Option<&mut Inflate>, chunk: Bytes) -> Result<(), NetError> {
-    if let Some(z) = inflate {
-        z.feed(&chunk, |b| {
-            tx.push(b);
-        })
-    } else {
-        tx.push(chunk);
-        Ok(())
-    }
-}
-
-fn finish(tx: &ChunkSender, inflate: Option<&Inflate>) {
-    match inflate.map_or(Ok(()), Inflate::finish) {
-        Ok(()) => tx.close(),
-        Err(e) => tx.fail(e),
     }
 }
 

@@ -8,6 +8,7 @@
 //! goes to a sink straight from the 32 KiB history window. Malformed input
 //! is an error, never a panic.
 
+use bytes::Bytes;
 use miniz_oxide::inflate::TINFLStatus;
 use miniz_oxide::inflate::core::inflate_flags::{
     TINFL_FLAG_HAS_MORE_INPUT, TINFL_FLAG_PARSE_ZLIB_HEADER,
@@ -15,6 +16,7 @@ use miniz_oxide::inflate::core::inflate_flags::{
 use miniz_oxide::inflate::core::{DecompressorOxide, TINFL_LZ_DICT_SIZE, decompress};
 
 use crate::error::NetError;
+use crate::reactor::ChunkSender;
 
 /// A content coding the native transport decodes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -290,6 +292,30 @@ fn gzip_header(d: &[u8]) -> Result<Option<usize>, NetError> {
         at += 2;
     }
     Ok((d.len() >= at).then_some(at))
+}
+
+/// Push a body chunk to `tx`, through `inflate` for an encoded body (h2, h3).
+pub(super) fn deliver(
+    tx: &ChunkSender,
+    inflate: Option<&mut Decoder>,
+    chunk: Bytes,
+) -> Result<(), NetError> {
+    if let Some(z) = inflate {
+        z.feed(&chunk, |b| {
+            tx.push(b);
+        })
+    } else {
+        tx.push(chunk);
+        Ok(())
+    }
+}
+
+/// End the body on `tx`: closed, or failed if the encoded stream is cut short.
+pub(super) fn finish(tx: &ChunkSender, inflate: Option<&Decoder>) {
+    match inflate.map_or(Ok(()), Decoder::finish) {
+        Ok(()) => tx.close(),
+        Err(e) => tx.fail(e),
+    }
 }
 
 #[cfg(test)]
