@@ -116,6 +116,7 @@ fn live_get_head_post() {
             .send(
                 Request::post("https://httpbin.org/post")
                     .header("content-type", "application/json")
+                    .expect("valid header")
                     .body(r#"{"hello":"winhttp"}"#),
             )
             .await
@@ -296,7 +297,8 @@ fn live_redirect_policy() {
 
         // Credentials survive same-origin hops and are dropped cross-origin.
         let same = Request::get("https://httpbin.org/redirect-to?url=%2Fheaders")
-            .header("authorization", "Bearer s3cret");
+            .header("authorization", "Bearer s3cret")
+            .expect("valid header");
         assert!(
             text(c.send(same).await.expect("same origin"))
                 .await
@@ -306,8 +308,11 @@ fn live_redirect_policy() {
             "https://httpbin.org/redirect-to?url=https%3A%2F%2Fwww.httpbin.org%2Fheaders",
         )
         .header("authorization", "Bearer s3cret")
+        .expect("valid header")
         .header("cookie", "c=1")
-        .header("x-keep", "yes");
+        .expect("valid header")
+        .header("x-keep", "yes")
+        .expect("valid header");
         let body = text(c.send(cross).await.expect("cross origin")).await;
         eprintln!("cross-origin echo: {}", body.replace('\n', " "));
         assert!(!body.contains("s3cret") && !body.contains("c=1"), "{body}");

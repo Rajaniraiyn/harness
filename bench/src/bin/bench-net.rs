@@ -64,7 +64,9 @@ impl bench::agent::Client for Agent<'_> {
     ) -> Result<bench::agent::Turn, String> {
         let req = net::Request::post(url)
             .header("content-type", "application/json")
+            .expect("valid header")
             .header("accept", "text/event-stream")
+            .expect("valid header")
             .body(bench::agent::body());
         let res = self.0.send(req).await.map_err(|e| e.to_string())?;
         if !res.status.is_success() {
@@ -137,7 +139,7 @@ fn main() {
                 let mut req = net::Request::get(format!("{base}/small"));
                 let mut n = sizes.seq;
                 if args.scenario == "handshake" {
-                    req = req.header(CLOSE.0, CLOSE.1);
+                    req = req.header(CLOSE.0, CLOSE.1).expect("valid header");
                     n = sizes.handshake;
                 }
                 send(&client, req.clone()).await; // connect

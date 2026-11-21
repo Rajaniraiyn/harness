@@ -338,7 +338,8 @@ fn site(syms: &mut census::Symbols, frames: &[usize]) -> Vec<String> {
 async fn stream(client: &net::Client, url: &str) -> Result<usize, String> {
     let req = net::Request::post(url.to_owned())
         .header("content-type", "application/json")
-        .header("accept", "text/event-stream")
+        .and_then(|r| r.header("accept", "text/event-stream"))
+        .expect("valid headers")
         .body(bench::agent::body());
     let res = client.send(req).await.map_err(|e| e.to_string())?;
     if !res.status.is_success() {

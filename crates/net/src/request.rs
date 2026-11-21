@@ -4,11 +4,11 @@ use crate::codec::{Encode, Text};
 use crate::error::NetError;
 use crate::options::RequestOptions;
 
-/// Outgoing HTTP or WebSocket request.
-///
-/// Builder methods never fail: the first invalid header or body encoding
-/// is recorded and returned by [`crate::Client::send`] /
-/// [`crate::Client::connect_ws`] (or eagerly by [`Request::validate`]).
+/// Outgoing HTTP or WebSocket request: plain data. What a caller inspects,
+/// logs, clones and retries is exactly what is sent; the builder methods
+/// that convert (`header`, `encoded`) fail where they are called. Only the
+/// URL is checked at [`crate::Client::send`] / [`crate::Client::connect_ws`],
+/// since its meaning depends on the client's `base_url`.
 #[derive(Debug, Clone)]
 pub struct Request {
     /// HTTP method (ignored for WebSocket upgrades).
@@ -21,8 +21,15 @@ pub struct Request {
     pub body: Option<bytes::Bytes>,
     /// Per-request overrides.
     pub options: RequestOptions,
-    error: Option<NetError>,
 }
+
+/// Headers whose values never show in `Debug` output (logs of a request).
+const SENSITIVE: [HeaderName; 4] = [
+    http::header::AUTHORIZATION,
+    http::header::PROXY_AUTHORIZATION,
+    http::header::COOKIE,
+    HeaderName::from_static("x-api-key"),
+];
 
 impl Request {
     /// `GET url`.
@@ -43,35 +50,29 @@ impl Request {
             headers: HeaderMap::new(),
             body: None,
             options: RequestOptions::default(),
-            error: None,
         }
     }
 
-    /// Set (replace) a header. Invalid names / values make `send` fail with
-    /// [`NetError::Invalid`].
-    #[must_use]
-    pub fn header(mut self, name: impl AsRef<str>, value: impl AsRef<str>) -> Self {
-        let (name, value) = (name.as_ref(), value.as_ref());
-        match (HeaderName::try_from(name), HeaderValue::try_from(value)) {
-            (Ok(n), Ok(v)) => {
-                self.headers.insert(n, v);
-            }
-            _ if self.error.is_some() => {}
-            (Err(_), _) => self.error = Some(NetError::Invalid(format!("header name {name:?}"))),
-            (_, Err(_)) => {
-                self.error = Some(NetError::Invalid(format!("header value for {name:?}")));
-            }
-        }
-        self
-    }
-
-    /// First error recorded by a builder method, if any.
+    /// Set (replace) a header from strings or typed values; `headers.append`
+    /// adds a repeated one. Credential values (`authorization`, `cookie`,
+    /// `x-api-key`, …) are marked sensitive, so `Debug` hides them.
     ///
     /// # Errors
-    /// [`NetError::Invalid`] naming the first bad header, or the encoding
-    /// error of [`Self::encoded`].
-    pub fn validate(&self) -> Result<(), NetError> {
-        self.error.clone().map_or(Ok(()), Err)
+    /// [`NetError::Invalid`] for a name or value no header can hold.
+    pub fn header<K, V>(mut self, name: K, value: V) -> Result<Self, NetError>
+    where
+        HeaderName: TryFrom<K>,
+        HeaderValue: TryFrom<V>,
+    {
+        let name =
+            HeaderName::try_from(name).map_err(|_| NetError::Invalid("header name".into()))?;
+        let mut value = HeaderValue::try_from(value)
+            .map_err(|_| NetError::Invalid(format!("header value for {name:?}")))?;
+        if SENSITIVE.contains(&name) {
+            value.set_sensitive(true);
+        }
+        self.headers.insert(name, value);
+        Ok(self)
     }
 
     /// Body bytes, sent as they are (no `Content-Type` is added).
@@ -92,26 +93,29 @@ impl Request {
         self.body(value.into().into_bytes())
     }
 
-    /// `value` encoded with `codec`, sent with the codec's `Content-Type`.
-    /// An encoding error (or a content type no header can hold) is deferred
-    /// like a bad header.
-    #[must_use]
-    pub fn encoded<T: ?Sized, C: Encode<T>>(mut self, value: &T, codec: C) -> Self {
-        let content_type = codec.content_type().map(|ct| {
-            HeaderValue::from_str(ct).map_err(|_| NetError::Invalid(format!("content type {ct:?}")))
-        });
-        match (codec.encode(value), content_type.transpose()) {
-            (Ok(bytes), Ok(ct)) => {
-                if let Some(ct) = ct {
-                    self.headers.insert(http::header::CONTENT_TYPE, ct);
-                }
-                self.body = Some(bytes);
-            }
-            (Err(e), _) | (_, Err(e)) => {
-                self.error.get_or_insert(e);
-            }
+    /// `value` encoded with `codec` as the body, with the codec's
+    /// `Content-Type`.
+    ///
+    /// # Errors
+    /// The codec's encoding error, or [`NetError::Invalid`] for a content
+    /// type no header can hold.
+    pub fn encoded<T: ?Sized, C: Encode<T>>(
+        mut self,
+        value: &T,
+        codec: C,
+    ) -> Result<Self, NetError> {
+        let content_type = codec
+            .content_type()
+            .map(|ct| {
+                HeaderValue::from_str(ct)
+                    .map_err(|_| NetError::Invalid(format!("content type {ct:?}")))
+            })
+            .transpose()?;
+        self.body = Some(codec.encode(value)?);
+        if let Some(ct) = content_type {
+            self.headers.insert(http::header::CONTENT_TYPE, ct);
         }
-        self
+        Ok(self)
     }
 
     /// Replace the per-request overrides.
@@ -127,7 +131,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn encoding_errors_are_deferred() {
+    fn encoding_errors_fail_the_call() {
         struct Bad(&'static str, bool);
         impl Encode<()> for Bad {
             fn content_type(&self) -> Option<&'static str> {
@@ -142,21 +146,45 @@ mod tests {
             }
         }
         let req = Request::post("https://x").encoded(&(), Bad("text/plain\nx: y", true));
-        assert!(matches!(req.validate(), Err(NetError::Invalid(_))));
-        assert!(req.body.is_none());
+        assert!(matches!(req, Err(NetError::Invalid(_))));
         let req = Request::post("https://x").encoded(&(), Bad("a/b", false));
-        assert!(matches!(req.validate(), Err(NetError::Protocol(_))));
-        let req = Request::post("https://x").encoded(&(), Bad("a/b", true));
-        assert!(req.validate().is_ok());
+        assert!(matches!(req, Err(NetError::Protocol(_))));
+        let req = Request::post("https://x")
+            .encoded(&(), Bad("a/b", true))
+            .unwrap();
         assert_eq!(req.headers.get(http::header::CONTENT_TYPE).unwrap(), "a/b");
+        assert_eq!(req.body.as_deref(), Some(&b"{}"[..]));
     }
 
     #[test]
-    fn invalid_header_is_deferred_error() {
-        let req = Request::get("https://x").header("ok", "1");
-        assert!(req.validate().is_ok());
-        let req = req.header("bad name", "v").header("x", "bad\nvalue");
-        assert!(matches!(req.validate(), Err(NetError::Invalid(m)) if m.contains("bad name")));
-        assert_eq!(req.headers.len(), 1);
+    fn invalid_header_fails_the_call() {
+        let req = Request::get("https://x").header("ok", "1").unwrap();
+        assert!(matches!(
+            req.clone().header("bad name", "v"),
+            Err(NetError::Invalid(_))
+        ));
+        assert!(matches!(
+            req.clone().header("x", "bad\nvalue"),
+            Err(NetError::Invalid(m)) if m.contains("\"x\"")
+        ));
+        let typed = req
+            .header(http::header::ACCEPT, HeaderValue::from_static("a/b"))
+            .unwrap();
+        assert_eq!(typed.headers.len(), 2);
+    }
+
+    #[test]
+    fn credentials_are_hidden_from_debug() {
+        let req = Request::get("https://x")
+            .header("authorization", "Bearer s3cret")
+            .and_then(|r| r.header("x-api-key", "k3y"))
+            .and_then(|r| r.header("x-keep", "visible"))
+            .unwrap();
+        let shown = format!("{req:?}");
+        assert!(
+            !shown.contains("s3cret") && !shown.contains("k3y"),
+            "{shown}"
+        );
+        assert!(shown.contains("visible"), "{shown}");
     }
 }

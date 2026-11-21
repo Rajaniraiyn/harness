@@ -224,7 +224,6 @@ impl Client {
     /// Shared request preparation: URL resolution + validation, defaults,
     /// effective policies, Alt-Svc lookup.
     fn prepare(&self, req: Request, kind: Kind) -> Result<Prepared, NetError> {
-        req.validate()?;
         let inner = &*self.inner;
         let opts = &*inner.options;
         let Request {
@@ -406,6 +405,7 @@ mod tests {
             .unwrap();
         let req = Request::get("items#frag")
             .header("accept-encoding", "identity")
+            .unwrap()
             .body(&b"ignored for GET"[..])
             .options(RequestOptions::new().redirects(Redirects::NONE));
         let p = client.prepare(req, Kind::Http).unwrap();

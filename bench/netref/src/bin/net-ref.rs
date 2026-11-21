@@ -59,6 +59,7 @@ async fn run(urls: &[String]) -> Result<(), String> {
     let upload: Vec<u8> = (0..256 * 1024).map(|i| (i % 251) as u8).collect();
     let req = net::Request::post(&urls[1])
         .header("content-type", "application/octet-stream")
+        .expect("valid header")
         .body(upload);
     let res = client.send(req).await.map_err(e)?;
     check(&res)?;
@@ -77,7 +78,9 @@ async fn run(urls: &[String]) -> Result<(), String> {
     println!("download: {n} B in {chunks} chunks in {:?}", t.elapsed());
 
     let t = Instant::now();
-    let req = net::Request::get(&urls[3]).header("accept", "text/event-stream");
+    let req = net::Request::get(&urls[3])
+        .header("accept", "text/event-stream")
+        .expect("valid header");
     let res = client.send(req).await.map_err(e)?;
     check(&res)?;
     let mut events = res.events();

@@ -86,8 +86,9 @@ fn consumer_format_plugs_into_request_and_ws() {
         id: 9,
         body: "ok".into(),
     };
-    let req = Request::post("https://example.com").encoded(&msg, AppJson);
-    assert!(req.validate().is_ok());
+    let req = Request::post("https://example.com")
+        .encoded(&msg, AppJson)
+        .expect("encodes");
     assert!(
         req.headers
             .get(http::header::CONTENT_TYPE)
@@ -116,12 +117,9 @@ fn client_build_validates_headers_and_base_url() {
 }
 
 #[test]
-fn invalid_request_header_fails_send_without_io() {
+fn invalid_url_fails_send_without_io() {
     use net::Client;
     let client = Client::new().expect("client");
-    let req = Request::get("https://example.invalid/").header("bad name", "v");
-    let res = rt::run(client.send(req));
-    assert!(matches!(res, Err(NetError::Invalid(_))));
     let res = rt::run(client.send(Request::get("ftp://example.invalid/")));
     assert!(matches!(res, Err(NetError::Invalid(_))));
 }

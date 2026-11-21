@@ -192,7 +192,9 @@ fn redirects_rewrite_and_strip() {
             .send(
                 Request::get(format!("{base}/cross"))
                     .header("authorization", "Bearer s3cret")
-                    .header("x-keep", "yes"),
+                    .expect("valid header")
+                    .header("x-keep", "yes")
+                    .expect("valid header"),
             )
             .await
             .expect("cross");

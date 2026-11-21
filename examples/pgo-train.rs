@@ -203,6 +203,7 @@ async fn train_net(base: &str) {
     for _ in 0..100 {
         let req = net::Request::post(format!("{base}/echo"))
             .header("content-type", "application/json")
+            .expect("valid header")
             .body(&payload[..]);
         if let Ok(res) = client.send(req).await {
             drain(res).await;
