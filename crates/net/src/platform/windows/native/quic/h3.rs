@@ -41,6 +41,7 @@ use crate::util::Waiters;
 const H3_NO_ERROR: u64 = 0x100;
 const H3_FRAME_UNEXPECTED: u64 = 0x105;
 const H3_REQUEST_CANCELLED: u64 = 0x10c;
+const H3_REQUEST_REJECTED: u64 = 0x10b;
 const FRAME_DATA: u64 = 0x00;
 const FRAME_HEADERS: u64 = 0x01;
 const FRAME_SETTINGS: u64 = 0x04;
@@ -438,7 +439,9 @@ impl H3Conn {
             }
         }
         while let Some(&rid) = s.queued.front() {
-            if !s.reqs.contains_key(&rid) {
+            // Only a request still waiting to go: one failed meanwhile (its
+            // requester may already be sending it elsewhere) never does.
+            if !s.reqs.get(&rid).is_some_and(|r| r.request.is_some() && matches!(r.head, HeadSlot::Pending(_))) {
                 s.queued.pop_front();
                 continue;
             }
@@ -605,13 +608,7 @@ impl H3Conn {
         let rids: Vec<u64> = s.reqs.keys().copied().collect();
         let goaway = s.goaway;
         for rid in rids {
-            // Never sent, or at / above the server's GOAWAY ID without an
-            // answer: not processed, safe to send again.
-            let retry = s.reqs.get(&rid).is_some_and(|r| {
-                r.stream.is_none()
-                    || (matches!(r.head, HeadSlot::Pending(_))
-                        && goaway.is_some_and(|g| r.stream.is_some_and(|st| st >= g)))
-            });
+            let retry = s.reqs.get(&rid).is_some_and(|r| unprocessed(r, goaway, None));
             abort_req(
                 s,
                 rid,
@@ -665,15 +662,9 @@ impl H3Conn {
         let Some(req) = s.reqs.get_mut(&rid) else {
             return;
         };
-        // Unanswered and not processed: rejected (H3_REQUEST_REJECTED), or
-        // at / above the server's GOAWAY ID. Safe to send again.
-        let unprocessed = |code: Option<u64>| {
-            matches!(req.head, HeadSlot::Pending(_))
-                && (code == Some(0x10b) || s.goaway.is_some_and(|g| id >= g))
-        };
         if let Some(code) = reset {
             let err = NetError::Protocol(format!("HTTP/3 stream reset by the server ({code:#x})"));
-            let retry = unprocessed(Some(code));
+            let retry = unprocessed(req, s.goaway, Some(code));
             abort_req(s, rid, Failed { err, retry });
             return;
         }
@@ -686,7 +677,7 @@ impl H3Conn {
                 Self::malformed(s, rid, id, "body shorter than its content-length");
                 return;
             }
-            let retry = unprocessed(None);
+            let retry = unprocessed(req, s.goaway, None);
             req.remote_done = true;
             if matches!(req.head, HeadSlot::Pending(_)) {
                 set_head(
@@ -875,11 +866,8 @@ impl H3Conn {
     fn on_goaway(&self, s: &mut State, last: u64) {
         s.goaway = Some(last);
         self.open.store(false, Ordering::Release);
-        // Queued requests go to a new connection. Ones already sent wait
-        // for their answer or reset: some servers send the last accepted
-        // stream's ID rather than the next one, so the ID alone is not
-        // proof. If the connection closes first, those at or above the ID
-        // were not processed and retry (`fail_all`).
+        // Queued requests go to a new connection, and never out here. Ones
+        // already sent wait for their answer or reset ([`unprocessed`]).
         let rids: Vec<u64> = s
             .reqs
             .iter()
@@ -896,6 +884,7 @@ impl H3Conn {
                 },
             );
         }
+        s.queued.clear();
     }
 
     /// Fail attached bodies silent for their idle timeout; the earliest
@@ -967,6 +956,18 @@ fn check_settings(p: &[u8]) -> Result<(), u64> {
         }
     }
     Ok(())
+}
+
+/// `req` was never processed, so sending it again is safe: never sent; or
+/// unanswered and either rejected (`H3_REQUEST_REJECTED`, `code`) or above
+/// the server's GOAWAY ID. At the ID itself is not proof: some servers
+/// (the bench's h3 crate) send the last stream they *accepted*, not the
+/// first they did not, and a conforming one rejects that stream anyway.
+fn unprocessed(req: &Req, goaway: Option<u64>, code: Option<u64>) -> bool {
+    let Some(id) = req.stream else {
+        return true;
+    };
+    matches!(req.head, HeadSlot::Pending(_)) && (code == Some(H3_REQUEST_REJECTED) || goaway.is_some_and(|g| id > g))
 }
 
 fn set_head(req: &mut Req, r: Result<Block, Failed>) {
@@ -1259,6 +1260,34 @@ mod tests {
         assert_eq!(check_settings(&[0x06, 0x01, 0x06, 0x02]), Err(H3_SETTINGS_ERROR), "duplicate");
         assert_eq!(check_settings(&[0x02, 0x00]), Err(H3_SETTINGS_ERROR), "HTTP/2 setting");
         assert_eq!(check_settings(&[0x21, 0x00, 0x06, 0x40, 0x00]), Ok(()), "grease + size");
+    }
+
+    /// Which requests may go again after a GOAWAY or a reset: never sent;
+    /// unanswered and rejected or above the ID. Not the one at it (the
+    /// ID may be the last accepted), nor an answered one.
+    #[test]
+    fn replay_needs_proof_it_was_not_processed() {
+        let req = |stream: Option<u64>, answered: bool| Req {
+            stream,
+            request: None,
+            head: if answered { HeadSlot::Taken } else { HeadSlot::Pending(None) },
+            sink: Sink::Discard,
+            frames: Frames::default(),
+            remaining: None,
+            remote_done: false,
+            trailers: false,
+            failed: None,
+            flow: Arc::default(),
+            idle: None,
+            seen: Instant::now(),
+        };
+        assert!(unprocessed(&req(None, false), None, None), "never sent");
+        assert!(unprocessed(&req(Some(8), false), Some(4), None), "above the ID");
+        assert!(!unprocessed(&req(Some(4), false), Some(4), None), "at the ID");
+        assert!(!unprocessed(&req(Some(0), false), Some(4), None), "below it");
+        assert!(unprocessed(&req(Some(4), false), Some(4), Some(H3_REQUEST_REJECTED)), "rejected");
+        assert!(!unprocessed(&req(Some(4), false), None, Some(H3_REQUEST_CANCELLED)), "reset otherwise");
+        assert!(!unprocessed(&req(Some(8), true), Some(4), None), "answered");
     }
 
     /// A stream may end only between frames: never inside a frame header,
