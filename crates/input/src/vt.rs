@@ -365,9 +365,10 @@ impl Pending {
         self.stall.as_ref().and_then(|s| s.deadline)
     }
 
-    /// The deadline passed: the next decode times out where it stalled.
-    pub(crate) fn expire(&mut self) {
-        if self.deadline().is_some() {
+    /// Time out where the decode stalled, if its deadline is past at `now`
+    /// (another decoder's earlier deadline must not cut this one short).
+    pub(crate) fn expire(&mut self, now: std::time::Instant) {
+        if self.deadline().is_some_and(|at| at <= now) {
             self.expired = true;
         }
     }
@@ -611,7 +612,7 @@ pub(crate) mod tests {
         assert_eq!(key(&mut p), Decoded::NeedMore);
         assert!(p.deadline().is_some(), "Esc waits for its gap");
         assert!(!p.ready(), "nothing new: no busy loop");
-        p.expire();
+        p.expire(later());
         assert_eq!(key(&mut p), Decoded::Key(KeyEvent::plain(KeyCode::Esc)));
         assert_eq!(p.deadline(), None);
 
@@ -643,7 +644,7 @@ pub(crate) mod tests {
         p.extend(b"\x1b[200~hel");
         assert_eq!(key(&mut p), Decoded::NeedMore);
         assert_eq!(p.deadline(), None, "a paste waits for its end only");
-        p.expire();
+        p.expire(later());
         p.extend(b"lo");
         assert_eq!(key(&mut p), Decoded::NeedMore, "no ESC: not re-scanned");
         // The end marker straddles two reads.
@@ -659,6 +660,31 @@ pub(crate) mod tests {
             Decoded::Key(KeyEvent::plain(KeyCode::Char('x')))
         );
         assert!(!p.ready());
+    }
+
+    /// Past every deadline a test sets.
+    fn later() -> std::time::Instant {
+        std::time::Instant::now() + Duration::from_secs(1)
+    }
+
+    #[test]
+    fn expire_waits_for_its_own_deadline() {
+        let mut p = Pending::default();
+        p.extend(b"\x1b[");
+        assert_eq!(p.next_key().expect("decode"), Decoded::NeedMore);
+        // An earlier deadline elsewhere (a lone Esc's 30 ms) passed, not this one.
+        p.expire(std::time::Instant::now());
+        assert_eq!(
+            p.next_key().expect("decode"),
+            Decoded::NeedMore,
+            "still waiting"
+        );
+        p.extend(b"A");
+        assert_eq!(
+            p.next_key().expect("decode"),
+            Decoded::Key(KeyEvent::plain(KeyCode::Up)),
+            "the sequence still finishes"
+        );
     }
 
     #[test]

@@ -530,11 +530,11 @@ impl Term {
     }
 
     /// A deadline passed with no more input: time out what was waiting.
-    pub(crate) fn expire(&mut self) {
-        self.bytes.expire();
-        self.chars.expire();
+    pub(crate) fn expire(&mut self, now: std::time::Instant) {
+        self.bytes.expire(now);
+        self.chars.expire(now);
         if let VtInput::Probing(at) = self.vt_input
-            && std::time::Instant::now() >= at
+            && now >= at
         {
             self.records_only();
         }
@@ -912,7 +912,7 @@ mod tests {
         let mut t = vt_term();
         t.vt_input = VtInput::Probing(std::time::Instant::now());
         assert!(t.deadline().is_some());
-        t.expire();
+        t.expire(std::time::Instant::now());
         assert_eq!(t.vt_input, VtInput::Off, "no reply in time");
     }
 

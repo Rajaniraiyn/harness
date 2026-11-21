@@ -458,9 +458,9 @@ impl Term {
         self.input.deadline()
     }
 
-    /// The deadline passed with no more input: the next read times it out.
-    pub(crate) fn expire(&mut self) {
-        self.input.expire();
+    /// A deadline passed with no more input: time out what was waiting.
+    pub(crate) fn expire(&mut self, now: Instant) {
+        self.input.expire(now);
     }
 
     /// (columns, rows); 80×24 when unknown.

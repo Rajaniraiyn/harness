@@ -483,7 +483,7 @@ async fn wait_input(term: &mut Term) -> io::Result<()> {
     if let Ok(r) = rt::timeout(left, input).await {
         r
     } else {
-        term.expire();
+        term.expire(std::time::Instant::now());
         Ok(())
     }
 }
