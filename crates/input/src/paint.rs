@@ -245,7 +245,7 @@ pub(crate) struct Painter {
 }
 
 impl Painter {
-    pub(crate) const fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             prompt: String::new(),
             cont: String::new(),
@@ -262,7 +262,7 @@ impl Painter {
             done: false,
             rows: Vec::new(),
             row_buf: String::new(),
-            menu: Menu::new(),
+            menu: Menu::default(),
             menu_shown: false,
             frame: String::new(),
         }
@@ -305,9 +305,10 @@ impl Painter {
     }
 
     /// OSC 133 `D`: previous command finished (only after an earlier `C`).
-    pub(crate) fn mark_finished(&mut self, status: i32) {
+    /// No exit status: the editor never learns the command's.
+    pub(crate) fn mark_finished(&mut self) {
         if self.caps.osc133 {
-            let _ = write!(self.frame, "\x1b]133;D;{status}\x07");
+            self.frame.push_str("\x1b]133;D\x07");
         }
     }
 

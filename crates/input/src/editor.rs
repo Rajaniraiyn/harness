@@ -90,7 +90,6 @@ enum Flow {
 pub struct Editor<H = ()> {
     helper: H,
     history: History,
-    status: i32,
     /// An OSC 133 `C` was sent; the next prompt closes it with `D`.
     executed: bool,
     paint: Painter,
@@ -105,7 +104,6 @@ impl<H> std::fmt::Debug for Editor<H> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Editor")
             .field("history", &self.history.len())
-            .field("status", &self.status)
             .field("tty", &self.tty)
             .finish_non_exhaustive()
     }
@@ -130,7 +128,6 @@ impl<H: Helper> Editor<H> {
         Self {
             helper,
             history: History::default(),
-            status: 0,
             executed: false,
             paint: Painter::new(),
             suggested: None,
@@ -174,7 +171,7 @@ impl<H: Helper> Editor<H> {
         let mut term = term.raw()?;
         self.paint.begin(prompt, *caps, term.size());
         if std::mem::take(&mut self.executed) {
-            self.paint.mark_finished(self.status);
+            self.paint.mark_finished();
         }
         self.history.rewind();
         self.suggested = None;
@@ -263,7 +260,6 @@ impl<H: Helper> Editor<H> {
             Action::Interrupt => {
                 self.paint.finish(line, "^C");
                 send(term, &mut self.paint)?;
-                self.status = 130;
                 return Err(io::ErrorKind::Interrupted.into());
             }
             // Ctrl+Z is job control on Unix, the console's EOF key on Windows.

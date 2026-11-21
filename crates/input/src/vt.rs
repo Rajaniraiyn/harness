@@ -10,15 +10,10 @@ use std::time::Duration;
 
 use super::keys::{KeyCode, KeyEvent, Mods};
 
-trait WithMods {
-    fn with(self, mods: Mods) -> Self;
-}
-
-impl WithMods for KeyEvent {
-    fn with(mut self, mods: Mods) -> Self {
-        self.mods |= mods;
-        self
-    }
+/// `k` with Alt held too.
+fn alt(mut k: KeyEvent) -> KeyEvent {
+    k.mods |= Mods::ALT;
+    k
 }
 
 /// Gap after `ESC` that makes it a standalone key rather than a sequence prefix.
@@ -73,7 +68,7 @@ fn decode_esc(src: &mut impl ByteSource) -> std::io::Result<Option<KeyEvent>> {
             Some(b'O') => decode_ss3(src)?,
             Some(b) => decode_alt_byte(b, src)?,
         }
-        .map(|k| k.with(Mods::ALT)),
+        .map(alt),
         b => decode_alt_byte(b, src)?,
     })
 }
@@ -84,7 +79,7 @@ fn decode_alt_byte(b: u8, src: &mut impl ByteSource) -> std::io::Result<Option<K
         0x1b => Some(KeyEvent::plain(KeyCode::Esc)),
         b => decode(b, src)?,
     };
-    Ok(key.map(|k| k.with(Mods::ALT)))
+    Ok(key.map(alt))
 }
 
 fn decode_ss3(src: &mut impl ByteSource) -> std::io::Result<Option<KeyEvent>> {

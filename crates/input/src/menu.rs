@@ -87,15 +87,6 @@ pub(crate) struct Menu {
 }
 
 impl Menu {
-    pub(crate) const fn new() -> Self {
-        Self {
-            start: 0,
-            items: Vec::new(),
-            sel: 0,
-            top: 0,
-        }
-    }
-
     pub(crate) fn is_open(&self) -> bool {
         !self.items.is_empty()
     }
