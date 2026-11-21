@@ -83,7 +83,7 @@ impl Files {
     pub fn open(dir: &Path) -> Option<Self> {
         let repo = git::discover(dir)?;
         let mut files = Self::empty(repo.index, repo.prefix, repo.sha_len);
-        files.load()?;
+        files.load(std::fs::metadata(&files.index).ok().as_ref())?;
         Some(files)
     }
 
@@ -110,24 +110,23 @@ impl Files {
     /// call it when a new mention starts, not per keystroke.
     pub fn refresh(&mut self) {
         let meta = std::fs::metadata(&self.index).ok();
-        let stamp = meta.map_or((0, None), |m| (m.len(), m.modified().ok()));
-        if stamp != self.stamp {
+        if stamp(meta.as_ref()) != self.stamp {
             // A failed reload keeps the previous listing.
-            let _ = self.load();
+            let _ = self.load(meta.as_ref());
         }
     }
 
-    /// Read the index; on failure the previous listing stays.
-    fn load(&mut self) -> Option<()> {
-        let meta = std::fs::metadata(&self.index).ok();
-        if meta.as_ref().is_some_and(|m| m.len() > MAX_INDEX) {
+    /// Read the index (`meta`: its metadata); on failure the previous
+    /// listing stays.
+    fn load(&mut self, meta: Option<&std::fs::Metadata>) -> Option<()> {
+        if meta.is_some_and(|m| m.len() > MAX_INDEX) {
             return None;
         }
         let data = std::fs::read(&self.index).ok()?;
         let mut paths = String::with_capacity(data.len() / 2);
         git::read_index(&data, self.sha_len, &self.prefix, &mut paths)?;
         drop(data);
-        self.stamp = meta.map_or((0, None), |m| (m.len(), m.modified().ok()));
+        self.stamp = stamp(meta);
         self.paths = paths;
         self.entries.clear();
         self.masks.clear();
@@ -217,17 +216,13 @@ impl Files {
     }
 
     fn rank(&mut self, query: &str, limit: usize) {
-        let mut top = std::mem::take(&mut self.top);
-        top.clear();
+        self.top.clear();
         if query.is_empty() {
-            let shallow = (0..)
-                .zip(&self.entries)
-                .filter(|&(_, &e)| !self.path_of(e).trim_end_matches('/').contains('/'));
-            top.extend(shallow.take(limit).map(|(i, _)| (0, i)));
-            self.top = top;
+            // Top level: the last segment starts the path.
+            let shallow = (0..).zip(&self.entries).filter(|(_, e)| e.base == 0);
+            self.top.extend(shallow.take(limit).map(|(i, _)| (0, i)));
             return;
         }
-        self.top = top;
         let now = Instant::now();
         self.recent.retain(|r| now.duration_since(r.3) < RECENT_FOR);
         if let Some(r) = self.recent.iter().find(|r| r.0 == query && r.1 == limit) {
@@ -336,6 +331,11 @@ impl Entry {
         let start = self.start as usize;
         &paths[start..start + usize::from(self.len)]
     }
+}
+
+/// What a reload is keyed on: the index file's size and mtime.
+fn stamp(meta: Option<&std::fs::Metadata>) -> (u64, Option<SystemTime>) {
+    meta.map_or((0, None), |m| (m.len(), m.modified().ok()))
 }
 
 /// Insert into the best-first `top` list of at most `limit`. Ties go to the
