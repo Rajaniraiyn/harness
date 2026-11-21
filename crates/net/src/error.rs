@@ -138,9 +138,9 @@ impl fmt::Display for NetError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Timeout { phase } => f.write_str(match phase {
-                TimeoutPhase::Connect => "Connect timeout",
-                TimeoutPhase::Idle => "Idle timeout",
-                TimeoutPhase::Total => "Total timeout",
+                TimeoutPhase::Connect => "connect timeout",
+                TimeoutPhase::Idle => "idle timeout",
+                TimeoutPhase::Total => "total timeout",
             }),
             Self::Dns(msg) => write!(f, "dns error: {msg}"),
             Self::Connect(msg) => write!(f, "connect error: {msg}"),
