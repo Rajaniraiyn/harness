@@ -3,10 +3,17 @@
 
 use super::buffer::Dir;
 
+/// Entries kept: a long-lived agent session must not grow without bound.
+const MAX_ENTRIES: usize = 1000;
+/// Bytes kept across entries (the newest is always kept, whatever its size).
+const MAX_BYTES: usize = 1 << 20;
+
 /// Accepted lines, oldest first, and where recall stands.
 #[derive(Debug, Default)]
 pub(crate) struct History {
     entries: Vec<String>,
+    /// Total length of `entries`.
+    bytes: usize,
     /// The entry shown; `entries.len()` is the draft.
     at: usize,
     /// The line being edited when recall began.
@@ -24,11 +31,23 @@ impl History {
         self.draft.clear();
     }
 
-    /// Remember an accepted line, unless empty or a repeat of the newest.
+    /// Remember an accepted line, unless empty or a repeat of the newest;
+    /// the oldest go once over [`MAX_ENTRIES`] or [`MAX_BYTES`].
     pub(crate) fn push(&mut self, line: &str) {
-        if !line.is_empty() && self.entries.last().is_none_or(|last| last != line) {
-            self.entries.push(line.to_owned());
+        if line.is_empty() || self.entries.last().is_some_and(|last| last == line) {
+            return;
         }
+        self.entries.push(line.to_owned());
+        self.bytes += line.len();
+        let mut drop = 0;
+        while drop + 1 < self.entries.len()
+            && (self.entries.len() - drop > MAX_ENTRIES || self.bytes > MAX_BYTES)
+        {
+            self.bytes -= self.entries[drop].len();
+            drop += 1;
+        }
+        self.entries.drain(..drop);
+        self.at = self.at.saturating_sub(drop);
     }
 
     /// The line one step in `dir` from the one shown (`None` past either
@@ -83,5 +102,22 @@ mod tests {
             "a new line recalls from the newest"
         );
         assert_eq!(h.step(Dir::Down, "b"), Some("next"), "with its own draft");
+    }
+
+    #[test]
+    fn oldest_entries_go_past_the_budget() {
+        let mut h = History::default();
+        for i in 0..MAX_ENTRIES + 5 {
+            h.push(&i.to_string());
+        }
+        assert_eq!(h.len(), MAX_ENTRIES);
+        assert_eq!(h.entries[0], "5", "oldest dropped");
+        let big = "x".repeat(MAX_BYTES / 2 + 1);
+        h.push(&big);
+        h.push(&format!("{big}y"));
+        assert_eq!(h.len(), 1, "bytes bound: only the newest fits");
+        h.push(&"z".repeat(2 * MAX_BYTES));
+        assert_eq!(h.len(), 1, "the newest stays, however long");
+        assert_eq!(h.bytes, 2 * MAX_BYTES);
     }
 }
