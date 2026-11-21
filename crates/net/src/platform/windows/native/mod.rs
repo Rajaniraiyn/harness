@@ -1002,8 +1002,10 @@ async fn exchange(
         }
 
         let code = policy::status(status)?;
-        let mut inflate = req
-            .decompress
+        // A HEAD / 204 / 304 response describes a representation it does
+        // not carry: nothing to decode, its fields stay as they are.
+        let body = req.method != Method::HEAD && !crate::util::bodyless(status);
+        let mut inflate = (req.decompress && body)
             .then(|| headers.get(header::CONTENT_ENCODING))
             .flatten()
             .and_then(|v| Coding::parse(v.as_bytes()))

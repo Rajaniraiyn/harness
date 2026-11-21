@@ -78,6 +78,8 @@ fn framing_keepalive_and_methods() {
         "/echo" => ok(&format!("{} {}", r.method, String::from_utf8_lossy(&r.body))),
         "/close" => b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nuntil-close".to_vec(),
         "/head" => b"HTTP/1.1 200 OK\r\nContent-Length: 42\r\n\r\n".to_vec(),
+        "/gzip-head" => b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 42\r\n\r\n".to_vec(),
+        "/gzip-304" => b"HTTP/1.1 304 Not Modified\r\nContent-Encoding: gzip\r\n\r\n".to_vec(),
         "/headers" => ok(&r.head.replace("\r\n", "|")),
         _ => b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_vec(),
     }
@@ -109,6 +111,20 @@ fn framing_keepalive_and_methods() {
             .await
             .expect("head");
         assert!(r.bytes().await.expect("body").is_empty());
+        // Bodyless answers describing a gzip representation: nothing to
+        // decode, the coding still named.
+        for (method, path) in [
+            (crate::Method::HEAD, "/gzip-head"),
+            (crate::Method::GET, "/gzip-304"),
+        ] {
+            let r = c
+                .send(Request::new(method, format!("{base}{path}")))
+                .await
+                .expect(path);
+            let coding = r.headers.get("content-encoding").map(http::HeaderValue::as_bytes);
+            assert_eq!(coding, Some(&b"gzip"[..]), "{path}");
+            assert!(r.bytes().await.expect(path).is_empty(), "{path}");
+        }
         let r = c
             .send(Request::get(format!("{base}/headers")))
             .await
