@@ -2,9 +2,9 @@
 //! (`GetAddrInfoExW`, completed on the OS resolver's own threads), Happy
 //! Eyeballs connect (RFC 8305, 250 ms stagger), `TCP_NODELAY`.
 //!
-//! Every wait is a [`rt::Registration`] readiness wait (one
-//! `ProcessSocketNotifications` port, drained by `rt`'s existing thread),
-//! so no thread is added and the woken task runs on its runtime's lane.
+//! Every wait is a [`rt::Registration`] readiness wait on `rt`'s reactor
+//! (one `ProcessSocketNotifications` port): this module adds no thread,
+//! and which thread runs a woken task is `rt`'s business.
 
 use std::cell::UnsafeCell;
 use std::future::poll_fn;

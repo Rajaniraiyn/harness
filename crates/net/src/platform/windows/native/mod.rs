@@ -407,7 +407,8 @@ impl Flow {
         }
     }
 
-    /// From now on, pause / resume / cancel also wake `driver`.
+    /// From now on, resume and cancel also wake `driver` (a pause needs no
+    /// wake: the driver reads `paused` before it delivers or grants window).
     fn attach_driver(&self, driver: &Waker) {
         let _ = self.driver.set(driver.clone());
     }

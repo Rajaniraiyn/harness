@@ -443,8 +443,8 @@ mod tests {
         assert_eq!(decode(Coding::Deflate, &raw, 3).expect("raw"), payload);
     }
 
-    /// A dynamic-Huffman stream with long back-references (`zlib.compress`
-    /// of 64 KiB of a repeating 7-byte pattern, level 9).
+    /// Long back-references across calls: a fixed-Huffman block of a
+    /// repeating 7-byte pattern, its window carried between feeds.
     #[test]
     fn dynamic_blocks_roundtrip_pattern() {
         // Built at test time: a stored + fixed stream is enough to exercise

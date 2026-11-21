@@ -92,8 +92,9 @@ pub(crate) struct Progress {
 }
 
 /// Outbound TLS 1.3-only `SChannel` credential for QUIC (one per client: its
-/// session cache resumes across connections). ChaCha20-Poly1305 and AES-CCM
-/// are disabled (no QUIC header protection for them on `BCrypt`).
+/// session cache resumes across connections). Only the AES-GCM suites, the
+/// two [`super::crypto`] implements (ChaCha20-Poly1305's header protection
+/// would need a raw `ChaCha20` block, which `BCrypt` lacks).
 pub(crate) struct Credential {
     handle: SecHandle,
     verify: Verify,

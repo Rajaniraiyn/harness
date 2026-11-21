@@ -8,9 +8,11 @@
 //! anti-deadlock probe), `NewReno` congestion control with `HyStart++`
 //! (RFC 9406) leaving slow start on a growing round trip, connection and
 //! stream flow control, Retry, peer-initiated key updates, idle timeout,
-//! `CONNECTION_CLOSE`. The client's connection ID is zero-length (one
-//! connected socket per connection), so it never issues or retires IDs and
-//! does not migrate.
+//! `CONNECTION_CLOSE`, stateless reset, one DPLPMTUD probe, `ACK_FREQUENCY`
+//! and a reordering threshold that adapts (undoing a spurious window cut).
+//! The client's connection ID is zero-length (one connected socket per
+//! connection), so it never issues IDs and does not migrate; it does
+//! rotate and retire the server's.
 
 #![expect(
     clippy::fn_params_excessive_bools,

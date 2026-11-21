@@ -6,8 +6,10 @@
 //!
 //! Control: our control stream carries SETTINGS (QPACK table capacity 0,
 //! so no QPACK streams are opened); the server's control stream is read
-//! for SETTINGS and GOAWAY; QPACK and unknown peer streams are drained and
-//! ignored. Server push is never enabled (no `MAX_PUSH_ID`).
+//! for SETTINGS and GOAWAY; the QPACK streams are checked to carry nothing
+//! a zero-capacity table allows; push and unknown peer streams are refused
+//! (`H3_STREAM_CREATION_ERROR`). Server push is never enabled (no
+//! `MAX_PUSH_ID`).
 
 use std::collections::VecDeque;
 
