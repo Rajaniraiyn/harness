@@ -96,6 +96,7 @@ pub(crate) struct Header<'a> {
     /// `None` = short header (1-RTT).
     pub(crate) long: Option<LongType>,
     pub(crate) version: u32,
+    pub(crate) dcid: &'a [u8],
     pub(crate) scid: &'a [u8],
     pub(crate) token: &'a [u8],
     /// Offset of the (protected) packet number.
@@ -121,10 +122,14 @@ pub(crate) fn parse_header(buf: &[u8], dcid_len: usize) -> Option<Header<'_>> {
     let mut r = Reader::new(buf);
     let first = r.u8()?;
     if first & 0x80 == 0 {
-        r.bytes(dcid_len)?;
+        if first & 0x40 == 0 {
+            return None; // the fixed bit (RFC 9000 §17.3.1)
+        }
+        let dcid = r.bytes(dcid_len)?;
         return Some(Header {
             long: None,
             version: VERSION,
+            dcid,
             scid: &[],
             token: &[],
             pn_at: r.at,
@@ -133,7 +138,7 @@ pub(crate) fn parse_header(buf: &[u8], dcid_len: usize) -> Option<Header<'_>> {
     }
     let version = r.u32()?;
     let dl = usize::from(r.u8()?);
-    r.bytes(dl)?; // ours: zero-length, the socket already demultiplexed
+    let dcid = r.bytes(dl)?;
     let sl = usize::from(r.u8()?);
     let scid = r.bytes(sl)?;
     if version == 0 {
@@ -141,11 +146,15 @@ pub(crate) fn parse_header(buf: &[u8], dcid_len: usize) -> Option<Header<'_>> {
         return Some(Header {
             long: None,
             version,
+            dcid,
             scid,
             token: r.bytes(r.left())?,
             pn_at: buf.len(),
             end: buf.len(),
         });
+    }
+    if first & 0x40 == 0 || dl > 20 || sl > 20 {
+        return None; // fixed bit; v1 IDs are at most 20 bytes (§17.2)
     }
     let ty = match (first >> 4) & 3 {
         0 => LongType::Initial,
@@ -157,6 +166,7 @@ pub(crate) fn parse_header(buf: &[u8], dcid_len: usize) -> Option<Header<'_>> {
         return Some(Header {
             long: Some(ty),
             version,
+            dcid,
             scid,
             token: r.bytes(r.left())?,
             pn_at: buf.len(),
@@ -175,6 +185,7 @@ pub(crate) fn parse_header(buf: &[u8], dcid_len: usize) -> Option<Header<'_>> {
     (end <= buf.len()).then_some(Header {
         long: Some(ty),
         version,
+        dcid,
         scid,
         token,
         pn_at,
@@ -198,17 +209,18 @@ pub(crate) fn decode_pn(largest: Option<u64>, truncated: u64, bits: u32) -> u64 
     }
 }
 
-/// Remove header protection and decrypt the packet `buf[..h.end]` in place.
-/// Returns (packet number, plaintext range).
+/// Remove header protection and decrypt the packet `buf` (exactly one
+/// packet) in place. Returns (packet number, plaintext range, key phase).
+/// Too short to hold a sample, or failing authentication: `None`.
 pub(crate) fn open(
     buf: &mut [u8],
     h_pn_at: usize,
-    end: usize,
     keys: &DirKeys,
     largest: Option<u64>,
     alt: Option<&super::crypto::PacketKey>,
 ) -> Option<(u64, std::ops::Range<usize>, bool)> {
-    let sample_at = h_pn_at + 4;
+    let end = buf.len();
+    let sample_at = h_pn_at.checked_add(4)?;
     let sample: [u8; SAMPLE] = buf.get(sample_at..sample_at + SAMPLE)?.try_into().ok()?;
     let mask = keys.header.mask(&sample).ok()?;
     let long = buf[0] & 0x80 != 0;

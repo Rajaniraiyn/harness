@@ -462,6 +462,7 @@ impl H3Conn {
                 }
                 Closed::Tls(t) => NetError::Tls(t),
                 Closed::Version => NetError::Connect("QUIC version not supported".into()),
+                Closed::Reset => NetError::Protocol("HTTP/3 connection reset by the server (stateless reset)".into()),
             };
             self.fail_all(s, &err);
         }

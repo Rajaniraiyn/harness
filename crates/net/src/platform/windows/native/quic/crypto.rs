@@ -340,6 +340,12 @@ impl DirKeys {
     }
 }
 
+/// Constant-time equality (stateless reset tokens).
+pub(crate) fn ct_eq(a: &[u8; 16], b: &[u8; 16]) -> bool {
+    let d = a.iter().zip(b).fold(0u8, |d, (x, y)| d | (x ^ y));
+    std::hint::black_box(d) == 0
+}
+
 /// Initial keys for a client's first destination connection ID:
 /// (client → server, server → client).
 pub(crate) fn initial(dcid: &[u8]) -> Result<(DirKeys, DirKeys), NetError> {

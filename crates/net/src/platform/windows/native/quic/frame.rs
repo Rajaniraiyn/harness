@@ -53,6 +53,7 @@ pub(crate) enum Frame<'a> {
         seq: u64,
         retire_prior_to: u64,
         cid: &'a [u8],
+        token: [u8; 16],
     },
     RetireConnectionId(u64),
     PathChallenge([u8; 8]),
@@ -73,6 +74,17 @@ impl Frame<'_> {
             Self::Padding | Self::Ack { .. } | Self::ConnectionClose { .. }
         )
     }
+}
+
+/// Stream counts are at most 2^60 (RFC 9000 §19.11).
+const MAX_STREAM_COUNT: u64 = 1 << 60;
+
+/// Stream and CRYPTO data end at or below 2^62 - 1 (RFC 9000 §19.6, §19.8).
+fn within_stream_limit(offset: u64, data: &[u8]) -> Result<(), u64> {
+    if offset + data.len() as u64 >= 1 << 62 {
+        return Err(FRAME_ENCODING_ERROR);
+    }
+    Ok(())
 }
 
 /// Parse the next frame; `Err(code)` is a transport error to close with.
@@ -130,10 +142,9 @@ pub(crate) fn parse<'a>(r: &mut Reader<'a>) -> Result<Frame<'a>, u64> {
         0x06 => {
             let offset = v(r)?;
             let n = usize::try_from(v(r)?).map_err(|_| e)?;
-            Frame::Crypto {
-                offset,
-                data: r.bytes(n).ok_or(e)?,
-            }
+            let data = r.bytes(n).ok_or(e)?;
+            within_stream_limit(offset, data)?;
+            Frame::Crypto { offset, data }
         }
         0x07 => {
             let n = usize::try_from(v(r)?).map_err(|_| e)?;
@@ -149,6 +160,7 @@ pub(crate) fn parse<'a>(r: &mut Reader<'a>) -> Result<Frame<'a>, u64> {
             } else {
                 r.bytes(r.left()).ok_or(e)?
             };
+            within_stream_limit(offset, data)?;
             Frame::Stream {
                 id,
                 offset,
@@ -161,12 +173,24 @@ pub(crate) fn parse<'a>(r: &mut Reader<'a>) -> Result<Frame<'a>, u64> {
             id: v(r)?,
             max: v(r)?,
         },
-        0x12 | 0x13 => Frame::MaxStreams {
-            bidi: ty == 0x12,
-            max: v(r)?,
-        },
-        0x14 | 0x16 | 0x17 => {
+        0x12 | 0x13 => {
+            let max = v(r)?;
+            if max > MAX_STREAM_COUNT {
+                return Err(e);
+            }
+            Frame::MaxStreams {
+                bidi: ty == 0x12,
+                max,
+            }
+        }
+        0x14 => {
             v(r)?;
+            Frame::Blocked
+        }
+        0x16 | 0x17 => {
+            if v(r)? > MAX_STREAM_COUNT {
+                return Err(e);
+            }
             Frame::Blocked
         }
         0x15 => {
@@ -178,15 +202,17 @@ pub(crate) fn parse<'a>(r: &mut Reader<'a>) -> Result<Frame<'a>, u64> {
             let seq = v(r)?;
             let retire_prior_to = v(r)?;
             let n = usize::from(r.u8().ok_or(e)?);
-            if n == 0 || n > 20 {
+            if n == 0 || n > 20 || retire_prior_to > seq {
                 return Err(e);
             }
             let cid = r.bytes(n).ok_or(e)?;
-            r.bytes(16).ok_or(e)?; // stateless reset token
+            let mut token = [0u8; 16];
+            token.copy_from_slice(r.bytes(16).ok_or(e)?);
             Frame::NewConnectionId {
                 seq,
                 retire_prior_to,
                 cid,
+                token,
             }
         }
         0x19 => Frame::RetireConnectionId(v(r)?),

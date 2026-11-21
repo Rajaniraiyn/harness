@@ -8,6 +8,8 @@ pub(crate) struct Peer {
     pub(crate) original_dcid: Option<Vec<u8>>,
     pub(crate) initial_scid: Option<Vec<u8>>,
     pub(crate) retry_scid: Option<Vec<u8>>,
+    /// For the handshake's connection ID (sequence 0).
+    pub(crate) stateless_reset_token: Option<[u8; 16]>,
     pub(crate) idle_ms: u64,
     pub(crate) max_udp_payload: u64,
     pub(crate) max_data: u64,
@@ -26,6 +28,7 @@ impl Default for Peer {
             original_dcid: None,
             initial_scid: None,
             retry_scid: None,
+            stateless_reset_token: None,
             idle_ms: 0,
             max_udp_payload: 65_527,
             max_data: 0,
@@ -43,13 +46,27 @@ impl Default for Peer {
 pub(crate) fn parse(b: &[u8]) -> Option<Peer> {
     let mut p = Peer::default();
     let mut r = Reader::new(b);
+    // Each known parameter at most once (RFC 9000 §7.4).
+    let mut seen = 0u32;
     while r.left() > 0 {
         let id = r.varint()?;
         let len = usize::try_from(r.varint()?).ok()?;
         let val = r.bytes(len)?;
-        let int = || Reader::new(val).varint();
+        if id < 32 {
+            if seen & (1 << id) != 0 {
+                return None;
+            }
+            seen |= 1 << id;
+        }
+        // An integer parameter is exactly one varint.
+        let int = || {
+            let mut r = Reader::new(val);
+            r.varint().filter(|_| r.left() == 0)
+        };
+        let cid = || (val.len() <= 20).then(|| val.to_vec());
         match id {
-            0x00 => p.original_dcid = Some(val.to_vec()),
+            0x00 => p.original_dcid = Some(cid()?),
+            0x02 => p.stateless_reset_token = Some(val.try_into().ok()?),
             0x01 => p.idle_ms = int()?,
             0x03 => p.max_udp_payload = int()?,
             0x04 => p.max_data = int()?,
@@ -59,8 +76,8 @@ pub(crate) fn parse(b: &[u8]) -> Option<Peer> {
             0x09 => p.max_streams_uni = int()?,
             0x0a => p.ack_delay_exponent = int()?,
             0x0b => p.max_ack_delay_ms = int()?,
-            0x0f => p.initial_scid = Some(val.to_vec()),
-            0x10 => p.retry_scid = Some(val.to_vec()),
+            0x0f => p.initial_scid = Some(cid()?),
+            0x10 => p.retry_scid = Some(cid()?),
             _ => {} // unknown / unused (incl. reserved greasing ids)
         }
     }
