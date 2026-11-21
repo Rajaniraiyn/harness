@@ -7,9 +7,10 @@
 //!
 //! `IDLE → SCHEDULED → RUNNING ⇄ NOTIFIED → … → COMPLETE`
 //!
-//! Only the thread that moves `SCHEDULED → RUNNING` touches the future. Wakes
-//! while `SCHEDULED`/`NOTIFIED`/`COMPLETE` are no-ops, so N wakes queue at most
-//! one job. The `JOIN` bit says a `JoinHandle` is alive: whichever of
+//! Only the thread that moves `SCHEDULED → RUNNING` touches the future. A
+//! wake while `SCHEDULED`/`NOTIFIED` queues nothing (it only publishes its
+//! writes to the coming poll), and one after `COMPLETE` does nothing, so N
+//! wakes queue at most one job. The `JOIN` bit says a `JoinHandle` is alive: whichever of
 //! completion / handle drop happens second owns (drops) the output.
 //!
 //! Worker turns: a backend runs each async-lane job with [`run_turn`]. While a
@@ -75,10 +76,15 @@ mod state {
     }
 
     /// Wake: `IDLE → SCHEDULED` (caller must queue) or `RUNNING → NOTIFIED`.
+    /// `SCHEDULED` and `NOTIFIED` stay as they are but are written back all
+    /// the same: the `Waker` contract makes every wake happen before the poll
+    /// it shares, and only a write (a release RMW) gives the next claim
+    /// something to acquire from this waker. `None` (no write) once `COMPLETE`.
     pub(super) const fn wake(s: u32) -> Option<u32> {
         match phase(s) {
             IDLE => Some(with(s, SCHEDULED)),
             RUNNING => Some(with(s, NOTIFIED)),
+            SCHEDULED | NOTIFIED => Some(s),
             _ => None,
         }
     }
@@ -772,19 +778,18 @@ mod checks {
         let next = match op {
             0 => {
                 let n = wake(s);
-                if let Some(n) = n {
-                    // Only IDLE needs a queue push, and it yields SCHEDULED.
-                    assert!(
-                        (phase(s) == IDLE) == (phase(n) == SCHEDULED),
-                        "wake schedules iff idle"
-                    );
-                } else {
-                    assert!(
-                        matches!(phase(s), SCHEDULED | NOTIFIED | COMPLETE),
-                        "wake no-op"
-                    );
-                }
-                n.unwrap_or(s)
+                // A wake of a live task always writes (it must publish the
+                // waker's writes to the poll it shares); only IDLE needs a
+                // queue push, and it yields SCHEDULED.
+                assert_eq!(n.is_none(), phase(s) == COMPLETE, "wake writes iff live");
+                let n = n.unwrap_or(s);
+                let want = match phase(s) {
+                    IDLE => SCHEDULED,
+                    RUNNING => NOTIFIED,
+                    p => p,
+                };
+                assert_eq!(phase(n), want, "wake transition");
+                n
             }
             1 | 2 => {
                 let n = if op == 1 { claim(s) } else { claim_cancel(s) };
