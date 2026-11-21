@@ -493,11 +493,27 @@ impl H3Conn {
         s
     }
 
-    /// Send the datagrams `batch[..ends[0]]`, `batch[ends[0]..ends[1]]`, ...
+    /// Send the datagrams `batch[..ends[0]]`, `batch[ends[0]..ends[1]]`, ...:
+    /// each run of equal-size ones (and one shorter after them) in one
+    /// send, which the stack segments ([`Udp::send`]).
     fn send_all(&self, batch: &[u8], ends: &[usize]) -> Option<std::io::Error> {
-        let mut from = 0;
-        for &end in ends {
-            if let Err(e) = self.sock.send(&batch[from..end]) {
+        let (mut from, mut i) = (0, 0);
+        while i < ends.len() {
+            let seg = ends[i] - from;
+            let mut end = ends[i];
+            i += 1;
+            while let Some(&next) = ends.get(i) {
+                if next - end > seg || next - from > super::udp::MAX_COALESCED {
+                    break;
+                }
+                let short = next - end < seg;
+                end = next;
+                i += 1;
+                if short {
+                    break;
+                }
+            }
+            if let Err(e) = self.sock.send(&batch[from..end], seg) {
                 return Some(e);
             }
             from = end;

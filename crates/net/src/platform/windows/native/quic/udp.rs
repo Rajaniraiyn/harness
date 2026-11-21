@@ -6,6 +6,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::os::windows::io::{AsRawSocket, FromRawSocket, OwnedSocket, RawSocket};
 use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 
 use rt::{Interest, Registration};
@@ -18,7 +19,8 @@ const SIO_UDP_CONNRESET: u32 = 0x9800_000C;
 
 const _: () = assert!(size_of::<ws::CMSGHDR>() == 16, "the control-buffer layout `try_recv` reads");
 
-/// Largest receive the stack may coalesce (URO) into one buffer.
+/// Largest receive the stack may coalesce (URO) into one buffer, and the
+/// largest run of datagrams handed to it in one send (USO).
 pub(crate) const MAX_COALESCED: usize = 65_000;
 
 #[derive(Debug)]
@@ -27,6 +29,9 @@ pub(crate) struct Udp {
     /// Receive offload is on: receives go through `WSARecvMsg`, which
     /// reports the segment size of a coalesced batch.
     recvmsg: ws::LPFN_WSARECVMSG,
+    /// Send offload: one send of equal-size datagrams back to back is
+    /// split by the stack (`UDP_SEND_MSG_SIZE`). Cleared if a send refuses it.
+    segments: AtomicBool,
 }
 
 /// `WSARecvMsg`, an extension function: looked up through a socket.
@@ -125,8 +130,20 @@ impl Udp {
             ws::setsockopt(raw, ws::IPPROTO_UDP, ws::UDP_RECV_MAX_COALESCED_SIZE, (&raw const max).cast(), 4)
         } == 0;
         let recvmsg = if uro { recvmsg_fn(raw) } else { None };
+        // UDP send offload (Windows 10 2004+): the option is readable
+        // where the stack segments sends.
+        let mut seg = 0u32;
+        let mut seg_len = 4i32;
+        // SAFETY: valid socket; a 4-byte DWORD option and its length.
+        let uso = unsafe {
+            ws::getsockopt(raw, ws::IPPROTO_UDP, ws::UDP_SEND_MSG_SIZE, (&raw mut seg).cast(), &raw mut seg_len)
+        } == 0;
         let reg = Registration::new(owned, Interest::READ_WRITE)?;
-        Ok(Self { reg, recvmsg })
+        Ok(Self {
+            reg,
+            recvmsg,
+            segments: AtomicBool::new(uso),
+        })
     }
 
     /// Receives may hold several datagrams ([`MAX_COALESCED`] bytes).
@@ -193,18 +210,68 @@ impl Udp {
         self.reg.poll_io(cx, Interest::READABLE, || self.try_recv(buf))
     }
 
-    /// Send one datagram. A full socket buffer, or a datagram over the
-    /// local link's MTU (a PMTU probe; DF is set), drops it: QUIC treats
-    /// it as lost.
-    pub(crate) fn send(&self, datagram: &[u8]) -> io::Result<()> {
-        // SAFETY: `datagram` is readable for its length.
-        let n = unsafe { ws::send(self.raw(), datagram.as_ptr(), datagram.len() as i32, 0) };
-        if n == ws::SOCKET_ERROR {
-            let e = last_error();
-            if e.kind() != io::ErrorKind::WouldBlock && e.raw_os_error() != Some(ws::WSAEMSGSIZE) {
-                return Err(e);
+    /// Send datagrams of `seg` bytes laid back to back in `run` (the last
+    /// may be shorter; at most [`MAX_COALESCED`] bytes): one call where
+    /// the stack segments sends, else one per datagram. A full socket
+    /// buffer, or a datagram over the local link's MTU (a PMTU probe; DF
+    /// is set), drops them: QUIC treats them as lost.
+    pub(crate) fn send(&self, run: &[u8], seg: usize) -> io::Result<()> {
+        if run.len() > seg && self.segments.load(Ordering::Relaxed) {
+            match self.send_segmented(run, seg) {
+                Err(e) if e.raw_os_error() == Some(ws::WSAEINVAL) || e.raw_os_error() == Some(ws::WSAEOPNOTSUPP) => {
+                    self.segments.store(false, Ordering::Relaxed);
+                }
+                r => return dropped_ok(r),
             }
         }
+        for d in run.chunks(seg.max(1)) {
+            // SAFETY: `d` is readable for its length.
+            let n = unsafe { ws::send(self.raw(), d.as_ptr(), d.len() as i32, 0) };
+            dropped_ok(if n == ws::SOCKET_ERROR { Err(last_error()) } else { Ok(()) })?;
+        }
         Ok(())
+    }
+
+    /// One `WSASendMsg` with `UDP_SEND_MSG_SIZE` = `seg`.
+    fn send_segmented(&self, run: &[u8], seg: usize) -> io::Result<()> {
+        let mut data = ws::WSABUF {
+            len: run.len() as u32,
+            buf: run.as_ptr().cast_mut(),
+        };
+        // CMSGHDR { cmsg_len: WSA_CMSG_LEN(4) = 20, IPPROTO_UDP,
+        // UDP_SEND_MSG_SIZE } in words 0-1, the u32 segment size in word 2.
+        let mut control = [
+            20u64,
+            u64::from(ws::IPPROTO_UDP as u32) | (u64::from(ws::UDP_SEND_MSG_SIZE as u32) << 32),
+            seg as u64,
+        ];
+        let msg = ws::WSAMSG {
+            name: null_mut(),
+            namelen: 0,
+            lpBuffers: &raw mut data,
+            dwBufferCount: 1,
+            Control: ws::WSABUF {
+                len: size_of_val(&control) as u32,
+                buf: control.as_mut_ptr().cast(),
+            },
+            dwFlags: 0,
+        };
+        let mut n = 0u32;
+        // SAFETY: `msg` and the buffers it points at live across the call
+        // (the stack only reads them); non-overlapped, so it completes (or
+        // fails) before returning.
+        if unsafe { ws::WSASendMsg(self.raw(), &raw const msg, 0, &raw mut n, null_mut(), None) } != 0 {
+            return Err(last_error());
+        }
+        Ok(())
+    }
+}
+
+/// A send the socket could not take now (buffer full) or a datagram over
+/// the link MTU is a lost packet, not an error.
+fn dropped_ok(r: io::Result<()>) -> io::Result<()> {
+    match r {
+        Err(e) if e.kind() != io::ErrorKind::WouldBlock && e.raw_os_error() != Some(ws::WSAEMSGSIZE) => Err(e),
+        _ => Ok(()),
     }
 }
