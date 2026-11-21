@@ -68,6 +68,8 @@ pub(crate) fn parse(b: &[u8]) -> Option<Peer> {
             r.varint().filter(|_| r.left() == 0)
         };
         let cid = || (val.len() <= 20).then(|| val.to_vec());
+        // A stream count above 2^60 could not be opened (§18.2).
+        let streams = || int().filter(|&n| n <= 1 << 60);
         match id {
             0x00 => p.original_dcid = Some(cid()?),
             0x02 => p.stateless_reset_token = Some(val.try_into().ok()?),
@@ -76,18 +78,19 @@ pub(crate) fn parse(b: &[u8]) -> Option<Peer> {
             0x04 => p.max_data = int()?,
             0x06 => p.max_stream_data_bidi_remote = int()?,
             0x07 => p.max_stream_data_uni = int()?,
-            0x08 => p.max_streams_bidi = int()?,
-            0x09 => p.max_streams_uni = int()?,
+            0x08 => p.max_streams_bidi = streams()?,
+            0x09 => p.max_streams_uni = streams()?,
             0x0a => p.ack_delay_exponent = int()?,
             0x0b => p.max_ack_delay_ms = int()?,
             0x0f => p.initial_scid = Some(cid()?),
             0x10 => p.retry_scid = Some(cid()?),
+            MIN_ACK_DELAY if p.min_ack_delay_us.is_some() => return None,
             MIN_ACK_DELAY => p.min_ack_delay_us = Some(int()?),
             _ => {} // unknown / unused (incl. reserved greasing ids)
         }
     }
     // min_ack_delay above max_ack_delay is a TRANSPORT_PARAMETER_ERROR.
-    let min_ok = p.min_ack_delay_us.is_none_or(|m| m <= p.max_ack_delay_ms * 1000);
+    let min_ok = p.min_ack_delay_us.is_none_or(|m| m <= p.max_ack_delay_ms.saturating_mul(1000));
     (p.max_udp_payload >= 1200 && p.ack_delay_exponent <= 20 && p.max_ack_delay_ms < 1 << 14 && min_ok)
         .then_some(p)
 }
@@ -183,5 +186,18 @@ mod tests {
         put_int(&mut b, 0x03, 1000);
         assert!(parse(&b).is_none(), "max_udp_payload < 1200");
         assert!(parse(&[0x04, 0x05, 0x01]).is_none(), "truncated");
+        let one = |id: u64, v: u64| {
+            let mut b = Vec::new();
+            put_int(&mut b, id, v);
+            b
+        };
+        assert!(parse(&one(0x08, 1 << 60)).is_some(), "2^60 streams");
+        assert!(parse(&one(0x09, (1 << 60) + 1)).is_none(), "more than 2^60 streams");
+        let mut b = one(0x0b, (1 << 62) - 1);
+        b.extend(one(MIN_ACK_DELAY, 1));
+        assert!(parse(&b).is_none(), "huge max_ack_delay: rejected, no overflow");
+        let mut b = one(MIN_ACK_DELAY, 1);
+        b.extend(one(MIN_ACK_DELAY, 1));
+        assert!(parse(&b).is_none(), "duplicate min_ack_delay");
     }
 }
