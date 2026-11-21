@@ -51,7 +51,8 @@ impl IoSource for OsIo {
         let r = reactor()?;
         let token = r.slab().insert(Arc::clone(ready));
         if let Err(e) = r.add(fd.as_fd(), interest_to_events(interest), token) {
-            r.slab().remove(token);
+            let ours = r.slab().remove(token);
+            drop(ours);
             return Err(e);
         }
         Ok(Self { fd, token })
@@ -71,7 +72,10 @@ impl Drop for OsIo {
         if let Ok(r) = reactor() {
             // DEL before freeing the token; the fd closes after this body.
             let _ = epoll::delete(&r.epfd, &self.fd);
-            r.slab().remove(self.token);
+            // The slab's count may be the cell's last: its wakers drop
+            // after the guard (their drop may (de)register).
+            let last = r.slab().remove(self.token);
+            drop(last);
         }
     }
 }
@@ -84,17 +88,32 @@ pub(super) struct Reactor {
     launches: Mutex<Vec<Launch>>,
 }
 
+/// Registrations by token: `generation << 32 | index`. A slot whose
+/// generation is spent is retired rather than reused, so a stale token can
+/// never match again and no token reaches the reserved range above
+/// [`MAX_TOKEN`].
 #[derive(Default)]
 struct Slab {
     entries: Vec<(u32, Option<Arc<RegReady>>)>,
     free: Vec<u32>,
 }
 
+/// The last generation a slot is used with (retired after it).
+const LAST_GENERATION: u32 = u32::MAX - 1;
+/// The largest slab token; the reserved ones ([`LAUNCH_TOKEN`], the timer
+/// drivers') are above it.
+const MAX_TOKEN: u64 = (LAST_GENERATION as u64) << 32 | u32::MAX as u64;
+// The timer drivers' tokens are the top `CLASSES` ones (`timerfd`).
+const _: () = assert!(
+    MAX_TOKEN < LAUNCH_TOKEN && (crate::time::CLASSES as u64) <= u64::MAX - LAUNCH_TOKEN,
+    "rt: reserved epoll tokens overlap"
+);
+
 impl Slab {
     fn insert(&mut self, ready: Arc<RegReady>) -> u64 {
         let idx = self.free.pop().unwrap_or_else(|| {
             self.entries.push((0, None));
-            (self.entries.len() - 1) as u32
+            u32::try_from(self.entries.len() - 1).expect("rt: epoll slab full")
         });
         let entry = &mut self.entries[idx as usize];
         entry.1 = Some(ready);
@@ -109,15 +128,21 @@ impl Slab {
         ready.as_ref()
     }
 
-    fn remove(&mut self, token: u64) {
+    /// Free `token`'s slot; returns its cell for the caller to drop once the
+    /// slab lock is released.
+    #[must_use = "drop the cell outside the slab lock"]
+    fn remove(&mut self, token: u64) -> Option<Arc<RegReady>> {
         let idx = token as u32;
-        if let Some(entry) = self.entries.get_mut(idx as usize)
-            && entry.0 == (token >> 32) as u32
-            && entry.1.take().is_some()
-        {
-            entry.0 = entry.0.wrapping_add(1);
+        let entry = self
+            .entries
+            .get_mut(idx as usize)
+            .filter(|e| e.0 == (token >> 32) as u32)?;
+        let ready = entry.1.take()?;
+        if entry.0 < LAST_GENERATION {
+            entry.0 += 1;
             self.free.push(idx);
         }
+        Some(ready)
     }
 }
 
@@ -285,11 +310,71 @@ mod tests {
         let mut s = Slab::default();
         let cell = || Arc::new(RegReady::for_test());
         let a = s.insert(cell());
-        s.remove(a);
+        assert!(s.remove(a).is_some(), "removed");
+        assert!(s.remove(a).is_none(), "once");
         let b = s.insert(cell());
         assert_ne!(a, b, "reused slot must get a new token");
         assert!(s.get(a).is_none(), "stale token");
         assert!(s.get(b).is_some(), "live token");
+    }
+
+    /// A slot whose generation is spent is retired: its tokens never come
+    /// back, and none reaches the reserved range.
+    #[test]
+    fn spent_slots_retire() {
+        let mut s = Slab::default();
+        let a = s.insert(Arc::new(RegReady::for_test()));
+        s.entries[0].0 = LAST_GENERATION;
+        let last = (u64::from(LAST_GENERATION) << 32) | (a & 0xffff_ffff);
+        assert!(s.remove(last).is_some(), "the last generation is used");
+        assert!(s.free.is_empty(), "and the slot retired");
+        let b = s.insert(Arc::new(RegReady::for_test()));
+        assert_ne!(b as u32, a as u32, "a fresh slot");
+        assert!(
+            last <= MAX_TOKEN && b <= MAX_TOKEN,
+            "below the reserved tokens"
+        );
+    }
+
+    /// A cell whose last count is the slab's is dropped by the caller, after
+    /// the slab lock: a waker dropped with it may register again.
+    #[test]
+    fn last_cell_drops_outside_the_slab_lock() {
+        use std::os::fd::OwnedFd;
+        use std::os::unix::net::UnixStream;
+        use std::task::{Context, Wake, Waker};
+
+        fn registered() -> (crate::Registration, UnixStream) {
+            let (a, b) = UnixStream::pair().expect("socketpair");
+            a.set_nonblocking(true).expect("nonblocking");
+            let reg = crate::Registration::new(OwnedFd::from(a), Interest::READABLE);
+            (reg.expect("register"), b)
+        }
+        struct Reregister;
+        #[expect(clippy::manual_noop_waker, reason = "its drop is the point")]
+        impl Wake for Reregister {
+            fn wake(self: Arc<Self>) {}
+        }
+        impl Drop for Reregister {
+            fn drop(&mut self) {
+                drop(registered());
+            }
+        }
+        let (reg, _peer) = registered();
+        let waker = Waker::from(Arc::new(Reregister));
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            assert!(
+                reg.poll_ready(&mut Context::from_waker(&waker), Interest::READABLE)
+                    .is_pending()
+            );
+            drop(waker);
+            // The slab holds the cell's last count once `reg` drops its own.
+            drop(reg);
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(5))
+            .expect("a waker dropped under the slab lock deadlocked");
     }
 
     #[test]

@@ -155,8 +155,13 @@ struct Shard {
     next_id: u64,
 }
 
+/// [`Qos`] classes: one driver each.
+pub(crate) const CLASSES: usize = 5;
+// `EMPTIED` holds a bit per class below `OPEN`; `occupied` one per shard.
+const _: () = assert!(CLASSES <= 7 && SHARDS <= 16, "rt: timer bit sets too narrow");
+
 /// One driver per class, indexed by `Qos as usize`.
-pub(crate) static DRIVERS: [Driver; 5] = [
+pub(crate) static DRIVERS: [Driver; CLASSES] = [
     Driver::new(Qos::Background),
     Driver::new(Qos::Utility),
     Driver::new(Qos::Default),
