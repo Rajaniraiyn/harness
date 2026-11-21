@@ -269,8 +269,10 @@ impl Space {
 /// One stream's state (both halves; a unidirectional stream uses one).
 #[derive(Debug, Default)]
 struct Stream {
-    /// Unacknowledged + unsent bytes from `tx_base`.
-    tx: Vec<u8>,
+    /// Unacknowledged + unsent bytes from `tx_base`. A ring: freeing the
+    /// acknowledged prefix is O(freed), where a `Vec` moved every byte
+    /// still queued on each ACK (a 10 MB upload went quadratic).
+    tx: VecDeque<u8>,
     tx_base: u64,
     /// Next new offset to send.
     tx_next: u64,
@@ -579,7 +581,7 @@ impl Conn {
         if s.tx_fin {
             return;
         }
-        s.tx.extend_from_slice(data);
+        s.tx.extend(data);
         s.tx_fin = fin;
         if s.has_tx() && self.state == State::Established && !self.send_queue.contains(&id) {
             self.send_queue.push_back(id);
@@ -1834,7 +1836,15 @@ impl Conn {
             }
             frame::put_stream_header(out, id, off, n, fin);
             let from = (off - s.tx_base) as usize;
-            out.extend_from_slice(&s.tx[from..from + n]);
+            let (a, b) = s.tx.as_slices();
+            let (a, b) = if from >= a.len() {
+                (&b[from - a.len()..], &[][..])
+            } else {
+                (&a[from..], b)
+            };
+            let k = n.min(a.len());
+            out.extend_from_slice(&a[..k]);
+            out.extend_from_slice(&b[..n - k]);
             if retx {
                 let first = &mut s.tx_lost[0];
                 first.0 += n as u64;
