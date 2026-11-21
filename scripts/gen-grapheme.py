@@ -83,7 +83,8 @@ def main():
         cls[c] = NUM[name]
     # ASCII is decided before the table is consulted (`class` in grapheme.rs).
     runs = [c for c in range(0x80, MAX) if cls[c] != cls[c - 1]]
-    runs.insert(0, 0x80) if runs[:1] != [0x80] else None
+    if runs[:1] != [0x80]:
+        runs.insert(0, 0x80)
     table = [c << 5 | cls[c] for c in runs]
     # BLOCKS[b]: the run holding the first code point of block b (or the first run).
     blocks, i = [], 0
