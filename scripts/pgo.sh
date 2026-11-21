@@ -29,7 +29,8 @@ build=(--release --target "$host")
 [ -n "${FEATURES:-}" ] && build+=(--features "$FEATURES")
 if [ -n "${NIGHTLY:-}" ]; then
   base+=(-Zlocation-detail=none)
-  build+=(-Zbuild-std=std,panic_abort -Zbuild-std-features=optimize_for_size)
+  # As `mise run build-min` (optimize_for_size breaks std on Windows, 1.102).
+  build+=(-Zbuild-std=std,panic_abort)
 fi
 
 echo "== instrumented build"

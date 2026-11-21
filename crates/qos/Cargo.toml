@@ -8,9 +8,6 @@ description = "OS-native scheduling intent (QoS)"
 [lints]
 workspace = true
 
-[package.metadata.kani]
-flags = "--output-format=terse"
-
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Threading"] }
 

@@ -128,17 +128,10 @@ futures-core = { workspace = true }
 opt-level = 0
 debug = "line-tables-only"
 
+# Dependencies fast, our own crates debuggable: `"*"` never matches a
+# workspace member, so they keep the profile's 0.
 [profile.dev.package."*"]
 opt-level = 3
-
-[profile.dev.package.qos]
-opt-level = 0
-
-[profile.dev.package.net]
-opt-level = 0
-
-[profile.dev.package.rt]
-opt-level = 0
 
 [profile.dev.build-override]
 opt-level = 3
@@ -148,9 +141,11 @@ lto = "fat"
 codegen-units = 1
 strip = "symbols"
 panic = "abort"
-# Size by default; speed where bytes flow or keys repaint (measured, not guessed:
-# all-3 is 776 KB, this layout 682 KB). Generic code is compiled in the crate
-# that instantiates it, so `harness` carries the editor's `Editor<Mentions>`.
+# Size by default; speed where bytes flow or keys repaint (measured, not
+# guessed: 776 KB at all-3, 682 KB this layout when chosen, 2026-11-20;
+# docs/DECISIONS.md §1).
+# Generic code is compiled in the crate that instantiates it, so `harness`
+# carries the editor's `Editor<Mentions>`.
 opt-level = "z"
 
 # The data path: runtime, transports, and what parses or moves their bytes.

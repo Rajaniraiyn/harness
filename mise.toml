@@ -24,14 +24,16 @@ tags = ["release"]
 run = "cargo build --release"
 
 [tasks.build-min]
-description = "Smallest release binary (nightly): std rebuilt with our profile, size-optimized, no panic locations"
-# Measured on Windows: 522 KB (stable `build`) -> 431 KB. Panic messages stay;
-# file/line print as <redacted>. Idle RSS, startup and find typing unchanged
-# or faster. -Cpanic=immediate-abort would save 20 KB more but makes a panic a
-# silent crash (rejected, docs/DECISIONS.md §2). Output: target/<host>/release/.
+description = "Smallest release binary (nightly): std rebuilt with our profile, no panic locations"
+# Measured on Windows (2026-11-21): 523,776 B (stable `build`) -> 459,264 B.
+# Panic messages stay; file/line print as <redacted>. The std feature
+# `optimize_for_size` (431 KB on 2026-11-20) no longer compiles std for
+# Windows on nightly 1.102 (docs/OPTIMIZATION.md, Lanes). -Cpanic=immediate-abort
+# would save 20 KB more but makes a panic a silent crash (rejected,
+# docs/DECISIONS.md §2). Output: target/<host>/release/.
 depends = ["build-min-setup"]
 env = { RUSTFLAGS = "-Zlocation-detail=none" }
-run = "cargo +nightly build --release --target host-tuple -Zbuild-std=std,panic_abort -Zbuild-std-features=optimize_for_size"
+run = "cargo +nightly build --release --target host-tuple -Zbuild-std=std,panic_abort"
 
 [tasks.build-min-setup]
 description = "Install the nightly toolchain + rust-src for build-min"
@@ -82,6 +84,8 @@ description = "Clippy every OS backend from any host (no linkers needed)"
 run = [
   "cargo clippy --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings",
   "cargo clippy --workspace --all-targets --target aarch64-pc-windows-msvc -- -D warnings",
+  "cargo clippy --workspace --all-targets --target x86_64-pc-windows-msvc --features winsock -- -D warnings",
+  "cargo clippy --workspace --all-targets --target aarch64-pc-windows-msvc --features winsock -- -D warnings",
   "cargo clippy --workspace --all-targets --target x86_64-unknown-linux-gnu -- -D warnings",
   "cargo clippy --workspace --all-targets --target aarch64-unknown-linux-gnu -- -D warnings",
   "cargo clippy --workspace --all-targets --target aarch64-apple-darwin -- -D warnings",
@@ -90,9 +94,9 @@ run = [
 ]
 
 [tasks.kani]
-description = "Kani proofs (qos, input, rt lib, net lib)"
+description = "Kani proofs (find, input, rt lib, net lib)"
 run = """
-cargo kani -p qos
+cargo kani -p find
 cargo kani -p input
 cargo kani -p rt --lib
 cargo kani -p net --lib
@@ -107,6 +111,7 @@ description = "MIRI on portable surfaces (OS FFI tests ignored)"
 depends = ["miri-setup"]
 run = """
 cargo +nightly miri test -p qos --lib
+cargo +nightly miri test -p find --lib
 cargo +nightly miri test -p input --lib
 cargo +nightly miri test -p rt --lib
 cargo +nightly miri test -p net --lib
