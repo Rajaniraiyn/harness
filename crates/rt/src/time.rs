@@ -189,10 +189,19 @@ pub(crate) fn defer_disarm<R>(f: impl FnOnce() -> R) -> R {
     /// Restores the outer scope's bits and disarms this one's.
     struct Close(u8);
     impl Drop for Close {
+        #[inline]
         fn drop(&mut self) {
             let emptied = EMPTIED.replace(self.0) & !OPEN;
-            ones(emptied.into()).for_each(|i| DRIVERS[i].disarm_if_idle());
+            if emptied != 0 {
+                disarm_emptied(emptied);
+            }
         }
+    }
+    /// Out of line: every callback site inlines the scope, rarely this.
+    #[cold]
+    #[inline(never)]
+    fn disarm_emptied(emptied: u8) {
+        ones(emptied.into()).for_each(|i| DRIVERS[i].disarm_if_idle());
     }
     let _close = Close(EMPTIED.replace(OPEN));
     f()
