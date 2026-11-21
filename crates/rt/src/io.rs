@@ -154,6 +154,12 @@ impl RegReady {
         Some(Interest(armed & Interest::READ_WRITE.0))
     }
 
+    /// The directions currently armed.
+    #[cfg(windows)]
+    pub(crate) fn armed(&self) -> Interest {
+        Interest((self.state.load(Ordering::Acquire) >> ARMED_SHIFT) as u8 & Interest::READ_WRITE.0)
+    }
+
     fn disarm(&self, interest: Interest) {
         let _ = self.update(|s| Some(s & !(u32::from(interest.0) << ARMED_SHIFT)));
     }
@@ -436,6 +442,57 @@ mod tests {
         );
         cell.mark(Ready::WRITABLE.0, 0);
         assert_eq!(w.0.load(Ordering::SeqCst), 1, "writer woken");
+    }
+
+    /// A reader's re-arm that computed its mask before a writer's, but
+    /// reaches the OS after it, keeps the writer's direction armed.
+    #[test]
+    #[cfg(windows)]
+    fn a_late_narrow_rearm_keeps_the_other_direction() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::os::windows::io::OwnedSocket;
+        use std::time::Duration;
+
+        use super::Registration;
+        use crate::platform::IoSource as _;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let mut client = TcpStream::connect(listener.local_addr().expect("addr")).expect("connect");
+        let (mut server, _) = listener.accept().expect("accept");
+        client.set_nonblocking(true).expect("nonblocking");
+        // Fill the send buffer: not writable until the server reads.
+        let chunk = vec![0u8; 1 << 16];
+        let mut sent = 0;
+        while let Ok(n) = client.write(&chunk) {
+            sent += n;
+        }
+        // Registered for reads only: nothing is queued for writes yet.
+        let mut reg =
+            Registration::new(OwnedSocket::from(client), Interest::READABLE).expect("register");
+        reg.interest = Interest::READ_WRITE;
+        // The reader arms READABLE first, the writer WRITABLE and enables
+        // both; the reader's read-only ENABLE reaches the OS last.
+        let stale = reg.ready.arm(Interest::READABLE);
+        let both = reg.ready.arm(Interest::WRITABLE).expect("newly armed");
+        reg.source.arm(both).expect("enable");
+        reg.source
+            .arm(stale.unwrap_or(Interest::READABLE))
+            .expect("enable");
+        let drain = std::thread::spawn(move || {
+            let mut buf = vec![0u8; 1 << 16];
+            let mut got = 0;
+            while got < sent {
+                got += server.read(&mut buf).expect("read");
+            }
+            server
+        });
+        let writable = crate::run(crate::timeout(
+            Duration::from_secs(5),
+            std::future::poll_fn(|cx| reg.ready.poll(cx, Interest::WRITABLE)),
+        ));
+        assert!(writable.is_ok(), "write readiness lost to a stale re-arm");
+        drop(drain.join().expect("server"));
     }
 
     #[test]

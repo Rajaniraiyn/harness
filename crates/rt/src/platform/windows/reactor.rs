@@ -51,7 +51,7 @@ use std::os::windows::io::{
     AsRawHandle, AsRawSocket, FromRawHandle, OwnedHandle, OwnedSocket, RawSocket,
 };
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Once, OnceLock};
+use std::sync::{Arc, Mutex, Once, OnceLock, PoisonError};
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE, WAIT_TIMEOUT};
@@ -371,6 +371,8 @@ fn drain(port: &'static Port) {
 struct Key {
     ready: Arc<RegReady>,
     socket: OwnedSocket,
+    /// Serializes re-arms ([`OsIo::arm`]).
+    arming: Mutex<()>,
 }
 
 /// Report one dequeued batch of notifications.
@@ -446,6 +448,7 @@ impl IoSource for OsIo {
         let key = Arc::new(Key {
             ready: Arc::clone(ready),
             socket,
+            arming: Mutex::new(()),
         });
         // In the slab before the first ENABLE: a completion may follow at once.
         let token = port.keys.insert(Arc::clone(&key)).ok_or_else(|| {
@@ -468,13 +471,29 @@ impl IoSource for OsIo {
 
     /// One-shot registrations disable themselves on every notification; if the
     /// socket is already ready, enabling queues a completion right away.
-    fn arm(&self, interest: Interest) -> io::Result<()> {
+    ///
+    /// An ENABLE replaces the filter, so two re-arms racing (a reader's and a
+    /// writer's) must not let the older, narrower mask land last: the mask is
+    /// read afresh under the key's lock, so the last ENABLE carries every
+    /// direction armed before it (`_interest` may already be stale).
+    fn arm(&self, _interest: Interest) -> io::Result<()> {
+        let _arming = self
+            .key
+            .arming
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let armed = self.key.ready.armed();
+        if armed.bits() == 0 {
+            // A notification disarmed it meanwhile and woke the waiters,
+            // which re-arm from a fresh poll.
+            return Ok(());
+        }
         ctl(
             self.port,
             &self.key,
             self.token,
             SOCK_NOTIFY_OP_ENABLE,
-            filter(interest),
+            filter(armed),
         )
     }
 }
