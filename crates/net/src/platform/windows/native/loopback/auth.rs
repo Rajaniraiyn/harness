@@ -121,52 +121,64 @@ fn negotiate_server(status: u16) -> (u16, Arc<Mutex<Vec<Leg>>>) {
     };
     std::thread::spawn(move || {
         for conn in listener.incoming().flatten() {
-            let mut conn = Wire::new(conn);
-            let mut acceptor = Acceptor::new();
-            let token_of = |head: &Head| {
-                head.field(answer)
-                    .and_then(|v| v.strip_prefix("Negotiate "))
-                    .and_then(|t| unbase64(t.as_bytes()))
-            };
-            // Like http.sys: an unauthenticated request is declined before
-            // its body is read.
-            while let Some((head, body)) = conn.request(|h| token_of(h).is_none()) {
-                let token = token_of(&head);
-                // A declined body was never sent: the connection is done after the reply.
-                let owed = body.is_none();
-                let body = body.unwrap_or_default();
-                seen.lock().expect("legs").push(Leg {
-                    body: String::from_utf8_lossy(&body).into_owned(),
-                    authorized: token.is_some(),
-                });
-                let reply = match token {
-                    None => format!(
-                        "HTTP/1.1 {status} No\r\n{ask}: Negotiate\r\nContent-Length: 0\r\n\r\n"
-                    ),
-                    Some(t) => {
-                        let (accepted, out) = acceptor.step(t);
-                        if accepted {
-                            let text =
-                                format!("ok {} {}", head.line(), String::from_utf8_lossy(&body));
-                            format!(
-                                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{text}",
-                                text.len()
-                            )
-                        } else {
-                            format!(
-                                "HTTP/1.1 {status} No\r\n{ask}: Negotiate {}\r\nContent-Length: 0\r\n\r\n",
-                                base64(&out)
-                            )
-                        }
-                    }
+            // One thread per connection: one draining a body never holds up
+            // the next.
+            let seen = Arc::clone(&seen);
+            std::thread::spawn(move || {
+                let mut conn = Wire::new(conn);
+                let mut acceptor = Acceptor::new();
+                let token_of = |head: &Head| {
+                    head.field(answer)
+                        .and_then(|v| v.strip_prefix("Negotiate "))
+                        .and_then(|t| unbase64(t.as_bytes()))
                 };
-                if conn.write_all(reply.as_bytes()).is_err()
-                    || reply.contains("Connection: close")
-                    || owed
-                {
-                    break;
+                // Like http.sys: an unauthenticated request is declined before
+                // its body is read.
+                while let Some((head, body)) = conn.request(|h| token_of(h).is_none()) {
+                    let token = token_of(&head);
+                    // A declined body was never sent: the connection is done after the reply.
+                    let owed = body.is_none();
+                    let body = body.unwrap_or_default();
+                    seen.lock().expect("legs").push(Leg {
+                        body: String::from_utf8_lossy(&body).into_owned(),
+                        authorized: token.is_some(),
+                    });
+                    let reply = match token {
+                        None => format!(
+                            "HTTP/1.1 {status} No\r\n{ask}: Negotiate\r\nContent-Length: 0\r\n\r\n"
+                        ),
+                        Some(t) => {
+                            let (accepted, out) = acceptor.step(t);
+                            if accepted {
+                                let text = format!(
+                                    "ok {} {}",
+                                    head.line(),
+                                    String::from_utf8_lossy(&body)
+                                );
+                                format!(
+                                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{text}",
+                                    text.len()
+                                )
+                            } else {
+                                format!(
+                                    "HTTP/1.1 {status} No\r\n{ask}: Negotiate {}\r\nContent-Length: 0\r\n\r\n",
+                                    base64(&out)
+                                )
+                            }
+                        }
+                    };
+                    if conn.write_all(reply.as_bytes()).is_err()
+                        || reply.contains("Connection: close")
+                        // A client whose expectation wait ran out (a loaded
+                        // machine) sends the body anyway: read past it as
+                        // http.sys does, or closing on it would reset the
+                        // challenge away. One that waited closes instead.
+                        || (owed && conn.body(&head).is_none())
+                    {
+                        break;
+                    }
                 }
-            }
+            });
         }
     });
     (port, legs)
