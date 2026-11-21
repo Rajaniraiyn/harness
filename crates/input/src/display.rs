@@ -49,7 +49,8 @@ pub(crate) fn visible(s: &str, out: &mut String) {
     }
 }
 
-/// `s` without `ESC [ … final` and `ESC ] … (BEL | ESC \)` sequences.
+/// `s` without `ESC [ … final`, `ESC ] … (BEL | ESC \)` and other escape
+/// sequences (`ESC ( B`: intermediates, then one final character).
 pub(crate) fn strip_escapes(s: &str) -> std::borrow::Cow<'_, str> {
     if !s.contains('\x1b') {
         return s.into();
@@ -75,6 +76,11 @@ pub(crate) fn strip_escapes(s: &str) -> std::borrow::Cow<'_, str> {
                         break;
                     }
                 }
+            }
+            // nF: intermediates (`(`, `#`, …), then the final character.
+            Some('\x20'..='\x2f') => {
+                while it.next_if(|c| ('\x20'..='\x2f').contains(c)).is_some() {}
+                it.next();
             }
             _ => {}
         }
@@ -170,6 +176,18 @@ mod tests {
         assert_eq!(cols("你好"), 4);
         assert_eq!(cols("a\tb"), 2 + TAB_COLS);
         assert_eq!(cols("a\u{1b}b"), 3);
+    }
+
+    #[test]
+    fn escapes_strip_whole() {
+        for (s, plain) in [
+            ("\x1b[1m> \x1b[0m", "> "),
+            ("\x1b]0;t\x07> ", "> "),
+            ("\x1b(B> ", "> "),
+            ("\x1b#8\x1b7> ", "> "),
+        ] {
+            assert_eq!(strip_escapes(s), plain, "{s:?}");
+        }
     }
 
     #[test]
