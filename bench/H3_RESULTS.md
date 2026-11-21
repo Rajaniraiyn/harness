@@ -512,6 +512,77 @@ an `ENABLE_HTTP_PROTOCOL` flag.
    find the ~20 ms outlier (connect path, credential / session cache);
    target p99 ~4 ms.
 
+## WinHTTP HTTP/3 dial coalescing (2026-11-21)
+
+The matrix above reads WinHTTP's 58 QUIC connections at a cold 64-way
+start as "does not multiplex". It does, onto a connection that exists:
+with one request first (`bench-whprobe ... conc 640 64 h3,warm`), the same
+64 share 1 connection. The 58 are a cold-start race: each request that
+starts before any connection exists dials its own. `net` (default build)
+now holds HTTP/3 requests to a cold origin until the first one (the pilot)
+has written its head, then sends them onto its connection
+(`crates/net/src/platform/windows/dial.rs`). Once the origin is warm,
+requests go at once with no per-request bookkeeping, until one opens a
+connection itself (`CONNECTED_TO_SERVER`), which makes the origin cold again.
+
+HTTP/2 is not gated. A first version gated it too (one TCP connection
+instead of 54-60), and 64-way h2 lost 39% of its req/s at 0.95-1.66x the
+cycles/op (35.0k -> 21.3k). WinHTTP serves 64 streams on one TCP
+connection slower than it serves 64 connections. That version also
+gated every `burst` round behind a pilot, although the connection was
+warm (round p50 h2 3.5 -> 6.5 ms, h3 7.6 -> 13.0 ms). The warm state
+removes that.
+
+Paired against db3e1b6, 5 runs, `cold,seq,conc,burst,up1m,big,handshake`,
+`net-h3` / `net-h2` (`bench-net-proto`) with `BENCH_BASE` twins, then an
+A/A run (the candidate against a copy of itself) for the noise floor.
+The machine was slower in this pair than in the matrix (cold ~54 ms for
+every WinHTTP cell, ~30 ms earlier), so compare ratios. Ratio = median
+of per-run candidate / base ratios.
+
+| scenario | metric | net-h3 base | net-h3 now | ratio (min..max) | A/A ratio (min..max) |
+|---|---|---:|---:|---:|---:|
+| conc | QUIC connections | 64 | **1** | 0.02 | 1.00 |
+| conc | req/s | 17.4k | **19.8k** | 1.29 (0.73..1.59) | 0.90 (0.89..1.00) |
+| conc | cycles/op | 583k | 540k | 0.97 (0.77..1.59) | 1.01 (0.85..1.09) |
+| conc | cswitch/op | 5.49 | 5.78 | 1.06 (0.96..1.10) | 1.00 (0.93..1.05) |
+| conc | peak commit KB | 59,320 | 57,600 | 0.94 (0.66..1.15) | 1.00 (0.81..1.08) |
+| conc | settled private KB | 7,524 | 7,344 | 0.98 (0.72..5.19) | 1.07 (0.31..2.31) |
+| burst | round p50 / p99 µs | 6,088 / 10,735 | 6,439 / 10,893 | 1.02 / 1.02 | 1.02 / 1.01 |
+| burst | cycles/op | 877k | 838k | 0.95 (0.82..1.16) | 1.04 (0.94..1.35) |
+| seq | cycles/op | 369k | 346k | 0.95 (0.84..1.15) | 1.16 (0.76..1.37) |
+| seq | p50 / p99 µs | 191 / 552 | 188 / 505 | 0.98 / 1.00 | 1.28 / 1.02 |
+| handshake | p50 µs | 10,283 | 10,659 | 1.02 (0.98..1.06) | 0.96 (0.92..1.00) |
+| handshake | cycles/op | 4.41M | 4.70M | 1.00 (0.92..1.18) | 0.93 (0.85..0.96) |
+| big | MB/s | 299 | 318 | 1.06 (0.71..1.16) | 0.92 (0.82..1.69) |
+| up1m | MB/s | 94 | 62 | 1.15 (0.44..1.78) | 0.99 (0.83..1.16) |
+| cold | ms from `main` | 54.4 | 49.5 | 0.97 (0.71..3.29) | 1.00 (0.84..1.51) |
+
+`net-h2` (ungated, its code path unchanged but for one `req.h3` test):
+every ratio is inside its A/A range. The largest is seq cycles/op at 1.06
+(0.96..1.08), against an A/A range of 0.94..1.11. `up1m` h2, which read
+356 vs 781 MB/s under the first gate, reads 364 vs 207 MB/s now, and its
+own A/A ratio is 0.46. 1 MiB uploads swing ±80% between runs on this
+machine. That is noise, not a regression.
+
+`settled_private_kb` after a 64-way start is bimodal, with or without the
+gate: ~7 MB, or 35-50 MB when the 2 s settle ends before the segment heap
+decommits (base 49,956 in one run, the gated build 34-42 MB in three of
+five in the first pair). It does not follow the connection count.
+
+Size: harness.exe default build 500,224 -> 509,440 B (+9,216, on
+e10d9f1; text +8.7 KB on db3e1b6, cargo-bloat: `transfer::start` with the gate inlined +1.8 KB,
+the callback +1.5 KB, the session's drop of held requests +1.3 KB,
+`open_dial` +1.2 KB, `Dials::ended` +1.0 KB, the restart loop +0.7 KB).
+The Winsock build compiles none of it.
+
+What is left between WinHTTP h3 and ours (native-h3, same pair) is per-request cost
+inside WinHTTP and msquic.sys, not connections: 64-way 540k vs 90k
+cycles/op on one connection each (plus ~150k vs ~10k/op in the System
+process: `kcycles_op`), sequential 346k vs 124k, handshake p50 10.7 vs
+4.0 ms, cold 49.5 vs 13.5 ms. The earlier 5 MB/s h3 upload was the
+benchmark server's 64 KiB UDP receive buffer (330de93), not WinHTTP.
+
 ## startup & size
 
 | system | binary | startup_ms (noop, median of 20) | size_kb |

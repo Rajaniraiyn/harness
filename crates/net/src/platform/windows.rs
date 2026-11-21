@@ -7,6 +7,8 @@
 //! across origins. The `REDIRECT` callback strips those credentials. See
 //! `platform/mod.rs` for the backend policy mapping.
 
+#[cfg(not(feature = "winsock-transport"))]
+mod dial;
 mod ffi;
 #[cfg(feature = "winsock-transport")]
 mod native;
@@ -102,6 +104,9 @@ pub(super) struct Session {
     /// This `winhttp.dll` speaks HTTP/3 (probed once at open).
     #[cfg(not(feature = "winsock-transport"))]
     h3: bool,
+    /// One dial per origin at a time for HTTP/2 and HTTP/3.
+    #[cfg(not(feature = "winsock-transport"))]
+    dials: dial::Dials,
     /// System-proxy answers for the native stack, the only thing it opens
     /// a session for (`ProxyOptions::System`).
     #[cfg(feature = "winsock-transport")]
@@ -271,6 +276,8 @@ fn open_session(options: &ClientOptions) -> Result<Session, NetError> {
         handle,
         #[cfg(not(feature = "winsock-transport"))]
         h3,
+        #[cfg(not(feature = "winsock-transport"))]
+        dials: dial::Dials::default(),
         #[cfg(feature = "winsock-transport")]
         proxies: proxy::ProxyCache::default(),
     };

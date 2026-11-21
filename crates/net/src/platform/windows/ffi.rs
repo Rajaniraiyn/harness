@@ -1040,6 +1040,19 @@ fn query_headers_raw(request: Hinternet) -> Result<HeaderMap, NetError> {
 /// Protocol `WinHTTP` actually used for this request (HTTP/1.x from the
 /// status line).
 pub(super) fn query_version(request: Hinternet) -> Option<Version> {
+    let used = protocol_used(request)?;
+    Some(if used & wh::WINHTTP_PROTOCOL_FLAG_HTTP3 != 0 {
+        Version::HTTP_3
+    } else if used & wh::WINHTTP_PROTOCOL_FLAG_HTTP2 != 0 {
+        Version::HTTP_2
+    } else {
+        return Some(http1_version(request));
+    })
+}
+
+/// `WINHTTP_OPTION_HTTP_PROTOCOL_USED` (`WINHTTP_PROTOCOL_FLAG_*`, 0 =
+/// HTTP/1.x): known once the request has a connection, before the response.
+pub(super) fn protocol_used(request: Hinternet) -> Option<u32> {
     let mut used = 0u32;
     let mut len = size_of::<u32>() as u32;
     // SAFETY: out-pointers valid for the call.
@@ -1051,15 +1064,7 @@ pub(super) fn query_version(request: Hinternet) -> Option<Version> {
             &raw mut len,
         )
     };
-    Some(if ok == FALSE {
-        return None;
-    } else if used & wh::WINHTTP_PROTOCOL_FLAG_HTTP3 != 0 {
-        Version::HTTP_3
-    } else if used & wh::WINHTTP_PROTOCOL_FLAG_HTTP2 != 0 {
-        Version::HTTP_2
-    } else {
-        return Some(http1_version(request));
-    })
+    (ok != FALSE).then_some(used)
 }
 
 /// `HTTP/1.0` or `HTTP/1.1` from `WINHTTP_QUERY_VERSION` (stack buffer).

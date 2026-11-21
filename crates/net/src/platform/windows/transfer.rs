@@ -76,6 +76,7 @@ use bytes::{Bytes, BytesMut};
 use http::Uri;
 use windows_sys::Win32::Networking::WinHttp as wh;
 
+use super::dial::Ticket;
 use super::ffi::{self, Gate, Hinternet};
 use super::{Opened, Origin, Session, open_request};
 use crate::error::{NetError, TimeoutPhase};
@@ -157,6 +158,8 @@ pub(super) struct Transfer {
     /// [`crate::Timeouts::idle`].
     idle: Option<Duration>,
     deadline: Deadline,
+    /// The origin dial this request reports to ([`super::dial`]).
+    dial: Ticket,
 }
 
 /// What a resend needs; `attempt` counts the sends so far.
@@ -339,24 +342,54 @@ impl<'t> Claim<'t> {
     }
 }
 
-/// Start a request. Errors before the OS owns the context are returned
-/// directly; later ones arrive through `body_tx`.
+/// Start a request, through its origin's dial gate when it tries HTTP/3.
+/// Errors before the OS owns the context are returned directly; later ones
+/// arrive through `body_tx`.
 pub(super) fn start(
     session: &Arc<Session>,
     options: &Arc<ClientOptions>,
     req: Prepared,
     body_tx: ChunkSender,
 ) -> Result<(), NetError> {
-    open(session, options, req, body_tx, 1)
+    let quic = req.h3 && session.h3;
+    let (req, body_tx, ticket) = match quic.then(|| Origin::of(&req.uri)).flatten() {
+        None => (req, body_tx, Ticket::Free),
+        Some(origin) => match session.dials.enter(origin, req, body_tx, options) {
+            Some(admitted) => admitted,
+            None => return Ok(()),
+        },
+    };
+    resend(session, options, req, body_tx, 1, ticket)
 }
 
-/// [`start`] as send number `attempt` ([`policy::resend`]).
+/// Send an admitted request as send number `attempt`
+/// ([`policy::resend`]); a failure here ends a pilot's dial.
+fn resend(
+    session: &Arc<Session>,
+    options: &Arc<ClientOptions>,
+    req: Prepared,
+    body_tx: ChunkSender,
+    attempt: u8,
+    dial: Ticket,
+) -> Result<(), NetError> {
+    let pilot = match &dial {
+        Ticket::Pilot(origin, id) => Some((origin.clone(), *id)),
+        _ => None,
+    };
+    open(session, options, req, body_tx, attempt, dial).inspect_err(|err| {
+        if let Some((origin, id)) = &pilot {
+            session.dials.ended(session, origin, *id, Some(err));
+        }
+    })
+}
+
 fn open(
     session: &Arc<Session>,
     options: &Arc<ClientOptions>,
     req: Prepared,
     body_tx: ChunkSender,
     attempt: u8,
+    dial: Ticket,
 ) -> Result<(), NetError> {
     let body_len = req.body.as_ref().map_or(Ok(0), |b| {
         u32::try_from(b.len()).map_err(|_| {
@@ -366,11 +399,16 @@ fn open(
     let opened = open_request(session, &req, options)?;
     // `REDIRECT` reports the effective URL (and strips credentials).
     let follows = req.redirects.follows();
-    let flags = if follows {
+    let mut flags = if follows {
         FLAGS | wh::WINHTTP_CALLBACK_FLAG_REDIRECT
     } else {
         FLAGS
     };
+    // A request body delays `REQUEST_SENT` until the response: such a pilot
+    // opens its dial when the connection is ready to send instead.
+    if matches!(dial, Ticket::Pilot(..)) && req.body.is_some() {
+        flags |= wh::WINHTTP_CALLBACK_STATUS_SENDING_REQUEST;
+    }
     // Callback first: a close before the context is set reports context 0 (ignored).
     ffi::set_callback(opened.request.raw(), callback, flags)?;
     let Opened {
@@ -405,6 +443,7 @@ fn open(
             sleep: Mutex::new(None),
             waker: Waker::from(Arc::new(DeadlineWake(Weak::clone(weak)))),
         },
+        dial,
     });
     #[cfg(test)]
     super::LIVE_TRANSFERS.fetch_add(1, Ordering::SeqCst);
@@ -503,10 +542,46 @@ impl Transfer {
         self.arm(SENT, self.idle);
     }
 
-    /// The request head is written: idle replaces connect.
+    /// The request head is written: idle replaces connect, and the
+    /// origin's dial (if this request reports to one) has a connection.
     fn on_sent(&self) {
         if self.flags.fetch_or(SENT, Ordering::AcqRel) & SENT == 0 {
             self.arm_idle();
+            self.open_dial();
+        }
+    }
+
+    /// The connection is chosen: a pilot tells its dial the protocol. A
+    /// transfer already over (cancelled, its dial handed on) says nothing.
+    fn open_dial(&self) {
+        let Ticket::Pilot(origin, id) = &self.dial else {
+            return;
+        };
+        if self.flags.load(Ordering::Acquire) & DONE != 0 {
+            return;
+        }
+        if let Some(Some(protocol)) = self.gate.call(ffi::protocol_used) {
+            let session = &self.session.1;
+            session.dials.opened(session, origin, *id, protocol);
+        }
+    }
+
+    /// `CONNECTED_TO_SERVER`: a request to a warm origin found no pooled
+    /// connection, so the origin is cold again.
+    fn on_connected(&self) {
+        self.flags.fetch_or(FRESH, Ordering::AcqRel);
+        if let Ticket::Warm(origin) = &self.dial {
+            self.session.1.dials.cooled(origin);
+        }
+    }
+
+    /// The transfer is over: a pilot whose head never went out ends its
+    /// dial (`failed` = its error).
+    fn end_dial(&self, failed: Option<&NetError>) {
+        if let Ticket::Pilot(origin, id) = &self.dial {
+            let failed = failed.filter(|_| self.flags.load(Ordering::Acquire) & SENT == 0);
+            let session = &self.session.1;
+            session.dials.ended(session, origin, *id, failed);
         }
     }
 
@@ -541,6 +616,7 @@ impl Transfer {
         if self.mark_done() {
             // A held head was a real response: the error belongs to its body.
             self.release();
+            self.end_dial(Some(&err));
             self.body_tx.fail(err);
             self.gate.close();
         }
@@ -558,6 +634,7 @@ impl Transfer {
             self.release();
             self.body_tx.close();
             self.gate.close();
+            self.end_dial(None);
         }
     }
 
@@ -586,7 +663,8 @@ impl Transfer {
                 options,
                 attempt,
             } = again;
-            if let Err(err) = open(&self.session.1, &options, req, tx.clone(), attempt + 1) {
+            let dial = self.dial.clone();
+            if let Err(err) = resend(&self.session.1, &options, req, tx.clone(), attempt + 1, dial) {
                 tx.fail(err);
             }
             return;
@@ -768,9 +846,8 @@ unsafe extern "system" fn callback(
     let handled = rt::os_callback(|| match status {
         // The head is written: from here we wait to receive.
         wh::WINHTTP_CALLBACK_STATUS_REQUEST_SENT => ctx.on_sent(),
-        wh::WINHTTP_CALLBACK_STATUS_CONNECTED_TO_SERVER => {
-            ctx.flags.fetch_or(FRESH, Ordering::AcqRel);
-        }
+        wh::WINHTTP_CALLBACK_STATUS_SENDING_REQUEST => ctx.open_dial(),
+        wh::WINHTTP_CALLBACK_STATUS_CONNECTED_TO_SERVER => ctx.on_connected(),
         wh::WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE => ctx.on_send_complete(),
         wh::WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE => ctx.on_headers(),
         wh::WINHTTP_CALLBACK_STATUS_DATA_AVAILABLE => {

@@ -231,14 +231,19 @@ HTTP/3 shaped like our HTTP/2 layer (one driver task per connection,
 requests send inline under the lock), QPACK with table capacity 0. WinHTTP
 is only the proxy resolver there. The default build keeps WinHTTP's HTTP/3.
 
-**Why not WinHTTP's HTTP/3:** it does not multiplex. Counting connections at
-the server, 64 concurrent requests open 64 QUIC connections (MsQuic and
-quinn: 1), with raw synchronous WinHTTP as with `net`, and whatever
-`MAX_CONNS_PER_SERVER` (1, 4), `DISABLE_STREAM_QUEUE` or
-`FIRST_AVAILABLE_CONNECTION` say. Each request then pays its own packets,
-ACKs and connection state; that, not QUIC itself, is the 5x CPU gap to
-MsQuic at 64-way (1.8x sequential, table below). Nothing in our layer changes it (connect handle reuse does not
-either: raw WinHTTP shares one connect handle and opens 64 connections).
+**Why not WinHTTP's HTTP/3:** its per-request cost. It does multiplex, but
+only onto a connection that exists: 64 concurrent requests to a cold
+origin open 45-64 QUIC connections (MsQuic and quinn: 1), with raw
+synchronous WinHTTP as with `net`, and whatever `MAX_CONNS_PER_SERVER`
+(1, 4), `DISABLE_STREAM_QUEUE` or `FIRST_AVAILABLE_CONNECTION` say; after
+one warm request, the same 64 share 1. Since 2026-11-21 the default build
+holds HTTP/3 requests to a cold origin until the first one's head is
+written (`platform/windows/dial.rs`), so a cold 64-way start opens 1
+connection: +14-29% req/s, same cycles/op (`bench/H3_RESULTS.md`, "WinHTTP
+HTTP/3 dial coalescing"). The CPU gap stays: 540k cycles/op at 64-way on
+one connection vs 90k for ours, plus 150k/op in the System process
+(msquic.sys; ours 10k); 2.8x sequential, 1.7x handshake p50. HTTP/2 is not gated: one
+TCP connection serves 64-way slower than WinHTTP's own fan-out.
 
 **Why not MsQuic:** Windows ships no user-mode `msquic.dll` (only
 `drivers\msquic.sys` for http.sys), so it would be a shipped DLL (the

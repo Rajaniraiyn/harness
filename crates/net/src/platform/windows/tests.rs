@@ -1661,3 +1661,37 @@ fn live_winsock_http3_and_udp_fallback() {
     });
     wait_zero(&LIVE_TRANSFERS, "transfers");
 }
+
+/// HTTP/3 requests that start together for an origin share one dial
+/// (`dial.rs`): a pilot connects, the rest wait. No QUIC listener and a TCP
+/// server that drops every connection fail the pilot (after `WinHTTP`'s
+/// TCP fallback), and its waiters fail with that error instead of each
+/// dialing the dead origin again.
+#[test]
+#[cfg(not(feature = "winsock-transport"))]
+fn concurrent_first_requests_share_one_dial() {
+    let _g = serial();
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&accepts);
+    let port = loopback_server(move |conn| {
+        seen.fetch_add(1, Ordering::SeqCst);
+        drop(conn);
+    });
+    let c = builder()
+        .proxy(crate::ProxyOptions::None)
+        .timeout(Duration::from_secs(30))
+        .http_version(HttpVersionPref::Http3)
+        .build()
+        .expect("client");
+    let url = format!("https://127.0.0.1:{port}/");
+    let errors: Vec<_> = std::thread::scope(|s| {
+        let joins: Vec<_> = (0..8)
+            .map(|_| s.spawn(|| block_on(c.send(Request::get(url.clone()))).err()))
+            .collect();
+        joins.into_iter().map(|j| j.join().expect("join")).collect()
+    });
+    assert!(errors.iter().all(Option::is_some), "{errors:?}");
+    let n = accepts.load(Ordering::SeqCst);
+    assert!(n <= 2, "{n} connections for 8 requests: {errors:?}");
+    wait_zero(&LIVE_TRANSFERS, "transfers");
+}
