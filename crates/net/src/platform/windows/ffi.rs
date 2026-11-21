@@ -648,9 +648,7 @@ fn ex_api() -> &'static ExApi {
         );
         ExApi {
             // SAFETY: the export has exactly this documented signature (winhttp.h).
-            query_headers: unsafe {
-                std::mem::transmute::<FARPROC, Option<QueryHeadersExFn>>(q)
-            },
+            query_headers: unsafe { std::mem::transmute::<FARPROC, Option<QueryHeadersExFn>>(q) },
             // SAFETY: as above.
             add_request_headers: unsafe {
                 std::mem::transmute::<FARPROC, Option<AddRequestHeadersExFn>>(a)

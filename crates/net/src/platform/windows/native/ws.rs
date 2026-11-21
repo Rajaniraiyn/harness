@@ -194,7 +194,11 @@ pub(super) fn accept_key(key: &[u8]) -> Result<String, NetError> {
         )
     };
     if st != 0 {
-        return Err(NetError::backend("NTSTATUS", i64::from(st), "BCryptHash(SHA-1)"));
+        return Err(NetError::backend(
+            "NTSTATUS",
+            i64::from(st),
+            "BCryptHash(SHA-1)",
+        ));
     }
     Ok(base64(&digest))
 }
@@ -213,7 +217,11 @@ fn random(buf: &mut [u8]) -> Result<(), NetError> {
     if st == 0 {
         Ok(())
     } else {
-        Err(NetError::backend("NTSTATUS", i64::from(st), "BCryptGenRandom"))
+        Err(NetError::backend(
+            "NTSTATUS",
+            i64::from(st),
+            "BCryptGenRandom",
+        ))
     }
 }
 

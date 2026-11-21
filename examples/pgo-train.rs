@@ -86,7 +86,10 @@ fn connection(stream: TcpStream) {
 
 fn respond(w: &mut TcpStream, path: &str, body: &[u8]) -> std::io::Result<()> {
     let head = |w: &mut TcpStream, status: &str, extra: &str, len: usize| {
-        write!(w, "HTTP/1.1 {status}\r\n{extra}Content-Length: {len}\r\n\r\n")
+        write!(
+            w,
+            "HTTP/1.1 {status}\r\n{extra}Content-Length: {len}\r\n\r\n"
+        )
     };
     match path {
         "/small" => {
@@ -94,7 +97,12 @@ fn respond(w: &mut TcpStream, path: &str, body: &[u8]) -> std::io::Result<()> {
             w.write_all(b"hello, world\n")
         }
         "/big" => {
-            head(w, "200 OK", "Content-Type: application/octet-stream\r\n", BIG)?;
+            head(
+                w,
+                "200 OK",
+                "Content-Type: application/octet-stream\r\n",
+                BIG,
+            )?;
             let chunk = vec![b'x'; 64 << 10];
             (0..BIG / chunk.len()).try_for_each(|_| w.write_all(&chunk))
         }
@@ -110,14 +118,27 @@ fn respond(w: &mut TcpStream, path: &str, body: &[u8]) -> std::io::Result<()> {
         }
         "/sse" => {
             let events = (0..SSE_EVENTS).fold(String::new(), |mut s, i| {
-                let _ = write!(s, "event: delta\ndata: {{\"i\":{i},\"text\":\"token \"}}\n\n");
+                let _ = write!(
+                    s,
+                    "event: delta\ndata: {{\"i\":{i},\"text\":\"token \"}}\n\n"
+                );
                 s
             });
-            head(w, "200 OK", "Content-Type: text/event-stream\r\n", events.len())?;
+            head(
+                w,
+                "200 OK",
+                "Content-Type: text/event-stream\r\n",
+                events.len(),
+            )?;
             w.write_all(events.as_bytes())
         }
         "/echo" => {
-            head(w, "200 OK", "Content-Type: application/json\r\n", body.len())?;
+            head(
+                w,
+                "200 OK",
+                "Content-Type: application/json\r\n",
+                body.len(),
+            )?;
             w.write_all(body)
         }
         "/redirect" => head(w, "302 Found", "Location: /small\r\n", 0),
@@ -151,7 +172,10 @@ struct Lap(std::time::Instant);
 impl Lap {
     #[expect(clippy::print_stderr, reason = "phase timings double as a benchmark")]
     fn lap(&mut self, name: &str) {
-        eprintln!("  {name:9} {:>8.2} ms", self.0.elapsed().as_secs_f64() * 1e3);
+        eprintln!(
+            "  {name:9} {:>8.2} ms",
+            self.0.elapsed().as_secs_f64() * 1e3
+        );
         self.0 = std::time::Instant::now();
     }
 }
@@ -190,7 +214,10 @@ async fn train_net(base: &str) {
     }
     t.lap("chunked");
     for _ in 0..5 {
-        let res = client.send(net::Request::get(format!("{base}/sse"))).await.expect("sse");
+        let res = client
+            .send(net::Request::get(format!("{base}/sse")))
+            .await
+            .expect("sse");
         let mut events = res.events();
         let mut n = 0;
         while let Some(ev) = poll_fn(|cx| Pin::new(&mut events).poll_next(cx)).await {
@@ -199,7 +226,8 @@ async fn train_net(base: &str) {
         assert_eq!(n, SSE_EVENTS, "sse events");
     }
     t.lap("sse");
-    let payload = br#"{"model":"echo","messages":[{"role":"user","content":"hello"}],"stream":true}"#;
+    let payload =
+        br#"{"model":"echo","messages":[{"role":"user","content":"hello"}],"stream":true}"#;
     for _ in 0..100 {
         let req = net::Request::post(format!("{base}/echo"))
             .header("content-type", "application/json")
@@ -231,7 +259,9 @@ async fn train_net(base: &str) {
 
 async fn train_rt() {
     for _ in 0..20 {
-        let joins: Vec<_> = (0..2000u64).map(|i| rt::spawn(async move { i * 2 })).collect();
+        let joins: Vec<_> = (0..2000u64)
+            .map(|i| rt::spawn(async move { i * 2 }))
+            .collect();
         let mut sum = 0;
         for j in joins {
             sum += j.await;
@@ -245,9 +275,15 @@ async fn train_rt() {
         t.await;
     }
     for i in 0..200u64 {
-        let _ = rt::timeout(Duration::from_micros(50), rt::sleep(Duration::from_millis(i % 3))).await;
+        let _ = rt::timeout(
+            Duration::from_micros(50),
+            rt::sleep(Duration::from_millis(i % 3)),
+        )
+        .await;
     }
-    let blocking: Vec<_> = (0..200u64).map(|i| rt::spawn_blocking(move || i + 1)).collect();
+    let blocking: Vec<_> = (0..200u64)
+        .map(|i| rt::spawn_blocking(move || i + 1))
+        .collect();
     for b in blocking {
         std::hint::black_box(b.await);
     }
@@ -258,8 +294,18 @@ fn workspace() -> PathBuf {
 }
 
 fn train_find() {
-    let Some(mut files) = find::Files::open(&workspace()) else { return };
-    for query in ["srcmain", "cargotoml", "rtlib", "netwin", "inputpaint", "findscore", "readme"] {
+    let Some(mut files) = find::Files::open(&workspace()) else {
+        return;
+    };
+    for query in [
+        "srcmain",
+        "cargotoml",
+        "rtlib",
+        "netwin",
+        "inputpaint",
+        "findscore",
+        "readme",
+    ] {
         for end in 1..=query.len() {
             for (path, marks) in files.search(&query[..end], 50).marked().take(8) {
                 std::hint::black_box((path, marks));
@@ -302,7 +348,16 @@ fn train_harness(base: &str) {
     run(&["ping", "-c", "50", "-i", "0", &small]);
     run(&["ping", "-c", "4", "-i", "0", "-X", "HEAD", &small]);
     run(&["ping", "-c", "3", "-i", "0", &big]);
-    run(&["ping", "-c", "1", "-i", "0", "-W", "0.5", "http://127.0.0.1:9"]);
+    run(&[
+        "ping",
+        "-c",
+        "1",
+        "-i",
+        "0",
+        "-W",
+        "0.5",
+        "http://127.0.0.1:9",
+    ]);
     if let Ok(mut repl) = Command::new(&harness)
         .args(["-m", "train", "first message"])
         .stdin(Stdio::piped())
@@ -312,7 +367,10 @@ fn train_harness(base: &str) {
     {
         if let Some(stdin) = repl.stdin.as_mut() {
             for i in 0..200 {
-                let _ = writeln!(stdin, "line {i}: héllo wörld 你好 with @src/main.rs and more text");
+                let _ = writeln!(
+                    stdin,
+                    "line {i}: héllo wörld 你好 with @src/main.rs and more text"
+                );
             }
         }
         drop(repl.stdin.take());

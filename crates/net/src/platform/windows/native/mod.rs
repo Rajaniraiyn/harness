@@ -185,7 +185,12 @@ impl Shared {
     /// The origin's HTTP/3 connection, opened if needed, once usable within
     /// the QUIC handshake budget ([`quic_handshake_budget`]). An error
     /// means: use TCP.
-    async fn h3_link(&self, origin: &Origin, req: &Prepared, flow: &Flow) -> Result<Arc<quic::H3Conn>, NetError> {
+    async fn h3_link(
+        &self,
+        origin: &Origin,
+        req: &Prepared,
+        flow: &Flow,
+    ) -> Result<Arc<quic::H3Conn>, NetError> {
         let pooled = lock(&self.h3).get(origin).filter(|c| c.is_open()).cloned();
         let conn = if let Some(c) = pooled {
             c
@@ -807,7 +812,10 @@ impl Origin {
 /// Send `req` once (one retry on a fresh connection when that is safe,
 /// `Negotiate` / `NTLM` legs on the same connection) and return the final
 /// head.
-#[expect(clippy::too_many_lines, reason = "one arm per protocol, retries inline")]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one arm per protocol, retries inline"
+)]
 async fn request_once(
     shared: &Arc<Shared>,
     req: &Prepared,

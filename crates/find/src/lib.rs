@@ -373,11 +373,7 @@ fn entry(start: usize, path: &str) -> Entry {
 /// (100k masks: 22–236 µs plain, 30–262 µs chunked).
 #[inline]
 fn for_each_mask_match(masks: &[u32], qmask: u32, visit: &mut impl FnMut(u32)) {
-    #[cfg(all(
-        not(any(kani, miri)),
-        target_arch = "aarch64",
-        target_feature = "neon"
-    ))]
+    #[cfg(all(not(any(kani, miri)), target_arch = "aarch64", target_feature = "neon"))]
     {
         use std::arch::aarch64::{vbicq_u32, vdupq_n_u32, vld1q_u32, vminvq_u32};
         // SAFETY: `neon` target feature is enabled by cfg above.
@@ -406,11 +402,7 @@ fn for_each_mask_match(masks: &[u32], qmask: u32, visit: &mut impl FnMut(u32)) {
         }
     }
 
-    #[cfg(not(all(
-        not(any(kani, miri)),
-        target_arch = "aarch64",
-        target_feature = "neon"
-    )))]
+    #[cfg(not(all(not(any(kani, miri)), target_arch = "aarch64", target_feature = "neon")))]
     for (i, &m) in masks.iter().enumerate() {
         if qmask & !m == 0 {
             visit(i as u32);

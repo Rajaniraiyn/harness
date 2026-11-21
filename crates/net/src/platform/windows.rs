@@ -23,27 +23,27 @@ use std::sync::{Arc, OnceLock};
 use http::Uri;
 use windows_sys::Win32::Networking::WinHttp as wh;
 
+use self::ffi::Handle;
 #[cfg(not(feature = "winsock-transport"))]
 use self::ffi::Hinternet;
-use self::ffi::Handle;
 use super::Prepared;
 use crate::error::NetError;
 #[cfg(not(feature = "winsock-transport"))]
 use crate::options::HttpVersionPref;
 use crate::options::{ClientOptions, NetworkAccess};
+use crate::policy;
 #[cfg(not(feature = "winsock-transport"))]
 use crate::policy::CREDENTIAL_HEADERS;
 #[cfg(not(feature = "winsock-transport"))]
 use crate::policy::ProxyOptions;
-use crate::policy;
 use crate::reactor::ChunkSender;
 use crate::windows::Autologon;
 
+#[cfg(feature = "winsock-transport")]
+pub(crate) use self::native::NativeWebSocket as PlatformWebSocket;
 /// A WebSocket on `WinHTTP`, or on the native transport.
 #[cfg(not(feature = "winsock-transport"))]
 pub(crate) use self::ws::PlatformWebSocket;
-#[cfg(feature = "winsock-transport")]
-pub(crate) use self::native::NativeWebSocket as PlatformWebSocket;
 
 /// How long one QUIC handshake may take before a request falls back to TCP
 /// (WinHTTP's QUIC, or the Winsock build's own): a quarter of the connect

@@ -268,7 +268,11 @@ fn unexpected(arg: &Arg<'_>, longs: &[&str], usage: &'static str) -> Stop {
 fn distance(a: &str, b: &str) -> usize {
     let (a, b) = (a.as_bytes(), b.as_bytes());
     // Rows i-2, i-1, i of the edit matrix; after each row it moves to `rows[1]`.
-    let mut rows = [vec![0; b.len() + 1], (0..=b.len()).collect(), vec![0; b.len() + 1]];
+    let mut rows = [
+        vec![0; b.len() + 1],
+        (0..=b.len()).collect(),
+        vec![0; b.len() + 1],
+    ];
     for i in 1..=a.len() {
         let [two, one, cur] = &mut rows;
         cur[0] = i;
@@ -299,9 +303,20 @@ mod tests {
             Some(("https://example.com".to_owned(), net::Method::HEAD, 2)),
             "scheme added, method in any case"
         );
-        assert_eq!(parse(&["ping", "http://h/"]).map(|p| p.0), Some("http://h/".to_owned()));
-        assert_eq!(parse(&["ping", "-X", "POST", "h"]), None, "GET or HEAD only");
-        assert_eq!(parse(&["ping", "-c", "0", "h"]), None, "at least one request");
+        assert_eq!(
+            parse(&["ping", "http://h/"]).map(|p| p.0),
+            Some("http://h/".to_owned())
+        );
+        assert_eq!(
+            parse(&["ping", "-X", "POST", "h"]),
+            None,
+            "GET or HEAD only"
+        );
+        assert_eq!(
+            parse(&["ping", "-c", "0", "h"]),
+            None,
+            "at least one request"
+        );
     }
 
     #[test]
@@ -311,8 +326,23 @@ mod tests {
         assert_eq!(seconds("0"), Some(Duration::ZERO), "zero");
         assert_eq!(seconds(".25"), Some(ms(250)), "leading dot");
         assert_eq!(seconds("2."), Some(ms(2000)), "trailing dot");
-        assert_eq!(seconds("0.000000001"), Some(Duration::from_nanos(1)), "nanos");
-        for bad in ["", ".", "-1", "+1", "1e3", "inf", "NaN", "1.2.3", "0.0000000001", "99999999999999999999"] {
+        assert_eq!(
+            seconds("0.000000001"),
+            Some(Duration::from_nanos(1)),
+            "nanos"
+        );
+        for bad in [
+            "",
+            ".",
+            "-1",
+            "+1",
+            "1e3",
+            "inf",
+            "NaN",
+            "1.2.3",
+            "0.0000000001",
+            "99999999999999999999",
+        ] {
             assert_eq!(seconds(bad), None, "{bad}");
         }
     }
@@ -332,15 +362,42 @@ mod tests {
     #[test]
     fn any_argv_parses_or_stops() {
         const ARGS: &[&str] = &[
-            "ping", "help", "-m", "--model", "--model=x", "-h", "--help", "-V", "-c", "-c4", "--count",
-            "--count=0", "-i", "-i0.5", "--interval", "-W", "--timeout=.25", "-X", "--method",
-            "HEAD", "--", "-", "--modle", "--x=", "1", "99999999999999999999", "1e3", "https://h/",
-            "\u{e9}", "",
+            "ping",
+            "help",
+            "-m",
+            "--model",
+            "--model=x",
+            "-h",
+            "--help",
+            "-V",
+            "-c",
+            "-c4",
+            "--count",
+            "--count=0",
+            "-i",
+            "-i0.5",
+            "--interval",
+            "-W",
+            "--timeout=.25",
+            "-X",
+            "--method",
+            "HEAD",
+            "--",
+            "-",
+            "--modle",
+            "--x=",
+            "1",
+            "99999999999999999999",
+            "1e3",
+            "https://h/",
+            "\u{e9}",
+            "",
         ];
         let mut rnd = rng(0x9e37_79b9_7f4a_7c15);
         for _ in 0..20_000 {
-            let argv: Vec<&str> =
-                (0..rnd() % 7).map(|_| ARGS[(rnd() % ARGS.len() as u64) as usize]).collect();
+            let argv: Vec<&str> = (0..rnd() % 7)
+                .map(|_| ARGS[(rnd() % ARGS.len() as u64) as usize])
+                .collect();
             if let Ok(Cli::Ping(ping)) = root(&mut Parser::from_args(&argv)) {
                 assert!(!ping.url.is_empty() || argv.contains(&""), "{argv:?}");
             }
@@ -379,7 +436,11 @@ mod tests {
             Stop::Fail { tip, .. } => tip,
             Stop::Print(_) => None,
         };
-        assert_eq!(tip("cont").as_deref(), Some("a similar argument exists: '--count'"), "near");
+        assert_eq!(
+            tip("cont").as_deref(),
+            Some("a similar argument exists: '--count'"),
+            "near"
+        );
         assert_eq!(tip("zzzzzz"), None, "nothing near");
     }
 }

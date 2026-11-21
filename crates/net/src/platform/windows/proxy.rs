@@ -432,7 +432,9 @@ unsafe extern "system" fn callback(
         } else {
             failed()
         };
-        ctx.session.proxies.complete(&ctx.origin, &ctx.target, result);
+        ctx.session
+            .proxies
+            .complete(&ctx.origin, &ctx.target, result);
     });
 }
 
