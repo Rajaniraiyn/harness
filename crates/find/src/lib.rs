@@ -125,12 +125,10 @@ impl Files {
         if meta.len() > MAX_INDEX {
             return None;
         }
-        let mut data = Vec::with_capacity(meta.len() as usize);
-        // One byte past the cap catches an index that grew since `metadata`.
-        file.take(MAX_INDEX + 1).read_to_end(&mut data).ok()?;
-        if data.len() as u64 > MAX_INDEX {
-            return None;
-        }
+        // Exactly the size checked: git never grows an index in place, and a
+        // writer that does cannot make this read more.
+        let mut data = vec![0; meta.len() as usize];
+        (&file).read_exact(&mut data).ok()?;
         let mut paths = String::with_capacity(data.len() / 2);
         git::read_index(&data, self.sha_len, &self.prefix, &mut paths)?;
         drop(data);
