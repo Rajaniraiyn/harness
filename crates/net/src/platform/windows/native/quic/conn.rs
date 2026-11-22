@@ -486,6 +486,10 @@ pub(crate) struct Conn {
     /// window (one per window acknowledged, however small each ACK).
     ca_acked: u64,
     in_flight: u64,
+    /// The most in flight since the last transmit pass ended: the window
+    /// use the ACKs that arrive before the next one judge (a receive batch
+    /// of ACKs drains `in_flight` before anything is sent again).
+    peak_flight: u64,
     recovery_start: Option<Instant>,
     hystart: HyStart,
     /// Packet reordering threshold, application space (RFC 9002 §6.1.1:
@@ -608,6 +612,7 @@ impl Conn {
             pto_count: 0,
             cwnd: INITIAL_WINDOW,
             ca_acked: 0,
+            peak_flight: 0,
             ssthresh: u64::MAX,
             in_flight: 0,
             recovery_start: None,
@@ -1416,6 +1421,16 @@ impl Conn {
         if acked.is_empty() {
             return Ok(());
         }
+        let mtu = self.mtu as u64;
+        let slow_start = self.cwnd < self.ssthresh;
+        // Only a window in use grows (RFC 9002 §7.8): a connection idling
+        // between small requests would otherwise reach a window it never
+        // sent, then burst it out at the next upload. In slow start half
+        // of it in flight counts (the ACK clock doubles it; Linux's rule).
+        // HyStart++ waits too: an idle connection's round trips would end
+        // slow start at a window no transfer has tried.
+        let used = self.peak_flight;
+        let in_use = if slow_start { 2 * used >= self.cwnd } else { used + mtu >= self.cwnd };
         if let Some(l) = acked.iter().find(|s| s.pn == largest)
             && newly_largest
         {
@@ -1426,12 +1441,11 @@ impl Conn {
             };
             let latest = now.saturating_duration_since(l.time);
             self.rtt_sample(latest, ack_delay);
-            if self.cwnd < self.ssthresh {
+            if slow_start && in_use {
                 self.hystart.on_rtt(latest);
             }
         }
         // NewReno: no growth for packets sent during recovery.
-        let before = self.in_flight;
         let mut grow = 0;
         for s in &acked {
             self.in_flight = self.in_flight.saturating_sub(s.size);
@@ -1444,21 +1458,12 @@ impl Conn {
                 }
             }
         }
-        let mtu = self.mtu as u64;
-        let slow_start = self.cwnd < self.ssthresh;
-        // Only a window in use grows (RFC 9002 §7.8): a connection idling
-        // between small requests would otherwise reach a window it never
-        // sent, then burst it out at the next upload. In slow start half
-        // of it in flight counts (the ACK clock doubles it; Linux's rule).
-        if (slow_start && 2 * before < self.cwnd) || (!slow_start && before + mtu < self.cwnd) {
-            grow = 0;
-        }
-        if slow_start {
+        if in_use && slow_start {
             if level == Level::App && self.hystart.on_ack(largest, self.spaces[li].next_pn) {
                 self.ssthresh = self.cwnd;
             }
             self.cwnd += self.hystart.increase(grow, mtu);
-        } else {
+        } else if in_use {
             self.ca_acked += grow;
             if self.ca_acked >= self.cwnd {
                 self.ca_acked -= self.cwnd;
@@ -1817,6 +1822,10 @@ impl Conn {
         if out.is_empty() && self.state == State::Established && self.confirmed && !self.mtu_done && self.mtu_probe.is_none() {
             return self.mtu_probe(out);
         }
+        if out.is_empty() {
+            // The pass is over: the next ACKs judge the window from here.
+            self.peak_flight = self.in_flight;
+        }
         !out.is_empty()
     }
 
@@ -1990,6 +1999,7 @@ impl Conn {
         if eliciting {
             sp.last_eliciting = Some(now);
             self.in_flight += size;
+            self.peak_flight = self.peak_flight.max(self.in_flight);
             if !self.sent_since_recv {
                 self.sent_since_recv = true;
                 self.idle_deadline = Some(now + self.idle_timeout());
@@ -2908,6 +2918,7 @@ mod tests {
         sp.next_pn += 1;
         sp.sent.push_back(Sent { pn, time: Instant::now(), size, frames: Vec::new() });
         c.in_flight += size;
+        c.peak_flight = c.peak_flight.max(c.in_flight);
         pn
     }
 
@@ -2930,16 +2941,27 @@ mod tests {
         }
         assert!(c.cwnd > INITIAL_WINDOW, "a full window grows it");
 
+        // A window's ACKs arriving in one receive batch: each judges the
+        // window as the last transmit pass left it, not as drained so far.
         let (mut c, _) = established();
         c.ssthresh = 0;
-        c.cwnd = 4_000_000;
+        c.cwnd = 20 * mtu;
+        let pns: Vec<u64> = (0..20).map(|_| in_flight(&mut c, mtu)).collect();
+        for pn in pns {
+            c.on_ack(Level::App, pn, 0, &[(pn, pn)], now).expect("ack");
+        }
+        assert_eq!(c.cwnd, 21 * mtu, "a whole window counted");
+
+        let (mut c, _) = established();
+        c.ssthresh = 0;
+        c.cwnd = 1_500_000; // where a per-ACK increment rounds to nothing
         let mut pns: VecDeque<u64> = (0..c.cwnd / mtu).map(|_| in_flight(&mut c, mtu)).collect();
         for _ in 0..=c.cwnd / mtu {
             let pn = pns.pop_front().expect("in flight");
             c.on_ack(Level::App, pn, 0, &[(pn, pn)], now).expect("ack");
             pns.push_back(in_flight(&mut c, mtu));
         }
-        assert_eq!(c.cwnd, 4_000_000 + mtu, "a window acknowledged: one datagram more");
+        assert_eq!(c.cwnd, 1_500_000 + mtu, "a window acknowledged: one datagram more");
     }
 
     /// A packet declared lost by the packet threshold that an ACK then
