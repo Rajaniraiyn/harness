@@ -588,7 +588,9 @@ impl std::str::FromStr for ProxyUrl {
 
     fn from_str(raw: &str) -> Result<Self, NetError> {
         let raw = raw.trim();
-        let bad = || NetError::Invalid(format!("proxy url {raw:?}"));
+        // The URL itself is not echoed: it may carry credentials put there
+        // by mistake (and a redacting formatter costs more than it says).
+        let bad = || NetError::Invalid("proxy url: want [http(s)://]host[:port][/]".into());
         let (scheme, rest) = match raw.split_once("://") {
             None => (ProxyScheme::Http, raw),
             Some((s, rest)) if s.eq_ignore_ascii_case("http") => (ProxyScheme::Http, rest),
@@ -599,20 +601,17 @@ impl std::str::FromStr for ProxyUrl {
         let authority = rest.strip_suffix('/').unwrap_or(rest);
         // `host[:port]` / `[v6][:port]`; userinfo, a path or a query fails
         // the host or port check.
-        let (host, port, chars): (_, _, fn(u8) -> bool) = if let Some(v6) =
-            authority.strip_prefix('[')
-        {
+        let (host, port, valid) = if let Some(v6) = authority.strip_prefix('[') {
             let (ip, port) = v6.split_once(']').ok_or_else(bad)?;
-            (ip, port, |b| {
-                b.is_ascii_hexdigit() || b == b':' || b == b'.'
-            })
+            (ip, port, ip.parse::<std::net::Ipv6Addr>().is_ok())
         } else {
             let (host, port) = authority.split_at(authority.find(':').unwrap_or(authority.len()));
-            (host, port, |b| {
-                b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_')
-            })
+            let name = host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'));
+            (host, port, !host.is_empty() && name)
         };
-        if host.is_empty() || !host.bytes().all(chars) {
+        if !valid {
             return Err(bad());
         }
         let port = match port.strip_prefix(':') {
@@ -833,10 +832,16 @@ mod tests {
             "http://proxy:3128/?q",
             "http://:3128",
             "http://proxy:99999",
+            "http://[fffff]:3128",
+            "http://[1.2.3.4]:3128",
             "",
         ] {
             assert!(bad.parse::<ProxyUrl>().is_err(), "{bad}");
         }
+        let err = "http://user:s3cret@proxy:3128"
+            .parse::<ProxyUrl>()
+            .unwrap_err();
+        assert!(!err.to_string().contains("s3cret"), "{err}");
     }
 
     #[test]
