@@ -567,7 +567,8 @@ fn websocket_ping_flood_is_bounded_by_the_peer() {
         while !done.load(Ordering::Acquire) {
             rt::sleep(Duration::from_millis(20)).await;
         }
-        drop(recv);
+        // Gone with its socket now, not when the reset reaches it.
+        recv.abort();
     });
     let sent = peer.join().expect("peer");
     assert!(
@@ -603,6 +604,263 @@ fn websocket_frame_length_is_not_preallocated() {
             .expect("upgrade");
         let r = ws.recv().await;
         assert!(matches!(r, Err(NetError::Protocol(_))), "{r:?}");
+    });
+}
+
+/// One masked client frame as a test peer reads it: `(first byte, payload)`.
+fn client_frame(conn: &mut Wire) -> Option<(u8, Vec<u8>)> {
+    let mut hdr = [0u8; 2];
+    conn.read_exact(&mut hdr).ok()?;
+    let len = match hdr[1] & 0x7f {
+        126 => {
+            let mut x = [0u8; 2];
+            conn.read_exact(&mut x).ok()?;
+            usize::from(u16::from_be_bytes(x))
+        }
+        127 => {
+            let mut x = [0u8; 8];
+            conn.read_exact(&mut x).ok()?;
+            usize::try_from(u64::from_be_bytes(x)).ok()?
+        }
+        n => usize::from(n),
+    };
+    let mut mask = [0u8; 4];
+    conn.read_exact(&mut mask).ok()?;
+    let mut payload = vec![0u8; len];
+    conn.read_exact(&mut payload).ok()?;
+    for (i, b) in payload.iter_mut().enumerate() {
+        *b ^= mask[i % 4];
+    }
+    Some((hdr[0], payload))
+}
+
+async fn upgraded(c: &Client, port: u16) -> crate::WsConnection {
+    c.connect_ws(Request::get(format!("ws://127.0.0.1:{port}/")))
+        .await
+        .expect("upgrade")
+}
+
+/// An upgrade nobody answers fails within the connect budget, `idle`
+/// unset: the `101` is part of the connect phase.
+#[test]
+fn websocket_upgrade_is_bounded_by_the_connect_deadline() {
+    let port = loopback_server(|mut conn| {
+        let _ = conn.head();
+        std::thread::sleep(Duration::from_secs(5));
+    });
+    let c = Client::builder()
+        .proxy(crate::ProxyOptions::None)
+        .connect_timeout(Duration::from_millis(300))
+        .build()
+        .expect("client");
+    rt::run(async {
+        let t = Instant::now();
+        let r = c
+            .connect_ws(Request::get(format!("ws://127.0.0.1:{port}/")))
+            .await;
+        assert_eq!(r.err(), Some(NetError::timeout(TimeoutPhase::Connect)));
+        assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+    });
+}
+
+/// The peer's close is echoed before `recv` reports it, while the caller
+/// still holds the socket (not only when it is dropped).
+#[test]
+fn websocket_close_echo_leaves_before_the_close_is_reported() {
+    let (listener, port) = listen();
+    let peer = std::thread::spawn(move || {
+        let mut conn = Wire::new(listener.accept().expect("accept").0);
+        accept_ws(&mut conn);
+        conn.write_all(&[0x88, 2, 0x0f, 0xa0]).expect("close 4000");
+        conn.stream()
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .expect("timeout");
+        client_frame(&mut conn)
+    });
+    let c = native();
+    rt::run(async {
+        let ws = upgraded(&c, port).await;
+        let r = ws.recv().await;
+        assert!(
+            matches!(r, Ok(crate::ws::WsMessage::Close(Some((4000, _))))),
+            "{r:?}"
+        );
+        let echo = peer.join().expect("peer");
+        assert_eq!(echo, Some((0x88, vec![0x0f, 0xa0])), "the echo, in time");
+        drop(ws);
+    });
+}
+
+/// Two readers: the one that registered with the socket last is
+/// cancelled, and the other still gets the next message.
+#[test]
+fn websocket_cancelled_reader_hands_its_turn_on() {
+    use crate::ws::WsMessage;
+    let (listener, port) = listen();
+    let (go, gone) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        let mut conn = Wire::new(listener.accept().expect("accept").0);
+        accept_ws(&mut conn);
+        gone.recv().expect("go");
+        conn.write_all(&[0x81, 2, 0x68, 0x69]).expect("frame");
+        std::thread::sleep(Duration::from_secs(3));
+    });
+    let c = native();
+    rt::run(async {
+        let ws = Arc::new(upgraded(&c, port).await);
+        let first = rt::spawn({
+            let ws = Arc::clone(&ws);
+            async move { ws.recv().await }
+        });
+        while ws.inner.waiting() == 0 {
+            rt::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            rt::timeout(Duration::from_millis(50), ws.recv())
+                .await
+                .is_err()
+        );
+        go.send(()).expect("go");
+        let r = rt::timeout(Duration::from_secs(2), first)
+            .await
+            .expect("the first reader was woken");
+        assert!(
+            matches!(r, Ok(WsMessage::Text(ref t)) if &t[..] == b"hi"),
+            "{r:?}"
+        );
+    });
+}
+
+/// A send blocked on a peer that does not read arms the liveness probe:
+/// a `recv` that was already parked (without a timer) wakes to arm one,
+/// and fails when the probe goes unanswered.
+#[test]
+fn websocket_probe_armed_by_a_blocked_send_wakes_the_receiver() {
+    use crate::ws::WsMessage;
+    let (listener, port) = listen();
+    std::thread::spawn(move || {
+        let mut conn = Wire::new(listener.accept().expect("accept").0);
+        accept_ws(&mut conn);
+        std::thread::sleep(Duration::from_secs(5));
+        drop(conn);
+    });
+    let c = native();
+    rt::run(async {
+        let ws = Arc::new(upgraded(&c, port).await);
+        let recv = rt::spawn({
+            let ws = Arc::clone(&ws);
+            async move { ws.recv().await }
+        });
+        while ws.inner.waiting() == 0 {
+            rt::sleep(Duration::from_millis(5)).await;
+        }
+        ws.inner.quiet(Duration::from_millis(200)).expect("uptime");
+        let send = rt::spawn({
+            let ws = Arc::clone(&ws);
+            async move { ws.send(WsMessage::binary(vec![7u8; 64 << 20])).await }
+        });
+        let t = Instant::now();
+        let r = rt::timeout(Duration::from_secs(2), recv)
+            .await
+            .expect("woken by the probe");
+        assert_eq!(r.err(), Some(NetError::timeout(TimeoutPhase::Idle)));
+        assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+        let _ = send.await;
+    });
+}
+
+/// A large message is written a window at a time (the queue never holds
+/// the whole frame), a send cancelled mid-frame still completes its frame,
+/// and the next message follows it intact.
+#[test]
+fn websocket_send_is_written_a_window_at_a_time() {
+    use crate::ws::WsMessage;
+    const BIG: usize = 16 << 20;
+    let (listener, port) = listen();
+    let (go, gone) = std::sync::mpsc::channel::<()>();
+    let peer = std::thread::spawn(move || {
+        let mut conn = Wire::new(listener.accept().expect("accept").0);
+        accept_ws(&mut conn);
+        gone.recv().expect("go");
+        let big = client_frame(&mut conn).expect("big frame");
+        let small = client_frame(&mut conn).expect("small frame");
+        (big.0, big.1.len(), big.1.iter().all(|&b| b == 3), small)
+    });
+    let c = native();
+    rt::run(async {
+        let ws = upgraded(&c, port).await;
+        let blocked = rt::timeout(
+            Duration::from_millis(200),
+            ws.send(WsMessage::binary(vec![3u8; BIG])),
+        )
+        .await;
+        assert!(blocked.is_err(), "the peer is not reading yet");
+        let queued = ws.inner.backlog();
+        assert!(
+            queued <= 2 * super::stream::WRITE_WINDOW,
+            "{queued} bytes queued for a {BIG}-byte message"
+        );
+        go.send(()).expect("go");
+        ws.send(WsMessage::text("after")).await.expect("send");
+        let (head, len, intact, small) = peer.join().expect("peer");
+        assert_eq!((head, len, intact), (0x82, BIG, true));
+        assert_eq!(small, (0x81, b"after".to_vec()));
+    });
+}
+
+/// `close` holds what arrives before the peer's close for `recv`, up to
+/// the message cap: a peer that keeps sending data instead fails it.
+#[test]
+fn websocket_close_reads_ahead_within_the_message_cap() {
+    let (listener, port) = listen();
+    std::thread::spawn(move || {
+        let mut conn = Wire::new(listener.accept().expect("accept").0);
+        accept_ws(&mut conn);
+        let mut frame = vec![0x82, 100];
+        frame.extend_from_slice(&[1u8; 100]);
+        for _ in 0..50 {
+            if conn.write_all(&frame).is_err() {
+                return;
+            }
+        }
+        std::thread::sleep(Duration::from_secs(3));
+    });
+    let c = Client::builder()
+        .proxy(crate::ProxyOptions::None)
+        .max_ws_message(1_000)
+        .build()
+        .expect("client");
+    rt::run(async {
+        let ws = upgraded(&c, port).await;
+        let t = Instant::now();
+        let r = ws.close(1000, "").await;
+        assert_eq!(r, Err(NetError::BodyLimit(1_000)));
+        assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+    });
+}
+
+/// A continuation with no message open fails at its header, not once its
+/// (claimed) payload has arrived.
+#[test]
+fn websocket_fragment_sequencing_fails_at_the_header() {
+    let (listener, port) = listen();
+    std::thread::spawn(move || {
+        let mut conn = Wire::new(listener.accept().expect("accept").0);
+        accept_ws(&mut conn);
+        conn.write_all(&[0x80, 126, 0x10, 0x00, 1, 2, 3])
+            .expect("frame");
+        std::thread::sleep(Duration::from_secs(3));
+    });
+    let c = native();
+    rt::run(async {
+        let ws = upgraded(&c, port).await;
+        let t = Instant::now();
+        let r = ws.recv().await;
+        assert!(
+            matches!(&r, Err(NetError::Protocol(m)) if m.contains("continuation")),
+            "{r:?}"
+        );
+        assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
     });
 }
 

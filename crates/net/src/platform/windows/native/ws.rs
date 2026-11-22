@@ -15,10 +15,18 @@
 //! the connection fails if nothing at all arrives within [`PING_TIMEOUT`]
 //! (a timer exists only while such a probe is out).
 //!
-//! No task of its own: `send` and `recv` drive the socket from the caller's
-//! task (one waiter per direction on the `rt` registration; concurrent
-//! callers on one side are woken in turn). An unfragmented message is split
-//! off the receive buffer without a copy.
+//! No task of its own: `send`, `recv` and `close` drive the socket from the
+//! caller's task. The socket keeps one waker per direction; every pending
+//! caller is in a waiter list, woken when another finishes or drains the
+//! output, and a cancelled one passes its turn on. An unfragmented message
+//! is split off the receive buffer without a copy.
+//!
+//! Writes: one data frame at a time is masked and sealed into the outgoing
+//! queue [`WRITE_WINDOW`] at a time (the queue never holds a whole large
+//! message); the frame belongs to the socket once committed, so a cancelled
+//! `send` cannot cut it short. Control frames (pongs, the probe ping, close)
+//! wait for the frame boundary. A peer's close is echoed before `recv`
+//! reports it (within [`CLOSE_TIMEOUT`]).
 
 use std::collections::VecDeque;
 use std::future::poll_fn;
@@ -26,12 +34,12 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll, Waker};
 use std::time::Instant;
 
-use bytes::{Buf, BytesMut};
+use bytes::{Buf, Bytes, BytesMut};
 use http::{HeaderValue, Method, header};
 use windows_sys::Win32::Security::Cryptography as cr;
 
 use super::auth::base64;
-use super::stream::{Conn, MAX_BACKLOG};
+use super::stream::{Conn, MAX_BACKLOG, WRITE_WINDOW};
 use super::{AT_RISK, Flow, IdleTimer, Logon, PING_TIMEOUT, Shared, Timer, send_and_read_head};
 use crate::error::{NetError, TimeoutPhase};
 use crate::platform::Prepared;
@@ -236,10 +244,19 @@ impl Masks {
 // ——————————————————————————————— handshake ———————————————————————————————
 
 /// Open a WebSocket for `req` (`ws(s)` URL).
-pub(super) async fn connect(
-    shared: &Arc<Shared>,
-    mut req: Prepared,
-) -> Result<NativeWebSocket, NetError> {
+///
+/// The connect deadline covers the whole handshake, redirects and the
+/// `101` included: an ordinary request's connect phase ends with its head
+/// written, but an upgrade has no body to bound it, and an unanswered one
+/// would otherwise wait for `idle` (often unset). Same rule as `WinHTTP`'s.
+pub(super) async fn connect(shared: &Arc<Shared>, req: Prepared) -> Result<NativeWebSocket, NetError> {
+    let budget = req.timeouts.connect;
+    rt::timeout(budget, super::outline(upgrade(shared, req)))
+        .await
+        .map_err(|_| NetError::timeout(TimeoutPhase::Connect))?
+}
+
+async fn upgrade(shared: &Arc<Shared>, mut req: Prepared) -> Result<NativeWebSocket, NetError> {
     req.method = Method::GET;
     req.body = None;
     req.decompress = false;
@@ -320,6 +337,46 @@ fn check_upgrade(h: &http::HeaderMap, sent: &http::HeaderMap, key: &[u8]) -> Res
 
 // ——————————————————————————————— connection ———————————————————————————————
 
+/// The data frame being written, [`WRITE_WINDOW`] at a time (header and
+/// masked payload as one byte sequence, `at` of it queued so far). The
+/// socket owns it, not the `send` that committed it: a cancelled send's
+/// frame is finished by whoever drives the socket next, as a frame cut
+/// short would corrupt the stream.
+struct Outgoing {
+    head: [u8; 14],
+    head_len: usize,
+    payload: Bytes,
+    mask: [u8; 4],
+    at: usize,
+}
+
+impl Outgoing {
+    fn len(&self) -> usize {
+        self.head_len + self.payload.len()
+    }
+
+    /// Queue the next window of the frame; whether it is all queued now.
+    fn queue_next(&mut self, conn: &mut Conn) -> Result<bool, NetError> {
+        let (start, hl, mask) = (self.at, self.head_len, self.mask);
+        let n = (self.len() - start).min(WRITE_WINDOW);
+        let (head, payload) = (&self.head, &self.payload);
+        conn.queue_with(n, |off, dst| {
+            let mut d = dst;
+            let mut at = start + off;
+            if at < hl {
+                let k = (hl - at).min(d.len());
+                d[..k].copy_from_slice(&head[at..at + k]);
+                d = &mut d[k..];
+                at += k;
+            }
+            let p = at - hl;
+            mask_into(d, &payload[p..p + d.len()], mask, p);
+        })?;
+        self.at += n;
+        Ok(self.at == self.len())
+    }
+}
+
 struct State {
     conn: Conn,
     /// `ClientOptions::max_ws_message`.
@@ -327,8 +384,11 @@ struct State {
     masks: Masks,
     /// A fragmented message in progress: `(is_text, bytes so far)`.
     partial: Option<(bool, BytesMut)>,
-    /// Messages read by `close` for a later `recv`.
+    /// Messages read ahead of `recv`: by `close`, and the peer's close
+    /// while its echo goes out.
     ready: VecDeque<WsMessage>,
+    /// Payload bytes in `ready` (bounded while `close` reads ahead).
+    held: u64,
     readers: Waiters,
     writers: Waiters,
     error: Option<NetError>,
@@ -342,6 +402,22 @@ struct State {
     last_rx: Instant,
     /// A liveness ping is out: anything received before this instant clears it.
     probe: Option<Instant>,
+    /// Masked control frames (pong, ping, close) waiting for a frame boundary.
+    control: Vec<u8>,
+    /// The data frame being written.
+    out: Option<Outgoing>,
+    /// Data frames queued in full, and sent in full: a `send` waits for its own.
+    queued: u64,
+    sent: u64,
+    /// The peer's close is held back from `recv` until our echo has left,
+    /// or until this instant (a peer that does not read it).
+    echo_by: Option<Instant>,
+    /// Bumped when output drains, a probe is armed or a message is read
+    /// ahead: the parked of both sides may go on.
+    progress: u64,
+    /// How long a probe sent from now on waits ([`NativeWebSocket::quiet`]).
+    #[cfg(test)]
+    probe_for: std::time::Duration,
 }
 
 /// Native WebSocket (no task, no thread).
@@ -357,16 +433,36 @@ impl std::fmt::Debug for NativeWebSocket {
     }
 }
 
-/// Deregisters a cancelled `recv`'s waker on drop.
+/// A pending `send` / `recv` / `close`: its waker leaves both waiter lists
+/// when the future is dropped, and its turn passes on. The socket holds one
+/// waker per direction, and it may be the cancelled task's: the others
+/// repoll, so one of them registers in its place.
 struct Parked<'a> {
     ws: &'a NativeWebSocket,
     waker: Option<Waker>,
 }
 
+impl<'a> Parked<'a> {
+    fn new(ws: &'a NativeWebSocket) -> Self {
+        Self { ws, waker: None }
+    }
+
+    fn poll<R>(&mut self, cx: &Context<'_>, r: Poll<R>) -> Poll<R> {
+        self.waker = r.is_pending().then(|| cx.waker().clone());
+        r
+    }
+}
+
 impl Drop for Parked<'_> {
     fn drop(&mut self) {
         if let Some(w) = &self.waker {
-            self.ws.lock().readers.remove(w);
+            let mut s = self.ws.lock();
+            s.readers.remove(w);
+            s.writers.remove(w);
+            let wake = (s.readers.take(), s.writers.take());
+            drop(s);
+            wake.0.wake();
+            wake.1.wake();
         }
     }
 }
@@ -378,23 +474,127 @@ enum Frame {
 }
 
 impl State {
-    /// Queue one masked frame (header + payload in one record).
-    fn queue(&mut self, op: Op, payload: &[u8]) -> Result<(), NetError> {
+    /// Queue a masked control frame; it goes out at the next frame boundary.
+    fn control(&mut self, op: Op, payload: &[u8]) -> Result<(), NetError> {
         let mask = self.masks.next()?;
         let mut head = [0u8; 14];
         let hl = encode_head(op, payload.len(), mask, &mut head);
-        self.conn.queue_with(hl + payload.len(), |off, dst| {
-            let mut d = dst;
-            let mut at = off;
-            if at < hl {
-                let n = (hl - at).min(d.len());
-                d[..n].copy_from_slice(&head[at..at + n]);
-                d = &mut d[n..];
-                at += n;
+        let at = self.control.len() + hl;
+        self.control.extend_from_slice(&head[..hl]);
+        self.control.resize(at + payload.len(), 0);
+        mask_into(&mut self.control[at..], payload, mask, 0);
+        Ok(())
+    }
+
+    /// Bytes waiting to go out, control frames included.
+    fn backlog(&self) -> usize {
+        self.conn.pending_write() + self.control.len()
+    }
+
+    /// Drive the output: flush, then the next window of the data frame
+    /// being written, then the control frames once at a frame boundary.
+    /// `Ready(Ok)` = all sent; `Pending` registers as a writer.
+    fn pump(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), NetError>> {
+        if let Some(e) = &self.error {
+            return Poll::Ready(Err(e.clone()));
+        }
+        let mut flushed = false;
+        loop {
+            if self.conn.pending_write() > 0 {
+                match self.conn.poll_flush(cx) {
+                    Poll::Ready(Ok(())) => flushed = true,
+                    Poll::Ready(Err(e)) => return Poll::Ready(Err(self.fail(e.into()))),
+                    Poll::Pending => {
+                        self.writers.register(cx);
+                        return Poll::Pending;
+                    }
+                }
+                // Everything queued so far has left.
+                self.sent = self.queued;
             }
-            let p = at - hl;
-            mask_into(d, &payload[p..p + d.len()], mask, p);
-        })
+            if let Some(o) = &mut self.out {
+                match o.queue_next(&mut self.conn) {
+                    Ok(true) => {
+                        self.out = None;
+                        self.queued += 1;
+                    }
+                    Ok(false) => {}
+                    Err(e) => return Poll::Ready(Err(self.fail(e))),
+                }
+            } else if !self.control.is_empty() {
+                let r = self.conn.queue(&self.control);
+                self.control.clear();
+                if let Err(e) = r {
+                    return Poll::Ready(Err(self.fail(e)));
+                }
+            } else {
+                self.progress += u64::from(flushed);
+                return Poll::Ready(Ok(()));
+            }
+        }
+    }
+
+    /// Take `payload` as the next data frame (the caller checked that none
+    /// is being written). A connection quiet too long to trust gets a ping
+    /// ahead of it: the peer's pong proves it alive.
+    fn commit(&mut self, op: Op, payload: &Bytes) -> Result<(), NetError> {
+        let now = Instant::now();
+        if self.probe.is_none() && now.duration_since(self.last_rx) >= AT_RISK {
+            self.control(Op::Ping, &[])?;
+            #[cfg(not(test))]
+            let wait = PING_TIMEOUT;
+            #[cfg(test)]
+            let wait = self.probe_for;
+            self.probe = Some(now + wait);
+            // A `recv` parked without a timer arms one.
+            self.progress += 1;
+        }
+        if !self.control.is_empty() {
+            // At a frame boundary: control frames lead.
+            let r = self.conn.queue(&self.control);
+            self.control.clear();
+            r?;
+        }
+        let mask = self.masks.next()?;
+        let mut head = [0u8; 14];
+        let head_len = encode_head(op, payload.len(), mask, &mut head);
+        self.out = Some(Outgoing {
+            head,
+            head_len,
+            payload: payload.clone(),
+            mask,
+            at: 0,
+        });
+        Ok(())
+    }
+
+    /// One `send`: wait for the frame being written to end, commit ours,
+    /// and drive the socket until ours has left. `seq`: our frame's number
+    /// once committed.
+    fn poll_send(
+        &mut self,
+        cx: &mut Context<'_>,
+        op: Op,
+        payload: &Bytes,
+        seq: &mut Option<u64>,
+    ) -> Poll<Result<(), NetError>> {
+        loop {
+            if let Some(e) = &self.error {
+                return Poll::Ready(Err(e.clone()));
+            }
+            match *seq {
+                Some(q) if self.sent > q => return Poll::Ready(Ok(())),
+                None if self.local_closed => return Poll::Ready(Err(closed())),
+                None if self.out.is_none() => {
+                    if let Err(e) = self.commit(op, payload) {
+                        return Poll::Ready(Err(self.fail(e)));
+                    }
+                    *seq = Some(self.queued);
+                }
+                Some(_) | None => {}
+            }
+            std::task::ready!(self.pump(cx))?;
+        }
     }
 
     /// Parse one frame from the receive buffer (`None` = need more bytes).
@@ -402,12 +602,20 @@ impl State {
         let Some(h) = parse_head(&self.conn.rx)? else {
             return Ok(None);
         };
+        // Fragment sequencing is known from the header alone.
+        match (h.op, self.partial.is_some()) {
+            (Op::Continuation, false) => return Err(proto("continuation without a message")),
+            (Op::Text | Op::Binary, true) => {
+                return Err(proto("new message inside a fragmented one"));
+            }
+            _ => {}
+        }
         let partial = self.partial.as_ref().map_or(0, |(_, b)| b.len() as u64);
         if !h.op.is_control() && partial.saturating_add(h.payload) > self.max_message {
             // 1009, flushed best effort before the connection fails.
             if !self.local_closed {
                 self.local_closed = true;
-                self.queue(Op::Close, &CLOSE_TOO_BIG.to_be_bytes())?;
+                self.control(Op::Close, &CLOSE_TOO_BIG.to_be_bytes())?;
             }
             return Err(NetError::BodyLimit(self.max_message));
         }
@@ -421,7 +629,7 @@ impl State {
         let msg = match h.op {
             Op::Ping => {
                 if !self.local_closed {
-                    self.queue(Op::Pong, &payload)?;
+                    self.control(Op::Pong, &payload)?;
                 }
                 return Ok(Some(Frame::Nothing));
             }
@@ -429,23 +637,24 @@ impl State {
             Op::Close => {
                 let close = parse_close(&payload)?;
                 if !self.local_closed {
-                    // Echo the status code (RFC 6455 §5.5.1).
+                    // Echo the status code (RFC 6455 §5.5.1) before `recv`
+                    // reports the close.
                     let code = close.as_ref().map_or(1000, |c| c.0);
-                    self.queue(Op::Close, &code.to_be_bytes())?;
+                    self.control(Op::Close, &code.to_be_bytes())?;
                     self.local_closed = true;
+                    self.echo_by = Some(Instant::now() + CLOSE_TIMEOUT);
                 }
                 self.peer_closed = true;
                 WsMessage::Close(close)
             }
             Op::Continuation => {
-                let Some((_, buf)) = &mut self.partial else {
-                    return Err(proto("continuation without a message"));
-                };
+                let (text, buf) = self.partial.as_mut().expect("checked above");
                 buf.extend_from_slice(&payload);
                 if !h.fin {
                     return Ok(Some(Frame::Nothing));
                 }
-                let (text, buf) = self.partial.take().expect("partial message");
+                let (text, buf) = (*text, std::mem::take(buf));
+                self.partial = None;
                 received(if text {
                     WsMessage::Text(buf.freeze())
                 } else {
@@ -453,9 +662,6 @@ impl State {
                 })?
             }
             Op::Text | Op::Binary => {
-                if self.partial.is_some() {
-                    return Err(proto("new message inside a fragmented one"));
-                }
                 let text = h.op == Op::Text;
                 if !h.fin {
                     self.partial = Some((text, payload));
@@ -480,18 +686,18 @@ impl State {
                 Ok(None) => {}
                 Err(e) => {
                     if self.local_closed {
-                        let _ = self.conn.poll_flush(cx);
+                        let _ = self.pump(cx);
                     }
                     return Poll::Ready(Err(self.fail(e)));
                 }
             }
             // Replies (pong / close echo) go out as reading proceeds.
-            if self.conn.pending_write() > 0
-                && let Poll::Ready(Err(e)) = self.conn.poll_flush(cx)
+            if self.backlog() > 0
+                && let Poll::Ready(Err(e)) = self.pump(cx)
             {
-                return Poll::Ready(Err(self.fail(e.into())));
+                return Poll::Ready(Err(e));
             }
-            if self.conn.pending_write() > MAX_BACKLOG {
+            if self.backlog() > MAX_BACKLOG {
                 // Pongs backed up behind a peer that does not read them:
                 // read no more until they drain (the flush, or a sender's
                 // progress, wakes us).
@@ -517,21 +723,85 @@ impl State {
         }
     }
 
-    /// Flush queued frames; `Pending` registers as a writer.
-    fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), NetError>> {
-        match self.conn.poll_flush(cx) {
-            Poll::Ready(Ok(())) => Poll::Ready(Ok(())),
-            Poll::Ready(Err(e)) => Poll::Ready(Err(self.fail(e.into()))),
-            Poll::Pending => {
-                self.writers.register(cx);
-                Poll::Pending
+    /// One `recv`: a message read ahead, else the next from the socket.
+    /// A peer's close waits for its echo to leave; a parked receive wakes
+    /// on that deadline or on an outstanding liveness probe's.
+    fn poll_recv(
+        &mut self,
+        cx: &mut Context<'_>,
+        timer: &mut Timer,
+    ) -> Poll<Result<WsMessage, NetError>> {
+        loop {
+            // Sent, or the connection failed: the close is reported either way.
+            if self.echo_by.is_some() && self.pump(cx).is_ready() {
+                self.echo_by = None;
             }
+            if self.echo_by.is_none() {
+                if let Some(m) = self.ready.pop_front() {
+                    self.close_delivered |= matches!(m, WsMessage::Close(_));
+                    self.held -= payload_len(&m);
+                    return Poll::Ready(Ok(m));
+                }
+                if let Some(e) = &self.error {
+                    return Poll::Ready(Err(e.clone()));
+                }
+                if self.close_delivered || self.peer_closed {
+                    return Poll::Ready(Err(closed()));
+                }
+                match self.poll_message(cx) {
+                    Poll::Ready(Ok(m @ WsMessage::Close(_))) => {
+                        self.ready.push_back(m);
+                        continue;
+                    }
+                    Poll::Ready(r) => return Poll::Ready(r),
+                    Poll::Pending => {}
+                }
+            }
+            let Some(at) = self.echo_by.or(self.probe) else {
+                return Poll::Pending;
+            };
+            timer.reset(at);
+            if !timer.poll_expired(cx) {
+                return Poll::Pending;
+            }
+            if self.echo_by.take().is_some() {
+                // The peer does not read its close's echo: give up on it.
+                self.conn.abort();
+                continue;
+            }
+            // Unanswered: the peer (or the path to it) is gone.
+            return Poll::Ready(Err(self.fail(NetError::timeout(TimeoutPhase::Idle))));
+        }
+    }
+
+    /// One `close` after our close frame is queued: send it, then read
+    /// up to the peer's, holding what arrives before it for `recv` (at
+    /// most `max_message` bytes: past that the close fails).
+    fn poll_close(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), NetError>> {
+        std::task::ready!(self.pump(cx))?;
+        loop {
+            if self.peer_closed || self.close_delivered {
+                return Poll::Ready(Ok(()));
+            }
+            let m = std::task::ready!(self.poll_message(cx))?;
+            self.held += payload_len(&m);
+            if self.held > self.max_message {
+                self.conn.abort();
+                return Poll::Ready(Err(self.fail(NetError::BodyLimit(self.max_message))));
+            }
+            self.ready.push_back(m);
+            // A parked `recv` has something to take.
+            self.progress += 1;
         }
     }
 
     fn fail(&mut self, e: NetError) -> NetError {
         self.error.get_or_insert(e).clone()
     }
+}
+
+fn payload_len(m: &WsMessage) -> u64 {
+    m.payload().map_or(0, |b| b.len() as u64)
 }
 
 impl NativeWebSocket {
@@ -546,6 +816,7 @@ impl NativeWebSocket {
                 },
                 partial: None,
                 ready: VecDeque::new(),
+                held: 0,
                 readers: Waiters::default(),
                 writers: Waiters::default(),
                 error: None,
@@ -554,6 +825,14 @@ impl NativeWebSocket {
                 close_delivered: false,
                 last_rx: Instant::now(),
                 probe: None,
+                control: Vec::new(),
+                out: None,
+                queued: 0,
+                sent: 0,
+                echo_by: None,
+                progress: 0,
+                #[cfg(test)]
+                probe_for: PING_TIMEOUT,
             }),
             #[cfg(test)]
             _live: super::super::Live::new(&super::super::LIVE_WS),
@@ -564,12 +843,13 @@ impl NativeWebSocket {
         crate::util::lock(&self.state)
     }
 
-    /// Run `f` under the lock, then wake the other parked tasks of the
-    /// sides it made progress on (outside the lock).
+    /// Run `f` under the lock, then, if it finished or drained output, wake
+    /// the other parked tasks of both sides (outside the lock).
     fn with<R>(&self, f: impl FnOnce(&mut State) -> Poll<R>) -> Poll<R> {
         let mut s = self.lock();
+        let progress = s.progress;
         let r = f(&mut s);
-        let wake = if r.is_ready() {
+        let wake = if r.is_ready() || s.progress != progress {
             (s.readers.take(), s.writers.take())
         } else {
             Default::default()
@@ -581,7 +861,7 @@ impl NativeWebSocket {
     }
 
     pub(crate) async fn send(&self, msg: WsMessage) -> Result<(), NetError> {
-        let (op, payload) = match &msg {
+        let (op, payload) = match msg {
             WsMessage::Text(b) => (Op::Text, b),
             WsMessage::Binary(b) => (Op::Binary, b),
             // Same contract as the WinHTTP socket, which answers pings itself
@@ -593,71 +873,21 @@ impl NativeWebSocket {
             }
             WsMessage::Close(_) => return Err(NetError::Invalid("use close()".into())),
         };
-        {
-            let mut s = self.lock();
-            if let Some(e) = &s.error {
-                return Err(e.clone());
-            }
-            if s.local_closed {
-                return Err(closed());
-            }
-            let now = Instant::now();
-            if s.probe.is_none() && now.duration_since(s.last_rx) >= AT_RISK {
-                // Quiet too long to trust: the peer's pong proves it alive.
-                s.queue(Op::Ping, &[])?;
-                s.probe = Some(now + PING_TIMEOUT);
-            }
-            s.queue(op, payload)?;
-        }
-        poll_fn(|cx| self.with(|s| s.poll_flush(cx))).await
+        let mut parked = Parked::new(self);
+        let mut seq = None;
+        poll_fn(|cx| {
+            let r = self.with(|s| s.poll_send(cx, op, &payload, &mut seq));
+            parked.poll(cx, r)
+        })
+        .await
     }
 
     pub(crate) async fn recv(&self) -> Result<WsMessage, NetError> {
-        // A dropped (cancelled) receive leaves no waker behind.
-        let mut parked = Parked {
-            ws: self,
-            waker: None,
-        };
+        let mut parked = Parked::new(self);
         let mut timer = Timer::default();
         poll_fn(|cx| {
-            let mut probe = None;
-            let r = self.with(|s| {
-                if let Some(m) = s.ready.pop_front() {
-                    s.close_delivered |= matches!(m, WsMessage::Close(_));
-                    return Poll::Ready(Ok(m));
-                }
-                if let Some(e) = &s.error {
-                    return Poll::Ready(Err(e.clone()));
-                }
-                if s.close_delivered || s.peer_closed {
-                    return Poll::Ready(Err(closed()));
-                }
-                let r = s.poll_message(cx);
-                if let Poll::Ready(Ok(WsMessage::Close(_))) = &r {
-                    s.close_delivered = true;
-                }
-                probe = s.probe;
-                r
-            });
-            let r = match (r, probe) {
-                (Poll::Pending, Some(at)) => {
-                    timer.reset(at);
-                    if timer.poll_expired(cx) {
-                        // Unanswered: the peer (or the path to it) is gone.
-                        self.with(|s| match s.probe {
-                            Some(p) if p == at => {
-                                Poll::Ready(Err(s.fail(NetError::timeout(TimeoutPhase::Idle))))
-                            }
-                            _ => Poll::Pending,
-                        })
-                    } else {
-                        Poll::Pending
-                    }
-                }
-                (r, _) => r,
-            };
-            parked.waker = r.is_pending().then(|| cx.waker().clone());
-            r
+            let r = self.with(|s| s.poll_recv(cx, &mut timer));
+            parked.poll(cx, r)
         })
         .await
     }
@@ -669,6 +899,7 @@ impl NativeWebSocket {
         let mut s = self.lock();
         s.last_rx = Instant::now().checked_sub(AT_RISK)?;
         s.probe = None;
+        s.probe_for = probe;
         drop(s);
         Some(Instant::now() + probe)
     }
@@ -684,6 +915,12 @@ impl NativeWebSocket {
     #[cfg(test)]
     pub(crate) fn waiting(&self) -> usize {
         self.lock().readers.len()
+    }
+
+    /// Bytes queued to go out and not yet sent (tests).
+    #[cfg(test)]
+    pub(crate) fn backlog(&self) -> usize {
+        self.lock().backlog()
     }
 
     /// Close handshake: our close frame, then the peer's (queued for `recv`).
@@ -712,24 +949,14 @@ impl NativeWebSocket {
                 let mut p = Vec::with_capacity(2 + reason.len());
                 p.extend_from_slice(&code.to_be_bytes());
                 p.extend_from_slice(reason.as_bytes());
-                s.queue(Op::Close, &p)?;
+                s.control(Op::Close, &p)?;
                 s.local_closed = true;
             }
         }
-        poll_fn(|cx| self.with(|s| s.poll_flush(cx))).await?;
+        let mut parked = Parked::new(self);
         poll_fn(|cx| {
-            self.with(|s| {
-                loop {
-                    if s.peer_closed || s.close_delivered {
-                        return Poll::Ready(Ok(()));
-                    }
-                    match s.poll_message(cx) {
-                        Poll::Ready(Ok(m)) => s.ready.push_back(m),
-                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                        Poll::Pending => return Poll::Pending,
-                    }
-                }
-            })
+            let r = self.with(|s| s.poll_close(cx));
+            parked.poll(cx, r)
         })
         .await?;
         self.lock().conn.shutdown();
@@ -739,16 +966,18 @@ impl NativeWebSocket {
 
 impl Drop for NativeWebSocket {
     /// Going away (1001) if nothing was closed yet; best effort, no waiting.
+    /// A data frame left half written (its send was cancelled) is cut off:
+    /// nothing more can go after it.
     fn drop(&mut self) {
         let s = self
             .state
             .get_mut()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !s.local_closed
-            && s.error.is_none()
-            && s.queue(Op::Close, &1001u16.to_be_bytes()).is_ok()
-        {
-            s.local_closed = true;
+        if s.out.is_none() && s.error.is_none() {
+            if !s.local_closed && s.control(Op::Close, &1001u16.to_be_bytes()).is_ok() {
+                s.local_closed = true;
+            }
+            let _ = s.conn.queue(&s.control);
         }
         s.conn.shutdown();
     }
@@ -849,9 +1078,12 @@ mod tests {
             seed ^= seed << 13;
             seed ^= seed >> 7;
             seed ^= seed << 17;
-            let b = seed.to_le_bytes();
-            let n = (seed >> 60) as usize % 11;
-            if let Ok(Some(h)) = parse_head(&b[..n.min(8)]) {
+            // Two words: the 64-bit length form needs 10 bytes.
+            let mut b = [0u8; 16];
+            b[..8].copy_from_slice(&seed.to_le_bytes());
+            b[8..].copy_from_slice(&seed.rotate_left(29).to_le_bytes());
+            let n = (seed >> 59) as usize % 12;
+            if let Ok(Some(h)) = parse_head(&b[..n]) {
                 assert!(h.len <= 10);
             }
         }

@@ -825,6 +825,9 @@ fn loopback_websocket_echo() {
 #[cfg(feature = "winsock-transport")]
 #[test]
 fn loopback_winsock_websocket_close_timeout() {
+    // Its socket lives the whole close budget: no other test may count
+    // live sockets meanwhile.
+    let _g = serial();
     let port = ws_echo_server(WsCloseReply::Withhold);
     let c = Client::builder()
         .proxy(crate::ProxyOptions::None)
