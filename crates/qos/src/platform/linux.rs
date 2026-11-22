@@ -19,7 +19,10 @@ use crate::Qos;
 /// Every low-power / priority knob for one class.
 #[derive(Debug, Clone, Copy)]
 struct Knobs {
-    /// Absolute nice value (Android: `THREAD_PRIORITY_*` bands).
+    /// Absolute nice value (Android: `THREAD_PRIORITY_*` bands). Linux
+    /// applies it only to `SCHED_OTHER` / `SCHED_BATCH`: `Background`'s 19 has
+    /// no effect there, since `SCHED_IDLE` keeps the nice value it had and
+    /// gives the thread the minimum weight whatever that value is.
     nice: i32,
     /// `PR_SET_TIMERSLACK` in ns: lets the kernel coalesce wakeups; 0 restores
     /// the thread's default (the slack it inherited when created).
