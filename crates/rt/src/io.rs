@@ -5,8 +5,9 @@
 //! [`Registration::poll_io`], which does it for you).
 
 use std::io;
+use std::ptr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll, ready};
 
 use atomic_waker::AtomicWaker;
@@ -57,12 +58,16 @@ impl Ready {
     }
 }
 
-/// Readiness snapshot from [`Registration::poll_ready`]; pass back to
-/// [`Registration::clear_ready`] after the I/O call returned `WouldBlock`.
+/// Readiness snapshot from [`Registration::poll_ready`], bound to that
+/// registration; hand it back to [`Registration::clear_ready`] after the
+/// I/O call returned `WouldBlock`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReadyEvent {
-    ready: Ready,
-    tick: u32,
+    /// The address of the cell it was taken from: an identity, never read
+    /// through.
+    cell: usize,
+    /// The state word when taken, its ready bits narrowed to the interest.
+    state: u64,
 }
 
 impl ReadyEvent {
@@ -70,31 +75,51 @@ impl ReadyEvent {
     #[must_use]
     #[inline]
     pub const fn is_readable(self) -> bool {
-        self.ready.0 & Ready::READABLE.0 != 0
+        self.state & Ready::READABLE.0 as u64 != 0
+    }
+
+    /// Writable, or an error / hang-up (which report both directions).
+    #[must_use]
+    #[inline]
+    pub const fn is_writable(self) -> bool {
+        self.state & Ready::WRITABLE.0 as u64 != 0
     }
 }
 
-/// Ready bits (low 2) and armed bits (next 2) of the state word; tick above.
-const READY: u32 = 0b0011;
+/// State word: ready bits (low 2), armed bits (next 2), then a 30-bit tick
+/// per direction (read, then write).
+const READY: u64 = 0b0011;
 const ARMED_SHIFT: u32 = 2;
-const LOW: u32 = 0xff;
+const TICK_BITS: u32 = 30;
+const TICK: u64 = (1 << TICK_BITS) - 1;
 
-/// Shared readiness cell: one `AtomicWaker` per direction +
-/// `tick << 8 | armed << 2 | ready`.
+/// Where direction `d`'s tick (`d` = 0 read, 1 write) starts.
+const fn tick_shift(d: u32) -> u32 {
+    4 + d * TICK_BITS
+}
+
+const _: () = assert!(tick_shift(2) == u64::BITS, "rt: readiness word layout");
+
+/// Shared readiness cell: one `AtomicWaker` per direction + a state word of
+/// ready and armed bits and a tick per direction.
 ///
 /// Separate wakers let one task wait for reads while another waits for
 /// writes on the same socket (full-duplex protocols) without stealing each
 /// other's wakeups.
 ///
-/// Backends call [`mark`](Self::mark). The tick bumps on every mark so a
-/// [`clear`](Self::clear) never discards readiness that arrived after the
-/// caller's snapshot. The armed bits record which directions the OS will
-/// report without a re-arm, so spurious pending polls cost no syscall.
+/// Backends call [`mark`](Self::mark). A direction's tick bumps on every mark
+/// that reports it ready, so a [`clear`](Self::clear) never discards that
+/// direction's readiness if it arrived after the caller's snapshot, while
+/// marks of the other direction leave the clear alone (no needless retry of
+/// an operation that just hit `WouldBlock`). A stale clear would need 2^30
+/// marks of one direction between a snapshot and its clear. The armed bits
+/// record which directions the OS will report without a re-arm, so spurious
+/// pending polls cost no syscall.
 #[derive(Debug)]
 pub(crate) struct RegReady {
     read: AtomicWaker,
     write: AtomicWaker,
-    state: AtomicU32,
+    state: AtomicU64,
 }
 
 impl RegReady {
@@ -102,7 +127,7 @@ impl RegReady {
         Self {
             read: AtomicWaker::new(),
             write: AtomicWaker::new(),
-            state: AtomicU32::new(u32::from(armed.0) << ARMED_SHIFT),
+            state: AtomicU64::new(u64::from(armed.0) << ARMED_SHIFT),
         }
     }
 
@@ -111,7 +136,7 @@ impl RegReady {
         Self::new(Interest::READ_WRITE)
     }
 
-    fn update(&self, f: impl FnMut(u32) -> Option<u32>) -> Result<u32, u32> {
+    fn update(&self, f: impl FnMut(u64) -> Option<u64>) -> Result<u64, u64> {
         self.state
             .try_update(Ordering::AcqRel, Ordering::Acquire, f)
     }
@@ -133,7 +158,11 @@ impl RegReady {
     }
 
     fn snapshot(&self, interest: Interest) -> Option<ReadyEvent> {
-        snapshot_state(self.state.load(Ordering::Acquire), interest)
+        let state = snapshot_state(self.state.load(Ordering::Acquire), interest)?;
+        Some(ReadyEvent {
+            cell: ptr::from_ref(self).addr(),
+            state,
+        })
     }
 
     /// Readiness matching `interest`; does **not** consume it.
@@ -164,30 +193,44 @@ impl RegReady {
     }
 
     fn disarm(&self, interest: Interest) {
-        let _ = self.update(|s| Some(s & !(u32::from(interest.0) << ARMED_SHIFT)));
+        let _ = self.update(|s| Some(s & !(u64::from(interest.0) << ARMED_SHIFT)));
     }
 
-    /// Clear `ev`'s bits unless new readiness arrived since `ev` was taken.
+    /// Clear each direction of `ev` unless readiness of that direction
+    /// arrived since `ev` was taken. An event of another cell clears nothing.
     fn clear(&self, ev: ReadyEvent) {
-        let _ = self.update(|s| clear_state(s, ev));
+        if ev.cell == ptr::from_ref(self).addr() {
+            let _ = self.update(|s| clear_state(s, ev.state));
+        }
     }
 }
 
-const fn mark_state(s: u32, ready: u8, disarmed: u8) -> u32 {
-    let low = (s & LOW & !(((disarmed & 0b11) as u32) << ARMED_SHIFT)) | (ready as u32 & READY);
-    (s & !LOW).wrapping_add(1 << 8) | low
+/// Direction `d`'s tick in `s`.
+const fn tick(s: u64, d: u32) -> u64 {
+    s >> tick_shift(d) & TICK
 }
 
-fn snapshot_state(s: u32, interest: Interest) -> Option<ReadyEvent> {
-    let got = (s & READY) as u8 & interest.0;
-    (got != 0).then_some(ReadyEvent {
-        ready: Ready(got),
-        tick: s >> 8,
-    })
+const fn mark_state(mut s: u64, ready: u8, disarmed: u8) -> u64 {
+    s &= !(((disarmed & 0b11) as u64) << ARMED_SHIFT);
+    let mut d = 0;
+    while d < 2 {
+        if ready & (1 << d) != 0 {
+            let at = tick_shift(d);
+            s = (s & !(TICK << at)) | (tick(s, d).wrapping_add(1) & TICK) << at;
+        }
+        d += 1;
+    }
+    s | (ready as u64 & READY)
 }
 
-const fn arm_state(s: u32, interest: Interest) -> Option<u32> {
-    let want = (interest.0 as u32) << ARMED_SHIFT;
+/// `s` with its ready bits narrowed to `interest`, if any is left.
+fn snapshot_state(s: u64, interest: Interest) -> Option<u64> {
+    let got = s & READY & u64::from(interest.0);
+    (got != 0).then_some(s & !READY | got)
+}
+
+const fn arm_state(s: u64, interest: Interest) -> Option<u64> {
+    let want = (interest.0 as u64) << ARMED_SHIFT;
     if s & want == want {
         None
     } else {
@@ -195,8 +238,13 @@ const fn arm_state(s: u32, interest: Interest) -> Option<u32> {
     }
 }
 
-fn clear_state(s: u32, ev: ReadyEvent) -> Option<u32> {
-    (s >> 8 == ev.tick).then_some(s & !u32::from(ev.ready.0))
+/// Clear the ready bit of each direction of snapshot `ev` whose tick is
+/// still the one `ev` saw.
+fn clear_state(s: u64, ev: u64) -> Option<u64> {
+    let stale = (0..2)
+        .filter(|&d| ev & (1 << d) != 0 && tick(s, d) == tick(ev, d))
+        .fold(0, |m, d| m | 1 << d);
+    (s & stale != 0).then_some(s & !stale)
 }
 
 /// A file descriptor (POSIX) / socket (Windows) registered with the OS
@@ -264,7 +312,9 @@ impl Registration {
         Poll::Pending
     }
 
-    /// Report that I/O for `ev` hit `WouldBlock`.
+    /// Report that I/O for `ev` hit `WouldBlock`: each of its directions
+    /// stays set only if it turned ready again since `ev` was taken. An
+    /// event of another registration clears nothing.
     pub fn clear_ready(&self, ev: ReadyEvent) {
         self.ready.clear(ev);
     }
@@ -344,7 +394,7 @@ mod checks {
         );
         cell.mark(Ready::READABLE.0 | Ready::WRITABLE.0, 0);
         let r = ready(&cell, Interest::READABLE).expect("readable");
-        assert_eq!(r.ready, Ready::READABLE, "masked by interest");
+        assert!(r.is_readable() && !r.is_writable(), "masked by interest");
         assert!(ready(&cell, Interest::READABLE).is_some(), "sticky");
         cell.clear(r);
         assert!(ready(&cell, Interest::READABLE).is_none(), "cleared");
@@ -366,45 +416,69 @@ mod checks {
         );
     }
 
+    /// A mark of one direction leaves a clear of the other one alone.
+    pub(super) fn clear_ignores_the_other_direction() {
+        let cell = RegReady::new(Interest::READ_WRITE);
+        cell.mark(Ready::READABLE.0, 0);
+        let read = ready(&cell, Interest::READABLE).expect("readable");
+        cell.mark(Ready::WRITABLE.0, 0);
+        cell.clear(read);
+        assert!(ready(&cell, Interest::READABLE).is_none(), "read cleared");
+        assert!(ready(&cell, Interest::WRITABLE).is_some(), "write kept");
+    }
+
     /// Armed bits change only via arm (set) and mark's `disarmed` (clear);
-    /// ready bits only via mark (set) and clear (unset).
-    pub(super) fn bit_model(s: u32, op: u8, bits: u8) {
+    /// ready bits only via mark (set) and clear (unset); a direction's tick
+    /// only via a mark that reports it. Ops: 0 mark, 1 arm, 2 clear of a
+    /// snapshot of `s`, 3 / 4 the same with a stale read / write tick.
+    pub(super) fn bit_model(s: u64, op: u8, bits: u8) {
         let i = Interest(bits & 0b11);
+        // A snapshot of `s` whose `stale` direction (if any) has an older tick.
+        let ev = |stale: Option<u32>| {
+            let s = stale.map_or(s, |d| {
+                let at = tick_shift(d);
+                (s & !(TICK << at)) | (tick(s, d).wrapping_sub(1) & TICK) << at
+            });
+            s & !READY | u64::from(bits & 0b11)
+        };
         let next = match op {
             0 => mark_state(s, bits & 0b11, bits >> 2),
             1 => arm_state(s, i).unwrap_or(s),
-            _ => {
-                let ev = ReadyEvent {
-                    ready: Ready(bits & 0b11),
-                    tick: s >> 8,
-                };
-                clear_state(s, ev).unwrap_or(s)
-            }
+            _ => clear_state(s, ev(u32::from(op).checked_sub(3))).unwrap_or(s),
         };
-        let armed = |x: u32| (x >> ARMED_SHIFT) & 0b11;
+        let armed = |x: u64| (x >> ARMED_SHIFT) & 0b11;
         let (a0, a1, r0, r1) = (armed(s), armed(next), s & READY, next & READY);
-        assert_eq!(next & 0xf0, s & 0xf0, "spare bits untouched");
+        for d in 0..2 {
+            let bumped = op == 0 && bits & (1 << d) != 0;
+            let want = if bumped {
+                tick(s, d).wrapping_add(1) & TICK
+            } else {
+                tick(s, d)
+            };
+            assert_eq!(tick(next, d), want, "tick {d}: only its own marks");
+        }
         match op {
             0 => {
-                assert_eq!(r1, r0 | u32::from(bits & 0b11), "mark sets ready");
+                assert_eq!(r1, r0 | u64::from(bits & 0b11), "mark sets ready");
                 assert_eq!(
                     a1,
-                    a0 & !u32::from((bits >> 2) & 0b11),
+                    a0 & !u64::from((bits >> 2) & 0b11),
                     "mark clears disarmed"
-                );
-                assert_eq!(
-                    next >> 8,
-                    (s >> 8).wrapping_add(1) & 0x00ff_ffff,
-                    "mark bumps tick"
                 );
             }
             1 => {
                 assert_eq!(r1, r0, "arm keeps ready");
-                assert_eq!(a1, a0 | u32::from(i.0), "arm sets armed");
+                assert_eq!(a1, a0 | u64::from(i.0), "arm sets armed");
             }
             _ => {
                 assert_eq!(a1, a0, "clear keeps armed");
-                assert_eq!(r1 & !r0, 0, "clear never sets ready");
+                let kept = match op {
+                    3 => 0b01,
+                    4 => 0b10,
+                    _ => 0,
+                };
+                let cleared = u64::from(bits & 0b11 & !kept);
+                assert_eq!(r1, r0 & !cleared, "clears its fresh directions only");
             }
         }
     }
@@ -540,11 +614,43 @@ mod tests {
     }
 
     #[test]
+    fn clear_ignores_the_other_direction() {
+        super::checks::clear_ignores_the_other_direction();
+    }
+
+    /// An event of one registration clears nothing on another.
+    #[test]
+    fn a_foreign_event_clears_nothing() {
+        use std::task::{Context, Poll, Waker};
+        let (a, b) = (RegReady::for_test(), RegReady::for_test());
+        let readable = |c: &RegReady| {
+            c.poll(&mut Context::from_waker(Waker::noop()), Interest::READABLE)
+                .is_ready()
+        };
+        a.mark(Ready::READABLE.0, 0);
+        b.mark(Ready::READABLE.0, 0);
+        let Poll::Ready(ev) = a.poll(&mut Context::from_waker(Waker::noop()), Interest::READABLE)
+        else {
+            panic!("readable");
+        };
+        b.clear(ev);
+        assert!(readable(&b), "the other registration keeps its readiness");
+        assert!(readable(&a), "and the event's own was not touched");
+    }
+
+    #[test]
     fn bit_model_exhaustive() {
-        for s in (0..(1u32 << 10)).chain([u32::MAX - 0xff, u32::MAX]) {
-            for op in 0..3 {
-                for bits in 0..16 {
-                    super::checks::bit_model(s, op, bits);
+        // Every low nibble with ticks at zero, mid-range and at the wrap.
+        let ticks = [0, 1, super::TICK - 1, super::TICK];
+        for low in 0..16u64 {
+            for r in ticks {
+                for w in ticks {
+                    let s = low | r << super::tick_shift(0) | w << super::tick_shift(1);
+                    for op in 0..5 {
+                        for bits in 0..16 {
+                            super::checks::bit_model(s, op, bits);
+                        }
+                    }
                 }
             }
         }
@@ -564,7 +670,12 @@ mod verify {
     }
 
     #[kani::proof]
+    fn clear_ignores_the_other_direction() {
+        super::checks::clear_ignores_the_other_direction();
+    }
+
+    #[kani::proof]
     fn bit_model() {
-        super::checks::bit_model(kani::any(), kani::any::<u8>() % 3, kani::any::<u8>() % 16);
+        super::checks::bit_model(kani::any(), kani::any::<u8>() % 5, kani::any::<u8>() % 16);
     }
 }
