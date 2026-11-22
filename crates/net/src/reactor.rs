@@ -22,7 +22,9 @@
 //! timer (no task, no consumer polling needed): expiry fails the head / body
 //! with [`TimeoutPhase::Total`] and cancels the backend at once. Bytes that
 //! were already queued are still delivered, followed by the timeout; a body
-//! the backend completed before the deadline is delivered in full.
+//! the backend completed before the deadline is delivered in full. The timer
+//! belongs to the exchange state: every terminal transition unregisters it,
+//! so a finished response kept unread costs no timer entry and no late wake.
 //!
 //! # Backend contract ([`BodyControl`])
 //!
@@ -205,6 +207,9 @@ struct State {
     control: Option<Control>,
     /// [`HeadInfo::url`], until the core takes it.
     url: Option<Uri>,
+    /// The total deadline ([`BodyStream::set_deadline`]), registered with
+    /// the exchange as its waker until a terminal transition takes it.
+    timer: Option<rt::Sleep>,
     /// [`HeadInfo::connection`].
     #[cfg(target_os = "linux")]
     connection: Connection,
@@ -250,11 +255,11 @@ impl State {
         (!self.tip.is_empty()).then(|| Ok(self.tip.split().freeze()))
     }
 
-    /// Enter the terminal state; returns the control so it is dropped / called
-    /// outside the lock.
-    fn terminate(&mut self, err: Option<NetError>) -> Option<Control> {
+    /// Enter the terminal state; returns the control and the timer so they
+    /// are dropped / called outside the lock.
+    fn terminate(&mut self, err: Option<NetError>) -> Ended {
         if self.closed {
-            return None;
+            return Ended::default();
         }
         self.closed = true;
         self.flush_tip();
@@ -267,8 +272,19 @@ impl State {
         if let Some(err) = err {
             self.ready.push_back(Err(err));
         }
-        self.control.take()
+        Ended {
+            control: self.control.take(),
+            _timer: self.timer.take(),
+        }
     }
+}
+
+/// What a terminal transition releases, outside the state lock.
+#[derive(Default)]
+struct Ended {
+    control: Option<Control>,
+    /// Dropping it unregisters the deadline.
+    _timer: Option<rt::Sleep>,
 }
 
 struct Shared {
@@ -317,18 +333,29 @@ impl Shared {
     }
 
     /// Total deadline passed: fail what is still open and cancel the backend.
-    fn expire(&self) {
-        let control = {
+    /// Checked against the timer itself, so a wake before the deadline (`rt`
+    /// sends none today) re-registers it instead of failing early.
+    fn expire(self: &Arc<Self>) {
+        let ended = {
             let mut s = self.lock();
             if s.closed {
                 return;
+            }
+            if let Some(timer) = &mut s.timer {
+                let waker = Waker::from(Arc::clone(self));
+                if Pin::new(timer)
+                    .poll(&mut Context::from_waker(&waker))
+                    .is_pending()
+                {
+                    return;
+                }
             }
             // The backend may install its control after the timer fires.
             s.cancelled = true;
             s.terminate(Some(NetError::timeout(TimeoutPhase::Total)))
         };
         self.waker.wake();
-        if let Some(control) = control {
+        if let Some(control) = &ended.control {
             control.cancel();
         }
     }
@@ -494,15 +521,15 @@ impl ChunkSender {
 
     /// Terminal error (delivered after already-queued chunks).
     pub(crate) fn fail(&self, err: NetError) {
-        let control = self.shared.lock().terminate(Some(err));
+        let ended = self.shared.lock().terminate(Some(err));
         self.shared.waker.wake();
-        drop(control);
+        drop(ended);
     }
 
     /// Clean end-of-stream; a body shorter or longer than its
     /// `Content-Length` fails instead.
     pub(crate) fn close(&self) {
-        let control = {
+        let ended = {
             let mut s = self.shared.lock();
             let err = s.expected.filter(|&want| s.received != want).map(|want| {
                 NetError::Protocol(format!(
@@ -513,7 +540,7 @@ impl ChunkSender {
             s.terminate(err)
         };
         self.shared.waker.wake();
-        drop(control);
+        drop(ended);
     }
 
     /// `true` once closed, failed or cancelled by the consumer — the backend
@@ -536,9 +563,6 @@ impl ChunkSender {
 /// Dropping it before the end cancels the underlying transfer.
 pub struct BodyStream {
     shared: Arc<Shared>,
-    /// Total deadline ([`crate::Timeouts::total`]), registered with the
-    /// exchange as its waker; dropped (unregistered) at the end.
-    deadline: Option<rt::Sleep>,
 }
 
 impl std::fmt::Debug for BodyStream {
@@ -575,26 +599,30 @@ impl BodyStream {
             ChunkSender {
                 shared: Arc::clone(&shared),
             },
-            Self {
-                shared,
-                deadline: None,
-            },
+            Self { shared },
         )
     }
 
     /// Fail with [`TimeoutPhase::Total`] (and cancel the transfer) at `at`,
     /// whether or not anyone polls: the timer wakes the exchange itself.
     pub(crate) fn set_deadline(&mut self, at: Instant) {
-        let mut sleep = rt::sleep_until(at);
+        let mut timer = rt::sleep_until(at);
         let waker = Waker::from(Arc::clone(&self.shared));
-        if Pin::new(&mut sleep)
-            .poll(&mut Context::from_waker(&waker))
-            .is_ready()
         {
-            self.shared.expire();
-        } else {
-            self.deadline = Some(sleep);
+            let mut s = self.shared.lock();
+            if s.closed {
+                return;
+            }
+            // Registered under the lock: an expiry waits until it is stored.
+            if Pin::new(&mut timer)
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+            {
+                s.timer = Some(timer);
+                return;
+            }
         }
+        self.shared.expire();
     }
 
     /// Await the response head.
@@ -631,8 +659,7 @@ impl BodyStream {
     /// Stop the exchange now, as dropping the stream does: free buffered
     /// bytes and cancel the backend unless it already finished.
     pub(crate) fn cancel(&mut self) {
-        self.deadline = None;
-        let control = {
+        let ended = {
             let mut s = self.shared.lock();
             s.cancelled = true;
             // Free buffered memory now, not when the backend lets go.
@@ -641,7 +668,7 @@ impl BodyStream {
             s.buffered = 0;
             s.terminate(None)
         };
-        if let Some(control) = control {
+        if let Some(control) = &ended.control {
             control.cancel();
         }
     }
@@ -674,8 +701,6 @@ impl Stream for BodyStream {
         let mut s = shared.lock();
         let Some(item) = s.pop() else {
             if s.closed {
-                drop(s);
-                this.deadline = None;
                 return Poll::Ready(None);
             }
             // Registered under the lock: a push after this point wakes us.
@@ -989,6 +1014,26 @@ mod tests {
         assert_eq!(p.cancels.load(Ordering::SeqCst), 0);
         assert!(matches!(poll(&mut rx), Poll::Ready(Some(Ok(b))) if b.as_ref() == b"all"));
         assert!(matches!(poll(&mut rx), Poll::Ready(None)));
+    }
+
+    /// A body the backend finished leaves no timer behind while the response
+    /// is kept unread: the timer's wakers (each a reference to the exchange)
+    /// go when the backend closes or fails, not at EOF or drop.
+    #[test]
+    fn finished_body_unregisters_its_deadline() {
+        let ends: [fn(&ChunkSender); 2] = [ChunkSender::close, |tx| tx.fail(NetError::Cancelled)];
+        for end in ends {
+            let (tx, mut rx) = BodyStream::pair();
+            tx.respond(Head::new(200, http::HeaderMap::new(), None).unwrap());
+            rx.set_deadline(Instant::now() + std::time::Duration::from_secs(60));
+            assert!(
+                Arc::strong_count(&rx.shared) > 2,
+                "the timer holds the exchange"
+            );
+            end(&tx);
+            drop(tx);
+            assert_eq!(Arc::strong_count(&rx.shared), 1, "timer still registered");
+        }
     }
 
     fn head_with(status: u16, headers: &[(&'static str, &'static str)]) -> Head {
