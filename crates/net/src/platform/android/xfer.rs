@@ -1020,6 +1020,8 @@ fn network_check<'a>(
 ) -> Result<Option<JObject<'a>>, NetError> {
     /// `ConnectivityManager.RESTRICT_BACKGROUND_STATUS_ENABLED`.
     const DATA_SAVER_ON: jint = 3;
+    /// `NetworkCapabilities.NET_CAPABILITY_NOT_METERED`.
+    const NET_CAPABILITY_NOT_METERED: jint = 11;
     static MANAGER: OnceLock<Global<JObject<'static>>> = OnceLock::new();
     if access.all() {
         return Ok(None);
@@ -1051,14 +1053,30 @@ fn network_check<'a>(
                 &[],
             )?
             .l()?;
-        let metered = env
-            .call_method(
+        // The cost of the network the request is bound to, not a second
+        // sample of whichever is active (a handover between the two calls
+        // would approve one network and bind another).
+        let caps = if network.is_null() {
+            JObject::null()
+        } else {
+            env.call_method(
                 cm,
-                jni_str!("isActiveNetworkMetered"),
-                jni_sig!(() -> jboolean),
-                &[],
+                jni_str!("getNetworkCapabilities"),
+                jni_sig!((android.net.Network) -> android.net.NetworkCapabilities),
+                &[JValue::from(&network)],
             )?
-            .z()?;
+            .l()?
+        };
+        // Gone already, or no network: the cost is unknown, so allowed.
+        let metered = !caps.is_null()
+            && !env
+                .call_method(
+                    &caps,
+                    jni_str!("hasCapability"),
+                    jni_sig!((jint) -> jboolean),
+                    &[JValue::from(NET_CAPABILITY_NOT_METERED)],
+                )?
+                .z()?;
         let constrained = metered
             && env
                 .call_method(
@@ -1407,7 +1425,14 @@ fn connection_hop(
     let conn = open_url(env, req, options, network)?;
     *lock(&hooks.java) = Some(JavaRefs::Connection(env.new_global_ref(&conn)?));
     let mut stream: JObject<'_> = JObject::null();
-    let result = run_hop(env, &conn, req, hops, jar, hooks, &mut stream);
+    // A cancel between the caller's check and the line above found nothing
+    // to disconnect: checked again now that the control thread can reach
+    // this connection, before any blocking I/O.
+    let result = if hooks.is_closed() {
+        Err(NetError::Cancelled)
+    } else {
+        run_hop(env, &conn, req, hops, jar, hooks, &mut stream)
+    };
     *lock(&hooks.java) = None;
     clear_exception(env);
     if !stream.is_null() {
