@@ -418,23 +418,27 @@ impl AltSvcCache {
         }
     }
 
-    /// QUIC carried a response from `uri`'s origin: its penalty is over.
+    /// QUIC carried a response from `uri`'s origin on the attempt's
+    /// network: a penalty measured there is over (one measured on another
+    /// network stands; this success says nothing about it).
     #[cfg(any(not(target_os = "android"), test))]
-    pub(crate) fn h3_worked(&self, uri: &Uri) {
+    pub(crate) fn h3_worked(&self, uri: &Uri, attempt: Attempt) {
         if LEARNS && let Some((host, port)) = https_origin(uri) {
-            self.learned().broken.retain(|b| !b.origin.is(host, port));
+            self.learned()
+                .broken
+                .retain(|b| b.network != attempt.network || !b.origin.is(host, port));
         }
     }
 
-    /// An HTTP/3 attempt to `uri`'s origin that began on network generation
-    /// `started` failed: QUIC was dialed, TCP answered. That starts a
-    /// penalty, and doubles it when this was the retry after one, so a
-    /// network that drops UDP pays the QUIC handshake budget once per
-    /// penalty, not once per request. Attempts that were already in flight
-    /// when the penalty began add nothing, and one that outlived its
-    /// network says nothing about this one.
+    /// The HTTP/3 `attempt` to `uri`'s origin failed: QUIC was dialed, TCP
+    /// answered. That starts a penalty, and doubles it when this was the
+    /// retry after one (it began once the penalty was over), so a network
+    /// that drops UDP pays the QUIC handshake budget once per penalty, not
+    /// once per request. Attempts that began before the penalty ended add
+    /// nothing, however late they fail, and one that outlived its network
+    /// says nothing about this one.
     #[cfg(any(not(target_os = "android"), test))]
-    pub(crate) fn h3_failed(&self, uri: &Uri, started: u64) {
+    pub(crate) fn h3_failed(&self, uri: &Uri, attempt: Attempt) {
         if !LEARNS {
             return;
         }
@@ -445,14 +449,13 @@ impl AltSvcCache {
         #[cfg(windows)]
         crate::platform::watch_network();
         let network = crate::network::current();
-        if network != started {
+        if network != attempt.network {
             return;
         }
         let mut l = self.learned();
         l.broken.retain(|b| b.network == network);
-        let now = Instant::now();
         if let Some(b) = l.broken.iter_mut().find(|b| b.origin.is(host, port)) {
-            if b.until <= now {
+            if b.until <= attempt.at {
                 b.strikes = b.strikes.saturating_add(1);
                 b.until = penalty_end(b.strikes);
             }
@@ -490,6 +493,26 @@ impl Drop for AltSvcCache {
         // Detached: the write finishes on the blocking lane. A process that
         // exits right away may skip it; the next run then rediscovers.
         drop(self.persist());
+    }
+}
+
+/// When and on which network an HTTP/3 attempt began: its outcome is
+/// evidence about that network only, and only against penalties that had
+/// ended by then.
+#[cfg(any(not(target_os = "android"), test))]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Attempt {
+    network: u64,
+    at: Instant,
+}
+
+#[cfg(any(not(target_os = "android"), test))]
+impl Attempt {
+    pub(crate) fn start() -> Self {
+        Self {
+            network: crate::network::current(),
+            at: Instant::now(),
+        }
     }
 }
 
@@ -780,41 +803,53 @@ mod tests {
         }
         let cache = AltSvcCache::default();
         let u = uri("https://a.example/");
-        let earlier = || network().wrapping_sub(1);
+        let now = Attempt::start;
+        let earlier = || Attempt {
+            network: network().wrapping_sub(1),
+            at: Instant::now(),
+        };
         let strikes = |c: &AltSvcCache| c.learned().broken[0].strikes;
         let expire = |c: &AltSvcCache| c.learned().broken[0].until = Instant::now();
         cache.observe(&u, &h3_headers("h3=\":443\"; ma=3600"));
         assert!(cache.knows_h3(&u));
         assert!(!cache.h3_penalized(&u));
-        cache.h3_failed(&u, network());
+        let before = now();
+        cache.h3_failed(&u, now());
         assert!(!cache.knows_h3(&u), "broken after a failed attempt");
         assert!(cache.h3_penalized(&u), "`Http3` stays on TCP too");
         // Re-advertised while broken: still not tried.
         cache.observe(&u, &h3_headers("h3=\":443\"; ma=3600"));
         assert!(!cache.knows_h3(&u));
         // An attempt that was in flight when the penalty began: no new evidence.
-        cache.h3_failed(&u, network());
+        cache.h3_failed(&u, now());
         assert_eq!(strikes(&cache), 1);
-        // The retry after the penalty fails too: the penalty doubles.
+        // One that began before the penalty ended adds nothing either,
+        // even when it fails after the end.
         expire(&cache);
+        cache.h3_failed(&u, before);
+        assert_eq!(strikes(&cache), 1, "a late failure of an old attempt");
+        // The retry after the penalty fails too: the penalty doubles.
         assert!(cache.knows_h3(&u), "penalty over: retried");
-        cache.h3_failed(&u, network());
+        cache.h3_failed(&u, now());
         assert_eq!(strikes(&cache), 2);
         assert!(!cache.knows_h3(&u));
-        cache.h3_worked(&u);
+        // A success that began on another network clears nothing here.
+        cache.h3_worked(&u, earlier());
+        assert!(!cache.knows_h3(&u), "evidence from another network");
+        cache.h3_worked(&u, now());
         assert!(cache.knows_h3(&u), "QUIC worked: penalty cleared");
 
         // A penalty ends with the network it was measured on.
-        cache.h3_failed(&u, network());
+        cache.h3_failed(&u, now());
         assert!(!cache.knows_h3(&u));
-        cache.learned().broken[0].network = earlier();
+        cache.learned().broken[0].network = earlier().network;
         assert!(cache.knows_h3(&u), "another network: tried again");
         assert!(!cache.h3_penalized(&u));
         // An attempt that began on the previous network says nothing here.
         cache.h3_failed(&u, earlier());
         assert!(cache.knows_h3(&u));
         // A failure here starts over at one strike.
-        cache.h3_failed(&u, network());
+        cache.h3_failed(&u, now());
         assert!(!cache.knows_h3(&u));
         assert_eq!(strikes(&cache), 1);
         assert_eq!(cache.learned().broken.len(), 1);

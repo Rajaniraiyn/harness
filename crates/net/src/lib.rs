@@ -166,7 +166,7 @@ impl Client {
         let request_uri = altsvc::LEARNS.then(|| prepared.uri.clone());
         // An HTTP/3 attempt, and the network it starts on.
         #[cfg(not(target_os = "android"))]
-        let h3_attempt = (altsvc::LEARNS && prepared.h3).then(network::current);
+        let h3_attempt = (altsvc::LEARNS && prepared.h3).then(altsvc::Attempt::start);
         let (tx, mut body) = BodyStream::pair_for(&prepared.method);
         if let Some(at) = prepared
             .timeouts
@@ -188,7 +188,7 @@ impl Client {
                 #[cfg(not(target_os = "linux"))]
                 let dialed = true;
                 if version == http::Version::HTTP_3 {
-                    inner.alt_svc.h3_worked(&uri);
+                    inner.alt_svc.h3_worked(&uri, started);
                 } else if dialed {
                     inner.alt_svc.h3_failed(&uri, started);
                 }
