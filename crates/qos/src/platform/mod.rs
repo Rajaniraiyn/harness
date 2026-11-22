@@ -1,7 +1,7 @@
 //! OS backends — `apply(prev, next)` sets [`crate::Qos`] on the calling thread
-//! through native APIs. `prev` is the last successfully applied class (`None` =
-//! unknown/inherited) so backends can undo modal state such as Windows
-//! background mode.
+//! through native APIs. `prev` is the class the last change applied (`None`:
+//! inherited, or a change failed partway) so backends can undo modal state
+//! such as Windows background mode.
 
 #[cfg(target_vendor = "apple")]
 mod apple;
