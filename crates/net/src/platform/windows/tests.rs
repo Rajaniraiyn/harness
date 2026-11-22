@@ -1567,9 +1567,8 @@ fn connect_deadline_until_the_head_is_written() {
 /// Budgets at the edges: a zero connect budget fails at once (its timer
 /// was already due, so nothing would have woken it), and an upgrade whose
 /// `101` never comes fails within the connect budget, with `idle` unset
-/// (`WinHTTP`'s receive timeout is then off). `WinHTTP` only: the Winsock
-/// stack's own deadlines are its own.
-#[cfg(not(feature = "winsock-transport"))]
+/// (`WinHTTP`'s receive timeout is then off; the Winsock stack bounds the
+/// whole upgrade by it the same way).
 #[test]
 fn deadlines_at_the_edges_still_fire() {
     let _g = serial();
