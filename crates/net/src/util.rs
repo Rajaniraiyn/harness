@@ -18,13 +18,16 @@ pub(crate) fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// Decimal digits → `u64`: 1–19 ASCII digits, nothing else (no sign, no
-/// whitespace), so it never overflows.
+/// Decimal digits → `u64`: ASCII digits only (no sign, no whitespace), any
+/// value `u64` holds; `None` past it.
 pub(crate) fn parse_u64(v: &[u8]) -> Option<u64> {
-    if v.is_empty() || v.len() > 19 || !v.iter().all(u8::is_ascii_digit) {
+    if v.is_empty() {
         return None;
     }
-    Some(v.iter().fold(0, |n, &d| n * 10 + u64::from(d - b'0')))
+    v.iter().try_fold(0u64, |n, &d| {
+        let d = d.checked_sub(b'0').filter(|&d| d < 10)?;
+        n.checked_mul(10)?.checked_add(u64::from(d))
+    })
 }
 
 /// The elements of the comma-separated list field `name` across all its

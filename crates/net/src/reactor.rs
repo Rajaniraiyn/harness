@@ -121,7 +121,7 @@ pub(crate) enum Connection {
     Pooled,
 }
 
-/// `Content-Length` the delivered body must match: one valid value, no
+/// `Content-Length` the delivered body must match: one valid length, no
 /// `Transfer-Encoding`, a status that carries a body.
 pub(crate) fn expected_len(status: StatusCode, headers: &HeaderMap) -> Option<u64> {
     if crate::util::bodyless(status.as_u16())
@@ -129,12 +129,20 @@ pub(crate) fn expected_len(status: StatusCode, headers: &HeaderMap) -> Option<u6
     {
         return None;
     }
-    let mut values = headers.get_all(http::header::CONTENT_LENGTH).iter();
-    let first = values.next()?;
-    if values.any(|v| v != first) {
-        return None;
+    // Repeated values, on several lines or as one list, are one length when
+    // they agree numerically (RFC 9110 §8.6). Invalid or conflicting ones
+    // never get here as a length: every backend refuses that framing.
+    let mut len = None;
+    for v in headers.get_all(http::header::CONTENT_LENGTH) {
+        for part in v.as_bytes().split(|&b| b == b',') {
+            let n = crate::util::parse_u64(part.trim_ascii())?;
+            if len.is_some_and(|l| l != n) {
+                return None;
+            }
+            len = Some(n);
+        }
     }
-    crate::util::parse_u64(first.as_bytes())
+    len
 }
 
 /// Response head delivery.
@@ -1024,6 +1032,22 @@ mod tests {
         assert_eq!(p.cancels.load(Ordering::SeqCst), 0);
         assert!(matches!(poll(&mut rx), Poll::Ready(Some(Ok(b))) if b.as_ref() == b"all"));
         assert!(matches!(poll(&mut rx), Poll::Ready(None)));
+    }
+
+    /// A length repeated in any spelling is still checked; the largest
+    /// `u64` is a length too.
+    #[test]
+    fn repeated_lengths_are_one_length() {
+        let len = |vals: &[&'static str]| {
+            let pairs: Vec<_> = vals.iter().map(|v| ("content-length", *v)).collect();
+            expected_len(StatusCode::OK, &head_with(200, &pairs).headers)
+        };
+        assert_eq!(len(&["5", "05"]), Some(5));
+        assert_eq!(len(&["5, 5"]), Some(5));
+        assert_eq!(len(&["18446744073709551615"]), Some(u64::MAX));
+        assert_eq!(len(&["18446744073709551616"]), None);
+        assert_eq!(len(&["5", "6"]), None);
+        assert_eq!(len(&[]), None);
     }
 
     /// A redirect head whose body the backend never reads (Android) ends
