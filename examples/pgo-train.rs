@@ -4,8 +4,11 @@
 //! concurrent, large, chunked, SSE, POST, redirects, timeouts, refused
 //! connections), `rt` scheduling and timers, `find` typing sessions over this
 //! repository's git index, then the `harness` binary itself (help, usage
-//! errors, `ping`, the REPL fed through a pipe). Code it never reaches is
-//! what profile-guided optimization treats as cold and optimizes for size.
+//! errors, `ping`, the REPL fed through a pipe, and the REPL typed at in a
+//! terminal of its own: keys, painting, history, pastes and `@` mentions).
+//! Code it never reaches is what profile-guided optimization treats as cold
+//! and optimizes for size, so every run must do what it expects: a step
+//! that fails or skips fails the training.
 
 use std::fmt::Write as _;
 use std::future::poll_fn;
@@ -294,9 +297,7 @@ fn workspace() -> PathBuf {
 }
 
 fn train_find() {
-    let Some(mut files) = find::Files::open(&workspace()) else {
-        return;
-    };
+    let mut files = find::Files::open(&workspace()).expect("training runs in a git work tree");
     for query in [
         "srcmain",
         "cargotoml",
@@ -327,31 +328,34 @@ fn train_harness(base: &str) {
     let exe = std::env::current_exe().expect("current exe");
     let dir = exe.parent().and_then(Path::parent).expect("target dir");
     let harness = dir.join(format!("harness{}", std::env::consts::EXE_SUFFIX));
-    let run = |args: &[&str]| {
-        let _ = Command::new(&harness)
+    // Each run must end as expected: a run that fails early trains nothing.
+    let run = |args: &[&str], ok: bool| {
+        let status = Command::new(&harness)
             .args(args)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status();
+            .status()
+            .expect("harness runs");
+        assert_eq!(status.success(), ok, "harness {args:?}: {status}");
     };
-    for args in [
-        &["--help"][..],
-        &["--version"],
-        &["help", "ping"],
-        &["--modle", "x"],
-        &["ping", "--cont", "3"],
-        &["ping", "-c", "abc", "x"],
-        &["ping", "-i", "-1", "x"],
-        &["ping"],
+    for (args, ok) in [
+        (&["--help"][..], true),
+        (&["--version"], true),
+        (&["help", "ping"], true),
+        (&["--modle", "x"], false),
+        (&["ping", "--cont", "3"], false),
+        (&["ping", "-c", "abc", "x"], false),
+        (&["ping", "-i", "-1", "x"], false),
+        (&["ping"], false),
     ] {
-        run(args);
+        run(args, ok);
     }
     let small = format!("{base}/small");
     let big = format!("{base}/big");
-    run(&["ping", "-c", "50", "-i", "0", &small]);
-    run(&["ping", "-c", "4", "-i", "0", "-X", "HEAD", &small]);
-    run(&["ping", "-c", "3", "-i", "0", &big]);
-    run(&[
+    run(&["ping", "-c", "50", "-i", "0", &small], true);
+    run(&["ping", "-c", "4", "-i", "0", "-X", "HEAD", &small], true);
+    run(&["ping", "-c", "3", "-i", "0", &big], true);
+    let refused = [
         "ping",
         "-c",
         "1",
@@ -360,23 +364,316 @@ fn train_harness(base: &str) {
         "-W",
         "0.5",
         "http://127.0.0.1:9",
-    ]);
-    if let Ok(mut repl) = Command::new(&harness)
-        .args(["-m", "train", "first message"])
+    ];
+    run(&refused, false);
+
+    // The REPL over a pipe: plain lines. (A first message as an argument
+    // would make it print that and exit without reading any.)
+    let mut repl = Command::new(&harness)
+        .args(["-m", "train"])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-    {
-        if let Some(stdin) = repl.stdin.as_mut() {
-            for i in 0..200 {
-                let _ = writeln!(
-                    stdin,
-                    "line {i}: héllo wörld 你好 with @src/main.rs and more text"
-                );
+        .expect("harness runs");
+    let mut stdin = repl.stdin.take().expect("piped stdin");
+    for i in 0..200 {
+        writeln!(
+            stdin,
+            "line {i}: héllo wörld 你好 with @src/main.rs and more text"
+        )
+        .expect("the REPL reads its stdin");
+    }
+    drop(stdin);
+    let status = repl.wait().expect("harness runs");
+    assert!(status.success(), "piped REPL: {status}");
+
+    // The REPL in a terminal: the line editor, as a user drives it.
+    let screen = pty::type_into(&harness, &workspace(), &session())
+        .expect("a pseudo terminal")
+        .expect("the REPL in a terminal exits cleanly");
+    // The placeholder: only the line editor paints it.
+    assert!(
+        screen.windows(7).any(|w| w == b"message"),
+        "the REPL in a terminal did not edit interactively"
+    );
+}
+
+/// Keys for the REPL in a terminal: typing, motion, word and line edits,
+/// history, a bracketed paste, `@` mentions (Tab into a folder, Enter to
+/// attach, Esc to dismiss), then `exit`.
+fn session() -> Vec<&'static [u8]> {
+    let mut keys: Vec<&'static [u8]> = Vec::new();
+    let typed = |keys: &mut Vec<&'static [u8]>, s: &'static str| {
+        keys.extend(
+            s.char_indices()
+                .map(|(i, c)| &s.as_bytes()[i..i + c.len_utf8()]),
+        );
+    };
+    for _ in 0..20 {
+        typed(&mut keys, "hello wörld 你好 e\u{301}");
+        keys.extend([
+            &b"\x1b[D"[..],
+            b"\x1b[D",
+            b"\x1b[C",
+            b"\x1b[1;5D",
+            b"\x1b[H",
+            b"\x1b[F",
+            b"\x17",
+            b"\x7f",
+            b"\r",
+        ]);
+        typed(&mut keys, "see @src/");
+        keys.push(b"\t");
+        typed(&mut keys, "ma");
+        keys.push(b"\r");
+        typed(&mut keys, " and @RE");
+        // A lone Esc: the editor waits out its gap before it dismisses.
+        keys.extend([&b"\x1b"[..], b"x\r"]);
+        keys.extend([
+            &b"\x1b[200~pasted\r\nlines\twith a tab\x1b[201~"[..],
+            b"\r",
+            b"\x1b[A",
+            b"\x1b[A",
+            b"\x1b[B",
+            b"\x15",
+            b"\r",
+        ]);
+    }
+    keys.push(b"exit\r");
+    keys
+}
+
+/// The REPL in a pseudo terminal of its own (a Windows pseudo console, a
+/// Unix pty), typed at
+/// one key per write; what it paints is read and dropped.
+mod pty {
+    use std::io::{self, Read, Write};
+    use std::path::Path;
+    use std::time::Duration;
+
+    /// Between keys; after a lone `Esc`, longer than the editor's gap.
+    fn pause(key: &[u8]) -> Duration {
+        Duration::from_millis(if key == b"\x1b" { 60 } else { 2 })
+    }
+
+    /// Type `keys` into `exe` started in `dir`: what it painted, if it
+    /// exited successfully within a minute of the last key.
+    #[cfg(unix)]
+    pub(super) fn type_into(exe: &Path, dir: &Path, keys: &[&[u8]]) -> io::Result<Option<Vec<u8>>> {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        use std::os::unix::ffi::OsStrExt;
+
+        let check = |rc: libc::c_int| {
+            if rc < 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(rc)
             }
+        };
+        // SAFETY: plain call; a valid result is a new fd we take ownership of.
+        let master = check(unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY) })?;
+        // SAFETY: just opened, owned by nothing else.
+        let master = unsafe { OwnedFd::from_raw_fd(master) };
+        let fd = master.as_raw_fd();
+        // SAFETY: `fd` is an open pty master.
+        check(unsafe { libc::grantpt(fd) })?;
+        // SAFETY: as above.
+        check(unsafe { libc::unlockpt(fd) })?;
+        // SAFETY: as above; the name is copied before any other pty call.
+        let name = unsafe { libc::ptsname(fd) };
+        if name.is_null() {
+            return Err(io::Error::last_os_error());
         }
-        drop(repl.stdin.take());
-        let _ = repl.wait();
+        // SAFETY: a NUL-terminated string owned by libc until the next call.
+        let name = unsafe { std::ffi::CStr::from_ptr(name) };
+        let name = std::ffi::OsStr::from_bytes(name.to_bytes()).to_owned();
+        let size = libc::winsize {
+            ws_row: 24,
+            ws_col: 80,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        // SAFETY: `fd` is a pty master; `size` is a valid winsize.
+        check(unsafe { libc::ioctl(fd, libc::TIOCSWINSZ, &raw const size) })?;
+        let tty = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(name)?;
+        let mut child = std::process::Command::new(exe)
+            .current_dir(dir)
+            .stdin(tty.try_clone()?)
+            .stdout(tty.try_clone()?)
+            .stderr(tty)
+            .spawn()?;
+        let mut screen = std::fs::File::from(master);
+        let mut input = screen.try_clone()?;
+        // Read until the last terminal end closes (EIO).
+        let drain = std::thread::spawn(move || {
+            let mut painted = Vec::new();
+            let _ = screen.read_to_end(&mut painted);
+            painted
+        });
+        for key in keys {
+            input.write_all(key)?;
+            std::thread::sleep(pause(key));
+        }
+        let mut waited = Duration::ZERO;
+        let status = loop {
+            if let Some(status) = child.try_wait()? {
+                break Some(status);
+            }
+            if waited > Duration::from_secs(60) {
+                child.kill()?;
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+            waited += Duration::from_millis(20);
+        };
+        drop(input);
+        let painted = drain.join().unwrap_or_default();
+        Ok(status.is_some_and(|s| s.success()).then_some(painted))
+    }
+
+    /// Type `keys` into `exe` started in `dir`: what it painted, if it
+    /// exited successfully within a minute of the last key.
+    #[cfg(windows)]
+    pub(super) fn type_into(exe: &Path, dir: &Path, keys: &[&[u8]]) -> io::Result<Option<Vec<u8>>> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+        use windows_sys::Win32::System::Console::{
+            COORD, ClosePseudoConsole, CreatePseudoConsole, HPCON,
+        };
+        use windows_sys::Win32::System::Threading::{
+            GetExitCodeProcess, TerminateProcess, WaitForSingleObject,
+        };
+
+        let (keys_in, mut typing) = io::pipe()?;
+        let (mut screen, painted) = io::pipe()?;
+        let mut pc: HPCON = 0;
+        let size = COORD { X: 80, Y: 24 };
+        // SAFETY: open pipe ends; `pc` is an out-param. The console
+        // duplicates the handles it keeps.
+        let hr = unsafe {
+            CreatePseudoConsole(
+                size,
+                keys_in.as_raw_handle(),
+                painted.as_raw_handle(),
+                0,
+                &raw mut pc,
+            )
+        };
+        if hr < 0 {
+            return Err(io::Error::from_raw_os_error(hr));
+        }
+        drop((keys_in, painted));
+        let child = spawn_attached(pc, exe, dir);
+        let drain = std::thread::spawn(move || {
+            let mut painted = Vec::new();
+            let _ = screen.read_to_end(&mut painted);
+            painted
+        });
+        let result = child.and_then(|process| {
+            for key in keys {
+                typing.write_all(key)?;
+                std::thread::sleep(pause(key));
+            }
+            let h = process.as_raw_handle();
+            // SAFETY: a live process handle.
+            let exited = unsafe { WaitForSingleObject(h, 60_000) } == WAIT_OBJECT_0;
+            if !exited {
+                // SAFETY: as above.
+                unsafe { TerminateProcess(h, 1) };
+            }
+            let mut code = 1;
+            // SAFETY: as above; `code` is an out-param.
+            unsafe { GetExitCodeProcess(h, &raw mut code) };
+            Ok(exited && code == 0)
+        });
+        drop(typing);
+        // SAFETY: created above; closing it ends the output pipe.
+        unsafe { ClosePseudoConsole(pc) };
+        let painted = drain.join().unwrap_or_default();
+        Ok(result?.then_some(painted))
+    }
+
+    /// Start `exe` in `dir` attached to pseudo console `pc`.
+    #[cfg(windows)]
+    fn spawn_attached(
+        pc: windows_sys::Win32::System::Console::HPCON,
+        exe: &Path,
+        dir: &Path,
+    ) -> io::Result<std::os::windows::io::OwnedHandle> {
+        use std::os::windows::ffi::OsStrExt;
+        use std::os::windows::io::{FromRawHandle, OwnedHandle};
+        use windows_sys::Win32::System::Console::HPCON;
+        use windows_sys::Win32::System::Threading::{
+            CreateProcessW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
+            InitializeProcThreadAttributeList, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
+            PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOEXW, UpdateProcThreadAttribute,
+        };
+
+        // The attribute list: its size first, then the list itself.
+        let mut len = 0;
+        // SAFETY: a size query (null list) only writes `len`.
+        unsafe { InitializeProcThreadAttributeList(std::ptr::null_mut(), 1, 0, &raw mut len) };
+        let mut list = vec![0usize; len.div_ceil(size_of::<usize>())];
+        let attrs = list.as_mut_ptr().cast();
+        // SAFETY: `attrs` has `len` writable bytes, aligned.
+        if unsafe { InitializeProcThreadAttributeList(attrs, 1, 0, &raw mut len) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: an initialized list; the value is the console handle itself.
+        let set = unsafe {
+            UpdateProcThreadAttribute(
+                attrs,
+                0,
+                PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE as usize,
+                pc as *const std::ffi::c_void,
+                size_of::<HPCON>(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            )
+        };
+        // SAFETY: zeroed STARTUPINFOEXW is valid (no handles, no strings).
+        let mut si: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
+        si.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+        si.lpAttributeList = attrs;
+        // No standard handles of ours: the child's are the console's.
+        si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+        let mut cmd: Vec<u16> = format!("\"{}\"", exe.display())
+            .encode_utf16()
+            .chain([0])
+            .collect();
+        let cwd: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
+        // SAFETY: zeroed PROCESS_INFORMATION is an out-param.
+        let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+        let made = set != 0
+            // SAFETY: NUL-terminated command line and directory; `si`
+            // and its list live across the call; `pi` is an out-param.
+            && unsafe {
+                CreateProcessW(
+                    std::ptr::null(),
+                    cmd.as_mut_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    0,
+                    EXTENDED_STARTUPINFO_PRESENT,
+                    std::ptr::null(),
+                    cwd.as_ptr(),
+                    &raw const si.StartupInfo,
+                    &raw mut pi,
+                )
+            } != 0;
+        let err = io::Error::last_os_error();
+        // SAFETY: initialized above, no longer used.
+        unsafe { DeleteProcThreadAttributeList(attrs) };
+        if !made {
+            return Err(err);
+        }
+        // SAFETY: handles CreateProcessW returned, owned by nothing else.
+        drop(unsafe { OwnedHandle::from_raw_handle(pi.hThread) });
+        // SAFETY: as above.
+        Ok(unsafe { OwnedHandle::from_raw_handle(pi.hProcess) })
     }
 }
