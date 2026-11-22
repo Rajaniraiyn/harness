@@ -2428,6 +2428,64 @@ impl Drop for PlatformWebSocket {
 mod tests {
     use super::*;
 
+    /// The hand-copied `CURL*` numbers (here and in `curl_gate.rs`) are
+    /// what the installed `curl/curl.h` says: each constant's expression
+    /// is compiled next to the header's name for it. Needs a C compiler
+    /// and the libcurl headers (run on the Linux CI image:
+    /// `cargo test -p net -- --ignored constants_match_curl_h`).
+    #[test]
+    #[ignore = "needs cc and the libcurl headers"]
+    fn constants_match_curl_h() {
+        use std::fmt::Write as _;
+        let src = [include_str!("linux.rs"), include_str!("curl_gate.rs")].concat();
+        let mut c = String::from("#include <stdio.h>\n#include <curl/curl.h>\nint main(void) {\n");
+        let mut n = 0;
+        for line in src.lines().map(str::trim) {
+            let line = line.strip_prefix("pub(crate) ").unwrap_or(line);
+            let Some(rest) = line.strip_prefix("const CURL") else {
+                continue;
+            };
+            let Some((name, value)) = rest.split_once(':').zip(rest.split_once(" = ")) else {
+                continue;
+            };
+            let name = format!("CURL{}", name.0);
+            // `LongOpt(84)` → `84`; `0x10_0000 + 21` → `0x100000 + 21`.
+            let expr = value.1.trim_end_matches(';').replace('_', "");
+            let expr = expr
+                .split_once('(')
+                .map_or(expr.as_str(), |(_, e)| e.trim_end_matches(')'));
+            let _ = writeln!(
+                c,
+                "  if ((long long)({name}) != (long long)({expr})) {{ printf(\"{name}: curl.h %lld, ours %lld\\n\", (long long)({name}), (long long)({expr})); return 1; }}"
+            );
+            n += 1;
+        }
+        c.push_str("  return 0;\n}\n");
+        assert!(n > 60, "constants found: {n}");
+        let dir = std::env::temp_dir().join(format!("net-curl-consts-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("c.c"), c).unwrap();
+        let built = std::process::Command::new("cc")
+            .args(["c.c", "-o", "c"])
+            .current_dir(&dir)
+            .output()
+            .expect("cc");
+        assert!(
+            built.status.success(),
+            "{}",
+            String::from_utf8_lossy(&built.stderr)
+        );
+        let ran = std::process::Command::new(dir.join("c"))
+            .output()
+            .expect("run");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            ran.status.success(),
+            "{}",
+            String::from_utf8_lossy(&ran.stdout)
+        );
+    }
+
     fn get(url: &str) -> Prepared {
         Prepared {
             method: http::Method::GET,
