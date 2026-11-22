@@ -61,8 +61,14 @@ pub(crate) struct Conn {
     tls: Option<TlsState>,
     /// Plaintext received and not yet consumed.
     pub(crate) rx: BytesMut,
-    /// Outgoing bytes (sealed for TLS) not yet sent.
+    /// Outgoing bytes (sealed for TLS); `wbuf[wsent..]` not yet sent. A
+    /// partial send moves the cursor, not the bytes.
     wbuf: Vec<u8>,
+    wsent: usize,
+    /// A TLS reply (`KeyUpdate`, renegotiation) is queued and unsent: reads
+    /// flush it, through the socket's write readiness, as the peer may wait
+    /// for it before sending more (a receive-only owner has no writer).
+    reply_due: bool,
     alpn: Alpn,
     /// Current receive size (see [`next_read`]).
     read: usize,
@@ -90,6 +96,8 @@ impl Conn {
             tls: None,
             rx: BytesMut::new(),
             wbuf: Vec::new(),
+            wsent: 0,
+            reply_due: false,
             alpn: Alpn::Http1,
             read: MIN_READ,
             lease: None,
@@ -143,7 +151,7 @@ impl Conn {
     /// `Ok(0)` = clean end of stream.
     pub(crate) fn poll_fill(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
         self.trim();
-        let Some(t) = &mut self.tls else {
+        if self.tls.is_none() {
             self.rx.reserve(self.read);
             let spare = self.rx.spare_capacity_mut();
             let offered = spare.len().min(self.read);
@@ -152,14 +160,21 @@ impl Conn {
             unsafe { self.rx.set_len(self.rx.len() + n) };
             self.read = next_read(self.read, n, offered, MAX_PLAIN_READ);
             return Poll::Ready(Ok(n));
-        };
+        }
         loop {
+            let t = self.tls.as_mut().expect("a TLS stream");
             let got = open_all(t, &mut self.rx).map_err(io::Error::other)?;
             if !t.reply.is_empty() {
                 // Rare (KeyUpdate / renegotiation): queue behind pending writes.
-                self.wbuf.append(&mut t.reply);
-                try_flush(&self.sock, &mut self.wbuf);
+                let mut reply = std::mem::take(&mut t.reply);
+                self.compact();
+                self.wbuf.append(&mut reply);
+                self.reply_due = true;
             }
+            if self.reply_due && let Poll::Ready(Err(e)) = self.poll_flush(cx) {
+                return Poll::Ready(Err(e));
+            }
+            let t = self.tls.as_mut().expect("a TLS stream");
             if got > 0 {
                 return Poll::Ready(Ok(got));
             }
@@ -182,9 +197,23 @@ impl Conn {
 
     /// Queue `data` for sending (sealed into records for TLS).
     pub(crate) fn queue(&mut self, data: &[u8]) -> Result<(), NetError> {
+        if self.tls.is_none() {
+            self.compact();
+            self.wbuf.extend_from_slice(data);
+            return Ok(());
+        }
         self.queue_with(data.len(), |off, dst| {
             dst.copy_from_slice(&data[off..off + dst.len()]);
         })
+    }
+
+    /// Before an append: drop the sent front once it is at least as large
+    /// as what is left (each byte moves at most once per send backlog).
+    fn compact(&mut self) {
+        if self.wsent > 0 && self.wsent >= self.wbuf.len() - self.wsent {
+            self.wbuf.drain(..self.wsent);
+            self.wsent = 0;
+        }
     }
 
     /// Queue `len` bytes produced in place by `fill(offset, dst)` (called
@@ -195,6 +224,7 @@ impl Conn {
         len: usize,
         mut fill: impl FnMut(usize, &mut [u8]),
     ) -> Result<(), NetError> {
+        self.compact();
         let Some(t) = &mut self.tls else {
             let at = self.wbuf.len();
             self.wbuf.resize(at + len, 0);
@@ -226,28 +256,48 @@ impl Conn {
 
     /// Bytes queued and not yet sent.
     pub(crate) fn pending_write(&self) -> usize {
-        self.wbuf.len()
+        self.wbuf.len() - self.wsent
     }
 
     /// Send everything queued.
     pub(crate) fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let mut at = 0;
         let r = loop {
-            if at == self.wbuf.len() {
+            if self.wsent == self.wbuf.len() {
                 break Poll::Ready(Ok(()));
             }
-            match self.sock.poll_send(cx, &self.wbuf[at..]) {
+            match self.sock.poll_send(cx, &self.wbuf[self.wsent..]) {
                 Poll::Ready(Ok(0)) => break Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
-                Poll::Ready(Ok(n)) => at += n,
+                Poll::Ready(Ok(n)) => self.wsent += n,
                 Poll::Ready(Err(e)) => break Poll::Ready(Err(e)),
                 Poll::Pending => break Poll::Pending,
             }
         };
-        self.wbuf.drain(..at);
-        if self.wbuf.is_empty() && self.wbuf.capacity() > KEEP_WRITE {
-            self.wbuf = Vec::new();
+        if self.wsent == self.wbuf.len() {
+            self.drained();
         }
         r
+    }
+
+    /// Everything queued has been sent.
+    fn drained(&mut self) {
+        self.wbuf.clear();
+        self.wsent = 0;
+        self.reply_due = false;
+        if self.wbuf.capacity() > KEEP_WRITE {
+            self.wbuf = Vec::new();
+        }
+    }
+
+    /// Send what the socket takes right now (no readiness wait, so no waker
+    /// is registered over the owning task's).
+    fn try_flush(&mut self) {
+        while self.wsent < self.wbuf.len() {
+            let Ok(n @ 1..) = self.sock.try_send(&self.wbuf[self.wsent..]) else {
+                return;
+            };
+            self.wsent += n;
+        }
+        self.drained();
     }
 
     pub(crate) async fn flush(&mut self) -> io::Result<()> {
@@ -294,8 +344,9 @@ impl Conn {
     pub(crate) fn park(&mut self) {
         self.read = MIN_READ;
         self.trim();
-        if self.wbuf.is_empty() {
+        if self.pending_write() == 0 {
             self.wbuf = Vec::new();
+            self.wsent = 0;
         }
     }
 
@@ -304,7 +355,7 @@ impl Conn {
         if let Some(t) = &mut self.tls {
             t.session.close_notify(&mut self.wbuf);
         }
-        try_flush(&self.sock, &mut self.wbuf);
+        self.try_flush();
         self.sock.shutdown_send();
     }
 
@@ -342,15 +393,3 @@ fn open_all(t: &mut TlsState, rx: &mut BytesMut) -> Result<usize, NetError> {
     Ok(got)
 }
 
-/// Send what the socket takes right now (no readiness wait, so no waker is
-/// registered over the owning task's).
-fn try_flush(sock: &Socket, wbuf: &mut Vec<u8>) {
-    let mut at = 0;
-    while at < wbuf.len() {
-        let Ok(n @ 1..) = sock.try_send(&wbuf[at..]) else {
-            break;
-        };
-        at += n;
-    }
-    wbuf.drain(..at);
-}

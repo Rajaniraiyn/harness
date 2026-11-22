@@ -370,7 +370,10 @@ fn isc(
     };
     for o in &outs {
         if o.cbBuffer > 0 && !o.pvBuffer.is_null() {
-            if o.BufferType == id::SECBUFFER_TOKEN {
+            // A failed step may leave a TLS alert for the peer (as MsQuic's
+            // SChannel backend sends it): it goes out like a token, so the
+            // server learns why rather than seeing a bare close.
+            if matches!(o.BufferType, id::SECBUFFER_TOKEN | id::SECBUFFER_ALERT) {
                 // SAFETY: SSPI allocated `cbBuffer` bytes (ALLOCATE_MEMORY).
                 out.extend_from_slice(unsafe {
                     std::slice::from_raw_parts(o.pvBuffer.cast::<u8>(), o.cbBuffer as usize)
