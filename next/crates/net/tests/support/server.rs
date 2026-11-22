@@ -33,10 +33,13 @@
 use std::fmt::{self, Write as _};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener};
+#[cfg(net_test_tls)]
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
+#[cfg(net_test_tls)]
 use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 
 const MAX_HEAD: usize = 64 * 1024;
@@ -82,7 +85,9 @@ enum Origin {
 pub(crate) struct Server {
     /// Indexed by `Origin as usize`.
     addrs: [SocketAddr; 3],
+    #[cfg(net_test_tls)]
     cert: Vec<u8>,
+    #[cfg(net_test_tls)]
     config: Arc<rustls::ServerConfig>,
     log: Mutex<Vec<Seen>>,
     serial: AtomicU64,
@@ -90,7 +95,9 @@ pub(crate) struct Server {
 
 impl fmt::Debug for Server {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Server").field("addrs", &self.addrs).finish_non_exhaustive()
+        f.debug_struct("Server")
+            .field("addrs", &self.addrs)
+            .finish_non_exhaustive()
     }
 }
 
@@ -102,36 +109,61 @@ pub(crate) fn start() -> &'static Server {
     static SERVER: OnceLock<&'static Server> = OnceLock::new();
     SERVER.get_or_init(|| {
         let listeners = [(); 3].map(|()| TcpListener::bind("127.0.0.1:0").expect("bind loopback"));
-        let addrs = listeners.each_ref().map(|l| l.local_addr().expect("local addr"));
-        let ck = rcgen::generate_simple_self_signed(["127.0.0.1".to_owned(), "localhost".to_owned()])
-            .expect("self-signed cert");
-        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(ck.signing_key.serialize_der()));
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let mut config = rustls::ServerConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .expect("TLS versions")
-            .with_no_client_auth()
-            .with_single_cert(vec![ck.cert.der().clone()], key)
-            .expect("server cert");
-        config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let addrs = listeners
+            .each_ref()
+            .map(|l| l.local_addr().expect("local addr"));
+        #[cfg(net_test_tls)]
+        let (cert, config) = tls();
         let server: &'static Server = Box::leak(Box::new(Server {
             addrs,
-            cert: ck.cert.der().to_vec(),
-            config: Arc::new(config),
+            #[cfg(net_test_tls)]
+            cert,
+            #[cfg(net_test_tls)]
+            config,
             log: Mutex::new(Vec::new()),
             serial: AtomicU64::new(0),
         }));
-        for (listener, origin) in listeners.into_iter().zip([Origin::Plain, Origin::Alt, Origin::Tls]) {
-            std::thread::spawn(move || accept(server, origin, &listener));
+        for (listener, origin) in
+            listeners
+                .into_iter()
+                .zip([Origin::Plain, Origin::Alt, Origin::Tls])
+        {
+            // Without `--cfg net_test_tls` the TLS origin refuses connections (no TLS stack).
+            if cfg!(net_test_tls) || origin != Origin::Tls {
+                std::thread::spawn(move || accept(server, origin, &listener));
+            }
         }
         server
     })
 }
 
+/// The self-signed certificate (DER) and the TLS server config, HTTP/1.1 by ALPN.
+#[cfg(net_test_tls)]
+fn tls() -> (Vec<u8>, Arc<rustls::ServerConfig>) {
+    let ck = rcgen::generate_simple_self_signed(["127.0.0.1".to_owned(), "localhost".to_owned()])
+        .expect("self-signed cert");
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(ck.signing_key.serialize_der()));
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("TLS versions")
+        .with_no_client_auth()
+        .with_single_cert(vec![ck.cert.der().clone()], key)
+        .expect("server cert");
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    (ck.cert.der().to_vec(), Arc::new(config))
+}
+
 impl Server {
-    /// Absolute URL for `path` (with query) on the plaintext or the TLS origin.
-    pub(crate) fn url(&self, tls: bool, path: &str) -> String {
-        self.origin_url(if tls { Origin::Tls } else { Origin::Plain }, path)
+    /// Absolute URL for `path` (with query) on the plaintext origin.
+    pub(crate) fn url(&self, path: &str) -> String {
+        self.origin_url(Origin::Plain, path)
+    }
+
+    /// Absolute URL for `path` on the TLS origin.
+    #[cfg(net_test_tls)]
+    pub(crate) fn tls_url(&self, path: &str) -> String {
+        self.origin_url(Origin::Tls, path)
     }
 
     /// Absolute URL for `path` on the second plaintext origin (another port, so cross-origin).
@@ -139,12 +171,19 @@ impl Server {
         self.origin_url(Origin::Alt, path)
     }
 
-    /// Socket address of the plaintext or the TLS origin.
-    pub(crate) fn addr(&self, tls: bool) -> SocketAddr {
-        self.addrs[if tls { Origin::Tls } else { Origin::Plain } as usize]
+    /// Socket address of the plaintext origin.
+    pub(crate) fn addr(&self) -> SocketAddr {
+        self.addrs[Origin::Plain as usize]
+    }
+
+    /// Socket address of the TLS origin.
+    #[cfg(net_test_tls)]
+    pub(crate) fn tls_addr(&self) -> SocketAddr {
+        self.addrs[Origin::Tls as usize]
     }
 
     /// DER of the self-signed certificate (valid for `127.0.0.1` and `localhost`), to trust.
+    #[cfg(net_test_tls)]
     pub(crate) fn cert_der(&self) -> &[u8] {
         &self.cert
     }
@@ -152,11 +191,18 @@ impl Server {
     /// Every request recorded so far that matches `path_prefix` (see the module docs).
     pub(crate) fn seen(&self, path_prefix: &str) -> Vec<Seen> {
         let log = self.log.lock().unwrap_or_else(PoisonError::into_inner);
-        log.iter().filter(|s| s.matches(path_prefix)).cloned().collect()
+        log.iter()
+            .filter(|s| s.matches(path_prefix))
+            .cloned()
+            .collect()
     }
 
     fn origin_url(&self, origin: Origin, path: &str) -> String {
-        let scheme = if origin == Origin::Tls { "https" } else { "http" };
+        let scheme = if origin == Origin::Tls {
+            "https"
+        } else {
+            "http"
+        };
         format!("{scheme}://{}{path}", self.addrs[origin as usize])
     }
 }
@@ -168,13 +214,13 @@ fn accept(server: &'static Server, origin: Origin, listener: &TcpListener) {
         std::thread::spawn(move || {
             // A client hang-up ends the connection; there is nothing to report.
             let _ = stream.set_nodelay(true).and_then(|()| {
+                #[cfg(net_test_tls)]
                 if origin == Origin::Tls {
                     let tls = rustls::ServerConnection::new(Arc::clone(&server.config))
                         .map_err(io::Error::other)?;
-                    serve(server, origin, id, rustls::StreamOwned::new(tls, stream))
-                } else {
-                    serve(server, origin, id, stream)
+                    return serve(server, origin, id, rustls::StreamOwned::new(tls, stream));
                 }
+                serve(server, origin, id, stream)
             });
         });
     }
@@ -189,11 +235,17 @@ fn eof() -> io::Error {
 }
 
 fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
-    headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
+    headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.as_str())
 }
 
 fn pairs(query: &str) -> impl Iterator<Item = (&str, &str)> {
-    query.split('&').filter(|p| !p.is_empty()).map(|p| p.split_once('=').unwrap_or((p, "")))
+    query
+        .split('&')
+        .filter(|p| !p.is_empty())
+        .map(|p| p.split_once('=').unwrap_or((p, "")))
 }
 
 /// A parsed request head plus its decoded body.
@@ -216,7 +268,9 @@ impl Head {
     }
 
     fn num(&self, name: &str, default: usize) -> usize {
-        self.param(name).and_then(|v| v.parse().ok()).unwrap_or(default)
+        self.param(name)
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(default)
     }
 
     fn header(&self, name: &str) -> Option<&str> {
@@ -257,7 +311,9 @@ impl<S: Read + Write> Conn<'_, S> {
 
     fn read_head(&mut self) -> io::Result<Option<Head>> {
         let mut budget = MAX_HEAD;
-        let Some(line) = self.line(&mut budget)? else { return Ok(None) };
+        let Some(line) = self.line(&mut budget)? else {
+            return Ok(None);
+        };
         let mut parts = line.split_whitespace();
         let (Some(method), Some(target)) = (parts.next(), parts.next()) else {
             return Err(bad("request line"));
@@ -274,7 +330,12 @@ impl<S: Read + Write> Conn<'_, S> {
         self.close |= header(&headers, "connection")
             .is_some_and(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case("close")));
         let body = self.read_body(&headers)?;
-        Ok(Some(Head { method: method.to_owned(), target: target.to_owned(), headers, body }))
+        Ok(Some(Head {
+            method: method.to_owned(),
+            target: target.to_owned(),
+            headers,
+            body,
+        }))
     }
 
     fn read_body(&mut self, headers: &[(String, String)]) -> io::Result<Vec<u8>> {
@@ -358,9 +419,16 @@ fn reason(status: u16) -> &'static str {
 
 /// Keep-alive loop: serve requests in sequence until a close is due or the client leaves.
 fn serve<S: Read + Write>(server: &Server, origin: Origin, id: u64, io: S) -> io::Result<()> {
-    let mut conn = Conn { reader: BufReader::new(io), server, origin, close: false };
+    let mut conn = Conn {
+        reader: BufReader::new(io),
+        server,
+        origin,
+        close: false,
+    };
     while !conn.close {
-        let Some(head) = conn.read_head()? else { return Ok(()) };
+        let Some(head) = conn.read_head()? else {
+            return Ok(());
+        };
         let seen = Seen {
             method: head.method.clone(),
             path: head.target.clone(),
@@ -368,7 +436,11 @@ fn serve<S: Read + Write>(server: &Server, origin: Origin, id: u64, io: S) -> io
             body_len: head.body.len(),
             conn: id,
         };
-        server.log.lock().unwrap_or_else(PoisonError::into_inner).push(seen);
+        server
+            .log
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(seen);
         route(&head, &mut conn)?;
     }
     Ok(())
@@ -425,7 +497,11 @@ fn echo<S: Read + Write>(h: &Head, c: &mut Conn<'_, S>) -> io::Result<()> {
 
 fn sse<S: Read + Write>(h: &Head, c: &mut Conn<'_, S>) -> io::Result<()> {
     let (n, gap, size) = (h.num("n", 3), h.num("gap_ms", 0), h.num("size", 0));
-    let filler = if size == 0 { String::new() } else { format!(" {}", "x".repeat(size)) };
+    let filler = if size == 0 {
+        String::new()
+    } else {
+        format!(" {}", "x".repeat(size))
+    };
     let headers = [
         ("Content-Type", "text/event-stream"),
         ("Cache-Control", "no-cache"),
@@ -434,7 +510,9 @@ fn sse<S: Read + Write>(h: &Head, c: &mut Conn<'_, S>) -> io::Result<()> {
     c.head(200, &headers)?;
     for i in 0..n {
         if i > 0 && gap > 0 {
-            std::thread::sleep(Duration::from_millis(u64::try_from(gap).unwrap_or(u64::MAX)));
+            std::thread::sleep(Duration::from_millis(
+                u64::try_from(gap).unwrap_or(u64::MAX),
+            ));
         }
         c.chunk(format!("data: {i}{filler}\n\n").as_bytes())?;
     }
@@ -468,16 +546,28 @@ fn mismatch<S: Read + Write>(
 }
 
 fn redirect<S: Read + Write>(h: &Head, c: &mut Conn<'_, S>) -> io::Result<()> {
-    let status = h.param("status").and_then(|v| v.parse().ok()).unwrap_or(302);
+    let status = h
+        .param("status")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(302);
     let hops = h.num("hops", 1);
     let to = h.param("to").unwrap_or("/small");
     let cross = h.param("cross") == Some("1");
     let location = if hops > 1 {
-        let tag = h.param("tag").map(|t| format!("tag={t}&")).unwrap_or_default();
+        let tag = h
+            .param("tag")
+            .map_or_else(String::new, |t| format!("tag={t}&"));
         let cross = if cross { "&cross=1" } else { "" };
-        format!("/redirect?{tag}to={to}&status={status}&hops={}{cross}", hops - 1)
+        format!(
+            "/redirect?{tag}to={to}&status={status}&hops={}{cross}",
+            hops - 1
+        )
     } else if cross {
-        let other = if c.origin == Origin::Alt { Origin::Plain } else { Origin::Alt };
+        let other = if c.origin == Origin::Alt {
+            Origin::Plain
+        } else {
+            Origin::Alt
+        };
         c.server.origin_url(other, &pct_decode(to))
     } else {
         pct_decode(to)
@@ -510,7 +600,11 @@ fn ws<S: Read + Write>(h: &Head, c: &mut Conn<'_, S>) -> io::Result<()> {
         return c.reply(400, &[], b"");
     };
     let accept = base64(&sha1(format!("{key}{WS_GUID}").as_bytes()));
-    let headers = [("Upgrade", "websocket"), ("Connection", "Upgrade"), ("Sec-WebSocket-Accept", &accept)];
+    let headers = [
+        ("Upgrade", "websocket"),
+        ("Connection", "Upgrade"),
+        ("Sec-WebSocket-Accept", &accept),
+    ];
     c.head(101, &headers)?;
     c.out().flush()?;
     c.close = true;
@@ -595,17 +689,23 @@ fn write_frame(w: &mut impl Write, op: u8, payload: &[u8]) -> io::Result<()> {
 /// SHA-1 (FIPS 180-4), for the handshake only.
 #[expect(clippy::many_single_char_names, reason = "FIPS 180-4 names")]
 fn sha1(msg: &[u8]) -> [u8; 20] {
-    let mut h: [u32; 5] = [0x6745_2301, 0xEFCD_AB89, 0x98BA_DCFE, 0x1032_5476, 0xC3D2_E1F0];
+    let mut h: [u32; 5] = [
+        0x6745_2301,
+        0xEFCD_AB89,
+        0x98BA_DCFE,
+        0x1032_5476,
+        0xC3D2_E1F0,
+    ];
     let mut data = msg.to_vec();
     data.push(0x80);
     while data.len() % 64 != 56 {
         data.push(0);
     }
     data.extend_from_slice(&(u64::try_from(msg.len()).expect("usize fits u64") * 8).to_be_bytes());
-    for block in data.chunks_exact(64) {
+    for block in data.as_chunks::<64>().0 {
         let mut w = [0u32; 80];
-        for (wi, b) in w.iter_mut().zip(block.chunks_exact(4)) {
-            *wi = u32::from_be_bytes([b[0], b[1], b[2], b[3]]);
+        for (wi, b) in w.iter_mut().zip(block.as_chunks::<4>().0) {
+            *wi = u32::from_be_bytes(*b);
         }
         for i in 16..80 {
             w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
@@ -618,7 +718,12 @@ fn sha1(msg: &[u8]) -> [u8; 20] {
                 40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC),
                 _ => (b ^ c ^ d, 0xCA62_C1D6),
             };
-            let t = a.rotate_left(5).wrapping_add(f).wrapping_add(e).wrapping_add(k).wrapping_add(*wi);
+            let t = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(*wi);
             (e, d, c, b, a) = (d, c, b.rotate_left(30), a, t);
         }
         for (x, y) in h.iter_mut().zip([a, b, c, d, e]) {
@@ -626,7 +731,7 @@ fn sha1(msg: &[u8]) -> [u8; 20] {
         }
     }
     let mut out = [0u8; 20];
-    for (o, x) in out.chunks_exact_mut(4).zip(h) {
+    for (o, x) in out.as_chunks_mut::<4>().0.iter_mut().zip(h) {
         o.copy_from_slice(&x.to_be_bytes());
     }
     out
@@ -636,7 +741,10 @@ fn base64(bytes: &[u8]) -> String {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut s = String::new();
     for c in bytes.chunks(3) {
-        let n = c.iter().enumerate().fold(0u32, |n, (i, b)| n | (u32::from(*b) << (16 - 8 * i)));
+        let n = c
+            .iter()
+            .enumerate()
+            .fold(0u32, |n, (i, b)| n | (u32::from(*b) << (16 - 8 * i)));
         for i in 0..4 {
             s.push(if i <= c.len() {
                 char::from(T[usize::try_from((n >> (18 - 6 * i)) & 63).expect("6 bits")])

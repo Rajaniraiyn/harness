@@ -24,13 +24,20 @@ impl Client {
     /// # Errors
     ///
     /// The OS stack is unavailable, for example a missing libcurl.
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "Phase 0 stub; its unit consumes the arguments"
+    )]
     pub fn new(config: Config) -> Result<Self, Error> {
         todo!("U5/U6/U7/U8/U9a: the OS transport")
     }
 
     /// A client over `transport`, for tests, recorders, tunnels and other stacks.
     pub fn with_transport(config: Config, transport: impl Transport) -> Self {
-        Self { transport: Arc::new(transport), config: Arc::new(config) }
+        Self {
+            transport: Arc::new(transport),
+            config: Arc::new(config),
+        }
     }
 
     /// The configuration this client was built with.
@@ -77,7 +84,9 @@ impl Client {
 
 impl fmt::Debug for Client {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Client").field("config", &self.config).finish_non_exhaustive()
+        f.debug_struct("Client")
+            .field("config", &self.config)
+            .finish_non_exhaustive()
     }
 }
 
@@ -142,8 +151,8 @@ mod tests {
     #[test]
     fn websocket_defaults_to_unsupported() {
         let client = Client::with_transport(Config::default(), Fixed);
-        let error = block_on(client.websocket(Request::get("https://example.com/").unwrap()))
-            .unwrap_err();
+        let error =
+            block_on(client.websocket(Request::get("https://example.com/").unwrap())).unwrap_err();
         assert_eq!(error.kind, Kind::Unsupported);
     }
 
@@ -152,7 +161,9 @@ mod tests {
         fn check<T: Clone + Send + Sync>() {}
         check::<Client>();
         let client = Client::with_transport(Config::default(), Fixed);
-        assert_eq!(client.clone().config().redirects, 10);
         assert!(format!("{client:?}").starts_with("Client { config"));
+        let copy = client.clone();
+        drop(client);
+        assert_eq!(copy.config().redirects, 10);
     }
 }

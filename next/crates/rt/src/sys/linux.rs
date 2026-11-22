@@ -21,8 +21,11 @@ use rustix::{
     time::{Itimerspec, TimerfdClockId, TimerfdFlags, TimerfdTimerFlags, Timespec},
 };
 
-use super::{Callback, Job};
-use crate::{Interest, Qos, epoll::Entry, epoll::Driver};
+use super::Callback;
+
+mod work;
+use crate::{Interest, Qos, epoll::Driver, epoll::Entry};
+pub(crate) use work::submit;
 
 pub(crate) type Raw = RawFd;
 
@@ -47,8 +50,17 @@ impl WaitReg {
             Interest::Read => EventFlags::IN | EventFlags::RDHUP,
             Interest::Write => EventFlags::OUT,
         } | EventFlags::ONESHOT;
-        let entry = Box::new(Entry { on_event: callback, timer: None });
-        Ok(WaitReg { driver, fd, flags, added: AtomicBool::new(false), entry })
+        let entry = Box::new(Entry {
+            on_event: callback,
+            timer: None,
+        });
+        Ok(WaitReg {
+            driver,
+            fd,
+            flags,
+            added: AtomicBool::new(false),
+            entry,
+        })
     }
 
     fn data(&self) -> EventData {
@@ -98,14 +110,21 @@ impl TimerReg {
             TimerfdClockId::Monotonic,
             TimerfdFlags::CLOEXEC | TimerfdFlags::NONBLOCK,
         )?;
-        let entry = Box::new(Entry { on_event: callback, timer: Some(fd) });
+        let entry = Box::new(Entry {
+            on_event: callback,
+            timer: Some(fd),
+        });
         let reg = TimerReg { driver, entry };
         epoll::add(driver.epoll(), reg.fd(), reg.data(), EventFlags::IN)?;
         Ok(reg)
     }
 
     fn fd(&self) -> BorrowedFd<'_> {
-        self.entry.timer.as_ref().map(AsFd::as_fd).expect("a timer entry owns its timerfd")
+        self.entry
+            .timer
+            .as_ref()
+            .map(AsFd::as_fd)
+            .expect("a timer entry owns its timerfd")
     }
 
     fn data(&self) -> EventData {
@@ -113,8 +132,14 @@ impl TimerReg {
     }
 
     fn arm(&self, value: Timespec) {
-        let zero = Timespec { tv_sec: 0, tv_nsec: 0 };
-        let spec = Itimerspec { it_interval: zero, it_value: value };
+        let zero = Timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        let spec = Itimerspec {
+            it_interval: zero,
+            it_value: value,
+        };
         // Settime on a valid timerfd with a valid value cannot fail.
         let _ = rustix::time::timerfd_settime(self.fd(), TimerfdTimerFlags::empty(), &spec);
     }
@@ -130,7 +155,10 @@ impl TimerReg {
     }
 
     pub(crate) fn cancel(&self) {
-        self.arm(Timespec { tv_sec: 0, tv_nsec: 0 });
+        self.arm(Timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        });
     }
 }
 
@@ -139,12 +167,6 @@ impl Drop for TimerReg {
         let _ = epoll::delete(self.driver.epoll(), self.fd());
         drop(self.driver.lock());
     }
-}
-
-/// One short-lived thread per job: regular files and `waitid` have no async API without
-/// io_uring, which container and Android seccomp filters block (SPEC §D.3).
-pub(crate) fn submit(_qos: Qos, job: Job) -> io::Result<()> {
-    std::thread::Builder::new().name("rt-work".into()).spawn(job).map(drop)
 }
 
 /// Wakes a `block_on` thread blocked in `epoll_wait` (through the set's eventfd).
@@ -176,7 +198,10 @@ pub(crate) fn block_on<F: Future>(future: F) -> F::Output {
     };
     let _driving = DRIVING.lock().unwrap_or_else(PoisonError::into_inner);
     let mut future = pin!(future);
-    let signal = Arc::new(Signal { driver, notified: AtomicBool::new(false) });
+    let signal = Arc::new(Signal {
+        driver,
+        notified: AtomicBool::new(false),
+    });
     let waker = Waker::from(Arc::clone(&signal));
     let mut cx = Context::from_waker(&waker);
     let budget = NonZeroU32::new(256).expect("256 is not zero");
@@ -187,7 +212,10 @@ pub(crate) fn block_on<F: Future>(future: F) -> F::Output {
             return output;
         }
         while !signal.notified.load(Ordering::Acquire) {
-            let mut fds = [rustix::event::PollFd::new(&set, rustix::event::PollFlags::IN)];
+            let mut fds = [rustix::event::PollFd::new(
+                &set,
+                rustix::event::PollFlags::IN,
+            )];
             // EINTR only means "look again".
             let _ = rustix::event::poll(&mut fds, None);
             driver.dispatch(budget);

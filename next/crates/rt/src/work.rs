@@ -34,9 +34,12 @@ struct Slot<R> {
 
 /// Runs `job` once on the OS's pool at `qos`: Windows Thread Pool work, the GCD global
 /// queue of that class, or (Linux / Android, where regular files have no async API
-/// without io_uring) one short-lived thread per job.
+/// without `io_uring`) one short-lived thread per job.
 pub fn work<R: Send + 'static>(qos: Qos, job: impl FnOnce() -> R + Send + 'static) -> Work<R> {
-    let slot = Arc::new(Slot { result: Mutex::new(None), waker: AtomicWaker::new() });
+    let slot = Arc::new(Slot {
+        result: Mutex::new(None),
+        waker: AtomicWaker::new(),
+    });
     let done = Arc::clone(&slot);
     let submitted = sys::submit(
         qos,
@@ -46,7 +49,9 @@ pub fn work<R: Send + 'static>(qos: Qos, job: impl FnOnce() -> R + Send + 'stati
         }),
     );
     if let Err(error) = submitted {
-        slot.put(Err(Box::new(format!("rt::work: the OS could not run the job: {error}"))));
+        slot.put(Err(Box::new(format!(
+            "rt::work: the OS could not run the job: {error}"
+        ))));
     }
     Work { slot }
 }
@@ -58,7 +63,10 @@ impl<R> Slot<R> {
     }
 
     fn take(&self) -> Option<thread::Result<R>> {
-        self.result.lock().unwrap_or_else(PoisonError::into_inner).take()
+        self.result
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
     }
 }
 

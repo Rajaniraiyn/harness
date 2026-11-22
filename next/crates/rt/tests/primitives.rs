@@ -14,7 +14,10 @@ const SHORT: Duration = Duration::from_millis(30);
 async fn sleep_never_early() {
     let start = Instant::now();
     rt::sleep(SHORT).await;
-    assert!(start.elapsed() >= SHORT, "a Sleep must never complete early");
+    assert!(
+        start.elapsed() >= SHORT,
+        "a Sleep must never complete early"
+    );
 }
 
 #[test]
@@ -38,7 +41,10 @@ fn sleep_reset_moves_the_deadline() {
         sleep.as_mut().reset(start + SHORT);
         sleep.await;
         assert!(start.elapsed() >= SHORT, "reset deadline honored");
-        assert!(start.elapsed() < Duration::from_secs(10), "the old deadline is gone");
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "the old deadline is gone"
+        );
     });
 }
 

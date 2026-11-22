@@ -1,4 +1,4 @@
-//! The OpenAI chat-completions provider (also compatible local servers).
+//! The `OpenAI` chat-completions provider (also compatible local servers).
 
 use std::fmt;
 
@@ -8,9 +8,12 @@ use crate::agent::{BoxStream, Credentials, Delta, Error, ModelRequest, Provider,
 
 /// Streams model steps from a chat-completions endpoint, including streamed `tool_calls`.
 ///
-/// Works with OpenAI and with compatible local servers. The key, if any, is looked up through
+/// Works with `OpenAI` and with compatible local servers. The key, if any, is looked up through
 /// the [`Credentials`] right before each request.
-#[expect(dead_code, reason = "U15 sends requests with the client and credentials")]
+#[expect(
+    dead_code,
+    reason = "U15 sends requests with the client and credentials"
+)]
 pub struct OpenAi {
     client: Client,
     base: Url,
@@ -27,7 +30,12 @@ impl OpenAi {
     /// `credentials` of `None` sends no key, for a keyless local server.
     #[must_use]
     pub fn new(client: Client, base: Url, credentials: Option<Credentials>, model: &str) -> Self {
-        Self { client, base, credentials, model: Text::from(model.to_owned()) }
+        Self {
+            client,
+            base,
+            credentials,
+            model: Text::from(model.to_owned()),
+        }
     }
 }
 

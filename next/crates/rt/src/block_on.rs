@@ -48,7 +48,10 @@ pub fn block_on<F: Future>(future: F) -> F::Output {
 )]
 fn park_on<F: Future>(future: F) -> F::Output {
     let mut future = pin!(future);
-    let signal = Arc::new(Signal { thread: thread::current(), notified: AtomicBool::new(false) });
+    let signal = Arc::new(Signal {
+        thread: thread::current(),
+        notified: AtomicBool::new(false),
+    });
     let waker = Waker::from(Arc::clone(&signal));
     let mut cx = Context::from_waker(&waker);
     loop {

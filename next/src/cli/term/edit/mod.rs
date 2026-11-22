@@ -275,7 +275,10 @@ mod tests {
 
     #[test]
     fn key_from_code() {
-        assert_eq!(Key::from(KeyCode::Enter), Key::new(KeyCode::Enter, Mods::NONE));
+        assert_eq!(
+            Key::from(KeyCode::Enter),
+            Key::new(KeyCode::Enter, Mods::NONE)
+        );
     }
 
     #[test]

@@ -19,9 +19,9 @@ use windows_sys::Win32::{
         ENABLE_PROCESSED_OUTPUT, ENABLE_VIRTUAL_TERMINAL_PROCESSING, ENABLE_WINDOW_INPUT,
         FOCUS_EVENT, GetConsoleMode, GetConsoleScreenBufferInfo, GetNumberOfConsoleInputEvents,
         GetStdHandle, INPUT_RECORD, KEY_EVENT, KEY_EVENT_RECORD, LEFT_ALT_PRESSED,
-        LEFT_CTRL_PRESSED, ReadConsoleInputW, RIGHT_ALT_PRESSED, RIGHT_CTRL_PRESSED,
-        SHIFT_PRESSED, STD_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetConsoleMode,
-        WINDOW_BUFFER_SIZE_EVENT, WriteConsoleW,
+        LEFT_CTRL_PRESSED, RIGHT_ALT_PRESSED, RIGHT_CTRL_PRESSED, ReadConsoleInputW, SHIFT_PRESSED,
+        STD_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetConsoleMode, WINDOW_BUFFER_SIZE_EVENT,
+        WriteConsoleW,
     },
 };
 
@@ -147,10 +147,15 @@ fn join_utf16(high: &mut Option<u16>, unit: u16) -> Text {
     }
 }
 
-fn mods(shift: bool, alt: bool, ctrl: bool) -> Mods {
+/// The modifiers in a control-key state.
+fn mods(state: u32) -> Mods {
     let mut mods = Mods::NONE;
-    for (on, flag) in [(shift, Mods::SHIFT), (alt, Mods::ALT), (ctrl, Mods::CTRL)] {
-        if on {
+    for (mask, flag) in [
+        (SHIFT_PRESSED, Mods::SHIFT),
+        (LEFT_ALT_PRESSED | RIGHT_ALT_PRESSED, Mods::ALT),
+        (LEFT_CTRL_PRESSED | RIGHT_CTRL_PRESSED, Mods::CTRL),
+    ] {
+        if state & mask != 0 {
             mods = mods.union(flag);
         }
     }
@@ -160,14 +165,11 @@ fn mods(shift: bool, alt: bool, ctrl: bool) -> Mods {
 /// One key-down record as a key: `vk` the virtual key, `ch` its character (a surrogate
 /// pair already joined), `state` the control-key state. `None` for bare modifiers.
 fn key_of(vk: u16, ch: Option<char>, state: u32) -> Option<Key> {
-    let shift = state & SHIFT_PRESSED != 0;
-    let alt = state & (LEFT_ALT_PRESSED | RIGHT_ALT_PRESSED) != 0;
-    let ctrl = state & (LEFT_CTRL_PRESSED | RIGHT_CTRL_PRESSED) != 0;
     let code = match vk {
         VK_RETURN => KeyCode::Enter,
         VK_BACK => KeyCode::Backspace,
-        VK_TAB if shift => {
-            return Some(Key::new(KeyCode::BackTab, mods(false, alt, ctrl)));
+        VK_TAB if state & SHIFT_PRESSED != 0 => {
+            return Some(Key::new(KeyCode::BackTab, mods(state & !SHIFT_PRESSED)));
         }
         VK_TAB => KeyCode::Tab,
         VK_ESCAPE => KeyCode::Esc,
@@ -183,32 +185,40 @@ fn key_of(vk: u16, ch: Option<char>, state: u32) -> Option<Key> {
         VK_F1..=VK_F12 => KeyCode::F(u8::try_from(vk - VK_F1 + 1).ok()?),
         VK_SHIFT | VK_CONTROL | VK_MENU | VK_PAUSE | VK_CAPITAL | VK_LWIN | VK_RWIN | VK_APPS
         | VK_NUMLOCK | VK_SCROLL => return None,
-        _ => return char_key(vk, ch, shift, alt, ctrl),
+        _ => return char_key(vk, ch, state),
     };
-    Some(Key::new(code, mods(shift, alt, ctrl)))
+    Some(Key::new(code, mods(state)))
 }
 
-fn char_key(vk: u16, ch: Option<char>, shift: bool, alt: bool, ctrl: bool) -> Option<Key> {
+fn char_key(vk: u16, ch: Option<char>, state: u32) -> Option<Key> {
+    let held = mods(state);
     if let Some(c) = ch.filter(|c| !c.is_control()) {
         // Shift is already applied to the character. AltGr arrives as Right Alt + Left
         // Ctrl: the character it produced is the key, not a chord.
-        let mods = if ctrl && alt { Mods::NONE } else { mods(false, alt, ctrl) };
+        let chord = held.contains(Mods::CTRL.union(Mods::ALT));
+        let mods = if chord {
+            Mods::NONE
+        } else {
+            mods(state & !SHIFT_PRESSED)
+        };
         return Some(Key::new(KeyCode::Char(c), mods));
     }
-    if !ctrl {
+    if !held.contains(Mods::CTRL) {
         return None;
     }
     // Ctrl+letter arrives as a C0 control (or no character at all).
     let c = match ch {
         Some(c @ '\x01'..='\x1a') => char::from(b'a' - 1 + u8::try_from(c).ok()?),
-        Some(c @ '\x1b'..='\x1f') => char::from((u8::try_from(c).ok()? | 0x40).to_ascii_lowercase()),
+        Some(c @ '\x1b'..='\x1f') => {
+            char::from((u8::try_from(c).ok()? | 0x40).to_ascii_lowercase())
+        }
         Some('\0') | None if vk == VK_SPACE => ' ',
         None if (u16::from(b'A')..=u16::from(b'Z')).contains(&vk) => {
             char::from(u8::try_from(vk).ok()?.to_ascii_lowercase())
         }
         _ => return None,
     };
-    Some(Key::new(KeyCode::Char(c), mods(shift, alt, true)))
+    Some(Key::new(KeyCode::Char(c), held))
 }
 
 /// The console host `Term` drives.
@@ -221,7 +231,7 @@ pub(super) struct Sys {
 }
 
 impl Sys {
-    /// Enters raw mode: window events on; line, echo, processed input and QuickEdit off;
+    /// Enters raw mode: window events on; line, echo, processed input and `QuickEdit` off;
     /// VT output on with LF not implying CR.
     pub(super) fn open() -> io::Result<Self> {
         let input = std_handle(STD_INPUT_HANDLE)?;
@@ -236,7 +246,9 @@ impl Sys {
         set_mode(input, ENABLE_WINDOW_INPUT | ENABLE_EXTENDED_FLAGS)?;
         set_mode(
             output,
-            ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING | DISABLE_NEWLINE_AUTO_RETURN,
+            ENABLE_PROCESSED_OUTPUT
+                | ENABLE_VIRTUAL_TERMINAL_PROCESSING
+                | DISABLE_NEWLINE_AUTO_RETURN,
         )?;
         // U11: the async VT probe (win32-input-mode, ?9001) upgrades the input to VT bytes;
         // records only for now.
@@ -272,10 +284,13 @@ impl Sys {
         while budget > 0 {
             let mut pending = 0;
             // SAFETY: console input handle; `pending` is a valid out-parameter.
-            if unsafe { GetNumberOfConsoleInputEvents(self.console.input(), &raw mut pending) } == 0 {
+            if unsafe { GetNumberOfConsoleInputEvents(self.console.input(), &raw mut pending) } == 0
+            {
                 return Err(io::Error::last_os_error());
             }
-            let want = pending.min(budget).min(u32::try_from(RECORDS).unwrap_or(u32::MAX));
+            let want = pending
+                .min(budget)
+                .min(u32::try_from(RECORDS).unwrap_or(u32::MAX));
             if want == 0 {
                 break;
             }
@@ -351,16 +366,23 @@ impl Sys {
         if unsafe { GetConsoleScreenBufferInfo(self.console.output(), &raw mut info) } == 0 {
             return (80, 24);
         }
-        let cols = u16::try_from(info.dwSize.X).ok().filter(|&c| c > 0).unwrap_or(80);
+        let cols = u16::try_from(info.dwSize.X)
+            .ok()
+            .filter(|&c| c > 0)
+            .unwrap_or(80);
         let rows = i32::from(info.srWindow.Bottom) - i32::from(info.srWindow.Top) + 1;
-        (cols, u16::try_from(rows).ok().filter(|&r| r > 0).unwrap_or(24))
+        (
+            cols,
+            u16::try_from(rows).ok().filter(|&r| r > 0).unwrap_or(24),
+        )
     }
 
     /// Writes UTF-8 VT `bytes` to the console, transcoded to UTF-16 and chunked. The
     /// console buffers the data itself: this does not wait on the reader of the screen.
     pub(super) fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
         self.wide.clear();
-        self.wide.extend(String::from_utf8_lossy(bytes).encode_utf16());
+        self.wide
+            .extend(String::from_utf8_lossy(bytes).encode_utf16());
         let mut rest = self.wide.as_slice();
         while !rest.is_empty() {
             let mut n = rest.len().min(CHUNK);
@@ -396,13 +418,20 @@ impl Sys {
 mod tests {
     use super::*;
 
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "compares with key_of, which returns Option"
+    )]
     fn key(code: KeyCode, mods: Mods) -> Option<Key> {
         Some(Key::new(code, mods))
     }
 
     #[test]
     fn named_keys_keep_their_modifiers() {
-        assert_eq!(key_of(VK_RETURN, Some('\r'), 0), key(KeyCode::Enter, Mods::NONE));
+        assert_eq!(
+            key_of(VK_RETURN, Some('\r'), 0),
+            key(KeyCode::Enter, Mods::NONE)
+        );
         assert_eq!(
             key_of(VK_RETURN, Some('\r'), SHIFT_PRESSED),
             key(KeyCode::Enter, Mods::SHIFT)
@@ -411,22 +440,34 @@ mod tests {
             key_of(VK_LEFT, None, RIGHT_CTRL_PRESSED | SHIFT_PRESSED),
             key(KeyCode::Left, Mods::SHIFT.union(Mods::CTRL))
         );
-        assert_eq!(key_of(VK_TAB, Some('\t'), SHIFT_PRESSED), key(KeyCode::BackTab, Mods::NONE));
+        assert_eq!(
+            key_of(VK_TAB, Some('\t'), SHIFT_PRESSED),
+            key(KeyCode::BackTab, Mods::NONE)
+        );
         assert_eq!(key_of(VK_F1 + 4, None, 0), key(KeyCode::F(5), Mods::NONE));
         assert_eq!(key_of(VK_SHIFT, None, SHIFT_PRESSED), None);
     }
 
     #[test]
     fn characters_and_chords() {
-        assert_eq!(key_of(0x41, Some('A'), SHIFT_PRESSED), key(KeyCode::Char('A'), Mods::NONE));
-        assert_eq!(key_of(0x41, Some('a'), LEFT_ALT_PRESSED), key(KeyCode::Char('a'), Mods::ALT));
+        assert_eq!(
+            key_of(0x41, Some('A'), SHIFT_PRESSED),
+            key(KeyCode::Char('A'), Mods::NONE)
+        );
+        assert_eq!(
+            key_of(0x41, Some('a'), LEFT_ALT_PRESSED),
+            key(KeyCode::Char('a'), Mods::ALT)
+        );
         // Ctrl+C arrives as 0x03.
         assert_eq!(
             key_of(0x43, Some('\x03'), LEFT_CTRL_PRESSED),
             key(KeyCode::Char('c'), Mods::CTRL)
         );
         // Ctrl+Space has no character; Ctrl+] is 0x1d.
-        assert_eq!(key_of(VK_SPACE, None, LEFT_CTRL_PRESSED), key(KeyCode::Char(' '), Mods::CTRL));
+        assert_eq!(
+            key_of(VK_SPACE, None, LEFT_CTRL_PRESSED),
+            key(KeyCode::Char(' '), Mods::CTRL)
+        );
         assert_eq!(
             key_of(0xDD, Some('\x1d'), LEFT_CTRL_PRESSED),
             key(KeyCode::Char(']'), Mods::CTRL)
@@ -444,10 +485,19 @@ mod tests {
     fn surrogate_pairs_join_across_records() {
         let mut high = None;
         assert!(matches!(join_utf16(&mut high, 0xD83D), Text::Pending));
-        assert!(matches!(join_utf16(&mut high, 0xDE00), Text::Char('\u{1F600}')));
+        assert!(matches!(
+            join_utf16(&mut high, 0xDE00),
+            Text::Char('\u{1F600}')
+        ));
         assert!(high.is_none());
-        assert!(matches!(join_utf16(&mut high, 0xDE00), Text::Char(char::REPLACEMENT_CHARACTER)));
+        assert!(matches!(
+            join_utf16(&mut high, 0xDE00),
+            Text::Char(char::REPLACEMENT_CHARACTER)
+        ));
         assert!(matches!(join_utf16(&mut high, 0), Text::None));
-        assert!(matches!(join_utf16(&mut high, 0x00E9), Text::Char('\u{e9}')));
+        assert!(matches!(
+            join_utf16(&mut high, 0x00E9),
+            Text::Char('\u{e9}')
+        ));
     }
 }

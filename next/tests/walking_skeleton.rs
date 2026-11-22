@@ -40,7 +40,10 @@ fn typed_prompt_is_echoed_by_the_turn() {
     // The prompt line `> hi there` is printed by the CLI, and the echo provider's answer
     // `hi there` by the turn: the second occurrence proves the turn ran.
     let screen = console.wait_for(|screen| screen.matches("hi there").count() >= 2);
-    assert!(screen.contains("> hi there"), "submitted prompt printed above the frame:\n{screen}");
+    assert!(
+        screen.contains("> hi there"),
+        "submitted prompt printed above the frame:\n{screen}"
+    );
 
     console.key('\u{4}', 'D', LEFT_CTRL_PRESSED); // Ctrl+D on an empty draft
     assert_eq!(child.wait_exit(), 0, "Ctrl+D exits cleanly");
@@ -59,7 +62,8 @@ impl Child {
         assert_eq!(waited, WAIT_OBJECT_0, "harness did not exit");
         let mut code = 0;
         // SAFETY: a live process handle and a valid out pointer.
-        assert_ne!(unsafe { GetExitCodeProcess(self.process.as_raw_handle(), &mut code) }, 0);
+        let ok = unsafe { GetExitCodeProcess(self.process.as_raw_handle(), &raw mut code) };
+        assert_ne!(ok, 0, "GetExitCodeProcess");
         code
     }
 }
@@ -94,8 +98,8 @@ fn spawn_in_new_console(exe: &str) -> Child {
             CREATE_NEW_CONSOLE,
             ptr::null(),
             ptr::null(),
-            &startup,
-            &mut info,
+            &raw const startup,
+            &raw mut info,
         )
     };
     assert_ne!(ok, 0, "CreateProcessW: {}", std::io::Error::last_os_error());
@@ -103,7 +107,10 @@ fn spawn_in_new_console(exe: &str) -> Child {
     drop(unsafe { OwnedHandle::from_raw_handle(info.hThread) });
     // SAFETY: as above.
     let process = unsafe { OwnedHandle::from_raw_handle(info.hProcess) };
-    Child { process, pid: info.dwProcessId }
+    Child {
+        process,
+        pid: info.dwProcessId,
+    }
 }
 
 /// This test process attached to the child's console.
@@ -121,10 +128,17 @@ impl Console {
         // The child's console exists once its process starts; retry until then.
         // SAFETY: as above.
         while unsafe { AttachConsole(child.pid) } == 0 {
-            assert!(start.elapsed() < DEADLINE, "AttachConsole: {}", std::io::Error::last_os_error());
+            assert!(
+                start.elapsed() < DEADLINE,
+                "AttachConsole: {}",
+                std::io::Error::last_os_error()
+            );
             std::thread::sleep(Duration::from_millis(20));
         }
-        Console { input: open("CONIN$"), output: open("CONOUT$") }
+        Console {
+            input: open("CONIN$"),
+            output: open("CONOUT$"),
+        }
     }
 
     fn type_text(&self, text: &str) {
@@ -136,7 +150,10 @@ impl Console {
 
     fn key(&self, c: char, vk: char, state: u32) {
         let records = [true, false].map(|down| {
-            let mut record = INPUT_RECORD { EventType: KEY_EVENT as u16, ..Default::default() };
+            let mut record = INPUT_RECORD {
+                EventType: KEY_EVENT as u16,
+                ..Default::default()
+            };
             record.Event.KeyEvent.bKeyDown = down.into();
             record.Event.KeyEvent.wRepeatCount = 1;
             record.Event.KeyEvent.wVirtualKeyCode = vk as u16;
@@ -147,15 +164,25 @@ impl Console {
         let mut written = 0;
         // SAFETY: a console input handle and a valid record array.
         let ok = unsafe {
-            WriteConsoleInputW(self.input.as_raw_handle(), records.as_ptr(), 2, &mut written)
+            WriteConsoleInputW(
+                self.input.as_raw_handle(),
+                records.as_ptr(),
+                2,
+                &raw mut written,
+            )
         };
-        assert_ne!(ok, 0, "WriteConsoleInputW: {}", std::io::Error::last_os_error());
+        assert_ne!(
+            ok,
+            0,
+            "WriteConsoleInputW: {}",
+            std::io::Error::last_os_error()
+        );
     }
 
     fn screen(&self) -> String {
         let mut info = CONSOLE_SCREEN_BUFFER_INFO::default();
         // SAFETY: a console output handle and a valid out struct.
-        unsafe { GetConsoleScreenBufferInfo(self.output.as_raw_handle(), &mut info) };
+        unsafe { GetConsoleScreenBufferInfo(self.output.as_raw_handle(), &raw mut info) };
         let width = info.dwSize.X.max(1) as usize;
         let rows = (info.dwCursorPosition.Y as usize + 1).min(info.dwSize.Y as usize);
         let mut cells = vec![0u16; width * rows];
@@ -167,7 +194,7 @@ impl Console {
                 cells.as_mut_ptr(),
                 cells.len() as u32,
                 COORD { X: 0, Y: 0 },
-                &mut read,
+                &raw mut read,
             )
         };
         cells.truncate(read as usize);
@@ -185,7 +212,10 @@ impl Console {
             if done(&screen) {
                 return screen;
             }
-            assert!(start.elapsed() < DEADLINE, "timed out; the screen was:\n{screen}");
+            assert!(
+                start.elapsed() < DEADLINE,
+                "timed out; the screen was:\n{screen}"
+            );
             std::thread::sleep(Duration::from_millis(50));
         }
     }
@@ -205,7 +235,12 @@ fn open(name: &str) -> OwnedHandle {
             ptr::null_mut(),
         )
     };
-    assert_ne!(handle as isize, -1, "open {name}: {}", std::io::Error::last_os_error());
+    assert_ne!(
+        handle as isize,
+        -1,
+        "open {name}: {}",
+        std::io::Error::last_os_error()
+    );
     // SAFETY: a fresh handle we own.
     unsafe { OwnedHandle::from_raw_handle(handle) }
 }

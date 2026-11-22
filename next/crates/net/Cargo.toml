@@ -14,7 +14,7 @@ workspace = true
 default = []
 # Windows: net's own h1 / h2 / WebSocket / QUIC / h3 over Winsock instead of
 # WinHTTP (SPEC §4.2). Additive: it only switches what `Client::new` builds.
-winsock = ["dep:miniz_oxide"]
+winsock = []
 # `From` conversions to and from the `http` crate's types (SPEC §A28).
 http = ["dep:http"]
 # `net::testing::MockTransport` for embedders' tests (also on under cfg(test)).
@@ -28,13 +28,17 @@ futures-core = { workspace = true }
 memchr = { workspace = true }
 http = { workspace = true, optional = true }
 
-[target.'cfg(windows)'.dependencies]
-miniz_oxide = { workspace = true, optional = true }
+# U9a adds miniz_oxide (Winsock content decoding) behind `winsock`.
 
 [target.'cfg(target_os = "android")'.dependencies]
 jni = { workspace = true }
 
 [dev-dependencies]
 testkit = { workspace = true }
+
+# The loopback server's TLS origin, only in the TLS test lane (`--cfg net_test_tls`, which
+# also turns on `Config::insecure_tls`): ring needs a C toolchain per target, so the
+# default and cross-target builds (gate G1) stay free of it.
+[target.'cfg(net_test_tls)'.dev-dependencies]
 rustls = { workspace = true }
 rcgen = { workspace = true }

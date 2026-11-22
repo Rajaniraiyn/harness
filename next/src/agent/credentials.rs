@@ -99,7 +99,6 @@ impl Credentials {
     /// # Errors
     ///
     /// The returned future fails with whatever the lookup closure returns.
-    #[must_use]
     pub fn lookup(&self, request: &CredentialRequest) -> BoxFuture<'static, Result<Secret, Error>> {
         (self.0)(request)
     }
@@ -148,14 +147,25 @@ mod tests {
     #[test]
     fn fixed_and_new_lookups() {
         let fixed = Credentials::fixed(Secret::from(String::from("k1")));
-        assert_eq!(ready(fixed.lookup(&request())).expect("secret").expose(), "k1");
+        assert_eq!(
+            ready(fixed.lookup(&request())).expect("secret").expose(),
+            "k1"
+        );
         let custom = Credentials::new(|req| {
             let out = Ok(Secret::new(format!("{}-key", req.provider)));
             async move { out }
         });
-        assert_eq!(ready(custom.clone().lookup(&request())).expect("secret").expose(), "test-key");
+        assert_eq!(
+            ready(Credentials::clone(&custom).lookup(&request()))
+                .expect("secret")
+                .expose(),
+            "test-key"
+        );
         let failing = Credentials::new(|_| async { Err(Error::Credentials("denied")) });
-        assert!(matches!(ready(failing.lookup(&request())), Err(Error::Credentials("denied"))));
+        assert!(matches!(
+            ready(failing.lookup(&request())),
+            Err(Error::Credentials("denied"))
+        ));
     }
 
     #[test]

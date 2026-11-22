@@ -76,13 +76,19 @@ impl Message {
     /// A user message of one text part.
     #[must_use]
     pub fn user(text: impl Into<Text>) -> Self {
-        Self { role: Role::User, content: vec![Content::Text(text.into())] }
+        Self {
+            role: Role::User,
+            content: vec![Content::Text(text.into())],
+        }
     }
 
     /// An assistant message of one text part.
     #[must_use]
     pub fn assistant(text: impl Into<Text>) -> Self {
-        Self { role: Role::Assistant, content: vec![Content::Text(text.into())] }
+        Self {
+            role: Role::Assistant,
+            content: vec![Content::Text(text.into())],
+        }
     }
 
     /// The text parts, in order; other content is skipped.
@@ -131,7 +137,10 @@ impl Conversation {
     /// An empty conversation with the given system prompt.
     #[must_use]
     pub fn new(system: impl Into<Text>) -> Self {
-        Self { system: system.into(), messages: Vec::new() }
+        Self {
+            system: system.into(),
+            messages: Vec::new(),
+        }
     }
 }
 
@@ -143,7 +152,10 @@ impl Extend<Message> for Conversation {
 
 impl FromIterator<Message> for Conversation {
     fn from_iter<I: IntoIterator<Item = Message>>(iter: I) -> Self {
-        Self { system: Text::default(), messages: iter.into_iter().collect() }
+        Self {
+            system: Text::default(),
+            messages: iter.into_iter().collect(),
+        }
     }
 }
 
@@ -196,7 +208,10 @@ mod tests {
     #[test]
     fn message_text_skips_other_content() {
         let mut m = Message::assistant("a");
-        m.content.push(Content::Thinking { text: Text::from_static("t"), signature: None });
+        m.content.push(Content::Thinking {
+            text: Text::from_static("t"),
+            signature: None,
+        });
         m.content.push(Content::Text(Text::from_static("b")));
         assert_eq!(m.role, Role::Assistant);
         assert_eq!(m.text().collect::<Vec<_>>(), ["a", "b"]);

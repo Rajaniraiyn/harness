@@ -50,7 +50,11 @@ impl fmt::Display for Error {
         match self {
             Self::Net(e) => write!(f, "network error: {e}"),
             Self::Io(kind) => write!(f, "i/o error: {kind}"),
-            Self::Api { status, kind, message } => {
+            Self::Api {
+                status,
+                kind,
+                message,
+            } => {
                 write!(f, "api error {} ({kind:?}): {message}", status.get())
             }
             Self::Decode(what) => write!(f, "decode error: {what}"),

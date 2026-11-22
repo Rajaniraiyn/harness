@@ -345,7 +345,7 @@ mod tests {
     fn print_terminates_the_line_and_skips_empty() {
         let mut screen = Screen::default();
         screen.print("");
-        assert!(screen.out.is_empty());
+        assert_eq!(screen.out, [] as [u8; 0]);
         screen.print("hi");
         assert_eq!(text(&screen), "hi\r\n");
     }

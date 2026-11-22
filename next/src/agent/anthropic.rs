@@ -13,7 +13,10 @@ const ENDPOINT: &str = "https://api.anthropic.com/v1/messages";
 /// signature, tool use and prompt-cache usage.
 ///
 /// The key is looked up through the [`Credentials`] right before each request.
-#[expect(dead_code, reason = "U15 sends requests with the client and credentials")]
+#[expect(
+    dead_code,
+    reason = "U15 sends requests with the client and credentials"
+)]
 pub struct Anthropic {
     client: Client,
     credentials: Credentials,
@@ -33,7 +36,12 @@ impl Anthropic {
     #[must_use]
     pub fn new(client: Client, credentials: Credentials, model: &str) -> Self {
         let endpoint = Url::try_from(ENDPOINT).expect("the static endpoint URL is valid");
-        Self { client, credentials, endpoint, model: Text::from(model.to_owned()) }
+        Self {
+            client,
+            credentials,
+            endpoint,
+            model: Text::from(model.to_owned()),
+        }
     }
 }
 

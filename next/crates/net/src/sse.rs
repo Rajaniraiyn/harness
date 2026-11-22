@@ -34,6 +34,10 @@ const POLL_BUDGET: usize = 256 << 10;
 const BOM: char = '\u{feff}';
 
 /// One dispatched server-sent event.
+#[expect(
+    clippy::struct_field_names,
+    reason = "the WHATWG field names: event, data, id, retry"
+)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Event {
     /// The `event` field; `None` means the default type `"message"`.
@@ -49,6 +53,10 @@ pub struct Event {
 /// A stream of [`Event`]s decoded from a byte stream (by default a response [`Body`]).
 ///
 /// Fused: after the first `Err` or the end of the input it yields `None` forever.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "scanner flags; U4 may fold them into a state enum"
+)]
 pub struct Events<S = Body> {
     inner: S,
     limit: usize,
@@ -70,7 +78,9 @@ pub struct Events<S = Body> {
 impl<S> Events<S> {
     /// Decodes `body` with the default 1 MiB event cap.
     pub fn new(body: S) -> Self {
-        Self::with_limit(body, NonZeroUsize::new(DEFAULT_LIMIT).expect("the default cap is not zero"))
+        const LIMIT: NonZeroUsize =
+            NonZeroUsize::new(DEFAULT_LIMIT).expect("the default cap is not zero");
+        Self::with_limit(body, LIMIT)
     }
 
     /// Decodes `body`; an event larger than `max_event` raw bytes fails the stream with
@@ -201,7 +211,11 @@ fn next_line<'a>(rest: &mut &'a str) -> Option<&'a str> {
     }
     let (line, tail) = match rest.find(['\r', '\n']) {
         Some(i) => {
-            let end = if rest[i..].starts_with("\r\n") { i + 2 } else { i + 1 };
+            let end = if rest[i..].starts_with("\r\n") {
+                i + 2
+            } else {
+                i + 1
+            };
             (&rest[..i], &rest[end..])
         }
         None => (*rest, ""),
@@ -336,7 +350,12 @@ mod tests {
     }
 
     fn chunks(parts: &[&[u8]]) -> Chunks {
-        Chunks(parts.iter().map(|p| Ok(Bytes::copy_from_slice(p))).collect())
+        Chunks(
+            parts
+                .iter()
+                .map(|p| Ok(Bytes::copy_from_slice(p)))
+                .collect(),
+        )
     }
 
     /// Everything the stream yields (up to the first error), then asserts it is fused.
@@ -352,7 +371,11 @@ mod tests {
                     break;
                 }
             }
-            assert!(poll_fn(|cx| Pin::new(&mut *events).poll_next(cx)).await.is_none());
+            assert!(
+                poll_fn(|cx| Pin::new(&mut *events).poll_next(cx))
+                    .await
+                    .is_none()
+            );
             out
         })
     }
@@ -362,7 +385,10 @@ mod tests {
     }
 
     fn ok(parts: &[&[u8]]) -> Vec<Event> {
-        decode(parts).into_iter().map(|e| e.expect("event")).collect()
+        decode(parts)
+            .into_iter()
+            .map(|e| e.expect("event"))
+            .collect()
     }
 
     fn ev(event: Option<&str>, data: &str, id: Option<&str>, retry_ms: Option<u64>) -> Event {
@@ -443,9 +469,12 @@ mod tests {
         // `data` with no value dispatches; an event with no data line does not.
         assert_eq!(ok(&[b"data\n\n"]), vec![ev(None, "", None, None)]);
         assert_eq!(ok(&[b"data:\ndata:\n\n"]), vec![ev(None, "\n", None, None)]);
-        assert!(ok(&[b"event: x\n\n\n\n:c\n\n"]).is_empty());
+        assert_eq!(ok(&[b"event: x\n\n\n\n:c\n\n"]), []);
         // The dropped name does not leak into the next event.
-        assert_eq!(ok(&[b"event: x\n\ndata: a\n\n"]), vec![ev(None, "a", None, None)]);
+        assert_eq!(
+            ok(&[b"event: x\n\ndata: a\n\n"]),
+            vec![ev(None, "a", None, None)]
+        );
     }
 
     #[test]
@@ -471,7 +500,10 @@ mod tests {
             .into_iter()
             .map(|e| e.expect("event").id.map(|t| t.as_str().to_owned()))
             .collect();
-        assert_eq!(ids, [Some("1".into()), Some("1".into()), Some("1".into()), None]);
+        assert_eq!(
+            ids,
+            [Some("1".into()), Some("1".into()), Some("1".into()), None]
+        );
         assert_eq!(events.last_event_id(), None);
 
         let mut events = Events::new(chunks(&[b"id: 9\n\n"]));
@@ -513,15 +545,27 @@ mod tests {
         let mut at_cap = Events::with_limit(chunks(&[b"data: 1234567\n\n"]), limit);
         assert_eq!(drain(&mut at_cap).len(), 1);
         let mut over = Events::with_limit(chunks(&[b"data: 123456789\n\n"]), limit);
-        assert_eq!(drain(&mut over).remove(0).expect_err("over the cap").kind, Kind::BodyLimit);
+        assert_eq!(
+            drain(&mut over).remove(0).expect_err("over the cap").kind,
+            Kind::BodyLimit
+        );
         // Spread over chunks, and never finding a line end at all.
         let mut spread = Events::with_limit(chunks(&[b"data: 123", b"45678", b"90\n\n"]), limit);
-        assert_eq!(drain(&mut spread).remove(0).expect_err("cap").kind, Kind::BodyLimit);
+        assert_eq!(
+            drain(&mut spread).remove(0).expect_err("cap").kind,
+            Kind::BodyLimit
+        );
         let mut endless = Events::with_limit(chunks(&[&[b'a'; 40]]), limit);
-        assert_eq!(drain(&mut endless).remove(0).expect_err("cap").kind, Kind::BodyLimit);
+        assert_eq!(
+            drain(&mut endless).remove(0).expect_err("cap").kind,
+            Kind::BodyLimit
+        );
         // The cap is per event, not per stream.
         let many = b"data: 1234567\n\n".repeat(50);
-        assert_eq!(drain(&mut Events::with_limit(chunks(&[&many]), limit)).len(), 50);
+        assert_eq!(
+            drain(&mut Events::with_limit(chunks(&[&many]), limit)).len(),
+            50
+        );
     }
 
     #[test]
@@ -534,9 +578,15 @@ mod tests {
 
     #[test]
     fn trailing_partial_event_is_discarded() {
-        assert_eq!(ok(&[b"data: a\n\ndata: b\n"]), vec![ev(None, "a", None, None)]);
-        assert_eq!(ok(&[b"data: a\n\ndata: b"]), vec![ev(None, "a", None, None)]);
-        assert!(ok(&[b"data: a\n"]).is_empty());
+        assert_eq!(
+            ok(&[b"data: a\n\ndata: b\n"]),
+            vec![ev(None, "a", None, None)]
+        );
+        assert_eq!(
+            ok(&[b"data: a\n\ndata: b"]),
+            vec![ev(None, "a", None, None)]
+        );
+        assert_eq!(ok(&[b"data: a\n"]), []);
     }
 
     #[test]
@@ -563,8 +613,15 @@ mod tests {
             polls.set(polls.get() + 1);
             Pin::new(&mut events).poll_next(cx)
         }));
-        assert_eq!(got.expect("event").expect("ok"), ev(None, "late", None, None));
-        assert!(polls.get() >= 2, "expected a cooperative yield, got {} polls", polls.get());
+        assert_eq!(
+            got.expect("event").expect("ok"),
+            ev(None, "late", None, None)
+        );
+        assert!(
+            polls.get() >= 2,
+            "expected a cooperative yield, got {} polls",
+            polls.get()
+        );
     }
 
     fn response(content_type: Option<&str>) -> Response {
@@ -583,12 +640,21 @@ mod tests {
 
     #[test]
     fn events_checks_the_media_type() {
-        for good in ["text/event-stream", "Text/Event-Stream; charset=utf-8", " text/event-stream ;x=y"] {
+        for good in [
+            "text/event-stream",
+            "Text/Event-Stream; charset=utf-8",
+            " text/event-stream ;x=y",
+        ] {
             let mut decoder = events(response(Some(good))).expect(good);
             let got = block_on(poll_fn(|cx| Pin::new(&mut decoder).poll_next(cx)));
             assert_eq!(got.expect("event").expect("ok"), ev(None, "hi", None, None));
         }
-        for bad in [Some("application/json"), Some("text/event-streams"), Some(""), None] {
+        for bad in [
+            Some("application/json"),
+            Some("text/event-streams"),
+            Some(""),
+            None,
+        ] {
             let err = events(response(bad)).expect_err("not an event stream");
             assert_eq!(err.kind, Kind::Protocol);
         }

@@ -128,7 +128,7 @@ mod tests {
     #[test]
     fn ascii_and_empty() {
         assert_eq!(split("abc"), ["a", "b", "c"]);
-        assert!(split("").is_empty());
+        assert_eq!(split(""), [] as [&str; 0]);
     }
 
     #[test]
@@ -167,7 +167,14 @@ mod tests {
     fn matches_unicode_width_on_ascii_and_cjk() {
         use unicode_width::UnicodeWidthStr;
         let ascii: String = (0x20u8..0x7F).map(char::from).collect();
-        for s in [ascii.as_str(), "日本語のテキスト", "한국어", "中文字符", "ＡＢＣ", "mixed 日本 text"] {
+        for s in [
+            ascii.as_str(),
+            "日本語のテキスト",
+            "한국어",
+            "中文字符",
+            "ＡＢＣ",
+            "mixed 日本 text",
+        ] {
             assert_eq!(width(s), UnicodeWidthStr::width(s), "{s}");
         }
     }

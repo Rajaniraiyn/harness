@@ -41,7 +41,10 @@ pub fn block_on<F: Future>(future: F) -> F::Output {
         }
     }
 
-    let signal = Arc::new(Signal { thread: thread::current(), notified: AtomicBool::new(false) });
+    let signal = Arc::new(Signal {
+        thread: thread::current(),
+        notified: AtomicBool::new(false),
+    });
     let waker = Waker::from(Arc::clone(&signal));
     let mut cx = Context::from_waker(&waker);
     let mut future = pin!(future);
@@ -81,10 +84,13 @@ pub fn threads() -> io::Result<Vec<u32>> {
     }
     // SAFETY: `raw` is a fresh snapshot handle that nothing else owns, so OwnedHandle closes it exactly once.
     let snapshot = unsafe { OwnedHandle::from_raw_handle(raw) };
-    let mut entry = THREADENTRY32 { dwSize: size_of::<THREADENTRY32>() as u32, ..Default::default() };
+    let mut entry = THREADENTRY32 {
+        dwSize: size_of::<THREADENTRY32>() as u32,
+        ..Default::default()
+    };
     let mut ids = Vec::new();
     // SAFETY: the snapshot is live for the whole loop, and `entry` is writable with dwSize set.
-    let mut found = unsafe { Thread32First(snapshot.as_raw_handle(), &mut entry) };
+    let mut found = unsafe { Thread32First(snapshot.as_raw_handle(), &raw mut entry) };
     loop {
         if found == 0 {
             let err = io::Error::last_os_error();
@@ -97,7 +103,7 @@ pub fn threads() -> io::Result<Vec<u32>> {
             ids.push(entry.th32ThreadID);
         }
         // SAFETY: same handle and buffer as the Thread32First call above.
-        found = unsafe { Thread32Next(snapshot.as_raw_handle(), &mut entry) };
+        found = unsafe { Thread32Next(snapshot.as_raw_handle(), &raw mut entry) };
     }
     ids.sort_unstable();
     Ok(ids)
@@ -119,7 +125,12 @@ pub fn threads() -> io::Result<Vec<u32>> {
         let id = name
             .to_str()
             .and_then(|s| s.parse::<u32>().ok())
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "non-numeric entry in /proc/self/task"))?;
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "non-numeric entry in /proc/self/task",
+                )
+            })?;
         ids.push(id);
     }
     ids.sort_unstable();
@@ -177,7 +188,10 @@ pub fn current_thread_id() -> u32 {
 pub fn assert_no_new_threads(before: &[u32], what: &str) {
     let now = threads().expect("thread census must be readable to check for new threads");
     let extra: Vec<u32> = now.into_iter().filter(|id| !before.contains(id)).collect();
-    assert!(extra.is_empty(), "{what}: unexpected threads {extra:?} (before: {before:?})");
+    assert!(
+        extra.is_empty(),
+        "{what}: unexpected threads {extra:?} (before: {before:?})"
+    );
 }
 
 #[cfg(test)]
@@ -219,7 +233,10 @@ mod tests {
             }
         }
 
-        let shared = Arc::new(Shared { done: AtomicBool::new(false), waker: Mutex::new(None) });
+        let shared = Arc::new(Shared {
+            done: AtomicBool::new(false),
+            waker: Mutex::new(None),
+        });
         let other = Arc::clone(&shared);
         let worker = thread::spawn(move || {
             other.done.store(true, Ordering::Release);

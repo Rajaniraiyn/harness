@@ -7,7 +7,10 @@
 //! - [`Agent::turn`] runs the loop as a [`Turn`]: a `'static + Send` stream of
 //!   [`TurnEvent`]s that owns its [`Conversation`] and appends only completed steps.
 //! - [`Credentials`] is the pluggable, per-request secret lookup.
-#![expect(unused_variables, reason = "Phase 0: §C stubs; the work units fill the bodies")]
+#![expect(
+    unused_variables,
+    reason = "Phase 0: §C stubs; the work units fill the bodies"
+)]
 
 mod conversation;
 mod credentials;
@@ -32,8 +35,8 @@ pub use net::{Bytes, Text};
 
 pub use {
     conversation::{
-        CallId, Content, Conversation, Message, Role, StopReason, ToolCall, ToolResult,
-        ToolSpec, Usage,
+        CallId, Content, Conversation, Message, Role, StopReason, ToolCall, ToolResult, ToolSpec,
+        Usage,
     },
     credentials::{CredentialRequest, Credentials, Secret},
     error::{ApiKind, Error},

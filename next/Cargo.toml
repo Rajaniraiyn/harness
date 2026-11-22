@@ -72,15 +72,12 @@ atomic-waker = "1"
 bytes = "1"
 futures-core = { version = "0.3", default-features = false }
 http = "1"
-libc = { version = "0.2", default-features = false }
 memchr = { version = "2", default-features = false, features = ["std"] }
 rustix = { version = "1", default-features = false, features = ["std"] }
 serde = { version = "1", default-features = false }
 zeroize = { version = "1", default-features = false, features = ["alloc"] }
-dispatch2 = { version = "0.3", default-features = false }
 windows-sys = { version = "0.61", default-features = false }
 jni = { version = "0.22", default-features = false }
-miniz_oxide = { version = "0.9", default-features = false }
 # Per-OS stacks (curl, Apple, Android) add their crates with their units (U3, U6–U8).
 unicode-segmentation = "1"
 unicode-width = "0.2"

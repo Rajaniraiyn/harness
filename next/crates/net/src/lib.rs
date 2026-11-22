@@ -9,13 +9,16 @@
 //!   WebSocket message model.
 //!
 //! Every future and stream is `Send` and works on any executor. Cancellation is `Drop`.
-#![expect(unused_variables, reason = "Phase 0: §C stubs; the work units fill the bodies")]
+#![expect(
+    unused_variables,
+    reason = "Phase 0: §C stubs; the work units fill the bodies"
+)]
 
 mod body;
 mod client;
 mod config;
 mod error;
-mod headers;
+pub mod headers;
 mod method;
 mod request;
 mod status;

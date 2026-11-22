@@ -50,7 +50,11 @@ mod tests {
 
     #[test]
     fn range_and_classes() {
-        assert!(Status::try_from(99).is_err() && Status::try_from(1000).is_err() && Status::try_from(0).is_err());
+        assert!(
+            Status::try_from(99).is_err()
+                && Status::try_from(1000).is_err()
+                && Status::try_from(0).is_err()
+        );
         let ok = Status::try_from(204).unwrap();
         assert!(ok.is_success() && !ok.is_redirect());
         assert!(Status::try_from(302).unwrap().is_redirect());

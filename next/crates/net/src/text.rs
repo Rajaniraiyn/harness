@@ -96,7 +96,10 @@ mod tests {
         assert_eq!(t, "héllo");
         assert_eq!(t.len(), 6);
         assert_eq!(Text::from(String::from("x")).to_string(), "x");
-        assert_eq!(Text::from_static("a").into_bytes(), Bytes::from_static(b"a"));
+        assert_eq!(
+            Text::from_static("a").into_bytes(),
+            Bytes::from_static(b"a")
+        );
         assert_eq!(Text::default(), *"");
     }
 

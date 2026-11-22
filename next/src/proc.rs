@@ -12,7 +12,10 @@
 //! rt epoll set on Linux.
 //!
 //! Dropping a [`Child`] kills its tree; `Drop` never blocks.
-#![expect(unused_variables, reason = "Phase 0: §C stubs; the work units fill the bodies")]
+#![expect(
+    unused_variables,
+    reason = "Phase 0: §C stubs; the work units fill the bodies"
+)]
 
 use bytes::Bytes;
 use std::{
@@ -29,7 +32,10 @@ use std::{
 /// Standard output and error are always piped. Standard input defaults to
 /// [`Stdin::Null`].
 #[derive(Debug)]
-#[cfg_attr(not(test), expect(dead_code, reason = "Phase 0: U13's spawn reads the fields"))]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "Phase 0: U13's spawn reads the fields")
+)]
 pub struct Command {
     program: OsString,
     args: Vec<OsString>,
@@ -60,7 +66,8 @@ impl Command {
 
     /// Appends each argument, in order.
     pub fn args<I: IntoIterator<Item = S>, S: AsRef<OsStr>>(&mut self, a: I) -> &mut Self {
-        self.args.extend(a.into_iter().map(|s| s.as_ref().to_os_string()));
+        self.args
+            .extend(a.into_iter().map(|s| s.as_ref().to_os_string()));
         self
     }
 
@@ -72,7 +79,8 @@ impl Command {
 
     /// Sets `k` to `v` in the child's environment. A later `env` with the same key wins.
     pub fn env(&mut self, k: impl AsRef<OsStr>, v: impl AsRef<OsStr>) -> &mut Self {
-        self.env.push((k.as_ref().to_os_string(), v.as_ref().to_os_string()));
+        self.env
+            .push((k.as_ref().to_os_string(), v.as_ref().to_os_string()));
         self
     }
 
@@ -104,7 +112,9 @@ impl Command {
     ///
     /// Panics until U13 lands; the body is a stub.
     pub fn spawn(&mut self) -> io::Result<Child> {
-        todo!("U13: CreateProcessW suspended -> KILL_ON_JOB_CLOSE job -> resume; posix_spawn with a process group; pipes")
+        todo!(
+            "U13: CreateProcessW suspended -> KILL_ON_JOB_CLOSE job -> resume; posix_spawn with a process group; pipes"
+        )
     }
 }
 
@@ -124,13 +134,13 @@ pub enum Stdin {
 /// in it (`KILL_ON_JOB_CLOSE`). On Unix the group gets `SIGTERM`, then `SIGKILL` two
 /// seconds later from an `rt::Timer`. The process is reaped in the background.
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct Child {
     /// The child's standard output, as chunks in arrival order.
     pub stdout: Pipe,
     /// The child's standard error, as chunks in arrival order.
     pub stderr: Pipe,
     // Handle or pidfd, and the job or process group.
-    _os: (),
 }
 
 impl Child {
@@ -151,7 +161,17 @@ impl Child {
     /// # Panics
     ///
     /// Panics when polled until U13 lands.
-    pub fn wait(&mut self) -> impl Future<Output = io::Result<std::process::ExitStatus>> + Send + '_ {
+    /// # Errors
+    ///
+    /// The OS error from waiting on or reaping the child.
+    #[expect(
+        clippy::manual_async_fn,
+        clippy::unused_self,
+        reason = "the signature promises Send; Phase 0 stub body (U13)"
+    )]
+    pub fn wait(
+        &mut self,
+    ) -> impl Future<Output = io::Result<std::process::ExitStatus>> + Send + '_ {
         async move { todo!("U13: pidfd / process handle / dispatch proc source, then reap") }
     }
 
@@ -198,9 +218,16 @@ mod tests {
     #[test]
     fn builder_keeps_arguments_and_env_in_order() {
         let mut cmd = Command::new("tool");
-        cmd.arg("-v").args(["a", "b"]).current_dir("/w").env("K", "1");
+        cmd.arg("-v")
+            .args(["a", "b"])
+            .current_dir("/w")
+            .env("K", "1");
         assert_eq!(cmd.program.as_os_str(), "tool");
-        let args: Vec<&str> = cmd.args.iter().map(|a| a.to_str().expect("utf-8")).collect();
+        let args: Vec<&str> = cmd
+            .args
+            .iter()
+            .map(|a| a.to_str().expect("utf-8"))
+            .collect();
         assert_eq!(args, ["-v", "a", "b"]);
         assert_eq!(cmd.cwd.as_deref(), Some(Path::new("/w")));
         assert_eq!(cmd.env, [(OsString::from("K"), OsString::from("1"))]);

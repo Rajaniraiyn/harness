@@ -8,8 +8,7 @@ use harness::{
     Stream,
     agent::{Agent, Conversation, Message, TurnEvent, echo::Echo},
     net::{
-        Client, Config, Request,
-        sse,
+        Client, Config, Request, sse,
         testing::{MockTransport, Reply},
     },
 };
@@ -29,7 +28,9 @@ fn sdk_walking_skeleton() {
 
 fn client_to_sse_events() {
     let mock = MockTransport::default();
-    mock.push(Reply::sse("event: delta\ndata: hel\ndata: lo\n\n: keep-alive\n\ndata: [DONE]\n\n"));
+    mock.push(Reply::sse(
+        "event: delta\ndata: hel\ndata: lo\n\n: keep-alive\n\ndata: [DONE]\n\n",
+    ));
     let client = Client::with_transport(Config::default(), mock.clone());
 
     let (first, second) = testkit::block_on(async {
@@ -57,8 +58,14 @@ fn echo_turn_streams_and_commits() {
         }
         events
     });
-    assert!(matches!(&events[0], TurnEvent::Text(text) if &**text == "hello"), "{events:?}");
-    assert!(matches!(events.last(), Some(TurnEvent::Done(_))), "{events:?}");
+    assert!(
+        matches!(&events[0], TurnEvent::Text(text) if &**text == "hello"),
+        "{events:?}"
+    );
+    assert!(
+        matches!(events.last(), Some(TurnEvent::Done(_))),
+        "{events:?}"
+    );
     let conversation = turn.into_conversation();
     assert_eq!(conversation.messages.len(), 2, "user + assistant committed");
 }

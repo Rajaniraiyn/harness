@@ -30,7 +30,10 @@ mod cli;
 fn main() -> ExitCode {
     if !Term::is_terminal() {
         // U11 / U16: piped input through `tty::lines()`.
-        return fail(&io::Error::new(io::ErrorKind::Unsupported, "not a terminal"));
+        return fail(&io::Error::new(
+            io::ErrorKind::Unsupported,
+            "not a terminal",
+        ));
     }
     // Inside the root future: on Linux, rt objects need the epoll set block_on drives.
     match rt::block_on(async { Repl::open()?.run().await }) {
@@ -78,7 +81,9 @@ impl Repl {
     /// One wake: drain keys, drain the turn, paint and flush once.
     fn poll(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         while let Poll::Ready(event) = Pin::new(&mut self.term).poll_next(cx) {
-            let Some(event) = event.transpose()? else { return Poll::Ready(Ok(())) };
+            let Some(event) = event.transpose()? else {
+                return Poll::Ready(Ok(()));
+            };
             match self.editor.event(event) {
                 Outcome::Submit(submission) => self.submit(submission.text.into_string()),
                 Outcome::Interrupt if self.turn.is_some() => self.finish_turn(),

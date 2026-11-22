@@ -99,7 +99,15 @@ mod tests {
 
     #[test]
     fn method_round_trips_and_classifies() {
-        for m in [Method::Get, Method::Head, Method::Post, Method::Put, Method::Patch, Method::Delete, Method::Options] {
+        for m in [
+            Method::Get,
+            Method::Head,
+            Method::Post,
+            Method::Put,
+            Method::Patch,
+            Method::Delete,
+            Method::Options,
+        ] {
             assert_eq!(Method::try_from(m.as_str()), Ok(m));
             assert_eq!(m.to_string(), m.as_str());
         }

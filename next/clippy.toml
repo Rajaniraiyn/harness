@@ -4,4 +4,4 @@ allow-unwrap-in-tests = true
 allow-expect-in-tests = true
 allow-print-in-tests = true
 avoid-breaking-exported-api = false
-doc-valid-idents = ["QoS", "EcoQoS", "HighQoS", "WinHTTP", "NSURLSession", "WebSocket", "HTTP/2", "HTTP/3", ".."]
+doc-valid-idents = ["QoS", "HttpEngine", "URLSession", "ALooper", "SChannel", "EcoQoS", "HighQoS", "WinHTTP", "NSURLSession", "WebSocket", "HTTP/2", "HTTP/3", ".."]

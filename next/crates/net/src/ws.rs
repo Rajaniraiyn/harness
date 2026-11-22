@@ -68,6 +68,12 @@ impl WebSocket {
     ///
     /// [`Kind::Io`](crate::Kind::Io) or [`Kind::Cancelled`](crate::Kind::Cancelled) when the
     /// connection is closed or lost.
+    #[expect(
+        clippy::manual_async_fn,
+        clippy::unused_self,
+        clippy::needless_pass_by_value,
+        reason = "the signature promises Send; Phase 0 stub body (U4)"
+    )]
     pub fn send(&mut self, m: Message) -> impl Future<Output = Result<(), Error>> + Send + '_ {
         async move { todo!("U4: ws lanes") }
     }
@@ -95,6 +101,12 @@ impl Sender {
     /// # Errors
     ///
     /// As [`WebSocket::send`].
+    #[expect(
+        clippy::manual_async_fn,
+        clippy::unused_self,
+        clippy::needless_pass_by_value,
+        reason = "the signature promises Send; Phase 0 stub body (U4)"
+    )]
     pub fn send(&mut self, m: Message) -> impl Future<Output = Result<(), Error>> + Send + '_ {
         async move { todo!("U4: ws lanes") }
     }

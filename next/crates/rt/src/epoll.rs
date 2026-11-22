@@ -5,7 +5,7 @@
 //! with its own loop claims the set instead and polls [`Driver::fd`] there:
 //!
 //! - tokio: wrap the fd in `AsyncFd` and call [`Driver::dispatch`] when it is readable;
-//! - glib / Qt / ALooper: add the fd as a source with a callback that dispatches.
+//! - glib / Qt / `ALooper`: add the fd as a source with a callback that dispatches.
 //!
 //! The epoll fd nests: it is readable exactly when the set has ready events. Without a
 //! driver, creating a [`Wait`](crate::Wait), [`Ready`](crate::Ready) or
@@ -61,7 +61,9 @@ fn set() -> io::Result<&'static Driver> {
 /// `None` also when the OS refuses to create the set.
 pub fn claim() -> Option<&'static Driver> {
     let driver = set().ok()?;
-    CLAIM.compare_exchange(UNCLAIMED, EMBEDDER, Ordering::AcqRel, Ordering::Acquire).ok()?;
+    CLAIM
+        .compare_exchange(UNCLAIMED, EMBEDDER, Ordering::AcqRel, Ordering::Acquire)
+        .ok()?;
     Some(driver)
 }
 
@@ -70,8 +72,7 @@ pub fn claim() -> Option<&'static Driver> {
 pub(crate) fn claim_for_block_on() -> io::Result<Option<&'static Driver>> {
     let driver = set()?;
     match CLAIM.compare_exchange(UNCLAIMED, BLOCK_ON, Ordering::AcqRel, Ordering::Acquire) {
-        Ok(_) => Ok(Some(driver)),
-        Err(BLOCK_ON) => Ok(Some(driver)),
+        Ok(_) | Err(BLOCK_ON) => Ok(Some(driver)),
         Err(_) => Ok(None),
     }
 }
@@ -79,7 +80,10 @@ pub(crate) fn claim_for_block_on() -> io::Result<Option<&'static Driver>> {
 /// The set to register with, when somebody drives it.
 pub(crate) fn driven() -> io::Result<&'static Driver> {
     if CLAIM.load(Ordering::Acquire) == UNCLAIMED {
-        return Err(io::Error::new(io::ErrorKind::Unsupported, "rt epoll set has no driver"));
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "rt epoll set has no driver",
+        ));
     }
     set()
 }
@@ -88,8 +92,17 @@ impl Driver {
     fn create() -> io::Result<Driver> {
         let epoll = epoll::create(epoll::CreateFlags::CLOEXEC)?;
         let wake = rustix::event::eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK)?;
-        epoll::add(&epoll, &wake, epoll::EventData::new_u64(WAKE), epoll::EventFlags::IN)?;
-        Ok(Driver { epoll, wake, dispatching: Mutex::new(()) })
+        epoll::add(
+            &epoll,
+            &wake,
+            epoll::EventData::new_u64(WAKE),
+            epoll::EventFlags::IN,
+        )?;
+        Ok(Driver {
+            epoll,
+            wake,
+            dispatching: Mutex::new(()),
+        })
     }
 
     /// The epoll fd: readable when [`dispatch`](Driver::dispatch) has work. Register it
@@ -104,8 +117,11 @@ impl Driver {
         const BATCH: usize = 64;
         let _batch = self.lock();
         let cap = BATCH.min(budget.get() as usize);
-        let mut events = Vec::with_capacity(cap);
-        let zero = rustix::time::Timespec { tv_sec: 0, tv_nsec: 0 };
+        let mut events: Vec<epoll::Event> = Vec::with_capacity(cap);
+        let zero = rustix::time::Timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
         if epoll::wait(&self.epoll, &mut events, Some(&zero)).is_err() {
             return 0;
         }
@@ -146,12 +162,16 @@ impl Driver {
 
     /// Waits for an in-flight batch of callbacks to finish (the drop fence).
     pub(crate) fn lock(&self) -> MutexGuard<'_, ()> {
-        self.dispatching.lock().unwrap_or_else(PoisonError::into_inner)
+        self.dispatching
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 }
 
 impl std::fmt::Debug for Driver {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Driver").field("epoll", &self.epoll).finish_non_exhaustive()
+        f.debug_struct("Driver")
+            .field("epoll", &self.epoll)
+            .finish_non_exhaustive()
     }
 }

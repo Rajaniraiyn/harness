@@ -35,7 +35,11 @@ impl Drop for Entry {
 
 impl fmt::Debug for Entry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let value: &dyn fmt::Debug = if self.sensitive { &Redacted } else { &self.value };
+        let value: &dyn fmt::Debug = if self.sensitive {
+            &Redacted
+        } else {
+            &self.value
+        };
         f.debug_tuple("").field(&self.name).field(value).finish()
     }
 }
@@ -73,23 +77,48 @@ impl<'a> Iterator for Iter<'a> {
 impl ExactSizeIterator for Iter<'_> {}
 
 const fn is_token(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || matches!(b, b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~')
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
 }
 
 impl Headers {
     /// An empty header list.
     pub const fn new() -> Self {
-        Self { entries: Vec::new() }
+        Self {
+            entries: Vec::new(),
+        }
     }
 
     /// The first value for `name` (case-insensitive).
     pub fn get(&self, name: &str) -> Option<&str> {
-        self.entries.iter().find(|e| e.name.eq_ignore_ascii_case(name)).map(|e| &*e.value)
+        self.entries
+            .iter()
+            .find(|e| e.name.eq_ignore_ascii_case(name))
+            .map(|e| &*e.value)
     }
 
     /// Every value for `name` (case-insensitive), in order.
     pub fn get_all<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a str> {
-        self.entries.iter().filter(move |e| e.name.eq_ignore_ascii_case(name)).map(|e| &*e.value)
+        self.entries
+            .iter()
+            .filter(move |e| e.name.eq_ignore_ascii_case(name))
+            .map(|e| &*e.value)
     }
 
     /// Sets `name` to `value`, replacing every existing field of that name.
@@ -136,6 +165,10 @@ impl Headers {
 }
 
 impl Entry {
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "private; both callers name the flag"
+    )]
     fn new(name: &str, value: &str, sensitive: bool) -> Result<Self, Error> {
         if name.is_empty() || !name.bytes().all(is_token) {
             return Err(Error::new(Kind::Invalid, "header name"));
@@ -143,7 +176,11 @@ impl Entry {
         if value.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f) {
             return Err(Error::new(Kind::Invalid, "header value"));
         }
-        Ok(Self { name: name.to_ascii_lowercase().into(), value: value.into(), sensitive })
+        Ok(Self {
+            name: name.to_ascii_lowercase().into(),
+            value: value.into(),
+            sensitive,
+        })
     }
 }
 
@@ -186,7 +223,10 @@ mod tests {
         assert_eq!(h.get_all("set-cookie").collect::<Vec<_>>(), ["a=1", "b=2"]);
         assert_eq!(h.iter().len(), 3);
         assert_eq!(h.iter().next(), Some(("set-cookie", "a=1")));
-        assert_eq!((&h).into_iter().map(|(n, _)| n).collect::<Vec<_>>(), ["set-cookie", "x-other", "set-cookie"]);
+        assert_eq!(
+            (&h).into_iter().map(|(n, _)| n).collect::<Vec<_>>(),
+            ["set-cookie", "x-other", "set-cookie"]
+        );
     }
 
     #[test]
@@ -206,10 +246,18 @@ mod tests {
     fn validation() {
         let mut h = Headers::new();
         for bad in ["", "a b", "a:b", "a\n", "é"] {
-            assert_eq!(h.append(bad, "v").unwrap_err().kind, Kind::Invalid, "{bad:?}");
+            assert_eq!(
+                h.append(bad, "v").unwrap_err().kind,
+                Kind::Invalid,
+                "{bad:?}"
+            );
         }
         for bad in ["a\r\nb: c", "a\0", "a\x7f"] {
-            assert_eq!(h.append("n", bad).unwrap_err().kind, Kind::Invalid, "{bad:?}");
+            assert_eq!(
+                h.append("n", bad).unwrap_err().kind,
+                Kind::Invalid,
+                "{bad:?}"
+            );
         }
         assert!(h.append("x-y_z.1", "tab\tand ünïcode").is_ok());
         let h = Headers::try_from(&[("A", "1"), ("b", "2")][..]).unwrap();
@@ -220,10 +268,14 @@ mod tests {
     #[test]
     fn sensitive_values_are_redacted() {
         let mut h = Headers::new();
-        h.insert_sensitive("Authorization", "Bearer s3cret").unwrap();
+        h.insert_sensitive("Authorization", "Bearer s3cret")
+            .unwrap();
         h.append("accept", "*/*").unwrap();
         let dbg = format!("{h:?}");
-        assert!(!dbg.contains("s3cret") && dbg.contains("<redacted>") && dbg.contains("*/*"), "{dbg}");
+        assert!(
+            !dbg.contains("s3cret") && dbg.contains("<redacted>") && dbg.contains("*/*"),
+            "{dbg}"
+        );
         assert_eq!(h.get("authorization"), Some("Bearer s3cret"));
         assert_eq!(format!("{:?}", h.clone()), dbg);
     }

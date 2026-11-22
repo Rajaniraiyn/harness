@@ -7,6 +7,13 @@ use crate::Url;
 /// Settings of a [`Client`](crate::Client). Each field names the OS knob it maps to.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
+#[cfg_attr(
+    all(target_vendor = "apple", any(test, net_test_tls)),
+    expect(
+        clippy::struct_excessive_bools,
+        reason = "the native knobs map 1:1, plus the test-only TLS bypass"
+    )
+)]
 pub struct Config {
     /// The `User-Agent` sent unless a request sets its own. Default `libharness/<version>`.
     ///

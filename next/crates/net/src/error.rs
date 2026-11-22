@@ -43,7 +43,10 @@ pub enum Kind {
 
 /// The phase a timeout fired in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[expect(clippy::exhaustive_enums, reason = "SPEC §C.2 freezes Phase as Head | Idle")]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "SPEC §C.2 freezes Phase as Head | Idle"
+)]
 pub enum Phase {
     /// Waiting for the response head.
     Head,
@@ -64,7 +67,7 @@ pub enum Code {
     /// A libcurl `CURLcode`.
     Curl(i32),
     /// An `NSURLError` code.
-    NsUrl(i64),
+    NsUrl(i32),
     /// An Android HttpEngine error code.
     Android(i32),
 }
@@ -72,11 +75,21 @@ pub enum Code {
 impl Error {
     /// An error of `kind` with a static context and no native code.
     pub(crate) const fn new(kind: Kind, ctx: &'static str) -> Self {
-        Self { kind, code: Code::None, ctx }
+        Self {
+            kind,
+            code: Code::None,
+            ctx,
+        }
     }
 
     /// This error with a native code attached.
-    #[cfg_attr(not(test), expect(dead_code, reason = "Phase 0: the OS transports (U5+) attach native codes"))]
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "Phase 0: the OS transports (U5+) attach native codes"
+        )
+    )]
     pub(crate) const fn with_code(self, code: Code) -> Self {
         Self { code, ..self }
     }
@@ -151,9 +164,12 @@ mod tests {
 
     #[test]
     fn is_small_and_thread_safe() {
-        // 16 (ctx) + 16 (Code with an i64 payload) + 2 (Kind) = 40; see the report on the 24 B goal.
-        assert!(size_of::<Error>() <= 40);
         fn ok<T: Send + Sync + 'static>() {}
+        // 16 (ctx) + 8 (Code: a tag and a 32-bit payload) + 2 (Kind), padded: 32.
+        assert!(
+            size_of::<Error>() <= 32,
+            "net::Error stays two words and a half"
+        );
         ok::<Error>();
     }
 
@@ -171,9 +187,18 @@ mod tests {
     fn io_mapping_keeps_the_error() {
         let io: io::Error = Error::new(Kind::Timeout(Phase::Idle), "body").into();
         assert_eq!(io.kind(), io::ErrorKind::TimedOut);
-        let inner = io.get_ref().and_then(|e| e.downcast_ref::<Error>()).copied();
+        let inner = io
+            .get_ref()
+            .and_then(|e| e.downcast_ref::<Error>())
+            .copied();
         assert_eq!(inner, Some(Error::new(Kind::Timeout(Phase::Idle), "body")));
-        assert_eq!(io::Error::from(Error::new(Kind::Protocol, "")).kind(), io::ErrorKind::InvalidData);
-        assert_eq!(io::Error::from(Error::new(Kind::Tls, "")).kind(), io::ErrorKind::Other);
+        assert_eq!(
+            io::Error::from(Error::new(Kind::Protocol, "")).kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            io::Error::from(Error::new(Kind::Tls, "")).kind(),
+            io::ErrorKind::Other
+        );
     }
 }

@@ -71,7 +71,10 @@ impl Url {
             pq.split_at(pq.find('?').unwrap_or(pq.len()))
         };
         let (path, query) = if path.is_empty() {
-            (base_path.to_owned(), if query.is_empty() { base_query } else { query })
+            (
+                base_path.to_owned(),
+                if query.is_empty() { base_query } else { query },
+            )
         } else if path.starts_with('/') {
             (remove_dot_segments(path), query)
         } else {
@@ -138,20 +141,34 @@ impl FromStr for Url {
         let (host, port) = if v6 {
             let (addr, after) = authority[1..].split_once(']').ok_or(BAD)?;
             addr.parse::<Ipv6Addr>().map_err(|_| BAD)?;
-            (addr, if after.is_empty() { None } else { Some(after.strip_prefix(':').ok_or(BAD)?) })
+            (
+                addr,
+                if after.is_empty() {
+                    None
+                } else {
+                    Some(after.strip_prefix(':').ok_or(BAD)?)
+                },
+            )
         } else {
             match authority.rsplit_once(':') {
                 Some((h, p)) => (h, Some(p)),
                 None => (authority, None),
             }
         };
-        if !v6 && (host.is_empty() || !host.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'))) {
+        if !v6
+            && (host.is_empty()
+                || !host
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_')))
+        {
             return Err(BAD);
         }
         let default = if https { 443 } else { 80 };
         let port = match port {
             None | Some("") => default,
-            Some(p) if p.bytes().all(|b| b.is_ascii_digit()) => p.parse().ok().filter(|&n| n != 0).ok_or(BAD)?,
+            Some(p) if p.bytes().all(|b| b.is_ascii_digit()) => {
+                p.parse().ok().filter(|&n| n != 0).ok_or(BAD)?
+            }
             Some(_) => return Err(BAD),
         };
 
@@ -175,7 +192,13 @@ impl FromStr for Url {
             s.push('/');
         }
         s.push_str(tail);
-        Ok(Self { s: s.into(), https, port, host: (host_start, host_end), path })
+        Ok(Self {
+            s: s.into(),
+            https,
+            port,
+            host: (host_start, host_end),
+            path,
+        })
     }
 }
 
@@ -213,7 +236,10 @@ mod tests {
     fn normalizes() {
         let url = u("HTTPS://Example.COM:443?q=1#frag");
         assert_eq!(url.to_string(), "https://example.com/?q=1");
-        assert_eq!((url.host(), url.port(), url.path_and_query()), ("example.com", 443, "/?q=1"));
+        assert_eq!(
+            (url.host(), url.port(), url.path_and_query()),
+            ("example.com", 443, "/?q=1")
+        );
         assert!(url.scheme_is_https());
         assert_eq!(u("http://a:8080/x").to_string(), "http://a:8080/x");
         assert_eq!(u("http://a:80").port(), 80);
@@ -226,17 +252,36 @@ mod tests {
         let url = u("http://[::1]:3000/p");
         assert_eq!((url.host(), url.port()), ("::1", 3000));
         assert_eq!(url.to_string(), "http://[::1]:3000/p");
-        assert_eq!(u("https://[2001:DB8::1]/").to_string(), "https://[2001:db8::1]/");
+        assert_eq!(
+            u("https://[2001:DB8::1]/").to_string(),
+            "https://[2001:db8::1]/"
+        );
         assert!(Url::try_from("http://[::1").is_err() && Url::try_from("http://[zz]/").is_err());
     }
 
     #[test]
     fn rejects() {
         for bad in [
-            "", "example.com", "ftp://a/", "file:///x", "http://", "http:///x", "http://u:p@a/", "http://a b/",
-            "http://a/\n", "http://a:99999/", "http://a:0/", "http://a:x/", "http://é/", "http://a\0/",
+            "",
+            "example.com",
+            "ftp://a/",
+            "file:///x",
+            "http://",
+            "http:///x",
+            "http://u:p@a/",
+            "http://a b/",
+            "http://a/\n",
+            "http://a:99999/",
+            "http://a:0/",
+            "http://a:x/",
+            "http://é/",
+            "http://a\0/",
         ] {
-            assert_eq!(Url::try_from(bad).unwrap_err().kind, Kind::Invalid, "{bad:?}");
+            assert_eq!(
+                Url::try_from(bad).unwrap_err().kind,
+                Kind::Invalid,
+                "{bad:?}"
+            );
         }
     }
 

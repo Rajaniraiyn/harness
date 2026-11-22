@@ -3,6 +3,10 @@
 use crate::agent::{BoxStream, RawJson, Text, Tool, ToolCx, ToolEvent, ToolSpec};
 
 /// Builds a spec from static parts.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "private; each call site names the flag"
+)]
 fn spec(
     name: &'static str,
     description: &'static str,

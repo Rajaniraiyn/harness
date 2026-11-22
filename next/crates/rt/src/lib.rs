@@ -15,9 +15,12 @@
 //!
 //! On Linux and Android the OS has no callback API, so one party drives the process's
 //! epoll set: [`block_on`] does, or an embedder that [`epoll::claim`]s it. Without a driver,
-//! creating a [`Wait`], [`Ready`] or [`Timer`] fails with [`ErrorKind::Unsupported`]
-//! (std::io::ErrorKind::Unsupported) instead of hanging.
-#![expect(unused_variables, reason = "Phase 0: §C stubs; the work units fill the bodies")]
+//! creating a [`Wait`], [`Ready`] or [`Timer`] fails with
+//! [`ErrorKind::Unsupported`](std::io::ErrorKind::Unsupported) instead of hanging.
+#![expect(
+    unused_variables,
+    reason = "Phase 0: §C stubs; the work units fill the bodies"
+)]
 
 mod block_on;
 mod sys;

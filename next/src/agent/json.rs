@@ -41,7 +41,11 @@ impl TryFrom<Text> for RawJson {
     ///
     /// [`Error::Decode`] if the text is not exactly one valid JSON value.
     fn try_from(text: Text) -> Result<Self, Error> {
-        if validate(&text) { Ok(Self(text)) } else { Err(Error::Decode("invalid json")) }
+        if validate(&text) {
+            Ok(Self(text))
+        } else {
+            Err(Error::Decode("invalid json"))
+        }
     }
 }
 
@@ -52,7 +56,11 @@ impl TryFrom<String> for RawJson {
     ///
     /// [`Error::Decode`] if the text is not exactly one valid JSON value.
     fn try_from(text: String) -> Result<Self, Error> {
-        if validate(&text) { Ok(Self(Text::from(text))) } else { Err(Error::Decode("invalid json")) }
+        if validate(&text) {
+            Ok(Self(Text::from(text)))
+        } else {
+            Err(Error::Decode("invalid json"))
+        }
     }
 }
 
@@ -63,7 +71,10 @@ impl fmt::Display for RawJson {
 }
 
 /// Appends `s` to `out` as a quoted JSON string, escaping what RFC 8259 requires.
-#[cfg_attr(not(test), expect(dead_code, reason = "Phase 0: the providers (U15) write JSON"))]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "Phase 0: the providers (U15) write JSON")
+)]
 pub(crate) fn write_str(out: &mut String, s: &str) {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     out.push('"');
@@ -90,7 +101,10 @@ pub(crate) fn write_str(out: &mut String, s: &str) {
 
 /// Whether `s` is exactly one JSON value (allocation-free, depth-bounded).
 fn validate(s: &str) -> bool {
-    let mut p = Parser { bytes: s.as_bytes(), at: 0 };
+    let mut p = Parser {
+        bytes: s.as_bytes(),
+        at: 0,
+    };
     p.space();
     p.value(0) && {
         p.space();
@@ -142,6 +156,10 @@ impl Parser<'_> {
     }
 
     /// An array or object; the opening bracket is the current byte.
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "private; objects are keyed, arrays not"
+    )]
     fn container(&mut self, depth: u32, close: u8, keyed: bool) -> bool {
         if depth >= MAX_DEPTH {
             return false;
@@ -254,9 +272,24 @@ mod tests {
     #[test]
     fn accepts_valid_values() {
         for s in [
-            "null", "true", "false", "0", "-0", "12", "-1.5e+10", "1E3", "0.25", "\"\"",
-            "\"a\\n\\u00e9\\\"\\/\"", "\"\\ud83d\\ude00\"", "\"héllo 😀\"", "[]", "{}", " [ 1 , 2 ] ",
-            "{\"a\":[1,{\"b\":null}],\"c\":\"d\"}", "\t\r\n{ }\n",
+            "null",
+            "true",
+            "false",
+            "0",
+            "-0",
+            "12",
+            "-1.5e+10",
+            "1E3",
+            "0.25",
+            "\"\"",
+            "\"a\\n\\u00e9\\\"\\/\"",
+            "\"\\ud83d\\ude00\"",
+            "\"héllo 😀\"",
+            "[]",
+            "{}",
+            " [ 1 , 2 ] ",
+            "{\"a\":[1,{\"b\":null}],\"c\":\"d\"}",
+            "\t\r\n{ }\n",
         ] {
             assert!(validate(s), "{s}");
         }
@@ -265,9 +298,35 @@ mod tests {
     #[test]
     fn rejects_invalid_values() {
         for s in [
-            "", " ", "nul", "truee", "01", "1.", ".5", "-", "1e", "1e+", "+1", "[1,]", "[,1]",
-            "{\"a\"}", "{\"a\":}", "{a:1}", "{\"a\":1,}", "[1 2]", "\"abc", "\"\\x\"", "\"\\u12\"",
-            "\"\\u12g4\"", "\"a\nb\"", "[1] 2", "{} {}", "'a'", "[", "]", "NaN",
+            "",
+            " ",
+            "nul",
+            "truee",
+            "01",
+            "1.",
+            ".5",
+            "-",
+            "1e",
+            "1e+",
+            "+1",
+            "[1,]",
+            "[,1]",
+            "{\"a\"}",
+            "{\"a\":}",
+            "{a:1}",
+            "{\"a\":1,}",
+            "[1 2]",
+            "\"abc",
+            "\"\\x\"",
+            "\"\\u12\"",
+            "\"\\u12g4\"",
+            "\"a\nb\"",
+            "[1] 2",
+            "{} {}",
+            "'a'",
+            "[",
+            "]",
+            "NaN",
         ] {
             assert!(!validate(s), "{s:?}");
         }

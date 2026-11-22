@@ -52,6 +52,10 @@ impl<H: AsRawHandle + Send + Sync + 'static> Io<H> {
     /// # Errors
     ///
     /// The OS error from `CreateThreadpoolIo`.
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "Phase 0 stub; its unit consumes the arguments"
+    )]
     pub fn new(
         handle: H,
         qos: Qos,
@@ -77,6 +81,10 @@ impl<H: AsRawHandle + Send + Sync + 'static> Io<H> {
     /// `start` issues exactly one overlapped call on `self.get()` with the given
     /// `OVERLAPPED` and `op.buf`; neither is touched again until `on_complete` returns
     /// them.
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "Phase 0 stub; its unit consumes the arguments"
+    )]
     pub unsafe fn submit(
         &self,
         op: Op,
@@ -88,6 +96,8 @@ impl<H: AsRawHandle + Send + Sync + 'static> Io<H> {
 
 impl<H: std::fmt::Debug> std::fmt::Debug for Io<H> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Io").field("handle", &self.handle).finish_non_exhaustive()
+        f.debug_struct("Io")
+            .field("handle", &self.handle)
+            .finish_non_exhaustive()
     }
 }

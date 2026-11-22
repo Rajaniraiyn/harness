@@ -35,7 +35,9 @@ impl Timer {
     /// The OS error from creation. On Linux and Android,
     /// [`Unsupported`](io::ErrorKind::Unsupported) when nobody drives the epoll set.
     pub fn new(qos: Qos, on_fire: impl Fn() + Send + Sync + 'static) -> io::Result<Self> {
-        Ok(Timer { reg: sys::TimerReg::new(qos, Box::new(on_fire))? })
+        Ok(Timer {
+            reg: sys::TimerReg::new(qos, Box::new(on_fire))?,
+        })
     }
 
     /// Moves the one deadline to `at` (a past `at` fires promptly). A fire from an earlier
@@ -81,7 +83,12 @@ struct Fired {
 
 /// A [`Sleep`] until `deadline`, at [`Qos::Default`].
 pub fn sleep_until(deadline: Instant) -> Sleep {
-    Sleep { deadline, qos: Qos::Default, armed: None, timer: None }
+    Sleep {
+        deadline,
+        qos: Qos::Default,
+        armed: None,
+        timer: None,
+    }
 }
 
 /// A [`Sleep`] for `duration` from now (saturating: a huge duration sleeps "forever").
@@ -93,7 +100,7 @@ pub fn sleep(duration: Duration) -> Sleep {
 }
 
 fn far_future(now: Instant) -> Instant {
-    const CENTURY: Duration = Duration::from_secs(100 * 365 * 24 * 3600);
+    const CENTURY: Duration = Duration::from_hours(100 * 365 * 24);
     now.checked_add(CENTURY).unwrap_or(now)
 }
 
@@ -143,7 +150,11 @@ impl Future for Sleep {
             timer.set(this.deadline);
             this.armed = Some(this.deadline);
         }
-        if Instant::now() >= this.deadline { Poll::Ready(()) } else { Poll::Pending }
+        if Instant::now() >= this.deadline {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
     }
 }
 

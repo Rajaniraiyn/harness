@@ -15,7 +15,10 @@ pub struct Timeouts {
 
 impl Default for Timeouts {
     fn default() -> Self {
-        Self { head: Duration::from_secs(60), idle: Some(Duration::from_secs(120)) }
+        Self {
+            head: Duration::from_secs(60),
+            idle: Some(Duration::from_secs(120)),
+        }
     }
 }
 
@@ -114,7 +117,10 @@ mod tests {
             .unwrap()
             .header("accept", "text/plain")
             .unwrap()
-            .timeouts(Timeouts { head: Duration::from_secs(1), idle: None });
+            .timeouts(Timeouts {
+                head: Duration::from_secs(1),
+                idle: None,
+            });
         assert_eq!(request.method, Method::Post);
         assert_eq!(request.headers.get("accept"), Some("text/plain"));
         assert_eq!(request.body.len(), Some(2));
@@ -126,7 +132,10 @@ mod tests {
     #[test]
     fn debug_hides_credentials_and_body() {
         let mut request = Request::post("https://example.com/", "payload").unwrap();
-        request.headers.insert_sensitive("authorization", "Bearer hunter2").unwrap();
+        request
+            .headers
+            .insert_sensitive("authorization", "Bearer hunter2")
+            .unwrap();
         let shown = format!("{request:?}");
         assert!(!shown.contains("hunter2") && !shown.contains("payload"));
     }

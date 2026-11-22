@@ -12,8 +12,8 @@ use std::{
 use futures_core::Stream;
 
 use crate::agent::{
-    BoxStream, Bytes, CallId, Content, Conversation, Delta, Error, Message, ModelRequest,
-    Provider, Role, StopReason, Text, Tool, ToolCall, ToolResult, ToolSpec, Usage,
+    BoxStream, Bytes, CallId, Content, Conversation, Delta, Error, Message, ModelRequest, Provider,
+    Role, StopReason, Text, Tool, ToolCall, ToolResult, ToolSpec, Usage,
 };
 
 /// A provider, its tools and the loop's limits. Cheap to clone and share.
@@ -34,8 +34,8 @@ impl Agent {
         Self {
             provider: Arc::new(provider),
             tools: Arc::from(Vec::new()),
-            max_steps: NonZeroU32::new(32).expect("32 is not zero"),
-            max_tokens: NonZeroU32::new(8192).expect("8192 is not zero"),
+            max_steps: const { NonZeroU32::new(32).expect("32 is not zero") },
+            max_tokens: const { NonZeroU32::new(8192).expect("8192 is not zero") },
             workdir: Arc::from(Path::new(".")),
         }
     }
@@ -79,7 +79,12 @@ impl Agent {
     pub fn turn(&self, mut conversation: Conversation, input: Message) -> Turn {
         let committed = conversation.messages.len();
         conversation.messages.push(input);
-        Turn { agent: self.clone(), conversation, committed, state: State::Requesting }
+        Turn {
+            agent: self.clone(),
+            conversation,
+            committed,
+            state: State::Requesting,
+        }
     }
 }
 
@@ -96,7 +101,10 @@ impl fmt::Debug for Agent {
 
 /// The answer to a [`TurnEvent::Approve`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[expect(clippy::exhaustive_enums, reason = "a decision is exactly allow or deny")]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "a decision is exactly allow or deny"
+)]
 pub enum Decision {
     /// Run the tool call.
     Allow,
@@ -159,7 +167,10 @@ enum State {
     /// The first poll starts the model step.
     Requesting,
     /// Deltas of one step arrive.
-    Streaming { stream: BoxStream<'static, Result<Delta, Error>>, step: Step },
+    Streaming {
+        stream: BoxStream<'static, Result<Delta, Error>>,
+        step: Step,
+    },
     /// The step is committed; `Usage` is yielded next, then `Done`.
     Finishing { usage: Usage, reason: StopReason },
     /// Only `Done` remains.
@@ -190,7 +201,8 @@ impl Step {
 
     fn flush_text(&mut self) {
         if !self.text.is_empty() {
-            self.content.push(Content::Text(Text::from(std::mem::take(&mut self.text))));
+            self.content
+                .push(Content::Text(Text::from(std::mem::take(&mut self.text))));
         }
     }
 
@@ -217,6 +229,10 @@ impl Turn {
     ///
     /// [`Stale`] if no call with that id is awaiting a decision (unknown, already decided, or
     /// the turn has moved on).
+    #[expect(
+        clippy::unused_self,
+        reason = "Phase 0: U14 looks the id up in the Approving state"
+    )]
     pub fn decide(&mut self, id: &CallId, decision: Decision) -> Result<(), Stale> {
         // Phase 0 turns never reach an approval state, so no id can be pending yet.
         Err(Stale)
@@ -255,7 +271,10 @@ impl Stream for Turn {
                         tools: &specs,
                         max_tokens: this.agent.max_tokens,
                     });
-                    this.state = State::Streaming { stream, step: Step::default() };
+                    this.state = State::Streaming {
+                        stream,
+                        step: Step::default(),
+                    };
                 }
                 State::Streaming { stream, step } => {
                     let delta = match stream.as_mut().poll_next(cx) {
@@ -282,16 +301,20 @@ impl Stream for Turn {
                             return Poll::Ready(Some(Ok(TurnEvent::Thinking(text))));
                         }
                         Delta::ThinkingSignature(signature) => step.signature = Some(signature),
-                        Delta::Stop { reason: StopReason::ToolUse, .. }
+                        Delta::Stop {
+                            reason: StopReason::ToolUse,
+                            ..
+                        }
                         | Delta::ToolCallStart { .. }
                         | Delta::ToolCallInput { .. } => {
                             todo!("U14: tool steps (Approving, Tools)")
                         }
                         Delta::Stop { reason, usage } => {
                             let content = std::mem::take(step).finish();
-                            this.conversation
-                                .messages
-                                .push(Message { role: Role::Assistant, content });
+                            this.conversation.messages.push(Message {
+                                role: Role::Assistant,
+                                content,
+                            });
                             this.committed = this.conversation.messages.len();
                             this.state = State::Finishing { usage, reason };
                         }
@@ -351,8 +374,12 @@ mod tests {
 
     fn history() -> Conversation {
         let mut conversation = Conversation::new(Text::from_static("system"));
-        conversation.messages.push(Message::user(Text::from_static("before")));
-        conversation.messages.push(Message::assistant(Text::from_static("earlier")));
+        conversation
+            .messages
+            .push(Message::user(Text::from_static("before")));
+        conversation
+            .messages
+            .push(Message::assistant(Text::from_static("earlier")));
         conversation
     }
 
@@ -373,16 +400,28 @@ mod tests {
     #[test]
     fn echo_turn_streams_text_usage_done() {
         let mut turn = Agent::new(Echo).turn(history(), hi());
-        assert_eq!(next(&mut turn).unwrap().unwrap(), TurnEvent::Text(Text::from_static("hi")));
-        assert_eq!(next(&mut turn).unwrap().unwrap(), TurnEvent::Usage(Usage::default()));
-        assert_eq!(next(&mut turn).unwrap().unwrap(), TurnEvent::Done(StopReason::EndTurn));
+        assert_eq!(
+            next(&mut turn).unwrap().unwrap(),
+            TurnEvent::Text(Text::from_static("hi"))
+        );
+        assert_eq!(
+            next(&mut turn).unwrap().unwrap(),
+            TurnEvent::Usage(Usage::default())
+        );
+        assert_eq!(
+            next(&mut turn).unwrap().unwrap(),
+            TurnEvent::Done(StopReason::EndTurn)
+        );
         assert!(next(&mut turn).is_none());
         assert!(next(&mut turn).is_none());
 
         let conversation = turn.into_conversation();
         assert_eq!(conversation.messages.len(), 4);
         assert_eq!(conversation.messages[2], hi());
-        assert_eq!(conversation.messages[3], Message::assistant(Text::from_static("hi")));
+        assert_eq!(
+            conversation.messages[3],
+            Message::assistant(Text::from_static("hi"))
+        );
     }
 
     #[test]
@@ -400,7 +439,10 @@ mod tests {
     fn stream_without_stop_is_a_decode_error() {
         let mut turn = Agent::new(Truncated).turn(history(), hi());
         assert!(matches!(next(&mut turn), Some(Ok(TurnEvent::Text(_)))));
-        assert!(matches!(next(&mut turn), Some(Err(Error::Decode("stream ended without stop")))));
+        assert!(matches!(
+            next(&mut turn),
+            Some(Err(Error::Decode("stream ended without stop")))
+        ));
         assert!(next(&mut turn).is_none());
         assert_eq!(turn.into_conversation(), history());
     }

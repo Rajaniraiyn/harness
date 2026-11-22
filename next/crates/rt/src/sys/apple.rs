@@ -11,7 +11,16 @@ pub(crate) type Raw = RawFd;
 pub(crate) struct WaitReg;
 
 impl WaitReg {
-    pub(crate) fn new(fd: RawFd, interest: Interest, qos: Qos, callback: Callback) -> io::Result<Self> {
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "Phase 0 stub; its unit consumes the arguments"
+    )]
+    pub(crate) fn new(
+        fd: RawFd,
+        interest: Interest,
+        qos: Qos,
+        callback: Callback,
+    ) -> io::Result<Self> {
         todo!("U3: DISPATCH_SOURCE_TYPE_READ / WRITE")
     }
 
@@ -24,6 +33,10 @@ impl WaitReg {
 pub(crate) struct TimerReg;
 
 impl TimerReg {
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "Phase 0 stub; its unit consumes the arguments"
+    )]
     pub(crate) fn new(qos: Qos, callback: Callback) -> io::Result<Self> {
         todo!("U3: DISPATCH_SOURCE_TYPE_TIMER")
     }
@@ -37,6 +50,10 @@ impl TimerReg {
     }
 }
 
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "Phase 0 stub; its unit consumes the arguments"
+)]
 pub(crate) fn submit(qos: Qos, job: Job) -> io::Result<()> {
     todo!("U3: dispatch_async_f on the QoS global queue")
 }

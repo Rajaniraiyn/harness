@@ -11,7 +11,7 @@ pub(crate) struct Files {
     /// Placeholder path arena. U12 replaces it with the entry table.
     #[expect(dead_code, reason = "Phase 0 placeholder; U12 replaces the path arena")]
     paths: Box<[u8]>,
-    stamp: Stamp,
+    stamp: Option<Stamp>,
 }
 
 /// One candidate in a [`Files`] listing.
@@ -43,8 +43,9 @@ pub(crate) struct Hit<'a> {
 pub(crate) struct Scratch {}
 
 impl Files {
-    /// The stamp recorded when this listing was loaded. Compare with [`Repo::stamp`](crate::cli::find::Repo::stamp).
-    pub(crate) fn stamp(&self) -> Stamp {
+    /// The stamp recorded when this listing was loaded (compare with
+    /// [`Repo::stamp`](crate::cli::find::Repo::stamp)); `None` for [`Files::parse`]d bytes.
+    pub(crate) fn stamp(&self) -> Option<Stamp> {
         self.stamp
     }
 
@@ -87,6 +88,7 @@ impl Files {
     /// # Panics
     ///
     /// Panics until U12 implements it.
+    #[expect(clippy::unused_self, reason = "Phase 0 stub (U12)")]
     pub(crate) fn iter(&self) -> impl ExactSizeIterator<Item = Entry<'_>> + '_ {
         todo!("U12: iterate candidates") as std::iter::Empty<Entry<'_>>
     }
@@ -99,6 +101,7 @@ impl Files {
     /// # Panics
     ///
     /// Panics until U12 implements it.
+    #[expect(clippy::unused_self, reason = "Phase 0 stub (U12)")]
     pub(crate) fn search<'a>(
         &'a self,
         query: &str,

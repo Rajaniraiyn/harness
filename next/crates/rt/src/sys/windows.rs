@@ -1,13 +1,7 @@
 //! Windows: Thread Pool waits, timers and work. Phase 0 minimal; U1 adds the high-resolution
 //! timer, EcoQoS / HighQoS and the I/O completion path.
 
-use std::{
-    ffi::c_void,
-    io,
-    os::windows::io::RawHandle,
-    ptr,
-    time::Instant,
-};
+use std::{ffi::c_void, io, os::windows::io::RawHandle, ptr, time::Instant};
 
 use windows_sys::Win32::{
     Foundation::FILETIME,
@@ -89,11 +83,16 @@ impl WaitReg {
         let env = environment(qos);
         // SAFETY: the callback has the documented signature, `context` stays valid until
         // the wait is closed, and `env` is a valid environment read during the call only.
-        let wait = unsafe { CreateThreadpoolWait(Some(on_wait), context(&callback), &env) };
+        let wait =
+            unsafe { CreateThreadpoolWait(Some(on_wait), context(&callback), &raw const env) };
         if wait == 0 {
             return Err(io::Error::last_os_error());
         }
-        Ok(WaitReg { wait, handle, _callback: callback })
+        Ok(WaitReg {
+            wait,
+            handle,
+            _callback: callback,
+        })
     }
 
     pub(crate) fn arm(&self) {
@@ -134,11 +133,16 @@ impl TimerReg {
         let callback = Box::new(callback);
         let env = environment(qos);
         // SAFETY: as in `WaitReg::new`.
-        let timer = unsafe { CreateThreadpoolTimer(Some(on_timer), context(&callback), &env) };
+        let timer =
+            unsafe { CreateThreadpoolTimer(Some(on_timer), context(&callback), &raw const env) };
         if timer == 0 {
             return Err(io::Error::last_os_error());
         }
-        Ok(TimerReg { timer, qos, _callback: callback })
+        Ok(TimerReg {
+            timer,
+            qos,
+            _callback: callback,
+        })
     }
 
     pub(crate) fn set(&self, at: Instant) {
@@ -146,10 +150,13 @@ impl TimerReg {
         // A negative due time is relative, in 100 ns ticks; round up so it is never early.
         let ticks = delay.as_nanos().div_ceil(100).clamp(1, i64::MAX as u128) as i64;
         let due = (-ticks).cast_unsigned();
-        let due = FILETIME { dwLowDateTime: due as u32, dwHighDateTime: (due >> 32) as u32 };
+        let due = FILETIME {
+            dwLowDateTime: due as u32,
+            dwHighDateTime: (due >> 32) as u32,
+        };
         let window = self.qos.leeway(delay).as_millis() as u32;
         // SAFETY: `timer` is open and `due` is a valid FILETIME for the call.
-        unsafe { SetThreadpoolTimer(self.timer, &due, 0, window) };
+        unsafe { SetThreadpoolTimer(self.timer, &raw const due, 0, window) };
     }
 
     pub(crate) fn cancel(&self) {
@@ -183,7 +190,7 @@ pub(crate) fn submit(qos: Qos, job: Job) -> io::Result<()> {
     let job = Box::into_raw(Box::new(job));
     let env = environment(qos);
     // SAFETY: the callback has the documented signature and takes ownership of `job`.
-    if unsafe { TrySubmitThreadpoolCallback(Some(on_work), job.cast(), &env) } == 0 {
+    if unsafe { TrySubmitThreadpoolCallback(Some(on_work), job.cast(), &raw const env) } == 0 {
         let error = io::Error::last_os_error();
         // SAFETY: the pool refused the job, so the box is still ours.
         drop(unsafe { Box::from_raw(job) });

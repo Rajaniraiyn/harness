@@ -16,7 +16,10 @@ use crate::{Qos, sys};
 /// What a [`Wait`] waits for on a Unix fd. Windows objects have one signaled state, so
 /// Windows ignores it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[expect(clippy::exhaustive_enums, reason = "readiness has exactly two directions")]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "readiness has exactly two directions"
+)]
 pub enum Interest {
     /// The object is readable (or, on Windows, signaled).
     Read,
@@ -108,7 +111,12 @@ impl<O: WaitObject> Wait<O> {
         qos: Qos,
         on_signal: impl Fn() + Send + Sync + 'static,
     ) -> io::Result<Self> {
-        let reg = sys::WaitReg::new(sealed::Sealed::raw(&obj), interest, qos, Box::new(on_signal))?;
+        let reg = sys::WaitReg::new(
+            sealed::Sealed::raw(&obj),
+            interest,
+            qos,
+            Box::new(on_signal),
+        )?;
         Ok(Wait { reg, obj })
     }
 
@@ -131,7 +139,9 @@ impl<O: WaitObject> Wait<O> {
 
 impl<O: std::fmt::Debug> std::fmt::Debug for Wait<O> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Wait").field("obj", &self.obj).finish_non_exhaustive()
+        f.debug_struct("Wait")
+            .field("obj", &self.obj)
+            .finish_non_exhaustive()
     }
 }
 
@@ -163,7 +173,11 @@ impl<O: WaitObject> Ready<O> {
             signal.fired.store(true, Ordering::Release);
             signal.waker.wake();
         })?;
-        Ok(Ready { wait, shared, armed: AtomicBool::new(false) })
+        Ok(Ready {
+            wait,
+            shared,
+            armed: AtomicBool::new(false),
+        })
     }
 
     /// `Ready` once per arm; a `Pending` poll arms the wait. The waker is registered
@@ -178,7 +192,11 @@ impl<O: WaitObject> Ready<O> {
         if !self.armed.swap(true, Ordering::AcqRel) {
             self.wait.arm();
         }
-        if self.take_signal() { Poll::Ready(()) } else { Poll::Pending }
+        if self.take_signal() {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
     }
 
     fn take_signal(&self) -> bool {
@@ -202,6 +220,8 @@ impl<O: WaitObject> Ready<O> {
 
 impl<O: std::fmt::Debug> std::fmt::Debug for Ready<O> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Ready").field("obj", &self.wait.obj).finish_non_exhaustive()
+        f.debug_struct("Ready")
+            .field("obj", &self.wait.obj)
+            .finish_non_exhaustive()
     }
 }

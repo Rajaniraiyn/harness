@@ -1,6 +1,6 @@
 //! Android: the app-provided JNI context that lets `Client::new` use HttpEngine.
 
-use std::{fmt, ffi::c_void, ptr::NonNull};
+use std::{ffi::c_void, fmt, ptr::NonNull};
 
 use crate::Error;
 
@@ -56,6 +56,10 @@ impl Host {
 /// # Errors
 ///
 /// [`Kind::Invalid`](crate::Kind::Invalid) on a second call.
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "Phase 0 stub; its unit consumes the arguments"
+)]
 pub fn register(host: Host) -> Result<(), Error> {
     todo!("U7: HttpEngine host")
 }

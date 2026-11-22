@@ -11,7 +11,7 @@ use std::{
 };
 
 use crate::{
-    BoxFuture, Body, Bytes, Error, Headers, Kind, Method, Request, Response, Status, Transport,
+    Body, BoxFuture, Bytes, Error, Headers, Kind, Method, Request, Response, Status, Transport,
     Url, Version,
 };
 
@@ -55,7 +55,10 @@ impl Reply {
 
     /// A reply that makes `send` itself fail with `error`.
     pub fn err(error: Error) -> Self {
-        Self { failure: Some(error), ..Self::new(200) }
+        Self {
+            failure: Some(error),
+            ..Self::new(200)
+        }
     }
 
     /// A `200` event-stream reply whose body is `events` in one chunk.
@@ -162,13 +165,27 @@ impl MockTransport {
 
 impl Transport for MockTransport {
     fn send(&self, request: Request) -> BoxFuture<'static, Result<Response, Error>> {
-        let Request { method, url, headers, body, .. } = request;
-        let seen = Seen { method, url: url.clone(), headers: headers.clone(), body: replay(body) };
+        let Request {
+            method,
+            url,
+            headers,
+            body,
+            ..
+        } = request;
+        let seen = Seen {
+            method,
+            url: url.clone(),
+            headers,
+            body: replay(body),
+        };
         let mut state = self.lock();
         state.seen.push(seen);
         let result = match state.replies.pop_front() {
             None => Err(Error::new(Kind::Connect, "mock: no reply scripted")),
-            Some(Reply { failure: Some(error), .. }) => Err(error),
+            Some(Reply {
+                failure: Some(error),
+                ..
+            }) => Err(error),
             Some(reply) => Ok(reply.into_response(url)),
         };
         Box::pin(std::future::ready(result))
@@ -192,7 +209,10 @@ impl Reply {
     fn into_response(self, url: Url) -> Response {
         let len = matches!(self.ending, Ending::End)
             .then(|| self.chunks.iter().map(|c| c.len() as u64).sum());
-        let stream = Chunks { chunks: self.chunks.into(), ending: self.ending };
+        let stream = Chunks {
+            chunks: self.chunks.into(),
+            ending: self.ending,
+        };
         Response {
             status: self.status,
             version: self.version,
@@ -272,7 +292,8 @@ mod tests {
     #[test]
     fn replies_are_consumed_in_order() {
         let mock = MockTransport::new();
-        mock.push(Reply::new(200).chunk("one")).push(Reply::new(404).version(Version::Http2));
+        mock.push(Reply::new(200).chunk("one"))
+            .push(Reply::new(404).version(Version::Http2));
         let first = block_on(mock.send(get("http://a.test/"))).expect("first");
         let second = block_on(mock.send(get("http://a.test/"))).expect("second");
         assert_eq!(first.status.get(), 200);
@@ -285,7 +306,7 @@ mod tests {
     #[test]
     fn no_reply_scripted_is_a_connect_error() {
         let mock = MockTransport::new();
-        let error = block_on(mock.send(get("http://a.test/"))).err().expect("error");
+        let error = block_on(mock.send(get("http://a.test/"))).expect_err("error");
         assert_eq!(error.kind, Kind::Connect);
         assert_eq!(error.ctx, "mock: no reply scripted");
         assert_eq!(mock.requests().len(), 1);
@@ -300,7 +321,13 @@ mod tests {
             .and_then(|r| r.header("x-test", "yes"))
             .expect("valid request");
         drop(block_on(handed_over.send(post)));
-        let stream = Body::from_stream(Chunks { chunks: VecDeque::new(), ending: Ending::End }, None);
+        let stream = Body::from_stream(
+            Chunks {
+                chunks: VecDeque::new(),
+                ending: Ending::End,
+            },
+            None,
+        );
         let mut streaming = get("http://a.test/s");
         streaming.body = stream;
         drop(block_on(handed_over.send(streaming)));
@@ -318,22 +345,41 @@ mod tests {
     fn chunks_then_failure_then_end() {
         let error = Error::new(Kind::Protocol, "mock: cut");
         let mock = MockTransport::new();
-        mock.push(Reply::new(200).chunk("ab").chunk("").chunk("cd").fail(error));
+        mock.push(
+            Reply::new(200)
+                .chunk("ab")
+                .chunk("")
+                .chunk("cd")
+                .fail(error),
+        );
         let response = block_on(mock.send(get("http://a.test/"))).expect("head");
         assert_eq!(response.body.len(), None);
         let mut body = Box::pin(response.body);
-        assert_eq!(next(&mut body).and_then(Result::ok), Some(Bytes::from_static(b"ab")));
-        assert_eq!(next(&mut body).and_then(Result::ok), Some(Bytes::from_static(b"cd")));
+        assert_eq!(
+            next(&mut body).and_then(Result::ok),
+            Some(Bytes::from_static(b"ab"))
+        );
+        assert_eq!(
+            next(&mut body).and_then(Result::ok),
+            Some(Bytes::from_static(b"cd"))
+        );
         assert_eq!(next(&mut body).expect("error item").err(), Some(error));
         assert!(next(&mut body).is_none());
     }
 
     #[test]
     fn err_reply_fails_send() {
-        let error = Error { kind: Kind::Tls, code: Code::Os(7), ctx: "mock: tls" };
+        let error = Error {
+            kind: Kind::Tls,
+            code: Code::Os(7),
+            ctx: "mock: tls",
+        };
         let mock = MockTransport::new();
         mock.push(Reply::err(error));
-        assert_eq!(block_on(mock.send(get("http://a.test/"))).err(), Some(error));
+        assert_eq!(
+            block_on(mock.send(get("http://a.test/"))).err(),
+            Some(error)
+        );
     }
 
     #[test]
@@ -341,7 +387,10 @@ mod tests {
         let mock = MockTransport::new();
         mock.push(Reply::sse("data: hi\n\n"));
         let response = block_on(mock.send(get("http://a.test/"))).expect("head");
-        assert_eq!(response.headers.get("content-type"), Some("text/event-stream"));
+        assert_eq!(
+            response.headers.get("content-type"),
+            Some("text/event-stream")
+        );
         assert_eq!(response.body.len(), Some(10));
     }
 

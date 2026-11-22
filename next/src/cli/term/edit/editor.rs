@@ -84,7 +84,12 @@ impl Editor {
     /// # Panics
     ///
     /// Phase 0: panics on a current revision, the menu is U10.
-    pub(crate) fn set_menu(&mut self, rev: Revision, items: impl IntoIterator<Item = MenuItem>) -> bool {
+    #[expect(clippy::needless_pass_by_value, reason = "Phase 0 stub (U10)")]
+    pub(crate) fn set_menu(
+        &mut self,
+        rev: Revision,
+        items: impl IntoIterator<Item = MenuItem>,
+    ) -> bool {
         if rev != self.rev {
             return false;
         }
@@ -100,6 +105,7 @@ impl Editor {
     /// # Panics
     ///
     /// Phase 0: panics on a current revision, atoms are U10.
+    #[expect(clippy::needless_pass_by_value, reason = "Phase 0 stub (U10)")]
     pub(crate) fn attach(&mut self, rev: Revision, attachment: Attachment) -> Result<(), Stale> {
         if rev != self.rev {
             return Err(Stale);
@@ -114,7 +120,11 @@ impl Editor {
     pub(crate) fn render(&self, cols: NonZeroU16, frame: &mut Frame) {
         frame.clear();
         frame.push_row();
-        let mut layout = Layout { frame, cols: usize::from(cols.get()), col: 0 };
+        let mut layout = Layout {
+            frame,
+            cols: usize::from(cols.get()),
+            col: 0,
+        };
         for g in graphemes(&self.prompt) {
             layout.put(g, Style::PROMPT, false);
         }
@@ -162,7 +172,11 @@ impl Editor {
                 }
             }
             KeyCode::Char('d') if ctrl => {
-                if self.draft.is_empty() { Outcome::Eof } else { self.delete_forward() }
+                if self.draft.is_empty() {
+                    Outcome::Eof
+                } else {
+                    self.delete_forward()
+                }
             }
             KeyCode::Char(c) if plain => self.insert(c.encode_utf8(&mut [0; 4])),
             KeyCode::Enter => self.submit(),
@@ -195,7 +209,10 @@ impl Editor {
         self.cursor = 0;
         self.push_history(&text);
         self.rev.bump();
-        Outcome::Submit(Submission { text, attachments: Box::default() })
+        Outcome::Submit(Submission {
+            text,
+            attachments: Box::default(),
+        })
     }
 
     fn backspace(&mut self) -> Outcome {
@@ -226,11 +243,15 @@ impl Editor {
     }
 
     fn prev_boundary(&self) -> usize {
-        graphemes(&self.draft[..self.cursor]).last().map_or(0, |g| self.cursor - g.len())
+        graphemes(&self.draft[..self.cursor])
+            .last()
+            .map_or(0, |g| self.cursor - g.len())
     }
 
     fn next_boundary(&self) -> usize {
-        graphemes(&self.draft[self.cursor..]).next().map_or(self.cursor, |g| self.cursor + g.len())
+        graphemes(&self.draft[self.cursor..])
+            .next()
+            .map_or(self.cursor, |g| self.cursor + g.len())
     }
 }
 
@@ -242,6 +263,10 @@ struct Layout<'a> {
 }
 
 impl Layout<'_> {
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "Phase 0 layout; U10 replaces it"
+    )]
     fn new_row(&mut self, soft: bool) {
         if soft {
             self.frame.row_mut().set_soft_wrapped();
@@ -252,8 +277,10 @@ impl Layout<'_> {
 
     fn mark_cursor(&mut self) {
         let row = self.frame.rows().len().saturating_sub(1);
-        self.frame
-            .set_cursor(u16::try_from(row).unwrap_or(u16::MAX), u16::try_from(self.col).unwrap_or(u16::MAX));
+        self.frame.set_cursor(
+            u16::try_from(row).unwrap_or(u16::MAX),
+            u16::try_from(self.col).unwrap_or(u16::MAX),
+        );
     }
 
     /// Puts the cursor at the current position, first wrapping if the row is full.
@@ -264,6 +291,10 @@ impl Layout<'_> {
         self.mark_cursor();
     }
 
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "Phase 0 layout; U10 replaces it"
+    )]
     fn put(&mut self, g: &str, style: Style, at_cursor: bool) {
         if g == "\n" || g == "\r\n" {
             if at_cursor {
@@ -316,7 +347,11 @@ mod tests {
             .rows()
             .map(|r| {
                 let text: String = r.runs().map(|(t, _)| t).collect();
-                if r.soft_wrapped() { format!("{text}~") } else { text }
+                if r.soft_wrapped() {
+                    format!("{text}~")
+                } else {
+                    text
+                }
             })
             .collect();
         (rows, frame.cursor())
@@ -363,10 +398,12 @@ mod tests {
     fn submit_clears_and_records_history() {
         let mut ed = Editor::new();
         type_str(&mut ed, "hi");
-        let Outcome::Submit(s) = ed.event(key(KeyCode::Enter)) else { panic!("not a submit") };
+        let Outcome::Submit(s) = ed.event(key(KeyCode::Enter)) else {
+            panic!("not a submit")
+        };
         assert_eq!(&*s.text, "hi");
         assert!(s.attachments.is_empty());
-        assert!(ed.draft.is_empty());
+        assert_eq!(ed.draft, "");
         assert_eq!(ed.history().collect::<Vec<_>>(), ["hi"]);
     }
 
@@ -377,8 +414,11 @@ mod tests {
         assert_eq!(ed.event(ctrl('d')), Outcome::Eof);
         type_str(&mut ed, "x");
         assert_eq!(ed.event(ctrl('c')), Outcome::Redraw);
-        assert!(ed.draft.is_empty());
-        assert_eq!(ed.event(Event::Key(Key::new(KeyCode::Char('x'), Mods::ALT))), Outcome::None);
+        assert_eq!(ed.draft, "");
+        assert_eq!(
+            ed.event(Event::Key(Key::new(KeyCode::Char('x'), Mods::ALT))),
+            Outcome::None
+        );
     }
 
     #[test]
@@ -387,7 +427,10 @@ mod tests {
         assert_eq!(ed.event(Event::Paste("a\nb".into())), Outcome::Redraw);
         assert_eq!(ed.draft, "a\nb");
         assert_eq!(ed.event(Event::Paste("".into())), Outcome::None);
-        assert_eq!(ed.event(Event::Resize { cols: 80, rows: 24 }), Outcome::Redraw);
+        assert_eq!(
+            ed.event(Event::Resize { cols: 80, rows: 24 }),
+            Outcome::Redraw
+        );
         assert_eq!(ed.event(Event::Focus(true)), Outcome::Redraw);
     }
 
@@ -416,7 +459,11 @@ mod tests {
         let stale = ed.rev;
         type_str(&mut ed, "@");
         assert!(!ed.set_menu(stale, []));
-        let atom = Attachment { id: 1, value: "a/b".into(), display: "b".into() };
+        let atom = Attachment {
+            id: 1,
+            value: "a/b".into(),
+            display: "b".into(),
+        };
         assert_eq!(ed.attach(stale, atom), Err(Stale));
     }
 
@@ -445,21 +492,30 @@ mod tests {
         let mut ed = Editor::new();
         ed.set_prompt("> ");
         type_str(&mut ed, "hello world");
-        assert_eq!(dump(&ed, 10), (vec!["> hello wo~".to_owned(), "rld".to_owned()], (1, 3)));
+        assert_eq!(
+            dump(&ed, 10),
+            (vec!["> hello wo~".to_owned(), "rld".to_owned()], (1, 3))
+        );
     }
 
     #[test]
     fn render_cursor_at_full_row_pends_onto_next_row() {
         let mut ed = Editor::new();
         type_str(&mut ed, "abcd");
-        assert_eq!(dump(&ed, 4), (vec!["abcd~".to_owned(), String::new()], (1, 0)));
+        assert_eq!(
+            dump(&ed, 4),
+            (vec!["abcd~".to_owned(), String::new()], (1, 0))
+        );
     }
 
     #[test]
     fn render_wide_chars_never_split() {
         let mut ed = Editor::new();
         type_str(&mut ed, "a日本");
-        assert_eq!(dump(&ed, 4), (vec!["a日~".to_owned(), "本".to_owned()], (1, 2)));
+        assert_eq!(
+            dump(&ed, 4),
+            (vec!["a日~".to_owned(), "本".to_owned()], (1, 2))
+        );
     }
 
     #[test]
@@ -469,6 +525,9 @@ mod tests {
         ed.event(key(KeyCode::Left));
         ed.event(key(KeyCode::Left));
         ed.event(key(KeyCode::Left));
-        assert_eq!(dump(&ed, 10), (vec!["ab".to_owned(), "cd".to_owned()], (0, 2)));
+        assert_eq!(
+            dump(&ed, 10),
+            (vec!["ab".to_owned(), "cd".to_owned()], (0, 2))
+        );
     }
 }

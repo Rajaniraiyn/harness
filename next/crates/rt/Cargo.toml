@@ -12,9 +12,9 @@ workspace = true
 
 [dependencies]
 atomic-waker = { workspace = true }
-bytes = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
+bytes = { workspace = true } # iocp::Op buffers
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Security",
@@ -24,10 +24,9 @@ windows-sys = { workspace = true, features = [
 
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
 rustix = { workspace = true, features = ["event", "time", "pipe", "stdio"] }
-libc = { workspace = true }
+# U2 adds libc (sigaction and the async-signal-safe restore).
 
-[target.'cfg(target_vendor = "apple")'.dependencies]
-dispatch2 = { workspace = true, features = ["std"] }
+# U3 adds dispatch2 (GCD sources, timers, dispatch_async_f) for Apple.
 
 [dev-dependencies]
 testkit = { workspace = true }

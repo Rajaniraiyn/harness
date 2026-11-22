@@ -34,6 +34,10 @@ impl Qos {
     /// The timer coalescing window for a delay: `delay / 16`, at most 15 ms, and zero for
     /// delays under 1 ms or for [`Qos::Interactive`]. A timer fires no earlier than its
     /// deadline and no later than deadline + window.
+    #[cfg_attr(
+        all(not(windows), not(test)),
+        expect(dead_code, reason = "U2 / U3 apply it as timer slack and GCD leeway")
+    )]
     pub(crate) fn leeway(self, delay: std::time::Duration) -> std::time::Duration {
         const MAX: std::time::Duration = std::time::Duration::from_millis(15);
         if matches!(self, Qos::Interactive) || delay.as_millis() < 1 {
@@ -74,9 +78,21 @@ mod tests {
     #[test]
     fn leeway_follows_the_window_rule() {
         let ms = Duration::from_millis;
-        assert_eq!(Qos::Default.leeway(Duration::from_micros(900)), Duration::ZERO, "sub-ms");
+        assert_eq!(
+            Qos::Default.leeway(Duration::from_micros(900)),
+            Duration::ZERO,
+            "sub-ms"
+        );
         assert_eq!(Qos::Default.leeway(ms(160)), ms(10), "delay / 16");
-        assert_eq!(Qos::Background.leeway(ms(10_000)), ms(15), "capped at 15 ms");
-        assert_eq!(Qos::Interactive.leeway(ms(10_000)), Duration::ZERO, "interactive is exact");
+        assert_eq!(
+            Qos::Background.leeway(ms(10_000)),
+            ms(15),
+            "capped at 15 ms"
+        );
+        assert_eq!(
+            Qos::Interactive.leeway(ms(10_000)),
+            Duration::ZERO,
+            "interactive is exact"
+        );
     }
 }

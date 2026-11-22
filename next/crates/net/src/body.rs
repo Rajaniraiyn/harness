@@ -28,7 +28,10 @@ enum Repr {
     /// All bytes in memory, yielded once.
     Full(Bytes),
     /// Bytes produced over time, with the declared total length when known.
-    Stream { stream: BoxStream<'static, Result<Bytes, Error>>, len: Option<u64> },
+    Stream {
+        stream: BoxStream<'static, Result<Bytes, Error>>,
+        len: Option<u64>,
+    },
     // U4: `Exchange(receiver)`, the crate-private body fed by a transport's `Exchange` sender.
 }
 
@@ -42,7 +45,13 @@ impl Body {
     /// A body held in memory; it can be replayed across redirects.
     pub fn full(bytes: impl Into<Bytes>) -> Self {
         let bytes = bytes.into();
-        if bytes.is_empty() { Self::empty() } else { Self { repr: Repr::Full(bytes) } }
+        if bytes.is_empty() {
+            Self::empty()
+        } else {
+            Self {
+                repr: Repr::Full(bytes),
+            }
+        }
     }
 
     /// A body produced by `stream`, with the exact total length `len` when it is known.
@@ -53,11 +62,20 @@ impl Body {
         stream: impl futures_core::Stream<Item = Result<Bytes, Error>> + Send + 'static,
         len: Option<u64>,
     ) -> Self {
-        Self { repr: Repr::Stream { stream: Box::pin(stream), len } }
+        Self {
+            repr: Repr::Stream {
+                stream: Box::pin(stream),
+                len,
+            },
+        }
     }
 
     /// The exact length in bytes when known; the length still to be yielded for in-memory bodies.
     #[must_use]
+    #[expect(
+        clippy::len_without_is_empty,
+        reason = "the declared length: unknown is not empty"
+    )]
     pub fn len(&self) -> Option<u64> {
         match &self.repr {
             Repr::Empty => Some(0),
@@ -85,12 +103,16 @@ impl Body {
         if self.len().is_some_and(|len| len > limit as u64) {
             return Err(over_limit());
         }
-        let Some(first) = self.next_chunk().await else { return Ok(Bytes::new()) };
+        let Some(first) = self.next_chunk().await else {
+            return Ok(Bytes::new());
+        };
         let first = first?;
         if first.len() > limit {
             return Err(over_limit());
         }
-        let Some(second) = self.next_chunk().await else { return Ok(first) };
+        let Some(second) = self.next_chunk().await else {
+            return Ok(first);
+        };
         let second = second?;
         let mut buf = Vec::with_capacity(self.len().map_or(first.len() + second.len(), |_| limit));
         buf.extend_from_slice(&first);
@@ -160,7 +182,10 @@ impl fmt::Debug for Body {
             Repr::Full(_) => "full",
             Repr::Stream { .. } => "stream",
         };
-        f.debug_struct("Body").field("kind", &kind).field("len", &self.len()).finish()
+        f.debug_struct("Body")
+            .field("kind", &kind)
+            .field("len", &self.len())
+            .finish()
     }
 }
 
@@ -247,6 +272,7 @@ mod tests {
         Items(items.into())
     }
 
+    #[expect(clippy::unnecessary_wraps, reason = "builds stream items")]
     fn ok(s: &'static str) -> Result<Bytes, Error> {
         Ok(Bytes::from_static(s.as_bytes()))
     }
@@ -309,10 +335,16 @@ mod tests {
         assert_eq!(block_on(many.collect(limit(5))).unwrap(), "abcde");
 
         let over = Body::from_stream(items(vec![ok("ab"), ok("cd"), ok("e")]), None);
-        assert_eq!(block_on(over.collect(limit(4))).unwrap_err().kind, Kind::BodyLimit);
+        assert_eq!(
+            block_on(over.collect(limit(4))).unwrap_err().kind,
+            Kind::BodyLimit
+        );
 
         let declared = Body::from_stream(items(vec![ok("ab")]), Some(99));
-        assert_eq!(block_on(declared.collect(limit(4))).unwrap_err().kind, Kind::BodyLimit);
+        assert_eq!(
+            block_on(declared.collect(limit(4))).unwrap_err().kind,
+            Kind::BodyLimit
+        );
 
         assert_eq!(block_on(Body::empty().collect(limit(1))).unwrap(), "");
     }
