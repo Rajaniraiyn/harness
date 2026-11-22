@@ -106,7 +106,7 @@ impl RegReady {
         }
     }
 
-    #[cfg(all(test, any(target_os = "linux", target_os = "android")))]
+    #[cfg(test)]
     pub(crate) fn for_test() -> Self {
         Self::new(Interest::READ_WRITE)
     }

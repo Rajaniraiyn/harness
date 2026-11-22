@@ -555,19 +555,60 @@ fn ctl(port: &Port, key: &Key, token: u64, operation: u32, events: u16) -> io::R
 impl Drop for OsIo {
     /// Request removal and return: the drainer that dequeues the final
     /// `REMOVE` frees the slot, and the socket closes with the key's last count.
+    ///
+    /// A `REMOVE` that fails queues no `REMOVE` notification, so nothing
+    /// would ever free the slot: free it here (Microsoft's sample does the
+    /// same: "get rid of the socket and context"). A notification still
+    /// queued for the token finds its generation moved on and is skipped (the
+    /// key is a token, never a pointer), a drainer that already looked the key
+    /// up holds its own count, and closing the socket with the last count
+    /// deregisters whatever registration is left.
     fn drop(&mut self) {
-        if let Err(e) = ctl(self.port, &self.key, self.token, SOCK_NOTIFY_OP_REMOVE, 0) {
-            // The socket is ours and open, so the registration exists; were it
-            // somehow gone, a notification could still be queued for the
-            // token, so its slot (and the socket) must stay: leak them.
-            debug_assert!(false, "rt: SOCK_NOTIFY_OP_REMOVE failed: {e}");
+        if ctl(self.port, &self.key, self.token, SOCK_NOTIFY_OP_REMOVE, 0).is_err() {
+            drop(self.port.keys.remove(self.token));
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::rule;
+    use super::*;
+
+    /// A `REMOVE` that fails (here: on a "port" that is an event, so the
+    /// whole call fails) frees the slot and closes the socket instead of
+    /// leaking both.
+    #[test]
+    fn a_failed_remove_frees_the_slot_and_socket() {
+        use std::io::Read;
+        use std::net::{TcpListener, TcpStream};
+        use windows_sys::Win32::System::Threading::CreateEventW;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let client = TcpStream::connect(listener.local_addr().expect("addr")).expect("connect");
+        let (mut server, _) = listener.accept().expect("accept");
+        // SAFETY: plain unnamed event, owned below.
+        let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        assert!(!event.is_null(), "event");
+        let port: &'static Port = Box::leak(Box::new(Port {
+            // SAFETY: fresh handle, owned from here on.
+            iocp: unsafe { OwnedHandle::from_raw_handle(event) },
+            psn: init().expect("port").psn,
+            keys: Slab::new(),
+            drainers: Drainers::new(1),
+        }));
+        let key = Arc::new(Key {
+            ready: Arc::new(RegReady::for_test()),
+            socket: OwnedSocket::from(client),
+            arming: Mutex::new(()),
+        });
+        let token = port.keys.insert(Arc::clone(&key)).expect("room");
+        let socket = Arc::downgrade(&key);
+        drop(OsIo { key, token, port });
+        assert!(port.keys.get(token).is_none(), "slot freed");
+        assert!(socket.upgrade().is_none(), "socket closed");
+        let mut buf = [0u8; 1];
+        assert_eq!(server.read(&mut buf).expect("read"), 0, "peer sees EOF");
+    }
 
     /// Where one modelled drainer is.
     #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
