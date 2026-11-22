@@ -5,8 +5,11 @@
 //!
 //! Input may be split anywhere: the inflater keeps its bit state between
 //! calls, and only the gzip header / trailer bytes are carried here. Output
-//! goes to a sink straight from the 32 KiB history window. Malformed input
-//! is an error, never a panic.
+//! goes to a sink straight from the 32 KiB history window, a window at a
+//! time; a sink that says stop (the consumer is paused) stops the decode,
+//! and the input not yet decoded is held until [`Decoder::resume`], so one
+//! compressed read never expands into the consumer's queue past its high
+//! water (it could by ~1,000x). Malformed input is an error, never a panic.
 
 use bytes::Bytes;
 use miniz_oxide::inflate::TINFLStatus;
@@ -16,7 +19,7 @@ use miniz_oxide::inflate::core::inflate_flags::{
 use miniz_oxide::inflate::core::{DecompressorOxide, TINFL_LZ_DICT_SIZE, decompress};
 
 use crate::error::NetError;
-use crate::reactor::ChunkSender;
+use crate::reactor::{ChunkSender, Pushed};
 
 /// A content coding the native transport decodes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -104,8 +107,12 @@ pub(crate) struct Decoder {
     window: Box<[u8]>,
     /// Next write position in `window`.
     pos: usize,
-    /// Unconsumed header / trailer bytes carried between calls.
+    /// Unconsumed header / trailer bytes carried between calls, and the
+    /// input held while `held`.
     carry: Vec<u8>,
+    /// The sink stopped the decode: input waits in `carry` for `resume`
+    /// (later input joins it undecoded).
+    held: bool,
     /// gzip CRC-32 and length (mod 2³²) of the output so far.
     crc: u32,
     size: u32,
@@ -130,21 +137,28 @@ impl Decoder {
             window: vec![0; WINDOW].into_boxed_slice(),
             pos: 0,
             carry: Vec::new(),
+            held: false,
             crc: 0,
             size: 0,
         }
     }
 
-    /// Decode `input`, handing decoded bytes to `sink` (possibly in pieces).
+    /// Decode `input`, handing decoded bytes to `sink` a window at a time;
+    /// `sink` returning `false` stops the decode and holds the rest (see
+    /// [`Self::is_held`]). While held, input is only appended.
     ///
     /// # Errors
     /// Corrupt data or a failed integrity check.
     pub(crate) fn feed(
         &mut self,
         input: &[u8],
-        mut sink: impl FnMut(&[u8]),
+        mut sink: impl FnMut(&[u8]) -> bool,
     ) -> Result<(), NetError> {
-        if self.wrap == Wrap::Done || input.is_empty() {
+        if self.held {
+            self.carry.extend_from_slice(input);
+            return Ok(());
+        }
+        if self.wrap == Wrap::Done || (input.is_empty() && self.carry.is_empty()) {
             return Ok(());
         }
         let joined;
@@ -155,12 +169,30 @@ impl Decoder {
             joined = std::mem::take(&mut self.carry);
             &joined
         };
-        let used = self.process(data, &mut sink)?;
+        let (used, stopped) = self.process(data, &mut sink)?;
         self.carry.extend_from_slice(&data[used..]);
+        self.held = stopped;
         if self.wrap == Wrap::Header && self.carry.len() > MAX_GZIP_HEADER {
             return Err(bad("header too long"));
         }
         Ok(())
+    }
+
+    /// The sink stopped the decode: input waits for [`Self::resume`].
+    pub(crate) fn is_held(&self) -> bool {
+        self.held
+    }
+
+    /// Go on decoding held input (the consumer resumed), until it is all
+    /// decoded or `sink` stops it again.
+    ///
+    /// # Errors
+    /// As [`Self::feed`].
+    pub(crate) fn resume(&mut self, sink: impl FnMut(&[u8]) -> bool) -> Result<(), NetError> {
+        if !std::mem::take(&mut self.held) {
+            return Ok(());
+        }
+        self.feed(&[], sink)
     }
 
     /// End of input: the stream must be complete.
@@ -175,7 +207,12 @@ impl Decoder {
         }
     }
 
-    fn process(&mut self, data: &[u8], sink: &mut impl FnMut(&[u8])) -> Result<usize, NetError> {
+    /// Decode from `data`: bytes used, and whether `sink` stopped it.
+    fn process(
+        &mut self,
+        data: &[u8],
+        sink: &mut impl FnMut(&[u8]) -> bool,
+    ) -> Result<(usize, bool), NetError> {
         let mut at = 0;
         loop {
             match self.wrap {
@@ -184,7 +221,7 @@ impl Decoder {
                         at += n;
                         self.wrap = Wrap::Body;
                     }
-                    None => return Ok(at),
+                    None => return Ok((at, false)),
                 },
                 Wrap::Body => {
                     let mut flags = TINFL_FLAG_HAS_MORE_INPUT;
@@ -201,19 +238,20 @@ impl Decoder {
                     );
                     at += used;
                     let new = &self.window[self.pos..self.pos + out];
+                    let mut stop = false;
                     if !new.is_empty() {
                         if self.coding == Coding::Gzip {
                             self.crc = crc32(self.crc, new);
                             self.size = self.size.wrapping_add(new.len() as u32);
                         }
-                        sink(new);
+                        stop = !sink(new);
                     }
                     self.pos = (self.pos + out) & (WINDOW - 1);
                     match status {
                         // The window is full: hand it over, then the rest of
                         // `data`, a window at a time.
                         TINFLStatus::HasMoreOutput => {}
-                        TINFLStatus::NeedsMoreInput => return Ok(at),
+                        TINFLStatus::NeedsMoreInput => return Ok((at, stop)),
                         TINFLStatus::Done => {
                             self.wrap = if self.coding == Coding::Gzip {
                                 Wrap::Trailer
@@ -224,10 +262,13 @@ impl Decoder {
                         TINFLStatus::Adler32Mismatch => return Err(bad("checksum mismatch")),
                         _ => return Err(bad("invalid DEFLATE data")),
                     }
+                    if stop {
+                        return Ok((at, true));
+                    }
                 }
                 Wrap::Trailer => {
                     let Some(t) = data.get(at..at + 8) else {
-                        return Ok(at);
+                        return Ok((at, false));
                     };
                     let crc = u32::from_le_bytes([t[0], t[1], t[2], t[3]]);
                     let len = u32::from_le_bytes([t[4], t[5], t[6], t[7]]);
@@ -239,18 +280,18 @@ impl Decoder {
                 }
                 Wrap::Member => {
                     let Some(magic) = data.get(at..at + 2) else {
-                        return Ok(at);
+                        return Ok((at, false));
                     };
                     if magic != [0x1f, 0x8b] {
                         // Not another member: trailing garbage, ignored.
                         self.wrap = Wrap::Done;
-                        return Ok(data.len());
+                        return Ok((data.len(), false));
                     }
                     *self.inflate = DecompressorOxide::default();
                     (self.crc, self.size) = (0, 0);
                     self.wrap = Wrap::Header;
                 }
-                Wrap::Done => return Ok(data.len()),
+                Wrap::Done => return Ok((data.len(), false)),
             }
         }
     }
@@ -308,26 +349,49 @@ fn gzip_header(d: &[u8]) -> Result<Option<usize>, NetError> {
     Ok((d.len() >= at).then_some(at))
 }
 
+/// A decoder's sink into `tx`: go on while the consumer takes more.
+pub(super) fn into(tx: &ChunkSender) -> impl FnMut(&[u8]) -> bool + '_ {
+    |b| tx.push_quiet(b) == Pushed::Queued
+}
+
 /// Queue a body chunk on `tx`, through `inflate` for an encoded body (h2,
 /// h3), without waking the consumer: the caller wakes it once per batch
-/// ([`ChunkSender::wake`]).
+/// ([`ChunkSender::wake`]). A decode the consumer's pause stops holds the
+/// rest ([`held_back`]) until [`resume`].
 pub(super) fn deliver(
     tx: &ChunkSender,
     inflate: Option<&mut Decoder>,
     chunk: Bytes,
 ) -> Result<(), NetError> {
     if let Some(z) = inflate {
-        z.feed(&chunk, |b| {
-            tx.push_quiet(b);
-        })
+        z.feed(&chunk, into(tx))
     } else {
         tx.push_quiet(chunk);
         Ok(())
     }
 }
 
-/// End the body on `tx`: closed, or failed if the encoded stream is cut short.
+/// Decoded input waits for the consumer: the body cannot end yet, and no
+/// more input should be asked for.
+pub(super) fn held_back(inflate: Option<&Decoder>) -> bool {
+    inflate.is_some_and(Decoder::is_held)
+}
+
+/// Go on with a held decode into `tx` (the consumer resumed); `Ok(true)`
+/// once nothing is held.
+pub(super) fn resume(tx: &ChunkSender, inflate: Option<&mut Decoder>) -> Result<bool, NetError> {
+    let Some(z) = inflate else {
+        return Ok(true);
+    };
+    z.resume(into(tx))?;
+    tx.wake();
+    Ok(!z.is_held())
+}
+
+/// End the body on `tx`: closed, or failed if the encoded stream is cut
+/// short (the decode must not be held: [`resume`] it first).
 pub(super) fn finish(tx: &ChunkSender, inflate: Option<&Decoder>) {
+    debug_assert!(!held_back(inflate), "a held decode is resumed before the body ends");
     match inflate.map_or(Ok(()), Decoder::finish) {
         Ok(()) => tx.close(),
         Err(e) => tx.fail(e),
@@ -335,7 +399,7 @@ pub(super) fn finish(tx: &ChunkSender, inflate: Option<&Decoder>) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     const LBASE: [u16; 29] = [
@@ -367,7 +431,10 @@ mod tests {
         let mut d = Decoder::new(coding);
         let mut out = Vec::new();
         for chunk in input.chunks(split.max(1)) {
-            d.feed(chunk, |b| out.extend_from_slice(b))?;
+            d.feed(chunk, |b| {
+                out.extend_from_slice(b);
+                true
+            })?;
         }
         d.finish()?;
         Ok(out)
@@ -539,11 +606,29 @@ mod tests {
     #[test]
     fn expansion_of_one_chunk_is_bounded() {
         const OUT: usize = 8 << 20;
+        let raw = zeros(OUT);
+        let mut d = Decoder::new(Coding::Deflate);
+        let (mut total, mut largest, mut held) = (0, 0, 0);
+        d.feed(&raw, |b| {
+            total += b.len();
+            largest = largest.max(b.len());
+            true
+        })
+        .expect("decode");
+        held = held.max(d.window.len());
+        d.finish().expect("complete");
+        assert_eq!(total, OUT);
+        assert!(largest <= 4 * WINDOW, "a {largest}-byte piece");
+        assert!(held <= 8 * WINDOW, "{held} bytes of history held");
+    }
+
+    /// `n` zeros as one fixed-Huffman DEFLATE block (~1/200 the size).
+    pub(in super::super) fn zeros(n: usize) -> Vec<u8> {
         let mut w = BitWriter::default();
         w.put(1, 1); // BFINAL
         w.put(1, 2); // fixed
         w.lit(0);
-        let mut left = OUT - 1;
+        let mut left = n - 1;
         while left >= 258 {
             w.copy(258, 1);
             left -= 258;
@@ -552,19 +637,47 @@ mod tests {
             w.lit(0);
         }
         w.code(0, 7);
-        let raw = w.finish();
+        w.finish()
+    }
+
+    /// Everything the consumer has queued right now.
+    pub(in super::super) fn drain(body: &mut crate::reactor::BodyStream) -> usize {
+        let mut n = 0;
+        while let Ok(Some(Ok(c))) = rt::run(rt::timeout(
+            std::time::Duration::from_millis(5),
+            body.next_chunk(),
+        )) {
+            n += c.len();
+        }
+        n
+    }
+
+    /// A paused consumer stops the decode: one compressed chunk queues at
+    /// most a window past the consumer's high water, the rest is held
+    /// (input arriving meanwhile joins it undecoded), and resuming as the
+    /// consumer drains delivers all of it, in order.
+    #[test]
+    fn a_paused_consumer_holds_the_decode() {
+        const OUT: usize = 8 << 20;
+        let raw = zeros(OUT);
+        let (first, rest) = raw.split_at(raw.len() / 2);
+        let (tx, mut body) = crate::reactor::BodyStream::pair();
+        let high_water = crate::reactor::HIGH_WATER;
         let mut d = Decoder::new(Coding::Deflate);
-        let (mut total, mut largest, mut held) = (0, 0, 0);
-        d.feed(&raw, |b| {
-            total += b.len();
-            largest = largest.max(b.len());
-        })
-        .expect("decode");
-        held = held.max(d.window.len());
+        deliver(&tx, Some(&mut d), Bytes::copy_from_slice(first)).expect("decode");
+        assert!(d.is_held(), "paused at the high water");
+        let mut total = drain(&mut body);
+        assert!(total <= high_water + WINDOW, "{total} bytes queued at once");
+        deliver(&tx, Some(&mut d), Bytes::copy_from_slice(rest)).expect("held");
+        assert_eq!(drain(&mut body), 0, "held input is not decoded");
+        while !resume(&tx, Some(&mut d)).expect("resume") {
+            let n = drain(&mut body);
+            assert!(n <= high_water + WINDOW, "{n} bytes queued at once");
+            total += n;
+        }
+        total += drain(&mut body);
         d.finish().expect("complete");
         assert_eq!(total, OUT);
-        assert!(largest <= 4 * WINDOW, "a {largest}-byte piece");
-        assert!(held <= 8 * WINDOW, "{held} bytes of history held");
     }
 
     /// Minimal fixed-Huffman encoder for the tests.
@@ -671,7 +784,7 @@ mod verify {
         kani::assume(split >= 1 && split <= 5);
         let mut d = Decoder::new(Coding::Deflate);
         for chunk in input.chunks(split) {
-            if d.feed(chunk, |_| {}).is_err() {
+            if d.feed(chunk, |_| true).is_err() {
                 return;
             }
         }

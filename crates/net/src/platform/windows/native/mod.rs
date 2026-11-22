@@ -42,7 +42,7 @@ use crate::error::{NetError, TimeoutPhase};
 use crate::options::{ClientOptions, HttpVersionPref};
 use crate::platform::Prepared;
 use crate::policy;
-use crate::reactor::{BodyControl, ChunkSender, HeadInfo};
+use crate::reactor::{BodyControl, ChunkSender, HeadInfo, Pushed};
 use crate::response::Head;
 use crate::util::{Waiters, has_token, lock};
 use crate::windows::Autologon;
@@ -832,10 +832,15 @@ async fn stream_body(
         match dec.step(&conn.rx)? {
             Step::Data(n) => match inflate.as_deref_mut() {
                 Some(z) => {
-                    z.feed(&conn.rx[..n], |b| {
-                        tx.push(b);
-                    })?;
+                    let mut sink = |b: &[u8]| tx.push(b) == Pushed::Queued;
+                    z.feed(&conn.rx[..n], &mut sink)?;
                     conn.rx.advance(n);
+                    // Paused mid-read: the rest of it is decoded as the
+                    // consumer takes it, before anything more is read.
+                    while z.is_held() {
+                        flow.unpaused().await?;
+                        z.resume(&mut sink)?;
+                    }
                 }
                 None => {
                     tx.push(conn.rx.split_to(n).freeze());

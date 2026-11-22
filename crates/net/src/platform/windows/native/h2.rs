@@ -29,7 +29,7 @@ use atomic_waker::AtomicWaker;
 use bytes::{Buf, Bytes};
 
 use super::hpack::{self, Block};
-use super::inflate::{ACCEPT_ENCODING, Decoder as Inflate, deliver, finish};
+use super::inflate::{ACCEPT_ENCODING, Decoder as Inflate, deliver, finish, held_back, resume};
 use super::pool::IDLE_TIMEOUT;
 use super::stream::{Conn, MAX_BACKLOG, WRITE_WINDOW};
 use super::{Failed, Flow, PING_TIMEOUT, Timer};
@@ -618,7 +618,9 @@ impl StreamRef {
                 }
                 tx.wake();
             }
-            let done = st.remote_done;
+            // Done, unless a pause holds decoded input back: the driver
+            // ends it once that is through.
+            let done = st.remote_done && !held_back(inflate.as_ref());
             if corrupt {
                 // The rest would only be decoded to be dropped: the driver
                 // resets the stream (or it is already over).
@@ -784,8 +786,37 @@ impl State {
     /// request DATA within the send windows, window updates, resets.
     /// `Ok(true)`: more DATA waits for the socket to drain.
     fn write(&mut self, io: &mut Conn) -> Result<bool, NetError> {
+        self.resume_held();
         self.reap_cancelled();
         self.write_streams(io)
+    }
+
+    /// Bodies whose decode waits for a consumer that resumed: decode on,
+    /// and end the ones whose stream already ended.
+    fn resume_held(&mut self) {
+        let waiting = self.streams.ids(|_, st| {
+            matches!(&st.sink, Sink::Attached { inflate, .. } if held_back(inflate.as_ref()))
+                && !st.flow.paused.load(Ordering::Acquire)
+        });
+        for id in waiting {
+            let Some(st) = self.streams.get_mut(id) else {
+                continue;
+            };
+            let Sink::Attached { tx, inflate } = &mut st.sink else {
+                continue;
+            };
+            match resume(tx, inflate.as_mut()) {
+                Ok(true) if st.remote_done => {
+                    finish(tx, inflate.as_ref());
+                    retire(self, id);
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    tx.fail(e);
+                    st.discarded = true;
+                }
+            }
+        }
     }
 
     /// Streams the requester or consumer gave up on: `RST_STREAM(CANCEL)`.
@@ -893,10 +924,16 @@ impl State {
             } else if st.seen.is_none() && matches!(st.sink, Sink::Attached { .. }) {
                 st.seen = Some(*now.get_or_insert_with(Instant::now));
             }
+            // Nor while decoded input waits for the consumer: the window
+            // bounds the compressed bytes held.
             if !paused
                 && st.unacked >= STREAM_WINDOW / 4
                 && !st.remote_done
-                && !matches!(st.sink, Sink::Buffer(_))
+                && match &st.sink {
+                    Sink::Buffer(_) => false,
+                    Sink::Attached { inflate, .. } => !held_back(inflate.as_ref()),
+                    Sink::Discard => true,
+                }
             {
                 frame_head(&mut out.small, 4, WINDOW_UPDATE, 0, *id);
                 out.small.extend_from_slice(&st.unacked.to_be_bytes());
@@ -1323,6 +1360,8 @@ fn end_of_stream(s: &mut State, id: u32) {
     }
     st.remote_done = true;
     match &st.sink {
+        // Decoded input waits for the consumer: ended by `resume_held`.
+        Sink::Attached { inflate, .. } if held_back(inflate.as_ref()) => {}
         Sink::Attached { tx, inflate } => {
             finish(tx, inflate.as_ref());
             retire(s, id);
@@ -1731,6 +1770,32 @@ mod tests {
         h2.lock().reap_cancelled();
         assert!(was_reset(&h2, 1, CANCEL));
         assert!(h2.lock().streams.is_empty());
+    }
+
+    /// A compressed response that ends while its decode is held for a
+    /// paused consumer is not finished early: the stream stays until the
+    /// driver's resume has delivered everything, then ends cleanly.
+    #[test]
+    fn a_held_decode_ends_the_body_once_through() {
+        use super::super::inflate::{Coding, tests::drain, tests::zeros};
+        const OUT: usize = 4 << 20;
+        let flow = Arc::new(Flow::default());
+        let h2 = H2Conn::new(crate::network::current());
+        let mut r = reader();
+        let stream = opened(&h2, &get("https://a/"), &flow);
+        feed(&h2, &mut r, (HEADERS, END_HEADERS, 1), &[0x88]).expect("head");
+        assert!(matches!(poll_head(&stream), Poll::Ready(Ok(_))));
+        let (tx, mut body) = crate::reactor::BodyStream::pair();
+        stream.attach(&tx, Some(Inflate::new(Coding::Deflate)));
+        feed(&h2, &mut r, (DATA, END_STREAM, 1), &zeros(OUT)).expect("data");
+        assert!(h2.lock().streams.get(1).is_some(), "held: not ended yet");
+        let mut total = drain(&mut body);
+        while h2.lock().streams.get(1).is_some() {
+            h2.lock().resume_held();
+            total += drain(&mut body);
+        }
+        assert_eq!(total, OUT);
+        assert!(rt::run(body.next_chunk()).is_none(), "ended cleanly");
     }
 
     /// A malformed response head (here a duplicate `:status`, a 101, an

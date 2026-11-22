@@ -40,7 +40,7 @@ use super::qpack;
 use super::tls::Credential;
 use super::udp::Udp;
 use super::super::hpack::Block;
-use super::super::inflate::{ACCEPT_ENCODING, Decoder as Inflate, deliver, finish};
+use super::super::inflate::{ACCEPT_ENCODING, Decoder as Inflate, deliver, finish, held_back, resume};
 use super::super::{Failed, Flow};
 use crate::error::{NetError, TimeoutPhase};
 use crate::platform::Prepared;
@@ -663,6 +663,29 @@ impl H3Conn {
             // here; the attach reads it.
             return;
         }
+        let Some(req) = s.reqs.get_mut(&rid) else {
+            return;
+        };
+        if let Sink::Attached { tx, inflate } = &mut req.sink
+            && held_back(inflate.as_ref())
+        {
+            // A decode the consumer's pause held goes on first; until it
+            // is through, nothing more is read.
+            match resume(tx, inflate.as_mut()) {
+                Ok(false) => return,
+                Ok(true) if req.remote_done => {
+                    finish(tx, inflate.as_ref());
+                    retire(s, rid);
+                    return;
+                }
+                Ok(true) => {}
+                Err(e) => {
+                    tx.fail(e);
+                    retire(s, rid);
+                    return;
+                }
+            }
+        }
         let (data, fin, reset) = s.conn.read(id);
         let Some(req) = s.reqs.get_mut(&rid) else {
             return;
@@ -712,7 +735,9 @@ impl H3Conn {
                 );
             }
             match std::mem::replace(&mut req.sink, Sink::Discard) {
-                Sink::Attached { tx, inflate } => {
+                // Unless decoded input waits for the consumer: the resume
+                // ends it.
+                Sink::Attached { tx, inflate } if !held_back(inflate.as_ref()) => {
                     finish(&tx, inflate.as_ref());
                     retire(s, rid);
                 }
@@ -1205,7 +1230,9 @@ impl StreamRef {
                 return;
             }
         }
-        if req.remote_done {
+        // Ended, unless a pause holds decoded input back (the driver's
+        // resume ends it).
+        if req.remote_done && !held_back(inflate.as_ref()) {
             match req.failed.take() {
                 Some(e) => tx.fail(e),
                 None => finish(tx, inflate.as_ref()),
@@ -1449,6 +1476,45 @@ mod tests {
             got += c.len();
         }
         assert_eq!(got, 3 + 4000, "read once attached");
+    }
+
+    /// A compressed response whose stream ends while its decode is held
+    /// for a paused consumer ends only once the resumes delivered it all.
+    #[test]
+    fn a_held_decode_ends_the_body_once_through() {
+        use super::super::super::inflate::{Coding, tests::drain, tests::zeros};
+        const OUT: usize = 1 << 20;
+        let deliver = super::super::conn::tests::deliver;
+        let (h3, keys) = established();
+        let mut pn = 0;
+        let flow = Arc::new(Flow::default());
+        let stream = h3.open(&get(), "a", &flow).expect("open");
+        let mut s = h3.lock();
+        let head = frame(FRAME_HEADERS, &[0, 0, 0xd9]);
+        deliver(&mut s.conn, &keys, &mut pn, &stream_at(0, 0, &head));
+        h3.process(&mut s);
+        drop(s);
+        assert!(matches!(poll_head(&stream), Poll::Ready(Ok(_))));
+        let (tx, mut body) = crate::reactor::BodyStream::pair();
+        stream.attach(&tx, Some(Inflate::new(Coding::Deflate)));
+        let data = frame(FRAME_DATA, &zeros(OUT));
+        let mut fin = vec![0x0f]; // STREAM with offset, length and FIN
+        put_varint(&mut fin, 0);
+        put_varint(&mut fin, head.len() as u64);
+        put_varint(&mut fin, data.len() as u64);
+        fin.extend_from_slice(&data);
+        let mut s = h3.lock();
+        deliver(&mut s.conn, &keys, &mut pn, &fin);
+        h3.process(&mut s);
+        assert_eq!(s.reqs.len(), 1, "held: not ended yet");
+        drop(s);
+        let mut total = drain(&mut body);
+        while !h3.lock().reqs.is_empty() {
+            H3Conn::check_flows(&mut h3.lock());
+            total += drain(&mut body);
+        }
+        assert_eq!(total, OUT);
+        assert!(rt::run(body.next_chunk()).is_none(), "ended cleanly");
     }
 
     /// A push stream is a connection error (`H3_ID_ERROR`): we never send
