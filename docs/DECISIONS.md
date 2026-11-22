@@ -471,6 +471,34 @@ VM address: real Linux senders for TCP (SACK, RACK-TLP, CUBIC) and QUIC
 (quinn) through the same impairment, with the same added RTT (at ~0 RTT
 loss is nearly free for both and the result reduces to timer floors).
 
+## 8. Winsock: a close-delimited HTTPS body needs `close_notify`
+
+**State (2026-11-22):** an HTTP/1.1 response over TLS with neither
+`Content-Length` nor chunked framing ends cleanly only on the server's
+`close_notify`. A bare TCP FIN fails the body (`Protocol`, after every byte
+that came). The other framings, plain HTTP, h2 and WebSockets are unchanged.
+A stream that ends inside a TLS record is an error whatever the framing.
+
+**Options weighed:** (a) strict, as above; (b) lenient, a bare FIN ends the
+body (the old behaviour; Chromium, curl with OpenSSL 3's
+`SSL_OP_IGNORE_UNEXPECTED_EOF`); (c) lenient with a flag on the response.
+
+**Why strict:** RFC 9112 §9.8 counts such a response complete only after
+the closure alert, and this is the one framing where nothing else can show
+a truncation: anyone on the path can forge the FIN (RFC 8446 §6.1 gives
+`close_notify` this purpose). The core already promises that a truncated
+response is never a success on any backend (`reactor.rs`); (b) would break
+that promise for this framing. The cost is small: it takes a close-delimited
+HTTPS response *and* a server that skips `close_notify`, and the caller
+still gets every byte before the error. A flag (c) adds API and leaves every
+caller to enforce completeness. The first recommendation was (b), for
+parity with WinHTTP; both second opinions (Codex, Fable) chose (a) on the
+reasons above, and they hold up.
+
+**Divergence:** WinHTTP's handling of a bare FIN here is not documented and
+is believed lenient, so the default and Winsock builds may differ on such a
+server; curl's backend depends on its TLS library and version.
+
 ## Re-measuring
 
 - **Any binary, any OS:** `bash scripts/size-report.sh [binary] [baseline]`

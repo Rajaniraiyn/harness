@@ -11,6 +11,7 @@ use std::task::{Context, Poll};
 use bytes::BytesMut;
 
 use super::super::Origin;
+use super::h1::End;
 use super::pool::Lease;
 use super::tcp::Socket;
 use super::tls::{self, Alpn, Credential, Open, Session, Sizes};
@@ -131,6 +132,15 @@ impl Conn {
         self.alpn
     }
 
+    /// How the stream ended (after `poll_fill` gave `Ok(0)`).
+    pub(crate) fn end(&self) -> End {
+        if self.tls.as_ref().is_none_or(|t| t.closed) {
+            End::Peer
+        } else {
+            End::BareFin
+        }
+    }
+
     /// The kernel's round-trip estimate (see [`Socket::rtt`]).
     pub(crate) fn rtt(&self) -> Option<std::time::Duration> {
         self.sock.rtt()
@@ -187,7 +197,13 @@ impl Conn {
             let n = std::task::ready!(self.sock.poll_recv(cx, &mut spare[..offered]))?;
             self.read = next_read(self.read, n, offered, MAX_TLS_READ);
             if n == 0 {
-                // TCP FIN without close_notify: truncation unless framing says otherwise.
+                if !t.crx.is_empty() {
+                    // The stream ended inside a TLS record: cut short,
+                    // whatever the framing above says.
+                    return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
+                }
+                // TCP FIN without close_notify ([`Self::end`] tells
+                // the two apart): truncation unless framing says otherwise.
                 return Poll::Ready(Ok(0));
             }
             // SAFETY: `recv` initialized `n` bytes of the spare capacity.

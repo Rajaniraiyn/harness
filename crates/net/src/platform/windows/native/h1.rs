@@ -9,6 +9,16 @@ use http::{HeaderMap, HeaderName, HeaderValue, Method, Version, header};
 use crate::error::NetError;
 use crate::util::{has_token, list, parse_u64};
 
+/// How a stream ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum End {
+    /// The peer's own end: plain TCP's FIN, or TLS's `close_notify`.
+    Peer,
+    /// A TCP FIN under TLS without `close_notify`: anyone on the path may
+    /// have cut the stream there.
+    BareFin,
+}
+
 /// Largest response head accepted (`WinHTTP`'s default limit is 64 KiB).
 pub(crate) const MAX_HEAD: usize = 64 * 1024;
 /// Most header fields in one head.
@@ -382,14 +392,23 @@ impl BodyDecoder {
 
     /// End of stream reached: `Ok` if that legitimately ends the body.
     ///
+    /// A body delimited by the close is complete only on the peer's own end
+    /// ([`End::Peer`], RFC 9112 §9.8): with nothing else to frame it, a
+    /// forged FIN would pass a truncated body off as whole.
+    ///
     /// # Errors
-    /// The body was cut short.
-    pub(crate) fn eof(&mut self) -> Result<(), NetError> {
+    /// The body was cut short, or may have been.
+    pub(crate) fn eof(&mut self, end: End) -> Result<(), NetError> {
         match self {
-            Self::Close | Self::Done => {
+            Self::Done => Ok(()),
+            Self::Close if end == End::Peer => {
                 *self = Self::Done;
                 Ok(())
             }
+            Self::Close => Err(NetError::Protocol(
+                "TLS connection closed without close_notify: the response body may be truncated"
+                    .into(),
+            )),
             _ => Err(NetError::Protocol(
                 "connection closed before the response body was complete".into(),
             )),
@@ -515,7 +534,7 @@ fn decode_all(
         match dec.step(&buf)? {
             Step::Need => {
                 if fed == input.len() {
-                    dec.eof()?;
+                    dec.eof(End::Peer)?;
                     return Ok((out, buf.len()));
                 }
                 let n = split().clamp(1, input.len() - fed);
@@ -722,6 +741,22 @@ mod tests {
         ] {
             assert!(decode_all(Framing::Chunked, bad, || 1).is_err(), "{bad:?}");
         }
+    }
+
+    /// A close-delimited body ends cleanly only on an authenticated end
+    /// (plain TCP, TLS `close_notify`); a bare FIN under TLS fails it, after
+    /// the bytes that came. Length / chunked framing is unaffected.
+    #[test]
+    fn close_delimited_body_needs_an_authenticated_end() {
+        let mut dec = BodyDecoder::new(Framing::Close);
+        assert!(matches!(dec.step(b"ab"), Ok(Step::Data(2))));
+        assert!(dec.eof(End::BareFin).is_err(), "bare FIN under TLS");
+        let mut dec = BodyDecoder::new(Framing::Close);
+        assert!(dec.eof(End::Peer).is_ok(), "close_notify or plain TCP");
+        let mut dec = BodyDecoder::new(Framing::Length(2));
+        assert!(matches!(dec.step(b"ab"), Ok(Step::Data(2))));
+        assert!(matches!(dec.step(b""), Ok(Step::Done(0))));
+        assert!(dec.eof(End::BareFin).is_ok(), "complete by its length");
     }
 
     /// Pseudo-random garbage and random splits never panic.

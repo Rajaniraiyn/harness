@@ -856,7 +856,7 @@ async fn stream_body(
             Step::Need => {
                 flow.unpaused().await?;
                 if fill(conn, flow, timer).await? == 0 {
-                    dec.eof()?;
+                    dec.eof(conn.end())?;
                     return inflate.map_or(Ok(()), |z| z.finish());
                 }
             }
