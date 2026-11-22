@@ -107,6 +107,16 @@ pub mod oneshot {
         pub fn is_completed(&self) -> bool {
             self.inner.state.load(Ordering::Acquire) != EMPTY
         }
+
+        /// `true` once the [`Receiver`] was dropped: nobody waits for a value
+        /// any more (one sent now would only be dropped with the channel), so
+        /// the work that would produce it can be skipped. Lock-free and free
+        /// for everyone else: neither half is `Clone`, so the channel's own
+        /// count falls to this sender's alone exactly when the receiver went.
+        #[must_use]
+        pub fn is_closed(&self) -> bool {
+            Arc::strong_count(&self.inner) == 1
+        }
     }
 
     impl<T> Drop for Sender<T> {
@@ -274,6 +284,25 @@ mod tests {
         drop((w, rx));
         assert_eq!(Arc::strong_count(&task), 1, "released with the receiver");
         drop(tx);
+    }
+
+    /// The sender sees the receiver go, whether or not it was polled or
+    /// completed; a live receiver keeps it open.
+    #[test]
+    fn sender_sees_a_dropped_receiver() {
+        let (tx, rx) = oneshot::channel::<u8>();
+        assert!(!tx.is_closed(), "receiver alive");
+        drop(rx);
+        assert!(tx.is_closed(), "receiver gone");
+        let (tx, rx) = oneshot::channel::<u8>();
+        tx.complete(1).expect("first");
+        assert!(!tx.is_closed(), "completed, receiver alive");
+        drop(rx);
+        assert!(tx.is_closed(), "completed, receiver gone");
+        let (tx, rx) = oneshot::channel::<u8>();
+        let t = std::thread::spawn(move || drop(rx));
+        t.join().expect("receiver thread");
+        assert!(tx.is_closed(), "dropped on another thread");
     }
 
     #[test]
