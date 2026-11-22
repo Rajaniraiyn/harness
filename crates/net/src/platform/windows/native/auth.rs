@@ -158,6 +158,17 @@ impl Handshake {
         self.scheme
     }
 
+    /// A handshake in `scheme` that takes over `self`'s legs: the peer
+    /// switching schemes does not get a fresh leg budget.
+    ///
+    /// # Errors
+    /// As [`Self::new`].
+    pub(crate) fn switch(&self, scheme: Scheme, host: &str) -> Result<Self, NetError> {
+        let mut next = Self::new(scheme, host)?;
+        next.legs = self.legs;
+        Ok(next)
+    }
+
     /// The next leg, answering the peer's `input` token (empty: the first
     /// leg, or a bare challenge). `None` once the handshake is over: the
     /// peer refused our final token, or SSPI cannot continue.
@@ -194,14 +205,15 @@ impl Handshake {
                 null_mut(),
             )
         };
-        if matches!(s, SEC_I_COMPLETE_NEEDED | SEC_I_COMPLETE_AND_CONTINUE) {
-            // SAFETY: the context just produced `out_desc`.
-            unsafe { id::CompleteAuthToken(&raw const self.ctx, &raw const out_desc) };
-        }
+        // SAFETY: the context just produced `out_desc`.
+        let completed = !matches!(s, SEC_I_COMPLETE_NEEDED | SEC_I_COMPLETE_AND_CONTINUE)
+            || unsafe { id::CompleteAuthToken(&raw const self.ctx, &raw const out_desc) } == SEC_E_OK;
         // SAFETY: SSPI allocated the output via `ISC_REQ_ALLOCATE_MEMORY`.
         let token = unsafe { take_token(&outs[0]) };
         self.complete = matches!(s, SEC_E_OK | SEC_I_COMPLETE_NEEDED);
-        let ok = self.complete || matches!(s, SEC_I_CONTINUE_NEEDED | SEC_I_COMPLETE_AND_CONTINUE);
+        // A token whose completion failed is not one to send.
+        let ok = completed
+            && (self.complete || matches!(s, SEC_I_CONTINUE_NEEDED | SEC_I_COMPLETE_AND_CONTINUE));
         if !ok || token.is_empty() {
             return None;
         }
@@ -252,13 +264,19 @@ pub(crate) fn base64(b: &[u8]) -> String {
 
 /// Standard base64 (padding optional); `None` for anything else.
 pub(crate) fn unbase64(s: &[u8]) -> Option<Vec<u8>> {
-    let s = s
+    let body = s
         .strip_suffix(b"==")
         .or_else(|| s.strip_suffix(b"="))
         .unwrap_or(s);
-    let mut out = Vec::with_capacity(s.len() * 3 / 4);
+    // RFC 4648 §3.5: a last quantum of 2 or 3 symbols holds 1 or 2 bytes
+    // (never 1 symbol), and padding, when present, completes it to 4.
+    let (tail, pad) = (body.len() % 4, s.len() - body.len());
+    if tail == 1 || (pad > 0 && tail + pad != 4) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(body.len() * 3 / 4);
     let (mut acc, mut bits) = (0u32, 0);
-    for &c in s {
+    for &c in body {
         let v = B64.iter().position(|&x| x == c)? as u32;
         acc = (acc << 6) | v;
         bits += 6;
@@ -267,7 +285,8 @@ pub(crate) fn unbase64(s: &[u8]) -> Option<Vec<u8>> {
             out.push((acc >> bits) as u8);
         }
     }
-    Some(out)
+    // The last symbol's unused low bits are zero (canonical encoding).
+    (acc & ((1 << bits) - 1) == 0).then_some(out)
 }
 
 #[cfg(test)]
@@ -283,6 +302,17 @@ mod tests {
         assert_eq!(base64(b"hello"), "aGVsbG8=");
         assert_eq!(unbase64(b"aGVsbG8"), Some(b"hello".to_vec()), "unpadded");
         assert_eq!(unbase64(b"a*"), None);
+        for bad in [
+            &b"a"[..],      // one symbol holds no byte
+            b"aGVsbG8==",  // padding past the quantum
+            b"aGVs=",      // padding after a full quantum
+            b"aGVsbG9=",   // nonzero unused bits
+            b"aGVsbA=",    // padding short of the quantum
+        ] {
+            assert_eq!(unbase64(bad), None, "{}", String::from_utf8_lossy(bad));
+        }
+        assert_eq!(unbase64(b""), Some(Vec::new()));
+        assert_eq!(unbase64(b"aGVsbA=="), Some(b"hell".to_vec()));
     }
 
     #[test]
@@ -304,6 +334,17 @@ mod tests {
             challenge(&h, &name),
             Some((Scheme::Negotiate, b"hi".to_vec()))
         );
+    }
+
+    /// A peer that switches schemes mid-handshake does not get a fresh
+    /// leg budget: the legs spent carry over.
+    #[test]
+    fn switching_schemes_keeps_the_leg_budget() {
+        let mut hs = Handshake::new(Scheme::Ntlm, "localhost").expect("credentials");
+        hs.legs = MAX_LEGS;
+        assert!(hs.step(b"x".to_vec()).is_none(), "spent");
+        let mut next = hs.switch(Scheme::Ntlm, "localhost").expect("credentials");
+        assert!(next.step(Vec::new()).is_none(), "still spent");
     }
 
     /// The first leg needs no peer: SSPI yields a token for the user.

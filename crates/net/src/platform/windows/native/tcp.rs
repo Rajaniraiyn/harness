@@ -247,8 +247,9 @@ unsafe fn from_sockaddr(sa: *const ws::SOCKADDR, len: usize) -> Option<SocketAdd
     if sa.is_null() || len < size_of::<ws::SOCKADDR_IN>() {
         return None;
     }
-    // SAFETY: caller contract; `sa_family` is the first field of every variant.
-    let family = unsafe { (*sa).sa_family };
+    // SAFETY: caller contract (readable, maybe unaligned); `sa_family`, an
+    // `ADDRESS_FAMILY` (u16), is the first field of every variant.
+    let family: ws::ADDRESS_FAMILY = unsafe { sa.cast::<ws::ADDRESS_FAMILY>().read_unaligned() };
     match family {
         ws::AF_INET => {
             // SAFETY: an AF_INET address of at least `sizeof(sockaddr_in)` bytes.
@@ -624,6 +625,14 @@ mod tests {
             // SAFETY: `sa` holds `len` bytes of a socket address.
             let back = unsafe { from_sockaddr((&raw const sa).cast(), len as usize) };
             assert_eq!(back, Some(a), "{s}");
+            // The same bytes at an odd address (the resolver's buffers
+            // promise no alignment): every field is read unaligned.
+            let mut odd = vec![0u8; 1 + len as usize];
+            // SAFETY: `sa` is `len` initialized bytes.
+            odd[1..].copy_from_slice(unsafe { std::slice::from_raw_parts((&raw const sa).cast::<u8>(), len as usize) });
+            // SAFETY: `odd[1..]` holds `len` bytes of a socket address.
+            let back = unsafe { from_sockaddr(odd[1..].as_ptr().cast(), len as usize) };
+            assert_eq!(back, Some(a), "{s}, unaligned");
         }
     }
 
