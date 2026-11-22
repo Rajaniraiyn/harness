@@ -2095,6 +2095,7 @@ impl PlatformClient {
         })?;
         common(&self.options, &easy, &req)?;
         let jar = Jar::of(&req);
+        let connect = req.timeouts.connect;
         drop(req);
         let (reply, rx) = oneshot::channel();
         handle.post(Cmd::WsConnect(Box::new(Ws {
@@ -2114,7 +2115,14 @@ impl PlatformClient {
             id,
             handle: &handle,
         };
-        let socket = rx.await;
+        // curl's connect timeout ends with the TCP / TLS connect, and a
+        // connect-only handle has no idle bound: a server that takes the
+        // upgrade request and never answers would hold it for good. The
+        // whole handshake runs under the connect budget (on expiry
+        // `pending` detaches the easy).
+        let Ok(socket) = rt::timeout(connect, rx).await else {
+            return Err(NetError::timeout(TimeoutPhase::Connect));
+        };
         std::mem::forget(pending);
         socket
     }
