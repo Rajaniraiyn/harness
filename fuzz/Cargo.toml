@@ -1,0 +1,37 @@
+# Coverage-guided fuzz targets (cargo-fuzz, nightly; Linux or macOS):
+#
+#   cargo +nightly fuzz run vt_decode -- -max_total_time=60
+#   cargo +nightly fuzz run git_index -- -max_total_time=60
+#
+# A workspace of its own: the main build, its lints and gates never see it.
+# The targets reach the parsers through `#[cfg(fuzzing)]` entry points that
+# cargo-fuzz enables.
+[package]
+name = "harness-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+find = { path = "../crates/find" }
+input = { path = "../crates/input" }
+
+[[bin]]
+name = "vt_decode"
+path = "fuzz_targets/vt_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "git_index"
+path = "fuzz_targets/git_index.rs"
+test = false
+doc = false
+bench = false

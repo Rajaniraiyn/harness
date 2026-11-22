@@ -53,6 +53,35 @@ mod paint;
 mod platform;
 mod vt;
 
+/// Entry points for the fuzz targets (`fuzz/`, built by cargo-fuzz).
+#[cfg(fuzzing)]
+#[doc(hidden)]
+pub mod fuzz {
+    use super::vt::{Decoded, Pending};
+
+    /// Decode `data` as terminal input arriving in reads whose sizes the
+    /// first byte picks, a deadline passing whenever a key stalls on one:
+    /// no input panics, and each key is decoded from bytes that are there.
+    pub fn decode(data: &[u8]) {
+        let Some((&seed, data)) = data.split_first() else {
+            return;
+        };
+        let later = std::time::Instant::now() + std::time::Duration::from_secs(3600);
+        let mut p = Pending::default();
+        let step = usize::from(seed % 64) + 1;
+        for chunk in data.chunks(step) {
+            p.extend(chunk);
+            loop {
+                match p.next_key() {
+                    Ok(Decoded::NeedMore) if p.deadline().is_some() => p.expire(later),
+                    Ok(Decoded::NeedMore) | Err(_) => break,
+                    Ok(other) => drop(std::hint::black_box(other)),
+                }
+            }
+        }
+    }
+}
+
 pub use bind::{Action, default_action};
 pub use editor::{Editor, Helper};
 pub use keys::{KeyCode, KeyEvent, Mods};

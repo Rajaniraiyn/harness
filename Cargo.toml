@@ -1,7 +1,8 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
-exclude = ["bench"]
+# Own workspaces: the benchmarks, and the fuzz targets (nightly cargo-fuzz).
+exclude = ["bench", "fuzz"]
 
 [workspace.package]
 version = "0.1.0"
@@ -14,7 +15,7 @@ rust-version = "1.100"
 # BeautifulRust lints (github.com/morganlinton/BeautifulRust/lints), adapted:
 # FFI-heavy crates keep `as` casts (reviewed at each call site).
 unsafe_op_in_unsafe_fn = "forbid"
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)", "cfg(miri)", "cfg(net_test_tls)"] }
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)", "cfg(miri)", "cfg(fuzzing)", "cfg(net_test_tls)"] }
 missing_debug_implementations = "warn"
 missing_docs = "warn"
 unreachable_pub = "warn"

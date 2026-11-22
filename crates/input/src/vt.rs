@@ -351,7 +351,7 @@ impl Pending {
     }
 
     /// Append bytes that arrived.
-    #[cfg(any(windows, test))]
+    #[cfg(any(windows, test, fuzzing))]
     pub(crate) fn extend(&mut self, bytes: &[u8]) {
         let dst = self.spare(bytes.len());
         dst.copy_from_slice(bytes);

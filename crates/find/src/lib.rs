@@ -26,6 +26,37 @@
 mod git;
 mod score;
 
+/// Entry points for the fuzz targets (`fuzz/`, built by cargo-fuzz).
+#[cfg(fuzzing)]
+#[doc(hidden)]
+pub mod fuzz {
+    use super::{Files, Index, git};
+
+    /// Parse `data` as a git index (SHA-1 and SHA-256 layouts); a listing
+    /// it accepts must index and search without panicking.
+    pub fn index(data: &[u8]) {
+        for sha_len in [20, 32] {
+            let mut paths = String::new();
+            if git::read_index(data, sha_len, "", &mut paths).is_none() {
+                continue;
+            }
+            let repo = git::Repo {
+                index: std::path::PathBuf::new(),
+                prefix: String::new(),
+                sha_len,
+            };
+            let mut files = Files::empty(Index(repo));
+            files.paths = paths;
+            files.index_entries();
+            for query in ["", "a", "src/", "é", "ab/c"] {
+                for hit in files.search(query, 8).marked() {
+                    std::hint::black_box(hit);
+                }
+            }
+        }
+    }
+}
+
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime};
 
