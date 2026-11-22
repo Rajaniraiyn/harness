@@ -2,9 +2,10 @@
 
 use std::{
     future::Future,
+    io,
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     pin::Pin,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
     task::{Context, Poll},
     thread,
 };
@@ -20,53 +21,91 @@ use crate::{Qos, sys};
 ///
 /// # Panics
 ///
-/// Polling resumes the job's panic, and panics when the OS could not run the job at all
-/// (a pool that refused the submission, a thread that could not start), or when polled
-/// again after it completed.
+/// Polling resumes the job's panic (also the pool dropping the job unrun, which surfaces
+/// as a panic instead of a hang), and panics when polled again after it completed.
 pub struct Work<R> {
     slot: Arc<Slot<R>>,
 }
 
 struct Slot<R> {
-    result: Mutex<Option<thread::Result<R>>>,
+    state: Mutex<State<R>>,
     waker: AtomicWaker,
+}
+
+enum State<R> {
+    Running,
+    Done(thread::Result<R>),
+    Taken,
+}
+
+/// Owned by the job: completes the slot, also when the pool drops the job unrun.
+struct Completer<R>(Arc<Slot<R>>);
+
+impl<R> Completer<R> {
+    fn finish(self, result: thread::Result<R>) {
+        self.0.finish(result);
+    }
+}
+
+impl<R> Drop for Completer<R> {
+    fn drop(&mut self) {
+        // A no-op after `finish`: only a job dropped unrun is still `Running` here.
+        self.0
+            .finish(Err(Box::new("rt::work: the OS dropped the job unrun")));
+    }
 }
 
 /// Runs `job` once on the OS's pool at `qos`: Windows Thread Pool work, the GCD global
 /// queue of that class, or (Linux / Android, where regular files have no async API
 /// without `io_uring`) one short-lived thread per job.
-pub fn work<R: Send + 'static>(qos: Qos, job: impl FnOnce() -> R + Send + 'static) -> Work<R> {
+///
+/// # Errors
+///
+/// The OS error when the pool refuses the job (Windows `TrySubmitThreadpoolCallback`,
+/// Linux thread creation).
+pub fn work<R: Send + 'static>(
+    qos: Qos,
+    job: impl FnOnce() -> R + Send + 'static,
+) -> io::Result<Work<R>> {
     let slot = Arc::new(Slot {
-        result: Mutex::new(None),
+        state: Mutex::new(State::Running),
         waker: AtomicWaker::new(),
     });
-    let done = Arc::clone(&slot);
-    let submitted = sys::submit(
+    let completer = Completer(Arc::clone(&slot));
+    sys::submit(
         qos,
         Box::new(move || {
             let result = catch_unwind(AssertUnwindSafe(job));
-            done.put(result);
+            completer.finish(result);
         }),
-    );
-    if let Err(error) = submitted {
-        slot.put(Err(Box::new(format!(
-            "rt::work: the OS could not run the job: {error}"
-        ))));
-    }
-    Work { slot }
+    )?;
+    Ok(Work { slot })
 }
 
 impl<R> Slot<R> {
-    fn put(&self, result: thread::Result<R>) {
-        *self.result.lock().unwrap_or_else(PoisonError::into_inner) = Some(result);
-        self.waker.wake();
+    fn lock(&self) -> MutexGuard<'_, State<R>> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn finish(&self, result: thread::Result<R>) {
+        let mut state = self.lock();
+        if matches!(*state, State::Running) {
+            *state = State::Done(result);
+            drop(state);
+            self.waker.wake();
+        }
     }
 
     fn take(&self) -> Option<thread::Result<R>> {
-        self.result
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take()
+        let mut state = self.lock();
+        match std::mem::replace(&mut *state, State::Taken) {
+            State::Done(result) => Some(result),
+            State::Running => {
+                *state = State::Running;
+                None
+            }
+            State::Taken => panic!("rt::Work polled after completion"),
+        }
     }
 }
 
@@ -74,16 +113,13 @@ impl<R> Future for Work<R> {
     type Output = R;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<R> {
-        let ready = self.slot.take().or_else(|| {
+        let done = self.slot.take().or_else(|| {
             self.slot.waker.register(cx.waker());
             self.slot.take()
         });
-        match ready {
+        match done {
             Some(Ok(value)) => Poll::Ready(value),
             Some(Err(panic)) => resume_unwind(panic),
-            None if Arc::strong_count(&self.slot) == 1 => {
-                panic!("rt::Work polled after completion")
-            }
             None => Poll::Pending,
         }
     }

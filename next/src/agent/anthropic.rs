@@ -6,9 +6,6 @@ use net::{Client, Url};
 
 use crate::agent::{BoxStream, Credentials, Delta, Error, ModelRequest, Provider, Text};
 
-/// The messages endpoint; a static invariant, so parsing it cannot fail.
-const ENDPOINT: &str = "https://api.anthropic.com/v1/messages";
-
 /// Streams model steps from the Anthropic Messages API: SSE events, thinking with its
 /// signature, tool use and prompt-cache usage.
 ///
@@ -20,7 +17,7 @@ const ENDPOINT: &str = "https://api.anthropic.com/v1/messages";
 pub struct Anthropic {
     client: Client,
     credentials: Credentials,
-    endpoint: Url,
+    base: Url,
     model: Text,
 }
 
@@ -28,18 +25,17 @@ impl Anthropic {
     /// The conventional environment variable holding the API key.
     pub const ENV_VAR: &'static str = "ANTHROPIC_API_KEY";
 
-    /// A provider for `model` that sends through `client` with keys from `credentials`.
-    ///
-    /// # Panics
-    ///
-    /// Never in practice: it parses a static URL, which is a compile-time invariant.
+    /// The public API's base URL; the Messages endpoint is `{base}/messages`.
+    pub const DEFAULT_BASE: &'static str = "https://api.anthropic.com/v1";
+
+    /// A provider for `model` that sends through `client` to the API under `base` (the public
+    /// [`Anthropic::DEFAULT_BASE`], or a gateway or proxy) with keys from `credentials`.
     #[must_use]
-    pub fn new(client: Client, credentials: Credentials, model: &str) -> Self {
-        let endpoint = Url::try_from(ENDPOINT).expect("the static endpoint URL is valid");
+    pub fn new(client: Client, base: Url, credentials: Credentials, model: &str) -> Self {
         Self {
             client,
             credentials,
-            endpoint,
+            base,
             model: Text::from(model.to_owned()),
         }
     }
@@ -48,7 +44,7 @@ impl Anthropic {
 impl fmt::Debug for Anthropic {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Anthropic")
-            .field("endpoint", &self.endpoint)
+            .field("base", &self.base)
             .field("model", &self.model)
             .finish_non_exhaustive()
     }

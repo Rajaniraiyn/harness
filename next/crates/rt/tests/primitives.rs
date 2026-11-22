@@ -51,10 +51,15 @@ fn sleep_reset_moves_the_deadline() {
 #[test]
 fn work_returns_and_resumes_panics() {
     rt::block_on(async {
-        assert_eq!(rt::work(rt::Qos::Background, || 6 * 7).await, 42);
+        assert_eq!(
+            rt::work(rt::Qos::Background, || 6 * 7)
+                .expect("submit")
+                .await,
+            42
+        );
     });
     let panicked = std::panic::catch_unwind(|| {
-        rt::block_on(rt::work(rt::Qos::Default, || panic!("job panic")));
+        rt::block_on(rt::work(rt::Qos::Default, || panic!("job panic")).expect("submit"));
     });
     assert!(panicked.is_err(), "a job's panic resumes on poll");
 }
@@ -74,9 +79,9 @@ fn ready_fires_on_a_pipe() {
             writer.write_all(b"x").expect("write");
             writer
         });
-        poll_fn(|cx| ready.poll_ready(cx)).await;
+        poll_fn(|cx| ready.poll_ready(cx)).await.expect("armed");
         let mut byte = [0];
-        assert_eq!(ready.get_mut().read(&mut byte).expect("read"), 1);
+        assert_eq!(ready.get().read(&mut byte).expect("read"), 1);
         drop(writer.join().expect("writer"));
     });
 }
@@ -94,7 +99,7 @@ fn ready_fires_on_an_event() {
     // SAFETY: `raw` is a fresh handle we own.
     let event = unsafe { OwnedHandle::from_raw_handle(raw) };
     let signal = event.try_clone().expect("duplicate handle");
-    let ready = rt::Ready::new(event, rt::Interest::Read, rt::Qos::Interactive).expect("ready");
+    let mut ready = rt::Ready::new(event, rt::Interest::Read, rt::Qos::Interactive).expect("ready");
     testkit::block_on(async {
         let setter = std::thread::spawn(move || {
             std::thread::sleep(SHORT);
@@ -102,7 +107,86 @@ fn ready_fires_on_an_event() {
             unsafe { SetEvent(std::os::windows::io::AsRawHandle::as_raw_handle(&signal)) };
             signal
         });
-        poll_fn(|cx| ready.poll_ready(cx)).await;
+        poll_fn(|cx| ready.poll_ready(cx)).await.expect("armed");
         drop(setter.join().expect("setter"));
     });
+}
+
+/// A registration dropped inside its own callback (a waker dropping the last reference to
+/// its task does this) neither deadlocks nor frees state under the running callback.
+#[test]
+fn drop_inside_own_callback() {
+    use std::sync::{Arc, Mutex, mpsc};
+
+    let (obj, signal) = signalable();
+    let slot = Arc::new(Mutex::new(None));
+    let (done, finished) = mpsc::channel();
+    let inner = Arc::clone(&slot);
+    let wait = rt::Wait::new(obj, rt::Interest::Read, rt::Qos::Default, move || {
+        let own = inner.lock().expect("slot").take();
+        drop(own);
+        let _ = done.send(());
+    });
+    rt::block_on(async move {
+        let wait = wait.expect("wait");
+        wait.arm().expect("arm");
+        *slot.lock().expect("slot") = Some(wait);
+        signal();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while finished.try_recv().is_err() {
+            assert!(Instant::now() < deadline, "the callback never finished");
+            rt::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            slot.lock().expect("slot").is_none(),
+            "dropped inside its callback"
+        );
+    });
+}
+
+/// Concurrent roots share the driving: one waits on what the other produces.
+#[test]
+fn dependent_block_on_roots() {
+    let (obj, signal) = signalable();
+    let waiter = std::thread::spawn(move || {
+        rt::block_on(async move {
+            let mut ready =
+                rt::Ready::new(obj, rt::Interest::Read, rt::Qos::Default).expect("ready");
+            poll_fn(|cx| ready.poll_ready(cx)).await.expect("armed");
+        });
+    });
+    rt::block_on(async move {
+        rt::sleep(SHORT).await;
+        signal();
+    });
+    waiter.join().expect("the waiting root finished");
+}
+
+/// An object that becomes signaled / readable when the returned function runs.
+#[cfg(unix)]
+fn signalable() -> (std::io::PipeReader, impl FnOnce() + Send + 'static) {
+    use std::io::Write;
+
+    let (reader, mut writer) = std::io::pipe().expect("pipe");
+    (reader, move || writer.write_all(b"x").expect("write"))
+}
+
+#[cfg(windows)]
+fn signalable() -> (
+    std::os::windows::io::OwnedHandle,
+    impl FnOnce() + Send + 'static,
+) {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent};
+
+    // SAFETY: a manual-reset event, no name, no security attributes.
+    let raw = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+    assert!(!raw.is_null(), "CreateEventW");
+    // SAFETY: `raw` is a fresh handle we own.
+    let event = unsafe { OwnedHandle::from_raw_handle(raw) };
+    let setter = event.try_clone().expect("duplicate handle");
+    (event, move || {
+        // SAFETY: a live event handle.
+        unsafe { SetEvent(setter.as_raw_handle()) };
+    })
 }

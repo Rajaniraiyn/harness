@@ -25,6 +25,7 @@ impl Wake for Flag {
 }
 
 #[test]
+#[ignore = "needs a line on stdin: `(sleep 0.2; echo hi) | epoll_embedder --ignored`"]
 fn embedder_drives_ready_on_stdin() {
     let driver = rt::epoll::claim().expect("the first claim drives the set");
     assert!(
@@ -32,7 +33,7 @@ fn embedder_drives_ready_on_stdin() {
         "the set is claimed exactly once"
     );
 
-    let ready = rt::Ready::new(std::io::stdin(), rt::Interest::Read, rt::Qos::Interactive)
+    let mut ready = rt::Ready::new(std::io::stdin(), rt::Interest::Read, rt::Qos::Interactive)
         .expect("a claimed set accepts registrations");
     let flag = Arc::new(Flag(AtomicBool::new(false)));
     let waker = Waker::from(Arc::clone(&flag));
@@ -40,7 +41,11 @@ fn embedder_drives_ready_on_stdin() {
     let budget = NonZeroU32::new(64).expect("nonzero");
 
     // The embedder's loop: poll the future; wait for the driver fd; dispatch.
-    while ready.poll_ready(&mut cx).is_pending() {
+    while ready
+        .poll_ready(&mut cx)
+        .map(|r| r.expect("armed"))
+        .is_pending()
+    {
         let fd = driver.fd();
         let mut fds = [rustix::event::PollFd::new(
             &fd,

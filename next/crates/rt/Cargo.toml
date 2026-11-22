@@ -14,7 +14,6 @@ workspace = true
 atomic-waker = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
-bytes = { workspace = true } # iocp::Op buffers
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Security",

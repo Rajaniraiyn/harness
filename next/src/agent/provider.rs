@@ -46,6 +46,7 @@ pub enum Delta {
 /// It only borrows for the synchronous call to [`Provider::stream`]; the stream it returns
 /// owns everything it needs.
 #[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
 pub struct ModelRequest<'a> {
     /// The history to continue, including the pending input.
     pub conversation: &'a Conversation,
@@ -53,6 +54,23 @@ pub struct ModelRequest<'a> {
     pub tools: &'a [ToolSpec],
     /// Upper bound on the tokens the model may generate.
     pub max_tokens: NonZeroU32,
+}
+
+impl<'a> ModelRequest<'a> {
+    /// A request to continue `conversation` with `tools` on offer, generating at most
+    /// `max_tokens` tokens.
+    #[must_use]
+    pub fn new(
+        conversation: &'a Conversation,
+        tools: &'a [ToolSpec],
+        max_tokens: NonZeroU32,
+    ) -> Self {
+        Self {
+            conversation,
+            tools,
+            max_tokens,
+        }
+    }
 }
 
 /// Maps a [`ModelRequest`] to a stream of [`Delta`]s: any LLM, local or remote, HTTP or not.

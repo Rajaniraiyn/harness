@@ -272,7 +272,7 @@ impl Sys {
             if self.drain(out)? {
                 return Poll::Ready(Ok(()));
             }
-            ready!(self.ready.poll_ready(cx));
+            ready!(self.ready.poll_ready(cx))?;
         }
     }
 

@@ -22,14 +22,17 @@ impl RawJson {
         &self.0
     }
 
-    /// Wraps a literal, validating it in debug builds only.
+    /// Wraps a literal, validating it in every build.
     ///
     /// # Panics
     ///
-    /// In debug builds, if `s` is not exactly one valid JSON value.
+    /// If `s` is not exactly one valid JSON value.
     #[must_use]
     pub fn from_static(s: &'static str) -> Self {
-        debug_assert!(validate(s), "RawJson::from_static: invalid JSON literal");
+        assert!(
+            validate(s),
+            "RawJson::from_static: the literal is not exactly one valid JSON value"
+        );
         Self(Text::from_static(s))
     }
 }

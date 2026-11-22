@@ -2,8 +2,8 @@
 //!
 //! A [`Child`] owns its whole process tree. On Windows the child is placed in a
 //! job object with `KILL_ON_JOB_CLOSE`, so closing the job kills every descendant.
-//! On Unix the child leads its own process group, and [`Child::kill`] signals the
-//! group.
+//! On Unix the child leads its own process group, and [`Child::terminate`] and
+//! [`Child::kill`] signal the group.
 //!
 //! Output arrives as [`Pipe`] streams of [`Bytes`] chunks, read through each OS's
 //! own pipe facility. Exit is observed per OS, with no `SIGCHLD` handler and no
@@ -11,7 +11,7 @@
 //! Windows, a `DISPATCH_SOURCE_TYPE_PROC` source on Apple, and `pidfd_open` in the
 //! rt epoll set on Linux.
 //!
-//! Dropping a [`Child`] kills its tree; `Drop` never blocks.
+//! Dropping a [`Child`] kills its tree at once; `Drop` never blocks.
 #![expect(
     unused_variables,
     reason = "Phase 0: §C stubs; the work units fill the bodies"
@@ -119,6 +119,8 @@ impl Command {
 }
 
 /// What the child reads from its standard input.
+///
+/// U13 may add a streamed stdin.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum Stdin {
@@ -130,16 +132,22 @@ pub enum Stdin {
 
 /// A running child process and its piped output.
 ///
-/// Dropping a `Child` kills its tree. On Windows, closing the job kills every process
-/// in it (`KILL_ON_JOB_CLOSE`). On Unix the group gets `SIGTERM`, then `SIGKILL` two
-/// seconds later from an `rt::Timer`. The process is reaped in the background.
+/// Dropping a `Child` kills its tree immediately, then reaps the process detached; `Drop`
+/// never blocks. On Windows, closing the job kills every process in it
+/// (`KILL_ON_JOB_CLOSE`). On Unix the process group gets `SIGKILL`. There is no timer: a
+/// `KILL` timer only fires while something drives the OS loop, so a child that ignores
+/// `TERM` could outlive the CLI. A grace period is the caller's [`Child::terminate`] plus
+/// its own `rt::sleep`.
+///
+/// The pipes are `Option`s as in `std`: `take()` them to stream output while awaiting
+/// [`Child::wait`].
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct Child {
-    /// The child's standard output, as chunks in arrival order.
-    pub stdout: Pipe,
-    /// The child's standard error, as chunks in arrival order.
-    pub stderr: Pipe,
+    /// The child's standard output, as chunks in arrival order; `None` once taken.
+    pub stdout: Option<Pipe>,
+    /// The child's standard error, as chunks in arrival order; `None` once taken.
+    pub stderr: Option<Pipe>,
     // Handle or pidfd, and the job or process group.
 }
 
@@ -156,7 +164,8 @@ impl Child {
     /// Waits for the child to exit and returns its status.
     ///
     /// The future completes from the OS exit notification (§D.1), and no thread blocks on it.
-    /// It is written as an async block, so the stub has a concrete `Send` future type.
+    /// The exit status is cached, so a cancelled `wait` can be retried and a second `wait`
+    /// after exit returns the same status.
     ///
     /// # Panics
     ///
@@ -184,12 +193,32 @@ impl Child {
     /// # Panics
     ///
     /// Panics until U13 lands; the body is a stub.
-    pub fn kill(&mut self) -> io::Result<()> {
+    pub fn kill(&self) -> io::Result<()> {
         todo!("U13: TerminateJobObject / killpg")
     }
 
-    // U13: Drop. Windows closes the job (KILL_ON_JOB_CLOSE). Unix sends TERM to the
-    // group, then KILL after 2 s on an rt::Timer, then reaps detached. Not implemented yet.
+    /// Asks the whole process tree to exit, without waiting for it.
+    ///
+    /// Unix sends `SIGTERM` to the process group; Windows sends
+    /// `GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT)` to the child's group. The tree may ignore
+    /// the request; follow it with [`Child::kill`] after a grace period of the caller's own
+    /// (`rt::sleep`).
+    ///
+    /// # Errors
+    ///
+    /// Returns the OS error when the group cannot be signalled.
+    ///
+    /// # Panics
+    ///
+    /// Panics until U13 lands; the body is a stub.
+    pub fn terminate(&self) -> io::Result<()> {
+        todo!("U13: killpg(SIGTERM) / GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT)")
+    }
+
+    // U13: Drop. Kills the tree at once (Windows closes the job, KILL_ON_JOB_CLOSE; Unix
+    // sends SIGKILL to the process group), then reaps detached. No timer: a KILL timer only
+    // fires while something drives the OS loop, so a child ignoring TERM could outlive the
+    // CLI. Not implemented yet.
 }
 
 /// One of a child's output streams, yielded as byte chunks.

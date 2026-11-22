@@ -2,20 +2,14 @@
 //! `MockTransport` → `sse::events`, and an echo `Turn`, on an executor that is not rt's,
 //! with a thread census proving the library spawned nothing.
 
-use std::{future::poll_fn, pin::Pin};
-
 use harness::{
-    Stream,
     agent::{Agent, Conversation, Message, TurnEvent, echo::Echo},
     net::{
         Client, Config, Request, sse,
         testing::{MockTransport, Reply},
     },
+    next,
 };
-
-async fn next<S: Stream + Unpin>(stream: &mut S) -> Option<S::Item> {
-    poll_fn(|cx| Pin::new(&mut *stream).poll_next(cx)).await
-}
 
 /// One test in this binary, so the thread census sees only its own threads.
 #[test]

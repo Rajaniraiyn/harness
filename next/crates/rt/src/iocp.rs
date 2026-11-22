@@ -1,8 +1,13 @@
 //! Windows overlapped I/O on the Thread Pool's own completion port (`CreateThreadpoolIo`).
 //!
-//! The OS owns each [`Op`] (its `OVERLAPPED` and buffer) from [`Io::submit`] until the
-//! completion callback hands it back in a [`Completion`]. No drainer threads, no slab:
-//! the pool dispatches completions, and `Drop` fences callbacks.
+//! Each operation's state `T` (its buffers, a `WSAMSG`, a sockaddr, a control buffer, an
+//! id: whatever the call needs alive) is owned by the OS from [`Io::submit`] until the
+//! completion callback hands it back in a [`Completion`]. One allocation per operation,
+//! no drainer threads, no slab: the pool dispatches completions.
+//!
+//! Every `start` that returns `Ok` (`ERROR_IO_PENDING` or immediate success: rt never sets
+//! `FILE_SKIP_COMPLETION_PORT_ON_SUCCESS`) produces exactly one completion. Sockets work
+//! through a newtype whose `AsRawHandle` returns the `SOCKET` (a kernel handle for IOCP).
 
 use std::os::windows::io::AsRawHandle;
 
@@ -10,42 +15,29 @@ use windows_sys::Win32::System::IO::OVERLAPPED;
 
 use crate::Qos;
 
-/// Owns `handle` registered with the Thread Pool's completion port.
+/// Owns `handle` bound to the Thread Pool's completion port; `T` is one operation's state.
 ///
-/// `Drop` runs `CancelIoEx`, then `WaitForThreadpoolIoCallbacks(cancel)` (off-callback),
-/// then closes the handle: no completion can run after `Drop` returns.
-pub struct Io<H> {
+/// `Drop` runs `CancelIoEx`, then `WaitForThreadpoolIoCallbacks(FALSE)`, so every started
+/// operation completes (`ERROR_OPERATION_ABORTED` after the cancel) and returns its state
+/// before `CloseThreadpoolIo` and the handle close: no kernel write into freed memory.
+/// Inside an rt callback the fence is deferred to a Thread Pool work item.
+pub struct Io<H, T> {
     handle: H,
+    _state: std::marker::PhantomData<fn(T)>,
 }
 
-/// One overlapped operation: an id for the caller and the buffer the OS reads or writes.
+/// A finished operation: its state and the byte count or the OS error.
 #[derive(Debug)]
 #[non_exhaustive]
-pub struct Op {
-    /// The caller's tag, returned unchanged in the [`Completion`].
-    pub id: u64,
-    /// The buffer the OS owns until the completion.
-    pub buf: bytes::BytesMut,
-}
-
-impl Op {
-    /// An operation tagged `id` over `buf`.
-    pub fn new(id: u64, buf: bytes::BytesMut) -> Self {
-        Op { id, buf }
-    }
-}
-
-/// A finished [`Op`], handed back to the owner with the byte count or the OS error.
-#[derive(Debug)]
-#[non_exhaustive]
-pub struct Completion {
-    /// The operation, buffer included.
-    pub op: Op,
+pub struct Completion<T> {
+    /// The state passed to [`Io::submit`], returned unchanged (the kernel filled what the
+    /// call wrote; the owner sets lengths from `result`).
+    pub state: T,
     /// Bytes transferred, or the OS error (`ERROR_OPERATION_ABORTED` after a cancel).
     pub result: std::io::Result<usize>,
 }
 
-impl<H: AsRawHandle + Send + Sync + 'static> Io<H> {
+impl<H: AsRawHandle + Send + Sync + 'static, T: Send + 'static> Io<H, T> {
     /// Binds `handle` (opened with `FILE_FLAG_OVERLAPPED`) to the pool; `on_complete` runs
     /// on a pool thread at the priority of `qos` for every completion.
     ///
@@ -59,7 +51,7 @@ impl<H: AsRawHandle + Send + Sync + 'static> Io<H> {
     pub fn new(
         handle: H,
         qos: Qos,
-        on_complete: impl Fn(Completion) + Send + Sync + 'static,
+        on_complete: impl Fn(Completion<T>) + Send + Sync + 'static,
     ) -> std::io::Result<Self> {
         todo!("U1: CreateThreadpoolIo")
     }
@@ -69,32 +61,33 @@ impl<H: AsRawHandle + Send + Sync + 'static> Io<H> {
         &self.handle
     }
 
-    /// Starts one overlapped operation: `StartThreadpoolIo`, then `start`, then (when
-    /// `start` fails synchronously) `CancelThreadpoolIo` and the error.
+    /// Starts one overlapped operation: boxes `state` with its `OVERLAPPED`, calls
+    /// `StartThreadpoolIo`, then `start`; when `start` fails synchronously,
+    /// `CancelThreadpoolIo` and the error (the state is dropped).
     ///
     /// # Errors
     ///
-    /// The error `start` returned; `op` is dropped.
+    /// The error `start` returned.
     ///
     /// # Safety
     ///
     /// `start` issues exactly one overlapped call on `self.get()` with the given
-    /// `OVERLAPPED` and `op.buf`; neither is touched again until `on_complete` returns
-    /// them.
+    /// `OVERLAPPED`, pointing the kernel only into `state` (or memory that outlives the
+    /// completion); neither is touched again until `on_complete` returns them.
     #[expect(
         clippy::needless_pass_by_value,
         reason = "Phase 0 stub; its unit consumes the arguments"
     )]
     pub unsafe fn submit(
         &self,
-        op: Op,
-        start: impl FnOnce(*mut OVERLAPPED, &mut bytes::BytesMut) -> std::io::Result<()>,
+        state: T,
+        start: impl FnOnce(*mut OVERLAPPED, &mut T) -> std::io::Result<()>,
     ) -> std::io::Result<()> {
         todo!("U1: StartThreadpoolIo + start")
     }
 }
 
-impl<H: std::fmt::Debug> std::fmt::Debug for Io<H> {
+impl<H: std::fmt::Debug, T> std::fmt::Debug for Io<H, T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Io")
             .field("handle", &self.handle)

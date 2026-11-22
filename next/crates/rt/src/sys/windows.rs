@@ -1,7 +1,13 @@
 //! Windows: Thread Pool waits, timers and work. Phase 0 minimal; U1 adds the high-resolution
 //! timer, EcoQoS / HighQoS and the I/O completion path.
+//!
+//! Every Thread Pool object's context is its boxed callback. Dropping a registration off
+//! its callbacks stops it, fences in-flight callbacks (`WaitForThreadpool*Callbacks`) and
+//! frees the box. Dropping it *inside its own callback* (a waker that drops the last
+//! reference to its task) cannot fence itself: it stops the object at once and hands the
+//! fence and the free to a Thread Pool work item.
 
-use std::{ffi::c_void, io, os::windows::io::RawHandle, ptr, time::Instant};
+use std::{cell::Cell, ffi::c_void, io, os::windows::io::RawHandle, ptr, time::Instant};
 
 use windows_sys::Win32::{
     Foundation::FILETIME,
@@ -33,12 +39,17 @@ fn environment(qos: Qos) -> TP_CALLBACK_ENVIRON_V3 {
     }
 }
 
+thread_local! {
+    /// The context of the rt callback running on this pool thread, if any.
+    static CURRENT: Cell<*const c_void> = const { Cell::new(ptr::null()) };
+}
+
 /// The context pointer of a Thread Pool object: a thin pointer to its boxed callback.
 fn context(callback: &Callback) -> *mut c_void {
     ptr::from_ref(callback).cast_mut().cast()
 }
 
-/// Runs the callback behind `context`.
+/// Runs the callback behind `context`, marking it current so a drop inside it defers.
 ///
 /// # Safety
 ///
@@ -46,14 +57,83 @@ fn context(callback: &Callback) -> *mut c_void {
 unsafe fn run(context: *mut c_void) {
     // SAFETY: the caller guarantees `context` points at a live `Callback`.
     let callback = unsafe { &*context.cast::<Callback>() };
+    let outer = CURRENT.replace(context.cast_const());
     callback();
+    CURRENT.set(outer);
 }
+
+/// Whether this thread is inside the callback of the object whose context is `callback`.
+fn in_own_callback(callback: &Callback) -> bool {
+    CURRENT.get() == context(callback).cast_const()
+}
+
+/// The deferred half of a drop inside its own callback: fence, close, free.
+enum Teardown {
+    Wait(PTP_WAIT, Box<Callback>),
+    Timer(PTP_TIMER, Box<Callback>),
+}
+
+impl Teardown {
+    fn callback(&self) -> &Callback {
+        match self {
+            Teardown::Wait(_, callback) | Teardown::Timer(_, callback) => callback,
+        }
+    }
+
+    fn run(self) {
+        match self {
+            Teardown::Wait(wait, callback) => {
+                // SAFETY: `wait` is open and stopped; off its callbacks, the fence is legal.
+                unsafe { WaitForThreadpoolWaitCallbacks(wait, 1) };
+                // SAFETY: no callback can run any more; the wait is closed once.
+                unsafe { CloseThreadpoolWait(wait) };
+                drop(callback);
+            }
+            Teardown::Timer(timer, callback) => {
+                // SAFETY: as above, for the timer.
+                unsafe { WaitForThreadpoolTimerCallbacks(timer, 1) };
+                // SAFETY: as above.
+                unsafe { CloseThreadpoolTimer(timer) };
+                drop(callback);
+            }
+        }
+    }
+
+    /// Inside the object's own callback the fence would wait for itself: run it on a pool
+    /// work item instead. If the pool refuses the item, the object and its box leak; they
+    /// are never freed under a live callback.
+    fn defer(self) {
+        let mut deferred = Deferred(Some(self));
+        // On refusal `submit` drops the job, and `Deferred` leaks the teardown.
+        let _ = submit(
+            Qos::Default,
+            Box::new(move || {
+                if let Some(teardown) = deferred.0.take() {
+                    teardown.run();
+                }
+            }),
+        );
+    }
+}
+
+/// Runs its teardown on the pool; dropped unrun, it leaks the teardown instead of freeing
+/// a callback box that may still be executing.
+struct Deferred(Option<Teardown>);
+
+impl Drop for Deferred {
+    fn drop(&mut self) {
+        std::mem::forget(self.0.take());
+    }
+}
+
+// SAFETY: the Thread Pool handles are usable from any thread; the callback is Send + Sync.
+unsafe impl Send for Teardown {}
 
 /// A Thread Pool wait on one handle.
 pub(crate) struct WaitReg {
     wait: PTP_WAIT,
     handle: RawHandle,
-    _callback: Box<Callback>,
+    callback: Option<Box<Callback>>,
 }
 
 // SAFETY: the Thread Pool wait APIs are thread-safe; `handle` is owned by the `Wait`
@@ -68,7 +148,7 @@ unsafe extern "system" fn on_wait(
     _wait: PTP_WAIT,
     _result: u32,
 ) {
-    // SAFETY: `WaitReg` closes the wait (after fencing callbacks) before freeing the box.
+    // SAFETY: the box is freed only after the wait is stopped and its callbacks fenced.
     unsafe { run(context) }
 }
 
@@ -91,24 +171,33 @@ impl WaitReg {
         Ok(WaitReg {
             wait,
             handle,
-            _callback: callback,
+            callback: Some(callback),
         })
     }
 
-    pub(crate) fn arm(&self) {
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "one signature on every OS; epoll's re-arm can fail"
+    )]
+    pub(crate) fn arm(&self) -> io::Result<()> {
         // SAFETY: `wait` is open and `handle` is alive (owned by the enclosing `Wait`).
         unsafe { SetThreadpoolWait(self.wait, self.handle, ptr::null()) };
+        Ok(())
     }
 }
 
 impl Drop for WaitReg {
     fn drop(&mut self) {
-        // SAFETY: `wait` is open; a null handle stops waiting.
+        // SAFETY: `wait` is open; a null handle stops waiting, so the handle may close next.
         unsafe { SetThreadpoolWait(self.wait, ptr::null_mut(), ptr::null()) };
-        // SAFETY: as above; cancels a queued callback and waits for a running one.
-        unsafe { WaitForThreadpoolWaitCallbacks(self.wait, 1) };
-        // SAFETY: no callback can run any more; the wait is closed once.
-        unsafe { CloseThreadpoolWait(self.wait) };
+        if let Some(callback) = self.callback.take() {
+            let teardown = Teardown::Wait(self.wait, callback);
+            if in_own_callback(teardown.callback()) {
+                teardown.defer();
+            } else {
+                teardown.run();
+            }
+        }
     }
 }
 
@@ -116,7 +205,7 @@ impl Drop for WaitReg {
 pub(crate) struct TimerReg {
     timer: PTP_TIMER,
     qos: Qos,
-    _callback: Box<Callback>,
+    callback: Option<Box<Callback>>,
 }
 
 unsafe extern "system" fn on_timer(
@@ -124,7 +213,7 @@ unsafe extern "system" fn on_timer(
     context: *mut c_void,
     _timer: PTP_TIMER,
 ) {
-    // SAFETY: `TimerReg` closes the timer (after fencing callbacks) before freeing the box.
+    // SAFETY: the box is freed only after the timer is stopped and its callbacks fenced.
     unsafe { run(context) }
 }
 
@@ -141,7 +230,7 @@ impl TimerReg {
         Ok(TimerReg {
             timer,
             qos,
-            _callback: callback,
+            callback: Some(callback),
         })
     }
 
@@ -168,10 +257,14 @@ impl TimerReg {
 impl Drop for TimerReg {
     fn drop(&mut self) {
         self.cancel();
-        // SAFETY: `timer` is open; cancels a queued callback and waits for a running one.
-        unsafe { WaitForThreadpoolTimerCallbacks(self.timer, 1) };
-        // SAFETY: no callback can run any more; the timer is closed once.
-        unsafe { CloseThreadpoolTimer(self.timer) };
+        if let Some(callback) = self.callback.take() {
+            let teardown = Teardown::Timer(self.timer, callback);
+            if in_own_callback(teardown.callback()) {
+                teardown.defer();
+            } else {
+                teardown.run();
+            }
+        }
     }
 }
 

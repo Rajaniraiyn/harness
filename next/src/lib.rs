@@ -20,3 +20,11 @@ pub use futures_core::Stream;
 
 pub mod agent;
 pub mod proc;
+
+/// Awaits the next item of `stream`, or `None` once it has ended.
+///
+/// The one combinator an embedder needs to drive a [`Stream`] (a turn, SSE events, a pipe)
+/// without pulling in `futures-util`. The stream must be [`Unpin`]; pin others first.
+pub async fn next<S: Stream + Unpin + ?Sized>(stream: &mut S) -> Option<S::Item> {
+    std::future::poll_fn(|cx| std::pin::Pin::new(&mut *stream).poll_next(cx)).await
+}

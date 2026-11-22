@@ -50,7 +50,7 @@ pub struct CredentialRequest {
     pub model: Text,
 }
 
-type Lookup = dyn Fn(&CredentialRequest) -> BoxFuture<'static, Result<Secret, Error>> + Send + Sync;
+type Lookup = dyn Fn(CredentialRequest) -> BoxFuture<'static, Result<Secret, Error>> + Send + Sync;
 
 /// The pluggable credential seam: an async lookup closure, cheap to clone.
 ///
@@ -61,9 +61,12 @@ pub struct Credentials(Arc<Lookup>);
 
 impl Credentials {
     /// Wraps an async lookup closure.
+    ///
+    /// The closure takes the [`CredentialRequest`] by value, so the future it returns may own
+    /// it: `Credentials::new(|req| async move { /* uses req.model */ })`.
     pub fn new<F, Fut>(lookup: F) -> Self
     where
-        F: Fn(&CredentialRequest) -> Fut + Send + Sync + 'static,
+        F: Fn(CredentialRequest) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<Secret, Error>> + Send + 'static,
     {
         Self(Arc::new(move |request| Box::pin(lookup(request))))
@@ -99,7 +102,7 @@ impl Credentials {
     /// # Errors
     ///
     /// The returned future fails with whatever the lookup closure returns.
-    pub fn lookup(&self, request: &CredentialRequest) -> BoxFuture<'static, Result<Secret, Error>> {
+    pub fn lookup(&self, request: CredentialRequest) -> BoxFuture<'static, Result<Secret, Error>> {
         (self.0)(request)
     }
 }
@@ -141,29 +144,28 @@ mod tests {
         assert_eq!(format!("{secret:?}"), "Secret(<redacted>)");
         let creds = Credentials::fixed(secret);
         assert_eq!(format!("{creds:?}"), "Credentials(..)");
-        assert!(!format!("{:?}", ready(creds.lookup(&request()))).contains("hunter2"));
+        assert!(!format!("{:?}", ready(creds.lookup(request()))).contains("hunter2"));
     }
 
     #[test]
     fn fixed_and_new_lookups() {
         let fixed = Credentials::fixed(Secret::from(String::from("k1")));
         assert_eq!(
-            ready(fixed.lookup(&request())).expect("secret").expose(),
+            ready(fixed.lookup(request())).expect("secret").expose(),
             "k1"
         );
-        let custom = Credentials::new(|req| {
-            let out = Ok(Secret::new(format!("{}-key", req.provider)));
-            async move { out }
+        let custom = Credentials::new(|req| async move {
+            Ok(Secret::new(format!("{}-{}", req.provider, &*req.model)))
         });
         assert_eq!(
-            ready(Credentials::clone(&custom).lookup(&request()))
+            ready(Credentials::clone(&custom).lookup(request()))
                 .expect("secret")
                 .expose(),
-            "test-key"
+            "test-m"
         );
         let failing = Credentials::new(|_| async { Err(Error::Credentials("denied")) });
         assert!(matches!(
-            ready(failing.lookup(&request())),
+            ready(failing.lookup(request())),
             Err(Error::Credentials("denied"))
         ));
     }
@@ -172,7 +174,7 @@ mod tests {
     fn env_missing_is_an_error() {
         let creds = Credentials::env("HARNESS_AGENT_TEST_SURELY_UNSET_VAR");
         assert!(matches!(
-            ready(creds.lookup(&request())),
+            ready(creds.lookup(request())),
             Err(Error::Credentials("variable not set"))
         ));
     }

@@ -1,41 +1,46 @@
 //! Linux / Android: registrations in the one epoll set, timerfd timers, a thread per job,
-//! and `block_on` parked in `epoll_wait`. Phase 0 minimal; U2 adds the signal pipe, QoS
-//! knobs, timer slack and shared driving between concurrent `block_on` calls.
+//! and `block_on` parked on the set. Phase 0 minimal; U2 adds the signal pipe, QoS knobs
+//! and timer slack.
 
 use std::{
+    cell::Cell,
     future::Future,
     io,
     num::NonZeroU32,
     os::fd::{AsFd, BorrowedFd, RawFd},
     pin::pin,
     sync::{
-        Arc, Mutex, PoisonError,
+        Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
     task::{Context, Poll, Wake, Waker},
+    thread::{self, Thread},
     time::Instant,
 };
 
 use rustix::{
-    event::epoll::{self, EventData, EventFlags},
+    event::epoll::{self, EventFlags},
+    io::Errno,
     time::{Itimerspec, TimerfdClockId, TimerfdFlags, TimerfdTimerFlags, Timespec},
 };
 
 use super::Callback;
+use crate::{
+    Interest, Qos,
+    epoll::{Driver, Entry},
+};
 
 mod work;
-use crate::{Interest, Qos, epoll::Driver, epoll::Entry};
 pub(crate) use work::submit;
 
 pub(crate) type Raw = RawFd;
 
-/// A one-shot registration of one fd, added to the set on its first arm.
+/// A one-shot registration of one fd: added (disabled) at creation, enabled per arm.
 pub(crate) struct WaitReg {
     driver: &'static Driver,
     fd: RawFd,
     flags: EventFlags,
-    added: AtomicBool,
-    entry: Box<Entry>,
+    entry: Option<Box<Entry>>,
 }
 
 impl WaitReg {
@@ -49,22 +54,32 @@ impl WaitReg {
         let flags = match interest {
             Interest::Read => EventFlags::IN | EventFlags::RDHUP,
             Interest::Write => EventFlags::OUT,
+            Interest::ReadWrite => EventFlags::IN | EventFlags::RDHUP | EventFlags::OUT,
         } | EventFlags::ONESHOT;
-        let entry = Box::new(Entry {
-            on_event: callback,
-            timer: None,
-        });
-        Ok(WaitReg {
+        let reg = WaitReg {
             driver,
             fd,
             flags,
-            added: AtomicBool::new(false),
-            entry,
-        })
+            entry: Some(Entry::new(callback, None)),
+        };
+        // Disabled until the first arm; errors surface here, not as readiness.
+        match epoll::add(
+            driver.epoll(),
+            reg.source(),
+            reg.entry().data(),
+            EventFlags::ONESHOT,
+        ) {
+            Ok(()) => Ok(reg),
+            Err(Errno::PERM) => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "rt: epoll cannot poll this fd (a regular file? use rt::work)",
+            )),
+            Err(errno) => Err(errno.into()),
+        }
     }
 
-    fn data(&self) -> EventData {
-        EventData::new_u64(std::ptr::from_ref::<Entry>(&self.entry) as u64)
+    fn entry(&self) -> &Entry {
+        self.entry.as_deref().expect("the entry lives until drop")
     }
 
     fn source(&self) -> BorrowedFd<'_> {
@@ -73,34 +88,28 @@ impl WaitReg {
         unsafe { BorrowedFd::borrow_raw(self.fd) }
     }
 
-    pub(crate) fn arm(&self) {
-        let epoll = self.driver.epoll();
-        let result = if self.added.swap(true, Ordering::AcqRel) {
-            epoll::modify(epoll, self.source(), self.data(), self.flags)
-        } else {
-            epoll::add(epoll, self.source(), self.data(), self.flags)
-        };
-        // An fd the kernel cannot poll (a regular file) is always ready: report it so.
-        if result.is_err() {
-            (self.entry.on_event)();
-        }
+    pub(crate) fn arm(&self) -> io::Result<()> {
+        let entry = self.entry();
+        entry.armed.store(true, Ordering::Release);
+        epoll::modify(self.driver.epoll(), self.source(), entry.data(), self.flags)
+            .map_err(Into::into)
     }
 }
 
 impl Drop for WaitReg {
     fn drop(&mut self) {
-        if *self.added.get_mut() {
-            // Never added, or already gone with its fd: nothing to remove.
-            let _ = epoll::delete(self.driver.epoll(), self.source());
+        // Already gone with its fd only if the owner closed it early: nothing to remove.
+        let _ = epoll::delete(self.driver.epoll(), self.source());
+        if let Some(entry) = self.entry.take() {
+            self.driver.retire(entry);
         }
-        drop(self.driver.lock());
     }
 }
 
 /// A timerfd, level-triggered in the set; `dispatch` drains it before the callback.
 pub(crate) struct TimerReg {
     driver: &'static Driver,
-    entry: Box<Entry>,
+    entry: Option<Box<Entry>>,
 }
 
 impl TimerReg {
@@ -110,25 +119,24 @@ impl TimerReg {
             TimerfdClockId::Monotonic,
             TimerfdFlags::CLOEXEC | TimerfdFlags::NONBLOCK,
         )?;
-        let entry = Box::new(Entry {
-            on_event: callback,
-            timer: Some(fd),
-        });
-        let reg = TimerReg { driver, entry };
-        epoll::add(driver.epoll(), reg.fd(), reg.data(), EventFlags::IN)?;
+        let reg = TimerReg {
+            driver,
+            entry: Some(Entry::new(callback, Some(fd))),
+        };
+        epoll::add(driver.epoll(), reg.fd(), reg.entry().data(), EventFlags::IN)?;
         Ok(reg)
     }
 
+    fn entry(&self) -> &Entry {
+        self.entry.as_deref().expect("the entry lives until drop")
+    }
+
     fn fd(&self) -> BorrowedFd<'_> {
-        self.entry
+        self.entry()
             .timer
             .as_ref()
             .map(AsFd::as_fd)
             .expect("a timer entry owns its timerfd")
-    }
-
-    fn data(&self) -> EventData {
-        EventData::new_u64(std::ptr::from_ref::<Entry>(&self.entry) as u64)
     }
 
     fn arm(&self, value: Timespec) {
@@ -140,7 +148,7 @@ impl TimerReg {
             it_interval: zero,
             it_value: value,
         };
-        // Settime on a valid timerfd with a valid value cannot fail.
+        // Settime on a valid timerfd with a normalized value cannot fail.
         let _ = rustix::time::timerfd_settime(self.fd(), TimerfdTimerFlags::empty(), &spec);
     }
 
@@ -165,14 +173,19 @@ impl TimerReg {
 impl Drop for TimerReg {
     fn drop(&mut self) {
         let _ = epoll::delete(self.driver.epoll(), self.fd());
-        drop(self.driver.lock());
+        if let Some(entry) = self.entry.take() {
+            self.driver.retire(entry);
+        }
     }
 }
 
-/// Wakes a `block_on` thread blocked in `epoll_wait` (through the set's eventfd).
+/// One `block_on` thread's waker: a flag, an unpark, and (while this thread leads, parked
+/// in `poll` on the set) the set's eventfd.
 struct Signal {
     driver: &'static Driver,
+    thread: Thread,
     notified: AtomicBool,
+    leading: AtomicBool,
 }
 
 impl Wake for Signal {
@@ -181,44 +194,106 @@ impl Wake for Signal {
     }
 
     fn wake_by_ref(self: &Arc<Self>) {
-        if !self.notified.swap(true, Ordering::AcqRel) {
-            self.driver.wake();
+        // SeqCst pairs with `wait`'s store of `leading` then load of `notified`: one of the
+        // two sides always sees the other (no wake lost between "lead" and "poll").
+        if self.notified.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        if self.leading.load(Ordering::SeqCst) {
+            if thread::current().id() != self.thread.id() {
+                self.driver.wake();
+            }
+        } else {
+            self.thread.unpark();
         }
     }
 }
 
-/// Serializes `block_on` calls until U2 shares the driving.
-static DRIVING: Mutex<()> = Mutex::new(());
+/// Held by the one `block_on` thread that waits on the set and dispatches (the leader).
+static LEADER: Mutex<()> = Mutex::new(());
+/// `block_on` threads parked while another leads; the leader unparks them when it stops.
+static FOLLOWERS: Mutex<Vec<Thread>> = Mutex::new(Vec::new());
 
+thread_local! {
+    static IN_BLOCK_ON: Cell<bool> = const { Cell::new(false) };
+}
+
+fn followers() -> MutexGuard<'static, Vec<Thread>> {
+    FOLLOWERS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Clears the nesting flag on exit, also on unwind.
+struct Nested;
+
+impl Drop for Nested {
+    fn drop(&mut self) {
+        IN_BLOCK_ON.set(false);
+    }
+}
+
+/// Concurrent calls share the set leader / follower style: one leads (waits in `poll` on
+/// the set and dispatches every callback), the others park until woken or until the
+/// leader steps down, when one of them takes over.
 pub(crate) fn block_on<F: Future>(future: F) -> F::Output {
-    let driver = match crate::epoll::claim_for_block_on() {
-        Ok(Some(driver)) => driver,
+    assert!(
+        !IN_BLOCK_ON.replace(true),
+        "rt::block_on: nested block_on on one thread would deadlock"
+    );
+    let _nested = Nested;
+    let (driver, _active) = match crate::epoll::enter_block_on() {
+        Ok(Some(entered)) => entered,
         Ok(None) => panic!("rt::block_on: an embedder drives the epoll set (rt::epoll::claim)"),
         Err(error) => panic!("rt::block_on: {error}"),
     };
-    let _driving = DRIVING.lock().unwrap_or_else(PoisonError::into_inner);
     let mut future = pin!(future);
     let signal = Arc::new(Signal {
         driver,
+        thread: thread::current(),
         notified: AtomicBool::new(false),
+        leading: AtomicBool::new(false),
     });
     let waker = Waker::from(Arc::clone(&signal));
     let mut cx = Context::from_waker(&waker);
-    let budget = NonZeroU32::new(256).expect("256 is not zero");
-    let set = driver.fd();
     loop {
         signal.notified.store(false, Ordering::Release);
         if let Poll::Ready(output) = future.as_mut().poll(&mut cx) {
             return output;
         }
-        while !signal.notified.load(Ordering::Acquire) {
-            let mut fds = [rustix::event::PollFd::new(
-                &set,
-                rustix::event::PollFlags::IN,
-            )];
-            // EINTR only means "look again".
-            let _ = rustix::event::poll(&mut fds, None);
-            driver.dispatch(budget);
+        wait(&signal);
+    }
+}
+
+/// Returns once `signal` is notified: leading the set if nobody does, else parked.
+fn wait(signal: &Signal) {
+    let budget = const { NonZeroU32::new(256).expect("256 is not zero") };
+    while !signal.notified.load(Ordering::Acquire) {
+        // Listed before trying, so a leader stepping down in between still unparks us.
+        followers().push(thread::current());
+        let lead = LEADER.try_lock();
+        if let Ok(leading) = lead {
+            followers().retain(|t| t.id() != signal.thread.id());
+            signal.leading.store(true, Ordering::SeqCst);
+            let set = signal.driver.fd();
+            while !signal.notified.load(Ordering::SeqCst) {
+                let mut fds = [rustix::event::PollFd::new(
+                    &set,
+                    rustix::event::PollFlags::IN,
+                )];
+                // EINTR only means "look again".
+                let _ = rustix::event::poll(&mut fds, None);
+                signal.driver.dispatch(budget);
+            }
+            signal.leading.store(false, Ordering::SeqCst);
+            drop(leading);
+            for follower in followers().iter() {
+                follower.unpark();
+            }
+        } else {
+            drop(lead);
+            if !signal.notified.load(Ordering::Acquire) {
+                thread::park();
+            }
+            followers().retain(|t| t.id() != signal.thread.id());
         }
     }
 }

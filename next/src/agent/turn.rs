@@ -6,7 +6,7 @@ use std::{
     path::Path,
     pin::Pin,
     sync::Arc,
-    task::{Context, Poll},
+    task::{Context, Poll, Waker},
 };
 
 use futures_core::Stream;
@@ -84,6 +84,7 @@ impl Agent {
             conversation,
             committed,
             state: State::Requesting,
+            waker: None,
         }
     }
 }
@@ -161,6 +162,9 @@ pub struct Turn {
     /// Length of `conversation.messages` as of the last completed step.
     committed: usize,
     state: State,
+    /// The waker of the task that last polled the turn and got `Pending`; [`Turn::decide`]
+    /// wakes it.
+    waker: Option<Waker>,
 }
 
 enum State {
@@ -225,6 +229,10 @@ impl Step {
 impl Turn {
     /// Answers a [`TurnEvent::Approve`] for the call `id`.
     ///
+    /// A successful answer wakes the task that last polled the turn (the waker saved by
+    /// `poll_next` when it returned `Pending`), so an approval given from another task or a UI
+    /// callback cannot leave the turn stalled.
+    ///
     /// # Errors
     ///
     /// [`Stale`] if no call with that id is awaiting a decision (unknown, already decided, or
@@ -236,6 +244,14 @@ impl Turn {
     pub fn decide(&mut self, id: &CallId, decision: Decision) -> Result<(), Stale> {
         // Phase 0 turns never reach an approval state, so no id can be pending yet.
         Err(Stale)
+    }
+
+    /// Wakes the task that last polled the turn, if it is parked.
+    #[expect(dead_code, reason = "U14: decide wakes it")]
+    fn wake(&self) {
+        if let Some(waker) = &self.waker {
+            waker.wake_by_ref();
+        }
     }
 
     /// Cancels the turn and returns the history as of the last completed step.
@@ -266,11 +282,11 @@ impl Stream for Turn {
                 State::Requesting => {
                     let specs: Vec<ToolSpec> =
                         this.agent.tools.iter().map(|t| t.spec().clone()).collect();
-                    let stream = this.agent.provider.stream(ModelRequest {
-                        conversation: &this.conversation,
-                        tools: &specs,
-                        max_tokens: this.agent.max_tokens,
-                    });
+                    let stream = this.agent.provider.stream(ModelRequest::new(
+                        &this.conversation,
+                        &specs,
+                        this.agent.max_tokens,
+                    ));
                     this.state = State::Streaming {
                         stream,
                         step: Step::default(),
@@ -278,7 +294,13 @@ impl Stream for Turn {
                 }
                 State::Streaming { stream, step } => {
                     let delta = match stream.as_mut().poll_next(cx) {
-                        Poll::Pending => return Poll::Pending,
+                        Poll::Pending => {
+                            match &mut this.waker {
+                                Some(waker) => waker.clone_from(cx.waker()),
+                                slot @ None => *slot = Some(cx.waker().clone()),
+                            }
+                            return Poll::Pending;
+                        }
                         Poll::Ready(None) => {
                             this.state = State::Done;
                             return Poll::Ready(Some(Err(Error::Decode(

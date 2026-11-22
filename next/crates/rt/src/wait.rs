@@ -18,18 +18,21 @@ use crate::{Qos, sys};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[expect(
     clippy::exhaustive_enums,
-    reason = "readiness has exactly two directions"
+    reason = "readiness has exactly these directions"
 )]
 pub enum Interest {
     /// The object is readable (or, on Windows, signaled).
     Read,
     /// The object is writable.
     Write,
+    /// Either (one registration per fd: epoll cannot hold an fd twice).
+    ReadWrite,
 }
 
 /// An OS object a [`Wait`] can own: a waitable `HANDLE` on Windows, a pollable fd on Unix.
 ///
-/// Sealed: rt alone implements it, for
+/// Sealed, so the object's identity is stable for the registration's life (an arbitrary
+/// `AsFd` could return a different fd on each call). rt implements it for
 /// - Windows: [`OwnedHandle`](std::os::windows::io::OwnedHandle),
 ///   [`BorrowedHandle<'static>`](std::os::windows::io::BorrowedHandle),
 ///   [`Stdin`](std::io::Stdin) (the console input handle) and
@@ -88,8 +91,14 @@ wait_objects!(AsRawFd::as_raw_fd;
 /// Owns `obj` and calls `on_signal` (at most once per [`arm`](Wait::arm)) when the OS
 /// reports it signaled or ready.
 ///
-/// `Drop` unregisters before dropping `obj`, and waits for an in-flight callback, so no
-/// callback can see a closed object. Never drop a `Wait` from inside its own callback.
+/// `Drop` unregisters before dropping `obj` and fences in-flight callbacks, so no callback
+/// sees a closed object or freed state. Dropping is legal anywhere, inside an rt callback
+/// too (its own or another's): there the fence is deferred until the callback returns
+/// (the end of the epoll batch, or a Thread Pool work item).
+///
+/// There is no `get_mut`: replacing the object would close what the OS still waits on.
+/// Read and write through `&O` (std implements `Read` / `Write` for `&File`, `&TcpStream`,
+/// `&PipeReader`, ...), or take it back with [`into_inner`](Wait::into_inner).
 pub struct Wait<O> {
     // Field order is drop order: the registration goes first.
     reg: sys::WaitReg,
@@ -104,26 +113,27 @@ impl<O: WaitObject> Wait<O> {
     ///
     /// The OS error from registration. On Linux and Android,
     /// [`Unsupported`](io::ErrorKind::Unsupported) when nobody drives the epoll set
-    /// ([`epoll`](crate::epoll)).
+    /// ([`epoll`](crate::epoll)), or for an fd epoll cannot poll (a regular file: use
+    /// [`work`](crate::work)).
     pub fn new(
         obj: O,
         interest: Interest,
         qos: Qos,
         on_signal: impl Fn() + Send + Sync + 'static,
     ) -> io::Result<Self> {
-        let reg = sys::WaitReg::new(
-            sealed::Sealed::raw(&obj),
-            interest,
-            qos,
-            Box::new(on_signal),
-        )?;
+        let raw = sealed::Sealed::raw(&obj);
+        let reg = sys::WaitReg::new(raw, interest, qos, Box::new(on_signal))?;
         Ok(Wait { reg, obj })
     }
 
     /// Arms the one-shot wait: `on_signal` runs once, on an OS thread, when the object is
-    /// (or already was) signaled. Arming an armed wait is a no-op.
-    pub fn arm(&self) {
-        self.reg.arm();
+    /// (or already was) signaled. Arming an armed wait is a no-op. Never calls back inline.
+    ///
+    /// # Errors
+    ///
+    /// The OS error from re-arming (Linux / Android `EPOLL_CTL_MOD`); Windows cannot fail.
+    pub fn arm(&self) -> io::Result<()> {
+        self.reg.arm()
     }
 
     /// The owned object.
@@ -131,9 +141,11 @@ impl<O: WaitObject> Wait<O> {
         &self.obj
     }
 
-    /// The owned object, mutably (to read or write it after a signal).
-    pub fn get_mut(&mut self) -> &mut O {
-        &mut self.obj
+    /// Unregisters (fencing callbacks) and returns the object.
+    pub fn into_inner(self) -> O {
+        // The registration drops here (unregistering, fencing callbacks); `obj` moves out.
+        let Wait { reg: _, obj } = self;
+        obj
     }
 }
 
@@ -147,11 +159,14 @@ impl<O: std::fmt::Debug> std::fmt::Debug for Wait<O> {
 
 /// The future-shaped form most callers want: a [`Wait`] whose signal wakes a [`Waker`].
 ///
+/// One consumer: [`poll_ready`](Ready::poll_ready) takes `&mut self`, so two tasks cannot
+/// overwrite each other's waker.
+///
 /// [`Waker`]: std::task::Waker
 pub struct Ready<O> {
     wait: Wait<O>,
     shared: Arc<Shared>,
-    armed: AtomicBool,
+    armed: bool,
 }
 
 #[derive(Default)]
@@ -176,33 +191,40 @@ impl<O: WaitObject> Ready<O> {
         Ok(Ready {
             wait,
             shared,
-            armed: AtomicBool::new(false),
+            armed: false,
         })
     }
 
-    /// `Ready` once per arm; a `Pending` poll arms the wait. The waker is registered
+    /// `Ready(Ok)` once per arm; a `Pending` poll arms the wait. The waker is registered
     /// *before* arming and the signal rechecked after, so no wake is lost.
     ///
     /// After `Ready`, drain the object until it would block, then poll again.
-    pub fn poll_ready(&self, cx: &mut Context<'_>) -> Poll<()> {
+    ///
+    /// # Errors
+    ///
+    /// `Ready(Err)` when arming fails ([`Wait::arm`]).
+    pub fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         if self.take_signal() {
-            return Poll::Ready(());
+            return Poll::Ready(Ok(()));
         }
         self.shared.waker.register(cx.waker());
-        if !self.armed.swap(true, Ordering::AcqRel) {
-            self.wait.arm();
+        if !self.armed {
+            if let Err(error) = self.wait.arm() {
+                return Poll::Ready(Err(error));
+            }
+            self.armed = true;
         }
         if self.take_signal() {
-            Poll::Ready(())
+            Poll::Ready(Ok(()))
         } else {
             Poll::Pending
         }
     }
 
-    fn take_signal(&self) -> bool {
+    fn take_signal(&mut self) -> bool {
         let fired = self.shared.fired.swap(false, Ordering::AcqRel);
         if fired {
-            self.armed.store(false, Ordering::Release);
+            self.armed = false;
         }
         fired
     }
@@ -212,9 +234,9 @@ impl<O: WaitObject> Ready<O> {
         self.wait.get()
     }
 
-    /// The owned object, mutably.
-    pub fn get_mut(&mut self) -> &mut O {
-        self.wait.get_mut()
+    /// Unregisters (fencing callbacks) and returns the object.
+    pub fn into_inner(self) -> O {
+        self.wait.into_inner()
     }
 }
 

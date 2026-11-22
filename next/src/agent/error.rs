@@ -3,7 +3,7 @@
 use std::fmt;
 
 /// What went wrong in an agent operation. Never carries secrets.
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Error {
     /// The HTTP stack failed.

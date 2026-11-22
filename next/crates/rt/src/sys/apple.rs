@@ -24,7 +24,7 @@ impl WaitReg {
         todo!("U3: DISPATCH_SOURCE_TYPE_READ / WRITE")
     }
 
-    pub(crate) fn arm(&self) {
+    pub(crate) fn arm(&self) -> io::Result<()> {
         todo!("U3: dispatch_resume")
     }
 }

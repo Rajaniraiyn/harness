@@ -6,11 +6,27 @@ use crate::agent::{BoxStream, Bytes, RawJson, Text, ToolSpec};
 
 /// What a tool call runs against.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct ToolCx {
     /// The directory file and process tools are anchored to.
     pub workdir: Arc<Path>,
     /// The most output bytes a tool should keep in its [`ToolOutcome`].
     pub output_cap: NonZeroUsize,
+}
+
+impl ToolCx {
+    /// The default [`ToolCx::output_cap`]: 32 KiB.
+    pub const DEFAULT_OUTPUT_CAP: NonZeroUsize =
+        NonZeroUsize::new(32 * 1024).expect("32 KiB is not zero");
+
+    /// A context anchored to `workdir`, keeping at most `output_cap` output bytes.
+    #[must_use]
+    pub fn new(workdir: Arc<Path>, output_cap: NonZeroUsize) -> Self {
+        Self {
+            workdir,
+            output_cap,
+        }
+    }
 }
 
 /// One event of a running tool call.
