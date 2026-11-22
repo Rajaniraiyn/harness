@@ -224,6 +224,7 @@ mod tests {
     use super::oneshot::{self, Cancelled, checks};
 
     #[test]
+    #[cfg_attr(miri, ignore = "exhaustive model: minutes under Miri")]
     fn oneshot_all_sequences() {
         for mask in 0u32..(1 << 6) {
             let ops: Vec<bool> = (0..6).map(|i| mask >> i & 1 == 1).collect();

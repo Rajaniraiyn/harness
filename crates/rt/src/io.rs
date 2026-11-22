@@ -639,6 +639,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "exhaustive model: minutes under Miri")]
     fn bit_model_exhaustive() {
         // Every low nibble with ticks at zero, mid-range and at the wrap.
         let ticks = [0, 1, super::TICK - 1, super::TICK];

@@ -929,6 +929,7 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
 
     #[test]
+    #[cfg_attr(miri, ignore = "exhaustive model: minutes under Miri")]
     fn state_machine_sequences() {
         use state::{JOIN, SCHEDULED};
         // Exhaustive over all length-6 op sequences, with and without a JoinHandle.
