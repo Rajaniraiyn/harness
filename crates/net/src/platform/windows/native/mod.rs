@@ -267,12 +267,12 @@ impl Shared {
         } else {
             Alpn::Http1
         };
-        let open =
-            match cancellable(flow, poll_fn(|cx| self.pool.poll_get(origin, best, cx))).await? {
-                Lookup::H2(c) => return Ok(Link::H2(c)),
-                Lookup::Idle(c) => return Ok(Link::H1(c, true)),
-                Lookup::Open(o) => o,
-            };
+        let mut wait = pool::Wait::new(&self.pool, origin);
+        let open = match cancellable(flow, poll_fn(|cx| wait.poll(best, cx))).await? {
+            Lookup::H2(c) => return Ok(Link::H2(c)),
+            Lookup::Idle(c) => return Ok(Link::H1(c, true)),
+            Lookup::Open(o) => o,
+        };
         let mut conn = outline(self.connect(origin, req, flow, open.offer)).await?;
         conn.lease = Some(open.lease);
         if conn.alpn() == Alpn::H2 {
@@ -352,8 +352,10 @@ impl Shared {
         }
         let (scheme, token) = auth::challenge(headers, name)?;
         self.remember(peer, name, Some(scheme));
-        if hs.as_ref().is_none_or(|h| h.scheme() != scheme) {
-            *hs = Some(Handshake::new(scheme, &peer.host).ok()?);
+        match hs {
+            Some(h) if h.scheme() == scheme => {}
+            Some(h) => *hs = Some(h.switch(scheme, &peer.host).ok()?),
+            None => *hs = Some(Handshake::new(scheme, &peer.host).ok()?),
         }
         hs.as_mut()?.step(token)
     }

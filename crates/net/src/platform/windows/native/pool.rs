@@ -19,6 +19,7 @@
 //!
 //! [`ClientOptions::max_connections_per_host`]: crate::ClientOptions::max_connections_per_host
 
+use std::collections::VecDeque;
 use std::future::poll_fn;
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
@@ -71,14 +72,23 @@ struct Entry {
     h1_only: bool,
     /// Leases out: open connections, idle ones included.
     open: usize,
-    /// Requests waiting at the cap or for the h2 connection being opened.
+    /// Requests waiting for the h2 connection being opened (all go on
+    /// once it is decided).
     waiting: Waiters,
+    /// Requests waiting at the cap, first come first served: a freed slot
+    /// or a parked connection wakes one, not all (one of them could take
+    /// it); a woken one that goes away passes the turn on ([`Wait`]).
+    queue: VecDeque<Waker>,
 }
 
 impl Entry {
     /// Nothing open, parked, awaited or worth remembering.
     fn is_empty(&self) -> bool {
-        self.open == 0 && self.idle.is_empty() && self.h2.is_none() && self.waiting.is_empty()
+        self.open == 0
+            && self.idle.is_empty()
+            && self.h2.is_none()
+            && self.waiting.is_empty()
+            && self.queue.is_empty()
     }
 }
 
@@ -107,6 +117,7 @@ impl State {
                 h1_only: false,
                 open: 0,
                 waiting: Waiters::default(),
+                queue: VecDeque::new(),
             });
             self.origins.len() - 1
         };
@@ -175,7 +186,7 @@ impl Drop for Lease {
         let Some(pool) = self.pool.upgrade() else {
             return;
         };
-        let waiting = {
+        let (next, waiting) = {
             let mut s = pool.lock();
             let Some(e) = s.find(&self.origin) else {
                 return;
@@ -184,11 +195,48 @@ impl Drop for Lease {
             if matches!(&e.h2, Some(H2Slot::Ready(c)) if !c.is_open()) {
                 e.h2 = None;
             }
-            let w = e.waiting.take();
+            let w = (e.queue.pop_front(), e.waiting.take());
             s.prune();
             w
         };
+        // One slot: one request may take it.
+        if let Some(w) = next {
+            w.wake();
+        }
         waiting.wake();
+    }
+}
+
+/// A request's wait for a connection ([`Pool::poll_get`]): dropped while
+/// pending (cancelled), it leaves the queue and passes on a turn it was
+/// given and did not take, so no slot waits for a request that is gone.
+pub(crate) struct Wait<'a> {
+    pool: &'a Arc<Pool>,
+    origin: &'a Origin,
+    waker: Option<Waker>,
+}
+
+impl<'a> Wait<'a> {
+    pub(crate) fn new(pool: &'a Arc<Pool>, origin: &'a Origin) -> Self {
+        Self {
+            pool,
+            origin,
+            waker: None,
+        }
+    }
+
+    pub(crate) fn poll(&mut self, best: Alpn, cx: &Context<'_>) -> Poll<Lookup> {
+        let r = self.pool.poll_get(self.origin, best, cx);
+        self.waker = r.is_pending().then(|| cx.waker().clone());
+        r
+    }
+}
+
+impl Drop for Wait<'_> {
+    fn drop(&mut self) {
+        if let Some(w) = self.waker.take() {
+            self.pool.leave(self.origin, &w);
+        }
     }
 }
 
@@ -273,6 +321,7 @@ impl Pool {
     ) -> Poll<Lookup> {
         let (now, network) = (Instant::now(), crate::network::current());
         let mut dead = Vec::new();
+        let mut dialing = false;
         let got = {
             let mut s = self.lock();
             let e = s.entry(origin);
@@ -306,7 +355,7 @@ impl Pool {
                 Some(g) => Poll::Ready(g),
                 None if open < self.limit => {
                     e.open += 1;
-                    crate::platform::watch_network();
+                    dialing = true;
                     // Requests meanwhile wait for this dial's ALPN answer
                     // unless the origin is known to answer HTTP/1.1.
                     let claim = h2 && !e.speaks_h1;
@@ -327,13 +376,40 @@ impl Pool {
                     }))
                 }
                 None => {
-                    e.waiting.register(cx);
+                    if !e.queue.iter().any(|w| w.will_wake(cx.waker())) {
+                        e.queue.push_back(cx.waker().clone());
+                    }
                     Poll::Pending
                 }
             }
         };
         drop(dead); // sockets close (and leases release) outside the lock
+        if dialing {
+            // A pooled connection depends on the network: watch it (the
+            // first call registers OS notifications: not under the lock).
+            crate::platform::watch_network();
+        }
         got
+    }
+
+    /// A request waiting at `origin`'s cap went away: out of the queue, and
+    /// a turn it was given (it is no longer queued) goes to the next one.
+    fn leave(&self, origin: &Origin, waker: &Waker) {
+        let next = {
+            let mut s = self.lock();
+            let Some(e) = s.find(origin) else {
+                return;
+            };
+            let queued = e.queue.len();
+            e.queue.retain(|w| !w.will_wake(waker));
+            if e.queue.len() < queued {
+                return;
+            }
+            e.queue.pop_front()
+        };
+        if let Some(w) = next {
+            w.wake();
+        }
     }
 
     /// Park a reusable connection (closed instead if the network changed
@@ -362,7 +438,7 @@ impl Pool {
                     since: Instant::now(),
                 });
             }
-            let waiting = e.waiting.take();
+            let waiting = (e.queue.pop_front(), e.waiting.take());
             // The watcher's first scan registers everything parked.
             let spawn = watcher.is_none();
             if spawn {
@@ -371,7 +447,11 @@ impl Pool {
             (spawn, waiting)
         };
         drop(dead);
-        waiting.wake();
+        // One parked connection: one queued request may take it.
+        if let Some(w) = waiting.0 {
+            w.wake();
+        }
+        waiting.1.wake();
         if spawn {
             drop(rt::spawn(watch(Arc::downgrade(self))));
         }
@@ -511,6 +591,43 @@ mod tests {
         let second = open(get(&pool));
         assert!(second.claim.is_none(), "known HTTP/1.1: no waiting");
         assert!(open(get(&pool)).claim.is_none());
+    }
+
+    /// A waker that counts its wakes.
+    fn counter() -> (Arc<std::sync::atomic::AtomicUsize>, Waker) {
+        struct Count(Arc<std::sync::atomic::AtomicUsize>);
+        impl std::task::Wake for Count {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let n = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        (Arc::clone(&n), Waker::from(Arc::new(Count(n))))
+    }
+
+    /// At the cap, a freed slot wakes one waiter, first come first served
+    /// (not all of them); one that goes away after its turn came passes it
+    /// on, one that goes away before leaves the queue.
+    #[test]
+    fn a_freed_slot_wakes_one_waiter() {
+        let pool = Arc::new(Pool::new(NonZeroUsize::new(1)));
+        let slot = open(pool.poll_get(&origin(), Alpn::Http1, &Context::from_waker(Waker::noop())));
+        let o = origin();
+        let wakers: Vec<_> = (0..3).map(|_| counter()).collect();
+        let mut waits: Vec<_> = wakers.iter().map(|_| Wait::new(&pool, &o)).collect();
+        for (w, (_, waker)) in waits.iter_mut().zip(&wakers) {
+            assert!(w.poll(Alpn::Http1, &Context::from_waker(waker)).is_pending());
+        }
+        let woken = || wakers.iter().map(|(n, _)| n.load(std::sync::atomic::Ordering::SeqCst)).collect::<Vec<_>>();
+        drop(slot);
+        assert_eq!(woken(), [1, 0, 0], "the first one only");
+        // It goes away without taking the slot: the next one gets the turn.
+        drop(waits.remove(0));
+        assert_eq!(woken(), [1, 1, 0]);
+        // The last one leaves before its turn: nobody else is woken.
+        drop(waits.pop());
+        assert_eq!(woken(), [1, 1, 0]);
+        assert!(matches!(waits[0].poll(Alpn::Http1, &Context::from_waker(Waker::noop())), Poll::Ready(Lookup::Open(_))));
     }
 
     /// A failed first dial releases the waiters; the next one decides.
