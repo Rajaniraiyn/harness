@@ -98,6 +98,14 @@ pub(crate) enum Event {
     StreamsAvailable,
 }
 
+/// Queue `e` unless it repeats the last one (a receive batch's packets of
+/// one stream make one `Readable`, not one per frame).
+fn push_event(events: &mut Vec<Event>, e: Event) {
+    if events.last() != Some(&e) {
+        events.push(e);
+    }
+}
+
 /// Why the connection ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Closed {
@@ -1181,7 +1189,7 @@ impl Conn {
                     if let Some(r) = s.reset_send(id, code) {
                         self.control_pending.push(r);
                     }
-                    self.events.push(Event::Writable(id));
+                    push_event(&mut self.events, Event::Writable(id));
                     self.gc(id);
                 }
             }
@@ -1191,7 +1199,7 @@ impl Conn {
                     // One pass (what `queue_send` checks, per stream).
                     let established = self.state == State::Established;
                     for (&id, s) in &self.streams {
-                        self.events.push(Event::Writable(id));
+                        push_event(&mut self.events, Event::Writable(id));
                         if established && s.has_tx() && !self.send_queue.contains(&id) {
                             self.send_queue.push_back(id);
                         }
@@ -1204,14 +1212,14 @@ impl Conn {
                     && max > s.tx_max
                 {
                     s.tx_max = max;
-                    self.events.push(Event::Writable(id));
+                    push_event(&mut self.events, Event::Writable(id));
                     self.queue_send(id);
                 }
             }
             Frame::MaxStreams { bidi, max } => {
                 if bidi && max > self.peer_max_bidi {
                     self.peer_max_bidi = max;
-                    self.events.push(Event::StreamsAvailable);
+                    push_event(&mut self.events, Event::StreamsAvailable);
                 } else if !bidi && max > self.peer_max_uni {
                     self.peer_max_uni = max;
                 }
@@ -1332,7 +1340,7 @@ impl Conn {
             return Err(0x03);
         }
         self.credit(n);
-        self.events.push(Event::Readable(id));
+        push_event(&mut self.events, Event::Readable(id));
         self.gc(id);
         Ok(())
     }
@@ -1365,7 +1373,7 @@ impl Conn {
                             ..Default::default()
                         },
                     );
-                    self.events.push(Event::NewUni(sid));
+                    push_event(&mut self.events, Event::NewUni(sid));
                 }
                 self.peer_uni_opened = n + 1;
             }
@@ -1408,7 +1416,7 @@ impl Conn {
             self.credit(n);
             self.gc(id);
         } else {
-            self.events.push(Event::Readable(id));
+            push_event(&mut self.events, Event::Readable(id));
         }
         Ok(())
     }
@@ -1561,7 +1569,7 @@ impl Conn {
             s.tx.advance(n);
             s.tx_base = hi + 1;
             s.tx_acked.pop();
-            self.events.push(Event::Writable(id));
+            push_event(&mut self.events, Event::Writable(id));
         }
         if s.sent_all() {
             self.gc(id);
@@ -1829,7 +1837,7 @@ impl Conn {
                     self.peer = p;
                     self.idle_deadline = Some(now + self.idle_timeout());
                     self.state = State::Verifying;
-                    self.events.push(Event::HandshakeComplete);
+                    push_event(&mut self.events, Event::HandshakeComplete);
                 }
                 _ => self.fail(
                     Closed::Tls("invalid transport parameters".into()),

@@ -269,6 +269,10 @@ struct State {
     idle_since: Instant,
     /// The certificate check, while it runs.
     verify: Option<rt::JoinHandle<Result<(), NetError>>>,
+    /// Scratch kept across driver passes (no allocation per pass): the
+    /// connection's events, and the attached requests to resume or reset.
+    events: Vec<Event>,
+    flows: Vec<(u64, Option<u64>, bool)>,
     /// The driver's one timer. Here, not in the driver, so a requester
     /// whose inline send moved the connection's deadline earlier (a PTO
     /// for the packet it just sent) re-arms it without waking the driver.
@@ -334,6 +338,8 @@ impl H3Conn {
                 flush_again: false,
                 idle_since: now,
                 verify: None,
+                events: Vec::new(),
+                flows: Vec::new(),
                 timer: None,
             }),
             sock,
@@ -569,8 +575,10 @@ impl H3Conn {
 
     /// Act on the connection's events: streams' data, handshake, closure.
     fn process(&self, s: &mut State) {
-        let events: Vec<Event> = s.conn.events().collect();
-        for ev in events {
+        // The pass's events, in a buffer kept across passes.
+        let mut events = std::mem::take(&mut s.events);
+        events.extend(s.conn.events());
+        for ev in events.drain(..) {
             match ev {
                 Event::HandshakeComplete => match s.conn.tls().verify_job() {
                     Ok(None) => Self::verified(s, Ok(())),
@@ -585,6 +593,7 @@ impl H3Conn {
                 Event::Writable(_) => {}
             }
         }
+        s.events = events;
         if let Some(c) = s.conn.closed().cloned() {
             let err = match c {
                 Closed::Idle => NetError::timeout(TimeoutPhase::Idle),
@@ -993,31 +1002,34 @@ impl H3Conn {
         next
     }
 
-    /// Consumer flow: resume reading unpaused streams; reset cancelled ones.
+    /// Consumer flow: resume reading unpaused streams; reset cancelled
+    /// ones. The work list is a buffer kept across passes.
     fn check_flows(s: &mut State) {
-        let rids: Vec<(u64, Option<u64>, bool, bool)> = s
-            .reqs
-            .iter()
-            .filter(|(_, r)| matches!(r.sink, Sink::Attached { .. }))
-            .map(|(&k, r)| {
-                (
-                    k,
-                    r.stream,
-                    r.flow.cancelled.load(Ordering::Acquire),
-                    r.flow.paused.load(Ordering::Acquire),
-                )
-            })
-            .collect();
-        for (rid, stream, cancelled, paused) in rids {
+        let mut work = std::mem::take(&mut s.flows);
+        work.extend(
+            s.reqs
+                .iter()
+                .filter(|(_, r)| matches!(r.sink, Sink::Attached { .. }))
+                .filter_map(|(&rid, r)| {
+                    let id = r.stream;
+                    if r.flow.cancelled.load(Ordering::Acquire) {
+                        Some((rid, id, true))
+                    } else {
+                        (!r.flow.paused.load(Ordering::Acquire)).then_some((rid, id, false))
+                    }
+                }),
+        );
+        for (rid, stream, cancelled) in work.drain(..) {
             if cancelled {
                 if let Some(id) = stream {
                     s.conn.reset(id, H3_REQUEST_CANCELLED);
                 }
                 retire(s, rid);
-            } else if !paused && let Some(id) = stream {
+            } else if let Some(id) = stream {
                 Self::request_data(s, rid, id);
             }
         }
+        s.flows = work;
     }
 }
 
