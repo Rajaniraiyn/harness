@@ -116,6 +116,12 @@ impl Shared {
         flow: &Flow,
         offer: Alpn,
     ) -> Result<Conn, NetError> {
+        // A zero budget is spent before anything starts: fail at once, not
+        // only if the connect happens not to finish on its first poll (the
+        // timeout polls the connect before its timer).
+        if req.timeouts.connect.is_zero() {
+            return Err(NetError::timeout(TimeoutPhase::Connect));
+        }
         let connect = async {
             let (sock, proxy) = self.connect_route(origin, req).await?;
             if self.options.network_qos == qos::Qos::Background {
