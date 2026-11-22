@@ -1083,6 +1083,18 @@ fn exchange(
             Err(Unavailable::Error(e)) => return Err(e),
         }
     }
+    // `HttpURLConnection` applies an app-installed default handler by
+    // itself, at every hop: a cookie-off request would still send and store
+    // the app's cookies. Refused before anything is sent. (An app that
+    // installs one between this check and the connection is not caught:
+    // closing that window would mean swapping the process handler.)
+    if !req.use_cookies && !default_cookie_handler(env)?.is_null() {
+        return Err(NetError::Unsupported(
+            "android: cookies off on the HttpURLConnection fallback (HttpEngine missing, or a \
+             custom / disabled proxy) while the app installed a default CookieHandler, which \
+             that stack always applies",
+        ));
+    }
     open_connection(env, req, &options, network.as_ref(), jar.as_deref(), hooks)?;
     hooks.on_success();
     Ok(())
@@ -1251,18 +1263,22 @@ pub(crate) struct Jar {
     process_default: bool,
 }
 
+/// `CookieHandler.getDefault()`: the app's process-wide handler, or null.
+fn default_cookie_handler<'a>(env: &mut Env<'a>) -> Result<JObject<'a>, NetError> {
+    env.call_static_method(
+        jni_str!("java/net/CookieHandler"),
+        jni_str!("getDefault"),
+        jni_sig!(() -> java.net.CookieHandler),
+        &[],
+    )
+    .and_then(jni::JValueOwned::l)
+    .map_err(|e| jerr(env, e))
+}
+
 impl Jar {
     fn get(env: &mut Env<'_>) -> Result<Self, NetError> {
         static PRIVATE: Mutex<Option<Global<JObject<'static>>>> = Mutex::new(None);
-        let default = env
-            .call_static_method(
-                jni_str!("java/net/CookieHandler"),
-                jni_str!("getDefault"),
-                jni_sig!(() -> java.net.CookieHandler),
-                &[],
-            )
-            .and_then(jni::JValueOwned::l)
-            .map_err(|e| jerr(env, e))?;
+        let default = default_cookie_handler(env)?;
         if !default.is_null() {
             return Ok(Self {
                 handler: env.new_global_ref(&default)?,

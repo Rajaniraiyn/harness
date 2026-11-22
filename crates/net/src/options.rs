@@ -115,7 +115,10 @@ pub enum CookiePolicy {
     /// As the client: the jar when [`ClientOptions::use_cookies`] is on.
     #[default]
     Inherit,
-    /// No jar for this request: none sent, none stored.
+    /// No jar for this request: none sent, none stored. Where a stack
+    /// cannot keep that promise (Android's `HttpURLConnection` fallback
+    /// with an app-installed default `CookieHandler`) the request fails
+    /// with [`crate::NetError::Unsupported`] instead.
     Skip,
 }
 
