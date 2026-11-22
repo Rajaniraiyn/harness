@@ -206,13 +206,12 @@ might replace part of our resend path on WinHTTP.
 
 ## 6. Smaller deferred items
 
-- **Winsock inflate queue:** everything decoded from one compressed read enters
-  the body queue even while the consumer is paused, up to about 1,000× the read
-  size in the worst case. Fixing it means pausing decode mid-read in both the
-  h1 and h2 paths.
-- **h2 malformed response header:** a forbidden header fails the whole
-  connection (COMPRESSION_ERROR) rather than only that stream. Safe, but
-  heavier than needed.
+Done since (2026-11-22), no longer deferred: the Winsock decoder stops at
+the consumer's high water and holds the rest of a compressed read until it
+resumes (h1, h2 and h3; it could queue ~1,000x the read), and a malformed
+h2 response header resets only its stream (`PROTOCOL_ERROR`; a real HPACK
+error is still the connection's `COMPRESSION_ERROR`).
+
 - **Chromium //net ideas not yet done:**
   - PAC per-URL granularity and proxy-config invalidation;
   - SSE and read-buffer retention;
@@ -399,7 +398,8 @@ little better, 10 MB +30% and handshake +12% context switches); pacing
 (requests and ACKs stay inside the initial window; Fable agreed); 0-RTT:
 SChannel's QUIC mode exposes no early or resumption secret, so there is no
 safe way to it from here (MsQuic offers 0-RTT only on its OpenSSL build).
-UDP send offload is not done: only uploads would gain.
+UDP send offload was not done in this round (only uploads would gain); it
+came in the follow-up round (`bench/H3_RESULTS.md`, "Winsock follow-up round").
 
 The TLS handshake rate is SChannel's (quinn with rustls resumes with 0-RTT;
 SChannel's QUIC mode has no 0-RTT).
@@ -410,13 +410,15 @@ packet was lost (no PTO armed until the idle timeout). The timer now lives
 in the shared state and a requester pulls it in (`Sleep::reset` to an earlier
 deadline re-keys it and keeps the driver's waker): no driver wake per
 request. The bench server's h3 crate sends GOAWAY with the last *accepted*
-stream ID (an off-by-one); sent requests now wait for their answer or reset,
-and only those at or above the ID without an answer retry when the
-connection ends.
+stream ID (an off-by-one); sent requests now wait for their answer or reset.
+A request that was sent is replayed only with proof the server did not
+process it: no answer and a stream strictly above the GOAWAY ID, or an
+explicit `H3_REQUEST_REJECTED`. At the ID itself is not proof (it may be the
+last one accepted); a request never sent always may go again.
 
 **Known gaps, in order:** SChannel's ClientHello is refused by some Akamai
 edges (TCP serves them); DPLPMTUD tries one size (1452) and no search
-above it; no UDP send offload (uploads); no 0-RTT (SChannel); no migration
+above it; no 0-RTT (SChannel); no migration
 (one connected socket, zero-length connection ID); no ECN; we never
 initiate a key update (AES-GCM's 2^23-packet limit per phase is far beyond
 agent sessions); one connection per origin; ~132 KB of code at opt-level 3.
