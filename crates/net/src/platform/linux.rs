@@ -12,9 +12,12 @@
 //! below 7.83 not on a port or scheme change: CVE-2022-27776), and the
 //! proxy route is decided per hop.
 //!
-//! Floor: libcurl 7.68 (`curl_multi_poll` 7.66, `curl_multi_wakeup` 7.68);
-//! an older library is [`NetError::Unsupported`]. Newer features are gated
-//! by version in [`since`]; `WebSockets` also need a build with `ws`.
+//! Floor: libcurl 7.68 (`curl_multi_poll` 7.66, `curl_multi_wakeup` 7.68)
+//! built with asynchronous DNS (a synchronous lookup would block the
+//! reactor); a library that is not is skipped for the next candidate name,
+//! and [`NetError::Unsupported`] only when none qualifies. Newer features
+//! are gated by version in [`since`]; `WebSockets` also need a build with
+//! `ws`.
 
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{CStr, CString, c_char, c_int, c_long, c_short, c_uint, c_void};
@@ -142,6 +145,7 @@ const CURLINFO_PRETRANSFER_TIME_T: c_int = 0x60_0000 + 53;
 
 const CURL_GLOBAL_DEFAULT: c_long = 3;
 const CURL_VERSION_LIBZ: c_int = 1 << 3;
+const CURL_VERSION_ASYNCHDNS: c_int = 1 << 7;
 /// TLS to the proxy (`CURLPROXY_HTTPS`): curl ≥ 7.52 with a TLS backend that has it.
 const CURL_VERSION_HTTPS_PROXY: c_int = 1 << 21;
 const CURL_VERSION_BROTLI: c_int = 1 << 23;
@@ -347,52 +351,72 @@ fn curl() -> Result<&'static Api, NetError> {
     API.get_or_init(load_curl).as_ref().map_err(Clone::clone)
 }
 
+/// The first installed libcurl this backend can use: one that is missing
+/// is skipped, and so is one that opened but does not qualify
+/// ([`refusal`]), so a capable library behind an unusable first name still
+/// serves. `Unsupported` (naming each refusal) only when every library
+/// that opened was refused; an I/O error when none opened.
 fn load_curl() -> Result<Api, NetError> {
-    let mut last = None;
-    let mut syms = None;
+    let mut missing = None;
+    let mut refused = Vec::new();
     for name in ["libcurl.so.4", "libcurl-gnutls.so.4", "libcurl.so"] {
         // SAFETY: libcurl's initialisers are safe to run; the `Syms` fields
         // are the documented C signatures (curl.h, multi.h, websockets.h).
         match unsafe { Container::<Syms>::load(name) } {
-            Ok(s) => {
-                syms = Some(s);
-                break;
-            }
-            // Not there: try the next name. A library that opened but lacks
-            // a required symbol predates the floor.
-            Err(e @ dlopen2::Error::OpeningLibraryError(_)) => last = Some(e),
-            Err(e) => {
-                return Err(unsupported(format!(
-                    "libcurl {name}: {e} (need libcurl ≥ {})",
-                    CurlVersion(since::FLOOR)
-                )));
-            }
+            Ok(syms) => match qualify(syms) {
+                Ok(api) => return init(api),
+                Err(why) => refused.push(format!("{name}: {why}")),
+            },
+            Err(e @ dlopen2::Error::OpeningLibraryError(_)) => missing = Some(e),
+            // Opened, but a required symbol is missing: older than the floor.
+            Err(e) => refused.push(format!("{name}: {e}")),
         }
     }
-    let mut syms = syms.ok_or_else(|| {
-        NetError::io(format!(
+    if refused.is_empty() {
+        return Err(NetError::io(format!(
             "dlopen libcurl: {}",
-            last.map_or_else(String::new, |e| e.to_string())
-        ))
-    })?;
+            missing.map_or_else(String::new, |e| e.to_string())
+        )));
+    }
+    Err(unsupported(format!(
+        "no usable libcurl (need ≥ {} with asynchronous DNS): {}",
+        CurlVersion(since::FLOOR),
+        refused.join("; ")
+    )))
+}
 
-    // SAFETY: returns a pointer to static data or null; safe before global init.
+/// Why a libcurl of `version_num` with `features` cannot serve, if it
+/// cannot: below the floor, or a synchronous resolver. With `NOSIGNAL`
+/// (required in a threaded process) a synchronous lookup cannot time out
+/// and blocks the client's one reactor thread: every transfer, every
+/// cancellation and the connect deadline wait on it.
+fn refusal(version_num: u32, features: c_int) -> Option<String> {
+    if version_num < since::FLOOR {
+        return Some(format!(
+            "{} is below the floor (curl_multi_poll, curl_multi_wakeup)",
+            CurlVersion(version_num)
+        ));
+    }
+    (features & CURL_VERSION_ASYNCHDNS == 0)
+        .then(|| format!("{} resolves synchronously", CurlVersion(version_num)))
+}
+
+/// The [`Api`] of an opened library that passes [`refusal`] (not
+/// initialised yet).
+fn qualify(mut syms: Container<Syms>) -> Result<Api, String> {
+    // SAFETY: returns a pointer to static data or null. Not thread-safe
+    // before 7.84 against a concurrent `curl_global_init` elsewhere in the
+    // process, the same caveat as `init`'s.
     let info = unsafe { syms.version_info(0) };
     // SAFETY: non-null result points to libcurl's static version struct,
     // which has every age-0 field `VersionInfo` declares.
-    let Some(info) = (unsafe { info.as_ref() }) else {
-        return Err(NetError::Unsupported("libcurl reports no version"));
-    };
+    let info = unsafe { info.as_ref() }.ok_or("no version")?;
     let version_num = info.version_num;
-    let (poll, wakeup) = match (syms.multi_poll, syms.multi_wakeup) {
-        (Some(poll), Some(wakeup)) if version_num >= since::FLOOR => (poll, wakeup),
-        _ => {
-            return Err(unsupported(format!(
-                "libcurl {} is below the {} floor (curl_multi_poll, curl_multi_wakeup)",
-                CurlVersion(version_num),
-                CurlVersion(since::FLOOR)
-            )));
-        }
+    if let Some(why) = refusal(version_num, info.features) {
+        return Err(why);
+    }
+    let (Some(poll), Some(wakeup)) = (syms.multi_poll, syms.multi_wakeup) else {
+        return Err("no curl_multi_poll / curl_multi_wakeup".into());
     };
     // 7.86 – 8.10 builds without the experimental WebSocket option still
     // export `curl_ws_*` (stubs returning CURLE_NOT_BUILT_IN).
@@ -402,12 +426,6 @@ fn load_curl() -> Result<Api, NetError> {
         syms.ws_send = None;
         syms.ws_recv = None;
     }
-    // SAFETY: called exactly once (inside `OnceLock` init) before any other
-    // curl call that needs it.
-    let rc = unsafe { syms.global_init(CURL_GLOBAL_DEFAULT) };
-    if rc != CURLE_OK {
-        return Err(NetError::io(format!("curl_global_init failed ({rc})")));
-    }
     Ok(Api {
         version_num,
         features: info.features,
@@ -415,6 +433,22 @@ fn load_curl() -> Result<Api, NetError> {
         wakeup,
         syms,
     })
+}
+
+/// `curl_global_init` for the chosen library.
+fn init(api: Api) -> Result<Api, NetError> {
+    // SAFETY: called once per process (inside `curl`'s `OnceLock`), before
+    // any other curl call that needs it. The `OnceLock` serializes this
+    // crate's callers only: before 7.84 (no `CURL_VERSION_THREADSAFE`) the
+    // call is not thread-safe against another library in the process
+    // initialising libcurl at the same moment, libcurl's own contract for
+    // its embedder. Requiring 7.84 would drop Ubuntu 20.04, Debian 11 and
+    // RHEL 9 for a race this crate cannot cause.
+    let rc = unsafe { api.global_init(CURL_GLOBAL_DEFAULT) };
+    if rc != CURLE_OK {
+        return Err(NetError::io(format!("curl_global_init failed ({rc})")));
+    }
+    Ok(api)
 }
 
 /// [`NetError::Unsupported`] with a message built at load: `load_curl`
@@ -2591,6 +2625,18 @@ mod tests {
         let fresh = client.handle().unwrap();
         assert!(fresh.wake().is_some(), "a live reactor again");
         drop(listener);
+    }
+
+    /// A library below the floor or with a synchronous resolver is refused
+    /// (and the next candidate tried); one at the floor with asynchronous
+    /// DNS serves.
+    #[test]
+    fn candidate_refusals() {
+        let floor = since::FLOOR;
+        assert!(refusal(floor, CURL_VERSION_ASYNCHDNS).is_none());
+        assert!(refusal(floor - 1, CURL_VERSION_ASYNCHDNS).is_some());
+        let sync = refusal(0x08_0e_01, CURL_VERSION_LIBZ).expect("refused");
+        assert!(sync.contains("synchronously"), "{sync}");
     }
 
     #[test]
