@@ -57,10 +57,12 @@ pub(crate) trait Submit: Sized + Send + Sync + 'static {
     fn unpark(&self) {}
 }
 
-/// The queue and its consumers, guarded by the lane lock.
-#[derive(Debug, Default)]
-pub(crate) struct Queue {
-    tasks: RunQueue<Runnable>,
+/// The queue and its consumers, guarded by the lane lock. Its transitions
+/// are the methods below, shared with the model test.
+#[derive(Debug)]
+#[cfg_attr(test, derive(Clone, PartialEq, Eq, Hash))]
+pub(crate) struct Queue<T = Runnable> {
+    tasks: RunQueue<T>,
     /// Consumers submitted or unparked that have not reached the queue yet.
     starting: usize,
     /// Consumers submitted that have not retired.
@@ -74,17 +76,76 @@ pub(crate) struct Queue {
     closed: bool,
 }
 
-impl Queue {
+impl<T> Default for Queue<T> {
+    fn default() -> Self {
+        Self {
+            tasks: RunQueue::default(),
+            starting: 0,
+            live: 0,
+            parked: 0,
+            unparking: 0,
+            blocked: 0,
+            closed: false,
+        }
+    }
+}
+
+impl<T> Queue<T> {
     /// Consumers submitted that have not retired.
     #[cfg(all(test, any(target_os = "linux", target_os = "android")))]
     pub(crate) fn live(&self) -> usize {
         self.live
+    }
+
+    /// Whether the queue wants one more consumer of a `kind` lane capped at
+    /// `parallel` whose consumers yield after `yield_after`
+    /// ([`Submit::YIELD_AFTER`]): a parked one if any is left to unpark
+    /// (thread lanes), else a new one under the cap. Counts it.
+    fn claim(&mut self, kind: Kind, parallel: usize, yield_after: Option<Duration>) -> Claim {
+        if !self
+            .tasks
+            .wants_consumer(self.starting, self.live - self.parked - self.blocked, kind)
+        {
+            Claim::None
+        } else if yield_after.is_none() && self.unparking < self.parked {
+            self.unparking += 1;
+            self.starting += 1;
+            Claim::Unpark
+        } else if self.live - self.blocked < parallel {
+            self.starting += 1;
+            self.live += 1;
+            Claim::Submit
+        } else {
+            Claim::None
+        }
+    }
+
+    /// A consumer counted by [`claim`](Self::claim) did not start: see
+    /// [`LaneState::unstart`]. Returns the backlog left to no consumer.
+    #[cfg(any(target_os = "linux", target_os = "android", test))]
+    fn unstart(&mut self) -> Option<RunQueue<T>> {
+        self.starting -= 1;
+        self.live -= 1;
+        (self.live == self.blocked).then(|| std::mem::take(&mut self.tasks))
+    }
+
+    /// A parked thread consumer woke (unparked, timed out or spuriously),
+    /// back under the lock. An unpark claimed for a parked consumer is
+    /// consumed by whichever wakes first; one left over beyond the consumers
+    /// still parked found nobody to wake.
+    #[cfg(any(target_os = "linux", target_os = "android", test))]
+    fn unparked(&mut self) {
+        self.parked -= 1;
+        let unparking = self.unparking.saturating_sub(1).min(self.parked);
+        self.starting -= self.unparking - unparking;
+        self.unparking = unparking;
     }
 }
 
 /// What a claim decided; acted on after the lock is released.
 #[must_use]
 #[derive(Clone, Copy)]
+#[cfg_attr(test, derive(PartialEq, Eq, Hash, Debug))]
 enum Claim {
     None,
     Unpark,
@@ -151,30 +212,10 @@ impl LaneState {
         self.queue.lock().expect("rt: lane lock poisoned")
     }
 
-    /// Whether the queue wants one more consumer: a parked one if any is
-    /// left to unpark, else a new one under the cap. Counts it.
-    fn claim<S: Submit>(&self, q: &mut Queue) -> Claim {
-        if !q
-            .tasks
-            .wants_consumer(q.starting, q.live - q.parked - q.blocked, self.kind)
-        {
-            Claim::None
-        } else if S::YIELD_AFTER.is_none() && q.unparking < q.parked {
-            q.unparking += 1;
-            q.starting += 1;
-            Claim::Unpark
-        } else if q.live - q.blocked < self.parallel {
-            q.starting += 1;
-            q.live += 1;
-            Claim::Submit
-        } else {
-            Claim::None
-        }
-    }
-
     /// Claim the consumer the queue wants, if any, and start it outside the lock.
     fn ask<S: Submit>(lane: &Arc<S>, mut q: MutexGuard<'_, Queue>) {
-        let claim = lane.state().claim::<S>(&mut q);
+        let state = lane.state();
+        let claim = q.claim(state.kind, state.parallel, S::YIELD_AFTER);
         drop(q);
         match claim {
             Claim::None => {}
@@ -228,12 +269,7 @@ impl LaneState {
     /// that may never come. The lane stays open: the next push asks again.
     #[cfg(any(target_os = "linux", target_os = "android", test))]
     pub(crate) fn unstart(&self) {
-        let stranded = {
-            let mut q = self.lock();
-            q.starting -= 1;
-            q.live -= 1;
-            (q.live == q.blocked).then(|| std::mem::take(&mut q.tasks))
-        };
+        let stranded = self.lock().unstart();
         drop(stranded); // cancel outside the lock: task drops may re-enter `push`
     }
 
@@ -319,10 +355,7 @@ impl LaneState {
             q.parked += 1;
             let timed_out;
             (q, timed_out) = wait(q);
-            q.parked -= 1;
-            let unparking = q.unparking.saturating_sub(1).min(q.parked);
-            q.starting -= q.unparking - unparking;
-            q.unparking = unparking;
+            q.unparked();
             if timed_out && q.tasks.is_empty() {
                 break;
             }
@@ -493,6 +526,243 @@ mod tests {
             crate::run(spawn(&inner, async { 7 }))
         }));
         assert_eq!(v, 7, "the nested task ran while its parent blocked");
+    }
+
+    /// Where one modelled thread consumer is.
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+    enum At {
+        Gone,
+        /// Submitted, not yet at the queue.
+        Starting,
+        /// About to lock the queue for its next task.
+        Draining,
+        /// Popped `task`; starts or unparks what the pop claimed, then runs it.
+        Popped(Claim, u8),
+        Running(u8),
+        /// Its task blocked (counted): starts what that claimed, then waits.
+        Blocking(Claim),
+        Blocked,
+        /// Waiting on the condition variable; `notified` by an unpark.
+        Parked {
+            notified: bool,
+        },
+    }
+
+    /// One modelled lane: the real [`Queue`] transitions, its consumers, and
+    /// a producer pushing tasks `0..TASKS` (task 0 blocks its consumer until
+    /// the others ran: a parent waiting on its children).
+    #[derive(Clone, PartialEq, Eq, Hash, Debug)]
+    struct World {
+        q: Queue<u8>,
+        at: [At; 4],
+        pushed: u8,
+        /// The producer's claim, acted on after its push.
+        pending: Option<Claim>,
+        ran: u8,
+    }
+
+    const TASKS: u8 = 4;
+    const PARALLEL: usize = 2;
+
+    impl World {
+        fn count(&self, f: impl Fn(At) -> bool) -> usize {
+            self.at.iter().filter(|&&a| f(a)).count()
+        }
+
+        /// Start or unpark what `claim` asked for (an unpark wakes any one
+        /// waiting consumer, or none).
+        fn act(mut self, claim: Claim) -> Vec<Self> {
+            match claim {
+                Claim::None => vec![self],
+                Claim::Submit => {
+                    let free = self.at.iter().position(|&a| a == At::Gone);
+                    self.at[free.expect("model: more consumers than slots")] = At::Starting;
+                    vec![self]
+                }
+                Claim::Unpark => {
+                    let waiting = (0..4).filter(|&i| self.at[i] == At::Parked { notified: false });
+                    let woken: Vec<_> = waiting
+                        .map(|i| {
+                            let mut w = self.clone();
+                            w.at[i] = At::Parked { notified: true };
+                            w
+                        })
+                        .collect();
+                    if woken.is_empty() { vec![self] } else { woken }
+                }
+            }
+        }
+
+        /// Consumer `i` holds the lock at the top of its drain loop: pop a
+        /// task (and claim the next consumer, as `consume` asks), or park.
+        fn drain(mut self, i: usize) -> Self {
+            let popped = self.q.tasks.pop();
+            // The pop count only orders woken vs new tasks (every task here
+            // is new): left out of the state, or every spurious wake is new.
+            self.q.tasks.pops = 0;
+            self.at[i] = if let Some(t) = popped {
+                At::Popped(self.q.claim(Kind::Async, PARALLEL, None), t)
+            } else {
+                self.q.parked += 1;
+                At::Parked { notified: false }
+            };
+            self
+        }
+
+        fn moves(&self) -> Vec<Self> {
+            let mut next = Vec::new();
+            if let Some(claim) = self.pending {
+                let mut w = self.clone();
+                w.pending = None;
+                next.extend(w.act(claim));
+            } else if self.pushed < TASKS {
+                let mut w = self.clone();
+                w.q.tasks.push_all([w.pushed], Origin::Spawned);
+                w.pending = Some(w.q.claim(Kind::Async, PARALLEL, None));
+                w.pushed += 1;
+                next.push(w);
+            }
+            for i in 0..4 {
+                let mut w = self.clone();
+                match self.at[i] {
+                    At::Starting => {
+                        w.q.starting -= 1;
+                        next.push(w.drain(i));
+                    }
+                    At::Draining => next.push(w.drain(i)),
+                    At::Popped(claim, t) => {
+                        w.at[i] = At::Running(t);
+                        next.extend(w.act(claim));
+                    }
+                    At::Running(0) if self.ran < TASKS - 1 => {
+                        w.q.blocked += 1;
+                        w.at[i] = At::Blocking(w.q.claim(Kind::Async, PARALLEL, None));
+                        next.push(w);
+                    }
+                    At::Running(_) => {
+                        w.ran += 1;
+                        w.at[i] = At::Draining;
+                        next.push(w);
+                    }
+                    At::Blocking(claim) => {
+                        w.at[i] = At::Blocked;
+                        next.extend(w.act(claim));
+                    }
+                    At::Blocked if self.ran == TASKS - 1 => {
+                        w.q.blocked -= 1;
+                        w.at[i] = At::Running(0);
+                        next.push(w);
+                    }
+                    At::Gone | At::Blocked => {}
+                    At::Parked { notified } => {
+                        // Woken by the unpark, a timeout, or spuriously.
+                        let wakes = [(notified, false), (true, true), (true, false)];
+                        for (_, timed_out) in wakes.into_iter().filter(|w| w.0) {
+                            let mut w = self.clone();
+                            w.q.unparked();
+                            if timed_out && w.q.tasks.is_empty() {
+                                w.q.live -= 1;
+                                w.at[i] = At::Gone;
+                                next.push(w);
+                            } else {
+                                next.push(w.drain(i));
+                            }
+                        }
+                    }
+                }
+            }
+            next
+        }
+
+        fn check(&self) {
+            let q = &self.q;
+            // Claimed starts not yet acted on are already counted.
+            let submits = usize::from(self.pending == Some(Claim::Submit))
+                + self.count(|a| {
+                    matches!(
+                        a,
+                        At::Popped(Claim::Submit, _) | At::Blocking(Claim::Submit)
+                    )
+                });
+            assert!(q.unparking <= q.parked, "unparks for parked ones: {self:?}");
+            assert_eq!(
+                q.live,
+                self.count(|a| a != At::Gone) + submits,
+                "live: {self:?}"
+            );
+            assert_eq!(
+                q.parked,
+                self.count(|a| matches!(a, At::Parked { .. })),
+                "parked: {self:?}"
+            );
+            assert_eq!(
+                q.blocked,
+                self.count(|a| matches!(a, At::Blocking(_) | At::Blocked)),
+                "blocked: {self:?}"
+            );
+            assert_eq!(
+                q.starting,
+                self.count(|a| a == At::Starting) + q.unparking + submits,
+                "starting: {self:?}"
+            );
+            // Nothing left that moves without a timeout: then nothing may be
+            // queued (a task waiting for an idle timeout is a lost wakeup).
+            let busy = self.pending.is_some()
+                || self.pushed < TASKS
+                || self.at.iter().any(|&a| {
+                    !matches!(a, At::Gone | At::Blocked | At::Parked { notified: false })
+                });
+            if !busy {
+                assert!(q.tasks.is_empty(), "a task waits for a timeout: {self:?}");
+            }
+        }
+    }
+
+    /// Every interleaving of a thread lane capped at two consumers: a
+    /// producer, consumers that park, time out, wake spuriously and block
+    /// inside a task (whose stand-in must run its children). The counts
+    /// match the consumers at every step, no task ever waits for an idle
+    /// timeout, and every run ends with every task run and every count back
+    /// at zero.
+    #[test]
+    #[cfg_attr(miri, ignore = "exhaustive model: minutes under Miri")]
+    fn thread_lane_accounting_model() {
+        use std::collections::{HashSet, VecDeque};
+        let start = World {
+            q: Queue::default(),
+            at: [At::Gone; 4],
+            pushed: 0,
+            pending: None,
+            ran: 0,
+        };
+        let mut seen = HashSet::from([start.clone()]);
+        let mut todo = VecDeque::from([start]);
+        let mut ends = 0;
+        while let Some(w) = todo.pop_front() {
+            w.check();
+            let next = w.moves();
+            if next.is_empty() {
+                ends += 1;
+                assert_eq!(w.ran, TASKS, "every task ran: {w:?}");
+                assert_eq!(
+                    (
+                        w.q.starting,
+                        w.q.live,
+                        w.q.parked,
+                        w.q.unparking,
+                        w.q.blocked
+                    ),
+                    (0, 0, 0, 0, 0),
+                    "balanced: {w:?}"
+                );
+            }
+            for n in next {
+                if seen.insert(n.clone()) {
+                    todo.push_back(n);
+                }
+            }
+        }
+        assert!(ends > 0 && seen.len() > 1_000, "explored: {}", seen.len());
     }
 
     /// A lane whose consumers fail to start while `refuse` is set.

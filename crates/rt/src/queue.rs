@@ -66,6 +66,7 @@ pub(crate) const fn fair_share(len: usize, consumers: usize) -> usize {
 
 /// Two FIFOs: woken tasks, then new ones.
 #[derive(Debug)]
+#[cfg_attr(test, derive(Clone, PartialEq, Eq, Hash))]
 pub(crate) struct RunQueue<T> {
     woken: VecDeque<T>,
     fresh: VecDeque<T>,
