@@ -107,13 +107,15 @@ struct Mentions {
     loading: Option<(rt::Runtime, rt::JoinHandle<Option<find::Files>>)>,
 }
 
-/// Run `load` on a runtime of its own at background QoS: the user may never
-/// type `@`, and nothing waits for it.
-fn in_background(
-    load: impl FnOnce() -> Option<find::Files> + Send + 'static,
-) -> (rt::Runtime, rt::JoinHandle<Option<find::Files>>) {
+/// Load `index` (or first find the work tree's) on a runtime of its own at
+/// background QoS: the user may never type `@`, and nothing waits for it.
+/// One job for the first load and every reload, so one task instance.
+fn in_background(index: Option<find::Index>) -> (rt::Runtime, rt::JoinHandle<Option<find::Files>>) {
     let rt = rt::Builder::new().qos(qos::Qos::Background).build();
-    let job = rt.spawn_blocking(load);
+    let job = rt.spawn_blocking(move || {
+        let index = index.or_else(|| find::Index::discover(&std::env::current_dir().ok()?))?;
+        index.load()
+    });
     (rt, job)
 }
 
@@ -122,11 +124,7 @@ impl Mentions {
     fn load() -> Self {
         Self {
             files: None,
-            loading: Some(in_background(|| {
-                std::env::current_dir()
-                    .ok()
-                    .and_then(|dir| find::Files::open(&dir))
-            })),
+            loading: Some(in_background(None)),
         }
     }
 
@@ -137,8 +135,7 @@ impl Mentions {
             && let Some(files) = &self.files
             && files.is_stale()
         {
-            let index = files.index().clone();
-            self.loading = Some(in_background(move || index.load()));
+            self.loading = Some(in_background(Some(files.index().clone())));
         }
     }
 
