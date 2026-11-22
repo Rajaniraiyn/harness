@@ -464,20 +464,34 @@ impl Lease {
 
 impl Drop for Lease {
     fn drop(&mut self) {
-        drop(reclaim(self.0));
+        // SAFETY: not handed over (that forgets the lease): nothing else
+        // will reclaim this count.
+        drop(unsafe { reclaim(self.0) });
     }
 }
 
-fn session_ref(ptr: jlong) -> Option<&'static Session> {
-    // SAFETY: `ptr` came from `Lease::new` and keeps one strong count until
-    // the single terminal callback `reclaim`s it. HttpEngine serializes
-    // callbacks per UrlRequest, so no borrow outlives the reclaim.
+/// The session behind a callback's `ptr`, for that callback's duration.
+///
+/// # Safety
+/// `ptr` is 0 or a [`Lease`] handed over to the `UrlRequest` whose
+/// non-terminal callback this is: the lease's strong count lives until that
+/// request's single terminal callback ([`reclaim`]), and `HttpEngine`
+/// serializes one request's callbacks, so the borrow (which must not leave
+/// the callback) ends before the reclaim.
+unsafe fn session_ref<'a>(ptr: jlong) -> Option<&'a Session> {
+    // SAFETY: per the contract, a live strong count backs `ptr`.
     (ptr != 0).then(|| unsafe { &*(ptr as *const Session) })
 }
 
-fn reclaim(ptr: jlong) -> Option<Arc<Session>> {
-    // SAFETY: exactly one terminal callback (or the un-handed-over `Lease`)
-    // reclaims the strong count leaked by `Lease::new`.
+/// Take back the strong count a [`Lease`] leaked.
+///
+/// # Safety
+/// `ptr` is 0 or a lease's count not reclaimed yet; each count is reclaimed
+/// exactly once: by the request's terminal callback (`nOnSuccess` /
+/// `nOnFailure` / `nOnCanceled`) after [`Lease::hand_over`], else by the
+/// lease's own drop.
+unsafe fn reclaim(ptr: jlong) -> Option<Arc<Session>> {
+    // SAFETY: per the contract, this is the count's one reclaim.
     (ptr != 0).then(|| unsafe { Arc::from_raw(ptr as *const Session) })
 }
 
@@ -602,7 +616,8 @@ impl ShimCallbackNativeInterface for ShimCallbackAPI {
         protocol: JString<'l>,
         new_url: JString<'l>,
     ) -> Result<jboolean, Self::Error> {
-        let Some(s) = session_ref(ptr) else {
+        // SAFETY: a non-terminal callback of the request `ptr` was lent to.
+        let Some(s) = (unsafe { session_ref(ptr) }) else {
             return Ok(false);
         };
         let headers = match read_headers(env, &headers)? {
@@ -632,7 +647,8 @@ impl ShimCallbackNativeInterface for ShimCallbackAPI {
         headers: JObjectArray<'l, JString<'l>>,
         protocol: JString<'l>,
     ) -> Result<(), Self::Error> {
-        if let Some(s) = session_ref(ptr) {
+        // SAFETY: a non-terminal callback of the request `ptr` was lent to.
+        if let Some(s) = unsafe { session_ref(ptr) } {
             let headers = match read_headers(env, &headers)? {
                 Ok(headers) => headers,
                 Err(e) => {
@@ -661,7 +677,8 @@ impl ShimCallbackNativeInterface for ShimCallbackAPI {
         buf: JByteBuffer<'l>,
         len: jint,
     ) -> Result<jboolean, Self::Error> {
-        let Some(s) = session_ref(ptr) else {
+        // SAFETY: a non-terminal callback of the request `ptr` was lent to.
+        let Some(s) = (unsafe { session_ref(ptr) }) else {
             return Ok(false);
         };
         if len <= 0 {
@@ -677,7 +694,8 @@ impl ShimCallbackNativeInterface for ShimCallbackAPI {
     }
 
     fn nOnSuccess<'l>(_: &mut Env<'l>, _: JClass<'l>, ptr: jlong) -> Result<(), Self::Error> {
-        if let Some(s) = reclaim(ptr) {
+        // SAFETY: the request's terminal callback: the lease's one reclaim.
+        if let Some(s) = unsafe { reclaim(ptr) } {
             s.hooks.on_success();
         }
         Ok(())
@@ -690,7 +708,8 @@ impl ShimCallbackNativeInterface for ShimCallbackAPI {
         code: jint,
         message: JString<'l>,
     ) -> Result<(), Self::Error> {
-        if let Some(s) = reclaim(ptr) {
+        // SAFETY: the request's terminal callback: the lease's one reclaim.
+        if let Some(s) = unsafe { reclaim(ptr) } {
             let msg = opt_string(env, &message)
                 .ok()
                 .flatten()
@@ -701,7 +720,8 @@ impl ShimCallbackNativeInterface for ShimCallbackAPI {
     }
 
     fn nOnCanceled<'l>(env: &mut Env<'l>, _: JClass<'l>, ptr: jlong) -> Result<(), Self::Error> {
-        if let Some(s) = reclaim(ptr) {
+        // SAFETY: the request's terminal callback: the lease's one reclaim.
+        if let Some(s) = unsafe { reclaim(ptr) } {
             s.canceled(env);
         }
         Ok(())
@@ -830,7 +850,10 @@ pub(crate) enum Signal {
 }
 
 /// Post `signal` to the single JNI control thread. Reads the *current*
-/// pause level when it runs, so serial execution keeps Java in sync.
+/// pause level when it runs, so serial execution keeps Java in sync; for
+/// the same reason a transfer has at most one `Flow` queued (more would
+/// only repeat the level), which bounds the queue to two entries per
+/// transfer and keeps a cancel from waiting behind redundant flow work.
 pub(crate) fn signal(hooks: &Arc<TransferHooks>, signal: Signal) {
     type ControlTx = Sender<(Arc<TransferHooks>, Signal)>;
     static CONTROL: OnceLock<Option<ControlTx>> = OnceLock::new();
