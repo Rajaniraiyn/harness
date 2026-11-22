@@ -23,12 +23,28 @@ exe=""
 a=${1:-target/release/harness$exe}
 b=${2:-}
 
+# Non-empty sections of $1 as "name size", one per line. llvm-size -A ends
+# with a `Total` row, which is no section; a name seen again (Mach-O
+# segments can repeat one) gets `#2`, `#3`, ... so the delta pairs them up.
+sections() {
+  "$size" -A "$1" | awk '
+    NR > 2 && $1 != "Total" && $2 ~ /^[0-9]+$/ && $2 > 0 {
+      n[$1]++
+      print (n[$1] > 1 ? $1 "#" n[$1] : $1), $2
+    }'
+}
+
 report() {
   local f=$1
+  [ -f "$f" ] || { echo "no such binary: $f" >&2; exit 1; }
   echo "== $f: $(wc -c <"$f" | tr -d ' ') bytes"
-  # Sections: name and size (bytes), the ones worth tracking.
-  "$size" -A "$f" | awk 'NR > 2 && $2 > 0 { printf "  %-24s %9d\n", $1, $2 }'
-  case "$("$readobj" --file-headers "$f" | sed -n 's/^Format: //p')" in
+  local list
+  list=$(sections "$f")
+  [ -n "$list" ] || { echo "llvm-size found no sections in $f" >&2; exit 1; }
+  echo "$list" | awk '{ printf "  %-24s %9d\n", $1, $2 }'
+  local format
+  format=$("$readobj" --file-headers "$f" | sed -n 's/^Format: //p')
+  case "$format" in
     COFF*)
       # Startup imports vs delay-loaded ones (`Import {` / `DelayImport {` blocks).
       local imp
@@ -45,6 +61,9 @@ report() {
     Mach-O*)
       echo "  dylibs:   $("$readobj" --needed-libs "$f" | sed -n 's/^ *\(\/.*\)$/\1/p' | tr '\n' ' ')"
       ;;
+    *)
+      echo "  (no import summary for format '${format:-unknown}')"
+      ;;
   esac
 }
 
@@ -52,9 +71,7 @@ report "$a"
 if [ -n "$b" ]; then
   report "$b"
   echo "== delta ($a - $b)"
-  join -a1 -a2 -e0 -o 0,1.2,2.2 \
-    <("$size" -A "$a" | awk 'NR > 2 && $2 > 0 { print $1, $2 }' | sort) \
-    <("$size" -A "$b" | awk 'NR > 2 && $2 > 0 { print $1, $2 }' | sort) |
+  join -a1 -a2 -e0 -o 0,1.2,2.2 <(sections "$a" | sort) <(sections "$b" | sort) |
     awk '$2 != $3 { printf "  %-24s %+9d\n", $1, $2 - $3 }'
   echo "  file total               $(( $(wc -c <"$a") - $(wc -c <"$b") ))"
 fi
