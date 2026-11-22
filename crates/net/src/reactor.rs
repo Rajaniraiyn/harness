@@ -40,7 +40,14 @@
 //!   dropped) or the total deadline passes. The backend must abort the
 //!   transfer and release OS resources.
 //!
-//! Backpressure limits further reads once [`HIGH_WATER`] is reached.
+//! Backpressure limits further reads once [`HIGH_WATER`] is reached; how
+//! far past it a body can get is the backend's. `WinHTTP` sizes each read
+//! to the room left, so one read at most is in flight; curl's callback that
+//! fills the window is accepted and the next one paused (one callback's
+//! data over); Android's `HttpEngine` and Apple's delegate hear the level
+//! asynchronously (control thread, `suspend`), so data already requested
+//! still arrives; the Winsock stack's inflate queue is the known unbounded
+//! case (`docs/DECISIONS.md` §6).
 //!
 //! Both may run on **any** thread — the backend's own callback thread (pause
 //! from `push`) or the consumer's executor thread (resume from `poll_next`,
