@@ -44,7 +44,7 @@ use crate::platform::Prepared;
 use crate::policy;
 use crate::reactor::{BodyControl, ChunkSender, HeadInfo};
 use crate::response::Head;
-use crate::util::{has_token, lock};
+use crate::util::{Waiters, has_token, lock};
 use crate::windows::Autologon;
 
 /// Decimal Content-Length for the actual body, including zero for methods
@@ -107,7 +107,7 @@ pub(super) struct Shared {
     /// The QUIC credential (TLS 1.3 only, AES-GCM suites).
     quic_cred: OnceLock<Result<Arc<quic::Credential>, NetError>>,
     /// One HTTP/3 connection per origin.
-    h3: Mutex<crate::platform::windows::vecmap::VecMap<Origin, Arc<quic::H3Conn>>>,
+    h3: Mutex<crate::platform::windows::vecmap::VecMap<Origin, H3Slot>>,
     /// Peers that challenged with `Negotiate` / `NTLM` (newest last), and
     /// whether as a proxy: fresh connections to them answer up front, so a
     /// request body goes out once. `None`: a server that answered without
@@ -187,47 +187,60 @@ impl Shared {
     /// The origin's HTTP/3 connection, opened if needed, once usable within
     /// the QUIC handshake budget ([`quic_handshake_budget`]). An error
     /// means: use TCP.
+    ///
+    /// One dial per origin, outside the pool lock (the socket and the
+    /// `ClientHello` take `SChannel` a while; requests to other origins do not
+    /// wait for it): the first requester claims the slot, those arriving
+    /// meanwhile wait for it. The connection owns its handshake deadline (the
+    /// dialer's budget): a requester whose own budget ends first, or that goes
+    /// away, falls back alone and leaves the handshake to the others.
     async fn h3_link(
         &self,
         origin: &Origin,
         req: &Prepared,
         flow: &Flow,
     ) -> Result<Arc<quic::H3Conn>, NetError> {
-        let pooled = lock(&self.h3).get(origin).filter(|c| c.is_open()).cloned();
-        let conn = if let Some(c) = pooled {
-            c
-        } else {
+        let budget = quic_handshake_budget(req.timeouts.connect);
+        let conn = loop {
+            if let Some(c) = cancellable(flow, poll_fn(|cx| self.poll_h3(origin, cx))).await? {
+                break c;
+            }
             let addrs = cancellable(flow, tcp::resolve(&origin.host, origin.port)).await??;
             let addr = *addrs
                 .first()
                 .ok_or_else(|| NetError::Dns(format!("{}: no addresses", origin.host)))?;
-            let mut pool = lock(&self.h3);
-            if let Some(c) = pool.get(origin).filter(|c| c.is_open()) {
-                Arc::clone(c)
-            } else {
-                let c = quic::H3Conn::connect(Arc::clone(self.quic_cred()?), &origin.host, addr)?;
-                // Closed connections of other origins go too: the pool holds live ones.
-                pool.retain(|_, c| c.is_open());
-                pool.insert(origin.clone(), Arc::clone(&c));
-                c
+            if let Some(dial) = Dial::claim(self, origin) {
+                break dial.run(&origin.host, addr, Instant::now() + budget)?;
             }
         };
-        let budget = quic_handshake_budget(req.timeouts.connect);
         let ready = rt::timeout(budget, cancellable(flow, poll_fn(|cx| conn.poll_ready(cx)))).await;
-        let err = match ready {
-            Ok(Ok(Ok(()))) => return Ok(conn),
-            // Only this request's consumer left: the handshake is shared by
-            // every request waiting on it, so it goes on for them.
-            Ok(Err(e)) => return Err(e),
-            Ok(Ok(Err(e))) => e,
-            Err(_) => NetError::timeout(TimeoutPhase::Connect),
-        };
-        conn.abort();
-        let mut pool = lock(&self.h3);
-        if pool.get(origin).is_some_and(|c| Arc::ptr_eq(c, &conn)) {
-            pool.remove(origin);
+        match ready {
+            Ok(Ok(Ok(()))) => Ok(conn),
+            // This requester's own consumer or budget ended: the handshake
+            // goes on for the others waiting on it.
+            Ok(Err(e)) => Err(e),
+            Err(_) => Err(NetError::timeout(TimeoutPhase::Connect)),
+            Ok(Ok(Err(e))) => {
+                let mut pool = lock(&self.h3);
+                if matches!(pool.get(origin), Some(H3Slot::Open(c)) if Arc::ptr_eq(c, &conn)) {
+                    pool.remove(origin);
+                }
+                Err(e)
+            }
         }
-        Err(err)
+    }
+
+    /// The origin's open HTTP/3 connection (`Some`), none to wait for
+    /// (`None`: dial one), or `Pending` while another requester dials it.
+    fn poll_h3(&self, origin: &Origin, cx: &Context<'_>) -> Poll<Option<Arc<quic::H3Conn>>> {
+        match lock(&self.h3).get_mut(origin) {
+            Some(H3Slot::Open(c)) if c.is_open() => Poll::Ready(Some(Arc::clone(c))),
+            Some(H3Slot::Dialing(waiters)) => {
+                waiters.register(cx);
+                Poll::Pending
+            }
+            _ => Poll::Ready(None),
+        }
     }
 
     /// The origin's HTTP/3 connection (`req.h3`, while QUIC works), else
@@ -343,6 +356,75 @@ impl Shared {
             *hs = Some(Handshake::new(scheme, &peer.host).ok()?);
         }
         hs.as_mut()?.step(token)
+    }
+}
+
+/// An origin's HTTP/3 connection, or the requests waiting for its dial.
+enum H3Slot {
+    Dialing(Waiters),
+    Open(Arc<quic::H3Conn>),
+}
+
+impl std::fmt::Debug for H3Slot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Dialing(_) => f.write_str("Dialing"),
+            Self::Open(c) => c.fmt(f),
+        }
+    }
+}
+
+/// The claim on an origin's HTTP/3 dial. Dropped unpublished (the dial
+/// failed, or panicked), it frees the slot; either way the requesters
+/// waiting on it are woken.
+struct Dial<'a> {
+    shared: &'a Shared,
+    origin: &'a Origin,
+}
+
+impl<'a> Dial<'a> {
+    /// Claim the origin's dial; `None` if a connection or another dial got
+    /// there first.
+    fn claim(shared: &'a Shared, origin: &'a Origin) -> Option<Self> {
+        let mut pool = lock(&shared.h3);
+        if matches!(pool.get(origin), Some(H3Slot::Dialing(_)))
+            || matches!(pool.get(origin), Some(H3Slot::Open(c)) if c.is_open())
+        {
+            return None;
+        }
+        // Closed connections of other origins go too: the pool holds live ones.
+        pool.retain(|_, s| !matches!(s, H3Slot::Open(c) if !c.is_open()));
+        pool.insert(origin.clone(), H3Slot::Dialing(Waiters::default()));
+        Some(Self { shared, origin })
+    }
+
+    /// Open the connection (handshake due by `deadline`) and publish it.
+    fn run(self, host: &str, addr: std::net::SocketAddr, deadline: Instant) -> Result<Arc<quic::H3Conn>, NetError> {
+        let cred = Arc::clone(self.shared.quic_cred()?);
+        let conn = quic::H3Conn::connect(cred, host, addr, deadline)?;
+        self.publish(Some(H3Slot::Open(Arc::clone(&conn))));
+        Ok(conn)
+    }
+
+    fn publish(&self, slot: Option<H3Slot>) {
+        let mut pool = lock(&self.shared.h3);
+        let prev = match slot {
+            Some(s) => pool.insert(self.origin.clone(), s),
+            None => pool.remove(self.origin),
+        };
+        drop(pool);
+        if let Some(H3Slot::Dialing(waiters)) = prev {
+            waiters.wake();
+        }
+    }
+}
+
+impl Drop for Dial<'_> {
+    fn drop(&mut self) {
+        let dialing = matches!(lock(&self.shared.h3).get(self.origin), Some(H3Slot::Dialing(_)));
+        if dialing {
+            self.publish(None);
+        }
     }
 }
 
@@ -1122,6 +1204,27 @@ mod tests {
         assert!(proxy.is_some(), "proxy role");
     }
 
+    /// An HTTPS request to `port` attempting HTTP/3 within `connect`.
+    fn h3_request(port: u16, connect: Duration) -> crate::platform::Prepared {
+        let url = format!("https://127.0.0.1:{port}/");
+        crate::platform::Prepared {
+            method: http::Method::GET,
+            uri: url.parse().expect("uri"),
+            url,
+            headers: http::HeaderMap::new(),
+            body: None,
+            redirects: crate::Redirects::default(),
+            timeouts: crate::Timeouts {
+                connect: Some(connect),
+                ..Default::default()
+            }
+            .into(),
+            use_cookies: false,
+            decompress: false,
+            h3: true,
+        }
+    }
+
     /// A request that goes away while an HTTP/3 handshake is in progress
     /// leaves it to the other requests waiting on it: they keep waiting
     /// for the budget rather than failing (and falling back) at once.
@@ -1138,23 +1241,7 @@ mod tests {
         let port = hole.local_addr().expect("addr").port();
         let client = PlatformClient::new(Arc::default()).expect("client");
         let shared = &client.native.shared;
-        let url = format!("https://127.0.0.1:{port}/");
-        let req = crate::platform::Prepared {
-            method: http::Method::GET,
-            uri: url.parse().expect("uri"),
-            url,
-            headers: http::HeaderMap::new(),
-            body: None,
-            redirects: crate::Redirects::default(),
-            timeouts: crate::Timeouts {
-                connect: Some(Duration::from_millis(1600)),
-                ..Default::default()
-            }
-            .into(),
-            use_cookies: false,
-            decompress: false,
-            h3: true,
-        };
+        let req = h3_request(port, Duration::from_millis(1600));
         let origin = super::Origin::require(&req).expect("origin");
         let budget = super::quic_handshake_budget(req.timeouts.connect);
         let (a, b) = (super::Flow::default(), super::Flow::default());
@@ -1180,5 +1267,68 @@ mod tests {
             "the other waiter's own budget ends it: {r:?}"
         );
         assert!(at >= budget, "waited {at:?} of {budget:?}");
+    }
+
+    /// A requester whose budget is shorter than the dialer's falls back
+    /// alone when it runs out: the handshake goes on for the dialer.
+    #[test]
+    fn a_short_waiter_leaves_the_handshake_to_the_dialer() {
+        use std::sync::Arc;
+
+        use futures_util::future::join;
+
+        use crate::platform::windows::PlatformClient;
+        let hole = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
+        let port = hole.local_addr().expect("addr").port();
+        let client = PlatformClient::new(Arc::default()).expect("client");
+        let shared = &client.native.shared;
+        let (long, short) = (
+            h3_request(port, Duration::from_millis(1600)),
+            h3_request(port, Duration::from_millis(400)),
+        );
+        let origin = super::Origin::require(&long).expect("origin");
+        let budget = super::quic_handshake_budget(long.timeouts.connect);
+        let (a, b) = (super::Flow::default(), super::Flow::default());
+        let start = std::time::Instant::now();
+        let (dialer, waiter) = rt::run(async {
+            let dialer = async {
+                let r = shared.h3_link(&origin, &long, &a).await;
+                (r, start.elapsed())
+            };
+            let waiter = async {
+                rt::sleep(Duration::from_millis(10)).await;
+                let r = shared.h3_link(&origin, &short, &b).await;
+                (r, start.elapsed())
+            };
+            join(dialer, waiter).await
+        });
+        assert_eq!(waiter.0.err(), Some(crate::NetError::timeout(crate::TimeoutPhase::Connect)));
+        assert!(waiter.1 < budget, "the short waiter ended first: {:?}", waiter.1);
+        assert_eq!(dialer.0.err(), Some(crate::NetError::timeout(crate::TimeoutPhase::Connect)));
+        assert!(dialer.1 >= budget, "the dialer waited out its budget: {:?}", dialer.1);
+    }
+
+    /// The handshake deadline is the connection's: it fails by itself,
+    /// with nobody's timer running.
+    #[test]
+    fn the_connection_owns_its_handshake_deadline() {
+        use std::future::poll_fn;
+        use std::sync::Arc;
+
+        let hole = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
+        let addr = hole.local_addr().expect("addr");
+        let cred = Arc::new(super::quic::Credential::new(super::tls::Verify::Skip).expect("credential"));
+        let start = std::time::Instant::now();
+        let r = rt::run(async move {
+            let conn = super::quic::H3Conn::connect(cred, "localhost", addr, start + Duration::from_millis(300))
+                .expect("dial");
+            poll_fn(|cx| conn.poll_ready(cx)).await
+        });
+        assert_eq!(r, Err(crate::NetError::timeout(crate::TimeoutPhase::Connect)));
+        let took = start.elapsed();
+        assert!(
+            (Duration::from_millis(300)..Duration::from_secs(2)).contains(&took),
+            "{took:?}"
+        );
     }
 }

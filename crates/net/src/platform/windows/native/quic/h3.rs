@@ -240,8 +240,11 @@ struct State {
     /// Requesters waiting for the connection to be usable (one entry per
     /// task, however often it polls).
     ready_wakers: Waiters,
-    /// Handshake budget for [`H3Conn::poll_ready`].
+    /// Handshake outcome for [`H3Conn::poll_ready`].
     ready: Option<Result<(), NetError>>,
+    /// The handshake fails at this instant if not done by then (the
+    /// connection's, not any one requester's).
+    handshake_by: Instant,
     out: Vec<u8>,
     /// Datagrams of one flush pass, back to back, and where each ends.
     batch: Vec<u8>,
@@ -277,12 +280,14 @@ impl std::fmt::Debug for H3Conn {
 }
 
 impl H3Conn {
-    /// Start the handshake to `addr` (SNI `host`) and the connection's
-    /// driver task; [`Self::poll_ready`] tells when it is usable.
+    /// Start the handshake to `addr` (SNI `host`), due by `deadline`, and
+    /// the connection's driver task; [`Self::poll_ready`] tells when it is
+    /// usable.
     pub(crate) fn connect(
         cred: Arc<Credential>,
         host: &str,
         addr: SocketAddr,
+        deadline: Instant,
     ) -> Result<Arc<Self>, NetError> {
         let sock = Udp::connect(&addr).map_err(|e| NetError::Connect(format!("QUIC socket: {e}")))?;
         let now = Instant::now();
@@ -301,6 +306,7 @@ impl H3Conn {
                 error: None,
                 ready_wakers: Waiters::default(),
                 ready: None,
+                handshake_by: deadline,
                 out: Vec::with_capacity(super::conn::MAX_DATAGRAM),
                 batch: Vec::new(),
                 ends: Vec::new(),
@@ -338,15 +344,6 @@ impl H3Conn {
             s.ready_wakers.register(cx);
             Poll::Pending
         }
-    }
-
-    /// Abandon the connection (handshake budget spent, or the client went away).
-    pub(crate) fn abort(&self) {
-        self.open.store(false, Ordering::Release);
-        let mut s = self.lock();
-        s.conn.close(H3_NO_ERROR);
-        drop(s);
-        self.driver.wake();
     }
 
     /// Queue `req` on this connection; it is written as soon as a stream is
@@ -1054,6 +1051,11 @@ async fn drive(h3: Arc<H3Conn>) {
         if s.conn.timeout().is_some_and(|t| t <= now) {
             s.conn.on_timeout(now);
         }
+        if s.ready.is_none() && s.handshake_by <= now {
+            h3.open.store(false, Ordering::Release);
+            s.conn.close(H3_NO_ERROR);
+            h3.fail_all(&mut s, &NetError::timeout(TimeoutPhase::Connect));
+        }
         if let Some(j) = s.verify.as_mut()
             && let Poll::Ready(r) = Pin::new(j).poll(cx)
         {
@@ -1081,7 +1083,8 @@ async fn drive(h3: Arc<H3Conn>) {
             return Poll::Ready(());
         }
         let unused = (s.reqs.is_empty() && s.conn.is_established()).then(|| s.idle_since + IDLE);
-        if let Some(at) = [s.conn.timeout(), idle_at, unused].into_iter().flatten().min() {
+        let handshake = s.ready.is_none().then_some(s.handshake_by);
+        if let Some(at) = [s.conn.timeout(), idle_at, unused, handshake].into_iter().flatten().min() {
             let t = s.timer.get_or_insert_with(|| Box::new(rt::sleep_until(at)));
             t.reset(at);
             if Pin::new(&mut **t).poll(cx).is_ready() {
