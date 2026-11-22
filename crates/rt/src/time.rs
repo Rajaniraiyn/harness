@@ -22,13 +22,14 @@
 //! may touch the driver), and each wake is [`contain`]ed: a panicking waker
 //! costs only its own wake, never the rest of an expiry or the OS callback.
 
-use std::cell::Cell;
+use std::cell::{Cell, UnsafeCell};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::future::Future;
 use std::iter;
+use std::mem::MaybeUninit;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU16, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
@@ -143,16 +144,69 @@ const SHARDS: usize = 16;
 /// `A` is the alarm: the platform's in the process drivers, a recording one
 /// in tests (a deferred disarm, [`defer_disarm`], always reaches the process
 /// driver of the class).
+///
+/// All zero until used, so the [`DRIVERS`] statics take no file space
+/// (`.bss`): the class is the caller's (a [`Sleep`] keeps it), `armed` is
+/// stored complemented, and the alarm is not a `OnceLock` (whose unset state
+/// is not zero).
 pub(crate) struct Driver<A = platform::OsTimer> {
-    qos: Qos,
     shards: [Mutex<Shard>; SHARDS],
     /// A bit per non-empty shard, updated while holding that shard's lock.
     occupied: AtomicU16,
-    armed: AtomicU64,
+    armed: Bound,
     /// Serializes alarm calls.
     arming: Mutex<()>,
     /// Created by the first sleep.
-    alarm: OnceLock<A>,
+    alarm: Alarm<A>,
+}
+
+/// [`Driver::armed`]: stored complemented, so "disarmed" is zero.
+struct Bound(AtomicU64);
+
+impl Bound {
+    fn load(&self) -> u64 {
+        !self.0.load(Ordering::SeqCst)
+    }
+
+    fn store(&self, latest: u64) {
+        self.0.store(!latest, Ordering::SeqCst);
+    }
+}
+
+/// A driver's OS alarm: created once, under `arming`, and never dropped
+/// (drivers are statics).
+struct Alarm<A> {
+    made: AtomicBool,
+    alarm: UnsafeCell<MaybeUninit<A>>,
+}
+
+// SAFETY: written once, under `arming`, before `made` publishes it; shared
+// (`A: Sync`) after that, and sent nowhere else (`A: Send` for the thread
+// that created it).
+unsafe impl<A: Send + Sync> Sync for Alarm<A> {}
+
+impl<A> Alarm<A> {
+    fn get(&self) -> Option<&A> {
+        if !self.made.load(Ordering::Acquire) {
+            return None;
+        }
+        // SAFETY: never written again once `made` is set.
+        let alarm = unsafe { &*self.alarm.get() };
+        // SAFETY: initialized before `made` was set.
+        Some(unsafe { alarm.assume_init_ref() })
+    }
+
+    /// The alarm, created by `new` if none is. `_arming`: the driver's
+    /// `arming` lock, which serializes creation.
+    fn get_or_init(&self, _arming: &MutexGuard<'_, ()>, new: impl FnOnce() -> A) -> &A {
+        if let Some(alarm) = self.get() {
+            return alarm;
+        }
+        // SAFETY: unset, and no one else writes: creators hold `arming`.
+        let alarm = unsafe { (*self.alarm.get()).write(new()) };
+        self.made.store(true, Ordering::Release);
+        alarm
+    }
 }
 
 struct Shard {
@@ -169,13 +223,7 @@ const _: () = assert!(
 );
 
 /// One driver per class, indexed by `Qos as usize`.
-pub(crate) static DRIVERS: [Driver; CLASSES] = [
-    Driver::new(Qos::Background),
-    Driver::new(Qos::Utility),
-    Driver::new(Qos::Default),
-    Driver::new(Qos::UserInitiated),
-    Driver::new(Qos::UserInteractive),
-];
+pub(crate) static DRIVERS: [Driver; CLASSES] = [const { Driver::new() }; CLASSES];
 
 thread_local! {
     /// [`OPEN`] while a [`defer_disarm`] scope runs on this thread, plus a bit
@@ -237,17 +285,16 @@ fn nanos(t: Instant) -> u64 {
 static NEXT_SHARD: AtomicUsize = AtomicUsize::new(0);
 
 /// This thread's shard.
-fn shard_index() -> usize {
+fn shard_index() -> u8 {
     thread_local! {
-        static SHARD: usize = NEXT_SHARD.fetch_add(1, Ordering::Relaxed) % SHARDS;
+        static SHARD: u8 = (NEXT_SHARD.fetch_add(1, Ordering::Relaxed) % SHARDS) as u8;
     }
     SHARD.with(|s| *s)
 }
 
 impl<A> Driver<A> {
-    const fn new(qos: Qos) -> Self {
+    const fn new() -> Self {
         Self {
-            qos,
             shards: [const {
                 Mutex::new(Shard {
                     timers: BTreeMap::new(),
@@ -255,9 +302,12 @@ impl<A> Driver<A> {
                 })
             }; SHARDS],
             occupied: AtomicU16::new(0),
-            armed: AtomicU64::new(u64::MAX),
+            armed: Bound(AtomicU64::new(0)),
             arming: Mutex::new(()),
-            alarm: OnceLock::new(),
+            alarm: Alarm {
+                made: AtomicBool::new(false),
+                alarm: UnsafeCell::new(MaybeUninit::uninit()),
+            },
         }
     }
 }
@@ -273,17 +323,18 @@ impl<A: platform::Timer> Driver<A> {
         self.alarm.get()
     }
 
-    /// Make the alarm fire by `deadline + leeway` (no-op if it already will).
-    fn arm_by(&'static self, deadline: Instant, leeway: Duration) {
+    /// Make the alarm fire by `deadline + leeway` (no-op if it already will),
+    /// creating it with `new` if there is none yet.
+    fn arm_by(&'static self, deadline: Instant, leeway: Duration, new: impl FnOnce() -> A) {
         let by = deadline.checked_add(leeway).unwrap_or(deadline);
         let latest = nanos(by);
-        if latest >= self.armed.load(Ordering::SeqCst) {
+        if latest >= self.armed.load() {
             return;
         }
-        let _arming = self.arming.lock().expect("rt: timer lock poisoned");
-        if latest < self.armed.load(Ordering::SeqCst) {
-            self.armed.store(latest, Ordering::SeqCst);
-            let alarm = self.alarm.get_or_init(|| A::new(self, self.qos));
+        let arming = self.arming.lock().expect("rt: timer lock poisoned");
+        if latest < self.armed.load() {
+            self.armed.store(latest);
+            let alarm = self.alarm.get_or_init(&arming, new);
             // Read the clock last: waiting for the lock or scanning shards
             // must not push the expiry back. Past the deadline, the window
             // shrinks to what is left of it: elapsed slack is not granted
@@ -297,17 +348,19 @@ impl<A: platform::Timer> Driver<A> {
         }
     }
 
-    /// Insert `deadline` into `shard` (re-keying `old` in place if given).
-    /// Use the poll or reset timestamp to size the leeway.
+    /// Insert `deadline` into `shard` (re-keying `old` in place if given), a
+    /// sleep of class `qos` (this driver's). Use the poll or reset timestamp
+    /// to size the leeway.
     fn insert(
         &'static self,
+        qos: Qos,
         shard: usize,
         old: Option<Key>,
         deadline: Instant,
         now: Instant,
         waker: &Waker,
     ) -> Key {
-        let leeway = Slack::of(self.qos).leeway(deadline.saturating_duration_since(now));
+        let leeway = Slack::of(qos).leeway(deadline.saturating_duration_since(now));
         let waker = waker.clone();
         let (key, replaced) = {
             let mut s = self.shard(shard);
@@ -327,7 +380,7 @@ impl<A: platform::Timer> Driver<A> {
         };
         // Outside the lock: a waker's drop may touch the driver.
         drop(replaced);
-        self.arm_by(deadline, leeway);
+        self.arm_by(deadline, leeway, || A::new(self, qos));
         key
     }
 
@@ -351,7 +404,8 @@ impl<A: platform::Timer> Driver<A> {
         self.shard(shard).timers.contains_key(&key)
     }
 
-    fn remove(&self, shard: usize, key: Key) {
+    /// Remove `shard`'s `key`, a sleep of class `qos` (this driver's).
+    fn remove(&self, qos: Qos, shard: usize, key: Key) {
         let (removed, last) = {
             let mut s = self.shard(shard);
             let removed = s.timers.remove(&key);
@@ -368,7 +422,7 @@ impl<A: platform::Timer> Driver<A> {
                 self.disarm_if_idle();
             } else {
                 // Deferred by class: drivers are the `DRIVERS` statics.
-                EMPTIED.set(emptied | 1 << self.qos as u8);
+                EMPTIED.set(emptied | 1 << qos as u8);
             }
         }
     }
@@ -392,13 +446,13 @@ impl<A: platform::Timer> Driver<A> {
     /// `arming` too, so the restored bound is still the pending alarm's.
     fn disarm(&self) {
         let _arming = self.arming.lock().expect("rt: timer lock poisoned");
-        let bound = self.armed.load(Ordering::SeqCst);
+        let bound = self.armed.load();
         if bound == u64::MAX {
             return; // never armed, already fired, or already disarmed
         }
-        self.armed.store(u64::MAX, Ordering::SeqCst);
+        self.armed.store(u64::MAX);
         if self.occupied.load(Ordering::SeqCst) != 0 {
-            self.armed.store(bound, Ordering::SeqCst);
+            self.armed.store(bound);
         } else if let Some(alarm) = self.alarm.get() {
             alarm.disarm();
         }
@@ -415,7 +469,7 @@ impl<A: platform::Timer> Driver<A> {
         // not resurrect this expired one.
         {
             let _arming = self.arming.lock().expect("rt: timer lock poisoned");
-            self.armed.store(u64::MAX, Ordering::SeqCst);
+            self.armed.store(u64::MAX);
         }
         let now = Instant::now();
         let mut first = None;
@@ -442,7 +496,10 @@ impl<A: platform::Timer> Driver<A> {
             next = next_alarm(next, entries, SCAN);
         }
         if let Some((start, by)) = next {
-            self.arm_by(start, by.saturating_duration_since(start));
+            // The alarm that called this exists.
+            self.arm_by(start, by.saturating_duration_since(start), || {
+                unreachable!("rt: a timer fired without its alarm")
+            });
         }
         // Outside the locks: wakers may poll inline and touch the driver.
         crate::runtime::batch_wakes(|| {
@@ -469,7 +526,9 @@ pub fn sleep_until(deadline: Instant) -> Sleep {
 /// A [`Sleep`]'s place in its driver.
 struct Entry {
     driver: &'static Driver,
-    shard: usize,
+    /// The driver's class.
+    qos: Qos,
+    shard: u8,
     key: Key,
     /// The waker the driver holds (for `will_wake` checks without the lock).
     waker: Waker,
@@ -488,7 +547,7 @@ pub struct Sleep {
 impl Drop for Sleep {
     fn drop(&mut self) {
         if let Some(e) = &self.entry {
-            e.driver.remove(e.shard, e.key);
+            e.driver.remove(e.qos, e.shard.into(), e.key);
         }
     }
 }
@@ -523,9 +582,14 @@ impl Sleep {
         if let Some(e) = &mut self.entry
             && deadline < e.key.0
         {
-            e.key = e
-                .driver
-                .insert(e.shard, Some(e.key), deadline, Instant::now(), &e.waker);
+            e.key = e.driver.insert(
+                e.qos,
+                e.shard.into(),
+                Some(e.key),
+                deadline,
+                Instant::now(),
+                &e.waker,
+            );
         }
     }
 }
@@ -549,11 +613,12 @@ impl Future for Sleep {
             if new_waker {
                 e.waker.clone_from(cx.waker());
             }
+            let shard = e.shard.into();
             if now >= e.key.0 {
                 e.key = e
                     .driver
-                    .insert(e.shard, Some(e.key), this.deadline, now, &e.waker);
-            } else if new_waker && !e.driver.set_waker(e.shard, e.key, e.waker.clone()) {
+                    .insert(e.qos, shard, Some(e.key), this.deadline, now, &e.waker);
+            } else if new_waker && !e.driver.set_waker(shard, e.key, e.waker.clone()) {
                 // Fired after `now` was read, waking the old waker: the
                 // entry's deadline passed. Done, unless pushed back by `reset`.
                 if this.deadline <= e.key.0 {
@@ -562,15 +627,17 @@ impl Future for Sleep {
                 }
                 e.key = e
                     .driver
-                    .insert(e.shard, Some(e.key), this.deadline, now, &e.waker);
+                    .insert(e.qos, shard, Some(e.key), this.deadline, now, &e.waker);
             }
         } else {
-            let driver = &DRIVERS[crate::runtime::current_qos() as usize];
+            let qos = crate::runtime::current_qos();
+            let driver = &DRIVERS[qos as usize];
             let shard = shard_index();
             let waker = cx.waker().clone();
-            let key = driver.insert(shard, None, this.deadline, now, &waker);
+            let key = driver.insert(qos, shard.into(), None, this.deadline, now, &waker);
             this.entry = Some(Entry {
                 driver,
+                qos,
                 shard,
                 key,
                 waker,
@@ -744,27 +811,28 @@ mod tests {
 
     #[test]
     fn occupied_shards_track_rekeys_removals_and_expiry() {
-        static DRIVER: Driver = Driver::new(Qos::Default);
+        static DRIVER: Driver = Driver::new();
+        const Q: Qos = Qos::Default;
         let now = Instant::now();
         // Keep the test independent of the OS alarm while populating the maps.
-        DRIVER.armed.store(0, Ordering::SeqCst);
-        let first = DRIVER.insert(0, None, now, now, Waker::noop());
-        let last = DRIVER.insert(SHARDS - 1, None, now, now, Waker::noop());
+        DRIVER.armed.store(0);
+        let first = DRIVER.insert(Q, 0, None, now, now, Waker::noop());
+        let last = DRIVER.insert(Q, SHARDS - 1, None, now, now, Waker::noop());
         assert_eq!(
             DRIVER.occupied.load(Ordering::SeqCst),
             1 | (1 << (SHARDS - 1))
         );
 
-        DRIVER.remove(0, first);
+        DRIVER.remove(Q, 0, first);
         assert_eq!(DRIVER.occupied.load(Ordering::SeqCst), 1 << (SHARDS - 1));
         DRIVER.fire();
         assert_eq!(DRIVER.occupied.load(Ordering::SeqCst), 0);
 
         // Resetting a sleep whose old key already expired must publish its shard.
-        DRIVER.armed.store(0, Ordering::SeqCst);
-        let reset = DRIVER.insert(SHARDS - 1, Some(last), now, now, Waker::noop());
+        DRIVER.armed.store(0);
+        let reset = DRIVER.insert(Q, SHARDS - 1, Some(last), now, now, Waker::noop());
         assert_eq!(DRIVER.occupied.load(Ordering::SeqCst), 1 << (SHARDS - 1));
-        DRIVER.remove(SHARDS - 1, reset);
+        DRIVER.remove(Q, SHARDS - 1, reset);
         assert_eq!(DRIVER.occupied.load(Ordering::SeqCst), 0);
     }
 
@@ -773,21 +841,22 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "OS timers")]
     fn last_drop_disarms() {
-        static DRIVER: Driver = Driver::new(Qos::Background);
-        let armed = || DRIVER.armed.load(Ordering::SeqCst) != u64::MAX;
+        static DRIVER: Driver = Driver::new();
+        const Q: Qos = Qos::Background;
+        let armed = || DRIVER.armed.load() != u64::MAX;
         let now = Instant::now();
         let far = now + Duration::from_secs(60);
-        let key = DRIVER.insert(0, None, far, now, Waker::noop());
+        let key = DRIVER.insert(Q, 0, None, far, now, Waker::noop());
         assert!(armed(), "first sleep arms");
-        DRIVER.remove(0, key);
+        DRIVER.remove(Q, 0, key);
         assert!(!armed(), "last drop disarms");
         defer_disarm(|| {
-            let key = DRIVER.insert(0, None, far, now, Waker::noop());
-            DRIVER.remove(0, key);
+            let key = DRIVER.insert(Q, 0, None, far, now, Waker::noop());
+            DRIVER.remove(Q, 0, key);
             assert!(armed(), "deferred to the end of the scope");
-            let key = DRIVER.insert(0, None, far, now, Waker::noop());
+            let key = DRIVER.insert(Q, 0, None, far, now, Waker::noop());
             assert!(armed(), "the next sleep reuses the alarm");
-            DRIVER.remove(0, key);
+            DRIVER.remove(Q, 0, key);
         });
         assert_eq!(EMPTIED.get(), 0, "scope closed");
     }
@@ -798,26 +867,23 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "OS timers")]
     fn a_raced_disarm_keeps_the_pending_bound() {
-        static DRIVER: Driver = Driver::new(Qos::Background);
+        static DRIVER: Driver = Driver::new();
+        const Q: Qos = Qos::Background;
         let now = Instant::now();
         let at = |s| now + Duration::from_secs(s);
-        let a = DRIVER.insert(0, None, at(60), now, Waker::noop());
-        let bound = DRIVER.armed.load(Ordering::SeqCst);
+        let a = DRIVER.insert(Q, 0, None, at(60), now, Waker::noop());
+        let bound = DRIVER.armed.load();
         // The last sleep goes, and one at a later bound comes back before
         // the (deferred) disarm runs: it skipped arming.
-        defer_disarm(|| DRIVER.remove(0, a));
-        let b = DRIVER.insert(0, None, at(61), now, Waker::noop());
+        defer_disarm(|| DRIVER.remove(Q, 0, a));
+        let b = DRIVER.insert(Q, 0, None, at(61), now, Waker::noop());
         DRIVER.disarm();
-        assert_eq!(DRIVER.armed.load(Ordering::SeqCst), bound, "bound kept");
-        let c = DRIVER.insert(0, None, at(120), now, Waker::noop());
-        assert_eq!(
-            DRIVER.armed.load(Ordering::SeqCst),
-            bound,
-            "a later sleep does not re-arm"
-        );
-        DRIVER.remove(0, b);
-        DRIVER.remove(0, c);
-        assert_eq!(DRIVER.armed.load(Ordering::SeqCst), u64::MAX, "disarmed");
+        assert_eq!(DRIVER.armed.load(), bound, "bound kept");
+        let c = DRIVER.insert(Q, 0, None, at(120), now, Waker::noop());
+        assert_eq!(DRIVER.armed.load(), bound, "a later sleep does not re-arm");
+        DRIVER.remove(Q, 0, b);
+        DRIVER.remove(Q, 0, c);
+        assert_eq!(DRIVER.armed.load(), u64::MAX, "disarmed");
     }
 
     /// An alarm that records what its driver asks of it (`None`: a disarm).
@@ -842,14 +908,15 @@ mod tests {
     /// sleep's window, not its whole leeway again from now.
     #[test]
     fn an_alarm_armed_late_gets_only_the_slack_left() {
-        static DRIVER: Driver<Recorder> = Driver::new(Qos::Default);
+        static DRIVER: Driver<Recorder> = Driver::new();
+        const Q: Qos = Qos::Default;
         let ms = Duration::from_millis;
         let now = Instant::now();
         // Sized 160 ms ahead of the deadline: a 10 ms leeway (1/16).
         let arm = |deadline: Instant| {
-            DRIVER.armed.store(u64::MAX, Ordering::SeqCst);
+            DRIVER.armed.store(u64::MAX);
             let sized = deadline.checked_sub(ms(160)).expect("clock");
-            DRIVER.insert(0, None, deadline, sized, Waker::noop());
+            DRIVER.insert(Q, 0, None, deadline, sized, Waker::noop());
             let alarm = DRIVER.alarm().expect("armed");
             let last = *alarm.0.lock().expect("recorder").last().expect("an arm");
             last.expect("an arm, not a disarm")
@@ -1346,7 +1413,7 @@ mod tests {
     fn new_waker_after_fire_is_not_lost() {
         let fire = |s: &Sleep| {
             let e = s.entry.as_ref().expect("entry");
-            e.driver.remove(e.shard, e.key);
+            e.driver.remove(e.qos, e.shard.into(), e.key);
         };
         let a = Waker::noop();
         let b = Waker::from(crate::task::ThreadWaker::current());
@@ -1382,7 +1449,7 @@ mod tests {
         );
         let e = s.entry.as_ref().expect("entry");
         assert_eq!(e.key.0, s.deadline, "re-keyed to the new deadline");
-        assert!(e.driver.contains(e.shard, e.key), "re-inserted");
+        assert!(e.driver.contains(e.shard.into(), e.key), "re-inserted");
         assert!(e.waker.will_wake(&b), "with the new waker");
     }
 
@@ -1395,7 +1462,11 @@ mod tests {
             let mut s = sleep(Duration::from_secs(3600));
             let pending = std::future::poll_fn(|cx| Poll::Ready(Pin::new(&mut s).poll(cx))).await;
             assert!(pending.is_pending(), "armed");
-            let at = |s: &Sleep| s.entry.as_ref().map(|e| (e.driver, e.shard, e.key));
+            let at = |s: &Sleep| {
+                s.entry
+                    .as_ref()
+                    .map(|e| (e.driver, usize::from(e.shard), e.key))
+            };
             let (d, shard, old) = at(&s).expect("entry");
             s.reset(Instant::now() + Duration::from_secs(7200));
             assert_eq!(at(&s).map(|e| e.2), Some(old), "later: entry kept");
