@@ -1,7 +1,7 @@
 //! QUIC v1 wire format (RFC 9000 §16-17): variable-length integers, long /
 //! short packet headers, packet-number encoding and header protection.
 
-use super::crypto::{DirKeys, SAMPLE, TAG};
+use super::crypto::{DirKeys, HeaderKey, PacketKey, SAMPLE, TAG};
 use super::tls::Level;
 
 pub(crate) const VERSION: u32 = 1;
@@ -209,22 +209,34 @@ pub(crate) fn decode_pn(largest: Option<u64>, truncated: u64, bits: u32) -> u64 
     }
 }
 
-/// Remove header protection and decrypt the packet `buf` (exactly one
-/// packet) in place. Returns (packet number, plaintext range, key phase).
-/// Too short to hold a sample, or failing authentication: `None`.
+/// The header-protection mask of the packet `buf` (exactly one packet)
+/// whose packet number starts at `h_pn_at`; `None` if it is too short to
+/// hold a sample.
+pub(crate) fn header_mask(buf: &[u8], h_pn_at: usize, key: &HeaderKey) -> Option<[u8; 5]> {
+    let sample_at = h_pn_at.checked_add(4)?;
+    let sample: [u8; SAMPLE] = buf.get(sample_at..sample_at + SAMPLE)?.try_into().ok()?;
+    key.mask(&sample).ok()
+}
+
+/// The first byte with its protected bits cleared by `mask`.
+pub(crate) fn unmasked_first(first: u8, mask: [u8; 5]) -> u8 {
+    let long = first & 0x80 != 0;
+    first ^ (mask[0] & if long { 0x0f } else { 0x1f })
+}
+
+/// Remove header protection with `mask` ([`header_mask`], computed once
+/// per packet) and open the payload in place with `key`: the packet
+/// number and the plaintext's range in `buf`, or `None` if it fails
+/// authentication.
 pub(crate) fn open(
     buf: &mut [u8],
     h_pn_at: usize,
-    keys: &DirKeys,
+    mask: [u8; 5],
+    key: &PacketKey,
     largest: Option<u64>,
-    alt: Option<&super::crypto::PacketKey>,
-) -> Option<(u64, std::ops::Range<usize>, bool)> {
+) -> Option<(u64, std::ops::Range<usize>)> {
     let end = buf.len();
-    let sample_at = h_pn_at.checked_add(4)?;
-    let sample: [u8; SAMPLE] = buf.get(sample_at..sample_at + SAMPLE)?.try_into().ok()?;
-    let mask = keys.header.mask(&sample).ok()?;
-    let long = buf[0] & 0x80 != 0;
-    buf[0] ^= mask[0] & if long { 0x0f } else { 0x1f };
+    buf[0] = unmasked_first(buf[0], mask);
     let pn_len = usize::from(buf[0] & 3) + 1;
     let mut truncated = 0u64;
     for i in 0..pn_len {
@@ -232,12 +244,10 @@ pub(crate) fn open(
         truncated = (truncated << 8) | u64::from(buf[h_pn_at + i]);
     }
     let pn = decode_pn(largest, truncated, (pn_len * 8) as u32);
-    let phase = !long && buf[0] & 0x04 != 0;
     let (header, rest) = buf[..end].split_at_mut(h_pn_at + pn_len);
-    let key = alt.unwrap_or(&keys.packet);
     let n = key.open(pn, header, rest)?;
     let start = h_pn_at + pn_len;
-    Some((pn, start..start + n, phase))
+    Some((pn, start..start + n))
 }
 
 /// Bytes needed to encode `pn` given the largest acknowledged (RFC 9000 A.2).

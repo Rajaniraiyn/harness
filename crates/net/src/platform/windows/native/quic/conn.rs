@@ -1025,24 +1025,18 @@ impl Conn {
             return false;
         };
         let largest = self.spaces[li].rx_largest;
-        // Short header: a flipped key-phase bit is a peer key update. The
-        // bit is header-protected, so peek with the current header key.
+        // One header-protection mask per packet (it reveals the key-phase
+        // bit too). Short header: a flipped key-phase bit is a peer key
+        // update, opened with the next phase's key.
+        let Some(mask) = packet::header_mask(buf, pn_at, &rx.header) else {
+            return false;
+        };
         let mut next_key: Option<(PacketKey, [u8; 48])> = None;
-        if !long {
-            let mut probe = [0u8; 1];
-            probe[0] = buf[0];
-            if let Some(sample) = buf.get(pn_at + 4..pn_at + 20)
-                && let Ok(sample) = <[u8; 16]>::try_from(sample)
-                && let Ok(mask) = rx.header.mask(&sample)
-            {
-                let phase = (probe[0] ^ (mask[0] & 0x1f)) & 0x04 != 0;
-                if phase != self.key_phase {
-                    next_key = rx.next_phase().ok();
-                }
-            }
+        if !long && (packet::unmasked_first(buf[0], mask) & 0x04 != 0) != self.key_phase {
+            next_key = rx.next_phase().ok();
         }
-        let alt = next_key.as_ref().map(|(k, _)| k);
-        let Some((pn, range, _)) = packet::open(buf, pn_at, rx, largest, alt) else {
+        let key = next_key.as_ref().map_or(&rx.packet, |(k, _)| k);
+        let Some((pn, range)) = packet::open(buf, pn_at, mask, key, largest) else {
             return false; // fails authentication: drop silently
         };
         let sp = &self.spaces[li];
