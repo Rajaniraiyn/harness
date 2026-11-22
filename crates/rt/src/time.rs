@@ -35,7 +35,7 @@ use std::time::{Duration, Instant};
 
 use qos::Qos;
 
-use crate::platform::{self, Timer as _};
+use crate::platform;
 use crate::task::contain;
 
 /// ~30 years: stands in for "never" when `now + duration` overflows.
@@ -139,7 +139,11 @@ const SHARDS: usize = 16;
 /// `fire` resets `armed` before scanning the shards and an insert checks it
 /// after its shard insert (both `SeqCst`), so every entry is either seen by
 /// the scan or arms the alarm itself.
-pub(crate) struct Driver {
+///
+/// `A` is the alarm: the platform's in the process drivers, a recording one
+/// in tests (a deferred disarm, [`defer_disarm`], always reaches the process
+/// driver of the class).
+pub(crate) struct Driver<A = platform::OsTimer> {
     qos: Qos,
     shards: [Mutex<Shard>; SHARDS],
     /// A bit per non-empty shard, updated while holding that shard's lock.
@@ -148,7 +152,7 @@ pub(crate) struct Driver {
     /// Serializes alarm calls.
     arming: Mutex<()>,
     /// Created by the first sleep.
-    alarm: OnceLock<platform::OsTimer>,
+    alarm: OnceLock<A>,
 }
 
 struct Shard {
@@ -240,7 +244,7 @@ fn shard_index() -> usize {
     SHARD.with(|s| *s)
 }
 
-impl Driver {
+impl<A> Driver<A> {
     const fn new(qos: Qos) -> Self {
         Self {
             qos,
@@ -256,14 +260,16 @@ impl Driver {
             alarm: OnceLock::new(),
         }
     }
+}
 
+impl<A: platform::Timer> Driver<A> {
     fn shard(&self, i: usize) -> MutexGuard<'_, Shard> {
         self.shards[i].lock().expect("rt: timer lock poisoned")
     }
 
     /// This driver's OS alarm, if a sleep created it.
-    #[cfg(any(target_os = "linux", target_os = "android", all(test, windows)))]
-    pub(crate) fn alarm(&self) -> Option<&platform::OsTimer> {
+    #[cfg(any(target_os = "linux", target_os = "android", test))]
+    pub(crate) fn alarm(&self) -> Option<&A> {
         self.alarm.get()
     }
 
@@ -277,9 +283,7 @@ impl Driver {
         let _arming = self.arming.lock().expect("rt: timer lock poisoned");
         if latest < self.armed.load(Ordering::SeqCst) {
             self.armed.store(latest, Ordering::SeqCst);
-            let alarm = self
-                .alarm
-                .get_or_init(|| platform::OsTimer::new(self, self.qos));
+            let alarm = self.alarm.get_or_init(|| A::new(self, self.qos));
             // Read the clock last: waiting for the lock or scanning shards
             // must not push the expiry back. Past the deadline, the window
             // shrinks to what is left of it: elapsed slack is not granted
@@ -814,6 +818,294 @@ mod tests {
         DRIVER.remove(0, b);
         DRIVER.remove(0, c);
         assert_eq!(DRIVER.armed.load(Ordering::SeqCst), u64::MAX, "disarmed");
+    }
+
+    /// An alarm that records what its driver asks of it (`None`: a disarm).
+    #[derive(Debug, Default)]
+    struct Recorder(Mutex<Vec<Option<Arm>>>);
+
+    impl platform::Timer for Recorder {
+        fn new(_: &'static Driver<Self>, _: Qos) -> Self {
+            Self::default()
+        }
+
+        fn arm(&self, arm: Arm) {
+            self.0.lock().expect("recorder").push(Some(arm));
+        }
+
+        fn disarm(&self) {
+            self.0.lock().expect("recorder").push(None);
+        }
+    }
+
+    /// Armed at or past its deadline, an alarm gets only what is left of the
+    /// sleep's window, not its whole leeway again from now.
+    #[test]
+    fn an_alarm_armed_late_gets_only_the_slack_left() {
+        static DRIVER: Driver<Recorder> = Driver::new(Qos::Default);
+        let ms = Duration::from_millis;
+        let now = Instant::now();
+        // Sized 160 ms ahead of the deadline: a 10 ms leeway (1/16).
+        let arm = |deadline: Instant| {
+            DRIVER.armed.store(u64::MAX, Ordering::SeqCst);
+            let sized = deadline.checked_sub(ms(160)).expect("clock");
+            DRIVER.insert(0, None, deadline, sized, Waker::noop());
+            let alarm = DRIVER.alarm().expect("armed");
+            let last = *alarm.0.lock().expect("recorder").last().expect("an arm");
+            last.expect("an arm, not a disarm")
+        };
+        let ahead = arm(now + ms(1000));
+        assert!(ahead.delay <= ms(1000), "{ahead:?}");
+        assert_eq!(ahead.leeway, ms(10), "a timely arm: the whole window");
+        let inside = arm(now.checked_sub(ms(4)).expect("clock"));
+        assert_eq!(inside.delay, Duration::ZERO, "due");
+        assert!(inside.leeway <= ms(6), "what is left of it: {inside:?}");
+        let after = arm(now.checked_sub(ms(20)).expect("clock"));
+        assert_eq!(after.delay, Duration::ZERO, "due");
+        assert_eq!(after.leeway, Duration::ZERO, "the window is gone");
+    }
+
+    /// Every interleaving of the alarm protocol, step for step as
+    /// [`Driver::insert`], [`Driver::remove`] (with its disarm) and
+    /// [`Driver::fire`] take them: a shard's locked section is one step, and
+    /// a section under `arming` one step per read of a value others write
+    /// meanwhile. Deadlines are their own latest instants; an expiry at `t`
+    /// takes the sleeps due by `t`, a stale callback (no alarm pending) none.
+    /// Once every thread is done: each sleep left has the alarm pending by
+    /// its latest instant, `armed` never promises an alarm that is not
+    /// pending (a later insert would skip arming on it). (An alarm can be
+    /// left without sleeps: armed for a sleep an expiry took meanwhile, or
+    /// hidden from the disarm by a stale callback's reset. Its one callback
+    /// finds nothing and arms nothing.) Change it with the protocol.
+    #[test]
+    #[cfg_attr(miri, ignore = "exhaustive model: minutes under Miri")]
+    fn the_alarm_protocol_never_loses_a_sleep() {
+        use model::{Op, explore};
+        let insert = |shard, latest| Op::Insert { shard, latest };
+        let worlds = explore(&[
+            &[insert(0, 2), Op::Remove],
+            &[insert(1, 3), Op::Remove],
+            &[insert(0, 1)],
+            &[Op::Fire, Op::Fire],
+        ]);
+        assert!(worlds > 1_000, "explored the interleavings: {worlds}");
+    }
+
+    /// The alarm protocol as a state machine, for
+    /// [`the_alarm_protocol_never_loses_a_sleep`].
+    mod model {
+        use std::collections::{HashSet, VecDeque};
+
+        /// `armed` / `next` with nothing in them.
+        const NONE: u8 = u8::MAX;
+
+        #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+        pub(super) enum Op {
+            /// A sleep in `shard` due by `latest` (its first pending poll).
+            Insert { shard: u8, latest: u8 },
+            /// This thread's last sleep dropped.
+            Remove,
+            /// The alarm's callback.
+            Fire,
+        }
+
+        /// Where a thread is inside its current op.
+        #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+        enum Pc {
+            Op,
+            /// `arm_by`: the unlocked check, then the section under `arming`.
+            ArmCheck(u8),
+            ArmLock(u8),
+            /// The last sleep went: `disarm_if_idle`'s check, then `disarm`.
+            DisarmCheck,
+            DisarmLock,
+            /// `disarm` holds `arming` and set `armed` to none: the bound it found.
+            DisarmReload(u8),
+            /// `fire` triggered at `now`.
+            FireLock(u8),
+            FireLoad(u8),
+            /// Shards left to scan, and the earliest latest instant left.
+            FireShard {
+                now: u8,
+                mask: u8,
+                next: u8,
+            },
+            Done,
+        }
+
+        #[derive(Clone, PartialEq, Eq, Hash, Debug)]
+        struct World {
+            /// `(latest, owner)` per shard.
+            shards: [Vec<(u8, u8)>; 2],
+            occupied: u8,
+            armed: u8,
+            /// Whether a thread holds `arming`.
+            arming: bool,
+            /// The pending OS alarm.
+            alarm: Option<u8>,
+            /// Per thread: its current op and where in it.
+            at: Vec<(usize, Pc)>,
+            /// Per thread: its last sleep's `(shard, latest)`.
+            mine: Vec<Option<(u8, u8)>>,
+        }
+
+        /// The next state if thread `t` (running `program`) can move.
+        #[expect(clippy::too_many_lines, reason = "one arm per protocol step")]
+        fn step(w: &World, t: usize, program: &[Op]) -> Option<World> {
+            let mut w = w.clone();
+            let (op, pc) = w.at[t];
+            let owner = t as u8;
+            let next = match pc {
+                Pc::Done => return None,
+                Pc::Op => match program.get(op) {
+                    None => Pc::Done,
+                    Some(&Op::Insert { shard, latest }) => {
+                        let s = &mut w.shards[usize::from(shard)];
+                        if s.is_empty() {
+                            w.occupied |= 1 << shard;
+                        }
+                        s.push((latest, owner));
+                        s.sort_unstable();
+                        w.mine[t] = Some((shard, latest));
+                        Pc::ArmCheck(latest)
+                    }
+                    Some(Op::Remove) => {
+                        let (shard, latest) = w.mine[t].expect("inserted first");
+                        let s = &mut w.shards[usize::from(shard)];
+                        let found = s.iter().position(|&e| e == (latest, owner));
+                        let removed = found.map(|i| s.remove(i)).is_some();
+                        let mut last = false;
+                        if removed && s.is_empty() {
+                            let prev = w.occupied;
+                            w.occupied &= !(1 << shard);
+                            last = prev == 1 << shard;
+                        }
+                        if last { Pc::DisarmCheck } else { Pc::Op }
+                    }
+                    // An expiry, or a stale callback that finds nothing due.
+                    Some(Op::Fire) => Pc::FireLock(w.alarm.take().unwrap_or(0)),
+                },
+                Pc::ArmCheck(latest) if latest >= w.armed => Pc::Op,
+                Pc::ArmCheck(latest) => Pc::ArmLock(latest),
+                Pc::ArmLock(latest) => {
+                    if w.arming {
+                        return None;
+                    }
+                    if latest < w.armed {
+                        w.armed = latest;
+                        w.alarm = Some(latest);
+                    }
+                    Pc::Op
+                }
+                Pc::DisarmCheck if w.occupied == 0 => Pc::DisarmLock,
+                Pc::DisarmCheck => Pc::Op,
+                Pc::DisarmLock => {
+                    if w.arming {
+                        return None;
+                    }
+                    if w.armed == NONE {
+                        Pc::Op
+                    } else {
+                        w.arming = true;
+                        Pc::DisarmReload(std::mem::replace(&mut w.armed, NONE))
+                    }
+                }
+                Pc::DisarmReload(bound) => {
+                    if w.occupied == 0 {
+                        w.alarm = None;
+                    } else {
+                        w.armed = bound;
+                    }
+                    w.arming = false;
+                    Pc::Op
+                }
+                Pc::FireLock(now) => {
+                    if w.arming {
+                        return None;
+                    }
+                    w.armed = NONE;
+                    Pc::FireLoad(now)
+                }
+                Pc::FireLoad(now) => Pc::FireShard {
+                    now,
+                    mask: w.occupied,
+                    next: NONE,
+                },
+                Pc::FireShard { next, mask: 0, .. } if next == NONE => Pc::Op,
+                Pc::FireShard { next, mask: 0, .. } => Pc::ArmCheck(next),
+                Pc::FireShard { now, mask, next } => {
+                    let i = mask.trailing_zeros() as usize;
+                    let s = &mut w.shards[i];
+                    s.retain(|&(latest, _)| latest > now);
+                    let next = if let Some(&(first, _)) = s.first() {
+                        next.min(first)
+                    } else {
+                        w.occupied &= !(1 << i);
+                        next
+                    };
+                    Pc::FireShard {
+                        now,
+                        mask: mask & !(1 << i),
+                        next,
+                    }
+                }
+            };
+            w.at[t] = match next {
+                Pc::Done => (op, Pc::Done),
+                // The op's last step: on to the next one.
+                Pc::Op => (op + 1, Pc::Op),
+                _ => (op, next),
+            };
+            Some(w)
+        }
+
+        /// Every interleaving of `programs` (one per thread), checking each
+        /// end state; returns how many states it reached.
+        pub(super) fn explore(programs: &[&[Op]]) -> usize {
+            let start = World {
+                shards: [Vec::new(), Vec::new()],
+                occupied: 0,
+                armed: NONE,
+                arming: false,
+                alarm: None,
+                at: vec![(0, Pc::Op); programs.len()],
+                mine: vec![None; programs.len()],
+            };
+            let mut seen = HashSet::from([start.clone()]);
+            let mut todo = VecDeque::from([start]);
+            while let Some(w) = todo.pop_front() {
+                let mut moved = false;
+                for (t, program) in programs.iter().enumerate() {
+                    if let Some(n) = step(&w, t, program) {
+                        moved = true;
+                        if seen.insert(n.clone()) {
+                            todo.push_back(n);
+                        }
+                    }
+                }
+                if !moved {
+                    check_end(&w);
+                }
+            }
+            seen.len()
+        }
+
+        fn check_end(w: &World) {
+            assert!(
+                w.at.iter().all(|&(_, pc)| pc == Pc::Done),
+                "deadlock: {w:?}"
+            );
+            for &(latest, _) in w.shards.iter().flatten() {
+                assert!(
+                    w.alarm.is_some_and(|t| t <= latest),
+                    "a sleep due by {latest} without its alarm: {w:?}"
+                );
+            }
+            assert!(
+                w.armed == NONE || w.alarm.is_some_and(|t| t <= w.armed),
+                "`armed` promises an alarm that is not pending: {w:?}"
+            );
+        }
     }
 
     #[test]

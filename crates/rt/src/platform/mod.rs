@@ -56,7 +56,7 @@ pub(crate) trait Scheduler: Send + Sync + Sized + 'static {
 /// The OS alarm of one timer [`Driver`].
 pub(crate) trait Timer: Send + Sync + Sized + 'static {
     /// Disarmed; expiries call `driver.fire()` (at `qos` where the OS supports it).
-    fn new(driver: &'static Driver, qos: Qos) -> Self;
+    fn new(driver: &'static Driver<Self>, qos: Qos) -> Self;
     /// Replace any pending expiry. Calls are serialized by the driver.
     fn arm(&self, arm: Arm);
     /// Cancel any pending expiry (a callback already queued may still run).
