@@ -129,7 +129,7 @@ impl Console {
 
     fn type_text(&self, text: &str) {
         for c in text.chars() {
-            let vk = if c == '\r' { 0x0D } else { c.to_ascii_uppercase() };
+            let vk = c.to_ascii_uppercase(); // VK_RETURN is CR
             self.key(c, vk, 0);
         }
     }

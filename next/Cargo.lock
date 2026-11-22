@@ -195,80 +195,16 @@ dependencies = [
 name = "harness"
 version = "0.1.0"
 dependencies = [
- "harness-rt",
- "libharness",
- "testkit",
- "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "harness-agent"
-version = "0.1.0"
-dependencies = [
  "bytes",
  "futures-core",
- "harness-find",
- "harness-net",
- "harness-proc",
- "harness-rt",
+ "net",
+ "rt",
  "serde",
  "testkit",
- "zeroize",
-]
-
-[[package]]
-name = "harness-find"
-version = "0.1.0"
-
-[[package]]
-name = "harness-net"
-version = "0.1.0"
-dependencies = [
- "atomic-waker",
- "bytes",
- "futures-core",
- "harness-rt",
- "http",
- "jni",
- "memchr",
- "miniz_oxide",
- "rcgen",
- "rustls",
- "testkit",
-]
-
-[[package]]
-name = "harness-proc"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "futures-core",
-]
-
-[[package]]
-name = "harness-rt"
-version = "0.1.0"
-dependencies = [
- "atomic-waker",
- "bytes",
- "dispatch2",
- "libc",
- "rustix",
- "testkit",
- "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "harness-term"
-version = "0.1.0"
-dependencies = [
- "futures-core",
- "harness-rt",
- "libc",
- "rustix",
  "unicode-segmentation",
  "unicode-width",
  "windows-sys 0.61.2",
+ "zeroize",
 ]
 
 [[package]]
@@ -349,19 +285,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
-name = "libharness"
-version = "0.1.0"
-dependencies = [
- "futures-core",
- "harness-agent",
- "harness-find",
- "harness-net",
- "harness-proc",
- "harness-rt",
- "harness-term",
-]
-
-[[package]]
 name = "linux-raw-sys"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -392,6 +315,23 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b63fbc4a50860e98e7b2aa7804ded1db5cbc3aff9193adaff57a6931bf7c4b4c"
 dependencies = [
  "adler2",
+]
+
+[[package]]
+name = "net"
+version = "0.1.0"
+dependencies = [
+ "atomic-waker",
+ "bytes",
+ "futures-core",
+ "http",
+ "jni",
+ "memchr",
+ "miniz_oxide",
+ "rcgen",
+ "rt",
+ "rustls",
+ "testkit",
 ]
 
 [[package]]
@@ -513,6 +453,19 @@ dependencies = [
  "libc",
  "untrusted",
  "windows-sys 0.52.0",
+]
+
+[[package]]
+name = "rt"
+version = "0.1.0"
+dependencies = [
+ "atomic-waker",
+ "bytes",
+ "dispatch2",
+ "libc",
+ "rustix",
+ "testkit",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

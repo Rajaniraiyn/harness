@@ -1,6 +1,11 @@
-# libharness: seven small OS-native crates plus the `harness` CLI built only
-# from their public surface (SPEC §B.2). Its own workspace while the old crates
-# live beside it; at cutover this tree replaces the repository root (§10.1).
+# harness: one package, two distributions (SPEC §B.2, Phase 0 changes 11-23):
+# - the library, src/lib.rs: the SDK (rt, net, proc, agent);
+# - the binary, src/main.rs: the CLI, built from the library's public items plus
+#   its own modules (src/cli: the terminal / editor and the git-index finder).
+# rt and net stay their own packages only for what that buys: opt-level 3 on the
+# data path inside a size-optimized binary, compile parallelism, and Winsock's
+# cfg isolation. Its own workspace while the old crates live beside it; at
+# cutover this tree replaces the repository root (§10.1).
 [workspace]
 resolver = "3"
 members = ["crates/*"]
@@ -79,44 +84,56 @@ miniz_oxide = { version = "0.9", default-features = false }
 # Per-OS stacks (curl, Apple, Android) add their crates with their units (U3, U6–U8).
 unicode-segmentation = "1"
 unicode-width = "0.2"
-lexopt = "0.3"
 # Test-only: the loopback server's TLS (SPEC §10.2 step 2).
 rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
 rcgen = { version = "0.14", default-features = false, features = ["ring", "crypto", "pem"] }
-# Workspace crates: published as harness-*, imported under their short names.
-rt = { package = "harness-rt", path = "crates/rt" }
-net = { package = "harness-net", path = "crates/net" }
-term = { package = "harness-term", path = "crates/term" }
-find = { package = "harness-find", path = "crates/find" }
-proc = { package = "harness-proc", path = "crates/proc" }
-agent = { package = "harness-agent", path = "crates/agent" }
-libharness = { path = "crates/libharness", default-features = false }
+# Internal packages (opt-level 3 data path) and the test-only kit.
+rt = { path = "crates/rt" }
+net = { path = "crates/net" }
 testkit = { path = "crates/testkit" }
 
 [package]
 name = "harness"
-description = "The reference CLI, built only from libharness's public surface"
+description = "An OS-native harness SDK (the library) and its reference CLI (the binary)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-publish = false
 
 [lints]
 workspace = true
 
 [features]
-default = []
+default = ["anthropic", "openai", "shell", "files"]
+# Providers and tools (SPEC §C.6).
+anthropic = []
+openai = []
+shell = []
+files = []
+# `Conversation` and friends as serde types, for embedders (U14).
+serde = ["dep:serde"]
 # Windows: net's own stack over Winsock instead of WinHTTP (SPEC §4.2).
-winsock = ["libharness/winsock"]
+winsock = ["net/winsock"]
+# `From` conversions to and from the `http` crate (SPEC §A28).
+http = ["net/http"]
 
 [dependencies]
-libharness = { workspace = true, features = ["tty", "find", "proc", "agent", "anthropic", "openai", "shell", "files"] }
 rt = { workspace = true }
-# U16 adds lexopt (arguments).
+net = { workspace = true }
+bytes = { workspace = true }
+futures-core = { workspace = true }
+zeroize = { workspace = true }
+serde = { workspace = true, optional = true, features = ["derive", "std"] }
+# CLI side (src/cli): U16 adds lexopt; U10 / U12 add memchr.
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Console"] }
 
 [dev-dependencies]
 testkit = { workspace = true }
+net = { workspace = true, features = ["testing"] }
+unicode-segmentation = { workspace = true }
+unicode-width = { workspace = true }
 
 [target.'cfg(windows)'.dev-dependencies]
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Threading"] }
@@ -140,10 +157,10 @@ panic = "abort"
 # layout carried over from docs/DECISIONS.md §1).
 opt-level = "z"
 
-[profile.release.package.harness-rt]
+[profile.release.package.rt]
 opt-level = 3
 
-[profile.release.package.harness-net]
+[profile.release.package.net]
 opt-level = 3
 
 [profile.release.package.bytes]
@@ -159,19 +176,8 @@ opt-level = 3
 opt-level = 3
 codegen-units = 16
 
-# Interactive crates: bounded by the human and the terminal, but "z" costs
-# real CPU per key (find typing +51%, repaint +44% vs "s").
-[profile.release.package.harness-term]
-opt-level = "s"
-
-[profile.release.package.harness-find]
-opt-level = "s"
-
-[profile.release.package.harness-proc]
-opt-level = "s"
-
-[profile.release.package.harness-agent]
-opt-level = "s"
-
+# The library and the CLI (agent, proc, terminal / editor, finder): a keystroke's
+# search or repaint is bounded by the human and the terminal, but "z" costs real
+# CPU per key (find typing +51%, repaint +44% vs "s"; docs/DECISIONS.md §1).
 [profile.release.package.harness]
 opt-level = "s"

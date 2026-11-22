@@ -1,4 +1,5 @@
-//! harness: the reference CLI, built only from libharness's public surface.
+//! harness: the reference CLI, built from the library's public items plus its own
+//! modules ([`cli`]).
 //!
 //! Phase 0 walking skeleton (SPEC §10.2 step 3): the interactive path
 //! `Term` → `Editor` → `Agent::turn` (echo provider) → `Term::print`, on `rt::block_on`.
@@ -13,14 +14,18 @@ use std::{
     task::{Context, Poll},
 };
 
-use libharness::{
+use harness::{
     Stream,
     agent::{Agent, Conversation, Message, Turn, TurnEvent, echo::Echo},
-    term::{
-        edit::{Editor, Frame, Outcome},
-        tty::Term,
-    },
+    rt,
 };
+
+use crate::cli::term::{
+    edit::{Editor, Frame, Outcome},
+    tty::Term,
+};
+
+mod cli;
 
 fn main() -> ExitCode {
     if !Term::is_terminal() {

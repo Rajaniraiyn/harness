@@ -1,13 +1,11 @@
 [package]
-name = "harness-net"
+name = "net"
 description = "OS-native HTTP, SSE and WebSocket client on std async"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
-[lib]
-name = "net"
 
 [lints]
 workspace = true
