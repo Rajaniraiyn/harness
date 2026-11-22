@@ -128,6 +128,16 @@ impl TransferHooks {
         }
     }
 
+    /// A delivered head whose body `HttpEngine` never reads (a redirect the
+    /// policy does not follow): the body ends empty and clean, whatever
+    /// its `Content-Length` says.
+    pub(crate) fn on_withheld(&self) {
+        if !self.finished.swap(true, Ordering::AcqRel) {
+            self.tx.close_withheld();
+            *lock(&self.java) = None;
+        }
+    }
+
     pub(crate) fn on_failure(&self, err: NetError) {
         if !self.finished.swap(true, Ordering::AcqRel) {
             self.tx.fail(err);

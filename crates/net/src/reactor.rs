@@ -543,6 +543,16 @@ impl ChunkSender {
         drop(ended);
     }
 
+    /// Clean end of a response whose body the backend cannot expose
+    /// (Android's `HttpEngine` stops at a redirect it does not follow before
+    /// reading its body): empty, not truncated, whatever its head declared.
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn close_withheld(&self) {
+        let ended = self.shared.lock().terminate(None);
+        self.shared.waker.wake();
+        drop(ended);
+    }
+
     /// `true` once closed, failed or cancelled by the consumer — the backend
     /// should stop delivering data. (WinHTTP / `NSURLSession` react to
     /// [`BodyControl`] only.)
@@ -1013,6 +1023,19 @@ mod tests {
         rx.set_deadline(Instant::now());
         assert_eq!(p.cancels.load(Ordering::SeqCst), 0);
         assert!(matches!(poll(&mut rx), Poll::Ready(Some(Ok(b))) if b.as_ref() == b"all"));
+        assert!(matches!(poll(&mut rx), Poll::Ready(None)));
+    }
+
+    /// A redirect head whose body the backend never reads (Android) ends
+    /// clean: its `Content-Length` describes a body nobody can deliver.
+    #[test]
+    fn withheld_body_ends_clean() {
+        let (tx, mut rx) = BodyStream::pair();
+        tx.respond(head_with(
+            302,
+            &[("content-length", "5"), ("location", "/x")],
+        ));
+        tx.close_withheld();
         assert!(matches!(poll(&mut rx), Poll::Ready(None)));
     }
 

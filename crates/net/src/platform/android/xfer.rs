@@ -570,7 +570,7 @@ impl Session {
             (hop.end, next)
         };
         match (end, next) {
-            (End::Stopped, _) => self.hooks.on_success(),
+            (End::Stopped, _) => self.hooks.on_withheld(),
             (End::Reissue, Some(next)) if !self.hooks.is_closed() => {
                 let session = Arc::new(Self {
                     hooks: Arc::clone(&self.hooks),
