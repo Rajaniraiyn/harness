@@ -16,6 +16,7 @@
 use std::{
     cell::Cell,
     io,
+    mem::MaybeUninit,
     num::NonZeroU32,
     os::fd::{AsFd, BorrowedFd, OwnedFd},
     sync::{
@@ -176,17 +177,20 @@ impl Driver {
     pub fn dispatch(&self, budget: NonZeroU32) -> u32 {
         const BATCH: usize = 64;
         let batch = self.lock();
-        let mut events: Vec<epoll::Event> = Vec::with_capacity(BATCH.min(budget.get() as usize));
+        // On the stack, no allocation per batch. (rustix reads a `&mut Vec` as a slice of its
+        // length, not its capacity: an empty Vec would receive nothing.)
+        let mut buffer = [const { MaybeUninit::<epoll::Event>::uninit() }; BATCH];
+        let cap = BATCH.min(budget.get() as usize);
         let zero = rustix::time::Timespec {
             tv_sec: 0,
             tv_nsec: 0,
         };
-        if epoll::wait(&self.epoll, &mut events, Some(&zero)).is_err() {
+        let Ok((events, _)) = epoll::wait(&self.epoll, &mut buffer[..cap], Some(&zero)) else {
             return 0;
-        }
+        };
         let outer = DISPATCHING.replace(true);
         let mut ran = 0;
-        for event in &events {
+        for event in &*events {
             let data = event.data.u64();
             if data == WAKE {
                 let mut count = [0; 8];

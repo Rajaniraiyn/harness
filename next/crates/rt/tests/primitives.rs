@@ -122,13 +122,14 @@ fn drop_inside_own_callback() {
     let slot = Arc::new(Mutex::new(None));
     let (done, finished) = mpsc::channel();
     let inner = Arc::clone(&slot);
-    let wait = rt::Wait::new(obj, rt::Interest::Read, rt::Qos::Default, move || {
-        let own = inner.lock().expect("slot").take();
-        drop(own);
-        let _ = done.send(());
-    });
     rt::block_on(async move {
-        let wait = wait.expect("wait");
+        // Inside the root: on Linux, registrations need the set block_on drives.
+        let wait = rt::Wait::new(obj, rt::Interest::Read, rt::Qos::Default, move || {
+            let own = inner.lock().expect("slot").take();
+            drop(own);
+            let _ = done.send(());
+        })
+        .expect("wait");
         wait.arm().expect("arm");
         *slot.lock().expect("slot") = Some(wait);
         signal();
