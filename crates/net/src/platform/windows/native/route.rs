@@ -69,7 +69,7 @@ impl Shared {
                 let session = self.winhttp.session()?;
                 let cache = &session.proxies;
                 let (tx, rx) = rt::sync::oneshot::channel();
-                cache.route(session, origin, move |r| {
+                cache.route(session, origin, &req.uri, move |r| {
                     let _ = tx.complete(r);
                 });
                 let route = rx.await.map_err(|_| NetError::Cancelled)?;

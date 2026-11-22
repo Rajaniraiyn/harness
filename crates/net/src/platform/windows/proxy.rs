@@ -9,10 +9,18 @@
 //! network change also shows up as connect failures, which fail over and
 //! re-resolve once the whole list is exhausted).
 //!
-//! At most [`MAX_ORIGINS`] slots, pending resolutions included, so at most
-//! that many resolvers run: when every slot is pending, a request for a new
-//! origin queues until one settles (resolving it uncached instead would
-//! open one resolver per request). Slots carry identities, so a late
+//! One exception to per origin: a plain `http` request while PAC or WPAD
+//! is in effect resolves its own URL, uncached, because the script sees the
+//! whole URL and may route by path (an `https` URL reaches PAC as
+//! `scheme://host:port/` only, as in Chromium, so its per-origin answer is
+//! exact). A pooled plain-`http` connection keeps the route it was opened
+//! with: connections are pooled per origin.
+//!
+//! At most [`MAX_ORIGINS`] slots, pending resolutions included, and at
+//! most that many resolutions in flight, uncached ones included: past that
+//! a request queues until one settles (a resolver per request would grow
+//! with the request rate while PAC / WPAD is slow). A cancelled request's
+//! queued entry holds only its completion sender. Slots carry identities, so a late
 //! failure report or resolver completion for an older route never evicts or
 //! replaces a newer one. A failed resolution goes direct for [`FAILED_TTL`]
 //! (what `WinHTTP`'s own auto-proxy does when no PAC / WPAD answers).
@@ -80,11 +88,26 @@ enum Slot {
     },
 }
 
+/// What one resolution is for.
+enum Job {
+    /// Cache slot `id` (if it is still that resolution's).
+    Slot(u64),
+    /// One request's path and query, uncached: plain `http` while PAC or
+    /// WPAD is in effect, where the script sees the whole URL and may route
+    /// by path (`https` URLs reach PAC as `scheme://host:port/` only, as in
+    /// Chromium, so their per-origin answer is exact).
+    Url(Box<str>, Mutex<Option<Waiter>>),
+}
+
 #[derive(Default)]
 struct State {
     routes: VecMap<Origin, Slot>,
-    /// Requests for new origins while every slot was pending, in order.
-    queued: VecDeque<(Origin, Waiter)>,
+    /// Requests waiting for a free resolver, in order (`Some` path: an
+    /// uncached [`Job::Url`]).
+    queued: VecDeque<(Origin, Option<Box<str>>, Waiter)>,
+    /// [`Job::Url`] resolutions in flight; they share the bound with the
+    /// pending slots.
+    once: usize,
     /// Proxies that refused a connection, skipped until the instant.
     bad: Vec<(Box<[u16]>, Instant)>,
     /// Last resolution id handed out.
@@ -92,14 +115,16 @@ struct State {
 }
 
 impl State {
-    /// No slot can take a new origin: all of them are pending resolutions
+    /// [`MAX_ORIGINS`] resolutions are in flight (pending slots plus
+    /// uncached ones): a new one waits. Otherwise a slot can always be had
     /// (an expired or other ready route is evicted for one).
-    fn full_of_pending(&self) -> bool {
-        self.routes.len() >= MAX_ORIGINS
-            && self
-                .routes
-                .iter()
-                .all(|(_, s)| matches!(s, Slot::Pending { .. }))
+    fn busy(&self) -> bool {
+        let pending = self
+            .routes
+            .iter()
+            .filter(|(_, s)| matches!(s, Slot::Pending { .. }))
+            .count();
+        pending + self.once >= MAX_ORIGINS
     }
 }
 
@@ -118,12 +143,13 @@ impl ProxyCache {
         crate::util::lock(&self.0)
     }
 
-    /// Run `then` with `origin`'s route: inline on a hit, else once the
-    /// (possibly shared) resolution completes.
+    /// Run `then` with the route of `uri` (whose origin is `origin`): inline
+    /// on a hit, else once the (possibly shared) resolution completes.
     pub(super) fn route(
         &self,
         session: &Arc<Session>,
         origin: &Origin,
+        uri: &http::Uri,
         then: impl FnOnce(Arc<Route>) + Send + 'static,
     ) {
         let s = self.lock();
@@ -135,25 +161,45 @@ impl ProxyCache {
             return then(route);
         }
         drop(s);
-        self.miss(session, origin, Box::new(then));
+        // A plain-http miss under PAC / WPAD resolves its own URL (a hit is
+        // a route resolved while neither was in effect, kept for its TTL).
+        let (auto_detect, pac) = if origin.secure {
+            (false, None)
+        } else {
+            ie_config()
+        };
+        let path = (auto_detect || pac.is_some()).then(|| {
+            uri.path_and_query()
+                .map_or("/", http::uri::PathAndQuery::as_str)
+                .into()
+        });
+        if let Some(job) = self.admit(origin, path, Box::new(then)) {
+            self.start(session, origin, job);
+        }
     }
 
-    /// [`Self::route`] past a cache hit; a synchronous resolver failure
-    /// settles the slot here and lets queued requests go.
-    fn miss(&self, session: &Arc<Session>, origin: &Origin, then: Waiter) {
-        if let Some(id) = self.admit(origin, then)
-            && Resolve::start(session, origin, id).is_err()
-        {
-            self.complete(origin, id, failed());
+    /// Start `job`; a synchronous resolver failure settles it here and lets
+    /// queued requests go.
+    fn start(&self, session: &Arc<Session>, origin: &Origin, job: Job) {
+        if let Err(job) = Resolve::start(session, origin, job) {
+            self.settle(origin, &job, failed());
             self.drain(session);
         }
     }
 
     /// Place `then`: with its origin's pending resolution, in the queue
-    /// when no slot is free, else in a new pending slot whose resolution
-    /// the caller starts (`Some(id)`).
-    fn admit(&self, origin: &Origin, then: Waiter) -> Option<u64> {
+    /// when [`State::busy`], else as a new resolution the caller starts:
+    /// a pending slot, or (`path`) an uncached [`Job::Url`].
+    fn admit(&self, origin: &Origin, path: Option<Box<str>>, then: Waiter) -> Option<Job> {
         let mut s = self.lock();
+        if path.is_some() {
+            if s.busy() {
+                s.queued.push_back((origin.clone(), path, then));
+                return None;
+            }
+            s.once += 1;
+            return path.map(|p| Job::Url(p, Mutex::new(Some(then))));
+        }
         match s.routes.get_mut(origin) {
             Some(Slot::Pending { waiters, .. }) => {
                 waiters.push(then);
@@ -184,8 +230,8 @@ impl ProxyCache {
                 s.routes.remove(&o);
             }
         }
-        if s.full_of_pending() {
-            s.queued.push_back((origin.clone(), then));
+        if s.busy() {
+            s.queued.push_back((origin.clone(), None, then));
             return None;
         }
         s.id += 1;
@@ -197,26 +243,40 @@ impl ProxyCache {
                 waiters: vec![then],
             },
         );
-        Some(id)
+        Some(Job::Slot(id))
     }
 
-    /// The next queued request, once a slot can take it.
-    fn next_queued(&self) -> Option<(Origin, Waiter)> {
+    /// The next queued request, once a resolver is free for it.
+    fn next_queued(&self) -> Option<(Origin, Option<Box<str>>, Waiter)> {
         let mut s = self.lock();
-        if s.full_of_pending() {
+        if s.busy() {
             return None;
         }
         s.queued.pop_front()
     }
 
-    /// A slot settled: queued requests go while slots are free (a loop, so
-    /// a run of synchronous resolver failures never recurses).
+    /// A resolution settled: queued requests go while resolvers are free
+    /// (a loop, so a run of synchronous resolver failures never recurses).
     fn drain(&self, session: &Arc<Session>) {
-        while let Some((origin, then)) = self.next_queued() {
-            if let Some(id) = self.admit(&origin, then)
-                && Resolve::start(session, &origin, id).is_err()
+        while let Some((origin, path, then)) = self.next_queued() {
+            if let Some(job) = self.admit(&origin, path, then)
+                && let Err(job) = Resolve::start(session, &origin, job)
             {
-                self.complete(&origin, id, failed());
+                self.settle(&origin, &job, failed());
+            }
+        }
+    }
+
+    /// Deliver `job`'s result: into its slot, or to its one request.
+    fn settle(&self, origin: &Origin, job: &Job, result: (Route, Duration)) {
+        match job {
+            Job::Slot(id) => self.complete(origin, *id, result),
+            Job::Url(_, waiter) => {
+                self.lock().once -= 1;
+                let waiter = crate::util::lock(waiter).take();
+                if let Some(waiter) = waiter {
+                    waiter(Arc::new(result.0));
+                }
             }
         }
     }
@@ -320,8 +380,7 @@ fn failed() -> (Route, Duration) {
 struct Resolve {
     session: Arc<Session>,
     origin: Origin,
-    /// The slot's resolution.
-    id: u64,
+    job: Job,
     resolver: Handle,
     /// Kept alive for the asynchronous call.
     url: Vec<u16>,
@@ -329,24 +388,33 @@ struct Resolve {
 }
 
 impl Resolve {
-    /// Start resolution `id` of `origin`; `Err` = it failed synchronously.
-    fn start(session: &Arc<Session>, origin: &Origin, id: u64) -> Result<(), ()> {
+    /// Start `job` for `origin`; `Err` (the job back) = it failed
+    /// synchronously.
+    fn start(session: &Arc<Session>, origin: &Origin, job: Job) -> Result<(), Job> {
         let mut raw = ptr::null_mut();
         // SAFETY: async session handle; `raw` receives the resolver.
         let rc = unsafe { wh::WinHttpCreateProxyResolver(session.handle.raw(), &raw mut raw) };
         if rc != 0 {
-            return Err(());
+            return Err(job);
         }
-        let resolver = Handle::new(raw, "WinHttpCreateProxyResolver").map_err(drop)?;
+        let Ok(resolver) = Handle::new(raw, "WinHttpCreateProxyResolver") else {
+            return Err(job);
+        };
         let flags = wh::WINHTTP_CALLBACK_FLAG_REQUEST_ERROR
             | wh::WINHTTP_CALLBACK_FLAG_GETPROXYFORURL_COMPLETE;
-        ffi::set_callback(resolver.raw(), callback, flags).map_err(drop)?;
+        if ffi::set_callback(resolver.raw(), callback, flags).is_err() {
+            return Err(job);
+        }
         let (auto_detect, pac) = ie_config();
         let (scheme, host) = (if origin.secure { "https" } else { "http" }, &origin.host);
+        let path = match &job {
+            Job::Url(path, _) => path,
+            Job::Slot(_) => "/",
+        };
         let url = if host.contains(':') {
-            ffi::wide(&format!("{scheme}://[{host}]:{}/", origin.port))
+            ffi::wide(&format!("{scheme}://[{host}]:{}{path}", origin.port))
         } else {
-            ffi::wide(&format!("{scheme}://{host}:{}/", origin.port))
+            ffi::wide(&format!("{scheme}://{host}:{}{path}", origin.port))
         };
         let mut opts = wh::WINHTTP_AUTOPROXY_OPTIONS {
             dwFlags: wh::WINHTTP_AUTOPROXY_ALLOW_STATIC
@@ -367,7 +435,7 @@ impl Resolve {
         let ctx = Arc::new(Self {
             session: Arc::clone(session),
             origin: origin.clone(),
-            id,
+            job,
             resolver,
             url,
             _pac: pac,
@@ -381,7 +449,8 @@ impl Resolve {
         if rc != ERROR_IO_PENDING {
             // SAFETY: no callback follows a synchronous failure.
             drop(unsafe { ffi::reclaim::<Self>(lent) });
-            return Err(());
+            let ctx = Arc::into_inner(ctx).expect("sole owner after a synchronous failure");
+            return Err(ctx.job);
         }
         Ok(())
     }
@@ -485,7 +554,7 @@ unsafe extern "system" fn callback(
             failed()
         };
         let proxies = &ctx.session.proxies;
-        proxies.complete(&ctx.origin, ctx.id, result);
+        proxies.settle(&ctx.origin, &ctx.job, result);
         proxies.drain(&ctx.session);
     });
 }
@@ -528,26 +597,66 @@ mod tests {
     fn a_full_cache_queues_instead_of_resolving_uncached() {
         let cache = ProxyCache::default();
         let none = || -> Waiter { Box::new(|_| {}) };
+        let slot = |job: Option<Job>| match job {
+            Some(Job::Slot(id)) => id,
+            _ => panic!("expected a new slot"),
+        };
         let ids: Vec<u64> = (0..MAX_ORIGINS)
-            .map(|i| {
-                cache
-                    .admit(&origin(&format!("h{i}")), none())
-                    .expect("a slot")
-            })
+            .map(|i| slot(cache.admit(&origin(&format!("h{i}")), None, none())))
             .collect();
         let (tx, rx) = std::sync::mpsc::channel();
         let late = origin("late");
         let waiter: Waiter = Box::new(move |r: Arc<Route>| {
             let _ = tx.send(r.0.len());
         });
-        assert_eq!(cache.admit(&late, waiter), None, "queued, no resolver");
+        assert!(
+            cache.admit(&late, None, waiter).is_none(),
+            "queued, no resolver"
+        );
         assert!(cache.next_queued().is_none(), "still no free slot");
         cache.complete(&origin("h0"), ids[0], failed());
-        let (o, then) = cache.next_queued().expect("a slot settled");
-        let id = cache.admit(&o, then).expect("its own slot");
+        let (o, path, then) = cache.next_queued().expect("a slot settled");
+        let id = slot(cache.admit(&o, path, then));
         cache.complete(&late, id, failed());
         assert_eq!(rx.try_recv(), Ok(1));
         assert!(cache.cached(&late).is_some());
+    }
+
+    /// A per-URL (uncached) resolution counts against the resolver bound
+    /// like a pending slot, is never cached, and its one request gets the
+    /// route.
+    #[test]
+    fn per_url_resolutions_share_the_bound_and_stay_uncached() {
+        let cache = ProxyCache::default();
+        let none = || -> Waiter { Box::new(|_| {}) };
+        let plain = |host: &str| Origin {
+            secure: false,
+            host: host.into(),
+            port: 80,
+        };
+        for i in 0..MAX_ORIGINS - 1 {
+            assert!(
+                cache
+                    .admit(&origin(&format!("h{i}")), None, none())
+                    .is_some()
+            );
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waiter: Waiter = Box::new(move |r: Arc<Route>| {
+            let _ = tx.send(r.0.len());
+        });
+        let job = cache
+            .admit(&plain("p"), Some("/a?b".into()), waiter)
+            .expect("the last free resolver");
+        assert!(matches!(&job, Job::Url(path, _) if &**path == "/a?b"));
+        assert!(
+            cache.admit(&plain("q"), Some("/".into()), none()).is_none(),
+            "bound reached: queued"
+        );
+        cache.settle(&plain("p"), &job, failed());
+        assert_eq!(rx.try_recv(), Ok(1));
+        assert!(cache.cached(&plain("p")).is_none(), "never cached");
+        assert!(cache.next_queued().is_some(), "its resolver is free again");
     }
 
     /// Refusing proxies are remembered within a bound.
