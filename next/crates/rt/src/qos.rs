@@ -54,19 +54,41 @@ impl Qos {
 /// The OS error when a knob cannot be applied (for example `SCHED_IDLE` under a seccomp
 /// filter); the thread keeps its previous class.
 pub fn set_current(qos: Qos) -> std::io::Result<()> {
-    todo!("U1/U2/U3: the per-OS knob table")
+    crate::sys::set_qos(qos)?;
+    CURRENT.set(qos);
+    Ok(())
 }
 
 /// The class last applied to the calling thread with [`set_current`] ([`Qos::Default`]
 /// for a thread that never set one).
 pub fn current() -> Qos {
-    todo!("U1/U2/U3: the per-OS knob table")
+    CURRENT.get()
 }
 
 /// Runs `f` with the calling thread at `qos`, restoring the previous class on exit, also
 /// on unwind. A knob that cannot be applied leaves the class unchanged (best effort).
 pub fn scoped<R>(qos: Qos, f: impl FnOnce() -> R) -> R {
-    todo!("U1/U2/U3: the per-OS knob table")
+    /// Puts the previous class back on drop, so an unwind restores it too.
+    struct Restore(Qos);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            if current() != self.0 {
+                // Best effort: the class that was applied before can be applied again.
+                let _ = set_current(self.0);
+            }
+        }
+    }
+    let _restore = Restore(current());
+    if current() != qos {
+        // Best effort by contract: a refused knob leaves the class as it was.
+        let _ = set_current(qos);
+    }
+    f()
+}
+
+thread_local! {
+    /// The class last applied to this thread with [`set_current`].
+    static CURRENT: std::cell::Cell<Qos> = const { std::cell::Cell::new(Qos::Default) };
 }
 
 #[cfg(test)]

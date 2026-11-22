@@ -297,3 +297,8 @@ fn wait(signal: &Signal) {
         }
     }
 }
+
+/// Applies `qos` to the calling thread (the `rt::qos` table).
+pub(crate) fn set_qos(qos: Qos) -> io::Result<()> {
+    todo!("U2: the per-OS knob table")
+}

@@ -57,3 +57,8 @@ impl TimerReg {
 pub(crate) fn submit(qos: Qos, job: Job) -> io::Result<()> {
     todo!("U3: dispatch_async_f on the QoS global queue")
 }
+
+/// Applies `qos` to the calling thread (`pthread_set_qos_class_self_np`).
+pub(crate) fn set_qos(qos: Qos) -> io::Result<()> {
+    todo!("U3: the per-OS knob table")
+}

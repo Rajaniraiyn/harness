@@ -291,3 +291,8 @@ pub(crate) fn submit(qos: Qos, job: Job) -> io::Result<()> {
     }
     Ok(())
 }
+
+/// Applies `qos` to the calling thread (the `rt::qos` table).
+pub(crate) fn set_qos(qos: Qos) -> io::Result<()> {
+    todo!("U1: the per-OS knob table")
+}
