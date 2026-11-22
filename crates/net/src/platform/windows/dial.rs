@@ -164,7 +164,9 @@ impl Dials {
         let mut inner = crate::util::lock(&self.inner);
         let gone = dialing(&inner, origin).and_then(|i| match &mut inner[i] {
             (_, State::Dialing(waiting)) => {
-                let at = waiting.iter().position(|w| std::ptr::eq(Arc::as_ptr(w), t))?;
+                let at = waiting
+                    .iter()
+                    .position(|w| std::ptr::eq(Arc::as_ptr(w), t))?;
                 Some(waiting.remove(at))
             }
             _ => None,
@@ -211,7 +213,11 @@ mod tests {
     #[test]
     fn keys_are_https_origins() {
         let key = |u: &str| super::origin_key(&u.parse().unwrap());
-        assert_eq!(key("http://a.example:443/"), None, "cleartext is never gated");
+        assert_eq!(
+            key("http://a.example:443/"),
+            None,
+            "cleartext is never gated"
+        );
         assert_eq!(key("https://A.example/x"), key("https://a.example:443/y"));
         assert_ne!(key("https://a.example/"), key("https://a.example:8443/"));
     }

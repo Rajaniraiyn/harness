@@ -171,7 +171,9 @@ pub(crate) struct DefaultHeaders(pub(crate) Vec<(String, String)>);
 
 impl std::fmt::Debug for DefaultHeaders {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_list().entries(self.0.iter().map(|(name, _)| name)).finish()
+        f.debug_list()
+            .entries(self.0.iter().map(|(name, _)| name))
+            .finish()
     }
 }
 

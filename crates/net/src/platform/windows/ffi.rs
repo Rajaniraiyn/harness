@@ -650,7 +650,11 @@ fn ex_api() -> &'static ExApi {
         // stays loaded anyway).
         // SAFETY: System32 DLL by name.
         let module = unsafe {
-            LoadLibraryExW(w!("winhttp.dll"), ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32)
+            LoadLibraryExW(
+                w!("winhttp.dll"),
+                ptr::null_mut(),
+                LOAD_LIBRARY_SEARCH_SYSTEM32,
+            )
         };
         let resolve = |name: &CStr| -> FARPROC {
             if module.is_null() {
@@ -1007,7 +1011,9 @@ fn query_headers_ex(request: Hinternet) -> Option<Result<HeaderMap, NetError>> {
                     let name = unsafe { CStr::from_ptr(name.cast()) };
                     // SAFETY: as above.
                     let value = unsafe { CStr::from_ptr(value.cast()) };
-                    if let Err(e) = try_append_header_bytes(&mut map, name.to_bytes(), value.to_bytes()) {
+                    if let Err(e) =
+                        try_append_header_bytes(&mut map, name.to_bytes(), value.to_bytes())
+                    {
                         return Some(Err(e));
                     }
                 }

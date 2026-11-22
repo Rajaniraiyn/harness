@@ -424,7 +424,10 @@ mod tests {
     #[test]
     fn redacted_url() {
         let f = |u: &str| format!("{:?}", super::RedactedUrl(u));
-        assert_eq!(f("https://u:p@h.example/x@y"), "\"https://<redacted>@h.example/x@y\"");
+        assert_eq!(
+            f("https://u:p@h.example/x@y"),
+            "\"https://<redacted>@h.example/x@y\""
+        );
         assert_eq!(f("https://h.example/a@b"), "\"https://h.example/a@b\"");
         assert_eq!(f("/path"), "\"/path\"");
     }

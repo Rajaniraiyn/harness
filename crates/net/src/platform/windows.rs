@@ -14,10 +14,10 @@ mod ffi;
 mod native;
 #[cfg(feature = "winsock-transport")]
 mod proxy;
-#[cfg(feature = "winsock-transport")]
-mod vecmap;
 #[cfg(not(feature = "winsock-transport"))]
 mod transfer;
+#[cfg(feature = "winsock-transport")]
+mod vecmap;
 #[cfg(not(feature = "winsock-transport"))]
 mod ws;
 
@@ -307,7 +307,8 @@ fn open_session(options: &ClientOptions, access: &Access) -> Result<Session, Net
     #[cfg(not(feature = "winsock-transport"))]
     if h3 {
         // Session-only option.
-        let budget = quic_handshake_budget(options.timeouts.connect.unwrap_or(super::DEFAULT_CONNECT));
+        let budget =
+            quic_handshake_budget(options.timeouts.connect.unwrap_or(super::DEFAULT_CONNECT));
         let ms = u32::try_from(budget.as_millis()).unwrap_or(u32::MAX);
         ffi::tune(h, wh::WINHTTP_OPTION_HTTP3_HANDSHAKE_TIMEOUT, ms.max(1));
     }
@@ -547,7 +548,6 @@ impl Origin {
     fn require(req: &Prepared) -> Result<Self, NetError> {
         Self::of(&req.uri).ok_or_else(|| NetError::Invalid(format!("URL has no host: {}", req.url)))
     }
-
 }
 
 /// The credential headers of a request `WinHTTP` follows redirects for
@@ -720,10 +720,21 @@ mod proxy_tests {
                 bypass: Vec::new(),
             })
         };
-        assert_eq!(p(Some("h:1"), Some("s:2")).as_deref(), Some("http=h:1;https=s:2"));
+        assert_eq!(
+            p(Some("h:1"), Some("s:2")).as_deref(),
+            Some("http=h:1;https=s:2")
+        );
         assert_eq!(p(Some("h:1"), Some("h:1")).as_deref(), Some("h:1"));
-        assert_eq!(p(Some("h:1"), None).as_deref(), Some("h:1"), "https falls back to http");
-        assert_eq!(p(None, Some("s:2")).as_deref(), Some("https=s:2"), "http goes direct");
+        assert_eq!(
+            p(Some("h:1"), None).as_deref(),
+            Some("h:1"),
+            "https falls back to http"
+        );
+        assert_eq!(
+            p(None, Some("s:2")).as_deref(),
+            Some("https=s:2"),
+            "http goes direct"
+        );
         assert_eq!(p(None, None), None);
     }
 }

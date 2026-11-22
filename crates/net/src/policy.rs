@@ -157,7 +157,11 @@ pub(crate) fn is_credential(name: &http::HeaderName, value: &http::HeaderValue) 
 
 /// Remove every credential header ([`is_credential`]; all values of a name
 /// one of whose values is sensitive).
-#[cfg(any(target_os = "linux", feature = "winsock-transport", target_os = "android"))]
+#[cfg(any(
+    target_os = "linux",
+    feature = "winsock-transport",
+    target_os = "android"
+))]
 pub(crate) fn strip_credentials(headers: &mut HeaderMap) {
     for name in &CREDENTIAL_HEADERS {
         headers.remove(name);
@@ -251,7 +255,11 @@ pub(crate) fn follow(
 ///
 /// # Errors
 /// [`NetError::TooManyRedirects`].
-#[cfg(any(target_os = "linux", feature = "winsock-transport", target_os = "android"))]
+#[cfg(any(
+    target_os = "linux",
+    feature = "winsock-transport",
+    target_os = "android"
+))]
 pub(crate) fn next_hop(
     req: &crate::platform::Prepared,
     hops: u32,
@@ -279,7 +287,11 @@ pub(crate) fn next_hop(
 
 /// A decided redirect ([`next_hop`]), applied once the current hop's
 /// request is done with (its body may still be uploading until then).
-#[cfg(any(target_os = "linux", feature = "winsock-transport", target_os = "android"))]
+#[cfg(any(
+    target_os = "linux",
+    feature = "winsock-transport",
+    target_os = "android"
+))]
 #[derive(Debug)]
 pub(crate) struct Hop {
     uri: Uri,
@@ -288,7 +300,11 @@ pub(crate) struct Hop {
     strip_credentials: bool,
 }
 
-#[cfg(any(target_os = "linux", feature = "winsock-transport", target_os = "android"))]
+#[cfg(any(
+    target_os = "linux",
+    feature = "winsock-transport",
+    target_os = "android"
+))]
 impl Hop {
     /// Rewrite `req` into the next hop's request (method, URL, body and
     /// body headers, credentials) and count the hop.
@@ -310,7 +326,11 @@ impl Hop {
 }
 
 /// A response's `Location` value, when it is text.
-#[cfg(any(target_os = "linux", feature = "winsock-transport", target_os = "android"))]
+#[cfg(any(
+    target_os = "linux",
+    feature = "winsock-transport",
+    target_os = "android"
+))]
 pub(crate) fn location(headers: &HeaderMap) -> Option<&str> {
     headers.get(http::header::LOCATION)?.to_str().ok()
 }
@@ -498,11 +518,11 @@ impl CustomProxy {
     /// entry: `host`, `*.domain` (any subdomain), `<local>` (single-label
     /// names), `*`.
     #[cfg(any(
-    target_os = "linux",
-    feature = "winsock-transport",
-    target_os = "android",
-    test
-))]
+        target_os = "linux",
+        feature = "winsock-transport",
+        target_os = "android",
+        test
+    ))]
     pub(crate) fn bypasses(&self, host: &str) -> bool {
         self.bypass.iter().any(|p| match &**p {
             "*" => true,

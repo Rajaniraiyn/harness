@@ -17,7 +17,7 @@ use block2::RcBlock;
 use bytes::Bytes;
 use objc2::AnyThread;
 use objc2::rc::{AutoreleasePool, Retained};
-use objc2_foundation::{NSData, NSString, NSUTF8StringEncoding, NSURL};
+use objc2_foundation::{NSData, NSString, NSURL, NSUTF8StringEncoding};
 
 /// [`Bytes`] known to be UTF-8 — the only input to `NoCopy` [`NSString`].
 #[derive(Debug)]
@@ -183,11 +183,7 @@ pub(super) fn bytes_from_nsdata(data: &NSData) -> Bytes {
 #[inline(never)]
 fn nocopy_bytes<R>(
     bytes: Bytes,
-    init: impl FnOnce(
-        NonNull<c_void>,
-        usize,
-        &block2::DynBlock<dyn Fn(NonNull<c_void>, usize)>,
-    ) -> R,
+    init: impl FnOnce(NonNull<c_void>, usize, &block2::DynBlock<dyn Fn(NonNull<c_void>, usize)>) -> R,
 ) -> Option<R> {
     let ptr = NonNull::new(bytes.as_ptr().cast_mut().cast::<c_void>())?;
     let len = bytes.len();
@@ -215,7 +211,8 @@ mod tests {
     #[test]
     fn utf8_bytes_to_nsstring_round_trip() {
         // SAFETY: static ASCII is UTF-8.
-        let s = unsafe { Utf8Bytes::from_utf8_unchecked(Bytes::from_static(b"hi")) }.into_nsstring();
+        let s =
+            unsafe { Utf8Bytes::from_utf8_unchecked(Bytes::from_static(b"hi")) }.into_nsstring();
         autoreleasepool(|pool| {
             assert_eq!(s.to_owned_string_in(pool), "hi");
         });

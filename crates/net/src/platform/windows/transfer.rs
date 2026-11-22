@@ -385,7 +385,11 @@ fn open(
     let dial = (req.h3 && session.h3)
         .then(|| dial::origin_key(&req.uri))
         .flatten();
-    if req.body.as_ref().is_some_and(|b| u32::try_from(b.len()).is_err()) {
+    if req
+        .body
+        .as_ref()
+        .is_some_and(|b| u32::try_from(b.len()).is_err())
+    {
         return Err(NetError::Invalid(
             "request body of 4 GiB or more is not supported by WinHTTP".into(),
         ));
@@ -587,8 +591,10 @@ impl Transfer {
     /// The connection is chosen: a pilot sends the requests held for it.
     /// A transfer already over (cancelled, its dial handed on) says nothing.
     fn open_dial(&self) {
-        let (Some(origin), PILOT) = (self.dial, self.flags.load(Ordering::Acquire) & (PILOT | DONE))
-        else {
+        let (Some(origin), PILOT) = (
+            self.dial,
+            self.flags.load(Ordering::Acquire) & (PILOT | DONE),
+        ) else {
             return;
         };
         let Some(Some(protocol)) = self.gate.call(ffi::protocol_used) else {
@@ -607,7 +613,11 @@ impl Transfer {
                 // TCP answered: the waiters follow it there, without HTTP/3
                 // (a resend too).
                 t.gate.call(|h| {
-                    ffi::set_option(h, wh::WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL, &wh::WINHTTP_PROTOCOL_FLAG_HTTP2)
+                    ffi::set_option(
+                        h,
+                        wh::WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL,
+                        &wh::WINHTTP_PROTOCOL_FLAG_HTTP2,
+                    )
                 });
                 if let Some(again) = crate::util::lock(&t.resend).as_mut() {
                     again.req.h3 = false;
@@ -750,7 +760,14 @@ impl Transfer {
                 attempt,
             } = again;
             let role = self.flags.load(Ordering::Acquire) & (PILOT | WARM);
-            if let Err(err) = open(&self.session.1, &options, req, tx.clone(), attempt + 1, role) {
+            if let Err(err) = open(
+                &self.session.1,
+                &options,
+                req,
+                tx.clone(),
+                attempt + 1,
+                role,
+            ) {
                 self.end_dial(Some(&err));
                 tx.fail(err);
             }

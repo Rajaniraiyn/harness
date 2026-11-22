@@ -1598,7 +1598,9 @@ fn run_hop<'a>(
             .cast_local::<JString<'_>>(val)
             .map_err(|e| jerr(env, e))?;
         match (opt_string(env, &key)?, opt_string(env, &val)?) {
-            (Some(k), Some(v)) => try_append_header_bytes(&mut headers, k.as_bytes(), v.as_bytes())?,
+            (Some(k), Some(v)) => {
+                try_append_header_bytes(&mut headers, k.as_bytes(), v.as_bytes())?
+            }
             (None, Some(line)) if i == 0 => {
                 version = if line.starts_with("HTTP/1.0") {
                     Some(Version::HTTP_10)

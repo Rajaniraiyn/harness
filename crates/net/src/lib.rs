@@ -309,7 +309,10 @@ fn normalize_scheme(url: String, kind: Kind) -> Result<String, NetError> {
 /// `http(s)` / `ws(s)` URL with a host, and no query or fragment the
 /// appended path would land in (or be cut off with).
 fn check_base_url(base: &str) -> Result<(), NetError> {
-    let uri = base.parse::<Uri>().ok().filter(|_| !base.contains(['?', '#']));
+    let uri = base
+        .parse::<Uri>()
+        .ok()
+        .filter(|_| !base.contains(['?', '#']));
     let scheme = uri.as_ref().and_then(Uri::scheme_str).unwrap_or_default();
     let host = uri.as_ref().and_then(Uri::host).unwrap_or_default();
     if !host.is_empty()
@@ -404,7 +407,10 @@ mod tests {
             .default_header("authorization", "Bearer s3cret")
             .default_header("x-keep", "visible");
         let shown = format!("{options:?}");
-        assert!(!shown.contains("s3cret") && shown.contains("authorization"), "{shown}");
+        assert!(
+            !shown.contains("s3cret") && shown.contains("authorization"),
+            "{shown}"
+        );
         let map = default_headers(&options).unwrap();
         assert!(map.get(http::header::AUTHORIZATION).unwrap().is_sensitive());
         assert!(!map.get("x-keep").unwrap().is_sensitive());

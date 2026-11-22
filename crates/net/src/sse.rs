@@ -471,7 +471,10 @@ impl SseDecoder {
     /// the `id` in effect at the last dispatched block (blank line), so an
     /// event cut off mid-block is fetched again.
     pub fn last_event_id(&self) -> &str {
-        self.st.committed_id.as_ref().map_or("", |h| h.get(&self.chunk))
+        self.st
+            .committed_id
+            .as_ref()
+            .map_or("", |h| h.get(&self.chunk))
     }
 
     /// Latest valid `retry` (reconnection time, ms).

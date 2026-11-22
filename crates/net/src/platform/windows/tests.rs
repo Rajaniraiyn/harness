@@ -1595,7 +1595,11 @@ fn deadlines_at_the_edges_still_fire() {
     let t0 = Instant::now();
     let r = block_on(c.connect_ws(Request::get(format!("ws://127.0.0.1:{silent}/"))));
     assert_eq!(r.err(), Some(NetError::timeout(TimeoutPhase::Connect)));
-    assert!(t0.elapsed() < Duration::from_millis(1_500), "{:?}", t0.elapsed());
+    assert!(
+        t0.elapsed() < Duration::from_millis(1_500),
+        "{:?}",
+        t0.elapsed()
+    );
     wait_zero(&LIVE_TRANSFERS, "transfers");
     wait_zero(&LIVE_WS, "sockets");
 }
@@ -1686,17 +1690,29 @@ fn live_winsock_http3_and_udp_fallback() {
             times.push(start.elapsed());
             assert_ne!(v, Some(Version::HTTP_3), "no QUIC there");
         }
-        eprintln!("{tcp_only} via TCP: first {:?}, then {:?}", times[0], times[1]);
-        assert!(times[0] < Duration::from_secs(5), "fallback within the budget");
+        eprintln!(
+            "{tcp_only} via TCP: first {:?}, then {:?}",
+            times[0], times[1]
+        );
+        assert!(
+            times[0] < Duration::from_secs(5),
+            "fallback within the budget"
+        );
         assert!(times[1] < times[0], "penalized: no second QUIC wait");
         // Its edge refuses SChannel's QUIC ClientHello (TLS internal_error;
         // MsQuic on SChannel too): TCP at once, no budget spent.
         let start = Instant::now();
-        let resp = client.send(Request::get("https://www.apple.com/")).await.expect("apple");
+        let resp = client
+            .send(Request::get("https://www.apple.com/"))
+            .await
+            .expect("apple");
         let v = resp.version();
         drop(resp.bytes().await);
         eprintln!("www.apple.com: {v:?} in {:?}", start.elapsed());
-        assert!(start.elapsed() < Duration::from_secs(2), "refused handshake falls back fast");
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "refused handshake falls back fast"
+        );
     });
     wait_zero(&LIVE_TRANSFERS, "transfers");
 }
@@ -1806,7 +1822,10 @@ fn cancelled_waiters_leave_a_stalled_dial() {
             );
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert!(!pilot.is_finished(), "the pilot settled first; the test proves nothing");
+        assert!(
+            !pilot.is_finished(),
+            "the pilot settled first; the test proves nothing"
+        );
         assert!(pilot.join().expect("join").is_some());
     });
     wait_zero(&LIVE_TRANSFERS, "transfers");

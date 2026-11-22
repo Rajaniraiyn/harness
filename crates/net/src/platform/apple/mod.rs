@@ -834,9 +834,8 @@ fn parse_response(
         unsafe { &*(std::ptr::from_ref(&*dict).cast()) };
     // `with_capacity` panics past `http`'s own limit.
     let cap = typed.count().min(crate::util::MAX_HEAD_FIELDS);
-    let headers = RefCell::new(
-        HeaderMap::try_with_capacity(cap).map_err(|_| crate::util::head_too_large())?,
-    );
+    let headers =
+        RefCell::new(HeaderMap::try_with_capacity(cap).map_err(|_| crate::util::head_too_large())?);
     let overflow = std::cell::Cell::new(false);
     let append = StackBlock::new(|key: NonNull<NSString>, val: NonNull<AnyObject>, _| {
         // SAFETY: Foundation keeps key/value live for this callback.

@@ -666,9 +666,9 @@ impl Easy {
             // curl's NOPROXY has no `<local>` and matches a bare host's
             // subdomains too.
             ProxyOptions::Custom(c) => {
-                let host = target
-                    .host()
-                    .map_or_else(String::new, |h| crate::util::unbracket(h).to_ascii_lowercase());
+                let host = target.host().map_or_else(String::new, |h| {
+                    crate::util::unbracket(h).to_ascii_lowercase()
+                });
                 let Some(p) = c.for_target(target).filter(|_| !c.bypasses(&host)) else {
                     // Direct (a build without proxy support reads no proxy
                     // environment either).
@@ -909,7 +909,6 @@ impl Inbox {
         };
         waiters.wake();
     }
-
 }
 
 impl InboxState {
@@ -1221,9 +1220,7 @@ unsafe extern "C" fn header_cb(
     let line = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), total) };
     // The final head wakes the consumer; a failed head or a panic aborts
     // the transfer (0).
-    let ok = rt::os_callback(|| {
-        header(t, line).map_err(|e| t.tx.fail(e)).is_ok()
-    });
+    let ok = rt::os_callback(|| header(t, line).map_err(|e| t.tx.fail(e)).is_ok());
     if ok == Some(true) { total } else { 0 }
 }
 
@@ -1994,13 +1991,17 @@ impl PlatformClient {
             id,
             handle: Arc::clone(&handle),
         }));
-        handle.post(Cmd::Start(transfer(curl()?, &self.options, id, req, 0, tx)?))
+        handle.post(Cmd::Start(transfer(
+            curl()?,
+            &self.options,
+            id,
+            req,
+            0,
+            tx,
+        )?))
     }
 
-    pub(crate) async fn connect_ws(
-        &self,
-        req: Prepared,
-    ) -> Result<PlatformWebSocket, NetError> {
+    pub(crate) async fn connect_ws(&self, req: Prepared) -> Result<PlatformWebSocket, NetError> {
         let api = curl()?;
         if api.ws_send.is_none() || api.ws_recv.is_none() {
             return Err(NetError::Unsupported(
@@ -2442,7 +2443,10 @@ mod tests {
         ];
         let (t, mut body, r) = feed(req, &lines);
         r.unwrap();
-        assert!(head(&mut body).is_none(), "a followed redirect is not delivered");
+        assert!(
+            head(&mut body).is_none(),
+            "a followed redirect is not delivered"
+        );
         let next = t.finish(CURLE_OK).expect("next hop");
         assert_eq!(next.hops, 1);
         assert_eq!(next.req.uri, "https://api.example:8443/v2");
