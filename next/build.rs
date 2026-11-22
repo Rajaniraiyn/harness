@@ -37,10 +37,8 @@ fn main() {
         // No COFF group table (the POGO debug-directory entry, ~1 KB):
         // only size tools and MSVC PGO read it, never the loader.
         "/NOCOFFGRPINFO",
-        // WinHTTP (and what it pulls in) loads on the first request, not at
-        // start: an idle REPL measured 4.43 -> 4.02 MB working set, 824 -> 712 KB
-        // private, start time unchanged; +2.5 KB for the delay-load helper.
-        "/DELAYLOAD:winhttp.dll",
+        // U5 restores "/DELAYLOAD:winhttp.dll" with the WinHTTP transport: it loads on
+        // the first request, not at start (idle REPL 4.43 -> 4.02 MB working set).
         // std imports ProcessPrng for RandomState; nothing in the default
         // build seeds one, so the DLL (and a loader thread) never loads:
         // idle working set another -144 KB.

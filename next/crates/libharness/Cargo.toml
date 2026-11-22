@@ -27,6 +27,7 @@ http = ["net", "net/http"]
 
 [dependencies]
 rt = { workspace = true }
+futures-core = { workspace = true }
 net = { workspace = true, optional = true }
 term = { workspace = true, optional = true }
 find = { workspace = true, optional = true }

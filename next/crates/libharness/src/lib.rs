@@ -13,6 +13,11 @@
 
 pub use rt;
 
+/// The async-sequence trait every libharness stream implements (bodies, SSE events, key
+/// events, turns, pipes): `futures_core::Stream`, shaped to become
+/// `std::async_iter::AsyncIterator`. Re-exported so a consumer needs no other crate.
+pub use futures_core::Stream;
+
 #[cfg(feature = "agent")]
 pub use agent;
 #[cfg(feature = "find")]
