@@ -81,9 +81,13 @@ jni = { version = "0.22", default-features = false }
 # Per-OS stacks (curl, Apple, Android) add their crates with their units (U3, U6–U8).
 unicode-segmentation = "1"
 unicode-width = "0.2"
-# Test-only: the loopback server's TLS (SPEC §10.2 step 2).
+# Test-only: the loopback server's TLS and HTTP/2 (SPEC §10.2 step 2).
 rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
 rcgen = { version = "0.14", default-features = false, features = ["ring", "crypto", "pem"] }
+h2 = "0.4"
+tokio = { version = "1", default-features = false, features = ["macros", "net", "rt", "time"] }
+tokio-rustls = { version = "0.26", default-features = false }
+tokio-util = { version = "0.7", default-features = false, features = ["io-util"] }
 # Internal packages (opt-level 3 data path) and the test-only kit.
 rt = { path = "crates/rt" }
 net = { path = "crates/net" }

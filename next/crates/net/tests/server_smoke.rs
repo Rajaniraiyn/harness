@@ -1,5 +1,4 @@
-//! Verifies the loopback test server itself with plain std sockets (and rustls for TLS),
-//! independent of net's client.
+//! Verifies the loopback test server with std sockets, rustls, and the h2 client.
 
 mod support;
 
@@ -265,22 +264,29 @@ fn ws_echoes_frames_and_closes() {
     );
 }
 
-#[test]
 #[cfg(net_test_tls)]
-fn tls_serves_small_to_a_client_trusting_the_cert() {
-    let server = server::start();
+fn tls_config(server: &server::Server, alpn: &[u8]) -> Arc<rustls::ClientConfig> {
     let mut roots = rustls::RootCertStore::empty();
     roots
         .add(CertificateDer::from(server.cert_der().to_vec()))
         .expect("trust cert");
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let config = rustls::ClientConfig::builder_with_provider(provider)
+    let mut config = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .expect("TLS versions")
         .with_root_certificates(roots)
         .with_no_client_auth();
+    config.alpn_protocols.push(alpn.to_vec());
+    Arc::new(config)
+}
+
+#[test]
+#[cfg(net_test_tls)]
+fn tls_serves_small_to_a_client_trusting_the_cert() {
+    let server = server::start();
+    let config = tls_config(server, b"http/1.1");
     let name = ServerName::try_from("localhost").expect("server name");
-    let conn = rustls::ClientConnection::new(Arc::new(config), name).expect("client connection");
+    let conn = rustls::ClientConnection::new(config, name).expect("client connection");
     let tcp = TcpStream::connect(server.tls_addr()).expect("connect");
     tcp.set_read_timeout(Some(Duration::from_secs(10)))
         .expect("timeout");
@@ -288,10 +294,364 @@ fn tls_serves_small_to_a_client_trusting_the_cert() {
     let path = "/small?tag=tls";
     tls.write_all(get(path).as_bytes()).expect("write");
     let res = read_response(&mut BufReader::new(&mut tls));
+    assert_eq!(tls.conn.alpn_protocol(), Some(&b"http/1.1"[..]));
     assert_eq!(
         (res.status, res.body.as_slice()),
         (200, &b"hello, world\n"[..])
     );
     assert_eq!(server.seen(path).len(), 1);
     assert!(server.tls_url(path).starts_with("https://"));
+}
+
+#[cfg(net_test_tls)]
+mod http2 {
+    use std::future::{Future, poll_fn};
+    use std::pin::Pin;
+    use std::task::Poll;
+    use std::time::Duration;
+
+    use bytes::Bytes;
+    use h2::client::{ResponseFuture, SendRequest};
+    use h2::{Reason, RecvStream, SendStream};
+    use http::{Request, Response, Version};
+    use rustls::pki_types::ServerName;
+    use tokio::io::{AsyncRead, AsyncWrite};
+    use tokio::net::TcpStream;
+    use tokio::task::JoinHandle;
+
+    use super::{pattern, server, tls_config};
+
+    fn check(test: impl Future<Output = ()>) {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime")
+            .block_on(async {
+                tokio::time::timeout(Duration::from_secs(10), test)
+                    .await
+                    .expect("HTTP/2 smoke test deadline");
+            });
+    }
+
+    struct Client {
+        send: SendRequest<Bytes>,
+        driver: JoinHandle<Result<(), h2::Error>>,
+    }
+
+    impl Client {
+        async fn tls() -> Self {
+            let server = server::start();
+            let tcp = TcpStream::connect(server.tls_addr()).await.expect("TCP");
+            let config = tls_config(server, b"h2");
+            let name = ServerName::try_from("localhost").expect("name");
+            let tls = tokio_rustls::TlsConnector::from(config)
+                .connect(name, tcp)
+                .await
+                .expect("TLS");
+            assert_eq!(
+                tls.get_ref().1.alpn_protocol(),
+                Some(&b"h2"[..]),
+                "TLS selected HTTP/2"
+            );
+            Self::handshake(tls).await
+        }
+
+        async fn handshake(io: impl AsyncRead + AsyncWrite + Unpin + Send + 'static) -> Self {
+            let (send, conn) = h2::client::handshake(io).await.expect("h2 handshake");
+            Self {
+                send,
+                driver: tokio::spawn(conn),
+            }
+        }
+
+        async fn start(&mut self, request: Request<Bytes>) -> (ResponseFuture, SendStream<Bytes>) {
+            poll_fn(|cx| self.send.poll_ready(cx)).await.expect("ready");
+            let (parts, body) = request.into_parts();
+            let end = body.is_empty();
+            let (response, mut send) = self
+                .send
+                .send_request(Request::from_parts(parts, ()), end)
+                .expect("request");
+            if !end {
+                send.send_data(body, true).expect("upload");
+            }
+            (response, send)
+        }
+
+        async fn get(&mut self, path: &str) -> (ResponseFuture, SendStream<Bytes>) {
+            self.start(
+                Request::get(server::start().tls_url(path))
+                    .version(Version::HTTP_2)
+                    .body(Bytes::new())
+                    .expect("request"),
+            )
+            .await
+        }
+
+        async fn response(&mut self, path: &str) -> Response<RecvStream> {
+            self.get(path).await.0.await.expect("head")
+        }
+    }
+
+    async fn read_body(mut stream: RecvStream) -> Result<Vec<u8>, h2::Error> {
+        let mut body = Vec::new();
+        while let Some(data) = stream.data().await {
+            let data = data?;
+            stream.flow_control().release_capacity(data.len())?;
+            body.extend_from_slice(&data);
+        }
+        Ok(body)
+    }
+
+    #[test]
+    fn small_bytes_echo_and_connection_serials() {
+        check(async {
+            let mut client = Client::tls().await;
+            let small = "/small?tag=h2-serial";
+            let bytes = "/bytes?n=150000&chunked=1&tag=h2-serial";
+            let echo = "/echo?tag=h2-serial";
+            let response = client.response(small).await;
+            assert_eq!(response.version(), Version::HTTP_2);
+            assert_eq!(response.status(), 200);
+            assert_eq!(response.headers()["content-length"], "13");
+            assert_eq!(
+                read_body(response.into_body()).await.expect("small"),
+                b"hello, world\n"
+            );
+
+            let response = client.response(bytes).await;
+            assert_eq!(response.status(), 200);
+            assert_eq!(
+                response.headers()["content-type"],
+                "application/octet-stream"
+            );
+            assert!(!response.headers().contains_key("transfer-encoding"));
+            assert!(!response.headers().contains_key("content-length"));
+            assert_eq!(
+                read_body(response.into_body()).await.expect("bytes"),
+                pattern(150_000)
+            );
+
+            let response = client.response("/bytes?n=300&tag=h2-fixed").await;
+            assert_eq!(response.headers()["content-length"], "300");
+            assert_eq!(
+                read_body(response.into_body()).await.expect("bytes"),
+                pattern(300)
+            );
+
+            let payload = pattern(90_000);
+            let request = Request::post(server::start().tls_url(echo))
+                .version(Version::HTTP_2)
+                .header("authorization", "Bearer h2-fixture")
+                .header("content-type", "text/x-test")
+                .header("x-repeat", "first")
+                .header("x-repeat", "second")
+                .body(Bytes::copy_from_slice(&payload))
+                .expect("request");
+            let (response, _) = client.start(request).await;
+            let response = response.await.expect("echo head");
+            assert_eq!(response.status(), 200);
+            assert_eq!(
+                response.headers()["x-seen-authorization"],
+                "Bearer h2-fixture"
+            );
+            assert_eq!(response.headers()["content-type"], "text/x-test");
+            assert_eq!(
+                read_body(response.into_body()).await.expect("echo"),
+                payload
+            );
+
+            let server = server::start();
+            let (small, bytes, echo) = (
+                &server.seen(small)[0],
+                &server.seen(bytes)[0],
+                &server.seen(echo)[0],
+            );
+            assert_eq!(small.conn, bytes.conn);
+            assert_eq!(small.conn, echo.conn);
+            assert_eq!(
+                (echo.method.as_str(), echo.path.as_str(), echo.body_len),
+                ("POST", "/echo?tag=h2-serial", 90_000)
+            );
+            assert_eq!(echo.header("Authorization"), Some("Bearer h2-fixture"));
+            let repeated: Vec<_> = echo
+                .headers
+                .iter()
+                .filter(|(name, _)| name == "x-repeat")
+                .map(|(_, value)| value.as_str())
+                .collect();
+            assert_eq!(repeated, ["first", "second"]);
+
+            let response = Client::tls()
+                .await
+                .response("/small?tag=h2-other-conn")
+                .await;
+            assert_eq!(response.status(), 200);
+            assert_ne!(small.conn, server.seen("/small?tag=h2-other-conn")[0].conn);
+        });
+    }
+
+    #[test]
+    fn sse_and_both_stalls_allow_concurrent_streams() {
+        check(async {
+            let mut client = Client::tls().await;
+            let silent = "/stall?tag=h2-silent";
+            let headed = "/stall?head=1&tag=h2-headed";
+            let sse = "/sse?n=3&gap_ms=1&size=2&tag=h2-sse";
+            let (mut silent_head, mut silent_send) = client.get(silent).await;
+            let (head, mut headed_send) = client.get(headed).await;
+            let response = head.await.expect("stall head");
+            assert_eq!(response.status(), 200);
+            assert_eq!(response.headers()["content-length"], "10");
+            let mut stalled_body = response.into_body();
+            let response = client.response(sse).await;
+            assert_eq!(response.status(), 200);
+            assert_eq!(response.headers()["content-type"], "text/event-stream");
+            assert_eq!(response.headers()["cache-control"], "no-cache");
+            assert_eq!(
+                read_body(response.into_body()).await.expect("events"),
+                b"data: 0 xx\n\ndata: 1 xx\n\ndata: 2 xx\n\n"
+            );
+
+            let head_pending =
+                poll_fn(|cx| Poll::Ready(Pin::new(&mut silent_head).poll(cx).is_pending())).await;
+            let body_pending =
+                poll_fn(|cx| Poll::Ready(stalled_body.poll_data(cx).is_pending())).await;
+            assert!(head_pending, "silent head stays pending");
+            assert!(body_pending, "headed stall has no body");
+            let server = server::start();
+            let serial = server.seen(sse)[0].conn;
+            assert_eq!(server.seen(silent)[0].conn, serial);
+            assert_eq!(server.seen(headed)[0].conn, serial);
+            silent_send.send_reset(Reason::CANCEL);
+            headed_send.send_reset(Reason::CANCEL);
+            assert_eq!(
+                client.response("/small?tag=h2-after-stall").await.status(),
+                200
+            );
+            assert_eq!(server.seen("/small?tag=h2-after-stall")[0].conn, serial);
+        });
+    }
+
+    #[test]
+    fn short_and_long_bodies_fail_only_their_streams() {
+        check(async {
+            let mut client = Client::tls().await;
+            for path in [
+                "/short?declared=40&sent=3&tag=h2-mismatch",
+                "/long?declared=3&sent=40&tag=h2-mismatch",
+            ] {
+                let response = client.get(path).await.0;
+                let error = match response.await {
+                    Ok(response) => {
+                        assert_eq!(response.status(), 200);
+                        read_body(response.into_body())
+                            .await
+                            .expect_err("length mismatch")
+                    }
+                    Err(error) => error,
+                };
+                assert!(error.is_reset(), "{error}");
+                assert_eq!(error.reason(), Some(Reason::PROTOCOL_ERROR));
+            }
+            assert_eq!(
+                client
+                    .response("/small?tag=h2-after-mismatch")
+                    .await
+                    .status(),
+                200
+            );
+            let server = server::start();
+            let serial = server.seen("/small?tag=h2-after-mismatch")[0].conn;
+            assert_eq!(server.seen("/short?tag=h2-mismatch")[0].conn, serial);
+            assert_eq!(server.seen("/long?tag=h2-mismatch")[0].conn, serial);
+        });
+    }
+
+    #[test]
+    fn redirects_missing_routes_and_websocket_over_h2() {
+        check(async {
+            let mut client = Client::tls().await;
+            let first = "/redirect?to=/echo%3Fkey%3Dvalue&status=307&hops=2&tag=h2-redirect";
+            let response = client.response(first).await;
+            assert_eq!(response.status(), 307);
+            let next = response.headers()["location"].to_str().expect("location");
+            assert_eq!(
+                next,
+                "/redirect?tag=h2-redirect&to=/echo%3Fkey%3Dvalue&status=307&hops=1"
+            );
+            let response = client.response(next).await;
+            assert_eq!(response.status(), 307);
+            assert_eq!(response.headers()["location"], "/echo?key=value");
+
+            let response = client
+                .response("/redirect?cross=1&to=/small&tag=h2-redirect")
+                .await;
+            assert_eq!(response.status(), 302);
+            assert_eq!(
+                response.headers()["location"].to_str().expect("location"),
+                server::start().url("/small")
+            );
+            assert_eq!(server::start().seen("/redirect?tag=h2-redirect").len(), 3);
+
+            for path in ["/ws?tag=h2-ws", "/missing?tag=h2-missing"] {
+                let response = client.response(path).await;
+                assert_eq!(response.status(), 404);
+                assert_eq!(
+                    read_body(response.into_body()).await.expect("404 body"),
+                    b""
+                );
+                assert_eq!(server::start().seen(path).len(), 1);
+            }
+        });
+    }
+
+    #[test]
+    fn close_sends_a_reply_then_goaway() {
+        check(async {
+            let mut client = Client::tls().await;
+            let response = client.response("/close?tag=h2-close").await;
+            assert_eq!(response.status(), 200);
+            assert!(!response.headers().contains_key("connection"));
+            assert_eq!(
+                read_body(response.into_body()).await.expect("closing"),
+                b"closing\n"
+            );
+
+            let Client { mut send, driver } = client;
+            driver.await.expect("driver task").expect("graceful GOAWAY");
+            let error = poll_fn(|cx| send.poll_ready(cx))
+                .await
+                .expect_err("connection closed");
+            assert!(error.is_go_away() && error.is_remote(), "{error}");
+            assert_eq!(error.reason(), Some(Reason::NO_ERROR));
+            assert_eq!(server::start().seen("/close?tag=h2-close").len(), 1);
+        });
+    }
+
+    #[test]
+    fn plaintext_origin_accepts_prior_knowledge() {
+        check(async {
+            let path = "/small?tag=h2c";
+            let url = server::start().h2c_url(path);
+            let uri: http::Uri = url.parse().expect("h2c URI");
+            assert_eq!(uri.scheme_str(), Some("http"));
+            let tcp = TcpStream::connect(uri.authority().expect("authority").as_str())
+                .await
+                .expect("TCP");
+            let mut client = Client::handshake(tcp).await;
+            let request = Request::get(uri)
+                .version(Version::HTTP_2)
+                .body(Bytes::new())
+                .expect("request");
+            let response = client.start(request).await.0.await.expect("head");
+            assert_eq!(response.version(), Version::HTTP_2);
+            assert_eq!(response.status(), 200);
+            assert_eq!(
+                read_body(response.into_body()).await.expect("body"),
+                b"hello, world\n"
+            );
+            assert_eq!(server::start().seen(path).len(), 1);
+        });
+    }
 }

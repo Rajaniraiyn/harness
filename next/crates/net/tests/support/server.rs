@@ -1,9 +1,8 @@
-//! The one loopback test server (SPEC §10.2 step 2): HTTP/1.1 over plaintext and TLS, plus a
-//! second plaintext origin so "cross-origin" is testable without TLS. Std threads and sockets
-//! only; one server per test process ([`start`]), shared by tests running in parallel.
-//!
-//! **U4 adds h2**: a further `Origin` whose acceptor wraps the TLS stream with ALPN `h2` and
-//! hands it to an h2 framer; routes stay as they are. Today ALPN advertises `http/1.1` only.
+//! The one loopback test server (SPEC §10.2 step 2), shared by tests running in parallel.
+//! Two plaintext HTTP/1.1 origins support cross-origin tests. With `--cfg net_test_tls`,
+//! a TLS origin advertises `h2` and `http/1.1`, and a separate plaintext origin accepts
+//! prior-knowledge HTTP/2. One current-thread Tokio runtime serves all HTTP/2 connections.
+//! Both protocols use the same routes and request log.
 //!
 //! # Isolating parallel tests
 //!
@@ -16,21 +15,24 @@
 //! | Route | Query parameters | Behaviour |
 //! |---|---|---|
 //! | `/small` | | 200, `Content-Length`, body `hello, world\n` |
-//! | `/bytes` | `n` (1024), `chunked` (0) | `n` bytes, byte `i` = `i % 251`; chunked in 4 KiB chunks if `chunked=1` |
+//! | `/bytes` | `n` (1024), `chunked` (0) | `n` bytes, byte `i` = `i % 251`; streams in 4 KiB pieces without `Content-Length` if `chunked=1` |
 //! | `/echo` | | echoes the request body and `Content-Type`; `x-seen-authorization` mirrors `Authorization` |
-//! | `/sse` | `n` (3), `gap_ms` (0), `size` (0) | chunked `text/event-stream`; event `i` is `data: <i> <size x 'x'>` (no space when `size=0`); `gap_ms` between events |
-//! | `/stall` | `head` (0) | never answers; `head=1` first sends a head with `Content-Length: 10` and no body |
-//! | `/short` | `declared` (100), `sent` (10) | declares `declared` bytes, sends `sent` (fewer), closes |
-//! | `/long` | `declared` (10), `sent` (100) | declares `declared` bytes, sends `sent` (more), closes |
-//! | `/redirect` | `to` (`/small`), `status` (302), `hops` (1), `cross` (0) | `hops > 1` redirects to itself with `hops - 1`; the last hop goes to `to` (percent-decoded), or with `cross=1` to the same path on the other plaintext origin (the TLS origin goes to the plain one) |
-//! | `/close` | | 200 with `Connection: close`, then closes |
-//! | `/ws` | | RFC 6455 echo: text and binary (fragments reassembled), ping to pong, close echoed then TCP close; unmasked client frames are a protocol error |
+//! | `/sse` | `n` (3), `gap_ms` (0), `size` (0) | streams `text/event-stream`; event `i` is `data: <i> <size x 'x'>` (no space when `size=0`); `gap_ms` between events |
+//! | `/stall` | `head` (0) | waits for disconnect or HTTP/2 stream cancellation; `head=1` first sends a head with `Content-Length: 10` |
+//! | `/short` | `declared` (100), `sent` (10) | declares `declared` bytes, sends `sent` (fewer), then closes HTTP/1.1 or ends the HTTP/2 stream with the length mismatch |
+//! | `/long` | `declared` (10), `sent` (100) | declares `declared` bytes, sends `sent` (more), then closes HTTP/1.1 or ends the HTTP/2 stream with the length mismatch |
+//! | `/redirect` | `to` (`/small`), `status` (302), `hops` (1), `cross` (0) | `hops > 1` redirects to itself with `hops - 1`; the last hop goes to `to` (percent-decoded), or with `cross=1` to the same path on the other plaintext HTTP/1.1 origin (from TLS or h2c it goes to the primary plaintext origin) |
+//! | `/close` | | 200 with `closing\n`. HTTP/1.1 sends `Connection: close` and closes. HTTP/2 sends graceful GOAWAY. |
+//! | `/ws` | | HTTP/1.1 RFC 6455 echo: text and binary (fragments reassembled), ping to pong, close echoed then TCP close; unmasked frames are a protocol error; HTTP/2 responds with 404 |
 //! | anything else | | 404 |
 //!
-//! A request with `Connection: close` gets the header back and the connection closes after the
-//! reply. Request bodies may be `Content-Length` or chunked; heads are capped at 64 KiB.
+//! HTTP/1.1 echoes `Connection: close` and closes after the reply. Streaming responses
+//! use chunked framing on HTTP/1.1 and DATA on HTTP/2. Request heads are capped at 64 KiB.
 
+use std::borrow::Cow;
 use std::fmt::{self, Write as _};
+#[cfg(net_test_tls)]
+use std::future::poll_fn;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener};
 #[cfg(net_test_tls)]
@@ -39,8 +41,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
+use bytes::Bytes;
 #[cfg(net_test_tls)]
 use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+#[cfg(net_test_tls)]
+use tokio::io::{AsyncRead, AsyncWrite};
 
 const MAX_HEAD: usize = 64 * 1024;
 const MAX_FRAME: u64 = 16 * 1024 * 1024;
@@ -53,11 +58,11 @@ pub(crate) struct Seen {
     pub(crate) method: String,
     /// Request target: path and query, as sent.
     pub(crate) path: String,
-    /// Header fields in order, names as sent.
+    /// Header fields, with repeated values preserved and HTTP/2 names lowercase.
     pub(crate) headers: Vec<(String, String)>,
     /// Length of the (decoded) request body.
     pub(crate) body_len: usize,
-    /// Serial number of the connection; equal serials mean keep-alive reuse.
+    /// Serial number of the connection, shared by every HTTP/2 stream on it.
     pub(crate) conn: u64,
 }
 
@@ -78,13 +83,16 @@ impl Seen {
 enum Origin {
     Plain,
     Alt,
+    #[cfg(net_test_tls)]
     Tls,
+    #[cfg(net_test_tls)]
+    H2c,
 }
 
-/// The loopback server: plaintext, a second plaintext origin, and TLS, all HTTP/1.1.
+/// The shared loopback server and request log.
 pub(crate) struct Server {
     /// Indexed by `Origin as usize`.
-    addrs: [SocketAddr; 3],
+    addrs: [SocketAddr; if cfg!(net_test_tls) { 4 } else { 2 }],
     #[cfg(net_test_tls)]
     cert: Vec<u8>,
     #[cfg(net_test_tls)]
@@ -108,7 +116,8 @@ impl fmt::Debug for Server {
 pub(crate) fn start() -> &'static Server {
     static SERVER: OnceLock<&'static Server> = OnceLock::new();
     SERVER.get_or_init(|| {
-        let listeners = [(); 3].map(|()| TcpListener::bind("127.0.0.1:0").expect("bind loopback"));
+        let listeners = [(); if cfg!(net_test_tls) { 4 } else { 2 }]
+            .map(|()| TcpListener::bind("127.0.0.1:0").expect("bind loopback"));
         let addrs = listeners
             .each_ref()
             .map(|l| l.local_addr().expect("local addr"));
@@ -123,21 +132,20 @@ pub(crate) fn start() -> &'static Server {
             log: Mutex::new(Vec::new()),
             serial: AtomicU64::new(0),
         }));
-        for (listener, origin) in
-            listeners
-                .into_iter()
-                .zip([Origin::Plain, Origin::Alt, Origin::Tls])
-        {
-            // Without `--cfg net_test_tls` the TLS origin refuses connections (no TLS stack).
-            if cfg!(net_test_tls) || origin != Origin::Tls {
-                std::thread::spawn(move || accept(server, origin, &listener));
-            }
+        #[cfg(net_test_tls)]
+        let [plain, alt, tls, h2c] = listeners;
+        #[cfg(not(net_test_tls))]
+        let [plain, alt] = listeners;
+        for (listener, origin) in [(plain, Origin::Plain), (alt, Origin::Alt)] {
+            std::thread::spawn(move || accept(server, origin, &listener));
         }
+        #[cfg(net_test_tls)]
+        std::thread::spawn(move || h2_runtime(server, tls, h2c));
         server
     })
 }
 
-/// The self-signed certificate (DER) and the TLS server config, HTTP/1.1 by ALPN.
+/// The self-signed certificate (DER) and the TLS server config.
 #[cfg(net_test_tls)]
 fn tls() -> (Vec<u8>, Arc<rustls::ServerConfig>) {
     let ck = rcgen::generate_simple_self_signed(["127.0.0.1".to_owned(), "localhost".to_owned()])
@@ -150,7 +158,7 @@ fn tls() -> (Vec<u8>, Arc<rustls::ServerConfig>) {
         .with_no_client_auth()
         .with_single_cert(vec![ck.cert.der().clone()], key)
         .expect("server cert");
-    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     (ck.cert.der().to_vec(), Arc::new(config))
 }
 
@@ -164,6 +172,12 @@ impl Server {
     #[cfg(net_test_tls)]
     pub(crate) fn tls_url(&self, path: &str) -> String {
         self.origin_url(Origin::Tls, path)
+    }
+
+    /// Absolute URL for `path` on the prior-knowledge plaintext HTTP/2 origin.
+    #[cfg(net_test_tls)]
+    pub(crate) fn h2c_url(&self, path: &str) -> String {
+        self.origin_url(Origin::H2c, path)
     }
 
     /// Absolute URL for `path` on the second plaintext origin (another port, so cross-origin).
@@ -197,11 +211,27 @@ impl Server {
             .collect()
     }
 
+    fn record(&self, head: &Head, conn: u64) {
+        let seen = Seen {
+            method: head.method.clone(),
+            path: head.target.clone(),
+            headers: head.headers.clone(),
+            body_len: head.body.len(),
+            conn,
+        };
+        self.log
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(seen);
+    }
+
     fn origin_url(&self, origin: Origin, path: &str) -> String {
+        let scheme = "http";
+        #[cfg(net_test_tls)]
         let scheme = if origin == Origin::Tls {
             "https"
         } else {
-            "http"
+            scheme
         };
         format!("{scheme}://{}{path}", self.addrs[origin as usize])
     }
@@ -213,17 +243,186 @@ fn accept(server: &'static Server, origin: Origin, listener: &TcpListener) {
         let id = server.serial.fetch_add(1, Ordering::Relaxed);
         std::thread::spawn(move || {
             // A client hang-up ends the connection; there is nothing to report.
-            let _ = stream.set_nodelay(true).and_then(|()| {
-                #[cfg(net_test_tls)]
-                if origin == Origin::Tls {
-                    let tls = rustls::ServerConnection::new(Arc::clone(&server.config))
-                        .map_err(io::Error::other)?;
-                    return serve(server, origin, id, rustls::StreamOwned::new(tls, stream));
-                }
-                serve(server, origin, id, stream)
-            });
+            let _ = stream
+                .set_nodelay(true)
+                .and_then(|()| serve(server, origin, id, stream));
         });
     }
+}
+
+#[cfg(net_test_tls)]
+fn h2_runtime(server: &'static Server, tls: TcpListener, h2c: TcpListener) {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("test server runtime");
+    runtime.block_on(async {
+        let listener = |socket: TcpListener| {
+            socket.set_nonblocking(true).expect("nonblocking listener");
+            tokio::net::TcpListener::from_std(socket).expect("register listener")
+        };
+        let (tls, h2c) = (listener(tls), listener(h2c));
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::clone(&server.config));
+        loop {
+            let (accepted, origin) = tokio::select! {
+                accepted = tls.accept() => (accepted, Origin::Tls),
+                accepted = h2c.accept() => (accepted, Origin::H2c),
+            };
+            let Ok((stream, _)) = accepted else {
+                continue;
+            };
+            let id = server.serial.fetch_add(1, Ordering::Relaxed);
+            let _ = stream.set_nodelay(true);
+            if origin == Origin::Tls {
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    let Ok(tls) = acceptor.accept(stream).await else {
+                        return;
+                    };
+                    if tls.get_ref().1.alpn_protocol() == Some(b"h2") {
+                        let _ = serve_h2(server, origin, id, tls).await;
+                    } else {
+                        // HTTP/1.1 uses blocking reads, including for stalled requests.
+                        let io = tokio_util::io::SyncIoBridge::new(tls);
+                        tokio::task::spawn_blocking(move || serve(server, origin, id, io));
+                    }
+                });
+            } else {
+                tokio::spawn(serve_h2(server, origin, id, stream));
+            }
+        }
+    });
+}
+
+#[cfg(net_test_tls)]
+async fn serve_h2(
+    server: &'static Server,
+    origin: Origin,
+    id: u64,
+    io: impl AsyncRead + AsyncWrite + Unpin,
+) -> Result<(), h2::Error> {
+    let mut conn = h2::server::Builder::new()
+        .max_header_list_size(u32::try_from(MAX_HEAD).expect("64 KiB"))
+        .handshake(io)
+        .await?;
+    let mut streams = tokio::task::JoinSet::new();
+    loop {
+        tokio::select! {
+            result = streams.join_next(), if !streams.is_empty() => {
+                if matches!(result, Some(Ok(Ok(true)))) {
+                    conn.graceful_shutdown();
+                }
+            }
+            request = conn.accept() => {
+                let Some(request) = request else {
+                    return Ok(());
+                };
+                let (request, respond) = request?;
+                streams.spawn(serve_h2_stream(server, origin, id, request, respond));
+            }
+        }
+    }
+}
+
+#[cfg(net_test_tls)]
+async fn serve_h2_stream(
+    server: &Server,
+    origin: Origin,
+    id: u64,
+    request: http::Request<h2::RecvStream>,
+    mut respond: h2::server::SendResponse<Bytes>,
+) -> Result<bool, h2::Error> {
+    let (parts, mut recv) = request.into_parts();
+    let mut body = Vec::new();
+    while let Some(data) = recv.data().await {
+        let data = data?;
+        recv.flow_control().release_capacity(data.len())?;
+        body.extend_from_slice(&data);
+    }
+    let head = Head {
+        method: parts.method.as_str().to_owned(),
+        target: parts
+            .uri
+            .path_and_query()
+            .map_or("", http::uri::PathAndQuery::as_str)
+            .to_owned(),
+        headers: parts
+            .headers
+            .iter()
+            .map(|(name, value)| {
+                (
+                    name.as_str().to_owned(),
+                    String::from_utf8_lossy(value.as_bytes()).into_owned(),
+                )
+            })
+            .collect(),
+        body: body.into(),
+    };
+    server.record(&head, id);
+    let reply = match route(&head, server, origin) {
+        Route::Reply(reply) => reply,
+        Route::WebSocket => Reply::new(404, Payload::Fixed(Bytes::new())),
+        Route::Silent => {
+            poll_fn(|cx| respond.poll_reset(cx)).await?;
+            return Ok(false);
+        }
+    };
+    let mut response = http::Response::builder().status(reply.status);
+    for (name, value) in reply.headers {
+        response = response.header(name, value.as_ref());
+    }
+    let response = response.body(()).map_err(|_| h2::Reason::INTERNAL_ERROR)?;
+    let header_only = parts.method == http::Method::HEAD;
+    let mut send = respond.send_response(response, header_only)?;
+    let close = matches!(reply.payload, Payload::Close(_));
+    if !header_only {
+        match reply.payload {
+            Payload::Fixed(body) | Payload::Close(body) | Payload::Mismatch { body, .. } => {
+                send_h2_data(&mut send, body).await?;
+            }
+            Payload::Chunks(mut body) => {
+                while !body.is_empty() {
+                    let chunk = body.split_to(body.len().min(4096));
+                    send_h2_data(&mut send, chunk).await?;
+                }
+            }
+            Payload::Events(events) => {
+                for (i, data) in events.data().enumerate() {
+                    if i > 0 && !events.gap.is_zero() {
+                        tokio::select! {
+                            () = tokio::time::sleep(events.gap) => {}
+                            reset = poll_fn(|cx| send.poll_reset(cx)) => {
+                                return Err(reset?.into());
+                            }
+                        }
+                    }
+                    send_h2_data(&mut send, data).await?;
+                }
+            }
+            Payload::Stall => {
+                poll_fn(|cx| send.poll_reset(cx)).await?;
+                return Ok(false);
+            }
+        }
+        send.send_data(Bytes::new(), true)?;
+    }
+    Ok(close)
+}
+
+#[cfg(net_test_tls)]
+async fn send_h2_data(send: &mut h2::SendStream<Bytes>, mut body: Bytes) -> Result<(), h2::Error> {
+    while !body.is_empty() {
+        send.reserve_capacity(body.len());
+        let mut capacity = send.capacity();
+        while capacity == 0 {
+            capacity = poll_fn(|cx| send.poll_capacity(cx))
+                .await
+                .ok_or(h2::Reason::STREAM_CLOSED)??;
+        }
+        let data = body.split_to(capacity.min(body.len()));
+        send.send_data(data, false)?;
+    }
+    Ok(())
 }
 
 fn bad(what: &str) -> io::Error {
@@ -253,7 +452,7 @@ struct Head {
     method: String,
     target: String,
     headers: Vec<(String, String)>,
-    body: Vec<u8>,
+    body: Bytes,
 }
 
 impl Head {
@@ -279,14 +478,12 @@ impl Head {
 }
 
 /// One connection: buffered reads, reply helpers, and the "close after this reply" flag.
-struct Conn<'a, S> {
+struct Conn<S> {
     reader: BufReader<S>,
-    server: &'a Server,
-    origin: Origin,
     close: bool,
 }
 
-impl<S: Read + Write> Conn<'_, S> {
+impl<S: Read + Write> Conn<S> {
     fn out(&mut self) -> &mut S {
         self.reader.get_mut()
     }
@@ -334,7 +531,7 @@ impl<S: Read + Write> Conn<'_, S> {
             method: method.to_owned(),
             target: target.to_owned(),
             headers,
-            body,
+            body: body.into(),
         }))
     }
 
@@ -378,15 +575,6 @@ impl<S: Read + Write> Conn<'_, S> {
         self.out().write_all(s.as_bytes())
     }
 
-    fn reply(&mut self, status: u16, headers: &[(&str, &str)], body: &[u8]) -> io::Result<()> {
-        let len = body.len().to_string();
-        let mut all = headers.to_vec();
-        all.push(("Content-Length", &len));
-        self.head(status, &all)?;
-        self.out().write_all(body)?;
-        self.out().flush()
-    }
-
     /// One chunk of a chunked body, flushed.
     fn chunk(&mut self, data: &[u8]) -> io::Result<()> {
         let mut buf = format!("{:x}\r\n", data.len()).into_bytes();
@@ -421,131 +609,201 @@ fn reason(status: u16) -> &'static str {
 fn serve<S: Read + Write>(server: &Server, origin: Origin, id: u64, io: S) -> io::Result<()> {
     let mut conn = Conn {
         reader: BufReader::new(io),
-        server,
-        origin,
         close: false,
     };
     while !conn.close {
         let Some(head) = conn.read_head()? else {
             return Ok(());
         };
-        let seen = Seen {
-            method: head.method.clone(),
-            path: head.target.clone(),
-            headers: head.headers.clone(),
-            body_len: head.body.len(),
-            conn: id,
+        server.record(&head, id);
+        let reply = match route(&head, server, origin) {
+            Route::Reply(reply) => reply,
+            Route::Silent => return conn.wait_disconnect(),
+            Route::WebSocket => {
+                ws(&head, &mut conn)?;
+                continue;
+            }
         };
-        server
-            .log
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(seen);
-        route(&head, &mut conn)?;
+        conn.respond(reply)?;
     }
     Ok(())
 }
 
-/// The route table.
-fn route<S: Read + Write>(h: &Head, c: &mut Conn<'_, S>) -> io::Result<()> {
-    match h.path() {
-        "/small" => c.reply(200, &[("Content-Type", "text/plain")], b"hello, world\n"),
-        "/bytes" => bytes(h, c),
-        "/echo" => echo(h, c),
-        "/sse" => sse(h, c),
-        "/stall" => stall(h, c),
-        "/short" => mismatch(h, c, 100, 10),
-        "/long" => mismatch(h, c, 10, 100),
-        "/redirect" => redirect(h, c),
-        "/close" => {
-            c.close = true;
-            c.reply(200, &[("Content-Type", "text/plain")], b"closing\n")
+enum Route<'a> {
+    Reply(Reply<'a>),
+    Silent,
+    WebSocket,
+}
+
+struct Reply<'a> {
+    status: u16,
+    headers: Vec<(&'static str, Cow<'a, str>)>,
+    payload: Payload,
+}
+
+enum Payload {
+    Fixed(Bytes),
+    Close(Bytes),
+    Chunks(Bytes),
+    Events(Events),
+    Stall,
+    Mismatch { declared: usize, body: Bytes },
+}
+
+impl<'a> Reply<'a> {
+    fn new(status: u16, payload: Payload) -> Self {
+        let len = match &payload {
+            Payload::Fixed(body) | Payload::Close(body) => Some(body.len()),
+            Payload::Mismatch { declared, .. } => Some(*declared),
+            Payload::Stall => Some(10),
+            Payload::Chunks(_) | Payload::Events(_) => None,
+        };
+        let mut reply = Self {
+            status,
+            headers: Vec::new(),
+            payload,
+        };
+        if let Some(len) = len {
+            reply = reply.header("Content-Length", len.to_string());
         }
-        "/ws" => ws(h, c),
-        _ => c.reply(404, &[], b""),
+        reply
     }
+
+    fn header(mut self, name: &'static str, value: impl Into<Cow<'a, str>>) -> Self {
+        self.headers.push((name, value.into()));
+        self
+    }
+}
+
+struct Events {
+    n: usize,
+    gap: Duration,
+    filler: String,
+}
+
+impl Events {
+    fn new(h: &Head) -> Self {
+        let size = h.num("size", 0);
+        Self {
+            n: h.num("n", 3),
+            gap: Duration::from_millis(u64::try_from(h.num("gap_ms", 0)).unwrap_or(u64::MAX)),
+            filler: if size == 0 {
+                String::new()
+            } else {
+                format!(" {}", "x".repeat(size))
+            },
+        }
+    }
+
+    fn data(&self) -> impl Iterator<Item = Bytes> {
+        (0..self.n).map(|i| Bytes::from(format!("data: {i}{}\n\n", self.filler)))
+    }
+}
+
+/// The route table, independent of wire framing.
+fn route<'a>(h: &'a Head, server: &Server, origin: Origin) -> Route<'a> {
+    let text = |payload| Reply::new(200, payload).header("Content-Type", "text/plain");
+    let reply = match h.path() {
+        "/small" => text(Payload::Fixed(Bytes::from_static(b"hello, world\n"))),
+        "/bytes" => {
+            let body = pattern(h.num("n", 1024));
+            let payload = if h.num("chunked", 0) == 0 {
+                Payload::Fixed(body)
+            } else {
+                Payload::Chunks(body)
+            };
+            Reply::new(200, payload).header("Content-Type", "application/octet-stream")
+        }
+        "/echo" => {
+            let mut reply = Reply::new(200, Payload::Fixed(h.body.clone()));
+            for (name, source) in [
+                ("x-seen-authorization", "authorization"),
+                ("Content-Type", "content-type"),
+            ] {
+                if let Some(value) = h.header(source) {
+                    reply = reply.header(name, value);
+                }
+            }
+            reply
+        }
+        "/sse" => Reply::new(200, Payload::Events(Events::new(h)))
+            .header("Content-Type", "text/event-stream")
+            .header("Cache-Control", "no-cache"),
+        "/stall" if h.num("head", 0) == 1 => Reply::new(200, Payload::Stall),
+        "/stall" => return Route::Silent,
+        "/short" => mismatch(h, 100, 10),
+        "/long" => mismatch(h, 10, 100),
+        "/redirect" => redirect(h, server, origin),
+        "/close" => text(Payload::Close(Bytes::from_static(b"closing\n"))),
+        "/ws" => return Route::WebSocket,
+        _ => Reply::new(404, Payload::Fixed(Bytes::new())),
+    };
+    Route::Reply(reply)
 }
 
 /// The deterministic body pattern: byte `i` is `i % 251`.
-fn pattern(n: usize) -> Vec<u8> {
-    (0..251u8).cycle().take(n).collect()
+fn pattern(n: usize) -> Bytes {
+    Bytes::from((0..251u8).cycle().take(n).collect::<Vec<_>>())
 }
 
-fn bytes<S: Read + Write>(h: &Head, c: &mut Conn<'_, S>) -> io::Result<()> {
-    let body = pattern(h.num("n", 1024));
-    let ty = ("Content-Type", "application/octet-stream");
-    if h.num("chunked", 0) == 0 {
-        return c.reply(200, &[ty], &body);
-    }
-    c.head(200, &[ty, ("Transfer-Encoding", "chunked")])?;
-    for part in body.chunks(4096) {
-        c.chunk(part)?;
-    }
-    c.end_chunks()
-}
-
-fn echo<S: Read + Write>(h: &Head, c: &mut Conn<'_, S>) -> io::Result<()> {
-    let mut headers = Vec::new();
-    if let Some(v) = h.header("authorization") {
-        headers.push(("x-seen-authorization", v));
-    }
-    if let Some(v) = h.header("content-type") {
-        headers.push(("Content-Type", v));
-    }
-    c.reply(200, &headers, &h.body)
-}
-
-fn sse<S: Read + Write>(h: &Head, c: &mut Conn<'_, S>) -> io::Result<()> {
-    let (n, gap, size) = (h.num("n", 3), h.num("gap_ms", 0), h.num("size", 0));
-    let filler = if size == 0 {
-        String::new()
-    } else {
-        format!(" {}", "x".repeat(size))
-    };
-    let headers = [
-        ("Content-Type", "text/event-stream"),
-        ("Cache-Control", "no-cache"),
-        ("Transfer-Encoding", "chunked"),
-    ];
-    c.head(200, &headers)?;
-    for i in 0..n {
-        if i > 0 && gap > 0 {
-            std::thread::sleep(Duration::from_millis(
-                u64::try_from(gap).unwrap_or(u64::MAX),
-            ));
+impl<S: Read + Write> Conn<S> {
+    fn respond(&mut self, reply: Reply<'_>) -> io::Result<()> {
+        let mut headers: Vec<_> = reply
+            .headers
+            .iter()
+            .map(|(k, v)| (*k, v.as_ref()))
+            .collect();
+        if matches!(reply.payload, Payload::Chunks(_) | Payload::Events(_)) {
+            headers.push(("Transfer-Encoding", "chunked"));
         }
-        c.chunk(format!("data: {i}{filler}\n\n").as_bytes())?;
+        self.close |= matches!(reply.payload, Payload::Close(_) | Payload::Mismatch { .. });
+        self.head(reply.status, &headers)?;
+        match reply.payload {
+            Payload::Fixed(body) | Payload::Close(body) | Payload::Mismatch { body, .. } => {
+                self.out().write_all(&body)?;
+                self.out().flush()
+            }
+            Payload::Chunks(body) => {
+                for chunk in body.chunks(4096) {
+                    self.chunk(chunk)?;
+                }
+                self.end_chunks()
+            }
+            Payload::Events(events) => {
+                for (i, data) in events.data().enumerate() {
+                    if i > 0 && !events.gap.is_zero() {
+                        std::thread::sleep(events.gap);
+                    }
+                    self.chunk(&data)?;
+                }
+                self.end_chunks()
+            }
+            Payload::Stall => {
+                self.out().flush()?;
+                self.wait_disconnect()
+            }
+        }
     }
-    c.end_chunks()
-}
 
-/// Hold the socket (optionally after a body-less head) until the client hangs up.
-fn stall<S: Read + Write>(h: &Head, c: &mut Conn<'_, S>) -> io::Result<()> {
-    if h.num("head", 0) == 1 {
-        c.head(200, &[("Content-Length", "10")])?;
-        c.out().flush()?;
+    fn wait_disconnect(&mut self) -> io::Result<()> {
+        self.close = true;
+        let mut sink = [0u8; 256];
+        while self.reader.read(&mut sink)? > 0 {}
+        Ok(())
     }
-    c.close = true;
-    let mut sink = [0u8; 256];
-    while c.reader.read(&mut sink)? > 0 {}
-    Ok(())
 }
 
-/// Declare `declared` bytes, send `sent`, close: truncated (`sent < declared`) or overlong.
-fn mismatch<S: Read + Write>(
-    h: &Head,
-    c: &mut Conn<'_, S>,
-    declared: usize,
-    sent: usize,
-) -> io::Result<()> {
-    let declared = h.num("declared", declared).to_string();
-    c.close = true;
-    c.head(200, &[("Content-Length", &declared)])?;
-    c.out().write_all(&pattern(h.num("sent", sent)))?;
-    c.out().flush()
+fn mismatch(h: &Head, declared: usize, sent: usize) -> Reply<'_> {
+    Reply::new(
+        200,
+        Payload::Mismatch {
+            declared: h.num("declared", declared),
+            body: pattern(h.num("sent", sent)),
+        },
+    )
 }
 
-fn redirect<S: Read + Write>(h: &Head, c: &mut Conn<'_, S>) -> io::Result<()> {
+fn redirect<'a>(h: &'a Head, server: &Server, origin: Origin) -> Reply<'a> {
     let status = h
         .param("status")
         .and_then(|v| v.parse().ok())
@@ -563,16 +821,16 @@ fn redirect<S: Read + Write>(h: &Head, c: &mut Conn<'_, S>) -> io::Result<()> {
             hops - 1
         )
     } else if cross {
-        let other = if c.origin == Origin::Alt {
-            Origin::Plain
-        } else {
+        let other = if origin == Origin::Plain {
             Origin::Alt
+        } else {
+            Origin::Plain
         };
-        c.server.origin_url(other, &pct_decode(to))
+        server.origin_url(other, &pct_decode(to))
     } else {
         pct_decode(to)
     };
-    c.reply(status, &[("Location", &location)], b"")
+    Reply::new(status, Payload::Fixed(Bytes::new())).header("Location", location)
 }
 
 fn pct_decode(s: &str) -> String {
@@ -595,9 +853,9 @@ fn pct_decode(s: &str) -> String {
 
 // ---- WebSocket (RFC 6455) ---------------------------------------------------------------
 
-fn ws<S: Read + Write>(h: &Head, c: &mut Conn<'_, S>) -> io::Result<()> {
+fn ws<S: Read + Write>(h: &Head, c: &mut Conn<S>) -> io::Result<()> {
     let Some(key) = h.header("sec-websocket-key") else {
-        return c.reply(400, &[], b"");
+        return c.respond(Reply::new(400, Payload::Fixed(Bytes::new())));
     };
     let accept = base64(&sha1(format!("{key}{WS_GUID}").as_bytes()));
     let headers = [
