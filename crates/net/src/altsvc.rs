@@ -36,7 +36,13 @@
 //!
 //! Entries are host and port pairs for `https` origins. The optional file
 //! loads at client creation and saves on drop, both on `rt`'s blocking
-//! lane. Lookups can miss while the load is in flight.
+//! lane. Lookups can miss while the load is in flight. A load fills only
+//! free slots (what the client learned meanwhile stays), and a save writes
+//! the file as it is then plus this client's own evidence: what it saw
+//! advertised and what it saw withdrawn. An entry it only loaded is the
+//! file's to keep or drop, so a client holding a stale copy never brings
+//! back what another one withdrew. Saves in one process are serialized;
+//! across processes the last rename wins.
 
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -88,15 +94,30 @@ fn parse(value: &[u8], host: &str, port: u16) -> Advert {
         return Advert::Clear;
     }
     let mut valid = false;
-    for alt in value.split(|&b| b == b',') {
-        let mut params = alt.split(|&b| b == b';').map(<[u8]>::trim_ascii);
+    for alt in split_unquoted(value, b',') {
+        let mut params = split_unquoted(alt, b';').map(<[u8]>::trim_ascii);
         let Some((proto, authority)) = params.next().and_then(|p| split_eq(p)) else {
             continue;
         };
-        let Some((alt_host, alt_port)) = authority
-            .strip_prefix(b"\"")
-            .and_then(|a| a.strip_suffix(b"\""))
+        let Some((alt_host, alt_port)) = unquote(authority)
+            .filter(|a| {
+                a.iter()
+                    .all(|&b| b.is_ascii_alphanumeric() || b"-._~%:[]".contains(&b))
+            })
             .and_then(split_authority)
+        else {
+            continue;
+        };
+        // A malformed `ma` invalidates its alternative: it is not `ma=0`,
+        // which withdraws.
+        let mut max_age = Some(DEFAULT_MAX_AGE);
+        for (k, v) in params.filter_map(split_eq) {
+            if k.eq_ignore_ascii_case(b"ma") {
+                max_age = parse_u64(unquote(v).unwrap_or(v)).map(Duration::from_secs);
+            }
+        }
+        let Some(max_age) =
+            max_age.filter(|_| !proto.is_empty() && proto.iter().all(|&b| tchar(b)))
         else {
             continue;
         };
@@ -104,12 +125,6 @@ fn parse(value: &[u8], host: &str, port: u16) -> Advert {
         if proto != b"h3" || alt_port != port || !(alt_host.is_empty() || same_host(alt_host, host))
         {
             continue;
-        }
-        let mut max_age = DEFAULT_MAX_AGE;
-        for (k, v) in params.filter_map(split_eq) {
-            if k.eq_ignore_ascii_case(b"ma") {
-                max_age = Duration::from_secs(parse_u64(v).unwrap_or(0));
-            }
         }
         return Advert::H3(max_age);
     }
@@ -135,6 +150,40 @@ fn same_host(alt: &[u8], host: &str) -> bool {
 fn split_eq(s: &[u8]) -> Option<(&[u8], &[u8])> {
     let i = memchr::memchr(b'=', s)?;
     Some((s[..i].trim_ascii(), s[i + 1..].trim_ascii()))
+}
+
+/// `s` split at `sep` outside quoted strings (in which `\` escapes the next
+/// byte, RFC 9110 §5.6.4): a parameter's quoted value may hold `,` or `;`.
+fn split_unquoted(s: &[u8], sep: u8) -> impl Iterator<Item = &[u8]> {
+    let mut rest = Some(s);
+    std::iter::from_fn(move || {
+        let s = rest?;
+        let (mut quoted, mut escaped) = (false, false);
+        for (i, &b) in s.iter().enumerate() {
+            if escaped {
+                escaped = false;
+            } else if b == b'"' {
+                quoted = !quoted;
+            } else if quoted {
+                escaped = b == b'\\';
+            } else if b == sep {
+                rest = Some(&s[i + 1..]);
+                return Some(&s[..i]);
+            }
+        }
+        rest = None;
+        Some(s)
+    })
+}
+
+/// The inside of a `"quoted"` value (an authority never needs escapes).
+fn unquote(v: &[u8]) -> Option<&[u8]> {
+    v.strip_prefix(b"\"")?.strip_suffix(b"\"")
+}
+
+/// An RFC 9110 token character (a protocol ID is a token).
+fn tchar(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
 }
 
 /// An `https` origin: host (lowercase, IPv6 without brackets) and port.
@@ -174,7 +223,17 @@ pub(crate) struct AltSvcCache {
     file: Option<PathBuf>,
 }
 
-type Entries = Vec<(Origin, Instant)>;
+/// A learned `h3` origin.
+#[derive(Debug)]
+struct Entry {
+    origin: Origin,
+    expiry: Instant,
+    /// Seen advertised by this client, not only loaded: what a save
+    /// asserts over the file.
+    observed: bool,
+}
+
+type Entries = Vec<Entry>;
 
 /// A broken alternative (RFC 7838 §2.4): penalized until `until` on the
 /// network it failed on; `strikes` doubles the next penalty.
@@ -193,7 +252,7 @@ struct Learned {
     /// At most [`CAPACITY`]; a linear scan beats hashing at this size.
     h3: Entries,
     /// Origins whose advertisement was withdrawn here: a merge with the
-    /// file must not bring them back (bounded like `h3`).
+    /// file must not bring them back (bounded like `h3`, oldest forgotten).
     withdrawn: Vec<Origin>,
     /// Origins whose HTTP/3 attempt failed: not tried again until the
     /// penalty ends or the network changes (in memory only — the next
@@ -217,7 +276,7 @@ impl Learned {
             return;
         };
         self.loading = None;
-        merge(&mut self.h3, &self.withdrawn, on_disk);
+        fill(&mut self.h3, &self.withdrawn, on_disk);
     }
 
     /// `host:port` serves a penalty measured on the current network.
@@ -268,13 +327,13 @@ impl AltSvcCache {
         if l.penalized(host, port, now) {
             return false;
         }
-        let Some(i) = l.h3.iter().position(|(o, _)| o.is(host, port)) else {
+        let Some(i) = l.h3.iter().position(|e| e.origin.is(host, port)) else {
             if l.h3.is_empty() && l.loading.is_none() {
                 self.any.store(false, Ordering::Relaxed); // nothing to look up
             }
             return false;
         };
-        if l.h3[i].1 > now {
+        if l.h3[i].expiry > now {
             return true;
         }
         l.h3.swap_remove(i);
@@ -321,7 +380,7 @@ impl AltSvcCache {
             return;
         }
         let mut l = self.learned();
-        let known = l.h3.iter().position(|(o, _)| o.is(host, port));
+        let known = l.h3.iter().position(|e| e.origin.is(host, port));
         match advert {
             Advert::H3(ma) if !ma.is_zero() => {
                 let now = Instant::now();
@@ -330,9 +389,14 @@ impl AltSvcCache {
                     .or_else(|| now.checked_add(DEFAULT_MAX_AGE))
                     .unwrap_or(now);
                 l.withdrawn.retain(|o| !o.is(host, port));
+                let seen = Entry {
+                    origin: Origin::new(host, port),
+                    expiry,
+                    observed: true,
+                };
                 match known {
-                    Some(i) => l.h3[i].1 = expiry,
-                    None => insert(&mut l.h3, Origin::new(host, port), expiry),
+                    Some(i) => l.h3[i] = seen,
+                    None => insert(&mut l.h3, seen),
                 }
                 l.dirty = true;
                 self.any.store(true, Ordering::Relaxed);
@@ -345,7 +409,7 @@ impl AltSvcCache {
                 }
                 if !l.withdrawn.iter().any(|o| o.is(host, port)) {
                     if l.withdrawn.len() >= CAPACITY {
-                        l.withdrawn.clear();
+                        l.withdrawn.remove(0);
                     }
                     l.withdrawn.push(Origin::new(host, port));
                 }
@@ -436,23 +500,34 @@ fn penalty_end(strikes: u32) -> Instant {
     now.checked_add(penalty).unwrap_or(now)
 }
 
-fn insert(h3: &mut Entries, origin: Origin, expiry: Instant) {
+/// Add `entry`; when full, evict the entry that expires first among those
+/// only loaded, else among all.
+fn insert(h3: &mut Entries, entry: Entry) {
     if h3.len() >= CAPACITY
-        && let Some(oldest) = (0..h3.len()).min_by_key(|&i| h3[i].1)
+        && let Some(oldest) = (0..h3.len()).min_by_key(|&i| (h3[i].observed, h3[i].expiry))
     {
         h3.swap_remove(oldest);
     }
-    h3.push((origin, expiry));
+    h3.push(entry);
 }
 
-/// Add `on_disk` entries this client neither knows nor withdrew.
-fn merge(h3: &mut Entries, withdrawn: &[Origin], on_disk: Entries) {
-    for (origin, expiry) in on_disk {
-        if !withdrawn.contains(&origin) && !h3.iter().any(|(o, _)| *o == origin) {
-            insert(h3, origin, expiry);
+/// Add `on_disk` entries this client neither knows nor withdrew, into free
+/// slots only: what `h3` holds is never evicted for them (at a load, what
+/// the client learned meanwhile; at a save, what it saw advertised).
+fn fill(h3: &mut Entries, withdrawn: &[Origin], on_disk: Entries) {
+    for e in on_disk {
+        if h3.len() >= CAPACITY {
+            return;
+        }
+        if !withdrawn.contains(&e.origin) && !h3.iter().any(|k| k.origin == e.origin) {
+            h3.push(e);
         }
     }
 }
+
+/// Largest store read: [`CAPACITY`] lines of the longest host fit well
+/// inside; anything longer was not written by [`save`].
+const MAX_FILE: u64 = 32 * 1024;
 
 /// Absolute `dir` as is; a relative one under the per-user cache directory
 /// (`%LOCALAPPDATA%`, `$XDG_CACHE_HOME` or `~/.cache`).
@@ -477,6 +552,10 @@ fn app_cache_dir(dir: &Path) -> Option<PathBuf> {
 /// are skipped.
 fn load(file: &Path) -> Entries {
     let mut out = Entries::new();
+    // Larger than any store `save` writes: not read at all.
+    if std::fs::metadata(file).map_or(true, |m| m.len() > MAX_FILE) {
+        return out;
+    }
     let Ok(text) = std::fs::read_to_string(file) else {
         return out;
     };
@@ -496,27 +575,45 @@ fn load(file: &Path) -> Entries {
             .and_then(|s| s.checked_sub(wall))
             .filter(|&left| left > 0)
             .and_then(|left| now.checked_add(Duration::from_secs(left)))
-            && !out.iter().any(|(origin, _)| origin.is(host, port))
+            && !out.iter().any(|e| e.origin.is(host, port))
         {
-            insert(&mut out, Origin::new(host, port), expiry);
+            let origin = Origin::new(host, port);
+            insert(
+                &mut out,
+                Entry {
+                    origin,
+                    expiry,
+                    observed: false,
+                },
+            );
         }
     }
     out
 }
 
-/// Merge with what other clients saved meanwhile (entries this client
-/// learned or withdrew win), then write-then-rename through a unique
-/// temporary file, so a concurrent reader never sees a torn file and two
-/// writers never share one. Writers in one process are serialized.
-fn save(file: &Path, mut l: Learned) -> std::io::Result<()> {
+/// The file as it is now with this client's evidence applied (what it saw
+/// withdrawn leaves, what it saw advertised is set), then write-then-rename
+/// through a unique temporary file, so a concurrent reader never sees a
+/// torn file and two writers never share one. Writers in one process are
+/// serialized.
+fn save(file: &Path, l: Learned) -> std::io::Result<()> {
     use std::fmt::Write as _;
     static WRITING: Mutex<()> = Mutex::new(());
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let _writing = crate::util::lock(&WRITING);
-    merge(&mut l.h3, &l.withdrawn, load(file));
+    let Learned {
+        mut h3, withdrawn, ..
+    } = l;
+    h3.retain(|e| e.observed);
+    fill(&mut h3, &withdrawn, load(file));
     let (now, wall) = (Instant::now(), unix_now());
     let mut text = String::new();
-    for (Origin { host, port }, expiry) in &l.h3 {
+    for Entry {
+        origin: Origin { host, port },
+        expiry,
+        ..
+    } in &h3
+    {
         let left = expiry.saturating_duration_since(now).as_secs();
         if left > 0 {
             let at = wall.saturating_add(left);
@@ -573,7 +670,29 @@ mod tests {
             parse(b"h3=\"[::1]:443\"", "[::1]", 443),
             Advert::H3(DEFAULT_MAX_AGE)
         );
-        assert_eq!(p(b"h3=\":443\"; ma=x"), Advert::H3(Duration::ZERO));
+        // Malformed parameters: invalid, not `ma=0` (a withdrawal).
+        assert_eq!(p(b"h3=\":443\"; ma=x"), Advert::Invalid);
+        assert_eq!(p(b"h3=\":443\"; ma=0"), Advert::H3(Duration::ZERO));
+        assert_eq!(
+            p(b"h3=\":443\"; ma=\"60\""),
+            Advert::H3(Duration::from_secs(60))
+        );
+        assert_eq!(
+            p(b"h 3=\":443\""),
+            Advert::Invalid,
+            "a protocol ID is a token"
+        );
+        assert_eq!(p(b"h3=\"a b:443\""), Advert::Invalid);
+        // Separators inside a quoted value split nothing.
+        assert_eq!(
+            p(b"h3=\":443\"; ma=60; x=\"a;ma=0\""),
+            Advert::H3(Duration::from_secs(60))
+        );
+        assert_eq!(
+            p(b"h2=\":443\"; x=\"q\\\", h3=\\\":443\""),
+            Advert::Unusable,
+            "an escaped quote stays inside"
+        );
         assert_eq!(p(b""), Advert::Invalid);
         assert_eq!(p(b"h3=:443"), Advert::Invalid, "unquoted authority");
         assert_eq!(p(b"h3=\":99999\""), Advert::Invalid);
@@ -634,9 +753,9 @@ mod tests {
                 std::fs::write(&file, &raw).unwrap();
                 let entries = load(&file);
                 assert!(entries.len() <= CAPACITY, "bounded");
-                for (n, (o, _)) in entries.iter().enumerate() {
+                for (n, e) in entries.iter().enumerate() {
                     assert!(
-                        !entries[..n].iter().any(|(p, _)| p == o),
+                        !entries[..n].iter().any(|p| p.origin == e.origin),
                         "one entry per origin"
                     );
                 }
@@ -789,6 +908,52 @@ mod tests {
         std::fs::write(dir.join(FILE), "https://c:443 9999999999999999999\n")
             .expect("write alt-svc fixture");
         let _ = loaded(&opts).knows_h3(&uri("https://c/"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A client that loaded an entry and later saves something unrelated
+    /// does not bring back what another client withdrew meanwhile; a full
+    /// table of fresh entries is not evicted for the file's.
+    #[test]
+    fn stale_copies_never_win() {
+        if !LEARNS {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("net-altsvc-stale-{}", std::process::id()));
+        let opts = ClientOptions::new().alt_svc_dir(&dir);
+        let (a, b) = (uri("https://a/"), uri("https://b/"));
+        let seed = loaded(&opts);
+        seed.observe(&a, &h3_headers("h3=\":443\"; ma=3600"));
+        saved(seed);
+        let stale = loaded(&opts);
+        let withdraws = loaded(&opts);
+        assert_eq!(stale.knows_h3(&a), LEARNS);
+        withdraws.observe(&a, &h3_headers("clear"));
+        saved(withdraws);
+        stale.observe(&b, &h3_headers("h3=\":443\"; ma=3600"));
+        saved(stale);
+        let after = loaded(&opts);
+        assert!(!after.knows_h3(&a), "withdrawal undone by a stale copy");
+        assert_eq!(after.knows_h3(&b), LEARNS);
+        drop(after);
+
+        // A full file loading into a full live table changes nothing live.
+        let filled = AltSvcCache::new(&opts);
+        let h = h3_headers("h3=\":443\"; ma=3600");
+        for i in 0..CAPACITY {
+            filled.observe(&uri(&format!("https://live{i}/")), &h);
+        }
+        let mut l = filled.learned();
+        let on_disk = (0..CAPACITY)
+            .map(|i| Entry {
+                origin: Origin::new(&format!("disk{i}"), 443),
+                expiry: Instant::now() + Duration::from_secs(7200),
+                observed: false,
+            })
+            .collect();
+        fill(&mut l.h3, &[], on_disk);
+        assert!(l.h3.iter().all(|e| e.observed), "a live entry was evicted");
+        drop(l);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
