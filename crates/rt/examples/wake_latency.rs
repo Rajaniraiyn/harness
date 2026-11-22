@@ -14,6 +14,8 @@
 //! - `tp`: submit → callback of a bare private Thread Pool work object.
 //! - `condvar`: notify → wake of a thread parked on a `Condvar` (how the
 //!   Linux lane threads park).
+//! - `wait`: `SetEvent` → poll of a task waiting on an auto-reset event
+//!   through `rt::windows::HandleWait` (how console input wakes).
 //! - `load <threads> <secs>`: spin `threads` threads, to run beside another
 //!   instance (other processes keeping every core busy).
 //!
@@ -111,6 +113,37 @@ mod win {
         assert!(work != 0, "CreateThreadpoolWork");
         // SAFETY: live work object (never closed: the process ends first).
         Box::new(move |_| unsafe { SubmitThreadpoolWork(work) })
+    }
+
+    fn event_wait() -> Trigger {
+        use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent};
+        // SAFETY: an unnamed auto-reset event, never closed (the process ends first).
+        let event = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
+        assert!(!event.is_null(), "CreateEventW");
+        // SAFETY: open for the life of the process (above).
+        let handle = unsafe { std::os::windows::io::BorrowedHandle::borrow_raw(event) };
+        let wait = rt::windows::HandleWait::new(handle).expect("HandleWait");
+        let rt = rt::Runtime::new();
+        drop(rt.spawn(async move {
+            let mut armed = false;
+            loop {
+                std::future::poll_fn(|cx| {
+                    let r = wait.poll_signaled(cx);
+                    if r.is_pending() && !std::mem::replace(&mut armed, true) {
+                        ARMED.fetch_add(1, Ordering::Release);
+                    }
+                    r
+                })
+                .await;
+                see();
+            }
+        }));
+        std::mem::forget(rt);
+        let event = event as usize;
+        // SAFETY: the live event above.
+        Box::new(move |_| unsafe {
+            SetEvent(event as windows_sys::Win32::Foundation::HANDLE);
+        })
     }
 
     fn condvar() -> Trigger {
@@ -262,6 +295,7 @@ mod win {
             "block" => (sockets(&Readers::Blocking), PAIRS),
             "tp" => (thread_pool(), 0),
             "condvar" => (condvar(), 1),
+            "wait" => (event_wait(), 1),
             other => panic!("unknown mode {other}"),
         };
         if !wait_for(|| ARMED.load(Ordering::Acquire) >= readers) {
