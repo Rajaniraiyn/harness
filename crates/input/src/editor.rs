@@ -61,8 +61,10 @@ impl Helper for () {}
     reason = "one per editor; input buffers kept inline"
 )]
 enum Tty {
-    /// Not an interactive terminal (pipe, console without VT).
-    Cooked,
+    /// Not an interactive terminal (pipe, console without VT): plain lines,
+    /// each read on the runtime's blocking lane. A `read_line` dropped
+    /// before its line came leaves the read here for the next call.
+    Cooked(Option<rt::JoinHandle<io::Result<Option<String>>>>),
     Interactive {
         term: Term,
         caps: Caps,
@@ -74,7 +76,7 @@ impl Tty {
         // Pipes use cooked input whatever `TERM` says (CI and editors' shells
         // often export `TERM=dumb`).
         if !Editor::is_interactive() {
-            return Ok(Self::Cooked);
+            return Ok(Self::Cooked(None));
         }
         let term_env = std::env::var_os("TERM");
         // A `TERM=dumb` terminal cannot drive the line editor; reject for now
@@ -90,7 +92,7 @@ impl Tty {
                 term,
                 caps: Caps::for_term(term_env.as_deref()),
             },
-            None => Self::Cooked,
+            None => Self::Cooked(None),
         })
     }
 }
@@ -192,7 +194,8 @@ impl<H: Helper> Editor<H> {
     /// the Windows Thread Pool) wakes the task, so other tasks on the same
     /// runtime — a streaming reply, a timer — run while the user types.
     /// Without a terminal ([`Editor::is_interactive`]) the plain line is read
-    /// with a blocking read on the polling thread instead.
+    /// on the runtime's blocking lane ([`rt::spawn_blocking`]), so the
+    /// polling thread is not held either.
     ///
     /// # Errors
     ///
@@ -203,17 +206,29 @@ impl<H: Helper> Editor<H> {
     ///
     /// Dropping the future restores the terminal and keeps the half-typed
     /// line and any type-ahead: the next call goes on with them, painting
-    /// afresh where the cursor is (what was drawn stays on screen).
+    /// afresh where the cursor is (what was drawn stays on screen). Without
+    /// a terminal the read in progress carries over to the next call, which
+    /// does not show the prompt again.
     pub async fn read_line(&mut self, prompt: &str) -> io::Result<Option<String>> {
-        if self.tty.is_none() {
-            self.tty = Some(Tty::detect()?);
-        }
-        let Some(Tty::Interactive { term, caps }) = &mut self.tty else {
-            return cooked_line(prompt);
+        let tty = match &mut self.tty {
+            Some(tty) => tty,
+            None => self.tty.insert(Tty::detect()?),
+        };
+        let (term, caps) = match tty {
+            Tty::Interactive { term, caps } => (term, *caps),
+            Tty::Cooked(reading) => {
+                if reading.is_none() {
+                    show_prompt(prompt)?;
+                }
+                let job = reading.get_or_insert_with(|| rt::spawn_blocking(cooked_line));
+                let line = job.await;
+                *reading = None;
+                return line;
+            }
         };
         let read = self
             .s
-            .read_line_on(term, *caps, prompt, &mut self.line)
+            .read_line_on(term, caps, prompt, &mut self.line)
             .await;
         // Finished, either way: the next line starts empty.
         self.line = LineBuf::default();
@@ -562,13 +577,19 @@ fn send(term: &mut Term, paint: &mut Painter) -> io::Result<()> {
     Ok(())
 }
 
-/// Non-interactive path: plain buffered line read, no raw mode, no escapes.
-fn cooked_line(prompt: &str) -> io::Result<Option<String>> {
+/// Non-interactive path: the prompt as is, before its line is read.
+fn show_prompt(prompt: &str) -> io::Result<()> {
     if !prompt.is_empty() {
         let mut out = io::stdout().lock();
         out.write_all(prompt.as_bytes())?;
         out.flush()?;
     }
+    Ok(())
+}
+
+/// Non-interactive path: plain buffered line read, no raw mode, no escapes.
+/// Blocks until a whole line (or the end of input) is there.
+fn cooked_line() -> io::Result<Option<String>> {
     let mut buf = Vec::new();
     if io::stdin().lock().read_until(b'\n', &mut buf)? == 0 {
         return Ok(None);
@@ -745,6 +766,70 @@ mod tests {
         assert!(ed.poll_helper(&mut cx).is_ready());
         ed.suggest(&line);
         assert!(!ed.paint.menu.is_open(), "still dismissed");
+    }
+
+    /// Run by [`plain_lines_leave_the_thread_free`] with stdin and stdout
+    /// piped: a read with no line yet times out (its thread runs timers), and
+    /// the next call gets the line the dropped read was waiting for.
+    #[test]
+    #[ignore = "run by plain_lines_leave_the_thread_free"]
+    fn plain_lines_child() {
+        let mut ed = Editor::new();
+        let lines = rt::run(async {
+            let early =
+                rt::timeout(std::time::Duration::from_millis(100), ed.read_line("> ")).await;
+            assert!(
+                early.is_err(),
+                "a line came before it was written: {early:?}"
+            );
+            println!("waiting");
+            (ed.read_line("> ").await, ed.read_line("> ").await)
+        });
+        let (first, end) = lines;
+        assert_eq!(first.expect("read"), Some("hello".to_owned()));
+        assert_eq!(end.expect("read"), None, "end of input");
+        println!("ok");
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "spawns a process")]
+    fn plain_lines_leave_the_thread_free() {
+        use std::io::Read;
+        use std::process::{Command, Stdio};
+        let mut child = Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "editor::tests::plain_lines_child",
+                "--ignored",
+                "--nocapture",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn");
+        let mut out = child.stdout.take().expect("stdout");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            let mut buf = [0; 256];
+            while let Ok(n @ 1..) = out.read(&mut buf) {
+                seen.extend_from_slice(&buf[..n]);
+                if seen.windows(7).any(|w| w == b"waiting") {
+                    let _ = tx.send(());
+                }
+            }
+            String::from_utf8_lossy(&seen).into_owned()
+        });
+        // The line goes in once the first read timed out, or after a while
+        // anyway (a read that holds its thread never times out).
+        let _ = rx.recv_timeout(std::time::Duration::from_secs(5));
+        let mut stdin = child.stdin.take().expect("stdin");
+        stdin.write_all(b"hello\n").expect("write");
+        drop(stdin);
+        let seen = reader.join().expect("reader");
+        assert!(child.wait().expect("wait").success(), "{seen}");
+        assert!(seen.contains("ok"), "{seen}");
+        assert_eq!(seen.matches("> ").count(), 2, "one prompt per line: {seen}");
     }
 
     #[test]
