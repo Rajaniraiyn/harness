@@ -113,10 +113,18 @@ const INLINE: usize = 48;
 const ABSENT: u8 = u8::MAX;
 
 /// Largest line / event limit: keeps every event buffer offset in a `u32`.
-const MAX_LIMIT: usize = (u32::MAX / 4) as usize;
+/// The largest buffer is an owned event: `data` (at most the limit) plus
+/// `id` and `event` lines (each at most the limit as received, up to three
+/// times that once invalid UTF-8 became U+FFFD), so seven limits must fit.
+const MAX_LIMIT: usize = (u32::MAX / 8) as usize;
+const _: () = assert!(
+    7 * MAX_LIMIT <= u32::MAX as usize,
+    "an owned event outgrows its u32 offsets"
+);
 
 /// A [`Span`] stored in an event. Offsets fit: lines and events are capped
-/// at [`MAX_LIMIT`], and chunks above it are never shared.
+/// at [`MAX_LIMIT`], an owned event at seven of them, and chunks above the
+/// cap are never shared.
 #[derive(Debug, Clone, Copy)]
 struct Slot {
     start: u32,
@@ -445,7 +453,7 @@ impl Default for SseDecoder {
 }
 
 impl SseDecoder {
-    /// Decoder that rejects lines / events above `max` bytes (at most 1 GiB).
+    /// Decoder that rejects lines / events above `max` bytes (at most 512 MiB).
     pub fn with_max_event_bytes(max: usize) -> Self {
         Self {
             chunk: Bytes::new(),
