@@ -1,5 +1,6 @@
 //! UTF-8 / grapheme-safe cursor motion and deletes on a (possibly multiline) buffer.
 
+use std::borrow::Cow;
 use std::ops::Range;
 
 use memchr::{memchr, memchr_iter, memrchr};
@@ -31,7 +32,7 @@ impl Unchanged {
 
 /// An atomic run of the text painted as `label`: an accepted `@` mention shows
 /// `@main.rs` while the text keeps `@src/deep/main.rs`. Never contains a line
-/// break; the cursor is never inside one.
+/// break; both edges are grapheme boundaries; the cursor is never inside one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Token {
     pub(crate) range: Range<usize>,
@@ -40,10 +41,12 @@ pub(crate) struct Token {
 
 /// Editable text plus cursor. Every text edit goes through [`LineBuf::splice`],
 /// which records which rows it may have touched and keeps tokens in step: those
-/// before the edit stay, those after shift, those it cuts into become plain
-/// text.
+/// before the edit stay, those after shift, those it cuts into (or whose edge
+/// it joins into a cluster) become plain text.
 #[derive(Debug, Default)]
 pub(crate) struct LineBuf {
+    /// Line breaks are `\n` only: a `\r` never gets in (see [`one_break`]),
+    /// so no row ends inside a `\r\n` cluster.
     text: String,
     /// Byte index; always a grapheme boundary.
     pub(crate) cursor: usize,
@@ -88,8 +91,8 @@ impl LineBuf {
     pub(crate) fn add_token(&mut self, range: Range<usize>, label: String) {
         let ok = range.start < range.end
             && range.end <= self.text.len()
-            && self.text.is_char_boundary(range.start)
-            && self.text.is_char_boundary(range.end)
+            && self.is_boundary(range.start)
+            && self.is_boundary(range.end)
             && !self.text[range.clone()].contains('\n')
             && !self
                 .tokens
@@ -101,6 +104,17 @@ impl LineBuf {
         self.touch(range.clone());
         let at = self.tokens.partition_point(|t| t.range.start < range.start);
         self.tokens.insert(at, Token { range, label });
+    }
+
+    /// `pos` is a grapheme boundary of the text.
+    fn is_boundary(&self, pos: usize) -> bool {
+        self.text.is_char_boundary(pos) && grapheme_end(&self.text, pos) == pos
+    }
+
+    /// An edit may start at `pos`: a grapheme boundary outside any token (a
+    /// completion's replaced range must not cut into one).
+    pub(crate) fn is_edit_point(&self, pos: usize) -> bool {
+        pos <= self.text.len() && self.is_boundary(pos) && self.inside(pos).is_none()
     }
 
     /// A token ends exactly at `pos`.
@@ -151,7 +165,7 @@ impl LineBuf {
 
     pub(crate) fn set(&mut self, s: &str) {
         self.text.clear();
-        self.text.push_str(s);
+        self.text.push_str(&one_break(s));
         self.tokens.clear();
         self.cursor = self.text.len();
         self.rev += 1;
@@ -162,6 +176,7 @@ impl LineBuf {
     /// before or after it. The cursor lands after `with`, moved on to the end
     /// of the grapheme when the edit joined clusters across its edges.
     fn splice(&mut self, range: Range<usize>, with: &str) {
+        let with = one_break(with);
         self.touch(range.clone());
         let end = range.start + with.len();
         let (cut, grow) = (range.len(), with.len());
@@ -175,7 +190,16 @@ impl LineBuf {
                 false
             }
         });
-        self.text.replace_range(range, with);
+        self.text.replace_range(range.clone(), &with);
+        // A token edge the edit joined into a cluster (a mark typed after
+        // it) is no edge any more: that token becomes plain text.
+        let edges = [range.start, end];
+        let text = &self.text;
+        self.tokens.retain(|t| {
+            [t.range.start, t.range.end]
+                .iter()
+                .all(|e| !edges.contains(e) || grapheme_end(text, *e) == *e)
+        });
         self.cursor = grapheme_end(&self.text, end);
         // A splice that joined a cluster across a token edge moves the cursor
         // past it: never leave it inside a token.
@@ -305,6 +329,14 @@ impl LineBuf {
         self.splice(len - 1..len, "\n");
         true
     }
+}
+
+/// `s` with `\r\n` and lone `\r` as `\n`: the buffer's only line break.
+fn one_break(s: &str) -> Cow<'_, str> {
+    if !s.contains('\r') {
+        return s.into();
+    }
+    s.replace("\r\n", "\n").replace('\r', "\n").into()
 }
 
 pub(crate) fn shell_continuation(s: &str) -> bool {
@@ -630,10 +662,43 @@ mod tests {
         let mut b = LineBuf::new("a\n\u{301}", 2);
         assert!(b.delete_left());
         assert_eq!((b.text(), b.cursor), ("a\u{301}", "a\u{301}".len()));
-        // `\r` typed before `\n` forms one `\r\n` cluster.
+    }
+
+    /// A `\r` never gets into the text, so no row ends inside a `\r\n`
+    /// cluster: inserted or recalled line ends become `\n`, and Ctrl+E
+    /// stops where the row's text ends.
+    #[test]
+    fn carriage_returns_become_line_breaks() {
         let mut b = LineBuf::new("a\nb", 1);
         b.insert('\r');
-        assert_eq!(b.cursor, 3);
+        assert_eq!((b.text(), b.cursor), ("a\n\nb", 2));
+        let mut b = LineBuf::default();
+        b.insert_str("x\r\ny\rz");
+        assert_eq!(b.text(), "x\ny\nz");
+        b.set("p\r\nq");
+        assert_eq!(b.text(), "p\nq");
+        b.cursor = 0;
+        b.move_line_end();
+        assert_eq!(b.cursor, 1, "before the break, not inside a cluster");
+        assert_eq!(grapheme_end(b.text(), b.cursor), b.cursor);
+    }
+
+    /// Token edges stay grapheme boundaries: a range splitting a cluster is
+    /// refused, and a mark typed right after a token joins its last
+    /// character, so the token turns back into text.
+    #[test]
+    fn token_edges_are_grapheme_boundaries() {
+        let mut b = LineBuf::new("@ae\u{301}x", 0);
+        b.add_token(0..3, "@a".into());
+        assert!(tokens(&b).is_empty(), "inside `e\u{301}`");
+        assert!(!b.is_edit_point(3), "nor may a completion start there");
+        let mut b = with_token("@x/y.rs b", 7, 0..7);
+        b.insert('\u{301}');
+        assert!(tokens(&b).is_empty(), "joined: no longer a token");
+        assert_eq!(b.cursor, "@x/y.rs\u{301}".len(), "after the joined cluster");
+        let b = with_token("a @x/y.rs b", 0, 2..9);
+        assert!(b.is_edit_point(2) && b.is_edit_point(9), "the edges");
+        assert!(!b.is_edit_point(4), "inside");
     }
 
     #[test]

@@ -288,8 +288,13 @@ impl<H: Helper> Session<H> {
             let key = match event {
                 Event::Key(key) => key,
                 Event::Resize => {
-                    // Reflow is derived from what is on screen: show it first.
-                    let repaint = std::mem::replace(&mut pending, Repaint::Full);
+                    // Reflow is derived from what is on screen: show it first,
+                    // with the list as the keys before it left the line (its
+                    // replaced range may have moved).
+                    let mut repaint = std::mem::replace(&mut pending, Repaint::Full);
+                    if self.suggest(line) {
+                        repaint = Repaint::Full;
+                    }
                     self.paint.render(line, repaint);
                     send(term, &mut self.paint)?;
                     self.paint.resize(line, term.size());
@@ -477,8 +482,10 @@ impl<H: Helper> Session<H> {
         if !self.dismissed
             && !line.token_ends_at(line.cursor)
             && let Some((start, items)) = self.helper.suggest(text, line.cursor)
+            // What accepting replaces must start where an edit can: never
+            // inside a cluster or a token.
             && start <= line.cursor
-            && text.is_char_boundary(start)
+            && line.is_edit_point(start)
         {
             menu.start = start;
             menu.items.extend(items);
@@ -830,6 +837,31 @@ mod tests {
         assert!(child.wait().expect("wait").success(), "{seen}");
         assert!(seen.contains("ok"), "{seen}");
         assert_eq!(seen.matches("> ").count(), 2, "one prompt per line: {seen}");
+    }
+
+    /// Offers a completion replacing from a fixed offset.
+    struct From(usize);
+
+    impl Helper for From {
+        fn suggest(
+            &mut self,
+            _: &str,
+            _: usize,
+        ) -> Option<(usize, impl Iterator<Item = Suggestion>)> {
+            Some((self.0, std::iter::once(Suggestion::new("x"))))
+        }
+    }
+
+    #[test]
+    fn a_completion_never_starts_inside_a_token_or_cluster() {
+        let mut line = LineBuf::default();
+        line.insert_str("a @x/y.rs e\u{301}");
+        line.add_token(2..9, "@y.rs".into());
+        for (start, opens) in [(2, true), (4, false), (11, false), (10, true)] {
+            let mut ed = Session::new(From(start));
+            ed.suggest(&line);
+            assert_eq!(ed.paint.menu.is_open(), opens, "from {start}");
+        }
     }
 
     #[test]
