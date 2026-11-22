@@ -1,7 +1,9 @@
 //! Default agent — echo REPL with a model banner.
 
 use std::io;
+use std::pin::Pin;
 use std::process::ExitCode;
+use std::task::{Context, Poll, Waker};
 
 use input::{Editor, Helper, Suggestion};
 
@@ -89,46 +91,89 @@ const MENTION_LIMIT: usize = 50;
 
 /// `@path` mentions: files and folders from the work tree's git index.
 ///
-/// The index loads on a background thread at background QoS as soon as the
-/// REPL starts, so the first `@` normally finds it ready; until it is, and
-/// outside a git work tree, there are no suggestions. Tab descends into a
-/// folder (query stays open); Enter attaches a file or folder as an `@name`
-/// token (the line keeps the full path). Attached paths rank higher for the
-/// rest of the session.
+/// The index loads in the background at background QoS as soon as the REPL
+/// starts, and again when a new mention finds that git rewrote it; a
+/// keystroke never waits for a load. Until the first one lands, and outside
+/// a git work tree, there are no suggestions; when it lands while an `@` is
+/// open, the editor is woken to show them. Tab descends into a folder (query
+/// stays open); Enter attaches a file or folder as an `@name` token (the
+/// line keeps the full path). Attached paths rank higher for the rest of
+/// the session.
 #[derive(Debug, Default)]
 struct Mentions {
-    /// The background load and the background-QoS runtime it runs on, until
-    /// the first mention after it finished; both drop then.
-    loading: Option<(rt::Runtime, rt::JoinHandle<Option<find::Files>>)>,
     files: Option<find::Files>,
+    /// The load in flight and the background-QoS runtime it runs on (both
+    /// drop when it lands, so an idle REPL keeps neither).
+    loading: Option<(rt::Runtime, rt::JoinHandle<Option<find::Files>>)>,
+}
+
+/// Run `load` on a runtime of its own at background QoS: the user may never
+/// type `@`, and nothing waits for it.
+fn in_background(
+    load: impl FnOnce() -> Option<find::Files> + Send + 'static,
+) -> (rt::Runtime, rt::JoinHandle<Option<find::Files>>) {
+    let rt = rt::Builder::new().qos(qos::Qos::Background).build();
+    let job = rt.spawn_blocking(load);
+    (rt, job)
 }
 
 impl Mentions {
-    /// Start loading the work tree's listing in the background.
+    /// Start loading the work tree's listing.
     fn load() -> Self {
-        let rt = rt::Builder::new().qos(qos::Qos::Background).build();
-        let loading = rt.spawn_blocking(|| {
-            std::env::current_dir()
-                .ok()
-                .and_then(|dir| find::Files::open(&dir))
-        });
         Self {
-            loading: Some((rt, loading)),
             files: None,
+            loading: Some(in_background(|| {
+                std::env::current_dir()
+                    .ok()
+                    .and_then(|dir| find::Files::open(&dir))
+            })),
         }
     }
 
-    /// The listing; `None` while the background load still runs. Never
-    /// waits for it: a keystroke must not wait on background-QoS I/O.
+    /// Reload in the background if git rewrote its index (one `stat`); the
+    /// listing as it was serves until the new one lands.
+    fn refresh(&mut self) {
+        if self.loading.is_none()
+            && let Some(files) = &self.files
+            && files.is_stale()
+        {
+            let index = files.index().clone();
+            self.loading = Some(in_background(move || index.load()));
+        }
+    }
+
+    /// Take the load if it landed: `Ready` when it did (the listing may have
+    /// changed), else `cx` is woken when it does.
+    fn poll_load(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        let Some((_, job)) = &mut self.loading else {
+            return Poll::Pending;
+        };
+        let Poll::Ready(loaded) = Pin::new(job).poll(cx) else {
+            return Poll::Pending;
+        };
+        self.loading = None;
+        // A failed reload keeps the listing it would have replaced.
+        if let Some(newer) = loaded {
+            if let Some(files) = &mut self.files {
+                files.update(newer);
+            } else {
+                self.files = Some(newer);
+            }
+        }
+        Poll::Ready(())
+    }
+
+    /// The listing, with a load that already landed taken in; `None` until
+    /// the first one does.
     fn files(&mut self) -> Option<&mut find::Files> {
-        if let Some((_, load)) = &self.loading {
-            if !load.is_finished() {
-                return None;
-            }
-            if let Some((rt, load)) = self.loading.take() {
-                // Finished: takes the result without waiting.
-                self.files = rt.block_on(load);
-            }
+        if self
+            .loading
+            .as_ref()
+            .is_some_and(|(_, job)| job.is_finished())
+        {
+            // Finished: ready without waiting, and no waker is registered
+            // over the editor's.
+            let _ = self.poll_load(&mut Context::from_waker(Waker::noop()));
         }
         self.files.as_mut()
     }
@@ -196,11 +241,11 @@ impl Helper for Mentions {
     ) -> Option<(usize, impl Iterator<Item = Suggestion>)> {
         let (start, query, quoted) = mention(&line[..cursor])?;
         let quote = if quoted { "\"" } else { "" };
-        let files = self.files()?;
         if query.is_empty() {
             // A new mention: pick up files git added or removed since.
-            files.refresh();
+            self.refresh();
         }
+        let files = self.files()?;
         let hits = files
             .search(query, MENTION_LIMIT)
             .marked()
@@ -223,6 +268,10 @@ impl Helper for Mentions {
                     .token(format!("@{name}"))
             }),
         ))
+    }
+
+    fn poll_changed(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        self.poll_load(cx)
     }
 
     fn accepted(&mut self, s: &Suggestion) {

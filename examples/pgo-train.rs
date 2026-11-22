@@ -316,7 +316,10 @@ fn train_find() {
             files.boost(&first);
         }
     }
-    files.refresh();
+    // A reload, as after git rewrote its index.
+    if let Some(newer) = files.index().load() {
+        files.update(newer);
+    }
 }
 
 /// The shipped binary: `harness(.exe)` next to `examples/`.

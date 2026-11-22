@@ -22,6 +22,7 @@ const MAX_EXPANSION: usize = 16;
 const MODE_DIR: u32 = 0o040_000;
 
 /// Where a work tree's index is, and how its paths relate to the caller.
+#[derive(Clone, Debug)]
 pub(crate) struct Repo {
     pub(crate) index: PathBuf,
     /// Caller directory relative to the work-tree root, `/`-separated with a

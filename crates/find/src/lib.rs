@@ -17,11 +17,16 @@
 //!     println!("{path}");
 //! }
 //! ```
+//!
+//! Reading the index is blocking file I/O. An interactive caller loads it
+//! off its UI thread ([`Index::load`]), checks [`Files::is_stale`] (one
+//! `stat`) when a mention starts, and swaps a reloaded listing in with
+//! [`Files::update`].
 
 mod git;
 mod score;
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, Instant, SystemTime};
 
 /// How long a finished query's results are reused (typing back over it).
@@ -51,15 +56,33 @@ struct Entry {
     base: u16,
 }
 
+/// A work tree's git index: where [`Files`] are read from. Cheap to clone
+/// and `Send`, to load on another thread.
+#[derive(Clone, Debug)]
+pub struct Index(git::Repo);
+
+impl Index {
+    /// The index of the work tree containing `dir`, listing paths relative
+    /// to `dir`. `None` outside a git work tree.
+    pub fn discover(dir: &Path) -> Option<Self> {
+        git::discover(dir).map(Self)
+    }
+
+    /// Read the listing: blocking I/O over the whole index. `None` when it
+    /// cannot be read or is malformed.
+    pub fn load(&self) -> Option<Files> {
+        let mut files = Files::empty(self.clone());
+        files.load()?;
+        Some(files)
+    }
+}
+
 /// File and folder candidates of one work tree, plus the last search's results.
 #[derive(Debug)]
 pub struct Files {
-    index: PathBuf,
-    /// Index file length and mtime when loaded: reload when either changes.
+    index: Index,
+    /// Index file length and mtime when loaded: stale when either changes.
     stamp: Stamp,
-    /// Work-tree-relative path of the directory the paths are relative to (`a/b/`).
-    prefix: String,
-    sha_len: usize,
     paths: String,
     entries: Vec<Entry>,
     /// Parallel subset-prefilter masks (`masks.len() == entries.len()`).
@@ -82,18 +105,13 @@ impl Files {
     /// Candidates for the work tree containing `dir`, relative to `dir`.
     /// `None` outside a git work tree or when its index cannot be read.
     pub fn open(dir: &Path) -> Option<Self> {
-        let repo = git::discover(dir)?;
-        let mut files = Self::empty(repo.index, repo.prefix, repo.sha_len);
-        files.load()?;
-        Some(files)
+        Index::discover(dir)?.load()
     }
 
-    fn empty(index: PathBuf, prefix: String, sha_len: usize) -> Self {
+    fn empty(index: Index) -> Self {
         Self {
             index,
             stamp: (0, None),
-            prefix,
-            sha_len,
             paths: String::new(),
             entries: Vec::new(),
             masks: Vec::new(),
@@ -107,21 +125,37 @@ impl Files {
         }
     }
 
-    /// Reload if git rewrote its index since the last load. Cheap (one `stat`):
-    /// call it when a new mention starts, not per keystroke.
-    pub fn refresh(&mut self) {
-        if std::fs::metadata(&self.index).ok().as_ref().map(stamp) != Some(self.stamp) {
-            // A failed reload keeps the previous listing.
-            let _ = self.load();
-        }
+    /// The index this listing was read from.
+    pub fn index(&self) -> &Index {
+        &self.index
     }
 
-    /// Read the index; on failure the previous listing stays.
+    /// Git rewrote its index since this listing was read (one `stat`: call
+    /// it when a mention starts, not per keystroke). Load it again with
+    /// [`Index::load`] and swap the result in with [`update`](Self::update).
+    pub fn is_stale(&self) -> bool {
+        std::fs::metadata(&self.index.0.index)
+            .ok()
+            .as_ref()
+            .map(stamp)
+            != Some(self.stamp)
+    }
+
+    /// Take over `newer`, a later load of the same index, keeping the paths
+    /// this session boosted.
+    pub fn update(&mut self, newer: Files) {
+        let boosted = std::mem::take(&mut self.boosted);
+        *self = newer;
+        self.boosted = boosted;
+        self.boost_ids = self.boosted.iter().filter_map(|p| self.id_of(p)).collect();
+    }
+
+    /// Read the index into this (empty) listing.
     fn load(&mut self) -> Option<()> {
         use std::io::Read;
         // Size, stamp and bytes all from one open file: git replaces the
         // index by rename, so a path lookup may see another one.
-        let file = std::fs::File::open(&self.index).ok()?;
+        let file = std::fs::File::open(&self.index.0.index).ok()?;
         let meta = file.metadata().ok()?;
         if meta.len() > MAX_INDEX {
             return None;
@@ -131,7 +165,8 @@ impl Files {
         let mut data = vec![0; meta.len() as usize];
         (&file).read_exact(&mut data).ok()?;
         let mut paths = String::with_capacity(data.len() / 2);
-        git::read_index(&data, self.sha_len, &self.prefix, &mut paths)?;
+        let repo = &self.index.0;
+        git::read_index(&data, repo.sha_len, &repo.prefix, &mut paths)?;
         drop(data);
         self.stamp = stamp(&meta);
         self.paths = paths;
@@ -437,9 +472,18 @@ fn for_each_mask_match(masks: &[u32], qmask: u32, visit: &mut impl FnMut(u32)) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
+
+    fn index(path: PathBuf) -> Index {
+        Index(git::Repo {
+            index: path,
+            prefix: String::new(),
+            sha_len: 20,
+        })
+    }
 
     fn files(paths: &[&str]) -> Files {
-        let mut f = Files::empty(PathBuf::new(), String::new(), 20);
+        let mut f = Files::empty(index(PathBuf::new()));
         f.paths = paths.join("\0");
         f.index_entries();
         f
@@ -515,25 +559,29 @@ mod tests {
     }
 
     #[test]
-    fn refresh_swaps_in_a_valid_index_only() {
+    fn stale_listings_reload_and_keep_boosts() {
         let dir = std::env::temp_dir().join(format!("find-refresh-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("temp dir");
-        let index = dir.join("index");
-        std::fs::write(&index, git::test_index(&["a.rs"])).expect("write");
-        let mut f = Files::empty(index.clone(), String::new(), 20);
-        f.load().expect("valid");
-        assert_eq!(f.iter().collect::<Vec<_>>(), ["a.rs"]);
-        // Malformed (no checksum): the listing stays.
-        std::fs::write(&index, b"DIRC\0\0\0\x02\0\0\0\0").expect("write");
-        f.refresh();
-        assert_eq!(f.iter().collect::<Vec<_>>(), ["a.rs"], "kept");
-        std::fs::write(&index, git::test_index(&["a.rs", "b/c.rs"])).expect("write");
-        f.refresh();
+        let path = dir.join("index");
+        std::fs::write(&path, git::test_index(&["a.rs", "z.rs"])).expect("write");
+        let mut f = index(path.clone()).load().expect("valid");
+        assert!(!f.is_stale(), "just read");
+        assert_eq!(f.iter().collect::<Vec<_>>(), ["a.rs", "z.rs"]);
+        f.boost("z.rs");
+        // Malformed (no checksum): stale, but nothing to swap in.
+        std::fs::write(&path, b"DIRC\0\0\0\x02\0\0\0\0").expect("write");
+        assert!(f.is_stale(), "rewritten");
+        assert!(f.index().load().is_none(), "malformed");
+        std::fs::write(&path, git::test_index(&["a.rs", "b/c.rs", "z.rs"])).expect("write");
+        let newer = f.index().load().expect("valid");
+        f.update(newer);
+        assert!(!f.is_stale(), "up to date");
         assert_eq!(
             f.iter().collect::<Vec<_>>(),
-            ["a.rs", "b/", "b/c.rs"],
+            ["a.rs", "b/", "b/c.rs", "z.rs"],
             "reloaded"
         );
+        assert_eq!(search(&mut f, "rs")[0], "z.rs", "the boost carried over");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
