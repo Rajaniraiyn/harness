@@ -5,75 +5,115 @@
 
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::path::Path;
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::Mutex;
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::time::{Duration, Instant};
 
 use super::{Group, System, control, exe, sys};
 
-/// Base URLs of the running `bench-h3-server` (empty when it could not start, so
-/// every `h3` column fails instead of the whole driver).
+/// The fronts the server announces at startup, one `<name> <port>` line each.
+const FRONTS: [&str; 4] = ["direct", "loss", "rebind", "delay"];
+/// How long the server gets to announce them all.
+const STARTUP: Duration = Duration::from_secs(5);
+/// How long a `stats` answer may take.
+const STATS: Duration = Duration::from_secs(2);
+
+/// Base URLs of the running `bench-h3-server`. Started only when an `h3`
+/// group runs; a server that does not start or announce every front ends
+/// the driver with the reason (a stale or broken setup must not produce
+/// numbers, nor hang).
 pub(crate) struct Bases {
     direct: String,
     loss: String,
     rebind: String,
     delay: String,
-    /// The server's stdin / stdout: `stats` → `stats <tcp> <quic>`.
-    stats: Mutex<Option<(ChildStdin, BufReader<ChildStdout>)>>,
-    _child: Option<Child>,
+    /// The server's stdin, and its stdout lines (read by a thread: std has
+    /// no pipe read with a deadline): `stats` → `stats <tcp> <quic>`.
+    stats: Mutex<(ChildStdin, Receiver<String>)>,
+    _child: Child,
+}
+
+/// End the driver: the h3 server cannot serve this run.
+fn fail(child: Option<&mut Child>, why: &str) -> ! {
+    if let Some(c) = child {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+    eprintln!("bench-h3-server: {why} (a stale or broken build? rebuild bench/h3)");
+    std::process::exit(1);
 }
 
 impl Bases {
     pub(crate) fn start(dir: &Path) -> Self {
-        let none = || Self {
-            direct: String::new(),
-            loss: String::new(),
-            rebind: String::new(),
-            delay: String::new(),
-            stats: Mutex::new(None),
-            _child: None,
-        };
-        let Ok(mut child) = Command::new(exe(dir, "bench-h3-server"))
+        let mut child = Command::new(exe(dir, "bench-h3-server"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .spawn()
-        else {
-            eprintln!("bench-h3-server did not start: h3 columns will fail");
-            return none();
+            .unwrap_or_else(|e| fail(None, &format!("did not start: {e}")));
+        let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+            fail(Some(&mut child), "no stdin / stdout pipe");
         };
-        let mut ports = std::collections::HashMap::new();
-        let mut out = child.stdout.take().map(BufReader::new);
-        if let Some(out) = &mut out {
-            let mut line = String::new();
-            for _ in 0..4 {
-                line.clear();
-                if out.read_line(&mut line).unwrap_or(0) == 0 {
-                    break;
-                }
-                if let Some((k, v)) = line.trim().split_once(' ') {
-                    ports.insert(k.to_owned(), format!("https://127.0.0.1:{v}"));
+        // The thread owns stdout for the server's lifetime; it ends at EOF
+        // (the server exits when its stdin, held here, closes).
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                let Ok(line) = line else { return };
+                if tx.send(line).is_err() {
+                    return;
                 }
             }
+        });
+        let deadline = Instant::now() + STARTUP;
+        let mut ports: [Option<String>; 4] = Default::default();
+        while ports.iter().any(Option::is_none) {
+            let missing = || {
+                let names: Vec<&str> = FRONTS
+                    .iter()
+                    .zip(&ports)
+                    .filter(|(_, p)| p.is_none())
+                    .map(|(n, _)| *n)
+                    .collect();
+                names.join(", ")
+            };
+            let line = match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(line) => line,
+                Err(RecvTimeoutError::Timeout) => {
+                    fail(Some(&mut child), &format!("no {} front within {STARTUP:?}", missing()));
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    fail(Some(&mut child), &format!("exited before announcing {}", missing()));
+                }
+            };
+            let front = line.trim().split_once(' ').and_then(|(k, v)| {
+                let i = FRONTS.iter().position(|f| *f == k)?;
+                v.parse::<u16>().ok().filter(|&p| p != 0).map(|p| (i, p))
+            });
+            let Some((i, port)) = front.filter(|&(i, _)| ports[i].is_none()) else {
+                fail(Some(&mut child), &format!("unexpected startup line {line:?}"));
+            };
+            ports[i] = Some(format!("https://127.0.0.1:{port}"));
         }
-        let mut get = |k: &str| ports.remove(k).unwrap_or_default();
+        let [direct, loss, rebind, delay] = ports.map(Option::unwrap_or_default);
         Self {
-            direct: get("direct"),
-            loss: get("loss"),
-            rebind: get("rebind"),
-            delay: get("delay"),
-            stats: Mutex::new(child.stdin.take().zip(out)),
-            _child: Some(child),
+            direct,
+            loss,
+            rebind,
+            delay,
+            stats: Mutex::new((stdin, rx)),
+            _child: child,
         }
     }
 
     /// Connections the server has accepted so far: (TCP, QUIC).
     pub(crate) fn conns(&self) -> Option<(f64, f64)> {
         let mut g = self.stats.lock().ok()?;
-        let (stdin, out) = g.as_mut()?;
+        let (stdin, lines) = &mut *g;
         stdin.write_all(b"stats\n").ok()?;
         stdin.flush().ok()?;
-        let mut line = String::new();
-        out.read_line(&mut line).ok()?;
+        let line = lines.recv_timeout(STATS).ok()?;
         let mut it = line.trim().strip_prefix("stats ")?.split(' ');
         Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?))
     }

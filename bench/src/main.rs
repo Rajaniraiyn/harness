@@ -146,7 +146,8 @@ fn main() {
     let baseline = std::env::var_os("BENCH_BASE").map(PathBuf::from);
     let mut pairs = String::new();
     let (base, tls_base) = server::start();
-    let h3 = h3::Bases::start(&dir);
+    // Started for the first `h3` group that runs (a run without one needs no server).
+    let mut h3: Option<h3::Bases> = None;
     let t_all = Instant::now();
 
     let mut md = header(runs);
@@ -167,12 +168,15 @@ fn main() {
         if let Some(b) = &baseline {
             g.systems = twin(g.systems, b);
         }
+        if g.name == "h3" && h3.is_none() {
+            h3 = Some(h3::Bases::start(&dir));
+        }
         let _ = writeln!(md, "\n## {}\n", g.name);
         table_head(&mut md, &g.systems);
         for &(scenario, skip, runs_override) in &g.scenarios {
             let arg = match (g.name, scenario) {
                 ("rt", _) => "",
-                ("h3", _) => h3.arg(scenario),
+                ("h3", _) => h3.as_ref().map_or("", |h| h.arg(scenario)),
                 (_, "ttfb") => "https://example.com",
                 _ if scenario.starts_with("tls_") => &tls_base,
                 _ => &base,
@@ -181,7 +185,7 @@ fn main() {
             let cols = collect(
                 &dir,
                 baseline.as_deref(),
-                (g.name, (g.name == "h3").then_some(&h3)),
+                (g.name, h3.as_ref().filter(|_| g.name == "h3")),
                 &g.systems,
                 (scenario, skip),
                 arg,
