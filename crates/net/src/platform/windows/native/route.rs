@@ -76,9 +76,7 @@ impl Shared {
             ProxyOptions::System => {
                 let session = self.winhttp.session()?;
                 let (tx, rx) = rt::sync::oneshot::channel();
-                session.proxies.route(session, origin, &req.uri, move |r| {
-                    let _ = tx.complete(r);
-                });
+                session.proxies.route(session, origin, &req.uri, tx);
                 return Ok(Selected::System(rx.await.map_err(|_| NetError::Cancelled)?));
             }
         }))

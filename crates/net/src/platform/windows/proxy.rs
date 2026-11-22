@@ -20,7 +20,8 @@
 //! most that many resolutions in flight, uncached ones included: past that
 //! a request queues until one settles (a resolver per request would grow
 //! with the request rate while PAC / WPAD is slow). A cancelled request's
-//! queued entry holds only its completion sender. Slots carry identities, so a late
+//! queued entry holds only its completion sender, and is dropped instead
+//! of resolved when its turn comes. Slots carry identities, so a late
 //! failure report or resolver completion for an older route never evicts or
 //! replaces a newer one. A failed resolution goes direct for [`FAILED_TTL`]
 //! (what `WinHTTP`'s own auto-proxy does when no PAC / WPAD answers).
@@ -73,8 +74,9 @@ impl Route {
     }
 }
 
-/// A request waiting for its origin's first resolution.
-type Waiter = Box<dyn FnOnce(Arc<Route>) + Send>;
+/// A request waiting for its origin's first resolution: its route goes
+/// here, and a closed sender says the request went away.
+pub(super) type Waiter = rt::sync::oneshot::Sender<Arc<Route>>;
 
 enum Slot {
     Ready {
@@ -143,22 +145,17 @@ impl ProxyCache {
         crate::util::lock(&self.0)
     }
 
-    /// Run `then` with the route of `uri` (whose origin is `origin`): inline
+    /// Send `then` the route of `uri` (whose origin is `origin`): at once
     /// on a hit, else once the (possibly shared) resolution completes.
-    pub(super) fn route(
-        &self,
-        session: &Arc<Session>,
-        origin: &Origin,
-        uri: &http::Uri,
-        then: impl FnOnce(Arc<Route>) + Send + 'static,
-    ) {
+    pub(super) fn route(&self, session: &Arc<Session>, origin: &Origin, uri: &http::Uri, then: Waiter) {
         let s = self.lock();
         if let Some(Slot::Ready { route, until }) = s.routes.get(origin)
             && *until > Instant::now()
         {
             let route = Arc::clone(route);
             drop(s);
-            return then(route);
+            let _ = then.complete(route);
+            return;
         }
         drop(s);
         // A plain-http miss under PAC / WPAD resolves its own URL (a hit is
@@ -173,7 +170,7 @@ impl ProxyCache {
                 .map_or("/", http::uri::PathAndQuery::as_str)
                 .into()
         });
-        if let Some(job) = self.admit(origin, path, Box::new(then)) {
+        if let Some(job) = self.admit(origin, path, then) {
             self.start(session, origin, job);
         }
     }
@@ -246,13 +243,19 @@ impl ProxyCache {
         Some(Job::Slot(id))
     }
 
-    /// The next queued request, once a resolver is free for it.
+    /// The next queued request, once a resolver is free for it. Requests
+    /// that went away while queued are dropped, not resolved.
     fn next_queued(&self) -> Option<(Origin, Option<Box<str>>, Waiter)> {
         let mut s = self.lock();
         if s.busy() {
             return None;
         }
-        s.queued.pop_front()
+        while let Some(q) = s.queued.pop_front() {
+            if !q.2.is_closed() {
+                return Some(q);
+            }
+        }
+        None
     }
 
     /// A resolution settled: queued requests go while resolvers are free
@@ -275,7 +278,7 @@ impl ProxyCache {
                 self.lock().once -= 1;
                 let waiter = crate::util::lock(waiter).take();
                 if let Some(waiter) = waiter {
-                    waiter(Arc::new(result.0));
+                    let _ = waiter.complete(Arc::new(result.0));
                 }
             }
         }
@@ -340,7 +343,7 @@ impl ProxyCache {
             })
         };
         for w in waiters {
-            w(Arc::clone(&route));
+            let _ = w.complete(Arc::clone(&route));
         }
     }
 
@@ -596,7 +599,7 @@ mod tests {
     #[test]
     fn a_full_cache_queues_instead_of_resolving_uncached() {
         let cache = ProxyCache::default();
-        let none = || -> Waiter { Box::new(|_| {}) };
+        let none = || -> Waiter { rt::sync::oneshot::channel().0 };
         let slot = |job: Option<Job>| match job {
             Some(Job::Slot(id)) => id,
             _ => panic!("expected a new slot"),
@@ -604,11 +607,8 @@ mod tests {
         let ids: Vec<u64> = (0..MAX_ORIGINS)
             .map(|i| slot(cache.admit(&origin(&format!("h{i}")), None, none())))
             .collect();
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (waiter, rx) = rt::sync::oneshot::channel();
         let late = origin("late");
-        let waiter: Waiter = Box::new(move |r: Arc<Route>| {
-            let _ = tx.send(r.0.len());
-        });
         assert!(
             cache.admit(&late, None, waiter).is_none(),
             "queued, no resolver"
@@ -618,8 +618,30 @@ mod tests {
         let (o, path, then) = cache.next_queued().expect("a slot settled");
         let id = slot(cache.admit(&o, path, then));
         cache.complete(&late, id, failed());
-        assert_eq!(rx.try_recv(), Ok(1));
+        assert_eq!(rt::run(rx).map(|r| r.0.len()), Ok(1));
         assert!(cache.cached(&late).is_some());
+    }
+
+    /// A queued request that went away before its turn is dropped, not
+    /// resolved: the free resolver goes to the next live one.
+    #[test]
+    fn a_cancelled_queued_request_is_not_resolved() {
+        let cache = ProxyCache::default();
+        let ids: Vec<u64> = (0..MAX_ORIGINS)
+            .map(|i| match cache.admit(&origin(&format!("h{i}")), None, rt::sync::oneshot::channel().0) {
+                Some(Job::Slot(id)) => id,
+                _ => panic!("expected a new slot"),
+            })
+            .collect();
+        let (gone, rx) = rt::sync::oneshot::channel();
+        assert!(cache.admit(&origin("gone"), None, gone).is_none(), "queued");
+        drop(rx); // its request was cancelled
+        let (live, _rx) = rt::sync::oneshot::channel();
+        assert!(cache.admit(&origin("live"), None, live).is_none(), "queued");
+        cache.complete(&origin("h0"), ids[0], failed());
+        let (o, ..) = cache.next_queued().expect("a slot settled");
+        assert_eq!(o, origin("live"), "the cancelled one was skipped");
+        assert!(cache.next_queued().is_none(), "nothing else queued");
     }
 
     /// A per-URL (uncached) resolution counts against the resolver bound
@@ -628,7 +650,7 @@ mod tests {
     #[test]
     fn per_url_resolutions_share_the_bound_and_stay_uncached() {
         let cache = ProxyCache::default();
-        let none = || -> Waiter { Box::new(|_| {}) };
+        let none = || -> Waiter { rt::sync::oneshot::channel().0 };
         let plain = |host: &str| Origin {
             secure: false,
             host: host.into(),
@@ -641,20 +663,18 @@ mod tests {
                     .is_some()
             );
         }
-        let (tx, rx) = std::sync::mpsc::channel();
-        let waiter: Waiter = Box::new(move |r: Arc<Route>| {
-            let _ = tx.send(r.0.len());
-        });
+        let (waiter, rx) = rt::sync::oneshot::channel();
         let job = cache
             .admit(&plain("p"), Some("/a?b".into()), waiter)
             .expect("the last free resolver");
         assert!(matches!(&job, Job::Url(path, _) if &**path == "/a?b"));
+        let (queued, _waiting) = rt::sync::oneshot::channel();
         assert!(
-            cache.admit(&plain("q"), Some("/".into()), none()).is_none(),
+            cache.admit(&plain("q"), Some("/".into()), queued).is_none(),
             "bound reached: queued"
         );
         cache.settle(&plain("p"), &job, failed());
-        assert_eq!(rx.try_recv(), Ok(1));
+        assert_eq!(rt::run(rx).map(|r| r.0.len()), Ok(1));
         assert!(cache.cached(&plain("p")).is_none(), "never cached");
         assert!(cache.next_queued().is_some(), "its resolver is free again");
     }
