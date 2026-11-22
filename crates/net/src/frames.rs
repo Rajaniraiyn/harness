@@ -15,7 +15,13 @@ use bytes::{Buf, Bytes, BytesMut};
 use futures_core::Stream;
 
 use crate::error::NetError;
-use crate::reactor::BodyStream;
+use crate::reactor::{BodyStream, HIGH_WATER};
+
+/// Body bytes one [`Frames::poll_next`] feeds its decoder without finding a
+/// frame before it yields (waking itself): a stream of SSE comments or of
+/// one huge line cannot hold its executor thread for longer than scanning
+/// one flow-control window takes. A frame ends the poll anyway.
+const POLL_BUDGET: usize = HIGH_WATER;
 
 /// An incremental, pull-based frame decoder.
 pub trait FrameDecoder {
@@ -95,21 +101,29 @@ impl<D: FrameDecoder> Stream for Frames<D> {
     type Item = Result<D::Frame, NetError>;
 
     /// Drain the decoder, pulling a chunk whenever it runs dry, until a
-    /// frame, the end or `Pending`. Fused: after the end or an error it
-    /// returns `None` without touching the decoder.
+    /// frame, the end, `Pending` or [`POLL_BUDGET`]. Fused: after the end
+    /// or an error it returns `None` without touching the decoder.
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
         if this.done {
             return Poll::Ready(None);
         }
+        let mut fed = 0;
         loop {
             match this.decoder.next_frame() {
                 Ok(Some(frame)) => return Poll::Ready(Some(Ok(frame))),
                 Err(e) => return Poll::Ready(Some(Err(this.end(e)))),
                 Ok(None) => {}
             }
+            if fed >= POLL_BUDGET {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
             match Pin::new(&mut this.body).poll_next(cx) {
-                Poll::Ready(Some(Ok(chunk))) => this.decoder.feed(chunk),
+                Poll::Ready(Some(Ok(chunk))) => {
+                    fed += chunk.len();
+                    this.decoder.feed(chunk);
+                }
                 Poll::Ready(Some(Err(e))) => return Poll::Ready(Some(Err(this.end(e)))),
                 Poll::Ready(None) => {
                     this.done = true;
@@ -336,6 +350,54 @@ mod tests {
         assert!(matches!(poll(), Poll::Ready(Some(Err(_)))));
         assert!(matches!(poll(), Poll::Ready(None)));
         assert_eq!((frames.decoder().0, frames.decoder().1), (1, 0));
+    }
+
+    /// Input that yields no frame (comments, one huge line) ends a poll
+    /// after [`POLL_BUDGET`] bytes with a self-wake, not when the body
+    /// runs dry: a producer that keeps up cannot pin the consumer's thread.
+    #[test]
+    fn a_frameless_poll_yields_after_its_budget() {
+        struct Silent(usize);
+        impl FrameDecoder for Silent {
+            type Frame = ();
+            fn feed(&mut self, _: Bytes) {
+                self.0 += 1;
+            }
+            fn next_frame(&mut self) -> Result<Option<()>, NetError> {
+                Ok(None)
+            }
+            fn finish(&mut self) -> Result<Option<()>, NetError> {
+                Ok(None)
+            }
+        }
+        struct Count(std::sync::atomic::AtomicUsize);
+        impl std::task::Wake for Count {
+            fn wake(self: std::sync::Arc<Self>) {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let (tx, body) = BodyStream::pair();
+        let chunk = crate::reactor::COALESCE_MAX;
+        for _ in 0..2 * POLL_BUDGET / chunk {
+            tx.push(Bytes::from(vec![b':'; chunk]));
+        }
+        let mut frames = body.frames(Silent(0));
+        let count = std::sync::Arc::new(Count(std::sync::atomic::AtomicUsize::new(0)));
+        let waker = std::task::Waker::from(std::sync::Arc::clone(&count));
+        let mut cx = Context::from_waker(&waker);
+        assert!(Pin::new(&mut frames).poll_next(&mut cx).is_pending());
+        assert_eq!(frames.decoder().0, POLL_BUDGET / chunk, "fed one budget");
+        assert_eq!(
+            count.0.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "woke itself"
+        );
+        assert!(Pin::new(&mut frames).poll_next(&mut cx).is_pending());
+        assert_eq!(
+            frames.decoder().0,
+            2 * POLL_BUDGET / chunk,
+            "the next poll goes on"
+        );
     }
 
     #[test]
