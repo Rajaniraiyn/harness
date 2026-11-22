@@ -356,7 +356,8 @@ impl WsShared {
             if let Some(err) = &s.error {
                 return Poll::Ready(Err(err.clone()));
             }
-            if s.local_closed {
+            // After the peer's close only our close (or shutdown) may go.
+            if s.local_closed || (s.peer_closed && op == SendOp::Data) {
                 return Poll::Ready(Err(closed()));
             }
             if s.send != SendOp::Idle {
@@ -567,7 +568,6 @@ impl WsShared {
         };
         let ty = status.eBufferType;
         if ty == CLOSE {
-            self.state().recv_busy = false;
             return self.on_peer_close();
         }
         let mut too_big = false;
@@ -657,7 +657,16 @@ impl WsShared {
         }
     }
 
+    /// The peer's close frame arrived: query its status and deliver it as
+    /// the last message.
     fn on_peer_close(&self) {
+        // One transition: no receive or data send is admitted between the
+        // read lane freeing up and the close being known.
+        let first = {
+            let mut s = self.state();
+            s.recv_busy = false;
+            !std::mem::replace(&mut s.peer_closed, true)
+        };
         let mut code = 0u16;
         let mut reason = [0u8; MAX_CLOSE_REASON];
         let mut len = 0u32;
@@ -686,8 +695,7 @@ impl WsShared {
         };
         let (waiters, close_waiters) = {
             let mut s = self.state();
-            if !s.peer_closed {
-                s.peer_closed = true;
+            if first {
                 s.partial = None;
                 if !s.recv_busy {
                     s.rx.clear();

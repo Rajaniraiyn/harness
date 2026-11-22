@@ -1830,3 +1830,40 @@ fn cancelled_waiters_leave_a_stalled_dial() {
     });
     wait_zero(&LIVE_TRANSFERS, "transfers");
 }
+
+/// After the peer's close frame no data message goes out, only our close:
+/// a send after `recv` returned the close fails at once.
+#[test]
+#[cfg(not(feature = "winsock-transport"))]
+fn data_after_a_peer_close_is_refused() {
+    let _g = serial();
+    let port = loopback_server(|mut conn| {
+        accept_ws(&mut conn);
+        // Close 1001 "away", unmasked (server to client).
+        conn.write_all(&[0x88, 0x06, 0x03, 0xe9, b'a', b'w', b'a', b'y'])
+            .expect("close");
+        let mut sink = [0u8; 256];
+        while matches!(conn.read(&mut sink), Ok(n) if n > 0) {}
+    });
+    let c = builder()
+        .proxy(crate::ProxyOptions::None)
+        .timeout(Duration::from_secs(30))
+        .build()
+        .expect("client");
+    block_on(async {
+        let ws = c
+            .connect_ws(Request::get(format!("ws://127.0.0.1:{port}/")))
+            .await
+            .expect("connect");
+        assert_eq!(
+            ws.recv().await.expect("peer close"),
+            WsMessage::Close(Some((1001, "away".into())))
+        );
+        assert!(
+            ws.send(WsMessage::text("late")).await.is_err(),
+            "data after the peer's close"
+        );
+        let _ = ws.close(1000, "").await;
+    });
+    wait_zero(&LIVE_WS, "websocket after a peer close");
+}
