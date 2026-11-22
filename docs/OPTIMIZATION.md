@@ -91,6 +91,9 @@ bench's `localhost` server counts as intranet (DECISIONS.md §3).
 | delay-load `ws2_32`, `secur32`, `crypt32`, `bcrypt` (Winsock build) | idle working set 4556 → 3868 KB, private 884 → 732 KB, modules 11 → 6, `--version` 5.5 → 4.7 ms; +1 KB | `build.rs` |
 | segment heap (Windows manifest) | agent soak flat at 6.3–7.4 MB vs the legacy heap creeping | `harness.manifest` |
 | libcurl through `dlopen` (Linux) | not a startup import | `crates/net` (dlopen2) |
+| grapheme steps decided from the neighbouring bytes, not the whole string (`input`) | release, best of 5 per process, 7 processes: Ctrl+Left over a 20,000-byte word 2,253 → 92 µs, 2,000 Left steps 404 → 6.4 µs, deleting 4,000 words 4,088 → 1,968 µs (2026-11-22) | `crates/input/src/display.rs` |
+| a paste in progress rescans only new bytes for its end marker (`input`) | a 1 MiB colored paste in 4 KiB reads: 682 → 8.3 ms | `crates/input/src/vt.rs` |
+| exact capacities for a loaded listing (`find`) | −2.4 MB committed on a 93k-file index (paths were reserved for half the index); first keystroke after a load 2–3% slower | `crates/find/src/lib.rs` |
 | one `poll(2)` per wait for keys, the read reuses it, a short read ends the burst (Unix) | 7 → 2 polls per key (strace under a pty in a Linux microVM, 30 keys 120 ms apart: `ppoll` 225 → 67, reads 39 both; 2026-11-22) | `crates/input/src/platform/unix.rs` |
 
 ## Measured and rejected (Windows)
@@ -99,6 +102,8 @@ bench's `localhost` server counts as intranet (DECISIONS.md §3).
 |---|---|
 | `+crt-static` | +97 KB; startup and idle RSS unchanged |
 | mimalloc | +106 KB; idle private 0.8 → 4.4 MB; slower start |
+| SSE2 mask scan in `find` (as the NEON one) | broad first keystroke over 117k entries 4% slower (paired, 11 runs, ±1%): nearly every quad has a match, so the per-lane loop is pure overhead (2026-11-22) |
+| match positions only for the suggestion rows shown | 50 results' positions cost 16 µs against 7–13 ms for the keystroke's search over 117k entries (< 1%): not worth an API for lazy rows (2026-11-22) |
 | `/MERGE:.rdata=.text` | −512 B, makes read-only data executable |
 | `/OPT:ICF=10` | 0 (rustc already passes `/OPT:REF,ICF`) |
 | rust-lld instead of link.exe | −1 KB |
