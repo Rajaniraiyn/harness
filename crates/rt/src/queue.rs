@@ -6,6 +6,7 @@
 //! and times a consumer's batches. Pure data structures (plus one clock read per batch).
 
 use std::collections::VecDeque;
+use std::mem;
 use std::time::{Duration, Instant};
 
 /// Pops per forced fresh-first pop.
@@ -17,6 +18,9 @@ const CHEAP: Duration = Duration::from_micros(2);
 /// Longest a draining consumer takes to come back for cheap tasks: one full
 /// batch of them. Past it, it may be stuck in a task that turned out heavy.
 const BACK_WITHIN: Duration = Duration::from_micros(2 * BATCH as u64);
+/// Queue slots an emptied queue keeps; storage a burst grew past this is
+/// released ([`RunQueue::spare`]).
+const KEEP: usize = 1024;
 
 /// Why a task is being queued.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -113,6 +117,15 @@ impl<T> RunQueue<T> {
 
     pub(crate) fn is_empty(&self) -> bool {
         self.woken.is_empty() && self.fresh.is_empty()
+    }
+
+    /// The storage of an emptied queue that a burst grew past [`KEEP`]
+    /// slots, taken out for the caller to free outside the lock: the peak of
+    /// a spawn storm (8 bytes a slot) does not stay resident for the life
+    /// of the runtime. The next burst grows it again.
+    pub(crate) fn spare(&mut self) -> Option<[VecDeque<T>; 2]> {
+        (self.is_empty() && self.woken.capacity() + self.fresh.capacity() > KEEP)
+            .then(|| [mem::take(&mut self.woken), mem::take(&mut self.fresh)])
     }
 
     pub(crate) fn pop(&mut self) -> Option<T> {
@@ -266,6 +279,21 @@ mod verify {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An emptied queue gives back what a burst grew; a small one keeps it.
+    #[test]
+    fn a_burst_does_not_stay_resident() {
+        let mut q = RunQueue::default();
+        q.push_all(0..10, Origin::Spawned);
+        q.pop_batch(BATCH);
+        assert!(q.spare().is_none(), "small: kept");
+        q.push_all(0..KEEP as i32 * 4, Origin::Spawned);
+        assert!(q.spare().is_none(), "not while tasks are queued");
+        while q.pop().is_some() {}
+        let spare = q.spare().expect("released");
+        assert!(spare[1].capacity() >= KEEP * 4, "the burst's storage");
+        assert_eq!(q.fresh.capacity(), 0, "starts small again");
+    }
 
     #[test]
     fn woken_first_fifo() {

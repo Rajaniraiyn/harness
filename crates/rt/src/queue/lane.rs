@@ -322,7 +322,10 @@ impl LaneState {
     pub(crate) fn drain<S: Submit>(lane: Arc<S>) {
         let (live, q) = lane.state().arrive();
         if let Some(mut q) = Self::consume(&lane, q, &mut Pace::new()) {
+            let spare = q.tasks.spare();
             live.retire(&mut q);
+            drop(q);
+            drop(spare); // a burst's storage, freed outside the lock
         } else {
             live.hand_off();
             lane.resubmit();
@@ -351,6 +354,13 @@ impl LaneState {
             q = drained;
             if q.closed {
                 break;
+            }
+            if let Some(spare) = q.tasks.spare() {
+                // A burst's storage, freed outside the lock; then look again.
+                drop(q);
+                drop(spare);
+                q = lane.state().lock();
+                continue;
             }
             q.parked += 1;
             let timed_out;
