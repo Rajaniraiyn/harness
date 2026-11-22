@@ -137,12 +137,8 @@ impl Client {
         let defaults = default_headers(&options)?;
         // Only the validated map is used from here on.
         options.default_headers = options::DefaultHeaders::default();
-        if let Some(base) = &options.base_url
-            && !has_scheme(base)
-        {
-            return Err(NetError::Invalid(format!(
-                "base_url {base:?} must be absolute"
-            )));
+        if let Some(base) = &options.base_url {
+            check_base_url(base)?;
         }
         let options = Arc::new(options);
         Ok(Self {
@@ -309,6 +305,25 @@ fn normalize_scheme(url: String, kind: Kind) -> Result<String, NetError> {
 }
 
 /// `scheme://…` per RFC 3986 (`ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )`).
+/// A base URL is a path prefix ([`ClientOptions::base_url`]): an absolute
+/// `http(s)` / `ws(s)` URL with a host, and no query or fragment the
+/// appended path would land in (or be cut off with).
+fn check_base_url(base: &str) -> Result<(), NetError> {
+    let uri = base.parse::<Uri>().ok().filter(|_| !base.contains(['?', '#']));
+    let scheme = uri.as_ref().and_then(Uri::scheme_str).unwrap_or_default();
+    let host = uri.as_ref().and_then(Uri::host).unwrap_or_default();
+    if !host.is_empty()
+        && ["http", "https", "ws", "wss"]
+            .iter()
+            .any(|s| scheme.eq_ignore_ascii_case(s))
+    {
+        return Ok(());
+    }
+    Err(NetError::Invalid(format!(
+        "base_url {base:?} must be an absolute http(s) / ws(s) URL with no query or fragment"
+    )))
+}
+
 pub(crate) fn has_scheme(url: &str) -> bool {
     let Some((scheme, rest)) = url.split_once(':') else {
         return false;

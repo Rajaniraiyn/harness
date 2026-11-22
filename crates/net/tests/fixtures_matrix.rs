@@ -112,8 +112,19 @@ fn client_build_validates_headers_and_base_url() {
     assert!(matches!(bad, Err(NetError::Invalid(_))));
     let bad = Client::builder().user_agent("a\nb").build();
     assert!(matches!(bad, Err(NetError::Invalid(_))));
-    let bad = Client::builder().base_url("relative/path").build();
-    assert!(matches!(bad, Err(NetError::Invalid(_))));
+    for base in [
+        "relative/path",
+        "ftp://files.example/",
+        "https:///no-host",
+        "https://api.example/v1?key=1",
+        "https://api.example/v1#top",
+    ] {
+        let bad = Client::builder().base_url(base).build();
+        assert!(matches!(bad, Err(NetError::Invalid(_))), "{base}");
+    }
+    for base in ["https://api.example", "HTTP://api.example:8080/v1/", "wss://h/ws"] {
+        assert!(Client::builder().base_url(base).build().is_ok(), "{base}");
+    }
 }
 
 #[test]

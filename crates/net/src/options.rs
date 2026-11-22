@@ -227,7 +227,10 @@ impl ClientOptions {
         self
     }
 
-    /// Prefix for request URLs without a scheme (must be absolute).
+    /// Prefix for request URLs without a scheme: an absolute `http(s)` /
+    /// `ws(s)` URL with a host and no query or fragment. A request path is
+    /// appended after exactly one `/`, with or without its own leading `/`
+    /// (`https://h/v1` + `/items` = `https://h/v1/items`, not the root).
     #[inline]
     #[must_use]
     pub fn base_url(mut self, url: impl Into<String>) -> Self {
@@ -260,7 +263,7 @@ impl ClientOptions {
     /// Validate the options (headers, base URL) and create the client.
     ///
     /// # Errors
-    /// [`crate::NetError::Invalid`] for a bad header or a relative base URL;
+    /// [`crate::NetError::Invalid`] for a bad header or base URL;
     /// the OS backend is unavailable (e.g. no libcurl).
     #[inline]
     pub fn build(self) -> Result<crate::Client, crate::NetError> {
