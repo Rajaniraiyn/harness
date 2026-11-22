@@ -196,6 +196,10 @@ pub(crate) fn mods_from_param(param: u32) -> Mods {
 
 /// Bracketed paste end marker.
 const PASTE_END: &[u8] = b"\x1b[201~";
+/// Most bytes of one paste kept; the rest, up to its end marker, is dropped
+/// as it arrives (a host that never ends a paste cannot grow the buffer).
+/// The same budget as the whole history's.
+const MAX_PASTE: usize = 1 << 20;
 
 /// Body of a bracketed paste, up to `CSI 201 ~`. Blocks: the host has promised the
 /// end marker, and splitting a paste back into keys could submit half of it.
@@ -395,11 +399,24 @@ impl Pending {
         // read).
         if let Some(s) = &mut self.stall
             && s.deadline.is_none()
-            // The marker may straddle reads: look back 5.
-            && !ends_paste(&self.buf[s.len.saturating_sub(5).max(self.pos)..])
         {
-            s.len = self.buf.len();
-            return Ok(Decoded::NeedMore);
+            // The marker may straddle reads: look back over all but its last byte.
+            let tail = PASTE_END.len() - 1;
+            let from = s.len.saturating_sub(tail).max(self.pos);
+            // Past the budget, what the paste keeps ends (its start `CSI 200 ~` included).
+            let keep = memchr::memchr(b'~', &self.buf[self.pos..])
+                .map_or(self.buf.len(), |i| self.pos + i + 1 + MAX_PASTE);
+            match paste_end(&self.buf[from..]) {
+                None => {
+                    if self.buf.len() > keep + tail {
+                        self.buf.drain(keep..self.buf.len() - tail);
+                    }
+                    s.len = self.buf.len();
+                    return Ok(Decoded::NeedMore);
+                }
+                Some(at) if from + at > keep => drop(self.buf.drain(keep..from + at)),
+                Some(_) => {}
+            }
         }
         let expired = std::mem::take(&mut self.expired);
         match csi(&self.buf[self.pos..]) {
@@ -449,9 +466,9 @@ impl Pending {
     }
 }
 
-/// `bytes` hold the whole paste end marker.
-fn ends_paste(bytes: &[u8]) -> bool {
-    memchr::memchr_iter(0x1b, bytes).any(|i| bytes[i..].starts_with(PASTE_END))
+/// Where the paste end marker starts in `bytes`, if they hold all of it.
+fn paste_end(bytes: &[u8]) -> Option<usize> {
+    memchr::memchr_iter(0x1b, bytes).find(|&i| bytes[i..].starts_with(PASTE_END))
 }
 
 /// A key record serialized by the console host in win32-input-mode
@@ -696,6 +713,44 @@ pub(crate) mod tests {
         assert_eq!(
             p.next_key().expect("decode"),
             Decoded::Key(KeyEvent::plain(KeyCode::Paste(body)))
+        );
+    }
+
+    /// A paste over the budget keeps its first `MAX_PASTE` bytes, drops the
+    /// rest as it arrives (the buffer stays bounded), and still ends at its
+    /// marker, with the keys after it intact.
+    #[test]
+    fn paste_over_the_budget_is_cut() {
+        let mut p = Pending::default();
+        p.extend(b"\x1b[200~");
+        let chunk = [b'x'; 4096];
+        for _ in 0..(MAX_PASTE / chunk.len()) * 2 {
+            p.extend(&chunk);
+            assert_eq!(p.next_key().expect("decode"), Decoded::NeedMore);
+            assert!(
+                p.buf.len() <= MAX_PASTE + 4096 + 16,
+                "bounded: {}",
+                p.buf.len()
+            );
+        }
+        p.extend(b"yy\x1b[20");
+        assert_eq!(p.next_key().expect("decode"), Decoded::NeedMore);
+        p.extend(b"1~z");
+        let Decoded::Key(KeyEvent {
+            code: KeyCode::Paste(text),
+            ..
+        }) = p.next_key().expect("decode")
+        else {
+            panic!("a paste");
+        };
+        assert_eq!(text.len(), MAX_PASTE, "the first MAX_PASTE bytes");
+        assert!(
+            text.bytes().all(|b| b == b'x'),
+            "nothing from the dropped part"
+        );
+        assert_eq!(
+            p.next_key().expect("decode"),
+            Decoded::Key(KeyEvent::plain(KeyCode::Char('z')))
         );
     }
 
