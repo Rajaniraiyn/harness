@@ -933,8 +933,8 @@ fn apply_proxy(config: &NSURLSessionConfiguration, proxy: &ProxyOptions) {
         for (url, enable, host, port) in entries {
             if let Some(url) = url {
                 dict.insert(enable, &NSNumber::numberWithBool(true));
-                dict.insert(host, &*nsstring_from_str(&url.host));
-                dict.insert(port, &NSNumber::numberWithInt(i32::from(url.port)));
+                dict.insert(host, &*nsstring_from_str(url.host()));
+                dict.insert(port, &NSNumber::numberWithInt(i32::from(url.port())));
             }
         }
         if !c.bypass.is_empty() {

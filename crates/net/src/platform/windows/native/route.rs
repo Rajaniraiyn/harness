@@ -35,13 +35,13 @@ fn is_loopback(host: &str) -> bool {
 
 /// A proxy as the origin of its own (plain) connection.
 fn proxy_origin(p: &ProxyUrl) -> Result<Origin, NetError> {
-    if p.scheme == ProxyScheme::Https {
+    if p.scheme() == ProxyScheme::Https {
         return Err(NetError::Unsupported("https:// proxies"));
     }
     Ok(Origin {
         secure: false,
-        host: p.host.to_ascii_lowercase(),
-        port: p.port,
+        host: p.host().to_ascii_lowercase(),
+        port: p.port(),
     })
 }
 

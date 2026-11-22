@@ -562,15 +562,33 @@ pub enum ProxyScheme {
 /// `http`, port default 8080). Credentials, a path or a query in the URL
 /// are rejected, never silently dropped (proxy authentication goes through
 /// the OS: Negotiate / NTLM, or a proxy-authorization header). `Display` is
-/// `host:port`.
+/// `host:port`. Fields are private: parsing is the one way to build one,
+/// so every `ProxyUrl` a backend sees is a valid proxy.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ProxyUrl {
+    host: Box<str>,
+    port: u16,
+    scheme: ProxyScheme,
+}
+
+impl ProxyUrl {
     /// Host name or IP literal (IPv6 without brackets).
-    pub host: Box<str>,
-    /// TCP port.
-    pub port: u16,
+    #[inline]
+    pub fn host(&self) -> &str {
+        &self.host
+    }
+
+    /// TCP port (never 0).
+    #[inline]
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
     /// Plaintext or TLS to the proxy.
-    pub scheme: ProxyScheme,
+    #[inline]
+    pub fn scheme(&self) -> ProxyScheme {
+        self.scheme
+    }
 }
 
 impl std::fmt::Display for ProxyUrl {
@@ -618,6 +636,7 @@ impl std::str::FromStr for ProxyUrl {
             None if port.is_empty() => 8080,
             Some(digits) => crate::util::parse_u64(digits.as_bytes())
                 .and_then(|p| u16::try_from(p).ok())
+                .filter(|&p| p != 0)
                 .ok_or_else(bad)?,
             None => return Err(bad()),
         };
@@ -820,18 +839,19 @@ mod tests {
             ["*.corp".into(), "localhost".into(), "<local>".into()]
         );
         let u: ProxyUrl = "http://[::1]".parse().unwrap();
-        assert_eq!((&*u.host, u.port), ("::1", 8080));
+        assert_eq!((u.host(), u.port()), ("::1", 8080));
         assert_eq!(u.to_string(), "[::1]:8080");
         assert!("socks5://h:1".parse::<ProxyUrl>().is_err());
         assert!(ProxyOptions::custom(None, None, None).is_err());
         let u: ProxyUrl = "HTTPS://Proxy.example:443/".parse().unwrap();
-        assert_eq!((u.scheme, u.port), (ProxyScheme::Https, 443));
+        assert_eq!((u.scheme(), u.port()), (ProxyScheme::Https, 443));
         for bad in [
             "http://user:pass@proxy:3128",
             "http://proxy:3128/path",
             "http://proxy:3128/?q",
             "http://:3128",
             "http://proxy:99999",
+            "http://proxy:0",
             "http://[fffff]:3128",
             "http://[1.2.3.4]:3128",
             "",

@@ -154,7 +154,7 @@ fn require_plaintext_proxy(
         && c.http
             .iter()
             .chain(&c.https)
-            .any(|p| p.scheme == crate::ProxyScheme::Https)
+            .any(|p| p.scheme() == crate::ProxyScheme::Https)
     {
         return Err(crate::NetError::Unsupported(reason));
     }

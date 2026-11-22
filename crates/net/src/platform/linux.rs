@@ -723,7 +723,7 @@ impl Easy {
 /// (`CURLPROXY_HTTPS`), only where curl reports `CURL_VERSION_HTTPS_PROXY`
 /// (≥ 7.52 with a TLS backend that has it), never silently plaintext.
 fn proxy_scheme(api: &Api, proxy: &ProxyUrl) -> Result<&'static str, NetError> {
-    if proxy.scheme == ProxyScheme::Http {
+    if proxy.scheme() == ProxyScheme::Http {
         Ok("http")
     } else if api.features & CURL_VERSION_HTTPS_PROXY != 0 {
         Ok("https")

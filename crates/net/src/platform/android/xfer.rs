@@ -1837,8 +1837,8 @@ fn no_proxy<'a>(env: &mut Env<'a>) -> Result<JObject<'a>, NetError> {
 }
 
 fn java_http_proxy<'a>(env: &mut Env<'a>, proxy: &ProxyUrl) -> Result<JObject<'a>, NetError> {
-    let host_j = env.new_string(&*proxy.host)?;
-    let port = jint::from(proxy.port);
+    let host_j = env.new_string(proxy.host())?;
+    let port = jint::from(proxy.port());
     let addr = env
         .new_object(
             jni_str!("java/net/InetSocketAddress"),
