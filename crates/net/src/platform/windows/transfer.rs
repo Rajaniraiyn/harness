@@ -13,9 +13,10 @@
 //! holds no read buffer (the buffer is allocated to the arrived size and
 //! handed over whole). One exception: bytes a declared `Content-Length` still
 //! owes are read directly, up to [`BULK_READ`] ([`BULK_READ_TLS`]) at a time,
-//! with no query: they are owed, so the read cannot wait on a quiet stream,
-//! and a body costs one call per chunk instead of two (4 MB bodies used
-//! ~2.7x the CPU of a synchronous client before). Where `WinHttpReadDataEx`
+//! with no query, so a body costs one call per chunk instead of two (4 MB
+//! bodies used ~2.7x the CPU of a synchronous client before). Being owed
+//! does not make a read return promptly: a read that waits to fill its
+//! buffer still waits on a server that pauses mid-body. Where `WinHttpReadDataEx`
 //! exists ([`ffi::reads_partial`]) a read completes with what has arrived, so
 //! every owed byte goes direct: a small response costs one call less
 //! (measured: sequential requests -8% cycles, +9% req/s; TLS 4 MB +64%

@@ -333,10 +333,10 @@ fn open_session(options: &ClientOptions, access: &Access) -> Result<Session, Net
     tune_transfers(h, options);
     // Our callbacks only flip atomics, take uncontended locks, issue async
     // WinHTTP calls (a resolved proxy route starts its waiting requests) and
-    // wake wakers: let WinHTTP run them inline on its I/O threads. That
-    // assumes wakers do not block — true for `rt` (a `SubmitThreadpoolWork`)
-    // and the common executors; a panicking one is contained at the
-    // callback boundary.
+    // wake wakers: let WinHTTP run them inline on its I/O threads. That is
+    // an assumption about the caller's executor, not something this crate
+    // enforces: its wakers must not block — true for `rt` (a
+    // `SubmitThreadpoolWork`) and the common executors.
     ffi::tune(h, wh::WINHTTP_OPTION_ASSURED_NON_BLOCKING_CALLBACKS, 1u32);
     Ok(session)
 }
