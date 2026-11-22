@@ -46,7 +46,9 @@ description = "Profile-guided release binary: instrument, train (examples/pgo-tr
 # workload timed as a benchmark): find typing -18%, rt scheduling -6%, net and
 # process start flat; harness.exe +6.5% (522 -> 555 KB). Stable rustc can't
 # compile cold code for size (-pgo-cold-func-opt is clang-only), so PGO trades
-# size for speed here. The script reports profile hash mismatches (want 0).
+# size for speed here: 664,576 B (2026-11-22) since the trainer also types at
+# the REPL in a terminal (the editor is hot). The script reports profile hash
+# mismatches (want 0).
 depends = ["build-pgo-setup"]
 run = "bash scripts/pgo.sh"
 

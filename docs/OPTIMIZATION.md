@@ -33,7 +33,7 @@ paired run instead of trusting these.
 | Command | Toolchain | What | harness.exe (Windows) |
 |---|---|---|---:|
 | `mise run build` | stable | default release | 497 KiB (508,416 bytes at c1abbd4, 2026-11-22; the rows below 2026-11-20, at 522 KB) |
-| `mise run build-pgo` | stable | + PGO (`scripts/pgo.sh`) | 555 KB |
+| `mise run build-pgo` | stable | + PGO (`scripts/pgo.sh`) | 555 KB (2026-11-20); 664,576 bytes once the trainer typed at the REPL in a terminal (2026-11-22: the line editor is hot now, so PGO optimizes it for speed; not timed again) |
 | `mise run build-min` | nightly | std rebuilt, `-Zlocation-detail=none` | 442,880 bytes (2026-11-22, stable 508,928 then; 431 KB with `optimize_for_size`, 2026-11-20) |
 | `mise run build-min-pgo` | nightly | build-min + PGO | 460 KB |
 
@@ -91,6 +91,7 @@ bench's `localhost` server counts as intranet (DECISIONS.md §3).
 | delay-load `ws2_32`, `secur32`, `crypt32`, `bcrypt` (Winsock build) | idle working set 4556 → 3868 KB, private 884 → 732 KB, modules 11 → 6, `--version` 5.5 → 4.7 ms; +1 KB | `build.rs` |
 | segment heap (Windows manifest) | agent soak flat at 6.3–7.4 MB vs the legacy heap creeping | `harness.manifest` |
 | libcurl through `dlopen` (Linux) | not a startup import | `crates/net` (dlopen2) |
+| one `poll(2)` per wait for keys, the read reuses it, a short read ends the burst (Unix) | 7 → 2 polls per key (strace under a pty in a Linux microVM, 30 keys 120 ms apart: `ppoll` 225 → 67, reads 39 both; 2026-11-22) | `crates/input/src/platform/unix.rs` |
 
 ## Measured and rejected (Windows)
 
