@@ -1760,3 +1760,54 @@ fn cancelled_pilot_ends_its_dial() {
     }
     wait_zero(&LIVE_TRANSFERS, "transfers");
 }
+
+/// Requests held behind a stalled pilot and then cancelled (their total
+/// deadline) are freed at once, not when the pilot settles: the dial queue
+/// keeps no ended request alive.
+#[test]
+#[cfg(not(feature = "winsock-transport"))]
+fn cancelled_waiters_leave_a_stalled_dial() {
+    let _g = serial();
+    // Accepts and never answers the TLS handshake: the pilot stalls.
+    let port = loopback_server(|mut conn| {
+        let mut sink = [0u8; 512];
+        while matches!(conn.read(&mut sink), Ok(n) if n > 0) {}
+    });
+    let c = builder()
+        .proxy(crate::ProxyOptions::None)
+        .http_version(HttpVersionPref::Http3)
+        .build()
+        .expect("client");
+    let url = format!("https://127.0.0.1:{port}/");
+    std::thread::scope(|s| {
+        let pilot = s.spawn(|| {
+            let slow = RequestOptions::new().timeout(Duration::from_secs(6));
+            block_on(c.send(Request::get(url.clone()).options(slow))).err()
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        let waiters: Vec<_> = (0..16)
+            .map(|_| {
+                s.spawn(|| {
+                    let quick = RequestOptions::new().timeout(Duration::from_millis(300));
+                    block_on(c.send(Request::get(url.clone()).options(quick))).err()
+                })
+            })
+            .collect();
+        for w in waiters {
+            let err = w.join().expect("join");
+            assert!(matches!(err, Some(NetError::Timeout { .. })), "{err:?}");
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while LIVE_TRANSFERS.load(Ordering::SeqCst) > 1 {
+            assert!(
+                Instant::now() < deadline && !pilot.is_finished(),
+                "cancelled waiters kept alive by the dial: {}",
+                LIVE_TRANSFERS.load(Ordering::SeqCst)
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!pilot.is_finished(), "the pilot settled first; the test proves nothing");
+        assert!(pilot.join().expect("join").is_some());
+    });
+    wait_zero(&LIVE_TRANSFERS, "transfers");
+}

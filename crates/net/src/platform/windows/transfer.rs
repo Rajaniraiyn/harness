@@ -452,7 +452,14 @@ fn open(
 
     if let Some(origin) = dial.filter(|_| attempt == 1) {
         let role = match session.dials.enter(origin, &ctx) {
-            Admit::Held => return Ok(()),
+            Admit::Held => {
+                // Cancelled before it queued: its `fail` found nothing to
+                // withdraw, so it leaves the queue here.
+                if ctx.flags.load(Ordering::Acquire) & DONE != 0 {
+                    session.dials.withdraw(origin, &ctx);
+                }
+                return Ok(());
+            }
             Admit::Pilot => PILOT,
             Admit::Warm => WARM,
             Admit::Free => 0,
@@ -626,27 +633,39 @@ impl Transfer {
     }
 
     /// The transfer is over: a pilot whose head never went out ends its
-    /// dial (`failed` = its error).
+    /// dial (`failed` = its error); a request still held leaves the queue.
     fn end_dial(&self, failed: Option<&NetError>) {
-        let Some(origin) = self.dial.filter(|_| self.claim_pilot()) else {
-            return;
-        };
-        let failed = failed.filter(|_| self.flags.load(Ordering::Acquire) & SENT == 0);
-        match self.session.1.dials.ended(origin, failed) {
-            Ended::None => {}
-            Ended::Fail(waiting) => {
-                if let Some(err) = failed {
-                    for t in waiting {
-                        t.fail(err.clone());
-                    }
-                }
+        let Some(origin) = self.dial else { return };
+        let dials = &self.session.1.dials;
+        if !self.claim_pilot() {
+            if self.flags.load(Ordering::Acquire) & SENT == 0 {
+                dials.withdraw(origin, self);
             }
-            Ended::Pilot(t) => {
-                // A waiter cancelled while held hands the origin on in turn.
-                if t.flags.fetch_or(PILOT, Ordering::AcqRel) & DONE == 0 {
-                    t.send();
-                } else {
-                    t.end_dial(None);
+            return;
+        }
+        let mut failed = failed.filter(|_| self.flags.load(Ordering::Acquire) & SENT == 0);
+        // Hand the origin on, iteratively: a next pilot that ended (since
+        // it was queued) passes it to the one after.
+        loop {
+            match dials.ended(origin, failed) {
+                Ended::None => return,
+                Ended::Fail(waiting) => {
+                    if let Some(err) = failed {
+                        for t in waiting {
+                            t.fail(err.clone());
+                        }
+                    }
+                    return;
+                }
+                Ended::Pilot(t) => {
+                    if t.flags.fetch_or(PILOT, Ordering::AcqRel) & DONE == 0 {
+                        return t.send();
+                    }
+                    // Ended meanwhile; whoever takes its role hands it on.
+                    if !t.claim_pilot() {
+                        return;
+                    }
+                    failed = None;
                 }
             }
         }

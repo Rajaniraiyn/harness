@@ -27,7 +27,9 @@
 //! the response). A pilot that fails before its head is written fails its
 //! waiters with its error (they would meet the same origin); one cancelled,
 //! or refused for its own request, hands the origin to the first waiter as
-//! the next pilot. A waiter's connect deadline starts when it is sent.
+//! the next pilot. A waiter's connect deadline starts when it is sent; one
+//! that ends while held leaves the queue at once, so a stalled pilot keeps
+//! no cancelled request (its body, its handle) alive.
 //!
 //! Origins are told apart by a 64-bit hash of host and port (a collision
 //! only shares a gate).
@@ -155,6 +157,21 @@ impl Dials {
             return Ended::Fail(waiting);
         }
         Ended::Pilot(waiting.remove(0))
+    }
+
+    /// Held `t` ended: it leaves `origin`'s queue (no-op once released).
+    pub(super) fn withdraw(&self, origin: u64, t: &Transfer) {
+        let mut inner = crate::util::lock(&self.inner);
+        let gone = dialing(&inner, origin).and_then(|i| match &mut inner[i] {
+            (_, State::Dialing(waiting)) => {
+                let at = waiting.iter().position(|w| std::ptr::eq(Arc::as_ptr(w), t))?;
+                Some(waiting.remove(at))
+            }
+            _ => None,
+        });
+        drop(inner);
+        // Its last reference may be this one: dropped outside the lock.
+        drop(gone);
     }
 
     /// A request to warm `origin` opened a connection: the pooled one is
