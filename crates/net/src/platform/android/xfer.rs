@@ -926,43 +926,86 @@ fn apply_signal(env: &mut Env<'_>, hooks: &TransferHooks, signal: Signal) {
 
 type HttpJob = Box<dyn FnOnce() + Send + 'static>;
 
-/// One lazily started worker pool per QoS class, so a Background client's
+/// Idle workers a pool keeps; one finishing while this many wait exits.
+const KEEP_IDLE: usize = 2;
+
+/// The transfer workers of one QoS class, so a Background client's
 /// transfers run on low-priority threads and never on a UI-class pool.
-/// Workers block in `recv` (no polling, no wakelocks).
-fn http_pool(qos: qos::Qos) -> Sender<HttpJob> {
-    static POOLS: Mutex<Vec<(qos::Qos, Sender<HttpJob>)>> = Mutex::new(Vec::new());
-    let mut pools = lock(&POOLS);
-    if let Some((_, tx)) = pools.iter().find(|(q, _)| *q == qos) {
-        return tx.clone();
-    }
-    let tx = {
-        let (tx, rx) = mpsc::channel::<HttpJob>();
-        let rx = Arc::new(Mutex::new(rx));
-        let workers = if qos <= qos::Qos::Utility {
-            2
-        } else {
-            std::thread::available_parallelism().map_or(4, |n| n.get().clamp(2, 8))
-        };
-        for i in 0..workers {
-            let rx = Arc::clone(&rx);
-            let _ = thread::Builder::new()
-                .name(format!("net-android-http-{i}"))
-                .spawn(move || {
-                    // Background → low thread priority (deferrable under Doze).
-                    let _ = qos::set_current(qos);
-                    loop {
-                        let job = lock(&rx).recv();
-                        match job {
-                            Ok(job) => job(),
-                            Err(_) => break,
-                        }
-                    }
-                });
+///
+/// A job holds its worker through the end of its exchange, and an
+/// `HttpURLConnection` body holds it while its reader is paused, so a fixed
+/// pool let a few slow consumers delay every later start (engine ones too)
+/// and keep their requests, uploads included, queued meanwhile. Here a job
+/// never queues: it goes to an idle worker, else to a new thread. Threads
+/// stay at most the exchanges in flight; idle ones block in `recv` (no
+/// polling, no wakelocks) and only [`KEEP_IDLE`] of them are kept.
+struct Pool {
+    qos: qos::Qos,
+    /// Workers committed to take the next job from `rx`.
+    idle: Mutex<usize>,
+    tx: Sender<HttpJob>,
+    rx: Mutex<mpsc::Receiver<HttpJob>>,
+}
+
+impl Pool {
+    fn of(qos: qos::Qos) -> Arc<Self> {
+        static POOLS: Mutex<Vec<Arc<Pool>>> = Mutex::new(Vec::new());
+        let mut pools = lock(&POOLS);
+        if let Some(pool) = pools.iter().find(|p| p.qos == qos) {
+            return Arc::clone(pool);
         }
-        tx
-    };
-    pools.push((qos, tx.clone()));
-    tx
+        let (tx, rx) = mpsc::channel();
+        let pool = Arc::new(Self {
+            qos,
+            idle: Mutex::new(0),
+            tx,
+            rx: Mutex::new(rx),
+        });
+        pools.push(Arc::clone(&pool));
+        pool
+    }
+
+    /// Run `job` on an idle worker or a new one.
+    fn run(self: &Arc<Self>, job: HttpJob) -> Result<(), NetError> {
+        {
+            let mut idle = lock(&self.idle);
+            if *idle > 0 {
+                // That worker is in (or entering) `recv`: it takes this job.
+                *idle -= 1;
+                drop(idle);
+                return self
+                    .tx
+                    .send(job)
+                    .map_err(|_| NetError::io("android http pool stopped"));
+            }
+        }
+        let pool = Arc::clone(self);
+        thread::Builder::new()
+            .name("net-android-http".into())
+            .spawn(move || pool.work(job))
+            .map(drop)
+            .map_err(|e| NetError::io(format!("android http worker: {e}")))
+    }
+
+    fn work(&self, first: HttpJob) {
+        // Background → low thread priority (deferrable under Doze).
+        let _ = qos::set_current(self.qos);
+        first();
+        loop {
+            {
+                let mut idle = lock(&self.idle);
+                if *idle >= KEEP_IDLE {
+                    return;
+                }
+                *idle += 1;
+            }
+            let job = lock(&self.rx).recv();
+            match job {
+                Ok(job) => job(),
+                Err(_) => return,
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -971,30 +1014,27 @@ fn http_pool(qos: qos::Qos) -> Sender<HttpJob> {
 
 pub(crate) fn start(request: NativeRequest, hooks: Arc<TransferHooks>) -> Result<(), NetError> {
     let _ = java_vm()?;
-    http_pool(request.options.network_qos)
-        .send(Box::new(move || {
-            if hooks.is_closed() {
-                return; // cancelled while queued
+    Pool::of(request.options.network_qos).run(Box::new(move || {
+        if hooks.is_closed() {
+            return; // cancelled before it started
+        }
+        let vm = match java_vm() {
+            Ok(v) => v,
+            Err(e) => {
+                hooks.on_failure(e);
+                return;
             }
-            let vm = match java_vm() {
-                Ok(v) => v,
-                Err(e) => {
-                    hooks.on_failure(e);
-                    return;
-                }
-            };
-            let r: Result<(), jni::errors::Error> = vm.attach_current_thread(|env| {
-                if let Err(e) = exchange(env, request, &hooks) {
-                    hooks.on_failure(e);
-                }
-                Ok(())
-            });
-            if let Err(e) = r {
-                hooks.on_failure(NetError::io(format!("attach: {e}")));
+        };
+        let r: Result<(), jni::errors::Error> = vm.attach_current_thread(|env| {
+            if let Err(e) = exchange(env, request, &hooks) {
+                hooks.on_failure(e);
             }
-        }))
-        .map_err(|_| NetError::io("android http pool stopped"))?;
-    Ok(())
+            Ok(())
+        });
+        if let Err(e) = r {
+            hooks.on_failure(NetError::io(format!("attach: {e}")));
+        }
+    }))
 }
 
 fn exchange(
@@ -1668,7 +1708,7 @@ fn run_hop<'a>(
             .map_err(|e| jerr(env, e))?;
         match (opt_string(env, &key)?, opt_string(env, &val)?) {
             (Some(k), Some(v)) => {
-                try_append_header_bytes(&mut headers, k.as_bytes(), v.as_bytes())?
+                try_append_header_bytes(&mut headers, k.as_bytes(), v.as_bytes())?;
             }
             (None, Some(line)) if i == 0 => {
                 version = if line.starts_with("HTTP/1.0") {
