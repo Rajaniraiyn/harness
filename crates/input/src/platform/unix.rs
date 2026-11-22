@@ -199,6 +199,35 @@ fn poll_fds(fds: &mut [PollFd<'_>], timeout: Option<&Timespec>) -> io::Result<bo
     }
 }
 
+/// Whether stdin and the self-pipe have something to read.
+#[derive(Clone, Copy, Debug)]
+struct Readable {
+    input: bool,
+    woke: bool,
+}
+
+impl Readable {
+    const NOTHING: Self = Self {
+        input: false,
+        woke: false,
+    };
+}
+
+/// One zero-timeout `poll(2)` of stdin and the self-pipe.
+fn readable(wake: BorrowedFd<'_>) -> io::Result<Readable> {
+    let mut fds = [
+        PollFd::from_borrowed_fd(stdin(), PollFlags::IN),
+        PollFd::from_borrowed_fd(wake, PollFlags::IN),
+    ];
+    if !poll_fds(&mut fds, Some(&Timespec::default()))? {
+        return Ok(Readable::NOTHING);
+    }
+    Ok(Readable {
+        input: !fds[0].revents().is_empty(),
+        woke: !fds[1].revents().is_empty(),
+    })
+}
+
 /// When a signal handler is installed.
 #[derive(Clone, Copy)]
 enum Replace {
@@ -220,6 +249,10 @@ pub(crate) struct Term {
     /// Readiness of stdin and the self-pipe from the async runtime's reactor
     /// (duplicates of both, registered on the first wait).
     ready: Option<[rt::Registration; 2]>,
+    /// What the last `poll(2)` or `read(2)` already told about stdin and the
+    /// self-pipe, not yet acted on: the next decode that needs bytes uses it
+    /// instead of polling again.
+    known: Option<Readable>,
     /// Dispositions replaced for the current raw session.
     replaced: Vec<(libc::c_int, libc::sigaction)>,
 }
@@ -256,6 +289,7 @@ impl Term {
             input: Pending::default(),
             wake,
             ready: None,
+            known: None,
             replaced: Vec::new(),
         }))
     }
@@ -344,20 +378,20 @@ impl Term {
 
     /// (Re-)enter raw mode and host features (after start or resume).
     fn apply(&mut self) -> io::Result<()> {
+        // Others may have read the terminal while it was cooked.
+        self.known = None;
         tcsetattr(stdin(), OptionalActions::Now, &self.raw)?;
         write_all(ENTER_SEQ)
     }
 
     /// Input (or a signal wake) is there to read without blocking.
-    fn input_ready(&self) -> io::Result<bool> {
+    fn input_ready(&mut self) -> io::Result<bool> {
         if self.input.ready() || WINCH.load(Ordering::Relaxed) || CONT.load(Ordering::Relaxed) {
             return Ok(true);
         }
-        let mut fds = [
-            PollFd::from_borrowed_fd(stdin(), PollFlags::IN),
-            PollFd::from_borrowed_fd(self.wake, PollFlags::IN),
-        ];
-        poll_fds(&mut fds, Some(&Timespec::default()))
+        let now = readable(self.wake)?;
+        self.known = Some(now);
+        Ok(now.input || now.woke)
     }
 
     /// `Ready` once [`try_read`](Self::try_read) has something; otherwise the
@@ -371,30 +405,35 @@ impl Term {
             };
             self.ready = Some([watch(stdin())?, watch(self.wake)?]);
         }
-        let Some(ready) = &self.ready else {
-            return Poll::Ready(Ok(()));
-        };
         loop {
-            let mut woke = false;
-            for reg in ready {
+            let Some(ready) = &self.ready else {
+                return Poll::Ready(Ok(()));
+            };
+            let mut events = [None, None];
+            for (reg, ev) in ready.iter().zip(&mut events) {
                 match reg.poll_ready(cx, rt::Interest::READABLE) {
-                    Poll::Ready(Ok(ev)) => {
-                        // Readiness is sticky: clear it unless there is
-                        // input now (the reactor reports the next edge).
-                        if !self.input_ready()? {
-                            reg.clear_ready(ev);
-                        }
-                        woke = true;
-                    }
+                    Poll::Ready(Ok(e)) => *ev = Some(e),
                     Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                     Poll::Pending => {}
                 }
             }
+            // Neither reported: both wait for their next edge (data that
+            // came after the last check was an edge of its own).
+            if events.iter().all(Option::is_none) {
+                return Poll::Pending;
+            }
+            // One check for both: readiness is sticky, so it may be old.
             if self.input_ready()? {
                 return Poll::Ready(Ok(()));
             }
-            if !woke {
-                return Poll::Pending;
+            // Stale: clear it (the reactor reports the next edge) and
+            // register again.
+            if let Some(ready) = &self.ready {
+                for (reg, ev) in ready.iter().zip(events) {
+                    if let Some(ev) = ev {
+                        reg.clear_ready(ev);
+                    }
+                }
             }
         }
     }
@@ -423,18 +462,17 @@ impl Term {
                 Decoded::Nothing | Decoded::Win32(_) | Decoded::Report(_) => continue,
                 Decoded::NeedMore => {}
             }
-            let mut fds = [
-                PollFd::from_borrowed_fd(stdin(), PollFlags::IN),
-                PollFd::from_borrowed_fd(self.wake, PollFlags::IN),
-            ];
-            if !poll_fds(&mut fds, Some(&Timespec::default()))? {
-                return Ok(None);
-            }
-            let (input, woke) = (!fds[0].revents().is_empty(), !fds[1].revents().is_empty());
-            if woke {
+            let now = match self.known.take() {
+                Some(known) => known,
+                None => readable(self.wake)?,
+            };
+            if now.woke {
                 drain(self.wake);
             }
-            if input && !self.fill()? {
+            if !now.input {
+                return Ok(None);
+            }
+            if !self.fill()? {
                 return Ok(Some(Event::Eof));
             }
         }
@@ -448,7 +486,16 @@ impl Term {
         self.input.commit(*r.as_ref().unwrap_or(&0), CHUNK);
         match r {
             Ok(0) | Err(Errno::IO) => Ok(false),
-            Ok(_) | Err(Errno::INTR | Errno::AGAIN) => Ok(true),
+            Ok(n) => {
+                // A short read took all there was: the burst ends here
+                // without another poll. Bytes that came since are a new
+                // edge, which the next wait sees.
+                if n < CHUNK {
+                    self.known = Some(Readable::NOTHING);
+                }
+                Ok(true)
+            }
+            Err(Errno::INTR | Errno::AGAIN) => Ok(true),
             Err(e) => Err(e.into()),
         }
     }
