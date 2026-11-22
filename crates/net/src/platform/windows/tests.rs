@@ -37,25 +37,39 @@ fn serial() -> std::sync::MutexGuard<'static, ()> {
     crate::util::lock(&SERIAL)
 }
 
-/// Minimal executor (no runtime): park until woken. A lost wakeup in the
-/// backend shows up as a hang, not as a hidden retry.
+/// Minimal executor (no runtime): poll only when woken. A lost wakeup in
+/// the backend is never hidden by a retry: with no wake for
+/// [`NO_WAKE_FOR`] the test fails, naming it, instead of hanging.
 fn block_on<F: Future>(f: F) -> F::Output {
-    struct Unpark(std::thread::Thread);
+    struct Unpark(std::thread::Thread, std::sync::atomic::AtomicBool);
     impl Wake for Unpark {
         fn wake(self: Arc<Self>) {
+            self.1.store(true, Ordering::SeqCst);
             self.0.unpark();
         }
     }
-    let waker = Waker::from(Arc::new(Unpark(std::thread::current())));
+    let unpark = Arc::new(Unpark(std::thread::current(), false.into()));
+    let waker = Waker::from(Arc::clone(&unpark));
     let mut cx = Context::from_waker(&waker);
     let mut f = pin!(f);
     loop {
         if let Poll::Ready(v) = f.as_mut().poll(&mut cx) {
             return v;
         }
-        std::thread::park();
+        let deadline = Instant::now() + NO_WAKE_FOR;
+        while !unpark.1.swap(false, Ordering::SeqCst) {
+            let left = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !left.is_zero(),
+                "no wake for {NO_WAKE_FOR:?}: a lost wakeup?"
+            );
+            std::thread::park_timeout(left);
+        }
     }
 }
+
+/// Longer than any deadline a test waits out.
+const NO_WAKE_FOR: Duration = Duration::from_secs(120);
 
 async fn next(body: &mut crate::BodyStream) -> Option<Result<Bytes, NetError>> {
     poll_fn(|cx| Pin::new(&mut *body).poll_next(cx)).await
