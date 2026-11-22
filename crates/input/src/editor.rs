@@ -97,6 +97,11 @@ impl Tty {
     }
 }
 
+/// Most events applied before a frame is painted: past it, the editor
+/// paints and yields before taking more, so a host flooding input neither
+/// holds the thread nor hides every frame. Typing bursts stay far below.
+const MAX_BURST: usize = 256;
+
 /// What an action leaves the editor doing.
 enum Flow {
     Edit(Repaint),
@@ -274,17 +279,29 @@ impl<H: Helper> Session<H> {
     /// then the task waits for more input without blocking its thread.
     async fn edit(&mut self, term: &mut Term, line: &mut LineBuf) -> io::Result<Option<String>> {
         let mut pending = Repaint::Full;
+        let mut burst = 0;
         loop {
-            let Some(event) = term.try_read()? else {
+            let next = if burst == MAX_BURST {
+                None
+            } else {
+                term.try_read()?
+            };
+            let Some(event) = next else {
                 let mut repaint = std::mem::replace(&mut pending, Repaint::Nothing);
                 if self.suggest(line) {
                     repaint = Repaint::Full;
                 }
                 self.paint.render(line, repaint);
                 send(term, &mut self.paint)?;
-                self.wait_input(term).await?;
+                if std::mem::take(&mut burst) == MAX_BURST {
+                    // More may be queued: other tasks of this thread go first.
+                    yield_now().await;
+                } else {
+                    self.wait_input(term).await?;
+                }
                 continue;
             };
+            burst += 1;
             let key = match event {
                 Event::Key(key) => key,
                 Event::Resize => {
@@ -574,6 +591,21 @@ fn edited(line: &mut LineBuf, edit: fn(&mut LineBuf) -> bool) -> Repaint {
     } else {
         Repaint::Nothing
     }
+}
+
+/// Pending once, waking itself: the executor runs its other ready tasks
+/// before this one goes on.
+async fn yield_now() {
+    let mut yielded = false;
+    std::future::poll_fn(|cx| {
+        if std::mem::replace(&mut yielded, true) {
+            Poll::Ready(())
+        } else {
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        }
+    })
+    .await;
 }
 
 fn send(term: &mut Term, paint: &mut Painter) -> io::Result<()> {
