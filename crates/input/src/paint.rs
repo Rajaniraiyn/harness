@@ -3,7 +3,8 @@
 //! the top of the region it owns.
 //!
 //! Layout follows terminal soft-wrap exactly: a grapheme that does not fit the
-//! remaining columns moves to the next screen row (wide chars leave a gap), and a
+//! remaining columns moves to the next screen row (wide chars leave a gap), but
+//! a tab, painted as spaces, wraps space by space as the host wraps them; a
 //! row that ends exactly at the right margin gets an explicit line break so the
 //! cursor never sits in the terminal's pending-wrap state. Row layouts are cached
 //! and only rows the buffer reports as edited are measured again.
@@ -163,8 +164,9 @@ impl Iterator for Cells<'_> {
         };
         let gw = display::grapheme_cols(g);
         let p = &mut self.end;
-        if p.col > 0 && p.col + gw > self.w {
-            // Does not fit the rest of the row: the host wraps it, leaving a gap.
+        // Does not fit the rest of the row: the host wraps it, leaving a gap.
+        // A tab's spaces wrap one by one instead.
+        if p.col > 0 && p.col + gw > self.w && g != "\t" {
             *p = Pos {
                 row: p.row + 1,
                 col: 0,
@@ -174,8 +176,8 @@ impl Iterator for Cells<'_> {
         p.col += gw;
         if p.col >= self.w {
             *p = Pos {
-                row: p.row + 1,
-                col: 0,
+                row: p.row + p.col / self.w,
+                col: p.col % self.w,
             };
         }
         Some((i, start))
@@ -210,11 +212,14 @@ fn cursor_pos(prefix: usize, body: &str, cur: usize, width: usize) -> Pos {
         .map_or(Pos::ORIGIN, |(_, p)| p)
 }
 
-/// Byte offset of the first boundary on screen row `k` or later of `body`.
-fn row_start(prefix: usize, body: &str, width: usize, k: usize) -> usize {
+/// Byte offset of the first boundary on screen row `k` or later of `body`,
+/// and how many columns from the start of row `k` come before it: none, but
+/// for the spaces a tab wrapped onto row `k`.
+fn row_start(prefix: usize, body: &str, width: usize, k: usize) -> (usize, usize) {
+    let w = width.max(1);
     cells(prefix, body, width)
         .find(|&(_, p)| p.row >= k)
-        .map_or(body.len(), |(i, _)| i)
+        .map_or((body.len(), 0), |(i, p)| (i, (p.row - k) * w + p.col))
 }
 
 /// The grapheme boundary of `body` shown on screen row `t.row` nearest column
@@ -523,8 +528,8 @@ impl Painter {
             if from > wtop {
                 f.push_str("\r\n");
             }
-            let a = if k0 == 0 {
-                0
+            let (a, spilled) = if k0 == 0 {
+                (0, 0)
             } else {
                 row_start(prefix, body, width, k0)
             };
@@ -537,8 +542,10 @@ impl Painter {
                 self.lead(&mut f, i, text, mark, style);
                 gutter_shown = true;
             }
-            let b = if k1 == n {
-                body.len()
+            // The spaces of a tab begun on a hidden row above.
+            f.extend(std::iter::repeat_n(' ', spilled));
+            let (b, spills) = if k1 == n {
+                (body.len(), 0)
             } else {
                 row_start(prefix, body, width, k1)
             };
@@ -556,10 +563,13 @@ impl Painter {
                 // Ended exactly at the margin: leave pending-wrap for a real row.
                 f.push_str("\r\n");
             }
-            self.last = Pos {
-                row: from + k1 - 1 - wtop,
-                // A row clipped at the bottom ends in (or wrapping from) the last column.
-                col: if k1 == n { row_end.col } else { width - 1 },
+            self.last = if k1 == n {
+                Pos {
+                    row: from + k1 - 1 - wtop,
+                    col: row_end.col,
+                }
+            } else {
+                clipped_end(from + k1 - wtop, spills, width)
             };
         }
         let rows = self.menu_rows();
@@ -772,7 +782,7 @@ impl Painter {
             .map_or((0, 0), |(i, s)| (i, s.start));
         let r = buffer::row_range(line.text(), ti);
         let mut buf = std::mem::take(&mut self.row_buf);
-        let off = row_start(
+        let (off, _) = row_start(
             prefix,
             painted(line, r.clone(), &mut buf),
             self.width,
@@ -795,6 +805,24 @@ impl Painter {
             col: cpos.col,
         };
         self.shown = None;
+    }
+}
+
+/// Where the host's cursor is after a buffer row clipped at the bottom of the
+/// window (`row` is the first screen row below it): in (or wrapping from)
+/// the last column, or where the spaces of its last tab ran on to (`spills`
+/// columns from the start of `row`).
+fn clipped_end(row: usize, spills: usize, width: usize) -> Pos {
+    if spills.is_multiple_of(width) {
+        Pos {
+            row: row - 1 + spills / width,
+            col: width - 1,
+        }
+    } else {
+        Pos {
+            row: row + spills / width,
+            col: spills % width,
+        }
     }
 }
 
@@ -1161,6 +1189,209 @@ mod tests {
             !Caps::for_env(None, Some("1".into())).color,
             "NO_COLOR disables SGR"
         );
+    }
+
+    /// A terminal as far as frames drive it: printing with soft wrap
+    /// (pending wrap at the margin; a wide character that does not fit wraps
+    /// first), CR, LF, CUU/CUD/CHA, ED, and SGR, OSC and DEC modes ignored.
+    /// Row 0 is the top of the painter's region; moving above it is a bug.
+    struct Screen {
+        w: usize,
+        cells: Vec<Vec<char>>,
+        row: usize,
+        col: usize,
+        /// At the margin: the next character goes on the next row.
+        wrap: bool,
+        above: bool,
+    }
+
+    impl Screen {
+        fn new(w: usize) -> Self {
+            Self {
+                w,
+                cells: vec![Vec::new()],
+                row: 0,
+                col: 0,
+                wrap: false,
+                above: false,
+            }
+        }
+
+        fn row_mut(&mut self) -> &mut Vec<char> {
+            while self.cells.len() <= self.row {
+                self.cells.push(Vec::new());
+            }
+            &mut self.cells[self.row]
+        }
+
+        fn put(&mut self, c: char) {
+            let cw = unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
+            if cw == 0 {
+                return;
+            }
+            if self.wrap || self.col + cw > self.w {
+                (self.row, self.col, self.wrap) = (self.row + 1, 0, false);
+            }
+            let (col, w) = (self.col, self.w);
+            let row = self.row_mut();
+            if row.len() < col + cw {
+                row.resize(col + cw, ' ');
+            }
+            row[col] = c;
+            if cw == 2 {
+                row[col + 1] = '\0';
+            }
+            self.col += cw;
+            if self.col >= w {
+                (self.col, self.wrap) = (w - 1, true);
+            }
+        }
+
+        fn feed(&mut self, frame: &str) {
+            let mut it = frame.chars().peekable();
+            while let Some(c) = it.next() {
+                match c {
+                    '\r' => (self.col, self.wrap) = (0, false),
+                    '\n' => (self.row, self.wrap) = (self.row + 1, false),
+                    '\x1b' => match it.next() {
+                        Some('[') => {
+                            let mut params = String::new();
+                            let fin = loop {
+                                match it.next() {
+                                    Some(c @ '\x40'..='\x7e') => break c,
+                                    Some(c) => params.push(c),
+                                    None => return,
+                                }
+                            };
+                            let n = params.parse::<usize>().unwrap_or(1);
+                            match fin {
+                                'A' => {
+                                    self.above |= n > self.row;
+                                    self.row = self.row.saturating_sub(n);
+                                    self.wrap = false;
+                                }
+                                'B' => (self.row, self.wrap) = (self.row + n, false),
+                                'G' => (self.col, self.wrap) = ((n - 1).min(self.w - 1), false),
+                                'J' => {
+                                    let col = self.col;
+                                    self.row_mut().truncate(col);
+                                    self.cells.truncate(self.row + 1);
+                                }
+                                _ => {}
+                            }
+                        }
+                        Some(']') => {
+                            while let Some(c) = it.next() {
+                                if c == '\x07' || (c == '\x1b' && it.next_if_eq(&'\\').is_some()) {
+                                    break;
+                                }
+                            }
+                        }
+                        _ => {}
+                    },
+                    c => self.put(c),
+                }
+            }
+        }
+
+        fn at_cursor(&self) -> Option<char> {
+            self.cells.get(self.row)?.get(self.col).copied()
+        }
+    }
+
+    /// Random editing sessions replayed through the painter into [`Screen`]:
+    /// after every frame the terminal's cursor is where the painter believes
+    /// it is, shows the character after the buffer's cursor, and no frame
+    /// touches a row above the region. Covers soft wrap, wide characters,
+    /// combining marks, tabs across the margin, multiline windows clipped at
+    /// either end, tokens and the suggestion list.
+    #[test]
+    fn frames_match_a_terminal_model() {
+        const PIECES: &[&str] = &["a", "bc", " ", "\t", "中", "e\u{301}", "\n", "wxyz"];
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut rand = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        for session_no in 0..300 {
+            let width = 2 + rand(11);
+            let mut p = session("> ", None, 1 + rand(5), Caps::PLAIN, width);
+            let mut line = LineBuf::default();
+            let mut screen = Screen::new(width);
+            for step in 0..40 {
+                let repaint = match rand(10) {
+                    0..=3 => {
+                        line.insert_str(PIECES[rand(PIECES.len())]);
+                        Repaint::Full
+                    }
+                    4 => {
+                        line.delete_left();
+                        Repaint::Full
+                    }
+                    5 => {
+                        line.move_left();
+                        Repaint::Cursor
+                    }
+                    6 => {
+                        line.move_right();
+                        Repaint::Cursor
+                    }
+                    7 => {
+                        let dir = if rand(2) == 0 { Dir::Up } else { Dir::Down };
+                        p.move_rows(&mut line, 1, dir);
+                        Repaint::Cursor
+                    }
+                    8 => {
+                        let c = line.cursor;
+                        let word = line.text()[..c].len()
+                            - line.text()[..c]
+                                .trim_end_matches(|c: char| c.is_ascii_lowercase())
+                                .len();
+                        if word >= 2 {
+                            line.add_token(c - word..c, "@t".into());
+                        }
+                        Repaint::Full
+                    }
+                    _ => {
+                        if p.menu.is_open() {
+                            p.menu.close();
+                        } else {
+                            p.menu.start = line.cursor;
+                            p.menu.items = ["one", "two", "three"].map(Suggestion::new).to_vec();
+                        }
+                        Repaint::Full
+                    }
+                };
+                let f = frame(&mut p, &mut line, repaint);
+                screen.feed(&f);
+                let ctx = format!(
+                    "session {session_no} step {step}, width {width}: {:?}",
+                    line.text()
+                );
+                assert!(!screen.above, "above the region: {ctx}");
+                assert_eq!(
+                    (screen.row, screen.col),
+                    (p.cursor.row, p.cursor.col),
+                    "cursor: {ctx}"
+                );
+                let after = line.text()[line.cursor..].chars().next();
+                let in_token = line
+                    .tokens_in(0..line.text().len())
+                    .iter()
+                    .any(|t| t.range.start == line.cursor);
+                if let Some(c) = after.filter(|c| c.is_ascii_graphic() || *c == '中')
+                    && !in_token
+                {
+                    assert_eq!(screen.at_cursor(), Some(c), "under the cursor: {ctx}");
+                }
+            }
+            p.finish(&mut line, "");
+            screen.feed(p.frame());
+            p.clear_frame();
+            assert!(!screen.above, "final frame above the region");
+        }
     }
 
     #[test]
