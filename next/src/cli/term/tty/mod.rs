@@ -9,7 +9,7 @@ use std::{
     collections::VecDeque,
     fmt,
     future::{Future, poll_fn},
-    io::{self, IsTerminal, Write},
+    io::{self, IsTerminal},
     pin::Pin,
     sync::atomic::{AtomicBool, Ordering},
     task::{Context, Poll},
@@ -17,8 +17,11 @@ use std::{
 
 use futures_core::Stream;
 
-use crate::cli::term::edit::{Event, Frame, Style};
+use crate::cli::term::edit::{Event, Frame};
 
+use paint::Painter;
+
+mod paint;
 #[cfg(unix)]
 mod unix;
 #[cfg(unix)]
@@ -61,7 +64,7 @@ impl Drop for Claim {
 /// (at most 256 events) and the poll never blocks. Output is staged by [`print`](Term::print)
 /// and [`draw`](Term::draw) and reaches the terminal on [`flush`](Term::flush).
 pub(crate) struct Term {
-    screen: Screen,
+    painter: Painter,
     events: VecDeque<Event>,
     sys: sys::Sys,
     _claim: Claim,
@@ -79,10 +82,11 @@ impl Term {
         if !Self::is_terminal() {
             return Err(io::ErrorKind::Unsupported.into());
         }
+        let sys = sys::Sys::open()?;
         Ok(Self {
-            screen: Screen::default(),
+            painter: Painter::new(sys.size().0),
             events: VecDeque::new(),
-            sys: sys::Sys::open()?,
+            sys,
             _claim: claim,
         })
     }
@@ -105,14 +109,14 @@ impl Term {
     /// U+FFFD), and a final newline is added when missing. The live frame is erased; call
     /// [`draw`](Term::draw) to show it again.
     pub(crate) fn print(&mut self, text: &str) {
-        self.screen.print(text);
+        self.painter.print(text);
     }
 
     /// Stages the live frame at the bottom of the output.
     ///
     /// The previously painted frame is replaced; the cursor ends at [`Frame::cursor`].
     pub(crate) fn draw(&mut self, frame: &Frame) {
-        self.screen.draw(frame);
+        self.painter.draw(frame);
     }
 
     /// Writes the staged output.
@@ -120,7 +124,7 @@ impl Term {
     /// Ready with `Ok` once everything staged has reached the terminal. On Windows the
     /// write is one inline console call and does not wait.
     pub(crate) fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let out = &mut self.screen.out;
+        let out = self.painter.staged();
         if out.is_empty() {
             return Poll::Ready(Ok(()));
         }
@@ -147,6 +151,9 @@ impl Stream for Term {
         let this = self.get_mut();
         loop {
             if let Some(event) = this.events.pop_front() {
+                if let Event::Resize { cols, .. } = event {
+                    this.painter.resize(cols);
+                }
                 return Poll::Ready(Some(Ok(event)));
             }
             // `Ready(Ok)` means at least one event was queued, so this loop ends.
@@ -163,9 +170,9 @@ impl Unpin for Term {}
 
 impl Drop for Term {
     fn drop(&mut self) {
-        self.screen.finish();
+        self.painter.finish();
         // Restore is best effort: the OS state is restored by `sys` regardless.
-        let _ = self.sys.write(&self.screen.out);
+        let _ = self.sys.write(self.painter.staged());
     }
 }
 
@@ -195,193 +202,5 @@ impl Stream for Lines {
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         todo!("U11: piped input")
-    }
-}
-
-const RESET: &str = "\x1b[0m";
-
-/// The staged output and what is painted. Phase 0 repaints the whole frame every draw;
-/// U11 replaces `draw` with the diff against the painted rows.
-#[derive(Debug, Default)]
-struct Screen {
-    /// VT bytes not yet written.
-    out: Vec<u8>,
-    /// Rows of the live frame on screen.
-    painted: u16,
-    /// The terminal cursor's row within the painted frame.
-    cursor_row: u16,
-}
-
-impl Screen {
-    fn move_up(&mut self, rows: u16) {
-        if rows > 0 {
-            let _ = write!(self.out, "\x1b[{rows}A");
-        }
-    }
-
-    /// Erases the live frame and leaves the cursor at column 0 of its first row.
-    fn erase(&mut self) {
-        if self.painted > 0 {
-            self.move_up(self.cursor_row);
-            self.out.extend_from_slice(b"\r\x1b[J");
-            self.painted = 0;
-            self.cursor_row = 0;
-        }
-    }
-
-    fn print(&mut self, text: &str) {
-        if text.is_empty() {
-            return;
-        }
-        self.erase();
-        escape_into(&mut self.out, text);
-        if !text.ends_with('\n') {
-            self.out.extend_from_slice(b"\r\n");
-        }
-    }
-
-    fn draw(&mut self, frame: &Frame) {
-        self.out.extend_from_slice(b"\x1b[?2026h\x1b[?25l");
-        self.erase();
-        let rows = frame.rows();
-        let count = u16::try_from(rows.len()).unwrap_or(u16::MAX);
-        let mut current = RESET;
-        for (index, row) in rows.enumerate() {
-            if index > 0 {
-                self.out.extend_from_slice(b"\r\n");
-            }
-            for (text, style) in row.runs() {
-                let sgr = sgr(style);
-                if sgr != current {
-                    self.out.extend_from_slice(sgr.as_bytes());
-                    current = sgr;
-                }
-                self.out.extend_from_slice(text.as_bytes());
-            }
-        }
-        if current != RESET {
-            self.out.extend_from_slice(RESET.as_bytes());
-        }
-        if let Some(last) = count.checked_sub(1) {
-            let (row, col) = frame.cursor();
-            let row = row.min(last);
-            self.move_up(last - row);
-            self.out.push(b'\r');
-            if col > 0 {
-                let _ = write!(self.out, "\x1b[{col}C");
-            }
-            self.cursor_row = row;
-        }
-        self.painted = count;
-        self.out.extend_from_slice(b"\x1b[?25h\x1b[?2026l");
-    }
-
-    /// Leaves the frame in place, the cursor on a fresh line below it, attributes reset.
-    fn finish(&mut self) {
-        if let Some(last) = self.painted.checked_sub(1) {
-            let below = last - self.cursor_row;
-            if below > 0 {
-                let _ = write!(self.out, "\x1b[{below}B");
-            }
-            self.out.extend_from_slice(b"\r\n");
-        }
-        self.painted = 0;
-        self.cursor_row = 0;
-        self.out.extend_from_slice(b"\x1b[0m\x1b[?25h");
-    }
-}
-
-/// The SGR that sets exactly `style`'s attributes.
-fn sgr(style: Style) -> &'static str {
-    match style {
-        Style::PROMPT | Style::MATCH => "\x1b[0;1m",
-        Style::DIM | Style::PLACEHOLDER => "\x1b[0;2m",
-        Style::ATOM => "\x1b[0;4m",
-        Style::MENU_SEL => "\x1b[0;7m",
-        _ => RESET,
-    }
-}
-
-/// Appends `text` as terminal bytes: newlines become CR LF, tabs stay, other control
-/// characters are shown as `^X` and C1 controls as U+FFFD.
-fn escape_into(out: &mut Vec<u8>, text: &str) {
-    for c in text.chars() {
-        match c {
-            '\n' => out.extend_from_slice(b"\r\n"),
-            '\t' => out.push(b'\t'),
-            '\x7f' => out.extend_from_slice(b"^?"),
-            '\0'..='\x1f' => {
-                out.push(b'^');
-                out.push(b'@' + u8::try_from(c).unwrap_or(0));
-            }
-            '\u{80}'..='\u{9f}' => out.extend_from_slice("\u{fffd}".as_bytes()),
-            _ => out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes()),
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::num::NonZeroU16;
-
-    use super::*;
-    use crate::cli::term::edit::Editor;
-
-    fn text(screen: &Screen) -> String {
-        String::from_utf8(screen.out.clone()).expect("staged output is UTF-8")
-    }
-
-    #[test]
-    fn escapes_controls_but_not_newline_or_tab() {
-        let mut out = Vec::new();
-        escape_into(&mut out, "a\tb\nc\x1b[31m\r\x7f\u{85}\u{e9}");
-        assert_eq!(
-            String::from_utf8(out).expect("UTF-8"),
-            "a\tb\r\nc^[[31m^M^?\u{fffd}\u{e9}"
-        );
-    }
-
-    #[test]
-    fn print_terminates_the_line_and_skips_empty() {
-        let mut screen = Screen::default();
-        screen.print("");
-        assert_eq!(screen.out, [] as [u8; 0]);
-        screen.print("hi");
-        assert_eq!(text(&screen), "hi\r\n");
-    }
-
-    #[test]
-    fn draw_is_one_synchronized_paint_and_print_erases_it() {
-        let mut editor = Editor::new();
-        editor.set_prompt("> ");
-        let mut frame = Frame::default();
-        editor.render(NonZeroU16::new(40).expect("nonzero"), &mut frame);
-        let rows = u16::try_from(frame.rows().len()).expect("small");
-        assert!(rows > 0);
-
-        let mut screen = Screen::default();
-        screen.draw(&frame);
-        let painted = text(&screen);
-        assert!(painted.starts_with("\x1b[?2026h"));
-        assert!(painted.ends_with("\x1b[?2026l"));
-        assert_eq!(screen.painted, rows);
-
-        screen.out.clear();
-        screen.print("done");
-        assert!(text(&screen).contains("\r\x1b[J"));
-        assert!(text(&screen).ends_with("done\r\n"));
-        assert_eq!(screen.painted, 0);
-    }
-
-    #[test]
-    fn finish_moves_below_the_frame_and_resets() {
-        let mut screen = Screen {
-            painted: 3,
-            cursor_row: 0,
-            ..Screen::default()
-        };
-        screen.finish();
-        assert_eq!(text(&screen), "\x1b[2B\r\n\x1b[0m\x1b[?25h");
-        assert_eq!(screen.painted, 0);
     }
 }
