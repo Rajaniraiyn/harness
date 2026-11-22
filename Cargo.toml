@@ -1,8 +1,9 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
-# Own workspaces: the benchmarks, and the fuzz targets (nightly cargo-fuzz).
-exclude = ["bench", "fuzz"]
+# Own workspaces: the benchmarks, the fuzz targets (nightly cargo-fuzz), and
+# the libharness redesign (next/, replaces this tree at cutover).
+exclude = ["bench", "fuzz", "next"]
 
 [workspace.package]
 version = "0.1.0"

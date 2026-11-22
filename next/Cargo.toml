@@ -1,0 +1,177 @@
+# libharness: seven small OS-native crates plus the `harness` CLI built only
+# from their public surface (SPEC §B.2). Its own workspace while the old crates
+# live beside it; at cutover this tree replaces the repository root (§10.1).
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT OR Apache-2.0"
+
+# Intentional lint policy: correctness + ownership hygiene over pedantic noise.
+# Crates opt in with `[lints] workspace = true`.
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "forbid"
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)", "cfg(miri)", "cfg(fuzzing)", "cfg(net_test_tls)"] }
+missing_debug_implementations = "warn"
+missing_docs = "warn"
+unreachable_pub = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+# Panics: errors are returned; intentional panics carry a reason.
+unwrap_used = "warn"
+panic_in_result_fn = "warn"
+missing_panics_doc = "warn"
+missing_errors_doc = "warn"
+missing_assert_message = "warn"
+# Suppressions explain themselves and expire.
+allow_attributes = "warn"
+allow_attributes_without_reason = "warn"
+# Unsafe is justified, one op per block.
+undocumented_unsafe_blocks = "warn"
+multiple_unsafe_ops_per_block = "warn"
+# API shape.
+fn_params_excessive_bools = "warn"
+struct_excessive_bools = "warn"
+clone_on_ref_ptr = "warn"
+redundant_clone = "warn"
+rc_buffer = "warn"
+exhaustive_enums = "warn"
+# Idioms and leftovers.
+string_add = "warn"
+wildcard_imports = "warn"
+dbg_macro = "warn"
+print_stdout = "warn"
+print_stderr = "warn"
+# Phase 0 only: §C stubs have `todo!()` bodies until their work unit lands
+# (SPEC §10.2). Flipped back to "warn" before cutover; G9 counts what is left.
+todo = "allow"
+# FFI / OS sizes: handle, length and flag casts are reviewed at the call site.
+cast_possible_truncation = "allow"
+cast_possible_wrap = "allow"
+cast_sign_loss = "allow"
+# Noise.
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+module_inception = "allow"
+enum_glob_use = "allow"
+
+[workspace.dependencies]
+atomic-waker = "1"
+bytes = "1"
+futures-core = { version = "0.3", default-features = false }
+http = "1"
+libc = { version = "0.2", default-features = false }
+memchr = { version = "2", default-features = false, features = ["std"] }
+rustix = { version = "1", default-features = false, features = ["std"] }
+serde = { version = "1", default-features = false }
+zeroize = { version = "1", default-features = false, features = ["alloc"] }
+dispatch2 = { version = "0.3", default-features = false }
+windows-sys = { version = "0.61", default-features = false }
+jni = { version = "0.22", default-features = false }
+miniz_oxide = { version = "0.9", default-features = false }
+# Per-OS stacks (curl, Apple, Android) add their crates with their units (U3, U6–U8).
+unicode-segmentation = "1"
+unicode-width = "0.2"
+lexopt = "0.3"
+# Test-only: the loopback server's TLS (SPEC §10.2 step 2).
+rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
+rcgen = { version = "0.14", default-features = false, features = ["ring", "crypto", "pem"] }
+# Workspace crates: published as harness-*, imported under their short names.
+rt = { package = "harness-rt", path = "crates/rt" }
+net = { package = "harness-net", path = "crates/net" }
+term = { package = "harness-term", path = "crates/term" }
+find = { package = "harness-find", path = "crates/find" }
+proc = { package = "harness-proc", path = "crates/proc" }
+agent = { package = "harness-agent", path = "crates/agent" }
+libharness = { path = "crates/libharness", default-features = false }
+testkit = { path = "crates/testkit" }
+
+[package]
+name = "harness"
+description = "The reference CLI, built only from libharness's public surface"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[features]
+default = []
+# Windows: net's own stack over Winsock instead of WinHTTP (SPEC §4.2).
+winsock = ["libharness/winsock"]
+
+[dependencies]
+libharness = { workspace = true, features = ["tty", "find", "proc", "agent", "anthropic", "openai", "shell", "files"] }
+rt = { workspace = true }
+lexopt = { workspace = true }
+
+[dev-dependencies]
+testkit = { workspace = true }
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Console", "Win32_System_Threading", "Win32_Security"] }
+
+[profile.dev]
+opt-level = 0
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.dev.build-override]
+opt-level = 3
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
+# Size by default; speed where bytes flow (SPEC §B.2 "Opt level"; measured
+# layout carried over from docs/DECISIONS.md §1).
+opt-level = "z"
+
+[profile.release.package.harness-rt]
+opt-level = 3
+
+[profile.release.package.harness-net]
+opt-level = 3
+
+[profile.release.package.bytes]
+opt-level = 3
+
+[profile.release.package.memchr]
+opt-level = 3
+
+[profile.release.package.atomic-waker]
+opt-level = 3
+
+[profile.release.build-override]
+opt-level = 3
+codegen-units = 16
+
+# Interactive crates: bounded by the human and the terminal, but "z" costs
+# real CPU per key (find typing +51%, repaint +44% vs "s").
+[profile.release.package.harness-term]
+opt-level = "s"
+
+[profile.release.package.harness-find]
+opt-level = "s"
+
+[profile.release.package.harness-proc]
+opt-level = "s"
+
+[profile.release.package.harness-agent]
+opt-level = "s"
+
+[profile.release.package.harness]
+opt-level = "s"

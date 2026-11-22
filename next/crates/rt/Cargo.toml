@@ -1,0 +1,35 @@
+[package]
+name = "harness-rt"
+description = "The OS's own async machinery as std-shaped primitives: waits, timers, work, I/O, QoS, block_on"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "rt"
+
+[lints]
+workspace = true
+
+[dependencies]
+atomic-waker = { workspace = true }
+bytes = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_IO",
+    "Win32_System_Threading",
+] }
+
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+rustix = { workspace = true, features = ["event", "time", "pipe", "stdio"] }
+libc = { workspace = true }
+
+[target.'cfg(target_vendor = "apple")'.dependencies]
+dispatch2 = { workspace = true, features = ["std"] }
+
+[dev-dependencies]
+testkit = { workspace = true }

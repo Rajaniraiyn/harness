@@ -1,0 +1,42 @@
+[package]
+name = "harness-net"
+description = "OS-native HTTP, SSE and WebSocket client on std async"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "net"
+
+[lints]
+workspace = true
+
+[features]
+default = []
+# Windows: net's own h1 / h2 / WebSocket / QUIC / h3 over Winsock instead of
+# WinHTTP (SPEC §4.2). Additive: it only switches what `Client::new` builds.
+winsock = ["dep:miniz_oxide"]
+# `From` conversions to and from the `http` crate's types (SPEC §A28).
+http = ["dep:http"]
+# `net::testing::MockTransport` for embedders' tests (also on under cfg(test)).
+testing = []
+
+[dependencies]
+rt = { workspace = true }
+atomic-waker = { workspace = true }
+bytes = { workspace = true }
+futures-core = { workspace = true }
+memchr = { workspace = true }
+http = { workspace = true, optional = true }
+
+[target.'cfg(windows)'.dependencies]
+miniz_oxide = { workspace = true, optional = true }
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = { workspace = true }
+
+[dev-dependencies]
+testkit = { workspace = true }
+rustls = { workspace = true }
+rcgen = { workspace = true }

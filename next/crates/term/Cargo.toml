@@ -1,0 +1,36 @@
+[package]
+name = "harness-term"
+description = "A pure line editor (edit) and the process's one terminal (tty)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "term"
+
+[lints]
+workspace = true
+
+[features]
+default = []
+# The process's one terminal on rt; without it, `edit` alone (no OS, no rt).
+tty = ["dep:rt", "dep:futures-core", "dep:windows-sys", "dep:rustix", "dep:libc"]
+
+[dependencies]
+rt = { workspace = true, optional = true }
+futures-core = { workspace = true, optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, optional = true, features = [
+    "Win32_Foundation",
+    "Win32_System_Console",
+] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, optional = true, features = ["termios", "stdio", "fs"] }
+libc = { workspace = true, optional = true }
+
+[dev-dependencies]
+unicode-segmentation = { workspace = true }
+unicode-width = { workspace = true }
