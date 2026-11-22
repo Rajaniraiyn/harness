@@ -52,6 +52,21 @@ fn class(b: u8) -> u32 {
     }
 }
 
+/// One query character: its first byte, then the rest of its UTF-8 sequence
+/// (none for ASCII).
+#[derive(Clone, Copy, Debug)]
+struct Unit<'a> {
+    lead: u8,
+    rest: &'a [u8],
+}
+
+impl Unit<'_> {
+    /// Bytes in a path it spans.
+    fn len(self) -> usize {
+        1 + self.rest.len()
+    }
+}
+
 /// DP rows and back-pointers, reused across paths.
 #[derive(Debug, Default)]
 pub(crate) struct Scratch {
@@ -75,9 +90,11 @@ struct Bounds {
 /// A query prepared for scoring many paths.
 pub(crate) struct Query<'a> {
     q: &'a [u8],
-    /// The query's characters as UTF-8 sequences: what matches one path
-    /// position (a byte, for ASCII). Positions are where they start.
-    units: Vec<&'a [u8]>,
+    /// The query's characters: what matches one path position (a byte, for
+    /// ASCII). Positions are where they start.
+    units: Vec<Unit<'a>>,
+    /// Every character is one byte.
+    ascii: bool,
     /// Smart case: exact when the query has an uppercase ASCII letter.
     exact_case: bool,
     mask: u32,
@@ -91,8 +108,12 @@ impl<'a> Query<'a> {
             q: q.as_bytes(),
             units: q
                 .char_indices()
-                .map(|(i, c)| &q.as_bytes()[i..i + c.len_utf8()])
+                .map(|(i, c)| Unit {
+                    lead: q.as_bytes()[i],
+                    rest: &q.as_bytes()[i + 1..i + c.len_utf8()],
+                })
                 .collect(),
+            ascii: q.is_ascii(),
             exact_case: q.bytes().any(|b| b.is_ascii_uppercase()),
             mask: mask(q.as_bytes()),
             precise: true,
@@ -123,21 +144,19 @@ impl<'a> Query<'a> {
         }
     }
 
-    /// Unit `u` is at `h[i..]`. A multi-byte unit starts with a lead byte,
-    /// which a valid UTF-8 path has only where a character starts.
+    /// Unit `u` is at `h[i..]`, whose first byte is `c`. A multi-byte unit
+    /// starts with a lead byte, which a valid UTF-8 path has only where a
+    /// character starts.
     #[inline]
-    fn at(&self, h: &[u8], i: usize, u: &[u8]) -> bool {
-        match u {
-            [c] => self.eq(h[i], *c),
-            _ => h[i..].starts_with(u),
-        }
+    fn at<const ASCII: bool>(&self, c: u8, h: &[u8], i: usize, u: Unit<'_>) -> bool {
+        self.eq(c, u.lead) && (ASCII || u.rest.is_empty() || h[i + 1..].starts_with(u.rest))
     }
 
     /// First index of unit `u` in `h` (SIMD search for both cases of a letter).
     #[inline]
-    fn find(&self, u: &[u8], h: &[u8]) -> Option<usize> {
-        let (&c, tail) = u.split_first()?;
-        if !tail.is_empty() {
+    fn find<const ASCII: bool>(&self, u: Unit<'_>, h: &[u8]) -> Option<usize> {
+        let (c, tail) = (u.lead, u.rest);
+        if !ASCII && !tail.is_empty() {
             let mut from = 0;
             loop {
                 let i = from + memchr(c, h.get(from..)?)?;
@@ -156,9 +175,9 @@ impl<'a> Query<'a> {
 
     /// Last index of unit `u` in `h`.
     #[inline]
-    fn rfind(&self, u: &[u8], h: &[u8]) -> Option<usize> {
-        let (&c, tail) = u.split_first()?;
-        if !tail.is_empty() {
+    fn rfind<const ASCII: bool>(&self, u: Unit<'_>, h: &[u8]) -> Option<usize> {
+        let (c, tail) = (u.lead, u.rest);
+        if !ASCII && !tail.is_empty() {
             let mut end = h.len();
             loop {
                 let i = memrchr(c, &h[..end])?;
@@ -190,9 +209,9 @@ impl<'a> Query<'a> {
             return None;
         }
         let h = path.as_bytes();
-        let score = match self.align(h, base, s, pos.as_deref_mut()) {
+        let score = match self.align_either(h, base, s, pos.as_deref_mut()) {
             Some(sc) => sc + BONUS_NAME,
-            None => self.align(h, 0, s, pos)?,
+            None => self.align_either(h, 0, s, pos)?,
         };
         let name = path[base..].trim_end_matches('/');
         let stem = name.split('.').next().unwrap_or(name);
@@ -214,37 +233,55 @@ impl<'a> Query<'a> {
     /// Subsequence check over `h[from..]`, skipping ahead with memchr.
     /// Positions are where characters start: `end` and `stop` are starts of
     /// the last one.
-    fn bounds(&self, h: &[u8], from: usize) -> Option<Bounds> {
-        let (first, rest) = self.units.split_first()?;
-        let last = rest.last().unwrap_or(first);
-        let start = from + self.find(first, h.get(from..)?)?;
+    fn bounds<const ASCII: bool>(&self, h: &[u8], from: usize) -> Option<Bounds> {
+        let (&first, rest) = self.units.split_first()?;
+        let last = rest.last().copied().unwrap_or(first);
+        let start = from + self.find::<ASCII>(first, h.get(from..)?)?;
         // Each later character is found after the previous one.
         let end = rest
             .iter()
             .zip(&self.units)
-            .try_fold(start, |at, (u, prev)| {
+            .try_fold(start, |at, (&u, prev)| {
                 let after = at + prev.len();
-                Some(after + self.find(u, h.get(after..)?)?)
+                Some(after + self.find::<ASCII>(u, h.get(after..)?)?)
             })?;
-        let stop = self.rfind(last, &h[end..]).map_or(end, |i| end + i);
+        let stop = self
+            .rfind::<ASCII>(last, &h[end..])
+            .map_or(end, |i| end + i);
         Some(Bounds { start, end, stop })
     }
 
     /// Best placement of the query in `h[from..]`: DP over the region its
     /// matches can span, or the greedy window when that is over budget.
-    fn align(
+    /// [`align`](Self::align) monomorphized for an ASCII query, which never
+    /// compares more than a byte per character.
+    fn align_either(
         &self,
         h: &[u8],
         from: usize,
         s: &mut Scratch,
         pos: Option<&mut Vec<usize>>,
     ) -> Option<i32> {
-        let b = self.bounds(h, from)?;
+        if self.ascii {
+            self.align::<true>(h, from, s, pos)
+        } else {
+            self.align::<false>(h, from, s, pos)
+        }
+    }
+
+    fn align<const ASCII: bool>(
+        &self,
+        h: &[u8],
+        from: usize,
+        s: &mut Scratch,
+        pos: Option<&mut Vec<usize>>,
+    ) -> Option<i32> {
+        let b = self.bounds::<ASCII>(h, from)?;
         let n = b.stop - b.start + 1;
         Some(if !self.precise || self.units.len() * n > DP_CELLS {
-            self.window(h, b, pos)
+            self.window::<ASCII>(h, b, pos)
         } else {
-            self.dp(h, b.start, n, s, pos)
+            self.dp::<ASCII>(h, b.start, n, s, pos)
         })
     }
 
@@ -256,7 +293,7 @@ impl<'a> Query<'a> {
         clippy::many_single_char_names,
         reason = "names follow the recurrence: query row j, region column r"
     )]
-    fn dp(
+    fn dp<const ASCII: bool>(
         &self,
         h: &[u8],
         off: usize,
@@ -272,8 +309,9 @@ impl<'a> Query<'a> {
         }
         s.from.clear();
         s.from.resize(m * n, 0);
-        for r in 0..n {
-            if self.at(h, off + r, q[0]) {
+        let head = &h[off..off + n];
+        for (r, &c) in head.iter().enumerate() {
+            if self.at::<ASCII>(c, h, off + r, q[0]) {
                 let b = boundary(h, off + r);
                 s.score[r] = MATCH + 2 * b;
                 s.chunk[r] = b;
@@ -283,10 +321,10 @@ impl<'a> Query<'a> {
             std::mem::swap(&mut s.score, &mut s.prev);
             std::mem::swap(&mut s.chunk, &mut s.prev_chunk);
             // The previous character's length: a run continues from `r - w`.
-            let w = q[j - 1].len();
+            let (w, u) = (q[j - 1].len(), q[j]);
             // Best previous-row cell reachable through a gap, with its index.
             let (mut gap, mut gap_at) = (NONE, 0usize);
-            for r in 0..n {
+            for (r, &c) in head.iter().enumerate() {
                 if r > w {
                     let open = s.prev[r - w - 1] + GAP_START;
                     if open >= gap + GAP_EXTEND {
@@ -296,7 +334,7 @@ impl<'a> Query<'a> {
                     }
                 }
                 s.score[r] = NONE;
-                if r < w || !self.at(h, off + r, q[j]) {
+                if r < w || !self.at::<ASCII>(c, h, off + r, u) {
                     continue;
                 }
                 let b = boundary(h, off + r);
@@ -335,32 +373,43 @@ impl<'a> Query<'a> {
 
     /// fzf v1: the shortest window ending where the first complete match ends,
     /// scored left to right.
-    fn window(&self, h: &[u8], b: Bounds, mut pos: Option<&mut Vec<usize>>) -> i32 {
+    fn window<const ASCII: bool>(
+        &self,
+        h: &[u8],
+        b: Bounds,
+        mut pos: Option<&mut Vec<usize>>,
+    ) -> i32 {
         let q = &self.units;
         // Back from the end, the query matched backwards: the window starts
         // where its first character is.
         let mut want = q.iter().rev();
         let mut next = want.next();
-        let lo = (b.start..=b.end).rev().find(|&i| {
-            if next.is_some_and(|u| self.at(h, i, u)) {
-                next = want.next();
-            }
-            next.is_none()
-        });
-        let lo = lo.unwrap_or(b.start);
+        let lo = h[b.start..=b.end]
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|&(k, &c)| {
+                if next.is_some_and(|&u| self.at::<ASCII>(c, h, b.start + k, u)) {
+                    next = want.next();
+                }
+                next.is_none()
+            });
+        let lo = b.start + lo.map_or(0, |(k, _)| k);
         if let Some(pos) = pos.as_deref_mut() {
             pos.clear();
         }
         let (mut score, mut qi, mut prev_hit, mut in_gap) = (0, 0, false, false);
         // The rest of a matched multi-byte character: neither match nor gap.
         let mut inside = 0;
-        for i in lo..=b.end {
-            if inside > 0 {
+        for (i, &c) in (lo..).zip(&h[lo..=b.end]) {
+            if !ASCII && inside > 0 {
                 inside -= 1;
                 continue;
             }
-            if let Some(u) = q.get(qi).filter(|u| self.at(h, i, u)) {
-                inside = u.len() - 1;
+            if let Some(u) = q.get(qi).filter(|&&u| self.at::<ASCII>(c, h, i, u)) {
+                if !ASCII {
+                    inside = u.rest.len();
+                }
                 let mut bonus = boundary(h, i);
                 if prev_hit {
                     bonus = bonus.max(BONUS_CONSECUTIVE);
@@ -490,12 +539,12 @@ mod tests {
             let h = path.as_bytes();
             for q in queries {
                 let query = Query::new(q);
-                let Some(b) = query.bounds(h, 0) else {
+                let Some(b) = query.bounds::<false>(h, 0) else {
                     continue;
                 };
                 let mut pos = Vec::new();
                 let n = b.stop - b.start + 1;
-                let dp = query.dp(h, b.start, n, &mut Scratch::default(), Some(&mut pos));
+                let dp = query.dp::<false>(h, b.start, n, &mut Scratch::default(), Some(&mut pos));
                 assert!(
                     pos.windows(2).all(|w| w[0] < w[1]),
                     "{q} in {path}: {pos:?}"
@@ -510,7 +559,7 @@ mod tests {
                         "{q} in {path}: {pos:?}"
                     );
                 }
-                let greedy = query.window(h, b, None);
+                let greedy = query.window::<false>(h, b, None);
                 assert!(dp >= greedy, "{q} in {path}: dp {dp} < window {greedy}");
             }
         }
