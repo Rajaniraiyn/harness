@@ -49,6 +49,17 @@ fn main() {
             times.iter().max().copied().unwrap_or_default()
         );
     }
+    // The same results again (served by the cache), with and without the
+    // match positions a mention list highlights.
+    let t = Instant::now();
+    let n = files.search(&query, 50).paths().count();
+    let plain = t.elapsed();
+    let t = Instant::now();
+    let marked = files.search(&query, 50).marked().count();
+    println!(
+        "marks for {marked} results: {:?} (without: {plain:?} for {n})",
+        t.elapsed()
+    );
     for hit in files.search(&query, 5).paths() {
         println!("  {hit}");
     }
