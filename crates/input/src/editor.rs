@@ -2,6 +2,7 @@
 
 use std::ffi::OsStr;
 use std::io::{self, BufRead, IsTerminal, Write};
+use std::task::{Context, Poll};
 
 use super::bind::{Action, default_action};
 use super::buffer::{Dir, LineBuf};
@@ -38,6 +39,16 @@ pub trait Helper {
     /// A suggestion was accepted into the line (e.g. to rank it higher next time).
     fn accepted(&mut self, suggestion: &Suggestion) {
         let _ = suggestion;
+    }
+
+    /// Suggestions may have changed with no edit (a background load
+    /// landed). The editor polls this while it waits for keys: `Ready` makes
+    /// it ask [`suggest`](Helper::suggest) again for the line as it is.
+    /// Return `Pending` with `cx`'s waker registered to be woken; the
+    /// default never wakes.
+    fn poll_changed(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        let _ = cx;
+        Poll::Pending
     }
 }
 
@@ -256,7 +267,7 @@ impl<H: Helper> Session<H> {
                 }
                 self.paint.render(line, repaint);
                 send(term, &mut self.paint)?;
-                wait_input(term).await?;
+                self.wait_input(term).await?;
                 continue;
             };
             let key = match event {
@@ -395,14 +406,51 @@ impl<H: Helper> Session<H> {
         Repaint::Cursor
     }
 
+    /// Wait for input, for the deadline of an unfinished key (a lone `Esc`,
+    /// a split sequence), or for the helper's suggestions to change,
+    /// whichever comes first: on the runtime's reactor and timers, never
+    /// blocking the thread.
+    async fn wait_input(&mut self, term: &mut Term) -> io::Result<()> {
+        let deadline = term.deadline();
+        let input = std::future::poll_fn(|cx| {
+            if self.poll_helper(cx).is_ready() {
+                return Poll::Ready(Ok(()));
+            }
+            term.poll_input(cx)
+        });
+        let Some(at) = deadline else {
+            return input.await;
+        };
+        let left = at.saturating_duration_since(std::time::Instant::now());
+        if let Ok(r) = rt::timeout(left, input).await {
+            r
+        } else {
+            term.expire(std::time::Instant::now());
+            Ok(())
+        }
+    }
+
+    /// [`Helper::poll_changed`]; when ready, the next frame asks for
+    /// suggestions again.
+    fn poll_helper(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        let changed = self.helper.poll_changed(cx);
+        if changed.is_ready() {
+            self.suggested = None;
+        }
+        changed
+    }
+
     /// Bring the suggestion list up to date with the buffer; `true` when what
-    /// is shown changed. Asks the helper only when the text or cursor moved.
+    /// is shown changed. Asks the helper only when the text or cursor moved,
+    /// or it reported a change.
     fn suggest(&mut self, line: &LineBuf) -> bool {
         let at = (line.rev(), line.cursor);
         if self.suggested == Some(at) {
             return false;
         }
-        if self.suggested.is_none_or(|(rev, _)| rev != at.0) {
+        // An edit brings dismissed suggestions back; the helper's own change
+        // does not.
+        if self.suggested.is_some_and(|(rev, _)| rev != at.0) {
             self.dismissed = false;
         }
         self.suggested = Some(at);
@@ -503,24 +551,6 @@ fn edited(line: &mut LineBuf, edit: fn(&mut LineBuf) -> bool) -> Repaint {
         Repaint::Full
     } else {
         Repaint::Nothing
-    }
-}
-
-/// Wait for input, or for the deadline of an unfinished key (a lone `Esc`, a
-/// split sequence), whichever comes first — on the runtime's reactor and
-/// timers, never blocking the thread.
-async fn wait_input(term: &mut Term) -> io::Result<()> {
-    let deadline = term.deadline();
-    let input = std::future::poll_fn(|cx| term.poll_input(cx));
-    let Some(at) = deadline else {
-        return input.await;
-    };
-    let left = at.saturating_duration_since(std::time::Instant::now());
-    if let Ok(r) = rt::timeout(left, input).await {
-        r
-    } else {
-        term.expire(std::time::Instant::now());
-        Ok(())
     }
 }
 
@@ -665,6 +695,56 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["@src/"]
         );
+    }
+
+    /// Suggests nothing until its listing "loads", then wakes the editor.
+    #[derive(Default)]
+    struct Loading {
+        loaded: bool,
+        landed: bool,
+    }
+
+    impl Helper for Loading {
+        fn suggest(
+            &mut self,
+            line: &str,
+            cursor: usize,
+        ) -> Option<(usize, impl Iterator<Item = Suggestion>)> {
+            let hits = self.loaded.then(|| Suggestion::new("@a.rs "));
+            line[..cursor]
+                .ends_with('@')
+                .then(|| (cursor - 1, hits.into_iter()))
+        }
+
+        fn poll_changed(&mut self, _: &mut Context<'_>) -> Poll<()> {
+            if std::mem::take(&mut self.landed) {
+                self.loaded = true;
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        }
+    }
+
+    #[test]
+    fn a_change_from_the_helper_suggests_again_without_an_edit() {
+        let mut ed = Session::new(Loading::default());
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        let mut line = LineBuf::default();
+        line.insert_str("see @");
+        assert!(!ed.suggest(&line), "nothing loaded yet");
+        assert!(ed.poll_helper(&mut cx).is_pending());
+        assert!(!ed.suggest(&line), "no change, no new query");
+        ed.helper.landed = true;
+        assert!(ed.poll_helper(&mut cx).is_ready(), "the load landed");
+        assert!(ed.suggest(&line), "asked again: the list opens");
+        assert_eq!(ed.paint.menu.items.len(), 1);
+        // A change after Esc keeps the list hidden until the next edit.
+        ed.menu_action(&Action::Dismiss, &mut line);
+        ed.helper.landed = true;
+        assert!(ed.poll_helper(&mut cx).is_ready());
+        ed.suggest(&line);
+        assert!(!ed.paint.menu.is_open(), "still dismissed");
     }
 
     #[test]
