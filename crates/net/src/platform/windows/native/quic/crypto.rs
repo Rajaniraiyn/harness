@@ -352,20 +352,13 @@ pub(crate) fn initial(dcid: &[u8]) -> Result<(DirKeys, DirKeys), NetError> {
 /// Check a Retry packet's integrity tag (RFC 9001 §5.8): AES-128-GCM with
 /// the fixed v1 key and nonce over `odcid` + the packet minus its tag.
 pub(crate) fn retry_valid(odcid: &[u8], packet: &[u8]) -> bool {
-    const KEY: [u8; 16] = [
-        0xbe, 0x0c, 0x69, 0x0b, 0x9f, 0x66, 0x57, 0x5a, 0x1d, 0x76, 0x6b, 0x54, 0xe3, 0x68, 0xc8,
-        0x4e,
-    ];
-    const NONCE: [u8; 12] = [
-        0x46, 0x15, 0x99, 0xd3, 0x5d, 0x63, 0x2b, 0xf2, 0x23, 0x98, 0x25, 0xbb,
-    ];
     let Some(body) = packet.len().checked_sub(TAG) else {
         return false;
     };
-    let Ok(key) = Key::new(cr::BCRYPT_AES_GCM_ALG_HANDLE, &KEY) else {
+    let Ok(key) = Key::new(cr::BCRYPT_AES_GCM_ALG_HANDLE, &RETRY_KEY) else {
         return false;
     };
-    let pk = PacketKey { key, iv: NONCE };
+    let pk = PacketKey { key, iv: RETRY_NONCE };
     let mut aad = Vec::with_capacity(1 + odcid.len() + body);
     aad.push(odcid.len() as u8);
     aad.extend_from_slice(odcid);
@@ -373,6 +366,28 @@ pub(crate) fn retry_valid(odcid: &[u8], packet: &[u8]) -> bool {
     let mut tag = packet[body..].to_vec();
     // Packet number 0: the nonce is used as is.
     pk.open(0, &aad, &mut tag) == Some(0)
+}
+
+/// RFC 9001 §5.8: the Retry integrity key and nonce of QUIC v1.
+const RETRY_KEY: [u8; 16] = [
+    0xbe, 0x0c, 0x69, 0x0b, 0x9f, 0x66, 0x57, 0x5a, 0x1d, 0x76, 0x6b, 0x54, 0xe3, 0x68, 0xc8, 0x4e,
+];
+const RETRY_NONCE: [u8; 12] = [0x46, 0x15, 0x99, 0xd3, 0x5d, 0x63, 0x2b, 0xf2, 0x23, 0x98, 0x25, 0xbb];
+
+/// A Retry packet `body` with its integrity tag for `odcid` (tests: a
+/// server's Retry).
+#[cfg(test)]
+pub(crate) fn retry_sealed(odcid: &[u8], body: &[u8]) -> Vec<u8> {
+    let key = Key::new(cr::BCRYPT_AES_GCM_ALG_HANDLE, &RETRY_KEY).expect("key");
+    let pk = PacketKey { key, iv: RETRY_NONCE };
+    let mut aad = vec![odcid.len() as u8];
+    aad.extend_from_slice(odcid);
+    aad.extend_from_slice(body);
+    let mut tag = [0u8; TAG];
+    pk.seal(0, &aad, &mut [], &mut tag).expect("seal");
+    let mut out = body.to_vec();
+    out.extend_from_slice(&tag);
+    out
 }
 
 /// Fill `buf` from the OS RNG (connection IDs, stateless-reset tokens).

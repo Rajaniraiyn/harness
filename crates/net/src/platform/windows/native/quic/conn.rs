@@ -6,10 +6,14 @@
 //! Scope: three packet-number spaces with ACK ranges, CRYPTO reassembly
 //! into `SChannel`, RFC 9002 loss detection and PTO (with the client's
 //! anti-deadlock probe), `NewReno` congestion control with `HyStart++`
-//! (RFC 9406) leaving slow start on a growing round trip, connection and
-//! stream flow control, Retry, peer-initiated key updates, idle timeout,
-//! `CONNECTION_CLOSE`, stateless reset, one DPLPMTUD probe, `ACK_FREQUENCY`
-//! and a reordering threshold that adapts (undoing a spurious window cut).
+//! (RFC 9406) leaving slow start on a growing round trip and persistent
+//! congestion collapsing the window (RFC 9002 §7.6), connection and stream
+//! flow control, Retry, peer-initiated key updates, idle timeout,
+//! `CONNECTION_CLOSE`, stateless reset, one DPLPMTUD probe (lost after its
+//! own deadline too), `ACK_FREQUENCY` and a reordering threshold that
+//! adapts (undoing a spurious window cut, per recovery episode). A packet
+//! protection failure after its frames left their queues ends the
+//! connection: those frames would otherwise be lost to retransmission.
 //! The client's connection ID is zero-length (one connected socket per
 //! connection), so it never issues IDs and does not migrate; it does
 //! rotate and retire the server's.
@@ -53,6 +57,8 @@ const MAX_REORDER: u64 = 32;
 const LOST_KEPT: usize = 64;
 const INITIAL_WINDOW: u64 = 10 * MAX_DATAGRAM as u64;
 const MIN_WINDOW: u64 = 2 * MAX_DATAGRAM as u64;
+/// RFC 9002 §7.6.1: persistent congestion spans this many PTO periods.
+const PERSISTENT_CONGESTION_THRESHOLD: u32 = 3;
 /// ACK ranges remembered per space (older ones are dropped: the peer
 /// stops retransmitting what it saw acknowledged).
 const MAX_ACK_RANGES: usize = 32;
@@ -133,6 +139,26 @@ struct Sent {
     size: u64,
     frames: Vec<Retx>,
 }
+
+/// What undoing a recovery episode's window cut restores ([`Conn::spurious`]).
+#[derive(Debug, Clone, Copy)]
+struct Undo {
+    cwnd: u64,
+    ssthresh: u64,
+    /// The episode's losses not yet shown to be late arrivals.
+    left: u32,
+}
+
+/// Bytes an Initial packet's header takes with a `dcid_len`-byte
+/// destination ID, an empty source ID and a `token_len`-byte token (the
+/// 2-byte Length and a 4-byte packet number, the most we use).
+fn initial_header_len(dcid_len: usize, token_len: usize) -> usize {
+    1 + 4 + 1 + dcid_len + 1 + packet::varint_len(token_len as u64) + token_len + 2 + 4
+}
+
+/// Room an Initial must keep after its header for frames (a CRYPTO frame
+/// with some bytes, or our `CONNECTION_CLOSE`).
+const MIN_INITIAL_ROOM: usize = 64;
 
 /// Contiguous reassembly of an offset-addressed byte stream.
 #[derive(Debug, Default)]
@@ -496,12 +522,19 @@ pub(crate) struct Conn {
     /// 3, raised to the reordering an ACK proved; see [`Self::spurious`]).
     reorder: u64,
     /// Recently declared-lost 1-RTT packets: (number, largest acknowledged
-    /// when declared), oldest first, at most [`LOST_KEPT`].
-    lost_recent: VecDeque<(u64, u64)>,
-    /// The window before the current recovery episode and how many of its
-    /// losses are not yet shown to be late arrivals: once none is left,
-    /// the episode was reordering and the window is restored.
-    undo: Option<(u64, u64, u32)>,
+    /// when declared, recovery episode), oldest first, at most
+    /// [`LOST_KEPT`].
+    lost_recent: VecDeque<(u64, u64, u32)>,
+    /// Recovery episodes so far: losses are told apart by theirs, so a
+    /// late arrival from an earlier episode cannot undo the current one.
+    episode: u32,
+    /// The current episode's undo: the window before it, and how many of
+    /// its losses are not yet shown to be late arrivals (once none is
+    /// left, it was reordering and the window is restored).
+    undo: Option<Undo>,
+    /// When the first RTT sample was taken: persistent congestion counts
+    /// only packets sent after it (RFC 9002 §7.6.2).
+    first_sample: Option<Instant>,
     // Flow control.
     tx_max_data: u64,
     tx_data: u64,
@@ -526,7 +559,9 @@ pub(crate) struct Conn {
     /// Datagram size in use; the outstanding PMTU probe (packet number,
     /// size); whether probing is over (adopted, lost or not tried).
     mtu: usize,
-    mtu_probe: Option<(u64, usize)>,
+    /// The PMTU probe out: its number, size, and when it counts as lost if
+    /// no later packet has shown that (RFC 8899 §5.1: the probe timer).
+    mtu_probe: Option<(u64, usize, Instant)>,
     mtu_done: bool,
     /// The packet being processed ended a stream (ACK may wait).
     fin_in_packet: bool,
@@ -619,7 +654,9 @@ impl Conn {
             hystart: HyStart::default(),
             reorder: PACKET_THRESHOLD,
             lost_recent: VecDeque::new(),
+            episode: 0,
             undo: None,
+            first_sample: None,
             tx_max_data: 0,
             tx_data: 0,
             rx_max_data: local.max_data,
@@ -939,6 +976,11 @@ impl Conn {
         }
         let token = h.token[..h.token.len() - TAG].to_vec();
         let scid = h.scid.to_vec();
+        if initial_header_len(scid.len(), token.len()) + MIN_INITIAL_ROOM + TAG > MIN_INITIAL {
+            // Our Initials could not carry the token in a minimum datagram
+            // and still say anything: not a Retry we can follow.
+            return;
+        }
         let Ok((tx, rx)) = crypto::initial(&scid) else {
             return;
         };
@@ -1395,13 +1437,13 @@ impl Conn {
             sp.largest_acked = Some(largest);
         }
         if level == Level::App
-            && let Some((probe, size)) = self.mtu_probe
+            && let Some((probe, size, expires)) = self.mtu_probe
         {
             if in_ranges(ranges, probe) {
                 self.mtu = size; // the path carries it
                 self.mtu_probe = None;
                 self.mtu_done = true;
-            } else if largest >= probe + PACKET_THRESHOLD {
+            } else if largest >= probe + PACKET_THRESHOLD || now >= expires {
                 self.mtu_probe = None; // lost: stay at the minimum
                 self.mtu_done = true;
             }
@@ -1450,6 +1492,7 @@ impl Conn {
             };
             let latest = now.saturating_duration_since(l.time);
             self.rtt_sample(latest, ack_delay);
+            self.first_sample.get_or_insert(now);
             if slow_start && in_use {
                 self.hystart.on_rtt(latest);
             }
@@ -1564,19 +1607,22 @@ impl Conn {
     /// halves the window every round trip.
     fn spurious(&mut self, ranges: &[(u64, u64)]) {
         let mut late = 0;
-        self.lost_recent.retain(|&(pn, largest)| {
+        let episode = self.episode;
+        self.lost_recent.retain(|&(pn, largest, ep)| {
             if !in_ranges(ranges, pn) {
                 return true;
             }
+            // Any episode's late arrival shows the path's reordering ...
             self.reorder = self.reorder.max(largest - pn + 1).min(MAX_REORDER);
-            late += 1;
+            // ... only the current one's can undo its cut.
+            late += u32::from(ep == episode);
             false
         });
-        if let Some((cwnd, ssthresh, left)) = &mut self.undo {
-            *left = left.saturating_sub(late);
-            if *left == 0 {
-                self.cwnd = self.cwnd.max(*cwnd);
-                self.ssthresh = *ssthresh;
+        if let Some(u) = &mut self.undo {
+            u.left = u.left.saturating_sub(late);
+            if u.left == 0 {
+                self.cwnd = self.cwnd.max(u.cwnd);
+                self.ssthresh = u.ssthresh;
                 self.recovery_start = None;
                 self.undo = None;
             }
@@ -1615,28 +1661,75 @@ impl Conn {
             self.in_flight = self.in_flight.saturating_sub(s.size);
             newest = Some(newest.map_or(s.time, |n: Instant| n.max(s.time)));
             self.requeue(level, &s.frames);
-            if level == Level::App {
-                if self.lost_recent.len() == LOST_KEPT {
-                    self.lost_recent.pop_front();
-                }
-                self.lost_recent.push_back((s.pn, largest));
-            }
         }
-        let fresh = lost.len() as u32;
         if let Some(t) = newest
             && self.recovery_start.is_none_or(|r| t > r)
         {
             // A new episode: what an undo restores, if its losses prove late.
-            self.undo = (level == Level::App).then_some((self.cwnd, self.ssthresh, 0));
+            self.episode = self.episode.wrapping_add(1);
+            self.undo = (level == Level::App).then_some(Undo {
+                cwnd: self.cwnd,
+                ssthresh: self.ssthresh,
+                left: 0,
+            });
             self.recovery_start = Some(now);
             self.hystart.on_loss();
             self.ssthresh = (self.cwnd / 2).max(MIN_WINDOW);
             self.cwnd = self.ssthresh;
             self.ca_acked = 0;
         }
-        if let Some((.., left)) = &mut self.undo {
-            *left += fresh;
+        if level == Level::App {
+            for s in &lost {
+                if self.lost_recent.len() == LOST_KEPT
+                    && let Some((.., ep)) = self.lost_recent.pop_front()
+                    && ep == self.episode
+                {
+                    // The episode's evidence is gone: it can no longer be undone.
+                    self.undo = None;
+                }
+                self.lost_recent.push_back((s.pn, largest, self.episode));
+            }
+            if let Some(u) = &mut self.undo {
+                u.left += lost.len() as u32;
+            }
         }
+        if self.persistent_congestion(level, &lost) {
+            // RFC 9002 §7.6.2: the path dropped everything for a while; start
+            // over from the minimum window, with nothing to undo.
+            self.cwnd = MIN_WINDOW;
+            self.ca_acked = 0;
+            self.undo = None;
+        }
+    }
+
+    /// Two lost packets with nothing acknowledged between them (consecutive
+    /// numbers: an acknowledged one, or an ACK-only one we keep no record
+    /// of, leaves a gap; so this errs towards not declaring it), sent after
+    /// the first RTT sample, further apart than the persistent congestion
+    /// duration (RFC 9002 §7.6.1).
+    fn persistent_congestion(&self, level: Level, lost: &[Sent]) -> bool {
+        let Some(first) = self.first_sample else {
+            return false;
+        };
+        let max_ack_delay = if level == Level::App {
+            Duration::from_millis(self.peer.max_ack_delay_ms)
+        } else {
+            Duration::ZERO
+        };
+        let span = (self.pto_base() + max_ack_delay) * PERSISTENT_CONGESTION_THRESHOLD;
+        let mut run: Option<(u64, Instant)> = None;
+        for s in lost.iter().filter(|s| s.time > first) {
+            match run {
+                Some((prev, start)) if s.pn == prev + 1 => {
+                    if s.time.saturating_duration_since(start) > span {
+                        return true;
+                    }
+                    run = Some((s.pn, start));
+                }
+                _ => run = Some((s.pn, s.time)),
+            }
+        }
+        false
     }
 
     /// Put lost frames back on their queues.
@@ -1829,7 +1922,7 @@ impl Conn {
         }
         debug_assert!(!initial || out.len() >= MIN_INITIAL, "Initial datagrams are padded");
         if out.is_empty() && self.state == State::Established && self.confirmed && !self.mtu_done && self.mtu_probe.is_none() {
-            return self.mtu_probe(out);
+            return self.mtu_probe(out, now);
         }
         if out.is_empty() {
             // The pass is over: the next ACKs judge the window from here.
@@ -1841,7 +1934,7 @@ impl Conn {
     /// A PMTU probe: PING padded to [`PROBE_DATAGRAM`] (capped by the
     /// peer's `max_udp_payload_size`). Not retransmitted, not counted in
     /// flight: its loss says only that the path is narrower (RFC 8899 §3).
-    fn mtu_probe(&mut self, out: &mut Vec<u8>) -> bool {
+    fn mtu_probe(&mut self, out: &mut Vec<u8>, now: Instant) -> bool {
         let size = PROBE_DATAGRAM.min(usize::try_from(self.peer.max_udp_payload).unwrap_or(usize::MAX));
         let sp = &self.spaces[Level::App as usize];
         let Some(keys) = sp.tx.as_ref().filter(|_| size > self.mtu) else {
@@ -1864,7 +1957,10 @@ impl Conn {
             return false;
         }
         self.spaces[Level::App as usize].next_pn += 1;
-        self.mtu_probe = Some((pn, size));
+        // Lost if unacknowledged after the PTO period thrice over (as long
+        // as persistent congestion: a probe is one packet, never retried).
+        let expires = now + self.pto_base() * PERSISTENT_CONGESTION_THRESHOLD;
+        self.mtu_probe = Some((pn, size, expires));
         true
     }
 
@@ -1889,7 +1985,7 @@ impl Conn {
                 || self.ack_freq.pending
                 || self.path_response.is_some());
         let want_stream = level == Level::App && established && can_elicit && !self.send_queue.is_empty();
-        if !(want_ack || want_crypto || want_control || want_stream || probing) {
+        if !(want_ack || want_crypto || want_control || want_stream || probing) || sp.tx.is_none() {
             return false;
         }
         let start = out.len();
@@ -1991,13 +2087,17 @@ impl Conn {
         }
         out.resize(end, 0);
         out.extend_from_slice(&[0u8; TAG]);
-        let Some(keys) = sp.tx.as_ref() else {
-            out.truncate(start);
-            return false;
-        };
+        let keys = sp.tx.as_ref().expect("checked above");
         let total = out.len();
         if packet::seal(out, start, total, len_at, pn_at, pn, keys).is_err() {
+            // The frames are taken from their queues already: without the
+            // packet they would be lost to retransmission. Packet
+            // protection failing is the end (BCrypt failed us), with no
+            // `CONNECTION_CLOSE` it could protect.
             out.truncate(start);
+            self.closed.get_or_insert(Closed::Tls("packet protection failed".into()));
+            self.close_frame = None;
+            self.state = State::Closed;
             return false;
         }
         sp.next_pn += 1;
@@ -2807,6 +2907,100 @@ pub(super) mod tests {
             assert_eq!(took, !answered, "answered: {answered}");
             assert_eq!(c.token == b"token", !answered);
         }
+        // A token our Initials could not carry in a minimum datagram (with
+        // room for a frame) is not a Retry to follow.
+        for (len, took) in [(1080, true), (1140, false)] {
+            let cred = Arc::new(Credential::new(Verify::Skip).expect("credential"));
+            let mut c = Conn::new(cred, "localhost", TEST_LOCAL, Instant::now()).expect("conn");
+            c.original_dcid = hex("8394c8f03e515708");
+            c.dcid.clone_from(&c.original_dcid);
+            let mut body = hex("ff000000010008f067a5502a4262b5");
+            body.extend(std::iter::repeat_n(0x5a, len));
+            let mut retry = crypto::retry_sealed(&c.original_dcid, &body);
+            c.recv(&mut retry, Instant::now());
+            assert_eq!(c.token.len() == len, took, "a {len}-byte token");
+            if took {
+                let mut out = Vec::new();
+                assert!(c.poll_transmit(&mut out, Instant::now()), "the Initial goes out");
+                assert_eq!(out.len(), MIN_INITIAL, "within the minimum datagram");
+            }
+        }
+    }
+
+    /// Lost packets spanning the persistent congestion duration, with none
+    /// acknowledged between them, collapse the window to the minimum (RFC
+    /// 9002 §7.6), past what an ordinary recovery halves it to.
+    #[test]
+    fn persistent_congestion_collapses_the_window() {
+        let (mut c, _) = established();
+        let t0 = Instant::now().checked_sub(Duration::from_secs(5)).expect("uptime");
+        c.smoothed_rtt = Some(Duration::from_millis(10));
+        c.rttvar = Duration::from_millis(1);
+        c.first_sample = Some(t0);
+        c.cwnd = 40 * c.mtu as u64;
+        let pns = send_data(&mut c, 9000);
+        let last = *pns.last().expect("sent");
+        assert!(last >= 5, "enough packets: {pns:?}");
+        // One packet every 100 ms (the first ones span far more than 3
+        // PTOs), the last one acknowledged 10 ms after it went.
+        let now = Instant::now();
+        let n = c.spaces[2].sent.len() as u32;
+        for (i, s) in (0u32..).zip(c.spaces[2].sent.iter_mut()) {
+            let ago = Duration::from_millis(10) + Duration::from_millis(100) * (n - 1 - i);
+            s.time = now.checked_sub(ago).expect("uptime");
+        }
+        c.on_ack(Level::App, last, 0, &[(last, last)], now).expect("ack");
+        assert_eq!(c.cwnd, MIN_WINDOW, "persistent congestion");
+        assert!(c.undo.is_none(), "nothing to undo");
+    }
+
+    /// A late arrival from an earlier recovery episode shows reordering,
+    /// but cannot undo the cut of the current one (a real loss).
+    #[test]
+    fn a_late_packet_undoes_only_its_own_episode() {
+        let (mut c, _) = established();
+        let first = send_data(&mut c, 9000);
+        assert!(first.len() >= 6, "{first:?}");
+        let then = Instant::now();
+        // Episode 1: packet 2 lost (it is only late).
+        c.on_ack(Level::App, 5, 0, &[(3, 5), (0, 1)], then).expect("ack");
+        assert!(c.recovery_start.is_some(), "episode 1");
+        c.spaces[2].sent.retain(|s| s.pn > 5);
+        std::thread::sleep(Duration::from_millis(2));
+        let id = c.open_bidi().expect("stream");
+        c.write(id, vec![7u8; 9000].into(), true);
+        let mut out = Vec::new();
+        while c.poll_transmit(&mut out, Instant::now()) {}
+        let last = c.spaces[2].sent.back().expect("sent").pn;
+        assert!(last >= 11, "enough packets");
+        let low = c.spaces[2].sent.front().expect("sent").pn;
+        // Episode 2: packet `low` lost for real.
+        c.on_ack(Level::App, last, 0, &[(low + 1, last), (0, 1), (3, 5)], Instant::now()).expect("ack");
+        let cut = c.cwnd;
+        assert_eq!(c.ssthresh, cut, "episode 2");
+        // Packet 2 turns up: the path reorders, episode 2 stays cut.
+        c.on_ack(Level::App, last, 0, &[(low + 1, last), (0, 5)], Instant::now()).expect("ack");
+        assert_eq!((c.cwnd, c.ssthresh), (cut, cut), "a real loss is not undone");
+        assert!(c.reorder > PACKET_THRESHOLD, "reordering learnt");
+    }
+
+    /// The PMTU probe counts as lost once its deadline passes, though no
+    /// packet after it was acknowledged.
+    #[test]
+    fn pmtu_probe_expires() {
+        let (mut c, _) = established();
+        c.peer.max_udp_payload = 1500;
+        let mut out = Vec::new();
+        let now = Instant::now();
+        assert!(c.poll_transmit(&mut out, now), "the probe");
+        let (probe, _, expires) = c.mtu_probe.expect("outstanding");
+        let id = c.open_bidi().expect("stream");
+        c.write(id, vec![7u8; 10].into(), true);
+        assert!(c.poll_transmit(&mut out, now), "a packet after it");
+        let next = probe + 1;
+        c.on_ack(Level::App, next, 0, &[(next, next)], expires).expect("ack");
+        assert!(c.mtu_probe.is_none() && c.mtu_done, "lost");
+        assert_eq!(c.mtu, MAX_DATAGRAM, "stays at the minimum");
     }
 
     #[test]
@@ -2833,7 +3027,7 @@ pub(super) mod tests {
             let mut out = Vec::new();
             assert!(c.poll_transmit(&mut out, Instant::now()), "probe sent");
             assert_eq!(out.len(), PROBE_DATAGRAM, "probe size");
-            let (probe, _) = c.mtu_probe.expect("outstanding");
+            let (probe, ..) = c.mtu_probe.expect("outstanding");
             assert!(!c.poll_transmit(&mut out, Instant::now()), "one probe");
             let id = c.open_bidi().expect("stream");
             c.write(id, vec![1u8; 5000].into(), true);
