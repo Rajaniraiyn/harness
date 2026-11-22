@@ -12,6 +12,10 @@ fn main() {
         .next()
         .map_or_else(|| PathBuf::from("."), PathBuf::from);
     let query = args.next().unwrap_or_else(|| "srcmain".to_owned());
+    if query.is_empty() {
+        println!("the query must not be empty");
+        return;
+    }
 
     let t = Instant::now();
     let Some(mut files) = find::Files::open(&dir) else {
@@ -24,13 +28,18 @@ fn main() {
         return;
     }
 
-    // Each prefix as if typed (first keystroke is a full scan, later ones
-    // narrow), then retyped from scratch (served by the recent-query cache).
+    // Each prefix as if typed, a character at a time (first keystroke is a
+    // full scan, later ones narrow), then retyped from scratch (served by the
+    // recent-query cache).
+    let typed: Vec<&str> = query
+        .char_indices()
+        .map(|(i, c)| &query[..i + c.len_utf8()])
+        .collect();
     for round in ["typed", "retyped"] {
         let mut times = Vec::new();
-        for end in 1..=query.len() {
+        for prefix in &typed {
             let t = Instant::now();
-            files.search(&query[..end], 50);
+            files.search(prefix, 50);
             times.push(t.elapsed());
         }
         let total: std::time::Duration = times.iter().sum();

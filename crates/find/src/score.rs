@@ -1,7 +1,8 @@
 //! Fuzzy path scoring.
 //!
-//! A query matches a path when its characters appear in order. Among all such
-//! placements the best one is chosen by dynamic programming (fzf's v2
+//! A query matches a path when its characters appear in order. A non-ASCII
+//! character matches only as its whole UTF-8 sequence, and only ASCII letters
+//! fold case. Among all such placements the best one is chosen by dynamic programming (fzf's v2
 //! scheme): every matched character scores, characters at word and segment
 //! starts score more, a consecutive run carries its first character's bonus,
 //! and gaps cost. A placement inside the last segment (the file name) is
@@ -74,6 +75,9 @@ struct Bounds {
 /// A query prepared for scoring many paths.
 pub(crate) struct Query<'a> {
     q: &'a [u8],
+    /// The query's characters as UTF-8 sequences: what matches one path
+    /// position (a byte, for ASCII). Positions are where they start.
+    units: Vec<&'a [u8]>,
     /// Smart case: exact when the query has an uppercase ASCII letter.
     exact_case: bool,
     mask: u32,
@@ -85,6 +89,10 @@ impl<'a> Query<'a> {
     pub(crate) fn new(q: &'a str) -> Self {
         Self {
             q: q.as_bytes(),
+            units: q
+                .char_indices()
+                .map(|(i, c)| &q.as_bytes()[i..i + c.len_utf8()])
+                .collect(),
             exact_case: q.bytes().any(|b| b.is_ascii_uppercase()),
             mask: mask(q.as_bytes()),
             precise: true,
@@ -115,9 +123,30 @@ impl<'a> Query<'a> {
         }
     }
 
-    /// First index of `c` in `h` (SIMD search for both cases of a letter).
+    /// Unit `u` is at `h[i..]`. A multi-byte unit starts with a lead byte,
+    /// which a valid UTF-8 path has only where a character starts.
     #[inline]
-    fn find(&self, c: u8, h: &[u8]) -> Option<usize> {
+    fn at(&self, h: &[u8], i: usize, u: &[u8]) -> bool {
+        match u {
+            [c] => self.eq(h[i], *c),
+            _ => h[i..].starts_with(u),
+        }
+    }
+
+    /// First index of unit `u` in `h` (SIMD search for both cases of a letter).
+    #[inline]
+    fn find(&self, u: &[u8], h: &[u8]) -> Option<usize> {
+        let (&c, tail) = u.split_first()?;
+        if !tail.is_empty() {
+            let mut from = 0;
+            loop {
+                let i = from + memchr(c, h.get(from..)?)?;
+                if h[i + 1..].starts_with(tail) {
+                    return Some(i);
+                }
+                from = i + 1;
+            }
+        }
         if self.exact_case || !c.is_ascii_alphabetic() {
             memchr(c, h)
         } else {
@@ -125,8 +154,20 @@ impl<'a> Query<'a> {
         }
     }
 
+    /// Last index of unit `u` in `h`.
     #[inline]
-    fn rfind(&self, c: u8, h: &[u8]) -> Option<usize> {
+    fn rfind(&self, u: &[u8], h: &[u8]) -> Option<usize> {
+        let (&c, tail) = u.split_first()?;
+        if !tail.is_empty() {
+            let mut end = h.len();
+            loop {
+                let i = memrchr(c, &h[..end])?;
+                if h[i + 1..].starts_with(tail) {
+                    return Some(i);
+                }
+                end = i;
+            }
+        }
         if self.exact_case || !c.is_ascii_alphabetic() {
             memrchr(c, h)
         } else {
@@ -171,14 +212,20 @@ impl<'a> Query<'a> {
     }
 
     /// Subsequence check over `h[from..]`, skipping ahead with memchr.
+    /// Positions are where characters start: `end` and `stop` are starts of
+    /// the last one.
     fn bounds(&self, h: &[u8], from: usize) -> Option<Bounds> {
-        let (&first, rest) = self.q.split_first()?;
-        let last = rest.last().copied().unwrap_or(first);
+        let (first, rest) = self.units.split_first()?;
+        let last = rest.last().unwrap_or(first);
         let start = from + self.find(first, h.get(from..)?)?;
         // Each later character is found after the previous one.
-        let end = rest.iter().try_fold(start, |at, &c| {
-            Some(at + 1 + self.find(c, h.get(at + 1..)?)?)
-        })?;
+        let end = rest
+            .iter()
+            .zip(&self.units)
+            .try_fold(start, |at, (u, prev)| {
+                let after = at + prev.len();
+                Some(after + self.find(u, h.get(after..)?)?)
+            })?;
         let stop = self.rfind(last, &h[end..]).map_or(end, |i| end + i);
         Some(Bounds { start, end, stop })
     }
@@ -194,7 +241,7 @@ impl<'a> Query<'a> {
     ) -> Option<i32> {
         let b = self.bounds(h, from)?;
         let n = b.stop - b.start + 1;
-        Some(if !self.precise || self.q.len() * n > DP_CELLS {
+        Some(if !self.precise || self.units.len() * n > DP_CELLS {
             self.window(h, b, pos)
         } else {
             self.dp(h, b.start, n, s, pos)
@@ -202,7 +249,9 @@ impl<'a> Query<'a> {
     }
 
     /// fzf v2 over `h[off..off + n]`: rows are query characters, columns region
-    /// positions; a cell holds the best score with that character matched there.
+    /// positions; a cell holds the best score with that character starting
+    /// there. A run is consecutive when a character starts right where the
+    /// previous one ends.
     #[expect(
         clippy::many_single_char_names,
         reason = "names follow the recurrence: query row j, region column r"
@@ -215,7 +264,7 @@ impl<'a> Query<'a> {
         s: &mut Scratch,
         pos: Option<&mut Vec<usize>>,
     ) -> i32 {
-        let q = self.q;
+        let q = &self.units;
         let m = q.len();
         for v in [&mut s.score, &mut s.prev, &mut s.chunk, &mut s.prev_chunk] {
             v.clear();
@@ -224,7 +273,7 @@ impl<'a> Query<'a> {
         s.from.clear();
         s.from.resize(m * n, 0);
         for r in 0..n {
-            if self.eq(h[off + r], q[0]) {
+            if self.at(h, off + r, q[0]) {
                 let b = boundary(h, off + r);
                 s.score[r] = MATCH + 2 * b;
                 s.chunk[r] = b;
@@ -233,27 +282,29 @@ impl<'a> Query<'a> {
         for j in 1..m {
             std::mem::swap(&mut s.score, &mut s.prev);
             std::mem::swap(&mut s.chunk, &mut s.prev_chunk);
+            // The previous character's length: a run continues from `r - w`.
+            let w = q[j - 1].len();
             // Best previous-row cell reachable through a gap, with its index.
             let (mut gap, mut gap_at) = (NONE, 0usize);
             for r in 0..n {
-                if r >= 2 {
-                    let open = s.prev[r - 2] + GAP_START;
+                if r > w {
+                    let open = s.prev[r - w - 1] + GAP_START;
                     if open >= gap + GAP_EXTEND {
-                        (gap, gap_at) = (open, r - 2);
+                        (gap, gap_at) = (open, r - w - 1);
                     } else {
                         gap += GAP_EXTEND;
                     }
                 }
                 s.score[r] = NONE;
-                if r == 0 || !self.eq(h[off + r], q[j]) {
+                if r < w || !self.at(h, off + r, q[j]) {
                     continue;
                 }
                 let b = boundary(h, off + r);
-                if s.prev[r - 1] > NONE {
-                    let carry = b.max(s.prev_chunk[r - 1]).max(BONUS_CONSECUTIVE);
-                    s.score[r] = s.prev[r - 1] + MATCH + carry;
+                if s.prev[r - w] > NONE {
+                    let carry = b.max(s.prev_chunk[r - w]).max(BONUS_CONSECUTIVE);
+                    s.score[r] = s.prev[r - w] + MATCH + carry;
                     s.chunk[r] = carry;
-                    s.from[j * n + r] = (r - 1) as u16;
+                    s.from[j * n + r] = (r - w) as u16;
                 }
                 if gap > NONE && gap + MATCH + b > s.score[r] {
                     s.score[r] = gap + MATCH + b;
@@ -285,24 +336,31 @@ impl<'a> Query<'a> {
     /// fzf v1: the shortest window ending where the first complete match ends,
     /// scored left to right.
     fn window(&self, h: &[u8], b: Bounds, mut pos: Option<&mut Vec<usize>>) -> i32 {
-        let q = self.q;
+        let q = &self.units;
         // Back from the end, the query matched backwards: the window starts
         // where its first character is.
         let mut want = q.iter().rev();
         let mut next = want.next();
-        let lo = h[b.start..=b.end].iter().rposition(|&c| {
-            if next.is_some_and(|&n| self.eq(c, n)) {
+        let lo = (b.start..=b.end).rev().find(|&i| {
+            if next.is_some_and(|u| self.at(h, i, u)) {
                 next = want.next();
             }
             next.is_none()
         });
-        let lo = b.start + lo.unwrap_or(0);
+        let lo = lo.unwrap_or(b.start);
         if let Some(pos) = pos.as_deref_mut() {
             pos.clear();
         }
         let (mut score, mut qi, mut prev_hit, mut in_gap) = (0, 0, false, false);
-        for (i, &c) in (lo..).zip(&h[lo..=b.end]) {
-            if q.get(qi).is_some_and(|&n| self.eq(c, n)) {
+        // The rest of a matched multi-byte character: neither match nor gap.
+        let mut inside = 0;
+        for i in lo..=b.end {
+            if inside > 0 {
+                inside -= 1;
+                continue;
+            }
+            if let Some(u) = q.get(qi).filter(|u| self.at(h, i, u)) {
+                inside = u.len() - 1;
                 let mut bonus = boundary(h, i);
                 if prev_hit {
                     bonus = bonus.max(BONUS_CONSECUTIVE);
@@ -395,19 +453,38 @@ mod tests {
         assert_eq!(at("ax", &path).len(), 2);
     }
 
+    /// A non-ASCII query character matches its whole UTF-8 sequence, never
+    /// bytes taken from different characters (`é` is `C3 A9`; `Ã©` is
+    /// `C3 83 C2 A9`).
+    #[test]
+    fn non_ascii_matches_whole_characters() {
+        assert_eq!(s("é", "docs/Ã©.md"), None, "no byte-level match");
+        assert_eq!(at("é", "docs/café.md"), [8]);
+        assert_eq!(at("cé", "café"), [0, 3], "marks start characters");
+        assert_eq!(at("éa", "éa"), [0, 2], "a run after a 2-byte character");
+        let long = format!("{}/é/x", "a".repeat(5000));
+        assert_eq!(at("éx", &long).len(), 2, "the greedy window too");
+        assert!(s("É", "é").is_none(), "only ASCII folds case");
+        assert!(s("日本", "src/日/本.rs").is_some(), "3-byte characters");
+        assert!(s("本日", "src/日/本.rs").is_none(), "in order");
+    }
+
     /// On every (query, path) pair the DP placement is valid (in order, each
     /// byte matches) and scores at least the greedy window's placement.
     #[test]
     fn dp_dominates_window_and_positions_are_valid() {
         let paths = [
             "crates/input/src/paint.rs",
+            "docs/café/naïve-é.md",
+            "日本/語.txt",
             "src/sources/git/source.rs",
             "a/b_c/dE/f-g.h",
             "tests/testsuite/cargo_info/out/Cargo.toml",
             "aaaa/aaaa/aaab",
         ];
         let queries = [
-            "s", "src", "ae", "gs", "car", "toml", "pr", "bcd", "aab", "aaaa",
+            "s", "src", "ae", "gs", "car", "toml", "pr", "bcd", "aab", "aaaa", "é", "fé", "ïe",
+            "本語", "日t",
         ];
         for path in paths {
             let h = path.as_bytes();
@@ -423,8 +500,15 @@ mod tests {
                     pos.windows(2).all(|w| w[0] < w[1]),
                     "{q} in {path}: {pos:?}"
                 );
-                for (&p, &c) in pos.iter().zip(q.as_bytes()) {
-                    assert!(h[p].eq_ignore_ascii_case(&c), "{q} in {path}: {pos:?}");
+                assert_eq!(pos.len(), q.chars().count(), "{q} in {path}");
+                for (&p, c) in pos.iter().zip(q.chars()) {
+                    let at = &path[p..];
+                    assert!(
+                        at.chars()
+                            .next()
+                            .is_some_and(|a| a.eq_ignore_ascii_case(&c)),
+                        "{q} in {path}: {pos:?}"
+                    );
                 }
                 let greedy = query.window(h, b, None);
                 assert!(dp >= greedy, "{q} in {path}: dp {dp} < window {greedy}");
