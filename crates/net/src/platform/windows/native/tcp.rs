@@ -15,7 +15,7 @@ use std::os::windows::io::{AsRawSocket, FromRawSocket, OwnedSocket, RawSocket};
 use std::ptr::{null, null_mut};
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rt::sync::oneshot;
 use rt::{Interest, Registration};
@@ -29,6 +29,35 @@ use crate::error::NetError;
 
 /// RFC 8305 §5 "Connection Attempt Delay".
 const ATTEMPT_DELAY: Duration = Duration::from_millis(250);
+/// RFC 8305 §5's floor for that delay (100 ms recommended, 10 ms at least):
+/// the pacing kept once an attempt has failed.
+const MIN_ATTEMPT_DELAY: Duration = Duration::from_millis(100);
+
+/// When the next address may start: the attempt delay after the last start,
+/// brought forward to its floor once an attempt has failed since (a failed
+/// attempt left the race, so the delay would only hold the next one back;
+/// the floor keeps fast refusals from bursting SYNs at every address).
+#[derive(Debug, Clone, Copy)]
+struct Pacing {
+    started: Instant,
+    failed: bool,
+}
+
+impl Pacing {
+    /// An attempt went out at `now`: the next one's start.
+    fn started(&mut self, now: Instant) -> Instant {
+        *self = Self {
+            started: now,
+            failed: false,
+        };
+        now + ATTEMPT_DELAY
+    }
+
+    /// An attempt failed: the next one's start, if that moved it.
+    fn failed(&mut self) -> Option<Instant> {
+        (!std::mem::replace(&mut self.failed, true)).then(|| self.started + MIN_ATTEMPT_DELAY)
+    }
+}
 
 /// `WSAStartup` once per process (never paired with `WSACleanup`, like std).
 pub(super) fn startup() -> io::Result<()> {
@@ -414,6 +443,12 @@ async fn connect_any(addrs: Vec<SocketAddr>) -> Result<Socket, NetError> {
     let mut last: Option<io::Error> = None;
     // Only allocated when a second address may be raced.
     let mut stagger = Timer::default();
+    let mut pacing = Pacing {
+        started: Instant::now(),
+        failed: false,
+    };
+    // A start failed before anything went out: the next address goes now.
+    let mut unsent = false;
     poll_fn(|cx| {
         loop {
             let mut i = 0;
@@ -423,19 +458,31 @@ async fn connect_any(addrs: Vec<SocketAddr>) -> Result<Socket, NetError> {
                     Poll::Ready(Err(e)) => {
                         last = Some(e);
                         drop(pending.swap_remove(i));
+                        if next < addrs.len()
+                            && let Some(at) = pacing.failed()
+                        {
+                            stagger.reset(at);
+                        }
                     }
                     Poll::Pending => i += 1,
                 }
             }
-            let start_now = next < addrs.len() && (pending.is_empty() || stagger.poll_expired(cx));
+            let start_now = next < addrs.len()
+                && (pending.is_empty() || std::mem::take(&mut unsent) || stagger.poll_expired(cx));
             if start_now {
-                match Attempt::start(&addrs[next]) {
-                    Ok(a) => pending.push(a),
-                    Err(e) => last = Some(e),
-                }
                 next += 1;
-                if next < addrs.len() {
-                    stagger.reset(std::time::Instant::now() + ATTEMPT_DELAY);
+                match Attempt::start(&addrs[next - 1]) {
+                    Ok(a) => {
+                        pending.push(a);
+                        let at = pacing.started(Instant::now());
+                        if next < addrs.len() {
+                            stagger.reset(at);
+                        }
+                    }
+                    Err(e) => {
+                        last = Some(e);
+                        unsent = true;
+                    }
                 }
                 continue;
             }
@@ -615,6 +662,23 @@ mod tests {
         assert_eq!(interleave(vec![a, b, c]), vec![a, c, b]);
         assert_eq!(interleave(vec![c, a, b]), vec![c, a, b]);
         assert_eq!(interleave(vec![a, b]), vec![a, b]);
+    }
+
+    /// The next address waits the attempt delay after the last start, but
+    /// only its floor once an attempt has failed (RFC 8305 §5).
+    #[test]
+    fn a_failed_attempt_brings_the_next_one_forward() {
+        let t = Instant::now();
+        let mut p = Pacing {
+            started: t,
+            failed: false,
+        };
+        assert_eq!(p.started(t), t + ATTEMPT_DELAY, "racing: the full delay");
+        assert_eq!(p.failed(), Some(t + MIN_ATTEMPT_DELAY), "one failed: the floor");
+        assert_eq!(p.failed(), None, "a second failure moves nothing");
+        let t2 = t + Duration::from_millis(120);
+        assert_eq!(p.started(t2), t2 + ATTEMPT_DELAY, "a new start: the full delay again");
+        assert!(MIN_ATTEMPT_DELAY >= Duration::from_millis(10), "RFC 8305's hard floor");
     }
 
     #[test]

@@ -499,6 +499,31 @@ reasons above, and they hold up.
 is believed lenient, so the default and Winsock builds may differ on such a
 server; curl's backend depends on its TLS library and version.
 
+## 9. Winsock: the next address after a failed attempt (RFC 8305)
+
+**State (2026-11-22):** `tcp::connect_any` starts an address, then the next
+one 250 ms later (the Connection Attempt Delay) while the first is still
+pending. Once an attempt fails, the next address is due 100 ms (the delay's
+recommended floor) after the last start, or at once if that has passed; a
+start that fails before anything went out (no route) moves on at once. With
+nothing in flight the next address starts at once, as before.
+
+**Options weighed:** (a) keep the full delay while anything is in flight;
+(b) start the next address as soon as any attempt fails; (c) as built:
+bring the next start forward to the floor on a failure.
+
+**Why (c):** a failed attempt has left the race, so the full delay only
+holds the next address back (b's point, and the first recommendation).
+Codex argued for keeping a floor: RFC 8305 §5 paces attempts (250 ms
+recommended, 100 ms minimum, 10 ms hard floor) and does not ask for an
+immediate retry, and curl keeps its stagger while another attempt is
+active; with many fast refusals (b) bursts a SYN per address. Fable chose
+(b) on the same "dead attempt" reasoning and noted that synchronous start
+failures burnt a whole slot; (c) keeps that (they move on at once) and the
+pacing. The connect budget bounds the whole race either way. Tested on the
+pacing model (`Pacing`); a loopback end-to-end test cannot tell the options
+apart (a refused loopback connect takes ~2 s on Windows: SYN retries).
+
 ## Re-measuring
 
 - **Any binary, any OS:** `bash scripts/size-report.sh [binary] [baseline]`
