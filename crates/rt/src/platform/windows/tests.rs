@@ -198,30 +198,37 @@ fn a_blocked_readiness_task_does_not_stall_other_sockets() {
 }
 
 /// With a spare waiting on the port, the drainer that dequeues a readiness
-/// notification runs the woken task itself (no hand-off to the pool).
+/// notification runs the woken task itself (no hand-off to the pool). Which
+/// wake finds a spare waiting depends on timing (on a loaded host the spare
+/// may not be back on the port yet), so this writes until one does.
 #[test]
 fn readiness_wakes_run_on_the_port_waiter() {
     use std::io::Write;
+    use std::sync::atomic::AtomicBool;
+    const MAX: usize = 1000;
     let rt = Builder::new().build();
     let (mut tasks, servers) = pairs(1);
     let a = tasks.pop().expect("pair");
+    let done = Arc::new(AtomicBool::new(false));
+    let seen = Arc::clone(&done);
     let join = rt.spawn(async move {
-        let mut names = Vec::new();
-        for _ in 0..20 {
+        for _ in 0..MAX {
             a.read_byte().await;
-            names.push(std::thread::current().name().map(str::to_owned));
+            if std::thread::current().name() == Some("rt-iocp") {
+                seen.store(true, Ordering::Release);
+                return true;
+            }
         }
-        names
+        false
     });
-    for _ in 0..20 {
+    for _ in 0..MAX {
+        if done.load(Ordering::Acquire) {
+            break;
+        }
         std::thread::sleep(Duration::from_millis(2));
         (&servers[0]).write_all(b"x").expect("write");
     }
-    let names = rt.block_on(join);
-    assert!(
-        names.iter().any(|n| n.as_deref() == Some("rt-iocp")),
-        "some wake ran on a drainer: {names:?}"
-    );
+    assert!(rt.block_on(join), "no wake of {MAX} ran on a drainer");
 }
 
 /// Registrations dropped while their notifications are in flight on several
