@@ -204,6 +204,11 @@ impl Files {
         self.entries.clear();
         self.masks.clear();
         self.index_entries();
+        // Exact sizes: a listing lives for the session, and the paths were
+        // reserved for half the index (2.4 MB of slack on a 93k-file index).
+        self.paths.shrink_to_fit();
+        self.entries.shrink_to_fit();
+        self.masks.shrink_to_fit();
         self.last.clear();
         self.matched.clear();
         self.recent.clear();
@@ -454,7 +459,9 @@ fn entry(start: usize, path: &str) -> Entry {
 
 /// Invoke `visit(id)` for every index where `qmask & !masks[id] == 0`.
 /// On aarch64 NEON, tests 4 masks at once (`vbicq_u32` + `vminvq_u32`) so
-/// non-matching quads never touch `entries` or `paths`.
+/// non-matching quads never touch `entries` or `paths`. (SSE2 the same way
+/// on `x86_64` measured 4% slower on a broad first keystroke over 117k
+/// entries, where nearly every quad has a match.)
 ///
 /// Intrinsics, not a portable chunked loop: this crate builds at opt-level
 /// `"s"`, where LLVM's loop and SLP vectorizers are off, so an
@@ -522,6 +529,33 @@ mod tests {
 
     fn search(f: &mut Files, q: &str) -> Vec<String> {
         f.search(q, 5).paths().map(str::to_owned).collect()
+    }
+
+    /// The scan (4-wide on NEON) visits exactly the ids the scalar test accepts, in
+    /// order, for every length (full quads and a tail).
+    #[test]
+    fn mask_scan_matches_the_scalar_test() {
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed as u32
+        };
+        for len in 0..40 {
+            let masks: Vec<u32> = (0..len).map(|_| next() | next()).collect();
+            for _ in 0..8 {
+                let q = next() & next() & next();
+                let mut visited = Vec::new();
+                for_each_mask_match(&masks, q, &mut |id| visited.push(id));
+                let want: Vec<u32> = (0..)
+                    .zip(&masks)
+                    .filter(|&(_, &m)| q & !m == 0)
+                    .map(|(i, _)| i)
+                    .collect();
+                assert_eq!(visited, want, "len {len}, query {q:#x}");
+            }
+        }
     }
 
     #[test]
