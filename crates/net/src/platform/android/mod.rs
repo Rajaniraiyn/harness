@@ -49,6 +49,8 @@ pub(crate) enum JavaRefs {
 pub(crate) struct TransferHooks {
     tx: ChunkSender,
     finished: AtomicBool,
+    /// A [`xfer::Signal::Flow`] is queued for the control thread.
+    pub(crate) flow_queued: AtomicBool,
     /// Wakes the blocking `HttpURLConnection` reader on resume / cancel.
     gate: (Mutex<()>, Condvar),
     pub(crate) java: Mutex<Option<JavaRefs>>,
@@ -59,6 +61,7 @@ impl TransferHooks {
         let hooks = Arc::new(Self {
             tx,
             finished: AtomicBool::new(false),
+            flow_queued: AtomicBool::new(false),
             gate: (Mutex::new(()), Condvar::new()),
             java: Mutex::new(None),
         });

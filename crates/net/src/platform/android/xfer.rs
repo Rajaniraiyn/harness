@@ -845,6 +845,11 @@ pub(crate) fn signal(hooks: &Arc<TransferHooks>, signal: Signal) {
                 };
                 let _: Result<(), jni::errors::Error> = vm.attach_current_thread(|env| {
                     while let Ok((hooks, signal)) = rx.recv() {
+                        if matches!(signal, Signal::Flow) {
+                            // Before reading the level: a change after this
+                            // queues a new one.
+                            hooks.flow_queued.store(false, Ordering::Release);
+                        }
                         apply_signal(env, &hooks, signal);
                     }
                     Ok(())
@@ -853,30 +858,46 @@ pub(crate) fn signal(hooks: &Arc<TransferHooks>, signal: Signal) {
             .ok()
             .map(|_| tx)
     });
+    if matches!(signal, Signal::Flow) && hooks.flow_queued.swap(true, Ordering::AcqRel) {
+        return; // the queued one reads the level when it runs
+    }
     if let Some(tx) = tx {
         let _ = tx.send((Arc::clone(hooks), signal));
     }
 }
 
 fn apply_signal(env: &mut Env<'_>, hooks: &TransferHooks, signal: Signal) {
-    let java = lock(&hooks.java);
-    let _ = match (java.as_ref(), signal) {
-        // Not started yet (start re-checks), between hops, or finished.
-        (None, _) | (Some(JavaRefs::Connection(_)), Signal::Flow) => return,
-        (Some(JavaRefs::Engine { request, .. }), Signal::Cancel) => {
-            env.call_method(request, jni_str!("cancel"), jni_sig!(() -> void), &[])
-        }
-        (Some(JavaRefs::Engine { callback, .. }), Signal::Flow) => env.call_method(
-            callback,
-            jni_str!("setPaused"),
+    // What to call, on a reference of our own: Java runs without the lock,
+    // so a slow `disconnect` never holds up the transfer's own threads.
+    let (target, method) = {
+        let java = lock(&hooks.java);
+        let (target, method) = match (java.as_ref(), signal) {
+            // Not started yet (start re-checks), between hops, or finished.
+            (None, _) | (Some(JavaRefs::Connection(_)), Signal::Flow) => return,
+            (Some(JavaRefs::Engine { request, .. }), Signal::Cancel) => {
+                (request, jni_str!("cancel"))
+            }
+            (Some(JavaRefs::Engine { callback, .. }), Signal::Flow) => {
+                (callback, jni_str!("setPaused"))
+            }
+            // Closes the socket: a blocked connect / read throws on the worker.
+            (Some(JavaRefs::Connection(conn)), Signal::Cancel) => (conn, jni_str!("disconnect")),
+        };
+        (env.new_local_ref(target), method)
+    };
+    let Ok(target) = target else {
+        return clear_exception(env);
+    };
+    let _ = match signal {
+        Signal::Flow => env.call_method(
+            &target,
+            method,
             jni_sig!((bool) -> void),
             &[JValue::from(hooks.is_paused())],
         ),
-        // Closes the socket: a blocked connect / read throws on the worker.
-        (Some(JavaRefs::Connection(conn)), Signal::Cancel) => {
-            env.call_method(conn, jni_str!("disconnect"), jni_sig!(() -> void), &[])
-        }
+        Signal::Cancel => env.call_method(&target, method, jni_sig!(() -> void), &[]),
     };
+    env.delete_local_ref(target);
     clear_exception(env);
 }
 
