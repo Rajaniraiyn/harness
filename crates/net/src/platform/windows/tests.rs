@@ -1735,15 +1735,25 @@ fn live_winsock_http3_and_udp_fallback() {
 /// (`dial.rs`): a pilot connects, the rest wait. No QUIC listener and a TCP
 /// server that drops every connection fail the pilot (after `WinHTTP`'s
 /// TCP fallback), and its waiters fail with that error instead of each
-/// dialing the dead origin again.
+/// dialing the dead origin again. A request that starts after that dial
+/// ended dials again (a failure is not remembered).
+///
+/// "Together" is made exact: all eight are admitted in one poll pass on
+/// this thread, and the server holds every connection until then, so the
+/// pilot cannot fail before the last one is held. (With one thread per
+/// request a loaded machine started some after the pilot had failed: each
+/// such late request rightly dialed again, and the count went past 2.)
 #[test]
 #[cfg(not(feature = "winsock-transport"))]
 fn concurrent_first_requests_share_one_dial() {
     let _g = serial();
     let accepts = Arc::new(AtomicUsize::new(0));
-    let seen = Arc::clone(&accepts);
+    let release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let (seen, held) = (Arc::clone(&accepts), Arc::clone(&release));
     let port = loopback_server(move |conn| {
         seen.fetch_add(1, Ordering::SeqCst);
+        let (open, cv) = &*held;
+        drop(cv.wait_while(crate::util::lock(open), |open| !*open));
         drop(conn);
     });
     let c = builder()
@@ -1753,15 +1763,37 @@ fn concurrent_first_requests_share_one_dial() {
         .build()
         .expect("client");
     let url = format!("https://127.0.0.1:{port}/");
-    let errors: Vec<_> = std::thread::scope(|s| {
-        let joins: Vec<_> = (0..8)
-            .map(|_| s.spawn(|| block_on(c.send(Request::get(url.clone()))).err()))
-            .collect();
-        joins.into_iter().map(|j| j.join().expect("join")).collect()
-    });
+    let mut sends: Vec<_> = (0..8)
+        .map(|_| Some(Box::pin(c.send(Request::get(url.clone())))))
+        .collect();
+    let mut errors = Vec::new();
+    let mut first = true;
+    block_on(poll_fn(|cx| {
+        for slot in &mut sends {
+            if let Some(f) = slot
+                && let Poll::Ready(r) = f.as_mut().poll(cx)
+            {
+                errors.push(r.err());
+                *slot = None;
+            }
+        }
+        if std::mem::take(&mut first) {
+            // Every request is in the gate now: let the pilot's connection fail.
+            *crate::util::lock(&release.0) = true;
+            release.1.notify_all();
+        }
+        if sends.iter().all(Option::is_none) {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    }));
     assert!(errors.iter().all(Option::is_some), "{errors:?}");
     let n = accepts.load(Ordering::SeqCst);
     assert!(n <= 2, "{n} connections for 8 requests: {errors:?}");
+    // The dial is over: the next request dials (and fails) on its own.
+    assert!(block_on(c.send(Request::get(url.clone()))).is_err());
+    assert!(accepts.load(Ordering::SeqCst) > n, "a later request dials again");
     wait_zero(&LIVE_TRANSFERS, "transfers");
 }
 
