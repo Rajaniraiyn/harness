@@ -409,12 +409,13 @@ impl Pending {
             match paste_end(&self.buf[from..]) {
                 None => {
                     if self.buf.len() > keep + tail {
-                        self.buf.drain(keep..self.buf.len() - tail);
+                        let len = self.buf.len();
+                        cut(&mut self.buf, keep..len - tail);
                     }
                     s.len = self.buf.len();
                     return Ok(Decoded::NeedMore);
                 }
-                Some(at) if from + at > keep => drop(self.buf.drain(keep..from + at)),
+                Some(at) if from + at > keep => cut(&mut self.buf, keep..from + at),
                 Some(_) => {}
             }
         }
@@ -464,6 +465,12 @@ impl Pending {
             Err(e) => Err(e),
         }
     }
+}
+
+/// Remove `r` from `buf`, moving what follows down.
+fn cut(buf: &mut Vec<u8>, r: std::ops::Range<usize>) {
+    buf.copy_within(r.end.., r.start);
+    buf.truncate(buf.len() - r.len());
 }
 
 /// Where the paste end marker starts in `bytes`, if they hold all of it.

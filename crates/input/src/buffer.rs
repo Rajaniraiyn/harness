@@ -6,6 +6,7 @@ use std::ops::Range;
 use memchr::{memchr, memchr_iter, memrchr};
 
 use super::display::{grapheme_end, next_grapheme, prev_grapheme};
+use super::vt::normalize_newlines;
 
 /// Vertical direction of a row motion.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -333,10 +334,11 @@ impl LineBuf {
 
 /// `s` with `\r\n` and lone `\r` as `\n`: the buffer's only line break.
 fn one_break(s: &str) -> Cow<'_, str> {
-    if !s.contains('\r') {
+    if memchr(b'\r', s.as_bytes()).is_none() {
         return s.into();
     }
-    s.replace("\r\n", "\n").replace('\r', "\n").into()
+    // What pastes go through: valid UTF-8 in, so nothing is lossy.
+    normalize_newlines(s.as_bytes()).into()
 }
 
 pub(crate) fn shell_continuation(s: &str) -> bool {
