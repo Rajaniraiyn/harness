@@ -543,6 +543,9 @@ pub(crate) struct Conn {
     /// When the first RTT sample was taken: persistent congestion counts
     /// only packets sent after it (RFC 9002 §7.6.2).
     first_sample: Option<Instant>,
+    /// The packets one ACK acknowledged or declared lost, a buffer kept
+    /// across ACKs (no allocation per ACK).
+    spent: Vec<Sent>,
     // Flow control.
     tx_max_data: u64,
     tx_data: u64,
@@ -665,6 +668,7 @@ impl Conn {
             episode: 0,
             undo: None,
             first_sample: None,
+            spent: Vec::new(),
             tx_max_data: 0,
             tx_data: 0,
             rx_max_data: local.max_data,
@@ -1454,7 +1458,7 @@ impl Conn {
             self.spurious(ranges);
         }
         let sp = &mut self.spaces[li];
-        let mut acked: Vec<Sent> = Vec::new();
+        let mut acked = std::mem::take(&mut self.spent);
         // `sent` ascends, `ranges` descend: one merge pass, not sent x ranges.
         let mut j = ranges.len();
         sp.sent.retain_mut(|s| {
@@ -1472,6 +1476,7 @@ impl Conn {
             }
         });
         if acked.is_empty() {
+            self.spent = acked;
             return Ok(());
         }
         let mtu = self.mtu as u64;
@@ -1512,6 +1517,8 @@ impl Conn {
                 }
             }
         }
+        acked.clear();
+        self.spent = acked;
         if in_use && slow_start {
             if level == Level::App && self.hystart.on_ack(largest, self.spaces[li].next_pn) {
                 self.ssthresh = self.cwnd;
@@ -1639,7 +1646,7 @@ impl Conn {
         let threshold = if level == Level::App { self.reorder } else { PACKET_THRESHOLD };
         let srtt = self.smoothed_rtt.unwrap_or(INITIAL_RTT);
         let delay = (self.latest_rtt.max(srtt) * 9 / 8).max(GRANULARITY);
-        let mut lost: Vec<Sent> = Vec::new();
+        let mut lost = std::mem::take(&mut self.spent);
         let sp = &mut self.spaces[li];
         sp.loss_time = None;
         sp.sent.retain_mut(|s| {
@@ -1702,6 +1709,8 @@ impl Conn {
             self.ca_acked = 0;
             self.undo = None;
         }
+        lost.clear();
+        self.spent = lost;
     }
 
     /// Two lost packets with nothing acknowledged between them (consecutive
