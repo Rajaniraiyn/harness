@@ -5,9 +5,10 @@
 //! (slept from 2 ms up, spun below); with `idle_s`, it then sits idle for
 //! 20 s (spare threads time out) and reports the process's CPU time over
 //! the next `idle_s` seconds and its pid (for an outside thread count):
-//! - `task`: readiness → poll. 64 loopback TCP pairs, each client registered
-//!   readable with `rt` and read by a spawned task; one byte goes to a random
-//!   pair, timed from just before the write to the task's read.
+//! - `task`: write → read through readiness. 64 loopback TCP pairs, each
+//!   client registered readable with `rt` and read by a spawned task; one
+//!   byte goes to a random pair, timed from just before the write to the
+//!   task's read.
 //! - `block`: the same, but one `rt::run` future on its own thread reads all
 //!   pairs (no lane involved).
 //! - `tp`: submit → callback of a bare private Thread Pool work object.
@@ -15,6 +16,11 @@
 //!   Linux lane threads park).
 //! - `load <threads> <secs>`: spin `threads` threads, to run beside another
 //!   instance (other processes keeping every core busy).
+//!
+//! Sampling starts once every reader is armed (waiting for its first
+//! event), and the first event is reported apart from the histogram (it
+//! includes the cold start of the waking path). An event not seen within
+//! 5 s ends the run with the mode and event that stalled.
 
 #[cfg(windows)]
 fn main() {
@@ -30,7 +36,7 @@ mod win {
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::os::windows::io::OwnedSocket;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use std::sync::{Arc, Condvar, Mutex, OnceLock};
     use std::task::{Context, Poll};
     use std::time::{Duration, Instant};
@@ -50,13 +56,19 @@ mod win {
 
     /// When the woken side saw the event (0 = not yet).
     static SEEN: AtomicU64 = AtomicU64::new(0);
+    /// Readers waiting for their first event.
+    static ARMED: AtomicUsize = AtomicUsize::new(0);
+    /// Longest wait for one event before the run is declared stalled.
+    const STALL: Duration = Duration::from_secs(5);
+    const PAIRS: usize = 64;
 
     fn see() {
         SEEN.store(now(), Ordering::Release);
     }
 
-    /// Full speed however the probe was launched (a windowless shell gets `EcoQoS`).
-    fn full_speed() {
+    /// Full speed however the probe was launched (a windowless shell gets
+    /// `EcoQoS`); whether the override took.
+    fn full_speed() -> bool {
         let state = PROCESS_POWER_THROTTLING_STATE {
             Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
             ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
@@ -65,14 +77,15 @@ mod win {
         // SAFETY: no preconditions.
         let process = unsafe { GetCurrentProcess() };
         // SAFETY: current-process pseudo-handle and the documented struct.
-        unsafe {
+        let set = unsafe {
             SetProcessInformation(
                 process,
                 ProcessPowerThrottling,
                 (&raw const state).cast(),
                 size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
-            );
-        }
+            )
+        };
+        set != 0
     }
 
     unsafe extern "system" fn on_work(_: PTP_CALLBACK_INSTANCE, _: *mut c_void, _: PTP_WORK) {
@@ -106,6 +119,8 @@ mod win {
         std::thread::spawn(move || {
             let (flag, cvar) = &*parked;
             let mut set = flag.lock().expect("lock");
+            // Under the lock: a notify after this finds the flag.
+            ARMED.fetch_add(1, Ordering::Release);
             loop {
                 while !*set {
                     set = cvar.wait(set).expect("wait");
@@ -129,15 +144,15 @@ mod win {
         Blocking,
     }
 
-    fn read(pair: &(rt::Registration, TcpStream), cx: &mut Context<'_>) -> Poll<usize> {
+    /// Read what is there; `Ready(false)` at EOF (the writer is gone).
+    fn read(pair: &(rt::Registration, TcpStream), cx: &mut Context<'_>) -> Poll<bool> {
         pair.0
             .poll_io(cx, rt::Interest::READABLE, || (&pair.1).read(&mut [0; 16]))
-            .map(|n| n.expect("read"))
+            .map(|n| n.expect("read") > 0)
     }
 
-    /// 64 registered loopback pairs and their `readers`.
+    /// `PAIRS` registered loopback pairs and their `readers`.
     fn sockets(readers: &Readers) -> Trigger {
-        const PAIRS: usize = 64;
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
         let addr = listener.local_addr().expect("addr");
         let rt = rt::Runtime::new();
@@ -160,24 +175,39 @@ mod win {
         if *readers == Readers::Tasks {
             for pair in regs {
                 drop(rt.spawn(async move {
+                    let mut armed = false;
                     loop {
-                        if std::future::poll_fn(|cx| read(&pair, cx)).await > 0 {
-                            see();
+                        let open = std::future::poll_fn(|cx| {
+                            let r = read(&pair, cx);
+                            if r.is_pending() && !std::mem::replace(&mut armed, true) {
+                                ARMED.fetch_add(1, Ordering::Release);
+                            }
+                            r
+                        })
+                        .await;
+                        if !open {
+                            return;
                         }
+                        see();
                     }
                 }));
             }
         } else {
             std::thread::spawn(move || {
+                let mut armed = false;
                 rt::run(std::future::poll_fn(|cx| {
                     for pair in &regs {
-                        while let Poll::Ready(n) = read(pair, cx) {
-                            if n > 0 {
-                                see();
+                        while let Poll::Ready(open) = read(pair, cx) {
+                            if !open {
+                                return Poll::Ready(());
                             }
+                            see();
                         }
                     }
-                    Poll::<()>::Pending
+                    if !std::mem::replace(&mut armed, true) {
+                        ARMED.fetch_add(PAIRS, Ordering::Release);
+                    }
+                    Poll::Pending
                 }));
             });
         }
@@ -202,10 +232,22 @@ mod win {
         }
     }
 
+    /// Wait until `ready()`, at most [`STALL`]; `false` if it never was.
+    fn wait_for(ready: impl Fn() -> bool) -> bool {
+        let start = Instant::now();
+        while !ready() {
+            if start.elapsed() > STALL {
+                return false;
+            }
+            std::hint::spin_loop();
+        }
+        true
+    }
+
     #[expect(clippy::print_stdout, reason = "the probe's report")]
     #[expect(clippy::cast_precision_loss, reason = "microseconds for display")]
     pub(super) fn main() {
-        full_speed();
+        let unthrottled = full_speed();
         let args: Vec<String> = std::env::args().skip(1).collect();
         let arg =
             |i: usize, default: u64| args.get(i).and_then(|s| s.parse().ok()).unwrap_or(default);
@@ -214,17 +256,27 @@ mod win {
             return load(arg(1, 16) as usize, arg(2, 30));
         }
         let (events, gap) = (arg(1, 2000) as usize, Duration::from_micros(arg(2, 3000)));
-        let mut trigger = match mode {
-            "task" => sockets(&Readers::Tasks),
-            "block" => sockets(&Readers::Blocking),
-            "tp" => thread_pool(),
-            "condvar" => condvar(),
+        assert!(events > 0, "at least one event");
+        let (mut trigger, readers) = match mode {
+            "task" => (sockets(&Readers::Tasks), PAIRS),
+            "block" => (sockets(&Readers::Blocking), PAIRS),
+            "tp" => (thread_pool(), 0),
+            "condvar" => (condvar(), 1),
             other => panic!("unknown mode {other}"),
         };
-        std::thread::sleep(Duration::from_millis(50));
+        if !wait_for(|| ARMED.load(Ordering::Acquire) >= readers) {
+            println!(
+                "{mode}: only {} of {readers} readers armed",
+                ARMED.load(Ordering::Acquire)
+            );
+            std::process::exit(1);
+        }
+        if !unthrottled {
+            println!("{mode}: power throttling could not be turned off (EcoQoS may apply)");
+        }
         let mut lat = Vec::with_capacity(events);
         let mut rng = 0x2545_f491_4f6c_dd1d_u64;
-        for _ in 0..events {
+        for event in 0..events {
             rng ^= rng << 13;
             rng ^= rng >> 7;
             rng ^= rng << 17;
@@ -237,22 +289,26 @@ mod win {
                 }
             }
             SEEN.store(0, Ordering::Release);
+            let target = (rng % PAIRS as u64) as usize;
             let start = now();
-            trigger((rng % 64) as usize);
-            let seen = loop {
-                match SEEN.load(Ordering::Acquire) {
-                    0 => std::hint::spin_loop(),
-                    t => break t,
-                }
-            };
-            lat.push(seen.saturating_sub(start));
+            trigger(target);
+            if !wait_for(|| SEEN.load(Ordering::Acquire) != 0) {
+                println!("{mode}: event {event} (pair {target}) not seen within {STALL:?}");
+                std::process::exit(1);
+            }
+            lat.push(SEEN.load(Ordering::Acquire).saturating_sub(start));
+        }
+        let first = lat.remove(0);
+        if lat.is_empty() {
+            lat.push(first);
         }
         lat.sort_unstable();
         let us = |p: f64| lat[((lat.len() as f64 * p) as usize).min(lat.len() - 1)] as f64 / 1e3;
         let over = |ms: u64| lat.iter().filter(|&&l| l > ms * 1_000_000).count();
         println!(
-            "{mode} gap={}us n={events}: p50 {:.1} p90 {:.1} p99 {:.1} p99.9 {:.1} max {:.1} us; >1ms {} >5ms {}",
+            "{mode} gap={}us n={events}: first {:.1}; p50 {:.1} p90 {:.1} p99 {:.1} p99.9 {:.1} max {:.1} us; >1ms {} >5ms {}",
             gap.as_micros(),
+            first as f64 / 1e3,
             us(0.5),
             us(0.9),
             us(0.99),
