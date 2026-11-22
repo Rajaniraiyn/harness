@@ -31,6 +31,9 @@ use crate::{Body, Error, Kind, Response, Text};
 const DEFAULT_LIMIT: usize = 1 << 20;
 /// Input decoded in one `poll_next` before yielding to the executor.
 const POLL_BUDGET: usize = 256 << 10;
+/// What one poll of the inner stream costs against [`POLL_BUDGET`] at least, so a source that
+/// is always ready with empty chunks still yields (after `POLL_BUDGET / MIN_COST` polls).
+const MIN_COST: usize = 4 << 10;
 const BOM: char = '\u{feff}';
 
 /// One dispatched server-sent event.
@@ -58,7 +61,9 @@ pub struct Event {
     reason = "scanner flags; U4 may fold them into a state enum"
 )]
 pub struct Events<S = Body> {
-    inner: S,
+    /// Pinned on the heap once per stream: `S` need not be `Unpin`, and the pin is safe
+    /// code (a field projection would need `unsafe`). One allocation per connection.
+    inner: Pin<Box<S>>,
     limit: usize,
     /// Input received but not yet scanned.
     chunk: Bytes,
@@ -87,7 +92,7 @@ impl<S> Events<S> {
     /// [`Kind::BodyLimit`].
     pub fn with_limit(body: S, max_event: NonZeroUsize) -> Self {
         Self {
-            inner: body,
+            inner: Box::pin(body),
             limit: max_event.get(),
             chunk: Bytes::new(),
             residue: BytesMut::new(),
@@ -236,7 +241,7 @@ impl<S> fmt::Debug for Events<S> {
 
 impl<S> futures_core::Stream for Events<S>
 where
-    S: futures_core::Stream<Item = Result<Bytes, Error>> + Unpin,
+    S: futures_core::Stream<Item = Result<Bytes, Error>>,
 {
     type Item = Result<Event, Error>;
 
@@ -267,9 +272,12 @@ where
                         }
                     }
                 }
-                Ok(None) => match Pin::new(&mut this.inner).poll_next(cx) {
+                Ok(None) => match this.inner.as_mut().poll_next(cx) {
                     Poll::Pending => return Poll::Pending,
-                    Poll::Ready(Some(Ok(chunk))) => this.chunk = chunk,
+                    Poll::Ready(Some(Ok(chunk))) => {
+                        spent += chunk.len().max(MIN_COST);
+                        this.chunk = chunk;
+                    }
                     Poll::Ready(Some(Err(e))) => {
                         this.done = true;
                         return Poll::Ready(Some(Err(e)));
@@ -622,6 +630,25 @@ mod tests {
             "expected a cooperative yield, got {} polls",
             polls.get()
         );
+    }
+
+    /// An endless source of empty chunks; `PhantomPinned` makes it `!Unpin`.
+    struct Empty(std::marker::PhantomPinned);
+
+    impl Stream for Empty {
+        type Item = Result<Bytes, Error>;
+
+        fn poll_next(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            Poll::Ready(Some(Ok(Bytes::new())))
+        }
+    }
+
+    #[test]
+    fn an_always_ready_empty_source_cannot_monopolize_the_executor() {
+        let mut events = pin!(Events::new(Empty(std::marker::PhantomPinned)));
+        let mut cx = Context::from_waker(Waker::noop());
+        // Pending after the budget (and a self-wake), never a spin.
+        assert!(events.as_mut().poll_next(&mut cx).is_pending());
     }
 
     fn response(content_type: Option<&str>) -> Response {

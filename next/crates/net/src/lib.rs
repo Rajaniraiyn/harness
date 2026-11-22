@@ -19,6 +19,8 @@ mod client;
 mod config;
 mod error;
 pub mod headers;
+#[cfg(feature = "http")]
+mod http;
 mod method;
 mod request;
 mod status;
