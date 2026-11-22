@@ -1275,6 +1275,7 @@ mod tests {
 
     /// A panic whose payload panics again when dropped stays contained.
     #[test]
+    #[cfg_attr(miri, ignore = "leaks the second payload, by design")]
     fn contain_survives_a_panicking_payload() {
         struct Bomb;
         impl Drop for Bomb {
