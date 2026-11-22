@@ -7,9 +7,16 @@
 //! Control: our control stream carries SETTINGS (QPACK table capacity 0,
 //! so no QPACK streams are opened); the server's control stream is read
 //! for SETTINGS and GOAWAY; the QPACK streams are checked to carry nothing
-//! a zero-capacity table allows; push and unknown peer streams are refused
+//! a zero-capacity table allows; unknown peer streams are refused
 //! (`H3_STREAM_CREATION_ERROR`). Server push is never enabled (no
-//! `MAX_PUSH_ID`).
+//! `MAX_PUSH_ID`), so a push stream is a connection error (`H3_ID_ERROR`).
+//!
+//! Field sections: a QPACK representation error fails the connection
+//! (`QPACK_DECOMPRESSION_FAILED`), a malformed message or trailers only
+//! the stream. Between the head and the body's attach, the response waits
+//! in QUIC's stream window (nothing is buffered or re-credited for a
+//! consumer not there yet); a body's idle clock stops while its consumer
+//! is paused.
 
 use std::collections::VecDeque;
 
@@ -55,7 +62,9 @@ const H3_ID_ERROR: u64 = 0x108;
 const H3_SETTINGS_ERROR: u64 = 0x109;
 const H3_STREAM_CREATION_ERROR: u64 = 0x103;
 const H3_CLOSED_CRITICAL_STREAM: u64 = 0x104;
+const QPACK_DECOMPRESSION_FAILED: u64 = 0x200;
 const STREAM_CONTROL: u64 = 0x00;
+const STREAM_PUSH: u64 = 0x01;
 const STREAM_QPACK_ENCODER: u64 = 0x02;
 const STREAM_QPACK_DECODER: u64 = 0x03;
 /// Largest response field section we buffer (our SETTINGS says so).
@@ -209,8 +218,12 @@ struct Req {
     flow: Arc<Flow>,
     /// [`crate::Timeouts::idle`] for the body (the head's is the exchange's).
     idle: Option<Duration>,
-    /// Last body bytes (or the attach): the idle clock.
+    /// Last body bytes (or the attach, or the end of a pause): the idle
+    /// clock.
     seen: Instant,
+    /// The consumer's resumes counted when the driver last looked: a pause
+    /// stops the idle clock, and any resume since restarts it.
+    resumes: u32,
 }
 
 /// A peer-initiated unidirectional stream.
@@ -291,8 +304,15 @@ impl H3Conn {
     ) -> Result<Arc<Self>, NetError> {
         let sock = Udp::connect(&addr).map_err(|e| NetError::Connect(format!("QUIC socket: {e}")))?;
         let now = Instant::now();
-        let conn = Conn::new(cred, host, LOCAL, now)?;
-        let h3 = Arc::new(Self {
+        let h3 = Self::over(Conn::new(cred, host, LOCAL, now)?, sock, deadline, now);
+        drop(h3.flush(h3.lock()));
+        drop(rt::spawn(drive(Arc::clone(&h3))));
+        Ok(h3)
+    }
+
+    /// The HTTP/3 connection over `conn` on `sock` (no driver yet).
+    fn over(conn: Conn, sock: Udp, deadline: Instant, now: Instant) -> Arc<Self> {
+        Arc::new(Self {
             state: Mutex::new(State {
                 conn,
                 reqs: VecMap::new(),
@@ -320,10 +340,7 @@ impl H3Conn {
             driver: AtomicWaker::new(),
             open: AtomicBool::new(true),
             network: crate::network::current(),
-        });
-        drop(h3.flush(h3.lock()));
-        drop(rt::spawn(drive(Arc::clone(&h3))));
-        Ok(h3)
+        })
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -405,6 +422,7 @@ impl H3Conn {
                 flow: Arc::clone(flow),
                 idle: req.timeouts.idle,
                 seen: Instant::now(),
+                resumes: 0,
             },
         );
         s.queued.push_back(rid);
@@ -639,6 +657,12 @@ impl H3Conn {
         if req.flow.paused.load(Ordering::Acquire) && matches!(req.sink, Sink::Attached { .. }) {
             return; // backpressure: leave it in QUIC's window
         }
+        if matches!(req.sink, Sink::Buffer(_)) && !matches!(req.head, HeadSlot::Pending(_)) {
+            // Head in, body not attached yet: the rest waits in QUIC's
+            // stream window (not re-credited) rather than in a buffer
+            // here; the attach reads it.
+            return;
+        }
         let (data, fin, reset) = s.conn.read(id);
         let Some(req) = s.reqs.get_mut(&rid) else {
             return;
@@ -705,33 +729,44 @@ impl H3Conn {
             };
             match item {
                 Item::Headers(b) => {
-                    if matches!(req.head, HeadSlot::Pending(_)) {
-                        match qpack::decode(&b, MAX_FIELD_SECTION as usize) {
-                            Ok(block) if block.status.is_some_and(|c| c < 200) => {} // 1xx
-                            Ok(block) => {
-                                let Some(status) = block.status else {
-                                    Self::malformed(s, rid, id, "no :status");
-                                    return false;
-                                };
-                                let Ok(remaining) = super::super::h1::announced_len(req.remaining, status, &block.headers)
-                                else {
-                                    Self::malformed(s, rid, id, "bad content-length");
-                                    return false;
-                                };
-                                req.remaining = remaining;
-                                set_head(req, Ok(block));
-                            }
-                            Err(e) => {
-                                s.conn.reset(id, 0x200); // QPACK_DECOMPRESSION_FAILED
-                                abort_req(s, rid, e.into());
-                                return false;
-                            }
-                        }
-                    } else if std::mem::replace(&mut req.trailers, true) {
+                    let head = matches!(req.head, HeadSlot::Pending(_));
+                    if !head && std::mem::replace(&mut req.trailers, true) {
                         Self::frame_error(s, rid, id, H3_FRAME_UNEXPECTED);
                         return false;
                     }
-                    // Trailers: ignored.
+                    // Decoded either way: a QPACK error is the connection's.
+                    let block = match qpack::decode(&b, MAX_FIELD_SECTION as usize) {
+                        Ok(block) => block,
+                        Err(r) => {
+                            Self::refused(s, rid, id, r);
+                            return false;
+                        }
+                    };
+                    let Some(req) = s.reqs.get_mut(&rid) else {
+                        return false;
+                    };
+                    match block.status {
+                        // Trailers carry no pseudo-header (RFC 9114 §4.1.2);
+                        // valid ones are not surfaced.
+                        Some(_) if !head => {
+                            Self::malformed(s, rid, id, "pseudo-header in trailers");
+                            return false;
+                        }
+                        None if head => {
+                            Self::malformed(s, rid, id, "no :status");
+                            return false;
+                        }
+                        Some(..200) | None => {} // 1xx, or trailers
+                        Some(status) => {
+                            let Ok(remaining) = super::super::h1::announced_len(req.remaining, status, &block.headers)
+                            else {
+                                Self::malformed(s, rid, id, "bad content-length");
+                                return false;
+                            };
+                            req.remaining = remaining;
+                            set_head(req, Ok(block));
+                        }
+                    }
                 }
                 Item::Data(d) => {
                     req.seen = Instant::now();
@@ -780,6 +815,16 @@ impl H3Conn {
         abort_req(s, rid, NetError::Protocol(format!("HTTP/3 frame error {code:#x}")).into());
     }
 
+    /// A field section QPACK refused, at the scope its reason has.
+    fn refused(s: &mut State, rid: u64, id: u64, r: qpack::Refused) {
+        match &r {
+            qpack::Refused::Compression(_) => s.conn.close(QPACK_DECOMPRESSION_FAILED),
+            qpack::Refused::Malformed(_) => s.conn.reset(id, H3_MESSAGE_ERROR),
+            qpack::Refused::TooLarge(_) => s.conn.reset(id, H3_EXCESSIVE_LOAD),
+        }
+        abort_req(s, rid, NetError::from(r).into());
+    }
+
     /// A malformed response (RFC 9114 §4.1.2): reset its stream, fail it.
     fn malformed(s: &mut State, rid: u64, id: u64, what: &str) {
         s.conn.reset(id, H3_MESSAGE_ERROR);
@@ -823,6 +868,8 @@ impl H3Conn {
             // (RFC 9204 §4.3.1); the decoder stream needs nothing from us.
             STREAM_QPACK_ENCODER if data.iter().any(|&b| b != 0x20) => Err(0x201),
             STREAM_QPACK_ENCODER | STREAM_QPACK_DECODER => Ok(()),
+            // RFC 9114 §4.6: push without a MAX_PUSH_ID (we never send one).
+            STREAM_PUSH => Err(H3_ID_ERROR),
             _ => {
                 // Push or unknown stream type: not ours to read.
                 s.conn.reset(id, H3_STREAM_CREATION_ERROR);
@@ -895,9 +942,17 @@ impl H3Conn {
     fn check_idle(s: &mut State, now: Instant) -> Option<Instant> {
         let mut next: Option<Instant> = None;
         let mut expired = Vec::new();
-        for (&rid, r) in &s.reqs {
-            if !matches!(r.sink, Sink::Attached { .. }) || r.flow.paused.load(Ordering::Acquire) {
+        for (&rid, r) in s.reqs.iter_mut() {
+            if !matches!(r.sink, Sink::Attached { .. }) {
                 continue;
+            }
+            if r.flow.paused.load(Ordering::Acquire) {
+                continue;
+            }
+            let resumes = r.flow.resumes.load(Ordering::Acquire);
+            if std::mem::replace(&mut r.resumes, resumes) != resumes {
+                // Resumed since: the clock restarts (what was ready is read).
+                r.seen = now;
             }
             let Some(d) = r.idle else { continue };
             let at = r.seen + d;
@@ -1275,6 +1330,190 @@ mod tests {
         assert_eq!(check_settings(&[0x21, 0x00, 0x06, 0x40, 0x00]), Ok(()), "grease + size");
     }
 
+    /// An HTTP/3 connection over an established QUIC one (handshake done,
+    /// no driver: the test drives it), and the server's packet keys.
+    fn established() -> (Arc<H3Conn>, super::super::crypto::DirKeys) {
+        let (conn, keys) = super::super::conn::tests::established();
+        let sock = Udp::connect(&"127.0.0.1:9".parse().expect("addr")).expect("socket");
+        let now = Instant::now();
+        let h3 = H3Conn::over(conn, sock, now, now);
+        h3.lock().ready = Some(Ok(()));
+        (h3, keys)
+    }
+
+    /// A STREAM frame (offset 0, explicit length, no FIN).
+    fn stream_frame(id: u64, data: &[u8]) -> Vec<u8> {
+        let mut f = vec![0x0a];
+        put_varint(&mut f, id);
+        put_varint(&mut f, data.len() as u64);
+        f.extend_from_slice(data);
+        f
+    }
+
+    fn local_close(s: &State) -> Option<u64> {
+        s.conn.closing_code()
+    }
+
+    fn get() -> Prepared {
+        Prepared {
+            method: http::Method::GET,
+            url: "https://a/".into(),
+            uri: "https://a/".parse().expect("uri"),
+            headers: http::HeaderMap::new(),
+            body: None,
+            redirects: crate::Redirects::default(),
+            timeouts: crate::Timeouts::default().into(),
+            use_cookies: false,
+            decompress: false,
+            h3: true,
+        }
+    }
+
+    /// A STREAM frame at `off` (explicit offset and length).
+    fn stream_at(id: u64, off: u64, data: &[u8]) -> Vec<u8> {
+        let mut f = vec![0x0e];
+        put_varint(&mut f, id);
+        put_varint(&mut f, off);
+        put_varint(&mut f, data.len() as u64);
+        f.extend_from_slice(data);
+        f
+    }
+
+    /// A QPACK representation error fails the connection
+    /// (`QPACK_DECOMPRESSION_FAILED`); a decoded but malformed head only
+    /// its stream.
+    #[test]
+    fn qpack_errors_are_scoped() {
+        let deliver = super::super::conn::tests::deliver;
+        let (h3, keys) = established();
+        let mut pn = 0;
+        let flow = Arc::new(Flow::default());
+        let malformed = h3.open(&get(), "a", &flow).expect("open");
+        let mut s = h3.lock();
+        // `:status 200` twice.
+        deliver(&mut s.conn, &keys, &mut pn, &stream_frame(0, &frame(FRAME_HEADERS, &[0, 0, 0xd9, 0xd9])));
+        h3.process(&mut s);
+        assert_eq!(local_close(&s), None, "a stream error");
+        drop(s);
+        assert!(matches!(poll_head(&malformed), Poll::Ready(Err(_))));
+        let undecodable = h3.open(&get(), "a", &flow).expect("open");
+        let mut s = h3.lock();
+        // A dynamic table reference, with capacity 0.
+        deliver(&mut s.conn, &keys, &mut pn, &stream_frame(4, &frame(FRAME_HEADERS, &[0, 0, 0x80])));
+        h3.process(&mut s);
+        assert_eq!(local_close(&s), Some(QPACK_DECOMPRESSION_FAILED));
+        drop(s);
+        assert!(matches!(poll_head(&undecodable), Poll::Ready(Err(_))));
+    }
+
+    fn poll_head(stream: &StreamRef) -> Poll<Result<Block, Failed>> {
+        stream.poll_head(&Context::from_waker(Waker::noop()))
+    }
+
+    /// Once the head is in and until the body is attached, the rest of
+    /// the response stays in QUIC's stream window, not in a buffer here.
+    #[test]
+    fn a_body_waits_in_the_stream_window_until_attached() {
+        let deliver = super::super::conn::tests::deliver;
+        let (h3, keys) = established();
+        let mut pn = 0;
+        let flow = Arc::new(Flow::default());
+        let stream = h3.open(&get(), "a", &flow).expect("open");
+        let mut first = frame(FRAME_HEADERS, &[0, 0, 0xd9]);
+        first.extend(frame(FRAME_DATA, b"abc"));
+        let rest = frame(FRAME_DATA, &[7; 4000]);
+        let mut s = h3.lock();
+        deliver(&mut s.conn, &keys, &mut pn, &stream_at(0, 0, &first));
+        h3.process(&mut s);
+        deliver(&mut s.conn, &keys, &mut pn, &stream_at(0, first.len() as u64, &rest));
+        h3.process(&mut s);
+        H3Conn::check_flows(&mut s);
+        let buffered: usize = s
+            .reqs
+            .values()
+            .map(|r| match &r.sink {
+                Sink::Buffer(v) => v.iter().map(Bytes::len).sum(),
+                _ => 0,
+            })
+            .sum();
+        assert_eq!(buffered, 3, "only what came with the head");
+        drop(s);
+        assert!(matches!(poll_head(&stream), Poll::Ready(Ok(_))));
+        let (tx, mut body) = crate::reactor::BodyStream::pair();
+        stream.attach(&tx, None);
+        let mut s = h3.lock();
+        H3Conn::check_flows(&mut s);
+        drop(s);
+        let mut got = 0;
+        while let Some(Ok(c)) = rt::run(rt::timeout(Duration::from_millis(50), body.next_chunk())).ok().flatten() {
+            got += c.len();
+        }
+        assert_eq!(got, 3 + 4000, "read once attached");
+    }
+
+    /// A push stream is a connection error (`H3_ID_ERROR`): we never send
+    /// `MAX_PUSH_ID` (RFC 9114 §4.6); an unknown stream type is not.
+    #[test]
+    fn push_streams_are_connection_errors() {
+        let (h3, keys) = established();
+        let mut pn = 0;
+        {
+            let mut s = h3.lock();
+            super::super::conn::tests::deliver(&mut s.conn, &keys, &mut pn, &stream_frame(3, &[0x21, 0]));
+            h3.process(&mut s);
+            assert_eq!(local_close(&s), None, "an unknown type is only refused");
+            super::super::conn::tests::deliver(&mut s.conn, &keys, &mut pn, &stream_frame(7, &[STREAM_PUSH as u8, 0]));
+            h3.process(&mut s);
+            assert_eq!(local_close(&s), Some(H3_ID_ERROR));
+        }
+    }
+
+    /// A consumer paused past its idle timeout is not failed on resume:
+    /// the clock stood still while it was paused.
+    #[test]
+    fn idle_clock_restarts_after_a_pause() {
+        use crate::reactor::BodyControl as _;
+        let (h3, _) = established();
+        let flow = Arc::new(Flow::default());
+        let mut req = Prepared {
+            method: http::Method::GET,
+            url: "https://a/".into(),
+            uri: "https://a/".parse().expect("uri"),
+            headers: http::HeaderMap::new(),
+            body: None,
+            redirects: crate::Redirects::default(),
+            timeouts: crate::Timeouts::default().into(),
+            use_cookies: false,
+            decompress: false,
+            h3: true,
+        };
+        req.timeouts.idle = Some(Duration::from_secs(1));
+        let stream = h3.open(&req, "a", &flow).expect("open");
+        let (tx, _body) = crate::reactor::BodyStream::pair();
+        {
+            let mut s = h3.lock();
+            let r = s.reqs.values_mut().next().expect("request");
+            set_head(r, Ok(Block::default()));
+        }
+        stream.attach(&tx, None);
+        let t0 = Instant::now();
+        let mut s = h3.lock();
+        flow.set_paused(true);
+        assert_eq!(H3Conn::check_idle(&mut s, t0), None, "paused: no clock");
+        flow.set_paused(false);
+        let later = t0 + Duration::from_secs(5);
+        assert_eq!(H3Conn::check_idle(&mut s, later), Some(later + Duration::from_secs(1)));
+        // A pause the driver never saw (no poll while it lasted) counts too.
+        flow.set_paused(true);
+        flow.set_paused(false);
+        let much_later = later + Duration::from_secs(5);
+        assert_eq!(
+            H3Conn::check_idle(&mut s, much_later),
+            Some(much_later + Duration::from_secs(1))
+        );
+        assert_eq!(s.reqs.len(), 1, "not failed on resume");
+    }
+
     /// Which requests may go again after a GOAWAY or a reset: never sent;
     /// unanswered and rejected or above the ID. Not the one at it (the
     /// ID may be the last accepted), nor an answered one.
@@ -1293,6 +1532,7 @@ mod tests {
             flow: Arc::default(),
             idle: None,
             seen: Instant::now(),
+            resumes: 0,
         };
         assert!(unprocessed(&req(None, false), None, None), "never sent");
         assert!(unprocessed(&req(Some(8), false), Some(4), None), "above the ID");

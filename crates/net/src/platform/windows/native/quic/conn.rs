@@ -665,6 +665,15 @@ impl Conn {
         self.closed.as_ref().filter(|_| self.state == State::Closed)
     }
 
+    /// The code of the close we started, while closing or closed (tests).
+    #[cfg(test)]
+    pub(crate) fn closing_code(&self) -> Option<u64> {
+        match self.closed {
+            Some(Closed::Local { code, .. }) => Some(code),
+            _ => None,
+        }
+    }
+
     /// Ended or ending: no new streams.
     pub(crate) fn is_closing(&self) -> bool {
         matches!(self.state, State::Closing | State::Closed)
@@ -2304,7 +2313,7 @@ impl Conn {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::fuzz::Rng;
     use super::*;
 
@@ -2331,7 +2340,7 @@ mod tests {
 
     /// A connection past the handshake with fake 1-RTT keys, and the
     /// server's sealing keys for them.
-    fn established() -> (Conn, DirKeys) {
+    pub(in super::super) fn established() -> (Conn, DirKeys) {
         use crate::platform::windows::native::tls::Verify;
         let cred = Arc::new(Credential::new(Verify::Skip).expect("credential"));
         let mut c = Conn::new(cred, "localhost", TEST_LOCAL, Instant::now()).expect("conn");
@@ -2624,7 +2633,7 @@ mod tests {
         assert!(refused > 0, "the cap was exercised");
     }
 
-    fn deliver(c: &mut Conn, keys: &DirKeys, pn: &mut u64, frames: &[u8]) {
+    pub(in super::super) fn deliver(c: &mut Conn, keys: &DirKeys, pn: &mut u64, frames: &[u8]) {
         let mut d = short_packet(keys, *pn, frames);
         *pn += 1;
         c.recv(&mut d, Instant::now());

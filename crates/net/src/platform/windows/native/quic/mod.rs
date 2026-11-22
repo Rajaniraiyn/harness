@@ -288,7 +288,7 @@ mod live {
                 t => return Err(format!("frame {t:#x} before HEADERS")),
             }
         };
-        let block = super::qpack::decode(head, 1 << 16).map_err(|e| e.to_string())?;
+        let block = super::qpack::decode(head, 1 << 16).map_err(|e| crate::NetError::from(e).to_string())?;
         Ok(format!(
             "{:?} {} B, handshake {hs:?}, total {total:?}",
             block.status,

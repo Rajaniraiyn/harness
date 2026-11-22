@@ -15,6 +15,35 @@ fn bad(what: &str) -> NetError {
     NetError::Protocol(format!("QPACK: {what}"))
 }
 
+/// Why a field section was refused, which sets the error's scope.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Refused {
+    /// Not a valid QPACK representation (with a zero-capacity table, any
+    /// dynamic reference too): `QPACK_DECOMPRESSION_FAILED`, a connection
+    /// error (RFC 9204 §2.2.3).
+    Compression(NetError),
+    /// Decoded, but not a valid HTTP message: the stream's
+    /// `H3_MESSAGE_ERROR` (RFC 9114 §4.1.2).
+    Malformed(NetError),
+    /// Over the field section size we announce: the stream's
+    /// `H3_EXCESSIVE_LOAD` (RFC 9114 §4.2.2).
+    TooLarge(NetError),
+}
+
+impl From<NetError> for Refused {
+    fn from(e: NetError) -> Self {
+        Self::Compression(e)
+    }
+}
+
+impl From<Refused> for NetError {
+    fn from(r: Refused) -> Self {
+        match r {
+            Refused::Compression(e) | Refused::Malformed(e) | Refused::TooLarge(e) => e,
+        }
+    }
+}
+
 /// RFC 9204 Appendix A.
 const STATIC: [(&str, &str); 99] = [
     (":authority", ""),
@@ -220,11 +249,11 @@ fn static_entry(index: usize) -> Result<(&'static str, &'static str), NetError> 
 /// (RFC 9114 §4.2.2: names + values + 32 per field, the size our
 /// `SETTINGS_MAX_FIELD_SECTION_SIZE` announces): static references and
 /// Huffman expand, so the encoded bound alone does not cap memory.
-pub(crate) fn decode(b: &[u8], limit: usize) -> Result<Block, NetError> {
+pub(crate) fn decode(b: &[u8], limit: usize) -> Result<Block, Refused> {
     let mut size = 0usize;
     let mut at = 0;
     if integer(b, &mut at, 8)? != 0 {
-        return Err(bad("dynamic table reference (capacity is 0)"));
+        return Err(bad("dynamic table reference (capacity is 0)").into());
     }
     integer(b, &mut at, 7)?; // delta base: meaningless without a table
     let mut block = Block::default();
@@ -233,13 +262,13 @@ pub(crate) fn decode(b: &[u8], limit: usize) -> Result<Block, NetError> {
         let first = b[at];
         let (name, value) = if first & 0x80 != 0 {
             if first & 0x40 == 0 {
-                return Err(bad("dynamic table reference"));
+                return Err(bad("dynamic table reference").into());
             }
             let (n, v) = static_entry(integer(b, &mut at, 6)?)?;
             (Bytes::from_static(n.as_bytes()), Bytes::from_static(v.as_bytes()))
         } else if first & 0x40 != 0 {
             if first & 0x10 == 0 {
-                return Err(bad("dynamic table reference"));
+                return Err(bad("dynamic table reference").into());
             }
             let (n, _) = static_entry(integer(b, &mut at, 4)?)?;
             let v = string(b, &mut at, 7, &mut scratch)?;
@@ -249,13 +278,15 @@ pub(crate) fn decode(b: &[u8], limit: usize) -> Result<Block, NetError> {
             let v = string(b, &mut at, 7, &mut scratch)?;
             (n, v)
         } else {
-            return Err(bad("post-base reference"));
+            return Err(bad("post-base reference").into());
         };
         size += name.len() + value.len() + 32;
         if size > limit {
-            return Err(bad("field section over SETTINGS_MAX_FIELD_SECTION_SIZE"));
+            return Err(Refused::TooLarge(bad("field section over SETTINGS_MAX_FIELD_SECTION_SIZE")));
         }
-        block.add(Name::parse(name), value).map_err(bad)?;
+        block
+            .add(Name::parse(name), value)
+            .map_err(|what| Refused::Malformed(bad(what)))?;
     }
     Ok(block)
 }
@@ -315,14 +346,18 @@ mod tests {
         for _ in 0..1000 {
             indexed(&mut b, 85);
         }
-        assert!(decode(&b, 1 << 12).is_err(), "amplification");
+        assert!(matches!(decode(&b, 1 << 12), Err(Refused::TooLarge(_))), "amplification");
     }
 
     #[test]
     fn rejects_dynamic_references() {
-        assert!(decode(&[1, 0], 1 << 16).is_err(), "required insert count");
-        assert!(decode(&[0, 0, 0x80], 1 << 16).is_err(), "dynamic indexed");
-        assert!(decode(&[0, 0, 0x10], 1 << 16).is_err(), "post-base");
+        let compression = |b: &[u8]| matches!(decode(b, 1 << 16), Err(Refused::Compression(_)));
+        assert!(compression(&[1, 0]), "required insert count");
+        assert!(compression(&[0, 0, 0x80]), "dynamic indexed");
+        assert!(compression(&[0, 0, 0x10]), "post-base");
+        assert!(compression(&[0, 0, 0xff]), "static index past the table");
+        // `:status` twice decodes but is not a valid response head.
+        assert!(matches!(decode(&[0, 0, 0xd9, 0xd9], 1 << 16), Err(Refused::Malformed(_))));
     }
 
     #[test]

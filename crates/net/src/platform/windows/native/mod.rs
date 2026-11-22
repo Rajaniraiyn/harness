@@ -21,7 +21,7 @@ mod ws;
 
 use std::future::{Future, poll_fn};
 use std::pin::{Pin, pin};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
@@ -457,6 +457,8 @@ async fn run(shared: Arc<Shared>, req: Prepared, tx: ChunkSender) {
 #[derive(Debug, Default)]
 pub(super) struct Flow {
     paused: AtomicBool,
+    /// Resumes so far: a driver's idle clock restarts after each.
+    resumes: AtomicU32,
     cancelled: AtomicBool,
     /// The exchange task, re-registered on each of its polls.
     waker: AtomicWaker,
@@ -471,6 +473,7 @@ impl BodyControl for Flow {
     fn set_paused(&self, paused: bool) {
         self.paused.store(paused, Ordering::Release);
         if !paused {
+            self.resumes.fetch_add(1, Ordering::Release);
             self.wake();
         }
     }
