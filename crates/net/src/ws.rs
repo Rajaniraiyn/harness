@@ -18,7 +18,9 @@ pub enum WsMessage {
     Ping(Bytes),
     /// Pong control frame.
     Pong(Bytes),
-    /// Close frame: `(code, reason)`, `None` = no status.
+    /// Close frame: `(code, reason)`, `None` = no status. Received as the
+    /// peer sent it; sent, `None` goes out as 1000 (normal closure): every
+    /// OS close API takes a code.
     Close(Option<(u16, String)>),
 }
 
@@ -94,9 +96,10 @@ pub(crate) fn closed() -> NetError {
     NetError::Protocol("websocket is closed".into())
 }
 
-/// A peer's close status, strictly (RFC 6455 §5.5.1 / §7.4: a code a peer
-/// must not send, or a non-UTF-8 reason, fails the connection). `None` =
-/// no status (an empty close frame).
+/// A peer's close status, strictly (RFC 6455 §5.5 / §5.5.1 / §7.4: a code a
+/// peer must not send, a reason past a control frame's 125-byte payload,
+/// or a non-UTF-8 reason fails the connection), whichever stack parsed
+/// the frame.
 ///
 /// # Errors
 /// [`NetError::Protocol`] for an invalid code or reason.
@@ -106,6 +109,11 @@ pub(crate) fn close_status(code: u16, reason: &[u8]) -> Result<(u16, String), Ne
         return Err(NetError::Protocol(format!(
             "invalid websocket close code {code}"
         )));
+    }
+    if reason.len() > MAX_CLOSE_REASON {
+        return Err(NetError::Protocol(
+            "websocket close reason over 123 bytes".into(),
+        ));
     }
     let reason = std::str::from_utf8(reason)
         .map_err(|_| NetError::Protocol("websocket close reason is not UTF-8".into()))?;
@@ -142,12 +150,15 @@ pub(crate) fn received(msg: WsMessage) -> Result<WsMessage, NetError> {
     }
 }
 
+/// A close reason's room in a control frame (125 bytes, less the code).
+const MAX_CLOSE_REASON: usize = 123;
+
 /// RFC 6455 §7.4 / §5.5: codes a client may send; reason ≤ 123 bytes.
 fn check_close(code: u16, reason: &str) -> Result<(), NetError> {
     if !valid_close_code(code) {
         return Err(NetError::Invalid(format!("websocket close code {code}")));
     }
-    if reason.len() > 123 {
+    if reason.len() > MAX_CLOSE_REASON {
         return Err(NetError::Invalid(
             "websocket close reason over 123 bytes".into(),
         ));
@@ -231,6 +242,10 @@ mod tests {
         assert!(parse_close(&[0x03]).is_err());
         assert!(parse_close(&[0x03, 0xed]).is_err(), "1005 is never sent");
         assert!(parse_close(&[0x03, 0xe8, 0xff]).is_err());
+        let mut long = vec![0x03, 0xe8];
+        long.extend([b'x'; 124]);
+        assert!(parse_close(&long).is_err(), "past a control frame");
+        assert!(parse_close(&long[..125]).is_ok());
         let bad = Bytes::from_static(b"\xff");
         assert!(received(WsMessage::Text(bad.clone())).is_err());
         assert_eq!(
