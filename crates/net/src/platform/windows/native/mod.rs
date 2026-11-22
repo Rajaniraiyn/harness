@@ -114,6 +114,9 @@ pub(super) struct Shared {
     /// a challenge. The role is part of the key, as the logon policy
     /// differs: a proxy's challenge never lets an origin be answered.
     challengers: Mutex<Vec<(Origin, bool, Option<Scheme>)>>,
+    /// Routes selected so far (tests: one per request).
+    #[cfg(test)]
+    selects: std::sync::atomic::AtomicUsize,
 }
 
 impl Native {
@@ -127,6 +130,8 @@ impl Native {
                 quic_cred: OnceLock::new(),
                 h3: Mutex::default(),
                 challengers: Mutex::default(),
+                #[cfg(test)]
+                selects: std::sync::atomic::AtomicUsize::new(0),
             }),
         }
     }
@@ -269,14 +274,21 @@ impl Shared {
         };
         // A plain-http request through a proxy reuses only connections on
         // the hop selected for it (per-URL PAC); others need no lookup.
-        let via = if origin.secure { None } else { self.forward_hop(origin, req).await? };
+        // Selected once: a new connection takes the hop along. HTTPS selects
+        // only to dial.
+        let (via, selected) = if origin.secure {
+            (None, None)
+        } else {
+            let (hop, selected) = self.forward_hop(origin, req).await?;
+            (hop, Some(selected))
+        };
         let mut wait = pool::Wait::new(&self.pool, origin, via.as_ref());
         let open = match cancellable(flow, poll_fn(|cx| wait.poll(best, cx))).await? {
             Lookup::H2(c) => return Ok(Link::H2(c)),
             Lookup::Idle(c) => return Ok(Link::H1(c, true)),
             Lookup::Open(o) => o,
         };
-        let mut conn = outline(self.connect(origin, req, flow, open.offer)).await?;
+        let mut conn = outline(self.connect(origin, req, flow, open.offer, selected.as_ref())).await?;
         conn.lease = Some(open.lease);
         if conn.alpn() == Alpn::H2 {
             let h2 = H2Conn::start(conn);
@@ -1236,6 +1248,51 @@ mod tests {
             decompress: false,
             h3: true,
         }
+    }
+
+    /// A plain-http request through a proxy selects its route once: the
+    /// pool lookup keys by its hop and the new connection takes it along
+    /// (a PAC route would otherwise be resolved twice).
+    #[test]
+    fn a_plain_http_request_selects_its_route_once() {
+        use std::sync::Arc;
+        use std::sync::atomic::Ordering;
+
+        use crate::platform::windows::PlatformClient;
+        let (listener, port) = crate::platform::windows::tests::listen();
+        let proxy: crate::ProxyUrl = format!("http://127.0.0.1:{port}").parse().expect("proxy");
+        let options = crate::ClientOptions {
+            proxy: crate::ProxyOptions::Custom(crate::CustomProxy {
+                http: Some(proxy),
+                https: None,
+                bypass: Vec::new(),
+            }),
+            ..Default::default()
+        };
+        let client = PlatformClient::new(Arc::new(options)).expect("client");
+        let shared = &client.native.shared;
+        let url = "http://example.test/a".to_owned();
+        let req = crate::platform::Prepared {
+            method: http::Method::GET,
+            uri: url.parse().expect("uri"),
+            url,
+            headers: http::HeaderMap::new(),
+            body: None,
+            redirects: crate::Redirects::default(),
+            timeouts: crate::Timeouts::default().into(),
+            use_cookies: false,
+            decompress: false,
+            h3: false,
+        };
+        let origin = super::Origin::require(&req).expect("origin");
+        let flow = super::Flow::default();
+        let link = rt::run(shared.link(&origin, &req, &flow));
+        let _peer = listener.accept().expect("the proxy got the connection");
+        let Ok(super::Link::H1(conn, false)) = link else {
+            panic!("a new connection");
+        };
+        assert_eq!(conn.forward.map(|p| p.port), Some(port), "forwarded via the proxy");
+        assert_eq!(shared.selects.load(Ordering::Relaxed), 1, "one route selection");
     }
 
     /// A request that goes away while an HTTP/3 handshake is in progress

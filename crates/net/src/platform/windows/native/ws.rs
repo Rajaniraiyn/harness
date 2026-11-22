@@ -281,7 +281,7 @@ async fn upgrade(shared: &Arc<Shared>, mut req: Prepared) -> Result<NativeWebSoc
         );
         // The upgrade always runs on a fresh HTTP/1.1 connection.
         let mut conn =
-            super::outline(shared.connect(&origin, &req, &flow, super::Alpn::Http1)).await?;
+            super::outline(shared.connect(&origin, &req, &flow, super::Alpn::Http1, None)).await?;
         let (head, _) = super::outline(send_and_read_head(
             &mut conn,
             &req,

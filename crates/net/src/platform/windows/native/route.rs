@@ -52,8 +52,9 @@ fn hop_origin(server: &[u16]) -> Result<Origin, NetError> {
 }
 
 /// The route selected for a request: one hop (`None`: direct), or the
-/// system's list (tried in order, [`failover`]).
-enum Selected {
+/// system's list (tried in order, [`failover`]). A plain-http request
+/// selects it once, before its pool lookup, and its connect takes it along.
+pub(super) enum Selected {
     Hop(Option<Origin>),
     System(Arc<proxy::Route>),
 }
@@ -62,6 +63,8 @@ impl Shared {
     /// The route `req` to `origin` takes (custom rules, or the system route
     /// from the proxy cache, resolved once per URL there).
     async fn select(&self, origin: &Origin, req: &Prepared) -> Result<Selected, NetError> {
+        #[cfg(test)]
+        self.selects.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(Selected::Hop(match &self.options.proxy {
             _ if is_loopback(&origin.host) => None,
             ProxyOptions::None => None,
@@ -81,12 +84,20 @@ impl Shared {
         }))
     }
 
+    /// A connection along the route: `selected` by the caller (plain http:
+    /// its pool lookup's), or selected here.
     async fn connect_route(
         &self,
         origin: &Origin,
         req: &Prepared,
+        selected: Option<&Selected>,
     ) -> Result<(Socket, Option<Origin>), NetError> {
-        match self.select(origin, req).await? {
+        let selected = match selected {
+            Some(Selected::Hop(p)) => Selected::Hop(p.clone()),
+            Some(Selected::System(r)) => Selected::System(Arc::clone(r)),
+            None => self.select(origin, req).await?,
+        };
+        match selected {
             Selected::Hop(proxy) => connect_hop(origin, proxy).await,
             Selected::System(route) => failover(&self.winhttp.session()?.proxies, &route, origin).await,
         }
@@ -94,27 +105,36 @@ impl Shared {
 
     /// The proxy a plain-http request to `origin` is forwarded through
     /// (`None`: direct), as [`Self::connect`] would pick it first: the pool
-    /// keys reusable connections by it.
-    pub(super) async fn forward_hop(&self, origin: &Origin, req: &Prepared) -> Result<Option<Origin>, NetError> {
-        match self.select(origin, req).await? {
-            Selected::Hop(proxy) => Ok(proxy),
+    /// keys reusable connections by it, and a new connection takes it along
+    /// (one selection per request).
+    pub(super) async fn forward_hop(
+        &self,
+        origin: &Origin,
+        req: &Prepared,
+    ) -> Result<(Option<Origin>, Selected), NetError> {
+        let selected = self.select(origin, req).await?;
+        let hop = match &selected {
+            Selected::Hop(proxy) => proxy.clone(),
             Selected::System(route) => {
-                match self.winhttp.session()?.proxies.pick(&route, 0).map(|i| route.hop(i)) {
-                    Some(Hop::Proxy(server)) => hop_origin(server).map(Some),
-                    Some(Hop::Direct) | None => Ok(None),
+                match self.winhttp.session()?.proxies.pick(route, 0).map(|i| route.hop(i)) {
+                    Some(Hop::Proxy(server)) => Some(hop_origin(server)?),
+                    Some(Hop::Direct) | None => None,
                 }
             }
-        }
+        };
+        Ok((hop, selected))
     }
 
-    /// A new connection to `origin` (through its route), within the connect
-    /// timeout: TCP, any proxy tunnel, then TLS offering `offer`.
+    /// A new connection to `origin` (through its route: `picked`, the hop
+    /// the caller selected, or selected here), within the connect timeout:
+    /// TCP, any proxy tunnel, then TLS offering `offer`.
     pub(super) async fn connect(
         &self,
         origin: &Origin,
         req: &Prepared,
         flow: &Flow,
         offer: Alpn,
+        selected: Option<&Selected>,
     ) -> Result<Conn, NetError> {
         // A zero budget is spent before anything starts: fail at once, not
         // only if the connect happens not to finish on its first poll (the
@@ -123,7 +143,7 @@ impl Shared {
             return Err(NetError::timeout(TimeoutPhase::Connect));
         }
         let connect = async {
-            let (sock, proxy) = self.connect_route(origin, req).await?;
+            let (sock, proxy) = self.connect_route(origin, req, selected).await?;
             if self.options.network_qos == qos::Qos::Background {
                 sock.yield_link();
             }
