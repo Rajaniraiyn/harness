@@ -1022,7 +1022,8 @@ fn query_headers_ex(request: Hinternet) -> Option<Result<HeaderMap, NetError>> {
             ERROR_INSUFFICIENT_BUFFER if heap.len() * size_of::<usize>() < len as usize => {
                 heap = vec![MaybeUninit::uninit(); (len as usize).div_ceil(size_of::<usize>())];
             }
-            // E.g. builds that export the function but lack EX_ALL_HEADERS.
+            // E.g. builds that export the function but lack EX_ALL_HEADERS;
+            // a real failure of the request surfaces from the classic query.
             _ => return None,
         }
     }
@@ -1031,7 +1032,7 @@ fn query_headers_ex(request: Hinternet) -> Option<Result<HeaderMap, NetError>> {
 fn query_headers_raw(request: Hinternet) -> Result<HeaderMap, NetError> {
     let mut len = 0u32;
     // SAFETY: size probe with a NULL buffer.
-    unsafe {
+    let probe = unsafe {
         wh::WinHttpQueryHeaders(
             request,
             wh::WINHTTP_QUERY_RAW_HEADERS_CRLF,
@@ -1041,6 +1042,14 @@ fn query_headers_raw(request: Hinternet) -> Result<HeaderMap, NetError> {
             ptr::null_mut(),
         )
     };
+    // The probe fails with the size it needs; any other failure is the
+    // request's error, never an empty head.
+    if probe == FALSE {
+        let code = last_code();
+        if code != ERROR_INSUFFICIENT_BUFFER {
+            return Err(map_error("WinHttpQueryHeaders", code));
+        }
+    }
     if len == 0 {
         return Ok(HeaderMap::new());
     }
