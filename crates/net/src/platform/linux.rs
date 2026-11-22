@@ -795,6 +795,12 @@ impl Drop for SList {
 
 // —— Reactor plumbing ————————————————————————————————————————————————
 
+/// A `CURLMcode` that is a failure (`CURLM_CALL_MULTI_PERFORM`, -1, is not:
+/// curl ≥ 7.20 never returns it, and it only asked for another call).
+fn multi_failed(rc: c_int) -> bool {
+    rc > 0
+}
+
 static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
 
 #[derive(Clone, Copy)]
@@ -1584,12 +1590,25 @@ struct Reactor {
     closing: bool,
 }
 
+/// Commands one turn applies before it serves I/O: a burst of starts or
+/// sends cannot hold back ready transfers (the rest go next turn, which
+/// then does not wait in `curl_multi_poll`).
+const COMMANDS_PER_TURN: usize = 64;
+
 impl Reactor {
     fn run(mut self, rx: &Receiver<Cmd>) {
         // One turn is one OS callback: the wakes of every transfer it serves
         // are queued in batches, and a panic in it ends the reactor (live
         // transfers then fail through their dropped senders).
-        while rt::os_callback(|| self.turn(rx)).is_some() && !self.finished() {
+        loop {
+            let backlog = match rt::os_callback(|| self.turn(rx)) {
+                None => return,
+                Some(Err(rc)) => return self.fail_all("curl_multi_perform", rc),
+                Some(Ok(backlog)) => backlog,
+            };
+            if self.finished() {
+                return;
+            }
             self.fds.clear();
             for ws in self.ws.values() {
                 // A failed socket may still flush its close (`want` is
@@ -1607,31 +1626,66 @@ impl Reactor {
             let mut n = 0;
             // SAFETY: `fds` valid for its length. curl shortens the wait to its
             // own next timeout; senders interrupt it with curl_multi_wakeup.
-            let _ = unsafe {
+            let rc = unsafe {
                 (self.api.poll)(
                     self.multi,
                     self.fds.as_mut_ptr(),
                     self.fds.len() as c_uint,
-                    c_int::MAX,
+                    if backlog { 0 } else { c_int::MAX },
                     &raw mut n,
                 )
             };
+            if multi_failed(rc) {
+                return self.fail_all("curl_multi_poll", rc);
+            }
         }
     }
 
-    /// Commands, then everything curl has ready.
-    fn turn(&mut self, rx: &Receiver<Cmd>) {
-        while let Ok(cmd) = rx.try_recv() {
+    /// Commands (at most [`COMMANDS_PER_TURN`]: `true` = more are waiting),
+    /// then everything curl has ready; `Err` = the multi failed.
+    fn turn(&mut self, rx: &Receiver<Cmd>) -> Result<bool, c_int> {
+        let mut backlog = true;
+        for _ in 0..COMMANDS_PER_TURN {
+            let Ok(cmd) = rx.try_recv() else {
+                backlog = false;
+                break;
+            };
             self.command(cmd);
         }
         if self.finished() {
-            return;
+            return Ok(false);
         }
         let mut running = 0;
         // SAFETY: multi owned by this thread.
-        let _ = unsafe { (self.api.multi_perform)(self.multi, &raw mut running) };
+        let rc = unsafe { (self.api.multi_perform)(self.multi, &raw mut running) };
+        if multi_failed(rc) {
+            return Err(rc);
+        }
         self.drain_done();
         self.service_ws();
+        Ok(backlog)
+    }
+
+    /// The multi itself failed (`api` returned `rc`): its state is no longer
+    /// to be trusted, so every transfer and socket fails with that error,
+    /// once, and the reactor ends (dropping it frees the handles); the
+    /// client's next request starts a fresh one. Retrying would spin on a
+    /// persistent failure and strand what is in flight.
+    #[cold]
+    fn fail_all(&mut self, api: &'static str, rc: c_int) {
+        // First: a consumer that retries at once already gets a new reactor.
+        *self.handle.wake() = None;
+        let err = NetError::backend("libcurl", rc.into(), format!("{api} failed"));
+        for tb in self.http.values_mut() {
+            // SAFETY: reactor thread, outside curl callbacks.
+            unsafe { tb.get() }.tx.fail(err.clone());
+        }
+        for ws in self.ws.values_mut() {
+            match &mut ws.state {
+                WsState::Open(o) => o.kill(err.clone()),
+                WsState::Connecting { reply, .. } => reply.complete(Err(err.clone())),
+            }
+        }
     }
 
     #[inline]
@@ -1644,17 +1698,26 @@ impl Reactor {
             Cmd::Shutdown => self.closing = true,
             Cmd::Start(tb) => self.add(tb),
             Cmd::Flow(id) => {
-                if let Some(tb) = self.http.get_mut(&id) {
-                    // SAFETY: outside curl callbacks; reference dropped before easy_pause.
-                    let t = unsafe { tb.get() };
-                    if t.intake != Intake::Open
-                        && !t.tx.is_paused()
-                        && std::mem::replace(&mut t.intake, Intake::Open) == Intake::Paused
-                    {
-                        let easy = t.easy.raw();
-                        // SAFETY: may re-enter write_cb, which takes its own reference.
-                        let _ = unsafe { (self.api.easy_pause)(easy, CURLPAUSE_CONT) };
-                    }
+                let Some(tb) = self.http.get_mut(&id) else {
+                    return;
+                };
+                // SAFETY: outside curl callbacks; reference dropped before easy_pause.
+                let t = unsafe { tb.get() };
+                if t.intake == Intake::Open
+                    || t.tx.is_paused()
+                    || std::mem::replace(&mut t.intake, Intake::Open) != Intake::Paused
+                {
+                    return;
+                }
+                let easy = t.easy.raw();
+                // SAFETY: may re-enter write_cb, which takes its own reference.
+                let rc = unsafe { (self.api.easy_pause)(easy, CURLPAUSE_CONT) };
+                // A transfer that cannot resume would stall for good: it ends.
+                if rc != CURLE_OK
+                    && let Some(tb) = self.http.remove(&id)
+                {
+                    self.remove(easy);
+                    let _ = tb.into_inner().finish(rc);
                 }
             }
             Cmd::Cancel(id) => {
@@ -1932,17 +1995,23 @@ impl PlatformClient {
 
     fn handle(&self) -> Result<Arc<Handle>, NetError> {
         let mut slot = crate::util::lock(&self.runtime);
-        if let Some(rt) = slot.as_ref() {
+        // A reactor ends early only when its multi failed (it stopped its
+        // wakeups first): start another.
+        if let Some(rt) = slot.as_ref()
+            && rt.handle.wake().is_some()
+        {
             return Ok(Arc::clone(&rt.handle));
         }
-        let rt = self.spawn_reactor()?;
+        if let Some(t) = slot.take().and_then(|mut rt| rt.thread.take()) {
+            let _ = t.join();
+        }
+        let rt = self.spawn_reactor(curl()?)?;
         let handle = Arc::clone(&rt.handle);
         *slot = Some(rt);
         Ok(handle)
     }
 
-    fn spawn_reactor(&self) -> Result<Runtime, NetError> {
-        let api = curl()?;
+    fn spawn_reactor(&self, api: &'static Api) -> Result<Runtime, NetError> {
         // SAFETY: plain constructor.
         let multi = NonNull::new(unsafe { (api.multi_init)() })
             .ok_or_else(|| NetError::io("curl_multi_init failed"))?;
@@ -2401,6 +2470,61 @@ mod tests {
             std::task::Poll::Ready(h) => Some(h),
             std::task::Poll::Pending => None,
         }
+    }
+
+    /// A failing multi fails what is in flight with its error, once, instead
+    /// of spinning on it or stranding the transfer; the client's next
+    /// request runs on a fresh reactor.
+    #[test]
+    fn a_failed_multi_ends_the_reactor_not_the_client() {
+        unsafe extern "C" fn broken(
+            _: RawMulti,
+            _: *mut WaitFd,
+            _: c_uint,
+            _: c_int,
+            _: *mut c_int,
+        ) -> c_int {
+            4 // CURLM_INTERNAL_ERROR
+        }
+        let Ok(real) = curl() else {
+            return; // no libcurl here
+        };
+        // The loaded library again (a second reference, no second global
+        // init: below 7.84 that is not thread-safe beside running tests).
+        // SAFETY: as in `load_curl`.
+        let syms = unsafe { Container::<Syms>::load("libcurl.so.4") }
+            .or_else(|_| unsafe { Container::<Syms>::load("libcurl-gnutls.so.4") })
+            .expect("libcurl loaded once already");
+        let api: &'static Api = Box::leak(Box::new(Api {
+            version_num: real.version_num,
+            features: real.features,
+            poll: broken,
+            wakeup: real.wakeup,
+            syms,
+        }));
+        let client = PlatformClient::new(Arc::new(ClientOptions::default())).unwrap();
+        // Accepts and never answers: only the failure can end the request.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        *crate::util::lock(&client.runtime) = Some(client.spawn_reactor(api).unwrap());
+        let (tx, mut body) = crate::reactor::BodyStream::pair();
+        client.start(get(&url), tx).unwrap();
+        let head = rt::run(std::future::poll_fn(|cx| body.poll_head(cx)));
+        assert!(
+            matches!(
+                head,
+                Err(NetError::Backend {
+                    domain: "libcurl",
+                    code: 4,
+                    ..
+                })
+            ),
+            "{head:?}"
+        );
+        drop(body);
+        let fresh = client.handle().unwrap();
+        assert!(fresh.wake().is_some(), "a live reactor again");
+        drop(listener);
     }
 
     #[test]
