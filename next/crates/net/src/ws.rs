@@ -23,7 +23,7 @@ use std::{
         Arc, Mutex, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
-    task::{Context, Poll, Waker, ready},
+    task::{Context, Poll, ready},
 };
 
 use crate::{BoxFuture, BoxStream, Bytes, Error, Kind, Text};
@@ -111,8 +111,11 @@ impl WebSocket {
     /// Builds a WebSocket from a stream of incoming messages and a function that sends one.
     ///
     /// For [`Transport`](crate::Transport) implementations that are not a native socket:
-    /// test doubles, recorders, tunnels. `send` starts one send and returns its future;
-    /// [`WebSocket::send`] awaits it. The socket applies the 16 MiB receive cap and sends the
+    /// test doubles, recorders, tunnels. **Calling `send` starts the transmission** (the OS
+    /// lanes call `WinHttpWebSocketSend`, `curl_ws_send` or the URLSession task's send at
+    /// call time); the future it returns only reports completion, and dropping it never
+    /// un-sends. [`WebSocket::send`] awaits it, and the drop-time close is a call whose future
+    /// is dropped. The socket applies the 16 MiB receive cap and sends the
     /// 1009 and 1001 closes itself, through `send`. The OS socket is whatever `incoming` and
     /// `send` own: closed when the socket (or both halves) are dropped.
     pub fn new(
@@ -141,8 +144,8 @@ impl WebSocket {
 
     /// Sends one message; completes when the OS has accepted it.
     ///
-    /// The returned future is `Send`. Dropping it before completion may leave the message
-    /// unsent, never partially framed.
+    /// The returned future is `Send`. The send starts when this is called; the future only
+    /// reports completion, and dropping it never un-sends (never partially framed either).
     ///
     /// # Errors
     ///
@@ -175,7 +178,8 @@ impl fmt::Debug for Sender {
 impl Sender {
     /// Sends one message; completes when the OS has accepted it.
     ///
-    /// The returned future is `Send`.
+    /// The returned future is `Send`. The send starts when this is called; the future only
+    /// reports completion.
     ///
     /// # Errors
     ///
@@ -186,12 +190,11 @@ impl Sender {
 }
 
 impl Drop for Sender {
-    /// Sends a 1001 close unless a close already went out or came in. The send is started
-    /// and polled once: a transport accepts a close without waiting for the peer.
+    /// Sends a 1001 close unless a close already went out or came in. Starting a send is
+    /// what transmits (see [`WebSocket::new`]), so the future is dropped unawaited.
     fn drop(&mut self) {
         if !self.lane.closed.load(Ordering::Acquire) {
-            let mut close = self.lane.start(Message::close(GOING_AWAY));
-            let _ = close.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+            drop(self.lane.start(Message::close(GOING_AWAY)));
         }
     }
 }
