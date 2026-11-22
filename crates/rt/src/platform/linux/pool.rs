@@ -118,12 +118,10 @@ impl Threads {
                 }
                 Self::work(&worker);
             });
-        if let Err(e) = spawned {
-            // With no worker at all the queued task could never run.
-            assert!(
-                lane.state.unclaim() > 0,
-                "rt: failed to spawn worker thread: {e}"
-            );
+        if spawned.is_err() {
+            // The same outcome whether this runs on the caller or on the
+            // epoll thread (a `launch`): never a panic left in a queue.
+            lane.state.unstart();
         }
     }
 

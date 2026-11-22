@@ -221,14 +221,20 @@ impl LaneState {
         self.lock().blocked -= 1;
     }
 
-    /// Undo the claim of a consumer that failed to start; returns the
-    /// consumers still live.
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    pub(crate) fn unclaim(&self) -> usize {
-        let mut q = self.lock();
-        q.starting -= 1;
-        q.live -= 1;
-        q.live
+    /// A consumer [`Submit::submit`] was counted for could not start (the OS
+    /// refused a thread): undo its claim. If that leaves no consumer to drain
+    /// the queue (none live but those blocked inside a task), the backlog is
+    /// cancelled as a closed lane's would be, instead of waiting for a push
+    /// that may never come. The lane stays open: the next push asks again.
+    #[cfg(any(target_os = "linux", target_os = "android", test))]
+    pub(crate) fn unstart(&self) {
+        let stranded = {
+            let mut q = self.lock();
+            q.starting -= 1;
+            q.live -= 1;
+            (q.live == q.blocked).then(|| std::mem::take(&mut q.tasks))
+        };
+        drop(stranded); // cancel outside the lock: task drops may re-enter `push`
     }
 
     /// A submitted consumer reaches the queue (once per [`Submit::submit`]).
@@ -487,6 +493,43 @@ mod tests {
             crate::run(spawn(&inner, async { 7 }))
         }));
         assert_eq!(v, 7, "the nested task ran while its parent blocked");
+    }
+
+    /// A lane whose consumers fail to start while `refuse` is set.
+    #[derive(Debug)]
+    struct Flaky(LaneState, std::sync::atomic::AtomicBool);
+
+    impl Submit for Flaky {
+        fn state(&self) -> &LaneState {
+            &self.0
+        }
+
+        fn submit(self: &Arc<Self>) {
+            if self.1.load(Ordering::SeqCst) {
+                self.0.unstart();
+            } else {
+                let lane = Arc::clone(self);
+                thread::spawn(move || LaneState::drain(lane));
+            }
+        }
+    }
+
+    /// A consumer that cannot start, with none left to drain, cancels the
+    /// backlog instead of stranding it; the next push starts one again.
+    #[test]
+    fn a_failed_start_with_no_consumer_cancels_the_backlog() {
+        let lane = Arc::new(Flaky(
+            LaneState::new(Kind::Async, 1),
+            std::sync::atomic::AtomicBool::new(true),
+        ));
+        let h = spawn(&lane, async { 1 });
+        assert!(h.is_finished(), "cancelled, not stranded");
+        {
+            let q = lane.state().lock();
+            assert_eq!((q.starting, q.live, q.tasks.len()), (0, 0, 0), "balanced");
+        }
+        lane.1.store(false, Ordering::SeqCst);
+        assert_eq!(crate::run(spawn(&lane, async { 2 })), 2, "started again");
     }
 
     #[test]
