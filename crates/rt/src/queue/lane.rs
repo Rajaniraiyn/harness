@@ -359,6 +359,10 @@ impl LaneState {
             if timed_out && q.tasks.is_empty() {
                 break;
             }
+            // Time the next batch from now: the park is not task cost, and
+            // a stale mark would make the queue look abandoned. The queue's
+            // cheap/heavy verdict still sizes that first batch.
+            pace = Pace::new();
         }
         live.retire(&mut q);
     }
@@ -400,9 +404,9 @@ mod tests {
         }
     }
 
-    /// Thread consumers that park with a short idle timeout.
+    /// Thread consumers that park, for at most their idle timeout.
     #[derive(Debug)]
-    struct Threads(LaneState, Condvar);
+    struct Threads(LaneState, Condvar, Duration);
 
     impl Submit for Threads {
         const YIELD_AFTER: Option<Duration> = None;
@@ -415,10 +419,7 @@ mod tests {
             let lane = Arc::clone(self);
             thread::spawn(move || {
                 LaneState::run_thread(&lane, |q| {
-                    let (q, t) = lane
-                        .1
-                        .wait_timeout(q, Duration::from_millis(1))
-                        .expect("wait");
+                    let (q, t) = lane.1.wait_timeout(q, lane.2).expect("wait");
                     (q, t.timed_out())
                 });
             });
@@ -437,6 +438,7 @@ mod tests {
         Arc::new(Threads(
             LaneState::new(Kind::Async, parallel),
             Condvar::new(),
+            Duration::from_millis(1),
         ))
     }
 
@@ -515,6 +517,59 @@ mod tests {
             .collect();
         hs.into_iter().for_each(crate::run);
         assert!(lane.state().lock().tasks.is_empty(), "drained");
+    }
+
+    /// A lane whose consumer the test runs itself.
+    #[derive(Debug)]
+    struct Manual(LaneState);
+
+    impl Submit for Manual {
+        const YIELD_AFTER: Option<Duration> = None;
+
+        fn state(&self) -> &LaneState {
+            &self.0
+        }
+
+        fn submit(self: &Arc<Self>) {}
+    }
+
+    /// A thread consumer that parked takes its next batch as of its wake:
+    /// the park is neither task cost nor a sign of a stalled drainer (a
+    /// batch marked as taken before the park would make producers start
+    /// consumers they do not need).
+    #[test]
+    #[cfg_attr(miri, ignore = "timing")]
+    fn a_park_is_not_counted_as_task_cost() {
+        const IDLE: Duration = Duration::from_millis(30);
+        let lane = Arc::new(Manual(LaneState::new(Kind::Async, 1)));
+        let seen = Arc::new(Mutex::new(None::<Duration>));
+        let task = |record: bool| {
+            let (own, seen) = (Arc::clone(&lane), Arc::clone(&seen));
+            let job = async move {
+                if record {
+                    let took = own.0.lock().tasks.took.expect("a batch was taken");
+                    *seen.lock().expect("seen") = Some(took.elapsed());
+                }
+            };
+            task::new(job, Sched(Arc::clone(&lane))).0
+        };
+        LaneState::push(&lane, Origin::Spawned, [task(false)]);
+        let mut waits = 0;
+        LaneState::run_thread(&lane, |q| {
+            waits += 1;
+            drop(q);
+            if waits == 1 {
+                // Idle for a while; then a task arrives and unparks us.
+                thread::sleep(IDLE);
+                LaneState::push(&lane, Origin::Spawned, [task(true)]);
+            }
+            (lane.0.lock(), waits > 1)
+        });
+        let since = seen.lock().expect("seen").expect("the task ran");
+        assert!(
+            since < IDLE,
+            "the batch was dated before the park: {since:?}"
+        );
     }
 
     /// A consumer blocked inside a task gets a stand-in past the cap.
