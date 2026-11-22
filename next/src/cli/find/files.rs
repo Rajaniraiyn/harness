@@ -1,25 +1,57 @@
-//! Immutable listings of a git index, and the fuzzy search over them.
+//! Immutable Git index listings and per-caller search state.
 
-use crate::cli::find::{Error, Stamp};
-use std::num::NonZeroUsize;
+use std::{
+    cmp::Reverse,
+    num::NonZeroUsize,
+    ops::Range,
+    sync::{Arc, Weak},
+    time::{Duration, Instant},
+};
+
+use super::{Error, Stamp, git, score};
+
+const RECENT_FOR: Duration = Duration::from_secs(5);
+const RECENT_MAX: usize = 32;
+const BOOST_MAX: usize = 32;
+const BONUS_BOOST: i32 = 48;
+const RESCORE_PER_HIT: usize = 8;
+// At most 4096 raw bytes, each expanding up to three display bytes.
+// Each display byte can cost at most three points.
+const SCORE_OFFSET: i32 = 3 * 3 * git::MAX_PATH as i32;
 
 /// Immutable snapshot of one index's candidates (files and their folders).
-///
-/// Never mutated after construction; share as `Arc<Files>`. The fields are placeholders until U12.
 #[derive(Debug)]
 pub(crate) struct Files {
-    /// Placeholder path arena. U12 replaces it with the entry table.
-    #[expect(dead_code, reason = "Phase 0 placeholder; U12 replaces the path arena")]
-    paths: Box<[u8]>,
+    paths: String,
+    entries: Vec<Candidate>,
+    masks: Vec<u32>,
+    raw: Vec<u8>,
+    // Raw bytes are kept separately only for paths requiring lossy conversion.
+    exceptions: Vec<(u32, Range<u32>)>,
     stamp: Option<Stamp>,
+    generation: Arc<()>,
 }
 
-/// One candidate in a [`Files`] listing.
+#[derive(Clone, Copy, Debug)]
+struct Candidate {
+    start: u32,
+    len: u16,
+    base: u16,
+}
+
+impl Candidate {
+    fn path(self, paths: &str) -> &str {
+        let start = self.start as usize;
+        &paths[start..start + usize::from(self.len)]
+    }
+}
+
+/// One candidate in a [Files] listing.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Entry<'a> {
-    /// The index's exact path bytes: the entry's identity, which may be non-UTF-8.
+    /// Exact index path bytes (a prefix for a folder), which may be non-UTF-8.
     pub(crate) raw: &'a [u8],
-    /// The display form of `raw` (lossy for non-UTF-8 paths).
+    /// Display form of the path, with invalid UTF-8 replaced by U+FFFD.
     pub(crate) path: &'a str,
     /// Whether the candidate is a folder derived from file paths.
     pub(crate) is_dir: bool,
@@ -30,95 +62,670 @@ pub(crate) struct Entry<'a> {
 pub(crate) struct Hit<'a> {
     /// The matched candidate.
     pub(crate) entry: Entry<'a>,
-    /// Higher is better; ties are broken deterministically.
+    /// Higher is better; empty-query hits have score zero.
     pub(crate) score: u32,
-    /// Positions in `entry.path` that matched the query, ascending, for highlighting.
+    /// Matched character indices in the display path, in ascending order.
     pub(crate) marks: &'a [u32],
 }
 
-/// Per-caller search state: the query cache (32 queries, reused for 5 s) and the boosted paths.
-///
-/// Not shared between callers. Fields are placeholders until U12.
+#[derive(Debug)]
+struct Recent {
+    query: String,
+    limit: usize,
+    top: Vec<Rank>,
+    when: Instant,
+}
+
+type Rank = (i32, u32);
+
+/// Per-caller query cache (32 queries for 5 seconds), scoring buffers and boosts.
 #[derive(Debug, Default)]
-pub(crate) struct Scratch {}
+pub(crate) struct Scratch {
+    generation: Weak<()>,
+    last: String,
+    matched: Vec<u32>,
+    pool: Vec<Rank>,
+    top: Vec<Rank>,
+    recent: Vec<Recent>,
+    scorer: score::Scratch,
+    bytes: Vec<usize>,
+    marks: Vec<u32>,
+    mark_ends: Vec<usize>,
+    boosted: Vec<String>,
+    boosts: Option<Vec<(u32, i32)>>,
+}
 
 impl Files {
-    /// The stamp recorded when this listing was loaded (compare with
-    /// [`Repo::stamp`](crate::cli::find::Repo::stamp)); `None` for [`Files::parse`]d bytes.
+    /// The loaded index stamp, or `None` for bytes passed to [`Self::parse`].
     pub(crate) fn stamp(&self) -> Option<Stamp> {
         self.stamp
     }
 
-    /// Parses git index bytes (versions 2–4) into a listing.
+    /// Parses a Git v2–v4 index into an immutable listing.
     ///
-    /// Expansion is bounded against hostile input (path prefixes, offsets), so a small index
-    /// cannot force unbounded allocation.
+    /// Tries SHA-1 framing first and SHA-256 framing second. Repository loads
+    /// use the configured width directly. Validation covers structure and
+    /// trailer length. The checksum itself is unchecked.
     ///
     /// # Errors
     ///
-    /// [`Error::Corrupt`] for malformed bytes; [`Error::Unsupported`] for a version outside 2–4.
-    ///
-    /// # Panics
-    ///
-    /// Panics until U12 implements it.
+    /// [`Error::Corrupt`] for malformed bytes or excessive path expansion.
+    /// [`Error::Unsupported`] for an unsupported version or required extension.
     pub(crate) fn parse(index: &[u8]) -> Result<Files, Error> {
-        todo!("U12: parse index v2-v4 with the hostile-expansion bound")
+        let paths = match git::decode(index, 20) {
+            Ok(paths) => paths,
+            Err(first) => git::decode(index, 32).or(Err(first))?,
+        };
+        Self::from_paths(paths, None)
+    }
+
+    /// Builds a listing using the repository's configured hash width.
+    pub(super) fn from_index(index: &[u8], hash_len: usize, stamp: Stamp) -> Result<Self, Error> {
+        Self::from_paths(git::decode(index, hash_len)?, Some(stamp))
+    }
+
+    fn from_paths(paths: Vec<u8>, stamp: Option<Stamp>) -> Result<Self, Error> {
+        let mut files = Self {
+            paths: String::new(),
+            entries: Vec::new(),
+            masks: Vec::new(),
+            raw: Vec::new(),
+            exceptions: Vec::new(),
+            stamp,
+            generation: Arc::new(()),
+        };
+        match String::from_utf8(paths) {
+            Ok(paths) => {
+                let mut start = 0;
+                let mut previous = &[][..];
+                for path in paths.split_terminator('\0') {
+                    files.index_path(start, path, path.as_bytes(), previous, None);
+                    start += path.len() + 1;
+                    previous = path.as_bytes();
+                }
+                files.paths = paths;
+            }
+            Err(error) => {
+                let bytes = error.into_bytes();
+                let mut previous = &[][..];
+                for raw in bytes.split(|&b| b == 0).filter(|raw| !raw.is_empty()) {
+                    let path = String::from_utf8_lossy(raw);
+                    let start = files.paths.len();
+                    if u32::try_from(start + path.len() + 1).is_err() {
+                        return Err(Error::Corrupt("index display path expansion"));
+                    }
+                    let raw_start = (path.as_bytes() != raw).then(|| {
+                        let start = files.raw.len() as u32;
+                        files.raw.extend_from_slice(raw);
+                        start
+                    });
+                    files.index_path(start, &path, raw, previous, raw_start);
+                    files.paths.push_str(&path);
+                    files.paths.push('\0');
+                    previous = raw;
+                }
+            }
+        }
+        files.paths.shrink_to_fit();
+        files.entries.shrink_to_fit();
+        files.masks.shrink_to_fit();
+        files.raw.shrink_to_fit();
+        files.exceptions.shrink_to_fit();
+        Ok(files)
+    }
+
+    fn index_path(
+        &mut self,
+        start: usize,
+        path: &str,
+        raw: &[u8],
+        previous: &[u8],
+        raw_start: Option<u32>,
+    ) {
+        let shared = raw.iter().zip(previous).take_while(|(a, b)| a == b).count();
+        let mut base = 0;
+        let mut mask = 0;
+        for (end, raw_end) in
+            memchr::memchr_iter(b'/', path.as_bytes()).zip(memchr::memchr_iter(b'/', raw))
+        {
+            mask |= score::mask(&path.as_bytes()[base..=end]);
+            if raw_end >= shared {
+                let raw = raw_start.map(|start| start..start + raw_end as u32 + 1);
+                self.push(start, end + 1, base, mask, raw);
+            }
+            base = end + 1;
+        }
+        mask |= score::mask(&path.as_bytes()[base..]);
+        let raw = raw_start.map(|start| start..start + raw.len() as u32);
+        self.push(start, path.len(), base, mask, raw);
+    }
+
+    fn push(&mut self, start: usize, len: usize, base: usize, mask: u32, raw: Option<Range<u32>>) {
+        if let Some(raw) = raw {
+            self.exceptions.push((self.entries.len() as u32, raw));
+        }
+        self.entries.push(Candidate {
+            start: start as u32,
+            len: len as u16,
+            base: base as u16,
+        });
+        self.masks.push(mask);
     }
 
     /// The number of candidates, files and folders together.
-    ///
-    /// # Panics
-    ///
-    /// Panics until U12 implements it.
     pub(crate) fn len(&self) -> usize {
-        todo!("U12: entry count")
+        self.entries.len()
     }
 
     /// Whether the listing has no candidates.
-    ///
-    /// # Panics
-    ///
-    /// Panics until U12 implements it.
     pub(crate) fn is_empty(&self) -> bool {
-        todo!("U12: empty check")
+        self.entries.is_empty()
     }
 
-    /// Iterates every candidate, files and folders alike.
-    ///
-    /// # Panics
-    ///
-    /// Panics until U12 implements it.
-    #[expect(clippy::unused_self, reason = "Phase 0 stub (U12)")]
+    /// Iterates all candidates in raw path order.
     pub(crate) fn iter(&self) -> impl ExactSizeIterator<Item = Entry<'_>> + '_ {
-        todo!("U12: iterate candidates") as std::iter::Empty<Entry<'_>>
+        (0..self.len()).map(|id| self.entry(id as u32))
     }
 
-    /// Fuzzy-searches the candidates, returning at most `limit` hits, best first.
+    fn entry(&self, id: u32) -> Entry<'_> {
+        let path = self.entries[id as usize].path(&self.paths);
+        let raw = self
+            .exceptions
+            .binary_search_by_key(&id, |(id, _)| *id)
+            .map_or(path.as_bytes(), |i| {
+                let range = &self.exceptions[i].1;
+                &self.raw[range.start as usize..range.end as usize]
+            });
+        Entry {
+            raw,
+            path,
+            is_dir: path.ends_with('/'),
+        }
+    }
+
+    /// Fuzzy-searches display paths, returning at most the limit, best first.
     ///
-    /// Smart-case subsequence matching with the fzf-v2 scorer. Results and the query cache live
-    /// in `scratch`, so a longer query rescans only the previous matches.
-    ///
-    /// # Panics
-    ///
-    /// Panics until U12 implements it.
-    #[expect(clippy::unused_self, reason = "Phase 0 stub (U12)")]
+    /// Uses smart-case fzf-v2 scoring and reuses matches when a query grows.
+    /// An empty query lists top-level entries. A trailing slash browses that folder.
     pub(crate) fn search<'a>(
         &'a self,
         query: &str,
         limit: NonZeroUsize,
         scratch: &'a mut Scratch,
     ) -> impl Iterator<Item = Hit<'a>> + use<'a> {
-        todo!("U12: fuzzy search with scratch cache") as std::iter::Empty<Hit<'a>>
+        if !std::ptr::eq(scratch.generation.as_ptr(), Arc::as_ptr(&self.generation)) {
+            scratch.generation = Arc::downgrade(&self.generation);
+            scratch.recent.clear();
+            scratch.last.clear();
+            scratch.matched.clear();
+            scratch.boosts = None;
+        }
+        let precise = score::Query::new(query);
+        scratch.rank(self, query, &precise, limit.get(), Instant::now());
+        scratch.marks.clear();
+        scratch.mark_ends.clear();
+        scratch.mark_ends.push(0);
+        for &(_, id) in &scratch.top {
+            let candidate = self.entries[id as usize];
+            let path = candidate.path(&self.paths);
+            scratch.bytes.clear();
+            precise.score(
+                path,
+                usize::from(candidate.base),
+                self.masks[id as usize],
+                &mut scratch.scorer,
+                Some(&mut scratch.bytes),
+            );
+            let mut chars = path.char_indices().enumerate();
+            for &byte in &scratch.bytes {
+                if let Some((index, _)) = chars.find(|(_, (offset, _))| *offset == byte) {
+                    scratch.marks.push(index as u32);
+                }
+            }
+            scratch.mark_ends.push(scratch.marks.len());
+        }
+        scratch
+            .top
+            .iter()
+            .zip(scratch.mark_ends.windows(2))
+            .map(|(&(score, id), marks)| Hit {
+                entry: self.entry(id),
+                score: score as u32,
+                marks: &scratch.marks[marks[0]..marks[1]],
+            })
     }
 }
 
 impl Scratch {
-    /// Boosts `path` so later searches rank it higher; the most recently boosted paths win.
-    ///
-    /// # Panics
-    ///
-    /// Panics until U12 implements it.
+    /// Promotes entries with this display path, favoring the most recent boosts.
     pub(crate) fn boost(&mut self, path: &str) {
-        todo!("U12: promote path in the boost list")
+        self.boosted.retain(|p| p != path);
+        if self.boosted.len() == BOOST_MAX {
+            self.boosted.remove(0);
+        }
+        self.boosted.push(path.to_owned());
+        self.boosts = None;
+        self.recent.clear();
+    }
+
+    fn rank(
+        &mut self,
+        files: &Files,
+        query: &str,
+        precise: &score::Query<'_>,
+        limit: usize,
+        now: Instant,
+    ) {
+        self.top.clear();
+        if query.is_empty() {
+            self.top.extend(
+                files
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, e)| e.base == 0)
+                    .take(limit)
+                    .map(|(id, _)| (0, id as u32)),
+            );
+            return;
+        }
+        self.recent
+            .retain(|r| now.duration_since(r.when) < RECENT_FOR);
+        if let Some(r) = self
+            .recent
+            .iter()
+            .find(|r| r.query == query && r.limit == limit)
+        {
+            self.top.extend_from_slice(&r.top);
+            return;
+        }
+
+        self.rank_uncached(files, query, precise, limit);
+        if self.recent.len() == RECENT_MAX {
+            self.recent.remove(0);
+        }
+        self.recent.push(Recent {
+            query: query.to_owned(),
+            limit,
+            top: self.top.clone(),
+            when: now,
+        });
+    }
+
+    fn rank_uncached(
+        &mut self,
+        files: &Files,
+        query: &str,
+        precise: &score::Query<'_>,
+        limit: usize,
+    ) {
+        let boosts = self
+            .boosts
+            .get_or_insert_with(|| files.resolve_boosts(&self.boosted));
+        let bonus = |id| {
+            boosts
+                .binary_search_by_key(&id, |&(id, _)| id)
+                .map_or(0, |i| boosts[i].1)
+        };
+
+        let under = query.ends_with('/').then_some(query);
+        let narrow = !self.last.is_empty()
+            && query.starts_with(&self.last)
+            && (under.is_some() || !self.last.ends_with('/'));
+        let screen = score::Query::screen(query);
+        self.pool.clear();
+        let wide = limit.saturating_mul(RESCORE_PER_HIT);
+        let mut screen_match = |id: u32| {
+            let entry = files.entries[id as usize];
+            let path = entry.path(&files.paths);
+            if under.is_some_and(|prefix| !path.starts_with(prefix)) {
+                return false;
+            }
+            let Some(value) = screen.score(
+                path,
+                usize::from(entry.base),
+                files.masks[id as usize],
+                &mut self.scorer,
+                None,
+            ) else {
+                return false;
+            };
+            keep(
+                &mut self.pool,
+                &files.entries,
+                (value + bonus(id), id),
+                wide,
+            );
+            true
+        };
+        if narrow {
+            self.matched.retain(|&id| screen_match(id));
+        } else {
+            self.matched.clear();
+            for_each_mask_match(&files.masks, screen.mask(), &mut |id| {
+                if screen_match(id) {
+                    self.matched.push(id);
+                }
+            });
+        }
+        for &(_, id) in &self.pool {
+            let entry = files.entries[id as usize];
+            if let Some(value) = precise.score(
+                entry.path(&files.paths),
+                usize::from(entry.base),
+                files.masks[id as usize],
+                &mut self.scorer,
+                None,
+            ) {
+                keep(
+                    &mut self.top,
+                    &files.entries,
+                    (value + bonus(id) + SCORE_OFFSET, id),
+                    limit,
+                );
+            }
+        }
+        self.last.clear();
+        self.last.push_str(query);
+    }
+}
+
+impl Files {
+    fn resolve_boosts(&self, paths: &[String]) -> Vec<(u32, i32)> {
+        let mut boosts = Vec::new();
+        for (age, path) in paths.iter().enumerate() {
+            let bonus = BONUS_BOOST + age as i32;
+            if self.raw.is_empty() {
+                if let Ok(id) = self
+                    .entries
+                    .binary_search_by(|entry| entry.path(&self.paths).cmp(path))
+                {
+                    boosts.push((id as u32, bonus));
+                }
+            } else {
+                boosts.extend(
+                    self.iter()
+                        .enumerate()
+                        .filter(|(_, entry)| entry.path == path)
+                        .map(|(id, _)| (id as u32, bonus)),
+                );
+            }
+        }
+        boosts.sort_unstable();
+        boosts
+    }
+}
+
+fn keep(top: &mut Vec<Rank>, entries: &[Candidate], new: Rank, limit: usize) {
+    let key = |(score, id): Rank| (Reverse(score), entries[id as usize].len, id);
+    let at = top.partition_point(|&rank| key(rank) < key(new));
+    if at < limit {
+        if top.len() == limit {
+            top.pop();
+        }
+        top.insert(at, new);
+    }
+}
+
+fn for_each_mask_match(masks: &[u32], query: u32, visit: &mut impl FnMut(u32)) {
+    for (id, &mask) in masks.iter().enumerate() {
+        if query & !mask == 0 {
+            visit(id as u32);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::git::tests::test_index;
+    use super::{Files, RECENT_FOR, RECENT_MAX, Scratch, for_each_mask_match};
+    use std::{num::NonZeroUsize, time::Instant};
+
+    fn files(paths: &[&str]) -> Files {
+        let mut paths = paths.to_vec();
+        paths.sort_unstable();
+        Files::parse(&test_index(&paths)).unwrap()
+    }
+
+    fn search(files: &Files, scratch: &mut Scratch, query: &str) -> Vec<String> {
+        files
+            .search(query, NonZeroUsize::new(5).unwrap(), scratch)
+            .map(|hit| hit.entry.path.to_owned())
+            .collect()
+    }
+
+    /// The mask scan visits exactly the ids the scalar test accepts, in
+    /// order, for every length (full quads and a tail).
+    #[test]
+    fn mask_scan_matches_the_scalar_test() {
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed as u32
+        };
+        for len in 0..40 {
+            let masks: Vec<u32> = (0..len).map(|_| next() | next()).collect();
+            for _ in 0..8 {
+                let q = next() & next() & next();
+                let mut visited = Vec::new();
+                for_each_mask_match(&masks, q, &mut |id| visited.push(id));
+                let want: Vec<u32> = (0..)
+                    .zip(&masks)
+                    .filter(|&(_, &m)| q & !m == 0)
+                    .map(|(i, _)| i)
+                    .collect();
+                assert_eq!(visited, want, "len {len}, query {q:#x}");
+            }
+        }
+    }
+
+    #[test]
+    fn folders_are_derived_once() {
+        let f = files(&["a-b/x", "a/b/c.rs", "a/b/d.rs", "a/e.rs", "z.rs"]);
+        let all: Vec<&str> = f.iter().map(|e| e.path).collect();
+        assert_eq!(
+            all,
+            [
+                "a-b/", "a-b/x", "a/", "a/b/", "a/b/c.rs", "a/b/d.rs", "a/e.rs", "z.rs"
+            ],
+            "each folder once, before its first file"
+        );
+    }
+
+    #[test]
+    fn ranking_prefers_names_and_boundaries() {
+        let mut scratch = Scratch::default();
+        let f = files(&[
+            "crates/input/src/main_view.rs",
+            "src/main.rs",
+            "src/mainframe/x.rs",
+            "docs/domain.md",
+        ]);
+        let hits = search(&f, &mut scratch, "main");
+        assert_eq!(hits[0], "src/main.rs", "{hits:?}");
+        assert_eq!(
+            hits[1], "src/mainframe/",
+            "segment-start match next: {hits:?}"
+        );
+        let hits = search(&f, &mut scratch, "srcmain");
+        assert_eq!(hits[0], "src/main.rs", "{hits:?}");
+        // Folders take part: `src/` for a folder-ish query.
+        let hits = search(&f, &mut scratch, "src/");
+        assert_eq!(hits[0], "src/", "{hits:?}");
+    }
+
+    #[test]
+    fn narrowing_matches_a_fresh_search() {
+        let mut scratch = Scratch::default();
+        let f = files(&["alpha/beta.rs", "alpha/gamma.rs", "beta.rs", "b/e/t/a"]);
+        let grown: Vec<_> = ["b", "be", "bet", "beta"]
+            .iter()
+            .map(|q| search(&f, &mut scratch, q))
+            .collect();
+        let fresh = files(&["alpha/beta.rs", "alpha/gamma.rs", "beta.rs", "b/e/t/a"]);
+        assert_eq!(
+            grown[3],
+            search(&fresh, &mut Scratch::default(), "beta"),
+            "same result either way"
+        );
+        // Shrinking the query rescans everything.
+        assert_eq!(
+            search(&f, &mut scratch, "g"),
+            search(&fresh, &mut Scratch::default(), "g")
+        );
+        // Leaving a browsed folder searches the whole tree again; descending
+        // further narrows.
+        let tree = ["src/lib.rs", "crates/input/src/main_view.rs", "src/x/y.rs"];
+        let typed = files(&tree);
+        for q in ["s", "src", "src/", "src/m", "src/", "src/x/", "src/x/y"] {
+            assert_eq!(
+                search(&typed, &mut scratch, q),
+                search(&files(&tree), &mut Scratch::default(), q),
+                "typing {q}"
+            );
+        }
+        // Typing back to an earlier query reuses its results.
+        assert_eq!(search(&f, &mut scratch, "be"), grown[1]);
+        assert!(scratch.recent.iter().any(|r| r.query == "be"), "cached");
+    }
+
+    #[test]
+    fn smart_case_and_empty_query() {
+        let mut scratch = Scratch::default();
+        let f = files(&["README.md", "src/readme.rs"]);
+        assert_eq!(
+            search(&f, &mut scratch, "README"),
+            ["README.md"],
+            "uppercase is exact"
+        );
+        assert_eq!(
+            search(&f, &mut scratch, "readme").len(),
+            2,
+            "lowercase folds"
+        );
+        assert_eq!(
+            search(&f, &mut scratch, ""),
+            ["README.md", "src/"],
+            "top level only"
+        );
+    }
+
+    #[test]
+    fn trailing_slash_browses_that_folder() {
+        let mut scratch = Scratch::default();
+        let f = files(&[
+            "src/lib.rs",
+            "src/main.rs",
+            "crates/input/src/paint.rs",
+            "docs/src.md",
+        ]);
+        let hits = search(&f, &mut scratch, "src/");
+        assert!(
+            hits.iter().all(|p| p == "src/" || p.starts_with("src/")),
+            "only the folder and its descendants: {hits:?}"
+        );
+        assert!(
+            !hits
+                .iter()
+                .any(|p| p.starts_with("crates/") || p == "docs/src.md"),
+            "no fuzzy hits outside the folder: {hits:?}"
+        );
+        assert_eq!(hits[0], "src/", "folder itself ranks first: {hits:?}");
+    }
+    #[test]
+    fn boosts_update_cached_rankings_and_promote_most_recent() {
+        let files = files(&["a/notes.md", "b/notes.md", "c/notes.md"]);
+        let mut scratch = Scratch::default();
+        assert_eq!(search(&files, &mut scratch, "notes")[0], "a/notes.md");
+        scratch.boost("c/notes.md");
+        assert_eq!(search(&files, &mut scratch, "notes")[0], "c/notes.md");
+        scratch.boost("b/notes.md");
+        assert_eq!(search(&files, &mut scratch, "notes")[0], "b/notes.md");
+        scratch.boost("missing.md");
+        assert_eq!(search(&files, &mut scratch, "notes")[0], "b/notes.md");
+        let first = files
+            .search("nmd", NonZeroUsize::MIN, &mut scratch)
+            .next()
+            .unwrap();
+        assert_eq!(first.entry.path, "b/notes.md");
+        assert_eq!(first.marks, [2, 8, 9]);
+        assert!(first.score > 0);
+    }
+
+    #[test]
+    fn raw_identity_and_character_indices_survive_lossy_display() {
+        let mut index = test_index(&["x doc/résumé notes.txt", "y doc/résumé notes.txt"]);
+        let second = index.iter().position(|&b| b == b'y').unwrap();
+        index[12 + 62] = 0xfe;
+        index[second] = 0xff;
+        let files = Files::parse(&index).unwrap();
+        assert_eq!(files.stamp(), None);
+        assert_eq!(files.iter().len(), 4);
+        let all = files.iter().collect::<Vec<_>>();
+        assert!(all[0].is_dir && all[2].is_dir);
+        assert_eq!(all[0].raw, b"\xfe doc/");
+        assert_eq!(all[2].raw, b"\xff doc/");
+        assert_eq!(all[1].path, all[3].path);
+        assert_ne!(all[1].raw, all[3].raw);
+        let mut scratch = Scratch::default();
+        let hits = files
+            .search("é n", NonZeroUsize::new(2).unwrap(), &mut scratch)
+            .collect::<Vec<_>>();
+        assert_eq!(hits[0].entry.raw, all[1].raw);
+        assert_eq!(hits[1].entry.raw, all[3].raw);
+        for hit in hits {
+            let selected = hit
+                .entry
+                .path
+                .chars()
+                .enumerate()
+                .filter_map(|(i, c)| hit.marks.contains(&(i as u32)).then_some(c))
+                .collect::<String>();
+            assert_eq!(selected, "é n");
+        }
+    }
+
+    #[test]
+    fn cache_is_bounded_expires_and_is_scoped_to_each_snapshot() {
+        let first = files(&["a/file", "b/file"]);
+        let second = files(&["z/file"]);
+        let mut scratch = Scratch::default();
+        let limit = NonZeroUsize::MIN;
+        for size in 0..=RECENT_MAX {
+            let query = format!("file{size}");
+            first.search(&query, limit, &mut scratch).count();
+        }
+        assert_eq!(scratch.recent.len(), RECENT_MAX);
+        assert_eq!(scratch.recent[0].query, "file1");
+
+        let query = super::score::Query::new("file");
+        let now = Instant::now();
+        scratch.rank(&first, "file", &query, 1, now);
+        scratch.rank(&first, "file", &query, 1, now + RECENT_FOR / 2);
+        assert_eq!(scratch.recent.last().unwrap().when, now);
+        scratch.rank(&first, "file", &query, 1, now + RECENT_FOR);
+        assert_eq!(scratch.recent.len(), 1);
+        assert_eq!(scratch.recent[0].when, now + RECENT_FOR);
+
+        assert_eq!(
+            second
+                .search("file", limit, &mut scratch)
+                .next()
+                .unwrap()
+                .entry
+                .path,
+            "z/file"
+        );
+        assert_eq!(
+            first
+                .search("file", limit, &mut scratch)
+                .next()
+                .unwrap()
+                .entry
+                .path,
+            "a/file"
+        );
     }
 }

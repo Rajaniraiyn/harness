@@ -126,6 +126,7 @@ futures-core = { workspace = true }
 zeroize = { workspace = true }
 serde = { workspace = true, optional = true, features = ["derive", "std"] }
 # CLI side (src/cli): U16 adds lexopt; U10 / U12 add memchr.
+memchr = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Console"] }

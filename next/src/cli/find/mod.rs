@@ -1,12 +1,9 @@
 //! find: git index snapshot and fuzzy path scorer; pure, sync, no OS dependency beyond `std::fs`.
 
-#![expect(
-    unused_variables,
-    reason = "Phase 0: §C stubs; the work units fill the bodies"
-)]
-
 mod files;
+mod git;
 mod repo;
+mod score;
 
 pub(crate) use files::{Entry, Files, Hit, Scratch};
 pub(crate) use repo::{Repo, Stamp};

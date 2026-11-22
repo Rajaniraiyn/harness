@@ -219,6 +219,7 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "futures-core",
+ "memchr",
  "net",
  "rt",
  "serde",
