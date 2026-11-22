@@ -51,13 +51,18 @@ fn hop_origin(server: &[u16]) -> Result<Origin, NetError> {
     proxy_origin(&s.parse()?)
 }
 
+/// The route selected for a request: one hop (`None`: direct), or the
+/// system's list (tried in order, [`failover`]).
+enum Selected {
+    Hop(Option<Origin>),
+    System(Arc<proxy::Route>),
+}
+
 impl Shared {
-    async fn connect_route(
-        &self,
-        origin: &Origin,
-        req: &Prepared,
-    ) -> Result<(Socket, Option<Origin>), NetError> {
-        let proxy = match &self.options.proxy {
+    /// The route `req` to `origin` takes (custom rules, or the system route
+    /// from the proxy cache, resolved once per URL there).
+    async fn select(&self, origin: &Origin, req: &Prepared) -> Result<Selected, NetError> {
+        Ok(Selected::Hop(match &self.options.proxy {
             _ if is_loopback(&origin.host) => None,
             ProxyOptions::None => None,
             ProxyOptions::Custom(c) => c
@@ -67,16 +72,39 @@ impl Shared {
                 .transpose()?,
             ProxyOptions::System => {
                 let session = self.winhttp.session()?;
-                let cache = &session.proxies;
                 let (tx, rx) = rt::sync::oneshot::channel();
-                cache.route(session, origin, &req.uri, move |r| {
+                session.proxies.route(session, origin, &req.uri, move |r| {
                     let _ = tx.complete(r);
                 });
-                let route = rx.await.map_err(|_| NetError::Cancelled)?;
-                return failover(cache, &route, origin).await;
+                return Ok(Selected::System(rx.await.map_err(|_| NetError::Cancelled)?));
             }
-        };
-        connect_hop(origin, proxy).await
+        }))
+    }
+
+    async fn connect_route(
+        &self,
+        origin: &Origin,
+        req: &Prepared,
+    ) -> Result<(Socket, Option<Origin>), NetError> {
+        match self.select(origin, req).await? {
+            Selected::Hop(proxy) => connect_hop(origin, proxy).await,
+            Selected::System(route) => failover(&self.winhttp.session()?.proxies, &route, origin).await,
+        }
+    }
+
+    /// The proxy a plain-http request to `origin` is forwarded through
+    /// (`None`: direct), as [`Self::connect`] would pick it first: the pool
+    /// keys reusable connections by it.
+    pub(super) async fn forward_hop(&self, origin: &Origin, req: &Prepared) -> Result<Option<Origin>, NetError> {
+        match self.select(origin, req).await? {
+            Selected::Hop(proxy) => Ok(proxy),
+            Selected::System(route) => {
+                match self.winhttp.session()?.proxies.pick(&route, 0).map(|i| route.hop(i)) {
+                    Some(Hop::Proxy(server)) => hop_origin(server).map(Some),
+                    Some(Hop::Direct) | None => Ok(None),
+                }
+            }
+        }
     }
 
     /// A new connection to `origin` (through its route), within the connect

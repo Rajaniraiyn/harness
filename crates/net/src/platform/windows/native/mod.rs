@@ -267,7 +267,10 @@ impl Shared {
         } else {
             Alpn::Http1
         };
-        let mut wait = pool::Wait::new(&self.pool, origin);
+        // A plain-http request through a proxy reuses only connections on
+        // the hop selected for it (per-URL PAC); others need no lookup.
+        let via = if origin.secure { None } else { self.forward_hop(origin, req).await? };
+        let mut wait = pool::Wait::new(&self.pool, origin, via.as_ref());
         let open = match cancellable(flow, poll_fn(|cx| wait.poll(best, cx))).await? {
             Lookup::H2(c) => return Ok(Link::H2(c)),
             Lookup::Idle(c) => return Ok(Link::H1(c, true)),

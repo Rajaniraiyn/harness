@@ -60,6 +60,11 @@ enum H2Slot {
 /// `Vec` beats hashing the host on every lookup, and costs less code.
 struct Entry {
     origin: Origin,
+    /// The proxy a plain-http request to `origin` is forwarded through
+    /// (`None`: direct, a tunnel, or TLS): per-URL PAC can route two URLs
+    /// of one origin differently, and a reused connection must be on the
+    /// hop selected for its request.
+    via: Option<Origin>,
     idle: Vec<Idle>,
     h2: Option<H2Slot>,
     /// Negotiated h2 before.
@@ -100,16 +105,23 @@ struct State {
 }
 
 impl State {
-    fn find(&mut self, origin: &Origin) -> Option<&mut Entry> {
-        self.origins.iter_mut().find(|e| e.origin == *origin)
+    fn find(&mut self, origin: &Origin, via: Option<&Origin>) -> Option<&mut Entry> {
+        self.origins
+            .iter_mut()
+            .find(|e| e.origin == *origin && e.via.as_ref() == via)
     }
 
-    fn entry(&mut self, origin: &Origin) -> &mut Entry {
-        let i = if let Some(i) = self.origins.iter().position(|e| e.origin == *origin) {
+    fn entry(&mut self, origin: &Origin, via: Option<&Origin>) -> &mut Entry {
+        let i = if let Some(i) = self
+            .origins
+            .iter()
+            .position(|e| e.origin == *origin && e.via.as_ref() == via)
+        {
             i
         } else {
             self.origins.push(Entry {
                 origin: origin.clone(),
+                via: via.cloned(),
                 idle: Vec::new(),
                 h2: None,
                 speaks_h2: false,
@@ -165,6 +177,7 @@ pub(crate) struct Open {
 pub(crate) struct Lease {
     pool: Weak<Pool>,
     origin: Origin,
+    via: Option<Origin>,
     /// [`crate::network::current`] when the connect began.
     network: u64,
 }
@@ -188,7 +201,7 @@ impl Drop for Lease {
         };
         let (next, waiting) = {
             let mut s = pool.lock();
-            let Some(e) = s.find(&self.origin) else {
+            let Some(e) = s.find(&self.origin, self.via.as_ref()) else {
                 return;
             };
             e.open = e.open.saturating_sub(1);
@@ -213,20 +226,22 @@ impl Drop for Lease {
 pub(crate) struct Wait<'a> {
     pool: &'a Arc<Pool>,
     origin: &'a Origin,
+    via: Option<&'a Origin>,
     waker: Option<Waker>,
 }
 
 impl<'a> Wait<'a> {
-    pub(crate) fn new(pool: &'a Arc<Pool>, origin: &'a Origin) -> Self {
+    pub(crate) fn new(pool: &'a Arc<Pool>, origin: &'a Origin, via: Option<&'a Origin>) -> Self {
         Self {
             pool,
             origin,
+            via,
             waker: None,
         }
     }
 
     pub(crate) fn poll(&mut self, best: Alpn, cx: &Context<'_>) -> Poll<Lookup> {
-        let r = self.pool.poll_get(self.origin, best, cx);
+        let r = self.pool.poll_get(self.origin, self.via, best, cx);
         self.waker = r.is_pending().then(|| cx.waker().clone());
         r
     }
@@ -235,7 +250,7 @@ impl<'a> Wait<'a> {
 impl Drop for Wait<'_> {
     fn drop(&mut self) {
         if let Some(w) = self.waker.take() {
-            self.pool.leave(self.origin, &w);
+            self.pool.leave(self.origin, self.via, &w);
         }
     }
 }
@@ -251,7 +266,7 @@ impl Claim {
     /// The dial negotiated HTTP/1.1: the origin is known to (waiters, and
     /// later requests, open their own connections).
     pub(crate) fn speaks_h1(self) {
-        if let Some(e) = self.pool.lock().find(&self.origin) {
+        if let Some(e) = self.pool.lock().find(&self.origin, None) {
             e.speaks_h1 = true;
             e.speaks_h2 = false;
         }
@@ -262,7 +277,7 @@ impl Drop for Claim {
     fn drop(&mut self) {
         let waiting = {
             let mut s = self.pool.lock();
-            match s.find(&self.origin) {
+            match s.find(&self.origin, None) {
                 Some(e) if matches!(e.h2, Some(H2Slot::Connecting)) => {
                     e.h2 = None;
                     e.waiting.take()
@@ -316,6 +331,7 @@ impl Pool {
     pub(crate) fn poll_get(
         self: &Arc<Self>,
         origin: &Origin,
+        via: Option<&Origin>,
         best: Alpn,
         cx: &Context<'_>,
     ) -> Poll<Lookup> {
@@ -324,7 +340,7 @@ impl Pool {
         let mut dialing = false;
         let got = {
             let mut s = self.lock();
-            let e = s.entry(origin);
+            let e = s.entry(origin, via);
             let h2 = best == Alpn::H2 && !e.h1_only;
             if h2 {
                 match &e.h2 {
@@ -366,6 +382,7 @@ impl Pool {
                         lease: Lease {
                             pool: Arc::downgrade(self),
                             origin: origin.clone(),
+                            via: via.cloned(),
                             network,
                         },
                         claim: claim.then(|| Claim {
@@ -394,10 +411,10 @@ impl Pool {
 
     /// A request waiting at `origin`'s cap went away: out of the queue, and
     /// a turn it was given (it is no longer queued) goes to the next one.
-    fn leave(&self, origin: &Origin, waker: &Waker) {
+    fn leave(&self, origin: &Origin, via: Option<&Origin>, waker: &Waker) {
         let next = {
             let mut s = self.lock();
-            let Some(e) = s.find(origin) else {
+            let Some(e) = s.find(origin, via) else {
                 return;
             };
             let queued = e.queue.len();
@@ -423,7 +440,8 @@ impl Pool {
         let (spawn, waiting) = {
             let mut s = self.lock();
             let watcher = s.watcher.clone();
-            let e = s.entry(origin);
+            // Keyed by the hop it forwards through (`via` of its lookup).
+            let e = s.entry(origin, conn.forward.as_ref());
             if e.idle.len() >= MAX_IDLE {
                 dead.push(e.idle.remove(0).conn);
             }
@@ -461,7 +479,7 @@ impl Pool {
     pub(crate) fn put_h2(&self, origin: &Origin, conn: &Arc<H2Conn>) {
         let waiting = {
             let mut s = self.lock();
-            let e = s.entry(origin);
+            let e = s.entry(origin, None);
             e.speaks_h2 = true;
             e.speaks_h1 = false;
             e.h2 = Some(H2Slot::Ready(Arc::clone(conn)));
@@ -474,7 +492,7 @@ impl Pool {
     /// closes once its streams finish.
     pub(crate) fn require_h1(&self, origin: &Origin) {
         let mut s = self.lock();
-        let e = s.entry(origin);
+        let e = s.entry(origin, None);
         e.h1_only = true;
         e.speaks_h2 = false;
         if let Some(H2Slot::Ready(c)) = e.h2.take() {
@@ -569,7 +587,7 @@ mod tests {
     }
 
     fn get(pool: &Arc<Pool>) -> Poll<Lookup> {
-        pool.poll_get(&origin(), Alpn::H2, &Context::from_waker(Waker::noop()))
+        pool.poll_get(&origin(), None, Alpn::H2, &Context::from_waker(Waker::noop()))
     }
 
     fn open(p: Poll<Lookup>) -> Open {
@@ -611,10 +629,10 @@ mod tests {
     #[test]
     fn a_freed_slot_wakes_one_waiter() {
         let pool = Arc::new(Pool::new(NonZeroUsize::new(1)));
-        let slot = open(pool.poll_get(&origin(), Alpn::Http1, &Context::from_waker(Waker::noop())));
+        let slot = open(pool.poll_get(&origin(), None, Alpn::Http1, &Context::from_waker(Waker::noop())));
         let o = origin();
         let wakers: Vec<_> = (0..3).map(|_| counter()).collect();
-        let mut waits: Vec<_> = wakers.iter().map(|_| Wait::new(&pool, &o)).collect();
+        let mut waits: Vec<_> = wakers.iter().map(|_| Wait::new(&pool, &o, None)).collect();
         for (w, (_, waker)) in waits.iter_mut().zip(&wakers) {
             assert!(w.poll(Alpn::Http1, &Context::from_waker(waker)).is_pending());
         }
@@ -628,6 +646,39 @@ mod tests {
         drop(waits.pop());
         assert_eq!(woken(), [1, 1, 0]);
         assert!(matches!(waits[0].poll(Alpn::Http1, &Context::from_waker(Waker::noop())), Poll::Ready(Lookup::Open(_))));
+    }
+
+    /// Two plain-http URLs of one origin that per-URL PAC routes through
+    /// different proxies never share a connection: a parked one is reused
+    /// only for a request selected onto its hop.
+    #[test]
+    fn a_connection_is_reused_only_on_its_hop() {
+        let plain = Origin {
+            secure: false,
+            host: "example.test".into(),
+            port: 80,
+        };
+        let proxy = |h: &str| Origin {
+            secure: false,
+            host: h.into(),
+            port: 8080,
+        };
+        let (a, b) = (proxy("proxy-a.test"), proxy("proxy-b.test"));
+        let (listener, port) = crate::platform::windows::tests::listen();
+        let pool = Arc::new(Pool::new(None));
+        let get = |via: Option<&Origin>| pool.poll_get(&plain, via, Alpn::Http1, &Context::from_waker(Waker::noop()));
+        rt::run(async {
+            let o = open(get(Some(&a)));
+            let sock = super::super::tcp::connect("127.0.0.1", port).await.expect("connect");
+            let _peer = listener.accept().expect("accept");
+            let mut conn = Conn::plain(sock);
+            conn.lease = Some(o.lease);
+            conn.forward = Some(a.clone());
+            pool.put(&plain, conn);
+            assert!(matches!(get(Some(&b)), Poll::Ready(Lookup::Open(_))), "another hop: its own connection");
+            assert!(matches!(get(None), Poll::Ready(Lookup::Open(_))), "direct: its own connection");
+            assert!(matches!(get(Some(&a)), Poll::Ready(Lookup::Idle(_))), "its hop: reused");
+        });
     }
 
     /// A failed first dial releases the waiters; the next one decides.
