@@ -149,6 +149,25 @@ fn discard(payload: Panic) {
     }
 }
 
+/// The outcome of a task whose future's destructor panicked with `p`: like a
+/// function whose local panics on scope exit, the task fails with that panic
+/// (a ready output is dropped), unless its poll already panicked, whose panic
+/// stays the one the joiner sees.
+#[cold]
+fn failed_drop<T>(out: Outcome<T>, p: Panic) -> Outcome<T> {
+    match out {
+        Err(Some(first)) => {
+            discard(p);
+            Err(Some(first))
+        }
+        Ok(v) => {
+            contain(move || drop(v));
+            Err(Some(p))
+        }
+        Err(None) => Err(Some(p)),
+    }
+}
+
 /// Where a task goes when it becomes runnable.
 pub(crate) trait Schedule: Send + Sync + 'static {
     fn schedule(&self, task: Runnable);
@@ -281,11 +300,16 @@ where
     unsafe fn complete(&self, out: Outcome<F::Output>) {
         // SAFETY: per the contract.
         let stage = unsafe { self.stage() };
-        contain(|| {
+        let dropped = panic::catch_unwind(AssertUnwindSafe(|| {
             // SAFETY: the stage stays at this address. `set` drops its pinned
-            // future in place before replacing the variant.
+            // future in place before replacing the variant (also when that
+            // drop unwinds).
             unsafe { Pin::new_unchecked(&mut *stage) }.set(Stage::Taken);
-        });
+        }));
+        let out = match dropped {
+            Ok(()) => out,
+            Err(p) => failed_drop(out, p),
+        };
         *stage = Stage::Done(out);
         let prev = self
             .update(|s| Some(state::complete(s)))
@@ -477,9 +501,10 @@ impl fmt::Debug for Runnable {
 
 /// Awaitable output of a spawned task. Dropping it detaches the task.
 ///
-/// `.await` yields the task's output. If the task panicked, the panic is
-/// resumed in the awaiting task; if it was cancelled (its runtime shut down),
-/// awaiting panics. Polling again after `Ready` panics.
+/// `.await` yields the task's output. If the task panicked (in a poll, or
+/// else in its future's destructor), the panic is resumed in the awaiting
+/// task; if it was cancelled (its runtime shut down), awaiting panics.
+/// Polling again after `Ready` panics.
 ///
 /// Panics only reach the handle in unwinding builds. With `panic = "abort"`
 /// (this workspace's release profile) a panicking task aborts the process.
@@ -1042,9 +1067,64 @@ mod tests {
                 _pinned: std::marker::PhantomPinned,
             });
             q.run_all();
-            assert_eq!(poll_now(&mut join), Poll::Ready(()));
             assert!(dropped_in_place.load(Ordering::Relaxed));
+            let joined = panic::catch_unwind(AssertUnwindSafe(|| poll_now(&mut join)));
+            if panic_in_drop {
+                let p = joined.expect_err("the destructor's panic reaches the joiner");
+                assert_eq!(
+                    p.downcast_ref::<&str>(),
+                    Some(&"future destructor panicked")
+                );
+            } else {
+                assert_eq!(joined.ok(), Some(Poll::Ready(())));
+            }
         }
+    }
+
+    /// A future destructor's panic fails a cancelled task too, but a poll's
+    /// own panic stays the one the joiner sees.
+    #[test]
+    fn a_poll_panic_outranks_its_destructor_panic() {
+        struct Bomb(&'static str);
+        impl Drop for Bomb {
+            fn drop(&mut self) {
+                panic!("{}", self.0);
+            }
+        }
+        /// Panics when polled, and again when dropped.
+        struct Twice {
+            _bomb: Bomb,
+        }
+        impl Future for Twice {
+            type Output = ();
+            fn poll(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<()> {
+                panic!("poll");
+            }
+        }
+        let q = Queue::with_budget(1);
+        let mut polled = q.spawn(Twice {
+            _bomb: Bomb("destructor"),
+        });
+        let (r, mut cancelled) = new(
+            Twice {
+                _bomb: Bomb("cancelled destructor"),
+            },
+            q.clone(),
+        );
+        drop(r);
+        q.run_all();
+        let joined = |h: &mut JoinHandle<()>| {
+            let p = panic::catch_unwind(AssertUnwindSafe(|| poll_now(h))).expect_err("panics");
+            p.downcast_ref::<String>()
+                .cloned()
+                .or_else(|| p.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+        };
+        assert_eq!(joined(&mut polled).as_deref(), Some("poll"), "poll first");
+        assert_eq!(
+            joined(&mut cancelled).as_deref(),
+            Some("cancelled destructor"),
+            "not a bare cancellation"
+        );
     }
 
     #[test]

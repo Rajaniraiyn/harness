@@ -9,7 +9,8 @@
 //! # Panics
 //!
 //! With unwinding enabled, awaiting a [`JoinHandle`] resumes the task's
-//! panic. An OS callback contains a waker panic and continues other wakes.
+//! panic: its poll's, else one its future's destructor raised. An OS
+//! callback contains a waker panic and continues other wakes.
 //! The workspace release profile uses `panic = "abort"`.
 //!
 //! # Backends
