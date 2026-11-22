@@ -1,0 +1,339 @@
+//! The one body type, for requests and responses.
+
+use std::{
+    fmt,
+    future::poll_fn,
+    num::NonZeroUsize,
+    pin::Pin,
+    task::{Context, Poll},
+};
+
+use bytes::Bytes;
+
+use crate::{BoxStream, Error, Kind};
+
+/// A request or response body: a [`Stream`](futures_core::Stream) of non-empty [`Bytes`] chunks.
+///
+/// Invariants of the stream: chunks are never empty; `None` is a clean end and the stream is
+/// fused (it stays `None` after the end or after an error); a short or long body against a
+/// declared length, or a lost connection, is one `Some(Err(Protocol))` before `None`.
+/// Dropping a `Body` cancels the transfer behind it.
+pub struct Body {
+    repr: Repr,
+}
+
+enum Repr {
+    /// No bytes. Also the state of every body that has finished.
+    Empty,
+    /// All bytes in memory, yielded once.
+    Full(Bytes),
+    /// Bytes produced over time, with the declared total length when known.
+    Stream { stream: BoxStream<'static, Result<Bytes, Error>>, len: Option<u64> },
+    // U4: `Exchange(receiver)`, the crate-private body fed by a transport's `Exchange` sender.
+}
+
+impl Body {
+    /// A body with no bytes.
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self { repr: Repr::Empty }
+    }
+
+    /// A body held in memory; it can be replayed across redirects.
+    pub fn full(bytes: impl Into<Bytes>) -> Self {
+        let bytes = bytes.into();
+        if bytes.is_empty() { Self::empty() } else { Self { repr: Repr::Full(bytes) } }
+    }
+
+    /// A body produced by `stream`, with the exact total length `len` when it is known.
+    ///
+    /// Empty chunks the stream yields are skipped. A declared `len` is checked by the
+    /// [`Client`](crate::Client) against the bytes that actually flow.
+    pub fn from_stream(
+        stream: impl futures_core::Stream<Item = Result<Bytes, Error>> + Send + 'static,
+        len: Option<u64>,
+    ) -> Self {
+        Self { repr: Repr::Stream { stream: Box::pin(stream), len } }
+    }
+
+    /// The exact length in bytes when known; the length still to be yielded for in-memory bodies.
+    #[must_use]
+    pub fn len(&self) -> Option<u64> {
+        match &self.repr {
+            Repr::Empty => Some(0),
+            Repr::Full(bytes) => Some(bytes.len() as u64),
+            Repr::Stream { len, .. } => *len,
+        }
+    }
+
+    /// Whether the body can be sent again unchanged: it is empty or held in memory.
+    #[must_use]
+    pub fn is_replayable(&self) -> bool {
+        matches!(self.repr, Repr::Empty | Repr::Full(_))
+    }
+
+    /// Reads the whole body into one buffer of at most `limit` bytes.
+    ///
+    /// A body that is a single chunk is returned without copying.
+    ///
+    /// # Errors
+    ///
+    /// [`Kind::BodyLimit`] when the body is (or declares itself) longer than `limit`, or the
+    /// error the body's stream yields.
+    pub async fn collect(mut self, limit: NonZeroUsize) -> Result<Bytes, Error> {
+        let limit = limit.get();
+        if self.len().is_some_and(|len| len > limit as u64) {
+            return Err(over_limit());
+        }
+        let Some(first) = self.next_chunk().await else { return Ok(Bytes::new()) };
+        let first = first?;
+        if first.len() > limit {
+            return Err(over_limit());
+        }
+        let Some(second) = self.next_chunk().await else { return Ok(first) };
+        let second = second?;
+        let mut buf = Vec::with_capacity(self.len().map_or(first.len() + second.len(), |_| limit));
+        buf.extend_from_slice(&first);
+        let mut next = Some(second);
+        while let Some(chunk) = next {
+            if chunk.len() > limit - buf.len() {
+                return Err(over_limit());
+            }
+            buf.extend_from_slice(&chunk);
+            next = self.next_chunk().await.transpose()?;
+        }
+        Ok(Bytes::from(buf))
+    }
+
+    async fn next_chunk(&mut self) -> Option<Result<Bytes, Error>> {
+        poll_fn(|cx| futures_core::Stream::poll_next(Pin::new(&mut *self), cx)).await
+    }
+}
+
+fn over_limit() -> Error {
+    Error::new(Kind::BodyLimit, "body exceeds the limit")
+}
+
+impl futures_core::Stream for Body {
+    type Item = Result<Bytes, Error>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = &mut *self;
+        match &mut this.repr {
+            Repr::Empty => Poll::Ready(None),
+            Repr::Full(bytes) => {
+                let bytes = std::mem::take(bytes);
+                this.repr = Repr::Empty;
+                Poll::Ready((!bytes.is_empty()).then_some(Ok(bytes)))
+            }
+            Repr::Stream { stream, .. } => loop {
+                match stream.as_mut().poll_next(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Some(Ok(chunk))) if chunk.is_empty() => {}
+                    Poll::Ready(Some(Ok(chunk))) => return Poll::Ready(Some(Ok(chunk))),
+                    Poll::Ready(Some(Err(error))) => {
+                        this.repr = Repr::Empty;
+                        return Poll::Ready(Some(Err(error)));
+                    }
+                    Poll::Ready(None) => {
+                        this.repr = Repr::Empty;
+                        return Poll::Ready(None);
+                    }
+                }
+            },
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match &self.repr {
+            Repr::Empty => (0, Some(0)),
+            Repr::Full(_) => (1, Some(1)),
+            Repr::Stream { .. } => (0, None),
+        }
+    }
+}
+
+impl fmt::Debug for Body {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let kind = match self.repr {
+            Repr::Empty => "empty",
+            Repr::Full(_) => "full",
+            Repr::Stream { .. } => "stream",
+        };
+        f.debug_struct("Body").field("kind", &kind).field("len", &self.len()).finish()
+    }
+}
+
+impl Default for Body {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl From<Bytes> for Body {
+    fn from(bytes: Bytes) -> Self {
+        Self::full(bytes)
+    }
+}
+
+impl From<Vec<u8>> for Body {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self::full(bytes)
+    }
+}
+
+impl From<String> for Body {
+    fn from(text: String) -> Self {
+        Self::full(text)
+    }
+}
+
+impl From<&'static str> for Body {
+    fn from(text: &'static str) -> Self {
+        Self::full(Bytes::from_static(text.as_bytes()))
+    }
+}
+
+impl From<&'static [u8]> for Body {
+    fn from(bytes: &'static [u8]) -> Self {
+        Self::full(Bytes::from_static(bytes))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        collections::VecDeque,
+        future::Future,
+        sync::Arc,
+        task::{Wake, Waker},
+        thread::{self, Thread},
+    };
+
+    use super::*;
+
+    struct Unparker(Thread);
+
+    impl Wake for Unparker {
+        fn wake(self: Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+
+    fn block_on<F: Future>(future: F) -> F::Output {
+        let mut future = std::pin::pin!(future);
+        let waker = Waker::from(Arc::new(Unparker(thread::current())));
+        let mut cx = Context::from_waker(&waker);
+        loop {
+            if let Poll::Ready(value) = future.as_mut().poll(&mut cx) {
+                return value;
+            }
+            thread::park();
+        }
+    }
+
+    /// Yields its items in order, then `None` (and keeps going if polled again).
+    struct Items(VecDeque<Result<Bytes, Error>>);
+
+    impl futures_core::Stream for Items {
+        type Item = Result<Bytes, Error>;
+
+        fn poll_next(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            Poll::Ready(self.0.pop_front())
+        }
+    }
+
+    fn items(items: Vec<Result<Bytes, Error>>) -> Items {
+        Items(items.into())
+    }
+
+    fn ok(s: &'static str) -> Result<Bytes, Error> {
+        Ok(Bytes::from_static(s.as_bytes()))
+    }
+
+    fn next(body: &mut Body) -> Option<Result<Bytes, Error>> {
+        block_on(body.next_chunk())
+    }
+
+    fn limit(n: usize) -> NonZeroUsize {
+        NonZeroUsize::new(n).expect("non-zero")
+    }
+
+    #[test]
+    fn empty_and_full() {
+        let mut empty = Body::empty();
+        assert_eq!(empty.len(), Some(0));
+        assert!(empty.is_replayable());
+        assert!(next(&mut empty).is_none());
+
+        let mut full = Body::from("abc");
+        assert_eq!(full.len(), Some(3));
+        assert!(full.is_replayable());
+        assert_eq!(next(&mut full).unwrap().unwrap(), "abc");
+        assert!(next(&mut full).is_none());
+
+        let mut blank = Body::full(Vec::new());
+        assert!(next(&mut blank).is_none());
+    }
+
+    #[test]
+    fn stream_skips_empty_chunks() {
+        let mut body = Body::from_stream(items(vec![ok(""), ok("a"), ok(""), ok("b")]), Some(2));
+        assert_eq!(body.len(), Some(2));
+        assert!(!body.is_replayable());
+        assert_eq!(next(&mut body).unwrap().unwrap(), "a");
+        assert_eq!(next(&mut body).unwrap().unwrap(), "b");
+        assert!(next(&mut body).is_none());
+    }
+
+    #[test]
+    fn stream_is_fused_after_end_and_error() {
+        let mut ended = Body::from_stream(items(vec![ok("a")]), None);
+        assert!(next(&mut ended).is_some());
+        assert!(next(&mut ended).is_none());
+        assert!(next(&mut ended).is_none());
+
+        let failure = Error::new(Kind::Protocol, "truncated");
+        let mut failed = Body::from_stream(items(vec![Err(failure), ok("late")]), None);
+        assert_eq!(next(&mut failed).unwrap().unwrap_err(), failure);
+        assert!(next(&mut failed).is_none());
+        assert!(next(&mut failed).is_none());
+    }
+
+    #[test]
+    fn collect_respects_the_limit() {
+        let one = Body::from_stream(items(vec![ok("abcd")]), None);
+        assert_eq!(block_on(one.collect(limit(4))).unwrap(), "abcd");
+
+        let many = Body::from_stream(items(vec![ok("ab"), ok("cd"), ok("e")]), None);
+        assert_eq!(block_on(many.collect(limit(5))).unwrap(), "abcde");
+
+        let over = Body::from_stream(items(vec![ok("ab"), ok("cd"), ok("e")]), None);
+        assert_eq!(block_on(over.collect(limit(4))).unwrap_err().kind, Kind::BodyLimit);
+
+        let declared = Body::from_stream(items(vec![ok("ab")]), Some(99));
+        assert_eq!(block_on(declared.collect(limit(4))).unwrap_err().kind, Kind::BodyLimit);
+
+        assert_eq!(block_on(Body::empty().collect(limit(1))).unwrap(), "");
+    }
+
+    #[test]
+    fn collect_returns_a_single_chunk_without_copying() {
+        let bytes = Bytes::from(vec![7_u8; 16]);
+        let ptr = bytes.as_ptr();
+        let got = block_on(Body::from(bytes).collect(limit(16))).unwrap();
+        assert_eq!(got.as_ptr(), ptr);
+    }
+
+    #[test]
+    fn debug_never_shows_contents() {
+        let shown = format!("{:?}", Body::from("secret"));
+        assert!(shown.contains("full") && shown.contains('6') && !shown.contains("secret"));
+    }
+
+    #[test]
+    fn body_is_send_and_unpin() {
+        fn check<T: Send + Unpin>() {}
+        check::<Body>();
+    }
+}
