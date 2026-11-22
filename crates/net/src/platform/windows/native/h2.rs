@@ -374,6 +374,12 @@ struct State {
     last_rx: Instant,
     /// Our `PING` awaiting its ACK, sent at; new streams wait for the ACK.
     ping: Option<Instant>,
+    /// Probes sent: the current one's payload, so only its own ACK
+    /// clears it (not a late ACK of an earlier probe).
+    pings: u64,
+    /// The highest stream id whose HEADERS were written: the peer may
+    /// send nothing on a stream above it (RFC 9113 §5.1, idle streams).
+    written: u32,
     /// Our first SETTINGS (queued with the preface), until its ACK.
     settings_sent: Option<Instant>,
     /// Last measured round trip (SETTINGS or `PING` ACK).
@@ -448,6 +454,8 @@ impl H2Conn {
                 idle_since: now,
                 last_rx: now,
                 ping: None,
+                pings: 0,
+                written: 0,
                 settings_sent: Some(now),
                 rtt: None,
                 h1_required: false,
@@ -718,8 +726,9 @@ impl State {
     }
 
     fn send_ping(&mut self, now: Instant) {
+        self.pings += 1;
         frame_head(&mut self.ctrl, 8, PING, 0, 0);
-        self.ctrl.extend_from_slice(&[0; 8]);
+        self.ctrl.extend_from_slice(&self.pings.to_be_bytes());
         self.ping = Some(now);
     }
 
@@ -845,6 +854,7 @@ impl State {
             }
             st.counted = true;
             self.active += 1;
+            self.written = id;
         }
         let mut now = None;
         let mut budget = WRITE_WINDOW.saturating_sub(io.pending_write());
@@ -917,6 +927,8 @@ struct Partial {
 /// The connection's reader-side state (driver only).
 struct Reader {
     hpack: hpack::Decoder,
+    /// The server's connection preface (a SETTINGS frame) arrived.
+    preface: bool,
     partial: Option<Partial>,
     /// Streams given DATA by this batch of frames: their consumers are
     /// woken once, after it (one wake per receive, not per frame).
@@ -989,6 +1001,19 @@ fn frame(
             return headers(s, r, part.stream, flags, &part.block);
         }
         return Ok(());
+    }
+    // RFC 9113 §3.4: the server's preface is a SETTINGS frame.
+    if !std::mem::replace(&mut r.preface, true) && (fh.kind != SETTINGS || fh.flags & ACK != 0) {
+        return Err(conn_err(PROTOCOL_ERROR, "server preface is not SETTINGS"));
+    }
+    // A stream we never opened (above the last HEADERS written, or
+    // server-initiated with push off) is idle: nothing but PRIORITY may
+    // arrive on it (RFC 9113 §5.1).
+    if fh.stream != 0
+        && matches!(fh.kind, DATA | HEADERS | RST_STREAM | WINDOW_UPDATE)
+        && (fh.stream.is_multiple_of(2) || fh.stream > s.written)
+    {
+        return Err(conn_err(PROTOCOL_ERROR, "frame on a stream that was never opened"));
     }
     match fh.kind {
         DATA => {
@@ -1114,7 +1139,9 @@ fn frame(
             if fh.flags & ACK == 0 {
                 frame_head(&mut s.ctrl, 8, PING, ACK, 0);
                 s.ctrl.extend_from_slice(p);
-            } else if let Some(t) = s.ping.take() {
+            } else if p[..] == s.pings.to_be_bytes()
+                && let Some(t) = s.ping.take()
+            {
                 // Alive: release the streams held for it.
                 s.rtt = Some(now.saturating_duration_since(t));
             }
@@ -1268,6 +1295,10 @@ fn headers(
         }
     } else if !end_stream {
         return Err(conn_err(PROTOCOL_ERROR, "trailers without END_STREAM"));
+    } else if decoded.status.is_some() {
+        // RFC 9113 §8.1: trailers carry no pseudo-header fields.
+        malformed(s, id, h2_error(PROTOCOL_ERROR, "pseudo-header in trailers"));
+        return Ok(());
     }
     if end_stream {
         end_of_stream(s, id);
@@ -1306,6 +1337,7 @@ fn end_of_stream(s: &mut State, id: u32) {
 async fn drive(h2: Arc<H2Conn>, mut io: Conn) {
     let mut reader = Reader {
         hpack: hpack::Decoder::new(HEADER_TABLE),
+        preface: false,
         partial: None,
         fed: Vec::new(),
     };
@@ -1470,6 +1502,7 @@ mod tests {
     fn reader() -> Reader {
         Reader {
             hpack: hpack::Decoder::new(HEADER_TABLE),
+            preface: true,
             partial: None,
             fed: Vec::new(),
         }
@@ -1522,7 +1555,7 @@ mod tests {
         let mut r = reader();
         let headers = (HEADERS, END_HEADERS, 1);
         // Ends short: the body fails after the DATA that came.
-        let short = h2.open(&get("https://a/"), "a", &flow).expect("open");
+        let short = opened(&h2, &get("https://a/"), &flow);
         feed(&h2, &mut r, headers, &ok_with_length("5")).expect("head");
         assert!(matches!(poll_head(&short), Poll::Ready(Ok(_))));
         let (tx, mut body) = crate::reactor::BodyStream::pair();
@@ -1535,7 +1568,7 @@ mod tests {
         );
         assert!(matches!(rt::run(body.next_chunk()), Some(Err(_))));
         // Runs long, before the body is attached: nothing of it is kept.
-        let long = h2.open(&get("https://a/"), "a", &flow).expect("open");
+        let long = opened(&h2, &get("https://a/"), &flow);
         feed(&h2, &mut r, (HEADERS, END_HEADERS, 3), &ok_with_length("2")).expect("head");
         assert!(matches!(poll_head(&long), Poll::Ready(Ok(_))));
         feed(&h2, &mut r, (DATA, 0, 3), b"abc").expect("no connection error");
@@ -1544,7 +1577,7 @@ mod tests {
         long.attach(&tx, None);
         assert!(matches!(rt::run(body.next_chunk()), Some(Err(_))));
         // HEADERS ending the stream despite content-length 5.
-        let empty = h2.open(&get("https://a/"), "a", &flow).expect("open");
+        let empty = opened(&h2, &get("https://a/"), &flow);
         let flags = END_HEADERS | END_STREAM;
         feed(&h2, &mut r, (HEADERS, flags, 5), &ok_with_length("5")).expect("head");
         assert!(was_reset(&h2, 5, PROTOCOL_ERROR));
@@ -1552,12 +1585,12 @@ mod tests {
         // HEAD: content-length describes the resource, DATA is an error.
         let mut head_req = get("https://a/");
         head_req.method = http::Method::HEAD;
-        let head = h2.open(&head_req, "a", &flow).expect("open");
+        let head = opened(&h2, &head_req, &flow);
         let before = h2.lock().ctrl.len();
         feed(&h2, &mut r, (HEADERS, flags, 7), &ok_with_length("5")).expect("head");
         assert_eq!(h2.lock().ctrl.len(), before, "a complete HEAD response");
         assert!(matches!(poll_head(&head), Poll::Ready(Ok(_))));
-        let head = h2.open(&head_req, "a", &flow).expect("open");
+        let head = opened(&h2, &head_req, &flow);
         feed(&h2, &mut r, (HEADERS, END_HEADERS, 9), &ok_with_length("5")).expect("head");
         feed(&h2, &mut r, (DATA, END_STREAM, 9), b"x").expect("no connection error");
         assert!(was_reset(&h2, 9, PROTOCOL_ERROR));
@@ -1568,11 +1601,21 @@ mod tests {
         );
     }
 
+    /// Open `req` and record its HEADERS as written (what the driver
+    /// does): the peer may answer on it.
+    fn opened(h2: &Arc<H2Conn>, req: &Prepared, flow: &Arc<Flow>) -> StreamRef {
+        let stream = h2.open(req, "a", flow).expect("open");
+        let id = h2.lock().next_id - 2;
+        written(h2, id);
+        stream
+    }
+
     /// The driver wrote `id`'s HEADERS (what `write_streams` records).
     fn written(h2: &H2Conn, id: u32) {
         let mut s = h2.lock();
         s.opening.retain(|&o| o != id);
         s.active += 1;
+        s.written = s.written.max(id);
         let st = s.streams.get_mut(id).expect("stream");
         st.request = None;
         st.counted = true;
@@ -1634,6 +1677,8 @@ mod tests {
 
         let h2 = H2Conn::new(crate::network::current());
         let mut r = reader();
+        // Streams long closed: every id was written once.
+        h2.lock().written = MAX_STREAM_ID;
         let mut overflow = Ok(());
         for i in 0..=CONN_WINDOW as usize / MAX_FRAME {
             // Streams long closed: no stream window, the connection's counts.
@@ -1656,8 +1701,7 @@ mod tests {
         let mut req = get("https://a/");
         req.method = http::Method::POST;
         req.body = Some(Bytes::from(vec![0; 100_000]));
-        let stream = h2.open(&req, "a", &flow).expect("open");
-        written(&h2, 1);
+        let stream = opened(&h2, &req, &flow);
         feed(&h2, &mut r, (HEADERS, END_HEADERS | END_STREAM, 1), &[0x88]).expect("head");
         assert!(matches!(poll_head(&stream), Poll::Ready(Ok(_))));
         let (tx, _body) = crate::reactor::BodyStream::pair();
@@ -1673,8 +1717,7 @@ mod tests {
         let flow = Arc::new(Flow::default());
         let h2 = H2Conn::new(crate::network::current());
         let mut r = reader();
-        let stream = h2.open(&get("https://a/"), "a", &flow).expect("open");
-        written(&h2, 1);
+        let stream = opened(&h2, &get("https://a/"), &flow);
         feed(&h2, &mut r, (HEADERS, END_HEADERS, 1), &[0x88]).expect("head");
         assert!(matches!(poll_head(&stream), Poll::Ready(Ok(_))));
         feed(&h2, &mut r, (DATA, 0, 1), b"not gzip at all").expect("buffered");
@@ -1706,12 +1749,12 @@ mod tests {
             // :status 200, `X: y`.
             (5, &[0x88, 0x00, 0x01, b'X', 0x01, b'y']),
         ] {
-            let bad = h2.open(&get("https://a/"), "a", &flow).expect("open");
+            let bad = opened(&h2, &get("https://a/"), &flow);
             feed(&h2, &mut r, (HEADERS, END_HEADERS, id), block).expect("a stream error");
             assert!(was_reset(&h2, id, PROTOCOL_ERROR), "stream {id}");
             assert!(matches!(poll_head(&bad), Poll::Ready(Err(_))));
         }
-        let good = h2.open(&get("https://a/"), "a", &flow).expect("open");
+        let good = opened(&h2, &get("https://a/"), &flow);
         // :status 200, dynamic entry 62 (`x: y`).
         feed(&h2, &mut r, (HEADERS, END_HEADERS, 7), &[0x88, 0xbe]).expect("head");
         let Poll::Ready(Ok(b)) = poll_head(&good) else {
@@ -1723,8 +1766,83 @@ mod tests {
             "the connection lives on"
         );
         // A real HPACK error is still a connection error.
+        let _next = opened(&h2, &get("https://a/"), &flow);
         let e = feed(&h2, &mut r, (HEADERS, END_HEADERS, 9), &[0x80]);
         assert_eq!(e, Err(COMPRESSION_ERROR));
+    }
+
+    /// The server's first frame must be a SETTINGS that is not an ACK
+    /// (RFC 9113 §3.4).
+    #[test]
+    fn server_preface_must_be_settings() {
+        let h2 = H2Conn::new(crate::network::current());
+        let fresh = || Reader {
+            preface: false,
+            ..reader()
+        };
+        assert_eq!(feed(&h2, &mut fresh(), (PING, 0, 0), &[0; 8]), Err(PROTOCOL_ERROR));
+        assert_eq!(feed(&h2, &mut fresh(), (SETTINGS, ACK, 0), &[]), Err(PROTOCOL_ERROR));
+        let mut r = fresh();
+        assert_eq!(feed(&h2, &mut r, (SETTINGS, 0, 0), &[]), Ok(()));
+        assert_eq!(feed(&h2, &mut r, (PING, 0, 0), &[0; 8]), Ok(()));
+    }
+
+    /// Frames on a stream whose HEADERS were never written, or on a
+    /// server-initiated one (push is off), are connection errors; PRIORITY
+    /// may name any stream (RFC 9113 §5.1).
+    #[test]
+    fn frames_on_unopened_streams_are_connection_errors() {
+        let flow = Arc::new(Flow::default());
+        let h2 = H2Conn::new(crate::network::current());
+        let mut r = reader();
+        let _queued = h2.open(&get("https://a/"), "a", &flow).expect("open");
+        for (kind, payload) in [
+            (HEADERS, &[0x88][..]),
+            (DATA, b"x"),
+            (RST_STREAM, &[0, 0, 0, 8]),
+            (WINDOW_UPDATE, &[0, 0, 0, 1]),
+        ] {
+            let e = feed(&h2, &mut r, (kind, END_HEADERS, 1), payload);
+            assert_eq!(e, Err(PROTOCOL_ERROR), "frame type {kind}");
+        }
+        written(&h2, 1);
+        assert_eq!(feed(&h2, &mut r, (WINDOW_UPDATE, 0, 1), &[0, 0, 0, 1]), Ok(()));
+        let e = feed(&h2, &mut r, (WINDOW_UPDATE, 0, 2), &[0, 0, 0, 1]);
+        assert_eq!(e, Err(PROTOCOL_ERROR), "server-initiated");
+        assert_eq!(feed(&h2, &mut r, (0x2, 0, 9), &[0, 0, 0, 1, 16]), Ok(()), "PRIORITY");
+    }
+
+    /// Each probe carries its own payload: a late ACK of an earlier one
+    /// does not clear the current probe.
+    #[test]
+    fn a_probe_is_cleared_only_by_its_own_ack() {
+        let h2 = H2Conn::new(crate::network::current());
+        let mut r = reader();
+        let t0 = Instant::now();
+        {
+            let mut s = h2.lock();
+            s.send_ping(t0);
+            s.ping = None;
+            s.send_ping(t0);
+        }
+        feed(&h2, &mut r, (PING, ACK, 0), &1u64.to_be_bytes()).expect("stale ACK");
+        assert_eq!(h2.lock().ping, Some(t0), "still waiting for its own");
+        feed(&h2, &mut r, (PING, ACK, 0), &2u64.to_be_bytes()).expect("ACK");
+        assert_eq!(h2.lock().ping, None);
+    }
+
+    /// Trailers carry no pseudo-header fields: one that does is a
+    /// malformed response, reset like a malformed head.
+    #[test]
+    fn trailers_with_a_pseudo_header_reset_the_stream() {
+        let flow = Arc::new(Flow::default());
+        let h2 = H2Conn::new(crate::network::current());
+        let mut r = reader();
+        let _stream = opened(&h2, &get("https://a/"), &flow);
+        feed(&h2, &mut r, (HEADERS, END_HEADERS, 1), &[0x88]).expect("head");
+        let trailers = (HEADERS, END_HEADERS | END_STREAM, 1);
+        feed(&h2, &mut r, trailers, &[0x88]).expect("a stream error");
+        assert!(was_reset(&h2, 1, PROTOCOL_ERROR));
     }
 
     /// SETTINGS that push a stream window past 2^31-1, `RST_STREAM` on
@@ -1774,7 +1892,7 @@ mod tests {
             let flow = Arc::new(Flow::default());
             let h2 = H2Conn::new(crate::network::current());
             let mut r = reader();
-            let stream = h2.open(&get("https://a/"), "a", &flow).expect("open");
+            let stream = opened(&h2, &get("https://a/"), &flow);
             feed(&h2, &mut r, (HEADERS, END_HEADERS, 1), &[0x88]).expect("head");
             assert!(matches!(poll_head(&stream), Poll::Ready(Ok(_))));
             let chunk = vec![0; MAX_FRAME];
@@ -1829,8 +1947,8 @@ mod tests {
             flags: ACK,
             stream: 0,
         };
-        let payload = Bytes::from_static(&[0; 8]).slice(..len);
         let mut s = h2.lock();
+        let payload = Bytes::copy_from_slice(&s.pings.to_be_bytes()[..len]);
         frame(h2, &mut s, &mut r, head, &payload, now).expect("ack");
     }
 
@@ -1886,7 +2004,7 @@ mod tests {
             s.expire(&h2, t0 + STALL).expect("probe");
             assert!(
                 s.ctrl
-                    .ends_with(&[0, 0, 8, PING, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+                    .ends_with(&[0, 0, 8, PING, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])
             );
             assert_eq!(s.ping, Some(t0 + STALL), "new streams held");
             assert_eq!(s.deadline(), Some(t0 + STALL + PROBE_UNKNOWN));
