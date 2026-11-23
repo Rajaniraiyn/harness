@@ -76,6 +76,9 @@ pub(super) struct Scratch {
     prev_chunk: Vec<i32>,
     /// Per cell, the region index the previous query character matched at.
     from: Vec<u16>,
+    /// Per query character, the first and last path position it can take.
+    lo: Vec<usize>,
+    hi: Vec<usize>,
 }
 
 /// Where a match can lie in a path: the first possible start, the end of the
@@ -232,7 +235,7 @@ impl<'a> Query<'a> {
         s: &mut Scratch,
         pos: Option<&mut Vec<usize>>,
     ) -> Option<i32> {
-        let found = self.locate(path, base, mask)?;
+        let found = self.locate(path, base, mask, s)?;
         Some(self.place(path, found, s, pos))
     }
 
@@ -240,32 +243,84 @@ impl<'a> Query<'a> {
     /// segment, from `base`, holds it; else any match), or `None` when it is
     /// not a subsequence. [`Found::upper`] then bounds the score cheaply;
     /// [`place`](Self::place) computes it exactly.
-    pub(super) fn locate(&self, path: &str, base: usize, mask: u32) -> Option<Found> {
+    pub(super) fn locate(
+        &self,
+        path: &str,
+        base: usize,
+        mask: u32,
+        s: &mut Scratch,
+    ) -> Option<Found> {
         if self.q.is_empty() || self.mask & !mask != 0 {
             return None;
         }
         let h = path.as_bytes();
-        let (region, name) = match self.bounds_either(h, base) {
+        let (region, name) = match self.bounds_either(h, base, s) {
             Some(region) => (region, BONUS_NAME),
-            None => (self.bounds_either(h, 0)?, 0),
+            None => (self.bounds_either(h, 0, s)?, 0),
         };
-        // Admissible bound: a placement of `m` characters scores `MATCH` per
-        // character and a boundary bonus per character (twice for the first;
-        // a run carries its first character's bonus, floored at
-        // `BONUS_CONSECUTIVE`), and gaps only subtract. Every bonus is at most
-        // `top`, the best `boundary` of any position the matches can occupy
-        // (the DP region; the greedy window lies inside it too), so a
-        // placement scores at most `m * MATCH + (m + 1) * top`.
-        let top = (region.start..=region.stop)
-            .map(|i| boundary(h, i))
-            .fold(BONUS_CONSECUTIVE, i32::max);
-        let m = self.chars as i32;
+        let cap = if self.ascii {
+            self.cap::<true>(h, s)
+        } else {
+            self.cap::<false>(h, s)
+        };
         let extra = name + self.name_bonus(path, base);
         Some(Found {
             region,
             extra,
-            upper: m * MATCH + (m + 1) * top + extra,
+            upper: cap + extra,
         })
+    }
+
+    /// An upper bound on the placement score (without the name bonuses),
+    /// from the ranges `bounds` left in `s`.
+    ///
+    /// A placement scores `MATCH` per character and a boundary bonus per
+    /// character, minus a penalty per gap. The first character's bonus counts
+    /// twice. A later one gets its own boundary bonus, or, inside a run, the
+    /// run's carried bonus: the largest earlier one, at least
+    /// `BONUS_CONSECUTIVE`. Character `j` can only start between `lo[j]` and
+    /// `hi[j]`, where it equals the character, so its own bonus is at most
+    /// `best[j]`, the largest `boundary` over those positions; the greedy
+    /// window is one such placement too. Hence the first character adds at
+    /// most `2 * best[0]` and character `j` at most
+    /// `max(BONUS_CONSECUTIVE, best[0..=j].max())`. Two neighbours that cannot
+    /// touch (even the latest start of `j` plus its width is short of the
+    /// earliest of `j + 1`) are separated by at least that many bytes: a gap
+    /// of `d >= 1` bytes costs `GAP_START + (d - 1) * GAP_EXTEND`, and it ends
+    /// the run, so `j + 1` gets its own bonus, not the carried one.
+    fn cap<const ASCII: bool>(&self, h: &[u8], s: &Scratch) -> i32 {
+        let m = self.chars;
+        let mut total = m as i32 * MATCH;
+        // Bytes `j` must be separated from the character before it.
+        let mut apart = 0;
+        let mut carried = 0;
+        for j in 0..m {
+            let unit = self.unit::<ASCII>(j);
+            let mut best = 0;
+            for i in s.lo[j]..=s.hi[j] {
+                if self.at::<ASCII>(h[i], h, i, unit) {
+                    best = best.max(boundary(h, i));
+                    if best == BONUS_SEGMENT {
+                        break;
+                    }
+                }
+            }
+            total += if j == 0 {
+                carried = best;
+                2 * best
+            } else if apart > 0 {
+                // A forced gap ends the run: this character has its own bonus.
+                carried = best;
+                best + GAP_START + (apart - 1) * GAP_EXTEND
+            } else {
+                carried = carried.max(best);
+                carried.max(BONUS_CONSECUTIVE)
+            };
+            apart = s.lo.get(j + 1).map_or(0, |&next| {
+                (next.saturating_sub(s.hi[j] + unit.len())) as i32
+            });
+        }
+        total
     }
 
     /// The exact score of a located match; with `pos`, the matched byte offsets.
@@ -305,29 +360,43 @@ impl<'a> Query<'a> {
 
     /// Subsequence check over `h[from..]`, skipping ahead with memchr.
     /// Positions are where characters start: `end` and `stop` are starts of
-    /// the last one.
-    fn bounds<const ASCII: bool>(&self, h: &[u8], from: usize) -> Option<Bounds> {
+    /// the last one. On success `s.lo[j]` is the earliest position character
+    /// `j` can take (the greedy match from the left) and `s.hi[j]` the latest
+    /// (the greedy match from the right).
+    fn bounds<const ASCII: bool>(&self, h: &[u8], from: usize, s: &mut Scratch) -> Option<Bounds> {
         let m = self.chars;
-        let start = from + self.find::<ASCII>(self.unit::<ASCII>(0), h.get(from..)?)?;
+        s.lo.clear();
+        let mut end = from + self.find::<ASCII>(self.unit::<ASCII>(0), h.get(from..)?)?;
+        s.lo.push(end);
         // Each later character is found after the previous one.
-        let mut end = start;
         for j in 1..m {
             let after = end + self.unit::<ASCII>(j - 1).len();
             end = after + self.find::<ASCII>(self.unit::<ASCII>(j), h.get(after..)?)?;
+            s.lo.push(end);
         }
         let stop = self
             .rfind::<ASCII>(self.unit::<ASCII>(m - 1), &h[end..])
             .map_or(end, |i| end + i);
-        Some(Bounds { start, end, stop })
+        s.hi.clear();
+        s.hi.resize(m, stop);
+        for j in (0..m - 1).rev() {
+            let at = self.rfind::<ASCII>(self.unit::<ASCII>(j), &h[..s.hi[j + 1]]);
+            s.hi[j] = at.map_or(s.lo[j], |at| at.max(s.lo[j]));
+        }
+        Some(Bounds {
+            start: s.lo[0],
+            end,
+            stop,
+        })
     }
 
     /// [`bounds`](Self::bounds) monomorphized for an ASCII query, which never
     /// compares more than a byte per character.
-    fn bounds_either(&self, h: &[u8], from: usize) -> Option<Bounds> {
+    fn bounds_either(&self, h: &[u8], from: usize, s: &mut Scratch) -> Option<Bounds> {
         if self.ascii {
-            self.bounds::<true>(h, from)
+            self.bounds::<true>(h, from, s)
         } else {
-            self.bounds::<false>(h, from)
+            self.bounds::<false>(h, from, s)
         }
     }
 
@@ -583,16 +652,48 @@ mod tests {
             (0..len).map(|_| alphabet[next(alphabet.len())]).collect()
         };
         for _ in 0..if cfg!(miri) { 40 } else { 20_000 } {
-            let (path, q) = (word(&mut next, 30), word(&mut next, 3));
+            let path = word(&mut next, 30);
+            // Half the queries are subsequences of the path, so long queries
+            // match too.
+            let q: String = if next(2) == 0 {
+                word(&mut next, 3)
+            } else {
+                let mut kept: String = path.chars().filter(|_| next(3) == 0).take(8).collect();
+                if kept.is_empty() {
+                    kept.push('a');
+                }
+                kept
+            };
             let m = mask(path.as_bytes());
             let query = Query::new(&q);
             let at = base(&path);
             let exact = query.score(&path, at, m, &mut Scratch::default(), None);
-            let bound = query.locate(&path, at, m).map(Found::upper);
+            let bound = query
+                .locate(&path, at, m, &mut Scratch::default())
+                .map(Found::upper);
             assert_eq!(exact.is_some(), bound.is_some(), "{q:?} in {path:?}");
             if let (Some(e), Some(b)) = (exact, bound) {
                 assert!(e <= b, "{q:?} in {path:?}: score {e} > bound {b}");
             }
+        }
+    }
+
+    /// When the placement is forced the bound is the score itself, so ties
+    /// between such candidates are settled without the DP.
+    #[test]
+    fn the_bound_is_tight_when_the_placement_is_forced() {
+        for (q, path) in [
+            ("mn", "src/file_1_main.rs"),
+            ("ab", "a_b"),
+            ("main", "main"),
+        ] {
+            let (m, at) = (mask(path.as_bytes()), base(path));
+            let query = Query::new(q);
+            let bound = query
+                .locate(path, at, m, &mut Scratch::default())
+                .map(Found::upper);
+            let exact = query.score(path, at, m, &mut Scratch::default(), None);
+            assert_eq!(bound, exact, "{q} in {path}");
         }
     }
 
@@ -644,7 +745,7 @@ mod tests {
     fn check<const ASCII: bool>(q: &str, path: &str) {
         let h = path.as_bytes();
         let query = Query::new(q);
-        let Some(b) = query.bounds::<ASCII>(h, 0) else {
+        let Some(b) = query.bounds::<ASCII>(h, 0, &mut Scratch::default()) else {
             return;
         };
         let mut pos = Vec::new();
