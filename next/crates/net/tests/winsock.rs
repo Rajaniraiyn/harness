@@ -279,11 +279,11 @@ fn tls_peer(
 
     socket
         .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
+        .expect("TLS peer setup");
     socket
         .set_write_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
-    let certificate = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+        .expect("TLS peer setup");
+    let certificate = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).expect("TLS peer setup");
     let private = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
         certificate.signing_key.serialize_der(),
     ));
@@ -291,13 +291,13 @@ fn tls_peer(
         rustls::crypto::ring::default_provider().into(),
     )
     .with_safe_default_protocol_versions()
-    .unwrap()
+    .expect("TLS peer setup")
     .with_no_client_auth()
     .with_single_cert(vec![certificate.cert.der().clone()], private)
-    .unwrap();
+    .expect("TLS peer setup");
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     BufReader::new(rustls::StreamOwned::new(
-        rustls::ServerConnection::new(config.into()).unwrap(),
+        rustls::ServerConnection::new(config.into()).expect("TLS peer setup"),
         socket,
     ))
 }
