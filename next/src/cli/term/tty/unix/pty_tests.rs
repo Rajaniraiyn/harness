@@ -223,7 +223,9 @@ fn stop_continue_and_kill_on_a_pty() {
     assert!(!pty.cooked() && pty.nonblocking());
 
     signal(&child, libc::SIGTSTP);
-    // The handler writes the escapes after the modes: seeing them means the tty is cooked.
+    // The handler puts the flags back after the escapes (the escape write must not block),
+    // so only the stop itself shows the whole restore is done.
+    wait_stopped(&child);
     pty.expect("\x1b[?2004l");
     assert!(pty.cooked() && !pty.nonblocking(), "restored for the shell");
 
