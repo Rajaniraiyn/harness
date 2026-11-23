@@ -46,12 +46,11 @@ impl Client {
     /// # Errors
     ///
     /// The OS stack is unavailable, for example a missing libcurl.
-    #[expect(
-        clippy::needless_pass_by_value,
-        reason = "Phase 0 stub; its unit consumes the arguments"
-    )]
     pub fn new(config: Config) -> Result<Self, Error> {
-        todo!("U5/U6/U7/U8/U9a: the OS transport")
+        Ok(Self {
+            transport: crate::os::transport(&config)?,
+            config: Arc::new(config),
+        })
     }
 
     /// A client over `transport`, for tests, recorders, tunnels and other stacks.

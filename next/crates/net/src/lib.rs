@@ -30,12 +30,20 @@ pub mod headers;
 #[cfg(feature = "http")]
 mod http;
 mod method;
+mod os;
 mod redirect;
 mod request;
 mod status;
 mod text;
 mod transport;
 mod url;
+
+#[cfg(target_os = "linux")]
+mod curl;
+#[cfg(all(windows, not(feature = "winsock")))]
+mod winhttp;
+#[cfg(all(windows, feature = "winsock"))]
+mod winsock;
 
 pub mod sse;
 pub mod ws;
