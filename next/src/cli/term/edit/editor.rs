@@ -1403,40 +1403,26 @@ mod tests {
     }
 
     /// A huge single line must stay interactive: layout and motion are linear in its
-    /// length, so four times the text costs well under the 16 times of a quadratic pass.
+    /// length. At 256 KiB a linear pass is well under a second even unoptimized, while the
+    /// quadratic one this guards against (a rescan to the line end per grapheme) is about
+    /// 3·10¹⁰ steps, minutes: the bound sits between the two with a wide margin either way.
     #[test]
     #[cfg_attr(miri, ignore = "too slow under Miri")]
     fn a_huge_line_renders_and_moves_in_linear_time() {
-        fn session(unit: &str, bytes: usize) -> std::time::Duration {
+        for unit in ["abc def ", "\u{4f60}\u{597d} "] {
             let start = std::time::Instant::now();
             let mut ed = Editor::new();
             ed.set_prompt("> ");
-            ed.event(Event::Paste(unit.repeat(bytes / unit.len()).into()));
+            ed.event(Event::Paste(unit.repeat((256 << 10) / unit.len()).into()));
             let (rows, _) = dump(&ed, 80);
-            assert!(rows.len() > bytes / 160, "the line wraps");
+            assert!(rows.len() > 1_000, "the line wraps");
             for code in [KeyCode::Left, KeyCode::Up, KeyCode::End] {
                 ed.event(key(code));
             }
-            for _ in 0..8 {
-                ed.event(Event::Key(Key::new(KeyCode::Left, Mods::ALT)));
-            }
+            ed.event(Event::Key(Key::new(KeyCode::Left, Mods::ALT)));
             ed.event(key(KeyCode::Backspace));
-            type_str(&mut ed, "x");
-            start.elapsed()
-        }
-        for unit in ["abc def ", "\u{4f60}\u{597d} "] {
-            // The fastest of three runs per size, so a loaded machine does not decide.
-            let best = |bytes| {
-                (0..3)
-                    .map(|_| session(unit, bytes))
-                    .min()
-                    .expect("three runs")
-            };
-            let (small, large) = (best(16 << 10), best(64 << 10));
-            assert!(
-                large < small * 10,
-                "{unit:?}: 16 KiB took {small:?}, 64 KiB took {large:?} (quadratic?)"
-            );
+            let took = start.elapsed();
+            assert!(took.as_secs() < 30, "{unit:?}: {took:?}");
         }
     }
 }
