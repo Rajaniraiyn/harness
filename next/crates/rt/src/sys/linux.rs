@@ -1,27 +1,20 @@
 //! Linux / Android: registrations in the one epoll set, timerfd timers, a thread per job,
-//! and `block_on` parked on the set. Phase 0 minimal; U2 adds the signal pipe, QoS knobs
-//! and timer slack.
+//! `block_on` led from the set, and the per-thread QoS knobs.
 
 use std::{
-    cell::Cell,
-    future::Future,
     io,
-    num::NonZeroU32,
     os::fd::{AsFd, BorrowedFd, RawFd},
-    pin::pin,
-    sync::{
-        Arc, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicBool, Ordering},
-    },
-    task::{Context, Poll, Wake, Waker},
-    thread::{self, Thread},
-    time::Instant,
+    sync::atomic::Ordering,
+    time::{Duration, Instant},
 };
 
 use rustix::{
     event::epoll::{self, EventFlags},
     io::Errno,
-    time::{Itimerspec, TimerfdClockId, TimerfdFlags, TimerfdTimerFlags, Timespec},
+    time::{
+        ClockId, Itimerspec, TimerfdClockId, TimerfdFlags, TimerfdTimerFlags, Timespec,
+        clock_gettime,
+    },
 };
 
 use super::Callback;
@@ -30,8 +23,10 @@ use crate::{
     epoll::{Driver, Entry},
 };
 
+mod block_on;
+mod qos;
 mod work;
-pub(crate) use work::submit;
+pub(crate) use {block_on::block_on, qos::set_qos, work::submit};
 
 pub(crate) type Raw = RawFd;
 
@@ -109,11 +104,12 @@ impl Drop for WaitReg {
 /// A timerfd, level-triggered in the set; `dispatch` drains it before the callback.
 pub(crate) struct TimerReg {
     driver: &'static Driver,
+    qos: Qos,
     entry: Option<Box<Entry>>,
 }
 
 impl TimerReg {
-    pub(crate) fn new(_qos: Qos, callback: Callback) -> io::Result<Self> {
+    pub(crate) fn new(qos: Qos, callback: Callback) -> io::Result<Self> {
         let driver = crate::epoll::driven()?;
         let fd = rustix::time::timerfd_create(
             TimerfdClockId::Monotonic,
@@ -121,6 +117,7 @@ impl TimerReg {
         )?;
         let reg = TimerReg {
             driver,
+            qos,
             entry: Some(Entry::new(callback, Some(fd))),
         };
         epoll::add(driver.epoll(), reg.fd(), reg.entry().data(), EventFlags::IN)?;
@@ -139,35 +136,52 @@ impl TimerReg {
             .expect("a timer entry owns its timerfd")
     }
 
-    fn arm(&self, value: Timespec) {
-        let zero = Timespec {
-            tv_sec: 0,
-            tv_nsec: 0,
-        };
+    fn arm(&self, flags: TimerfdTimerFlags, value: Timespec) {
         let spec = Itimerspec {
-            it_interval: zero,
+            it_interval: ZERO,
             it_value: value,
         };
-        // Settime on a valid timerfd with a normalized value cannot fail.
-        let _ = rustix::time::timerfd_settime(self.fd(), TimerfdTimerFlags::empty(), &spec);
+        rustix::time::timerfd_settime(self.fd(), flags, &spec)
+            .expect("timerfd_settime on our own timerfd with a normalized time cannot fail");
     }
 
     pub(crate) fn set(&self, at: Instant) {
+        // `Instant` first: the clock read after it can only make the deadline later.
         let delay = at.saturating_duration_since(Instant::now());
-        // A zero value disarms a timerfd: a due deadline fires after 1 ns instead.
-        let delay = delay.max(std::time::Duration::from_nanos(1));
-        self.arm(Timespec {
-            tv_sec: delay.as_secs().try_into().unwrap_or(i64::MAX),
-            tv_nsec: delay.subsec_nanos().into(),
-        });
+        let now = clock_gettime(ClockId::Monotonic);
+        let now = (now.tv_sec as u128) * NANOS + now.tv_nsec as u128;
+        let due = due(now, delay, self.qos);
+        self.arm(
+            TimerfdTimerFlags::ABSTIME,
+            Timespec {
+                tv_sec: i64::try_from(due / NANOS).unwrap_or(i64::MAX),
+                tv_nsec: (due % NANOS) as _,
+            },
+        );
     }
 
     pub(crate) fn cancel(&self) {
-        self.arm(Timespec {
-            tv_sec: 0,
-            tv_nsec: 0,
-        });
+        self.arm(TimerfdTimerFlags::empty(), ZERO);
     }
+}
+
+const ZERO: Timespec = Timespec {
+    tv_sec: 0,
+    tv_nsec: 0,
+};
+const NANOS: u128 = 1_000_000_000;
+
+/// The `CLOCK_MONOTONIC` nanosecond a timer set `delay` after `now` fires at: the deadline
+/// rounded up to a multiple of the largest power of two within the class's leeway. timerfd
+/// has no slack of its own, and an absolute grid is what lets timers set at different
+/// times land on one wakeup: never early, late by less than the leeway.
+fn due(now: u128, delay: Duration, qos: Qos) -> u128 {
+    let grid = qos
+        .leeway(delay)
+        .as_nanos()
+        .checked_ilog2()
+        .map_or(1, |bits| 1 << bits);
+    (now + delay.as_nanos()).next_multiple_of(grid)
 }
 
 impl Drop for TimerReg {
@@ -179,126 +193,40 @@ impl Drop for TimerReg {
     }
 }
 
-/// One `block_on` thread's waker: a flag, an unpark, and (while this thread leads, parked
-/// in `poll` on the set) the set's eventfd.
-struct Signal {
-    driver: &'static Driver,
-    thread: Thread,
-    notified: AtomicBool,
-    leading: AtomicBool,
-}
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
 
-impl Wake for Signal {
-    fn wake(self: Arc<Self>) {
-        self.wake_by_ref();
-    }
+    use super::{Qos, due};
 
-    fn wake_by_ref(self: &Arc<Self>) {
-        // SeqCst pairs with `wait`'s store of `leading` then load of `notified`: one of the
-        // two sides always sees the other (no wake lost between "lead" and "poll").
-        if self.notified.swap(true, Ordering::SeqCst) {
-            return;
-        }
-        if self.leading.load(Ordering::SeqCst) {
-            if thread::current().id() != self.thread.id() {
-                self.driver.wake();
+    const MS: Duration = Duration::from_millis(1);
+
+    #[test]
+    fn due_is_never_early_and_within_the_leeway() {
+        for qos in [Qos::Background, Qos::Default, Qos::Interactive] {
+            for now in [0, 1, 999_999_937, 123_456_789_012_345] {
+                for delay in [Duration::ZERO, MS / 2, MS, 33 * MS, 160 * MS, 10_000 * MS] {
+                    let exact = now + delay.as_nanos();
+                    let due = due(now, delay, qos);
+                    let leeway = qos.leeway(delay).as_nanos();
+                    assert!(due >= exact, "{qos:?} {delay:?}: early");
+                    assert!(
+                        due - exact <= leeway,
+                        "{qos:?} {delay:?}: later than leeway"
+                    );
+                }
             }
-        } else {
-            self.thread.unpark();
         }
     }
-}
 
-/// Held by the one `block_on` thread that waits on the set and dispatches (the leader).
-static LEADER: Mutex<()> = Mutex::new(());
-/// `block_on` threads parked while another leads; the leader unparks them when it stops.
-static FOLLOWERS: Mutex<Vec<Thread>> = Mutex::new(Vec::new());
-
-thread_local! {
-    static IN_BLOCK_ON: Cell<bool> = const { Cell::new(false) };
-}
-
-fn followers() -> MutexGuard<'static, Vec<Thread>> {
-    FOLLOWERS.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-/// Clears the nesting flag on exit, also on unwind.
-struct Nested;
-
-impl Drop for Nested {
-    fn drop(&mut self) {
-        IN_BLOCK_ON.set(false);
+    #[test]
+    fn due_lands_timers_set_at_different_times_on_one_instant() {
+        let (a, b) = (
+            due(1_000, 160 * MS, Qos::Default),
+            due(900, 160 * MS, Qos::Default),
+        );
+        assert_eq!(a, b, "same grid cell");
+        let exact = |now| due(now, 160 * MS, Qos::Interactive);
+        assert_eq!(exact(1_000), 1_000 + 160_000_000, "interactive is exact");
     }
-}
-
-/// Concurrent calls share the set leader / follower style: one leads (waits in `poll` on
-/// the set and dispatches every callback), the others park until woken or until the
-/// leader steps down, when one of them takes over.
-pub(crate) fn block_on<F: Future>(future: F) -> F::Output {
-    assert!(
-        !IN_BLOCK_ON.replace(true),
-        "rt::block_on: nested block_on on one thread would deadlock"
-    );
-    let _nested = Nested;
-    let (driver, _active) = match crate::epoll::enter_block_on() {
-        Ok(Some(entered)) => entered,
-        Ok(None) => panic!("rt::block_on: an embedder drives the epoll set (rt::epoll::claim)"),
-        Err(error) => panic!("rt::block_on: {error}"),
-    };
-    let mut future = pin!(future);
-    let signal = Arc::new(Signal {
-        driver,
-        thread: thread::current(),
-        notified: AtomicBool::new(false),
-        leading: AtomicBool::new(false),
-    });
-    let waker = Waker::from(Arc::clone(&signal));
-    let mut cx = Context::from_waker(&waker);
-    loop {
-        signal.notified.store(false, Ordering::Release);
-        if let Poll::Ready(output) = future.as_mut().poll(&mut cx) {
-            return output;
-        }
-        wait(&signal);
-    }
-}
-
-/// Returns once `signal` is notified: leading the set if nobody does, else parked.
-fn wait(signal: &Signal) {
-    let budget = const { NonZeroU32::new(256).expect("256 is not zero") };
-    while !signal.notified.load(Ordering::Acquire) {
-        // Listed before trying, so a leader stepping down in between still unparks us.
-        followers().push(thread::current());
-        let lead = LEADER.try_lock();
-        if let Ok(leading) = lead {
-            followers().retain(|t| t.id() != signal.thread.id());
-            signal.leading.store(true, Ordering::SeqCst);
-            let set = signal.driver.fd();
-            while !signal.notified.load(Ordering::SeqCst) {
-                let mut fds = [rustix::event::PollFd::new(
-                    &set,
-                    rustix::event::PollFlags::IN,
-                )];
-                // EINTR only means "look again".
-                let _ = rustix::event::poll(&mut fds, None);
-                signal.driver.dispatch(budget);
-            }
-            signal.leading.store(false, Ordering::SeqCst);
-            drop(leading);
-            for follower in followers().iter() {
-                follower.unpark();
-            }
-        } else {
-            drop(lead);
-            if !signal.notified.load(Ordering::Acquire) {
-                thread::park();
-            }
-            followers().retain(|t| t.id() != signal.thread.id());
-        }
-    }
-}
-
-/// Applies `qos` to the calling thread (the `rt::qos` table).
-pub(crate) fn set_qos(qos: Qos) -> io::Result<()> {
-    todo!("U2: the per-OS knob table")
 }

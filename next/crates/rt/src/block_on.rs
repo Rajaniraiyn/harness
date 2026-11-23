@@ -22,8 +22,9 @@ use std::{
 ///   first use and drives itself (callbacks run on this thread, inside
 ///   [`Driver::dispatch`](crate::epoll::Driver::dispatch)). Create rt objects inside the
 ///   future (or after the set is claimed): before that their creation fails fast with
-///   `Unsupported`. Phase 0: concurrent `block_on` calls on Linux run one at a time
-///   (U2 shares the driving between them).
+///   `Unsupported`. Concurrent calls share the driving: one thread leads (waits on the
+///   set and dispatches every callback), the others park until a wake or until the leader
+///   steps down and one of them takes over.
 ///
 /// # Panics
 ///
