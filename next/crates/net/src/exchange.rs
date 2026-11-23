@@ -850,7 +850,7 @@ mod tests {
     /// a `Full` producer parks until the resume callback unparks it.
     #[test]
     fn cross_thread_producer_and_consumer() {
-        const CHUNKS: u32 = 4000;
+        const CHUNKS: u32 = if cfg!(miri) { 60 } else { 4000 };
         let producer = Arc::new(OnceLock::<thread::Thread>::new());
         let signal = Arc::clone(&producer);
         let (tx, mut pending) = with_window(Method::Get, 1024, move |event| {
@@ -900,7 +900,7 @@ mod tests {
     /// to a hang, and the cancel runs exactly once.
     #[test]
     fn cross_thread_cancel() {
-        for _ in 0..50 {
+        for _ in 0..if cfg!(miri) { 3 } else { 50 } {
             let (body, rx, probe) = open(HIGH_WATER);
             let producer = thread::spawn(move || {
                 let mut pushes = 0;
