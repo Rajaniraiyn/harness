@@ -5,7 +5,10 @@ use std::{
     future::poll_fn,
     net::{IpAddr, SocketAddr},
     ptr::{null, null_mut},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use windows_sys::Win32::{Foundation::HANDLE, Networking::WinSock as ws, System::IO::OVERLAPPED};
@@ -18,6 +21,11 @@ struct Lookup {
     overlapped: UnsafeCell<OVERLAPPED>,
     result: UnsafeCell<*mut ws::ADDRINFOEXW>,
     cancel: UnsafeCell<HANDLE>,
+    /// From the start of the lookup until its completion routine begins: the only time the
+    /// cancel handle is valid. The routine ends it, and a cancel takes it first, so no cancel
+    /// starts once the resolver is completing (cancelling may run the routine inline, so
+    /// nothing is held across the call).
+    live: AtomicBool,
     done: Signal<Result<Vec<SocketAddr>, i32>>,
     name: Vec<u16>,
     hints: ws::ADDRINFOEXW,
@@ -34,9 +42,12 @@ struct Cancel<'a>(Option<&'a Lookup>);
 
 impl Drop for Cancel<'_> {
     fn drop(&mut self) {
-        if let Some(lookup) = self.0 {
-            // SAFETY: this is the handle location from the pending GetAddrInfoExW;
-            // its callback still runs after cancellation.
+        if let Some(lookup) = self.0
+            && lookup.live.swap(false, Ordering::AcqRel)
+        {
+            // SAFETY: this is the handle location from the pending GetAddrInfoExW, and its
+            // completion routine has not begun (it clears `live` first); the routine still
+            // runs after cancellation.
             unsafe { ws::GetAddrInfoExCancel(lookup.cancel.get()) };
         }
     }
@@ -45,6 +56,7 @@ impl Drop for Cancel<'_> {
 unsafe extern "system" fn resolved(error: u32, _count: u32, ov: *const OVERLAPPED) {
     // SAFETY: the caller lent one Arc whose first member is this OVERLAPPED.
     let lookup = unsafe { Arc::from_raw(ov.cast::<Lookup>()) };
+    lookup.live.store(false, Ordering::Release);
     // SAFETY: the completion has exclusive access to the resolver's final output.
     let result = unsafe { *lookup.result.get() };
     let mut addrs = Vec::new();
@@ -84,6 +96,7 @@ pub(super) async fn resolve(host: &str, port: u16) -> Result<Vec<SocketAddr>, Er
         overlapped: UnsafeCell::new(OVERLAPPED::default()),
         result: UnsafeCell::new(null_mut()),
         cancel: UnsafeCell::new(null_mut()),
+        live: AtomicBool::new(false),
         done: Signal::default(),
         name: host.encode_utf16().chain([0]).collect(),
         hints: ws::ADDRINFOEXW {
@@ -100,6 +113,7 @@ pub(super) async fn resolve(host: &str, port: u16) -> Result<Vec<SocketAddr>, Er
         lookup.done.watch(cx.waker());
         if !std::mem::replace(&mut started, true) {
             let lent = Arc::into_raw(Arc::clone(&lookup));
+            lookup.live.store(true, Ordering::Release);
             // SAFETY: all parameters used after the call live in the Arc lent to the callback.
             let code = unsafe {
                 ws::GetAddrInfoExW(
@@ -136,7 +150,25 @@ pub(super) async fn resolve(host: &str, port: u16) -> Result<Vec<SocketAddr>, Er
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        future::Future,
+        pin::pin,
+        task::{Context, Waker},
+    };
+
     use super::resolve;
+
+    /// A lookup dropped at any point of its life, including as its completion runs, cancels
+    /// without touching a finished resolver's handle.
+    #[test]
+    fn dropping_a_lookup_in_flight_is_safe() {
+        for _ in 0..200 {
+            let mut lookup = pin!(resolve("localhost", 80));
+            let _ = lookup
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()));
+        }
+    }
 
     #[test]
     fn localhost_resolves_on_winsock() {

@@ -40,7 +40,7 @@ impl Drop for Handle {
 struct Resolve {
     resolver: Handle,
     _session: Arc<Handle>,
-    done: Signal<Vec<Option<Url>>>,
+    done: Signal<Result<Vec<Option<Url>>, Error>>,
     url: Vec<u16>,
     pac: Option<Vec<u16>>,
 }
@@ -126,12 +126,11 @@ impl System {
         let mut resolving = None;
         poll_fn(|cx| {
             if resolving.is_none() {
-                resolving = start(Arc::clone(&session), url, autologon, cx.waker())?;
+                resolving = Some(start(Arc::clone(&session), url, autologon, cx.waker())?);
             }
-            if let Some((context, _registration)) = &resolving {
-                context.done.poll(cx).map(Ok)
-            } else {
-                Poll::Ready(Ok(vec![None]))
+            match &resolving {
+                Some((context, _registration)) => context.done.poll(cx),
+                None => Poll::Pending,
             }
         })
         .await
@@ -143,13 +142,12 @@ fn start(
     url: &Url,
     autologon: Autologon,
     wake: &Waker,
-) -> Result<Option<(Arc<Resolve>, Registration)>, Error> {
+) -> Result<(Arc<Resolve>, Registration), Error> {
     let mut raw = null_mut();
     // SAFETY: live asynchronous session and writable output handle.
     let status = unsafe { wh::WinHttpCreateProxyResolver(session.0, &raw mut raw) };
     if status != 0 {
-        return Err(Error::new(Kind::Connect, "WinHttpCreateProxyResolver")
-            .with_code(crate::Code::Os(status.cast_signed())));
+        return Err(resolver_error("WinHttpCreateProxyResolver", status));
     }
     let (detect, pac) = user_config();
     let context = Arc::new(Resolve {
@@ -187,47 +185,82 @@ fn start(
             registration.0,
         )
     };
-    Ok((status == ERROR_IO_PENDING).then_some((context, registration)))
+    // The resolver always answers through the callback: anything else is a failure, and a
+    // failure to learn the policy is never a licence to go direct.
+    if status == ERROR_IO_PENDING {
+        Ok((context, registration))
+    } else {
+        Err(resolver_error("WinHttpGetProxyForUrlEx", status))
+    }
+}
+
+fn resolver_error(context: &'static str, status: u32) -> Error {
+    Error::new(Kind::Connect, context).with_code(crate::Code::Os(status.cast_signed()))
 }
 
 unsafe extern "system" fn completed(
     handle: *mut c_void,
     id: usize,
     status: u32,
-    _info: *mut c_void,
-    _size: u32,
+    info: *mut c_void,
+    size: u32,
 ) {
     let context = lock(registry()).get(&id).and_then(Weak::upgrade);
     let Some(context) = context else { return };
     let hops = match status {
         wh::WINHTTP_CALLBACK_STATUS_GETPROXYFORURL_COMPLETE => proxy_result(handle),
-        wh::WINHTTP_CALLBACK_STATUS_REQUEST_ERROR => vec![None],
+        wh::WINHTTP_CALLBACK_STATUS_REQUEST_ERROR => {
+            let code = if info.is_null() || (size as usize) < size_of::<wh::WINHTTP_ASYNC_RESULT>()
+            {
+                0
+            } else {
+                // SAFETY: REQUEST_ERROR supplies a WINHTTP_ASYNC_RESULT.
+                unsafe { info.cast::<wh::WINHTTP_ASYNC_RESULT>().read_unaligned() }.dwError
+            };
+            Err(resolver_error("WinHttpGetProxyForUrlEx", code))
+        }
         _ => return,
     };
     context.done.finish(hops);
 }
 
-fn proxy_result(handle: *mut c_void) -> Vec<Option<Url>> {
+fn proxy_result(handle: *mut c_void) -> Result<Vec<Option<Url>>, Error> {
     let mut result = wh::WINHTTP_PROXY_RESULT::default();
     // SAFETY: completion has delivered a result; handle is live throughout the callback.
-    if unsafe { wh::WinHttpGetProxyResult(handle, &raw mut result) } != 0 {
-        return vec![None];
+    let status = unsafe { wh::WinHttpGetProxyResult(handle, &raw mut result) };
+    if status != 0 {
+        return Err(resolver_error("WinHttpGetProxyResult", status));
     }
-    let mut hops = Vec::new();
-    if !result.pEntries.is_null() {
+    let hops = if result.pEntries.is_null() {
+        route(&[])
+    } else {
         // SAFETY: the returned result owns cEntries initialized entries.
-        let entries = unsafe { slice::from_raw_parts(result.pEntries, result.cEntries as usize) };
-        for entry in entries {
-            if entry.fProxy == 0 {
-                hops.push(None);
-            } else if let Some(url) = proxy_url(entry) {
-                hops.push(Some(url));
-            }
-        }
-    }
+        route(unsafe { slice::from_raw_parts(result.pEntries, result.cEntries as usize) })
+    };
     // SAFETY: result is owned by this call and nothing still borrows its entries.
     unsafe { wh::WinHttpFreeProxyResult(&raw mut result) };
-    if hops.is_empty() { vec![None] } else { hops }
+    hops
+}
+
+/// The hops the resolver's policy names, in its order: a direct entry is a direct hop, a proxy
+/// entry we can speak to a proxy hop. A result with no usable hop is an error, not a direct
+/// connection the policy never allowed.
+fn route(entries: &[wh::WINHTTP_PROXY_RESULT_ENTRY]) -> Result<Vec<Option<Url>>, Error> {
+    let hops: Vec<_> = entries
+        .iter()
+        .filter_map(|entry| {
+            if entry.fProxy == 0 {
+                Some(None)
+            } else {
+                proxy_url(entry).map(Some)
+            }
+        })
+        .collect();
+    if hops.is_empty() {
+        Err(Error::new(Kind::Connect, "no usable proxy route"))
+    } else {
+        Ok(hops)
+    }
 }
 
 fn proxy_url(entry: &wh::WINHTTP_PROXY_RESULT_ENTRY) -> Option<Url> {
@@ -280,4 +313,54 @@ fn user_config() -> (bool, Option<Vec<u16>>) {
         }
     }
     (config.fAutoDetect != 0, pac)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn proxy(scheme: u32, host: &[u16]) -> wh::WINHTTP_PROXY_RESULT_ENTRY {
+        wh::WINHTTP_PROXY_RESULT_ENTRY {
+            fProxy: 1,
+            ProxyScheme: scheme as _,
+            pwszProxy: host.as_ptr().cast_mut(),
+            ProxyPort: 8080,
+            ..Default::default()
+        }
+    }
+
+    /// The resolver naming only routes we cannot use, or none, never becomes a direct
+    /// connection: the policy did not allow one.
+    #[test]
+    fn a_result_without_a_usable_hop_is_an_error() {
+        let host: Vec<u16> = "proxy.example\0".encode_utf16().collect();
+        assert!(route(&[]).is_err());
+        let socks = proxy(wh::WINHTTP_INTERNET_SCHEME_SOCKS as u32, &host);
+        assert!(route(&[socks]).is_err());
+    }
+
+    #[test]
+    fn direct_and_http_proxy_entries_are_hops_in_the_policys_order() {
+        let host: Vec<u16> = "proxy.example\0".encode_utf16().collect();
+        let http = proxy(wh::WINHTTP_INTERNET_SCHEME_HTTP as u32, &host);
+        let direct = wh::WINHTTP_PROXY_RESULT_ENTRY::default();
+        let hops = route(&[http, direct]).expect("hops");
+        assert_eq!(hops.len(), 2);
+        assert_eq!(
+            hops[0].as_ref().map(Url::as_str),
+            Some("http://proxy.example:8080/")
+        );
+        assert!(hops[1].is_none());
+    }
+
+    /// Whatever the machine's policy is, the resolver answers with hops or fails: it never
+    /// hangs and never invents a direct route.
+    #[test]
+    fn the_system_resolver_answers_for_a_remote_origin() {
+        let url: Url = "http://origin.invalid/".parse().expect("url");
+        let hops = rt::block_on(System::default().resolve(&url, Autologon::Never));
+        if let Ok(hops) = hops {
+            assert_ne!(hops, []);
+        }
+    }
 }

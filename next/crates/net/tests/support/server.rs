@@ -1008,7 +1008,7 @@ fn ws<S: Read + Write>(h: &Head, c: &mut Conn<S>) -> io::Result<()> {
 }
 
 /// Read one client frame and unmask it; an unmasked client frame is an error.
-fn read_frame(r: &mut impl Read) -> io::Result<(bool, u8, Vec<u8>)> {
+pub(crate) fn read_frame(r: &mut impl Read) -> io::Result<(bool, u8, Vec<u8>)> {
     let mut h = [0u8; 2];
     r.read_exact(&mut h)?;
     if h[1] & 0x80 == 0 {
@@ -1128,4 +1128,38 @@ fn base64(bytes: &[u8]) -> String {
         }
     }
     s
+}
+
+/// Accepts one connection on `listener` and completes the WebSocket upgrade by hand, for tests
+/// that must see exactly which frames the client wrote and in which order. Returns the stream
+/// and a reader over it.
+pub(crate) fn raw_ws_accept(
+    listener: &std::net::TcpListener,
+) -> (std::net::TcpStream, io::BufReader<std::net::TcpStream>) {
+    let (mut stream, _) = listener.accept().expect("accept");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("timeout");
+    let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+    let mut key = String::new();
+    loop {
+        let mut line = String::new();
+        assert_ne!(reader.read_line(&mut line).expect("head"), 0, "EOF in head");
+        if line == "\r\n" {
+            break;
+        }
+        if let Some((name, value)) = line.split_once(':')
+            && name.eq_ignore_ascii_case("sec-websocket-key")
+        {
+            value.trim().clone_into(&mut key);
+        }
+    }
+    let accept = base64(&sha1(format!("{key}{WS_GUID}").as_bytes()));
+    write!(
+        stream,
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+         Sec-WebSocket-Accept: {accept}\r\n\r\n"
+    )
+    .expect("101");
+    (stream, reader)
 }

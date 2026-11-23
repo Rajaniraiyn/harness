@@ -148,7 +148,12 @@ impl Session {
         url: &Url,
         lane: Lane,
     ) -> Result<(Handle, Handle), Error> {
-        let host = wide(url.host());
+        // WinHttpConnect takes an IPv6 literal in its bracketed URL form.
+        let host = if url.host().contains(':') {
+            wide(&format!("[{}]", url.host()))
+        } else {
+            wide(url.host())
+        };
         let path = wide(url.path_and_query());
         let method = wide(method.as_str());
         let secure = if url.scheme_is_https() {
