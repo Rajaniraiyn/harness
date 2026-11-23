@@ -137,7 +137,7 @@ mod proofs {
     /// RFC 9110 method rewrite, the hop bound is never exceeded, and everything else (or a
     /// zero limit) returns the response.
     #[kani::proof]
-    #[kani::unwind(4)]
+    #[kani::unwind(16)]
     fn decision_follows_the_policy() {
         let code: u16 = kani::any();
         kani::assume((100..600).contains(&code));
@@ -172,7 +172,7 @@ mod proofs {
     /// A hop to another origin keeps no credential: the header the client strips is gone,
     /// whatever else was sent.
     #[kani::proof]
-    #[kani::unwind(6)]
+    #[kani::unwind(16)]
     fn cross_origin_strips_credentials() {
         let mut headers = Headers::new();
         headers.append("authorization", "x").unwrap();

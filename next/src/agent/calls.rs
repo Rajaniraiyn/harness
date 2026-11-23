@@ -261,8 +261,14 @@ mod proofs {
         } else {
             Slot::Running(())
         };
-        let first = result("a", "one");
-        let second = result("a", "two");
+        let result = |output: &'static str| ToolResult {
+            id: CallId::new("a"),
+            output: Text::from_static(output),
+            is_error: false,
+            truncated: false,
+        };
+        let first = result("one");
+        let second = result("two");
         assert!(slot.resolve(first.clone()).is_some());
         assert!(slot.resolve(second).is_none());
         assert!(matches!(slot, Slot::Done(r) if r == first));
