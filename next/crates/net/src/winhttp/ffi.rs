@@ -27,9 +27,14 @@ pub(super) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 #[derive(Debug)]
 pub(super) struct Handle(Raw);
 
-// SAFETY: WinHTTP handles can be moved between threads.
+// SAFETY: an HINTERNET has no thread affinity: WinHTTP accepts it, and closes it, on any
+// thread, and its status callbacks already run on WinHTTP's own threads.
 unsafe impl Send for Handle {}
-// SAFETY: WinHTTP's API is thread-safe. Gate serializes closure against calls.
+// SAFETY: `&Handle` only hands out the raw value; every use of it is an `unsafe` WinHTTP call
+// justified where it is made. WinHTTP synchronizes its own handle state (concurrent calls on
+// one request are refused with ERROR_WINHTTP_INCORRECT_HANDLE_STATE, never undefined), and the
+// one call that ends the handle's life, `WinHttpCloseHandle`, needs `&mut` (Drop) or goes
+// through `Gate`, which waits for every entered call first.
 unsafe impl Sync for Handle {}
 
 impl Handle {
