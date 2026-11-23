@@ -15,6 +15,7 @@ default = []
 # Windows: net's own h1 / h2 / WebSocket / QUIC / h3 over Winsock instead of
 # WinHTTP (SPEC §4.2). Additive: it only switches what `Client::new` builds.
 winsock = [
+    "dep:miniz_oxide",
     "dep:windows-sys",
     "windows-sys/Win32_Networking_WinSock",
     "windows-sys/Win32_Networking_WinHttp",
@@ -33,10 +34,17 @@ futures-core = { workspace = true }
 memchr = { workspace = true }
 http = { workspace = true, optional = true }
 
-# U9a adds miniz_oxide (Winsock content decoding) behind `winsock`.
+# The Winsock stack only (`winsock`): content decoding, SSPI and the RNG. Optional, so the
+# default WinHTTP build links none of it (SPEC 4.2, gate G4).
+miniz_oxide = { workspace = true, optional = true }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { workspace = true, optional = true, features = ["Win32_Foundation"] }
+windows-sys = { workspace = true, optional = true, features = [
+    "Win32_Foundation",
+    "Win32_Security_Authentication_Identity",
+    "Win32_Security_Credentials",
+    "Win32_Security_Cryptography",
+] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 jni = { workspace = true }
