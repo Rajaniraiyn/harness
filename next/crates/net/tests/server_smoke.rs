@@ -202,6 +202,28 @@ fn redirect_chains_and_cross_origin() {
 }
 
 #[test]
+fn the_solo_origin_is_its_own_keep_alive_listener() {
+    let server = server::start();
+    let (solo, plain, alt) = (server.solo_url("/"), server.url("/"), server.alt_url("/"));
+    assert!(solo != plain && solo != alt, "a listener of its own");
+    let addr = solo
+        .strip_prefix("http://")
+        .and_then(|rest| rest.strip_suffix('/'))
+        .expect("a plaintext origin");
+    let mut s = TcpStream::connect(addr).expect("connect");
+    s.set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("timeout");
+    let mut r = BufReader::new(s.try_clone().expect("clone"));
+    for _ in 0..2 {
+        s.write_all(get("/small?tag=solo").as_bytes())
+            .expect("write");
+        assert_eq!(read_response(&mut r).status, 200);
+    }
+    let seen = server.seen("/small?tag=solo");
+    assert_eq!(seen[0].conn, seen[1].conn);
+}
+
+#[test]
 fn connection_close_is_echoed_and_honoured() {
     let mut s = connect();
     s.write_all(b"GET /small?tag=close HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
