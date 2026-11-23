@@ -303,7 +303,6 @@ fn tls_serves_small_to_a_client_trusting_the_cert() {
     assert!(server.tls_url(path).starts_with("https://"));
 }
 
-#[cfg(net_test_tls)]
 mod http2 {
     use std::future::{Future, poll_fn};
     use std::pin::Pin;
@@ -314,12 +313,13 @@ mod http2 {
     use h2::client::{ResponseFuture, SendRequest};
     use h2::{Reason, RecvStream, SendStream};
     use http::{Request, Response, Version};
-    use rustls::pki_types::ServerName;
     use tokio::io::{AsyncRead, AsyncWrite};
     use tokio::net::TcpStream;
     use tokio::task::JoinHandle;
 
-    use super::{pattern, server, tls_config};
+    #[cfg(net_test_tls)]
+    use super::tls_config;
+    use super::{pattern, server};
 
     fn check(test: impl Future<Output = ()>) {
         tokio::runtime::Builder::new_current_thread()
@@ -336,14 +336,26 @@ mod http2 {
     struct Client {
         send: SendRequest<Bytes>,
         driver: JoinHandle<Result<(), h2::Error>>,
+        /// The origin's URL for a path.
+        url: fn(&str) -> String,
     }
 
     impl Client {
+        /// Prior-knowledge HTTP/2 over plaintext.
+        async fn h2c() -> Self {
+            let url = server::start().h2c_url("");
+            let authority = url.strip_prefix("http://").expect("plaintext origin");
+            let tcp = TcpStream::connect(authority).await.expect("TCP");
+            Self::handshake(tcp, |path| server::start().h2c_url(path)).await
+        }
+
+        /// HTTP/2 negotiated over TLS (ALPN).
+        #[cfg(net_test_tls)]
         async fn tls() -> Self {
             let server = server::start();
             let tcp = TcpStream::connect(server.tls_addr()).await.expect("TCP");
             let config = tls_config(server, b"h2");
-            let name = ServerName::try_from("localhost").expect("name");
+            let name = rustls::pki_types::ServerName::try_from("localhost").expect("name");
             let tls = tokio_rustls::TlsConnector::from(config)
                 .connect(name, tcp)
                 .await
@@ -353,14 +365,18 @@ mod http2 {
                 Some(&b"h2"[..]),
                 "TLS selected HTTP/2"
             );
-            Self::handshake(tls).await
+            Self::handshake(tls, |path| server::start().tls_url(path)).await
         }
 
-        async fn handshake(io: impl AsyncRead + AsyncWrite + Unpin + Send + 'static) -> Self {
+        async fn handshake(
+            io: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+            url: fn(&str) -> String,
+        ) -> Self {
             let (send, conn) = h2::client::handshake(io).await.expect("h2 handshake");
             Self {
                 send,
                 driver: tokio::spawn(conn),
+                url,
             }
         }
 
@@ -380,7 +396,7 @@ mod http2 {
 
         async fn get(&mut self, path: &str) -> (ResponseFuture, SendStream<Bytes>) {
             self.start(
-                Request::get(server::start().tls_url(path))
+                Request::get((self.url)(path))
                     .version(Version::HTTP_2)
                     .body(Bytes::new())
                     .expect("request"),
@@ -406,7 +422,7 @@ mod http2 {
     #[test]
     fn small_bytes_echo_and_connection_serials() {
         check(async {
-            let mut client = Client::tls().await;
+            let mut client = Client::h2c().await;
             let small = "/small?tag=h2-serial";
             let bytes = "/bytes?n=150000&chunked=1&tag=h2-serial";
             let echo = "/echo?tag=h2-serial";
@@ -440,7 +456,7 @@ mod http2 {
             );
 
             let payload = pattern(90_000);
-            let request = Request::post(server::start().tls_url(echo))
+            let request = Request::post((client.url)(echo))
                 .version(Version::HTTP_2)
                 .header("authorization", "Bearer h2-fixture")
                 .header("content-type", "text/x-test")
@@ -482,7 +498,7 @@ mod http2 {
                 .collect();
             assert_eq!(repeated, ["first", "second"]);
 
-            let response = Client::tls()
+            let response = Client::h2c()
                 .await
                 .response("/small?tag=h2-other-conn")
                 .await;
@@ -494,7 +510,7 @@ mod http2 {
     #[test]
     fn sse_and_both_stalls_allow_concurrent_streams() {
         check(async {
-            let mut client = Client::tls().await;
+            let mut client = Client::h2c().await;
             let silent = "/stall?tag=h2-silent";
             let headed = "/stall?head=1&tag=h2-headed";
             let sse = "/sse?n=3&gap_ms=1&size=2&tag=h2-sse";
@@ -536,7 +552,7 @@ mod http2 {
     #[test]
     fn short_and_long_bodies_fail_only_their_streams() {
         check(async {
-            let mut client = Client::tls().await;
+            let mut client = Client::h2c().await;
             for path in [
                 "/short?declared=40&sent=3&tag=h2-mismatch",
                 "/long?declared=3&sent=40&tag=h2-mismatch",
@@ -571,7 +587,7 @@ mod http2 {
     #[test]
     fn redirects_missing_routes_and_websocket_over_h2() {
         check(async {
-            let mut client = Client::tls().await;
+            let mut client = Client::h2c().await;
             let first = "/redirect?to=/echo%3Fkey%3Dvalue&status=307&hops=2&tag=h2-redirect";
             let response = client.response(first).await;
             assert_eq!(response.status(), 307);
@@ -609,7 +625,7 @@ mod http2 {
     #[test]
     fn close_sends_a_reply_then_goaway() {
         check(async {
-            let mut client = Client::tls().await;
+            let mut client = Client::h2c().await;
             let response = client.response("/close?tag=h2-close").await;
             assert_eq!(response.status(), 200);
             assert!(!response.headers().contains_key("connection"));
@@ -618,7 +634,9 @@ mod http2 {
                 b"closing\n"
             );
 
-            let Client { mut send, driver } = client;
+            let Client {
+                mut send, driver, ..
+            } = client;
             driver.await.expect("driver task").expect("graceful GOAWAY");
             let error = poll_fn(|cx| send.poll_ready(cx))
                 .await
@@ -629,29 +647,19 @@ mod http2 {
         });
     }
 
+    #[cfg(net_test_tls)]
     #[test]
-    fn plaintext_origin_accepts_prior_knowledge() {
+    fn tls_negotiates_http2_for_the_same_routes() {
         check(async {
-            let path = "/small?tag=h2c";
-            let url = server::start().h2c_url(path);
-            let uri: http::Uri = url.parse().expect("h2c URI");
-            assert_eq!(uri.scheme_str(), Some("http"));
-            let tcp = TcpStream::connect(uri.authority().expect("authority").as_str())
-                .await
-                .expect("TCP");
-            let mut client = Client::handshake(tcp).await;
-            let request = Request::get(uri)
-                .version(Version::HTTP_2)
-                .body(Bytes::new())
-                .expect("request");
-            let response = client.start(request).await.0.await.expect("head");
+            let mut client = Client::tls().await;
+            let response = client.response("/small?tag=h2-tls").await;
             assert_eq!(response.version(), Version::HTTP_2);
-            assert_eq!(response.status(), 200);
             assert_eq!(
                 read_body(response.into_body()).await.expect("body"),
-                b"hello, world\n"
+                b"hello, world
+"
             );
-            assert_eq!(server::start().seen(path).len(), 1);
+            assert_eq!(server::start().seen("/small?tag=h2-tls").len(), 1);
         });
     }
 }
