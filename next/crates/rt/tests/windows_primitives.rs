@@ -10,7 +10,7 @@ use std::{
     process::Command,
     ptr,
     sync::{
-        Arc, Mutex,
+        Arc, Barrier, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc::{self, RecvTimeoutError},
     },
@@ -457,5 +457,95 @@ fn timers_never_fire_early_under_load() {
         .collect();
     for thread in threads {
         thread.join().expect("a timer fired early or twice");
+    }
+}
+
+/// Two timers whose callbacks drop each other at the same moment: each fence would wait for
+/// the other callback, so neither may run inline inside a callback.
+#[test]
+fn timers_dropping_each_other_do_not_deadlock() {
+    type Slot = Arc<Mutex<Option<Timer>>>;
+
+    fn timer_dropping(
+        other: &Slot,
+        barrier: &Arc<Barrier>,
+        done: &mpsc::Sender<()>,
+        qos: Qos,
+    ) -> Timer {
+        let (other, barrier, done) = (Arc::clone(other), Arc::clone(barrier), done.clone());
+        Timer::new(qos, move || {
+            // Both callbacks are running before either drops the other's timer.
+            barrier.wait();
+            let victim = other.lock().expect("slot").take();
+            drop(victim);
+            let _ = done.send(());
+        })
+        .expect("timer")
+    }
+
+    for qos in [Qos::Default, Qos::Interactive, Qos::Background] {
+        for _ in 0..20 {
+            let (a, b): (Slot, Slot) = (Arc::default(), Arc::default());
+            let barrier = Arc::new(Barrier::new(2));
+            let (done, finished) = mpsc::channel();
+            *a.lock().expect("slot") = Some(timer_dropping(&b, &barrier, &done, qos));
+            *b.lock().expect("slot") = Some(timer_dropping(&a, &barrier, &done, qos));
+            for slot in [&a, &b] {
+                let guard = slot.lock().expect("slot");
+                guard.as_ref().expect("timer").set(Instant::now());
+            }
+            for _ in 0..2 {
+                finished
+                    .recv_timeout(WAIT)
+                    .expect("a callback finished: no deadlock");
+            }
+        }
+    }
+}
+
+/// `set` racing `cancel` on many threads leaves the timer consistent: the next `set`
+/// fires exactly once, and a `cancel` after the race leaves it quiet.
+#[test]
+fn set_and_cancel_race_without_losing_the_next_set() {
+    for qos in [Qos::Default, Qos::Interactive, Qos::Utility] {
+        let (timer, fires) = counting_timer(qos);
+        let timer = Arc::new(timer);
+        let racers: Vec<_> = (0..8)
+            .map(|n| {
+                let timer = Arc::clone(&timer);
+                std::thread::spawn(move || {
+                    for _ in 0..200 {
+                        if n % 2 == 0 {
+                            timer.set(Instant::now() + Duration::from_millis(1));
+                        } else {
+                            timer.cancel();
+                        }
+                    }
+                })
+            })
+            .collect();
+        for racer in racers {
+            racer.join().expect("racer");
+        }
+        // Whatever the race left, drain it, then the next set must fire once.
+        timer.cancel();
+        std::thread::sleep(Duration::from_millis(40));
+        while fires.try_recv().is_ok() {}
+        let at = Instant::now() + Duration::from_millis(2);
+        timer.set(at);
+        let at_fire = fires.recv_timeout(WAIT).expect("the final set fired");
+        assert!(at_fire >= at, "{qos:?}: fired early");
+        assert_eq!(
+            fires.recv_timeout(Duration::from_millis(60)),
+            Err(RecvTimeoutError::Timeout),
+            "{qos:?}: one fire for the final set"
+        );
+        timer.set(Instant::now() + Duration::from_millis(30));
+        timer.cancel();
+        assert_eq!(
+            fires.recv_timeout(Duration::from_millis(80)),
+            Err(RecvTimeoutError::Timeout),
+            "{qos:?}: cancel after the race disarms"
+        );
     }
 }

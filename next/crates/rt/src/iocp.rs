@@ -49,7 +49,7 @@ pub struct Io<H: AsRawHandle + Send + 'static, T: 'static> {
 /// close, in field order: the object, then the callback, then the handle.
 struct Inner<H: AsRawHandle, T: 'static> {
     io: PTP_IO,
-    callback: Box<Callback<T>>,
+    _callback: Box<Callback<T>>,
     handle: H,
 }
 
@@ -125,7 +125,7 @@ impl<H: AsRawHandle + Send + Sync + 'static, T: Send + 'static> Io<H, T> {
         Ok(Io {
             inner: ManuallyDrop::new(Inner {
                 io,
-                callback,
+                _callback: callback,
                 handle,
             }),
         })
@@ -183,8 +183,7 @@ impl<H: AsRawHandle + Send + 'static, T: 'static> Drop for Io<H, T> {
         // abort. Nothing pending is not an error.
         // SAFETY: `handle` is open; a null `OVERLAPPED` cancels every operation on it.
         unsafe { CancelIoEx(inner.handle.as_raw_handle(), ptr::null()) };
-        let context = ptr::from_ref::<Callback<T>>(&inner.callback).cast::<c_void>();
-        retire(context, move || drop(inner));
+        retire(move || drop(inner));
     }
 }
 

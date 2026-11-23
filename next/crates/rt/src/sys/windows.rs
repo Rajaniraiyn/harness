@@ -67,11 +67,6 @@ thread_local! {
     static CURRENT: Cell<*const c_void> = const { Cell::new(ptr::null()) };
 }
 
-/// The context pointer of a Thread Pool object: a thin pointer to its boxed callback.
-fn context(callback: &Callback) -> *mut c_void {
-    ptr::from_ref(callback).cast_mut().cast()
-}
-
 /// Runs `callback` with `context` marked current, so a drop inside it defers its fence.
 pub(crate) fn enter(context: *const c_void, callback: impl FnOnce()) {
     let outer = CURRENT.replace(context);
@@ -79,23 +74,22 @@ pub(crate) fn enter(context: *const c_void, callback: impl FnOnce()) {
     CURRENT.set(outer);
 }
 
-/// Runs the callback behind `context`.
-///
-/// # Safety
-///
-/// `context` came from [`context`] and its box outlives every callback of the object.
-unsafe fn run(context: *mut c_void) {
-    // SAFETY: the caller guarantees `context` points at a live `Callback`.
-    let callback = unsafe { &*context.cast::<Callback>() };
-    enter(context, callback);
+/// What a wait's callbacks share: its callback, and whether the wait was dropped. A
+/// callback the pool had already queued when the drop stopped the wait must not run user
+/// code once the drop returned.
+struct WaitCtx {
+    stopped: AtomicBool,
+    callback: Callback,
 }
 
-/// Runs the teardown of an object whose callbacks use `context` (fence them, close the
-/// object, free the box): now, or, when this thread is inside such a callback (the fence
-/// would wait for itself), on a Thread Pool work item. If the pool refuses the item the
-/// teardown is leaked; the object is never freed under a live callback.
-pub(crate) fn retire(context: *const c_void, teardown: impl FnOnce() + Send + 'static) {
-    if CURRENT.get() != context {
+/// Runs the teardown of an object (fence its callbacks, close it, free its box): now, or,
+/// when this thread is inside any rt callback, on a Thread Pool work item. The fence waits
+/// for the object's running callbacks, so inline it would deadlock against itself, or
+/// against another object's callback that is dropping this callback's own object in turn.
+/// The caller stops the object first. If the pool refuses the item the teardown is leaked;
+/// the object is never freed under a live callback.
+pub(crate) fn retire(teardown: impl FnOnce() + Send + 'static) {
+    if CURRENT.get().is_null() {
         return teardown();
     }
     let mut deferred = Deferred(Some(teardown));
@@ -124,7 +118,7 @@ impl<F> Drop for Deferred<F> {
 pub(crate) struct WaitReg {
     wait: PTP_WAIT,
     handle: RawHandle,
-    callback: Option<Box<Callback>>,
+    ctx: Option<Box<WaitCtx>>,
 }
 
 // SAFETY: the Thread Pool wait APIs are thread-safe; `handle` is owned by the `Wait`
@@ -140,7 +134,10 @@ unsafe extern "system" fn on_wait(
     _result: u32,
 ) {
     // SAFETY: the box is freed only after the wait is stopped and its callbacks fenced.
-    unsafe { run(context) }
+    let ctx = unsafe { &*context.cast::<WaitCtx>() };
+    if !ctx.stopped.load(Ordering::Acquire) {
+        enter(context, &ctx.callback);
+    }
 }
 
 /// Creates a Thread Pool wait whose callback runs `context`.
@@ -174,12 +171,15 @@ impl WaitReg {
         qos: Qos,
         callback: Callback,
     ) -> io::Result<Self> {
-        let callback = Box::new(callback);
-        let wait = create_wait(context(&callback), qos, Some(on_wait))?;
+        let ctx = Box::new(WaitCtx {
+            stopped: AtomicBool::new(false),
+            callback,
+        });
+        let wait = create_wait(ptr::from_ref(&*ctx).cast_mut().cast(), qos, Some(on_wait))?;
         Ok(WaitReg {
             wait,
             handle,
-            callback: Some(callback),
+            ctx: Some(ctx),
         })
     }
 
@@ -196,13 +196,15 @@ impl WaitReg {
 
 impl Drop for WaitReg {
     fn drop(&mut self) {
-        // SAFETY: `wait` is open; a null handle stops waiting, so the handle may close next.
-        unsafe { SetThreadpoolWait(self.wait, ptr::null_mut(), ptr::null()) };
-        if let Some(callback) = self.callback.take() {
+        if let Some(ctx) = self.ctx.take() {
+            // A callback already queued sees this and runs nothing.
+            ctx.stopped.store(true, Ordering::Release);
+            // SAFETY: `wait` is open; a null handle stops waiting, so the handle may close next.
+            unsafe { SetThreadpoolWait(self.wait, ptr::null_mut(), ptr::null()) };
             let wait = self.wait;
-            retire(context(&callback), move || {
+            retire(move || {
                 close_wait(wait);
-                drop(callback);
+                drop(ctx);
             });
         }
     }
@@ -441,11 +443,14 @@ impl TimerReg {
 
     pub(crate) fn cancel(&self) {
         let core = self.core();
-        *core.lock() = None;
+        // Held through the disarming, so a concurrent `set` is neither lost nor disarmed.
+        let mut deadline = core.lock();
+        *deadline = None;
         core.cancel_coarse();
         if let Some(Some(precise)) = core.precise.get() {
             precise.cancel();
         }
+        drop(deadline);
     }
 }
 
@@ -453,8 +458,7 @@ impl Drop for TimerReg {
     fn drop(&mut self) {
         self.cancel();
         if let Some(mut core) = self.core.take() {
-            let context = core.context();
-            retire(context, move || {
+            retire(move || {
                 let coarse = core.coarse.load(Ordering::Relaxed);
                 // SAFETY: `coarse` is open and stopped; off its callbacks, the fence is legal.
                 unsafe { WaitForThreadpoolTimerCallbacks(coarse, 1) };
