@@ -14,7 +14,12 @@ workspace = true
 default = []
 # Windows: net's own h1 / h2 / WebSocket / QUIC / h3 over Winsock instead of
 # WinHTTP (SPEC §4.2). Additive: it only switches what `Client::new` builds.
-winsock = []
+winsock = [
+    "dep:windows-sys",
+    "windows-sys/Win32_Networking_WinSock",
+    "windows-sys/Win32_Networking_WinHttp",
+    "windows-sys/Win32_System_IO",
+]
 # `From` conversions to and from the `http` crate's types (SPEC §A28).
 http = ["dep:http"]
 # `net::testing::MockTransport` for embedders' tests (also on under cfg(test)).
@@ -29,6 +34,9 @@ memchr = { workspace = true }
 http = { workspace = true, optional = true }
 
 # U9a adds miniz_oxide (Winsock content decoding) behind `winsock`.
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, optional = true, features = ["Win32_Foundation"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 jni = { workspace = true }
