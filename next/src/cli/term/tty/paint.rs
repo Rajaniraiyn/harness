@@ -124,13 +124,14 @@ impl Shape {
             Mark::Continuation => out.extend_from_slice(b"\x1b]133;A;k=s\x07"),
         }
         let mut open = mark != Mark::None;
-        let mut current = Style::TEXT;
+        let mut current = RESET;
         let mut columns = 0;
         let (mut cell, mut cell_col, mut cell_style) = (start..start, 0, Style::TEXT);
         for (text, style) in row.runs() {
-            if style != current {
-                out.extend_from_slice(sgr(style, caps).as_bytes());
-                current = style;
+            let want = sgr(style, caps);
+            if want != current {
+                out.extend_from_slice(want.as_bytes());
+                current = want;
             }
             if open && style != Style::PROMPT {
                 out.extend_from_slice(b"\x1b]133;B\x07");
@@ -147,7 +148,7 @@ impl Shape {
             }
             columns += width(run);
         }
-        if current != Style::TEXT {
+        if current != RESET {
             out.extend_from_slice(RESET.as_bytes());
         }
         if open {
@@ -555,11 +556,14 @@ impl Painter {
         if to.col >= self.cols {
             let line = &self.next.lines[usize::from(to.row)];
             let _ = write!(self.out, "\x1b[{}G", line.cell_col + 1);
-            let style = line.cell_style;
-            self.out.extend_from_slice(sgr(style, self.caps).as_bytes());
+            let style = sgr(line.cell_style, self.caps);
+            let styled = style != RESET;
+            if styled {
+                self.out.extend_from_slice(style.as_bytes());
+            }
             self.out
                 .extend_from_slice(&self.next.image[line.cell.clone()]);
-            if style != Style::TEXT {
+            if styled {
                 self.out.extend_from_slice(RESET.as_bytes());
             }
         } else if to.col == 0 {
@@ -633,7 +637,7 @@ fn sgr(style: Style, caps: Caps) -> &'static str {
         Style::MATCH => ("\x1b[0;1;36m", "\x1b[0;1m"),
         Style::DIM | Style::PLACEHOLDER => ("\x1b[0;2m", "\x1b[0;2m"),
         Style::ATOM => ("\x1b[0;4m", "\x1b[0;4m"),
-        Style::MENU_SEL => ("\x1b[0;7m", "\x1b[0;7m"),
+        Style::MENU_SEL | Style::SELECTION => ("\x1b[0;7m", "\x1b[0;7m"),
         _ => (RESET, RESET),
     };
     if caps.color { colored } else { plain }
@@ -1198,6 +1202,42 @@ mod tests {
         }
     }
 
+    const PIECES: &[&str] = &["a", "bc", " ", "日", "x", "yz"];
+
+    /// Up to four rows of random text no wider than `cols`, hard or soft wrapped.
+    fn random_rows(rand: &mut impl FnMut(usize) -> usize, cols: usize) -> Frame {
+        let mut frame = Frame::default();
+        for _ in 0..rand(5) {
+            let target = rand(cols + 1);
+            let (mut text, mut used) = (String::new(), 0);
+            for _ in 0..8 {
+                let piece = PIECES[rand(PIECES.len())];
+                if used + width(piece) <= target {
+                    text.push_str(piece);
+                    used += width(piece);
+                }
+            }
+            let row = frame.push_row();
+            row.push(&text, Style::TEXT);
+            if rand(2) == 0 {
+                row.set_soft_wrapped();
+            }
+        }
+        frame
+    }
+
+    /// Up to four random pieces, now and then followed by a line end.
+    fn random_text(rand: &mut impl FnMut(usize) -> usize) -> String {
+        let mut text = String::new();
+        for _ in 0..=rand(4) {
+            text.push_str(PIECES[rand(PIECES.len())]);
+            if rand(4) == 0 {
+                text.push('\n');
+            }
+        }
+        text
+    }
+
     /// Random frames, prints and finishes replayed through the painter into [`Screen`]:
     /// after every draw the terminal shows exactly the frame's rows with the cursor where
     /// the frame wants it (pending after a full row's last cell when it asks), and nothing
@@ -1206,7 +1246,6 @@ mod tests {
     /// Covers soft wrap, wide characters, shrinking, growing, pending wrap and open lines.
     #[test]
     fn draws_match_a_terminal_model() {
-        const PIECES: &[&str] = &["a", "bc", " ", "日", "x", "yz"];
         let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
         let mut rand = move |n: usize| {
             seed ^= seed << 13;
@@ -1226,13 +1265,7 @@ mod tests {
                 let ctx = format!("session {session} step {step}, width {cols}");
                 match rand(10) {
                     0 | 1 => {
-                        let mut text = String::new();
-                        for _ in 0..=rand(4) {
-                            text.push_str(PIECES[rand(PIECES.len())]);
-                            if rand(4) == 0 {
-                                text.push('\n');
-                            }
-                        }
+                        let text = random_text(&mut rand);
                         p.print(&text);
                         screen.feed(&take(&mut p));
                         alone.print(&text);
@@ -1264,23 +1297,7 @@ mod tests {
                     }
                     _ => {}
                 }
-                let mut frame = Frame::default();
-                for _ in 0..rand(5) {
-                    let target = rand(cols + 1);
-                    let (mut text, mut used) = (String::new(), 0);
-                    for _ in 0..8 {
-                        let piece = PIECES[rand(PIECES.len())];
-                        if used + width(piece) <= target {
-                            text.push_str(piece);
-                            used += width(piece);
-                        }
-                    }
-                    let row = frame.push_row();
-                    row.push(&text, Style::TEXT);
-                    if rand(2) == 0 {
-                        row.set_soft_wrapped();
-                    }
-                }
+                let mut frame = random_rows(&mut rand, cols);
                 let widths: Vec<usize> = frame
                     .rows()
                     .map(|r| r.runs().map(|(t, _)| width(t)).sum())
@@ -1433,6 +1450,7 @@ mod tests {
                 );
             }
             assert_eq!(sgr(Style::MENU_SEL, caps), "\x1b[0;7m");
+            assert_eq!(sgr(Style::SELECTION, caps), sgr(Style::MENU_SEL, caps));
             assert_eq!(sgr(Style::ATOM, caps), "\x1b[0;4m");
             assert_eq!(sgr(Style::TEXT, caps), RESET);
         }
@@ -1625,21 +1643,21 @@ mod tests {
         for (frame, window, caret) in [
             (numbered(6, 5), &["r3", "r4", "r5"][..], 2),
             // Inside the window: it stays.
-            (numbered(6, 4), ["r3", "r4", "r5"], 1),
+            (numbered(6, 4), &["r3", "r4", "r5"], 1),
             // Above it: the window moves up to the caret.
-            (numbered(6, 1), ["r1", "r2", "r3"], 0),
-            (numbered(6, 0), ["r0", "r1", "r2"], 0),
-            (numbered(6, 2), ["r0", "r1", "r2"], 2),
+            (numbered(6, 1), &["r1", "r2", "r3"], 0),
+            (numbered(6, 0), &["r0", "r1", "r2"], 0),
+            (numbered(6, 2), &["r0", "r1", "r2"], 2),
             // Below it: the caret is the last row.
-            (numbered(6, 3), ["r1", "r2", "r3"], 2),
+            (numbered(6, 3), &["r1", "r2", "r3"], 2),
             // The frame shrinks under the window.
-            (numbered(4, 3), ["r1", "r2", "r3"], 2),
-            (numbered(2, 1), ["r0", "r1"], 1),
+            (numbered(4, 3), &["r1", "r2", "r3"], 2),
+            (numbered(2, 1), &["r0", "r1"], 1),
         ] {
             p.draw(&frame);
             screen.feed(&take(&mut p));
             assert!(!screen.above);
-            assert_eq!(screen.text(0), window, "caret {caret}");
+            assert_eq!(trim(screen.text(0)), window, "caret {caret}");
             assert_eq!(screen.row, caret);
         }
     }
