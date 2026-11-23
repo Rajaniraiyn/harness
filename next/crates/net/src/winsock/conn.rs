@@ -371,7 +371,6 @@ pub(super) fn deliver(
         decoder: Decoder::new(framing),
         inflate: coding.map(Inflater::new),
         compressed: Bytes::new(),
-        finished_coding: false,
         framed: false,
         reuse: reuse.filter(|_| keep),
     };
@@ -486,7 +485,6 @@ struct Transfer {
     decoder: Decoder,
     inflate: Option<Inflater>,
     compressed: Bytes,
-    finished_coding: bool,
     framed: bool,
     reuse: Option<(Shared, Key)>,
 }
@@ -512,34 +510,27 @@ impl Transfer {
         loop {
             if let Some(inflater) = &mut self.inflate {
                 let room = self.sender.room();
-                if room == 0 && self.sender.stopped() {
-                    return Poll::Pending;
-                }
-                if room > 0 && !self.finished_coding {
-                    let mut out = BytesMut::new();
-                    let (used, done) = inflater.step(&self.compressed, room, &mut out)?;
-                    self.compressed.advance(used);
-                    self.finished_coding = done;
-                    if !out.is_empty() {
-                        ready!(self.push(out.freeze()))?;
-                        continue;
+                if room == 0 {
+                    if self.sender.stopped() {
+                        return Poll::Pending;
                     }
-                    if used != 0 {
-                        continue;
-                    }
+                    continue;
                 }
-                if self.finished_coding && !self.compressed.is_empty() {
-                    return Poll::Ready(Err(Error::new(
-                        Kind::Protocol,
-                        "trailing compressed bytes",
-                    )));
+                let mut out = BytesMut::new();
+                let (used, _) = inflater.step(&self.compressed, room, &mut out)?;
+                self.compressed.advance(used);
+                if !out.is_empty() {
+                    ready!(self.push(out.freeze()))?;
+                    continue;
+                }
+                if used != 0 {
+                    continue;
                 }
             }
             if self.framed {
-                return Poll::Ready(if self.inflate.is_some() && !self.finished_coding {
-                    Err(Error::new(Kind::Protocol, "truncated compressed response"))
-                } else {
-                    Ok(())
+                return Poll::Ready(match &self.inflate {
+                    Some(inflater) => inflater.finish(self.compressed.len()),
+                    None => Ok(()),
                 });
             }
             let (step, used) = self.decoder.step(&self.wire.input)?;
@@ -547,12 +538,6 @@ impl Transfer {
                 Step::Data(range) => {
                     let data = self.wire.input.split_to(used).freeze().slice(range);
                     if self.inflate.is_some() {
-                        if self.finished_coding {
-                            return Poll::Ready(Err(Error::new(
-                                Kind::Protocol,
-                                "trailing compressed bytes",
-                            )));
-                        }
                         if self.compressed.is_empty() {
                             self.compressed = data;
                         } else {
@@ -564,7 +549,7 @@ impl Transfer {
                         ready!(self.push(data))?;
                     }
                 }
-                Step::Done { .. } => {
+                Step::Done => {
                     self.wire.input.advance(used);
                     if !self.wire.input.is_empty() {
                         return Poll::Ready(Err(Error::new(

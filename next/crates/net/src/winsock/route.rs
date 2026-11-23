@@ -2,7 +2,7 @@
 
 use super::{
     State,
-    auth::{self, Handshake, Scheme},
+    auth::{self, Handshake},
     conn::{Wire, authority},
     dial,
     h1::{self, Decoder, Framing, ResponseHead, Step},
@@ -160,8 +160,8 @@ pub(super) async fn drain(
         let (step, used) = decoder.step(&wire.input)?;
         wire.input.advance(used);
         match step {
-            Step::Done { .. } if wire.input.is_empty() => return Ok(()),
-            Step::Done { .. } => {
+            Step::Done if wire.input.is_empty() => return Ok(()),
+            Step::Done => {
                 return Err(Error::new(
                     Kind::Protocol,
                     "bytes after authentication response",
@@ -180,7 +180,7 @@ pub(super) async fn drain(
 pub(super) struct Auth<'a> {
     peer: &'a Url,
     policy: Autologon,
-    handshake: Option<(std::mem::Discriminant<Scheme>, Handshake)>,
+    handshake: Option<Handshake>,
     rounds: u8,
 }
 
@@ -205,24 +205,16 @@ impl<'a> Auth<'a> {
         let Some((scheme, token)) = auth::challenge(headers, field) else {
             return Ok(None);
         };
-        if matches!(scheme, Scheme::Basic) {
-            return Ok(None);
-        }
-        if self
-            .handshake
-            .as_ref()
-            .is_none_or(|(current, _)| *current != std::mem::discriminant(&scheme))
-        {
-            self.handshake = Some((
-                std::mem::discriminant(&scheme),
-                Handshake::new(scheme, self.peer.host())?,
-            ));
+        match &mut self.handshake {
+            Some(current) if current.scheme() == scheme => {}
+            Some(current) => *current = current.switch(scheme, self.peer.host())?,
+            None => self.handshake = Some(Handshake::new(scheme, self.peer.host())?),
         }
         self.rounds += 1;
         Ok(self
             .handshake
             .as_mut()
-            .and_then(|(_, state)| state.step(&token))
+            .and_then(|state| state.step(&token))
             .map(|answer| answer.value))
     }
 }

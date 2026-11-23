@@ -84,10 +84,10 @@ impl Error {
 
     /// This error with a native code attached.
     #[cfg_attr(
-        not(test),
+        not(any(test, feature = "winsock")),
         expect(
             dead_code,
-            reason = "Phase 0: the OS transports (U5+) attach native codes"
+            reason = "only the Winsock and curl transports attach native codes this way"
         )
     )]
     pub(crate) const fn with_code(self, code: Code) -> Self {

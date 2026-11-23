@@ -26,7 +26,10 @@ fn client() -> Client {
 }
 
 async fn get(client: &Client, url: &str) -> Response {
-    client.send(Request::get(url).unwrap()).await.unwrap()
+    client
+        .send(Request::get(url).expect("request"))
+        .await
+        .expect("response")
 }
 
 async fn next<S: Stream + Unpin>(stream: &mut S) -> Option<S::Item> {
@@ -166,10 +169,10 @@ fn explicit_proxy_forwards_http_in_absolute_form() {
 
 fn read_head(reader: &mut impl BufRead) -> String {
     let mut request = String::new();
-    reader.read_line(&mut request).unwrap();
+    reader.read_line(&mut request).expect("request line");
     loop {
         let mut header = String::new();
-        let length = reader.read_line(&mut header).unwrap();
+        let length = reader.read_line(&mut header).expect("header line");
         assert_ne!(length, 0, "EOF in request head");
         if header == "\r\n" {
             return request.trim_end().to_owned();
