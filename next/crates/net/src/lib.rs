@@ -18,6 +18,14 @@ mod body;
 mod client;
 mod config;
 mod error;
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the OS transports (U5-U9) feed their responses through it"
+    )
+)]
+mod exchange;
 pub mod headers;
 #[cfg(feature = "http")]
 mod http;

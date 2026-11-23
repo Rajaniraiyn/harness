@@ -10,7 +10,7 @@ use std::{
 
 use bytes::Bytes;
 
-use crate::{BoxStream, Error, Kind};
+use crate::{BoxStream, Error, Kind, exchange::Receiver};
 
 /// A request or response body: a [`Stream`](futures_core::Stream) of non-empty [`Bytes`] chunks.
 ///
@@ -32,7 +32,12 @@ enum Repr {
         stream: BoxStream<'static, Result<Bytes, Error>>,
         len: Option<u64>,
     },
-    // U4: `Exchange(receiver)`, the crate-private body fed by a transport's `Exchange` sender.
+    /// A response body fed by a transport's exchange sender, with the declared length.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the OS transports (U5-U9) make exchange bodies")
+    )]
+    Exchange { rx: Receiver, len: Option<u64> },
 }
 
 impl Body {
@@ -70,6 +75,35 @@ impl Body {
         }
     }
 
+    /// The body of a transport's exchange.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the OS transports (U5-U9) make exchange bodies")
+    )]
+    pub(crate) fn from_exchange(rx: Receiver, len: Option<u64>) -> Self {
+        Self {
+            repr: Repr::Exchange { rx, len },
+        }
+    }
+
+    /// The receiver of an exchange body.
+    #[cfg(test)]
+    pub(crate) fn into_receiver(self) -> Option<Receiver> {
+        match self.repr {
+            Repr::Exchange { rx, .. } => Some(rx),
+            _ => None,
+        }
+    }
+
+    /// A second copy of a replayable body (empty or in memory); `None` for a streaming one.
+    pub(crate) fn replica(&self) -> Option<Self> {
+        match &self.repr {
+            Repr::Empty => Some(Self::empty()),
+            Repr::Full(bytes) => Some(Self::full(bytes.clone())),
+            Repr::Stream { .. } | Repr::Exchange { .. } => None,
+        }
+    }
+
     /// The exact length in bytes when known; the length still to be yielded for in-memory bodies.
     #[must_use]
     #[expect(
@@ -80,7 +114,7 @@ impl Body {
         match &self.repr {
             Repr::Empty => Some(0),
             Repr::Full(bytes) => Some(bytes.len() as u64),
-            Repr::Stream { len, .. } => *len,
+            Repr::Stream { len, .. } | Repr::Exchange { len, .. } => *len,
         }
     }
 
@@ -148,6 +182,13 @@ impl futures_core::Stream for Body {
                 this.repr = Repr::Empty;
                 Poll::Ready((!bytes.is_empty()).then_some(Ok(bytes)))
             }
+            Repr::Exchange { rx, .. } => {
+                let polled = rx.poll_next(cx);
+                if matches!(polled, Poll::Ready(None | Some(Err(_)))) {
+                    this.repr = Repr::Empty;
+                }
+                polled
+            }
             Repr::Stream { stream, .. } => loop {
                 match stream.as_mut().poll_next(cx) {
                     Poll::Pending => return Poll::Pending,
@@ -170,7 +211,7 @@ impl futures_core::Stream for Body {
         match &self.repr {
             Repr::Empty => (0, Some(0)),
             Repr::Full(_) => (1, Some(1)),
-            Repr::Stream { .. } => (0, None),
+            Repr::Stream { .. } | Repr::Exchange { .. } => (0, None),
         }
     }
 }
@@ -181,6 +222,7 @@ impl fmt::Debug for Body {
             Repr::Empty => "empty",
             Repr::Full(_) => "full",
             Repr::Stream { .. } => "stream",
+            Repr::Exchange { .. } => "exchange",
         };
         f.debug_struct("Body")
             .field("kind", &kind)
