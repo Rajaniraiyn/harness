@@ -73,10 +73,127 @@ impl fmt::Display for RawJson {
     }
 }
 
+/// Writes one JSON value as text, tracking separators so callers only name the shape.
+///
+/// Open a container with [`Writer::object`] or [`Writer::array`], name object members with
+/// [`Writer::key`], add scalars, and close with [`Writer::end`]; [`Writer::finish`] returns the
+/// text. Calls out of order (a value without a key inside an object, an unclosed container)
+/// produce text that is not valid JSON: the writer serves the providers' fixed shapes, whose
+/// tests validate them.
+#[derive(Debug, Default)]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the providers (U15) write their request bodies with it"
+    )
+)]
+pub(crate) struct Writer {
+    out: String,
+    /// The closing byte of every open container, innermost last.
+    open: Vec<u8>,
+    /// Whether the next value or key needs a comma before it.
+    comma: bool,
+}
+
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the providers (U15) write their request bodies with it"
+    )
+)]
+impl Writer {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// The comma owed before a new value or key.
+    fn sep(&mut self) {
+        if self.comma {
+            self.out.push(',');
+        }
+    }
+
+    fn begin(&mut self, open: char, close: u8) -> &mut Self {
+        self.sep();
+        self.out.push(open);
+        self.open.push(close);
+        self.comma = false;
+        self
+    }
+
+    /// Opens an object.
+    pub(crate) fn object(&mut self) -> &mut Self {
+        self.begin('{', b'}')
+    }
+
+    /// Opens an array.
+    pub(crate) fn array(&mut self) -> &mut Self {
+        self.begin('[', b']')
+    }
+
+    /// Closes the innermost container.
+    pub(crate) fn end(&mut self) -> &mut Self {
+        if let Some(close) = self.open.pop() {
+            self.out.push(char::from(close));
+        }
+        self.comma = true;
+        self
+    }
+
+    /// Names the next member of the open object.
+    pub(crate) fn key(&mut self, name: &str) -> &mut Self {
+        self.sep();
+        write_str(&mut self.out, name);
+        self.out.push(':');
+        self.comma = false;
+        self
+    }
+
+    fn scalar(&mut self, text: &str) -> &mut Self {
+        self.sep();
+        self.out.push_str(text);
+        self.comma = true;
+        self
+    }
+
+    /// A string value.
+    pub(crate) fn str(&mut self, value: &str) -> &mut Self {
+        self.sep();
+        write_str(&mut self.out, value);
+        self.comma = true;
+        self
+    }
+
+    /// An unsigned integer value.
+    pub(crate) fn uint(&mut self, value: u64) -> &mut Self {
+        self.scalar(&value.to_string())
+    }
+
+    /// The `null` value.
+    pub(crate) fn null(&mut self) -> &mut Self {
+        self.scalar("null")
+    }
+
+    /// An already validated value, spliced in as written.
+    pub(crate) fn raw(&mut self, value: &RawJson) -> &mut Self {
+        self.scalar(value.as_str())
+    }
+
+    /// The text written so far.
+    pub(crate) fn finish(self) -> String {
+        self.out
+    }
+}
+
 /// Appends `s` to `out` as a quoted JSON string, escaping what RFC 8259 requires.
 #[cfg_attr(
     not(test),
-    expect(dead_code, reason = "Phase 0: the providers (U15) write JSON")
+    expect(
+        dead_code,
+        reason = "only the writer calls it, and the providers (U15) use that"
+    )
 )]
 pub(crate) fn write_str(out: &mut String, s: &str) {
     const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -372,5 +489,40 @@ mod tests {
         write_str(&mut out, "a\"b\\c\n\r\t\u{8}\u{c}\u{1}é😀/");
         assert_eq!(out, "\"a\\\"b\\\\c\\n\\r\\t\\b\\f\\u0001é😀/\"");
         assert!(validate(&out));
+    }
+
+    #[test]
+    fn writer_places_separators() {
+        let mut w = Writer::new();
+        w.object()
+            .key("model")
+            .str("m\"1")
+            .key("max_tokens")
+            .uint(8192)
+            .key("tools")
+            .array()
+            .object()
+            .key("input")
+            .raw(&RawJson::from_static("{\"a\": [1]}"))
+            .end()
+            .object()
+            .end()
+            .end()
+            .key("stream")
+            .raw(&RawJson::from_static("true"))
+            .key("stop")
+            .null()
+            .key("list")
+            .array()
+            .str("a")
+            .uint(2)
+            .end()
+            .end();
+        let text = w.finish();
+        assert_eq!(
+            text,
+            "{\"model\":\"m\\\"1\",\"max_tokens\":8192,\"tools\":[{\"input\":{\"a\": [1]}},{}],\"stream\":true,\"stop\":null,\"list\":[\"a\",2]}"
+        );
+        assert!(validate(&text));
     }
 }
