@@ -14,7 +14,7 @@ mod grapheme;
 mod history;
 mod layout;
 mod menu;
-mod vt;
+pub(super) mod vt;
 
 use std::ops::{BitOr, BitOrAssign};
 

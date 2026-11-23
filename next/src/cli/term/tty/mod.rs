@@ -3,23 +3,28 @@
 //!
 //! [`Term`] is a portable façade. It owns the output buffer and the painted-frame
 //! bookkeeping; the OS part (`sys`: console records or a tty fd, the raw-mode restore) is
-//! reached through four calls: `open`, `poll_input`, `write` and `size`.
+//! reached through a few calls: `open`, `caps`, `poll_input`, `poll_write`,
+//! `write_all_blocking`, `size`, and `emergency_restore` for the panic hook.
 
 use std::{
     collections::VecDeque,
     fmt,
     future::{Future, poll_fn},
     io::{self, IsTerminal},
+    panic,
     pin::Pin,
-    sync::atomic::{AtomicBool, Ordering},
-    task::{Context, Poll},
+    sync::{
+        Once,
+        atomic::{AtomicBool, Ordering},
+    },
+    task::{Context, Poll, ready},
 };
 
 use futures_core::Stream;
 
 use crate::cli::term::edit::{Event, Frame};
 
-use paint::{Caps, Painter};
+use paint::Painter;
 
 mod paint;
 #[cfg(unix)]
@@ -57,8 +62,8 @@ impl Drop for Claim {
     }
 }
 
-/// The process's one terminal. Raw for its life; Drop (and, with U11, a panic, a fatal
-/// signal or a console close) restores it.
+/// The process's one terminal. Raw for its life; Drop, a panic, a fatal signal or a console
+/// close restores it, exactly once whichever comes first.
 ///
 /// As a [`Stream`] it yields input [`Event`]s: every pending record is drained per poll
 /// (at most 256 events) and the poll never blocks. Output is staged by [`print`](Term::print)
@@ -71,7 +76,8 @@ pub(crate) struct Term {
 }
 
 impl Term {
-    /// Opens the terminal and enters raw mode.
+    /// Opens the terminal and enters raw mode. On Linux and Android the epoll set needs a
+    /// driver ([`rt::block_on`]).
     ///
     /// # Errors
     ///
@@ -82,9 +88,13 @@ impl Term {
         if !Self::is_terminal() {
             return Err(io::ErrorKind::Unsupported.into());
         }
+        install_panic_hook();
         let sys = sys::Sys::open()?;
+        let (cols, rows) = sys.size();
+        let mut painter = Painter::new(cols, sys.caps());
+        painter.set_rows(rows);
         Ok(Self {
-            painter: Painter::new(sys.size().0, Caps::ALL),
+            painter,
             events: VecDeque::new(),
             sys,
             _claim: claim,
@@ -103,11 +113,12 @@ impl Term {
         self.sys.size()
     }
 
-    /// Stages `text` above the live frame, as committed lines the frame never repaints.
+    /// Stages `text` above the live frame, as committed output the frame never repaints.
     ///
-    /// Control characters other than `\n` and `\t` are escaped (`^X`; C1 controls become
-    /// U+FFFD), and a final newline is added when missing. The live frame is erased; call
-    /// [`draw`](Term::draw) to show it again.
+    /// The text is streamed as given: no line end is added, because a model's tokens arrive
+    /// mid-line, and the next `print` continues the open line. Control characters other than
+    /// `\n` and `\t` are escaped (`^X`; C1 controls become U+FFFD). The live frame is erased;
+    /// call [`draw`](Term::draw) to show it again.
     pub(crate) fn print(&mut self, text: &str) {
         self.painter.print(text);
     }
@@ -121,16 +132,12 @@ impl Term {
 
     /// Writes the staged output.
     ///
-    /// Ready with `Ok` once everything staged has reached the terminal. On Windows the
-    /// write is one inline console call and does not wait.
+    /// Ready with `Ok` once everything staged has reached the terminal. On Unix a full tty
+    /// parks the task until it drains; on Windows the write is one inline console call and
+    /// does not wait.
     pub(crate) fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let out = self.painter.staged();
-        if out.is_empty() {
-            return Poll::Ready(Ok(()));
-        }
-        let result = self.sys.write(out);
-        out.clear();
-        out.shrink_to(1 << 14);
+        let result = ready!(self.sys.poll_write(cx, self.painter.staged()));
+        self.painter.staged().shrink_to(1 << 14);
         Poll::Ready(result)
     }
 
@@ -151,8 +158,9 @@ impl Stream for Term {
         let this = self.get_mut();
         loop {
             if let Some(event) = this.events.pop_front() {
-                if let Event::Resize { cols, .. } = event {
+                if let Event::Resize { cols, rows } = event {
                     this.painter.resize(cols);
+                    this.painter.set_rows(rows);
                 }
                 return Poll::Ready(Some(Ok(event)));
             }
@@ -171,9 +179,22 @@ impl Unpin for Term {}
 impl Drop for Term {
     fn drop(&mut self) {
         self.painter.finish();
-        // Restore is best effort: the OS state is restored by `sys` regardless.
-        let _ = self.sys.write(self.painter.staged());
+        // Best effort: `sys` puts the OS state back when it drops, whatever this write does.
+        self.sys.write_all_blocking(self.painter.staged());
     }
+}
+
+/// Makes a panic put the terminal back before its message prints, once for the process: the
+/// previous hook runs after, so the message lands on a cooked screen.
+fn install_panic_hook() {
+    static INSTALLED: Once = Once::new();
+    INSTALLED.call_once(|| {
+        let previous = panic::take_hook();
+        panic::set_hook(Box::new(move |info| {
+            sys::emergency_restore();
+            previous(info);
+        }));
+    });
 }
 
 impl fmt::Debug for Term {
@@ -183,10 +204,12 @@ impl fmt::Debug for Term {
 }
 
 /// Piped or non-terminal input: lines as a [`Stream`], no raw mode.
+///
+/// Each item is a line without its line end (`\n` or `\r\n`); a final unterminated line is
+/// yielded too. A line that is not UTF-8 is an `InvalidData` error for that line only: the
+/// stream goes on with the next one. A read error ends the stream after it is yielded.
 #[derive(Debug)]
-pub(crate) struct Lines {
-    _private: (),
-}
+pub(crate) struct Lines(sys::Lines);
 
 /// Reads stdin as lines.
 ///
@@ -194,13 +217,13 @@ pub(crate) struct Lines {
 ///
 /// The OS error that stopped the reader from starting.
 pub(crate) fn lines() -> io::Result<Lines> {
-    todo!("U11: piped input")
+    sys::Lines::new().map(Lines)
 }
 
 impl Stream for Lines {
     type Item = io::Result<String>;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        todo!("U11: piped input")
+        self.get_mut().0.poll_line(cx)
     }
 }
