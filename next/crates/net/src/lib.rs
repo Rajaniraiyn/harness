@@ -19,7 +19,7 @@ mod client;
 mod config;
 mod error;
 #[cfg_attr(
-    not(test),
+    not(any(test, target_os = "linux")),
     expect(
         dead_code,
         reason = "the OS transports (U5-U9) feed their responses through it"

@@ -84,7 +84,7 @@ impl Error {
 
     /// This error with a native code attached.
     #[cfg_attr(
-        not(test),
+        not(any(test, target_os = "linux")),
         expect(
             dead_code,
             reason = "Phase 0: the OS transports (U5+) attach native codes"
