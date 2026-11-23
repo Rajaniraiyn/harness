@@ -83,12 +83,14 @@ enum Origin {
     Alt,
     /// Prior-knowledge plaintext HTTP/2.
     H2c,
+    /// A plaintext origin no test shares, for tests that observe connection reuse.
+    Solo,
     #[cfg(net_test_tls)]
     Tls,
 }
 
 /// How many origins listen.
-const ORIGINS: usize = if cfg!(net_test_tls) { 4 } else { 3 };
+const ORIGINS: usize = if cfg!(net_test_tls) { 5 } else { 4 };
 
 /// The shared loopback server and request log.
 pub(crate) struct Server {
@@ -137,10 +139,14 @@ pub(crate) fn start() -> &'static Server {
             serial: AtomicU64::new(0),
         }));
         #[cfg(net_test_tls)]
-        let [plain, alt, h2c, tls] = listeners;
+        let [plain, alt, h2c, solo, tls] = listeners;
         #[cfg(not(net_test_tls))]
-        let [plain, alt, h2c] = listeners;
-        for (listener, origin) in [(plain, Origin::Plain), (alt, Origin::Alt)] {
+        let [plain, alt, h2c, solo] = listeners;
+        for (listener, origin) in [
+            (plain, Origin::Plain),
+            (alt, Origin::Alt),
+            (solo, Origin::Solo),
+        ] {
             spawn("loopback-accept", move || accept(server, origin, &listener));
         }
         #[cfg(net_test_tls)]
@@ -183,6 +189,13 @@ impl Server {
     /// Absolute URL for `path` on the prior-knowledge plaintext HTTP/2 origin.
     pub(crate) fn h2c_url(&self, path: &str) -> String {
         self.origin_url(Origin::H2c, path)
+    }
+
+    /// Absolute URL for `path` on the plaintext origin that only the caller uses. The OS
+    /// stack may pool connections across clients, so a test that asserts on which connection
+    /// served a request needs an origin no concurrently running test can borrow from.
+    pub(crate) fn solo_url(&self, path: &str) -> String {
+        self.origin_url(Origin::Solo, path)
     }
 
     /// Absolute URL for `path` on the second plaintext origin (another port, so cross-origin).

@@ -703,11 +703,13 @@ fn connection_close_then_a_fresh_connection() {
 
 #[test]
 fn a_finished_body_returns_its_connection_for_reuse() {
+    // WinHTTP pools connections per process, not per client, so the origin is one no other
+    // test can take the idle connection from.
     run(async {
         let c = client();
         for _ in 0..2 {
             let res = c
-                .send(get(&server().url("/small?tag=reuse")))
+                .send(get(&server().solo_url("/small?tag=reuse")))
                 .await
                 .expect("a response");
             bytes(res.body).await.expect("a body");
