@@ -27,7 +27,7 @@ use futures_core::Stream;
 use rt::{Interest, Wait};
 
 use super::{
-    Settings,
+    Reached, Settings,
     multi::{Cmd, Engine, Event, lock},
     sym::{Socket, WsFrame, WsRecv, WsSend},
     transfer::{
@@ -195,7 +195,7 @@ impl Conn {
         };
         let reply = Arc::clone(reply);
         if result != 0 {
-            return Err(super::error(result, false));
+            return Err(super::error(result, Reached::Nothing));
         }
         if self.easy.info_long(CURLINFO_RESPONSE_CODE) != Some(101) {
             return Err(Error::new(Kind::Protocol, "websocket upgrade"));
@@ -312,7 +312,7 @@ impl Open {
                     }
                 }
                 code => {
-                    let error = super::error(code, true);
+                    let error = super::error(code, Reached::Head);
                     frame.complete(Err(error));
                     return self.kill(error);
                 }
@@ -349,7 +349,7 @@ impl Open {
                 CURLE_GOT_NOTHING => {
                     return self.kill(Error::new(Kind::Protocol, "websocket connection closed"));
                 }
-                code => return self.kill(super::error(code, true)),
+                code => return self.kill(super::error(code, Reached::Head)),
             }
             // SAFETY: on success curl sets `meta` to frame data valid until the next call.
             let Some(frame) = (unsafe { meta.as_ref() }) else {
@@ -382,13 +382,11 @@ impl Open {
             }
             let payload = Bytes::from(mem::take(&mut self.message));
             if self.kind & CURLWS_TEXT != 0 {
-                match Text::try_from(payload) {
-                    Ok(text) => self.link.push(Ok(Message::Text(text))),
-                    Err(_) => {
-                        self.queue_close(CLOSE_BAD_PAYLOAD);
-                        return self.end(Err(Error::new(Kind::Protocol, "websocket text")));
-                    }
-                }
+                let Ok(text) = Text::try_from(payload) else {
+                    self.queue_close(CLOSE_BAD_PAYLOAD);
+                    return self.end(Err(Error::new(Kind::Protocol, "websocket text")));
+                };
+                self.link.push(Ok(Message::Text(text)));
             } else {
                 self.link.push(Ok(Message::Binary(payload)));
             }
@@ -448,7 +446,7 @@ impl Open {
     /// Waits for the socket as the state needs: readable when curl had nothing to read and
     /// the consumer has room, writable when a send was blocked.
     fn wait(&mut self, engine: &Engine, id: usize) {
-        let want = {
+        let needed = {
             let mut state = self.link.state();
             state.stalled = !state.over && !state.rx_gone && state.unread >= HIGH_WATER;
             let read = self.read_blocked && state.wants_more();
@@ -459,12 +457,12 @@ impl Open {
                 (false, false) => None,
             }
         };
-        let Some(interest) = want else {
+        let Some(interest) = needed else {
             self.wait = None;
             return;
         };
         let armed = match &self.wait {
-            Some((have, wait)) if *have == interest => wait.arm(),
+            Some((registered, wait)) if *registered == interest => wait.arm(),
             _ => {
                 self.wait = None; // epoll holds an fd once: the old registration goes first
                 engine

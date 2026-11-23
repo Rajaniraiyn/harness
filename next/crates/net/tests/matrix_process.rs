@@ -11,6 +11,10 @@
 
 #![cfg(target_os = "linux")]
 
+#[expect(
+    dead_code,
+    reason = "the one loopback server serves more tests than this file runs"
+)]
 mod support;
 
 use std::{
@@ -22,7 +26,7 @@ use std::{
 };
 
 use futures_core::Stream;
-use net::{Client, Config, Proxy, Request, ws::Message};
+use net::{Body, Client, Config, Proxy, Request, ws::Message};
 use support::server;
 
 /// Drives `future` on `rt::block_on`; a wedged one fails the test after a minute instead of
@@ -35,11 +39,18 @@ fn run<F: Future>(future: F) -> F::Output {
             if let Poll::Ready(output) = future.as_mut().poll(cx) {
                 return Poll::Ready(output);
             }
-            assert!(deadline.as_mut().poll(cx).is_pending(), "the test is wedged");
+            assert!(
+                deadline.as_mut().poll(cx).is_pending(),
+                "the test is wedged"
+            );
             Poll::Pending
         })
         .await
     })
+}
+
+fn post(url: &str, body: impl Into<Body>) -> Request {
+    Request::post(url, body).expect("a valid request")
 }
 
 fn get(url: &str) -> Request {
@@ -91,8 +102,7 @@ fn the_client_adds_no_thread_and_queues_a_bounded_window() {
         assert_eq!(res.status.get(), 200);
         let mut body = res.body;
         while next(&mut body).await.is_some() {}
-        let upload =
-            Request::post(server.url("/echo?tag=census"), vec![1u8; 1 << 20]).expect("a request");
+        let upload = post(&server.url("/echo?tag=census"), vec![1u8; 1 << 20]);
         let res = client.send(upload).await.expect("a response");
         let mut body = res.body;
         while next(&mut body).await.is_some() {}

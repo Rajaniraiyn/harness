@@ -98,8 +98,8 @@ pub(super) fn not_in_build(code: c_int) -> bool {
 /// TLS 1.3 early data (curl 8.11, ignored by TLS backends without it): a resumed connection
 /// carries the request in its first flight. Safe, body-less requests only (RFC 8470 §2:
 /// early data can be replayed).
-pub(super) fn early_data(version_num: u32, method: Method, https: bool) -> bool {
-    version_num >= since::EARLY_DATA && https && matches!(method, Method::Get | Method::Head)
+pub(super) fn early_data(version_num: u32, method: Method) -> bool {
+    version_num >= since::EARLY_DATA && matches!(method, Method::Get | Method::Head)
 }
 
 /// Would curl decode a body with this `Content-Encoding` once `ACCEPT_ENCODING` is set?
@@ -196,19 +196,12 @@ mod tests {
 
     #[test]
     fn early_data_is_for_safe_requests_on_new_curl() {
-        assert!(early_data(since::EARLY_DATA, Method::Get, true));
+        assert!(early_data(since::EARLY_DATA, Method::Get));
         assert!(
-            !early_data(since::EARLY_DATA - 0x100, Method::Get, true),
+            !early_data(since::EARLY_DATA - 0x100, Method::Get),
             "old curl"
         );
-        assert!(
-            !early_data(since::EARLY_DATA, Method::Post, true),
-            "replayable"
-        );
-        assert!(
-            !early_data(since::EARLY_DATA, Method::Get, false),
-            "plain http"
-        );
+        assert!(!early_data(since::EARLY_DATA, Method::Post), "replayable");
     }
 
     #[test]

@@ -7,7 +7,7 @@ use std::{
     sync::OnceLock,
 };
 
-use dlopen2::wrapper::{Container, WrapperApi};
+use dlopen2::raw::Library;
 
 use super::gate::{self, since};
 use crate::{Error, Kind};
@@ -60,7 +60,7 @@ pub(super) struct CurlMsg {
 /// `curl_version_info_data` through its last age-0 field (`protocols`); later fields depend
 /// on `age` and are not read.
 #[repr(C)]
-struct VersionInfo {
+pub(super) struct VersionInfo {
     age: c_int,
     version: *const c_char,
     version_num: c_uint,
@@ -73,59 +73,57 @@ struct VersionInfo {
     protocols: *const *const c_char,
 }
 
-/// libcurl's exports (`dlopen2_name` = C symbol), resolved together at load. The
-/// variadics (`curl_*_setopt`, `curl_easy_getinfo`) have no generated method: the typed
-/// calls on [`Api`] wrap them, since a C variadic must be called as one.
-#[derive(WrapperApi)]
-pub(super) struct Syms {
-    #[dlopen2_name = "curl_global_init"]
-    global_init: unsafe extern "C" fn(flags: c_long) -> CurlCode,
-    #[dlopen2_name = "curl_version_info"]
-    version_info: unsafe extern "C" fn(age: c_int) -> *const VersionInfo,
-    #[dlopen2_name = "curl_easy_init"]
-    easy_init: unsafe extern "C" fn() -> RawEasy,
-    #[dlopen2_name = "curl_easy_cleanup"]
-    easy_cleanup: unsafe extern "C" fn(easy: RawEasy),
-    #[dlopen2_name = "curl_easy_pause"]
-    easy_pause: unsafe extern "C" fn(easy: RawEasy, bitmask: c_int) -> CurlCode,
-    #[dlopen2_name = "curl_easy_setopt"]
-    easy_setopt: unsafe extern "C" fn(easy: RawEasy, opt: c_int, ...) -> CurlCode,
-    #[dlopen2_name = "curl_easy_getinfo"]
-    easy_getinfo: unsafe extern "C" fn(easy: RawEasy, info: c_int, ...) -> CurlCode,
-    #[dlopen2_name = "curl_slist_append"]
-    slist_append: unsafe extern "C" fn(list: RawSlist, s: *const c_char) -> RawSlist,
-    #[dlopen2_name = "curl_slist_free_all"]
-    slist_free_all: unsafe extern "C" fn(list: RawSlist),
-    #[dlopen2_name = "curl_multi_init"]
-    multi_init: unsafe extern "C" fn() -> RawMulti,
-    #[dlopen2_name = "curl_multi_cleanup"]
-    multi_cleanup: unsafe extern "C" fn(multi: RawMulti) -> c_int,
-    #[dlopen2_name = "curl_multi_add_handle"]
-    multi_add_handle: unsafe extern "C" fn(multi: RawMulti, easy: RawEasy) -> c_int,
-    #[dlopen2_name = "curl_multi_remove_handle"]
-    multi_remove_handle: unsafe extern "C" fn(multi: RawMulti, easy: RawEasy) -> c_int,
-    #[dlopen2_name = "curl_multi_socket_action"]
-    multi_socket_action: unsafe extern "C" fn(
-        multi: RawMulti,
-        socket: Socket,
-        events: c_int,
-        running: *mut c_int,
-    ) -> c_int,
-    #[dlopen2_name = "curl_multi_info_read"]
-    multi_info_read: unsafe extern "C" fn(multi: RawMulti, left: *mut c_int) -> *mut CurlMsg,
-    #[dlopen2_name = "curl_multi_setopt"]
-    multi_setopt: unsafe extern "C" fn(multi: RawMulti, opt: c_int, ...) -> c_int,
-    #[dlopen2_name = "curl_share_init"]
-    share_init: unsafe extern "C" fn() -> RawShare,
-    #[dlopen2_name = "curl_share_cleanup"]
-    share_cleanup: unsafe extern "C" fn(share: RawShare) -> c_int,
-    #[dlopen2_name = "curl_share_setopt"]
-    share_setopt: unsafe extern "C" fn(share: RawShare, opt: c_int, ...) -> c_int,
-    /// `None` (with `ws_recv`) below 7.86, which has no WebSocket.
-    #[dlopen2_name = "curl_ws_send"]
-    ws_send: Option<WsSend>,
-    #[dlopen2_name = "curl_ws_recv"]
-    ws_recv: Option<WsRecv>,
+/// Declares [`Syms`]: one function pointer per libcurl export, resolved together at load.
+macro_rules! symbols {
+    ($($field:ident = $name:literal: $ty:ty,)*) => {
+        /// libcurl's exports. The variadics (`curl_*_setopt`, `curl_easy_getinfo`) are
+        /// wrapped by the typed calls on [`Api`]: a C variadic must be called as one.
+        pub(super) struct Syms {
+            $(pub(super) $field: $ty,)*
+            /// `None` (with `ws_recv`) below 7.86, which has no WebSocket.
+            ws_send: Option<WsSend>,
+            ws_recv: Option<WsRecv>,
+        }
+
+        impl Syms {
+            /// # Safety
+            ///
+            /// The declared types are the documented C signatures (curl.h, multi.h,
+            /// websockets.h).
+            unsafe fn load(lib: &Library) -> Result<Self, dlopen2::Error> {
+                Ok(Self {
+                    // SAFETY: the caller's contract.
+                    $($field: unsafe { lib.symbol($name) }?,)*
+                    // SAFETY: as above.
+                    ws_send: unsafe { lib.symbol("curl_ws_send") }.ok(),
+                    // SAFETY: as above.
+                    ws_recv: unsafe { lib.symbol("curl_ws_recv") }.ok(),
+                })
+            }
+        }
+    };
+}
+
+symbols! {
+    global_init = "curl_global_init": unsafe extern "C" fn(flags: c_long) -> CurlCode,
+    version_info = "curl_version_info": unsafe extern "C" fn(age: c_int) -> *const VersionInfo,
+    easy_init = "curl_easy_init": unsafe extern "C" fn() -> RawEasy,
+    easy_cleanup = "curl_easy_cleanup": unsafe extern "C" fn(easy: RawEasy),
+    easy_pause = "curl_easy_pause": unsafe extern "C" fn(easy: RawEasy, bitmask: c_int) -> CurlCode,
+    easy_setopt = "curl_easy_setopt": unsafe extern "C" fn(easy: RawEasy, opt: c_int, ...) -> CurlCode,
+    easy_getinfo = "curl_easy_getinfo": unsafe extern "C" fn(easy: RawEasy, info: c_int, ...) -> CurlCode,
+    slist_append = "curl_slist_append": unsafe extern "C" fn(list: RawSlist, s: *const c_char) -> RawSlist,
+    slist_free_all = "curl_slist_free_all": unsafe extern "C" fn(list: RawSlist),
+    multi_init = "curl_multi_init": unsafe extern "C" fn() -> RawMulti,
+    multi_cleanup = "curl_multi_cleanup": unsafe extern "C" fn(multi: RawMulti) -> c_int,
+    multi_add_handle = "curl_multi_add_handle": unsafe extern "C" fn(multi: RawMulti, easy: RawEasy) -> c_int,
+    multi_remove_handle = "curl_multi_remove_handle": unsafe extern "C" fn(multi: RawMulti, easy: RawEasy) -> c_int,
+    multi_socket_action = "curl_multi_socket_action": unsafe extern "C" fn(multi: RawMulti, socket: Socket, events: c_int, running: *mut c_int) -> c_int,
+    multi_info_read = "curl_multi_info_read": unsafe extern "C" fn(multi: RawMulti, left: *mut c_int) -> *mut CurlMsg,
+    multi_setopt = "curl_multi_setopt": unsafe extern "C" fn(multi: RawMulti, opt: c_int, ...) -> c_int,
+    share_init = "curl_share_init": unsafe extern "C" fn() -> RawShare,
+    share_cleanup = "curl_share_cleanup": unsafe extern "C" fn(share: RawShare) -> c_int,
+    share_setopt = "curl_share_setopt": unsafe extern "C" fn(share: RawShare, opt: c_int, ...) -> c_int,
 }
 
 /// A loaded libcurl that qualifies: its symbols, version and feature bits.
@@ -135,7 +133,9 @@ pub(super) struct Api {
     /// Whether `curl_ws_*` work: 7.86 or newer, built with the `ws` protocol (7.86 to 8.10
     /// builds without the experimental option still export stubs that fail).
     ws: bool,
-    syms: Container<Syms>,
+    syms: Syms,
+    /// Keeps the library mapped: the symbols in `syms` point into it.
+    _lib: Library,
 }
 
 impl std::fmt::Debug for Api {
@@ -170,14 +170,15 @@ pub(super) fn api() -> Result<&'static Api, Error> {
 fn load() -> Result<Api, Error> {
     let mut refused = None;
     for name in ["libcurl.so.4", "libcurl-gnutls.so.4", "libcurl.so"] {
-        // SAFETY: loading runs libcurl's initialisers, which are safe to run; the `Syms`
-        // fields are the documented C signatures (curl.h, multi.h, websockets.h).
-        match unsafe { Container::<Syms>::load(name) } {
-            Ok(syms) => match qualify(syms) {
+        let Ok(lib) = Library::open(name) else {
+            continue; // not installed under this name
+        };
+        // SAFETY: the `Syms` fields are the documented C signatures.
+        match unsafe { Syms::load(&lib) } {
+            Ok(syms) => match qualify((syms, lib)) {
                 Ok(api) => return init(api),
                 Err(why) => refused = Some(why),
             },
-            Err(dlopen2::Error::OpeningLibraryError(_)) => {}
             // Opened, but a required symbol is missing: older than any floor.
             Err(_) => refused = Some(Error::new(Kind::Unsupported, "libcurl is too old")),
         }
@@ -186,9 +187,9 @@ fn load() -> Result<Api, Error> {
 }
 
 /// The [`Api`] of an opened library that passes [`gate::refusal`] (not initialised yet).
-fn qualify(syms: Container<Syms>) -> Result<Api, Error> {
+fn qualify((syms, lib): (Syms, Library)) -> Result<Api, Error> {
     // SAFETY: returns a pointer to static data or null.
-    let info = unsafe { syms.version_info(0) };
+    let info = unsafe { (syms.version_info)(0) };
     // SAFETY: a non-null result points at libcurl's static version struct, which has every
     // age-0 field `VersionInfo` declares.
     let info = unsafe { info.as_ref() }
@@ -206,6 +207,7 @@ fn qualify(syms: Container<Syms>) -> Result<Api, Error> {
         features: info.features,
         ws,
         syms,
+        _lib: lib,
     })
 }
 
@@ -218,7 +220,7 @@ fn init(api: Api) -> Result<Api, Error> {
     // process initialising libcurl at the same moment: libcurl's own contract for its
     // embedder, and a race this crate cannot cause. Requiring 7.84 would drop Ubuntu 20.04,
     // Debian 11 and RHEL 9 for it.
-    let rc = unsafe { api.global_init(CURL_GLOBAL_DEFAULT) };
+    let rc = unsafe { (api.global_init)(CURL_GLOBAL_DEFAULT) };
     if rc == 0 {
         Ok(api)
     } else {

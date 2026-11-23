@@ -19,7 +19,7 @@ use bytes::Bytes;
 use futures_core::Stream;
 
 use super::{
-    Settings,
+    Reached, Route, Settings,
     gate::{self, since},
     multi::{Cmd, Engine},
     sym::{Api, DataCb, RawEasy, RawShare, RawSlist, Socket},
@@ -47,7 +47,9 @@ const CURLOPT_HEADERFUNCTION: c_int = 20079;
 const CURLOPT_POSTFIELDSIZE_LARGE: c_int = 30120;
 const CURLOPT_NOBODY: c_int = 44;
 const CURLOPT_POST: c_int = 47;
+#[cfg(any(test, net_test_tls))]
 const CURLOPT_SSL_VERIFYPEER: c_int = 64;
+#[cfg(any(test, net_test_tls))]
 const CURLOPT_SSL_VERIFYHOST: c_int = 81;
 const CURLOPT_HTTP_VERSION: c_int = 84;
 const CURLOPT_BUFFERSIZE: c_int = 98;
@@ -96,7 +98,7 @@ unsafe impl Send for Easy {}
 impl Easy {
     pub(super) fn new(api: &'static Api) -> Result<Self, Error> {
         // SAFETY: a plain constructor; null means out of memory.
-        let raw = unsafe { api.easy_init() };
+        let raw = unsafe { (api.easy_init)() };
         let raw = NonNull::new(raw).ok_or(Error::new(Kind::Io, "curl_easy_init"))?;
         let easy = Self { api, raw };
         // Without it, a name lookup timeout would signal the process.
@@ -183,11 +185,10 @@ impl Easy {
     pub(super) fn common(&self, settings: &Settings) -> Result<(), Error> {
         self.text(CURLOPT_USERAGENT, &settings.user_agent)?;
         match &settings.proxy {
-            // Environment proxies (`*_proxy`, `no_proxy`) apply while the options are unset.
-            None => {}
+            Route::Environment => {}
             // An empty proxy is direct (a build without proxy support reads no environment).
-            Some(None) => self.text_if_built(CURLOPT_PROXY, c"")?,
-            Some(Some(url)) => {
+            Route::Direct => self.text_if_built(CURLOPT_PROXY, c"")?,
+            Route::Via(url) => {
                 self.text(CURLOPT_PROXY, url)?;
                 // Empty: no `no_proxy` environment either.
                 self.text(CURLOPT_NOPROXY, c"")?;
@@ -205,7 +206,7 @@ impl Easy {
 impl Drop for Easy {
     fn drop(&mut self) {
         // SAFETY: we own the handle; it left any multi first.
-        unsafe { self.api.easy_cleanup(self.raw()) };
+        unsafe { (self.api.easy_cleanup)(self.raw()) };
     }
 }
 
@@ -214,7 +215,7 @@ fn check(code: c_int) -> Result<(), Error> {
     if code == 0 {
         Ok(())
     } else {
-        Err(super::error(code, false))
+        Err(super::error(code, Reached::Nothing))
     }
 }
 
@@ -257,7 +258,7 @@ impl SList {
 
     fn append(&mut self, line: &CStr) -> Result<(), Error> {
         // SAFETY: curl copies `line` and returns the new head, or null when out of memory.
-        let head = unsafe { self.api.slist_append(self.raw, line.as_ptr()) };
+        let head = unsafe { (self.api.slist_append)(self.raw, line.as_ptr()) };
         if head.is_null() {
             return Err(Error::new(Kind::Io, "curl_slist_append"));
         }
@@ -274,7 +275,7 @@ impl Drop for SList {
     fn drop(&mut self) {
         if !self.raw.is_null() {
             // SAFETY: the list head we own; its easy handle was cleaned up first.
-            unsafe { self.api.slist_free_all(self.raw) };
+            unsafe { (self.api.slist_free_all)(self.raw) };
         }
     }
 }
@@ -414,7 +415,7 @@ pub(super) struct Transfer {
     /// First field: cleaned up before the buffers it points at.
     easy: Easy,
     id: usize,
-    _headers: SList,
+    list: SList,
     upload: Option<Upload>,
     stage: Stage,
     url: Url,
@@ -429,7 +430,7 @@ pub(super) struct Transfer {
 impl Transfer {
     /// The easy handle of `request`, ready for a multi. `sender` receives its response;
     /// `engine` is where a pending request body asks to be read again.
-    pub(super) fn new(
+    pub(super) fn build(
         api: &'static Api,
         settings: &Settings,
         engine: Weak<Engine>,
@@ -461,7 +462,7 @@ impl Transfer {
         let mut tb = TransferBox::new(Transfer {
             easy: Easy::new(api)?,
             id,
-            _headers: SList::new(api, &headers, &extra)?,
+            list: SList::new(api, &headers, &extra)?,
             upload: sends_body.then_some(Upload {
                 body,
                 rest: Bytes::new(),
@@ -489,7 +490,7 @@ impl Transfer {
         // SAFETY: as above.
         unsafe { e.ptr(CURLOPT_HEADERDATA, raw) }?;
         // SAFETY: the list is owned by the transfer and freed after the easy handle.
-        unsafe { e.ptr(CURLOPT_HTTPHEADER, t._headers.raw()) }?;
+        unsafe { e.ptr(CURLOPT_HTTPHEADER, t.list.raw()) }?;
         match method {
             Method::Head => e.long(CURLOPT_NOBODY, 1)?,
             m if t.upload.is_some() => {
@@ -519,7 +520,7 @@ impl Transfer {
         if api.version_num >= since::SHARED_RECV_BUFFER {
             e.long(CURLOPT_BUFFERSIZE, READ_SIZE)?;
         }
-        if gate::early_data(api.version_num, method, t.url.scheme_is_https()) {
+        if t.url.scheme_is_https() && gate::early_data(api.version_num, method) {
             e.long(CURLOPT_SSL_OPTIONS, CURLSSLOPT_EARLYDATA)?;
         }
         e.long(CURLOPT_SUPPRESS_CONNECT_HEADERS, 1)?;
@@ -559,10 +560,10 @@ impl Transfer {
         }
         match mem::replace(&mut self.stage, Stage::Over) {
             Stage::Body(body) if result == 0 => body.end(),
-            Stage::Body(body) => body.fail(super::error(result, true)),
+            Stage::Body(body) => body.fail(super::error(result, Reached::Head)),
             // A head that never completed: a lost connection, or no response at all.
             Stage::Head(sender, _) if result == 0 => drop(sender),
-            Stage::Head(sender, _) => sender.fail(super::error(result, false)),
+            Stage::Head(sender, _) => sender.fail(super::error(result, Reached::Nothing)),
             Stage::Over => {}
         }
     }

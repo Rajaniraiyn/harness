@@ -115,13 +115,11 @@ pub(super) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// An `rt` timer refused: `Unsupported` where nobody drives the epoll set.
 fn timer_error(error: &io::Error) -> Error {
-    match error.kind() {
-        io::ErrorKind::Unsupported => Error::new(Kind::Unsupported, "timer"),
-        _ => {
-            let code = error.raw_os_error().map_or(Code::None, Code::Os);
-            Error::new(Kind::Io, "timer").with_code(code)
-        }
+    if error.kind() == io::ErrorKind::Unsupported {
+        return Error::new(Kind::Unsupported, "timer");
     }
+    let code = error.raw_os_error().map_or(Code::None, Code::Os);
+    Error::new(Kind::Io, "timer").with_code(code)
 }
 
 impl Engine {
@@ -132,17 +130,17 @@ impl Engine {
     /// `Unsupported` ("timer") where nobody drives the set; `Io` when curl or the OS refuses.
     pub(super) fn new(api: &'static Api, qos: Qos) -> Result<Arc<Self>, Error> {
         // SAFETY: a plain constructor; null means out of memory.
-        let multi = unsafe { api.multi_init() };
+        let multi = unsafe { (api.multi_init)() };
         let multi = NonNull::new(multi).ok_or(Error::new(Kind::Io, "curl_multi_init"))?;
         // SAFETY: a plain constructor; null (no sharing) is fine.
-        let share = unsafe { api.share_init() };
+        let share = unsafe { (api.share_init)() };
         if !share.is_null() {
             // SAFETY: a live share; the option reads one `int`.
             let _ = unsafe { api.share_data(share, CURL_LOCK_DATA_SSL_SESSION) };
         }
         let engine = Arc::new_cyclic(|me| Engine {
             api,
-            me: me.clone(),
+            me: Weak::clone(me),
             qos,
             ids: AtomicUsize::new(1),
             core: Mutex::new(Core {
@@ -216,7 +214,7 @@ impl Engine {
         // SAFETY: the connection's socket stays open until curl is told to remove it
         // (`watch`) or its easy handle is cleaned up, and the wait is dropped first.
         let socket = unsafe { BorrowedFd::borrow_raw(fd) };
-        let me = self.me.clone();
+        let me = Weak::clone(&self.me);
         Wait::new(socket, interest, self.qos, move || {
             if let Some(engine) = me.upgrade() {
                 engine.turn(event);
@@ -407,7 +405,7 @@ impl Core {
 
     fn add(&self, easy: RawEasy) -> Result<(), Error> {
         // SAFETY: a live easy handle and multi, used by the dispatcher.
-        let rc = unsafe { self.api.multi_add_handle(self.multi.as_ptr(), easy) };
+        let rc = unsafe { (self.api.multi_add_handle)(self.multi.as_ptr(), easy) };
         if rc == 0 {
             Ok(())
         } else {
@@ -417,7 +415,7 @@ impl Core {
 
     fn detach(&self, easy: RawEasy) {
         // SAFETY: a live easy handle and multi; removing a handle twice is harmless.
-        let _ = unsafe { self.api.multi_remove_handle(self.multi.as_ptr(), easy) };
+        let _ = unsafe { (self.api.multi_remove_handle)(self.multi.as_ptr(), easy) };
     }
 
     /// Continues a transfer curl paused (a refused delivery, or a pending request body).
@@ -429,7 +427,7 @@ impl Core {
         // the write callback and its own reference.
         let easy = unsafe { tb.get() }.easy().raw();
         // SAFETY: a live easy handle on this multi.
-        let rc = unsafe { self.api.easy_pause(easy, CURLPAUSE_CONT) };
+        let rc = unsafe { (self.api.easy_pause)(easy, CURLPAUSE_CONT) };
         if rc != 0 {
             // A transfer that cannot resume would stall for good: it ends.
             self.end(id, rc);
@@ -456,8 +454,7 @@ impl Core {
         let mut running = 0;
         // SAFETY: a live multi, used by the dispatcher.
         let rc = unsafe {
-            self.api
-                .multi_socket_action(self.multi.as_ptr(), fd, events, &raw mut running)
+            (self.api.multi_socket_action)(self.multi.as_ptr(), fd, events, &raw mut running)
         };
         if rc > 0 {
             self.fail_all(rc);
@@ -491,7 +488,7 @@ impl Core {
         loop {
             let mut left = 0;
             // SAFETY: a live multi, used by the dispatcher.
-            let msg = unsafe { self.api.multi_info_read(self.multi.as_ptr(), &raw mut left) };
+            let msg = unsafe { (self.api.multi_info_read)(self.multi.as_ptr(), &raw mut left) };
             // SAFETY: a non-null message stays valid until the next call on the multi.
             let Some(CurlMsg {
                 msg,
@@ -530,10 +527,10 @@ impl Core {
             self.detach(conn.easy().raw());
         }
         // SAFETY: every easy handle is off the multi, which this thread alone uses.
-        let _ = unsafe { self.api.multi_cleanup(self.multi.as_ptr()) };
+        let _ = unsafe { (self.api.multi_cleanup)(self.multi.as_ptr()) };
         if !self.share.is_null() {
             // SAFETY: no easy handle references the share any more.
-            let _ = unsafe { self.api.share_cleanup(self.share) };
+            let _ = unsafe { (self.api.share_cleanup)(self.share) };
         }
     }
 }

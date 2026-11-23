@@ -663,3 +663,19 @@ mod http2 {
         });
     }
 }
+
+#[test]
+fn a_stalled_request_reports_the_clients_departure() {
+    let mut s = connect();
+    s.write_all(get("/stall?tag=smoke-stall").as_bytes())
+        .expect("write");
+    // The request is on the server's log once it is read; the client leaves after that.
+    while server::start().seen("/stall?tag=smoke-stall").is_empty() {
+        std::thread::yield_now();
+    }
+    drop(s);
+    assert_eq!(
+        server::start().wait_disconnected("/stall?tag=smoke-stall"),
+        1
+    );
+}

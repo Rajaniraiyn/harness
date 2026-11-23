@@ -19,7 +19,7 @@ mod client;
 mod config;
 mod error;
 #[cfg_attr(
-    not(any(test, target_os = "linux")),
+    not(test),
     expect(
         dead_code,
         reason = "the OS transports are rolling out and some omit the batch APIs"

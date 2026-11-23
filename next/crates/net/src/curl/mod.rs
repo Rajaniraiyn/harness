@@ -34,11 +34,20 @@ pub(crate) struct Curl {
     engine: Mutex<Option<Arc<Engine>>>,
 }
 
+/// Where a transfer's connections go.
+pub(super) enum Route {
+    /// The proxy environment decides (curl's own).
+    Environment,
+    /// Direct, whatever the environment says.
+    Direct,
+    /// This proxy.
+    Via(CString),
+}
+
 /// The parts of [`Config`] a transfer's easy handle applies.
 pub(super) struct Settings {
     user_agent: CString,
-    /// `None`: the proxy environment decides; `Some(None)`: direct; `Some(Some(url))`: this one.
-    proxy: Option<Option<CString>>,
+    proxy: Route,
     #[cfg(any(test, net_test_tls))]
     insecure_tls: bool,
 }
@@ -53,14 +62,14 @@ pub(crate) fn transport(config: &Config) -> Result<Curl, Error> {
     let api = sym::api()?;
     let c_string = |s: &str, ctx| CString::new(s).map_err(|_| Error::new(Kind::Invalid, ctx));
     let proxy = match &config.proxy {
-        Proxy::System => None,
-        Proxy::None => Some(None),
+        Proxy::System => Route::Environment,
+        Proxy::None => Route::Direct,
         Proxy::Url(url) => {
             if url.scheme_is_https() && api.features & gate::CURL_VERSION_HTTPS_PROXY == 0 {
                 // Never silently plaintext.
                 return Err(Error::new(Kind::Unsupported, "https proxy"));
             }
-            Some(Some(c_string(url.as_str(), "proxy")?))
+            Route::Via(c_string(url.as_str(), "proxy")?)
         }
     };
     Ok(Curl {
@@ -95,7 +104,7 @@ impl Curl {
         let id = engine.next_id();
         let (sender, pending) =
             exchange::channel(request.method, transfer::control(Arc::clone(&engine), id));
-        let transfer = transfer::Transfer::new(
+        let transfer = transfer::Transfer::build(
             self.api,
             &self.settings,
             Arc::downgrade(&engine),
@@ -130,9 +139,19 @@ impl Transport for Curl {
     }
 }
 
-/// The [`Error`] of a failed curl call: `body` is whether the response head had already
-/// been delivered, which decides what a lost connection and a timeout mean.
-pub(super) fn error(code: c_int, body: bool) -> Error {
+/// How far a transfer got when a curl call failed, which decides what a lost connection
+/// and a timeout mean.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Reached {
+    /// No response head was delivered.
+    Nothing,
+    /// The head was delivered: the body is streaming.
+    Head,
+}
+
+/// The [`Error`] of a failed curl call.
+pub(super) fn error(code: c_int, reached: Reached) -> Error {
+    let body = reached == Reached::Head;
     let (kind, ctx) = match code {
         5 | 6 => (Kind::Dns, "resolve"),
         7 => (Kind::Connect, "connect"),
@@ -160,17 +179,17 @@ mod tests {
 
     #[test]
     fn error_classes() {
-        let kind = |code, body| error(code, body).kind;
-        assert_eq!(kind(6, false), Kind::Dns);
-        assert_eq!(kind(7, false), Kind::Connect);
-        assert_eq!(kind(60, false), Kind::Tls);
-        assert_eq!(kind(42, true), Kind::Cancelled);
-        assert_eq!(kind(18, true), Kind::Protocol);
-        assert_eq!(kind(56, true), Kind::Protocol, "a body cut short");
-        assert_eq!(kind(56, false), Kind::Io, "no response at all");
-        assert_eq!(kind(28, false), Kind::Timeout(Phase::Head));
-        assert_eq!(kind(28, true), Kind::Timeout(Phase::Idle));
-        assert_eq!(error(7, false).code, Code::Curl(7));
+        let kind = |code, reached| error(code, reached).kind;
+        assert_eq!(kind(6, Reached::Nothing), Kind::Dns);
+        assert_eq!(kind(7, Reached::Nothing), Kind::Connect);
+        assert_eq!(kind(60, Reached::Nothing), Kind::Tls);
+        assert_eq!(kind(42, Reached::Head), Kind::Cancelled);
+        assert_eq!(kind(18, Reached::Head), Kind::Protocol);
+        assert_eq!(kind(56, Reached::Head), Kind::Protocol, "a body cut short");
+        assert_eq!(kind(56, Reached::Nothing), Kind::Io, "no response at all");
+        assert_eq!(kind(28, Reached::Nothing), Kind::Timeout(Phase::Head));
+        assert_eq!(kind(28, Reached::Head), Kind::Timeout(Phase::Idle));
+        assert_eq!(error(7, Reached::Nothing).code, Code::Curl(7));
     }
 
     #[test]

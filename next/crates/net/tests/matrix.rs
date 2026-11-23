@@ -11,6 +11,10 @@
 
 #![cfg(any(windows, target_os = "linux"))]
 
+#[expect(
+    dead_code,
+    reason = "the one loopback server serves more tests than this file runs"
+)]
 mod support;
 
 use std::{
@@ -46,7 +50,10 @@ fn run<F: Future>(future: F) -> F::Output {
             if let Poll::Ready(output) = future.as_mut().poll(cx) {
                 return Poll::Ready(output);
             }
-            assert!(deadline.as_mut().poll(cx).is_pending(), "the test is wedged");
+            assert!(
+                deadline.as_mut().poll(cx).is_pending(),
+                "the test is wedged"
+            );
             Poll::Pending
         })
         .await
@@ -63,6 +70,10 @@ fn client_with(edit: impl FnOnce(&mut Config)) -> Client {
 
 fn client() -> Client {
     client_with(|_| {})
+}
+
+fn post(url: &str, body: impl Into<Body>) -> Request {
+    Request::post(url, body).expect("a valid request")
 }
 
 fn get(url: &str) -> Request {
@@ -129,10 +140,11 @@ fn text(bytes: Vec<u8>) -> String {
     String::from_utf8(bytes).expect("UTF-8 body")
 }
 
+type Task<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
+
 /// Runs the futures to completion together; their outputs in order.
-async fn join_all<'a, T>(futures: Vec<Pin<Box<dyn Future<Output = T> + 'a>>>) -> Vec<T> {
-    let mut slots: Vec<Result<T, Pin<Box<dyn Future<Output = T> + 'a>>>> =
-        futures.into_iter().map(Err).collect();
+async fn join_all<'a, T>(futures: Vec<Task<'a, T>>) -> Vec<T> {
+    let mut slots: Vec<Result<T, Task<'a, T>>> = futures.into_iter().map(Err).collect();
     poll_fn(|cx: &mut Context<'_>| {
         let mut pending = false;
         for slot in &mut slots {
@@ -278,7 +290,7 @@ fn an_error_status_is_a_response() {
             .await
             .expect("a response");
         assert_eq!(res.status.get(), 404);
-        assert!(bytes(res.body).await.expect("a body").is_empty());
+        assert_eq!(bytes(res.body).await.expect("a body"), b"");
     });
 }
 
@@ -353,8 +365,8 @@ fn server_sent_events() {
 #[test]
 fn post_echoes_a_full_body() {
     run(async {
-        let req = Request::post(server().url("/echo?tag=post_full"), "payload")
-            .and_then(|r| r.header("content-type", "text/x-matrix"))
+        let req = post(&server().url("/echo?tag=post_full"), "payload")
+            .header("content-type", "text/x-matrix")
             .expect("a request");
         let res = client().send(req).await.expect("a response");
         assert_eq!(res.headers.get("content-type"), Some("text/x-matrix"));
@@ -370,7 +382,7 @@ fn post_echoes_a_streamed_body() {
         let c = client();
         // A known length: sent as such.
         let body = Yielding::body(&["ab", "cd", "ef"], Some(6));
-        let req = Request::post(server().url("/echo?tag=post_known"), body).expect("a request");
+        let req = post(&server().url("/echo?tag=post_known"), body);
         let res = c.send(req).await.expect("a response");
         assert_eq!(text(bytes(res.body).await.expect("a body")), "abcdef");
         let seen = &server().seen("/echo?tag=post_known")[0];
@@ -379,7 +391,7 @@ fn post_echoes_a_streamed_body() {
 
         // An unknown length: chunked.
         let body = Yielding::body(&["one,", "two,", "three"], None);
-        let req = Request::post(server().url("/echo?tag=post_unknown"), body).expect("a request");
+        let req = post(&server().url("/echo?tag=post_unknown"), body);
         let res = c.send(req).await.expect("a response");
         assert_eq!(
             text(bytes(res.body).await.expect("a body")),
@@ -390,8 +402,7 @@ fn post_echoes_a_streamed_body() {
 
         // Bigger than any transport buffer, in memory.
         let big = vec![7u8; 3 << 20];
-        let req =
-            Request::post(server().url("/echo?tag=post_big"), big.clone()).expect("a request");
+        let req = post(&server().url("/echo?tag=post_big"), big.clone());
         let res = c.send(req).await.expect("a response");
         assert!(
             bytes(res.body).await.expect("a body") == big,
@@ -410,7 +421,7 @@ fn a_failing_request_body_fails_the_request() {
         };
         let items = vec![Ok(Bytes::from_static(b"start")), Err(failure)];
         let body = Body::from_stream(Items(items.into()), None);
-        let req = Request::post(server().url("/echo?tag=post_fails"), body).expect("a request");
+        let req = post(&server().url("/echo?tag=post_fails"), body);
         let result = client().send(req).await;
         assert!(result.is_err(), "the body's error ends the request");
     });
@@ -631,10 +642,7 @@ fn redirect_status_decides_the_method() {
             let tag = format!("status_{status}");
             let to = pct(&format!("/echo?tag={tag}_landed"));
             let url = server().url(&format!("/redirect?tag={tag}&status={status}&to={to}"));
-            let res = c
-                .send(Request::post(url, "body").expect("a request"))
-                .await
-                .expect("a response");
+            let res = c.send(post(&url, "body")).await.expect("a response");
             assert_eq!(res.status.get(), 200, "{status}");
             let seen = &server().seen(&format!("/echo?tag={tag}_landed"))[0];
             assert_eq!(
