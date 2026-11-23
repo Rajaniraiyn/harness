@@ -713,7 +713,11 @@ mod tests {
         let (body, mut rx, probe) = open(8);
         assert_eq!(body.push(&b"12345678"[..]), Pushed::Full);
         bytes(next(&mut rx));
-        assert_eq!(probe.resumes.load(Ordering::SeqCst), 0, "the producer had not stopped");
+        assert_eq!(
+            probe.resumes.load(Ordering::SeqCst),
+            0,
+            "the producer had not stopped"
+        );
         assert!(!body.stopped(), "drained already: keep reading");
         assert_eq!(body.push(&b"12345678"[..]), Pushed::Full);
         assert!(body.stopped());

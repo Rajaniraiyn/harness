@@ -419,7 +419,7 @@ mod tests {
 
         let mut body = Body::from_stream(Empties, None);
         let mut cx = Context::from_waker(Waker::noop());
-        assert!(Pin::new(&mut body).poll_next(&mut cx).is_pending());
+        assert!(futures_core::Stream::poll_next(Pin::new(&mut body), &mut cx).is_pending());
     }
 
     #[test]
