@@ -272,9 +272,5 @@ pub(super) fn error(code: u32, api: &'static str) -> Error {
     } else {
         Code::Os(i32::from_ne_bytes(code.to_ne_bytes()))
     };
-    Error {
-        kind,
-        code,
-        ctx: api,
-    }
+    Error::new(kind, api).with_code(code)
 }
