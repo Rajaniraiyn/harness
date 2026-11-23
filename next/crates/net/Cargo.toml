@@ -38,14 +38,17 @@ testkit = { workspace = true }
 # The integration tests script a `MockTransport`.
 net = { path = ".", features = ["testing"] }
 
-# The loopback server's TLS and HTTP/2 origins, only in the TLS test lane (`--cfg net_test_tls`, which
-# also turns on `Config::insecure_tls`): ring needs a C toolchain per target, so the
-# default and cross-target builds (gate G1) stay free of it.
-[target.'cfg(net_test_tls)'.dev-dependencies]
-rustls = { workspace = true }
-rcgen = { workspace = true }
+# The loopback server's HTTP/2 origin (prior-knowledge h2c) is pure Rust, so it is in every
+# test build, also the cross-target ones (gate G1).
 h2 = { workspace = true }
 http = { workspace = true }
 tokio = { workspace = true }
+
+# The TLS origin, only in the TLS test lane (`--cfg net_test_tls`, which also turns on
+# `Config::insecure_tls`): ring needs a C toolchain per target, so the default and
+# cross-target builds (gate G1) stay free of it.
+[target.'cfg(net_test_tls)'.dev-dependencies]
+rustls = { workspace = true }
+rcgen = { workspace = true }
 tokio-rustls = { workspace = true }
 tokio-util = { workspace = true }
