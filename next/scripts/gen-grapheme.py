@@ -15,7 +15,7 @@ Indic_Conjunct_Break) into one value. The width is the terminal columns of the c
 alone (0..=3), derived as `unicode-width`'s unicode.py derives it (Default_Ignorable_Code_Point,
 Grapheme_Extend, Hangul vowel and trailing jamo, Prepend marks that are not
 Prepended_Concatenation_Mark, a few exceptions: 0; East_Asian_Width F and W, default emoji
-presentation, modifiers and regional indicators: 2; the rest 1). The flags are what its string
+presentation and modifiers: 2; regional indicators: 1; the rest 1). The flags are what its string
 rules read: bit 0 default emoji presentation (but not a modifier or regional indicator), bit 1
 Emoji_Modifier_Base, bit 2 starts an emoji presentation sequence, bit 3 starts a text
 presentation sequence that narrows it. Hangul syllables are one run: LV vs LVT is arithmetic
@@ -93,7 +93,7 @@ def main():
 
     def width(c):
         """Columns of `c` alone, by the character rules of `unicode-width`'s unicode.py."""
-        zero = (dcp[c] or gext[c] or gcb[c] in ("V", "T")
+        zero = (dcp[c] or gext[c] or (0x1160 <= c <= 0x11FF or 0xD7B0 <= c <= 0xD7C6 or 0xD7CB <= c <= 0xD7FB)
                 or (gcb[c] == "Prepend" and not pcm[c]) or c in (0x605, 0x70F, 0x890, 0x891, 0x8E2, 0xA8FA))
         if c in (0x115F, 0x2D7F):
             zero = False
@@ -103,7 +103,9 @@ def main():
             return 0
         if c == 0x17D8:
             return 3
-        if c == 0x17A4 or ep[c] or emod[c] or ri[c]:
+        if ri[c]:
+            return 1
+        if c == 0x17A4 or ep[c] or emod[c]:
             return 2
         if c in (0x16D67, 0x16D68):
             return 1
