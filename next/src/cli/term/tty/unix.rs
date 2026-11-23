@@ -34,8 +34,8 @@ use std::{
     time::Duration,
 };
 
-use libc::c_int;
 use harness::rt::{Interest, Qos, Ready, Sleep};
+use libc::c_int;
 use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},
     fs::{OFlags, fcntl_getfl, fcntl_setfl},
@@ -78,9 +78,10 @@ const STALL: Timespec = Timespec {
 struct Saved(UnsafeCell<MaybeUninit<Termios>>);
 
 // SAFETY: written only by `Sys::open` while `LIVE` is false, read only by whoever swapped
-// `LIVE` from true to false (or by the stop handler while it is true), so a read never
-// overlaps a write unless a handler on another thread is still reading while the next
-// `open` rewrites: the process is then already dying from that signal.
+// `LIVE` from true to false, by the stop handler while it is true, and by the thread that
+// holds the `Sys` (which no `open` can replace while it lives), so a read never overlaps a
+// write unless a handler on another thread is still reading while the next `open` rewrites:
+// the process is then already dying from that signal.
 unsafe impl Sync for Saved {}
 
 static SAVED: Saved = Saved(UnsafeCell::new(MaybeUninit::uninit()));
@@ -89,6 +90,9 @@ static LIVE: AtomicBool = AtomicBool::new(false);
 /// The original `fcntl` flags of stdin and stdout.
 static IN_FLAGS: AtomicU32 = AtomicU32::new(0);
 static OUT_FLAGS: AtomicU32 = AtomicU32::new(0);
+/// Signals the self-pipe has to report, one bit each (see [`Pending`]): the byte in the pipe
+/// only wakes the reader, so a full pipe cannot lose a signal.
+static PENDING: AtomicU32 = AtomicU32::new(0);
 /// The self-pipe, made once per process and never closed, so a handler can never write to a
 /// reused descriptor number.
 static WAKE: OnceLock<(PipeReader, PipeWriter)> = OnceLock::new();
@@ -141,12 +145,23 @@ impl Sys {
 
     /// Raw mode, nonblocking descriptors, bracketed paste and focus reports on. Also the way
     /// back in after the process was continued.
+    ///
+    /// `LIVE` is the restore owed for these changes. A restore that took it while they were
+    /// being made (a fatal signal on another thread) may have run before some of them, so
+    /// the terminal is put back again and the entry fails: whoever restored has the last word.
     fn enter(&self) -> io::Result<()> {
         tcsetattr(stdin(), OptionalActions::Now, &self.raw)?;
         fcntl_setfl(stdin(), flags(&IN_FLAGS) | OFlags::NONBLOCK)?;
         fcntl_setfl(stdout(), flags(&OUT_FLAGS) | OFlags::NONBLOCK)?;
         write_best_effort(ENTER);
-        Ok(())
+        if LIVE.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        put_back();
+        Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "the terminal was restored while it was entered",
+        ))
     }
 
     /// What the terminal shows (`NO_COLOR`, `TERM`), read once.
@@ -186,23 +201,22 @@ impl Sys {
                 }
                 self.signaled = true;
             }
-            let (mut resized, mut continued) = (false, false);
+            // Empty the pipe first, then take the bits: a handler sets its bit before it
+            // writes, so a signal whose byte was dropped (a full pipe) is still in `PENDING`.
             loop {
                 match rustix::io::read(self.signals.get(), &mut bytes) {
-                    Ok(n) if n > 0 => {
-                        resized |= bytes[..n].contains(&(libc::SIGWINCH as u8));
-                        continued |= bytes[..n].contains(&(libc::SIGCONT as u8));
-                    }
+                    Ok(n) if n > 0 => {}
                     Ok(_) | Err(Errno::AGAIN) => break,
                     Err(Errno::INTR) => {}
                     Err(error) => return Err(error.into()),
                 }
             }
             self.signaled = false;
+            let pending = PENDING.swap(0, Ordering::AcqRel);
+            let (resized, continued) =
+                (pending & Pending::WINCH != 0, pending & Pending::CONT != 0);
             if continued {
                 self.enter()?;
-                // Replaces the handler the stop consumed.
-                Hook::STOP.take()?;
             }
             if resized || continued {
                 let (cols, rows) = self.size();
@@ -424,7 +438,14 @@ struct Hook {
 impl Hook {
     const WINCH: Self = Self::wake(libc::SIGWINCH);
     const CONT: Self = Self::wake(libc::SIGCONT);
-    const STOP: Self = Self::restoring(libc::SIGTSTP, on_stop);
+    /// Not reset on entry like the fatal ones: the handler stops the process itself and
+    /// takes the signal again when it is continued, so it can never be missed in between.
+    const STOP: Self = Self {
+        signal: libc::SIGTSTP,
+        handler: on_stop,
+        reset: false,
+        only_default: true,
+    };
     const FATAL: [Self; 4] = [
         Self::restoring(libc::SIGINT, on_fatal),
         Self::restoring(libc::SIGTERM, on_fatal),
@@ -539,27 +560,60 @@ use libc::__errno_location as errno_slot;
 #[cfg(target_vendor = "apple")]
 use libc::__error as errno_slot;
 
-/// SIGWINCH, SIGCONT: one byte (the signal number) into the self-pipe.
+/// The bits of [`PENDING`].
+struct Pending;
+
+impl Pending {
+    const WINCH: u32 = 1;
+    const CONT: u32 = 2;
+
+    fn of(signal: c_int) -> u32 {
+        if signal == libc::SIGCONT {
+            Self::CONT
+        } else {
+            Self::WINCH
+        }
+    }
+}
+
+/// SIGWINCH, SIGCONT: the signal's bit in [`PENDING`], then one byte into the self-pipe to
+/// wake the reader.
 extern "C" fn on_wake(signal: c_int) {
     let _errno = SavedErrno::new();
+    PENDING.fetch_or(Pending::of(signal), Ordering::AcqRel);
     let fd = WAKE_FD.load(Ordering::Acquire);
     if fd >= 0 {
         // SAFETY: the pipe's write end lives in `WAKE` for the whole process.
         let fd = unsafe { BorrowedFd::borrow_raw(fd) };
-        // A full pipe (EAGAIN) is fine: a wake is already pending.
+        // A full pipe (EAGAIN) is fine: a wake is already pending, and the bit is set.
         let _ = rustix::io::write(fd, &[signal as u8]);
     }
 }
 
-/// SIGTSTP: cooked terminal, then stop as the default action does (the disposition was reset
-/// on entry and the signal is blocked until this returns). SIGCONT re-enters raw mode.
+/// SIGTSTP: cooked terminal, then stop as the default action does: default disposition,
+/// signal unblocked, `raise`. The process stops inside `raise` and goes on from there when
+/// it is continued (SIGCONT makes the reader re-enter raw mode); the handler is installed
+/// again before it returns, so the next SIGTSTP is caught too, whenever it comes.
 extern "C" fn on_stop(signal: c_int) {
     let _errno = SavedErrno::new();
     if LIVE.load(Ordering::Acquire) {
         put_back();
     }
+    // SAFETY: an all-zero `sigaction` is the default disposition with no flags.
+    let default: libc::sigaction = unsafe { MaybeUninit::zeroed().assume_init() };
+    let _ = sigaction(signal, Some(&default));
+    // SAFETY: an all-zero `sigset_t` is valid input for `sigemptyset`.
+    let mut set: libc::sigset_t = unsafe { MaybeUninit::zeroed().assume_init() };
+    // SAFETY: `set` is a valid, writable signal set.
+    unsafe { libc::sigemptyset(&raw mut set) };
+    // SAFETY: `set` is a valid signal set and `signal` a valid signal number.
+    unsafe { libc::sigaddset(&raw mut set, signal) };
+    // SAFETY: `set` is a valid signal set; the null old-set pointer is allowed.
+    unsafe { libc::pthread_sigmask(libc::SIG_UNBLOCK, &raw const set, std::ptr::null_mut()) };
     // SAFETY: `raise` is async-signal-safe.
     unsafe { libc::raise(signal) };
+    // Continued. Nothing to do when the kernel refuses to install the handler again.
+    let _ = Hook::STOP.take();
 }
 
 /// SIGINT, SIGTERM, SIGHUP, SIGQUIT: cooked terminal, then die as the default action does.
