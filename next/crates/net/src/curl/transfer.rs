@@ -7,8 +7,10 @@
 //! a curl call runs.
 
 use std::{
+    collections::VecDeque,
     ffi::{CStr, CString, c_char, c_int, c_long, c_void},
     mem,
+    panic::{AssertUnwindSafe, catch_unwind},
     pin::Pin,
     ptr::NonNull,
     sync::{Arc, Weak},
@@ -21,7 +23,7 @@ use futures_core::Stream;
 use super::{
     Reached, Route, Settings,
     gate::{self, since},
-    multi::{Cmd, Engine},
+    multi::{Cmd, Engine, Hub},
     sym::{Api, DataCb, RawEasy, RawShare, RawSlist, Socket},
 };
 use crate::{
@@ -71,7 +73,8 @@ const CURLSSLOPT_EARLYDATA: c_long = 1 << 6;
 const CURL_WRITEFUNC_PAUSE: usize = 0x1000_0001;
 const CURL_READFUNC_ABORT: usize = 0x1000_0000;
 const CURL_READFUNC_PAUSE: usize = 0x1000_0001;
-pub(super) const CURLPAUSE_CONT: c_int = 0;
+const CURLPAUSE_RECV: c_int = 1;
+const CURLPAUSE_SEND: c_int = 1 << 2;
 
 /// `CURLOPT_BUFFERSIZE` (curl's default is 16 KiB): fewer `recv` and write callback rounds on
 /// large bodies. Only from curl 8.7, where transfers borrow the multi's single receive
@@ -83,6 +86,11 @@ const KEEPALIVE_SECS: c_long = 120;
 /// Most bytes one response head may take (all its blocks): Chromium's bound. curl before 8.3
 /// has none of its own (CVE-2023-38039); 8.3 allows 300 KB.
 const MAX_HEAD_BYTES: usize = 256 * 1024;
+/// Request body bytes held for curl: the body is polled while fewer are queued, so a slow
+/// server stalls the producer instead of growing the queue.
+const UPLOAD_CREDIT: usize = 64 * 1024;
+/// Below this many queued bytes curl's reads ask for a refill.
+const UPLOAD_REFILL: usize = UPLOAD_CREDIT / 4;
 
 /// An owned easy handle. One thread uses it at a time: its creator, then the dispatcher.
 #[derive(Debug)]
@@ -386,27 +394,165 @@ fn status_line(line: &[u8]) -> Option<u16> {
     std::str::from_utf8(code).ok()?.parse().ok()
 }
 
-/// The request body, read by curl through `READFUNCTION`.
+/// The request body, read by curl through `READFUNCTION`. The caller's stream is never polled
+/// there: the dispatcher polls it between curl calls ([`pump`](Self::pump)), up to
+/// [`UPLOAD_CREDIT`] queued bytes, and the callback only takes what is queued, so a panic in
+/// the stream fails the request instead of unwinding through C, and a slow stream cannot
+/// hold a curl call.
 #[derive(Debug)]
 struct Upload {
     body: Body,
-    /// What curl has not taken of the last chunk.
-    rest: Bytes,
+    /// Chunks the body yielded and curl has not taken yet.
+    queue: VecDeque<Bytes>,
+    queued: usize,
+    /// Bytes curl has taken so far, and the length the request declared.
+    taken: u64,
+    declared: Option<u64>,
+    /// The body ended: nothing more will be queued.
+    done: bool,
+    /// A refill was asked for and the pump has not run since.
+    refill: bool,
     /// Wakes the transfer when the body has bytes after a pending poll.
     waker: Waker,
 }
 
-/// The waker of a pending request body: asks the dispatcher to read from it again.
+/// What a read of the request body gives curl.
+#[derive(Debug, PartialEq, Eq)]
+enum Taken {
+    /// This many bytes.
+    Bytes(usize),
+    /// The body is over.
+    End,
+    /// Nothing queued yet: curl pauses until the dispatcher has polled the body.
+    Wait,
+}
+
+impl Upload {
+    fn new(body: Body, waker: Waker) -> Self {
+        Self {
+            declared: body.len(),
+            body,
+            queue: VecDeque::new(),
+            queued: 0,
+            taken: 0,
+            done: false,
+            refill: false,
+            waker,
+        }
+    }
+
+    /// Polls the body while there is credit. The error ends the request: the body's own, or
+    /// a panic in it (the body is not polled again).
+    fn pump(&mut self) -> Result<(), Error> {
+        self.refill = false;
+        let mut cx = Context::from_waker(&self.waker);
+        while !self.done && self.queued < UPLOAD_CREDIT {
+            let polled = catch_unwind(AssertUnwindSafe(|| {
+                Pin::new(&mut self.body).poll_next(&mut cx)
+            }))
+            .map_err(|_| Error::new(Kind::Io, "request body panicked"))?;
+            match polled {
+                Poll::Ready(Some(Ok(chunk))) => {
+                    self.queued += chunk.len();
+                    self.queue.push_back(chunk);
+                }
+                Poll::Ready(Some(Err(error))) => return Err(error),
+                Poll::Ready(None) => self.done = true,
+                Poll::Pending => break,
+            }
+        }
+        Ok(())
+    }
+
+    /// Moves queued bytes into `out`. Below the refill mark it wakes the dispatcher to poll
+    /// the body again.
+    fn take(&mut self, out: &mut [u8]) -> Taken {
+        let mut n = 0;
+        while n < out.len()
+            && let Some(front) = self.queue.front_mut()
+        {
+            let k = front.len().min(out.len() - n);
+            out[n..n + k].copy_from_slice(&front.split_to(k));
+            n += k;
+            if front.is_empty() {
+                self.queue.pop_front();
+            }
+        }
+        self.queued -= n;
+        self.taken += n as u64;
+        if n > 0 && !self.done && self.queued < UPLOAD_REFILL && !self.refill {
+            self.refill = true;
+            self.waker.wake_by_ref();
+        }
+        match n {
+            0 if self.done => Taken::End,
+            0 => Taken::Wait,
+            n => Taken::Bytes(n),
+        }
+    }
+
+    /// curl succeeded: a stream whose declared length curl sent in full must also have
+    /// ended, which curl never checks (it stops reading at the length). A request curl
+    /// ended early (the server answered first) owes nothing.
+    fn complete(&mut self) -> Result<(), Error> {
+        if self.declared != Some(self.taken) {
+            return Ok(());
+        }
+        self.pump()?;
+        if self.done && self.queued == 0 {
+            Ok(())
+        } else {
+            Err(Error::new(
+                Kind::Protocol,
+                "request body did not end at its declared length",
+            ))
+        }
+    }
+}
+
+/// The waker of a pending request body: asks the dispatcher to poll it again.
 struct Unpause {
-    engine: Weak<Engine>,
+    hub: Weak<Hub>,
     id: usize,
 }
 
 impl Wake for Unpause {
     fn wake(self: Arc<Self>) {
-        if let Some(engine) = self.engine.upgrade() {
-            engine.submit(Cmd::Unpause(self.id));
+        if let Some(hub) = self.hub.upgrade() {
+            hub.submit(Cmd::Unpause(self.id));
         }
+    }
+}
+
+/// A direction of a transfer.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Direction {
+    /// The response body.
+    Receive,
+    /// The request body.
+    Send,
+}
+
+/// Which directions curl has paused (from our callbacks' `PAUSE` returns). `curl_easy_pause`
+/// sets both at once, so resuming one must name the other's state again.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Paused {
+    receive: bool,
+    send: bool,
+}
+
+impl Paused {
+    /// Resumes `direction`; the `curl_easy_pause` bitmask for what stays paused, if anything
+    /// changed.
+    fn release(&mut self, direction: Direction) -> Option<c_int> {
+        let was = *self;
+        match direction {
+            Direction::Receive => self.receive = false,
+            Direction::Send => self.send = false,
+        }
+        (*self != was).then(|| {
+            (c_int::from(self.receive) * CURLPAUSE_RECV) | (c_int::from(self.send) * CURLPAUSE_SEND)
+        })
     }
 }
 
@@ -423,17 +569,19 @@ pub(super) struct Transfer {
     decode: bool,
     /// The consumer is behind: the next delivery is refused until it drains the queue.
     stopped: bool,
+    /// What curl has paused.
+    paused: Paused,
     /// Why a callback aborted the transfer, in place of curl's own code.
     failure: Option<Error>,
 }
 
 impl Transfer {
     /// The easy handle of `request`, ready for a multi. `sender` receives its response;
-    /// `engine` is where a pending request body asks to be read again.
+    /// `hub` is where a pending request body asks to be polled again.
     pub(super) fn build(
         api: &'static Api,
         settings: &Settings,
-        engine: Weak<Engine>,
+        hub: Weak<Hub>,
         id: usize,
         request: Request,
         sender: Sender,
@@ -449,6 +597,14 @@ impl Transfer {
         let sends_body =
             method != Method::Head && (len != Some(0) || gate::sends_empty_body(method));
         let mut extra = Vec::new();
+        // curl's own defaults are not ours: no `Accept`, and a body is no form unless the
+        // request says so (an empty value removes curl's header).
+        if headers.get("accept").is_none() {
+            extra.push(c"Accept:");
+        }
+        if sends_body && headers.get("content-type").is_none() {
+            extra.push(c"Content-Type:");
+        }
         if sends_body && len != Some(0) {
             // The body is in memory or streamed: skip the 100-continue round trip (curl
             // would otherwise stall a second for it, and no other OS stack sends it).
@@ -458,20 +614,17 @@ impl Transfer {
             }
         }
         let decode = headers.get("accept-encoding").is_none();
-        let waker = Waker::from(Arc::new(Unpause { engine, id }));
+        let waker = Waker::from(Arc::new(Unpause { hub, id }));
         let mut tb = TransferBox::new(Transfer {
             easy: Easy::new(api)?,
             id,
             list: SList::new(api, &headers, &extra)?,
-            upload: sends_body.then_some(Upload {
-                body,
-                rest: Bytes::new(),
-                waker,
-            }),
+            upload: sends_body.then(|| Upload::new(body, waker)),
             stage: Stage::Head(sender, Parse::default()),
             url,
             decode,
             stopped: false,
+            paused: Paused::default(),
             failure: None,
         });
         let raw: *const c_void = tb.0.as_ptr().cast();
@@ -512,9 +665,9 @@ impl Transfer {
         if t.decode {
             e.text(CURLOPT_ACCEPT_ENCODING, c"")?; // every encoding this curl supports
         }
-        let h2 = gate::http_version(api.features);
-        e.long(CURLOPT_HTTP_VERSION, h2)?;
-        if h2 == gate::CURL_HTTP_VERSION_2TLS {
+        let version = gate::http_version(api.version_num, api.features);
+        e.long(CURLOPT_HTTP_VERSION, version)?;
+        if gate::multiplexes(version) {
             e.long(CURLOPT_PIPEWAIT, 1)?; // prefer multiplexing over a new connection
         }
         if api.version_num >= since::SHARED_RECV_BUFFER {
@@ -544,6 +697,23 @@ impl Transfer {
         self.stopped = false;
     }
 
+    /// Resumes one direction: the `curl_easy_pause` bitmask that keeps the other as it is,
+    /// or `None` when curl had not paused this one.
+    pub(super) fn release(&mut self, direction: Direction) -> Option<c_int> {
+        self.paused.release(direction)
+    }
+
+    /// Polls the request body for what curl will read next (the dispatcher, outside every
+    /// curl call). Its failure ends the transfer at curl's next read.
+    pub(super) fn pump(&mut self) {
+        if self.failure.is_none()
+            && let Some(up) = &mut self.upload
+            && let Err(error) = up.pump()
+        {
+            self.failure = Some(error);
+        }
+    }
+
     /// The transfer ends here with `error` (before or without curl's own result).
     pub(super) fn fail(self, error: Error) {
         match self.stage {
@@ -555,6 +725,13 @@ impl Transfer {
 
     /// curl is done with the easy handle (already off the multi): deliver the outcome.
     pub(super) fn finish(mut self, result: c_int) {
+        if result == 0
+            && self.failure.is_none()
+            && let Some(up) = &mut self.upload
+            && let Err(error) = up.complete()
+        {
+            self.failure = Some(error);
+        }
         if let Some(error) = self.failure.take() {
             return self.fail(error);
         }
@@ -612,6 +789,7 @@ impl Transfer {
         };
         if self.stopped {
             // curl delivers these bytes again once unpaused.
+            self.paused.receive = true;
             return CURL_WRITEFUNC_PAUSE;
         }
         match body.push(data) {
@@ -625,26 +803,23 @@ impl Transfer {
         }
     }
 
-    /// Request body bytes for curl: what fits, 0 at the end, a pause while the body is
-    /// pending, or an abort when it failed.
+    /// Request body bytes for curl: what is queued and fits, 0 at the end, a pause while
+    /// nothing is queued, or an abort when the body failed. Never polls the body.
     fn read(&mut self, out: &mut [u8]) -> usize {
+        if self.failure.is_some() {
+            return CURL_READFUNC_ABORT;
+        }
         let Some(up) = &mut self.upload else {
             return 0;
         };
-        while up.rest.is_empty() {
-            match Pin::new(&mut up.body).poll_next(&mut Context::from_waker(&up.waker)) {
-                Poll::Ready(Some(Ok(chunk))) => up.rest = chunk,
-                Poll::Ready(None) => return 0,
-                Poll::Ready(Some(Err(error))) => {
-                    self.failure = Some(error);
-                    return CURL_READFUNC_ABORT;
-                }
-                Poll::Pending => return CURL_READFUNC_PAUSE,
+        match up.take(out) {
+            Taken::Bytes(n) => n,
+            Taken::End => 0,
+            Taken::Wait => {
+                self.paused.send = true;
+                CURL_READFUNC_PAUSE
             }
         }
-        let n = out.len().min(up.rest.len());
-        out[..n].copy_from_slice(&up.rest.split_to(n));
-        n
     }
 }
 
@@ -694,8 +869,12 @@ unsafe extern "C" fn header_cb(
     let total = size.saturating_mul(nmemb);
     // SAFETY: as in `write_cb`.
     let transfer = unsafe { &mut *user.cast::<Transfer>() };
-    // SAFETY: curl passes `total` readable bytes.
-    let line = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), total) };
+    let line = if total == 0 {
+        &[]
+    } else {
+        // SAFETY: curl passes `total` readable bytes.
+        unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), total) }
+    };
     if transfer.header(line) { total } else { 0 }
 }
 
@@ -712,8 +891,12 @@ unsafe extern "C" fn read_cb(
     let cap = size.saturating_mul(nitems);
     // SAFETY: as in `write_cb`.
     let transfer = unsafe { &mut *user.cast::<Transfer>() };
-    // SAFETY: curl passes `cap` writable bytes.
-    let out = unsafe { std::slice::from_raw_parts_mut(ptr.cast::<u8>(), cap) };
+    let out = if cap == 0 {
+        &mut []
+    } else {
+        // SAFETY: curl passes `cap` writable bytes.
+        unsafe { std::slice::from_raw_parts_mut(ptr.cast::<u8>(), cap) }
+    };
     transfer.read(out)
 }
 
@@ -729,7 +912,177 @@ pub(super) unsafe extern "C" fn sink_cb(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use super::*;
+
+    /// A request body that plays a script of poll results, then ends.
+    struct Script(VecDeque<Poll<Option<Result<Bytes, Error>>>>);
+
+    impl Stream for Script {
+        type Item = Result<Bytes, Error>;
+
+        fn poll_next(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            self.0.pop_front().unwrap_or(Poll::Ready(None))
+        }
+    }
+
+    struct Panics;
+
+    impl Stream for Panics {
+        type Item = Result<Bytes, Error>;
+
+        fn poll_next(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            panic!("a producer bug");
+        }
+    }
+
+    fn chunk(len: usize) -> Poll<Option<Result<Bytes, Error>>> {
+        Poll::Ready(Some(Ok(Bytes::from(vec![7; len]))))
+    }
+
+    fn upload(script: Vec<Poll<Option<Result<Bytes, Error>>>>, len: Option<u64>) -> Upload {
+        let body = Body::from_stream(Script(script.into()), len);
+        Upload::new(body, Waker::noop().clone())
+    }
+
+    #[derive(Default)]
+    struct Count(AtomicUsize);
+
+    impl Wake for Count {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn the_body_is_polled_only_while_there_is_credit() {
+        let half = UPLOAD_CREDIT / 2 + 1;
+        let mut up = upload(vec![chunk(half), chunk(half), chunk(half)], None);
+        up.pump().expect("polled");
+        assert_eq!(up.queue.len(), 2, "the third chunk waits for credit");
+        assert_eq!(up.queued, 2 * half);
+        let mut out = vec![0; UPLOAD_CREDIT];
+        assert_eq!(up.take(&mut out), Taken::Bytes(UPLOAD_CREDIT));
+        up.pump().expect("polled");
+        assert_eq!(up.queue.len(), 2, "refilled to the credit");
+    }
+
+    #[test]
+    fn reads_take_what_is_queued_and_never_poll() {
+        let mut up = upload(vec![chunk(3), Poll::Pending, chunk(5)], None);
+        let mut out = [0; 8];
+        assert_eq!(
+            up.take(&mut out),
+            Taken::Wait,
+            "nothing queued before a pump"
+        );
+        up.pump().expect("polled");
+        assert_eq!(
+            up.take(&mut out[..2]),
+            Taken::Bytes(2),
+            "a read takes what fits"
+        );
+        assert_eq!(up.take(&mut out), Taken::Bytes(1));
+        assert_eq!(
+            up.take(&mut out),
+            Taken::Wait,
+            "the pending body is not polled here"
+        );
+        up.pump().expect("polled");
+        assert_eq!(up.take(&mut out), Taken::Bytes(5));
+        up.pump().expect("polled");
+        assert_eq!(up.take(&mut out), Taken::End);
+    }
+
+    #[test]
+    fn a_drained_queue_asks_for_one_refill() {
+        let count = Arc::new(Count::default());
+        let mut up = upload(vec![chunk(UPLOAD_CREDIT), chunk(1), Poll::Pending], None);
+        up.waker = Waker::from(Arc::clone(&count));
+        up.pump().expect("polled");
+        let mut out = vec![0; UPLOAD_CREDIT];
+        assert_eq!(
+            up.take(&mut out[..UPLOAD_CREDIT - 10]),
+            Taken::Bytes(UPLOAD_CREDIT - 10)
+        );
+        assert_eq!(count.0.load(Ordering::Relaxed), 1, "below the mark: refill");
+        assert_eq!(up.take(&mut out[..4]), Taken::Bytes(4));
+        assert_eq!(
+            count.0.load(Ordering::Relaxed),
+            1,
+            "asked once until the pump runs"
+        );
+        up.pump().expect("polled");
+        assert_eq!(up.take(&mut out[..1]), Taken::Bytes(1));
+        assert_eq!(count.0.load(Ordering::Relaxed), 2, "and again after it");
+    }
+
+    #[test]
+    fn a_failing_or_panicking_body_fails_the_pump() {
+        let error = Error::new(Kind::Io, "body");
+        let mut up = upload(vec![chunk(2), Poll::Ready(Some(Err(error)))], None);
+        assert_eq!(up.pump(), Err(error));
+
+        let mut up = Upload::new(Body::from_stream(Panics, None), Waker::noop().clone());
+        let failed = up.pump().expect_err("a panic is a failure");
+        assert_eq!(failed.kind, Kind::Io);
+    }
+
+    #[test]
+    fn a_known_length_stream_must_end_where_it_says() {
+        let mut out = [0; 8];
+        let mut finish = |script: Vec<_>| {
+            let mut up = upload(script, Some(3));
+            up.pump().expect("polled");
+            assert_eq!(
+                up.take(&mut out[..3]),
+                Taken::Bytes(3),
+                "curl sends 3 bytes"
+            );
+            up.complete()
+        };
+        assert_eq!(finish(vec![chunk(3)]), Ok(()));
+        let failure = Error::new(Kind::Io, "late");
+        assert_eq!(
+            finish(vec![
+                chunk(3),
+                Poll::Pending,
+                Poll::Ready(Some(Err(failure)))
+            ]),
+            Err(failure),
+            "an error after the declared bytes is the request's"
+        );
+        for script in [
+            vec![chunk(3), chunk(1)],
+            vec![chunk(3), Poll::Pending, Poll::Pending],
+        ] {
+            let long = finish(script).expect_err("more than declared, or not over");
+            assert_eq!(long.kind, Kind::Protocol);
+        }
+        // curl stopped short (the server answered first): nothing is owed.
+        let mut up = upload(vec![chunk(10)], Some(10));
+        up.pump().expect("polled");
+        assert_eq!(up.complete(), Ok(()));
+        // A zero length is checked as well: the body must be over.
+        let mut up = upload(vec![chunk(1)], Some(0));
+        assert!(up.complete().is_err());
+        let mut up = upload(vec![], Some(0));
+        assert_eq!(up.complete(), Ok(()));
+    }
+
+    #[test]
+    fn resuming_one_direction_keeps_the_other_paused() {
+        let mut paused = Paused {
+            receive: true,
+            send: true,
+        };
+        assert_eq!(paused.release(Direction::Send), Some(CURLPAUSE_RECV));
+        assert_eq!(paused.release(Direction::Send), None, "already running");
+        paused.send = true;
+        assert_eq!(paused.release(Direction::Receive), Some(CURLPAUSE_SEND));
+        assert_eq!(paused.release(Direction::Send), Some(0), "all running");
+    }
 
     fn parse(lines: &[&str]) -> (Parse, Result<Line, Error>) {
         let mut parse = Parse::default();

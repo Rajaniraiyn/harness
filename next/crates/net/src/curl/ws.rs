@@ -6,8 +6,16 @@
 //! need). Other threads talk to it through a [`Link`]: sends queue a frame, the receive
 //! side pops messages, and each tells the dispatcher with [`Cmd::Poke`].
 //!
-//! Receiving stops while [`HIGH_WATER`] bytes of messages are unread, so a slow consumer
-//! stalls the peer through TCP instead of growing a queue.
+//! Receiving stops while [`HIGH_WATER`] bytes of messages are unread (each message counts
+//! at least [`MESSAGE_COST`], so empty ones are bounded too), so a slow consumer stalls the
+//! peer through TCP instead of growing a queue. One dispatcher turn receives at most
+//! [`RECV_BUDGET`] and then asks for another, so a busy peer shares the dispatcher with
+//! everything else.
+//!
+//! A close is one state for both directions: once either side has started it (ours, or the
+//! peer's with our echo), no further message is accepted, and only one close frame goes out.
+//! A connection whose owners are gone keeps draining its queue (the going-away close) for
+//! [`CLOSE_GRACE`], then ends with its easy handle.
 
 use std::{
     collections::VecDeque,
@@ -19,16 +27,17 @@ use std::{
     ptr,
     sync::{Arc, Mutex},
     task::{Context, Poll, Waker},
+    time::{Duration, Instant},
 };
 
 use atomic_waker::AtomicWaker;
 use bytes::Bytes;
 use futures_core::Stream;
-use rt::{Interest, Wait};
+use rt::{Interest, Timer, Wait};
 
 use super::{
     Reached, Settings,
-    multi::{Cmd, Engine, Event, lock},
+    multi::{Cmd, Engine, Event, Hub, lock},
     sym::{Socket, WsFrame, WsRecv, WsSend},
     transfer::{
         CURLINFO_RESPONSE_CODE, CURLOPT_CONNECT_ONLY, CURLOPT_HTTPHEADER, CURLOPT_PRIVATE,
@@ -56,6 +65,13 @@ const MAX_MESSAGE: usize = 16 << 20;
 const HIGH_WATER: usize = 256 << 10;
 /// Bytes one `curl_ws_recv` may return.
 const RECV_BUF: usize = 16 * 1024;
+/// What one queued message costs besides its payload: its place in the queue.
+const MESSAGE_COST: usize = 64;
+/// Received bytes (a frame costs at least [`MESSAGE_COST`]) one dispatcher turn serves
+/// before it gives the others theirs.
+const RECV_BUDGET: usize = 1 << 20;
+/// How long a connection whose owners are gone may take to flush what it still owes.
+const CLOSE_GRACE: Duration = Duration::from_secs(5);
 const CLOSE_TOO_BIG: u16 = 1009;
 const CLOSE_BAD_PAYLOAD: u16 = 1007;
 
@@ -189,7 +205,7 @@ impl Conn {
     /// # Errors
     ///
     /// Why the upgrade failed (the caller then ends the connection with it).
-    pub(super) fn opened(&mut self, engine: &Engine, result: c_int) -> Result<(), Error> {
+    pub(super) fn opened(&mut self, hub: &Hub, result: c_int) -> Result<(), Error> {
         let Stage::Connecting(reply) = &self.stage else {
             return Ok(());
         };
@@ -205,10 +221,10 @@ impl Conn {
             .socket()
             .ok_or(Error::new(Kind::Io, "websocket socket"))?;
         // The socket was curl's to wait on; it is this connection's now.
-        engine.release(fd);
+        hub.release(fd);
         let link = Arc::new(Link::default());
         let wire = Arc::new(Wire {
-            engine: engine.strong()?,
+            engine: hub.strong()?,
             id: self.id,
             link: Arc::clone(&link),
         });
@@ -216,28 +232,61 @@ impl Conn {
         reply.complete(Ok(WebSocket::new(Incoming(wire), move |m| sender.send(m))));
         self.stage = Stage::Open(Open::new(fd, link));
         // Frames curl read along with the upgrade are waiting for us.
-        self.service(engine);
+        self.service(hub);
         Ok(())
     }
 
     /// Sends what is queued and receives what there is room for, then waits for what is
-    /// next (the socket's readiness, in the interest the state needs).
-    pub(super) fn service(&mut self, engine: &Engine) {
-        let (Stage::Open(open), Some((send, recv))) = (&mut self.stage, engine.api.ws()) else {
-            return;
+    /// next (the socket's readiness, in the interest the state needs). `true`: a closing
+    /// connection has nothing more to do, and goes.
+    pub(super) fn service(&mut self, hub: &Hub) -> bool {
+        let (Stage::Open(open), Some((send, recv))) = (&mut self.stage, hub.api.ws()) else {
+            return false;
         };
         open.receive(&self.easy, recv);
         open.flush(&self.easy, send);
-        open.wait(engine, self.id);
+        open.wait(hub, self.id);
+        open.drained()
     }
 
-    /// The consumer is gone: one last flush (the going-away close is queued), then the
-    /// connection ends with the easy handle.
-    pub(super) fn close(&mut self, engine: &Engine) {
-        if let (Stage::Open(open), Some((send, _))) = (&mut self.stage, engine.api.ws()) {
-            open.flush(&self.easy, send);
+    /// The consumers are gone: the connection flushes what is queued (the going-away close),
+    /// within [`CLOSE_GRACE`]. `true`: nothing is left, the connection goes now.
+    pub(super) fn close(&mut self, hub: &Hub) -> bool {
+        let Stage::Open(open) = &mut self.stage else {
+            return true; // still upgrading: nothing to flush
+        };
+        let deadline = Instant::now().checked_add(CLOSE_GRACE);
+        open.closing.get_or_insert(Closing {
+            deadline: deadline.unwrap_or_else(Instant::now),
+            timer: None,
+        });
+        if self.service(hub) {
+            return true;
+        }
+        let Stage::Open(Open {
+            closing: Some(closing),
+            ..
+        }) = &mut self.stage
+        else {
+            return true;
+        };
+        match hub.ring(Event::Ws(self.id)) {
+            Ok(timer) => {
+                timer.set(closing.deadline);
+                closing.timer = Some(timer);
+                false
+            }
+            // A deadline that cannot be kept: the connection ends now.
+            Err(_) => true,
         }
     }
+}
+
+/// A connection whose owners are gone, and how long it may keep draining.
+struct Closing {
+    deadline: Instant,
+    /// Wakes the dispatcher at the deadline.
+    timer: Option<Timer>,
 }
 
 /// An open connection's dispatcher-side state.
@@ -250,8 +299,8 @@ struct Open {
     read_blocked: bool,
     /// The last `curl_ws_send` could not take everything: wait for it to be writable.
     write_blocked: bool,
-    /// A close frame is on its way out (ours, or the echo of the peer's): only one goes.
-    close_queued: bool,
+    /// Set once the owners are gone: the queue drains until `Closing::deadline`.
+    closing: Option<Closing>,
     buf: Vec<u8>,
     /// The data message being reassembled, and the flags of its first frame.
     message: Vec<u8>,
@@ -268,7 +317,7 @@ impl Open {
             wait: None,
             read_blocked: true,
             write_blocked: false,
-            close_queued: false,
+            closing: None,
             buf: Vec::new(),
             message: Vec::new(),
             kind: 0,
@@ -320,10 +369,12 @@ impl Open {
         }
     }
 
-    /// Receives while the consumer has room: assembles frames into messages.
+    /// Receives while the consumer has room (and this turn's budget lasts): assembles frames
+    /// into messages.
     fn receive(&mut self, easy: &Easy, recv: WsRecv) {
         self.read_blocked = false;
-        while self.link.state().wants_more() {
+        let mut budget = RECV_BUDGET;
+        while budget > 0 && self.link.state().wants_more() {
             if self.buf.is_empty() {
                 self.buf = vec![0; RECV_BUF];
             }
@@ -357,6 +408,7 @@ impl Open {
             };
             let (flags, left) = (frame.flags as c_uint, frame.bytesleft);
             let chunk = &self.buf[..n.min(self.buf.len())];
+            budget = budget.saturating_sub(chunk.len().max(MESSAGE_COST));
             if flags & (CURLWS_CLOSE | CURLWS_PING | CURLWS_PONG) != 0 {
                 self.control.extend_from_slice(chunk);
                 if left == 0 {
@@ -405,10 +457,12 @@ impl Open {
         }
     }
 
-    /// Queues a close frame with `code` behind the frames already queued, once.
+    /// Queues a close frame with `code` behind the frames already queued, unless a close
+    /// has started (ours or the peer's): only one goes.
     fn queue_close(&mut self, code: u16) {
-        if !mem::replace(&mut self.close_queued, true) {
-            self.link.state().outbox.push_back(Frame {
+        let mut state = self.link.state();
+        if state.admit(CURLWS_CLOSE).is_ok() {
+            state.outbox.push_back(Frame {
                 bytes: Bytes::copy_from_slice(&code.to_be_bytes()),
                 sent: 0,
                 flags: CURLWS_CLOSE,
@@ -443,12 +497,23 @@ impl Open {
         self.write_blocked = false;
     }
 
+    /// A closing connection is done: its queue is empty (or failed), or its time is up.
+    fn drained(&self) -> bool {
+        self.closing.as_ref().is_some_and(|closing| {
+            Instant::now() >= closing.deadline || self.link.state().outbox.is_empty()
+        })
+    }
+
     /// Waits for the socket as the state needs: readable when curl had nothing to read and
-    /// the consumer has room, writable when a send was blocked.
-    fn wait(&mut self, engine: &Engine, id: usize) {
+    /// the consumer has room, writable when a send was blocked. A turn that stopped with room
+    /// left (its budget, or a consumer that drained while it ran) asks for another.
+    fn wait(&mut self, hub: &Hub, id: usize) {
         let needed = {
             let mut state = self.link.state();
             state.stalled = !state.over && !state.rx_gone && state.unread >= HIGH_WATER;
+            if !self.read_blocked && state.wants_more() {
+                hub.submit(Cmd::Poke(id));
+            }
             let read = self.read_blocked && state.wants_more();
             match (read, self.write_blocked && !state.outbox.is_empty()) {
                 (true, true) => Some(Interest::ReadWrite),
@@ -465,8 +530,7 @@ impl Open {
             Some((registered, wait)) if *registered == interest => wait.arm(),
             _ => {
                 self.wait = None; // epoll holds an fd once: the old registration goes first
-                engine
-                    .wait_on(self.fd, interest, Event::Ws(id))
+                hub.wait_on(self.fd, interest, Event::Ws(id))
                     .and_then(|wait| {
                         wait.arm()?;
                         self.wait = Some((interest, wait));
@@ -480,6 +544,16 @@ impl Open {
                 .raw_os_error()
                 .map_or(crate::Code::None, crate::Code::Os);
             self.kill(Error::new(Kind::Io, "websocket wait").with_code(code));
+        }
+    }
+}
+
+impl Drop for Open {
+    /// What the connection never got to send is over: the sends that wait for it learn so.
+    fn drop(&mut self) {
+        let frames = mem::take(&mut self.link.state().outbox);
+        for frame in frames {
+            frame.complete(Err(Error::new(Kind::Cancelled, "websocket closed")));
         }
     }
 }
@@ -522,9 +596,35 @@ struct State {
     rx_gone: bool,
     /// The connection failed: sends fail with this.
     dead: Option<Error>,
+    /// Whether a close has started, ours or the peer's (with our echo).
+    phase: Phase,
+}
+
+/// The one close of a connection: once started it is the last frame, and no message is
+/// accepted after it.
+#[derive(Default, PartialEq, Eq)]
+enum Phase {
+    #[default]
+    Open,
+    Closing,
 }
 
 impl State {
+    /// Admits a frame with `flags` to the outbox: refused when the connection failed or a
+    /// close has started. One close ever goes out, whoever starts it.
+    fn admit(&mut self, flags: c_uint) -> Result<(), Error> {
+        if let Some(error) = self.dead {
+            return Err(error);
+        }
+        if self.phase == Phase::Closing {
+            return Err(Error::new(Kind::Cancelled, "websocket is closing"));
+        }
+        if flags & CURLWS_CLOSE != 0 {
+            self.phase = Phase::Closing;
+        }
+        Ok(())
+    }
+
     /// Should the dispatcher receive more now?
     fn wants_more(&self) -> bool {
         !self.over && !self.rx_gone && self.unread < HIGH_WATER
@@ -541,7 +641,7 @@ impl Link {
         let waker = {
             let mut state = self.state();
             if let Ok(message) = &item {
-                state.unread += payload_len(message);
+                state.unread += cost(message);
             }
             state.inbox.push_back(item);
             state.waker.take()
@@ -552,12 +652,14 @@ impl Link {
     }
 }
 
-fn payload_len(message: &Message) -> usize {
-    match message {
-        Message::Text(text) => text.len(),
-        Message::Binary(bytes) => bytes.len(),
-        Message::Close(_) => 0,
-    }
+/// What `message` weighs in the inbox: its payload and its place in the queue.
+fn cost(message: &Message) -> usize {
+    MESSAGE_COST
+        + match message {
+            Message::Text(text) => text.len(),
+            Message::Binary(bytes) => bytes.len(),
+            Message::Close(_) => 0,
+        }
 }
 
 /// One frame to send; `done` learns when curl has taken all of it.
@@ -618,7 +720,7 @@ impl Wire {
         let done = Arc::new(Done::default());
         {
             let mut state = self.link.state();
-            if let Some(error) = state.dead {
+            if let Err(error) = state.admit(flags) {
                 return Box::pin(std::future::ready(Err(error)));
             }
             state.outbox.push_back(Frame {
@@ -660,7 +762,7 @@ impl Stream for Incoming {
         let mut state = wire.link.state();
         if let Some(item) = state.inbox.pop_front() {
             if let Ok(message) = &item {
-                state.unread -= payload_len(message);
+                state.unread -= cost(message);
             }
             let poke = state.stalled && state.unread < HIGH_WATER;
             drop(state);
@@ -706,6 +808,62 @@ mod tests {
             let error = parse_close(payload).expect_err("malformed");
             assert_eq!(error.kind, Kind::Protocol);
         }
+    }
+
+    #[test]
+    fn empty_messages_are_bounded_too() {
+        let link = Link::default();
+        let mut queued = 0;
+        while link.state().wants_more() {
+            link.push(Ok(Message::Binary(Bytes::new())));
+            queued += 1;
+        }
+        assert_eq!(queued, HIGH_WATER.div_ceil(MESSAGE_COST));
+    }
+
+    #[test]
+    fn one_close_ends_the_admission_of_frames() {
+        let mut state = State::default();
+        assert_eq!(state.admit(CURLWS_TEXT), Ok(()));
+        assert_eq!(state.admit(CURLWS_CLOSE), Ok(()));
+        for flags in [CURLWS_TEXT, CURLWS_BINARY, CURLWS_CLOSE] {
+            let refused = state.admit(flags).expect_err("closing");
+            assert_eq!(refused.kind, Kind::Cancelled);
+        }
+    }
+
+    #[test]
+    fn the_peers_close_and_ours_are_one_close() {
+        let link = Arc::new(Link::default());
+        let mut open = Open::new(-1, Arc::clone(&link));
+        open.queue_close(1000); // the echo of the peer's close
+        open.queue_close(1001);
+        assert_eq!(link.state().outbox.len(), 1, "one frame");
+        assert!(link.state().admit(CURLWS_TEXT).is_err(), "no data after it");
+        assert!(link.state().admit(CURLWS_CLOSE).is_err(), "no second close");
+    }
+
+    #[test]
+    fn a_connection_that_ends_settles_the_sends_it_still_owed() {
+        let link = Arc::new(Link::default());
+        let done = Arc::new(Done::default());
+        link.state().outbox.push_back(Frame {
+            bytes: Bytes::from_static(b"late"),
+            sent: 0,
+            flags: CURLWS_TEXT,
+            done: Some(Arc::clone(&done)),
+        });
+        drop(Open::new(-1, link));
+        let settled = lock(&done.result).take();
+        assert!(matches!(settled, Some(Err(e)) if e.kind == Kind::Cancelled));
+    }
+
+    #[test]
+    fn a_dead_connection_refuses_every_frame_with_its_error() {
+        let mut state = State::default();
+        let error = Error::new(Kind::Io, "gone");
+        state.dead = Some(error);
+        assert_eq!(state.admit(CURLWS_TEXT), Err(error));
     }
 
     #[test]

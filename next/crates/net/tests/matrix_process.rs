@@ -7,7 +7,11 @@
 //!   count; libcurl's threaded resolver is the one allowed library thread, and a loopback IP
 //!   literal never reaches it.
 //! - **Bounded memory** (SPEC §8.3): a consumer that stops reading does not make the client
-//!   queue the response; the transport stops reading and TCP holds the rest back.
+//!   queue the response; the transport stops reading and TCP holds the rest back. The
+//!   server makes the 64 MiB response piece by piece as it writes it, so the resident set
+//!   this process measures is the client's queue and nothing the fixture holds.
+//! - A WebSocket is part of the census where the stack has one; libcurl built without
+//!   WebSocket support answers `Unsupported`, which the census accepts as that answer.
 
 #![cfg(target_os = "linux")]
 
@@ -26,7 +30,7 @@ use std::{
 };
 
 use futures_core::Stream;
-use net::{Body, Client, Config, Proxy, Request, ws::Message};
+use net::{Body, Client, Config, Kind, Proxy, Request, ws::Message};
 use support::server;
 
 /// Drives `future` on `rt::block_on`; a wedged one fails the test after a minute instead of
@@ -120,29 +124,29 @@ fn the_client_adds_no_thread_and_queues_a_bounded_window() {
         );
         while next(&mut body).await.is_some() {}
 
-        // A WebSocket.
-        let mut socket = client
-            .websocket(get(&server.url("/ws?tag=census")))
-            .await
-            .expect("an upgrade");
-        socket
-            .send(Message::Text("ping".into()))
-            .await
-            .expect("sent");
-        assert!(next(&mut socket).await.is_some(), "the echo");
-        assert_eq!(
-            strangers(&before),
-            Vec::<String>::new(),
-            "no thread with a socket open"
-        );
-        drop(socket);
+        // A WebSocket, where the stack has one.
+        match client.websocket(get(&server.url("/ws?tag=census"))).await {
+            Ok(mut socket) => {
+                socket
+                    .send(Message::Text("ping".into()))
+                    .await
+                    .expect("sent");
+                assert!(next(&mut socket).await.is_some(), "the echo");
+                assert_eq!(
+                    strangers(&before),
+                    Vec::<String>::new(),
+                    "no thread with a socket open"
+                );
+            }
+            Err(error) => assert_eq!(error.kind, Kind::Unsupported, "{error}"),
+        }
 
         // Memory: 64 MiB on offer, a consumer that reads one chunk and stops.
         let res = client
             .send(get(&server.url("/bytes?tag=window&n=67108864")))
             .await
             .expect("a response");
-        let baseline = rss_kib(); // the server has built the whole response by now
+        let baseline = rss_kib(); // the server makes the response as it writes it
         let mut body = res.body;
         let first = next(&mut body).await.expect("a chunk").expect("a chunk");
         // Time to over-buffer, if the transport did: on loopback that takes milliseconds.

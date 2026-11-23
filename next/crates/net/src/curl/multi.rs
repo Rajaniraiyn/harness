@@ -9,22 +9,40 @@
 //! # Who touches the multi
 //!
 //! libcurl's multi is not thread-safe, and a request can start, cancel or resume on any
-//! thread. So no thread but the dispatcher calls it: [`Engine::submit`] queues a [`Cmd`] and
+//! thread. So no thread but the dispatcher calls it: [`Hub::submit`] queues a [`Cmd`] and
 //! rings the `bell` (an immediate timer), and the next dispatched callback applies the
 //! queue before it serves curl. The [`Core`] mutex around the multi is therefore never
-//! contended; it exists to make the sharing safe, and no curl callback re-enters it.
+//! contended; it is what lets `Engine` be `Sync` without an `unsafe impl` (successive
+//! dispatchers may be different threads), and no curl callback re-enters it.
 //! Dropping a `Wait` inside a callback is the rt contract (unregistered at once, freed
 //! after the batch), which is what the socket callback does when curl removes a socket.
 //! Were a foreign thread to call the multi, that same drop would fence on a dispatch batch
-//! that waits for the mutex.
+//! that waits for the mutex: that is why SPEC §A row 11's "callers lock one mutex and call
+//! curl" became a queue the dispatcher drains (a §C "Wave 2 changes" entry).
+//!
+//! The commands are applied with the queue's lock released, so applying one may submit
+//! another (dropping a transfer drops its upload, which may cancel a response of the same
+//! client).
+//!
+//! # What curl's callbacks reach
+//!
+//! curl calls the socket and timer callbacks from inside its own calls, among them
+//! `curl_multi_cleanup` in the engine's `Drop`. They get the [`Hub`], a separate allocation
+//! that holds only shared state behind its own locks, never the `Engine` that is being
+//! torn down under `&mut`.
 //!
 //! An engine lives while a transfer (its control closure) or a WebSocket holds it; the
-//! callbacks hold it weakly, so an idle engine goes with its client.
+//! callbacks hold it weakly, so an idle engine goes with its client. The control closure is
+//! dropped when the consumer cancels, so a cancelled transfer waits for the next dispatcher
+//! turn or the end of the engine, whichever comes first; the engine's end applies every
+//! command still queued (a dropped WebSocket's close gets its last flush), then the
+//! connections go with the multi.
 
 use std::{
     collections::HashMap,
     ffi::{c_int, c_long, c_void},
     io, mem,
+    ops::Deref,
     os::fd::BorrowedFd,
     ptr::NonNull,
     sync::{
@@ -38,7 +56,7 @@ use rt::{Interest, Qos, Timer, Wait};
 
 use super::{
     sym::{Api, CurlMsg, RawEasy, RawShare, Socket},
-    transfer::{CURLINFO_PRIVATE, CURLPAUSE_CONT, TransferBox},
+    transfer::{CURLINFO_PRIVATE, Direction, TransferBox},
     ws,
 };
 use crate::{Code, Error, Kind};
@@ -67,7 +85,7 @@ pub(super) enum Cmd {
     Cancel(usize),
     /// The consumer drained its queue: read on.
     Resume(usize),
-    /// The request body has bytes after a pending poll: send on.
+    /// The request body has bytes after a pending poll, or its queue wants refilling.
     Unpause(usize),
     /// A WebSocket has frames to send or room to receive.
     Poke(usize),
@@ -80,7 +98,7 @@ pub(super) enum Event {
     Timeout,
     /// A socket curl waits on is ready, in `CURL_CSELECT_*` terms.
     Socket(Socket, c_int),
-    /// The socket of the WebSocket with this id is ready.
+    /// The socket of the WebSocket with this id is ready, or its closing time is up.
     Ws(usize),
 }
 
@@ -98,15 +116,29 @@ struct Sockets {
     failed: Vec<Socket>,
 }
 
-pub(super) struct Engine {
+/// The engine's shared state: what curl's callbacks, the other threads and the connections
+/// reach. Its own allocation (see the module docs).
+pub(super) struct Hub {
     pub(super) api: &'static Api,
     me: Weak<Engine>,
     qos: Qos,
     ids: AtomicUsize,
-    core: Mutex<Core>,
     sockets: Mutex<Sockets>,
     cmds: Mutex<Vec<Cmd>>,
     clocks: OnceLock<Clocks>,
+}
+
+pub(super) struct Engine {
+    pub(super) hub: Arc<Hub>,
+    core: Mutex<Core>,
+}
+
+impl Deref for Engine {
+    type Target = Hub;
+
+    fn deref(&self) -> &Hub {
+        &self.hub
+    }
 }
 
 pub(super) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -139,10 +171,15 @@ impl Engine {
             let _ = unsafe { api.share_data(share, CURL_LOCK_DATA_SSL_SESSION) };
         }
         let engine = Arc::new_cyclic(|me| Engine {
-            api,
-            me: Weak::clone(me),
-            qos,
-            ids: AtomicUsize::new(1),
+            hub: Arc::new(Hub {
+                api,
+                me: Weak::clone(me),
+                qos,
+                ids: AtomicUsize::new(1),
+                sockets: Mutex::new(Sockets::default()),
+                cmds: Mutex::new(Vec::new()),
+                clocks: OnceLock::new(),
+            }),
             core: Mutex::new(Core {
                 api,
                 multi,
@@ -150,27 +187,17 @@ impl Engine {
                 transfers: HashMap::new(),
                 conns: HashMap::new(),
             }),
-            sockets: Mutex::new(Sockets::default()),
-            cmds: Mutex::new(Vec::new()),
-            clocks: OnceLock::new(),
         });
-        let clock = || {
-            let me = Arc::downgrade(&engine);
-            Timer::new(qos, move || {
-                if let Some(engine) = me.upgrade() {
-                    engine.turn(Event::Timeout);
-                }
-            })
-            .map_err(|e| timer_error(&e))
-        };
+        let hub = &engine.hub;
         let clocks = Clocks {
-            timer: clock()?,
-            bell: clock()?,
+            timer: hub.ring(Event::Timeout)?,
+            bell: hub.ring(Event::Timeout)?,
         };
-        let _ = engine.clocks.set(clocks);
-        let userp = Arc::as_ptr(&engine).cast::<c_void>();
-        // SAFETY: a live multi; the engine outlives it (its `Drop` cleans the multi up) and
-        // is the callbacks' only user data; the callbacks have the documented prototypes.
+        let _ = hub.clocks.set(clocks);
+        let userp = Arc::as_ptr(hub).cast::<c_void>();
+        // SAFETY: a live multi; the hub outlives it (the engine's `Drop` cleans the multi up
+        // first, and the engine owns the hub) and is the callbacks' only user data; the
+        // callbacks have the documented prototypes.
         unsafe { api.multi_socket_cb(multi.as_ptr(), socket_cb) };
         // SAFETY: as above.
         unsafe { api.multi_ptr(multi.as_ptr(), CURLMOPT_SOCKETDATA, userp) };
@@ -181,15 +208,47 @@ impl Engine {
         Ok(engine)
     }
 
+    /// One dispatched callback: apply the queued commands, then serve curl.
+    fn turn(&self, event: Event) {
+        let mut core = lock(&self.core);
+        // Taken first: the queue's lock is not held while commands run.
+        let cmds = mem::take(&mut *lock(&self.hub.cmds));
+        for cmd in cmds {
+            core.apply(&self.hub, cmd);
+        }
+        match event {
+            Event::Timeout => core.action(CURL_SOCKET_TIMEOUT, 0),
+            Event::Socket(fd, events) => {
+                core.action(fd, events);
+                self.hub.rearm(fd);
+            }
+            Event::Ws(id) => core.service(&self.hub, id),
+        }
+        core.settle(&self.hub);
+    }
+}
+
+impl Hub {
     pub(super) fn next_id(&self) -> usize {
         self.ids.fetch_add(1, Ordering::Relaxed)
     }
 
-    /// This engine as a strong reference (the engine is alive, so it exists).
+    /// The engine as a strong reference (it is alive while anything calls this).
     pub(super) fn strong(&self) -> Result<Arc<Engine>, Error> {
         self.me
             .upgrade()
             .ok_or(Error::new(Kind::Cancelled, "engine"))
+    }
+
+    /// A timer that makes the dispatcher serve `event`.
+    pub(super) fn ring(&self, event: Event) -> Result<Timer, Error> {
+        let me = Weak::clone(&self.me);
+        Timer::new(self.qos, move || {
+            if let Some(engine) = me.upgrade() {
+                engine.turn(event);
+            }
+        })
+        .map_err(|e| timer_error(&e))
     }
 
     /// Queues `cmd` for the dispatcher and rings the bell if it was idle. Any thread.
@@ -225,23 +284,6 @@ impl Engine {
     /// Hands curl's socket over to the owner of a WebSocket (its wait replaces curl's).
     pub(super) fn release(&self, fd: Socket) {
         lock(&self.sockets).waits.remove(&fd);
-    }
-
-    /// One dispatched callback: apply the queued commands, then serve curl.
-    fn turn(&self, event: Event) {
-        let mut core = lock(&self.core);
-        for cmd in mem::take(&mut *lock(&self.cmds)) {
-            core.apply(self, cmd);
-        }
-        match event {
-            Event::Timeout => core.action(CURL_SOCKET_TIMEOUT, 0),
-            Event::Socket(fd, events) => {
-                core.action(fd, events);
-                self.rearm(fd);
-            }
-            Event::Ws(id) => core.service(self, id),
-        }
-        core.settle(self);
     }
 
     /// The wait is one-shot: arm it again for the interest curl still has in `fd`.
@@ -310,18 +352,21 @@ impl Engine {
 
 impl Drop for Engine {
     fn drop(&mut self) {
-        // No callback can run: they hold the engine while they do. The multi's socket
-        // callbacks, called while it is cleaned up, find the rest of the engine intact.
-        self.core
-            .get_mut()
-            .unwrap_or_else(PoisonError::into_inner)
-            .teardown();
+        // No callback can run: they hold the engine while they do. A queued cancellation
+        // still happens (a dropped WebSocket's last flush), then everything on the multi
+        // goes. The multi's socket callbacks, called while it is cleaned up, reach the hub only.
+        let core = self.core.get_mut().unwrap_or_else(PoisonError::into_inner);
+        let cmds = mem::take(&mut *lock(&self.hub.cmds));
+        for cmd in cmds.into_iter().filter(|cmd| matches!(cmd, Cmd::Cancel(_))) {
+            core.apply(&self.hub, cmd);
+        }
+        core.teardown();
     }
 }
 
 /// # Safety
 ///
-/// curl callback: `userp` is the `Engine` registered as `SOCKETDATA`.
+/// curl callback: `userp` is the `Hub` registered as `SOCKETDATA`.
 unsafe extern "C" fn socket_cb(
     _easy: RawEasy,
     fd: Socket,
@@ -329,19 +374,19 @@ unsafe extern "C" fn socket_cb(
     userp: *mut c_void,
     _socketp: *mut c_void,
 ) -> c_int {
-    // SAFETY: curl calls this only inside calls the engine makes while it is alive.
-    let engine = unsafe { &*userp.cast::<Engine>() };
-    engine.watch(fd, what);
+    // SAFETY: curl calls this only inside calls the engine makes while it owns the hub.
+    let hub = unsafe { &*userp.cast::<Hub>() };
+    hub.watch(fd, what);
     0
 }
 
 /// # Safety
 ///
-/// curl callback: `userp` is the `Engine` registered as `TIMERDATA`.
+/// curl callback: `userp` is the `Hub` registered as `TIMERDATA`.
 unsafe extern "C" fn timer_cb(_multi: *mut c_void, ms: c_long, userp: *mut c_void) -> c_int {
     // SAFETY: as in `socket_cb`.
-    let engine = unsafe { &*userp.cast::<Engine>() };
-    engine.arm_timer(ms);
+    let hub = unsafe { &*userp.cast::<Hub>() };
+    hub.arm_timer(ms);
     0
 }
 
@@ -359,11 +404,13 @@ struct Core {
 unsafe impl Send for Core {}
 
 impl Core {
-    fn apply(&mut self, engine: &Engine, cmd: Cmd) {
+    fn apply(&mut self, hub: &Hub, cmd: Cmd) {
         match cmd {
             Cmd::Start(mut tb) => {
                 // SAFETY: on no multi yet: no callback can run.
                 let t = unsafe { tb.get() };
+                // The first bytes of the request body are polled here, outside curl.
+                t.pump();
                 let (id, easy) = (t.id(), t.easy().raw());
                 t.easy().attach(self.share);
                 match self.add(easy) {
@@ -386,9 +433,10 @@ impl Core {
                 if let Some(mut tb) = self.transfers.remove(&id) {
                     // SAFETY: outside curl calls.
                     self.detach(unsafe { tb.get() }.easy().raw());
-                } else if let Some(mut conn) = self.conns.remove(&id) {
-                    conn.close(engine);
-                    self.detach(conn.easy().raw());
+                } else if let Some(conn) = self.conns.get_mut(&id)
+                    && conn.close(hub)
+                {
+                    self.drop_conn(id);
                 }
             }
             Cmd::Resume(id) => {
@@ -396,10 +444,16 @@ impl Core {
                     // SAFETY: outside curl calls.
                     unsafe { tb.get() }.resume();
                 }
-                self.unpause(id);
+                self.unpause(id, Direction::Receive);
             }
-            Cmd::Unpause(id) => self.unpause(id),
-            Cmd::Poke(id) => self.service(engine, id),
+            Cmd::Unpause(id) => {
+                if let Some(tb) = self.transfers.get_mut(&id) {
+                    // SAFETY: outside curl calls: the body is polled here, not in a callback.
+                    unsafe { tb.get() }.pump();
+                }
+                self.unpause(id, Direction::Send);
+            }
+            Cmd::Poke(id) => self.service(hub, id),
         }
     }
 
@@ -418,16 +472,21 @@ impl Core {
         let _ = unsafe { (self.api.multi_remove_handle)(self.multi.as_ptr(), easy) };
     }
 
-    /// Continues a transfer curl paused (a refused delivery, or a pending request body).
-    fn unpause(&mut self, id: usize) {
+    /// Continues one direction of a transfer curl paused (a refused delivery, or a pending
+    /// request body), leaving the other as it is.
+    fn unpause(&mut self, id: usize, direction: Direction) {
         let Some(tb) = self.transfers.get_mut(&id) else {
             return;
         };
         // SAFETY: outside curl calls; the reference ends before `easy_pause`, which may run
         // the write callback and its own reference.
-        let easy = unsafe { tb.get() }.easy().raw();
+        let t = unsafe { tb.get() };
+        let Some(mask) = t.release(direction) else {
+            return; // curl never paused it
+        };
+        let easy = t.easy().raw();
         // SAFETY: a live easy handle on this multi.
-        let rc = unsafe { (self.api.easy_pause)(easy, CURLPAUSE_CONT) };
+        let rc = unsafe { (self.api.easy_pause)(easy, mask) };
         if rc != 0 {
             // A transfer that cannot resume would stall for good: it ends.
             self.end(id, rc);
@@ -443,9 +502,18 @@ impl Core {
         }
     }
 
-    fn service(&mut self, engine: &Engine, id: usize) {
-        if let Some(conn) = self.conns.get_mut(&id) {
-            conn.service(engine);
+    /// A WebSocket's turn: send, receive, wait; a closing one that has drained is done.
+    fn service(&mut self, hub: &Hub, id: usize) {
+        if let Some(conn) = self.conns.get_mut(&id)
+            && conn.service(hub)
+        {
+            self.drop_conn(id);
+        }
+    }
+
+    fn drop_conn(&mut self, id: usize) {
+        if let Some(conn) = self.conns.remove(&id) {
+            self.detach(conn.easy().raw());
         }
     }
 
@@ -479,9 +547,9 @@ impl Core {
 
     /// After an action: tell curl about sockets that could not be waited on, then deliver
     /// every finished transfer.
-    fn settle(&mut self, engine: &Engine) {
+    fn settle(&mut self, hub: &Hub) {
         loop {
-            let failed = lock(&engine.sockets).failed.pop();
+            let failed = lock(&hub.sockets).failed.pop();
             let Some(fd) = failed else { break };
             self.action(fd, CURL_CSELECT_ERR);
         }
@@ -508,7 +576,7 @@ impl Core {
             if self.transfers.contains_key(&id) {
                 self.end(id, result);
             } else if let Some(conn) = self.conns.get_mut(&id)
-                && let Err(error) = conn.opened(engine, result)
+                && let Err(error) = conn.opened(hub, result)
                 && let Some(conn) = self.conns.remove(&id)
             {
                 self.detach(conn.easy().raw());
