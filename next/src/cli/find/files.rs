@@ -445,6 +445,10 @@ impl Files {
 /// lower one.
 fn slot(top: &[Rank], entries: &[Candidate], new: Rank, limit: usize) -> Option<usize> {
     let key = |(score, id): Rank| (Reverse(score), entries[id as usize].len, id);
+    // Most candidates lose to the last one kept: one comparison says so.
+    if top.len() == limit && top.last().is_some_and(|&last| key(last) < key(new)) {
+        return None;
+    }
     let at = top.partition_point(|&rank| key(rank) < key(new));
     (at < limit).then_some(at)
 }
@@ -724,11 +728,21 @@ mod tests {
         }
     }
 
-    /// Search time over a large synthetic index. Run with
-    /// `cargo test --release -- --ignored --nocapture search_time`.
-    #[test]
-    #[ignore = "timing measurement"]
-    fn search_time_on_a_large_index() {
+    /// CPU time of this thread, which, unlike wall time, a busy machine does not
+    /// stretch (and which other tests running alongside do not add to).
+    #[cfg(unix)]
+    fn cpu_time() -> std::time::Duration {
+        let mut now = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: `now` is a valid, writable `timespec`.
+        unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &raw mut now) };
+        std::time::Duration::new(now.tv_sec as u64, now.tv_nsec as u32)
+    }
+
+    /// A synthetic index of 120k paths for the timing tests.
+    fn large_index() -> Files {
         const DIRS: [&str; 8] = [
             "src", "crates", "tests", "docs", "lib", "app", "util", "core",
         ];
@@ -746,24 +760,50 @@ mod tests {
             .collect();
         names.sort_unstable();
         let names: Vec<&str> = names.iter().map(String::as_str).collect();
-        let f = files(&names);
-        for query in ["ab", "mn", "file", "srcmain", "cratesview", "l/m"] {
-            let times: Vec<_> = (0..5)
-                .map(|_| {
-                    let mut scratch = Scratch::default();
-                    let at = Instant::now();
-                    let n = f
-                        .search(query, NonZeroUsize::new(20).unwrap(), &mut scratch)
-                        .count();
-                    assert_eq!(n, 20);
-                    at.elapsed()
-                })
-                .collect();
-            eprintln!(
-                "{query:>12}: best {:?} of {times:?}",
-                times.iter().min().unwrap()
-            );
-        }
+        files(&names)
+    }
+
+    /// Prints the best CPU time of 15 uncached searches for `query`.
+    #[cfg(unix)]
+    fn time_search(f: &Files, query: &str) {
+        let times: Vec<_> = (0..15)
+            .map(|_| {
+                let mut scratch = Scratch::default();
+                let at = cpu_time();
+                let n = f
+                    .search(query, NonZeroUsize::new(20).unwrap(), &mut scratch)
+                    .count();
+                assert_eq!(n, 20);
+                cpu_time().saturating_sub(at)
+            })
+            .collect();
+        eprintln!("{query:>12}: best {:?}", times.iter().min().unwrap());
+    }
+
+    /// Search time over a large synthetic index, one test per query so that a
+    /// profiler can run each alone. Run with
+    /// `cargo test --release -- --ignored --nocapture search_time`.
+    #[cfg(unix)]
+    macro_rules! search_times {
+        ($($name:ident: $query:expr,)*) => {
+            $(
+                #[test]
+                #[ignore = "timing measurement"]
+                fn $name() {
+                    time_search(&large_index(), $query);
+                }
+            )*
+        };
+    }
+
+    #[cfg(unix)]
+    search_times! {
+        search_time_ab: "ab",
+        search_time_mn: "mn",
+        search_time_file: "file",
+        search_time_srcmain: "srcmain",
+        search_time_cratesview: "cratesview",
+        search_time_slash: "l/m",
     }
 
     #[test]

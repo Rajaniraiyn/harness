@@ -31,6 +31,8 @@ const BONUS_PREFIX: i32 = 16;
 const BONUS_EXACT: i32 = 64;
 /// Most DP cells (query length × region length) before the greedy fallback.
 const DP_CELLS: usize = 4096;
+/// Bytes a search looks at one by one before it hands over to a vector search.
+const NEAR: usize = 16;
 const NONE: i32 = i32::MIN / 2;
 
 /// Bit per character class: `a`–`z` (case-folded), digit, `.`, `/`, `_`, `-`,
@@ -79,6 +81,18 @@ pub(super) struct Scratch {
     /// Per query character, the first and last path position it can take.
     lo: Vec<usize>,
     hi: Vec<usize>,
+    /// Sparse DP rows: the current one and the one before it.
+    cells: Vec<Cell>,
+    last: Vec<Cell>,
+}
+
+/// A placement of one query character in the sparse DP: where it starts, the
+/// best score of a placement ending there, and the bonus its run carries.
+#[derive(Clone, Copy, Debug)]
+struct Cell {
+    at: usize,
+    score: i32,
+    chunk: i32,
 }
 
 /// Where a match can lie in a path: the first possible start, the end of the
@@ -117,6 +131,10 @@ pub(super) struct Query<'a> {
     units: Vec<Unit<'a>>,
     /// Every character is one byte.
     ascii: bool,
+    /// For an ASCII query, the bytes each character may match (see `pair`).
+    pairs: Vec<(u8, u8)>,
+    /// The query holds a `/`, which no file name does.
+    slash: bool,
     /// Characters in the query.
     chars: usize,
     /// Smart case: exact when the query has an uppercase ASCII letter.
@@ -127,7 +145,8 @@ pub(super) struct Query<'a> {
 impl<'a> Query<'a> {
     /// Prepares a query for precise scoring.
     pub(super) fn new(q: &'a str) -> Self {
-        Self {
+        let exact_case = q.bytes().any(|b| b.is_ascii_uppercase());
+        let mut query = Self {
             q: q.as_bytes(),
             units: if q.is_ascii() {
                 Vec::new()
@@ -140,10 +159,16 @@ impl<'a> Query<'a> {
                     .collect()
             },
             ascii: q.is_ascii(),
+            pairs: Vec::new(),
+            slash: q.contains('/'),
             chars: q.chars().count(),
-            exact_case: q.bytes().any(|b| b.is_ascii_uppercase()),
+            exact_case,
             mask: mask(q.as_bytes()),
+        };
+        if query.ascii {
+            query.pairs = q.bytes().map(|c| query.pair(c)).collect();
         }
+        query
     }
 
     /// Character-class subset bitmask of the query.
@@ -158,6 +183,17 @@ impl<'a> Query<'a> {
             hay == q
         } else {
             hay.eq_ignore_ascii_case(&q)
+        }
+    }
+
+    /// The two bytes a path byte may have to match query byte `c` (one when
+    /// case matters or `c` is no letter).
+    #[inline]
+    fn pair(&self, c: u8) -> (u8, u8) {
+        if self.exact_case || !c.is_ascii_alphabetic() {
+            (c, c)
+        } else {
+            (c.to_ascii_lowercase(), c.to_ascii_uppercase())
         }
     }
 
@@ -196,11 +232,20 @@ impl<'a> Query<'a> {
                 from = i + 1;
             }
         }
-        if self.exact_case || !c.is_ascii_alphabetic() {
-            memchr(c, h)
-        } else {
-            memchr2(c.to_ascii_lowercase(), c.to_ascii_uppercase(), h)
+        // Names are short and matches usually near: a byte loop over the next
+        // few bytes beats the setup of a vector search.
+        let (lower, upper) = self.pair(c);
+        let near = h.len().min(NEAR);
+        if let Some(i) = h[..near].iter().position(|&b| b == lower || b == upper) {
+            return Some(i);
         }
+        let far = &h[near..];
+        let at = if lower == upper {
+            memchr(c, far)
+        } else {
+            memchr2(lower, upper, far)
+        };
+        at.map(|i| near + i)
     }
 
     /// Last index of unit `u` in `h`.
@@ -217,10 +262,16 @@ impl<'a> Query<'a> {
                 end = i;
             }
         }
-        if self.exact_case || !c.is_ascii_alphabetic() {
-            memrchr(c, h)
+        let (lower, upper) = self.pair(c);
+        let near = h.len().saturating_sub(NEAR);
+        if let Some(i) = h[near..].iter().rposition(|&b| b == lower || b == upper) {
+            return Some(near + i);
+        }
+        let far = &h[..near];
+        if lower == upper {
+            memrchr(c, far)
         } else {
-            memrchr2(c.to_ascii_lowercase(), c.to_ascii_uppercase(), h)
+            memrchr2(lower, upper, far)
         }
     }
 
@@ -254,7 +305,13 @@ impl<'a> Query<'a> {
             return None;
         }
         let h = path.as_bytes();
-        let (region, name) = match self.bounds_either(h, base, s) {
+        // No file name holds a `/` (a folder's trailing one aside).
+        let in_name = if self.slash && !path.ends_with('/') {
+            None
+        } else {
+            self.bounds_either(h, base, s)
+        };
+        let (region, name) = match in_name {
             Some(region) => (region, BONUS_NAME),
             None => (self.bounds_either(h, 0, s)?, 0),
         };
@@ -296,9 +353,11 @@ impl<'a> Query<'a> {
         let mut carried = 0;
         for j in 0..m {
             let unit = self.unit::<ASCII>(j);
+            let (lower, upper) = self.pair(unit.lead);
             let mut best = 0;
             for i in s.lo[j]..=s.hi[j] {
-                if self.at::<ASCII>(h[i], h, i, unit) {
+                let c = h[i];
+                if (c == lower || c == upper) && self.at::<ASCII>(c, h, i, unit) {
                     best = best.max(boundary(h, i));
                     if best == BONUS_SEGMENT {
                         break;
@@ -343,14 +402,15 @@ impl<'a> Query<'a> {
     /// The exact or prefix bonus of the last segment, as `score` adds it.
     fn name_bonus(&self, path: &str, base: usize) -> i32 {
         let name = path[base..].trim_end_matches('/');
+        // A name equal to the query, or whose stem is, starts with it.
+        if !self.prefix_of(name) {
+            return 0;
+        }
         let stem = name.split('.').next().unwrap_or(name);
-        let same = |n: &str| n.len() == self.q.len() && self.prefix_of(n);
-        if same(name) || same(stem) {
+        if name.len() == self.q.len() || stem.len() == self.q.len() {
             BONUS_EXACT
-        } else if self.prefix_of(name) {
-            BONUS_PREFIX
         } else {
-            0
+            BONUS_PREFIX
         }
     }
 
@@ -364,6 +424,9 @@ impl<'a> Query<'a> {
     /// `j` can take (the greedy match from the left) and `s.hi[j]` the latest
     /// (the greedy match from the right).
     fn bounds<const ASCII: bool>(&self, h: &[u8], from: usize, s: &mut Scratch) -> Option<Bounds> {
+        if ASCII {
+            return self.bounds_ascii(h, from, s);
+        }
         let m = self.chars;
         s.lo.clear();
         let mut end = from + self.find::<ASCII>(self.unit::<ASCII>(0), h.get(from..)?)?;
@@ -390,6 +453,50 @@ impl<'a> Query<'a> {
         })
     }
 
+    /// [`bounds`](Self::bounds) for an ASCII query: one pass from the left
+    /// finds each character's earliest position, one from the right its latest.
+    fn bounds_ascii(&self, h: &[u8], from: usize, s: &mut Scratch) -> Option<Bounds> {
+        let pairs = &self.pairs;
+        let m = pairs.len();
+        s.lo.clear();
+        let mut want = pairs[0];
+        for (i, &b) in h.get(from..)?.iter().enumerate() {
+            if b == want.0 || b == want.1 {
+                s.lo.push(from + i);
+                match pairs.get(s.lo.len()) {
+                    Some(&next) => want = next,
+                    None => break,
+                }
+            }
+        }
+        if s.lo.len() < m {
+            return None;
+        }
+        let end = s.lo[m - 1];
+        let stop = end
+            + self
+                .rfind::<true>(self.unit::<true>(m - 1), &h[end..])
+                .unwrap_or(0);
+        s.hi.clear();
+        s.hi.resize(m, stop);
+        let mut j = m - 1;
+        for i in (s.lo[0]..stop).rev() {
+            if j == 0 {
+                break;
+            }
+            let (lower, upper) = pairs[j - 1];
+            if h[i] == lower || h[i] == upper {
+                j -= 1;
+                s.hi[j] = i;
+            }
+        }
+        Some(Bounds {
+            start: s.lo[0],
+            end,
+            stop,
+        })
+    }
+
     /// [`bounds`](Self::bounds) monomorphized for an ASCII query, which never
     /// compares more than a byte per character.
     fn bounds_either(&self, h: &[u8], from: usize, s: &mut Scratch) -> Option<Bounds> {
@@ -400,8 +507,9 @@ impl<'a> Query<'a> {
         }
     }
 
-    /// Best placement of the query in the region its matches can span: DP, or
-    /// the greedy window when that is over budget.
+    /// Best placement of the query in the region its matches can span: the
+    /// DP, or the greedy window when the region is over budget. The matched
+    /// offsets need the dense DP's back-pointers; the score alone does not.
     fn fit<const ASCII: bool>(
         &self,
         h: &[u8],
@@ -412,9 +520,80 @@ impl<'a> Query<'a> {
         let n = b.stop - b.start + 1;
         if self.chars > DP_CELLS / n {
             self.window::<ASCII>(h, b, pos)
-        } else {
+        } else if pos.is_some() {
             self.dp::<ASCII>(h, b.start, n, s, pos)
+        } else {
+            self.sparse::<ASCII>(h, b.stop, s)
         }
+    }
+
+    /// The score [`dp`](Self::dp) finds, computed over only the positions where
+    /// each query character matches (a cell per match, in position order).
+    ///
+    /// Same recurrence: a character right after the previous one continues its
+    /// run (carrying the larger of its own bonus, the run's, and
+    /// `BONUS_CONSECUTIVE`); otherwise it follows the best earlier cell through
+    /// a gap, which costs `GAP_START` for its first byte and `GAP_EXTEND` for
+    /// each further one. The best gap source is a running maximum of
+    /// `score - GAP_EXTEND * at`, since the gap cost is linear in the distance.
+    /// A run wins ties against a gap. Positions before `lo[j]` cannot hold a
+    /// complete prefix, so they have no cells in the dense DP either.
+    fn sparse<const ASCII: bool>(&self, h: &[u8], stop: usize, s: &mut Scratch) -> i32 {
+        s.cells.clear();
+        let first = self.unit::<ASCII>(0);
+        for i in s.lo[0]..=stop {
+            if self.at::<ASCII>(h[i], h, i, first) {
+                let bonus = boundary(h, i);
+                s.cells.push(Cell {
+                    at: i,
+                    score: MATCH + 2 * bonus,
+                    chunk: bonus,
+                });
+            }
+        }
+        for j in 1..self.chars {
+            std::mem::swap(&mut s.cells, &mut s.last);
+            s.cells.clear();
+            // The previous character's width: a run continues `width` bytes on.
+            let width = self.unit::<ASCII>(j - 1).len();
+            let unit = self.unit::<ASCII>(j);
+            let (mut gap_from, mut run_from, mut gap) = (0, 0, NONE);
+            for i in s.lo[j]..=stop {
+                if !self.at::<ASCII>(h[i], h, i, unit) {
+                    continue;
+                }
+                // Cells at least one byte short of `i`'s run start feed the gap.
+                while let Some(prev) = s.last.get(gap_from).filter(|p| p.at + width < i) {
+                    gap = gap.max(prev.score - GAP_EXTEND * prev.at as i32);
+                    gap_from += 1;
+                }
+                while s.last.get(run_from).is_some_and(|p| p.at + width < i) {
+                    run_from += 1;
+                }
+                let bonus = boundary(h, i);
+                let mut cell = s.last.get(run_from).filter(|p| p.at + width == i).map(|p| {
+                    let carry = bonus.max(p.chunk).max(BONUS_CONSECUTIVE);
+                    Cell {
+                        at: i,
+                        score: p.score + MATCH + carry,
+                        chunk: carry,
+                    }
+                });
+                if gap > NONE {
+                    let score =
+                        gap + GAP_START + GAP_EXTEND * (i - width - 1) as i32 + MATCH + bonus;
+                    if cell.is_none_or(|run| score > run.score) {
+                        cell = Some(Cell {
+                            at: i,
+                            score,
+                            chunk: bonus,
+                        });
+                    }
+                }
+                s.cells.extend(cell);
+            }
+        }
+        s.cells.iter().map(|cell| cell.score).max().unwrap_or(NONE)
     }
 
     /// fzf v2 over `h[off..off + n]`: rows are query characters, columns region
@@ -695,6 +874,66 @@ mod tests {
             let exact = query.score(path, at, m, &mut Scratch::default(), None);
             assert_eq!(bound, exact, "{q} in {path}");
         }
+    }
+
+    /// The sparse DP finds exactly the dense DP's score, on random paths and
+    /// queries (half of them subsequences of the path, so long queries match).
+    #[test]
+    fn sparse_equals_dense() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as usize % n
+        };
+        let alphabet: Vec<char> = "aabbc_-./AB1\u{e9}x ".chars().collect();
+        let word = |next: &mut dyn FnMut(usize) -> usize, max: usize| -> String {
+            let len = 1 + next(max);
+            (0..len).map(|_| alphabet[next(alphabet.len())]).collect()
+        };
+        let mut compared = 0;
+        for _ in 0..if cfg!(miri) { 40 } else { 20_000 } {
+            let path = word(&mut next, 30);
+            let query = if next(2) == 0 {
+                word(&mut next, 3)
+            } else {
+                let mut kept: String = path.chars().filter(|_| next(3) == 0).take(8).collect();
+                if kept.is_empty() {
+                    kept.push('a');
+                }
+                kept
+            };
+            let (h, mut s) = (path.as_bytes(), Scratch::default());
+            for from in [0, base(&path)] {
+                let (dense, sparse) = if query.is_ascii() {
+                    sparse_and_dense::<true>(&query, h, from, &mut s)
+                } else {
+                    sparse_and_dense::<false>(&query, h, from, &mut s)
+                };
+                assert_eq!(sparse, dense, "{query:?} in {path:?} from {from}");
+                compared += usize::from(dense.is_some());
+            }
+        }
+        assert!(compared > 1000 || cfg!(miri), "only {compared} compared");
+    }
+
+    /// The dense and the sparse score of `text` in `path[from..]`, if it matches.
+    fn sparse_and_dense<const ASCII: bool>(
+        text: &str,
+        path: &[u8],
+        from: usize,
+        scratch: &mut Scratch,
+    ) -> (Option<i32>, Option<i32>) {
+        let query = Query::new(text);
+        let Some(region) = query.bounds::<ASCII>(path, from, scratch) else {
+            return (None, None);
+        };
+        let n = region.stop - region.start + 1;
+        (
+            Some(query.dp::<ASCII>(path, region.start, n, scratch, None)),
+            Some(query.sparse::<ASCII>(path, region.stop, scratch)),
+        )
     }
 
     /// A non-ASCII query character matches its whole UTF-8 sequence, never
