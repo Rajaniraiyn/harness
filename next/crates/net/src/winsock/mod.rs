@@ -2,6 +2,16 @@
 //!
 //! Filled by U9a; until then a compiling stub.
 
+// The sans-I/O codecs; the link layer (u9a-link) drives them.
+#[cfg_attr(not(test), expect(dead_code, reason = "the link layer (u9a-link) drives it"))]
+mod auth;
+#[cfg_attr(not(test), expect(dead_code, reason = "the link layer (u9a-link) drives it"))]
+mod h1;
+#[cfg_attr(not(test), expect(dead_code, reason = "the link layer (u9a-link) drives it"))]
+mod inflate;
+#[cfg_attr(not(test), expect(dead_code, reason = "the link layer (u9a-link) drives it"))]
+mod ws;
+
 use crate::{BoxFuture, Config, Error, Request, Response, Transport};
 
 /// The Winsock transport.
