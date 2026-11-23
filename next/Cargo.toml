@@ -80,7 +80,8 @@ windows-sys = { version = "0.61", default-features = false }
 jni = { version = "0.22", default-features = false }
 # Per-OS stacks (curl, Apple, Android) add their crates with their units (U3, U6–U8).
 unicode-segmentation = "1"
-unicode-width = "0.2"
+# Pinned to the Unicode version of unicode-segmentation (17.0.0); 0.2.3 is Unicode 18.
+unicode-width = "=0.2.2"
 # Test-only: the loopback server's TLS and HTTP/2 (SPEC §10.2 step 2).
 rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
 rcgen = { version = "0.14", default-features = false, features = ["ring", "crypto", "pem"] }
