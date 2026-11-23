@@ -701,3 +701,24 @@ fn a_stalled_request_reports_the_clients_departure() {
         1
     );
 }
+
+/// The bare WebSocket peer the transports' drop tests use completes the upgrade and reads frames.
+#[test]
+fn raw_ws_peer_upgrades_and_reads_a_frame() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    client
+        .write_all(b"GET / HTTP/1.1\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n")
+        .unwrap();
+    let (_stream, mut reader) = server::raw_ws_accept(&listener);
+    let mut head = BufReader::new(client.try_clone().unwrap());
+    let mut line = String::new();
+    head.read_line(&mut line).unwrap();
+    assert!(line.starts_with("HTTP/1.1 101"), "{line}");
+    // One masked, final text frame holding "a" (the all-zero mask leaves the payload as is).
+    client.write_all(&[0x81, 0x81, 0, 0, 0, 0, b'a']).unwrap();
+    assert_eq!(
+        server::read_frame(&mut reader).unwrap(),
+        (true, 1, b"a".to_vec())
+    );
+}
