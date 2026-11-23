@@ -20,8 +20,8 @@ use std::{
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle},
     ptr,
     sync::{
-        OnceLock,
-        atomic::{AtomicBool, Ordering},
+        Mutex, MutexGuard, OnceLock, PoisonError,
+        atomic::{AtomicBool, AtomicIsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -31,14 +31,14 @@ use windows_sys::Win32::{
     System::Threading::{
         CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CancelWaitableTimer, CloseThreadpoolTimer,
         CloseThreadpoolWait, CreateThreadpoolTimer, CreateThreadpoolWait, CreateWaitableTimerExW,
-        GetCurrentThread, PTP_CALLBACK_INSTANCE, PTP_TIMER, PTP_WAIT, SetThreadInformation,
-        SetThreadPriority, SetThreadpoolTimer, SetThreadpoolWait, SetWaitableTimerEx,
-        THREAD_POWER_THROTTLING_CURRENT_VERSION, THREAD_POWER_THROTTLING_EXECUTION_SPEED,
-        THREAD_POWER_THROTTLING_STATE, THREAD_PRIORITY, THREAD_PRIORITY_ABOVE_NORMAL,
-        THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_HIGHEST, THREAD_PRIORITY_NORMAL,
-        TIMER_ALL_ACCESS, TP_CALLBACK_ENVIRON_V3, TP_CALLBACK_PRIORITY_HIGH,
-        TP_CALLBACK_PRIORITY_LOW, TP_CALLBACK_PRIORITY_NORMAL, ThreadPowerThrottling,
-        TrySubmitThreadpoolCallback, WaitForThreadpoolTimerCallbacks,
+        GetCurrentThread, PTP_CALLBACK_INSTANCE, PTP_TIMER, PTP_WAIT, PTP_WAIT_CALLBACK,
+        SetThreadInformation, SetThreadPriority, SetThreadpoolTimer, SetThreadpoolWait,
+        SetWaitableTimerEx, THREAD_POWER_THROTTLING_CURRENT_VERSION,
+        THREAD_POWER_THROTTLING_EXECUTION_SPEED, THREAD_POWER_THROTTLING_STATE, THREAD_PRIORITY,
+        THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_HIGHEST,
+        THREAD_PRIORITY_NORMAL, TIMER_ALL_ACCESS, TP_CALLBACK_ENVIRON_V3,
+        TP_CALLBACK_PRIORITY_HIGH, TP_CALLBACK_PRIORITY_LOW, TP_CALLBACK_PRIORITY_NORMAL,
+        ThreadPowerThrottling, TrySubmitThreadpoolCallback, WaitForThreadpoolTimerCallbacks,
         WaitForThreadpoolWaitCallbacks,
     },
 };
@@ -144,11 +144,15 @@ unsafe extern "system" fn on_wait(
 }
 
 /// Creates a Thread Pool wait whose callback runs `context`.
-fn create_wait(context: *mut c_void, qos: Qos) -> io::Result<PTP_WAIT> {
+fn create_wait(
+    context: *mut c_void,
+    qos: Qos,
+    callback: PTP_WAIT_CALLBACK,
+) -> io::Result<PTP_WAIT> {
     let env = environment(qos);
     // SAFETY: the callback has the documented signature, `context` stays valid until the
     // wait is closed, and `env` is a valid environment read during the call only.
-    let wait = unsafe { CreateThreadpoolWait(Some(on_wait), context, &raw const env) };
+    let wait = unsafe { CreateThreadpoolWait(callback, context, &raw const env) };
     if wait == 0 {
         return Err(io::Error::last_os_error());
     }
@@ -171,7 +175,7 @@ impl WaitReg {
         callback: Callback,
     ) -> io::Result<Self> {
         let callback = Box::new(callback);
-        let wait = create_wait(context(&callback), qos)?;
+        let wait = create_wait(context(&callback), qos, Some(on_wait))?;
         Ok(WaitReg {
             wait,
             handle,
@@ -232,7 +236,7 @@ impl Precise {
         }
         // SAFETY: a fresh handle, owned from here on.
         let timer = unsafe { OwnedHandle::from_raw_handle(raw) };
-        let wait = create_wait(context, qos).ok()?;
+        let wait = create_wait(context, qos, Some(on_precise)).ok()?;
         Some(Precise { wait, timer })
     }
 
@@ -273,15 +277,35 @@ impl Precise {
     }
 }
 
+/// What a timer's Thread Pool callbacks share, boxed so its address is the callbacks'
+/// context. The OS may run a callback early (its clock is the interrupt time, ticked, not
+/// QPC) or late from an earlier `set`, so every callback rechecks the armed deadline.
+struct TimerCore {
+    /// The coarse `PTP_TIMER`, stored once after creation.
+    coarse: AtomicIsize,
+    qos: Qos,
+    precise: OnceLock<Option<Precise>>,
+    /// The last `arm` used the high-resolution timer (the coarse one is then disarmed).
+    on_precise: AtomicBool,
+    /// The armed deadline: `None` once cancelled or fired.
+    deadline: Mutex<Option<Instant>>,
+    callback: Callback,
+}
+
 /// A Thread Pool timer: coarse always, high-resolution when the class and the delay ask.
 pub(crate) struct TimerReg {
-    coarse: PTP_TIMER,
-    qos: Qos,
-    context: *mut c_void,
-    precise: OnceLock<Option<Precise>>,
-    /// The last `set` used the high-resolution timer (the coarse one is then disarmed).
-    on_precise: AtomicBool,
-    callback: Option<Box<Callback>>,
+    core: Option<Box<TimerCore>>,
+}
+
+/// Runs the timer behind `context`.
+///
+/// # Safety
+///
+/// `context` is a live `TimerCore`, freed only after every callback is fenced.
+unsafe fn fire(context: *mut c_void) {
+    // SAFETY: the caller guarantees `context` points at a live `TimerCore`.
+    let core = unsafe { &*context.cast::<TimerCore>() };
+    enter(context, || core.fire());
 }
 
 unsafe extern "system" fn on_timer(
@@ -290,27 +314,41 @@ unsafe extern "system" fn on_timer(
     _timer: PTP_TIMER,
 ) {
     // SAFETY: the box is freed only after the timer is stopped and its callbacks fenced.
-    unsafe { run(context) }
+    unsafe { fire(context) }
 }
 
-impl TimerReg {
-    pub(crate) fn new(qos: Qos, callback: Callback) -> io::Result<Self> {
-        let callback = Box::new(callback);
-        let context = context(&callback);
-        let env = environment(qos);
-        // SAFETY: as in `create_wait`.
-        let coarse = unsafe { CreateThreadpoolTimer(Some(on_timer), context, &raw const env) };
-        if coarse == 0 {
-            return Err(io::Error::last_os_error());
+unsafe extern "system" fn on_precise(
+    _instance: PTP_CALLBACK_INSTANCE,
+    context: *mut c_void,
+    _wait: PTP_WAIT,
+    _result: u32,
+) {
+    // SAFETY: as in `on_timer`, for the wait.
+    unsafe { fire(context) }
+}
+
+impl TimerCore {
+    fn context(&self) -> *mut c_void {
+        ptr::from_ref(self).cast_mut().cast()
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Option<Instant>> {
+        self.deadline.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Runs the user's callback once the deadline has passed. An early fire (clock skew)
+    /// or a stale one from an earlier `set` re-arms for the deadline instead.
+    fn fire(&self) {
+        let mut deadline = self.lock();
+        match *deadline {
+            Some(at) if Instant::now() < at => self.arm(at),
+            Some(_) => {
+                *deadline = None;
+                drop(deadline);
+                (self.callback)();
+            }
+            None => {}
         }
-        Ok(TimerReg {
-            coarse,
-            qos,
-            context,
-            precise: OnceLock::new(),
-            on_precise: AtomicBool::new(false),
-            callback: Some(callback),
-        })
     }
 
     /// The high-resolution timer, if this class wants one for `delay` and the OS has it.
@@ -324,11 +362,11 @@ impl TimerReg {
             return None;
         }
         self.precise
-            .get_or_init(|| Precise::new(self.context, self.qos))
+            .get_or_init(|| Precise::new(self.context(), self.qos))
             .as_ref()
     }
 
-    pub(crate) fn set(&self, at: Instant) {
+    fn arm(&self, at: Instant) {
         let delay = at.saturating_duration_since(Instant::now());
         // A negative due time is relative, in 100 ns ticks; round up so it is never early.
         let ticks = delay.as_nanos().div_ceil(100).clamp(1, i64::MAX as u128) as i64;
@@ -346,8 +384,15 @@ impl TimerReg {
             dwHighDateTime: (due >> 32) as u32,
         };
         let window = self.qos.leeway(delay).as_millis() as u32;
-        // SAFETY: `coarse` is open and `due` is a valid FILETIME for the call.
-        unsafe { SetThreadpoolTimer(self.coarse, &raw const due, 0, window) };
+        // SAFETY: the coarse timer is open and `due` is a valid FILETIME for the call.
+        unsafe {
+            SetThreadpoolTimer(
+                self.coarse.load(Ordering::Relaxed),
+                &raw const due,
+                0,
+                window,
+            )
+        };
         if self.on_precise.swap(false, Ordering::Relaxed)
             && let Some(Some(precise)) = self.precise.get()
         {
@@ -356,13 +401,49 @@ impl TimerReg {
     }
 
     fn cancel_coarse(&self) {
-        // SAFETY: `coarse` is open; a null due time disarms it.
-        unsafe { SetThreadpoolTimer(self.coarse, ptr::null(), 0, 0) };
+        // SAFETY: the coarse timer is open; a null due time disarms it.
+        unsafe { SetThreadpoolTimer(self.coarse.load(Ordering::Relaxed), ptr::null(), 0, 0) };
+    }
+}
+
+impl TimerReg {
+    pub(crate) fn new(qos: Qos, callback: Callback) -> io::Result<Self> {
+        let core = Box::new(TimerCore {
+            coarse: AtomicIsize::new(0),
+            qos,
+            precise: OnceLock::new(),
+            on_precise: AtomicBool::new(false),
+            deadline: Mutex::new(None),
+            callback,
+        });
+        let env = environment(qos);
+        // SAFETY: as in `create_wait`; the core outlives the timer.
+        let coarse =
+            unsafe { CreateThreadpoolTimer(Some(on_timer), core.context(), &raw const env) };
+        if coarse == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        core.coarse.store(coarse, Ordering::Relaxed);
+        Ok(TimerReg { core: Some(core) })
+    }
+
+    fn core(&self) -> &TimerCore {
+        // The core is taken only by `drop`.
+        self.core.as_deref().expect("a live timer has its core")
+    }
+
+    pub(crate) fn set(&self, at: Instant) {
+        let core = self.core();
+        let mut deadline = core.lock();
+        *deadline = Some(at);
+        core.arm(at);
     }
 
     pub(crate) fn cancel(&self) {
-        self.cancel_coarse();
-        if let Some(Some(precise)) = self.precise.get() {
+        let core = self.core();
+        *core.lock() = None;
+        core.cancel_coarse();
+        if let Some(Some(precise)) = core.precise.get() {
             precise.cancel();
         }
     }
@@ -371,27 +452,22 @@ impl TimerReg {
 impl Drop for TimerReg {
     fn drop(&mut self) {
         self.cancel();
-        if let Some(callback) = self.callback.take() {
-            let coarse = self.coarse;
-            let precise = self.precise.take().flatten();
-            retire(self.context, move || {
+        if let Some(mut core) = self.core.take() {
+            let context = core.context();
+            retire(context, move || {
+                let coarse = core.coarse.load(Ordering::Relaxed);
                 // SAFETY: `coarse` is open and stopped; off its callbacks, the fence is legal.
                 unsafe { WaitForThreadpoolTimerCallbacks(coarse, 1) };
                 // SAFETY: no callback can run any more; the timer is closed once.
                 unsafe { CloseThreadpoolTimer(coarse) };
-                if let Some(precise) = precise {
+                if let Some(Some(precise)) = core.precise.take() {
                     precise.close();
                 }
-                drop(callback);
+                drop(core);
             });
         }
     }
 }
-
-// SAFETY: the Thread Pool timer APIs are thread-safe; the callback is `Send + Sync`.
-unsafe impl Send for TimerReg {}
-// SAFETY: as above.
-unsafe impl Sync for TimerReg {}
 
 unsafe extern "system" fn on_work(_instance: PTP_CALLBACK_INSTANCE, context: *mut c_void) {
     // SAFETY: `submit` leaked exactly this box for exactly this one callback.

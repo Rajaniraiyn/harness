@@ -85,7 +85,11 @@ fn timer_never_fires_early() {
             let at = Instant::now() + Duration::from_millis(ms);
             timer.set(at);
             let at_fire = fires.recv_timeout(WAIT).expect("the timer fired");
-            assert!(at_fire >= at, "{qos:?}: fired {:?} early", at - at_fire);
+            assert!(
+                at_fire >= at,
+                "{qos:?}, {ms} ms: fired {:?} early",
+                at - at_fire
+            );
         }
     }
 }
@@ -419,4 +423,39 @@ fn scoped_qos_inside_a_pool_job() {
         .await;
         assert_eq!(class, Qos::Default, "restored on the pool thread");
     });
+}
+
+/// Many timers at once on a busy pool (the shape that fired a timer early once): none
+/// fires before its deadline, whichever class, kind or earlier `set` it follows.
+#[test]
+fn timers_never_fire_early_under_load() {
+    let threads: Vec<_> = (0..16)
+        .map(|n| {
+            std::thread::spawn(move || {
+                let qos = ALL[n % ALL.len()];
+                let (timer, fires) = counting_timer(qos);
+                for round in 0..30_u64 {
+                    // Re-set before the previous deadline: a stale fire must not count.
+                    let ms = 1 + (round * 7 + n as u64) % 20;
+                    timer.set(Instant::now() + Duration::from_millis(40));
+                    let at = Instant::now() + Duration::from_millis(ms);
+                    timer.set(at);
+                    let at_fire = fires.recv_timeout(WAIT).expect("the timer fired");
+                    assert!(
+                        at_fire >= at,
+                        "{qos:?}, {ms} ms: fired {:?} early",
+                        at - at_fire
+                    );
+                }
+                assert_eq!(
+                    fires.recv_timeout(Duration::from_millis(80)),
+                    Err(RecvTimeoutError::Timeout),
+                    "{qos:?}: one fire per set, none left over"
+                );
+            })
+        })
+        .collect();
+    for thread in threads {
+        thread.join().expect("a timer fired early or twice");
+    }
 }
