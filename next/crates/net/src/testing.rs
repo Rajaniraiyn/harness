@@ -32,6 +32,8 @@ pub struct Reply {
     headers: Headers,
     chunks: Vec<Bytes>,
     ending: Ending,
+    declared: Option<u64>,
+    hang: bool,
 }
 
 impl Reply {
@@ -50,6 +52,8 @@ impl Reply {
             headers: Headers::new(),
             chunks: Vec::new(),
             ending: Ending::End,
+            declared: None,
+            hang: false,
         }
     }
 
@@ -103,6 +107,22 @@ impl Reply {
     pub fn fail(mut self, error: Error) -> Self {
         self.ending = Ending::Fail(error);
         self
+    }
+
+    /// Declares `len` as the body length, whatever the chunks add up to (for short and long
+    /// body tests). Without it the length is the chunks' total when the body ends normally.
+    #[must_use]
+    pub fn declared(mut self, len: u64) -> Self {
+        self.declared = Some(len);
+        self
+    }
+
+    /// A reply whose `send` never resolves (for head timeout and cancellation tests).
+    pub fn hang() -> Self {
+        Self {
+            hang: true,
+            ..Self::new(200)
+        }
     }
 
     /// After the chunks, the body stays pending forever (for cancellation tests).
@@ -186,6 +206,7 @@ impl Transport for MockTransport {
                 failure: Some(error),
                 ..
             }) => Err(error),
+            Some(Reply { hang: true, .. }) => return Box::pin(std::future::pending()),
             Some(reply) => Ok(reply.into_response(url)),
         };
         Box::pin(std::future::ready(result))
@@ -207,8 +228,10 @@ fn replay(body: Body) -> Option<Bytes> {
 
 impl Reply {
     fn into_response(self, url: Url) -> Response {
-        let len = matches!(self.ending, Ending::End)
-            .then(|| self.chunks.iter().map(|c| c.len() as u64).sum());
+        let len = self.declared.or_else(|| {
+            matches!(self.ending, Ending::End)
+                .then(|| self.chunks.iter().map(|c| c.len() as u64).sum())
+        });
         let stream = Chunks {
             chunks: self.chunks.into(),
             ending: self.ending,

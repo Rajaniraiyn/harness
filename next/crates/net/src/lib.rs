@@ -30,6 +30,7 @@ pub mod headers;
 #[cfg(feature = "http")]
 mod http;
 mod method;
+mod redirect;
 mod request;
 mod status;
 mod text;

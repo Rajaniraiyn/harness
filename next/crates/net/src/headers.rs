@@ -162,7 +162,30 @@ impl Headers {
     pub fn iter(&self) -> Iter<'_> {
         Iter(self.entries.iter())
     }
+
+    /// Removes the credentials a redirect must not carry to another origin: the names in
+    /// [`CREDENTIALS`] and every field whose name has a value marked sensitive.
+    pub(crate) fn strip_credentials(&mut self) {
+        let marked: Vec<Box<str>> = (self.entries.iter())
+            .filter(|e| e.sensitive)
+            .map(|e| e.name.clone())
+            .collect();
+        self.entries
+            .retain(|e| !CREDENTIALS.contains(&&*e.name) && !marked.contains(&e.name));
+    }
 }
+
+/// The header names that carry credentials, as every stack sends them: the HTTP ones and the
+/// API-key names model providers use (`x-api-key`: Anthropic, `api-key`: Azure,
+/// `x-goog-api-key`: Google).
+const CREDENTIALS: [&str; 6] = [
+    "authorization",
+    "cookie",
+    "proxy-authorization",
+    "x-api-key",
+    "api-key",
+    "x-goog-api-key",
+];
 
 impl Entry {
     #[expect(
@@ -278,6 +301,21 @@ mod tests {
         );
         assert_eq!(h.get("authorization"), Some("Bearer s3cret"));
         assert_eq!(format!("{:?}", h.clone()), dbg);
+    }
+
+    #[test]
+    fn strip_credentials_keeps_the_rest() {
+        let mut h = Headers::new();
+        h.append("Authorization", "a").unwrap();
+        h.append("cookie", "c").unwrap();
+        h.append("x-api-key", "k").unwrap();
+        h.append("x-keep", "1").unwrap();
+        h.append("x-custom", "visible").unwrap();
+        h.insert_sensitive("x-custom", "secret").unwrap();
+        h.append("accept", "*/*").unwrap();
+        h.strip_credentials();
+        let names: Vec<_> = h.iter().map(|(n, _)| n).collect();
+        assert_eq!(names, ["x-keep", "accept"]);
     }
 
     #[test]
