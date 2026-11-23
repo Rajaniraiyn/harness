@@ -200,9 +200,9 @@ fn follower_takes_over_when_the_leader_returns() {
 /// Sixteen roots, each with timers and wakes from fresh std threads, all finish.
 #[test]
 fn many_roots_with_timers_and_foreign_wakes() {
-    let _serial = serial();
     const ROOTS: usize = 16;
     const ROUNDS: usize = 25;
+    let _serial = serial();
     let finished = Arc::new(AtomicUsize::new(0));
     let roots: Vec<_> = (0..ROOTS)
         .map(|i| {
@@ -394,9 +394,9 @@ fn drop_inside_callbacks() {
 /// the first one alone: dropping the failed attempt unregisters nothing.
 #[test]
 fn a_failed_wait_new_keeps_the_first_registration() {
-    let _serial = serial();
     use std::os::fd::{AsRawFd, BorrowedFd};
 
+    let _serial = serial();
     let (reader, mut writer) = std::io::pipe().expect("pipe");
     let fired = Arc::new(AtomicBool::new(false));
     let signal = Arc::clone(&fired);
