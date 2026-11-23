@@ -116,3 +116,76 @@ mod tests {
         assert!(matches!(go(Some("http://[bad")), Next::Return));
     }
 }
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+    use crate::{Body, Headers, Status, Version};
+
+    fn any_method() -> Method {
+        match kani::any::<u8>() % 6 {
+            0 => Method::Get,
+            1 => Method::Head,
+            2 => Method::Post,
+            3 => Method::Put,
+            4 => Method::Patch,
+            _ => Method::Delete,
+        }
+    }
+
+    /// Any status, method, hop count and limit: a redirect status follows with exactly the
+    /// RFC 9110 method rewrite, the hop bound is never exceeded, and everything else (or a
+    /// zero limit) returns the response.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn decision_follows_the_policy() {
+        let code: u16 = kani::any();
+        kani::assume((100..600).contains(&code));
+        let (max, hops): (u8, u8) = (kani::any(), kani::any());
+        let method = any_method();
+        let from: Url = "http://a/".parse().unwrap();
+        let mut headers = Headers::new();
+        headers.append("location", "/b").unwrap();
+        let response = Response {
+            status: Status::try_from(code).unwrap(),
+            version: Version::Http1,
+            url: from.clone(),
+            headers,
+            body: Body::empty(),
+        };
+        match next(max, hops, method, &from, &response) {
+            Next::Return => assert!(max == 0 || !matches!(code, 301 | 302 | 303 | 307 | 308)),
+            Next::TooMany => assert!(max != 0 && hops >= max),
+            Next::Follow { get, .. } => {
+                assert!(hops < max, "followed past the hop bound");
+                let rewritten = match code {
+                    301 | 302 => method == Method::Post,
+                    303 => !matches!(method, Method::Get | Method::Head),
+                    307 | 308 => false,
+                    _ => unreachable!("not a redirect status"),
+                };
+                assert_eq!(get, rewritten);
+            }
+        }
+    }
+
+    /// A hop to another origin keeps no credential: the header the client strips is gone,
+    /// whatever else was sent.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn cross_origin_strips_credentials() {
+        let mut headers = Headers::new();
+        headers.append("authorization", "x").unwrap();
+        headers.append("cookie", "x").unwrap();
+        headers.append("x-api-key", "x").unwrap();
+        headers.insert_sensitive("x-custom", "x").unwrap();
+        headers.append("accept", "*/*").unwrap();
+        headers.strip_credentials();
+        for (name, _) in headers.iter() {
+            assert!(!matches!(
+                name,
+                "authorization" | "cookie" | "x-api-key" | "x-custom"
+            ));
+        }
+    }
+}

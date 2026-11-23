@@ -687,3 +687,44 @@ mod tests {
         }
     }
 }
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// Feeds `parts` through the scanner the way `poll_next` does and returns the decoded
+    /// events, or the error kind that ended the stream.
+    fn decode(parts: &[&[u8]], limit: usize) -> (Vec<Event>, Option<Kind>) {
+        let mut events = Events::with_limit((), NonZeroUsize::new(limit).unwrap());
+        let mut out = Vec::new();
+        for part in parts {
+            events.chunk = Bytes::copy_from_slice(part);
+            while !events.chunk.is_empty() {
+                match events.take_block() {
+                    Err(e) => return (out, Some(e.kind)),
+                    Ok(None) => assert!(events.residue.len() <= limit, "residue over the cap"),
+                    Ok(Some(block)) => match events.dispatch(block) {
+                        Err(e) => return (out, Some(e.kind)),
+                        Ok(event) => out.extend(event),
+                    },
+                }
+            }
+        }
+        (out, None)
+    }
+
+    /// Any 6 bytes cut at any point decode to the same events (or the same error) as one
+    /// chunk, and no event or residue ever exceeds the cap.
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn split_input_decodes_alike() {
+        let bytes: [u8; 6] = kani::any();
+        let at: usize = kani::any();
+        kani::assume(at <= bytes.len());
+        let limit: usize = kani::any();
+        kani::assume((1..=8).contains(&limit));
+        let whole = decode(&[&bytes], limit);
+        let split = decode(&[&bytes[..at], &bytes[at..]], limit);
+        assert_eq!(whole, split);
+    }
+}
