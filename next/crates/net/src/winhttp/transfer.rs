@@ -844,8 +844,10 @@ mod tests {
             socket.write_all(&vec![b'z'; SIZE]).unwrap();
         });
 
-        let mut config = crate::Config::default();
-        config.proxy = crate::Proxy::None;
+        let config = crate::Config {
+            proxy: crate::Proxy::None,
+            ..crate::Config::default()
+        };
         let session = Arc::new(Session::open(Arc::new(config)).unwrap());
         let transfer = Arc::new(Transfer::default());
         let control = Arc::clone(&transfer);

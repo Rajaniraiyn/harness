@@ -17,7 +17,11 @@
 //! - **Headers describe the bytes delivered.** A stack that decoded the body removes
 //!   `Content-Encoding` and `Content-Length` first ([`Head::decoded`]); the declared length
 //!   the core checks is derived from `Content-Length` (and cleared for `HEAD`, 1xx, 204,
-//!   304 and any `Transfer-Encoding`), so a transport only reports headers and bytes.
+//!   304 and any `Transfer-Encoding`), so a transport only reports headers and bytes. A
+//!   `Content-Length` that is not a number, or repeated with differing values (identical
+//!   repeats and lists collapse, RFC 9110 §8.6), makes `Sender::head` fail the consumer with
+//!   [`Kind::Protocol`] (`"content-length"`) and run [`Event::Cancel`]: every transport gets
+//!   the check, and the returned `BodySender` only ever reports [`Pushed::Cancelled`].
 //! - **Backpressure.** `push` reports [`Pushed::Full`] once 256 KiB are queued unread. The
 //!   transport stops reading, then calls `BodySender::stopped` once: `true` means stay
 //!   stopped, [`Event::Resume`] follows when the consumer drains the queue to a quarter of
@@ -155,6 +159,7 @@ fn with_window(
             head: None,
             queue: Queue::default(),
             flow: Flow::new(window),
+            len: None,
             failure: None,
             waiting: false,
             control: Some(Arc::new(control)),
@@ -262,6 +267,8 @@ struct State {
     head: Option<Result<Head, Error>>,
     queue: Queue,
     flow: Flow,
+    /// The length the head declared (see [`declared_len`]).
+    len: Option<u64>,
     /// Delivered once, after the queued bytes.
     failure: Option<Error>,
     /// The producer saw `Full`, stopped, and asked to be resumed ([`BodySender::stopped`]).
@@ -283,12 +290,13 @@ impl Shared {
     }
 
     /// Ends the producer's `from` stage with `error` (or cleanly, `None`); a no-op in any
-    /// other stage, so a finished or cancelled exchange ignores a late call.
-    fn finish(&self, from: Stage, error: Option<Error>) {
+    /// other stage, so a finished or cancelled exchange ignores a late call. Returns the control closure for
+    /// a caller that cancels with it; the others drop it.
+    fn finish(&self, from: Stage, error: Option<Error>) -> Option<Control> {
         let control = {
             let mut state = self.lock();
             if state.stage != from {
-                return;
+                return None;
             }
             if from == Stage::Head {
                 state.head = Some(Err(error.unwrap_or(TRUNCATED)));
@@ -299,7 +307,7 @@ impl Shared {
             state.control.take()
         };
         self.waker.wake();
-        drop(control);
+        control
     }
 
     /// Queues `chunk`; whether it was the first bytes after an empty queue (a wake is due).
@@ -330,15 +338,29 @@ pub(crate) struct Sender {
 
 impl Sender {
     /// Delivers the response head and starts the body.
+    ///
+    /// A head whose `Content-Length` is invalid, or repeated with differing values, fails the
+    /// consumer with [`Kind::Protocol`] (`"content-length"`) and cancels the transfer: the
+    /// returned sender then only ever reports [`Pushed::Cancelled`].
     pub(crate) fn head(self, head: Head) -> BodySender {
-        {
-            let mut state = self.shared.lock();
-            if state.stage == Stage::Head {
-                state.head = Some(Ok(head));
-                state.stage = Stage::Body;
+        match declared_len(self.shared.method, head.status, &head.headers) {
+            Ok(len) => {
+                {
+                    let mut state = self.shared.lock();
+                    if state.stage == Stage::Head {
+                        state.head = Some(Ok(head));
+                        state.len = len;
+                        state.stage = Stage::Body;
+                    }
+                }
+                self.shared.waker.wake();
+            }
+            Err(error) => {
+                if let Some(control) = self.shared.finish(Stage::Head, Some(error)) {
+                    control(Event::Cancel);
+                }
             }
         }
-        self.shared.waker.wake();
         BodySender {
             shared: Arc::clone(&self.shared),
         }
@@ -428,7 +450,10 @@ impl Future for Pending {
         };
         let taken = {
             let mut state = rx.shared.lock();
-            let taken = state.head.take();
+            let taken = state
+                .head
+                .take()
+                .map(|head| head.map(|head| (head, state.len)));
             if taken.is_none() {
                 // Registered under the lock: a head delivered after this wakes us.
                 rx.shared.waker.register(cx.waker());
@@ -441,46 +466,45 @@ impl Future for Pending {
                 Poll::Pending
             }
             Some(Err(error)) => Poll::Ready(Err(error)),
-            Some(Ok(head)) => {
-                let len = declared_len(rx.shared.method, head.status, &head.headers);
-                Poll::Ready(Ok(Response {
-                    status: head.status,
-                    version: head.version,
-                    url: head.url,
-                    headers: head.headers,
-                    body: Body::from_exchange(rx, len),
-                }))
-            }
+            Some(Ok((head, len))) => Poll::Ready(Ok(Response {
+                status: head.status,
+                version: head.version,
+                url: head.url,
+                headers: head.headers,
+                body: Body::from_exchange(rx, len),
+            })),
         }
     }
 }
 
 /// The `Content-Length` a delivered body must match: one valid length (repeats agree), no
-/// `Transfer-Encoding`, a status that carries a body, and not a `HEAD` response.
-fn declared_len(method: Method, status: Status, headers: &Headers) -> Option<u64> {
+/// `Transfer-Encoding`, a status that carries a body, and not a `HEAD` response. Where a
+/// length would count, an invalid or disagreeing value is an error (RFC 9110 §8.6).
+fn declared_len(method: Method, status: Status, headers: &Headers) -> Result<Option<u64>, Error> {
+    const INVALID: Error = Error::new(Kind::Protocol, "content-length");
     let code = status.get();
     if method == Method::Head
         || code / 100 == 1
         || matches!(code, 204 | 304)
         || headers.get("transfer-encoding").is_some()
     {
-        return None;
+        return Ok(None);
     }
     let mut len = None;
     for value in headers.get_all("content-length") {
         for part in value.split(',') {
             let part = part.trim();
-            if !part.bytes().all(|b| b.is_ascii_digit()) {
-                return None;
+            if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(INVALID);
             }
-            let n: u64 = part.parse().ok()?;
+            let n: u64 = part.parse().map_err(|_| INVALID)?;
             if len.is_some_and(|known| known != n) {
-                return None;
+                return Err(INVALID);
             }
             len = Some(n);
         }
     }
-    len
+    Ok(len)
 }
 
 /// The consumer of the body. Dropping it before the producer finished cancels the transfer.
@@ -865,32 +889,62 @@ mod tests {
     }
 
     #[test]
+    fn a_bad_content_length_fails_the_head_and_cancels() {
+        for pairs in [
+            &[("content-length", "12"), ("content-length", "13")][..],
+            &[("content-length", "x")],
+            &[("content-length", "")],
+        ] {
+            let (probe, control) = probe();
+            let (tx, mut pending) = channel(Method::Get, control);
+            let body = tx.head(head(pairs));
+            let Poll::Ready(Err(error)) = Pin::new(&mut pending).poll(&mut noop()) else {
+                panic!("the head fails: {pairs:?}");
+            };
+            assert_eq!((error.kind, error.ctx), (Kind::Protocol, "content-length"));
+            assert_eq!(probe.cancels.load(Ordering::SeqCst), 1);
+            assert_eq!(body.push(&b"x"[..]), Pushed::Cancelled);
+            body.end();
+            drop(pending);
+            assert_eq!(probe.cancels.load(Ordering::SeqCst), 1, "once");
+        }
+    }
+
+    #[test]
     fn declared_length_rules() {
         let status = |code| Status::try_from(code).unwrap();
         let headers = |pairs: &[(&str, &str)]| Headers::try_from(pairs).unwrap();
-        let get = |pairs: &[(&str, &str)]| declared_len(Method::Get, status(200), &headers(pairs));
-        assert_eq!(get(&[("content-length", "12")]), Some(12));
-        assert_eq!(get(&[("content-length", "12, 12")]), Some(12));
+        let get = |pairs: &[(&str, &str)]| {
+            declared_len(Method::Get, status(200), &headers(pairs)).map_err(|e| e.kind)
+        };
+        assert_eq!(get(&[("content-length", "12")]), Ok(Some(12)));
+        assert_eq!(get(&[("content-length", "12, 12")]), Ok(Some(12)));
         assert_eq!(
             get(&[("content-length", "12"), ("content-length", "12")]),
-            Some(12)
+            Ok(Some(12))
         );
+        let bad = Err(Kind::Protocol);
         assert_eq!(
             get(&[("content-length", "12"), ("content-length", "13")]),
-            None
+            bad
         );
-        assert_eq!(get(&[("content-length", "+5")]), None);
-        assert_eq!(get(&[("content-length", "")]), None);
+        assert_eq!(get(&[("content-length", "+5")]), bad);
+        assert_eq!(get(&[("content-length", "")]), bad);
+        assert_eq!(get(&[("content-length", "99999999999999999999999")]), bad);
         assert_eq!(
             get(&[("content-length", "5"), ("transfer-encoding", "chunked")]),
-            None
+            Ok(None)
         );
-        assert_eq!(get(&[]), None);
+        assert_eq!(get(&[]), Ok(None));
         let one = headers(&[("content-length", "5")]);
-        assert_eq!(declared_len(Method::Head, status(200), &one), None, "HEAD");
-        assert_eq!(declared_len(Method::Get, status(204), &one), None);
-        assert_eq!(declared_len(Method::Get, status(304), &one), None);
-        assert_eq!(declared_len(Method::Get, status(101), &one), None);
+        assert_eq!(
+            declared_len(Method::Head, status(200), &one).unwrap(),
+            None,
+            "HEAD"
+        );
+        assert_eq!(declared_len(Method::Get, status(204), &one).unwrap(), None);
+        assert_eq!(declared_len(Method::Get, status(304), &one).unwrap(), None);
+        assert_eq!(declared_len(Method::Get, status(101), &one).unwrap(), None);
     }
 
     #[test]

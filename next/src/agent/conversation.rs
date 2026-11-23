@@ -1,7 +1,7 @@
 //! Conversation values: messages, tool calls and results, usage.
 //!
-//! U14: serde. `Text`, `Bytes` and `RawJson` have no serde impls yet, so the `serde`
-//! feature derives nothing here until net grows them (or hand-written impls land).
+//! With the `serde` feature the conversation and its parts are serde types (`Text` as a
+//! string, `Bytes` as bytes, `RawJson` as its text; see `wire`).
 
 use net::{Bytes, Text};
 
@@ -9,7 +9,8 @@ use crate::agent::RawJson;
 
 /// The id a model gives a tool call; the result echoes it.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct CallId(Text);
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct CallId(#[cfg_attr(feature = "serde", serde(with = "crate::agent::wire::text"))] Text);
 
 impl CallId {
     /// Wraps a provider-assigned id.
@@ -27,6 +28,7 @@ impl CallId {
 
 /// Who a message is from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub enum Role {
     /// The human (and tool results).
@@ -37,15 +39,18 @@ pub enum Role {
 
 /// One piece of a message.
 #[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
 pub enum Content {
     /// Plain text.
-    Text(Text),
+    Text(#[cfg_attr(feature = "serde", serde(with = "crate::agent::wire::text"))] Text),
     /// Model reasoning, with its provider signature when one was given.
     Thinking {
         /// The reasoning text.
+        #[cfg_attr(feature = "serde", serde(with = "crate::agent::wire::text"))]
         text: Text,
         /// The provider's signature over it.
+        #[cfg_attr(feature = "serde", serde(with = "crate::agent::wire::opt_text"))]
         signature: Option<Text>,
     },
     /// A tool the model wants run.
@@ -57,14 +62,17 @@ pub enum Content {
         /// Where it came from.
         path: Box<str>,
         /// Its contents.
+        #[cfg_attr(feature = "serde", serde(with = "crate::agent::wire::bytes"))]
         bytes: Bytes,
         /// Its media type.
+        #[cfg_attr(feature = "serde", serde(with = "crate::agent::wire::text"))]
         media: Text,
     },
 }
 
 /// A turn of the conversation: a role and its content in order.
 #[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Message {
     /// Who sent it.
     pub role: Role,
@@ -102,10 +110,12 @@ impl Message {
 
 /// A request from the model to run a tool.
 #[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ToolCall {
     /// The call's id.
     pub id: CallId,
     /// The tool's name.
+    #[cfg_attr(feature = "serde", serde(with = "crate::agent::wire::text"))]
     pub name: Text,
     /// The validated JSON input.
     pub input: RawJson,
@@ -113,10 +123,12 @@ pub struct ToolCall {
 
 /// The outcome of one tool call.
 #[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ToolResult {
     /// The id of the call this answers.
     pub id: CallId,
     /// What the tool produced.
+    #[cfg_attr(feature = "serde", serde(with = "crate::agent::wire::text"))]
     pub output: Text,
     /// Whether the tool failed.
     pub is_error: bool,
@@ -126,8 +138,10 @@ pub struct ToolResult {
 
 /// A plain value the embedder stores: the system prompt and the messages so far.
 #[derive(Clone, Debug, Default, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Conversation {
     /// The system prompt.
+    #[cfg_attr(feature = "serde", serde(with = "crate::agent::wire::text"))]
     pub system: Text,
     /// The messages, oldest first.
     pub messages: Vec<Message>,
