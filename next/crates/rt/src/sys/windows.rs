@@ -391,8 +391,8 @@ impl TimerCore {
                 &raw const due,
                 0,
                 window,
-            )
-        };
+            );
+        }
         if self.on_precise.swap(false, Ordering::Relaxed)
             && let Some(Some(precise)) = self.precise.get()
         {
