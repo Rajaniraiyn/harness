@@ -55,11 +55,24 @@ fn is_dotgit(c: &[u8]) -> bool {
 
 /// Whether git would accept `path` as an index entry (`verify_path` in
 /// `read-cache.c`): no empty, `.`, `..` or `.git` component, so no absolute
-/// path and no trailing `/`. Backslash separates too, as it does on Windows.
-/// (A NUL cannot occur: it ends the name in the index.)
+/// path and no trailing `/`. The separator is the target's: `/` everywhere, and
+/// also `\` on Windows, where a DOS drive prefix (`C:x`) is refused too. Elsewhere a
+/// backslash is an ordinary name byte, except that `core.protectNTFS` (on by default)
+/// still refuses a `.git` after one. (A NUL cannot occur: it ends the name in the index.)
 fn is_safe(path: &[u8]) -> bool {
-    path.split(|&b| b == b'/' || b == b'\\')
-        .all(|c| !c.is_empty() && c != b"." && c != b".." && !is_dotgit(c))
+    let windows = cfg!(windows);
+    if windows && path.first().is_some_and(u8::is_ascii_alphabetic) && path.get(1) == Some(&b':') {
+        return false;
+    }
+    path.split(|&b| b == b'/').all(|component| {
+        !component.is_empty()
+            && component.split(|&b| b == b'\\').all(|piece| {
+                !is_dotgit(piece)
+                    && (!windows || !(piece.is_empty() || piece == b"." || piece == b".."))
+            })
+            && component != b"."
+            && component != b".."
+    })
 }
 
 fn be16(d: &[u8], at: usize) -> Option<u16> {
@@ -274,7 +287,7 @@ pub(super) mod tests {
     /// wherever in the index it sits and whatever its mode.
     #[test]
     fn unsafe_paths_are_corrupt() {
-        let unsafe_paths: [&[u8]; 24] = [
+        let unsafe_paths: [&[u8]; 23] = [
             b"/abs",
             b"dir/",
             b"a//b",
@@ -297,9 +310,13 @@ pub(super) mod tests {
             b".g\xe2\x80\x8cit/x",
             b"\xef\xbb\xbf.git",
             b".git\xe2\x80\xaa/x",
-            b"a\\..\\b",
             b"sub\\.git\\hooks",
         ];
+        // Separators and drives are the target's: these are only unsafe on Windows.
+        let windows_only: &[&[u8]] = &[b"a\\..\\b", b"a\\\\b", b"a\\", b"C:notes", b"z:"];
+        let unsafe_paths = unsafe_paths
+            .into_iter()
+            .chain(windows_only.iter().copied().filter(|_| cfg!(windows)));
         for path in unsafe_paths {
             for mode in [0o100_644, MODE_GITLINK, 0o120_000] {
                 let corrupt = Err(Error::Corrupt("forbidden index path"));
@@ -345,6 +362,17 @@ pub(super) mod tests {
             );
         }
         assert_eq!(one(b"sparse/", MODE_DIR).unwrap(), b"");
+        if !cfg!(windows) {
+            // Backslash is a name byte off Windows, and `C:` is no drive.
+            for path in [&b"a\\b"[..], b"foo\\", b"a\\..\\b", b"C:notes"] {
+                assert_eq!(
+                    one(path, 0o100_644).unwrap(),
+                    [path, b"\0"].concat(),
+                    "{:?}",
+                    String::from_utf8_lossy(path)
+                );
+            }
+        }
         assert!(is_safe(b"a/b.rs") && !is_safe(b""));
     }
 

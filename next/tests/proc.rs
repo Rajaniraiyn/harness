@@ -35,11 +35,35 @@ fn process_contract() {
         #[cfg(unix)]
         tree(TreeAction::Terminate).await;
         drain_bound().await;
+        buffered_output_outlives_the_bound().await;
         #[cfg(unix)]
         thread_census().await;
     }));
     #[cfg(windows)]
     windows_terminate();
+    #[cfg(target_os = "linux")]
+    a_dropped_child_is_reaped_after_the_driver_returns();
+}
+
+/// A root future that drops a live child and returns leaves no driver to dispatch the exit
+/// notification; the leader must still be reaped rather than linger as a zombie.
+#[cfg(target_os = "linux")]
+fn a_dropped_child_is_reaped_after_the_driver_returns() {
+    let pid = rt::block_on(async {
+        let mut child = fixture_command("tree").spawn().unwrap();
+        let _ = descendant(child.stdout.as_mut().unwrap()).await;
+        child.id()
+    });
+    let stat = format!("/proc/{pid}/stat");
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    // Gone from /proc (reaped), never left as a zombie.
+    while std::fs::read_to_string(&stat).is_ok() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "pid {pid} was not reaped"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 async fn streams() {
@@ -158,6 +182,18 @@ async fn drain_bound() {
     // Killing on drop must still reach the group, even after a successful wait.
     drop(child);
     wait_for_exit(&mut descendant).await;
+}
+
+/// Output the child wrote before exiting is delivered even when the reader arrives after the
+/// drain bound expired.
+async fn buffered_output_outlives_the_bound() {
+    let mut child = fixture_command("tail").spawn().unwrap();
+    let pipe = child.stdout.take().unwrap();
+    assert!(child.wait().await.unwrap().success());
+    rt::sleep(Duration::from_millis(2500)).await;
+    let output = drain(pipe).await;
+    // The libtest trailer follows the fixture's own output.
+    assert!(output_after_marker(&output).starts_with(b"TAIL\n"));
 }
 
 async fn descendant(pipe: &mut Pipe) -> u32 {
@@ -287,7 +323,7 @@ async fn drain(mut pipe: Pipe) -> Vec<u8> {
 }
 
 async fn with_deadline<F: Future>(label: &str, future: F) -> F::Output {
-    let mut deadline = pin!(rt::sleep(Duration::from_secs(15)));
+    let mut deadline = pin!(rt::sleep(Duration::from_secs(30)));
     let mut future = pin!(future);
     poll_fn(|cx| {
         assert!(deadline.as_mut().poll(cx).is_pending(), "{label} timed out");
@@ -332,6 +368,11 @@ fn fixture() {
             );
         }
         Ok("close-input") => std::process::exit(0),
+        Ok("tail") => {
+            let mut stdout = io::stdout().lock();
+            stdout.write_all(MARKER).unwrap();
+            stdout.write_all(b"TAIL\n").unwrap();
+        }
         Ok("flood") => {
             let mut stdout = io::stdout().lock();
             stdout.write_all(MARKER).unwrap();
@@ -374,4 +415,20 @@ fn fixture_tree() {
         std::process::exit(0);
     }
     child.wait().unwrap();
+}
+
+/// `CreateProcessW` would run a batch file through `cmd.exe`, which re-parses the arguments:
+/// the spawn is refused instead of letting `x&calc` run a second command.
+#[cfg(windows)]
+#[test]
+fn batch_files_are_refused() {
+    let dir = env::temp_dir().join(format!("harness-proc-batch-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for name in ["probe.cmd", "probe.BAT"] {
+        let path = dir.join(name);
+        std::fs::write(&path, "@echo off\r\n").unwrap();
+        let error = Command::new(&path).arg("x&calc").spawn().unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{name}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
 }
