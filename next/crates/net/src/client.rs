@@ -584,6 +584,10 @@ mod tests {
             let (feed, mut body) = open(40);
             let sender = feed.sender.lock().unwrap().take().unwrap();
             assert_eq!(sender.push(Bytes::from(vec![1; 300 * 1024])), Pushed::Full);
+            assert!(
+                sender.stopped(),
+                "nothing drained yet: a Resume will follow"
+            );
             // The consumer is away for three idle periods; the exchange is paused meanwhile.
             thread::sleep(Duration::from_millis(120));
             let mut total = 0;
