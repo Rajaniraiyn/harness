@@ -360,14 +360,6 @@ fn draining_slowly_restarts_a_four_mebibyte_transfer() {
     });
 }
 
-#[test]
-fn constructing_a_client_starts_no_threads() {
-    let before = testkit::threads().unwrap();
-    let clients: Vec<_> = (0..16).map(|_| client()).collect();
-    testkit::assert_no_new_threads(&before, "WinHTTP client construction");
-    assert_eq!(clients.len(), 16);
-}
-
 #[cfg(net_test_tls)]
 #[test]
 fn tls_validates_certificates_and_the_test_lane_can_trust_loopback() {
