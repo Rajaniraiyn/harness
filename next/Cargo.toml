@@ -134,15 +134,10 @@ memchr = { workspace = true }
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Globalization", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_System_Threading", "Win32_System_SystemInformation"] }
 
+# proc (process groups, pidfds, pipes) and the tty host (termios, fcntl, poll for the
+# bounded restore write; libc for sigaction, which rustix lacks).
 [target.'cfg(unix)'.dependencies]
-rustix = { workspace = true, features = ["fs", "pipe", "process"] }
-
-[target.'cfg(target_os = "android")'.dependencies]
-libc = "0.2"
-
-# The tty host (src/cli/term/tty/unix.rs): termios, fcntl, poll for the bounded restore write.
-[target.'cfg(unix)'.dependencies]
-rustix = { workspace = true, features = ["event", "fs", "stdio", "termios"] }
+rustix = { workspace = true, features = ["event", "fs", "pipe", "process", "stdio", "termios"] }
 libc = { workspace = true }
 
 [dev-dependencies]
