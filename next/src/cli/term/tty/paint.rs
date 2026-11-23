@@ -137,8 +137,8 @@ pub(super) struct Caps {
     pub(super) marks: bool,
     /// Synchronized output (`CSI ? 2026 h` / `l`).
     pub(super) sync: bool,
-    /// SGR styles; off under `NO_COLOR`.
-    pub(super) styles: bool,
+    /// SGR colors; off under `NO_COLOR` (attributes such as reverse video stay).
+    pub(super) color: bool,
 }
 
 impl Caps {
@@ -146,7 +146,7 @@ impl Caps {
     pub(super) const ALL: Self = Self {
         marks: true,
         sync: true,
-        styles: true,
+        color: true,
     };
 }
 
@@ -160,6 +160,8 @@ impl Caps {
 pub(super) struct Painter {
     out: Vec<u8>,
     cols: u16,
+    /// The viewport's height: a taller frame is clipped to it.
+    rows: u16,
     caps: Caps,
     painted: Shape,
     next: Shape,
@@ -176,6 +178,7 @@ impl Painter {
         Self {
             out: Vec::new(),
             cols: cols.max(1),
+            rows: u16::MAX,
             caps,
             painted: Shape::default(),
             next: Shape::default(),
@@ -183,6 +186,11 @@ impl Painter {
             prompt: false,
             stale: false,
         }
+    }
+
+    /// The viewport is `rows` tall: [`draw`](Painter::draw) clips a taller frame to it.
+    pub(super) fn set_rows(&mut self, rows: u16) {
+        self.rows = rows.max(1);
     }
 
     /// The staged bytes, for the caller to write and clear.
@@ -256,7 +264,7 @@ impl Painter {
     /// to the viewport around the caret, so a taller one is ignored past that.
     pub(super) fn draw(&mut self, frame: &Frame) {
         self.next.clear();
-        for row in frame.rows().take(usize::from(u16::MAX)) {
+        for row in frame.rows().take(usize::from(self.rows)) {
             let marks = self.prompt && self.caps.marks;
             let mark = match self.next.lines.last() {
                 None if marks => Mark::Prompt,
