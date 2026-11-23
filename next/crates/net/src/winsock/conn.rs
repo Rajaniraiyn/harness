@@ -16,7 +16,7 @@ use super::{
     inflate::{self, Inflater},
     lock, os_error,
     pool::{Key, Shared},
-    socket::{Done, Link, ResultSlot},
+    socket::{Abort, Done, Link, ResultSlot},
     tls::{Credential, Progress, Tls},
 };
 use crate::{
@@ -151,13 +151,15 @@ impl Wire {
         };
         self.encrypted.extend_from_slice(&data);
         let mut output = Vec::new();
-        let progress = tls.read(&mut self.encrypted, &mut self.input, &mut output)?;
+        // A failed handshake leaves its alert in `output`: it is queued before the error
+        // propagates.
+        let progress = tls.read(&mut self.encrypted, &mut self.input, &mut output);
         if !output.is_empty() {
             let mut queued = self.output.to_vec();
             queued.extend_from_slice(&output);
             self.output = queued.into();
         }
-        Ok(progress)
+        progress
     }
 
     pub(super) fn poll_read(&mut self, cx: &mut Context<'_>) -> Poll<Result<bool, Error>> {
@@ -168,7 +170,20 @@ impl Wire {
                 break;
             }
             let before = self.input.len();
-            if matches!(self.decrypt(data)?, Progress::Closed) {
+            let progress = self.decrypt(data);
+            // Post-handshake output (a KeyUpdate answer, an alert) goes out while reading: the
+            // peer may be waiting for it before it sends more. The write's completion wakes
+            // this task, and the next read pass polls it again. A failed record's alert is
+            // best effort.
+            if !self.output.is_empty() || self.pending_tx.is_some() {
+                let flushed = self.poll_flush(cx);
+                if progress.is_ok()
+                    && let Poll::Ready(Err(error)) = flushed
+                {
+                    return Poll::Ready(Err(error));
+                }
+            }
+            if matches!(progress?, Progress::Closed) {
                 self.read_end = ReadEnd::TlsNotify;
             }
             if self.input.len() > before {
@@ -194,8 +209,11 @@ impl Wire {
             if data.is_empty() {
                 return Err(Error::new(Kind::Tls, "EOF during handshake"));
             }
-            let progress = self.decrypt(data)?;
-            self.flush().await?;
+            let progress = self.decrypt(data);
+            let flushed = self.flush().await;
+            // A decrypt error is the one to report, after its alert was sent.
+            let progress = progress?;
+            flushed?;
             match progress {
                 Progress::Closed => return Err(Error::new(Kind::Tls, "close during handshake")),
                 Progress::Established => break,
@@ -263,13 +281,22 @@ pub(super) async fn request(
     } else {
         Upload::Body(&mut req.body)
     };
+    let mut early = None;
     poll_fn(|cx| {
         loop {
             // The caller's executor polls the body. Receive readiness is registered
             // alongside upload, so the server can reply while the stream is pending.
             let sent = wire.poll_flush(cx);
-            if let Poll::Ready(head) = wire.poll_head(cx, saw) {
-                return Poll::Ready(head.map(|head| (head, matches!(upload, Upload::Done))));
+            if early.is_none()
+                && let Poll::Ready(head) = wire.poll_head(cx, saw)
+            {
+                let head = head?;
+                // A refusal ends the upload. Anything else may be a server that answers on
+                // the request head and then reads the body: the upload runs to its end.
+                if head.status.get() >= 300 || matches!(upload, Upload::Done) {
+                    return Poll::Ready(Ok((head, matches!(upload, Upload::Done))));
+                }
+                early = Some(head);
             }
             ready!(sent)?;
             if !chunk.is_empty() {
@@ -305,7 +332,11 @@ pub(super) async fn request(
                     None => upload = Upload::Done,
                 },
                 Upload::Finishing => upload = Upload::Done,
-                Upload::Done => return Poll::Pending,
+                Upload::Done => {
+                    return early
+                        .take()
+                        .map_or(Poll::Pending, |head| Poll::Ready(Ok((head, true))));
+                }
             }
         }
     })
@@ -326,15 +357,12 @@ pub(super) fn deliver(
     head: ResponseHead,
     reuse: Option<(Shared, Key)>,
 ) -> Result<crate::Response, Error> {
-    let abort = wire.socket.abort_handle();
-    let shared = Arc::new(Pump(Mutex::new(PumpState::Starting)));
-    let control = Arc::clone(&shared);
-    let (sender, pending) = exchange::channel(request.method, move |event| {
-        if matches!(event, Event::Cancel) {
-            abort.cancel();
-        }
-        control.drive(event);
+    let shared = Arc::new(Pump {
+        state: Mutex::new(PumpState::Starting),
+        abort: wire.socket.abort_handle(),
     });
+    let control = Arc::clone(&shared);
+    let (sender, pending) = exchange::channel(request.method, move |event| control.drive(event));
     let framing = match h1::framing(request.method, &head) {
         Ok(framing) => framing,
         Err(error) => {
@@ -375,7 +403,7 @@ pub(super) fn deliver(
         reuse: reuse.filter(|_| keep),
     };
     let waker = Waker::from(Arc::new(Completion(Arc::downgrade(&shared))));
-    *lock(&shared.0) = PumpState::Idle(Box::new((transfer, waker)));
+    *lock(&shared.state) = PumpState::Idle(Box::new((transfer, waker)));
     shared.drive(Event::Resume);
     response(pending)
 }
@@ -389,7 +417,12 @@ fn response(mut pending: exchange::Pending) -> Result<crate::Response, Error> {
     }
 }
 
-struct Pump(Mutex<PumpState>);
+struct Pump {
+    state: Mutex<PumpState>,
+    /// The socket's cancellation: only while the transfer owns the socket. A transfer that
+    /// finished may have parked it in the pool, where a late cancel must not reach it.
+    abort: Abort,
+}
 
 enum PumpState {
     Starting,
@@ -416,7 +449,10 @@ impl Pump {
     fn drive(&self, event: Event) {
         let cancel = matches!(event, Event::Cancel);
         let mut transfer = {
-            let mut state = lock(&self.0);
+            let mut state = lock(&self.state);
+            if cancel && !matches!(*state, PumpState::Done) {
+                self.abort.cancel();
+            }
             match &mut *state {
                 PumpState::Running {
                     again,
@@ -451,7 +487,7 @@ impl Pump {
             if std::mem::take(&mut transfer_state.wake_needed) {
                 transfer_state.sender.wake();
             }
-            let mut state = lock(&self.0);
+            let mut state = lock(&self.state);
             if matches!(*state, PumpState::Running { cancel: true, .. }) {
                 *state = PumpState::Done;
                 return;
@@ -550,20 +586,19 @@ impl Transfer {
                     }
                 }
                 Step::Done => {
+                    // Bytes behind the body (a stray CRLF, a body on a 204) are the end of
+                    // this connection's reuse, not of this response: `finish` does not park it.
                     self.wire.input.advance(used);
-                    if !self.wire.input.is_empty() {
-                        return Poll::Ready(Err(Error::new(
-                            Kind::Protocol,
-                            "bytes after response body",
-                        )));
-                    }
                     self.framed = true;
                 }
                 Step::Need => {
                     self.wire.input.advance(used);
-                    if !ready!(self.wire.poll_read(cx))
-                        .map_err(|_| Error::new(Kind::Protocol, "lost response body"))?
-                    {
+                    // A lost connection is `Protocol` for the body (the transport contract); the
+                    // OS code and context stay.
+                    if !ready!(self.wire.poll_read(cx)).map_err(|error| Error {
+                        kind: Kind::Protocol,
+                        ..error
+                    })? {
                         self.decoder.eof(
                             self.wire.tls.is_none()
                                 || matches!(self.wire.read_end, ReadEnd::TlsNotify),
@@ -581,6 +616,7 @@ impl Transfer {
                 if let Some((pool, key)) = self.reuse
                     && matches!(self.wire.read_end, ReadEnd::Open)
                     && self.wire.encrypted.is_empty()
+                    && self.wire.input.is_empty()
                     && self.wire.pending_tx.is_none()
                     && self.wire.output.is_empty()
                 {
@@ -599,5 +635,28 @@ pub(super) fn authority(url: &Url) -> String {
         format!("[{host}]:{}", url.port())
     } else {
         format!("{host}:{}", url.port())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A cancel that arrives after the transfer finished (and maybe parked its socket) must
+    /// not reach the socket: it would poison the pooled connection for its next user.
+    #[test]
+    fn a_cancel_after_the_transfer_finished_leaves_the_socket_alone() {
+        let pump = Pump {
+            state: Mutex::new(PumpState::Done),
+            abort: Abort::default(),
+        };
+        pump.drive(Event::Cancel);
+        assert!(!pump.abort.is_cancelled());
+        *lock(&pump.state) = PumpState::Running {
+            again: false,
+            cancel: false,
+        };
+        pump.drive(Event::Cancel);
+        assert!(pump.abort.is_cancelled(), "a running transfer is aborted");
     }
 }

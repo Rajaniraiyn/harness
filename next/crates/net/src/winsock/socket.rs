@@ -145,8 +145,9 @@ enum Operation {
     Connect { addr: ws::SOCKADDR_INET, len: i32 },
     Recv { data: BytesMut, flags: u32 },
     Send(Bytes),
-    RecvMsg(Datagram<BytesMut>),
-    SendMsg(Datagram<Bytes>),
+    // Boxed: a datagram's address and control storage would otherwise size every TCP operation.
+    RecvMsg(Box<Datagram<BytesMut>>),
+    SendMsg(Box<Datagram<Bytes>>),
 }
 
 #[repr(align(8))]
@@ -270,13 +271,18 @@ fn received(mut data: BytesMut, count: usize) -> io::Result<Bytes> {
 #[derive(Debug)]
 pub(super) struct Link(Arc<Port>, Abort);
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub(super) struct Abort {
     port: Weak<Port>,
     cancelled: Arc<AtomicBool>,
 }
 
 impl Abort {
+    #[cfg(test)]
+    pub(super) fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
     pub(super) fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
         if let Some(port) = self.port.upgrade() {
@@ -441,7 +447,7 @@ impl Link {
         // SAFETY: this GUID identifies the WSARecvMsg function with this type.
         let recv: ws::LPFN_WSARECVMSG = unsafe { self.0.get().extension(&ws::WSAID_WSARECVMSG) }?;
         let recv = recv.ok_or(io::ErrorKind::Unsupported)?;
-        let datagram = Datagram::new(BytesMut::with_capacity(size));
+        let datagram = Box::new(Datagram::new(BytesMut::with_capacity(size)));
         self.submit(Operation::RecvMsg(datagram), wake, |raw, ov, op| {
             let Operation::RecvMsg(d) = op else {
                 return Err(io::ErrorKind::InvalidInput.into());
@@ -464,7 +470,7 @@ impl Link {
         control: &[u8],
         wake: &Waker,
     ) -> io::Result<ResultSlot> {
-        let mut datagram = Datagram::new(data);
+        let mut datagram = Box::new(Datagram::new(data));
         let Some(storage) = datagram.control.0.get_mut(..control.len()) else {
             return Err(io::ErrorKind::InvalidInput.into());
         };

@@ -15,15 +15,6 @@ pub(super) async fn select(state: &State, origin: &Url) -> Result<Vec<Option<Url
     Ok(match &state.config.proxy {
         Proxy::None => vec![None],
         Proxy::Url(url) => vec![Some(url.clone())],
-        Proxy::System
-            if origin.host().eq_ignore_ascii_case("localhost")
-                || origin
-                    .host()
-                    .parse::<std::net::IpAddr>()
-                    .is_ok_and(|ip| ip.is_loopback()) =>
-        {
-            vec![None]
-        }
         Proxy::System => {
             state
                 .system_proxy
@@ -139,7 +130,7 @@ async fn tunnel(
             return Err(Error::new(Kind::Connect, "proxy CONNECT authentication"));
         };
         drain(wire, &response, Method::Get).await?;
-        answer = Some(next);
+        answer = Some(next.value);
     }
 }
 
@@ -198,7 +189,7 @@ impl<'a> Auth<'a> {
         &mut self,
         headers: &Headers,
         field: &str,
-    ) -> Result<Option<String>, Error> {
+    ) -> Result<Option<auth::Answer>, Error> {
         if self.rounds == 5 || !autologon(self.policy, self.peer.host(), field) {
             return Ok(None);
         }
@@ -211,11 +202,7 @@ impl<'a> Auth<'a> {
             None => self.handshake = Some(Handshake::new(scheme, self.peer.host())?),
         }
         self.rounds += 1;
-        Ok(self
-            .handshake
-            .as_mut()
-            .and_then(|state| state.step(&token))
-            .map(|answer| answer.value))
+        Ok(self.handshake.as_mut().and_then(|state| state.step(&token)))
     }
 }
 

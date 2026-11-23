@@ -104,8 +104,11 @@ async fn send(state: &State, mut request: Request) -> Result<Response, Error> {
     let replica = request.body.replica();
     let mut saw = false;
     let mut response = conn::request(&mut connected.wire, &mut request, &mut saw).await;
+    // A reused connection may have been closed by the peer after it committed the request: only
+    // a method whose repeat is harmless (RFC 9110 §9.2.2) is sent again on a fresh one.
     if !saw
         && connected.reused
+        && request.method.is_idempotent()
         && let (Err(error), Some(body)) =
             (&response, replica.as_ref().and_then(crate::Body::replica))
         && matches!(error.kind, Kind::Io | Kind::Protocol)
@@ -154,8 +157,14 @@ async fn send(state: &State, mut request: Request) -> Result<Response, Error> {
             break;
         };
         route::drain(&mut connected.wire, &head, request.method).await?;
-        request.headers.insert_sensitive(header, &answer)?;
-        request.body = body;
+        request.headers.insert_sensitive(header, &answer.value)?;
+        // A leg that cannot authenticate (an NTLM NEGOTIATE message) goes without the body: it
+        // travels once, with the leg that can succeed.
+        request.body = if answer.authenticates {
+            body
+        } else {
+            crate::Body::empty()
+        };
         authenticated = true;
         (head, upload) = conn::request(&mut connected.wire, &mut request, &mut saw).await?;
     }
