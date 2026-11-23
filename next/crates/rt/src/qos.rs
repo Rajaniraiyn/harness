@@ -67,6 +67,11 @@ pub fn current() -> Qos {
 
 /// Runs `f` with the calling thread at `qos`, restoring the previous class on exit, also
 /// on unwind. A knob that cannot be applied leaves the class unchanged (best effort).
+///
+/// On Linux and Android, lowering is one-way for an unprivileged thread: raising nice or
+/// leaving `SCHED_IDLE` needs `CAP_SYS_NICE` (or `RLIMIT_NICE`), so the restore fails with
+/// `EPERM` and the thread keeps the lower class, which [`current`] then reports. Lower a
+/// thread you own for good, or run lowered work as [`work`](crate::work) with its class.
 pub fn scoped<R>(qos: Qos, f: impl FnOnce() -> R) -> R {
     /// Puts the previous class back on drop, so an unwind restores it too.
     struct Restore(Qos);
