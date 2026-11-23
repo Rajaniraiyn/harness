@@ -191,3 +191,80 @@ fn signalable() -> (
         unsafe { SetEvent(setter.as_raw_handle()) };
     })
 }
+
+/// Concurrent sleeps complete in deadline order, never early (one root polls all three).
+#[test]
+fn sleeps_complete_in_deadline_order() {
+    rt::block_on(async {
+        let start = Instant::now();
+        let millis = [90, 30, 60];
+        let mut sleeps: Vec<_> = millis
+            .iter()
+            .map(|&ms| Box::pin(rt::sleep_until(start + Duration::from_millis(ms))))
+            .collect();
+        let mut order = Vec::new();
+        poll_fn(|cx| {
+            for (n, sleep) in sleeps.iter_mut().enumerate() {
+                if !order.contains(&n) && sleep.as_mut().poll(cx).is_ready() {
+                    assert!(
+                        start.elapsed() >= Duration::from_millis(millis[n]),
+                        "sleep {n} completed early"
+                    );
+                    order.push(n);
+                }
+            }
+            if order.len() == sleeps.len() {
+                std::task::Poll::Ready(())
+            } else {
+                std::task::Poll::Pending
+            }
+        })
+        .await;
+        assert_eq!(order, [1, 2, 0], "deadline order");
+    });
+}
+
+/// A deadline that has already passed completes at the first poll, without an OS timer.
+#[test]
+fn a_past_deadline_is_ready_at_once() {
+    rt::block_on(async {
+        let past = Instant::now();
+        let mut sleep = std::pin::pin!(rt::sleep_until(past));
+        assert!(
+            poll_fn(|cx| std::task::Poll::Ready(sleep.as_mut().poll(cx).is_ready())).await,
+            "ready on the first poll"
+        );
+    });
+}
+
+/// A `Timer` fires once per `set`, no earlier than its deadline, and `cancel` disarms it.
+#[test]
+fn timer_fires_once_per_set_and_cancel_disarms() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    rt::block_on(async {
+        let fires = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&fires);
+        let timer = rt::Timer::new(rt::Qos::Default, move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        })
+        .expect("timer");
+
+        timer.set(Instant::now() + SHORT);
+        assert_eq!(fires.load(Ordering::SeqCst), 0, "not before the deadline");
+        rt::sleep(SHORT * 4).await;
+        assert_eq!(fires.load(Ordering::SeqCst), 1, "once per set");
+
+        timer.set(Instant::now() + SHORT * 2);
+        timer.cancel();
+        rt::sleep(SHORT * 4).await;
+        assert_eq!(
+            fires.load(Ordering::SeqCst),
+            1,
+            "a cancelled timer stays quiet"
+        );
+    });
+}
