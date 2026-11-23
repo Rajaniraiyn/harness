@@ -22,8 +22,9 @@ windows-sys = { workspace = true, features = [
 ] }
 
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
-rustix = { workspace = true, features = ["event", "time", "pipe", "stdio"] }
-# U2 adds libc (sigaction and the async-signal-safe restore).
+rustix = { workspace = true, features = ["event", "time", "pipe", "stdio", "process", "thread"] }
+# SCHED_IDLE for `Qos::Background`: rustix has no `sched_setscheduler`.
+libc = { version = "0.2", default-features = false }
 
 # U3 adds dispatch2 (GCD sources, timers, dispatch_async_f) for Apple.
 
@@ -39,3 +40,7 @@ windows-sys = { workspace = true, features = [
     "Win32_System_Pipes",
     "Win32_System_Threading",
 ] }
+
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dev-dependencies]
+# The embedding example and test: a tokio runtime drives the epoll set through `AsyncFd`.
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "net", "time"] }

@@ -35,8 +35,8 @@ impl Qos {
     /// delays under 1 ms or for [`Qos::Interactive`]. A timer fires no earlier than its
     /// deadline and no later than deadline + window.
     #[cfg_attr(
-        all(not(windows), not(test)),
-        expect(dead_code, reason = "U2 / U3 apply it as timer slack and GCD leeway")
+        all(target_vendor = "apple", not(test)),
+        expect(dead_code, reason = "U3 applies it as the GCD leeway")
     )]
     pub(crate) fn leeway(self, delay: std::time::Duration) -> std::time::Duration {
         const MAX: std::time::Duration = std::time::Duration::from_millis(15);

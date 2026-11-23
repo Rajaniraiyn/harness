@@ -18,10 +18,10 @@
 //! creating a [`Wait`], [`Ready`] or [`Timer`] fails with
 //! [`ErrorKind::Unsupported`](std::io::ErrorKind::Unsupported) instead of hanging.
 #![cfg_attr(
-    not(windows),
+    target_vendor = "apple",
     expect(
         unused_variables,
-        reason = "Phase 0: §C stubs; the work units fill the bodies"
+        reason = "Phase 0: the Apple §C stubs (U3) fill their bodies"
     )
 )]
 
