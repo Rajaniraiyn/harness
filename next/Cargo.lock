@@ -511,8 +511,10 @@ name = "rt"
 version = "0.1.0"
 dependencies = [
  "atomic-waker",
+ "libc",
  "rustix",
  "testkit",
+ "tokio",
  "windows-sys 0.61.2",
 ]
 
