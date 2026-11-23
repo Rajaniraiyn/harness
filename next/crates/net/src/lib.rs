@@ -19,10 +19,10 @@ mod client;
 mod config;
 mod error;
 #[cfg_attr(
-    not(test),
+    not(any(test, all(windows, feature = "winsock"))),
     expect(
         dead_code,
-        reason = "the OS transports (U5-U9) feed their responses through it"
+        reason = "the OS transports are rolling out and some omit the batch APIs"
     )
 )]
 mod exchange;

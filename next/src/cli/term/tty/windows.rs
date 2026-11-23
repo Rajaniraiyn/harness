@@ -1,31 +1,52 @@
-//! The Windows console: raw mode, input records decoded to events, VT output through an
-//! inline `WriteConsoleW`.
+//! The Windows console: raw mode, input records (or VT bytes) decoded to events, VT output
+//! through an inline `WriteConsoleW`.
 //!
 //! Input readiness is a thread-pool wait on the console input handle (`rt::Ready` over
 //! `Stdin`). Draining never blocks: `ReadConsoleInputW` is only called for records the
 //! console has already counted.
+//!
+//! The console starts in VT input with win32-input-mode (`?9001h`) and asks whether the host
+//! took it: DECRQM `?9001$p`, then DA1 as the end marker. The replies arrive in the input
+//! stream and resolve the probe without blocking; an `rt::Sleep` bounds it. Confirmed: the
+//! host serializes each key record as `CSI Vk;Sc;Uc;Kd;Cs;Rc _` and passes anything else (a
+//! remote terminal's sequences behind SSH or `ConPTY`, bracketed paste) as VT bytes for the
+//! shared decoder. Not confirmed: plain input records, as if VT input had never been asked.
 
 use std::{
     collections::VecDeque,
-    io::{self, Stdin},
+    ffi::OsStr,
+    fmt,
+    io::{self, Read, Stdin},
+    mem,
+    pin::Pin,
+    sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering},
     task::{Context, Poll, ready},
+    time::Duration,
 };
 
-use harness::rt::{Interest, Qos, Ready};
-use windows_sys::Win32::{
-    Foundation::HANDLE,
-    System::Console::{
-        CONSOLE_SCREEN_BUFFER_INFO, DISABLE_NEWLINE_AUTO_RETURN, ENABLE_EXTENDED_FLAGS,
-        ENABLE_PROCESSED_OUTPUT, ENABLE_VIRTUAL_TERMINAL_PROCESSING, ENABLE_WINDOW_INPUT,
-        FOCUS_EVENT, GetConsoleMode, GetConsoleScreenBufferInfo, GetNumberOfConsoleInputEvents,
-        GetStdHandle, INPUT_RECORD, KEY_EVENT, KEY_EVENT_RECORD, LEFT_ALT_PRESSED,
-        LEFT_CTRL_PRESSED, RIGHT_ALT_PRESSED, RIGHT_CTRL_PRESSED, ReadConsoleInputW, SHIFT_PRESSED,
-        STD_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetConsoleMode, WINDOW_BUFFER_SIZE_EVENT,
-        WriteConsoleW,
+use harness::rt::{Interest, Qos, Ready, Sleep, Work, sleep, work};
+use windows_sys::{
+    Win32::{
+        Foundation::HANDLE,
+        System::Console::{
+            CONSOLE_SCREEN_BUFFER_INFO, DISABLE_NEWLINE_AUTO_RETURN, ENABLE_EXTENDED_FLAGS,
+            ENABLE_PROCESSED_OUTPUT, ENABLE_VIRTUAL_TERMINAL_INPUT,
+            ENABLE_VIRTUAL_TERMINAL_PROCESSING, ENABLE_WINDOW_INPUT, ENABLE_WRAP_AT_EOL_OUTPUT,
+            FOCUS_EVENT, GetConsoleMode, GetConsoleScreenBufferInfo, GetNumberOfConsoleInputEvents,
+            GetStdHandle, INPUT_RECORD, KEY_EVENT, LEFT_ALT_PRESSED, LEFT_CTRL_PRESSED,
+            RIGHT_ALT_PRESSED, RIGHT_CTRL_PRESSED, ReadConsoleInputW, SHIFT_PRESSED, STD_HANDLE,
+            STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetConsoleCtrlHandler, SetConsoleMode,
+            WINDOW_BUFFER_SIZE_EVENT, WriteConsoleW,
+        },
     },
+    core::BOOL,
 };
 
-use crate::cli::term::edit::{Event, Key, KeyCode, Mods};
+use super::paint::Caps;
+use crate::cli::term::edit::{
+    Event, Key, KeyCode, Mods,
+    vt::{Decoder, Input, Reply, Win32Key},
+};
 
 /// Records read per `ReadConsoleInputW` call.
 const RECORDS: usize = 64;
@@ -33,59 +54,81 @@ const RECORDS: usize = 64;
 const BUDGET: u32 = 256;
 /// UTF-16 units per `WriteConsoleW` call (the console rejects very large writes).
 const CHUNK: usize = 8192;
+/// How long the host has to answer the probe before records are used.
+const PROBE_WAIT: Duration = Duration::from_millis(500);
+/// How long a lone `Esc` or an unfinished sequence waits for its next byte.
+const ESC_WAIT: Duration = Duration::from_millis(50);
+/// The win32-input-mode private mode number.
+const WIN32_INPUT_MODE: u32 = 9001;
+/// Bytes read per job of [`Lines`].
+const LINE_READ: usize = 8192;
 
-const VK_BACK: u16 = 0x08;
-const VK_TAB: u16 = 0x09;
-const VK_RETURN: u16 = 0x0D;
-const VK_SHIFT: u16 = 0x10;
-const VK_CONTROL: u16 = 0x11;
-const VK_MENU: u16 = 0x12;
-const VK_PAUSE: u16 = 0x13;
-const VK_CAPITAL: u16 = 0x14;
-const VK_ESCAPE: u16 = 0x1B;
-const VK_SPACE: u16 = 0x20;
-const VK_PRIOR: u16 = 0x21;
-const VK_NEXT: u16 = 0x22;
-const VK_END: u16 = 0x23;
-const VK_HOME: u16 = 0x24;
-const VK_LEFT: u16 = 0x25;
-const VK_UP: u16 = 0x26;
-const VK_RIGHT: u16 = 0x27;
-const VK_DOWN: u16 = 0x28;
-const VK_DELETE: u16 = 0x2E;
-const VK_LWIN: u16 = 0x5B;
-const VK_RWIN: u16 = 0x5C;
-const VK_APPS: u16 = 0x5D;
-const VK_F1: u16 = 0x70;
-const VK_F12: u16 = 0x7B;
-const VK_NUMLOCK: u16 = 0x90;
-const VK_SCROLL: u16 = 0x91;
+/// VT input: win32-input-mode, bracketed paste, kitty disambiguation, `modifyOtherKeys` 2;
+/// then the probe: DECRQM for win32-input-mode, and DA1 as the end marker.
+const VT_KEYS_ON: &str = concat!(
+    "\x1b[?9001h\x1b[?2004h\x1b[>1u\x1b[>4;2m",
+    "\x1b[?9001$p\x1b[c"
+);
+/// Their reverse.
+const VT_KEYS_OFF: [u16; 27] = wide("\x1b[?9001l\x1b[?2004l\x1b[<u\x1b[>4;0m");
+/// Close any synchronized update, cursor visible.
+const EXIT: [u16; 14] = wide("\x1b[?2026l\x1b[?25h");
 
-/// The console as `open` found it: the standard handles and their original modes, put back
-/// on drop. Handles are kept as integers so the state is `Send` without an `unsafe impl`.
-struct Console {
-    input: isize,
-    output: isize,
-    input_mode: u32,
-    output_mode: u32,
+/// UTF-16 of an ASCII literal, at compile time.
+const fn wide<const N: usize>(s: &str) -> [u16; N] {
+    let bytes = s.as_bytes();
+    assert!(bytes.len() == N, "length mismatch");
+    let mut out = [0; N];
+    let mut i = 0;
+    while i < N {
+        assert!(bytes[i].is_ascii(), "ASCII only");
+        out[i] = bytes[i] as u16;
+        i += 1;
+    }
+    out
 }
 
-impl Console {
-    fn input(&self) -> HANDLE {
-        self.input as HANDLE
-    }
+/// The console as `open` found it, for a restore that runs where no `Sys` is reachable (a
+/// panic hook, the console-control thread). Handles are integers so the statics are plain
+/// atomics.
+static LIVE: AtomicBool = AtomicBool::new(false);
+static INPUT: AtomicIsize = AtomicIsize::new(0);
+static OUTPUT: AtomicIsize = AtomicIsize::new(0);
+static INPUT_MODE: AtomicU32 = AtomicU32::new(0);
+static OUTPUT_MODE: AtomicU32 = AtomicU32::new(0);
+/// The host was asked for VT key reporting: undo it on restore.
+static VT_KEYS: AtomicBool = AtomicBool::new(false);
 
-    fn output(&self) -> HANDLE {
-        self.output as HANDLE
-    }
+fn input() -> HANDLE {
+    INPUT.load(Ordering::Acquire) as HANDLE
 }
 
-impl Drop for Console {
-    fn drop(&mut self) {
-        // Input first: echo and line editing return even if the output write stalls.
-        let _ = set_mode(self.input(), self.input_mode);
-        let _ = set_mode(self.output(), self.output_mode);
+fn output() -> HANDLE {
+    OUTPUT.load(Ordering::Acquire) as HANDLE
+}
+
+/// Puts the console back as `open` found it. Safe from a panic hook and from the
+/// console-control thread; idempotent (one atomic swap), so Drop, the hook and the handler
+/// restore exactly once.
+pub(super) fn emergency_restore() {
+    if !LIVE.swap(false, Ordering::AcqRel) {
+        return;
     }
+    // Input first: echo and line editing return even if the output write stalls.
+    let _ = set_mode(input(), INPUT_MODE.load(Ordering::Acquire));
+    // The escapes while output still interprets VT.
+    if VT_KEYS.swap(false, Ordering::AcqRel) {
+        let _ = write_console(output(), &VT_KEYS_OFF);
+    }
+    let _ = write_console(output(), &EXIT);
+    let _ = set_mode(output(), OUTPUT_MODE.load(Ordering::Acquire));
+}
+
+/// Console close, logoff, shutdown (and Ctrl+Break): restore, then let the default
+/// handler (ultimately `ExitProcess`) run.
+unsafe extern "system" fn on_ctrl(_kind: u32) -> BOOL {
+    emergency_restore();
+    0
 }
 
 fn std_handle(which: STD_HANDLE) -> io::Result<HANDLE> {
@@ -117,11 +160,110 @@ fn set_mode(handle: HANDLE, mode: u32) -> io::Result<()> {
     Ok(())
 }
 
+/// Writes UTF-16 `wide` to the console, chunked.
+fn write_console(handle: HANDLE, mut wide: &[u16]) -> io::Result<()> {
+    while !wide.is_empty() {
+        let mut n = wide.len().min(CHUNK);
+        // Never split a surrogate pair across calls.
+        if n < wide.len() && (0xD800..0xDC00).contains(&wide[n - 1]) {
+            n -= 1;
+        }
+        let mut written = 0;
+        // SAFETY: `wide[..n]` is initialised UTF-16; `written` is a valid out-parameter.
+        if unsafe {
+            WriteConsoleW(
+                handle,
+                wide.as_ptr().cast(),
+                u32::try_from(n).unwrap_or(u32::MAX),
+                &raw mut written,
+                std::ptr::null(),
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let written = usize::try_from(written).unwrap_or(n).min(n);
+        if written == 0 {
+            return Err(io::ErrorKind::WriteZero.into());
+        }
+        wide = &wide[written..];
+    }
+    Ok(())
+}
+
+/// The input mode while raw: window events on; line, echo, processed input and `QuickEdit`
+/// off (a stray click must not freeze output; Ctrl+C is a key).
+const RAW_INPUT: u32 = ENABLE_WINDOW_INPUT | ENABLE_EXTENDED_FLAGS;
+
+/// What a reply to the probe says: `Some(true)` the host serializes records (win32-input-mode
+/// is set), `Some(false)` it does not (DA1 answered first, or the mode is unknown), `None`
+/// not an answer to this probe.
+fn verdict(reply: Reply) -> Option<bool> {
+    match reply {
+        Reply::Mode {
+            mode: WIN32_INPUT_MODE,
+            value: 1 | 3,
+        } => Some(true),
+        Reply::Mode {
+            mode: WIN32_INPUT_MODE,
+            ..
+        }
+        | Reply::Attributes => Some(false),
+        Reply::Mode { .. } => None,
+    }
+}
+
+/// What the input handle delivers.
+enum Keys {
+    /// Plain input records.
+    Records,
+    /// VT input is on, and the host's answer is awaited until the sleep ends.
+    Probing(Sleep),
+    /// VT input with win32-input-mode confirmed.
+    Vt,
+}
+
+/// The decoder's event, if it is one.
+fn event(input: Input) -> Option<Event> {
+    match input {
+        Input::Event(event) => Some(event),
+        Input::Win32(_) | Input::Reply(_) => None,
+    }
+}
+
+const VK_BACK: u16 = 0x08;
+const VK_TAB: u16 = 0x09;
+const VK_RETURN: u16 = 0x0D;
+const VK_SHIFT: u16 = 0x10;
+const VK_CONTROL: u16 = 0x11;
+const VK_MENU: u16 = 0x12;
+const VK_PAUSE: u16 = 0x13;
+const VK_CAPITAL: u16 = 0x14;
+const VK_ESCAPE: u16 = 0x1B;
+const VK_SPACE: u16 = 0x20;
+const VK_PRIOR: u16 = 0x21;
+const VK_NEXT: u16 = 0x22;
+const VK_END: u16 = 0x23;
+const VK_HOME: u16 = 0x24;
+const VK_LEFT: u16 = 0x25;
+const VK_UP: u16 = 0x26;
+const VK_RIGHT: u16 = 0x27;
+const VK_DOWN: u16 = 0x28;
+const VK_DELETE: u16 = 0x2E;
+const VK_LWIN: u16 = 0x5B;
+const VK_RWIN: u16 = 0x5C;
+const VK_APPS: u16 = 0x5D;
+const VK_F1: u16 = 0x70;
+const VK_F12: u16 = 0x7B;
+const VK_NUMLOCK: u16 = 0x90;
+const VK_SCROLL: u16 = 0x91;
+
 /// The state of a UTF-16 unit stream that carries surrogate pairs across key records.
 enum Text {
     /// The record carries no character.
     None,
-    /// A high surrogate: the character completes in a later record.
+    /// Nothing yet: a key release, or a high surrogate whose character completes in a later
+    /// record.
     Pending,
     Char(char),
 }
@@ -221,71 +363,166 @@ fn char_key(vk: u16, ch: Option<char>, state: u32) -> Option<Key> {
     Some(Key::new(KeyCode::Char(c), held))
 }
 
+/// What a record types, joined across surrogate halves. A key release types nothing, except
+/// the Alt release that delivers an Alt+numpad composition.
+fn typed(high: &mut Option<u16>, key: &Win32Key) -> Text {
+    if key.down || (key.vk == VK_MENU && key.unit != 0) {
+        join_utf16(high, key.unit)
+    } else {
+        Text::Pending
+    }
+}
+
+/// What the terminal shows, read once at open from the environment (`NO_COLOR`, `TERM`).
+///
+/// `NO_COLOR` set and non-empty turns colors off; `TERM=linux` (the Linux console, reached
+/// over SSH) shows neither OSC 133 marks nor synchronized output. The console host itself
+/// shows everything.
+fn caps_of(no_color: Option<&OsStr>, term: Option<&OsStr>) -> Caps {
+    let linux = term == Some(OsStr::new("linux"));
+    Caps {
+        marks: !linux,
+        sync: !linux,
+        color: no_color.is_none_or(OsStr::is_empty),
+    }
+}
+
 /// The console host `Term` drives.
 pub(super) struct Sys {
     ready: Ready<Stdin>,
+    keys: Keys,
+    /// The terminal bytes that key records carry in VT input.
+    bytes: Decoder,
+    /// The text of key records without a key behind them (a remote terminal's bytes), decoded
+    /// as VT of their own so it cannot interleave with a sequence in `bytes`.
+    chars: Decoder,
+    /// Armed while a decoder holds a lone `Esc` or an unfinished sequence.
+    esc: Option<Sleep>,
     /// A high surrogate waiting for its low half.
     high: Option<u16>,
     wide: Vec<u16>,
-    console: Console,
 }
 
 impl Sys {
     /// Enters raw mode: window events on; line, echo, processed input and `QuickEdit` off;
-    /// VT output on with LF not implying CR.
+    /// VT output on with LF not implying CR. Then asks for VT input and starts the probe.
     pub(super) fn open() -> io::Result<Self> {
         let input = std_handle(STD_INPUT_HANDLE)?;
         let output = std_handle(STD_OUTPUT_HANDLE)?;
-        // From here on, dropping `console` puts the original modes back.
-        let console = Console {
-            input: input as isize,
-            output: output as isize,
-            input_mode: get_mode(input)?,
-            output_mode: get_mode(output)?,
+        let (input_mode, output_mode) = (get_mode(input)?, get_mode(output)?);
+        let ready = Ready::new(io::stdin(), Interest::Read, Qos::Interactive)?;
+        INPUT.store(input as isize, Ordering::Release);
+        OUTPUT.store(output as isize, Ordering::Release);
+        INPUT_MODE.store(input_mode, Ordering::Release);
+        OUTPUT_MODE.store(output_mode, Ordering::Release);
+        LIVE.store(true, Ordering::Release);
+        // From here on, dropping `sys` puts the original modes back.
+        let mut sys = Self {
+            ready,
+            keys: Keys::Records,
+            bytes: Decoder::new(),
+            chars: Decoder::new(),
+            esc: None,
+            high: None,
+            wide: Vec::new(),
         };
-        set_mode(input, ENABLE_WINDOW_INPUT | ENABLE_EXTENDED_FLAGS)?;
+        // SAFETY: registers a handler that only restores the console modes; Drop removes it.
+        if unsafe { SetConsoleCtrlHandler(Some(on_ctrl), 1) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
         set_mode(
             output,
-            ENABLE_PROCESSED_OUTPUT
+            output_mode
+                | ENABLE_PROCESSED_OUTPUT
+                | ENABLE_WRAP_AT_EOL_OUTPUT
                 | ENABLE_VIRTUAL_TERMINAL_PROCESSING
                 | DISABLE_NEWLINE_AUTO_RETURN,
         )?;
-        // U11: the async VT probe (win32-input-mode, ?9001) upgrades the input to VT bytes;
-        // records only for now.
-        // U11: restore from the panic hook and on CTRL_CLOSE / LOGOFF / SHUTDOWN.
-        Ok(Self {
-            ready: Ready::new(io::stdin(), Interest::Read, Qos::Interactive)?,
-            high: None,
-            wide: Vec::new(),
-            console,
-        })
+        if set_mode(input, RAW_INPUT | ENABLE_VIRTUAL_TERMINAL_INPUT).is_ok() {
+            VT_KEYS.store(true, Ordering::Release);
+            sys.write(VT_KEYS_ON.as_bytes())?;
+            sys.keys = Keys::Probing(sleep(PROBE_WAIT));
+        } else {
+            // A console without VT input: records.
+            set_mode(input, RAW_INPUT)?;
+        }
+        Ok(sys)
+    }
+
+    /// What the terminal shows: [`caps_of`] over the environment.
+    #[expect(clippy::unused_self, reason = "same contract as the Unix host")]
+    pub(super) fn caps(&self) -> Caps {
+        caps_of(
+            std::env::var_os("NO_COLOR").as_deref(),
+            std::env::var_os("TERM").as_deref(),
+        )
     }
 
     /// Queues the events of every pending record (at most `BUDGET` records). `Ready(Ok)`
-    /// means at least one event was queued; `Pending` means the wait is armed.
+    /// means at least one event was queued; `Pending` means the waits are armed.
     pub(super) fn poll_input(
         &mut self,
         cx: &mut Context<'_>,
         out: &mut VecDeque<Event>,
     ) -> Poll<io::Result<()>> {
         loop {
+            let start = out.len();
             if self.drain(out)? {
+                return Poll::Ready(Ok(()));
+            }
+            self.expire(cx, out);
+            if out.len() > start {
                 return Poll::Ready(Ok(()));
             }
             ready!(self.ready.poll_ready(cx))?;
         }
     }
 
+    /// Resolves what ran out of time: an unanswered probe (records from now on) and a lone
+    /// `Esc` or unfinished sequence (the Esc key, or dropped).
+    fn expire(&mut self, cx: &mut Context<'_>, out: &mut VecDeque<Event>) {
+        if let Keys::Probing(wait) = &mut self.keys
+            && Pin::new(wait).poll(cx).is_ready()
+        {
+            self.records_only(out);
+        }
+        if let Some(wait) = &mut self.esc
+            && Pin::new(wait).poll(cx).is_ready()
+        {
+            self.esc = None;
+            self.flush(out);
+        }
+    }
+
+    /// Resolves what the decoders hold, as if no more bytes were coming.
+    fn flush(&mut self, out: &mut VecDeque<Event>) {
+        out.extend(self.bytes.flush().and_then(event));
+        out.extend(self.chars.flush().and_then(event));
+    }
+
+    /// The host does not serialize records: plain input records from now on.
+    fn records_only(&mut self, out: &mut VecDeque<Event>) {
+        self.keys = Keys::Records;
+        self.esc = None;
+        // Best effort: a console that took VT input also takes it back.
+        let _ = set_mode(input(), RAW_INPUT);
+        if VT_KEYS.swap(false, Ordering::AcqRel) {
+            let _ = write_console(output(), &VT_KEYS_OFF);
+        }
+        // What the decoders hold came as VT input: resolve it before records take over.
+        self.flush(out);
+    }
+
     fn drain(&mut self, out: &mut VecDeque<Event>) -> io::Result<bool> {
         let start = out.len();
         let mut budget = BUDGET;
         // SAFETY: INPUT_RECORD is plain data; all-zero is a valid value.
-        let mut buf: [INPUT_RECORD; RECORDS] = unsafe { std::mem::zeroed() };
+        let mut buf: [INPUT_RECORD; RECORDS] = unsafe { mem::zeroed() };
+        let mut any = false;
         while budget > 0 {
             let mut pending = 0;
             // SAFETY: console input handle; `pending` is a valid out-parameter.
-            if unsafe { GetNumberOfConsoleInputEvents(self.console.input(), &raw mut pending) } == 0
-            {
+            if unsafe { GetNumberOfConsoleInputEvents(input(), &raw mut pending) } == 0 {
                 return Err(io::Error::last_os_error());
             }
             let want = pending
@@ -297,19 +534,21 @@ impl Sys {
             let mut read = 0;
             // SAFETY: `buf` has room for `want <= RECORDS` records; the console holds at
             // least `want` pending records, so the call returns without blocking.
-            if unsafe {
-                ReadConsoleInputW(self.console.input(), buf.as_mut_ptr(), want, &raw mut read)
-            } == 0
-            {
+            if unsafe { ReadConsoleInputW(input(), buf.as_mut_ptr(), want, &raw mut read) } == 0 {
                 return Err(io::Error::last_os_error());
             }
             if read == 0 {
                 break;
             }
+            any = true;
             for record in &buf[..usize::try_from(read).unwrap_or(RECORDS).min(RECORDS)] {
                 self.record(record, out);
             }
             budget = budget.saturating_sub(read);
+        }
+        // New bytes restart the wait of a lone Esc.
+        if any && !matches!(self.keys, Keys::Records) {
+            self.esc = (self.bytes.pending() || self.chars.pending()).then(|| sleep(ESC_WAIT));
         }
         Ok(out.len() > start)
     }
@@ -319,7 +558,19 @@ impl Sys {
             KEY_EVENT => {
                 // SAFETY: EventType says the KeyEvent member is the active one.
                 let key = unsafe { record.Event.KeyEvent };
-                self.key(&key, out);
+                let key = Win32Key {
+                    vk: key.wVirtualKeyCode,
+                    // SAFETY: both union members are plain integers; every bit pattern is valid.
+                    unit: unsafe { key.uChar.UnicodeChar },
+                    down: key.bKeyDown != 0,
+                    state: key.dwControlKeyState,
+                    repeat: key.wRepeatCount.max(1),
+                };
+                if matches!(self.keys, Keys::Records) {
+                    self.key(key, out);
+                } else {
+                    self.vt_record(key, out);
+                }
             }
             WINDOW_BUFFER_SIZE_EVENT => {
                 // A drag produces many; only the last size matters.
@@ -338,32 +589,85 @@ impl Sys {
         }
     }
 
-    fn key(&mut self, record: &KEY_EVENT_RECORD, out: &mut VecDeque<Event>) {
-        // SAFETY: both union members are plain integers; every bit pattern is valid.
-        let unit = unsafe { record.uChar.UnicodeChar };
-        let vk = record.wVirtualKeyCode;
-        // Alt+numpad delivers its character on the Alt key-up.
-        if record.bKeyDown == 0 && !(vk == VK_MENU && unit != 0) {
+    /// A key record in VT input: its character is a byte of the host's VT stream.
+    fn vt_record(&mut self, record: Win32Key, out: &mut VecDeque<Event>) {
+        let Text::Char(c) = typed(&mut self.high, &record) else {
             return;
+        };
+        let mut utf8 = [0; 4];
+        let bytes = c.encode_utf8(&mut utf8).as_bytes();
+        for _ in 0..record.repeat {
+            self.decode(bytes, out);
         }
-        let ch = match join_utf16(&mut self.high, unit) {
+    }
+
+    /// Decodes VT bytes: keys and pastes are events, serialized key records are keys, replies
+    /// settle the probe.
+    fn decode(&mut self, bytes: &[u8], out: &mut VecDeque<Event>) {
+        let mut decoder = mem::take(&mut self.bytes);
+        let mut settled = None;
+        for input in decoder.feed(bytes) {
+            match input {
+                Input::Event(event) => out.push_back(event),
+                Input::Win32(key) => self.win32(key, out),
+                Input::Reply(reply) if matches!(self.keys, Keys::Probing(_)) => {
+                    settled = settled.or(verdict(reply));
+                }
+                Input::Reply(_) => {}
+            }
+        }
+        self.bytes = decoder;
+        match settled {
+            Some(true) => self.keys = Keys::Vt,
+            Some(false) => self.records_only(out),
+            None => {}
+        }
+    }
+
+    /// A key record the host serialized (win32-input-mode).
+    fn win32(&mut self, record: Win32Key, out: &mut VecDeque<Event>) {
+        if record.vk != 0 {
+            return self.key(record, out);
+        }
+        // No key behind it: text the host synthesized (a remote terminal's bytes, a paste),
+        // itself VT.
+        let Text::Char(c) = typed(&mut self.high, &record) else {
+            return;
+        };
+        let mut utf8 = [0; 4];
+        let bytes = c.encode_utf8(&mut utf8).as_bytes();
+        for _ in 0..record.repeat {
+            out.extend(self.chars.feed(bytes).filter_map(event));
+        }
+    }
+
+    /// The key a record stands for, `repeat` times.
+    fn key(&mut self, record: Win32Key, out: &mut VecDeque<Event>) {
+        let ch = match typed(&mut self.high, &record) {
             Text::Pending => return,
             Text::None => None,
             Text::Char(c) => Some(c),
         };
-        let Some(key) = key_of(vk, ch, record.dwControlKeyState) else {
-            return;
+        let key = if record.down {
+            key_of(record.vk, ch, record.state)
+        } else {
+            // Alt+numpad: the composed character alone.
+            ch.map(|c| Key::from(KeyCode::Char(c)))
         };
-        for _ in 0..record.wRepeatCount.max(1) {
-            out.push_back(Event::Key(key));
+        if let Some(key) = key {
+            out.extend(std::iter::repeat_n(
+                Event::Key(key),
+                usize::from(record.repeat),
+            ));
         }
     }
 
     /// `(columns, rows)`: the buffer width (where the console wraps) and the window height.
+    #[expect(clippy::unused_self, reason = "same contract as the Unix host")]
     pub(super) fn size(&self) -> (u16, u16) {
         let mut info = CONSOLE_SCREEN_BUFFER_INFO::default();
         // SAFETY: console output handle; `info` is a valid out-parameter.
-        if unsafe { GetConsoleScreenBufferInfo(self.console.output(), &raw mut info) } == 0 {
+        if unsafe { GetConsoleScreenBufferInfo(output(), &raw mut info) } == 0 {
             return (80, 24);
         }
         let cols = u16::try_from(info.dwSize.X)
@@ -377,40 +681,162 @@ impl Sys {
         )
     }
 
-    /// Writes UTF-8 VT `bytes` to the console, transcoded to UTF-16 and chunked. The
-    /// console buffers the data itself: this does not wait on the reader of the screen.
-    pub(super) fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
+    /// Writes all of `out` (UTF-8 VT, transcoded to UTF-16 and chunked) and empties it. The
+    /// console buffers the data itself: this never waits on the reader of the screen, so it
+    /// is always `Ready`.
+    pub(super) fn poll_write(
+        &mut self,
+        _cx: &mut Context<'_>,
+        out: &mut Vec<u8>,
+    ) -> Poll<io::Result<()>> {
+        let result = self.write(out);
+        out.clear();
+        Poll::Ready(result)
+    }
+
+    /// Writes `bytes` for the Drop path, best effort. Nothing after a restore: the console
+    /// no longer interprets VT, so the bytes would show as text.
+    pub(super) fn write_all_blocking(&mut self, bytes: &[u8]) {
+        if LIVE.load(Ordering::Acquire) {
+            let _ = self.write(bytes);
+        }
+    }
+
+    fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
         self.wide.clear();
         self.wide
             .extend(String::from_utf8_lossy(bytes).encode_utf16());
-        let mut rest = self.wide.as_slice();
-        while !rest.is_empty() {
-            let mut n = rest.len().min(CHUNK);
-            // Never split a surrogate pair across calls.
-            if n < rest.len() && (0xD800..0xDC00).contains(&rest[n - 1]) {
-                n -= 1;
-            }
-            let mut written = 0;
-            // SAFETY: `rest[..n]` is initialised UTF-16; `written` is a valid out-parameter.
-            if unsafe {
-                WriteConsoleW(
-                    self.console.output(),
-                    rest.as_ptr().cast(),
-                    u32::try_from(n).unwrap_or(u32::MAX),
-                    &raw mut written,
-                    std::ptr::null(),
-                )
-            } == 0
-            {
-                return Err(io::Error::last_os_error());
-            }
-            let written = usize::try_from(written).unwrap_or(n).min(n);
-            if written == 0 {
-                return Err(io::ErrorKind::WriteZero.into());
-            }
-            rest = &rest[written..];
+        write_console(output(), &self.wide)
+    }
+}
+
+impl Drop for Sys {
+    fn drop(&mut self) {
+        emergency_restore();
+        // SAFETY: removes the handler `open` added; one that is not there is not an error.
+        unsafe { SetConsoleCtrlHandler(Some(on_ctrl), 0) };
+    }
+}
+
+/// Lines of a byte stream: the text between `\n`s, without the line end (`\r\n` and `\n`).
+#[derive(Debug, Default)]
+struct Splitter {
+    buf: Vec<u8>,
+    /// Where the first line not yet returned starts.
+    start: usize,
+}
+
+impl Splitter {
+    fn push(&mut self, bytes: &[u8]) {
+        self.buf.drain(..self.start);
+        self.start = 0;
+        self.buf.extend_from_slice(bytes);
+    }
+
+    /// The next complete line.
+    fn line(&mut self) -> Option<String> {
+        let rest = &self.buf[self.start..];
+        let end = rest.iter().position(|&b| b == b'\n')?;
+        self.start += end + 1;
+        Some(text(&rest[..end]))
+    }
+
+    /// What is left at the end of the stream: a last line without a line end.
+    fn last(&mut self) -> Option<String> {
+        let rest = &self.buf[self.start..];
+        self.start = self.buf.len();
+        (!rest.is_empty()).then(|| text(rest))
+    }
+}
+
+/// A line's bytes as text: invalid UTF-8 becomes U+FFFD.
+fn text(line: &[u8]) -> String {
+    String::from_utf8_lossy(line.strip_suffix(b"\r").unwrap_or(line)).into_owned()
+}
+
+/// What one read job hands back: the reader, its buffer and the read's result.
+type Read1<R> = (R, Vec<u8>, io::Result<usize>);
+
+/// Where the next bytes come from.
+enum Source<R> {
+    /// No read in flight.
+    Idle(R, Vec<u8>),
+    /// One blocking read on the OS pool.
+    Reading(Work<Read1<R>>),
+    /// End of input, or an error was reported.
+    Done,
+}
+
+/// Piped or redirected stdin as lines. Anonymous pipes and files are not waitable on Windows,
+/// so one blocking read at a time runs on the OS pool (`rt::work`) and its result is polled.
+pub(super) struct Lines<R = Stdin> {
+    source: Source<R>,
+    split: Splitter,
+}
+
+impl<R> fmt::Debug for Lines<R> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Lines").finish_non_exhaustive()
+    }
+}
+
+impl Lines {
+    /// Reads the process's stdin.
+    ///
+    /// # Errors
+    ///
+    /// `Unsupported` when the process has no stdin.
+    pub(super) fn new() -> io::Result<Self> {
+        std_handle(STD_INPUT_HANDLE)?;
+        Ok(Self::over(io::stdin()))
+    }
+}
+
+impl<R: Read + Send + 'static> Lines<R> {
+    fn over(reader: R) -> Self {
+        Self {
+            source: Source::Idle(reader, vec![0; LINE_READ]),
+            split: Splitter::default(),
         }
-        Ok(())
+    }
+
+    /// The next line; `Ready(None)` at the end of the input.
+    pub(super) fn poll_line(&mut self, cx: &mut Context<'_>) -> Poll<Option<io::Result<String>>> {
+        loop {
+            if let Some(line) = self.split.line() {
+                return Poll::Ready(Some(Ok(line)));
+            }
+            match mem::replace(&mut self.source, Source::Done) {
+                Source::Idle(mut reader, mut buf) => {
+                    let job = work(Qos::Interactive, move || {
+                        let read = reader.read(&mut buf);
+                        (reader, buf, read)
+                    });
+                    match job {
+                        Ok(job) => self.source = Source::Reading(job),
+                        Err(error) => return Poll::Ready(Some(Err(error))),
+                    }
+                }
+                Source::Reading(mut job) => match Pin::new(&mut job).poll(cx) {
+                    Poll::Pending => {
+                        self.source = Source::Reading(job);
+                        return Poll::Pending;
+                    }
+                    Poll::Ready((reader, buf, Ok(n @ 1..))) => {
+                        self.split.push(&buf[..n]);
+                        self.source = Source::Idle(reader, buf);
+                    }
+                    Poll::Ready((reader, buf, Err(e)))
+                        if e.kind() == io::ErrorKind::Interrupted =>
+                    {
+                        self.source = Source::Idle(reader, buf);
+                    }
+                    Poll::Ready((_, _, Err(error))) => return Poll::Ready(Some(Err(error))),
+                    Poll::Ready((_, _, Ok(_))) => {}
+                },
+                Source::Done => return Poll::Ready(self.split.last().map(Ok)),
+            }
+        }
     }
 }
 
@@ -499,5 +925,108 @@ mod tests {
             join_utf16(&mut high, 0x00E9),
             Text::Char('\u{e9}')
         ));
+    }
+
+    /// The first verdict the decoder reaches over `chunks`, as the console would deliver them.
+    fn first_verdict(chunks: &[&[u8]]) -> Option<bool> {
+        let mut decoder = Decoder::new();
+        chunks.iter().find_map(|chunk| {
+            decoder.feed(chunk).find_map(|input| match input {
+                Input::Reply(reply) => verdict(reply),
+                _ => None,
+            })
+        })
+    }
+
+    /// Every split of `bytes` in two gives the verdict of the whole.
+    fn in_every_split(bytes: &[u8], want: Option<bool>) {
+        for at in 0..=bytes.len() {
+            let (head, tail) = bytes.split_at(at);
+            assert_eq!(first_verdict(&[head, tail]), want, "split at {at}");
+        }
+        // And byte by byte.
+        let singles: Vec<&[u8]> = bytes.chunks(1).collect();
+        assert_eq!(first_verdict(&singles), want);
+    }
+
+    #[test]
+    fn the_probe_is_confirmed_by_the_mode_report() {
+        in_every_split(b"\x1b[?9001;1$y\x1b[?61;4c", Some(true));
+        in_every_split(b"\x1b[?9001;3$y", Some(true));
+    }
+
+    #[test]
+    fn the_probe_is_refused_by_an_unknown_mode_or_by_da1_first() {
+        in_every_split(b"\x1b[?9001;0$y\x1b[?61;4c", Some(false));
+        in_every_split(b"\x1b[?9001;2$y", Some(false));
+        in_every_split(b"\x1b[?61;4c\x1b[?9001;1$y", Some(false));
+    }
+
+    #[test]
+    fn other_replies_are_not_the_answer() {
+        in_every_split(b"\x1b[?2004;2$y", None);
+        in_every_split(b"abc\x1b[A", None);
+    }
+
+    #[test]
+    fn caps_follow_no_color_and_term() {
+        let all = Caps::ALL;
+        assert_eq!(caps_of(None, None), all);
+        assert_eq!(caps_of(None, Some(OsStr::new("xterm-256color"))), all);
+        // An empty NO_COLOR does not count.
+        assert_eq!(caps_of(Some(OsStr::new("")), None), all);
+        assert!(!caps_of(Some(OsStr::new("1")), None).color);
+        let linux = caps_of(None, Some(OsStr::new("linux")));
+        assert_eq!((linux.marks, linux.sync, linux.color), (false, false, true));
+    }
+
+    #[test]
+    fn the_splitter_cuts_at_line_ends_in_any_chunking() {
+        let text = b"one\r\ntwo\n\nlast\xff\r";
+        let whole = ["one", "two", "", "last\u{fffd}"];
+        for size in 1..=text.len() {
+            let mut split = Splitter::default();
+            let mut lines = Vec::new();
+            for chunk in text.chunks(size) {
+                split.push(chunk);
+                lines.extend(std::iter::from_fn(|| split.line()));
+            }
+            lines.extend(split.last());
+            assert_eq!(lines, whole, "chunks of {size}");
+            assert_eq!(split.last(), None);
+        }
+    }
+
+    #[test]
+    fn a_stream_ending_on_a_line_end_has_no_extra_line() {
+        let mut split = Splitter::default();
+        split.push(b"a\n");
+        assert_eq!(split.line().as_deref(), Some("a"));
+        assert_eq!(split.line(), None);
+        assert_eq!(split.last(), None);
+    }
+
+    #[test]
+    fn lines_read_an_anonymous_pipe() {
+        use std::io::Write;
+
+        let (reader, mut writer) = io::pipe().expect("pipe");
+        let mut lines = Lines::over(reader);
+        let collected = harness::rt::block_on(async {
+            writer.write_all(b"alpha\r\nbe").expect("write");
+            let mut got = Vec::new();
+            got.push(std::future::poll_fn(|cx| lines.poll_line(cx)).await);
+            writer.write_all(b"ta\n\ngamma").expect("write");
+            drop(writer);
+            while let Some(line) = std::future::poll_fn(|cx| lines.poll_line(cx)).await {
+                got.push(Some(line));
+            }
+            got
+        });
+        let got: Vec<String> = collected
+            .into_iter()
+            .map(|line| line.expect("a line").expect("no error"))
+            .collect();
+        assert_eq!(got, ["alpha", "beta", "", "gamma"]);
     }
 }

@@ -218,22 +218,28 @@ async fn run(
 }
 
 /// Races `hop` against the head deadline `at` (`None`: no limit); losing drops `hop`, which
-/// cancels the transfer. The transport is polled first, so a ready answer always wins.
+/// cancels the transfer. The deadline is absolute: a head observed at or after `at` loses
+/// on any poll, so an executor that polls late cannot hand a late head the win.
 async fn within<T>(
     mut hop: BoxFuture<'static, Result<T, Error>>,
     deadline: &mut Deadline,
     at: Option<Instant>,
 ) -> Result<T, Error> {
+    const TIMEOUT: Error = Error::new(Kind::Timeout(Phase::Head), "head");
     poll_fn(|cx| {
-        if let Poll::Ready(result) = hop.as_mut().poll(cx) {
-            return Poll::Ready(result);
-        }
         let Some(at) = at else {
-            return Poll::Pending;
+            return hop.as_mut().poll(cx);
         };
+        if let Poll::Ready(result) = hop.as_mut().poll(cx) {
+            return Poll::Ready(if Instant::now() < at {
+                result
+            } else {
+                Err(TIMEOUT)
+            });
+        }
         deadline
             .poll_until(cx, at)
-            .map(|reached| reached.and(Err(Error::new(Kind::Timeout(Phase::Head), "head"))))
+            .map(|reached| reached.and(Err(TIMEOUT)))
     })
     .await
 }

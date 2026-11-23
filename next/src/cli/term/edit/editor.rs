@@ -8,8 +8,9 @@
 
 use std::cell::Cell;
 use std::num::NonZeroU16;
+use std::ops::Range;
 
-use super::bind::{Action, action};
+use super::bind::{Action, Motion, action};
 use super::buffer::{Atom, Buffer, TRIGGER};
 use super::history::History;
 use super::layout::{Stop, layout};
@@ -214,12 +215,39 @@ impl Editor {
     fn act(&mut self, action: Action) -> Step {
         if !matches!(
             action,
-            Action::MoveUp | Action::MoveDown | Action::PageUp | Action::PageDown
+            Action::MoveUp
+                | Action::MoveDown
+                | Action::PageUp
+                | Action::PageDown
+                | Action::Extend(Motion::Up | Motion::Down)
         ) {
             self.goal = None;
         }
         if let Some(step) = self.menu_act(action) {
             return step;
+        }
+        if let Action::Extend(motion) = action {
+            return self.extend(motion);
+        }
+        let selection = self.buf.selection();
+        let step = self.run(action, selection.clone());
+        // A motion that collapses a selection changed what is drawn, even where the cursor stayed.
+        match (step, action.moves()) {
+            (Step::Idle, true) if selection.is_some() => Step::Moved,
+            (step, _) => step,
+        }
+    }
+
+    /// Runs a motion or an edit. A plain motion collapses `selection` first: Left to its start,
+    /// Right to its end, any other from the cursor.
+    fn run(&mut self, action: Action, selection: Option<Range<usize>>) -> Step {
+        if action.moves() {
+            self.buf.collapse();
+        }
+        match (action, selection) {
+            (Action::MoveLeft, Some(sel)) => return self.go(sel.start),
+            (Action::MoveRight, Some(sel)) => return self.go(sel.end),
+            _ => {}
         }
         match action {
             Action::Insert(c) => self.insert(c.encode_utf8(&mut [0; 4])),
@@ -262,7 +290,36 @@ impl Editor {
             Action::DeleteToLineEnd => self.edit(Buffer::delete_to_line_end),
             Action::Dismiss => self.dismiss(),
             // With no menu showing there is nothing to complete.
-            Action::Complete | Action::CompletePrev | Action::Ignore => Step::Idle,
+            Action::Complete | Action::CompletePrev | Action::Extend(_) | Action::Ignore => {
+                Step::Idle
+            }
+        }
+    }
+
+    /// Shift+motion: the cursor moves, the selection's other end stays. Past the first / last
+    /// row the selection runs to the draft's start / end.
+    fn extend(&mut self, motion: Motion) -> Step {
+        let before = self.buf.selection();
+        let anchor = self.buf.fixed_end();
+        match motion {
+            Motion::Left => self.motion(Buffer::move_left),
+            Motion::Right => self.motion(Buffer::move_right),
+            Motion::WordLeft => self.motion(Buffer::move_word_left),
+            Motion::WordRight => self.motion(Buffer::move_word_right),
+            Motion::Up => self
+                .vertical(Dir::Up, 1)
+                .unwrap_or_else(|| self.motion(Buffer::move_start)),
+            Motion::Down => self
+                .vertical(Dir::Down, 1)
+                .unwrap_or_else(|| self.motion(Buffer::move_end)),
+            Motion::RowStart => self.row_edge(Edge::Start),
+            Motion::RowEnd => self.row_edge(Edge::End),
+        };
+        self.buf.select_from(anchor);
+        if self.buf.selection() == before {
+            Step::Idle
+        } else {
+            Step::Moved
         }
     }
 
@@ -319,8 +376,12 @@ impl Editor {
         Step::Edited
     }
 
-    /// Esc: closes the open mention until the draft changes.
+    /// Esc: collapses the selection, else closes the open mention until the draft changes.
     fn dismiss(&mut self) -> Step {
+        if self.buf.selection().is_some() {
+            self.buf.collapse();
+            return Step::Moved;
+        }
         if self.open.take().is_none() {
             return Step::Idle;
         }
@@ -1401,6 +1462,359 @@ mod tests {
             ed.buf.text().len(),
             "after the whole cluster"
         );
+    }
+
+    // Draft selection.
+
+    fn shift(code: KeyCode) -> Event {
+        Event::Key(Key::new(code, Mods::SHIFT))
+    }
+
+    fn mods(code: KeyCode, mods: Mods) -> Event {
+        Event::Key(Key::new(code, mods))
+    }
+
+    /// The frame's rows with the selected runs in brackets.
+    fn marked(ed: &Editor, width: u16) -> Vec<String> {
+        let mut frame = Frame::default();
+        ed.render(cols(width), &mut frame);
+        frame
+            .rows()
+            .map(|r| {
+                let text: String = r
+                    .runs()
+                    .map(|(t, s)| {
+                        if s == Style::SELECTION {
+                            format!("[{t}]")
+                        } else {
+                            t.to_owned()
+                        }
+                    })
+                    .collect();
+                if r.soft_wrapped() {
+                    format!("{text}~")
+                } else {
+                    text
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn shift_motions_select_and_plain_motions_collapse() {
+        let mut ed = Editor::new();
+        type_str(&mut ed, "hello world");
+        assert_eq!(ed.event(shift(KeyCode::Left)), Outcome::Redraw);
+        ed.event(shift(KeyCode::Left));
+        assert_eq!(ed.buf.selection(), Some(9..11));
+        assert_eq!(marked(&ed, 20), ["hello wor[ld]"]);
+        ed.event(key(KeyCode::Left));
+        assert_eq!(
+            (ed.buf.cursor(), ed.buf.selection()),
+            (9, None),
+            "its start"
+        );
+        ed.event(shift(KeyCode::Right));
+        ed.event(shift(KeyCode::Right));
+        assert_eq!(ed.buf.selection(), Some(9..11));
+        ed.event(key(KeyCode::Right));
+        assert_eq!((ed.buf.cursor(), ed.buf.selection()), (11, None), "its end");
+        ed.event(shift(KeyCode::Home));
+        assert_eq!(ed.buf.selection(), Some(0..11));
+        assert_eq!(marked(&ed, 20), ["[hello world]"]);
+        ed.event(key(KeyCode::End));
+        assert_eq!((ed.buf.cursor(), ed.buf.selection()), (11, None));
+        ed.event(shift(KeyCode::Home));
+        ed.event(ctrl('a'));
+        assert_eq!((ed.buf.cursor(), ed.buf.selection()), (0, None), "emacs");
+        ed.event(shift(KeyCode::End));
+        assert_eq!(ed.buf.selection(), Some(0..11));
+    }
+
+    #[test]
+    fn a_collapse_redraws_even_where_the_cursor_stays() {
+        let mut ed = Editor::new();
+        type_str(&mut ed, "ab");
+        ed.event(shift(KeyCode::Left));
+        assert_eq!(ed.event(key(KeyCode::Left)), Outcome::Redraw);
+        assert_eq!((ed.buf.cursor(), ed.buf.selection()), (1, None));
+        ed.event(shift(KeyCode::Right));
+        assert_eq!(ed.event(key(KeyCode::Right)), Outcome::Redraw);
+        assert_eq!(ed.buf.cursor(), 2);
+        assert_eq!(
+            ed.event(key(KeyCode::Right)),
+            Outcome::None,
+            "nothing selected"
+        );
+        ed.event(shift(KeyCode::Left));
+        ed.event(key(KeyCode::Home));
+        assert_eq!(
+            (ed.buf.cursor(), ed.buf.selection()),
+            (0, None),
+            "any motion"
+        );
+        assert_eq!(ed.event(shift(KeyCode::Left)), Outcome::None, "no room");
+    }
+
+    #[test]
+    fn words_select_by_ctrl_shift_and_alt_shift() {
+        let mut ed = Editor::new();
+        type_str(&mut ed, "one two three");
+        let cs = Mods::CTRL | Mods::SHIFT;
+        ed.event(mods(KeyCode::Left, cs));
+        assert_eq!(ed.buf.selection(), Some(8..13));
+        ed.event(mods(KeyCode::Left, cs));
+        assert_eq!(ed.buf.selection(), Some(4..13));
+        ed.event(key(KeyCode::Home));
+        let alt = Mods::ALT | Mods::SHIFT;
+        ed.event(mods(KeyCode::Char('F'), alt));
+        assert_eq!(ed.buf.selection(), Some(0..3));
+        ed.event(mods(KeyCode::Right, cs));
+        assert_eq!(ed.buf.selection(), Some(0..7));
+        ed.event(mods(KeyCode::Char('B'), alt));
+        assert_eq!(ed.buf.selection(), Some(0..4));
+    }
+
+    #[test]
+    fn typing_and_pasting_replace_the_selection() {
+        let mut ed = Editor::new();
+        type_str(&mut ed, "abc def");
+        for _ in 0..3 {
+            ed.event(shift(KeyCode::Left));
+        }
+        let rev = ed.rev;
+        assert_eq!(ed.event(key(KeyCode::Char('X'))), Outcome::Redraw);
+        assert_eq!((ed.buf.text(), ed.buf.selection()), ("abc X", None));
+        assert!(ed.rev > rev);
+        ed.event(shift(KeyCode::Left));
+        ed.event(Event::Paste("Q\r\nR".into()));
+        assert_eq!(ed.buf.text(), "abc Q\nR");
+        assert_eq!(ed.buf.cursor(), ed.buf.text().len());
+        for _ in 0..3 {
+            ed.event(shift(KeyCode::Left));
+        }
+        ed.event(Event::Key(Key::new(KeyCode::Enter, Mods::SHIFT)));
+        assert_eq!(ed.buf.text(), "abc \n", "a line break replaces it too");
+    }
+
+    #[test]
+    fn deleting_keys_remove_only_the_selection() {
+        for (name, event) in [
+            ("backspace", key(KeyCode::Backspace)),
+            ("delete", key(KeyCode::Delete)),
+            ("ctrl+w", ctrl('w')),
+            ("ctrl+k", ctrl('k')),
+            ("ctrl+u", ctrl('u')),
+            ("ctrl+d", ctrl('d')),
+            ("alt+d", mods(KeyCode::Char('d'), Mods::ALT)),
+        ] {
+            let mut ed = Editor::new();
+            type_str(&mut ed, "abc def");
+            ed.event(key(KeyCode::Home));
+            ed.event(shift(KeyCode::Right));
+            ed.event(shift(KeyCode::Right));
+            let rev = ed.rev;
+            assert_eq!(ed.event(event), Outcome::Redraw, "{name}");
+            assert_eq!(
+                (ed.buf.text(), ed.buf.selection()),
+                ("c def", None),
+                "{name}"
+            );
+            assert_eq!(ed.buf.cursor(), 0, "{name}");
+            assert!(ed.rev > rev, "{name}");
+        }
+    }
+
+    #[test]
+    fn selecting_is_not_a_draft_change() {
+        let mut ed = Editor::new();
+        type_str(&mut ed, "abc");
+        let rev = ed.rev;
+        ed.event(shift(KeyCode::Left));
+        ed.event(shift(KeyCode::Home));
+        ed.event(key(KeyCode::Right));
+        assert_eq!(ed.rev, rev);
+    }
+
+    #[test]
+    fn the_selection_crosses_soft_wraps_and_hard_breaks() {
+        let mut ed = Editor::new();
+        ed.set_prompt("> ");
+        type_str(&mut ed, "abcdefgh");
+        for _ in 0..5 {
+            ed.event(shift(KeyCode::Left));
+        }
+        assert_eq!(marked(&ed, 6), ["> abc[d]~", "[efgh]"]);
+
+        let mut ed = Editor::new();
+        ed.set_prompt("> ");
+        ed.event(Event::Paste("ab\ncd".into()));
+        ed.event(key(KeyCode::Up));
+        ed.event(ctrl('a'));
+        ed.event(key(KeyCode::Right));
+        for _ in 0..3 {
+            ed.event(shift(KeyCode::Right));
+        }
+        assert_eq!(ed.buf.selection(), Some(1..4));
+        assert_eq!(
+            marked(&ed, 10),
+            ["> a[b]", ". [c]d"],
+            "the break has no cell"
+        );
+    }
+
+    #[test]
+    fn a_selection_never_splits_an_atom_or_a_grapheme() {
+        let mut ed = Editor::new();
+        let q = query(type_str(&mut ed, "x @a"));
+        assert_eq!(ed.attach(q.rev, file(1, "a.rs", "a.rs")), Ok(()));
+        let atom = "\u{FFFC}".len();
+        ed.event(shift(KeyCode::Left));
+        assert_eq!(ed.buf.selection(), Some(2 + atom..3 + atom), "the space");
+        ed.event(shift(KeyCode::Left));
+        assert_eq!(ed.buf.selection(), Some(2..3 + atom), "the whole atom");
+        assert_eq!(marked(&ed, 20), ["x [a.rs ]"]);
+
+        let mut ed = Editor::new();
+        ed.event(Event::Paste("ae\u{301}b".into()));
+        ed.event(shift(KeyCode::Left));
+        ed.event(shift(KeyCode::Left));
+        assert_eq!(ed.buf.selection(), Some(1..5), "the cluster, not its mark");
+    }
+
+    #[test]
+    fn shift_up_and_down_extend_by_rows_and_then_to_the_ends() {
+        let mut ed = Editor::new();
+        ed.event(Event::Paste("ab\ncdef".into()));
+        ed.event(shift(KeyCode::Up));
+        assert_eq!(ed.buf.selection(), Some(2..7), "the goal column, clamped");
+        ed.event(shift(KeyCode::Up));
+        assert_eq!(ed.buf.selection(), Some(0..7), "the draft's start");
+        ed.event(shift(KeyCode::Down));
+        assert_eq!(ed.buf.selection(), Some(3..7));
+        ed.event(shift(KeyCode::Down));
+        assert_eq!(ed.buf.selection(), None, "the draft's end");
+        assert_eq!(ed.buf.cursor(), 7);
+    }
+
+    #[test]
+    fn esc_collapses_the_selection_before_it_closes_a_menu() {
+        let mut ed = Editor::new();
+        type_str(&mut ed, "abc");
+        ed.event(shift(KeyCode::Left));
+        assert_eq!(ed.event(key(KeyCode::Esc)), Outcome::Redraw);
+        assert_eq!((ed.buf.cursor(), ed.buf.selection()), (2, None));
+        assert_eq!(ed.event(key(KeyCode::Esc)), Outcome::None);
+    }
+
+    #[test]
+    fn a_selection_closes_the_mention_and_collapsing_asks_again() {
+        let mut ed = Editor::new();
+        let q = query(type_str(&mut ed, "see @sr"));
+        assert!(ed.set_menu(q.rev, [item(1, "src/", "")]));
+        assert_eq!(dump(&ed, 20).0.len(), 2);
+        assert_eq!(ed.event(shift(KeyCode::Left)), Outcome::QueryClosed);
+        assert_eq!(dump(&ed, 20).0.len(), 1, "no menu while selecting");
+        assert!(
+            !ed.set_menu(q.rev, [item(1, "src/", "")]),
+            "no answer lands"
+        );
+        let again = query(ed.event(key(KeyCode::Right)));
+        assert_eq!(&*again.text, "sr");
+        // Typing over a selection is an ordinary edit.
+        ed.event(shift(KeyCode::Left));
+        ed.event(shift(KeyCode::Left));
+        let q = query(ed.event(key(KeyCode::Char('x'))));
+        assert_eq!(ed.buf.text(), "see @x");
+        assert_eq!(&*q.text, "x");
+    }
+
+    // Narrow-width navigation over a full row before a hard break.
+
+    #[test]
+    fn a_full_row_before_a_break_has_a_pending_caret_and_no_extra_row() {
+        let mut ed = Editor::new();
+        ed.event(Event::Paste("abcd\nef".into()));
+        assert_eq!(dump(&ed, 4), (rows(&["abcd", "ef"]), (1, 2)));
+        ed.event(key(KeyCode::Up));
+        ed.event(key(KeyCode::End));
+        assert_eq!(ed.buf.cursor(), 4);
+        assert_eq!(dump(&ed, 4).1, (0, 4), "pending after the last cell");
+        ed.event(key(KeyCode::Right));
+        assert_eq!(dump(&ed, 4).1, (1, 0), "then the next line");
+        ed.event(key(KeyCode::Left));
+        ed.event(key(KeyCode::Left));
+        assert_eq!(ed.buf.cursor(), 3);
+    }
+
+    #[test]
+    fn vertical_motion_and_home_end_over_a_pending_row() {
+        let mut ed = Editor::new();
+        ed.event(Event::Paste("abcd\nef".into()));
+        dump(&ed, 4);
+        ed.event(key(KeyCode::Up));
+        assert_eq!(ed.buf.cursor(), 2, "column 2 of the full row");
+        ed.event(key(KeyCode::End));
+        assert_eq!(ed.buf.cursor(), 4, "End: the pending stop");
+        ed.event(key(KeyCode::Home));
+        assert_eq!(ed.buf.cursor(), 0);
+        ed.event(key(KeyCode::End));
+        ed.event(key(KeyCode::Down));
+        assert_eq!(ed.buf.cursor(), 7, "column 4 is past `ef`: its end");
+        ed.event(key(KeyCode::Home));
+        assert_eq!(ed.buf.cursor(), 5);
+        ed.event(key(KeyCode::Up));
+        assert_eq!(ed.buf.cursor(), 0, "column 0");
+
+        // A soft wrap on top: `abcdefgh` then a break.
+        let mut ed = Editor::new();
+        ed.event(Event::Paste("abcdefgh\nij".into()));
+        assert_eq!(dump(&ed, 4).0, rows(&["abcd~", "efgh", "ij"]));
+        ed.event(key(KeyCode::Up));
+        assert_eq!(ed.buf.cursor(), 6);
+        ed.event(key(KeyCode::End));
+        assert_eq!(ed.buf.cursor(), 8, "the pending stop after `h`");
+        assert_eq!(dump(&ed, 4).1, (1, 4));
+        ed.event(key(KeyCode::Up));
+        assert_eq!(
+            ed.buf.cursor(),
+            3,
+            "column 4 is the next row's: the last stop of this row is `d`"
+        );
+        ed.event(key(KeyCode::Down));
+        assert_eq!(ed.buf.cursor(), 8);
+    }
+
+    // The draft / menu boundary of the frame.
+
+    #[test]
+    fn draft_rows_count_the_draft_and_not_the_menu() {
+        let mut ed = Editor::new();
+        ed.set_prompt("> ");
+        let q = query(type_str(&mut ed, "see @sr"));
+        ed.set_menu(q.rev, [item(1, "src/", ""), item(2, "srv.rs", "")]);
+        let mut frame = Frame::default();
+        ed.render(cols(6), &mut frame);
+        assert_eq!(frame.draft_rows(), 2, "`> see ` and `@sr`");
+        assert_eq!(frame.rows().len(), 4, "two menu rows follow");
+        ed.render(cols(40), &mut frame);
+        assert_eq!(frame.draft_rows(), 1);
+        assert_eq!(frame.rows().len(), 3);
+    }
+
+    #[test]
+    fn draft_rows_of_an_empty_draft_and_a_placeholder() {
+        let mut ed = Editor::new();
+        let mut frame = Frame::default();
+        ed.render(cols(10), &mut frame);
+        assert_eq!((frame.draft_rows(), frame.rows().len()), (1, 1), "empty");
+        ed.set_prompt("> ");
+        ed.set_placeholder("ask me anything");
+        ed.render(cols(8), &mut frame);
+        assert!(frame.rows().len() > 1, "the placeholder wraps");
+        assert_eq!(frame.draft_rows(), frame.rows().len());
+        ed.render(cols(30), &mut frame);
+        assert_eq!((frame.draft_rows(), frame.rows().len()), (1, 1));
     }
 
     /// A huge single line must stay interactive: layout and motion are linear in its

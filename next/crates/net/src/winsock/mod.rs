@@ -1,22 +1,231 @@
-//! The crate's own stack over Winsock (`winsock` feature): TP-I/O sockets, SChannel, h1, WebSocket.
-//!
-//! Filled by U9a; until then a compiling stub.
+//! The crate's own HTTP/1.1 and WebSocket stack on Winsock and SChannel.
 
-use crate::{BoxFuture, Config, Error, Request, Response, Transport};
+mod conn;
+mod dial;
+mod dns;
+mod pool;
+mod proxy;
+mod route;
+mod socket;
+mod wslane;
 
-/// The Winsock transport.
-#[derive(Debug)]
-pub(crate) struct Winsock;
+mod auth;
+mod h1;
+mod inflate;
+mod tls;
+mod ws;
 
-/// The stack for `config`; it opens nothing yet.
+use std::{
+    io,
+    sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError},
+    task::{Context, Poll, Waker},
+};
+
+use atomic_waker::AtomicWaker;
+
+use crate::{BoxFuture, Code, Config, Error, Kind, Request, Response, Transport};
+
+struct State {
+    config: Config,
+    credential: OnceLock<Result<Arc<tls::Credential>, Error>>,
+    pool: pool::Shared,
+    system_proxy: proxy::System,
+}
+
+impl State {
+    fn credential(&self) -> Result<&Arc<tls::Credential>, Error> {
+        self.credential
+            .get_or_init(|| tls::Credential::new(&self.config).map(Arc::new))
+            .as_ref()
+            .map_err(|error| *error)
+    }
+}
+
+/// A Windows Thread Pool I/O transport.
+pub(crate) struct Winsock(Arc<State>);
+
+impl std::fmt::Debug for Winsock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Winsock").finish_non_exhaustive()
+    }
+}
+
+/// Builds the Winsock stack without opening a connection.
+///
+/// # Errors
+///
+/// Winsock initialization failed.
 pub(crate) fn transport(config: &Config) -> Result<Winsock, Error> {
-    let _ = config;
-    todo!("U9a: Winsock transport")
+    socket::startup().map_err(|e| os_error(Kind::Io, "Winsock startup", &e))?;
+
+    Ok(Winsock(Arc::new(State {
+        config: config.clone(),
+        credential: OnceLock::new(),
+        pool: Arc::default(),
+        system_proxy: proxy::System::default(),
+    })))
+}
+
+fn os_error(kind: Kind, context: &'static str, error: &io::Error) -> Error {
+    let code = error.raw_os_error().map_or(Code::None, Code::Os);
+    Error::new(kind, context).with_code(code)
 }
 
 impl Transport for Winsock {
     fn send(&self, request: Request) -> BoxFuture<'static, Result<Response, Error>> {
-        let _ = request;
-        todo!("U9a: Winsock transport")
+        let state = Arc::clone(&self.0);
+        Box::pin(async move { send(&state, request).await })
+    }
+
+    fn websocket(
+        &self,
+        request: Request,
+    ) -> BoxFuture<'static, Result<crate::ws::WebSocket, Error>> {
+        let state = Arc::clone(&self.0);
+        Box::pin(async move { wslane::upgrade(&state, request).await })
+    }
+}
+
+async fn send(state: &State, mut request: Request) -> Result<Response, Error> {
+    defaults(state, &mut request)?;
+    let hops = route::select(state, &request.url).await?;
+    let proxy_header = proxy_header(state, &request.headers).map(str::to_owned);
+    let mut connected = route::open(
+        state,
+        &request.url,
+        &hops,
+        route::Mode::Request,
+        proxy_header.as_deref(),
+    )
+    .await?;
+    if !connected.wire.proxy_form || proxy_header.is_none() {
+        request.headers.remove("proxy-authorization");
+    }
+    let replica = request.body.replica();
+    let mut saw = false;
+    let mut response = conn::request(&mut connected.wire, &mut request, &mut saw).await;
+    if !saw
+        && connected.reused
+        && let (Err(error), Some(body)) =
+            (&response, replica.as_ref().and_then(crate::Body::replica))
+        && matches!(error.kind, Kind::Io | Kind::Protocol)
+    {
+        drop(connected);
+        request.body = body;
+        connected = route::open(
+            state,
+            &request.url,
+            &hops,
+            route::Mode::FreshRequest,
+            proxy_header.as_deref(),
+        )
+        .await?;
+        if !connected.wire.proxy_form || proxy_header.is_none() {
+            request.headers.remove("proxy-authorization");
+        }
+        response = conn::request(&mut connected.wire, &mut request, &mut saw).await;
+    }
+    let (mut head, mut upload) = response?;
+    let origin = request.url.clone();
+    let mut origin_auth = route::Auth::new(&origin, state.config.autologon);
+    let mut proxy_auth = connected
+        .proxy
+        .as_ref()
+        .map(|p| route::Auth::new(p, state.config.autologon));
+    let manual_origin_auth = request.headers.get("authorization").is_some();
+    let mut authenticated = false;
+    while let Some(body) = replica.as_ref().and_then(crate::Body::replica)
+        && upload
+        && h1::keep_alive(&head)
+        && !matches!(
+            h1::framing(request.method, &head)?,
+            h1::Framing::CloseDelimited
+        )
+    {
+        let (auth, challenge, header) = match head.status.get() {
+            401 if !manual_origin_auth => (&mut origin_auth, "www-authenticate", "authorization"),
+            407 if connected.wire.proxy_form && proxy_header.is_none() => {
+                let Some(auth) = &mut proxy_auth else { break };
+                (auth, "proxy-authenticate", "proxy-authorization")
+            }
+            _ => break,
+        };
+        let Some(answer) = auth.answer(&head.headers, challenge)? else {
+            break;
+        };
+        route::drain(&mut connected.wire, &head, request.method).await?;
+        request.headers.insert_sensitive(header, &answer)?;
+        request.body = body;
+        authenticated = true;
+        (head, upload) = conn::request(&mut connected.wire, &mut request, &mut saw).await?;
+    }
+    let reusable = upload && !authenticated && proxy_header.is_none() && !manual_origin_auth;
+    let reuse = reusable.then(|| (Arc::clone(&state.pool), connected.key));
+    conn::deliver(connected.wire, &request, head, reuse)
+}
+
+fn defaults(state: &State, request: &mut Request) -> Result<(), Error> {
+    if request.headers.get("user-agent").is_none() {
+        request
+            .headers
+            .insert("user-agent", &state.config.user_agent)?;
+    }
+    if request.headers.get("accept-encoding").is_none() {
+        request.headers.insert("accept-encoding", "gzip, deflate")?;
+    }
+    Ok(())
+}
+
+fn proxy_header<'a>(state: &State, headers: &'a crate::Headers) -> Option<&'a str> {
+    if matches!(state.config.proxy, crate::Proxy::Url(_)) {
+        headers.get("proxy-authorization")
+    } else {
+        None
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[derive(Debug)]
+struct Signal<T> {
+    result: Mutex<Option<T>>,
+    waker: AtomicWaker,
+}
+
+impl<T> Default for Signal<T> {
+    fn default() -> Self {
+        Self {
+            result: Mutex::new(None),
+            waker: AtomicWaker::new(),
+        }
+    }
+}
+
+impl<T> Signal<T> {
+    fn finish(&self, value: T) {
+        *lock(&self.result) = Some(value);
+        self.waker.wake();
+    }
+
+    fn ready(&self) -> bool {
+        lock(&self.result).is_some()
+    }
+
+    fn watch(&self, waker: &Waker) {
+        self.waker.register(waker);
+    }
+
+    fn poll(&self, cx: &mut Context<'_>) -> Poll<T> {
+        self.watch(cx.waker());
+        match lock(&self.result).take() {
+            Some(value) => Poll::Ready(value),
+            None => Poll::Pending,
+        }
+    }
+
+    async fn wait(&self) -> T {
+        std::future::poll_fn(|cx| self.poll(cx)).await
     }
 }
