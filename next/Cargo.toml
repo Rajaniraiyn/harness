@@ -77,6 +77,8 @@ rustix = { version = "1", default-features = false, features = ["std"] }
 serde = { version = "1", default-features = false }
 zeroize = { version = "1", default-features = false, features = ["alloc"] }
 windows-sys = { version = "0.61", default-features = false }
+# Signal dispositions (rustix has no sigaction) and the errno slot a handler preserves.
+libc = { version = "0.2", default-features = false }
 jni = { version = "0.22", default-features = false }
 # Per-OS stacks (curl, Apple, Android) add their crates with their units (U3, U6–U8).
 unicode-segmentation = "1"
@@ -138,6 +140,11 @@ rustix = { workspace = true, features = ["fs", "pipe", "process"] }
 [target.'cfg(target_os = "android")'.dependencies]
 libc = "0.2"
 
+# The tty host (src/cli/term/tty/unix.rs): termios, fcntl, poll for the bounded restore write.
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["event", "fs", "stdio", "termios"] }
+libc = { workspace = true }
+
 [dev-dependencies]
 testkit = { workspace = true }
 net = { workspace = true, features = ["testing"] }
@@ -145,6 +152,10 @@ unicode-segmentation = { workspace = true }
 unicode-width = { workspace = true }
 # The `serde` feature's round-trip tests.
 serde_json = "1"
+
+[target.'cfg(unix)'.dev-dependencies]
+# The tty host's tests open a pty pair.
+rustix = { workspace = true, features = ["pty"] }
 
 [target.'cfg(windows)'.dev-dependencies]
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Threading"] }
