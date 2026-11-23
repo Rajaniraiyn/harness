@@ -27,6 +27,12 @@ impl History {
         self.entries.iter().map(String::as_str)
     }
 
+    /// Ends a recall: the next Up starts again from the newest entry.
+    pub(super) fn reset(&mut self) {
+        self.draft = None;
+        self.at = self.entries.len();
+    }
+
     /// Remembers a submitted draft, unless empty or a repeat of the newest; the oldest go
     /// once over [`MAX_ENTRIES`] or [`MAX_BYTES`]. Recall starts again from the newest.
     pub(super) fn push(&mut self, entry: &str) {

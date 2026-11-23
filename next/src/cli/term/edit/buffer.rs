@@ -14,6 +14,9 @@ use super::{Attachment, graphemes};
 /// Stands for an atom in the text. Never typed or pasted: input drops it.
 pub(super) const ATOM: char = '\u{FFFC}';
 
+/// How far back a backward step looks for a place to start segmenting.
+const LOOK_BACK: usize = 256;
+
 /// The character that opens a mention.
 pub(super) const TRIGGER: char = '@';
 
@@ -116,24 +119,35 @@ impl Buffer {
         self.cursor = self.snap(pos);
     }
 
-    /// Iterates the units with their byte offsets.
+    /// Iterates the units with their byte offsets. Each run of text between line breaks and
+    /// atoms is segmented once, so a long line costs linear time.
     pub(super) fn units(&self) -> impl Iterator<Item = (usize, Unit<'_>)> {
         let (mut at, mut atoms) = (0, self.atoms.iter());
-        std::iter::from_fn(move || {
-            let c = self.text[at..].chars().next()?;
-            let unit = match c {
-                '\n' => Unit::Newline,
-                ATOM => Unit::Atom(atoms.next()?),
-                _ => Unit::Text(&self.text[at..self.next_unit(at)]),
-            };
-            let start = at;
-            at += match unit {
-                Unit::Text(g) => g.len(),
-                Unit::Atom(_) => ATOM.len_utf8(),
-                Unit::Newline => 1,
-            };
-            Some((start, unit))
-        })
+        self.text
+            .split_inclusive(['\n', ATOM])
+            .flat_map(move |piece| {
+                let start = at;
+                at += piece.len();
+                let (body, stop) = match piece.chars().next_back() {
+                    Some(c @ ('\n' | ATOM)) => (&piece[..piece.len() - c.len_utf8()], Some(c)),
+                    _ => (piece, None),
+                };
+                let end = start + body.len();
+                let stop = stop
+                    .and_then(|c| match c {
+                        ATOM => atoms.next().map(Unit::Atom),
+                        _ => Some(Unit::Newline),
+                    })
+                    .map(|unit| (end, unit));
+                let mut at = start;
+                graphemes(body)
+                    .map(move |g| {
+                        let unit = (at, Unit::Text(g));
+                        at += g.len();
+                        unit
+                    })
+                    .chain(stop)
+            })
     }
 
     /// The text with each atom as its mention, and the attachments in order; empties the buffer.
@@ -171,7 +185,8 @@ impl Buffer {
         let mut mark = [0; 4];
         self.replace(range, ATOM.encode_utf8(&mut mark), Some(atom));
         if self.text[self.cursor..].starts_with(' ') {
-            self.cursor += 1;
+            // Over the whole cluster: a mark may follow the space.
+            self.cursor = self.next_unit(self.cursor);
         } else {
             self.insert(" ");
         }
@@ -307,32 +322,29 @@ impl Buffer {
             .map_or(self.text.len(), |i| self.cursor + i)
     }
 
-    /// Start of the run of graphemes around `pos`: after the previous line break or atom.
-    fn run_start(&self, pos: usize) -> usize {
-        self.text[..pos]
-            .char_indices()
-            .rev()
-            .find(|&(_, c)| c == '\n' || c == ATOM)
-            .map_or(0, |(i, c)| i + c.len_utf8())
-    }
-
-    /// End of the run of graphemes around `pos`: the next line break or atom.
-    fn run_end(&self, pos: usize) -> usize {
-        self.text[pos..]
-            .find(['\n', ATOM])
-            .map_or(self.text.len(), |i| pos + i)
+    /// A unit boundary at or before `pos` to start segmenting from, found within a bounded
+    /// look-back: between two ASCII bytes there is always one.
+    fn anchor(&self, pos: usize) -> usize {
+        let bytes = self.text.as_bytes();
+        let lo = pos.saturating_sub(LOOK_BACK);
+        (lo.max(1)..pos)
+            .find(|&i| bytes[i - 1].is_ascii() && bytes[i].is_ascii())
+            .unwrap_or_else(|| self.text.ceil_char_boundary(lo))
     }
 
     /// The unit boundary after the unit starting at `pos`.
     fn next_unit(&self, pos: usize) -> usize {
-        let Some(c) = self.text[pos..].chars().next() else {
+        let rest = &self.text[pos..];
+        let Some(c) = rest.chars().next() else {
             return pos;
         };
-        if c == '\n' || c == ATOM {
-            return pos + c.len_utf8();
-        }
-        let run = &self.text[pos..self.run_end(pos)];
-        pos + graphemes(run).next().map_or(c.len_utf8(), str::len)
+        let cluster = graphemes(rest).next().unwrap_or(&rest[..c.len_utf8()]);
+        // A cluster never spans a line break or an atom.
+        let end = match c {
+            '\n' | ATOM => c.len_utf8(),
+            _ => cluster.find(['\n', ATOM]).unwrap_or(cluster.len()),
+        };
+        pos + end
     }
 
     /// The unit boundary before the unit ending at `pos`.
@@ -343,19 +355,19 @@ impl Buffer {
         if c == '\n' || c == ATOM {
             return pos - c.len_utf8();
         }
-        let run = &self.text[self.run_start(pos)..pos];
-        pos - graphemes(run).last().map_or(c.len_utf8(), str::len)
+        let cluster = graphemes(&self.text[self.anchor(pos)..pos]).last();
+        let cluster = cluster.unwrap_or(&self.text[pos - c.len_utf8()..pos]);
+        let after_break = cluster.rfind(['\n', ATOM]).map_or(0, |i| {
+            i + cluster[i..].chars().next().map_or(1, char::len_utf8)
+        });
+        pos - cluster.len() + after_break
     }
 
     /// The first unit boundary at or after `pos`.
     fn snap(&self, pos: usize) -> usize {
-        let start = self.run_start(pos);
-        let mut at = start;
-        for g in graphemes(&self.text[start..self.run_end(pos)]) {
-            if at >= pos {
-                break;
-            }
-            at += g.len();
+        let mut at = self.anchor(pos);
+        while at < pos {
+            at = self.next_unit(at);
         }
         at
     }

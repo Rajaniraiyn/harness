@@ -59,6 +59,8 @@ pub(crate) struct Editor {
     buf: Buffer,
     history: History,
     rev: Revision,
+    /// The revision at the last [`Editor::sync_query`].
+    synced: Revision,
     menu: Menu,
     open: Option<Open>,
     /// Esc closed the mention of this revision; the next draft change may open one again.
@@ -86,6 +88,7 @@ impl Editor {
             buf: Buffer::default(),
             history: History::default(),
             rev: Revision::zero(),
+            synced: Revision::zero(),
             menu: Menu::default(),
             open: None,
             dismissed: None,
@@ -225,6 +228,7 @@ impl Editor {
             Action::Interrupt if self.buf.is_empty() => Step::Done(Outcome::Interrupt),
             Action::Interrupt => {
                 self.buf = Buffer::default();
+                self.history.reset();
                 Step::Edited
             }
             Action::Eof if self.buf.is_empty() => Step::Done(Outcome::Eof),
@@ -400,7 +404,12 @@ impl Editor {
         let mut row = here.row;
         let mut target = None;
         for _ in 0..n {
-            let has_stop = |&r: &usize| stops.iter().any(|s| s.row == r);
+            // Stops are sorted by row: a row has one when the first at or past it is on it.
+            let has_stop = |&r: &usize| {
+                stops
+                    .get(stops.partition_point(|s| s.row < r))
+                    .is_some_and(|s| s.row == r)
+            };
             let next = match dir {
                 Dir::Up => (0..row).rev().find(has_stop),
                 Dir::Down => (row + 1..=stops.last()?.row).find(has_stop),
@@ -452,12 +461,22 @@ impl Editor {
     }
 
     /// Compares the mention under the cursor with the open one: when it differs, drops the
-    /// menu and reports the new query (or that there is none).
+    /// menu and reports the new query (or that there is none). A moved cursor changes the
+    /// question without touching the draft: the revision bumps then too (unless it moved
+    /// since the last call), so answers to the old question are stale.
     fn sync_query(&mut self) -> Option<Outcome> {
-        let now = self.mention();
+        let mut now = self.mention();
         if now == self.open {
+            self.synced = self.rev;
             return None;
         }
+        if self.synced == self.rev {
+            self.rev.bump();
+            if let Some(open) = &mut now {
+                open.query.rev = self.rev;
+            }
+        }
+        self.synced = self.rev;
         self.menu.close();
         self.open = now;
         Some(match &self.open {
@@ -1237,16 +1256,26 @@ mod tests {
     }
 
     #[test]
-    fn moving_the_cursor_in_a_mention_asks_again_at_the_same_revision() {
+    fn moving_the_cursor_in_a_mention_asks_again_under_a_new_revision() {
         let mut ed = Editor::new();
         type_str(&mut ed, "@abc");
         let rev = ed.rev;
         let q = query(ed.event(key(KeyCode::Left)));
-        assert_eq!(
-            (&*q.text, q.rev),
-            ("ab", rev),
-            "the query is what is before the cursor"
+        assert_eq!(&*q.text, "ab", "the query is what is before the cursor");
+        assert!(
+            q.rev > rev && q.rev == ed.rev,
+            "a new question is a new revision"
         );
+        assert!(
+            !ed.set_menu(rev, [item(1, "stale", "")]),
+            "the old answer is stale"
+        );
+        assert_eq!(
+            ed.attach(rev, file(1, "x", "x")),
+            Err(Stale),
+            "so is an attach for it"
+        );
+        let rev = ed.rev;
         assert_eq!(ed.event(key(KeyCode::Home)), Outcome::QueryClosed);
         assert_eq!(
             ed.attach(rev, file(1, "x", "x")),
@@ -1344,5 +1373,58 @@ mod tests {
             "@dir/a.rs ",
             "plain text, the attachment is gone"
         );
+    }
+
+    #[test]
+    fn ctrl_c_ends_a_history_recall() {
+        let mut ed = Editor::new();
+        ed.push_history("one");
+        ed.push_history("two");
+        ed.event(key(KeyCode::Up));
+        ed.event(ctrl('c'));
+        assert_eq!(ed.buf.text(), "");
+        ed.event(key(KeyCode::Up));
+        assert_eq!(ed.buf.text(), "two", "recall starts from the newest again");
+    }
+
+    #[test]
+    fn an_existing_space_after_an_atom_is_taken_whole() {
+        let mut ed = Editor::new();
+        ed.event(Event::Paste("x  \u{301}".into()));
+        ed.event(key(KeyCode::Left));
+        let q = query(type_str(&mut ed, "@a"));
+        ed.attach(q.rev, file(1, "a", "a")).expect("current");
+        assert_eq!(ed.buf.text(), "x \u{FFFC} \u{301}");
+        assert_eq!(
+            ed.buf.cursor(),
+            ed.buf.text().len(),
+            "after the whole cluster"
+        );
+    }
+
+    /// A huge single line must stay interactive: layout and motion are linear.
+    #[test]
+    #[cfg_attr(miri, ignore = "too slow under Miri")]
+    fn a_megabyte_line_renders_and_moves_quickly() {
+        for unit in ["abc def ", "\u{4f60}\u{597d} "] {
+            let start = std::time::Instant::now();
+            let mut ed = Editor::new();
+            ed.set_prompt("> ");
+            ed.event(Event::Paste(unit.repeat((1 << 20) / unit.len()).into()));
+            let (rows, _) = dump(&ed, 80);
+            assert!(rows.len() > 5_000);
+            for code in [KeyCode::Left, KeyCode::Up, KeyCode::End] {
+                ed.event(key(code));
+            }
+            for _ in 0..200 {
+                ed.event(Event::Key(Key::new(KeyCode::Left, Mods::ALT)));
+            }
+            ed.event(key(KeyCode::Backspace));
+            type_str(&mut ed, "x");
+            // Linear takes a second or two unoptimized and well under one optimized; a
+            // quadratic pass would take hours.
+            let limit = if cfg!(debug_assertions) { 30 } else { 2 };
+            assert!(start.elapsed().as_secs() < limit, "{:?}", start.elapsed());
+        }
     }
 }
