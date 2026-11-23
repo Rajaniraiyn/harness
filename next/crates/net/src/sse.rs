@@ -121,7 +121,7 @@ impl<S> Events<S> {
                 i += 1;
                 continue;
             }
-            let Some(p) = memchr::memchr2(b'\r', b'\n', &data[i..]) else {
+            let Some(p) = line_end(&data[i..]) else {
                 self.line_empty = false;
                 break;
             };
@@ -207,6 +207,11 @@ impl<S> Events<S> {
             retry: self.retry.take(),
         }))
     }
+}
+
+/// The offset of the first CR or LF in `data`.
+fn line_end(data: &[u8]) -> Option<usize> {
+    memchr::memchr2(b'\r', b'\n', data)
 }
 
 /// The next line of `rest` without its CR / LF / CRLF end.
@@ -692,6 +697,11 @@ mod tests {
 mod proofs {
     use super::*;
 
+    /// `line_end` without memchr's runtime CPU detection, which Kani cannot model.
+    fn line_end_model(data: &[u8]) -> Option<usize> {
+        data.iter().position(|b| matches!(b, b'\r' | b'\n'))
+    }
+
     /// Feeds `parts` through the scanner the way `poll_next` does and returns the decoded
     /// events, or the error kind that ended the stream.
     fn decode(parts: &[&[u8]], limit: usize) -> (Vec<Event>, Option<Kind>) {
@@ -717,6 +727,7 @@ mod proofs {
     /// chunk, and no event or residue ever exceeds the cap.
     #[kani::proof]
     #[kani::unwind(10)]
+    #[kani::stub(crate::sse::line_end, line_end_model)]
     fn split_input_decodes_alike() {
         let bytes: [u8; 6] = kani::any();
         let at: usize = kani::any();
