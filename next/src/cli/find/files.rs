@@ -380,7 +380,7 @@ impl Scratch {
                 return false;
             }
             let (base, mask) = (usize::from(entry.base), files.masks[id as usize]);
-            let Some(found) = precise.locate(path, base, mask) else {
+            let Some(found) = precise.locate(path, base, mask, &mut self.scorer) else {
                 return false;
             };
             let shift = bonus(id) + SCORE_OFFSET;
@@ -748,15 +748,20 @@ mod tests {
         let names: Vec<&str> = names.iter().map(String::as_str).collect();
         let f = files(&names);
         for query in ["ab", "mn", "file", "srcmain", "cratesview", "l/m"] {
-            let mut scratch = Scratch::default();
-            let at = Instant::now();
-            let n = f
-                .search(query, NonZeroUsize::new(20).unwrap(), &mut scratch)
-                .count();
+            let times: Vec<_> = (0..5)
+                .map(|_| {
+                    let mut scratch = Scratch::default();
+                    let at = Instant::now();
+                    let n = f
+                        .search(query, NonZeroUsize::new(20).unwrap(), &mut scratch)
+                        .count();
+                    assert_eq!(n, 20);
+                    at.elapsed()
+                })
+                .collect();
             eprintln!(
-                "{query:>12}: {:?} ({n} hits, {} entries)",
-                at.elapsed(),
-                f.len()
+                "{query:>12}: best {:?} of {times:?}",
+                times.iter().min().unwrap()
             );
         }
     }
