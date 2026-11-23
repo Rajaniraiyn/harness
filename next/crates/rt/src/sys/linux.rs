@@ -51,20 +51,22 @@ impl WaitReg {
             Interest::Write => EventFlags::OUT,
             Interest::ReadWrite => EventFlags::IN | EventFlags::RDHUP | EventFlags::OUT,
         } | EventFlags::ONESHOT;
-        let reg = WaitReg {
-            driver,
-            fd,
-            flags,
-            entry: Some(Entry::new(callback, None)),
-        };
-        // Disabled until the first arm; errors surface here, not as readiness.
+        let entry = Entry::new(callback, None);
+        // Disabled until the first arm; errors surface here, not as readiness. The
+        // registration object exists only once the add succeeded: a failed add (a second
+        // registration of the same fd is `EEXIST`) must not unregister the first one on drop.
         match epoll::add(
             driver.epoll(),
-            reg.source(),
-            reg.entry().data(),
+            source(fd),
+            entry.data(),
             EventFlags::ONESHOT,
         ) {
-            Ok(()) => Ok(reg),
+            Ok(()) => Ok(WaitReg {
+                driver,
+                fd,
+                flags,
+                entry: Some(entry),
+            }),
             Err(Errno::PERM) => Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "rt: epoll cannot poll this fd (a regular file? use rt::work)",
@@ -78,9 +80,7 @@ impl WaitReg {
     }
 
     fn source(&self) -> BorrowedFd<'_> {
-        // SAFETY: the fd is owned by the `Wait` next to this registration and outlives it
-        // (fields drop in order: the registration first).
-        unsafe { BorrowedFd::borrow_raw(self.fd) }
+        source(self.fd)
     }
 
     pub(crate) fn arm(&self) -> io::Result<()> {
@@ -89,6 +89,13 @@ impl WaitReg {
         epoll::modify(self.driver.epoll(), self.source(), entry.data(), self.flags)
             .map_err(Into::into)
     }
+}
+
+/// The fd a registration watches. It is owned by the `Wait` next to the registration and
+/// outlives it (fields drop in order: the registration first).
+fn source<'a>(fd: RawFd) -> BorrowedFd<'a> {
+    // SAFETY: see above: the owner keeps the fd open while the registration exists.
+    unsafe { BorrowedFd::borrow_raw(fd) }
 }
 
 impl Drop for WaitReg {

@@ -8,18 +8,24 @@ use std::{
     future::poll_fn,
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     task::Poll,
-    thread::{self, JoinHandle},
+    thread::{self, JoinHandle, ThreadId},
     time::{Duration, Instant},
 };
 
 use atomic_waker::AtomicWaker;
 
-const TICK: Duration = Duration::from_millis(20);
 const LIMIT: Duration = Duration::from_secs(30);
+
+/// Every test here shares the process's one epoll set, and whichever `block_on` thread leads
+/// runs every callback: tests that assert who leads run one at a time.
+fn serial() -> MutexGuard<'static, ()> {
+    static SERIAL: Mutex<()> = Mutex::new(());
+    SERIAL.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// A one-shot flag a future waits on and any thread (rt's or not) can set.
 #[derive(Default)]
@@ -72,24 +78,75 @@ fn await_finished(count: &AtomicUsize, n: usize, what: &str) {
     }
 }
 
+/// Which thread ran each root's probe callback: `(the root's own thread, the callback's)`.
+type Reports = Arc<Mutex<Vec<(ThreadId, ThreadId)>>>;
+
+/// Fires a timer at once and returns the thread whose `dispatch` ran its callback: the
+/// leader's. Roots use it to learn, from state and not from timing, who leads.
+async fn callback_thread() -> ThreadId {
+    let seen = Arc::new(Mutex::new(None));
+    let gate = Arc::new(Gate::default());
+    let (record, opener) = (Arc::clone(&seen), Arc::clone(&gate));
+    let timer = rt::Timer::new(rt::Qos::Interactive, move || {
+        *record.lock().expect("slot") = Some(thread::current().id());
+        opener.open();
+    })
+    .expect("timer");
+    timer.set(Instant::now());
+    gate.opened().await;
+    drop(timer);
+    let ran_on = *seen.lock().expect("slot");
+    ran_on.expect("the callback ran")
+}
+
+/// A root that probes, reports, then waits for `gate`.
+async fn probe_then_wait(reports: Reports, gate: Arc<Gate>) {
+    let ran_on = callback_thread().await;
+    reports
+        .lock()
+        .expect("reports")
+        .push((thread::current().id(), ran_on));
+    gate.opened().await;
+}
+
+/// Waits until `reports` holds `n` entries and returns the last.
+fn await_report(reports: &Reports, n: usize) -> (ThreadId, ThreadId) {
+    let deadline = Instant::now() + LIMIT;
+    loop {
+        if let Some(report) = reports.lock().expect("reports").get(n - 1) {
+            return *report;
+        }
+        assert!(Instant::now() < deadline, "report {n} never came");
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
 /// A wake from a thread rt knows nothing about reaches a follower and a leader, in both
 /// orders (so each is the one that finishes first, and the other takes over).
 #[test]
 fn foreign_wake_reaches_leader_and_follower() {
+    let _serial = serial();
     for (first, second) in [(0, 1), (1, 0)] {
         let gates = [Arc::new(Gate::default()), Arc::new(Gate::default())];
-        let finished = Arc::new(AtomicUsize::new(0));
-        // Roots start one after the other: the first leads, the second parks behind it.
-        let mut roots = Vec::new();
-        for gate in &gates {
-            let gate = Arc::clone(gate);
-            roots.push(spawn_root(async move { gate.opened().await }, &finished));
-            thread::sleep(TICK * 2);
-        }
+        let (finished, reports) = (Arc::new(AtomicUsize::new(0)), Reports::default());
+        let leader = spawn_root(
+            probe_then_wait(Arc::clone(&reports), Arc::clone(&gates[0])),
+            &finished,
+        );
+        let (led_by, ran_on) = await_report(&reports, 1);
+        assert_eq!(led_by, ran_on, "alone, a root runs its own callbacks");
+        // The leader keeps leading (its gate is shut), so the second root parks behind it
+        // and its callbacks run on the leader's thread.
+        let follower = spawn_root(
+            probe_then_wait(Arc::clone(&reports), Arc::clone(&gates[1])),
+            &finished,
+        );
+        let (follower_thread, ran_on) = await_report(&reports, 2);
+        assert_ne!(follower_thread, led_by, "two threads");
+        assert_eq!(ran_on, led_by, "a follower's callback runs on the leader");
         assert_eq!(finished.load(Ordering::SeqCst), 0, "nothing woke them yet");
         gates[first].open();
         await_finished(&finished, 1, "the first wake");
-        thread::sleep(TICK);
         assert_eq!(
             finished.load(Ordering::SeqCst),
             1,
@@ -97,9 +154,8 @@ fn foreign_wake_reaches_leader_and_follower() {
         );
         gates[second].open();
         await_finished(&finished, 2, "the second wake");
-        for root in roots {
-            root.join().expect("root");
-        }
+        leader.join().expect("leader");
+        follower.join().expect("follower");
     }
 }
 
@@ -107,35 +163,44 @@ fn foreign_wake_reaches_leader_and_follower() {
 /// pipe event only the set's driver can deliver.
 #[test]
 fn follower_takes_over_when_the_leader_returns() {
-    let finished = Arc::new(AtomicUsize::new(0));
+    let _serial = serial();
+    let (finished, reports) = (Arc::new(AtomicUsize::new(0)), Reports::default());
+    let leader_gate = Arc::new(Gate::default());
     let (reader, mut writer) = std::io::pipe().expect("pipe");
-    let leader = spawn_root(rt::sleep(TICK), &finished);
-    thread::sleep(TICK / 2);
+    let leader = spawn_root(
+        probe_then_wait(Arc::clone(&reports), Arc::clone(&leader_gate)),
+        &finished,
+    );
+    let (led_by, _) = await_report(&reports, 1);
+    let follower_reports = Arc::clone(&reports);
     let follower = spawn_root(
         async move {
+            let ran_on = callback_thread().await;
+            follower_reports
+                .lock()
+                .expect("reports")
+                .push((thread::current().id(), ran_on));
             let mut ready =
                 rt::Ready::new(reader, rt::Interest::Read, rt::Qos::Default).expect("ready");
-            let start = Instant::now();
-            // Pending through the leader's exit, then readable by a std thread's write.
-            let writing = thread::spawn(move || {
-                thread::sleep(TICK * 4);
-                std::io::Write::write_all(&mut writer, b"x").expect("write");
-                writer
-            });
             poll_fn(|cx| ready.poll_ready(cx)).await.expect("armed");
-            assert!(start.elapsed() >= TICK * 4, "readiness came from the write");
-            drop(writing.join().expect("writer"));
         },
         &finished,
     );
-    await_finished(&finished, 2, "the follower after the leader left");
+    let (_, ran_on) = await_report(&reports, 2);
+    assert_eq!(ran_on, led_by, "the follower parks behind the leader");
+    leader_gate.open();
+    await_finished(&finished, 1, "the leader returning");
     leader.join().expect("leader");
+    // Only now can the readiness exist: nobody leads, so the follower must take over.
+    std::io::Write::write_all(&mut writer, b"x").expect("write");
+    await_finished(&finished, 2, "the follower after the leader left");
     follower.join().expect("follower");
 }
 
 /// Sixteen roots, each with timers and wakes from fresh std threads, all finish.
 #[test]
 fn many_roots_with_timers_and_foreign_wakes() {
+    let _serial = serial();
     const ROOTS: usize = 16;
     const ROUNDS: usize = 25;
     let finished = Arc::new(AtomicUsize::new(0));
@@ -166,6 +231,7 @@ fn many_roots_with_timers_and_foreign_wakes() {
 /// A wake delivered during the poll itself is kept (the future wakes, then yields once).
 #[test]
 fn wake_in_poll_is_kept() {
+    let _serial = serial();
     let mut yielded = false;
     rt::block_on(poll_fn(|cx| {
         if yielded {
@@ -180,6 +246,7 @@ fn wake_in_poll_is_kept() {
 /// Nesting panics instead of deadlocking, and leaves `block_on` usable.
 #[test]
 fn nested_block_on_panics_and_recovers() {
+    let _serial = serial();
     let nested = catch_unwind(AssertUnwindSafe(|| {
         rt::block_on(async { rt::block_on(async {}) });
     }));
@@ -194,19 +261,40 @@ fn nested_block_on_panics_and_recovers() {
 /// A root that panics while it leads leaves the set to the next root.
 #[test]
 fn a_panicking_leader_hands_over() {
-    let finished = Arc::new(AtomicUsize::new(0));
-    let leader = thread::spawn(|| {
+    let _serial = serial();
+    let (finished, reports) = (Arc::new(AtomicUsize::new(0)), Reports::default());
+    let leader_gate = Arc::new(Gate::default());
+    let (reader, mut writer) = std::io::pipe().expect("pipe");
+    let (leading, gate) = (Arc::clone(&reports), Arc::clone(&leader_gate));
+    let leader = thread::spawn(move || {
         let panicked = catch_unwind(AssertUnwindSafe(|| {
-            rt::block_on(async {
-                rt::sleep(TICK * 4).await;
+            rt::block_on(async move {
+                probe_then_wait(leading, gate).await;
                 panic!("root panics while it leads");
             });
         }));
         assert!(panicked.is_err(), "the panic propagates out of block_on");
     });
-    thread::sleep(TICK);
-    let follower = spawn_root(rt::sleep(TICK * 8), &finished);
+    let (led_by, _) = await_report(&reports, 1);
+    let follower_reports = Arc::clone(&reports);
+    let follower = spawn_root(
+        async move {
+            let ran_on = callback_thread().await;
+            follower_reports
+                .lock()
+                .expect("reports")
+                .push((thread::current().id(), ran_on));
+            let mut ready =
+                rt::Ready::new(reader, rt::Interest::Read, rt::Qos::Default).expect("ready");
+            poll_fn(|cx| ready.poll_ready(cx)).await.expect("armed");
+        },
+        &finished,
+    );
+    let (_, ran_on) = await_report(&reports, 2);
+    assert_eq!(ran_on, led_by, "the follower parks behind the leader");
+    leader_gate.open();
     leader.join().expect("leader thread");
+    std::io::Write::write_all(&mut writer, b"x").expect("write");
     await_finished(&finished, 1, "the follower after a panic");
     follower.join().expect("follower");
 }
@@ -214,6 +302,7 @@ fn a_panicking_leader_hands_over() {
 /// A timer never completes early, whatever its class and coalescing window.
 #[test]
 fn timers_are_never_early() {
+    let _serial = serial();
     let classes = [
         rt::Qos::Background,
         rt::Qos::Utility,
@@ -244,6 +333,7 @@ fn timers_are_never_early() {
 /// callback never runs again, whatever the leader is doing meanwhile.
 #[test]
 fn drop_on_another_thread_fences_callbacks() {
+    let _serial = serial();
     rt::block_on(async {
         for _ in 0..200 {
             let runs = Arc::new(AtomicUsize::new(0));
@@ -272,6 +362,7 @@ fn drop_on_another_thread_fences_callbacks() {
 /// callback, are freed when the batch ends: no deadlock, no use after free.
 #[test]
 fn drop_inside_callbacks() {
+    let _serial = serial();
     let own = Arc::new(Mutex::new(None::<rt::Timer>));
     let victim = Arc::new(Mutex::new(None::<rt::Timer>));
     rt::block_on(async {
@@ -296,5 +387,35 @@ fn drop_inside_callbacks() {
             rt::sleep(Duration::from_millis(1)).await;
         }
         drop(second);
+    });
+}
+
+/// A second registration of an fd the set already holds fails (`EEXIST`) and must leave
+/// the first one alone: dropping the failed attempt unregisters nothing.
+#[test]
+fn a_failed_wait_new_keeps_the_first_registration() {
+    let _serial = serial();
+    use std::os::fd::{AsRawFd, BorrowedFd};
+
+    let (reader, mut writer) = std::io::pipe().expect("pipe");
+    let fired = Arc::new(AtomicBool::new(false));
+    let signal = Arc::clone(&fired);
+    rt::block_on(async move {
+        let first = rt::Wait::new(reader, rt::Interest::Read, rt::Qos::Default, move || {
+            signal.store(true, Ordering::Release);
+        })
+        .expect("first wait");
+        // SAFETY: `first` owns the pipe and outlives this borrow.
+        let again = unsafe { BorrowedFd::borrow_raw(first.get().as_raw_fd()) };
+        let error = rt::Wait::new(again, rt::Interest::Read, rt::Qos::Default, || {})
+            .expect_err("the fd is registered already");
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        first.arm().expect("the first registration is still there");
+        std::io::Write::write_all(&mut writer, b"x").expect("write");
+        let deadline = Instant::now() + LIMIT;
+        while !fired.load(Ordering::Acquire) {
+            assert!(Instant::now() < deadline, "the first wait never fired");
+            rt::sleep(Duration::from_millis(1)).await;
+        }
     });
 }

@@ -67,4 +67,44 @@ fn dispatch_honors_the_budget_and_reports_a_drained_set() {
     assert_eq!(driver.dispatch(one), 1);
     assert_eq!(ran.load(Ordering::SeqCst), 1);
     assert!(readable(driver), "the rest stays ready");
+
+    // Phase 3: a callback that readies another registration after the batch was fetched. A
+    // short return would claim the set drained while the second callback is still due.
+    drop(waits);
+    drop(writers);
+    let (first_reader, mut first_writer) = std::io::pipe().expect("pipe");
+    let (second_reader, second_writer) = std::io::pipe().expect("pipe");
+    let second_ran = Arc::new(AtomicU32::new(0));
+    let counted = Arc::clone(&second_ran);
+    let first = rt::Wait::new(
+        first_reader,
+        rt::Interest::Read,
+        rt::Qos::Default,
+        move || {
+            (&second_writer)
+                .write_all(b"x")
+                .expect("ready the second pipe");
+        },
+    )
+    .expect("wait");
+    let second = rt::Wait::new(
+        second_reader,
+        rt::Interest::Read,
+        rt::Qos::Default,
+        move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+        },
+    )
+    .expect("wait");
+    first.arm().expect("arm");
+    second.arm().expect("arm");
+    first_writer.write_all(b"x").expect("write");
+    let two = NonZeroU32::new(2).expect("nonzero");
+    assert_eq!(
+        driver.dispatch(two),
+        2,
+        "the chained callback ran in the same call"
+    );
+    assert_eq!(second_ran.load(Ordering::SeqCst), 1);
+    assert!(!readable(driver), "drained");
 }

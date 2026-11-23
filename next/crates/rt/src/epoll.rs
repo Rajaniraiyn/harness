@@ -27,7 +27,10 @@ use std::{
     },
 };
 
-use rustix::event::{EventfdFlags, epoll};
+use rustix::{
+    event::{EventfdFlags, epoll},
+    io::Errno,
+};
 
 /// The process's epoll set: the epoll fd, plus an eventfd that wakes a parked
 /// [`block_on`](crate::block_on) from another thread.
@@ -174,25 +177,28 @@ impl Driver {
     /// Runs due callbacks (waits, timers, curl sockets), at most `budget` of them, without
     /// blocking; returns how many ran.
     ///
-    /// A return below `budget` means the set was drained when the call looked last; a
-    /// return of `budget` may leave more ready, and the fd stays readable while any
-    /// remain. An edge-triggered host (tokio's `AsyncFd`) must therefore dispatch again
-    /// before clearing its readiness whenever the return reaches `budget`.
+    /// A return below `budget` means a last look at the set found it empty; a return of
+    /// `budget` may leave more ready, and the fd stays readable while any remain. An
+    /// edge-triggered host (tokio's `AsyncFd`) must therefore dispatch again before
+    /// clearing its readiness whenever the return reaches `budget`.
     ///
     /// Callbacks may create and drop registrations, their own included: a drop inside a
     /// callback unregisters at once and frees when the batch ends. A callback must not
-    /// call `dispatch` itself.
+    /// call `dispatch` itself. Any thread may call it; calls take turns.
     pub fn dispatch(&self, budget: NonZeroU32) -> u32 {
-        let ran = self.run(budget.get());
+        let (ran, retired) = self.run(budget.get());
         // Freed outside the lock: dropping a callback may drop registrations in turn.
-        drop(std::mem::take(&mut *self.retired()));
+        drop(retired);
         ran
     }
 
-    /// One locked pass over the ready events. The lock is held from before `epoll_wait`
-    /// until the callbacks return: that is what lets `retire` free an entry no event can
-    /// name any more.
-    fn run(&self, budget: u32) -> u32 {
+    /// One locked pass over the ready events, and the entries it retired. The lock is held
+    /// from before `epoll_wait` until the callbacks return: that is what lets `retire` free
+    /// an entry no event can name any more. The retired list is taken under that same
+    /// lock, so one pass never frees what another pass's running batch still has events
+    /// for. (A pass that unwinds leaves its list for the next one.)
+    #[expect(clippy::vec_box, reason = "see `Driver::retired`")]
+    fn run(&self, budget: u32) -> (u32, Vec<Box<Entry>>) {
         const BATCH: usize = 64;
         let _batch = self.lock();
         let _dispatching = Dispatching(DISPATCHING.replace(true));
@@ -204,21 +210,23 @@ impl Driver {
             tv_nsec: 0,
         };
         let mut ran = 0;
-        // Stale events (below) cost no budget, so only a short read proves the set empty.
+        // Stale events (see `handle`) cost no budget, and a callback may ready more events
+        // after a batch was fetched: only a probe that returns no event proves the set empty.
         while ran < budget {
             let cap = BATCH.min((budget - ran) as usize);
-            let Ok((events, _)) = epoll::wait(&self.epoll, &mut buffer[..cap], Some(&zero)) else {
-                break; // EINTR: the fd is still readable, the host calls again
+            let events = match epoll::wait(&self.epoll, &mut buffer[..cap], Some(&zero)) {
+                Ok((events, _)) => events,
+                Err(Errno::INTR) => continue,
+                Err(_) => break, // the set is unusable: nothing more to run
             };
-            let drained = events.len() < cap;
+            if events.is_empty() {
+                break;
+            }
             for event in &*events {
                 ran += u32::from(self.handle(event.data.u64()));
             }
-            if drained {
-                break;
-            }
         }
-        ran
+        (ran, std::mem::take(&mut *self.retired()))
     }
 
     /// Runs the callback one event names; whether one ran (a stale event runs none).
