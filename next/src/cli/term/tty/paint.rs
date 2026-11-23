@@ -112,8 +112,9 @@ impl Shape {
                 out.extend_from_slice(b"\x1b]133;B\x07");
                 open = false;
             }
+            let start = out.len();
             escape_into(out, text);
-            columns += width(text);
+            columns += std::str::from_utf8(&out[start..]).map_or(0, width);
         }
         if current != Style::TEXT {
             out.extend_from_slice(RESET.as_bytes());
@@ -143,6 +144,9 @@ pub(super) struct Painter {
     next: Shape,
     at: Cursor,
     prompt: bool,
+    /// A region is on screen but its rows are forgotten (after a resize): the next draw or
+    /// print erases it first.
+    stale: bool,
 }
 
 impl Painter {
@@ -155,6 +159,7 @@ impl Painter {
             next: Shape::default(),
             at: Cursor::default(),
             prompt: false,
+            stale: false,
         }
     }
 
@@ -187,6 +192,7 @@ impl Painter {
                 run = 0;
             }
         }
+        self.stale |= !self.painted.lines.is_empty();
         self.painted.clear();
         self.at = Cursor {
             row: u16::try_from(cursor_row).unwrap_or(u16::MAX),
@@ -224,10 +230,11 @@ impl Painter {
     /// Changed rows are rewritten (an erase to the row's end first when it got shorter),
     /// rows below a shorter frame are erased, new rows are appended, and the cursor ends
     /// at [`Frame::cursor`], clamped into the frame. Stages nothing when `frame` is what
-    /// is painted.
+    /// is painted. At most 65,535 rows are painted: `Term` passes a frame already clipped
+    /// to the viewport around the caret, so a taller one is ignored past that.
     pub(super) fn draw(&mut self, frame: &Frame) {
         self.next.clear();
-        for row in frame.rows() {
+        for row in frame.rows().take(usize::from(u16::MAX)) {
             let mark = match self.next.lines.last() {
                 None if self.prompt => Mark::Prompt,
                 Some(prev) if self.prompt && !prev.soft => Mark::Continuation,
@@ -245,7 +252,7 @@ impl Painter {
                 col: col.min(self.cols - 1),
             }
         };
-        let stale = old == 0 && self.at.row > 0;
+        let stale = self.stale;
         if !stale && old == new && (0..new).all(|i| !self.differs(i)) {
             self.goto(target);
             return;
@@ -285,6 +292,7 @@ impl Painter {
             self.out.extend_from_slice(b"\r\n");
         }
         self.painted.clear();
+        self.stale = false;
         self.at = Cursor::default();
         self.out.extend_from_slice(b"\x1b[0m\x1b[?25h");
     }
@@ -315,7 +323,7 @@ impl Painter {
 
     /// Whether a region is on screen (painted, or estimated after a resize).
     fn live(&self) -> bool {
-        !self.painted.lines.is_empty() || self.at.row > 0
+        !self.painted.lines.is_empty() || self.stale
     }
 
     fn differs(&self, row: usize) -> bool {
@@ -341,6 +349,7 @@ impl Painter {
         self.goto(Cursor::default());
         self.out.extend_from_slice(b"\x1b[J");
         self.painted.clear();
+        self.stale = false;
     }
 
     fn vertical(&mut self, row: u16) {
@@ -419,10 +428,13 @@ fn sgr(style: Style) -> &'static str {
 }
 
 /// Appends `text` as terminal bytes: newlines become CR LF, tabs stay, other control
-/// characters are shown as `^X` (DEL as `^?`) and C1 controls as U+FFFD.
+/// characters are shown as `^X` (DEL as `^?`) and C1 controls as U+FFFD. A CR before an LF
+/// is dropped: the CR LF the LF becomes already returns the carriage.
 fn escape_into(out: &mut Vec<u8>, text: &str) {
-    for c in text.chars() {
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
         match c {
+            '\r' if chars.peek() == Some(&'\n') => {}
             '\n' => out.extend_from_slice(b"\r\n"),
             '\t' => out.push(b'\t'),
             '\x7f' => out.extend_from_slice(b"^?"),
@@ -696,6 +708,56 @@ mod tests {
             (2, 1),
         ));
         assert!(take(&mut p).starts_with("\x1b[?2026h\x1b[?25l\x1b[2A\r\x1b[J"));
+    }
+
+    #[test]
+    fn resize_with_the_cursor_on_the_first_row_still_erases() {
+        let mut p = Painter::new(10);
+        p.draw(&prompted("hi"));
+        p.staged().clear();
+        p.resize(8);
+        p.draw(&prompted("hi"));
+        assert_eq!(
+            take(&mut p),
+            "\x1b[?2026h\x1b[?25l\r\x1b[J\x1b[0;1m> \x1b[0mhi\x1b[?25h\x1b[?2026l"
+        );
+        // Shrinking with the cursor at column 0 of a long row.
+        let mut p = Painter::new(10);
+        p.draw(&plain(&[("abcdefgh", false)], (0, 0)));
+        p.staged().clear();
+        p.resize(4);
+        p.draw(&plain(&[("abc", false)], (0, 3)));
+        assert_eq!(
+            take(&mut p),
+            "\x1b[?2026h\x1b[?25l\r\x1b[Jabc\x1b[?25h\x1b[?2026l"
+        );
+    }
+
+    #[test]
+    fn print_after_resize_erases_the_forgotten_region() {
+        let mut p = Painter::new(10);
+        p.draw(&prompted("hi"));
+        p.staged().clear();
+        p.resize(8);
+        p.print("log");
+        assert_eq!(
+            take(&mut p),
+            "\x1b[?2026h\x1b[?25l\r\x1b[Jlog\r\n\x1b[?25h\x1b[?2026l"
+        );
+    }
+
+    #[test]
+    fn escaped_controls_count_their_visible_width() {
+        let mut p = Painter::new(10);
+        p.draw(&plain(&[("a\x1b", false)], (0, 3)));
+        assert_eq!(p.painted.lines[0].width, 3);
+    }
+
+    #[test]
+    fn a_cr_before_a_lf_is_not_shown() {
+        let mut p = Painter::new(10);
+        p.print("a\r\nb\rc");
+        assert_eq!(take(&mut p), "a\r\nb^Mc\r\n");
     }
 
     #[test]
