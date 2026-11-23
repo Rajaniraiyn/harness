@@ -30,6 +30,9 @@ http = { workspace = true, optional = true }
 
 # U9a adds miniz_oxide (Winsock content decoding) behind `winsock`.
 
+[target.'cfg(target_os = "linux")'.dependencies]
+dlopen2 = { workspace = true }
+
 [target.'cfg(target_os = "android")'.dependencies]
 jni = { workspace = true }
 
