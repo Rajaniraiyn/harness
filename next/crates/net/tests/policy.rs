@@ -225,17 +225,61 @@ fn a_stalled_websocket_upgrade_times_out() {
 }
 
 #[test]
-fn a_ready_head_beats_a_zero_deadline() {
+fn a_head_at_or_after_the_deadline_loses() {
+    // The head is ready on the very first poll, but only after the instant has passed.
+    struct Late(MockTransport);
+
+    impl Transport for Late {
+        fn send(&self, request: Request) -> BoxFuture<'static, Result<Response, Error>> {
+            std::thread::sleep(20 * MS);
+            self.0.send(request)
+        }
+    }
+
+    let mock = MockTransport::new();
+    mock.push(Reply::new(204)).push(Reply::new(204));
+    let client = Client::with_transport(Config::default(), Late(mock));
+    let request = get("http://a.test/").timeouts(fast(5, None));
+    let error = rt::block_on(client.send(request)).expect_err("late");
+    assert_eq!(error.kind, Kind::Timeout(Phase::Head));
+    let request = get("http://a.test/").timeouts(fast(0, None));
+    let error = rt::block_on(client.send(request)).expect_err("zero");
+    assert_eq!(error.kind, Kind::Timeout(Phase::Head));
+}
+
+#[test]
+fn a_pending_head_that_turns_ready_late_loses() {
+    struct Gate(MockTransport, Arc<AtomicBool>);
+
+    impl Transport for Gate {
+        fn send(&self, request: Request) -> BoxFuture<'static, Result<Response, Error>> {
+            let open = Arc::clone(&self.1);
+            let mut ready = self.0.send(request);
+            Box::pin(poll_fn(move |cx| {
+                if open.load(Ordering::SeqCst) {
+                    ready.as_mut().poll(cx)
+                } else {
+                    Poll::Pending
+                }
+            }))
+        }
+    }
+
     let mock = MockTransport::new();
     mock.push(Reply::new(204));
-    let request = get("http://a.test/").timeouts(fast(0, None));
-    assert_eq!(
-        rt::block_on(client(&mock).send(request))
-            .expect("head")
-            .status
-            .get(),
-        204
-    );
+    let open = Arc::new(AtomicBool::new(false));
+    let client = Client::with_transport(Config::default(), Gate(mock, Arc::clone(&open)));
+    let request = get("http://a.test/").timeouts(fast(10, None));
+    let mut send = std::pin::pin!(client.send(request));
+    let mut cx = Context::from_waker(std::task::Waker::noop());
+    assert!(send.as_mut().poll(&mut cx).is_pending());
+    // The head is ready, the deadline passed, and the executor polls only now.
+    open.store(true, Ordering::SeqCst);
+    std::thread::sleep(30 * MS);
+    let Poll::Ready(Err(error)) = send.as_mut().poll(&mut cx) else {
+        panic!("the late head loses");
+    };
+    assert_eq!(error.kind, Kind::Timeout(Phase::Head));
 }
 
 // ---- redirects
