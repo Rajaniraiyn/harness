@@ -10,10 +10,8 @@ fn constructing_a_client_starts_no_threads() {
     let before = testkit::threads().unwrap();
     let clients: Vec<_> = (0..16)
         .map(|_| {
-            let config = Config {
-                proxy: Proxy::None,
-                ..Config::default()
-            };
+            let mut config = Config::default();
+            config.proxy = Proxy::None;
             Client::new(config).expect("WinHTTP client")
         })
         .collect();
