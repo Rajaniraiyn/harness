@@ -1,0 +1,435 @@
+//! The step reducer: one model step's deltas in, assembled content out.
+//!
+//! Pure and synchronous (no streams, no wakers), so the turn stays a thin driver and the
+//! assembly rules can be tested, model-checked and run under Miri on their own.
+
+use crate::agent::{
+    CallId, Content, Delta, Error, Message, RawJson, Role, StopReason, Text, ToolCall, Usage,
+};
+
+/// The most bytes of tool-call input fragments one step may accumulate, over all its calls.
+pub(super) const MAX_INPUT: usize = 4 << 20;
+
+/// A tool call whose input is still arriving.
+struct Partial {
+    index: u32,
+    id: CallId,
+    name: Text,
+    input: String,
+}
+
+/// What [`Step::apply`] made of one delta.
+#[derive(Debug, PartialEq)]
+pub(super) enum Applied {
+    /// A fragment of the answer to show.
+    Text(Text),
+    /// A fragment of reasoning to show.
+    Thinking(Text),
+    /// Nothing to show yet.
+    Nothing,
+    /// The step is complete.
+    Stopped(Stopped),
+}
+
+/// A complete step: the assistant content in order, then the tool calls in provider order.
+#[derive(Debug, PartialEq)]
+pub(super) struct Stopped {
+    pub(super) reason: StopReason,
+    pub(super) usage: Usage,
+    pub(super) content: Vec<Content>,
+}
+
+impl Stopped {
+    /// The step's tool calls, in provider order.
+    pub(super) fn calls(&self) -> impl Iterator<Item = &ToolCall> {
+        self.content.iter().filter_map(|c| match c {
+            Content::ToolCall(call) => Some(call),
+            _ => None,
+        })
+    }
+
+    /// The assistant message to append once the step is complete.
+    pub(super) fn into_message(self) -> Message {
+        Message {
+            role: Role::Assistant,
+            content: self.content,
+        }
+    }
+}
+
+/// The assistant message under assembly.
+///
+/// Consecutive text (or thinking) fragments merge into one block. Tool calls collect by their
+/// `index`, and are validated and appended after the other content when the step stops.
+#[derive(Debug)]
+pub(super) struct Step {
+    content: Vec<Content>,
+    text: String,
+    thinking: String,
+    signature: Option<Text>,
+    calls: Vec<Partial>,
+    /// Input fragment bytes taken so far, over all calls.
+    input: usize,
+    limit: usize,
+}
+
+impl std::fmt::Debug for Partial {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Partial")
+            .field("index", &self.index)
+            .field("id", &self.id)
+            .field("input", &self.input.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for Step {
+    fn default() -> Self {
+        Self::new(MAX_INPUT)
+    }
+}
+
+impl Step {
+    /// An empty step that accepts at most `limit` bytes of tool-call input.
+    pub(super) fn new(limit: usize) -> Self {
+        Self {
+            content: Vec::new(),
+            text: String::new(),
+            thinking: String::new(),
+            signature: None,
+            calls: Vec::new(),
+            input: 0,
+            limit,
+        }
+    }
+
+    /// Takes one delta.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Decode`] for a repeated call index or id, input for an index that never
+    /// started, input that is not one JSON value, and a stop that disagrees with the calls
+    /// (`ToolUse` needs at least one, every other reason none); [`Error::Limit`] when the
+    /// input fragments exceed the step's limit.
+    pub(super) fn apply(&mut self, delta: Delta) -> Result<Applied, Error> {
+        match delta {
+            Delta::Text(text) => {
+                self.flush_thinking();
+                self.text.push_str(&text);
+                Ok(Applied::Text(text))
+            }
+            Delta::Thinking(text) => {
+                self.flush_text();
+                self.thinking.push_str(&text);
+                Ok(Applied::Thinking(text))
+            }
+            Delta::ThinkingSignature(signature) => {
+                self.signature = Some(signature);
+                Ok(Applied::Nothing)
+            }
+            Delta::ToolCallStart { index, id, name } => {
+                if self.calls.iter().any(|c| c.index == index || c.id == id) {
+                    return Err(Error::Decode("duplicate tool call"));
+                }
+                self.calls.push(Partial {
+                    index,
+                    id,
+                    name,
+                    input: String::new(),
+                });
+                Ok(Applied::Nothing)
+            }
+            Delta::ToolCallInput { index, fragment } => {
+                self.input = self.input.saturating_add(fragment.len());
+                if self.input > self.limit {
+                    return Err(Error::Limit("tool call input"));
+                }
+                let call = self
+                    .calls
+                    .iter_mut()
+                    .find(|c| c.index == index)
+                    .ok_or(Error::Decode("input for an unknown tool call"))?;
+                call.input.push_str(&fragment);
+                Ok(Applied::Nothing)
+            }
+            Delta::Stop { reason, usage } => {
+                self.stop(&reason)?;
+                let limit = self.limit;
+                let content = std::mem::replace(self, Self::new(limit)).content;
+                Ok(Applied::Stopped(Stopped {
+                    reason,
+                    usage,
+                    content,
+                }))
+            }
+        }
+    }
+
+    fn flush_text(&mut self) {
+        if !self.text.is_empty() {
+            self.content
+                .push(Content::Text(Text::from(std::mem::take(&mut self.text))));
+        }
+    }
+
+    fn flush_thinking(&mut self) {
+        if !self.thinking.is_empty() || self.signature.is_some() {
+            self.content.push(Content::Thinking {
+                text: Text::from(std::mem::take(&mut self.thinking)),
+                signature: self.signature.take(),
+            });
+        }
+    }
+
+    /// Closes the open blocks and validates the calls into `content`.
+    fn stop(&mut self, reason: &StopReason) -> Result<(), Error> {
+        if self.calls.is_empty() == (*reason == StopReason::ToolUse) {
+            return Err(Error::Decode("stop reason disagrees with the tool calls"));
+        }
+        self.flush_thinking();
+        self.flush_text();
+        for call in std::mem::take(&mut self.calls) {
+            let input = if call.input.trim().is_empty() {
+                // A call without arguments streams no input at all.
+                RawJson::from_static("{}")
+            } else {
+                RawJson::try_from(call.input)?
+            };
+            self.content.push(Content::ToolCall(ToolCall {
+                id: call.id,
+                name: call.name,
+                input,
+            }));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn text(s: &'static str) -> Text {
+        Text::from_static(s)
+    }
+
+    fn start(index: u32, id: &'static str, name: &'static str) -> Delta {
+        Delta::ToolCallStart {
+            index,
+            id: CallId::new(id),
+            name: text(name),
+        }
+    }
+
+    fn input(index: u32, fragment: &'static str) -> Delta {
+        Delta::ToolCallInput {
+            index,
+            fragment: text(fragment),
+        }
+    }
+
+    fn stop(reason: StopReason) -> Delta {
+        Delta::Stop {
+            reason,
+            usage: Usage::default(),
+        }
+    }
+
+    /// Applies every delta; the last must stop the step.
+    fn run(step: &mut Step, deltas: Vec<Delta>) -> Result<Stopped, Error> {
+        let mut last = Applied::Nothing;
+        for delta in deltas {
+            last = step.apply(delta)?;
+        }
+        match last {
+            Applied::Stopped(stopped) => Ok(stopped),
+            _ => Err(Error::Decode("the step did not stop")),
+        }
+    }
+
+    #[test]
+    fn fragments_merge_into_one_block_each() {
+        let stopped = run(
+            &mut Step::default(),
+            vec![
+                Delta::Thinking(text("a")),
+                Delta::Thinking(text("b")),
+                Delta::ThinkingSignature(text("sig")),
+                Delta::Text(text("c")),
+                Delta::Text(text("d")),
+                stop(StopReason::EndTurn),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            stopped.content,
+            [
+                Content::Thinking {
+                    text: text("ab"),
+                    signature: Some(text("sig")),
+                },
+                Content::Text(Text::from(String::from("cd"))),
+            ]
+        );
+    }
+
+    #[test]
+    fn interleaved_calls_assemble_by_index_in_provider_order() {
+        let stopped = run(
+            &mut Step::default(),
+            vec![
+                Delta::Text(text("let me look")),
+                start(1, "b", "read"),
+                start(0, "a", "list"),
+                input(0, "{\"pa"),
+                input(1, "{\"x\":"),
+                input(0, "th\":\"/\"}"),
+                input(1, "1}"),
+                stop(StopReason::ToolUse),
+            ],
+        )
+        .unwrap();
+        let calls: Vec<_> = stopped.calls().collect();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].id, CallId::new("b"));
+        assert_eq!(calls[0].input.as_str(), "{\"x\":1}");
+        assert_eq!(calls[1].id, CallId::new("a"));
+        assert_eq!(calls[1].input.as_str(), "{\"path\":\"/\"}");
+        assert!(matches!(stopped.content[0], Content::Text(_)));
+    }
+
+    #[test]
+    fn a_call_without_input_gets_an_empty_object() {
+        let stopped = run(
+            &mut Step::default(),
+            vec![start(0, "a", "now"), stop(StopReason::ToolUse)],
+        )
+        .unwrap();
+        assert_eq!(stopped.calls().next().unwrap().input.as_str(), "{}");
+    }
+
+    #[test]
+    fn duplicate_ids_and_indexes_are_errors() {
+        let mut step = Step::default();
+        step.apply(start(0, "a", "t")).unwrap();
+        assert_eq!(
+            step.apply(start(1, "a", "t")),
+            Err(Error::Decode("duplicate tool call"))
+        );
+        assert_eq!(
+            step.apply(start(0, "b", "t")),
+            Err(Error::Decode("duplicate tool call"))
+        );
+    }
+
+    #[test]
+    fn input_for_an_unknown_index_is_an_error() {
+        assert_eq!(
+            Step::default().apply(input(3, "{}")),
+            Err(Error::Decode("input for an unknown tool call"))
+        );
+    }
+
+    #[test]
+    fn invalid_input_fails_at_the_stop_only() {
+        let mut step = Step::default();
+        step.apply(start(0, "a", "t")).unwrap();
+        assert_eq!(step.apply(input(0, "{\"a\":")).unwrap(), Applied::Nothing);
+        assert_eq!(
+            step.apply(stop(StopReason::ToolUse)),
+            Err(Error::Decode("invalid json"))
+        );
+    }
+
+    #[test]
+    fn the_fragment_total_is_capped_over_all_calls() {
+        let mut step = Step::new(4);
+        step.apply(start(0, "a", "t")).unwrap();
+        step.apply(start(1, "b", "t")).unwrap();
+        step.apply(input(0, "\"ab\"")).unwrap();
+        assert_eq!(
+            step.apply(input(1, "1")),
+            Err(Error::Limit("tool call input"))
+        );
+    }
+
+    #[test]
+    fn stop_reason_must_agree_with_the_calls() {
+        assert_eq!(
+            run(&mut Step::default(), vec![stop(StopReason::ToolUse)]),
+            Err(Error::Decode("stop reason disagrees with the tool calls"))
+        );
+        assert_eq!(
+            run(
+                &mut Step::default(),
+                vec![start(0, "a", "t"), stop(StopReason::EndTurn)]
+            ),
+            Err(Error::Decode("stop reason disagrees with the tool calls"))
+        );
+    }
+
+    #[test]
+    fn a_stopped_step_starts_over() {
+        let mut step = Step::default();
+        run(
+            &mut step,
+            vec![start(0, "a", "t"), stop(StopReason::ToolUse)],
+        )
+        .unwrap();
+        step.apply(start(0, "a", "t")).unwrap();
+    }
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// Fragments of one call, however they are cut, concatenate in order without loss.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn fragments_assemble_by_index_without_loss() {
+        let cut: usize = kani::any();
+        kani::assume(cut <= 3);
+        let whole = "[1,2]";
+        let (head, tail) = whole.split_at(cut);
+        let mut step = Step::default();
+        let id = CallId::new("a");
+        assert!(
+            step.apply(Delta::ToolCallStart {
+                index: 7,
+                id,
+                name: Text::from_static("t"),
+            })
+            .is_ok()
+        );
+        let mut feed = |fragment: &str| {
+            let fragment = Delta::ToolCallInput {
+                index: 7,
+                fragment: Text::from(String::from(fragment)),
+            };
+            assert!(step.apply(fragment).is_ok());
+        };
+        feed(head);
+        feed(tail);
+        assert_eq!(step.calls[0].input, whole);
+        assert_eq!(step.input, whole.len());
+    }
+
+    /// A second start with a taken id or index is rejected, whatever the other half is.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn duplicates_are_rejected() {
+        let (first, second): (u32, u32) = (kani::any(), kani::any());
+        let same_id: bool = kani::any();
+        let mut step = Step::default();
+        let start = |index, id: &'static str| Delta::ToolCallStart {
+            index,
+            id: CallId::new(id),
+            name: Text::from_static("t"),
+        };
+        assert!(step.apply(start(first, "a")).is_ok());
+        let id = if same_id { "a" } else { "b" };
+        let again = step.apply(start(second, id));
+        assert_eq!(again.is_err(), same_id || first == second);
+    }
+}
