@@ -14,7 +14,6 @@ const RECENT_FOR: Duration = Duration::from_secs(5);
 const RECENT_MAX: usize = 32;
 const BOOST_MAX: usize = 32;
 const BONUS_BOOST: i32 = 48;
-const RESCORE_PER_HIT: usize = 8;
 // At most 4096 raw bytes, each expanding up to three display bytes.
 // Each display byte can cost at most three points.
 const SCORE_OFFSET: i32 = 3 * 3 * git::MAX_PATH as i32;
@@ -84,7 +83,6 @@ pub(crate) struct Scratch {
     generation: Weak<()>,
     last: String,
     matched: Vec<u32>,
-    pool: Vec<Rank>,
     top: Vec<Rank>,
     recent: Vec<Recent>,
     scorer: score::Scratch,
@@ -372,58 +370,44 @@ impl Scratch {
         let narrow = !self.last.is_empty()
             && query.starts_with(&self.last)
             && (under.is_some() || !self.last.ends_with('/'));
-        let screen = score::Query::screen(query);
-        self.pool.clear();
-        let wide = limit.saturating_mul(RESCORE_PER_HIT);
-        let mut screen_match = |id: u32| {
+        // Every match is ranked by its exact score. A cheap admissible upper
+        // bound (`Found::upper`) only decides whether the exact scoring can be
+        // skipped, so it never changes the result.
+        let mut visit = |id: u32| {
             let entry = files.entries[id as usize];
             let path = entry.path(&files.paths);
             if under.is_some_and(|prefix| !path.starts_with(prefix)) {
                 return false;
             }
-            let Some(value) = screen.score(
-                path,
-                usize::from(entry.base),
-                files.masks[id as usize],
-                &mut self.scorer,
-                None,
-            ) else {
+            let (base, mask) = (usize::from(entry.base), files.masks[id as usize]);
+            let Some(found) = precise.locate(path, base, mask) else {
                 return false;
             };
-            keep(
-                &mut self.pool,
+            let shift = bonus(id) + SCORE_OFFSET;
+            // A candidate whose best possible score would not be kept cannot
+            // be kept by its exact score either: skip the DP.
+            if slot(
+                &self.top,
                 &files.entries,
-                (value + bonus(id), id),
-                wide,
-            );
+                (found.upper() + shift, id),
+                limit,
+            )
+            .is_some()
+            {
+                let value = precise.place(path, found, &mut self.scorer, None);
+                keep(&mut self.top, &files.entries, (value + shift, id), limit);
+            }
             true
         };
         if narrow {
-            self.matched.retain(|&id| screen_match(id));
+            self.matched.retain(|&id| visit(id));
         } else {
             self.matched.clear();
-            for_each_mask_match(&files.masks, screen.mask(), &mut |id| {
-                if screen_match(id) {
+            for_each_mask_match(&files.masks, precise.mask(), &mut |id| {
+                if visit(id) {
                     self.matched.push(id);
                 }
             });
-        }
-        for &(_, id) in &self.pool {
-            let entry = files.entries[id as usize];
-            if let Some(value) = precise.score(
-                entry.path(&files.paths),
-                usize::from(entry.base),
-                files.masks[id as usize],
-                &mut self.scorer,
-                None,
-            ) {
-                keep(
-                    &mut self.top,
-                    &files.entries,
-                    (value + bonus(id) + SCORE_OFFSET, id),
-                    limit,
-                );
-            }
         }
         self.last.clear();
         self.last.push_str(query);
@@ -456,10 +440,17 @@ impl Files {
     }
 }
 
-fn keep(top: &mut Vec<Rank>, entries: &[Candidate], new: Rank, limit: usize) {
+/// Where `new` would be inserted into the ranking, or `None` when it would
+/// not be kept. Monotone in the score: if a score is refused, so is every
+/// lower one.
+fn slot(top: &[Rank], entries: &[Candidate], new: Rank, limit: usize) -> Option<usize> {
     let key = |(score, id): Rank| (Reverse(score), entries[id as usize].len, id);
     let at = top.partition_point(|&rank| key(rank) < key(new));
-    if at < limit {
+    (at < limit).then_some(at)
+}
+
+fn keep(top: &mut Vec<Rank>, entries: &[Candidate], new: Rank, limit: usize) {
+    if let Some(at) = slot(top, entries, new, limit) {
         if top.len() == limit {
             top.pop();
         }
@@ -478,8 +469,10 @@ fn for_each_mask_match(masks: &[u32], query: u32, visit: &mut impl FnMut(u32)) {
 #[cfg(test)]
 mod tests {
     use super::super::git::tests::test_index;
-    use super::{Files, RECENT_FOR, RECENT_MAX, Scratch, for_each_mask_match};
-    use std::{num::NonZeroUsize, time::Instant};
+    use super::{Files, RECENT_FOR, RECENT_MAX, Scratch, for_each_mask_match, score};
+    use std::{cmp::Reverse, num::NonZeroUsize, time::Instant};
+
+    const ALPHABET: &[u8] = b"aabbc_-./AB1";
 
     fn files(paths: &[&str]) -> Files {
         let mut paths = paths.to_vec();
@@ -634,6 +627,140 @@ mod tests {
         );
         assert_eq!(hits[0], "src/", "folder itself ranks first: {hits:?}");
     }
+    /// The best `limit` candidates by exact score alone, each scored from
+    /// scratch: ties by shorter path, then raw order, as the ranking does.
+    fn brute_force(files: &Files, query: &str, limit: usize) -> Vec<String> {
+        let precise = score::Query::new(query);
+        let mut scorer = score::Scratch::default();
+        let mut all: Vec<_> = (0..files.entries.len())
+            .filter_map(|id| {
+                let entry = files.entries[id];
+                let path = entry.path(&files.paths);
+                if query.ends_with('/') && !path.starts_with(query) {
+                    return None;
+                }
+                let value = precise.score(
+                    path,
+                    usize::from(entry.base),
+                    files.masks[id],
+                    &mut scorer,
+                    None,
+                )?;
+                Some((Reverse(value), entry.len, id, path))
+            })
+            .collect();
+        all.sort_unstable();
+        all.into_iter()
+            .take(limit)
+            .map(|(.., path)| path.to_owned())
+            .collect()
+    }
+
+    fn top(files: &Files, query: &str, limit: usize) -> Vec<String> {
+        let limit = NonZeroUsize::new(limit).unwrap();
+        files
+            .search(query, limit, &mut Scratch::default())
+            .map(|hit| hit.entry.path.to_owned())
+            .collect()
+    }
+
+    /// The greedy first match of `za________b_ab.txt` has a gap; its later
+    /// `_ab` placement beats every `zabN.txt`, so a screen that ranks by the
+    /// greedy window alone never rescored it.
+    #[test]
+    fn the_best_exact_match_survives_truncation() {
+        let mut names: Vec<String> = (0..8).map(|n| format!("zab{n}.txt")).collect();
+        names.push("za________b_ab.txt".to_owned());
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let f = files(&names);
+        assert_eq!(top(&f, "ab", 1), brute_force(&f, "ab", 1));
+        assert_eq!(top(&f, "ab", 1), ["za________b_ab.txt"]);
+    }
+
+    /// Whatever the names and query, the ranking is the exact one: top-K of
+    /// every candidate scored exactly, including after typing the query out
+    /// (narrowing) and with a limit that truncates.
+    #[test]
+    fn ranking_equals_the_exact_top_k_on_random_names() {
+        let mut seed = 0x1234_5678_9abc_def1_u64;
+        let mut next = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as usize % n
+        };
+        let rounds = if cfg!(miri) { 2 } else { 60 };
+        for _ in 0..rounds {
+            let names: Vec<String> = (0..if cfg!(miri) { 20 } else { 300 })
+                .map(|_| {
+                    let len = 1 + next(24);
+                    (0..len)
+                        .map(|_| char::from(ALPHABET[next(ALPHABET.len())]))
+                        .collect::<String>()
+                        .trim_matches('/')
+                        .replace("//", "/")
+                })
+                .filter(|n| n.split('/').all(|c| !matches!(c, "" | "." | "..")))
+                .collect();
+            let mut names: Vec<&str> = names.iter().map(String::as_str).collect();
+            names.sort_unstable();
+            names.dedup();
+            let f = files(&names);
+            let mut scratch = Scratch::default();
+            for _ in 0..4 {
+                let query: String = (0..=next(2))
+                    .map(|_| char::from(ALPHABET[next(ALPHABET.len())]))
+                    .collect();
+                let limit = 1 + next(6);
+                for end in query.char_indices().map(|(i, c)| i + c.len_utf8()) {
+                    let q = &query[..end];
+                    let got: Vec<String> = f
+                        .search(q, NonZeroUsize::new(limit).unwrap(), &mut scratch)
+                        .map(|hit| hit.entry.path.to_owned())
+                        .collect();
+                    assert_eq!(got, brute_force(&f, q, limit), "{q:?} limit {limit}");
+                }
+            }
+        }
+    }
+
+    /// Search time over a large synthetic index. Run with
+    /// `cargo test --release -- --ignored --nocapture search_time`.
+    #[test]
+    #[ignore = "timing measurement"]
+    fn search_time_on_a_large_index() {
+        const DIRS: [&str; 8] = [
+            "src", "crates", "tests", "docs", "lib", "app", "util", "core",
+        ];
+        let mut names: Vec<String> = (0..120_000)
+            .map(|i| {
+                format!(
+                    "{}/{}{}/{}/file_{i}_{}.rs",
+                    DIRS[i % 8],
+                    DIRS[i / 8 % 8],
+                    i % 50,
+                    DIRS[i / 64 % 8],
+                    ["main", "mod", "lib", "view", "paint"][i % 5],
+                )
+            })
+            .collect();
+        names.sort_unstable();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let f = files(&names);
+        for query in ["ab", "mn", "file", "srcmain", "cratesview", "l/m"] {
+            let mut scratch = Scratch::default();
+            let at = Instant::now();
+            let n = f
+                .search(query, NonZeroUsize::new(20).unwrap(), &mut scratch)
+                .count();
+            eprintln!(
+                "{query:>12}: {:?} ({n} hits, {} entries)",
+                at.elapsed(),
+                f.len()
+            );
+        }
+    }
+
     #[test]
     fn boosts_update_cached_rankings_and_promote_most_recent() {
         let files = files(&["a/notes.md", "b/notes.md", "c/notes.md"]);
