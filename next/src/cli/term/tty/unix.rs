@@ -35,7 +35,7 @@ use std::{
 };
 
 use libc::c_int;
-use rt::{Interest, Qos, Ready, Sleep};
+use harness::rt::{Interest, Qos, Ready, Sleep};
 use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},
     fs::{OFlags, fcntl_getfl, fcntl_setfl},

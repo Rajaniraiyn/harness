@@ -156,7 +156,7 @@ pub(super) fn decode(input: &[u8], hash_len: usize) -> Result<Vec<u8>, Error> {
             name
         };
         if !is_safe(checked) {
-            return Err(Error::Corrupt("unsafe index path"));
+            return Err(Error::Corrupt("forbidden index path"));
         }
         if skip || kind == MODE_DIR || kind == MODE_GITLINK || name.len() > MAX_PATH {
             continue;
@@ -302,7 +302,7 @@ pub(super) mod tests {
         ];
         for path in unsafe_paths {
             for mode in [0o100_644, MODE_GITLINK, 0o120_000] {
-                let corrupt = Err(Error::Corrupt("unsafe index path"));
+                let corrupt = Err(Error::Corrupt("forbidden index path"));
                 assert_eq!(
                     one(path, mode),
                     corrupt,

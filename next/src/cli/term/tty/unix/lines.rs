@@ -9,7 +9,7 @@ use std::{
     task::{Context, Poll, ready},
 };
 
-use rt::{Interest, Qos, Ready, Work};
+use harness::rt::{Interest, Qos, Ready, Work};
 use rustix::{io::Errno, stdio::stdin};
 
 /// What one `rt::work` read returns.

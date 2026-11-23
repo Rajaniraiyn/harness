@@ -14,7 +14,7 @@ nocr() { tr -d '\r'; }
 META=$(cargo metadata --format-version 1 --no-deps | nocr)
 
 # The library side: the SDK root and its modules, plus the internal packages.
-LIB=(src/lib.rs src/agent src/proc.rs crates/rt/src crates/net/src)
+LIB=(src/lib.rs src/agent src/proc crates/rt/src crates/net/src)
 # The CLI side: the binary root and its own modules.
 CLI=(src/main.rs src/cli)
 
@@ -91,7 +91,7 @@ check_threads() {
 # §B.2: block_on is the CLI's executor; no library calls it (rt defines it).
 check_block_on() {
   report "no block_on call in the library (SPEC §B.2)" \
-    "$(scan 'block_on[(]' src/lib.rs src/agent src/proc.rs crates/net/src)"
+    "$(scan 'block_on[(]' src/lib.rs src/agent src/proc crates/net/src)"
 }
 
 # §C: the custom traits are exactly Transport, Provider, Tool (plus rt's sealed WaitObject).
@@ -105,7 +105,7 @@ check_traits() {
 # Informational (Phase 0, SPEC §10.2): the todo!() bodies left per area. Never fails.
 census() {
   local area
-  for area in crates/rt/src crates/net/src src/agent src/proc.rs src/cli/term src/cli/find; do
+  for area in crates/rt/src crates/net/src src/agent src/proc src/cli/term src/cli/find; do
     echo "info: todo!() in $area: $(grep -rF 'todo!(' "$area" | wc -l)"
   done
 }
