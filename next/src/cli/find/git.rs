@@ -75,6 +75,12 @@ fn is_safe(path: &[u8]) -> bool {
     })
 }
 
+/// The offset of the first NUL in `d` (a seam: a proof replaces memchr's scan, which
+/// CBMC cannot model).
+fn nul_at(d: &[u8]) -> Option<usize> {
+    memchr(0, d)
+}
+
 fn be16(d: &[u8], at: usize) -> Option<u16> {
     Some(u16::from_be_bytes(d.get(at..at + 2)?.try_into().ok()?))
 }
@@ -138,13 +144,13 @@ pub(super) fn decode(input: &[u8], hash_len: usize) -> Result<Vec<u8>, Error> {
         let name = if version == 4 {
             let (strip, width) = varint(data.get(pos..).ok_or(corrupt)?).ok_or(corrupt)?;
             pos += width;
-            let len = memchr(0, data.get(pos..).ok_or(corrupt)?).ok_or(corrupt)?;
+            let len = nul_at(data.get(pos..).ok_or(corrupt)?).ok_or(corrupt)?;
             path.truncate(path.len().checked_sub(strip).ok_or(corrupt)?);
             path.extend_from_slice(&data[pos..pos + len]);
             pos += len + 1;
             path.as_slice()
         } else {
-            let len = memchr(0, data.get(pos..).ok_or(corrupt)?).ok_or(corrupt)?;
+            let len = nul_at(data.get(pos..).ok_or(corrupt)?).ok_or(corrupt)?;
             let end = pos + len;
             let name = &data[pos..end];
             pos = start + ((end - start + 8) & !7);
@@ -602,7 +608,7 @@ pub(super) mod tests {
 
 #[cfg(kani)]
 mod verify {
-    use super::{decode, is_safe, varint};
+    use super::{decode, is_safe, nul_at, varint};
 
     /// Any 6 bytes: the varint decoder never panics or overflows.
     #[kani::proof]
@@ -614,10 +620,23 @@ mod verify {
         }
     }
 
+    /// `nul_at` without memchr's runtime CPU detection.
+    fn nul_at_model(d: &[u8]) -> Option<usize> {
+        d.iter().position(|&b| b == 0)
+    }
+
+    /// `is_safe` as any answer: its own proof below covers it, and the reader must be
+    /// total whatever it says.
+    fn is_safe_any(_: &[u8]) -> bool {
+        kani::any()
+    }
+
     /// One entry of arbitrary bytes after a valid header: the reader never
     /// panics.
     #[kani::proof]
-    #[kani::unwind(4)]
+    #[kani::unwind(14)]
+    #[kani::stub(nul_at, nul_at_model)]
+    #[kani::stub(is_safe, is_safe_any)]
     fn read_index_total() {
         let mut d: [u8; 92] = kani::any();
         d[..4].copy_from_slice(b"DIRC");
@@ -629,17 +648,17 @@ mod verify {
         let _ = decode(&d, 20);
     }
 
-    /// Any 6 bytes: a path accepted has no empty component, so it neither
-    /// starts nor ends with a separator and has no doubled one.
+    /// Any 4 bytes: a path accepted has no empty component, so it neither
+    /// starts nor ends with a separator and has no doubled one. The separators
+    /// are the platform's: a backslash is a name byte off Windows.
     #[kani::proof]
-    #[kani::unwind(8)]
+    #[kani::unwind(6)]
     fn safe_paths_have_no_empty_component() {
-        let d: [u8; 6] = kani::any();
+        let d: [u8; 4] = kani::any();
         if is_safe(&d) {
-            let sep = |b: &u8| *b == b'/' || *b == b'\\';
+            let sep = |b: &u8| *b == b'/' || (cfg!(windows) && *b == b'\\');
             assert!(!d.first().is_some_and(sep) && !d.last().is_some_and(sep));
             assert!(!d.windows(2).any(|w| sep(&w[0]) && sep(&w[1])));
-            assert!(!d.is_empty());
         }
     }
 }

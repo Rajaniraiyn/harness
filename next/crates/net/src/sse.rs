@@ -121,7 +121,7 @@ impl<S> Events<S> {
                 i += 1;
                 continue;
             }
-            let Some(p) = memchr::memchr2(b'\r', b'\n', &data[i..]) else {
+            let Some(p) = line_end(&data[i..]) else {
                 self.line_empty = false;
                 break;
             };
@@ -207,6 +207,11 @@ impl<S> Events<S> {
             retry: self.retry.take(),
         }))
     }
+}
+
+/// The offset of the first CR or LF in `data`.
+fn line_end(data: &[u8]) -> Option<usize> {
+    memchr::memchr2(b'\r', b'\n', data)
 }
 
 /// The next line of `rest` without its CR / LF / CRLF end.
@@ -437,8 +442,11 @@ mod tests {
 
     #[test]
     fn fixture_split_in_three_everywhere() {
-        for j in 1..FIXTURE.len() {
-            for k in j + 1..FIXTURE.len() {
+        // Miri interprets ~4,000 decodes for half an hour; a stride keeps every code path
+        // (cuts inside CRLF, fields and values) at a fraction of the cases.
+        let step = if cfg!(miri) { 5 } else { 1 };
+        for j in (1..FIXTURE.len()).step_by(step) {
+            for k in (j + 1..FIXTURE.len()).step_by(step) {
                 let got = ok(&[&FIXTURE[..j], &FIXTURE[j..k], &FIXTURE[k..]]);
                 assert_eq!(got, expected(), "splits at {j}, {k}");
             }
@@ -685,5 +693,52 @@ mod tests {
             let err = events(response(bad)).expect_err("not an event stream");
             assert_eq!(err.kind, Kind::Protocol);
         }
+    }
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// `line_end` without memchr's runtime CPU detection, which Kani cannot model.
+    fn line_end_model(data: &[u8]) -> Option<usize> {
+        data.iter().position(|b| matches!(b, b'\r' | b'\n'))
+    }
+
+    /// Feeds `parts` through the scanner the way `poll_next` does and returns the decoded
+    /// events, or the error kind that ended the stream.
+    fn decode(parts: &[&[u8]], limit: usize) -> (Vec<Event>, Option<Kind>) {
+        let mut events = Events::with_limit((), NonZeroUsize::new(limit).unwrap());
+        let mut out = Vec::new();
+        for part in parts {
+            events.chunk = Bytes::copy_from_slice(part);
+            while !events.chunk.is_empty() {
+                match events.take_block() {
+                    Err(e) => return (out, Some(e.kind)),
+                    Ok(None) => assert!(events.residue.len() <= limit, "residue over the cap"),
+                    Ok(Some(block)) => match events.dispatch(block) {
+                        Err(e) => return (out, Some(e.kind)),
+                        Ok(event) => out.extend(event),
+                    },
+                }
+            }
+        }
+        (out, None)
+    }
+
+    /// Any 4 bytes cut at any point decode to the same events (or the same error) as one
+    /// chunk, and no event or residue ever exceeds the cap.
+    #[kani::proof]
+    #[kani::unwind(8)]
+    #[kani::stub(crate::sse::line_end, line_end_model)]
+    fn split_input_decodes_alike() {
+        let bytes: [u8; 4] = kani::any();
+        let at: usize = kani::any();
+        kani::assume(at <= bytes.len());
+        let limit: usize = kani::any();
+        kani::assume((1..=5).contains(&limit));
+        let whole = decode(&[&bytes], limit);
+        let split = decode(&[&bytes[..at], &bytes[at..]], limit);
+        assert_eq!(whole, split);
     }
 }

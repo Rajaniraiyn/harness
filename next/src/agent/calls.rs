@@ -280,14 +280,21 @@ mod proofs {
 
     /// However a call is resolved, it ends with at most one result: the first one.
     #[kani::proof]
+    #[kani::unwind(4)]
     fn at_most_one_result_per_call() {
         let mut slot: Slot<()> = if kani::any() {
             Slot::Approval
         } else {
             Slot::Running(())
         };
-        let first = result("a", "one");
-        let second = result("a", "two");
+        let result = |output: &'static str| ToolResult {
+            id: CallId::new("a"),
+            output: Text::from_static(output),
+            is_error: false,
+            truncated: false,
+        };
+        let first = result("one");
+        let second = result("two");
         assert!(slot.resolve(first.clone()).is_some());
         assert!(slot.resolve(second).is_none());
         assert!(matches!(slot, Slot::Done(r) if r == first));

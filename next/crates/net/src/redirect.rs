@@ -28,15 +28,20 @@ pub(crate) fn next(max: u8, hops: u8, method: Method, from: &Url, response: &Res
     let Some(to) = (response.headers.get("location")).and_then(|l| from.join(l.trim()).ok()) else {
         return Next::Return;
     };
-    let get = match status {
-        301 | 302 => method == Method::Post,
-        303 => !matches!(method, Method::Get | Method::Head),
-        _ => false,
-    };
+    let get = rewrites_to_get(status, method);
     if hops >= max {
         Next::TooMany
     } else {
         Next::Follow { to, get }
+    }
+}
+
+/// Whether a redirect with `status` turns a `method` request into a body-less `GET`.
+const fn rewrites_to_get(status: u16, method: Method) -> bool {
+    match status {
+        301 | 302 => matches!(method, Method::Post),
+        303 => !matches!(method, Method::Get | Method::Head),
+        _ => false,
     }
 }
 
@@ -114,5 +119,65 @@ mod tests {
         assert!(matches!(go(Some("ftp://a.com/")), Next::Return));
         assert!(matches!(go(Some("")), Next::Follow { .. }));
         assert!(matches!(go(Some("http://[bad")), Next::Return));
+    }
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+    use crate::Headers;
+
+    fn any_method() -> Method {
+        match kani::any::<u8>() % 6 {
+            0 => Method::Get,
+            1 => Method::Head,
+            2 => Method::Post,
+            3 => Method::Put,
+            4 => Method::Patch,
+            _ => Method::Delete,
+        }
+    }
+
+    /// Any status and method: 301 and 302 rewrite only `POST`, 303 everything but `GET` and
+    /// `HEAD`, and 307, 308 and every other status keep the method.
+    #[kani::proof]
+    fn method_rewrite_follows_rfc_9110() {
+        let status: u16 = kani::any();
+        let method = any_method();
+        let get = rewrites_to_get(status, method);
+        match status {
+            301 | 302 => assert_eq!(get, method == Method::Post),
+            303 => assert_eq!(get, !matches!(method, Method::Get | Method::Head)),
+            _ => assert!(!get),
+        }
+    }
+
+    /// Two fields, each named from a credential, a plain name and a name the other may
+    /// share, each value sensitive or not: a hop to another origin keeps exactly the
+    /// fields that are neither a credential nor share a name with a sensitive value.
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn cross_origin_strips_credentials() {
+        let name = || match kani::any::<u8>() % 3 {
+            0 => "cookie",
+            1 => "x-c",
+            _ => "accept",
+        };
+        let fields: [(&str, bool); 2] = [(name(), kani::any()), (name(), kani::any())];
+        let mut headers = Headers::new();
+        for (name, sensitive) in fields {
+            if sensitive {
+                headers.insert_sensitive(name, "v").unwrap();
+            } else {
+                headers.append(name, "v").unwrap();
+            }
+        }
+        headers.strip_credentials();
+        let kept = |n: &str| n != "cookie" && !fields.iter().any(|&(f, s)| s && f == n);
+        let expected = fields.iter().filter(|&&(n, _)| kept(n)).count();
+        assert_eq!(headers.iter().len(), expected);
+        for (name, _) in headers.iter() {
+            assert!(kept(name));
+        }
     }
 }
