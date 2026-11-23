@@ -442,10 +442,9 @@ async fn serve_h2_stream(
             Payload::Fixed(body) | Payload::Close(body) | Payload::Mismatch { body, .. } => {
                 send_h2_data(&mut send, body).await?;
             }
-            Payload::Chunks(mut body) => {
-                while !body.is_empty() {
-                    let chunk = body.split_to(body.len().min(4096));
-                    send_h2_data(&mut send, chunk).await?;
+            Payload::Pattern { n, .. } => {
+                for piece in Pieces::new(n) {
+                    send_h2_data(&mut send, piece).await?;
                 }
             }
             Payload::Events(events) => {
@@ -714,10 +713,19 @@ struct Reply<'a> {
 enum Payload {
     Fixed(Bytes),
     Close(Bytes),
-    Chunks(Bytes),
+    /// `n` bytes of the pattern, made piece by piece as they are written (the server never
+    /// holds the response, so a process-wide memory measure sees only the client's queue);
+    /// `chunked` streams them without a `Content-Length`.
+    Pattern {
+        n: usize,
+        chunked: bool,
+    },
     Events(Events),
     Stall,
-    Mismatch { declared: usize, body: Bytes },
+    Mismatch {
+        declared: usize,
+        body: Bytes,
+    },
 }
 
 impl<'a> Reply<'a> {
@@ -726,7 +734,8 @@ impl<'a> Reply<'a> {
             Payload::Fixed(body) | Payload::Close(body) => Some(body.len()),
             Payload::Mismatch { declared, .. } => Some(*declared),
             Payload::Stall => Some(10),
-            Payload::Chunks(_) | Payload::Events(_) => None,
+            Payload::Pattern { n, chunked: false } => Some(*n),
+            Payload::Pattern { chunked: true, .. } | Payload::Events(_) => None,
         };
         let mut reply = Self {
             status,
@@ -776,11 +785,9 @@ fn route<'a>(h: &'a Head, server: &Server, origin: Origin) -> Route<'a> {
     let reply = match h.path() {
         "/small" => text(Payload::Fixed(Bytes::from_static(b"hello, world\n"))),
         "/bytes" => {
-            let body = pattern(h.num("n", 1024));
-            let payload = if h.num("chunked", 0) == 0 {
-                Payload::Fixed(body)
-            } else {
-                Payload::Chunks(body)
+            let payload = Payload::Pattern {
+                n: h.num("n", 1024),
+                chunked: h.num("chunked", 0) != 0,
             };
             Reply::new(200, payload).header("Content-Type", "application/octet-stream")
         }
@@ -811,6 +818,34 @@ fn route<'a>(h: &'a Head, server: &Server, origin: Origin) -> Route<'a> {
     Route::Reply(reply)
 }
 
+/// The pattern of `n` bytes in pieces of at most 4 KiB, made as they are asked for.
+struct Pieces {
+    at: usize,
+    end: usize,
+}
+
+impl Pieces {
+    fn new(n: usize) -> Self {
+        Self { at: 0, end: n }
+    }
+}
+
+impl Iterator for Pieces {
+    type Item = Bytes;
+
+    fn next(&mut self) -> Option<Bytes> {
+        let len = (self.end - self.at).min(4096);
+        if len == 0 {
+            return None;
+        }
+        let piece = (self.at..self.at + len)
+            .map(|i| (i % 251) as u8)
+            .collect::<Vec<_>>();
+        self.at += len;
+        Some(Bytes::from(piece))
+    }
+}
+
 /// The deterministic body pattern: byte `i` is `i % 251`.
 fn pattern(n: usize) -> Bytes {
     Bytes::from((0..251u8).cycle().take(n).collect::<Vec<_>>())
@@ -823,7 +858,10 @@ impl<S: Read + Write> Conn<S> {
             .iter()
             .map(|(k, v)| (*k, v.as_ref()))
             .collect();
-        if matches!(reply.payload, Payload::Chunks(_) | Payload::Events(_)) {
+        if matches!(
+            reply.payload,
+            Payload::Pattern { chunked: true, .. } | Payload::Events(_)
+        ) {
             headers.push(("Transfer-Encoding", "chunked"));
         }
         self.close |= matches!(reply.payload, Payload::Close(_) | Payload::Mismatch { .. });
@@ -833,11 +871,19 @@ impl<S: Read + Write> Conn<S> {
                 self.out().write_all(&body)?;
                 self.out().flush()
             }
-            Payload::Chunks(body) => {
-                for chunk in body.chunks(4096) {
-                    self.chunk(chunk)?;
+            Payload::Pattern { n, chunked } => {
+                for piece in Pieces::new(n) {
+                    if chunked {
+                        self.chunk(&piece)?;
+                    } else {
+                        self.out().write_all(&piece)?;
+                    }
                 }
-                self.end_chunks()
+                if chunked {
+                    self.end_chunks()
+                } else {
+                    self.out().flush()
+                }
             }
             Payload::Events(events) => {
                 for (i, data) in events.data().enumerate() {

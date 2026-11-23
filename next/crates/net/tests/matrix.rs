@@ -30,7 +30,7 @@ use std::{
 use futures_core::Stream;
 use net::{
     Body, Bytes, Client, Code, Config, Error, Kind, Method, Phase, Proxy, Request, Timeouts, sse,
-    ws::{Close, Message},
+    ws::{Close, Message, WebSocket},
 };
 use support::server::{self, Server};
 
@@ -70,6 +70,18 @@ fn client_with(edit: impl FnOnce(&mut Config)) -> Client {
 
 fn client() -> Client {
     client_with(|_| {})
+}
+
+/// A WebSocket to `path` on the loopback server, or `None` where this stack has none: libcurl
+/// can be built without WebSocket support, and `Unsupported` is then its complete, distinct
+/// answer (any other failure is a test failure). The positive wire cases run wherever the
+/// stack upgrades, which is every lane that supplies a WebSocket-capable libcurl.
+async fn upgrade(client: &Client, path: &str) -> Option<WebSocket> {
+    match client.websocket(get(&server().url(path))).await {
+        Ok(socket) => Some(socket),
+        Err(error) if error.kind == Kind::Unsupported => None,
+        Err(error) => panic!("an upgrade: {error}"),
+    }
 }
 
 fn post(url: &str, body: impl Into<Body>) -> Request {
@@ -264,6 +276,28 @@ fn request_headers_reach_the_server() {
             Some("matrix/1"),
             "the request's own wins"
         );
+    });
+}
+
+#[test]
+fn a_request_carries_only_the_headers_it_was_given() {
+    run(async {
+        let c = client();
+        c.send(get(&server().url("/small?tag=bare_get")))
+            .await
+            .expect("a response");
+        let seen = &server().seen("/small?tag=bare_get")[0];
+        assert_eq!(seen.header("accept"), None, "no default `Accept`");
+        let bare = post(&server().url("/echo?tag=bare_post"), "{}");
+        c.send(bare).await.expect("a response");
+        let seen = &server().seen("/echo?tag=bare_post")[0];
+        assert_eq!(seen.header("content-type"), None, "a body is no form");
+        let typed = post(&server().url("/echo?tag=typed_post"), "{}")
+            .header("content-type", "application/json")
+            .expect("a header");
+        c.send(typed).await.expect("a response");
+        let seen = &server().seen("/echo?tag=typed_post")[0];
+        assert_eq!(seen.header("content-type"), Some("application/json"));
     });
 }
 
@@ -796,11 +830,9 @@ fn many_concurrent_requests_on_one_client() {
 #[test]
 fn websocket_echo() {
     run(async {
-        let c = client();
-        let mut socket = c
-            .websocket(get(&server().url("/ws?tag=ws")))
-            .await
-            .expect("an upgrade");
+        let Some(mut socket) = upgrade(&client(), "/ws?tag=ws").await else {
+            return;
+        };
 
         socket
             .send(Message::Text("hello".into()))
@@ -845,20 +877,25 @@ fn websocket_echo() {
 #[test]
 fn a_websocket_upgrade_that_is_refused_is_an_error() {
     run(async {
-        let result = client()
+        let c = client();
+        // Only a stack that upgrades can refuse one: `Unsupported` is not a refusal.
+        if upgrade(&c, "/ws?tag=ws_refused_probe").await.is_none() {
+            return;
+        }
+        let refused = c
             .websocket(get(&server().url("/small?tag=ws_refused")))
-            .await;
-        assert!(result.is_err(), "a 200 is not an upgrade");
+            .await
+            .expect_err("a 200 is not an upgrade");
+        assert_ne!(refused.kind, Kind::Unsupported, "{refused}");
     });
 }
 
 #[test]
 fn a_websocket_survives_a_split_and_a_slow_receiver() {
     run(async {
-        let mut socket = client()
-            .websocket(get(&server().url("/ws?tag=ws_split")))
-            .await
-            .expect("an upgrade");
+        let Some(mut socket) = upgrade(&client(), "/ws?tag=ws_split").await else {
+            return;
+        };
         // Many messages in flight before the first is read.
         for i in 0..50 {
             socket

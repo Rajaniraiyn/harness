@@ -107,7 +107,7 @@ impl Curl {
         let transfer = transfer::Transfer::build(
             self.api,
             &self.settings,
-            Arc::downgrade(&engine),
+            Arc::downgrade(&engine.hub),
             id,
             request,
             sender,
