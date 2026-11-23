@@ -10,7 +10,7 @@ use std::{
         Arc, Mutex, Weak,
         atomic::{AtomicBool, Ordering},
     },
-    task::{Context, Poll, Wake, Waker},
+    task::{Context, Poll, Waker},
 };
 
 use atomic_waker::AtomicWaker;
@@ -55,8 +55,17 @@ pub(super) async fn send(
         exchange::Event::Cancel => control.cancel(),
         exchange::Event::Resume => control.post(Event::Resume),
     });
-    transfer.start(session, request, dial, Output::Head(sender));
-    pending.await
+    let mut upload = transfer.start(session, request, dial, Output::Head(sender));
+    let mut pending = pending;
+    // The caller's task polls the request stream, never an OS callback: the head arrives only
+    // after the upload ended (or failed), which ends this loop too.
+    poll_fn(|cx| {
+        if let Some(upload) = &mut upload {
+            upload.pump(cx, &transfer);
+        }
+        Pin::new(&mut pending).poll(cx)
+    })
+    .await
 }
 
 pub(super) async fn upgrade(
@@ -66,7 +75,8 @@ pub(super) async fn upgrade(
     let transfer = Arc::new(Transfer::default());
     let guard = Abort(&transfer);
     let reply = Arc::new(Reply::default());
-    transfer.start(
+    // An upgrade request is a bodyless GET: there is no upload to pump.
+    let _ = transfer.start(
         session,
         request,
         Permit::default(),
@@ -176,13 +186,18 @@ struct Transfer {
 }
 
 impl Transfer {
+    /// Starts the transfer. A streaming request body comes back as the [`Upload`] its caller
+    /// polls: the transfer takes chunks from it, nothing here or in a callback polls the stream.
     fn start(
         self: &Arc<Self>,
         session: Arc<Session>,
         mut request: Request,
         dial: Permit,
         output: Output,
-    ) {
+    ) -> Option<Upload> {
+        if matches!(output, Output::Upgrade(_)) {
+            request.body = Body::empty();
+        }
         let len = request.body.len();
         let full = if request.body.is_replayable()
             && len.is_some_and(|len| u32::try_from(len).is_ok())
@@ -194,20 +209,22 @@ impl Transfer {
         } else {
             None
         };
-        let upload = Upload {
+        let feed = Arc::new(Feed::default());
+        let upload = full.is_none().then(|| Upload {
             body: request.body,
-            full,
             left: len,
-            pending: Bytes::new(),
-            wake: Waker::from(Arc::new(UploadWake(Arc::downgrade(self)))),
-        };
+            feed: Arc::clone(&feed),
+            done: false,
+        });
         lock(&self.mailbox).current = Some(Driver {
             session,
             output,
             method: request.method,
             url: request.url,
             headers: request.headers,
-            upload,
+            declared: len,
+            full,
+            feed,
             dial,
             attempt: None,
             resends: 0,
@@ -217,6 +234,7 @@ impl Transfer {
             owed: None,
         });
         self.post(Event::Start);
+        upload
     }
 
     fn cancel(&self) {
@@ -251,26 +269,68 @@ impl Transfer {
     }
 }
 
-struct UploadWake(Weak<Transfer>);
-
-impl Wake for UploadWake {
-    fn wake(self: Arc<Self>) {
-        self.wake_by_ref();
-    }
-
-    fn wake_by_ref(self: &Arc<Self>) {
-        if let Some(transfer) = self.0.upgrade() {
-            transfer.post(Event::Upload);
-        }
-    }
+/// The one chunk of request body the transfer may be holding, and who waits for what.
+#[derive(Default)]
+struct Feed {
+    slot: Mutex<Slot>,
+    /// The caller's task: woken when the transfer needs a chunk.
+    wake: AtomicWaker,
 }
 
+#[derive(Default)]
+enum Slot {
+    /// Nothing handed over, nothing asked for.
+    #[default]
+    Empty,
+    /// The transfer is waiting for a chunk: the caller's next one posts [`Event::Upload`].
+    Wanted,
+    Chunk(Bytes),
+    End,
+    Failed(Error),
+}
+
+/// The caller's half of a streaming upload: it polls the stream in the caller's task and hands
+/// chunks over one at a time. The transfer only consumes what is already in the slot.
 struct Upload {
     body: Body,
-    full: Option<Bytes>,
+    /// The declared length still to come; `None` is chunked.
     left: Option<u64>,
-    pending: Bytes,
-    wake: Waker,
+    feed: Arc<Feed>,
+    done: bool,
+}
+
+impl Upload {
+    fn pump(&mut self, cx: &mut Context<'_>, transfer: &Arc<Transfer>) {
+        self.feed.wake.register(cx.waker());
+        while !self.done && matches!(*lock(&self.feed.slot), Slot::Empty | Slot::Wanted) {
+            let Poll::Ready(item) = Pin::new(&mut self.body).poll_next(cx) else {
+                return;
+            };
+            let slot = match item {
+                Some(Ok(chunk)) => match &mut self.left {
+                    Some(left) => match left.checked_sub(chunk.len() as u64) {
+                        Some(rest) => {
+                            *left = rest;
+                            Slot::Chunk(chunk)
+                        }
+                        None => Slot::Failed(PROTOCOL),
+                    },
+                    None => Slot::Chunk(chunk),
+                },
+                Some(Err(error)) => Slot::Failed(error),
+                None if self.left.is_some_and(|left| left != 0) => Slot::Failed(PROTOCOL),
+                None => Slot::End,
+            };
+            self.done = !matches!(slot, Slot::Chunk(_));
+            let waiting = matches!(
+                std::mem::replace(&mut *lock(&self.feed.slot), slot),
+                Slot::Wanted
+            );
+            if waiting {
+                transfer.post(Event::Upload);
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -296,7 +356,11 @@ struct Driver {
     method: Method,
     url: Url,
     headers: Headers,
-    upload: Upload,
+    /// The request body's declared length; `None` is chunked.
+    declared: Option<u64>,
+    /// An in-memory body, sent with the request itself (and again on a resend).
+    full: Option<Bytes>,
+    feed: Arc<Feed>,
     dial: Permit,
     attempt: Option<Arc<Attempt>>,
     resends: u8,
@@ -313,8 +377,12 @@ enum Connection {
     Answered,
 }
 
-fn can_resend(connection: Connection, code: Code, resends: u8) -> bool {
-    connection == Connection::Reused
+/// Whether a request that failed may be sent again. A reused connection the server closed may
+/// have closed it after committing the request, so only a method whose repeat is harmless
+/// (RFC 9110 §9.2.2) is: the OS stack would replay a POST just the same.
+fn can_resend(method: Method, connection: Connection, code: Code, resends: u8) -> bool {
+    method.is_idempotent()
+        && connection == Connection::Reused
         && resends < MAX_RESENDS
         && matches!(
             code,
@@ -351,11 +419,9 @@ impl Driver {
             Lane::Http
         };
         let (request, connect) = self.session.request(self.method, &self.url, lane)?;
-        let len = self.upload.left;
+        let len = self.declared;
         let framing = match len {
-            Some(len)
-                if self.upload.full.is_none() || self.headers.get("content-length").is_some() =>
-            {
+            Some(len) if self.full.is_none() || self.headers.get("content-length").is_some() => {
                 Framing::Declared(len)
             }
             Some(_) => Framing::Automatic,
@@ -368,7 +434,7 @@ impl Driver {
             _session: Arc::clone(&self.session),
             transfer: Arc::downgrade(transfer),
             id: self.resends,
-            full: self.upload.full.clone().unwrap_or_default(),
+            full: self.full.clone().unwrap_or_default(),
             buffers: Mutex::default(),
         });
         let context = attempt
@@ -436,7 +502,7 @@ impl Driver {
                 Ok(())
             }
             Signal::Sent if self.phase == Phase::Sending => {
-                if self.upload.full.is_some() {
+                if self.full.is_some() {
                     self.receive()
                 } else {
                     self.phase = Phase::Upload;
@@ -447,16 +513,16 @@ impl Driver {
                 self.written(written)
             }
             Signal::Headers if self.phase == Phase::AwaitingHead => self.headers(),
-            Signal::Available(n) if self.phase == Phase::Query => Claim(self).available(n),
-            Signal::Read(n) if self.phase == Phase::Read => Claim(self).completed(n),
+            Signal::Available(n) if self.phase == Phase::Query => self.available(n),
+            Signal::Read(n) if self.phase == Phase::Read => self.completed(n),
             Signal::Failed(error) => self.on_error(transfer, error),
             _ => Ok(()),
         }
     }
 
     fn on_error(&mut self, transfer: &Arc<Transfer>, error: Error) -> Result<(), Error> {
-        if (self.upload.full.is_some() || self.phase == Phase::Sending)
-            && can_resend(self.connection, error.code, self.resends)
+        if (self.full.is_some() || self.phase == Phase::Sending)
+            && can_resend(self.method, self.connection, error.code, self.resends)
         {
             self.close();
             self.resends += 1;
@@ -476,36 +542,44 @@ impl Driver {
         })
     }
 
+    /// Writes the next chunk the caller handed over, or asks for one: the stream itself is
+    /// polled by the caller's task ([`Upload::pump`]), whose next chunk posts [`Event::Upload`].
     fn upload_next(&mut self) -> Result<(), Error> {
-        let upload = &mut self.upload;
-        if upload.pending.is_empty() {
-            let mut cx = Context::from_waker(&upload.wake);
-            match Pin::new(&mut upload.body).poll_next(&mut cx) {
-                Poll::Pending => return Ok(()),
-                Poll::Ready(Some(result)) => {
-                    upload.pending = result?;
-                    if let Some(left) = &mut upload.left {
-                        *left = left
-                            .checked_sub(upload.pending.len() as u64)
-                            .ok_or(PROTOCOL)?;
+        let item = {
+            let mut slot = lock(&self.feed.slot);
+            match std::mem::take(&mut *slot) {
+                Slot::Chunk(mut chunk) => {
+                    if chunk.len() > WRITE_SIZE {
+                        *slot = Slot::Chunk(chunk.split_off(WRITE_SIZE));
                     }
+                    Slot::Chunk(chunk)
                 }
-                Poll::Ready(None) => {
-                    return match upload.left {
-                        Some(0) => self.receive(),
-                        Some(_) => Err(PROTOCOL),
-                        None => {
-                            self.phase = Phase::ChunkEnd;
-                            self.write(Bytes::from_static(b"0\r\n\r\n"))
-                        }
-                    };
+                Slot::End => {
+                    *slot = Slot::End;
+                    Slot::End
+                }
+                Slot::Failed(error) => return Err(error),
+                Slot::Empty | Slot::Wanted => {
+                    *slot = Slot::Wanted;
+                    Slot::Wanted
                 }
             }
-        }
-        let payload = upload
-            .pending
-            .split_to(upload.pending.len().min(WRITE_SIZE));
-        let data = if upload.left.is_none() {
+        };
+        // A taken chunk or an open slot: either way the caller may fetch the next one.
+        self.feed.wake.wake();
+        let payload = match item {
+            Slot::Chunk(chunk) => chunk,
+            Slot::End => {
+                return if self.declared.is_some() {
+                    self.receive()
+                } else {
+                    self.phase = Phase::ChunkEnd;
+                    self.write(Bytes::from_static(b"0\r\n\r\n"))
+                };
+            }
+            _ => return Ok(()),
+        };
+        let data = if self.declared.is_none() {
             let mut data = format!("{:x}\r\n", payload.len()).into_bytes();
             data.extend_from_slice(&payload);
             data.extend_from_slice(b"\r\n");
@@ -627,7 +701,7 @@ impl Driver {
         if let Some(owed) = owed {
             let direct = owed.min(room).min(self.read_size);
             if direct >= READ_MIN {
-                return Claim(self).read(direct);
+                return self.read(direct);
             }
         }
         self.phase = Phase::Query;
@@ -681,25 +755,26 @@ impl Driver {
 impl Drop for Driver {
     fn drop(&mut self) {
         self.close();
+        // A driver that dies unfinished (a panic on the upgrade lane) fails the waiting caller.
+        if let Output::Upgrade(reply) = &self.output {
+            reply.finish(Err(ffi::CLOSED));
+        }
     }
 }
 
-/// A response read credit. The serial driver lends it to a query or read until completion.
-struct Claim<'a>(&'a mut Driver);
-
-impl Claim<'_> {
-    fn available(self, size: usize) -> Result<(), Error> {
+impl Driver {
+    fn available(&mut self, size: usize) -> Result<(), Error> {
         if size == 0 {
-            self.0.finish();
+            self.finish();
             return Ok(());
         }
-        let size = size.min(self.0.read_size).min(self.0.body()?.room()).max(1);
+        let size = size.min(self.read_size).min(self.body()?.room()).max(1);
         self.read(size)
     }
 
-    fn read(self, size: usize) -> Result<(), Error> {
-        self.0.phase = Phase::Read;
-        let attempt = self.0.active()?;
+    fn read(&mut self, size: usize) -> Result<(), Error> {
+        self.phase = Phase::Read;
+        let attempt = self.active()?;
         let mut data = Vec::<u8>::with_capacity(size);
         let ptr = data.as_mut_ptr().cast();
         lock(&attempt.buffers).reading = data;
@@ -710,27 +785,37 @@ impl Claim<'_> {
         })
     }
 
-    fn completed(self, size: usize) -> Result<(), Error> {
-        let driver = self.0;
-        let mut data = std::mem::take(&mut lock(&driver.active()?.buffers).reading);
+    fn completed(&mut self, size: usize) -> Result<(), Error> {
+        let mut data = std::mem::take(&mut lock(&self.active()?.buffers).reading);
         if size > data.capacity() {
             return Err(PROTOCOL);
         }
         if size == 0 {
-            driver.finish();
+            self.finish();
             return Ok(());
         }
-        if size >= driver.read_size {
-            driver.read_size = (driver.read_size * 2).min(READ_MAX);
+        // The read size follows the link: it doubles while reads fill it, halves when they
+        // fall well short.
+        if size >= self.read_size {
+            self.read_size = (self.read_size * 2).min(READ_MAX);
+        } else if size < self.read_size / 4 {
+            self.read_size = (self.read_size / 2).max(READ_MIN);
         }
         // SAFETY: READ_COMPLETE reports the number of bytes WinHTTP initialized.
         unsafe { data.set_len(size) };
-        driver.owed = driver.owed.map(|len| len.saturating_sub(size as u64));
-        let body = driver.body()?;
-        match body.push(Bytes::from(data)) {
-            Pushed::Cancelled => driver.finish(),
-            Pushed::Full if body.stopped() => driver.phase = Phase::Paused,
-            Pushed::Full | Pushed::Queued => return driver.read_next(),
+        self.owed = self.owed.map(|len| len.saturating_sub(size as u64));
+        // The exchange counts and holds what it is given: a short read does not keep the
+        // buffer it was asked for.
+        let chunk = if data.capacity() > 2 * size {
+            Bytes::copy_from_slice(&data)
+        } else {
+            Bytes::from(data)
+        };
+        let body = self.body()?;
+        match body.push(chunk) {
+            Pushed::Cancelled => self.finish(),
+            Pushed::Full if body.stopped() => self.phase = Phase::Paused,
+            Pushed::Full | Pushed::Queued => return self.read_next(),
         }
         Ok(())
     }
@@ -807,17 +892,22 @@ mod tests {
     };
 
     #[test]
-    fn resends_only_a_stale_connection_before_response_and_at_most_fifty_times() {
+    fn resends_only_an_idempotent_request_on_a_stale_connection_at_most_fifty_times() {
         let lost = Code::WinHttp(wh::ERROR_WINHTTP_CONNECTION_ERROR);
-        assert!(can_resend(Connection::Reused, lost, 49));
-        assert!(!can_resend(Connection::Reused, lost, 50));
-        assert!(!can_resend(Connection::Fresh, lost, 0));
-        assert!(!can_resend(Connection::Answered, lost, 0));
+        assert!(can_resend(Method::Get, Connection::Reused, lost, 49));
+        assert!(can_resend(Method::Put, Connection::Reused, lost, 0));
+        assert!(!can_resend(Method::Get, Connection::Reused, lost, 50));
+        assert!(!can_resend(Method::Get, Connection::Fresh, lost, 0));
+        assert!(!can_resend(Method::Get, Connection::Answered, lost, 0));
         assert!(!can_resend(
+            Method::Get,
             Connection::Reused,
             Code::WinHttp(wh::ERROR_WINHTTP_TIMEOUT),
             0
         ));
+        // The server may have committed the request before it dropped the connection.
+        assert!(!can_resend(Method::Post, Connection::Reused, lost, 0));
+        assert!(!can_resend(Method::Patch, Connection::Reused, lost, 0));
     }
 
     #[test]
