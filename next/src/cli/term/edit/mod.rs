@@ -6,9 +6,14 @@
 //! host answers with [`Editor::set_menu`] and, on acceptance, [`Editor::attach`]; both are
 //! bound to a [`Revision`] so a stale answer is ignored.
 
+mod bind;
+mod buffer;
 mod editor;
 mod frame;
 mod grapheme;
+mod history;
+mod layout;
+mod menu;
 mod vt;
 
 use std::ops::{BitOr, BitOrAssign};
@@ -180,7 +185,8 @@ pub(crate) struct MenuItem {
     pub(crate) id: u64,
     /// The text shown.
     pub(crate) label: Box<str>,
-    /// Secondary text shown dimmed.
+    /// Secondary text shown dimmed. For a folder (`descends`), the path of its parent,
+    /// ending in `/`: Tab continues the query with `detail + label`.
     pub(crate) detail: Box<str>,
     /// Char offsets into `label` that matched the query, ascending.
     pub(crate) marks: Box<[u32]>,
@@ -258,6 +264,15 @@ impl Style {
     pub(crate) const MENU_SEL: Style = Style(5);
     /// Secondary, dimmed text.
     pub(crate) const DIM: Style = Style(6);
+    /// An unselected menu row.
+    pub(crate) const MENU: Style = Style(7);
+}
+
+/// A vertical direction: through rows, menu items or history.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Dir {
+    Up,
+    Down,
 }
 
 #[cfg(test)]
