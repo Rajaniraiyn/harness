@@ -18,12 +18,14 @@
 //!   `Content-Encoding` and `Content-Length` first ([`Head::decoded`]); the declared length
 //!   the core checks is derived from `Content-Length` (and cleared for `HEAD`, 1xx, 204,
 //!   304 and any `Transfer-Encoding`), so a transport only reports headers and bytes.
-//! - **Backpressure.** `push` reports [`Pushed::Full`] once 256 KiB are queued unread;
-//!   the transport then stops reading and keeps nothing but its state. When the consumer
-//!   drains the queue to a quarter of that, the control callback runs once with
-//!   [`Event::Resume`] (on the consumer's thread, no lock held, so it may call `push`):
-//!   the transport restarts reading. Until then a read that was already in flight may
-//!   still `push`; it is queued and reported `Full`. `room` is the bytes left before `Full`
+//! - **Backpressure.** `push` reports [`Pushed::Full`] once 256 KiB are queued unread. The
+//!   transport stops reading, then calls `BodySender::stopped` once: `true` means stay
+//!   stopped, [`Event::Resume`] follows when the consumer drains the queue to a quarter of
+//!   that; `false` means the consumer already drained it, so keep reading (no `Resume`
+//!   comes). That handshake is checked under the lock, so no interleaving loses the
+//!   restart. `Resume` runs on the consumer's thread with no lock held, so it may call
+//!   `push`; it can arrive after the producer finished, which a transport ignores. A read
+//!   already in flight may still `push` while stopped; it is queued and reported `Full`. `room` is the bytes left before `Full`
 //!   (pull-style transports size reads with it).
 //! - **Cancellation.** Dropping the consumer (the `Pending` future or the `Body`) before
 //!   the producer finished runs the control callback once with [`Event::Cancel`], on the
@@ -42,6 +44,7 @@
 use std::{
     collections::VecDeque,
     future::Future,
+    mem,
     pin::Pin,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     task::{Context, Poll},
@@ -153,6 +156,7 @@ fn with_window(
             queue: Queue::default(),
             flow: Flow::new(window),
             failure: None,
+            waiting: false,
             control: Some(Arc::new(control)),
         }),
         waker: AtomicWaker::new(),
@@ -260,6 +264,8 @@ struct State {
     flow: Flow,
     /// Delivered once, after the queued bytes.
     failure: Option<Error>,
+    /// The producer saw `Full`, stopped, and asked to be resumed ([`BodySender::stopped`]).
+    waiting: bool,
     /// Dropped when the producer finishes or the consumer cancels.
     control: Option<Control>,
 }
@@ -375,6 +381,16 @@ impl BodySender {
         self.shared.waker.wake();
     }
 
+    /// Call once after acting on [`Pushed::Full`] (the transport has stopped reading).
+    /// `true`: stay stopped, [`Event::Resume`] will follow. `false`: the consumer drained
+    /// the queue meanwhile and no `Resume` will come, so keep reading. Exactly one of the two
+    /// happens however the threads interleave: the flag is checked under the lock.
+    pub(crate) fn stopped(&self) -> bool {
+        let mut state = self.shared.lock();
+        state.waiting = state.flow.paused && state.stage == Stage::Body;
+        state.waiting
+    }
+
     /// Bytes that can still be pushed before the consumer is told to wait.
     pub(crate) fn room(&self) -> usize {
         let state = self.shared.lock();
@@ -477,8 +493,15 @@ impl Receiver {
     pub(crate) fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<Option<Result<Bytes, Error>>> {
         let mut state = self.shared.lock();
         if let Some(chunk) = state.queue.pop() {
-            let resume = state.flow.sub(chunk.len()) && state.stage == Stage::Body;
-            let control = if resume { state.control.clone() } else { None };
+            let drained = state.flow.sub(chunk.len());
+            // Only a producer that stopped and said so waits for this (`stopped`).
+            let resume = drained && state.waiting && state.stage == Stage::Body;
+            let control = if resume {
+                state.waiting = false;
+                state.control.clone()
+            } else {
+                None
+            };
             drop(state);
             if let Some(control) = control {
                 control(Event::Resume);
@@ -499,16 +522,18 @@ impl Receiver {
 
 impl Drop for Receiver {
     fn drop(&mut self) {
-        let control = {
+        let (control, queue) = {
             let mut state = self.shared.lock();
             if !matches!(state.stage, Stage::Head | Stage::Body) {
                 return;
             }
             state.stage = Stage::Cancelled;
-            state.queue = Queue::default();
             state.flow = Flow::new(state.flow.window);
-            state.control.take()
+            state.waiting = false;
+            (state.control.take(), mem::take(&mut state.queue))
         };
+        // Dropping queued `Bytes` may run arbitrary code (`Bytes::from_owner`): not under the lock.
+        drop(queue);
         if let Some(control) = control {
             control(Event::Cancel);
         }
@@ -668,6 +693,7 @@ mod tests {
             "in-flight reads still land"
         );
         assert_eq!(body.room(), 0);
+        assert!(body.stopped());
         // Coalesced into one 9-byte chunk: drained to 0, at or under the quarter: one resume.
         assert_eq!(bytes(next(&mut rx)).len(), 9);
         assert_eq!(probe.resumes.load(Ordering::SeqCst), 1);
@@ -680,6 +706,43 @@ mod tests {
         );
     }
 
+    /// The consumer drains while the producer is still between `push` and `stopped`: no
+    /// `Resume` is sent, and `stopped` says to keep reading. The other order resumes once.
+    #[test]
+    fn no_interleaving_loses_the_restart() {
+        let (body, mut rx, probe) = open(8);
+        assert_eq!(body.push(&b"12345678"[..]), Pushed::Full);
+        bytes(next(&mut rx));
+        assert_eq!(probe.resumes.load(Ordering::SeqCst), 0, "the producer had not stopped");
+        assert!(!body.stopped(), "drained already: keep reading");
+        assert_eq!(body.push(&b"12345678"[..]), Pushed::Full);
+        assert!(body.stopped());
+        bytes(next(&mut rx));
+        assert_eq!(probe.resumes.load(Ordering::SeqCst), 1);
+        assert!(!body.stopped(), "nothing is paused");
+    }
+
+    /// A control closure that drains the consumer from inside `push`'s caller path, as an
+    /// executor that polls on wake would: the handshake still holds.
+    #[test]
+    fn a_synchronously_draining_waker_cannot_strand_the_producer() {
+        for _ in 0..200 {
+            let (body, mut rx, probe) = open(8);
+            let drain = thread::spawn(move || {
+                while !matches!(next(&mut rx), Poll::Ready(Some(Ok(_)))) {
+                    thread::yield_now();
+                }
+                rx
+            });
+            let pushed = body.push(&b"12345678"[..]);
+            let stays = pushed == Pushed::Full && body.stopped();
+            let rx = drain.join().unwrap();
+            // Either the producer kept reading (drained first) or the one owed Resume was sent.
+            assert_eq!(probe.resumes.load(Ordering::SeqCst), usize::from(stays));
+            drop(rx);
+        }
+    }
+
     #[test]
     fn resume_waits_for_the_low_water_mark() {
         let (body, mut rx, probe) = open(64);
@@ -687,6 +750,7 @@ mod tests {
             body.push(Bytes::from(vec![1; TIP]));
         }
         assert_eq!(body.push(&b"x"[..]), Pushed::Full);
+        assert!(body.stopped());
         // Four 16 KiB chunks and a byte against a 64-byte window: the quarter is 16 bytes.
         for _ in 0..3 {
             bytes(next(&mut rx));
@@ -866,7 +930,9 @@ mod tests {
         let handle = thread::spawn(move || {
             producer.set(thread::current()).unwrap();
             for i in 0..CHUNKS {
-                if body.push(Bytes::from(i.to_le_bytes().to_vec())) == Pushed::Full {
+                if body.push(Bytes::from(i.to_le_bytes().to_vec())) == Pushed::Full
+                    && body.stopped()
+                {
                     thread::park();
                 }
             }

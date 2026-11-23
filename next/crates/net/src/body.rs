@@ -148,7 +148,9 @@ impl Body {
             return Ok(first);
         };
         let second = second?;
-        let mut buf = Vec::with_capacity(self.len().map_or(first.len() + second.len(), |_| limit));
+        let declared = self.len().map(|len| usize::try_from(len).unwrap_or(limit));
+        let reserve = declared.map_or(first.len() + second.len(), |len| len.min(limit));
+        let mut buf = Vec::with_capacity(reserve);
         buf.extend_from_slice(&first);
         let mut next = Some(second);
         while let Some(chunk) = next {
@@ -166,6 +168,9 @@ impl Body {
     }
 }
 
+/// Consecutive empty chunks one poll skips before it yields.
+const EMPTY_BUDGET: u32 = 64;
+
 fn over_limit() -> Error {
     Error::new(Kind::BodyLimit, "body exceeds the limit")
 }
@@ -175,6 +180,9 @@ impl futures_core::Stream for Body {
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = &mut *self;
+        // A stream of nothing but empty chunks must not hold the executor: after a budget of
+        // them the poll yields with a self-wake.
+        let mut empty = 0;
         match &mut this.repr {
             Repr::Empty => Poll::Ready(None),
             Repr::Full(bytes) => {
@@ -192,7 +200,13 @@ impl futures_core::Stream for Body {
             Repr::Stream { stream, .. } => loop {
                 match stream.as_mut().poll_next(cx) {
                     Poll::Pending => return Poll::Pending,
-                    Poll::Ready(Some(Ok(chunk))) if chunk.is_empty() => {}
+                    Poll::Ready(Some(Ok(chunk))) if chunk.is_empty() => {
+                        empty += 1;
+                        if empty == EMPTY_BUDGET {
+                            cx.waker().wake_by_ref();
+                            return Poll::Pending;
+                        }
+                    }
                     Poll::Ready(Some(Ok(chunk))) => return Poll::Ready(Some(Ok(chunk))),
                     Poll::Ready(Some(Err(error))) => {
                         this.repr = Repr::Empty;
@@ -389,6 +403,23 @@ mod tests {
         );
 
         assert_eq!(block_on(Body::empty().collect(limit(1))).unwrap(), "");
+    }
+
+    #[test]
+    fn endless_empty_chunks_yield_to_the_executor() {
+        struct Empties;
+
+        impl futures_core::Stream for Empties {
+            type Item = Result<Bytes, Error>;
+
+            fn poll_next(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+                Poll::Ready(Some(Ok(Bytes::new())))
+            }
+        }
+
+        let mut body = Body::from_stream(Empties, None);
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(Pin::new(&mut body).poll_next(&mut cx).is_pending());
     }
 
     #[test]

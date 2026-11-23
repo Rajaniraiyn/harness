@@ -613,3 +613,32 @@ fn futures_are_send_and_static() {
     check(&client.send(get("http://a.test/")));
     check(&client.websocket(get("http://a.test/")));
 }
+
+#[test]
+fn max_body_also_refuses_an_in_memory_body() {
+    struct Full;
+
+    impl Transport for Full {
+        fn send(&self, request: Request) -> BoxFuture<'static, Result<Response, Error>> {
+            Box::pin(std::future::ready(Ok(Response {
+                status: net::Status::try_from(200).expect("status"),
+                version: net::Version::Http1,
+                url: request.url,
+                headers: net::Headers::new(),
+                body: Body::from("abcdef"),
+            })))
+        }
+    }
+
+    let limit = NonZeroU64::new(3);
+    let client = Client::with_transport(config(|c| c.max_body = limit), Full);
+    let response = rt::block_on(client.send(get("http://a.test/"))).expect("send");
+    let got = rt::block_on(items(response.body));
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!(got[0].as_ref().expect_err("limit").kind, Kind::BodyLimit);
+
+    let limit = NonZeroU64::new(6);
+    let client = Client::with_transport(config(|c| c.max_body = limit), Full);
+    let response = rt::block_on(client.send(get("http://a.test/"))).expect("send");
+    assert!(response.body.is_replayable(), "within the limit: untouched");
+}

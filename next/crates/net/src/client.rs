@@ -252,7 +252,10 @@ fn guarded(
         deadline,
         since: None,
     });
-    if !response.body.is_replayable() && (idle.is_some() || max.is_some() || len.is_some()) {
+    // An in-memory body needs the guard only to refuse one over the limit (no copy either way).
+    let over = max.zip(len).is_some_and(|(max, len)| len > max.get());
+    let streaming = !response.body.is_replayable();
+    if over || (streaming && (idle.is_some() || max.is_some() || len.is_some())) {
         let guard = Guard::new(
             mem::take(&mut response.body),
             idle,
