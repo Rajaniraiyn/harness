@@ -229,25 +229,6 @@ pub(crate) enum Framing {
     CloseDelimited,
 }
 
-/// The `Content-Length` of a response; repeated equal values collapse.
-fn content_length(headers: &Headers) -> Result<Option<u64>, Error> {
-    let mut len = None;
-    for part in headers.get_all("content-length").flat_map(|v| v.split(',')) {
-        let digits = part.trim_matches([' ', '\t']);
-        let n = if digits.bytes().all(|b| b.is_ascii_digit()) {
-            digits.parse().ok()
-        } else {
-            None
-        };
-        let n = n.ok_or(bad("http/1.1 invalid content-length"))?;
-        if len.is_some_and(|l| l != n) {
-            return Err(bad("http/1.1 conflicting content-length"));
-        }
-        len = Some(n);
-    }
-    Ok(len)
-}
-
 /// The framing of the response `head` to a request with `method`.
 ///
 /// `Transfer-Encoding` wins over `Content-Length` (RFC 9112 §6.3), and only a lone `chunked` is
@@ -271,7 +252,9 @@ pub(crate) fn framing(method: Method, head: &ResponseHead) -> Result<Framing, Er
             Err(bad("http/1.1 unsupported transfer coding"))
         };
     }
-    Ok(match content_length(&head.headers)? {
+    let length =
+        (head.headers.content_length()).map_err(|()| bad("http/1.1 invalid content-length"))?;
+    Ok(match length {
         Some(0) => Framing::None,
         Some(n) => Framing::Length(n),
         None => Framing::CloseDelimited,

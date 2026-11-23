@@ -186,6 +186,25 @@ impl Headers {
         self.entries
             .retain(|e| !CREDENTIALS.contains(&&*e.name) && !marked.contains(&e.name));
     }
+
+    /// The `Content-Length`, the one rule every stack frames and checks bodies by (RFC 9110
+    /// §8.6): comma lists and repeated fields must agree, each element is digits trimmed of
+    /// optional whitespace (space and tab only). `Err` for an invalid or disagreeing value.
+    pub(crate) fn content_length(&self) -> Result<Option<u64>, ()> {
+        let mut len = None;
+        for part in self.get_all("content-length").flat_map(|v| v.split(',')) {
+            let digits = part.trim_matches([' ', '\t']);
+            if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(());
+            }
+            let n: u64 = digits.parse().map_err(|_| ())?;
+            if len.is_some_and(|known| known != n) {
+                return Err(());
+            }
+            len = Some(n);
+        }
+        Ok(len)
+    }
 }
 
 /// The header names that carry credentials, as every stack sends them: the HTTP ones and the

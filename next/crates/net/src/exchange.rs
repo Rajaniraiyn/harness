@@ -490,21 +490,7 @@ fn declared_len(method: Method, status: Status, headers: &Headers) -> Result<Opt
     {
         return Ok(None);
     }
-    let mut len = None;
-    for value in headers.get_all("content-length") {
-        for part in value.split(',') {
-            let part = part.trim_matches([' ', '\t']);
-            if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
-                return Err(INVALID);
-            }
-            let n: u64 = part.parse().map_err(|_| INVALID)?;
-            if len.is_some_and(|known| known != n) {
-                return Err(INVALID);
-            }
-            len = Some(n);
-        }
-    }
-    Ok(len)
+    headers.content_length().map_err(|()| INVALID)
 }
 
 /// The consumer of the body. Dropping it before the producer finished cancels the transfer.
