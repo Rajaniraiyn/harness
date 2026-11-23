@@ -12,6 +12,10 @@
 //! Windows consoles in win32-input-mode send key *records* as `CSI ... _`, and the async probe
 //! (SPEC A17) reads replies to its queries: both come out as their own [`Input`] variants so
 //! `tty` sees them; everything else is an [`Event`].
+//!
+//! Only OSC strings are swallowed; DCS / SOS / PM / APC (`ESC P X ^ _`) stay Alt+Shift keys
+//! because no terminal sends them unasked: a query that gets one (XTVERSION, XTGETTCAP) must
+//! enable swallowing explicitly.
 
 use super::{Event, Key, KeyCode, Mods};
 
@@ -134,10 +138,9 @@ enum State {
     Csi { alt: Mods, params: Params },
     /// After `ESC [ [` (the Linux console's F1 to F5 are `ESC [ [ A` to `E`).
     Linux { alt: Mods },
-    /// After `ESC ]` (OSC), `ESC P` (DCS), `ESC X` (SOS), `ESC ^` (PM) or `ESC _` (APC): the
-    /// string is swallowed up to `BEL` or `ESC \`. `lead` is the byte after `ESC`; `seen`: a
-    /// body byte arrived; `esc`: the last byte was `ESC`.
-    Str { lead: u8, seen: bool, esc: bool },
+    /// After `ESC ]`: swallowed up to `BEL` or `ESC \`. `seen`: a body byte arrived;
+    /// `esc`: the last byte was `ESC`.
+    Osc { seen: bool, esc: bool },
     /// A UTF-8 character of `want` bytes, `len` so far.
     Utf8 {
         alt: Mods,
@@ -201,9 +204,7 @@ impl Decoder {
         match std::mem::take(&mut self.state) {
             State::Esc { alt } => Some(key(KeyCode::Esc, Mods::NONE, alt)),
             State::Ss3 { mods: None, .. } => Some(key(KeyCode::Char('O'), Mods::NONE, Mods::ALT)),
-            State::Str {
-                lead, seen: false, ..
-            } => Some(key(KeyCode::Char(char::from(lead)), Mods::NONE, Mods::ALT)),
+            State::Osc { seen: false, .. } => Some(key(KeyCode::Char(']'), Mods::NONE, Mods::ALT)),
             _ => None,
         }
     }
@@ -221,9 +222,8 @@ impl Decoder {
                         }
                     }
                     b'O' => self.state = State::Ss3 { alt, mods: None },
-                    b']' | b'P' | b'X' | b'^' | b'_' => {
-                        self.state = State::Str {
-                            lead: b,
+                    b']' => {
+                        self.state = State::Osc {
                             seen: false,
                             esc: false,
                         }
@@ -274,12 +274,8 @@ impl Decoder {
                 self.state = State::Ground;
                 matches!(b, b'A'..=b'E').then(|| key(KeyCode::F(b - b'A' + 1), Mods::NONE, alt))
             }
-            State::Str {
-                lead, esc: false, ..
-            } => self.string(b, lead),
-            State::Str {
-                lead, esc: true, ..
-            } => self.string_esc(b, lead),
+            State::Osc { esc: false, .. } => self.osc(b),
+            State::Osc { esc: true, .. } => self.osc_esc(b),
             State::Utf8 {
                 alt,
                 bytes,
@@ -290,13 +286,12 @@ impl Decoder {
         }
     }
 
-    /// A byte inside a string introduced by `lead`.
-    fn string(&mut self, b: u8, lead: u8) -> Option<Input> {
+    /// A byte inside an OSC string.
+    fn osc(&mut self, b: u8) -> Option<Input> {
         self.state = match b {
             // BEL, CAN, SUB end it.
             0x07 | 0x18 | 0x1a => State::Ground,
-            _ => State::Str {
-                lead,
+            _ => State::Osc {
                 seen: true,
                 esc: b == 0x1b,
             },
@@ -304,16 +299,16 @@ impl Decoder {
         None
     }
 
-    /// The byte after an `ESC` inside a string: `\` completes ST, the terminators and
-    /// `ESC` act as in [`Decoder::string`]; any other byte ends the string, and the `ESC`
+    /// The byte after an `ESC` inside an OSC string: `\` completes ST, the terminators and
+    /// `ESC` act as in [`Decoder::osc`]; any other byte ends the string, and the `ESC`
     /// starts a new sequence with it.
-    fn string_esc(&mut self, b: u8, lead: u8) -> Option<Input> {
+    fn osc_esc(&mut self, b: u8) -> Option<Input> {
         match b {
             b'\\' => {
                 self.state = State::Ground;
                 None
             }
-            0x07 | 0x18 | 0x1a | 0x1b => self.string(b, lead),
+            0x07 | 0x18 | 0x1a | 0x1b => self.osc(b),
             _ => {
                 self.state = State::Esc { alt: Mods::NONE };
                 self.step(b)
@@ -796,22 +791,16 @@ mod tests {
     }
 
     #[test]
-    fn dcs_apc_pm_sos_strings_are_swallowed() {
-        assert_eq!(keys(b"\x1bP1$r0m\x1b\\a"), [ch('a')]);
-        assert_eq!(keys(b"\x1b_Gi=1;OK\x1b\\b"), [ch('b')]);
-        assert_eq!(
-            keys(b"\x1b^privacy\x07c\x1bXsos\x1b\\d"),
-            [ch('c'), ch('d')]
-        );
-        // A string with no body, then silence, is Alt+that character.
-        for &lead in b"PX^_" {
+    fn dcs_apc_pm_sos_are_not_strings() {
+        // No terminal sends them unasked, and `ESC P` and friends are Alt+Shift+letter:
+        // swallowing would lose the keys typed after them.
+        assert_eq!(keys(b"\x1bPa"), [k(KeyCode::Char('P'), Mods::ALT), ch('a')]);
+        for lead in *b"PX^_" {
             assert_eq!(
                 keys(&[0x1b, lead]),
                 [k(KeyCode::Char(char::from(lead)), Mods::ALT)]
             );
         }
-        // An unterminated one is dropped at the gap.
-        assert_eq!(events(&[b"\x1bPabc", b"x"]), [ch('x')]);
     }
 
     #[test]
