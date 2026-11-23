@@ -152,17 +152,32 @@ mod proofs {
         }
     }
 
-    /// A hop to another origin keeps no credential, and a header marked sensitive goes too.
+    /// Two fields, each named from a credential, a plain name and a name the other may
+    /// share, each value sensitive or not: a hop to another origin keeps exactly the
+    /// fields that are neither a credential nor share a name with a sensitive value.
     #[kani::proof]
-    #[kani::unwind(14)]
+    #[kani::unwind(8)]
     fn cross_origin_strips_credentials() {
+        let name = || match kani::any::<u8>() % 3 {
+            0 => "cookie",
+            1 => "x-c",
+            _ => "accept",
+        };
+        let fields: [(&str, bool); 2] = [(name(), kani::any()), (name(), kani::any())];
         let mut headers = Headers::new();
-        headers.append("authorization", "x").unwrap();
-        headers.insert_sensitive("x-c", "x").unwrap();
-        headers.append("accept", "*/*").unwrap();
+        for (name, sensitive) in fields {
+            if sensitive {
+                headers.insert_sensitive(name, "v").unwrap();
+            } else {
+                headers.append(name, "v").unwrap();
+            }
+        }
         headers.strip_credentials();
+        let kept = |n: &str| n != "cookie" && !fields.iter().any(|&(f, s)| s && f == n);
+        let expected = fields.iter().filter(|&&(n, _)| kept(n)).count();
+        assert_eq!(headers.iter().len(), expected);
         for (name, _) in headers.iter() {
-            assert!(name != "authorization" && name != "x-c");
+            assert!(kept(name));
         }
     }
 }

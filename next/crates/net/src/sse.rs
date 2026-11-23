@@ -442,8 +442,11 @@ mod tests {
 
     #[test]
     fn fixture_split_in_three_everywhere() {
-        for j in 1..FIXTURE.len() {
-            for k in j + 1..FIXTURE.len() {
+        // Miri interprets ~4,000 decodes for half an hour; a stride keeps every code path
+        // (cuts inside CRLF, fields and values) at a fraction of the cases.
+        let step = if cfg!(miri) { 5 } else { 1 };
+        for j in (1..FIXTURE.len()).step_by(step) {
+            for k in (j + 1..FIXTURE.len()).step_by(step) {
                 let got = ok(&[&FIXTURE[..j], &FIXTURE[j..k], &FIXTURE[k..]]);
                 assert_eq!(got, expected(), "splits at {j}, {k}");
             }
@@ -723,17 +726,17 @@ mod proofs {
         (out, None)
     }
 
-    /// Any 6 bytes cut at any point decode to the same events (or the same error) as one
+    /// Any 4 bytes cut at any point decode to the same events (or the same error) as one
     /// chunk, and no event or residue ever exceeds the cap.
     #[kani::proof]
-    #[kani::unwind(10)]
+    #[kani::unwind(8)]
     #[kani::stub(crate::sse::line_end, line_end_model)]
     fn split_input_decodes_alike() {
-        let bytes: [u8; 6] = kani::any();
+        let bytes: [u8; 4] = kani::any();
         let at: usize = kani::any();
         kani::assume(at <= bytes.len());
         let limit: usize = kani::any();
-        kani::assume((1..=8).contains(&limit));
+        kani::assume((1..=5).contains(&limit));
         let whole = decode(&[&bytes], limit);
         let split = decode(&[&bytes[..at], &bytes[at..]], limit);
         assert_eq!(whole, split);

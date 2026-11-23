@@ -280,6 +280,7 @@ mod proofs {
 
     /// However a call is resolved, it ends with at most one result: the first one.
     #[kani::proof]
+    #[kani::unwind(4)]
     fn at_most_one_result_per_call() {
         let mut slot: Slot<()> = if kani::any() {
             Slot::Approval
