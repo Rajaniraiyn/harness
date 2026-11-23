@@ -37,7 +37,7 @@ use std::net::{SocketAddr, TcpListener};
 #[cfg(net_test_tls)]
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -99,6 +99,8 @@ pub(crate) struct Server {
     #[cfg(net_test_tls)]
     config: Arc<rustls::ServerConfig>,
     log: Mutex<Vec<Seen>>,
+    /// The stalled requests whose client has left, and the signal that one more did.
+    closed: (Mutex<Vec<Seen>>, Condvar),
     serial: AtomicU64,
 }
 
@@ -131,6 +133,7 @@ pub(crate) fn start() -> &'static Server {
             #[cfg(net_test_tls)]
             config,
             log: Mutex::new(Vec::new()),
+            closed: (Mutex::new(Vec::new()), Condvar::new()),
             serial: AtomicU64::new(0),
         }));
         #[cfg(net_test_tls)]
@@ -138,7 +141,7 @@ pub(crate) fn start() -> &'static Server {
         #[cfg(not(net_test_tls))]
         let [plain, alt, h2c] = listeners;
         for (listener, origin) in [(plain, Origin::Plain), (alt, Origin::Alt)] {
-            std::thread::spawn(move || accept(server, origin, &listener));
+            spawn("loopback-accept", move || accept(server, origin, &listener));
         }
         #[cfg(net_test_tls)]
         std::thread::spawn(move || h2_runtime(server, h2c, tls));
@@ -213,18 +216,49 @@ impl Server {
             .collect()
     }
 
-    fn record(&self, head: &Head, conn: u64) {
-        let seen = Seen {
+    /// Blocks until a stalled request (`/stall`) matching `path_prefix` has seen its client
+    /// disconnect, and returns how many have by then; `0` after a generous bound, which only
+    /// a failing test reaches.
+    pub(crate) fn wait_disconnected(&self, path_prefix: &str) -> usize {
+        let (closed, signal) = &self.closed;
+        let matching =
+            |closed: &Vec<Seen>| closed.iter().filter(|s| s.matches(path_prefix)).count();
+        let (closed, _) = signal
+            .wait_timeout_while(
+                closed.lock().unwrap_or_else(PoisonError::into_inner),
+                Duration::from_secs(30),
+                |closed| matching(closed) == 0,
+            )
+            .unwrap_or_else(PoisonError::into_inner);
+        matching(&closed)
+    }
+
+    fn seen_of(head: &Head, conn: u64) -> Seen {
+        Seen {
             method: head.method.clone(),
             path: head.target.clone(),
             headers: head.headers.clone(),
             body_len: head.body.len(),
             conn,
-        };
+        }
+    }
+
+    fn record(&self, head: &Head, conn: u64) {
+        let seen = Self::seen_of(head, conn);
         self.log
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push(seen);
+    }
+
+    /// The client of a stalled request left.
+    fn disconnected(&self, head: &Head, conn: u64) {
+        let (closed, signal) = &self.closed;
+        closed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(Self::seen_of(head, conn));
+        signal.notify_all();
     }
 
     fn origin_url(&self, origin: Origin, path: &str) -> String {
@@ -239,11 +273,20 @@ impl Server {
     }
 }
 
+/// A thread named `loopback-*`: the thread census of a client under test sets the server's
+/// threads apart by that prefix.
+fn spawn(name: &str, f: impl FnOnce() + Send + 'static) {
+    std::thread::Builder::new()
+        .name(name.to_owned())
+        .spawn(f)
+        .expect("spawn a loopback server thread");
+}
+
 /// Accept loop: one thread per connection, each stamped with a serial number.
 fn accept(server: &'static Server, origin: Origin, listener: &TcpListener) {
     for stream in listener.incoming().flatten() {
         let id = server.serial.fetch_add(1, Ordering::Relaxed);
-        std::thread::spawn(move || {
+        spawn("loopback-conn", move || {
             // A client hang-up ends the connection; there is nothing to report.
             let _ = stream
                 .set_nodelay(true)
@@ -623,13 +666,22 @@ fn serve<S: Read + Write>(server: &Server, origin: Origin, id: u64, io: S) -> io
         server.record(&head, id);
         let reply = match route(&head, server, origin) {
             Route::Reply(reply) => reply,
-            Route::Silent => return conn.wait_disconnect(),
+            Route::Silent => {
+                let left = conn.wait_disconnect();
+                server.disconnected(&head, id);
+                return left;
+            }
             Route::WebSocket => {
                 ws(&head, &mut conn)?;
                 continue;
             }
         };
-        conn.respond(reply)?;
+        let stalls = matches!(reply.payload, Payload::Stall);
+        let replied = conn.respond(reply);
+        if stalls {
+            server.disconnected(&head, id);
+        }
+        replied?;
     }
     Ok(())
 }

@@ -84,10 +84,10 @@ impl Error {
 
     /// This error with a native code attached.
     #[cfg_attr(
-        not(any(test, windows)),
+        not(any(test, windows, target_os = "linux")),
         expect(
             dead_code,
-            reason = "the Apple, Android and (until U6 lands) Linux stacks attach no native code yet"
+            reason = "the Apple (U8) and Android (U7) stacks attach no native code yet"
         )
     )]
     pub(crate) const fn with_code(self, code: Code) -> Self {

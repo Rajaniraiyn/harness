@@ -33,6 +33,10 @@ enum Repr {
         len: Option<u64>,
     },
     /// A response body fed by a transport's exchange sender, with the declared length.
+    #[cfg_attr(
+        not(any(test, windows, target_os = "linux")),
+        expect(dead_code, reason = "the Apple (U8) and Android (U7) transports make none yet")
+    )]
     Exchange { rx: Receiver, len: Option<u64> },
 }
 
@@ -72,6 +76,10 @@ impl Body {
     }
 
     /// The body of a transport's exchange.
+    #[cfg_attr(
+        not(any(test, windows, target_os = "linux")),
+        expect(dead_code, reason = "the Apple (U8) and Android (U7) transports make none yet")
+    )]
     pub(crate) fn from_exchange(rx: Receiver, len: Option<u64>) -> Self {
         Self {
             repr: Repr::Exchange { rx, len },
