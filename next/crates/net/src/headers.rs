@@ -163,6 +163,19 @@ impl Headers {
         Iter(self.entries.iter())
     }
 
+    /// Like [`iter`](Self::iter), with whether each value is marked sensitive.
+    #[cfg(feature = "http")]
+    pub(crate) fn fields(&self) -> impl Iterator<Item = (&str, &str, bool)> {
+        (self.entries.iter()).map(|e| (&*e.name, &*e.value, e.sensitive))
+    }
+
+    /// Appends a field whose value is marked sensitive (kept beside any of the same name).
+    #[cfg(feature = "http")]
+    pub(crate) fn append_sensitive(&mut self, name: &str, value: &str) -> Result<(), Error> {
+        self.entries.push(Entry::new(name, value, true)?);
+        Ok(())
+    }
+
     /// Removes the credentials a redirect must not carry to another origin: the names in
     /// [`CREDENTIALS`] and every field whose name has a value marked sensitive.
     pub(crate) fn strip_credentials(&mut self) {

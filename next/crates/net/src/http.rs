@@ -9,8 +9,8 @@
 //! - [`Status`] and [`http::StatusCode`] share the range `100..=999`.
 //! - [`Version`] maps to `HTTP/1.1`, `HTTP/2` and `HTTP/3`; `HTTP/1.0` reads as
 //!   [`Version::Http1`], `HTTP/0.9` is refused.
-//! - [`Headers`] and [`http::HeaderMap`] keep every field in order. A [`Headers`] field
-//!   marked sensitive does not carry the mark over.
+//! - [`Headers`] and [`http::HeaderMap`] keep every field in order and the sensitive mark
+//!   of every value (`HeaderValue::set_sensitive`).
 //! - [`Url`] is an absolute http(s) [`http::Uri`].
 
 use std::str::{self, FromStr};
@@ -115,10 +115,13 @@ impl TryFrom<&Headers> for HeaderMap {
     /// [`Kind::Invalid`] if `http` rejects a name or value.
     fn try_from(h: &Headers) -> Result<Self, Error> {
         let mut map = Self::with_capacity(h.iter().len());
-        for (name, value) in h {
+        for (name, value, sensitive) in h.fields() {
+            let mut value =
+                HeaderValue::from_bytes(value.as_bytes()).map_err(|_| invalid("header value"))?;
+            value.set_sensitive(sensitive);
             map.append(
                 HeaderName::from_bytes(name.as_bytes()).map_err(|_| invalid("header name"))?,
-                HeaderValue::from_bytes(value.as_bytes()).map_err(|_| invalid("header value"))?,
+                value,
             );
         }
         Ok(map)
@@ -134,8 +137,13 @@ impl TryFrom<&HeaderMap> for Headers {
     fn try_from(map: &HeaderMap) -> Result<Self, Error> {
         let mut headers = Self::new();
         for (name, value) in map {
-            let value = str::from_utf8(value.as_bytes()).map_err(|_| invalid("header value"))?;
-            headers.append(name.as_str(), value)?;
+            let text = str::from_utf8(value.as_bytes()).map_err(|_| invalid("header value"))?;
+            let value_sensitive = value.is_sensitive();
+            if value_sensitive {
+                headers.append_sensitive(name.as_str(), text)?;
+            } else {
+                headers.append(name.as_str(), text)?;
+            }
         }
         Ok(headers)
     }
@@ -277,5 +285,20 @@ mod tests {
             let uri = Uri::from_str(s).expect("uri");
             assert_eq!(Url::try_from(&uri).expect_err(s).kind, Kind::Invalid, "{s}");
         }
+    }
+
+    #[test]
+    fn the_sensitive_mark_survives_both_ways() {
+        let mut ours = Headers::new();
+        ours.insert_sensitive("authorization", "secret")
+            .expect("header");
+        ours.append("accept", "*/*").expect("header");
+        let theirs = HeaderMap::try_from(&ours).expect("map");
+        assert!(theirs["authorization"].is_sensitive());
+        assert!(!theirs["accept"].is_sensitive());
+        let back = Headers::try_from(&theirs).expect("headers");
+        let marks: Vec<_> = back.fields().map(|(n, _, s)| (n, s)).collect();
+        assert_eq!(marks, [("authorization", true), ("accept", false)]);
+        assert!(!format!("{back:?}").contains("secret"));
     }
 }

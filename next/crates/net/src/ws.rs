@@ -16,13 +16,10 @@
 //! with [`Kind::BodyLimit`](crate::Kind::BodyLimit).
 
 use std::{
-    fmt,
+    fmt, future,
     num::NonZeroU16,
     pin::Pin,
-    sync::{
-        Arc, Mutex, PoisonError,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
     task::{Context, Poll, ready},
 };
 
@@ -80,19 +77,48 @@ type SendFn = dyn FnMut(Message) -> BoxFuture<'static, Result<(), Error>> + Send
 
 /// The send function both halves share: the receiver needs it to answer an oversized
 /// message with 1009, the sender for everything else. The OS socket closes with its last owner.
-struct Lane {
-    send: Mutex<Box<SendFn>>,
-    /// A close has been sent or received: nothing more goes out on drop.
-    closed: AtomicBool,
+struct Lane(Mutex<Wire>);
+
+struct Wire {
+    send: Box<SendFn>,
+    /// A close frame has been started: it is the last frame, only one is ever started.
+    sent_close: bool,
+    /// The peer's close, an error or the end of the stream arrived: nothing is owed on drop.
+    received_close: bool,
 }
 
 impl Lane {
-    /// Starts one send. The future is `'static`, so the lock is held only for the call.
+    fn wire(&self) -> MutexGuard<'_, Wire> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Starts one send; the transmission begins here, the future only reports completion.
+    /// After a close has started every send fails, so a second close is never framed.
     fn start(&self, m: Message) -> BoxFuture<'static, Result<(), Error>> {
-        if matches!(m, Message::Close(_)) {
-            self.closed.store(true, Ordering::Release);
+        let mut wire = self.wire();
+        let closing = wire.sent_close;
+        wire.sent_close |= matches!(m, Message::Close(_));
+        if closing {
+            return Box::pin(future::ready(Err(Error::new(
+                Kind::Cancelled,
+                "websocket is closing",
+            ))));
         }
-        (self.send.lock().unwrap_or_else(PoisonError::into_inner))(m)
+        (wire.send)(m)
+    }
+
+    /// Starts our own close (1001 on drop, 1009 on an oversized message) unless one was
+    /// already started or the peer's close came in.
+    fn goodbye(&self, code: NonZeroU16) {
+        let mut wire = self.wire();
+        if !wire.sent_close && !wire.received_close {
+            wire.sent_close = true;
+            drop((wire.send)(Message::close(code)));
+        }
+    }
+
+    fn received_close(&self) {
+        self.wire().received_close = true;
     }
 }
 
@@ -122,17 +148,18 @@ impl WebSocket {
         incoming: impl futures_core::Stream<Item = Result<Message, Error>> + Send + 'static,
         send: impl FnMut(Message) -> BoxFuture<'static, Result<(), Error>> + Send + 'static,
     ) -> Self {
-        let lane = Arc::new(Lane {
-            send: Mutex::new(Box::new(send)),
-            closed: AtomicBool::new(false),
-        });
+        let lane = Arc::new(Lane(Mutex::new(Wire {
+            send: Box::new(send),
+            sent_close: false,
+            received_close: false,
+        })));
         Self {
             tx: Sender {
                 lane: Arc::clone(&lane),
             },
             rx: Receiver {
                 lane,
-                state: State::Open(Box::pin(incoming)),
+                incoming: Some(Box::pin(incoming)),
             },
         }
     }
@@ -190,12 +217,10 @@ impl Sender {
 }
 
 impl Drop for Sender {
-    /// Sends a 1001 close unless a close already went out or came in. Starting a send is
+    /// Sends a 1001 close unless a close already started or came in. Starting a send is
     /// what transmits (see [`WebSocket::new`]), so the future is dropped unawaited.
     fn drop(&mut self) {
-        if !self.lane.closed.load(Ordering::Acquire) {
-            drop(self.lane.start(Message::close(GOING_AWAY)));
-        }
+        self.lane.goodbye(GOING_AWAY);
     }
 }
 
@@ -204,14 +229,8 @@ impl Drop for Sender {
 /// Fused: after a close, an error or the end of the connection it yields `None` forever.
 pub struct Receiver {
     lane: Arc<Lane>,
-    state: State,
-}
-
-enum State {
-    Open(BoxStream<'static, Result<Message, Error>>),
-    /// Sending the 1009 close; the cap error follows. The incoming stream is already dropped.
-    TooBig(BoxFuture<'static, Result<(), Error>>),
-    Done,
+    /// `None` once the stream has ended.
+    incoming: Option<BoxStream<'static, Result<Message, Error>>>,
 }
 
 impl fmt::Debug for Receiver {
@@ -225,31 +244,24 @@ impl futures_core::Stream for Receiver {
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = &mut *self;
-        loop {
-            match &mut this.state {
-                State::Open(incoming) => {
-                    let item = ready!(incoming.as_mut().poll_next(cx));
-                    match item {
-                        Some(Ok(m)) if m.payload_len() > MAX_MESSAGE => {
-                            this.state = State::TooBig(this.lane.start(Message::close(TOO_BIG)));
-                        }
-                        Some(Ok(Message::Close(_)) | Err(_)) | None => {
-                            this.lane.closed.store(true, Ordering::Release);
-                            this.state = State::Done;
-                            return Poll::Ready(item);
-                        }
-                        item => return Poll::Ready(item),
-                    }
-                }
-                State::TooBig(close) => {
-                    // Whether or not the peer sees the close, the message is refused.
-                    let _ = ready!(close.as_mut().poll(cx));
-                    this.state = State::Done;
-                    let cap = Error::new(Kind::BodyLimit, "websocket message over 16 MiB");
-                    return Poll::Ready(Some(Err(cap)));
-                }
-                State::Done => return Poll::Ready(None),
+        let Some(incoming) = &mut this.incoming else {
+            return Poll::Ready(None);
+        };
+        let item = ready!(incoming.as_mut().poll_next(cx));
+        match item {
+            Some(Ok(m)) if m.payload_len() > MAX_MESSAGE => {
+                // The close starts now and is not waited for: a stalled peer cannot hang us.
+                this.lane.goodbye(TOO_BIG);
+                this.incoming = None;
+                let cap = Error::new(Kind::BodyLimit, "websocket message over 16 MiB");
+                Poll::Ready(Some(Err(cap)))
             }
+            Some(Ok(Message::Close(_)) | Err(_)) | None => {
+                this.lane.received_close();
+                this.incoming = None;
+                Poll::Ready(item)
+            }
+            item => Poll::Ready(item),
         }
     }
 }
@@ -463,5 +475,56 @@ mod tests {
         });
         drop(socket);
         assert_eq!(sent(&log), [Message::Close(None)]);
+    }
+
+    #[test]
+    fn only_one_close_is_ever_framed() {
+        let (mut socket, wire, log) = open();
+        wire.push(Ok(Message::Binary(Bytes::from(vec![0; MAX_MESSAGE + 1]))));
+        testkit::block_on(async {
+            socket.send(Message::Close(None)).await.expect("sent");
+            // A second close, and data after the first, are refused.
+            let again = socket
+                .send(Message::Close(None))
+                .await
+                .expect_err("closing");
+            assert_eq!(again.kind, Kind::Cancelled);
+            let data = socket.send(text("late")).await.expect_err("closing");
+            assert_eq!(data.kind, Kind::Cancelled);
+            // The oversized message still errors, but starts no second close.
+            let cap = next(&mut socket).await.expect("item").expect_err("cap");
+            assert_eq!(cap.kind, Kind::BodyLimit);
+        });
+        drop(socket);
+        assert_eq!(sent(&log), [Message::Close(None)]);
+    }
+
+    #[test]
+    fn the_receivers_1009_and_the_senders_1001_never_both_go_out() {
+        let (socket, wire, log) = open();
+        let (tx, mut rx) = socket.split();
+        wire.push(Ok(Message::Binary(Bytes::from(vec![0; MAX_MESSAGE + 1]))));
+        testkit::block_on(async { assert!(next(&mut rx).await.expect("item").is_err()) });
+        drop(tx);
+        assert_eq!(sent(&log), [Message::close(TOO_BIG)]);
+
+        let (socket, wire, log) = open();
+        let (tx, mut rx) = socket.split();
+        drop(tx);
+        wire.push(Ok(Message::Binary(Bytes::from(vec![0; MAX_MESSAGE + 1]))));
+        testkit::block_on(async { assert!(next(&mut rx).await.expect("item").is_err()) });
+        assert_eq!(sent(&log), [Message::close(GOING_AWAY)]);
+    }
+
+    #[test]
+    fn an_oversized_message_does_not_wait_for_the_close_to_complete() {
+        let wire = Wire::default();
+        let mut socket = WebSocket::new(wire.clone(), |_| Box::pin(std::future::pending()));
+        wire.push(Ok(Message::Binary(Bytes::from(vec![0; MAX_MESSAGE + 1]))));
+        testkit::block_on(async {
+            let cap = next(&mut socket).await.expect("item").expect_err("cap");
+            assert_eq!(cap.kind, Kind::BodyLimit);
+            assert_eq!(next(&mut socket).await, None);
+        });
     }
 }
