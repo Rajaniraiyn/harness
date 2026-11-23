@@ -266,6 +266,8 @@ impl Style {
     pub(crate) const DIM: Style = Style(6);
     /// An unselected menu row.
     pub(crate) const MENU: Style = Style(7);
+    /// Draft text inside the selection.
+    pub(crate) const SELECTION: Style = Style(8);
 }
 
 /// A vertical direction: through rows, menu items or history.
