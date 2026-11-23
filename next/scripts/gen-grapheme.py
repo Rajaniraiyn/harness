@@ -3,21 +3,24 @@
 
     python next/scripts/gen-grapheme.py <ucd-dir> > next/src/cli/term/edit/grapheme/table.rs
 
-<ucd-dir> holds GraphemeBreakProperty.txt, emoji-data.txt, DerivedCoreProperties.txt and
-EastAsianWidth.txt of one Unicode version (https://www.unicode.org/Public/
-<version>/ucd/, the first under auxiliary/, the second under emoji/).
+<ucd-dir> holds GraphemeBreakProperty.txt, emoji-data.txt, emoji-variation-sequences.txt,
+DerivedCoreProperties.txt, PropList.txt and EastAsianWidth.txt of one Unicode version
+(https://www.unicode.org/Public/<version>/ucd/; the first is under auxiliary/, the next two
+under emoji/).
 
 The table is one sorted `u32` per run of code points that share a class:
-`start << 7 | width << 5 | class`; a run ends where the next begins. The class
-folds the three properties UAX #29 needs (Grapheme_Cluster_Break,
-Extended_Pictographic, Indic_Conjunct_Break) into one value; the width is the
-terminal columns of the character alone (0..=3), by the character rules of the
-`unicode-width` crate (Default_Ignorable_Code_Point, Grapheme_Extend, Hangul
-medial and final jamo and a few marks are 0; East_Asian_Width F and W
-are 2; control characters are 0; the rest 1). Hangul syllables are one run: LV vs LVT
-is arithmetic (every 28th syllable is LV). `BLOCKS` indexes the runs by
-256-code-point block below U+20000 (the dense planes), so a lookup searches a
-handful of runs instead of all of them.
+`flags << 28 | start << 7 | width << 5 | class`; a run ends where the next begins. The class
+folds the three properties UAX #29 needs (Grapheme_Cluster_Break, Extended_Pictographic,
+Indic_Conjunct_Break) into one value. The width is the terminal columns of the character
+alone (0..=3), derived as `unicode-width`'s unicode.py derives it (Default_Ignorable_Code_Point,
+Grapheme_Extend, Hangul vowel and trailing jamo, Prepend marks that are not
+Prepended_Concatenation_Mark, a few exceptions: 0; East_Asian_Width F and W, default emoji
+presentation, modifiers and regional indicators: 2; the rest 1). The flags are what its string
+rules read: bit 0 default emoji presentation (but not a modifier or regional indicator), bit 1
+Emoji_Modifier_Base, bit 2 starts an emoji presentation sequence, bit 3 starts a text
+presentation sequence that narrows it. Hangul syllables are one run: LV vs LVT is arithmetic
+(every 28th syllable is LV). `BLOCKS` indexes the runs by 256-code-point block below U+20000
+(the dense planes), so a lookup searches a handful of runs instead of all of them.
 """
 import re
 import sys
@@ -34,11 +37,6 @@ MAX = 0x110000
 SYLLABLES = (0xAC00, 0xD7A3)
 BLOCK_SHIFT = 8
 BLOCKS_END = 0x20000
-# Widths that no property decides: the Hangul choseong filler and Khmer qaa are wide, the
-# Tifinagh consonant joiner is narrow, the Khmer beyyal is three columns, the Devanagari
-# caret and five prepended concatenation marks are zero (all as in `unicode-width`).
-WIDTHS = {0x115F: 2, 0x17A4: 2, 0x2D7F: 1, 0x17D8: 3, 0xA8FA: 0,
-          0x605: 0, 0x70F: 0, 0x890: 0, 0x891: 0, 0x8E2: 0}
 
 
 def ranges(path, want=None):
@@ -69,25 +67,60 @@ def main():
     for lo, hi, rest in ranges(ucd / "DerivedCoreProperties.txt", "InCB"):
         incb[lo:hi + 1] = [rest[1]] * (hi - lo + 1)
 
-    dcp = bytearray(MAX)
-    for lo, hi, _ in ranges(ucd / "DerivedCoreProperties.txt", "Default_Ignorable_Code_Point"):
-        dcp[lo:hi + 1] = b"" * (hi - lo + 1)
-    gext = bytearray(MAX)
-    for lo, hi, _ in ranges(ucd / "DerivedCoreProperties.txt", "Grapheme_Extend"):
-        gext[lo:hi + 1] = b"" * (hi - lo + 1)
+    def marked(path, want):
+        out = bytearray(MAX)
+        for lo, hi, _ in ranges(path, want):
+            out[lo:hi + 1] = bytes([1]) * (hi - lo + 1)
+        return out
+
+    props = ucd / "PropList.txt"
+    emoji = ucd / "emoji-data.txt"
+    dcp = marked(ucd / "DerivedCoreProperties.txt", "Default_Ignorable_Code_Point")
+    gext = marked(ucd / "DerivedCoreProperties.txt", "Grapheme_Extend")
+    pcm = marked(props, "Prepended_Concatenation_Mark")
+    ep = marked(emoji, "Emoji_Presentation")
+    emb = marked(emoji, "Emoji_Modifier_Base")
+    emod = marked(emoji, "Emoji_Modifier")
+    ri = marked(props, "Regional_Indicator")
     eaw = ["N"] * MAX
     for lo, hi, (v,) in ranges(ucd / "EastAsianWidth.txt"):
         eaw[lo:hi + 1] = [v] * (hi - lo + 1)
+    evs, tvs = bytearray(MAX), bytearray(MAX)
+    for line in (ucd / "emoji-variation-sequences.txt").read_text(encoding="utf-8").splitlines():
+        m = re.match(r"([0-9A-F]+) (FE0[EF])\s*; (emoji|text) style", line)
+        if m:
+            (evs if m[2] == "FE0F" else tvs)[int(m[1], 16)] = 1
 
     def width(c):
-        if c in WIDTHS:
-            return WIDTHS[c]
-        if c < 0x20 or 0x7F <= c < 0xA0 or dcp[c] or gext[c] or gcb[c] in ("V", "T"):
+        """Columns of `c` alone, by the character rules of `unicode-width`'s unicode.py."""
+        zero = (dcp[c] or gext[c] or gcb[c] in ("V", "T")
+                or (gcb[c] == "Prepend" and not pcm[c]) or c in (0x605, 0x70F, 0x890, 0x891, 0x8E2, 0xA8FA))
+        if c in (0x115F, 0x2D7F):
+            zero = False
+        if c < 0x20 or 0x7F <= c < 0xA0:
+            return 0
+        if c in (0xFE0F, 0xFE0E, 0xFE01):
+            return 0
+        if c == 0x17D8:
+            return 3
+        if c == 0x17A4 or ep[c] or emod[c] or ri[c]:
+            return 2
+        if c in (0x16D67, 0x16D68):
+            return 1
+        if zero:
             return 0
         return 2 if eaw[c] in ("F", "W") else 1
 
+    # What the string-width rules ask of a character (see `Props` in grapheme.rs): default
+    # emoji presentation (not a modifier or regional indicator), modifier base, emoji
+    # presentation sequence base, and non-ideographic text presentation sequence base.
+    def flags(c):
+        return (ep[c] and not emod[c] and not ri[c]) | emb[c] << 1 | evs[c] << 2 | (
+            tvs[c] and ep[c] and not 0x1F200 <= c < 0x1F300) << 3
+
     cls = [0] * MAX
     wid = [width(c) for c in range(MAX)]
+    flg = [flags(c) for c in range(MAX)]
     for c in range(MAX):
         g, i = gcb[c], incb[c]
         if g == "Other":
@@ -109,12 +142,12 @@ def main():
             name = {"Regional_Indicator": "RegionalIndicator"}.get(g, g)
         cls[c] = NUM[name]
     # ASCII is decided before the table is consulted (`class` in grapheme.rs).
-    key = [cls[c] | wid[c] << 5 for c in range(MAX)]
+    key = [flg[c] << 28 | wid[c] << 5 | cls[c] for c in range(MAX)]
     runs = [c for c in range(0x80, MAX) if key[c] != key[c - 1]]
     if runs[:1] != [0x80]:
         runs.insert(0, 0x80)
-    assert max(wid) < 4 and MAX << 7 <= 1 << 32
-    table = [c << 7 | key[c] for c in runs]
+    assert max(wid) < 4 and MAX << 7 <= 1 << 28
+    table = [key[c] & 0xF000_007F | c << 7 for c in runs]
     # BLOCKS[b]: the run holding the first code point of block b (or the first run).
     blocks, i = [], 0
     for b in range(BLOCKS_END >> BLOCK_SHIFT):
@@ -124,7 +157,7 @@ def main():
     assert len(runs) < 1 << 16
 
     print(f"// Generated by next/scripts/gen-grapheme.py from Unicode {version}; do not edit.")
-    print(f"// {len(table)} runs from U+0080: `start << 7 | width << 5 | class`, sorted.")
+    print(f"// {len(table)} runs from U+0080: `flags << 28 | start << 7 | width << 5 | class`, sorted.")
     print()
     print("/// The Unicode version the table was generated from (checked against the test reference).")
     print("#[cfg(test)]")

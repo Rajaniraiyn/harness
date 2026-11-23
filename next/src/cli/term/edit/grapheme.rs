@@ -9,11 +9,15 @@
 //! kept), and on every test run against `unicode-segmentation` and `unicode-width` of the same
 //! Unicode version, on every code point and on random strings.
 //!
-//! A cluster is as wide as `unicode-width` says its string is: the sum of its characters, except
-//! that an emoji sequence (presentation selector, joiner or skin-tone modifier on a pictograph)
-//! is two columns, and a text presentation selector on a wide emoji makes it one.
-//! Ligatures that span clusters (Arabic lam-alef, Hebrew alef-lamed and the like) are not
-//! merged: a terminal lays those out one cell a character anyway.
+//! A cluster is as wide as `unicode-width` says its string is, which is how the editor measured
+//! one cluster before. The character widths are derived from the UCD the way that crate's
+//! generator derives them; the string rules (emoji presentation sequences, joiner sequences,
+//! skin-tone modifiers, flags, tags, text presentation, Kirat Rai) are [`step`], a port of its
+//! state machine, run over one cluster backwards. Its rules for scripts whose ligatures join
+//! characters of *different* clusters (Arabic lam-alef, Hebrew alef-lamed, Buginese, Tifinagh,
+//! Lisu, Old Turkic, Khmer coeng) never see two clusters at once here, as in the old measuring,
+//! and are not ported; neither is its East Asian (CJK) mode. Control characters are zero columns
+//! (the crate counts them as one); the editor decides on tabs and newlines.
 
 mod table;
 
@@ -74,20 +78,53 @@ const CLASSES: [Class; 17] = [
     Class::Consonant,
 ];
 
-/// Run start in a table entry: the entry shifted down past the width and the class.
+/// Table width numbers: the columns a character takes alone.
+const WIDTHS: [i8; 4] = [0, 1, 2, 3];
+
+/// Run start in a table entry: past the width and the class, below the flags.
 const fn start(run: u32) -> u32 {
-    run >> 7
+    run >> 7 & 0x1F_FFFF
 }
 
-/// Class and width lookups, remembering the last table run: text mostly stays in one script,
-/// so most lookups are two compares.
+/// What the table says about a code point: its UAX #29 class, the columns it takes alone, and the
+/// flags the string-width rules read.
+#[derive(Clone, Copy, Debug)]
+struct Props {
+    class: Class,
+    width: i8,
+    flags: u32,
+}
+
+impl Props {
+    /// A character with an emoji presentation by default (not a modifier or regional indicator).
+    const fn emoji(self) -> bool {
+        self.flags & 1 != 0
+    }
+
+    /// A character that takes an emoji modifier.
+    const fn modifier_base(self) -> bool {
+        self.flags & 2 != 0
+    }
+
+    /// A character that starts an emoji presentation sequence (with U+FE0F).
+    const fn emoji_seq(self) -> bool {
+        self.flags & 4 != 0
+    }
+
+    /// A character a text presentation selector (U+FE0E) narrows to one column.
+    const fn text_seq(self) -> bool {
+        self.flags & 8 != 0
+    }
+}
+
+/// Property lookups, remembering the last table run: text mostly stays in one script, so most
+/// lookups are two compares.
 #[derive(Clone, Debug)]
 struct Lookup {
-    /// The run `[lo, hi)`, its class and its width.
+    /// The run `[lo, hi)` and its properties.
     lo: u32,
     hi: u32,
-    class: Class,
-    width: usize,
+    props: Props,
 }
 
 impl Lookup {
@@ -95,20 +132,33 @@ impl Lookup {
         Self {
             lo: 0,
             hi: 0,
-            class: Class::Other,
-            width: 1,
+            props: Props {
+                class: Class::Other,
+                width: 1,
+                flags: 0,
+            },
         }
     }
 
-    /// The class of `ch` and the columns it takes alone.
-    fn get(&mut self, ch: char) -> (Class, usize) {
+    fn get(&mut self, ch: char) -> Props {
         let cp = u32::from(ch);
         if cp < 0x80 {
-            return match cp {
+            let (class, width) = match cp {
                 0x0a => (Class::Lf, 0),
                 0x0d => (Class::Cr, 0),
                 0x20..0x7f => (Class::Other, 1),
                 _ => (Class::Control, 0),
+            };
+            // Digits, `#` and `*` start emoji (keycap) sequences.
+            let flags = if matches!(ch, '#' | '*' | '0'..='9') {
+                4
+            } else {
+                0
+            };
+            return Props {
+                class,
+                width,
+                flags,
             };
         }
         if !(self.lo..self.hi).contains(&cp) {
@@ -125,13 +175,22 @@ impl Lookup {
             let run = table::RUNS[i];
             self.lo = start(run);
             self.hi = table::RUNS.get(i + 1).map_or(0x11_0000, |&r| start(r));
-            self.class = CLASSES[(run & 31) as usize];
-            self.width = (run >> 5 & 3) as usize;
+            self.props = Props {
+                class: CLASSES[(run & 31) as usize],
+                width: WIDTHS[(run >> 5 & 3) as usize],
+                flags: run >> 28,
+            };
         }
-        match self.class {
-            Class::Syllable if (cp - 0xAC00) % 28 == 0 => (Class::Lv, self.width),
-            Class::Syllable => (Class::Lvt, self.width),
-            class => (class, self.width),
+        match self.props.class {
+            Class::Syllable if (cp - 0xAC00) % 28 == 0 => Props {
+                class: Class::Lv,
+                ..self.props
+            },
+            Class::Syllable => Props {
+                class: Class::Lvt,
+                ..self.props
+            },
+            _ => self.props,
         }
     }
 }
@@ -178,31 +237,7 @@ fn pair(before: Class, after: Class) -> Pair {
     }
 }
 
-/// How the first character of a cluster takes a presentation selector.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Base {
-    /// Not an emoji: the columns are the sum of the characters'.
-    Plain,
-    /// A digit, `#` or `*`: only variation selector 16 makes it an emoji (a keycap).
-    Keycap,
-    /// A pictograph: a joiner, selector 16 or modifier makes it one wide glyph.
-    Emoji,
-    /// A pictograph in the enclosed ideographic supplement, which stays wide as text.
-    Enclosed,
-}
-
-/// What the cluster's selectors and joiners ask of an emoji base.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Presentation {
-    /// Nothing: the columns are the sum of the characters'.
-    Default,
-    /// Variation selector 15: a wide emoji shows as one column of text.
-    Text,
-    /// A joiner, variation selector 16 or modifier: one wide emoji glyph.
-    Glyph,
-}
-
-/// The context-dependent rules and the cluster's width, carried forward from a boundary.
+/// The context-dependent boundary rules, carried forward from a boundary.
 struct Run {
     /// Regional indicators in a row, ending at the previous character.
     flags: usize,
@@ -212,38 +247,21 @@ struct Run {
     emoji_zwj: bool,
     /// Linkers since an Indic consonant (over `InCB=Extend`), while in one.
     conjunct: Option<usize>,
-    /// Columns of the characters so far, summed.
-    columns: usize,
-    /// Columns of the first character.
-    first: usize,
-    base: Base,
-    presentation: Presentation,
 }
 
 impl Run {
-    /// Starts a cluster at `ch`, whose class and width are `class` and `width`.
-    fn new(ch: char, class: Class, width: usize) -> Self {
-        let base = match ch {
-            '\u{1F200}'..='\u{1F2FF}' => Base::Enclosed,
-            '#' | '*' | '0'..='9' => Base::Keycap,
-            _ if class == Class::Pictographic => Base::Emoji,
-            _ => Base::Plain,
-        };
+    fn new(class: Class) -> Self {
         let mut run = Self {
             flags: 0,
             pictograph: false,
             emoji_zwj: false,
             conjunct: None,
-            columns: 0,
-            first: width,
-            base,
-            presentation: Presentation::Default,
         };
-        run.push(ch, class, width);
+        run.push(class);
         run
     }
 
-    fn push(&mut self, ch: char, class: Class, width: usize) {
+    fn push(&mut self, class: Class) {
         self.flags = if class == Class::RegionalIndicator {
             self.flags + 1
         } else {
@@ -257,19 +275,6 @@ impl Run {
             (class, Some(n)) if incb_extend(class) => Some(n),
             _ => None,
         };
-        self.columns += width;
-        match ch {
-            '\u{FE0F}' if self.base != Base::Plain => self.presentation = Presentation::Glyph,
-            '\u{200D}' | '\u{1F3FB}'..='\u{1F3FF}'
-                if !matches!(self.base, Base::Plain | Base::Keycap) =>
-            {
-                self.presentation = Presentation::Glyph;
-            }
-            '\u{FE0E}' if self.presentation == Presentation::Default => {
-                self.presentation = Presentation::Text;
-            }
-            _ => {}
-        }
     }
 
     fn joins(&self, before: Class, after: Class) -> bool {
@@ -281,15 +286,127 @@ impl Run {
             Pair::Flag => self.flags % 2 == 1,
         }
     }
+}
 
-    /// Terminal columns of the cluster.
-    fn columns(&self) -> usize {
-        match (self.base, self.presentation) {
-            (Base::Plain, _) | (_, Presentation::Default) => self.columns,
-            (_, Presentation::Glyph) => 2,
-            (Base::Emoji, Presentation::Text) if self.first == 2 => 1,
-            (_, Presentation::Text) => self.columns,
+/// What the width rules remember of the characters after the current one: the state of the
+/// `unicode-width` string machine, which reads a string backwards.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Info {
+    Default,
+    /// An emoji modifier (skin tone).
+    Modifier,
+    /// A regional indicator, then several.
+    Ri,
+    ManyRi,
+    /// A character with a default emoji presentation, or a finished emoji.
+    Emoji,
+    /// A joiner before an emoji; with variation selector 16 before it; after a keycap enclosure.
+    Zwj,
+    Vs16Zwj,
+    Keycap,
+    Vs16Keycap,
+    /// A joiner before regional indicators: one, an even number, an odd number.
+    RiZwj,
+    EvenRiZwj,
+    OddRiZwj,
+    /// A tag sequence's cancel tag, then that many tag letters or digits.
+    TagEnd,
+    TagA(u8),
+    TagD(u8),
+    /// Variation selector 15, 16, or 2 (the unicode-width rule for quotation marks).
+    Vs15,
+    Vs16,
+    Vs123,
+    /// Kirat Rai vowel signs E and AI.
+    KiratE,
+    KiratAi,
+}
+
+impl Info {
+    const fn emoji_selected(self) -> bool {
+        matches!(self, Self::Vs16 | Self::Vs16Zwj | Self::Vs16Keycap)
+    }
+
+    /// The state a character leaves on its own.
+    const fn of(ch: char, props: Props) -> Self {
+        match ch {
+            '\u{FE0F}' => Self::Vs16,
+            '\u{FE0E}' => Self::Vs15,
+            '\u{FE01}' => Self::Vs123,
+            '\u{16D67}' => Self::KiratE,
+            '\u{16D68}' => Self::KiratAi,
+            '\u{1F3FB}'..='\u{1F3FF}' => Self::Modifier,
+            '\u{1F1E6}'..='\u{1F1FF}' => Self::Ri,
+            _ if props.emoji() => Self::Emoji,
+            _ => Self::Default,
         }
+    }
+}
+
+/// The columns `ch` adds and the state it leaves, given the state `next` of the characters after
+/// it: `width_in_str` of `unicode-width` (non-CJK), restricted to what one cluster can reach.
+fn step(ch: char, props: Props, mut next: Info) -> (i8, Info) {
+    use Info::{
+        Default, Emoji, EvenRiZwj, Keycap, KiratAi, KiratE, ManyRi, Modifier, OddRiZwj, Ri, RiZwj,
+        TagA, TagD, TagEnd, Vs15, Vs16, Vs16Keycap, Vs16Zwj, Vs123, Zwj,
+    };
+    if next.emoji_selected() {
+        if props.emoji_seq() {
+            let joined = matches!(next, Vs16Zwj | Vs16Keycap);
+            return (if joined { 0 } else { 2 }, Emoji);
+        }
+        next = Default;
+    }
+    if ch <= '\u{A0}' {
+        return (props.width, Default);
+    }
+    if next == Default {
+        return (props.width, Info::of(ch, props));
+    }
+    match ch {
+        '\u{FE0F}' => {
+            let state = match next {
+                Zwj => Vs16Zwj,
+                Keycap => Vs16Keycap,
+                _ => Vs16,
+            };
+            return (0, state);
+        }
+        '\u{FE01}' => return (0, Vs123),
+        '\u{FE0E}' => return (0, Vs15),
+        _ => {}
+    }
+    if next == Vs15 {
+        if props.text_seq() {
+            return (1, Default);
+        }
+        next = Default;
+    } else if next == Vs123 {
+        if matches!(ch, '\u{2018}' | '\u{2019}' | '\u{201C}' | '\u{201D}') {
+            return (2, Default);
+        }
+        next = Default;
+    }
+    match (next, ch) {
+        (KiratE, '\u{16D63}' | '\u{16D69}') | (KiratAi, '\u{16D63}') => (0, Default),
+        (KiratE, '\u{16D67}') => (0, KiratAi),
+        (KiratE, '\u{16D68}') => (1, KiratE),
+        (Modifier, _) if props.modifier_base() => (0, Emoji),
+        (Ri | ManyRi, '\u{1F1E6}'..='\u{1F1FF}') => (1, ManyRi),
+        (Emoji | ManyRi | EvenRiZwj | OddRiZwj | Modifier, '\u{200D}') => (0, Zwj),
+        (Zwj, '\u{20E3}') => (0, Keycap),
+        (Zwj, '\u{1F1E6}'..='\u{1F1FF}') => (1, RiZwj),
+        (RiZwj | OddRiZwj, '\u{1F1E6}'..='\u{1F1FF}') => (-1, EvenRiZwj),
+        (EvenRiZwj, '\u{1F1E6}'..='\u{1F1FF}') => (3, OddRiZwj),
+        (Zwj, '\u{1F3FB}'..='\u{1F3FF}') => (0, Modifier),
+        (Zwj, '\u{E007F}') => (0, TagEnd),
+        (TagEnd, '\u{E0061}'..='\u{E007A}') => (0, TagA(1)),
+        (TagA(n @ 1..=5), '\u{E0061}'..='\u{E007A}') => (0, TagA(n + 1)),
+        (TagEnd | TagA(1..=4), '\u{E0030}'..='\u{E0039}') => (0, TagD(1)),
+        (TagD(n @ 1..=2), '\u{E0030}'..='\u{E0039}') => (0, TagD(n + 1)),
+        (TagA(3..=6) | TagD(3), '\u{1F3F4}') => (0, Emoji),
+        (Zwj, _) if props.emoji() => (0, Emoji),
+        _ => (props.width, Info::of(ch, props)),
     }
 }
 
@@ -306,21 +423,28 @@ impl<'a> Iterator for Clusters<'a> {
     fn next(&mut self) -> Option<Self::Item> {
         let mut chars = self.rest.chars();
         let first = chars.next()?;
-        let (mut before, width) = self.look.get(first);
-        let mut run = Run::new(first, before, width);
+        let mut before = self.look.get(first).class;
+        let mut run = Run::new(before);
         let mut end = first.len_utf8();
         for ch in chars {
-            let (after, width) = self.look.get(ch);
+            let after = self.look.get(ch).class;
             if !run.joins(before, after) {
                 break;
             }
-            run.push(ch, after, width);
+            run.push(after);
             before = after;
             end += ch.len_utf8();
         }
         let (cluster, rest) = self.rest.split_at(end);
         self.rest = rest;
-        Some((cluster, run.columns()))
+        let mut columns = 0_isize;
+        let mut next = Info::Default;
+        for ch in cluster.chars().rev() {
+            let (add, info) = step(ch, self.look.get(ch), next);
+            columns += isize::from(add);
+            next = info;
+        }
+        Some((cluster, columns.max(0).unsigned_abs()))
     }
 }
 
@@ -425,6 +549,9 @@ mod tests {
         assert_eq!(width("\u{231A}\u{FE0E}"), 1);
         assert_eq!(width("1\u{FE0F}\u{20E3}"), 2);
         assert_eq!(width("\u{1F44D}\u{1F3FD}"), 2);
+        assert_eq!(width("\u{2764}\u{1F3FB}"), 3);
+        assert_eq!(width("#\u{200D}"), 1);
+        assert_eq!(width("\u{00A9}\u{200D}"), 1);
         assert_eq!(width("🚀"), 2);
         assert_eq!(width("\u{1100}\u{1161}\u{11A8}"), 2);
         assert_eq!(width("\u{17D8}"), 3);
@@ -575,17 +702,30 @@ mod tests {
     }
 
     #[test]
-    fn every_code_point_with_a_selector_is_as_wide_as_unicode_width() {
+    fn every_code_point_in_a_sequence_is_as_wide_as_unicode_width() {
+        let sequences = [
+            "{}\u{FE0F}",
+            "{}\u{FE0E}",
+            "{}\u{FE01}",
+            "{}\u{200D}",
+            "{}\u{200D}\u{1F600}",
+            "{}\u{1F3FD}",
+            "{}\u{FE0F}\u{20E3}",
+            "{}\u{20E3}",
+            "\u{1F600}\u{200D}{}",
+            "\u{1F44D}{}",
+            "\u{1F1FA}{}",
+            "\u{2764}\u{FE0F}\u{200D}{}",
+            "1\u{FE0F}\u{20E3}\u{200D}{}",
+            "\u{1F3F4}\u{E0067}{}\u{E007F}",
+            "\u{16D63}{}",
+            "{}\u{16D67}",
+        ];
         every_code_point(|ch| {
-            for tail in ["\u{FE0F}", "\u{FE0E}", "\u{200D}", "\u{1F3FD}", "\u{20E3}", "x"] {
-                let s = format!("{ch}{tail}");
+            for sequence in sequences {
+                let s = sequence.replace("{}", ch.encode_utf8(&mut [0; 4]));
                 if s.graphemes(true).count() == 1 {
-                    assert_eq!(
-                        width(&s),
-                        reference_width(&s),
-                        "U+{:04X} then {tail:?}",
-                        u32::from(ch)
-                    );
+                    assert_eq!(width(&s), reference_width(&s), "{s:?}");
                 }
             }
         });
