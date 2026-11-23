@@ -46,7 +46,8 @@ scan() {
 }
 
 # §B.2: the workspace edges (normal + build) are exactly the graph; dev edges are testkit
-# plus harness -> net with `testing`.
+# plus net with `testing` (from harness, and from net itself so its integration tests see
+# MockTransport).
 check_edges() {
   local want have diffs
   want=$(printf '%s\n' "harness net" "harness rt" "net rt" | sort)
@@ -56,7 +57,7 @@ check_edges() {
   diffs=$(comm -3 <(echo "$want") <(echo "$have") | sed 's/^\t/unexpected edge: /;t;s/^/missing edge: /')
   diffs+=$'\n'$(jq -r '.packages | map(select(.source == null)) as $ws | ($ws | map(.name)) as $names
     | $ws[] as $p | $p.dependencies[] | select(.kind == "dev") | select(.name as $d | $names | any(. == $d))
-    | select(.name != "testkit" and ($p.name != "harness" or .name != "net" or (.features | index("testing")) == null))
+    | select(.name != "testkit" and (($p.name != "harness" and $p.name != "net") or .name != "net" or (.features | index("testing")) == null))
     | "dev edge not allowed: \($p.name) -> \(.name)"' <<<"$META" | nocr)
   report "edges: rt <- net <- harness; testkit dev-only (SPEC §B.2)" "$diffs"
 }
