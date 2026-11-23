@@ -71,8 +71,11 @@ struct Params {
     fields: [Option<u32>; 6],
     /// Index of the field being read.
     at: u8,
-    /// In a `:` sub-parameter (kitty): digits are skipped, the first one is kept.
+    /// In a `:` sub-parameter (kitty): digits are skipped, the first one is kept, except
+    /// the event type of the modifier field (`mods:event`).
     sub: bool,
+    /// Kitty's event type: 1 press, 2 repeat, 3 release.
+    event: Option<u32>,
     /// Any parameter byte seen (the marker must come first).
     seen: bool,
     /// `<`, `=`, `>` or `?` leading the parameters, else 0.
@@ -89,7 +92,11 @@ impl Params {
         match b {
             b'0'..=b'9' if self.inter != 0 => self.bad = true,
             b'0'..=b'9' => {
-                if !self.sub {
+                if self.sub && self.at == 1 {
+                    let digit = u32::from(b - b'0');
+                    let event = self.event.unwrap_or(0);
+                    self.event = Some(event.saturating_mul(10).saturating_add(digit));
+                } else if !self.sub {
                     let field = &mut self.fields[usize::from(self.at)];
                     let digit = u32::from(b - b'0');
                     *field = Some(field.unwrap_or(0).saturating_mul(10).saturating_add(digit));
@@ -125,9 +132,12 @@ enum State {
     Ss3 { alt: Mods, mods: Option<u8> },
     /// After `ESC [`.
     Csi { alt: Mods, params: Params },
-    /// After `ESC ]`: swallowed up to `BEL` or `ESC \`. `seen`: a body byte arrived;
-    /// `esc`: the last byte was `ESC`.
-    Osc { seen: bool, esc: bool },
+    /// After `ESC [ [` (the Linux console's F1 to F5 are `ESC [ [ A` to `E`).
+    Linux { alt: Mods },
+    /// After `ESC ]` (OSC), `ESC P` (DCS), `ESC X` (SOS), `ESC ^` (PM) or `ESC _` (APC): the
+    /// string is swallowed up to `BEL` or `ESC \`. `lead` is the byte after `ESC`; `seen`: a
+    /// body byte arrived; `esc`: the last byte was `ESC`.
+    Str { lead: u8, seen: bool, esc: bool },
     /// A UTF-8 character of `want` bytes, `len` so far.
     Utf8 {
         alt: Mods,
@@ -191,7 +201,9 @@ impl Decoder {
         match std::mem::take(&mut self.state) {
             State::Esc { alt } => Some(key(KeyCode::Esc, Mods::NONE, alt)),
             State::Ss3 { mods: None, .. } => Some(key(KeyCode::Char('O'), Mods::NONE, Mods::ALT)),
-            State::Osc { seen: false, .. } => Some(key(KeyCode::Char(']'), Mods::NONE, Mods::ALT)),
+            State::Str {
+                lead, seen: false, ..
+            } => Some(key(KeyCode::Char(char::from(lead)), Mods::NONE, Mods::ALT)),
             _ => None,
         }
     }
@@ -209,8 +221,9 @@ impl Decoder {
                         }
                     }
                     b'O' => self.state = State::Ss3 { alt, mods: None },
-                    b']' => {
-                        self.state = State::Osc {
+                    b']' | b'P' | b'X' | b'^' | b'_' => {
+                        self.state = State::Str {
+                            lead: b,
                             seen: false,
                             esc: false,
                         }
@@ -257,8 +270,16 @@ impl Decoder {
                     None
                 }
             },
-            State::Osc { esc: false, .. } => self.osc(b),
-            State::Osc { esc: true, .. } => self.osc_esc(b),
+            State::Linux { alt } => {
+                self.state = State::Ground;
+                matches!(b, b'A'..=b'E').then(|| key(KeyCode::F(b - b'A' + 1), Mods::NONE, alt))
+            }
+            State::Str {
+                lead, esc: false, ..
+            } => self.string(b, lead),
+            State::Str {
+                lead, esc: true, ..
+            } => self.string_esc(b, lead),
             State::Utf8 {
                 alt,
                 bytes,
@@ -269,12 +290,13 @@ impl Decoder {
         }
     }
 
-    /// A byte inside an OSC string.
-    fn osc(&mut self, b: u8) -> Option<Input> {
+    /// A byte inside a string introduced by `lead`.
+    fn string(&mut self, b: u8, lead: u8) -> Option<Input> {
         self.state = match b {
             // BEL, CAN, SUB end it.
             0x07 | 0x18 | 0x1a => State::Ground,
-            _ => State::Osc {
+            _ => State::Str {
+                lead,
                 seen: true,
                 esc: b == 0x1b,
             },
@@ -282,16 +304,16 @@ impl Decoder {
         None
     }
 
-    /// The byte after an `ESC` inside an OSC string: `\` completes ST, the terminators and
-    /// `ESC` act as in [`Decoder::osc`]; any other byte ends the string, and the `ESC`
+    /// The byte after an `ESC` inside a string: `\` completes ST, the terminators and
+    /// `ESC` act as in [`Decoder::string`]; any other byte ends the string, and the `ESC`
     /// starts a new sequence with it.
-    fn osc_esc(&mut self, b: u8) -> Option<Input> {
+    fn string_esc(&mut self, b: u8, lead: u8) -> Option<Input> {
         match b {
             b'\\' => {
                 self.state = State::Ground;
                 None
             }
-            0x07 | 0x18 | 0x1a | 0x1b => self.osc(b),
+            0x07 | 0x18 | 0x1a | 0x1b => self.string(b, lead),
             _ => {
                 self.state = State::Esc { alt: Mods::NONE };
                 self.step(b)
@@ -378,7 +400,15 @@ impl Decoder {
             _ => return None,
         }
         let mods = p.mods();
+        // Kitty key releases are no input; a repeat is a press.
+        if p.event == Some(3) {
+            return None;
+        }
         match fin {
+            b'[' if !p.seen => {
+                self.state = State::Linux { alt };
+                None
+            }
             b'A'..=b'D' | b'H' | b'F' => Some(key(cursor_key(fin)?, mods, alt)),
             b'P'..=b'S' if p.get(0).is_none_or(|n| n == 1) => Some(key(ss3_key(fin)?, mods, alt)),
             b'Z' => Some(key(KeyCode::BackTab, mods, alt)),
@@ -486,11 +516,38 @@ fn ss3_key(final_byte: u8) -> Option<KeyCode> {
 /// fixterms / kitty `CSI code ; mods u` and xterm `CSI 27 ; mods ; code ~`.
 fn codepoint_key(cp: u32, mods: Mods, alt: Mods) -> Option<Input> {
     match cp {
-        13 => Some(key(KeyCode::Enter, mods, alt)),
+        13 | 57414 => Some(key(KeyCode::Enter, mods, alt)),
         9 if mods == Mods::SHIFT => Some(key(KeyCode::BackTab, Mods::NONE, alt)),
         9 => Some(key(KeyCode::Tab, mods, alt)),
         8 | 127 => Some(key(KeyCode::Backspace, mods, alt)),
         27 => Some(key(KeyCode::Esc, mods, alt)),
+        // Kitty's functional keys live in the private-use block: F13 to F35 and the keypad
+        // map to ours; lock, media and modifier keys have no meaning here.
+        57376..=57398 => Some(key(KeyCode::F((cp - 57363) as u8), mods, alt)),
+        57399..=57408 => Some(key(
+            KeyCode::Char(char::from(b'0' + (cp - 57399) as u8)),
+            mods,
+            alt,
+        )),
+        57409..=57413 | 57415 | 57416 => {
+            let ch = [b'.', b'/', b'*', b'-', b'+', 0, b'=', b','][(cp - 57409) as usize];
+            Some(key(KeyCode::Char(char::from(ch)), mods, alt))
+        }
+        57417..=57424 | 57426 => {
+            let code = match cp {
+                57417 => KeyCode::Left,
+                57418 => KeyCode::Right,
+                57419 => KeyCode::Up,
+                57420 => KeyCode::Down,
+                57421 => KeyCode::PageUp,
+                57422 => KeyCode::PageDown,
+                57423 => KeyCode::Home,
+                57424 => KeyCode::End,
+                _ => KeyCode::Delete,
+            };
+            Some(key(code, mods, alt))
+        }
+        0xe000..=0xf8ff => None,
         cp => Some(key(
             KeyCode::Char(char::from_u32(cp).filter(|c| !c.is_control())?),
             mods,
@@ -685,6 +742,76 @@ mod tests {
         assert_eq!(keys(b"\x1b]"), [k(KeyCode::Char(']'), Mods::ALT)]);
         // An OSC whose terminator never comes is dropped, and decoding goes on.
         assert_eq!(events(&[b"\x1b]0;ti", b"x"]), [ch('x')]);
+    }
+
+    #[test]
+    fn kitty_releases_are_dropped_and_repeats_are_presses() {
+        assert_eq!(
+            keys(b"\x1b[13;1:3u\x1b[13;1:1u\x1b[13;1:2u\x1b[97;5:3u\x1b[1;5:3A\x1b[1;5:2A\x1b[3;1:3~"),
+            [
+                plain(KeyCode::Enter),
+                plain(KeyCode::Enter),
+                k(KeyCode::Up, Mods::CTRL),
+            ]
+        );
+    }
+
+    #[test]
+    fn kitty_functional_codes_map_or_drop() {
+        assert_eq!(
+            keys(b"\x1b[57376u\x1b[57398;2u\x1b[57399u\x1b[57408u\x1b[57409u\x1b[57414u\x1b[57417u\x1b[57423;5u\x1b[57426u\x1b[57421u"),
+            [
+                plain(KeyCode::F(13)),
+                k(KeyCode::F(35), Mods::SHIFT),
+                ch('0'),
+                ch('9'),
+                ch('.'),
+                plain(KeyCode::Enter),
+                plain(KeyCode::Left),
+                k(KeyCode::Home, Mods::CTRL),
+                plain(KeyCode::Delete),
+                plain(KeyCode::PageUp),
+            ]
+        );
+        // Lock, insert, begin, media and modifier keys: nothing is inserted.
+        assert_eq!(
+            keys(b"\x1b[57358u\x1b[57425u\x1b[57427u\x1b[57428u\x1b[57441u\x1b[63743uq"),
+            [ch('q')]
+        );
+    }
+
+    #[test]
+    fn linux_console_function_keys() {
+        assert_eq!(
+            keys(b"\x1b[[A\x1b[[E\x1b\x1b[[B"),
+            [
+                plain(KeyCode::F(1)),
+                plain(KeyCode::F(5)),
+                k(KeyCode::F(2), Mods::ALT)
+            ]
+        );
+        // Not F keys: dropped whole, the next bytes are their own keys.
+        assert_eq!(keys(b"\x1b[[Zq"), [ch('q')]);
+        assert_eq!(events(&[b"\x1b[[", b"q"]), [ch('q')]);
+    }
+
+    #[test]
+    fn dcs_apc_pm_sos_strings_are_swallowed() {
+        assert_eq!(keys(b"\x1bP1$r0m\x1b\\a"), [ch('a')]);
+        assert_eq!(keys(b"\x1b_Gi=1;OK\x1b\\b"), [ch('b')]);
+        assert_eq!(
+            keys(b"\x1b^privacy\x07c\x1bXsos\x1b\\d"),
+            [ch('c'), ch('d')]
+        );
+        // A string with no body, then silence, is Alt+that character.
+        for &lead in b"PX^_" {
+            assert_eq!(
+                keys(&[0x1b, lead]),
+                [k(KeyCode::Char(char::from(lead)), Mods::ALT)]
+            );
+        }
+        // An unterminated one is dropped at the gap.
+        assert_eq!(events(&[b"\x1bPabc", b"x"]), [ch('x')]);
     }
 
     #[test]
@@ -946,6 +1073,7 @@ mod tests {
         b"\x1b[?9001;1$y\x1b[?61;1;6c",
         b"\x1b[I\x1b[O\x1b[8;24;80t",
         b"\x1b[<0;10;5M\x1b]0;title\x07x\x1b]11;rgb:0/0/0\x1b\\y",
+        b"\x1b[13;1:3u\x1b[[A\x1bP1$r\x1b\\z\x1b[57399u",
         "\x1b\u{e9}\u{e9}\u{1f44d}\u{20ac}".as_bytes(),
         b"\xe1ab\xff\x80\x1b\x1b[A\x1b\x1ba",
     ];
