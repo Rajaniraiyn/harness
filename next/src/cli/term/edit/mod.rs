@@ -9,6 +9,7 @@
 mod editor;
 mod frame;
 mod grapheme;
+mod vt;
 
 use std::ops::{BitOr, BitOrAssign};
 
