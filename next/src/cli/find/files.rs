@@ -820,15 +820,18 @@ mod tests {
         let second = files(&["z/file"]);
         let mut scratch = Scratch::default();
         let limit = NonZeroUsize::MIN;
+        // One fixed clock: the cache is bounded by count here, not by how long
+        // the (possibly slow, e.g. under Miri) searches take.
+        let now = Instant::now();
         for size in 0..=RECENT_MAX {
-            let query = format!("file{size}");
-            first.search(&query, limit, &mut scratch).count();
+            let text = format!("file{size}");
+            let typed = super::score::Query::new(&text);
+            scratch.rank(&first, &text, &typed, limit.get(), now);
         }
         assert_eq!(scratch.recent.len(), RECENT_MAX);
         assert_eq!(scratch.recent[0].query, "file1");
 
         let query = super::score::Query::new("file");
-        let now = Instant::now();
         scratch.rank(&first, "file", &query, 1, now);
         scratch.rank(&first, "file", &query, 1, now + RECENT_FOR / 2);
         assert_eq!(scratch.recent.last().unwrap().when, now);
