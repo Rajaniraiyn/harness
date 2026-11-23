@@ -219,9 +219,11 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "futures-core",
+ "libc",
  "memchr",
  "net",
  "rt",
+ "rustix",
  "serde",
  "testkit",
  "unicode-segmentation",
