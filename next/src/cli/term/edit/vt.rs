@@ -257,7 +257,8 @@ impl Decoder {
                     None
                 }
             },
-            State::Osc { esc, .. } => self.osc(b, esc),
+            State::Osc { esc: false, .. } => self.osc(b),
+            State::Osc { esc: true, .. } => self.osc_esc(b),
             State::Utf8 {
                 alt,
                 bytes,
@@ -268,29 +269,34 @@ impl Decoder {
         }
     }
 
-    /// A byte inside an OSC string; `esc`: the last one was `ESC`.
-    fn osc(&mut self, b: u8, esc: bool) -> Option<Input> {
-        self.state = State::Osc {
-            seen: true,
-            esc: false,
+    /// A byte inside an OSC string.
+    fn osc(&mut self, b: u8) -> Option<Input> {
+        self.state = match b {
+            // BEL, CAN, SUB end it.
+            0x07 | 0x18 | 0x1a => State::Ground,
+            _ => State::Osc {
+                seen: true,
+                esc: b == 0x1b,
+            },
         };
-        match (esc, b) {
-            // ST, BEL, CAN, SUB.
-            (true, b'\\') | (_, 0x07 | 0x18 | 0x1a) => self.state = State::Ground,
-            (_, 0x1b) => {
-                self.state = State::Osc {
-                    seen: true,
-                    esc: true,
-                }
-            }
-            // `ESC` and a byte that is no ST: a new sequence.
-            (true, _) => {
-                self.state = State::Esc { alt: Mods::NONE };
-                return self.step(b);
-            }
-            (false, _) => {}
-        }
         None
+    }
+
+    /// The byte after an `ESC` inside an OSC string: `\` completes ST, the terminators and
+    /// `ESC` act as in [`Decoder::osc`]; any other byte ends the string, and the `ESC`
+    /// starts a new sequence with it.
+    fn osc_esc(&mut self, b: u8) -> Option<Input> {
+        match b {
+            b'\\' => {
+                self.state = State::Ground;
+                None
+            }
+            0x07 | 0x18 | 0x1a | 0x1b => self.osc(b),
+            _ => {
+                self.state = State::Esc { alt: Mods::NONE };
+                self.step(b)
+            }
+        }
     }
 
     /// A byte of a UTF-8 character: `len` of `want` bytes are in `bytes`.
