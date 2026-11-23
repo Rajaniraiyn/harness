@@ -2,6 +2,12 @@
 //!
 //! Filled by U9a; until then a compiling stub.
 
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the link layer (u9a-link) drives it")
+)]
+mod tls;
+
 use crate::{BoxFuture, Config, Error, Request, Response, Transport};
 
 /// The Winsock transport.
