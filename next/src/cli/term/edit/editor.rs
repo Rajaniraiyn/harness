@@ -197,6 +197,7 @@ impl Editor {
             let to_u16 = |n| u16::try_from(n).unwrap_or(u16::MAX);
             frame.set_cursor(to_u16(stop.row), to_u16(stop.col));
         }
+        frame.end_draft();
         self.menu.render(width, frame);
     }
 

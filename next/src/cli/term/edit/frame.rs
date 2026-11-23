@@ -47,10 +47,15 @@ impl Row {
 }
 
 /// What a GUI or `tty::Term` renders: rows and the cursor.
+///
+/// The leading rows are the draft (the prompt and the input); any rows after
+/// [`draft_rows`](Frame::draft_rows) are the menu below it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Frame {
     rows: Vec<Row>,
     cursor: (u16, u16),
+    /// Rows that are the draft, once [`end_draft`](Frame::end_draft) marked its end.
+    draft: Option<usize>,
 }
 
 impl Frame {
@@ -65,10 +70,23 @@ impl Frame {
         self.cursor
     }
 
+    /// How many leading rows are the draft; the rest are the menu. Every row is the draft
+    /// until [`end_draft`](Frame::end_draft) is called.
+    #[must_use]
+    pub(crate) fn draft_rows(&self) -> usize {
+        self.draft.unwrap_or(self.rows.len()).min(self.rows.len())
+    }
+
+    /// Ends the draft: the rows pushed from now on are the menu.
+    pub(crate) fn end_draft(&mut self) {
+        self.draft = Some(self.rows.len());
+    }
+
     /// Empties the frame, keeping its allocations for the next render.
     pub(crate) fn clear(&mut self) {
         self.rows.clear();
         self.cursor = (0, 0);
+        self.draft = None;
     }
 
     /// Starts a new, empty row and returns it.

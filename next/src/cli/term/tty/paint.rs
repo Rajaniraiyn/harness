@@ -130,6 +130,26 @@ impl Shape {
     }
 }
 
+/// What the terminal can show, decided once when the terminal opens (`TERM`, `NO_COLOR`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Caps {
+    /// OSC 133 semantic marks.
+    pub(super) marks: bool,
+    /// Synchronized output (`CSI ? 2026 h` / `l`).
+    pub(super) sync: bool,
+    /// SGR styles; off under `NO_COLOR`.
+    pub(super) styles: bool,
+}
+
+impl Caps {
+    /// A terminal that shows everything.
+    pub(super) const ALL: Self = Self {
+        marks: true,
+        sync: true,
+        styles: true,
+    };
+}
+
 /// The live frame on screen and the VT bytes staged to change it.
 ///
 /// Committed output ([`print`](Painter::print)) goes above the live frame and is never
@@ -140,6 +160,7 @@ impl Shape {
 pub(super) struct Painter {
     out: Vec<u8>,
     cols: u16,
+    caps: Caps,
     painted: Shape,
     next: Shape,
     at: Cursor,
@@ -150,11 +171,12 @@ pub(super) struct Painter {
 }
 
 impl Painter {
-    /// A painter for a terminal `cols` columns wide, with nothing painted.
-    pub(super) fn new(cols: u16) -> Self {
+    /// A painter for a terminal `cols` columns wide that shows `caps`, with nothing painted.
+    pub(super) fn new(cols: u16, caps: Caps) -> Self {
         Self {
             out: Vec::new(),
             cols: cols.max(1),
+            caps,
             painted: Shape::default(),
             next: Shape::default(),
             at: Cursor::default(),
@@ -235,9 +257,10 @@ impl Painter {
     pub(super) fn draw(&mut self, frame: &Frame) {
         self.next.clear();
         for row in frame.rows().take(usize::from(u16::MAX)) {
+            let marks = self.prompt && self.caps.marks;
             let mark = match self.next.lines.last() {
-                None if self.prompt => Mark::Prompt,
-                Some(prev) if self.prompt && !prev.soft => Mark::Continuation,
+                None if marks => Mark::Prompt,
+                Some(prev) if marks && !prev.soft => Mark::Continuation,
                 _ => Mark::None,
             };
             self.next.push(row, mark);
@@ -486,7 +509,7 @@ mod tests {
 
     #[test]
     fn first_paint_is_one_synchronized_write() {
-        let mut p = Painter::new(40);
+        let mut p = Painter::new(40, Caps::ALL);
         p.draw(&prompted("hi"));
         assert_eq!(
             take(&mut p),
@@ -496,7 +519,7 @@ mod tests {
 
     #[test]
     fn styles_reset_at_the_end_of_a_run_that_needs_it() {
-        let mut p = Painter::new(40);
+        let mut p = Painter::new(40, Caps::ALL);
         let mut frame = Frame::default();
         let row = frame.push_row();
         row.push("a", Style::DIM);
@@ -512,7 +535,7 @@ mod tests {
 
     #[test]
     fn identical_redraw_stages_nothing() {
-        let mut p = Painter::new(40);
+        let mut p = Painter::new(40, Caps::ALL);
         p.draw(&prompted("hi"));
         p.staged().clear();
         let capacity = p.staged().capacity();
@@ -523,7 +546,7 @@ mod tests {
 
     #[test]
     fn a_one_character_edit_rewrites_only_its_row() {
-        let mut p = Painter::new(40);
+        let mut p = Painter::new(40, Caps::ALL);
         let two = plain(&[("keep", false), ("ab", false)], (1, 2));
         p.draw(&two);
         p.staged().clear();
@@ -533,7 +556,7 @@ mod tests {
 
     #[test]
     fn cursor_only_change_is_a_bare_move() {
-        let mut p = Painter::new(40);
+        let mut p = Painter::new(40, Caps::ALL);
         p.draw(&plain(&[("abc", false)], (0, 3)));
         p.staged().clear();
         p.draw(&plain(&[("abc", false)], (0, 1)));
@@ -544,7 +567,7 @@ mod tests {
 
     #[test]
     fn a_shorter_row_is_erased_to_its_end_first() {
-        let mut p = Painter::new(40);
+        let mut p = Painter::new(40, Caps::ALL);
         p.draw(&plain(&[("abcdef", false)], (0, 6)));
         p.staged().clear();
         p.draw(&plain(&[("ab", false)], (0, 2)));
@@ -556,7 +579,7 @@ mod tests {
 
     #[test]
     fn full_soft_wrapped_rows_wrap_by_themselves() {
-        let mut p = Painter::new(4);
+        let mut p = Painter::new(4, Caps::ALL);
         p.draw(&plain(&[("abcd", true), ("ef", false)], (1, 2)));
         assert_eq!(
             take(&mut p),
@@ -566,7 +589,7 @@ mod tests {
 
     #[test]
     fn a_cursor_at_a_full_rows_end_pends_onto_an_explicit_next_row() {
-        let mut p = Painter::new(4);
+        let mut p = Painter::new(4, Caps::ALL);
         p.draw(&plain(&[("abcd", true), ("", false)], (1, 0)));
         assert_eq!(
             take(&mut p),
@@ -576,7 +599,7 @@ mod tests {
 
     #[test]
     fn a_wide_character_that_does_not_fit_starts_the_next_row() {
-        let mut p = Painter::new(4);
+        let mut p = Painter::new(4, Caps::ALL);
         p.draw(&plain(&[("a日", true), ("本", false)], (1, 2)));
         assert_eq!(
             take(&mut p),
@@ -586,7 +609,7 @@ mod tests {
 
     #[test]
     fn a_full_row_of_wide_characters_wraps_by_itself() {
-        let mut p = Painter::new(4);
+        let mut p = Painter::new(4, Caps::ALL);
         p.draw(&plain(&[("日日", true), ("本", false)], (1, 2)));
         assert_eq!(
             take(&mut p),
@@ -596,7 +619,7 @@ mod tests {
 
     #[test]
     fn growing_appends_rows_below_the_painted_ones() {
-        let mut p = Painter::new(40);
+        let mut p = Painter::new(40, Caps::ALL);
         p.draw(&plain(&[("a", false)], (0, 1)));
         p.staged().clear();
         p.draw(&plain(&[("a", false), ("b", false)], (1, 1)));
@@ -608,7 +631,7 @@ mod tests {
 
     #[test]
     fn shrinking_erases_the_rows_below() {
-        let mut p = Painter::new(40);
+        let mut p = Painter::new(40, Caps::ALL);
         p.draw(&plain(&[("a", false), ("b", false), ("c", false)], (2, 1)));
         p.staged().clear();
         p.draw(&plain(&[("a", false)], (0, 1)));
@@ -626,7 +649,7 @@ mod tests {
 
     #[test]
     fn print_erases_the_frame_and_the_next_draw_shares_its_block() {
-        let mut p = Painter::new(40);
+        let mut p = Painter::new(40, Caps::ALL);
         p.draw(&prompted("hi"));
         p.staged().clear();
         p.print("log");
@@ -647,7 +670,7 @@ mod tests {
 
     #[test]
     fn print_without_a_frame_is_plain_lines() {
-        let mut p = Painter::new(40);
+        let mut p = Painter::new(40, Caps::ALL);
         p.print("");
         assert_eq!(take(&mut p), "");
         p.print("hi");
@@ -657,21 +680,21 @@ mod tests {
 
     #[test]
     fn print_escapes_control_characters_but_not_newline_or_tab() {
-        let mut p = Painter::new(40);
+        let mut p = Painter::new(40, Caps::ALL);
         p.print("a\tb\nc\x1b[31m\r\x7f\u{85}\u{e9}");
         assert_eq!(take(&mut p), "a\tb\r\nc^[[31m^M^?\u{fffd}\u{e9}\r\n");
     }
 
     #[test]
     fn control_characters_never_reach_the_terminal_from_a_row() {
-        let mut p = Painter::new(40);
+        let mut p = Painter::new(40, Caps::ALL);
         p.draw(&plain(&[("a\x1b[2Jb", false)], (0, 0)));
         assert!(take(&mut p).contains("a^[[2Jb"));
     }
 
     #[test]
     fn resize_erases_from_the_estimated_top_and_repaints() {
-        let mut p = Painter::new(10);
+        let mut p = Painter::new(10, Caps::ALL);
         p.draw(&plain(&[("abcdefghij", true), ("kl", false)], (1, 2)));
         p.staged().clear();
         // 12 columns of one line become three rows of 5; the cursor is on the third.
@@ -690,7 +713,7 @@ mod tests {
 
     #[test]
     fn resize_wider_counts_rows_back_down() {
-        let mut p = Painter::new(5);
+        let mut p = Painter::new(5, Caps::ALL);
         p.draw(&plain(
             &[
                 ("abcde", true),
@@ -712,7 +735,7 @@ mod tests {
 
     #[test]
     fn resize_with_the_cursor_on_the_first_row_still_erases() {
-        let mut p = Painter::new(10);
+        let mut p = Painter::new(10, Caps::ALL);
         p.draw(&prompted("hi"));
         p.staged().clear();
         p.resize(8);
@@ -722,7 +745,7 @@ mod tests {
             "\x1b[?2026h\x1b[?25l\r\x1b[J\x1b[0;1m> \x1b[0mhi\x1b[?25h\x1b[?2026l"
         );
         // Shrinking with the cursor at column 0 of a long row.
-        let mut p = Painter::new(10);
+        let mut p = Painter::new(10, Caps::ALL);
         p.draw(&plain(&[("abcdefgh", false)], (0, 0)));
         p.staged().clear();
         p.resize(4);
@@ -735,7 +758,7 @@ mod tests {
 
     #[test]
     fn print_after_resize_erases_the_forgotten_region() {
-        let mut p = Painter::new(10);
+        let mut p = Painter::new(10, Caps::ALL);
         p.draw(&prompted("hi"));
         p.staged().clear();
         p.resize(8);
@@ -748,21 +771,21 @@ mod tests {
 
     #[test]
     fn escaped_controls_count_their_visible_width() {
-        let mut p = Painter::new(10);
+        let mut p = Painter::new(10, Caps::ALL);
         p.draw(&plain(&[("a\x1b", false)], (0, 3)));
         assert_eq!(p.painted.lines[0].width, 3);
     }
 
     #[test]
     fn a_cr_before_a_lf_is_not_shown() {
-        let mut p = Painter::new(10);
+        let mut p = Painter::new(10, Caps::ALL);
         p.print("a\r\nb\rc");
         assert_eq!(take(&mut p), "a\r\nb^Mc\r\n");
     }
 
     #[test]
     fn same_width_resize_changes_nothing() {
-        let mut p = Painter::new(10);
+        let mut p = Painter::new(10, Caps::ALL);
         p.draw(&prompted("x"));
         p.staged().clear();
         p.resize(10);
@@ -772,7 +795,7 @@ mod tests {
 
     #[test]
     fn finish_moves_below_the_frame_and_resets() {
-        let mut p = Painter::new(40);
+        let mut p = Painter::new(40, Caps::ALL);
         p.draw(&plain(&[("a", false), ("b", false), ("c", false)], (0, 1)));
         p.staged().clear();
         p.finish();
@@ -784,14 +807,14 @@ mod tests {
 
     #[test]
     fn finish_with_nothing_painted_only_resets() {
-        let mut p = Painter::new(40);
+        let mut p = Painter::new(40, Caps::ALL);
         p.finish();
         assert_eq!(take(&mut p), "\x1b[0m\x1b[?25h");
     }
 
     #[test]
     fn osc_133_marks_prompt_rows_and_the_turn_boundary() {
-        let mut p = Painter::new(40);
+        let mut p = Painter::new(40, Caps::ALL);
         p.mark_prompt();
         let mut frame = Frame::default();
         let row = frame.push_row();
@@ -827,7 +850,7 @@ mod tests {
 
     #[test]
     fn an_all_prompt_row_closes_the_prompt_mark_at_its_end() {
-        let mut p = Painter::new(40);
+        let mut p = Painter::new(40, Caps::ALL);
         p.mark_prompt();
         let mut frame = Frame::default();
         frame.push_row().push("> ", Style::PROMPT);
@@ -845,7 +868,7 @@ mod tests {
         editor.set_prompt("> ");
         let mut frame = Frame::default();
         editor.render(NonZeroU16::new(40).expect("nonzero"), &mut frame);
-        let mut p = Painter::new(40);
+        let mut p = Painter::new(40, Caps::ALL);
         p.draw(&frame);
         let painted = take(&mut p);
         assert!(painted.starts_with("\x1b[?2026h") && painted.ends_with("\x1b[?2026l"));
@@ -991,7 +1014,7 @@ mod tests {
         };
         for session in 0..if cfg!(miri) { 4 } else { 300 } {
             let cols = 2 + rand(8);
-            let mut p = Painter::new(u16::try_from(cols).expect("small"));
+            let mut p = Painter::new(u16::try_from(cols).expect("small"), Caps::ALL);
             let mut screen = Screen::new(cols);
             for step in 0..30 {
                 match rand(10) {

@@ -19,7 +19,7 @@ use futures_core::Stream;
 
 use crate::cli::term::edit::{Event, Frame};
 
-use paint::Painter;
+use paint::{Caps, Painter};
 
 mod paint;
 #[cfg(unix)]
@@ -84,7 +84,7 @@ impl Term {
         }
         let sys = sys::Sys::open()?;
         Ok(Self {
-            painter: Painter::new(sys.size().0),
+            painter: Painter::new(sys.size().0, Caps::ALL),
             events: VecDeque::new(),
             sys,
             _claim: claim,
