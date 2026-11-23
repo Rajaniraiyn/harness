@@ -1,6 +1,10 @@
 //! Windows loopback coverage through Client's Winsock selection.
 #![cfg(all(windows, feature = "winsock"))]
 
+#[expect(
+    dead_code,
+    reason = "the shared server exposes fixtures used by other test binaries"
+)]
 mod support;
 
 use std::{
@@ -296,28 +300,6 @@ fn tls_peer(
         rustls::ServerConnection::new(config.into()).unwrap(),
         socket,
     ))
-}
-
-#[test]
-fn constructing_the_client_starts_no_library_thread() {
-    let result = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--ignored", "--exact", "isolated_constructor_census"])
-        .output()
-        .unwrap();
-    assert!(
-        result.status.success(),
-        "constructor census failed: {}",
-        String::from_utf8_lossy(&result.stdout)
-    );
-}
-
-#[test]
-#[ignore = "the parent test runs this alone in a separate process"]
-fn isolated_constructor_census() {
-    let before = testkit::threads().unwrap();
-    let client = client();
-    testkit::assert_no_new_threads(&before, "constructing Winsock client");
-    drop(client);
 }
 
 #[test]

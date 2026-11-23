@@ -264,12 +264,14 @@ impl Tls {
         out: &mut Vec<u8>,
     ) -> Result<Progress, Error> {
         while !input.is_empty() {
+            let phase = std::mem::discriminant(&self.phase);
             let used = match self.phase {
                 Phase::Closed => break,
                 Phase::Record(_) => self.open(input, plain)?,
                 Phase::Handshake | Phase::Post(_) => self.handshake(input, out)?,
             };
-            if used == 0 {
+            // `open` consumes nothing when it hands the front record to the handshake engine.
+            if used == 0 && phase == std::mem::discriminant(&self.phase) {
                 break;
             }
             input.advance(used);
@@ -285,6 +287,20 @@ impl Tls {
     /// returns how many it consumed (0: more bytes needed).
     fn handshake(&mut self, input: &mut [u8], out: &mut Vec<u8>) -> Result<usize, Error> {
         let at = out.len();
+        let input = if let Phase::Post(_) = self.phase {
+            // A post-handshake message is one record: SChannel does not always report the
+            // application data behind it as unconsumed, so it gets the record and nothing more.
+            let [_, _, _, hi, lo, ..] = *input else {
+                return Ok(0);
+            };
+            let len = 5 + usize::from(u16::from_be_bytes([hi, lo]));
+            let Some(record) = input.get_mut(..len) else {
+                return Ok(0);
+            };
+            record
+        } else {
+            input
+        };
         let (mut s, mut extra) = self.step(Input::Token(input), out);
         if s == SEC_I_INCOMPLETE_CREDENTIALS && self.flags & id::ISC_REQ_USE_SUPPLIED_CREDS == 0 {
             // The server asks for a client certificate, maybe optionally: go on without one over
@@ -304,9 +320,11 @@ impl Tls {
                 self.phase = Phase::Record(sizes);
                 Ok(used)
             }
-            (Phase::Post(_), SEC_I_CONTINUE_NEEDED)
+            (Phase::Post(sizes), SEC_I_CONTINUE_NEEDED)
                 if self.protocol & id::SP_PROT_TLS1_3_CLIENT != 0 =>
             {
+                // TLS 1.3 post-handshake messages (a KeyUpdate) are one-shot: records follow.
+                self.phase = Phase::Record(sizes);
                 Ok(used)
             }
             (Phase::Post(_), SEC_I_CONTINUE_NEEDED) => {
