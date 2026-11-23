@@ -87,6 +87,23 @@ struct Bounds {
     stop: usize,
 }
 
+/// A match located in a path but not yet placed exactly: see
+/// [`Query::locate`].
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Found {
+    region: Bounds,
+    /// Name and exact/prefix bonuses.
+    extra: i32,
+    upper: i32,
+}
+
+impl Found {
+    /// An upper bound on the exact score.
+    pub(super) fn upper(self) -> i32 {
+        self.upper
+    }
+}
+
 /// A query prepared for scoring many paths.
 #[derive(Debug)]
 pub(super) struct Query<'a> {
@@ -102,8 +119,6 @@ pub(super) struct Query<'a> {
     /// Smart case: exact when the query has an uppercase ASCII letter.
     exact_case: bool,
     mask: u32,
-    /// Exact placement (DP); otherwise the cheap greedy window, for screening.
-    precise: bool,
 }
 
 impl<'a> Query<'a> {
@@ -125,16 +140,6 @@ impl<'a> Query<'a> {
             chars: q.chars().count(),
             exact_case: q.bytes().any(|b| b.is_ascii_uppercase()),
             mask: mask(q.as_bytes()),
-            precise: true,
-        }
-    }
-
-    /// The same query scored by the greedy window only: a fast screen whose
-    /// best candidates are then rescored precisely.
-    pub(super) fn screen(q: &'a str) -> Self {
-        Self {
-            precise: false,
-            ..Self::new(q)
         }
     }
 
@@ -225,27 +230,73 @@ impl<'a> Query<'a> {
         base: usize,
         mask: u32,
         s: &mut Scratch,
-        mut pos: Option<&mut Vec<usize>>,
+        pos: Option<&mut Vec<usize>>,
     ) -> Option<i32> {
+        let found = self.locate(path, base, mask)?;
+        Some(self.place(path, found, s, pos))
+    }
+
+    /// Finds where the query can match `path` (a name match when the last
+    /// segment, from `base`, holds it; else any match), or `None` when it is
+    /// not a subsequence. [`Found::upper`] then bounds the score cheaply;
+    /// [`place`](Self::place) computes it exactly.
+    pub(super) fn locate(&self, path: &str, base: usize, mask: u32) -> Option<Found> {
         if self.q.is_empty() || self.mask & !mask != 0 {
             return None;
         }
         let h = path.as_bytes();
-        let score = match self.align_either(h, base, s, pos.as_deref_mut()) {
-            Some(sc) => sc + BONUS_NAME,
-            None => self.align_either(h, 0, s, pos)?,
+        let (region, name) = match self.bounds_either(h, base) {
+            Some(region) => (region, BONUS_NAME),
+            None => (self.bounds_either(h, 0)?, 0),
         };
+        // Admissible bound: a placement of `m` characters scores `MATCH` per
+        // character and a boundary bonus per character (twice for the first;
+        // a run carries its first character's bonus, floored at
+        // `BONUS_CONSECUTIVE`), and gaps only subtract. Every bonus is at most
+        // `top`, the best `boundary` of any position the matches can occupy
+        // (the DP region; the greedy window lies inside it too), so a
+        // placement scores at most `m * MATCH + (m + 1) * top`.
+        let top = (region.start..=region.stop)
+            .map(|i| boundary(h, i))
+            .fold(BONUS_CONSECUTIVE, i32::max);
+        let m = self.chars as i32;
+        let extra = name + self.name_bonus(path, base);
+        Some(Found {
+            region,
+            extra,
+            upper: m * MATCH + (m + 1) * top + extra,
+        })
+    }
+
+    /// The exact score of a located match; with `pos`, the matched byte offsets.
+    pub(super) fn place(
+        &self,
+        path: &str,
+        found: Found,
+        s: &mut Scratch,
+        pos: Option<&mut Vec<usize>>,
+    ) -> i32 {
+        let h = path.as_bytes();
+        let placed = if self.ascii {
+            self.fit::<true>(h, found.region, s, pos)
+        } else {
+            self.fit::<false>(h, found.region, s, pos)
+        };
+        placed + found.extra
+    }
+
+    /// The exact or prefix bonus of the last segment, as `score` adds it.
+    fn name_bonus(&self, path: &str, base: usize) -> i32 {
         let name = path[base..].trim_end_matches('/');
         let stem = name.split('.').next().unwrap_or(name);
         let same = |n: &str| n.len() == self.q.len() && self.prefix_of(n);
-        let bonus = if same(name) || same(stem) {
+        if same(name) || same(stem) {
             BONUS_EXACT
         } else if self.prefix_of(name) {
             BONUS_PREFIX
         } else {
             0
-        };
-        Some(score + bonus)
+        }
     }
 
     fn prefix_of(&self, n: &str) -> bool {
@@ -270,38 +321,31 @@ impl<'a> Query<'a> {
         Some(Bounds { start, end, stop })
     }
 
-    /// Best placement of the query in `h[from..]`: DP over the region its
-    /// matches can span, or the greedy window when that is over budget.
-    /// [`align`](Self::align) monomorphized for an ASCII query, which never
+    /// [`bounds`](Self::bounds) monomorphized for an ASCII query, which never
     /// compares more than a byte per character.
-    fn align_either(
-        &self,
-        h: &[u8],
-        from: usize,
-        s: &mut Scratch,
-        pos: Option<&mut Vec<usize>>,
-    ) -> Option<i32> {
+    fn bounds_either(&self, h: &[u8], from: usize) -> Option<Bounds> {
         if self.ascii {
-            self.align::<true>(h, from, s, pos)
+            self.bounds::<true>(h, from)
         } else {
-            self.align::<false>(h, from, s, pos)
+            self.bounds::<false>(h, from)
         }
     }
 
-    fn align<const ASCII: bool>(
+    /// Best placement of the query in the region its matches can span: DP, or
+    /// the greedy window when that is over budget.
+    fn fit<const ASCII: bool>(
         &self,
         h: &[u8],
-        from: usize,
+        b: Bounds,
         s: &mut Scratch,
         pos: Option<&mut Vec<usize>>,
-    ) -> Option<i32> {
-        let b = self.bounds::<ASCII>(h, from)?;
+    ) -> i32 {
         let n = b.stop - b.start + 1;
-        Some(if !self.precise || self.chars > DP_CELLS / n {
+        if self.chars > DP_CELLS / n {
             self.window::<ASCII>(h, b, pos)
         } else {
             self.dp::<ASCII>(h, b.start, n, s, pos)
-        })
+        }
     }
 
     /// fzf v2 over `h[off..off + n]`: rows are query characters, columns region
@@ -465,7 +509,7 @@ fn boundary(h: &[u8], i: usize) -> i32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{Query, Scratch, mask};
+    use super::{Found, Query, Scratch, mask};
 
     fn base(path: &str) -> usize {
         path.trim_end_matches('/').rfind('/').map_or(0, |i| i + 1)
@@ -520,6 +564,36 @@ mod tests {
         let path = format!("{}/x.rs", "a".repeat(5000));
         assert!(s("ax", &path).is_some(), "over the DP budget still matches");
         assert_eq!(at("ax", &path).len(), 2);
+    }
+
+    /// The bound never undercuts the exact score, and is `None` exactly when
+    /// the score is.
+    #[test]
+    fn upper_bounds_the_exact_score() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as usize % n
+        };
+        let alphabet: Vec<char> = "aabbc_-./AB1\u{e9}x ".chars().collect();
+        let word = |next: &mut dyn FnMut(usize) -> usize, max: usize| -> String {
+            let len = 1 + next(max);
+            (0..len).map(|_| alphabet[next(alphabet.len())]).collect()
+        };
+        for _ in 0..if cfg!(miri) { 40 } else { 20_000 } {
+            let (path, q) = (word(&mut next, 30), word(&mut next, 3));
+            let m = mask(path.as_bytes());
+            let query = Query::new(&q);
+            let at = base(&path);
+            let exact = query.score(&path, at, m, &mut Scratch::default(), None);
+            let bound = query.locate(&path, at, m).map(Found::upper);
+            assert_eq!(exact.is_some(), bound.is_some(), "{q:?} in {path:?}");
+            if let (Some(e), Some(b)) = (exact, bound) {
+                assert!(e <= b, "{q:?} in {path:?}: score {e} > bound {b}");
+            }
+        }
     }
 
     /// A non-ASCII query character matches its whole UTF-8 sequence, never

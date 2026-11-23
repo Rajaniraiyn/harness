@@ -19,6 +19,48 @@ pub(super) const MAX_PATH: usize = 4096;
 const MAX_EXPANSION: usize = 16;
 /// Sparse-index directory entry (`S_IFDIR`): folders are derived instead.
 const MODE_DIR: u32 = 0o040_000;
+/// Submodule entry (`S_IFGITLINK`): a commit, not a file. Nothing inside it is
+/// in this index, so it is not listed (listing `sub/` would also break the
+/// path order the folder derivation relies on).
+const MODE_GITLINK: u32 = 0o160_000;
+
+/// Code points HFS+ ignores when comparing names (git's `next_hfs_char`).
+fn hfs_ignorable(c: char) -> bool {
+    matches!(c, '\u{200c}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{206a}'..='\u{206f}' | '\u{feff}')
+}
+
+/// Whether one path component names the repository directory on any file
+/// system git protects (`core.protectNTFS` and `core.protectHFS` are on by
+/// default): `.git` in any case; with NTFS trailing dots and spaces or a
+/// `:stream` suffix, or its short name `git~1`; with HFS+ ignorable code points.
+fn is_dotgit(c: &[u8]) -> bool {
+    let ntfs = |name: &[u8]| {
+        let (head, rest) = c.split_at_checked(name.len()).unwrap_or((&[], c));
+        head.eq_ignore_ascii_case(name)
+            && rest
+                .iter()
+                .find(|&&b| b != b' ' && b != b'.')
+                .is_none_or(|&b| b == b':')
+    };
+    ntfs(b".git")
+        || ntfs(b"git~1")
+        || (!c.is_ascii()
+            && std::str::from_utf8(c).is_ok_and(|s| {
+                s.chars()
+                    .filter(|&c| !hfs_ignorable(c))
+                    .map(|c| c.to_ascii_lowercase())
+                    .eq(".git".chars())
+            }))
+}
+
+/// Whether git would accept `path` as an index entry (`verify_path` in
+/// `read-cache.c`): no empty, `.`, `..` or `.git` component, so no absolute
+/// path and no trailing `/`. Backslash separates too, as it does on Windows.
+/// (A NUL cannot occur: it ends the name in the index.)
+fn is_safe(path: &[u8]) -> bool {
+    path.split(|&b| b == b'/' || b == b'\\')
+        .all(|c| !c.is_empty() && c != b"." && c != b".." && !is_dotgit(c))
+}
 
 fn be16(d: &[u8], at: usize) -> Option<u16> {
     Some(u16::from_be_bytes(d.get(at..at + 2)?.try_into().ok()?))
@@ -98,17 +140,26 @@ pub(super) fn decode(input: &[u8], hash_len: usize) -> Result<Vec<u8>, Error> {
             }
             name
         };
-        if skip || mode & 0o170_000 == MODE_DIR || name.len() > MAX_PATH {
-            continue;
-        }
         // Split-index replacement entries can have empty names. Check the
         // extensions before deciding whether an empty name is corruption.
         if name.is_empty() {
             empty_name = true;
             continue;
         }
-        if name.starts_with(b"/") || name.ends_with(b"/") {
-            return Err(Error::Corrupt("index file path"));
+        // Git refuses to load an index holding such a path, so the whole index
+        // is corrupt, not just the entry. A sparse directory's name ends in the
+        // one slash it may have. Checked before any entry is skipped.
+        let kind = mode & 0o170_000;
+        let checked = if kind == MODE_DIR {
+            name.strip_suffix(b"/").unwrap_or(name)
+        } else {
+            name
+        };
+        if !is_safe(checked) {
+            return Err(Error::Corrupt("unsafe index path"));
+        }
+        if skip || kind == MODE_DIR || kind == MODE_GITLINK || name.len() > MAX_PATH {
+            continue;
         }
         // Repeated paths represent stages of an unmerged entry.
         match name.cmp(&out[last.clone()]) {
@@ -148,7 +199,10 @@ pub(super) fn decode(input: &[u8], hash_len: usize) -> Result<Vec<u8>, Error> {
 #[cfg(test)]
 pub(super) mod tests {
     use super::super::repo::object_format_sha256;
-    use super::{EXTENDED, MAX_EXPANSION, MODE_DIR, SKIP_WORKTREE, decode, varint};
+    use super::{
+        EXTENDED, MAX_EXPANSION, MODE_DIR, MODE_GITLINK, SKIP_WORKTREE, decode, is_safe, varint,
+    };
+    use crate::cli::find::Error;
 
     /// A v2 index of sorted paths with a zero SHA-1 trailer.
     pub(in super::super) fn test_index(paths: &[&str]) -> Vec<u8> {
@@ -210,6 +264,105 @@ pub(super) mod tests {
         assert_eq!(read(&d), ["a.rs", "conflict", "src/lib.rs"]);
     }
 
+    fn one(path: &[u8], mode: u32) -> Result<Vec<u8>, Error> {
+        let mut d = header(2, 1);
+        d.extend(v2_entry(path, mode, 0));
+        decode(&sealed(&d), 20)
+    }
+
+    /// Every path git's `verify_path` refuses makes the whole index corrupt,
+    /// wherever in the index it sits and whatever its mode.
+    #[test]
+    fn unsafe_paths_are_corrupt() {
+        let unsafe_paths: [&[u8]; 24] = [
+            b"/abs",
+            b"dir/",
+            b"a//b",
+            b"./a",
+            b"a/./b",
+            b"a/.",
+            b"..",
+            b"a/../b",
+            b".git",
+            b".git/config",
+            b"a/.GIT/hooks/x",
+            b".Git",
+            b".git ",
+            b".git.",
+            b".git. .",
+            b"a/.git /x",
+            b".git::$INDEX_ALLOCATION/x",
+            b"git~1/x",
+            b"GIT~1.",
+            b".g\xe2\x80\x8cit/x",
+            b"\xef\xbb\xbf.git",
+            b".git\xe2\x80\xaa/x",
+            b"a\\..\\b",
+            b"sub\\.git\\hooks",
+        ];
+        for path in unsafe_paths {
+            for mode in [0o100_644, MODE_GITLINK, 0o120_000] {
+                let corrupt = Err(Error::Corrupt("unsafe index path"));
+                assert_eq!(
+                    one(path, mode),
+                    corrupt,
+                    "{:?}",
+                    String::from_utf8_lossy(path)
+                );
+            }
+            // Behind good entries, and for a skipped sparse directory.
+            let mut d = header(2, 2);
+            d.extend(v2_entry(b"a", 0o100_644, 0));
+            d.extend(v2_entry(path, 0o100_644, 0));
+            assert!(decode(&sealed(&d), 20).is_err(), "{path:?} after a");
+        }
+        assert!(one(b".git/", MODE_DIR).is_err(), "sparse dir named .git");
+        assert!(one(b"/", MODE_DIR).is_err(), "sparse dir without a name");
+    }
+
+    /// Names that only look like the dangerous ones are fine.
+    #[test]
+    fn lookalike_paths_are_kept() {
+        for path in [
+            ".gitignore",
+            ".gitmodules",
+            ".github/ci.yml",
+            "a.git/b",
+            "dot.git",
+            "git~2",
+            "git~10",
+            "..a",
+            "a..",
+            "...",
+            ".git-hooks/x",
+            ".gi\u{307}t",
+            "gits/.git x",
+        ] {
+            assert_eq!(
+                one(path.as_bytes(), 0o100_644).unwrap(),
+                [path.as_bytes(), b"\0"].concat(),
+                "{path:?}"
+            );
+        }
+        assert_eq!(one(b"sparse/", MODE_DIR).unwrap(), b"");
+        assert!(is_safe(b"a/b.rs") && !is_safe(b""));
+    }
+
+    /// A submodule is a commit: it is not listed, and the files around it are.
+    #[test]
+    fn submodules_are_not_files() {
+        let mut d = header(2, 4);
+        for (path, mode) in [
+            ("a.rs", 0o100_644),
+            ("sub", MODE_GITLINK),
+            ("sub-x/f", 0o100_644),
+            ("z", MODE_GITLINK),
+        ] {
+            d.extend(v2_entry(path.as_bytes(), mode, 0));
+        }
+        assert_eq!(read(&d), ["a.rs", "sub-x/f"]);
+    }
+
     #[test]
     fn v4_prefix_compression() {
         let mut d = header(4, 3);
@@ -252,7 +405,7 @@ pub(super) mod tests {
         let mut d = header(2, 2);
         d.extend(v2_entry("a.rs".as_bytes(), 0o100_644, 0));
         // A name longer than the 12-bit length field still ends at its NUL.
-        let long = "d/".repeat(2100);
+        let long = format!("{}f", "d/".repeat(2100));
         d.extend(v2_entry(long.as_bytes(), 0o100_644, 0));
         let mut plain = d.clone();
         // An unrelated extension (cache tree) is skipped over.
@@ -281,7 +434,7 @@ pub(super) mod tests {
 
     #[test]
     fn v4_long_path_is_skipped_not_fatal() {
-        let long = "d/".repeat(2100);
+        let long = format!("{}f", "d/".repeat(2100));
         let mut d = header(4, 3);
         for (strip, suffix) in [(0usize, long.as_str()), (long.len(), "a.rs"), (4, "b.rs")] {
             d.extend(stat(0o100_644, 0, 0));
@@ -421,7 +574,7 @@ pub(super) mod tests {
 
 #[cfg(kani)]
 mod verify {
-    use super::{decode, varint};
+    use super::{decode, is_safe, varint};
 
     /// Any 6 bytes: the varint decoder never panics or overflows.
     #[kani::proof]
@@ -446,5 +599,19 @@ mod verify {
         d[8..12].copy_from_slice(&1u32.to_be_bytes());
 
         let _ = decode(&d, 20);
+    }
+
+    /// Any 6 bytes: a path accepted has no empty component, so it neither
+    /// starts nor ends with a separator and has no doubled one.
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn safe_paths_have_no_empty_component() {
+        let d: [u8; 6] = kani::any();
+        if is_safe(&d) {
+            let sep = |b: &u8| *b == b'/' || *b == b'\\';
+            assert!(!d.first().is_some_and(sep) && !d.last().is_some_and(sep));
+            assert!(!d.windows(2).any(|w| sep(&w[0]) && sep(&w[1])));
+            assert!(!d.is_empty());
+        }
     }
 }
