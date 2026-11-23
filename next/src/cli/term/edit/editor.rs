@@ -195,8 +195,7 @@ impl Editor {
         let width = usize::from(cols.get());
         let stops = layout(&self.buf, &self.prompt, &self.placeholder, width, frame);
         if let Some(stop) = stops.iter().find(|s| s.at == self.buf.cursor()) {
-            let to_u16 = |n| u16::try_from(n).unwrap_or(u16::MAX);
-            frame.set_cursor(to_u16(stop.row), to_u16(stop.col));
+            frame.set_cursor(stop.row, u16::try_from(stop.col).unwrap_or(u16::MAX));
         }
         frame.end_draft();
         self.menu.render(width, frame);
@@ -575,7 +574,7 @@ mod tests {
     }
 
     /// The frame as rows (`~` marks a soft wrap) plus the cursor.
-    fn dump(ed: &Editor, width: u16) -> (Vec<String>, (u16, u16)) {
+    fn dump(ed: &Editor, width: u16) -> (Vec<String>, (usize, u16)) {
         let mut frame = Frame::default();
         ed.render(cols(width), &mut frame);
         let rows = frame

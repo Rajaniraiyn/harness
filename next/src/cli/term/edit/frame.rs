@@ -53,7 +53,7 @@ impl Row {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Frame {
     rows: Vec<Row>,
-    cursor: (u16, u16),
+    cursor: (usize, u16),
     /// Rows that are the draft, once [`end_draft`](Frame::end_draft) marked its end.
     draft: Option<usize>,
 }
@@ -64,13 +64,14 @@ impl Frame {
         self.rows.iter()
     }
 
-    /// The cursor as `(row, column)`, zero-based, in display columns.
+    /// The cursor as `(row, column)`, zero-based, in display columns. The row is a `usize`: a
+    /// draft may have more rows than a `u16` holds.
     ///
     /// A column equal to the row's width (`cols`) means *pending*: the cursor sits after the
     /// row's last cell, as a terminal leaves it once it wrote exactly `cols` cells. That is
     /// the caret before a hard line break on a full row.
     #[must_use]
-    pub(crate) fn cursor(&self) -> (u16, u16) {
+    pub(crate) fn cursor(&self) -> (usize, u16) {
         self.cursor
     }
 
@@ -110,7 +111,7 @@ impl Frame {
         }
     }
 
-    pub(crate) fn set_cursor(&mut self, row: u16, col: u16) {
+    pub(crate) fn set_cursor(&mut self, row: usize, col: u16) {
         self.cursor = (row, col);
     }
 }

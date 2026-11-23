@@ -27,6 +27,7 @@ use crate::cli::term::edit::{Event, Frame};
 use paint::Painter;
 
 mod paint;
+mod split;
 #[cfg(unix)]
 mod unix;
 #[cfg(unix)]
@@ -206,8 +207,9 @@ impl fmt::Debug for Term {
 /// Piped or non-terminal input: lines as a [`Stream`], no raw mode.
 ///
 /// Each item is a line without its line end (`\n` or `\r\n`); a final unterminated line is
-/// yielded too. A line that is not UTF-8 is an `InvalidData` error for that line only: the
-/// stream goes on with the next one. A read error ends the stream after it is yielded.
+/// yielded too. A line that is not UTF-8, or is longer than 1 MiB, is an `InvalidData` error
+/// for that line only: the stream goes on with the next one. A read error ends the stream
+/// after it is yielded. The same on every OS: the splitting is [`split::Splitter`].
 #[derive(Debug)]
 pub(crate) struct Lines(sys::Lines);
 

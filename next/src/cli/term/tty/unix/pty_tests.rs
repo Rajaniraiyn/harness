@@ -240,6 +240,75 @@ fn stop_continue_and_kill_on_a_pty() {
     );
 }
 
+/// Waits until `child` is stopped (not merely signaled): what the stop handler leaves behind.
+fn wait_stopped(child: &Child) {
+    let pid = libc::pid_t::try_from(child.id()).expect("a pid");
+    let mut status = 0;
+    // SAFETY: waits for our own child; `status` is a valid out-parameter.
+    let waited = unsafe { libc::waitpid(pid, &raw mut status, libc::WUNTRACED) };
+    assert_eq!(waited, pid, "waitpid");
+    assert!(libc::WIFSTOPPED(status), "the child stopped");
+}
+
+#[test]
+#[ignore = "run by `a_second_stop_before_the_reader_ran_is_caught`, with a pty as stdin and stdout"]
+fn child_stopped_twice() {
+    rt::block_on(async {
+        let mut term = Term::open().expect("open");
+        say(&mut term, "<<up>>").await;
+        // Two stops with nobody polling the terminal in between: the handler of the first
+        // continue is not back until the reader runs, unless the stop itself puts it back.
+        // SAFETY: stops this process, as the shell's Ctrl+Z does.
+        unsafe { libc::raise(libc::SIGTSTP) };
+        // SAFETY: as above.
+        unsafe { libc::raise(libc::SIGTSTP) };
+        say(&mut term, "<<done>>").await;
+    });
+}
+
+#[test]
+fn a_second_stop_before_the_reader_ran_is_caught() {
+    let mut pty = Pty::new();
+    let mut child = pty.spawn("child_stopped_twice");
+    pty.expect("<<up>>");
+    for _ in 0..2 {
+        wait_stopped(&child);
+        // The handler wrote the escapes after the modes, before it stopped the process.
+        pty.expect("\x1b[?2004l");
+        assert!(pty.cooked() && !pty.nonblocking(), "restored for the shell");
+        signal(&child, libc::SIGCONT);
+    }
+    pty.expect("<<done>>");
+    assert!(child.wait().expect("wait").success());
+}
+
+#[test]
+#[ignore = "run by `a_restore_that_won_the_race_is_not_undone_by_a_continue`, with a pty"]
+fn child_restored_then_continued() {
+    rt::block_on(async {
+        let mut term = Term::open().expect("open");
+        // A fatal signal on another thread took the restore while this one was still
+        // entering: the continue must not enter again.
+        super::emergency_restore();
+        say(&mut term, "<<restored>>").await;
+        let next = poll_fn(|cx| Pin::new(&mut term).poll_next(cx)).await;
+        let refused = next.is_some_and(|event| event.is_err());
+        assert!(refused, "the entry fails once the restore is gone");
+        say(&mut term, "<<refused>>").await;
+    });
+}
+
+#[test]
+fn a_restore_that_won_the_race_is_not_undone_by_a_continue() {
+    let mut pty = Pty::new();
+    let mut child = pty.spawn("child_restored_then_continued");
+    pty.expect("<<restored>>");
+    signal(&child, libc::SIGCONT);
+    pty.expect("<<refused>>");
+    assert!(pty.cooked() && !pty.nonblocking(), "still cooked");
+    assert!(child.wait().expect("wait").success());
+}
+
 /// Reads all of stdin as lines and checks them against what the parent feeds.
 async fn read_lines() -> Vec<Result<String, std::io::ErrorKind>> {
     let mut lines = lines().expect("lines");
