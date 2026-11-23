@@ -1,10 +1,13 @@
-//! The draft: text, a cursor and atoms.
+//! The draft: text, a cursor, a selection and atoms.
 //!
 //! Atoms are indivisible: each stands in the text for one [`ATOM`] character and owns an
 //! attachment (the k-th placeholder is the k-th atom). So motion, deletion and the cursor
 //! treat an atom as one unit with no extra bookkeeping: a *unit* is a grapheme, a line
 //! break or an atom, and the cursor always sits between units. Line breaks are `\n` only
 //! (a `\r` never gets in), so no unit is a `\r\n` pair.
+//!
+//! A selection is the span between an anchor and the cursor, both unit boundaries, so it never
+//! splits an atom or a grapheme. Any text change drops it; typing and deletion act on it first.
 
 use std::borrow::Cow;
 use std::ops::Range;
@@ -79,6 +82,9 @@ pub(super) struct Buffer {
     text: String,
     /// Byte offset, always between two units.
     cursor: usize,
+    /// Where a selection started, a unit boundary; the selection runs to the cursor. Equal to
+    /// the cursor, it selects nothing.
+    anchor: Option<usize>,
     atoms: Vec<Atom>,
 }
 
@@ -112,6 +118,27 @@ impl Buffer {
 
     pub(super) fn is_empty(&self) -> bool {
         self.text.is_empty()
+    }
+
+    /// The selected byte range, if any.
+    pub(super) fn selection(&self) -> Option<Range<usize>> {
+        let anchor = self.anchor.filter(|&a| a != self.cursor)?;
+        Some(anchor.min(self.cursor)..anchor.max(self.cursor))
+    }
+
+    /// Drops the selection, leaving the cursor where it is.
+    pub(super) fn collapse(&mut self) {
+        self.anchor = None;
+    }
+
+    /// The selection's fixed end: its anchor, or the cursor when nothing is selected.
+    pub(super) fn fixed_end(&self) -> usize {
+        self.anchor.unwrap_or(self.cursor)
+    }
+
+    /// Selects from `anchor`, a unit boundary, to the cursor.
+    pub(super) fn select_from(&mut self, anchor: usize) {
+        self.anchor = Some(anchor);
     }
 
     /// Puts the cursor at `pos`, a unit boundary.
@@ -161,16 +188,18 @@ impl Buffer {
         let attachments = self.atoms.drain(..).map(|a| a.attachment).collect();
         self.text.clear();
         self.cursor = 0;
+        self.anchor = None;
         (text, attachments)
     }
 
-    /// Inserts `text` at the cursor, which lands after it; `false` when nothing was left to
-    /// insert.
+    /// Inserts `text` at the cursor, which lands after it, in place of the selection if there
+    /// is one; `false` when nothing was left to insert.
     pub(super) fn insert(&mut self, text: &str) -> bool {
         let text = clean(text);
         let any = !text.is_empty();
         if any {
-            self.replace(self.cursor..self.cursor, &text, None);
+            let span = self.selection().unwrap_or(self.cursor..self.cursor);
+            self.replace(span, &text, None);
         }
         any
     }
@@ -208,6 +237,7 @@ impl Buffer {
         let gone = self.text[range.clone()].matches(ATOM).count();
         self.atoms.splice(first..first + gone, atom);
         self.text.replace_range(range.clone(), with);
+        self.anchor = None;
         // A mark typed before a cluster joins it: the cursor goes after the joined cluster.
         self.cursor = self.snap(range.start + with.len());
     }
@@ -252,34 +282,45 @@ impl Buffer {
         self.cursor = self.text.len();
     }
 
+    /// Deletes the selection, else the range `unit` finds from the cursor.
+    fn cut(&mut self, unit: impl FnOnce(&Self) -> Range<usize>) -> bool {
+        let range = self.selection().unwrap_or_else(|| unit(self));
+        self.delete(range)
+    }
+
     pub(super) fn delete_left(&mut self) -> bool {
-        self.delete(self.prev_unit(self.cursor)..self.cursor)
+        self.cut(|b| b.prev_unit(b.cursor)..b.cursor)
     }
 
     pub(super) fn delete_right(&mut self) -> bool {
-        self.delete(self.cursor..self.next_unit(self.cursor))
+        self.cut(|b| b.cursor..b.next_unit(b.cursor))
     }
 
     pub(super) fn delete_word_left(&mut self) -> bool {
-        self.delete(self.prev_word(self.cursor)..self.cursor)
+        self.cut(|b| b.prev_word(b.cursor)..b.cursor)
     }
 
     pub(super) fn delete_word_right(&mut self) -> bool {
-        self.delete(self.cursor..self.next_word(self.cursor))
+        self.cut(|b| b.cursor..b.next_word(b.cursor))
     }
 
     pub(super) fn delete_to_line_start(&mut self) -> bool {
-        self.delete(self.line_start()..self.cursor)
+        self.cut(|b| b.line_start()..b.cursor)
     }
 
     pub(super) fn delete_to_line_end(&mut self) -> bool {
-        self.delete(self.cursor..self.line_end())
+        self.cut(|b| b.cursor..b.line_end())
     }
 
     /// The mention the cursor is in: where it starts, the query typed so far and whether it is
     /// quoted. `@path` runs to whitespace; `@"a b/c` (not yet closed) may hold spaces and
-    /// `@`s. The `@` must start a word (`a@b` is not one); an atom ends one.
+    /// `@`s. The `@` must start a word (`a@b` is not one); an atom ends one. None while a
+    /// selection is active.
     pub(super) fn mention(&self) -> Option<Mention<'_>> {
+        // A selection is not a typing context: no mention opens until it collapses.
+        if self.selection().is_some() {
+            return None;
+        }
         let before = &self.text[..self.cursor];
         let breaks = |c: char| c.is_whitespace() || c == ATOM;
         let mut last = None;
@@ -620,6 +661,7 @@ mod tests {
                     text: text.to_owned(),
                     atoms: vec![atom("p", "p")],
                     cursor: 0,
+                    anchor: None,
                 };
                 b.cursor = b.snap(cur);
                 op(&mut b);

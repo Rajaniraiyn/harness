@@ -12,13 +12,17 @@
     reason = "Phase 0: §C stubs; the work units fill the bodies"
 )]
 
+mod calls;
 mod conversation;
 mod credentials;
 mod error;
 mod json;
 mod provider;
+mod step;
 mod tool;
 mod turn;
+#[cfg(feature = "serde")]
+mod wire;
 
 pub mod echo;
 

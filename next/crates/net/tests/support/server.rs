@@ -1,7 +1,7 @@
 //! The one loopback test server (SPEC §10.2 step 2), shared by tests running in parallel.
-//! Two plaintext HTTP/1.1 origins support cross-origin tests. With `--cfg net_test_tls`,
-//! a TLS origin advertises `h2` and `http/1.1`, and a separate plaintext origin accepts
-//! prior-knowledge HTTP/2. One current-thread Tokio runtime serves all HTTP/2 connections.
+//! Two plaintext HTTP/1.1 origins support cross-origin tests, and a third plaintext origin
+//! accepts prior-knowledge HTTP/2 (h2c). With `--cfg net_test_tls`, a TLS origin also
+//! advertises `h2` and `http/1.1`. One current-thread Tokio runtime serves all HTTP/2 connections.
 //! Both protocols use the same routes and request log.
 //!
 //! # Isolating parallel tests
@@ -31,7 +31,6 @@
 
 use std::borrow::Cow;
 use std::fmt::{self, Write as _};
-#[cfg(net_test_tls)]
 use std::future::poll_fn;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener};
@@ -44,7 +43,6 @@ use std::time::Duration;
 use bytes::Bytes;
 #[cfg(net_test_tls)]
 use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
-#[cfg(net_test_tls)]
 use tokio::io::{AsyncRead, AsyncWrite};
 
 const MAX_HEAD: usize = 64 * 1024;
@@ -83,16 +81,19 @@ impl Seen {
 enum Origin {
     Plain,
     Alt,
+    /// Prior-knowledge plaintext HTTP/2.
+    H2c,
     #[cfg(net_test_tls)]
     Tls,
-    #[cfg(net_test_tls)]
-    H2c,
 }
+
+/// How many origins listen.
+const ORIGINS: usize = if cfg!(net_test_tls) { 4 } else { 3 };
 
 /// The shared loopback server and request log.
 pub(crate) struct Server {
     /// Indexed by `Origin as usize`.
-    addrs: [SocketAddr; if cfg!(net_test_tls) { 4 } else { 2 }],
+    addrs: [SocketAddr; ORIGINS],
     #[cfg(net_test_tls)]
     cert: Vec<u8>,
     #[cfg(net_test_tls)]
@@ -118,8 +119,8 @@ impl fmt::Debug for Server {
 pub(crate) fn start() -> &'static Server {
     static SERVER: OnceLock<&'static Server> = OnceLock::new();
     SERVER.get_or_init(|| {
-        let listeners = [(); if cfg!(net_test_tls) { 4 } else { 2 }]
-            .map(|()| TcpListener::bind("127.0.0.1:0").expect("bind loopback"));
+        let listeners =
+            [(); ORIGINS].map(|()| TcpListener::bind("127.0.0.1:0").expect("bind loopback"));
         let addrs = listeners
             .each_ref()
             .map(|l| l.local_addr().expect("local addr"));
@@ -136,14 +137,16 @@ pub(crate) fn start() -> &'static Server {
             serial: AtomicU64::new(0),
         }));
         #[cfg(net_test_tls)]
-        let [plain, alt, tls, h2c] = listeners;
+        let [plain, alt, h2c, tls] = listeners;
         #[cfg(not(net_test_tls))]
-        let [plain, alt] = listeners;
+        let [plain, alt, h2c] = listeners;
         for (listener, origin) in [(plain, Origin::Plain), (alt, Origin::Alt)] {
             spawn("loopback-accept", move || accept(server, origin, &listener));
         }
         #[cfg(net_test_tls)]
-        std::thread::spawn(move || h2_runtime(server, tls, h2c));
+        std::thread::spawn(move || h2_runtime(server, h2c, tls));
+        #[cfg(not(net_test_tls))]
+        std::thread::spawn(move || h2_runtime(server, h2c));
         server
     })
 }
@@ -178,7 +181,6 @@ impl Server {
     }
 
     /// Absolute URL for `path` on the prior-knowledge plaintext HTTP/2 origin.
-    #[cfg(net_test_tls)]
     pub(crate) fn h2c_url(&self, path: &str) -> String {
         self.origin_url(Origin::H2c, path)
     }
@@ -293,8 +295,8 @@ fn accept(server: &'static Server, origin: Origin, listener: &TcpListener) {
     }
 }
 
-#[cfg(net_test_tls)]
-fn h2_runtime(server: &'static Server, tls: TcpListener, h2c: TcpListener) {
+/// One current-thread runtime serves every HTTP/2 connection (and, with TLS, its HTTP/1.1 ones).
+fn h2_runtime(server: &'static Server, h2c: TcpListener, #[cfg(net_test_tls)] tls: TcpListener) {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -304,40 +306,45 @@ fn h2_runtime(server: &'static Server, tls: TcpListener, h2c: TcpListener) {
             socket.set_nonblocking(true).expect("nonblocking listener");
             tokio::net::TcpListener::from_std(socket).expect("register listener")
         };
-        let (tls, h2c) = (listener(tls), listener(h2c));
-        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::clone(&server.config));
+        #[cfg(net_test_tls)]
+        tokio::spawn(accept_tls(server, listener(tls)));
+        let h2c = listener(h2c);
         loop {
-            let (accepted, origin) = tokio::select! {
-                accepted = tls.accept() => (accepted, Origin::Tls),
-                accepted = h2c.accept() => (accepted, Origin::H2c),
-            };
-            let Ok((stream, _)) = accepted else {
+            let Ok((stream, _)) = h2c.accept().await else {
                 continue;
             };
             let id = server.serial.fetch_add(1, Ordering::Relaxed);
             let _ = stream.set_nodelay(true);
-            if origin == Origin::Tls {
-                let acceptor = acceptor.clone();
-                tokio::spawn(async move {
-                    let Ok(tls) = acceptor.accept(stream).await else {
-                        return;
-                    };
-                    if tls.get_ref().1.alpn_protocol() == Some(b"h2") {
-                        let _ = serve_h2(server, origin, id, tls).await;
-                    } else {
-                        // HTTP/1.1 uses blocking reads, including for stalled requests.
-                        let io = tokio_util::io::SyncIoBridge::new(tls);
-                        tokio::task::spawn_blocking(move || serve(server, origin, id, io));
-                    }
-                });
-            } else {
-                tokio::spawn(serve_h2(server, origin, id, stream));
-            }
+            tokio::spawn(serve_h2(server, Origin::H2c, id, stream));
         }
     });
 }
 
 #[cfg(net_test_tls)]
+async fn accept_tls(server: &'static Server, listener: tokio::net::TcpListener) {
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::clone(&server.config));
+    loop {
+        let Ok((stream, _)) = listener.accept().await else {
+            continue;
+        };
+        let id = server.serial.fetch_add(1, Ordering::Relaxed);
+        let _ = stream.set_nodelay(true);
+        let acceptor = acceptor.clone();
+        tokio::spawn(async move {
+            let Ok(tls) = acceptor.accept(stream).await else {
+                return;
+            };
+            if tls.get_ref().1.alpn_protocol() == Some(b"h2") {
+                let _ = serve_h2(server, Origin::Tls, id, tls).await;
+            } else {
+                // HTTP/1.1 uses blocking reads, including for stalled requests.
+                let io = tokio_util::io::SyncIoBridge::new(tls);
+                tokio::task::spawn_blocking(move || serve(server, Origin::Tls, id, io));
+            }
+        });
+    }
+}
+
 async fn serve_h2(
     server: &'static Server,
     origin: Origin,
@@ -367,7 +374,6 @@ async fn serve_h2(
     }
 }
 
-#[cfg(net_test_tls)]
 async fn serve_h2_stream(
     server: &Server,
     origin: Origin,
@@ -452,7 +458,6 @@ async fn serve_h2_stream(
     Ok(close)
 }
 
-#[cfg(net_test_tls)]
 async fn send_h2_data(send: &mut h2::SendStream<Bytes>, mut body: Bytes) -> Result<(), h2::Error> {
     while !body.is_empty() {
         send.reserve_capacity(body.len());
