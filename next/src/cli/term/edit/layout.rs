@@ -7,10 +7,14 @@
 //! Rules (the terminal's own, kept so what the editor shows is what a terminal does):
 //! - a cell that does not fit the rest of the row moves to the next row, leaving a gap (wide
 //!   characters wrap early; a tab's spaces wrap one by one);
-//! - the cursor never sits at the pending-wrap column: at the end of a full row it shows at
-//!   the start of the next one, and that row exists;
+//! - writing exactly `cols` cells leaves a terminal's cursor *pending* on the last column, and
+//!   a following line break moves on from there: before a hard break the stop of a full row is
+//!   `(row, cols)` and no row is added; at the end of the draft there is no next row to wrap
+//!   into, so the stop shows at the start of a row of its own;
 //! - a line after a hard break starts under a same-width gutter of dots; wrapped rows start
 //!   at column 0.
+
+use std::ops::Range;
 
 use super::buffer::{Buffer, Unit};
 use super::{Frame, Style, graphemes, width};
@@ -39,6 +43,8 @@ struct Lay<'a> {
     cols: usize,
     col: usize,
     stops: Vec<Stop>,
+    /// The selected byte range: the units starting in it are drawn `Style::SELECTION`.
+    selected: Range<usize>,
 }
 
 impl Lay<'_> {
@@ -78,11 +84,17 @@ impl Lay<'_> {
         }
     }
 
-    /// Records a stop here, first wrapping off a full row (the pending-wrap rule).
+    /// Records a stop here, first wrapping off a full row (the end of the draft).
     fn here(&mut self, at: usize) {
         if self.col >= self.cols {
             self.wrap();
         }
+        self.pend(at);
+    }
+
+    /// Records a stop here, where a terminal's cursor would be: on a full row, pending past
+    /// its last cell.
+    fn pend(&mut self, at: usize) {
         let stop = Stop {
             at,
             row: self.row(),
@@ -93,16 +105,16 @@ impl Lay<'_> {
 
     /// Draws a unit's cells in `style`; its stop is where the first of them lands.
     fn unit<'a>(&mut self, at: usize, cells: impl Iterator<Item = (&'a str, usize)>, style: Style) {
+        let style = if self.selected.contains(&at) {
+            Style::SELECTION
+        } else {
+            style
+        };
         let mut cells = cells.peekable();
         match cells.peek().map(|&(_, w)| w.min(self.cols)) {
             Some(w @ 1..) => {
                 self.fit(w);
-                let stop = Stop {
-                    at,
-                    row: self.row(),
-                    col: self.col,
-                };
-                self.stops.push(stop);
+                self.pend(at);
             }
             _ => self.here(at),
         }
@@ -130,7 +142,8 @@ impl Lay<'_> {
 
 /// Lays `prompt`, the draft and, while it is empty, `placeholder` out at `cols` columns.
 ///
-/// `frame` is cleared first; the cursor is left for the caller to place from the stops.
+/// `frame` is cleared first; the cursor is left for the caller to place from the stops. The
+/// buffer's selection is drawn `Style::SELECTION`.
 pub(super) fn layout(
     buf: &Buffer,
     prompt: &str,
@@ -145,6 +158,7 @@ pub(super) fn layout(
         cols: cols.max(1),
         col: 0,
         stops: Vec::new(),
+        selected: buf.selection().unwrap_or_default(),
     };
     lay.put_all(prompt, Style::PROMPT);
     if buf.is_empty() {
@@ -161,7 +175,7 @@ pub(super) fn layout(
                 Style::ATOM,
             ),
             Unit::Newline => {
-                lay.here(at);
+                lay.pend(at);
                 lay.newline();
                 lay.gutter(prompt);
             }
@@ -251,6 +265,65 @@ mod tests {
         assert_eq!(rows, ["a    b?[2J"]);
         let (rows, _) = lay("\tx", "", 3);
         assert_eq!(rows, ["   ~", " x"], "a tab wraps space by space");
+    }
+
+    #[test]
+    fn a_full_row_before_a_hard_break_adds_no_row() {
+        let (rows, stops) = lay("abcd\ne", "", 4);
+        assert_eq!(rows, ["abcd", "e"]);
+        assert_eq!(
+            stops,
+            [
+                (0, 0, 0),
+                (1, 0, 1),
+                (2, 0, 2),
+                (3, 0, 3),
+                (4, 0, 4),
+                (5, 1, 0),
+                (6, 1, 1)
+            ],
+            "the stop before the break is pending after the last cell"
+        );
+        let (rows, stops) = lay("abcd\ne", "> ", 6);
+        assert_eq!(rows, ["> abcd", ". e"]);
+        assert_eq!(stops[4], (4, 0, 6));
+        assert_eq!(stops[5], (5, 1, 2), "under its gutter");
+        let (rows, stops) = lay("abcd\n", "", 4);
+        assert_eq!(rows, ["abcd", ""]);
+        assert_eq!(stops.last(), Some(&(5, 1, 0)));
+        let (rows, stops) = lay("abcdefgh\nij", "", 4);
+        assert_eq!(rows, ["abcd~", "efgh", "ij"]);
+        assert_eq!(stops[8], (8, 1, 4));
+    }
+
+    #[test]
+    fn a_soft_wrap_has_one_stop_at_the_next_row_start() {
+        let (rows, stops) = lay("abcde", "", 4);
+        assert_eq!(rows, ["abcd~", "e"]);
+        assert_eq!(stops[3], (3, 0, 3));
+        assert_eq!(stops[4], (4, 1, 0));
+    }
+
+    #[test]
+    fn the_selected_span_is_styled_and_the_rest_is_not() {
+        let mut buf = Buffer::from_text("abcd");
+        buf.set_cursor(1);
+        buf.select_from(3);
+        let mut frame = Frame::default();
+        layout(&buf, "> ", "", 10, &mut frame);
+        let runs: Vec<_> = frame
+            .rows()
+            .flat_map(|r| r.runs().collect::<Vec<_>>())
+            .collect();
+        assert_eq!(
+            runs,
+            [
+                ("> ", Style::PROMPT),
+                ("a", Style::TEXT),
+                ("bc", Style::SELECTION),
+                ("d", Style::TEXT)
+            ]
+        );
     }
 
     #[test]

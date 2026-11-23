@@ -65,6 +65,10 @@ impl Frame {
     }
 
     /// The cursor as `(row, column)`, zero-based, in display columns.
+    ///
+    /// A column equal to the row's width (`cols`) means *pending*: the cursor sits after the
+    /// row's last cell, as a terminal leaves it once it wrote exactly `cols` cells. That is
+    /// the caret before a hard line break on a full row.
     #[must_use]
     pub(crate) fn cursor(&self) -> (u16, u16) {
         self.cursor
