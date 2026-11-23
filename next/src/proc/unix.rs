@@ -2,7 +2,10 @@ use std::{
     io,
     os::{fd::OwnedFd, unix::process::CommandExt},
     process::Stdio,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
     task::{Context, Poll, ready},
 };
 
@@ -33,14 +36,33 @@ pub(super) struct Process {
     _stdin: Option<Input>,
 }
 
+/// The group leader's PID and whether its status has been collected.
 #[derive(Debug)]
-struct Group(Pid);
+struct Group(Pid, AtomicBool);
+
+impl Group {
+    fn new(pid: Pid) -> Self {
+        Self(pid, AtomicBool::new(false))
+    }
+
+    /// Collects the leader's status if it has exited (`NOHANG`) or once it does (`empty`).
+    /// After that the PID, which the OS may reuse, is never waited on again.
+    fn reap(&self, options: WaitOptions) {
+        while !self.1.load(Relaxed) {
+            match waitpid(Some(self.0), options) {
+                Err(Errno::INTR) => {}
+                Ok(None) => return,
+                Ok(Some(_)) | Err(_) => self.1.store(true, Relaxed),
+            }
+        }
+    }
+}
 
 impl Drop for Group {
     fn drop(&mut self) {
         // The last owner is the process after signalling, or an exit callback after
         // signalling and observing exit. Keeping the leader waitable reserves its PID.
-        while waitpid(Some(self.0), WaitOptions::NOHANG).is_err_and(|err| err == Errno::INTR) {}
+        self.reap(WaitOptions::NOHANG);
     }
 }
 
@@ -131,7 +153,17 @@ fn open_pidfd(pid: Pid) -> io::Result<OwnedFd> {
 
 impl Drop for Process {
     fn drop(&mut self) {
-        let _ = self.kill();
+        let killed = self.kill().is_ok();
+        // The exit registration still owns the group: no exit was observed yet, and it may
+        // never be dispatched if the rt driver is gone by the time the leader dies. The
+        // killed leader exits at once, so a job thread reaps it whether or not a driver
+        // is left, and that reaper's lifetime is its own.
+        if killed && Arc::strong_count(&self.group) > 1 {
+            let group = Arc::clone(&self.group);
+            drop(rt::work(Qos::Default, move || {
+                group.reap(WaitOptions::empty());
+            }));
+        }
     }
 }
 
@@ -156,6 +188,10 @@ fn status(id: &WaitId<'_>, options: WaitIdOptions) -> io::Result<ExitStatus> {
 }
 
 pub(super) fn spawn(command: &Command, exit: &Arc<Exit>) -> io::Result<(Process, Reader, Reader)> {
+    if cfg!(target_vendor = "apple") {
+        // Exit registration is pending U3: refuse before a child exists to be left behind.
+        return Err(io::ErrorKind::Unsupported.into());
+    }
     let mut cmd = std::process::Command::new(&command.program);
     cmd.args(&command.args).process_group(0);
     if let Some(dir) = &command.cwd {
@@ -187,7 +223,7 @@ pub(super) fn spawn(command: &Command, exit: &Arc<Exit>) -> io::Result<(Process,
     let pid = Pid::from_raw(cmd.spawn()?.id() as i32)
         .ok_or_else(|| io::Error::other("child has no process ID"))?;
     let process = Process {
-        group: Arc::new(Group(pid)),
+        group: Arc::new(Group::new(pid)),
         _stdin: stdin,
     };
     if let Err(error) = Process::watch_exit(&process, exit) {

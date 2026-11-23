@@ -655,8 +655,11 @@ fn a_cancel_between_steps_leaves_a_valid_history() {
 #[test]
 fn max_steps_bounds_the_loop() {
     let probe = Probe::new("probe", false, &[], Finish::Done("r:"));
-    let step = || calls(&[("c1", "probe", "1")]);
-    let script = Script::new(vec![step(), step(), step()]);
+    let script = Script::new(vec![
+        calls(&[("c1", "probe", "1")]),
+        calls(&[("c2", "probe", "1")]),
+        calls(&[("c3", "probe", "1")]),
+    ]);
     let agent = Agent::new(script.clone())
         .tool(probe.clone())
         .max_steps(2.try_into().unwrap());
@@ -706,7 +709,7 @@ fn the_fragment_total_is_capped() {
 #[test]
 fn malformed_steps_end_the_turn_with_an_error() {
     let probe = Probe::new("probe", false, &[], Finish::Done(""));
-    let cases: [(Vec<Delta>, Error); 6] = [
+    let cases: [(Vec<Delta>, Error); 5] = [
         (
             vec![
                 Delta::ToolCallStart {
@@ -722,10 +725,6 @@ fn malformed_steps_end_the_turn_with_an_error() {
                 stop(StopReason::ToolUse),
             ],
             Error::Decode("duplicate tool call"),
-        ),
-        (
-            calls(&[("c1", "missing", "{}")]),
-            Error::Decode("unknown tool"),
         ),
         (
             calls(&[("c1", "probe", "{\"a\":")]),
@@ -831,45 +830,17 @@ fn max_tokens_and_refusal_end_the_turn() {
 }
 
 #[test]
-fn the_echo_provider_runs_a_tool_round_trip_offline() {
-    let probe = Probe::new("probe", false, &["chunk"], Finish::Done("saw:"));
-    let agent = Agent::new(Echo).tool(probe.clone());
-    let mut turn = agent.turn(
-        Conversation::default(),
-        Message::user("ignored\n@probe {\"n\": 1}\n  @probe\n"),
-    );
+fn the_echo_provider_echoes_text_even_when_it_looks_like_a_tool_call() {
+    let probe = Probe::new("probe", false, &[], Finish::Done(""));
+    let mut turn = Agent::new(Echo)
+        .tool(probe.clone())
+        .turn(Conversation::default(), Message::user("@probe {}"));
     let events = run(&mut turn).unwrap();
-    assert_eq!(probe.started(), 2);
-    assert!(
-        events.contains(&TurnEvent::ToolDone(result(
-            "echo_0",
-            "saw:{\"n\": 1}",
-            false
-        ))),
-        "{events:?}"
-    );
-    assert!(
-        events.contains(&TurnEvent::ToolDone(result("echo_1", "saw:{}", false))),
-        "{events:?}"
-    );
-    assert!(
-        events.contains(&TurnEvent::Text(Text::from(String::from(
-            "saw:{\"n\": 1}\nsaw:{}"
-        )))),
-        "the results are echoed: {events:?}"
-    );
-    assert_eq!(events.last(), Some(&TurnEvent::Done(StopReason::EndTurn)));
-    assert_eq!(turn.into_conversation().messages.len(), 4);
-}
-
-#[test]
-fn the_echo_provider_without_a_tool_line_echoes_the_text() {
-    let mut turn = Agent::new(Echo).turn(Conversation::default(), Message::user("hello"));
-    let events = run(&mut turn).unwrap();
+    assert_eq!(probe.started(), 0);
     assert_eq!(
         events,
         [
-            TurnEvent::Text(text("hello")),
+            TurnEvent::Text(text("@probe {}")),
             TurnEvent::Usage(Usage::default()),
             TurnEvent::Done(StopReason::EndTurn),
         ]
@@ -877,7 +848,88 @@ fn the_echo_provider_without_a_tool_line_echoes_the_text() {
 }
 
 #[test]
-fn the_echo_provider_reports_a_tool_it_lacks() {
-    let mut turn = Agent::new(Echo).turn(Conversation::default(), Message::user("@nothing"));
-    assert_eq!(run(&mut turn), Err(Error::Decode("unknown tool")));
+fn an_unknown_tool_is_an_error_result_and_the_other_calls_run() {
+    let probe = Probe::new("probe", false, &[], Finish::Done("ok:"));
+    let script = Script::new(vec![
+        calls(&[("c1", "missing", "{}"), ("c2", "probe", "{}")]),
+        answer("done"),
+    ]);
+    let mut turn = Agent::new(script)
+        .tool(probe.clone())
+        .turn(Conversation::default(), hi());
+    let events = run(&mut turn).unwrap();
+    assert_eq!(probe.started(), 1);
+    assert!(
+        events.contains(&TurnEvent::ToolDone(result(
+            "c1",
+            "unknown tool `missing`",
+            true
+        ))),
+        "{events:?}"
+    );
+    assert_eq!(events.last(), Some(&TurnEvent::Done(StopReason::EndTurn)));
+    let conversation = turn.into_conversation();
+    assert_eq!(
+        results(&conversation, 2),
+        [
+            result("c1", "unknown tool `missing`", true),
+            result("c2", "ok:{}", false)
+        ],
+        "one result per call, in provider order"
+    );
+}
+
+#[test]
+fn a_call_id_is_unique_over_the_whole_turn() {
+    let probe = Probe::new("probe", true, &[], Finish::Done("ok:"));
+    let script = Script::new(vec![
+        calls(&[("c1", "probe", "{\"n\":1}")]),
+        calls(&[("c1", "probe", "{\"n\":2}")]),
+    ]);
+    let mut turn = Agent::new(script)
+        .tool(probe.clone())
+        .turn(Conversation::default(), hi());
+    assert!(matches!(
+        poll(&mut turn),
+        Poll::Ready(Some(Ok(TurnEvent::Usage(_))))
+    ));
+    assert!(matches!(
+        poll(&mut turn),
+        Poll::Ready(Some(Ok(TurnEvent::Approve(_))))
+    ));
+    turn.decide(&id("c1"), Decision::Allow).unwrap();
+    let mut error = None;
+    while let Poll::Ready(Some(item)) = poll(&mut turn) {
+        if let Err(e) = item {
+            error = Some(e);
+        }
+    }
+    assert_eq!(error, Some(Error::Decode("duplicate tool call")));
+    assert_eq!(probe.started(), 1, "the reused id never reached approval");
+    assert_eq!(turn.decide(&id("c1"), Decision::Allow), Err(Stale));
+}
+
+#[test]
+fn a_tool_call_cut_by_the_token_limit_ends_the_turn_with_that_reason() {
+    let probe = Probe::new("probe", false, &[], Finish::Done(""));
+    let script = Script::new(vec![vec![
+        Delta::Text(text("starting")),
+        Delta::ToolCallStart {
+            index: 0,
+            id: id("c1"),
+            name: text("probe"),
+        },
+        Delta::ToolCallInput {
+            index: 0,
+            fragment: text("{\"a\":"),
+        },
+        stop(StopReason::MaxTokens),
+    ]]);
+    let mut turn = Agent::new(script)
+        .tool(probe.clone())
+        .turn(Conversation::default(), hi());
+    let events = run(&mut turn).unwrap();
+    assert_eq!(events.last(), Some(&TurnEvent::Done(StopReason::MaxTokens)));
+    assert_eq!(probe.started(), 0);
+    assert_eq!(turn.into_conversation().messages.len(), 2);
 }

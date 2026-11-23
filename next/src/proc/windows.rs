@@ -23,10 +23,10 @@ use bytes::{Buf, Bytes};
 use rt::{Qos, iocp::Io};
 use windows_sys::Win32::{
     Foundation::{
-        ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_NO_DATA, HANDLE, INVALID_HANDLE_VALUE,
+        ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_NO_DATA, HANDLE, HANDLE_FLAG_INHERIT,
+        INVALID_HANDLE_VALUE, SetHandleInformation,
     },
     Globalization::{CSTR_EQUAL, CSTR_LESS_THAN, CompareStringOrdinal},
-    Security::SECURITY_ATTRIBUTES,
     Storage::FileSystem::{
         CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ,
         FILE_GENERIC_WRITE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, PIPE_ACCESS_INBOUND,
@@ -81,6 +81,17 @@ pub(super) fn spawn(command: &Command, exit: &Arc<Exit>) -> io::Result<(Process,
     let mut line = command_line(&command.program, &command.args)?;
     let edits = EnvBlock::edits(command)?;
     let program = resolve(&command.program, &edits)?;
+    if program
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("bat") || ext.eq_ignore_ascii_case("cmd"))
+    {
+        // CreateProcessW runs a batch file through cmd.exe, which re-parses the command line
+        // by rules the CRT quoting above does not follow: an argument could inject commands.
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "batch files are not supported: cmd.exe would re-parse the arguments",
+        ));
+    }
     let application = wide(program.as_os_str())?;
     let env = EnvBlock::new(command, edits)?;
     let cwd = command
@@ -98,7 +109,7 @@ pub(super) fn spawn(command: &Command, exit: &Arc<Exit>) -> io::Result<(Process,
             let (parent, child) = pipe(Direction::Write)?;
             (Some((parent, bytes.clone())), child)
         }
-        _ => (None, inherited_file(&[78, 85, 76, 0], FILE_GENERIC_READ)?),
+        _ => (None, open_file(&[78, 85, 76, 0], FILE_GENERIC_READ)?),
     };
 
     let job = job()?;
@@ -107,6 +118,12 @@ pub(super) fn spawn(command: &Command, exit: &Arc<Exit>) -> io::Result<(Process,
         child_stdout.as_raw_handle(),
         child_stderr.as_raw_handle(),
     ];
+    // Only now, right before the spawn, do the child's ends become inheritable: a concurrent
+    // `bInheritHandles` spawn elsewhere in the process must not capture them earlier.
+    for handle in handles {
+        // SAFETY: handle is one of the live handles owned above.
+        check(unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) })?;
+    }
     let mut attributes = HandleList::new(&handles)?;
     let mut startup = STARTUPINFOEXW::default();
     startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
@@ -252,19 +269,14 @@ impl Drop for HandleList {
     }
 }
 
-fn inherited_file(path: &[u16], access: u32) -> io::Result<OwnedHandle> {
-    let sa = SECURITY_ATTRIBUTES {
-        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-        lpSecurityDescriptor: null_mut(),
-        bInheritHandle: 1,
-    };
-    // SAFETY: path is terminated and sa describes an inheritable synchronous handle.
+fn open_file(path: &[u16], access: u32) -> io::Result<OwnedHandle> {
+    // SAFETY: path is terminated; null attributes make a private, non-inheritable handle.
     let handle = unsafe {
         CreateFileW(
             path.as_ptr(),
             access,
             FILE_SHARE_READ | FILE_SHARE_WRITE,
-            &raw const sa,
+            null(),
             OPEN_EXISTING,
             0,
             null_mut(),
@@ -317,7 +329,7 @@ fn pipe(direction: Direction) -> io::Result<(OwnedHandle, OwnedHandle)> {
         )
     };
     let server = own_file(server)?;
-    let client = inherited_file(&name, client_access)?;
+    let client = open_file(&name, client_access)?;
     Ok((server, client))
 }
 

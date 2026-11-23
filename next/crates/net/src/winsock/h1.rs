@@ -233,7 +233,7 @@ pub(crate) enum Framing {
 fn content_length(headers: &Headers) -> Result<Option<u64>, Error> {
     let mut len = None;
     for part in headers.get_all("content-length").flat_map(|v| v.split(',')) {
-        let digits = part.trim();
+        let digits = part.trim_matches([' ', '\t']);
         let n = if digits.bytes().all(|b| b.is_ascii_digit()) {
             digits.parse().ok()
         } else {

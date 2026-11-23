@@ -86,6 +86,7 @@ impl Agent {
             agent: self.clone(),
             conversation,
             committed,
+            first: committed,
             steps: 0,
             state: State::Requesting,
             queue: VecDeque::new(),
@@ -171,6 +172,8 @@ pub struct Turn {
     conversation: Conversation,
     /// Length of `conversation.messages` as of the last completed step.
     committed: usize,
+    /// Index of the turn's input in `conversation.messages`: call ids are unique from there on.
+    first: usize,
     /// Model steps started so far.
     steps: u32,
     state: State,
@@ -284,7 +287,8 @@ impl Turn {
         self.queue.push_back(TurnEvent::Usage(stopped.usage));
         if stopped.reason == StopReason::ToolUse {
             let cx = ToolCx::new(Arc::clone(&self.agent.workdir), ToolCx::DEFAULT_OUTPUT_CAP);
-            let calls = Calls::begin(stopped, &self.agent.tools, cx, &mut self.queue)?;
+            let earlier = &self.conversation.messages[self.first..];
+            let calls = Calls::begin(stopped, &self.agent.tools, earlier, cx, &mut self.queue)?;
             self.state = State::Calling(calls);
         } else {
             self.queue
