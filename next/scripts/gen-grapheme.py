@@ -13,7 +13,7 @@ folds the three properties UAX #29 needs (Grapheme_Cluster_Break,
 Extended_Pictographic, Indic_Conjunct_Break) into one value; the width is the
 terminal columns of the character alone (0..=3), by the character rules of the
 `unicode-width` crate (Default_Ignorable_Code_Point, Grapheme_Extend, Hangul
-medial and final jamo, Prepend and a few marks are 0; East_Asian_Width F and W
+medial and final jamo and a few marks are 0; East_Asian_Width F and W
 are 2; control characters are 0; the rest 1). Hangul syllables are one run: LV vs LVT
 is arithmetic (every 28th syllable is LV). `BLOCKS` indexes the runs by
 256-code-point block below U+20000 (the dense planes), so a lookup searches a
@@ -36,8 +36,9 @@ BLOCK_SHIFT = 8
 BLOCKS_END = 0x20000
 # Widths that no property decides: the Hangul choseong filler and Khmer qaa are wide, the
 # Tifinagh consonant joiner is narrow, the Khmer beyyal is three columns, the Devanagari
-# caret is zero (all as in `unicode-width`).
-WIDTHS = {0x115F: 2, 0x17A4: 2, 0x2D7F: 1, 0x17D8: 3, 0xA8FA: 0}
+# caret and five prepended concatenation marks are zero (all as in `unicode-width`).
+WIDTHS = {0x115F: 2, 0x17A4: 2, 0x2D7F: 1, 0x17D8: 3, 0xA8FA: 0,
+          0x605: 0, 0x70F: 0, 0x890: 0, 0x891: 0, 0x8E2: 0}
 
 
 def ranges(path, want=None):
@@ -81,7 +82,7 @@ def main():
     def width(c):
         if c in WIDTHS:
             return WIDTHS[c]
-        if c < 0x20 or 0x7F <= c < 0xA0 or dcp[c] or gext[c] or gcb[c] in ("Prepend", "V", "T"):
+        if c < 0x20 or 0x7F <= c < 0xA0 or dcp[c] or gext[c] or gcb[c] in ("V", "T"):
             return 0
         return 2 if eaw[c] in ("F", "W") else 1
 

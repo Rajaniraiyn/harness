@@ -183,7 +183,9 @@ fn pair(before: Class, after: Class) -> Pair {
 enum Base {
     /// Not an emoji: the columns are the sum of the characters'.
     Plain,
-    /// A pictograph or keycap base: a joiner, selector 16 or modifier makes it one wide glyph.
+    /// A digit, `#` or `*`: only variation selector 16 makes it an emoji (a keycap).
+    Keycap,
+    /// A pictograph: a joiner, selector 16 or modifier makes it one wide glyph.
     Emoji,
     /// A pictograph in the enclosed ideographic supplement, which stays wide as text.
     Enclosed,
@@ -223,7 +225,7 @@ impl Run {
     fn new(ch: char, class: Class, width: usize) -> Self {
         let base = match ch {
             '\u{1F200}'..='\u{1F2FF}' => Base::Enclosed,
-            '#' | '*' | '0'..='9' => Base::Emoji,
+            '#' | '*' | '0'..='9' => Base::Keycap,
             _ if class == Class::Pictographic => Base::Emoji,
             _ => Base::Plain,
         };
@@ -257,7 +259,10 @@ impl Run {
         };
         self.columns += width;
         match ch {
-            '\u{200D}' | '\u{FE0F}' | '\u{1F3FB}'..='\u{1F3FF}' => {
+            '\u{FE0F}' if self.base != Base::Plain => self.presentation = Presentation::Glyph,
+            '\u{200D}' | '\u{1F3FB}'..='\u{1F3FF}'
+                if !matches!(self.base, Base::Plain | Base::Keycap) =>
+            {
                 self.presentation = Presentation::Glyph;
             }
             '\u{FE0E}' if self.presentation == Presentation::Default => {
@@ -564,7 +569,8 @@ mod tests {
         every_code_point(|ch| {
             // Controls are zero columns here (the editor decides on tabs and newlines).
             let want = UnicodeWidthChar::width(ch).unwrap_or(0);
-            assert_eq!(width(ch.encode_utf8(&mut [0; 4])), want, "U+{:04X}", u32::from(ch));
+            let got = width(ch.encode_utf8(&mut [0; 4]));
+            assert_eq!(got, want, "U+{:04X}", u32::from(ch));
         });
     }
 
