@@ -35,6 +35,8 @@ jni = { workspace = true }
 
 [dev-dependencies]
 testkit = { workspace = true }
+# The integration tests script a `MockTransport`.
+net = { path = ".", features = ["testing"] }
 
 # The loopback server's TLS and HTTP/2 origins, only in the TLS test lane (`--cfg net_test_tls`, which
 # also turns on `Config::insecure_tls`): ring needs a C toolchain per target, so the

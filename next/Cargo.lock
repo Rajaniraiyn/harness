@@ -369,6 +369,7 @@ dependencies = [
  "http",
  "jni",
  "memchr",
+ "net",
  "rcgen",
  "rt",
  "rustls",
