@@ -4,7 +4,9 @@
 //! its callbacks. [`block_on`](crate::block_on) does it for the CLI and tests. An embedder
 //! with its own loop claims the set instead and polls [`Driver::fd`] there:
 //!
-//! - tokio: wrap the fd in `AsyncFd` and call [`Driver::dispatch`] when it is readable;
+//! - tokio: wrap the fd in `AsyncFd` and call [`Driver::dispatch`] when it is readable
+//!   (`examples/tokio_asyncfd.rs`; `AsyncFd` is edge-triggered, so dispatch again before
+//!   `clear_ready` whenever the return reaches the budget);
 //! - glib / Qt / `ALooper`: add the fd as a source with a callback that dispatches.
 //!
 //! The epoll fd nests: it is readable exactly when the set has ready events. Without a
@@ -169,58 +171,81 @@ impl Driver {
         self.epoll.as_fd()
     }
 
-    /// Runs due callbacks (waits, timers, curl sockets), at most `budget` events, without
-    /// blocking; returns how many callbacks ran. The fd stays readable while more remain.
+    /// Runs due callbacks (waits, timers, curl sockets), at most `budget` of them, without
+    /// blocking; returns how many ran.
+    ///
+    /// A return below `budget` means the set was drained when the call looked last; a
+    /// return of `budget` may leave more ready, and the fd stays readable while any
+    /// remain. An edge-triggered host (tokio's `AsyncFd`) must therefore dispatch again
+    /// before clearing its readiness whenever the return reaches `budget`.
     ///
     /// Callbacks may create and drop registrations, their own included: a drop inside a
-    /// callback unregisters at once and frees when the batch ends.
+    /// callback unregisters at once and frees when the batch ends. A callback must not
+    /// call `dispatch` itself.
     pub fn dispatch(&self, budget: NonZeroU32) -> u32 {
+        let ran = self.run(budget.get());
+        // Freed outside the lock: dropping a callback may drop registrations in turn.
+        drop(std::mem::take(&mut *self.retired()));
+        ran
+    }
+
+    /// One locked pass over the ready events. The lock is held from before `epoll_wait`
+    /// until the callbacks return: that is what lets `retire` free an entry no event can
+    /// name any more.
+    fn run(&self, budget: u32) -> u32 {
         const BATCH: usize = 64;
-        let batch = self.lock();
+        let _batch = self.lock();
+        let _dispatching = Dispatching(DISPATCHING.replace(true));
         // On the stack, no allocation per batch. (rustix reads a `&mut Vec` as a slice of its
         // length, not its capacity: an empty Vec would receive nothing.)
         let mut buffer = [const { MaybeUninit::<epoll::Event>::uninit() }; BATCH];
-        let cap = BATCH.min(budget.get() as usize);
         let zero = rustix::time::Timespec {
             tv_sec: 0,
             tv_nsec: 0,
         };
-        let Ok((events, _)) = epoll::wait(&self.epoll, &mut buffer[..cap], Some(&zero)) else {
-            return 0;
-        };
-        let outer = DISPATCHING.replace(true);
         let mut ran = 0;
-        for event in &*events {
-            let data = event.data.u64();
-            if data == WAKE {
-                let mut count = [0; 8];
-                // A failed read only means another dispatch already drained it.
-                let _ = rustix::io::read(&self.wake, &mut count);
-                continue;
+        // Stale events (below) cost no budget, so only a short read proves the set empty.
+        while ran < budget {
+            let cap = BATCH.min((budget - ran) as usize);
+            let Ok((events, _)) = epoll::wait(&self.epoll, &mut buffer[..cap], Some(&zero)) else {
+                break; // EINTR: the fd is still readable, the host calls again
+            };
+            let drained = events.len() < cap;
+            for event in &*events {
+                ran += u32::from(self.handle(event.data.u64()));
             }
-            // SAFETY: `data` names a live `Entry`: a registration dropped on another
-            // thread unregisters and then waits for this batch (`dispatching`) before
-            // freeing; one dropped inside this batch is only retired, freed below.
-            let entry = unsafe { &*(data as *const Entry) };
-            if entry.dead.load(Ordering::Acquire) {
-                continue;
+            if drained {
+                break;
             }
-            if let Some(timer) = &entry.timer {
-                let mut expirations = [0; 8];
-                if rustix::io::read(timer, &mut expirations).is_err() {
-                    continue; // re-set or cancelled since it fired: a stale event
-                }
-            } else if !entry.armed.swap(false, Ordering::AcqRel) {
-                continue; // a hang-up reported before the first arm
-            }
-            (entry.on_event)();
-            ran += 1;
         }
-        DISPATCHING.set(outer);
-        drop(batch);
-        let retired = std::mem::take(&mut *self.retired());
-        drop(retired);
         ran
+    }
+
+    /// Runs the callback one event names; whether one ran (a stale event runs none).
+    fn handle(&self, data: u64) -> bool {
+        if data == WAKE {
+            let mut count = [0; 8];
+            // A failed read only means another dispatch already drained it.
+            let _ = rustix::io::read(&self.wake, &mut count);
+            return false;
+        }
+        // SAFETY: `data` names a live `Entry`: a registration dropped on another thread
+        // unregisters and then waits for this batch (`dispatching`) before freeing; one
+        // dropped inside this batch is only retired, freed after it.
+        let entry = unsafe { &*(data as *const Entry) };
+        if entry.dead.load(Ordering::Acquire) {
+            return false;
+        }
+        if let Some(timer) = &entry.timer {
+            let mut expirations = [0; 8];
+            if rustix::io::read(timer, &mut expirations).is_err() {
+                return false; // re-set or cancelled since it fired: a stale event
+            }
+        } else if !entry.armed.swap(false, Ordering::AcqRel) {
+            return false; // a hang-up reported before the first arm
+        }
+        (entry.on_event)();
+        true
     }
 
     /// Frees an unregistered entry once no callback can still see it.
@@ -253,6 +278,15 @@ impl Driver {
     #[expect(clippy::vec_box, reason = "see `Driver::retired`")]
     fn retired(&self) -> MutexGuard<'_, Vec<Box<Entry>>> {
         self.retired.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Restores this thread's `DISPATCHING` flag when a batch ends, also on unwind.
+struct Dispatching(bool);
+
+impl Drop for Dispatching {
+    fn drop(&mut self) {
+        DISPATCHING.set(self.0);
     }
 }
 
