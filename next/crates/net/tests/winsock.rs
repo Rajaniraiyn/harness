@@ -283,7 +283,8 @@ fn tls_peer(
     socket
         .set_write_timeout(Some(Duration::from_secs(5)))
         .expect("TLS peer setup");
-    let certificate = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).expect("TLS peer setup");
+    let certificate =
+        rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).expect("TLS peer setup");
     let private = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
         certificate.signing_key.serialize_der(),
     ));
