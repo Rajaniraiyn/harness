@@ -22,7 +22,7 @@ mod error;
     not(test),
     expect(
         dead_code,
-        reason = "the OS transports (U5-U9) feed their responses through it"
+        reason = "the OS transports are rolling out and some omit the batch APIs"
     )
 )]
 mod exchange;
