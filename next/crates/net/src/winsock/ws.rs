@@ -386,8 +386,8 @@ pub(crate) enum Event {
     Pong(Bytes),
 }
 
-/// A close code a peer may put on the wire (RFC 6455 §7.4.1, §7.4.2).
-const fn valid_close_code(code: u16) -> bool {
+/// A close code that may be on the wire, in either direction (RFC 6455 §7.4.1, §7.4.2).
+pub(crate) const fn valid_close_code(code: u16) -> bool {
     matches!(code, 1000..=1003 | 1007..=1014 | 3000..=4999)
 }
 

@@ -199,12 +199,28 @@ struct Open {
 impl Open {
     /// Moves the end over `text`, as the terminal shows it on a screen `cols` wide: the
     /// escaped bytes the painter emitted, without a line end.
+    ///
+    /// The last cell of what came before may still grow: a variation selector or a joiner in
+    /// `text` can join it into one wider cluster. So that cell is taken back and measured
+    /// again together with `text`, which makes the end the same however a stream is cut
+    /// into prints.
     fn advance(&mut self, text: &str, cols: u16) {
+        let joined;
+        let text = if self.tail.is_empty() {
+            text
+        } else {
+            let back = u16::try_from(width(&self.tail)).unwrap_or(u16::MAX);
+            self.col = self.col.saturating_sub(back);
+            self.total = self.total.saturating_sub(usize::from(back));
+            joined = [std::mem::take(&mut self.tail).as_str(), text].concat();
+            &joined
+        };
         for cell in graphemes(text) {
             if cell == "\t" {
                 // A tab never wraps; it also cancels a pending wrap.
                 self.col = (self.col / TAB * TAB + TAB).min(cols - 1);
                 self.total += usize::from(TAB);
+                self.tail.clear();
                 continue;
             }
             let w = u16::try_from(width(cell)).unwrap_or(u16::MAX);
@@ -247,6 +263,9 @@ pub(super) struct Painter {
     /// A region is on screen but its rows are forgotten (after a resize): the next draw or
     /// print erases it first.
     stale: bool,
+    /// The last print ended in a CR that is not staged yet: the next print decides whether
+    /// it was half of a CR LF.
+    cr: bool,
 }
 
 impl Painter {
@@ -264,6 +283,7 @@ impl Painter {
             prompt: false,
             open: None,
             stale: false,
+            cr: false,
         }
     }
 
@@ -325,6 +345,19 @@ impl Painter {
     /// U+FFFD for C1). The live frame is erased; [`draw`](Painter::draw) shows it again, in
     /// the same synchronized block.
     pub(super) fn print(&mut self, text: &str) {
+        // A CR that ended the last print waits for what follows: before an LF it is half of
+        // a line end.
+        let joined;
+        let mut text = text;
+        if self.cr {
+            self.cr = false;
+            joined = format!("\r{text}");
+            text = &joined;
+        }
+        if let Some(rest) = text.strip_suffix('\r') {
+            self.cr = true;
+            text = rest;
+        }
         if text.is_empty() {
             return;
         }
@@ -363,8 +396,9 @@ impl Painter {
     pub(super) fn draw(&mut self, frame: &Frame) {
         let total = frame.rows().len();
         let (caret_row, caret_col) = frame.cursor();
-        let caret = usize::from(caret_row).min(total.saturating_sub(1));
-        self.top = window(self.top, caret, usize::from(self.rows), total);
+        let caret = caret_row.min(total.saturating_sub(1));
+        let rows = self.viewport();
+        self.top = window(self.top, caret, rows, total);
         self.next.clear();
         let marks = self.prompt && self.caps.marks;
         let draft = frame.draft_rows();
@@ -373,12 +407,7 @@ impl Painter {
             .checked_sub(1)
             .and_then(|above| frame.rows().nth(above))
             .is_some_and(Row::soft_wrapped);
-        for (i, row) in frame
-            .rows()
-            .enumerate()
-            .skip(self.top)
-            .take(usize::from(self.rows))
-        {
+        for (i, row) in frame.rows().enumerate().skip(self.top).take(rows) {
             let mark = if !marks || i >= draft {
                 Mark::None
             } else if i == 0 {
@@ -451,6 +480,8 @@ impl Painter {
         self.painted.clear();
         self.stale = false;
         self.open = None;
+        // A CR held back is dropped: the line end written above is the other half.
+        self.cr = false;
         self.top = 0;
         self.at = Cursor::default();
         self.out.extend_from_slice(b"\x1b[0m");
@@ -482,6 +513,17 @@ impl Painter {
                 let _ = write!(self.out, "\x1b]133;D;{status}\x07");
             }
             None => self.out.extend_from_slice(b"\x1b]133;D\x07"),
+        }
+    }
+
+    /// The rows a frame may take: the viewport, less the row of an open line, which must stay
+    /// on screen above the frame for the next print to continue it.
+    fn viewport(&self) -> usize {
+        let rows = usize::from(self.rows);
+        if self.open.is_some() {
+            rows.saturating_sub(1).max(1)
+        } else {
+            rows
         }
     }
 
@@ -677,7 +719,7 @@ mod tests {
     }
 
     /// A frame of `(text, soft)` rows, each text one run in `Style::TEXT`.
-    fn plain(rows: &[(&str, bool)], cursor: (u16, u16)) -> Frame {
+    fn plain(rows: &[(&str, bool)], cursor: (usize, u16)) -> Frame {
         let mut frame = Frame::default();
         for &(text, soft) in rows {
             let row = frame.push_row();
@@ -1306,10 +1348,7 @@ mod tests {
                 if widths.get(want.0) == Some(&cols) && rand(2) == 0 {
                     want.1 = cols;
                 }
-                frame.set_cursor(
-                    u16::try_from(want.0).expect("small"),
-                    u16::try_from(want.1).expect("small"),
-                );
+                frame.set_cursor(want.0, u16::try_from(want.1).expect("small"));
                 let expected: Vec<String> = frame
                     .rows()
                     .map(|r| {
@@ -1356,7 +1395,7 @@ mod tests {
         for i in 0..rows {
             frame.push_row().push(&format!("r{i}"), Style::TEXT);
         }
-        frame.set_cursor(u16::try_from(caret).expect("small"), 0);
+        frame.set_cursor(caret, 0);
         frame
     }
 
@@ -1687,5 +1726,71 @@ mod tests {
         assert_eq!(p.top, 0);
         p.draw(&numbered(70_000, 65_535));
         assert_eq!(p.top, 1);
+    }
+
+    #[cfg_attr(miri, ignore = "70,000 rows are too slow under Miri")]
+    #[test]
+    fn a_caret_past_row_65535_is_not_pinned_there() {
+        let mut p = Painter::new(8, Caps::ALL);
+        p.draw(&numbered(70_000, 69_999));
+        assert_eq!(p.top, 69_999 + 1 - usize::from(u16::MAX));
+        assert_eq!(p.at.row, u16::MAX - 1, "the caret is the window's last row");
+    }
+
+    #[test]
+    fn a_frame_as_tall_as_the_viewport_leaves_the_open_line_its_row() {
+        let mut p = Painter::new(40, Caps::ALL);
+        p.set_rows(4);
+        p.print("partial");
+        p.draw(&numbered(6, 5));
+        assert_eq!(
+            p.painted.lines.len(),
+            3,
+            "the open line keeps one of the 4 rows"
+        );
+        assert_eq!(p.top, 3);
+        // Without an open line the whole viewport is the frame's.
+        p.print("\n");
+        p.draw(&numbered(6, 5));
+        assert_eq!(p.painted.lines.len(), 4);
+    }
+
+    #[test]
+    fn a_cluster_split_across_prints_ends_where_the_whole_does() {
+        for cols in [3, 4, 10] {
+            for (head, tail) in [
+                ("ab\u{2764}", "\u{fe0f}c"),
+                ("ab\u{1f468}", "\u{200d}\u{1f469}"),
+                ("a", "\u{301}b"),
+                ("a\t", "\u{301}"),
+            ] {
+                let mut split = Painter::new(cols, Caps::ALL);
+                split.print(head);
+                split.print(tail);
+                let mut whole = Painter::new(cols, Caps::ALL);
+                whole.print(&format!("{head}{tail}"));
+                let (split, whole) = (split.open.expect("open"), whole.open.expect("open"));
+                assert_eq!(
+                    (split.col, split.total, &split.tail),
+                    (whole.col, whole.total, &whole.tail),
+                    "{head:?} + {tail:?} on {cols} columns"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_crlf_split_across_prints_is_one_line_end() {
+        let mut p = Painter::new(10, Caps::ALL);
+        p.print("a\r");
+        assert_eq!(take(&mut p), "a", "the CR waits");
+        p.print("\nb");
+        assert_eq!(take(&mut p), "\r\nb");
+        p.print("c\r");
+        p.print("d");
+        assert_eq!(take(&mut p), "c^Md", "a CR alone is shown");
+        p.print("\r");
+        p.print("\r");
+        assert_eq!(take(&mut p), "^M");
     }
 }

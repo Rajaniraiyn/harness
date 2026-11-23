@@ -59,6 +59,7 @@ pub(super) async fn upgrade(state: &State, mut req: Request) -> Result<WebSocket
         read_waker: AtomicWaker::new(),
         events: AtomicU8::new(0),
         state: Mutex::new(Outbox {
+            keepalive: None,
             wire,
             masks: codec::Masks::new(),
             queue: VecDeque::new(),
@@ -78,6 +79,10 @@ pub(super) async fn upgrade(state: &State, mut req: Request) -> Result<WebSocket
 type Ack = Arc<Signal<Result<(), Error>>>;
 
 struct Outbox {
+    /// The lane itself, while frames are queued: the last owner may drop the socket with a
+    /// close (or a message) still being written, and the write must run to its completion or
+    /// failure, not die with the owner. It ends with the queue, so the cycle never outlives it.
+    keepalive: Option<Arc<Lane>>,
     wire: Wire,
     masks: codec::Masks,
     queue: VecDeque<Outgoing>,
@@ -145,6 +150,15 @@ impl Wake for Ready {
 
 impl Lane {
     fn send(self: &Arc<Self>, msg: &Message) -> BoxFuture<'static, Result<(), Error>> {
+        // A close frame is a control frame: a 123-byte reason at most (RFC 6455 §5.5) and a
+        // status that may be sent (§7.4). The peer would fail the connection on anything else
+        // while this send reported success.
+        if let Message::Close(Some(close)) = msg
+            && (close.reason.len() > 123 || !codec::valid_close_code(close.code.get()))
+        {
+            let error = Error::new(Kind::Invalid, "WebSocket close code or reason");
+            return Box::pin(std::future::ready(Err(error)));
+        }
         let action = if matches!(msg, Message::Close(_)) {
             Action::Close
         } else {
@@ -203,6 +217,7 @@ impl Lane {
             let mut notifications = Vec::new();
             if events & WRITE != 0 {
                 state.flush(&mut Context::from_waker(&self.writable), &mut notifications);
+                state.keepalive = (!state.queue.is_empty()).then(|| Arc::clone(self));
             }
             let read = events & READ != 0 || state.error.is_some();
             drop(state);

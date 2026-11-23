@@ -9,19 +9,20 @@
 mod support;
 
 use std::{
+    collections::HashSet,
     future::{Future, poll_fn},
     io::{BufRead, BufReader, Read, Write},
     net::{Shutdown, TcpListener, TcpStream},
     num::NonZeroUsize,
     pin::Pin,
-    sync::mpsc,
+    sync::{Arc, Mutex, mpsc},
     task::{Context, Poll, Waker},
     thread,
     time::Duration,
 };
 
 use futures_core::Stream;
-use net::{Body, Bytes, Client, Config, Kind, Proxy, Request, Response, Text, ws::Message};
+use net::{Body, Bytes, Client, Config, Kind, Method, Proxy, Request, Response, Text, ws::Message};
 use support::server;
 
 const WAIT: Duration = Duration::from_secs(5);
@@ -410,4 +411,159 @@ fn multiplexed_streams_report_short_and_long_bodies() {
             assert_eq!(error.kind, Kind::Protocol, "{path}: {error}");
         }
     });
+}
+
+/// The server may have committed a request before it dropped the connection: a POST that met a
+/// dead reused connection is an error, never a second send. A PUT is sent again.
+#[test]
+fn a_post_is_not_replayed_after_a_reused_connection_dies() {
+    for (method, replayed) in [(Method::Post, false), (Method::Put, true)] {
+        let (listener, url) = listener();
+        let spare = listener.try_clone().unwrap();
+        let fixture = thread::spawn(move || {
+            let mut first = accept(&listener);
+            assert!(read_request(&mut first).starts_with("GET / HTTP/1.1"));
+            first
+                .get_mut()
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\none")
+                .unwrap();
+            let head = read_request(&mut first);
+            assert!(head.starts_with(&format!("{} /again HTTP/1.1", method.as_str())));
+            first.read_exact(&mut [0; 4]).unwrap();
+            first.get_mut().shutdown(Shutdown::Both).unwrap();
+            if replayed {
+                let mut second = accept(&listener);
+                assert!(read_request(&mut second).starts_with(&head[..head.find('\r').unwrap()]));
+                second
+                    .get_mut()
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .unwrap();
+            }
+        });
+        rt::block_on(async {
+            let client = client();
+            assert_eq!(body(get(&client, &url).await).await, "one");
+            let mut request =
+                Request::post(format!("{url}again").as_str(), Bytes::from_static(b"data")).unwrap();
+            request.method = method;
+            let result = client.send(request).await;
+            if replayed {
+                assert_eq!(body(result.expect("sent again")).await, "ok");
+            } else {
+                result.expect_err("committed once and not answered");
+                spare.set_nonblocking(true).unwrap();
+                assert_eq!(
+                    spare.accept().unwrap_err().kind(),
+                    std::io::ErrorKind::WouldBlock,
+                    "no second connection carried it again"
+                );
+            }
+        });
+        fixture.join().unwrap();
+    }
+}
+
+/// A streaming request body is polled by the caller's task, never from a WinHTTP callback
+/// thread, also when it wakes itself instead of yielding.
+#[test]
+fn a_streaming_upload_is_polled_on_the_callers_thread_only() {
+    struct Polled {
+        sent: u8,
+        pending: bool,
+        threads: Arc<Mutex<HashSet<thread::ThreadId>>>,
+    }
+    impl Stream for Polled {
+        type Item = Result<Bytes, net::Error>;
+
+        fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            self.threads.lock().unwrap().insert(thread::current().id());
+            if self.sent == 8 {
+                return Poll::Ready(None);
+            }
+            let wait = self.pending;
+            self.pending = !wait;
+            if wait {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            self.sent += 1;
+            Poll::Ready(Some(Ok(Bytes::from_static(b"0123456789abcdef"))))
+        }
+    }
+    let threads = Arc::default();
+    let stream = Polled {
+        sent: 0,
+        pending: false,
+        threads: Arc::clone(&threads),
+    };
+    let request = Request::post(
+        server::start()
+            .url("/echo?tag=winhttp_upload_thread")
+            .as_str(),
+        Body::from_stream(stream, None),
+    )
+    .unwrap();
+    rt::block_on(async {
+        let response = client().send(request).await.unwrap();
+        assert_eq!(body(response).await.len(), 8 * 16);
+    });
+    assert_eq!(
+        *threads.lock().unwrap(),
+        HashSet::from([thread::current().id()])
+    );
+}
+
+/// An IPv6 literal host reaches the connection call as an address.
+#[test]
+fn an_ipv6_literal_origin_is_reachable() {
+    let Ok(listener) = TcpListener::bind("[::1]:0") else {
+        return;
+    };
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let fixture = thread::spawn(move || {
+        let mut socket = accept(&listener);
+        assert!(read_request(&mut socket).starts_with("GET / HTTP/1.1"));
+        socket
+            .get_mut()
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nv6")
+            .unwrap();
+    });
+    rt::block_on(async { assert_eq!(body(get(&client(), &url).await).await, "v6") });
+    fixture.join().unwrap();
+}
+
+/// Dropping a WebSocket never un-sends: the message in flight reaches the peer whole, and the
+/// close queued behind it is not cut off by the drop.
+#[test]
+fn dropping_a_websocket_does_not_un_send() {
+    const SIZE: usize = 8 << 20;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (go, wait) = mpsc::channel();
+    let peer = thread::spawn(move || {
+        let (_stream, mut reader) = server::raw_ws_accept(&listener);
+        wait.recv_timeout(Duration::from_secs(10)).unwrap();
+        let (fin, op, payload) = server::read_frame(&mut reader).unwrap();
+        assert_eq!(
+            (fin, op, payload.len()),
+            (true, 2, SIZE),
+            "the message arrived whole"
+        );
+        // WinHTTP closes the handle when the close frame is handed to the socket: the OS may
+        // reset the connection before the peer reads it. When it arrives it is the 1001.
+        if let Ok((_, op, payload)) = server::read_frame(&mut reader) {
+            assert_eq!(op, 8);
+            assert_eq!(payload[..2], 1001u16.to_be_bytes());
+        }
+    });
+    rt::block_on(async {
+        let req = Request::get(format!("http://{addr}/").as_str()).unwrap();
+        let mut ws = client().websocket(req).await.unwrap();
+        drop(ws.send(Message::Binary(Bytes::from(vec![9; SIZE]))));
+        drop(ws);
+        go.send(()).unwrap();
+    });
+    peer.join().unwrap();
 }

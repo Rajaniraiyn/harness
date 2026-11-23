@@ -493,7 +493,7 @@ fn declared_len(method: Method, status: Status, headers: &Headers) -> Result<Opt
     let mut len = None;
     for value in headers.get_all("content-length") {
         for part in value.split(',') {
-            let part = part.trim();
+            let part = part.trim_matches([' ', '\t']);
             if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
                 return Err(INVALID);
             }
@@ -930,6 +930,12 @@ mod tests {
         );
         assert_eq!(get(&[("content-length", "+5")]), bad);
         assert_eq!(get(&[("content-length", "")]), bad);
+        assert_eq!(get(&[("content-length", " \t12\t ")]), Ok(Some(12)));
+        assert_eq!(
+            get(&[("content-length", "\u{a0}12")]),
+            bad,
+            "not HTTP whitespace"
+        );
         assert_eq!(get(&[("content-length", "99999999999999999999999")]), bad);
         assert_eq!(
             get(&[("content-length", "5"), ("transfer-encoding", "chunked")]),

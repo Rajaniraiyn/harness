@@ -130,7 +130,7 @@ impl Client {
             validate(&request.headers)?;
             let mut deadline = Deadline::new(config.qos);
             let at = Instant::now().checked_add(request.timeouts.head);
-            within(transport.websocket(request), &mut deadline, at).await
+            within(|| transport.websocket(request), &mut deadline, at).await
         }
     }
 }
@@ -184,7 +184,7 @@ async fn run(
             body: body.replica().unwrap_or_else(|| mem::take(&mut body)),
             timeouts,
         };
-        let response = within(transport.send(hop), &mut deadline, at).await?;
+        let response = within(|| transport.send(hop), &mut deadline, at).await?;
         let next = match redirect::next(config.redirects, hops, method, &url, &response) {
             // A hop that keeps the method needs a body that can be sent again.
             redirect::Next::Follow { get: false, .. } if !replayable => redirect::Next::Return,
@@ -217,19 +217,27 @@ async fn run(
     }
 }
 
-/// Races `hop` against the head deadline `at` (`None`: no limit); losing drops `hop`, which
-/// cancels the transfer. The deadline is absolute: a head observed at or after `at` loses
-/// on any poll, so an executor that polls late cannot hand a late head the win.
+/// Races the hop `start` makes against the head deadline `at` (`None`: no limit); losing drops
+/// the hop, which cancels the transfer. The deadline is absolute: the hop is not even created
+/// once `at` has passed, it is not polled again past it, and a head observed at or after `at`
+/// loses, so an executor that polls late cannot hand a late head the win.
 async fn within<T>(
-    mut hop: BoxFuture<'static, Result<T, Error>>,
+    start: impl FnOnce() -> BoxFuture<'static, Result<T, Error>>,
     deadline: &mut Deadline,
     at: Option<Instant>,
 ) -> Result<T, Error> {
     const TIMEOUT: Error = Error::new(Kind::Timeout(Phase::Head), "head");
+    if at.is_some_and(|at| Instant::now() >= at) {
+        return Err(TIMEOUT);
+    }
+    let mut hop = start();
     poll_fn(|cx| {
         let Some(at) = at else {
             return hop.as_mut().poll(cx);
         };
+        if Instant::now() >= at {
+            return Poll::Ready(Err(TIMEOUT));
+        }
         if let Poll::Ready(result) = hop.as_mut().poll(cx) {
             return Poll::Ready(if Instant::now() < at {
                 result
@@ -501,6 +509,37 @@ mod tests {
         assert_eq!(response.status.get(), 204);
         assert_eq!(response.url.host(), "example.com");
         assert!(response.body.is_replayable());
+    }
+
+    /// Counts the hops it is asked to start.
+    struct Counting(Arc<std::sync::atomic::AtomicUsize>);
+
+    impl Transport for Counting {
+        fn send(&self, request: Request) -> BoxFuture<'static, Result<Response, Error>> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Fixed.send(request)
+        }
+    }
+
+    #[test]
+    fn an_expired_head_budget_never_starts_the_request() {
+        let starts = Arc::default();
+        let client = Client::with_transport(Config::default(), Counting(Arc::clone(&starts)));
+        let timeouts = crate::Timeouts {
+            head: Duration::ZERO,
+            idle: None,
+        };
+        let mut request = Request::get("https://example.com/")
+            .unwrap()
+            .timeouts(timeouts);
+        request.method = Method::Post;
+        let error = block_on(client.send(request)).unwrap_err();
+        assert_eq!(error.kind, Kind::Timeout(Phase::Head));
+        assert_eq!(
+            starts.load(Ordering::SeqCst),
+            0,
+            "the transport saw nothing"
+        );
     }
 
     #[test]

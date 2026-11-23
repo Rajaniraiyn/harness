@@ -39,6 +39,9 @@ http = { workspace = true, optional = true }
 # default WinHTTP build links none of it (SPEC 4.2, gate G4).
 miniz_oxide = { workspace = true, optional = true }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+dlopen2 = { workspace = true }
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Networking_WinHttp", "Win32_System_LibraryLoader"] }
 

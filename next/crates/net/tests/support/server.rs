@@ -37,7 +37,7 @@ use std::net::{SocketAddr, TcpListener};
 #[cfg(net_test_tls)]
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -83,12 +83,14 @@ enum Origin {
     Alt,
     /// Prior-knowledge plaintext HTTP/2.
     H2c,
+    /// A plaintext origin no test shares, for tests that observe connection reuse.
+    Solo,
     #[cfg(net_test_tls)]
     Tls,
 }
 
 /// How many origins listen.
-const ORIGINS: usize = if cfg!(net_test_tls) { 4 } else { 3 };
+const ORIGINS: usize = if cfg!(net_test_tls) { 5 } else { 4 };
 
 /// The shared loopback server and request log.
 pub(crate) struct Server {
@@ -99,6 +101,8 @@ pub(crate) struct Server {
     #[cfg(net_test_tls)]
     config: Arc<rustls::ServerConfig>,
     log: Mutex<Vec<Seen>>,
+    /// The stalled requests whose client has left, and the signal that one more did.
+    closed: (Mutex<Vec<Seen>>, Condvar),
     serial: AtomicU64,
 }
 
@@ -131,14 +135,19 @@ pub(crate) fn start() -> &'static Server {
             #[cfg(net_test_tls)]
             config,
             log: Mutex::new(Vec::new()),
+            closed: (Mutex::new(Vec::new()), Condvar::new()),
             serial: AtomicU64::new(0),
         }));
         #[cfg(net_test_tls)]
-        let [plain, alt, h2c, tls] = listeners;
+        let [plain, alt, h2c, solo, tls] = listeners;
         #[cfg(not(net_test_tls))]
-        let [plain, alt, h2c] = listeners;
-        for (listener, origin) in [(plain, Origin::Plain), (alt, Origin::Alt)] {
-            std::thread::spawn(move || accept(server, origin, &listener));
+        let [plain, alt, h2c, solo] = listeners;
+        for (listener, origin) in [
+            (plain, Origin::Plain),
+            (alt, Origin::Alt),
+            (solo, Origin::Solo),
+        ] {
+            spawn("loopback-accept", move || accept(server, origin, &listener));
         }
         #[cfg(net_test_tls)]
         std::thread::spawn(move || h2_runtime(server, h2c, tls));
@@ -182,6 +191,13 @@ impl Server {
         self.origin_url(Origin::H2c, path)
     }
 
+    /// Absolute URL for `path` on the plaintext origin that only the caller uses. The OS
+    /// stack may pool connections across clients, so a test that asserts on which connection
+    /// served a request needs an origin no concurrently running test can borrow from.
+    pub(crate) fn solo_url(&self, path: &str) -> String {
+        self.origin_url(Origin::Solo, path)
+    }
+
     /// Absolute URL for `path` on the second plaintext origin (another port, so cross-origin).
     pub(crate) fn alt_url(&self, path: &str) -> String {
         self.origin_url(Origin::Alt, path)
@@ -213,18 +229,49 @@ impl Server {
             .collect()
     }
 
-    fn record(&self, head: &Head, conn: u64) {
-        let seen = Seen {
+    /// Blocks until a stalled request (`/stall`) matching `path_prefix` has seen its client
+    /// disconnect, and returns how many have by then; `0` after a generous bound, which only
+    /// a failing test reaches.
+    pub(crate) fn wait_disconnected(&self, path_prefix: &str) -> usize {
+        let (closed, signal) = &self.closed;
+        let matching =
+            |closed: &Vec<Seen>| closed.iter().filter(|s| s.matches(path_prefix)).count();
+        let (closed, _) = signal
+            .wait_timeout_while(
+                closed.lock().unwrap_or_else(PoisonError::into_inner),
+                Duration::from_secs(30),
+                |closed| matching(closed) == 0,
+            )
+            .unwrap_or_else(PoisonError::into_inner);
+        matching(&closed)
+    }
+
+    fn seen_of(head: &Head, conn: u64) -> Seen {
+        Seen {
             method: head.method.clone(),
             path: head.target.clone(),
             headers: head.headers.clone(),
             body_len: head.body.len(),
             conn,
-        };
+        }
+    }
+
+    fn record(&self, head: &Head, conn: u64) {
+        let seen = Self::seen_of(head, conn);
         self.log
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push(seen);
+    }
+
+    /// The client of a stalled request left.
+    fn disconnected(&self, head: &Head, conn: u64) {
+        let (closed, signal) = &self.closed;
+        closed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(Self::seen_of(head, conn));
+        signal.notify_all();
     }
 
     fn origin_url(&self, origin: Origin, path: &str) -> String {
@@ -239,11 +286,20 @@ impl Server {
     }
 }
 
+/// A thread named `loopback-*`: the thread census of a client under test sets the server's
+/// threads apart by that prefix.
+fn spawn(name: &str, f: impl FnOnce() + Send + 'static) {
+    std::thread::Builder::new()
+        .name(name.to_owned())
+        .spawn(f)
+        .expect("spawn a loopback server thread");
+}
+
 /// Accept loop: one thread per connection, each stamped with a serial number.
 fn accept(server: &'static Server, origin: Origin, listener: &TcpListener) {
     for stream in listener.incoming().flatten() {
         let id = server.serial.fetch_add(1, Ordering::Relaxed);
-        std::thread::spawn(move || {
+        spawn("loopback-conn", move || {
             // A client hang-up ends the connection; there is nothing to report.
             let _ = stream
                 .set_nodelay(true)
@@ -386,10 +442,9 @@ async fn serve_h2_stream(
             Payload::Fixed(body) | Payload::Close(body) | Payload::Mismatch { body, .. } => {
                 send_h2_data(&mut send, body).await?;
             }
-            Payload::Chunks(mut body) => {
-                while !body.is_empty() {
-                    let chunk = body.split_to(body.len().min(4096));
-                    send_h2_data(&mut send, chunk).await?;
+            Payload::Pattern { n, .. } => {
+                for piece in Pieces::new(n) {
+                    send_h2_data(&mut send, piece).await?;
                 }
             }
             Payload::Events(events) => {
@@ -623,13 +678,22 @@ fn serve<S: Read + Write>(server: &Server, origin: Origin, id: u64, io: S) -> io
         server.record(&head, id);
         let reply = match route(&head, server, origin) {
             Route::Reply(reply) => reply,
-            Route::Silent => return conn.wait_disconnect(),
+            Route::Silent => {
+                let left = conn.wait_disconnect();
+                server.disconnected(&head, id);
+                return left;
+            }
             Route::WebSocket => {
                 ws(&head, &mut conn)?;
                 continue;
             }
         };
-        conn.respond(reply)?;
+        let stalls = matches!(reply.payload, Payload::Stall);
+        let replied = conn.respond(reply);
+        if stalls {
+            server.disconnected(&head, id);
+        }
+        replied?;
     }
     Ok(())
 }
@@ -649,10 +713,19 @@ struct Reply<'a> {
 enum Payload {
     Fixed(Bytes),
     Close(Bytes),
-    Chunks(Bytes),
+    /// `n` bytes of the pattern, made piece by piece as they are written (the server never
+    /// holds the response, so a process-wide memory measure sees only the client's queue);
+    /// `chunked` streams them without a `Content-Length`.
+    Pattern {
+        n: usize,
+        chunked: bool,
+    },
     Events(Events),
     Stall,
-    Mismatch { declared: usize, body: Bytes },
+    Mismatch {
+        declared: usize,
+        body: Bytes,
+    },
 }
 
 impl<'a> Reply<'a> {
@@ -661,7 +734,8 @@ impl<'a> Reply<'a> {
             Payload::Fixed(body) | Payload::Close(body) => Some(body.len()),
             Payload::Mismatch { declared, .. } => Some(*declared),
             Payload::Stall => Some(10),
-            Payload::Chunks(_) | Payload::Events(_) => None,
+            Payload::Pattern { n, chunked: false } => Some(*n),
+            Payload::Pattern { chunked: true, .. } | Payload::Events(_) => None,
         };
         let mut reply = Self {
             status,
@@ -711,11 +785,9 @@ fn route<'a>(h: &'a Head, server: &Server, origin: Origin) -> Route<'a> {
     let reply = match h.path() {
         "/small" => text(Payload::Fixed(Bytes::from_static(b"hello, world\n"))),
         "/bytes" => {
-            let body = pattern(h.num("n", 1024));
-            let payload = if h.num("chunked", 0) == 0 {
-                Payload::Fixed(body)
-            } else {
-                Payload::Chunks(body)
+            let payload = Payload::Pattern {
+                n: h.num("n", 1024),
+                chunked: h.num("chunked", 0) != 0,
             };
             Reply::new(200, payload).header("Content-Type", "application/octet-stream")
         }
@@ -746,6 +818,34 @@ fn route<'a>(h: &'a Head, server: &Server, origin: Origin) -> Route<'a> {
     Route::Reply(reply)
 }
 
+/// The pattern of `n` bytes in pieces of at most 4 KiB, made as they are asked for.
+struct Pieces {
+    at: usize,
+    end: usize,
+}
+
+impl Pieces {
+    fn new(n: usize) -> Self {
+        Self { at: 0, end: n }
+    }
+}
+
+impl Iterator for Pieces {
+    type Item = Bytes;
+
+    fn next(&mut self) -> Option<Bytes> {
+        let len = (self.end - self.at).min(4096);
+        if len == 0 {
+            return None;
+        }
+        let piece = (self.at..self.at + len)
+            .map(|i| (i % 251) as u8)
+            .collect::<Vec<_>>();
+        self.at += len;
+        Some(Bytes::from(piece))
+    }
+}
+
 /// The deterministic body pattern: byte `i` is `i % 251`.
 fn pattern(n: usize) -> Bytes {
     Bytes::from((0..251u8).cycle().take(n).collect::<Vec<_>>())
@@ -758,7 +858,10 @@ impl<S: Read + Write> Conn<S> {
             .iter()
             .map(|(k, v)| (*k, v.as_ref()))
             .collect();
-        if matches!(reply.payload, Payload::Chunks(_) | Payload::Events(_)) {
+        if matches!(
+            reply.payload,
+            Payload::Pattern { chunked: true, .. } | Payload::Events(_)
+        ) {
             headers.push(("Transfer-Encoding", "chunked"));
         }
         self.close |= matches!(reply.payload, Payload::Close(_) | Payload::Mismatch { .. });
@@ -768,11 +871,19 @@ impl<S: Read + Write> Conn<S> {
                 self.out().write_all(&body)?;
                 self.out().flush()
             }
-            Payload::Chunks(body) => {
-                for chunk in body.chunks(4096) {
-                    self.chunk(chunk)?;
+            Payload::Pattern { n, chunked } => {
+                for piece in Pieces::new(n) {
+                    if chunked {
+                        self.chunk(&piece)?;
+                    } else {
+                        self.out().write_all(&piece)?;
+                    }
                 }
-                self.end_chunks()
+                if chunked {
+                    self.end_chunks()
+                } else {
+                    self.out().flush()
+                }
             }
             Payload::Events(events) => {
                 for (i, data) in events.data().enumerate() {
@@ -897,7 +1008,7 @@ fn ws<S: Read + Write>(h: &Head, c: &mut Conn<S>) -> io::Result<()> {
 }
 
 /// Read one client frame and unmask it; an unmasked client frame is an error.
-fn read_frame(r: &mut impl Read) -> io::Result<(bool, u8, Vec<u8>)> {
+pub(crate) fn read_frame(r: &mut impl Read) -> io::Result<(bool, u8, Vec<u8>)> {
     let mut h = [0u8; 2];
     r.read_exact(&mut h)?;
     if h[1] & 0x80 == 0 {
@@ -1017,4 +1128,38 @@ fn base64(bytes: &[u8]) -> String {
         }
     }
     s
+}
+
+/// Accepts one connection on `listener` and completes the WebSocket upgrade by hand, for tests
+/// that must see exactly which frames the client wrote and in which order. Returns the stream
+/// and a reader over it.
+pub(crate) fn raw_ws_accept(
+    listener: &std::net::TcpListener,
+) -> (std::net::TcpStream, io::BufReader<std::net::TcpStream>) {
+    let (mut stream, _) = listener.accept().expect("accept");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("timeout");
+    let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+    let mut key = String::new();
+    loop {
+        let mut line = String::new();
+        assert_ne!(reader.read_line(&mut line).expect("head"), 0, "EOF in head");
+        if line == "\r\n" {
+            break;
+        }
+        if let Some((name, value)) = line.split_once(':')
+            && name.eq_ignore_ascii_case("sec-websocket-key")
+        {
+            value.trim().clone_into(&mut key);
+        }
+    }
+    let accept = base64(&sha1(format!("{key}{WS_GUID}").as_bytes()));
+    write!(
+        stream,
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+         Sec-WebSocket-Accept: {accept}\r\n\r\n"
+    )
+    .expect("101");
+    (stream, reader)
 }

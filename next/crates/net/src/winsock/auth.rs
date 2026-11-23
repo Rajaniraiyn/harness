@@ -103,6 +103,7 @@ pub(crate) struct Handshake {
     ctx: SecHandle,
     /// `HTTP/<host>` (the service principal name), NUL-terminated UTF-16.
     target: Box<[u16]>,
+    /// Legs spent, across schemes: the budget. Whether a context exists is `ctx`, not this.
     legs: u8,
     /// Our last token completed the context: a further challenge is a refusal.
     complete: bool,
@@ -122,7 +123,7 @@ unsafe impl Send for Handshake {}
 
 impl Drop for Handshake {
     fn drop(&mut self) {
-        if self.ctx.dwLower != 0 || self.ctx.dwUpper != 0 {
+        if self.has_context() {
             // SAFETY: created by the first leg, deleted once.
             unsafe { DeleteSecurityContext(&raw const self.ctx) };
         }
@@ -191,6 +192,11 @@ impl Handshake {
         })
     }
 
+    /// Whether this scheme's first leg created its security context.
+    const fn has_context(&self) -> bool {
+        self.ctx.dwLower != 0 || self.ctx.dwUpper != 0
+    }
+
     /// The scheme this handshake runs.
     pub(crate) const fn scheme(&self) -> Scheme {
         self.scheme
@@ -211,7 +217,9 @@ impl Handshake {
     /// challenge). `None` once the handshake is over: the peer refused our final token, the
     /// leg budget is spent, or SSPI cannot continue.
     pub(crate) fn step(&mut self, token: &[u8]) -> Option<Answer> {
-        if self.complete || self.legs >= MAX_LEGS || (self.legs > 0 && token.is_empty()) {
+        // A bare challenge answers only a scheme's first leg: after that it is a refusal.
+        let first = !self.has_context();
+        if self.complete || self.legs >= MAX_LEGS || (!first && token.is_empty()) {
             return None;
         }
         self.legs += 1;
@@ -220,7 +228,6 @@ impl Handshake {
         let in_desc = descriptor(&mut ins);
         let mut outs = [token_buffer(null_mut(), 0)];
         let mut out_desc = descriptor(&mut outs);
-        let first = self.legs == 1;
         let mut attrs = 0;
         // SAFETY: a valid credential; the first leg creates the context into `ctx`, later ones
         // update it in place; the descriptors and their buffers outlive the call.
@@ -427,6 +434,21 @@ mod tests {
             .expect("credentials");
         assert_eq!(next.scheme(), Scheme::Negotiate);
         assert!(next.step(&[]).is_none(), "still spent");
+    }
+
+    /// A scheme the peer switches to starts its own context, whatever the legs already spent.
+    #[test]
+    fn a_switched_scheme_starts_with_its_own_first_leg() {
+        let mut first = Handshake::new(Scheme::Negotiate, "localhost").expect("credentials");
+        first.legs = 1;
+        let mut next = first
+            .switch(Scheme::Ntlm, "localhost")
+            .expect("credentials");
+        let answer = next
+            .step(&[])
+            .expect("a bare NTLM challenge is a first leg");
+        assert!(answer.value.starts_with("NTLM "), "{answer:?}");
+        assert_eq!(next.legs, 2, "the budget carries over");
     }
 
     /// The first leg needs no peer: SSPI yields a token for the logged-on user.

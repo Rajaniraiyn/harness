@@ -59,15 +59,14 @@ struct Owner(Arc<Socket>);
 
 impl Drop for Owner {
     fn drop(&mut self) {
-        let close = {
+        // Dropping never un-sends: what is in flight or queued (a message, the drop-time close
+        // behind it) goes out first, and the last completion closes the handle.
+        let idle = {
             let mut state = lock(&self.0.state);
             state.dropped = true;
-            !matches!(
-                state.sending.as_ref().map(|send| send.kind),
-                Some(SendKind::Close(_))
-            )
+            state.sending.is_none() && state.queue.is_empty()
         };
-        if close {
+        if idle {
             self.0.gate.close();
         }
     }
@@ -99,25 +98,14 @@ impl Stream for Incoming {
                     return Poll::Pending;
                 }
                 Receive::Idle => {
-                    let mut block = vec![0u8; BLOCK];
+                    let mut block = std::mem::take(&mut state.spare);
+                    if block.is_empty() {
+                        block = vec![0u8; BLOCK];
+                    }
                     let buffer = block.as_mut_ptr();
                     state.receive = Receive::Busy(block);
                     drop(state);
-                    if let Err(error) = socket.gate.call(|h| {
-                        // SAFETY: the busy receive buffer remains allocated through completion or close.
-                        let code = unsafe {
-                            wh::WinHttpWebSocketReceive(
-                                h,
-                                buffer.cast(),
-                                16 * 1024,
-                                ptr::null_mut(),
-                                ptr::null_mut(),
-                            )
-                        };
-                        pending(code, "WinHttpWebSocketReceive")
-                    }) {
-                        socket.receive_error(error);
-                    }
+                    socket.receive(buffer);
                 }
             }
         }
@@ -135,6 +123,8 @@ struct Socket {
 #[derive(Default)]
 struct State {
     receive: Receive,
+    /// The receive block between messages: small messages are copied out of it.
+    spare: Vec<u8>,
     partial: Vec<u8>,
     sending: Option<Send>,
     queue: VecDeque<Send>,
@@ -212,7 +202,7 @@ impl Socket {
     fn pump(&self) {
         let (kind, payload) = {
             let mut state = lock(&self.state);
-            if state.sending.is_some() || state.dropped || state.failure.is_some() {
+            if state.sending.is_some() || state.failure.is_some() {
                 return;
             }
             let Some(send) = state.queue.pop_front() else {
@@ -246,7 +236,7 @@ impl Socket {
     }
 
     fn sent(&self, result: Result<(), Error>) {
-        let (sent, dropped, queued) = {
+        let (sent, drained, queued) = {
             let mut state = lock(&self.state);
             let sent = state.sending.take();
             let mut queued = VecDeque::new();
@@ -254,9 +244,10 @@ impl Socket {
                 state.failure = Some(error);
                 queued = std::mem::take(&mut state.queue);
             }
-            (sent, state.dropped, queued)
+            (sent, state.dropped && state.queue.is_empty(), queued)
         };
-        if dropped {
+        // After the owner dropped, the last send closes the handle.
+        if drained {
             self.gate.close();
         }
         if let Some(sent) = sent {
@@ -267,7 +258,7 @@ impl Socket {
         }
         if result.is_err() {
             self.wake.wake();
-        } else if !dropped {
+        } else if !drained {
             self.pump();
         }
     }
@@ -281,34 +272,59 @@ impl Socket {
         self.wake.wake();
     }
 
+    /// Starts one receive into `buffer`, the busy block in the state.
+    fn receive(&self, buffer: *mut u8) {
+        if let Err(error) = self.gate.call(|h| {
+            // SAFETY: the busy receive buffer remains allocated through completion or close.
+            let code = unsafe {
+                wh::WinHttpWebSocketReceive(
+                    h,
+                    buffer.cast(),
+                    BLOCK as u32,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                )
+            };
+            pending(code, "WinHttpWebSocketReceive")
+        }) {
+            self.receive_error(error);
+        }
+    }
+
     fn received(&self, status: wh::WINHTTP_WEB_SOCKET_STATUS) {
         let peer_close = status.eBufferType == wh::WINHTTP_WEB_SOCKET_CLOSE_BUFFER_TYPE;
         let close = peer_close.then(|| self.close_status());
         let mut state = lock(&self.state);
-        let Receive::Busy(mut bytes) = std::mem::take(&mut state.receive) else {
+        let Receive::Busy(mut block) = std::mem::take(&mut state.receive) else {
             return;
         };
         let item = if let Some(close) = close {
             Some(close.map(Message::Close))
         } else {
             let size = status.dwBytesTransferred as usize;
-            if size > bytes.len() {
-                Some(Err(PROTOCOL))
-            } else {
-                bytes.truncate(size);
-                Self::assemble(&mut state, bytes, status.eBufferType)
+            match block.get(..size) {
+                Some(bytes) => Self::assemble(&mut state, bytes, status.eBufferType),
+                None => Some(Err(PROTOCOL)),
             }
+        };
+        let Some(item) = item else {
+            // A fragment: the next one lands in the same block, and the consumer, who has
+            // nothing to read yet, is not woken for it.
+            let buffer = block.as_mut_ptr();
+            state.receive = Receive::Busy(block);
+            drop(state);
+            self.receive(buffer);
+            return;
         };
         let overflow = matches!(
             item,
-            Some(Err(Error {
+            Err(Error {
                 kind: Kind::BodyLimit,
                 ..
-            }))
+            })
         );
-        if let Some(item) = item {
-            state.receive = Receive::Ready(item);
-        }
+        state.receive = Receive::Ready(item);
+        state.spare = block;
         drop(state);
         if overflow || peer_close {
             let code = if overflow { 1009 } else { 1000 };
@@ -321,9 +337,11 @@ impl Socket {
         self.wake.wake();
     }
 
+    /// Adds one received frame to the message in progress: the whole message when `kind` ends
+    /// it, `None` while fragments are still to come.
     fn assemble(
         state: &mut State,
-        bytes: Vec<u8>,
+        bytes: &[u8],
         kind: wh::WINHTTP_WEB_SOCKET_BUFFER_TYPE,
     ) -> Option<Result<Message, Error>> {
         use wh::{
@@ -342,14 +360,11 @@ impl Socket {
                 "WinHTTP websocket message over 16 MiB",
             )));
         }
-        if state.partial.is_empty() {
-            state.partial = bytes;
-        } else {
-            state.partial.extend_from_slice(&bytes);
-        }
+        state.partial.extend_from_slice(bytes);
         if matches!(kind, BINARY_FRAGMENT | TEXT_FRAGMENT) {
             return None;
         }
+        // A message owns exactly its bytes, not the block it was read into.
         let bytes = Bytes::from(std::mem::take(&mut state.partial));
         Some(if kind == TEXT {
             Text::try_from(bytes)

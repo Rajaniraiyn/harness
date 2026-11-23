@@ -9,16 +9,17 @@ mod support;
 
 use std::{
     future::poll_fn,
-    io::{BufRead, BufReader, Write},
-    net::TcpListener,
+    io::{BufRead, BufReader, Read, Write},
+    net::{Shutdown, TcpListener},
     num::NonZeroUsize,
     pin::Pin,
+    sync::mpsc,
     thread,
     time::Duration,
 };
 
 use futures_core::Stream;
-use net::{Body, Bytes, Client, Config, Proxy, Request, Response, ws::Message};
+use net::{Body, Bytes, Client, Config, Kind, Method, Proxy, Request, Response, ws::Message};
 use support::server;
 
 const LIMIT: NonZeroUsize = NonZeroUsize::new(2 << 20).expect("nonzero limit");
@@ -345,4 +346,258 @@ fn a_closed_keep_alive_does_not_lose_the_next_request() {
         });
         peer.join().unwrap();
     });
+}
+
+/// The head of a request and the `Content-Length` of its body.
+fn read_request(reader: &mut impl BufRead) -> (String, usize) {
+    let mut request = String::new();
+    reader.read_line(&mut request).expect("request line");
+    let mut length = 0;
+    loop {
+        let mut header = String::new();
+        assert_ne!(
+            reader.read_line(&mut header).expect("header"),
+            0,
+            "EOF in head"
+        );
+        if header == "\r\n" {
+            return (request.trim_end().to_owned(), length);
+        }
+        if let Some((name, value)) = header.split_once(':')
+            && name.eq_ignore_ascii_case("content-length")
+        {
+            length = value.trim().parse().expect("length");
+        }
+    }
+}
+
+/// The server may have committed a request before it dropped the connection: a POST that met a
+/// dead reused connection is an error, never a second send. A PUT is sent again.
+#[test]
+fn a_post_is_not_replayed_after_a_reused_connection_dies() {
+    for (method, replayed) in [(Method::Post, false), (Method::Put, true)] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let spare = listener.try_clone().unwrap();
+        let peer = thread::spawn(move || {
+            let (mut first, _) = listener.accept().unwrap();
+            first
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut reader = BufReader::new(first.try_clone().unwrap());
+            assert_eq!(read_request(&mut reader).0, "GET /one HTTP/1.1");
+            first
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\none")
+                .unwrap();
+            let (head, length) = read_request(&mut reader);
+            assert_eq!(head, format!("{} /two HTTP/1.1", method.as_str()));
+            reader.read_exact(&mut vec![0; length]).unwrap();
+            first.shutdown(Shutdown::Both).unwrap();
+            if replayed {
+                let (mut second, _) = listener.accept().unwrap();
+                second
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut reader = BufReader::new(second.try_clone().unwrap());
+                assert_eq!(read_request(&mut reader).0, head);
+                second
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .unwrap();
+            }
+        });
+        testkit::block_on(async {
+            let client = client();
+            let response = get(&client, &format!("http://{addr}/one")).await;
+            assert_eq!(response.body.collect(LIMIT).await.unwrap(), b"one"[..]);
+            let mut request = Request::post(
+                format!("http://{addr}/two").as_str(),
+                Bytes::from_static(b"data"),
+            )
+            .unwrap();
+            request.method = method;
+            let result = client.send(request).await;
+            if replayed {
+                let response = result.expect("an idempotent request is sent again");
+                assert_eq!(response.body.collect(LIMIT).await.unwrap(), b"ok"[..]);
+            } else {
+                result.expect_err("the POST was committed once and not answered");
+                spare.set_nonblocking(true).unwrap();
+                assert_eq!(
+                    spare.accept().unwrap_err().kind(),
+                    std::io::ErrorKind::WouldBlock,
+                    "no second connection carried it again"
+                );
+            }
+        });
+        peer.join().unwrap();
+    }
+}
+
+struct Blocks(u32);
+
+impl Stream for Blocks {
+    type Item = Result<Bytes, net::Error>;
+
+    fn poll_next(
+        mut self: Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        std::task::Poll::Ready((self.0 > 0).then(|| {
+            self.0 -= 1;
+            Ok(Bytes::from(vec![7; 64 << 10]))
+        }))
+    }
+}
+
+/// A server that answers on the request head and then reads the body (full duplex): the upload
+/// runs to its end, it is not abandoned when the head arrives.
+#[test]
+fn a_reply_on_the_request_head_does_not_end_the_upload() {
+    const BLOCKS: u32 = 512;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let peer = thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut reader = BufReader::new(socket.try_clone().unwrap());
+        let (_, length) = read_request(&mut reader);
+        assert_eq!(length, BLOCKS as usize * (64 << 10));
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n")
+            .unwrap();
+        // The head is out before one byte of the 32 MiB body is read.
+        let mut left = length;
+        let mut block = vec![0; 64 << 10];
+        while left > 0 {
+            let n = reader.read(&mut block[..left.min(64 << 10)]).unwrap();
+            assert_ne!(n, 0, "the client stopped uploading with {left} bytes to go");
+            left -= n;
+        }
+        socket.write_all(b"ok").unwrap();
+    });
+    testkit::block_on(async {
+        let body = Body::from_stream(Blocks(BLOCKS), Some(u64::from(BLOCKS) * (64 << 10)));
+        let request = Request::post(format!("http://{addr}/duplex").as_str(), body).unwrap();
+        let response = client().send(request).await.unwrap();
+        assert_eq!(response.body.collect(LIMIT).await.unwrap(), b"ok"[..]);
+    });
+    peer.join().unwrap();
+}
+
+/// Bytes behind a complete body (a stray CRLF, a body on a 204) end the connection's reuse, not
+/// the response, whatever shares a packet with the last byte.
+#[test]
+fn bytes_behind_a_complete_body_do_not_fail_the_response() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let peer = thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            read_request(&mut BufReader::new(socket.try_clone().unwrap()));
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok\r\n")
+                .unwrap();
+        }
+    });
+    testkit::block_on(async {
+        let client = client();
+        for _ in 0..2 {
+            let response = get(&client, &format!("http://{addr}/")).await;
+            assert_eq!(response.body.collect(LIMIT).await.unwrap(), b"ok"[..]);
+        }
+    });
+    peer.join().unwrap();
+}
+
+/// A chunked body with no chunk and a `Content-Encoding` is an empty body, not a truncated one.
+#[test]
+fn an_empty_encoded_chunked_body_is_empty() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let peer = thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        read_request(&mut BufReader::new(socket.try_clone().unwrap()));
+        socket
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Encoding: gzip\r\n\
+                  Connection: close\r\n\r\n0\r\n\r\n",
+            )
+            .unwrap();
+    });
+    testkit::block_on(async {
+        let response = get(&client(), &format!("http://{addr}/")).await;
+        assert!(response.body.collect(LIMIT).await.unwrap().is_empty());
+    });
+    peer.join().unwrap();
+}
+
+/// A close frame the peer would reject is refused at the send, not framed and reported sent.
+#[test]
+fn an_invalid_close_is_refused_before_it_is_framed() {
+    testkit::block_on(async {
+        let close = |code: u16, reason: &str| {
+            Message::Close(Some(net::ws::Close {
+                code: std::num::NonZeroU16::new(code).unwrap(),
+                reason: reason.to_owned().into(),
+            }))
+        };
+        // The generic layer allows one close per socket, so each case has its own.
+        let cases = [
+            (close(1005, ""), false),
+            (close(1006, ""), false),
+            (close(1000, &"x".repeat(124)), false),
+            (close(1000, &"x".repeat(123)), true),
+        ];
+        for (message, valid) in cases {
+            let req = Request::get(server::start().url("/ws?tag=winsock_close").as_str()).unwrap();
+            let mut ws = client().websocket(req).await.unwrap();
+            let sent = ws.send(message).await;
+            if valid {
+                sent.unwrap();
+            } else {
+                assert_eq!(sent.unwrap_err().kind, Kind::Invalid);
+            }
+        }
+    });
+}
+
+/// Dropping a WebSocket never un-sends: the message in flight and the close behind it reach
+/// the peer whole.
+#[test]
+fn dropping_a_websocket_does_not_un_send() {
+    const SIZE: usize = 8 << 20;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (go, wait) = mpsc::channel();
+    let peer = thread::spawn(move || {
+        let (_stream, mut reader) = server::raw_ws_accept(&listener);
+        wait.recv_timeout(Duration::from_secs(10)).unwrap();
+        let (fin, op, payload) = server::read_frame(&mut reader).unwrap();
+        assert_eq!(
+            (fin, op, payload.len()),
+            (true, 2, SIZE),
+            "the message arrived whole"
+        );
+        let (_, op, payload) = server::read_frame(&mut reader).unwrap();
+        assert_eq!(op, 8);
+        assert_eq!(payload[..2], 1001u16.to_be_bytes());
+    });
+    testkit::block_on(async {
+        let req = Request::get(format!("http://{addr}/").as_str()).unwrap();
+        let mut ws = client().websocket(req).await.unwrap();
+        drop(ws.send(Message::Binary(Bytes::from(vec![9; SIZE]))));
+        drop(ws);
+        go.send(()).unwrap();
+    });
+    peer.join().unwrap();
 }

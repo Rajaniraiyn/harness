@@ -113,11 +113,9 @@ impl Command {
     /// Returns the OS error when the program cannot be found or started, or the child
     /// cannot be placed in its tree.
     ///
-    /// On Linux and Android, returns an error if no rt driver is active.
-    ///
-    /// # Panics
-    ///
-    /// On Apple, process-exit registration is pending the U3 dispatch source.
+    /// On Linux and Android, returns an error if no rt driver is active. On Apple it returns
+    /// [`io::ErrorKind::Unsupported`] before anything is spawned: process-exit registration is
+    /// pending the U3 dispatch source.
     pub fn spawn(&mut self) -> io::Result<Child> {
         let exit = Arc::new(Exit::default());
         let (process, stdout, stderr) = os::spawn(self, &exit)?;
@@ -158,8 +156,8 @@ impl fmt::Debug for Stdin {
 ///
 /// Dropping the child immediately kills its tree. On Unix, the group leader's
 /// status is retained until drop so the group ID stays reserved for the final
-/// signal. Reaping a still-exiting leader on Linux or Android requires the rt
-/// driver to dispatch its exit notification.
+/// signal. A leader that is still exiting when the child is dropped is reaped by a job
+/// thread, so it does not outlive the rt driver as a zombie.
 ///
 /// Take either pipe to read it concurrently with [`Child::wait`].
 #[non_exhaustive]
@@ -219,7 +217,8 @@ impl Child {
 /// One of a child's output streams.
 ///
 /// Yields nonempty chunks of up to 64 KiB until EOF or a read error. If descendants
-/// keep a pipe open, the stream closes two seconds after the leader's exit is observed.
+/// keep a pipe open, the stream ends two seconds after the reader sees the leader's exit,
+/// once nothing is left to read.
 pub struct Pipe {
     reader: Option<os::Reader>,
     exit: Arc<Exit>,
@@ -260,19 +259,23 @@ impl futures_core::Stream for Pipe {
         let Some(pipe) = &mut this.reader else {
             return Poll::Ready(None);
         };
-        if this.drain.is_none()
-            && let Some((_, at)) = this.exit.observe(this.slot, cx)
-        {
-            this.drain = Some(rt::sleep_until(at + DRAIN));
+        if this.drain.is_none() && this.exit.observe(this.slot, cx).is_some() {
+            // The bound runs from the reader's first sight of the exit, so a reader that
+            // arrives late still gets the whole window for the output already buffered
+            // (an OS read can complete asynchronously even when data is waiting).
+            this.drain = Some(rt::sleep(DRAIN));
         }
-        let result = if this
-            .drain
-            .as_mut()
-            .is_some_and(|d| Pin::new(d).poll(cx).is_ready())
-        {
-            Poll::Ready(Ok(None))
-        } else {
-            pipe.poll_read(cx)
+        // Read first: a pipe with output to read is never ended by the bound.
+        let result = match pipe.poll_read(cx) {
+            Poll::Pending
+                if this
+                    .drain
+                    .as_mut()
+                    .is_some_and(|d| Pin::new(d).poll(cx).is_ready()) =>
+            {
+                Poll::Ready(Ok(None))
+            }
+            other => other,
         };
         match result {
             Poll::Ready(Ok(Some(bytes))) => Poll::Ready(Some(Ok(bytes))),

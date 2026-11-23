@@ -82,6 +82,8 @@ miniz_oxide = { version = "0.9", default-features = false }
 libc = { version = "0.2", default-features = false }
 jni = { version = "0.22", default-features = false }
 # Per-OS stacks (curl, Apple, Android) add their crates with their units (U3, U6–U8).
+# libcurl without a link-time dependency (U6): the raw loader, no derive (no syn).
+dlopen2 = { version = "0.9", default-features = false }
 unicode-segmentation = "1"
 # Pinned to the Unicode version of unicode-segmentation (17.0.0); 0.2.3 is Unicode 18.
 unicode-width = "=0.2.2"

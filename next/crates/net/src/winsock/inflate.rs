@@ -236,13 +236,14 @@ impl Inflater {
     }
 
     /// The input ended with `unconsumed` bytes the last step left: whether the stream was
-    /// complete, all decoded bytes handed out and no input left over.
+    /// complete, all decoded bytes handed out and no input left over. A body that never had a
+    /// byte (chunked, an immediate last chunk) is an empty one, not a truncated one.
     ///
     /// # Errors
     /// [`Kind::Protocol`] when the compressed body was cut short.
     pub(crate) fn finish(&self, unconsumed: usize) -> Result<(), Error> {
-        if matches!(self.wrap, Wrap::Member | Wrap::End) && self.held.is_empty() && unconsumed == 0
-        {
+        let whole = matches!(self.wrap, Wrap::Header | Wrap::Member | Wrap::End);
+        if whole && self.held.is_empty() && unconsumed == 0 {
             Ok(())
         } else {
             Err(bad("truncated compressed body"))
@@ -507,15 +508,23 @@ mod tests {
         assert!(inflate(Coding::Gzip, &bad_len, 7, usize::MAX).is_err());
     }
 
+    /// A body with no bytes at all (a chunked body that ends at once) is empty, whatever its coding.
+    #[test]
+    fn an_empty_encoded_body_is_empty() {
+        for coding in [Coding::Gzip, Coding::Deflate] {
+            assert_eq!(inflate(coding, &[], 4, usize::MAX).unwrap(), b"");
+        }
+    }
+
     #[test]
     fn truncation_is_an_error() {
-        for cut in 0..GZ.len() {
+        for cut in 1..GZ.len() {
             assert!(
                 inflate(Coding::Gzip, &GZ[..cut], 4, usize::MAX).is_err(),
                 "gzip cut at {cut}"
             );
         }
-        for cut in [0, 1, 2, 10, ZLIB_DYNAMIC.len() - 1] {
+        for cut in [1, 2, 10, ZLIB_DYNAMIC.len() - 1] {
             assert!(
                 inflate(Coding::Deflate, &ZLIB_DYNAMIC[..cut], 9, usize::MAX).is_err(),
                 "zlib cut at {cut}"

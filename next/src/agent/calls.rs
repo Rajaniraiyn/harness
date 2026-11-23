@@ -38,7 +38,9 @@ impl<S> Slot<S> {
 
 struct Call {
     request: ToolCall,
-    tool: Arc<dyn Tool>,
+    /// The tool the call names; `None` when the agent has no such tool (the call is already
+    /// `Done`, with an error result for the model).
+    tool: Option<Arc<dyn Tool>>,
     slot: Slot<BoxStream<'static, ToolEvent>>,
 }
 
@@ -55,25 +57,45 @@ impl Calls {
     /// Matches every call to its tool, then starts the calls that need no approval and asks
     /// for the others, queueing their events in provider order.
     ///
+    /// A call naming a tool the agent lacks is the model's mistake, not the turn's: it ends at
+    /// once with an error result, like every other call ends with exactly one.
+    ///
     /// # Errors
     ///
-    /// [`Error::Decode`] if a call names a tool the agent does not have; nothing starts.
+    /// [`Error::Decode`] if a call reuses the id of an earlier call of the turn (`earlier` holds
+    /// the turn's messages so far): a decision names its call by id alone. Nothing starts.
     pub(super) fn begin(
         stopped: Stopped,
         tools: &[Arc<dyn Tool>],
+        earlier: &[Message],
         cx: ToolCx,
         queue: &mut VecDeque<TurnEvent>,
     ) -> Result<Self, Error> {
+        let used = |id: &CallId| {
+            earlier.iter().any(|m| {
+                m.content
+                    .iter()
+                    .any(|c| matches!(c, Content::ToolCall(call) if call.id == *id))
+            })
+        };
         let mut calls = Vec::new();
         for call in stopped.calls() {
-            let tool = tools
-                .iter()
-                .find(|t| t.spec().name == *call.name)
-                .ok_or(Error::Decode("unknown tool"))?;
+            if used(&call.id) {
+                return Err(Error::Decode("duplicate tool call"));
+            }
+            let tool = tools.iter().find(|t| t.spec().name == *call.name);
             calls.push(Call {
                 request: call.clone(),
-                tool: Arc::clone(tool),
-                slot: Slot::Approval,
+                tool: tool.cloned(),
+                slot: match tool {
+                    Some(_) => Slot::Approval,
+                    None => Slot::Done(ToolResult {
+                        id: call.id.clone(),
+                        output: Text::from(format!("unknown tool `{}`", &*call.name)),
+                        is_error: true,
+                        truncated: false,
+                    }),
+                },
             });
         }
         let mut this = Self {
@@ -83,10 +105,12 @@ impl Calls {
             start: 0,
         };
         for call in &mut this.items {
-            if call.tool.spec().needs_approval {
-                queue.push_back(TurnEvent::Approve(call.request.clone()));
-            } else {
-                call.run(&this.cx, queue);
+            match (&call.slot, &call.tool) {
+                (Slot::Done(result), _) => queue.push_back(TurnEvent::ToolDone(result.clone())),
+                (_, Some(tool)) if tool.spec().needs_approval => {
+                    queue.push_back(TurnEvent::Approve(call.request.clone()));
+                }
+                _ => call.run(&this.cx, queue),
             }
         }
         Ok(this)
@@ -195,7 +219,8 @@ impl Calls {
 impl Call {
     /// Starts the tool and announces it.
     fn run(&mut self, cx: &ToolCx, queue: &mut VecDeque<TurnEvent>) {
-        let stream = self.tool.call(self.request.input.clone(), cx.clone());
+        let Some(tool) = &self.tool else { return };
+        let stream = tool.call(self.request.input.clone(), cx.clone());
         self.slot = Slot::Running(stream);
         queue.push_back(TurnEvent::ToolStarted(self.request.id.clone()));
     }

@@ -202,6 +202,28 @@ fn redirect_chains_and_cross_origin() {
 }
 
 #[test]
+fn the_solo_origin_is_its_own_keep_alive_listener() {
+    let server = server::start();
+    let (solo, plain, alt) = (server.solo_url("/"), server.url("/"), server.alt_url("/"));
+    assert!(solo != plain && solo != alt, "a listener of its own");
+    let addr = solo
+        .strip_prefix("http://")
+        .and_then(|rest| rest.strip_suffix('/'))
+        .expect("a plaintext origin");
+    let mut s = TcpStream::connect(addr).expect("connect");
+    s.set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("timeout");
+    let mut r = BufReader::new(s.try_clone().expect("clone"));
+    for _ in 0..2 {
+        s.write_all(get("/small?tag=solo").as_bytes())
+            .expect("write");
+        assert_eq!(read_response(&mut r).status, 200);
+    }
+    let seen = server.seen("/small?tag=solo");
+    assert_eq!(seen[0].conn, seen[1].conn);
+}
+
+#[test]
 fn connection_close_is_echoed_and_honoured() {
     let mut s = connect();
     s.write_all(b"GET /small?tag=close HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
@@ -662,4 +684,41 @@ mod http2 {
             assert_eq!(server::start().seen("/small?tag=h2-tls").len(), 1);
         });
     }
+}
+
+#[test]
+fn a_stalled_request_reports_the_clients_departure() {
+    let mut s = connect();
+    s.write_all(get("/stall?tag=smoke-stall").as_bytes())
+        .expect("write");
+    // The request is on the server's log once it is read; the client leaves after that.
+    while server::start().seen("/stall?tag=smoke-stall").is_empty() {
+        std::thread::yield_now();
+    }
+    drop(s);
+    assert_eq!(
+        server::start().wait_disconnected("/stall?tag=smoke-stall"),
+        1
+    );
+}
+
+/// The bare WebSocket peer the transports' drop tests use completes the upgrade and reads frames.
+#[test]
+fn raw_ws_peer_upgrades_and_reads_a_frame() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    client
+        .write_all(b"GET / HTTP/1.1\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n")
+        .unwrap();
+    let (_stream, mut reader) = server::raw_ws_accept(&listener);
+    let mut head = BufReader::new(client.try_clone().unwrap());
+    let mut line = String::new();
+    head.read_line(&mut line).unwrap();
+    assert!(line.starts_with("HTTP/1.1 101"), "{line}");
+    // One masked, final text frame holding "a" (the all-zero mask leaves the payload as is).
+    client.write_all(&[0x81, 0x81, 0, 0, 0, 0, b'a']).unwrap();
+    assert_eq!(
+        server::read_frame(&mut reader).unwrap(),
+        (true, 1, b"a".to_vec())
+    );
 }

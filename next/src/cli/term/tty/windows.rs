@@ -10,7 +10,10 @@
 //! stream and resolve the probe without blocking; an `rt::Sleep` bounds it. Confirmed: the
 //! host serializes each key record as `CSI Vk;Sc;Uc;Kd;Cs;Rc _` and passes anything else (a
 //! remote terminal's sequences behind SSH or `ConPTY`, bracketed paste) as VT bytes for the
-//! shared decoder. Not confirmed: plain input records, as if VT input had never been asked.
+//! shared decoder. Refused (the host answered that it does not take the mode): plain input
+//! records, as if VT input had never been asked. No answer in time: VT input stays on and
+//! the decoder reads whatever comes, so a reply that arrives late is swallowed by it, never
+//! typed into the draft.
 
 use std::{
     collections::VecDeque,
@@ -42,7 +45,7 @@ use windows_sys::{
     core::BOOL,
 };
 
-use super::paint::Caps;
+use super::{paint::Caps, split::Splitter};
 use crate::cli::term::edit::{
     Event, Key, KeyCode, Mods,
     vt::{Decoder, Input, Reply, Win32Key},
@@ -52,9 +55,11 @@ use crate::cli::term::edit::{
 const RECORDS: usize = 64;
 /// Records drained per poll.
 const BUDGET: u32 = 256;
+/// Events one poll queues, at most (a repeat count is expanded only as far as this allows).
+const EVENTS: usize = 256;
 /// UTF-16 units per `WriteConsoleW` call (the console rejects very large writes).
 const CHUNK: usize = 8192;
-/// How long the host has to answer the probe before records are used.
+/// How long the host has to answer the probe before its silence is taken as no answer.
 const PROBE_WAIT: Duration = Duration::from_millis(500);
 /// How long a lone `Esc` or an unfinished sequence waits for its next byte.
 const ESC_WAIT: Duration = Duration::from_millis(50);
@@ -111,9 +116,13 @@ fn output() -> HANDLE {
 /// console-control thread; idempotent (one atomic swap), so Drop, the hook and the handler
 /// restore exactly once.
 pub(super) fn emergency_restore() {
-    if !LIVE.swap(false, Ordering::AcqRel) {
-        return;
+    if LIVE.swap(false, Ordering::AcqRel) {
+        put_back();
     }
+}
+
+/// The restore itself, for whoever holds the right to it.
+fn put_back() {
     // Input first: echo and line editing return even if the output write stalls.
     let _ = set_mode(input(), INPUT_MODE.load(Ordering::Acquire));
     // The escapes while output still interprets VT.
@@ -401,6 +410,22 @@ pub(super) struct Sys {
     /// A high surrogate waiting for its low half.
     high: Option<u16>,
     wide: Vec<u16>,
+    /// Records read from the console and not processed yet: a poll queues at most
+    /// [`EVENTS`] events, so the rest wait here, in order.
+    backlog: VecDeque<INPUT_RECORD>,
+    /// What is left of a repeat count that did not fit the event budget.
+    carry: Option<(Repeat, u16)>,
+}
+
+/// What a repeat count repeats.
+#[derive(Clone, Copy)]
+enum Repeat {
+    /// A key event.
+    Key(Key),
+    /// A character of the host's VT stream, for the decoder of [`Sys::bytes`].
+    Vt(char),
+    /// A character of text without a key behind it, for the decoder of [`Sys::chars`].
+    Chars(char),
 }
 
 impl Sys {
@@ -425,6 +450,8 @@ impl Sys {
             esc: None,
             high: None,
             wide: Vec::new(),
+            backlog: VecDeque::new(),
+            carry: None,
         };
         // SAFETY: registers a handler that only restores the console modes; Drop removes it.
         if unsafe { SetConsoleCtrlHandler(Some(on_ctrl), 1) } == 0 {
@@ -445,6 +472,16 @@ impl Sys {
         } else {
             // A console without VT input: records.
             set_mode(input, RAW_INPUT)?;
+        }
+        // `LIVE` is the restore owed for the changes above. One that took it meanwhile (a
+        // panic hook on another thread) may have run before some of them: it has the last
+        // word, so put the console back again and fail.
+        if !LIVE.load(Ordering::Acquire) {
+            put_back();
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "the console was restored while it was entered",
+            ));
         }
         Ok(sys)
     }
@@ -478,13 +515,14 @@ impl Sys {
         }
     }
 
-    /// Resolves what ran out of time: an unanswered probe (records from now on) and a lone
-    /// `Esc` or unfinished sequence (the Esc key, or dropped).
+    /// Resolves what ran out of time: an unanswered probe (VT bytes from now on, whatever
+    /// the host makes of them) and a lone `Esc` or unfinished sequence (the Esc key, or
+    /// dropped).
     fn expire(&mut self, cx: &mut Context<'_>, out: &mut VecDeque<Event>) {
         if let Keys::Probing(wait) = &mut self.keys
             && Pin::new(wait).poll(cx).is_ready()
         {
-            self.records_only(out);
+            self.keys = Keys::Vt;
         }
         if let Some(wait) = &mut self.esc
             && Pin::new(wait).poll(cx).is_ready()
@@ -513,44 +551,85 @@ impl Sys {
         self.flush(out);
     }
 
+    /// Queues events for the backlog and the console's pending records until [`EVENTS`] are
+    /// queued or the console has none (at most `BUDGET` records read). `true` if any were.
     fn drain(&mut self, out: &mut VecDeque<Event>) -> io::Result<bool> {
         let start = out.len();
         let mut budget = BUDGET;
-        // SAFETY: INPUT_RECORD is plain data; all-zero is a valid value.
-        let mut buf: [INPUT_RECORD; RECORDS] = unsafe { mem::zeroed() };
         let mut any = false;
-        while budget > 0 {
-            let mut pending = 0;
-            // SAFETY: console input handle; `pending` is a valid out-parameter.
-            if unsafe { GetNumberOfConsoleInputEvents(input(), &raw mut pending) } == 0 {
-                return Err(io::Error::last_os_error());
+        loop {
+            // What a repeat count left over from the last poll still owes comes first.
+            if let Some((what, left)) = self.carry.take() {
+                self.repeat(what, left, out);
             }
-            let want = pending
-                .min(budget)
-                .min(u32::try_from(RECORDS).unwrap_or(u32::MAX));
-            if want == 0 {
+            if self.carry.is_some() || out.len() >= EVENTS {
                 break;
             }
-            let mut read = 0;
-            // SAFETY: `buf` has room for `want <= RECORDS` records; the console holds at
-            // least `want` pending records, so the call returns without blocking.
-            if unsafe { ReadConsoleInputW(input(), buf.as_mut_ptr(), want, &raw mut read) } == 0 {
-                return Err(io::Error::last_os_error());
-            }
-            if read == 0 {
-                break;
-            }
-            any = true;
-            for record in &buf[..usize::try_from(read).unwrap_or(RECORDS).min(RECORDS)] {
-                self.record(record, out);
-            }
-            budget = budget.saturating_sub(read);
+            let Some(record) = self.backlog.pop_front() else {
+                let read = self.read_records(budget)?;
+                if read == 0 {
+                    break;
+                }
+                budget -= read;
+                any = true;
+                continue;
+            };
+            self.record(&record, out);
         }
         // New bytes restart the wait of a lone Esc.
         if any && !matches!(self.keys, Keys::Records) {
             self.esc = (self.bytes.pending() || self.chars.pending()).then(|| sleep(ESC_WAIT));
         }
         Ok(out.len() > start)
+    }
+
+    /// Moves up to `budget` of the console's pending records into the backlog; how many.
+    fn read_records(&mut self, budget: u32) -> io::Result<u32> {
+        let mut pending = 0;
+        // SAFETY: console input handle; `pending` is a valid out-parameter.
+        if unsafe { GetNumberOfConsoleInputEvents(input(), &raw mut pending) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let want = pending
+            .min(budget)
+            .min(u32::try_from(RECORDS).unwrap_or(u32::MAX));
+        if want == 0 {
+            return Ok(0);
+        }
+        // SAFETY: INPUT_RECORD is plain data; all-zero is a valid value.
+        let mut buf: [INPUT_RECORD; RECORDS] = unsafe { mem::zeroed() };
+        let mut read = 0;
+        // SAFETY: `buf` has room for `want <= RECORDS` records; the console holds at least
+        // `want` pending records, so the call returns without blocking.
+        if unsafe { ReadConsoleInputW(input(), buf.as_mut_ptr(), want, &raw mut read) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let read = read.min(want);
+        self.backlog
+            .extend(&buf[..usize::try_from(read).unwrap_or(RECORDS).min(RECORDS)]);
+        Ok(read)
+    }
+
+    /// Queues `what` up to `count` times, as far as [`EVENTS`] allows; the rest is carried
+    /// to the next poll, ahead of every record after this one. (A repeat inside a repeat,
+    /// which no console produces, keeps only the inner remainder.)
+    fn repeat(&mut self, what: Repeat, mut count: u16, out: &mut VecDeque<Event>) {
+        while count > 0 && out.len() < EVENTS && self.carry.is_none() {
+            count -= 1;
+            let mut utf8 = [0; 4];
+            match what {
+                Repeat::Key(key) => out.push_back(Event::Key(key)),
+                Repeat::Vt(c) => self.decode(c.encode_utf8(&mut utf8).as_bytes(), out),
+                Repeat::Chars(c) => out.extend(
+                    self.chars
+                        .feed(c.encode_utf8(&mut utf8).as_bytes())
+                        .filter_map(event),
+                ),
+            }
+        }
+        if count > 0 && self.carry.is_none() {
+            self.carry = Some((what, count));
+        }
     }
 
     fn record(&mut self, record: &INPUT_RECORD, out: &mut VecDeque<Event>) {
@@ -591,13 +670,8 @@ impl Sys {
 
     /// A key record in VT input: its character is a byte of the host's VT stream.
     fn vt_record(&mut self, record: Win32Key, out: &mut VecDeque<Event>) {
-        let Text::Char(c) = typed(&mut self.high, &record) else {
-            return;
-        };
-        let mut utf8 = [0; 4];
-        let bytes = c.encode_utf8(&mut utf8).as_bytes();
-        for _ in 0..record.repeat {
-            self.decode(bytes, out);
+        if let Text::Char(c) = typed(&mut self.high, &record) {
+            self.repeat(Repeat::Vt(c), record.repeat, out);
         }
     }
 
@@ -631,13 +705,8 @@ impl Sys {
         }
         // No key behind it: text the host synthesized (a remote terminal's bytes, a paste),
         // itself VT.
-        let Text::Char(c) = typed(&mut self.high, &record) else {
-            return;
-        };
-        let mut utf8 = [0; 4];
-        let bytes = c.encode_utf8(&mut utf8).as_bytes();
-        for _ in 0..record.repeat {
-            out.extend(self.chars.feed(bytes).filter_map(event));
+        if let Text::Char(c) = typed(&mut self.high, &record) {
+            self.repeat(Repeat::Chars(c), record.repeat, out);
         }
     }
 
@@ -655,10 +724,7 @@ impl Sys {
             ch.map(|c| Key::from(KeyCode::Char(c)))
         };
         if let Some(key) = key {
-            out.extend(std::iter::repeat_n(
-                Event::Key(key),
-                usize::from(record.repeat),
-            ));
+            self.repeat(Repeat::Key(key), record.repeat, out);
         }
     }
 
@@ -718,42 +784,6 @@ impl Drop for Sys {
     }
 }
 
-/// Lines of a byte stream: the text between `\n`s, without the line end (`\r\n` and `\n`).
-#[derive(Debug, Default)]
-struct Splitter {
-    buf: Vec<u8>,
-    /// Where the first line not yet returned starts.
-    start: usize,
-}
-
-impl Splitter {
-    fn push(&mut self, bytes: &[u8]) {
-        self.buf.drain(..self.start);
-        self.start = 0;
-        self.buf.extend_from_slice(bytes);
-    }
-
-    /// The next complete line.
-    fn line(&mut self) -> Option<String> {
-        let rest = &self.buf[self.start..];
-        let end = rest.iter().position(|&b| b == b'\n')?;
-        self.start += end + 1;
-        Some(text(&rest[..end]))
-    }
-
-    /// What is left at the end of the stream: a last line without a line end.
-    fn last(&mut self) -> Option<String> {
-        let rest = &self.buf[self.start..];
-        self.start = self.buf.len();
-        (!rest.is_empty()).then(|| text(rest))
-    }
-}
-
-/// A line's bytes as text: invalid UTF-8 becomes U+FFFD.
-fn text(line: &[u8]) -> String {
-    String::from_utf8_lossy(line.strip_suffix(b"\r").unwrap_or(line)).into_owned()
-}
-
 /// What one read job hands back: the reader, its buffer and the read's result.
 type Read1<R> = (R, Vec<u8>, io::Result<usize>);
 
@@ -802,39 +832,42 @@ impl<R: Read + Send + 'static> Lines<R> {
 
     /// The next line; `Ready(None)` at the end of the input.
     pub(super) fn poll_line(&mut self, cx: &mut Context<'_>) -> Poll<Option<io::Result<String>>> {
+        let Self { source, split } = self;
+        split.poll_line(cx, |cx, buf| source.poll_fill(cx, buf))
+    }
+}
+
+impl<R: Read + Send + 'static> Source<R> {
+    /// Appends what one read returned to `buf`: `Ready(Ok(0))` at the end of the input.
+    fn poll_fill(&mut self, cx: &mut Context<'_>, buf: &mut Vec<u8>) -> Poll<io::Result<usize>> {
         loop {
-            if let Some(line) = self.split.line() {
-                return Poll::Ready(Some(Ok(line)));
-            }
-            match mem::replace(&mut self.source, Source::Done) {
-                Source::Idle(mut reader, mut buf) => {
+            match mem::replace(self, Self::Done) {
+                Self::Idle(mut reader, mut bytes) => {
                     let job = work(Qos::Interactive, move || {
-                        let read = reader.read(&mut buf);
-                        (reader, buf, read)
+                        let read = reader.read(&mut bytes);
+                        (reader, bytes, read)
                     });
-                    match job {
-                        Ok(job) => self.source = Source::Reading(job),
-                        Err(error) => return Poll::Ready(Some(Err(error))),
-                    }
+                    *self = Self::Reading(job?);
                 }
-                Source::Reading(mut job) => match Pin::new(&mut job).poll(cx) {
+                Self::Reading(mut job) => match Pin::new(&mut job).poll(cx) {
                     Poll::Pending => {
-                        self.source = Source::Reading(job);
+                        *self = Self::Reading(job);
                         return Poll::Pending;
                     }
-                    Poll::Ready((reader, buf, Ok(n @ 1..))) => {
-                        self.split.push(&buf[..n]);
-                        self.source = Source::Idle(reader, buf);
+                    Poll::Ready((reader, bytes, Ok(n))) if n > 0 => {
+                        buf.extend_from_slice(&bytes[..n]);
+                        *self = Self::Idle(reader, bytes);
+                        return Poll::Ready(Ok(n));
                     }
-                    Poll::Ready((reader, buf, Err(e)))
-                        if e.kind() == io::ErrorKind::Interrupted =>
+                    Poll::Ready((reader, bytes, Err(error)))
+                        if error.kind() == io::ErrorKind::Interrupted =>
                     {
-                        self.source = Source::Idle(reader, buf);
+                        *self = Self::Idle(reader, bytes);
                     }
-                    Poll::Ready((_, _, Err(error))) => return Poll::Ready(Some(Err(error))),
-                    Poll::Ready((_, _, Ok(_))) => {}
+                    Poll::Ready((_, _, Err(error))) => return Poll::Ready(Err(error)),
+                    Poll::Ready((_, _, Ok(_))) => return Poll::Ready(Ok(0)),
                 },
-                Source::Done => return Poll::Ready(self.split.last().map(Ok)),
+                Self::Done => return Poll::Ready(Ok(0)),
             }
         }
     }
@@ -981,32 +1014,6 @@ mod tests {
     }
 
     #[test]
-    fn the_splitter_cuts_at_line_ends_in_any_chunking() {
-        let text = b"one\r\ntwo\n\nlast\xff\r";
-        let whole = ["one", "two", "", "last\u{fffd}"];
-        for size in 1..=text.len() {
-            let mut split = Splitter::default();
-            let mut lines = Vec::new();
-            for chunk in text.chunks(size) {
-                split.push(chunk);
-                lines.extend(std::iter::from_fn(|| split.line()));
-            }
-            lines.extend(split.last());
-            assert_eq!(lines, whole, "chunks of {size}");
-            assert_eq!(split.last(), None);
-        }
-    }
-
-    #[test]
-    fn a_stream_ending_on_a_line_end_has_no_extra_line() {
-        let mut split = Splitter::default();
-        split.push(b"a\n");
-        assert_eq!(split.line().as_deref(), Some("a"));
-        assert_eq!(split.line(), None);
-        assert_eq!(split.last(), None);
-    }
-
-    #[test]
     fn lines_read_an_anonymous_pipe() {
         use std::io::Write;
 
@@ -1028,5 +1035,58 @@ mod tests {
             .map(|line| line.expect("a line").expect("no error"))
             .collect();
         assert_eq!(got, ["alpha", "beta", "", "gamma"]);
+    }
+
+    #[test]
+    fn a_bad_line_fails_that_line_only_as_on_unix() {
+        let mut lines = Lines::over(io::Cursor::new(b"ok\r\n\xff\xfe\nafter".to_vec()));
+        let got = harness::rt::block_on(async {
+            let mut got = Vec::new();
+            while let Some(line) = std::future::poll_fn(|cx| lines.poll_line(cx)).await {
+                got.push(line.map_err(|error| error.kind()));
+            }
+            got
+        });
+        let bad = Err(io::ErrorKind::InvalidData);
+        assert_eq!(got, [Ok("ok".to_owned()), bad, Ok("after".to_owned())]);
+    }
+
+    /// A host with no console behind it: only what `repeat` touches is real.
+    fn sys() -> Sys {
+        Sys {
+            ready: Ready::new(io::stdin(), Interest::Read, Qos::Interactive).expect("a wait"),
+            keys: Keys::Records,
+            bytes: Decoder::new(),
+            chars: Decoder::new(),
+            esc: None,
+            high: None,
+            wide: Vec::new(),
+            backlog: VecDeque::new(),
+            carry: None,
+        }
+    }
+
+    #[test]
+    fn a_repeat_count_is_expanded_only_as_far_as_the_budget_allows() {
+        let mut sys = sys();
+        let mut out = VecDeque::new();
+        let key = Key::from(KeyCode::Char('a'));
+        sys.repeat(Repeat::Key(key), u16::MAX, &mut out);
+        assert_eq!(out.len(), EVENTS, "one record, one poll's budget");
+        let mut total = 0;
+        loop {
+            total += out.len();
+            out.clear();
+            let Some((what, left)) = sys.carry.take() else {
+                break;
+            };
+            sys.repeat(what, left, &mut out);
+            assert!(out.len() <= EVENTS);
+        }
+        assert_eq!(
+            total,
+            usize::from(u16::MAX),
+            "nothing lost, in order, in pieces"
+        );
     }
 }

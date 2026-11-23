@@ -108,8 +108,9 @@ impl Step {
     /// # Errors
     ///
     /// [`Error::Decode`] for a repeated call index or id, input for an index that never
-    /// started, input that is not one JSON value, and a stop that disagrees with the calls
-    /// (`ToolUse` needs at least one, every other reason none); [`Error::Limit`] when the
+    /// started, input that is not one JSON value of a call that stops the step, and a
+    /// `ToolUse` stop without a call (another reason drops the calls it cut short);
+    /// [`Error::Limit`] when the
     /// input fragments exceed the step's limit.
     pub(super) fn apply(&mut self, delta: Delta) -> Result<Applied, Error> {
         match delta {
@@ -120,6 +121,10 @@ impl Step {
             }
             Delta::Thinking(text) => {
                 self.flush_text();
+                if self.signature.is_some() {
+                    // A signed block is closed: later reasoning is a block of its own.
+                    self.flush_thinking();
+                }
                 self.thinking.push_str(&text);
                 Ok(Applied::Thinking(text))
             }
@@ -183,8 +188,13 @@ impl Step {
 
     /// Closes the open blocks and validates the calls into `content`.
     fn stop(&mut self, reason: &StopReason) -> Result<(), Error> {
-        if self.calls.is_empty() == (*reason == StopReason::ToolUse) {
-            return Err(Error::Decode("stop reason disagrees with the tool calls"));
+        if *reason == StopReason::ToolUse {
+            if self.calls.is_empty() {
+                return Err(Error::Decode("stop reason disagrees with the tool calls"));
+            }
+        } else {
+            // A call cut short (token limit, refusal) never ran; the step ends with its reason.
+            self.calls.clear();
         }
         self.flush_thinking();
         self.flush_text();
@@ -359,12 +369,50 @@ mod tests {
             run(&mut Step::default(), vec![stop(StopReason::ToolUse)]),
             Err(Error::Decode("stop reason disagrees with the tool calls"))
         );
+    }
+
+    #[test]
+    fn a_call_cut_short_by_another_stop_is_dropped() {
+        let stopped = run(
+            &mut Step::default(),
+            vec![
+                Delta::Text(text("so far")),
+                start(0, "a", "t"),
+                input(0, "{\"a\":"),
+                stop(StopReason::MaxTokens),
+            ],
+        )
+        .unwrap();
+        assert_eq!(stopped.reason, StopReason::MaxTokens);
+        assert_eq!(stopped.calls().count(), 0);
+        assert_eq!(stopped.content, [Content::Text(text("so far"))]);
+    }
+
+    #[test]
+    fn each_signed_thinking_block_stays_its_own() {
+        let stopped = run(
+            &mut Step::default(),
+            vec![
+                Delta::Thinking(text("a")),
+                Delta::ThinkingSignature(text("s1")),
+                Delta::Thinking(text("b")),
+                Delta::ThinkingSignature(text("s2")),
+                stop(StopReason::EndTurn),
+            ],
+        )
+        .unwrap();
         assert_eq!(
-            run(
-                &mut Step::default(),
-                vec![start(0, "a", "t"), stop(StopReason::EndTurn)]
-            ),
-            Err(Error::Decode("stop reason disagrees with the tool calls"))
+            stopped.content,
+            [
+                Content::Thinking {
+                    text: text("a"),
+                    signature: Some(text("s1")),
+                },
+                Content::Thinking {
+                    text: text("b"),
+                    signature: Some(text("s2")),
+                },
+            ]
         );
     }
 
