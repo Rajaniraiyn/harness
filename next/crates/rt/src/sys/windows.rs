@@ -1,21 +1,44 @@
-//! Windows: Thread Pool waits, timers and work. Phase 0 minimal; U1 adds the high-resolution
-//! timer, EcoQoS / HighQoS and the I/O completion path.
+//! Windows: Thread Pool waits, timers, work and the thread's QoS knobs; the I/O completion
+//! path is [`crate::iocp`], built on the helpers here.
 //!
 //! Every Thread Pool object's context is its boxed callback. Dropping a registration off
 //! its callbacks stops it, fences in-flight callbacks (`WaitForThreadpool*Callbacks`) and
 //! frees the box. Dropping it *inside its own callback* (a waker that drops the last
 //! reference to its task) cannot fence itself: it stops the object at once and hands the
-//! fence and the free to a Thread Pool work item.
+//! fence and the free to a Thread Pool work item ([`retire`]).
+//!
+//! Timers come in two kinds. The coarse Thread Pool timer rounds up to the system tick
+//! (~15.6 ms) and coalesces within the class's window: the only kind for `Background` and
+//! `Utility`. Every other class uses a high-resolution waitable timer behind a Thread Pool
+//! wait (Windows 10 1803+) for delays under one tick, and `Interactive` always, because an
+//! exact timer cannot be rounded to a tick. That timer is created on first use.
 
-use std::{cell::Cell, ffi::c_void, io, os::windows::io::RawHandle, ptr, time::Instant};
+use std::{
+    cell::Cell,
+    ffi::c_void,
+    io,
+    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle},
+    ptr,
+    sync::{
+        OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
 
 use windows_sys::Win32::{
     Foundation::FILETIME,
     System::Threading::{
-        CloseThreadpoolTimer, CloseThreadpoolWait, CreateThreadpoolTimer, CreateThreadpoolWait,
-        PTP_CALLBACK_INSTANCE, PTP_TIMER, PTP_WAIT, SetThreadpoolTimer, SetThreadpoolWait,
-        TP_CALLBACK_ENVIRON_V3, TP_CALLBACK_PRIORITY_HIGH, TP_CALLBACK_PRIORITY_LOW,
-        TP_CALLBACK_PRIORITY_NORMAL, TrySubmitThreadpoolCallback, WaitForThreadpoolTimerCallbacks,
+        CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CancelWaitableTimer, CloseThreadpoolTimer,
+        CloseThreadpoolWait, CreateThreadpoolTimer, CreateThreadpoolWait, CreateWaitableTimerExW,
+        GetCurrentThread, PTP_CALLBACK_INSTANCE, PTP_TIMER, PTP_WAIT, SetThreadInformation,
+        SetThreadPriority, SetThreadpoolTimer, SetThreadpoolWait, SetWaitableTimerEx,
+        THREAD_POWER_THROTTLING_CURRENT_VERSION, THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+        THREAD_POWER_THROTTLING_STATE, THREAD_PRIORITY, THREAD_PRIORITY_ABOVE_NORMAL,
+        THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_HIGHEST, THREAD_PRIORITY_NORMAL,
+        TIMER_ALL_ACCESS, TP_CALLBACK_ENVIRON_V3, TP_CALLBACK_PRIORITY_HIGH,
+        TP_CALLBACK_PRIORITY_LOW, TP_CALLBACK_PRIORITY_NORMAL, ThreadPowerThrottling,
+        TrySubmitThreadpoolCallback, WaitForThreadpoolTimerCallbacks,
         WaitForThreadpoolWaitCallbacks,
     },
 };
@@ -26,7 +49,7 @@ use crate::{Interest, Qos};
 pub(crate) type Raw = RawHandle;
 
 /// `InitializeThreadpoolEnvironment` (a header-inline function) plus the class's priority.
-fn environment(qos: Qos) -> TP_CALLBACK_ENVIRON_V3 {
+pub(crate) fn environment(qos: Qos) -> TP_CALLBACK_ENVIRON_V3 {
     TP_CALLBACK_ENVIRON_V3 {
         Version: 3,
         CallbackPriority: match qos {
@@ -49,7 +72,14 @@ fn context(callback: &Callback) -> *mut c_void {
     ptr::from_ref(callback).cast_mut().cast()
 }
 
-/// Runs the callback behind `context`, marking it current so a drop inside it defers.
+/// Runs `callback` with `context` marked current, so a drop inside it defers its fence.
+pub(crate) fn enter(context: *const c_void, callback: impl FnOnce()) {
+    let outer = CURRENT.replace(context);
+    callback();
+    CURRENT.set(outer);
+}
+
+/// Runs the callback behind `context`.
 ///
 /// # Safety
 ///
@@ -57,77 +87,38 @@ fn context(callback: &Callback) -> *mut c_void {
 unsafe fn run(context: *mut c_void) {
     // SAFETY: the caller guarantees `context` points at a live `Callback`.
     let callback = unsafe { &*context.cast::<Callback>() };
-    let outer = CURRENT.replace(context.cast_const());
-    callback();
-    CURRENT.set(outer);
+    enter(context, callback);
 }
 
-/// Whether this thread is inside the callback of the object whose context is `callback`.
-fn in_own_callback(callback: &Callback) -> bool {
-    CURRENT.get() == context(callback).cast_const()
-}
-
-/// The deferred half of a drop inside its own callback: fence, close, free.
-enum Teardown {
-    Wait(PTP_WAIT, Box<Callback>),
-    Timer(PTP_TIMER, Box<Callback>),
-}
-
-impl Teardown {
-    fn callback(&self) -> &Callback {
-        match self {
-            Teardown::Wait(_, callback) | Teardown::Timer(_, callback) => callback,
-        }
+/// Runs the teardown of an object whose callbacks use `context` (fence them, close the
+/// object, free the box): now, or, when this thread is inside such a callback (the fence
+/// would wait for itself), on a Thread Pool work item. If the pool refuses the item the
+/// teardown is leaked; the object is never freed under a live callback.
+pub(crate) fn retire(context: *const c_void, teardown: impl FnOnce() + Send + 'static) {
+    if CURRENT.get() != context {
+        return teardown();
     }
-
-    fn run(self) {
-        match self {
-            Teardown::Wait(wait, callback) => {
-                // SAFETY: `wait` is open and stopped; off its callbacks, the fence is legal.
-                unsafe { WaitForThreadpoolWaitCallbacks(wait, 1) };
-                // SAFETY: no callback can run any more; the wait is closed once.
-                unsafe { CloseThreadpoolWait(wait) };
-                drop(callback);
+    let mut deferred = Deferred(Some(teardown));
+    // On refusal `submit` drops the job, and `Deferred` leaks the teardown.
+    let _ = submit(
+        Qos::Default,
+        Box::new(move || {
+            if let Some(teardown) = deferred.0.take() {
+                teardown();
             }
-            Teardown::Timer(timer, callback) => {
-                // SAFETY: as above, for the timer.
-                unsafe { WaitForThreadpoolTimerCallbacks(timer, 1) };
-                // SAFETY: as above.
-                unsafe { CloseThreadpoolTimer(timer) };
-                drop(callback);
-            }
-        }
-    }
-
-    /// Inside the object's own callback the fence would wait for itself: run it on a pool
-    /// work item instead. If the pool refuses the item, the object and its box leak; they
-    /// are never freed under a live callback.
-    fn defer(self) {
-        let mut deferred = Deferred(Some(self));
-        // On refusal `submit` drops the job, and `Deferred` leaks the teardown.
-        let _ = submit(
-            Qos::Default,
-            Box::new(move || {
-                if let Some(teardown) = deferred.0.take() {
-                    teardown.run();
-                }
-            }),
-        );
-    }
+        }),
+    );
 }
 
-/// Runs its teardown on the pool; dropped unrun, it leaks the teardown instead of freeing
-/// a callback box that may still be executing.
-struct Deferred(Option<Teardown>);
+/// Holds a teardown for the pool; dropped unrun, it leaks the teardown instead of freeing
+/// state that a callback may still be using.
+struct Deferred<F>(Option<F>);
 
-impl Drop for Deferred {
+impl<F> Drop for Deferred<F> {
     fn drop(&mut self) {
         std::mem::forget(self.0.take());
     }
 }
-
-// SAFETY: the Thread Pool handles are usable from any thread; the callback is Send + Sync.
-unsafe impl Send for Teardown {}
 
 /// A Thread Pool wait on one handle.
 pub(crate) struct WaitReg {
@@ -152,6 +143,26 @@ unsafe extern "system" fn on_wait(
     unsafe { run(context) }
 }
 
+/// Creates a Thread Pool wait whose callback runs `context`.
+fn create_wait(context: *mut c_void, qos: Qos) -> io::Result<PTP_WAIT> {
+    let env = environment(qos);
+    // SAFETY: the callback has the documented signature, `context` stays valid until the
+    // wait is closed, and `env` is a valid environment read during the call only.
+    let wait = unsafe { CreateThreadpoolWait(Some(on_wait), context, &raw const env) };
+    if wait == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(wait)
+}
+
+/// Stops `wait` from queueing callbacks, fences the running ones and closes it.
+fn close_wait(wait: PTP_WAIT) {
+    // SAFETY: `wait` is open and stopped; off its callbacks, the fence is legal.
+    unsafe { WaitForThreadpoolWaitCallbacks(wait, 1) };
+    // SAFETY: no callback can run any more; the wait is closed once.
+    unsafe { CloseThreadpoolWait(wait) };
+}
+
 impl WaitReg {
     pub(crate) fn new(
         handle: RawHandle,
@@ -160,14 +171,7 @@ impl WaitReg {
         callback: Callback,
     ) -> io::Result<Self> {
         let callback = Box::new(callback);
-        let env = environment(qos);
-        // SAFETY: the callback has the documented signature, `context` stays valid until
-        // the wait is closed, and `env` is a valid environment read during the call only.
-        let wait =
-            unsafe { CreateThreadpoolWait(Some(on_wait), context(&callback), &raw const env) };
-        if wait == 0 {
-            return Err(io::Error::last_os_error());
-        }
+        let wait = create_wait(context(&callback), qos)?;
         Ok(WaitReg {
             wait,
             handle,
@@ -191,20 +195,92 @@ impl Drop for WaitReg {
         // SAFETY: `wait` is open; a null handle stops waiting, so the handle may close next.
         unsafe { SetThreadpoolWait(self.wait, ptr::null_mut(), ptr::null()) };
         if let Some(callback) = self.callback.take() {
-            let teardown = Teardown::Wait(self.wait, callback);
-            if in_own_callback(teardown.callback()) {
-                teardown.defer();
-            } else {
-                teardown.run();
-            }
+            let wait = self.wait;
+            retire(context(&callback), move || {
+                close_wait(wait);
+                drop(callback);
+            });
         }
     }
 }
 
-/// A Thread Pool timer.
+/// Delays under one system tick take the high-resolution path.
+const TICK: Duration = Duration::from_micros(15_625);
+
+/// A high-resolution waitable timer and the Thread Pool wait that runs the callback when
+/// it expires.
+struct Precise {
+    wait: PTP_WAIT,
+    timer: OwnedHandle,
+}
+
+impl Precise {
+    /// `None` where the OS has no high-resolution timers (before Windows 10 1803) or
+    /// refuses one: the coarse timer then serves every delay.
+    fn new(context: *mut c_void, qos: Qos) -> Option<Self> {
+        // SAFETY: no name or security attributes; fails cleanly before Windows 10 1803.
+        let raw = unsafe {
+            CreateWaitableTimerExW(
+                ptr::null(),
+                ptr::null(),
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_ALL_ACCESS,
+            )
+        };
+        if raw.is_null() {
+            return None;
+        }
+        // SAFETY: a fresh handle, owned from here on.
+        let timer = unsafe { OwnedHandle::from_raw_handle(raw) };
+        let wait = create_wait(context, qos).ok()?;
+        Some(Precise { wait, timer })
+    }
+
+    /// Expires after `due` (a negative count of 100 ns ticks); false if the OS refused.
+    fn set(&self, due: i64) -> bool {
+        // No tolerable delay: precision is this path's point. High-resolution timers
+        // reject one anyway.
+        // SAFETY: a live timer handle; no completion routine.
+        let set = unsafe {
+            SetWaitableTimerEx(
+                self.timer.as_raw_handle(),
+                &raw const due,
+                0,
+                None,
+                ptr::null(),
+                ptr::null(),
+                0,
+            )
+        };
+        if set == 0 {
+            return false;
+        }
+        // SAFETY: a live wait and handle; this replaces any pending wait.
+        unsafe { SetThreadpoolWait(self.wait, self.timer.as_raw_handle(), ptr::null()) };
+        true
+    }
+
+    fn cancel(&self) {
+        // SAFETY: a live wait; a null handle stops queueing callbacks.
+        unsafe { SetThreadpoolWait(self.wait, ptr::null_mut(), ptr::null()) };
+        // SAFETY: a live timer handle; no expiry is left to signal.
+        unsafe { CancelWaitableTimer(self.timer.as_raw_handle()) };
+    }
+
+    /// Fences the callbacks, closes the wait, then the timer handle drops.
+    fn close(self) {
+        close_wait(self.wait);
+    }
+}
+
+/// A Thread Pool timer: coarse always, high-resolution when the class and the delay ask.
 pub(crate) struct TimerReg {
-    timer: PTP_TIMER,
+    coarse: PTP_TIMER,
     qos: Qos,
+    context: *mut c_void,
+    precise: OnceLock<Option<Precise>>,
+    /// The last `set` used the high-resolution timer (the coarse one is then disarmed).
+    on_precise: AtomicBool,
     callback: Option<Box<Callback>>,
 }
 
@@ -220,37 +296,75 @@ unsafe extern "system" fn on_timer(
 impl TimerReg {
     pub(crate) fn new(qos: Qos, callback: Callback) -> io::Result<Self> {
         let callback = Box::new(callback);
+        let context = context(&callback);
         let env = environment(qos);
-        // SAFETY: as in `WaitReg::new`.
-        let timer =
-            unsafe { CreateThreadpoolTimer(Some(on_timer), context(&callback), &raw const env) };
-        if timer == 0 {
+        // SAFETY: as in `create_wait`.
+        let coarse = unsafe { CreateThreadpoolTimer(Some(on_timer), context, &raw const env) };
+        if coarse == 0 {
             return Err(io::Error::last_os_error());
         }
         Ok(TimerReg {
-            timer,
+            coarse,
             qos,
+            context,
+            precise: OnceLock::new(),
+            on_precise: AtomicBool::new(false),
             callback: Some(callback),
         })
+    }
+
+    /// The high-resolution timer, if this class wants one for `delay` and the OS has it.
+    fn precise_for(&self, delay: Duration) -> Option<&Precise> {
+        let wanted = match self.qos {
+            Qos::Background | Qos::Utility => false,
+            Qos::Interactive => true,
+            _ => delay < TICK,
+        };
+        if !wanted {
+            return None;
+        }
+        self.precise
+            .get_or_init(|| Precise::new(self.context, self.qos))
+            .as_ref()
     }
 
     pub(crate) fn set(&self, at: Instant) {
         let delay = at.saturating_duration_since(Instant::now());
         // A negative due time is relative, in 100 ns ticks; round up so it is never early.
         let ticks = delay.as_nanos().div_ceil(100).clamp(1, i64::MAX as u128) as i64;
+        if let Some(precise) = self.precise_for(delay)
+            && precise.set(-ticks)
+        {
+            if !self.on_precise.swap(true, Ordering::Relaxed) {
+                self.cancel_coarse();
+            }
+            return;
+        }
         let due = (-ticks).cast_unsigned();
         let due = FILETIME {
             dwLowDateTime: due as u32,
             dwHighDateTime: (due >> 32) as u32,
         };
         let window = self.qos.leeway(delay).as_millis() as u32;
-        // SAFETY: `timer` is open and `due` is a valid FILETIME for the call.
-        unsafe { SetThreadpoolTimer(self.timer, &raw const due, 0, window) };
+        // SAFETY: `coarse` is open and `due` is a valid FILETIME for the call.
+        unsafe { SetThreadpoolTimer(self.coarse, &raw const due, 0, window) };
+        if self.on_precise.swap(false, Ordering::Relaxed)
+            && let Some(Some(precise)) = self.precise.get()
+        {
+            precise.cancel();
+        }
+    }
+
+    fn cancel_coarse(&self) {
+        // SAFETY: `coarse` is open; a null due time disarms it.
+        unsafe { SetThreadpoolTimer(self.coarse, ptr::null(), 0, 0) };
     }
 
     pub(crate) fn cancel(&self) {
-        // SAFETY: `timer` is open; a null due time disarms it.
-        unsafe { SetThreadpoolTimer(self.timer, ptr::null(), 0, 0) };
+        self.cancel_coarse();
+        if let Some(Some(precise)) = self.precise.get() {
+            precise.cancel();
+        }
     }
 }
 
@@ -258,12 +372,18 @@ impl Drop for TimerReg {
     fn drop(&mut self) {
         self.cancel();
         if let Some(callback) = self.callback.take() {
-            let teardown = Teardown::Timer(self.timer, callback);
-            if in_own_callback(teardown.callback()) {
-                teardown.defer();
-            } else {
-                teardown.run();
-            }
+            let coarse = self.coarse;
+            let precise = self.precise.take().flatten();
+            retire(self.context, move || {
+                // SAFETY: `coarse` is open and stopped; off its callbacks, the fence is legal.
+                unsafe { WaitForThreadpoolTimerCallbacks(coarse, 1) };
+                // SAFETY: no callback can run any more; the timer is closed once.
+                unsafe { CloseThreadpoolTimer(coarse) };
+                if let Some(precise) = precise {
+                    precise.close();
+                }
+                drop(callback);
+            });
         }
     }
 }
@@ -292,7 +412,41 @@ pub(crate) fn submit(qos: Qos, job: Job) -> io::Result<()> {
     Ok(())
 }
 
-/// Applies `qos` to the calling thread (the `rt::qos` table).
+/// Applies `qos` to the calling thread (the `rt::qos` table): thread priority, and power
+/// throttling (EcoQoS for the low classes, HighQoS for the high ones, the OS's choice for
+/// `Default`). Callbacks on the Thread Pool get their pool priority from the environment of
+/// the object that runs them; this is for threads the embedder owns.
 pub(crate) fn set_qos(qos: Qos) -> io::Result<()> {
-    todo!("U1: the per-OS knob table")
+    let (priority, eco): (THREAD_PRIORITY, Option<bool>) = match qos {
+        Qos::Background | Qos::Utility => (THREAD_PRIORITY_BELOW_NORMAL, Some(true)),
+        Qos::UserInitiated => (THREAD_PRIORITY_ABOVE_NORMAL, Some(false)),
+        Qos::Interactive => (THREAD_PRIORITY_HIGHEST, Some(false)),
+        _ => (THREAD_PRIORITY_NORMAL, None),
+    };
+    // A mask of zero leaves the decision to the OS; otherwise the state bit is EcoQoS.
+    let flag = THREAD_POWER_THROTTLING_EXECUTION_SPEED;
+    let info = THREAD_POWER_THROTTLING_STATE {
+        Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: if eco.is_some() { flag } else { 0 },
+        StateMask: if eco == Some(true) { flag } else { 0 },
+    };
+    // SAFETY: the pseudo-handle of the calling thread needs no close.
+    let thread = unsafe { GetCurrentThread() };
+    // SAFETY: `info` matches the class's layout and size.
+    let throttled = unsafe {
+        SetThreadInformation(
+            thread,
+            ThreadPowerThrottling,
+            (&raw const info).cast(),
+            size_of::<THREAD_POWER_THROTTLING_STATE>() as u32,
+        )
+    };
+    if throttled == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: a valid pseudo-handle and a plain integer.
+    if unsafe { SetThreadPriority(thread, priority) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }

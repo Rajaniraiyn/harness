@@ -130,3 +130,59 @@ impl<R> std::fmt::Debug for Work<R> {
         f.debug_struct("Work").finish_non_exhaustive()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::task::Waker;
+
+    use super::*;
+
+    /// A `Work` and the `Completer` its job would own.
+    fn pair() -> (Work<i32>, Completer<i32>) {
+        let slot = Arc::new(Slot {
+            state: Mutex::new(State::Running),
+            waker: AtomicWaker::new(),
+        });
+        (
+            Work {
+                slot: Arc::clone(&slot),
+            },
+            Completer(slot),
+        )
+    }
+
+    fn poll(work: &mut Work<i32>) -> Poll<i32> {
+        Pin::new(work).poll(&mut Context::from_waker(Waker::noop()))
+    }
+
+    /// A job the pool dropped unrun completes the slot with a panic, so the poll resumes it
+    /// instead of waiting forever.
+    #[test]
+    fn a_job_dropped_unrun_resumes_as_a_panic_on_poll() {
+        let (mut work, completer) = pair();
+        assert!(
+            poll(&mut work).is_pending(),
+            "running until the job finishes"
+        );
+        drop(completer);
+        let polled = catch_unwind(AssertUnwindSafe(|| poll(&mut work)));
+        assert!(polled.is_err(), "the dropped job panics on poll");
+    }
+
+    /// Dropping the `Completer` after `finish` keeps the job's own result.
+    #[test]
+    fn a_finished_job_keeps_its_result() {
+        let (mut work, completer) = pair();
+        completer.finish(Ok(7));
+        assert_eq!(poll(&mut work), Poll::Ready(7), "the job's value");
+    }
+
+    /// A finished job's panic resumes on poll.
+    #[test]
+    fn a_panicked_job_resumes_on_poll() {
+        let (mut work, completer) = pair();
+        completer.finish(Err(Box::new("boom")));
+        let polled = catch_unwind(AssertUnwindSafe(|| poll(&mut work)));
+        assert!(polled.is_err(), "the job's panic resumes");
+    }
+}

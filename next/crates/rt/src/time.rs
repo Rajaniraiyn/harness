@@ -21,8 +21,13 @@ use crate::{Qos, sys};
 ///
 /// `on_fire` runs on an OS thread at most once per [`set`](Timer::set), no earlier than
 /// the deadline and no later than the deadline plus the [`Qos`] coalescing window.
-/// `Drop` cancels and waits for an in-flight callback (never drop a `Timer` from inside
-/// its own callback).
+/// `Drop` cancels and waits for an in-flight callback; inside its own callback
+/// the wait is deferred until the callback returns.
+///
+/// On Windows the Thread Pool timer rounds up to the system tick (about 15.6 ms), so the
+/// window is honored only by the high-resolution timer that [`Qos::Interactive`] always
+/// uses and every other class except [`Qos::Background`] and [`Qos::Utility`] uses for
+/// delays under a tick; those two keep the coalescing tick on purpose.
 pub struct Timer {
     reg: sys::TimerReg,
 }

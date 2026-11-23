@@ -17,9 +17,12 @@
 //! epoll set: [`block_on`] does, or an embedder that [`epoll::claim`]s it. Without a driver,
 //! creating a [`Wait`], [`Ready`] or [`Timer`] fails with
 //! [`ErrorKind::Unsupported`](std::io::ErrorKind::Unsupported) instead of hanging.
-#![expect(
-    unused_variables,
-    reason = "Phase 0: §C stubs; the work units fill the bodies"
+#![cfg_attr(
+    not(windows),
+    expect(
+        unused_variables,
+        reason = "Phase 0: §C stubs; the work units fill the bodies"
+    )
 )]
 
 mod block_on;

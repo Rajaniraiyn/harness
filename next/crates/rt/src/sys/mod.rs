@@ -12,7 +12,7 @@ pub(crate) type Callback = Box<dyn Fn() + Send + Sync>;
 pub(crate) type Job = Box<dyn FnOnce() + Send>;
 
 #[cfg(windows)]
-mod windows;
+pub(crate) mod windows;
 #[cfg(windows)]
 pub(crate) use windows::{Raw, TimerReg, WaitReg, set_qos, submit};
 
