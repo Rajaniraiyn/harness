@@ -15,6 +15,7 @@
 use std::{
     collections::VecDeque,
     ffi::OsStr,
+    fmt,
     io::{self, Read, Stdin},
     mem,
     pin::Pin,
@@ -771,6 +772,12 @@ enum Source<R> {
 pub(super) struct Lines<R = Stdin> {
     source: Source<R>,
     split: Splitter,
+}
+
+impl<R> fmt::Debug for Lines<R> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Lines").finish_non_exhaustive()
+    }
 }
 
 impl Lines {
