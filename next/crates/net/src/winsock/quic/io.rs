@@ -3,6 +3,7 @@
 use std::{
     collections::VecDeque,
     future::{Future, poll_fn},
+    net::SocketAddr,
     pin::{Pin, pin},
     sync::{
         Arc, Mutex, Weak,
@@ -41,6 +42,10 @@ const LOCAL: Local = Local {
 };
 
 const CLOSED: Error = Error::new(Kind::Connect, "QUIC connection closed");
+
+fn same_peer(a: SocketAddr, b: SocketAddr) -> bool {
+    (a.ip(), a.port()) == (b.ip(), b.port())
+}
 
 pub(in super::super) struct Session {
     mailbox: Mutex<Mailbox>,
@@ -457,7 +462,7 @@ impl Driver {
                     data,
                     peer,
                     control,
-                }) if peer == self.udp.peer() => {
+                }) if same_peer(peer, self.udp.peer()) => {
                     let segment = udp::segment_size(&control, data.len());
                     let mut data = data
                         .try_into_mut()
@@ -558,5 +563,18 @@ impl Driver {
         }
         self.packets.drain(..count);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn connected_datagrams_match_by_ip_and_port() {
+        use std::net::{Ipv6Addr, SocketAddrV6};
+        let ip: Ipv6Addr = "fe80::1".parse().unwrap();
+        let peer = SocketAddrV6::new(ip, 443, 0, 4).into();
+        assert!(same_peer(peer, SocketAddrV6::new(ip, 443, 1, 0).into()));
+        assert!(!same_peer(peer, SocketAddrV6::new(ip, 444, 0, 4).into()));
     }
 }
