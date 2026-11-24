@@ -16,6 +16,8 @@ mod calls;
 mod conversation;
 mod credentials;
 mod error;
+#[cfg(any(feature = "anthropic", feature = "openai"))]
+mod http;
 mod json;
 mod provider;
 mod step;
