@@ -1,11 +1,24 @@
 //! The shell tool: runs one program with an argument vector.
 
-use crate::agent::{BoxStream, RawJson, Text, Tool, ToolCx, ToolEvent, ToolSpec};
+use std::{
+    collections::VecDeque,
+    io,
+    pin::Pin,
+    task::{Context, Poll, ready},
+};
 
-/// Runs `argv` as a child process under the working directory and streams its output.
+use crate::{
+    Stream,
+    agent::{BoxFuture, BoxStream, RawJson, Text, Tool, ToolCx, ToolEvent, ToolOutcome, ToolSpec},
+    proc::{Child, Command},
+};
+
+use super::tool_input::{Input, failure};
+
+/// Runs `argv` with null stdin in [`ToolCx::workdir`] and streams stdout and stderr.
 ///
-/// It returns the last 32 KiB of output with `truncated` set when more was produced, and it
-/// needs approval.
+/// The result includes the combined output tail (32 KiB by default) and the exit status.
+/// The command needs approval. Arguments are passed directly to the program.
 #[derive(Clone, Debug)]
 pub struct Shell {
     spec: ToolSpec,
@@ -22,7 +35,7 @@ impl Shell {
                     "Run a program with an argument vector and return its output.",
                 ),
                 schema: RawJson::from_static(
-                    r#"{"type":"object","properties":{"argv":{"type":"array","items":{"type":"string"}}},"required":["argv"]}"#,
+                    r#"{"type":"object","properties":{"argv":{"type":"array","minItems":1,"items":{"type":"string"}}},"required":["argv"],"additionalProperties":false}"#,
                 ),
                 needs_approval: true,
             },
@@ -42,6 +55,234 @@ impl Tool for Shell {
     }
 
     fn call(&self, input: RawJson, cx: ToolCx) -> BoxStream<'static, ToolEvent> {
-        todo!("U15: argv via proc, 32 KiB tail")
+        Box::pin(Call::Start(input, cx))
+    }
+}
+
+fn command(input: &RawJson) -> Option<Command> {
+    let mut argv = None;
+    Input::object(input, |key, input| {
+        (key == "argv" && argv.is_none()).then_some(())?;
+        argv = Some(input.strings()?);
+        Some(())
+    })?;
+    let mut argv = argv?.into_iter();
+    let program = argv.next().filter(|s| !s.is_empty() && !s.contains('\0'))?;
+    let mut command = Command::new(program);
+    for arg in argv {
+        if arg.contains('\0') {
+            return None;
+        }
+        command.arg(arg);
+    }
+    Some(command)
+}
+
+#[expect(
+    clippy::large_enum_variant,
+    reason = "the call is already boxed; keep the live pipes inline"
+)]
+enum Call {
+    Start(RawJson, ToolCx),
+    Running(Running),
+    Waiting(BoxFuture<'static, ToolOutcome>),
+    Done,
+}
+
+struct Running {
+    child: Child,
+    first: usize,
+    tail: Tail,
+}
+
+impl Running {
+    fn start(mut command: Command, cx: &ToolCx) -> io::Result<Self> {
+        let child = command.current_dir(&cx.workdir).spawn()?;
+        Ok(Self {
+            child,
+            first: 0,
+            tail: Tail::new(cx.output_cap.get()),
+        })
+    }
+
+    fn poll_pipes(&mut self, cx: &mut Context<'_>) -> Poll<Option<ToolEvent>> {
+        // When both pipes are ready, alternate which is served first.
+        let pipes = [&mut self.child.stdout, &mut self.child.stderr];
+        for index in [self.first, 1 - self.first] {
+            let slot = &mut *pipes[index];
+            let Some(pipe) = slot.as_mut() else {
+                continue;
+            };
+            match Pin::new(pipe).poll_next(cx) {
+                Poll::Ready(Some(Ok(bytes))) => {
+                    self.first = 1 - index;
+                    self.tail.push(&bytes);
+                    return Poll::Ready(Some(ToolEvent::Output(bytes)));
+                }
+                Poll::Ready(Some(Err(err))) => {
+                    return Poll::Ready(Some(ToolEvent::Done(
+                        self.tail
+                            .finish(&format!("read process output: {err}"), true),
+                    )));
+                }
+                Poll::Ready(None) => *slot = None,
+                Poll::Pending => {}
+            }
+        }
+        if self.child.stdout.is_some() || self.child.stderr.is_some() {
+            return Poll::Pending;
+        }
+        Poll::Ready(None)
+    }
+
+    async fn finish(mut self) -> ToolOutcome {
+        match self.child.wait().await {
+            Ok(status) => self.tail.finish(&status.to_string(), !status.success()),
+            Err(err) => self.tail.finish(&format!("wait for process: {err}"), true),
+        }
+    }
+}
+
+impl Stream for Call {
+    type Item = ToolEvent;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<ToolEvent>> {
+        if let Self::Start(input, context) = &*self {
+            let outcome = match command(input) {
+                Some(command) => match Running::start(command, context) {
+                    Ok(running) => {
+                        *self = Self::Running(running);
+                        None
+                    }
+                    Err(err) => Some(failure(format!("spawn process: {err}"))),
+                },
+                None => Some(failure("expected argv with a program and string arguments")),
+            };
+            if let Some(outcome) = outcome {
+                *self = Self::Done;
+                return Poll::Ready(Some(ToolEvent::Done(outcome)));
+            }
+        }
+        if let Self::Running(running) = &mut *self {
+            if let Some(event) = ready!(running.poll_pipes(cx)) {
+                if matches!(event, ToolEvent::Done(_)) {
+                    *self = Self::Done;
+                }
+                return Poll::Ready(Some(event));
+            }
+            if let Self::Running(running) = std::mem::replace(&mut *self, Self::Done) {
+                *self = Self::Waiting(Box::pin(running.finish()));
+            }
+        }
+        let Self::Waiting(wait) = &mut *self else {
+            return Poll::Ready(None);
+        };
+        let outcome = ready!(wait.as_mut().poll(cx));
+        *self = Self::Done;
+        Poll::Ready(Some(ToolEvent::Done(outcome)))
+    }
+}
+
+struct Tail {
+    bytes: VecDeque<u8>,
+    cap: usize,
+}
+
+impl Tail {
+    fn new(cap: usize) -> Self {
+        Self {
+            bytes: VecDeque::new(),
+            cap,
+        }
+    }
+
+    fn push(&mut self, bytes: &[u8]) {
+        // Keep up to three bytes of context to distinguish a cut code point from malformed
+        // bytes that must be decoded lossily.
+        let limit = self.cap.saturating_add(3);
+        if bytes.len() >= limit {
+            self.bytes.clear();
+            self.bytes.extend(&bytes[bytes.len() - limit..]);
+        } else {
+            let discard = self.bytes.len().saturating_sub(limit - bytes.len());
+            self.bytes.drain(..discard);
+            self.bytes.extend(bytes);
+        }
+    }
+
+    #[expect(clippy::fn_params_excessive_bools, reason = "mirrors the outcome flag")]
+    fn finish(&mut self, status: &str, is_error: bool) -> ToolOutcome {
+        let bytes = self.bytes.make_contiguous();
+        let mut start = bytes.len().saturating_sub(self.cap);
+        let truncated = start != 0;
+        for at in start.saturating_sub(3)..start {
+            let valid = bytes[at..(at + 4).min(bytes.len())]
+                .utf8_chunks()
+                .next()
+                .map_or("", |chunk| chunk.valid());
+            if let Some(c) = valid.chars().next()
+                && at + c.len_utf8() > start
+            {
+                start = at + c.len_utf8();
+                break;
+            }
+        }
+        let mut output = String::from_utf8_lossy(&bytes[start..]).into_owned();
+        if !output.is_empty() && !output.ends_with('\n') {
+            output.push('\n');
+        }
+        output.push_str(status);
+        output.push('\n');
+        ToolOutcome {
+            output: output.into(),
+            is_error,
+            truncated,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{RawJson, Tail, command};
+
+    #[test]
+    fn command_needs_a_program_and_string_arguments() {
+        for bad in [
+            "null",
+            "{}",
+            r#"{"argv":[]}"#,
+            r#"{"argv":[""]}"#,
+            r#"{"argv":["x",0]}"#,
+            r#"{"argv":["x\u0000"]}"#,
+            r#"{"argv":["x"],"cwd":"."}"#,
+            r#"{"argv":["x"],"argv":["y"]}"#,
+        ] {
+            assert!(command(&RawJson::from_static(bad)).is_none(), "{bad}");
+        }
+        assert!(
+            command(&RawJson::from_static(
+                r#"{"\u0061rgv":["x","", "\ud83d\ude00"]}"#
+            ))
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn tail_preserves_invalid_bytes_for_lossy_decoding() {
+        let mut tail = Tail::new(4);
+        tail.push(&[b'x', 0x80, b'a', b'b', b'c']);
+        let result = tail.finish("exit", false);
+        assert_eq!(result.output.as_str(), "�abc\nexit\n");
+        assert!(result.truncated);
+    }
+
+    #[test]
+    fn tail_discards_a_code_point_cut_across_chunks() {
+        let mut tail = Tail::new(4);
+        tail.push(&[b'x', 0xf0, 0x9f]);
+        tail.push(&[0x98, 0x80, b'!', b'\n']);
+        let result = tail.finish("exit", false);
+        assert_eq!(result.output.as_str(), "!\nexit\n");
+        assert!(result.truncated);
     }
 }
