@@ -685,6 +685,8 @@ mod tests {
             Some("é😀\n")
         );
         assert!(v.get("missing").is_none());
+        assert!(Value::parse("null").and_then(Value::non_null).is_none());
+        assert!(v.get("n").and_then(Value::non_null).is_some());
         assert!(v.at(&["n", "x"]).is_none());
         assert!(v.get("n").and_then(Value::str).is_none());
         assert!(v.get("a").and_then(Value::uint).is_none());

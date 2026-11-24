@@ -2,8 +2,8 @@
 
 use std::{
     collections::BinaryHeap,
-    ffi::OsString,
-    fs::{self, File, Metadata, OpenOptions},
+    ffi::{OsStr, OsString},
+    fs::File,
     future::Future,
     io::{self, Read, Write},
     path::{Component, Path, PathBuf},
@@ -11,6 +11,15 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
     task::{Context, Poll, ready},
 };
+
+#[cfg(unix)]
+mod unix;
+#[cfg(windows)]
+mod windows;
+#[cfg(unix)]
+use unix::Dir;
+#[cfg(windows)]
+use windows::Dir;
 
 use crate::{
     Stream,
@@ -117,12 +126,8 @@ impl Operation {
         };
         let cap = cx.output_cap.get();
         let result = match self {
-            Self::Read => {
-                anchored(&cx.workdir, Path::new(&*path)).and_then(|path| read(&path, cap))
-            }
-            Self::List => {
-                anchored(&cx.workdir, Path::new(&*path)).and_then(|path| list(&path, cap))
-            }
+            Self::Read => read(&cx.workdir, Path::new(&*path), cap),
+            Self::List => list(&cx.workdir, Path::new(&*path), cap),
             Self::Write => {
                 let Some(content) = content else {
                     return ToolOutcome::error("expected a content string");
@@ -131,7 +136,12 @@ impl Operation {
                     .map(|()| outcome(String::new(), false))
             }
         };
-        result.unwrap_or_else(|err| ToolOutcome::error(format!("{path:?}: {err}")))
+        result.unwrap_or_else(|err| {
+            // The path comes from the model: the message is cut to the cap like any output.
+            let mut message = format!("{path:?}: {err}");
+            message.truncate(message.floor_char_boundary(cap));
+            ToolOutcome::error(message)
+        })
     }
 }
 
@@ -224,30 +234,28 @@ fn ordinary_name(name: &[u8]) -> bool {
     true
 }
 
-fn checked_metadata(path: &Path) -> io::Result<Metadata> {
-    let meta = fs::symlink_metadata(path)?;
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
-        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return Err(denied("reparse points are refused"));
-        }
-    }
-    if meta.is_symlink() {
-        return Err(denied("symlinks are refused"));
-    }
-    Ok(meta)
+/// What a walk does with a directory that is not there.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Missing {
+    /// Fail.
+    Refuse,
+    /// Make it.
+    Create,
 }
 
-fn anchored(workdir: &Path, rel: &Path) -> io::Result<PathBuf> {
-    let rel = lexical(rel)?;
-    let mut path = workdir.to_path_buf();
-    for name in &rel {
-        path.push(name);
-        checked_metadata(&path)?;
-    }
-    Ok(path)
+/// The directory that holds the last name of `names`, walked one name at a time without
+/// following links.
+fn walk(workdir: &Path, names: &[&OsStr], missing: Missing) -> io::Result<Dir> {
+    names
+        .iter()
+        .try_fold(Dir::root(workdir)?, |dir, name| dir.child(name, missing))
+}
+
+/// `rel` split into the directories to walk and the name inside the last of them.
+fn split(rel: &Path) -> io::Result<(Vec<&OsStr>, &OsStr)> {
+    let mut names: Vec<&OsStr> = rel.iter().collect();
+    let name = names.pop().ok_or_else(|| denied("expected a file name"))?;
+    Ok((names, name))
 }
 
 #[expect(clippy::fn_params_excessive_bools, reason = "mirrors the outcome flag")]
@@ -259,13 +267,16 @@ fn outcome(output: String, truncated: bool) -> ToolOutcome {
     }
 }
 
-fn read(path: &Path, cap: usize) -> io::Result<ToolOutcome> {
-    if !fs::metadata(path)?.is_file() {
+fn read(workdir: &Path, rel: &Path, cap: usize) -> io::Result<ToolOutcome> {
+    let rel = lexical(rel)?;
+    let (names, name) = split(&rel)?;
+    let mut file = walk(workdir, &names, Missing::Refuse)?.open(name)?;
+    if !file.metadata()?.is_file() {
         return Err(denied("expected a regular file"));
     }
     let mut bytes = Vec::new();
     // A few bytes of lookahead distinguish an incomplete code point from malformed UTF-8.
-    File::open(path)?
+    (&mut file)
         .take(cap.saturating_add(3) as u64)
         .read_to_end(&mut bytes)?;
     let truncated = bytes.len() > cap;
@@ -287,18 +298,18 @@ fn invalid_utf8() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "file is not UTF-8")
 }
 
-fn list(path: &Path, cap: usize) -> io::Result<ToolOutcome> {
+fn list(workdir: &Path, rel: &Path, cap: usize) -> io::Result<ToolOutcome> {
+    let rel = lexical(rel)?;
+    let names: Vec<&OsStr> = rel.iter().collect();
     let mut entries = BinaryHeap::<(OsString, bool)>::new();
     let mut omitted = None;
     let mut size = 0;
-    for entry in fs::read_dir(path)? {
+    for entry in walk(workdir, &names, Missing::Refuse)?.entries()? {
         let entry = entry?;
-        let name = entry.file_name();
-        if omitted.as_ref().is_some_and(|first| &name >= first) {
+        if omitted.as_ref().is_some_and(|first| &entry.0 >= first) {
             continue;
         }
         let mut remaining = cap - size;
-        let entry = (name, entry.file_type()?.is_dir());
         let width = entry_width(&entry);
         entries.push(entry);
         // Retain only the smallest names that fit, even when read_dir arrives unsorted.
@@ -327,45 +338,43 @@ fn entry_width((name, is_dir): &(OsString, bool)) -> usize {
 
 fn write(workdir: &Path, rel: &Path, content: &str) -> io::Result<()> {
     let rel = lexical(rel)?;
-    let name = rel
-        .file_name()
-        .ok_or_else(|| denied("expected a file name"))?;
-    let mut parent = workdir.to_path_buf();
-    for component in rel.parent().into_iter().flat_map(Path::iter) {
-        parent.push(component);
-        match fs::create_dir(&parent) {
-            Ok(()) => {}
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(err) => return Err(err),
+    let (names, name) = split(&rel)?;
+    let dir = walk(workdir, &names, Missing::Create)?;
+    // The destination's permissions carry over to its replacement.
+    let permissions = match dir.open(name) {
+        Ok(existing) => {
+            let meta = existing.metadata()?;
+            if !meta.is_file() {
+                return Err(denied("expected a regular file"));
+            }
+            Some(meta.permissions())
         }
-        if !checked_metadata(&parent)?.is_dir() {
-            return Err(denied("parent must be a directory"));
-        }
-    }
-    let path = parent.join(name);
-    match checked_metadata(&path) {
-        Ok(meta) if !meta.is_file() => return Err(denied("expected a regular file")),
-        Ok(_) => {}
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
         Err(err) => return Err(err),
+    };
+    let (mut file, temp) = Temporary::create(&dir, name)?;
+    file.write_all(content.as_bytes())?;
+    if let Some(permissions) = permissions {
+        file.set_permissions(permissions)?;
     }
-    let (mut file, temp) = Temporary::create(&parent, name)?;
-    let written = file.write_all(content.as_bytes());
     drop(file);
-    written?;
-    temp.replace(&path)
+    temp.replace(name)
 }
 
-struct Temporary(PathBuf);
+/// A file being staged in a directory: removed again unless it was renamed into place.
+struct Temporary<'a> {
+    dir: &'a Dir,
+    name: OsString,
+}
 
-impl Temporary {
-    fn replace(mut self, destination: &Path) -> io::Result<()> {
-        fs::rename(&self.0, destination)?;
-        self.0.clear();
+impl Temporary<'_> {
+    fn replace(mut self, destination: &OsStr) -> io::Result<()> {
+        self.dir.rename(&self.name, destination)?;
+        self.name.clear();
         Ok(())
     }
 
-    fn create(parent: &Path, destination: &std::ffi::OsStr) -> io::Result<(File, Self)> {
+    fn create<'a>(dir: &'a Dir, destination: &OsStr) -> io::Result<(File, Temporary<'a>)> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         loop {
             let id = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -376,9 +385,9 @@ impl Temporary {
             {
                 continue;
             }
-            let path = parent.join(name);
-            match OpenOptions::new().write(true).create_new(true).open(&path) {
-                Ok(file) => return Ok((file, Self(path))),
+            let name = OsString::from(name);
+            match dir.create(&name) {
+                Ok(file) => return Ok((file, Temporary { dir, name })),
                 Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(err) => return Err(err),
             }
@@ -386,17 +395,17 @@ impl Temporary {
     }
 }
 
-impl Drop for Temporary {
+impl Drop for Temporary<'_> {
     fn drop(&mut self) {
-        if !self.0.as_os_str().is_empty() {
-            let _ = fs::remove_file(&self.0);
+        if !self.name.is_empty() {
+            let _ = self.dir.remove(&self.name);
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Path, Temporary, lexical};
+    use super::{Dir, Missing, OsStr, Path, Temporary, lexical, walk};
 
     #[test]
     fn lexical_walk_rejects_escapes_before_any_io() {
@@ -433,20 +442,105 @@ mod tests {
 
     #[test]
     fn failed_rename_removes_staging_and_preserves_destination() {
-        use std::{env, ffi::OsStr, fs, io::Write};
+        use std::{env, fs, io::Write};
 
         let parent = env::temp_dir();
-        let (mut file, staged) = Temporary::create(&parent, OsStr::new("")).unwrap();
-        let staged_path = staged.0.clone();
+        let dir = Dir::root(&parent).unwrap();
+        let (mut file, staged) = Temporary::create(&dir, OsStr::new("")).unwrap();
+        let staged_path = parent.join(&staged.name);
         let destination = staged_path.with_extension("dir");
         fs::create_dir(&destination).unwrap();
         file.write_all(b"replacement").unwrap();
         drop(file);
-        let result = staged.replace(&destination);
+        let result = staged.replace(destination.file_name().unwrap());
         let preserved = destination.is_dir();
         fs::remove_dir(&destination).unwrap();
         assert!(result.is_err());
         assert!(preserved);
         assert!(!staged_path.exists());
+    }
+
+    /// The walk's directory is the one that was opened, whatever its path becomes.
+    #[cfg(unix)]
+    #[test]
+    fn a_walked_directory_stays_put_when_its_path_is_swapped_for_a_link() {
+        use std::{fs, os::unix::fs::symlink};
+
+        let base = std::env::temp_dir().join(format!("harness-walk-{}", std::process::id()));
+        let (inside, outside) = (base.join("inside"), base.join("outside"));
+        fs::create_dir_all(inside.join("dir")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(inside.join("dir/file"), "inside").unwrap();
+        fs::write(outside.join("file"), "outside").unwrap();
+        let dir = walk(&inside, &[OsStr::new("dir")], Missing::Refuse).unwrap();
+        // The directory is replaced by a link to another while the walk holds it.
+        fs::rename(inside.join("dir"), inside.join("moved")).unwrap();
+        symlink(&outside, inside.join("dir")).unwrap();
+        let mut text = String::new();
+        std::io::Read::read_to_string(&mut dir.open(OsStr::new("file")).unwrap(), &mut text)
+            .unwrap();
+        assert_eq!(text, "inside");
+        // A walk begun now meets the link and refuses it.
+        assert!(walk(&inside, &[OsStr::new("dir")], Missing::Refuse).is_err());
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// A replaced file keeps the permissions of the one it replaces.
+    #[cfg(unix)]
+    #[test]
+    fn write_keeps_the_destination_permissions() {
+        use std::{
+            fs,
+            os::unix::fs::{MetadataExt, PermissionsExt},
+        };
+
+        let base = std::env::temp_dir().join(format!("harness-mode-{}", std::process::id()));
+        fs::create_dir_all(&base).unwrap();
+        let script = base.join("build.sh");
+        fs::write(&script, "old").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        super::write(&base, Path::new("build.sh"), "new").unwrap();
+        assert_eq!(fs::read_to_string(&script).unwrap(), "new");
+        assert_eq!(fs::metadata(&script).unwrap().mode() & 0o777, 0o755);
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// A junction is met and refused like a symlink.
+    #[cfg(windows)]
+    #[test]
+    fn a_junction_is_refused() {
+        use std::{fs, process::Command};
+
+        let base = std::env::temp_dir().join(format!("harness-junction-{}", std::process::id()));
+        let (inside, outside) = (base.join("inside"), base.join("outside"));
+        fs::create_dir_all(&inside).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let made = Command::new("cmd")
+            .arg("/C")
+            .arg("mklink")
+            .arg("/J")
+            .arg(inside.join("link"))
+            .arg(&outside)
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+        assert!(walk(&inside, &[OsStr::new("link")], Missing::Refuse).is_err());
+        fs::remove_dir(inside.join("link")).unwrap();
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// A pinned directory cannot be renamed away under the walk.
+    #[cfg(windows)]
+    #[test]
+    fn a_walked_directory_cannot_be_renamed_away() {
+        use std::fs;
+
+        let base = std::env::temp_dir().join(format!("harness-walk-{}", std::process::id()));
+        fs::create_dir_all(base.join("dir")).unwrap();
+        let dir = walk(&base, &[OsStr::new("dir")], Missing::Refuse).unwrap();
+        assert!(fs::rename(base.join("dir"), base.join("moved")).is_err());
+        drop(dir);
+        fs::rename(base.join("dir"), base.join("moved")).unwrap();
+        fs::remove_dir_all(&base).unwrap();
     }
 }
