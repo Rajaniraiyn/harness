@@ -878,6 +878,26 @@ mod loopback {
         }
 
         #[test]
+        fn the_approval_shows_the_end_of_a_long_input() {
+            let argv = ["echo".to_owned(), format!("{}TAILMARK", "x".repeat(300))];
+            let model = Model::new(vec![
+                Reply::Sse(openai_call(
+                    "call_l",
+                    "shell",
+                    &serde_json::json!({ "argv": argv }),
+                )),
+                Reply::Sse(openai_answer("finished\n")),
+            ]);
+            let mut session = Session::open(&model, &workdir("pty-long"));
+            session.send(b"go\r");
+            session.expect("TAILMARK");
+            session.send(b"n");
+            session.expect("finished");
+            session.exit();
+            drop(model.requests());
+        }
+
+        #[test]
         fn esc_cancels_the_stream_and_drops_the_connection() {
             let first = chunk(
                 &serde_json::json!({"role": "assistant", "content": "partial"}),

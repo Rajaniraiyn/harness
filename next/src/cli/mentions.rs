@@ -8,7 +8,7 @@
 use std::{
     future::Future,
     num::NonZeroUsize,
-    path::{Path, PathBuf},
+    path::{self, Path, PathBuf},
     pin::Pin,
     task::{Context, Poll},
 };
@@ -28,6 +28,9 @@ const LIMIT: NonZeroUsize = NonZeroUsize::new(50).expect("50 is not zero");
 struct Loaded {
     repo: Repo,
     files: Files,
+    /// The working directory below the work tree root, `/`-separated with a trailing `/`:
+    /// the listing names paths from the root, the tools resolve them from the directory.
+    prefix: Box<str>,
 }
 
 /// The menu on screen: the query it answers and, by item id, the paths it offers.
@@ -58,7 +61,18 @@ fn load(repo: Option<Repo>, cwd: &Path) -> Option<Loaded> {
         None => Repo::discover(cwd).ok()??,
     };
     let files = repo.load().ok()?;
-    Some(Loaded { repo, files })
+    let below = path::absolute(cwd).ok()?;
+    let prefix = below
+        .strip_prefix(repo.work_tree())
+        .ok()?
+        .components()
+        .map(|part| format!("{}/", part.as_os_str().to_string_lossy()))
+        .collect();
+    Some(Loaded {
+        repo,
+        files,
+        prefix,
+    })
 }
 
 impl Mentions {
@@ -106,8 +120,15 @@ impl Mentions {
             let cwd = self.cwd.clone();
             self.job = rt::work(Qos::Background, move || load(Some(repo), &cwd)).ok();
         }
-        let loaded = self.loaded.as_ref()?;
-        let (items, paths) = items(&loaded.files, &mut self.scratch, &query.text);
+        let Some(loaded) = &self.loaded else {
+            // Recorded all the same: the load that lands answers it, and Esc closes it.
+            self.open = Some(Open {
+                query,
+                paths: Vec::new(),
+            });
+            return None;
+        };
+        let (items, paths) = items(loaded, &mut self.scratch, &query.text);
         let rev = query.rev;
         self.open = Some(Open { query, paths });
         Some((rev, items))
@@ -146,15 +167,24 @@ fn file_name(path: &str) -> &str {
 }
 
 /// The menu for `text`: items whose ids index the paths beside them.
-fn items(files: &Files, scratch: &mut Scratch, text: &str) -> (Vec<MenuItem>, Vec<Box<str>>) {
-    files
+///
+/// Only what lies below the working directory is offered, named from it: those are the paths
+/// the tools take.
+fn items(loaded: &Loaded, scratch: &mut Scratch, text: &str) -> (Vec<MenuItem>, Vec<Box<str>>) {
+    let below = loaded.prefix.chars().count();
+    loaded
+        .files
         .search(text, LIMIT, scratch)
+        .filter(|hit| {
+            hit.entry.path.len() > loaded.prefix.len()
+                && hit.entry.path.starts_with(&*loaded.prefix)
+        })
         .enumerate()
         .map(|(id, hit)| {
-            let path = hit.entry.path;
+            let path = &hit.entry.path[loaded.prefix.len()..];
             let (folder, name) = path.split_at(path.len() - file_name(path).len());
             // The hit's marks index the whole path; the label is its last part.
-            let skip = u32::try_from(folder.chars().count()).unwrap_or(u32::MAX);
+            let skip = u32::try_from(below + folder.chars().count()).unwrap_or(u32::MAX);
             let item = MenuItem {
                 id: id as u64,
                 label: name.into(),
@@ -309,7 +339,30 @@ mod tests {
     fn no_listing_no_menu() {
         let mut mentions = Mentions::bare(PathBuf::new());
         assert!(mentions.query(query(Revision::zero(), "x")).is_none());
-        assert!(!mentions.is_open(), "nothing to attach to");
+        assert!(
+            mentions.is_open(),
+            "recorded: the load that lands answers it"
+        );
+        mentions.close();
+        assert!(!mentions.is_open());
+    }
+
+    #[test]
+    fn paths_are_named_from_the_working_directory() {
+        let tree = Tree::new(&["docs/x.md", "main.rs", "src/main.rs", "src/util/mod.rs"]);
+        let mut mentions = Mentions {
+            loaded: load(None, &tree.0.join("src")),
+            ..Mentions::bare(tree.0.join("src"))
+        };
+        let (_, items) = mentions.query(query(Revision::zero(), "m")).unwrap();
+        let labels: Vec<_> = items.iter().map(|i| (&*i.label, &*i.detail)).collect();
+        assert_eq!(labels, [("main.rs", ""), ("mod.rs", "util/")]);
+        assert_eq!(&*mentions.accept(1).unwrap().value, "util/mod.rs");
+        let (_, outside) = mentions.query(query(Revision::zero(), "x.md")).unwrap();
+        assert!(
+            outside.is_empty(),
+            "the tools cannot reach above the directory"
+        );
     }
 
     #[test]

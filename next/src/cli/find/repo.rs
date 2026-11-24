@@ -87,7 +87,6 @@ impl Repo {
     }
 
     /// The work tree root.
-    #[cfg(test)]
     pub(crate) fn work_tree(&self) -> &Path {
         &self.work_tree
     }
