@@ -1649,7 +1649,11 @@ impl Conn {
         if self.peer.min_ack_delay_us.is_none() {
             return;
         }
-        let wanted = AckFrequency::wanted(self.cwnd / self.mtu as u64);
+        let mut wanted = AckFrequency::wanted(self.cwnd / self.mtu as u64);
+        if self.cwnd < self.ssthresh {
+            // HyStart++ needs eight RTT samples per round and caps growth per ACK.
+            wanted = wanted.min(7);
+        }
         if wanted != self.ack_freq.threshold {
             self.ack_freq.threshold = wanted;
             self.ack_freq.pending = true;
@@ -3508,6 +3512,7 @@ pub(super) mod tests {
             c.cwnd = 100 * c.mtu as u64;
             c.tune_ack_frequency();
             assert_eq!(c.ack_freq.pending, takes, "requested only if supported");
+            assert!(c.ack_freq.threshold <= 7, "slow start needs frequent ACKs");
             send_data(&mut c, 100);
             let carried = |c: &Conn| {
                 c.spaces[2]
@@ -3530,6 +3535,9 @@ pub(super) mod tests {
                     .collect();
                 c.requeue(Level::App, &frames);
                 assert!(c.ack_freq.pending, "lost: sent again");
+                c.ssthresh = c.cwnd;
+                c.tune_ack_frequency();
+                assert!(c.ack_freq.threshold > 7, "congestion avoidance");
             }
         }
     }
