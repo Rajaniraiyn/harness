@@ -313,7 +313,7 @@ impl Chat {
                 self.put(
                     sink,
                     Kind::Dim,
-                    &format!("{} {}\n", call.name, brief(call.input.as_str())),
+                    &format!("{} {}\n", call.name, shown(call.input.as_str())),
                 )?;
                 if self.mode == Mode::Ask {
                     self.approvals.push_back(call);
@@ -407,9 +407,48 @@ pub(crate) fn brief(text: &str) -> String {
     }
 }
 
+/// The whole of a tool call's input, for the line the user approves it by: control characters
+/// escaped, so the model cannot repaint the screen or hide text behind a line break, and cut
+/// at 4 KiB with the size of the rest.
+pub(crate) fn shown(text: &str) -> String {
+    use std::fmt::Write as _;
+
+    const MAX: usize = 4096;
+    let cut = text.floor_char_boundary(MAX);
+    let mut out = String::with_capacity(cut);
+    for c in text[..cut].chars() {
+        if c.is_control() {
+            out.extend(c.escape_debug());
+        } else {
+            out.push(c);
+        }
+    }
+    if cut < text.len() {
+        let _ = write!(out, "... ({} more bytes)", text.len() - cut);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_approval_shows_the_whole_input_escaped() {
+        assert_eq!(shown("{\"argv\":[\"ls\"]}"), "{\"argv\":[\"ls\"]}");
+        assert_eq!(
+            shown("{\n \"a\":\"\u{1b}[2J\"\n}"),
+            "{\\n \"a\":\"\\u{1b}[2J\"\\n}"
+        );
+        let long = format!("{}TAIL", "x".repeat(5000));
+        let text = shown(&long);
+        assert!(text.ends_with("... (908 more bytes)"), "{text}");
+        assert_eq!(text.len(), 4096 + "... (908 more bytes)".len());
+        assert!(
+            shown(&"\u{e9}".repeat(3000)).contains("more bytes"),
+            "cuts on a character"
+        );
+    }
 
     #[test]
     fn a_call_is_shown_as_one_short_line() {

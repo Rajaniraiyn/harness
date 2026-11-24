@@ -16,7 +16,7 @@ use harness::{Stream, agent::Decision, rt};
 
 use crate::cli::{
     args,
-    chat::{Chat, Mode, Sink, brief},
+    chat::{Chat, Mode, Sink, brief, shown},
     mentions::{Mentions, Menu},
     term::{
         edit::{Editor, Event, Frame, Key, KeyCode, Mods, Outcome, Style},
@@ -177,7 +177,11 @@ impl Session {
         let cols = NonZeroU16::new(self.term.size().0).unwrap_or(NonZeroU16::MIN);
         self.editor.render(cols, &mut self.frame);
         if let Some(call) = self.chat.awaiting() {
-            let question = format!("allow {} {}? [y/n]", call.name, brief(call.input.as_str()));
+            let question = format!(
+                "allow {} {}? [y/n]",
+                call.name,
+                brief(&shown(call.input.as_str()))
+            );
             self.frame.push_row().push(&question, Style::DIM);
         }
         self.term.draw(&self.frame);
