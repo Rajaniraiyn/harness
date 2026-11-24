@@ -1,4 +1,5 @@
 //! Apple: GCD sources, timer sources and `dispatch_async_f` (U3, on the Mac machine).
+#![expect(clippy::todo, reason = "U3 runs on the Mac machine")]
 
 use std::{io, os::fd::RawFd, time::Instant};
 
@@ -13,7 +14,7 @@ pub(crate) struct WaitReg;
 impl WaitReg {
     #[expect(
         clippy::needless_pass_by_value,
-        reason = "Phase 0 stub; its unit consumes the arguments"
+        reason = "U3 consumes the arguments"
     )]
     pub(crate) fn new(
         fd: RawFd,
@@ -35,7 +36,7 @@ pub(crate) struct TimerReg;
 impl TimerReg {
     #[expect(
         clippy::needless_pass_by_value,
-        reason = "Phase 0 stub; its unit consumes the arguments"
+        reason = "U3 consumes the arguments"
     )]
     pub(crate) fn new(qos: Qos, callback: Callback) -> io::Result<Self> {
         todo!("U3: DISPATCH_SOURCE_TYPE_TIMER")
@@ -52,7 +53,7 @@ impl TimerReg {
 
 #[expect(
     clippy::needless_pass_by_value,
-    reason = "Phase 0 stub; its unit consumes the arguments"
+    reason = "U3 consumes the arguments"
 )]
 pub(crate) fn submit(qos: Qos, job: Job) -> io::Result<()> {
     todo!("U3: dispatch_async_f on the QoS global queue")

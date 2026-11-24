@@ -130,6 +130,7 @@ impl Process {
     }
 
     #[cfg(target_vendor = "apple")]
+    #[expect(clippy::todo, reason = "U3 runs on the Mac machine")]
     fn watch_exit(_: &Self, _: &Arc<Exit>) -> io::Result<()> {
         todo!("U3: DISPATCH_SOURCE_TYPE_PROC")
     }

@@ -21,7 +21,7 @@
     target_vendor = "apple",
     expect(
         unused_variables,
-        reason = "Phase 0: the Apple §C stubs (U3) fill their bodies"
+        reason = "the Apple stubs: U3 runs on the Mac machine"
     )
 )]
 

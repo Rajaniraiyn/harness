@@ -54,9 +54,9 @@ wildcard_imports = "warn"
 dbg_macro = "warn"
 print_stdout = "warn"
 print_stderr = "warn"
-# Phase 0 only: §C stubs have `todo!()` bodies until their work unit lands
-# (SPEC §10.2). Flipped back to "warn" before cutover; G9 counts what is left.
-todo = "allow"
+# The only `todo!()`s left are the Apple units the Mac machine owns (U3, U8), each under its
+# own `#[expect(clippy::todo)]`.
+todo = "warn"
 # FFI / OS sizes: handle, length and flag casts are reviewed at the call site.
 cast_possible_truncation = "allow"
 cast_possible_wrap = "allow"
