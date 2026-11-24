@@ -7,10 +7,11 @@
 #![cfg(all(feature = "anthropic", feature = "openai"))]
 
 use std::{
+    collections::VecDeque,
     pin::Pin,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     task::{Context, Poll},
 };
@@ -24,7 +25,8 @@ use harness::{
         anthropic::Anthropic, openai::OpenAi,
     },
     net::{
-        Bytes, Client, Config, Headers, Kind, Method, Request, Status,
+        Body, BoxFuture, Bytes, Client, Config, Headers, Kind, Method, Request, Response, Status,
+        Transport, Version,
         testing::{MockTransport, Reply, Seen},
     },
     next,
@@ -646,6 +648,180 @@ fn keyless_servers_get_no_authorization() {
         "http://localhost:8080/v1/chat/completions"
     );
     assert!(seen.headers.iter().all(|(name, _)| name != "authorization"));
+}
+
+// ---- what the server says, and where the request goes ---------------------------------------
+
+#[test]
+fn a_key_the_server_echoes_never_reaches_an_error() {
+    let mock = MockTransport::new();
+    let echo = |wrap: &str| wrap.replace("KEY", KEY);
+    let anthropic = anthropic(&mock);
+    let openai = openai(&mock);
+    for provider in [&anthropic as &dyn Provider, &openai] {
+        mock.push(failure(
+            401,
+            Box::leak(echo(r#"{"error":{"message":"bad key KEY, try again"}}"#).into_boxed_str()),
+        ));
+        // In an event the key is also cut by the chunking and sits where the budget would cut.
+        let event =
+            echo(r#"data: {"type":"error","error":{"type":"api_error","message":"KEY rejected"}}"#);
+        mock.push(sse(
+            &format!(
+                "{event}
+
+"
+            ),
+            &[7],
+        ));
+        mock.push(sse(
+            &format!(
+                "{event}
+
+"
+            )
+            .replace("api_error", "overloaded_error"),
+            &[1],
+        ));
+        for _ in 0..3 {
+            let items = run(provider, &ask());
+            let [Err(Error::Api { message, .. })] = &items[..] else {
+                panic!("not one api error: {items:?}");
+            };
+            assert!(!message.contains(KEY), "{message}");
+            assert!(message.contains("<redacted>"), "{message}");
+            assert!(!format!("{items:?}").contains(KEY));
+        }
+    }
+}
+
+#[test]
+fn a_query_on_the_base_stays_a_query() {
+    let mock = MockTransport::new();
+    mock.push(sse(fixture!("anthropic_text.sse"), &[usize::MAX]));
+    mock.push(sse(fixture!("openai_no_usage.sse"), &[usize::MAX]));
+    let base = "https://gw.test/v1/?tenant=blue&x=1";
+    let anthropic = Anthropic::new(
+        client(&mock),
+        base.parse().expect("url"),
+        Credentials::fixed(Secret::new(KEY)),
+        "m",
+    );
+    let openai = OpenAi::new(client(&mock), base.parse().expect("url"), None, "m");
+    ok(run(&anthropic, &ask()));
+    ok(run(&openai, &ask()));
+    let urls: Vec<_> = mock.requests().iter().map(|s| s.url.to_string()).collect();
+    assert_eq!(
+        urls,
+        [
+            "https://gw.test/v1/messages?tenant=blue&x=1",
+            "https://gw.test/v1/chat/completions?tenant=blue&x=1"
+        ]
+    );
+}
+
+#[test]
+fn an_oversized_error_body_is_cut_to_the_budget() {
+    let mock = MockTransport::new();
+    mock.push(Reply::new(500).chunk(Bytes::from(format!(
+        r#"{{"error":{{"message":"{}"}}}}"#,
+        "x".repeat(4 << 20)
+    ))));
+    let items = run(&openai(&mock), &ask());
+    let [
+        Err(Error::Api {
+            kind: ApiKind::Server,
+            message,
+            ..
+        }),
+    ] = &items[..]
+    else {
+        panic!("{items:?}");
+    };
+    assert!(message.len() <= 512);
+}
+
+/// A transport that answers with one event stream and notes whether its body was read to the end.
+struct Probe {
+    body: &'static str,
+    ended: Arc<AtomicBool>,
+}
+
+struct Pieces {
+    pieces: VecDeque<Bytes>,
+    ended: Arc<AtomicBool>,
+}
+
+impl Stream for Pieces {
+    type Item = Result<Bytes, harness::net::Error>;
+
+    fn poll_next(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let next = self.pieces.pop_front();
+        if next.is_none() {
+            self.ended.store(true, Ordering::SeqCst);
+        }
+        Poll::Ready(next.map(Ok))
+    }
+}
+
+impl Transport for Probe {
+    fn send(&self, request: Request) -> BoxFuture<'static, Result<Response, harness::net::Error>> {
+        // The event stream in one piece, then a trailing comment in another, then the end.
+        let pieces = VecDeque::from([
+            Bytes::from_static(self.body.as_bytes()),
+            Bytes::from_static(
+                b": end of stream
+
+",
+            ),
+        ]);
+        let ended = Arc::clone(&self.ended);
+        Box::pin(async move {
+            let mut headers = Headers::new();
+            headers.insert("content-type", "text/event-stream")?;
+            Ok(Response {
+                status: Status::try_from(200)?,
+                version: Version::Http1,
+                url: request.url,
+                headers,
+                body: Body::from_stream(Pieces { pieces, ended }, None),
+            })
+        })
+    }
+}
+
+#[test]
+fn the_body_is_read_to_its_end_after_the_stop_so_the_connection_can_pool() {
+    for (provider, body) in [
+        (true, fixture!("anthropic_text.sse")),
+        (false, fixture!("openai_text.sse")),
+    ] {
+        let ended = Arc::new(AtomicBool::new(false));
+        let client = Client::with_transport(
+            Config::default(),
+            Probe {
+                body,
+                ended: Arc::clone(&ended),
+            },
+        );
+        let url = "https://api.test/v1".parse().expect("url");
+        let provider: Box<dyn Provider> = if provider {
+            Box::new(Anthropic::new(
+                client,
+                url,
+                Credentials::fixed(Secret::new(KEY)),
+                "m",
+            ))
+        } else {
+            Box::new(OpenAi::new(client, url, None, "m"))
+        };
+        let items = run(&*provider, &ask());
+        assert!(matches!(items.last(), Some(Ok(Delta::Stop { .. }))));
+        assert!(
+            ended.load(Ordering::SeqCst),
+            "the stop came before the body was drained"
+        );
+    }
 }
 
 // ---- credentials ----------------------------------------------------------------------------
