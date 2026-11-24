@@ -152,12 +152,6 @@ pub(crate) enum Event {
 pub(crate) struct Revision(u64);
 
 impl Revision {
-    /// The counter value.
-    #[must_use]
-    pub(crate) const fn get(self) -> u64 {
-        self.0
-    }
-
     pub(crate) const fn zero() -> Revision {
         Revision(0)
     }

@@ -23,6 +23,7 @@ pub(super) struct History {
 
 impl History {
     /// The entries, oldest first.
+    #[cfg(test)]
     pub(super) fn iter(&self) -> impl DoubleEndedIterator<Item = &str> {
         self.entries.iter().map(String::as_str)
     }

@@ -9,7 +9,6 @@
 use std::{
     collections::VecDeque,
     fmt,
-    future::{Future, poll_fn},
     io::{self, IsTerminal},
     panic,
     pin::Pin,
@@ -124,6 +123,26 @@ impl Term {
         self.painter.print(text);
     }
 
+    /// [`print`](Term::print) dimmed: a tool's output and the model's reasoning.
+    pub(crate) fn print_dim(&mut self, text: &str) {
+        self.painter.print_dim(text);
+    }
+
+    /// The next frames drawn are prompts (OSC 133 `A`/`B`), until [`mark_command`](Term::mark_command).
+    pub(crate) fn mark_prompt(&mut self) {
+        self.painter.mark_prompt();
+    }
+
+    /// OSC 133 `C`: the draft was submitted and the output of its command starts here.
+    pub(crate) fn mark_command(&mut self) {
+        self.painter.mark_command();
+    }
+
+    /// OSC 133 `D`: the command ended with `status`.
+    pub(crate) fn mark_end(&mut self, status: i32) {
+        self.painter.mark_end(Some(status));
+    }
+
     /// Stages the live frame at the bottom of the output.
     ///
     /// The previously painted frame is replaced; the cursor ends at [`Frame::cursor`].
@@ -140,15 +159,6 @@ impl Term {
         let result = ready!(self.sys.poll_write(cx, self.painter.staged()));
         self.painter.staged().shrink_to(1 << 14);
         Poll::Ready(result)
-    }
-
-    /// A future that completes when [`poll_flush`](Term::poll_flush) does.
-    ///
-    /// # Errors
-    ///
-    /// The future resolves to the OS error of the write.
-    pub(crate) fn flush(&mut self) -> impl Future<Output = io::Result<()>> + '_ {
-        poll_fn(|cx| self.poll_flush(cx))
     }
 }
 
