@@ -182,8 +182,9 @@ fn many(args: &bench::Args) {
         let fd = driver.fd().try_clone_to_owned().expect("epoll fd");
 
         let _enter = pool.enter();
-        let fd = tokio::io::unix::AsyncFd::new(fd).expect("register epoll");
-        let task = pool.spawn(async move {
+        // SAFETY: the duplicated epoll descriptor is owned by the `AsyncFd` and never closed elsewhere.
+        let fd = unsafe { tokio::io::unix::AsyncFd::register(fd) }.expect("register epoll");
+        pool.spawn(async move {
             loop {
                 let mut ready = fd.readable().await.expect("epoll readable");
                 if driver.dispatch(std::num::NonZeroU32::new(128).expect("budget")) < 128 {
@@ -191,8 +192,7 @@ fn many(args: &bench::Args) {
                 }
                 tokio::task::yield_now().await;
             }
-        });
-        task
+        })
     };
     pool.block_on(async {
         let agent = build_agent(args, "");

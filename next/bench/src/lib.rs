@@ -713,6 +713,10 @@ pub mod sys {
             tv(r.ru_utime) + tv(r.ru_stime)
         }
 
+        #[expect(
+            clippy::unnecessary_wraps,
+            reason = "the shared signature lets other platforms return None"
+        )]
         pub(super) fn cswitches() -> Option<u64> {
             let r = rusage();
             Some((r.ru_nvcsw + r.ru_nivcsw) as u64)
@@ -739,6 +743,10 @@ pub mod sys {
 
         /// Anonymous resident pages (heap, stacks): RSS minus file-backed / shared.
         #[cfg(any(target_os = "linux", target_os = "android"))]
+        #[expect(
+            clippy::unnecessary_wraps,
+            reason = "the shared signature lets other platforms return None"
+        )]
         pub(super) fn private_rss() -> Option<u64> {
             Some(status("RssAnon:") * 1024)
         }

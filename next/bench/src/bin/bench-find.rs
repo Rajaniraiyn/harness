@@ -1,16 +1,13 @@
 use std::sync::Arc;
 use std::time::Instant;
 
+#[path = "../../../src/cli/find/mod.rs"]
 #[expect(
     dead_code,
     unused_imports,
     reason = "the C.4 benchmark drives search on an in-memory index"
 )]
-mod cli {
-    #[path = "../../../../src/cli/find/mod.rs"]
-    pub mod find;
-}
-use cli::find;
+pub mod find;
 
 fn main() {
     let args = bench::Args::parse();
@@ -86,4 +83,10 @@ fn index(count: usize) -> Vec<u8> {
     }
     index.extend([0u8; 20]);
     index
+}
+
+/// The CLI's modules name each other as `crate::cli::find`.
+#[cfg(test)]
+mod cli {
+    pub use super::find;
 }
