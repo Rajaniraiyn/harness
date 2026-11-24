@@ -262,7 +262,10 @@ pub(crate) fn decode(b: &[u8], limit: usize) -> Result<Block, Refused> {
     if integer(b, &mut at, 8)? != 0 {
         return Err(bad("dynamic table reference (capacity is 0)").into());
     }
-    integer(b, &mut at, 7)?; // delta base: meaningless without a table
+    if b.get(at).is_some_and(|byte| byte & 0x80 != 0) {
+        return Err(bad("negative base with required insert count 0").into());
+    }
+    integer(b, &mut at, 7)?;
     let mut block = Block::default();
     let mut scratch = Vec::new();
     while at < b.len() {
@@ -306,6 +309,12 @@ pub(crate) fn decode(b: &[u8], limit: usize) -> Result<Block, Refused> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delta_base_cannot_be_negative_with_zero_inserts() {
+        assert!(decode(&[0, 0, 0xd9], 128).is_ok());
+        assert!(decode(&[0, 0x80, 0xd9], 128).is_err());
+    }
 
     #[test]
     fn static_table_spot_checks() {
