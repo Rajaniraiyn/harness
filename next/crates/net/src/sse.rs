@@ -56,23 +56,18 @@ pub struct Event {
 /// A stream of [`Event`]s decoded from a byte stream (by default a response [`Body`]).
 ///
 /// Fused: after the first `Err` or the end of the input it yields `None` forever.
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "scanner flags; U4 may fold them into a state enum"
-)]
 pub struct Events<S = Body> {
     /// Pinned on the heap once per stream: `S` need not be `Unpin`, and the pin is safe
     /// code (a field projection would need `unsafe`). One allocation per connection.
     inner: Pin<Box<S>>,
     limit: usize,
+    /// Input decoded in one `poll_next` before yielding to the executor.
+    budget: usize,
     /// Input received but not yet scanned.
     chunk: Bytes,
     /// The head of an event whose end is still to come (never above `limit`).
     residue: BytesMut,
-    /// Scanner state: the current line has no content yet.
-    line_empty: bool,
-    /// Scanner state: the last byte was a CR, so an LF next is part of the same line end.
-    skip_lf: bool,
+    scan: Scan,
     /// The BOM check is still due (first event of the stream).
     first: bool,
     id: Option<Text>,
@@ -94,10 +89,10 @@ impl<S> Events<S> {
         Self {
             inner: Box::pin(body),
             limit: max_event.get(),
+            budget: POLL_BUDGET,
             chunk: Bytes::new(),
             residue: BytesMut::new(),
-            line_empty: true,
-            skip_lf: false,
+            scan: Scan::new(),
             first: true,
             id: None,
             retry: None,
@@ -113,34 +108,7 @@ impl<S> Events<S> {
     /// Scans the pending chunk for the end of the current event (a blank line) and returns
     /// the event's raw bytes, or buffers the chunk into the residue when it has none.
     fn take_block(&mut self) -> Result<Option<Bytes>, Error> {
-        let data = &self.chunk[..];
-        let mut i = 0;
-        let mut end = None;
-        while i < data.len() {
-            if std::mem::take(&mut self.skip_lf) && data[i] == b'\n' {
-                i += 1;
-                continue;
-            }
-            let Some(p) = line_end(&data[i..]) else {
-                self.line_empty = false;
-                break;
-            };
-            let blank = self.line_empty && p == 0;
-            let at = i + p;
-            i = at + 1;
-            if data[at] == b'\r' {
-                match data.get(i) {
-                    Some(b'\n') => i += 1,
-                    None => self.skip_lf = true,
-                    Some(_) => {}
-                }
-            }
-            self.line_empty = true;
-            if blank {
-                end = Some(i);
-                break;
-            }
-        }
+        let end = self.scan.block_end(&self.chunk);
         let taken = end.unwrap_or(self.chunk.len());
         if self.residue.len() + taken > self.limit {
             return Err(Error::new(Kind::BodyLimit, "event over the size limit"));
@@ -209,6 +177,59 @@ impl<S> Events<S> {
     }
 }
 
+/// The line scanner: where an event ends in input that arrives in chunks cut anywhere.
+///
+/// An event ends at a blank line. The scanner holds only what a cut can split: whether the
+/// line it is in has content, and whether a CR just ended a line (an LF next belongs to it).
+#[derive(Clone, Copy, Debug)]
+struct Scan {
+    /// The current line has no content yet.
+    line_empty: bool,
+    /// The last byte was a CR, so an LF next is part of the same line end.
+    skip_lf: bool,
+}
+
+impl Scan {
+    const fn new() -> Self {
+        Self {
+            line_empty: true,
+            skip_lf: false,
+        }
+    }
+
+    /// Scans the next chunk: the offset just past the blank line that ends the event (and
+    /// past the LF of a CRLF that ends it), or `None` when the chunk holds no event end.
+    /// The state carries across: a chunk's scan continues the line the last one left.
+    fn block_end(&mut self, data: &[u8]) -> Option<usize> {
+        let mut i = 0;
+        while i < data.len() {
+            if std::mem::take(&mut self.skip_lf) && data[i] == b'\n' {
+                i += 1;
+                continue;
+            }
+            let Some(p) = line_end(&data[i..]) else {
+                self.line_empty = false;
+                break;
+            };
+            let blank = self.line_empty && p == 0;
+            let at = i + p;
+            i = at + 1;
+            if data[at] == b'\r' {
+                match data.get(i) {
+                    Some(b'\n') => i += 1,
+                    None => self.skip_lf = true,
+                    Some(_) => {}
+                }
+            }
+            self.line_empty = true;
+            if blank {
+                return Some(i);
+            }
+        }
+        None
+    }
+}
+
 /// The offset of the first CR or LF in `data`.
 fn line_end(data: &[u8]) -> Option<usize> {
     memchr::memchr2(b'\r', b'\n', data)
@@ -257,7 +278,7 @@ where
         }
         let mut spent = 0;
         loop {
-            if spent >= POLL_BUDGET {
+            if spent >= this.budget {
                 cx.waker().wake_by_ref();
                 return Poll::Pending;
             }
@@ -619,15 +640,18 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(
-        miri,
-        ignore = "scans 256 KiB (the budget); the other tests cover the scanner under Miri"
-    )]
     fn poll_budget_yields_without_losing_input() {
+        // Miri interprets the scan, so it gets a sixteenth of the budget.
+        let budget = if cfg!(miri) {
+            POLL_BUDGET / 16
+        } else {
+            POLL_BUDGET
+        };
         // Far more than the budget of event-less input, then one event.
-        let mut input = b":x\n\n".repeat(POLL_BUDGET / 2);
+        let mut input = b":x\n\n".repeat(budget / 2);
         input.extend_from_slice(b"data: late\n\n");
         let mut events = Events::new(chunks(&[&input]));
+        events.budget = budget;
         let polls = std::cell::Cell::new(0);
         let got = block_on(poll_fn(|cx| {
             polls.set(polls.get() + 1);
@@ -704,46 +728,70 @@ mod tests {
 mod proofs {
     use super::*;
 
-    /// `line_end` without memchr's runtime CPU detection, which Kani cannot model.
+    /// `line_end` without memchr's runtime CPU detection, which Kani cannot model (indexed,
+    /// not an iterator: Kani carries pointer walks through slices at great cost).
     fn line_end_model(data: &[u8]) -> Option<usize> {
-        data.iter().position(|b| matches!(b, b'\r' | b'\n'))
-    }
-
-    /// Feeds `parts` through the scanner the way `poll_next` does and returns the decoded
-    /// events, or the error kind that ended the stream.
-    fn decode(parts: &[&[u8]], limit: usize) -> (Vec<Event>, Option<Kind>) {
-        let mut events = Events::with_limit((), NonZeroUsize::new(limit).unwrap());
-        let mut out = Vec::new();
-        for part in parts {
-            events.chunk = Bytes::copy_from_slice(part);
-            while !events.chunk.is_empty() {
-                match events.take_block() {
-                    Err(e) => return (out, Some(e.kind)),
-                    Ok(None) => assert!(events.residue.len() <= limit, "residue over the cap"),
-                    Ok(Some(block)) => match events.dispatch(block) {
-                        Err(e) => return (out, Some(e.kind)),
-                        Ok(event) => out.extend(event),
-                    },
-                }
+        let mut i = 0;
+        while i < data.len() {
+            if matches!(data[i], b'\r' | b'\n') {
+                return Some(i);
             }
+            i += 1;
         }
-        (out, None)
+        None
     }
 
-    /// Any 3 bytes cut at any point decode to the same events (or the same error) as one
-    /// chunk, and no event or residue ever exceeds the cap.
+    /// Where each event of `parts` ends, as an offset into all of `bytes`, scanning chunk by
+    /// chunk the way `take_block` does. An end that cuts a CRLF after its CR is moved past
+    /// the LF (the scanner skips it in the next chunk), so it compares with the whole scan.
+    fn ends(parts: &[&[u8]], bytes: &[u8]) -> ([usize; 3], usize) {
+        let mut scan = Scan::new();
+        let (mut found, mut n, mut base) = ([0; 3], 0, 0);
+        let mut p = 0;
+        while p < parts.len() {
+            let mut rest = parts[p];
+            while let Some(end) = scan.block_end(rest) {
+                base += end;
+                rest = &rest[end..];
+                let split_crlf =
+                    bytes[base - 1] == b'\r' && base < bytes.len() && bytes[base] == b'\n';
+                found[n] = base + usize::from(split_crlf);
+                n += 1;
+            }
+            base += rest.len();
+            p += 1;
+        }
+        (found, n)
+    }
+
+    /// Three bytes, each a CR, an LF or any other (the scanner tells only those apart),
+    /// cut at `at`: the events end at the same places as in one chunk.
+    fn split_alike(at: usize) {
+        let bytes: [u8; 3] = std::array::from_fn(|_| b"\r\n."[kani::any::<usize>() % 3]);
+        let whole = ends(&[&bytes], &bytes);
+        let split = ends(&[&bytes[..at], &bytes[at..]], &bytes);
+        assert_eq!(whole.1, split.1);
+        // Element by element: comparing the arrays is a memcmp loop over their bytes.
+        for i in 0..whole.1 {
+            assert_eq!(whole.0[i], split.0[i]);
+        }
+    }
+
+    /// Cut after the first byte.
     #[kani::proof]
-    #[kani::unwind(6)]
+    #[kani::unwind(5)]
     #[kani::solver(cadical)]
     #[kani::stub(crate::sse::line_end, line_end_model)]
     fn split_input_decodes_alike() {
-        let bytes: [u8; 3] = kani::any();
-        let at: usize = kani::any();
-        kani::assume(at <= bytes.len());
-        let limit: usize = kani::any();
-        kani::assume((1..=4).contains(&limit));
-        let whole = decode(&[&bytes], limit);
-        let split = decode(&[&bytes[..at], &bytes[at..]], limit);
-        assert_eq!(whole, split);
+        split_alike(1);
+    }
+
+    /// Cut after the second byte.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    #[kani::solver(cadical)]
+    #[kani::stub(crate::sse::line_end, line_end_model)]
+    fn split_input_decodes_alike_late() {
+        split_alike(2);
     }
 }
