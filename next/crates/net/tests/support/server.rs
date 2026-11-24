@@ -159,7 +159,7 @@ pub(crate) fn start() -> &'static Server {
 
 /// The self-signed certificate (DER) and the TLS server config.
 #[cfg(net_test_tls)]
-fn tls() -> (Vec<u8>, Arc<rustls::ServerConfig>) {
+pub(crate) fn tls() -> (Vec<u8>, Arc<rustls::ServerConfig>) {
     let ck = rcgen::generate_simple_self_signed(["127.0.0.1".to_owned(), "localhost".to_owned()])
         .expect("self-signed cert");
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(ck.signing_key.serialize_der()));
@@ -814,6 +814,15 @@ fn route<'a>(h: &'a Head, server: &Server, origin: Origin) -> Route<'a> {
         "/close" => text(Payload::Close(Bytes::from_static(b"closing\n"))),
         "/ws" => return Route::WebSocket,
         _ => Reply::new(404, Payload::Fixed(Bytes::new())),
+    };
+    #[cfg(net_test_tls)]
+    let reply = if matches!(origin, Origin::Tls)
+        && let Ok(port) = u16::try_from(h.num("h3_port", 0))
+        && port != 0
+    {
+        reply.header("Alt-Svc", format!("h3=\":{port}\""))
+    } else {
+        reply
     };
     Route::Reply(reply)
 }
