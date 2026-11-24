@@ -20,6 +20,9 @@ mod json;
 mod provider;
 mod step;
 mod tool;
+#[cfg(any(feature = "files", feature = "shell"))]
+#[path = "files/input.rs"]
+mod tool_input;
 mod turn;
 #[cfg(feature = "serde")]
 mod wire;
