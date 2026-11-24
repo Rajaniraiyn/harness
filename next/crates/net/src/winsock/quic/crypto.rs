@@ -58,6 +58,8 @@ impl Suite {
     }
 }
 
+use zeroize::Zeroizing;
+
 fn check(st: i32, what: &'static str) -> Result<(), Error> {
     if st == 0 {
         Ok(())
@@ -69,7 +71,7 @@ fn check(st: i32, what: &'static str) -> Result<(), Error> {
 /// `HMAC(key, parts...)` into `out` (the suite's hash length).
 fn hmac(suite: Suite, key: &[u8], parts: &[&[u8]], out: &mut [u8]) -> Result<(), Error> {
     // Inputs here are a label (< 64 bytes) plus a counter, or a short IKM.
-    let mut input = [0u8; 128];
+    let mut input = Zeroizing::new([0u8; 128]);
     let mut n = 0;
     for p in parts {
         input[n..n + p.len()].copy_from_slice(p);
@@ -114,7 +116,7 @@ pub(crate) fn expand_label(
     let info = &info[..10 + label.len()];
     let hash = suite.hash_len();
     debug_assert!(out.len() <= hash, "expand_label: one block only");
-    let mut t = [0u8; 48];
+    let mut t = Zeroizing::new([0u8; 48]);
     hmac(suite, secret, &[info, &[1]], &mut t[..hash])?;
     out.copy_from_slice(&t[..out.len()]);
     Ok(())
@@ -185,15 +187,32 @@ impl HeaderKey {
 }
 
 /// Payload-protection key + IV of one direction and key phase.
-#[derive(Debug)]
 pub(crate) struct PacketKey {
     key: Key,
-    iv: [u8; 12],
+    iv: Zeroizing<[u8; 12]>,
+}
+
+impl std::fmt::Debug for PacketKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PacketKey").finish_non_exhaustive()
+    }
 }
 
 impl PacketKey {
-    fn nonce(&self, pn: u64) -> [u8; 12] {
-        let mut n = self.iv;
+    fn from_secret(suite: Suite, secret: &[u8]) -> Result<Self, Error> {
+        let n = suite.key_len();
+        let mut key = Zeroizing::new([0u8; 32]);
+        let mut iv = Zeroizing::new([0u8; 12]);
+        expand_label(suite, secret, b"quic key", &mut key[..n])?;
+        expand_label(suite, secret, b"quic iv", &mut iv[..])?;
+        Ok(Self {
+            key: Key::new(cr::BCRYPT_AES_GCM_ALG_HANDLE, &key[..n])?,
+            iv,
+        })
+    }
+
+    fn nonce(&self, pn: u64) -> Zeroizing<[u8; 12]> {
+        let mut n = self.iv.clone();
         for (b, p) in n[4..].iter_mut().zip(pn.to_be_bytes()) {
             *b ^= p;
         }
@@ -284,7 +303,7 @@ pub(crate) struct DirKeys {
     pub(crate) suite: Suite,
     pub(crate) packet: PacketKey,
     pub(crate) header: HeaderKey,
-    secret: [u8; 48],
+    secret: Zeroizing<[u8; 48]>,
 }
 
 /// Never the secret: a connection's `Debug` (a test's timeout message)
@@ -297,24 +316,20 @@ impl std::fmt::Debug for DirKeys {
     }
 }
 
+/// The packet protection key and zeroizing secret for a derived key phase.
+pub(crate) type Phase = (PacketKey, Zeroizing<[u8; 48]>);
+
 impl DirKeys {
     /// Keys from a traffic secret (`quic key` / `quic iv` / `quic hp`).
     pub(crate) fn from_secret(suite: Suite, secret: &[u8]) -> Result<Self, Error> {
         let n = suite.key_len();
-        let mut key = [0u8; 32];
-        let mut iv = [0u8; 12];
-        let mut hp = [0u8; 32];
-        expand_label(suite, secret, b"quic key", &mut key[..n])?;
-        expand_label(suite, secret, b"quic iv", &mut iv)?;
+        let mut hp = Zeroizing::new([0u8; 32]);
         expand_label(suite, secret, b"quic hp", &mut hp[..n])?;
-        let mut s = [0u8; 48];
+        let mut s = Zeroizing::new([0u8; 48]);
         s[..secret.len()].copy_from_slice(secret);
         Ok(Self {
             suite,
-            packet: PacketKey {
-                key: Key::new(cr::BCRYPT_AES_GCM_ALG_HANDLE, &key[..n])?,
-                iv,
-            },
+            packet: PacketKey::from_secret(suite, secret)?,
             header: HeaderKey(Key::new(cr::BCRYPT_AES_ECB_ALG_HANDLE, &hp[..n])?),
             secret: s,
         })
@@ -322,18 +337,17 @@ impl DirKeys {
 
     /// The next key phase's payload key (`quic ku`, RFC 9001 §6); the
     /// header key does not change. Returns (packet key, its secret).
-    pub(crate) fn next_phase(&self) -> Result<(PacketKey, [u8; 48]), Error> {
+    pub(crate) fn next_phase(&self) -> Result<Phase, Error> {
         let h = self.suite.hash_len();
-        let mut next = [0u8; 48];
+        let mut next = Zeroizing::new([0u8; 48]);
         expand_label(self.suite, &self.secret[..h], b"quic ku", &mut next[..h])?;
-        let k = Self::from_secret(self.suite, &next[..h])?;
-        Ok((k.packet, next))
+        Ok((PacketKey::from_secret(self.suite, &next[..h])?, next))
     }
 
     /// Replace the payload key with the next phase's (the secret too).
-    pub(crate) fn set_phase(&mut self, packet: PacketKey, secret: [u8; 48]) {
-        self.packet = packet;
+    pub(crate) fn set_phase(&mut self, (packet, secret): Phase) -> PacketKey {
         self.secret = secret;
+        std::mem::replace(&mut self.packet, packet)
     }
 }
 
@@ -347,12 +361,16 @@ pub(crate) fn ct_eq(a: &[u8; 16], b: &[u8; 16]) -> bool {
 /// (client → server, server → client).
 pub(crate) fn initial(dcid: &[u8]) -> Result<(DirKeys, DirKeys), Error> {
     let s = Suite::Aes128;
-    let mut prk = [0u8; 32];
-    extract(s, &INITIAL_SALT, dcid, &mut prk)?;
-    let (mut c, mut sv) = ([0u8; 32], [0u8; 32]);
-    expand_label(s, &prk, b"client in", &mut c)?;
-    expand_label(s, &prk, b"server in", &mut sv)?;
-    Ok((DirKeys::from_secret(s, &c)?, DirKeys::from_secret(s, &sv)?))
+    let mut prk = Zeroizing::new([0u8; 32]);
+    extract(s, &INITIAL_SALT, dcid, &mut prk[..])?;
+    let mut c = Zeroizing::new([0u8; 32]);
+    let mut sv = Zeroizing::new([0u8; 32]);
+    expand_label(s, &prk[..], b"client in", &mut c[..])?;
+    expand_label(s, &prk[..], b"server in", &mut sv[..])?;
+    Ok((
+        DirKeys::from_secret(s, &c[..])?,
+        DirKeys::from_secret(s, &sv[..])?,
+    ))
 }
 
 /// Check a Retry packet's integrity tag (RFC 9001 §5.8): AES-128-GCM with
@@ -366,7 +384,7 @@ pub(crate) fn retry_valid(odcid: &[u8], packet: &[u8]) -> bool {
     };
     let pk = PacketKey {
         key,
-        iv: RETRY_NONCE,
+        iv: Zeroizing::new(RETRY_NONCE),
     };
     let mut aad = Vec::with_capacity(1 + odcid.len() + body);
     aad.push(odcid.len() as u8);
@@ -392,7 +410,7 @@ pub(crate) fn retry_sealed(odcid: &[u8], body: &[u8]) -> Vec<u8> {
     let key = Key::new(cr::BCRYPT_AES_GCM_ALG_HANDLE, &RETRY_KEY).expect("key");
     let pk = PacketKey {
         key,
-        iv: RETRY_NONCE,
+        iv: Zeroizing::new(RETRY_NONCE),
     };
     let mut aad = vec![odcid.len() as u8];
     aad.extend_from_slice(odcid);
@@ -537,7 +555,7 @@ mod tests {
         assert_eq!(&ct[..18], b"hello quic payload", "plaintext");
         ct[0] ^= 1;
         assert_eq!(k.packet.open(42, b"hdr", &mut ct), None, "tamper fails");
-        let (p, sec) = k.next_phase().expect("ku");
-        k.set_phase(p, sec);
+        let phase = k.next_phase().expect("ku");
+        k.set_phase(phase);
     }
 }

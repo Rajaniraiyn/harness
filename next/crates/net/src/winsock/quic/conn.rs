@@ -32,7 +32,7 @@ use std::time::{Duration, Instant};
 
 use bytes::{Buf, Bytes, BytesMut};
 
-use super::crypto::{self, DirKeys, PacketKey, TAG};
+use super::crypto::{self, DirKeys, PacketKey, Phase, TAG};
 use super::frame::{self, Frame, PROTOCOL_VIOLATION};
 use super::hystart::HyStart;
 use super::packet::{self, LongType, MIN_INITIAL, Reader};
@@ -165,6 +165,20 @@ enum Retx {
 }
 
 /// An ack-eliciting packet in flight (ACK-only packets are not kept).
+#[derive(Debug)]
+struct PreviousRx {
+    key: PacketKey,
+    before: u64,
+    until: Instant,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RxPhase {
+    Current,
+    Previous,
+    Next,
+}
+
 #[derive(Debug)]
 struct Sent {
     pn: u64,
@@ -544,6 +558,8 @@ pub(crate) struct Conn {
     spaces: [Space; 3],
     confirmed: bool,
     key_phase: bool,
+    previous_rx: Option<PreviousRx>,
+    next_rx: Option<Phase>,
     // RTT (RFC 9002 §5).
     latest_rtt: Duration,
     smoothed_rtt: Option<Duration>,
@@ -695,6 +711,8 @@ impl Conn {
             spaces: Default::default(),
             confirmed: false,
             key_phase: false,
+            previous_rx: None,
+            next_rx: None,
             latest_rtt: Duration::ZERO,
             smoothed_rtt: None,
             rttvar: INITIAL_RTT / 2,
@@ -742,7 +760,7 @@ impl Conn {
         };
         c.spaces[0].tx = Some(tx);
         c.spaces[0].rx = Some(rx);
-        c.apply(progress);
+        c.apply(progress, now);
         Ok(c)
     }
 
@@ -1124,51 +1142,69 @@ impl Conn {
         let Some(mask) = packet::header_mask(buf, pn_at, &rx.header) else {
             return false;
         };
-        let mut next_key: Option<(PacketKey, [u8; 48])> = None;
-        if !long && (packet::unmasked_first(buf[0], mask) & 0x04 != 0) != self.key_phase {
-            next_key = rx.next_phase().ok();
-        }
-        let key = next_key.as_ref().map_or(&rx.packet, |(k, _)| k);
-        let Some((pn, range)) = packet::open(buf, pn_at, mask, key, largest) else {
-            return false; // fails authentication: drop silently
+        let (pn, start) = packet::unprotect(buf, pn_at, mask, largest);
+        let flipped = !long && (buf[0] & 0x04 != 0) != self.key_phase;
+        let phase = if !flipped {
+            RxPhase::Current
+        } else if let Some(old) = self.previous_rx.as_ref()
+            && pn < old.before
+            && now < old.until
+        {
+            RxPhase::Previous
+        } else if largest.is_some_and(|largest| pn <= largest) {
+            return false;
+        } else {
+            if self.next_rx.is_none() {
+                match rx.next_phase() {
+                    Ok(next) => self.next_rx = Some(next),
+                    Err(error) => {
+                        self.fail(Closed::Tls(error), KEY_UPDATE_ERROR, false);
+                        return false;
+                    }
+                }
+            }
+            RxPhase::Next
         };
-        let sp = &self.spaces[li];
-        if in_ranges(&sp.rx_ranges, pn) || pn < sp.rx_floor {
-            return true; // duplicate (or older than we still track)
-        }
-        if next_key.is_some() && !self.confirmed {
-            // A key update before the handshake is confirmed (RFC 9001 §6.1).
+        let key = match phase {
+            RxPhase::Current => &rx.packet,
+            RxPhase::Previous => {
+                &self
+                    .previous_rx
+                    .as_ref()
+                    .expect("previous phase selected")
+                    .key
+            }
+            RxPhase::Next => &self.next_rx.as_ref().expect("next phase derived").0,
+        };
+        let (header, ciphertext) = buf.split_at_mut(start);
+        let Some(len) = key.open(pn, header, ciphertext) else {
+            return false;
+        };
+        let reserved = if long { 0x0c } else { 0x18 };
+        if header[0] & reserved != 0 {
             self.fail(
                 Closed::Local {
-                    code: KEY_UPDATE_ERROR,
+                    code: PROTOCOL_VIOLATION,
                     app: false,
                 },
-                KEY_UPDATE_ERROR,
+                PROTOCOL_VIOLATION,
                 false,
             );
             return true;
         }
-        if let Some((k, secret)) = next_key {
-            // Peer updated: rotate both directions, or neither (sending the
-            // new phase bit under the old key would desynchronize us).
-            let Some(Ok((tk, ts))) = self.spaces[li].tx.as_ref().map(DirKeys::next_phase) else {
-                self.fail(
-                    Closed::Local {
-                        code: KEY_UPDATE_ERROR,
-                        app: false,
-                    },
-                    KEY_UPDATE_ERROR,
-                    false,
-                );
-                return true;
-            };
-            self.key_phase = !self.key_phase;
-            if let Some(rx) = self.spaces[li].rx.as_mut() {
-                rx.set_phase(k, secret);
-            }
-            if let Some(tx) = self.spaces[li].tx.as_mut() {
-                tx.set_phase(tk, ts);
-            }
+        let range = start..start + len;
+        let sp = &self.spaces[li];
+        if in_ranges(&sp.rx_ranges, pn) || pn < sp.rx_floor {
+            return true; // duplicate (or older than we still track)
+        }
+        if phase == RxPhase::Next && !self.advance_key_phase(pn, now) {
+            return true;
+        }
+        if !long
+            && phase == RxPhase::Current
+            && let Some(previous) = &mut self.previous_rx
+        {
+            previous.before = previous.before.min(pn);
         }
         if level == Level::Initial && self.server_scid.is_none() {
             // The server's first Initial picks its connection ID.
@@ -1273,7 +1309,11 @@ impl Conn {
             } => self.on_ack(level, largest, delay, &ranges, now)?,
             Frame::Crypto { offset, data } => {
                 let sp = &mut self.spaces[level as usize];
-                if offset + data.len() as u64 > sp.crypto_rx.base + (64 << 10) {
+                let end = offset + data.len() as u64;
+                if level < self.tls.read_level() && end > sp.crypto_rx.highest {
+                    return Err(PROTOCOL_VIOLATION);
+                }
+                if end > sp.crypto_rx.base + (64 << 10) {
                     return Err(0x0d); // CRYPTO_BUFFER_EXCEEDED
                 }
                 if !sp.crypto_rx.insert(offset, data) {
@@ -1968,28 +2008,89 @@ impl Conn {
         self.pto_count = 0;
     }
 
+    fn advance_key_phase(&mut self, pn: u64, now: Instant) -> bool {
+        let app = Level::App as usize;
+        let tx_phase = self.spaces[app]
+            .tx
+            .as_ref()
+            .and_then(|keys| keys.next_phase().ok());
+        let Some((tx_phase, next)) = tx_phase.zip(self.next_rx.take()).filter(|_| self.confirmed)
+        else {
+            self.fail(
+                Closed::Local {
+                    code: KEY_UPDATE_ERROR,
+                    app: false,
+                },
+                KEY_UPDATE_ERROR,
+                false,
+            );
+            return false;
+        };
+        let until = now + (self.pto_base() + Duration::from_millis(self.peer.max_ack_delay_ms)) * 3;
+        let sp = &mut self.spaces[app];
+        let key = sp
+            .rx
+            .as_mut()
+            .expect("current receiving keys")
+            .set_phase(next);
+        self.previous_rx = Some(PreviousRx {
+            key,
+            before: pn,
+            until,
+        });
+        sp.tx
+            .as_mut()
+            .expect("next sending key derived")
+            .set_phase(tx_phase);
+        self.key_phase = !self.key_phase;
+        true
+    }
+
     /// Feed in-order CRYPTO bytes to TLS and act on what it produced.
     fn drive_tls(&mut self, now: Instant) {
-        for li in 0..3 {
+        for level in [Level::Initial, Level::Handshake, Level::App] {
+            let li = level as usize;
+            let expected = self.tls.read_level();
             let sp = &mut self.spaces[li];
-            if sp.crypto_rx.ready.is_empty() {
+            if level > expected || sp.crypto_rx.ready.is_empty() {
                 continue;
+            }
+            if level < expected {
+                self.fail(
+                    Closed::Local {
+                        code: PROTOCOL_VIOLATION,
+                        app: false,
+                    },
+                    PROTOCOL_VIOLATION,
+                    false,
+                );
+                return;
             }
             let mut p = Progress::default();
             let data = std::mem::take(&mut sp.crypto_rx.ready);
-            let res = if li == Level::App as usize {
+            let res = if level == Level::App {
                 // Post-handshake messages (NewSessionTicket): SChannel
                 // takes them too; failures there are not fatal.
-                let _ = self.tls.feed(&data, &mut p);
-                Ok(data.len())
+                Ok(self.tls.feed(level, &data, &mut p).unwrap_or(data.len()))
             } else {
-                self.tls.feed(&data, &mut p)
+                self.tls.feed(level, &data, &mut p)
             };
             match res {
                 Ok(used) => {
                     let sp = &mut self.spaces[li];
                     sp.crypto_rx.ready = data;
                     sp.crypto_rx.consume(used);
+                    if self.tls.read_level() > level && sp.crypto_rx.highest > sp.crypto_rx.base {
+                        self.fail(
+                            Closed::Local {
+                                code: PROTOCOL_VIOLATION,
+                                app: false,
+                            },
+                            PROTOCOL_VIOLATION,
+                            false,
+                        );
+                        return;
+                    }
                 }
                 Err(e) => {
                     // The TLS alert, else internal_error (80).
@@ -1998,7 +2099,7 @@ impl Conn {
                     return;
                 }
             }
-            self.apply(p);
+            self.apply(p, now);
         }
         if self.tls.is_complete() && self.state == State::Handshake {
             match self.tls.peer_transport_params().and_then(params::parse) {
@@ -2027,7 +2128,7 @@ impl Conn {
             && p.retry_scid.as_deref() == self.retry_scid.as_deref()
     }
 
-    fn apply(&mut self, p: Progress) {
+    fn apply(&mut self, p: Progress, now: Instant) {
         for (li, out) in p.out.into_iter().enumerate() {
             self.spaces[li].crypto_tx.extend_from_slice(&out);
         }
@@ -2046,7 +2147,6 @@ impl Conn {
                 sp.rx = Some(keys);
                 // Packets that came before their keys.
                 let buffered = std::mem::take(&mut sp.buffered);
-                let now = Instant::now();
                 for mut b in buffered {
                     if let Some(h) = packet::parse_header(&b, 0) {
                         let (pn_at, long, scid, end) =
@@ -2521,6 +2621,7 @@ impl Conn {
                 .map(|(at, _)| at),
             self.idle_deadline,
             ack,
+            self.previous_rx.as_ref().map(|previous| previous.until),
         ]
         .into_iter()
         .flatten()
@@ -2575,6 +2676,13 @@ impl Conn {
     pub(crate) fn on_timeout(&mut self, now: Instant) {
         if self.state == State::Closed {
             return;
+        }
+        if self
+            .previous_rx
+            .as_ref()
+            .is_some_and(|previous| previous.until <= now)
+        {
+            self.previous_rx = None;
         }
         if self.idle_deadline.is_some_and(|d| d <= now) {
             if self.closed.is_none() {
@@ -2660,7 +2768,11 @@ pub(super) mod tests {
 
     /// A 1-RTT packet from the server (zero-length destination ID).
     fn short_packet(keys: &DirKeys, pn: u64, payload: &[u8]) -> Vec<u8> {
-        let mut out = vec![0x40 | 3];
+        short_packet_in_phase(keys, pn, payload, false)
+    }
+
+    fn short_packet_in_phase(keys: &DirKeys, pn: u64, payload: &[u8], phase: bool) -> Vec<u8> {
+        let mut out = vec![0x43 | if phase { 0x04 } else { 0 }];
         let pn_at = out.len();
         packet::put_pn(&mut out, pn, 4);
         out.extend_from_slice(payload);
@@ -3249,6 +3361,119 @@ pub(super) mod tests {
     /// A late arrival from an earlier recovery episode shows reordering,
     /// but cannot undo the cut of the current one (a real loss).
     #[test]
+    fn a_reordered_packet_can_use_the_previous_key_phase() {
+        let (mut c, mut keys) = established();
+        let now = Instant::now();
+        let mut first = short_packet(&keys, 0, &[1]);
+        let mut reordered = short_packet(&keys, 1, &[1]);
+        let next = keys.next_phase().unwrap();
+        keys.set_phase(next);
+        let mut updated = short_packet_in_phase(&keys, 2, &[1], true);
+        c.recv(&mut first, now);
+        c.recv(&mut updated, now);
+        c.recv(&mut reordered, now);
+        assert!(in_ranges(&c.spaces[Level::App as usize].rx_ranges, 1));
+        assert!(c.key_phase);
+        let expires = c.previous_rx.as_ref().unwrap().until;
+        c.on_timeout(expires);
+        assert!(c.previous_rx.is_none());
+    }
+
+    #[test]
+    fn unconfirmed_close_is_readable_with_handshake_keys() {
+        let (mut c, _) = established();
+        c.confirmed = false;
+        c.spaces[Level::Handshake as usize].tx =
+            Some(DirKeys::from_secret(crypto::Suite::Aes128, &[42; 32]).unwrap());
+        c.close(0x100);
+        let mut datagram = Vec::new();
+        assert!(c.poll_transmit(&mut datagram, Instant::now()));
+        assert_eq!((datagram[0] >> 4) & 3, 2, "Handshake packet first");
+        let handshake = packet::parse_header(&datagram, 0).unwrap();
+        assert!(handshake.end < datagram.len(), "also a 1-RTT close");
+    }
+
+    pub(in super::super) fn exhaust_application_key(c: &mut Conn) {
+        c.spaces[Level::App as usize].next_pn = AES_GCM_PACKET_LIMIT - 1;
+    }
+
+    #[test]
+    fn packet_budget_reserves_a_close() {
+        let (mut c, _) = established();
+        exhaust_application_key(&mut c);
+        let mut datagram = Vec::new();
+        assert!(c.poll_transmit(&mut datagram, Instant::now()));
+        assert!(c.is_closing());
+        assert!(!c.poll_transmit(&mut datagram, Instant::now()));
+    }
+
+    #[test]
+    fn pending_cid_retirements_are_coalesced() {
+        let (mut c, _) = established();
+        c.retire_cid(0).unwrap();
+        let mut frames = Vec::new();
+        c.write_control(&mut Vec::new(), 1200, &mut frames, &mut false);
+        c.retire_cid(0).unwrap();
+        assert!(c.control_pending.is_empty(), "already in flight");
+        for _ in 0..2 {
+            c.requeue(Level::App, &frames);
+        }
+        assert_eq!(c.control_pending.len(), 1);
+    }
+
+    #[test]
+    fn retiring_peer_uni_streams_replenishes_credit() {
+        let (mut c, _) = established();
+        let window = TEST_LOCAL.max_streams_uni;
+        for n in 0..window * 2 {
+            let id = n * 4 + 3;
+            c.on_stream(id, 0, b"extension", true).unwrap();
+            assert!(c.read(id).1);
+            assert_eq!(c.rx_max_uni, window + n + 1);
+            assert!(c.streams.is_empty());
+        }
+        assert!(c.poll_transmit(&mut Vec::new(), Instant::now()));
+        let frames = c.spaces[Level::App as usize]
+            .sent
+            .back()
+            .unwrap()
+            .frames
+            .clone();
+        assert!(
+            frames
+                .iter()
+                .any(|frame| matches!(frame, Retx::MaxStreamsUni))
+        );
+        assert!(!c.max_streams_uni_pending);
+        c.requeue(Level::App, &frames);
+        assert!(c.max_streams_uni_pending);
+    }
+
+    #[test]
+    fn pto_probes_the_space_that_armed_it() {
+        let (mut c, _) = established();
+        let now = Instant::now();
+        c.confirmed = false;
+        for (level, time) in [
+            (Level::App, now),
+            (Level::Handshake, now + Duration::from_millis(1)),
+        ] {
+            let space = &mut c.spaces[level as usize];
+            space.last_eliciting = Some(time);
+            space.sent.push_back(Sent {
+                pn: 0,
+                time,
+                size: 1,
+                frames: Vec::new(),
+            });
+        }
+        let at = c.timeout().unwrap();
+        c.on_timeout(at);
+        assert_eq!(c.spaces[Level::Handshake as usize].probes, 2);
+        assert_eq!(c.spaces[Level::App as usize].probes, 0);
+    }
+
+    #[test]
     fn a_late_packet_undoes_only_its_own_episode() {
         let (mut c, _) = established();
         let first = send_data(&mut c, 9000);
@@ -3259,11 +3484,11 @@ pub(super) mod tests {
             .expect("ack");
         assert!(c.recovery_start.is_some(), "episode 1");
         c.spaces[2].sent.retain(|s| s.pn > 5);
-        std::thread::sleep(Duration::from_millis(2));
+        let next = then + Duration::from_millis(2);
         let id = c.open_bidi().expect("stream");
         c.write(id, vec![7u8; 9000].into(), true);
         let mut out = Vec::new();
-        while c.poll_transmit(&mut out, Instant::now()) {}
+        while c.poll_transmit(&mut out, next) {}
         let last = c.spaces[2].sent.back().expect("sent").pn;
         assert!(last >= 11, "enough packets");
         let low = c.spaces[2].sent.front().expect("sent").pn;
@@ -3273,20 +3498,14 @@ pub(super) mod tests {
             last,
             0,
             &[(low + 1, last), (0, 1), (3, 5)],
-            Instant::now(),
+            next,
         )
         .expect("ack");
         let cut = c.cwnd;
         assert_eq!(c.ssthresh, cut, "episode 2");
         // Packet 2 turns up: the path reorders, episode 2 stays cut.
-        c.on_ack(
-            Level::App,
-            last,
-            0,
-            &[(low + 1, last), (0, 5)],
-            Instant::now(),
-        )
-        .expect("ack");
+        c.on_ack(Level::App, last, 0, &[(low + 1, last), (0, 5)], next)
+            .expect("ack");
         assert_eq!(
             (c.cwnd, c.ssthresh),
             (cut, cut),
@@ -3586,95 +3805,5 @@ pub(super) mod tests {
                 assert!(c.ack_freq.threshold > 7, "congestion avoidance");
             }
         }
-    }
-    #[test]
-    fn retiring_peer_uni_streams_replenishes_credit() {
-        let (mut c, _) = established();
-        let window = TEST_LOCAL.max_streams_uni;
-        for n in 0..window * 2 {
-            let id = n * 4 + 3;
-            c.on_stream(id, 0, b"extension", true).unwrap();
-            assert!(c.read(id).1);
-            assert_eq!(c.rx_max_uni, window + n + 1);
-            assert!(c.streams.is_empty());
-        }
-        assert!(c.poll_transmit(&mut Vec::new(), Instant::now()));
-        let frames = c.spaces[Level::App as usize]
-            .sent
-            .back()
-            .unwrap()
-            .frames
-            .clone();
-        assert!(
-            frames
-                .iter()
-                .any(|frame| matches!(frame, Retx::MaxStreamsUni))
-        );
-        assert!(!c.max_streams_uni_pending);
-        c.requeue(Level::App, &frames);
-        assert!(c.max_streams_uni_pending);
-    }
-    #[test]
-    fn pending_cid_retirements_are_coalesced() {
-        let (mut c, _) = established();
-        c.retire_cid(0).unwrap();
-        let mut frames = Vec::new();
-        c.write_control(&mut Vec::new(), 1200, &mut frames, &mut false);
-        c.retire_cid(0).unwrap();
-        assert!(c.control_pending.is_empty(), "already in flight");
-        for _ in 0..2 {
-            c.requeue(Level::App, &frames);
-        }
-        assert_eq!(c.control_pending.len(), 1);
-    }
-    #[test]
-    fn unconfirmed_close_is_readable_with_handshake_keys() {
-        let (mut c, _) = established();
-        c.confirmed = false;
-        c.spaces[Level::Handshake as usize].tx =
-            Some(DirKeys::from_secret(crypto::Suite::Aes128, &[42; 32]).unwrap());
-        c.close(0x100);
-        let mut datagram = Vec::new();
-        assert!(c.poll_transmit(&mut datagram, Instant::now()));
-        assert_eq!((datagram[0] >> 4) & 3, 2, "Handshake packet first");
-        let handshake = packet::parse_header(&datagram, 0).unwrap();
-        assert!(handshake.end < datagram.len(), "also a 1-RTT close");
-    }
-
-    pub(in super::super) fn exhaust_application_key(c: &mut Conn) {
-        c.spaces[Level::App as usize].next_pn = AES_GCM_PACKET_LIMIT - 1;
-    }
-
-    #[test]
-    fn packet_budget_reserves_a_close() {
-        let (mut c, _) = established();
-        exhaust_application_key(&mut c);
-        let mut datagram = Vec::new();
-        assert!(c.poll_transmit(&mut datagram, Instant::now()));
-        assert!(c.is_closing());
-        assert!(!c.poll_transmit(&mut datagram, Instant::now()));
-    }
-    #[test]
-    fn pto_probes_the_space_that_armed_it() {
-        let (mut c, _) = established();
-        let now = Instant::now();
-        c.confirmed = false;
-        for (level, time) in [
-            (Level::App, now),
-            (Level::Handshake, now + Duration::from_millis(1)),
-        ] {
-            let space = &mut c.spaces[level as usize];
-            space.last_eliciting = Some(time);
-            space.sent.push_back(Sent {
-                pn: 0,
-                time,
-                size: 1,
-                frames: Vec::new(),
-            });
-        }
-        let at = c.timeout().unwrap();
-        c.on_timeout(at);
-        assert_eq!(c.spaces[Level::Handshake as usize].probes, 2);
-        assert_eq!(c.spaces[Level::App as usize].probes, 0);
     }
 }
