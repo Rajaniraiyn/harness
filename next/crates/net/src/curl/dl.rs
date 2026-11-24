@@ -38,7 +38,7 @@ impl Library {
             assert!(
                 size_of::<T>() == size_of::<*mut c_void>(),
                 "a function pointer"
-            )
+            );
         };
         let name = CString::new(name).map_err(|_| Error)?;
         // SAFETY: the handle is open and `name` is a valid C string.

@@ -31,6 +31,7 @@ pub trait Transport: Send + Sync + 'static {
     ///
     /// The upgrade failed, or the transport has no WebSocket support.
     fn websocket(&self, request: Request) -> BoxFuture<'static, Result<ws::WebSocket, Error>> {
+        drop(request);
         Box::pin(async { Err(Error::new(Kind::Unsupported, "websocket")) })
     }
 }
