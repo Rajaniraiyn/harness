@@ -18,7 +18,7 @@ use crate::{Error, Request, Response};
 use std::sync::Arc;
 
 pub(super) use self::{
-    altsvc::{Alternative, Cache},
+    altsvc::{Alternative, Cache, Candidate, Claim},
     io::Session,
     tls::Credential,
 };
@@ -26,12 +26,26 @@ pub(super) use self::{
 #[derive(Debug)]
 pub(super) enum Attempt {
     Response(Response),
-    Unprocessed(Request),
+    Fallback(Request),
 }
 
-pub(super) async fn try_request(session: Arc<Session>, request: Request) -> Result<Attempt, Error> {
+/// Whether the route reused a parked session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ConnectionUse {
+    Fresh,
+    Parked,
+}
+
+pub(super) async fn try_request(
+    session: Arc<Session>,
+    request: Request,
+    connection: ConnectionUse,
+) -> Result<Attempt, Error> {
     let Some(body) = request.body.replica() else {
-        return session.request(request).await.map(Attempt::Response);
+        return session
+            .request(request, h3::Replay::Unsent)
+            .await
+            .map(Attempt::Response);
     };
     let attempt = Request {
         method: request.method,
@@ -40,8 +54,15 @@ pub(super) async fn try_request(session: Arc<Session>, request: Request) -> Resu
         body,
         timeouts: request.timeouts,
     };
-    match session.request(attempt).await {
-        Err(error) if error == h3::UNPROCESSED => Ok(Attempt::Unprocessed(request)),
+    let replay = if connection == ConnectionUse::Parked && request.method.is_idempotent() {
+        h3::Replay::Unanswered
+    } else {
+        h3::Replay::Unsent
+    };
+    match session.request(attempt, replay).await {
+        Err(error) if error == h3::UNPROCESSED || error == h3::REPLAYABLE_LOSS => {
+            Ok(Attempt::Fallback(request))
+        }
         result => result.map(Attempt::Response),
     }
 }

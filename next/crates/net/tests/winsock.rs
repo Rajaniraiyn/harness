@@ -826,11 +826,29 @@ mod h2 {
 mod h3;
 
 #[cfg(net_test_tls)]
-fn h3_client() -> Client {
+fn h3_client() -> (Client, impl Fn(net::Url) -> net::BoxFuture<'static, ()>) {
     let mut config = Config::default();
     config.proxy = Proxy::None;
     config.insecure_tls = true;
-    Client::new(config).expect("HTTP/3 fixture client")
+    net::h3_test_client(config).expect("HTTP/3 fixture client")
+}
+
+#[cfg(net_test_tls)]
+async fn h3_parked(wait: impl Future<Output = ()>) {
+    use std::task::Poll;
+    let mut wait = std::pin::pin!(wait);
+    let mut deadline = std::pin::pin!(rt::sleep(Duration::from_secs(20)));
+    let parked = poll_fn(|cx| {
+        if wait.as_mut().poll(cx).is_ready() {
+            Poll::Ready(true)
+        } else if deadline.as_mut().poll(cx).is_ready() {
+            Poll::Ready(false)
+        } else {
+            Poll::Pending
+        }
+    })
+    .await;
+    assert!(parked, "QUIC session was never parked");
 }
 
 #[cfg(net_test_tls)]
@@ -839,7 +857,7 @@ fn h3_alt_svc_negotiates_and_transfers_in_both_directions() {
     let udp = h3::Origin::start();
     let origin = server::start();
     testkit::block_on(async {
-        let client = h3_client();
+        let (client, parked) = h3_client();
         let advert = origin.tls_url(&format!("/small?h3_port={}", udp.port()));
         let first = get(&client, &advert).await;
         assert!(matches!(
@@ -850,6 +868,10 @@ fn h3_alt_svc_negotiates_and_transfers_in_both_directions() {
             first.body.collect(LIMIT).await.unwrap(),
             b"hello, world\n"[..]
         );
+
+        let warm = get(&client, &origin.tls_url("/small")).await;
+        warm.body.collect(LIMIT).await.unwrap();
+        h3_parked(parked(net::Url::try_from(advert.as_str()).unwrap())).await;
 
         let response = get(&client, &origin.tls_url("/bytes")).await;
         assert_eq!(response.version, net::Version::Http3);
@@ -865,85 +887,95 @@ fn h3_alt_svc_negotiates_and_transfers_in_both_directions() {
             assert_eq!(response.version == net::Version::Http3, expect_h3);
             assert_eq!(response.body.collect(LIMIT).await.unwrap(), upload);
         }
+        let clear = get(&client, &origin.tls_url("/clear-alt")).await;
+        assert_eq!(clear.version, net::Version::Http3);
+        assert_eq!(clear.body.collect(LIMIT).await.unwrap().len(), 1 << 20);
+        let next = get(&client, &origin.tls_url("/small")).await;
+        assert!(matches!(
+            next.version,
+            net::Version::Http1 | net::Version::Http2
+        ));
     });
 }
 
-/// A UDP relay to `server` that holds every datagram back by `delay` each way.
+/// A UDP relay whose first flight is released by the test.
 #[cfg(net_test_tls)]
 struct SlowUdp {
     port: u16,
-    stop: Arc<std::sync::atomic::AtomicBool>,
+    gate: Option<tokio::sync::oneshot::Sender<()>>,
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
     worker: Option<thread::JoinHandle<()>>,
 }
 
 #[cfg(net_test_tls)]
 impl SlowUdp {
-    fn start(server: u16, delay: Duration) -> Self {
-        use std::{collections::VecDeque, net::UdpSocket, time::Instant};
+    fn start(server: u16) -> Self {
+        use std::net::{Ipv4Addr, UdpSocket};
 
-        let loopback = std::net::Ipv4Addr::LOCALHOST;
+        let loopback = Ipv4Addr::LOCALHOST;
         let front = UdpSocket::bind((loopback, 0)).expect("relay front");
-        front.set_nonblocking(true).expect("nonblocking");
+        let back = UdpSocket::bind((loopback, 0)).expect("relay back");
+        back.connect((loopback, server)).expect("relay server");
+        for socket in [&front, &back] {
+            socket.set_nonblocking(true).expect("nonblocking");
+        }
         let port = front.local_addr().expect("relay address").port();
-        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let flag = Arc::clone(&stop);
+        let (gate, released) = tokio::sync::oneshot::channel();
+        let (stop, mut stopped) = tokio::sync::oneshot::channel();
         let worker = thread::spawn(move || {
-            // One socket toward the server per client address: the server tells them apart
-            // by their source port.
-            let mut flows: Vec<(std::net::SocketAddr, UdpSocket)> = Vec::new();
-            let mut held = VecDeque::new();
-            let mut packet = [0u8; 2048];
-            while !flag.load(Ordering::Acquire) {
-                while let Ok((n, from)) = front.recv_from(&mut packet) {
-                    if !flows.iter().any(|(client, _)| *client == from) {
-                        let back = UdpSocket::bind((loopback, 0)).expect("relay back");
-                        back.connect((loopback, server))
-                            .expect("relay to the server");
-                        back.set_nonblocking(true).expect("nonblocking");
-                        flows.push((from, back));
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("UDP relay runtime")
+                .block_on(async move {
+                    let front = tokio::net::UdpSocket::from_std(front).expect("async front");
+                    let back = tokio::net::UdpSocket::from_std(back).expect("async back");
+                    tokio::select! {
+                        _ = &mut stopped => return,
+                        _ = released => {}
                     }
-                    held.push_back((Instant::now() + delay, from, true, packet[..n].to_vec()));
-                }
-                for (client, back) in &flows {
-                    while let Ok(n) = back.recv(&mut packet) {
-                        held.push_back((
-                            Instant::now() + delay,
-                            *client,
-                            false,
-                            packet[..n].to_vec(),
-                        ));
+                    let mut outbound = [0u8; 2048];
+                    let mut inbound = [0u8; 2048];
+                    let mut client = None;
+                    loop {
+                        tokio::select! {
+                            _ = &mut stopped => break,
+                            result = front.recv_from(&mut outbound) => {
+                                let (n, from) = result.expect("relay client datagram");
+                                client = Some(from);
+                                back.send(&outbound[..n]).await.expect("relay to server");
+                            }
+                            result = back.recv(&mut inbound), if client.is_some() => {
+                                let n = result.expect("relay server datagram");
+                                if let Some(to) = client {
+                                    front.send_to(&inbound[..n], to).await.expect("relay to client");
+                                }
+                            }
+                        }
                     }
-                }
-                while held.front().is_some_and(|(at, ..)| *at <= Instant::now()) {
-                    let Some((_, client, to_server, data)) = held.pop_front() else {
-                        break;
-                    };
-                    let Some((_, back)) = flows.iter().find(|(c, _)| *c == client) else {
-                        continue;
-                    };
-                    let _ = if to_server {
-                        back.send(&data)
-                    } else {
-                        front.send_to(&data, client)
-                    };
-                }
-                thread::sleep(Duration::from_millis(1));
-            }
+                });
         });
         Self {
             port,
-            stop,
+            gate: Some(gate),
+            stop: Some(stop),
             worker: Some(worker),
         }
+    }
+
+    fn release(&mut self) {
+        self.gate.take().unwrap().send(()).expect("relay running");
     }
 }
 
 #[cfg(net_test_tls)]
 impl Drop for SlowUdp {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
         if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
+            worker.join().expect("UDP relay stopped");
         }
     }
 }
@@ -954,10 +986,10 @@ impl Drop for SlowUdp {
 #[test]
 fn h3_handshake_that_loses_to_a_warm_connection_serves_the_next_request() {
     let server = h3::Origin::start();
-    let relay = SlowUdp::start(server.port(), Duration::from_millis(300));
+    let mut relay = SlowUdp::start(server.port());
     let origin = server::start();
     testkit::block_on(async {
-        let client = h3_client();
+        let (client, parked) = h3_client();
         let advert = origin.tls_url(&format!("/small?h3_port={}", relay.port));
         let seed = get(&client, &advert).await;
         assert!(matches!(
@@ -965,25 +997,18 @@ fn h3_handshake_that_loses_to_a_warm_connection_serves_the_next_request() {
             net::Version::Http1 | net::Version::Http2
         ));
         drop(seed.body.collect(LIMIT).await);
-        // The handshake needs over 600 ms and the warm connection wins the first races at
-        // 250 ms: the alternative stays usable, and once the handshake is done (on its own
-        // completions, while requests go over TCP) the next request uses it.
-        let mut versions = Vec::new();
-        let give_up = std::time::Instant::now() + Duration::from_secs(20);
-        while std::time::Instant::now() < give_up {
-            thread::sleep(Duration::from_millis(20));
-            let response = get(&client, &origin.tls_url("/small")).await;
-            versions.push(response.version);
-            drop(response.body.collect(LIMIT).await);
-            if response.version == net::Version::Http3 {
-                break;
-            }
-        }
-        assert_eq!(versions.last(), Some(&net::Version::Http3), "{versions:?}");
-        assert!(
-            versions.len() > 1,
-            "the first race was lost to the warm connection"
-        );
+        let url = origin.tls_url("/small");
+        let warm = get(&client, &url).await;
+        assert!(matches!(
+            warm.version,
+            net::Version::Http1 | net::Version::Http2
+        ));
+        warm.body.collect(LIMIT).await.unwrap();
+        relay.release();
+        h3_parked(parked(net::Url::try_from(url.as_str()).unwrap())).await;
+        let response = get(&client, &url).await;
+        assert_eq!(response.version, net::Version::Http3);
+        response.body.collect(LIMIT).await.unwrap();
     });
 }
 
@@ -997,7 +1022,7 @@ fn h3_blackholed_udp_falls_back_with_one_handshake() {
     let port = udp.local_addr().unwrap().port();
     let url = server::start().tls_url(&format!("/small?h3_port={port}"));
     testkit::block_on(async {
-        let client = h3_client();
+        let (client, _) = h3_client();
         let mut packet = [0u8; 1500];
         // The destination connection ids of the Initials that arrived: a retransmission
         // repeats its id, a second handshake has its own.
@@ -1009,6 +1034,15 @@ fn h3_blackholed_udp_falls_back_with_one_handshake() {
                 net::Version::Http1 | net::Version::Http2
             ));
             drop(response.body.collect(LIMIT).await);
+            if index == 1 && handshakes.is_empty() {
+                udp.set_nonblocking(false).unwrap();
+                udp.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+                let (n, _) = udp.recv_from(&mut packet).expect("first UDP Initial");
+                assert!(n >= 1200 && packet[0] & 0x80 != 0);
+                let id_len = usize::from(packet[5]);
+                handshakes.insert(packet[6..6 + id_len].to_vec());
+                udp.set_nonblocking(true).unwrap();
+            }
             while let Ok((n, _)) = udp.recv_from(&mut packet) {
                 assert!(n >= 1200 && packet[0] & 0x80 != 0, "an Initial");
                 let id_len = usize::from(packet[5]);

@@ -32,7 +32,7 @@ use std::time::{Duration, Instant};
 
 use bytes::{Buf, Bytes, BytesMut};
 
-use super::crypto::{self, DirKeys, PacketKey, TAG};
+use super::crypto::{self, DirKeys, PacketKey, Phase, TAG};
 use super::frame::{self, Frame, PROTOCOL_VIOLATION};
 use super::hystart::HyStart;
 use super::packet::{self, LongType, MIN_INITIAL, Reader};
@@ -69,7 +69,12 @@ const MAX_HOLES: usize = 128;
 const MAX_BUFFERED: usize = 8;
 /// Server connection IDs we hold at once (our `active_connection_id_limit`,
 /// left at its default).
+// RFC 9001 section 6.6. Reserve the last use for CONNECTION_CLOSE.
+const AES_GCM_PACKET_LIMIT: u64 = 1 << 23;
+
 const CID_LIMIT: usize = 2;
+const RETIRING_CID_LIMIT: usize = CID_LIMIT * 4;
+const CONNECTION_ID_LIMIT_ERROR: u64 = 0x09;
 /// Not an error code: the frame could not be taken now, so the packet
 /// is dropped unacknowledged (the peer retransmits it).
 const UNACKED: u64 = u64::MAX;
@@ -144,6 +149,7 @@ enum Retx {
     },
     MaxData,
     MaxStreamData(u64),
+    MaxStreamsUni,
     ResetStream {
         id: u64,
         code: u64,
@@ -159,6 +165,20 @@ enum Retx {
 }
 
 /// An ack-eliciting packet in flight (ACK-only packets are not kept).
+#[derive(Debug)]
+struct PreviousRx {
+    key: PacketKey,
+    before: u64,
+    until: Instant,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RxPhase {
+    Current,
+    Previous,
+    Next,
+}
+
 #[derive(Debug)]
 struct Sent {
     pn: u64,
@@ -534,9 +554,12 @@ pub(crate) struct Conn {
     /// Further server IDs (sequence, ID, reset token) and the retire floor.
     spare_cids: Vec<(u64, Vec<u8>, [u8; 16])>,
     retire_prior_to: u64,
+    retiring_cids: Vec<u64>,
     spaces: [Space; 3],
     confirmed: bool,
     key_phase: bool,
+    previous_rx: Option<PreviousRx>,
+    next_rx: Option<Phase>,
     // RTT (RFC 9002 §5).
     latest_rtt: Duration,
     smoothed_rtt: Option<Duration>,
@@ -593,6 +616,8 @@ pub(crate) struct Conn {
     peer_max_bidi: u64,
     peer_max_uni: u64,
     peer_uni_opened: u64,
+    rx_max_uni: u64,
+    max_streams_uni_pending: bool,
     events: Vec<Event>,
     idle_deadline: Option<Instant>,
     /// An ack-eliciting packet went out since the last receive (idle rule).
@@ -682,9 +707,12 @@ impl Conn {
             reset_token: None,
             spare_cids: Vec::new(),
             retire_prior_to: 0,
+            retiring_cids: Vec::new(),
             spaces: Default::default(),
             confirmed: false,
             key_phase: false,
+            previous_rx: None,
+            next_rx: None,
             latest_rtt: Duration::ZERO,
             smoothed_rtt: None,
             rttvar: INITIAL_RTT / 2,
@@ -719,6 +747,8 @@ impl Conn {
             peer_max_bidi: 0,
             peer_max_uni: 0,
             peer_uni_opened: 0,
+            rx_max_uni: local.max_streams_uni,
+            max_streams_uni_pending: false,
             events: Vec::new(),
             idle_deadline: Some(now + Duration::from_millis(local.idle_ms)),
             sent_since_recv: false,
@@ -730,7 +760,7 @@ impl Conn {
         };
         c.spaces[0].tx = Some(tx);
         c.spaces[0].rx = Some(rx);
-        c.apply(progress);
+        c.apply(progress, now);
         Ok(c)
     }
 
@@ -879,6 +909,26 @@ impl Conn {
         self.streams.get(&id).map_or(0, |s| s.tx.len())
     }
 
+    /// Whether the request stream can still accept upload bytes.
+    pub(super) fn upload_open(&self, id: u64) -> bool {
+        self.streams.get(&id).is_some_and(|s| !s.tx_fin)
+    }
+
+    /// Whether any response bytes arrived, including out-of-order bytes.
+    pub(super) fn response_started(&self, id: u64) -> bool {
+        self.streams.get(&id).is_some_and(|s| s.rx.highest != 0)
+    }
+
+    /// Whether request bytes or a FIN still need acknowledgement before retirement.
+    pub(super) fn has_pending_uploads(&self) -> bool {
+        for (&id, stream) in &self.streams {
+            if id % 4 == 0 && !stream.sent_all() {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Abort an unfinished upload while leaving its response stream open.
     pub(super) fn stop_upload(&mut self, id: u64, code: u64) {
         if let Some(s) = self.streams.get_mut(&id)
@@ -921,6 +971,10 @@ impl Conn {
         let recv_done = (uni && ours) || (s.rx_done && s.rx_fin.is_some());
         if send_done && recv_done {
             self.streams.remove(&id);
+            if uni && !ours && self.rx_max_uni < (1 << 60) {
+                self.rx_max_uni += 1;
+                self.max_streams_uni_pending = true;
+            }
         }
     }
 
@@ -1108,51 +1162,69 @@ impl Conn {
         let Some(mask) = packet::header_mask(buf, pn_at, &rx.header) else {
             return false;
         };
-        let mut next_key: Option<(PacketKey, [u8; 48])> = None;
-        if !long && (packet::unmasked_first(buf[0], mask) & 0x04 != 0) != self.key_phase {
-            next_key = rx.next_phase().ok();
-        }
-        let key = next_key.as_ref().map_or(&rx.packet, |(k, _)| k);
-        let Some((pn, range)) = packet::open(buf, pn_at, mask, key, largest) else {
-            return false; // fails authentication: drop silently
+        let (pn, start) = packet::unprotect(buf, pn_at, mask, largest);
+        let flipped = !long && (buf[0] & 0x04 != 0) != self.key_phase;
+        let phase = if !flipped {
+            RxPhase::Current
+        } else if let Some(old) = self.previous_rx.as_ref()
+            && pn < old.before
+            && now < old.until
+        {
+            RxPhase::Previous
+        } else if largest.is_some_and(|largest| pn <= largest) {
+            return false;
+        } else {
+            if self.next_rx.is_none() {
+                match rx.next_phase() {
+                    Ok(next) => self.next_rx = Some(next),
+                    Err(error) => {
+                        self.fail(Closed::Tls(error), KEY_UPDATE_ERROR, false);
+                        return false;
+                    }
+                }
+            }
+            RxPhase::Next
         };
-        let sp = &self.spaces[li];
-        if in_ranges(&sp.rx_ranges, pn) || pn < sp.rx_floor {
-            return true; // duplicate (or older than we still track)
-        }
-        if next_key.is_some() && !self.confirmed {
-            // A key update before the handshake is confirmed (RFC 9001 §6.1).
+        let key = match phase {
+            RxPhase::Current => &rx.packet,
+            RxPhase::Previous => {
+                &self
+                    .previous_rx
+                    .as_ref()
+                    .expect("previous phase selected")
+                    .key
+            }
+            RxPhase::Next => &self.next_rx.as_ref().expect("next phase derived").0,
+        };
+        let (header, ciphertext) = buf.split_at_mut(start);
+        let Some(len) = key.open(pn, header, ciphertext) else {
+            return false;
+        };
+        let reserved = if long { 0x0c } else { 0x18 };
+        if header[0] & reserved != 0 {
             self.fail(
                 Closed::Local {
-                    code: KEY_UPDATE_ERROR,
+                    code: PROTOCOL_VIOLATION,
                     app: false,
                 },
-                KEY_UPDATE_ERROR,
+                PROTOCOL_VIOLATION,
                 false,
             );
             return true;
         }
-        if let Some((k, secret)) = next_key {
-            // Peer updated: rotate both directions, or neither (sending the
-            // new phase bit under the old key would desynchronize us).
-            let Some(Ok((tk, ts))) = self.spaces[li].tx.as_ref().map(DirKeys::next_phase) else {
-                self.fail(
-                    Closed::Local {
-                        code: KEY_UPDATE_ERROR,
-                        app: false,
-                    },
-                    KEY_UPDATE_ERROR,
-                    false,
-                );
-                return true;
-            };
-            self.key_phase = !self.key_phase;
-            if let Some(rx) = self.spaces[li].rx.as_mut() {
-                rx.set_phase(k, secret);
-            }
-            if let Some(tx) = self.spaces[li].tx.as_mut() {
-                tx.set_phase(tk, ts);
-            }
+        let range = start..start + len;
+        let sp = &self.spaces[li];
+        if in_ranges(&sp.rx_ranges, pn) || pn < sp.rx_floor {
+            return true; // duplicate (or older than we still track)
+        }
+        if phase == RxPhase::Next && !self.advance_key_phase(pn, now) {
+            return true;
+        }
+        if !long
+            && phase == RxPhase::Current
+            && let Some(previous) = &mut self.previous_rx
+        {
+            previous.before = previous.before.min(pn);
         }
         if level == Level::Initial && self.server_scid.is_none() {
             // The server's first Initial picks its connection ID.
@@ -1257,7 +1329,11 @@ impl Conn {
             } => self.on_ack(level, largest, delay, &ranges, now)?,
             Frame::Crypto { offset, data } => {
                 let sp = &mut self.spaces[level as usize];
-                if offset + data.len() as u64 > sp.crypto_rx.base + (64 << 10) {
+                let end = offset + data.len() as u64;
+                if level < self.tls.read_level() && end > sp.crypto_rx.highest {
+                    return Err(PROTOCOL_VIOLATION);
+                }
+                if end > sp.crypto_rx.base + (64 << 10) {
                     return Err(0x0d); // CRYPTO_BUFFER_EXCEEDED
                 }
                 if !sp.crypto_rx.insert(offset, data) {
@@ -1382,19 +1458,20 @@ impl Conn {
             Some(k) if k != cid => return Err(PROTOCOL_VIOLATION),
             Some(_) => {}
             None if seq < self.retire_prior_to => {
-                self.control_pending.push(Retx::RetireConnectionId(seq));
+                self.retire_cid(seq)?;
             }
             None => self.spare_cids.push((seq, cid.to_vec(), token)),
         }
         if retire_prior_to > self.retire_prior_to {
             self.retire_prior_to = retire_prior_to;
-            let control = &mut self.control_pending;
-            self.spare_cids.retain(|c| {
-                if c.0 < retire_prior_to {
-                    control.push(Retx::RetireConnectionId(c.0));
-                }
-                c.0 >= retire_prior_to
-            });
+            let retired: Vec<_> = self
+                .spare_cids
+                .extract_if(.., |c| c.0 < retire_prior_to)
+                .map(|c| c.0)
+                .collect();
+            for seq in retired {
+                self.retire_cid(seq)?;
+            }
             if self.dcid_seq < retire_prior_to {
                 // The frame that raised the floor brought an ID above it.
                 let Some(i) = (0..self.spare_cids.len()).min_by_key(|&i| self.spare_cids[i].0)
@@ -1402,16 +1479,27 @@ impl Conn {
                     return Err(PROTOCOL_VIOLATION);
                 };
                 let (seq, cid, token) = self.spare_cids.swap_remove(i);
-                self.control_pending
-                    .push(Retx::RetireConnectionId(self.dcid_seq));
+                self.retire_cid(self.dcid_seq)?;
                 self.dcid_seq = seq;
                 self.dcid = cid;
                 self.reset_token = Some(token);
             }
         }
         if 1 + self.spare_cids.len() > CID_LIMIT {
-            return Err(0x09); // CONNECTION_ID_LIMIT_ERROR
+            return Err(CONNECTION_ID_LIMIT_ERROR);
         }
+        Ok(())
+    }
+
+    fn retire_cid(&mut self, seq: u64) -> Result<(), u64> {
+        if self.retiring_cids.contains(&seq) {
+            return Ok(());
+        }
+        if self.retiring_cids.len() == RETIRING_CID_LIMIT {
+            return Err(CONNECTION_ID_LIMIT_ERROR);
+        }
+        self.retiring_cids.push(seq);
+        self.control_pending.push(Retx::RetireConnectionId(seq));
         Ok(())
     }
 
@@ -1456,7 +1544,7 @@ impl Conn {
                 return Err(0x04); // STREAM_LIMIT_ERROR: we allow no server bidi streams
             }
             let n = id / 4;
-            if n >= self.local.max_streams_uni {
+            if n >= self.rx_max_uni {
                 return Err(0x04);
             }
             if n >= self.peer_uni_opened {
@@ -1614,8 +1702,17 @@ impl Conn {
                 grow += s.size;
             }
             for f in &s.frames {
-                if let Retx::Stream { id, off, len, fin } = *f {
-                    self.stream_acked(id, off, u64::from(len), fin);
+                match *f {
+                    Retx::Stream { id, off, len, fin } => {
+                        self.stream_acked(id, off, u64::from(len), fin);
+                    }
+                    Retx::RetireConnectionId(seq) => {
+                        self.retiring_cids.retain(|&active| active != seq);
+                        self.control_pending.retain(|pending| {
+                            !matches!(*pending, Retx::RetireConnectionId(active) if active == seq)
+                        });
+                    }
+                    _ => {}
                 }
             }
         }
@@ -1649,7 +1746,11 @@ impl Conn {
         if self.peer.min_ack_delay_us.is_none() {
             return;
         }
-        let wanted = AckFrequency::wanted(self.cwnd / self.mtu as u64);
+        let mut wanted = AckFrequency::wanted(self.cwnd / self.mtu as u64);
+        if self.cwnd < self.ssthresh {
+            // HyStart++ needs eight RTT samples per round and caps growth per ACK.
+            wanted = wanted.min(7);
+        }
         if wanted != self.ack_freq.threshold {
             self.ack_freq.threshold = wanted;
             self.ack_freq.pending = true;
@@ -1880,6 +1981,7 @@ impl Conn {
                     }
                 }
                 Retx::MaxData => self.max_data_pending = true,
+                Retx::MaxStreamsUni => self.max_streams_uni_pending = true,
                 Retx::AckFrequency => self.ack_freq.pending = true,
                 Retx::MaxStreamData(id) => {
                     if self.streams.contains_key(&id) && !self.max_stream_data_pending.contains(&id)
@@ -1887,9 +1989,14 @@ impl Conn {
                         self.max_stream_data_pending.push(id);
                     }
                 }
-                r @ (Retx::ResetStream { .. }
-                | Retx::StopSending { .. }
-                | Retx::RetireConnectionId(_)) => {
+                r @ Retx::RetireConnectionId(seq) => {
+                    if self.retiring_cids.contains(&seq) && !self.control_pending.iter().any(
+                        |pending| matches!(*pending, Retx::RetireConnectionId(active) if active == seq)
+                    ) {
+                        self.control_pending.push(r);
+                    }
+                }
+                r @ (Retx::ResetStream { .. } | Retx::StopSending { .. }) => {
                     self.control_pending.push(r);
                 }
             }
@@ -1921,28 +2028,89 @@ impl Conn {
         self.pto_count = 0;
     }
 
+    fn advance_key_phase(&mut self, pn: u64, now: Instant) -> bool {
+        let app = Level::App as usize;
+        let tx_phase = self.spaces[app]
+            .tx
+            .as_ref()
+            .and_then(|keys| keys.next_phase().ok());
+        let Some((tx_phase, next)) = tx_phase.zip(self.next_rx.take()).filter(|_| self.confirmed)
+        else {
+            self.fail(
+                Closed::Local {
+                    code: KEY_UPDATE_ERROR,
+                    app: false,
+                },
+                KEY_UPDATE_ERROR,
+                false,
+            );
+            return false;
+        };
+        let until = now + (self.pto_base() + Duration::from_millis(self.peer.max_ack_delay_ms)) * 3;
+        let sp = &mut self.spaces[app];
+        let key = sp
+            .rx
+            .as_mut()
+            .expect("current receiving keys")
+            .set_phase(next);
+        self.previous_rx = Some(PreviousRx {
+            key,
+            before: pn,
+            until,
+        });
+        sp.tx
+            .as_mut()
+            .expect("next sending key derived")
+            .set_phase(tx_phase);
+        self.key_phase = !self.key_phase;
+        true
+    }
+
     /// Feed in-order CRYPTO bytes to TLS and act on what it produced.
     fn drive_tls(&mut self, now: Instant) {
-        for li in 0..3 {
+        for level in [Level::Initial, Level::Handshake, Level::App] {
+            let li = level as usize;
+            let expected = self.tls.read_level();
             let sp = &mut self.spaces[li];
-            if sp.crypto_rx.ready.is_empty() {
+            if level > expected || sp.crypto_rx.ready.is_empty() {
                 continue;
+            }
+            if level < expected {
+                self.fail(
+                    Closed::Local {
+                        code: PROTOCOL_VIOLATION,
+                        app: false,
+                    },
+                    PROTOCOL_VIOLATION,
+                    false,
+                );
+                return;
             }
             let mut p = Progress::default();
             let data = std::mem::take(&mut sp.crypto_rx.ready);
-            let res = if li == Level::App as usize {
+            let res = if level == Level::App {
                 // Post-handshake messages (NewSessionTicket): SChannel
                 // takes them too; failures there are not fatal.
-                let _ = self.tls.feed(&data, &mut p);
-                Ok(data.len())
+                Ok(self.tls.feed(level, &data, &mut p).unwrap_or(data.len()))
             } else {
-                self.tls.feed(&data, &mut p)
+                self.tls.feed(level, &data, &mut p)
             };
             match res {
                 Ok(used) => {
                     let sp = &mut self.spaces[li];
                     sp.crypto_rx.ready = data;
                     sp.crypto_rx.consume(used);
+                    if self.tls.read_level() > level && sp.crypto_rx.highest > sp.crypto_rx.base {
+                        self.fail(
+                            Closed::Local {
+                                code: PROTOCOL_VIOLATION,
+                                app: false,
+                            },
+                            PROTOCOL_VIOLATION,
+                            false,
+                        );
+                        return;
+                    }
                 }
                 Err(e) => {
                     // The TLS alert, else internal_error (80).
@@ -1951,7 +2119,7 @@ impl Conn {
                     return;
                 }
             }
-            self.apply(p);
+            self.apply(p, now);
         }
         if self.tls.is_complete() && self.state == State::Handshake {
             match self.tls.peer_transport_params().and_then(params::parse) {
@@ -1980,7 +2148,7 @@ impl Conn {
             && p.retry_scid.as_deref() == self.retry_scid.as_deref()
     }
 
-    fn apply(&mut self, p: Progress) {
+    fn apply(&mut self, p: Progress, now: Instant) {
         for (li, out) in p.out.into_iter().enumerate() {
             self.spaces[li].crypto_tx.extend_from_slice(&out);
         }
@@ -1999,7 +2167,6 @@ impl Conn {
                 sp.rx = Some(keys);
                 // Packets that came before their keys.
                 let buffered = std::mem::take(&mut sp.buffered);
-                let now = Instant::now();
                 for mut b in buffered {
                     if let Some(h) = packet::parse_header(&b, 0) {
                         let (pn_at, long, scid, end) =
@@ -2019,8 +2186,21 @@ impl Conn {
         if self.state == State::Closed {
             return false;
         }
+        if self.spaces[Level::App as usize].next_pn >= AES_GCM_PACKET_LIMIT - 1 {
+            self.close(0x100); // H3_NO_ERROR
+        }
         if let Some((code, app)) = self.close_frame.take() {
-            self.write_close(out, code, app);
+            if !self.confirmed {
+                let level = if self.spaces[Level::Handshake as usize].tx.is_some() {
+                    Level::Handshake
+                } else {
+                    Level::Initial
+                };
+                if level == Level::Handshake || self.spaces[Level::App as usize].tx.is_none() {
+                    self.write_close(out, level, code, app);
+                }
+            }
+            self.write_close(out, Level::App, code, app);
             self.state = State::Closed;
             return !out.is_empty();
         }
@@ -2040,6 +2220,9 @@ impl Conn {
             }
             if self.build_packet(out, level, now) && level == Level::Initial {
                 initial = true;
+            }
+            if self.state == State::Closed {
+                break;
             }
             if level == Level::Handshake && self.spaces[0].tx.is_some() && !out.is_empty() {
                 // First Handshake packet sent: Initial keys go (RFC 9001 §4.9.1).
@@ -2080,15 +2263,12 @@ impl Conn {
         };
         let pn = sp.next_pn;
         let pn_len = packet::pn_len(pn, sp.largest_acked);
-        out.push(0x40 | if self.key_phase { 0x04 } else { 0 } | (pn_len as u8 - 1));
-        out.extend_from_slice(&self.dcid);
-        let pn_at = out.len();
-        packet::put_pn(out, pn, pn_len);
+        let (len_at, pn_at) = self.put_header(out, Level::App, pn, pn_len);
         out.push(0x01); // PING
         out.resize(size - TAG, 0);
         out.extend_from_slice(&[0; TAG]);
         let end = out.len();
-        if packet::seal(out, 0, end, None, pn_at, pn, keys).is_err() {
+        if packet::seal(out, 0, end, len_at, pn_at, pn, keys).is_err() {
             out.clear();
             self.mtu_done = true;
             return false;
@@ -2117,6 +2297,7 @@ impl Conn {
             && established
             && can_elicit
             && (self.max_data_pending
+                || self.max_streams_uni_pending
                 || !self.max_stream_data_pending.is_empty()
                 || !self.control_pending.is_empty()
                 || self.ack_freq.pending
@@ -2129,29 +2310,7 @@ impl Conn {
         let start = out.len();
         let pn = sp.next_pn;
         let pn_len = packet::pn_len(pn, sp.largest_acked);
-        let long = level != Level::App;
-        let len_at;
-        if long {
-            let ty: u8 = if level == Level::Initial { 0 } else { 2 };
-            out.push(0xc0 | (ty << 4) | (pn_len as u8 - 1));
-            out.extend_from_slice(&packet::VERSION.to_be_bytes());
-            out.push(self.dcid.len() as u8);
-            out.extend_from_slice(&self.dcid);
-            out.push(0); // zero-length source connection ID
-            if level == Level::Initial {
-                packet::put_varint(out, self.token.len() as u64);
-                out.extend_from_slice(&self.token);
-            }
-            len_at = Some(out.len());
-            out.extend_from_slice(&[0x40, 0]); // 2-byte Length, filled by seal
-        } else {
-            let phase = if self.key_phase { 0x04 } else { 0 };
-            out.push(0x40 | phase | (pn_len as u8 - 1));
-            out.extend_from_slice(&self.dcid);
-            len_at = None;
-        }
-        let pn_at = out.len();
-        packet::put_pn(out, pn, pn_len);
+        let (len_at, pn_at) = self.put_header(out, level, pn, pn_len);
         let limit = self.mtu - TAG;
         let mut frames: Vec<Retx> = Vec::new();
         let mut eliciting = false;
@@ -2286,6 +2445,12 @@ impl Conn {
             frames.push(Retx::MaxData);
             *eliciting = true;
         }
+        if self.max_streams_uni_pending && out.len() + 9 <= limit {
+            frame::put_simple(out, 0x13, &[self.rx_max_uni]);
+            self.max_streams_uni_pending = false;
+            frames.push(Retx::MaxStreamsUni);
+            *eliciting = true;
+        }
         while let Some(&id) = self.max_stream_data_pending.last() {
             if out.len() + 17 > limit {
                 break;
@@ -2402,46 +2567,51 @@ impl Conn {
         }
     }
 
-    fn write_close(&mut self, out: &mut Vec<u8>, code: u64, app: bool) {
-        // Highest level with keys (an app close only at 1-RTT).
-        let li = if self.spaces[2].tx.is_some() && self.state != State::Handshake {
-            2
+    fn put_header(
+        &self,
+        out: &mut Vec<u8>,
+        level: Level,
+        pn: u64,
+        pn_len: usize,
+    ) -> (Option<usize>, usize) {
+        let len_at;
+        if level == Level::App {
+            let phase = if self.key_phase { 0x04 } else { 0 };
+            out.push(0x40 | phase | (pn_len as u8 - 1));
+            out.extend_from_slice(&self.dcid);
+            len_at = None;
         } else {
-            usize::from(self.spaces[1].tx.is_some())
-        };
-        let (code, app) = if app && li != 2 {
-            (0x0c, false)
-        } else {
-            (code, app)
-        };
-        let level = [Level::Initial, Level::Handshake, Level::App][li];
-        let sp = &self.spaces[li];
-        let Some(keys) = sp.tx.as_ref() else {
-            return;
-        };
-        let pn = sp.next_pn;
-        let pn_len = 4;
-        let long = level != Level::App;
-        let mut len_at = None;
-        if long {
             let ty: u8 = if level == Level::Initial { 0 } else { 2 };
-            out.push(0xc0 | (ty << 4) | 3);
+            out.push(0xc0 | (ty << 4) | (pn_len as u8 - 1));
             out.extend_from_slice(&packet::VERSION.to_be_bytes());
             out.push(self.dcid.len() as u8);
             out.extend_from_slice(&self.dcid);
-            out.push(0);
+            out.push(0); // zero-length source connection ID
             if level == Level::Initial {
                 packet::put_varint(out, self.token.len() as u64);
                 out.extend_from_slice(&self.token);
             }
             len_at = Some(out.len());
-            out.extend_from_slice(&[0x40, 0]);
-        } else {
-            out.push(0x43 | if self.key_phase { 0x04 } else { 0 });
-            out.extend_from_slice(&self.dcid);
+            out.extend_from_slice(&[0x40, 0]); // 2-byte Length, filled by seal
         }
         let pn_at = out.len();
         packet::put_pn(out, pn, pn_len);
+        (len_at, pn_at)
+    }
+
+    fn write_close(&self, out: &mut Vec<u8>, level: Level, code: u64, app: bool) {
+        let sp = &self.spaces[level as usize];
+        let Some(keys) = sp.tx.as_ref() else {
+            return;
+        };
+        let (code, app) = if app && level != Level::App {
+            (0x0c, false)
+        } else {
+            (code, app)
+        };
+        let start = out.len();
+        let pn = sp.next_pn;
+        let (len_at, pn_at) = self.put_header(out, level, pn, 4);
         if app {
             frame::put_simple(out, 0x1d, &[code, 0]);
         } else {
@@ -2452,8 +2622,8 @@ impl Conn {
         }
         out.extend_from_slice(&[0u8; TAG]);
         let total = out.len();
-        if packet::seal(out, 0, total, len_at, pn_at, pn, keys).is_err() {
-            out.clear();
+        if packet::seal(out, start, total, len_at, pn_at, pn, keys).is_err() {
+            out.truncate(start);
         }
     }
 
@@ -2465,55 +2635,81 @@ impl Conn {
             return None;
         }
         let ack = self.spaces[2].ack_deadline;
-        [self.loss_deadline(), self.idle_deadline, ack]
-            .into_iter()
-            .flatten()
-            .min()
+        [
+            self.loss_deadline()
+                .or_else(|| self.pto_deadline())
+                .map(|(at, _)| at),
+            self.idle_deadline,
+            ack,
+            self.previous_rx.as_ref().map(|previous| previous.until),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
-    fn loss_deadline(&self) -> Option<Instant> {
-        if let Some(t) = self.spaces.iter().filter_map(|s| s.loss_time).min() {
-            return Some(t);
-        }
-        let any_in_flight = self.spaces.iter().any(|s| !s.sent.is_empty());
+    /// The deadline that can expire independently of UDP send completion.
+    pub(super) fn idle_deadline(&self) -> Option<Instant> {
+        (self.state != State::Closed)
+            .then_some(self.idle_deadline)
+            .flatten()
+    }
+
+    fn loss_deadline(&self) -> Option<(Instant, Level)> {
+        [Level::Initial, Level::Handshake, Level::App]
+            .into_iter()
+            .filter_map(|level| self.spaces[level as usize].loss_time.map(|at| (at, level)))
+            .min_by_key(|&(at, _)| at)
+    }
+
+    fn pto_deadline(&self) -> Option<(Instant, Level)> {
         let peer_validated = self.confirmed || self.spaces[1].largest_acked.is_some();
         let backoff = 1u32 << self.pto_count.min(16);
-        if !any_in_flight {
+        if self.spaces.iter().all(|s| s.sent.is_empty()) {
             if peer_validated {
                 return None;
             }
             // Client anti-deadlock: keep probing until the server can send.
             let from = self.spaces.iter().filter_map(|s| s.last_eliciting).max()?;
-            return Some(from + self.pto_base() * backoff);
+            let level = if self.spaces[1].tx.is_some() {
+                Level::Handshake
+            } else {
+                Level::Initial
+            };
+            return Some((from + self.pto_base() * backoff, level));
         }
-        let mut best: Option<Instant> = None;
-        for (li, sp) in self.spaces.iter().enumerate() {
-            if sp.sent.is_empty() {
-                continue;
-            }
-            if li == Level::App as usize && !self.confirmed {
-                continue;
-            }
-            let mut d = self.pto_base();
-            if li == Level::App as usize {
-                d += Duration::from_millis(self.peer.max_ack_delay_ms);
-            }
-            if let Some(t) = sp.last_eliciting {
-                let t = t + d * backoff;
-                best = Some(best.map_or(t, |b| b.min(t)));
-            }
-        }
-        best.or_else(|| {
-            // Only 1-RTT in flight before confirmation: still time it.
-            let t = self.spaces[2].last_eliciting?;
-            Some(t + self.pto_base() * backoff)
-        })
+        [Level::Initial, Level::Handshake, Level::App]
+            .into_iter()
+            .filter_map(|level| {
+                let sp = &self.spaces[level as usize];
+                if sp.sent.is_empty() || (level == Level::App && !self.confirmed) {
+                    return None;
+                }
+                let mut d = self.pto_base();
+                if level == Level::App {
+                    d += Duration::from_millis(self.peer.max_ack_delay_ms);
+                }
+                Some((sp.last_eliciting? + d * backoff, level))
+            })
+            .min_by_key(|&(at, _)| at)
+            .or_else(|| {
+                // Only 1-RTT in flight before confirmation: still time it.
+                let t = self.spaces[2].last_eliciting?;
+                Some((t + self.pto_base() * backoff, Level::App))
+            })
     }
 
     /// Act on an expired deadline.
     pub(crate) fn on_timeout(&mut self, now: Instant) {
         if self.state == State::Closed {
             return;
+        }
+        if self
+            .previous_rx
+            .as_ref()
+            .is_some_and(|previous| previous.until <= now)
+        {
+            self.previous_rx = None;
         }
         if self.idle_deadline.is_some_and(|d| d <= now) {
             if self.closed.is_none() {
@@ -2522,31 +2718,21 @@ impl Conn {
             self.state = State::Closed;
             return;
         }
-        let Some(t) = self.loss_deadline() else {
+        if let Some((at, level)) = self.loss_deadline() {
+            if at <= now {
+                self.detect_lost(level, now);
+            }
+            return;
+        }
+        let Some((_, level)) = self.pto_deadline().filter(|(at, _)| *at <= now) else {
             return;
         };
-        if t > now {
-            return;
-        }
-        // Time-threshold loss first.
-        if let Some(li) = (0..3).find(|&i| self.spaces[i].loss_time.is_some_and(|l| l <= now)) {
-            self.detect_lost([Level::Initial, Level::Handshake, Level::App][li], now);
-            return;
-        }
         self.pto_count += 1;
         if self.pto_count >= 3 && self.mtu > MAX_DATAGRAM {
             // A black hole for the larger size (RFC 8899 §4.3): back down.
             self.mtu = MAX_DATAGRAM;
         }
-        let target = if self.spaces.iter().all(|s| s.sent.is_empty()) {
-            // Anti-deadlock: Handshake if we have its keys, else Initial.
-            usize::from(self.spaces[1].tx.is_some())
-        } else {
-            (0..3)
-                .filter(|&i| !self.spaces[i].sent.is_empty())
-                .min_by_key(|&i| self.spaces[i].last_eliciting)
-                .unwrap_or(0)
-        };
+        let target = level as usize;
         // Probe: resend the oldest unacknowledged data (no congestion
         // penalty), else a PING.
         let frames: Vec<Retx> = self.spaces[target]
@@ -2555,7 +2741,6 @@ impl Conn {
             .take(2)
             .flat_map(|s| s.frames.iter().copied())
             .collect();
-        let level = [Level::Initial, Level::Handshake, Level::App][target];
         self.requeue(level, &frames);
         self.spaces[target].probes = 2;
     }
@@ -2610,7 +2795,11 @@ pub(super) mod tests {
 
     /// A 1-RTT packet from the server (zero-length destination ID).
     fn short_packet(keys: &DirKeys, pn: u64, payload: &[u8]) -> Vec<u8> {
-        let mut out = vec![0x40 | 3];
+        short_packet_in_phase(keys, pn, payload, false)
+    }
+
+    fn short_packet_in_phase(keys: &DirKeys, pn: u64, payload: &[u8], phase: bool) -> Vec<u8> {
+        let mut out = vec![0x43 | if phase { 0x04 } else { 0 }];
         let pn_at = out.len();
         packet::put_pn(&mut out, pn, 4);
         out.extend_from_slice(payload);
@@ -3199,6 +3388,123 @@ pub(super) mod tests {
     /// A late arrival from an earlier recovery episode shows reordering,
     /// but cannot undo the cut of the current one (a real loss).
     #[test]
+    fn a_reordered_packet_can_use_the_previous_key_phase() {
+        let (mut c, mut keys) = established();
+        let now = Instant::now();
+        let mut first = short_packet(&keys, 0, &[1]);
+        let mut reordered = short_packet(&keys, 1, &[1]);
+        let next = keys.next_phase().unwrap();
+        keys.set_phase(next);
+        let mut updated = short_packet_in_phase(&keys, 2, &[1], true);
+        c.recv(&mut first, now);
+        c.recv(&mut updated, now);
+        c.recv(&mut reordered, now);
+        assert!(in_ranges(&c.spaces[Level::App as usize].rx_ranges, 1));
+        assert!(c.key_phase);
+        let expires = c.previous_rx.as_ref().unwrap().until;
+        c.on_timeout(expires);
+        assert!(c.previous_rx.is_none());
+    }
+
+    #[test]
+    fn unconfirmed_close_is_readable_with_handshake_keys() {
+        let (mut c, _) = established();
+        c.confirmed = false;
+        c.spaces[Level::Handshake as usize].tx =
+            Some(DirKeys::from_secret(crypto::Suite::Aes128, &[42; 32]).unwrap());
+        c.close(0x100);
+        let mut datagram = Vec::new();
+        assert!(c.poll_transmit(&mut datagram, Instant::now()));
+        assert_eq!((datagram[0] >> 4) & 3, 2, "Handshake packet first");
+        let handshake = packet::parse_header(&datagram, 0).unwrap();
+        assert!(handshake.end < datagram.len(), "also a 1-RTT close");
+    }
+
+    pub(in super::super) fn exhaust_application_key(c: &mut Conn) {
+        c.spaces[Level::App as usize].next_pn = AES_GCM_PACKET_LIMIT - 1;
+    }
+
+    pub(in super::super) fn ack_due(c: &mut Conn, now: Instant) {
+        c.spaces[Level::App as usize].ack_deadline = Some(now);
+    }
+
+    #[test]
+    fn packet_budget_reserves_a_close() {
+        let (mut c, _) = established();
+        exhaust_application_key(&mut c);
+        let mut datagram = Vec::new();
+        assert!(c.poll_transmit(&mut datagram, Instant::now()));
+        assert!(c.is_closing());
+        assert!(!c.poll_transmit(&mut datagram, Instant::now()));
+    }
+
+    #[test]
+    fn pending_cid_retirements_are_coalesced() {
+        let (mut c, _) = established();
+        c.retire_cid(0).unwrap();
+        let mut frames = Vec::new();
+        c.write_control(&mut Vec::new(), 1200, &mut frames, &mut false);
+        c.retire_cid(0).unwrap();
+        assert!(c.control_pending.is_empty(), "already in flight");
+        for _ in 0..2 {
+            c.requeue(Level::App, &frames);
+        }
+        assert_eq!(c.control_pending.len(), 1);
+    }
+
+    #[test]
+    fn retiring_peer_uni_streams_replenishes_credit() {
+        let (mut c, _) = established();
+        let window = TEST_LOCAL.max_streams_uni;
+        for n in 0..window * 2 {
+            let id = n * 4 + 3;
+            c.on_stream(id, 0, b"extension", true).unwrap();
+            assert!(c.read(id).1);
+            assert_eq!(c.rx_max_uni, window + n + 1);
+            assert!(c.streams.is_empty());
+        }
+        assert!(c.poll_transmit(&mut Vec::new(), Instant::now()));
+        let frames = c.spaces[Level::App as usize]
+            .sent
+            .back()
+            .unwrap()
+            .frames
+            .clone();
+        assert!(
+            frames
+                .iter()
+                .any(|frame| matches!(frame, Retx::MaxStreamsUni))
+        );
+        assert!(!c.max_streams_uni_pending);
+        c.requeue(Level::App, &frames);
+        assert!(c.max_streams_uni_pending);
+    }
+
+    #[test]
+    fn pto_probes_the_space_that_armed_it() {
+        let (mut c, _) = established();
+        let now = Instant::now();
+        c.confirmed = false;
+        for (level, time) in [
+            (Level::App, now),
+            (Level::Handshake, now + Duration::from_millis(1)),
+        ] {
+            let space = &mut c.spaces[level as usize];
+            space.last_eliciting = Some(time);
+            space.sent.push_back(Sent {
+                pn: 0,
+                time,
+                size: 1,
+                frames: Vec::new(),
+            });
+        }
+        let at = c.timeout().unwrap();
+        c.on_timeout(at);
+        assert_eq!(c.spaces[Level::Handshake as usize].probes, 2);
+        assert_eq!(c.spaces[Level::App as usize].probes, 0);
+    }
+
+    #[test]
     fn a_late_packet_undoes_only_its_own_episode() {
         let (mut c, _) = established();
         let first = send_data(&mut c, 9000);
@@ -3209,11 +3515,11 @@ pub(super) mod tests {
             .expect("ack");
         assert!(c.recovery_start.is_some(), "episode 1");
         c.spaces[2].sent.retain(|s| s.pn > 5);
-        std::thread::sleep(Duration::from_millis(2));
+        let next = then + Duration::from_millis(2);
         let id = c.open_bidi().expect("stream");
         c.write(id, vec![7u8; 9000].into(), true);
         let mut out = Vec::new();
-        while c.poll_transmit(&mut out, Instant::now()) {}
+        while c.poll_transmit(&mut out, next) {}
         let last = c.spaces[2].sent.back().expect("sent").pn;
         assert!(last >= 11, "enough packets");
         let low = c.spaces[2].sent.front().expect("sent").pn;
@@ -3223,20 +3529,14 @@ pub(super) mod tests {
             last,
             0,
             &[(low + 1, last), (0, 1), (3, 5)],
-            Instant::now(),
+            next,
         )
         .expect("ack");
         let cut = c.cwnd;
         assert_eq!(c.ssthresh, cut, "episode 2");
         // Packet 2 turns up: the path reorders, episode 2 stays cut.
-        c.on_ack(
-            Level::App,
-            last,
-            0,
-            &[(low + 1, last), (0, 5)],
-            Instant::now(),
-        )
-        .expect("ack");
+        c.on_ack(Level::App, last, 0, &[(low + 1, last), (0, 5)], next)
+            .expect("ack");
         assert_eq!(
             (c.cwnd, c.ssthresh),
             (cut, cut),
@@ -3508,6 +3808,7 @@ pub(super) mod tests {
             c.cwnd = 100 * c.mtu as u64;
             c.tune_ack_frequency();
             assert_eq!(c.ack_freq.pending, takes, "requested only if supported");
+            assert!(c.ack_freq.threshold <= 7, "slow start needs frequent ACKs");
             send_data(&mut c, 100);
             let carried = |c: &Conn| {
                 c.spaces[2]
@@ -3530,6 +3831,9 @@ pub(super) mod tests {
                     .collect();
                 c.requeue(Level::App, &frames);
                 assert!(c.ack_freq.pending, "lost: sent again");
+                c.ssthresh = c.cwnd;
+                c.tune_ack_frequency();
+                assert!(c.ack_freq.threshold > 7, "congestion avoidance");
             }
         }
     }

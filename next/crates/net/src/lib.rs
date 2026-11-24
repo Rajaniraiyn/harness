@@ -43,6 +43,9 @@ mod winhttp;
 #[cfg(all(windows, feature = "winsock"))]
 mod winsock;
 
+#[cfg(all(windows, feature = "winsock", net_test_tls))]
+pub use winsock::h3_test_client;
+
 pub mod sse;
 pub mod ws;
 

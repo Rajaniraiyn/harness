@@ -22,9 +22,10 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::Security::Authentication::Identity as id;
 use windows_sys::Win32::Security::Credentials::SecHandle;
 use windows_sys::core::HRESULT;
+use zeroize::{Zeroize as _, Zeroizing};
 
 use super::super::quic::crypto::Suite;
-use super::{Trust, remote_cert, tls_error, verify_chain, wide};
+use super::{Trust, query, remote_cert, tls_error, verify_chain, wide};
 use crate::{Config, Error, Kind};
 
 /// QUIC transport parameters extension (RFC 9001 §8.2).
@@ -59,7 +60,6 @@ pub(crate) enum Level {
 }
 
 /// A traffic secret `SChannel` derived (its `Debug` leaves the bytes out).
-#[derive(Clone, Copy)]
 pub(crate) struct Secret {
     pub(crate) level: Level,
     /// Ours (client → server) or the server's.
@@ -76,6 +76,12 @@ impl std::fmt::Debug for Secret {
             .field("write", &self.write)
             .field("suite", &self.suite)
             .finish_non_exhaustive()
+    }
+}
+
+impl Drop for Secret {
+    fn drop(&mut self) {
+        self.bytes.zeroize();
     }
 }
 
@@ -329,15 +335,31 @@ impl Tls {
         Ok(p)
     }
 
+    /// Encryption level of the next incoming TLS handshake message.
+    pub(crate) fn read_level(&self) -> Level {
+        if self.complete {
+            Level::App
+        } else if self.read == Level::App {
+            Level::Handshake
+        } else {
+            Level::Initial
+        }
+    }
+
     /// Feed contiguous CRYPTO bytes of the current read level. Returns how
     /// many were consumed (the rest is an incomplete message: feed it again
     /// with more bytes appended).
-    pub(crate) fn feed(&mut self, data: &[u8], p: &mut Progress) -> Result<usize, Error> {
+    pub(crate) fn feed(
+        &mut self,
+        level: Level,
+        data: &[u8],
+        p: &mut Progress,
+    ) -> Result<usize, Error> {
         let mut used = 0;
         // SChannel may stop after each message (EXTRA) or ask to be called
         // again on the same bytes (extension received): loop until it
         // consumes nothing more.
-        while used < data.len() {
+        while used < data.len() && self.read_level() == level {
             let mut input = data[used..].to_vec();
             let (s, extra) = self.step(Some(&mut input), p)?;
             match s {
@@ -446,7 +468,7 @@ impl Tls {
         }
         let mut token = vec![0u8; 8192];
         let mut alert = [0u8; 2];
-        let mut secrets = [0u64; SECRETS * SECRET_BUF / 8 + 1];
+        let mut secrets = Zeroizing::new([0u64; SECRETS * SECRET_BUF / 8 + 1]);
         let mut outs: Vec<id::SecBuffer> = Vec::with_capacity(7);
         outs.push(buf(id::SECBUFFER_TOKEN, token.as_mut_ptr(), token.len()));
         outs.push(buf(id::SECBUFFER_ALERT, alert.as_mut_ptr(), 2));
@@ -520,6 +542,18 @@ impl Tls {
             if self.peer_tp.is_none() {
                 return Err(Error::new(Kind::Tls, "QUIC missing transport parameters"));
             }
+            if !self.complete {
+                let protocol: id::SecPkgContext_ApplicationProtocol =
+                    query(&self.ctx, id::SECPKG_ATTR_APPLICATION_PROTOCOL, "QUIC ALPN")
+                        .inspect_err(|_| self.alert = Some(120))?;
+                if protocol.ProtoNegoStatus != id::SecApplicationProtocolNegotiationStatus_Success
+                    || protocol.ProtocolIdSize != 2
+                    || &protocol.ProtocolId[..2] != b"h3"
+                {
+                    self.alert = Some(120); // no_application_protocol
+                    return Err(Error::new(Kind::Tls, "QUIC ALPN did not negotiate h3"));
+                }
+            }
             self.complete = true;
             self.tp = None;
         } else if !first {
@@ -543,8 +577,7 @@ impl Tls {
             }
             let suite = suite_of(t)?;
             let len = usize::from(t.TrafficSecretSize);
-            let mut bytes = [0u8; 48];
-            if len > bytes.len() {
+            if len > 48 {
                 return Err(Error::new(Kind::Tls, "QUIC traffic secret length"));
             }
             let at = o.pvBuffer.cast::<u8>().cast_const().wrapping_add(SECRET_AT);
@@ -553,7 +586,6 @@ impl Tls {
             // the slot's pointer, not that array's: `SECRET_AT + 48 <=
             // SECRET_BUF`.
             let src = unsafe { std::slice::from_raw_parts(at, len) };
-            bytes[..len].copy_from_slice(src);
             let write = t.TrafficSecretType == id::SecTrafficSecret_Client;
             let level = if write {
                 let l = if self.write == Level::Initial {
@@ -569,13 +601,15 @@ impl Tls {
                 self.read = Level::App;
                 l
             };
-            p.secrets.push(Secret {
+            let mut secret = Secret {
                 level,
                 write,
                 suite,
-                bytes,
+                bytes: [0; 48],
                 len: src.len(),
-            });
+            };
+            secret.bytes[..len].copy_from_slice(src);
+            p.secrets.push(secret);
         }
         let split = split.min(produced);
         p.out[start_level as usize].extend_from_slice(&token[..split]);

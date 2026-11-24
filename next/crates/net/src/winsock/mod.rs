@@ -78,22 +78,39 @@ fn os_error(kind: Kind, context: &'static str, error: &io::Error) -> Error {
     Error::new(kind, context).with_code(code)
 }
 
+/// Build a Winsock client and a fixture-only waiter for a parked HTTP/3 session.
+///
+/// # Errors
+///
+/// Winsock initialization failed.
+#[cfg(net_test_tls)]
+pub fn h3_test_client(
+    config: Config,
+) -> Result<(crate::Client, impl Fn(crate::Url) -> BoxFuture<'static, ()>), Error> {
+    let transport = transport(&config)?;
+    let cache = Arc::clone(&transport.0.alternatives);
+    Ok((
+        crate::Client::with_transport(config, transport),
+        move |url| -> BoxFuture<'static, ()> {
+            let cache = Arc::clone(&cache);
+            Box::pin(std::future::poll_fn(move |cx| {
+                lock(&cache).poll_parked(&url, cx)
+            }))
+        },
+    ))
+}
+
 impl Transport for Winsock {
     fn send(&self, request: Request) -> BoxFuture<'static, Result<Response, Error>> {
         let state = Arc::clone(&self.0);
         Box::pin(async move {
             let response = send(&state, request).await?;
-            if matches!(
-                response.version,
-                crate::Version::Http1 | crate::Version::Http2
-            ) {
-                let old = lock(&state.alternatives).observe(
-                    &response.url,
-                    &response.headers,
-                    std::time::Instant::now(),
-                );
-                drop(old);
-            }
+            quic::Cache::observe(
+                &state.alternatives,
+                &response.url,
+                &response.headers,
+                std::time::Instant::now(),
+            );
             Ok(response)
         })
     }
@@ -128,13 +145,13 @@ async fn send(state: &State, mut request: Request) -> Result<Response, Error> {
             .await?
             {
                 route::Raced::Tcp(opened) => opened,
-                route::Raced::Quic(session) => {
+                route::Raced::Quic(session, connection) => {
                     request.headers.remove("proxy-authorization");
-                    match quic::try_request(session, request).await? {
+                    match quic::try_request(session, request, connection).await? {
                         quic::Attempt::Response(response) => return Ok(response),
-                        quic::Attempt::Unprocessed(retry) => {
+                        quic::Attempt::Fallback(retry) => {
                             request = retry;
-                            let mode = route::Mode::FreshRequest;
+                            let mode = route::Mode::Request;
                             route::open(state, &request.url, &hops, mode, None).await?
                         }
                     }

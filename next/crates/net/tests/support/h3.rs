@@ -108,9 +108,11 @@ async fn reply(
     if request.uri().path() != "/echo" {
         body.extend((0..251u8).cycle().take(1 << 20));
     }
-    let response = http::Response::builder()
-        .header("content-length", body.len())
-        .body(())?;
+    let mut response = http::Response::builder().header("content-length", body.len());
+    if request.uri().path() == "/clear-alt" {
+        response = response.header("alt-svc", "clear");
+    }
+    let response = response.body(())?;
     stream.send_response(response).await?;
     stream.send_data(body.freeze()).await?;
     stream.finish().await?;
