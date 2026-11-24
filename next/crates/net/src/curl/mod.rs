@@ -6,6 +6,8 @@
 //! `ws` is a WebSocket over `curl_ws_*`. The client owns every deadline and redirect: curl
 //! is set up with neither.
 
+#[cfg(target_os = "android")]
+mod dl;
 mod gate;
 mod multi;
 mod sym;

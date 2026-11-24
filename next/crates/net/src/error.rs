@@ -84,7 +84,7 @@ impl Error {
 
     /// This error with a native code attached.
     #[cfg_attr(
-        not(any(test, windows, target_os = "linux")),
+        not(any(test, windows, target_os = "linux", target_os = "android")),
         expect(
             dead_code,
             reason = "the Apple (U8) and Android (U7) stacks attach no native code yet"
