@@ -29,6 +29,15 @@ impl Alternative {
     }
 }
 
+#[derive(Clone, Debug)]
+pub(in super::super) struct Claim(Arc<()>);
+
+#[derive(Debug)]
+pub(in super::super) enum Candidate {
+    Parked(Arc<Session>),
+    Dial(Alternative, Claim),
+}
+
 #[derive(Debug)]
 struct Entry {
     host: String,
@@ -37,7 +46,7 @@ struct Entry {
     retry_at: Option<Instant>,
     session: Option<Arc<Session>>,
     /// A handshake for the endpoint is under way (in a race, or finishing on its own).
-    dialing: bool,
+    dialing: Option<Claim>,
 }
 
 impl Entry {
@@ -47,77 +56,54 @@ impl Entry {
 }
 
 impl Cache {
-    pub(in super::super) fn get(&self, origin: &Url, now: Instant) -> Option<Alternative> {
-        self.0
-            .iter()
-            .find(|entry| {
-                entry.matches(origin)
-                    && entry.alt.expires > now
-                    && entry.retry_at.is_none_or(|at| at <= now)
-            })
-            .map(|entry| entry.alt.clone())
+    pub(in super::super) fn acquire(&mut self, origin: &Url, now: Instant) -> Option<Candidate> {
+        let entry = self.0.iter_mut().find(|entry| {
+            entry.matches(origin)
+                && entry.alt.expires > now
+                && entry.retry_at.is_none_or(|at| at <= now)
+        })?;
+        if let Some(session) = entry.session.as_ref().filter(|session| session.is_open()) {
+            return Some(Candidate::Parked(Arc::clone(session)));
+        }
+        if entry.dialing.is_some() {
+            return None;
+        }
+        let claim = Claim(Arc::new(()));
+        entry.dialing = Some(claim.clone());
+        Some(Candidate::Dial(entry.alt.clone(), claim))
     }
 
-    pub(in super::super) fn session(
-        &self,
-        origin: &Url,
-        alt: &Alternative,
-    ) -> Option<Arc<Session>> {
-        self.0
-            .iter()
-            .find(|entry| entry.matches(origin) && entry.alt.same_endpoint(alt))
-            .and_then(|entry| entry.session.as_ref().filter(|session| session.is_open()))
-            .map(Arc::clone)
+    fn claimed(&mut self, claim: &Claim) -> Option<&mut Entry> {
+        self.0.iter_mut().find(|entry| {
+            entry
+                .dialing
+                .as_ref()
+                .is_some_and(|active| Arc::ptr_eq(&active.0, &claim.0))
+        })
     }
 
     // Return the old connection so its timer can be released outside the caller's cache lock.
     pub(in super::super) fn park(
         &mut self,
-        origin: &Url,
-        alt: &Alternative,
+        claim: &Claim,
         session: &Arc<Session>,
     ) -> Option<Arc<Session>> {
-        let entry = self
-            .0
-            .iter_mut()
-            .find(|entry| entry.matches(origin) && entry.alt.same_endpoint(alt))?;
+        let entry = self.claimed(claim)?;
         entry.retry_at = None;
-        entry.dialing = false;
+        entry.dialing = None;
         entry.session.replace(Arc::clone(session))
     }
 
-    pub(in super::super) fn broken(&mut self, origin: &Url, alt: &Alternative, now: Instant) {
-        if let Some(entry) = self
-            .0
-            .iter_mut()
-            .find(|entry| entry.matches(origin) && entry.alt.same_endpoint(alt))
-        {
+    pub(in super::super) fn broken(&mut self, claim: &Claim, now: Instant) {
+        if let Some(entry) = self.claimed(claim) {
             entry.retry_at = Some(now + BROKEN);
-            entry.dialing = false;
+            entry.dialing = None;
         }
     }
 
-    /// Takes the right to dial `alt`: `false` when a handshake for it is already pending (its
-    /// outcome decides, [`park`](Self::park) or [`broken`](Self::broken)).
-    pub(in super::super) fn claim(&mut self, origin: &Url, alt: &Alternative) -> bool {
-        let Some(entry) = self
-            .0
-            .iter_mut()
-            .find(|entry| entry.matches(origin) && entry.alt.same_endpoint(alt))
-        else {
-            return false;
-        };
-        !std::mem::replace(&mut entry.dialing, true)
-    }
-
-    /// Gives up a claim whose dial ended with no outcome (the request was dropped).
-    pub(in super::super) fn release(&mut self, origin: &Url, alt: &Alternative) {
-        if let Some(entry) = self
-            .0
-            .iter_mut()
-            .find(|entry| entry.matches(origin) && entry.alt.same_endpoint(alt))
-        {
-            entry.dialing = false;
+    pub(in super::super) fn release(&mut self, claim: &Claim) {
+        if let Some(entry) = self.claimed(claim) {
+            entry.dialing = None;
         }
     }
 
@@ -158,7 +144,7 @@ impl Cache {
                 None
             } else {
                 entry.retry_at = None;
-                entry.dialing = false;
+                entry.dialing = None;
                 entry.session.take()
             };
             entry.alt = alt;
@@ -180,7 +166,7 @@ impl Cache {
             alt,
             retry_at: None,
             session: None,
-            dialing: false,
+            dialing: None,
         });
         evicted
     }
@@ -239,6 +225,13 @@ fn parse(item: &str, origin: &Url) -> Option<(Arc<str>, u16, u64)> {
 mod tests {
     use super::*;
 
+    fn claim(cache: &mut Cache, origin: &Url, now: Instant) -> (Alternative, Claim) {
+        let Some(Candidate::Dial(alt, claim)) = cache.acquire(origin, now) else {
+            panic!("expected a dial claim");
+        };
+        (alt, claim)
+    }
+
     #[test]
     fn broken_entry_survives_repeated_advertisements() {
         let origin = Url::try_from("https://example.test/").unwrap();
@@ -250,31 +243,42 @@ mod tests {
         let mut cache = Cache::default();
         let now = Instant::now();
         let _ = cache.observe(&origin, &headers, now);
-        let alt = cache.get(&origin, now).expect("advertised");
+        let (alt, active) = claim(&mut cache, &origin, now);
         assert_eq!(alt.port, 444);
-        assert_eq!(cache.get(&other, now), None);
-        cache.broken(&origin, &alt, now);
+        assert!(cache.acquire(&other, now).is_none());
+        cache.broken(&active, now);
         let _ = cache.observe(&origin, &headers, now);
-        assert_eq!(cache.get(&origin, now + BROKEN / 2), None);
-        assert_eq!(cache.get(&origin, now + BROKEN), Some(alt));
-        assert_eq!(cache.get(&origin, now + Duration::from_secs(600)), None);
+        assert!(cache.acquire(&origin, now + BROKEN / 2).is_none());
+        let (next, _) = claim(&mut cache, &origin, now + BROKEN);
+        assert_eq!(next.host, alt.host);
+        assert_eq!(next.port, alt.port);
+        assert!(
+            cache
+                .acquire(&origin, now + Duration::from_secs(600))
+                .is_none()
+        );
     }
 
     #[test]
-    fn one_handshake_at_a_time_per_endpoint() {
+    fn obsolete_claims_cannot_settle_reinstated_alternatives() {
         let origin = Url::try_from("https://example.test/").unwrap();
         let mut headers = Headers::new();
-        headers.append("alt-svc", "h3=\":443\"; ma=600").unwrap();
         let mut cache = Cache::default();
         let now = Instant::now();
+        headers.append("alt-svc", "h3=\":443\"").unwrap();
         let _ = cache.observe(&origin, &headers, now);
-        let alt = cache.get(&origin, now).expect("advertised");
-        assert!(cache.claim(&origin, &alt));
-        assert!(!cache.claim(&origin, &alt), "pending: no second dial");
-        cache.broken(&origin, &alt, now);
-        assert!(cache.claim(&origin, &alt), "an outcome frees the claim");
-        cache.release(&origin, &alt);
-        assert!(cache.claim(&origin, &alt), "so does giving it up");
+        let (_, stale) = claim(&mut cache, &origin, now);
+        headers.insert("alt-svc", "clear").unwrap();
+        let _ = cache.observe(&origin, &headers, now);
+        headers.insert("alt-svc", "h3=\":443\"").unwrap();
+        let _ = cache.observe(&origin, &headers, now);
+        let (_, fresh) = claim(&mut cache, &origin, now);
+
+        cache.broken(&stale, now);
+        cache.release(&stale);
+        assert!(cache.acquire(&origin, now).is_none(), "one dial in flight");
+        cache.release(&fresh);
+        let _ = claim(&mut cache, &origin, now);
     }
 
     #[test]
@@ -293,13 +297,13 @@ mod tests {
         let now = Instant::now();
         headers.append("alt-svc", "h3=\":443\"").unwrap();
         let _ = cache.observe(&origin, &headers, now);
-        let alt = cache.get(&origin, now).unwrap();
-        cache.broken(&origin, &alt, now);
+        let (_, active) = claim(&mut cache, &origin, now);
+        cache.broken(&active, now);
         headers.insert("alt-svc", "h3=\":8443\"").unwrap();
         let _ = cache.observe(&origin, &headers, now);
-        assert_eq!(cache.get(&origin, now).unwrap().port, 8443);
+        assert_eq!(claim(&mut cache, &origin, now).0.port, 8443);
         headers.insert("alt-svc", "clear").unwrap();
         let _ = cache.observe(&origin, &headers, now);
-        assert_eq!(cache.get(&origin, now), None);
+        assert!(cache.acquire(&origin, now).is_none());
     }
 }

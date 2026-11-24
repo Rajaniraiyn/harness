@@ -18,7 +18,7 @@ use crate::{Error, Request, Response};
 use std::sync::Arc;
 
 pub(super) use self::{
-    altsvc::{Alternative, Cache},
+    altsvc::{Alternative, Cache, Candidate, Claim},
     io::Session,
     tls::Credential,
 };

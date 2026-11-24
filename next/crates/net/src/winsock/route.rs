@@ -77,7 +77,7 @@ pub(super) async fn race(
     hops: &[Option<Url>],
     proxy_auth: Option<&str>,
 ) -> Result<Raced, Error> {
-    use super::{Signal, lock};
+    use super::{Signal, lock, quic::Candidate};
     use std::{
         future::{Future, poll_fn},
         pin::pin,
@@ -92,22 +92,15 @@ pub(super) async fn race(
     {
         return tcp.await.map(Raced::Tcp);
     }
-    let candidate = advertised(&lock(&state.alternatives), origin);
-    let Some((alt, session)) = candidate else {
-        return tcp.await.map(Raced::Tcp);
+    let candidate = lock(&state.alternatives).acquire(origin, Instant::now());
+    let (alt, claim) = match candidate {
+        Some(Candidate::Parked(session)) => return Ok(Raced::Quic(session)),
+        Some(Candidate::Dial(alt, claim)) => (alt, claim),
+        None => return tcp.await.map(Raced::Tcp),
     };
-    if let Some(session) = session {
-        return Ok(Raced::Quic(session));
-    }
-    // One handshake per endpoint at a time: while one is pending its outcome decides, and this
-    // request, which a warm connection would beat anyway, goes straight to TCP.
-    if !lock(&state.alternatives).claim(origin, &alt) {
-        return tcp.await.map(Raced::Tcp);
-    }
     let mut dialing = Dialing {
         cache: Arc::clone(&state.alternatives),
-        origin: origin.clone(),
-        alt: alt.clone(),
+        claim: claim.clone(),
         armed: true,
     };
     let qos = state.config.qos;
@@ -128,13 +121,13 @@ pub(super) async fn race(
             match udp.as_mut().poll(cx) {
                 Poll::Ready(Ok(session)) => {
                     dialing.armed = false;
-                    let old = lock(&state.alternatives).park(origin, &alt, &session);
+                    let old = lock(&state.alternatives).park(&claim, &session);
                     drop(old);
                     return Poll::Ready(Ok(Raced::Quic(session)));
                 }
                 Poll::Ready(Err(_)) => {
                     dialing.armed = false;
-                    lock(&state.alternatives).broken(origin, &alt, Instant::now());
+                    lock(&state.alternatives).broken(&claim, Instant::now());
                     udp_pending = false;
                 }
                 Poll::Pending => {}
@@ -163,7 +156,7 @@ pub(super) async fn race(
                     if udp_pending && let Some(session) = lock(&current).take() {
                         // The handshake now settles the claim.
                         dialing.armed = false;
-                        finish_in_background(&state.alternatives, origin, &alt, &session);
+                        finish_in_background(&state.alternatives, &claim, &session);
                     }
                     return Poll::Ready(Ok(Raced::Tcp(route)));
                 }
@@ -203,29 +196,18 @@ async fn dial(
     .await
 }
 
-/// The alternative `origin` advertises and is not cooling down from, with its parked session.
-fn advertised(
-    cache: &super::quic::Cache,
-    origin: &Url,
-) -> Option<(super::quic::Alternative, Option<Arc<super::quic::Session>>)> {
-    let alt = cache.get(origin, std::time::Instant::now())?;
-    let session = cache.session(origin, &alt);
-    Some((alt, session))
-}
-
 /// A claim on dialing an alternative, given up when the race is dropped before the dial's
 /// outcome is known (a settled outcome, or a hand-off to the background, disarms it).
 struct Dialing {
     cache: Arc<std::sync::Mutex<super::quic::Cache>>,
-    origin: Url,
-    alt: super::quic::Alternative,
+    claim: super::quic::Claim,
     armed: bool,
 }
 
 impl Drop for Dialing {
     fn drop(&mut self) {
         if self.armed {
-            super::lock(&self.cache).release(&self.origin, &self.alt);
+            super::lock(&self.cache).release(&self.claim);
         }
     }
 }
@@ -234,18 +216,17 @@ impl Drop for Dialing {
 /// for the origin's next request, a real failure marks the alternative broken.
 fn finish_in_background(
     cache: &Arc<std::sync::Mutex<super::quic::Cache>>,
-    origin: &Url,
-    alt: &super::quic::Alternative,
+    claim: &super::quic::Claim,
     session: &Arc<super::quic::Session>,
 ) {
-    let (cache, origin, alt) = (Arc::clone(cache), origin.clone(), alt.clone());
+    let (cache, claim) = (Arc::clone(cache), claim.clone());
     session.finish_with(move |session, result| {
         let old = {
             let mut cache = super::lock(&cache);
             if result.is_ok() {
-                cache.park(&origin, &alt, session)
+                cache.park(&claim, session)
             } else {
-                cache.broken(&origin, &alt, std::time::Instant::now());
+                cache.broken(&claim, std::time::Instant::now());
                 None
             }
         };
