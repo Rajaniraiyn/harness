@@ -397,6 +397,7 @@ dependencies = [
  "h2",
  "http",
  "jni",
+ "libc",
  "memchr",
  "miniz_oxide",
  "net",

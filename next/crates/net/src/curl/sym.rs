@@ -7,7 +7,10 @@ use std::{
     sync::OnceLock,
 };
 
-use dlopen2::raw::Library;
+#[cfg(target_os = "android")]
+use super::dl::{Error as DlError, Library};
+#[cfg(not(target_os = "android"))]
+use dlopen2::{Error as DlError, raw::Library};
 
 use super::gate::{self, since};
 use crate::{Error, Kind};
@@ -90,7 +93,7 @@ macro_rules! symbols {
             ///
             /// The declared types are the documented C signatures (curl.h, multi.h,
             /// websockets.h).
-            unsafe fn load(lib: &Library) -> Result<Self, dlopen2::Error> {
+            unsafe fn load(lib: &Library) -> Result<Self, DlError> {
                 Ok(Self {
                     // SAFETY: the caller's contract.
                     $($field: unsafe { lib.symbol($name) }?,)*

@@ -45,8 +45,11 @@ dlopen2 = { workspace = true }
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Networking_WinHttp", "Win32_System_LibraryLoader"] }
 
+# libcurl on Android (Termux) is opened with libc's dlopen: dlopen2 0.9 does not build there
+# (its unix module needs `once_cell` without declaring it).
 [target.'cfg(target_os = "android")'.dependencies]
 jni = { workspace = true }
+libc = { workspace = true }
 
 [dev-dependencies]
 testkit = { workspace = true }
