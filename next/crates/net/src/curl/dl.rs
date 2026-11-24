@@ -11,7 +11,8 @@ use std::{
 #[derive(Debug)]
 pub(super) struct Error;
 
-/// An opened shared library. It is never closed, so symbols stay valid for the process.
+/// An opened shared library. One `sym` rejects is closed on drop; the accepted one is kept
+/// for the process.
 #[derive(Debug)]
 pub(super) struct Library(NonNull<c_void>);
 
@@ -19,6 +20,14 @@ pub(super) struct Library(NonNull<c_void>);
 unsafe impl Send for Library {}
 // SAFETY: as for `Send`.
 unsafe impl Sync for Library {}
+
+impl Drop for Library {
+    fn drop(&mut self) {
+        // SAFETY: the handle is open and closed only here; no symbol of a dropped library is
+        // used (a library that qualifies is kept for the process).
+        unsafe { libc::dlclose(self.0.as_ptr()) };
+    }
+}
 
 impl Library {
     pub(super) fn open(name: &str) -> Result<Self, Error> {
