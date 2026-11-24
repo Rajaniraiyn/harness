@@ -119,6 +119,9 @@ mod tests {
             text: Text::from_static("unsigned"),
             signature: None,
         });
+        assistant
+            .content
+            .push(Content::RedactedThinking(Text::from_static("opaque")));
         assistant.content.push(Content::ToolCall(ToolCall {
             id: CallId::new("toolu_1"),
             name: Text::from_static("read"),
