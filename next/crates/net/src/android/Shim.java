@@ -101,6 +101,9 @@ public final class Shim {
         private final long ptr;
         /** HEAD: no body whatever the headers say. */
         private final boolean bodyless;
+        private final Object lock = new Object();
+        /** A terminal native call ran: ptr is no longer valid. Guarded by lock. */
+        private boolean done;
         /** Set by {@link Shim#request} before the request starts. */
         volatile UrlRequest request;
         private volatile ByteBuffer buffer;
@@ -118,6 +121,19 @@ public final class Shim {
         /** Cancels the request: callable from any thread. */
         public void cancel() {
             request.cancel();
+        }
+
+        /**
+         * Upcalls into Rust are serialized with the terminal one: a multi-threaded executor may
+         * run a cancellation while a read callback is still delivering, and the terminal call
+         * frees what ptr leases.
+         */
+        private boolean response(UrlResponseInfo i, boolean redirect) {
+            synchronized (lock) {
+                return !done
+                        && nOnResponse(
+                                ptr, i.getHttpStatusCode(), headers(i), i.getNegotiatedProtocol(), redirect);
+            }
         }
 
         /** Flat name/value array of the response headers, in wire order. */
@@ -164,13 +180,13 @@ public final class Shim {
         @Override
         public void onRedirectReceived(UrlRequest r, UrlResponseInfo i, String newUrl) {
             // The client owns redirects: hand over the 3xx and stop here.
-            nOnResponse(ptr, i.getHttpStatusCode(), headers(i), i.getNegotiatedProtocol(), true);
+            response(i, true);
             r.cancel();
         }
 
         @Override
         public void onResponseStarted(UrlRequest r, UrlResponseInfo i) {
-            if (!nOnResponse(ptr, i.getHttpStatusCode(), headers(i), i.getNegotiatedProtocol(), false)) {
+            if (!response(i, false)) {
                 r.cancel(); // an unusable head: nOnCanceled settles it
                 return;
             }
@@ -184,24 +200,37 @@ public final class Shim {
             // Cleared before Rust can stop: a resume reads into this buffer at once.
             int n = b.position();
             b.clear();
-            if (nOnBody(ptr, b, n)) r.read(b);
+            boolean more;
+            synchronized (lock) {
+                more = !done && nOnBody(ptr, b, n);
+            }
+            if (more) r.read(b);
         }
 
         @Override
         public void onSucceeded(UrlRequest r, UrlResponseInfo i) {
-            nOnSuccess(ptr);
+            synchronized (lock) {
+                done = true;
+                nOnSuccess(ptr);
+            }
         }
 
         @Override
         public void onFailed(UrlRequest r, UrlResponseInfo i, HttpException e) {
             int code = e instanceof NetworkException ? ((NetworkException) e).getErrorCode() : -1;
             String message = e != null && e.getMessage() != null ? e.getMessage() : "";
-            nOnFailure(ptr, code, message);
+            synchronized (lock) {
+                done = true;
+                nOnFailure(ptr, code, message);
+            }
         }
 
         @Override
         public void onCanceled(UrlRequest r, UrlResponseInfo i) {
-            nOnCanceled(ptr);
+            synchronized (lock) {
+                done = true;
+                nOnCanceled(ptr);
+            }
         }
 
         /**
