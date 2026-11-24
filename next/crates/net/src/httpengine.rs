@@ -19,6 +19,14 @@ use crate::{
     exchange::{BodySender, Head, Pushed, Sender},
 };
 
+/// The most request-body bytes staged for one upload. HttpEngine pulls an upload on its own
+/// executor and cannot wait for a stream, so the body is gathered first; this bounds that
+/// memory (and is far below a Java array's limit).
+const MAX_UPLOAD: NonZeroUsize = match NonZeroUsize::new(64 << 20) {
+    Some(n) => n,
+    None => unreachable!(),
+};
+
 /// Where a transfer is.
 enum Stage {
     /// The head is owed.
@@ -217,12 +225,12 @@ pub(crate) const fn priority(qos: Qos) -> i32 {
 ///
 /// # Errors
 ///
-/// [`Kind::Protocol`] when a declared length is not the bytes the body yields, or the body's
-/// own error. (A body over 2 GiB does not fit a Java array: the request then fails with
-/// [`Kind::Io`].)
+/// [`Kind::BodyLimit`] over [`MAX_UPLOAD`] bytes (a declared length over it is refused before
+/// the body is read), [`Kind::Protocol`] when a declared length is not the bytes the body
+/// yields, or the body's own error.
 pub(crate) async fn upload(body: Body) -> Result<Option<Bytes>, Error> {
     let declared = body.len();
-    let bytes = body.collect(NonZeroUsize::MAX).await?;
+    let bytes = body.collect(MAX_UPLOAD).await?;
     if declared.is_some_and(|len| len != bytes.len() as u64) {
         return Err(Error::new(Kind::Protocol, "body length"));
     }
@@ -428,6 +436,19 @@ mod tests {
     fn an_upload_is_one_buffer_or_none() {
         assert!(block(upload(Body::empty())).unwrap().is_none());
         assert_eq!(&*block(upload(Body::full("abc"))).unwrap().unwrap(), b"abc");
+    }
+
+    #[test]
+    fn an_upload_over_the_cap_is_refused_before_it_is_read() {
+        struct Never;
+        impl Stream for Never {
+            type Item = Result<Bytes, Error>;
+            fn poll_next(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+                Poll::Pending
+            }
+        }
+        let body = Body::from_stream(Never, Some(MAX_UPLOAD.get() as u64 + 1));
+        assert_eq!(block(upload(body)).unwrap_err().kind, Kind::BodyLimit);
     }
 
     #[test]
