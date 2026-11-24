@@ -1,4 +1,6 @@
 /target
+/next/target
+/next/bench/target
 mise.local.toml
 .mise.local.toml
 .elan/
