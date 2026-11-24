@@ -565,8 +565,8 @@ fn mods_from_param(param: u32) -> Mods {
     .fold(Mods::NONE, |all, (_, m)| all | m)
 }
 
-/// Totality checks shared by the exhaustive test and the Kani proof.
-#[cfg(any(test, kani))]
+/// Totality checks for the exhaustive tests.
+#[cfg(test)]
 mod checks {
     use super::Decoder;
 
@@ -1203,14 +1203,105 @@ mod tests {
 
 #[cfg(kani)]
 mod verify {
-    /// Any byte sequence of up to 2 bytes decodes without panicking.
+    use super::*;
+
+    fn any_mods() -> Mods {
+        Mods(kani::any::<u8>() & 0xf)
+    }
+
+    fn any_params() -> Params {
+        Params {
+            fields: kani::any(),
+            at: kani::any(),
+            sub: kani::any(),
+            event: kani::any(),
+            seen: kani::any(),
+            marker: kani::any(),
+            inter: kani::any(),
+            bad: kani::any(),
+        }
+    }
+
+    /// What every reachable state keeps true: at most six fields, a UTF-8 character
+    /// partly read of two to four bytes, and a partial end marker shorter than the marker.
+    fn well_formed(state: &State) -> bool {
+        match *state {
+            State::Csi { params, .. } => params.at <= 5,
+            State::Utf8 { len, want, .. } => (2..=4).contains(&want) && (1..want).contains(&len),
+            State::Paste { matched } => usize::from(matched) < PASTE_END.len(),
+            _ => true,
+        }
+    }
+
+    /// From `state`, any byte (or the flush after silence) runs without panicking or
+    /// overflowing and leaves a well-formed state. From every well-formed state, that is
+    /// the decoder total on any input, by induction on its length.
+    fn steps_from(state: State) {
+        kani::assume(well_formed(&state));
+        let mut decoder = Decoder {
+            state,
+            paste: Vec::new(),
+        };
+        if kani::any() {
+            let _ = decoder.flush();
+        } else {
+            let _ = decoder.step(kani::any());
+        }
+        assert!(well_formed(&decoder.state));
+    }
+
+    /// The states without a parameter list, a character or a paste.
     #[kani::proof]
-    #[kani::unwind(4)]
+    #[kani::unwind(5)]
     #[kani::solver(cadical)]
     fn decoder_is_total() {
-        let bytes: [u8; 2] = kani::any();
-        let len: usize = kani::any();
-        kani::assume(len <= bytes.len());
-        super::checks::decode_all(&bytes[..len]);
+        let alt = any_mods();
+        steps_from(match kani::any::<u8>() % 5 {
+            0 => State::Ground,
+            1 => State::Esc { alt },
+            2 => State::Ss3 {
+                alt,
+                mods: kani::any(),
+            },
+            3 => State::Linux { alt },
+            _ => State::Osc {
+                seen: kani::any(),
+                esc: kani::any(),
+            },
+        });
+    }
+
+    /// A sequence in its parameters, whatever they hold.
+    #[kani::proof]
+    #[kani::unwind(8)]
+    #[kani::solver(cadical)]
+    fn csi_is_total() {
+        steps_from(State::Csi {
+            alt: any_mods(),
+            params: any_params(),
+        });
+    }
+
+    /// A UTF-8 character part read, whatever its bytes.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    #[kani::solver(cadical)]
+    fn utf8_is_total() {
+        steps_from(State::Utf8 {
+            alt: any_mods(),
+            bytes: kani::any(),
+            len: kani::any(),
+            want: kani::any(),
+        });
+    }
+
+    /// A paste part matched against its end marker.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    #[kani::solver(cadical)]
+    fn paste_is_total() {
+        steps_from(State::Paste {
+            matched: kani::any(),
+        });
     }
 }

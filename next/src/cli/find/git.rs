@@ -64,15 +64,21 @@ fn is_safe(path: &[u8]) -> bool {
     if windows && path.first().is_some_and(u8::is_ascii_alphabetic) && path.get(1) == Some(&b':') {
         return false;
     }
-    path.split(|&b| b == b'/').all(|component| {
-        !component.is_empty()
-            && component.split(|&b| b == b'\\').all(|piece| {
-                !is_dotgit(piece)
-                    && (!windows || !(piece.is_empty() || piece == b"." || piece == b".."))
-            })
-            && component != b"."
-            && component != b".."
-    })
+    path.split(|&b| b == b'/').all(is_safe_component)
+}
+
+/// Whether one `/`-separated component of an index path is acceptable: not empty, not `.`
+/// or `..`, and no piece of it (split at `\`) names the repository directory; on Windows,
+/// where `\` separates too, no piece is empty, `.` or `..` either.
+fn is_safe_component(component: &[u8]) -> bool {
+    let windows = cfg!(windows);
+    !component.is_empty()
+        && component != b"."
+        && component != b".."
+        && component.split(|&b| b == b'\\').all(|piece| {
+            !is_dotgit(piece)
+                && (!windows || !(piece.is_empty() || piece == b"." || piece == b".."))
+        })
 }
 
 /// The offset of the first NUL in `d` (a seam: a proof replaces memchr's scan, which
@@ -608,7 +614,7 @@ pub(super) mod tests {
 
 #[cfg(kani)]
 mod verify {
-    use super::{decode, is_safe, nul_at, varint};
+    use super::{decode, is_dotgit, is_safe, is_safe_component, nul_at, varint};
 
     /// Any 6 bytes: the varint decoder never panics or overflows.
     #[kani::proof]
@@ -649,18 +655,33 @@ mod verify {
         let _ = decode(&d, 0);
     }
 
-    /// Any 3 bytes: a path accepted has no empty component, so it neither
-    /// starts nor ends with a separator and has no doubled one. The separators
-    /// are the platform's: a backslash is a name byte off Windows.
+    /// `is_dotgit` as any answer: which names it refuses does not matter to the shape of
+    /// the components `is_safe_component` accepts, and its UTF-8 and case folding are too
+    /// much for CBMC to carry through the split.
+    fn is_dotgit_any(_: &[u8]) -> bool {
+        kani::any()
+    }
+
+    /// Any component of up to 4 bytes, whatever `is_dotgit` answers: one accepted is not
+    /// empty, `.` or `..`, and (a path is accepted when every `/` component is) so an
+    /// accepted path neither starts nor ends with a separator nor doubles one. On Windows
+    /// a `\` separates too: no accepted component starts or ends with one or doubles one.
     #[kani::proof]
-    #[kani::unwind(5)]
+    #[kani::unwind(6)]
     #[kani::solver(cadical)]
+    #[kani::stub(is_dotgit, is_dotgit_any)]
     fn safe_paths_have_no_empty_component() {
-        let d: [u8; 3] = kani::any();
-        if is_safe(&d) {
-            let sep = |b: &u8| *b == b'/' || (cfg!(windows) && *b == b'\\');
-            assert!(!d.first().is_some_and(sep) && !d.last().is_some_and(sep));
-            assert!(!d.windows(2).any(|w| sep(&w[0]) && sep(&w[1])));
+        let d: [u8; 4] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= d.len());
+        let component = &d[..len];
+        if is_safe_component(component) {
+            assert!(!component.is_empty() && component != b"." && component != b"..");
+            if cfg!(windows) {
+                let sep = |b: &u8| *b == b'\\';
+                assert!(!component.first().is_some_and(sep) && !component.last().is_some_and(sep));
+                assert!(!component.windows(2).any(|w| sep(&w[0]) && sep(&w[1])));
+            }
         }
     }
 }
