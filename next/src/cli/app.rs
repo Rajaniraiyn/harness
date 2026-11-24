@@ -232,7 +232,7 @@ impl Piped {
                 None => return Poll::Ready(Ok(())),
                 Some(Ok(line)) if is_exit(line.trim()) => return Poll::Ready(Ok(())),
                 Some(Ok(line)) if !line.trim().is_empty() => {
-                    self.chat.submit(line.trim().to_owned())
+                    self.chat.submit(line.trim().to_owned());
                 }
                 Some(Ok(_)) => {}
                 // A line that is not text, or too long: reported, and the next one is read.
