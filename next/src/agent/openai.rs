@@ -1,6 +1,14 @@
 //! The `OpenAI` chat-completions provider (also compatible local servers).
 
-use std::{borrow::Cow, collections::VecDeque, fmt};
+use std::{
+    borrow::Cow,
+    collections::VecDeque,
+    fmt,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 
 use net::{Client, Url};
 
@@ -21,11 +29,15 @@ use crate::agent::{
 /// `image_url` part (PNG, JPEG, GIF, WebP as a data URL), a `file` part (PDF) or, for any
 /// other type, a text note saying it was not sent. Servers differ in the details this
 /// provider tolerates: reasoning text in `reasoning_content` or `reasoning`, tool call
-/// fragments without an `index` (their position counts), a `stop` finish after tool calls
+/// fragments without an `index` (a new `id` or a name begins a call, anything else
+/// continues the last), calls without an `id` (one is made up), a `stop` finish after tool calls
 /// (it means `tool_calls`), usage and `finish_reason` in different chunks, no usage and no
 /// `[DONE]`.
 pub struct OpenAi {
     endpoint: Endpoint,
+    /// Numbers the ids made up for calls the server left without one: unique over the
+    /// provider's life, so no two steps of a turn share one.
+    ids: Arc<AtomicU64>,
 }
 
 impl OpenAi {
@@ -42,6 +54,7 @@ impl OpenAi {
     #[must_use]
     pub fn new(client: Client, base: Url, credentials: Option<Credentials>, model: &str) -> Self {
         Self {
+            ids: Arc::default(),
             endpoint: Endpoint::new(
                 client,
                 &base,
@@ -59,7 +72,7 @@ impl fmt::Debug for OpenAi {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("OpenAi")
             .field("endpoint", &self.endpoint)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -67,7 +80,10 @@ impl Provider for OpenAi {
     fn stream(&self, request: ModelRequest<'_>) -> BoxStream<'static, Result<Delta, Error>> {
         let body = body(&request, self.endpoint.model());
         let decoder = Decoder {
-            state: State::default(),
+            state: State {
+                ids: Arc::clone(&self.ids),
+                ..State::default()
+            },
             event,
             end: |state, out| {
                 // A server that never says `[DONE]` still ended a step it finished.
@@ -280,6 +296,9 @@ struct State {
     usage: Usage,
     /// The `index` of every tool call begun.
     calls: Vec<u32>,
+    /// The id of the call begun last, to tell a fragment that continues it from a new call.
+    last_id: String,
+    ids: Arc<AtomicU64>,
 }
 
 impl State {
@@ -331,13 +350,8 @@ fn event(state: &mut State, data: &str, out: &mut VecDeque<Delta>) -> Result<(),
                 Delta::Thinking,
                 out,
             );
-            for (position, call) in delta
-                .get("tool_calls")
-                .into_iter()
-                .flat_map(Value::items)
-                .enumerate()
-            {
-                tool_call(state, position, call, out)?;
+            for call in delta.get("tool_calls").into_iter().flat_map(Value::items) {
+                tool_call(state, call, out)?;
             }
         }
         if let Some(reason) = choice.get("finish_reason").and_then(Value::str) {
@@ -360,35 +374,44 @@ fn event(state: &mut State, data: &str, out: &mut VecDeque<Delta>) -> Result<(),
 
 /// One entry of a `tool_calls` delta: the first fragment of a call starts it, every fragment
 /// may carry a piece of its arguments.
-fn tool_call(
-    state: &mut State,
-    position: usize,
-    call: Value<'_>,
-    out: &mut VecDeque<Delta>,
-) -> Result<(), Error> {
-    let index = match call.get("index") {
-        Some(index) => index
+fn tool_call(state: &mut State, call: Value<'_>, out: &mut VecDeque<Delta>) -> Result<(), Error> {
+    let function = call.get("function");
+    let id = call
+        .get("id")
+        .and_then(Value::str)
+        .filter(|id| !id.is_empty());
+    let name = function
+        .and_then(|f| f.get("name"))
+        .and_then(Value::str)
+        .filter(|name| !name.is_empty());
+    let malformed = || Error::Decode("malformed chunk");
+    let index = match (call.get("index"), state.calls.last()) {
+        (Some(index), _) => index
             .uint()
             .and_then(|n| u32::try_from(n).ok())
-            .ok_or(Error::Decode("malformed chunk"))?,
-        None => u32::try_from(position).map_err(|_| Error::Decode("malformed chunk"))?,
+            .ok_or_else(malformed)?,
+        // Without an index, an id other than the last call's, or a name where there is no id,
+        // begins a call; anything else continues the last.
+        (None, Some(&last)) => match (&id, &name) {
+            (Some(id), _) if **id != *state.last_id => {
+                u32::try_from(state.calls.len()).map_err(|_| malformed())?
+            }
+            (None, Some(_)) => u32::try_from(state.calls.len()).map_err(|_| malformed())?,
+            _ => last,
+        },
+        (None, None) => 0,
     };
-    let function = call.get("function");
     if !state.calls.contains(&index) {
         state.calls.push(index);
-        let id = call
-            .get("id")
-            .and_then(Value::str)
-            .filter(|id| !id.is_empty())
-            .map_or_else(|| format!("call_{index}"), Cow::into_owned);
-        let name = function
-            .and_then(|f| f.get("name"))
-            .and_then(Value::str)
-            .unwrap_or_default();
+        let id = id.map_or_else(
+            || format!("call_{}", state.ids.fetch_add(1, Ordering::Relaxed)),
+            Cow::into_owned,
+        );
+        state.last_id.clone_from(&id);
         out.push_back(Delta::ToolCallStart {
             index,
             id: CallId::new(id),
-            name: Text::from(name.into_owned()),
+            name: Text::from(name.unwrap_or_default().into_owned()),
         });
     }
     // Arguments are a JSON text in a string; a server that sends an object sends the text too.
@@ -559,6 +582,56 @@ mod tests {
         ] {
             assert_eq!(stop_reason(reason), want);
         }
+    }
+
+    #[test]
+    fn calls_without_ids_get_ids_no_two_steps_share() {
+        let ids = Arc::<AtomicU64>::default();
+        let step = || {
+            let mut state = State {
+                ids: Arc::clone(&ids),
+                ..State::default()
+            };
+            let mut out = VecDeque::new();
+            let chunk = r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"a","arguments":"{}"}}]}}]}"#;
+            event(&mut state, chunk, &mut out).expect("decodes");
+            out.into_iter().next()
+        };
+        let id = |delta| match delta {
+            Some(Delta::ToolCallStart { id, .. }) => id,
+            other => panic!("no start: {other:?}"),
+        };
+        assert_ne!(id(step()), id(step()));
+    }
+
+    #[test]
+    fn index_less_fragments_in_separate_chunks_are_separate_calls() {
+        let deltas = decode(&[
+            r#"{"choices":[{"delta":{"tool_calls":[{"id":"c1","function":{"name":"a","arguments":"{\"x\":"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"function":{"arguments":"1}"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"id":"c1","function":{"arguments":""}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"id":"c2","function":{"name":"b","arguments":"{}"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"function":{"name":"c","arguments":"{}"}}]}}]}"#,
+            r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
+        ])
+        .expect("decodes");
+        let start = |index, id: &str, name: &str| Delta::ToolCallStart {
+            index,
+            id: CallId::new(id.to_owned()),
+            name: Text::from(name.to_owned()),
+        };
+        let input = |index, fragment: &str| Delta::ToolCallInput {
+            index,
+            fragment: Text::from(fragment.to_owned()),
+        };
+        assert_eq!(
+            deltas[..3],
+            [start(0, "c1", "a"), input(0, "{\"x\":"), input(0, "1}")]
+        );
+        assert_eq!(deltas[3..5], [start(1, "c2", "b"), input(1, "{}")]);
+        assert!(
+            matches!(&deltas[5], Delta::ToolCallStart { index: 2, name, .. } if &**name == "c")
+        );
     }
 
     #[test]
