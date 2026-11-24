@@ -113,7 +113,10 @@ license.workspace = true
 workspace = true
 
 [features]
-default = ["anthropic", "openai", "shell", "files"]
+default = ["cli"]
+# The reference CLI (`src/main.rs`): the full composition, both providers and both tools,
+# plus its argument lexer. A library build turns it off (`default-features = false`).
+cli = ["anthropic", "openai", "shell", "files", "dep:lexopt"]
 # Providers and tools (SPEC §C.6).
 anthropic = []
 openai = []
@@ -126,6 +129,16 @@ winsock = ["net/winsock"]
 # `From` conversions to and from the `http` crate (SPEC §A28).
 http = ["net/http"]
 
+[[bin]]
+name = "harness"
+path = "src/main.rs"
+required-features = ["cli"]
+
+[[test]]
+name = "cli"
+path = "tests/cli.rs"
+required-features = ["cli"]
+
 [dependencies]
 rt = { workspace = true }
 net = { workspace = true }
@@ -134,7 +147,7 @@ futures-core = { workspace = true }
 zeroize = { workspace = true }
 serde = { workspace = true, optional = true, features = ["derive", "std"] }
 # CLI side (src/cli): lexopt lexes argv (one dependency, no derive); U10 / U12 add memchr.
-lexopt = { workspace = true }
+lexopt = { workspace = true, optional = true }
 memchr = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]

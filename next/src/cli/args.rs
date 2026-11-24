@@ -32,9 +32,7 @@ pub(crate) struct Chat {
 pub(crate) enum Provider {
     /// Offline: the model repeats the prompt.
     Echo,
-    #[cfg(feature = "anthropic")]
     Anthropic,
-    #[cfg(feature = "openai")]
     OpenAi,
 }
 
@@ -61,9 +59,7 @@ impl FromStr for Model {
         let (provider, name) = raw.split_once(':').unwrap_or((raw, ""));
         let provider = match provider {
             "echo" if name.is_empty() => return Ok(Self::default()),
-            #[cfg(feature = "anthropic")]
             "anthropic" => Provider::Anthropic,
-            #[cfg(feature = "openai")]
             "openai" => Provider::OpenAi,
             _ => return Err("expected `echo` or `<provider>:<model>`"),
         };
@@ -81,9 +77,7 @@ impl fmt::Display for Model {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.provider {
             Provider::Echo => f.write_str("echo"),
-            #[cfg(feature = "anthropic")]
             Provider::Anthropic => write!(f, "anthropic:{}", self.name),
-            #[cfg(feature = "openai")]
             Provider::OpenAi => write!(f, "openai:{}", self.name),
         }
     }
@@ -537,7 +531,6 @@ mod tests {
             "a bare name has no provider"
         );
         assert!("nope:x".parse::<Model>().is_err(), "unknown provider");
-        #[cfg(feature = "anthropic")]
         {
             let model: Model = "anthropic:claude-x".parse().unwrap();
             assert_eq!(
@@ -547,14 +540,12 @@ mod tests {
             assert_eq!(model.to_string(), "anthropic:claude-x");
             assert!("anthropic:".parse::<Model>().is_err(), "a name is needed");
         }
-        #[cfg(feature = "openai")]
         {
             let model: Model = "openai:llama3:8b".parse().unwrap();
             assert_eq!(model.name, "llama3:8b", "only the first colon splits");
         }
     }
 
-    #[cfg(all(feature = "anthropic", feature = "openai"))]
     #[test]
     fn base_belongs_to_a_remote_provider() {
         let chat = |argv: &[&str]| match root(&mut Parser::from_args(argv)) {

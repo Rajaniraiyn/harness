@@ -15,13 +15,9 @@ use std::{
     task::{Context, Poll, ready},
 };
 
-#[cfg(feature = "files")]
 use harness::agent::files::{ListDir, ReadFile, WriteFile};
-#[cfg(feature = "openai")]
 use harness::agent::openai::OpenAi;
-#[cfg(feature = "shell")]
 use harness::agent::shell::Shell;
-#[cfg(feature = "anthropic")]
 use harness::agent::{Credentials, anthropic::Anthropic};
 use harness::{
     Stream,
@@ -41,7 +37,6 @@ const SYSTEM: &str = "You are harness, a command-line assistant. \
 Use your tools to read, list and change files and to run programs in the working directory.";
 
 /// `OpenAI`'s own endpoint, for `openai:` models without `--base`.
-#[cfg(feature = "openai")]
 const OPENAI_BASE: &str = "https://api.openai.com/v1";
 
 /// Where the chat's output goes.
@@ -117,13 +112,11 @@ impl Session {
 fn build(model: &args::Model, base: Option<&Url>) -> io::Result<Agent> {
     let agent = match model.provider {
         Provider::Echo => Agent::new(Echo),
-        #[cfg(feature = "anthropic")]
         Provider::Anthropic => {
             let base = url(base, Anthropic::DEFAULT_BASE)?;
             let credentials = Credentials::env(Anthropic::ENV_VAR);
             Agent::new(Anthropic::new(client()?, base, credentials, &model.name))
         }
-        #[cfg(feature = "openai")]
         Provider::OpenAi => {
             let base = url(base, OPENAI_BASE)?;
             // A local server needs no key; anything else is looked up per request.
@@ -133,9 +126,7 @@ fn build(model: &args::Model, base: Option<&Url>) -> io::Result<Agent> {
         }
     };
     let workdir = env::current_dir()?;
-    #[cfg(feature = "shell")]
     let agent = agent.tool(Shell::new());
-    #[cfg(feature = "files")]
     let agent = agent
         .tool(ReadFile::new())
         .tool(WriteFile::new())
@@ -144,7 +135,6 @@ fn build(model: &args::Model, base: Option<&Url>) -> io::Result<Agent> {
 }
 
 /// The HTTP client, identified as this program.
-#[cfg(any(feature = "anthropic", feature = "openai"))]
 fn client() -> io::Result<Client> {
     let mut config = Config::default();
     config.user_agent = concat!("harness/", env!("CARGO_PKG_VERSION")).into();
@@ -152,7 +142,6 @@ fn client() -> io::Result<Client> {
 }
 
 /// `base`, or the provider's own endpoint.
-#[cfg(any(feature = "anthropic", feature = "openai"))]
 fn url(base: Option<&Url>, default: &str) -> io::Result<Url> {
     match base {
         Some(base) => Ok(base.clone()),
@@ -161,7 +150,6 @@ fn url(base: Option<&Url>, default: &str) -> io::Result<Url> {
 }
 
 /// `localhost` and the loopback addresses.
-#[cfg(feature = "openai")]
 fn is_loopback(url: &Url) -> bool {
     url.host() == "localhost"
         || url
@@ -436,7 +424,6 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "openai")]
     #[test]
     fn local_servers_get_no_key() {
         let loopback = |url: &str| is_loopback(&url.parse().unwrap());
