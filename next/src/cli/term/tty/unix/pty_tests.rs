@@ -128,7 +128,7 @@ async fn next(term: &mut Term) -> Event {
 
 async fn say(term: &mut Term, text: &str) {
     term.print(text);
-    term.flush().await.expect("flush");
+    poll_fn(|cx| term.poll_flush(cx)).await.expect("flush");
 }
 
 fn key(c: char) -> Event {

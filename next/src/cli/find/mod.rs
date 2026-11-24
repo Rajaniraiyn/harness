@@ -5,7 +5,7 @@ mod git;
 mod repo;
 mod score;
 
-pub(crate) use files::{Entry, Files, Hit, Scratch};
+pub(crate) use files::{Files, Scratch};
 pub(crate) use repo::{Repo, Stamp};
 
 /// A `find` failure. `Copy` and allocation-free: the kind is data, not text.

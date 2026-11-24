@@ -138,6 +138,7 @@ impl Editor {
     }
 
     /// Applies `events` lazily, yielding one [`Outcome`] per event as it is consumed.
+    #[cfg(test)]
     pub(crate) fn events<'a, I>(&'a mut self, events: I) -> impl Iterator<Item = Outcome> + 'a
     where
         I: IntoIterator<Item = Event>,
@@ -202,11 +203,13 @@ impl Editor {
     }
 
     /// Iterates the history, oldest first.
+    #[cfg(test)]
     pub(crate) fn history(&self) -> impl DoubleEndedIterator<Item = &str> {
         self.history.iter()
     }
 
     /// Appends `entry` to the history, skipping empty entries and repeats of the last one.
+    #[cfg(test)]
     pub(crate) fn push_history(&mut self, entry: &str) {
         self.history.push(entry);
     }

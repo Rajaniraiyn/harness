@@ -178,6 +178,7 @@ pub(super) struct Caps {
 
 impl Caps {
     /// A terminal that shows everything.
+    #[cfg(test)]
     pub(super) const ALL: Self = Self {
         marks: true,
         sync: true,
@@ -345,6 +346,16 @@ impl Painter {
     /// U+FFFD for C1). The live frame is erased; [`draw`](Painter::draw) shows it again, in
     /// the same synchronized block.
     pub(super) fn print(&mut self, text: &str) {
+        self.print_styled(text, None);
+    }
+
+    /// [`print`](Painter::print) in `style`, reset after the text, for the host's secondary
+    /// output (a tool's, the model's reasoning).
+    pub(super) fn print_dim(&mut self, text: &str) {
+        self.print_styled(text, Some(Style::DIM));
+    }
+
+    fn print_styled(&mut self, text: &str, style: Option<Style>) {
         // A CR that ended the last print waits for what follows: before an LF it is half of
         // a line end.
         let joined;
@@ -366,6 +377,9 @@ impl Painter {
             self.begin();
             self.erase();
         }
+        if let Some(style) = style {
+            self.out.extend_from_slice(sgr(style, self.caps).as_bytes());
+        }
         let from = self.out.len();
         escape_into(&mut self.out, text);
         let staged = std::str::from_utf8(&self.out[from..]).unwrap_or_default();
@@ -380,6 +394,9 @@ impl Painter {
             open.advance(line.trim_end_matches('\r'), self.cols);
         }
         self.open = (open.total > 0).then_some(open);
+        if style.is_some() {
+            self.out.extend_from_slice(RESET.as_bytes());
+        }
         if live {
             self.end();
         }
@@ -765,6 +782,19 @@ mod tests {
         assert_eq!(
             take(&mut p),
             "\x1b[?2026h\x1b[?25l\x1b[0;2ma\x1b[0;7mb\x1b[0;4mc\x1b[0m\x1b[?25h\x1b[?2026l"
+        );
+    }
+
+    #[test]
+    fn dim_print_resets_before_the_frame_returns() {
+        let mut p = Painter::new(40, Caps::ALL);
+        p.print_dim("a\nb");
+        assert_eq!(take(&mut p), "\x1b[0;2ma\r\nb\x1b[0m");
+        p.print("c");
+        assert_eq!(
+            take(&mut p),
+            "c",
+            "an open dim line continues in the plain style"
         );
     }
 

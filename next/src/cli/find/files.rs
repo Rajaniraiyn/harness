@@ -49,6 +49,13 @@ impl Candidate {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Entry<'a> {
     /// Exact index path bytes (a prefix for a folder), which may be non-UTF-8.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the CLI shows no raw bytes; the finder's tests read it"
+        )
+    )]
     pub(crate) raw: &'a [u8],
     /// Display form of the path, with invalid UTF-8 replaced by U+FFFD.
     pub(crate) path: &'a str,
@@ -62,6 +69,13 @@ pub(crate) struct Hit<'a> {
     /// The matched candidate.
     pub(crate) entry: Entry<'a>,
     /// Higher is better; empty-query hits have score zero.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the CLI shows no scores; the finder's tests read it"
+        )
+    )]
     pub(crate) score: u32,
     /// Matched character indices in the display path, in ascending order.
     pub(crate) marks: &'a [u32],
@@ -109,6 +123,7 @@ impl Files {
     ///
     /// [`Error::Corrupt`] for malformed bytes or excessive path expansion.
     /// [`Error::Unsupported`] for an unsupported version or required extension.
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn parse(index: &[u8]) -> Result<Files, Error> {
         let paths = match git::decode(index, 20) {
             Ok(paths) => paths,
@@ -216,6 +231,7 @@ impl Files {
     }
 
     /// Whether the listing has no candidates.
+    #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
@@ -742,6 +758,7 @@ mod tests {
     }
 
     /// A synthetic index of 120k paths for the timing tests.
+    #[cfg(unix)]
     fn large_index() -> Files {
         const DIRS: [&str; 8] = [
             "src", "crates", "tests", "docs", "lib", "app", "util", "core",

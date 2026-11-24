@@ -77,6 +77,7 @@ rustix = { version = "1", default-features = false, features = ["std"] }
 serde = { version = "1", default-features = false }
 zeroize = { version = "1", default-features = false, features = ["alloc"] }
 windows-sys = { version = "0.61", default-features = false }
+lexopt = "0.3"
 miniz_oxide = { version = "0.9", default-features = false }
 # Signal dispositions (rustix has no sigaction) and the errno slot a handler preserves.
 libc = { version = "0.2", default-features = false }
@@ -131,7 +132,8 @@ bytes = { workspace = true }
 futures-core = { workspace = true }
 zeroize = { workspace = true }
 serde = { workspace = true, optional = true, features = ["derive", "std"] }
-# CLI side (src/cli): U16 adds lexopt; U10 / U12 add memchr.
+# CLI side (src/cli): lexopt lexes argv (one dependency, no derive); U10 / U12 add memchr.
+lexopt = { workspace = true }
 memchr = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
@@ -150,6 +152,10 @@ unicode-segmentation = { workspace = true }
 unicode-width = { workspace = true }
 # The `serde` feature's round-trip tests.
 serde_json = "1"
+# The examples run the SDK under other executors (U16): tokio's multi-thread
+# runtime and the `futures` thread-pool executor.
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+futures = { version = "0.3", default-features = false, features = ["std", "executor", "thread-pool"] }
 
 [target.'cfg(unix)'.dev-dependencies]
 # The tty host's tests open a pty pair.
