@@ -3,7 +3,10 @@
 //! A [`Child`] owns its whole process tree. On Windows the child is placed in a
 //! job object with `KILL_ON_JOB_CLOSE`, so closing the job kills every descendant.
 //! On Unix the child leads its own process group, and [`Child::terminate`] and
-//! [`Child::kill`] signal the group.
+//! [`Child::kill`] signal the group. That is the Unix contract: a descendant that leaves
+//! the group (`setsid`, `setpgid`, a daemon's double fork) is outside the tree and
+//! outlives the child, as it would under a shell's job control. On Windows the job object
+//! holds every descendant, so none escapes.
 //!
 //! Output arrives as [`Pipe`] streams of [`Bytes`] chunks, read through each OS's
 //! own pipe facility. Exit is observed per OS, with no `SIGCHLD` handler and no
@@ -45,7 +48,8 @@ pub struct Command {
     program: OsString,
     args: Vec<OsString>,
     cwd: Option<PathBuf>,
-    env: Vec<(OsString, OsString)>,
+    /// Edits on the inherited (or cleared) environment, in call order: `None` removes.
+    env: Vec<(OsString, Option<OsString>)>,
     env_clear: bool,
     stdin: Stdin,
 }
@@ -85,7 +89,14 @@ impl Command {
     /// Sets `k` to `v` in the child's environment. A later `env` with the same key wins.
     pub fn env(&mut self, k: impl AsRef<OsStr>, v: impl AsRef<OsStr>) -> &mut Self {
         self.env
-            .push((k.as_ref().to_os_string(), v.as_ref().to_os_string()));
+            .push((k.as_ref().to_os_string(), Some(v.as_ref().to_os_string())));
+        self
+    }
+
+    /// Removes `k` from the child's environment, inherited or set by an earlier
+    /// [`Command::env`]. A later `env` with the same key sets it again.
+    pub fn env_remove(&mut self, k: impl AsRef<OsStr>) -> &mut Self {
+        self.env.push((k.as_ref().to_os_string(), None));
         self
     }
 
@@ -400,7 +411,7 @@ mod tests {
             .collect();
         assert_eq!(args, ["-v", "a", "b"]);
         assert_eq!(cmd.cwd.as_deref(), Some(Path::new("/w")));
-        assert_eq!(cmd.env, [(OsString::from("K"), OsString::from("1"))]);
+        assert_eq!(cmd.env, [(OsString::from("K"), Some(OsString::from("1")))]);
         assert!(matches!(cmd.stdin, Stdin::Null));
     }
 
@@ -409,6 +420,16 @@ mod tests {
         let mut cmd = Command::new("tool");
         cmd.env("A", "1").env_clear().env("B", "2");
         assert!(cmd.env_clear);
-        assert_eq!(cmd.env, [(OsString::from("B"), OsString::from("2"))]);
+        assert_eq!(cmd.env, [(OsString::from("B"), Some(OsString::from("2")))]);
+    }
+
+    #[test]
+    fn env_remove_is_an_edit_in_order() {
+        let mut cmd = Command::new("tool");
+        cmd.env("A", "1").env_remove("A");
+        assert_eq!(
+            cmd.env,
+            [("A".into(), Some("1".into())), ("A".into(), None)]
+        );
     }
 }

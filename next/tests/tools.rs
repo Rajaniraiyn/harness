@@ -302,6 +302,26 @@ mod shell {
     }
 
     #[test]
+    fn removed_variables_never_reach_the_command() {
+        let dir = Directory::new();
+        // PATH is always inherited, so its absence shows the removal took effect.
+        let shell = Shell::new().env_remove("PATH");
+        rt::block_on(deadline(async {
+            let stream = shell.call(fixture_input("shell::fixture_env", &dir), dir.context(64));
+            let (bytes, done) = collect(stream).await;
+            let output = String::from_utf8(bytes).unwrap();
+            assert!(
+                output.contains(
+                    "PATH unset
+"
+                ),
+                "{output:?}"
+            );
+            assert!(!done.is_error, "{done:?}");
+        }));
+    }
+
+    #[test]
     fn keeps_utf8_tail_and_reports_spawn_and_input_failures() {
         let dir = Directory::new();
         let shell = Shell::new();
@@ -378,6 +398,19 @@ mod shell {
         stderr.write_all(b"from stderr\n").unwrap();
         stderr.flush().unwrap();
         std::process::exit(37);
+    }
+
+    #[test]
+    fn fixture_env() {
+        if fixture_dir().is_some() {
+            let state = if env::var_os("PATH").is_some() {
+                "set"
+            } else {
+                "unset"
+            };
+            println!("PATH {state}");
+            std::process::exit(0);
+        }
     }
 
     #[test]

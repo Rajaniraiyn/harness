@@ -116,7 +116,7 @@ Flags:
   -m, --model <MODEL>  `echo`, `anthropic:<model>` or `openai:<model>`
                        (default: echo)
       --base <URL>     API base URL: a gateway, or a local OpenAI-compatible
-                       server (no key is sent to a loopback address)
+                       server (with OPENAI_API_KEY unset, no key is sent)
   -h, --help           Print help
   -V, --version        Print version
 

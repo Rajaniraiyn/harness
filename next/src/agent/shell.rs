@@ -2,8 +2,10 @@
 
 use std::{
     collections::VecDeque,
+    ffi::OsString,
     io,
     pin::Pin,
+    sync::Arc,
     task::{Context, Poll, ready},
 };
 
@@ -18,10 +20,12 @@ use super::json::Value;
 /// Runs `argv` with null stdin in [`ToolCx::workdir`] and streams stdout and stderr.
 ///
 /// The result includes the combined output tail (32 KiB by default) and the exit status.
-/// The command needs approval. Arguments are passed directly to the program.
+/// The command needs approval. Arguments are passed directly to the program. The child
+/// inherits this process's environment less the variables named by [`Shell::env_remove`].
 #[derive(Clone, Debug)]
 pub struct Shell {
     spec: ToolSpec,
+    removed: Arc<[OsString]>,
 }
 
 impl Shell {
@@ -39,7 +43,18 @@ impl Shell {
                 ),
                 needs_approval: true,
             },
+            removed: Arc::new([]),
         }
+    }
+
+    /// Keeps `key` out of every command's environment: a credential such as a provider's
+    /// API key variable, which a command the model chose should not see.
+    #[must_use]
+    pub fn env_remove(mut self, key: impl Into<OsString>) -> Self {
+        let mut removed = self.removed.to_vec();
+        removed.push(key.into());
+        self.removed = removed.into();
+        self
     }
 }
 
@@ -55,7 +70,7 @@ impl Tool for Shell {
     }
 
     fn call(&self, input: RawJson, cx: ToolCx) -> BoxStream<'static, ToolEvent> {
-        Box::pin(Call::Start(input, cx))
+        Box::pin(Call::Start(input, cx, Arc::clone(&self.removed)))
     }
 }
 
@@ -75,7 +90,7 @@ fn command(input: &RawJson) -> Option<Command> {
 }
 
 enum Call {
-    Start(RawJson, ToolCx),
+    Start(RawJson, ToolCx, Arc<[OsString]>),
     Running(Box<Running>),
     Waiting(BoxFuture<'static, ToolOutcome>),
     Done,
@@ -88,7 +103,7 @@ struct Running {
 }
 
 impl Running {
-    fn start(mut command: Command, cx: &ToolCx) -> io::Result<Self> {
+    fn start(command: &mut Command, cx: &ToolCx) -> io::Result<Self> {
         let child = command.current_dir(&cx.workdir).spawn()?;
         Ok(Self {
             child,
@@ -139,9 +154,14 @@ impl Stream for Call {
     type Item = ToolEvent;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<ToolEvent>> {
-        if let Self::Start(input, context) = &*self {
+        if let Self::Start(input, context, removed) = &*self {
             let outcome = match command(input) {
-                Some(command) => match Running::start(command, context) {
+                Some(mut command) => match Running::start(
+                    removed
+                        .iter()
+                        .fold(&mut command, |c, key| c.env_remove(key)),
+                    context,
+                ) {
                     Ok(running) => {
                         *self = Self::Running(Box::new(running));
                         None

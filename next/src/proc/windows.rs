@@ -614,7 +614,8 @@ fn command_line(program: &OsStr, args: &[OsString]) -> io::Result<Vec<u16>> {
     Ok(line)
 }
 
-type Variable = (Vec<u16>, Vec<u16>);
+/// A key and its value; `None` removes the key.
+type Variable = (Vec<u16>, Option<Vec<u16>>);
 
 struct EnvBlock(Vec<u16>);
 
@@ -633,7 +634,7 @@ impl EnvBlock {
                     "invalid environment key",
                 ));
             }
-            let value = wide(value)?;
+            let value = value.as_deref().map(wide).transpose()?;
             Self::insert(&mut vars, (key, value));
         }
         Ok(vars)
@@ -646,7 +647,10 @@ impl EnvBlock {
         let mut vars = Vec::new();
         if !command.env_clear {
             for (key, value) in env::vars_os() {
-                Self::insert(&mut vars, (key.encode_wide().collect(), wide(&value)?));
+                Self::insert(
+                    &mut vars,
+                    (key.encode_wide().collect(), Some(wide(&value)?)),
+                );
             }
         }
         for edit in edits {
@@ -654,6 +658,7 @@ impl EnvBlock {
         }
         let mut block = Vec::new();
         for (key, value) in vars {
+            let Some(value) = value else { continue };
             block.extend(key);
             block.push(u16::from(b'='));
             block.extend(value);
@@ -716,11 +721,12 @@ fn resolve(program: &OsStr, edits: &[Variable]) -> io::Result<PathBuf> {
     }
 
     let path_key = [80, 65, 84, 72];
-    if let Ok(index) = edits.binary_search_by(|(key, _)| compare_keys(key, &path_key)) {
-        let value = &edits[index].1;
-        if let Some(path) = search_path(&OsString::from_wide(&value[..value.len() - 1]), &bin) {
-            return Ok(path);
-        }
+    let edited = edits.binary_search_by(|(key, _)| compare_keys(key, &path_key));
+    if let Ok(index) = edited
+        && let Some(value) = &edits[index].1
+        && let Some(path) = search_path(&OsString::from_wide(&value[..value.len() - 1]), &bin)
+    {
+        return Ok(path);
     }
     let current = env::current_exe()?;
     let dirs = [
@@ -736,7 +742,10 @@ fn resolve(program: &OsStr, edits: &[Variable]) -> io::Result<PathBuf> {
     {
         return Ok(path);
     }
-    if let Some(path) = env::var_os("PATH").and_then(|value| search_path(&value, &bin)) {
+    // The parent's PATH, unless the child's was set (and searched above) or removed.
+    if edited.is_err()
+        && let Some(path) = env::var_os("PATH").and_then(|value| search_path(&value, &bin))
+    {
         return Ok(path);
     }
     Err(io::Error::new(

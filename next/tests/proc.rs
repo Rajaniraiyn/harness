@@ -28,6 +28,7 @@ fn process_contract() {
     rt::block_on(with_deadline("process contract", async {
         streams().await;
         arguments_and_environment().await;
+        removed_environment().await;
         early_stdin_close().await;
         round_trip().await;
         tree(TreeAction::Kill).await;
@@ -94,6 +95,25 @@ async fn round_trip() {
     assert!(status.success(), "{status:?}");
     assert_eq!(stdout, text);
     assert_eq!(stderr, [] as [u8; 0]);
+}
+
+async fn removed_environment() {
+    let mut command = fixture_command("removed");
+    command
+        .env_remove("PATH")
+        .env("PROC_REMOVED", "set")
+        .env_remove("PROC_REMOVED")
+        .env_remove("PROC_RESET")
+        .env("PROC_RESET", "again");
+    let (status, stdout, stderr) = collect(command.spawn().unwrap()).await;
+    assert!(
+        status.success(),
+        "{status:?}
+{}
+{}",
+        String::from_utf8_lossy(&stdout),
+        String::from_utf8_lossy(&stderr)
+    );
 }
 
 async fn arguments_and_environment() {
@@ -366,6 +386,12 @@ fn fixture() {
                     .as_os_str(),
                 env::var_os("PROC_DIRECTORY").unwrap()
             );
+        }
+        Ok("removed") => {
+            // Inherited and set-then-removed variables are both gone; a re-set one is back.
+            assert!(env::var_os("PATH").is_none());
+            assert!(env::var_os("PROC_REMOVED").is_none());
+            assert_eq!(env::var("PROC_RESET").unwrap(), "again");
         }
         Ok("close-input") => std::process::exit(0),
         Ok("tail") => {

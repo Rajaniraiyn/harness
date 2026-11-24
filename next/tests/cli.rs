@@ -501,7 +501,12 @@ mod loopback {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         if let Some(key) = key {
-            command.env("ANTHROPIC_API_KEY", key);
+            let var = if model.starts_with("openai:") {
+                "OPENAI_API_KEY"
+            } else {
+                "ANTHROPIC_API_KEY"
+            };
+            command.env(var, key);
         }
         let mut child = command.spawn().expect("spawn harness");
         child
@@ -550,7 +555,7 @@ mod loopback {
         assert_eq!(
             requests[0].header("authorization"),
             None,
-            "a loopback model gets no key"
+            "no key is sent when OPENAI_API_KEY is unset"
         );
         let body = requests[0].json();
         assert_eq!(body["model"], "gpt-test");
@@ -565,6 +570,22 @@ mod loopback {
             .map(|t| t["function"]["name"].as_str().expect("name"))
             .collect();
         assert_eq!(tools, ["shell", "read_file", "write_file", "list_dir"]);
+
+        // A set key is sent, also to a loopback base.
+        let model = Model::new(vec![Reply::Sse(fixture("openai_text.sse"))]);
+        let out = ask(
+            "openai:gpt-test",
+            &model,
+            Some("sk-x"),
+            &workdir("text"),
+            "hi
+",
+        );
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        assert_eq!(
+            model.requests()[0].header("authorization"),
+            Some("bearer sk-x")
+        );
 
         let model = Model::new(vec![Reply::Sse(fixture("anthropic_text.sse"))]);
         let out = ask(

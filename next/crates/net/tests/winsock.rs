@@ -964,7 +964,11 @@ impl SlowUdp {
     }
 
     fn release(&mut self) {
-        self.gate.take().expect("released once").send(()).expect("relay running");
+        self.gate
+            .take()
+            .expect("released once")
+            .send(())
+            .expect("relay running");
     }
 }
 

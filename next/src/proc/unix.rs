@@ -201,7 +201,12 @@ pub(super) fn spawn(command: &Command, exit: &Arc<Exit>) -> io::Result<(Process,
     if command.env_clear {
         cmd.env_clear();
     }
-    cmd.envs(command.env.iter().map(|(key, value)| (key, value)));
+    for (key, value) in &command.env {
+        match value {
+            Some(value) => cmd.env(key, value),
+            None => cmd.env_remove(key),
+        };
+    }
 
     let (stdout, child_stdout) = pipe()?;
     let (stderr, child_stderr) = pipe()?;

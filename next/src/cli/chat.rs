@@ -9,7 +9,6 @@ use std::{
     collections::VecDeque,
     env,
     io::{self, Write},
-    net::IpAddr,
     pin::Pin,
     str,
     task::{Context, Poll, ready},
@@ -120,14 +119,19 @@ fn build(model: &args::Model, base: Option<&Url>) -> io::Result<Agent> {
         }
         Provider::OpenAi => {
             let base = url(base, OPENAI_BASE)?;
-            // A local server needs no key; anything else is looked up per request.
-            let keyless = is_loopback(&base);
+            // With no key set, none is sent (a local OpenAI-compatible server); a set key
+            // is read per request.
+            let keyless = env::var_os(OpenAi::ENV_VAR).is_none();
             let credentials = (!keyless).then(|| Credentials::env(OpenAi::ENV_VAR));
             Agent::new(OpenAi::new(client()?, base, credentials, &model.name))
         }
     };
     let workdir = env::current_dir()?;
-    let agent = agent.tool(Shell::new());
+    // Commands the model runs never see the providers' keys.
+    let shell = Shell::new()
+        .env_remove(Anthropic::ENV_VAR)
+        .env_remove(OpenAi::ENV_VAR);
+    let agent = agent.tool(shell);
     let agent = agent
         .tool(ReadFile::new())
         .tool(WriteFile::new())
@@ -148,15 +152,6 @@ fn url(base: Option<&Url>, default: &str) -> io::Result<Url> {
         Some(base) => Ok(base.clone()),
         None => default.parse().map_err(io::Error::other),
     }
-}
-
-/// `localhost` and the loopback addresses.
-fn is_loopback(url: &Url) -> bool {
-    url.host() == "localhost"
-        || url
-            .host()
-            .parse::<IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback())
 }
 
 /// Whether the user can be asked before a tool runs.
@@ -472,15 +467,5 @@ mod tests {
             brief(&"\u{e9}".repeat(300)).starts_with('\u{e9}'),
             "cuts on a character"
         );
-    }
-
-    #[test]
-    fn local_servers_get_no_key() {
-        let loopback = |url: &str| is_loopback(&url.parse().unwrap());
-        assert!(loopback("http://localhost:8080/v1"));
-        assert!(loopback("http://127.0.0.1:11434/v1"));
-        assert!(loopback("http://[::1]:8000/v1"));
-        assert!(!loopback("https://api.openai.com/v1"));
-        assert!(!loopback("http://192.168.1.2/v1"));
     }
 }
