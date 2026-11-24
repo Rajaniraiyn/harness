@@ -11,6 +11,7 @@ mod wslane;
 
 mod auth;
 mod h1;
+mod hpack;
 mod inflate;
 mod tls;
 mod ws;
