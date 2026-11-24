@@ -70,3 +70,6 @@ rustls = { workspace = true }
 rcgen = { workspace = true }
 tokio-rustls = { workspace = true }
 tokio-util = { workspace = true }
+h3 = "0.0.8"
+h3-quinn = "0.0.10"
+quinn = { version = "0.11", default-features = false, features = ["rustls-ring", "runtime-tokio"] }

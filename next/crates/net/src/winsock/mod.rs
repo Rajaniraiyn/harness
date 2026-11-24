@@ -5,6 +5,7 @@ mod dial;
 mod dns;
 mod pool;
 mod proxy;
+mod quic;
 mod route;
 mod socket;
 mod wslane;
@@ -32,6 +33,8 @@ struct State {
     credential: OnceLock<Result<Arc<tls::Credential>, Error>>,
     pool: pool::Shared,
     system_proxy: proxy::System,
+    alternatives: Arc<Mutex<quic::Cache>>,
+    quic_credential: OnceLock<Result<Arc<quic::Credential>, Error>>,
 }
 
 impl State {
@@ -65,6 +68,8 @@ pub(crate) fn transport(config: &Config) -> Result<Winsock, Error> {
         credential: OnceLock::new(),
         pool: Arc::default(),
         system_proxy: proxy::System::default(),
+        alternatives: Arc::default(),
+        quic_credential: OnceLock::new(),
     })))
 }
 
@@ -76,7 +81,21 @@ fn os_error(kind: Kind, context: &'static str, error: &io::Error) -> Error {
 impl Transport for Winsock {
     fn send(&self, request: Request) -> BoxFuture<'static, Result<Response, Error>> {
         let state = Arc::clone(&self.0);
-        Box::pin(async move { send(&state, request).await })
+        Box::pin(async move {
+            let response = send(&state, request).await?;
+            if matches!(
+                response.version,
+                crate::Version::Http1 | crate::Version::Http2
+            ) {
+                let old = lock(&state.alternatives).observe(
+                    &response.url,
+                    &response.headers,
+                    std::time::Instant::now(),
+                );
+                drop(old);
+            }
+            Ok(response)
+        })
     }
 
     fn websocket(
@@ -93,12 +112,38 @@ async fn send(state: &State, mut request: Request) -> Result<Response, Error> {
     let hops = route::select(state, &request.url).await?;
     let proxy_header = proxy_header(state, &request.headers).map(str::to_owned);
     let replica = request.body.replica();
-    let mut mode = route::Mode::Request;
     // A request that never reached its server's processing, or whose reused connection was
     // lost, goes again on a fresh one: once per cause (a lost connection, a refusal, a server
     // that wants HTTP/1.1), and only a method whose repeat is harmless (RFC 9110 §9.2.2).
-    for _ in 0..3 {
-        let opened = route::open(state, &request.url, &hops, mode, proxy_header.as_deref()).await?;
+    for attempt in 0..3 {
+        let opened = if attempt == 0 {
+            // HTTP/3 when the origin advertised it, raced against TCP.
+            match route::race(
+                state,
+                &request.url,
+                request.body.len(),
+                &hops,
+                proxy_header.as_deref(),
+            )
+            .await?
+            {
+                route::Raced::Tcp(opened) => opened,
+                route::Raced::Quic(session) => {
+                    request.headers.remove("proxy-authorization");
+                    match quic::try_request(session, request).await? {
+                        quic::Attempt::Response(response) => return Ok(response),
+                        quic::Attempt::Unprocessed(retry) => {
+                            request = retry;
+                            let mode = route::Mode::FreshRequest;
+                            route::open(state, &request.url, &hops, mode, None).await?
+                        }
+                    }
+                }
+            }
+        } else {
+            let mode = route::Mode::FreshRequest;
+            route::open(state, &request.url, &hops, mode, proxy_header.as_deref()).await?
+        };
         let attempt = match opened {
             route::Opened::H1(connected) => {
                 send_h1(
@@ -136,7 +181,6 @@ async fn send(state: &State, mut request: Request) -> Result<Response, Error> {
             return Err(error);
         };
         request.body = body;
-        mode = route::Mode::FreshRequest;
     }
     Err(Error::new(Kind::Protocol, "request resent too often"))
 }
