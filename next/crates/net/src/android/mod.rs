@@ -153,8 +153,8 @@ struct HttpEngine {
 }
 
 impl HttpEngine {
-    /// Starts one request. Everything it does is synchronous: the response cannot be
-    /// observed before this returns.
+    /// Starts one request. Its callbacks may run (and cancel it) before this returns, so the
+    /// Java handle the exchange's control closure uses is installed before the engine starts.
     fn start(
         &self,
         method: Method,
@@ -187,12 +187,9 @@ impl HttpEngine {
             priority: self.priority,
             tag: self.tag,
         };
-        let handle = host
-            .vm
-            .attach_current_thread(|env| shim::start(env, host, &session, &call))
+        host.vm
+            .attach_current_thread(|env| shim::start(env, host, &session, &call, &callback))
             .map_err(|_| Error::new(Kind::Io, "HttpEngine"))?;
-        // Before this returns nothing can resume or cancel the request.
-        let _ = callback.set(handle);
         Ok(pending)
     }
 }

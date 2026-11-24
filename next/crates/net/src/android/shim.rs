@@ -7,7 +7,7 @@
 
 #![expect(non_snake_case, reason = "JNI native method names")]
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use jni::{
     Env, jni_sig, jni_str,
@@ -145,14 +145,15 @@ pub(super) struct Call<'a> {
     pub(super) tag: Option<jint>,
 }
 
-/// Builds and starts one `UrlRequest` whose callbacks feed `session`. Returns the Java
-/// `Callback`, which resumes and cancels the request.
+/// Builds and starts one `UrlRequest` whose callbacks feed `session`. The Java `Callback`,
+/// which resumes and cancels the request, is in `handle` before the request starts.
 pub(super) fn start(
     env: &mut Env<'_>,
     host: &Host,
     session: &Arc<Session>,
     call: &Call<'_>,
-) -> Result<Global<JObject<'static>>, jni::errors::Error> {
+    handle_cell: &OnceLock<Global<JObject<'static>>>,
+) -> Result<(), jni::errors::Error> {
     env.with_local_frame(16 + call.headers.len() * 2, |env| {
         let lease = Lease::new(session);
         let flat = JObjectArray::<JString<'_>>::new(env, call.headers.len() * 2, JString::null())?;
@@ -184,10 +185,12 @@ pub(super) fn start(
             call.tag.unwrap_or(0),
         )?;
         let handle = env.new_global_ref(AsRef::<JObject<'_>>::as_ref(&callback))?;
+        // Before `start`: the first callback may cancel the exchange at once, on another thread.
+        let _ = handle_cell.set(handle);
         // On failure the lease drops: nothing will call back.
         env.call_method(&request, jni_str!("start"), jni_sig!(() -> void), &[])?;
         lease.hand_over(); // the terminal callback owns it now
-        Ok(handle)
+        Ok(())
     })
 }
 

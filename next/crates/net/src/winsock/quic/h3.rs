@@ -45,6 +45,8 @@ const UPLOAD_WINDOW: usize = 256 << 10;
 
 pub(in super::super) const UNPROCESSED: Error =
     Error::new(Kind::Connect, "HTTP/3 request unprocessed");
+pub(super) const REPLAYABLE_LOSS: Error =
+    Error::new(Kind::Connect, "HTTP/3 reused connection lost before head");
 pub(super) const UPLOAD_CLOSED: Error = Error::new(Kind::Cancelled, "HTTP/3 upload");
 
 fn protocol(context: &'static str) -> Error {
@@ -76,16 +78,33 @@ struct Uni {
 }
 
 pub(super) struct RequestStream {
+    /// Which unanswered requests are eligible for replay.
+    pub(super) replay: Replay,
     method: Method,
     url: Url,
     id: Option<u64>,
     head_frame: Bytes,
     sink: Sink,
     upload: Option<Upload>,
+    upload_closed: Option<Arc<Signal<Error>>>,
     frames: Frames,
     items: VecDeque<Item>,
     paused: bool,
     fin: bool,
+}
+
+/// When an unanswered request can be retried.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Replay {
+    Unsent,
+    Unanswered,
+}
+
+/// Why the connection stopped serving streams.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Failure {
+    PathLost(Error),
+    Other(Error),
 }
 
 pub(super) struct Upload {
@@ -131,12 +150,14 @@ impl std::fmt::Debug for RequestStream {
 impl RequestStream {
     pub(super) fn new(method: Method, url: Url, head_frame: Bytes, sender: Sender) -> Self {
         Self {
+            replay: Replay::Unsent,
             method,
             url,
             id: None,
             head_frame,
             sink: Sink::Head(sender),
             upload: None,
+            upload_closed: Some(Arc::default()),
             frames: Frames::default(),
             items: VecDeque::new(),
             paused: false,
@@ -152,6 +173,27 @@ impl RequestStream {
             Sink::Head(sender) => sender.fail(error),
             Sink::Body(download) => download.sender.fail(error),
             Sink::Done => {}
+        }
+        if let Some(closed) = self.upload_closed.take() {
+            closed.finish(error);
+        }
+    }
+
+    /// Watch for the send half to close while the upload source is pending.
+    ///
+    /// # Panics
+    ///
+    /// Call only before handing the request to the driver.
+    pub(super) fn upload_closed(&self) -> Arc<Signal<Error>> {
+        Arc::clone(self.upload_closed.as_ref().expect("new request"))
+    }
+
+    fn close_upload(&mut self) {
+        if let Some(upload) = self.upload.take() {
+            upload.credit.finish(Err(UPLOAD_CLOSED));
+        }
+        if let Some(closed) = self.upload_closed.take() {
+            closed.finish(UPLOAD_CLOSED);
         }
     }
 
@@ -256,9 +298,12 @@ impl RequestStream {
         };
         loop {
             let room = body.sender.room();
-            if room == 0 && body.sender.stopped() {
-                self.paused = true;
-                return Ok(());
+            if room == 0 {
+                if body.sender.stopped() {
+                    self.paused = true;
+                    return Ok(());
+                }
+                continue;
             }
             let mut out = BytesMut::new();
             let (used, _) = compressed
@@ -276,6 +321,9 @@ impl RequestStream {
     }
 
     fn read(&mut self, conn: &mut Conn, id: u64) -> Result<(), Fault> {
+        if matches!(self.sink, Sink::Done) {
+            return Ok(());
+        }
         while !self.paused {
             self.flush_decoded()?;
             if self.paused {
@@ -373,6 +421,10 @@ impl Streams {
         self.control
     }
 
+    pub(super) fn is_empty(&self) -> bool {
+        self.requests.is_empty()
+    }
+
     pub(super) fn accepting(&self) -> bool {
         self.goaway.is_none()
     }
@@ -405,11 +457,14 @@ impl Streams {
         } else {
             upload.credit.finish(Err(UPLOAD_CLOSED));
         }
+        self.retire(conn, key);
     }
 
     fn send_pending(conn: &mut Conn, req: &mut RequestStream) {
-        if let Some(id) = req.id
-            && conn.send_buffered(id) < UPLOAD_WINDOW
+        let Some(id) = req.id else { return };
+        if !conn.upload_open(id) {
+            req.close_upload();
+        } else if conn.send_buffered(id) < UPLOAD_WINDOW
             && let Some(upload) = req.upload.take()
         {
             if let Some(bytes) = upload.bytes {
@@ -417,6 +472,7 @@ impl Streams {
                 conn.write(id, bytes, false);
             } else {
                 conn.write(id, Bytes::new(), true);
+                req.upload_closed = None;
             }
             upload.credit.finish(Ok(()));
         }
@@ -424,13 +480,12 @@ impl Streams {
 
     pub(super) fn stop_upload(&mut self, conn: &mut Conn, key: u64) {
         if let Some(req) = self.requests.get_mut(&key) {
-            if let Some(upload) = req.upload.take() {
-                upload.credit.finish(Err(UPLOAD_CLOSED));
-            }
+            req.close_upload();
             if let Some(id) = req.id {
                 conn.stop_upload(id, H3_REQUEST_CANCELLED);
             }
         }
+        self.retire(conn, key);
     }
 
     pub(super) fn control(&mut self, conn: &mut Conn, key: u64, event: exchange::Event) {
@@ -473,6 +528,7 @@ impl Streams {
                     && let Some(req) = self.requests.get_mut(&key)
                 {
                     Self::send_pending(conn, req);
+                    self.retire(conn, key);
                 }
             }
             Event::HandshakeComplete | Event::StreamsAvailable => {}
@@ -492,14 +548,15 @@ impl Streams {
         match req.read(conn, id) {
             Err(Fault::Connection(code)) => conn.close(code),
             Err(Fault::Stream(code, error)) => self.abort(conn, key, code, error),
-            Ok(()) if matches!(req.sink, Sink::Done) => {
-                conn.stop_upload(id, H3_REQUEST_CANCELLED);
-                if let Some(upload) = req.upload.take() {
-                    upload.credit.finish(Err(UPLOAD_CLOSED));
-                }
-                self.requests.remove(&key);
-            }
-            Ok(()) => {}
+            Ok(()) => self.retire(conn, key),
+        }
+    }
+
+    fn retire(&mut self, conn: &Conn, key: u64) {
+        if self.requests.get(&key).is_some_and(|req| {
+            matches!(req.sink, Sink::Done) && req.id.is_some_and(|id| !conn.upload_open(id))
+        }) {
+            self.requests.remove(&key);
         }
     }
 
@@ -512,8 +569,24 @@ impl Streams {
         }
     }
 
-    pub(super) fn fail(&mut self, error: Error) {
+    pub(super) fn fail(&mut self, conn: &Conn, failure: Failure) {
+        let (error, path_lost) = match failure {
+            Failure::PathLost(error) => (error, true),
+            Failure::Other(error) => (error, false),
+        };
         for (_, req) in std::mem::take(&mut self.requests) {
+            let error = match req.id {
+                None => UNPROCESSED,
+                Some(id)
+                    if path_lost
+                        && req.replay == Replay::Unanswered
+                        && matches!(req.sink, Sink::Head(_))
+                        && !conn.response_started(id) =>
+                {
+                    REPLAYABLE_LOSS
+                }
+                Some(_) => error,
+            };
             req.fail(error);
         }
     }
@@ -535,6 +608,7 @@ impl Streams {
             data = Bytes::from(uni.prefix.split_off(reader.at));
             uni.prefix.clear();
             uni.ty = Some(ty);
+            uni.frames.expect_settings = ty == STREAM_CONTROL;
             if matches!(
                 ty,
                 STREAM_CONTROL | STREAM_QPACK_ENCODER | STREAM_QPACK_DECODER
@@ -571,7 +645,7 @@ impl Streams {
                                 .iter()
                                 .filter_map(|(&key, req)| {
                                     (matches!(req.sink, Sink::Head(_))
-                                        && req.id.is_none_or(|stream| stream > last))
+                                        && req.id.is_none_or(|stream| stream >= last))
                                     .then_some(key)
                                 })
                                 .collect();
@@ -611,6 +685,7 @@ impl Streams {
 /// across reads, and the payload of a HEADERS / control frame, buffer.
 #[derive(Debug, Default)]
 struct Frames {
+    expect_settings: bool,
     /// A partial frame header, or the payload of the frame `keep` names.
     buf: Vec<u8>,
     /// Bytes left in the current DATA frame (streamed, not buffered).
@@ -676,6 +751,9 @@ impl Frames {
             };
             at += r.at - had;
             self.buf.clear();
+            if std::mem::take(&mut self.expect_settings) && ty != FRAME_SETTINGS {
+                return Err(H3_MISSING_SETTINGS);
+            }
             match ty {
                 // HTTP/2 frame types with no HTTP/3 meaning (§7.2.8),
                 // and MAX_PUSH_ID, which only clients send.
@@ -931,6 +1009,143 @@ mod tests {
     }
 
     #[test]
+    fn control_frames_check_the_first_type_before_skipping_extensions() {
+        let extension = Bytes::from(frame(0x21, b"extension"));
+        let mut frames = Frames {
+            expect_settings: true,
+            ..Frames::default()
+        };
+        let mut items = Vec::new();
+        assert_eq!(frames.feed(&extension.slice(..1), &mut items), Ok(()));
+        assert_eq!(
+            frames.feed(&extension.slice(1..), &mut items),
+            Err(H3_MISSING_SETTINGS)
+        );
+        let mut frames = Frames {
+            expect_settings: true,
+            ..Frames::default()
+        };
+        frames
+            .feed(&Bytes::from(frame(FRAME_SETTINGS, &[])), &mut items)
+            .unwrap();
+        frames.feed(&extension, &mut items).unwrap();
+        assert_eq!(items.len(), 1);
+    }
+
+    #[test]
+    fn a_lost_path_retries_only_unsent_or_replay_safe_unanswered_requests() {
+        use super::super::conn::tests::{deliver, established};
+        use std::{
+            pin::Pin,
+            task::{Context, Poll, Waker},
+        };
+        let error = Error::new(Kind::Connect, "lost path");
+        for (id, replay_safe, response, expected) in [
+            (None, false, false, UNPROCESSED),
+            (Some(0), true, false, REPLAYABLE_LOSS),
+            (Some(0), false, false, error),
+            (Some(0), true, true, error),
+        ] {
+            let (mut conn, keys) = established();
+            assert_eq!(conn.open_bidi(), Some(0));
+            if response {
+                deliver(
+                    &mut conn,
+                    &keys,
+                    &mut 0,
+                    &stream_frame(0, &[FRAME_HEADERS as u8]),
+                );
+            }
+            let mut streams = Streams::default();
+            let (sender, mut pending) = exchange::channel(Method::Get, |_| {});
+            let url = Url::try_from("https://example.test/").unwrap();
+            let mut req = RequestStream::new(Method::Get, url, Bytes::new(), sender);
+            req.id = id;
+            req.replay = if replay_safe {
+                Replay::Unanswered
+            } else {
+                Replay::Unsent
+            };
+            streams.request(0, req);
+            streams.fail(&conn, Failure::PathLost(error));
+            assert!(matches!(
+                Pin::new(&mut pending).poll(&mut Context::from_waker(Waker::noop())),
+                Poll::Ready(Err(actual)) if expected == actual
+            ));
+        }
+    }
+
+    #[test]
+    fn goaway_excludes_the_request_at_its_cutoff() {
+        use super::super::conn::tests::{deliver, established};
+        use std::{
+            future::Future as _,
+            pin::Pin,
+            task::{Context, Poll, Waker},
+        };
+
+        let (mut conn, keys) = established();
+        let mut streams = Streams::default();
+        assert!(streams.start(&mut conn));
+        let (sender, mut pending) = exchange::channel(Method::Get, |_| {});
+        let url = Url::try_from("https://example.test/").unwrap();
+        streams.request(
+            0,
+            RequestStream::new(Method::Get, url, Bytes::new(), sender),
+        );
+        streams.next_streams(&mut conn);
+        let mut control = vec![0];
+        control.extend(frame(FRAME_SETTINGS, &[]));
+        control.extend(frame(FRAME_GOAWAY, &[0]));
+        deliver(&mut conn, &keys, &mut 0, &stream_frame(3, &control));
+        drain_events(&mut streams, &mut conn);
+        assert!(matches!(
+            Pin::new(&mut pending).poll(&mut Context::from_waker(Waker::noop())),
+            Poll::Ready(Err(error)) if error == UNPROCESSED
+        ));
+    }
+
+    #[test]
+    fn successful_response_fin_leaves_the_upload_open() {
+        use super::super::conn::tests::{deliver, established};
+
+        let (mut conn, keys) = established();
+        let mut streams = Streams::default();
+        assert!(streams.start(&mut conn));
+        let (sender, pending) = exchange::channel(Method::Post, |_| {});
+        let url = Url::try_from("https://example.test/").unwrap();
+        streams.request(
+            0,
+            RequestStream::new(Method::Post, url, Bytes::new(), sender),
+        );
+        streams.next_streams(&mut conn);
+
+        let fields = frame(FRAME_HEADERS, &[0, 0, 0xd9]);
+        let mut wire = Vec::new();
+        super::super::frame::put_stream_header(&mut wire, 0, 0, fields.len(), true);
+        wire.extend(fields);
+        deliver(&mut conn, &keys, &mut 0, &wire);
+        drain_events(&mut streams, &mut conn);
+        assert_eq!(response(pending).status.get(), 200);
+        assert!(conn.upload_open(0));
+
+        for bytes in [Some(Bytes::from_static(b"upload chunk")), None] {
+            let credit = Arc::new(Signal::default());
+            streams.upload(
+                &mut conn,
+                0,
+                Upload {
+                    bytes,
+                    credit: Arc::clone(&credit),
+                },
+            );
+            assert_eq!(rt::block_on(credit.wait()), Ok(()));
+        }
+        assert!(streams.requests.is_empty());
+        assert!(!conn.upload_open(0));
+    }
+
+    #[test]
     fn dropping_the_response_cancels_the_live_stream() {
         use super::super::conn::tests::{deliver, established};
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -1005,6 +1220,14 @@ mod tests {
         streams.next_streams(&mut conn);
 
         let mut data = frame(FRAME_HEADERS, &[0, 0, 0xd9, 0xc0 | 0x2b]);
+        streams.upload(
+            &mut conn,
+            0,
+            Upload {
+                bytes: None,
+                credit: Arc::default(),
+            },
+        );
         data.extend(frame(FRAME_DATA, GZIP));
         let mut wire = Vec::new();
         super::super::frame::put_stream_header(&mut wire, 0, 0, data.len(), true);
