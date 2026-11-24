@@ -48,7 +48,7 @@ impl Dir {
         }
         let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
         fs::openat(&self.0, name, flags, Mode::empty())
-            .map(|fd| Self(fd))
+            .map(Self)
             .map_err(refused)
     }
 
