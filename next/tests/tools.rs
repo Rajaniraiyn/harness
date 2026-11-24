@@ -306,7 +306,7 @@ mod shell {
         let dir = Directory::new();
         let shell = Shell::new();
         rt::block_on(deadline(async {
-            let stream = shell.call(fixture_input("shell::fixture_tail", &dir), dir.context(5));
+            let stream = shell.call(fixture_input("shell::fixture_tail", &dir), dir.context(18));
             let (bytes, done) = collect(stream).await;
             assert!(bytes.ends_with("😀OK\n".as_bytes()));
             assert!(done.output.as_str().starts_with("OK\n"), "{done:?}");
