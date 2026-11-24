@@ -1,9 +1,9 @@
 //! Credentials are wiped when dropped (SPEC §4.7, §10.4).
 //!
 //! A global allocator wrapper looks at every block as it is freed and counts the blocks that
-//! still hold the marker secret. Every block is initialized (the wrapper allocates zeroed
-//! memory), so reading it before it is returned is sound, and nothing is read after free;
-//! the test is Miri-clean. A control proves the detector sees a leak.
+//! still hold the marker secret. Byte buffers (the only blocks a secret lives in) are initialized (the
+//! wrapper allocates zeroed memory), so reading one before it is returned is sound, and
+//! nothing is read after free; the test is Miri-clean. A control proves the detector sees a leak.
 
 use std::{
     alloc::{GlobalAlloc, Layout, System},
@@ -41,10 +41,15 @@ unsafe impl GlobalAlloc for Watch {
     }
 
     unsafe fn dealloc(&self, block: *mut u8, layout: Layout) {
-        // SAFETY: `block` is live with `layout.size()` initialized bytes until the free below.
-        let bytes = unsafe { std::slice::from_raw_parts(block, layout.size()) };
-        if bytes.windows(MARKER.len()).any(|window| window == MARKER) {
-            LEAKS.fetch_add(1, Ordering::SeqCst);
+        // Only byte-aligned blocks are scanned: a string or byte buffer. A block of typed values
+        // may hold padding, which is uninitialized and must not be read.
+        if layout.align() == 1 {
+            // SAFETY: `block` is live with `layout.size()` initialized bytes until the free
+            // below (the wrapper hands out zeroed memory; byte buffers have no padding).
+            let bytes = unsafe { std::slice::from_raw_parts(block, layout.size()) };
+            if bytes.windows(MARKER.len()).any(|window| window == MARKER) {
+                LEAKS.fetch_add(1, Ordering::SeqCst);
+            }
         }
         // SAFETY: `block` was allocated by `System` with `layout` (see `alloc`).
         unsafe { System.dealloc(block, layout) }
