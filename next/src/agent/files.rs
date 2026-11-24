@@ -18,7 +18,7 @@ use crate::{
     rt,
 };
 
-use super::tool_input::{Input, failure};
+use super::json::Value;
 
 /// Builds a spec from static parts.
 #[expect(
@@ -102,36 +102,36 @@ enum Operation {
 
 impl Operation {
     fn run(self, input: &RawJson, cx: &ToolCx) -> ToolOutcome {
-        let mut path = None;
-        let mut content = None;
-        let input = Input::object(input, |key, input| {
-            let field = match key {
-                "path" if path.is_none() => &mut path,
-                "content" if matches!(self, Self::Write) && content.is_none() => &mut content,
-                _ => return None,
-            };
-            *field = Some(input.string()?);
-            Some(())
-        });
-        let Some(path) = path.filter(|path| input.is_some() && !path.is_empty()) else {
-            return failure(match self {
+        let input = Value::parse(input.as_str());
+        let field = |name| input.and_then(|input| input.get(name)?.str());
+        let content = field("content").filter(|_| matches!(self, Self::Write));
+        // The schema's members, each once, and no other.
+        let members = input.map_or(0, |input| input.members().count());
+        let expected = 1 + usize::from(content.is_some());
+        let Some(path) = field("path").filter(|path| !path.is_empty() && members == expected)
+        else {
+            return ToolOutcome::error(match self {
                 Self::Write => "expected relative path and content strings",
                 Self::Read | Self::List => "expected a relative path string",
             });
         };
         let cap = cx.output_cap.get();
         let result = match self {
-            Self::Read => anchored(&cx.workdir, Path::new(&path)).and_then(|path| read(&path, cap)),
-            Self::List => anchored(&cx.workdir, Path::new(&path)).and_then(|path| list(&path, cap)),
+            Self::Read => {
+                anchored(&cx.workdir, Path::new(&*path)).and_then(|path| read(&path, cap))
+            }
+            Self::List => {
+                anchored(&cx.workdir, Path::new(&*path)).and_then(|path| list(&path, cap))
+            }
             Self::Write => {
                 let Some(content) = content else {
-                    return failure("expected a content string");
+                    return ToolOutcome::error("expected a content string");
                 };
-                write(&cx.workdir, Path::new(&path), &content)
+                write(&cx.workdir, Path::new(&*path), &content)
                     .map(|()| outcome(String::new(), false))
             }
         };
-        result.unwrap_or_else(|err| failure(format!("{path:?}: {err}")))
+        result.unwrap_or_else(|err| ToolOutcome::error(format!("{path:?}: {err}")))
     }
 }
 
@@ -151,7 +151,9 @@ impl Stream for Call {
             match rt::work(rt::Qos::Utility, move || op.run(&input, &context)) {
                 Ok(job) => *self = Self::Working(job),
                 Err(err) => {
-                    return Poll::Ready(Some(ToolEvent::Done(failure(format!("file job: {err}")))));
+                    return Poll::Ready(Some(ToolEvent::Done(ToolOutcome::error(format!(
+                        "file job: {err}"
+                    )))));
                 }
             }
         }

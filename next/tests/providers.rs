@@ -4,6 +4,8 @@
 //! scripted transport, split at awkward byte boundaries; the request bodies are compared with
 //! golden files; `Agent::turn` runs a tool round trip over each provider. No network.
 
+#![cfg(all(feature = "anthropic", feature = "openai"))]
+
 use std::{
     pin::Pin,
     sync::{

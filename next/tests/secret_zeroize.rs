@@ -140,14 +140,14 @@ fn secrets_are_zeroed_before_their_memory_is_freed() {
     drop(clone);
     assert_eq!(leaks(), before, "sensitive headers are wiped on drop");
 
-    #[cfg(not(miri))]
+    #[cfg(all(feature = "openai", not(miri)))]
     a_provider_request_leaves_no_copy();
 }
 
 /// A whole request through a provider and the scripted transport leaves no copy either:
 /// the `Bearer` value, the headers the transport saw and the request itself. (The transport
 /// needs the OS event loop, which Miri does not have.)
-#[cfg(not(miri))]
+#[cfg(all(feature = "openai", not(miri)))]
 fn a_provider_request_leaves_no_copy() {
     use harness::{
         agent::{Conversation, Message, ModelRequest, Provider, openai::OpenAi},

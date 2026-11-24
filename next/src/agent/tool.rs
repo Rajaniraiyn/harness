@@ -50,6 +50,18 @@ pub struct ToolOutcome {
     pub truncated: bool,
 }
 
+#[cfg(any(feature = "files", feature = "shell"))]
+impl ToolOutcome {
+    /// A failed call whose output says why.
+    pub(crate) fn error(message: impl Into<Text>) -> Self {
+        Self {
+            output: message.into(),
+            is_error: true,
+            truncated: false,
+        }
+    }
+}
+
 /// Maps validated input to an output stream plus a result.
 ///
 /// The stream yields any number of [`ToolEvent::Output`] and exactly one [`ToolEvent::Done`],

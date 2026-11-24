@@ -7,10 +7,6 @@
 //! - [`Agent::turn`] runs the loop as a [`Turn`]: a `'static + Send` stream of
 //!   [`TurnEvent`]s that owns its [`Conversation`] and appends only completed steps.
 //! - [`Credentials`] is the pluggable, per-request secret lookup.
-#![expect(
-    unused_variables,
-    reason = "Phase 0: §C stubs; the work units fill the bodies"
-)]
 
 mod calls;
 mod conversation;
@@ -22,9 +18,6 @@ mod json;
 mod provider;
 mod step;
 mod tool;
-#[cfg(any(feature = "files", feature = "shell"))]
-#[path = "files/input.rs"]
-mod tool_input;
 mod turn;
 #[cfg(feature = "serde")]
 mod wire;

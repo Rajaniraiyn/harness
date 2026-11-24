@@ -13,7 +13,7 @@ use crate::{
     proc::{Child, Command},
 };
 
-use super::tool_input::{Input, failure};
+use super::json::Value;
 
 /// Runs `argv` with null stdin in [`ToolCx::workdir`] and streams stdout and stderr.
 ///
@@ -59,21 +59,17 @@ impl Tool for Shell {
     }
 }
 
+/// The command `input` names: `{"argv": [program, args...]}` and nothing else, every
+/// element a string without a NUL, the program not empty.
 fn command(input: &RawJson) -> Option<Command> {
-    let mut argv = None;
-    Input::object(input, |key, input| {
-        (key == "argv" && argv.is_none()).then_some(())?;
-        argv = Some(input.strings()?);
-        Some(())
-    })?;
-    let mut argv = argv?.into_iter();
-    let program = argv.next().filter(|s| !s.is_empty() && !s.contains('\0'))?;
-    let mut command = Command::new(program);
+    let input = Value::parse(input.as_str())?;
+    // `argv` once and no other member.
+    (input.members().count() == 1).then_some(())?;
+    let mut argv = (input.get("argv")?.items()).map(|arg| arg.str().filter(|a| !a.contains('\0')));
+    let program = argv.next()?.filter(|program| !program.is_empty())?;
+    let mut command = Command::new(&*program);
     for arg in argv {
-        if arg.contains('\0') {
-            return None;
-        }
-        command.arg(arg);
+        command.arg(&*arg?);
     }
     Some(command)
 }
@@ -154,9 +150,11 @@ impl Stream for Call {
                         *self = Self::Running(running);
                         None
                     }
-                    Err(err) => Some(failure(format!("spawn process: {err}"))),
+                    Err(err) => Some(ToolOutcome::error(format!("spawn process: {err}"))),
                 },
-                None => Some(failure("expected argv with a program and string arguments")),
+                None => Some(ToolOutcome::error(
+                    "expected argv with a program and string arguments",
+                )),
             };
             if let Some(outcome) = outcome {
                 *self = Self::Done;
