@@ -5,6 +5,7 @@ mod dial;
 mod dns;
 mod pool;
 mod proxy;
+mod quic;
 mod route;
 mod socket;
 mod wslane;
@@ -31,6 +32,8 @@ struct State {
     credential: OnceLock<Result<Arc<tls::Credential>, Error>>,
     pool: pool::Shared,
     system_proxy: proxy::System,
+    alternatives: Mutex<quic::Cache>,
+    quic_credential: OnceLock<Result<Arc<quic::Credential>, Error>>,
 }
 
 impl State {
@@ -64,6 +67,8 @@ pub(crate) fn transport(config: &Config) -> Result<Winsock, Error> {
         credential: OnceLock::new(),
         pool: Arc::default(),
         system_proxy: proxy::System::default(),
+        alternatives: Mutex::default(),
+        quic_credential: OnceLock::new(),
     })))
 }
 
@@ -75,7 +80,21 @@ fn os_error(kind: Kind, context: &'static str, error: &io::Error) -> Error {
 impl Transport for Winsock {
     fn send(&self, request: Request) -> BoxFuture<'static, Result<Response, Error>> {
         let state = Arc::clone(&self.0);
-        Box::pin(async move { send(&state, request).await })
+        Box::pin(async move {
+            let response = send(&state, request).await?;
+            if matches!(
+                response.version,
+                crate::Version::Http1 | crate::Version::Http2
+            ) {
+                let old = lock(&state.alternatives).observe(
+                    &response.url,
+                    &response.headers,
+                    std::time::Instant::now(),
+                );
+                drop(old);
+            }
+            Ok(response)
+        })
     }
 
     fn websocket(
@@ -91,14 +110,27 @@ async fn send(state: &State, mut request: Request) -> Result<Response, Error> {
     defaults(state, &mut request)?;
     let hops = route::select(state, &request.url).await?;
     let proxy_header = proxy_header(state, &request.headers).map(str::to_owned);
-    let mut connected = route::open(
+    let mut connected = match route::race(
         state,
         &request.url,
+        request.body.len(),
         &hops,
-        route::Mode::Request,
         proxy_header.as_deref(),
     )
-    .await?;
+    .await?
+    {
+        route::Raced::Tcp(connected) => connected,
+        route::Raced::Quic(session) => {
+            request.headers.remove("proxy-authorization");
+            match quic::try_request(session, request).await? {
+                quic::Attempt::Response(response) => return Ok(response),
+                quic::Attempt::Unprocessed(retry) => {
+                    request = retry;
+                    route::open(state, &request.url, &hops, route::Mode::FreshRequest, None).await?
+                }
+            }
+        }
+    };
     if !connected.wire.proxy_form || proxy_header.is_none() {
         request.headers.remove("proxy-authorization");
     }
@@ -106,7 +138,7 @@ async fn send(state: &State, mut request: Request) -> Result<Response, Error> {
     let mut saw = false;
     let mut response = conn::request(&mut connected.wire, &mut request, &mut saw).await;
     // A reused connection may have been closed by the peer after it committed the request: only
-    // a method whose repeat is harmless (RFC 9110 §9.2.2) is sent again on a fresh one.
+    // a method whose repeat is harmless (RFC 9110 Ã‚Â§9.2.2) is sent again on a fresh one.
     if !saw
         && connected.reused
         && request.method.is_idempotent()
