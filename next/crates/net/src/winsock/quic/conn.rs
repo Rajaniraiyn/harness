@@ -69,6 +69,9 @@ const MAX_HOLES: usize = 128;
 const MAX_BUFFERED: usize = 8;
 /// Server connection IDs we hold at once (our `active_connection_id_limit`,
 /// left at its default).
+// RFC 9001 section 6.6. Reserve the last use for CONNECTION_CLOSE.
+const AES_GCM_PACKET_LIMIT: u64 = 1 << 23;
+
 const CID_LIMIT: usize = 2;
 const RETIRING_CID_LIMIT: usize = CID_LIMIT * 4;
 const CONNECTION_ID_LIMIT_ERROR: u64 = 0x09;
@@ -2063,8 +2066,21 @@ impl Conn {
         if self.state == State::Closed {
             return false;
         }
+        if self.spaces[Level::App as usize].next_pn >= AES_GCM_PACKET_LIMIT - 1 {
+            self.close(0x100); // H3_NO_ERROR
+        }
         if let Some((code, app)) = self.close_frame.take() {
-            self.write_close(out, code, app);
+            if !self.confirmed {
+                let level = if self.spaces[Level::Handshake as usize].tx.is_some() {
+                    Level::Handshake
+                } else {
+                    Level::Initial
+                };
+                if level == Level::Handshake || self.spaces[Level::App as usize].tx.is_none() {
+                    self.write_close(out, level, code, app);
+                }
+            }
+            self.write_close(out, Level::App, code, app);
             self.state = State::Closed;
             return !out.is_empty();
         }
@@ -2084,6 +2100,9 @@ impl Conn {
             }
             if self.build_packet(out, level, now) && level == Level::Initial {
                 initial = true;
+            }
+            if self.state == State::Closed {
+                break;
             }
             if level == Level::Handshake && self.spaces[0].tx.is_some() && !out.is_empty() {
                 // First Handshake packet sent: Initial keys go (RFC 9001 §4.9.1).
@@ -2124,15 +2143,12 @@ impl Conn {
         };
         let pn = sp.next_pn;
         let pn_len = packet::pn_len(pn, sp.largest_acked);
-        out.push(0x40 | if self.key_phase { 0x04 } else { 0 } | (pn_len as u8 - 1));
-        out.extend_from_slice(&self.dcid);
-        let pn_at = out.len();
-        packet::put_pn(out, pn, pn_len);
+        let (len_at, pn_at) = self.put_header(out, Level::App, pn, pn_len);
         out.push(0x01); // PING
         out.resize(size - TAG, 0);
         out.extend_from_slice(&[0; TAG]);
         let end = out.len();
-        if packet::seal(out, 0, end, None, pn_at, pn, keys).is_err() {
+        if packet::seal(out, 0, end, len_at, pn_at, pn, keys).is_err() {
             out.clear();
             self.mtu_done = true;
             return false;
@@ -2174,29 +2190,7 @@ impl Conn {
         let start = out.len();
         let pn = sp.next_pn;
         let pn_len = packet::pn_len(pn, sp.largest_acked);
-        let long = level != Level::App;
-        let len_at;
-        if long {
-            let ty: u8 = if level == Level::Initial { 0 } else { 2 };
-            out.push(0xc0 | (ty << 4) | (pn_len as u8 - 1));
-            out.extend_from_slice(&packet::VERSION.to_be_bytes());
-            out.push(self.dcid.len() as u8);
-            out.extend_from_slice(&self.dcid);
-            out.push(0); // zero-length source connection ID
-            if level == Level::Initial {
-                packet::put_varint(out, self.token.len() as u64);
-                out.extend_from_slice(&self.token);
-            }
-            len_at = Some(out.len());
-            out.extend_from_slice(&[0x40, 0]); // 2-byte Length, filled by seal
-        } else {
-            let phase = if self.key_phase { 0x04 } else { 0 };
-            out.push(0x40 | phase | (pn_len as u8 - 1));
-            out.extend_from_slice(&self.dcid);
-            len_at = None;
-        }
-        let pn_at = out.len();
-        packet::put_pn(out, pn, pn_len);
+        let (len_at, pn_at) = self.put_header(out, level, pn, pn_len);
         let limit = self.mtu - TAG;
         let mut frames: Vec<Retx> = Vec::new();
         let mut eliciting = false;
@@ -2453,46 +2447,51 @@ impl Conn {
         }
     }
 
-    fn write_close(&mut self, out: &mut Vec<u8>, code: u64, app: bool) {
-        // Highest level with keys (an app close only at 1-RTT).
-        let li = if self.spaces[2].tx.is_some() && self.state != State::Handshake {
-            2
+    fn put_header(
+        &self,
+        out: &mut Vec<u8>,
+        level: Level,
+        pn: u64,
+        pn_len: usize,
+    ) -> (Option<usize>, usize) {
+        let len_at;
+        if level == Level::App {
+            let phase = if self.key_phase { 0x04 } else { 0 };
+            out.push(0x40 | phase | (pn_len as u8 - 1));
+            out.extend_from_slice(&self.dcid);
+            len_at = None;
         } else {
-            usize::from(self.spaces[1].tx.is_some())
-        };
-        let (code, app) = if app && li != 2 {
-            (0x0c, false)
-        } else {
-            (code, app)
-        };
-        let level = [Level::Initial, Level::Handshake, Level::App][li];
-        let sp = &self.spaces[li];
-        let Some(keys) = sp.tx.as_ref() else {
-            return;
-        };
-        let pn = sp.next_pn;
-        let pn_len = 4;
-        let long = level != Level::App;
-        let mut len_at = None;
-        if long {
             let ty: u8 = if level == Level::Initial { 0 } else { 2 };
-            out.push(0xc0 | (ty << 4) | 3);
+            out.push(0xc0 | (ty << 4) | (pn_len as u8 - 1));
             out.extend_from_slice(&packet::VERSION.to_be_bytes());
             out.push(self.dcid.len() as u8);
             out.extend_from_slice(&self.dcid);
-            out.push(0);
+            out.push(0); // zero-length source connection ID
             if level == Level::Initial {
                 packet::put_varint(out, self.token.len() as u64);
                 out.extend_from_slice(&self.token);
             }
             len_at = Some(out.len());
-            out.extend_from_slice(&[0x40, 0]);
-        } else {
-            out.push(0x43 | if self.key_phase { 0x04 } else { 0 });
-            out.extend_from_slice(&self.dcid);
+            out.extend_from_slice(&[0x40, 0]); // 2-byte Length, filled by seal
         }
         let pn_at = out.len();
         packet::put_pn(out, pn, pn_len);
+        (len_at, pn_at)
+    }
+
+    fn write_close(&self, out: &mut Vec<u8>, level: Level, code: u64, app: bool) {
+        let sp = &self.spaces[level as usize];
+        let Some(keys) = sp.tx.as_ref() else {
+            return;
+        };
+        let (code, app) = if app && level != Level::App {
+            (0x0c, false)
+        } else {
+            (code, app)
+        };
+        let start = out.len();
+        let pn = sp.next_pn;
+        let (len_at, pn_at) = self.put_header(out, level, pn, 4);
         if app {
             frame::put_simple(out, 0x1d, &[code, 0]);
         } else {
@@ -2503,8 +2502,8 @@ impl Conn {
         }
         out.extend_from_slice(&[0u8; TAG]);
         let total = out.len();
-        if packet::seal(out, 0, total, len_at, pn_at, pn, keys).is_err() {
-            out.clear();
+        if packet::seal(out, start, total, len_at, pn_at, pn, keys).is_err() {
+            out.truncate(start);
         }
     }
 
@@ -3627,5 +3626,32 @@ pub(super) mod tests {
             c.requeue(Level::App, &frames);
         }
         assert_eq!(c.control_pending.len(), 1);
+    }
+    #[test]
+    fn unconfirmed_close_is_readable_with_handshake_keys() {
+        let (mut c, _) = established();
+        c.confirmed = false;
+        c.spaces[Level::Handshake as usize].tx =
+            Some(DirKeys::from_secret(crypto::Suite::Aes128, &[42; 32]).unwrap());
+        c.close(0x100);
+        let mut datagram = Vec::new();
+        assert!(c.poll_transmit(&mut datagram, Instant::now()));
+        assert_eq!((datagram[0] >> 4) & 3, 2, "Handshake packet first");
+        let handshake = packet::parse_header(&datagram, 0).unwrap();
+        assert!(handshake.end < datagram.len(), "also a 1-RTT close");
+    }
+
+    pub(in super::super) fn exhaust_application_key(c: &mut Conn) {
+        c.spaces[Level::App as usize].next_pn = AES_GCM_PACKET_LIMIT - 1;
+    }
+
+    #[test]
+    fn packet_budget_reserves_a_close() {
+        let (mut c, _) = established();
+        exhaust_application_key(&mut c);
+        let mut datagram = Vec::new();
+        assert!(c.poll_transmit(&mut datagram, Instant::now()));
+        assert!(c.is_closing());
+        assert!(!c.poll_transmit(&mut datagram, Instant::now()));
     }
 }
