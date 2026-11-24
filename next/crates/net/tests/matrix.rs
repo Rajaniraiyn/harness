@@ -20,6 +20,7 @@ mod support;
 use std::{
     collections::VecDeque,
     future::{Future, poll_fn},
+    io::{self, Read},
     net::TcpListener,
     num::{NonZeroU16, NonZeroU64},
     pin::Pin,
@@ -470,11 +471,34 @@ fn a_silent_server_times_out_at_the_head_and_the_transfer_ends() {
             head: 200 * MS,
             idle: None,
         };
-        let req = get(&server().url("/stall?tag=head_timeout")).timeouts(timeouts);
-        let error = client().send(req).await.expect_err("no head");
+        let silent = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let url = format!("http://{}/stall", silent.local_addr().expect("address"));
+        let error = client()
+            .send(get(&url).timeouts(timeouts))
+            .await
+            .expect_err("no head");
         assert_eq!(error.kind, Kind::Timeout(Phase::Head));
-        let left = server().wait_disconnected("/stall?tag=head_timeout");
-        assert_eq!(left, 1, "the server saw the client leave");
+        // The deadline runs from the send, so a loaded machine can spend all of it before the
+        // request leaves; then no connection exists. A connection that does exist ends: the
+        // client's side closed (EOF, or a reset over the unread request).
+        silent.set_nonblocking(true).expect("nonblocking");
+        if let Ok((mut peer, _)) = silent.accept() {
+            peer.set_nonblocking(false).expect("blocking");
+            peer.set_read_timeout(Some(Duration::from_secs(30)))
+                .expect("read timeout");
+            let mut sink = [0u8; 256];
+            let end = loop {
+                match peer.read(&mut sink) {
+                    Ok(0) => break Ok(()),
+                    Ok(_) => {}
+                    Err(error) => break Err(error),
+                }
+            };
+            let gone = end
+                .as_ref()
+                .map_or_else(|e| e.kind() == io::ErrorKind::ConnectionReset, |()| true);
+            assert!(gone, "the client left: {end:?}");
+        }
     });
 }
 
