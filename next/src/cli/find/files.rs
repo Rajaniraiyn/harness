@@ -433,6 +433,12 @@ impl Scratch {
 impl Files {
     fn resolve_boosts(&self, paths: &[String]) -> Vec<(u32, i32)> {
         let mut boosts = Vec::new();
+        // Kept sorted as it grows: a few recent paths, and a sort here would instantiate the
+        // whole of `sort_unstable` for this one tuple type.
+        let mut boost = |id: u32, bonus: i32| {
+            let at = boosts.partition_point(|&b| b < (id, bonus));
+            boosts.insert(at, (id, bonus));
+        };
         for (age, path) in paths.iter().enumerate() {
             let bonus = BONUS_BOOST + age as i32;
             if self.raw.is_empty() {
@@ -440,18 +446,14 @@ impl Files {
                     .entries
                     .binary_search_by(|entry| entry.path(&self.paths).cmp(path))
                 {
-                    boosts.push((id as u32, bonus));
+                    boost(id as u32, bonus);
                 }
             } else {
-                boosts.extend(
-                    self.iter()
-                        .enumerate()
-                        .filter(|(_, entry)| entry.path == path)
-                        .map(|(id, _)| (id as u32, bonus)),
-                );
+                for (id, _) in self.iter().enumerate().filter(|(_, entry)| entry.path == path) {
+                    boost(id as u32, bonus);
+                }
             }
         }
-        boosts.sort_unstable();
         boosts
     }
 }
