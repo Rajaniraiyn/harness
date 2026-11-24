@@ -144,6 +144,7 @@ enum Retx {
     },
     MaxData,
     MaxStreamData(u64),
+    MaxStreamsUni,
     ResetStream {
         id: u64,
         code: u64,
@@ -593,6 +594,8 @@ pub(crate) struct Conn {
     peer_max_bidi: u64,
     peer_max_uni: u64,
     peer_uni_opened: u64,
+    rx_max_uni: u64,
+    max_streams_uni_pending: bool,
     events: Vec<Event>,
     idle_deadline: Option<Instant>,
     /// An ack-eliciting packet went out since the last receive (idle rule).
@@ -719,6 +722,8 @@ impl Conn {
             peer_max_bidi: 0,
             peer_max_uni: 0,
             peer_uni_opened: 0,
+            rx_max_uni: local.max_streams_uni,
+            max_streams_uni_pending: false,
             events: Vec::new(),
             idle_deadline: Some(now + Duration::from_millis(local.idle_ms)),
             sent_since_recv: false,
@@ -921,6 +926,10 @@ impl Conn {
         let recv_done = (uni && ours) || (s.rx_done && s.rx_fin.is_some());
         if send_done && recv_done {
             self.streams.remove(&id);
+            if uni && !ours && self.rx_max_uni < (1 << 60) {
+                self.rx_max_uni += 1;
+                self.max_streams_uni_pending = true;
+            }
         }
     }
 
@@ -1456,7 +1465,7 @@ impl Conn {
                 return Err(0x04); // STREAM_LIMIT_ERROR: we allow no server bidi streams
             }
             let n = id / 4;
-            if n >= self.local.max_streams_uni {
+            if n >= self.rx_max_uni {
                 return Err(0x04);
             }
             if n >= self.peer_uni_opened {
@@ -1884,6 +1893,7 @@ impl Conn {
                     }
                 }
                 Retx::MaxData => self.max_data_pending = true,
+                Retx::MaxStreamsUni => self.max_streams_uni_pending = true,
                 Retx::AckFrequency => self.ack_freq.pending = true,
                 Retx::MaxStreamData(id) => {
                     if self.streams.contains_key(&id) && !self.max_stream_data_pending.contains(&id)
@@ -2121,6 +2131,7 @@ impl Conn {
             && established
             && can_elicit
             && (self.max_data_pending
+                || self.max_streams_uni_pending
                 || !self.max_stream_data_pending.is_empty()
                 || !self.control_pending.is_empty()
                 || self.ack_freq.pending
@@ -2288,6 +2299,12 @@ impl Conn {
             frame::put_simple(out, 0x10, &[self.rx_max_data]);
             self.max_data_pending = false;
             frames.push(Retx::MaxData);
+            *eliciting = true;
+        }
+        if self.max_streams_uni_pending && out.len() + 9 <= limit {
+            frame::put_simple(out, 0x13, &[self.rx_max_uni]);
+            self.max_streams_uni_pending = false;
+            frames.push(Retx::MaxStreamsUni);
             *eliciting = true;
         }
         while let Some(&id) = self.max_stream_data_pending.last() {
@@ -3540,5 +3557,32 @@ pub(super) mod tests {
                 assert!(c.ack_freq.threshold > 7, "congestion avoidance");
             }
         }
+    }
+    #[test]
+    fn retiring_peer_uni_streams_replenishes_credit() {
+        let (mut c, _) = established();
+        let window = TEST_LOCAL.max_streams_uni;
+        for n in 0..window * 2 {
+            let id = n * 4 + 3;
+            c.on_stream(id, 0, b"extension", true).unwrap();
+            assert!(c.read(id).1);
+            assert_eq!(c.rx_max_uni, window + n + 1);
+            assert!(c.streams.is_empty());
+        }
+        assert!(c.poll_transmit(&mut Vec::new(), Instant::now()));
+        let frames = c.spaces[Level::App as usize]
+            .sent
+            .back()
+            .unwrap()
+            .frames
+            .clone();
+        assert!(
+            frames
+                .iter()
+                .any(|frame| matches!(frame, Retx::MaxStreamsUni))
+        );
+        assert!(!c.max_streams_uni_pending);
+        c.requeue(Level::App, &frames);
+        assert!(c.max_streams_uni_pending);
     }
 }
