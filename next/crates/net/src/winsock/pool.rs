@@ -2,12 +2,15 @@
 
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex, Weak},
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicU64, Ordering},
+    },
     task::{Context, Poll, Wake, Waker},
     time::{Duration, Instant},
 };
 
-use super::{conn::Wire, h2, lock, route::Mode, socket::ResultSlot};
+use super::{conn::Wire, h2, lock, socket::ResultSlot};
 use crate::Url;
 
 const MAX_IDLE_PER_ORIGIN: usize = 4;
@@ -45,15 +48,24 @@ impl Idle {
     }
 }
 
+/// Origins whose HTTP/2 state is remembered; a long-lived client over many hosts sheds the
+/// dead and the HTTP/1.1-only ones first.
+const MAX_SLOTS: usize = 64;
+
 #[derive(Default)]
-pub(super) struct Pool(Mutex<HashMap<Key, Vec<Idle>>>, Mutex<HashMap<Key, Slot>>);
+pub(super) struct Pool(
+    Mutex<HashMap<Key, Vec<Idle>>>,
+    Mutex<HashMap<Key, Slot>>,
+    AtomicU64,
+);
 
 /// What is known of an origin's HTTP/2.
 enum Slot {
     /// A connection (maybe dead by now: checked on lookup).
     Ready(h2::Conn),
-    /// A dial that offered HTTP/2 is under way: requests wait for what it negotiates.
-    Connecting(Vec<Waker>),
+    /// A dial that offered HTTP/2 is under way (its claim has this number): requests wait for
+    /// what it negotiates.
+    Connecting(u64, Vec<Waker>),
     /// The origin chose (or demanded) HTTP/1.1: it is not offered HTTP/2 again.
     H1,
 }
@@ -71,45 +83,41 @@ pub(super) enum Lookup {
 pub(super) struct Claim {
     pool: Arc<Pool>,
     key: Key,
+    number: u64,
     settled: bool,
 }
 
 impl Claim {
     pub(super) fn ready(mut self, conn: &h2::Conn) {
         self.settled = true;
-        self.pool.settle(&self.key, Some(Slot::Ready(conn.clone())));
+        self.pool
+            .settle(&self.key, self.number, Some(Slot::Ready(conn.clone())));
     }
 
     pub(super) fn h1(mut self) {
         self.settled = true;
-        self.pool.settle(&self.key, Some(Slot::H1));
+        self.pool.settle(&self.key, self.number, Some(Slot::H1));
     }
 }
 
 impl Drop for Claim {
     fn drop(&mut self) {
         if !self.settled {
-            self.pool.settle(&self.key, None);
+            self.pool.settle(&self.key, self.number, None);
         }
     }
 }
 
 impl Pool {
     /// The origin's HTTP/2 connection, or the right to dial one, or that it speaks HTTP/1.1;
-    /// `Pending` while another request's dial decides. A fresh-request mode wants no connection
-    /// already open (the request failed on it).
-    pub(super) fn poll_h2(
-        self: &Arc<Self>,
-        key: &Key,
-        mode: Mode,
-        cx: &Context<'_>,
-    ) -> Poll<Lookup> {
+    /// `Pending` while another request's dial decides.
+    pub(super) fn poll_h2(self: &Arc<Self>, key: &Key, cx: &Context<'_>) -> Poll<Lookup> {
         let mut slots = lock(&self.1);
         match slots.get_mut(key) {
-            Some(Slot::Ready(conn)) if conn.is_open() && !matches!(mode, Mode::FreshRequest) => {
+            Some(Slot::Ready(conn)) if conn.is_open() => {
                 return Poll::Ready(Lookup::Conn(conn.clone()));
             }
-            Some(Slot::Connecting(waiting)) => {
+            Some(Slot::Connecting(_, waiting)) => {
                 if !waiting.iter().any(|w| w.will_wake(cx.waker())) {
                     waiting.push(cx.waker().clone());
                 }
@@ -118,31 +126,67 @@ impl Pool {
             Some(Slot::H1) => return Poll::Ready(Lookup::H1),
             _ => {}
         }
-        let old = slots.insert(key.clone(), Slot::Connecting(Vec::new()));
+        let number = self.2.fetch_add(1, Ordering::Relaxed);
+        let mut shed: Vec<_> = if slots.len() >= MAX_SLOTS {
+            slots
+                .extract_if(|_, slot| match slot {
+                    Slot::Ready(conn) => !conn.is_open(),
+                    Slot::H1 => true,
+                    Slot::Connecting(..) => false,
+                })
+                .map(|(_, slot)| slot)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        shed.extend(slots.insert(key.clone(), Slot::Connecting(number, Vec::new())));
         drop(slots);
-        drop(old);
+        drop(shed);
         Poll::Ready(Lookup::Dial(Claim {
             pool: Arc::clone(self),
             key: key.clone(),
+            number,
             settled: false,
         }))
     }
 
-    /// The origin demands HTTP/1.1 (a stream reset with `HTTP_1_1_REQUIRED`).
-    pub(super) fn h1_only(&self, key: &Key) {
-        self.settle(key, Some(Slot::H1));
+    /// The origin demands HTTP/1.1 (a stream of `conn` was reset with `HTTP_1_1_REQUIRED`): it
+    /// counts for that connection's slot, not for a newer connection or a dial under way.
+    pub(super) fn h1_only(&self, key: &Key, conn: &h2::Conn) {
+        let mut slots = lock(&self.1);
+        if slots
+            .get(key)
+            .is_none_or(|slot| matches!(slot, Slot::Ready(c) if c.same(conn)))
+        {
+            let old = slots.insert(key.clone(), Slot::H1);
+            drop(slots);
+            drop(old);
+        }
     }
 
-    /// Records what a dial found (`None`: nothing) and wakes the requests that waited for it.
-    fn settle(&self, key: &Key, slot: Option<Slot>) {
-        let old = {
-            let mut slots = lock(&self.1);
-            match slot {
-                Some(slot) => slots.insert(key.clone(), slot),
-                None => slots.remove(key),
-            }
+    /// `conn` failed a request: it is not offered again (a newer connection stays).
+    pub(super) fn forget(&self, key: &Key, conn: &h2::Conn) {
+        let mut slots = lock(&self.1);
+        if matches!(slots.get(key), Some(Slot::Ready(c)) if c.same(conn)) {
+            let old = slots.remove(key);
+            drop(slots);
+            drop(old);
+        }
+    }
+
+    /// Records what claim `number`'s dial found (`None`: nothing) and wakes the requests that
+    /// waited for it. A claim that is no longer the slot's current one changes nothing.
+    fn settle(&self, key: &Key, number: u64, slot: Option<Slot>) {
+        let mut slots = lock(&self.1);
+        if !matches!(slots.get(key), Some(Slot::Connecting(n, _)) if *n == number) {
+            return;
+        }
+        let old = match slot {
+            Some(slot) => slots.insert(key.clone(), slot),
+            None => slots.remove(key),
         };
-        if let Some(Slot::Connecting(waiting)) = old {
+        drop(slots);
+        if let Some(Slot::Connecting(_, waiting)) = old {
             waiting.into_iter().for_each(Waker::wake);
         }
     }
@@ -223,3 +267,73 @@ impl Wake for Stale {
 }
 
 pub(super) type Shared = Arc<Pool>;
+
+#[cfg(test)]
+mod tests {
+    use std::task::Waker;
+
+    use super::*;
+
+    fn key(host: &str) -> Key {
+        Key::new(&format!("https://{host}/").parse().expect("url"), None)
+    }
+
+    fn poll(pool: &Arc<Pool>, key: &Key) -> Poll<Lookup> {
+        pool.poll_h2(key, &Context::from_waker(Waker::noop()))
+    }
+
+    fn dial(pool: &Arc<Pool>, key: &Key) -> Claim {
+        let Poll::Ready(Lookup::Dial(claim)) = poll(pool, key) else {
+            panic!("a dial is due");
+        };
+        claim
+    }
+
+    /// One dial per origin at a time; its outcome serves the rest; a connection's failure
+    /// only forgets that connection.
+    #[test]
+    fn the_slot_follows_the_connection_that_failed() {
+        let (pool, origin) = (Arc::new(Pool::default()), key("a.test"));
+        let claim = dial(&pool, &origin);
+        assert!(poll(&pool, &origin).is_pending(), "a dial is under way");
+        let (old, new) = (h2::Conn::detached(), h2::Conn::detached());
+        claim.ready(&old);
+        assert!(matches!(poll(&pool, &origin), Poll::Ready(Lookup::Conn(c)) if c.same(&old)));
+        // The old connection fails; a newer one has been installed since: it stays.
+        pool.forget(&origin, &old);
+        dial(&pool, &origin).ready(&new);
+        pool.forget(&origin, &old);
+        assert!(matches!(poll(&pool, &origin), Poll::Ready(Lookup::Conn(c)) if c.same(&new)));
+        // `HTTP_1_1_REQUIRED` from the old connection does not turn the newer one off.
+        pool.h1_only(&origin, &old);
+        assert!(matches!(poll(&pool, &origin), Poll::Ready(Lookup::Conn(_))));
+        pool.h1_only(&origin, &new);
+        assert!(matches!(poll(&pool, &origin), Poll::Ready(Lookup::H1)));
+    }
+
+    /// A claim that was replaced settles nothing.
+    #[test]
+    fn a_stale_claim_changes_nothing() {
+        let (pool, origin) = (Arc::new(Pool::default()), key("a.test"));
+        let stale = dial(&pool, &origin);
+        lock(&pool.1).remove(&origin);
+        let current = dial(&pool, &origin);
+        stale.h1();
+        assert!(
+            poll(&pool, &origin).is_pending(),
+            "still the current dial's"
+        );
+        current.ready(&h2::Conn::detached());
+        assert!(matches!(poll(&pool, &origin), Poll::Ready(Lookup::Conn(_))));
+    }
+
+    /// Dead connections and HTTP/1.1-only origins do not pile up.
+    #[test]
+    fn the_map_is_bounded() {
+        let pool = Arc::new(Pool::default());
+        for n in 0..3 * MAX_SLOTS {
+            dial(&pool, &key(&format!("h{n}.test"))).h1();
+        }
+        assert!(lock(&pool.1).len() <= MAX_SLOTS);
+    }
+}

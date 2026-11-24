@@ -23,10 +23,10 @@ use std::{
     collections::VecDeque,
     future::poll_fn,
     mem,
-    pin::{Pin, pin},
+    pin::Pin,
     sync::{
         Arc, Mutex, Weak,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     task::{Context, Poll, Wake, Waker, ready},
     time::{Duration, Instant},
@@ -36,12 +36,15 @@ use bytes::{Buf, Bytes, BytesMut};
 use futures_core::Stream as _;
 
 use super::{
+    Signal,
     conn::Wire,
     hpack::{self, Block},
     inflate::{self, Inflater},
-    lock,
+    lock, os_error,
     socket::Abort,
 };
+use rt::Qos;
+
 use crate::{
     Body, Error, Kind, Method, Request, Response, Status, Url, Version,
     exchange::{self, BodySender, Event, Head, Pushed, Sender},
@@ -359,7 +362,10 @@ struct Shared {
     h1_required: AtomicBool,
     /// A consumer cancelled or resumed a stream since the last sweep.
     dirty: AtomicBool,
+    /// Streams the core has in flight or waiting (published for the liveness probe).
+    busy: AtomicUsize,
     abort: Abort,
+    qos: Qos,
 }
 
 struct Poke(Weak<Shared>);
@@ -377,7 +383,7 @@ impl Wake for Poke {
 }
 
 impl Shared {
-    fn new(core: Option<Core>, abort: Abort) -> Arc<Self> {
+    fn new(core: Option<Core>, abort: Abort, qos: Qos) -> Arc<Self> {
         Arc::new_cyclic(|weak| Self {
             pump: Mutex::new(match core {
                 Some(core) => PumpState::Idle(Box::new((
@@ -397,7 +403,9 @@ impl Shared {
             open: AtomicBool::new(true),
             h1_required: AtomicBool::new(false),
             dirty: AtomicBool::new(false),
+            busy: AtomicUsize::new(0),
             abort,
+            qos,
         })
     }
 
@@ -878,24 +886,8 @@ impl Machine {
         }
     }
 
-    /// Queues everything writable into `out`: control frames, new streams' HEADERS, request
-    /// DATA within the send windows and `budget`, window updates.
-    fn write(&mut self, shared: &Shared, out: &mut Vec<u8>, mut budget: usize) -> Step {
-        {
-            let mut mail = lock(&shared.mail);
-            self.queued.extend(mail.new.drain(..));
-            if mail.ping == Ping::Wanted {
-                self.pings += 1;
-                frame(&mut self.ctrl, PING, 0, 0, &self.pings.to_be_bytes());
-                mail.ping = Ping::Sent(Instant::now());
-            }
-        }
-        // After the adoption: a stream posted and cancelled meanwhile is dropped before its
-        // HEADERS are written.
-        if shared.dirty.swap(false, Ordering::AcqRel) {
-            self.sweep();
-        }
-        out.append(&mut self.ctrl);
+    /// Writes the HEADERS of the queued streams the peer's concurrency limit has room for.
+    fn open_streams(&mut self, out: &mut Vec<u8>) {
         let max = self.peer.max_frame;
         while !self.closing && self.streams.len() < self.peer.max_concurrent {
             let Some(mut st) = self.queued.pop_front() else {
@@ -932,6 +924,30 @@ impl Machine {
             }
             self.streams.push((id, st));
         }
+    }
+
+    /// Queues everything writable into `out`: control frames, new streams' HEADERS, request
+    /// DATA within the send windows and `budget`, window updates.
+    fn write(&mut self, shared: &Shared, out: &mut Vec<u8>, mut budget: usize) -> Step {
+        {
+            let mut mail = lock(&shared.mail);
+            self.queued.extend(mail.new.drain(..));
+            // Retired from outside (a failed probe): the open streams finish, no new ones.
+            self.closing |= mail.closed;
+            if mail.ping == Ping::Wanted {
+                self.pings += 1;
+                frame(&mut self.ctrl, PING, 0, 0, &self.pings.to_be_bytes());
+                mail.ping = Ping::Sent(Instant::now());
+            }
+        }
+        // After the adoption: a stream posted and cancelled meanwhile is dropped before its
+        // HEADERS are written.
+        if shared.dirty.swap(false, Ordering::AcqRel) {
+            self.sweep();
+        }
+        out.append(&mut self.ctrl);
+        let max = self.peer.max_frame;
+        self.open_streams(out);
         if self.closing {
             for st in mem::take(&mut self.queued) {
                 st.fail(Failed::retry(h2_error("http/2 connection is closing")));
@@ -977,6 +993,9 @@ impl Machine {
             frame(out, WINDOW_UPDATE, 0, 0, &self.conn_unacked.to_be_bytes());
             self.conn_unacked = 0;
         }
+        shared
+            .busy
+            .store(self.streams.len() + self.queued.len(), Ordering::Release);
         if held {
             Step::More
         } else if self.closing && self.streams.is_empty() && self.queued.is_empty() {
@@ -1341,17 +1360,28 @@ impl std::fmt::Debug for Conn {
 }
 
 impl Conn {
+    /// A connection with no socket, for pool tests.
+    #[cfg(test)]
+    pub(super) fn detached() -> Self {
+        Self(Shared::new(None, Abort::default(), Qos::default()))
+    }
+
     /// Takes over `wire` (ALPN `h2`) and starts talking.
-    pub(super) fn start(wire: Wire) -> Self {
+    pub(super) fn start(wire: Wire, qos: Qos) -> Self {
         let abort = wire.abort_handle();
         let core = Core {
             buffered: !wire.input.is_empty(),
             wire,
             machine: Machine::new(),
         };
-        let shared = Shared::new(Some(core), abort);
+        let shared = Shared::new(Some(core), abort, qos);
         shared.drive();
         Self(shared)
+    }
+
+    /// The same connection (a handle clones the connection, not a copy of it).
+    pub(super) fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
     }
 
     /// Takes new streams (the connection is alive and not going away).
@@ -1480,7 +1510,13 @@ impl Conn {
         };
         let Some(wait) = wait else { return Ok(()) };
         self.0.drive();
-        let mut deadline = pin!(rt::sleep(wait));
+        let gate = Arc::new(Signal::<()>::default());
+        let timer = rt::Timer::new(self.0.qos, {
+            let gate = Arc::clone(&gate);
+            move || gate.finish(())
+        })
+        .map_err(|e| os_error(Kind::Io, "http/2 probe timer", &e))?;
+        timer.set(Instant::now() + wait);
         poll_fn(|cx| {
             let mut mail = lock(&self.0.mail);
             if mail.closed {
@@ -1493,16 +1529,33 @@ impl Conn {
                 mail.waiters.push(cx.waker().clone());
             }
             drop(mail);
-            if deadline.as_mut().poll(cx).is_pending() {
+            gate.watch(cx.waker());
+            if !gate.ready() {
                 return Poll::Pending;
             }
-            // Unanswered: the connection is dead to us. Aborting its socket fails it for the
-            // core, which hands the streams back.
-            self.0.open.store(false, Ordering::Release);
-            self.0.abort.cancel();
+            self.probe_failed();
             Poll::Ready(Err(closing()))
         })
         .await
+    }
+
+    /// The probe went unanswered: this connection takes no new request. With nothing else on
+    /// it the socket is aborted (the core hands everything back); with streams in flight they
+    /// are left to TCP and the connection ends once they do, so one slow answer does not fail
+    /// them too.
+    fn probe_failed(&self) {
+        let waiters = {
+            let mut mail = lock(&self.0.mail);
+            self.0.open.store(false, Ordering::Release);
+            mail.closed = true;
+            mem::take(&mut mail.waiters)
+        };
+        if self.0.busy.load(Ordering::Acquire) == 0 {
+            self.0.abort.cancel();
+        } else {
+            self.0.drive();
+        }
+        waiters.into_iter().for_each(Waker::wake);
     }
 }
 
@@ -1543,7 +1596,7 @@ fn authority(url: &Url) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::{future::Future, num::NonZeroUsize};
+    use std::{future::Future, num::NonZeroUsize, pin::pin};
 
     use super::*;
     use crate::exchange::Pending;
@@ -1582,7 +1635,7 @@ mod tests {
             m.preface = true;
             m.ctrl.clear();
             Self {
-                shared: Shared::new(None, Abort::default()),
+                shared: Shared::new(None, Abort::default(), Qos::default()),
                 m,
             }
         }
@@ -2278,6 +2331,33 @@ mod tests {
         rig.feed((SETTINGS, ACK, 0), &[]).expect("ack");
         assert!(lock(&rig.shared.mail).rtt.is_some());
         assert!(rig.m.settings_sent.is_none(), "measured once");
+    }
+
+    /// A probe that goes unanswered with streams in flight refuses only the new request and
+    /// leaves the socket to TCP; with nothing on the connection the socket is aborted.
+    #[test]
+    fn a_failed_probe_spares_the_streams_in_flight() {
+        let mut busy = Rig::new();
+        let _stream = busy.open(Method::Get);
+        busy.write();
+        let conn = Conn(Arc::clone(&busy.shared));
+        conn.probe_failed();
+        assert!(
+            !busy.shared.abort.is_cancelled(),
+            "the socket is left alone"
+        );
+        assert!(lock(&busy.shared.mail).closed && !conn.is_open());
+        // The core winds the connection down once the stream is answered.
+        assert_eq!(busy.write().1, Step::Idle);
+        busy.feed((HEADERS, END_HEADERS | END_STREAM, 1), &[0x88])
+            .expect("answer");
+        assert_eq!(busy.write().1, Step::Closed);
+
+        let mut idle = Rig::new();
+        idle.write();
+        let conn = Conn(Arc::clone(&idle.shared));
+        conn.probe_failed();
+        assert!(idle.shared.abort.is_cancelled(), "nothing rides on it");
     }
 
     /// A connection heard from lately is used at once; one that has been silent past the doubt

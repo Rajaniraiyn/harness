@@ -314,7 +314,7 @@ async fn open_after(
         // An HTTPS origin may speak HTTP/2: one connection serves every request to it, and the
         // first dial settles what the origin speaks while the others wait for it.
         let claim = if origin.scheme_is_https() && !matches!(mode, Mode::WebSocket) {
-            match poll_fn(|cx| state.pool.poll_h2(&key, mode, cx)).await {
+            match poll_fn(|cx| state.pool.poll_h2(&key, cx)).await {
                 Lookup::Conn(conn) => return Ok(Opened::H2 { conn, key }),
                 Lookup::Dial(claim) => Some(claim),
                 Lookup::H1 => None,
@@ -342,7 +342,7 @@ async fn open_after(
         }
         match fresh(state, origin, proxy.as_ref(), mode, proxy_auth, alpn).await {
             Ok(wire) if wire.is_h2() => {
-                let conn = h2::Conn::start(wire);
+                let conn = h2::Conn::start(wire, state.config.qos);
                 if let Some(claim) = claim {
                     claim.ready(&conn);
                 }

@@ -178,22 +178,24 @@ async fn send(state: &State, mut request: Request) -> Result<Response, Error> {
                     Ok(response) => Attempt::Done(response),
                     Err(h2::Failed { error, retry: true }) => {
                         if conn.requires_h1() {
-                            state.pool.h1_only(&key);
+                            state.pool.h1_only(&key, &conn);
+                        } else {
+                            state.pool.forget(&key, &conn);
                         }
-                        Attempt::Again(error)
+                        Attempt::Again(error, Resend::Unprocessed)
                     }
                     Err(h2::Failed { error, .. }) => return Err(error),
                 }
             }
         };
-        let error = match attempt {
+        let (error, cause) = match attempt {
             Attempt::Done(response) => return Ok(response),
-            Attempt::Again(error) => error,
+            Attempt::Again(error, cause) => (error, cause),
         };
         let Some(body) = replica
             .as_ref()
             .and_then(crate::Body::replica)
-            .filter(|_| request.method.is_idempotent())
+            .filter(|_| cause.allows(request.method))
         else {
             return Err(error);
         };
@@ -204,8 +206,26 @@ async fn send(state: &State, mut request: Request) -> Result<Response, Error> {
 
 enum Attempt {
     Done(Response),
-    /// The exchange failed before the server processed it: a fresh connection may take it.
-    Again(Error),
+    /// The exchange failed: a fresh connection may take the request, as far as [`Resend`]
+    /// allows.
+    Again(Error, Resend),
+}
+
+/// Why a request may go again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Resend {
+    /// A reused connection was lost after the request committed: the server may have acted
+    /// on it, so only a method whose repeat is harmless goes again (RFC 9110 §9.2.2).
+    Lost,
+    /// The server never processed it (never written, refused, above a GOAWAY's last stream:
+    /// RFC 9113 §8.7): any method goes again.
+    Unprocessed,
+}
+
+impl Resend {
+    fn allows(self, method: crate::Method) -> bool {
+        self == Self::Unprocessed || method.is_idempotent()
+    }
 }
 
 async fn send_h1(
@@ -226,7 +246,7 @@ async fn send_h1(
         && let Err(error) = &response
         && matches!(error.kind, Kind::Io | Kind::Protocol)
     {
-        return Ok(Attempt::Again(*error));
+        return Ok(Attempt::Again(*error, Resend::Lost));
     }
     let (mut head, mut upload) = response?;
     let origin = request.url.clone();
@@ -336,5 +356,25 @@ impl<T> Signal<T> {
 
     async fn wait(&self) -> T {
         std::future::poll_fn(|cx| self.poll(cx)).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Method;
+
+    #[test]
+    fn what_may_be_sent_again() {
+        for method in [Method::Get, Method::Put, Method::Delete] {
+            assert!(Resend::Lost.allows(method) && Resend::Unprocessed.allows(method));
+        }
+        assert!(
+            !Resend::Lost.allows(Method::Post),
+            "it may have been acted on"
+        );
+        assert!(!Resend::Lost.allows(Method::Patch));
+        assert!(Resend::Unprocessed.allows(Method::Post), "it never was");
+        assert!(Resend::Unprocessed.allows(Method::Patch));
     }
 }
