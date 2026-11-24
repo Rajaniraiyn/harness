@@ -1,6 +1,22 @@
 //! Validated JSON text and the seed of the own lexer (§4.7).
 
-use std::fmt;
+// The writer and the reader serve the HTTP providers and the built-in tools; a build with
+// neither has no use for them.
+#![cfg_attr(
+    not(any(
+        feature = "anthropic",
+        feature = "openai",
+        feature = "files",
+        feature = "shell",
+        test
+    )),
+    expect(
+        dead_code,
+        reason = "only the providers and the tools write and read JSON"
+    )
+)]
+
+use std::{borrow::Cow, fmt};
 
 use net::Text;
 
@@ -81,13 +97,6 @@ impl fmt::Display for RawJson {
 /// produce text that is not valid JSON: the writer serves the providers' fixed shapes, whose
 /// tests validate them.
 #[derive(Debug, Default)]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the providers (U15) write their request bodies with it"
-    )
-)]
 pub(crate) struct Writer {
     out: String,
     /// The closing byte of every open container, innermost last.
@@ -96,13 +105,6 @@ pub(crate) struct Writer {
     comma: bool,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the providers (U15) write their request bodies with it"
-    )
-)]
 impl Writer {
     pub(crate) fn new() -> Self {
         Self::default()
@@ -171,9 +173,13 @@ impl Writer {
         self.scalar(&value.to_string())
     }
 
-    /// The `null` value.
-    pub(crate) fn null(&mut self) -> &mut Self {
-        self.scalar("null")
+    /// A boolean value.
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "the writer's own scalar: a JSON boolean"
+    )]
+    pub(crate) fn bool(&mut self, value: bool) -> &mut Self {
+        self.scalar(if value { "true" } else { "false" })
     }
 
     /// An already validated value, spliced in as written.
@@ -188,13 +194,6 @@ impl Writer {
 }
 
 /// Appends `s` to `out` as a quoted JSON string, escaping what RFC 8259 requires.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "only the writer calls it, and the providers (U15) use that"
-    )
-)]
 pub(crate) fn write_str(out: &mut String, s: &str) {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     out.push('"');
@@ -217,6 +216,145 @@ pub(crate) fn write_str(out: &mut String, s: &str) {
         }
     }
     out.push('"');
+}
+
+/// A read-only view of one validated JSON value inside its text: the pull side of the
+/// providers' wire formats. Lookups scan the value; nothing is copied until a string with
+/// an escape is read.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Value<'a>(&'a str);
+
+impl<'a> Value<'a> {
+    /// The value in `text`, or `None` unless `text` is exactly one valid JSON value.
+    pub(crate) fn parse(text: &'a str) -> Option<Self> {
+        validate(text).then(|| Self(text.trim_matches([' ', '\t', '\n', '\r'])))
+    }
+
+    /// The value as written.
+    pub(crate) fn raw(self) -> &'a str {
+        self.0
+    }
+
+    /// A parser at the first member or element when the value opens with `open`, else at
+    /// its end, so a value of another kind has nothing to iterate.
+    fn inside(self, open: char) -> Parser<'a> {
+        Parser {
+            bytes: self.0.as_bytes(),
+            at: if self.0.starts_with(open) {
+                1
+            } else {
+                self.0.len()
+            },
+        }
+    }
+
+    /// The members of an object (none for another value) as `(key, value)`; keys are as written
+    /// in the text, so a key with an escape is not resolved (resolve with [`Value::get`]).
+    pub(crate) fn members(self) -> impl Iterator<Item = (&'a str, Value<'a>)> {
+        let text = self.0;
+        let mut p = self.inside('{');
+        std::iter::from_fn(move || {
+            p.space();
+            if p.peek() != Some(b'"') {
+                return None;
+            }
+            let start = p.at + 1;
+            p.string();
+            let key = &text[start..p.at - 1];
+            p.space();
+            p.eat(b':');
+            p.space();
+            let from = p.at;
+            p.value(1);
+            let value = Value(&text[from..p.at]);
+            p.space();
+            p.eat(b',');
+            Some((key, value))
+        })
+    }
+
+    /// The member `key` of an object.
+    pub(crate) fn get(self, key: &str) -> Option<Value<'a>> {
+        self.members()
+            .find_map(|(k, v)| (unescape(k) == key).then_some(v))
+    }
+
+    /// The value at the chain of member names `path`.
+    pub(crate) fn at(self, path: &[&str]) -> Option<Value<'a>> {
+        path.iter().try_fold(self, |value, key| value.get(key))
+    }
+
+    /// The elements of an array (none for another value).
+    pub(crate) fn items(self) -> impl Iterator<Item = Value<'a>> {
+        let text = self.0;
+        let mut p = self.inside('[');
+        std::iter::from_fn(move || {
+            p.space();
+            if matches!(p.peek(), None | Some(b']')) {
+                return None;
+            }
+            let from = p.at;
+            p.value(1);
+            let value = Value(&text[from..p.at]);
+            p.space();
+            p.eat(b',');
+            Some(value)
+        })
+    }
+
+    /// The text of a string value, escapes resolved.
+    pub(crate) fn str(self) -> Option<Cow<'a, str>> {
+        let inner = self.0.strip_prefix('"')?.strip_suffix('"')?;
+        Some(unescape(inner))
+    }
+
+    /// A non-negative integer value.
+    pub(crate) fn uint(self) -> Option<u64> {
+        self.0.parse().ok()
+    }
+}
+
+/// `raw`, the inside of a JSON string, with its escapes resolved.
+fn unescape(raw: &str) -> Cow<'_, str> {
+    fn hex4(chars: &mut std::str::Chars<'_>) -> u32 {
+        chars
+            .by_ref()
+            .take(4)
+            .fold(0, |n, c| n << 4 | c.to_digit(16).unwrap_or(0))
+    }
+    if !raw.contains('\\') {
+        return Cow::Borrowed(raw);
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        out.push(match chars.next() {
+            Some('b') => '\u{8}',
+            Some('f') => '\u{c}',
+            Some('n') => '\n',
+            Some('r') => '\r',
+            Some('t') => '\t',
+            Some('u') => {
+                let high = hex4(&mut chars);
+                let scalar = if (0xD800..0xDC00).contains(&high) {
+                    // The validator guarantees a low surrogate escape follows.
+                    chars.by_ref().take(2).for_each(drop);
+                    let low = hex4(&mut chars);
+                    0x1_0000 + ((high - 0xD800) << 10) + (low.wrapping_sub(0xDC00) & 0x3FF)
+                } else {
+                    high
+                };
+                char::from_u32(scalar).unwrap_or(char::REPLACEMENT_CHARACTER)
+            }
+            Some(other) => other,
+            None => break,
+        });
+    }
+    Cow::Owned(out)
 }
 
 /// Whether `s` is exactly one JSON value (allocation-free, depth-bounded).
@@ -511,7 +649,7 @@ mod tests {
             .key("stream")
             .raw(&RawJson::from_static("true"))
             .key("stop")
-            .null()
+            .bool(false)
             .key("list")
             .array()
             .str("a")
@@ -521,8 +659,42 @@ mod tests {
         let text = w.finish();
         assert_eq!(
             text,
-            "{\"model\":\"m\\\"1\",\"max_tokens\":8192,\"tools\":[{\"input\":{\"a\": [1]}},{}],\"stream\":true,\"stop\":null,\"list\":[\"a\",2]}"
+            "{\"model\":\"m\\\"1\",\"max_tokens\":8192,\"tools\":[{\"input\":{\"a\": [1]}},{}],\"stream\":true,\"stop\":false,\"list\":[\"a\",2]}"
         );
         assert!(validate(&text));
+    }
+
+    #[test]
+    fn value_lookups() {
+        let text = r#" {"a":{"b":[1,"x\"y",{"c":null}],"é":"é😀\n"},"n":42,"key":true} "#;
+        let v = Value::parse(text).expect("valid");
+        assert_eq!(v.at(&["n"]).and_then(Value::uint), Some(42));
+        assert_eq!(v.get("key").map(Value::raw), Some("true"));
+        let items: Vec<_> = v.at(&["a", "b"]).expect("array").items().collect();
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0].uint(), Some(1));
+        assert_eq!(items[1].str().as_deref(), Some("x\"y"));
+        assert_eq!(items[2].get("c").map(Value::raw), Some("null"));
+        assert_eq!(
+            v.at(&["a", "é"]).and_then(Value::str).as_deref(),
+            Some("é😀\n")
+        );
+        assert!(v.get("missing").is_none());
+        assert!(v.at(&["n", "x"]).is_none());
+        assert!(v.get("n").and_then(Value::str).is_none());
+        assert!(v.get("a").and_then(Value::uint).is_none());
+        assert_eq!(v.items().count(), 0, "an object has no elements");
+        assert_eq!(items[0].members().count(), 0, "a number has no members");
+        assert!(Value::parse("{\"a\":").is_none());
+        assert_eq!(Value::parse("[]").expect("valid").items().count(), 0);
+        assert!(Value::parse("{}").expect("valid").get("a").is_none());
+    }
+
+    #[test]
+    fn value_spans_whitespace() {
+        let v = Value::parse("{ \"a\" : [ 1 , 2 ] , \"b\" : \"x\" }").expect("valid");
+        assert_eq!(v.get("a").map(Value::raw), Some("[ 1 , 2 ]"));
+        assert_eq!(v.get("a").expect("a").items().count(), 2);
+        assert_eq!(v.get("b").and_then(Value::str).as_deref(), Some("x"));
     }
 }
