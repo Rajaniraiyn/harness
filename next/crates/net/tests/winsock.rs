@@ -74,8 +74,8 @@ fn plain_http_reuses_an_idle_socket() {
 /// A loopback origin that answers exactly once per complete request head (however the head is
 /// split across reads) and counts the connections it accepted.
 fn counting_origin() -> (std::net::SocketAddr, Arc<AtomicUsize>) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").expect("loopback listener");
+    let addr = listener.local_addr().expect("listener address");
     let accepted = Arc::new(AtomicUsize::new(0));
     let count = Arc::clone(&accepted);
     thread::spawn(move || {
@@ -652,4 +652,170 @@ fn dropping_a_websocket_does_not_un_send() {
         go.send(()).unwrap();
     });
     peer.join().unwrap();
+}
+
+/// HTTP/2 over the loopback server's TLS origin (the TLS lane).
+#[cfg(net_test_tls)]
+mod h2 {
+    use std::{future::Future, task::Poll};
+
+    use net::Version;
+
+    use super::*;
+
+    fn tls_client() -> Client {
+        let mut config = Config::default();
+        config.proxy = Proxy::None;
+        config.insecure_tls = true;
+        Client::new(config).expect("Winsock client")
+    }
+
+    /// Polls every future until all are done, in order of their start.
+    async fn join_all<T>(futures: Vec<Pin<Box<dyn Future<Output = T> + '_>>>) -> Vec<T> {
+        let mut futures: Vec<_> = futures.into_iter().map(|f| (f, None)).collect();
+        poll_fn(|cx| {
+            let mut pending = false;
+            for (future, done) in &mut futures {
+                if done.is_none() {
+                    match future.as_mut().poll(cx) {
+                        Poll::Ready(value) => *done = Some(value),
+                        Poll::Pending => pending = true,
+                    }
+                }
+            }
+            if pending {
+                return Poll::Pending;
+            }
+            Poll::Ready(
+                futures
+                    .iter_mut()
+                    .filter_map(|(_, done)| done.take())
+                    .collect(),
+            )
+        })
+        .await
+    }
+
+    #[test]
+    fn requests_share_one_h2_connection() {
+        let origin = server::start();
+        let path = "/small?tag=winsock_h2_share";
+        testkit::block_on(async {
+            let client = tls_client();
+            let url = origin.tls_url(path);
+            let one = |client: &Client| {
+                let client = client.clone();
+                let url = url.clone();
+                Box::pin(async move {
+                    let response = get(&client, &url).await;
+                    assert_eq!(response.version, Version::Http2);
+                    response.body.collect(LIMIT).await.unwrap()
+                }) as Pin<Box<dyn Future<Output = _>>>
+            };
+            // Cold: eight at once settle on one connection; then more reuse it.
+            for body in join_all((0..8).map(|_| one(&client)).collect()).await {
+                assert_eq!(body, b"hello, world\n"[..]);
+            }
+            one(&client).await;
+        });
+        let seen = origin.seen(path);
+        assert_eq!(seen.len(), 9);
+        assert!(
+            seen.iter().all(|s| s.conn == seen[0].conn),
+            "one connection for all of them: {seen:?}"
+        );
+    }
+
+    #[test]
+    fn large_bodies_flow_both_ways_under_flow_control() {
+        testkit::block_on(async {
+            let client = tls_client();
+            let origin = server::start();
+            let n = 4 << 20;
+            let url = origin.tls_url(&format!("/bytes?n={n}&tag=winsock_h2_bytes"));
+            let data = get(&client, &url)
+                .await
+                .body
+                .collect(NonZeroUsize::new(n).unwrap())
+                .await
+                .unwrap();
+            assert!(
+                data.iter().copied().eq((0..251).cycle().take(n)),
+                "every byte survived"
+            );
+
+            let blocks = vec![Bytes::from(vec![5; 64 << 10]); 16];
+            let len = blocks.iter().map(Bytes::len).sum::<usize>() as u64;
+            let body = Body::from_stream(Blocks2(blocks.into_iter()), Some(len));
+            let request =
+                Request::post(origin.tls_url("/echo?tag=winsock_h2_echo").as_str(), body).unwrap();
+            let echoed = client
+                .send(request)
+                .await
+                .unwrap()
+                .body
+                .collect(LIMIT)
+                .await
+                .unwrap();
+            assert_eq!(echoed.len() as u64, len);
+            assert!(echoed.iter().all(|&b| b == 5));
+        });
+    }
+
+    struct Blocks2(std::vec::IntoIter<Bytes>);
+
+    impl Stream for Blocks2 {
+        type Item = Result<Bytes, net::Error>;
+
+        fn poll_next(
+            mut self: Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> Poll<Option<Self::Item>> {
+            Poll::Ready(self.0.next().map(Ok))
+        }
+    }
+
+    #[test]
+    fn sse_and_dropped_responses_leave_the_connection_usable() {
+        let origin = server::start();
+        testkit::block_on(async {
+            let client = tls_client();
+            let mut events = net::sse::events(
+                get(
+                    &client,
+                    &origin.tls_url("/sse?n=3&size=0&tag=winsock_h2_sse"),
+                )
+                .await,
+            )
+            .unwrap();
+            for n in 0..3 {
+                let event = next(&mut events).await.unwrap().unwrap();
+                assert_eq!(event.data.as_str().trim(), n.to_string());
+            }
+            assert!(next(&mut events).await.is_none(), "clean end-of-stream");
+
+            // A response dropped mid-body resets its stream only.
+            let big = origin.tls_url("/bytes?n=8388608&tag=winsock_h2_drop");
+            let mut body = get(&client, &big).await.body;
+            assert!(next(&mut body).await.unwrap().is_ok());
+            drop(body);
+            let url = origin.tls_url("/small?tag=winsock_h2_after");
+            let after = get(&client, &url).await;
+            assert_eq!(after.version, Version::Http2);
+            assert_eq!(
+                after.body.collect(LIMIT).await.unwrap(),
+                b"hello, world\n"[..]
+            );
+        });
+        let conns: Vec<_> = [
+            "/sse?n=3&size=0&tag=winsock_h2_sse",
+            "/bytes?n=8388608&tag=winsock_h2_drop",
+            "/small?tag=winsock_h2_after",
+        ]
+        .into_iter()
+        .flat_map(|p| origin.seen(p))
+        .map(|s| s.conn)
+        .collect();
+        assert!(conns.iter().all(|c| *c == conns[0]), "{conns:?}");
+    }
 }

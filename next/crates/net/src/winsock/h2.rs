@@ -432,6 +432,9 @@ impl Shared {
 struct Core {
     wire: Wire,
     machine: Machine,
+    /// The wire holds bytes (the server's first frames, behind the handshake) no read has
+    /// reported: they are parsed before the socket is asked for more.
+    buffered: bool,
 }
 
 impl Core {
@@ -475,7 +478,12 @@ impl Core {
             if self.wire.backlog() > BACKLOG {
                 return Poll::Pending;
             }
-            match self.wire.poll_read(cx) {
+            let read = if mem::take(&mut self.buffered) {
+                Poll::Ready(Ok(true))
+            } else {
+                self.wire.poll_read(cx)
+            };
+            match read {
                 Poll::Ready(Ok(true)) => {
                     if let Err((code, error)) = self.machine.read(shared, &mut self.wire.input) {
                         let mut out = Vec::new();
@@ -1282,6 +1290,7 @@ impl Conn {
     pub(super) fn start(wire: Wire) -> Self {
         let abort = wire.abort_handle();
         let core = Core {
+            buffered: !wire.input.is_empty(),
             wire,
             machine: Machine::new(),
         };
