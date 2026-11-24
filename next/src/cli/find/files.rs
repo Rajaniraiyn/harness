@@ -449,7 +449,11 @@ impl Files {
                     boost(id as u32, bonus);
                 }
             } else {
-                for (id, _) in self.iter().enumerate().filter(|(_, entry)| entry.path == path) {
+                for (id, _) in self
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, entry)| entry.path == path)
+                {
                     boost(id as u32, bonus);
                 }
             }
