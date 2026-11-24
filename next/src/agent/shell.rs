@@ -74,13 +74,9 @@ fn command(input: &RawJson) -> Option<Command> {
     Some(command)
 }
 
-#[expect(
-    clippy::large_enum_variant,
-    reason = "the call is already boxed; keep the live pipes inline"
-)]
 enum Call {
     Start(RawJson, ToolCx),
-    Running(Running),
+    Running(Box<Running>),
     Waiting(BoxFuture<'static, ToolOutcome>),
     Done,
 }
@@ -147,7 +143,7 @@ impl Stream for Call {
             let outcome = match command(input) {
                 Some(command) => match Running::start(command, context) {
                     Ok(running) => {
-                        *self = Self::Running(running);
+                        *self = Self::Running(Box::new(running));
                         None
                     }
                     Err(err) => Some(ToolOutcome::error(format!("spawn process: {err}"))),
@@ -169,7 +165,7 @@ impl Stream for Call {
                 return Poll::Ready(Some(event));
             }
             if let Self::Running(running) = std::mem::replace(&mut *self, Self::Done) {
-                *self = Self::Waiting(Box::pin(running.finish()));
+                *self = Self::Waiting(Box::pin((*running).finish()));
             }
         }
         let Self::Waiting(wait) = &mut *self else {
