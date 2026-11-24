@@ -1,0 +1,5 @@
+: provenance: hand-written; the error object a server may send as a data event after the stream began
+data: {"id":"chatcmpl-6","object":"chat.completion.chunk","created":6,"model":"gpt-test","choices":[{"index":0,"delta":{"role":"assistant","content":"Partial"},"finish_reason":null}]}
+
+data: {"error":{"message":"The server had an error while processing your request. Sorry about that!","type":"server_error","param":null,"code":null}}
+
