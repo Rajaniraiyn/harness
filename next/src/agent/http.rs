@@ -164,22 +164,31 @@ async fn open(
             let room = ERROR_BODY - body.len();
             body.extend_from_slice(&chunk[..chunk.len().min(room)]);
         }
-        let text = String::from_utf8_lossy(&body);
-        return Err(api_error(
-            Some(response.status),
-            &scrub(&text, secret.as_ref()),
-        ));
+        let error = api_error(Some(response.status), &String::from_utf8_lossy(&body));
+        return Err(scrub(error, secret.as_ref()));
     }
     Ok((sse::events(response)?, secret))
 }
 
-/// `text` with the credential in it, if the server echoed it, replaced.
-fn scrub<'a>(text: &'a str, secret: Option<&Secret>) -> Cow<'a, str> {
-    match secret.map(Secret::expose) {
-        Some(key) if !key.is_empty() && text.contains(key) => {
-            Cow::Owned(text.replace(key, "<redacted>"))
-        }
-        _ => Cow::Borrowed(text),
+/// `error` with the credential, if the server echoed it in its message, replaced.
+///
+/// Only the decoded message is scrubbed: the events themselves stay as sent, so a short key
+/// can never rewrite the JSON (or the model's text) around it.
+fn scrub(error: Error, secret: Option<&Secret>) -> Error {
+    match (error, secret.map(Secret::expose)) {
+        (
+            Error::Api {
+                status,
+                kind,
+                message,
+            },
+            Some(key),
+        ) if !key.is_empty() && message.contains(key) => Error::Api {
+            status,
+            kind,
+            message: message.replace(key, "<redacted>").into(),
+        },
+        (error, _) => error,
     }
 }
 
@@ -221,7 +230,7 @@ enum Phase {
 /// The deltas of one response: opens the request, then decodes its events.
 struct Deltas<S> {
     phase: Phase,
-    /// The credential the request carried, kept to scrub it from the events.
+    /// The credential the request carried, kept to scrub it from an error event.
     secret: Option<Secret>,
     queue: VecDeque<Delta>,
     decoder: Decoder<S>,
@@ -265,11 +274,10 @@ impl<S: Unpin> Stream for Deltas<S> {
                 },
                 Phase::Read(events) => match Pin::new(events).poll_next(cx) {
                     Poll::Pending => return Poll::Pending,
-                    Poll::Ready(Some(Ok(event))) => (this.decoder.event)(
-                        &mut this.decoder.state,
-                        &scrub(&event.data, this.secret.as_ref()),
-                        &mut this.queue,
-                    ),
+                    Poll::Ready(Some(Ok(event))) => {
+                        (this.decoder.event)(&mut this.decoder.state, &event.data, &mut this.queue)
+                            .map_err(|e| scrub(e, this.secret.as_ref()))
+                    }
                     Poll::Ready(Some(Err(e))) => Err(e.into()),
                     Poll::Ready(None) => {
                         (this.decoder.end)(&mut this.decoder.state, &mut this.queue);
