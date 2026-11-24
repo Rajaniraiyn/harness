@@ -2515,49 +2515,60 @@ impl Conn {
             return None;
         }
         let ack = self.spaces[2].ack_deadline;
-        [self.loss_deadline(), self.idle_deadline, ack]
-            .into_iter()
-            .flatten()
-            .min()
+        [
+            self.loss_deadline()
+                .or_else(|| self.pto_deadline())
+                .map(|(at, _)| at),
+            self.idle_deadline,
+            ack,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
-    fn loss_deadline(&self) -> Option<Instant> {
-        if let Some(t) = self.spaces.iter().filter_map(|s| s.loss_time).min() {
-            return Some(t);
-        }
-        let any_in_flight = self.spaces.iter().any(|s| !s.sent.is_empty());
+    fn loss_deadline(&self) -> Option<(Instant, Level)> {
+        [Level::Initial, Level::Handshake, Level::App]
+            .into_iter()
+            .filter_map(|level| self.spaces[level as usize].loss_time.map(|at| (at, level)))
+            .min_by_key(|&(at, _)| at)
+    }
+
+    fn pto_deadline(&self) -> Option<(Instant, Level)> {
         let peer_validated = self.confirmed || self.spaces[1].largest_acked.is_some();
         let backoff = 1u32 << self.pto_count.min(16);
-        if !any_in_flight {
+        if self.spaces.iter().all(|s| s.sent.is_empty()) {
             if peer_validated {
                 return None;
             }
             // Client anti-deadlock: keep probing until the server can send.
             let from = self.spaces.iter().filter_map(|s| s.last_eliciting).max()?;
-            return Some(from + self.pto_base() * backoff);
+            let level = if self.spaces[1].tx.is_some() {
+                Level::Handshake
+            } else {
+                Level::Initial
+            };
+            return Some((from + self.pto_base() * backoff, level));
         }
-        let mut best: Option<Instant> = None;
-        for (li, sp) in self.spaces.iter().enumerate() {
-            if sp.sent.is_empty() {
-                continue;
-            }
-            if li == Level::App as usize && !self.confirmed {
-                continue;
-            }
-            let mut d = self.pto_base();
-            if li == Level::App as usize {
-                d += Duration::from_millis(self.peer.max_ack_delay_ms);
-            }
-            if let Some(t) = sp.last_eliciting {
-                let t = t + d * backoff;
-                best = Some(best.map_or(t, |b| b.min(t)));
-            }
-        }
-        best.or_else(|| {
-            // Only 1-RTT in flight before confirmation: still time it.
-            let t = self.spaces[2].last_eliciting?;
-            Some(t + self.pto_base() * backoff)
-        })
+        [Level::Initial, Level::Handshake, Level::App]
+            .into_iter()
+            .filter_map(|level| {
+                let sp = &self.spaces[level as usize];
+                if sp.sent.is_empty() || (level == Level::App && !self.confirmed) {
+                    return None;
+                }
+                let mut d = self.pto_base();
+                if level == Level::App {
+                    d += Duration::from_millis(self.peer.max_ack_delay_ms);
+                }
+                Some((sp.last_eliciting? + d * backoff, level))
+            })
+            .min_by_key(|&(at, _)| at)
+            .or_else(|| {
+                // Only 1-RTT in flight before confirmation: still time it.
+                let t = self.spaces[2].last_eliciting?;
+                Some((t + self.pto_base() * backoff, Level::App))
+            })
     }
 
     /// Act on an expired deadline.
@@ -2572,31 +2583,21 @@ impl Conn {
             self.state = State::Closed;
             return;
         }
-        let Some(t) = self.loss_deadline() else {
+        if let Some((at, level)) = self.loss_deadline() {
+            if at <= now {
+                self.detect_lost(level, now);
+            }
+            return;
+        }
+        let Some((_, level)) = self.pto_deadline().filter(|(at, _)| *at <= now) else {
             return;
         };
-        if t > now {
-            return;
-        }
-        // Time-threshold loss first.
-        if let Some(li) = (0..3).find(|&i| self.spaces[i].loss_time.is_some_and(|l| l <= now)) {
-            self.detect_lost([Level::Initial, Level::Handshake, Level::App][li], now);
-            return;
-        }
         self.pto_count += 1;
         if self.pto_count >= 3 && self.mtu > MAX_DATAGRAM {
             // A black hole for the larger size (RFC 8899 §4.3): back down.
             self.mtu = MAX_DATAGRAM;
         }
-        let target = if self.spaces.iter().all(|s| s.sent.is_empty()) {
-            // Anti-deadlock: Handshake if we have its keys, else Initial.
-            usize::from(self.spaces[1].tx.is_some())
-        } else {
-            (0..3)
-                .filter(|&i| !self.spaces[i].sent.is_empty())
-                .min_by_key(|&i| self.spaces[i].last_eliciting)
-                .unwrap_or(0)
-        };
+        let target = level as usize;
         // Probe: resend the oldest unacknowledged data (no congestion
         // penalty), else a PING.
         let frames: Vec<Retx> = self.spaces[target]
@@ -2605,7 +2606,6 @@ impl Conn {
             .take(2)
             .flat_map(|s| s.frames.iter().copied())
             .collect();
-        let level = [Level::Initial, Level::Handshake, Level::App][target];
         self.requeue(level, &frames);
         self.spaces[target].probes = 2;
     }
@@ -3653,5 +3653,28 @@ pub(super) mod tests {
         assert!(c.poll_transmit(&mut datagram, Instant::now()));
         assert!(c.is_closing());
         assert!(!c.poll_transmit(&mut datagram, Instant::now()));
+    }
+    #[test]
+    fn pto_probes_the_space_that_armed_it() {
+        let (mut c, _) = established();
+        let now = Instant::now();
+        c.confirmed = false;
+        for (level, time) in [
+            (Level::App, now),
+            (Level::Handshake, now + Duration::from_millis(1)),
+        ] {
+            let space = &mut c.spaces[level as usize];
+            space.last_eliciting = Some(time);
+            space.sent.push_back(Sent {
+                pn: 0,
+                time,
+                size: 1,
+                frames: Vec::new(),
+            });
+        }
+        let at = c.timeout().unwrap();
+        c.on_timeout(at);
+        assert_eq!(c.spaces[Level::Handshake as usize].probes, 2);
+        assert_eq!(c.spaces[Level::App as usize].probes, 0);
     }
 }
