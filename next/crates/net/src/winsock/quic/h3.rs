@@ -82,6 +82,7 @@ pub(super) struct RequestStream {
     head_frame: Bytes,
     sink: Sink,
     upload: Option<Upload>,
+    upload_closed: Option<Arc<Signal<Error>>>,
     frames: Frames,
     items: VecDeque<Item>,
     paused: bool,
@@ -137,6 +138,7 @@ impl RequestStream {
             head_frame,
             sink: Sink::Head(sender),
             upload: None,
+            upload_closed: Some(Arc::default()),
             frames: Frames::default(),
             items: VecDeque::new(),
             paused: false,
@@ -152,6 +154,27 @@ impl RequestStream {
             Sink::Head(sender) => sender.fail(error),
             Sink::Body(download) => download.sender.fail(error),
             Sink::Done => {}
+        }
+        if let Some(closed) = self.upload_closed.take() {
+            closed.finish(error);
+        }
+    }
+
+    /// Watch for the send half to close while the upload source is pending.
+    ///
+    /// # Panics
+    ///
+    /// Call only before handing the request to the driver.
+    pub(super) fn upload_closed(&self) -> Arc<Signal<Error>> {
+        Arc::clone(self.upload_closed.as_ref().expect("new request"))
+    }
+
+    fn close_upload(&mut self) {
+        if let Some(upload) = self.upload.take() {
+            upload.credit.finish(Err(UPLOAD_CLOSED));
+        }
+        if let Some(closed) = self.upload_closed.take() {
+            closed.finish(UPLOAD_CLOSED);
         }
     }
 
@@ -279,6 +302,9 @@ impl RequestStream {
     }
 
     fn read(&mut self, conn: &mut Conn, id: u64) -> Result<(), Fault> {
+        if matches!(self.sink, Sink::Done) {
+            return Ok(());
+        }
         while !self.paused {
             self.flush_decoded()?;
             if self.paused {
@@ -408,11 +434,14 @@ impl Streams {
         } else {
             upload.credit.finish(Err(UPLOAD_CLOSED));
         }
+        self.retire(conn, key);
     }
 
     fn send_pending(conn: &mut Conn, req: &mut RequestStream) {
-        if let Some(id) = req.id
-            && conn.send_buffered(id) < UPLOAD_WINDOW
+        let Some(id) = req.id else { return };
+        if !conn.upload_open(id) {
+            req.close_upload();
+        } else if conn.send_buffered(id) < UPLOAD_WINDOW
             && let Some(upload) = req.upload.take()
         {
             if let Some(bytes) = upload.bytes {
@@ -420,6 +449,7 @@ impl Streams {
                 conn.write(id, bytes, false);
             } else {
                 conn.write(id, Bytes::new(), true);
+                req.upload_closed = None;
             }
             upload.credit.finish(Ok(()));
         }
@@ -427,13 +457,12 @@ impl Streams {
 
     pub(super) fn stop_upload(&mut self, conn: &mut Conn, key: u64) {
         if let Some(req) = self.requests.get_mut(&key) {
-            if let Some(upload) = req.upload.take() {
-                upload.credit.finish(Err(UPLOAD_CLOSED));
-            }
+            req.close_upload();
             if let Some(id) = req.id {
                 conn.stop_upload(id, H3_REQUEST_CANCELLED);
             }
         }
+        self.retire(conn, key);
     }
 
     pub(super) fn control(&mut self, conn: &mut Conn, key: u64, event: exchange::Event) {
@@ -476,6 +505,7 @@ impl Streams {
                     && let Some(req) = self.requests.get_mut(&key)
                 {
                     Self::send_pending(conn, req);
+                    self.retire(conn, key);
                 }
             }
             Event::HandshakeComplete | Event::StreamsAvailable => {}
@@ -495,14 +525,15 @@ impl Streams {
         match req.read(conn, id) {
             Err(Fault::Connection(code)) => conn.close(code),
             Err(Fault::Stream(code, error)) => self.abort(conn, key, code, error),
-            Ok(()) if matches!(req.sink, Sink::Done) => {
-                conn.stop_upload(id, H3_REQUEST_CANCELLED);
-                if let Some(upload) = req.upload.take() {
-                    upload.credit.finish(Err(UPLOAD_CLOSED));
-                }
-                self.requests.remove(&key);
-            }
-            Ok(()) => {}
+            Ok(()) => self.retire(conn, key),
+        }
+    }
+
+    fn retire(&mut self, conn: &Conn, key: u64) {
+        if self.requests.get(&key).is_some_and(|req| {
+            matches!(req.sink, Sink::Done) && req.id.is_some_and(|id| !conn.upload_open(id))
+        }) {
+            self.requests.remove(&key);
         }
     }
 
@@ -939,6 +970,100 @@ mod tests {
     }
 
     #[test]
+    fn control_frames_check_the_first_type_before_skipping_extensions() {
+        let extension = Bytes::from(frame(0x21, b"extension"));
+        let mut frames = Frames {
+            expect_settings: true,
+            ..Frames::default()
+        };
+        let mut items = Vec::new();
+        assert_eq!(frames.feed(&extension.slice(..1), &mut items), Ok(()));
+        assert_eq!(
+            frames.feed(&extension.slice(1..), &mut items),
+            Err(H3_MISSING_SETTINGS)
+        );
+        let mut frames = Frames {
+            expect_settings: true,
+            ..Frames::default()
+        };
+        frames
+            .feed(&Bytes::from(frame(FRAME_SETTINGS, &[])), &mut items)
+            .unwrap();
+        frames.feed(&extension, &mut items).unwrap();
+        assert_eq!(items.len(), 1);
+    }
+
+    #[test]
+    fn goaway_excludes_the_request_at_its_cutoff() {
+        use super::super::conn::tests::{deliver, established};
+        use std::{
+            future::Future as _,
+            pin::Pin,
+            task::{Context, Poll, Waker},
+        };
+
+        let (mut conn, keys) = established();
+        let mut streams = Streams::default();
+        assert!(streams.start(&mut conn));
+        let (sender, mut pending) = exchange::channel(Method::Get, |_| {});
+        let url = Url::try_from("https://example.test/").unwrap();
+        streams.request(
+            0,
+            RequestStream::new(Method::Get, url, Bytes::new(), sender),
+        );
+        streams.next_streams(&mut conn);
+        let mut control = vec![0];
+        control.extend(frame(FRAME_SETTINGS, &[]));
+        control.extend(frame(FRAME_GOAWAY, &[0]));
+        deliver(&mut conn, &keys, &mut 0, &stream_frame(3, &control));
+        drain_events(&mut streams, &mut conn);
+        assert!(matches!(
+            Pin::new(&mut pending).poll(&mut Context::from_waker(Waker::noop())),
+            Poll::Ready(Err(error)) if error == UNPROCESSED
+        ));
+    }
+
+    #[test]
+    fn successful_response_fin_leaves_the_upload_open() {
+        use super::super::conn::tests::{deliver, established};
+
+        let (mut conn, keys) = established();
+        let mut streams = Streams::default();
+        assert!(streams.start(&mut conn));
+        let (sender, pending) = exchange::channel(Method::Post, |_| {});
+        let url = Url::try_from("https://example.test/").unwrap();
+        streams.request(
+            0,
+            RequestStream::new(Method::Post, url, Bytes::new(), sender),
+        );
+        streams.next_streams(&mut conn);
+
+        let fields = frame(FRAME_HEADERS, &[0, 0, 0xd9]);
+        let mut wire = Vec::new();
+        super::super::frame::put_stream_header(&mut wire, 0, 0, fields.len(), true);
+        wire.extend(fields);
+        deliver(&mut conn, &keys, &mut 0, &wire);
+        drain_events(&mut streams, &mut conn);
+        assert_eq!(response(pending).status.get(), 200);
+        assert!(conn.upload_open(0));
+
+        for bytes in [Some(Bytes::from_static(b"upload chunk")), None] {
+            let credit = Arc::new(Signal::default());
+            streams.upload(
+                &mut conn,
+                0,
+                Upload {
+                    bytes,
+                    credit: Arc::clone(&credit),
+                },
+            );
+            assert_eq!(rt::block_on(credit.wait()), Ok(()));
+        }
+        assert!(streams.requests.is_empty());
+        assert!(!conn.upload_open(0));
+    }
+
+    #[test]
     fn dropping_the_response_cancels_the_live_stream() {
         use super::super::conn::tests::{deliver, established};
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -1013,6 +1138,14 @@ mod tests {
         streams.next_streams(&mut conn);
 
         let mut data = frame(FRAME_HEADERS, &[0, 0, 0xd9, 0xc0 | 0x2b]);
+        streams.upload(
+            &mut conn,
+            0,
+            Upload {
+                bytes: None,
+                credit: Arc::default(),
+            },
+        );
         data.extend(frame(FRAME_DATA, GZIP));
         let mut wire = Vec::new();
         super::super::frame::put_stream_header(&mut wire, 0, 0, data.len(), true);
@@ -1041,57 +1174,5 @@ mod tests {
         }
         assert_eq!(seen, 280 << 10);
         assert!(streams.requests.is_empty());
-    }
-    #[test]
-    fn goaway_excludes_the_request_at_its_cutoff() {
-        use super::super::conn::tests::{deliver, established};
-        use std::{
-            future::Future as _,
-            pin::Pin,
-            task::{Context, Poll, Waker},
-        };
-
-        let (mut conn, keys) = established();
-        let mut streams = Streams::default();
-        assert!(streams.start(&mut conn));
-        let (sender, mut pending) = exchange::channel(Method::Get, |_| {});
-        let url = Url::try_from("https://example.test/").unwrap();
-        streams.request(
-            0,
-            RequestStream::new(Method::Get, url, Bytes::new(), sender),
-        );
-        streams.next_streams(&mut conn);
-        let mut control = vec![0];
-        control.extend(frame(FRAME_SETTINGS, &[]));
-        control.extend(frame(FRAME_GOAWAY, &[0]));
-        deliver(&mut conn, &keys, &mut 0, &stream_frame(3, &control));
-        drain_events(&mut streams, &mut conn);
-        assert!(matches!(
-            Pin::new(&mut pending).poll(&mut Context::from_waker(Waker::noop())),
-            Poll::Ready(Err(error)) if error == UNPROCESSED
-        ));
-    }
-    #[test]
-    fn control_frames_check_the_first_type_before_skipping_extensions() {
-        let extension = Bytes::from(frame(0x21, b"extension"));
-        let mut frames = Frames {
-            expect_settings: true,
-            ..Frames::default()
-        };
-        let mut items = Vec::new();
-        assert_eq!(frames.feed(&extension.slice(..1), &mut items), Ok(()));
-        assert_eq!(
-            frames.feed(&extension.slice(1..), &mut items),
-            Err(H3_MISSING_SETTINGS)
-        );
-        let mut frames = Frames {
-            expect_settings: true,
-            ..Frames::default()
-        };
-        frames
-            .feed(&Bytes::from(frame(FRAME_SETTINGS, &[])), &mut items)
-            .unwrap();
-        frames.feed(&extension, &mut items).unwrap();
-        assert_eq!(items.len(), 1);
     }
 }

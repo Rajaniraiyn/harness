@@ -284,10 +284,7 @@ impl Session {
         mailbox.arm(Some(Instant::now()));
     }
 
-    pub(in super::super) async fn request(
-        self: Arc<Self>,
-        request: Request,
-    ) -> Result<Response, Error> {
+    pub(super) async fn request(self: Arc<Self>, request: Request) -> Result<Response, Error> {
         let key = self.next.fetch_add(1, Ordering::Relaxed);
         let session = Arc::clone(&self);
         let fields = qpack::encode_request(&request);
@@ -297,13 +294,33 @@ impl Session {
             let _ = session.enqueue(Command::Flow(key, event));
         });
         let req = RequestStream::new(request.method, request.url, frame.into(), sender);
+        let upload_closed = req.upload_closed();
         self.enqueue(Command::Request(key, Box::new(req)))
             .map_err(|_| h3::UNPROCESSED)?;
         let mut upload = pin!(self.upload(key, request.body));
+        let mut abort_upload = StopUpload {
+            session: &self,
+            key,
+            armed: false,
+        };
         let mut uploaded = false;
-        let response = poll_fn(|cx| {
-            if let Poll::Ready(head) = Pin::new(&mut pending).poll(cx) {
-                return Poll::Ready(head);
+        let mut response = None;
+        poll_fn(|cx| {
+            if response.is_none()
+                && let Poll::Ready(head) = Pin::new(&mut pending).poll(cx)
+            {
+                let head = head?;
+                abort_upload.armed = !uploaded;
+                if uploaded || head.status.get() >= 300 {
+                    return Poll::Ready(Ok(head));
+                }
+                response = Some(head);
+            }
+            if !uploaded && let Poll::Ready(error) = upload_closed.poll(cx) {
+                uploaded = true;
+                if error != h3::UPLOAD_CLOSED {
+                    return Poll::Ready(Err(error));
+                }
             }
             if !uploaded && let Poll::Ready(result) = upload.as_mut().poll(cx) {
                 uploaded = true;
@@ -313,13 +330,15 @@ impl Session {
                     return Poll::Ready(Err(error));
                 }
             }
+            if uploaded {
+                abort_upload.armed = false;
+                if let Some(head) = response.take() {
+                    return Poll::Ready(Ok(head));
+                }
+            }
             Poll::Pending
         })
-        .await;
-        if response.is_ok() && !uploaded {
-            let _ = self.enqueue(Command::StopUpload(key));
-        }
-        response
+        .await
     }
 
     async fn upload(self: &Arc<Self>, key: u64, mut body: Body) -> Result<(), Error> {
@@ -354,8 +373,22 @@ impl Session {
                 credit: Arc::clone(&credit),
             },
         ))
-        .map_err(|_| CLOSED)?;
+        .map_err(|_| h3::UPLOAD_CLOSED)?;
         credit.wait().await
+    }
+}
+
+struct StopUpload<'a> {
+    session: &'a Arc<Session>,
+    key: u64,
+    armed: bool,
+}
+
+impl Drop for StopUpload<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = self.session.enqueue(Command::StopUpload(self.key));
+        }
     }
 }
 

@@ -909,6 +909,11 @@ impl Conn {
         self.streams.get(&id).map_or(0, |s| s.tx.len())
     }
 
+    /// Whether the request stream can still accept upload bytes.
+    pub(super) fn upload_open(&self, id: u64) -> bool {
+        self.streams.get(&id).is_some_and(|s| !s.tx_fin)
+    }
+
     /// Abort an unfinished upload while leaving its response stream open.
     pub(super) fn stop_upload(&mut self, id: u64, code: u64) {
         if let Some(s) = self.streams.get_mut(&id)
