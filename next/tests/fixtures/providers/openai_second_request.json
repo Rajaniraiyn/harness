@@ -1,0 +1,24 @@
+{
+  "model": "gpt-test",
+  "max_completion_tokens": 8192,
+  "stream": true,
+  "stream_options": {"include_usage": true},
+  "messages": [
+    {"role": "system", "content": "You are a weather assistant."},
+    {"role": "user", "content": "What is the weather in Paris?"},
+    {"role": "assistant", "tool_calls": [
+      {"id": "call_9a8b7c", "type": "function", "function": {"name": "get_weather", "arguments": "{\"city\": \"Paris\", \"unit\": \"célsius\"}"}}
+    ]},
+    {"role": "tool", "tool_call_id": "call_9a8b7c", "content": "sunny, 18 °C"}
+  ],
+  "tools": [
+    {
+      "type": "function",
+      "function": {
+        "name": "get_weather",
+        "description": "Current weather for a city.",
+        "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}
+      }
+    }
+  ]
+}

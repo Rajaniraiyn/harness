@@ -1,0 +1,23 @@
+{
+  "model": "claude-test",
+  "max_tokens": 8192,
+  "stream": true,
+  "system": "You are a weather assistant.",
+  "messages": [
+    {"role": "user", "content": [{"type": "text", "text": "What is the weather in Paris?"}]},
+    {"role": "assistant", "content": [
+      {"type": "text", "text": "Looking it up."},
+      {"type": "tool_use", "id": "toolu_01A09q90qw90lq917835lq9", "name": "get_weather", "input": {"city": "Paris", "unit": "célsius"}}
+    ]},
+    {"role": "user", "content": [
+      {"type": "tool_result", "tool_use_id": "toolu_01A09q90qw90lq917835lq9", "content": "sunny, 18 °C"}
+    ]}
+  ],
+  "tools": [
+    {
+      "name": "get_weather",
+      "description": "Current weather for a city.",
+      "input_schema": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}
+    }
+  ]
+}

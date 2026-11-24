@@ -1,0 +1,1 @@
+{"error":{"message":"Rate limit reached for gpt-test in organization org-x on requests per min.","type":"requests","param":null,"code":"rate_limit_exceeded"}}

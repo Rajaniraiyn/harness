@@ -1,0 +1,3 @@
+: provenance: hand-written; a response whose connection ended before any finish_reason or [DONE]
+data: {"id":"chatcmpl-5","object":"chat.completion.chunk","created":5,"model":"gpt-test","choices":[{"index":0,"delta":{"role":"assistant","content":"Cut off"},"finish_reason":null}]}
+

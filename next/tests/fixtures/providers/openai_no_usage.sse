@@ -1,0 +1,7 @@
+: provenance: hand-written; what a local OpenAI-compatible server that ignores stream_options sends: no usage chunk at all
+data: {"id":"cmpl-4","object":"chat.completion.chunk","created":4,"model":"local","choices":[{"index":0,"delta":{"role":"assistant","content":"Local"},"finish_reason":null}]}
+
+data: {"id":"cmpl-4","object":"chat.completion.chunk","created":4,"model":"local","choices":[{"index":0,"delta":{"content":" reply"},"finish_reason":"length"}]}
+
+data: [DONE]
+
