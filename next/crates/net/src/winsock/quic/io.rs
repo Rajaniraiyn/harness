@@ -10,7 +10,7 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     task::{Context, Poll, Wake, Waker},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use bytes::{Bytes, BytesMut};
@@ -26,7 +26,7 @@ use super::super::{
 };
 use super::{
     conn::{Closed, Conn, Event},
-    h3::{self, RequestStream, Streams, UPLOAD_CHUNK, Upload},
+    h3::{self, Failure, Replay, RequestStream, Streams, UPLOAD_CHUNK, Upload},
     params::Local,
     qpack,
     tls::Credential,
@@ -78,6 +78,7 @@ enum Command {
     Request(u64, Box<RequestStream>),
     Upload(u64, Upload),
     StopUpload(u64),
+    Retire,
     Flow(u64, exchange::Event),
     Verified(Result<(), Error>),
 }
@@ -93,6 +94,7 @@ struct Driver {
     wake: Waker,
     ready: bool,
     failed: bool,
+    retiring: bool,
 }
 
 struct Completion(Weak<Session>);
@@ -112,34 +114,96 @@ impl Wake for Completion {
 impl Session {
     pub(in super::super) async fn connect(
         credential: Arc<Credential>,
-        url: &Url,
-        host: &str,
-        port: u16,
+        origin: Url,
+        alt: super::Alternative,
         qos: Qos,
-        current: &Mutex<Option<Arc<Self>>>,
     ) -> Result<Arc<Self>, Error> {
-        let peers = dns::resolve(host, port).await?;
+        let peers = dns::resolve(&alt.host, alt.port).await?;
+        Self::connect_addresses(peers, qos, |peer| {
+            Self::open(Arc::clone(&credential), origin.host(), peer, qos)
+        })
+        .await
+    }
+
+    async fn connect_addresses(
+        peers: Vec<SocketAddr>,
+        qos: Qos,
+        mut start: impl FnMut(SocketAddr) -> Result<Arc<Self>, Error>,
+    ) -> Result<Arc<Self>, Error> {
+        let first_v4 = peers.first().is_some_and(SocketAddr::is_ipv4);
+        let (preferred, other): (Vec<_>, Vec<_>) = peers
+            .into_iter()
+            .partition(|peer| peer.is_ipv4() == first_v4);
+        let mut preferred = preferred.into_iter();
+        let mut other = other.into_iter();
+        let mut prefer_first = true;
+        let mut peers = std::iter::from_fn(move || {
+            prefer_first = !prefer_first;
+            if prefer_first {
+                other.next().or_else(|| preferred.next())
+            } else {
+                preferred.next().or_else(|| other.next())
+            }
+        })
+        .peekable();
+        let mut sessions: Vec<Arc<Self>> = Vec::new();
+        let mut timer = None;
+        let mut next_at = Instant::now();
         let mut error = CLOSED;
-        for peer in peers {
-            match Self::open(Arc::clone(&credential), url.host(), peer, qos) {
-                Ok(session) => {
-                    // A caller that gives up waiting can still take the handshake over.
-                    *lock(current) = Some(Arc::clone(&session));
-                    match session.ready.wait().await {
-                        Ok(()) => return Ok(session),
-                        Err(e) => error = e,
+        poll_fn(|cx| {
+            loop {
+                let mut i = 0;
+                while i < sessions.len() {
+                    match sessions[i].ready.poll(cx) {
+                        Poll::Ready(Ok(())) => return Poll::Ready(Ok(sessions.swap_remove(i))),
+                        Poll::Ready(Err(last)) => {
+                            error = last;
+                            sessions.swap_remove(i);
+                            next_at = Instant::now();
+                        }
+                        Poll::Pending => i += 1,
                     }
                 }
-                Err(e) => error = e,
+                let Some(&peer) = peers.peek() else {
+                    return if sessions.is_empty() {
+                        Poll::Ready(Err(error))
+                    } else {
+                        Poll::Pending
+                    };
+                };
+                if Instant::now() < next_at && !sessions.is_empty() {
+                    if timer.is_none() {
+                        let wake = Arc::new(atomic_waker::AtomicWaker::new());
+                        let notify = Arc::clone(&wake);
+                        timer = Timer::new(qos, move || notify.wake())
+                            .ok()
+                            .map(|timer| (timer, wake));
+                    }
+                    if let Some((timer, wake)) = &timer {
+                        wake.register(cx.waker());
+                        timer.set(next_at);
+                        if Instant::now() < next_at {
+                            return Poll::Pending;
+                        }
+                    }
+                }
+                peers.next();
+                match start(peer) {
+                    Ok(session) => {
+                        sessions.push(session);
+                        next_at = Instant::now() + Duration::from_millis(250);
+                    }
+                    Err(last) => error = last,
+                }
             }
-        }
-        Err(error)
+        })
+        .await
     }
 
     fn open(
         credential: Arc<Credential>,
         host: &str,
-        peer: std::net::SocketAddr,
+        peer: SocketAddr,
         qos: Qos,
     ) -> Result<Arc<Self>, Error> {
         let udp = Udp::connect(peer, qos).map_err(|e| os_error(Kind::Connect, "QUIC UDP", &e))?;
@@ -171,49 +235,21 @@ impl Session {
             wake,
             ready: false,
             failed: false,
+            retiring: false,
         });
         drop(mailbox);
         session.drive();
         Ok(session)
     }
 
-    /// Runs `done` with the handshake's outcome once it is known, from the completion that
-    /// decides it (nothing polls for it); the session lives until then.
-    pub(in super::super) fn finish_with(
-        self: &Arc<Self>,
-        done: impl FnOnce(&Arc<Self>, Result<(), Error>) + Send + 'static,
-    ) {
-        struct Hand<F>(Arc<Session>, Mutex<Option<F>>);
-
-        impl<F: FnOnce(&Arc<Session>, Result<(), Error>)> Hand<F> {
-            fn run(&self, result: Result<(), Error>) {
-                if let Some(done) = lock(&self.1).take() {
-                    done(&self.0, result);
-                }
-            }
-        }
-
-        impl<F: FnOnce(&Arc<Session>, Result<(), Error>) + Send + 'static> Wake for Hand<F> {
-            fn wake(self: Arc<Self>) {
-                let cx = &mut Context::from_waker(Waker::noop());
-                if let Poll::Ready(result) = self.0.ready.poll(cx) {
-                    self.run(result);
-                }
-            }
-        }
-
-        let hand = Arc::new(Hand(Arc::clone(self), Mutex::new(Some(done))));
-        // Registered before the recheck: an outcome that lands in between wakes it.
-        let waker = Waker::from(Arc::clone(&hand));
-        if let Poll::Ready(result) = self.ready.poll(&mut Context::from_waker(&waker)) {
-            // Nothing will wake the registration: it must not keep the session alive.
-            self.ready.watch(Waker::noop());
-            hand.run(result);
-        }
-    }
-
     pub(in super::super) fn is_open(&self) -> bool {
         self.alive.load(Ordering::Acquire)
+    }
+
+    /// Retire the cached session after its current exchanges finish.
+    pub(in super::super) fn retire(self: &Arc<Self>) {
+        self.alive.store(false, Ordering::Release);
+        let _ = self.enqueue(Command::Retire);
     }
 
     fn on_timer(self: &Arc<Self>) {
@@ -225,7 +261,10 @@ impl Session {
         if mailbox.closed {
             return Err(command);
         }
-        if matches!(command, Command::Flow(_, exchange::Event::Cancel)) {
+        if matches!(
+            command,
+            Command::Flow(_, exchange::Event::Cancel) | Command::Retire
+        ) {
             // The consumer may own the last handle after its client has already dropped.
             mailbox.cancelling = Some(Arc::clone(self));
         }
@@ -272,7 +311,7 @@ impl Session {
             }
             let mut mailbox = lock(&self.mailbox);
             if !mailbox.notified && mailbox.commands.is_empty() {
-                if driver.send.is_none() && driver.packets.is_empty() {
+                if !driver.retiring && driver.send.is_none() && driver.packets.is_empty() {
                     mailbox.cancelling = None;
                 }
                 let next = driver.deadline();
@@ -286,7 +325,11 @@ impl Session {
         mailbox.arm(Some(Instant::now()));
     }
 
-    pub(super) async fn request(self: Arc<Self>, request: Request) -> Result<Response, Error> {
+    pub(super) async fn request(
+        self: Arc<Self>,
+        request: Request,
+        replay: Replay,
+    ) -> Result<Response, Error> {
         let key = self.next.fetch_add(1, Ordering::Relaxed);
         let session = Arc::clone(&self);
         let fields = qpack::encode_request(&request);
@@ -295,7 +338,8 @@ impl Session {
         let (sender, mut pending) = exchange::channel(request.method, move |event| {
             let _ = session.enqueue(Command::Flow(key, event));
         });
-        let req = RequestStream::new(request.method, request.url, frame.into(), sender);
+        let mut req = RequestStream::new(request.method, request.url, frame.into(), sender);
+        req.replay = replay;
         let upload_closed = req.upload_closed();
         self.enqueue(Command::Request(key, Box::new(req)))
             .map_err(|_| h3::UNPROCESSED)?;
@@ -409,11 +453,12 @@ impl Mailbox {
 impl Driver {
     fn command(&mut self, command: Command) {
         match command {
-            Command::Request(_, req) if self.failed => req.fail(h3::UNPROCESSED),
+            Command::Request(_, req) if self.failed || self.retiring => req.fail(h3::UNPROCESSED),
             Command::Request(key, req) => self.streams.request(key, req),
             Command::Upload(key, upload) => self.streams.upload(&mut self.conn, key, upload),
             Command::StopUpload(key) => self.streams.stop_upload(&mut self.conn, key),
             Command::Flow(key, event) => self.streams.control(&mut self.conn, key, event),
+            Command::Retire => self.retiring = true,
             Command::Verified(result) => self.conn.verified(result),
         }
     }
@@ -467,6 +512,9 @@ impl Driver {
                 can_start = self.streams.start(&mut self.conn);
                 self.streams.next_streams(&mut self.conn);
             }
+            if self.retiring && self.streams.is_empty() && !self.conn.has_pending_uploads() {
+                self.conn.close(0x100); // H3_NO_ERROR
+            }
             error = self.flush_send(now).err();
         }
         if error.is_some() {
@@ -475,6 +523,23 @@ impl Driver {
         if self.conn.is_closing() && !self.failed {
             self.failed = true;
             session.alive.store(false, Ordering::Release);
+            let path_lost = matches!(
+                self.conn.closed(),
+                Some(
+                    Closed::Idle
+                        | Closed::Abandoned
+                        | Closed::Reset
+                        | Closed::Peer {
+                            code: 0x100,
+                            app: true,
+                            ..
+                        }
+                        | Closed::Local {
+                            code: 0x100,
+                            app: true
+                        }
+                )
+            );
             let error = error.unwrap_or_else(|| match self.conn.closed() {
                 Some(Closed::Tls(error)) => *error,
                 Some(Closed::Local { .. } | Closed::Peer { .. }) => {
@@ -482,7 +547,12 @@ impl Driver {
                 }
                 _ => CLOSED,
             });
-            self.streams.fail(error);
+            let failure = if path_lost {
+                Failure::PathLost(error)
+            } else {
+                Failure::Other(error)
+            };
+            self.streams.fail(&self.conn, failure);
             if !self.ready {
                 session.ready.finish(Err(error));
             }
@@ -661,8 +731,36 @@ mod tests {
             wake: Waker::noop().clone(),
             ready: false,
             failed: false,
+            retiring: false,
         };
         (session, driver, peer)
+    }
+
+    #[test]
+    fn a_pending_handshake_does_not_hold_up_the_other_address_family() {
+        let v6 = "[::1]:443".parse().unwrap();
+        let v4 = "127.0.0.1:443".parse().unwrap();
+        let another_v6 = "[::2]:443".parse().unwrap();
+        let pending = test_session();
+        let available = test_session();
+        let mut started = Vec::new();
+        let connected = rt::block_on(Session::connect_addresses(
+            vec![v6, another_v6, v4],
+            Qos::Default,
+            |peer| {
+                started.push(peer);
+                if peer == v6 {
+                    Ok(Arc::clone(&pending))
+                } else {
+                    assert_eq!(peer, v4);
+                    available.ready.finish(Ok(()));
+                    Ok(Arc::clone(&available))
+                }
+            },
+        ))
+        .unwrap();
+        assert!(Arc::ptr_eq(&connected, &available));
+        assert_eq!(started, [v6, v4]);
     }
 
     #[test]

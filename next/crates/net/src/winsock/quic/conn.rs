@@ -914,6 +914,21 @@ impl Conn {
         self.streams.get(&id).is_some_and(|s| !s.tx_fin)
     }
 
+    /// Whether any response bytes arrived, including out-of-order bytes.
+    pub(super) fn response_started(&self, id: u64) -> bool {
+        self.streams.get(&id).is_some_and(|s| s.rx.highest != 0)
+    }
+
+    /// Whether request bytes or a FIN still need acknowledgement before retirement.
+    pub(super) fn has_pending_uploads(&self) -> bool {
+        for (&id, stream) in &self.streams {
+            if id % 4 == 0 && !stream.sent_all() {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Abort an unfinished upload while leaving its response stream open.
     pub(super) fn stop_upload(&mut self, id: u64, code: u64) {
         if let Some(s) = self.streams.get_mut(&id)
@@ -3409,6 +3424,10 @@ pub(super) mod tests {
         c.spaces[Level::App as usize].next_pn = AES_GCM_PACKET_LIMIT - 1;
     }
 
+    pub(in super::super) fn ack_due(c: &mut Conn, now: Instant) {
+        c.spaces[Level::App as usize].ack_deadline = Some(now);
+    }
+
     #[test]
     fn packet_budget_reserves_a_close() {
         let (mut c, _) = established();
@@ -3459,10 +3478,6 @@ pub(super) mod tests {
         assert!(!c.max_streams_uni_pending);
         c.requeue(Level::App, &frames);
         assert!(c.max_streams_uni_pending);
-    }
-
-    pub(in super::super) fn ack_due(c: &mut Conn, now: Instant) {
-        c.spaces[Level::App as usize].ack_deadline = Some(now);
     }
 
     #[test]

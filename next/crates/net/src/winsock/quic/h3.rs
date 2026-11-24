@@ -45,6 +45,8 @@ const UPLOAD_WINDOW: usize = 256 << 10;
 
 pub(in super::super) const UNPROCESSED: Error =
     Error::new(Kind::Connect, "HTTP/3 request unprocessed");
+pub(super) const REPLAYABLE_LOSS: Error =
+    Error::new(Kind::Connect, "HTTP/3 reused connection lost before head");
 pub(super) const UPLOAD_CLOSED: Error = Error::new(Kind::Cancelled, "HTTP/3 upload");
 
 fn protocol(context: &'static str) -> Error {
@@ -76,6 +78,8 @@ struct Uni {
 }
 
 pub(super) struct RequestStream {
+    /// Which unanswered requests are eligible for replay.
+    pub(super) replay: Replay,
     method: Method,
     url: Url,
     id: Option<u64>,
@@ -87,6 +91,20 @@ pub(super) struct RequestStream {
     items: VecDeque<Item>,
     paused: bool,
     fin: bool,
+}
+
+/// When an unanswered request can be retried.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Replay {
+    Unsent,
+    Unanswered,
+}
+
+/// Why the connection stopped serving streams.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Failure {
+    PathLost(Error),
+    Other(Error),
 }
 
 pub(super) struct Upload {
@@ -132,6 +150,7 @@ impl std::fmt::Debug for RequestStream {
 impl RequestStream {
     pub(super) fn new(method: Method, url: Url, head_frame: Bytes, sender: Sender) -> Self {
         Self {
+            replay: Replay::Unsent,
             method,
             url,
             id: None,
@@ -402,6 +421,10 @@ impl Streams {
         self.control
     }
 
+    pub(super) fn is_empty(&self) -> bool {
+        self.requests.is_empty()
+    }
+
     pub(super) fn accepting(&self) -> bool {
         self.goaway.is_none()
     }
@@ -546,8 +569,24 @@ impl Streams {
         }
     }
 
-    pub(super) fn fail(&mut self, error: Error) {
+    pub(super) fn fail(&mut self, conn: &Conn, failure: Failure) {
+        let (error, path_lost) = match failure {
+            Failure::PathLost(error) => (error, true),
+            Failure::Other(error) => (error, false),
+        };
         for (_, req) in std::mem::take(&mut self.requests) {
+            let error = match req.id {
+                None => UNPROCESSED,
+                Some(id)
+                    if path_lost
+                        && req.replay == Replay::Unanswered
+                        && matches!(req.sink, Sink::Head(_))
+                        && !conn.response_started(id) =>
+                {
+                    REPLAYABLE_LOSS
+                }
+                Some(_) => error,
+            };
             req.fail(error);
         }
     }
@@ -991,6 +1030,49 @@ mod tests {
             .unwrap();
         frames.feed(&extension, &mut items).unwrap();
         assert_eq!(items.len(), 1);
+    }
+
+    #[test]
+    fn a_lost_path_retries_only_unsent_or_replay_safe_unanswered_requests() {
+        use super::super::conn::tests::{deliver, established};
+        use std::{
+            pin::Pin,
+            task::{Context, Poll, Waker},
+        };
+        let error = Error::new(Kind::Connect, "lost path");
+        for (id, replay_safe, response, expected) in [
+            (None, false, false, UNPROCESSED),
+            (Some(0), true, false, REPLAYABLE_LOSS),
+            (Some(0), false, false, error),
+            (Some(0), true, true, error),
+        ] {
+            let (mut conn, keys) = established();
+            assert_eq!(conn.open_bidi(), Some(0));
+            if response {
+                deliver(
+                    &mut conn,
+                    &keys,
+                    &mut 0,
+                    &stream_frame(0, &[FRAME_HEADERS as u8]),
+                );
+            }
+            let mut streams = Streams::default();
+            let (sender, mut pending) = exchange::channel(Method::Get, |_| {});
+            let url = Url::try_from("https://example.test/").unwrap();
+            let mut req = RequestStream::new(Method::Get, url, Bytes::new(), sender);
+            req.id = id;
+            req.replay = if replay_safe {
+                Replay::Unanswered
+            } else {
+                Replay::Unsent
+            };
+            streams.request(0, req);
+            streams.fail(&conn, Failure::PathLost(error));
+            assert!(matches!(
+                Pin::new(&mut pending).poll(&mut Context::from_waker(Waker::noop())),
+                Poll::Ready(Err(actual)) if expected == actual
+            ));
+        }
     }
 
     #[test]

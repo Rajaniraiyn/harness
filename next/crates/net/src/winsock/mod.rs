@@ -83,17 +83,12 @@ impl Transport for Winsock {
         let state = Arc::clone(&self.0);
         Box::pin(async move {
             let response = send(&state, request).await?;
-            if matches!(
-                response.version,
-                crate::Version::Http1 | crate::Version::Http2
-            ) {
-                let old = lock(&state.alternatives).observe(
-                    &response.url,
-                    &response.headers,
-                    std::time::Instant::now(),
-                );
-                drop(old);
-            }
+            quic::Cache::observe(
+                &state.alternatives,
+                &response.url,
+                &response.headers,
+                std::time::Instant::now(),
+            );
             Ok(response)
         })
     }
@@ -128,13 +123,13 @@ async fn send(state: &State, mut request: Request) -> Result<Response, Error> {
             .await?
             {
                 route::Raced::Tcp(opened) => opened,
-                route::Raced::Quic(session) => {
+                route::Raced::Quic(session, connection) => {
                     request.headers.remove("proxy-authorization");
-                    match quic::try_request(session, request).await? {
+                    match quic::try_request(session, request, connection).await? {
                         quic::Attempt::Response(response) => return Ok(response),
-                        quic::Attempt::Unprocessed(retry) => {
+                        quic::Attempt::Fallback(retry) => {
                             request = retry;
-                            let mode = route::Mode::FreshRequest;
+                            let mode = route::Mode::Request;
                             route::open(state, &request.url, &hops, mode, None).await?
                         }
                     }
