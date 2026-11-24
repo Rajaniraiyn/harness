@@ -78,6 +78,28 @@ fn os_error(kind: Kind, context: &'static str, error: &io::Error) -> Error {
     Error::new(kind, context).with_code(code)
 }
 
+/// Build a Winsock client and a fixture-only waiter for a parked HTTP/3 session.
+///
+/// # Errors
+///
+/// Winsock initialization failed.
+#[cfg(net_test_tls)]
+pub fn h3_test_client(
+    config: Config,
+) -> Result<(crate::Client, impl Fn(crate::Url) -> BoxFuture<'static, ()>), Error> {
+    let transport = transport(&config)?;
+    let cache = Arc::clone(&transport.0.alternatives);
+    Ok((
+        crate::Client::with_transport(config, transport),
+        move |url| -> BoxFuture<'static, ()> {
+            let cache = Arc::clone(&cache);
+            Box::pin(std::future::poll_fn(move |cx| {
+                lock(&cache).poll_parked(&url, cx)
+            }))
+        },
+    ))
+}
+
 impl Transport for Winsock {
     fn send(&self, request: Request) -> BoxFuture<'static, Result<Response, Error>> {
         let state = Arc::clone(&self.0);

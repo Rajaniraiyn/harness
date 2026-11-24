@@ -15,7 +15,10 @@ const BROKEN: Duration = Duration::from_secs(300);
 const DEFAULT_MAX_AGE: u64 = 86_400;
 
 #[derive(Debug, Default)]
-pub(in super::super) struct Cache(Vec<Entry>);
+pub(in super::super) struct Cache(
+    Vec<Entry>,
+    #[cfg(net_test_tls)] Arc<atomic_waker::AtomicWaker>,
+);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in super::super) struct Alternative {
@@ -139,8 +142,32 @@ impl Cache {
         entry.dialing = None;
         entry.background = None;
         let old = entry.session.replace(Parked(Arc::clone(session)));
+        #[cfg(net_test_tls)]
+        let wake = Arc::clone(&cache.1);
         drop(cache);
         drop(old);
+        #[cfg(net_test_tls)]
+        wake.wake();
+    }
+
+    #[cfg(net_test_tls)]
+    pub(in super::super) fn poll_parked(
+        &self,
+        origin: &Url,
+        cx: &std::task::Context<'_>,
+    ) -> std::task::Poll<()> {
+        self.1.register(cx.waker());
+        if self.0.iter().any(|entry| {
+            entry.matches(origin)
+                && entry
+                    .session
+                    .as_ref()
+                    .is_some_and(|parked| parked.0.is_open())
+        }) {
+            std::task::Poll::Ready(())
+        } else {
+            std::task::Poll::Pending
+        }
     }
 
     /// Suppress a failed alternative until its cooldown ends.
