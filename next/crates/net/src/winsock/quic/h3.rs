@@ -571,7 +571,7 @@ impl Streams {
                                 .iter()
                                 .filter_map(|(&key, req)| {
                                     (matches!(req.sink, Sink::Head(_))
-                                        && req.id.is_none_or(|stream| stream > last))
+                                        && req.id.is_none_or(|stream| stream >= last))
                                     .then_some(key)
                                 })
                                 .collect();
@@ -1033,5 +1033,34 @@ mod tests {
         }
         assert_eq!(seen, 280 << 10);
         assert!(streams.requests.is_empty());
+    }
+    #[test]
+    fn goaway_excludes_the_request_at_its_cutoff() {
+        use super::super::conn::tests::{deliver, established};
+        use std::{
+            future::Future as _,
+            pin::Pin,
+            task::{Context, Poll, Waker},
+        };
+
+        let (mut conn, keys) = established();
+        let mut streams = Streams::default();
+        assert!(streams.start(&mut conn));
+        let (sender, mut pending) = exchange::channel(Method::Get, |_| {});
+        let url = Url::try_from("https://example.test/").unwrap();
+        streams.request(
+            0,
+            RequestStream::new(Method::Get, url, Bytes::new(), sender),
+        );
+        streams.next_streams(&mut conn);
+        let mut control = vec![0];
+        control.extend(frame(FRAME_SETTINGS, &[]));
+        control.extend(frame(FRAME_GOAWAY, &[0]));
+        deliver(&mut conn, &keys, &mut 0, &stream_frame(3, &control));
+        drain_events(&mut streams, &mut conn);
+        assert!(matches!(
+            Pin::new(&mut pending).poll(&mut Context::from_waker(Waker::noop())),
+            Poll::Ready(Err(error)) if error == UNPROCESSED
+        ));
     }
 }
