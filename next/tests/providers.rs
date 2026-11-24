@@ -1044,7 +1044,20 @@ fn assert_tool_round_trip(
         events.last(),
         Some(TurnEvent::Done(StopReason::EndTurn))
     ));
-    assert!(events.contains(&TurnEvent::ToolStarted(CallId::new(call_id.to_owned()))));
+    let started = events
+        .iter()
+        .find_map(|e| match e {
+            TurnEvent::ToolStarted(call) => Some(call),
+            _ => None,
+        })
+        .expect("the tool started");
+    assert_eq!(started.id, CallId::new(call_id.to_owned()));
+    assert_eq!(started.name.as_str(), "get_weather");
+    assert_eq!(
+        started.input.as_str(),
+        inputs.lock().expect("lock")[0],
+        "the event shows the call the tool received"
+    );
     assert!(events.contains(&TurnEvent::ToolDone(ToolResult {
         id: CallId::new(call_id.to_owned()),
         output: Text::from_static("sunny, 18 °C"),
