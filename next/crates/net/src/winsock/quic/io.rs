@@ -111,15 +111,20 @@ impl Session {
         host: &str,
         port: u16,
         qos: Qos,
+        current: &Mutex<Option<Arc<Self>>>,
     ) -> Result<Arc<Self>, Error> {
         let peers = dns::resolve(host, port).await?;
         let mut error = CLOSED;
         for peer in peers {
             match Self::open(Arc::clone(&credential), url.host(), peer, qos) {
-                Ok(session) => match session.ready.wait().await {
-                    Ok(()) => return Ok(session),
-                    Err(e) => error = e,
-                },
+                Ok(session) => {
+                    // A caller that gives up waiting can still take the handshake over.
+                    *lock(current) = Some(Arc::clone(&session));
+                    match session.ready.wait().await {
+                        Ok(()) => return Ok(session),
+                        Err(e) => error = e,
+                    }
+                }
                 Err(e) => error = e,
             }
         }
@@ -165,6 +170,41 @@ impl Session {
         drop(mailbox);
         session.drive();
         Ok(session)
+    }
+
+    /// Runs `done` with the handshake's outcome once it is known, from the completion that
+    /// decides it (nothing polls for it); the session lives until then.
+    pub(in super::super) fn finish_with(
+        self: &Arc<Self>,
+        done: impl FnOnce(&Arc<Self>, Result<(), Error>) + Send + 'static,
+    ) {
+        struct Hand<F>(Arc<Session>, Mutex<Option<F>>);
+
+        impl<F: FnOnce(&Arc<Session>, Result<(), Error>)> Hand<F> {
+            fn run(&self, result: Result<(), Error>) {
+                if let Some(done) = lock(&self.1).take() {
+                    done(&self.0, result);
+                }
+            }
+        }
+
+        impl<F: FnOnce(&Arc<Session>, Result<(), Error>) + Send + 'static> Wake for Hand<F> {
+            fn wake(self: Arc<Self>) {
+                let cx = &mut Context::from_waker(Waker::noop());
+                if let Poll::Ready(result) = self.0.ready.poll(cx) {
+                    self.run(result);
+                }
+            }
+        }
+
+        let hand = Arc::new(Hand(Arc::clone(self), Mutex::new(Some(done))));
+        // Registered before the recheck: an outcome that lands in between wakes it.
+        let waker = Waker::from(Arc::clone(&hand));
+        if let Poll::Ready(result) = self.ready.poll(&mut Context::from_waker(&waker)) {
+            // Nothing will wake the registration: it must not keep the session alive.
+            self.ready.watch(Waker::noop());
+            hand.run(result);
+        }
     }
 
     pub(in super::super) fn is_open(&self) -> bool {

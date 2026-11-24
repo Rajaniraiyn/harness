@@ -11,7 +11,7 @@ use super::{
 };
 use crate::{Autologon, Error, Headers, Kind, Method, Proxy, Url};
 use bytes::Buf;
-use std::future::poll_fn;
+use std::{future::poll_fn, sync::Arc};
 
 pub(super) async fn select(state: &State, origin: &Url) -> Result<Vec<Option<Url>>, Error> {
     Ok(match &state.config.proxy {
@@ -77,11 +77,10 @@ pub(super) async fn race(
     hops: &[Option<Url>],
     proxy_auth: Option<&str>,
 ) -> Result<Raced, Error> {
-    use super::{Signal, lock, quic};
+    use super::{Signal, lock};
     use std::{
         future::{Future, poll_fn},
         pin::pin,
-        sync::Arc,
         task::Poll,
         time::Instant,
     };
@@ -107,14 +106,8 @@ pub(super) async fn race(
         return Ok(Raced::Quic(session));
     }
     let qos = state.config.qos;
-    let mut udp = pin!(async {
-        let credential = state
-            .quic_credential
-            .get_or_init(|| quic::Credential::new(&state.config).map(Arc::new))
-            .as_ref()
-            .map_err(|error| *error)?;
-        quic::Session::connect(Arc::clone(credential), origin, &alt.host, alt.port, qos).await
-    });
+    let current = std::sync::Mutex::new(None);
+    let mut udp = pin!(dial(state, origin, &alt, &current));
     let mut tcp = pin!(tcp);
     let deadline = Arc::new(Signal::default());
     let alarm = {
@@ -158,8 +151,15 @@ pub(super) async fn race(
         {
             match result {
                 Ok(route) => {
+                    // Losing the race is no failure: the handshake finishes on its own
+                    // completions, and its session serves the next request.
                     if udp_pending {
-                        lock(&state.alternatives).broken(origin, &alt, Instant::now());
+                        finish_in_background(
+                            &state.alternatives,
+                            origin,
+                            &alt,
+                            lock(&current).take(),
+                        );
                     }
                     return Poll::Ready(Ok(Raced::Tcp(route)));
                 }
@@ -172,6 +172,55 @@ pub(super) async fn race(
         }
     })
     .await
+}
+
+/// Dials `alt` over QUIC; `current` holds the session being established, for a caller that
+/// stops waiting for it.
+async fn dial(
+    state: &State,
+    origin: &Url,
+    alt: &super::quic::Alternative,
+    current: &std::sync::Mutex<Option<Arc<super::quic::Session>>>,
+) -> Result<Arc<super::quic::Session>, Error> {
+    let credential = state
+        .quic_credential
+        .get_or_init(|| super::quic::Credential::new(&state.config).map(Arc::new))
+        .as_ref()
+        .map_err(|error| *error)?;
+    let qos = state.config.qos;
+    super::quic::Session::connect(
+        Arc::clone(credential),
+        origin,
+        &alt.host,
+        alt.port,
+        qos,
+        current,
+    )
+    .await
+}
+
+/// Hands a QUIC handshake that lost the race to its own completions: success parks the session
+/// for the origin's next request, a real failure marks the alternative broken.
+fn finish_in_background(
+    cache: &Arc<std::sync::Mutex<super::quic::Cache>>,
+    origin: &Url,
+    alt: &super::quic::Alternative,
+    session: Option<Arc<super::quic::Session>>,
+) {
+    let Some(session) = session else { return };
+    let (cache, origin, alt) = (Arc::clone(cache), origin.clone(), alt.clone());
+    session.finish_with(move |session, result| {
+        let old = {
+            let mut cache = super::lock(&cache);
+            if result.is_ok() {
+                cache.park(&origin, &alt, session)
+            } else {
+                cache.broken(&origin, &alt, std::time::Instant::now());
+                None
+            }
+        };
+        drop(old);
+    });
 }
 
 pub(super) async fn open(

@@ -868,9 +868,126 @@ fn h3_alt_svc_negotiates_and_transfers_in_both_directions() {
     });
 }
 
+/// A UDP relay to `server` that holds every datagram back by `delay` each way.
+#[cfg(net_test_tls)]
+struct SlowUdp {
+    port: u16,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+
+#[cfg(net_test_tls)]
+impl SlowUdp {
+    fn start(server: u16, delay: Duration) -> Self {
+        use std::{collections::VecDeque, net::UdpSocket, time::Instant};
+
+        let loopback = std::net::Ipv4Addr::LOCALHOST;
+        let front = UdpSocket::bind((loopback, 0)).expect("relay front");
+        front.set_nonblocking(true).expect("nonblocking");
+        let port = front.local_addr().expect("relay address").port();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = Arc::clone(&stop);
+        let worker = thread::spawn(move || {
+            // One socket toward the server per client address: the server tells them apart
+            // by their source port.
+            let mut flows: Vec<(std::net::SocketAddr, UdpSocket)> = Vec::new();
+            let mut held = VecDeque::new();
+            let mut packet = [0u8; 2048];
+            while !flag.load(Ordering::Acquire) {
+                while let Ok((n, from)) = front.recv_from(&mut packet) {
+                    if !flows.iter().any(|(client, _)| *client == from) {
+                        let back = UdpSocket::bind((loopback, 0)).expect("relay back");
+                        back.connect((loopback, server))
+                            .expect("relay to the server");
+                        back.set_nonblocking(true).expect("nonblocking");
+                        flows.push((from, back));
+                    }
+                    held.push_back((Instant::now() + delay, from, true, packet[..n].to_vec()));
+                }
+                for (client, back) in &flows {
+                    while let Ok(n) = back.recv(&mut packet) {
+                        held.push_back((
+                            Instant::now() + delay,
+                            *client,
+                            false,
+                            packet[..n].to_vec(),
+                        ));
+                    }
+                }
+                while held.front().is_some_and(|(at, ..)| *at <= Instant::now()) {
+                    let Some((_, client, to_server, data)) = held.pop_front() else {
+                        break;
+                    };
+                    let Some((_, back)) = flows.iter().find(|(c, _)| *c == client) else {
+                        continue;
+                    };
+                    let _ = if to_server {
+                        back.send(&data)
+                    } else {
+                        front.send_to(&data, client)
+                    };
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+        });
+        Self {
+            port,
+            stop,
+            worker: Some(worker),
+        }
+    }
+}
+
+#[cfg(net_test_tls)]
+impl Drop for SlowUdp {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+/// A QUIC handshake that the warm TCP connection outruns is no failure: it finishes on its own
+/// completions and its session serves a later request, over HTTP/3.
 #[cfg(net_test_tls)]
 #[test]
-fn h3_blackholed_udp_falls_back_and_cools_down() {
+fn h3_handshake_that_loses_to_a_warm_connection_serves_the_next_request() {
+    let server = h3::Origin::start();
+    let relay = SlowUdp::start(server.port(), Duration::from_millis(300));
+    let origin = server::start();
+    testkit::block_on(async {
+        let client = h3_client();
+        let advert = origin.tls_url(&format!("/small?h3_port={}", relay.port));
+        let seed = get(&client, &advert).await;
+        assert!(matches!(
+            seed.version,
+            net::Version::Http1 | net::Version::Http2
+        ));
+        drop(seed.body.collect(LIMIT).await);
+        // The handshake needs over 600 ms and the warm connection wins the first races at
+        // 250 ms: the alternative stays usable, and once a handshake is done it is used.
+        let mut versions = Vec::new();
+        for _ in 0..40 {
+            let response = get(&client, &origin.tls_url("/small")).await;
+            versions.push(response.version);
+            drop(response.body.collect(LIMIT).await);
+            if response.version == net::Version::Http3 {
+                break;
+            }
+        }
+        assert_eq!(versions.last(), Some(&net::Version::Http3), "{versions:?}");
+        assert!(
+            versions.len() > 1,
+            "the first race was lost to the warm connection"
+        );
+    });
+}
+
+/// With nobody answering on UDP the request is served over TCP, however often it is asked.
+#[cfg(net_test_tls)]
+#[test]
+fn h3_blackholed_udp_falls_back() {
     let udp = std::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
     udp.set_nonblocking(true).unwrap();
     let port = udp.local_addr().unwrap().port();
@@ -888,14 +1005,15 @@ fn h3_blackholed_udp_falls_back_and_cools_down() {
                 response.body.collect(LIMIT).await.unwrap(),
                 b"hello, world\n"[..]
             );
-            if index == 1 {
-                assert!(udp.recv_from(&mut packet).expect("QUIC Initial").0 >= 1200);
-                while udp.recv_from(&mut packet).is_ok() {}
-            } else {
+            if index == 0 {
+                // The first request only learns the alternative.
                 assert_eq!(
                     udp.recv_from(&mut packet).unwrap_err().kind(),
                     std::io::ErrorKind::WouldBlock
                 );
+            } else {
+                assert!(udp.recv_from(&mut packet).expect("QUIC Initial").0 >= 1200);
+                while udp.recv_from(&mut packet).is_ok() {}
             }
         }
     });

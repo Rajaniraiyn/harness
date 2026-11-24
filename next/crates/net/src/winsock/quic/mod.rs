@@ -17,7 +17,11 @@ use super::tls::quic as tls;
 use crate::{Error, Request, Response};
 use std::sync::Arc;
 
-pub(super) use self::{altsvc::Cache, io::Session, tls::Credential};
+pub(super) use self::{
+    altsvc::{Alternative, Cache},
+    io::Session,
+    tls::Credential,
+};
 
 #[derive(Debug)]
 pub(super) enum Attempt {

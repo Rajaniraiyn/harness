@@ -33,7 +33,7 @@ struct State {
     credential: OnceLock<Result<Arc<tls::Credential>, Error>>,
     pool: pool::Shared,
     system_proxy: proxy::System,
-    alternatives: Mutex<quic::Cache>,
+    alternatives: Arc<Mutex<quic::Cache>>,
     quic_credential: OnceLock<Result<Arc<quic::Credential>, Error>>,
 }
 
@@ -68,7 +68,7 @@ pub(crate) fn transport(config: &Config) -> Result<Winsock, Error> {
         credential: OnceLock::new(),
         pool: Arc::default(),
         system_proxy: proxy::System::default(),
-        alternatives: Mutex::default(),
+        alternatives: Arc::default(),
         quic_credential: OnceLock::new(),
     })))
 }
