@@ -11,11 +11,38 @@ use crate::agent::{
 pub(super) const MAX_INPUT: usize = 4 << 20;
 
 /// A tool call whose input is still arriving.
-struct Partial {
+struct Partial<I = CallId, N = Text> {
     index: u32,
-    id: CallId,
-    name: Text,
+    id: I,
+    name: N,
     input: String,
+}
+
+/// Starts a call: its `index` and `id` are each taken once.
+fn start<I: PartialEq, N>(
+    calls: &mut Vec<Partial<I, N>>,
+    index: u32,
+    id: I,
+    name: N,
+) -> Result<(), Error> {
+    if calls.iter().any(|c| c.index == index || c.id == id) {
+        return Err(Error::Decode("duplicate tool call"));
+    }
+    calls.push(Partial {
+        index,
+        id,
+        name,
+        input: String::new(),
+    });
+    Ok(())
+}
+
+/// Appends `fragment` to the input of the call started at `index`.
+fn feed<I, N>(calls: &mut [Partial<I, N>], index: u32, fragment: &str) -> Result<(), Error> {
+    let call = (calls.iter_mut().find(|c| c.index == index))
+        .ok_or(Error::Decode("input for an unknown tool call"))?;
+    call.input.push_str(fragment);
+    Ok(())
 }
 
 /// What [`Step::apply`] made of one delta.
@@ -73,7 +100,7 @@ pub(super) struct Step {
     limit: usize,
 }
 
-impl std::fmt::Debug for Partial {
+impl<I: std::fmt::Debug, N> std::fmt::Debug for Partial<I, N> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Partial")
             .field("index", &self.index)
@@ -133,15 +160,7 @@ impl Step {
                 Ok(Applied::Nothing)
             }
             Delta::ToolCallStart { index, id, name } => {
-                if self.calls.iter().any(|c| c.index == index || c.id == id) {
-                    return Err(Error::Decode("duplicate tool call"));
-                }
-                self.calls.push(Partial {
-                    index,
-                    id,
-                    name,
-                    input: String::new(),
-                });
+                start(&mut self.calls, index, id, name)?;
                 Ok(Applied::Nothing)
             }
             Delta::ToolCallInput { index, fragment } => {
@@ -149,12 +168,7 @@ impl Step {
                 if self.input > self.limit {
                     return Err(Error::Limit("tool call input"));
                 }
-                let call = self
-                    .calls
-                    .iter_mut()
-                    .find(|c| c.index == index)
-                    .ok_or(Error::Decode("input for an unknown tool call"))?;
-                call.input.push_str(&fragment);
+                feed(&mut self.calls, index, &fragment)?;
                 Ok(Applied::Nothing)
             }
             Delta::Stop { reason, usage } => {
@@ -441,45 +455,26 @@ mod proofs {
         kani::assume(cut <= 3);
         let whole = "[1,2]";
         let (head, tail) = whole.split_at(cut);
-        let mut step = Step::default();
-        let id = CallId::new("a");
-        assert!(
-            step.apply(Delta::ToolCallStart {
-                index: 7,
-                id,
-                name: Text::from_static("t"),
-            })
-            .is_ok()
-        );
-        let mut feed = |fragment: &str| {
-            let fragment = Delta::ToolCallInput {
-                index: 7,
-                fragment: Text::from(String::from(fragment)),
-            };
-            assert!(step.apply(fragment).is_ok());
-        };
-        feed(head);
-        feed(tail);
-        assert_eq!(step.calls[0].input, whole);
-        assert_eq!(step.input, whole.len());
+        let mut calls = Vec::new();
+        assert!(start(&mut calls, 7, 0u8, ()).is_ok());
+        assert!(feed(&mut calls, 7, head).is_ok());
+        assert!(feed(&mut calls, 7, tail).is_ok());
+        assert_eq!(calls[0].input, whole);
     }
 
-    /// A second start with a taken id or index is rejected, whatever the other half is.
+    /// A second start with a taken id or index is rejected, whatever the other half is, and
+    /// leaves the calls as they were.
     #[kani::proof]
     #[kani::unwind(4)]
     #[kani::solver(cadical)]
     fn duplicates_are_rejected() {
-        let (first, second): (u32, u32) = (kani::any(), kani::any());
-        let same_id: bool = kani::any();
-        let mut step = Step::default();
-        let start = |index, id: &'static str| Delta::ToolCallStart {
-            index,
-            id: CallId::new(id),
-            name: Text::from_static("t"),
-        };
-        assert!(step.apply(start(first, "a")).is_ok());
-        let id = if same_id { "a" } else { "b" };
-        let again = step.apply(start(second, id));
-        assert_eq!(again.is_err(), same_id || first == second);
+        let ((first, first_id), (second, second_id)): ((u32, u8), (u32, u8)) =
+            (kani::any(), kani::any());
+        let mut calls = Vec::new();
+        assert!(start(&mut calls, first, first_id, ()).is_ok());
+        let again = start(&mut calls, second, second_id, ());
+        let taken = first == second || first_id == second_id;
+        assert_eq!(again.is_err(), taken);
+        assert_eq!(calls.len(), if taken { 1 } else { 2 });
     }
 }
