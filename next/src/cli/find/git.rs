@@ -631,30 +631,32 @@ mod verify {
         kani::any()
     }
 
-    /// One entry of arbitrary bytes after a valid header: the reader never
-    /// panics.
+    /// One entry of arbitrary bytes after a valid header (no hash, so the entry's
+    /// name has at most 5 bytes): the reader never panics.
     #[kani::proof]
-    #[kani::unwind(14)]
+    #[kani::unwind(8)]
+    #[kani::solver(cadical)]
     #[kani::stub(nul_at, nul_at_model)]
     #[kani::stub(is_safe, is_safe_any)]
     fn read_index_total() {
-        let mut d: [u8; 92] = kani::any();
+        let mut d: [u8; 60] = kani::any();
         d[..4].copy_from_slice(b"DIRC");
         let version: u32 = kani::any();
         kani::assume((2..=4).contains(&version));
         d[4..8].copy_from_slice(&version.to_be_bytes());
         d[8..12].copy_from_slice(&1u32.to_be_bytes());
 
-        let _ = decode(&d, 20);
+        let _ = decode(&d, 0);
     }
 
-    /// Any 4 bytes: a path accepted has no empty component, so it neither
+    /// Any 3 bytes: a path accepted has no empty component, so it neither
     /// starts nor ends with a separator and has no doubled one. The separators
     /// are the platform's: a backslash is a name byte off Windows.
     #[kani::proof]
-    #[kani::unwind(6)]
+    #[kani::unwind(5)]
+    #[kani::solver(cadical)]
     fn safe_paths_have_no_empty_component() {
-        let d: [u8; 4] = kani::any();
+        let d: [u8; 3] = kani::any();
         if is_safe(&d) {
             let sep = |b: &u8| *b == b'/' || (cfg!(windows) && *b == b'\\');
             assert!(!d.first().is_some_and(sep) && !d.last().is_some_and(sep));

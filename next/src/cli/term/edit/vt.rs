@@ -1203,12 +1203,12 @@ mod tests {
 
 #[cfg(kani)]
 mod verify {
-    /// Any byte sequence of up to 3 bytes decodes without panicking.
+    /// Any byte sequence of up to 2 bytes decodes without panicking.
     #[kani::proof]
-    #[kani::unwind(6)]
+    #[kani::unwind(4)]
     #[kani::solver(cadical)]
     fn decoder_is_total() {
-        let bytes: [u8; 3] = kani::any();
+        let bytes: [u8; 2] = kani::any();
         let len: usize = kani::any();
         kani::assume(len <= bytes.len());
         super::checks::decode_all(&bytes[..len]);

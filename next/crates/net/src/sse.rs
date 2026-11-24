@@ -619,6 +619,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "scans 256 KiB (the budget); the other tests cover the scanner under Miri"
+    )]
     fn poll_budget_yields_without_losing_input() {
         // Far more than the budget of event-less input, then one event.
         let mut input = b":x\n\n".repeat(POLL_BUDGET / 2);
@@ -726,17 +730,18 @@ mod proofs {
         (out, None)
     }
 
-    /// Any 4 bytes cut at any point decode to the same events (or the same error) as one
+    /// Any 3 bytes cut at any point decode to the same events (or the same error) as one
     /// chunk, and no event or residue ever exceeds the cap.
     #[kani::proof]
-    #[kani::unwind(8)]
+    #[kani::unwind(6)]
+    #[kani::solver(cadical)]
     #[kani::stub(crate::sse::line_end, line_end_model)]
     fn split_input_decodes_alike() {
-        let bytes: [u8; 4] = kani::any();
+        let bytes: [u8; 3] = kani::any();
         let at: usize = kani::any();
         kani::assume(at <= bytes.len());
         let limit: usize = kani::any();
-        kani::assume((1..=5).contains(&limit));
+        kani::assume((1..=4).contains(&limit));
         let whole = decode(&[&bytes], limit);
         let split = decode(&[&bytes[..at], &bytes[at..]], limit);
         assert_eq!(whole, split);

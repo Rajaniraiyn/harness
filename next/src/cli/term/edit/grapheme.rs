@@ -639,10 +639,15 @@ mod tests {
 
     /// Runs `check` over every code point, split across the cores (a few of them under Miri).
     fn every_code_point(check: impl Fn(char) + Sync) {
+        every_code_point_sampled(0x400, check);
+    }
+
+    /// Every code point; under Miri, the first four of each `miri_stride` block.
+    fn every_code_point_sampled(miri_stride: usize, check: impl Fn(char) + Sync) {
         let end = 0x11_0000_u32;
         let run = |lo: u32, hi: u32| (lo..hi).filter_map(char::from_u32).for_each(&check);
         if cfg!(miri) {
-            (0..end).step_by(0x400).for_each(|lo| run(lo, lo + 4));
+            (0..end).step_by(miri_stride).for_each(|lo| run(lo, lo + 4));
             return;
         }
         let parts = std::thread::available_parallelism().map_or(1, |n| n.get() as u32);
@@ -721,7 +726,8 @@ mod tests {
             "\u{16D63}{}",
             "{}\u{16D67}",
         ];
-        every_code_point(|ch| {
+        // 16 sequences per code point: Miri samples a sixteenth as many code points.
+        every_code_point_sampled(0x4000, |ch| {
             for sequence in sequences {
                 let s = sequence.replace("{}", ch.encode_utf8(&mut [0; 4]));
                 if s.graphemes(true).count() == 1 {

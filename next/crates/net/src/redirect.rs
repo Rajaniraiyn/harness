@@ -157,6 +157,7 @@ mod proofs {
     /// fields that are neither a credential nor share a name with a sensitive value.
     #[kani::proof]
     #[kani::unwind(8)]
+    #[kani::solver(cadical)]
     fn cross_origin_strips_credentials() {
         let name = || match kani::any::<u8>() % 3 {
             0 => "cookie",

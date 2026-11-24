@@ -435,6 +435,7 @@ mod proofs {
     /// Fragments of one call, however they are cut, concatenate in order without loss.
     #[kani::proof]
     #[kani::unwind(6)]
+    #[kani::solver(cadical)]
     fn fragments_assemble_by_index_without_loss() {
         let cut: usize = kani::any();
         kani::assume(cut <= 3);
@@ -466,6 +467,7 @@ mod proofs {
     /// A second start with a taken id or index is rejected, whatever the other half is.
     #[kani::proof]
     #[kani::unwind(4)]
+    #[kani::solver(cadical)]
     fn duplicates_are_rejected() {
         let (first, second): (u32, u32) = (kani::any(), kani::any());
         let same_id: bool = kani::any();
