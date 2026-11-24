@@ -38,8 +38,10 @@ mod text;
 mod transport;
 mod url;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 mod curl;
+#[cfg(any(target_os = "android", test))]
+mod httpengine;
 #[cfg(all(windows, not(feature = "winsock")))]
 mod winhttp;
 #[cfg(all(windows, feature = "winsock"))]
