@@ -23,10 +23,10 @@ use std::{
     collections::VecDeque,
     future::poll_fn,
     mem,
-    pin::{Pin, pin},
+    pin::Pin,
     sync::{
         Arc, Mutex, Weak,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     task::{Context, Poll, Wake, Waker, ready},
     time::{Duration, Instant},
@@ -36,12 +36,15 @@ use bytes::{Buf, Bytes, BytesMut};
 use futures_core::Stream as _;
 
 use super::{
+    Signal,
     conn::Wire,
     hpack::{self, Block},
     inflate::{self, Inflater},
-    lock,
+    lock, os_error,
     socket::Abort,
 };
+use rt::Qos;
+
 use crate::{
     Body, Error, Kind, Method, Request, Response, Status, Url, Version,
     exchange::{self, BodySender, Event, Head, Pushed, Sender},
@@ -254,6 +257,14 @@ enum Sends {
     Body,
 }
 
+/// Whether the response can carry content: not to a `HEAD`, not with a 204 or 304 (RFC 9110
+/// §6.4.1), whatever its headers say.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Payload {
+    Open,
+    Never,
+}
+
 /// What the consumer and the request future tell the core about one stream.
 #[derive(Default)]
 struct Flags {
@@ -273,7 +284,10 @@ struct Queue {
     ended: bool,
     /// The stream is over (answered, reset): nothing more is wanted.
     closed: bool,
+    /// The request future, blocked on a full queue.
     waker: Option<Waker>,
+    /// The request future, waiting on its body source: told when the stream is over.
+    watcher: Option<Waker>,
 }
 
 impl Feed {
@@ -296,6 +310,17 @@ impl Feed {
         lock(&self.0).ended = true;
     }
 
+    /// Whether the stream is over; if not, `cx` is woken when it is (also while the request
+    /// future is parked only on its body source).
+    fn poll_closed(&self, cx: &Context<'_>) -> bool {
+        let mut q = lock(&self.0);
+        if !q.closed {
+            q.watcher = Some(cx.waker().clone());
+        }
+        q.closed
+    }
+
+    #[cfg(test)]
     fn is_closed(&self) -> bool {
         lock(&self.0).closed
     }
@@ -335,7 +360,12 @@ struct Shared {
     open: AtomicBool,
     /// A stream was reset with `HTTP_1_1_REQUIRED`.
     h1_required: AtomicBool,
+    /// A consumer cancelled or resumed a stream since the last sweep.
+    dirty: AtomicBool,
+    /// Streams the core has in flight or waiting (published for the liveness probe).
+    busy: AtomicUsize,
     abort: Abort,
+    qos: Qos,
 }
 
 struct Poke(Weak<Shared>);
@@ -353,7 +383,7 @@ impl Wake for Poke {
 }
 
 impl Shared {
-    fn new(core: Option<Core>, abort: Abort) -> Arc<Self> {
+    fn new(core: Option<Core>, abort: Abort, qos: Qos) -> Arc<Self> {
         Arc::new_cyclic(|weak| Self {
             pump: Mutex::new(match core {
                 Some(core) => PumpState::Idle(Box::new((
@@ -372,7 +402,10 @@ impl Shared {
             }),
             open: AtomicBool::new(true),
             h1_required: AtomicBool::new(false),
+            dirty: AtomicBool::new(false),
+            busy: AtomicUsize::new(0),
             abort,
+            qos,
         })
     }
 
@@ -543,6 +576,8 @@ struct Stream {
     paused: bool,
     inflate: Option<Inflater>,
     compressed: BytesMut,
+    method: Method,
+    payload: Payload,
 }
 
 impl Stream {
@@ -560,6 +595,7 @@ impl Stream {
             let (shared, flags) = (Arc::clone(shared), Arc::clone(&flags));
             move |event| {
                 flags.flag(event).store(true, Ordering::Release);
+                shared.dirty.store(true, Ordering::Release);
                 shared.drive();
             }
         };
@@ -578,6 +614,8 @@ impl Stream {
             paused: false,
             inflate: None,
             compressed: BytesMut::new(),
+            method,
+            payload: Payload::Open,
         };
         (stream, pending)
     }
@@ -757,6 +795,7 @@ impl Machine {
         q.chunks.clear();
         q.queued = 0;
         self.wakes.extend(q.waker.take());
+        self.wakes.extend(q.watcher.take());
     }
 
     /// Ends stream `id` with `failed`; `rst` resets it for the peer.
@@ -833,7 +872,13 @@ impl Machine {
         for id in ids {
             let Some(st) = self.stream(id) else { continue };
             st.paused = false;
-            match st.decode() {
+            let decoded = st.decode();
+            // What the resumed decode queued is announced: the consumer may already have
+            // drained its queue and parked.
+            if let Tx::Body(body) = &st.tx {
+                body.wake();
+            }
+            match decoded {
                 Ok(()) if st.remote_done && !st.held() => self.complete(id),
                 Ok(()) => {}
                 Err(error) => self.fail(id, error.into(), Some(CANCEL)),
@@ -841,20 +886,8 @@ impl Machine {
         }
     }
 
-    /// Queues everything writable into `out`: control frames, new streams' HEADERS, request
-    /// DATA within the send windows and `budget`, window updates.
-    fn write(&mut self, shared: &Shared, out: &mut Vec<u8>, mut budget: usize) -> Step {
-        self.sweep();
-        {
-            let mut mail = lock(&shared.mail);
-            self.queued.extend(mail.new.drain(..));
-            if mail.ping == Ping::Wanted {
-                self.pings += 1;
-                frame(&mut self.ctrl, PING, 0, 0, &self.pings.to_be_bytes());
-                mail.ping = Ping::Sent(Instant::now());
-            }
-        }
-        out.append(&mut self.ctrl);
+    /// Writes the HEADERS of the queued streams the peer's concurrency limit has room for.
+    fn open_streams(&mut self, out: &mut Vec<u8>) {
         let max = self.peer.max_frame;
         while !self.closing && self.streams.len() < self.peer.max_concurrent {
             let Some(mut st) = self.queued.pop_front() else {
@@ -891,6 +924,30 @@ impl Machine {
             }
             self.streams.push((id, st));
         }
+    }
+
+    /// Queues everything writable into `out`: control frames, new streams' HEADERS, request
+    /// DATA within the send windows and `budget`, window updates.
+    fn write(&mut self, shared: &Shared, out: &mut Vec<u8>, mut budget: usize) -> Step {
+        {
+            let mut mail = lock(&shared.mail);
+            self.queued.extend(mail.new.drain(..));
+            // Retired from outside (a failed probe): the open streams finish, no new ones.
+            self.closing |= mail.closed;
+            if mail.ping == Ping::Wanted {
+                self.pings += 1;
+                frame(&mut self.ctrl, PING, 0, 0, &self.pings.to_be_bytes());
+                mail.ping = Ping::Sent(Instant::now());
+            }
+        }
+        // After the adoption: a stream posted and cancelled meanwhile is dropped before its
+        // HEADERS are written.
+        if shared.dirty.swap(false, Ordering::AcqRel) {
+            self.sweep();
+        }
+        out.append(&mut self.ctrl);
+        let max = self.peer.max_frame;
+        self.open_streams(out);
         if self.closing {
             for st in mem::take(&mut self.queued) {
                 st.fail(Failed::retry(h2_error("http/2 connection is closing")));
@@ -936,6 +993,9 @@ impl Machine {
             frame(out, WINDOW_UPDATE, 0, 0, &self.conn_unacked.to_be_bytes());
             self.conn_unacked = 0;
         }
+        shared
+            .busy
+            .store(self.streams.len() + self.queued.len(), Ordering::Release);
         if held {
             Step::More
         } else if self.closing && self.streams.is_empty() && self.queued.is_empty() {
@@ -1114,6 +1174,9 @@ impl Machine {
                 if p.len() < 8 {
                     return Err(conn_err(FRAME_SIZE_ERROR, "http/2 GOAWAY size"));
                 }
+                if fh.stream != 0 {
+                    return Err(conn_err(PROTOCOL_ERROR, "http/2 GOAWAY on a stream"));
+                }
                 let last = u32::from_be_bytes([p[0], p[1], p[2], p[3]]) & 0x7fff_ffff;
                 self.closing = true;
                 let error = h2_error("http/2 GOAWAY before the request was processed");
@@ -1195,6 +1258,10 @@ impl Machine {
             return Ok(());
         }
         let data = p.slice(range);
+        if !data.is_empty() && st.payload == Payload::Never {
+            self.malformed(id, "http/2 DATA on a response that has no content");
+            return Ok(());
+        }
         if !data.is_empty() {
             match st.feed(data) {
                 // A corrupt compressed body: the rest would only be decoded to be dropped.
@@ -1236,7 +1303,14 @@ impl Machine {
                     let Tx::Head(sender) = mem::replace(&mut st.tx, Tx::Gone) else {
                         return Ok(());
                     };
-                    let coding = (!end_stream).then(|| inflate::coding(&headers)).flatten();
+                    st.payload = if st.method == Method::Head || matches!(code, 204 | 304) {
+                        Payload::Never
+                    } else {
+                        Payload::Open
+                    };
+                    let coding = (!end_stream && st.payload == Payload::Open)
+                        .then(|| inflate::coding(&headers))
+                        .flatten();
                     let mut head = Head {
                         status,
                         version: Version::Http2,
@@ -1286,17 +1360,28 @@ impl std::fmt::Debug for Conn {
 }
 
 impl Conn {
+    /// A connection with no socket, for pool tests.
+    #[cfg(test)]
+    pub(super) fn detached() -> Self {
+        Self(Shared::new(None, Abort::default(), Qos::default()))
+    }
+
     /// Takes over `wire` (ALPN `h2`) and starts talking.
-    pub(super) fn start(wire: Wire) -> Self {
+    pub(super) fn start(wire: Wire, qos: Qos) -> Self {
         let abort = wire.abort_handle();
         let core = Core {
             buffered: !wire.input.is_empty(),
             wire,
             machine: Machine::new(),
         };
-        let shared = Shared::new(Some(core), abort);
+        let shared = Shared::new(Some(core), abort, qos);
         shared.drive();
         Self(shared)
+    }
+
+    /// The same connection (a handle clones the connection, not a copy of it).
+    pub(super) fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
     }
 
     /// Takes new streams (the connection is alive and not going away).
@@ -1370,7 +1455,7 @@ impl Conn {
                         }
                     }
                 }
-                if matches!(upload, Upload::Body(_)) && feed.is_closed() {
+                if matches!(upload, Upload::Body(_)) && feed.poll_closed(cx) {
                     upload = Upload::Done;
                 }
                 if !chunk.is_empty() {
@@ -1425,7 +1510,13 @@ impl Conn {
         };
         let Some(wait) = wait else { return Ok(()) };
         self.0.drive();
-        let mut deadline = pin!(rt::sleep(wait));
+        let gate = Arc::new(Signal::<()>::default());
+        let timer = rt::Timer::new(self.0.qos, {
+            let gate = Arc::clone(&gate);
+            move || gate.finish(())
+        })
+        .map_err(|e| os_error(Kind::Io, "http/2 probe timer", &e))?;
+        timer.set(Instant::now() + wait);
         poll_fn(|cx| {
             let mut mail = lock(&self.0.mail);
             if mail.closed {
@@ -1438,16 +1529,33 @@ impl Conn {
                 mail.waiters.push(cx.waker().clone());
             }
             drop(mail);
-            if deadline.as_mut().poll(cx).is_pending() {
+            gate.watch(cx.waker());
+            if !gate.ready() {
                 return Poll::Pending;
             }
-            // Unanswered: the connection is dead to us. Aborting its socket fails it for the
-            // core, which hands the streams back.
-            self.0.open.store(false, Ordering::Release);
-            self.0.abort.cancel();
+            self.probe_failed();
             Poll::Ready(Err(closing()))
         })
         .await
+    }
+
+    /// The probe went unanswered: this connection takes no new request. With nothing else on
+    /// it the socket is aborted (the core hands everything back); with streams in flight they
+    /// are left to TCP and the connection ends once they do, so one slow answer does not fail
+    /// them too.
+    fn probe_failed(&self) {
+        let waiters = {
+            let mut mail = lock(&self.0.mail);
+            self.0.open.store(false, Ordering::Release);
+            mail.closed = true;
+            mem::take(&mut mail.waiters)
+        };
+        if self.0.busy.load(Ordering::Acquire) == 0 {
+            self.0.abort.cancel();
+        } else {
+            self.0.drive();
+        }
+        waiters.into_iter().for_each(Waker::wake);
     }
 }
 
@@ -1488,7 +1596,7 @@ fn authority(url: &Url) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::{future::Future, num::NonZeroUsize};
+    use std::{future::Future, num::NonZeroUsize, pin::pin};
 
     use super::*;
     use crate::exchange::Pending;
@@ -1527,7 +1635,7 @@ mod tests {
             m.preface = true;
             m.ctrl.clear();
             Self {
-                shared: Shared::new(None, Abort::default()),
+                shared: Shared::new(None, Abort::default(), Qos::default()),
                 m,
             }
         }
@@ -1933,6 +2041,106 @@ mod tests {
         v
     }
 
+    struct Count(std::sync::atomic::AtomicUsize);
+
+    impl Wake for Count {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn counting() -> (Arc<Count>, Waker) {
+        let count = Arc::new(Count(std::sync::atomic::AtomicUsize::new(0)));
+        (Arc::clone(&count), Waker::from(count))
+    }
+
+    /// A request future parked only on its body source hears that the stream is over.
+    #[test]
+    fn a_request_parked_on_its_body_source_hears_the_stream_end() {
+        let mut rig = Rig::new();
+        let upload = rig.open(Method::Post);
+        let (count, waker) = counting();
+        assert!(!upload.feed.poll_closed(&Context::from_waker(&waker)));
+        rig.feed((HEADERS, END_HEADERS | END_STREAM, 1), &[0x88])
+            .expect("answer");
+        for waker in rig.m.wakes.drain(..) {
+            waker.wake();
+        }
+        assert_eq!(count.0.load(Ordering::SeqCst), 1);
+        assert!(upload.feed.poll_closed(&cx()));
+    }
+
+    /// What a resumed decode queues is announced to the consumer that already parked.
+    #[test]
+    fn resuming_a_held_decode_wakes_the_consumer() {
+        let mut rig = Rig::new();
+        let mut stream = rig.open(Method::Get);
+        rig.feed((HEADERS, END_HEADERS, 1), &ok_encoded("deflate"))
+            .expect("head");
+        for chunk in stored(9).chunks(MAX_FRAME) {
+            rig.feed((DATA, 0, 1), chunk).expect("data");
+        }
+        let Poll::Ready(Ok(response)) = head(&mut stream.pending) else {
+            panic!("head");
+        };
+        let mut rx = response.body.into_receiver().expect("exchange body");
+        let (count, waker) = counting();
+        let cx = &mut Context::from_waker(&waker);
+        while matches!(rx.poll_next(cx), Poll::Ready(Some(Ok(_)))) {}
+        assert!(stream.flags.resume.load(Ordering::Acquire));
+        let before = count.0.load(Ordering::SeqCst);
+        rig.write();
+        assert!(
+            count.0.load(Ordering::SeqCst) > before,
+            "woken by the resume"
+        );
+    }
+
+    /// A stream cancelled before its HEADERS were written never gets them written.
+    #[test]
+    fn a_stream_cancelled_before_it_is_written_is_dropped() {
+        let mut rig = Rig::new();
+        let open = rig.post(Method::Get);
+        drop(open.pending);
+        let (out, _) = rig.write();
+        assert!(frames(&out).iter().all(|(h, _)| h.kind != HEADERS));
+        assert!(rig.m.streams.is_empty() && rig.m.queued.is_empty());
+    }
+
+    /// GOAWAY belongs to stream 0 (RFC 9113 §6.8).
+    #[test]
+    fn goaway_on_a_stream_is_a_connection_error() {
+        let mut rig = Rig::new();
+        assert_eq!(rig.feed((GOAWAY, 0, 1), &[0; 8]), Err(PROTOCOL_ERROR));
+    }
+
+    /// A HEAD response, a 204 or a 304 has no content: DATA on it is an error, and its
+    /// `Content-Encoding` is left alone (nothing is decoded).
+    #[test]
+    fn responses_without_content_carry_no_data() {
+        let mut rig = Rig::new();
+        let mut head_stream = rig.open(Method::Head);
+        rig.feed((HEADERS, END_HEADERS, 1), &[0x88]).expect("head");
+        rig.feed((DATA, 0, 1), b"x").expect("a stream error");
+        assert!(rig.was_reset(1, PROTOCOL_ERROR));
+        let Poll::Ready(Ok(response)) = head(&mut head_stream.pending) else {
+            panic!("head");
+        };
+        assert!(collect(response).is_err());
+
+        let mut stream = rig.open(Method::Get);
+        // :status 304 (static index 11), `content-encoding: gzip`.
+        let mut block = vec![0x8b, 0x0f, 0x0b, 4];
+        block.extend_from_slice(b"gzip");
+        rig.feed((HEADERS, END_HEADERS, 3), &block).expect("head");
+        rig.feed((DATA, END_STREAM, 3), &[]).expect("end");
+        let Poll::Ready(Ok(response)) = head(&mut stream.pending) else {
+            panic!("head");
+        };
+        assert_eq!(response.headers.get("content-encoding"), Some("gzip"));
+        assert!(collect(response).expect("an empty body").is_empty());
+    }
+
     /// A paused consumer holds the decode: the end of the stream waits for it, and the body
     /// ends cleanly, whole, once the consumer has taken everything.
     #[test]
@@ -2123,6 +2331,33 @@ mod tests {
         rig.feed((SETTINGS, ACK, 0), &[]).expect("ack");
         assert!(lock(&rig.shared.mail).rtt.is_some());
         assert!(rig.m.settings_sent.is_none(), "measured once");
+    }
+
+    /// A probe that goes unanswered with streams in flight refuses only the new request and
+    /// leaves the socket to TCP; with nothing on the connection the socket is aborted.
+    #[test]
+    fn a_failed_probe_spares_the_streams_in_flight() {
+        let mut busy = Rig::new();
+        let _stream = busy.open(Method::Get);
+        busy.write();
+        let conn = Conn(Arc::clone(&busy.shared));
+        conn.probe_failed();
+        assert!(
+            !busy.shared.abort.is_cancelled(),
+            "the socket is left alone"
+        );
+        assert!(lock(&busy.shared.mail).closed && !conn.is_open());
+        // The core winds the connection down once the stream is answered.
+        assert_eq!(busy.write().1, Step::Idle);
+        busy.feed((HEADERS, END_HEADERS | END_STREAM, 1), &[0x88])
+            .expect("answer");
+        assert_eq!(busy.write().1, Step::Closed);
+
+        let mut idle = Rig::new();
+        idle.write();
+        let conn = Conn(Arc::clone(&idle.shared));
+        conn.probe_failed();
+        assert!(idle.shared.abort.is_cancelled(), "nothing rides on it");
     }
 
     /// A connection heard from lately is used at once; one that has been silent past the doubt

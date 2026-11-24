@@ -110,7 +110,10 @@ impl<S> Events<S> {
     fn take_block(&mut self) -> Result<Option<Bytes>, Error> {
         let end = self.scan.block_end(&self.chunk);
         let taken = end.unwrap_or(self.chunk.len());
-        if self.residue.len() + taken > self.limit {
+        // A blank line ended by a CR at the end of the chunk owns the LF that may follow: it is
+        // charged here, as when both arrive together.
+        let owed = usize::from(end.is_some() && self.scan.pending_lf());
+        if self.residue.len() + taken + owed > self.limit {
             return Err(Error::new(Kind::BodyLimit, "event over the size limit"));
         }
         let part = self.chunk.split_to(taken);
@@ -195,6 +198,12 @@ impl Scan {
             line_empty: true,
             skip_lf: false,
         }
+    }
+
+    /// Whether the line end just scanned was a CR at the end of the chunk, so that an LF may
+    /// still follow as part of it.
+    const fn pending_lf(self) -> bool {
+        self.skip_lf
     }
 
     /// Scans the next chunk: the offset just past the blank line that ends the event (and
@@ -449,6 +458,28 @@ mod tests {
     #[test]
     fn fixture_in_one_chunk() {
         assert_eq!(ok(&[FIXTURE]), expected());
+    }
+
+    /// A blank line ending in CRLF is charged the same whatever the cut: over the cap at
+    /// eight bytes, within it at nine.
+    #[test]
+    fn the_cap_charges_a_crlf_end_alike_under_every_split() {
+        const INPUT: &[u8] = b"data:x\n\r\n";
+        for (cap, fits) in [(8, false), (9, true)] {
+            let cap = NonZeroUsize::new(cap).expect("cap");
+            let run = |parts: &[&[u8]]| drain(&mut Events::with_limit(chunks(parts), cap));
+            let mut cases = vec![vec![INPUT]];
+            cases.extend((1..INPUT.len()).map(|k| vec![&INPUT[..k], &INPUT[k..]]));
+            for parts in cases {
+                let got = run(&parts);
+                assert_eq!(
+                    got.first().is_some_and(Result::is_ok),
+                    fits,
+                    "cap {cap} split {:?}: {got:?}",
+                    parts.iter().map(|p| p.len()).collect::<Vec<_>>()
+                );
+            }
+        }
     }
 
     #[test]
