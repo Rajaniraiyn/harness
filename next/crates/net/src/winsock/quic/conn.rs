@@ -2633,6 +2633,13 @@ impl Conn {
         .min()
     }
 
+    /// The deadline that can expire independently of UDP send completion.
+    pub(super) fn idle_deadline(&self) -> Option<Instant> {
+        (self.state != State::Closed)
+            .then_some(self.idle_deadline)
+            .flatten()
+    }
+
     fn loss_deadline(&self) -> Option<(Instant, Level)> {
         [Level::Initial, Level::Handshake, Level::App]
             .into_iter()
@@ -3452,6 +3459,10 @@ pub(super) mod tests {
         assert!(!c.max_streams_uni_pending);
         c.requeue(Level::App, &frames);
         assert!(c.max_streams_uni_pending);
+    }
+
+    pub(in super::super) fn ack_due(c: &mut Conn, now: Instant) {
+        c.spaces[Level::App as usize].ack_deadline = Some(now);
     }
 
     #[test]

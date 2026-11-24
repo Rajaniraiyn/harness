@@ -265,7 +265,9 @@ impl Session {
                     (std::mem::take(&mut mailbox.commands), mailbox.timer.take())
                 };
                 drop(timer);
-                drop(commands);
+                for command in commands {
+                    driver.command(command);
+                }
                 return;
             }
             let mut mailbox = lock(&self.mailbox);
@@ -273,7 +275,7 @@ impl Session {
                 if driver.send.is_none() && driver.packets.is_empty() {
                     mailbox.cancelling = None;
                 }
-                let next = driver.conn.timeout();
+                let next = driver.deadline();
                 mailbox.state = Some(driver);
                 mailbox.arm(next);
                 return;
@@ -436,11 +438,21 @@ impl Driver {
         }
     }
 
+    fn deadline(&self) -> Option<Instant> {
+        if self.send.is_some() {
+            // Send completion drives the next ACK and loss pass.
+            self.conn.idle_deadline()
+        } else {
+            self.conn.timeout()
+        }
+    }
+
     fn tick(&mut self, session: &Arc<Session>) -> bool {
         let now = Instant::now();
-        let mut error = self.on_recv(now).err();
+        let mut can_start = false;
+        let mut error = self.on_recv(now).and_then(|()| self.complete_send()).err();
         if error.is_none() {
-            if self.conn.timeout().is_some_and(|at| at <= now) {
+            if self.deadline().is_some_and(|at| at <= now) {
                 self.conn.on_timeout(now);
             }
             let events: Vec<_> = self.conn.events().collect();
@@ -452,19 +464,17 @@ impl Driver {
                 }
             }
             if !self.conn.is_closing() {
-                if self.streams.start(&mut self.conn) && !self.ready {
-                    self.ready = true;
-                    session.ready.finish(Ok(()));
-                }
+                can_start = self.streams.start(&mut self.conn);
                 self.streams.next_streams(&mut self.conn);
             }
-            error = self.on_send_done(now).err();
+            error = self.flush_send(now).err();
         }
         if error.is_some() {
             self.conn.abandon();
         }
-        if (self.conn.is_closing() || error.is_some()) && !self.failed {
+        if self.conn.is_closing() && !self.failed {
             self.failed = true;
+            session.alive.store(false, Ordering::Release);
             let error = error.unwrap_or_else(|| match self.conn.closed() {
                 Some(Closed::Tls(error)) => *error,
                 Some(Closed::Local { .. } | Closed::Peer { .. }) => {
@@ -476,6 +486,9 @@ impl Driver {
             if !self.ready {
                 session.ready.finish(Err(error));
             }
+        } else if can_start && !self.ready {
+            self.ready = true;
+            session.ready.finish(Ok(()));
         }
         if self.failed || !self.streams.accepting() {
             session.alive.store(false, Ordering::Release);
@@ -524,7 +537,7 @@ impl Driver {
         Ok(())
     }
 
-    fn on_send_done(&mut self, now: Instant) -> Result<(), Error> {
+    fn complete_send(&mut self) -> Result<(), Error> {
         let mut cx = Context::from_waker(&self.wake);
         if let Some((count, send)) = &self.send {
             let Poll::Ready(result) = send.poll(&mut cx) else {
@@ -533,6 +546,13 @@ impl Driver {
             let count = *count;
             self.send = None;
             self.sent(count, result)?;
+        }
+        Ok(())
+    }
+
+    fn flush_send(&mut self, now: Instant) -> Result<(), Error> {
+        if self.send.is_some() {
+            return Ok(());
         }
         if self.packets.is_empty() {
             let limit = if self.udp.offload() {
@@ -602,6 +622,12 @@ impl Driver {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::winsock::{
+        quic::conn::tests::{ack_due, established, exhaust_application_key},
+        socket,
+    };
+    use std::net::{Ipv4Addr, UdpSocket};
+
     #[test]
     fn connected_datagrams_match_by_ip_and_port() {
         use std::net::{Ipv6Addr, SocketAddrV6};
@@ -609,5 +635,58 @@ mod tests {
         let peer = SocketAddrV6::new(ip, 443, 0, 4).into();
         assert!(same_peer(peer, SocketAddrV6::new(ip, 443, 1, 0).into()));
         assert!(!same_peer(peer, SocketAddrV6::new(ip, 444, 0, 4).into()));
+    }
+
+    fn test_session() -> Arc<Session> {
+        Arc::new(Session {
+            mailbox: Mutex::default(),
+            ready: Signal::default(),
+            alive: AtomicBool::new(true),
+            next: AtomicU64::new(0),
+            qos: Qos::Default,
+        })
+    }
+
+    fn setup(conn: Conn) -> (Arc<Session>, Driver, UdpSocket) {
+        socket::startup().unwrap();
+        let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let session = test_session();
+        let driver = Driver {
+            udp: Udp::connect(peer.local_addr().unwrap(), session.qos).unwrap(),
+            conn,
+            streams: Streams::default(),
+            recv: None,
+            send: None,
+            packets: VecDeque::new(),
+            wake: Waker::noop().clone(),
+            ready: false,
+            failed: false,
+        };
+        (session, driver, peer)
+    }
+
+    #[test]
+    fn a_pending_send_only_arms_idle_expiry() {
+        let (mut conn, _) = established();
+        let now = Instant::now();
+        ack_due(&mut conn, now);
+        let (_, mut driver, _peer) = setup(conn);
+        let idle = driver.conn.idle_deadline().unwrap();
+        assert_eq!(driver.deadline(), Some(now));
+        driver.send = Some((1, Arc::default()));
+        assert_eq!(driver.deadline(), Some(idle));
+    }
+
+    #[test]
+    fn terminal_send_settles_a_dial_before_publishing_readiness() {
+        let (mut conn, _) = established();
+        exhaust_application_key(&mut conn);
+        let (session, mut driver, _peer) = setup(conn);
+        driver.tick(&session);
+        assert!(matches!(
+            session.ready.poll(&mut Context::from_waker(Waker::noop())),
+            Poll::Ready(Err(_))
+        ));
+        assert!(!session.is_open());
     }
 }
