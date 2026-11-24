@@ -24,7 +24,7 @@ use windows_sys::Win32::Security::Credentials::SecHandle;
 use windows_sys::core::HRESULT;
 
 use super::super::quic::crypto::Suite;
-use super::{Trust, remote_cert, tls_error, verify_chain, wide};
+use super::{Trust, query, remote_cert, tls_error, verify_chain, wide};
 use crate::{Config, Error, Kind};
 
 /// QUIC transport parameters extension (RFC 9001 §8.2).
@@ -519,6 +519,18 @@ impl Tls {
         if s == SEC_E_OK {
             if self.peer_tp.is_none() {
                 return Err(Error::new(Kind::Tls, "QUIC missing transport parameters"));
+            }
+            if !self.complete {
+                let protocol: id::SecPkgContext_ApplicationProtocol =
+                    query(&self.ctx, id::SECPKG_ATTR_APPLICATION_PROTOCOL, "QUIC ALPN")
+                        .inspect_err(|_| self.alert = Some(120))?;
+                if protocol.ProtoNegoStatus != id::SecApplicationProtocolNegotiationStatus_Success
+                    || protocol.ProtocolIdSize != 2
+                    || &protocol.ProtocolId[..2] != b"h3"
+                {
+                    self.alert = Some(120); // no_application_protocol
+                    return Err(Error::new(Kind::Tls, "QUIC ALPN did not negotiate h3"));
+                }
             }
             self.complete = true;
             self.tp = None;
