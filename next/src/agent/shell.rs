@@ -225,8 +225,18 @@ impl Tail {
         if !output.is_empty() && !output.ends_with('\n') {
             output.push('\n');
         }
+        // The cap counts the bytes of the text as sent: invalid bytes render as three-byte
+        // replacement characters, and the status line has its place reserved.
+        let status = format!("{status}\n");
+        let status = &status[..status.floor_char_boundary(self.cap)];
+        let room = self.cap - status.len();
+        let mut truncated = truncated;
+        if output.len() > room {
+            let from = output.len() - room;
+            output.drain(..output.ceil_char_boundary(from));
+            truncated = true;
+        }
         output.push_str(status);
-        output.push('\n');
         ToolOutcome {
             output: output.into(),
             is_error,
@@ -263,20 +273,34 @@ mod tests {
 
     #[test]
     fn tail_preserves_invalid_bytes_for_lossy_decoding() {
-        let mut tail = Tail::new(4);
+        let mut tail = Tail::new(16);
         tail.push(&[b'x', 0x80, b'a', b'b', b'c']);
         let result = tail.finish("exit", false);
-        assert_eq!(result.output.as_str(), "�abc\nexit\n");
-        assert!(result.truncated);
+        assert_eq!(result.output.as_str(), "x\u{fffd}abc\nexit\n");
+        assert!(!result.truncated);
     }
 
     #[test]
     fn tail_discards_a_code_point_cut_across_chunks() {
-        let mut tail = Tail::new(4);
+        let mut tail = Tail::new(6);
         tail.push(&[b'x', 0xf0, 0x9f]);
         tail.push(&[0x98, 0x80, b'!', b'\n']);
-        let result = tail.finish("exit", false);
-        assert_eq!(result.output.as_str(), "!\nexit\n");
+        let result = tail.finish("x", false);
+        assert_eq!(result.output.as_str(), "!\nx\n");
         assert!(result.truncated);
+    }
+
+    #[test]
+    fn the_cap_counts_rendered_bytes_and_keeps_room_for_the_status() {
+        // Twelve invalid bytes render as 36 bytes; the whole text still fits the cap.
+        let mut tail = Tail::new(8);
+        tail.push(&[0x80; 12]);
+        let result = tail.finish("x", true);
+        assert!(result.output.len() <= 8, "{:?}", result.output);
+        assert_eq!(result.output.as_str(), "\u{fffd}\nx\n");
+        assert!(result.truncated && result.is_error);
+        // A status longer than the cap is itself cut, on a character boundary.
+        let result = Tail::new(3).finish("status \u{e9}", false);
+        assert_eq!(result.output.as_str(), "sta");
     }
 }

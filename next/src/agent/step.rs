@@ -159,6 +159,12 @@ impl Step {
                 self.signature = Some(signature);
                 Ok(Applied::Nothing)
             }
+            Delta::RedactedThinking(data) => {
+                self.flush_text();
+                self.flush_thinking();
+                self.content.push(Content::RedactedThinking(data));
+                Ok(Applied::Nothing)
+            }
             Delta::ToolCallStart { index, id, name } => {
                 start(&mut self.calls, index, id, name)?;
                 Ok(Applied::Nothing)
@@ -400,6 +406,33 @@ mod tests {
         assert_eq!(stopped.reason, StopReason::MaxTokens);
         assert_eq!(stopped.calls().count(), 0);
         assert_eq!(stopped.content, [Content::Text(text("so far"))]);
+    }
+
+    #[test]
+    fn a_redacted_block_keeps_its_place_between_the_others() {
+        let mut step = Step::default();
+        let stopped = run(
+            &mut step,
+            vec![
+                Delta::Thinking(text("a")),
+                Delta::ThinkingSignature(text("s")),
+                Delta::RedactedThinking(text("opaque")),
+                Delta::Text(text("t")),
+                stop(StopReason::EndTurn),
+            ],
+        )
+        .expect("stops");
+        assert_eq!(
+            stopped.content,
+            [
+                Content::Thinking {
+                    text: text("a"),
+                    signature: Some(text("s"))
+                },
+                Content::RedactedThinking(text("opaque")),
+                Content::Text(text("t")),
+            ]
+        );
     }
 
     #[test]

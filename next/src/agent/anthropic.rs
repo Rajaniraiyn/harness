@@ -152,6 +152,14 @@ fn write_block(w: &mut Writer, content: &Content) {
                 .str(signature.as_deref().unwrap_or_default())
                 .end();
         }
+        Content::RedactedThinking(data) => {
+            w.object()
+                .key("type")
+                .str("redacted_thinking")
+                .key("data")
+                .str(data)
+                .end();
+        }
         Content::ToolCall(call) => {
             w.object()
                 .key("type")
@@ -289,6 +297,10 @@ fn event(state: &mut State, data: &str, out: &mut VecDeque<Delta>) -> Result<(),
             match block.get("type").and_then(Value::str).as_deref() {
                 Some("text") => text(block, &["text"], Delta::Text, out),
                 Some("thinking") => text(block, &["thinking"], Delta::Thinking, out),
+                Some("redacted_thinking") => {
+                    let data = required(block, &["data"])?.into_owned();
+                    out.push_back(Delta::RedactedThinking(Text::from(data)));
+                }
                 Some("tool_use") => {
                     let index = index()?;
                     state.calls.push(index);
@@ -401,6 +413,27 @@ mod tests {
                     }
                 }
             ]
+        );
+    }
+
+    #[test]
+    fn redacted_thinking_is_kept_whole() {
+        let deltas = decode(&[
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"redacted_thinking","data":"EmwKAhgB"}}"#,
+            r#"{"type":"content_block_stop","index":0}"#,
+            r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"}}"#,
+            r#"{"type":"message_stop"}"#,
+        ])
+        .expect("decodes");
+        assert_eq!(
+            deltas[0],
+            Delta::RedactedThinking(Text::from_static("EmwKAhgB"))
+        );
+        assert_eq!(
+            decode(&[
+                r#"{"type":"content_block_start","index":0,"content_block":{"type":"redacted_thinking"}}"#
+            ]),
+            Err(Error::Decode("malformed event"))
         );
     }
 
@@ -544,6 +577,7 @@ mod tests {
                         text: Text::from_static("hm"),
                         signature: Some(Text::from_static("sig")),
                     },
+                    Content::RedactedThinking(Text::from_static("opaque")),
                     Content::Text(Text::default()),
                     Content::ToolCall(ToolCall {
                         id: CallId::new("t1"),
@@ -575,6 +609,7 @@ mod tests {
                 r#"{"model":"m","max_tokens":100,"stream":true,"system":"be brief","messages":["#,
                 r#"{"role":"user","content":[{"type":"text","text":"hi"}]},"#,
                 r#"{"role":"assistant","content":[{"type":"thinking","thinking":"hm","signature":"sig"},"#,
+                r#"{"type":"redacted_thinking","data":"opaque"},"#,
                 r#"{"type":"tool_use","id":"t1","name":"get","input":{"a": 1}}]},"#,
                 r#"{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"boom","is_error":true}]}],"#,
                 r#""tools":[{"name":"get","description":"Gets \"it\"","input_schema":{"type":"object"}}]}"#,

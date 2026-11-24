@@ -308,6 +308,11 @@ impl<'a> Value<'a> {
         Some(unescape(inner))
     }
 
+    /// This value unless it is `null`.
+    pub(crate) fn non_null(self) -> Option<Self> {
+        (self.0 != "null").then_some(self)
+    }
+
     /// A non-negative integer value.
     pub(crate) fn uint(self) -> Option<u64> {
         self.0.parse().ok()
@@ -680,6 +685,8 @@ mod tests {
             Some("é😀\n")
         );
         assert!(v.get("missing").is_none());
+        assert!(Value::parse("null").and_then(Value::non_null).is_none());
+        assert!(v.get("n").and_then(Value::non_null).is_some());
         assert!(v.at(&["n", "x"]).is_none());
         assert!(v.get("n").and_then(Value::str).is_none());
         assert!(v.get("a").and_then(Value::uint).is_none());

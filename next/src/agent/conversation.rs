@@ -53,6 +53,8 @@ pub enum Content {
         #[cfg_attr(feature = "serde", serde(with = "crate::agent::wire::opt_text"))]
         signature: Option<Text>,
     },
+    /// Reasoning the provider withheld, as the opaque block it must get back unchanged.
+    RedactedThinking(#[cfg_attr(feature = "serde", serde(with = "crate::agent::wire::text"))] Text),
     /// A tool the model wants run.
     ToolCall(ToolCall),
     /// The outcome of a tool call.

@@ -16,6 +16,8 @@ pub enum Delta {
     Thinking(Text),
     /// The signature that authenticates the preceding thinking.
     ThinkingSignature(Text),
+    /// An opaque block of withheld reasoning, complete in this one delta.
+    RedactedThinking(Text),
     /// A tool call begins: its position in this step, its id and the tool's name.
     ToolCallStart {
         /// Position of the call within the step.

@@ -59,7 +59,14 @@ impl Endpoint {
         headers: &'static [(&'static str, &'static str)],
         login: Option<(Credentials, &'static str, &'static str)>,
     ) -> Self {
-        let url = format!("{}/{tail}", base.to_string().trim_end_matches('/'));
+        // The call goes on the path; a query on the base (a gateway's tenant, say) stays a query.
+        let base = base.to_string();
+        let (path, query) = base.split_once('?').unzip();
+        let mut url = format!("{}/{tail}", path.unwrap_or(&base).trim_end_matches('/'));
+        if let Some(query) = query {
+            url.push('?');
+            url.push_str(query);
+        }
         Self {
             client,
             url: url.parse::<Url>().map_err(Error::from),
@@ -104,6 +111,7 @@ impl Endpoint {
         let client = self.client.clone();
         Box::pin(Deltas {
             phase: Phase::Open(Box::pin(open(client, request, lookup))),
+            secret: None,
             queue: VecDeque::new(),
             decoder,
         })
@@ -136,11 +144,14 @@ async fn open(
     client: Client,
     request: Result<Request, Error>,
     lookup: Option<(Login, CredentialRequest)>,
-) -> Result<Events, Error> {
+) -> Result<(Events, Option<Secret>), Error> {
     let mut request = request?;
+    let mut secret = None;
     if let Some((login, credential)) = lookup {
-        let secret = login.credentials.lookup(credential).await?;
-        login.sign(&mut request.headers, &secret)?;
+        let looked_up = login.credentials.lookup(credential).await?;
+        login.sign(&mut request.headers, &looked_up)?;
+        // Kept (zeroized on drop) to scrub it from whatever the server says back.
+        secret = Some(looked_up);
     }
     let mut response = client.send(request).await?;
     if !response.status.is_success() {
@@ -150,14 +161,26 @@ async fn open(
         {
             // A failed read ends the message early; the status already says what failed.
             let Ok(chunk) = chunk else { break };
-            body.extend_from_slice(&chunk);
+            let room = ERROR_BODY - body.len();
+            body.extend_from_slice(&chunk[..chunk.len().min(room)]);
         }
+        let text = String::from_utf8_lossy(&body);
         return Err(api_error(
             Some(response.status),
-            &String::from_utf8_lossy(&body),
+            &scrub(&text, secret.as_ref()),
         ));
     }
-    Ok(sse::events(response)?)
+    Ok((sse::events(response)?, secret))
+}
+
+/// `text` with the credential in it, if the server echoed it, replaced.
+fn scrub<'a>(text: &'a str, secret: Option<&Secret>) -> Cow<'a, str> {
+    match secret.map(Secret::expose) {
+        Some(key) if !key.is_empty() && text.contains(key) => {
+            Cow::Owned(text.replace(key, "<redacted>"))
+        }
+        _ => Cow::Borrowed(text),
+    }
 }
 
 impl Login {
@@ -186,8 +209,11 @@ pub(super) struct Decoder<S> {
     pub(super) end: fn(&mut S, &mut VecDeque<Delta>),
 }
 
+/// How many events past the stop are read when they are already there.
+const DRAIN: usize = 4;
+
 enum Phase {
-    Open(BoxFuture<'static, Result<Events, Error>>),
+    Open(BoxFuture<'static, Result<(Events, Option<Secret>), Error>>),
     Read(Events),
     Done,
 }
@@ -195,6 +221,8 @@ enum Phase {
 /// The deltas of one response: opens the request, then decodes its events.
 struct Deltas<S> {
     phase: Phase,
+    /// The credential the request carried, kept to scrub it from the events.
+    secret: Option<Secret>,
     queue: VecDeque<Delta>,
     decoder: Decoder<S>,
 }
@@ -207,25 +235,41 @@ impl<S: Unpin> Stream for Deltas<S> {
         loop {
             if let Some(delta) = this.queue.pop_front() {
                 if matches!(delta, Delta::Stop { .. }) {
-                    // Dropping the events cancels what is left of the transfer.
+                    if let Phase::Read(events) = &mut this.phase {
+                        // The end of the body is usually in already: reading it lets an h1
+                        // connection go back to the pool. Never wait for it; dropping the
+                        // events cancels what is left of the transfer.
+                        for _ in 0..DRAIN {
+                            if !matches!(
+                                Pin::new(&mut *events).poll_next(cx),
+                                Poll::Ready(Some(Ok(_)))
+                            ) {
+                                break;
+                            }
+                        }
+                    }
                     this.phase = Phase::Done;
+                    this.secret = None;
                 }
                 return Poll::Ready(Some(Ok(delta)));
             }
             let step = match &mut this.phase {
                 Phase::Open(open) => match open.as_mut().poll(cx) {
                     Poll::Pending => return Poll::Pending,
-                    Poll::Ready(Ok(events)) => {
+                    Poll::Ready(Ok((events, secret))) => {
                         this.phase = Phase::Read(events);
+                        this.secret = secret;
                         continue;
                     }
                     Poll::Ready(Err(e)) => Err(e),
                 },
                 Phase::Read(events) => match Pin::new(events).poll_next(cx) {
                     Poll::Pending => return Poll::Pending,
-                    Poll::Ready(Some(Ok(event))) => {
-                        (this.decoder.event)(&mut this.decoder.state, &event.data, &mut this.queue)
-                    }
+                    Poll::Ready(Some(Ok(event))) => (this.decoder.event)(
+                        &mut this.decoder.state,
+                        &scrub(&event.data, this.secret.as_ref()),
+                        &mut this.queue,
+                    ),
                     Poll::Ready(Some(Err(e))) => Err(e.into()),
                     Poll::Ready(None) => {
                         (this.decoder.end)(&mut this.decoder.state, &mut this.queue);
@@ -237,6 +281,7 @@ impl<S: Unpin> Stream for Deltas<S> {
             };
             if let Err(e) = step {
                 this.phase = Phase::Done;
+                this.secret = None;
                 this.queue.clear();
                 return Poll::Ready(Some(Err(e)));
             }
@@ -267,7 +312,7 @@ const ERROR_TYPES: [(&str, u16, ApiKind); 8] = [
 /// status is then the one its `type` goes with (500 for an unknown type).
 pub(super) fn api_error(status: Option<Status>, body: &str) -> Error {
     let json = Value::parse(body);
-    let error = json.and_then(|v| v.get("error"));
+    let error = json.and_then(|v| v.get("error")).and_then(Value::non_null);
     let detail = |key: &str| {
         error
             .and_then(|e| e.get(key))
@@ -469,6 +514,7 @@ mod tests {
         );
         assert_eq!(api(400, r#"{"error":"bad model"}"#).2, "bad model");
         assert_eq!(api(400, r#"{"message":"flat"}"#).2, "flat");
+        assert_eq!(api(400, r#"{"error":null,"message":"beside"}"#).2, "beside");
         assert_eq!(
             api(502, "<html>bad gateway</html>").2,
             "<html>bad gateway</html>"
