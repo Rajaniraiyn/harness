@@ -308,6 +308,11 @@ impl<'a> Value<'a> {
         Some(unescape(inner))
     }
 
+    /// This value unless it is `null`.
+    pub(crate) fn non_null(self) -> Option<Self> {
+        (self.0 != "null").then_some(self)
+    }
+
     /// A non-negative integer value.
     pub(crate) fn uint(self) -> Option<u64> {
         self.0.parse().ok()

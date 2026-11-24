@@ -318,7 +318,7 @@ fn event(state: &mut State, data: &str, out: &mut VecDeque<Delta>) -> Result<(),
         return Ok(());
     }
     let json = Value::parse(data).ok_or(Error::Decode("invalid json in chunk"))?;
-    if json.get("error").is_some() {
+    if json.get("error").and_then(Value::non_null).is_some() {
         return Err(http::api_error(None, data));
     }
     if let Some(choice) = json.get("choices").and_then(|c| c.items().next()) {
@@ -559,6 +559,16 @@ mod tests {
         ] {
             assert_eq!(stop_reason(reason), want);
         }
+    }
+
+    #[test]
+    fn a_null_error_member_is_no_error() {
+        let deltas = decode(&[
+            r#"{"error":null,"choices":[{"delta":{"content":"hi"},"finish_reason":null}]}"#,
+            r#"{"error":null,"choices":[{"delta":{},"finish_reason":"stop"}]}"#,
+        ])
+        .expect("decodes");
+        assert_eq!(deltas.len(), 2, "{deltas:?}");
     }
 
     #[test]

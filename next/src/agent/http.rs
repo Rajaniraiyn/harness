@@ -267,7 +267,9 @@ const ERROR_TYPES: [(&str, u16, ApiKind); 8] = [
 /// status is then the one its `type` goes with (500 for an unknown type).
 pub(super) fn api_error(status: Option<Status>, body: &str) -> Error {
     let json = Value::parse(body);
-    let error = json.and_then(|v| v.get("error"));
+    let error = json
+        .and_then(|v| v.get("error"))
+        .and_then(Value::non_null);
     let detail = |key: &str| {
         error
             .and_then(|e| e.get(key))
@@ -469,6 +471,7 @@ mod tests {
         );
         assert_eq!(api(400, r#"{"error":"bad model"}"#).2, "bad model");
         assert_eq!(api(400, r#"{"message":"flat"}"#).2, "flat");
+        assert_eq!(api(400, r#"{"error":null,"message":"beside"}"#).2, "beside");
         assert_eq!(
             api(502, "<html>bad gateway</html>").2,
             "<html>bad gateway</html>"
