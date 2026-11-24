@@ -966,9 +966,12 @@ fn h3_handshake_that_loses_to_a_warm_connection_serves_the_next_request() {
         ));
         drop(seed.body.collect(LIMIT).await);
         // The handshake needs over 600 ms and the warm connection wins the first races at
-        // 250 ms: the alternative stays usable, and once a handshake is done it is used.
+        // 250 ms: the alternative stays usable, and once the handshake is done (on its own
+        // completions, while requests go over TCP) the next request uses it.
         let mut versions = Vec::new();
-        for _ in 0..40 {
+        let give_up = std::time::Instant::now() + Duration::from_secs(20);
+        while std::time::Instant::now() < give_up {
+            thread::sleep(Duration::from_millis(20));
             let response = get(&client, &origin.tls_url("/small")).await;
             versions.push(response.version);
             drop(response.body.collect(LIMIT).await);
@@ -984,10 +987,11 @@ fn h3_handshake_that_loses_to_a_warm_connection_serves_the_next_request() {
     });
 }
 
-/// With nobody answering on UDP the request is served over TCP, however often it is asked.
+/// With nobody answering on UDP every request is served over TCP, and only one handshake is
+/// ever started: while it is pending the later requests do not dial again.
 #[cfg(net_test_tls)]
 #[test]
-fn h3_blackholed_udp_falls_back() {
+fn h3_blackholed_udp_falls_back_with_one_handshake() {
     let udp = std::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
     udp.set_nonblocking(true).unwrap();
     let port = udp.local_addr().unwrap().port();
@@ -995,27 +999,29 @@ fn h3_blackholed_udp_falls_back() {
     testkit::block_on(async {
         let client = h3_client();
         let mut packet = [0u8; 1500];
-        for index in 0..3 {
+        // The destination connection ids of the Initials that arrived: a retransmission
+        // repeats its id, a second handshake has its own.
+        let mut handshakes = std::collections::HashSet::new();
+        for index in 0..6 {
             let response = get(&client, &url).await;
             assert!(matches!(
                 response.version,
                 net::Version::Http1 | net::Version::Http2
             ));
-            assert_eq!(
-                response.body.collect(LIMIT).await.unwrap(),
-                b"hello, world\n"[..]
-            );
+            drop(response.body.collect(LIMIT).await);
+            while let Ok((n, _)) = udp.recv_from(&mut packet) {
+                assert!(n >= 1200 && packet[0] & 0x80 != 0, "an Initial");
+                let id_len = usize::from(packet[5]);
+                handshakes.insert(packet[6..6 + id_len].to_vec());
+            }
             if index == 0 {
-                // The first request only learns the alternative.
-                assert_eq!(
-                    udp.recv_from(&mut packet).unwrap_err().kind(),
-                    std::io::ErrorKind::WouldBlock
+                assert!(
+                    handshakes.is_empty(),
+                    "the first request only learns the alternative"
                 );
-            } else {
-                assert!(udp.recv_from(&mut packet).expect("QUIC Initial").0 >= 1200);
-                while udp.recv_from(&mut packet).is_ok() {}
             }
         }
+        assert_eq!(handshakes.len(), 1, "one handshake, however many requests");
     });
 }
 

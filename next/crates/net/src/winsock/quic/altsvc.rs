@@ -36,6 +36,8 @@ struct Entry {
     alt: Alternative,
     retry_at: Option<Instant>,
     session: Option<Arc<Session>>,
+    /// A handshake for the endpoint is under way (in a race, or finishing on its own).
+    dialing: bool,
 }
 
 impl Entry {
@@ -80,6 +82,7 @@ impl Cache {
             .iter_mut()
             .find(|entry| entry.matches(origin) && entry.alt.same_endpoint(alt))?;
         entry.retry_at = None;
+        entry.dialing = false;
         entry.session.replace(Arc::clone(session))
     }
 
@@ -90,6 +93,31 @@ impl Cache {
             .find(|entry| entry.matches(origin) && entry.alt.same_endpoint(alt))
         {
             entry.retry_at = Some(now + BROKEN);
+            entry.dialing = false;
+        }
+    }
+
+    /// Takes the right to dial `alt`: `false` when a handshake for it is already pending (its
+    /// outcome decides, [`park`](Self::park) or [`broken`](Self::broken)).
+    pub(in super::super) fn claim(&mut self, origin: &Url, alt: &Alternative) -> bool {
+        let Some(entry) = self
+            .0
+            .iter_mut()
+            .find(|entry| entry.matches(origin) && entry.alt.same_endpoint(alt))
+        else {
+            return false;
+        };
+        !std::mem::replace(&mut entry.dialing, true)
+    }
+
+    /// Gives up a claim whose dial ended with no outcome (the request was dropped).
+    pub(in super::super) fn release(&mut self, origin: &Url, alt: &Alternative) {
+        if let Some(entry) = self
+            .0
+            .iter_mut()
+            .find(|entry| entry.matches(origin) && entry.alt.same_endpoint(alt))
+        {
+            entry.dialing = false;
         }
     }
 
@@ -130,6 +158,7 @@ impl Cache {
                 None
             } else {
                 entry.retry_at = None;
+                entry.dialing = false;
                 entry.session.take()
             };
             entry.alt = alt;
@@ -151,6 +180,7 @@ impl Cache {
             alt,
             retry_at: None,
             session: None,
+            dialing: false,
         });
         evicted
     }
@@ -228,6 +258,23 @@ mod tests {
         assert_eq!(cache.get(&origin, now + BROKEN / 2), None);
         assert_eq!(cache.get(&origin, now + BROKEN), Some(alt));
         assert_eq!(cache.get(&origin, now + Duration::from_secs(600)), None);
+    }
+
+    #[test]
+    fn one_handshake_at_a_time_per_endpoint() {
+        let origin = Url::try_from("https://example.test/").unwrap();
+        let mut headers = Headers::new();
+        headers.append("alt-svc", "h3=\":443\"; ma=600").unwrap();
+        let mut cache = Cache::default();
+        let now = Instant::now();
+        let _ = cache.observe(&origin, &headers, now);
+        let alt = cache.get(&origin, now).expect("advertised");
+        assert!(cache.claim(&origin, &alt));
+        assert!(!cache.claim(&origin, &alt), "pending: no second dial");
+        cache.broken(&origin, &alt, now);
+        assert!(cache.claim(&origin, &alt), "an outcome frees the claim");
+        cache.release(&origin, &alt);
+        assert!(cache.claim(&origin, &alt), "so does giving it up");
     }
 
     #[test]
