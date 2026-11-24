@@ -292,9 +292,11 @@ pub(super) async fn request(
             {
                 let head = head?;
                 // A refusal ends the upload. Anything else may be a server that answers on
-                // the request head and then reads the body: the upload runs to its end.
-                if head.status.get() >= 300 || matches!(upload, Upload::Done) {
-                    return Poll::Ready(Ok((head, matches!(upload, Upload::Done))));
+                // the request head and then reads the body: the upload runs to its end. A
+                // finished upload still waits for the send's completion: until it is reaped
+                // the wire is not clean, and the connection could not be reused.
+                if head.status.get() >= 300 && !matches!(upload, Upload::Done) {
+                    return Poll::Ready(Ok((head, false)));
                 }
                 early = Some(head);
             }

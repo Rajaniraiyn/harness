@@ -13,7 +13,11 @@ use std::{
     net::{Shutdown, TcpListener},
     num::NonZeroUsize,
     pin::Pin,
-    sync::mpsc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    },
     thread,
     time::Duration,
 };
@@ -64,6 +68,54 @@ fn plain_http_reuses_an_idle_socket() {
     assert_eq!(
         seen[0].conn, seen[1].conn,
         "the second request used the idle socket"
+    );
+}
+
+/// A loopback origin that answers exactly once per complete request head (however the head is
+/// split across reads) and counts the connections it accepted.
+fn counting_origin() -> (std::net::SocketAddr, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&accepted);
+    thread::spawn(move || {
+        for mut socket in listener.incoming().flatten() {
+            count.fetch_add(1, Ordering::SeqCst);
+            thread::spawn(move || {
+                let (mut pending, mut buf) = (Vec::new(), [0u8; 4096]);
+                while let Ok(n @ 1..) = socket.read(&mut buf) {
+                    pending.extend_from_slice(&buf[..n]);
+                    while let Some(end) = pending.windows(4).position(|w| w == b"\r\n\r\n") {
+                        pending.drain(..end + 4);
+                        let reply = b"HTTP/1.1 200 OK\r\nContent-Length: 13\r\n\r\nhello, world\n";
+                        if socket.write_all(reply).is_err() {
+                            return;
+                        }
+                    }
+                }
+            });
+        }
+    });
+    (addr, accepted)
+}
+
+#[test]
+fn sequential_requests_share_one_connection() {
+    let (addr, accepted) = counting_origin();
+    testkit::block_on(async {
+        let client = client();
+        for _ in 0..20 {
+            let response = get(&client, &format!("http://{addr}/")).await;
+            assert_eq!(
+                response.body.collect(LIMIT).await.unwrap(),
+                b"hello, world\n"[..]
+            );
+        }
+    });
+    assert_eq!(
+        accepted.load(Ordering::SeqCst),
+        1,
+        "one connection for 20 sequential GETs"
     );
 }
 
