@@ -129,8 +129,8 @@ pub enum TurnEvent {
     Thinking(Text),
     /// A tool call awaits [`Turn::decide`]; the turn stalls until every such call is decided.
     Approve(ToolCall),
-    /// An approved (or approval-free) tool call started running.
-    ToolStarted(CallId),
+    /// An approved (or approval-free) tool call started running: the call as the model made it.
+    ToolStarted(ToolCall),
     /// A chunk of live output from a running tool call.
     ToolOutput(CallId, Bytes),
     /// A tool call finished; this is the result the model will see.

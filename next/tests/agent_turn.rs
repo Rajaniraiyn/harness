@@ -228,6 +228,14 @@ fn id(s: &'static str) -> CallId {
     CallId::new(s)
 }
 
+fn call(call: &'static str, tool: &'static str, input: &'static str) -> ToolCall {
+    ToolCall {
+        id: id(call),
+        name: text(tool),
+        input: RawJson::from_static(input),
+    }
+}
+
 fn stop(reason: StopReason) -> Delta {
     Delta::Stop {
         reason,
@@ -329,7 +337,7 @@ fn a_tool_round_trip() {
         [
             TurnEvent::Text(text("looking")),
             TurnEvent::Usage(Usage::default()),
-            TurnEvent::ToolStarted(id("c1")),
+            TurnEvent::ToolStarted(call("c1", "probe", "{\"q\":1}")),
             TurnEvent::ToolOutput(id("c1"), Bytes::from_static(b"a")),
             TurnEvent::ToolOutput(id("c1"), Bytes::from_static(b"b")),
             TurnEvent::ToolDone(result("c1", "out:{\"q\":1}", false)),
@@ -394,8 +402,8 @@ fn parallel_calls_interleave_and_commit_in_provider_order() {
         })
         .collect();
     // Both started at once; then the calls take turns.
-    assert_eq!(tools[0], &TurnEvent::ToolStarted(id("c1")));
-    assert_eq!(tools[1], &TurnEvent::ToolStarted(id("c2")));
+    assert_eq!(tools[0], &TurnEvent::ToolStarted(call("c1", "slow", "1")));
+    assert_eq!(tools[1], &TurnEvent::ToolStarted(call("c2", "fast", "2")));
     let who: Vec<&str> = tools[2..]
         .iter()
         .map(|e| match e {
@@ -460,17 +468,12 @@ fn approval_is_per_call() {
 
     // The safe call runs at once; each dangerous call asks, in provider order.
     let first = pump(&mut turn).unwrap();
-    let call = |call: &'static str, tool: &'static str, input: &'static str| ToolCall {
-        id: id(call),
-        name: text(tool),
-        input: RawJson::from_static(input),
-    };
     assert_eq!(
         first,
         [
             TurnEvent::Usage(Usage::default()),
             TurnEvent::Approve(call("c1", "danger", "1")),
-            TurnEvent::ToolStarted(id("c2")),
+            TurnEvent::ToolStarted(call("c2", "safe", "2")),
             TurnEvent::Approve(call("c3", "danger", "3")),
             TurnEvent::ToolOutput(id("c2"), Bytes::from_static(b"x")),
             TurnEvent::ToolDone(result("c2", "ok:2", false)),
@@ -500,7 +503,7 @@ fn approval_is_per_call() {
     assert_eq!(
         rest,
         [
-            TurnEvent::ToolStarted(id("c1")),
+            TurnEvent::ToolStarted(call("c1", "danger", "1")),
             TurnEvent::ToolDone(result("c3", "denied by the user", true)),
             TurnEvent::ToolDone(result("c1", "ran:1", false)),
             TurnEvent::Text(text("fin")),

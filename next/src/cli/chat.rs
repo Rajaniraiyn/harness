@@ -22,7 +22,8 @@ use harness::agent::{Credentials, anthropic::Anthropic};
 use harness::{
     Stream,
     agent::{
-        Agent, Conversation, Decision, Message, StopReason, ToolCall, Turn, TurnEvent, echo::Echo,
+        Agent, CallId, Conversation, Decision, Message, StopReason, ToolCall, Turn, TurnEvent,
+        echo::Echo,
     },
     net::{Client, Config, Url},
 };
@@ -178,6 +179,8 @@ pub(crate) struct Chat {
     queue: VecDeque<String>,
     /// Tool calls the user has yet to answer (interactive only), oldest first.
     approvals: VecDeque<ToolCall>,
+    /// Calls the running turn showed already, when they asked for approval.
+    shown: Vec<CallId>,
     /// Whether the user is asked before a tool runs.
     mode: Mode,
     /// The kind of the unterminated line on the output, if any.
@@ -205,6 +208,7 @@ impl Chat {
             turn: None,
             queue: VecDeque::new(),
             approvals: VecDeque::new(),
+            shown: Vec::new(),
             mode,
             open: None,
             carry: Vec::new(),
@@ -290,6 +294,7 @@ impl Chat {
         sink.start(&prompt);
         self.stop = None;
         self.failed = false;
+        self.shown.clear();
         match self.session.agent() {
             Ok(agent) => {
                 let conversation = self.conversation.take().unwrap_or_default();
@@ -315,6 +320,7 @@ impl Chat {
                     Kind::Dim,
                     &format!("{} {}\n", call.name, shown(call.input.as_str())),
                 )?;
+                self.shown.push(call.id.clone());
                 if self.mode == Mode::Ask {
                     self.approvals.push_back(call);
                     Ok(())
@@ -322,6 +328,11 @@ impl Chat {
                     self.deny_unasked(sink, &call)
                 }
             }
+            TurnEvent::ToolStarted(call) if !self.shown.contains(&call.id) => self.put(
+                sink,
+                Kind::Dim,
+                &format!("{} {}\n", call.name, brief(&shown(call.input.as_str()))),
+            ),
             TurnEvent::ToolOutput(_, bytes) => self.tool_output(sink, &bytes),
             TurnEvent::ToolDone(result) if result.is_error => {
                 self.put(sink, Kind::Dim, "(the tool failed)\n")

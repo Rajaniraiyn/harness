@@ -222,7 +222,7 @@ impl Call {
         let Some(tool) = &self.tool else { return };
         let stream = tool.call(self.request.input.clone(), cx.clone());
         self.slot = Slot::Running(stream);
-        queue.push_back(TurnEvent::ToolStarted(self.request.id.clone()));
+        queue.push_back(TurnEvent::ToolStarted(self.request.clone()));
     }
 
     /// Records the call's result and announces it.

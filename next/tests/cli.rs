@@ -603,9 +603,11 @@ mod loopback {
             "found it\n",
             "only the answer is on stdout"
         );
-        // Calls that need no approval are not shown at all: `TurnEvent::ToolStarted` carries only
-        // the id, and the files tools stream no output (reported, not changed here).
-        assert!(out.stderr.is_empty(), "{}", text(&out.stderr));
+        // Calls that need no approval are shown when they start; the files tools stream no output.
+        assert_eq!(
+            text(&out.stderr),
+            "list_dir {\"path\":\".\"}\nread_file {\"path\":\"needle.txt\"}\n"
+        );
 
         let requests = model.requests();
         let second = requests[1].messages();
