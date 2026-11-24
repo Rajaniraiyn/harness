@@ -1,0 +1,21 @@
+[package]
+name = "bench-reqwest-h3"
+build = "../build.rs"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+# reqwest HTTP/3 remains isolated from the regular reqwest baseline.
+[workspace]
+
+[dependencies]
+bench = { path = "..", default-features = false }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "http3", "stream"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
