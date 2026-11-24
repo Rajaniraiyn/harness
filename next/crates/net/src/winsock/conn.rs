@@ -87,6 +87,23 @@ impl Wire {
         self.socket.recv(0, wake)
     }
 
+    /// The socket's cancellation: what a transfer that owns the wire hands to its control.
+    pub(super) fn abort_handle(&self) -> Abort {
+        self.socket.abort_handle()
+    }
+
+    /// Bytes queued for the socket and not yet sent.
+    pub(super) fn backlog(&self) -> usize {
+        self.output.len()
+    }
+
+    /// Whether the handshake negotiated HTTP/2.
+    pub(super) fn is_h2(&self) -> bool {
+        self.tls
+            .as_ref()
+            .is_some_and(|tls| tls.alpn() == Some(b"h2"))
+    }
+
     pub(super) fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Error>> {
         loop {
             if let Some(slot) = &self.pending_tx {
@@ -198,9 +215,10 @@ impl Wire {
         credential: &Arc<Credential>,
         host: &str,
         qos: Qos,
+        alpn: &[&[u8]],
     ) -> Result<(), Error> {
         let mut flight = Vec::new();
-        let tls = Tls::connect(credential, host, &[b"http/1.1"], &mut flight)?;
+        let tls = Tls::connect(credential, host, alpn, &mut flight)?;
         self.tls = Some(tls);
         self.output = flight.into();
         self.flush().await?;
@@ -223,7 +241,7 @@ impl Wire {
         let Some(tls) = &self.tls else {
             return Err(Error::new(Kind::Tls, "missing TLS context"));
         };
-        if tls.alpn().is_some_and(|alpn| alpn != b"http/1.1") {
+        if tls.alpn().is_some_and(|chosen| !alpn.contains(&chosen)) {
             return Err(Error::new(Kind::Protocol, "unexpected ALPN"));
         }
         let verifier = tls.verifier(host)?;
@@ -292,9 +310,11 @@ pub(super) async fn request(
             {
                 let head = head?;
                 // A refusal ends the upload. Anything else may be a server that answers on
-                // the request head and then reads the body: the upload runs to its end.
-                if head.status.get() >= 300 || matches!(upload, Upload::Done) {
-                    return Poll::Ready(Ok((head, matches!(upload, Upload::Done))));
+                // the request head and then reads the body: the upload runs to its end. A
+                // finished upload still waits for the send's completion: until it is reaped
+                // the wire is not clean, and the connection could not be reused.
+                if head.status.get() >= 300 && !matches!(upload, Upload::Done) {
+                    return Poll::Ready(Ok((head, false)));
                 }
                 early = Some(head);
             }

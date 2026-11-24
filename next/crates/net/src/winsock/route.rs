@@ -6,10 +6,12 @@ use super::{
     conn::{Wire, authority},
     dial,
     h1::{self, Decoder, Framing, ResponseHead, Step},
-    pool::Key,
+    h2,
+    pool::{Key, Lookup},
 };
 use crate::{Autologon, Error, Headers, Kind, Method, Proxy, Url};
 use bytes::Buf;
+use std::future::poll_fn;
 
 pub(super) async fn select(state: &State, origin: &Url) -> Result<Vec<Option<Url>>, Error> {
     Ok(match &state.config.proxy {
@@ -31,6 +33,22 @@ pub(super) struct Route {
     pub(super) proxy: Option<Url>,
 }
 
+/// What a route leads to: a socket for one HTTP/1.1 exchange, or a shared HTTP/2 connection.
+pub(super) enum Opened {
+    H1(Box<Route>),
+    H2 { conn: h2::Conn, key: Key },
+}
+
+impl Opened {
+    /// The HTTP/1.1 route, for a caller that offered nothing else.
+    pub(super) fn into_h1(self) -> Result<Route, Error> {
+        match self {
+            Self::H1(route) => Ok(*route),
+            Self::H2 { .. } => Err(Error::new(Kind::Protocol, "unexpected ALPN")),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum Mode {
     Request,
@@ -44,28 +62,54 @@ pub(super) async fn open(
     hops: &[Option<Url>],
     mode: Mode,
     proxy_auth: Option<&str>,
-) -> Result<Route, Error> {
+) -> Result<Opened, Error> {
     let mut error = Error::new(Kind::Connect, "no usable proxy route");
     for proxy in hops {
         let key = Key::new(origin, proxy.clone());
+        // An HTTPS origin may speak HTTP/2: one connection serves every request to it, and the
+        // first dial settles what the origin speaks while the others wait for it.
+        let claim = if origin.scheme_is_https() && !matches!(mode, Mode::WebSocket) {
+            match poll_fn(|cx| state.pool.poll_h2(&key, mode, cx)).await {
+                Lookup::Conn(conn) => return Ok(Opened::H2 { conn, key }),
+                Lookup::Dial(claim) => Some(claim),
+                Lookup::H1 => None,
+            }
+        } else {
+            None
+        };
         if matches!(mode, Mode::Request)
             && let Some(wire) = state.pool.take(&key)
         {
-            return Ok(Route {
+            return Ok(Opened::H1(Box::new(Route {
                 wire,
                 key,
                 reused: true,
                 proxy: proxy.clone(),
-            });
+            })));
         }
-        match fresh(state, origin, proxy.as_ref(), mode, proxy_auth).await {
+        let alpn: &[&[u8]] = if claim.is_some() {
+            &[b"h2", b"http/1.1"]
+        } else {
+            &[b"http/1.1"]
+        };
+        match fresh(state, origin, proxy.as_ref(), mode, proxy_auth, alpn).await {
+            Ok(wire) if wire.is_h2() => {
+                let conn = h2::Conn::start(wire);
+                if let Some(claim) = claim {
+                    claim.ready(&conn);
+                }
+                return Ok(Opened::H2 { conn, key });
+            }
             Ok(wire) => {
-                return Ok(Route {
+                if let Some(claim) = claim {
+                    claim.h1();
+                }
+                return Ok(Opened::H1(Box::new(Route {
                     wire,
                     key,
                     reused: false,
                     proxy: proxy.clone(),
-                });
+                })));
             }
             Err(e) => error = e,
         }
@@ -79,6 +123,7 @@ async fn fresh(
     proxy: Option<&Url>,
     mode: Mode,
     proxy_auth: Option<&str>,
+    alpn: &[&[u8]],
 ) -> Result<Wire, Error> {
     let peer = proxy.unwrap_or(origin);
     if proxy.is_some_and(Url::scheme_is_https) {
@@ -93,7 +138,7 @@ async fn fresh(
         }
     }
     if origin.scheme_is_https() {
-        wire.handshake(state.credential()?, origin.host(), state.config.qos)
+        wire.handshake(state.credential()?, origin.host(), state.config.qos, alpn)
             .await?;
     }
     Ok(wire)

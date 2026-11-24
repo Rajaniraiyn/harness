@@ -36,6 +36,7 @@ pub(super) async fn upgrade(state: &State, mut req: Request) -> Result<WebSocket
         proxy_header.as_deref(),
     )
     .await?
+    .into_h1()?
     .wire;
     let mut output = Vec::new();
     h1::encode_head(

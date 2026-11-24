@@ -164,7 +164,7 @@ impl Headers {
     }
 
     /// Like [`iter`](Self::iter), with whether each value is marked sensitive.
-    #[cfg(feature = "http")]
+    #[cfg(any(feature = "http", feature = "winsock"))]
     pub(crate) fn fields(&self) -> impl Iterator<Item = (&str, &str, bool)> {
         (self.entries.iter()).map(|e| (&*e.name, &*e.value, e.sensitive))
     }
@@ -210,7 +210,7 @@ impl Headers {
 /// The header names that carry credentials, as every stack sends them: the HTTP ones and the
 /// API-key names model providers use (`x-api-key`: Anthropic, `api-key`: Azure,
 /// `x-goog-api-key`: Google).
-const CREDENTIALS: [&str; 6] = [
+pub(crate) const CREDENTIALS: [&str; 6] = [
     "authorization",
     "cookie",
     "proxy-authorization",
