@@ -1,13 +1,13 @@
-//! HTTP/1.1 idle socket ownership.
+//! Connection ownership: idle HTTP/1.1 sockets, and the one HTTP/2 connection per origin.
 
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex, Weak},
-    task::{Wake, Waker},
+    task::{Context, Poll, Wake, Waker},
     time::{Duration, Instant},
 };
 
-use super::{conn::Wire, lock, socket::ResultSlot};
+use super::{conn::Wire, h2, lock, route::Mode, socket::ResultSlot};
 use crate::Url;
 
 const MAX_IDLE_PER_ORIGIN: usize = 4;
@@ -46,9 +46,107 @@ impl Idle {
 }
 
 #[derive(Default)]
-pub(super) struct Pool(Mutex<HashMap<Key, Vec<Idle>>>);
+pub(super) struct Pool(Mutex<HashMap<Key, Vec<Idle>>>, Mutex<HashMap<Key, Slot>>);
+
+/// What is known of an origin's HTTP/2.
+enum Slot {
+    /// A connection (maybe dead by now: checked on lookup).
+    Ready(h2::Conn),
+    /// A dial that offered HTTP/2 is under way: requests wait for what it negotiates.
+    Connecting(Vec<Waker>),
+    /// The origin chose (or demanded) HTTP/1.1: it is not offered HTTP/2 again.
+    H1,
+}
+
+/// What [`Pool::poll_h2`] found for an origin.
+pub(super) enum Lookup {
+    Conn(h2::Conn),
+    /// Nothing usable and nobody dialing: the caller dials, offering HTTP/2.
+    Dial(Claim),
+    H1,
+}
+
+/// The right to dial an origin offering HTTP/2. Settled with what the dial negotiated; dropped
+/// unsettled (the dial failed) it lets the next request try.
+pub(super) struct Claim {
+    pool: Arc<Pool>,
+    key: Key,
+    settled: bool,
+}
+
+impl Claim {
+    pub(super) fn ready(mut self, conn: &h2::Conn) {
+        self.settled = true;
+        self.pool.settle(&self.key, Some(Slot::Ready(conn.clone())));
+    }
+
+    pub(super) fn h1(mut self) {
+        self.settled = true;
+        self.pool.settle(&self.key, Some(Slot::H1));
+    }
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        if !self.settled {
+            self.pool.settle(&self.key, None);
+        }
+    }
+}
 
 impl Pool {
+    /// The origin's HTTP/2 connection, or the right to dial one, or that it speaks HTTP/1.1;
+    /// `Pending` while another request's dial decides. A fresh-request mode wants no connection
+    /// already open (the request failed on it).
+    pub(super) fn poll_h2(
+        self: &Arc<Self>,
+        key: &Key,
+        mode: Mode,
+        cx: &Context<'_>,
+    ) -> Poll<Lookup> {
+        let mut slots = lock(&self.1);
+        match slots.get_mut(key) {
+            Some(Slot::Ready(conn)) if conn.is_open() && !matches!(mode, Mode::FreshRequest) => {
+                return Poll::Ready(Lookup::Conn(conn.clone()));
+            }
+            Some(Slot::Connecting(waiting)) => {
+                if !waiting.iter().any(|w| w.will_wake(cx.waker())) {
+                    waiting.push(cx.waker().clone());
+                }
+                return Poll::Pending;
+            }
+            Some(Slot::H1) => return Poll::Ready(Lookup::H1),
+            _ => {}
+        }
+        let old = slots.insert(key.clone(), Slot::Connecting(Vec::new()));
+        drop(slots);
+        drop(old);
+        Poll::Ready(Lookup::Dial(Claim {
+            pool: Arc::clone(self),
+            key: key.clone(),
+            settled: false,
+        }))
+    }
+
+    /// The origin demands HTTP/1.1 (a stream reset with `HTTP_1_1_REQUIRED`).
+    pub(super) fn h1_only(&self, key: &Key) {
+        self.settle(key, Some(Slot::H1));
+    }
+
+    /// Records what a dial found (`None`: nothing) and wakes the requests that waited for it.
+    fn settle(&self, key: &Key, slot: Option<Slot>) {
+        let old = {
+            let mut slots = lock(&self.1);
+            match slot {
+                Some(slot) => slots.insert(key.clone(), slot),
+                None => slots.remove(key),
+            }
+        };
+        if let Some(Slot::Connecting(waiting)) = old {
+            waiting.into_iter().for_each(Waker::wake);
+        }
+    }
+
     pub(super) fn take(&self, key: &Key) -> Option<Wire> {
         let mut stale = Vec::new();
         let mut idle = lock(&self.0);

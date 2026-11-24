@@ -11,6 +11,7 @@ mod wslane;
 
 mod auth;
 mod h1;
+mod h2;
 mod hpack;
 mod inflate;
 mod tls;
@@ -91,43 +92,80 @@ async fn send(state: &State, mut request: Request) -> Result<Response, Error> {
     defaults(state, &mut request)?;
     let hops = route::select(state, &request.url).await?;
     let proxy_header = proxy_header(state, &request.headers).map(str::to_owned);
-    let mut connected = route::open(
-        state,
-        &request.url,
-        &hops,
-        route::Mode::Request,
-        proxy_header.as_deref(),
-    )
-    .await?;
+    let replica = request.body.replica();
+    let mut mode = route::Mode::Request;
+    // A request that never reached its server's processing, or whose reused connection was
+    // lost, goes again on a fresh one: once per cause (a lost connection, a refusal, a server
+    // that wants HTTP/1.1), and only a method whose repeat is harmless (RFC 9110 §9.2.2).
+    for _ in 0..3 {
+        let opened = route::open(state, &request.url, &hops, mode, proxy_header.as_deref()).await?;
+        let attempt = match opened {
+            route::Opened::H1(connected) => {
+                send_h1(
+                    state,
+                    &mut request,
+                    *connected,
+                    proxy_header.as_deref(),
+                    replica.as_ref().and_then(crate::Body::replica),
+                )
+                .await?
+            }
+            route::Opened::H2 { conn, key } => {
+                request.headers.remove("proxy-authorization");
+                match conn.request(&mut request).await {
+                    Ok(response) => Attempt::Done(response),
+                    Err(h2::Failed { error, retry: true }) => {
+                        if conn.requires_h1() {
+                            state.pool.h1_only(&key);
+                        }
+                        Attempt::Again(error)
+                    }
+                    Err(h2::Failed { error, .. }) => return Err(error),
+                }
+            }
+        };
+        let error = match attempt {
+            Attempt::Done(response) => return Ok(response),
+            Attempt::Again(error) => error,
+        };
+        let Some(body) = replica
+            .as_ref()
+            .and_then(crate::Body::replica)
+            .filter(|_| request.method.is_idempotent())
+        else {
+            return Err(error);
+        };
+        request.body = body;
+        mode = route::Mode::FreshRequest;
+    }
+    Err(Error::new(Kind::Protocol, "request resent too often"))
+}
+
+enum Attempt {
+    Done(Response),
+    /// The exchange failed before the server processed it: a fresh connection may take it.
+    Again(Error),
+}
+
+async fn send_h1(
+    state: &State,
+    request: &mut Request,
+    mut connected: route::Route,
+    proxy_header: Option<&str>,
+    replica: Option<crate::Body>,
+) -> Result<Attempt, Error> {
     if !connected.wire.proxy_form || proxy_header.is_none() {
         request.headers.remove("proxy-authorization");
     }
-    let replica = request.body.replica();
     let mut saw = false;
-    let mut response = conn::request(&mut connected.wire, &mut request, &mut saw).await;
-    // A reused connection may have been closed by the peer after it committed the request: only
-    // a method whose repeat is harmless (RFC 9110 §9.2.2) is sent again on a fresh one.
+    let response = conn::request(&mut connected.wire, request, &mut saw).await;
+    // A reused connection may have been closed by the peer after it committed the request.
     if !saw
         && connected.reused
-        && request.method.is_idempotent()
-        && let (Err(error), Some(body)) =
-            (&response, replica.as_ref().and_then(crate::Body::replica))
+        && let Err(error) = &response
         && matches!(error.kind, Kind::Io | Kind::Protocol)
     {
-        drop(connected);
-        request.body = body;
-        connected = route::open(
-            state,
-            &request.url,
-            &hops,
-            route::Mode::FreshRequest,
-            proxy_header.as_deref(),
-        )
-        .await?;
-        if !connected.wire.proxy_form || proxy_header.is_none() {
-            request.headers.remove("proxy-authorization");
-        }
-        response = conn::request(&mut connected.wire, &mut request, &mut saw).await;
+        return Ok(Attempt::Again(*error));
     }
     let (mut head, mut upload) = response?;
     let origin = request.url.clone();
@@ -167,11 +205,11 @@ async fn send(state: &State, mut request: Request) -> Result<Response, Error> {
             crate::Body::empty()
         };
         authenticated = true;
-        (head, upload) = conn::request(&mut connected.wire, &mut request, &mut saw).await?;
+        (head, upload) = conn::request(&mut connected.wire, request, &mut saw).await?;
     }
     let reusable = upload && !authenticated && proxy_header.is_none() && !manual_origin_auth;
     let reuse = reusable.then(|| (Arc::clone(&state.pool), connected.key));
-    conn::deliver(connected.wire, &request, head, reuse)
+    conn::deliver(connected.wire, request, head, reuse).map(Attempt::Done)
 }
 
 fn defaults(state: &State, request: &mut Request) -> Result<(), Error> {

@@ -7,13 +7,6 @@
 //!
 //! The QPACK codec reuses the primitives ([`integer`], [`encode_integer`], [`huffman_decode`])
 //! and the header-list validation ([`Name`], [`Block`], [`connection_specific`]).
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the h2 connection and the QPACK codec use it next"
-    )
-)]
 
 use std::{collections::VecDeque, str};
 
