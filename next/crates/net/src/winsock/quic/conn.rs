@@ -70,6 +70,8 @@ const MAX_BUFFERED: usize = 8;
 /// Server connection IDs we hold at once (our `active_connection_id_limit`,
 /// left at its default).
 const CID_LIMIT: usize = 2;
+const RETIRING_CID_LIMIT: usize = CID_LIMIT * 4;
+const CONNECTION_ID_LIMIT_ERROR: u64 = 0x09;
 /// Not an error code: the frame could not be taken now, so the packet
 /// is dropped unacknowledged (the peer retransmits it).
 const UNACKED: u64 = u64::MAX;
@@ -535,6 +537,7 @@ pub(crate) struct Conn {
     /// Further server IDs (sequence, ID, reset token) and the retire floor.
     spare_cids: Vec<(u64, Vec<u8>, [u8; 16])>,
     retire_prior_to: u64,
+    retiring_cids: Vec<u64>,
     spaces: [Space; 3],
     confirmed: bool,
     key_phase: bool,
@@ -685,6 +688,7 @@ impl Conn {
             reset_token: None,
             spare_cids: Vec::new(),
             retire_prior_to: 0,
+            retiring_cids: Vec::new(),
             spaces: Default::default(),
             confirmed: false,
             key_phase: false,
@@ -1391,19 +1395,20 @@ impl Conn {
             Some(k) if k != cid => return Err(PROTOCOL_VIOLATION),
             Some(_) => {}
             None if seq < self.retire_prior_to => {
-                self.control_pending.push(Retx::RetireConnectionId(seq));
+                self.retire_cid(seq)?;
             }
             None => self.spare_cids.push((seq, cid.to_vec(), token)),
         }
         if retire_prior_to > self.retire_prior_to {
             self.retire_prior_to = retire_prior_to;
-            let control = &mut self.control_pending;
-            self.spare_cids.retain(|c| {
-                if c.0 < retire_prior_to {
-                    control.push(Retx::RetireConnectionId(c.0));
-                }
-                c.0 >= retire_prior_to
-            });
+            let retired: Vec<_> = self
+                .spare_cids
+                .extract_if(.., |c| c.0 < retire_prior_to)
+                .map(|c| c.0)
+                .collect();
+            for seq in retired {
+                self.retire_cid(seq)?;
+            }
             if self.dcid_seq < retire_prior_to {
                 // The frame that raised the floor brought an ID above it.
                 let Some(i) = (0..self.spare_cids.len()).min_by_key(|&i| self.spare_cids[i].0)
@@ -1411,16 +1416,27 @@ impl Conn {
                     return Err(PROTOCOL_VIOLATION);
                 };
                 let (seq, cid, token) = self.spare_cids.swap_remove(i);
-                self.control_pending
-                    .push(Retx::RetireConnectionId(self.dcid_seq));
+                self.retire_cid(self.dcid_seq)?;
                 self.dcid_seq = seq;
                 self.dcid = cid;
                 self.reset_token = Some(token);
             }
         }
         if 1 + self.spare_cids.len() > CID_LIMIT {
-            return Err(0x09); // CONNECTION_ID_LIMIT_ERROR
+            return Err(CONNECTION_ID_LIMIT_ERROR);
         }
+        Ok(())
+    }
+
+    fn retire_cid(&mut self, seq: u64) -> Result<(), u64> {
+        if self.retiring_cids.contains(&seq) {
+            return Ok(());
+        }
+        if self.retiring_cids.len() == RETIRING_CID_LIMIT {
+            return Err(CONNECTION_ID_LIMIT_ERROR);
+        }
+        self.retiring_cids.push(seq);
+        self.control_pending.push(Retx::RetireConnectionId(seq));
         Ok(())
     }
 
@@ -1623,8 +1639,17 @@ impl Conn {
                 grow += s.size;
             }
             for f in &s.frames {
-                if let Retx::Stream { id, off, len, fin } = *f {
-                    self.stream_acked(id, off, u64::from(len), fin);
+                match *f {
+                    Retx::Stream { id, off, len, fin } => {
+                        self.stream_acked(id, off, u64::from(len), fin);
+                    }
+                    Retx::RetireConnectionId(seq) => {
+                        self.retiring_cids.retain(|&active| active != seq);
+                        self.control_pending.retain(|pending| {
+                            !matches!(*pending, Retx::RetireConnectionId(active) if active == seq)
+                        });
+                    }
+                    _ => {}
                 }
             }
         }
@@ -1901,9 +1926,14 @@ impl Conn {
                         self.max_stream_data_pending.push(id);
                     }
                 }
-                r @ (Retx::ResetStream { .. }
-                | Retx::StopSending { .. }
-                | Retx::RetireConnectionId(_)) => {
+                r @ Retx::RetireConnectionId(seq) => {
+                    if self.retiring_cids.contains(&seq) && !self.control_pending.iter().any(
+                        |pending| matches!(*pending, Retx::RetireConnectionId(active) if active == seq)
+                    ) {
+                        self.control_pending.push(r);
+                    }
+                }
+                r @ (Retx::ResetStream { .. } | Retx::StopSending { .. }) => {
                     self.control_pending.push(r);
                 }
             }
@@ -3584,5 +3614,18 @@ pub(super) mod tests {
         assert!(!c.max_streams_uni_pending);
         c.requeue(Level::App, &frames);
         assert!(c.max_streams_uni_pending);
+    }
+    #[test]
+    fn pending_cid_retirements_are_coalesced() {
+        let (mut c, _) = established();
+        c.retire_cid(0).unwrap();
+        let mut frames = Vec::new();
+        c.write_control(&mut Vec::new(), 1200, &mut frames, &mut false);
+        c.retire_cid(0).unwrap();
+        assert!(c.control_pending.is_empty(), "already in flight");
+        for _ in 0..2 {
+            c.requeue(Level::App, &frames);
+        }
+        assert_eq!(c.control_pending.len(), 1);
     }
 }
