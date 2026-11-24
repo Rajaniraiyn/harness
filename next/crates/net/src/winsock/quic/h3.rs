@@ -256,9 +256,12 @@ impl RequestStream {
         };
         loop {
             let room = body.sender.room();
-            if room == 0 && body.sender.stopped() {
-                self.paused = true;
-                return Ok(());
+            if room == 0 {
+                if body.sender.stopped() {
+                    self.paused = true;
+                    return Ok(());
+                }
+                continue;
             }
             let mut out = BytesMut::new();
             let (used, _) = compressed
