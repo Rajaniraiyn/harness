@@ -254,6 +254,14 @@ enum Sends {
     Body,
 }
 
+/// Whether the response can carry content: not to a `HEAD`, not with a 204 or 304 (RFC 9110
+/// §6.4.1), whatever its headers say.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Payload {
+    Open,
+    Never,
+}
+
 /// What the consumer and the request future tell the core about one stream.
 #[derive(Default)]
 struct Flags {
@@ -273,7 +281,10 @@ struct Queue {
     ended: bool,
     /// The stream is over (answered, reset): nothing more is wanted.
     closed: bool,
+    /// The request future, blocked on a full queue.
     waker: Option<Waker>,
+    /// The request future, waiting on its body source: told when the stream is over.
+    watcher: Option<Waker>,
 }
 
 impl Feed {
@@ -296,6 +307,17 @@ impl Feed {
         lock(&self.0).ended = true;
     }
 
+    /// Whether the stream is over; if not, `cx` is woken when it is (also while the request
+    /// future is parked only on its body source).
+    fn poll_closed(&self, cx: &Context<'_>) -> bool {
+        let mut q = lock(&self.0);
+        if !q.closed {
+            q.watcher = Some(cx.waker().clone());
+        }
+        q.closed
+    }
+
+    #[cfg(test)]
     fn is_closed(&self) -> bool {
         lock(&self.0).closed
     }
@@ -335,6 +357,8 @@ struct Shared {
     open: AtomicBool,
     /// A stream was reset with `HTTP_1_1_REQUIRED`.
     h1_required: AtomicBool,
+    /// A consumer cancelled or resumed a stream since the last sweep.
+    dirty: AtomicBool,
     abort: Abort,
 }
 
@@ -372,6 +396,7 @@ impl Shared {
             }),
             open: AtomicBool::new(true),
             h1_required: AtomicBool::new(false),
+            dirty: AtomicBool::new(false),
             abort,
         })
     }
@@ -543,6 +568,8 @@ struct Stream {
     paused: bool,
     inflate: Option<Inflater>,
     compressed: BytesMut,
+    method: Method,
+    payload: Payload,
 }
 
 impl Stream {
@@ -560,6 +587,7 @@ impl Stream {
             let (shared, flags) = (Arc::clone(shared), Arc::clone(&flags));
             move |event| {
                 flags.flag(event).store(true, Ordering::Release);
+                shared.dirty.store(true, Ordering::Release);
                 shared.drive();
             }
         };
@@ -578,6 +606,8 @@ impl Stream {
             paused: false,
             inflate: None,
             compressed: BytesMut::new(),
+            method,
+            payload: Payload::Open,
         };
         (stream, pending)
     }
@@ -757,6 +787,7 @@ impl Machine {
         q.chunks.clear();
         q.queued = 0;
         self.wakes.extend(q.waker.take());
+        self.wakes.extend(q.watcher.take());
     }
 
     /// Ends stream `id` with `failed`; `rst` resets it for the peer.
@@ -833,7 +864,13 @@ impl Machine {
         for id in ids {
             let Some(st) = self.stream(id) else { continue };
             st.paused = false;
-            match st.decode() {
+            let decoded = st.decode();
+            // What the resumed decode queued is announced: the consumer may already have
+            // drained its queue and parked.
+            if let Tx::Body(body) = &st.tx {
+                body.wake();
+            }
+            match decoded {
                 Ok(()) if st.remote_done && !st.held() => self.complete(id),
                 Ok(()) => {}
                 Err(error) => self.fail(id, error.into(), Some(CANCEL)),
@@ -844,7 +881,6 @@ impl Machine {
     /// Queues everything writable into `out`: control frames, new streams' HEADERS, request
     /// DATA within the send windows and `budget`, window updates.
     fn write(&mut self, shared: &Shared, out: &mut Vec<u8>, mut budget: usize) -> Step {
-        self.sweep();
         {
             let mut mail = lock(&shared.mail);
             self.queued.extend(mail.new.drain(..));
@@ -853,6 +889,11 @@ impl Machine {
                 frame(&mut self.ctrl, PING, 0, 0, &self.pings.to_be_bytes());
                 mail.ping = Ping::Sent(Instant::now());
             }
+        }
+        // After the adoption: a stream posted and cancelled meanwhile is dropped before its
+        // HEADERS are written.
+        if shared.dirty.swap(false, Ordering::AcqRel) {
+            self.sweep();
         }
         out.append(&mut self.ctrl);
         let max = self.peer.max_frame;
@@ -1114,6 +1155,9 @@ impl Machine {
                 if p.len() < 8 {
                     return Err(conn_err(FRAME_SIZE_ERROR, "http/2 GOAWAY size"));
                 }
+                if fh.stream != 0 {
+                    return Err(conn_err(PROTOCOL_ERROR, "http/2 GOAWAY on a stream"));
+                }
                 let last = u32::from_be_bytes([p[0], p[1], p[2], p[3]]) & 0x7fff_ffff;
                 self.closing = true;
                 let error = h2_error("http/2 GOAWAY before the request was processed");
@@ -1195,6 +1239,10 @@ impl Machine {
             return Ok(());
         }
         let data = p.slice(range);
+        if !data.is_empty() && st.payload == Payload::Never {
+            self.malformed(id, "http/2 DATA on a response that has no content");
+            return Ok(());
+        }
         if !data.is_empty() {
             match st.feed(data) {
                 // A corrupt compressed body: the rest would only be decoded to be dropped.
@@ -1236,7 +1284,14 @@ impl Machine {
                     let Tx::Head(sender) = mem::replace(&mut st.tx, Tx::Gone) else {
                         return Ok(());
                     };
-                    let coding = (!end_stream).then(|| inflate::coding(&headers)).flatten();
+                    st.payload = if st.method == Method::Head || matches!(code, 204 | 304) {
+                        Payload::Never
+                    } else {
+                        Payload::Open
+                    };
+                    let coding = (!end_stream && st.payload == Payload::Open)
+                        .then(|| inflate::coding(&headers))
+                        .flatten();
                     let mut head = Head {
                         status,
                         version: Version::Http2,
@@ -1370,7 +1425,7 @@ impl Conn {
                         }
                     }
                 }
-                if matches!(upload, Upload::Body(_)) && feed.is_closed() {
+                if matches!(upload, Upload::Body(_)) && feed.poll_closed(cx) {
                     upload = Upload::Done;
                 }
                 if !chunk.is_empty() {
@@ -1931,6 +1986,106 @@ mod tests {
             v.extend(std::iter::repeat_n(0, usize::from(u16::MAX)));
         }
         v
+    }
+
+    struct Count(std::sync::atomic::AtomicUsize);
+
+    impl Wake for Count {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn counting() -> (Arc<Count>, Waker) {
+        let count = Arc::new(Count(std::sync::atomic::AtomicUsize::new(0)));
+        (Arc::clone(&count), Waker::from(count))
+    }
+
+    /// A request future parked only on its body source hears that the stream is over.
+    #[test]
+    fn a_request_parked_on_its_body_source_hears_the_stream_end() {
+        let mut rig = Rig::new();
+        let upload = rig.open(Method::Post);
+        let (count, waker) = counting();
+        assert!(!upload.feed.poll_closed(&Context::from_waker(&waker)));
+        rig.feed((HEADERS, END_HEADERS | END_STREAM, 1), &[0x88])
+            .expect("answer");
+        for waker in rig.m.wakes.drain(..) {
+            waker.wake();
+        }
+        assert_eq!(count.0.load(Ordering::SeqCst), 1);
+        assert!(upload.feed.poll_closed(&cx()));
+    }
+
+    /// What a resumed decode queues is announced to the consumer that already parked.
+    #[test]
+    fn resuming_a_held_decode_wakes_the_consumer() {
+        let mut rig = Rig::new();
+        let mut stream = rig.open(Method::Get);
+        rig.feed((HEADERS, END_HEADERS, 1), &ok_encoded("deflate"))
+            .expect("head");
+        for chunk in stored(9).chunks(MAX_FRAME) {
+            rig.feed((DATA, 0, 1), chunk).expect("data");
+        }
+        let Poll::Ready(Ok(response)) = head(&mut stream.pending) else {
+            panic!("head");
+        };
+        let mut rx = response.body.into_receiver().expect("exchange body");
+        let (count, waker) = counting();
+        let cx = &mut Context::from_waker(&waker);
+        while matches!(rx.poll_next(cx), Poll::Ready(Some(Ok(_)))) {}
+        assert!(stream.flags.resume.load(Ordering::Acquire));
+        let before = count.0.load(Ordering::SeqCst);
+        rig.write();
+        assert!(
+            count.0.load(Ordering::SeqCst) > before,
+            "woken by the resume"
+        );
+    }
+
+    /// A stream cancelled before its HEADERS were written never gets them written.
+    #[test]
+    fn a_stream_cancelled_before_it_is_written_is_dropped() {
+        let mut rig = Rig::new();
+        let open = rig.post(Method::Get);
+        drop(open.pending);
+        let (out, _) = rig.write();
+        assert!(frames(&out).iter().all(|(h, _)| h.kind != HEADERS));
+        assert!(rig.m.streams.is_empty() && rig.m.queued.is_empty());
+    }
+
+    /// GOAWAY belongs to stream 0 (RFC 9113 §6.8).
+    #[test]
+    fn goaway_on_a_stream_is_a_connection_error() {
+        let mut rig = Rig::new();
+        assert_eq!(rig.feed((GOAWAY, 0, 1), &[0; 8]), Err(PROTOCOL_ERROR));
+    }
+
+    /// A HEAD response, a 204 or a 304 has no content: DATA on it is an error, and its
+    /// `Content-Encoding` is left alone (nothing is decoded).
+    #[test]
+    fn responses_without_content_carry_no_data() {
+        let mut rig = Rig::new();
+        let mut head_stream = rig.open(Method::Head);
+        rig.feed((HEADERS, END_HEADERS, 1), &[0x88]).expect("head");
+        rig.feed((DATA, 0, 1), b"x").expect("a stream error");
+        assert!(rig.was_reset(1, PROTOCOL_ERROR));
+        let Poll::Ready(Ok(response)) = head(&mut head_stream.pending) else {
+            panic!("head");
+        };
+        assert!(collect(response).is_err());
+
+        let mut stream = rig.open(Method::Get);
+        // :status 304 (static index 11), `content-encoding: gzip`.
+        let mut block = vec![0x8b, 0x0f, 0x0b, 4];
+        block.extend_from_slice(b"gzip");
+        rig.feed((HEADERS, END_HEADERS, 3), &block).expect("head");
+        rig.feed((DATA, END_STREAM, 3), &[]).expect("end");
+        let Poll::Ready(Ok(response)) = head(&mut stream.pending) else {
+            panic!("head");
+        };
+        assert_eq!(response.headers.get("content-encoding"), Some("gzip"));
+        assert!(collect(response).expect("an empty body").is_empty());
     }
 
     /// A paused consumer holds the decode: the end of the stream waits for it, and the body
