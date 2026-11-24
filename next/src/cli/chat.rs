@@ -331,12 +331,7 @@ impl Chat {
             TurnEvent::ToolStarted(call) if !self.shown.contains(&call.id) => self.put(
                 sink,
                 Kind::Dim,
-                &format!(
-                    "{} {}
-",
-                    call.name,
-                    brief(&shown(call.input.as_str()))
-                ),
+                &format!("{} {}\n", call.name, brief(&shown(call.input.as_str()))),
             ),
             TurnEvent::ToolOutput(_, bytes) => self.tool_output(sink, &bytes),
             TurnEvent::ToolDone(result) if result.is_error => {

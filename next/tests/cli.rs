@@ -606,9 +606,7 @@ mod loopback {
         // Calls that need no approval are shown when they start; the files tools stream no output.
         assert_eq!(
             text(&out.stderr),
-            "list_dir {\"path\":\".\"}
-read_file {\"path\":\"needle.txt\"}
-"
+            "list_dir {\"path\":\".\"}\nread_file {\"path\":\"needle.txt\"}\n"
         );
 
         let requests = model.requests();
