@@ -535,6 +535,7 @@ impl Streams {
             data = Bytes::from(uni.prefix.split_off(reader.at));
             uni.prefix.clear();
             uni.ty = Some(ty);
+            uni.frames.expect_settings = ty == STREAM_CONTROL;
             if matches!(
                 ty,
                 STREAM_CONTROL | STREAM_QPACK_ENCODER | STREAM_QPACK_DECODER
@@ -611,6 +612,7 @@ impl Streams {
 /// across reads, and the payload of a HEADERS / control frame, buffer.
 #[derive(Debug, Default)]
 struct Frames {
+    expect_settings: bool,
     /// A partial frame header, or the payload of the frame `keep` names.
     buf: Vec<u8>,
     /// Bytes left in the current DATA frame (streamed, not buffered).
@@ -676,6 +678,9 @@ impl Frames {
             };
             at += r.at - had;
             self.buf.clear();
+            if std::mem::take(&mut self.expect_settings) && ty != FRAME_SETTINGS {
+                return Err(H3_MISSING_SETTINGS);
+            }
             match ty {
                 // HTTP/2 frame types with no HTTP/3 meaning (§7.2.8),
                 // and MAX_PUSH_ID, which only clients send.
@@ -1062,5 +1067,28 @@ mod tests {
             Pin::new(&mut pending).poll(&mut Context::from_waker(Waker::noop())),
             Poll::Ready(Err(error)) if error == UNPROCESSED
         ));
+    }
+    #[test]
+    fn control_frames_check_the_first_type_before_skipping_extensions() {
+        let extension = Bytes::from(frame(0x21, b"extension"));
+        let mut frames = Frames {
+            expect_settings: true,
+            ..Frames::default()
+        };
+        let mut items = Vec::new();
+        assert_eq!(frames.feed(&extension.slice(..1), &mut items), Ok(()));
+        assert_eq!(
+            frames.feed(&extension.slice(1..), &mut items),
+            Err(H3_MISSING_SETTINGS)
+        );
+        let mut frames = Frames {
+            expect_settings: true,
+            ..Frames::default()
+        };
+        frames
+            .feed(&Bytes::from(frame(FRAME_SETTINGS, &[])), &mut items)
+            .unwrap();
+        frames.feed(&extension, &mut items).unwrap();
+        assert_eq!(items.len(), 1);
     }
 }
