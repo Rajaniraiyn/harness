@@ -16,6 +16,9 @@
 //! One [`Credential`] per client: SChannel's session cache hangs off the credential handle, so
 //! sessions resume across connections.
 
+#[path = "quic/tls.rs"]
+pub(super) mod quic;
+
 use std::{
     ffi::c_void,
     mem::size_of,

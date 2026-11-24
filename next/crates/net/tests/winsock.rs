@@ -819,3 +819,159 @@ mod h2 {
         assert!(conns.iter().all(|c| *c == conns[0]), "{conns:?}");
     }
 }
+
+// HTTP/3 discovers its UDP port on the TCP TLS origin before any application request uses it.
+#[cfg(net_test_tls)]
+#[path = "support/h3.rs"]
+mod h3;
+
+#[cfg(net_test_tls)]
+fn h3_client() -> Client {
+    let mut config = Config::default();
+    config.proxy = Proxy::None;
+    config.insecure_tls = true;
+    Client::new(config).expect("HTTP/3 fixture client")
+}
+
+#[cfg(net_test_tls)]
+#[test]
+fn h3_alt_svc_negotiates_and_transfers_in_both_directions() {
+    let udp = h3::Origin::start();
+    let origin = server::start();
+    testkit::block_on(async {
+        let client = h3_client();
+        let advert = origin.tls_url(&format!("/small?h3_port={}", udp.port()));
+        let first = get(&client, &advert).await;
+        assert!(matches!(
+            first.version,
+            net::Version::Http1 | net::Version::Http2
+        ));
+        assert_eq!(
+            first.body.collect(LIMIT).await.unwrap(),
+            b"hello, world\n"[..]
+        );
+
+        let response = get(&client, &origin.tls_url("/bytes")).await;
+        assert_eq!(response.version, net::Version::Http3);
+        let bytes = response.body.collect(LIMIT).await.unwrap();
+        assert_eq!(bytes.len(), 1 << 20);
+        assert!(bytes.iter().copied().eq((0..251).cycle().take(1 << 20)));
+
+        let echo = origin.tls_url("/echo");
+        for (n, expect_h3) in [(1 << 20, true), ((1 << 20) + 1, false)] {
+            let upload = Bytes::from(vec![b'x'; n]);
+            let request = Request::post(echo.as_str(), upload.clone()).unwrap();
+            let response = client.send(request).await.unwrap();
+            assert_eq!(response.version == net::Version::Http3, expect_h3);
+            assert_eq!(response.body.collect(LIMIT).await.unwrap(), upload);
+        }
+    });
+}
+
+#[cfg(net_test_tls)]
+#[test]
+fn h3_blackholed_udp_falls_back_and_cools_down() {
+    let udp = std::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    udp.set_nonblocking(true).unwrap();
+    let port = udp.local_addr().unwrap().port();
+    let url = server::start().tls_url(&format!("/small?h3_port={port}"));
+    testkit::block_on(async {
+        let client = h3_client();
+        let mut packet = [0u8; 1500];
+        for index in 0..3 {
+            let response = get(&client, &url).await;
+            assert!(matches!(
+                response.version,
+                net::Version::Http1 | net::Version::Http2
+            ));
+            assert_eq!(
+                response.body.collect(LIMIT).await.unwrap(),
+                b"hello, world\n"[..]
+            );
+            if index == 1 {
+                assert!(udp.recv_from(&mut packet).expect("QUIC Initial").0 >= 1200);
+                while udp.recv_from(&mut packet).is_ok() {}
+            } else {
+                assert_eq!(
+                    udp.recv_from(&mut packet).unwrap_err().kind(),
+                    std::io::ErrorKind::WouldBlock
+                );
+            }
+        }
+    });
+}
+
+#[test]
+#[ignore = "network: public HTTP/3 servers"]
+fn h3_live_native_upload_interop() {
+    let mut config = Config::default();
+    config.proxy = Proxy::None;
+    config.redirects = 0;
+    let deadlines = net::Timeouts {
+        head: Duration::from_secs(20),
+        idle: Some(Duration::from_secs(20)),
+    };
+    let client = Client::new(config).unwrap();
+    let hosts = [
+        "cloudflare-quic.com",
+        "www.google.com",
+        "www.facebook.com",
+        "quic.nginx.org",
+        "h2o.examp1e.net",
+        "caddyserver.com",
+        "www.litespeedtech.com",
+    ];
+    let failure = testkit::block_on(async {
+        let mut failure = Vec::new();
+        for host in hosts {
+            let url = format!("https://{host}/");
+            let seed = Request::get(url.as_str()).unwrap().timeouts(deadlines);
+            let seed = client.send(seed).await;
+            let pair = match seed {
+                Ok(response) => {
+                    eprintln!(
+                        "{host} seed {} {}, alt-svc {:?}",
+                        response.status,
+                        response.version,
+                        response.headers.get("alt-svc")
+                    );
+                    drop(response.body.collect(LIMIT).await);
+                    let get = client
+                        .send(Request::get(url.as_str()).unwrap().timeouts(deadlines))
+                        .await;
+                    let post = client
+                        .send(
+                            Request::post(url.as_str(), vec![b'x'; 1 << 20])
+                                .unwrap()
+                                .timeouts(deadlines),
+                        )
+                        .await;
+                    (get, post)
+                }
+                Err(error) => (Err(error), Err(error)),
+            };
+            match pair {
+                (Ok(get), Ok(post)) => {
+                    eprintln!(
+                        "{host} GET {} {}, POST {} {}",
+                        get.status, get.version, post.status, post.version
+                    );
+                    if get.version != net::Version::Http3 || post.version != net::Version::Http3 {
+                        failure.push(host);
+                    }
+                    drop(get.body.collect(LIMIT).await);
+                    drop(post.body.collect(LIMIT).await);
+                }
+                (get, post) => {
+                    eprintln!("{host} GET {:?}, POST {:?}", get.err(), post.err());
+                    failure.push(host);
+                }
+            }
+        }
+        failure
+    });
+    assert!(
+        failure.is_empty(),
+        "HTTP/3 GET and POST did not negotiate on {failure:?}"
+    );
+}

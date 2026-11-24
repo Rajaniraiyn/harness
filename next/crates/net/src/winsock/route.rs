@@ -56,6 +56,124 @@ pub(super) enum Mode {
     WebSocket,
 }
 
+pub(super) enum Raced {
+    Tcp(Opened),
+    Quic(std::sync::Arc<super::quic::Session>),
+}
+
+impl std::fmt::Debug for Raced {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Tcp(_) => "Raced::Tcp",
+            Self::Quic(_) => "Raced::Quic",
+        })
+    }
+}
+
+pub(super) async fn race(
+    state: &State,
+    origin: &Url,
+    body_len: Option<u64>,
+    hops: &[Option<Url>],
+    proxy_auth: Option<&str>,
+) -> Result<Raced, Error> {
+    use super::{Signal, lock, quic};
+    use std::{
+        future::{Future, poll_fn},
+        pin::pin,
+        sync::Arc,
+        task::Poll,
+        time::Instant,
+    };
+
+    let tcp = open(state, origin, hops, Mode::Request, proxy_auth);
+    if !origin.scheme_is_https()
+        || !matches!(hops.first(), Some(None))
+        || body_len.is_some_and(|n| n > 1 << 20)
+    {
+        return tcp.await.map(Raced::Tcp);
+    }
+    let candidate = {
+        let cache = lock(&state.alternatives);
+        cache.get(origin, Instant::now()).map(|alt| {
+            let session = cache.session(origin, &alt);
+            (alt, session)
+        })
+    };
+    let Some((alt, session)) = candidate else {
+        return tcp.await.map(Raced::Tcp);
+    };
+    if let Some(session) = session {
+        return Ok(Raced::Quic(session));
+    }
+    let qos = state.config.qos;
+    let mut udp = pin!(async {
+        let credential = state
+            .quic_credential
+            .get_or_init(|| quic::Credential::new(&state.config).map(Arc::new))
+            .as_ref()
+            .map_err(|error| *error)?;
+        quic::Session::connect(Arc::clone(credential), origin, &alt.host, alt.port, qos).await
+    });
+    let mut tcp = pin!(tcp);
+    let deadline = Arc::new(Signal::default());
+    let alarm = {
+        let deadline = Arc::clone(&deadline);
+        rt::Timer::new(qos, move || deadline.finish(())).ok()
+    };
+    let mut delay = Some(Instant::now() + std::time::Duration::from_millis(250));
+    let mut udp_pending = true;
+    let mut tcp_started = false;
+    let mut tcp_error = None;
+    poll_fn(|cx| {
+        if udp_pending {
+            match udp.as_mut().poll(cx) {
+                Poll::Ready(Ok(session)) => {
+                    let old = lock(&state.alternatives).park(origin, &alt, &session);
+                    drop(old);
+                    return Poll::Ready(Ok(Raced::Quic(session)));
+                }
+                Poll::Ready(Err(_)) => {
+                    lock(&state.alternatives).broken(origin, &alt, Instant::now());
+                    udp_pending = false;
+                }
+                Poll::Pending => {}
+            }
+        }
+        if !tcp_started {
+            tcp_started = !udp_pending
+                || if let Some(alarm) = &alarm {
+                    deadline.watch(cx.waker());
+                    if let Some(at) = delay.take() {
+                        alarm.set(at);
+                    }
+                    deadline.ready()
+                } else {
+                    true
+                };
+        }
+        if tcp_started
+            && tcp_error.is_none()
+            && let Poll::Ready(result) = tcp.as_mut().poll(cx)
+        {
+            match result {
+                Ok(route) => {
+                    if udp_pending {
+                        lock(&state.alternatives).broken(origin, &alt, Instant::now());
+                    }
+                    return Poll::Ready(Ok(Raced::Tcp(route)));
+                }
+                Err(error) => tcp_error = Some(error),
+            }
+        }
+        match (udp_pending, tcp_error) {
+            (false, Some(error)) => Poll::Ready(Err(error)),
+            _ => Poll::Pending,
+        }
+    })
+    .await
+}
+
 pub(super) async fn open(
     state: &State,
     origin: &Url,

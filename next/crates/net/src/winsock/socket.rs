@@ -179,7 +179,11 @@ impl<B> Datagram<B> {
     fn prepare(&mut self, buf: ws::WSABUF, name_len: i32, control_len: usize) {
         self.buf = buf;
         self.msg = ws::WSAMSG {
-            name: (&raw mut self.addr).cast(),
+            name: if name_len == 0 {
+                null_mut()
+            } else {
+                (&raw mut self.addr).cast()
+            },
             namelen: name_len,
             lpBuffers: &raw mut self.buf,
             dwBufferCount: 1,
@@ -206,10 +210,6 @@ pub(super) enum Done {
     Connected,
     Read(Bytes),
     Written(usize),
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "UDP is used by the next QUIC unit")
-    )]
     Datagram {
         data: Bytes,
         peer: SocketAddr,
@@ -431,18 +431,58 @@ impl Link {
         })
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "UDP is used by the next QUIC unit")
-    )]
     pub(super) fn udp(addr: SocketAddr, qos: Qos) -> io::Result<Self> {
         Self::new(Socket::bound(addr, ws::SOCK_DGRAM, ws::IPPROTO_UDP)?, qos)
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "UDP is used by the next QUIC unit")
-    )]
+    /// Connects an overlapped UDP socket and enables available offloads.
+    pub(super) fn quic_udp(peer: SocketAddr, qos: Qos) -> io::Result<(Self, bool)> {
+        let bind = if peer.is_ipv4() {
+            SocketAddr::from(([0; 4], 0))
+        } else {
+            SocketAddr::from(([0; 16], 0))
+        };
+        let link = Self::udp(bind, qos)?;
+        let raw = link.0.get().raw();
+        let (address, len) = sockaddr(peer);
+        // SAFETY: the address is readable for len bytes and UDP connect only sets the peer.
+        if unsafe { ws::connect(raw, (&raw const address).cast(), len) } != 0 {
+            return Err(last_error());
+        }
+        let (level, option) = if peer.is_ipv4() {
+            (ws::IPPROTO_IP, ws::IP_DONTFRAGMENT)
+        } else {
+            (ws::IPPROTO_IPV6, ws::IPV6_DONTFRAG)
+        };
+        let one = 1_u32;
+        // SAFETY: both DONTFRAG variants take a four-byte boolean.
+        unsafe { ws::setsockopt(raw, level, option, (&raw const one).cast(), 4) };
+        let max = 65_000_u32;
+        // SAFETY: this UDP option takes a four-byte receive coalescing limit.
+        unsafe {
+            ws::setsockopt(
+                raw,
+                ws::IPPROTO_UDP,
+                ws::UDP_RECV_MAX_COALESCED_SIZE,
+                (&raw const max).cast(),
+                4,
+            )
+        };
+        let mut segment = 0_u32;
+        let mut length = 4_i32;
+        // SAFETY: this UDP option writes at most length bytes to segment.
+        let offload = unsafe {
+            ws::getsockopt(
+                raw,
+                ws::IPPROTO_UDP,
+                ws::UDP_SEND_MSG_SIZE,
+                (&raw mut segment).cast(),
+                &raw mut length,
+            )
+        } == 0;
+        Ok((link, offload))
+    }
+
     pub(super) fn recv_msg(&self, size: usize, wake: &Waker) -> io::Result<ResultSlot> {
         // SAFETY: this GUID identifies the WSARecvMsg function with this type.
         let recv: ws::LPFN_WSARECVMSG = unsafe { self.0.get().extension(&ws::WSAID_WSARECVMSG) }?;
@@ -459,13 +499,9 @@ impl Link {
         })
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "UDP is used by the next QUIC unit")
-    )]
     pub(super) fn send_msg(
         &self,
-        peer: SocketAddr,
+        peer: Option<SocketAddr>,
         data: Bytes,
         control: &[u8],
         wake: &Waker,
@@ -475,12 +511,17 @@ impl Link {
             return Err(io::ErrorKind::InvalidInput.into());
         };
         storage.copy_from_slice(control);
-        let (addr, len) = sockaddr(peer);
-        // SAFETY: SOCKADDR_STORAGE is aligned for and larger than SOCKADDR_INET.
-        unsafe {
-            (&raw mut datagram.addr)
-                .cast::<ws::SOCKADDR_INET>()
-                .write(addr);
+        let len = if let Some(peer) = peer {
+            let (addr, len) = sockaddr(peer);
+            // SAFETY: SOCKADDR_STORAGE is aligned for and larger than SOCKADDR_INET.
+            unsafe {
+                (&raw mut datagram.addr)
+                    .cast::<ws::SOCKADDR_INET>()
+                    .write(addr);
+            };
+            len
+        } else {
+            0
         };
         let control_len = control.len();
         self.submit(Operation::SendMsg(datagram), wake, |raw, ov, op| {
@@ -588,7 +629,12 @@ mod tests {
             let peer = other.local_addr().unwrap();
             let link = Link::udp(SocketAddr::from(([127, 0, 0, 1], 0)), Qos::Default).unwrap();
             let sent = link
-                .send_msg(peer, Bytes::from_static(b"overlapped"), &[], Waker::noop())
+                .send_msg(
+                    Some(peer),
+                    Bytes::from_static(b"overlapped"),
+                    &[],
+                    Waker::noop(),
+                )
                 .expect("submit WSASendMsg");
             assert!(matches!(sent.wait().await.unwrap(), Done::Written(10)));
             let mut data = [0; 64];
