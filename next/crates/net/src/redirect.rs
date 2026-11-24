@@ -125,7 +125,7 @@ mod tests {
 #[cfg(kani)]
 mod proofs {
     use super::*;
-    use crate::Headers;
+    use crate::headers::strips;
 
     fn any_method() -> Method {
         match kani::any::<u8>() % 6 {
@@ -152,33 +152,23 @@ mod proofs {
         }
     }
 
-    /// Two fields, each named from a credential, a plain name and a name the other may
-    /// share, each value sensitive or not: a hop to another origin keeps exactly the
-    /// fields that are neither a credential nor share a name with a sensitive value.
+    /// A name from the credentials, a plain one and one a sensitive value may carry.
+    fn any_name() -> &'static str {
+        const NAMES: [&str; 4] = ["cookie", "api-key", "x-c", "accept"];
+        NAMES[kani::any::<usize>() % NAMES.len()]
+    }
+
+    /// Any field name against any (up to two) names carrying a sensitive value: a hop to
+    /// another origin drops it exactly when it is a credential or shares a name with a
+    /// sensitive value.
     #[kani::proof]
-    #[kani::unwind(8)]
+    #[kani::unwind(9)]
     #[kani::solver(cadical)]
     fn cross_origin_strips_credentials() {
-        let name = || match kani::any::<u8>() % 3 {
-            0 => "cookie",
-            1 => "x-c",
-            _ => "accept",
-        };
-        let fields: [(&str, bool); 2] = [(name(), kani::any()), (name(), kani::any())];
-        let mut headers = Headers::new();
-        for (name, sensitive) in fields {
-            if sensitive {
-                headers.insert_sensitive(name, "v").unwrap();
-            } else {
-                headers.append(name, "v").unwrap();
-            }
-        }
-        headers.strip_credentials();
-        let kept = |n: &str| n != "cookie" && !fields.iter().any(|&(f, s)| s && f == n);
-        let expected = fields.iter().filter(|&&(n, _)| kept(n)).count();
-        assert_eq!(headers.iter().len(), expected);
-        for (name, _) in headers.iter() {
-            assert!(kept(name));
-        }
+        let name = any_name();
+        let marked = [any_name(), any_name()];
+        let marked = &marked[..kani::any::<usize>() % 3];
+        let credential = ["cookie", "api-key"].contains(&name);
+        assert_eq!(strips(name, marked), credential || marked.contains(&name));
     }
 }

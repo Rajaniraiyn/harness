@@ -183,8 +183,7 @@ impl Headers {
             .filter(|e| e.sensitive)
             .map(|e| e.name.clone())
             .collect();
-        self.entries
-            .retain(|e| !CREDENTIALS.contains(&&*e.name) && !marked.contains(&e.name));
+        self.entries.retain(|e| !strips(&e.name, &marked));
     }
 
     /// The `Content-Length`, the one rule every stack frames and checks bodies by (RFC 9110
@@ -218,6 +217,12 @@ const CREDENTIALS: [&str; 6] = [
     "api-key",
     "x-goog-api-key",
 ];
+
+/// Whether a redirect to another origin drops a field named `name`: it is one of
+/// [`CREDENTIALS`], or `marked` (the names carrying a sensitive value) has it.
+pub(crate) fn strips<N: AsRef<str>>(name: &str, marked: &[N]) -> bool {
+    CREDENTIALS.contains(&name) || marked.iter().any(|m| m.as_ref() == name)
+}
 
 impl Entry {
     #[expect(
