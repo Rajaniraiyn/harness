@@ -770,11 +770,11 @@ fn h3_client() -> (Client, impl Fn(net::Url) -> net::BoxFuture<'static, ()>) {
 }
 
 #[cfg(net_test_tls)]
-async fn h3_parked(wait: impl Future<Output = ()>) {
+async fn h3_gate(wait: impl Future<Output = ()>, message: &str) {
     use std::task::Poll;
     let mut wait = std::pin::pin!(wait);
     let mut deadline = std::pin::pin!(rt::sleep(Duration::from_secs(20)));
-    let parked = poll_fn(|cx| {
+    let reached = poll_fn(|cx| {
         if wait.as_mut().poll(cx).is_ready() {
             Poll::Ready(true)
         } else if deadline.as_mut().poll(cx).is_ready() {
@@ -784,7 +784,7 @@ async fn h3_parked(wait: impl Future<Output = ()>) {
         }
     })
     .await;
-    assert!(parked, "QUIC session was never parked");
+    assert!(reached, "{message}");
 }
 
 #[cfg(net_test_tls)]
@@ -836,15 +836,24 @@ fn h3_alt_svc_negotiates_and_transfers_in_both_directions() {
 struct SlowUdp {
     port: u16,
     gate: Option<tokio::sync::oneshot::Sender<()>>,
+    probe: Option<tokio::sync::oneshot::Receiver<()>>,
     stop: Option<tokio::sync::oneshot::Sender<()>>,
     worker: Option<thread::JoinHandle<()>>,
 }
 
 #[cfg(net_test_tls)]
+#[derive(Clone, Copy)]
+enum RelayGate {
+    Start,
+    RetransmittedInitial,
+}
+
+#[cfg(net_test_tls)]
 impl SlowUdp {
-    fn start(server: u16) -> Self {
+    fn start(server: u16, pause_at: RelayGate) -> Self {
         use std::net::{Ipv4Addr, UdpSocket};
 
+        let drop_initial = matches!(pause_at, RelayGate::RetransmittedInitial);
         let loopback = Ipv4Addr::LOCALHOST;
         let front = UdpSocket::bind((loopback, 0)).expect("relay front");
         let back = UdpSocket::bind((loopback, 0)).expect("relay back");
@@ -853,7 +862,8 @@ impl SlowUdp {
             socket.set_nonblocking(true).expect("nonblocking");
         }
         let port = front.local_addr().expect("relay address").port();
-        let (gate, released) = tokio::sync::oneshot::channel();
+        let (gate, mut released) = tokio::sync::oneshot::channel();
+        let (seen, probe) = tokio::sync::oneshot::channel();
         let (stop, mut stopped) = tokio::sync::oneshot::channel();
         let worker = thread::spawn(move || {
             tokio::runtime::Builder::new_current_thread()
@@ -863,10 +873,14 @@ impl SlowUdp {
                 .block_on(async move {
                     let front = tokio::net::UdpSocket::from_std(front).expect("async front");
                     let back = tokio::net::UdpSocket::from_std(back).expect("async back");
-                    tokio::select! {
-                        _ = &mut stopped => return,
-                        _ = released => {}
+                      if !drop_initial {
+                          tokio::select! {
+                              _ = &mut stopped => return,
+                              _ = &mut released => {}
+                          }
                     }
+                      let mut seen = drop_initial.then_some(seen);
+                      let mut initial: Option<(std::net::SocketAddr, Vec<u8>)> = None;
                     let mut outbound = [0u8; 2048];
                     let mut inbound = [0u8; 2048];
                     let mut client = None;
@@ -875,6 +889,28 @@ impl SlowUdp {
                             _ = &mut stopped => break,
                             result = front.recv_from(&mut outbound) => {
                                 let (n, from) = result.expect("relay client datagram");
+                                if let Some(observer) = seen.take() {
+                                    assert!(
+                                        n >= 1200 && outbound[0] & 0xf0 == 0xc0,
+                                        "expected a padded QUIC v1 Initial"
+                                    );
+                                    let dcid = &outbound[6..6 + usize::from(outbound[5])];
+                                    if let Some((first_peer, first_id)) = &initial {
+                                        assert_eq!(
+                                            (&from, dcid), (first_peer, first_id.as_slice()),
+                                            "the same dial should probe after losing its Initial"
+                                        );
+                                        observer.send(()).expect("probe observer");
+                                        tokio::select! {
+                                            _ = &mut stopped => return,
+                                            _ = &mut released => {}
+                                        }
+                                    } else {
+                                        initial = Some((from, dcid.to_vec()));
+                                        seen = Some(observer);
+                                        continue; // Drop the first Initial.
+                                    }
+                                }
                                 client = Some(from);
                                 back.send(&outbound[..n]).await.expect("relay to server");
                             }
@@ -891,6 +927,7 @@ impl SlowUdp {
         Self {
             port,
             gate: Some(gate),
+            probe: drop_initial.then_some(probe),
             stop: Some(stop),
             worker: Some(worker),
         }
@@ -923,7 +960,7 @@ impl Drop for SlowUdp {
 #[test]
 fn h3_handshake_that_loses_to_a_warm_connection_serves_the_next_request() {
     let server = h3::Origin::start();
-    let mut relay = SlowUdp::start(server.port());
+    let mut relay = SlowUdp::start(server.port(), RelayGate::Start);
     let origin = server::start();
     testkit::block_on(async {
         let (client, parked) = h3_client();
@@ -942,10 +979,55 @@ fn h3_handshake_that_loses_to_a_warm_connection_serves_the_next_request() {
         ));
         warm.body.collect(LIMIT).await.unwrap();
         relay.release();
-        h3_parked(parked(net::Url::try_from(url.as_str()).unwrap())).await;
+        h3_gate(
+            parked(net::Url::try_from(url.as_str()).unwrap()),
+            "QUIC session was never parked",
+        )
+        .await;
         let response = get(&client, &url).await;
         assert_eq!(response.version, net::Version::Http3);
         response.body.collect(LIMIT).await.unwrap();
+    });
+}
+
+#[cfg(net_test_tls)]
+#[test]
+fn h3_later_request_can_join_recovery_after_a_lost_initial() {
+    use std::{future::Future, task::Poll};
+
+    let server = h3::Origin::start();
+    let mut relay = SlowUdp::start(server.port(), RelayGate::RetransmittedInitial);
+    let origin = server::start();
+    testkit::block_on(async {
+        let (client, _) = h3_client();
+        let advert = origin.tls_url(&format!("/small?h3_port={}", relay.port));
+        let seed = get(&client, &advert).await;
+        assert_eq!(seed.version, net::Version::Http2);
+        seed.body.collect(LIMIT).await.unwrap();
+
+        let url = origin.tls_url("/small");
+        let fallback = get(&client, &url).await;
+        assert_eq!(fallback.version, net::Version::Http2);
+        fallback.body.collect(LIMIT).await.unwrap();
+        h3_gate(
+            async {
+                relay.probe.take().unwrap().await.expect("Initial probe");
+            },
+            "QUIC never probed after the lost Initial",
+        )
+        .await;
+
+        let mut request = std::pin::pin!(client.send(Request::get(url.as_str()).unwrap()));
+        // Poll the route while the probe is still held, then let that same dial recover.
+        assert!(
+            poll_fn(|cx| Poll::Ready(request.as_mut().poll(cx)))
+                .await
+                .is_pending()
+        );
+        relay.release();
+        let response = request.await.unwrap();
+        assert_eq!(response.version, net::Version::Http3);
+        assert_eq!(response.body.collect(LIMIT).await.unwrap().len(), 1 << 20);
     });
 }
 
