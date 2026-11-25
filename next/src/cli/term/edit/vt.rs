@@ -17,7 +17,7 @@
 //! because no terminal sends them unasked: a query that gets one (XTVERSION, XTGETTCAP) must
 //! enable swallowing explicitly.
 
-use super::{Event, Key, KeyCode, Mods};
+use super::{Event, Key, KeyCode, Mods, buffer::unix_lines};
 
 /// Bracketed paste end marker.
 const PASTE_END: &[u8] = b"\x1b[201~";
@@ -457,9 +457,8 @@ impl Decoder {
                 return None;
             }
             self.state = State::Ground;
-            let body = String::from_utf8_lossy(&std::mem::take(&mut self.paste))
-                .replace("\r\n", "\n")
-                .replace('\r', "\n");
+            let bytes = std::mem::take(&mut self.paste);
+            let body = unix_lines(&String::from_utf8_lossy(&bytes));
             return Some(Input::Event(Event::Paste(body.into())));
         }
         // The held bytes were body after all; `b` may start the marker again (the marker
