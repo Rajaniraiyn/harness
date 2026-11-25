@@ -439,7 +439,10 @@ async fn serve_h2_stream(
     let close = matches!(reply.payload, Payload::Close(_));
     if !header_only {
         match reply.payload {
-            Payload::Fixed(body) | Payload::Close(body) | Payload::Mismatch { body, .. } => {
+            Payload::Fixed(body)
+            | Payload::Close(body)
+            | Payload::Lapse(body, _)
+            | Payload::Mismatch { body, .. } => {
                 send_h2_data(&mut send, body).await?;
             }
             Payload::Pattern { n, .. } => {
@@ -713,6 +716,8 @@ struct Reply<'a> {
 enum Payload {
     Fixed(Bytes),
     Close(Bytes),
+    /// A keep-alive reply, then the connection lapses after the delay.
+    Lapse(Bytes, Duration),
     /// `n` bytes of the pattern, made piece by piece as they are written (the server never
     /// holds the response, so a process-wide memory measure sees only the client's queue);
     /// `chunked` streams them without a `Content-Length`.
@@ -731,7 +736,9 @@ enum Payload {
 impl<'a> Reply<'a> {
     fn new(status: u16, payload: Payload) -> Self {
         let len = match &payload {
-            Payload::Fixed(body) | Payload::Close(body) => Some(body.len()),
+            Payload::Fixed(body) | Payload::Close(body) | Payload::Lapse(body, _) => {
+                Some(body.len())
+            }
             Payload::Mismatch { declared, .. } => Some(*declared),
             Payload::Stall => Some(10),
             Payload::Pattern { n, chunked: false } => Some(*n),
@@ -812,6 +819,10 @@ fn route<'a>(h: &'a Head, server: &Server, origin: Origin) -> Route<'a> {
         "/long" => mismatch(h, 10, 100),
         "/redirect" => redirect(h, server, origin),
         "/close" => text(Payload::Close(Bytes::from_static(b"closing\n"))),
+        "/lapse" => {
+            let after = Duration::from_millis(u64::try_from(h.num("ms", 0)).unwrap_or(u64::MAX));
+            text(Payload::Lapse(Bytes::from_static(b"ok"), after))
+        }
         "/ws" => return Route::WebSocket,
         _ => Reply::new(404, Payload::Fixed(Bytes::new())),
     };
@@ -879,6 +890,13 @@ impl<S: Read + Write> Conn<S> {
             Payload::Fixed(body) | Payload::Close(body) | Payload::Mismatch { body, .. } => {
                 self.out().write_all(&body)?;
                 self.out().flush()
+            }
+            Payload::Lapse(body, after) => {
+                self.out().write_all(&body)?;
+                self.out().flush()?;
+                std::thread::sleep(after);
+                self.close = true;
+                Ok(())
             }
             Payload::Pattern { n, chunked } => {
                 for piece in Pieces::new(n) {

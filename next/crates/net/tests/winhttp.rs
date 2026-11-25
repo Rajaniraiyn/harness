@@ -22,7 +22,7 @@ use std::{
 };
 
 use futures_core::Stream;
-use net::{Body, Bytes, Client, Config, Kind, Method, Proxy, Request, Response, Text, ws::Message};
+use net::{Body, Bytes, Client, Config, Kind, Proxy, Request, Response, Text, ws::Message};
 use support::server;
 
 const WAIT: Duration = Duration::from_secs(5);
@@ -411,58 +411,6 @@ fn multiplexed_streams_report_short_and_long_bodies() {
             assert_eq!(error.kind, Kind::Protocol, "{path}: {error}");
         }
     });
-}
-
-/// The server may have committed a request before it dropped the connection: a POST that met a
-/// dead reused connection is an error, never a second send. A PUT is sent again.
-#[test]
-fn a_post_is_not_replayed_after_a_reused_connection_dies() {
-    for (method, replayed) in [(Method::Post, false), (Method::Put, true)] {
-        let (listener, url) = listener();
-        let spare = listener.try_clone().unwrap();
-        let fixture = thread::spawn(move || {
-            let mut first = accept(&listener);
-            assert!(read_request(&mut first).starts_with("GET / HTTP/1.1"));
-            first
-                .get_mut()
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\none")
-                .unwrap();
-            let head = read_request(&mut first);
-            assert!(head.starts_with(&format!("{} /again HTTP/1.1", method.as_str())));
-            first.read_exact(&mut [0; 4]).unwrap();
-            first.get_mut().shutdown(Shutdown::Both).unwrap();
-            if replayed {
-                let mut second = accept(&listener);
-                assert!(read_request(&mut second).starts_with(&head[..head.find('\r').unwrap()]));
-                second
-                    .get_mut()
-                    .write_all(
-                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
-                    )
-                    .unwrap();
-            }
-        });
-        rt::block_on(async {
-            let client = client();
-            assert_eq!(body(get(&client, &url).await).await, "one");
-            let mut request =
-                Request::post(format!("{url}again").as_str(), Bytes::from_static(b"data")).unwrap();
-            request.method = method;
-            let result = client.send(request).await;
-            if replayed {
-                assert_eq!(body(result.expect("sent again")).await, "ok");
-            } else {
-                result.expect_err("committed once and not answered");
-                spare.set_nonblocking(true).unwrap();
-                assert_eq!(
-                    spare.accept().unwrap_err().kind(),
-                    std::io::ErrorKind::WouldBlock,
-                    "no second connection carried it again"
-                );
-            }
-        });
-        fixture.join().unwrap();
-    }
 }
 
 /// A streaming request body is polled by the caller's task, never from a WinHTTP callback

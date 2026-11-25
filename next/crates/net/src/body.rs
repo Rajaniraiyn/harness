@@ -110,6 +110,15 @@ impl Body {
         }
     }
 
+    /// The bytes of an in-memory body; `None` for an empty or streaming one.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub(crate) fn in_memory(&self) -> Option<&Bytes> {
+        match &self.repr {
+            Repr::Full(bytes) => Some(bytes),
+            _ => None,
+        }
+    }
+
     /// The exact length in bytes when known; the length still to be yielded for in-memory bodies.
     #[must_use]
     #[expect(

@@ -26,6 +26,7 @@ use super::{
 use crate::{
     Body, Bytes, Code, Error, Headers, Kind, Method, Request, Response, Url, Version,
     exchange::{self, BodySender, Pushed, Sender},
+    transport::{self, Connection, Replay},
     ws,
 };
 
@@ -370,19 +371,12 @@ struct Driver {
     owed: Option<u64>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Connection {
-    Reused,
-    Fresh,
-    Answered,
-}
-
-/// Whether a request that failed may be sent again. A reused connection the server closed may
-/// have closed it after committing the request, so only a method whose repeat is harmless
-/// (RFC 9110 §9.2.2) is: the OS stack would replay a POST just the same.
-fn can_resend(method: Method, connection: Connection, code: Code, resends: u8) -> bool {
-    method.is_idempotent()
-        && connection == Connection::Reused
+/// Whether a request that failed goes out again: the shared rule ([`transport::resend`]), when
+/// WinHTTP reports the connection lost. Each resend may meet another stale pooled connection
+/// (a server closing all its idle ones at once), so the rule applies again up to
+/// [`MAX_RESENDS`] times; a fresh connection ends it.
+fn can_resend(connection: Connection, body: Replay, code: Code, resends: u8) -> bool {
+    transport::resend(connection, body)
         && resends < MAX_RESENDS
         && matches!(
             code,
@@ -521,9 +515,9 @@ impl Driver {
     }
 
     fn on_error(&mut self, transfer: &Arc<Transfer>, error: Error) -> Result<(), Error> {
-        if (self.full.is_some() || self.phase == Phase::Sending)
-            && can_resend(self.method, self.connection, error.code, self.resends)
-        {
+        // A streamed body is replayable only before its first poll (the head is still sending).
+        let replayable = self.full.is_some() || self.phase == Phase::Sending;
+        if can_resend(self.connection, replayable.into(), error.code, self.resends) {
             self.close();
             self.resends += 1;
             return self.begin(transfer);
@@ -892,22 +886,19 @@ mod tests {
     };
 
     #[test]
-    fn resends_only_an_idempotent_request_on_a_stale_connection_at_most_fifty_times() {
+    fn resends_on_a_stale_connection_at_most_fifty_times() {
         let lost = Code::WinHttp(wh::ERROR_WINHTTP_CONNECTION_ERROR);
-        assert!(can_resend(Method::Get, Connection::Reused, lost, 49));
-        assert!(can_resend(Method::Put, Connection::Reused, lost, 0));
-        assert!(!can_resend(Method::Get, Connection::Reused, lost, 50));
-        assert!(!can_resend(Method::Get, Connection::Fresh, lost, 0));
-        assert!(!can_resend(Method::Get, Connection::Answered, lost, 0));
+        assert!(can_resend(Connection::Reused, Replay::Possible, lost, 49));
+        assert!(!can_resend(Connection::Reused, Replay::Possible, lost, 50));
+        assert!(!can_resend(Connection::Reused, Replay::Gone, lost, 0));
+        assert!(!can_resend(Connection::Fresh, Replay::Possible, lost, 0));
+        assert!(!can_resend(Connection::Answered, Replay::Possible, lost, 0));
         assert!(!can_resend(
-            Method::Get,
             Connection::Reused,
+            Replay::Possible,
             Code::WinHttp(wh::ERROR_WINHTTP_TIMEOUT),
             0
         ));
-        // The server may have committed the request before it dropped the connection.
-        assert!(!can_resend(Method::Post, Connection::Reused, lost, 0));
-        assert!(!can_resend(Method::Patch, Connection::Reused, lost, 0));
     }
 
     #[test]

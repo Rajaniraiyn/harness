@@ -10,7 +10,7 @@ mod support;
 use std::{
     future::poll_fn,
     io::{BufRead, BufReader, Read, Write},
-    net::{Shutdown, TcpListener},
+    net::TcpListener,
     num::NonZeroUsize,
     pin::Pin,
     sync::{
@@ -23,7 +23,7 @@ use std::{
 };
 
 use futures_core::Stream;
-use net::{Body, Bytes, Client, Config, Kind, Method, Proxy, Request, Response, ws::Message};
+use net::{Body, Bytes, Client, Config, Kind, Proxy, Request, Response, ws::Message};
 use support::server;
 
 const LIMIT: NonZeroUsize = NonZeroUsize::new(2 << 20).expect("nonzero limit");
@@ -420,70 +420,6 @@ fn read_request(reader: &mut impl BufRead) -> (String, usize) {
         {
             length = value.trim().parse().expect("length");
         }
-    }
-}
-
-/// The server may have committed a request before it dropped the connection: a POST that met a
-/// dead reused connection is an error, never a second send. A PUT is sent again.
-#[test]
-fn a_post_is_not_replayed_after_a_reused_connection_dies() {
-    for (method, replayed) in [(Method::Post, false), (Method::Put, true)] {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let spare = listener.try_clone().unwrap();
-        let peer = thread::spawn(move || {
-            let (mut first, _) = listener.accept().unwrap();
-            first
-                .set_read_timeout(Some(Duration::from_secs(5)))
-                .unwrap();
-            let mut reader = BufReader::new(first.try_clone().unwrap());
-            assert_eq!(read_request(&mut reader).0, "GET /one HTTP/1.1");
-            first
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\none")
-                .unwrap();
-            let (head, length) = read_request(&mut reader);
-            assert_eq!(head, format!("{} /two HTTP/1.1", method.as_str()));
-            reader.read_exact(&mut vec![0; length]).unwrap();
-            first.shutdown(Shutdown::Both).unwrap();
-            if replayed {
-                let (mut second, _) = listener.accept().unwrap();
-                second
-                    .set_read_timeout(Some(Duration::from_secs(5)))
-                    .unwrap();
-                let mut reader = BufReader::new(second.try_clone().unwrap());
-                assert_eq!(read_request(&mut reader).0, head);
-                second
-                    .write_all(
-                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
-                    )
-                    .unwrap();
-            }
-        });
-        testkit::block_on(async {
-            let client = client();
-            let response = get(&client, &format!("http://{addr}/one")).await;
-            assert_eq!(response.body.collect(LIMIT).await.unwrap(), b"one"[..]);
-            let mut request = Request::post(
-                format!("http://{addr}/two").as_str(),
-                Bytes::from_static(b"data"),
-            )
-            .unwrap();
-            request.method = method;
-            let result = client.send(request).await;
-            if replayed {
-                let response = result.expect("an idempotent request is sent again");
-                assert_eq!(response.body.collect(LIMIT).await.unwrap(), b"ok"[..]);
-            } else {
-                result.expect_err("the POST was committed once and not answered");
-                spare.set_nonblocking(true).unwrap();
-                assert_eq!(
-                    spare.accept().unwrap_err().kind(),
-                    std::io::ErrorKind::WouldBlock,
-                    "no second connection carried it again"
-                );
-            }
-        });
-        peer.join().unwrap();
     }
 }
 
@@ -964,7 +900,11 @@ impl SlowUdp {
     }
 
     fn release(&mut self) {
-        self.gate.take().expect("released once").send(()).expect("relay running");
+        self.gate
+            .take()
+            .expect("released once")
+            .send(())
+            .expect("relay running");
     }
 }
 
