@@ -160,6 +160,10 @@ pub(super) struct Permit {
 }
 
 impl Permit {
+    pub(super) fn is_pilot(&self) -> bool {
+        self.pilot.is_some()
+    }
+
     pub(super) fn connected(&mut self, protocol: u32) {
         let state = match protocol {
             0 => State::Serial,

@@ -36,7 +36,6 @@ const FLAGS: u32 = wh::WINHTTP_CALLBACK_FLAG_SENDREQUEST_COMPLETE
     | wh::WINHTTP_CALLBACK_FLAG_READ_COMPLETE
     | wh::WINHTTP_CALLBACK_FLAG_WRITE_COMPLETE
     | wh::WINHTTP_CALLBACK_FLAG_REQUEST_ERROR
-    | wh::WINHTTP_CALLBACK_STATUS_SENDING_REQUEST
     | wh::WINHTTP_CALLBACK_STATUS_CONNECTED_TO_SERVER
     | wh::WINHTTP_CALLBACK_STATUS_RESPONSE_RECEIVED;
 const PROTOCOL: Error = Error::new(Kind::Protocol, "WinHTTP body framing");
@@ -243,6 +242,7 @@ impl Transfer {
             read_size: READ_MIN,
             owed: None,
             length_frames: false,
+            tail: None,
         });
         self.post(Event::Start);
         upload
@@ -383,6 +383,9 @@ struct Driver {
     /// its end. On HTTP/2 and HTTP/3 the stream's end is read too, so a body longer than
     /// declared fails (`REQUIRE_STREAM_END`).
     length_frames: bool,
+    /// The last of the declared bytes on HTTP/2 and HTTP/3, kept until the stream's end has
+    /// been read too and then delivered right before it: the consumer's one wake finds both.
+    tail: Option<Bytes>,
 }
 
 /// Whether a request that failed goes out again: the shared rule ([`transport::resend`]), when
@@ -438,6 +441,12 @@ impl Driver {
             None => Framing::Chunked,
         };
         add_headers(request.raw(), &self.headers, framing)?;
+        // Only the pilot of a dial learns the protocol when the connection is chosen.
+        let flags = if self.dial.is_pilot() {
+            FLAGS | wh::WINHTTP_CALLBACK_STATUS_SENDING_REQUEST
+        } else {
+            FLAGS
+        };
         let attempt = Arc::new(Attempt {
             gate: Gate::new(request),
             connect: Arc::new(connect),
@@ -449,7 +458,7 @@ impl Driver {
         });
         let context = attempt
             .gate
-            .call(|h| ffi::attach(h, &attempt, Some(callback), FLAGS))?;
+            .call(|h| ffi::attach(h, &attempt, Some(callback), flags))?;
         self.attempt = Some(Arc::clone(&attempt));
         {
             let mut active = lock(&transfer.active);
@@ -765,6 +774,9 @@ impl Driver {
         self.close();
         self.phase = Phase::Done;
         if let Output::Body(sender) = std::mem::replace(&mut self.output, Output::Done) {
+            if let Some(tail) = self.tail.take() {
+                sender.push_quiet(tail);
+            }
             sender.end();
         }
     }
@@ -776,6 +788,9 @@ impl Driver {
         match std::mem::replace(&mut self.output, Output::Done) {
             Output::Head(sender) => sender.fail(error),
             Output::Body(sender) => {
+                if let Some(tail) = self.tail.take() {
+                    sender.push_quiet(tail);
+                }
                 sender.fail(
                     if matches!(error.kind, Kind::Connect | Kind::Io | Kind::Cancelled) {
                         Error {
@@ -844,6 +859,9 @@ impl Driver {
         }
         // SAFETY: READ_COMPLETE reports the number of bytes WinHTTP initialized.
         unsafe { data.set_len(size) };
+        let completes = self
+            .owed
+            .is_some_and(|owed| (1..=size as u64).contains(&owed));
         self.owed = self.owed.map(|len| len.saturating_sub(size as u64));
         // The exchange counts and holds what it is given: a short read does not keep the
         // buffer it was asked for.
@@ -852,7 +870,15 @@ impl Driver {
         } else {
             Bytes::from(data)
         };
+        if completes && !self.length_frames {
+            self.tail = Some(chunk);
+            return self.read_next();
+        }
+        let tail = self.tail.take();
         let body = self.body()?;
+        if let Some(tail) = tail {
+            body.push_quiet(tail);
+        }
         match body.push(chunk) {
             Pushed::Cancelled => self.finish(),
             Pushed::Full if body.stopped() => self.phase = Phase::Paused,
