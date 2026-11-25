@@ -84,6 +84,11 @@ impl From<bool> for Replay {
 ///
 /// libcurl applies the same rule inside `curl_multi` (`Curl_retry_request`); the curl
 /// transport only makes its body replayable.
+///
+/// Backend limit, measured on curl (Linux) and WinHTTP: a reused connection that closes
+/// inside the status line (`HTTP/1.` and the end) counts as "no response byte" for both, and
+/// the request is sent again; the origin reads the POST twice. Neither backend reports the
+/// partial bytes, so this cannot be told apart from a connection closed before any.
 #[cfg(windows)]
 pub(crate) const fn resend(connection: Connection, body: Replay) -> bool {
     matches!((connection, body), (Connection::Reused, Replay::Possible))

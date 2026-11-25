@@ -262,7 +262,6 @@ pub(super) fn headers_ex(
 ) -> Option<Result<(), Error>> {
     const WORDS: usize = 4096 / size_of::<usize>();
     const INSUFFICIENT: u32 = 122;
-    const CP_UTF8: u32 = 65001;
     let query = newer().headers?;
     let mut stack = [std::mem::MaybeUninit::<usize>::uninit(); WORDS];
     let mut heap = Vec::new();
@@ -282,7 +281,7 @@ pub(super) fn headers_ex(
                 h,
                 wh::WINHTTP_QUERY_EX_ALL_HEADERS | wh::WINHTTP_QUERY_FLAG_WIRE_ENCODING,
                 0,
-                CP_UTF8,
+                0, // the code page is unused with the wire-encoding flag
                 ptr::null_mut(),
                 ptr::null(),
                 buffer.as_mut_ptr().cast(),

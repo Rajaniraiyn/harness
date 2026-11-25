@@ -7,7 +7,7 @@
 //!   is a field with an empty value; unknown fields are ignored.
 //! - `id` sets the last event id (ignored if it contains NUL); every event carries it.
 //!   `retry` counts only when all ASCII digits and rides on the next dispatched event.
-//! - One leading UTF-8 BOM is stripped. Invalid UTF-8 is a [`Kind::Protocol`] error.
+//! - One leading UTF-8 BOM is stripped, wherever the chunks are cut. Invalid UTF-8 is a [`Kind::Protocol`] error.
 //! - An event (its raw bytes, terminator included) larger than the limit is
 //!   [`Kind::BodyLimit`]. A partial event at the end of the stream is discarded.
 //!
@@ -74,13 +74,23 @@ pub struct Events<S = Body> {
     scan: Scan,
     /// What the stream remembers between events.
     state: State,
+    bom: Bom,
     done: bool,
+}
+
+/// The leading byte order mark: the stream's first bytes are matched against it before any
+/// line is scanned, so a chunk edge inside it changes nothing.
+#[derive(Clone, Copy)]
+enum Bom {
+    /// This many leading bytes of the mark have arrived and are held back.
+    Held(u8),
+    /// Decided: the mark was stripped, or the stream began with something else.
+    Done,
 }
 
 /// What the stream remembers between events.
 struct State {
-    /// The BOM check is still due (nothing parsed yet).
-    first: bool,
+    /// Owned (never a slice of a chunk), so it pins no more than its own bytes.
     id: Option<Text>,
     retry: Option<Duration>,
 }
@@ -105,8 +115,8 @@ impl<S> Events<S> {
             text: Text::default(),
             residue: BytesMut::new(),
             scan: Scan::new(),
+            bom: Bom::Held(0),
             state: State {
-                first: true,
                 id: None,
                 retry: None,
             },
@@ -128,6 +138,9 @@ impl<S> Events<S> {
 
     /// Takes the next raw event off the pending input, counting its bytes into `spent`.
     fn take(&mut self, spent: &mut usize) -> Result<Taken, Error> {
+        if matches!(self.bom, Bom::Held(_)) && self.skip_bom() {
+            return Ok(Taken::More);
+        }
         // The LF of a CRLF whose CR ended the last event is no part of the next one.
         if self.residue.is_empty()
             && self.pos < self.chunk.len()
@@ -140,8 +153,9 @@ impl<S> Events<S> {
         // it lies, in one pass. Anything else (a cut anywhere, invalid text) takes the general
         // path below.
         if self.residue.is_empty()
-            && let Some(Parsed { used, event }) = parse(&self.text, self.pos, &mut self.state)
+            && let Some(parsed) = parse(&self.text, self.pos, self.limit, &self.state)?
         {
+            let used = parsed.used;
             // A blank line ended by a CR at the end of the chunk owns the LF that may follow:
             // it is charged here, as when both arrive together.
             self.pos += used;
@@ -153,17 +167,51 @@ impl<S> Events<S> {
                 self.scan.owe_lf();
             }
             *spent += used;
-            return Ok(event.map_or(Taken::Skipped, Taken::Event));
+            return Ok(self.commit(parsed));
         }
         let Some(block) = self.take_block()? else {
             return Ok(Taken::More);
         };
         let text = Text::try_from(block)
             .map_err(|_| Error::new(Kind::Protocol, "invalid UTF-8 in event stream"))?;
-        let Parsed { used, event } = parse(&text, 0, &mut self.state)
+        let parsed = parse(&text, 0, self.limit, &self.state)?
             .ok_or_else(|| Error::new(Kind::Protocol, "truncated event"))?;
-        *spent += used;
-        Ok(event.map_or(Taken::Skipped, Taken::Event))
+        *spent += parsed.used;
+        Ok(self.commit(parsed))
+    }
+
+    /// Takes in what an accepted event changed in the stream's memory.
+    fn commit(&mut self, parsed: Parsed) -> Taken {
+        if let IdChange::Set(id) = parsed.id {
+            self.state.id = id;
+        }
+        self.state.retry = parsed.retry;
+        parsed.event.map_or(Taken::Skipped, Taken::Event)
+    }
+
+    /// Matches the pending input against the byte order mark at the start of the stream.
+    /// `true`: it ended inside the mark (more input decides).
+    fn skip_bom(&mut self) -> bool {
+        let Bom::Held(held) = self.bom else {
+            return false;
+        };
+        let want = &BOM[usize::from(held)..];
+        let rest = &self.chunk[self.pos..];
+        let n = rest.iter().zip(want).take_while(|(a, b)| a == b).count();
+        if n == want.len() {
+            self.pos += n;
+            self.bom = Bom::Done;
+        } else if n == rest.len() {
+            self.pos += n;
+            self.bom = Bom::Held(held + u8::try_from(n).unwrap_or_default());
+            return true;
+        } else {
+            // Not the mark after all: what was held is the start of the first line.
+            self.residue.extend_from_slice(&BOM[..usize::from(held)]);
+            self.scan.line_empty &= held == 0;
+            self.bom = Bom::Done;
+        }
+        false
     }
 
     /// Scans the pending chunk for the end of the current event (a blank line) and returns the
@@ -213,6 +261,17 @@ struct Parsed {
     /// The raw bytes it spans, terminator included.
     used: usize,
     event: Option<Event>,
+    /// What the event did to the last event id.
+    id: IdChange,
+    /// The `retry` still to ride on a later event.
+    retry: Option<Duration>,
+}
+
+/// What an event does to the last event id.
+enum IdChange {
+    Keep,
+    /// Sets it (`None` clears it).
+    Set(Option<Text>),
 }
 
 /// The fields a line can set.
@@ -224,25 +283,30 @@ enum Field {
     Retry,
 }
 
-/// Parses the event that starts at `text[from..]`, one pass over its lines, and applies it to
-/// `state`. `None` when no blank line ends it in `text` yet (`state` untouched). Its long
-/// fields share `text`. A leading byte order mark is stripped while `state.first`.
-fn parse(text: &Text, from: usize, state: &mut State) -> Option<Parsed> {
+/// Parses the event that starts at `text[from..]`, one pass over its lines. `Ok(None)` when
+/// no blank line ends it in `text` yet; [`Kind::BodyLimit`] as soon as it outgrows `limit`,
+/// before any field is built. Its long fields share `text`; `state` is only read: what the
+/// event changes in it is in [`Parsed`], for the caller to commit once it accepts the event.
+fn parse(text: &Text, from: usize, limit: usize, state: &State) -> Result<Option<Parsed>, Error> {
     let input = text.as_str().as_bytes();
     let mut at = from;
-    if state.first && input.get(at..)?.starts_with(BOM) {
-        at += BOM.len();
-    }
-    let (mut name, mut data, mut id, mut retry) = (None, None::<Text>, None, None);
+    let (mut name, mut data, mut id, mut retry) = (None, None::<Text>, IdChange::Keep, None);
     let mut joined = String::new();
     loop {
-        let rest = input.get(at..)?;
-        let end = line_end(rest)?;
+        let Some(rest) = input.get(at..) else {
+            return Ok(None);
+        };
+        let Some(end) = line_end(rest) else {
+            return Ok(None);
+        };
         let line = &rest[..end];
         let start = at;
         at += end + 1;
         if rest[end] == b'\r' && input.get(at) == Some(&b'\n') {
             at += 1;
+        }
+        if at - from > limit {
+            return Err(over_limit());
         }
         let Some(&first) = line.first() else {
             break;
@@ -273,7 +337,7 @@ fn parse(text: &Text, from: usize, state: &mut State) -> Option<Parsed> {
                 name = (!value.is_empty()).then(|| text.substr(value));
             }
             Field::Id if input[value.clone()].iter().all(|&byte| byte != 0) => {
-                id = Some((!value.is_empty()).then(|| text.substr(value)));
+                id = IdChange::Set((!value.is_empty()).then(|| text.substr(value).detached()));
             }
             Field::Retry
                 if !value.is_empty() && input[value.clone()].iter().all(u8::is_ascii_digit) =>
@@ -287,24 +351,26 @@ fn parse(text: &Text, from: usize, state: &mut State) -> Option<Parsed> {
             _ => {}
         }
     }
-    state.first = false;
-    if let Some(id) = id {
-        state.id = id;
-    }
-    state.retry = retry.or(state.retry);
     if !joined.is_empty() {
         data = Some(Text::from(joined));
     }
+    let retry = retry.or(state.retry);
     let event = data.map(|data| Event {
         event: name,
         data,
-        id: state.id.clone(),
-        retry: state.retry.take(),
+        id: match &id {
+            IdChange::Keep => state.id.clone(),
+            IdChange::Set(id) => id.clone(),
+        },
+        retry,
     });
-    Some(Parsed {
+    Ok(Some(Parsed {
         used: at - from,
+        // A dispatched event takes the announced delay with it.
+        retry: if event.is_some() { None } else { retry },
+        id,
         event,
-    })
+    }))
 }
 
 /// Where the value of field `name` starts in `line` (`name`, `name:` or `name: value`), or
@@ -691,6 +757,70 @@ mod tests {
         assert_eq!(ok(&[b"\xEF", b"\xBB", b"\xBFdata: x\n\n"]), want);
         // Only at the stream start: later, it is part of the field name.
         assert_eq!(ok(&[b"data: x\n\n\xEF\xBB\xBFdata: y\n\n"]), want);
+    }
+
+    /// The mark and the line end after it, cut at every point (and in three): the same as in
+    /// one chunk.
+    #[test]
+    fn a_bom_cut_by_chunks_decodes_like_one_chunk() {
+        const INPUT: &[u8] = b"\xef\xbb\xbf\ndata: x\n\n";
+        let want = vec![ev(None, "x", None, None)];
+        assert_eq!(ok(&[INPUT]), want);
+        for k in 1..INPUT.len() {
+            assert_eq!(ok(&[&INPUT[..k], &INPUT[k..]]), want, "split at {k}");
+            for j in k + 1..INPUT.len() {
+                let parts = [&INPUT[..k], &INPUT[k..j], &INPUT[j..]];
+                assert_eq!(ok(&parts), want, "splits at {k}, {j}");
+            }
+        }
+    }
+
+    /// Bytes that began like the mark but are another character stay in the first line.
+    #[test]
+    fn a_held_back_mark_prefix_that_is_not_the_mark_is_content() {
+        let want = vec![ev(None, "y", None, None)];
+        // U+FEFE: a first line of that one character names no field.
+        assert_eq!(ok(&[b"\xef\xbb", b"\xbe\n\ndata: y\n\n"]), want);
+        assert_eq!(ok(&[b"\xef", b"\xbb\xbe\n\ndata: y\n\n"]), want);
+        assert_eq!(ok(&[b"\xef\xbb\xbe\n\ndata: y\n\n"]), want);
+    }
+
+    /// An event over the cap in one chunk fails before it changes what the stream remembers.
+    #[test]
+    fn an_oversize_event_in_one_chunk_leaves_the_stream_state_alone() {
+        let limit = NonZeroUsize::new(64).expect("nonzero");
+        let mut input = b"data: ok\n\nid: gone\nretry: 9\n".to_vec();
+        input.extend(b"data: 0123456789\n".repeat(1000));
+        input.push(b'\n');
+        let mut events = Events::with_limit(chunks(&[&input]), limit);
+        let got = drain(&mut events);
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert_eq!(got[0].as_ref().expect("first"), &ev(None, "ok", None, None));
+        assert_eq!(got[1].as_ref().expect_err("cap").kind, Kind::BodyLimit);
+        assert_eq!(events.last_event_id(), None);
+    }
+
+    /// A long id kept across events does not keep the chunk it arrived in alive.
+    #[test]
+    fn a_long_id_is_copied_out_of_its_chunk() {
+        let id = "i".repeat(40);
+        let mut input = format!("id: {id}\ndata: a\n\n").into_bytes();
+        input.extend(b"data: b\n\n".repeat(100));
+        let chunk = Bytes::from(input);
+        let (start, end) = (
+            chunk.as_ptr() as usize,
+            chunk.as_ptr() as usize + chunk.len(),
+        );
+        let mut events = Events::new(Chunks(VecDeque::from([Ok(chunk)])));
+        let got = drain(&mut events);
+        assert_eq!(got.len(), 101);
+        for event in got {
+            let kept = event.expect("event").id.expect("id").into_bytes();
+            let at = kept.as_ptr() as usize;
+            assert_eq!(kept, id.as_bytes());
+            assert!(at < start || at >= end, "the id is a slice of the chunk");
+        }
+        assert_eq!(events.last_event_id(), Some(id.as_str()));
     }
 
     #[test]

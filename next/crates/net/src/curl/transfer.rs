@@ -5,6 +5,12 @@
 //! they join a multi), then runs only under the engine's dispatch (`multi.rs`). Its curl
 //! callbacks borrow it through the raw pointer curl holds: nothing else touches it while
 //! a curl call runs.
+//!
+//! A body that is in memory is handed to curl as `POSTFIELDS`, so curl can rewind it for its
+//! own retry of a request lost on a reused connection (`transport::resend` has the rule).
+//! Backend limit: a reused connection that closes inside the first status line is retried
+//! too (measured on the Linux VM: the origin read the POST twice); libcurl reports no partial
+//! status line to tell it from a connection closed before any byte.
 
 use std::{
     collections::VecDeque,

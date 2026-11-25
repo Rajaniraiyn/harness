@@ -73,6 +73,8 @@ struct Session {
     #[cfg(any(test, net_test_tls))]
     insecure_tls: bool,
     dials: Option<dial::Dials>,
+    /// The `WINHTTP_OPTION_AUTOLOGON_POLICY` level, a request-handle option.
+    autologon: u32,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -123,13 +125,6 @@ impl Session {
             // A stalled QUIC negotiation falls back to TCP. Client still owns cancellation.
             let _ = ffi::set(h, wh::WINHTTP_OPTION_HTTP3_HANDSHAKE_TIMEOUT, 2_000);
         }
-        // Also governs the credentials of a PAC download, so it is a session option.
-        let credentials = match config.autologon {
-            Autologon::Never => wh::WINHTTP_AUTOLOGON_SECURITY_LEVEL_HIGH,
-            Autologon::Intranet => wh::WINHTTP_AUTOLOGON_SECURITY_LEVEL_MEDIUM,
-            Autologon::Always => wh::WINHTTP_AUTOLOGON_SECURITY_LEVEL_LOW,
-        };
-        ffi::set(h, wh::WINHTTP_OPTION_AUTOLOGON_POLICY, credentials)?;
         let _ = ffi::set(h, wh::WINHTTP_OPTION_ASSURED_NON_BLOCKING_CALLBACKS, 1);
         let _ = ffi::set(h, wh::WINHTTP_OPTION_IPV6_FAST_FALLBACK, 1);
         let _ = ffi::set(h, wh::WINHTTP_OPTION_TLS_FALSE_START, 1);
@@ -155,6 +150,11 @@ impl Session {
             #[cfg(any(test, net_test_tls))]
             insecure_tls: config.insecure_tls,
             dials: h3.then(dial::Dials::default),
+            autologon: match config.autologon {
+                Autologon::Never => wh::WINHTTP_AUTOLOGON_SECURITY_LEVEL_HIGH,
+                Autologon::Intranet => wh::WINHTTP_AUTOLOGON_SECURITY_LEVEL_MEDIUM,
+                Autologon::Always => wh::WINHTTP_AUTOLOGON_SECURITY_LEVEL_LOW,
+            },
         })
     }
 
@@ -204,6 +204,7 @@ impl Session {
             wh::WINHTTP_OPTION_DISABLE_FEATURE,
             wh::WINHTTP_DISABLE_COOKIES,
         )?;
+        ffi::set(h, wh::WINHTTP_OPTION_AUTOLOGON_POLICY, self.autologon)?;
         if lane == Lane::Http3 {
             ffi::set(h, ENABLE_HTTP, H2 | H3)?;
         }
@@ -318,6 +319,15 @@ fn head(h: Raw, url: Url) -> Result<Head, Error> {
     })
 }
 
+/// The header lines of a `WINHTTP_QUERY_RAW_HEADERS_CRLF` text: the status line and the
+/// empty lines are skipped.
+fn header_lines(raw: &str) -> impl Iterator<Item = &str> {
+    raw.trim_end_matches('\0')
+        .split_terminator("\r\n")
+        .skip(1)
+        .filter(|line| !line.is_empty())
+}
+
 /// The header lines of the classic query, for a winhttp.dll without `WinHttpQueryHeadersEx`.
 fn raw_headers(
     h: Raw,
@@ -353,19 +363,25 @@ fn raw_headers(
     };
     ffi::check(ok, "WinHttpQueryHeaders")?;
     let raw = String::from_utf16_lossy(&buffer[..size as usize / 2]);
-    // The first line is the status line.
-    for line in raw
-        .trim_end_matches('\0')
-        .split_terminator(
-            "
-
-",
-        )
-        .skip(1)
-        .filter(|line| !line.is_empty())
-    {
+    for line in header_lines(&raw) {
         let (name, value) = line.split_once(':').ok_or(BAD)?;
         field(name.as_bytes(), value.as_bytes())?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod header_tests {
+    use super::header_lines;
+
+    #[test]
+    fn crlf_head_yields_every_header_line_without_the_status_line() {
+        let raw =
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nSet-Cookie: a=1\r\nSet-Cookie: b=2\r\n\r\n\0";
+        assert_eq!(
+            header_lines(raw).collect::<Vec<_>>(),
+            ["Content-Length: 2", "Set-Cookie: a=1", "Set-Cookie: b=2"]
+        );
+        assert_eq!(header_lines("HTTP/1.1 204 No Content\r\n\r\n").count(), 0);
+    }
 }
