@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use atomic_waker::AtomicWaker;
 
 pub mod agent;
+pub mod timer_workload;
 
 /// 13-byte body served at `/small`.
 pub const SMALL_BODY: &[u8] = b"hello, world\n";
@@ -930,7 +931,12 @@ pub mod runtime {
                 E::spawn(fanout::<E>(n)).await
             }),
             "pingpong" => warm(&rt, sizes.pingpong, "rtt_ns", pingpong::<E>),
-            "timers" => warm(&rt, sizes.timers, "late_us", timers::<E>),
+            "timers" => rt.block_on(crate::timer_workload::run(
+                sizes.timers,
+                |deadline| async move {
+                    E::sleep(deadline.saturating_duration_since(Instant::now())).await;
+                },
+            )),
             "blocking" => warm(&rt, sizes.blocking, "", blocking::<E>),
             "cpu" => {
                 let serial = crate::cpu_serial_chunk();
@@ -1023,25 +1029,6 @@ pub mod runtime {
         let lat = driver.await;
         echo.await;
         lat
-    }
-
-    /// `n` mostly-idle tasks each woken once by a 1–10 ms timer; reports lateness.
-    async fn timers<E: Exec>(n: usize) -> Vec<u64> {
-        let joins: Vec<_> = (0..n)
-            .map(|i| {
-                E::spawn(async move {
-                    let d = crate::timer_duration(i);
-                    let t = Instant::now();
-                    E::sleep(d).await;
-                    ns_since(t).saturating_sub(d.as_nanos() as u64) / 1000
-                })
-            })
-            .collect();
-        let mut late = Vec::with_capacity(n);
-        for j in joins {
-            late.push(j.await);
-        }
-        late
     }
 
     /// `n` tiny `spawn_blocking` calls in flight at once.

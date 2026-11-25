@@ -517,6 +517,13 @@ fn command(options: &Options, s: &System, case: &str, url: &str) -> Option<Comma
     let proto = protocol_case(case);
     let mut flavor = s.flavor;
     let mut name = s.bin;
+    if s.baseline && case == "timers" {
+        // The legacy child measured a concurrent batch of timer tasks.
+        name = match name {
+            "bench-rt" => "bench-rt-matched",
+            _ => return None,
+        };
+    }
     if let Some((version, _)) = proto
         && s.baseline
         && let Some(old) = old_protocol_bin(name)
@@ -549,20 +556,21 @@ fn command(options: &Options, s: &System, case: &str, url: &str) -> Option<Comma
     };
     let idle = ((options.idle as f64 * options.scale).ceil() as u64).max(1);
     let soak = bench::scale(options.soak, options.scale);
-    let child_case =
-        if matches!(s.bin, "bench-quinn" | "bench-msquic" | "bench-reqwest-h3") || name != s.bin {
-            let (version, scenario) = proto?;
-            if name == s.bin && version != "h3" && s.flavor != version {
-                return None;
-            }
-            scenario
-        } else if case == "conc_loaded" {
-            "conc"
-        } else if s.baseline && case == "agent_idle" {
-            "agent"
-        } else {
-            case
-        };
+    let child_case = if matches!(s.bin, "bench-quinn" | "bench-msquic" | "bench-reqwest-h3")
+        || (s.baseline && proto.is_some() && name != s.bin)
+    {
+        let (version, scenario) = proto?;
+        if name == s.bin && version != "h3" && s.flavor != version {
+            return None;
+        }
+        scenario
+    } else if case == "conc_loaded" {
+        "conc"
+    } else if s.baseline && case == "agent_idle" {
+        "agent"
+    } else {
+        case
+    };
     cmd.args([child_case, url, flavor]);
     if s.baseline {
         // fb6805d binaries read their original environment protocol.
@@ -596,6 +604,7 @@ fn twins(group: &mut Group, options: &Options) {
         }
         if options.base.as_ref().is_some_and(|p| {
             exe(p, twin.bin).is_file()
+                || (twin.bin == "bench-rt" && exe(p, "bench-rt-matched").is_file())
                 || old_protocol_bin(twin.bin).is_some_and(|bin| exe(p, bin).is_file())
         }) {
             twin.baseline = true;
@@ -687,6 +696,35 @@ fn paired_order(
     })
 }
 
+fn record_impaired_transfer(
+    out: &mut Outcome,
+    before: server::h3::TransferCounts,
+    case: &str,
+    loss_pct: u32,
+) -> Result<(), String> {
+    let after = server::h3::Origins::transfers();
+    let h3 = after.h3 - before.h3;
+    let tcp = after.tcp - before.tcp;
+    let drops = after.drops - before.drops;
+    let rebinds = after.rebinds - before.rebinds;
+    let (metric, count, required) = if case == "rebind_big" {
+        ("rebinds", rebinds, true)
+    } else {
+        ("packet_drops", drops, loss_pct != 0)
+    };
+    if h3 == 0 || tcp != 0 || (required && count == 0) {
+        return Err(format!(
+            "h3 requests={h3}, TCP requests={tcp}, packet drops={drops}, rebinds={rebinds}"
+        ));
+    }
+    out.metrics.retain(|(key, _)| key != "h3_requests");
+    out.metrics.extend([
+        ("h3_requests".into(), h3 as f64),
+        (metric.into(), count as f64),
+    ]);
+    Ok(())
+}
+
 fn collect(
     report: &mut Report,
     options: &Options,
@@ -719,10 +757,20 @@ fn collect(
             };
             let multiplexed = protocol_case(case).is_some();
             let before = server::h3::Origins::connections();
+            let impaired = matches!(case, "loss_big" | "rebind_big");
+            let transfers = impaired.then(server::h3::Origins::transfers);
             let stale = server::stale_drops();
             let load = if case == "conc_loaded" { 16 } else { 0 };
             match bench::with_load(load, || run_child(cmd, case)) {
                 Ok(mut out) => {
+                    if let Some(before) = transfers
+                        && let Err(error) =
+                            record_impaired_transfer(&mut out, before, case, options.loss_pct)
+                    {
+                        eprintln!("{} {case}: {error}", system.label);
+                        failed += 1;
+                        continue;
+                    }
                     if case == "stale_resend" {
                         out.metrics
                             .push(("stale_drops".into(), (server::stale_drops() - stale) as f64));

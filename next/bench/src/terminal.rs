@@ -1,5 +1,5 @@
-use std::io::Read as _;
-use std::sync::mpsc;
+use std::io::{Read as _, Write};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
@@ -10,14 +10,16 @@ pub(super) fn run(args: &bench::Args) {
     let Some(bin) = std::env::args_os().nth(7) else {
         bench::unsupported("pass --harness with the CLI executable");
     };
+    let started_at = bench::agent::epoch_us();
     let start = Instant::now();
+    let size = PtySize {
+        rows: 24,
+        cols: 100,
+        pixel_width: 0,
+        pixel_height: 0,
+    };
     let pair = native_pty_system()
-        .openpty(PtySize {
-            rows: 24,
-            cols: 100,
-            pixel_width: 0,
-            pixel_height: 0,
-        })
+        .openpty(size)
         .expect("open pseudoterminal");
     let mut command = CommandBuilder::new(bin);
     if remote {
@@ -32,10 +34,10 @@ pub(super) fn run(args: &bench::Args) {
             "--base",
             &format!("{}{profile}", args.arg),
         ]);
-        command.env("TERM", "xterm-256color");
     } else {
         command.args(["--model", "echo"]);
     }
+    command.env("TERM", "xterm-256color");
     let mut child = pair
         .slave
         .spawn_command(command)
@@ -44,26 +46,48 @@ pub(super) fn run(args: &bench::Args) {
     if let Some(pid) = child.process_id() {
         println!("pid {pid}");
     }
-    let mut input = pair.master.take_writer().expect("terminal writer");
+    let input = Arc::new(Mutex::new(
+        pair.master.take_writer().expect("terminal writer"),
+    ));
+    let replies = Arc::clone(&input);
     let mut reader = pair.master.try_clone_reader().expect("terminal reader");
     let (send, output) = mpsc::channel();
     let pump = std::thread::spawn(move || {
         let mut buffer = [0; 4096];
+        let mut screen = vt100::Parser::new_with_callbacks(
+            size.rows.try_into().expect("terminal rows"),
+            size.cols.try_into().expect("terminal columns"),
+            0,
+            CursorReports::default(),
+        );
         while let Ok(n) = reader.read(&mut buffer) {
             if n == 0 {
                 break;
             }
-            let _ = send.send((buffer[..n].to_vec(), bench::agent::epoch_us()));
+            let received = bench::agent::epoch_us();
+            screen.process(&buffer[..n]);
+            let reports = &mut screen.callbacks_mut().pending;
+            if !reports.is_empty() {
+                let mut writer = replies.lock().expect("terminal writer lock");
+                let _ = writer.write_all(reports).and_then(|()| writer.flush());
+                reports.clear();
+            }
+            // ConPTY can flush output as it closes. Keep draining after the
+            // benchmark stops waiting on the receiver.
+            let _ = send.send((buffer[..n].to_vec(), received));
         }
     });
     let mut terminal = Terminal {
-        input: &mut *input,
+        input: &input,
         output,
         unconsumed: Vec::new(),
         start,
         remote,
-        stamps: Vec::new(),
-        event_lag: Vec::new(),
+        stamps: Stamps {
+            started_at,
+            pending: Vec::new(),
+            lag: Vec::new(),
+        },
     };
     let result = terminal.wait(b"> ").and_then(|()| {
         bench::report("cli_start_ms", start.elapsed().as_secs_f64() * 1000.0);
@@ -84,6 +108,28 @@ pub(super) fn run(args: &bench::Args) {
     result.expect("CLI benchmark");
 }
 
+#[derive(Default)]
+struct CursorReports {
+    pending: Vec<u8>,
+}
+
+impl vt100::Callbacks for CursorReports {
+    fn unhandled_csi(
+        &mut self,
+        screen: &mut vt100::Screen,
+        first: Option<u8>,
+        second: Option<u8>,
+        params: &[&[u16]],
+        command: char,
+    ) {
+        if (first, second, params, command) == (None, None, &[&[6][..]], 'n') {
+            let (row, col) = screen.cursor_position();
+            let col = (col + 1).min(screen.size().1.get());
+            write!(self.pending, "\x1b[{};{col}R", row + 1).expect("write to vector");
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Input {
     Draft,
@@ -91,20 +137,20 @@ enum Input {
 }
 
 struct Terminal<'a> {
-    input: &'a mut dyn std::io::Write,
+    input: &'a Mutex<Box<dyn Write + Send>>,
     output: mpsc::Receiver<(Vec<u8>, u64)>,
     start: Instant,
     unconsumed: Vec<u8>,
     remote: bool,
-    stamps: Vec<u8>,
-    event_lag: Vec<u64>,
+    stamps: Stamps,
 }
 
 impl Terminal<'_> {
     fn send(&mut self, bytes: &[u8]) -> Result<(), String> {
-        self.input
+        let mut writer = self.input.lock().expect("terminal writer lock");
+        writer
             .write_all(bytes)
-            .and_then(|()| self.input.flush())
+            .and_then(|()| writer.flush())
             .map_err(|e| e.to_string())
     }
 
@@ -125,7 +171,7 @@ impl Terminal<'_> {
             {
                 Ok((bytes, received)) => {
                     if self.remote {
-                        self.observe(&bytes, received);
+                        self.stamps.observe(&bytes, received);
                     }
                     self.unconsumed.extend(bytes);
                 }
@@ -137,28 +183,6 @@ impl Terminal<'_> {
                 }
             }
         }
-    }
-
-    fn observe(&mut self, bytes: &[u8], received: u64) {
-        const PREFIX: &[u8] = b"stamp:";
-        self.stamps.extend_from_slice(bytes);
-        let mut start = 0;
-        while let Some(at) = memchr::memmem::find(&self.stamps[start..], PREFIX) {
-            start += at;
-            let tail = &self.stamps[start + PREFIX.len()..];
-            let Some(end) = tail.iter().position(|byte| !byte.is_ascii_digit()) else {
-                self.stamps.drain(..start);
-                return;
-            };
-            if let Ok(text) = std::str::from_utf8(&tail[..end])
-                && let Ok(stamp) = text.parse::<u64>()
-            {
-                self.event_lag.push(received.saturating_sub(stamp));
-            }
-            start += PREFIX.len() + end;
-        }
-        let keep = (self.stamps.len() - start).min(PREFIX.len() - 1);
-        self.stamps.drain(..self.stamps.len() - keep);
     }
 
     fn finish(&mut self) -> Result<(), String> {
@@ -201,6 +225,49 @@ impl Terminal<'_> {
     }
 }
 
+struct Stamps {
+    started_at: u64,
+    pending: Vec<u8>,
+    lag: Vec<u64>,
+}
+
+impl Stamps {
+    fn observe(&mut self, bytes: &[u8], received: u64) {
+        const PREFIX: &[u8] = b"stamp:";
+        self.pending.extend_from_slice(bytes);
+        let mut start = 0;
+        while let Some(at) = memchr::memmem::find(&self.pending[start..], PREFIX) {
+            start += at;
+            let tail = &self.pending[start + PREFIX.len()..];
+            let Some(end) = tail.iter().position(|byte| !byte.is_ascii_digit()) else {
+                self.pending.drain(..start);
+                return;
+            };
+            // ConPTY can interrupt a painted stamp with cursor motion at a
+            // wrap. Only the fixture's complete, space-terminated stamp counts.
+            if tail[end] == b' '
+                && let Ok(text) = std::str::from_utf8(&tail[..end])
+                && let Ok(stamp) = text.parse::<u64>()
+                && (self.started_at..=received).contains(&stamp)
+            {
+                self.lag.push(received - stamp);
+            }
+            start += PREFIX.len() + end;
+        }
+        let keep = (self.pending.len() - start).min(PREFIX.len() - 1);
+        self.pending.drain(..self.pending.len() - keep);
+    }
+
+    fn report(&mut self) -> Result<(), String> {
+        if self.lag.is_empty() {
+            return Err("terminal painted no complete fixture timestamps".into());
+        }
+        bench::report("lag_samples", self.lag.len() as f64);
+        bench::percentiles("lag_us", &mut self.lag);
+        Ok(())
+    }
+}
+
 fn session(case: &str, terminal: &mut Terminal<'_>) -> Result<(), String> {
     use bench::agent::{idle_window, mark, soak_turns};
     let start = Instant::now();
@@ -235,7 +302,9 @@ fn session(case: &str, terminal: &mut Terminal<'_>) -> Result<(), String> {
         terminal.turn(5, Input::Submit)?;
         mark("end");
     }
-    bench::percentiles("lag_us", &mut terminal.event_lag);
+    if terminal.remote {
+        terminal.stamps.report()?;
+    }
     Ok(())
 }
 
@@ -252,7 +321,40 @@ fn loaded(terminal: &mut Terminal<'_>, case: &str) -> Result<(), String> {
             }
         }
         bench::percentiles("key_paint_us", &mut latencies);
-        bench::percentiles("lag_us", &mut terminal.event_lag);
+        if terminal.remote && case == "agent_loaded" {
+            terminal.stamps.report()?;
+        }
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CursorReports, Stamps};
+
+    #[test]
+    fn cursor_reply_uses_position_when_split_query_finishes() {
+        let mut terminal = vt100::Parser::new_with_callbacks(
+            vt100::Parser::DEFAULT_ROWS,
+            vt100::Parser::DEFAULT_COLS,
+            0,
+            CursorReports::default(),
+        );
+        terminal.process(b"abc\r\nxy\x1b[");
+        assert!(terminal.callbacks().pending.is_empty());
+        terminal.process(b"6n\x1b[5;7H\x1b[6n");
+        assert_eq!(terminal.callbacks().pending, b"\x1b[2;3R\x1b[5;7R");
+    }
+
+    #[test]
+    fn lag_requires_a_complete_stamp_from_this_session() {
+        let mut stamps = Stamps {
+            started_at: 1_000,
+            pending: Vec::new(),
+            lag: Vec::new(),
+        };
+        stamps.observe(b"stamp:10\x1b[2;1H20 stamp:99 stamp:20 stamp:10", 1_100);
+        stamps.observe(b"20 ", 1_120);
+        assert_eq!(stamps.lag, [100]);
+    }
 }

@@ -11,7 +11,7 @@ description = "Loopback performance comparisons for harness and its baselines"
 [workspace]
 
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(net_test_tls)", "cfg(kani)"] }
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(net_test_tls)", "cfg(kani)", "cfg(fuzzing)"] }
 
 [lints.clippy]
 all = { level = "warn", priority = -1 }
@@ -36,7 +36,9 @@ rt = { path = "../crates/rt", optional = true }
 net = { path = "../crates/net", optional = true }
 harness = { path = "..", optional = true, default-features = false, features = ["anthropic", "openai"] }
 lexopt = { version = "0.3", optional = true }
+tempfile = { version = "3", optional = true }
 portable-pty = { version = "0.9", optional = true }
+vt100 = { version = "0.18", optional = true }
 serde_json = { version = "1", optional = true }
 http = { version = "1", optional = true }
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"], optional = true }
@@ -76,7 +78,7 @@ minreq = { version = "3", optional = true }
 default = ["systems"]
 # Everything this package's own binaries need.
 systems = [
-    "dep:lexopt", "dep:portable-pty", "dep:serde_json", "dep:http", "dep:h3", "dep:h3-quinn", "dep:quinn",
+    "dep:lexopt", "dep:tempfile", "dep:portable-pty", "dep:vt100", "dep:serde_json", "dep:http", "dep:h3", "dep:h3-quinn", "dep:quinn",
     "dep:rt", "dep:net", "dep:harness", "dep:attohttpc", "dep:minreq", "dep:tokio", "dep:reqwest", "dep:ureq", "dep:smol", "dep:async-io", "dep:async-task", "dep:blocking", "dep:futures-lite", "dep:async-std",
     "dep:futures-executor", "dep:futures-util", "dep:futures-timer", "dep:pollster", "dep:hyper",
     "dep:hyper-util", "dep:hyper-rustls", "dep:http-body-util", "dep:bytes",

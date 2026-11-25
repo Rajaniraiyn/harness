@@ -1,7 +1,7 @@
 use std::future::poll_fn;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use bench::{Probe, Sizes, ns_since, percentiles};
 
@@ -17,18 +17,7 @@ fn main() {
             }
             p.finish(sizes.spawn);
         }
-        "timers" => rt::block_on(async {
-            let n = sizes.timers.div_ceil(1000);
-            let mut samples = Vec::with_capacity(n);
-            let p = Probe::start();
-            for _ in 0..n {
-                let at = Instant::now() + Duration::from_millis(1);
-                rt::sleep_until(at).await;
-                samples.push(ns_since(at) / 1000);
-            }
-            p.finish(n);
-            percentiles("late_us", &mut samples);
-        }),
+        "timers" => rt::block_on(bench::timer_workload::run(sizes.timers, rt::sleep_until)),
         "blocking" => rt::block_on(async {
             let mut samples = Vec::with_capacity(sizes.blocking);
             let p = Probe::start();
