@@ -517,6 +517,13 @@ fn command(options: &Options, s: &System, case: &str, url: &str) -> Option<Comma
     let proto = protocol_case(case);
     let mut flavor = s.flavor;
     let mut name = s.bin;
+    if s.baseline && case == "timers" {
+        // The legacy child measured a concurrent batch of timer tasks.
+        name = match name {
+            "bench-rt" => "bench-rt-matched",
+            _ => return None,
+        };
+    }
     if let Some((version, _)) = proto
         && s.baseline
         && let Some(old) = old_protocol_bin(name)
@@ -549,20 +556,21 @@ fn command(options: &Options, s: &System, case: &str, url: &str) -> Option<Comma
     };
     let idle = ((options.idle as f64 * options.scale).ceil() as u64).max(1);
     let soak = bench::scale(options.soak, options.scale);
-    let child_case =
-        if matches!(s.bin, "bench-quinn" | "bench-msquic" | "bench-reqwest-h3") || name != s.bin {
-            let (version, scenario) = proto?;
-            if name == s.bin && version != "h3" && s.flavor != version {
-                return None;
-            }
-            scenario
-        } else if case == "conc_loaded" {
-            "conc"
-        } else if s.baseline && case == "agent_idle" {
-            "agent"
-        } else {
-            case
-        };
+    let child_case = if matches!(s.bin, "bench-quinn" | "bench-msquic" | "bench-reqwest-h3")
+        || (s.baseline && proto.is_some() && name != s.bin)
+    {
+        let (version, scenario) = proto?;
+        if name == s.bin && version != "h3" && s.flavor != version {
+            return None;
+        }
+        scenario
+    } else if case == "conc_loaded" {
+        "conc"
+    } else if s.baseline && case == "agent_idle" {
+        "agent"
+    } else {
+        case
+    };
     cmd.args([child_case, url, flavor]);
     if s.baseline {
         // fb6805d binaries read their original environment protocol.
@@ -596,6 +604,7 @@ fn twins(group: &mut Group, options: &Options) {
         }
         if options.base.as_ref().is_some_and(|p| {
             exe(p, twin.bin).is_file()
+                || (twin.bin == "bench-rt" && exe(p, "bench-rt-matched").is_file())
                 || old_protocol_bin(twin.bin).is_some_and(|bin| exe(p, bin).is_file())
         }) {
             twin.baseline = true;
