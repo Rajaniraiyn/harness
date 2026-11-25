@@ -40,7 +40,13 @@ const FLAGS: u32 = wh::WINHTTP_CALLBACK_FLAG_SENDREQUEST_COMPLETE
     | wh::WINHTTP_CALLBACK_STATUS_CONNECTED_TO_SERVER
     | wh::WINHTTP_CALLBACK_STATUS_RESPONSE_RECEIVED;
 const PROTOCOL: Error = Error::new(Kind::Protocol, "WinHTTP body framing");
-const MAX_RESENDS: u8 = 50;
+/// Resends of a request whose HTTP/1 connection came from the pool and was lost. Each resend
+/// may meet another stale pooled connection (a server closing all its idle ones at once).
+const MAX_H1_RESENDS: u8 = 50;
+/// Resends on a multiplexed (HTTP/2, HTTP/3) connection: it is shared and mostly live, so a
+/// resend meets the same connection, not another stale one; one covers a connection that the
+/// server closed between requests.
+const MAX_MULTIPLEXED_RESENDS: u8 = 1;
 const WRITE_SIZE: usize = 128 * 1024;
 const READ_MIN: usize = 16 * 1024;
 /// What WinHTTP releases per `WinHttpQueryDataAvailable` (its receive buffer): a read of
@@ -380,12 +386,14 @@ struct Driver {
 }
 
 /// Whether a request that failed goes out again: the shared rule ([`transport::resend`]), when
-/// WinHTTP reports the connection lost. Each resend may meet another stale pooled connection
-/// (a server closing all its idle ones at once), so the rule applies again up to
-/// [`MAX_RESENDS`] times; a fresh connection ends it.
-fn can_resend(connection: Connection, body: Replay, code: Code, resends: u8) -> bool {
+/// WinHTTP reports the connection lost. On HTTP/1 each resend may meet another stale pooled
+/// connection, so the rule applies again up to [`MAX_H1_RESENDS`] times; a fresh connection
+/// ends it. On a multiplexed connection the `budget` is one ([`MAX_MULTIPLEXED_RESENDS`]), as a
+/// stream that failed there may have been processed. A status line cut short counts as no
+/// response byte here (see [`transport::resend`]).
+fn can_resend(connection: Connection, body: Replay, code: Code, resends: u8, budget: u8) -> bool {
     transport::resend(connection, body)
-        && resends < MAX_RESENDS
+        && resends < budget
         && matches!(
             code,
             Code::WinHttp(
@@ -525,7 +533,26 @@ impl Driver {
     fn on_error(&mut self, transfer: &Arc<Transfer>, error: Error) -> Result<(), Error> {
         // A streamed body is replayable only before its first poll (the head is still sending).
         let replayable = self.full.is_some() || self.phase == Phase::Sending;
-        if can_resend(self.connection, replayable.into(), error.code, self.resends) {
+        // A protocol WinHTTP cannot report is HTTP/1: the pool is where stale connections are.
+        let multiplexed = self.active().is_ok_and(|attempt| {
+            attempt
+                .gate
+                .call(|h| Ok(ffi::query(h, wh::WINHTTP_OPTION_HTTP_PROTOCOL_USED)))
+                .ok()
+                .flatten()
+                .is_some_and(|bits| bits & (super::H2 | super::H3) != 0)
+        });
+        if can_resend(
+            self.connection,
+            replayable.into(),
+            error.code,
+            self.resends,
+            if multiplexed {
+                MAX_MULTIPLEXED_RESENDS
+            } else {
+                MAX_H1_RESENDS
+            },
+        ) {
             self.close();
             self.resends += 1;
             return self.begin(transfer);
@@ -906,18 +933,35 @@ mod tests {
     };
 
     #[test]
-    fn resends_on_a_stale_connection_at_most_fifty_times() {
+    fn resends_on_a_stale_connection_at_most_fifty_times_on_http1_once_when_multiplexed() {
         let lost = Code::WinHttp(wh::ERROR_WINHTTP_CONNECTION_ERROR);
-        assert!(can_resend(Connection::Reused, Replay::Possible, lost, 49));
-        assert!(!can_resend(Connection::Reused, Replay::Possible, lost, 50));
-        assert!(!can_resend(Connection::Reused, Replay::Gone, lost, 0));
-        assert!(!can_resend(Connection::Fresh, Replay::Possible, lost, 0));
-        assert!(!can_resend(Connection::Answered, Replay::Possible, lost, 0));
-        assert!(!can_resend(
+        let resend = |connection, body, code, resends| {
+            can_resend(connection, body, code, resends, MAX_H1_RESENDS)
+        };
+        assert!(resend(Connection::Reused, Replay::Possible, lost, 49));
+        assert!(!resend(Connection::Reused, Replay::Possible, lost, 50));
+        assert!(!resend(Connection::Reused, Replay::Gone, lost, 0));
+        assert!(!resend(Connection::Fresh, Replay::Possible, lost, 0));
+        assert!(!resend(Connection::Answered, Replay::Possible, lost, 0));
+        assert!(!resend(
             Connection::Reused,
             Replay::Possible,
             Code::WinHttp(wh::ERROR_WINHTTP_TIMEOUT),
             0
+        ));
+        assert!(can_resend(
+            Connection::Reused,
+            Replay::Possible,
+            lost,
+            0,
+            MAX_MULTIPLEXED_RESENDS
+        ));
+        assert!(!can_resend(
+            Connection::Reused,
+            Replay::Possible,
+            lost,
+            1,
+            MAX_MULTIPLEXED_RESENDS
         ));
     }
 
