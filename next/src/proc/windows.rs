@@ -788,10 +788,10 @@ mod tests {
         name.encode_utf16().collect()
     }
 
-    fn value(dir: &std::path::Path) -> Option<Vec<u16>> {
+    fn value(dir: &std::path::Path) -> Vec<u16> {
         let mut wide: Vec<u16> = dir.as_os_str().to_string_lossy().encode_utf16().collect();
         wide.push(0);
-        Some(wide)
+        wide
     }
 
     /// Two directories, the second holding `name.exe`.
@@ -808,7 +808,7 @@ mod tests {
     #[test]
     fn a_narrow_child_path_falls_back_to_the_parents() {
         let (empty, full, exe) = fixture("narrowpath");
-        let edits: Vec<Variable> = vec![(key("Path"), value(&empty))];
+        let edits: Vec<Variable> = vec![(key("Path"), Some(value(&empty)))];
         let found = resolve(OsStr::new("narrowpath"), &edits, Some(full.as_os_str()));
         assert_eq!(found.expect("found on the parent's PATH"), exe);
     }
@@ -816,7 +816,7 @@ mod tests {
     #[test]
     fn the_childs_path_wins_over_the_parents() {
         let (empty, full, exe) = fixture("childfirst");
-        let edits: Vec<Variable> = vec![(key("PATH"), value(&full))];
+        let edits: Vec<Variable> = vec![(key("PATH"), Some(value(&full)))];
         let found = resolve(OsStr::new("childfirst"), &edits, Some(empty.as_os_str()));
         assert_eq!(found.expect("found on the child's PATH"), exe);
     }
@@ -834,11 +834,11 @@ mod tests {
     fn set_remove_and_set_again_in_mixed_case_keeps_the_last_edit() {
         let (empty, full, exe) = fixture("mixedcase");
         let mut edits = Vec::new();
-        EnvBlock::insert(&mut edits, (key("Path"), value(&empty)));
+        EnvBlock::insert(&mut edits, (key("Path"), Some(value(&empty))));
         EnvBlock::insert(&mut edits, (key("PATH"), None));
         let parent = Some(full.as_os_str());
         assert!(resolve(OsStr::new("mixedcase"), &edits, parent).is_err());
-        EnvBlock::insert(&mut edits, (key("pAtH"), value(&full)));
+        EnvBlock::insert(&mut edits, (key("pAtH"), Some(value(&full))));
         assert_eq!(edits.len(), 1);
         let found = resolve(
             OsStr::new("mixedcase"),
