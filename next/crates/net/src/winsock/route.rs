@@ -111,7 +111,7 @@ pub(super) async fn race(
     let deadline = Arc::new(Signal::default());
     let at = Instant::now() + std::time::Duration::from_millis(250);
     let mut alarm = None;
-    let cold = poll_fn(|cx| {
+    let head_start = poll_fn(|cx| {
         deadline.watch(cx.waker());
         if deadline.ready() || Instant::now() >= at {
             return Poll::Ready(());
@@ -130,14 +130,11 @@ pub(super) async fn race(
             Poll::Pending
         }
     });
-    let mut tcp = pin!(open_after(
-        state,
-        origin,
-        hops,
-        Mode::Request,
-        proxy_auth,
-        cold
-    ));
+    // Give QUIC the head start even when TCP can reuse a pooled connection.
+    let mut tcp = pin!(async {
+        head_start.await;
+        tcp.await
+    });
     let mut udp_pending = true;
     let mut tcp_error = None;
     let winner = poll_fn(|cx| {
@@ -288,26 +285,6 @@ pub(super) async fn open(
     mode: Mode,
     proxy_auth: Option<&str>,
 ) -> Result<Opened, Error> {
-    open_after(
-        state,
-        origin,
-        hops,
-        mode,
-        proxy_auth,
-        std::future::ready(()),
-    )
-    .await
-}
-
-async fn open_after(
-    state: &State,
-    origin: &Url,
-    hops: &[Option<Url>],
-    mode: Mode,
-    proxy_auth: Option<&str>,
-    cold: impl std::future::Future<Output = ()>,
-) -> Result<Opened, Error> {
-    let mut cold = Some(cold);
     let mut error = Error::new(Kind::Connect, "no usable proxy route");
     for proxy in hops {
         let key = Key::new(origin, proxy.clone());
@@ -337,9 +314,6 @@ async fn open_after(
         } else {
             &[b"http/1.1"]
         };
-        if let Some(cold) = cold.take() {
-            cold.await;
-        }
         match fresh(state, origin, proxy.as_ref(), mode, proxy_auth, alpn).await {
             Ok(wire) if wire.is_h2() => {
                 let conn = h2::Conn::start(wire, state.config.qos);
@@ -520,7 +494,7 @@ mod tests {
     use std::time::Instant;
 
     #[test]
-    fn a_warm_tcp_route_does_not_wait_for_the_cold_dial_gate() {
+    fn a_warm_tcp_route_without_an_alternative_is_immediately_ready() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let origin = Url::try_from(format!("http://127.0.0.1:{port}/").as_str()).unwrap();
@@ -531,17 +505,10 @@ mod tests {
             Wire::new(rt::block_on(dial::connect(origin.host(), port, state.config.qos)).unwrap());
         let key = Key::new(&origin, None);
         state.pool.park(key, wire);
-        let route = std::pin::pin!(open_after(
-            &state,
-            &origin,
-            &[None],
-            Mode::Request,
-            None,
-            std::future::pending(),
-        ));
+        let route = std::pin::pin!(race(&state, &origin, Some(0), &[None], None));
         assert!(matches!(
             route.poll(&mut Context::from_waker(Waker::noop())),
-            Poll::Ready(Ok(Opened::H1(route))) if route.reused
+            Poll::Ready(Ok(Raced::Tcp(Opened::H1(route)))) if route.reused
         ));
     }
 

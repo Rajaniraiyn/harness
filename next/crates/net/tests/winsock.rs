@@ -857,24 +857,21 @@ fn h3_alt_svc_negotiates_and_transfers_in_both_directions() {
     let udp = h3::Origin::start();
     let origin = server::start();
     testkit::block_on(async {
-        let (client, parked) = h3_client();
+        let (client, _) = h3_client();
         let advert = origin.tls_url(&format!("/small?h3_port={}", udp.port()));
         let first = get(&client, &advert).await;
-        assert!(matches!(
-            first.version,
-            net::Version::Http1 | net::Version::Http2
-        ));
+        assert_eq!(first.version, net::Version::Http2);
         assert_eq!(
             first.body.collect(LIMIT).await.unwrap(),
             b"hello, world\n"[..]
         );
 
-        let warm = get(&client, &origin.tls_url("/small")).await;
-        warm.body.collect(LIMIT).await.unwrap();
-        h3_parked(parked(net::Url::try_from(advert.as_str()).unwrap())).await;
-
         let response = get(&client, &origin.tls_url("/bytes")).await;
-        assert_eq!(response.version, net::Version::Http3);
+        assert_eq!(
+            response.version,
+            net::Version::Http3,
+            "the first request after Alt-Svc upgrades despite the pooled HTTP/2 connection"
+        );
         let bytes = response.body.collect(LIMIT).await.unwrap();
         assert_eq!(bytes.len(), 1 << 20);
         assert!(bytes.iter().copied().eq((0..251).cycle().take(1 << 20)));
