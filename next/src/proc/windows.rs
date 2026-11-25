@@ -80,7 +80,7 @@ impl Process {
 pub(super) fn spawn(command: &Command, exit: &Arc<Exit>) -> io::Result<(Process, Reader, Reader)> {
     let mut line = command_line(&command.program, &command.args)?;
     let edits = EnvBlock::edits(command)?;
-    let program = resolve(&command.program, &edits)?;
+    let program = resolve(&command.program, &edits, env::var_os("PATH").as_deref())?;
     if program
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("bat") || ext.eq_ignore_ascii_case("cmd"))
@@ -696,7 +696,13 @@ fn compare_keys(a: &[u16], b: &[u16]) -> Ordering {
     }
 }
 
-fn resolve(program: &OsStr, edits: &[Variable]) -> io::Result<PathBuf> {
+/// Finds `program` the way `CreateProcessW` is meant to: the child's edited `PATH`, then the
+/// executable's and the system directories, then the parent's `PATH` (`parent_path`).
+fn resolve(
+    program: &OsStr,
+    edits: &[Variable],
+    parent_path: Option<&OsStr>,
+) -> io::Result<PathBuf> {
     let path = Path::new(program);
     if path.file_name().is_none()
         || program
@@ -742,10 +748,9 @@ fn resolve(program: &OsStr, edits: &[Variable]) -> io::Result<PathBuf> {
     {
         return Ok(path);
     }
-    // The parent's PATH, unless the child's was set (and searched above) or removed.
-    if edited.is_err()
-        && let Some(path) = env::var_os("PATH").and_then(|value| search_path(&value, &bin))
-    {
+    // The parent's PATH, unless the child's was removed.
+    let removed = edited.is_ok_and(|index| edits[index].1.is_none());
+    if !removed && let Some(path) = parent_path.and_then(|value| search_path(value, &bin)) {
         return Ok(path);
     }
     Err(io::Error::new(
@@ -767,4 +772,79 @@ fn system_dir(get: unsafe extern "system" fn(*mut u16, u32) -> u32) -> Option<Pa
     // SAFETY: get is one of the Windows directory queries and dir is writable.
     let len = unsafe { get(dir.as_mut_ptr(), dir.len() as u32) } as usize;
     (len > 0 && len < dir.len()).then(|| PathBuf::from(OsString::from_wide(&dir[..len])))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{EnvBlock, Variable, resolve};
+    use std::{
+        ffi::{OsStr, OsString},
+        fs,
+        io::ErrorKind,
+        path::PathBuf,
+    };
+
+    fn key(name: &str) -> Vec<u16> {
+        name.encode_utf16().collect()
+    }
+
+    fn value(dir: &std::path::Path) -> Vec<u16> {
+        let mut wide: Vec<u16> = dir.as_os_str().to_string_lossy().encode_utf16().collect();
+        wide.push(0);
+        wide
+    }
+
+    /// Two directories, the second holding `name.exe`.
+    fn fixture(name: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let root = std::env::temp_dir().join(format!("proc-resolve-{name}-{}", std::process::id()));
+        let (empty, full) = (root.join("empty"), root.join("full"));
+        fs::create_dir_all(&empty).expect("dir");
+        fs::create_dir_all(&full).expect("dir");
+        let exe = full.join(format!("{name}.exe"));
+        fs::write(&exe, b"").expect("file");
+        (empty, full, exe)
+    }
+
+    #[test]
+    fn a_narrow_child_path_falls_back_to_the_parents() {
+        let (empty, full, exe) = fixture("narrowpath");
+        let edits: Vec<Variable> = vec![(key("Path"), Some(value(&empty)))];
+        let found = resolve(OsStr::new("narrowpath"), &edits, Some(full.as_os_str()));
+        assert_eq!(found.expect("found on the parent's PATH"), exe);
+    }
+
+    #[test]
+    fn the_childs_path_wins_over_the_parents() {
+        let (empty, full, exe) = fixture("childfirst");
+        let edits: Vec<Variable> = vec![(key("PATH"), Some(value(&full)))];
+        let found = resolve(OsStr::new("childfirst"), &edits, Some(empty.as_os_str()));
+        assert_eq!(found.expect("found on the child's PATH"), exe);
+    }
+
+    #[test]
+    fn a_removed_path_never_uses_the_parents() {
+        let (_, full, _) = fixture("removedpath");
+        let edits: Vec<Variable> = vec![(key("path"), None)];
+        let err = resolve(OsStr::new("removedpath"), &edits, Some(full.as_os_str()))
+            .expect_err("the parent's PATH is not searched");
+        assert_eq!(err.kind(), ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn set_remove_and_set_again_in_mixed_case_keeps_the_last_edit() {
+        let (empty, full, exe) = fixture("mixedcase");
+        let mut edits = Vec::new();
+        EnvBlock::insert(&mut edits, (key("Path"), Some(value(&empty))));
+        EnvBlock::insert(&mut edits, (key("PATH"), None));
+        let parent = Some(full.as_os_str());
+        assert!(resolve(OsStr::new("mixedcase"), &edits, parent).is_err());
+        EnvBlock::insert(&mut edits, (key("pAtH"), Some(value(&full))));
+        assert_eq!(edits.len(), 1);
+        let found = resolve(
+            OsStr::new("mixedcase"),
+            &edits,
+            Some(OsString::new().as_os_str()),
+        );
+        assert_eq!(found.expect("re-set PATH is searched"), exe);
+    }
 }

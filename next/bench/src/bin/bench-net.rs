@@ -221,10 +221,11 @@ fn main() {
             "conc" => {
                 let url = format!("{base}/small");
                 let per = (sizes.conc / CONC_CLIENTS).max(1);
-                let p = Probe::start();
                 // The SDK has no runtime and spawns nothing: the embedder's multi-thread
-                // executor is the counterpart of old main's runtime (one worker per core).
+                // executor is the counterpart of old main's runtime (one worker per core),
+                // which old main also creates before its probe.
                 let pool = ThreadPool::new().expect("thread pool");
+                let p = Probe::start();
                 let batches = bench::agent::join_all(
                     (0..CONC_CLIENTS)
                         .map(|_| {

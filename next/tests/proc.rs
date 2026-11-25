@@ -108,9 +108,7 @@ async fn removed_environment() {
     let (status, stdout, stderr) = collect(command.spawn().unwrap()).await;
     assert!(
         status.success(),
-        "{status:?}
-{}
-{}",
+        "{status:?}\n{}\n{}",
         String::from_utf8_lossy(&stdout),
         String::from_utf8_lossy(&stderr)
     );

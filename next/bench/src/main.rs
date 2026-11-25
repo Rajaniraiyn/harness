@@ -523,6 +523,14 @@ fn command(options: &Options, s: &System, case: &str, url: &str) -> Option<Comma
             "bench-rt" => "bench-rt-matched",
             _ => return None,
         };
+        // Old main has no such child: `baseline/rt.rs` is built into the old workspace by the
+        // baseline preparation step. A pair without its counterpart must not look measured.
+        assert!(
+            exe(dir, name).is_file(),
+            "the paired timer row needs {} in {}: build old main with baseline/rt.rs as bench-rt-matched",
+            name,
+            dir.display()
+        );
     }
     if let Some((version, _)) = proto
         && s.baseline

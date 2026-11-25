@@ -310,13 +310,7 @@ mod shell {
             let stream = shell.call(fixture_input("shell::fixture_env", &dir), dir.context(64));
             let (bytes, done) = collect(stream).await;
             let output = String::from_utf8(bytes).unwrap();
-            assert!(
-                output.contains(
-                    "PATH unset
-"
-                ),
-                "{output:?}"
-            );
+            assert!(output.contains("PATH unset\n"), "{output:?}");
             assert!(!done.is_error, "{done:?}");
         }));
     }
