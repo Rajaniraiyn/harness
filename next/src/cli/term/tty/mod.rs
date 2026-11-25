@@ -107,10 +107,11 @@ impl Term {
         io::stdin().is_terminal() && io::stdout().is_terminal()
     }
 
-    /// The visible size as `(columns, rows)`.
+    /// The visible size as `(columns, rows)`, as of the last [`Event::Resize`] this stream
+    /// yielded: a query to the console per paint is a round trip to its host.
     #[must_use]
     pub(crate) fn size(&self) -> (u16, u16) {
-        self.sys.size()
+        self.painter.size()
     }
 
     /// Stages `text` above the live frame, as committed output the frame never repaints.

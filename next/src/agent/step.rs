@@ -84,6 +84,13 @@ impl Stopped {
     }
 }
 
+/// `text` as shared text without the capacity its fragments grew it to: the conversation
+/// keeps it for good.
+fn exact(mut text: String) -> Text {
+    text.shrink_to_fit();
+    Text::from(text)
+}
+
 /// The assistant message under assembly.
 ///
 /// Consecutive text (or thinking) fragments merge into one block. Tool calls collect by their
@@ -180,7 +187,9 @@ impl Step {
             Delta::Stop { reason, usage } => {
                 self.stop(&reason)?;
                 let limit = self.limit;
-                let content = std::mem::replace(self, Self::new(limit)).content;
+                let mut content = std::mem::replace(self, Self::new(limit)).content;
+                // The history keeps this for the life of the conversation: no slack.
+                content.shrink_to_fit();
                 Ok(Applied::Stopped(Stopped {
                     reason,
                     usage,
@@ -193,14 +202,14 @@ impl Step {
     fn flush_text(&mut self) {
         if !self.text.is_empty() {
             self.content
-                .push(Content::Text(Text::from(std::mem::take(&mut self.text))));
+                .push(Content::Text(exact(std::mem::take(&mut self.text))));
         }
     }
 
     fn flush_thinking(&mut self) {
         if !self.thinking.is_empty() || self.signature.is_some() {
             self.content.push(Content::Thinking {
-                text: Text::from(std::mem::take(&mut self.thinking)),
+                text: exact(std::mem::take(&mut self.thinking)),
                 signature: self.signature.take(),
             });
         }
@@ -219,11 +228,13 @@ impl Step {
         self.flush_thinking();
         self.flush_text();
         for call in std::mem::take(&mut self.calls) {
-            let input = if call.input.trim().is_empty() {
+            let mut input = call.input;
+            input.shrink_to_fit();
+            let input = if input.trim().is_empty() {
                 // A call without arguments streams no input at all.
                 RawJson::from_static("{}")
             } else {
-                RawJson::try_from(call.input)?
+                RawJson::try_from(input)?
             };
             self.content.push(Content::ToolCall(ToolCall {
                 id: call.id,
@@ -275,6 +286,25 @@ mod tests {
             Applied::Stopped(stopped) => Ok(stopped),
             _ => Err(Error::Decode("the step did not stop")),
         }
+    }
+
+    #[test]
+    fn a_stopped_step_keeps_no_slack() {
+        let stopped = run(
+            &mut Step::default(),
+            vec![
+                Delta::Thinking(text("a")),
+                Delta::Text(text("b")),
+                stop(StopReason::EndTurn),
+            ],
+        )
+        .unwrap();
+        assert_eq!(stopped.content.len(), 2);
+        assert_eq!(
+            stopped.content.capacity(),
+            2,
+            "the history keeps the block list for good"
+        );
     }
 
     #[test]
