@@ -2,8 +2,8 @@
 //! through an inline `WriteConsoleW`.
 //!
 //! Input readiness is a thread-pool wait on the console input handle (`rt::Ready` over
-//! `Stdin`). Draining never blocks: `ReadConsoleInputW` is only called for records the
-//! console has already counted.
+//! `Stdin`). Draining never blocks: `ReadConsoleInputW` is only called while the input handle
+//! is signaled, that is while records are pending.
 //!
 //! The console starts in VT input with win32-input-mode (`?9001h`) and asks whether the host
 //! took it: DECRQM `?9001$p`, then DA1 as the end marker. The replies arrive in the input
@@ -30,17 +30,17 @@ use std::{
 use harness::rt::{Interest, Qos, Ready, Sleep, Work, sleep, work};
 use windows_sys::{
     Win32::{
-        Foundation::HANDLE,
+        Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT},
         System::Console::{
             CONSOLE_SCREEN_BUFFER_INFO, DISABLE_NEWLINE_AUTO_RETURN, ENABLE_EXTENDED_FLAGS,
             ENABLE_PROCESSED_OUTPUT, ENABLE_VIRTUAL_TERMINAL_INPUT,
             ENABLE_VIRTUAL_TERMINAL_PROCESSING, ENABLE_WINDOW_INPUT, ENABLE_WRAP_AT_EOL_OUTPUT,
-            FOCUS_EVENT, GetConsoleMode, GetConsoleScreenBufferInfo, GetNumberOfConsoleInputEvents,
-            GetStdHandle, INPUT_RECORD, KEY_EVENT, LEFT_ALT_PRESSED, LEFT_CTRL_PRESSED,
-            RIGHT_ALT_PRESSED, RIGHT_CTRL_PRESSED, ReadConsoleInputW, SHIFT_PRESSED, STD_HANDLE,
-            STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetConsoleCtrlHandler, SetConsoleMode,
-            WINDOW_BUFFER_SIZE_EVENT, WriteConsoleW,
+            FOCUS_EVENT, GetConsoleMode, GetConsoleScreenBufferInfo, GetStdHandle, INPUT_RECORD,
+            KEY_EVENT, LEFT_ALT_PRESSED, LEFT_CTRL_PRESSED, RIGHT_ALT_PRESSED, RIGHT_CTRL_PRESSED,
+            ReadConsoleInputW, SHIFT_PRESSED, STD_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+            SetConsoleCtrlHandler, SetConsoleMode, WINDOW_BUFFER_SIZE_EVENT, WriteConsoleW,
         },
+        System::Threading::WaitForSingleObject,
     },
     core::BOOL,
 };
@@ -584,23 +584,26 @@ impl Sys {
     }
 
     /// Moves up to `budget` of the console's pending records into the backlog; how many.
+    ///
+    /// Whether any are pending is the signal state of the input handle, a zero-timeout wait
+    /// the kernel answers by itself: counting them (`GetNumberOfConsoleInputEvents`) is a
+    /// round trip to the console host, and a poll asks several times.
     fn read_records(&mut self, budget: u32) -> io::Result<u32> {
-        let mut pending = 0;
-        // SAFETY: console input handle; `pending` is a valid out-parameter.
-        if unsafe { GetNumberOfConsoleInputEvents(input(), &raw mut pending) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let want = pending
-            .min(budget)
-            .min(u32::try_from(RECORDS).unwrap_or(u32::MAX));
+        let want = budget.min(u32::try_from(RECORDS).unwrap_or(u32::MAX));
         if want == 0 {
             return Ok(0);
+        }
+        // SAFETY: console input handle; a zero timeout never blocks.
+        match unsafe { WaitForSingleObject(input(), 0) } {
+            WAIT_OBJECT_0 => {}
+            WAIT_TIMEOUT => return Ok(0),
+            _ => return Err(io::Error::last_os_error()),
         }
         // SAFETY: INPUT_RECORD is plain data; all-zero is a valid value.
         let mut buf: [INPUT_RECORD; RECORDS] = unsafe { mem::zeroed() };
         let mut read = 0;
-        // SAFETY: `buf` has room for `want <= RECORDS` records; the console holds at least
-        // `want` pending records, so the call returns without blocking.
+        // SAFETY: `buf` has room for `want <= RECORDS` records; the handle is signaled, so
+        // at least one record is pending and the call returns what is there without blocking.
         if unsafe { ReadConsoleInputW(input(), buf.as_mut_ptr(), want, &raw mut read) } == 0 {
             return Err(io::Error::last_os_error());
         }

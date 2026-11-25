@@ -288,6 +288,11 @@ impl Painter {
         }
     }
 
+    /// The `(columns, rows)` the painter lays out for.
+    pub(super) fn size(&self) -> (u16, u16) {
+        (self.cols, self.rows)
+    }
+
     /// The viewport is `rows` tall: [`draw`](Painter::draw) clips a taller frame to it.
     pub(super) fn set_rows(&mut self, rows: u16) {
         self.rows = rows.max(1);
@@ -757,6 +762,16 @@ mod tests {
         row.push(draft, Style::TEXT);
         frame.set_cursor(0, 2 + u16::try_from(width(draft)).expect("small"));
         frame
+    }
+
+    #[test]
+    fn the_size_is_what_the_painter_was_told() {
+        let mut p = Painter::new(40, Caps::ALL);
+        p.set_rows(10);
+        assert_eq!(p.size(), (40, 10));
+        p.resize(60);
+        p.set_rows(0);
+        assert_eq!(p.size(), (60, 1), "never zero");
     }
 
     #[test]
