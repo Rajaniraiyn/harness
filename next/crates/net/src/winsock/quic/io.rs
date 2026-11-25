@@ -271,9 +271,16 @@ impl Session {
             // The consumer may own the last handle after its client has already dropped.
             mailbox.cancelling = Some(Arc::clone(self));
         }
+        let request = matches!(command, Command::Request(..));
         mailbox.commands.push_back(command);
         if mailbox.state.is_some() {
-            mailbox.arm(Some(Instant::now()));
+            if request {
+                // The request is already being polled. Start it without a timer hop.
+                drop(mailbox);
+                self.drive();
+            } else {
+                mailbox.arm(Some(Instant::now()));
+            }
         }
         Ok(())
     }
@@ -341,6 +348,9 @@ impl Session {
         });
         let mut req = RequestStream::new(request.method, request.url, frame.into(), sender);
         req.replay = replay;
+        if request.body.is_replayable() && request.body.len() == Some(0) {
+            req.finish_with_head();
+        }
         let upload_closed = req.upload_closed();
         self.enqueue(Command::Request(key, Box::new(req)))
             .map_err(|_| h3::UNPROCESSED)?;
@@ -350,7 +360,7 @@ impl Session {
             key,
             armed: false,
         };
-        let mut uploaded = false;
+        let mut uploaded = upload_closed.is_none();
         let mut response = None;
         poll_fn(|cx| {
             if response.is_none()
@@ -363,7 +373,10 @@ impl Session {
                 }
                 response = Some(head);
             }
-            if !uploaded && let Poll::Ready(error) = upload_closed.poll(cx) {
+            if !uploaded
+                && let Some(upload_closed) = &upload_closed
+                && let Poll::Ready(error) = upload_closed.poll(cx)
+            {
                 uploaded = true;
                 if error != h3::UPLOAD_CLOSED {
                     return Poll::Ready(Err(error));

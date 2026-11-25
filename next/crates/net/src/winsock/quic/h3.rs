@@ -179,13 +179,14 @@ impl RequestStream {
         }
     }
 
+    /// An empty request ends its send half in the same write as its head.
+    pub(super) fn finish_with_head(&mut self) {
+        self.upload_closed = None;
+    }
+
     /// Watch for the send half to close while the upload source is pending.
-    ///
-    /// # Panics
-    ///
-    /// Call only before handing the request to the driver.
-    pub(super) fn upload_closed(&self) -> Arc<Signal<Error>> {
-        Arc::clone(self.upload_closed.as_ref().expect("new request"))
+    pub(super) fn upload_closed(&self) -> Option<Arc<Signal<Error>>> {
+        self.upload_closed.clone()
     }
 
     fn close_upload(&mut self) {
@@ -445,7 +446,11 @@ impl Streams {
         for req in self.requests.values_mut().filter(|req| req.id.is_none()) {
             let Some(id) = conn.open_bidi() else { break };
             req.id = Some(id);
-            conn.write(id, std::mem::take(&mut req.head_frame), false);
+            conn.write(
+                id,
+                std::mem::take(&mut req.head_frame),
+                req.upload_closed.is_none(),
+            );
             Self::send_pending(conn, req);
         }
     }
