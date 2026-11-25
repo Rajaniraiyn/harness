@@ -17,8 +17,9 @@ use bytes::Bytes;
 #[derive(Clone, Default)]
 pub struct Text(Repr);
 
-/// Bytes a [`Text`] holds inline: what still fits beside the tag in a [`Bytes`]-sized value.
-const INLINE: usize = 22;
+/// Bytes a [`Text`] holds inline: what still fits in a [`Bytes`]-sized value beside the length
+/// and the word that tells the two representations apart (22 on 64-bit targets).
+const INLINE: usize = 3 * size_of::<usize>() - 2;
 
 #[derive(Clone)]
 enum Repr {
@@ -64,33 +65,42 @@ impl Text {
         }
     }
 
-    /// `src[range]` as text: copied inline when short, else a zero-copy slice of `src`.
-    ///
-    /// # Errors
-    /// The [`Utf8Error`] when the bytes are not valid UTF-8.
+    /// The longest prefix of `bytes` that is valid UTF-8, sharing its storage.
+    pub(crate) fn valid_prefix(bytes: &Bytes) -> Text {
+        let valid = match std::str::from_utf8(bytes) {
+            Ok(_) => bytes.len(),
+            Err(error) => error.valid_up_to(),
+        };
+        Self(Repr::Shared(bytes.slice(..valid)))
+    }
+
+    /// `self[range]`: copied inline when short, else a zero-copy slice of `self`.
     ///
     /// # Panics
-    /// When `range` is out of bounds.
-    pub(crate) fn slice(src: &Bytes, range: Range<usize>) -> Result<Text, Utf8Error> {
-        let sub = &src[range.clone()];
-        if !sub.is_ascii() {
-            std::str::from_utf8(sub)?;
+    /// When `range` is out of bounds or does not start and end on a character boundary.
+    #[inline(always)]
+    pub(crate) fn substr(&self, range: Range<usize>) -> Text {
+        let text = self.as_str();
+        let sub = &text[range.clone()];
+        if let Ok(len) = u8::try_from(sub.len())
+            && sub.len() <= INLINE
+        {
+            // A fixed-size copy beats a variable one; the bytes past `len` are never read.
+            if let Some(window) = text.as_bytes()[range.start..].first_chunk() {
+                return Self(Repr::Inline {
+                    len,
+                    bytes: *window,
+                });
+            }
+            let mut bytes = [0; INLINE];
+            bytes[..sub.len()].copy_from_slice(sub.as_bytes());
+            return Self(Repr::Inline { len, bytes });
         }
-        Ok(Self(match u8::try_from(sub.len()) {
-            Ok(len) if sub.len() <= INLINE => Repr::Inline {
-                len,
-                // A fixed-size copy beats a variable one; the bytes past `len` are never read.
-                bytes: src[range.start..]
-                    .first_chunk()
-                    .copied()
-                    .unwrap_or_else(|| {
-                        let mut bytes = [0; INLINE];
-                        bytes[..sub.len()].copy_from_slice(sub);
-                        bytes
-                    }),
-            },
-            _ => Repr::Shared(src.slice(range)),
-        }))
+        match &self.0 {
+            Repr::Shared(bytes) => Self(Repr::Shared(bytes.slice(range))),
+            // An inline text is never longer than `INLINE`, so it never gets here.
+            Repr::Inline { .. } => Self(Repr::Shared(Bytes::copy_from_slice(sub.as_bytes()))),
+        }
     }
 }
 
@@ -182,21 +192,39 @@ mod tests {
     }
 
     #[test]
-    fn slice_copies_short_text_and_shares_long() {
-        let bytes = Bytes::from_static(b"event: ping, and a payload past the inline size");
-        let short = Text::slice(&bytes, 7..11).expect("ascii");
+    fn substr_copies_short_text_and_shares_long() {
+        let long = Text::try_from(Bytes::from_static(
+            b"event: ping, and a payload past the inline size",
+        ))
+        .expect("ascii");
+        let short = long.substr(7..11);
         assert_eq!(short, "ping");
-        assert!(!bytes.as_ptr_range().contains(&short.as_ptr()));
-        let long = Text::slice(&bytes, 7..bytes.len()).expect("ascii");
-        assert_eq!(long, "ping, and a payload past the inline size");
-        assert_eq!(long.as_ptr(), bytes[7..].as_ptr());
-        // Near the end of the source, where a fixed-size copy would overrun.
-        assert_eq!(
-            Text::slice(&bytes, bytes.len() - 4..bytes.len()).expect("ascii"),
-            "size"
-        );
-        assert!(Text::slice(&Bytes::from_static(b"\xff"), 0..1).is_err());
-        let accented = Bytes::from_static("héllo".as_bytes());
-        assert_eq!(Text::slice(&accented, 0..6).expect("utf-8"), "héllo");
+        assert!(!long.as_bytes().as_ptr_range().contains(&short.as_ptr()));
+        let rest = long.substr(7..long.len());
+        assert_eq!(rest, "ping, and a payload past the inline size");
+        assert_eq!(rest.as_ptr(), long[7..].as_ptr());
+        // A part of an inline text, and one at the very end of its source.
+        assert_eq!(short.substr(1..3), "in");
+        assert_eq!(long.substr(long.len() - 4..long.len()), "size");
+        let accented = Text::try_from(Bytes::from_static("héllo".as_bytes())).expect("utf-8");
+        assert_eq!(accented.substr(0..3), "hé");
+    }
+
+    #[test]
+    #[should_panic(expected = "byte index")]
+    fn substr_must_not_split_a_character() {
+        let accented = Text::try_from(Bytes::from_static("héllo".as_bytes())).expect("utf-8");
+        let _ = accented.substr(0..2);
+    }
+
+    #[test]
+    fn valid_prefix_stops_before_the_first_bad_byte() {
+        let cut = Bytes::from_static("héllo".as_bytes().split_at(2).0);
+        assert_eq!(Text::valid_prefix(&cut), "h");
+        let bad = Bytes::from_static(b"ab\xffcd");
+        assert_eq!(Text::valid_prefix(&bad), "ab");
+        let good = Bytes::from_static(b"abc");
+        assert_eq!(Text::valid_prefix(&good), "abc");
+        assert_eq!(Text::valid_prefix(&Bytes::new()), "");
     }
 }

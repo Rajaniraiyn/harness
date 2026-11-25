@@ -7,8 +7,7 @@
 //!   is a field with an empty value; unknown fields are ignored.
 //! - `id` sets the last event id (ignored if it contains NUL); every event carries it.
 //!   `retry` counts only when all ASCII digits and rides on the next dispatched event.
-//! - One leading UTF-8 BOM is stripped. Invalid UTF-8 in a field the event keeps (`data`, `event`,
-//!   `id`) is a [`Kind::Protocol`] error; comments and ignored fields are skipped as bytes.
+//! - One leading UTF-8 BOM is stripped. Invalid UTF-8 is a [`Kind::Protocol`] error.
 //! - An event (its raw bytes, terminator included) larger than the limit is
 //!   [`Kind::BodyLimit`]. A partial event at the end of the stream is discarded.
 //!
@@ -21,12 +20,11 @@ use std::{
     fmt,
     num::NonZeroUsize,
     pin::Pin,
-    str::Utf8Error,
     task::{Context, Poll},
     time::Duration,
 };
 
-use bytes::{Buf as _, Bytes, BytesMut};
+use bytes::{Bytes, BytesMut};
 
 use crate::{Body, Error, Kind, Response, Text};
 
@@ -66,8 +64,11 @@ pub struct Events<S = Body> {
     limit: usize,
     /// Input decoded in one `poll_next` before yielding to the executor.
     budget: usize,
-    /// Input received but not yet scanned.
+    /// Input received, of which `chunk[pos..]` is not yet scanned.
     chunk: Bytes,
+    pos: usize,
+    /// The longest prefix of `chunk` that is valid UTF-8.
+    text: Text,
     /// The head of an event whose end is still to come (never above `limit`).
     residue: BytesMut,
     scan: Scan,
@@ -100,6 +101,8 @@ impl<S> Events<S> {
             limit: max_event.get(),
             budget: POLL_BUDGET,
             chunk: Bytes::new(),
+            pos: 0,
+            text: Text::default(),
             residue: BytesMut::new(),
             scan: Scan::new(),
             state: State {
@@ -116,88 +119,83 @@ impl<S> Events<S> {
         self.state.id.as_ref().map(Text::as_str)
     }
 
+    /// Takes a received chunk as the pending input.
+    fn feed(&mut self, chunk: Bytes) {
+        self.text = Text::valid_prefix(&chunk);
+        self.chunk = chunk;
+        self.pos = 0;
+    }
+
     /// Takes the next raw event off the pending input, counting its bytes into `spent`.
     fn take(&mut self, spent: &mut usize) -> Result<Taken, Error> {
         // The LF of a CRLF whose CR ended the last event is no part of the next one.
         if self.residue.is_empty()
-            && !self.chunk.is_empty()
+            && self.pos < self.chunk.len()
             && self.scan.take_pending_lf()
-            && self.chunk[0] == b'\n'
+            && self.chunk[self.pos] == b'\n'
         {
-            self.chunk.advance(1);
+            self.pos += 1;
         }
-        // An event that begins and ends in the pending chunk is parsed where it lies, in one
-        // pass. Anything else (a cut anywhere, invalid text) takes the general path below.
+        // An event that begins and ends in the valid text of the pending chunk is parsed where
+        // it lies, in one pass. Anything else (a cut anywhere, invalid text) takes the general
+        // path below.
         if self.residue.is_empty()
-            && let Ok(Some(Parsed { used, event })) =
-                parse(&self.chunk, self.chunk.len(), &mut self.state)
+            && let Some(Parsed { used, event }) = parse(&self.text, self.pos, &mut self.state)
         {
             // A blank line ended by a CR at the end of the chunk owns the LF that may follow:
             // it is charged here, as when both arrive together.
-            let owes_lf = used == self.chunk.len() && self.chunk[used - 1] == b'\r';
+            self.pos += used;
+            let owes_lf = self.pos == self.chunk.len() && self.chunk[self.pos - 1] == b'\r';
             if used + usize::from(owes_lf) > self.limit {
                 return Err(over_limit());
             }
             if owes_lf {
                 self.scan.owe_lf();
             }
-            self.chunk.advance(used);
             *spent += used;
             return Ok(event.map_or(Taken::Skipped, Taken::Event));
         }
         let Some(block) = self.take_block()? else {
             return Ok(Taken::More);
         };
-        let parsed = match block {
-            Block::Chunk(len) => {
-                let parsed = parse(&self.chunk, len, &mut self.state);
-                self.chunk.advance(len);
-                parsed
-            }
-            Block::Joined(src) => parse(&src, src.len(), &mut self.state),
-        };
-        let Parsed { used, event } = parsed
-            .map_err(|_| Error::new(Kind::Protocol, "invalid UTF-8 in event stream"))?
+        let text = Text::try_from(block)
+            .map_err(|_| Error::new(Kind::Protocol, "invalid UTF-8 in event stream"))?;
+        let Parsed { used, event } = parse(&text, 0, &mut self.state)
             .ok_or_else(|| Error::new(Kind::Protocol, "truncated event"))?;
         *spent += used;
         Ok(event.map_or(Taken::Skipped, Taken::Event))
     }
 
-    /// Scans the pending chunk for the end of the current event (a blank line): the event
-    /// is the chunk's first bytes ([`Block::Chunk`]) or, when it began in an earlier chunk,
-    /// the assembled residue ([`Block::Joined`]). `None` buffers the chunk into the residue.
-    fn take_block(&mut self) -> Result<Option<Block>, Error> {
-        let end = self.scan.block_end(&self.chunk);
-        let taken = end.unwrap_or(self.chunk.len());
+    /// Scans the pending chunk for the end of the current event (a blank line) and returns the
+    /// event's raw bytes (a slice of the chunk, or the assembled residue when the event began
+    /// in an earlier chunk). `None` buffers the chunk into the residue.
+    fn take_block(&mut self) -> Result<Option<Bytes>, Error> {
+        let data = &self.chunk[self.pos..];
+        let end = self.scan.block_end(data);
+        let taken = end.unwrap_or(data.len());
         // See `take`: the LF a CR at the end of the chunk may still be followed by.
         let owed = usize::from(end.is_some() && self.scan.pending_lf());
         if self.residue.len() + taken + owed > self.limit {
             return Err(over_limit());
         }
         Ok(if end.is_none() {
-            self.residue.extend_from_slice(&self.chunk);
-            self.chunk.clear();
+            self.residue.extend_from_slice(data);
+            self.pos = self.chunk.len();
             None
         } else if self.residue.is_empty() {
-            Some(Block::Chunk(taken))
+            let block = self.chunk.slice(self.pos..self.pos + taken);
+            self.pos += taken;
+            Some(block)
         } else {
-            self.residue.extend_from_slice(&self.chunk[..taken]);
-            self.chunk.advance(taken);
-            Some(Block::Joined(self.residue.split().freeze()))
+            self.residue.extend_from_slice(&data[..taken]);
+            self.pos += taken;
+            Some(self.residue.split().freeze())
         })
     }
 }
 
 fn over_limit() -> Error {
     Error::new(Kind::BodyLimit, "event over the size limit")
-}
-
-/// One complete raw event, ready to parse.
-enum Block {
-    /// The first `n` bytes of the pending chunk.
-    Chunk(usize),
-    /// An event that spanned chunks, assembled.
-    Joined(Bytes),
 }
 
 /// What taking one raw event off the pending input came to.
@@ -226,24 +224,20 @@ enum Field {
     Retry,
 }
 
-/// Parses the event at the start of `src[..len]`, one pass over its lines, and applies it to
-/// `state`. `Ok(None)` when no blank line ends it yet (`state` untouched); an error when a
-/// field it keeps is not UTF-8. Its long fields share `src`. A leading byte order mark is
-/// stripped while `state.first`.
-fn parse(src: &Bytes, len: usize, state: &mut State) -> Result<Option<Parsed>, Utf8Error> {
-    let input = &src[..len];
-    let mut at = if state.first && input.starts_with(BOM) {
-        BOM.len()
-    } else {
-        0
-    };
+/// Parses the event that starts at `text[from..]`, one pass over its lines, and applies it to
+/// `state`. `None` when no blank line ends it in `text` yet (`state` untouched). Its long
+/// fields share `text`. A leading byte order mark is stripped while `state.first`.
+fn parse(text: &Text, from: usize, state: &mut State) -> Option<Parsed> {
+    let input = text.as_str().as_bytes();
+    let mut at = from;
+    if state.first && input.get(at..)?.starts_with(BOM) {
+        at += BOM.len();
+    }
     let (mut name, mut data, mut id, mut retry) = (None, None::<Text>, None, None);
     let mut joined = String::new();
     loop {
-        let rest = &input[at..];
-        let Some(end) = line_end(rest) else {
-            return Ok(None);
-        };
+        let rest = input.get(at..)?;
+        let end = line_end(rest)?;
         let line = &rest[..end];
         let start = at;
         at += end + 1;
@@ -266,33 +260,25 @@ fn parse(src: &Bytes, len: usize, state: &mut State) -> Result<Option<Parsed>, U
         let value = start + skip..start + end;
         match field {
             Field::Data => match &data {
-                None => data = Some(Text::slice(src, value)?),
+                None => data = Some(text.substr(value)),
                 Some(first) => {
                     if joined.is_empty() {
                         joined.push_str(first);
                     }
                     joined.push('\n');
-                    joined.push_str(std::str::from_utf8(&src[value])?);
+                    joined.push_str(&text.as_str()[value]);
                 }
             },
             Field::Event => {
-                name = if value.is_empty() {
-                    None
-                } else {
-                    Some(Text::slice(src, value)?)
-                };
+                name = (!value.is_empty()).then(|| text.substr(value));
             }
-            Field::Id if !src[value.clone()].contains(&0) => {
-                id = Some(if value.is_empty() {
-                    None
-                } else {
-                    Some(Text::slice(src, value)?)
-                });
+            Field::Id if input[value.clone()].iter().all(|&byte| byte != 0) => {
+                id = Some((!value.is_empty()).then(|| text.substr(value)));
             }
             Field::Retry
-                if !value.is_empty() && src[value.clone()].iter().all(u8::is_ascii_digit) =>
+                if !value.is_empty() && input[value.clone()].iter().all(u8::is_ascii_digit) =>
             {
-                let ms = src[value].iter().fold(0_u64, |ms, digit| {
+                let ms = input[value].iter().fold(0_u64, |ms, digit| {
                     ms.saturating_mul(10)
                         .saturating_add(u64::from(digit - b'0'))
                 });
@@ -315,7 +301,10 @@ fn parse(src: &Bytes, len: usize, state: &mut State) -> Result<Option<Parsed>, U
         id: state.id.clone(),
         retry: state.retry.take(),
     });
-    Ok(Some(Parsed { used: at, event }))
+    Some(Parsed {
+        used: at - from,
+        event,
+    })
 }
 
 /// Where the value of field `name` starts in `line` (`name`, `name:` or `name: value`), or
@@ -460,7 +449,7 @@ where
                     Poll::Pending => return Poll::Pending,
                     Poll::Ready(Some(Ok(chunk))) => {
                         spent += chunk.len().max(MIN_COST);
-                        this.chunk = chunk;
+                        this.feed(chunk);
                     }
                     Poll::Ready(Some(Err(e))) => {
                         this.done = true;
@@ -833,6 +822,24 @@ mod tests {
         assert_eq!(got.len(), 2);
         assert!(got[0].is_ok());
         assert_eq!(got[1].as_ref().expect_err("utf-8").kind, Kind::Protocol);
+        // Anywhere in the event: a comment or an ignored field is no exception.
+        for input in [&b": \xFF\ndata: a\n\n"[..], b"x-\xFF: y\ndata: a\n\n"] {
+            let got = decode(&[input]);
+            assert_eq!(got.len(), 1, "{input:?}");
+            assert_eq!(got[0].as_ref().expect_err("utf-8").kind, Kind::Protocol);
+        }
+    }
+
+    #[test]
+    fn a_character_cut_by_a_chunk_edge_decodes_whole() {
+        let input = "data: h\u{e9}llo \u{4e16}\u{754c}\n\ndata: \u{1f600}\n\n".as_bytes();
+        let want = vec![
+            ev(None, "h\u{e9}llo \u{4e16}\u{754c}", None, None),
+            ev(None, "\u{1f600}", None, None),
+        ];
+        for k in 1..input.len() {
+            assert_eq!(ok(&[&input[..k], &input[k..]]), want, "split at {k}");
+        }
     }
 
     #[test]
