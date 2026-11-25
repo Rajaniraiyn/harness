@@ -143,7 +143,7 @@ struct Op {
 
 enum Operation {
     Connect { addr: ws::SOCKADDR_INET, len: i32 },
-    Recv { data: BytesMut, flags: u32 },
+    Readable { flags: u32 },
     Send(Bytes),
     // Boxed: a datagram's address and control storage would otherwise size every TCP operation.
     RecvMsg(Box<Datagram<BytesMut>>),
@@ -207,7 +207,7 @@ fn buffer(ptr: *mut u8, len: usize) -> ws::WSABUF {
 #[derive(Debug)]
 pub(super) enum Done {
     Connected,
-    Read(Bytes),
+    Readable,
     Written(usize),
     Datagram {
         data: BytesMut,
@@ -234,10 +234,7 @@ fn finish(port: &Port, op: Operation, count: usize) -> io::Result<Done> {
             }
             Done::Connected
         }
-        Operation::Recv { mut data, .. } => {
-            set_received_len(&mut data, count)?;
-            Done::Read(data.freeze())
-        }
+        Operation::Readable { .. } => Done::Readable,
         Operation::Send(_) => Done::Written(count),
         Operation::RecvMsg(mut d) => {
             // SAFETY: Winsock filled the sockaddr, within the storage passed to WSARecvMsg.
@@ -374,6 +371,13 @@ impl Link {
                 4,
             )
         };
+        let mut nonblocking = 1;
+        // SAFETY: FIONBIO reads a u32 flag and this socket is live. Overlapped operations
+        // are unaffected; it only makes the plain `recv` and `send` of `try_recv` and
+        // `try_send` return at once.
+        if unsafe { ws::ioctlsocket(socket.raw(), ws::FIONBIO, &raw mut nonblocking) } != 0 {
+            return Err(last_error());
+        }
         // SAFETY: this GUID identifies the ConnectEx function with this type.
         let connect: ws::LPFN_CONNECTEX = unsafe { socket.extension(&ws::WSAID_CONNECTEX) }?;
         let connect = connect.ok_or(io::ErrorKind::Unsupported)?;
@@ -404,23 +408,56 @@ impl Link {
         Ok((link, done))
     }
 
-    pub(super) fn recv(&self, size: usize, wake: &Waker) -> io::Result<ResultSlot> {
-        self.submit(
-            Operation::Recv {
-                data: BytesMut::with_capacity(size),
-                flags: 0,
-            },
-            wake,
-            |raw, ov, op| {
-                let Operation::Recv { data, flags } = op else {
-                    return Err(io::ErrorKind::InvalidInput.into());
-                };
-                let buf = buffer(data.as_mut_ptr(), size);
-                // SAFETY: WSARecv captures the WSABUF before returning; the bytes and flags
-                // remain owned by the op until completion.
-                started(unsafe { ws::WSARecv(raw, &raw const buf, 1, null_mut(), flags, ov, None) })
-            },
-        )
+    /// Completes when the socket turns readable, or fails: a zero-byte overlapped receive,
+    /// which pins no buffer and consumes nothing. Pair it with [`Self::try_recv`].
+    pub(super) fn readable(&self, wake: &Waker) -> io::Result<ResultSlot> {
+        self.submit(Operation::Readable { flags: 0 }, wake, |raw, ov, op| {
+            let Operation::Readable { flags } = op else {
+                return Err(io::ErrorKind::InvalidInput.into());
+            };
+            let buf = buffer(null_mut(), 0);
+            // SAFETY: WSARecv captures the empty WSABUF before returning; the flags remain
+            // owned by the op until completion.
+            started(unsafe { ws::WSARecv(raw, &raw const buf, 1, null_mut(), flags, ov, None) })
+        })
+    }
+
+    /// Reads what the socket already holds into the spare capacity of `data`, at most `max`
+    /// bytes, without an overlapped operation: no completion, no wake. `WouldBlock` when the
+    /// socket has nothing; 0 is the peer's FIN.
+    pub(super) fn try_recv(&self, data: &mut BytesMut, max: usize) -> io::Result<usize> {
+        if self.1.cancelled.load(Ordering::Acquire) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        let spare = data.spare_capacity_mut();
+        let len = spare.len().min(max).min(i32::MAX as usize);
+        // SAFETY: the socket writes at most len bytes into the spare capacity.
+        let count =
+            unsafe { ws::recv(self.0.get().raw(), spare.as_mut_ptr().cast(), len as i32, 0) };
+        if count == ws::SOCKET_ERROR {
+            return Err(last_error());
+        }
+        // SAFETY: recv initialized the first count bytes of the spare capacity.
+        unsafe { data.set_len(data.len() + count as usize) };
+        Ok(count as usize)
+    }
+
+    /// Sends the prefix of `data` the socket takes right now, without an overlapped
+    /// operation. `WouldBlock` when its buffer is full.
+    ///
+    /// Call it only with no overlapped send pending on this link, or the bytes would
+    /// interleave.
+    pub(super) fn try_send(&self, data: &[u8]) -> io::Result<usize> {
+        if self.1.cancelled.load(Ordering::Acquire) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        let len = data.len().min(i32::MAX as usize);
+        // SAFETY: the socket reads at most len bytes of data during the call.
+        let count = unsafe { ws::send(self.0.get().raw(), data.as_ptr(), len as i32, 0) };
+        if count == ws::SOCKET_ERROR {
+            return Err(last_error());
+        }
+        Ok(count as usize)
     }
 
     pub(super) fn send(&self, data: Bytes, wake: &Waker) -> io::Result<ResultSlot> {
@@ -642,6 +679,7 @@ pub(super) unsafe fn from_sockaddr(sa: *const ws::SOCKADDR, len: usize) -> Optio
 #[cfg(test)]
 mod tests {
     use std::{
+        io::{Read as _, Write as _},
         net::{Ipv4Addr, TcpListener, UdpSocket},
         task::{Context, Poll, Waker},
         time::Duration,
@@ -710,6 +748,58 @@ mod tests {
             assert_eq!(cancelled.raw_os_error(), Some(ws::WSA_OPERATION_ABORTED));
         });
     }
+    /// Readiness is a zero-byte receive; the bytes come from the plain `recv` behind it.
+    #[test]
+    fn readable_then_try_recv_reads_what_arrived() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        rt::block_on(async {
+            let (link, connected) =
+                Link::connect(listener.local_addr().unwrap(), Qos::Default, Waker::noop()).unwrap();
+            assert!(matches!(connected.wait().await.unwrap(), Done::Connected));
+            let (mut peer, _) = listener.accept().unwrap();
+            let mut data = BytesMut::with_capacity(64);
+            assert_eq!(
+                link.try_recv(&mut data, 64).unwrap_err().kind(),
+                io::ErrorKind::WouldBlock,
+                "nothing sent yet"
+            );
+            let ready = link.readable(Waker::noop()).unwrap();
+            peer.write_all(b"hello").unwrap();
+            assert!(matches!(ready.wait().await.unwrap(), Done::Readable));
+            assert_eq!(link.try_recv(&mut data, 3).unwrap(), 3, "capped by max");
+            assert_eq!(link.try_recv(&mut data, 64).unwrap(), 2);
+            assert_eq!(data, b"hello"[..]);
+            drop(peer);
+            let ready = link.readable(Waker::noop()).unwrap();
+            assert!(matches!(ready.wait().await.unwrap(), Done::Readable));
+            assert_eq!(link.try_recv(&mut data, 64).unwrap(), 0, "the peer's FIN");
+        });
+    }
+
+    #[test]
+    fn try_send_takes_a_prefix_without_a_completion() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        rt::block_on(async {
+            let (link, connected) =
+                Link::connect(listener.local_addr().unwrap(), Qos::Default, Waker::noop()).unwrap();
+            assert!(matches!(connected.wait().await.unwrap(), Done::Connected));
+            let (mut peer, _) = listener.accept().unwrap();
+            assert_eq!(link.try_send(b"ping").unwrap(), 4);
+            let mut got = [0; 4];
+            peer.read_exact(&mut got).unwrap();
+            assert_eq!(&got, b"ping");
+            // A peer that never reads fills the buffers: the send then reports WouldBlock.
+            let block = vec![0; 64 * 1024];
+            let blocked = loop {
+                match link.try_send(&block) {
+                    Ok(_) => {}
+                    Err(error) => break error,
+                }
+            };
+            assert_eq!(blocked.kind(), io::ErrorKind::WouldBlock);
+        });
+    }
+
     #[test]
     fn zero_byte_receive_marks_peer_shutdown() {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -718,13 +808,13 @@ mod tests {
                 Link::connect(listener.local_addr().unwrap(), Qos::Default, Waker::noop()).unwrap();
             assert!(matches!(connected.wait().await.unwrap(), Done::Connected));
             let (peer, _) = listener.accept().unwrap();
-            let probe = link.recv(0, Waker::noop()).unwrap();
+            let probe = link.readable(Waker::noop()).unwrap();
             assert!(matches!(
                 probe.poll(&mut Context::from_waker(Waker::noop())),
                 Poll::Pending
             ));
             drop(peer);
-            assert!(matches!(probe.wait().await.unwrap(), Done::Read(bytes) if bytes.is_empty()));
+            assert!(matches!(probe.wait().await.unwrap(), Done::Readable));
         });
     }
 }
