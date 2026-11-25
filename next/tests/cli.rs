@@ -971,7 +971,8 @@ mod loopback {
             session.expect("one-");
             session.send(b"second\r");
             model.release();
-            session.expect("one-done");
+            // The painter appends to the open "one-" line by cursor movement: "done" alone.
+            session.expect("done");
             session.expect("> second");
             session.expect("two-done");
             session.exit();
