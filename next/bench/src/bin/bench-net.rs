@@ -3,6 +3,8 @@
 use std::time::Instant;
 
 use bench::{CONC_CLIENTS, Probe, Sizes, ns_since, percentiles, report};
+use futures_executor::ThreadPool;
+use futures_util::task::SpawnExt;
 use harness::next;
 
 /// Send `req`, drain the body; returns (time to headers ns, body bytes).
@@ -220,16 +222,23 @@ fn main() {
                 let url = format!("{base}/small");
                 let per = (sizes.conc / CONC_CLIENTS).max(1);
                 let p = Probe::start();
+                // The SDK has no runtime and spawns nothing: the embedder's multi-thread
+                // executor is the counterpart of old main's runtime (one worker per core).
+                let pool = ThreadPool::new().expect("thread pool");
                 let batches = bench::agent::join_all(
                     (0..CONC_CLIENTS)
-                        .map(|_| async {
-                            let mut latencies = Vec::with_capacity(per);
-                            for _ in 0..per {
-                                let start = Instant::now();
-                                get(&client, &url).await;
-                                latencies.push(ns_since(start) / 1000);
-                            }
-                            latencies
+                        .map(|_| {
+                            let (client, url) = (client.clone(), url.clone());
+                            pool.spawn_with_handle(async move {
+                                let mut latencies = Vec::with_capacity(per);
+                                for _ in 0..per {
+                                    let start = Instant::now();
+                                    get(&client, &url).await;
+                                    latencies.push(ns_since(start) / 1000);
+                                }
+                                latencies
+                            })
+                            .expect("spawn")
                         })
                         .collect(),
                 )
