@@ -343,7 +343,7 @@ fn method(raw: &str) -> Option<Method> {
 
 /// `url` with `https://` in front when it names no scheme.
 fn with_scheme(url: &str) -> String {
-    if url.contains("://") {
+    if url.find("://").is_some() {
         url.to_owned()
     } else {
         format!("https://{url}")
