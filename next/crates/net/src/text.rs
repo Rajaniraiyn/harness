@@ -78,6 +78,10 @@ impl Text {
     ///
     /// # Panics
     /// When `range` is out of bounds or does not start and end on a character boundary.
+    #[expect(
+        clippy::inline_always,
+        reason = "measured: behind a call the Text is built in a stack temporary and copied out, a store-forwarding stall (a 100k-event decode: 885 vs 755 thread cycles per event)"
+    )]
     #[inline(always)]
     pub(crate) fn substr(&self, range: Range<usize>) -> Text {
         let text = self.as_str();
