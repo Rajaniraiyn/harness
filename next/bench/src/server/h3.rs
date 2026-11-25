@@ -26,7 +26,7 @@ static H3_BIG_REQUESTS: AtomicU64 = AtomicU64::new(0);
 static TCP_BIG_REQUESTS: AtomicU64 = AtomicU64::new(0);
 
 /// Server-side protocol and impairment counters for the big transfers.
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct TransferCounts {
     pub(crate) h3: u64,
     pub(crate) tcp: u64,
