@@ -18,17 +18,24 @@ fn main() {
             p.finish(sizes.spawn);
         }
         "timers" => rt::block_on(bench::timer_workload::run(sizes.timers, rt::sleep_until)),
+        // Old main's row: submit every job, then join them all (pool throughput, not one
+        // round trip at a time).
         "blocking" => rt::block_on(async {
-            let mut samples = Vec::with_capacity(sizes.blocking);
+            let jobs = |n: usize| -> Vec<_> {
+                (0..n)
+                    .map(|i| {
+                        rt::work(rt::Qos::Default, move || std::hint::black_box(i)).expect("submit")
+                    })
+                    .collect()
+            };
+            for job in jobs((sizes.blocking / 10).max(1)) {
+                std::hint::black_box(job.await);
+            }
             let p = Probe::start();
-            for _ in 0..sizes.blocking {
-                let completed = rt::work(rt::Qos::Default, Instant::now)
-                    .expect("submit")
-                    .await;
-                samples.push(ns_since(completed));
+            for job in jobs(sizes.blocking) {
+                std::hint::black_box(job.await);
             }
             p.finish(sizes.blocking);
-            percentiles("wake_ns", &mut samples);
         }),
         "idle" => rt::block_on(async {
             let p = Probe::start();
