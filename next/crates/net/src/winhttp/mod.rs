@@ -124,6 +124,12 @@ impl Session {
         let _ = ffi::set(h, wh::WINHTTP_OPTION_ASSURED_NON_BLOCKING_CALLBACKS, 1);
         let _ = ffi::set(h, wh::WINHTTP_OPTION_IPV6_FAST_FALLBACK, 1);
         let _ = ffi::set(h, wh::WINHTTP_OPTION_TLS_FALSE_START, 1);
+        // Unverified TLS skips the server chain build too: the first build in a process
+        // loads the chain engine (a process's first request 23 -> 12 ms on old main).
+        #[cfg(any(test, net_test_tls))]
+        if config.insecure_tls {
+            let _ = ffi::set(h, wh::WINHTTP_OPTION_DISABLE_CERT_CHAIN_BUILDING, 1);
+        }
         if config.qos == rt::Qos::Background {
             // SocketPriorityHintVeryLow (LEDBAT-style background traffic).
             let _ = ffi::set(h, wh::WINHTTP_OPTION_TCP_PRIORITY_HINT, 0);
