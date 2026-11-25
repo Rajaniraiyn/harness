@@ -48,10 +48,17 @@ fn same_peer(a: SocketAddr, b: SocketAddr) -> bool {
 
 pub(in super::super) struct Session {
     mailbox: Mutex<Mailbox>,
-    ready: Signal<Result<(), Error>>,
+    ready: Signal<Result<(), DialFailure>>,
     alive: AtomicBool,
     next: AtomicU64,
     qos: Qos,
+}
+
+/// Whether an unsuccessful dial established that the alternative is unusable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in super::super) enum DialFailure {
+    Broken,
+    Retry,
 }
 
 impl std::fmt::Debug for Session {
@@ -118,8 +125,10 @@ impl Session {
         origin: Url,
         alt: super::Alternative,
         qos: Qos,
-    ) -> Result<Arc<Self>, Error> {
-        let peers = dns::resolve(&alt.host, alt.port).await?;
+    ) -> Result<Arc<Self>, DialFailure> {
+        let peers = dns::resolve(&alt.host, alt.port)
+            .await
+            .map_err(|_| DialFailure::Broken)?;
         Self::connect_addresses(peers, qos, |peer| {
             Self::open(Arc::clone(&credential), origin.host(), peer, qos)
         })
@@ -130,7 +139,7 @@ impl Session {
         peers: Vec<SocketAddr>,
         qos: Qos,
         mut start: impl FnMut(SocketAddr) -> Result<Arc<Self>, Error>,
-    ) -> Result<Arc<Self>, Error> {
+    ) -> Result<Arc<Self>, DialFailure> {
         let first_v4 = peers.first().is_some_and(SocketAddr::is_ipv4);
         let (preferred, other): (Vec<_>, Vec<_>) = peers
             .into_iter()
@@ -150,7 +159,7 @@ impl Session {
         let mut sessions: Vec<Arc<Self>> = Vec::new();
         let mut timer = None;
         let mut next_at = Instant::now();
-        let mut error = CLOSED;
+        let mut failure = DialFailure::Broken;
         poll_fn(|cx| {
             loop {
                 let mut i = 0;
@@ -158,7 +167,9 @@ impl Session {
                     match sessions[i].ready.poll(cx) {
                         Poll::Ready(Ok(())) => return Poll::Ready(Ok(sessions.swap_remove(i))),
                         Poll::Ready(Err(last)) => {
-                            error = last;
+                            if last == DialFailure::Retry {
+                                failure = last;
+                            }
                             sessions.swap_remove(i);
                             next_at = Instant::now();
                         }
@@ -167,7 +178,7 @@ impl Session {
                 }
                 let Some(&peer) = peers.peek() else {
                     return if sessions.is_empty() {
-                        Poll::Ready(Err(error))
+                        Poll::Ready(Err(failure))
                     } else {
                         Poll::Pending
                     };
@@ -189,12 +200,9 @@ impl Session {
                     }
                 }
                 peers.next();
-                match start(peer) {
-                    Ok(session) => {
-                        sessions.push(session);
-                        next_at = Instant::now() + Duration::from_millis(250);
-                    }
-                    Err(last) => error = last,
+                if let Ok(session) = start(peer) {
+                    sessions.push(session);
+                    next_at = Instant::now() + Duration::from_millis(250);
                 }
             }
         })
@@ -582,7 +590,13 @@ impl Driver {
             };
             self.streams.fail(&self.conn, failure);
             if !self.ready {
-                session.ready.finish(Err(error));
+                let dial_failure =
+                    if self.conn.closed() == Some(&Closed::Idle) && self.conn.heard_peer() {
+                        DialFailure::Retry
+                    } else {
+                        DialFailure::Broken
+                    };
+                session.ready.finish(Err(dial_failure));
             }
         } else if can_start && !self.ready {
             self.ready = true;

@@ -1078,6 +1078,11 @@ impl Conn {
         self.state == State::Handshake && self.server_scid.is_none()
     }
 
+    /// Whether the peer responded with a valid Retry or an accepted Initial.
+    pub(super) fn heard_peer(&self) -> bool {
+        self.server_scid.is_some() || self.retry_scid.is_some()
+    }
+
     fn on_retry(&mut self, packet: &[u8]) {
         // Only one Retry, only before any server Initial.
         if self.retry_scid.is_some() || !self.before_server_initial() {

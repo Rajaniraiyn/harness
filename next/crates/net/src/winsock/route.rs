@@ -8,7 +8,7 @@ use super::{
     h1::{self, Decoder, Framing, ResponseHead, Step},
     h2,
     pool::{Key, Lookup},
-    quic::ConnectionUse,
+    quic::{Cache, Candidate, ConnectionUse, DialFailure},
 };
 use crate::{Autologon, BoxFuture, Error, Headers, Kind, Method, Proxy, Url};
 use bytes::Buf;
@@ -82,10 +82,7 @@ pub(super) async fn race(
     hops: &[Option<Url>],
     proxy_auth: Option<&str>,
 ) -> Result<Raced, Error> {
-    use super::{
-        Signal, lock,
-        quic::{Cache, Candidate},
-    };
+    use super::Signal;
     use std::{pin::pin, time::Instant};
 
     let tcp = open(state, origin, hops, Mode::Request, proxy_auth);
@@ -95,21 +92,22 @@ pub(super) async fn race(
     {
         return tcp.await.map(Raced::Tcp);
     }
-    let candidate = Cache::acquire(&state.alternatives, origin, Instant::now());
-    let (alt, claim) = match candidate {
+    let started = Instant::now();
+    let candidate = Cache::acquire(&state.alternatives, origin, started);
+    let (claim, connection) = match candidate {
         Some(Candidate::Parked(session)) => return Ok(Raced::Quic(session, ConnectionUse::Parked)),
-        Some(Candidate::Dial(alt, claim)) => (alt, claim),
+        Some(Candidate::Dial(alt, claim)) => {
+            let udp = dial(state, origin.clone(), alt);
+            DialJob::start(&state.alternatives, claim.clone(), udp);
+            (claim, ConnectionUse::Fresh)
+        }
+        Some(Candidate::Pending(claim)) => (claim, ConnectionUse::Parked),
         None => return tcp.await.map(Raced::Tcp),
     };
-    let mut dialing = Dialing {
-        cache: Arc::clone(&state.alternatives),
-        claim: claim.clone(),
-        armed: true,
-    };
     let qos = state.config.qos;
-    let mut udp = dial(state, origin.clone(), alt);
+    let mut udp = pin!(claim.wait());
     let deadline = Arc::new(Signal::default());
-    let at = Instant::now() + std::time::Duration::from_millis(250);
+    let at = started + std::time::Duration::from_millis(250);
     let mut alarm = None;
     let head_start = poll_fn(|cx| {
         deadline.watch(cx.waker());
@@ -130,29 +128,21 @@ pub(super) async fn race(
             Poll::Pending
         }
     });
-    // Give QUIC the head start even when TCP can reuse a pooled connection.
+    // Give the shared handshake a head start even when TCP can reuse a pooled connection.
+    // A request arriving after TCP won another race can still catch QUIC's recovery.
     let mut tcp = pin!(async {
         head_start.await;
         tcp.await
     });
     let mut udp_pending = true;
     let mut tcp_error = None;
-    let winner = poll_fn(|cx| {
-        if udp_pending {
-            match udp.as_mut().poll(cx) {
-                Poll::Ready(Ok(session)) => {
-                    dialing.armed = false;
-                    Cache::park(&state.alternatives, &claim, &session);
-                    return Poll::Ready(Ok(Raced::Quic(session, ConnectionUse::Fresh)));
-                }
-                Poll::Ready(Err(_)) => {
-                    dialing.armed = false;
-                    lock(&state.alternatives).broken(&claim, Instant::now());
-                    udp_pending = false;
-                    deadline.finish(());
-                }
-                Poll::Pending => {}
+    poll_fn(|cx| {
+        if udp_pending && let Poll::Ready(session) = udp.as_mut().poll(cx) {
+            if let Some(session) = session {
+                return Poll::Ready(Ok(Raced::Quic(session, connection)));
             }
+            udp_pending = false;
+            deadline.finish(());
         }
         if tcp_error.is_none()
             && let Poll::Ready(result) = tcp.as_mut().poll(cx)
@@ -167,15 +157,10 @@ pub(super) async fn race(
             _ => Poll::Pending,
         }
     })
-    .await;
-    if matches!(winner, Ok(Raced::Tcp(_))) && udp_pending {
-        dialing.armed = false;
-        DialJob::start(&state.alternatives, claim, udp);
-    }
-    winner
+    .await
 }
 
-type QuicDial = BoxFuture<'static, Result<Arc<super::quic::Session>, Error>>;
+type QuicDial = BoxFuture<'static, Result<Arc<super::quic::Session>, DialFailure>>;
 
 fn dial(state: &State, origin: Url, alt: super::quic::Alternative) -> QuicDial {
     let credential = state
@@ -183,27 +168,14 @@ fn dial(state: &State, origin: Url, alt: super::quic::Alternative) -> QuicDial {
         .get_or_init(|| super::quic::Credential::new(&state.config).map(Arc::new))
         .clone();
     let qos = state.config.qos;
-    Box::pin(async move { super::quic::Session::connect(credential?, origin, alt, qos).await })
+    Box::pin(async move {
+        let credential = credential.map_err(|_| DialFailure::Broken)?;
+        super::quic::Session::connect(credential, origin, alt, qos).await
+    })
 }
 
-/// A claim on dialing an alternative, given up when the race is dropped before the dial's
-/// outcome is known (a settled outcome, or a hand-off to the background, disarms it).
-struct Dialing {
-    cache: Arc<std::sync::Mutex<super::quic::Cache>>,
-    claim: super::quic::Claim,
-    armed: bool,
-}
-
-impl Drop for Dialing {
-    fn drop(&mut self) {
-        if self.armed {
-            super::lock(&self.cache).release(&self.claim);
-        }
-    }
-}
-
-/// A handshake that lost to TCP, driven by its own I/O completions while the
-/// alternative still owns it. Its callback waker and cache reference are weak.
+/// The alternative owns the handshake, which is driven by its own I/O completions.
+/// Its callback waker and cache reference are weak.
 pub(super) struct DialJob {
     cache: Weak<Mutex<super::quic::Cache>>,
     claim: super::quic::Claim,
@@ -262,9 +234,11 @@ impl DialJob {
                 if let Some(cache) = self.cache.upgrade() {
                     match result {
                         Ok(session) => super::quic::Cache::park(&cache, &self.claim, &session),
-                        Err(_) => {
-                            super::lock(&cache).broken(&self.claim, std::time::Instant::now());
-                        }
+                        Err(failure) => Cache::failed(
+                            &cache,
+                            &self.claim,
+                            (failure == DialFailure::Broken).then(std::time::Instant::now),
+                        ),
                     }
                 }
                 return;
@@ -490,7 +464,6 @@ fn autologon(policy: Autologon, host: &str, field: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::winsock::quic::{Cache, Candidate};
     use std::time::Instant;
 
     #[test]
