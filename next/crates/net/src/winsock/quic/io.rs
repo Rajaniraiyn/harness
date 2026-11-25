@@ -3,6 +3,7 @@
 use std::{
     collections::VecDeque,
     future::{Future, poll_fn},
+    io,
     net::SocketAddr,
     pin::{Pin, pin},
     sync::{
@@ -39,6 +40,7 @@ const LOCAL: Local = Local {
 };
 
 const CLOSED: Error = Error::new(Kind::Connect, "QUIC connection closed");
+const UDP_RETRY: Duration = Duration::from_millis(1);
 
 fn same_peer(a: SocketAddr, b: SocketAddr) -> bool {
     (a.ip(), a.port()) == (b.ip(), b.port())
@@ -319,7 +321,7 @@ impl Session {
                 if !driver.retiring {
                     mailbox.cancelling = None;
                 }
-                let next = driver.conn.timeout();
+                let next = driver.deadline(Instant::now);
                 mailbox.state = Some(driver);
                 mailbox.arm(next);
                 return;
@@ -470,6 +472,16 @@ impl Mailbox {
 }
 
 impl Driver {
+    fn deadline(&self, now: impl FnOnce() -> Instant) -> Option<Instant> {
+        self.conn.timeout().map(|at| {
+            if self.recv.is_none() {
+                at.min(now() + UDP_RETRY)
+            } else {
+                at
+            }
+        })
+    }
+
     fn command(&mut self, command: Command) {
         match command {
             Command::Request(_, req) if self.failed || self.retiring => req.fail(h3::UNPROCESSED),
@@ -505,7 +517,7 @@ impl Driver {
     fn tick(&mut self, session: &Arc<Session>) -> bool {
         let now = Instant::now();
         let mut can_start = false;
-        let mut error = self.on_recv(now).err();
+        let mut error = self.on_recv(now, Udp::recv).err();
         if error.is_none() {
             let now = Instant::now();
             if self.conn.timeout().is_some_and(|at| at <= now) {
@@ -577,7 +589,11 @@ impl Driver {
         self.conn.timeout().is_some()
     }
 
-    fn on_recv(&mut self, now: Instant) -> Result<(), Error> {
+    fn on_recv(
+        &mut self,
+        now: Instant,
+        submit: impl FnOnce(&Udp, BytesMut, &Waker) -> io::Result<ResultSlot>,
+    ) -> Result<(), Error> {
         let mut cx = Context::from_waker(&self.wake);
         let mut data = if let Some(recv) = &self.recv {
             let Poll::Ready(result) = recv.poll(&mut cx) else {
@@ -611,17 +627,18 @@ impl Driver {
             }
             match self.udp.try_recv(&mut data) {
                 Ok(segment) => self.receive_batch(&mut data, segment, Instant::now()),
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
                 Err(error) if udp::lost(&error) => {}
                 Err(error) => return Err(os_error(Kind::Io, "QUIC receive", &error)),
             }
         }
         if !self.conn.is_closing() {
-            self.recv = Some(
-                self.udp
-                    .recv(data, &self.wake)
-                    .map_err(|e| os_error(Kind::Io, "QUIC receive", &e))?,
-            );
+            match submit(&self.udp, data, &self.wake) {
+                Ok(recv) => self.recv = Some(recv),
+                // With no receive pending, the deadline schedules another drain.
+                Err(error) if udp::lost(&error) => {}
+                Err(error) => return Err(os_error(Kind::Io, "QUIC receive", &error)),
+            }
         }
         Ok(())
     }
@@ -724,6 +741,32 @@ mod tests {
         mailbox.timer = Some(Timer::new(session.qos, || {}).unwrap());
         mailbox.arm(Some(deadline));
         assert_eq!(mailbox.armed_at, Some(deadline));
+    }
+
+    #[test]
+    fn recoverable_receive_submission_schedules_a_retry() {
+        use windows_sys::Win32::Networking::WinSock as ws;
+
+        let (conn, _) = established();
+        let (_session, mut driver, _peer) = setup(conn);
+        let now = Instant::now();
+        for code in [ws::WSAECONNRESET, ws::WSAEMSGSIZE, ws::WSAENETRESET] {
+            driver
+                .on_recv(now, |_, _, _| Err(io::Error::from_raw_os_error(code)))
+                .unwrap();
+            assert!(driver.recv.is_none());
+            assert_eq!(driver.deadline(|| now), Some(now + UDP_RETRY));
+        }
+        assert!(
+            driver
+                .on_recv(now, |_, _, _| Err(io::Error::from_raw_os_error(
+                    ws::WSAENOTSOCK
+                )))
+                .is_err()
+        );
+        driver.on_recv(now, Udp::recv).unwrap();
+        assert!(driver.recv.is_some());
+        assert_eq!(driver.deadline(|| now), driver.conn.timeout());
     }
 
     #[test]
