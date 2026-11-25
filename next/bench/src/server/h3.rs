@@ -12,7 +12,7 @@ use bytes::{Buf as _, Bytes};
 use http_body_util::{BodyExt as _, Full, StreamBody, combinators::BoxBody};
 use hyper::body::Frame;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
-use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::{Notify, mpsc};
 
 type Body = BoxBody<Bytes, Infallible>;
@@ -20,9 +20,19 @@ type Body = BoxBody<Bytes, Infallible>;
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 static RELAYED: AtomicU64 = AtomicU64::new(0);
 static REBINDS: AtomicU64 = AtomicU64::new(0);
-static TCP_CUTS: AtomicU64 = AtomicU64::new(0);
 static TCP_CONNS: AtomicU64 = AtomicU64::new(0);
 static QUIC_CONNS: AtomicU64 = AtomicU64::new(0);
+static H3_BIG_REQUESTS: AtomicU64 = AtomicU64::new(0);
+static TCP_BIG_REQUESTS: AtomicU64 = AtomicU64::new(0);
+
+/// Server-side protocol and impairment counters for the big transfers.
+#[derive(Debug)]
+pub(crate) struct TransferCounts {
+    pub(crate) h3: u64,
+    pub(crate) tcp: u64,
+    pub(crate) drops: u64,
+    pub(crate) rebinds: u64,
+}
 
 #[derive(Clone, Copy)]
 enum Mode {
@@ -58,14 +68,20 @@ impl Origins {
                 .await
                 .expect("h2 listener");
             let h2_port = h2.local_addr().expect("h2 address").port();
-            tokio::spawn(tcp_server(h2, tls_config(certs, key, &[b"h2"]), None));
+            tokio::spawn(tcp_server(
+                h2,
+                tls_config(certs.clone(), key.clone_key(), &[b"h2"]),
+                None,
+            ));
             let upstream = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-            let loss = front(upstream, Mode::Loss { pct: loss_pct }).await;
+            let tls = tls_config(certs, key, &[b"h2", b"http/1.1"]);
+            let loss = front(upstream, Mode::Loss { pct: loss_pct }, tls.clone()).await;
             let rebind = front(
                 upstream,
                 Mode::Rebind {
                     every: rebind_every,
                 },
+                tls,
             )
             .await;
             let url = |port| format!("https://127.0.0.1:{port}");
@@ -85,6 +101,16 @@ impl Origins {
             TCP_CONNS.load(Ordering::SeqCst),
             QUIC_CONNS.load(Ordering::SeqCst),
         )
+    }
+
+    /// Snapshot the counters before or after a child run.
+    pub(crate) fn transfers() -> TransferCounts {
+        TransferCounts {
+            h3: H3_BIG_REQUESTS.load(Ordering::Relaxed),
+            tcp: TCP_BIG_REQUESTS.load(Ordering::Relaxed),
+            drops: DROPPED.load(Ordering::Relaxed),
+            rebinds: REBINDS.load(Ordering::Relaxed),
+        }
     }
 }
 
@@ -302,6 +328,7 @@ async fn h3_respond<S: h3::quic::BidiStream<Bytes>>(
             stream.send_data(small()).await?;
         }
         Route::Big => {
+            H3_BIG_REQUESTS.fetch_add(1, Ordering::Relaxed);
             stream
                 .send_response(resp("application/octet-stream", Some(BIG_LEN)))
                 .await?;
@@ -407,6 +434,7 @@ fn tcp_respond(
             Full::new(small()).boxed()
         }
         Route::Big => {
+            TCP_BIG_REQUESTS.fetch_add(1, Ordering::Relaxed);
             b = b.header("content-type", "application/octet-stream");
             Full::new(big()).boxed()
         }
@@ -431,57 +459,14 @@ fn tcp_respond(
 
 // ---------------------------------------------------------------- relay fronts
 
-/// A TCP + UDP port pair relaying to `upstream` under `mode`; returns the port.
-async fn front(upstream: SocketAddr, mode: Mode) -> u16 {
+/// Advertise the UDP relay at the TCP origin's own port. Impair only UDP.
+async fn front(upstream: SocketAddr, mode: Mode, tls: rustls::ServerConfig) -> u16 {
     let (port, udp, tcp) = bind_pair().await;
     udp.set_nonblocking(true).expect("nonblocking");
     let udp = Arc::new(UdpSocket::from_std(udp).expect("tokio udp"));
     tokio::spawn(udp_front(udp, upstream, mode));
-    tokio::spawn(async move {
-        while let Ok((mut down, _)) = tcp.accept().await {
-            tokio::spawn(async move {
-                let _ = down.set_nodelay(true);
-                let Ok(mut up) = TcpStream::connect(upstream).await else {
-                    return;
-                };
-                let _ = up.set_nodelay(true);
-                match mode {
-                    Mode::Loss { .. } => {
-                        let _ = tokio::io::copy_bidirectional(&mut down, &mut up).await;
-                    }
-                    Mode::Rebind { .. } => tcp_cut_after(down, up, 1 << 20).await,
-                }
-            });
-        }
-    });
+    tokio::spawn(tcp_server(tcp, tls, Some(port)));
     port
-}
-
-/// Relay until `limit` bytes went downstream, then drop both sides (a rebinding
-/// NAT forgets the mapping; TCP cannot follow).
-async fn tcp_cut_after(down: TcpStream, up: TcpStream, limit: u64) {
-    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-    let (mut dr, mut dw) = down.into_split();
-    let (mut ur, mut uw) = up.into_split();
-    let c2s = tokio::spawn(async move { tokio::io::copy(&mut dr, &mut uw).await });
-    let mut buf = vec![0; 64 * 1024];
-    let mut sent = 0u64;
-    loop {
-        match ur.read(&mut buf).await {
-            Ok(0) | Err(_) => break,
-            Ok(n) => {
-                if dw.write_all(&buf[..n]).await.is_err() {
-                    break;
-                }
-                sent += n as u64;
-                if sent >= limit {
-                    TCP_CUTS.fetch_add(1, Ordering::Relaxed);
-                    break;
-                }
-            }
-        }
-    }
-    c2s.abort();
 }
 
 /// Per-client UDP session: an upstream socket (replaced on rebind) and its reader.

@@ -696,6 +696,35 @@ fn paired_order(
     })
 }
 
+fn record_impaired_transfer(
+    out: &mut Outcome,
+    before: server::h3::TransferCounts,
+    case: &str,
+    loss_pct: u32,
+) -> Result<(), String> {
+    let after = server::h3::Origins::transfers();
+    let h3 = after.h3 - before.h3;
+    let tcp = after.tcp - before.tcp;
+    let drops = after.drops - before.drops;
+    let rebinds = after.rebinds - before.rebinds;
+    let (metric, count, required) = if case == "rebind_big" {
+        ("rebinds", rebinds, true)
+    } else {
+        ("packet_drops", drops, loss_pct != 0)
+    };
+    if h3 == 0 || tcp != 0 || (required && count == 0) {
+        return Err(format!(
+            "h3 requests={h3}, TCP requests={tcp}, packet drops={drops}, rebinds={rebinds}"
+        ));
+    }
+    out.metrics.retain(|(key, _)| key != "h3_requests");
+    out.metrics.extend([
+        ("h3_requests".into(), h3 as f64),
+        (metric.into(), count as f64),
+    ]);
+    Ok(())
+}
+
 fn collect(
     report: &mut Report,
     options: &Options,
@@ -728,10 +757,20 @@ fn collect(
             };
             let multiplexed = protocol_case(case).is_some();
             let before = server::h3::Origins::connections();
+            let impaired = matches!(case, "loss_big" | "rebind_big");
+            let transfers = impaired.then(server::h3::Origins::transfers);
             let stale = server::stale_drops();
             let load = if case == "conc_loaded" { 16 } else { 0 };
             match bench::with_load(load, || run_child(cmd, case)) {
                 Ok(mut out) => {
+                    if let Some(before) = transfers
+                        && let Err(error) =
+                            record_impaired_transfer(&mut out, before, case, options.loss_pct)
+                    {
+                        eprintln!("{} {case}: {error}", system.label);
+                        failed += 1;
+                        continue;
+                    }
                     if case == "stale_resend" {
                         out.metrics
                             .push(("stale_drops".into(), (server::stale_drops() - stale) as f64));

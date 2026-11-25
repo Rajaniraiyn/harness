@@ -240,15 +240,28 @@ fn main() {
                 bench::settled_memory();
             }
             "big" => {
+                let impaired = matches!(args.scenario.as_str(), "loss_big" | "rebind_big");
+                if impaired {
+                    establish_h3(&client, &format!("{base}/small")).await;
+                }
                 let url = format!("{base}/big");
                 let p = Probe::start();
                 let mut bytes = 0;
+                let mut h3 = 0;
                 for _ in 0..sizes.big {
-                    bytes += get(&client, &url).await.1;
+                    let (_, len, version) = get(&client, &url).await;
+                    assert_eq!(len, bench::BIG_LEN, "short body");
+                    assert!(
+                        !impaired || version == net::Version::Http3,
+                        "{} fell back to {version:?}",
+                        args.scenario
+                    );
+                    bytes += len;
+                    h3 += usize::from(version == net::Version::Http3);
                 }
-                assert_eq!(bytes, sizes.big * bench::BIG_LEN, "short body");
                 report("mb_s", bytes as f64 / 1e6 / p.elapsed().as_secs_f64());
                 p.finish(sizes.big);
+                report("h3_requests", h3 as f64);
             }
             "sse" | "sse_large" => {
                 let p = Probe::start();
@@ -280,4 +293,19 @@ fn main() {
             other => bench::unsupported(other),
         }
     });
+}
+
+async fn establish_h3(client: &net::Client, url: &str) {
+    // The first request learns Alt-Svc. Allow the public client's race to
+    // settle on a later request, and start measuring only once h3 is observed.
+    let mut last = None;
+    for _ in 0..10 {
+        let (_, len, version) = get(client, url).await;
+        assert_eq!(len, bench::SMALL_BODY.len(), "short Alt-Svc response");
+        if version == net::Version::Http3 {
+            return;
+        }
+        last = Some(version);
+    }
+    panic!("HTTP/3 unavailable after 10 Alt-Svc requests (last response: {last:?})");
 }
