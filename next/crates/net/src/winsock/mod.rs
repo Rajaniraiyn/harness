@@ -276,7 +276,7 @@ async fn send_h1(
     }
     let reusable = upload && !authenticated && proxy_header.is_none() && !manual_origin_auth;
     let reuse = reusable.then(|| (Arc::clone(&state.pool), connected.key));
-    conn::deliver(connected.wire, request, head, reuse).map(Attempt::Done)
+    conn::deliver(connected.wire, request, head, reuse, connected.active).map(Attempt::Done)
 }
 
 fn defaults(state: &State, request: &mut Request) -> Result<(), Error> {

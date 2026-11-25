@@ -7,7 +7,7 @@ use super::{
     dial,
     h1::{self, Decoder, Framing, ResponseHead, Step},
     h2,
-    pool::{Key, Lookup},
+    pool::{Active, Key, Lookup},
     quic::{Cache, Candidate, ConnectionUse, DialFailure},
 };
 use crate::{Autologon, BoxFuture, Error, Headers, Kind, Method, Proxy, Url};
@@ -36,6 +36,7 @@ pub(super) struct Route {
     pub(super) key: Key,
     pub(super) reused: bool,
     pub(super) proxy: Option<Url>,
+    pub(super) active: Option<Active>,
 }
 
 /// What a route leads to: a socket for one HTTP/1.1 exchange, or a shared HTTP/2 connection.
@@ -273,6 +274,7 @@ pub(super) async fn open(
         } else {
             None
         };
+        let active = (!matches!(mode, Mode::WebSocket)).then(|| state.pool.enter());
         if matches!(mode, Mode::Request)
             && let Some(wire) = state.pool.take(&key)
         {
@@ -281,6 +283,7 @@ pub(super) async fn open(
                 key,
                 reused: true,
                 proxy: proxy.clone(),
+                active,
             })));
         }
         let alpn: &[&[u8]] = if claim.is_some() {
@@ -305,6 +308,7 @@ pub(super) async fn open(
                     key,
                     reused: false,
                     proxy: proxy.clone(),
+                    active,
                 })));
             }
             Err(e) => error = e,

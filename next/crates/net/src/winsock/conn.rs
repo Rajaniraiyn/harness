@@ -15,7 +15,7 @@ use super::{
     h1::{self, Decoder, Framing, ResponseHead, Step},
     inflate::{self, Inflater},
     lock, os_error,
-    pool::{Key, Shared},
+    pool::{Active, Key, Shared},
     socket::{Abort, Done, Link, ResultSlot},
     tls::{Credential, Progress, Tls},
 };
@@ -424,6 +424,7 @@ pub(super) fn deliver(
     request: &Request,
     head: ResponseHead,
     reuse: Option<(Shared, Key)>,
+    active: Option<Active>,
 ) -> Result<crate::Response, Error> {
     let shared = Arc::new(Pump {
         state: Mutex::new(PumpState::Starting),
@@ -469,6 +470,7 @@ pub(super) fn deliver(
         compressed: Bytes::new(),
         framed: false,
         reuse: reuse.filter(|_| keep),
+        _active: active,
     };
     let waker = Waker::from(Arc::new(Completion(Arc::downgrade(&shared))));
     *lock(&shared.state) = PumpState::Idle(Box::new((transfer, waker)));
@@ -591,6 +593,7 @@ struct Transfer {
     compressed: Bytes,
     framed: bool,
     reuse: Option<(Shared, Key)>,
+    _active: Option<Active>,
 }
 
 impl Transfer {
