@@ -45,12 +45,14 @@ impl Repo {
     /// Follows gitdir indirection, including linked worktrees and submodules.
     /// A worktree's own index supplies paths relative to [`Self::work_tree`].
     ///
+    /// `dir` is absolute (the caller's `current_dir`): `std::path::absolute` would be a
+    /// second Win32 path normalizer, 1.2 KB, for a path that already is one.
+    ///
     /// # Errors
     ///
     /// [`Error::Io`] when repository metadata cannot be read, or
     /// [`Error::Corrupt`] for malformed gitdir or commondir data.
     pub(crate) fn discover(dir: &Path) -> Result<Option<Repo>, Error> {
-        let dir = std::path::absolute(dir)?;
         for root in dir.ancestors() {
             let dot = root.join(".git");
             let git_dir = match fs::metadata(&dot) {

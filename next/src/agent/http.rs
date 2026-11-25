@@ -183,13 +183,28 @@ fn scrub(error: Error, secret: Option<&Secret>) -> Error {
                 message,
             },
             Some(key),
-        ) if !key.is_empty() && message.contains(key) => Error::Api {
+        ) if !key.is_empty() && message.find(key).is_some() => Error::Api {
             status,
             kind,
-            message: message.replace(key, "<redacted>").into(),
+            message: redact(&message, key).into(),
         },
         (error, _) => error,
     }
+}
+
+/// `text` with every `key` replaced. Written out because `str::replace` and `str::contains`
+/// with a text pattern each link a searcher instance that costs more than these few lines
+/// (measured: -2 KB with `args::with_scheme`, the only other text `contains`).
+fn redact(text: &str, key: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(key) {
+        out.push_str(&rest[..at]);
+        out.push_str("<redacted>");
+        rest = &rest[at + key.len()..];
+    }
+    out.push_str(rest);
+    out
 }
 
 impl Login {

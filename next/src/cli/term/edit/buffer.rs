@@ -93,10 +93,21 @@ fn clean(s: &str) -> Cow<'_, str> {
     if !s.contains(['\r', ATOM]) {
         return s.into();
     }
-    s.replace("\r\n", "\n")
-        .replace('\r', "\n")
-        .replace(ATOM, "")
-        .into()
+    unix_lines(&s.split(ATOM).collect::<String>()).into()
+}
+
+/// `s` with every line end, `\r\n` or a lone `\r`, as `\n`.
+pub(super) fn unix_lines(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(at) = rest.find('\r') {
+        out.push_str(&rest[..at]);
+        out.push('\n');
+        rest = &rest[at + 1..];
+        rest = rest.strip_prefix('\n').unwrap_or(rest);
+    }
+    out.push_str(rest);
+    out
 }
 
 impl Buffer {

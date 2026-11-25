@@ -8,7 +8,7 @@
 use std::{
     future::Future,
     num::NonZeroUsize,
-    path::{self, Path, PathBuf},
+    path::{Path, PathBuf},
     pin::Pin,
     task::{Context, Poll},
 };
@@ -61,8 +61,7 @@ fn load(repo: Option<Repo>, cwd: &Path) -> Option<Loaded> {
         None => Repo::discover(cwd).ok()??,
     };
     let files = repo.load().ok()?;
-    let below = path::absolute(cwd).ok()?;
-    let prefix = below
+    let prefix = cwd
         .strip_prefix(repo.work_tree())
         .ok()?
         .components()

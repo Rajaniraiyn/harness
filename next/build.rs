@@ -39,10 +39,6 @@ fn main() {
         "/NOCOFFGRPINFO",
         // WinHTTP loads on the first request (idle REPL 4.43 -> 4.02 MB working set).
         "/DELAYLOAD:winhttp.dll",
-        // std imports ProcessPrng for RandomState; nothing in the default
-        // build seeds one, so the DLL (and a loader thread) never loads:
-        // idle working set another -144 KB.
-        "/DELAYLOAD:bcryptprimitives.dll",
         "delayimp.lib",
     ] {
         println!("cargo:rustc-link-arg-bins={arg}");
@@ -52,7 +48,16 @@ fn main() {
     // certificate checks (crypt32) on the first TLS handshake, BCrypt on the
     // first HTTP/3 or WebSocket connection.
     if std::env::var_os("CARGO_FEATURE_WINSOCK").is_some() {
-        for dll in ["ws2_32.dll", "secur32.dll", "crypt32.dll", "bcrypt.dll"] {
+        // std imports ProcessPrng for RandomState (the Winsock pool's maps); nothing seeds
+        // one at start, so the DLL (and a loader thread) never loads: idle working set
+        // -144 KB. The default build imports no RandomState at all: the line would be dead.
+        for dll in [
+            "bcryptprimitives.dll",
+            "ws2_32.dll",
+            "secur32.dll",
+            "crypt32.dll",
+            "bcrypt.dll",
+        ] {
             println!("cargo:rustc-link-arg-bins=/DELAYLOAD:{dll}");
         }
     }
