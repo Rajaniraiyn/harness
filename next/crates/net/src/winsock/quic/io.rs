@@ -823,7 +823,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(&datagrams[..3], [b"bb".as_slice(), b"c", b"ddd"]);
-        assert!(driver.batch.is_empty());
+        assert_eq!(driver.batch, b"", "the tail was sent");
         assert_eq!(driver.deadline(|| now), driver.conn.timeout());
     }
 
@@ -839,8 +839,8 @@ mod tests {
         driver
             .flush_send(Instant::now(), |_, _, _| panic!("sent after close"))
             .unwrap();
-        assert!(driver.batch.is_empty());
-        assert!(driver.packet.is_empty());
+        assert_eq!(driver.batch, b"", "close drops the batch");
+        assert_eq!(driver.packet, b"", "close drops the packet");
     }
 
     #[test]
