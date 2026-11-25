@@ -4,7 +4,7 @@ use std::{
     collections::HashMap,
     sync::{
         Arc, Mutex, Weak,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     task::{Context, Poll, Wake, Waker},
     time::{Duration, Instant},
@@ -53,11 +53,28 @@ impl Idle {
 const MAX_SLOTS: usize = 64;
 
 #[derive(Default)]
-pub(super) struct Pool(
-    Mutex<HashMap<Key, Vec<Idle>>>,
-    Mutex<HashMap<Key, Slot>>,
-    AtomicU64,
-);
+pub(super) struct Pool {
+    idle: Mutex<HashMap<Key, Vec<Idle>>>,
+    slots: Mutex<HashMap<Key, Slot>>,
+    claims: AtomicU64,
+    active: AtomicUsize,
+    over_idle_limit: AtomicBool,
+}
+
+/// An HTTP/1 request, through the end of its transfer.
+#[derive(Debug)]
+pub(super) struct Active(Weak<Pool>);
+
+impl Drop for Active {
+    fn drop(&mut self) {
+        if let Some(pool) = self.0.upgrade()
+            && pool.active.fetch_sub(1, Ordering::AcqRel) == 1
+            && pool.over_idle_limit.load(Ordering::Acquire)
+        {
+            pool.trim_idle();
+        }
+    }
+}
 
 /// What is known of an origin's HTTP/2.
 enum Slot {
@@ -112,7 +129,7 @@ impl Pool {
     /// The origin's HTTP/2 connection, or the right to dial one, or that it speaks HTTP/1.1;
     /// `Pending` while another request's dial decides.
     pub(super) fn poll_h2(self: &Arc<Self>, key: &Key, cx: &Context<'_>) -> Poll<Lookup> {
-        let mut slots = lock(&self.1);
+        let mut slots = lock(&self.slots);
         match slots.get_mut(key) {
             Some(Slot::Ready(conn)) if conn.is_open() => {
                 return Poll::Ready(Lookup::Conn(conn.clone()));
@@ -126,7 +143,7 @@ impl Pool {
             Some(Slot::H1) => return Poll::Ready(Lookup::H1),
             _ => {}
         }
-        let number = self.2.fetch_add(1, Ordering::Relaxed);
+        let number = self.claims.fetch_add(1, Ordering::Relaxed);
         let mut shed: Vec<_> = if slots.len() >= MAX_SLOTS {
             slots
                 .extract_if(|_, slot| match slot {
@@ -153,7 +170,7 @@ impl Pool {
     /// The origin demands HTTP/1.1 (a stream of `conn` was reset with `HTTP_1_1_REQUIRED`): it
     /// counts for that connection's slot, not for a newer connection or a dial under way.
     pub(super) fn h1_only(&self, key: &Key, conn: &h2::Conn) {
-        let mut slots = lock(&self.1);
+        let mut slots = lock(&self.slots);
         if slots
             .get(key)
             .is_none_or(|slot| matches!(slot, Slot::Ready(c) if c.same(conn)))
@@ -166,7 +183,7 @@ impl Pool {
 
     /// `conn` failed a request: it is not offered again (a newer connection stays).
     pub(super) fn forget(&self, key: &Key, conn: &h2::Conn) {
-        let mut slots = lock(&self.1);
+        let mut slots = lock(&self.slots);
         if matches!(slots.get(key), Some(Slot::Ready(c)) if c.same(conn)) {
             let old = slots.remove(key);
             drop(slots);
@@ -177,7 +194,7 @@ impl Pool {
     /// Records what claim `number`'s dial found (`None`: nothing) and wakes the requests that
     /// waited for it. A claim that is no longer the slot's current one changes nothing.
     fn settle(&self, key: &Key, number: u64, slot: Option<Slot>) {
-        let mut slots = lock(&self.1);
+        let mut slots = lock(&self.slots);
         if !matches!(slots.get(key), Some(Slot::Connecting(n, _)) if *n == number) {
             return;
         }
@@ -191,9 +208,32 @@ impl Pool {
         }
     }
 
+    /// Keeps recently returned sockets available until the current requests have ended.
+    pub(super) fn enter(self: &Arc<Self>) -> Active {
+        self.active.fetch_add(1, Ordering::AcqRel);
+        Active(Arc::downgrade(self))
+    }
+
+    fn trim_idle(&self) {
+        let mut expired = Vec::new();
+        let mut idle = lock(&self.idle);
+        if self.active.load(Ordering::Acquire) == 0 {
+            self.over_idle_limit.store(false, Ordering::Release);
+            for conns in idle.values_mut() {
+                let excess = conns.len().saturating_sub(MAX_IDLE_PER_ORIGIN);
+                if excess != 0 {
+                    expired.extend(conns.drain(..excess));
+                    conns.shrink_to_fit();
+                }
+            }
+        }
+        drop(idle);
+        drop(expired);
+    }
+
     pub(super) fn take(&self, key: &Key) -> Option<Wire> {
         let mut stale = Vec::new();
-        let mut idle = lock(&self.0);
+        let mut idle = lock(&self.idle);
         let conns = idle.get_mut(key)?;
         let now = Instant::now();
         let wire = loop {
@@ -223,7 +263,7 @@ impl Pool {
             since: now,
         };
         let mut expired = Vec::new();
-        let mut idle = lock(&self.0);
+        let mut idle = lock(&self.idle);
         idle.retain(|_, conns| {
             conns
                 .extract_if(.., |conn| !conn.usable(now))
@@ -231,9 +271,15 @@ impl Pool {
             !conns.is_empty()
         });
         if idle.values().map(Vec::len).sum::<usize>() < MAX_IDLE {
+            // During a burst, other active requests can need all the sockets returned
+            // before their next polls. Trim to the smaller idle allowance when it ends.
+            let active = self.active.load(Ordering::Acquire) != 0;
             let conns = idle.entry(key).or_default();
-            if conns.len() < MAX_IDLE_PER_ORIGIN && entry.usable(now) {
+            if (active || conns.len() < MAX_IDLE_PER_ORIGIN) && entry.usable(now) {
                 conns.push(entry);
+                if conns.len() > MAX_IDLE_PER_ORIGIN {
+                    self.over_idle_limit.store(true, Ordering::Release);
+                }
             }
         }
         drop(idle);
@@ -252,7 +298,7 @@ impl Wake for Stale {
             return;
         };
         let mut stale = Vec::new();
-        let mut idle = lock(&pool.0);
+        let mut idle = lock(&pool.idle);
         if let Some(conns) = idle.get_mut(&self.key) {
             conns
                 .extract_if(.., |conn| conn.probe.ready())
@@ -276,6 +322,26 @@ mod tests {
 
     fn key(host: &str) -> Key {
         Key::new(&format!("https://{host}/").parse().expect("url"), None)
+    }
+
+    #[test]
+    fn a_burst_can_reuse_its_connections_and_trims_them_when_idle() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let pool = Arc::<Pool>::default();
+        let origin = key("example.test");
+        let mut peers = Vec::new();
+        let active = pool.enter();
+        for _ in 0..=MAX_IDLE_PER_ORIGIN {
+            let (socket, connected) =
+                super::super::socket::Link::connect(addr, rt::Qos::Default, Waker::noop()).unwrap();
+            rt::block_on(connected.wait()).unwrap();
+            peers.push(listener.accept().unwrap().0);
+            pool.park(origin.clone(), Wire::new(socket));
+        }
+        assert_eq!(lock(&pool.idle)[&origin].len(), MAX_IDLE_PER_ORIGIN + 1);
+        drop(active);
+        assert_eq!(lock(&pool.idle)[&origin].len(), MAX_IDLE_PER_ORIGIN);
     }
 
     fn poll(pool: &Arc<Pool>, key: &Key) -> Poll<Lookup> {
@@ -316,7 +382,7 @@ mod tests {
     fn a_stale_claim_changes_nothing() {
         let (pool, origin) = (Arc::new(Pool::default()), key("a.test"));
         let stale = dial(&pool, &origin);
-        lock(&pool.1).remove(&origin);
+        lock(&pool.slots).remove(&origin);
         let current = dial(&pool, &origin);
         stale.h1();
         assert!(
@@ -334,6 +400,6 @@ mod tests {
         for n in 0..3 * MAX_SLOTS {
             dial(&pool, &key(&format!("h{n}.test"))).h1();
         }
-        assert!(lock(&pool.1).len() <= MAX_SLOTS);
+        assert!(lock(&pool.slots).len() <= MAX_SLOTS);
     }
 }
