@@ -578,8 +578,7 @@ mod loopback {
             &model,
             Some("sk-x"),
             &workdir("text"),
-            "hi
-",
+            "hi\n",
         );
         assert!(out.status.success(), "{}", text(&out.stderr));
         assert_eq!(
@@ -770,6 +769,7 @@ mod loopback {
         use rustix::{
             event::{PollFd, PollFlags, Timespec, poll},
             fs::{Mode, OFlags, open},
+            process::{Pid, PidfdFlags, pidfd_open},
             pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt},
             termios::{Winsize, tcsetwinsize},
         };
@@ -790,6 +790,11 @@ mod loopback {
 
         impl Session {
             fn open(model: &Model, dir: &std::path::Path) -> Self {
+                Self::open_with(model, dir, &[])
+            }
+
+            /// Opens a session whose CLI also has `envs` in its environment.
+            fn open_with(model: &Model, dir: &std::path::Path, envs: &[(&str, &str)]) -> Self {
                 let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).expect("openpt");
                 grantpt(&master).expect("grantpt");
                 unlockpt(&master).expect("unlockpt");
@@ -807,6 +812,7 @@ mod loopback {
                 let child = harness()
                     .args(["-m", "openai:m", "--base", &model.base()])
                     .env("TERM", "xterm-256color")
+                    .envs(envs.iter().copied())
                     .current_dir(dir)
                     .stdin(dup())
                     .stdout(dup())
@@ -855,9 +861,16 @@ mod loopback {
                 }
             }
 
-            /// Ends the session the way a user does and checks the exit.
+            /// Ends the session the way a user does and checks the exit. A child that ignores
+            /// it fails the test after the watchdog; the drop then kills and reaps it.
             fn exit(mut self) {
                 self.send(b"exit\r");
+                let pid = Pid::from_child(&self.child);
+                let pidfd = pidfd_open(pid, PidfdFlags::empty()).expect("pidfd_open");
+                // A pidfd becomes readable when its process has ended.
+                let mut fds = [PollFd::new(&pidfd, PollFlags::IN)];
+                let ready = poll(&mut fds, Some(&WATCHDOG)).expect("poll");
+                assert!(ready > 0, "the child did not exit; saw {:?}", self.seen);
                 let status = self.child.wait().expect("wait");
                 assert!(status.success(), "{status}");
             }
@@ -896,6 +909,33 @@ mod loopback {
             let told =
                 tool_result(&model.requests()[1].messages(), "call_s").expect("a tool message");
             assert!(told.contains("from-shell"), "{told}");
+        }
+
+        #[test]
+        fn the_shell_never_sees_the_provider_keys() {
+            let script =
+                "echo ANTHROPIC=${ANTHROPIC_API_KEY:+set} OPENAI=${OPENAI_API_KEY:+set} end";
+            let model = Model::new(vec![
+                Reply::Sse(openai_call(
+                    "call_k",
+                    "shell",
+                    &serde_json::json!({"argv": ["sh", "-c", script]}),
+                )),
+                Reply::Sse(openai_answer("finished\n")),
+            ]);
+            let keys = [
+                ("ANTHROPIC_API_KEY", "sk-ant-x"),
+                ("OPENAI_API_KEY", "sk-x"),
+            ];
+            let mut session = Session::open_with(&model, &workdir("pty-keys"), &keys);
+            session.send(b"go\r");
+            session.expect("allow shell");
+            session.send(b"y");
+            session.expect("finished");
+            session.exit();
+            let told =
+                tool_result(&model.requests()[1].messages(), "call_k").expect("a tool message");
+            assert!(told.contains("ANTHROPIC= OPENAI= end"), "{told}");
         }
 
         #[test]
