@@ -63,6 +63,8 @@ net = { path = ".", features = ["testing"] }
 h2 = { workspace = true }
 http = { workspace = true }
 tokio = { workspace = true }
+# The Winsock multi-thread tests run on `futures`' work-stealing pool.
+futures = { version = "0.3", default-features = false, features = ["std", "executor", "thread-pool"] }
 
 # The TLS origin, only in the TLS test lane (`--cfg net_test_tls`, which also turns on
 # `Config::insecure_tls`): ring needs a C toolchain per target, so the default and
