@@ -108,6 +108,17 @@ impl Text {
     }
 }
 
+impl Text {
+    /// The same text owning its storage: a shared value is copied, so keeping the result pins
+    /// only its own bytes, not the allocation it was sliced from.
+    pub(crate) fn detached(self) -> Text {
+        match self.0 {
+            Repr::Shared(bytes) => Self(Repr::Shared(Bytes::copy_from_slice(&bytes))),
+            Repr::Inline { .. } => self,
+        }
+    }
+}
+
 impl TryFrom<Bytes> for Text {
     type Error = Utf8Error;
 
