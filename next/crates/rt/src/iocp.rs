@@ -5,11 +5,26 @@
 //! completion callback hands it back in a [`Completion`]. One allocation per operation,
 //! no drainer threads, no slab: the pool dispatches completions.
 //!
+//! The OS owns the state until the issuing call has *returned* as well: a call that
+//! completes at once queues its completion before it returns, and user-mode Winsock still
+//! writes its out-parameters (`lpFlags`, a `WSAMSG`'s fields) on the way out, possibly after
+//! a pool thread dequeued the packet. So the pool callback and the end of the starting call
+//! rendezvous on the operation, and whichever comes second hands the state back: the pool
+//! callback in the usual case, the starting thread itself (before [`Io::submit`] returns)
+//! when the completion beat it.
+//!
 //! Every `start` that returns `Ok` (`ERROR_IO_PENDING` or immediate success: rt never sets
 //! `FILE_SKIP_COMPLETION_PORT_ON_SUCCESS`) produces exactly one completion. Sockets work
 //! through a newtype whose `AsRawHandle` returns the `SOCKET` (a kernel handle for IOCP).
 
-use std::{ffi::c_void, io, mem::ManuallyDrop, os::windows::io::AsRawHandle, ptr};
+use std::{
+    ffi::c_void,
+    io,
+    mem::ManuallyDrop,
+    os::windows::io::AsRawHandle,
+    ptr,
+    sync::atomic::{AtomicU8, AtomicU32, AtomicUsize, Ordering},
+};
 
 use windows_sys::Win32::System::{
     IO::{CancelIoEx, OVERLAPPED},
@@ -32,6 +47,12 @@ type Callback<T> = Box<dyn Fn(Completion<T>) + Send + Sync>;
 #[repr(C)]
 struct Op<T> {
     overlapped: OVERLAPPED,
+    /// How many of the two parties have arrived: the end of the issuing call and the pool's
+    /// completion. The second one hands the state back and frees the allocation.
+    arrivals: AtomicU8,
+    /// What the pool saw, stored before its arrival so the issuing call can deliver it.
+    io_result: AtomicU32,
+    transferred: AtomicUsize,
     state: T,
 }
 
@@ -49,7 +70,7 @@ pub struct Io<H: AsRawHandle + Send + 'static, T: 'static> {
 /// close, in field order: the object, then the callback, then the handle.
 struct Inner<H: AsRawHandle, T: 'static> {
     io: PTP_IO,
-    _callback: Box<Callback<T>>,
+    callback: Box<Callback<T>>,
     handle: H,
 }
 
@@ -82,12 +103,33 @@ unsafe extern "system" fn on_io<T>(
     transferred: usize,
     _io: PTP_IO,
 ) {
-    // SAFETY: `submit` leaked exactly this box for exactly this one completion.
-    let op = unsafe { Box::from_raw(overlapped.cast::<Op<T>>()) };
-    // SAFETY: the callback box is freed only after the pool object's callbacks are fenced.
+    let op = overlapped.cast::<Op<T>>();
+    // SAFETY: `submit` leaked this allocation; it stays live until the second arrival.
+    let shared = unsafe { &*op };
+    shared.io_result.store(io_result, Ordering::Relaxed);
+    shared.transferred.store(transferred, Ordering::Relaxed);
+    // The issuing call has not returned: it delivers this completion when it does.
+    if shared.arrivals.fetch_add(1, Ordering::AcqRel) == 0 {
+        return;
+    }
+    // SAFETY: both parties arrived, so this is the last owner; the callback box is freed
+    // only after the pool object's callbacks are fenced.
+    unsafe { deliver::<T>(op, context) };
+}
+
+/// Hands a finished operation's state to the callback and frees the allocation.
+///
+/// # Safety
+///
+/// `op` is a leaked `Op<T>` both of whose parties arrived; `context` is the live callback
+/// box of the `Io` that submitted it.
+unsafe fn deliver<T>(op: *mut Op<T>, context: *mut c_void) {
+    // SAFETY: the caller is the allocation's last owner.
+    let op = unsafe { Box::from_raw(op) };
+    // SAFETY: the callback box outlives every started operation of its `Io`.
     let callback = unsafe { &*context.cast::<Callback<T>>() };
-    let result = match io_result {
-        0 => Ok(transferred),
+    let result = match op.io_result.load(Ordering::Relaxed) {
+        0 => Ok(op.transferred.load(Ordering::Relaxed)),
         error => Err(io::Error::from_raw_os_error(error.cast_signed())),
     };
     let Op { state, .. } = *op;
@@ -125,7 +167,7 @@ impl<H: AsRawHandle + Send + Sync + 'static, T: Send + 'static> Io<H, T> {
         Ok(Io {
             inner: ManuallyDrop::new(Inner {
                 io,
-                _callback: callback,
+                callback,
                 handle,
             }),
         })
@@ -140,6 +182,10 @@ impl<H: AsRawHandle + Send + Sync + 'static, T: Send + 'static> Io<H, T> {
     /// `StartThreadpoolIo`, then `start`; when `start` fails synchronously,
     /// `CancelThreadpoolIo` and the error (the state is dropped).
     ///
+    /// `on_complete` never runs before `start` has returned. It runs on a pool thread, except
+    /// when the completion arrived while `start` was still running: then it runs on the
+    /// calling thread, inside this call, after `start` returned.
+    ///
     /// # Errors
     ///
     /// The error `start` returned.
@@ -148,8 +194,9 @@ impl<H: AsRawHandle + Send + Sync + 'static, T: Send + 'static> Io<H, T> {
     ///
     /// `start` issues exactly one overlapped call on `self.get()` with the given
     /// `OVERLAPPED`, pointing the kernel only into `state` (or memory that outlives the
-    /// completion); neither is touched again until `on_complete` returns them. `start`
-    /// returns `Ok` exactly when the call is pending or succeeded, and never panics.
+    /// completion); neither is touched again until `on_complete` returns them (the call
+    /// itself may still write them until `start` returns). `start` returns `Ok` exactly when
+    /// the call is pending or succeeded, and never panics.
     pub unsafe fn submit(
         &self,
         state: T,
@@ -157,6 +204,9 @@ impl<H: AsRawHandle + Send + Sync + 'static, T: Send + 'static> Io<H, T> {
     ) -> io::Result<()> {
         let op = Box::into_raw(Box::new(Op {
             overlapped: OVERLAPPED::default(),
+            arrivals: AtomicU8::new(0),
+            io_result: AtomicU32::new(0),
+            transferred: AtomicUsize::new(0),
             state,
         }));
         // SAFETY: `io` is open; the completion this counts is the one `start` produces.
@@ -170,6 +220,15 @@ impl<H: AsRawHandle + Send + Sync + 'static, T: Send + 'static> Io<H, T> {
             unsafe { CancelThreadpoolIo(self.inner.io) };
             // SAFETY: nothing else owns the box any more.
             drop(unsafe { Box::from_raw(op) });
+            return started;
+        }
+        // SAFETY: the allocation is live: the pool frees it only after this arrival.
+        let completed = unsafe { (*op).arrivals.fetch_add(1, Ordering::AcqRel) } == 1;
+        if completed {
+            let context = ptr::from_ref::<Callback<T>>(&self.inner.callback).cast_mut();
+            // SAFETY: the pool arrived first and left the completion to us, the last owner;
+            // this `Io` (borrowed) owns the callback box.
+            unsafe { deliver::<T>(op, context.cast()) };
         }
         started
     }
@@ -192,5 +251,99 @@ impl<H: std::fmt::Debug + AsRawHandle + Send + 'static, T: 'static> std::fmt::De
         f.debug_struct("Io")
             .field("handle", &self.inner.handle)
             .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        fs::OpenOptions,
+        os::windows::fs::OpenOptionsExt,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        },
+        thread,
+        time::{Duration, Instant},
+    };
+
+    use windows_sys::Win32::{
+        Foundation::ERROR_IO_PENDING, Storage::FileSystem::FILE_FLAG_OVERLAPPED,
+        Storage::FileSystem::ReadFile,
+    };
+
+    use super::*;
+
+    /// A completion the pool dequeued while the issuing call is still running is held back
+    /// until that call returned, then delivered by the calling thread: the OS may write the
+    /// operation's memory until the call returns, so the state must not be handed back (and
+    /// freed) before.
+    #[test]
+    fn a_completion_that_beats_the_issuing_call_is_delivered_after_it() {
+        let path = std::env::temp_dir().join(format!("rt-iocp-race-{}", std::process::id()));
+        std::fs::write(&path, b"hello").expect("write the file");
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OVERLAPPED)
+            .open(&path)
+            .expect("open overlapped");
+        std::fs::remove_file(&path).expect("unlink");
+
+        let returned = Arc::new(AtomicBool::new(false));
+        let (done, delivered) = mpsc::channel();
+        let after = Arc::clone(&returned);
+        let io = Io::new(file, Qos::Default, move |c: Completion<[u8; 8]>| {
+            let ran_after_start = after.load(Ordering::Acquire);
+            let _ = done.send((ran_after_start, thread::current().id(), c.result, c.state));
+        })
+        .expect("bind");
+
+        let handle = io.get().as_raw_handle();
+        let waited = returned;
+        let start = move |overlapped: *mut OVERLAPPED, buf: &mut [u8; 8]| {
+            // SAFETY: one `ReadFile` on the Io's handle with its OVERLAPPED, into `buf`.
+            let ok = unsafe {
+                ReadFile(
+                    handle,
+                    buf.as_mut_ptr().cast(),
+                    8,
+                    ptr::null_mut(),
+                    overlapped,
+                )
+            };
+            let error = io::Error::last_os_error();
+            assert!(ok != 0 || error.raw_os_error() == Some(ERROR_IO_PENDING.cast_signed()));
+            // Stay inside the call until the pool has dequeued the completion.
+            let deadline = Instant::now() + Duration::from_secs(10);
+            // SAFETY: `overlapped` is the head of the live `Op`; only the pool and `submit`
+            // touch its arrival count.
+            while unsafe {
+                (*overlapped.cast::<Op<[u8; 8]>>())
+                    .arrivals
+                    .load(Ordering::Acquire)
+            } == 0
+            {
+                assert!(Instant::now() < deadline, "the pool never saw a completion");
+                thread::yield_now();
+            }
+            waited.store(true, Ordering::Release);
+            Ok(())
+        };
+        // SAFETY: `start` issues exactly one overlapped call, into `buf` only.
+        unsafe { io.submit([0; 8], start) }.expect("start the read");
+
+        let (after_start, on, result, state) = delivered
+            .try_recv()
+            .expect("delivered before submit returned");
+        assert!(after_start, "the callback ran only after start returned");
+        assert_eq!(
+            on,
+            thread::current().id(),
+            "delivered on the calling thread"
+        );
+        assert_eq!(result.expect("five bytes"), 5);
+        assert_eq!(&state[..5], b"hello", "the state comes back filled");
+        assert!(delivered.try_recv().is_err(), "exactly one completion");
     }
 }
