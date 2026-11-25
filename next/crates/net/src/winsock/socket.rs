@@ -147,7 +147,6 @@ enum Operation {
     Send(Bytes),
     // Boxed: a datagram's address and control storage would otherwise size every TCP operation.
     RecvMsg(Box<Datagram<BytesMut>>),
-    SendMsg(Box<Datagram<Bytes>>),
 }
 
 #[repr(align(8))]
@@ -211,7 +210,7 @@ pub(super) enum Done {
     Read(Bytes),
     Written(usize),
     Datagram {
-        data: Bytes,
+        data: BytesMut,
         peer: SocketAddr,
         control: Bytes,
     },
@@ -235,9 +234,12 @@ fn finish(port: &Port, op: Operation, count: usize) -> io::Result<Done> {
             }
             Done::Connected
         }
-        Operation::Recv { data, .. } => Done::Read(received(data, count)?),
-        Operation::Send(_) | Operation::SendMsg(_) => Done::Written(count),
-        Operation::RecvMsg(d) => {
+        Operation::Recv { mut data, .. } => {
+            set_received_len(&mut data, count)?;
+            Done::Read(data.freeze())
+        }
+        Operation::Send(_) => Done::Written(count),
+        Operation::RecvMsg(mut d) => {
             // SAFETY: Winsock filled the sockaddr, within the storage passed to WSARecvMsg.
             let peer = unsafe {
                 from_sockaddr(
@@ -249,8 +251,9 @@ fn finish(port: &Port, op: Operation, count: usize) -> io::Result<Done> {
             }
             .ok_or(io::ErrorKind::InvalidData)?;
             let control_len = (d.msg.Control.len as usize).min(d.control.0.len());
+            set_received_len(&mut d.data, count)?;
             Done::Datagram {
-                data: received(d.data, count)?,
+                data: d.data,
                 peer,
                 control: Bytes::copy_from_slice(&d.control.0[..control_len]),
             }
@@ -258,13 +261,13 @@ fn finish(port: &Port, op: Operation, count: usize) -> io::Result<Done> {
     })
 }
 
-fn received(mut data: BytesMut, count: usize) -> io::Result<Bytes> {
+fn set_received_len(data: &mut BytesMut, count: usize) -> io::Result<()> {
     if count > data.capacity() {
         return Err(io::ErrorKind::InvalidData.into());
     }
     // SAFETY: a successful read initialized this prefix of the offered capacity.
     unsafe { data.set_len(count) };
-    Ok(data.freeze())
+    Ok(())
 }
 
 /// Owns a bound, completion-driven socket. Dropping it requests cancellation.
@@ -449,6 +452,11 @@ impl Link {
         if unsafe { ws::connect(raw, (&raw const address).cast(), len) } != 0 {
             return Err(last_error());
         }
+        let mut nonblocking = 1;
+        // SAFETY: FIONBIO reads a u32 flag and this socket is live.
+        if unsafe { ws::ioctlsocket(raw, ws::FIONBIO, &raw mut nonblocking) } != 0 {
+            return Err(last_error());
+        }
         let (level, option) = if peer.is_ipv4() {
             (ws::IPPROTO_IP, ws::IP_DONTFRAGMENT)
         } else {
@@ -483,59 +491,81 @@ impl Link {
         Ok((link, offload))
     }
 
-    pub(super) fn recv_msg(&self, size: usize, wake: &Waker) -> io::Result<ResultSlot> {
+    /// Resolves the receive extension once for this socket's provider.
+    pub(super) fn recv_msg_fn(&self) -> io::Result<ws::LPFN_WSARECVMSG> {
         // SAFETY: this GUID identifies the WSARecvMsg function with this type.
         let recv: ws::LPFN_WSARECVMSG = unsafe { self.0.get().extension(&ws::WSAID_WSARECVMSG) }?;
+        recv.ok_or(io::ErrorKind::Unsupported)?;
+        Ok(recv)
+    }
+
+    /// Posts the receive that wakes QUIC when the socket has new data.
+    pub(super) fn post_datagram(
+        &self,
+        recv: ws::LPFN_WSARECVMSG,
+        data: BytesMut,
+        wake: &Waker,
+    ) -> io::Result<ResultSlot> {
         let recv = recv.ok_or(io::ErrorKind::Unsupported)?;
-        let datagram = Box::new(Datagram::new(BytesMut::with_capacity(size)));
+        let datagram = Box::new(Datagram::new(data));
         self.submit(Operation::RecvMsg(datagram), wake, |raw, ov, op| {
             let Operation::RecvMsg(d) = op else {
                 return Err(io::ErrorKind::InvalidInput.into());
             };
-            let buf = buffer(d.data.as_mut_ptr(), size);
+            let buf = buffer(d.data.as_mut_ptr(), d.data.capacity());
             d.prepare(buf, SOCKADDR_STORAGE_LEN, d.control.0.len());
             // SAFETY: the message and every buffer it points to live in the boxed op.
             started(unsafe { recv(raw, &raw mut d.msg, null_mut(), ov, None) })
         })
     }
 
-    pub(super) fn send_msg(
+    /// Receives queued data and copies the returned ancillary bytes.
+    pub(super) fn try_quic_receive(
         &self,
-        peer: Option<SocketAddr>,
-        data: Bytes,
-        control: &[u8],
-        wake: &Waker,
-    ) -> io::Result<ResultSlot> {
-        let mut datagram = Box::new(Datagram::new(data));
-        let Some(storage) = datagram.control.0.get_mut(..control.len()) else {
-            return Err(io::ErrorKind::InvalidInput.into());
-        };
-        storage.copy_from_slice(control);
-        let len = if let Some(peer) = peer {
-            let (addr, len) = sockaddr(peer);
-            // SAFETY: SOCKADDR_STORAGE is aligned for and larger than SOCKADDR_INET.
-            unsafe {
-                (&raw mut datagram.addr)
-                    .cast::<ws::SOCKADDR_INET>()
-                    .write(addr);
-            };
-            len
+        recv: ws::LPFN_WSARECVMSG,
+        data: &mut BytesMut,
+        control: &mut [u8; 24],
+    ) -> io::Result<usize> {
+        let recv = recv.ok_or(io::ErrorKind::Unsupported)?;
+        let raw = self.0.get().raw();
+        let mut message = Datagram::new(());
+        message.prepare(buffer(data.as_mut_ptr(), data.capacity()), 0, control.len());
+        let mut count = 0;
+        // SAFETY: the connected QUIC socket is nonblocking. The message and its buffers live through the call.
+        if unsafe { recv(raw, &raw mut message.msg, &raw mut count, null_mut(), None) } != 0 {
+            return Err(last_error());
+        }
+        set_received_len(data, count as usize)?;
+        let len = (message.msg.Control.len as usize).min(control.len());
+        control[..len].copy_from_slice(&message.control.0[..len]);
+        Ok(len)
+    }
+
+    /// Sends one datagram or a run with UDP segmentation offload.
+    pub(super) fn send_quic(&self, data: &[u8], segment: usize) -> io::Result<()> {
+        let raw = self.0.get().raw();
+        if data.len() <= segment {
+            // SAFETY: the nonblocking socket reads data during the call.
+            if unsafe { ws::send(raw, data.as_ptr(), data.len() as i32, 0) } == ws::SOCKET_ERROR {
+                return Err(last_error());
+            }
         } else {
-            0
-        };
-        let control_len = control.len();
-        self.submit(Operation::SendMsg(datagram), wake, |raw, ov, op| {
-            let Operation::SendMsg(d) = op else {
-                return Err(io::ErrorKind::InvalidInput.into());
-            };
-            d.prepare(
-                buffer(d.data.as_ptr().cast_mut(), d.data.len()),
-                len,
-                control_len,
-            );
-            // SAFETY: the message and every buffer it points to live in the boxed op.
-            started(unsafe { ws::WSASendMsg(raw, &raw const d.msg, 0, null_mut(), ov, None) })
-        })
+            let mut msg = Datagram::new(());
+            msg.control.0[..8].copy_from_slice(&20u64.to_ne_bytes());
+            msg.control.0[8..12].copy_from_slice(&ws::IPPROTO_UDP.to_ne_bytes());
+            msg.control.0[12..16].copy_from_slice(&ws::UDP_SEND_MSG_SIZE.to_ne_bytes());
+            msg.control.0[16..20].copy_from_slice(&(segment as u32).to_ne_bytes());
+            msg.prepare(buffer(data.as_ptr().cast_mut(), data.len()), 0, 24);
+            let mut count = 0;
+            // SAFETY: the nonblocking socket reads the message and data during the call.
+            if unsafe {
+                ws::WSASendMsg(raw, &raw const msg.msg, 0, &raw mut count, null_mut(), None)
+            } != 0
+            {
+                return Err(last_error());
+            }
+        }
+        Ok(())
     }
 }
 
@@ -627,16 +657,16 @@ mod tests {
                 .set_read_timeout(Some(Duration::from_secs(2)))
                 .unwrap();
             let peer = other.local_addr().unwrap();
-            let link = Link::udp(SocketAddr::from(([127, 0, 0, 1], 0)), Qos::Default).unwrap();
-            let sent = link
-                .send_msg(
-                    Some(peer),
-                    Bytes::from_static(b"overlapped"),
-                    &[],
-                    Waker::noop(),
-                )
-                .expect("submit WSASendMsg");
-            assert!(matches!(sent.wait().await.unwrap(), Done::Written(10)));
+            let (link, _) = Link::quic_udp(peer, Qos::Default).unwrap();
+            let recv = link.recv_msg_fn().unwrap();
+            let mut scratch = BytesMut::with_capacity(64);
+            assert_eq!(
+                link.try_quic_receive(recv, &mut scratch, &mut [0; 24])
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::WouldBlock,
+            );
+            link.send_quic(b"overlapped", 10).unwrap();
             let mut data = [0; 64];
             let (len, local) = other.recv_from(&mut data).unwrap();
             assert_eq!(&data[..len], b"overlapped");
@@ -653,7 +683,9 @@ mod tests {
                 )
             };
             assert_eq!(rc, 0, "enable packet info");
-            let received = link.recv_msg(64, Waker::noop()).expect("submit WSARecvMsg");
+            let received = link
+                .post_datagram(recv, BytesMut::with_capacity(64), Waker::noop())
+                .expect("submit WSARecvMsg");
             other.send_to(b"reply", local).unwrap();
             let Done::Datagram {
                 data,
@@ -671,7 +703,7 @@ mod tests {
             );
 
             let dropped = link
-                .recv_msg(64, Waker::noop())
+                .post_datagram(recv, BytesMut::with_capacity(64), Waker::noop())
                 .expect("submit receive to cancel");
             drop(link);
             let cancelled = dropped.wait().await.unwrap_err();

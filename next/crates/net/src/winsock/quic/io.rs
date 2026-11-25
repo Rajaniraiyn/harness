@@ -16,9 +16,6 @@ use std::{
 use bytes::{Bytes, BytesMut};
 use futures_core::Stream;
 use rt::{Qos, Timer};
-use windows_sys::Win32::Networking::WinSock::{
-    WSAECONNRESET, WSAEINVAL, WSAEMSGSIZE, WSAENETRESET, WSAEOPNOTSUPP,
-};
 
 use super::super::{
     Signal, dns, lock, os_error,
@@ -90,8 +87,8 @@ struct Driver {
     conn: Conn,
     streams: Streams,
     recv: Option<ResultSlot>,
-    send: Option<(usize, ResultSlot)>,
-    packets: VecDeque<Bytes>,
+    packet: Vec<u8>,
+    batch: Vec<u8>,
     wake: Waker,
     ready: bool,
     failed: bool,
@@ -231,8 +228,8 @@ impl Session {
             conn,
             streams: Streams::default(),
             recv: None,
-            send: None,
-            packets: VecDeque::new(),
+            packet: Vec::new(),
+            batch: Vec::new(),
             wake,
             ready: false,
             failed: false,
@@ -274,9 +271,16 @@ impl Session {
             // The consumer may own the last handle after its client has already dropped.
             mailbox.cancelling = Some(Arc::clone(self));
         }
+        let request = matches!(command, Command::Request(..));
         mailbox.commands.push_back(command);
         if mailbox.state.is_some() {
-            mailbox.arm(Some(Instant::now()));
+            if request {
+                // The request is already being polled. Start it without a timer hop.
+                drop(mailbox);
+                self.drive();
+            } else {
+                mailbox.arm(Some(Instant::now()));
+            }
         }
         Ok(())
     }
@@ -315,10 +319,10 @@ impl Session {
             }
             let mut mailbox = lock(&self.mailbox);
             if !mailbox.notified && mailbox.commands.is_empty() {
-                if !driver.retiring && driver.send.is_none() && driver.packets.is_empty() {
+                if !driver.retiring {
                     mailbox.cancelling = None;
                 }
-                let next = driver.deadline();
+                let next = driver.conn.timeout();
                 mailbox.state = Some(driver);
                 mailbox.arm(next);
                 return;
@@ -344,6 +348,9 @@ impl Session {
         });
         let mut req = RequestStream::new(request.method, request.url, frame.into(), sender);
         req.replay = replay;
+        if request.body.is_replayable() && request.body.len() == Some(0) {
+            req.finish_with_head();
+        }
         let upload_closed = req.upload_closed();
         self.enqueue(Command::Request(key, Box::new(req)))
             .map_err(|_| h3::UNPROCESSED)?;
@@ -353,7 +360,7 @@ impl Session {
             key,
             armed: false,
         };
-        let mut uploaded = false;
+        let mut uploaded = upload_closed.is_none();
         let mut response = None;
         poll_fn(|cx| {
             if response.is_none()
@@ -366,7 +373,10 @@ impl Session {
                 }
                 response = Some(head);
             }
-            if !uploaded && let Poll::Ready(error) = upload_closed.poll(cx) {
+            if !uploaded
+                && let Some(upload_closed) = &upload_closed
+                && let Poll::Ready(error) = upload_closed.poll(cx)
+            {
                 uploaded = true;
                 if error != h3::UPLOAD_CLOSED {
                     return Poll::Ready(Err(error));
@@ -495,21 +505,13 @@ impl Driver {
         }
     }
 
-    fn deadline(&self) -> Option<Instant> {
-        if self.send.is_some() {
-            // Send completion drives the next ACK and loss pass.
-            self.conn.idle_deadline()
-        } else {
-            self.conn.timeout()
-        }
-    }
-
     fn tick(&mut self, session: &Arc<Session>) -> bool {
         let now = Instant::now();
         let mut can_start = false;
-        let mut error = self.on_recv(now).and_then(|()| self.complete_send()).err();
+        let mut error = self.on_recv(now).err();
         if error.is_none() {
-            if self.deadline().is_some_and(|at| at <= now) {
+            let now = Instant::now();
+            if self.conn.timeout().is_some_and(|at| at <= now) {
                 self.conn.on_timeout(now);
             }
             let events: Vec<_> = self.conn.events().collect();
@@ -575,136 +577,93 @@ impl Driver {
         if self.failed || !self.streams.accepting() {
             session.alive.store(false, Ordering::Release);
         }
-        self.conn.timeout().is_some() || self.send.is_some()
+        self.conn.timeout().is_some()
     }
 
     fn on_recv(&mut self, now: Instant) -> Result<(), Error> {
         let mut cx = Context::from_waker(&self.wake);
-        if let Some(recv) = &self.recv {
+        let mut data = if let Some(recv) = &self.recv {
             let Poll::Ready(result) = recv.poll(&mut cx) else {
                 return Ok(());
             };
             self.recv = None;
-            // Keep a receive posted while decrypting and delivering this batch.
-            if !self.conn.is_closing() {
-                self.arm_recv()?;
-            }
             match result {
                 Ok(Done::Datagram {
-                    data,
+                    mut data,
                     peer,
                     control,
-                }) if same_peer(peer, self.udp.peer()) => {
-                    let segment = udp::segment_size(&control, data.len());
-                    let mut data = data
-                        .try_into_mut()
-                        .unwrap_or_else(|data| BytesMut::from(data.as_ref()));
-                    for datagram in data.chunks_mut(segment) {
-                        self.conn.recv(datagram, now);
+                }) => {
+                    if same_peer(peer, self.udp.peer()) {
+                        let segment = udp::segment_size(&control, data.len());
+                        self.receive_batch(&mut data, segment, now);
                     }
+                    data
                 }
-                Ok(Done::Datagram { .. }) => {}
-                Err(error)
-                    if matches!(
-                        error.raw_os_error(),
-                        Some(WSAECONNRESET | WSAENETRESET | WSAEMSGSIZE)
-                    ) => {}
+                Err(error) if udp::lost(&error) => BytesMut::with_capacity(udp::MAX_COALESCED),
                 Err(error) => return Err(os_error(Kind::Io, "QUIC receive", &error)),
                 Ok(_) => return Err(Error::new(Kind::Io, "QUIC receive completion")),
             }
-        } else if !self.conn.is_closing() {
-            self.arm_recv()?;
-        }
-        Ok(())
-    }
-
-    fn arm_recv(&mut self) -> Result<(), Error> {
-        let recv = self
-            .udp
-            .recv(&self.wake)
-            .map_err(|e| os_error(Kind::Io, "QUIC receive", &e))?;
-        self.recv = Some(recv);
-        Ok(())
-    }
-
-    fn complete_send(&mut self) -> Result<(), Error> {
-        let mut cx = Context::from_waker(&self.wake);
-        if let Some((count, send)) = &self.send {
-            let Poll::Ready(result) = send.poll(&mut cx) else {
+        } else {
+            BytesMut::with_capacity(udp::MAX_COALESCED)
+        };
+        // Drain queued packets on this wake. Post one overlapped receive for the
+        // next burst, or to yield to the pool when there is a sustained backlog.
+        for _ in 0..64 {
+            if self.conn.is_closing() {
                 return Ok(());
-            };
-            let count = *count;
-            self.send = None;
-            self.sent(count, result)?;
+            }
+            match self.udp.try_recv(&mut data) {
+                Ok(segment) => self.receive_batch(&mut data, segment, Instant::now()),
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(error) if udp::lost(&error) => {}
+                Err(error) => return Err(os_error(Kind::Io, "QUIC receive", &error)),
+            }
+        }
+        if !self.conn.is_closing() {
+            self.recv = Some(
+                self.udp
+                    .recv(data, &self.wake)
+                    .map_err(|e| os_error(Kind::Io, "QUIC receive", &e))?,
+            );
         }
         Ok(())
+    }
+
+    fn receive_batch(&mut self, data: &mut [u8], segment: usize, now: Instant) {
+        for datagram in data.chunks_mut(segment) {
+            self.conn.recv(datagram, now);
+        }
     }
 
     fn flush_send(&mut self, now: Instant) -> Result<(), Error> {
-        if self.send.is_some() {
-            return Ok(());
-        }
-        if self.packets.is_empty() {
-            let limit = if self.udp.offload() {
-                udp::MAX_COALESCED / self.conn.mtu()
-            } else {
-                1
-            };
-            for _ in 0..limit {
-                let mut packet = Vec::with_capacity(self.conn.mtu());
-                if !self.conn.poll_transmit(&mut packet, now) {
-                    break;
-                }
-                self.packets.push_back(packet.into());
+        self.batch.clear();
+        let mut segment = 0;
+        while self.conn.poll_transmit(&mut self.packet, now) {
+            let len = self.packet.len();
+            if !self.batch.is_empty()
+                && (len > segment || self.batch.len() + len > udp::MAX_COALESCED)
+            {
+                self.send_batch(segment)?;
+            }
+            if self.batch.is_empty() {
+                segment = len;
+            }
+            self.batch.extend_from_slice(&self.packet);
+            if len < segment {
+                self.send_batch(segment)?;
             }
         }
-        while let Some(first) = self.packets.front() {
-            let segment = first.len();
-            let mut count = 1;
-            let mut batch = first.clone();
-            if self.udp.offload() && self.packets.len() > 1 {
-                let mut joined = BytesMut::from(first.as_ref());
-                for packet in self.packets.iter().skip(1) {
-                    if packet.len() > segment || joined.len() + packet.len() > udp::MAX_COALESCED {
-                        break;
-                    }
-                    joined.extend_from_slice(packet);
-                    count += 1;
-                    if packet.len() < segment {
-                        break;
-                    }
-                }
-                batch = joined.freeze();
-            }
-            match self.udp.send(batch, segment, &self.wake) {
-                Ok(send) => {
-                    self.send = Some((count, send));
-                    break;
-                }
-                Err(error) => self.sent(count, Err(error))?,
-            }
+        if !self.batch.is_empty() {
+            self.send_batch(segment)?;
         }
         Ok(())
     }
 
-    fn sent(&mut self, count: usize, result: std::io::Result<Done>) -> Result<(), Error> {
-        match result {
-            Ok(Done::Written(n)) if n != 0 => {}
-            Err(error)
-                if count > 1 && matches!(error.raw_os_error(), Some(WSAEINVAL | WSAEOPNOTSUPP)) =>
-            {
-                self.udp.disable_offload();
-                return Ok(());
-            }
-            Err(error)
-                if matches!(
-                    error.raw_os_error(),
-                    Some(WSAEMSGSIZE | WSAECONNRESET | WSAENETRESET)
-                ) || error.kind() == std::io::ErrorKind::WouldBlock => {}
-            Err(error) => return Err(os_error(Kind::Io, "QUIC send", &error)),
-            Ok(_) => return Err(Error::new(Kind::Io, "QUIC send completion")),
-        }
-        self.packets.drain(..count);
+    fn send_batch(&mut self, segment: usize) -> Result<(), Error> {
+        self.udp
+            .send(&self.batch, segment)
+            .map_err(|e| os_error(Kind::Io, "QUIC send", &e))?;
+        self.batch.clear();
         Ok(())
     }
 }
@@ -713,7 +672,7 @@ impl Driver {
 mod tests {
     use super::*;
     use crate::winsock::{
-        quic::conn::tests::{ack_due, established, exhaust_application_key},
+        quic::conn::tests::{established, exhaust_application_key},
         socket,
     };
     use std::net::{Ipv4Addr, UdpSocket};
@@ -746,8 +705,8 @@ mod tests {
             conn,
             streams: Streams::default(),
             recv: None,
-            send: None,
-            packets: VecDeque::new(),
+            packet: Vec::new(),
+            batch: Vec::new(),
             wake: Waker::noop().clone(),
             ready: false,
             failed: false,
@@ -781,18 +740,6 @@ mod tests {
         .unwrap();
         assert!(Arc::ptr_eq(&connected, &available));
         assert_eq!(started, [v6, v4]);
-    }
-
-    #[test]
-    fn a_pending_send_only_arms_idle_expiry() {
-        let (mut conn, _) = established();
-        let now = Instant::now();
-        ack_due(&mut conn, now);
-        let (_, mut driver, _peer) = setup(conn);
-        let idle = driver.conn.idle_deadline().unwrap();
-        assert_eq!(driver.deadline(), Some(now));
-        driver.send = Some((1, Arc::default()));
-        assert_eq!(driver.deadline(), Some(idle));
     }
 
     #[test]
