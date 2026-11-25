@@ -1,11 +1,15 @@
 //! Bounded, private Alt-Svc state for the HTTPS origin.
 
 use std::{
-    sync::{Arc, Mutex},
+    future::poll_fn,
+    sync::{Arc, Mutex, Weak},
+    task::Poll,
     time::{Duration, Instant},
 };
 
-use super::super::route::DialJob;
+use atomic_waker::AtomicWaker;
+
+use super::super::{lock, route::DialJob};
 use super::Session;
 
 use crate::{Headers, Url};
@@ -35,13 +39,62 @@ impl Alternative {
 
 /// The identity of one in-flight handshake.
 #[derive(Clone, Debug)]
-pub(in super::super) struct Claim(Arc<()>);
+pub(in super::super) struct Claim(Arc<Mutex<Progress>>);
+
+#[derive(Debug)]
+enum Progress {
+    Pending(Vec<Weak<AtomicWaker>>),
+    Ready(Option<Weak<Session>>),
+}
+
+impl Claim {
+    /// Wait for the shared dial, without registering a waker beyond this wait's lifetime.
+    pub(in super::super) async fn wait(&self) -> Option<Arc<Session>> {
+        let wake = Arc::new(AtomicWaker::new());
+        let weak = Arc::downgrade(&wake);
+        poll_fn(|cx| {
+            wake.register(cx.waker());
+            match &mut *lock(&self.0) {
+                Progress::Ready(session) => Poll::Ready(
+                    session
+                        .as_ref()
+                        .and_then(Weak::upgrade)
+                        .filter(|session| session.is_open()),
+                ),
+                Progress::Pending(waiters) => {
+                    waiters.retain(|waiter| waiter.strong_count() != 0);
+                    if !waiters.iter().any(|waiter| waiter.ptr_eq(&weak)) {
+                        waiters.push(Weak::clone(&weak));
+                    }
+                    Poll::Pending
+                }
+            }
+        })
+        .await
+    }
+
+    fn finish(&self, session: Option<&Arc<Session>>) {
+        let waiters = {
+            let mut progress = lock(&self.0);
+            let Progress::Pending(waiters) = &mut *progress else {
+                return;
+            };
+            let waiters = std::mem::take(waiters);
+            *progress = Progress::Ready(session.map(Arc::downgrade));
+            waiters
+        };
+        for waiter in waiters.into_iter().filter_map(|waiter| waiter.upgrade()) {
+            waiter.wake();
+        }
+    }
+}
 
 /// A connection to reuse or the sole right to dial its alternative.
 #[derive(Debug)]
 pub(in super::super) enum Candidate {
     Parked(Arc<Session>),
     Dial(Alternative, Claim),
+    Pending(Claim),
 }
 
 #[derive(Debug)]
@@ -52,8 +105,20 @@ struct Entry {
     retry_at: Option<Instant>,
     session: Option<Parked>,
     /// A handshake for the endpoint is under way (in a race, or finishing on its own).
-    dialing: Option<Claim>,
-    background: Option<Arc<DialJob>>,
+    dialing: Option<Dial>,
+}
+
+#[derive(Debug)]
+struct Dial {
+    claim: Claim,
+    job: Option<Arc<DialJob>>,
+}
+
+impl Drop for Dial {
+    fn drop(&mut self) {
+        drop(self.job.take());
+        self.claim.finish(None);
+    }
 }
 
 #[derive(Debug)]
@@ -106,11 +171,14 @@ impl Cache {
         {
             return Some(Candidate::Parked(Arc::clone(session)));
         }
-        if entry.dialing.is_some() {
-            return None;
+        if let Some(dial) = &entry.dialing {
+            return Some(Candidate::Pending(dial.claim.clone()));
         }
-        let claim = Claim(Arc::new(()));
-        entry.dialing = Some(claim.clone());
+        let claim = Claim(Arc::new(Mutex::new(Progress::Pending(Vec::new()))));
+        entry.dialing = Some(Dial {
+            claim: claim.clone(),
+            job: None,
+        });
         Some(Candidate::Dial(entry.alt.clone(), claim))
     }
 
@@ -119,16 +187,16 @@ impl Cache {
             entry
                 .dialing
                 .as_ref()
-                .is_some_and(|active| Arc::ptr_eq(&active.0, &claim.0))
+                .is_some_and(|dial| Arc::ptr_eq(&dial.claim.0, &claim.0))
         })
     }
 
     /// Keep the background handshake alive while its entry retains the claim.
     pub(in super::super) fn continue_dial(&mut self, claim: &Claim, job: &Arc<DialJob>) -> bool {
-        let Some(entry) = self.claimed(claim) else {
+        let Some(dial) = self.claimed(claim).and_then(|entry| entry.dialing.as_mut()) else {
             return false;
         };
-        entry.background = Some(Arc::clone(job));
+        dial.job = Some(Arc::clone(job));
         true
     }
 
@@ -139,13 +207,14 @@ impl Cache {
             return;
         };
         entry.retry_at = None;
-        entry.dialing = None;
-        entry.background = None;
+        let dial = entry.dialing.take();
         let old = entry.session.replace(Parked(Arc::clone(session)));
         #[cfg(net_test_tls)]
         let wake = Arc::clone(&cache.1);
         drop(cache);
         drop(old);
+        claim.finish(Some(session));
+        drop(dial);
         #[cfg(net_test_tls)]
         wake.wake();
     }
@@ -170,21 +239,13 @@ impl Cache {
         }
     }
 
-    /// Suppress a failed alternative until its cooldown ends.
-    pub(in super::super) fn broken(&mut self, claim: &Claim, now: Instant) {
-        if let Some(entry) = self.claimed(claim) {
-            entry.retry_at = Some(now + BROKEN);
-            entry.dialing = None;
-            entry.background = None;
-        }
-    }
-
-    /// Give up an unused claim.
-    pub(in super::super) fn release(&mut self, claim: &Claim) {
-        if let Some(entry) = self.claimed(claim) {
-            entry.dialing = None;
-            entry.background = None;
-        }
+    /// Settle an unsuccessful dial, with a cooldown only for a failed alternative.
+    pub(in super::super) fn failed(cache: &Mutex<Self>, claim: &Claim, broken_at: Option<Instant>) {
+        let dial = lock(cache).claimed(claim).and_then(|entry| {
+            entry.retry_at = broken_at.map(|now| now + BROKEN);
+            entry.dialing.take()
+        });
+        drop(dial);
     }
 
     /// Apply an HTTPS response's Alt-Svc update.
@@ -235,7 +296,6 @@ impl Cache {
             retry_at: None,
             session: None,
             dialing: None,
-            background: None,
         };
         if let Some(i) = old {
             let old = &mut self.0[i];
@@ -328,48 +388,43 @@ mod tests {
         headers
             .append("alt-svc", "h2=\":443\", h3=\":444\"; ma=600")
             .unwrap();
-        let mut cache = Cache::default();
+        let cache = Mutex::new(Cache::default());
         let now = Instant::now();
-        let _ = cache.update(&origin, &headers, now);
-        let (alt, active) = claim(&mut cache, &origin, now);
+        Cache::observe(&cache, &origin, &headers, now);
+        let (alt, active) = claim(&mut lock(&cache), &origin, now);
         assert_eq!(alt.port, 444);
-        assert!(cache.candidate(&other, now).is_none());
-        cache.broken(&active, now);
-        let _ = cache.update(&origin, &headers, now);
-        assert!(cache.candidate(&origin, now + BROKEN / 2).is_none());
-        let (next, _) = claim(&mut cache, &origin, now + BROKEN);
+        assert!(Cache::acquire(&cache, &other, now).is_none());
+        Cache::failed(&cache, &active, Some(now));
+        Cache::observe(&cache, &origin, &headers, now);
+        assert!(Cache::acquire(&cache, &origin, now + BROKEN / 2).is_none());
+        let (next, _) = claim(&mut lock(&cache), &origin, now + BROKEN);
         assert_eq!(next.host, alt.host);
         assert_eq!(next.port, alt.port);
-        assert!(
-            cache
-                .candidate(&origin, now + Duration::from_secs(600))
-                .is_none()
-        );
+        assert!(Cache::acquire(&cache, &origin, now + Duration::from_secs(600)).is_none());
     }
 
     #[test]
     fn obsolete_claims_cannot_settle_reinstated_alternatives() {
         let origin = Url::try_from("https://example.test/").unwrap();
         let mut headers = Headers::new();
-        let mut cache = Cache::default();
+        let cache = Mutex::new(Cache::default());
         let now = Instant::now();
         headers.append("alt-svc", "h3=\":443\"").unwrap();
-        let _ = cache.update(&origin, &headers, now);
-        let (_, stale) = claim(&mut cache, &origin, now);
+        Cache::observe(&cache, &origin, &headers, now);
+        let (_, stale) = claim(&mut lock(&cache), &origin, now);
         headers.insert("alt-svc", "clear").unwrap();
-        let _ = cache.update(&origin, &headers, now);
+        Cache::observe(&cache, &origin, &headers, now);
         headers.insert("alt-svc", "h3=\":443\"").unwrap();
-        let _ = cache.update(&origin, &headers, now);
-        let (_, fresh) = claim(&mut cache, &origin, now);
+        Cache::observe(&cache, &origin, &headers, now);
+        let (_, fresh) = claim(&mut lock(&cache), &origin, now);
 
-        cache.broken(&stale, now);
-        cache.release(&stale);
-        assert!(
-            cache.candidate(&origin, now).is_none(),
-            "one dial in flight"
-        );
-        cache.release(&fresh);
-        let _ = claim(&mut cache, &origin, now);
+        Cache::failed(&cache, &stale, Some(now));
+        assert!(matches!(
+            Cache::acquire(&cache, &origin, now),
+            Some(Candidate::Pending(active)) if Arc::ptr_eq(&fresh.0, &active.0)
+        ));
+        Cache::failed(&cache, &fresh, None);
+        let _ = claim(&mut lock(&cache), &origin, now);
     }
 
     #[test]
@@ -402,17 +457,17 @@ mod tests {
     fn clear_and_replacement() {
         let origin = Url::try_from("https://example.test/").unwrap();
         let mut headers = Headers::new();
-        let mut cache = Cache::default();
+        let cache = Mutex::new(Cache::default());
         let now = Instant::now();
         headers.append("alt-svc", "h3=\":443\"").unwrap();
-        let _ = cache.update(&origin, &headers, now);
-        let (_, active) = claim(&mut cache, &origin, now);
-        cache.broken(&active, now);
+        Cache::observe(&cache, &origin, &headers, now);
+        let (_, active) = claim(&mut lock(&cache), &origin, now);
+        Cache::failed(&cache, &active, Some(now));
         headers.insert("alt-svc", "h3=\":8443\"").unwrap();
-        let _ = cache.update(&origin, &headers, now);
-        assert_eq!(claim(&mut cache, &origin, now).0.port, 8443);
+        Cache::observe(&cache, &origin, &headers, now);
+        assert_eq!(claim(&mut lock(&cache), &origin, now).0.port, 8443);
         headers.insert("alt-svc", "clear").unwrap();
-        let _ = cache.update(&origin, &headers, now);
-        assert!(cache.candidate(&origin, now).is_none());
+        Cache::observe(&cache, &origin, &headers, now);
+        assert!(Cache::acquire(&cache, &origin, now).is_none());
     }
 }

@@ -19,7 +19,7 @@ use std::sync::Arc;
 
 pub(super) use self::{
     altsvc::{Alternative, Cache, Candidate, Claim},
-    io::Session,
+    io::{DialFailure, Session},
     tls::Credential,
 };
 
