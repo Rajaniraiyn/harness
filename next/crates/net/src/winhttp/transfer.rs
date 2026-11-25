@@ -236,6 +236,7 @@ impl Transfer {
             connection: Connection::Reused,
             read_size: READ_MIN,
             owed: None,
+            length_frames: false,
         });
         self.post(Event::Start);
         upload
@@ -372,6 +373,10 @@ struct Driver {
     connection: Connection,
     read_size: usize,
     owed: Option<u64>,
+    /// HTTP/1.x: WinHTTP itself frames the body by its length, so the last declared byte is
+    /// its end. On HTTP/2 and HTTP/3 the stream's end is read too, so a body longer than
+    /// declared fails (`REQUIRE_STREAM_END`).
+    length_frames: bool,
 }
 
 /// Whether a request that failed goes out again: the shared rule ([`transport::resend`]), when
@@ -669,6 +674,7 @@ impl Driver {
                 media_type.trim().eq_ignore_ascii_case("text/event-stream")
             })
         });
+        self.length_frames = head.version == Version::Http1;
         self.owed = if self.method != Method::Head
             && !event_stream
             && head.headers.get("transfer-encoding").is_none()
@@ -693,7 +699,7 @@ impl Driver {
     }
 
     fn read_next(&mut self) -> Result<(), Error> {
-        if self.owed == Some(0) {
+        if self.owed == Some(0) && self.length_frames {
             self.finish();
             return Ok(());
         }
