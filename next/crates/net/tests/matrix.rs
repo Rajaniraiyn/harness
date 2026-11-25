@@ -809,6 +809,8 @@ struct Soaked {
     late: AtomicUsize,
     /// The body of every request it read, in arrival order.
     bodies: Mutex<Vec<Vec<u8>>>,
+    /// Turns the client gave up on at its head deadline (WinHTTP only, see [`soak`]).
+    silent: Mutex<Vec<usize>>,
 }
 
 /// POST turns against a raw origin that answers each request keep-alive, then closes its end
@@ -839,11 +841,28 @@ fn soak(turns: usize) -> Arc<Soaked> {
     run(async {
         let c = client();
         let url = format!("http://{addr}/");
+        // WinHTTP can take a request into a kept-alive connection the server is closing and
+        // then report nothing at all (old main measured about 1 in 4,000 such sends; outside
+        // this crate too). Silence does not prove the server never saw it, so it is not
+        // resent: the head deadline ends that turn. The other stacks never go silent.
+        let timeouts = Timeouts {
+            head: Duration::from_secs(5),
+            idle: None,
+        };
         for turn in 0..turns {
-            let res = c
-                .send(post(&url, format!("turn {turn}")))
-                .await
-                .unwrap_or_else(|e| panic!("turn {turn} failed: {e}"));
+            let sent = c
+                .send(post(&url, format!("turn {turn}")).timeouts(timeouts))
+                .await;
+            let res = match sent {
+                Err(e)
+                    if cfg!(all(windows, not(feature = "winsock")))
+                        && matches!(e.kind, Kind::Timeout(_)) =>
+                {
+                    soaked.silent.lock().expect("silent").push(turn);
+                    continue;
+                }
+                sent => sent.unwrap_or_else(|e| panic!("turn {turn} failed: {e}")),
+            };
             assert_eq!(
                 text(bytes(res.body).await.expect("a body")),
                 "ok",
@@ -887,12 +906,27 @@ fn serve_once_then_close(stream: &TcpStream, soaked: &Soaked, closed: &mpsc::Sen
 fn assert_each_turn_answered_once(soaked: &Soaked, turns: usize) {
     let late = soaked.late.load(Ordering::SeqCst);
     let bodies = soaked.bodies.lock().expect("bodies");
-    assert_eq!(soaked.accepted.load(Ordering::SeqCst), turns, "connections");
-    assert_eq!(bodies.len(), turns + late, "requests read");
+    let silent_turns = soaked.silent.lock().expect("silent");
+    let silent = silent_turns.len();
+    assert!(
+        silent * 100 <= turns,
+        "{silent} of {turns} turns went silent"
+    );
+    assert_eq!(
+        soaked.accepted.load(Ordering::SeqCst),
+        turns - silent,
+        "connections"
+    );
+    // A silent turn was read at most once, as a late request (WinHTTP may never have sent it).
+    assert_eq!(bodies.len(), turns - silent + late, "requests read");
     for turn in 0..turns {
         let body = format!("turn {turn}").into_bytes();
         let copies = bodies.iter().filter(|seen| **seen == body).count();
-        assert!((1..=2).contains(&copies), "turn {turn}: {copies} copies");
+        let least = usize::from(!silent_turns.contains(&turn));
+        assert!(
+            (least..=2).contains(&copies),
+            "turn {turn}: {copies} copies"
+        );
     }
 }
 
