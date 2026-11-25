@@ -3,6 +3,7 @@
 use std::{
     collections::VecDeque,
     future::{Future, poll_fn},
+    io,
     net::SocketAddr,
     pin::{Pin, pin},
     sync::{
@@ -39,6 +40,7 @@ const LOCAL: Local = Local {
 };
 
 const CLOSED: Error = Error::new(Kind::Connect, "QUIC connection closed");
+const UDP_RETRY: Duration = Duration::from_millis(1);
 
 fn same_peer(a: SocketAddr, b: SocketAddr) -> bool {
     (a.ip(), a.port()) == (b.ip(), b.port())
@@ -89,6 +91,7 @@ struct Driver {
     recv: Option<ResultSlot>,
     packet: Vec<u8>,
     batch: Vec<u8>,
+    segment: usize,
     wake: Waker,
     ready: bool,
     failed: bool,
@@ -230,6 +233,7 @@ impl Session {
             recv: None,
             packet: Vec::new(),
             batch: Vec::new(),
+            segment: 0,
             wake,
             ready: false,
             failed: false,
@@ -251,11 +255,8 @@ impl Session {
     }
 
     fn on_timer(self: &Arc<Self>) {
-        let mut mailbox = lock(&self.mailbox);
-        if mailbox.armed_at.is_some_and(|at| at <= Instant::now()) {
-            mailbox.armed_at = None;
-        }
-        drop(mailbox);
+        // A one-shot callback consumes the arm even if the clock still shows time left.
+        lock(&self.mailbox).armed_at = None;
         self.drive();
     }
 
@@ -322,7 +323,7 @@ impl Session {
                 if !driver.retiring {
                     mailbox.cancelling = None;
                 }
-                let next = driver.conn.timeout();
+                let next = driver.deadline(Instant::now);
                 mailbox.state = Some(driver);
                 mailbox.arm(next);
                 return;
@@ -473,6 +474,19 @@ impl Mailbox {
 }
 
 impl Driver {
+    fn deadline(&self, now: impl FnOnce() -> Instant) -> Option<Instant> {
+        self.conn.timeout().map(|at| {
+            if self.recv.is_none() || !self.batch.is_empty() {
+                let now = now();
+                let retry = now + UDP_RETRY;
+                // A due ACK can stay pending while the socket is blocked.
+                if at <= now { retry } else { at.min(retry) }
+            } else {
+                at
+            }
+        })
+    }
+
     fn command(&mut self, command: Command) {
         match command {
             Command::Request(_, req) if self.failed || self.retiring => req.fail(h3::UNPROCESSED),
@@ -508,7 +522,7 @@ impl Driver {
     fn tick(&mut self, session: &Arc<Session>) -> bool {
         let now = Instant::now();
         let mut can_start = false;
-        let mut error = self.on_recv(now).err();
+        let mut error = self.on_recv(now, Udp::recv).err();
         if error.is_none() {
             let now = Instant::now();
             if self.conn.timeout().is_some_and(|at| at <= now) {
@@ -529,7 +543,7 @@ impl Driver {
             if self.retiring && self.streams.is_empty() && !self.conn.has_pending_uploads() {
                 self.conn.close(0x100); // H3_NO_ERROR
             }
-            error = self.flush_send(now).err();
+            error = self.flush_send(now, Udp::send).err();
         }
         if error.is_some() {
             self.conn.abandon();
@@ -580,7 +594,11 @@ impl Driver {
         self.conn.timeout().is_some()
     }
 
-    fn on_recv(&mut self, now: Instant) -> Result<(), Error> {
+    fn on_recv(
+        &mut self,
+        now: Instant,
+        submit: impl FnOnce(&Udp, BytesMut, &Waker) -> io::Result<ResultSlot>,
+    ) -> Result<(), Error> {
         let mut cx = Context::from_waker(&self.wake);
         let mut data = if let Some(recv) = &self.recv {
             let Poll::Ready(result) = recv.poll(&mut cx) else {
@@ -614,17 +632,18 @@ impl Driver {
             }
             match self.udp.try_recv(&mut data) {
                 Ok(segment) => self.receive_batch(&mut data, segment, Instant::now()),
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
                 Err(error) if udp::lost(&error) => {}
                 Err(error) => return Err(os_error(Kind::Io, "QUIC receive", &error)),
             }
         }
         if !self.conn.is_closing() {
-            self.recv = Some(
-                self.udp
-                    .recv(data, &self.wake)
-                    .map_err(|e| os_error(Kind::Io, "QUIC receive", &e))?,
-            );
+            match submit(&self.udp, data, &self.wake) {
+                Ok(recv) => self.recv = Some(recv),
+                // With no receive pending, the deadline schedules another drain.
+                Err(error) if udp::lost(&error) => {}
+                Err(error) => return Err(os_error(Kind::Io, "QUIC receive", &error)),
+            }
         }
         Ok(())
     }
@@ -635,36 +654,56 @@ impl Driver {
         }
     }
 
-    fn flush_send(&mut self, now: Instant) -> Result<(), Error> {
-        self.batch.clear();
-        let mut segment = 0;
-        while self.conn.poll_transmit(&mut self.packet, now) {
+    fn flush_send(
+        &mut self,
+        now: Instant,
+        mut send: impl FnMut(&mut Udp, &[u8], usize) -> io::Result<usize>,
+    ) -> Result<(), Error> {
+        if !self.batch.is_empty() {
+            if self.conn.is_closing() {
+                self.batch.clear();
+                self.packet.clear();
+            } else if !self.send_batch(&mut send)? {
+                return Ok(());
+            }
+        }
+        while !self.packet.is_empty() || self.conn.poll_transmit(&mut self.packet, now) {
             let len = self.packet.len();
             if !self.batch.is_empty()
-                && (len > segment || self.batch.len() + len > udp::MAX_COALESCED)
+                && (len > self.segment || self.batch.len() + len > udp::MAX_COALESCED)
+                && !self.send_batch(&mut send)?
             {
-                self.send_batch(segment)?;
+                // The packet that ended the batch is already counted in flight too.
+                return Ok(());
             }
             if self.batch.is_empty() {
-                segment = len;
+                self.segment = len;
             }
             self.batch.extend_from_slice(&self.packet);
-            if len < segment {
-                self.send_batch(segment)?;
+            self.packet.clear();
+            if len < self.segment && !self.send_batch(&mut send)? {
+                return Ok(());
             }
         }
         if !self.batch.is_empty() {
-            self.send_batch(segment)?;
+            self.send_batch(&mut send)?;
         }
         Ok(())
     }
 
-    fn send_batch(&mut self, segment: usize) -> Result<(), Error> {
-        self.udp
-            .send(&self.batch, segment)
+    fn send_batch(
+        &mut self,
+        send: impl FnOnce(&mut Udp, &[u8], usize) -> io::Result<usize>,
+    ) -> Result<bool, Error> {
+        let consumed = send(&mut self.udp, &self.batch, self.segment)
             .map_err(|e| os_error(Kind::Io, "QUIC send", &e))?;
-        self.batch.clear();
-        Ok(())
+        if consumed == self.batch.len() {
+            self.batch.clear();
+            Ok(true)
+        } else {
+            self.batch.drain(..consumed);
+            Ok(false)
+        }
     }
 }
 
@@ -707,12 +746,101 @@ mod tests {
             recv: None,
             packet: Vec::new(),
             batch: Vec::new(),
+            segment: 0,
             wake: Waker::noop().clone(),
             ready: false,
             failed: false,
             retiring: false,
         };
         (session, driver, peer)
+    }
+
+    #[test]
+    fn early_timer_fire_allows_the_same_deadline_to_be_armed_again() {
+        let session = test_session();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        lock(&session.mailbox).armed_at = Some(deadline);
+
+        session.on_timer();
+        let mut mailbox = lock(&session.mailbox);
+        assert!(mailbox.armed_at.is_none());
+        mailbox.timer = Some(Timer::new(session.qos, || {}).unwrap());
+        mailbox.arm(Some(deadline));
+        assert_eq!(mailbox.armed_at, Some(deadline));
+    }
+
+    #[test]
+    fn recoverable_receive_submission_schedules_a_retry() {
+        use windows_sys::Win32::Networking::WinSock as ws;
+
+        let (conn, _) = established();
+        let (_session, mut driver, _peer) = setup(conn);
+        let now = Instant::now();
+        for code in [ws::WSAECONNRESET, ws::WSAEMSGSIZE, ws::WSAENETRESET] {
+            driver
+                .on_recv(now, |_, _, _| Err(io::Error::from_raw_os_error(code)))
+                .unwrap();
+            assert!(driver.recv.is_none());
+            assert_eq!(driver.deadline(|| now), Some(now + UDP_RETRY));
+        }
+        assert!(
+            driver
+                .on_recv(now, |_, _, _| Err(io::Error::from_raw_os_error(
+                    ws::WSAENOTSOCK
+                )))
+                .is_err()
+        );
+        driver.on_recv(now, Udp::recv).unwrap();
+        assert!(driver.recv.is_some());
+        assert_eq!(driver.deadline(|| now), driver.conn.timeout());
+    }
+
+    #[test]
+    fn next_drive_sends_the_blocked_tail_before_the_lookahead_packet() {
+        let (conn, _) = established();
+        let (_session, mut driver, _peer) = setup(conn);
+        let now = Instant::now();
+        driver.on_recv(now, Udp::recv).unwrap();
+        driver.batch.extend_from_slice(b"aabbc");
+        driver.segment = 2;
+        driver.packet.extend_from_slice(b"ddd");
+
+        driver
+            .flush_send(now, |_, data, segment| {
+                assert_eq!((data, segment), (&b"aabbc"[..], 2));
+                Ok(2)
+            })
+            .unwrap();
+        assert_eq!(driver.deadline(|| now), Some(now + UDP_RETRY));
+        let due = driver.conn.timeout().unwrap();
+        assert_eq!(driver.deadline(|| due), Some(due + UDP_RETRY));
+
+        let mut datagrams = Vec::new();
+        driver
+            .flush_send(now + UDP_RETRY, |_, data, segment| {
+                datagrams.extend(data.chunks(segment).map(<[u8]>::to_vec));
+                Ok(data.len())
+            })
+            .unwrap();
+        assert_eq!(&datagrams[..3], [b"bb".as_slice(), b"c", b"ddd"]);
+        assert!(driver.batch.is_empty());
+        assert_eq!(driver.deadline(|| now), driver.conn.timeout());
+    }
+
+    #[test]
+    fn closing_discards_the_blocked_tail() {
+        let (conn, _) = established();
+        let (_session, mut driver, _peer) = setup(conn);
+        driver.batch.extend_from_slice(b"aa");
+        driver.segment = 2;
+        driver.packet.extend_from_slice(b"bbb");
+        driver.conn.abandon();
+
+        driver
+            .flush_send(Instant::now(), |_, _, _| panic!("sent after close"))
+            .unwrap();
+        assert!(driver.batch.is_empty());
+        assert!(driver.packet.is_empty());
     }
 
     #[test]
