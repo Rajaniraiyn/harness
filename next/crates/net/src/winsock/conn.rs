@@ -26,6 +26,22 @@ use crate::{
 
 const WINDOW: usize = 16 * 1024;
 
+/// Receive sizing: start at [`WINDOW`], double up to [`MAX_READ`] while reads come back full
+/// (bulk transfer), halve when they shrink. A read lands straight in the input (the
+/// ciphertext buffer under TLS), so larger reads amortise the call; the cap keeps a read
+/// within what the response queue holds before it asks the transport to stop.
+const MAX_READ: usize = 128 * 1024;
+
+fn next_read(read: usize, got: usize) -> usize {
+    if got >= read {
+        (read * 2).min(MAX_READ)
+    } else if got < read / 4 {
+        (read / 2).max(WINDOW)
+    } else {
+        read
+    }
+}
+
 #[derive(Copy, Clone)]
 enum ReadEnd {
     Open,
@@ -42,6 +58,8 @@ pub(super) struct Wire {
     pending_tx: Option<ResultSlot>,
     output: Bytes,
     read_end: ReadEnd,
+    /// The next receive's size (see [`next_read`]).
+    read: usize,
     pub(super) proxy_form: bool,
 }
 
@@ -56,6 +74,7 @@ impl Wire {
             pending_tx: None,
             output: Bytes::new(),
             read_end: ReadEnd::Open,
+            read: WINDOW,
             proxy_form: false,
         }
     }
@@ -83,8 +102,16 @@ impl Wire {
         }
     }
 
+    /// Going idle in the keep-alive pool, with nothing buffered: the next response starts
+    /// small and no grown receive buffer stays behind.
+    fn rest(&mut self) {
+        self.read = WINDOW;
+        self.input = BytesMut::new();
+        self.encrypted = BytesMut::new();
+    }
+
     pub(super) fn probe(&self, wake: &Waker) -> std::io::Result<ResultSlot> {
-        self.socket.recv(0, wake)
+        self.socket.readable(wake)
     }
 
     /// The socket's cancellation: what a transfer that owns the wire hands to its control.
@@ -120,6 +147,16 @@ impl Wire {
             if self.output.is_empty() {
                 return Poll::Ready(Ok(()));
             }
+            // What the socket takes now goes out inline: no completion, no wake. Only a full
+            // socket buffer costs an overlapped send.
+            match self.socket.try_send(&self.output) {
+                Ok(n) => {
+                    self.output.advance(n);
+                    continue;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(error) => return Poll::Ready(Err(os_error(Kind::Io, "send", &error))),
+            }
             self.pending_tx = Some(
                 self.socket
                     .send(
@@ -135,38 +172,50 @@ impl Wire {
         poll_fn(|cx| self.poll_flush(cx)).await
     }
 
-    fn poll_socket(&mut self, cx: &mut Context<'_>) -> Poll<Result<Bytes, Error>> {
-        if self.pending_rx.is_none() {
-            self.pending_rx = Some(
-                self.socket
-                    .recv(WINDOW, cx.waker())
-                    .map_err(|e| os_error(Kind::Io, "WSARecv", &e))?,
-            );
-        }
-        let Some(slot) = &self.pending_rx else {
-            return Poll::Pending;
+    /// Appends what the socket holds to the ciphertext buffer under TLS, else to the parsed
+    /// input itself; 0 is the peer's FIN. Data is always read straight into that buffer, as
+    /// much as the socket has up to the current read size. An empty socket costs one
+    /// zero-byte overlapped receive: it completes when the socket turns readable (or fails)
+    /// and wakes the task, which then reads. No buffer is pinned while waiting.
+    fn poll_socket(&mut self, cx: &mut Context<'_>) -> Poll<Result<usize, Error>> {
+        let inbox = if self.tls.is_some() {
+            &mut self.encrypted
+        } else {
+            &mut self.input
         };
-        let result = ready!(slot.poll(cx));
-        self.pending_rx = None;
-        Poll::Ready(match result {
-            Ok(Done::Read(data)) => Ok(data),
-            Err(error) => Err(os_error(Kind::Io, "WSARecv", &error)),
-            _ => Err(Error::new(Kind::Io, "unexpected socket completion")),
-        })
+        loop {
+            if self.pending_rx.is_none() {
+                inbox.reserve(self.read);
+                match self.socket.try_recv(inbox, self.read) {
+                    Ok(n) => {
+                        self.read = next_read(self.read, n);
+                        return Poll::Ready(Ok(n));
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(error) => return Poll::Ready(Err(os_error(Kind::Io, "recv", &error))),
+                }
+                self.pending_rx = Some(
+                    self.socket
+                        .readable(cx.waker())
+                        .map_err(|e| os_error(Kind::Io, "WSARecv", &e))?,
+                );
+            }
+            let Some(slot) = &self.pending_rx else {
+                return Poll::Pending;
+            };
+            let readable = ready!(slot.poll(cx));
+            self.pending_rx = None;
+            if let Err(error) = readable {
+                return Poll::Ready(Err(os_error(Kind::Io, "WSARecv", &error)));
+            }
+        }
     }
 
-    fn decrypt(&mut self, data: Bytes) -> Result<Progress, Error> {
+    /// Opens the ciphertext in [`Self::encrypted`] (nothing to do on a plain wire).
+    fn decrypt(&mut self) -> Result<Progress, Error> {
         let Some(tls) = &mut self.tls else {
-            if self.input.is_empty() {
-                self.input = data
-                    .try_into_mut()
-                    .unwrap_or_else(|data| BytesMut::from(&data[..]));
-            } else {
-                self.input.extend_from_slice(&data);
-            }
             return Ok(Progress::Established);
         };
-        self.encrypted.extend_from_slice(&data);
         let mut output = Vec::new();
         // A failed handshake leaves its alert in `output`: it is queued before the error
         // propagates.
@@ -181,13 +230,13 @@ impl Wire {
 
     pub(super) fn poll_read(&mut self, cx: &mut Context<'_>) -> Poll<Result<bool, Error>> {
         while matches!(self.read_end, ReadEnd::Open) {
-            let data = ready!(self.poll_socket(cx))?;
-            if data.is_empty() {
+            // A plain wire receives into the input itself.
+            let before = self.input.len();
+            if ready!(self.poll_socket(cx))? == 0 {
                 self.read_end = ReadEnd::TcpFin;
                 break;
             }
-            let before = self.input.len();
-            let progress = self.decrypt(data);
+            let progress = self.decrypt();
             // Post-handshake output (a KeyUpdate answer, an alert) goes out while reading: the
             // peer may be waiting for it before it sends more. The write's completion wakes
             // this task, and the next read pass polls it again. A failed record's alert is
@@ -223,11 +272,10 @@ impl Wire {
         self.output = flight.into();
         self.flush().await?;
         loop {
-            let data = poll_fn(|cx| self.poll_socket(cx)).await?;
-            if data.is_empty() {
+            if poll_fn(|cx| self.poll_socket(cx)).await? == 0 {
                 return Err(Error::new(Kind::Tls, "EOF during handshake"));
             }
-            let progress = self.decrypt(data);
+            let progress = self.decrypt();
             let flushed = self.flush().await;
             // A decrypt error is the one to report, after its alert was sent.
             let progress = progress?;
@@ -630,7 +678,7 @@ impl Transfer {
         }
     }
 
-    fn finish(self, result: Result<(), Error>) {
+    fn finish(mut self, result: Result<(), Error>) {
         match result {
             Ok(()) => {
                 if let Some((pool, key)) = self.reuse
@@ -640,6 +688,7 @@ impl Transfer {
                     && self.wire.pending_tx.is_none()
                     && self.wire.output.is_empty()
                 {
+                    self.wire.rest();
                     pool.park(key, self.wire);
                 }
                 self.sender.end();
