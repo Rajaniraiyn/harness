@@ -21,7 +21,7 @@ use ffi::{Handle, Raw};
 /// The lazily opened default Windows transport.
 #[derive(Debug)]
 pub(crate) struct WinHttp {
-    config: Arc<Config>,
+    config: Config,
     session: OnceLock<Result<Arc<Session>, Error>>,
 }
 
@@ -34,7 +34,7 @@ pub(crate) fn transport(config: &Config) -> Result<WinHttp, Error> {
         return Err(Error::new(Kind::Invalid, "user agent contains NUL"));
     }
     Ok(WinHttp {
-        config: Arc::new(config.clone()),
+        config: config.clone(),
         session: OnceLock::new(),
     })
 }
@@ -42,7 +42,7 @@ pub(crate) fn transport(config: &Config) -> Result<WinHttp, Error> {
 impl WinHttp {
     fn session(&self) -> Result<Arc<Session>, Error> {
         self.session
-            .get_or_init(|| Session::open(Arc::clone(&self.config)).map(Arc::new))
+            .get_or_init(|| Session::open(&self.config).map(Arc::new))
             .clone()
     }
 }
@@ -69,7 +69,9 @@ impl Transport for WinHttp {
 #[derive(Debug)]
 struct Session {
     handle: Handle,
-    config: Arc<Config>,
+    /// Test builds accept any server certificate, per request.
+    #[cfg(any(test, net_test_tls))]
+    insecure_tls: bool,
     dials: Option<dial::Dials>,
 }
 
@@ -85,7 +87,7 @@ const H2: u32 = wh::WINHTTP_PROTOCOL_FLAG_HTTP2;
 const H3: u32 = wh::WINHTTP_PROTOCOL_FLAG_HTTP3;
 
 impl Session {
-    fn open(config: Arc<Config>) -> Result<Self, Error> {
+    fn open(config: &Config) -> Result<Self, Error> {
         let agent = wide(&config.user_agent);
         let mut proxy = Vec::new();
         let access = match &config.proxy {
@@ -121,6 +123,13 @@ impl Session {
             // A stalled QUIC negotiation falls back to TCP. Client still owns cancellation.
             let _ = ffi::set(h, wh::WINHTTP_OPTION_HTTP3_HANDSHAKE_TIMEOUT, 2_000);
         }
+        // Also governs the credentials of a PAC download, so it is a session option.
+        let credentials = match config.autologon {
+            Autologon::Never => wh::WINHTTP_AUTOLOGON_SECURITY_LEVEL_HIGH,
+            Autologon::Intranet => wh::WINHTTP_AUTOLOGON_SECURITY_LEVEL_MEDIUM,
+            Autologon::Always => wh::WINHTTP_AUTOLOGON_SECURITY_LEVEL_LOW,
+        };
+        ffi::set(h, wh::WINHTTP_OPTION_AUTOLOGON_POLICY, credentials)?;
         let _ = ffi::set(h, wh::WINHTTP_OPTION_ASSURED_NON_BLOCKING_CALLBACKS, 1);
         let _ = ffi::set(h, wh::WINHTTP_OPTION_IPV6_FAST_FALLBACK, 1);
         let _ = ffi::set(h, wh::WINHTTP_OPTION_TLS_FALSE_START, 1);
@@ -143,7 +152,8 @@ impl Session {
         let _ = ffi::set(h, wh::WINHTTP_OPTION_REQUIRE_STREAM_END, 1);
         Ok(Self {
             handle,
-            config,
+            #[cfg(any(test, net_test_tls))]
+            insecure_tls: config.insecure_tls,
             dials: h3.then(dial::Dials::default),
         })
     }
@@ -194,12 +204,6 @@ impl Session {
             wh::WINHTTP_OPTION_DISABLE_FEATURE,
             wh::WINHTTP_DISABLE_COOKIES,
         )?;
-        let credentials = match self.config.autologon {
-            Autologon::Never => wh::WINHTTP_AUTOLOGON_SECURITY_LEVEL_HIGH,
-            Autologon::Intranet => wh::WINHTTP_AUTOLOGON_SECURITY_LEVEL_MEDIUM,
-            Autologon::Always => wh::WINHTTP_AUTOLOGON_SECURITY_LEVEL_LOW,
-        };
-        ffi::set(h, wh::WINHTTP_OPTION_AUTOLOGON_POLICY, credentials)?;
         if lane == Lane::Http3 {
             ffi::set(h, ENABLE_HTTP, H2 | H3)?;
         }
@@ -217,7 +221,7 @@ impl Session {
             )?;
         }
         #[cfg(any(test, net_test_tls))]
-        if self.config.insecure_tls && secure != 0 {
+        if self.insecure_tls && secure != 0 {
             ffi::set(
                 h,
                 wh::WINHTTP_OPTION_SECURITY_FLAGS,
@@ -272,6 +276,54 @@ fn add_headers(h: Raw, headers: &Headers, framing: Framing) -> Result<(), Error>
 
 fn head(h: Raw, url: Url) -> Result<Head, Error> {
     const BAD: Error = Error::new(Kind::Protocol, "WinHTTP response headers");
+    let mut code = 0u32;
+    let mut size = 4;
+    // SAFETY: the out pointers live through the call and a numeric query writes a DWORD.
+    let ok = unsafe {
+        wh::WinHttpQueryHeaders(
+            h,
+            wh::WINHTTP_QUERY_STATUS_CODE | wh::WINHTTP_QUERY_FLAG_NUMBER,
+            ptr::null(),
+            (&raw mut code).cast(),
+            &raw mut size,
+            ptr::null_mut(),
+        )
+    };
+    ffi::check(ok, "WinHttpQueryHeaders")?;
+    let status = u16::try_from(code)
+        .ok()
+        .and_then(|code| Status::try_from(code).ok())
+        .ok_or(BAD)?;
+    let mut headers = Headers::new();
+    let mut append = |name: &[u8], value: &[u8]| {
+        let (name, value) = (
+            String::from_utf8_lossy(name),
+            String::from_utf8_lossy(value),
+        );
+        headers
+            .append(&name, value.trim_matches([' ', '\t']))
+            .map_err(|_| BAD)
+    };
+    ffi::headers_ex(h, &mut append).unwrap_or_else(|| raw_headers(h, &mut append))?;
+    let version = match ffi::query(h, wh::WINHTTP_OPTION_HTTP_PROTOCOL_USED).unwrap_or(0) {
+        bits if bits & H3 != 0 => Version::Http3,
+        bits if bits & H2 != 0 => Version::Http2,
+        _ => Version::Http1,
+    };
+    Ok(Head {
+        status,
+        version,
+        url,
+        headers,
+    })
+}
+
+/// The header lines of the classic query, for a winhttp.dll without `WinHttpQueryHeadersEx`.
+fn raw_headers(
+    h: Raw,
+    field: &mut impl FnMut(&[u8], &[u8]) -> Result<(), Error>,
+) -> Result<(), Error> {
+    const BAD: Error = Error::new(Kind::Protocol, "WinHTTP response headers");
     let mut size = 0;
     // SAFETY: asking for the required size with a null buffer.
     unsafe {
@@ -301,29 +353,19 @@ fn head(h: Raw, url: Url) -> Result<Head, Error> {
     };
     ffi::check(ok, "WinHttpQueryHeaders")?;
     let raw = String::from_utf16_lossy(&buffer[..size as usize / 2]);
-    let mut lines = raw.trim_end_matches('\0').split_terminator("\r\n");
-    let status = lines
-        .next()
-        .and_then(|line| line.split_ascii_whitespace().nth(1))
-        .and_then(|code| code.parse::<u16>().ok())
-        .and_then(|code| Status::try_from(code).ok())
-        .ok_or(BAD)?;
-    let mut headers = Headers::new();
-    for line in lines.filter(|line| !line.is_empty()) {
+    // The first line is the status line.
+    for line in raw
+        .trim_end_matches('\0')
+        .split_terminator(
+            "
+
+",
+        )
+        .skip(1)
+        .filter(|line| !line.is_empty())
+    {
         let (name, value) = line.split_once(':').ok_or(BAD)?;
-        headers
-            .append(name, value.trim_matches([' ', '\t']))
-            .map_err(|_| BAD)?;
+        field(name.as_bytes(), value.as_bytes())?;
     }
-    let version = match ffi::query(h, wh::WINHTTP_OPTION_HTTP_PROTOCOL_USED).unwrap_or(0) {
-        bits if bits & H3 != 0 => Version::Http3,
-        bits if bits & H2 != 0 => Version::Http2,
-        _ => Version::Http1,
-    };
-    Ok(Head {
-        status,
-        version,
-        url,
-        headers,
-    })
+    Ok(())
 }

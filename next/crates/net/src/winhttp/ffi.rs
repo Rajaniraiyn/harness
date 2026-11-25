@@ -200,22 +200,134 @@ pub(super) fn pending(ok: i32, api: &'static str) -> Result<(), Error> {
 }
 
 type ReadEx = unsafe extern "system" fn(Raw, Raw, u32, *mut u32, u64, u32, *const c_void) -> u32;
+type QueryHeadersEx = unsafe extern "system" fn(
+    Raw,
+    u32,
+    u64,
+    u32,
+    *mut u32,
+    *const wh::WINHTTP_HEADER_NAME,
+    *mut c_void,
+    *mut u32,
+    *mut *mut wh::WINHTTP_EXTENDED_HEADER,
+    *mut u32,
+) -> u32;
 
-fn read_ex() -> Option<ReadEx> {
-    static READ: OnceLock<Option<ReadEx>> = OnceLock::new();
-    *READ.get_or_init(|| {
+/// The entry points only newer winhttp.dll builds export, resolved once: importing them
+/// would stop the binary from loading on older Windows.
+struct Newer {
+    read: Option<ReadEx>,
+    headers: Option<QueryHeadersEx>,
+}
+
+fn newer() -> &'static Newer {
+    static NEWER: OnceLock<Newer> = OnceLock::new();
+    NEWER.get_or_init(|| {
         // SAFETY: the name is NUL-terminated. Our WinHTTP imports keep the module loaded.
         let module = unsafe { GetModuleHandleW(windows_sys::w!("winhttp.dll")) };
-        if module.is_null() {
-            return None;
+        let resolve = |name: &std::ffi::CStr| {
+            if module.is_null() {
+                return None;
+            }
+            // SAFETY: module is loaded and the name is NUL-terminated.
+            unsafe { GetProcAddress(module, name.as_ptr().cast()) }
+        };
+        Newer {
+            // SAFETY: this WinHTTP export has the ReadEx signature.
+            read: resolve(c"WinHttpReadDataEx").map(|address| unsafe {
+                std::mem::transmute::<unsafe extern "system" fn() -> isize, ReadEx>(address)
+            }),
+            // SAFETY: this WinHTTP export has the QueryHeadersEx signature.
+            headers: resolve(c"WinHttpQueryHeadersEx").map(|address| unsafe {
+                std::mem::transmute::<unsafe extern "system" fn() -> isize, QueryHeadersEx>(address)
+            }),
         }
-        // SAFETY: module is loaded and the name is NUL-terminated.
-        let address = unsafe { GetProcAddress(module, c"WinHttpReadDataEx".as_ptr().cast()) }?;
-        // SAFETY: this WinHTTP export has the ReadEx signature.
-        Some(unsafe {
-            std::mem::transmute::<unsafe extern "system" fn() -> isize, ReadEx>(address)
-        })
     })
+}
+
+/// The bytes of a NUL-terminated string.
+///
+/// # Safety
+/// `string` points at a NUL-terminated string that lives as long as `'a`.
+unsafe fn text<'a>(string: *const u8) -> &'a [u8] {
+    // SAFETY: the caller vouches for the string.
+    unsafe { std::ffi::CStr::from_ptr(string.cast()) }.to_bytes()
+}
+
+/// Hands every response header, as the bytes on the wire, to `field`, in one call that
+/// fills a stack buffer for a typical head. `None`: this winhttp.dll cannot do that.
+pub(super) fn headers_ex(
+    h: Raw,
+    mut field: impl FnMut(&[u8], &[u8]) -> Result<(), Error>,
+) -> Option<Result<(), Error>> {
+    const WORDS: usize = 4096 / size_of::<usize>();
+    const INSUFFICIENT: u32 = 122;
+    const CP_UTF8: u32 = 65001;
+    let query = newer().headers?;
+    let mut stack = [std::mem::MaybeUninit::<usize>::uninit(); WORDS];
+    let mut heap = Vec::new();
+    let mut size = size_of_val(&stack) as u32;
+    loop {
+        let buffer = if heap.is_empty() {
+            &mut stack[..]
+        } else {
+            &mut heap[..]
+        };
+        let mut fields = ptr::null_mut();
+        let mut count = 0;
+        // SAFETY: the buffer is pointer-aligned and holds `size` bytes, which WinHTTP fills
+        // with the field array and its strings; the out pointers live through the call.
+        let code = unsafe {
+            query(
+                h,
+                wh::WINHTTP_QUERY_EX_ALL_HEADERS | wh::WINHTTP_QUERY_FLAG_WIRE_ENCODING,
+                0,
+                CP_UTF8,
+                ptr::null_mut(),
+                ptr::null(),
+                buffer.as_mut_ptr().cast(),
+                &raw mut size,
+                &raw mut fields,
+                &raw mut count,
+            )
+        };
+        match code {
+            0 => {
+                let fields = if count == 0 {
+                    &[]
+                } else {
+                    // SAFETY: WinHTTP wrote `count` fields into the buffer, alive here.
+                    unsafe { std::slice::from_raw_parts(fields, count as usize) }
+                };
+                return Some(fields.iter().try_for_each(|f| {
+                    // SAFETY: narrow strings were requested, so the unions hold `PCSTR`s.
+                    let name = unsafe { f.Anonymous1.pszName };
+                    // SAFETY: as above.
+                    let value = unsafe { f.Anonymous2.pszValue };
+                    // SAFETY: both are NUL-terminated strings inside the buffer, alive here.
+                    let name = unsafe { text(name) };
+                    // SAFETY: as above.
+                    let value = unsafe { text(value) };
+                    field(name, value)
+                }));
+            }
+            INSUFFICIENT if heap.len() * size_of::<usize>() < size as usize => {
+                heap = vec![
+                    std::mem::MaybeUninit::uninit();
+                    (size as usize).div_ceil(size_of::<usize>())
+                ];
+            }
+            // A build that exports the function but lacks the all-headers level; a failed
+            // request surfaces from the classic query.
+            _ => return None,
+        }
+    }
+}
+
+/// Whether a read completes with the bytes that have arrived ([`read`] through
+/// `WinHttpReadDataEx`) rather than waiting to fill its buffer.
+pub(super) fn reads_partial() -> bool {
+    newer().read.is_some()
 }
 
 /// Starts a read. The newer entry point can complete with a partial buffer.
@@ -223,7 +335,7 @@ fn read_ex() -> Option<ReadEx> {
 /// # Safety
 /// The buffer must hold `size` writable bytes until completion or `HANDLE_CLOSING`.
 pub(super) unsafe fn read(h: Raw, buffer: Raw, size: u32) -> Result<(), Error> {
-    if let Some(read) = read_ex() {
+    if let Some(read) = newer().read {
         // SAFETY: the caller holds the buffer through completion.
         let code = unsafe { read(h, buffer, size, ptr::null_mut(), 0, 0, ptr::null()) };
         return if matches!(code, 0 | 997) {

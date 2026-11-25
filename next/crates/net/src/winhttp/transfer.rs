@@ -42,6 +42,9 @@ const PROTOCOL: Error = Error::new(Kind::Protocol, "WinHTTP body framing");
 const MAX_RESENDS: u8 = 50;
 const WRITE_SIZE: usize = 128 * 1024;
 const READ_MIN: usize = 16 * 1024;
+/// What WinHTTP releases per `WinHttpQueryDataAvailable` (its receive buffer): a read of
+/// more than that waits to fill its buffer unless `WinHttpReadDataEx` completes it early.
+const QUERY_RELEASE: usize = 8 * 1024;
 const READ_MAX: usize = 512 * 1024;
 
 pub(super) async fn send(
@@ -696,11 +699,22 @@ impl Driver {
     }
 
     fn read_next(&mut self) -> Result<(), Error> {
+        if self.owed == Some(0) {
+            self.finish();
+            return Ok(());
+        }
         let room = self.body()?.room();
-        let owed = self.owed.and_then(|size| usize::try_from(size).ok());
-        if let Some(owed) = owed {
+        // Bytes the declared length still owes are read directly: no query round trip to
+        // learn what has arrived, and (with `WinHttpReadDataEx`) no waiting for a full buffer.
+        if let Some(owed) = self.owed.and_then(|size| usize::try_from(size).ok()) {
             let direct = owed.min(room).min(self.read_size);
-            if direct >= READ_MIN {
+            if direct
+                > if ffi::reads_partial() {
+                    0
+                } else {
+                    QUERY_RELEASE
+                }
+            {
                 return self.read(direct);
             }
         }
@@ -938,7 +952,7 @@ mod tests {
             proxy: crate::Proxy::None,
             ..crate::Config::default()
         };
-        let session = Arc::new(Session::open(Arc::new(config)).unwrap());
+        let session = Arc::new(Session::open(&config).unwrap());
         let transfer = Arc::new(Transfer::default());
         let control = Arc::clone(&transfer);
         let (sender, response) = exchange::channel(Method::Get, move |event| match event {
