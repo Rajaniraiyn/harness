@@ -810,14 +810,18 @@ mod loopback {
                     .current_dir(dir)
                     .stdin(dup())
                     .stdout(dup())
-                    .stderr(Stdio::inherit())
+                    .stderr(Stdio::null())
                     .spawn()
                     .expect("spawn harness");
-                Self {
+                let mut session = Self {
                     master,
                     seen: Vec::new(),
                     child,
-                }
+                };
+                // Raw mode is set before this is written. Input sent earlier meets the
+                // cooked tty, which turns the Enter's CR into LF, a newline in the draft.
+                session.expect("[?2004h");
+                session
             }
 
             fn send(&self, bytes: &[u8]) {
@@ -856,6 +860,15 @@ mod loopback {
                 self.send(b"exit\r");
                 let status = self.child.wait().expect("wait");
                 assert!(status.success(), "{status}");
+            }
+        }
+
+        impl Drop for Session {
+            /// A session never outlives its test, whatever failed: the child is killed and
+            /// reaped (already gone after [`exit`](Session::exit): both calls then do nothing).
+            fn drop(&mut self) {
+                drop(self.child.kill());
+                drop(self.child.wait());
             }
         }
 
