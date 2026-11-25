@@ -2,7 +2,7 @@
 
 use std::{io, net::SocketAddr, task::Waker};
 
-use bytes::Bytes;
+use bytes::BytesMut;
 use windows_sys::Win32::Networking::WinSock as ws;
 
 use super::super::socket::{Link, ResultSlot};
@@ -13,15 +13,18 @@ pub(super) const MAX_COALESCED: usize = 65_000;
 pub(super) struct Udp {
     link: Link,
     peer: SocketAddr,
+    recv: ws::LPFN_WSARECVMSG,
     offload: bool,
 }
 
 impl Udp {
     pub(super) fn connect(peer: SocketAddr, qos: rt::Qos) -> io::Result<Self> {
         let (link, offload) = Link::quic_udp(peer, qos)?;
+        let recv = link.recv_msg_fn()?;
         Ok(Self {
             link,
             peer,
+            recv,
             offload,
         })
     }
@@ -30,35 +33,53 @@ impl Udp {
         self.peer
     }
 
-    pub(super) fn recv(&self, waker: &Waker) -> io::Result<ResultSlot> {
-        self.link.recv_msg(MAX_COALESCED, waker)
+    pub(super) fn recv(&self, data: BytesMut, waker: &Waker) -> io::Result<ResultSlot> {
+        self.link.post_datagram(self.recv, data, waker)
     }
 
-    pub(super) fn send(
-        &self,
-        data: Bytes,
-        segment: usize,
-        waker: &Waker,
-    ) -> io::Result<ResultSlot> {
+    pub(super) fn try_recv(&self, data: &mut BytesMut) -> io::Result<usize> {
         let mut control = [0; 24];
-        let control = if data.len() > segment {
-            control[0..8].copy_from_slice(&20u64.to_ne_bytes());
-            control[8..12].copy_from_slice(&ws::IPPROTO_UDP.to_ne_bytes());
-            control[12..16].copy_from_slice(&ws::UDP_SEND_MSG_SIZE.to_ne_bytes());
-            control[16..20].copy_from_slice(&(segment as u32).to_ne_bytes());
-            &control[..]
-        } else {
-            &[]
-        };
-        self.link.send_msg(None, data, control, waker)
+        let len = self.link.try_quic_receive(self.recv, data, &mut control)?;
+        Ok(segment_size(&control[..len], data.len()))
     }
 
-    pub(super) fn offload(&self) -> bool {
-        self.offload
+    /// Sends a run of equal-sized datagrams with an optional shorter last datagram.
+    /// QUIC loss recovery handles a full socket buffer or a datagram over the MTU.
+    pub(super) fn send(&mut self, data: &[u8], segment: usize) -> io::Result<()> {
+        if data.len() > segment && self.offload {
+            match self.link.send_quic(data, segment) {
+                Err(err)
+                    if matches!(err.raw_os_error(), Some(ws::WSAEINVAL | ws::WSAEOPNOTSUPP)) =>
+                {
+                    self.offload = false;
+                }
+                result => return result.or_else(drop_lost),
+            }
+        }
+        for packet in data.chunks(segment) {
+            if let Err(err) = self.link.send_quic(packet, segment) {
+                if err.kind() == io::ErrorKind::WouldBlock {
+                    break;
+                }
+                drop_lost(err)?;
+            }
+        }
+        Ok(())
     }
+}
 
-    pub(super) fn disable_offload(&mut self) {
-        self.offload = false;
+pub(super) fn lost(err: &io::Error) -> bool {
+    matches!(
+        err.raw_os_error(),
+        Some(ws::WSAEMSGSIZE | ws::WSAECONNRESET | ws::WSAENETRESET)
+    )
+}
+
+fn drop_lost(err: io::Error) -> io::Result<()> {
+    if lost(&err) || err.kind() == io::ErrorKind::WouldBlock {
+        Ok(())
+    } else {
+        Err(err)
     }
 }
 
@@ -90,6 +111,22 @@ pub(super) fn segment_size(mut control: &[u8], count: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{net::UdpSocket, time::Duration};
+
+    #[test]
+    fn sending_a_run_preserves_datagram_boundaries() {
+        let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut udp = Udp::connect(peer.local_addr().unwrap(), rt::Qos::Default).unwrap();
+        let data = [3; 1900];
+        udp.send(&data, 1200).unwrap();
+
+        let mut packet = [0; 1900];
+        assert_eq!(peer.recv(&mut packet).unwrap(), 1200);
+        assert_eq!(&packet[..1200], &data[..1200]);
+        assert_eq!(peer.recv(&mut packet).unwrap(), 700);
+        assert_eq!(&packet[..700], &data[1200..]);
+    }
 
     #[test]
     fn segment_metadata_is_bounded_by_message() {

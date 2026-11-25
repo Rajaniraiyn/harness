@@ -761,11 +761,6 @@ impl Conn {
         Ok(c)
     }
 
-    /// Datagram size in use (DPLPMTUD).
-    pub(crate) fn mtu(&self) -> usize {
-        self.mtu
-    }
-
     pub(crate) fn is_established(&self) -> bool {
         self.state == State::Established
     }
@@ -2639,13 +2634,6 @@ impl Conn {
         .min()
     }
 
-    /// The deadline that can expire independently of UDP send completion.
-    pub(super) fn idle_deadline(&self) -> Option<Instant> {
-        (self.state != State::Closed)
-            .then_some(self.idle_deadline)
-            .flatten()
-    }
-
     fn loss_deadline(&self) -> Option<(Instant, Level)> {
         [Level::Initial, Level::Handshake, Level::App]
             .into_iter()
@@ -3415,10 +3403,6 @@ pub(super) mod tests {
         c.spaces[Level::App as usize].next_pn = AES_GCM_PACKET_LIMIT - 1;
     }
 
-    pub(in super::super) fn ack_due(c: &mut Conn, now: Instant) {
-        c.spaces[Level::App as usize].ack_deadline = Some(now);
-    }
-
     #[test]
     fn application_ack_waits_for_second_in_order_packet() {
         let (mut conn, server) = established();
@@ -3433,6 +3417,22 @@ pub(super) mod tests {
         let (mut conn, server) = established();
         conn.recv(&mut short_packet(&server, 1, &[1]), now);
         assert!(conn.spaces[app].ack_pending, "acknowledge gaps immediately");
+    }
+
+    #[test]
+    fn peer_path_challenge_sends_immediately_on_the_existing_path() {
+        let (mut conn, server) = established();
+        let now = Instant::now();
+        let rtt = Duration::from_millis(12);
+        conn.smoothed_rtt = Some(rtt);
+        conn.cwnd = 4 * INITIAL_WINDOW;
+        let challenge = [0x1a, 1, 2, 3, 4, 5, 6, 7, 8];
+        conn.recv(&mut short_packet(&server, 0, &challenge), now);
+        assert!(conn.path_response.is_some());
+        assert!(conn.poll_transmit(&mut Vec::new(), now));
+        assert!(conn.path_response.is_none());
+        assert_eq!(conn.cwnd, 4 * INITIAL_WINDOW);
+        assert_eq!(conn.smoothed_rtt, Some(rtt));
     }
 
     #[test]
