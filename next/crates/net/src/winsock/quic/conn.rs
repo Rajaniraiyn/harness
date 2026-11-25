@@ -629,8 +629,6 @@ pub(crate) struct Conn {
     /// no later packet has shown that (RFC 8899 §5.1: the probe timer).
     mtu_probe: Option<(u64, usize, Instant)>,
     mtu_done: bool,
-    /// The packet being processed ended a stream (ACK may wait).
-    fin_in_packet: bool,
     /// What the server was asked to acknowledge less often by
     /// (`ACK_FREQUENCY`, when it takes them): see [`AckFrequency`].
     ack_freq: AckFrequency,
@@ -755,7 +753,6 @@ impl Conn {
             mtu: MAX_DATAGRAM,
             mtu_probe: None,
             mtu_done: false,
-            fin_in_packet: false,
             ack_freq: AckFrequency::default(),
         };
         c.spaces[0].tx = Some(tx);
@@ -1233,7 +1230,6 @@ impl Conn {
         }
         self.idle_deadline = Some(now + self.idle_timeout());
         self.sent_since_recv = false;
-        self.fin_in_packet = false;
         let eliciting = match self.on_payload(&buf[range], level, now) {
             Ok(e) => e,
             // Not acknowledged: the peer resends what it carried.
@@ -1259,13 +1255,9 @@ impl Conn {
             sp.rx_largest_at = Some(now);
         }
         if eliciting {
-            // RFC 9000 §13.2.1: Initial / Handshake at once; 1-RTT on the
-            // second eliciting packet, on a gap or reordering, or while a
-            // stream is still arriving (the sender may be waiting on it to
-            // grow its window). A lone packet that ended a stream waits up
-            // to max_ack_delay: the next request carries the ACK.
-            if level != Level::App || !in_order || sp.ack_deadline.is_some() || !self.fin_in_packet
-            {
+            // RFC 9000 §13.2.1: acknowledge handshake packets and gaps at
+            // once, and in-order application data at least every two packets.
+            if level != Level::App || !in_order || sp.ack_deadline.is_some() {
                 sp.ack_pending = true;
             } else {
                 sp.ack_deadline = Some(now + ACK_DELAY);
@@ -1594,7 +1586,6 @@ impl Conn {
         }
         let n = if discard { s.discard_rx() } else { 0 };
         self.rx_data_highest += grew;
-        self.fin_in_packet |= fin;
         if self.rx_data_highest > conn_window {
             return Err(0x03);
         }
@@ -3426,6 +3417,22 @@ pub(super) mod tests {
 
     pub(in super::super) fn ack_due(c: &mut Conn, now: Instant) {
         c.spaces[Level::App as usize].ack_deadline = Some(now);
+    }
+
+    #[test]
+    fn application_ack_waits_for_second_in_order_packet() {
+        let (mut conn, server) = established();
+        let now = Instant::now();
+        conn.recv(&mut short_packet(&server, 0, &[1]), now);
+        let app = Level::App as usize;
+        assert!(!conn.spaces[app].ack_pending);
+        assert_eq!(conn.spaces[app].ack_deadline, Some(now + ACK_DELAY));
+        conn.recv(&mut short_packet(&server, 1, &[1]), now);
+        assert!(conn.spaces[app].ack_pending);
+
+        let (mut conn, server) = established();
+        conn.recv(&mut short_packet(&server, 1, &[1]), now);
+        assert!(conn.spaces[app].ack_pending, "acknowledge gaps immediately");
     }
 
     #[test]
