@@ -20,8 +20,8 @@ mod support;
 use std::{
     collections::VecDeque,
     future::{Future, poll_fn},
-    io::{self, Read},
-    net::TcpListener,
+    io::{self, BufRead, BufReader, Read, Write},
+    net::{Shutdown, TcpListener, TcpStream},
     num::{NonZeroU16, NonZeroU64},
     pin::Pin,
     task::{Context, Poll},
@@ -778,6 +778,188 @@ fn a_finished_body_returns_its_connection_for_reuse() {
             "keep-alive reuses the connection"
         );
     });
+}
+
+/// A POST sent to an origin that closes its idle connections as the next request arrives:
+/// every one succeeds, and the server saw each exactly once (a lost request never reached it).
+#[test]
+fn a_post_on_a_connection_the_server_closed_succeeds_once() {
+    run(async {
+        let c = client();
+        for _ in 0..2 {
+            let req = post(&server().solo_url("/lapse?tag=lapse_two"), "payload");
+            let res = c.send(req).await.expect("a response");
+            assert_eq!(text(bytes(res.body).await.expect("a body")), "ok");
+        }
+        let seen = server().seen("/lapse?tag=lapse_two");
+        assert_eq!(seen.len(), 2, "each POST arrived once");
+        assert_ne!(
+            seen[0].conn, seen[1].conn,
+            "the second met a new connection"
+        );
+    });
+}
+
+/// The agent soak as a test: many sequential POST turns against a server that drops each idle
+/// keep-alive connection after a few milliseconds (so some requests find it dead, some race
+/// its close). None fails, none arrives twice.
+#[test]
+fn sequential_posts_survive_a_server_that_closes_idle_connections() {
+    const TURNS: usize = 300;
+    run(async {
+        let c = client();
+        let mut ms = 7_u32;
+        for turn in 0..TURNS {
+            ms = ms.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            let url = server().solo_url(&format!("/lapse?tag=lapse_soak&ms={}", (ms >> 16) % 4));
+            let res = c
+                .send(post(&url, format!("turn {turn}")))
+                .await
+                .unwrap_or_else(|e| panic!("turn {turn} failed: {e}"));
+            assert_eq!(text(bytes(res.body).await.expect("a body")), "ok");
+        }
+        assert_eq!(server().seen("/lapse?tag=lapse_soak").len(), TURNS);
+    });
+}
+
+/// The head and body of one request.
+fn read_request(reader: &mut BufReader<TcpStream>) -> (String, Vec<u8>) {
+    let mut head = String::new();
+    let mut length = 0;
+    loop {
+        let mut line = String::new();
+        assert_ne!(
+            reader.read_line(&mut line).expect("a line"),
+            0,
+            "EOF in head"
+        );
+        if line == "\r\n" {
+            break;
+        }
+        if let Some((name, value)) = line.split_once(':')
+            && name.eq_ignore_ascii_case("content-length")
+        {
+            length = value.trim().parse().expect("a length");
+        }
+        head.push_str(&line);
+    }
+    let mut body = vec![0; length];
+    reader.read_exact(&mut body).expect("the body");
+    (head, body)
+}
+
+/// How a raw origin ends its second request's connection.
+enum Lapse {
+    /// Closed after the request was read, with no byte of answer.
+    Silent,
+    /// Closed after the head and part of the body arrived.
+    Partway,
+}
+
+/// Whether the raw origin takes a second connection for the POST.
+#[derive(Clone, Copy, PartialEq)]
+enum Second {
+    Answers,
+    Never,
+}
+
+/// What a raw origin and its client did.
+struct Lost {
+    /// The client's outcome: the final body, or its error.
+    outcome: Result<String, Error>,
+    /// The requests the origin read, in order.
+    read: Vec<(String, Vec<u8>)>,
+    /// A second connection reached the origin that never took one.
+    unwanted: bool,
+}
+
+/// A raw origin: it answers a GET keep-alive, reads the POST that follows, ends that connection
+/// as `lapse` says, and then (`Second::Answers`) answers the POST's second copy on a new one.
+fn lost_post(lapse: Lapse, second: Second, body: impl FnOnce() -> Body) -> Lost {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let spare = listener.try_clone().expect("clone");
+    let origin = std::thread::spawn(move || {
+        let mut read = Vec::new();
+        let (first, _) = listener.accept().expect("a connection");
+        let mut reader = BufReader::new(first.try_clone().expect("clone"));
+        read.push(read_request(&mut reader));
+        (&first)
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\none")
+            .expect("answer");
+        read.push(read_request(&mut reader));
+        if matches!(lapse, Lapse::Partway) {
+            (&first)
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nab")
+                .expect("a head and a start");
+        }
+        first.shutdown(Shutdown::Both).expect("close");
+        if second == Second::Answers {
+            let (second, _) = listener.accept().expect("a second connection");
+            let mut reader = BufReader::new(second.try_clone().expect("clone"));
+            read.push(read_request(&mut reader));
+            (&second)
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .expect("answer");
+        }
+        read
+    });
+    let outcome = run(async {
+        let c = client();
+        let url = format!("http://{addr}/");
+        let first = c.send(get(&url)).await.expect("the first response");
+        assert_eq!(
+            text(bytes(first.body).await.expect("a body")),
+            "one",
+            "the first response"
+        );
+        let sent = c.send(post(&url, body())).await;
+        match sent {
+            Ok(res) => bytes(res.body).await.map(text),
+            Err(error) => Err(error),
+        }
+    });
+    // Nothing waits behind `accept`: the client failed after it had tried everything.
+    spare.set_nonblocking(true).expect("nonblocking");
+    let unwanted = second == Second::Never && spare.accept().is_ok();
+    Lost {
+        outcome,
+        read: origin.join().expect("origin"),
+        unwanted,
+    }
+}
+
+/// A POST lost on a reused connection before any response byte never reached its processing
+/// (the server closed an idle connection as it arrived): it goes again on a fresh one, whole.
+#[test]
+fn a_post_lost_on_a_reused_connection_is_sent_again() {
+    let lost = lost_post(Lapse::Silent, Second::Answers, || Body::full("payload"));
+    assert_eq!(lost.outcome.expect("answered the second time"), "ok");
+    assert_eq!(
+        lost.read[1], lost.read[2],
+        "the same request, body included"
+    );
+    assert_eq!(lost.read[2].1, b"payload");
+}
+
+/// Once response bytes arrived the server acted: the POST is an error, never a second send.
+#[test]
+fn a_post_answered_in_part_is_not_sent_again() {
+    let lost = lost_post(Lapse::Partway, Second::Never, || Body::full("payload"));
+    lost.outcome.expect_err("the answer broke off");
+    assert_eq!(lost.read.len(), 2);
+    assert!(!lost.unwanted, "no second connection carried it");
+}
+
+/// A streamed body is gone once it was polled: its POST is not sent again.
+#[test]
+fn a_streamed_post_lost_on_a_reused_connection_is_not_sent_again() {
+    let lost = lost_post(Lapse::Silent, Second::Never, || {
+        Yielding::body(&["pay", "load"], Some(7))
+    });
+    lost.outcome.expect_err("lost with the body spent");
+    assert_eq!(lost.read[1].1, b"payload");
+    assert!(!lost.unwanted, "no second connection carried it");
 }
 
 #[test]

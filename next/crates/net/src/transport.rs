@@ -35,3 +35,75 @@ pub trait Transport: Send + Sync + 'static {
         Box::pin(async { Err(Error::new(Kind::Unsupported, "websocket")) })
     }
 }
+
+/// What the connection a request failed on had done before it failed.
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Connection {
+    /// Dialed for this request.
+    Fresh,
+    /// Taken from the pool of idle keep-alive connections; no response byte has arrived.
+    Reused,
+    /// Some of the response arrived.
+    Answered,
+}
+
+/// Whether a failed request's body can be sent again.
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Replay {
+    /// Empty or in memory: a copy exists.
+    Possible,
+    /// A streamed body that was polled is gone.
+    Gone,
+}
+
+#[cfg(windows)]
+impl From<bool> for Replay {
+    /// `Possible` when the body is replayable.
+    fn from(replayable: bool) -> Self {
+        if replayable {
+            Self::Possible
+        } else {
+            Self::Gone
+        }
+    }
+}
+
+/// Whether a request that failed goes out again on a fresh connection, for every method: the
+/// browser rule (Chromium's `HttpNetworkTransaction::ShouldResendRequest`, RFC 9110 §9.2.2).
+///
+/// A server closes an idle keep-alive connection while the next request is on its way, and
+/// that request never reached its processing: when it travelled on a [`Connection::Reused`]
+/// one and the connection failed before any response byte, it is sent again, if its body can
+/// be [`Replay`]ed (empty or in memory; a streamed body that was polled is gone).
+/// Never after response bytes (the server acted), on a fresh connection (the failure is real),
+/// or after a timeout (the client's, not the connection's). The trade-off browsers accept
+/// too: a server that read the whole request and dropped the connection without a byte of
+/// answer gets it again.
+///
+/// libcurl applies the same rule inside `curl_multi` (`Curl_retry_request`); the curl
+/// transport only makes its body replayable.
+#[cfg(windows)]
+pub(crate) const fn resend(connection: Connection, body: Replay) -> bool {
+    matches!((connection, body), (Connection::Reused, Replay::Possible))
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::{
+        Connection,
+        Replay::{Gone, Possible},
+        resend,
+    };
+
+    /// The rule is the same for every method: it takes none.
+    #[test]
+    fn resend_only_a_replayable_request_lost_on_a_reused_connection() {
+        assert!(resend(Connection::Reused, Possible));
+        assert!(!resend(Connection::Reused, Gone), "a streamed body is gone");
+        assert!(!resend(Connection::Fresh, Possible), "a real failure");
+        assert!(!resend(Connection::Answered, Possible), "the server acted");
+        assert!(!resend(Connection::Fresh, Gone) && !resend(Connection::Answered, Gone));
+    }
+}

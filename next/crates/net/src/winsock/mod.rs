@@ -26,7 +26,10 @@ use std::{
 
 use atomic_waker::AtomicWaker;
 
-use crate::{BoxFuture, Code, Config, Error, Kind, Request, Response, Transport};
+use crate::{
+    BoxFuture, Code, Config, Error, Kind, Request, Response, Transport,
+    transport::{self, Connection},
+};
 
 struct State {
     config: Config,
@@ -130,8 +133,9 @@ async fn send(state: &State, mut request: Request) -> Result<Response, Error> {
     let proxy_header = proxy_header(state, &request.headers).map(str::to_owned);
     let replica = request.body.replica();
     // A request that never reached its server's processing, or whose reused connection was
-    // lost, goes again on a fresh one: once per cause (a lost connection, a refusal, a server
-    // that wants HTTP/1.1), and only a method whose repeat is harmless (RFC 9110 §9.2.2).
+    // lost before any response byte ([`transport::resend`]), goes again on a fresh one: once
+    // per cause (a lost connection, a refusal, a server that wants HTTP/1.1), if its body
+    // can be replayed. The fresh connection ends the rule, so no further bound is needed.
     for attempt in 0..3 {
         let opened = if attempt == 0 {
             // HTTP/3 when the origin advertised it, raced against TCP.
@@ -182,21 +186,17 @@ async fn send(state: &State, mut request: Request) -> Result<Response, Error> {
                         } else {
                             state.pool.forget(&key, &conn);
                         }
-                        Attempt::Again(error, Resend::Unprocessed)
+                        Attempt::Again(error)
                     }
                     Err(h2::Failed { error, .. }) => return Err(error),
                 }
             }
         };
-        let (error, cause) = match attempt {
+        let error = match attempt {
             Attempt::Done(response) => return Ok(response),
-            Attempt::Again(error, cause) => (error, cause),
+            Attempt::Again(error) => error,
         };
-        let Some(body) = replica
-            .as_ref()
-            .and_then(crate::Body::replica)
-            .filter(|_| cause.allows(request.method))
-        else {
+        let Some(body) = replica.as_ref().and_then(crate::Body::replica) else {
             return Err(error);
         };
         request.body = body;
@@ -206,26 +206,8 @@ async fn send(state: &State, mut request: Request) -> Result<Response, Error> {
 
 enum Attempt {
     Done(Response),
-    /// The exchange failed: a fresh connection may take the request, as far as [`Resend`]
-    /// allows.
-    Again(Error, Resend),
-}
-
-/// Why a request may go again.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Resend {
-    /// A reused connection was lost after the request committed: the server may have acted
-    /// on it, so only a method whose repeat is harmless goes again (RFC 9110 §9.2.2).
-    Lost,
-    /// The server never processed it (never written, refused, above a GOAWAY's last stream:
-    /// RFC 9113 §8.7): any method goes again.
-    Unprocessed,
-}
-
-impl Resend {
-    fn allows(self, method: crate::Method) -> bool {
-        self == Self::Unprocessed || method.is_idempotent()
-    }
+    /// The exchange failed in a way a fresh connection may mend, if the body can be replayed.
+    Again(Error),
 }
 
 async fn send_h1(
@@ -240,13 +222,17 @@ async fn send_h1(
     }
     let mut saw = false;
     let response = conn::request(&mut connected.wire, request, &mut saw).await;
-    // A reused connection may have been closed by the peer after it committed the request.
-    if !saw
-        && connected.reused
-        && let Err(error) = &response
+    // A reused connection the peer closed as the request arrived.
+    let connection = match (saw, connected.reused) {
+        (true, _) => Connection::Answered,
+        (false, true) => Connection::Reused,
+        (false, false) => Connection::Fresh,
+    };
+    if let Err(error) = &response
         && matches!(error.kind, Kind::Io | Kind::Protocol)
+        && transport::resend(connection, replica.is_some().into())
     {
-        return Ok(Attempt::Again(*error, Resend::Lost));
+        return Ok(Attempt::Again(*error));
     }
     let (mut head, mut upload) = response?;
     let origin = request.url.clone();
@@ -356,25 +342,5 @@ impl<T> Signal<T> {
 
     async fn wait(&self) -> T {
         std::future::poll_fn(|cx| self.poll(cx)).await
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::Method;
-
-    #[test]
-    fn what_may_be_sent_again() {
-        for method in [Method::Get, Method::Put, Method::Delete] {
-            assert!(Resend::Lost.allows(method) && Resend::Unprocessed.allows(method));
-        }
-        assert!(
-            !Resend::Lost.allows(Method::Post),
-            "it may have been acted on"
-        );
-        assert!(!Resend::Lost.allows(Method::Patch));
-        assert!(Resend::Unprocessed.allows(Method::Post), "it never was");
-        assert!(Resend::Unprocessed.allows(Method::Patch));
     }
 }

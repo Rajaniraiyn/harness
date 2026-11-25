@@ -35,6 +35,7 @@ pub(super) const CURLOPT_WRITEDATA: c_int = 10001;
 pub(super) const CURLOPT_URL: c_int = 10002;
 const CURLOPT_PROXY: c_int = 10004;
 const CURLOPT_READDATA: c_int = 10009;
+const CURLOPT_POSTFIELDS: c_int = 10015;
 const CURLOPT_USERAGENT: c_int = 10018;
 pub(super) const CURLOPT_HTTPHEADER: c_int = 10023;
 const CURLOPT_HEADERDATA: c_int = 10029;
@@ -562,7 +563,12 @@ pub(super) struct Transfer {
     easy: Easy,
     id: usize,
     list: SList,
+    /// A streamed (or empty) request body, read through `READFUNCTION`.
     upload: Option<Upload>,
+    /// An in-memory request body, handed to curl whole: curl sends it again, byte for byte,
+    /// when it retries on a fresh connection a request that a reused one lost before any
+    /// response byte (a streamed body cannot be rewound: curl fails that request).
+    full: Option<Bytes>,
     stage: Stage,
     url: Url,
     /// `ACCEPT_ENCODING` is set: curl decodes the codings it knows.
@@ -614,12 +620,14 @@ impl Transfer {
             }
         }
         let decode = headers.get("accept-encoding").is_none();
+        let full = body.in_memory().filter(|_| sends_body).cloned();
         let waker = Waker::from(Arc::new(Unpause { hub, id }));
         let mut tb = TransferBox::new(Transfer {
             easy: Easy::new(api)?,
             id,
             list: SList::new(api, &headers, &extra)?,
-            upload: sends_body.then(|| Upload::new(body, waker)),
+            upload: (sends_body && full.is_none()).then(|| Upload::new(body, waker)),
+            full,
             stage: Stage::Head(sender, Parse::default()),
             url,
             decode,
@@ -646,9 +654,9 @@ impl Transfer {
         unsafe { e.ptr(CURLOPT_HTTPHEADER, t.list.raw()) }?;
         match method {
             Method::Head => e.long(CURLOPT_NOBODY, 1)?,
-            m if t.upload.is_some() => {
-                // A body goes through `READFUNCTION` under any method: `POST` with the
-                // method named (a `POST` with no body source would read stdin).
+            m if sends_body => {
+                // A body goes through curl's `POST` under any method, the method named (a
+                // `POST` with no body source would read stdin).
                 e.long(CURLOPT_POST, 1)?;
                 if m != Method::Post {
                     let name = CString::new(m.as_str())
@@ -656,9 +664,15 @@ impl Transfer {
                     e.text(CURLOPT_CUSTOMREQUEST, &name)?;
                 }
                 e.off(CURLOPT_POSTFIELDSIZE_LARGE, len.map_or(-1, |n| n as i64))?;
-                e.callback(CURLOPT_READFUNCTION, read_cb)?;
-                // SAFETY: as above.
-                unsafe { e.ptr(CURLOPT_READDATA, raw) }?;
+                if let Some(full) = &t.full {
+                    // SAFETY: the bytes live in the transfer, which outlives the easy handle,
+                    // and their heap block does not move with it.
+                    unsafe { e.ptr(CURLOPT_POSTFIELDS, full.as_ptr().cast()) }?;
+                } else {
+                    e.callback(CURLOPT_READFUNCTION, read_cb)?;
+                    // SAFETY: as above.
+                    unsafe { e.ptr(CURLOPT_READDATA, raw) }?;
+                }
             }
             _ => {}
         }
