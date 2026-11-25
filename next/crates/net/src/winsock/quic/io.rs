@@ -251,11 +251,8 @@ impl Session {
     }
 
     fn on_timer(self: &Arc<Self>) {
-        let mut mailbox = lock(&self.mailbox);
-        if mailbox.armed_at.is_some_and(|at| at <= Instant::now()) {
-            mailbox.armed_at = None;
-        }
-        drop(mailbox);
+        // A one-shot callback consumes the arm even if the clock still shows time left.
+        lock(&self.mailbox).armed_at = None;
         self.drive();
     }
 
@@ -713,6 +710,20 @@ mod tests {
             retiring: false,
         };
         (session, driver, peer)
+    }
+
+    #[test]
+    fn early_timer_fire_allows_the_same_deadline_to_be_armed_again() {
+        let session = test_session();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        lock(&session.mailbox).armed_at = Some(deadline);
+
+        session.on_timer();
+        let mut mailbox = lock(&session.mailbox);
+        assert!(mailbox.armed_at.is_none());
+        mailbox.timer = Some(Timer::new(session.qos, || {}).unwrap());
+        mailbox.arm(Some(deadline));
+        assert_eq!(mailbox.armed_at, Some(deadline));
     }
 
     #[test]
