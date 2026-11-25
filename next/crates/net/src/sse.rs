@@ -11,9 +11,10 @@
 //! - An event (its raw bytes, terminator included) larger than the limit is
 //!   [`Kind::BodyLimit`]. A partial event at the end of the stream is discarded.
 //!
-//! An event that lies within one chunk shares that chunk: its [`Text`] fields are
-//! zero-copy slices. One that spans chunks is assembled in a bounded residue buffer first.
-//! Memory is bounded by the limit plus one chunk.
+//! An event that lies within one chunk is parsed in place, one pass over its lines, and its
+//! long [`Text`] fields are zero-copy slices of the chunk (short ones are copied inline).
+//! One that spans chunks is assembled in a bounded residue buffer first. Memory is bounded
+//! by the limit plus one chunk.
 
 use std::{
     fmt,
@@ -34,7 +35,7 @@ const POLL_BUDGET: usize = 256 << 10;
 /// What one poll of the inner stream costs against [`POLL_BUDGET`] at least, so a source that
 /// is always ready with empty chunks still yields (after `POLL_BUDGET / MIN_COST` polls).
 const MIN_COST: usize = 4 << 10;
-const BOM: char = '\u{feff}';
+const BOM: &[u8] = "\u{feff}".as_bytes();
 
 /// One dispatched server-sent event.
 #[expect(
@@ -63,16 +64,25 @@ pub struct Events<S = Body> {
     limit: usize,
     /// Input decoded in one `poll_next` before yielding to the executor.
     budget: usize,
-    /// Input received but not yet scanned.
+    /// Input received, of which `chunk[pos..]` is not yet scanned.
     chunk: Bytes,
+    pos: usize,
+    /// The longest prefix of `chunk` that is valid UTF-8.
+    text: Text,
     /// The head of an event whose end is still to come (never above `limit`).
     residue: BytesMut,
     scan: Scan,
-    /// The BOM check is still due (first event of the stream).
+    /// What the stream remembers between events.
+    state: State,
+    done: bool,
+}
+
+/// What the stream remembers between events.
+struct State {
+    /// The BOM check is still due (nothing parsed yet).
     first: bool,
     id: Option<Text>,
     retry: Option<Duration>,
-    done: bool,
 }
 
 impl<S> Events<S> {
@@ -91,92 +101,219 @@ impl<S> Events<S> {
             limit: max_event.get(),
             budget: POLL_BUDGET,
             chunk: Bytes::new(),
+            pos: 0,
+            text: Text::default(),
             residue: BytesMut::new(),
             scan: Scan::new(),
-            first: true,
-            id: None,
-            retry: None,
+            state: State {
+                first: true,
+                id: None,
+                retry: None,
+            },
             done: false,
         }
     }
 
     /// The last event id seen, as sent on reconnection in `Last-Event-ID`.
     pub fn last_event_id(&self) -> Option<&str> {
-        self.id.as_ref().map(Text::as_str)
+        self.state.id.as_ref().map(Text::as_str)
     }
 
-    /// Scans the pending chunk for the end of the current event (a blank line) and returns
-    /// the event's raw bytes, or buffers the chunk into the residue when it has none.
+    /// Takes a received chunk as the pending input.
+    fn feed(&mut self, chunk: Bytes) {
+        self.text = Text::valid_prefix(&chunk);
+        self.chunk = chunk;
+        self.pos = 0;
+    }
+
+    /// Takes the next raw event off the pending input, counting its bytes into `spent`.
+    fn take(&mut self, spent: &mut usize) -> Result<Taken, Error> {
+        // The LF of a CRLF whose CR ended the last event is no part of the next one.
+        if self.residue.is_empty()
+            && self.pos < self.chunk.len()
+            && self.scan.take_pending_lf()
+            && self.chunk[self.pos] == b'\n'
+        {
+            self.pos += 1;
+        }
+        // An event that begins and ends in the valid text of the pending chunk is parsed where
+        // it lies, in one pass. Anything else (a cut anywhere, invalid text) takes the general
+        // path below.
+        if self.residue.is_empty()
+            && let Some(Parsed { used, event }) = parse(&self.text, self.pos, &mut self.state)
+        {
+            // A blank line ended by a CR at the end of the chunk owns the LF that may follow:
+            // it is charged here, as when both arrive together.
+            self.pos += used;
+            let owes_lf = self.pos == self.chunk.len() && self.chunk[self.pos - 1] == b'\r';
+            if used + usize::from(owes_lf) > self.limit {
+                return Err(over_limit());
+            }
+            if owes_lf {
+                self.scan.owe_lf();
+            }
+            *spent += used;
+            return Ok(event.map_or(Taken::Skipped, Taken::Event));
+        }
+        let Some(block) = self.take_block()? else {
+            return Ok(Taken::More);
+        };
+        let text = Text::try_from(block)
+            .map_err(|_| Error::new(Kind::Protocol, "invalid UTF-8 in event stream"))?;
+        let Parsed { used, event } = parse(&text, 0, &mut self.state)
+            .ok_or_else(|| Error::new(Kind::Protocol, "truncated event"))?;
+        *spent += used;
+        Ok(event.map_or(Taken::Skipped, Taken::Event))
+    }
+
+    /// Scans the pending chunk for the end of the current event (a blank line) and returns the
+    /// event's raw bytes (a slice of the chunk, or the assembled residue when the event began
+    /// in an earlier chunk). `None` buffers the chunk into the residue.
     fn take_block(&mut self) -> Result<Option<Bytes>, Error> {
-        let end = self.scan.block_end(&self.chunk);
-        let taken = end.unwrap_or(self.chunk.len());
-        // A blank line ended by a CR at the end of the chunk owns the LF that may follow: it is
-        // charged here, as when both arrive together.
+        let data = &self.chunk[self.pos..];
+        let end = self.scan.block_end(data);
+        let taken = end.unwrap_or(data.len());
+        // See `take`: the LF a CR at the end of the chunk may still be followed by.
         let owed = usize::from(end.is_some() && self.scan.pending_lf());
         if self.residue.len() + taken + owed > self.limit {
-            return Err(Error::new(Kind::BodyLimit, "event over the size limit"));
+            return Err(over_limit());
         }
-        let part = self.chunk.split_to(taken);
         Ok(if end.is_none() {
-            self.residue.extend_from_slice(&part);
+            self.residue.extend_from_slice(data);
+            self.pos = self.chunk.len();
             None
         } else if self.residue.is_empty() {
-            Some(part)
+            let block = self.chunk.slice(self.pos..self.pos + taken);
+            self.pos += taken;
+            Some(block)
         } else {
-            self.residue.extend_from_slice(&part);
+            self.residue.extend_from_slice(&data[..taken]);
+            self.pos += taken;
             Some(self.residue.split().freeze())
         })
     }
+}
 
-    /// Parses one raw event; `None` when it dispatches nothing.
-    fn dispatch(&mut self, block: Bytes) -> Result<Option<Event>, Error> {
-        let text = Text::try_from(block)
-            .map_err(|_| Error::new(Kind::Protocol, "invalid UTF-8 in event stream"))?;
-        let mut rest = text.as_str();
-        if std::mem::take(&mut self.first) {
-            rest = rest.strip_prefix(BOM).unwrap_or(rest);
+fn over_limit() -> Error {
+    Error::new(Kind::BodyLimit, "event over the size limit")
+}
+
+/// What taking one raw event off the pending input came to.
+enum Taken {
+    /// It dispatched this event.
+    Event(Event),
+    /// It dispatched nothing (comments, an event without `data`).
+    Skipped,
+    /// The input holds no complete event.
+    More,
+}
+
+/// One parsed event: the raw bytes it spans and what it dispatched.
+struct Parsed {
+    /// The raw bytes it spans, terminator included.
+    used: usize,
+    event: Option<Event>,
+}
+
+/// The fields a line can set.
+#[derive(Clone, Copy)]
+enum Field {
+    Data,
+    Event,
+    Id,
+    Retry,
+}
+
+/// Parses the event that starts at `text[from..]`, one pass over its lines, and applies it to
+/// `state`. `None` when no blank line ends it in `text` yet (`state` untouched). Its long
+/// fields share `text`. A leading byte order mark is stripped while `state.first`.
+fn parse(text: &Text, from: usize, state: &mut State) -> Option<Parsed> {
+    let input = text.as_str().as_bytes();
+    let mut at = from;
+    if state.first && input.get(at..)?.starts_with(BOM) {
+        at += BOM.len();
+    }
+    let (mut name, mut data, mut id, mut retry) = (None, None::<Text>, None, None);
+    let mut joined = String::new();
+    loop {
+        let rest = input.get(at..)?;
+        let end = line_end(rest)?;
+        let line = &rest[..end];
+        let start = at;
+        at += end + 1;
+        if rest[end] == b'\r' && input.get(at) == Some(&b'\n') {
+            at += 1;
         }
-        let mut event = None;
-        let mut first_data: Option<&str> = None;
-        let mut joined = String::new();
-        while let Some(line) = next_line(&mut rest) {
-            let (name, value) = match line.split_once(':') {
-                Some((name, value)) => (name, value.strip_prefix(' ').unwrap_or(value)),
-                None => (line, ""),
-            };
-            match name {
-                "data" => match first_data {
-                    None => first_data = Some(value),
-                    Some(first) => {
-                        if joined.is_empty() {
-                            joined.push_str(first);
-                        }
-                        joined.push('\n');
-                        joined.push_str(value);
-                    }
-                },
-                "event" => event = Some(value),
-                "id" if !value.contains('\0') => {
-                    self.id = (!value.is_empty()).then(|| Text::from(value.to_owned()));
-                }
-                "retry" if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) => {
-                    let ms = value.parse().unwrap_or(u64::MAX);
-                    self.retry = Some(Duration::from_millis(ms));
-                }
-                _ => {}
-            }
-        }
-        let data = match first_data {
-            None => return Ok(None),
-            Some(first) if joined.is_empty() => text.slice_ref(first),
-            Some(_) => Text::from(joined),
+        let Some(&first) = line.first() else {
+            break;
         };
-        Ok(Some(Event {
-            event: event.filter(|e| !e.is_empty()).map(|e| text.slice_ref(e)),
-            data,
-            id: self.id.clone(),
-            retry: self.retry.take(),
-        }))
+        let (field, skip) = match first {
+            b'd' => (Field::Data, value_at(line, b"data")),
+            b'e' => (Field::Event, value_at(line, b"event")),
+            b'i' => (Field::Id, value_at(line, b"id")),
+            b'r' => (Field::Retry, value_at(line, b"retry")),
+            _ => continue,
+        };
+        let Some(skip) = skip else {
+            continue;
+        };
+        let value = start + skip..start + end;
+        match field {
+            Field::Data => match &data {
+                None => data = Some(text.substr(value)),
+                Some(first) => {
+                    if joined.is_empty() {
+                        joined.push_str(first);
+                    }
+                    joined.push('\n');
+                    joined.push_str(&text.as_str()[value]);
+                }
+            },
+            Field::Event => {
+                name = (!value.is_empty()).then(|| text.substr(value));
+            }
+            Field::Id if input[value.clone()].iter().all(|&byte| byte != 0) => {
+                id = Some((!value.is_empty()).then(|| text.substr(value)));
+            }
+            Field::Retry
+                if !value.is_empty() && input[value.clone()].iter().all(u8::is_ascii_digit) =>
+            {
+                let ms = input[value].iter().fold(0_u64, |ms, digit| {
+                    ms.saturating_mul(10)
+                        .saturating_add(u64::from(digit - b'0'))
+                });
+                retry = Some(Duration::from_millis(ms));
+            }
+            _ => {}
+        }
+    }
+    state.first = false;
+    if let Some(id) = id {
+        state.id = id;
+    }
+    state.retry = retry.or(state.retry);
+    if !joined.is_empty() {
+        data = Some(Text::from(joined));
+    }
+    let event = data.map(|data| Event {
+        event: name,
+        data,
+        id: state.id.clone(),
+        retry: state.retry.take(),
+    });
+    Some(Parsed {
+        used: at - from,
+        event,
+    })
+}
+
+/// Where the value of field `name` starts in `line` (`name`, `name:` or `name: value`), or
+/// `None` when the line is another field.
+fn value_at<const N: usize>(line: &[u8], name: &[u8; N]) -> Option<usize> {
+    match line.strip_prefix(name)? {
+        [] => Some(line.len()),
+        [b':', rest @ ..] => Some(N + 1 + usize::from(rest.first() == Some(&b' '))),
+        _ => None,
     }
 }
 
@@ -204,6 +341,16 @@ impl Scan {
     /// still follow as part of it.
     const fn pending_lf(self) -> bool {
         self.skip_lf
+    }
+
+    /// Takes the pending LF off the books: the caller disposes of it.
+    const fn take_pending_lf(&mut self) -> bool {
+        std::mem::replace(&mut self.skip_lf, false)
+    }
+
+    /// An event ended in a CR at the end of the chunk: an LF that follows is part of its end.
+    const fn owe_lf(&mut self) {
+        self.skip_lf = true;
     }
 
     /// Scans the next chunk: the offset just past the blank line that ends the event (and
@@ -239,29 +386,29 @@ impl Scan {
     }
 }
 
-/// The offset of the first CR or LF in `data`.
+/// The offset of the first CR or LF in `data`. Lines are mostly short, where calling into the
+/// SIMD search costs more than the search: the first 64 bytes are tested a word at a time,
+/// longer lines go to `memchr2`.
 fn line_end(data: &[u8]) -> Option<usize> {
-    memchr::memchr2(b'\r', b'\n', data)
-}
-
-/// The next line of `rest` without its CR / LF / CRLF end.
-fn next_line<'a>(rest: &mut &'a str) -> Option<&'a str> {
-    if rest.is_empty() {
-        return None;
-    }
-    let (line, tail) = match rest.find(['\r', '\n']) {
-        Some(i) => {
-            let end = if rest[i..].starts_with("\r\n") {
-                i + 2
-            } else {
-                i + 1
-            };
-            (&rest[..i], &rest[end..])
+    const ONES: u64 = u64::from_ne_bytes([1; 8]);
+    let mut i = 0;
+    while i < 64
+        && let Some(word) = data[i..].first_chunk::<8>()
+    {
+        // Flags the bytes below 0x0e, CR and LF among them. Only the lowest flag is exact (a
+        // borrow can raise the ones above it), so each flagged byte is checked itself.
+        let w = u64::from_le_bytes(*word);
+        let mut flags = w.wrapping_sub(ONES * 0x0e) & !w & (ONES << 7);
+        while flags != 0 {
+            let at = i + (flags.trailing_zeros() / 8) as usize;
+            if matches!(data[at], b'\r' | b'\n') {
+                return Some(at);
+            }
+            flags &= flags - 1;
         }
-        None => (*rest, ""),
-    };
-    *rest = tail;
-    Some(line)
+        i += 8;
+    }
+    memchr::memchr2(b'\r', b'\n', &data[i..]).map(|j| i + j)
 }
 
 impl<S> fmt::Debug for Events<S> {
@@ -291,27 +438,18 @@ where
                 cx.waker().wake_by_ref();
                 return Poll::Pending;
             }
-            match this.take_block() {
+            match this.take(&mut spent) {
                 Err(e) => {
                     this.done = true;
                     return Poll::Ready(Some(Err(e)));
                 }
-                Ok(Some(block)) => {
-                    spent += block.len();
-                    match this.dispatch(block) {
-                        Ok(None) => {}
-                        Ok(Some(event)) => return Poll::Ready(Some(Ok(event))),
-                        Err(e) => {
-                            this.done = true;
-                            return Poll::Ready(Some(Err(e)));
-                        }
-                    }
-                }
-                Ok(None) => match this.inner.as_mut().poll_next(cx) {
+                Ok(Taken::Event(event)) => return Poll::Ready(Some(Ok(event))),
+                Ok(Taken::Skipped) => {}
+                Ok(Taken::More) => match this.inner.as_mut().poll_next(cx) {
                     Poll::Pending => return Poll::Pending,
                     Poll::Ready(Some(Ok(chunk))) => {
                         spent += chunk.len().max(MIN_COST);
-                        this.chunk = chunk;
+                        this.feed(chunk);
                     }
                     Poll::Ready(Some(Err(e))) => {
                         this.done = true;
@@ -518,6 +656,35 @@ mod tests {
     }
 
     #[test]
+    fn line_end_finds_the_first_cr_or_lf() {
+        let plain = |data: &[u8]| data.iter().position(|b| matches!(b, b'\r' | b'\n'));
+        // Every short input over bytes the word test must tell apart: the line ends, bytes
+        // just below and above them, a control byte, and text.
+        let alphabet = [b'\n', b'\r', 0x09, 0x0b, 0x0e, 0x80, b'a'];
+        let len = if cfg!(miri) { 4 } else { 8 };
+        for n in 0..=len {
+            for mut k in 0..alphabet.len().pow(u32::try_from(n).expect("small")) {
+                let data: Vec<u8> = (0..n)
+                    .map(|_| {
+                        let byte = alphabet[k % alphabet.len()];
+                        k /= alphabet.len();
+                        byte
+                    })
+                    .collect();
+                assert_eq!(line_end(&data), plain(&data), "{data:?}");
+            }
+        }
+        // Past the word loop, and at each offset around its end.
+        for at in 60..80 {
+            let mut data = vec![b'x'; 100];
+            data[at] = b'\r';
+            assert_eq!(line_end(&data), Some(at));
+            data[at] = b'\t';
+            assert_eq!(line_end(&data), None);
+        }
+    }
+
+    #[test]
     fn bom_is_stripped_once() {
         let want = vec![ev(None, "x", None, None)];
         assert_eq!(ok(&[b"\xEF\xBB\xBFdata: x\n\n"]), want);
@@ -596,14 +763,27 @@ mod tests {
     }
 
     #[test]
-    fn fields_in_one_chunk_are_zero_copy() {
-        let chunk = Bytes::from_static(b"event: tick\ndata: hello\n\n");
+    fn long_fields_in_one_chunk_are_zero_copy() {
+        let chunk = Bytes::from_static(
+            b"event: a-rather-long-event-name\ndata: a payload past the inline size\n\n",
+        );
         let range = chunk.as_ptr_range();
         let mut events = Events::new(Chunks(VecDeque::from([Ok(chunk)])));
         let got = drain(&mut events).remove(0).expect("event");
         let inside = |t: &Text| range.contains(&t.as_str().as_ptr());
         assert!(inside(&got.data));
         assert!(inside(got.event.as_ref().expect("event name")));
+    }
+
+    #[test]
+    fn short_fields_are_copied_inline() {
+        let chunk = Bytes::from_static(b"id: 7\nevent: tick\ndata: hello\n\n");
+        let range = chunk.as_ptr_range();
+        let mut events = Events::new(Chunks(VecDeque::from([Ok(chunk)])));
+        let got = drain(&mut events).remove(0).expect("event");
+        let inside = |t: &Text| range.contains(&t.as_str().as_ptr());
+        assert_eq!(got, ev(Some("tick"), "hello", Some("7"), None));
+        assert!(!inside(&got.data) && !inside(got.id.as_ref().expect("id")));
     }
 
     #[test]
@@ -642,6 +822,24 @@ mod tests {
         assert_eq!(got.len(), 2);
         assert!(got[0].is_ok());
         assert_eq!(got[1].as_ref().expect_err("utf-8").kind, Kind::Protocol);
+        // Anywhere in the event: a comment or an ignored field is no exception.
+        for input in [&b": \xFF\ndata: a\n\n"[..], b"x-\xFF: y\ndata: a\n\n"] {
+            let got = decode(&[input]);
+            assert_eq!(got.len(), 1, "{input:?}");
+            assert_eq!(got[0].as_ref().expect_err("utf-8").kind, Kind::Protocol);
+        }
+    }
+
+    #[test]
+    fn a_character_cut_by_a_chunk_edge_decodes_whole() {
+        let input = "data: h\u{e9}llo \u{4e16}\u{754c}\n\ndata: \u{1f600}\n\n".as_bytes();
+        let want = vec![
+            ev(None, "h\u{e9}llo \u{4e16}\u{754c}", None, None),
+            ev(None, "\u{1f600}", None, None),
+        ];
+        for k in 1..input.len() {
+            assert_eq!(ok(&[&input[..k], &input[k..]]), want, "split at {k}");
+        }
     }
 
     #[test]

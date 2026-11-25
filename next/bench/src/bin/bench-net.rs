@@ -273,6 +273,7 @@ fn main() {
                 report("h3_requests", h3 as f64);
             }
             "sse" | "sse_large" => {
+                get(&client, &format!("{base}/small")).await; // warm-up: cold has its own row
                 let p = Probe::start();
                 let n = sse(&client, &format!("{base}/{}", args.scenario)).await;
                 assert_eq!(
