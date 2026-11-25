@@ -4,8 +4,7 @@ use std::time::Instant;
 #[path = "../../../src/cli/find/mod.rs"]
 #[expect(
     dead_code,
-    unused_imports,
-    reason = "the C.4 benchmark drives search on an in-memory index"
+    reason = "the benchmark uses only the CLI's index-loading and search paths"
 )]
 pub mod find;
 
@@ -17,7 +16,20 @@ fn main() {
         other => bench::unsupported(other),
     };
     let n = bench::scale(nominal, bench::child_arg(4, 1.0));
-    let files = Arc::new(find::Files::parse(&index(n)).expect("fixture index"));
+    let fixture = tempfile::tempdir().expect("fixture directory");
+    let git = fixture.path().join(".git");
+    std::fs::create_dir(&git).expect("fixture git directory");
+    std::fs::write(git.join("index"), index(n)).expect("fixture index");
+    let repo = find::Repo::discover(fixture.path())
+        .expect("discover fixture")
+        .expect("fixture repository");
+    let files = Arc::new(repo.load().expect("load fixture index"));
+    assert_eq!(
+        files.iter().filter(|entry| !entry.is_dir).count(),
+        n,
+        "fixture index entries"
+    );
+    drop(fixture);
     let queries = [
         "module handler",
         "runtime f",
@@ -53,7 +65,7 @@ fn search(files: &find::Files, query: &str) -> usize {
     let mut scratch = find::Scratch::default();
     let limit = std::num::NonZeroUsize::new(20).expect("limit");
     files.search(query, limit, &mut scratch).fold(0, |n, hit| {
-        std::hint::black_box(hit.score);
+        std::hint::black_box(hit.entry.path);
         n + 1
     })
 }
