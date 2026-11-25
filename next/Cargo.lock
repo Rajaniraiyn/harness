@@ -577,6 +577,7 @@ dependencies = [
  "atomic-waker",
  "bytes",
  "dlopen2",
+ "futures",
  "futures-core",
  "h2",
  "h3",
