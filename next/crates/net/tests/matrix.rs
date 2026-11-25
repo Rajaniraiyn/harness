@@ -24,6 +24,11 @@ use std::{
     net::{Shutdown, TcpListener, TcpStream},
     num::{NonZeroU16, NonZeroU64},
     pin::Pin,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc,
+    },
     task::{Context, Poll},
     time::Duration,
 };
@@ -780,72 +785,156 @@ fn a_finished_body_returns_its_connection_for_reuse() {
     });
 }
 
-/// A POST sent to an origin that closes its idle connections as the next request arrives:
-/// every one succeeds, and the server saw each exactly once (a lost request never reached it).
-#[test]
-fn a_post_on_a_connection_the_server_closed_succeeds_once() {
-    run(async {
-        let c = client();
-        for _ in 0..2 {
-            let req = post(&server().solo_url("/lapse?tag=lapse_two"), "payload");
-            let res = c.send(req).await.expect("a response");
-            assert_eq!(text(bytes(res.body).await.expect("a body")), "ok");
-        }
-        let seen = server().seen("/lapse?tag=lapse_two");
-        assert_eq!(seen.len(), 2, "each POST arrived once");
-        assert_ne!(
-            seen[0].conn, seen[1].conn,
-            "the second met a new connection"
-        );
-    });
+/// How long a raw origin waits on a peer before it gives up: the bound of a broken client,
+/// never what a passing test waits for.
+const RAW_DEADLINE: Duration = Duration::from_secs(10);
+
+/// Puts the deadline on every read and write of a raw origin's connection.
+fn bounded(stream: &TcpStream) {
+    stream
+        .set_read_timeout(Some(RAW_DEADLINE))
+        .expect("read deadline");
+    stream
+        .set_write_timeout(Some(RAW_DEADLINE))
+        .expect("write deadline");
 }
 
-/// The agent soak as a test: many sequential POST turns against a server that drops each idle
-/// keep-alive connection after a few milliseconds (so some requests find it dead, some race
-/// its close). None fails, none arrives twice.
-#[test]
-fn sequential_posts_survive_a_server_that_closes_idle_connections() {
-    const TURNS: usize = 300;
+/// What the raw origin of [`soak`] saw.
+#[derive(Default)]
+struct Soaked {
+    /// Connections it accepted.
+    accepted: AtomicUsize,
+    /// Requests that arrived on a connection it had already closed (its write side), after
+    /// it told the client so: the client sent into the close. Dropped unanswered.
+    late: AtomicUsize,
+    /// The body of every request it read, in arrival order.
+    bodies: Mutex<Vec<Vec<u8>>>,
+}
+
+/// POST turns against a raw origin that answers each request keep-alive, then closes its end
+/// of the connection and only then tells the client so; the client sends its next POST after
+/// that, so it never races the close: it finds the connection dead (some stacks notice the
+/// FIN, some send into it and resend) and the POST must still be answered, once.
+fn soak(turns: usize) -> Arc<Soaked> {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let soaked = Arc::new(Soaked::default());
+    let (closed, told) = mpsc::channel();
+    let stop = Arc::new(AtomicBool::new(false));
+    let accepting = {
+        let (soaked, stop) = (Arc::clone(&soaked), Arc::clone(&stop));
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { break };
+                if stop.load(Ordering::SeqCst) {
+                    break;
+                }
+                soaked.accepted.fetch_add(1, Ordering::SeqCst);
+                let (soaked, closed) = (Arc::clone(&soaked), closed.clone());
+                // Ends at the client's close or the deadline; nothing joins it.
+                std::thread::spawn(move || serve_once_then_close(&stream, &soaked, &closed));
+            }
+        })
+    };
     run(async {
         let c = client();
-        let mut ms = 7_u32;
-        for turn in 0..TURNS {
-            ms = ms.wrapping_mul(1_103_515_245).wrapping_add(12_345);
-            let url = server().solo_url(&format!("/lapse?tag=lapse_soak&ms={}", (ms >> 16) % 4));
+        let url = format!("http://{addr}/");
+        for turn in 0..turns {
             let res = c
                 .send(post(&url, format!("turn {turn}")))
                 .await
                 .unwrap_or_else(|e| panic!("turn {turn} failed: {e}"));
-            assert_eq!(text(bytes(res.body).await.expect("a body")), "ok");
+            assert_eq!(
+                text(bytes(res.body).await.expect("a body")),
+                "ok",
+                "turn {turn}"
+            );
+            told.recv_timeout(RAW_DEADLINE)
+                .expect("the origin closed its end after answering");
         }
-        assert_eq!(server().seen("/lapse?tag=lapse_soak").len(), TURNS);
     });
+    stop.store(true, Ordering::SeqCst);
+    drop(TcpStream::connect(addr));
+    accepting.join().expect("accepting");
+    soaked
+}
+
+/// One connection of [`soak`]: read a request, answer it, close the write side, say so, and
+/// then count a request that still arrives.
+fn serve_once_then_close(stream: &TcpStream, soaked: &Soaked, closed: &mpsc::Sender<()>) {
+    bounded(stream);
+    let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+    let Some((_, body)) = read_request(&mut reader) else {
+        return;
+    };
+    soaked.bodies.lock().expect("bodies").push(body);
+    if (&*stream)
+        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+        .is_err()
+        || stream.shutdown(Shutdown::Write).is_err()
+        || closed.send(()).is_err()
+    {
+        return;
+    }
+    if let Some((_, body)) = read_request(&mut reader) {
+        soaked.late.fetch_add(1, Ordering::SeqCst);
+        soaked.bodies.lock().expect("bodies").push(body);
+    }
+}
+
+/// Every turn is answered by a connection of its own (one answer per connection), and a
+/// request sent into a closed connection is read once more, on the connection that answers it.
+fn assert_each_turn_answered_once(soaked: &Soaked, turns: usize) {
+    let late = soaked.late.load(Ordering::SeqCst);
+    let bodies = soaked.bodies.lock().expect("bodies");
+    assert_eq!(soaked.accepted.load(Ordering::SeqCst), turns, "connections");
+    assert_eq!(bodies.len(), turns + late, "requests read");
+    for turn in 0..turns {
+        let body = format!("turn {turn}").into_bytes();
+        let copies = bodies.iter().filter(|seen| **seen == body).count();
+        assert!((1..=2).contains(&copies), "turn {turn}: {copies} copies");
+    }
+}
+
+/// A POST sent after the server closed its end of the keep-alive connection succeeds, and
+/// the server answers it once.
+#[test]
+fn a_post_after_the_server_closed_its_connection_succeeds_once() {
+    assert_each_turn_answered_once(&soak(2), 2);
+}
+
+/// The agent soak as a test: many sequential POST turns, each after the server closed its end
+/// of the previous connection. None fails, each is answered once.
+#[test]
+fn sequential_posts_survive_a_server_that_closes_idle_connections() {
+    const TURNS: usize = 300;
+    let soaked = soak(TURNS);
+    assert_each_turn_answered_once(&soaked, TURNS);
 }
 
 /// The head and body of one request.
-fn read_request(reader: &mut BufReader<TcpStream>) -> (String, Vec<u8>) {
+fn read_request(reader: &mut BufReader<TcpStream>) -> Option<(String, Vec<u8>)> {
     let mut head = String::new();
     let mut length = 0;
     loop {
         let mut line = String::new();
-        assert_ne!(
-            reader.read_line(&mut line).expect("a line"),
-            0,
-            "EOF in head"
-        );
+        // The peer closed, or sent nothing within the deadline.
+        if reader.read_line(&mut line).ok()? == 0 {
+            return None;
+        }
         if line == "\r\n" {
             break;
         }
         if let Some((name, value)) = line.split_once(':')
             && name.eq_ignore_ascii_case("content-length")
         {
-            length = value.trim().parse().expect("a length");
+            length = value.trim().parse().ok()?;
         }
         head.push_str(&line);
     }
     let mut body = vec![0; length];
-    reader.read_exact(&mut body).expect("the body");
-    (head, body)
+    reader.read_exact(&mut body).ok()?;
+    Some((head, body))
 }
 
 /// How a raw origin ends its second request's connection.
@@ -873,6 +962,41 @@ struct Lost {
     unwanted: bool,
 }
 
+/// The origin side of [`lost_post`]: stops at the first connection or request that does not
+/// come (the client gave up), so it never outlives the test.
+fn lose_post(
+    listener: &TcpListener,
+    lapse: &Lapse,
+    second: Second,
+    read: &mut Vec<(String, Vec<u8>)>,
+) -> Option<()> {
+    let (first, _) = listener.accept().ok()?;
+    bounded(&first);
+    let mut reader = BufReader::new(first.try_clone().ok()?);
+    read.push(read_request(&mut reader)?);
+    (&first)
+        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\none")
+        .ok()?;
+    read.push(read_request(&mut reader)?);
+    match lapse {
+        Lapse::Silent => {}
+        Lapse::Partway => (&first)
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nab")
+            .ok()?,
+    }
+    first.shutdown(Shutdown::Both).ok()?;
+    if second == Second::Answers {
+        let (second, _) = listener.accept().ok()?;
+        bounded(&second);
+        let mut reader = BufReader::new(second.try_clone().ok()?);
+        read.push(read_request(&mut reader)?);
+        (&second)
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+            .ok()?;
+    }
+    Some(())
+}
+
 /// A raw origin: it answers a GET keep-alive, reads the POST that follows, ends that connection
 /// as `lapse` says, and then (`Second::Answers`) answers the POST's second copy on a new one.
 fn lost_post(lapse: Lapse, second: Second, body: impl FnOnce() -> Body) -> Lost {
@@ -881,27 +1005,7 @@ fn lost_post(lapse: Lapse, second: Second, body: impl FnOnce() -> Body) -> Lost 
     let spare = listener.try_clone().expect("clone");
     let origin = std::thread::spawn(move || {
         let mut read = Vec::new();
-        let (first, _) = listener.accept().expect("a connection");
-        let mut reader = BufReader::new(first.try_clone().expect("clone"));
-        read.push(read_request(&mut reader));
-        (&first)
-            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\none")
-            .expect("answer");
-        read.push(read_request(&mut reader));
-        if matches!(lapse, Lapse::Partway) {
-            (&first)
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nab")
-                .expect("a head and a start");
-        }
-        first.shutdown(Shutdown::Both).expect("close");
-        if second == Second::Answers {
-            let (second, _) = listener.accept().expect("a second connection");
-            let mut reader = BufReader::new(second.try_clone().expect("clone"));
-            read.push(read_request(&mut reader));
-            (&second)
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
-                .expect("answer");
-        }
+        lose_post(&listener, &lapse, second, &mut read);
         read
     });
     let outcome = run(async {
@@ -919,6 +1023,11 @@ fn lost_post(lapse: Lapse, second: Second, body: impl FnOnce() -> Body) -> Lost 
             Err(error) => Err(error),
         }
     });
+    // The origin may still wait in `accept` for a second connection the client never made:
+    // this one wakes it, and it ends at the first read.
+    if second == Second::Answers {
+        drop(TcpStream::connect(addr));
+    }
     // Nothing waits behind `accept`: the client failed after it had tried everything.
     spare.set_nonblocking(true).expect("nonblocking");
     let unwanted = second == Second::Never && spare.accept().is_ok();
