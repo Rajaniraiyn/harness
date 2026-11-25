@@ -66,6 +66,7 @@ impl std::fmt::Debug for Session {
 #[derive(Debug, Default)]
 struct Mailbox {
     timer: Option<Timer>,
+    armed_at: Option<Instant>,
     state: Option<Driver>,
     commands: VecDeque<Command>,
     notified: bool,
@@ -253,6 +254,11 @@ impl Session {
     }
 
     fn on_timer(self: &Arc<Self>) {
+        let mut mailbox = lock(&self.mailbox);
+        if mailbox.armed_at.is_some_and(|at| at <= Instant::now()) {
+            mailbox.armed_at = None;
+        }
+        drop(mailbox);
         self.drive();
     }
 
@@ -269,10 +275,8 @@ impl Session {
             mailbox.cancelling = Some(Arc::clone(self));
         }
         mailbox.commands.push_back(command);
-        if mailbox.state.is_some()
-            && let Some(timer) = &mailbox.timer
-        {
-            timer.set(Instant::now());
+        if mailbox.state.is_some() {
+            mailbox.arm(Some(Instant::now()));
         }
         Ok(())
     }
@@ -439,12 +443,20 @@ impl Drop for StopUpload<'_> {
 }
 
 impl Mailbox {
-    fn arm(&self, at: Option<Instant>) {
+    fn arm(&mut self, at: Option<Instant>) {
         if let Some(timer) = &self.timer {
-            if let Some(at) = at {
-                timer.set(at);
-            } else {
-                timer.cancel();
+            match (self.armed_at, at) {
+                (armed, Some(at)) if armed.is_none_or(|armed| at < armed) => {
+                    self.armed_at = Some(at);
+                    timer.set(at);
+                }
+                (Some(_), None) => {
+                    self.armed_at = None;
+                    timer.cancel();
+                }
+                // An earlier callback rechecks the live QUIC deadlines. Let it
+                // fire instead of reprogramming the OS timer on every receive.
+                _ => {}
             }
         }
     }
@@ -573,6 +585,10 @@ impl Driver {
                 return Ok(());
             };
             self.recv = None;
+            // Keep a receive posted while decrypting and delivering this batch.
+            if !self.conn.is_closing() {
+                self.arm_recv()?;
+            }
             match result {
                 Ok(Done::Datagram {
                     data,
@@ -596,14 +612,18 @@ impl Driver {
                 Err(error) => return Err(os_error(Kind::Io, "QUIC receive", &error)),
                 Ok(_) => return Err(Error::new(Kind::Io, "QUIC receive completion")),
             }
+        } else if !self.conn.is_closing() {
+            self.arm_recv()?;
         }
-        if !self.conn.is_closing() {
-            self.recv = Some(
-                self.udp
-                    .recv(&self.wake)
-                    .map_err(|e| os_error(Kind::Io, "QUIC receive", &e))?,
-            );
-        }
+        Ok(())
+    }
+
+    fn arm_recv(&mut self) -> Result<(), Error> {
+        let recv = self
+            .udp
+            .recv(&self.wake)
+            .map_err(|e| os_error(Kind::Io, "QUIC receive", &e))?;
+        self.recv = Some(recv);
         Ok(())
     }
 
