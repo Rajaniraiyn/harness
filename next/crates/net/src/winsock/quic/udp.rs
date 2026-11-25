@@ -44,28 +44,36 @@ impl Udp {
     }
 
     /// Sends a run of equal-sized datagrams with an optional shorter last datagram.
-    /// QUIC loss recovery handles a full socket buffer or a datagram over the MTU.
-    pub(super) fn send(&mut self, data: &[u8], segment: usize) -> io::Result<()> {
-        if data.len() > segment && self.offload {
-            match self.link.send_quic(data, segment) {
-                Err(err)
-                    if matches!(err.raw_os_error(), Some(ws::WSAEINVAL | ws::WSAEOPNOTSUPP)) =>
-                {
-                    self.offload = false;
-                }
-                result => return result.or_else(drop_lost),
-            }
-        }
-        for packet in data.chunks(segment) {
-            if let Err(err) = self.link.send_quic(packet, segment) {
-                if err.kind() == io::ErrorKind::WouldBlock {
-                    break;
-                }
-                drop_lost(err)?;
-            }
-        }
-        Ok(())
+    /// Returns the length consumed before socket buffer pressure blocked the send.
+    pub(super) fn send(&mut self, data: &[u8], segment: usize) -> io::Result<usize> {
+        send_run(&mut self.offload, data, segment, |data| {
+            self.link.send_quic(data, segment)
+        })
     }
+}
+
+fn send_run(
+    offload: &mut bool,
+    data: &[u8],
+    segment: usize,
+    mut send: impl FnMut(&[u8]) -> io::Result<()>,
+) -> io::Result<usize> {
+    if data.len() > segment && *offload {
+        match send(data) {
+            Err(err) if matches!(err.raw_os_error(), Some(ws::WSAEINVAL | ws::WSAEOPNOTSUPP)) => {
+                *offload = false;
+            }
+            result => return Ok(if sent(result)? { data.len() } else { 0 }),
+        }
+    }
+    let mut consumed = 0;
+    for packet in data.chunks(segment) {
+        if !sent(send(packet))? {
+            break;
+        }
+        consumed += packet.len();
+    }
+    Ok(consumed)
 }
 
 pub(super) fn lost(err: &io::Error) -> bool {
@@ -75,11 +83,18 @@ pub(super) fn lost(err: &io::Error) -> bool {
     )
 }
 
-fn drop_lost(err: io::Error) -> io::Result<()> {
-    if lost(&err) || err.kind() == io::ErrorKind::WouldBlock {
-        Ok(())
-    } else {
+fn sent(result: io::Result<()>) -> io::Result<bool> {
+    match result {
+        Ok(()) => Ok(true),
+        // Datagram loss (including an MTU rejection) still goes through QUIC recovery.
+        Err(err) if lost(&err) => Ok(true),
         Err(err)
+            if err.kind() == io::ErrorKind::WouldBlock
+                || err.raw_os_error() == Some(ws::WSAENOBUFS) =>
+        {
+            Ok(false)
+        }
+        Err(err) => Err(err),
     }
 }
 
@@ -119,13 +134,47 @@ mod tests {
         peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         let mut udp = Udp::connect(peer.local_addr().unwrap(), rt::Qos::Default).unwrap();
         let data = [3; 1900];
-        udp.send(&data, 1200).unwrap();
+        assert_eq!(udp.send(&data, 1200).unwrap(), data.len());
 
         let mut packet = [0; 1900];
         assert_eq!(peer.recv(&mut packet).unwrap(), 1200);
         assert_eq!(&packet[..1200], &data[..1200]);
         assert_eq!(peer.recv(&mut packet).unwrap(), 700);
         assert_eq!(&packet[..700], &data[1200..]);
+    }
+
+    #[test]
+    fn buffer_pressure_preserves_the_unsent_datagrams() {
+        let data = b"aabbc";
+        for error in [ws::WSAEWOULDBLOCK, ws::WSAENOBUFS] {
+            let mut sends = 0;
+            let consumed = send_run(&mut true, data, 2, |datagrams| {
+                sends += 1;
+                assert_eq!(datagrams, data);
+                Err(io::Error::from_raw_os_error(error))
+            })
+            .unwrap();
+            assert_eq!((consumed, sends), (0, 1));
+
+            let mut attempted = Vec::new();
+            let consumed = send_run(&mut false, data, 2, |packet| {
+                attempted.push(packet.to_vec());
+                if packet == b"bb" {
+                    Err(io::Error::from_raw_os_error(error))
+                } else {
+                    Ok(())
+                }
+            })
+            .unwrap();
+            assert_eq!(consumed, 2);
+            assert_eq!(attempted, [b"aa", b"bb"]);
+        }
+        assert!(
+            send_run(&mut false, data, 2, |_| {
+                Err(io::Error::from_raw_os_error(ws::WSAENOTSOCK))
+            })
+            .is_err()
+        );
     }
 
     #[test]
