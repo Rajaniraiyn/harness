@@ -17,14 +17,17 @@ pure (no OS, no clock, #![forbid(unsafe_code)], root clippy.toml guard rails)
   sse ─── bytes → events                                            (dep: memchr)
   llm ─── universal messages ⇄ each provider's protocol            (dep: json, sse)
   agent ─ conversation, retries, tools; `Turn` drives it on a `Host`  (dep: llm)
-  os ──── capability traits: Terminal, Fs, Env, Size, TermEvent    (dep: vt)
+  os ──── capability traits: Terminal, Fs, Env, Conn, Listener     (dep: vt)
+  proto ─ front end ⇄ hub: `Ask`, `Tell`, `Event`, `Link`          (dep: json, os)
 async glue (no OS calls of its own; time and tasks via rt)
-  app ─── REPL session, mentions, slash commands, how turns look   (dep: all pure, os, rt, net)
+  hub ─── sessions, models, tools, for any number of front ends    (dep: agent, proto, net, rt)
+  app ─── the terminal front end: prompt, pickers, commands        (dep: proto, find, edit, paint, vt, rt)
 OS shell (may use unsafe + OS APIs; own clippy.toml)
   rt ──── runtime on the OS scheduler + `sim` feature backend      (dep: qos)
   qos ─── per-thread scheduling intent
   net ─── HTTP/WS client on OS stacks + pluggable Transport    (dep: rt, qos)
   term ── os::Terminal on termios / Windows console                (dep: rt, vt, os, ansi)
+  ipc ─── the hub's socket and lock; starting this program as one  (dep: rt, os)
   sim ─── deterministic world + `dst` seed runner                  (dep: everything)
 bin
   harness (src/) ─ environment → Config, the shell tool, real capabilities
@@ -199,13 +202,41 @@ ranking (mask prefilter, greedy, fzf-v2 DP rescoring of the best `limit × 8`),
 same bonuses and tie-breaks. Pure: discovery takes the start path and an
 `&dyn os::Fs`-like closure set or the bytes it needs, so it runs under sim.
 
+## proto
+
+One JSON object a line, both ways, over any `os::Conn`. A front end opens a
+session (`Ask::Open`: version, directory, environment) or attaches to one, and
+asks; the hub tells. `Link` buffers both directions; `pipe()` is a connection
+inside the process. `VERSION` counts every change of the format.
+
+## hub
+
+`Hub::new(client, background, prepare)`; `prepare` makes a session's model
+configuration and tools from what its front end said of its place. `attach`
+serves one connection, `serve` a listener until nobody has been connected and
+nothing has run for `IDLE` (10 s). The log joins pieces of text and keeps the
+last 4 MB.
+
+* Closing a connection only stops watching. `Ask::Quit` ends the session,
+  unless others watch it.
+* A session nobody watches goes on, if the hub is one that stays
+  (`background`); one in the front end's own process ends with it.
+* Sessions share the HTTP client, nothing else.
+
+## ipc
+
+`connect(dir, version, argument)` finds the hub or starts one, `inherit()` is
+the hub's side. The directory must be the user's alone (0700), or it is
+refused: keys go through the socket.
+
 ## app
 
-The REPL: reads `os::Terminal` events, decodes with `vt`, edits with `edit`,
+The front end: reads `os::Terminal` events, decodes with `vt`, edits with `edit`,
 paints with `paint`; mentions via `find` (index loaded through `os::Fs`),
-`/` commands menu, agent turns on `net` (`Chat`, an `agent::Host`), shown by
-`Transcript` (pure) and printed above the prompt. Non-interactive: plain lines
-in, plain replies out.
+`/` commands menu; what the hub tells is shown by `Transcript` (pure) and
+printed above the prompt. A `Question` (`/model`, `/effort`, `/resume`, leaving
+during a reply) takes the prompt's place: it is data, choices that each run a
+command line. Non-interactive: plain lines in, plain replies out.
 
 Entry point (stable contract for the binary and the simulator):
 
@@ -214,16 +245,10 @@ pub struct Caps {
     pub term: Box<dyn os::Terminal>,
     pub fs: std::sync::Arc<dyn os::Fs>,
     pub env: os::Env,
-    pub net: net::Client,          // the simulator passes a Client built with a SimTransport
-    pub tools: Vec<Box<dyn agent::Tool>>,   // what the model may use
+    pub hub: Box<dyn os::Conn>,    // a socket, or one end of `proto::pipe`
+    pub open: proto::Open,         // the place the session is to run in
 }
-pub struct Config {
-    pub providers: Vec<Arc<llm::Provider>>,  // the first is preferred
-    pub model: Option<String>,               // `id` or `provider/id`
-    pub system: String,
-    pub first_message: Option<String>,
-}
-pub async fn run(caps: Caps, config: Config) -> std::io::Result<i32>;   // exit status
+pub async fn run(caps: Caps, first: Option<String>) -> std::io::Result<i32>;   // exit status
 ```
 
 * Runs entirely on `rt` (time via `rt::now`/`rt::sleep`, tasks via `rt::spawn`),
@@ -232,10 +257,11 @@ pub async fn run(caps: Caps, config: Config) -> std::io::Result<i32>;   // exit 
   `Editor::check()` and `Painter::check()` (invariant oracles).
 * Tools may run at once; they are shown one after the other, cut to their
   first ten lines and their last (one line left out is shown instead). The model gets what the tool returns.
-* Esc / Ctrl+C during a turn cancels it: the body is dropped (→ transport
+* Esc / Ctrl+C during a turn has the hub cancel it: the body is dropped (→ transport
   cancel), so are the tools, and the log keeps what was said.
 * One command table for the terminal and for pipes: `/help`, `/clear`,
-  `/model [id]`, `/effort [level|default]`, `/exit` (menu at line start).
+  `/model [id]`, `/effort [level|default]`, `/resume [number]`,
+  `/exit [stop|background]` (menu at line start).
   A level is offered if `llm::Protocol::efforts` lists it for the model; a new
   one mid-conversation costs one rebuild of the provider's prompt cache.
 

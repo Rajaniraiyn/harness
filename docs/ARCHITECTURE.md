@@ -50,7 +50,9 @@ structure below is what changes.
      └ json     event → typed value                        code written by the derives
         └ llm   value → delta + universal reply            one `Protocol` per provider
            └ agent   replies, retries, tool calls → next request     no I/O, no clock
-              └ app      events → lines, input → prompts
+              └ hub      sessions, each one ordered log of events
+                 ⇅ proto     one JSON object a line, any byte stream
+                 app      events → lines, input → requests
                  └ src/      environment, shell tool, wiring
 ```
 
@@ -63,15 +65,38 @@ WebAssembly to keep it so.
 |---|---|---|
 | a provider with a known protocol | a `llm::Provider` value (URL, key) | |
 | a protocol | an `llm::Protocol` | the format keeps what it does not know as raw blocks |
-| a tool, an MCP server, a subagent | an `agent::Tool` in `Caps::tools` | it reports output while it runs |
+| a tool, an MCP server, a subagent | an `agent::Tool` in `hub::Setup::tools` | it reports output while it runs |
 | a `/` command | a row in `app::command::COMMANDS` and its arm in `run` | menu, help and pipes read the table |
 | what a model can be asked for, by name | `llm::Protocol::efforts` | `/effort` offers it |
-| another front end | a loop over `agent::Turn::next` | |
+| a question in place of the input line | an `app::picker::Question`: choices, each a command line | keys, search, painting |
+| another front end (a GUI, an editor) | a program that speaks `proto` to the hub | sessions are shared with the terminals |
+| a program with the core inside | `hub::Hub` with your own `Prepare`, `attach`ed over `proto::pipe` | |
+| another way to reach the hub | an `os::Conn` (and, over a network, who may connect) | |
+| a loop of your own, without sessions | `agent::Turn::next` | |
 | another runtime or HTTP client | an `agent::Host` | |
 
-Instructions from the project, compaction and sessions fit between `agent` and
-`app`: the log (`Agent::log`) is the whole truth, and requests are built from
-it each time.
+Instructions from the project, compaction and saved sessions fit between
+`agent` and `hub`: the log (`Agent::log`) is the whole truth, and requests are
+built from it each time.
+
+**One hub, many front ends.** A session is a task that owns the conversation
+and one ordered log of what happened (`proto::Event`). Whoever attaches gets
+the log from its start and then what follows, so all front ends of a session
+show the same without syncing anything: input goes to the hub and comes back
+as an event. A front end that does not keep up holds the turn back after 1 MB,
+as its terminal would.
+
+**The program is its own daemon.** There is nothing to install and no second
+binary. Who finds no hub binds the socket, starts this program again with the
+listening socket as its input, and connects; the connection waits in the
+socket until the hub accepts it, so nobody polls or tries again. A lock file
+settles who starts it, and lets a hub that leaves be sure that nobody is on
+the way. The hub is a session of its own (`setsid`), holds no file or
+directory of whoever started it, and leaves by itself. The version of `proto`
+is in the socket's name, so an updated program starts its own hub next to the
+old one. What this costs: a crash of the hub ends every session in it, and
+the HTTP stack's own variables (proxies, certificates) are those of the
+terminal that started it.
 
 **Lossless.** `llm::Message` keeps everything a provider sent, signatures and
 unknown blocks included. Sent back to the same provider and model it is the
@@ -122,6 +147,8 @@ What sits at which layer:
 | `altsvc` | parse/serialize round-trip, merge commutative | ✓ | ✓ | |
 | `rt` | task state word; lane consumer counts (inductive: any number of consumers); alarm window and leeway; batch share | | loom, exhaustive lane model | the one place with real concurrency |
 | `net` types | status codes, URL authority, id table | ✓ | | `http` crate as oracle |
+| `proto` | lines cut anywhere, nothing lost | ✓ both ways | ✓ | |
+| `hub`, `ipc` | — | | ✓ many front ends that come, go, stall and lag | the lock between two hubs: a test with threads |
 | `net` backends | — | | sim via the same `Transport` trait | FFI: reviewed, smoke-tested on each OS |
 
 ## 3. Determinism contract
@@ -156,5 +183,10 @@ What sits at which layer:
   `cargo build --release` works on stable, without std and the profile.
 * The binary links only what it uses (features such as `net/ws`), and starts
   without the OS HTTP stack: that loads when the user begins to type.
+* Ten open terminals take 4.3 MB together, the hub included (15.6 MB when each
+  had a core of its own), and nothing wakes up while they are idle.
+* Files are read, not mapped. For `.git/index`, the largest one, reading is 5%
+  of the work and mapping it saved nothing up to 10 000 files and 5% at
+  100 000, while a file cut short under a mapping kills the process.
 * One set of derives of our own (`json-derive`, on `syn`): build time only,
   and what it writes is what one would write by hand.

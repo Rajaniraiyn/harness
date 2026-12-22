@@ -30,9 +30,10 @@ There are no flags to learn; the environment says the rest (`harness --help`):
 | `ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL` | another server speaking the same protocol; it may need no key |
 | `HARNESS_MODEL` | the model to start with, `id` or `provider/id`; `/model` lists and switches, mid-conversation too |
 
-In the conversation, `/help` lists the commands: `/model [id]`, `/effort
-[level]` (how hard the model thinks; `default` leaves it to the provider),
-`/clear`, `/exit`. They work through a pipe too:
+In the conversation, `/help` lists the commands: `/model`, `/effort` (how hard
+the model thinks) and `/resume` show what there is to pick from in place of
+the input line, or take the answer at once (`/model opus`, `/effort high`,
+`/resume 2`); `/clear`, `/exit`. They work through a pipe too:
 
 ```sh
 printf '/effort high\nfind the bug in src/shell.rs' | harness
@@ -43,6 +44,24 @@ replies on this machine: ask it to "summarize this repo", or "what is the
 meaning of life".
 
 The agent runs shell commands without asking and without a sandbox.
+
+### Many terminals, one core
+
+The first terminal starts the program once more in the background, as the hub;
+every terminal of yours is a front end of it, over a private Unix socket. The
+conversations, connections and tools are the hub's, each in the directory and
+with the environment of the terminal it was opened from. So another terminal
+costs little, and
+
+* `/resume` lists the other sessions, those of this directory first. Several
+  terminals can be on the same one: each shows all of it and can speak.
+* Leaving while a reply is under way asks whether it goes on in the background
+  or stops (`/exit background`, `/exit stop`).
+* The hub leaves 10 seconds after the last terminal, once nothing runs.
+  Sessions are not saved: what nobody came back for by then is gone.
+
+Through a pipe, and on Windows for now, the same hub runs inside the process
+and shares nothing.
 
 ## Layout
 
@@ -59,12 +78,15 @@ The agent runs shell commands without asking and without a sandbox.
 | `sse` | pure | server-sent events from bytes cut anywhere |
 | `llm` | pure | the message format, and each provider's protocol to and from it |
 | `agent` | pure | the loop: conversation, retries, tools; a driver over any runtime |
-| `os` | pure | capability traits: `Terminal`, `Fs`, `Env` |
-| `app` | async glue | REPL session, mentions, commands, how a turn looks |
+| `os` | pure | capability traits: `Terminal`, `Fs`, `Env`, `Conn`, `Listener` |
+| `proto` | pure | what front ends and the hub say to each other, over any byte stream |
+| `hub` | async glue | the shared core: sessions, models, tools, for any number of front ends |
+| `app` | async glue | the terminal front end: prompt, pickers, mentions, commands, how a turn looks |
 | `rt` | OS shell | async runtime on Windows Thread Pool / GCD / epoll, plus a deterministic `sim` backend |
 | `qos` | OS shell | per-thread scheduling intent |
 | `net` | OS shell | HTTP and WebSocket on WinHTTP / NSURLSession / libcurl, pluggable transport |
 | `term` | OS shell | termios / Windows console |
+| `ipc` | OS shell | the hub's private socket, and starting the hub |
 | `sim` | test | deterministic world, fault injection, `dst` seed runner |
 | `src/` | binary | environment → `Config`, the shell tool, wiring |
 

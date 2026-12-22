@@ -105,7 +105,7 @@ from tests/sim, so it costs nothing in the release binary.
 
 `clippy.toml` (root) denies clocks, threads, filesystem, environment, process,
 stdio, sockets and `HashMap`/`HashSet` in the pure crates. OS-shell crates
-(`rt`, `qos`, `net`, `term`, `sim`) have their own `clippy.toml`. If a pure
+(`rt`, `qos`, `net`, `term`, `ipc`, `sim`) have their own `clippy.toml`. If a pure
 crate needs one of these, it takes it as an argument instead.
 
 ## 4. Unsafe
