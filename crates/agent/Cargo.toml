@@ -1,0 +1,18 @@
+[package]
+name = "agent"
+description = "The agent loop: a pure state machine, and a driver any async runtime can poll (no_std, no I/O of its own)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+llm = { workspace = true }
+
+[dev-dependencies]
+bolero = { workspace = true }
+json = { workspace = true }

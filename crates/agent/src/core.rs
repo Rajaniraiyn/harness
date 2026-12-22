@@ -1,0 +1,347 @@
+use alloc::borrow::ToOwned as _;
+use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::time::Duration;
+
+use llm::{
+    Call, Delta, Error, Message, Part, Prompt, Provider, Reply, Request, Stop, Stream, Tool,
+    ToolResult,
+};
+
+/// How often a request is sent again after a passing failure.
+pub const MAX_RETRIES: u32 = 4;
+/// The longest a server may make us wait.
+const MAX_WAIT: Duration = Duration::from_secs(60);
+/// Output tokens to ask for where the model's own limit is not lower.
+const MAX_OUTPUT: u64 = 64_000;
+/// What the model reads about a tool call the user stopped.
+pub const CANCELLED: &str = "The user cancelled this.";
+
+/// Which model answers, and where.
+#[derive(Clone, Debug)]
+pub struct Model {
+    /// The server.
+    pub provider: Arc<Provider>,
+    /// The model's id there.
+    pub id: String,
+    /// The most tokens it generates, if known.
+    pub max_output: Option<u64>,
+}
+
+/// What stays the same for a whole conversation (changing it would void
+/// the provider's cache and, for some models, their earlier thinking).
+#[derive(Clone, Debug, Default)]
+pub struct Config {
+    /// Instructions ahead of the conversation.
+    pub system: String,
+    /// Tools on offer.
+    pub tools: Vec<Tool>,
+    /// How hard to think; the model's default if `None`.
+    pub effort: Option<String>,
+}
+
+/// What to do next.
+#[derive(Debug)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "whoever drives the loop must handle every step"
+)]
+pub enum Step {
+    /// Send this; report with [`Agent::bytes`] and [`Agent::ended`].
+    Send(Request),
+    /// The request failed but may work later: wait, then [`Agent::retry`].
+    Wait(Duration, Error),
+    /// Run the [`Agent::pending`] calls, at once if possible; report each
+    /// with [`Agent::result`].
+    Run,
+    /// The turn is over.
+    Done(Outcome),
+}
+
+/// How a turn ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Outcome {
+    /// The model had its say.
+    Finished,
+    /// It ran into its output limit.
+    Length,
+    /// It, or the provider, declined; why, if known.
+    Refused(String),
+    /// It stopped for another reason.
+    Stopped(String),
+    /// The request failed for good.
+    Failed(Error),
+}
+
+#[derive(Debug)]
+#[expect(clippy::large_enum_variant, reason = "there is one per conversation")]
+enum State {
+    Idle,
+    /// A request is out; `retries` came before it.
+    Calling {
+        stream: Stream,
+        retries: u32,
+    },
+    /// Until [`Agent::retry`].
+    Waiting {
+        retries: u32,
+    },
+    /// The last reply's calls run; one slot for each.
+    Running(Vec<Option<ToolResult>>),
+}
+
+/// A conversation and where it stands. See the crate docs.
+#[derive(Debug)]
+pub struct Agent {
+    config: Config,
+    model: Model,
+    log: Vec<Message>,
+    state: State,
+}
+
+impl Agent {
+    /// A new conversation.
+    pub fn new(model: Model, config: Config) -> Self {
+        Self {
+            config,
+            model,
+            log: Vec::new(),
+            state: State::Idle,
+        }
+    }
+
+    /// Everything said so far.
+    pub fn log(&self) -> &[Message] {
+        &self.log
+    }
+
+    /// The model that answers next.
+    pub fn model(&self) -> &Model {
+        &self.model
+    }
+
+    /// Let another model answer from the next request on; it reads the same
+    /// conversation, whoever its provider is.
+    pub fn set_model(&mut self, model: Model) {
+        self.model = model;
+    }
+
+    /// Whether a turn is under way.
+    pub fn is_busy(&self) -> bool {
+        !matches!(self.state, State::Idle)
+    }
+
+    /// Start over with an empty conversation (ending the turn, if any).
+    pub fn clear(&mut self) {
+        self.log = Vec::new();
+        self.state = State::Idle;
+    }
+
+    /// Say something: the turn begins. A turn still under way is cancelled.
+    pub fn prompt(&mut self, content: Vec<Part>) -> Step {
+        self.cancel();
+        self.log.push(Message::User(content));
+        self.send(0)
+    }
+
+    /// Body bytes of the response arrived, cut anywhere; `show` sees what
+    /// they add. A returned step replaces the request.
+    pub fn bytes(&mut self, bytes: &[u8], show: &mut dyn FnMut(Delta<'_>)) -> Option<Step> {
+        let State::Calling { stream, .. } = &mut self.state else {
+            return None;
+        };
+        match stream.push(bytes, show) {
+            Err(e) => Some(self.ended(Some(e))),
+            Ok(()) if stream.is_done() => Some(self.ended(None)),
+            Ok(()) => None,
+        }
+    }
+
+    /// The response is over, or failed with `error` at any point: no
+    /// connection, a status other than 2xx ([`Error::status`]), a cut body.
+    pub fn ended(&mut self, error: Option<Error>) -> Step {
+        let state = core::mem::replace(&mut self.state, State::Idle);
+        let State::Calling { stream, retries } = state else {
+            self.state = state;
+            return Step::Done(Outcome::Stopped("out of turn".to_owned()));
+        };
+        let error = error.or_else(|| stream.end().err());
+        let reply = stream.into_reply();
+        let Some(error) = error else {
+            return self.replied(reply);
+        };
+        // Once something was said, asking again would say it twice.
+        let silent = reply.content.is_empty();
+        if silent && error.transient && retries < MAX_RETRIES {
+            let wait = error
+                .retry_after
+                .unwrap_or(Duration::from_millis(500 << retries));
+            self.state = State::Waiting { retries };
+            return Step::Wait(wait.min(MAX_WAIT), error);
+        }
+        if !silent {
+            // Whatever it was about to do, it did not get to say so.
+            self.log.push(Message::Assistant(Reply {
+                stop: Stop::Unfinished,
+                ..reply
+            }));
+        }
+        Step::Done(Outcome::Failed(error))
+    }
+
+    /// The wait is over.
+    pub fn retry(&mut self) -> Step {
+        match self.state {
+            State::Waiting { retries } => self.send(retries + 1),
+            _ => Step::Done(Outcome::Stopped("out of turn".to_owned())),
+        }
+    }
+
+    /// The calls whose results are still missing, each with its number. Their
+    /// inputs are JSON objects.
+    pub fn pending(&self) -> impl Iterator<Item = (usize, Call<'_>)> {
+        let slots = match &self.state {
+            State::Running(slots) => &slots[..],
+            _ => &[],
+        };
+        let calls = match self.log.last() {
+            Some(Message::Assistant(reply)) => Some(reply.calls()),
+            _ => None,
+        };
+        calls
+            .into_iter()
+            .flatten()
+            .zip(slots)
+            .enumerate()
+            .filter(|(_, (_, slot))| slot.is_none())
+            .map(|(nth, (call, _))| {
+                // Checked when the reply came.
+                let input = call.object().unwrap_or("{}");
+                (nth, Call { input, ..call })
+            })
+    }
+
+    /// Call `nth` is done. The step comes with the last result. (A result
+    /// nobody waits for is ignored.)
+    pub fn result(&mut self, nth: usize, result: ToolResult) -> Option<Step> {
+        let State::Running(slots) = &mut self.state else {
+            return None;
+        };
+        let slot = slots.get_mut(nth).filter(|s| s.is_none())?;
+        *slot = Some(result);
+        self.answered()
+    }
+
+    /// Stop the turn. What was said stays in the log; calls without a result
+    /// get one saying so.
+    pub fn cancel(&mut self) {
+        match core::mem::replace(&mut self.state, State::Idle) {
+            State::Idle | State::Waiting { .. } => {}
+            State::Calling { stream, .. } => {
+                let reply = stream.into_reply();
+                if !reply.content.is_empty() {
+                    self.log.push(Message::Assistant(Reply {
+                        stop: Stop::Unfinished,
+                        ..reply
+                    }));
+                }
+            }
+            State::Running(slots) => {
+                let results = slots
+                    .into_iter()
+                    .map(|s| s.unwrap_or_else(|| ToolResult::error(CANCELLED)))
+                    .collect();
+                self.log.push(Message::Tools(results));
+            }
+        }
+    }
+
+    fn send(&mut self, retries: u32) -> Step {
+        let provider = &self.model.provider;
+        let request = provider.request(&Prompt {
+            model: &self.model.id,
+            system: &self.config.system,
+            tools: &self.config.tools,
+            messages: &self.log,
+            max_output: self
+                .model
+                .max_output
+                .map_or(MAX_OUTPUT, |n| n.min(MAX_OUTPUT)),
+            effort: self.config.effort.as_deref(),
+        });
+        self.state = State::Calling {
+            stream: provider.stream(),
+            retries,
+        };
+        Step::Send(request)
+    }
+
+    /// A complete reply: run its tools, or hand the word back.
+    fn replied(&mut self, reply: Reply) -> Step {
+        let outcome = match &reply.stop {
+            Stop::Length => Outcome::Length,
+            Stop::Refused(why) => Outcome::Refused(why.clone()),
+            Stop::Other(why) => Outcome::Stopped(why.clone()),
+            _ => Outcome::Finished,
+        };
+        // Calls that cannot be run are answered here.
+        let slots: Vec<_> = reply
+            .calls()
+            .map(|call| {
+                if !self.config.tools.iter().any(|t| t.name == call.name) {
+                    let why = alloc::format!("There is no tool named {:?}.", call.name);
+                    return Some(ToolResult::error(why));
+                }
+                call.object()
+                    .is_none()
+                    .then(|| ToolResult::error("INVALID_JSON: the input is not a JSON object."))
+            })
+            .collect();
+        self.log.push(Message::Assistant(reply));
+        if slots.is_empty() {
+            return Step::Done(outcome);
+        }
+        self.state = State::Running(slots);
+        self.answered().unwrap_or(Step::Run)
+    }
+
+    /// Ask again once every call has its result.
+    fn answered(&mut self) -> Option<Step> {
+        let State::Running(slots) = &mut self.state else {
+            return None;
+        };
+        if slots.iter().any(Option::is_none) {
+            return None;
+        }
+        let results = slots.drain(..).flatten().collect();
+        self.log.push(Message::Tools(results));
+        Some(self.send(0))
+    }
+
+    /// Assert that the conversation is one a provider takes: each reply with
+    /// calls is followed by as many results, and results come nowhere else.
+    ///
+    /// # Panics
+    /// It is not.
+    pub fn check(&self) {
+        for (at, m) in self.log.iter().enumerate() {
+            let next = self.log.get(at + 1);
+            let answers = match next {
+                Some(Message::Tools(r)) => r.len(),
+                _ => 0,
+            };
+            let calls = match m {
+                Message::Assistant(reply) => reply.calls().count(),
+                _ => 0,
+            };
+            let running = match &self.state {
+                State::Running(slots) if next.is_none() => slots.len(),
+                _ => 0,
+            };
+            assert_eq!(calls, answers + running, "calls and results at {at}");
+        }
+        assert!(!matches!(self.log.first(), Some(Message::Tools(_))));
+    }
+}
