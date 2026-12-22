@@ -12,13 +12,13 @@ structure below is what changes.
 
 ```
             ┌──────────────────────────── pure, deterministic ───────────────────────────┐
- bytes ───► │ vt::Decoder ─► edit::Editor ─► app::State ─► paint::Frame ─► bytes          │ ───► terminal
+ bytes ───► │ vt::Decoder ─► edit::Editor ─► app::Session ─► paint::Painter ─► bytes      │ ───► terminal
  index ───► │ find::Index ─► find::rank                                                    │
  body  ───► │ sse::Parser ─► llm::Stream ─► agent::Agent ─► app::Transcript                │
             └──────────────────────────────────────────────────────────────────────────────┘
                      ▲ inputs (bytes, ticks, sizes, responses)       │ effects (write, request, read file)
             ┌────────┴───────────────────────────────────────────────▼─────────┐
-            │ os capabilities: Clock · Terminal · Fs · Http · Spawn · Entropy    │
+            │ capabilities: os::{Terminal, Fs, Env} · rt (time, tasks) · net     │
             ├────────────────────────────┬───────────────────────────────────────┤
             │ real: rt · term · net · qos │ sim: virtual clock, seeded scheduler,  │
             │ (epoll/GCD/Thread Pool,     │ VT screen model, in-memory fs, scripted│
@@ -35,7 +35,7 @@ structure below is what changes.
   scheduling, DNS, TLS, HTTP/2 and HTTP/3, proxies and cookies come from the
   OS. We do not ship a TLS library, an HTTP stack, or a terminal framework.
 * **One capability boundary.** Async glue (the REPL loop, a streaming agent
-  turn) is written against the `os` capability traits, so the same code runs
+  turn) is written against the `os` traits, `rt` and `net`'s `Transport`, so the same code runs
   on the real runtime or inside the simulator.
 * **Guard rails, not conventions.** Core crates deny `std::time::Instant::now`,
   `std::thread::spawn`, `std::fs`, `std::net` and `std::env` through clippy
@@ -98,7 +98,7 @@ Every property is written once and run at whichever layer you ask for.
 | End to end | the binary against servers we did not write, both APIs | `mise run e2e` | seconds |
 | L2 fuzz | the same harnesses, coverage-guided (libFuzzer) | `mise run fuzz <crate> <harness>` | minutes–hours |
 | L3 simulation | whole app under seeds: virtual time, faults, reordering | `mise run dst [--seeds N] [--seed S]` | minutes |
-| L4 proof | the same properties under Kani (all inputs up to a bound); arithmetic under Verus (no bound) | `mise run prove [crate]` | a second if nothing changed, else up to minutes |
+| L4 proof | the same properties under Kani (all inputs up to a bound); arithmetic under Verus (no bound) | `mise run prove` (one crate: `prove:vt`) | a second if nothing changed, else up to minutes |
 | L5 UB check | Miri: what threads share under 16 schedules each, then every crate that runs without the OS | `mise run miri` | about 12 min |
 | L6 concurrency | loom models of the runtime's primitives and net's body exchange | `mise run loom` | minutes |
 
@@ -116,13 +116,13 @@ What sits at which layer:
 | `paint` | frame fits the screen, cursor lands where the model says | ✓ | ✓ (VT screen model) | |
 | `find` | index parser never reads out of bounds; score monotone in matches | ✓ | | `.git/index` is untrusted input |
 | `sse` | | ✓ any cuts, same events | ✓ | |
-| `json` | strings, escapes and skipping stay in bounds | ✓ both ways, against `serde_json` | ✓ | |
+| `json` | strings, escapes and skipping stay in bounds | ✓ both ways | ✓ | |
 | `llm` | | ✓ any cuts; replies survive the round trip | ✓ | fake servers in `llm::testing`; e2e checks those |
 | `agent` | | ✓ random hosts: calls and results pair up, retries only before anything was said | ✓ | |
 | `altsvc` | parse/serialize round-trip, merge commutative | ✓ | ✓ | |
 | `rt` | task state word; lane consumer counts (inductive: any number of consumers); alarm window and leeway; batch share | | loom, exhaustive lane model | the one place with real concurrency |
 | `net` types | status codes, URL authority, id table | ✓ | | `http` crate as oracle |
-| `net` backends | — | | sim via the same `Http` trait | FFI: reviewed, smoke-tested on each OS |
+| `net` backends | — | | sim via the same `Transport` trait | FFI: reviewed, smoke-tested on each OS |
 
 ## 3. Determinism contract
 

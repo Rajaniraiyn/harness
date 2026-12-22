@@ -113,25 +113,28 @@ run = "verus --crate-type=lib crates/rt/proofs/crew.rs"
 description = "L5: undefined-behaviour check: the unsafe code under many schedules, then every crate that runs without the OS"
 run = [{ task = "miri:threads" }, { task = "miri:all" }]
 
-# What threads share: the runtime's tasks, queues and wakers, the terminal's
-# lease. Each seed is another interleaving, and other choices of weak memory.
+# What threads share: the runtime's queues, wakers and platform pool, a body's
+# exchange, the terminal's lease; whole modules, so that a new test is in.
+# Each seed is another interleaving, and other choices of weak memory.
 [tasks."miri:threads"]
 extends = "nightly"
 hide = true
 env = { MIRIFLAGS = "-Zmiri-disable-isolation -Zmiri-many-seeds=0..16" }
 run = [
-  "cargo miri test -p rt --lib -- never_lose no_lost runtime::tests sync::",
+  "cargo miri test -p rt --lib -- queue::lane:: platform::linux::pool:: runtime::tests:: sync::",
   "cargo miri test -p rt --test runtime",
+  "cargo miri test -p net --lib -- exchange::tests::concurrent",
   "cargo miri test -p term --lib -- lease slot restores",
 ]
 
-# Safe crates too: what they call (std, memchr) is not. A property gets 20
-# random inputs; 60 s is when no further one is begun.
+# Safe crates too: what they call (std, memchr) is not. Left out: those that
+# are all OS (qos), or whose parts are checked here (app, sim, the binary). A
+# property gets 20 random inputs; 60 s is when no further one is begun.
 [tasks."miri:all"]
 extends = "nightly"
 hide = true
 env = { MIRIFLAGS = "-Zmiri-disable-isolation", BOLERO_RANDOM_ITERATIONS = "20", BOLERO_RANDOM_TEST_TIME_MS = "60000" }
-run = "cargo miri nextest run -p ansi -p json -p sse -p llm -p agent -p text -p vt -p edit -p paint -p screen -p find -p rt -p term -p net --features net/ws,rt/sim"
+run = "cargo miri nextest run --workspace --exclude qos --exclude app --exclude sim --exclude harness --features net/ws,rt/sim"
 
 [tasks.loom]
 extends = "cargo"

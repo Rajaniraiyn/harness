@@ -13,14 +13,13 @@ arg "[sanitizer]" default="NONE" help="'address' needs nightly"
 run = "cargo bolero test -p {{ usage.crate }} {{ usage.harness }} --engine libfuzzer --sanitizer {{ usage.sanitizer }} -T {{ usage.secs }}s"
 
 # A crate is proved again when it, or a crate it is built from, changes: those
-# with proofs of their own are its `depends`, the few without count for all.
+# with proofs of their own are its `depends`, the others are in its `code`.
 [task_templates.kani]
 lock = "harness-kani"
 timeout = "15m"
 sources = [
   "crates/{{ vars.crate }}/Cargo.toml",
-  "crates/{{ vars.crate }}/src/**/*.rs",
-  "crates/{ansi,json-derive,os,qos}/src/**/*.rs",
+  "crates/{{ vars.code | default(value=vars.crate) }}/src/**/*.rs",
   "Cargo.toml",
   "Cargo.lock",
   "rust-toolchain.toml",
@@ -42,7 +41,7 @@ vars = { crate = "find" }
 
 [tasks."prove:json"]
 extends = "kani"
-vars = { crate = "json" }
+vars = { crate = "json", code = "{json,json-derive}" }
 
 [tasks."prove:net"]
 extends = "kani"
@@ -51,12 +50,12 @@ depends = ["prove:rt"]
 
 [tasks."prove:paint"]
 extends = "kani"
-vars = { crate = "paint" }
+vars = { crate = "paint", code = "{paint,ansi}" }
 depends = ["prove:text"]
 
 [tasks."prove:rt"]
 extends = "kani"
-vars = { crate = "rt" }
+vars = { crate = "rt", code = "{rt,qos}" }
 
 [tasks."prove:screen"]
 extends = "kani"
@@ -65,7 +64,7 @@ depends = ["prove:text"]
 
 [tasks."prove:term"]
 extends = "kani"
-vars = { crate = "term" }
+vars = { crate = "term", code = "{term,os}" }
 depends = ["prove:rt", "prove:vt"]
 
 [tasks."prove:text"]
@@ -74,4 +73,4 @@ vars = { crate = "text" }
 
 [tasks."prove:vt"]
 extends = "kani"
-vars = { crate = "vt" }
+vars = { crate = "vt", code = "{vt,ansi}" }

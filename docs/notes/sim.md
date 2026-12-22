@@ -8,7 +8,7 @@ plus a short sweep run twice.
 
 | name | what runs | localizes to |
 |---|---|---|
-| `app` | `app::run` (Endpoint agent on the scripted server, `TERM=xterm-256color`, history file on) | app |
+| `app` | `app::run` (both providers on the scripted server, `TERM=xterm-256color`, history file on) | app |
 | `search` | `app`, with messages often recalled through Ctrl+R (hits, corrected queries, giving up); apart so that `app` seeds keep their meaning | edit |
 | `net` | `net::Client` + `SimTransport` without a terminal: SSE reassembly, faults, deadlines, a 768 KiB body read slowly (backpressure) | net |
 | `paint` | random editor actions → `Painter` → `Screen` (frames split at random bytes, resizes), invariants after every step | edit, paint, screen |
@@ -114,7 +114,7 @@ a later reflow shifted the final screen's rows).
 
 ## Deferred
 
-* Oracle for queued messages (submit while streaming), Echo agent, `@"…"`
+* Oracle for queued messages (submit while streaming), `@"…"`
   quoted mentions, folder descend with Tab, Windows
   `TermEvent::Inputs` (records) and win32-input-mode bytes.
 * WebSocket servers (`connect_ws` is `Unsupported`).

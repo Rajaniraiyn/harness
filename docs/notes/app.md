@@ -63,12 +63,11 @@ reference: input-and-repl.md §3.5–3.6, §5, §7.4.
 
 ## Testing
 
-`testing` feature: `ScriptTerm` (scripted events on the runtime clock,
+`testing.rs`, for tests only: `ScriptTerm` (scripted events on the runtime clock,
 writes into a `screen::Screen`, `Closed` after the script) and `MemFs`.
 `tests.rs` runs `app::run` under `rt::sim::Sim` end to end (echo, history,
 commands, menus, mentions with a generated `.git/index`, cancel, resize +
-suspend, endpoint SSE through a scripted `Transport`, piped mode).
+suspend, both providers' SSE through a scripted `Transport`, piped mode).
 
 A livelock found while writing them (an `@` re-triggering an index stat
-forever, with zero virtual time passing) was not caught by the simulator's
-deadlock detection or time limit; a step limit in `rt::sim` would catch it.
+forever, with zero virtual time passing) is why `Sim::step_limit` exists.

@@ -33,9 +33,8 @@
   row (xterm truncates). If the region no longer fits the new height it is
   abandoned: the next paint starts on a fresh line below the cursor
   (`ESC[K \r\n`), never climbing into what might be transcript.
-* `print_above` takes no `View`: it replays the stored region bytes below the
-  printed lines (same size only; after a size change the region is dropped
-  and the next `frame` paints afresh).
+* `print_above` takes no `View`: the lines wait, and the next `frame` puts
+  them above the region it paints.
 * A live line that only grew is appended where it ends (`Tail`,
   `extend_live`): the cursor goes there and the new text is written. A line that took a new
   row, or whose last cluster goes on, gets a frame. The region bytes kept for

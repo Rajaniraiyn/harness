@@ -5,8 +5,8 @@ CRATES.md §net wins where they differ.
 
 ## Layout
 
-- Pure (no OS calls): `sse`, `frames`, `altsvc::Table`, `policy`, `url`,
-  `http` (methods, status, headers), `codec`, `ws` close rules, `util` head
+- Pure (no OS calls): `altsvc::Table`, `policy`, `url`,
+  `http` (methods, status, headers), `ws` close rules, `util` head
   parsing and the id `Table`, `platform/curl/gate.rs`.
 - Exchange bridge: `exchange.rs` (head slot, body queue, flow control,
   cancel, total deadline on `rt` timers). `transport.rs` is the public
@@ -27,7 +27,7 @@ CRATES.md §net wins where they differ.
   binary, which opens none). `Transport::connect_ws` defaults to
   `Unsupported`. The crate's own tests and proofs need the feature.
 - The OS stack loads with the first request; `Client::warm_up` loads it ahead
-  of time on the blocking lane (endpoint sessions do, echo ones load nothing).
+  of time on the blocking lane (the app does when typing starts).
 
 - `ClientOptions::transport(Arc<dyn Transport>)` installs any backend (the
   simulator's scripted servers); the platform backends implement the
