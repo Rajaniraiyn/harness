@@ -42,6 +42,8 @@ mod message;
 mod openai;
 mod provider;
 mod stream;
+#[cfg(any(test, feature = "testing"))]
+pub mod testing;
 
 #[cfg(test)]
 mod verify;

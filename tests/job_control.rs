@@ -25,7 +25,7 @@ const RAW: &str = "\x1b[?2004h";
 /// The last of the restore bytes.
 const RESTORED: &str = "\x1b[?2004l";
 /// Run the binary, telling us its pid first.
-const RUN: &str = r#"sh -c 'echo "PID=$$;"; exec "$HARNESS" --no-history'"#;
+const RUN: &str = r#"sh -c 'echo "PID=$$;"; exec "$HARNESS"'"#;
 /// Report the terminal's modes and the status in `$s`.
 const REPORT: &str = r#"stty -a; echo "EXIT=$s;""#;
 
@@ -86,6 +86,10 @@ impl Shell {
             .env("HARNESS", binary())
             .env("TERM", "xterm-256color")
             .env("LC_ALL", "C")
+            // Nobody answers there, and nobody is asked. No history file.
+            .env("ANTHROPIC_API_KEY", "none")
+            .env("ANTHROPIC_BASE_URL", "http://127.0.0.1:9")
+            .env("XDG_STATE_HOME", "/dev/null")
             .stdin(stdio())
             .stdout(stdio())
             .stderr(stdio());

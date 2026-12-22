@@ -5,7 +5,6 @@ use std::time::Duration;
 
 use bytes::Bytes;
 
-use crate::codec::{Decode, Text};
 use crate::error::NetError;
 use crate::transport::WsTransport;
 
@@ -36,7 +35,7 @@ impl WsMessage {
     }
 
     /// A text frame.
-    pub fn text(value: impl Into<Text>) -> Self {
+    pub fn text(value: impl Into<String>) -> Self {
         Self::Text(Bytes::from(value.into()))
     }
 
@@ -45,20 +44,13 @@ impl WsMessage {
         Self::Binary(bytes.into())
     }
 
-    /// Decode a data frame with `codec`.
-    ///
-    /// # Errors
-    /// Not a data frame, or the codec's decode error.
-    pub fn decode<T, C: Decode<T>>(self, codec: C) -> Result<T, NetError> {
-        codec.decode(self.into_data()?)
-    }
-
-    /// A data frame's payload as UTF-8 (no copy).
+    /// A data frame's payload as UTF-8.
     ///
     /// # Errors
     /// Not a data frame, or invalid UTF-8.
-    pub fn into_text(self) -> Result<Text, NetError> {
-        Text::try_from(self.into_data()?)
+    pub fn into_text(self) -> Result<String, NetError> {
+        String::from_utf8(self.into_data()?.into())
+            .map_err(|e| NetError::Protocol(format!("websocket text: {e}")))
     }
 
     fn into_data(self) -> Result<Bytes, NetError> {

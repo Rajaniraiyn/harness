@@ -822,6 +822,15 @@ mod tests {
         ed.apply(Action::Insert('s'));
         files(&mut ed);
         assert!(ed.menu().is_some(), "an edit brings it back");
+        // Hidden before it shows: what arrives late stays hidden.
+        let mut late = ed_with("@");
+        assert_eq!(late.apply(Action::Dismiss), Outcome::Nothing);
+        late.refresh_suggestions();
+        files(&mut late);
+        assert!(late.menu().is_none());
+        late.apply(Action::Insert('s'));
+        files(&mut late);
+        assert!(late.menu().is_some());
         let k = SuggestKey { rev: 0, cursor: 0 };
         assert!(
             !ed.set_suggestions(k, 0, vec![Suggestion::new("x")]),

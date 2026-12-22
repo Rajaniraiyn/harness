@@ -1,30 +1,41 @@
 //! `SimTransport`: a [`net::transport::Transport`] whose peer is a scripted
-//! OpenAI-compatible chat server running as simulated tasks.
+//! model server running as simulated tasks: Anthropic Messages at
+//! [`CLAUDE`], `OpenAI` Responses at [`GPT`], and the list of models at each.
 //!
-//! Each exchange draws a [`Plan`] from the server's seeded stream (or takes
-//! one the scenario fixed for that exchange): connect latency, time to
-//! first byte, a reply streamed as SSE `chat.completion.chunk` events split
-//! at arbitrary bytes (inside SSE lines, inside UTF-8 sequences), gaps and
-//! stalls between pieces, or a fault — an HTTP error with a JSON body, a
-//! refused connection, a reset mid-stream, a head that never comes. The
-//! native deadlines (`connect`, `idle`) are enforced here on virtual time;
-//! the total deadline is the core's. Backpressure and cancellation follow
-//! the contract: `set_paused` stops pushing, `cancel` ends the exchange.
+//! Each exchange draws a [`Plan`] from the server's seeded stream (its shape
+//! may be fixed by the scenario for a whole turn): connect latency, time to
+//! first byte, a reply (reasoning, prose, tool calls) streamed as server-sent
+//! events split at arbitrary bytes, gaps and stalls between pieces, or a
+//! fault: an HTTP error with a JSON body, a refused connection, a reset
+//! mid-stream, a head that never comes. The native deadlines (`connect`,
+//! `idle`) are enforced here on virtual time; the total deadline is the
+//! core's. Backpressure and cancellation follow the contract: `set_paused`
+//! stops pushing, `cancel` ends the exchange.
 //!
-//! The [`ServerLog`] records what each exchange asked and how it ended:
-//! the ground truth the oracles compare the screen with.
+//! The [`ServerLog`] records what each exchange asked and how it ended, by
+//! turn: all exchanges for one user message. It is the ground truth the
+//! oracles compare the screen with.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use llm::testing::{self, Asked, Script};
 use net::transport::{BodyControl, ChunkSender, Head, Prepared, Pushed, Transport};
 use net::{HeaderMap, HeaderValue, NetError, StatusCode, TimeoutPhase};
 
-use crate::json::{self, Value};
 use crate::notify::Notify;
 use crate::rng::Rng;
+use crate::tool::Call;
+
+/// Base URL of the server speaking Anthropic Messages.
+pub const CLAUDE: &str = "http://claude.test";
+/// Base URL of the server speaking `OpenAI` Responses.
+pub const GPT: &str = "http://gpt.test/v1";
+/// Rounds of tools in one turn before the model stops asking for more.
+const MAX_ROUNDS: usize = 3;
 
 /// How an exchange goes.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -34,6 +45,8 @@ pub enum Shape {
     Reply,
     /// A slowly streamed reply (long gaps: room for the user to cancel).
     Slow,
+    /// A reply calling tools that take long (as much room).
+    Tools,
     /// HTTP status with a JSON error body.
     Status(u16),
     /// The connection is refused.
@@ -58,8 +71,12 @@ pub struct Plan {
     pub connect: Duration,
     /// From connected to the head.
     pub first_byte: Duration,
-    /// The reply text (for replies, resets and stalls).
-    pub reply: String,
+    /// What the model says (for replies, resets and stalls).
+    pub script: Script,
+    /// Its tool calls again, as what they mean; only those to run.
+    pub calls: Vec<Call>,
+    /// `retry-after` seconds on an error.
+    pub retry_after: Option<u64>,
     /// Largest piece pushed at once.
     pub piece_max: usize,
     /// Largest gap between pieces.
@@ -68,6 +85,8 @@ pub struct Plan {
     pub crlf: bool,
     /// Comment lines (`: keep-alive`) between events.
     pub keepalive: bool,
+    /// Events carry a name too.
+    pub named: bool,
 }
 
 /// Fault mix for drawn plans (per 1000 exchanges).
@@ -131,24 +150,27 @@ pub enum End {
 pub struct Exchange {
     /// 0-based start order.
     pub index: usize,
+    /// The turn it belongs to: changes with the last user message.
+    pub turn: usize,
     /// Method and URL.
     pub request: String,
-    /// `model` of the JSON body.
-    pub model: Option<String>,
-    /// Content of the last `user` message.
-    pub user: Option<String>,
-    /// `stream` of the JSON body.
-    pub stream: Option<bool>,
-    /// The body did not parse as a chat request.
-    pub bad_body: Option<String>,
+    /// What was asked, or why it is no request.
+    pub asked: Result<Asked, String>,
+    /// The body of the response, as planned.
+    pub body: Arc<[u8]>,
+    /// Bytes up to the end of the first event: before them nothing was said.
+    pub silent: usize,
+    /// Bytes up to the first words: after them something was.
+    pub spoken: usize,
+    /// It failed and the client will ask again, or the reply calls tools.
+    /// Set at the end.
+    pub goes_on: bool,
     /// The plan it followed.
     pub plan: Plan,
     /// Final head status, if sent.
     pub status: Option<u16>,
     /// Body bytes pushed.
     pub pushed: usize,
-    /// Body bytes of the planned response.
-    pub planned: usize,
     /// Times the core paused it.
     pub pauses: u64,
     /// How it ended (`None`: still running).
@@ -159,9 +181,59 @@ pub struct Exchange {
     pub ended: Option<Duration>,
 }
 
+impl Exchange {
+    /// The client has the whole reply.
+    pub fn delivered(&self) -> bool {
+        self.status == Some(200) && self.pushed == self.body.len()
+    }
+
+    /// It failed in a way that may pass.
+    pub fn transient(&self) -> bool {
+        match (&self.end, self.status) {
+            (Some(End::Failed(_)), None | Some(200)) => true,
+            (Some(_), Some(code)) => code == 429 || code >= 500,
+            _ => false,
+        }
+    }
+
+    /// Whether the client noticed the reply's beginning, by its own reading
+    /// of the bytes (between `silent` and `spoken` that is its choice).
+    fn heard_nothing(&self) -> bool {
+        if self.status != Some(200) {
+            return true;
+        }
+        let provider = provider(self.request.contains(CLAUDE));
+        let mut stream = provider.stream();
+        let _ = stream.push(&self.body[..self.pushed], &mut |_| {});
+        stream.into_reply().content.is_empty()
+    }
+}
+
+/// The provider at one of the two servers.
+pub fn provider(claude: bool) -> llm::Provider {
+    if claude {
+        llm::Provider::new(&llm::Anthropic, CLAUDE, "sim-key")
+    } else {
+        llm::Provider::new(&llm::OpenAi, GPT, "sim-key")
+    }
+}
+
+/// One run of a tool.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToolRun {
+    /// Its call's own word.
+    pub id: String,
+    /// The turn it ran in.
+    pub turn: usize,
+    /// It is over: done, or stopped.
+    pub over: bool,
+}
+
 #[derive(Debug, Default)]
 struct LogState {
     exchanges: Vec<Exchange>,
+    tools: Vec<ToolRun>,
+    /// Shapes of all exchanges of a turn.
     fixed: BTreeMap<usize, Shape>,
 }
 
@@ -182,28 +254,60 @@ impl ServerLog {
         self.lock().exchanges.clone()
     }
 
-    /// Exchanges started.
-    pub fn started(&self) -> usize {
-        self.lock().exchanges.len()
+    /// Every tool run so far.
+    pub fn tools(&self) -> Vec<ToolRun> {
+        self.lock().tools.clone()
     }
 
-    /// Exchanges that ended.
-    pub fn ended(&self) -> usize {
-        self.lock()
-            .exchanges
-            .iter()
-            .filter(|e| e.end.is_some())
-            .count()
+    /// The first `turns` turns ran to their end by themselves.
+    pub fn over(&self, turns: usize) -> bool {
+        let st = self.lock();
+        let last = st.exchanges.last();
+        turns == 0
+            || last.is_some_and(|e| {
+                e.turn >= turns || e.turn + 1 == turns && e.end.is_some() && !e.goes_on
+            })
     }
 
-    /// Exchange `i` pushed body bytes.
-    pub fn streamed(&self, i: usize) -> bool {
-        self.lock().exchanges.get(i).is_some_and(|e| e.pushed > 0)
+    /// Nothing is being sent.
+    pub fn idle(&self) -> bool {
+        self.lock().exchanges.iter().all(|e| e.end.is_some())
     }
 
-    /// Fix the shape of exchange `i` (instead of drawing it).
-    pub fn fix(&self, i: usize, shape: Shape) {
-        self.lock().fixed.insert(i, shape);
+    /// Turn `t` was answered something, an error included.
+    pub fn streamed(&self, t: usize) -> bool {
+        let st = self.lock();
+        let mut of = st.exchanges.iter().filter(|e| e.turn == t);
+        of.any(|e| e.pushed > 0 || e.end.is_some())
+    }
+
+    /// A tool ran in turn `t`, or the turn is over.
+    pub fn ran_tool(&self, t: usize) -> bool {
+        self.lock().tools.iter().any(|r| r.turn == t) || self.over(t + 1)
+    }
+
+    /// Fix the shape of all exchanges of turn `t` (instead of drawing it).
+    pub fn fix(&self, t: usize, shape: Shape) {
+        self.lock().fixed.insert(t, shape);
+    }
+
+    pub(crate) fn tool_started(&self, id: &str) {
+        let mut st = self.lock();
+        let turn = st.exchanges.last().map_or(0, |e| e.turn);
+        st.tools.push(ToolRun {
+            id: id.to_owned(),
+            turn,
+            over: false,
+        });
+        drop(st);
+        self.notify.bump();
+    }
+
+    pub(crate) fn tool_stopped(&self, id: &str) {
+        for run in self.lock().tools.iter_mut().filter(|r| r.id == id) {
+            run.over = true;
+        }
+        self.notify.bump();
     }
 
     fn update(&self, i: usize, f: impl FnOnce(&mut Exchange)) {
@@ -253,7 +357,8 @@ impl SimTransport {
             .expect("sim client")
     }
 
-    fn plan(&self, rng: &mut Rng, fixed: Option<Shape>, index: usize) -> Plan {
+    /// Draw the next exchange, after `rounds` rounds of tools in its turn.
+    fn plan(&self, rng: &mut Rng, fixed: Option<Shape>, index: usize, rounds: usize) -> Plan {
         let fl = self.faults;
         let shape = fixed.unwrap_or_else(|| {
             let roll = rng.below(1000);
@@ -275,10 +380,40 @@ impl SimTransport {
         });
         let slow = shape == Shape::Slow;
         let bulk = matches!(shape, Shape::Bulk(_));
+        let long = shape == Shape::Tools;
+        let count = if long {
+            rng.urange(1, 3)
+        } else if rounds < MAX_ROUNDS && !slow && rng.chance(1, 3) {
+            rng.urange(1, 4)
+        } else {
+            0
+        };
+        let calls: Vec<Call> = (0..count).map(|_| Call::draw(rng, long)).collect();
+        let script = Script {
+            thinking: if rng.chance(1, 3) {
+                let text = reply_text(rng, 't', index);
+                pieces(rng, &text)
+            } else {
+                Vec::new()
+            },
+            text: if calls.is_empty() || rng.chance(1, 2) {
+                let text = reply_text(rng, 'r', index);
+                pieces(rng, &text)
+            } else {
+                Vec::new()
+            },
+            calls: calls.iter().map(Call::wire).collect(),
+            cut: rng.chance(1, 20),
+        };
+        // Cut off, a reply's calls are void: their inputs may lack an end.
+        let calls = if script.cut { Vec::new() } else { calls };
         Plan {
+            script,
+            calls,
+            retry_after: rng.chance(1, 4).then(|| rng.range(0, 3)),
+            named: rng.chance(1, 2),
             connect: rng.ms(0, u64::try_from(fl.connect_max.as_millis()).unwrap_or(0)),
             first_byte: rng.ms(0, u64::try_from(fl.first_byte_max.as_millis()).unwrap_or(0)),
-            reply: reply_text(rng, index),
             piece_max: if bulk {
                 64 * 1024
             } else if rng.chance(1, 3) {
@@ -302,7 +437,7 @@ impl SimTransport {
 
 /// A reply: a unique nonce word first, then words with non-ASCII, JSON
 /// escapes and sometimes line breaks.
-fn reply_text(rng: &mut Rng, index: usize) -> String {
+fn reply_text(rng: &mut Rng, prefix: char, index: usize) -> String {
     const WORDS: &[&str] = &[
         "the",
         "stream",
@@ -327,7 +462,7 @@ fn reply_text(rng: &mut Rng, index: usize) -> String {
         "Ω",
         "🦀rust",
     ];
-    let mut s = nonce(rng, 'r', index);
+    let mut s = nonce(rng, prefix, index);
     let n = rng.urange(1, 40);
     for _ in 0..n {
         s.push(if rng.chance(1, 14) { '\n' } else { ' ' });
@@ -346,44 +481,66 @@ pub fn nonce(rng: &mut Rng, prefix: char, index: usize) -> String {
     s
 }
 
-/// The SSE body of a streamed reply (role, content pieces, stop, `[DONE]`).
-pub fn sse_body(plan: &Plan, rng: &mut Rng) -> Vec<u8> {
-    let nl = if plan.crlf { "\r\n" } else { "\n" };
-    let mut out = String::new();
-    let event = |data: &str, out: &mut String| {
-        out.push_str("data: ");
-        out.push_str(data);
-        out.push_str(nl);
-        out.push_str(nl);
-    };
-    let head = r#"{"id":"chatcmpl-sim","object":"chat.completion.chunk","created":1,"model":"sim","choices":[{"index":0,"#;
-    event(
-        &format!(r#"{head}"delta":{{"role":"assistant","content":""}},"finish_reason":null}}]}}"#),
-        &mut out,
-    );
-    let chars: Vec<char> = plan.reply.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        let n = rng.urange(1, 12).min(chars.len() - i);
-        let piece: String = chars[i..i + n].iter().collect();
-        i += n;
-        if plan.keepalive && rng.chance(1, 6) {
-            out.push_str(": keep-alive");
-            out.push_str(nl);
-            out.push_str(nl);
-        }
-        let q = json::quote(&piece, Some(rng));
-        event(
-            &format!(r#"{head}"delta":{{"content":{q}}},"finish_reason":null}}]}}"#),
-            &mut out,
-        );
+/// `text` in the pieces a model says it in.
+fn pieces(rng: &mut Rng, text: &str) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = Vec::new();
+    let mut rest = &chars[..];
+    while !rest.is_empty() {
+        let (piece, more) = rest.split_at(rng.urange(1, 12).min(rest.len()));
+        out.push(piece.iter().collect());
+        rest = more;
     }
-    event(
-        &format!(r#"{head}"delta":{{}},"finish_reason":"stop"}}]}}"#),
-        &mut out,
-    );
-    event("[DONE]", &mut out);
-    out.into_bytes()
+    out
+}
+
+/// `s` as a JSON string, some characters needlessly escaped.
+fn quote(rng: &mut Rng, s: &str) -> String {
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        if c.is_control() || matches!(c, '"' | '\\') || rng.chance(1, 12) {
+            for unit in c.encode_utf16(&mut [0; 2]) {
+                let _ = write!(out, "\\u{unit:04x}");
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// The event stream of a reply, and where its silence and its first words
+/// end.
+fn sse_body(plan: &Plan, claude: bool, rng: &mut Rng) -> (Vec<u8>, usize, usize) {
+    let nl = if plan.crlf { "\r\n" } else { "\n" };
+    let protocol = if claude { "anthropic" } else { "openai" };
+    let events = testing::events(protocol, &plan.script, &mut |s| quote(rng, s));
+    let mut out = String::new();
+    let (mut silent, mut spoken) = (None, None);
+    for event in &events {
+        if plan.keepalive && rng.chance(1, 6) {
+            out.extend([": keep-alive", nl, nl]);
+        }
+        if plan.named {
+            out.extend(["event: message", nl]);
+        }
+        out.extend(["data: ", event, nl, nl]);
+        silent.get_or_insert(out.len());
+        if event.contains("delta") {
+            spoken.get_or_insert(out.len());
+        }
+    }
+    let spoken = spoken.unwrap_or(out.len());
+    (out.into_bytes(), silent.unwrap_or(0), spoken)
+}
+
+/// The models a server offers.
+fn models(claude: bool) -> String {
+    let family = if claude { "claude" } else { "gpt" };
+    let list = (0..4).map(|n| format!(r#"{{"id":"{family}-{n}"}}"#));
+    let list: Vec<String> = list.collect();
+    format!(r#"{{"data":[{}],"has_more":false}}"#, list.join(","))
 }
 
 /// Flow control and cancellation flags the core drives.
@@ -416,34 +573,48 @@ impl Transport for SimTransport {
         if !rt::sim::is_active() {
             return Err(NetError::Unsupported("sim transport outside a simulation"));
         }
+        let url = req.url.as_str();
+        let claude = url.starts_with(CLAUDE);
+        if url.contains("/models") {
+            self.list(claude, tx);
+            return Ok(());
+        }
         let (index, plan, body) = {
             let mut st = self.log.lock();
             let index = st.exchanges.len();
-            let fixed = st.fixed.get(&index).cloned();
+            let asked = read_request(req.body.as_deref());
+            let user = |a: &Result<Asked, String>| a.as_ref().ok()?.users.last().cloned();
+            let turn = st.exchanges.last().map_or(0, |last| {
+                last.turn + usize::from(user(&last.asked) != user(&asked))
+            });
+            let of = st.exchanges.iter().filter(|e| e.turn == turn);
+            let rounds = of.filter(|e| e.delivered()).count();
+            let fixed = st.fixed.get(&turn).cloned();
             let mut rng = self.rng.lock().unwrap_or_else(PoisonError::into_inner);
-            let plan = self.plan(&mut rng, fixed, index);
-            let body = match &plan.shape {
+            let plan = self.plan(&mut rng, fixed, index, rounds);
+            let (body, silent, spoken) = match &plan.shape {
                 Shape::Status(code) => {
-                    format!(
-                        r#"{{"error":{{"message":"sim: status {code}","type":"sim_error","code":{code}}}}}"#
-                    )
-                    .into_bytes()
+                    let error = format!(
+                        r#"{{"error":{{"message":"sim: status {code}","type":"sim_error"}}}}"#
+                    );
+                    (error.into_bytes(), 0, 0)
                 }
                 Shape::Bulk(n) => {
                     let line = format!("data: {}\n\n", "x".repeat(1000));
-                    line.repeat(n.div_ceil(line.len())).into_bytes()
+                    (line.repeat(n.div_ceil(line.len())).into_bytes(), 0, 0)
                 }
-                _ => sse_body(&plan, &mut rng),
+                _ => sse_body(&plan, claude, &mut rng),
             };
-            let (model, user, stream, bad_body) = read_request(req.body.as_deref());
+            let body: Arc<[u8]> = body.into();
             st.exchanges.push(Exchange {
                 index,
+                turn,
                 request: format!("{} {}", req.method, req.url),
-                model,
-                user,
-                stream,
-                bad_body,
-                planned: body.len(),
+                asked,
+                body: Arc::clone(&body),
+                silent,
+                spoken,
+                goes_on: false,
                 plan: plan.clone(),
                 status: None,
                 pushed: 0,
@@ -480,31 +651,34 @@ impl Transport for SimTransport {
     }
 }
 
-fn read_request(
-    body: Option<&[u8]>,
-) -> (Option<String>, Option<String>, Option<bool>, Option<String>) {
-    let Some(body) = body else {
-        return (None, None, None, Some("no body".into()));
-    };
-    match json::parse(body) {
-        Ok(v) => {
-            let model = v.get("model").and_then(Value::as_str).map(str::to_owned);
-            let stream = match v.get("stream") {
-                Some(Value::Bool(b)) => Some(*b),
-                _ => None,
-            };
-            let user = v.get("messages").and_then(Value::as_arr).and_then(|m| {
-                m.iter()
-                    .rev()
-                    .find(|x| x.get("role").and_then(Value::as_str) == Some("user"))
-                    .and_then(|x| x.get("content"))
-                    .and_then(Value::content_text)
-            });
-            let bad = (user.is_none()).then(|| "no user message".to_owned());
-            (model, user, stream, bad)
-        }
-        Err(e) => (None, None, None, Some(e)),
+impl SimTransport {
+    /// Answer with the models on offer, sometimes with an error.
+    fn list(&self, claude: bool, tx: ChunkSender) {
+        let (delay, ok) = {
+            let mut rng = self.rng.lock().unwrap_or_else(PoisonError::into_inner);
+            (rng.ms(0, 300), !rng.chance(self.faults.status, 1000))
+        };
+        let (status, body) = if ok {
+            (StatusCode::OK, models(claude))
+        } else {
+            (StatusCode::INTERNAL_SERVER_ERROR, "busy".to_owned())
+        };
+        drop(rt::spawn(async move {
+            rt::sleep(delay).await;
+            tx.respond(Head::with_status(status, HeaderMap::new(), None));
+            tx.push(body.as_bytes());
+            tx.close();
+        }));
     }
+}
+
+fn read_request(body: Option<&[u8]>) -> Result<Asked, String> {
+    let body = std::str::from_utf8(body.ok_or("no body")?).map_err(|e| e.to_string())?;
+    let asked = testing::asked(body).map_err(|e| e.to_string())?;
+    if asked.users.is_empty() {
+        return Err("no user message".to_owned());
+    }
+    Ok(asked)
 }
 
 /// Why a wait ended early.
@@ -530,12 +704,25 @@ impl Server {
 
     fn end(&self, end: End) {
         let at = rt::now().since_origin();
-        self.log.update(self.index, |e| {
-            if e.end.is_none() {
-                e.end = Some(end);
-                e.ended = Some(at);
-            }
-        });
+        let mut st = self.log.lock();
+        // Failures right before this one in its turn.
+        let before = st.exchanges[..self.index].iter().rev();
+        let turn = st.exchanges[self.index].turn;
+        let retries = before
+            .take_while(|e| e.turn == turn && !e.delivered())
+            .count();
+        let e = &mut st.exchanges[self.index];
+        if e.end.is_none() {
+            e.end = Some(end);
+            e.ended = Some(at);
+            e.goes_on = if e.delivered() {
+                !e.plan.calls.is_empty()
+            } else {
+                e.transient() && retries < agent::MAX_RETRIES as usize && e.heard_nothing()
+            };
+        }
+        drop(st);
+        self.log.notify.bump();
     }
 
     /// Sleep `d` of server time without progress: stops at a cancel, or at
@@ -580,7 +767,7 @@ impl Server {
         }
     }
 
-    async fn serve(mut self, plan: Plan, body: Vec<u8>) {
+    async fn serve(mut self, plan: Plan, body: Arc<[u8]>) {
         if let Err(stop) = self.run(&plan, &body).await {
             self.stopped(&stop);
         }
@@ -639,12 +826,22 @@ impl Server {
                 HeaderValue::try_from(body.len().to_string().as_str()).expect("digits"),
             );
         }
+        if status != 200
+            && let Some(s) = plan.retry_after
+        {
+            headers.insert(
+                net::HeaderName::from_static("retry-after"),
+                HeaderValue::try_from(s.to_string().as_str()).expect("digits"),
+            );
+        }
         let code = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
         self.tx.respond(Head::with_status(code, headers, None));
         self.log.update(self.index, |e| e.status = Some(status));
 
         let cut = match plan.shape {
-            Shape::Reset(per_mille) => Some(body.len() * per_mille as usize / 1000),
+            Shape::Reset(per_mille) => {
+                Some(body.len().saturating_sub(4) * per_mille as usize / 1000)
+            }
             _ => None,
         };
         let stall_at = match plan.shape {
@@ -666,6 +863,11 @@ impl Server {
                 && to >= c
             {
                 to = c;
+            }
+            // Whether the last line ending is needed is the reader's choice:
+            // it goes in one piece.
+            if to + 1 == body.len() {
+                to += 1;
             }
             if to > at {
                 if self.tx.push(&body[at..to]) == Pushed::Closed {

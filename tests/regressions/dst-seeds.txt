@@ -2,11 +2,8 @@
 # Seeds below failed while the world and its oracles were brought up; each
 # found a world or oracle bug (fixed) and stays as a replay. Seeds written
 # by `dst` sweeps are appended below with their first failure.
-mini 5  # /clear after the last turn wiped the transcript (oracle)
-mini 22  # SIGSTOP/SIGCONT re-sent the enable modes without a restore (world)
-mini 32  # paint leaves a stale copy of a region that no longer fits (oracle: may_repeat)
-mini 79  # a resize reached a non-interactive terminal (world)
-mini 401  # a frame computed for a stale size erased a transcript row (oracle: stale frames)
+# The generator changed since (two protocols, tools, retries): the older seeds
+# now stand for other sessions.
 app 10  # the typist gave up waiting on a 3-minute stream and queued the next message (scenario); its "queued" notice split the reply (app: now in the placeholder)
 app 509  # cooked-mode output needs ONLCR; piped exit status 1 on failed replies (world/oracle)
 app 811  # frames batched across an unread resize (oracle: stale frames)
@@ -17,3 +14,505 @@ app 14750  # legacy Esc typed ahead during startup read as Alt+Enter (typist fix
 app 22651  # a frame for the old width painted after a Resize was read duplicated the reply's first line (app)
 app 811  # a frame laid out before the resize notification was read erased the reply above (app: size re-read per frame)
 app 957  # oracle compared snapshot marks with final-screen rows (shifted by a later reflow); exposed once app frames stopped counting as stale
+app 2  # app failed: panic: assertion `left == right` failed: one turn, one owner  left: false right: true
+app 4  # app failed: panic: assertion `left == right` failed: one turn, one owner  left: false right: true
+app 11  # app failed: panic: assertion `left == right` failed: one turn, one owner  left: false right: true
+app 12  # exchange 4: its tool calls were not answered
+app 18  # app failed: panic: assertion `left == right` failed: one turn, one owner  left: false right: true
+app 19  # app failed: panic: assertion `left == right` failed: one turn, one owner  left: false right: true
+app 23  # app failed: panic: assertion `left == right` failed: one turn, one owner  left: false right: true
+app 26  # exchange 1: its tool calls were not answered
+app 30  # exchange 1: its tool calls were not answered
+app 36  # exchange 3: its tool calls were not answered
+app 41  # app failed: panic: assertion `left == right` failed: one turn, one owner  left: false right: true
+app 43  # app failed: panic: assertion `left == right` failed: one turn, one owner  left: false right: true
+app 53  # exchange 0: its tool calls were not answered
+app 55  # app failed: panic: assertion `left == right` failed: one turn, one owner  left: false right: true
+app 69  # app failed: panic: assertion `left == right` failed: one turn, one owner  left: false right: true
+app 73  # app failed: panic: assertion `left == right` failed: one turn, one owner  left: false right: true
+app 83  # app failed: panic: assertion `left == right` failed: one turn, one owner  left: false right: true
+app 84  # exchange 3: its tool calls were not answered
+app 98  # app failed: panic: assertion `left == right` failed: one turn, one owner  left: false right: true
+app 103  # app failed: panic: assertion `left == right` failed: one turn, one owner  left: false right: true
+app 110  # app failed: panic: assertion `left == right` failed: one turn, one owner  left: false right: true
+app 116  # app failed: panic: assertion `left == right` failed: one turn, one owner  left: false right: true
+app 132  # app failed: panic: assertion `left == right` failed: one turn, one owner  left: false right: true
+app 136  # app failed: panic: assertion `left == right` failed: one turn, one owner  left: false right: true
+app 137  # app failed: panic: assertion `left == right` failed: one turn, one owner  left: false right: true
+app 141  # app failed: panic: assertion `left == right` failed: one turn, one owner  left: false right: true
+app 146  # exchange 2: its tool calls were not answered
+app 155  # exchange 5: its tool calls were not answered
+app 159  # app failed: panic: assertion `left == right` failed: one turn, one owner  left: false right: true
+app 160  # app failed: panic: assertion `left == right` failed: one turn, one owner  left: false right: true
+app 164  # app failed: panic: assertion `left == right` failed: one turn, one owner  left: false right: true
+app 171  # app failed: panic: assertion `left == right` failed: one turn, one owner  left: false right: true
+app 195  # exchange 2: its tool calls were not answered
+app 210  # app failed: panic: assertion `left == right` failed: one turn, one owner  left: false right: true
+app 219  # app failed: panic: assertion `left == right` failed: one turn, one owner  left: false right: true
+app 220  # exchange 3: its tool calls were not answered
+app 226  # app failed: panic: assertion `left == right` failed: one turn, one owner  left: false right: true
+app 232  # app failed: panic: assertion `left == right` failed: one turn, one owner  left: false right: true
+app 233  # app failed: panic: assertion `left == right` failed: one turn, one owner  left: false right: true
+app 234  # app failed: panic: assertion `left == right` failed: one turn, one owner  left: false right: true
+app 237  # exchange 0: its tool calls were not answered
+app 246  # app failed: panic: assertion `left == right` failed: one turn, one owner  left: false right: true
+app 255  # app failed: panic: assertion `left == right` failed: one turn, one owner  left: false right: true
+app 259  # app failed: panic: assertion `left == right` failed: one turn, one owner  left: false right: true
+app 269  # app failed: panic: assertion `left == right` failed: one turn, one owner  left: false right: true
+search 9  # app failed: panic: assertion `left == right` failed: one turn, one owner  left: false right: true
+search 11  # app failed: panic: assertion `left == right` failed: one turn, one owner  left: false right: true
+search 19  # app failed: panic: assertion `left == right` failed: one turn, one owner  left: false right: true
+search 22  # exchange 1: its tool calls were not answered
+search 26  # exchange 1: its tool calls were not answered
+search 27  # app failed: panic: assertion `left == right` failed: one turn, one owner  left: false right: true
+search 36  # exchange 3: its tool calls were not answered
+search 41  # app failed: panic: assertion `left == right` failed: one turn, one owner  left: false right: true
+search 43  # app failed: panic: assertion `left == right` failed: one turn, one owner  left: false right: true
+search 47  # app failed: panic: assertion `left == right` failed: one turn, one owner  left: false right: true
+search 50  # app failed: panic: assertion `left == right` failed: one turn, one owner  left: false right: true
+search 53  # app failed: panic: assertion `left == right` failed: one turn, one owner  left: false right: true
+search 59  # app failed: panic: assertion `left == right` failed: one turn, one owner  left: false right: true
+search 62  # exchange 1: its tool calls were not answered
+search 67  # app failed: panic: assertion `left == right` failed: one turn, one owner  left: false right: true
+search 69  # app failed: panic: assertion `left == right` failed: one turn, one owner  left: false right: true
+search 71  # app failed: panic: assertion `left == right` failed: one turn, one owner  left: false right: true
+search 73  # app failed: panic: assertion `left == right` failed: one turn, one owner  left: false right: true
+search 84  # exchange 5: its tool calls were not answered
+search 90  # app failed: panic: assertion `left == right` failed: one turn, one owner  left: false right: true
+search 96  # app failed: panic: assertion `left == right` failed: one turn, one owner  left: false right: true
+search 98  # app failed: panic: assertion `left == right` failed: one turn, one owner  left: false right: true
+search 103  # app failed: panic: assertion `left == right` failed: one turn, one owner  left: false right: true
+search 110  # app failed: panic: assertion `left == right` failed: one turn, one owner  left: false right: true
+search 136  # app failed: panic: assertion `left == right` failed: one turn, one owner  left: false right: true
+search 139  # app failed: panic: assertion `left == right` failed: one turn, one owner  left: false right: true
+search 140  # app failed: panic: assertion `left == right` failed: one turn, one owner  left: false right: true
+search 141  # app failed: panic: assertion `left == right` failed: one turn, one owner  left: false right: true
+search 155  # exchange 5: its tool calls were not answered
+search 164  # app failed: panic: assertion `left == right` failed: one turn, one owner  left: false right: true
+search 171  # app failed: panic: assertion `left == right` failed: one turn, one owner  left: false right: true
+search 193  # app failed: panic: assertion `left == right` failed: one turn, one owner  left: false right: true
+search 210  # app failed: panic: assertion `left == right` failed: one turn, one owner  left: false right: true
+search 220  # exchange 3: its tool calls were not answered
+search 221  # app failed: panic: assertion `left == right` failed: one turn, one owner  left: false right: true
+search 226  # app failed: panic: assertion `left == right` failed: one turn, one owner  left: false right: true
+search 232  # app failed: panic: assertion `left == right` failed: one turn, one owner  left: false right: true
+search 237  # exchange 0: its tool calls were not answered
+search 242  # exchange 0: its tool calls were not answered
+search 246  # app failed: panic: assertion `left == right` failed: one turn, one owner  left: false right: true
+search 250  # app failed: panic: assertion `left == right` failed: one turn, one owner  left: false right: true
+search 256  # app failed: panic: assertion `left == right` failed: one turn, one owner  left: false right: true
+search 268  # app failed: panic: assertion `left == right` failed: one turn, one owner  left: false right: true
+search 269  # app failed: panic: assertion `left == right` failed: one turn, one owner  left: false right: true
+search 272  # app failed: panic: assertion `left == right` failed: one turn, one owner  left: false right: true
+search 276  # exchange 2: its tool calls were not answered
+search 285  # app failed: panic: assertion `left == right` failed: one turn, one owner  left: false right: true
+app 504  # r02uhxfq shown 2 times, want 1
+search 519  # r02lpjvq shown 2 times, want 1
+search 523  # t02bwaaq shown 2 times, want 1
+search 797  # t00rqzxq shown 2 times, want 1
+app 850  # 1 turns for 2 submitted messages
+search 850  # 3 turns for 5 submitted messages
+app 377  # r06yyqkq shown 2 times, want 1
+search 987  # r00msyxq shown 2 times, want 1
+app 850  # the model list arrived between Esc and Enter: the menu opened and took the Enter (edit: Esc hides what is still to come)
+search 850  # the same
+app 311  # exchange 1: asks again after half a reply
+search 320  # exchange 1: asks again after half a reply
+search 28  # exchange 2: asks again after half a reply
+search 327  # exchange 3: asks again after half a reply
+search 34  # exchange 4: asks again after half a reply
+app 24  # exchange 4: asks again after half a reply
+app 352  # exchange 1: asks again after half a reply
+app 34  # exchange 4: asks again after half a reply
+app 363  # exchange 3: asks again after half a reply
+app 368  # exchange 1: asks again after half a reply
+search 352  # exchange 1: asks again after half a reply
+app 37  # exchange 2: asks again after half a reply
+search 353  # exchange 6: asks again after half a reply
+app 380  # exchange 5: asks again after half a reply
+search 78  # exchange 2: asks again after half a reply
+search 363  # exchange 3: asks again after half a reply
+app 382  # exchange 2: asks again after half a reply
+app 385  # exchange 1: asks again after half a reply
+app 90  # exchange 3: asks again after half a reply
+search 386  # exchange 3: asks again after half a reply
+app 386  # exchange 3: asks again after half a reply
+search 101  # exchange 2: asks again after half a reply
+search 415  # exchange 8: asks again after half a reply
+app 96  # exchange 4: asks again after half a reply
+app 415  # exchange 8: asks again after half a reply
+app 425  # exchange 3: asks again after half a reply
+search 425  # exchange 3: asks again after half a reply
+search 120  # exchange 11: asks again after half a reply
+app 440  # exchange 4: asks again after half a reply
+search 431  # exchange 7: asks again after half a reply
+search 130  # exchange 3: asks again after half a reply
+app 161  # exchange 1: asks again after half a reply
+search 440  # exchange 4: asks again after half a reply
+app 451  # exchange 3: asks again after half a reply
+search 137  # exchange 3: asks again after half a reply
+app 163  # exchange 2: asks again after half a reply
+search 463  # exchange 6: asks again after half a reply
+app 466  # exchange 3: asks again after half a reply
+app 187  # exchange 1: asks again after half a reply
+search 161  # exchange 1: asks again after half a reply
+search 466  # exchange 3: asks again after half a reply
+search 173  # exchange 1: asks again after half a reply
+app 475  # exchange 7: asks again after half a reply
+app 192  # exchange 5: asks again after half a reply
+search 187  # exchange 1: asks again after half a reply
+search 475  # exchange 5: asks again after half a reply
+app 479  # exchange 1: asks again after half a reply
+app 203  # exchange 4: asks again after half a reply
+search 480  # exchange 6: asks again after half a reply
+search 192  # exchange 2: asks again after half a reply
+app 480  # exchange 6: asks again after half a reply
+app 216  # exchange 6: asks again after half a reply
+search 489  # exchange 3: asks again after half a reply
+search 492  # exchange 2: asks again after half a reply
+app 223  # exchange 4: asks again after half a reply
+app 503  # exchange 3: asks again after half a reply
+app 225  # exchange 2: asks again after half a reply
+search 495  # exchange 2: asks again after half a reply
+search 199  # exchange 10: asks again after half a reply
+app 519  # exchange 4: asks again after half a reply
+app 520  # exchange 1: asks again after half a reply
+app 241  # exchange 3: asks again after half a reply
+search 209  # exchange 8: asks again after half a reply
+search 520  # exchange 1: asks again after half a reply
+app 527  # exchange 8: asks again after half a reply
+app 243  # exchange 3: asks again after half a reply
+app 529  # exchange 1: asks again after half a reply
+search 529  # exchange 1: asks again after half a reply
+search 227  # exchange 1: asks again after half a reply
+search 541  # exchange 3: asks again after half a reply
+app 538  # exchange 4: asks again after half a reply
+search 239  # exchange 3: asks again after half a reply
+app 541  # exchange 3: asks again after half a reply
+search 551  # exchange 3: asks again after half a reply
+search 243  # exchange 3: asks again after half a reply
+app 275  # exchange 9: asks again after half a reply
+search 553  # exchange 5: asks again after half a reply
+search 558  # exchange 2: asks again after half a reply
+app 552  # exchange 8: asks again after half a reply
+search 559  # exchange 3: asks again after half a reply
+app 559  # exchange 3: asks again after half a reply
+search 583  # exchange 5: asks again after half a reply
+app 577  # exchange 4: asks again after half a reply
+app 581  # exchange 1: asks again after half a reply
+search 257  # exchange 9: asks again after half a reply
+search 262  # exchange 1: asks again after half a reply
+search 287  # exchange 6: asks again after half a reply
+search 2  # run:c00vvaaq not shown in order after its message: missing "run:c00vvaaq"
+app 300  # run:c00skqxq not shown in order after its message: missing "run:c00skqxq"
+search 3  # run:c00wrbfq not shown in order after its message: missing "run:c00wrbfq"
+search 301  # run:c00uozgq not shown in order after its message: missing "run:c00uozgq"
+app 304  # run:c00afdmq not shown in order after its message: missing "run:c00afdmq"
+search 304  # run:c00uygfq not shown in order after its message: missing "run:c00uygfq"
+app 3  # run:c00rchqq not shown in order after its message: missing "run:c00rchqq"
+search 6  # run:c00afpaq not shown in order after its message: missing "run:c00afpaq"
+search 305  # run:c00bbueq not shown in order after its message: missing "run:c00bbueq"
+search 8  # run:c00fibeq not shown in order after its message: missing "run:c00fibeq"
+app 5  # run:c00yyzvq not shown in order after its message: missing "run:c00yyzvq"
+app 306  # run:c00htujq not shown in order after its message: missing "run:c00htujq"
+search 307  # run:c00uwiaq not shown in order after its message: missing "run:c00uwiaq"
+app 8  # run:c00fibeq not shown in order after its message: missing "run:c00fibeq"
+app 309  # run:c00zaylq not shown in order after its message: missing "run:c00zaylq"
+search 309  # run:c00zaylq not shown in order after its message: missing "run:c00zaylq"
+search 12  # run:c00bxzqq not shown in order after its message: missing "run:c00bxzqq"
+search 314  # run:c00fzdhq not shown in order after its message: missing "run:c00fzdhq"
+app 318  # run:c00irxoq not shown in order after its message: missing "run:c00irxoq"
+search 16  # run:c00xqncq not shown in order after its message: missing "run:c00xqncq"
+search 315  # run:c00uvftq not shown in order after its message: missing "run:c00uvftq"
+app 16  # run:c00emvkq not shown in order after its message: missing "run:c00emvkq"
+app 320  # run:c00egsyq not shown in order after its message: missing "run:c00egsyq"
+search 17  # run:c00otayq not shown in order after its message: missing "run:c00otayq"
+search 317  # run:c00sgteq not shown in order after its message: missing "run:c00sgteq"
+app 321  # run:c00psfgq not shown in order after its message: missing "run:c00psfgq"
+search 24  # run:c00xayeq not shown in order after its message: missing "run:c00xayeq"
+app 322  # run:c00bwpsq not shown in order after its message: missing "run:c00bwpsq"
+search 319  # run:c00xnmgq not shown in order after its message: missing "run:c00xnmgq"
+app 20  # run:c00asqvq not shown in order after its message: missing "run:c00asqvq"
+app 330  # run:c00nkwdq not shown in order after its message: missing "run:c00nkwdq"
+search 329  # run:c00lfjbq not shown in order after its message: missing "run:c00lfjbq"
+app 331  # run:c00posaq not shown in order after its message: missing "run:c00posaq"
+search 45  # run:c00dbveq not shown in order after its message: missing "run:c00dbveq"
+app 28  # run:c00htjlq not shown in order after its message: missing "run:c00htjlq"
+app 337  # run:c00mwdsq not shown in order after its message: missing "run:c00mwdsq"
+search 336  # run:c00dlyjq not shown in order after its message: missing "run:c00dlyjq"
+app 338  # run:c00ymgiq not shown in order after its message: missing "run:c00ymgiq"
+app 32  # run:c00rhzvq not shown in order after its message: missing "run:c00rhzvq"
+app 339  # run:c00mgmhq not shown in order after its message: missing "run:c00mgmhq"
+search 337  # run:c00mwdsq not shown in order after its message: missing "run:c00mwdsq"
+search 338  # run:c00ymgiq not shown in order after its message: missing "run:c00ymgiq"
+search 49  # run:c00aystq not shown in order after its message: missing "run:c00aystq"
+app 340  # run:c00hvzqq not shown in order after its message: missing "run:c00hvzqq"
+app 39  # run:c00arlvq not shown in order after its message: missing "run:c00arlvq"
+app 341  # run:c00ukswq not shown in order after its message: missing "run:c00ukswq"
+search 339  # run:c00mawxq not shown in order after its message: missing "run:c00mawxq"
+app 342  # run:c00cocpq not shown in order after its message: missing "run:c00cocpq"
+app 344  # run:c00xahqq not shown in order after its message: missing "run:c00xahqq"
+search 340  # run:c00imxkq not shown in order after its message: missing "run:c00imxkq"
+search 60  # run:c00ccdpq not shown in order after its message: missing "run:c00ccdpq"
+search 347  # run:c00epzrq not shown in order after its message: missing "run:c00epzrq"
+app 54  # run:c00yagkq not shown in order after its message: missing "run:c00yagkq"
+app 63  # run:c00vawbq not shown in order after its message: missing "run:c00vawbq"
+search 64  # run:c00kysnq not shown in order after its message: missing "run:c00kysnq"
+app 65  # run:c00suozq not shown in order after its message: missing "run:c00suozq"
+search 65  # run:c00suozq not shown in order after its message: missing "run:c00suozq"
+app 346  # run:c00ftbrq not shown in order after its message: missing "run:c00ftbrq"
+search 66  # run:c00lzvtq not shown in order after its message: missing "run:c00lzvtq"
+app 348  # run:c00keobq not shown in order after its message: missing "run:c00keobq"
+app 349  # run:c00qijzq not shown in order after its message: missing "run:c00qijzq"
+search 357  # run:c00sfpoq not shown in order after its message: missing "run:c00sfpoq"
+search 358  # run:c00nwuxq not shown in order after its message: missing "run:c00nwuxq"
+app 70  # run:c00ulkvq not shown in order after its message: missing "run:c00ulkvq"
+search 70  # run:c00dusxq not shown in order after its message: missing "run:c00dusxq"
+search 359  # run:c00shaoq not shown in order after its message: missing "run:c00shaoq"
+app 350  # run:c00dnpgq not shown in order after its message: missing "run:c00dnpgq"
+search 367  # run:c00rsdwq not shown in order after its message: missing "run:c00rsdwq"
+search 72  # run:c00dgqzq not shown in order after its message: missing "run:c00dgqzq"
+app 354  # run:c00xpdrq not shown in order after its message: missing "run:c00xpdrq"
+search 377  # run:c00tzujq not shown in order after its message: missing "run:c00tzujq"
+app 76  # run:c00zxecq not shown in order after its message: missing "run:c00zxecq"
+app 356  # run:c00hrkyq not shown in order after its message: missing "run:c00hrkyq"
+search 379  # run:c00thkqq not shown in order after its message: missing "run:c00thkqq"
+app 364  # run:c00ejqlq not shown in order after its message: missing "run:c00ejqlq"
+search 75  # run:c00jdchq not shown in order after its message: missing "run:c00jdchq"
+search 380  # run:c00mnlvq not shown in order after its message: missing "run:c00mnlvq"
+app 87  # run:c00qjpgq not shown in order after its message: missing "run:c00qjpgq"
+app 369  # run:c00prtgq not shown in order after its message: missing "run:c00prtgq"
+search 381  # run:c00veomq not shown in order after its message: missing "run:c00veomq"
+search 383  # run:c00ehfqq not shown in order after its message: missing "run:c00ehfqq"
+app 370  # run:c00fyanq not shown in order after its message: missing "run:c00fyanq"
+search 76  # run:c00nxamq not shown in order after its message: missing "run:c00nxamq"
+app 371  # run:c00powxq not shown in order after its message: missing "run:c00powxq"
+app 95  # run:c00wdxaq not shown in order after its message: missing "run:c00wdxaq"
+search 385  # run:c00rkyvq not shown in order after its message: missing "run:c00rkyvq"
+search 81  # run:c00kquaq not shown in order after its message: missing "run:c00kquaq"
+search 83  # run:c00iyoyq not shown in order after its message: missing "run:c00iyoyq"
+search 393  # run:c00auxyq not shown in order after its message: missing "run:c00auxyq"
+search 395  # run:c00kvbgq not shown in order after its message: missing "run:c00kvbgq"
+search 401  # run:c00ropxq not shown in order after its message: missing "run:c00ropxq"
+app 374  # run:c00ioxcq not shown in order after its message: missing "run:c00ioxcq"
+search 85  # run:c00xhmeq not shown in order after its message: missing "run:c00xhmeq"
+search 405  # run:c00ywzxq not shown in order after its message: missing "run:c00ywzxq"
+app 104  # run:c00lqmoq not shown in order after its message: missing "run:c00lqmoq"
+app 379  # run:c00thkqq not shown in order after its message: missing "run:c00thkqq"
+search 408  # run:c00bjozq not shown in order after its message: missing "run:c00bjozq"
+app 381  # run:c00veomq not shown in order after its message: missing "run:c00veomq"
+app 107  # run:c00hxyjq not shown in order after its message: missing "run:c00hxyjq"
+search 91  # run:c00yzrpq not shown in order after its message: missing "run:c00yzrpq"
+app 108  # run:c00lqtrq not shown in order after its message: missing "run:c00lqtrq"
+app 383  # run:c00ehfqq not shown in order after its message: missing "run:c00ehfqq"
+search 95  # run:c00wdxaq not shown in order after its message: missing "run:c00wdxaq"
+app 117  # run:c00xmomq not shown in order after its message: missing "run:c00xmomq"
+search 411  # run:c00neizq not shown in order after its message: missing "run:c00neizq"
+search 412  # run:c00hphtq not shown in order after its message: missing "run:c00hphtq"
+app 118  # run:c00aqhoq not shown in order after its message: missing "run:c00aqhoq"
+app 390  # run:c00mdtvq not shown in order after its message: missing "run:c00mdtvq"
+search 416  # run:c00brusq not shown in order after its message: missing "run:c00brusq"
+app 119  # run:c00kyveq not shown in order after its message: missing "run:c00kyveq"
+app 393  # run:c00auxyq not shown in order after its message: missing "run:c00auxyq"
+search 418  # run:c00bpfdq not shown in order after its message: missing "run:c00bpfdq"
+search 419  # run:c00cwyvq not shown in order after its message: missing "run:c00cwyvq"
+app 394  # run:c00psmzq not shown in order after its message: missing "run:c00psmzq"
+app 120  # run:c00wrcmq not shown in order after its message: missing "run:c00wrcmq"
+app 122  # run:c00otuyq not shown in order after its message: missing "run:c00otuyq"
+search 107  # run:c00hxyjq not shown in order after its message: missing "run:c00hxyjq"
+app 395  # run:c00pmowq not shown in order after its message: missing "run:c00pmowq"
+search 420  # run:c00wskbq not shown in order after its message: missing "run:c00wskbq"
+search 108  # run:c00jinrq not shown in order after its message: missing "run:c00jinrq"
+app 397  # run:c00wewaq not shown in order after its message: missing "run:c00wewaq"
+search 117  # run:c00xmomq not shown in order after its message: missing "run:c00xmomq"
+search 118  # run:c00aqhoq not shown in order after its message: missing "run:c00aqhoq"
+search 421  # run:c00mxtfq not shown in order after its message: missing "run:c00mxtfq"
+app 399  # run:c00amfdq not shown in order after its message: missing "run:c00amfdq"
+search 119  # run:c00lttyq not shown in order after its message: missing "run:c00lttyq"
+app 405  # run:c00ywzxq not shown in order after its message: missing "run:c00ywzxq"
+app 142  # run:c00nosfq not shown in order after its message: missing "run:c00nosfq"
+app 408  # run:c00kwknq not shown in order after its message: missing "run:c00kwknq"
+search 122  # run:c00otuyq not shown in order after its message: missing "run:c00otuyq"
+search 428  # run:c00myebq not shown in order after its message: missing "run:c00myebq"
+app 147  # run:c00qxhkq not shown in order after its message: missing "run:c00qxhkq"
+app 414  # run:c00vbfxq not shown in order after its message: missing "run:c00vbfxq"
+search 123  # run:c00tyxpq not shown in order after its message: missing "run:c00tyxpq"
+app 157  # run:c00dtyjq not shown in order after its message: missing "run:c00dtyjq"
+app 416  # run:c00brusq not shown in order after its message: missing "run:c00brusq"
+search 129  # run:c00tqhvq not shown in order after its message: missing "run:c00tqhvq"
+search 435  # run:c00mdyhq not shown in order after its message: missing "run:c00mdyhq"
+app 419  # run:c00cwyvq not shown in order after its message: missing "run:c00cwyvq"
+search 438  # run:c00mkuwq not shown in order after its message: missing "run:c00mkuwq"
+app 420  # run:c00wskbq not shown in order after its message: missing "run:c00wskbq"
+search 442  # run:c00nmxkq not shown in order after its message: missing "run:c00nmxkq"
+search 132  # run:c00pdtlq not shown in order after its message: missing "run:c00pdtlq"
+app 424  # run:c00ifrlq not shown in order after its message: missing "run:c00ifrlq"
+app 167  # run:c00qdeyq not shown in order after its message: missing "run:c00qdeyq"
+search 444  # run:c00etgkq not shown in order after its message: missing "run:c00etgkq"
+search 449  # run:c00iitkq not shown in order after its message: missing "run:c00iitkq"
+app 426  # run:c00xkccq not shown in order after its message: missing "run:c00xkccq"
+app 169  # run:c00bcwrq not shown in order after its message: missing "run:c00bcwrq"
+app 428  # run:c00myebq not shown in order after its message: missing "run:c00myebq"
+app 170  # run:c00ijdmq not shown in order after its message: missing "run:c00ijdmq"
+search 458  # run:c00svzpq not shown in order after its message: missing "run:c00svzpq"
+search 150  # run:c00kpbeq not shown in order after its message: missing "run:c00kpbeq"
+search 459  # run:c00eiplq not shown in order after its message: missing "run:c00eiplq"
+search 157  # run:c00dtyjq not shown in order after its message: missing "run:c00dtyjq"
+app 429  # run:c00azpfq not shown in order after its message: missing "run:c00azpfq"
+search 461  # run:c00fcfnq not shown in order after its message: missing "run:c00fcfnq"
+app 175  # run:c00przdq not shown in order after its message: missing "run:c00przdq"
+app 177  # run:c00cgkeq not shown in order after its message: missing "run:c00cgkeq"
+search 159  # run:c00pdntq not shown in order after its message: missing "run:c00pdntq"
+search 462  # run:c00wwziq not shown in order after its message: missing "run:c00wwziq"
+app 178  # run:c00rqerq not shown in order after its message: missing "run:c00rqerq"
+app 181  # run:c00idrhq not shown in order after its message: missing "run:c00idrhq"
+app 430  # run:c00tnjuq not shown in order after its message: missing "run:c00tnjuq"
+search 167  # run:c00qdeyq not shown in order after its message: missing "run:c00qdeyq"
+app 186  # run:c00jcebq not shown in order after its message: missing "run:c00jcebq"
+app 431  # run:c00fdkkq not shown in order after its message: missing "run:c00fdkkq"
+search 467  # run:c00rgqeq not shown in order after its message: missing "run:c00rgqeq"
+search 170  # run:c00ijdmq not shown in order after its message: missing "run:c00ijdmq"
+app 435  # run:c00mdyhq not shown in order after its message: missing "run:c00mdyhq"
+app 188  # run:c00ccbcq not shown in order after its message: missing "run:c00ccbcq"
+app 436  # run:c00srzpq not shown in order after its message: missing "run:c00srzpq"
+app 438  # run:c00mkuwq not shown in order after its message: missing "run:c00mkuwq"
+app 191  # run:c00gebiq not shown in order after its message: missing "run:c00gebiq"
+search 174  # run:c00ikahq not shown in order after its message: missing "run:c00ikahq"
+search 471  # run:c00ghjzq not shown in order after its message: missing "run:c00ghjzq"
+app 439  # run:c00njldq not shown in order after its message: missing "run:c00njldq"
+app 193  # run:c00jzysq not shown in order after its message: missing "run:c00jzysq"
+search 181  # run:c00idrhq not shown in order after its message: missing "run:c00idrhq"
+search 472  # run:c00ienvq not shown in order after its message: missing "run:c00ienvq"
+app 441  # run:c00lwxgq not shown in order after its message: missing "run:c00lwxgq"
+app 442  # run:c00nmxkq not shown in order after its message: missing "run:c00nmxkq"
+app 196  # run:c00nocxq not shown in order after its message: missing "run:c00nocxq"
+search 186  # run:c00jcebq not shown in order after its message: missing "run:c00jcebq"
+search 188  # run:c00ccbcq not shown in order after its message: missing "run:c00ccbcq"
+app 444  # run:c00ahgrq not shown in order after its message: missing "run:c00ahgrq"
+app 197  # run:c00rlmxq not shown in order after its message: missing "run:c00rlmxq"
+search 479  # run:c00exulq not shown in order after its message: missing "run:c00exulq"
+search 481  # run:c00xzjjq not shown in order after its message: missing "run:c00xzjjq"
+app 449  # run:c00eeqcq not shown in order after its message: missing "run:c00eeqcq"
+app 205  # run:c00noojq not shown in order after its message: missing "run:c00noojq"
+search 189  # run:c00enpzq not shown in order after its message: missing "run:c00enpzq"
+search 483  # run:c00aynbq not shown in order after its message: missing "run:c00aynbq"
+app 208  # run:c00fnqiq not shown in order after its message: missing "run:c00fnqiq"
+app 458  # run:c00vtxvq not shown in order after its message: missing "run:c00vtxvq"
+app 461  # run:c00fcfnq not shown in order after its message: missing "run:c00fcfnq"
+search 195  # run:c00vvsfq not shown in order after its message: missing "run:c00vvsfq"
+search 487  # run:c00tbcdq not shown in order after its message: missing "run:c00tbcdq"
+search 196  # run:c00nocxq not shown in order after its message: missing "run:c00nocxq"
+app 464  # run:c00xcaeq not shown in order after its message: missing "run:c00xcaeq"
+app 214  # run:c00kcwjq not shown in order after its message: missing "run:c00kcwjq"
+app 465  # run:c00hcwfq not shown in order after its message: missing "run:c00hcwfq"
+search 488  # run:c00swptq not shown in order after its message: missing "run:c00swptq"
+search 197  # run:c00rlmxq not shown in order after its message: missing "run:c00rlmxq"
+app 215  # run:c00rhfdq not shown in order after its message: missing "run:c00rhfdq"
+app 217  # run:c00nrvmq not shown in order after its message: missing "run:c00nrvmq"
+app 467  # run:c00rgqeq not shown in order after its message: missing "run:c00rgqeq"
+search 494  # run:c00mvatq not shown in order after its message: missing "run:c00mvatq"
+search 205  # run:c00noojq not shown in order after its message: missing "run:c00noojq"
+search 496  # run:c00lszjq not shown in order after its message: missing "run:c00lszjq"
+app 222  # run:c00ankbq not shown in order after its message: missing "run:c00ankbq"
+app 470  # run:c00izatq not shown in order after its message: missing "run:c00izatq"
+search 498  # run:c00ciffq not shown in order after its message: missing "run:c00ciffq"
+search 500  # run:c00whbfq not shown in order after its message: missing "run:c00whbfq"
+search 214  # run:c00kcwjq not shown in order after its message: missing "run:c00kcwjq"
+app 473  # run:c00ohlyq not shown in order after its message: missing "run:c00ohlyq"
+search 503  # run:c00gpdeq not shown in order after its message: missing "run:c00gpdeq"
+search 215  # run:c00gbhgq not shown in order after its message: missing "run:c00gbhgq"
+app 238  # run:c00yiiwq not shown in order after its message: missing "run:c00yiiwq"
+app 481  # run:c00xzjjq not shown in order after its message: missing "run:c00xzjjq"
+search 510  # run:c00sgkgq not shown in order after its message: missing "run:c00sgkgq"
+search 217  # run:c00srxeq not shown in order after its message: missing "run:c00srxeq"
+app 244  # run:c00ggfcq not shown in order after its message: missing "run:c00ggfcq"
+search 512  # run:c00nuuqq not shown in order after its message: missing "run:c00nuuqq"
+app 247  # run:c00lodeq not shown in order after its message: missing "run:c00lodeq"
+app 484  # run:c00fsveq not shown in order after its message: missing "run:c00fsveq"
+search 218  # run:c00xmnaq not shown in order after its message: missing "run:c00xmnaq"
+search 516  # run:c00izzkq not shown in order after its message: missing "run:c00izzkq"
+app 250  # run:c00ulvfq not shown in order after its message: missing "run:c00ulvfq"
+app 485  # run:c00grhtq not shown in order after its message: missing "run:c00grhtq"
+search 518  # run:c00txkoq not shown in order after its message: missing "run:c00txkoq"
+search 222  # run:c00rrzlq not shown in order after its message: missing "run:c00rrzlq"
+app 257  # run:c00gmlpq not shown in order after its message: missing "run:c00gmlpq"
+app 488  # run:c00qbavq not shown in order after its message: missing "run:c00qbavq"
+app 258  # run:c00ftdnq not shown in order after its message: missing "run:c00ftdnq"
+search 223  # run:c00gxppq not shown in order after its message: missing "run:c00gxppq"
+search 522  # run:c00gxeoq not shown in order after its message: missing "run:c00gxeoq"
+app 490  # run:c00lqimq not shown in order after its message: missing "run:c00lqimq"
+search 525  # run:c00salhq not shown in order after its message: missing "run:c00salhq"
+app 260  # run:c00xfrbq not shown in order after its message: missing "run:c00xfrbq"
+app 493  # run:c00vploq not shown in order after its message: missing "run:c00vploq"
+app 263  # run:c00jumvq not shown in order after its message: missing "run:c00jumvq"
+search 234  # run:c00emzjq not shown in order after its message: missing "run:c00emzjq"
+app 264  # run:c00xwayq not shown in order after its message: missing "run:c00xwayq"
+search 528  # run:c00vnoyq not shown in order after its message: missing "run:c00vnoyq"
+search 249  # run:c00yarxq not shown in order after its message: missing "run:c00yarxq"
+search 530  # run:c00crfiq not shown in order after its message: missing "run:c00crfiq"
+app 272  # run:c00mhdzq not shown in order after its message: missing "run:c00mhdzq"
+app 494  # run:c00olwiq not shown in order after its message: missing "run:c00olwiq"
+app 496  # run:c00lszjq not shown in order after its message: missing "run:c00lszjq"
+search 538  # run:c00yqnbq not shown in order after its message: missing "run:c00yqnbq"
+app 276  # run:c00ykjbq not shown in order after its message: missing "run:c00ykjbq"
+app 277  # run:c00dshmq not shown in order after its message: missing "run:c00dshmq"
+search 540  # run:c00sqrlq not shown in order after its message: missing "run:c00sqrlq"
+app 498  # run:c00ciffq not shown in order after its message: missing "run:c00ciffq"
+app 500  # run:c00whbfq not shown in order after its message: missing "run:c00whbfq"
+search 543  # run:c00xpmwq not shown in order after its message: missing "run:c00xpmwq"
+app 278  # run:c00yiofq not shown in order after its message: missing "run:c00yiofq"
+search 259  # run:c00ogwpq not shown in order after its message: missing "run:c00ogwpq"
+search 562  # run:c00cjgqq not shown in order after its message: missing "run:c00cjgqq"
+search 260  # run:c00szdnq not shown in order after its message: missing "run:c00szdnq"
+app 508  # run:c00kpxoq not shown in order after its message: missing "run:c00kpxoq"
+search 270  # run:c00brotq not shown in order after its message: missing "run:c00brotq"
+search 572  # run:c00ozpaq not shown in order after its message: missing "run:c00ozpaq"
+app 279  # run:c00nwsdq not shown in order after its message: missing "run:c00nwsdq"
+search 271  # run:c00zlnoq not shown in order after its message: missing "run:c00zlnoq"
+app 510  # run:c00sgkgq not shown in order after its message: missing "run:c00sgkgq"
+search 573  # run:c00aseuq not shown in order after its message: missing "run:c00aseuq"
+app 281  # run:c00akzaq not shown in order after its message: missing "run:c00akzaq"
+search 277  # run:c00dshmq not shown in order after its message: missing "run:c00dshmq"
+search 580  # run:c00hsptq not shown in order after its message: missing "run:c00hsptq"
+app 283  # run:c00fbwyq not shown in order after its message: missing "run:c00fbwyq"
+app 516  # run:c00cpptq not shown in order after its message: missing "run:c00cpptq"
+app 285  # run:c00xtmoq not shown in order after its message: missing "run:c00xtmoq"
+search 279  # run:c00tfutq not shown in order after its message: missing "run:c00tfutq"
+search 582  # run:c00ecgpq not shown in order after its message: missing "run:c00ecgpq"
+app 518  # run:c00txkoq not shown in order after its message: missing "run:c00txkoq"
+search 585  # run:c00awtrq not shown in order after its message: missing "run:c00awtrq"
+app 286  # run:c00qtkvq not shown in order after its message: missing "run:c00qtkvq"
+search 281  # run:c00akzaq not shown in order after its message: missing "run:c00akzaq"
+app 522  # run:c00gyztq not shown in order after its message: missing "run:c00gyztq"
+search 586  # run:c00grqwq not shown in order after its message: missing "run:c00grqwq"
+search 283  # run:c00mbhgq not shown in order after its message: missing "run:c00mbhgq"
+app 525  # run:c00zrocq not shown in order after its message: missing "run:c00zrocq"
+app 287  # run:c00fpjpq not shown in order after its message: missing "run:c00fpjpq"
+search 588  # run:c00voqiq not shown in order after its message: missing "run:c00voqiq"
+search 593  # run:c00bpkeq not shown in order after its message: missing "run:c00bpkeq"
+app 290  # run:c00wxptq not shown in order after its message: missing "run:c00wxptq"
+app 530  # run:c00crfiq not shown in order after its message: missing "run:c00crfiq"
+search 286  # run:c00qtkvq not shown in order after its message: missing "run:c00qtkvq"
+app 293  # run:c00wmwyq not shown in order after its message: missing "run:c00wmwyq"
+app 533  # run:c00zizoq not shown in order after its message: missing "run:c00zizoq"
+app 534  # run:c00euwyq not shown in order after its message: missing "run:c00euwyq"
+search 294  # run:c00woulq not shown in order after its message: missing "run:c00woulq"
+app 295  # run:c00djbjq not shown in order after its message: missing "run:c00djbjq"
+app 540  # run:c00ispyq not shown in order after its message: missing "run:c00ispyq"
+search 295  # run:c00djbjq not shown in order after its message: missing "run:c00djbjq"
+app 297  # run:c00kjvyq not shown in order after its message: missing "run:c00kjvyq"
+app 553  # run:c00baceq not shown in order after its message: missing "run:c00baceq"
+search 297  # run:c00kjvyq not shown in order after its message: missing "run:c00kjvyq"
+search 299  # run:c00ylsuq not shown in order after its message: missing "run:c00ylsuq"
+app 558  # run:c00qwvwq not shown in order after its message: missing "run:c00qwvwq"
+app 566  # run:c00djeyq not shown in order after its message: missing "run:c00djeyq"
+app 573  # run:c00bnlvq not shown in order after its message: missing "run:c00bnlvq"
+app 578  # run:c00nlgiq not shown in order after its message: missing "run:c00nlgiq"
+app 579  # run:c00gvmxq not shown in order after its message: missing "run:c00gvmxq"
+app 582  # run:c00ecgpq not shown in order after its message: missing "run:c00ecgpq"
+app 586  # run:c00grqwq not shown in order after its message: missing "run:c00grqwq"
+app 588  # run:c00sqaxq not shown in order after its message: missing "run:c00sqaxq"
+app 590  # run:c00onyrq not shown in order after its message: missing "run:c00onyrq"
+app 592  # run:c00nsfpq not shown in order after its message: missing "run:c00nsfpq"
+app 596  # run:c00uiokq not shown in order after its message: missing "run:c00uiokq"
+app 598  # run:c00gqovq not shown in order after its message: missing "run:c00gqovq"

@@ -6,111 +6,11 @@ use std::time::Duration;
 
 use crate::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use crate::url::Url;
-use bytes::Bytes;
 
 use crate::altsvc::{self, Advert, Attempt, Table};
 use crate::error::NetError;
-use crate::frames::{FrameDecoder, LineDecoder};
 use crate::policy::{self, Redirect, Redirects};
-use crate::sse::SseDecoder;
 use crate::util::{self, MAX_HEAD_FIELDS};
-
-/// `bytes` split at the cut positions taken from `cuts` (each mod len+1).
-fn split<'a>(bytes: &'a [u8], cuts: &[u8]) -> Vec<&'a [u8]> {
-    let mut at: Vec<usize> = cuts
-        .iter()
-        .map(|&c| usize::from(c) % (bytes.len() + 1))
-        .collect();
-    at.sort_unstable();
-    let mut out = Vec::with_capacity(at.len() + 1);
-    let mut prev = 0;
-    for a in at {
-        out.push(&bytes[prev..a]); // empty chunks included
-        prev = a;
-    }
-    out.push(&bytes[prev..]);
-    out
-}
-
-/// What an SSE run decides: events, last id, retry, error-or-not.
-type SseOutcome = (
-    Vec<(Vec<u8>, Option<String>, Option<String>, Option<u64>)>,
-    String,
-    Option<u64>,
-    bool,
-);
-
-fn sse_run(chunks: &[&[u8]], max: usize) -> SseOutcome {
-    let mut dec = SseDecoder::with_max_event_bytes(max);
-    let mut events = Vec::new();
-    let mut failed = false;
-    'feed: for c in chunks {
-        dec.feed(Bytes::copy_from_slice(c));
-        loop {
-            match dec.next_event() {
-                Ok(Some(e)) => events.push((
-                    e.data().to_vec(),
-                    e.id().map(str::to_owned),
-                    e.event().map(str::to_owned),
-                    e.retry(),
-                )),
-                Ok(None) => break,
-                Err(_) => {
-                    failed = true;
-                    break 'feed;
-                }
-            }
-        }
-    }
-    if !failed {
-        failed = FrameDecoder::finish(&mut dec).is_err();
-    }
-    (events, dec.last_event_id().to_owned(), dec.retry(), failed)
-}
-
-/// 1, 2: SSE output is independent of chunk boundaries (empty chunks and
-/// splits inside CRLF and the BOM included), and decoding never panics.
-pub(crate) fn prop_sse_split_invariant(bytes: &[u8], cuts: &[u8], max: usize) {
-    let whole = sse_run(&[bytes], max);
-    let parts = sse_run(&split(bytes, cuts), max);
-    assert_eq!(whole, parts, "chunking changed the SSE outcome");
-}
-
-/// The lines of `chunks`, `None` when the decoder failed.
-fn lines_run(chunks: &[&[u8]], max: usize) -> Option<Vec<Vec<u8>>> {
-    let mut d = LineDecoder::with_max_line_bytes(max);
-    let mut out = Vec::new();
-    for c in chunks {
-        d.feed(Bytes::copy_from_slice(c));
-        while let Some(l) = d.next_frame().ok()? {
-            assert!(l.len() <= max, "a delivered line is within the cap");
-            out.push(l.to_vec());
-        }
-    }
-    if let Some(l) = d.finish().ok()? {
-        out.push(l.to_vec());
-    }
-    Some(out)
-}
-
-/// 4: line framing is split invariant (a CR before the LF stripped across
-/// a boundary) and agrees with a naive splitter.
-pub(crate) fn prop_lines_split_invariant(bytes: &[u8], cuts: &[u8], max: usize) {
-    let whole = lines_run(&[bytes], max);
-    let parts = lines_run(&split(bytes, cuts), max);
-    assert_eq!(whole, parts, "chunking changed the lines");
-    let mut naive: Vec<Vec<u8>> = bytes.split(|&b| b == b'\n').map(<[u8]>::to_vec).collect();
-    if naive.last().is_some_and(Vec::is_empty) {
-        naive.pop();
-    }
-    for l in &mut naive {
-        if l.last() == Some(&b'\r') {
-            l.pop();
-        }
-    }
-    let expected = (!naive.iter().any(|l| l.len() > max)).then_some(naive);
-    assert_eq!(whole, expected, "lines differ from the naive split");
-}
 
 /// 12: `expected_len` agrees with RFC 9110 §8.6 on the given values.
 pub(crate) fn prop_expected_len(values: &[&[u8]], status: u16, chunked: bool) {
@@ -566,10 +466,7 @@ pub(crate) fn prop_debug_redacts(tag: u64) {
 /// invariants: no `Ok` after `Err`, nothing after the end, bytes
 /// conserved, flow control at the level the buffer implies.
 pub(crate) fn prop_exchange(ops: &[(u8, u16)], window: u16) {
-    use std::pin::Pin;
     use std::task::{Context, Poll, Waker};
-
-    use futures_core::Stream;
 
     use crate::exchange::{BodyStream, Head, Pushed};
 
@@ -590,7 +487,7 @@ pub(crate) fn prop_exchange(ops: &[(u8, u16)], window: u16) {
                     pushed += chunk.len();
                 }
             }
-            2 => match Pin::new(&mut rx).poll_next(&mut cx) {
+            2 => match rx.poll_chunk(&mut cx) {
                 Poll::Ready(Some(Ok(b))) => {
                     assert!(!failed && !done, "no Ok after Err or end");
                     popped += b.len();
@@ -613,17 +510,14 @@ pub(crate) fn prop_exchange(ops: &[(u8, u16)], window: u16) {
         }
         rx.check();
         if done {
-            assert!(
-                matches!(Pin::new(&mut rx).poll_next(&mut cx), Poll::Ready(None)),
-                "fused"
-            );
+            assert!(matches!(rx.poll_chunk(&mut cx), Poll::Ready(None)), "fused");
         }
     }
     if !ended {
         tx.close_withheld();
     }
     loop {
-        match Pin::new(&mut rx).poll_next(&mut cx) {
+        match rx.poll_chunk(&mut cx) {
             Poll::Ready(Some(Ok(b))) => popped += b.len(),
             Poll::Ready(Some(Err(_))) => failed = true,
             Poll::Ready(None) => break,
@@ -701,73 +595,6 @@ mod harnesses {
                 "{code}"
             );
         }
-    }
-
-    #[test]
-    fn sse_split_invariant() {
-        bolero::check!()
-            .with_type::<(Vec<u8>, Vec<u8>, u8)>()
-            .for_each(|(bytes, cuts, max)| {
-                prop_sse_split_invariant(bytes, cuts, usize::from(*max).max(1) * 4);
-            });
-    }
-
-    /// SSE-shaped input (fields, colons, CR / LF, a BOM): random bytes
-    /// rarely form events.
-    #[test]
-    fn sse_split_invariant_tokens() {
-        const TOKENS: [&[u8]; 12] = [
-            b"data",
-            b"id",
-            b"event",
-            b"retry",
-            b":",
-            b": ",
-            b"\r",
-            b"\n",
-            b"\r\n",
-            b"x",
-            b"\xEF\xBB\xBF",
-            b"12",
-        ];
-        bolero::check!()
-            .with_type::<(Vec<u8>, Vec<u8>, u8)>()
-            .for_each(|(toks, cuts, max)| {
-                let bytes: Vec<u8> = toks
-                    .iter()
-                    .flat_map(|&t| TOKENS[usize::from(t) % TOKENS.len()].iter().copied())
-                    .collect();
-                prop_sse_split_invariant(&bytes, cuts, usize::from(*max % 32).max(1));
-                prop_sse_split_invariant(&bytes, cuts, 1 << 20);
-            });
-    }
-
-    /// Exhaustive: every input over `{\r, \n, a, :}` up to 5 bytes, every cut.
-    #[test]
-    fn sse_small_domain_exhaustive() {
-        const A: [u8; 4] = *b"\r\na:";
-        for len in 0..=5u32 {
-            for mut n in 0..4usize.pow(len) {
-                let mut bytes = Vec::new();
-                for _ in 0..len {
-                    bytes.push(A[n % 4]);
-                    n /= 4;
-                }
-                for cut in 0..=bytes.len() as u8 {
-                    prop_sse_split_invariant(&bytes, &[cut], 3);
-                    prop_lines_split_invariant(&bytes, &[cut], 3);
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn lines_split_invariant() {
-        bolero::check!()
-            .with_type::<(Vec<u8>, Vec<u8>, u8)>()
-            .for_each(|(bytes, cuts, max)| {
-                prop_lines_split_invariant(bytes, cuts, usize::from(*max));
-            });
     }
 
     #[test]
@@ -922,77 +749,6 @@ mod harnesses {
 }
 
 // L4: every input up to the bound.
-
-/// Line spans found by a scan: up to 4 `(start, end)` pairs.
-#[cfg(kani)]
-#[derive(PartialEq, Eq)]
-struct Spans {
-    at: [(u8, u8); 4],
-    n: usize,
-}
-
-#[cfg(kani)]
-impl Spans {
-    fn push(&mut self, start: usize, end: usize) {
-        self.at[self.n] = (start as u8, end as u8);
-        self.n += 1;
-    }
-
-    /// Scan `bytes[from..]` with [`crate::sse::next_line`]: `true` when
-    /// the scan stopped on a CR at the very end (an open CRLF).
-    fn scan(&mut self, bytes: &[u8], from: usize) -> (usize, bool) {
-        let mut pos = from;
-        while let Some((len, used, open)) = crate::sse::next_line(&bytes[pos..]) {
-            self.push(pos, pos + len);
-            pos += used;
-            if open {
-                return (pos, true);
-            }
-        }
-        (pos, false)
-    }
-}
-
-/// Every 4-byte input over `{\r, \n, a}` and every cut: the lines found
-/// in one piece equal those found in two, where a CR ending the first
-/// piece swallows an LF starting the second (the decoders' `skip_lf`).
-#[cfg(kani)]
-#[kani::proof]
-#[kani::unwind(6)]
-fn lines_split_invariant_bounded() {
-    let picks: [u8; 4] = kani::any();
-    let bytes = picks.map(|p| [b'\r', b'\n', b'a'][usize::from(p % 3)]);
-    let cut: usize = kani::any();
-    kani::assume(cut <= 4);
-    let mut whole = Spans {
-        at: [(0, 0); 4],
-        n: 0,
-    };
-    whole.scan(&bytes, 0);
-    let mut parts = Spans {
-        at: [(0, 0); 4],
-        n: 0,
-    };
-    let (pos, open) = parts.scan(&bytes[..cut], 0);
-    let resume = if open && bytes.get(cut) == Some(&b'\n') {
-        cut + 1
-    } else if open {
-        cut
-    } else {
-        pos
-    };
-    // The unscanned tail of the first piece is carried in front of the second.
-    let mut rest = Spans {
-        at: [(0, 0); 4],
-        n: 0,
-    };
-    rest.scan(&bytes, resume);
-    for k in 0..rest.n {
-        parts.at[parts.n] = rest.at[k];
-        parts.n += 1;
-    }
-    assert!(whole == parts, "same lines");
-}
 
 #[cfg(kani)]
 #[kani::proof]

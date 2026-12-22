@@ -6,6 +6,8 @@
 //! - [`Turn`] carries those steps out on a [`Host`], which supplies HTTP,
 //!   tools and a timer as plain futures. It spawns nothing and needs no
 //!   particular runtime: poll it from anywhere.
+//! - [`Tool`] is what a host keeps a list of: built-in commands, and later
+//!   MCP servers or subagents.
 //!
 //! Neither knows of terminals, files, processes, environment variables or
 //! sessions; those belong to whoever embeds the crate.
@@ -23,9 +25,11 @@ extern crate alloc;
 
 mod core;
 mod drive;
+mod tool;
 
 #[cfg(test)]
 mod verify;
 
 pub use crate::core::{Agent, CANCELLED, Config, MAX_RETRIES, Model, Outcome, Step};
 pub use drive::{Body, Event, Host, Progress, Response, Running, Turn};
+pub use tool::{Ready, Tool};

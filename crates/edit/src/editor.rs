@@ -140,7 +140,7 @@ pub struct Editor {
     kills: KillRing,
     menu: Menu,
     /// Esc hid the menu: no queries until the text changes.
-    dismissed: bool,
+    dismissed: Option<u64>,
     /// The `(rev, cursor)` last seen by [`Editor::wants_suggestions`].
     asked: Option<(u64, usize)>,
     search: Option<Search>,
@@ -170,7 +170,7 @@ impl Editor {
             undo: Undo::default(),
             kills: KillRing::default(),
             menu: Menu::default(),
-            dismissed: false,
+            dismissed: None,
             asked: None,
             search: None,
             last_query: String::new(),
@@ -253,7 +253,7 @@ impl Editor {
         self.history.rewind();
         self.undo.clear();
         self.menu.close();
-        self.dismissed = false;
+        self.dismissed = None;
         self.asked = None;
         self.search = None;
         self.last = Last::Other;
@@ -284,11 +284,8 @@ impl Editor {
         if self.asked == Some(key) {
             return None;
         }
-        if self.asked.is_some_and(|(rev, _)| rev != key.0) {
-            self.dismissed = false;
-        }
         self.asked = Some(key);
-        if self.search.is_some() || self.dismissed || self.buf.token_ends_at(key.1) {
+        if self.search.is_some() || self.is_dismissed() || self.buf.token_ends_at(key.1) {
             self.menu.close();
             return None;
         }
@@ -296,6 +293,11 @@ impl Editor {
             rev: key.0,
             cursor: key.1,
         })
+    }
+
+    /// The user hid the list for this very text.
+    fn is_dismissed(&self) -> bool {
+        self.dismissed == Some(self.buf.rev())
     }
 
     /// Show `items`, accepting which replaces `text[start..cursor]`. Ignored
@@ -313,7 +315,7 @@ impl Editor {
             return false;
         }
         let ok = self.search.is_none()
-            && !self.dismissed
+            && !self.is_dismissed()
             && start <= now.1
             && self.buf.is_edit_point(start)
             && !self.buf.token_ends_at(now.1);
@@ -506,7 +508,12 @@ impl Editor {
                 Outcome::Changed
             }
             Action::Complete => Outcome::Bell,
-            Action::CompletePrev | Action::Dismiss | Action::Ignore => Outcome::Nothing,
+            Action::Dismiss => {
+                // Suggestions still on their way are not wanted either.
+                self.dismissed = Some(self.buf.rev());
+                Outcome::Nothing
+            }
+            Action::CompletePrev | Action::Ignore => Outcome::Nothing,
         }
     }
 
@@ -519,7 +526,7 @@ impl Editor {
             Action::MoveDown | Action::HistoryNext => self.menu.step(false),
             Action::Dismiss => {
                 self.menu.close();
-                self.dismissed = true;
+                self.dismissed = Some(self.buf.rev());
             }
             Action::Complete | Action::Accept => {
                 let start = self.menu.start();
@@ -669,7 +676,7 @@ impl Editor {
                 "menu start {start} not an edit point before {cursor}"
             );
             assert!(
-                self.search.is_none() && !self.dismissed,
+                self.search.is_none() && !self.is_dismissed(),
                 "menu open while searching or dismissed"
             );
         }

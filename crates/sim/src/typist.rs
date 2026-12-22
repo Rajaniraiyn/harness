@@ -59,10 +59,14 @@ pub enum Act {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Wait {
-    /// At least this many exchanges ended (closed, failed, cancelled).
+    /// The first `n` turns ran to their end.
     Ended(usize),
-    /// Exchange `n` (0-based) delivered some of its body.
+    /// Turn `n` (0-based) was answered something.
     Streaming(usize),
+    /// Turn `n` (0-based) runs a tool, or is over.
+    Tool(usize),
+    /// No exchange is under way.
+    Idle,
     /// A screen row below the cursor's (where menus show) contains the text.
     Shown(String),
     /// No output for this long.
@@ -380,13 +384,25 @@ impl Typist {
                 let Some(log) = self.obs.server.clone() else {
                     return false;
                 };
-                n.until(max, || log.ended() >= *k).await
+                n.until(max, || log.over(*k)).await
+            }
+            Wait::Tool(i) => {
+                let Some(log) = self.obs.server.clone() else {
+                    return false;
+                };
+                n.until(max, || log.ran_tool(*i)).await
+            }
+            Wait::Idle => {
+                let Some(log) = self.obs.server.clone() else {
+                    return false;
+                };
+                n.until(max, || log.idle()).await
             }
             Wait::Streaming(i) => {
                 let Some(log) = self.obs.server.clone() else {
                     return false;
                 };
-                n.until(max, || log.streamed(*i) || log.ended() > *i).await
+                n.until(max, || log.streamed(*i)).await
             }
             Wait::Shown(text) => {
                 let term = self.obs.term.clone();

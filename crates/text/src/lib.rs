@@ -19,15 +19,6 @@ mod verify;
 /// Columns a tab occupies (fixed, not tab stops: input is painted, not printed).
 pub const TAB_COLS: usize = 4;
 
-/// Clamp `at` to `s.len()` and back to a char boundary.
-fn floor_char(s: &str, at: usize) -> usize {
-    let mut at = at.min(s.len());
-    while !s.is_char_boundary(at) {
-        at -= 1;
-    }
-    at
-}
-
 /// Two adjacent ASCII bytes are a grapheme boundary unless they are `\r\n`.
 fn ascii_pair_boundary(s: &[u8], at: usize) -> Option<bool> {
     let (a, b) = (*s.get(at.checked_sub(1)?)?, *s.get(at)?);
@@ -52,7 +43,7 @@ pub fn is_boundary(s: &str, at: usize) -> bool {
 
 /// The first boundary strictly after `at` (or `s.len()`).
 pub fn next_boundary(s: &str, at: usize) -> usize {
-    let at = floor_char(s, at);
+    let at = s.floor_char_boundary(at);
     if at >= s.len() {
         return s.len();
     }
@@ -69,7 +60,7 @@ pub fn next_boundary(s: &str, at: usize) -> usize {
 
 /// The last boundary strictly before `at` (or 0).
 pub fn prev_boundary(s: &str, at: usize) -> usize {
-    let at = floor_char(s, at);
+    let at = s.floor_char_boundary(at);
     if at == 0 {
         return 0;
     }

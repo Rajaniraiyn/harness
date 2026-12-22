@@ -13,6 +13,14 @@ pub(crate) struct Spec {
     pub(crate) help: &'static str,
 }
 
+impl Spec {
+    /// `/name <args>`.
+    pub(crate) fn usage(&self) -> String {
+        let gap = if self.args.is_empty() { "" } else { " " };
+        format!("/{}{gap}{}", self.name, self.args)
+    }
+}
+
 /// Every command, in menu order.
 pub(crate) const COMMANDS: &[Spec] = &[
     Spec {
@@ -27,8 +35,8 @@ pub(crate) const COMMANDS: &[Spec] = &[
     },
     Spec {
         name: "model",
-        args: "<name>",
-        help: "show or switch the model",
+        args: "[id]",
+        help: "list the models, or switch",
     },
     Spec {
         name: "exit",
@@ -77,10 +85,45 @@ pub(crate) fn parse(line: &str) -> Option<Command<'_>> {
     })
 }
 
+const MODEL: &str = "/model ";
+/// Suggestions at most.
+const MAX_MODELS: usize = 50;
+
+/// Whether `text` is about to name a model.
+pub(crate) fn names_model(text: &str) -> bool {
+    text.starts_with(MODEL)
+}
+
 /// Menu items while the cursor is in a `/word` at the very start of the
 /// input: commands whose name starts with what is typed. None once the word
 /// is exactly a command and the only match (Enter then submits it).
-pub(crate) fn suggest(text: &str, cursor: usize) -> Option<(usize, Vec<Suggestion>)> {
+///
+/// After `/model `, the `models` on offer (id and name) that contain it.
+pub(crate) fn suggest<'a>(
+    text: &str,
+    cursor: usize,
+    models: impl Iterator<Item = (String, &'a str)>,
+) -> Option<(usize, Vec<Suggestion>)> {
+    if names_model(text) {
+        let typed = text.get(MODEL.len()..cursor)?;
+        let hits: Vec<Suggestion> = models
+            .filter_map(|(id, name)| {
+                let at = id.find(typed)?;
+                Some(
+                    Suggestion::new(id.clone())
+                        .label(id)
+                        .detail(name)
+                        .marks((at..at + typed.len()).collect(), Vec::new()),
+                )
+            })
+            .take(MAX_MODELS)
+            .collect();
+        // Typed in full: Enter submits it.
+        let done = hits.iter().any(|h| {
+            h.label == typed || h.label.split_once('/').is_some_and(|(_, id)| id == typed)
+        });
+        return (!done && !hits.is_empty()).then_some((MODEL.len(), hits));
+    }
     let typed = text.get(..cursor)?.strip_prefix('/')?;
     if typed.contains(char::is_whitespace) || !text.starts_with('/') {
         return None;
@@ -137,7 +180,8 @@ mod tests {
     #[test]
     fn menu_at_line_start() {
         let names = |t: &str, c: usize| {
-            suggest(t, c).map(|(s, v)| (s, v.into_iter().map(|i| i.label).collect::<Vec<_>>()))
+            suggest(t, c, std::iter::empty())
+                .map(|(s, v)| (s, v.into_iter().map(|i| i.label).collect::<Vec<_>>()))
         };
         assert_eq!(
             names("/", 1),
@@ -153,8 +197,20 @@ mod tests {
         );
         assert_eq!(names("/m", 2), Some((0, vec!["/model".into()])));
         assert_eq!(names("/exit", 5), None, "exactly a command: Enter submits");
-        assert_eq!(names("/model x", 8), None, "past the word");
+        assert_eq!(names("/model x", 8), None, "nothing on offer");
         assert_eq!(names("a /m", 4), None, "not at the start");
         assert_eq!(names("/x", 2), Some((0, vec![])));
+        let models = || [("a/m-1".to_owned(), "M 1"), ("a/m-12".to_owned(), "")].into_iter();
+        let ids = |t: &str| {
+            let (at, items) = suggest(t, t.len(), models())?;
+            Some((at, items.into_iter().map(|i| i.insert).collect::<Vec<_>>()))
+        };
+        assert_eq!(
+            ids("/model 1"),
+            Some((7, vec!["a/m-1".into(), "a/m-12".into()]))
+        );
+        assert_eq!(ids("/model a/m-12"), None, "in full: Enter submits");
+        assert_eq!(ids("/model a/m-1"), None);
+        assert_eq!(ids("/model z"), None);
     }
 }

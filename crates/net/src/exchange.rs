@@ -14,7 +14,6 @@ use std::task::{Context, Poll, Wake, Waker};
 use crate::http::{HeaderMap, Method, StatusCode, Version};
 use crate::url::Url;
 use bytes::{Bytes, BytesMut};
-use futures_core::Stream;
 use rt::sync::AtomicWaker;
 
 use crate::error::{NetError, TimeoutPhase};
@@ -657,9 +656,37 @@ impl BodyStream {
         self.shared.lock().version
     }
 
-    /// The next chunk (`None` at the end), without a combinator crate.
+    /// The next chunk (`None` at the end).
     pub async fn next_chunk(&mut self) -> Option<Result<Bytes, NetError>> {
-        std::future::poll_fn(|cx| Pin::new(&mut *self).poll_next(cx)).await
+        std::future::poll_fn(|cx| self.poll_chunk(cx)).await
+    }
+
+    /// See [`next_chunk`](Self::next_chunk).
+    pub fn poll_chunk(&mut self, cx: &mut Context<'_>) -> Poll<Option<Result<Bytes, NetError>>> {
+        let shared = &*self.shared;
+        let low = shared.high_water / 4;
+        let mut s = shared.lock();
+        let Some(item) = s.pop() else {
+            if s.closed {
+                return Poll::Ready(None);
+            }
+            // Registered under the lock: a push after this wakes us.
+            shared.waker.register(cx.waker());
+            return Poll::Pending;
+        };
+        let mut resume = None;
+        if let Ok(b) = &item {
+            s.buffered -= b.len();
+            if s.paused && s.buffered <= low {
+                s.paused = false;
+                resume.clone_from(&s.control);
+            }
+        }
+        drop(s);
+        if let Some(control) = resume {
+            shared.apply_flow(&control, false);
+        }
+        Poll::Ready(Some(item))
     }
 
     /// Structural invariants (tests and simulation call it after a step).
@@ -698,37 +725,6 @@ impl BodyStream {
     }
 }
 
-impl Stream for BodyStream {
-    type Item = Result<Bytes, NetError>;
-
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let shared = &*self.shared;
-        let low = shared.high_water / 4;
-        let mut s = shared.lock();
-        let Some(item) = s.pop() else {
-            if s.closed {
-                return Poll::Ready(None);
-            }
-            // Registered under the lock: a push after this wakes us.
-            shared.waker.register(cx.waker());
-            return Poll::Pending;
-        };
-        let mut resume = None;
-        if let Ok(b) = &item {
-            s.buffered -= b.len();
-            if s.paused && s.buffered <= low {
-                s.paused = false;
-                resume.clone_from(&s.control);
-            }
-        }
-        drop(s);
-        if let Some(control) = resume {
-            shared.apply_flow(&control, false);
-        }
-        Poll::Ready(Some(item))
-    }
-}
-
 impl Drop for BodyStream {
     fn drop(&mut self) {
         self.cancel();
@@ -760,7 +756,7 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn poll(rx: &mut BodyStream) -> Poll<Option<Result<Bytes, NetError>>> {
-        Pin::new(rx).poll_next(&mut Context::from_waker(Waker::noop()))
+        rx.poll_chunk(&mut Context::from_waker(Waker::noop()))
     }
 
     pub(crate) fn probe(tx: &ChunkSender) -> Arc<Probe> {

@@ -1,25 +1,23 @@
 //! Lower-level suites that run without the app, so a failure points at a
-//! crate: `net` (client + scripted server: SSE reassembly under every split,
+//! crate: `net` (client + scripted server: every byte under every split,
 //! faults, native and total deadlines, backpressure, cancel) and `paint`
 //! (decoder → editor → painter → screen, invariants after every step).
 
+use std::future::poll_fn;
 use std::panic::{self, AssertUnwindSafe};
-use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
 use edit::{Action, Editor, Outcome};
-use futures_core::Stream;
 use net::{NetError, Request, TimeoutPhase};
 use paint::{Painter, View};
 use rt::sim::Sim;
 use screen::Screen;
 
-use crate::json::{self, Value};
 use crate::notify::Notify;
 use crate::rng::Rng;
-use crate::transport::{End, ServerFaults, Shape, SimTransport};
-use crate::world::{ENDPOINT, Report, panic_message};
+use crate::transport::{CLAUDE, End, ServerFaults, Shape, SimTransport};
+use crate::world::{Report, panic_message};
 
 fn report(seed: u64, sim: &Sim, failures: Vec<String>, transcript: Vec<String>) -> Report {
     let trace = sim.trace();
@@ -42,20 +40,20 @@ fn report(seed: u64, sim: &Sim, failures: Vec<String>, transcript: Vec<String>) 
 /// What the client saw of one exchange.
 #[derive(Debug, PartialEq, Eq)]
 enum Seen {
-    /// Content reassembled, `[DONE]` seen.
-    Done(String),
+    /// The body, to its end.
+    Done(Vec<u8>),
     /// Status and body.
     Status(u16, String),
     /// `send` failed.
     SendErr(NetError),
-    /// The body failed after this content.
-    BodyErr(String, NetError),
-    /// The consumer dropped the body after this content.
-    Dropped(String),
+    /// The body failed after this much.
+    BodyErr(Vec<u8>, NetError),
+    /// The consumer dropped the body after this much.
+    Dropped(Vec<u8>),
 }
 
 async fn consume(client: &net::Client, drop_after: Option<usize>, slow: Option<Duration>) -> Seen {
-    let req = Request::post(ENDPOINT)
+    let req = Request::post(format!("{CLAUDE}/v1/messages"))
         .body(r#"{"model":"m","stream":true,"messages":[{"role":"user","content":"hi"}]}"#);
     let resp = match client.send(req).await {
         Ok(r) => r,
@@ -65,41 +63,26 @@ async fn consume(client: &net::Client, drop_after: Option<usize>, slow: Option<D
     if status != 200 {
         return match resp.bytes().await {
             Ok(b) => Seen::Status(status, String::from_utf8_lossy(&b).into_owned()),
-            Err(e) => Seen::BodyErr(String::new(), e),
+            Err(e) => Seen::BodyErr(Vec::new(), e),
         };
     }
-    let mut events = resp.events();
-    let mut text = String::new();
+    let mut body = resp.body;
+    let mut got = Vec::new();
     let mut n = 0;
-    while let Some(ev) = events.next_frame().await {
-        let ev = match ev {
-            Ok(ev) => ev,
-            Err(e) => return Seen::BodyErr(text, e),
-        };
-        let data = ev.data_str().unwrap_or("").to_owned();
-        if data == "[DONE]" {
-            return Seen::Done(text);
-        }
-        if let Ok(v) = json::parse(data.as_bytes())
-            && let Some(c) = v
-                .get("choices")
-                .and_then(Value::as_arr)
-                .and_then(|c| c.first())
-                .and_then(|c| c.get("delta"))
-                .and_then(|d| d.get("content"))
-                .and_then(Value::as_str)
-        {
-            text.push_str(c);
+    while let Some(chunk) = poll_fn(|cx| body.poll_chunk(cx)).await {
+        match chunk {
+            Ok(chunk) => got.extend_from_slice(&chunk),
+            Err(e) => return Seen::BodyErr(got, e),
         }
         n += 1;
         if drop_after.is_some_and(|k| n >= k) {
-            return Seen::Dropped(text);
+            return Seen::Dropped(got);
         }
         if let Some(d) = slow {
             rt::sleep(d).await;
         }
     }
-    Seen::BodyErr(text, NetError::Protocol("ended without [DONE]".into()))
+    Seen::Done(got)
 }
 
 /// The `net` suite for one seed.
@@ -135,7 +118,7 @@ pub fn net(seed: u64) -> Report {
         })
         .collect();
     if rng.chance(1, 4) {
-        server.log().fix(rng.urange(0, n - 1), Shape::Hang);
+        server.log().fix(0, Shape::Hang);
     }
     let log = server.log();
     let mut failures = Vec::new();
@@ -183,7 +166,6 @@ pub fn net(seed: u64) -> Report {
     }
     for (((e, s), took), (_, slow)) in ex.iter().zip(&outcomes).zip(&times).zip(&plans) {
         let i = e.index;
-        let reply = &e.plan.reply;
         if e.end.is_none() {
             failures.push(format!("exchange {i}: never ended ({s:?})"));
         }
@@ -210,25 +192,18 @@ pub fn net(seed: u64) -> Report {
             failures.push(format!("exchange {i}: idle timeout without an idle limit"));
         }
         match (&e.end, s) {
-            (Some(End::Complete), Seen::Done(text)) => {
-                if text != reply {
+            (Some(End::Complete), Seen::Done(got)) => {
+                if got[..] != e.body[..] {
                     failures.push(format!(
-                        "exchange {i}: reassembled {text:?}, sent {reply:?}"
+                        "exchange {i}: got {} bytes, sent {}",
+                        got.len(),
+                        e.body.len()
                     ));
                 }
             }
-            // `[DONE]` is the end for the reader: it may drop the body (or
-            // sleep past the idle limit) before the server's final line
-            // ending and close.
-            (_, Seen::Done(text)) if e.planned - e.pushed <= 1 => {
-                if text != reply {
-                    failures.push(format!(
-                        "exchange {i}: reassembled {text:?}, sent {reply:?}"
-                    ));
-                }
-            }
-            (_, Seen::Done(text)) => failures.push(format!(
-                "exchange {i}: client done ({text:?}) but server {:?}",
+            (_, Seen::Done(got)) => failures.push(format!(
+                "exchange {i}: client done ({} bytes) but server {:?}",
+                got.len(),
                 e.end
             )),
             (_, Seen::Status(code, body)) => {
@@ -239,10 +214,11 @@ pub fn net(seed: u64) -> Report {
                     ));
                 }
             }
-            (_, Seen::BodyErr(text, _) | Seen::Dropped(text)) => {
-                if !reply.starts_with(text.as_str()) {
+            (_, Seen::BodyErr(got, _) | Seen::Dropped(got)) => {
+                if !e.body.starts_with(got) {
                     failures.push(format!(
-                        "exchange {i}: partial {text:?} is not a prefix of {reply:?}"
+                        "exchange {i}: the {} bytes got are not the first sent",
+                        got.len()
                     ));
                 }
             }
@@ -282,13 +258,11 @@ fn backpressure(seed: u64) -> Vec<String> {
     let client = server.client(|o| o);
     let log = server.log();
     let got = sim.block_on(async {
-        let resp = client.send(Request::get(ENDPOINT)).await.expect("head");
+        let resp = client.send(Request::get(CLAUDE)).await.expect("head");
         let mut body = resp.body;
         let mut n = 0usize;
         let mut rng = Rng::derive(seed, "bp");
-        while let Some(chunk) =
-            std::future::poll_fn(|cx| Stream::poll_next(Pin::new(&mut body), cx)).await
-        {
+        while let Some(chunk) = poll_fn(|cx| body.poll_chunk(cx)).await {
             n += chunk.map_or(0, |c| c.len());
             if rng.chance(1, 8) {
                 rt::sleep(rng.ms(1, 30)).await;
@@ -298,8 +272,8 @@ fn backpressure(seed: u64) -> Vec<String> {
     });
     let e = &log.exchanges()[0];
     let mut bad = Vec::new();
-    if got != e.planned {
-        bad.push(format!("backpressure: got {got} of {} bytes", e.planned));
+    if got != e.body.len() {
+        bad.push(format!("backpressure: got {got} of {} bytes", e.body.len()));
     }
     if e.pauses == 0 {
         bad.push("backpressure: the server was never paused".into());
@@ -408,9 +382,7 @@ fn frame(
         cursor: ed.cursor(),
         tokens: &tokens,
         placeholder: "message",
-        menu: None,
-        footer: None,
-        unchanged: None,
+        ..View::default()
     };
     let size = paint::Size::new(cols as u16, rows as u16);
     if finish {

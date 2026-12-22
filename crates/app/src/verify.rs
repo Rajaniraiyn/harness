@@ -2,131 +2,11 @@
 //! of truth; the bolero harnesses (L1 random inputs, L2 `mise run fuzz app
 //! <name>`) only choose inputs.
 
-use std::fmt::Write as _;
-
-use paint::Style;
+use agent::Event;
 
 use crate::command;
-use crate::completion::{Event, events_split};
-use crate::json::{self, Message};
 use crate::mention::{mention, mention_text, mentioned_path};
-use crate::transcript::{Stream, line_text};
-
-/// Any bytes: the extractor neither panics nor invents fields from nothing
-/// it could not have read (a found string is at most the input's length,
-/// unescaping never grows text beyond 3 bytes per input byte).
-pub(crate) fn prop_json_total(doc: &[u8]) {
-    let f = json::fields(doc);
-    for s in [&f.content, &f.error].into_iter().flatten() {
-        assert!(
-            s.len() <= doc.len() * 3,
-            "{} bytes from {}",
-            s.len(),
-            doc.len()
-        );
-    }
-}
-
-/// An escape never reads past its input, and `\u` agrees with std's UTF-16
-/// decoder: a pair is one character, a lone surrogate is U+FFFD.
-pub(crate) fn prop_escape(s: &[u8]) {
-    let (_, used) = json::escape(s);
-    assert!(used <= s.len());
-}
-
-/// See [`prop_escape`]: two code units, written as `\uXXXX\uXXXX`.
-pub(crate) fn prop_escape_utf16(units: [u16; 2]) {
-    const HEX: &[u8; 16] = b"0123456789aBcDeF";
-    let mut s = *b"u0000\\u0000";
-    for (at, unit) in [1, 7].into_iter().zip(units) {
-        for k in 0..4 {
-            s[at + k] = HEX[usize::from(unit >> (12 - 4 * k)) & 15];
-        }
-    }
-    let first = char::decode_utf16(units).next();
-    let want = first.map_or(char::REPLACEMENT_CHARACTER, |c| {
-        c.unwrap_or(char::REPLACEMENT_CHARACTER)
-    });
-    let used = if want.len_utf16() == 2 { 11 } else { 5 };
-    assert_eq!(json::escape(&s), (want, used));
-}
-
-/// A string ends at its first quote not behind a backslash, and none is
-/// missed or invented.
-pub(crate) fn prop_split_string(s: &[u8]) {
-    let mut escaped = false;
-    let end = s.iter().position(|&b| {
-        let ends = b == b'"' && !escaped;
-        escaped = b == b'\\' && !escaped;
-        ends
-    });
-    match json::split_string(s) {
-        Some((inside, rest)) => {
-            assert_eq!(Some(inside.len()), end);
-            assert_eq!(inside.len() + 1 + rest.len(), s.len());
-        }
-        None => assert_eq!(end, None),
-    }
-}
-
-/// The encoder's string literal reads back exactly, at both known paths.
-pub(crate) fn prop_json_round_trip(s: &str) {
-    let mut lit = String::new();
-    json::push_str(&mut lit, s);
-    let err = format!("{{\"error\":{{\"message\":{lit}}}}}");
-    assert_eq!(
-        json::fields(err.as_bytes()).error.as_deref(),
-        Some(s),
-        "error path"
-    );
-    let delta = format!("{{\"choices\":[{{\"index\":0,\"delta\":{{\"content\":{lit}}}}}]}}");
-    assert_eq!(
-        json::fields(delta.as_bytes()).content.as_deref(),
-        Some(s),
-        "delta path"
-    );
-    // The request body is well-formed for the extractor too (no panic, and
-    // a message's text cannot leak out as a field).
-    let body = json::request(
-        s,
-        &[Message {
-            role: "user",
-            content: s.to_owned(),
-        }],
-    );
-    assert_eq!(json::fields(body.as_bytes()), json::Fields::default());
-}
-
-/// An SSE body of `deltas` (then `[DONE]`) decodes to exactly the
-/// non-empty deltas, wherever the body is cut.
-pub(crate) fn prop_sse_split(deltas: &[String], cuts: &[usize]) {
-    let mut body = String::new();
-    for d in deltas {
-        let mut lit = String::new();
-        json::push_str(&mut lit, d);
-        let _ = write!(
-            body,
-            "data: {{\"choices\":[{{\"delta\":{{\"content\":{lit}}}}}]}}\n\n"
-        );
-    }
-    body.push_str("data: [DONE]\n\n");
-    let mut want: Vec<Result<Event, String>> = deltas
-        .iter()
-        .filter(|d| !d.is_empty())
-        .map(|d| Ok(Event::Text(d.clone())))
-        .collect();
-    want.push(Ok(Event::Done));
-    assert_eq!(events_split(body.as_bytes(), cuts), want);
-}
-
-/// Any body bytes: the events do not depend on where the chunks end.
-pub(crate) fn prop_sse_bytes(body: &[u8], cuts: &[usize]) {
-    assert_eq!(
-        events_split(body, cuts),
-        events_split(body, &[]),
-        "split {cuts:?}"
-    );
-}
+use crate::transcript::Transcript;
 
 /// What a mention inserts reads back as the same path, and an inserted
 /// folder leaves the mention open on that folder.
@@ -148,7 +28,7 @@ pub(crate) fn prop_mention_round_trip(path: &str, quoted: bool) {
 pub(crate) fn prop_commands(text: &str, cursor: usize) {
     let _ = command::parse(text.trim());
     let cursor = cursor.min(text.len());
-    if let Some((start, items)) = command::suggest(text, cursor) {
+    if let Some((start, items)) = command::suggest(text, cursor, std::iter::empty()) {
         assert_eq!(start, 0);
         for i in items {
             assert!(i.insert.starts_with('/'), "{:?}", i.insert);
@@ -156,82 +36,94 @@ pub(crate) fn prop_commands(text: &str, cursor: usize) {
     }
 }
 
-/// ASCII streamed in any pieces wraps to the same lines as in one piece,
-/// and no line is wider than the row.
-pub(crate) fn prop_transcript(pieces: &[String], width: u8) {
-    let width = usize::from(width % 40) + 1;
-    let pieces: Vec<String> = pieces
-        .iter()
-        .map(|p| {
-            p.chars()
-                .filter(|c| c.is_ascii_graphic() || *c == ' ' || *c == '\n')
-                .collect()
-        })
-        .collect();
-    let run = |ps: &[String]| {
-        let mut s = Stream::default();
-        let mut out = Vec::new();
-        for p in ps {
-            s.push(p, width, Style::PLAIN, &mut out);
-        }
-        s.flush(Style::PLAIN, &mut out);
-        out.iter().map(line_text).collect::<Vec<_>>()
-    };
-    let lines = run(&pieces);
-    for l in &lines {
-        assert!(l.len() <= width && !l.contains('\n'), "{l:?} in {width}");
+/// What a turn shows, in order: printed lines, then the live one.
+fn shown(events: impl IntoIterator<Item = Event>) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut t = Transcript::default();
+    let mut print = |l: &[paint::Span<'_>]| lines.push(l.iter().map(|s| s.text).collect());
+    for e in events {
+        t.event(e, |name, _| name.to_owned(), &mut print);
     }
-    assert_eq!(lines, run(&[pieces.concat()]), "pieces {pieces:?}");
+    t.stop(&mut print);
+    assert_eq!(t.live().text, "", "nothing is left over");
+    lines
+}
+
+/// Prose comes out as it went in, line by line, however it was cut: only
+/// the empty lines it starts with are gone, and carriage returns before
+/// line ends. A line leaves in one piece unless it is huge.
+pub(crate) fn prop_prose(pieces: &[String]) {
+    let text = pieces.concat();
+    let lines = shown(pieces.iter().cloned().map(Event::Text));
+    let text = text.trim_start_matches(['\n', '\r']);
+    let mut want: Vec<_> = text
+        .split('\n')
+        .map(|l| l.trim_end_matches('\r').to_owned())
+        .collect();
+    if text.ends_with('\n') || text.is_empty() {
+        want.pop();
+    } else if let Some(last) = text.rsplit('\n').next() {
+        last.clone_into(want.last_mut().expect("a line"));
+    }
+    assert_eq!(lines, want);
+}
+
+/// A tool's output, however it was cut: its first ten lines and its last,
+/// and how many are missing. Tools running side by side show as if they ran
+/// one after the other.
+pub(crate) fn prop_output(tools: &[Vec<String>], order: &[u8]) {
+    let tools = &tools[..tools.len().min(4)];
+    let start = |nth| Event::Started {
+        nth,
+        name: format!("tool {nth}"),
+        input: String::new(),
+    };
+    let finish = |nth| Event::Finished { nth, error: None };
+    let output = |nth, text: &String| Event::Output {
+        nth,
+        text: text.clone(),
+    };
+    // Side by side: `order` picks whose turn it is.
+    let mut left: Vec<_> = tools.iter().map(|t| t.iter()).collect();
+    let mut events: Vec<Event> = (0..tools.len()).map(start).collect();
+    let mut open: Vec<usize> = (0..tools.len()).collect();
+    let mut order = order.iter();
+    while !open.is_empty() {
+        let at = usize::from(order.next().copied().unwrap_or(0)) % open.len();
+        match left[open[at]].next() {
+            Some(text) => events.push(output(open[at], text)),
+            None => events.push(finish(open.remove(at))),
+        }
+    }
+    let together = shown(events);
+    // One after the other, each in one piece.
+    let mut apart = Vec::new();
+    for (nth, pieces) in tools.iter().enumerate() {
+        if nth > 0 {
+            apart.push(String::new());
+        }
+        let all = pieces.concat();
+        let lines = shown([start(nth), output(nth, &all), finish(nth)]);
+        let count = all.lines().count();
+        let more = lines.iter().any(|l| l.starts_with("  \u{2026} "));
+        assert!(count <= 11 || more, "{count} lines: {lines:?}");
+        assert!(lines.len() <= 13, "{lines:?}");
+        if let Some(last) = all.lines().last().filter(|l| l.len() < 1_000) {
+            let last = last.trim_end_matches('\r');
+            assert!(
+                lines
+                    .last()
+                    .is_some_and(|l| l.trim_start().ends_with(last.trim_start()))
+            );
+        }
+        apart.extend(lines);
+    }
+    assert_eq!(together, apart);
 }
 
 #[cfg(test)]
 mod harness {
     use super::*;
-
-    #[test]
-    fn json_total() {
-        bolero::check!().for_each(prop_json_total);
-    }
-
-    #[test]
-    fn json_escapes() {
-        bolero::check!()
-            .with_type::<(Vec<u8>, [u16; 2])>()
-            .for_each(|(s, units)| {
-                prop_escape(s);
-                prop_split_string(s);
-                prop_escape_utf16(*units);
-            });
-        for pair in [
-            [0xd83d, 0xde00],
-            [0xd800, 0x41],
-            [0xdc00, 0xd800],
-            [0xdbff, 0xdfff],
-        ] {
-            prop_escape_utf16(pair);
-        }
-    }
-
-    #[test]
-    fn json_round_trip() {
-        bolero::check!()
-            .with_type::<String>()
-            .for_each(|s| prop_json_round_trip(s));
-    }
-
-    #[test]
-    fn sse_split() {
-        bolero::check!()
-            .with_type::<(Vec<String>, Vec<usize>)>()
-            .for_each(|(d, c)| prop_sse_split(d, c));
-    }
-
-    #[test]
-    fn sse_bytes() {
-        bolero::check!()
-            .with_type::<(Vec<u8>, Vec<usize>)>()
-            .for_each(|(b, c)| prop_sse_bytes(b, c));
-    }
 
     #[test]
     fn mention_round_trip() {
@@ -259,42 +151,36 @@ mod harness {
     }
 
     #[test]
-    fn transcript() {
+    fn prose() {
         bolero::check!()
-            .with_type::<(Vec<String>, u8)>()
-            .for_each(|(p, w)| prop_transcript(p, *w));
-        prop_transcript(&["abcde ".into(), "  x".into()], 4);
-    }
-}
-
-/// The parts that read bytes. The walk over whole documents (recursion and
-/// allocation, too much for CBMC) is left to `json_total`.
-#[cfg(kani)]
-mod proofs {
-    use super::{prop_escape, prop_escape_utf16, prop_split_string};
-
-    /// Every input of up to 12 bytes: longer than any escape.
-    #[kani::proof]
-    #[kani::unwind(6)]
-    fn escape_stays_inside() {
-        let s: [u8; 12] = kani::any();
-        let n: usize = kani::any_where(|&n| n <= s.len());
-        prop_escape(&s[..n]);
+            .with_type::<Vec<String>>()
+            .for_each(|p| prop_prose(p));
+        prop_prose(&["\n\na\r".into(), "\n\nb".into()]);
     }
 
-    /// Every pair of UTF-16 code units.
-    #[kani::proof]
-    #[kani::unwind(6)]
-    fn escape_is_utf16() {
-        prop_escape_utf16(kani::any());
+    /// Text that is mostly line breaks.
+    #[test]
+    fn output() {
+        const PIECES: [&str; 6] = ["\n", "a", "b c\n", "\n\n", "\r\n", "  x\n"];
+        type Input = (Vec<Vec<Vec<u8>>>, Vec<u8>);
+        bolero::check!()
+            .with_type::<Input>()
+            .for_each(|(tools, order)| {
+                let piece = |p: &Vec<u8>| -> String {
+                    let pieces = p.iter().map(|&i| PIECES[usize::from(i) % 6]);
+                    pieces.collect()
+                };
+                let tools: Vec<Vec<String>> =
+                    (tools.iter().map(|t| t.iter().map(piece).collect())).collect();
+                prop_output(&tools, order);
+            });
     }
 
-    /// Every input of up to 12 bytes.
-    #[kani::proof]
-    #[kani::unwind(14)]
-    fn strings_end_where_they_should() {
-        let s: [u8; 12] = kani::any();
-        let n: usize = kani::any_where(|&n| n <= s.len());
-        prop_split_string(&s[..n]);
+    #[test]
+    fn a_huge_line_goes_out_in_pieces() {
+        let word = "word ".repeat(10_000);
+        let lines = shown([Event::Text(word.clone())]);
+        assert!(lines.len() > 1 && lines.iter().all(|l| l.len() <= 16 << 10));
+        assert_eq!(lines.concat(), word);
     }
 }

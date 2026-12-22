@@ -7,7 +7,8 @@ use screen::Screen;
 
 use crate::scenario::{Flavor, NOISE_MODES, Piece, Session, Turn};
 use crate::terminal::TermStats;
-use crate::transport::{End, Exchange};
+use crate::tool::Call;
+use crate::transport::{Exchange, ToolRun};
 use crate::typist::TypistStats;
 
 /// Everything a run produced.
@@ -27,6 +28,8 @@ pub struct Outcome<'a> {
     pub typist: &'a TypistStats,
     /// The servers' record.
     pub exchanges: &'a [Exchange],
+    /// Every tool run.
+    pub tools: &'a [ToolRun],
     /// Tasks whose poll panicked.
     pub panicked: &'a [u64],
 }
@@ -112,7 +115,11 @@ pub fn check(o: &Outcome<'_>) -> Vec<String> {
     let s = o.session;
     // Piped sessions exit 1 when any reply failed (app contract); an
     // interactive session ends with Ctrl+D: 0.
-    let want = i32::from(s.flavor == Flavor::Piped && o.exchanges.iter().any(|e| !delivered(e)));
+    let failed = (0..s.turns.len()).any(|t| {
+        let last = o.exchanges.iter().rfind(|e| e.turn == t);
+        last.is_none_or(|e| !e.delivered() || e.plan.script.cut)
+    });
+    let want = i32::from(s.flavor == Flavor::Piped && failed);
     match o.exit {
         Ok(code) if *code == want => {}
         Ok(code) => bad.push(format!("exit status {code}, want {want}")),
@@ -126,7 +133,10 @@ pub fn check(o: &Outcome<'_>) -> Vec<String> {
         bad.push("the app exited before the script reached its end (no snapshot)".into());
     }
     modes(o, &mut bad);
-    exchanges(o, &mut bad);
+    for (t, turn) in s.turns.iter().enumerate() {
+        exchanges(o, t, turn, &mut bad);
+    }
+    tools(o, &mut bad);
     transcript(o, &mut bad);
     bad
 }
@@ -172,59 +182,180 @@ fn modes(o: &Outcome<'_>, bad: &mut Vec<String>) {
     }
 }
 
-fn exchanges(o: &Outcome<'_>, bad: &mut Vec<String>) {
+/// The requests of turn `t`: what each says, and that there is one after
+/// the other for a reason.
+fn exchanges(o: &Outcome<'_>, t: usize, turn: &Turn, bad: &mut Vec<String>) {
     let turns = &o.session.turns;
-    if o.exchanges.len() != turns.len() {
+    let count = o.exchanges.last().map_or(0, |e| e.turn + 1);
+    if t == 0 && count != turns.len() {
         bad.push(format!(
-            "{} exchanges for {} submitted messages",
-            o.exchanges.len(),
+            "{count} turns for {} submitted messages",
             turns.len()
         ));
     }
-    for (t, e) in turns.iter().zip(o.exchanges) {
+    // What was said since the last `/clear`.
+    let from = turns[..=t].iter().rposition(|t| t.cleared_before);
+    let said = &turns[from.unwrap_or(0)..=t];
+    let mut before: Option<&Exchange> = None;
+    let mut retries = 0;
+    for e in o.exchanges.iter().filter(|e| e.turn == t) {
         let i = e.index;
-        if let Some(b) = &e.bad_body {
-            bad.push(format!("exchange {i}: bad request body: {b}"));
-        }
-        if e.stream != Some(true) {
-            bad.push(format!("exchange {i}: stream = {:?}", e.stream));
-        }
-        if let Some(m) = &e.model
-            && *m != t.model
-        {
-            bad.push(format!("exchange {i}: model {m:?}, want {:?}", t.model));
-        }
-        if let Some(user) = &e.user {
-            let hay = normalize(user);
-            let mut pos = 0;
-            for n in message_needles(t) {
-                let Some(k) = hay[pos..].find(n.as_str()) else {
-                    bad.push(format!("exchange {i}: request lacks {n:?} (sent {user:?})"));
-                    break;
-                };
-                pos += k + n.len();
+        let asked = match &e.asked {
+            Ok(asked) => asked,
+            Err(why) => {
+                bad.push(format!("exchange {i}: bad request body: {why}"));
+                continue;
             }
+        };
+        if !asked.stream {
+            bad.push(format!("exchange {i}: asks for no stream"));
+        }
+        let provider = if e.request.contains(crate::transport::CLAUDE) {
+            "anthropic"
+        } else {
+            "openai"
+        };
+        let model = format!("{provider}/{}", asked.model);
+        if model != turn.model {
+            bad.push(format!(
+                "exchange {i}: model {model:?}, want {:?}",
+                turn.model
+            ));
+        }
+        users(i, &asked.users, said, bad);
+        // Why it was sent, and with what results.
+        let results = &asked.results;
+        match before {
+            Some(b) if b.delivered() => {
+                let calls = &b.plan.calls;
+                let answered = calls.iter().zip(results).all(|(c, r)| c.answered_by(r));
+                if calls.is_empty() {
+                    bad.push(format!("exchange {i}: nothing was left to ask"));
+                } else if calls.len() != results.len() || !answered {
+                    bad.push(format!("exchange {i}: results {results:?} for {calls:?}"));
+                }
+                retries = 0;
+            }
+            Some(b) => {
+                if b.pushed >= b.spoken && b.status == Some(200) {
+                    bad.push(format!("exchange {i}: asks again after half a reply"));
+                }
+                if !b.transient() {
+                    bad.push(format!("exchange {i}: asks again after {:?}", b.end));
+                }
+                if b.asked != e.asked {
+                    bad.push(format!("exchange {i}: a retry asks something else"));
+                }
+                retries += 1;
+                if retries > agent::MAX_RETRIES {
+                    bad.push(format!("exchange {i}: retry {retries}"));
+                }
+            }
+            None if !results.is_empty() => {
+                bad.push(format!("exchange {i}: results {results:?} of nothing"));
+            }
+            None => {}
         }
         if e.end.is_none() {
             bad.push(format!("exchange {i}: still running after the app exited"));
         }
+        before = Some(e);
+    }
+    let Some(last) = before.filter(|_| !turn.cancel) else {
+        return;
+    };
+    let i = last.index;
+    if last.delivered() && !last.plan.calls.is_empty() {
+        bad.push(format!("exchange {i}: its tool calls were not answered"));
+    }
+    let silent = last.pushed < last.silent || last.status != Some(200);
+    if !last.delivered() && silent && last.transient() && retries < agent::MAX_RETRIES {
+        bad.push(format!("exchange {i}: gave up after {retries} retries"));
     }
 }
 
-/// The server delivered the whole reply: it closed, or the reader stopped
-/// at `[DONE]` and dropped the body before the close (at most the final
-/// line ending unsent).
-pub fn delivered(e: &Exchange) -> bool {
-    e.status == Some(200)
-        && match e.end {
-            Some(End::Complete) => true,
-            Some(End::Cancelled | End::Gone) => e.planned - e.pushed <= 1,
-            _ => false,
+/// Exchange `i` sends every message of `said`, each once.
+fn users(i: usize, users: &[String], said: &[Turn], bad: &mut Vec<String>) {
+    if users.len() != said.len() {
+        bad.push(format!(
+            "exchange {i}: {} user messages, want {}",
+            users.len(),
+            said.len()
+        ));
+    }
+    for (user, turn) in users.iter().zip(said) {
+        let hay = normalize(user);
+        let mut pos = 0;
+        for n in message_needles(turn) {
+            let Some(k) = hay[pos..].find(n.as_str()) else {
+                bad.push(format!("exchange {i}: request lacks {n:?} (sent {user:?})"));
+                break;
+            };
+            pos += k + n.len();
         }
+    }
 }
 
-fn reply_complete(t: &Turn, e: Option<&Exchange>) -> bool {
-    !t.cancel && e.is_some_and(delivered)
+/// Every call ran once (if the user let it), nothing else did, and nothing
+/// runs any longer.
+fn tools(o: &Outcome<'_>, bad: &mut Vec<String>) {
+    let calls = || o.exchanges.iter().flat_map(|e| &e.plan.calls);
+    for run in o.tools {
+        if !calls().any(|c| matches!(c, Call::Run(i) if i.id == run.id)) {
+            bad.push(format!("tool {} ran uncalled", run.id));
+        }
+    }
+    for run in o.tools.iter().filter(|r| !r.over) {
+        bad.push(format!("tool {} still runs after the app exited", run.id));
+    }
+    for e in o.exchanges {
+        for call in &e.plan.calls {
+            let Call::Run(input) = call else { continue };
+            let runs = o.tools.iter().filter(|r| r.id == input.id).count();
+            let cancelled = o.session.turns.get(e.turn).is_none_or(|t| t.cancel);
+            let want = usize::from(e.delivered());
+            if runs > want || runs < want && !cancelled {
+                bad.push(format!("tool {} ran {runs} times, want {want}", input.id));
+            }
+        }
+    }
+}
+
+/// Something the app shows of a reply: a word found nowhere else, and the
+/// lines it comes in.
+struct Item {
+    word: String,
+    lines: Vec<String>,
+}
+
+/// What `e` shows: reasoning, prose, then its tools in order.
+fn shown(e: &Exchange, piped: bool) -> Vec<Item> {
+    let script = &e.plan.script;
+    let mut items = Vec::new();
+    let mut prose = |pieces: &[String]| {
+        let lines = needles(&pieces.concat());
+        if let Some(word) = lines.first().and_then(|l| l.split(' ').next()) {
+            items.push(Item {
+                word: word.to_owned(),
+                lines,
+            });
+        }
+    };
+    if !piped {
+        prose(&script.thinking);
+    }
+    prose(&script.text);
+    for call in &e.plan.calls {
+        if let Call::Run(input) = call
+            && !piped
+        {
+            items.push(Item {
+                word: input.title(),
+                lines: input.shown(),
+            });
+        }
+    }
+    items
 }
 
 /// Collects transcript findings; with stale frames on the screen (a size
@@ -249,6 +380,20 @@ impl Sink<'_> {
     }
 }
 
+/// Everything the replies of a turn show, and whether it must show whole.
+fn replies<'a>(
+    o: &'a Outcome<'_>,
+    turn: &'a Turn,
+    piped: bool,
+) -> impl Iterator<Item = (Item, bool)> + 'a {
+    let t = o.session.turns.iter().position(|t| t.nonce == turn.nonce);
+    let of = o.exchanges.iter().filter(move |e| Some(e.turn) == t);
+    of.flat_map(move |e| {
+        let whole = !turn.cancel && e.delivered();
+        shown(e, piped).into_iter().map(move |i| (i, whole))
+    })
+}
+
 /// Row (in `tr`'s coordinates) where the last expected item of `checked`
 /// starts: the snapshot is compared in its own rows (a later resize
 /// reflows the final screen and shifts every row).
@@ -264,14 +409,11 @@ fn last_row_in(tr: &Transcript, checked: &[Turn], o: &Outcome<'_>, piped: bool) 
                 Err(_) => continue,
             }
         }
-        let Some(e) = o.exchanges.get(t.exchange) else {
-            continue;
-        };
-        if reply_complete(t, Some(e))
-            && let Ok((start, end)) = tr.find_seq(pos, &needles(&e.plan.reply))
-        {
-            last = last.max(tr.row_of(start));
-            pos = end;
+        for (item, _) in replies(o, t, piped).filter(|(_, whole)| *whole) {
+            if let Ok((start, end)) = tr.find_seq(pos, &item.lines) {
+                last = last.max(tr.row_of(start));
+                pos = end;
+            }
         }
     }
     last
@@ -327,28 +469,21 @@ fn transcript(o: &Outcome<'_>, bad: &mut Vec<String>) {
                 }
             }
         }
-        let e = o.exchanges.get(t.exchange);
-        let Some(e) = e else { continue };
-        let reply = needles(&e.plan.reply);
-        let rn = reply
-            .first()
-            .and_then(|l| l.split(' ').next())
-            .unwrap_or("");
-        let got = if rn.is_empty() { 0 } else { tr.count(rn) };
-        if reply_complete(t, Some(e)) {
-            if got == 0 {
-                bad.missing(format!("reply {rn} shown 0 times, want 1"));
-            } else if got > 1 {
-                bad.extra(format!("reply {rn} shown {got} times, want 1"));
+        for (item, whole) in replies(o, t, piped) {
+            let Item { word, lines } = item;
+            let got = tr.count(&word);
+            if got > 1 && !t.replies_may_repeat {
+                bad.extra(format!("{word} shown {got} times, want 1"));
             }
-            match tr.find_seq(pos, &reply) {
+            if !whole {
+                continue;
+            }
+            match tr.find_seq(pos, &lines) {
                 Ok((_, end)) => pos = end,
                 Err(n) => bad.missing(format!(
-                    "reply {rn} not shown in order after its message: missing {n:?}"
+                    "{word} not shown in order after its message: missing {n:?}"
                 )),
             }
-        } else if got > 1 {
-            bad.extra(format!("partial reply {rn} shown {got} times"));
         }
     }
     for t in &turns[..first] {

@@ -4,39 +4,148 @@
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
+use agent::{Progress, Running, Tool};
+use llm::testing::{self, Asked, Script};
+use llm::{Provider, ToolResult};
 use net::transport::{ChunkSender, Head, Prepared, Transport};
 use net::{HeaderMap, NetError, StatusCode};
 use os::{Size, TermEvent};
 use rt::sim::Sim;
 
 use crate::testing::{MemFs, ScriptTerm, Seen};
-use crate::{AgentConfig, Caps, Config, run};
+use crate::{Caps, Config, run};
 
 const MS: Duration = Duration::from_millis(1);
 
-/// Exchanges the client started, for the test's server task to answer.
+/// What the server does with a request.
+enum Answer {
+    /// These events, one every 10 ms.
+    Say(Script),
+    /// This status and body.
+    Status(u16, &'static str),
+}
+
+/// A server speaking both protocols. Without an answer left it says the
+/// last message back, a word every 20 ms.
 #[derive(Default)]
 struct Server {
-    started: Mutex<VecDeque<(Prepared, ChunkSender)>>,
+    answers: Mutex<VecDeque<Answer>>,
+    asked: Mutex<Vec<(String, Asked)>>,
+}
+
+impl Server {
+    fn with(answers: impl IntoIterator<Item = Answer>) -> Arc<Self> {
+        Arc::new(Self {
+            answers: Mutex::new(answers.into_iter().collect()),
+            asked: Mutex::default(),
+        })
+    }
 }
 
 impl Transport for Server {
     fn start(&self, req: Prepared, tx: ChunkSender) -> Result<(), NetError> {
-        self.started.lock().unwrap().push_back((req, tx));
+        let answer = |status, body: &str| {
+            let status = StatusCode::from_u16(status).unwrap();
+            tx.respond(Head::with_status(status, HeaderMap::new(), None));
+            tx.push(body.as_bytes());
+            tx.close();
+        };
+        let url = req.url.to_string();
+        let claude = url.contains("claude.test");
+        if url.contains("/models") {
+            answer(
+                200,
+                if claude {
+                    r#"{"data":[{"id":"claude-a","display_name":"Claude A","max_tokens":9}],"has_more":false}"#
+                } else {
+                    r#"{"object":"list","data":[{"id":"gpt-a","object":"model"}]}"#
+                },
+            );
+            return Ok(());
+        }
+        let key = if claude { "x-api-key" } else { "authorization" };
+        let key = req.headers.get(key).and_then(|v| v.to_str()).unwrap_or("");
+        let body = std::str::from_utf8(req.body.as_deref().unwrap_or_default()).unwrap();
+        let asked = testing::asked(body).unwrap();
+        let echo = asked.users.last().cloned().unwrap_or_default();
+        self.asked.lock().unwrap().push((key.to_owned(), asked));
+        let (script, gap) = match self.answers.lock().unwrap().pop_front() {
+            Some(Answer::Status(status, body)) => {
+                answer(status, body);
+                return Ok(());
+            }
+            Some(Answer::Say(script)) => (script, 10 * MS),
+            None => {
+                let words = echo.split_inclusive(char::is_whitespace);
+                let text = words.map(str::to_owned).collect();
+                (
+                    Script {
+                        text,
+                        ..Script::default()
+                    },
+                    20 * MS,
+                )
+            }
+        };
+        let protocol = if claude { "anthropic" } else { "openai" };
+        let events = testing::events(protocol, &script, &mut |s| json::encode(s));
+        drop(rt::spawn(async move {
+            tx.respond(Head::with_status(StatusCode::OK, HeaderMap::new(), None));
+            for event in events {
+                tx.push(testing::body(&[event]).as_bytes());
+                rt::sleep(gap).await;
+            }
+            tx.close();
+        }));
         Ok(())
     }
 }
 
-impl Server {
-    async fn accept(&self) -> (Prepared, ChunkSender) {
-        loop {
-            if let Some(x) = self.started.lock().unwrap().pop_front() {
-                return x;
-            }
-            rt::sleep(MS).await;
+/// A tool that says `n` lines, one every 10 ms.
+struct Count;
+
+struct Counting(u64, u64, Option<rt::Sleep>);
+
+impl Tool for Count {
+    fn spec(&self) -> llm::Tool {
+        llm::Tool {
+            name: "count".into(),
+            description: "Counts.".into(),
+            schema: r#"{"type":"object"}"#.into(),
         }
+    }
+
+    fn start(&self, input: &str) -> Box<dyn Running + Send> {
+        #[derive(json::Decode)]
+        struct Input {
+            to: u64,
+        }
+        let to = json::decode::<Input>(input).map_or(0, |i| i.to);
+        Box::new(Counting(0, to, None))
+    }
+
+    fn title(&self, input: &str) -> String {
+        format!("count {input}")
+    }
+}
+
+impl Running for Counting {
+    fn poll_progress(&mut self, cx: &mut Context<'_>) -> Poll<Progress> {
+        if self.0 == self.1 {
+            return Poll::Ready(Progress::Done(if self.1 == 0 {
+                ToolResult::error("nothing to count")
+            } else {
+                ToolResult::ok(format!("counted to {}", self.1))
+            }));
+        }
+        let sleep = self.2.get_or_insert_with(|| rt::sleep(10 * MS));
+        std::task::ready!(std::pin::Pin::new(sleep).poll(cx));
+        self.2 = None;
+        self.0 += 1;
+        Poll::Ready(Progress::Output(format!("line {}\n", self.0)))
     }
 }
 
@@ -45,6 +154,43 @@ fn client(server: &Arc<Server>) -> net::Client {
         .transport(Arc::clone(server) as Arc<dyn Transport>)
         .build()
         .unwrap()
+}
+
+/// One world: `term`, and the rest as the tests share it.
+fn caps(term: ScriptTerm, fs: &Arc<MemFs>, server: &Arc<Server>) -> Caps {
+    Caps {
+        term: Box::new(term),
+        fs: Arc::clone(fs) as Arc<dyn os::Fs>,
+        env: env(),
+        net: client(server),
+        tools: vec![Box::new(Count)],
+    }
+}
+
+/// Both providers, Claude first.
+fn config() -> Config {
+    let claude = Provider::new(&llm::Anthropic, "http://claude.test", "ck");
+    let gpt = Provider::new(&llm::OpenAi, "http://gpt.test/v1", "gk");
+    Config {
+        providers: vec![Arc::new(claude), Arc::new(gpt)],
+        ..Config::default()
+    }
+}
+
+fn text(s: &str) -> Answer {
+    Answer::Say(Script {
+        text: vec![s.to_owned()],
+        ..Script::default()
+    })
+}
+
+fn calls(inputs: &[&str]) -> Answer {
+    let call = |i: &&str| ("count".to_owned(), (*i).to_owned());
+    Answer::Say(Script {
+        text: vec!["Let me count.".into()],
+        calls: inputs.iter().map(call).collect(),
+        ..Script::default()
+    })
 }
 
 fn env() -> os::Env {
@@ -87,12 +233,7 @@ fn session(
     config: Config,
 ) -> Ran {
     let record = term.seen();
-    let caps = Caps {
-        term: Box::new(term),
-        fs: Arc::clone(&fs) as Arc<dyn os::Fs>,
-        env: env(),
-        net: client(server),
-    };
+    let caps = caps(term, &fs, server);
     let sim = Sim::new(seed).time_limit(Duration::from_secs(3600));
     let status = sim.block_on(run(caps, config)).unwrap();
     assert!(sim.panicked().is_empty(), "a task panicked");
@@ -103,21 +244,17 @@ fn session(
     }
 }
 
-fn echo() -> Config {
-    Config::default()
-}
-
 #[test]
-fn echo_reply_streams_above_the_prompt() {
+fn a_reply_streams_above_the_prompt() {
     for seed in 0..8 {
         let term = ScriptTerm::new(60, 12)
             .typed(5 * MS, "hello big world")
             .bytes(5 * MS, b"\r")
             .bytes(Duration::from_secs(1), b"\x04");
         let fs = Arc::new(MemFs::new());
-        let r = session(seed, term, Arc::clone(&fs), &Arc::default(), echo());
+        let r = session(seed, term, Arc::clone(&fs), &Arc::default(), config());
         assert_eq!(r.status, 0);
-        let banner = r.line_index("harness \u{b7} echo");
+        let banner = r.line_index("harness \u{b7} anthropic/claude-opus-5-6");
         let input = r.line_index("> hello big world");
         let reply = r
             .lines()
@@ -144,7 +281,7 @@ fn an_unknown_size_is_80_by_24() {
         .typed(5 * MS, "hi there")
         .bytes(5 * MS, b"\r")
         .bytes(Duration::from_secs(1), b"\x04");
-    let r = session(3, term, Arc::new(MemFs::new()), &Arc::default(), echo());
+    let r = session(3, term, Arc::new(MemFs::new()), &Arc::default(), config());
     assert_eq!(r.status, 0);
     assert!(r.has("> hi there"), "{:?}", r.lines());
 }
@@ -159,26 +296,12 @@ fn history_is_recalled_from_the_state_dir() {
         .bytes(5 * MS, b"\x1b[A")
         .bytes(5 * MS, b"\r")
         .bytes(Duration::from_secs(1), b"\x04");
-    let r = session(1, term, fs, &Arc::default(), echo());
+    let r = session(1, term, fs, &Arc::default(), config());
     assert!(
         r.lines().iter().any(|l| l == "from last time"),
         "{:?}",
         r.lines()
     );
-}
-
-#[test]
-fn no_history_file_when_disabled() {
-    let fs = Arc::new(MemFs::new());
-    let term = ScriptTerm::new(40, 8)
-        .typed(MS, "x\r")
-        .bytes(Duration::from_secs(1), b"\x04");
-    let config = Config {
-        history_file: false,
-        ..Config::default()
-    };
-    let r = session(2, term, fs, &Arc::default(), config);
-    assert!(r.fs.get("/state/harness/history").is_none());
 }
 
 #[test]
@@ -189,7 +312,7 @@ fn first_message_and_typing_during_the_reply() {
         .bytes(Duration::from_secs(2), b"\x04");
     let config = Config {
         first_message: Some(long.into()),
-        ..Config::default()
+        ..config()
     };
     let r = session(3, term, Arc::new(MemFs::new()), &Arc::default(), config);
     let echo = r.line_index(&format!("> {long}"));
@@ -209,7 +332,7 @@ fn escape_cancels_the_reply() {
         .bytes(MS, b"\r")
         .bytes(50 * MS, b"\x1b")
         .bytes(Duration::from_secs(1), b"\x04");
-    let r = session(4, term, Arc::new(MemFs::new()), &Arc::default(), echo());
+    let r = session(4, term, Arc::new(MemFs::new()), &Arc::default(), config());
     assert!(r.has("cancelled"), "{:?}", r.lines());
     assert!(
         !r.lines().iter().any(|l| l == long),
@@ -221,13 +344,14 @@ fn escape_cancels_the_reply() {
 fn commands_run_and_unknown_ones_say_so() {
     let term = ScriptTerm::new(70, 16)
         .typed(MS, "/help\r")
-        .typed(MS, "/model x\r")
+        .typed(MS, "/model x")
+        .bytes(50 * MS, b"\r")
         .typed(MS, "/nope\r")
         .typed(MS, "/exit\r");
-    let r = session(5, term, Arc::new(MemFs::new()), &Arc::default(), echo());
+    let r = session(5, term, Arc::new(MemFs::new()), &Arc::default(), config());
     assert_eq!(r.status, 0);
-    assert!(r.has("/model <name>"), "{:?}", r.lines());
-    assert!(r.has("the echo agent has no models"));
+    assert!(r.has("/model [id]"), "{:?}", r.lines());
+    assert!(r.has("model: anthropic/x"));
     assert!(r.has("unknown command /nope"));
 }
 
@@ -239,7 +363,7 @@ fn slash_menu_completes_a_command() {
         .bytes(MS, b"\t")
         .bytes(MS, b"\r")
         .bytes(Duration::from_secs(1), b"\x04");
-    let r = session(6, term, Arc::new(MemFs::new()), &Arc::default(), echo());
+    let r = session(6, term, Arc::new(MemFs::new()), &Arc::default(), config());
     assert!(r.has("show commands and keys"), "{:?}", r.lines());
 }
 
@@ -260,7 +384,7 @@ fn mention_attaches_a_file_token() {
             .bytes(20 * MS, b"\r") // attach (menu open: does not submit)
             .bytes(5 * MS, b"\r") // submit
             .bytes(Duration::from_secs(1), b"\x04");
-        let r = session(seed, term, repo(), &Arc::default(), echo());
+        let r = session(seed, term, repo(), &Arc::default(), config());
         // The finished input shows the token label, the reply the full path.
         assert!(r.has("> see @main.rs"), "{:?}", r.lines());
         assert!(
@@ -280,7 +404,7 @@ fn tab_descends_into_a_folder() {
         .bytes(20 * MS, b"\r") // attach src/lib.rs
         .bytes(5 * MS, b"\r")
         .bytes(Duration::from_secs(1), b"\x04");
-    let r = session(7, term, repo(), &Arc::default(), echo());
+    let r = session(7, term, repo(), &Arc::default(), config());
     assert!(
         r.lines().iter().any(|l| l == "@src/lib.rs"),
         "{:?}",
@@ -297,7 +421,7 @@ fn resize_and_suspend_keep_the_session_alive() {
         .then(MS, TermEvent::Resize(Size { cols: 50, rows: 12 }))
         .bytes(MS, b"\r")
         .bytes(Duration::from_secs(2), b"\x04");
-    let r = session(8, term, Arc::new(MemFs::new()), &Arc::default(), echo());
+    let r = session(8, term, Arc::new(MemFs::new()), &Arc::default(), config());
     assert_eq!(r.status, 0);
     if !cfg!(windows) {
         assert_eq!(r.seen.lock().unwrap().suspends, 1);
@@ -305,137 +429,118 @@ fn resize_and_suspend_keep_the_session_alive() {
     assert!(r.has("long enough"), "{:?}", r.lines());
 }
 
-const SSE: &[&[u8]] = &[
-    b"data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\nda",
-    b"ta: {\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}\n",
-    b"\ndata: {\"choices\":[{\"delta\":{\"content\":\"lo there\"}}]}\n\ndata: [DONE]\n\n",
-];
-
-fn endpoint() -> Config {
-    Config {
-        agent: AgentConfig::Endpoint {
-            url: "http://sim.test/v1".into(),
-            model: "m1".into(),
-            api_key: Some("k".into()),
-        },
-        ..Config::default()
-    }
-}
-
-/// The server task: answer `n` exchanges with the SSE body; returns the bodies sent.
-fn serve(server: &Arc<Server>, n: usize, seen: Arc<Mutex<Vec<(String, String)>>>) {
-    let server = Arc::clone(server);
-    drop(rt::spawn(async move {
-        for _ in 0..n {
-            let (req, tx) = server.accept().await;
-            let body =
-                String::from_utf8_lossy(req.body.as_deref().unwrap_or_default()).into_owned();
-            let auth = req
-                .headers
-                .get("authorization")
-                .and_then(|v| v.to_str())
-                .unwrap_or("")
-                .to_owned();
-            seen.lock().unwrap().push((body, auth));
-            tx.respond(Head::with_status(StatusCode::OK, HeaderMap::new(), None));
-            for chunk in SSE {
-                rt::sleep(10 * MS).await;
-                tx.push(bytes::Bytes::from_static(chunk));
-            }
-            tx.close();
-        }
-    }));
-}
-
 #[test]
-fn endpoint_streams_sse_and_keeps_the_conversation() {
+fn both_providers_keep_one_conversation() {
     for seed in 0..4 {
-        let server = Arc::new(Server::default());
-        let sent = Arc::new(Mutex::new(Vec::new()));
+        let server = Server::with([text("Hello there"), text("Hello again")]);
         let term = ScriptTerm::new(60, 12)
             .typed(MS, "hi\r")
-            .typed(Duration::from_secs(1), "again\r")
+            .typed(Duration::from_secs(1), "/model gpt-9")
+            .bytes(50 * MS, b"\r")
+            .typed(MS, "again\r")
             .bytes(Duration::from_secs(1), b"\x04");
-        let seen = term.seen();
-        let caps = Caps {
-            term: Box::new(term),
-            fs: Arc::new(MemFs::new()),
-            env: env(),
-            net: client(&server),
+        let r = session(seed, term, Arc::default(), &server, config());
+        assert_eq!(r.status, 0);
+        assert!(r.line_index("Hello there") < r.line_index("model: openai/gpt-9"));
+        assert!(r.has("Hello again"), "{:?}", r.lines());
+        assert!(r.has("42 in (30 cached), 7 out"), "{:?}", r.lines());
+        let asked = server.asked.lock().unwrap();
+        let [(key, first), (other, second)] = &asked[..] else {
+            panic!("{asked:?}");
         };
-        let sim = Sim::new(seed);
-        let status = sim
-            .block_on({
-                let server = Arc::clone(&server);
-                let sent = Arc::clone(&sent);
-                async move {
-                    serve(&server, 2, sent);
-                    run(caps, endpoint()).await
-                }
-            })
-            .unwrap();
-        assert_eq!(status, 0);
-        let lines = seen.lock().unwrap().screen.transcript();
+        assert_eq!((key.as_str(), other.as_str()), ("ck", "Bearer gk"));
         assert_eq!(
-            lines.iter().filter(|l| *l == "Hello there").count(),
-            2,
-            "{lines:?}"
+            (&*first.model, &*second.model),
+            ("claude-opus-5-6", "gpt-9")
         );
-        let sent = sent.lock().unwrap();
-        assert_eq!(sent[0].1, "Bearer k");
-        assert!(
-            sent[0].0.contains("\"model\":\"m1\",\"stream\":true"),
-            "{}",
-            sent[0].0
-        );
-        assert!(
-            sent[1].0.contains(
-                "[{\"role\":\"user\",\"content\":\"hi\"},{\"role\":\"assistant\",\"content\":\"Hello there\"},{\"role\":\"user\",\"content\":\"again\"}]"
-            ),
-            "{}",
-            sent[1].0
-        );
+        assert!(first.stream && second.stream);
+        assert_eq!(first.users, ["hi"]);
+        assert_eq!(second.users, ["hi", "again"]);
     }
 }
 
 #[test]
-fn endpoint_errors_are_shown() {
-    let server = Arc::new(Server::default());
+fn errors_are_shown_and_passing_ones_retried() {
+    let server = Server::with([
+        Answer::Status(529, r#"{"error":{"message":"busy"}}"#),
+        text("made it"),
+        Answer::Status(401, r#"{"error":{"message":"bad key"}}"#),
+    ]);
     let term = ScriptTerm::new(60, 12)
         .typed(MS, "hi\r")
+        .typed(Duration::from_secs(2), "again\r")
         .bytes(Duration::from_secs(1), b"\x04");
-    let seen = term.seen();
-    let caps = Caps {
-        term: Box::new(term),
-        fs: Arc::new(MemFs::new()),
-        env: env(),
-        net: client(&server),
-    };
-    let sim = Sim::new(9);
-    sim.block_on({
-        let server = Arc::clone(&server);
-        async move {
-            drop(rt::spawn(async move {
-                let (_req, tx) = server.accept().await;
-                tx.respond(Head::with_status(
-                    StatusCode::UNAUTHORIZED,
-                    HeaderMap::new(),
-                    None,
-                ));
-                tx.push(bytes::Bytes::from_static(
-                    b"{\"error\":{\"message\":\"bad key\"}}",
-                ));
-                tx.close();
-            }));
-            run(caps, endpoint()).await
-        }
-    })
-    .unwrap();
-    let lines = seen.lock().unwrap().screen.transcript();
-    assert!(
-        lines.iter().any(|l| l.contains("error: bad key")),
-        "{lines:?}"
-    );
+    let r = session(9, term, Arc::default(), &server, config());
+    let busy = r.line_index("HTTP 529: busy; trying again in 0.5 s");
+    assert!(busy < r.line_index("made it"));
+    assert!(r.has("error: HTTP 401: bad key"), "{:?}", r.lines());
+}
+
+#[test]
+fn tools_run_and_the_model_goes_on() {
+    for (seed, model) in [(1, "claude-a"), (2, "gpt-a")] {
+        let server = Server::with([calls(&[r#"{"to":14}"#, "{}", r#"{"to":2}"#]), text("Done.")]);
+        let term = ScriptTerm::new(60, 60)
+            .typed(MS, "count\r")
+            .bytes(Duration::from_secs(2), b"\x04");
+        let config = Config {
+            model: Some(model.into()),
+            ..config()
+        };
+        let r = session(seed, term, Arc::default(), &server, config);
+        let asked = server.asked.lock().unwrap();
+        assert_eq!(asked.len(), 2);
+        let want = ["counted to 14", "nothing to count", "counted to 2"];
+        assert_eq!(asked[1].1.results, want);
+        // One tool after the other, each cut to its start and its last line.
+        let lines = r.lines();
+        let from = r.line_index("Let me count.");
+        let to = r.line_index("Done.");
+        let shown: Vec<&str> = lines[from..to].iter().map(String::as_str).collect();
+        let mut want: Vec<String> = vec!["Let me count.".into(), String::new()];
+        want.push("count {\"to\":14}".into());
+        want.extend((1..=10).map(|n| format!("  line {n}")));
+        want.extend(["  \u{2026} 3 more lines", "  line 14", ""].map(Into::into));
+        want.extend(["count {}", "  nothing to count", ""].map(Into::into));
+        want.extend(["count {\"to\":2}", "  line 1", "  line 2", ""].map(Into::into));
+        assert_eq!(shown, want);
+    }
+}
+
+#[test]
+fn a_cancelled_tool_leaves_a_conversation_that_goes_on() {
+    let server = Server::with([calls(&[r#"{"to":99}"#]), text("Fine.")]);
+    let term = ScriptTerm::new(60, 40)
+        .typed(MS, "count\r")
+        .bytes(300 * MS, b"\x1b")
+        .typed(200 * MS, "stop\r")
+        .bytes(Duration::from_secs(2), b"\x04");
+    let r = session(5, term, Arc::default(), &server, config());
+    let cancelled = r.line_index("cancelled");
+    assert!(r.line_index("line 3") < cancelled && cancelled < r.line_index("Fine."));
+    let asked = server.asked.lock().unwrap();
+    assert_eq!(asked[1].1.users, ["count", "stop"]);
+}
+
+#[test]
+fn models_are_listed_and_completed() {
+    let term = ScriptTerm::new(60, 20)
+        .typed(MS, "/model\r")
+        .typed(100 * MS, "/model gpt")
+        .bytes(50 * MS, b"\r") // accept the only match
+        .bytes(MS, b"\r")
+        .bytes(100 * MS, b"\x04");
+    let r = session(6, term, Arc::default(), &Arc::default(), config());
+    assert!(r.has("  anthropic/claude-a  Claude A"), "{:?}", r.lines());
+    assert!(r.has("  openai/gpt-a"));
+    assert!(r.has("model: openai/gpt-a"), "{:?}", r.lines());
+}
+
+/// Run a session on pipes: the status and what was written.
+fn piped(term: ScriptTerm, server: &Arc<Server>, config: Config) -> (i32, String) {
+    let r = session(10, term, Arc::default(), server, config);
+    let bytes = r.seen.lock().unwrap().bytes.clone();
+    (r.status, String::from_utf8(bytes).unwrap())
 }
 
 #[test]
@@ -444,56 +549,42 @@ fn piped_lines_get_plain_replies() {
         .bytes(MS, b"one two\r\n")
         .bytes(MS, b"\n  \nthree")
         .bytes(MS, b"\x1b[31m\n");
-    let seen = term.seen();
-    let caps = Caps {
-        term: Box::new(term),
-        fs: Arc::new(MemFs::new()),
-        env: env(),
-        net: client(&Arc::default()),
-    };
-    let status = Sim::new(10).block_on(run(caps, Config::default())).unwrap();
-    assert_eq!(status, 0);
-    let out = String::from_utf8(seen.lock().unwrap().bytes.clone()).unwrap();
-    assert_eq!(out, "one two\nthree[31m\n");
+    let out = piped(term, &Arc::default(), config());
+    assert_eq!(out, (0, "one two\nthree[31m\n".into()));
+    // Tools run; the reply is what was said around them.
+    let server = Server::with([calls(&[r#"{"to":2}"#]), text("Two.\n")]);
+    let out = piped(ScriptTerm::piped().bytes(MS, b"count"), &server, config());
+    assert_eq!(out, (0, "Let me count.\nTwo.\n".into()));
 }
 
 #[test]
 fn piped_first_message_only() {
     let term = ScriptTerm::piped().bytes(MS, b"never read\n");
-    let seen = term.seen();
-    let caps = Caps {
-        term: Box::new(term),
-        fs: Arc::new(MemFs::new()),
-        env: env(),
-        net: client(&Arc::default()),
-    };
     let config = Config {
         first_message: Some(" hi there ".into()),
-        ..Config::default()
+        ..config()
     };
-    assert_eq!(Sim::new(11).block_on(run(caps, config)).unwrap(), 0);
-    assert_eq!(seen.lock().unwrap().bytes, b"hi there\n");
+    assert_eq!(
+        piped(term, &Arc::default(), config),
+        (0, "hi there\n".into())
+    );
 }
 
 #[test]
 fn piped_exit_and_failures() {
-    let server = Arc::new(Server::default());
     let term = ScriptTerm::piped().bytes(MS, b"/nope\n/exit\nnot answered\n");
-    let seen = term.seen();
-    let caps = Caps {
-        term: Box::new(term),
-        fs: Arc::new(MemFs::new()),
-        env: env(),
-        net: client(&server),
+    let out = piped(term, &Arc::default(), config());
+    assert_eq!(out, (1, "error: unknown command /nope\n".into()));
+    let server = Server::with([Answer::Status(400, "no")]);
+    let out = piped(ScriptTerm::piped().bytes(MS, b"x"), &server, config());
+    assert_eq!(out, (1, "error: HTTP 400: no\n".into()));
+    // OpenAI has no default model: it has to be named.
+    let config = Config {
+        providers: config().providers.split_off(1),
+        ..Config::default()
     };
-    assert_eq!(
-        Sim::new(12).block_on(run(caps, Config::default())).unwrap(),
-        1
-    );
-    assert_eq!(
-        seen.lock().unwrap().bytes,
-        b"error: unknown command /nope\n"
-    );
+    let (status, out) = piped(ScriptTerm::piped().bytes(MS, b"x"), &Arc::default(), config);
+    assert!(status == 1 && out.starts_with("error: no model"), "{out}");
 }
 
 #[test]
@@ -504,7 +595,7 @@ fn a_message_queued_during_a_reply_never_splits_it() {
         .bytes(MS, b"\r")
         .bytes(60 * MS, b"next\r")
         .bytes(Duration::from_secs(2), b"\x04");
-    let r = session(13, term, Arc::new(MemFs::new()), &Arc::default(), echo());
+    let r = session(13, term, Arc::new(MemFs::new()), &Arc::default(), config());
     let lines = r.lines();
     let reply = lines
         .iter()

@@ -102,8 +102,8 @@ pub enum Event {
     Finished {
         /// Its number in the reply.
         nth: usize,
-        /// It failed.
-        is_error: bool,
+        /// The first line of what went wrong, if it failed.
+        error: Option<String>,
     },
     /// A request failed; it is sent again after `wait`.
     Retrying {
@@ -293,8 +293,8 @@ impl<H: Host> Turn<H> {
                     }
                     Some((i, nth, Progress::Done(result))) => {
                         tools.remove(i);
-                        let is_error = result.is_error;
-                        self.events.push_back(Event::Finished { nth, is_error });
+                        let error = result.is_error.then(|| first_line(&result));
+                        self.events.push_back(Event::Finished { nth, error });
                         agent.result(nth, result)
                     }
                 }
@@ -332,6 +332,14 @@ impl<H: Host> Turn<H> {
             }
         };
     }
+}
+
+fn first_line(result: &ToolResult) -> String {
+    let text = result.content.iter().find_map(|part| match part {
+        Part::Text(text) => text.trim().lines().next(),
+        _ => None,
+    });
+    text.unwrap_or_default().to_owned()
 }
 
 /// Queue a delta, joining it to the one before if it only continues it.

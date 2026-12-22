@@ -73,8 +73,8 @@ fn stalled_head_times_out_on_virtual_time() {
     }
 }
 
-/// One paced SSE run: the events read and the trace hash.
-fn paced_sse(seed: u64) -> (Vec<String>, u64) {
+/// One paced run: the body read and the trace hash.
+fn paced(seed: u64) -> (String, u64) {
     let sim = Sim::new(seed).record(true);
     let fake = Fake::new();
     let c = client(&fake, Some(Duration::from_secs(10)));
@@ -99,31 +99,31 @@ fn paced_sse(seed: u64) -> (Vec<String>, u64) {
             .send(Request::get("http://sim.test/events"))
             .await
             .expect("head");
-        let mut events = resp.events();
+        let mut body = resp.body;
         let mut got = Vec::new();
-        while let Some(e) = events.next_frame().await {
-            got.push(e.expect("event").data_str().expect("utf8").to_owned());
+        while let Some(c) = body.next_chunk().await {
+            got.extend_from_slice(&c.expect("a chunk"));
         }
         // Past the 10 s deadline: the completed stream stays as it ended.
         rt::sleep(Duration::from_secs(20)).await;
-        assert!(events.next_frame().await.is_none(), "fused");
-        assert_eq!(events.decoder().last_event_id(), "19");
+        assert!(body.next_chunk().await.is_none(), "fused");
         server.await;
-        got
+        String::from_utf8(got).expect("UTF-8")
     });
     (got, sim.trace().hash())
 }
 
-/// SSE events paced by the server arrive in order on every schedule; a
+/// Chunks paced by the server arrive in order on every schedule; a
 /// body that completes before the deadline outlives it; a seed replays
 /// the same run.
 #[test]
-fn paced_sse_stream_is_schedule_independent() {
-    let want: Vec<String> = (0..20).map(|i| i.to_string()).collect();
+fn a_paced_stream_is_schedule_independent() {
+    let want: Vec<String> = (0..20).map(|i| format!("id: {i}\ndata: {i}\n\n")).collect();
+    let want = want.concat();
     for seed in 0..SEEDS {
-        assert_eq!(paced_sse(seed).0, want, "seed {seed}");
+        assert_eq!(paced(seed).0, want, "seed {seed}");
     }
-    assert_eq!(paced_sse(7).1, paced_sse(7).1, "same seed, same trace");
+    assert_eq!(paced(7).1, paced(7).1, "same seed, same trace");
 }
 
 /// A sender dropped without an end fails the consumer instead of hanging

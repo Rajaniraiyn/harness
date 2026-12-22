@@ -1,4 +1,4 @@
-//! HTTP, SSE and `WebSocket` client on the OS network stack, plus a
+//! HTTP and `WebSocket` client on the OS network stack, plus a
 //! pluggable [`transport::Transport`] for simulation.
 //!
 //! Backends: libcurl loaded at run time (Linux), `NSURLSession` (Apple),
@@ -7,9 +7,8 @@
 //!
 //! The crate is a functional core around a thin shell:
 //!
-//! - pure, sans-IO parts (no clock, no I/O): [`SseDecoder`],
-//!   [`LineDecoder`], the URL / redirect / length / proxy policies, the
-//!   Alt-Svc table, `WebSocket` close validation, [`Text`] and the codecs.
+//! - pure, sans-IO parts (no clock, no I/O): the URL / redirect / length /
+//!   proxy policies, the Alt-Svc table, `WebSocket` close validation.
 //!   Their properties live in `verify.rs` and run as unit tests, bolero
 //!   property tests / fuzz targets and Kani proofs;
 //! - the exchange bridge between a backend and the consumer (head, body
@@ -27,10 +26,8 @@
 #![forbid(unsafe_op_in_unsafe_fn)]
 
 mod altsvc;
-mod codec;
 mod error;
 mod exchange;
-mod frames;
 pub mod http;
 mod network;
 mod options;
@@ -39,7 +36,6 @@ mod policy;
 mod request;
 mod response;
 mod rtx;
-mod sse;
 pub mod transport;
 mod url;
 mod util;
@@ -58,10 +54,8 @@ mod verify;
 #[cfg(all(test, not(any(kani, loom))))]
 mod dst;
 
-pub use codec::{Decode, Encode, Text};
 pub use error::{IoError, NetError, TimeoutPhase};
 pub use exchange::BodyStream;
-pub use frames::{DEFAULT_MAX_LINE_BYTES, FrameDecoder, Frames, LineDecoder};
 pub use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Version, header};
 pub use options::{
     ClientOptions, ConstrainedNetworks, CookiePolicy, HttpVersionPref, RequestOptions,
@@ -69,7 +63,6 @@ pub use options::{
 pub use policy::{CustomProxy, ProxyOptions, ProxyScheme, ProxyUrl, Redirects, Timeouts};
 pub use request::Request;
 pub use response::Response;
-pub use sse::{DEFAULT_MAX_EVENT_BYTES, SseDecoder, SseEvent, SseStream, parse_sse_bytes};
 pub use url::Url;
 #[cfg(feature = "ws")]
 pub use ws::{WsConnection, WsMessage};

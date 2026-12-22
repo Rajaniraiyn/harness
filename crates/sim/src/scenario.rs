@@ -39,6 +39,7 @@ pub enum Piece {
 
 /// What one submission should produce.
 #[derive(Clone, Debug)]
+#[expect(clippy::struct_excessive_bools, reason = "independent facts")]
 pub struct Turn {
     /// The message, piece by piece.
     pub pieces: Vec<Piece>,
@@ -46,9 +47,7 @@ pub struct Turn {
     pub nonce: String,
     /// The user cancels it while it streams.
     pub cancel: bool,
-    /// The exchange it should start (0-based).
-    pub exchange: usize,
-    /// The model the request should name.
+    /// The model its requests should name, as `provider/id`.
     pub model: String,
     /// A `/clear` ran before it (everything above may be gone).
     pub cleared_before: bool,
@@ -56,6 +55,8 @@ pub struct Turn {
     /// stale copy of the prompt region above (paint abandons a region that
     /// no longer fits the screen), so it may show more than once.
     pub may_repeat: bool,
+    /// So may lines of its replies: a resize hit while they were live.
+    pub replies_may_repeat: bool,
 }
 
 impl Turn {
@@ -102,13 +103,13 @@ pub struct Session {
     pub fs: FsFaults,
     /// Server faults.
     pub server: ServerFaults,
-    /// Exchanges whose shape is fixed.
+    /// Turns whose exchanges have a fixed shape.
     pub fixed: Vec<(usize, Shape)>,
     /// Files in the generated repository (relative paths).
     pub files: usize,
     /// The script.
     pub script: Vec<Act>,
-    /// The submissions that start exchanges, in order.
+    /// The submissions that start turns, in order.
     pub turns: Vec<Turn>,
     /// The model configured at start.
     pub model: String,
@@ -178,6 +179,21 @@ fn size(rng: &mut Rng) -> Size {
             rows: rng.range(6, 60) as u16,
         }
     }
+}
+
+/// A model of one of the two providers; the first few are on offer.
+fn model(rng: &mut Rng) -> String {
+    let family = *rng.pick(&["anthropic/claude", "openai/gpt"]);
+    format!("{family}-{}", rng.below(8))
+}
+
+/// How the user cuts a turn short.
+#[derive(Clone, Copy, Debug)]
+enum Cancel {
+    /// While the reply streams (or its head never comes).
+    Reply,
+    /// While tools run.
+    Tools,
 }
 
 /// Most steps an interactive session has.
@@ -289,16 +305,16 @@ pub fn generate_with(seed: u64, search: bool, shrink: Shrink) -> Session {
     };
     let files = *rng.pick(&[0, 5, 40, 300]);
     let idle_timeout = rng.chance(1, 3).then(|| rng.ms(500, 5000));
+    let model = model(&mut rng);
     let mut g = Gen {
         rng,
         script: Vec::new(),
         turns: Vec::new(),
         fixed: Vec::new(),
-        model: "sim-model".into(),
+        model: model.clone(),
         files: repo_paths(seed, files),
         last_message: None,
         cleared: false,
-        exchanges: 0,
         interactive: term.interactive,
         key_resizes: typist.resize_inside_key > 0,
         sent: search.then(Vec::new),
@@ -322,7 +338,7 @@ pub fn generate_with(seed: u64, search: bool, shrink: Shrink) -> Session {
         files,
         script: g.script,
         turns: g.turns,
-        model: "sim-model".into(),
+        model,
         cwd: "/home/sim/repo",
         idle_timeout,
         cleared_at_end,
@@ -346,16 +362,18 @@ struct Gen {
     /// The previous submission, when it was a message (for recall).
     last_message: Option<Vec<Piece>>,
     cleared: bool,
-    exchanges: usize,
     interactive: bool,
 }
 
 impl Gen {
-    fn wait_turn(&mut self, cancel: bool) {
-        let i = self.exchanges;
-        if cancel {
-            self.script
-                .push(Act::Wait(Wait::Streaming(i), Duration::from_secs(20)));
+    /// Wait for turn `i` to end, or end it.
+    fn wait_turn(&mut self, i: usize, cancel: Option<Cancel>) {
+        if let Some(cancel) = cancel {
+            let begun = match cancel {
+                Cancel::Reply => Act::Wait(Wait::Streaming(i), Duration::from_secs(20)),
+                Cancel::Tools => Act::Wait(Wait::Tool(i), Duration::from_mins(15)),
+            };
+            self.script.push(begun);
             let d = self.rng.ms(0, 400);
             self.script.push(Act::Pause(d));
             let k = if self.rng.chance(1, 4) {
@@ -364,14 +382,18 @@ impl Gen {
                 plain(KeyCode::Esc)
             };
             self.script.push(Act::Key(k));
+            // Give the key time to be told from an escape sequence.
+            self.script.push(Act::Pause(Duration::from_millis(200)));
+            self.script
+                .push(Act::Wait(Wait::Idle, Duration::from_secs(5)));
+        } else {
+            self.script
+                .push(Act::Wait(Wait::Ended(i + 1), Duration::from_hours(2)));
         }
-        self.script
-            .push(Act::Wait(Wait::Ended(i + 1), Duration::from_mins(15)));
         self.script.push(Act::Wait(
             Wait::Quiet(Duration::from_millis(40)),
             Duration::from_secs(2),
         ));
-        self.exchanges += 1;
     }
 
     fn piped(&mut self) {
@@ -388,12 +410,11 @@ impl Gen {
                 pieces: vec![Piece::Text(line)],
                 nonce,
                 cancel: false,
-                exchange: t,
                 model: self.model.clone(),
                 cleared_before: false,
                 may_repeat: false,
+                replies_may_repeat: false,
             });
-            self.exchanges += 1;
         }
         self.script.push(Act::Close);
         self.script
@@ -476,9 +497,18 @@ impl Gen {
     }
 
     fn command_model(&mut self) {
-        let m = format!("sim-model-{}", self.rng.below(100));
-        self.command(&format!("/model {m}"));
-        self.model = m;
+        if self.rng.chance(1, 4) {
+            return self.command("/model");
+        }
+        let model = model(&mut self.rng);
+        // The name alone says enough: only one provider has such models.
+        let name = if self.rng.chance(1, 2) {
+            model.split_once('/').map_or(&*model, |(_, id)| id)
+        } else {
+            &model
+        };
+        self.command(&format!("/model {name}"));
+        self.model = model;
     }
 
     fn command_clear(&mut self) {
@@ -567,19 +597,22 @@ impl Gen {
             self.script.push(Act::Resize(s));
         }
         self.script.push(Act::Key(plain(KeyCode::Enter)));
-        let cancel = self.rng.chance(1, 6);
-        let i = self.exchanges;
-        if cancel {
-            self.fixed.push((
-                i,
-                if self.rng.chance(1, 5) {
-                    Shape::Hang
-                } else {
-                    Shape::Slow
-                },
-            ));
+        let i = self.turns.len();
+        let (cancel, shape) = match self.rng.below(24) {
+            0..=2 => (Some(Cancel::Reply), Some(Shape::Slow)),
+            3 => (Some(Cancel::Reply), Some(Shape::Hang)),
+            // Between two attempts, most likely.
+            4 => (Some(Cancel::Reply), Some(Shape::Status(503))),
+            5..=6 => (Some(Cancel::Tools), Some(Shape::Tools)),
+            // Every attempt fails.
+            7 => (None, Some(Shape::Refused)),
+            _ => (None, None),
+        };
+        if let Some(shape) = shape {
+            self.fixed.push((i, shape));
         }
-        if self.rng.chance(1, 4) {
+        let resized_live = self.rng.chance(1, 4);
+        if resized_live {
             // Resize while the reply streams.
             self.script
                 .push(Act::Wait(Wait::Streaming(i), Duration::from_secs(10)));
@@ -589,13 +622,13 @@ impl Gen {
         self.turns.push(Turn {
             pieces: pieces.clone(),
             nonce,
-            cancel,
-            exchange: i,
+            cancel: cancel.is_some(),
             model: self.model.clone(),
             cleared_before: std::mem::take(&mut self.cleared),
             may_repeat: resized || self.key_resizes,
+            replies_may_repeat: resized_live || self.key_resizes,
         });
-        self.wait_turn(cancel);
+        self.wait_turn(i, cancel);
         if let Some(sent) = &mut self.sent {
             sent.push(pieces.clone());
         }

@@ -1,5 +1,5 @@
-//! A `World`: one generated session run under `rt::sim` against an app
-//! (the real `app::run`, or the mini REPL), then the oracles.
+//! A `World`: one generated session run under `rt::sim` against the real
+//! `app::run`, then the oracles.
 
 use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
@@ -13,20 +13,11 @@ use crate::fs::SimFs;
 use crate::notify::Notify;
 use crate::oracle;
 use crate::rng::Rng;
-use crate::scenario::{self, Session};
+use crate::scenario::Session;
 use crate::terminal::{SimTerminal, TermHandle};
-use crate::transport::SimTransport;
+use crate::tool::SimTool;
+use crate::transport::{Exchange, SimTransport, provider};
 use crate::typist::{self, Observe, TypistStats};
-
-/// Which program the world runs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum Target {
-    /// `app::run`.
-    App,
-    /// [`crate::mini`], the world's self-test.
-    Mini,
-}
 
 /// What one run produced.
 #[derive(Debug, Clone)]
@@ -68,9 +59,6 @@ pub fn panic_message(p: &(dyn std::any::Any + Send)) -> String {
         "non-string panic".into()
     }
 }
-
-/// The URL the world's server answers.
-pub const ENDPOINT: &str = "http://sim.test/v1/chat/completions";
 
 /// The capabilities of one world, before the app takes them.
 #[derive(Debug)]
@@ -126,13 +114,26 @@ pub fn build(session: &Session) -> Parts {
     }
 }
 
-/// Run `seed` against `target`.
-pub fn run(target: Target, seed: u64, record: bool) -> Report {
-    run_session(target, &scenario::generate(seed), record)
+fn env(session: &Session) -> os::Env {
+    os::Env {
+        cwd: session.cwd.into(),
+        term: Some("xterm-256color".into()),
+        state_dir: Some("/home/sim/.local/state/harness".into()),
+        no_color: None,
+    }
 }
 
-/// Run one session against `target`.
-pub fn run_session(target: Target, session: &Session, record: bool) -> Report {
+fn config(session: &Session) -> app::Config {
+    app::Config {
+        providers: vec![Arc::new(provider(true)), Arc::new(provider(false))],
+        model: Some(session.model.clone()),
+        system: "Be a simulation.".into(),
+        ..app::Config::default()
+    }
+}
+
+/// Run one session.
+pub fn run_session(session: &Session, record: bool) -> Report {
     let seed = session.seed;
     let parts = build(session);
     let Parts {
@@ -150,7 +151,7 @@ pub fn run_session(target: Target, session: &Session, record: bool) -> Report {
     let sim = Sim::new(seed)
         .policy(Policy::Random)
         .record(record)
-        .time_limit(Duration::from_hours(4));
+        .time_limit(Duration::from_hours(24));
     let exited = Arc::new(AtomicBool::new(false));
     let stats = Arc::new(Mutex::new(TypistStats::default()));
     let obs = Observe {
@@ -161,8 +162,14 @@ pub fn run_session(target: Target, session: &Session, record: bool) -> Report {
     };
     let script = session.script.clone();
     let (pace, faults) = (session.pace, session.typist);
-    let fs_arc: Arc<dyn os::Fs> = Arc::new(fs);
-    let cwd = session.cwd;
+    let caps = app::Caps {
+        term: Box::new(term),
+        fs: Arc::new(fs),
+        env: env(session),
+        net: client,
+        tools: vec![Box::new(SimTool { log: log.clone() })],
+    };
+    let config = config(session);
     let result = panic::catch_unwind(AssertUnwindSafe(|| {
         sim.block_on(async {
             let typist = rt::spawn(typist::run(
@@ -172,7 +179,7 @@ pub fn run_session(target: Target, session: &Session, record: bool) -> Report {
                 pace,
                 faults,
             ));
-            let res = run_target(target, Box::new(term), fs_arc, client, cwd).await;
+            let res = app::run(caps, config).await;
             exited.store(true, Ordering::Release);
             notify.bump();
             // Let servers observe the cancels of a closing client.
@@ -191,6 +198,7 @@ pub fn run_session(target: Target, session: &Session, record: bool) -> Report {
     let tstats = handle.stats();
     let ty = stats.lock().unwrap_or_else(PoisonError::into_inner).clone();
     let exchanges = log.exchanges();
+    let tools = log.tools();
     let panicked = sim.panicked();
     let failures = oracle::check(&oracle::Outcome {
         session,
@@ -200,9 +208,11 @@ pub fn run_session(target: Target, session: &Session, record: bool) -> Report {
         term: &tstats,
         typist: &ty,
         exchanges: &exchanges,
+        tools: &tools,
         panicked: &panicked,
     });
     let trace = sim.trace();
+    let text = |of: &dyn Fn() -> String| if record { of() } else { String::new() };
     Report {
         seed,
         failures,
@@ -217,18 +227,23 @@ pub fn run_session(target: Target, session: &Session, record: bool) -> Report {
             Vec::new()
         },
         output: handle.output_log(),
-        session: if record {
-            describe(session, &ty)
-        } else {
-            String::new()
-        },
+        session: text(&|| describe(session, &ty)),
         stale: tstats.stale_writes > 0,
-        exchanges: if record {
-            format!("{exchanges:#?}")
-        } else {
-            String::new()
-        },
+        exchanges: text(&|| describe_exchanges(&exchanges)),
     }
+}
+
+/// The exchanges, their bodies as text.
+fn describe_exchanges(exchanges: &[Exchange]) -> String {
+    let one = |e: &Exchange| {
+        let body = String::from_utf8_lossy(&e.body);
+        let e = Exchange {
+            body: Arc::from([]),
+            ..e.clone()
+        };
+        format!("{e:#?}\n{body}\n")
+    };
+    exchanges.iter().map(one).collect::<Vec<_>>().concat()
 }
 
 fn describe(s: &Session, ty: &TypistStats) -> String {
@@ -246,31 +261,4 @@ fn describe(s: &Session, ty: &TypistStats) -> String {
         s.turns,
         s.script
     )
-}
-
-async fn run_target(
-    target: Target,
-    term: Box<dyn os::Terminal>,
-    fs: Arc<dyn os::Fs>,
-    client: net::Client,
-    cwd: &str,
-) -> std::io::Result<i32> {
-    match target {
-        Target::Mini => {
-            crate::mini::run(
-                crate::mini::MiniCaps {
-                    term,
-                    fs,
-                    cwd: cwd.into(),
-                    net: client,
-                },
-                crate::mini::MiniConfig {
-                    url: ENDPOINT.into(),
-                    model: "sim-model".into(),
-                },
-            )
-            .await
-        }
-        Target::App => crate::app_target::run(term, fs, client, cwd).await,
-    }
 }

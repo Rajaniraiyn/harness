@@ -3,10 +3,8 @@
 use crate::http::{HeaderMap, StatusCode, Version};
 use bytes::Bytes;
 
-use crate::codec::{Decode, Text};
 use crate::error::NetError;
 use crate::exchange::BodyStream;
-use crate::sse::{SseDecoder, SseStream};
 
 /// The final hop's response.
 #[derive(Debug)]
@@ -48,21 +46,9 @@ impl Response {
     ///
     /// # Errors
     /// The body's error, or [`NetError::Protocol`] for invalid UTF-8.
-    pub async fn text(self) -> Result<Text, NetError> {
-        Text::try_from(self.bytes().await?)
-    }
-
-    /// The body decoded by `codec`.
-    ///
-    /// # Errors
-    /// The body's or the codec's error.
-    pub async fn decode<T, C: Decode<T>>(self, codec: C) -> Result<T, NetError> {
-        codec.decode(self.bytes().await?)
-    }
-
-    /// The body as Server-Sent Events.
-    pub fn events(self) -> SseStream {
-        self.body.frames(SseDecoder::default())
+    pub async fn text(self) -> Result<String, NetError> {
+        String::from_utf8(self.bytes().await?.into())
+            .map_err(|e| NetError::Protocol(format!("utf-8 body: {e}")))
     }
 
     /// A single non-empty chunk comes back as is (zero copy); otherwise the

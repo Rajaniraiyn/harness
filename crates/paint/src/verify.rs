@@ -76,7 +76,7 @@ mod tests {
 
     use super::{prop_ascii_layout, prop_budget, prop_window};
     use crate::layout::{Pos, layout};
-    use crate::{Caps, Item, Line, Menu, Painter, Size, Span, Style, Token, Unchanged, View};
+    use crate::{Caps, Item, Menu, Painter, Size, Span, Style, Token, Unchanged, View};
 
     const STYLED: Caps = Caps {
         osc133: false,
@@ -249,7 +249,8 @@ mod tests {
         p.command_done(Some(130));
         let f = frame(&mut p, &view("", 0), size(80));
         assert!(
-            f.starts_with("\x1b[?2026h\x1b]133;D;130\x07") && f.contains("133;A;cl=line"),
+            f.starts_with("\x1b[?2026h\x1b[?25l\r\x1b[J\x1b]133;D;130\x07")
+                && f.contains("133;A;cl=line"),
             "{f:?}"
         );
         assert_eq!(
@@ -411,13 +412,11 @@ mod tests {
             frame(&mut p, &v, Size::new(6, 24)),
             "\x1b[?25l\r\x1b[J> \x1b[2;3mmes\x1b[0m\x1b[3G\x1b[?25h"
         );
-        let footer = Line {
-            spans: vec![
-                Span::new("esc ", Style::PLAIN.dim()),
-                Span::new("to cancel", Style::PLAIN),
-            ],
-        };
-        v.footer = Some(&footer);
+        let footer = [
+            Span::new("esc ", Style::PLAIN.dim()),
+            Span::plain("to cancel"),
+        ];
+        v.footer = &footer;
         let f = frame(&mut p, &v, Size::new(10, 24));
         assert!(
             f.ends_with("\r\n\x1b[2mesc \x1b[0mto ca\x1b[1A\x1b[3G\x1b[?25h"),
@@ -477,12 +476,9 @@ mod tests {
         let mut p = Painter::new(STYLED);
         let f = frame(&mut p, &view("a\x1b[2Jb\tc\u{9b}d", 0), size(80));
         assert!(f.contains("> a?[2Jb    c?d"), "{f:?}");
-        let mut out = Vec::new();
-        p.print_above(&[Line::plain("x\x07y\r\nz")], size(80), &mut out);
-        assert!(
-            String::from_utf8_lossy(&out).contains("x?y?z\r\n"),
-            "CR LF is one cluster: one `?`"
-        );
+        p.print_above(&[Span::plain("x\x07y\r\nz")]);
+        let f = frame(&mut p, &view("", 0), size(80));
+        assert!(f.contains("x?y?z\r\n"), "CR LF is one cluster: one `?`");
     }
 
     #[test]
@@ -490,26 +486,41 @@ mod tests {
         let mut p = Painter::new(Caps::PLAIN);
         let v = view("hi", 2);
         frame(&mut p, &v, size(20));
-        let mut out = Vec::new();
         let red = Style::PLAIN.fg(crate::Color::Ansi(9)).bold();
-        p.print_above(
-            &[Line::plain("one"), Line::styled("two", red)],
-            size(20),
-            &mut out,
-        );
+        p.print_above(&[Span::plain("o"), Span::new("ne", red)]);
+        p.print_above(&[Span::plain("two")]);
         assert_eq!(
-            String::from_utf8(out).expect("utf-8"),
-            "\x1b[?25l\r\x1b[Jone\r\ntwo\r\n> hi\x1b[5G\x1b[?25h"
+            frame(&mut p, &v, size(20)),
+            "\x1b[?25l\r\x1b[Jone\r\ntwo\r\n> hi\x1b[5G\x1b[?25h",
+            "printed once, with the frame"
         );
+        assert_eq!(frame(&mut p, &v, size(20)), "\x1b[5G", "nothing left");
         let mut p = Painter::new(STYLED);
-        frame(&mut p, &v, size(20));
-        let mut out = Vec::new();
-        p.print_above(&[Line::styled("two", red)], size(20), &mut out);
-        assert!(
-            String::from_utf8(out)
-                .expect("utf-8")
-                .contains("\x1b[1;91mtwo\x1b[0m\r\n")
+        p.print_above(&[Span::new("two", red)]);
+        assert!(frame(&mut p, &v, size(20)).contains("\x1b[1;91mtwo\x1b[0m\r\n"));
+    }
+
+    #[test]
+    fn the_live_line_shows_its_last_rows() {
+        let mut p = Painter::new(Caps::PLAIN);
+        let mut v = view("hi", 2);
+        v.live = Span::plain("abcdefghijkl");
+        assert_eq!(
+            frame(&mut p, &v, Size::new(5, 9)),
+            "\x1b[?25l\r\x1b[Jabcdefghijkl\r\n> hi\x1b[5G\x1b[?25h"
         );
+        assert_eq!((p.shown().live, p.cursor()), (3, (3, 4)));
+        // A row filled to the margin is one row.
+        v.live = Span::plain("abcdefghij");
+        assert_eq!(
+            frame(&mut p, &v, Size::new(5, 9)),
+            "\x1b[?25l\x1b[3A\r\x1b[Jabcdefghij\r\n> hi\x1b[5G\x1b[?25h"
+        );
+        assert_eq!(p.shown().live, 2);
+        // Half the screen at most, its end.
+        assert!(frame(&mut p, &v, Size::new(5, 2)).contains("Jfghij\r\n> hi"));
+        frame(&mut p, &v, Size::new(5, 1));
+        assert_eq!(p.shown().live, 0);
     }
 
     #[test]
@@ -623,6 +634,9 @@ mod tests {
         },
     ];
 
+    /// A piece of the live line (it never looks like a transcript line).
+    const LIVE: &str = "wo中rd ";
+
     /// The editor, as far as the painter cares.
     struct Ed {
         text: String,
@@ -630,6 +644,7 @@ mod tests {
         tokens: Vec<(Range<usize>, String)>,
         menu: Option<(usize, usize)>,
         footer: bool,
+        live: usize,
     }
 
     impl Ed {
@@ -640,6 +655,7 @@ mod tests {
                 tokens: Vec::new(),
                 menu: None,
                 footer: false,
+                live: 0,
             }
         }
 
@@ -780,7 +796,8 @@ mod tests {
                     label: &t.1,
                 })
                 .collect();
-            let footer = Line::plain("hint: esc cancels");
+            let footer = [Span::plain("hint: esc cancels")];
+            let live = LIVE.repeat(self.ed.live);
             let v = View {
                 prompt: "> ",
                 text: &self.ed.text,
@@ -793,7 +810,8 @@ mod tests {
                     top: 0,
                     start,
                 }),
-                footer: self.ed.footer.then_some(&footer),
+                footer: if self.ed.footer { &footer } else { &[] },
+                live: Span::new(&live, Style::PLAIN.dim()),
                 unchanged: None,
             };
             let size = self.size();
@@ -908,7 +926,7 @@ mod tests {
                     ctx()
                 );
                 assert!(
-                    shown.input + shown.menu + shown.footer <= usize::from(self.h),
+                    shown.live + shown.input + shown.menu + shown.footer <= usize::from(self.h),
                     "rows: {}",
                     ctx()
                 );
@@ -929,23 +947,16 @@ mod tests {
         }
 
         fn print(&mut self, n: usize, len: usize) {
-            let lines: Vec<Line> = (0..n)
-                .map(|i| {
-                    let body: String = (0..len)
-                        .map(|k| char::from(b'a' + ((k + i) % 26) as u8))
-                        .collect();
-                    self.printed += 1;
-                    Line::styled(
-                        format!("#{}:{body}", self.printed),
-                        Style::PLAIN.fg(crate::Color::Ansi(2)),
-                    )
-                })
-                .collect();
+            for i in 0..n {
+                self.printed += 1;
+                let mut line = format!("#{}:", self.printed);
+                line.extend((0..len).map(|k| char::from(b'a' + ((k + i) % 26) as u8)));
+                let style = Style::PLAIN.fg(crate::Color::Ansi(2));
+                self.p.print_above(&[Span::new(&line, style)]);
+                self.expected.push(line);
+            }
             let mut out = Vec::new();
-            let size = self.size();
-            self.p.print_above(&lines, size, &mut out);
-            self.expected
-                .extend(lines.iter().map(|l| l.spans[0].text.clone()));
+            self.with_view(|p, v, s| p.frame(v, s, &mut out));
             self.feed(&out);
             self.check("print_above");
         }
@@ -1040,7 +1051,11 @@ mod tests {
                     self.frame();
                 }
                 11 => {
-                    self.ed.footer = !self.ed.footer;
+                    if a.is_multiple_of(2) {
+                        self.ed.footer = !self.ed.footer;
+                    } else {
+                        self.ed.live = usize::from((b % 12).saturating_sub(6));
+                    }
                     self.frame();
                 }
                 12 | 13 => self.print(usize::from(a % 3) + 1, usize::from(b % 24)),

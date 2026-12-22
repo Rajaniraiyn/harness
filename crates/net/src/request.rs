@@ -3,7 +3,6 @@
 use crate::http::{HeaderMap, HeaderName, HeaderValue, Method};
 use bytes::Bytes;
 
-use crate::codec::{Encode, Text};
 use crate::error::NetError;
 use crate::options::RequestOptions;
 
@@ -86,39 +85,6 @@ impl Request {
         self
     }
 
-    /// A UTF-8 text body with `Content-Type: text/plain; charset=utf-8`.
-    #[must_use]
-    pub fn text(mut self, value: impl Into<Text>) -> Self {
-        self.headers.insert(
-            crate::http::header::CONTENT_TYPE,
-            HeaderValue::from_static(Text::CONTENT_TYPE),
-        );
-        self.body(Bytes::from(value.into()))
-    }
-
-    /// A body encoded by `codec`, with its content type.
-    ///
-    /// # Errors
-    /// An invalid content type ([`NetError::Invalid`]) or the codec's error.
-    pub fn encoded<T: ?Sized, C: Encode<T>>(
-        mut self,
-        value: &T,
-        codec: C,
-    ) -> Result<Self, NetError> {
-        let content_type = codec
-            .content_type()
-            .map(|ct| {
-                HeaderValue::try_from(ct)
-                    .map_err(|_| NetError::Invalid(format!("content type {ct:?}")))
-            })
-            .transpose()?;
-        self.body = Some(codec.encode(value)?);
-        if let Some(ct) = content_type {
-            self.headers.insert(crate::http::header::CONTENT_TYPE, ct);
-        }
-        Ok(self)
-    }
-
     /// Replace the per-request overrides.
     #[must_use]
     pub fn options(mut self, options: RequestOptions) -> Self {
@@ -130,40 +96,6 @@ impl Request {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn encoding_errors_fail_the_call() {
-        struct Bad(&'static str, bool);
-        impl Encode<()> for Bad {
-            fn content_type(&self) -> Option<&'static str> {
-                Some(self.0)
-            }
-            fn encode(&self, (): &()) -> Result<Bytes, NetError> {
-                if self.1 {
-                    Ok(Bytes::from_static(b"{}"))
-                } else {
-                    Err(NetError::Protocol("unencodable".into()))
-                }
-            }
-        }
-        let req = Request::post("https://x").encoded(&(), Bad("text/plain\nx: y", true));
-        assert!(matches!(req, Err(NetError::Invalid(_))));
-        let req = Request::post("https://x").encoded(&(), Bad("a/b", false));
-        assert!(matches!(req, Err(NetError::Protocol(_))));
-        let req = Request::post("https://x")
-            .encoded(&(), Bad("a/b", true))
-            .unwrap();
-        assert_eq!(
-            req.headers.get(crate::http::header::CONTENT_TYPE).unwrap(),
-            "a/b"
-        );
-        assert_eq!(req.body.as_deref(), Some(&b"{}"[..]));
-        let req = Request::post("https://x").text("hi");
-        assert_eq!(
-            req.headers.get(crate::http::header::CONTENT_TYPE).unwrap(),
-            Text::CONTENT_TYPE
-        );
-    }
 
     #[test]
     fn invalid_header_fails_the_call() {

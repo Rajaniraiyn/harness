@@ -21,9 +21,10 @@ text = { workspace = true }
 find = { workspace = true, features = ["testing"] }
 net = { workspace = true }
 app = { workspace = true }
+agent = { workspace = true }
+json = { workspace = true }
+llm = { workspace = true, features = ["testing"] }
 lexopt = { workspace = true }
-# `Stream::poll_next` on response bodies (the interop trait net exposes).
-futures-core = { version = "0.3", default-features = false, features = ["std"] }
 
 [[bin]]
 name = "dst"

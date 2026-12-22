@@ -16,12 +16,12 @@ use std::task::{Context, Poll};
 
 use edit::{Action, Editor, History, Outcome, Rows};
 use os::{Modes, TermEvent, Terminal};
-use paint::{Color, Line, Painter, Span, Style};
+use paint::{Painter, Span, Style};
 
-use crate::agent::{Agent, Next, Turn};
+use crate::chat::Chat;
 use crate::command::{self, COMMANDS, Command};
 use crate::mention::Mentions;
-use crate::transcript::Stream;
+use crate::transcript::{DIM, ERROR, Transcript, tokens};
 use crate::{Caps, Config};
 
 /// The prompt.
@@ -37,8 +37,6 @@ const BURST: usize = 256;
 /// Exit status of a cancelled turn (as a shell reports SIGINT).
 const CANCELLED: i32 = 130;
 
-const DIM: Style = Style::PLAIN.dim();
-const ERROR: Style = Style::PLAIN.fg(Color::Ansi(1));
 const USER: Style = Style::PLAIN.bold();
 
 /// The terminal's input style (which enable/restore bytes).
@@ -52,8 +50,7 @@ fn style() -> vt::modes::Style {
 
 /// Run the interactive session on a raw terminal.
 pub(crate) async fn run(caps: Caps, config: Config) -> io::Result<i32> {
-    let Caps { term, fs, env, net } = caps;
-    let mut s = Session::new(term, fs, &env, net, &config);
+    let mut s = Session::new(caps, &config);
     let st = style();
     s.term.enter_raw(Modes {
         enable: vt::modes::enable(st).to_vec(),
@@ -67,27 +64,32 @@ pub(crate) async fn run(caps: Caps, config: Config) -> io::Result<i32> {
     Ok(status)
 }
 
-/// A reply in progress.
-#[derive(Debug)]
-struct Running {
-    turn: Turn,
-    reply: String,
-}
-
 /// What woke the loop.
 enum Wake {
     Term(Vec<TermEvent>),
     Deadline,
-    Turn(Next),
+    Turn(agent::Event),
+    Offers(Vec<String>),
     Loaded(bool),
     Saved,
+}
+
+/// What a frame is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    /// The region as it stands.
+    Frame,
+    /// The region about to be left behind: without the unfinished line.
+    Leave,
+    /// The final frame of a submitted line.
+    Final,
 }
 
 struct Session {
     term: Box<dyn Terminal>,
     fs: Arc<dyn os::Fs>,
     history_path: Option<PathBuf>,
-    agent: Agent,
+    chat: Chat,
     editor: Editor,
     painter: Painter,
     decoder: vt::Decoder,
@@ -96,9 +98,11 @@ struct Session {
     out: Vec<u8>,
     dirty: bool,
     size: os::Size,
-    running: Option<Running>,
+    transcript: Transcript,
+    /// Lines submitted during a reply.
     queue: VecDeque<String>,
-    stream: Stream,
+    /// `/model` waits for the list.
+    list_models: bool,
     saving: Option<os::BoxFuture<'static, ()>>,
     save_again: bool,
     quit: Option<i32>,
@@ -131,25 +135,23 @@ impl Rows for PaintRows<'_> {
 }
 
 impl Session {
-    fn new(
-        term: Box<dyn Terminal>,
-        fs: Arc<dyn os::Fs>,
-        env: &os::Env,
-        net: net::Client,
-        config: &Config,
-    ) -> Self {
+    fn new(caps: Caps, config: &Config) -> Self {
+        let Caps {
+            term,
+            fs,
+            env,
+            net,
+            tools,
+        } = caps;
         let caps = paint::Caps::for_env(env.term.as_deref(), env.no_color.as_deref());
-        let history_path = config
-            .history_file
-            .then(|| env.state_dir.as_ref().map(|d| d.join(HISTORY_FILE)))
-            .flatten();
+        let history_path = env.state_dir.as_ref().map(|d| d.join(HISTORY_FILE));
         let size = term.size().or_fallback();
         Self {
             term,
-            mentions: Mentions::new(Arc::clone(&fs), env.cwd.clone()),
+            mentions: Mentions::new(Arc::clone(&fs), env.cwd),
             fs,
             history_path,
-            agent: Agent::new(config.agent.clone(), net),
+            chat: Chat::new(config, net, tools),
             editor: Editor::new(),
             painter: Painter::new(caps),
             decoder: vt::Decoder::new(),
@@ -157,9 +159,9 @@ impl Session {
             out: Vec::new(),
             dirty: true,
             size,
-            running: None,
+            transcript: Transcript::default(),
             queue: VecDeque::new(),
-            stream: Stream::default(),
+            list_models: false,
             saving: None,
             save_again: false,
             quit: None,
@@ -176,13 +178,7 @@ impl Session {
         {
             self.editor.set_history(History::from_bytes(&bytes));
         }
-        let banner = Line {
-            spans: vec![Span::new(
-                format!("harness \u{b7} {}", self.agent.model()),
-                DIM,
-            )],
-        };
-        self.print(&[banner]);
+        self.say(&format!("harness \u{b7} {}", self.chat.model()), DIM);
         if let Some(msg) = first.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
             self.echo_user(msg);
             self.message(msg);
@@ -203,10 +199,10 @@ impl Session {
                 break;
             }
         }
-        if self.running.take().is_some() {
-            self.stream = Stream::default();
+        if self.chat.is_busy() {
+            self.stop_turn();
         }
-        self.paint(true);
+        self.paint(Mode::Final);
         self.flush()?;
         // The last history write lands before the process ends.
         if let Some(job) = self.saving.take() {
@@ -223,6 +219,7 @@ impl Session {
         if cfg!(debug_assertions) {
             self.editor.check();
             self.painter.check();
+            self.chat.check();
         }
     }
 
@@ -248,10 +245,11 @@ impl Session {
             self.saving = None;
             return Poll::Ready(Ok(Wake::Saved));
         }
-        if let Some(r) = &mut self.running
-            && let Poll::Ready(next) = r.turn.poll_next(cx)
-        {
-            return Poll::Ready(Ok(Wake::Turn(next)));
+        if let Poll::Ready(event) = self.chat.poll_event(cx) {
+            return Poll::Ready(Ok(Wake::Turn(event)));
+        }
+        if let Poll::Ready(errors) = self.chat.poll_offers(cx) {
+            return Poll::Ready(Ok(Wake::Offers(errors)));
         }
         if let Poll::Ready(changed) = self.mentions.poll_load(cx) {
             return Poll::Ready(Ok(Wake::Loaded(changed)));
@@ -296,8 +294,17 @@ impl Session {
                 self.decoder.expire(rt::now().since_origin());
                 self.decode()?;
             }
-            Wake::Turn(Next::Text(t)) => self.reply_text(&t),
-            Wake::Turn(Next::Done(r)) => self.end_turn(r.map_err(Some)),
+            Wake::Turn(event) => self.turn_event(event),
+            Wake::Offers(errors) => {
+                for e in errors {
+                    self.say(&e, ERROR);
+                }
+                if std::mem::take(&mut self.list_models) {
+                    self.print_models();
+                }
+                self.editor.refresh_suggestions();
+                self.dirty = true;
+            }
             Wake::Loaded(false) => {}
             Wake::Loaded(true) => {
                 self.editor.refresh_suggestions();
@@ -365,13 +372,15 @@ impl Session {
         let r = match input {
             vt::Input::Key(k) => {
                 let action = edit::default_action(k);
-                let cancel = self.running.is_some()
+                let cancel = self.chat.is_busy()
                     && (action == Action::Interrupt
                         || (action == Action::Dismiss
                             && self.editor.menu().is_none()
                             && self.editor.search().is_none()));
                 if cancel {
-                    self.end_turn(Err(None));
+                    self.stop_turn();
+                    self.say("cancelled", DIM);
+                    self.end_turn(CANCELLED);
                     Ok(())
                 } else {
                     self.action(action)
@@ -466,7 +475,7 @@ impl Session {
         }
         let line = text.trim();
         let exit = command::parse(line) == Some(Command::Exit);
-        if self.running.is_some() && !line.is_empty() && !exit {
+        if self.chat.is_busy() && !line.is_empty() && !exit {
             // Nothing may land between the lines of the reply streaming
             // above: the input leaves the region (no final frame), the
             // prompt says it is queued, and it is echoed and run when the
@@ -476,7 +485,7 @@ impl Session {
             self.dirty = true;
             return;
         }
-        self.paint(true);
+        self.paint(Mode::Final);
         self.editor.new_line();
         self.dirty = true;
         if line.is_empty() {
@@ -500,130 +509,111 @@ impl Session {
     fn command(&mut self, cmd: &Command<'_>) -> i32 {
         match cmd {
             Command::Help => {
-                let mut lines: Vec<Line> = COMMANDS
-                    .iter()
-                    .map(|c| {
-                        let name = if c.args.is_empty() {
-                            format!("  /{}", c.name)
-                        } else {
-                            format!("  /{} {}", c.name, c.args)
-                        };
-                        Line {
-                            spans: vec![
-                                Span::new(format!("{name:<16}"), Style::PLAIN.bold()),
-                                Span::new(c.help, DIM),
-                            ],
-                        }
-                    })
-                    .collect();
-                lines.push(Line::styled(
+                for c in COMMANDS {
+                    let name = format!("  {:<16}", c.usage());
+                    self.painter.print_above(&[
+                        Span::new(&name, Style::PLAIN.bold()),
+                        Span::new(c.help, DIM),
+                    ]);
+                }
+                self.say(
                     "  @path attaches a file \u{b7} Esc / Ctrl+C cancels a reply \u{b7} Ctrl+R searches history",
                     DIM,
-                ));
-                self.print(&lines);
-                0
+                );
             }
             Command::Clear => {
-                self.agent.clear();
+                self.chat.clear();
+                self.transcript = Transcript::default();
                 self.clear_screen();
-                0
             }
             Command::Model(None) => {
-                let m = format!("model: {}", self.agent.model());
-                self.print(&[Line::styled(m, DIM)]);
-                0
-            }
-            Command::Model(Some(name)) => {
-                if self.agent.set_model(name) {
-                    let m = format!("model: {name}");
-                    self.print(&[Line::styled(m, DIM)]);
-                    0
+                self.say(&format!("model: {}", self.chat.model()), DIM);
+                self.chat.discover();
+                if self.chat.offers().next().is_some() {
+                    self.print_models();
                 } else {
-                    self.print(&[Line::styled(
-                        "the echo agent has no models (start with --endpoint)",
-                        ERROR,
-                    )]);
-                    1
+                    self.list_models = true;
                 }
             }
-            Command::Exit => {
-                self.quit = Some(0);
-                0
+            Command::Model(Some(name)) => {
+                if !self.chat.select(name) {
+                    self.say("no provider: set an API key first", ERROR);
+                    return 1;
+                }
+                self.say(&format!("model: {}", self.chat.model()), DIM);
             }
+            Command::Exit => self.quit = Some(0),
             Command::Unknown(w) => {
-                let m = format!("unknown command /{w} (try /help)");
-                self.print(&[Line::styled(m, ERROR)]);
-                1
+                self.say(&format!("unknown command /{w} (try /help)"), ERROR);
+                return 1;
             }
+        }
+        0
+    }
+
+    fn print_models(&mut self) {
+        for (id, name) in self.chat.offers() {
+            let name = format!("  {name}");
+            self.painter
+                .print_above(&[Span::plain("  "), Span::plain(&id), Span::new(&name, DIM)]);
         }
     }
 
     fn echo_user(&mut self, msg: &str) {
-        let lines: Vec<Line> = msg
-            .split('\n')
-            .enumerate()
-            .map(|(i, l)| Line {
-                spans: vec![
-                    Span::new(if i == 0 { PROMPT } else { "  " }, DIM),
-                    Span::new(l, USER),
-                ],
-            })
-            .collect();
-        self.print(&lines);
+        for (i, line) in msg.split('\n').enumerate() {
+            let lead = if i == 0 { PROMPT } else { "  " };
+            self.painter
+                .print_above(&[Span::new(lead, DIM), Span::new(line, USER)]);
+        }
+        self.dirty = true;
     }
 
     // ── turns ────────────────────────────────────────────────────────────
 
     fn message(&mut self, text: &str) {
-        let turn = self.agent.start(text.trim());
-        self.running = Some(Running {
-            turn,
-            reply: String::new(),
-        });
-        self.stream = Stream::default();
+        self.transcript = Transcript::default();
         self.dirty = true;
-    }
-
-    /// Columns a streamed line may take (the footer's room).
-    fn width(&self) -> usize {
-        usize::from(self.size.cols).saturating_sub(1).max(1)
-    }
-
-    fn reply_text(&mut self, t: &str) {
-        if let Some(r) = &mut self.running {
-            r.reply.push_str(t);
+        if !self.chat.start(text.trim()) {
+            self.say(&self.chat.model(), ERROR);
+            self.painter.command_done(Some(1));
         }
-        let mut lines = Vec::new();
-        self.stream.push(t, self.width(), Style::PLAIN, &mut lines);
-        self.print(&lines);
+    }
+
+    fn turn_event(&mut self, event: agent::Event) {
+        use agent::{Event, Outcome};
+        let status = match &event {
+            Event::Done(Outcome::Finished) => Some(0),
+            Event::Done(_) => Some(1),
+            _ => None,
+        };
+        let title = |name: &str, input: &str| self.chat.title(name, input);
+        self.transcript
+            .event(event, title, &mut |line| self.painter.print_above(line));
+        self.dirty = true;
+        if let Some(status) = status {
+            self.end_turn(status);
+        }
+    }
+
+    /// Stop the reply; what there is of it is printed.
+    fn stop_turn(&mut self) {
+        self.chat.cancel();
+        self.transcript
+            .stop(&mut |line| self.painter.print_above(line));
         self.dirty = true;
     }
 
-    /// The turn ended: `Ok` completed, `Err(Some)` failed, `Err(None)` cancelled.
-    fn end_turn(&mut self, r: Result<(), Option<String>>) {
-        let Some(run) = self.running.take() else {
-            return;
-        };
-        let mut lines = Vec::new();
-        self.stream.flush(Style::PLAIN, &mut lines);
-        let ok = r.is_ok();
-        let status = match r {
-            Ok(()) => 0,
-            Err(Some(e)) => {
-                lines.push(Line::styled(format!("error: {e}"), ERROR));
-                1
-            }
-            Err(None) => {
-                lines.push(Line::styled("cancelled", DIM));
-                CANCELLED
-            }
-        };
-        self.agent.finish(run.reply, ok);
-        self.print(&lines);
+    /// The turn ended with this exit status.
+    fn end_turn(&mut self, status: i32) {
+        let usage = self.chat.usage();
+        if usage != llm::Usage::default() {
+            self.say(&tokens(usage), DIM);
+        }
+        self.transcript = Transcript::default();
         self.painter.command_done(Some(status));
         self.dirty = true;
         // Queued lines, in order, until one starts a reply (or exits).
-        while self.running.is_none()
+        while !self.chat.is_busy()
             && self.quit.is_none()
             && let Some(next) = self.queue.pop_front()
         {
@@ -665,7 +655,7 @@ impl Session {
     /// Put the cursor below the region, after laying it out for the
     /// current size (leaving climbs through the painted rows).
     fn leave(&mut self) {
-        self.paint(false);
+        self.paint(Mode::Leave);
         self.painter.leave(&mut self.out);
     }
 
@@ -688,13 +678,10 @@ impl Session {
         }
     }
 
-    fn print(&mut self, lines: &[Line]) {
-        if !lines.is_empty() {
-            self.sync_size();
-            let size = self.psize();
-            self.painter.print_above(lines, size, &mut self.out);
-            self.dirty = true;
-        }
+    /// Print a line above the prompt.
+    fn say(&mut self, text: &str, style: Style) {
+        self.painter.print_above(&[Span::new(text, style)]);
+        self.dirty = true;
     }
 
     /// Ask for suggestions if the text or cursor changed since last time.
@@ -703,13 +690,18 @@ impl Session {
             return;
         };
         let (text, cursor) = (self.editor.text(), self.editor.cursor());
-        let found = command::suggest(text, cursor).or_else(|| self.mentions.suggest(text, cursor));
+        if command::names_model(text) {
+            self.chat.discover();
+        }
+        let found = command::suggest(text, cursor, self.chat.offers())
+            .or_else(|| self.mentions.suggest(text, cursor));
         let (start, items) = found.unwrap_or_default();
         self.editor.set_suggestions(key, start, items);
         self.dirty = true;
     }
 
-    fn footer(&self) -> Option<Line> {
+    /// The hint under the input: styled pieces.
+    fn footer(&self) -> Option<Vec<(String, Style)>> {
         if let Some(s) = self.editor.search() {
             let entry = s
                 .hit()
@@ -721,36 +713,39 @@ impl Session {
             } else {
                 "search"
             };
-            return Some(Line {
-                spans: vec![
-                    Span::new(format!("({label}) '{}': ", s.query()), DIM),
-                    Span::new(entry, Style::PLAIN),
-                ],
-            });
+            return Some(vec![
+                (format!("({label}) '{}': ", s.query()), DIM),
+                (entry.to_owned(), Style::PLAIN),
+            ]);
         }
-        self.running.as_ref()?;
-        Some(if self.stream.tail().is_empty() {
-            Line::styled("\u{2026} (Esc to cancel)", DIM)
-        } else {
-            Line::plain(self.stream.tail())
-        })
+        let hint = || format!("\u{2026} {} (Esc to cancel)", self.transcript.status());
+        self.chat.is_busy().then(|| vec![(hint(), DIM)])
     }
 
     fn frame(&mut self) {
         self.suggest();
-        self.paint(false);
+        self.paint(Mode::Frame);
         self.dirty = false;
     }
 
-    /// A frame (or with `finish`, the final frame of a submitted line).
-    fn paint(&mut self, finish: bool) {
+    fn paint(&mut self, mode: Mode) {
+        let finish = mode == Mode::Final;
         self.sync_size();
         let size = self.psize();
         let rows = usize::from(self.size.rows).max(1);
         self.editor
             .set_menu_rows(paint::MENU_ROWS.min(rows.saturating_sub(1)).max(1));
         let unchanged = self.editor.take_unchanged();
+        let live = match mode {
+            Mode::Frame => self.transcript.live(),
+            _ => Span::default(),
+        };
         let footer = if finish { None } else { self.footer() };
+        let footer: Vec<Span<'_>> = footer
+            .iter()
+            .flatten()
+            .map(|(t, s)| Span::new(t, *s))
+            .collect();
         let placeholder = match self.queue.len() {
             0 => PLACEHOLDER.to_owned(),
             1 => "1 message queued".to_owned(),
@@ -789,7 +784,8 @@ impl Session {
             tokens: &tokens,
             placeholder: &placeholder,
             menu,
-            footer: footer.as_ref(),
+            footer: &footer,
+            live,
             unchanged: Some(paint::Unchanged {
                 head: unchanged.head,
                 tail: unchanged.tail,

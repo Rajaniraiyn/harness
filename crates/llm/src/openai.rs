@@ -405,6 +405,11 @@ impl Protocol for OpenAi {
         NAME
     }
 
+    fn serves(&self, model: &str) -> bool {
+        let o_series = |m: &str| m.starts_with(|c: char| c.is_ascii_digit());
+        model.starts_with("gpt") || model.strip_prefix('o').is_some_and(o_series)
+    }
+
     fn headers(&self, to: &Provider, headers: &mut Vec<(&'static str, String)>) {
         headers.extend(to.bearer_header());
     }

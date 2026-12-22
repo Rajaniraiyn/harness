@@ -5,10 +5,10 @@ use std::path::PathBuf;
 
 use crate::scenario::{Shrink, generate_with};
 use crate::suites;
-use crate::world::{self, Report, Target};
+use crate::world::{self, Report};
 
 /// Every scenario, in sweep order.
-pub const SCENARIOS: &[&str] = &["app", "search", "mini", "net", "paint"];
+pub const SCENARIOS: &[&str] = &["app", "search", "net", "paint"];
 
 /// Run scenario `name` for `seed`; `None` for an unknown name.
 pub fn run(name: &str, seed: u64, record: bool) -> Option<Report> {
@@ -18,12 +18,10 @@ pub fn run(name: &str, seed: u64, record: bool) -> Option<Report> {
 /// [`run`] without what `shrink` leaves out; `None` also for a scenario
 /// without sessions, which has nothing to leave out.
 pub fn run_shrunk(name: &str, seed: u64, shrink: Shrink, record: bool) -> Option<Report> {
-    let session =
-        |target, search| world::run_session(target, &generate_with(seed, search, shrink), record);
+    let session = |search| world::run_session(&generate_with(seed, search, shrink), record);
     Some(match name {
-        "app" => session(Target::App, false),
-        "search" => session(Target::App, true),
-        "mini" => session(Target::Mini, false),
+        "app" => session(false),
+        "search" => session(true),
         "net" if shrink == Shrink::default() => suites::net(seed),
         "paint" if shrink == Shrink::default() => suites::paint(seed),
         _ => return None,

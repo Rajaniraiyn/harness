@@ -16,9 +16,11 @@ workspace = true
 testing = ["dep:screen"]
 
 [dependencies]
+agent = { workspace = true }
 bytes = { workspace = true }
 edit = { workspace = true }
 find = { workspace = true }
+llm = { workspace = true }
 net = { workspace = true }
 os = { workspace = true }
 paint = { workspace = true }
@@ -30,5 +32,7 @@ screen = { workspace = true, optional = true }
 [dev-dependencies]
 bolero = { workspace = true }
 find = { workspace = true, features = ["testing"] }
+json = { workspace = true }
+llm = { workspace = true, features = ["testing"] }
 rt = { workspace = true, features = ["sim"] }
 screen = { workspace = true }

@@ -401,6 +401,14 @@ impl Protocol for Anthropic {
         NAME
     }
 
+    fn serves(&self, model: &str) -> bool {
+        model.starts_with("claude")
+    }
+
+    fn default_model(&self) -> Option<&'static str> {
+        Some("claude-opus-5-6")
+    }
+
     fn headers(&self, to: &Provider, headers: &mut Vec<(&'static str, String)>) {
         headers.push(("anthropic-version", "2026-10-21".to_owned()));
         if to.base == Self::BASE {

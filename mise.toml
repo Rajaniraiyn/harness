@@ -7,6 +7,9 @@ binstall = true
 [tools]
 rust = "1.100.1"
 mold = { version = "latest", os = ["linux"] }
+# Local OpenAI Responses and Anthropic Messages servers for `mise run e2e`.
+node = "26"
+"npm:emulate" = "0.15.0"
 "cargo:cargo-nextest" = "latest"
 "cargo:cargo-fuzz" = "latest"
 "cargo:cargo-bolero" = "latest"
@@ -77,6 +80,10 @@ run = [
 description = "L0 + L1: unit, golden and property tests (bolero harnesses, random inputs)"
 run = "scripts/q cargo nextest run --workspace --cargo-profile verify"
 
+[tasks.e2e]
+description = "The real binary against local OpenAI Responses and Anthropic Messages servers (emulate; offline, no keys)"
+run = "scripts/q cargo nextest run -p harness --test providers --run-ignored only"
+
 [tasks.fuzz]
 description = "L2: coverage-guided fuzzing of one harness: mise run fuzz <crate> <harness> [secs] [sanitizer]"
 usage = '''
@@ -117,6 +124,7 @@ description = "The everyday gate: lint, L0/L1 tests, a short DST sweep, proofs"
 run = [
   { task = "lint" },
   { task = "test" },
+  { task = "e2e" },
   "scripts/q cargo run -p sim --bin dst --profile verify -- --seeds 200 --check-determinism",
   { task = "prove" },
 ]

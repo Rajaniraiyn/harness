@@ -803,3 +803,60 @@ mod harness {
         assert!(got.error.is_some(), "a delta without its item");
     }
 }
+
+/// The simulated servers and the real codecs understand each other: what a
+/// script says is what arrives, and what was asked is what is read back.
+#[test]
+fn the_other_side_agrees() {
+    use crate::testing::{Script, asked, body, events};
+    type Shape = (Vec<String>, Vec<String>, Vec<String>, bool);
+    bolero::check!().with_type::<Shape>().for_each(|shape| {
+        let (thinking, text, inputs, cut) = shape.clone();
+        let calls = inputs.into_iter().take(3).map(|i| ("do".to_owned(), i));
+        let script = Script {
+            thinking,
+            text,
+            calls: calls.collect(),
+            cut,
+        };
+        for p in providers() {
+            let sent = events(p.protocol.name(), &script, &mut |s| json::encode(s));
+            let mut said = String::new();
+            let mut stream = p.stream();
+            stream
+                .push(body(&sent).as_bytes(), &mut |d| {
+                    if let Delta::Text(t) = d {
+                        said.push_str(t);
+                    }
+                })
+                .expect("a reply");
+            assert!(stream.is_done());
+            assert_eq!(said, script.text.concat());
+            let reply = stream.into_reply();
+            assert_eq!(reply.stop == Stop::Length, cut);
+            let calls: Vec<_> = reply.calls().map(|c| c.input.to_owned()).collect();
+            if !cut {
+                let want: Vec<_> = script.calls.iter().map(|c| c.1.clone()).collect();
+                assert_eq!(calls, want);
+            }
+            let mut log = vec![Message::user("one"), Message::Assistant(reply)];
+            let results: Vec<_> = calls.iter().map(|c| format!("r {c}")).collect();
+            if results.is_empty() {
+                log.push(Message::user("two"));
+            } else {
+                let r = results.iter().map(|r| ToolResult::ok(&**r)).collect();
+                log.push(Message::Tools(r));
+            }
+            let request = p.request(&Prompt::new("m", &log));
+            let asked = asked(&request.body.expect("a body")).expect("a request");
+            assert_eq!((asked.model.as_str(), asked.stream), ("m", true));
+            let users: &[&str] = if results.is_empty() {
+                &["one", "two"]
+            } else {
+                &["one"]
+            };
+            assert_eq!(asked.users, users);
+            assert_eq!(asked.results, results);
+        }
+    });
+}

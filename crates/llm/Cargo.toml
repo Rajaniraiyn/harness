@@ -10,6 +10,10 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# `llm::testing`: a model's side of both protocols.
+testing = []
+
 [dependencies]
 json = { workspace = true }
 sse = { workspace = true }

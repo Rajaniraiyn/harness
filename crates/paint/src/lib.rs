@@ -9,9 +9,11 @@
 //!   (`?2026h … ?2026l`), cursor hidden, climb to the region's top, `\r ESC[J`,
 //!   then every visible row. When only the cursor moved (same content, same
 //!   window, same size) it emits just the cursor motion.
-//! * [`Painter::print_above`] clears the region, prints transcript lines (the
-//!   terminal soft-wraps them, so they reflow and go to its normal
-//!   scrollback), then repaints the region below them.
+//! * [`Painter::print_above`] queues a transcript line; the next frame puts
+//!   it above the region, whole: the terminal soft-wraps it, so it reflows,
+//!   copies as one line and goes to its normal scrollback.
+//! * [`View::live`] is a line still being written, shown between the
+//!   transcript and the input until it is printed.
 //! * [`Painter::finish`] paints the whole submitted input (not just the
 //!   window) and leaves the cursor on a fresh line below it.
 //!
@@ -146,44 +148,23 @@ impl Style {
 }
 
 /// Styled text.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
-pub struct Span {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Span<'a> {
     /// The text (sanitized when painted; a `\n` shows as `?`).
-    pub text: String,
+    pub text: &'a str,
     /// Its rendition.
     pub style: Style,
 }
 
-impl Span {
+impl<'a> Span<'a> {
     /// A span.
-    pub fn new(text: impl Into<String>, style: Style) -> Self {
-        Self {
-            text: text.into(),
-            style,
-        }
-    }
-}
-
-/// One transcript line (the terminal soft-wraps it).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
-pub struct Line {
-    /// Its spans, left to right.
-    pub spans: Vec<Span>,
-}
-
-impl Line {
-    /// A line of unstyled text.
-    pub fn plain(text: impl Into<String>) -> Self {
-        Self {
-            spans: vec![Span::new(text, Style::PLAIN)],
-        }
+    pub const fn new(text: &'a str, style: Style) -> Self {
+        Self { text, style }
     }
 
-    /// A line of one styled span.
-    pub fn styled(text: impl Into<String>, style: Style) -> Self {
-        Self {
-            spans: vec![Span::new(text, style)],
-        }
+    /// Unstyled text.
+    pub const fn plain(text: &'a str) -> Self {
+        Self::new(text, Style::PLAIN)
     }
 }
 
@@ -294,8 +275,12 @@ pub struct View<'a> {
     pub placeholder: &'a str,
     /// Suggestions under the input.
     pub menu: Option<Menu<'a>>,
-    /// A hint line at the bottom of the region (dropped first when short).
-    pub footer: Option<&'a Line>,
+    /// A hint line at the bottom of the region, if not empty (dropped first
+    /// when short).
+    pub footer: &'a [Span<'a>],
+    /// An unfinished line above the input: its last rows, at most half the
+    /// screen's.
+    pub live: Span<'a>,
     /// Layout cache hint (`None`: lay out every row).
     pub unchanged: Option<Unchanged>,
 }
@@ -357,6 +342,8 @@ impl Dim {
 /// Rows of each kind a frame shows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Shown {
+    /// Rows of the unfinished line.
+    pub live: usize,
     /// Input rows.
     pub input: usize,
     /// Suggestion rows.
@@ -496,10 +483,6 @@ impl RowPaint {
     }
 }
 
-/// An OSC 133 `D` waiting to be sent.
-#[derive(Clone, Copy, Debug)]
-struct Done(Option<i32>);
-
 /// FNV-1a, for "did anything but the cursor change".
 #[derive(Debug)]
 struct Fnv(u64);
@@ -552,10 +535,13 @@ pub struct Painter {
     cache_w: usize,
     toks: Vec<(usize, usize, usize)>,
     rp: RowPaint,
+    /// The unfinished line, sanitized.
+    live: String,
     goal: Option<(usize, usize)>,
     /// OSC 133 C sent, D not yet.
     running: bool,
-    pending_d: Option<Done>,
+    /// Transcript bytes the next frame puts above the region.
+    above: Vec<u8>,
     /// After a resize the region did not survive: start below the cursor.
     fresh: bool,
     restarts: u64,
@@ -591,9 +577,10 @@ impl Painter {
             cache_w: 0,
             toks: Vec::new(),
             rp: RowPaint::default(),
+            live: String::new(),
             goal: None,
             running: false,
-            pending_d: None,
+            above: Vec::new(),
             fresh: false,
             restarts: 0,
         }
@@ -648,13 +635,21 @@ impl Painter {
         self.cache_w = 0;
     }
 
-    /// The previous command ended: the next frame starts with OSC 133 `D`
-    /// (with `status` if given). Only after a [`Painter::finish`] sent `C`.
+    /// The previous command ended: OSC 133 `D` (with `status` if given)
+    /// follows what was printed so far. Only after a [`Painter::finish`] sent `C`.
     pub fn command_done(&mut self, status: Option<i32>) {
         if self.running {
             self.running = false;
-            self.pending_d = Some(Done(status));
             self.force = true;
+            if self.caps.osc133 {
+                self.above.extend_from_slice(b"\x1b]133;D");
+                if let Some(s) = status {
+                    self.above
+                        .extend_from_slice(if s < 0 { b";-" } else { b";" });
+                    num(&mut self.above, s.unsigned_abs() as usize);
+                }
+                self.above.push(0x07);
+            }
         }
     }
 
@@ -671,6 +666,7 @@ impl Painter {
 
     /// Leave the region as it is (minus menu and footer) and put the cursor
     /// on a fresh line below the input (before suspending, on Ctrl+C, …).
+    /// Paint it without a live line first, or that stays too.
     pub fn leave(&mut self, out: &mut Vec<u8>) {
         if !self.region {
             return;
@@ -679,47 +675,27 @@ impl Painter {
             move_rows(out, self.cursor.row, self.body_end);
         }
         out.extend_from_slice(b"\r\n\x1b[J");
+        self.flush_above(out);
         self.forget();
     }
 
-    /// Print `lines` above the region (into the terminal's scrollback as it
-    /// scrolls), then repaint the region below them.
-    pub fn print_above(&mut self, lines: &[Line], size: Size, out: &mut Vec<u8>) {
-        let d = Dim::of(size);
-        let replay = self.region && d == self.dim;
-        if self.region && d != self.dim {
-            self.resize_to(d);
-        }
-        self.begin(out);
-        if self.region {
-            self.climb(out);
-        }
-        let mut scratch = std::mem::take(&mut self.rp.scratch);
-        for line in lines {
-            for span in &line.spans {
-                let styled = self.caps.color && span.style != Style::PLAIN;
-                if styled {
-                    sgr(out, span.style);
-                }
-                scratch.clear();
-                uni::visible(&span.text, &mut scratch);
-                out.extend_from_slice(scratch.as_bytes());
-                if styled {
-                    out.extend_from_slice(b"\x1b[0m");
-                }
+    /// Queue a line for the transcript: the next frame prints it above the
+    /// region.
+    pub fn print_above(&mut self, line: &[Span<'_>]) {
+        for span in line {
+            let styled = self.caps.color && span.style != Style::PLAIN;
+            if styled {
+                sgr(&mut self.above, span.style);
             }
-            out.extend_from_slice(b"\r\n");
+            let scratch = &mut self.rp.scratch;
+            scratch.clear();
+            uni::visible(span.text, scratch);
+            self.above.extend_from_slice(scratch.as_bytes());
+            if styled {
+                self.above.extend_from_slice(b"\x1b[0m");
+            }
         }
-        self.rp.scratch = scratch;
-        if replay {
-            out.extend_from_slice(&self.body);
-            let below = self.body_end + self.last.menu + self.last.footer;
-            move_rows(out, below, self.cursor.row);
-            cha(out, self.cursor.col);
-        } else {
-            self.forget();
-        }
-        self.end(out);
+        self.above.extend_from_slice(b"\r\n");
     }
 
     /// Vertical motion by `n` screen rows (negative: up), following soft wrap,
@@ -794,10 +770,13 @@ impl Painter {
             );
             assert!(s.menu <= MENU_ROWS.min(d.h - 1), "menu rows: {s:?}");
             assert!(
-                s.input + s.menu + s.footer <= d.h,
+                s.live + s.input + s.menu + s.footer <= d.h,
                 "frame fits the height: {s:?} in {d:?}"
             );
-            assert!(self.body_end < s.input, "body ends on an input row");
+            assert!(s.live <= d.h / 2, "live rows: {s:?} in {d:?}");
+            let input = s.live..s.live + s.input;
+            assert!(input.contains(&self.body_end), "body ends on an input row");
+            assert!(input.contains(&self.cursor.row), "cursor on an input row");
         }
         if let Some((t, e)) = self.shown {
             assert!(t <= e && e - t <= self.max_rows, "window {t}..{e}");
@@ -815,24 +794,9 @@ impl Painter {
         self.force = true;
     }
 
-    fn begin(&mut self, out: &mut Vec<u8>) {
+    fn begin(&self, out: &mut Vec<u8>) {
         if self.caps.sync {
             out.extend_from_slice(b"\x1b[?2026h");
-        }
-        if let Some(Done(status)) = self.pending_d.take()
-            && self.caps.osc133
-        {
-            match status {
-                Some(s) => {
-                    out.extend_from_slice(b"\x1b]133;D;");
-                    if s < 0 {
-                        out.push(b'-');
-                    }
-                    num(out, s.unsigned_abs() as usize);
-                    out.push(0x07);
-                }
-                None => out.extend_from_slice(b"\x1b]133;D\x07"),
-            }
         }
         out.extend_from_slice(b"\x1b[?25l");
     }
@@ -842,6 +806,13 @@ impl Painter {
         if self.caps.sync {
             out.extend_from_slice(b"\x1b[?2026l");
         }
+    }
+
+    fn flush_above(&mut self, out: &mut Vec<u8>) {
+        /// More than a frame needs: a flood of output, not kept around.
+        const KEEP: usize = 16 << 10;
+        out.append(&mut self.above);
+        self.above.shrink_to(KEEP);
     }
 
     fn deco(&self) -> Deco {
@@ -905,10 +876,7 @@ impl Painter {
     /// The cursor on a char boundary, out of any token (to its start).
     fn clamp_cursor(&self, view: &View<'_>) -> usize {
         let text = view.text;
-        let mut c = view.cursor.min(text.len());
-        while !text.is_char_boundary(c) {
-            c -= 1;
-        }
+        let mut c = text.floor_char_boundary(view.cursor);
         if let Some(&(s, _, _)) = self.toks.iter().find(|&&(s, e, _)| s < c && c < e) {
             c = s;
         }
@@ -976,7 +944,7 @@ impl Painter {
         if let Some(m) = &view.menu {
             (m, cursor).hash(&mut h);
         }
-        view.footer.hash(&mut h);
+        (view.footer, view.live).hash(&mut h);
         (self.max_rows, self.caps).hash(&mut h);
         h.finish()
     }
@@ -1066,7 +1034,7 @@ impl Painter {
             d.h,
             if finish { usize::MAX } else { self.max_rows },
             items,
-            !finish && view.footer.is_some(),
+            !finish && !view.footer.is_empty(),
         );
         let cur = self.row_top(crow) + cpos.row;
         let all = self.row_top(self.rows.len());
@@ -1078,14 +1046,21 @@ impl Painter {
         if menu_rows > 0 {
             wend = (cur + 1).clamp(wtop + 1, wend);
         }
+        let room = d.h - (wend - wtop).min(d.h) - menu_rows - footer_rows;
+        let (live_rows, live_from) = if finish {
+            (0, 0)
+        } else {
+            live_tail(view.live.text, &mut self.live, d.w, room.min(d.h / 2))
+        };
         let target = Pos {
-            row: cur - wtop,
+            row: live_rows + cur - wtop,
             col: cpos.col,
         };
         let fp = self.fingerprint(view, cursor);
         if !finish
             && self.region
             && !self.force
+            && self.above.is_empty()
             && fp == self.fp
             && self.shown == Some((wtop, wend))
         {
@@ -1097,34 +1072,26 @@ impl Painter {
 
         self.begin(out);
         self.climb(out);
+        self.flush_above(out);
         let mut body = std::mem::take(&mut self.body);
         body.clear();
-        let end = self.body(view, cursor, &mut body, (wtop, wend, all), finish);
+        if live_rows > 0 {
+            self.paint_live(&mut body, view.live.style, live_from);
+        }
+        let end = live_rows + self.body(view, cursor, &mut body, (wtop, wend, all), finish);
         if menu_rows > 0
             && let Some(m) = &view.menu
         {
             self.paint_menu(&mut body, view, m, menu_rows);
         }
-        if footer_rows > 0
-            && let Some(f) = view.footer
-        {
+        if footer_rows > 0 {
             body.extend_from_slice(b"\r\n");
-            self.paint_footer(&mut body, f);
+            self.paint_footer(&mut body, view.footer);
         }
         out.extend_from_slice(&body);
         self.body = body;
         if finish {
-            out.extend_from_slice(b"\r\n");
-            self.end(out);
-            if self.caps.osc133 {
-                out.extend_from_slice(b"\x1b]133;C\x07");
-                self.running = true;
-            }
-            self.forget();
-            self.wtop = 0;
-            self.goal = None;
-            self.rows.clear();
-            self.last = Shown::default();
+            self.finished(out);
             return;
         }
         move_rows(out, end + menu_rows + footer_rows, target.row);
@@ -1138,10 +1105,26 @@ impl Painter {
         self.fp = fp;
         self.force = false;
         self.last = Shown {
+            live: live_rows,
             input: wend - wtop,
             menu: menu_rows,
             footer: footer_rows,
         };
+    }
+
+    /// Go below the final frame; what follows is the command's output.
+    fn finished(&mut self, out: &mut Vec<u8>) {
+        out.extend_from_slice(b"\r\n");
+        self.end(out);
+        if self.caps.osc133 {
+            out.extend_from_slice(b"\x1b]133;C\x07");
+            self.running = true;
+        }
+        self.forget();
+        self.wtop = 0;
+        self.goal = None;
+        self.rows.clear();
+        self.last = Shown::default();
     }
 
     /// The input rows `wtop..wend` of `all`; returns the terminal row after them.
@@ -1306,10 +1289,7 @@ impl Painter {
         let s = self.deco();
         let w = self.dim.w;
         let text = view.text;
-        let mut start = m.start.min(text.len());
-        while !text.is_char_boundary(start) {
-            start -= 1;
-        }
+        let start = text.floor_char_boundary(m.start);
         let row = text[..start].matches('\n').count();
         let r = row_range(text, row);
         let toks = self.toks_in(r.clone());
@@ -1394,16 +1374,26 @@ impl Painter {
         self.rp.scratch = scratch;
     }
 
+    /// The unfinished line from `from` on, and the end of its last row.
+    fn paint_live(&self, f: &mut Vec<u8>, style: Style, from: usize) {
+        let styled = self.caps.color && style != Style::PLAIN;
+        if styled {
+            sgr(f, style);
+        }
+        f.extend_from_slice(&self.live.as_bytes()[from..]);
+        f.extend_from_slice(if styled { b"\x1b[0m\r\n" } else { b"\r\n" });
+    }
+
     /// The footer, cut to stay short of the last column.
-    fn paint_footer(&mut self, f: &mut Vec<u8>, line: &Line) {
+    fn paint_footer(&mut self, f: &mut Vec<u8>, line: &[Span<'_>]) {
         let mut room = self.dim.w - 1;
         let mut scratch = std::mem::take(&mut self.rp.scratch);
-        for span in &line.spans {
+        for span in line {
             if room == 0 {
                 break;
             }
             scratch.clear();
-            uni::visible(&span.text, &mut scratch);
+            uni::visible(span.text, &mut scratch);
             let cut = fit(&scratch, room);
             if cut == 0 {
                 continue;
@@ -1422,6 +1412,21 @@ impl Painter {
         }
         self.rp.scratch = scratch;
     }
+}
+
+/// Sanitize `text` into `s`: how many of its last rows fit in `room` at
+/// width `w`, and where in `s` they start.
+fn live_tail(text: &str, s: &mut String, w: usize, room: usize) -> (usize, usize) {
+    s.clear();
+    uni::visible(text, s);
+    let end = layout(Pos::ORIGIN, s, w);
+    // The line break after a row filled to the margin is not one more row.
+    let all = end.row + usize::from(end.col > 0);
+    if all <= room {
+        return (all, 0);
+    }
+    let from = row_start(Pos::ORIGIN, s, w, all - room).0;
+    (room, from)
 }
 
 /// Byte offset of `text` row `i` (`text.len()` past the end).

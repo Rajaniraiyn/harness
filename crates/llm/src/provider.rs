@@ -28,6 +28,17 @@ pub trait Protocol: fmt::Debug + Sync {
     /// The event reports a failure, or makes no sense where it came.
     fn event(&self, event: &str, draft: &mut Draft, show: Show<'_>) -> Result<(), Error>;
 
+    /// Whether `model` sounds like one of its own: which of several
+    /// providers to ask when the user names only the model.
+    fn serves(&self, _model: &str) -> bool {
+        false
+    }
+
+    /// The model to use when the user names none; `None`: they must choose.
+    fn default_model(&self) -> Option<&'static str> {
+        None
+    }
+
     /// Where the models are listed (below the base URL), after a page's
     /// [`ModelPage::next`].
     fn models(&self, after: Option<&str>) -> String;

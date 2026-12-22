@@ -7,6 +7,7 @@ use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use bolero::TypeGenerator;
+use llm::testing::{self, Script};
 use llm::{Block, Call, Error, Message, Provider, Request, Stop, Tool, ToolResult};
 
 use crate::{
@@ -157,65 +158,27 @@ impl Host for World {
 }
 
 fn stream(claude: bool, text: &[String], calls: &[u8], stop: u8) -> String {
-    let text = json::encode(&text.concat());
-    let called = |c: u8| match c % 4 {
-        0 => ("do", "{\\\"a\\\":1"),
+    let call = |c: &u8| match c % 4 {
+        0 => ("do", "{\"a\":1"),
         1 => ("nope", "{}"),
         2 => ("do", ""),
-        _ => ("do", "{\\\"a\\\":1}"),
+        _ => ("do", "{\"a\":1}"),
     };
-    let mut out = String::new();
-    let mut event = |e: String| {
-        out.push_str("data: ");
-        out.push_str(&e);
-        out.push_str("\n\n");
+    let script = Script {
+        thinking: text.get(2).cloned().into_iter().collect(),
+        text: text.to_vec(),
+        calls: (calls.iter().map(call))
+            .map(|(name, input)| (name.to_owned(), input.to_owned()))
+            .collect(),
+        cut: stop % 4 == 1,
     };
-    if claude {
-        event(r#"{"type":"message_start","message":{"id":"m","model":"c"}}"#.into());
-        event(
-            r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#
-                .into(),
-        );
-        event(format!(
-            r#"{{"type":"content_block_delta","index":0,"delta":{{"type":"text_delta","text":{text}}}}}"#
-        ));
-        for (n, (name, input)) in calls.iter().map(|&c| called(c)).enumerate() {
-            let n = n + 1;
-            event(format!(
-                r#"{{"type":"content_block_start","index":{n},"content_block":{{"type":"tool_use","id":"t{n}","name":"{name}","input":{{}}}}}}"#
-            ));
-            event(format!(
-                r#"{{"type":"content_block_delta","index":{n},"delta":{{"type":"input_json_delta","partial_json":"{input}"}}}}"#
-            ));
-        }
-        let stop = match stop % 4 {
-            0 => "refusal",
-            1 => "max_tokens",
-            _ if calls.is_empty() => "end_turn",
-            _ => "tool_use",
-        };
-        event(format!(
-            r#"{{"type":"message_delta","delta":{{"stop_reason":"{stop}"}}}}"#
-        ));
-        event(r#"{"type":"message_stop"}"#.into());
-        return out;
+    let protocol = if claude { "anthropic" } else { "openai" };
+    let mut events = testing::events(protocol, &script, &mut |s| json::encode(s));
+    if stop.is_multiple_of(4) && claude {
+        let refused = r#"{"type":"message_delta","delta":{"stop_reason":"refusal"}}"#;
+        events.insert(events.len() - 1, refused.to_owned());
     }
-    event(r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"i"}}"#.into());
-    event(format!(
-        r#"{{"type":"response.output_text.delta","output_index":0,"delta":{text}}}"#
-    ));
-    for (n, (name, input)) in calls.iter().map(|&c| called(c)).enumerate() {
-        let n = n + 1;
-        event(format!(
-            r#"{{"type":"response.output_item.added","output_index":{n},"item":{{"type":"function_call","call_id":"c{n}","name":"{name}","arguments":"{input}"}}}}"#
-        ));
-    }
-    event(match stop % 4 {
-        0 => r#"{"type":"response.incomplete","response":{"incomplete_details":{"reason":"content_filter"}}}"#.into(),
-        1 => r#"{"type":"response.incomplete","response":{"incomplete_details":{"reason":"max_output_tokens"}}}"#.into(),
-        _ => r#"{"type":"response.completed","response":{}}"#.into(),
-    });
-    out
+    testing::body(&events)
 }
 
 fn agent(claude: bool) -> Agent {
@@ -368,9 +331,12 @@ fn retries_give_up() {
 
 #[test]
 fn a_cut_reply_is_kept_but_not_continued() {
+    // In the middle of a call.
+    let whole = stream(true, &["half a".into()], &[3], 3);
+    let cut = whole.find("input_json").map(|at| at as u16);
     let mut world = World {
         claude: true,
-        answers: vec![Answer::Reply(vec!["half a".into()], vec![3], 3, Some(330))],
+        answers: vec![Answer::Reply(vec!["half a".into()], vec![3], 3, cut)],
         luck: vec![],
         turn: 0,
         sent: vec![],
@@ -416,5 +382,5 @@ fn tools_in_parallel() {
     let Message::Assistant(reply) = &agent.log()[1] else {
         panic!();
     };
-    assert!(matches!(&reply.content[2], Block::ToolCall { input, .. } if input == "{\"a\":1"));
+    assert!(matches!(&reply.content[1], Block::ToolCall { input, .. } if input == "{\"a\":1"));
 }

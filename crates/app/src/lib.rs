@@ -16,10 +16,8 @@
 //! | Tab / Enter in the menu | descend into a folder / attach | |
 #![forbid(unsafe_code)]
 
-mod agent;
+mod chat;
 mod command;
-mod completion;
-mod json;
 mod mention;
 mod piped;
 mod session;
@@ -37,7 +35,7 @@ use std::fmt;
 use std::io;
 use std::sync::Arc;
 
-pub use agent::{AgentConfig, ECHO_WORD_DELAY, completions_url};
+pub use chat::Config;
 pub use session::{HISTORY_FILE, PLACEHOLDER, PROMPT};
 
 /// The capabilities the session runs on.
@@ -50,6 +48,8 @@ pub struct Caps {
     pub env: os::Env,
     /// HTTP client (the simulator passes one built on its own transport).
     pub net: net::Client,
+    /// What the model may do.
+    pub tools: Vec<Box<dyn agent::Tool>>,
 }
 
 impl fmt::Debug for Caps {
@@ -59,29 +59,6 @@ impl fmt::Debug for Caps {
             .field("env", &self.env)
             .field("net", &self.net)
             .finish_non_exhaustive()
-    }
-}
-
-/// What the CLI asked for.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Config {
-    /// Who answers.
-    pub agent: AgentConfig,
-    /// A first message, sent before reading any input. Non-interactive:
-    /// only it is answered, then the session ends.
-    pub first_message: Option<String>,
-    /// Load and persist the line history under `env.state_dir`
-    /// ([`HISTORY_FILE`]).
-    pub history_file: bool,
-}
-
-impl Default for Config {
-    fn default() -> Self {
-        Self {
-            agent: AgentConfig::Echo,
-            first_message: None,
-            history_file: true,
-        }
     }
 }
 

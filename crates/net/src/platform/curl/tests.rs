@@ -163,7 +163,7 @@ fn post_bodies_and_empty_lengths() {
 }
 
 #[test]
-fn chunked_sse_streams_before_the_body_ends() {
+fn a_chunked_body_streams_before_the_body_ends() {
     let (got_tx, got_rx) = mpsc::channel::<()>();
     let got_rx = std::sync::Mutex::new(got_rx);
     let port = http(move |_, w| {
@@ -194,14 +194,15 @@ fn chunked_sse_streams_before_the_body_ends() {
             .send(Request::get(url(port, "/events")))
             .await
             .expect("send");
-        let mut events = resp.events();
-        let one = events.next_frame().await.expect("event").expect("ok");
-        assert_eq!(one.data(), b"one");
-        assert_eq!(one.id(), Some("1"));
+        let mut body = resp.body;
+        let one = body.next_chunk().await.expect("a chunk").expect("ok");
+        assert_eq!(&one[..], b"id: 1\ndata: one\n\n");
         got_tx.send(()).expect("signal");
-        let two = events.next_frame().await.expect("event").expect("ok");
-        assert_eq!(two.data(), b"t\nwo");
-        assert!(events.next_frame().await.is_none());
+        let mut tail = Vec::new();
+        while let Some(c) = body.next_chunk().await {
+            tail.extend_from_slice(&c.expect("ok"));
+        }
+        assert_eq!(tail, b"data: t\ndata: wo\n\n");
     });
 }
 

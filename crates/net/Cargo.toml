@@ -1,6 +1,6 @@
 [package]
 name = "net"
-description = "HTTP, SSE and WebSocket client on the OS network stack, plus a simulated transport."
+description = "HTTP and WebSocket client on the OS network stack, plus a simulated transport."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -20,10 +20,6 @@ ws = []
 
 [dependencies]
 bytes = { workspace = true }
-# `Stream` only (no executor, no combinators): the interop trait for bodies and frames.
-futures-core = { version = "0.3", default-features = false, features = ["std"] }
-
-memchr = { workspace = true }
 qos = { workspace = true }
 rt = { workspace = true }
 
