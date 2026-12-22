@@ -89,8 +89,11 @@ run = "scripts/q cargo dst"
 description = "L4: bounded proofs with Kani: mise run prove [crate] (default: every crate that has some)"
 usage = 'arg "[crate]"'
 run = '''
-crates="${usage_crate:-$(grep -rl 'kani::proof' crates --include='*.rs' | cut -d/ -f2 | sort -u)}"
-scripts/q cargo kani $(printf ' -p %s' $crates) -j 2 --output-format=terse
+for c in ${usage_crate:-$(grep -rl 'kani::proof' crates --include='*.rs' | cut -d/ -f2 | sort -u)}; do
+  # Two at a time; one of vt's needs most of the lane's memory to itself.
+  [ "$c" = vt ] && jobs=1 || jobs=2
+  scripts/q cargo kani -p "$c" -j $jobs --output-format=terse || exit 1
+done
 '''
 
 [tasks.miri]
