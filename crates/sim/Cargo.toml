@@ -17,7 +17,6 @@ vt = { workspace = true }
 edit = { workspace = true }
 paint = { workspace = true }
 screen = { workspace = true }
-text = { workspace = true }
 find = { workspace = true, features = ["testing"] }
 net = { workspace = true }
 app = { workspace = true }

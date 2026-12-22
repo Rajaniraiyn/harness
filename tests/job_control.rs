@@ -7,6 +7,8 @@
     reason = "real processes in real time are what is tested"
 )]
 
+mod common;
+
 use std::os::fd::OwnedFd;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
@@ -18,6 +20,8 @@ use rustix::process::{Pid, Resource, Rlimit, Signal};
 use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
 use rustix::termios::{Winsize, tcsetwinsize};
 
+use common::binary;
+
 /// Generous: starting `stty` can take seconds on a machine that swaps.
 const LIMIT: Duration = Duration::from_secs(30);
 /// Bracketed paste on: raw mode is set by then.
@@ -28,11 +32,6 @@ const RESTORED: &str = "\x1b[?2004l";
 const RUN: &str = r#"sh -c 'echo "PID=$$;"; exec "$HARNESS"'"#;
 /// Report the terminal's modes and the status in `$s`.
 const REPORT: &str = r#"stty -a; echo "EXIT=$s;""#;
-
-/// The binary under test; `HARNESS_BIN` names another build of it.
-fn binary() -> std::ffi::OsString {
-    std::env::var_os("HARNESS_BIN").unwrap_or_else(|| env!("CARGO_BIN_EXE_harness").into())
-}
 
 /// In the new process: lead a session on the pty at stdin.
 fn prepare() -> std::io::Result<()> {

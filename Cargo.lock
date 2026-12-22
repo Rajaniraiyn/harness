@@ -46,7 +46,6 @@ dependencies = [
  "paint",
  "rt",
  "screen",
- "text",
  "vt",
 ]
 
@@ -693,7 +692,6 @@ dependencies = [
  "paint",
  "rt",
  "screen",
- "text",
  "vt",
 ]
 

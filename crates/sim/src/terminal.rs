@@ -76,22 +76,8 @@ pub struct TermStats {
     pub writes: u64,
     /// Bytes written.
     pub bytes_out: u64,
-    /// Bytes delivered to the app.
-    pub bytes_in: u64,
     /// `enter_raw` calls that changed the mode.
     pub raw_enters: u64,
-    /// `leave_raw` calls that changed the mode.
-    pub raw_leaves: u64,
-    /// `suspend` calls.
-    pub suspends: u64,
-    /// Resize events delivered.
-    pub resizes: u64,
-    /// The app saw `Closed`.
-    pub closed_seen: bool,
-    /// The terminal was dropped while still raw (restored by "drop").
-    pub dropped_raw: bool,
-    /// The terminal was dropped.
-    pub dropped: bool,
     /// Output the app computed for a size the screen no longer had: a
     /// write while a resize was not yet read, or one a resize landed in.
     /// (Real terminals have the same race; the damage it does to the
@@ -517,7 +503,6 @@ impl os::Terminal for SimTerminal {
         let restore = s.modes.restore;
         feed(&mut s, restore);
         s.raw = false;
-        s.stats.raw_leaves += 1;
         drop(s);
         self.h.notify.bump();
         Ok(())
@@ -543,18 +528,15 @@ impl os::Terminal for SimTerminal {
                     let rest = b.split_off(n);
                     s.queue.push_front(Feed::Bytes(rest));
                 }
-                s.stats.bytes_in += b.len() as u64;
                 TermEvent::Bytes(b)
             }
             Feed::Resize(size) => {
-                s.stats.resizes += 1;
                 s.unseen_resizes = s.unseen_resizes.saturating_sub(1);
                 s.stale_next |= s.read_since_write;
                 TermEvent::Resize(size)
             }
             Feed::Resumed => TermEvent::Resumed,
             Feed::Closed => {
-                s.stats.closed_seen = true;
                 // Sticky: every later read is the end of input too.
                 s.queue.push_front(Feed::Closed);
                 TermEvent::Closed
@@ -568,7 +550,6 @@ impl os::Terminal for SimTerminal {
 
     fn suspend(&mut self) -> io::Result<()> {
         let mut s = self.h.lock();
-        s.stats.suspends += 1;
         if s.raw {
             let restore = s.modes.restore;
             feed(&mut s, restore);
@@ -616,12 +597,10 @@ impl os::Terminal for SimTerminal {
 impl Drop for SimTerminal {
     fn drop(&mut self) {
         let mut s = self.h.lock();
-        s.stats.dropped = true;
         if s.raw {
             if s.suspended {
                 TermHandle::resume_locked(&mut s);
             }
-            s.stats.dropped_raw = true;
             let restore = s.modes.restore;
             feed(&mut s, restore);
             s.raw = false;

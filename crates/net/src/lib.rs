@@ -39,7 +39,7 @@ mod rtx;
 pub mod transport;
 mod url;
 mod util;
-#[cfg(feature = "ws")]
+#[cfg(all(feature = "ws", not(target_vendor = "apple")))]
 mod waiters;
 #[cfg(feature = "ws")]
 mod ws;

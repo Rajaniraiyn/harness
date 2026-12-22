@@ -5,9 +5,9 @@
 //! dst --scenario NAME --seed S [--shrink HEX] [--full-trace] [--output]
 //! ```
 //!
-//! A sweep runs every scenario (or the named ones) for seeds `B..B+N`,
-//! sequentially (each run is single-threaded on virtual time, so memory
-//! stays flat). A failing seed is printed with one-line replay commands
+//! A sweep runs every scenario (or the named ones) for seeds `B..B+N`, on
+//! up to eight threads (each run stays on one, on virtual time; few runs at
+//! once keep memory flat). A failing seed is printed with one-line replay commands
 //! (also for the smallest session that still fails the same way: `--shrink`)
 //! and appended to `tests/regressions/dst-seeds.txt`, which `cargo test -p
 //! sim` replays. `--seed` replays one seed: its session, the server's view,
@@ -16,13 +16,14 @@
 
 use std::io::{self, Write as _};
 use std::process::ExitCode;
-use std::time::Instant;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use sim::runner::{self, SCENARIOS};
 use sim::scenario::Shrink;
 
 #[derive(Debug)]
-#[expect(clippy::struct_excessive_bools, reason = "independent flags")]
 struct Args {
     scenarios: Vec<String>,
     seeds: u64,
@@ -32,7 +33,6 @@ struct Args {
     determinism: bool,
     full_trace: bool,
     output: bool,
-    no_record: bool,
 }
 
 fn args() -> Result<Args, lexopt::Error> {
@@ -46,7 +46,6 @@ fn args() -> Result<Args, lexopt::Error> {
         determinism: false,
         full_trace: false,
         output: false,
-        no_record: false,
     };
     let mut p = lexopt::Parser::from_env();
     while let Some(arg) = p.next()? {
@@ -61,7 +60,6 @@ fn args() -> Result<Args, lexopt::Error> {
             Long("check-determinism") => a.determinism = true,
             Long("full-trace") => a.full_trace = true,
             Long("output") => a.output = true,
-            Long("no-record") => a.no_record = true,
             Long("help") | Short('h') => {
                 let _ = writeln!(
                     io::stdout(),
@@ -115,7 +113,7 @@ fn replay(names: &[String], seed: u64, a: &Args) -> ExitCode {
     let mut out = io::stdout().lock();
     let mut ok = true;
     for name in names {
-        let Some(r) = runner::run_shrunk(name, seed, a.shrink, !a.no_record) else {
+        let Some(r) = runner::run_shrunk(name, seed, a.shrink, true) else {
             let _ = writeln!(io::stderr(), "dst: {name} has no session to --shrink");
             return ExitCode::from(2);
         };
@@ -173,55 +171,87 @@ fn replay(names: &[String], seed: u64, a: &Args) -> ExitCode {
     }
 }
 
+/// What a sweep keeps of its runs.
+#[derive(Default)]
+struct Tally {
+    steps: u64,
+    virtual_time: Duration,
+    stale: u64,
+    /// Failing seeds, and what they said.
+    failed: Vec<(u64, Vec<String>)>,
+}
+
+/// Run the seeds of one scenario, as many at a time as there is room for.
+fn runs(name: &str, a: &Args) -> Tally {
+    let (next, tally) = (AtomicU64::new(0), Mutex::new(Tally::default()));
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get().div_ceil(2).min(8));
+    std::thread::scope(|s| {
+        for _ in 0..threads {
+            s.spawn(|| {
+                loop {
+                    let nth = next.fetch_add(1, Ordering::Relaxed);
+                    if nth >= a.seeds {
+                        break;
+                    }
+                    let seed = a.base + nth;
+                    let r = if a.determinism {
+                        runner::run_checked(name, seed)
+                    } else {
+                        runner::run(name, seed, false)
+                    }
+                    .unwrap_or_else(|| unreachable!("checked"));
+                    let mut t = tally.lock().unwrap_or_else(PoisonError::into_inner);
+                    t.steps += r.steps;
+                    t.virtual_time += r.virtual_time;
+                    t.stale += u64::from(r.stale);
+                    if !r.failures.is_empty() {
+                        t.failed.push((seed, r.failures));
+                    }
+                }
+            });
+        }
+    });
+    let mut tally = tally.into_inner().unwrap_or_else(PoisonError::into_inner);
+    tally.failed.sort_unstable();
+    tally
+}
+
 fn sweep(names: &[String], a: &Args) -> ExitCode {
     let mut out = io::stdout().lock();
     let start = Instant::now();
-    let mut runs = 0u64;
-    let mut failed = 0u64;
+    let mut failed = 0;
     for name in names {
-        let t0 = Instant::now();
-        let mut steps = 0u64;
-        let mut vt = std::time::Duration::ZERO;
-        let mut name_failed = 0;
-        let mut stale = 0u64;
-        for seed in a.base..a.base + a.seeds {
-            let r = if a.determinism {
-                runner::run_checked(name, seed)
-            } else {
-                runner::run(name, seed, false)
+        let began = Instant::now();
+        let t = runs(name, a);
+        let secs = began.elapsed().as_secs_f64().max(1e-9);
+        failed += t.failed.len();
+        for (seed, failures) in &t.failed {
+            let replay = runner::replay_command(name, *seed);
+            let _ = writeln!(out, "FAIL {name} seed {seed}: {}", failures.join(" | "));
+            let _ = writeln!(out, "  replay: {replay}");
+            if let Some(s) = runner::shrink(name, *seed, &failures[0]) {
+                let _ = writeln!(out, "  shrunk: {replay} --shrink {:x}", s.0);
             }
-            .unwrap_or_else(|| unreachable!("checked"));
-            runs += 1;
-            steps += r.steps;
-            vt += r.virtual_time;
-            stale += u64::from(r.stale);
-            if !r.failures.is_empty() {
-                failed += 1;
-                name_failed += 1;
-                let _ = writeln!(out, "FAIL {name} seed {seed}: {}", r.failures.join(" | "));
-                let _ = writeln!(out, "  replay: {}", runner::replay_command(name, seed));
-                if let Some(s) = runner::shrink(name, seed, &r.failures[0]) {
-                    let replay = runner::replay_command(name, seed);
-                    let _ = writeln!(out, "  shrunk: {replay} --shrink {:x}", s.0);
-                }
-                if let Err(e) = runner::record_regression(name, seed, &r.failures[0]) {
-                    let _ = writeln!(out, "  (could not record the seed: {e})");
-                }
+            if let Err(e) = runner::record_regression(name, *seed, &failures[0]) {
+                let _ = writeln!(out, "  (could not record the seed: {e})");
             }
         }
-        let secs = t0.elapsed().as_secs_f64().max(1e-9);
-        let per = if a.determinism { 2 } else { 1 };
         let _ = writeln!(
             out,
-            "{name}: {} seeds, {name_failed} failed, {stale} with stale frames, {:.1} seeds/s ({} runs each), {steps} steps, {vt:?} virtual",
+            "{name}: {} seeds, {} failed, {} with stale frames, {:.1} seeds/s ({} runs each), {} steps, {:?} virtual",
             a.seeds,
+            t.failed.len(),
+            t.stale,
             f64::from(u32::try_from(a.seeds).unwrap_or(u32::MAX)) / secs,
-            per,
+            if a.determinism { 2 } else { 1 },
+            t.steps,
+            t.virtual_time,
         );
     }
     let _ = writeln!(
         out,
-        "dst: {runs} runs, {failed} failed, {:.1}s",
+        "dst: {} runs, {failed} failed, {:.1}s",
+        a.seeds * names.len() as u64,
         start.elapsed().as_secs_f64()
     );
     if failed == 0 {

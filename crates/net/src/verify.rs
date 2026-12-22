@@ -530,7 +530,7 @@ pub(crate) fn prop_exchange(ops: &[(u8, u16)], window: u16) {
 }
 
 #[cfg(test)]
-mod harnesses {
+mod tests {
     use super::*;
 
     #[test]

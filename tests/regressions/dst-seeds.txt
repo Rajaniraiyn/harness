@@ -6,13 +6,12 @@
 # now stand for other sessions.
 app 10  # the typist gave up waiting on a 3-minute stream and queued the next message (scenario); its "queued" notice split the reply (app: now in the placeholder)
 app 509  # cooked-mode output needs ONLCR; piped exit status 1 on failed replies (world/oracle)
-app 811  # frames batched across an unread resize (oracle: stale frames)
+app 811  # frames batched across an unread resize (oracle: stale frames); a frame laid out before the resize notification was read erased the reply above (app: size re-read per frame)
 net 189  # the reader stops at [DONE] before the server's close (oracle)
 net 3711  # idle timeout after [DONE] was already queued (oracle)
 app 14540  # legacy Esc typed ahead during startup read with Enter (typist fix)
 app 14750  # legacy Esc typed ahead during startup read as Alt+Enter (typist fix)
 app 22651  # a frame for the old width painted after a Resize was read duplicated the reply's first line (app)
-app 811  # a frame laid out before the resize notification was read erased the reply above (app: size re-read per frame)
 app 957  # oracle compared snapshot marks with final-screen rows (shifted by a later reflow); exposed once app frames stopped counting as stale
 app 2  # app failed: panic: assertion `left == right` failed: one turn, one owner  left: false right: true
 app 4  # app failed: panic: assertion `left == right` failed: one turn, one owner  left: false right: true
@@ -110,12 +109,10 @@ app 504  # r02uhxfq shown 2 times, want 1
 search 519  # r02lpjvq shown 2 times, want 1
 search 523  # t02bwaaq shown 2 times, want 1
 search 797  # t00rqzxq shown 2 times, want 1
-app 850  # 1 turns for 2 submitted messages
-search 850  # 3 turns for 5 submitted messages
+app 850  # 1 turns for 2 submitted messages; the model list arrived between Esc and Enter: the menu opened and took the Enter (edit: Esc hides what is still to come)
+search 850  # 3 turns for 5 submitted messages; the menu opened and took the Enter, as in app 850
 app 377  # r06yyqkq shown 2 times, want 1
 search 987  # r00msyxq shown 2 times, want 1
-app 850  # the model list arrived between Esc and Enter: the menu opened and took the Enter (edit: Esc hides what is still to come)
-search 850  # the same
 app 311  # exchange 1: asks again after half a reply
 search 320  # exchange 1: asks again after half a reply
 search 28  # exchange 2: asks again after half a reply

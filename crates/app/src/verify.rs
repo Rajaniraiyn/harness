@@ -125,7 +125,7 @@ pub(crate) fn prop_output(tools: &[Vec<String>], order: &[u8]) {
 }
 
 #[cfg(test)]
-mod harness {
+mod tests {
     use super::*;
 
     #[test]

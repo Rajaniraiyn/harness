@@ -539,8 +539,13 @@ fn prop_lossless(pieces: &[Piece], cuts: &[u8]) {
     }
 }
 
-mod harness {
+mod tests {
     use super::*;
+
+    /// The first `end` bytes of a well-formed stream, cut at `cuts`.
+    fn cut(body: &[u8], cuts: &[u8], end: u16) {
+        prop_cuts(&body[..body.len().min(usize::from(end))], cuts);
+    }
 
     #[test]
     fn append_only() {
@@ -550,11 +555,17 @@ mod harness {
     }
 
     #[test]
-    fn well_formed() {
-        bolero::check!().with_type::<Vec<Step>>().for_each(|s| {
-            prop_well_formed_anthropic(s);
-            prop_well_formed_openai(s);
-        });
+    fn well_formed_anthropic() {
+        bolero::check!()
+            .with_type::<Vec<Step>>()
+            .for_each(|s| prop_well_formed_anthropic(s));
+    }
+
+    #[test]
+    fn well_formed_openai() {
+        bolero::check!()
+            .with_type::<Vec<Step>>()
+            .for_each(|s| prop_well_formed_openai(s));
     }
 
     #[test]
@@ -565,14 +576,17 @@ mod harness {
     }
 
     #[test]
-    fn cuts_streams() {
+    fn cuts_anthropic() {
         bolero::check!()
             .with_type::<(Vec<Piece>, Vec<u8>, u16)>()
-            .for_each(|(p, c, end)| {
-                for (body, _) in [anthropic_body(p), openai_body(p)] {
-                    prop_cuts(&body.as_bytes()[..body.len().min(usize::from(*end))], c);
-                }
-            });
+            .for_each(|(p, c, end)| cut(anthropic_body(p).0.as_bytes(), c, *end));
+    }
+
+    #[test]
+    fn cuts_openai() {
+        bolero::check!()
+            .with_type::<(Vec<Piece>, Vec<u8>, u16)>()
+            .for_each(|(p, c, end)| cut(openai_body(p).0.as_bytes(), c, *end));
     }
 
     #[test]

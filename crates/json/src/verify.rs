@@ -83,7 +83,7 @@ pub(crate) fn prop_base64(group: &[u8]) {
 }
 
 #[cfg(test)]
-mod harness {
+mod tests {
     use super::*;
     use crate::{Decode, Encode, Raw, Schema, With, Writer, decode, encode};
     use std::borrow::Cow;

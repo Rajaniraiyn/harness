@@ -14,8 +14,6 @@ workspace = true
 # `find::testing`: write .git/index files (simulator repos, benchmarks).
 testing = []
 
-[dependencies]
-
 [dev-dependencies]
 bolero = { workspace = true }
 

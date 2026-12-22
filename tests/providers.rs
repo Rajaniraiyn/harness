@@ -9,6 +9,8 @@
     reason = "real processes in real time are what is tested"
 )]
 
+mod common;
+
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
@@ -109,9 +111,7 @@ impl Server {
     /// The binary (`HARNESS_BIN` names another build of it) with one provider.
     fn spawn(&self, format: &str, args: &[&str]) -> Child {
         let url = format!("http://127.0.0.1:{}", self.port);
-        let mut cmd = Command::new(
-            std::env::var_os("HARNESS_BIN").unwrap_or_else(|| env!("CARGO_BIN_EXE_harness").into()),
-        );
+        let mut cmd = Command::new(common::binary());
         // Nothing of the caller's: no keys, no proxies, no history file.
         cmd.env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())

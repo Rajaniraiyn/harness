@@ -13,7 +13,7 @@ publish = false
 # Every crate opts in with `[lints] workspace = true`.
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "forbid"
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)", "cfg(miri)", "cfg(fuzzing)", "cfg(loom)", "cfg(shuttle)"] }
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)", "cfg(loom)"] }
 missing_debug_implementations = "warn"
 missing_docs = "warn"
 unreachable_pub = "warn"
@@ -130,7 +130,6 @@ libc = { workspace = true }
 rustix = { workspace = true, features = ["termios", "stdio", "event", "fs", "process", "pty"] }
 
 [profile.dev]
-opt-level = 0
 debug = "line-tables-only"
 
 # Dependencies fast, our own crates debuggable (`"*"` never matches a member).
@@ -149,8 +148,6 @@ opt-level = 2
 [profile.fuzz]
 inherits = "dev"
 opt-level = 3
-debug-assertions = true
-overflow-checks = true
 
 # Speed where bytes flow or keys repaint, size everywhere else. What is cold
 # in a fast crate, the profile recorded by `mise run build` makes small again.
@@ -162,34 +159,21 @@ strip = "symbols"
 panic = "abort"
 opt-level = "z"
 
-[profile.release.package.agent]
-opt-level = 3
-[profile.release.package.app]
-opt-level = 3
-[profile.release.package.edit]
-opt-level = 3
-[profile.release.package.find]
-opt-level = 3
-[profile.release.package.json]
-opt-level = 3
-[profile.release.package.llm]
-opt-level = 3
-[profile.release.package.memchr]
-opt-level = 3
-[profile.release.package.paint]
-opt-level = 3
-[profile.release.package.rt]
-opt-level = 3
-[profile.release.package.sse]
-opt-level = 3
-[profile.release.package.text]
-opt-level = 3
-[profile.release.package.unicode-segmentation]
-opt-level = 3
-[profile.release.package.unicode-width]
-opt-level = 3
-[profile.release.package.vt]
-opt-level = 3
+[profile.release.package]
+agent.opt-level = 3
+app.opt-level = 3
+edit.opt-level = 3
+find.opt-level = 3
+json.opt-level = 3
+llm.opt-level = 3
+memchr.opt-level = 3
+paint.opt-level = 3
+rt.opt-level = 3
+sse.opt-level = 3
+text.opt-level = 3
+unicode-segmentation.opt-level = 3
+unicode-width.opt-level = 3
+vt.opt-level = 3
 
 [profile.release.build-override]
 opt-level = 3
@@ -204,33 +188,18 @@ inherits = "release"
 [profile.min]
 inherits = "release"
 
-[profile.min.package.agent]
-opt-level = "z"
-[profile.min.package.app]
-opt-level = "z"
-[profile.min.package.edit]
-opt-level = "s"
-[profile.min.package.find]
-opt-level = "s"
-[profile.min.package.json]
-opt-level = "z"
-[profile.min.package.llm]
-opt-level = "z"
-[profile.min.package.memchr]
-opt-level = 3
-[profile.min.package.net]
-opt-level = "s"
-[profile.min.package.paint]
-opt-level = "s"
-[profile.min.package.rt]
-opt-level = "s"
-[profile.min.package.sse]
-opt-level = "z"
-[profile.min.package.text]
-opt-level = "s"
-[profile.min.package.unicode-segmentation]
-opt-level = "z"
-[profile.min.package.unicode-width]
-opt-level = "z"
-[profile.min.package.vt]
-opt-level = "z"
+[profile.min.package]
+agent.opt-level = "z"
+app.opt-level = "z"
+edit.opt-level = "s"
+find.opt-level = "s"
+json.opt-level = "z"
+llm.opt-level = "z"
+net.opt-level = "s"
+paint.opt-level = "s"
+rt.opt-level = "s"
+sse.opt-level = "z"
+text.opt-level = "s"
+unicode-segmentation.opt-level = "z"
+unicode-width.opt-level = "z"
+vt.opt-level = "z"

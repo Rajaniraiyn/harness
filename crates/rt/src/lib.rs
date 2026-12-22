@@ -139,6 +139,3 @@ pub fn os_callback<R>(f: impl FnOnce() -> R) -> Option<R> {
     }
     runtime::batch_wakes(|| task::contain(f))
 }
-
-#[cfg(all(test, not(loom)))]
-mod tests;

@@ -137,14 +137,10 @@ pub struct TypistStats {
     pub keys: u64,
     /// Keys split into pieces.
     pub split: u64,
-    /// Keys this terminal cannot send (skipped).
-    pub unsendable: u64,
     /// Waits that hit their limit.
     pub timed_out_waits: Vec<String>,
     /// Notes reached, with their virtual time.
     pub notes: Vec<(String, Duration)>,
-    /// Every act was performed.
-    pub finished: bool,
 }
 
 /// Run `script` against the world (progress in `obs.stats`).
@@ -162,7 +158,6 @@ pub async fn run(script: Vec<Act>, obs: Observe, mut rng: Rng, pace: Pace, fault
         t.act(act, &mut rng).await;
     }
     t.obs.term.flush_resize();
-    t.stats().finished = true;
 }
 
 struct Typist {
@@ -284,7 +279,6 @@ impl Typist {
         self.gap(rng).await;
         let kitty = self.obs.term.kitty_keys();
         let Some(bytes) = keys::encode(key, kitty) else {
-            self.stats().unsendable += 1;
             return;
         };
         self.stats().keys += 1;

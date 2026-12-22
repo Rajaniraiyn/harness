@@ -21,7 +21,7 @@ qos = { workspace = true }
 dispatch2 = { workspace = true }
 
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
-rustix = { workspace = true, features = ["event", "time", "rand", "pipe", "thread"] }
+rustix = { workspace = true, features = ["event", "time", "rand", "thread"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [
@@ -37,8 +37,6 @@ windows-sys = { workspace = true, features = [
 # Only in `--cfg loom` builds, where dependents' models use these primitives.
 [target.'cfg(loom)'.dependencies]
 loom = { workspace = true }
-
-[dev-dependencies]
 
 [[test]]
 name = "sim"

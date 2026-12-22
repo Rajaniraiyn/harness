@@ -1,6 +1,6 @@
-# Determinism guard rails for the pure crates (json, llm, agent, text, vt, edit, paint, screen,
-# find, app). OS-shell crates (rt, qos, net, term, sim) carry their own
-# clippy.toml without these lists. Reason strings show up in the diagnostics.
+# Determinism guard rails, for every crate that has no clippy.toml of its own:
+# those five (rt, qos, net, term, sim) are the ones that talk to the OS or
+# simulate it. Reason strings show up in the diagnostics.
 doc-valid-idents = ["OpenAI", "OpenRouter", ".."]
 allow-unwrap-in-tests = true
 allow-expect-in-tests = true

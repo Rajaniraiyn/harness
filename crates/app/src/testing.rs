@@ -1,4 +1,4 @@
-//! Test doubles (feature `testing`): a scripted terminal over a
+//! Test doubles: a scripted terminal over a
 //! [`screen::Screen`] and an in-memory [`os::Fs`]. Small on purpose: the
 //! `sim` crate builds the full world (typist jitter, short writes, faults);
 //! these are enough for end-to-end tests of [`run`](crate::run).
@@ -19,17 +19,17 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// What the terminal saw, shared with the test.
 #[derive(Debug)]
-pub struct Seen {
+pub(crate) struct Seen {
     /// The screen model fed with every write.
-    pub screen: screen::Screen,
+    pub(crate) screen: screen::Screen,
     /// Every byte written, in order.
-    pub bytes: Vec<u8>,
+    pub(crate) bytes: Vec<u8>,
     /// Raw mode is on.
-    pub raw: bool,
+    pub(crate) raw: bool,
     /// `Modes` passed to the last `enter_raw`.
-    pub modes: Modes,
+    pub(crate) modes: Modes,
     /// How many times the app suspended.
-    pub suspends: u32,
+    pub(crate) suspends: u32,
 }
 
 /// A terminal that replays a script of events (each after a delay on the
@@ -37,7 +37,7 @@ pub struct Seen {
 /// into a [`screen::Screen`]. After the script it reports
 /// [`TermEvent::Closed`].
 #[derive(Debug)]
-pub struct ScriptTerm {
+pub(crate) struct ScriptTerm {
     seen: Arc<Mutex<Seen>>,
     script: VecDeque<(Duration, TermEvent)>,
     wait: Option<rt::Sleep>,
@@ -48,7 +48,7 @@ pub struct ScriptTerm {
 
 impl ScriptTerm {
     /// An interactive terminal of `cols × rows`.
-    pub fn new(cols: usize, rows: usize) -> Self {
+    pub(crate) fn new(cols: usize, rows: usize) -> Self {
         Self {
             seen: Arc::new(Mutex::new(Seen {
                 screen: screen::Screen::new(cols, rows),
@@ -65,34 +65,34 @@ impl ScriptTerm {
     }
 
     /// A terminal that does not know its size (it wraps at 80×24).
-    pub fn sizeless() -> Self {
+    pub(crate) fn sizeless() -> Self {
         let mut t = Self::new(80, 24);
         t.sizeless = true;
         t
     }
 
     /// Not a terminal (piped stdin / stdout): size 0×0, writes still recorded.
-    pub fn piped() -> Self {
+    pub(crate) fn piped() -> Self {
         let mut t = Self::new(80, 24);
         t.interactive = false;
         t
     }
 
     /// The shared record of what was written.
-    pub fn seen(&self) -> Arc<Mutex<Seen>> {
+    pub(crate) fn seen(&self) -> Arc<Mutex<Seen>> {
         Arc::clone(&self.seen)
     }
 
     /// Deliver `ev` `after` the previous event.
     #[must_use]
-    pub fn then(mut self, after: Duration, ev: TermEvent) -> Self {
+    pub(crate) fn then(mut self, after: Duration, ev: TermEvent) -> Self {
         self.script.push_back((after, ev));
         self
     }
 
     /// Type `text` one byte-event per character, `gap` apart.
     #[must_use]
-    pub fn typed(mut self, gap: Duration, text: &str) -> Self {
+    pub(crate) fn typed(mut self, gap: Duration, text: &str) -> Self {
         for c in text.chars() {
             let mut b = [0; 4];
             self.script.push_back((
@@ -105,7 +105,7 @@ impl ScriptTerm {
 
     /// Send `bytes` as one event `after` the previous one.
     #[must_use]
-    pub fn bytes(self, after: Duration, bytes: &[u8]) -> Self {
+    pub(crate) fn bytes(self, after: Duration, bytes: &[u8]) -> Self {
         self.then(after, TermEvent::Bytes(bytes.to_vec()))
     }
 }
@@ -185,19 +185,19 @@ impl Terminal for ScriptTerm {
 /// An in-memory filesystem: files by absolute path; directories are the
 /// ancestors of files. Every write bumps a counter used as the mtime.
 #[derive(Debug, Default)]
-pub struct MemFs {
+pub(crate) struct MemFs {
     files: Mutex<BTreeMap<PathBuf, (Vec<u8>, u128)>>,
     clock: Mutex<u128>,
 }
 
 impl MemFs {
     /// An empty filesystem.
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self::default()
     }
 
     /// Create or replace a file.
-    pub fn insert(&self, path: impl Into<PathBuf>, bytes: impl Into<Vec<u8>>) {
+    pub(crate) fn insert(&self, path: impl Into<PathBuf>, bytes: impl Into<Vec<u8>>) {
         let t = {
             let mut c = lock(&self.clock);
             *c += 1;
@@ -207,7 +207,7 @@ impl MemFs {
     }
 
     /// A file's contents.
-    pub fn get(&self, path: impl AsRef<Path>) -> Option<Vec<u8>> {
+    pub(crate) fn get(&self, path: impl AsRef<Path>) -> Option<Vec<u8>> {
         lock(&self.files).get(path.as_ref()).map(|(b, _)| b.clone())
     }
 

@@ -26,12 +26,12 @@ mod save;
 mod session;
 mod transcript;
 
-#[cfg(any(test, feature = "testing"))]
-pub mod testing;
+#[cfg(test)]
+mod testing;
 
 #[cfg(test)]
 mod tests;
-#[cfg(any(test, kani))]
+#[cfg(test)]
 mod verify;
 
 use std::fmt;

@@ -10,11 +10,6 @@ publish.workspace = true
 [lints]
 workspace = true
 
-[features]
-# `app::testing`: a scripted terminal over a `screen::Screen` and an in-memory
-# filesystem (end-to-end tests here, building blocks for the simulator).
-testing = ["dep:screen"]
-
 [dependencies]
 agent = { workspace = true }
 bytes = { workspace = true }
@@ -25,9 +20,7 @@ net = { workspace = true }
 os = { workspace = true }
 paint = { workspace = true }
 rt = { workspace = true }
-text = { workspace = true }
 vt = { workspace = true }
-screen = { workspace = true, optional = true }
 
 [dev-dependencies]
 bolero = { workspace = true }
