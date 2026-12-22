@@ -45,3 +45,31 @@ env = { RUSTFLAGS = false }
 run = '''
 cargo --config .cargo/dist.toml --config "target.'cfg(all())'.rustflags=['-Cprofile-use={{ config_root }}/target/pgo/harness.profdata', '-Cllvm-args=-profile-summary-cutoff-hot=950000', '-Cllvm-args=-profile-summary-cutoff-cold=999900']" build --release -p harness --target host-tuple -Z unstable-options --artifact-dir target/dist
 '''
+
+# ── a real API key ──────────────────────────────────────────────────────────
+
+# It lives in the login keyring, in no file. Only `live` sees it: in [env] any
+# program started here would, and might bill it.
+[tasks.key]
+description = "Keep an Anthropic API key in the login keyring (asks for it); mise run key --forget"
+usage = 'flag "--forget" help="Remove it"'
+raw = true
+quiet = true
+run = '''
+if [ "${usage_forget:-false}" = true ]; then
+  secret-tool clear service harness account anthropic
+else
+  secret-tool store --label="harness: Anthropic API key" service harness account anthropic
+fi
+'''
+
+[tasks.live]
+description = "Try it against the real API with that key (this costs money): mise run live [binary]"
+usage = 'arg "[binary]" default="target/debug/harness"'
+raw = true
+quiet = true
+run = '''
+key=$(secret-tool lookup service harness account anthropic) || { echo "no key yet: mise run key" >&2; exit 1; }
+[ "$usage_binary" != target/debug/harness ] || cargo build -q
+ANTHROPIC_API_KEY=$key exec "$usage_binary"
+'''
