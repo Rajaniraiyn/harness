@@ -14,7 +14,7 @@ structure below is what changes.
             ┌──────────────────────────── pure, deterministic ───────────────────────────┐
  bytes ───► │ vt::Decoder ─► edit::Editor ─► app::State ─► paint::Frame ─► bytes          │ ───► terminal
  index ───► │ find::Index ─► find::rank                                                    │
- body  ───► │ sse::Parser / frames ─► agent::Turn ─► app::State                            │
+ body  ───► │ sse::Parser ─► llm::Stream ─► agent::Agent ─► app::Transcript                │
             └──────────────────────────────────────────────────────────────────────────────┘
                      ▲ inputs (bytes, ticks, sizes, responses)       │ effects (write, request, read file)
             ┌────────┴───────────────────────────────────────────────▼─────────┐
@@ -42,6 +42,44 @@ structure below is what changes.
   `disallowed-methods` / `disallowed-types`, so nondeterminism cannot leak in
   by accident.
 
+### Who owns what
+
+```
+ net            bytes in chunks, WebSocket messages        the OS's HTTP stack
+  └ sse         bytes → events                             any cuts, no copies when whole
+     └ json     event → typed value                        code written by the derives
+        └ llm   value → delta + universal reply            one `Protocol` per provider
+           └ agent   replies, retries, tool calls → next request     no I/O, no clock
+              └ app      events → lines, input → prompts
+                 └ src/      environment, shell tool, wiring
+```
+
+Each layer knows only the one below by its types, and can be used without the
+ones above. `json`, `sse`, `llm` and `agent` know no OS, runtime or transport
+(`#![no_std]` with `alloc`); `mise run check-targets` compiles them for
+WebAssembly to keep it so.
+
+| To add | Write | Nothing else changes |
+|---|---|---|
+| a provider with a known protocol | a `llm::Provider` value (URL, key) | |
+| a protocol | an `llm::Protocol` | the format keeps what it does not know as raw blocks |
+| a tool, an MCP server, a subagent | an `agent::Tool` in `Caps::tools` | it reports output while it runs |
+| another front end | a loop over `agent::Turn::next` | |
+| another runtime or HTTP client | an `agent::Host` | |
+
+Instructions from the project, compaction and sessions fit between `agent` and
+`app`: the log (`Agent::log`) is the whole truth, and requests are built from
+it each time.
+
+**Lossless.** `llm::Message` keeps everything a provider sent, signatures and
+unknown blocks included. Sent back to the same provider and model it is the
+same; for another one, each protocol leaves out what the other cannot read
+(the log keeps it). A conversation can change models half way.
+
+**The terminal does the layout.** Transcript lines are printed whole, once;
+wrapping, reflow, scrollback, selection and links are the terminal's. Only
+the line being written and the prompt below it are ever repainted.
+
 ## 2. Verification layers
 
 Every property is written once and run at whichever layer you ask for.
@@ -50,6 +88,7 @@ Every property is written once and run at whichever layer you ask for.
 |---|---|---|---|
 | L0 unit | examples, golden screens | `mise run test` | seconds |
 | L1 property | the same harnesses with random inputs (bolero, test engine) | `mise run test` | seconds |
+| End to end | the binary against servers we did not write, both APIs | `mise run e2e` | seconds |
 | L2 fuzz | the same harnesses, coverage-guided (libFuzzer / AFL) | `mise run fuzz <target>` | minutes–hours |
 | L3 simulation | whole app under seeds: virtual time, faults, reordering | `mise run dst [--seeds N] [--seed S]` | minutes |
 | L4 bounded proof | the same harnesses under Kani (all inputs up to a bound) | `mise run prove [harness]` | minutes |
@@ -68,7 +107,10 @@ What sits at which layer:
 | `edit` buffer | cursor on grapheme boundary, mentions atomic, undo∘redo = id | ✓ | ✓ | |
 | `paint` | frame fits the screen, cursor lands where the model says | ✓ | ✓ (VT screen model) | |
 | `find` | index parser never reads out of bounds; score monotone in matches | ✓ | | `.git/index` is untrusted input |
-| `sse` / frames | output independent of chunk boundaries | ✓ | ✓ | |
+| `sse` | | ✓ any cuts, same events | ✓ | |
+| `json` | strings, escapes and skipping stay in bounds | ✓ both ways, against `serde_json` | ✓ | |
+| `llm` | | ✓ any cuts; replies survive the round trip | ✓ | fake servers in `llm::testing`; e2e checks those |
+| `agent` | | ✓ random hosts: calls and results pair up, retries only before anything was said | ✓ | |
 | `altsvc` | parse/serialize round-trip, merge commutative | ✓ | ✓ | |
 | `rt` | task state word; lane consumer counts (inductive: any number of consumers); alarm window and leeway; batch share | | loom, exhaustive lane model | the one place with real concurrency |
 | `net` types | status codes, URL authority, id table | ✓ | | `http` crate as oracle |
@@ -85,7 +127,8 @@ What sits at which layer:
   byte, lone `ESC` timeouts, HTTP chunk splits, stalls, resets, timeouts,
   out-of-order completions.
 * Oracles: invariants checked after every step (editor/paint properties) plus
-  end-of-run checks on the simulated screen (what a user would actually see).
+  end-of-run checks on the simulated screen (what a user would actually see)
+  and on every request: what it says, and that there was a reason to send it.
 
 ## 4. DX and performance
 
@@ -95,5 +138,6 @@ What sits at which layer:
   Size and startup are tracked by `mise run size`; `mise run build-min`
   (nightly) also rebuilds std for size.
 * The binary links only what it uses (features such as `net/ws`), and starts
-  without the OS HTTP stack: that loads for sessions with an endpoint.
-* No proc-macro frameworks in the product dependency graph.
+  without the OS HTTP stack: that loads when the user begins to type.
+* One set of derives of our own (`json-derive`, on `syn`): build time only,
+  and what it writes is what one would write by hand.

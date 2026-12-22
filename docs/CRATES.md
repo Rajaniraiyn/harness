@@ -12,17 +12,21 @@ pure (no OS, no clock, #![forbid(unsafe_code)], root clippy.toml guard rails)
   paint ─ prompt-region frames + transcript into scrollback        (dep: text)
   screen  VT screen model: test oracle + simulator's terminal     (dep: text)
   find ── .git/index → candidates, fuzzy ranking                   (no deps)
+  json ── codecs and schemas by `json-derive`                       (no deps)
+  sse ─── bytes → events                                            (no deps)
+  llm ─── universal messages ⇄ each provider's protocol            (dep: json, sse)
+  agent ─ conversation, retries, tools; `Turn` drives it on a `Host`  (dep: llm)
   os ──── capability traits: Terminal, Fs, Env, Size, TermEvent    (done; dep: vt)
 async glue (no OS calls of its own; time and tasks via rt)
-  app ─── REPL session, mentions, slash commands, agent turns      (dep: all pure, os, rt, net)
+  app ─── REPL session, mentions, slash commands, how turns look   (dep: all pure, os, rt, net)
 OS shell (may use unsafe + OS APIs; own clippy.toml)
   rt ──── runtime on the OS scheduler + `sim` feature backend      (dep: qos)
   qos ─── per-thread scheduling intent
-  net ─── HTTP/SSE/WS client on OS stacks + pluggable Transport    (dep: rt, qos)
+  net ─── HTTP/WS client on OS stacks + pluggable Transport    (dep: rt, qos)
   term ── os::Terminal on termios / Windows console                (dep: rt, vt, os)
   sim ─── deterministic world + `dst` seed runner                  (dep: everything)
 bin
-  harness (src/) ─ CLI (lexopt), wires real capabilities into app
+  harness (src/) ─ environment → Config, the shell tool, real capabilities
 ```
 
 Time in pure crates is `core::time::Duration` since a caller-chosen epoch.
@@ -92,9 +96,11 @@ the terminal.
 ## net
 
 References: [net-core.md](reference/net-core.md), [net-backends.md](reference/net-backends.md).
-Same public API (Client, ClientOptions, Request, Response, BodyStream, Frames,
-SseDecoder, LineDecoder, codecs, Text, WsConnection/WsMessage, NetError, per-OS
-ext traits). Deliberate changes:
+Client, ClientOptions, Request, Response, BodyStream, WsConnection/WsMessage,
+NetError, per-OS ext traits. Deliberate changes:
+
+* Bytes in, bytes out: framing is `sse`'s, encoding `json`'s, so a body or a
+  WebSocket message can feed either.
 
 * Backends: Linux libcurl (dlopen), Apple NSURLSession, Windows **WinHTTP only**
   (no Winsock/QUIC stack), Android out of scope for now (`Unsupported`).
@@ -118,7 +124,7 @@ ClientOptions::transport(Arc<dyn Transport>)   // default: the platform backend
 ```
 
 * All deadlines use `rt` timers, so under `rt::sim` they run on virtual time.
-* Pure parts (SSE, line framing, Alt-Svc parse/merge/serialize, policy: redirects,
+* Pure parts (Alt-Svc parse/merge/serialize, policy: redirects,
   URL join, expected length, header rules) live in modules with no OS
   dependencies and carry the properties from net-core.md §8.
 
@@ -157,13 +163,13 @@ input-and-repl.md §8 (9–18); `Editor::check()` asserts them.
 ## paint
 
 Reference §4, §5.2. Pure painter: `Painter::frame(&View, Size, &mut Vec<u8>)`,
-cursor-only frames, `print_above(&[Line], Size, &mut Vec<u8>)` (the transcript
-goes into the terminal's scrollback above the prompt region — the reference
-lacked this), `finish(&View, Size, &mut Vec<u8>)` (final frame shows the whole
+cursor-only frames, `print_above(&[Span])` (a line for the terminal's
+scrollback above the prompt region, printed with the next frame), `finish(&View, Size, &mut Vec<u8>)` (final frame shows the whole
 submitted input, not the 8-row window), OSC 133 marks, synchronized output.
 `View` is plain data (prompt, text, cursor, token ranges + labels, placeholder,
-menu items + selection + anchor column, footer hint) so paint does not depend
-on edit. `Line`/`Span`/`Style` are the styled-text types for the transcript.
+menu items + selection + anchor column, footer spans, the live line) so paint
+does not depend on edit. `Span`/`Style` are the styled-text types. The live
+line is the one still being written; it takes half the screen at most.
 
 ## screen
 
@@ -187,9 +193,9 @@ same bonuses and tie-breaks. Pure: discovery takes the start path and an
 
 The REPL: reads `os::Terminal` events, decodes with `vt`, edits with `edit`,
 paints with `paint`; mentions via `find` (index loaded through `os::Fs`),
-`/` commands menu, agent turns streaming over `net`, transcript printed above
-the prompt with `Painter::print_above`. Non-interactive: plain lines in, plain
-replies out.
+`/` commands menu, agent turns on `net` (`Chat`, an `agent::Host`), shown by
+`Transcript` (pure) and printed above the prompt. Non-interactive: plain lines
+in, plain replies out.
 
 Entry point (stable contract for the binary and the simulator):
 
@@ -199,11 +205,14 @@ pub struct Caps {
     pub fs: std::sync::Arc<dyn os::Fs>,
     pub env: os::Env,
     pub net: net::Client,          // the simulator passes a Client built with a SimTransport
+    pub tools: Vec<Box<dyn agent::Tool>>,   // what the model may use
 }
-pub struct Config {                // parsed by the binary's CLI
-    pub agent: AgentConfig,        // Echo (default, local) | Endpoint { url, model, api_key: Option<String> }
+pub struct Config {
+    pub providers: Vec<Arc<llm::Provider>>,  // the first is preferred
+    pub model: Option<String>,               // `id` or `provider/id`
+    pub effort: Option<String>,
+    pub system: String,
     pub first_message: Option<String>,
-    pub history_file: bool,        // persist history under env.state_dir
 }
 pub async fn run(caps: Caps, config: Config) -> std::io::Result<i32>;   // exit status
 ```
@@ -212,20 +221,18 @@ pub async fn run(caps: Caps, config: Config) -> std::io::Result<i32>;   // exit 
   so under `rt::sim` the whole session is deterministic.
 * After every handled event, in debug builds and under sim, it calls
   `Editor::check()` and `Painter::check()` (invariant oracles).
-* Agent turns: `Echo` streams the user's text back word by word with a small
-  `rt::sleep` between words (exercises the streaming path offline);
-  `Endpoint` POSTs an OpenAI-compatible `/v1/chat/completions` request with
-  `stream: true` and renders `choices[0].delta.content` from the SSE stream.
-  JSON is a tiny hand-written encoder + streaming field extractor in `app`
-  (no serde in the binary). Esc / Ctrl+C during a turn cancels it (drops the
-  body → transport cancel).
-* Commands: `/help`, `/clear`, `/model <name>`, `/exit` (menu at line start).
+* Tools may run at once; they are shown one after the other, cut to their
+  first ten lines and their last. The model gets what the tool returns.
+* Esc / Ctrl+C during a turn cancels it: the body is dropped (→ transport
+  cancel), so are the tools, and the log keeps what was said.
+* Commands: `/help`, `/clear`, `/model [id]`, `/exit` (menu at line start).
 
 ## sim
 
 A `World` on `rt::sim`: `SimTerminal` (a `screen::Screen` + scripted typist with
 timing jitter, resizes at any byte, short writes), `SimFs` (in-memory tree incl.
-a generated `.git/index`), `SimTransport` (scripted servers: SSE/JSON with chunk
-splits, stalls, resets, timeouts). Scenario generators from the seed; oracles
+a generated `.git/index`), `SimTransport` (both providers' servers, scripted: chunk
+splits, stalls, resets, timeouts, tool calls), `SimTool` (does what its input
+says). A turn is all exchanges for one message. Scenario generators from the seed; oracles
 after every step; `dst` binary: `--seeds N`, `--seed S` (replay + trace),
 `--check-determinism` (each seed twice, traces equal).

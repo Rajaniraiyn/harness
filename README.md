@@ -1,6 +1,8 @@
 # harness
 
-A small agent harness built on each OS's own machinery — the terminal or
+A small coding agent for the terminal, and the pieces to build others from:
+a pure agent core, one lossless message format over the Anthropic Messages
+and OpenAI Responses APIs, and thin shells over each OS. It is built on each OS's own machinery — the terminal or
 console directly, the OS scheduler for async work, the OS HTTP stack and TLS
 for networking — and built so every piece of logic can be simulated
 deterministically, fuzzed, and, where it pays, proved.
@@ -11,9 +13,24 @@ mentions of the work tree's files and `/` commands.
 
 ```sh
 mise install                  # toolchain + verification tools
+export ANTHROPIC_API_KEY=…    # and/or OPENAI_API_KEY
 mise run dev                  # build and run (dev profile)
 mise run build                # release binary: target/release/harness
+harness fix the failing test  # words are the first message
+git diff | harness            # not on a terminal: plain lines in, replies out
 ```
+
+There are no flags to learn; the environment says the rest (`harness --help`):
+
+| Variable | |
+|---|---|
+| `ANTHROPIC_API_KEY`, or `ANTHROPIC_AUTH_TOKEN` | Claude models |
+| `OPENAI_API_KEY` | OpenAI models, through the Responses API |
+| `ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL` | another server speaking the same protocol; it may need no key |
+| `HARNESS_MODEL` | the model to start with, `id` or `provider/id`; `/model` lists and switches, mid-conversation too |
+| `HARNESS_EFFORT` | how hard it thinks |
+
+The agent runs shell commands without asking and without a sandbox.
 
 ## Layout
 
@@ -25,13 +42,18 @@ mise run build                # release binary: target/release/harness
 | `paint` | pure | inline painter: prompt region frames, transcript into scrollback |
 | `screen` | pure | VT screen model (test oracle, the simulator's terminal) |
 | `find` | pure | `.git/index` candidates, fuzzy ranking |
+| `json` | pure | JSON codecs and tool schemas derived at compile time, borrowing from the input |
+| `sse` | pure | server-sent events from bytes cut anywhere |
+| `llm` | pure | the message format, and each provider's protocol to and from it |
+| `agent` | pure | the loop: conversation, retries, tools; a driver over any runtime |
 | `os` | pure | capability traits: `Terminal`, `Fs`, `Env` |
-| `app` | async glue | REPL session, mentions, commands, agent turns |
+| `app` | async glue | REPL session, mentions, commands, how a turn looks |
 | `rt` | OS shell | async runtime on Windows Thread Pool / GCD / epoll, plus a deterministic `sim` backend |
 | `qos` | OS shell | per-thread scheduling intent |
-| `net` | OS shell | HTTP, SSE, WebSocket on WinHTTP / NSURLSession / libcurl, pluggable transport |
+| `net` | OS shell | HTTP and WebSocket on WinHTTP / NSURLSession / libcurl, pluggable transport |
 | `term` | OS shell | termios / Windows console |
 | `sim` | test | deterministic world, fault injection, `dst` seed runner |
+| `src/` | binary | environment → `Config`, the shell tool, wiring |
 
 Design: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) · contracts:
 [docs/CRATES.md](docs/CRATES.md) · verification conventions:
@@ -43,13 +65,14 @@ implementation: [docs/reference/](docs/reference/).
 | Task | Layer |
 |---|---|
 | `mise run test` | L0 unit/golden + L1 property tests (bolero, random inputs) |
+| `mise run e2e` | the real binary against local servers for both APIs ([emulate](https://emulate.dev); offline, no keys) |
 | `mise run fuzz <crate> <harness> [secs]` | L2 coverage-guided fuzzing of the same harnesses |
 | `mise run dst [-- --seeds N \| --seed S \| --check-determinism]` | L3 deterministic simulation of the whole app |
 | `mise run prove [crate]` | L4 bounded proofs (Kani) |
 | `mise run miri` | L5 undefined-behaviour check |
 | `mise run loom` | L6 concurrency models of the runtime and the body exchange |
-| `mise run verify` | the everyday gate: lint + L0/L1 + short DST + proofs |
-| `mise run check-targets` | clippy for Linux, macOS and Windows from any host |
+| `mise run verify` | the everyday gate: lint + L0/L1 + e2e + short DST + proofs |
+| `mise run check-targets` | clippy for Linux, macOS and Windows from any host, and the agent core for WebAssembly |
 
 ## Building alongside agents
 
