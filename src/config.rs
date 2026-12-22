@@ -22,6 +22,9 @@ Environment:
   OPENAI_API_KEY        OpenAI models, through the Responses API
   ANTHROPIC_BASE_URL    Another server speaking the same protocol; it may
   OPENAI_BASE_URL       need no key
+  DEEPSEEK_API_KEY, MINIMAX_API_KEY, MOONSHOT_API_KEY, OPENROUTER_API_KEY,
+  XAI_API_KEY, ZAI_API_KEY
+                        The models of these; any number of keys can be set
   HARNESS_MODEL         The model to start with: `id` or `provider/id`
                         (/model lists them)
 
@@ -68,6 +71,94 @@ pub(crate) fn args(args: impl IntoIterator<Item = OsString>) -> Result<Args, Str
     Ok(Args::Run((!words.is_empty()).then(|| words.join(" "))))
 }
 
+/// Whom a key is for.
+struct Vendor {
+    name: &'static str,
+    /// The variables that hold the key, and another base URL (or none).
+    key: &'static str,
+    base_var: &'static str,
+    protocol: &'static dyn Protocol,
+    base: &'static str,
+    /// The key is a bearer token (`OpenAi`'s always are).
+    bearer: bool,
+    /// What to start with; empty: what the protocol says, or the user.
+    model: &'static str,
+}
+
+const fn vendor(
+    name: &'static str,
+    key: &'static str,
+    protocol: &'static dyn Protocol,
+    base: &'static str,
+) -> Vendor {
+    Vendor {
+        name,
+        key,
+        base_var: "",
+        protocol,
+        base,
+        bearer: false,
+        model: "",
+    }
+}
+
+/// The first one with a key answers first.
+const VENDORS: &[Vendor] = &[
+    Vendor {
+        base_var: "ANTHROPIC_BASE_URL",
+        ..vendor(
+            "anthropic",
+            "ANTHROPIC_API_KEY",
+            &Anthropic,
+            Anthropic::BASE,
+        )
+    },
+    Vendor {
+        base_var: "OPENAI_BASE_URL",
+        ..vendor("openai", "OPENAI_API_KEY", &OpenAi, OpenAi::BASE)
+    },
+    Vendor {
+        model: "deepseek-v4-pro",
+        ..vendor(
+            "deepseek",
+            "DEEPSEEK_API_KEY",
+            &Anthropic,
+            "https://api.deepseek.com/anthropic",
+        )
+    },
+    vendor(
+        "minimax",
+        "MINIMAX_API_KEY",
+        &Anthropic,
+        "https://api.minimax.io/anthropic",
+    ),
+    vendor(
+        "moonshot",
+        "MOONSHOT_API_KEY",
+        &OpenAi,
+        "https://api.moonshot.ai/v1",
+    ),
+    vendor(
+        "openrouter",
+        "OPENROUTER_API_KEY",
+        &OpenAi,
+        "https://openrouter.ai/api/v1",
+    ),
+    Vendor {
+        model: "grok-4.7",
+        ..vendor("xai", "XAI_API_KEY", &OpenAi, "https://api.grok.com/v1")
+    },
+    Vendor {
+        bearer: true,
+        ..vendor(
+            "zai",
+            "ZAI_API_KEY",
+            &Anthropic,
+            "https://api.z.ai/api/anthropic",
+        )
+    },
+];
+
 /// Who answers, as the environment asks for; `var` looks a variable up.
 pub(crate) fn config(
     var: &dyn Fn(&str) -> Option<String>,
@@ -79,37 +170,36 @@ pub(crate) fn config(
         (!value.is_empty()).then(|| value.to_owned())
     };
     let mut providers = Vec::new();
-    let mut add = |protocol: &'static dyn Protocol,
-                   base: Option<String>,
-                   home: &str,
-                   key: Option<String>,
-                   bearer| {
-        let mut to = Provider::new(
-            protocol,
-            base.as_deref().unwrap_or(home),
-            &key.unwrap_or_default(),
-        );
+    let mut model = var("HARNESS_MODEL");
+    for vendor in VENDORS {
+        let base = (!vendor.base_var.is_empty()).then(|| var(vendor.base_var));
+        let base = base.flatten();
+        let key = var(vendor.key);
+        let token = (key.is_none() && vendor.name == "anthropic")
+            .then(|| var("ANTHROPIC_AUTH_TOKEN"))
+            .flatten();
+        if base.is_none() && key.is_none() && token.is_none() {
+            continue;
+        }
+        let bearer = vendor.bearer || token.is_some();
+        let key = key.or(token).unwrap_or_default();
+        let base = base.as_deref().unwrap_or(vendor.base);
+        let mut to = Provider::new(vendor.protocol, base, &key);
+        vendor.name.clone_into(&mut to.name);
         to.bearer = bearer;
+        if providers.is_empty() && !vendor.model.is_empty() {
+            model.get_or_insert_with(|| format!("{}/{}", vendor.name, vendor.model));
+        }
         providers.push(Arc::new(to));
-    };
-    let base = var("ANTHROPIC_BASE_URL");
-    let key = var("ANTHROPIC_API_KEY");
-    let token = var("ANTHROPIC_AUTH_TOKEN").filter(|_| key.is_none());
-    if base.is_some() || key.is_some() || token.is_some() {
-        let bearer = token.is_some();
-        add(&Anthropic, base, Anthropic::BASE, key.or(token), bearer);
-    }
-    let base = var("OPENAI_BASE_URL");
-    let key = var("OPENAI_API_KEY");
-    if base.is_some() || key.is_some() {
-        add(&OpenAi, base, OpenAi::BASE, key, false);
     }
     if providers.is_empty() {
-        return Err("no model to talk to: set ANTHROPIC_API_KEY or OPENAI_API_KEY (see --help)");
+        return Err(
+            "no model to talk to: set ANTHROPIC_API_KEY, OPENAI_API_KEY or another (see --help)",
+        );
     }
     Ok(hub::Config {
         providers,
-        model: var("HARNESS_MODEL"),
+        model,
         system,
     })
 }
@@ -140,6 +230,22 @@ mod tests {
             found.map(|(_, v)| (*v).to_owned())
         };
         config(&var, String::new())
+    }
+
+    #[test]
+    fn every_vendor_has_a_key_and_a_place() {
+        let all: Vec<_> = VENDORS.iter().map(|v| (v.key, "k")).collect();
+        let all = with(&all).unwrap();
+        assert_eq!((all.providers.len(), all.model), (VENDORS.len(), None));
+        for v in VENDORS {
+            let alone = with(&[(v.key, "k")]).unwrap();
+            assert_eq!(alone.providers[0].name, v.name);
+            assert!(HELP.contains(v.key), "{}", v.key);
+            let model = (!v.model.is_empty()).then(|| format!("{}/{}", v.name, v.model));
+            assert_eq!(alone.model, model);
+        }
+        let chosen = with(&[("XAI_API_KEY", "k"), ("HARNESS_MODEL", "m")]).unwrap();
+        assert_eq!(chosen.model.as_deref(), Some("m"));
     }
 
     #[test]

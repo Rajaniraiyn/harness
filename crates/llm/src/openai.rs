@@ -150,9 +150,10 @@ fn sealed(item: &str) -> bool {
     )
 }
 
-/// `first_party`: the server takes only reasoning it can [read](sealed), and
-/// `system` is the first message, where it is cached.
-fn write_input(p: &Prompt<'_>, first_party: bool, w: &mut Writer) {
+/// The first-party server takes only reasoning it can [read](sealed), and
+/// caches `system` where it is the first message.
+fn write_input(p: &Prompt<'_>, to: &Provider, w: &mut Writer) {
+    let first_party = to.base == OpenAi::BASE;
     let message = |role, content| Input::Message {
         role,
         id: None,
@@ -164,12 +165,12 @@ fn write_input(p: &Prompt<'_>, first_party: bool, w: &mut Writer) {
     if first_party && !p.system.is_empty() {
         message("developer", Content::Text(p.system)).encode(w);
     }
-    for turn in turns(p.messages, NAME) {
+    for turn in turns(p.messages, to) {
         match turn {
             Turn::User(parts) => message("user", Content::Parts(parts)).encode(w),
             Turn::Assistant(reply, at) => {
-                let own = reply.protocol == NAME && reply.stop != Stop::Unfinished;
-                for (call_id, block) in items(reply, at, NAME) {
+                let own = reply.is_from(to) && reply.stop != Stop::Unfinished;
+                for (call_id, block) in items(reply, at, to) {
                     match block {
                         Block::Text { text, native } => {
                             match json::decode::<Identity<'_>>(native) {
@@ -205,7 +206,7 @@ fn write_input(p: &Prompt<'_>, first_party: bool, w: &mut Writer) {
                 }
             }
             Turn::Tools(results, reply, at) => {
-                for (call_id, r) in answers(results, reply, at, NAME) {
+                for (call_id, r) in answers(results, reply, at, to) {
                     Input::FunctionCallOutput {
                         call_id,
                         output: Content::Parts(&r.content),
@@ -469,7 +470,7 @@ impl Protocol for OpenAi {
             }),
             instructions: (!first_party && !p.system.is_empty()).then_some(p.system),
             tools: (!p.tools.is_empty()).then(|| tools.collect()),
-            input: With(|w: &mut Writer| write_input(p, first_party, w)),
+            input: With(|w: &mut Writer| write_input(p, to, w)),
         }
         .encode(&mut w);
         ("/responses", w.finish())

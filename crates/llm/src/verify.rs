@@ -677,6 +677,7 @@ mod tests {
             Message::user("hi"),
             Message::Assistant(Reply {
                 protocol: "anthropic",
+                server: crate::Anthropic::BASE.into(),
                 content: vec![
                     Block::Thinking {
                         text: String::new(),
@@ -701,6 +702,7 @@ mod tests {
             ]),
             Message::Assistant(Reply {
                 protocol: "openai",
+                server: "https://localhost:1/v1".into(),
                 content: vec![
                     Block::Thinking {
                         text: "hm".into(),
@@ -810,8 +812,9 @@ mod tests {
                 item,
             ),
         ] {
-            let reply = Reply {
-                protocol: home.protocol.name(),
+            let reply = |from: &Provider| Reply {
+                protocol: from.protocol.name(),
+                server: from.base.clone(),
                 content: vec![
                     Block::Thinking {
                         text: "hm".into(),
@@ -822,14 +825,21 @@ mod tests {
                 stop: Stop::End,
                 ..Reply::default()
             };
-            let log = [
-                Message::user("hi"),
-                Message::Assistant(reply),
-                Message::user("so"),
-            ];
-            let sent = |to: &Provider| to.request(&Prompt::new("m", &log)).body.expect("a body");
-            assert!(!sent(&home).contains("hm"));
-            assert!(sent(&away).contains("hm"), "{}", sent(&away));
+            let sent = |from: &Provider, to: &Provider| {
+                let log = [
+                    Message::user("hi"),
+                    Message::Assistant(reply(from)),
+                    Message::user("so"),
+                ];
+                to.request(&Prompt::new("m", &log)).body.expect("a body")
+            };
+            assert!(!sent(&home, &home).contains("hm"));
+            assert!(sent(&away, &away).contains("hm"));
+            // Another vendor speaking the same protocol: only what was said.
+            for (from, to) in [(&home, &away), (&away, &home)] {
+                let body = sent(from, to);
+                assert!(!body.contains("hm") && body.contains("ok"), "{body}");
+            }
         }
     }
 

@@ -174,13 +174,14 @@ fn result<'a>((id, r): (Cow<'a, str>, &'a ToolResult)) -> Content<'a> {
 }
 
 /// `signed`: without its signature, reasoning is refused.
-fn write_messages(messages: &[Message], signed: bool, w: &mut Writer) {
+fn write_messages(messages: &[Message], to: &Provider, w: &mut Writer) {
+    let signed = to.base == Anthropic::BASE;
     let known = |(_, b): &(_, &Block)| match b {
         Block::Thinking { native, .. } => !signed || !native.is_empty(),
         _ => true,
     };
     w.lit("[");
-    for turn in turns(messages, NAME) {
+    for turn in turns(messages, to) {
         match turn {
             Turn::User(parts) => Entry {
                 role: "user",
@@ -190,14 +191,14 @@ fn write_messages(messages: &[Message], signed: bool, w: &mut Writer) {
             Turn::Assistant(reply, at) => Entry {
                 role: "assistant",
                 content: With(|w: &mut Writer| {
-                    list(w, items(reply, at, NAME).filter(known).map(content));
+                    list(w, items(reply, at, to).filter(known).map(content));
                 }),
             }
             .encode(w),
             Turn::Tools(results, reply, at) => Entry {
                 role: "user",
                 content: With(|w: &mut Writer| {
-                    list(w, answers(results, reply, at, NAME).map(result));
+                    list(w, answers(results, reply, at, to).map(result));
                 }),
             }
             .encode(w),
@@ -464,7 +465,7 @@ impl Protocol for Anthropic {
                 text: p.system,
                 cache_control: Ephemeral {},
             }]),
-            messages: With(|w: &mut Writer| write_messages(p.messages, first_party, w)),
+            messages: With(|w: &mut Writer| write_messages(p.messages, to, w)),
         }
         .encode(&mut w);
         ("/v1/messages", w.finish())

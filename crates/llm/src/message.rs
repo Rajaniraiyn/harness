@@ -3,6 +3,8 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
+use crate::Provider;
+
 /// One entry of a conversation. Entries are only ever appended.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -137,6 +139,8 @@ impl ToolResult {
 pub struct Reply {
     /// [`Protocol::name`](crate::Protocol::name) it came through.
     pub protocol: &'static str,
+    /// The server it came from ([`Provider::base`]).
+    pub server: String,
     /// The server's id for it.
     pub id: String,
     /// The model that answered.
@@ -304,18 +308,24 @@ impl Reply {
         })
     }
 
-    /// The blocks to send back through `protocol`.
+    /// Whether `to` said it: only that server knows its ids, signatures and
+    /// sealed reasoning.
+    pub(crate) fn is_from(&self, to: &Provider) -> bool {
+        self.protocol == to.protocol.name() && self.server == to.base
+    }
+
+    /// The blocks to send back to `to`.
     ///
     /// - A refused reply, or one the server withdrew: nothing.
     /// - One that was cut: only its text. Partial thinking and calls mean
     ///   nothing to the model.
     /// - Tool calls: exactly those of [`calls`](Self::calls), which the log
     ///   answers.
-    /// - Thinking and raw blocks: only to the protocol they came from, and
+    /// - Thinking and raw blocks: only to the server they came from, and
     ///   thinking only ahead of something else.
     /// - Blank text: never (providers refuse it).
-    pub fn replay<'a>(&'a self, protocol: &str) -> impl Iterator<Item = &'a Block> {
-        let own = self.protocol == protocol;
+    pub fn replay<'a>(&'a self, to: &Provider) -> impl Iterator<Item = &'a Block> + use<'a> {
+        let own = self.is_from(to);
         let live = self.live();
         let (text, rest) = match self.stop {
             Stop::Refused(_) => (false, false),

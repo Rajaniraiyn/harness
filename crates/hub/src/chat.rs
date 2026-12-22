@@ -61,7 +61,7 @@ impl Chat {
         };
         let model = config.model.as_deref().or_else(|| {
             let first = config.providers.first()?;
-            first.protocol.default_model()
+            first.default_model()
         });
         if let Some(model) = model {
             chat.select(model);

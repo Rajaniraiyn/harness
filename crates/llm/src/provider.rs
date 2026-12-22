@@ -290,6 +290,22 @@ impl Provider {
         Self::new(&OpenAi, OpenAi::BASE, key)
     }
 
+    /// Whether `model` sounds like one of its own.
+    pub fn serves(&self, model: &str) -> bool {
+        self.is_namesake() && self.protocol.serves(model)
+    }
+
+    /// The model to use when the user names none; `None`: they must choose.
+    pub fn default_model(&self) -> Option<&'static str> {
+        self.protocol.default_model().filter(|_| self.is_namesake())
+    }
+
+    /// The protocol's inventor, or a server in its place; not another vendor
+    /// who only speaks it.
+    fn is_namesake(&self) -> bool {
+        self.name == self.protocol.name()
+    }
+
     /// The request that continues a conversation; its response goes to a
     /// [`stream`](Self::stream).
     pub fn request(&self, prompt: &Prompt<'_>) -> Request {

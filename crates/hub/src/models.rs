@@ -61,7 +61,7 @@ impl Models {
         if let Some(o) = known.min_by_key(|o| (Some(o.provider) != current, o.provider)) {
             return Some((Arc::clone(&self.providers[o.provider]), o.model.clone()));
         }
-        let sounds = |p: &Arc<Provider>| p.protocol.serves(name);
+        let sounds = |p: &Arc<Provider>| p.serves(name);
         let prefixed = name.split_once('/').and_then(|(provider, id)| {
             let at = self.providers.iter().position(|p| p.name == provider)?;
             Some((at, id))

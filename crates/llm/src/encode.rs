@@ -4,6 +4,7 @@ use alloc::borrow::Cow;
 
 use json::{Encode, Writer};
 
+use crate::Provider;
 use crate::message::{Block, Call, Message, Part, Reply, ToolResult};
 
 /// A conversation entry with something to send.
@@ -14,10 +15,10 @@ pub(crate) enum Turn<'a> {
     Tools(&'a [ToolResult], &'a Reply, usize),
 }
 
-/// The conversation for `protocol`, without entries that would be empty.
+/// The conversation for `to`, without entries that would be empty.
 pub(crate) fn turns<'a>(
     messages: &'a [Message],
-    protocol: &'static str,
+    to: &'a Provider,
 ) -> impl Iterator<Item = Turn<'a>> {
     messages
         .iter()
@@ -25,7 +26,7 @@ pub(crate) fn turns<'a>(
         .filter_map(move |(at, m)| match m {
             Message::User(parts) => parts.iter().any(sent).then_some(Turn::User(parts)),
             Message::Assistant(reply) => {
-                let any = reply.replay(protocol).next().is_some();
+                let any = reply.replay(to).next().is_some();
                 any.then_some(Turn::Assistant(reply, at))
             }
             Message::Tools(results) => match messages[..at].last() {
@@ -47,15 +48,15 @@ fn sent(part: &Part) -> bool {
 pub(crate) fn items<'a>(
     reply: &'a Reply,
     at: usize,
-    protocol: &'static str,
+    to: &'a Provider,
 ) -> impl Iterator<Item = (Cow<'a, str>, &'a Block)> {
     let mut nth = 0;
-    reply.replay(protocol).map(move |b| {
+    reply.replay(to).map(move |b| {
         let Block::ToolCall { id, .. } = b else {
             return (Cow::Borrowed(""), b);
         };
         nth += 1;
-        (call_id(reply.protocol == protocol, id, at, nth), b)
+        (call_id(reply.is_from(to), id, at, nth), b)
     })
 }
 
@@ -64,9 +65,9 @@ pub(crate) fn answers<'a>(
     results: &'a [ToolResult],
     reply: &'a Reply,
     at: usize,
-    protocol: &'static str,
+    to: &'a Provider,
 ) -> impl Iterator<Item = (Cow<'a, str>, &'a ToolResult)> {
-    items(reply, at, protocol)
+    items(reply, at, to)
         .filter(|(_, b)| matches!(b, Block::ToolCall { .. }))
         .map(|(id, _)| id)
         .zip(results)
