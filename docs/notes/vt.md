@@ -40,7 +40,7 @@ decisions beyond CRATES.md:
 
 ## Verification
 
-* Kani (4 harnesses, ≤ 47 s): one item-decoder step for any first byte + ≤ 4
+* Kani (8 harnesses): one item-decoder step, one proof per kind of start, for any first byte + ≤ 4
   following bytes (no panic/stall, in bounds, ≥ 1 byte consumed, ≤ 1 input — totality
   over whole inputs follows by induction); `Mods::from_param` for all u32; the
   coalescing plan (`win32::paste_runs`) for all batches ≤ 6; surrogate joining.

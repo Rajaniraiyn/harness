@@ -61,6 +61,24 @@ Rules:
 * L1 harnesses use `bolero::check!()`; the full path of the `#[test]`
   (`verify::tests::split_invariant`) is the name for `mise run fuzz <crate>
   <harness>`.
+* Verus or Kani: pure arithmetic and state counts go to Verus, which checks each
+  function against its contract, for all values, in under a second
+  (`rt/src/queue/crew.rs`: `verus_spec` attributes other builds do not see;
+  `rt/proofs/crew.rs` includes the real module). Parsers over bytes stay with
+  Kani, which needs no contracts, only a bound.
+* `mise run prove` skips what already holds (`scripts/prove` says what counts
+  as a change), so keep proofs in the crate whose code they are about.
+* What makes a Kani proof slow is the size of its formula, and what makes that
+  large is code it need not have looked at:
+  * `assume` does not prune: a branch it rules out is still explored. Stub
+    what cannot be reached with a function that panics
+    (`vt::verify::proofs::never`): that prunes it and proves it unreached.
+  * A loop inside a loop is unrolled for each round. Prove the inner function
+    alone and stub it (`json`: `hex4`, `plain`).
+  * Invent bytes when they are asked for rather than slicing an array at an
+    unknown length; draw small numbers from a `u8`.
+  * Split by the first bytes, one proof each: less memory, side by side.
+  After reshaping a proof, break the code once and see it fail.
 * L4 harnesses are explicit `#[kani::proof]` functions with fixed-size inputs
   and an `unwind` bound; keep each under a minute. Unicode tables are out of
   scope for Kani (use ASCII domains or stub the table lookups).

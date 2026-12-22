@@ -1,0 +1,104 @@
+#!/usr/bin/env python3
+"""prove: every proof whose inputs changed since it last held.
+
+    scripts/prove                     # all crates
+    scripts/prove --all               # also what already holds
+    scripts/prove vt [harness…]       # one crate; harnesses by (part of) their name
+
+Verus takes a second and always runs: crates/*/proofs/*.rs, each a root that
+includes the real module. Kani takes minutes, so a crate it proved is left
+alone until something the proofs can see changes: the sources of the crate or
+of a workspace crate it is built from, the lockfile, the root manifest, the
+compiler, Kani, or this script (target/proofs/<crate> holds the hash).
+"""
+
+import hashlib
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+HELD = ROOT / "target" / "proofs"
+# Three at a time stay well below the lane's 5 GB.
+JOBS = "3"
+
+
+def out(*argv: str) -> str:
+    return subprocess.run(argv, check=True, stdout=subprocess.PIPE, text=True).stdout
+
+
+def workspace() -> dict[str, tuple[Path, list[str]]]:
+    """Each workspace crate: its directory, and the workspace crates it is built from."""
+    packages = json.loads(out("cargo", "metadata", "--format-version=1", "--no-deps", "--locked"))["packages"]
+    return {
+        p["name"]: (
+            Path(p["manifest_path"]).parent,
+            [d["name"] for d in p["dependencies"] if d.get("path") and d["kind"] != "dev"],
+        )
+        for p in packages
+    }
+
+
+def digest(crate: str, crates: dict[str, tuple[Path, list[str]]], tools: str) -> str:
+    """Of everything the proofs of `crate` depend on."""
+    names, todo = set(), [crate]
+    while todo:
+        name = todo.pop()
+        if name not in names:
+            names.add(name)
+            todo += crates[name][1]
+    files = [ROOT / "Cargo.toml", ROOT / "Cargo.lock", ROOT / ".cargo" / "config.toml", Path(__file__)]
+    for name in names:
+        home = crates[name][0]
+        files += [home / "Cargo.toml", *home.glob("build.rs")]
+        files += (f for f in (home / "src").rglob("*") if f.is_file() and "__fuzz__" not in f.parts)
+    h = hashlib.sha256(tools.encode())
+    for f in sorted(set(files)):
+        data = f.read_bytes()
+        h.update(f"{f.relative_to(ROOT)}\0{len(data)}\0".encode() + data)
+    return h.hexdigest()
+
+
+def main(args: list[str]) -> int:
+    os.chdir(ROOT)
+    again = "--all" in args
+    only, *harnesses = [a for a in args if a != "--all"] or [None]
+    crates = workspace()
+    if only and only not in crates:
+        print(f"prove: no crate {only}", file=sys.stderr)
+        return 2
+
+    for root in sorted(ROOT.glob(f"crates/{only or '*'}/proofs/*.rs")):
+        print(f"verus: {root.relative_to(ROOT)}", flush=True)
+        if code := subprocess.run(["verus", "--crate-type=lib", str(root)]).returncode:
+            return code
+
+    proved = {
+        c: home for c, (home, _) in crates.items()
+        if (not only or c == only) and any("kani::proof" in f.read_text() for f in (home / "src").rglob("*.rs"))
+    }
+    if not proved:
+        return 0
+    tools = out("cargo", "kani", "--version") + out("rustc", "-vV") + os.environ.get("RUSTFLAGS", "")
+    want = {c: digest(c, crates, tools) for c in proved}
+    held = lambda c: (HELD / c).exists() and (HELD / c).read_text() == want[c]
+    todo = [c for c in sorted(proved) if again or harnesses or not held(c)]
+    if len(todo) < len(proved):
+        print("kani: unchanged since proved:", *sorted(set(proved) - set(todo)), flush=True)
+    if not todo:
+        return 0
+    code = subprocess.run([
+        "scripts/q", "cargo", "kani", "-j", JOBS, "--output-format=terse",
+        *(x for c in todo for x in ("-p", c)), *(x for h in harnesses for x in ("--harness", h)),
+    ]).returncode
+    if code == 0 and not harnesses:
+        HELD.mkdir(parents=True, exist_ok=True)
+        for c in todo:
+            if digest(c, crates, tools) == want[c]:  # not edited meanwhile
+                (HELD / c).write_text(want[c])
+    return code
+
+
+sys.exit(main(sys.argv[1:]))

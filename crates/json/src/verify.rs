@@ -42,13 +42,14 @@ pub(crate) fn prop_plain(s: &[u8]) {
 pub(crate) fn prop_string(s: &[u8]) {
     if let Some((end, any)) = read::string(s, 0) {
         assert!(s[0] == b'"' && s[end - 1] == b'"' && end >= 2);
-        let mut escaped = false;
+        let (mut escaped, mut seen) = (false, false);
         for &b in &s[1..end - 1] {
             assert!(b >= 0x20 && (escaped || b != b'"'));
             escaped = b == b'\\' && !escaped;
+            seen |= escaped;
         }
         assert!(!escaped);
-        assert_eq!(any, s[..end].contains(&b'\\'));
+        assert_eq!(any, seen);
     }
 }
 
@@ -338,10 +339,16 @@ mod tests {
 
 #[cfg(kani)]
 mod proofs {
+    use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
     use super::*;
+    use crate::write::special;
 
     fn any_slice<const N: usize>(buf: &[u8; N]) -> &[u8] {
-        let n: usize = kani::any_where(|&n| n <= N);
+        // From a byte, so the solver knows the upper bits are zero.
+        let n: u8 = kani::any();
+        let n = usize::from(n);
+        kani::assume(n <= N);
         &buf[..n]
     }
 
@@ -363,10 +370,57 @@ mod proofs {
         prop_plain(any_slice(&kani::any::<[u8; 17]>()));
     }
 
+    /// `read::hex4` for proofs that do not use the number: whether four hex
+    /// digits are at `at`, without the loop.
+    fn hex4(s: &[u8], at: usize) -> Option<u32> {
+        let four = at + 4 <= s.len()
+            && s[at].is_ascii_hexdigit()
+            && s[at + 1].is_ascii_hexdigit()
+            && s[at + 2].is_ascii_hexdigit()
+            && s[at + 3].is_ascii_hexdigit();
+        four.then(kani::any)
+    }
+
+    /// The two agree, wherever `at` is.
     #[kani::proof]
+    #[kani::unwind(6)]
+    fn hex4_is_four_digits() {
+        let buf: [u8; 6] = kani::any();
+        let (s, at) = (any_slice(&buf), usize::from(kani::any::<u8>()));
+        assert_eq!(read::hex4(s, at).is_some(), hex4(s, at).is_some());
+    }
+
+    /// For each place in the text of [`strings_end_where_they_should`], where
+    /// the next byte is that does not stand for itself.
+    static NEXT: [AtomicUsize; 11] = [const { AtomicUsize::new(0) }; 11];
+
+    /// `plain` of the rest of that text, looked up. A loop inside the
+    /// literal's own is unrolled for each of its rounds: this and [`hex4`]
+    /// make the proof six times faster.
+    fn plain(rest: &[u8]) -> usize {
+        let at = NEXT[10].load(Relaxed) - rest.len();
+        let n = NEXT[at].load(Relaxed) - at;
+        assert!(n == rest.len() || special(rest[n]), "the rest of that text");
+        n
+    }
+
+    #[kani::proof]
+    #[kani::stub(crate::read::hex4, hex4)]
+    #[kani::stub(crate::write::plain, plain)]
     #[kani::unwind(12)]
     fn strings_end_where_they_should() {
-        prop_string(any_slice(&kani::any::<[u8; 10]>()));
+        let buf: [u8; 10] = kani::any();
+        let s = any_slice(&buf);
+        // The last entry is the text's length.
+        let mut next = s.len();
+        NEXT[10].store(next, Relaxed);
+        for at in (0..10).rev() {
+            if at < s.len() && special(buf[at]) {
+                next = at;
+            }
+            NEXT[at].store(next, Relaxed);
+        }
+        prop_string(s);
     }
 
     #[kani::proof]

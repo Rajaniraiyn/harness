@@ -988,18 +988,30 @@ mod proofs {
     fn any_bytes<const N: usize>(alphabet: &[u8]) -> [u8; N] {
         let mut b = [0u8; N];
         for x in &mut b {
-            let i: usize = kani::any();
-            kani::assume(i < alphabet.len());
-            *x = alphabet[i];
+            *x = kani::any();
+            kani::assume(alphabet.contains(x));
         }
         b
     }
 
     fn any_text_cursor(bytes: &[u8; 4]) -> (&str, usize) {
         let s = core::str::from_utf8(bytes).expect("ASCII");
-        let c: usize = kani::any();
+        let c: u8 = kani::any();
         kani::assume(c <= 4);
-        (s, c)
+        (s, c.into())
+    }
+
+    /// `char_before` and `char_at` for the ASCII texts of these proofs:
+    /// std's UTF-8 decoding is not what they are about.
+    fn ascii_before(s: &str, cur: usize) -> Option<char> {
+        ascii_at(s, cur.checked_sub(1)?)
+    }
+
+    fn ascii_at(s: &str, cur: usize) -> Option<char> {
+        assert!(cur <= s.len(), "a cursor in the text");
+        let b = *s.as_bytes().get(cur)?;
+        assert!(b.is_ascii());
+        Some(b.into())
     }
 
     /// Invariant 9 for word left: from any cursor of any 4-byte text
@@ -1007,6 +1019,7 @@ mod proofs {
     /// right side of the cursor.
     #[kani::proof]
     #[kani::unwind(6)]
+    #[kani::stub(crate::buffer::char_before, ascii_before)]
     fn word_left_lands_on_a_boundary() {
         let bytes: [u8; 4] = any_bytes(b"a_ \n");
         let (s, c) = any_text_cursor(&bytes);
@@ -1017,6 +1030,7 @@ mod proofs {
     /// The same for word right.
     #[kani::proof]
     #[kani::unwind(6)]
+    #[kani::stub(crate::buffer::char_at, ascii_at)]
     fn word_right_lands_on_a_boundary() {
         let bytes: [u8; 4] = any_bytes(b"a_ \n");
         let (s, c) = any_text_cursor(&bytes);

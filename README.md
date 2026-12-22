@@ -81,7 +81,7 @@ implementation: [docs/reference/](docs/reference/).
 | `mise run e2e` | the real binary against local servers for both APIs ([emulate](https://emulate.dev); offline, no keys); `HARNESS_BIN=<path>` tests another build of it |
 | `mise run fuzz <crate> <harness> [secs]` | L2 coverage-guided fuzzing of the same harnesses |
 | `mise run dst [--seeds N \| --seed S \| --check-determinism]` | L3 deterministic simulation of the whole app |
-| `mise run prove [crate]` | L4 bounded proofs (Kani) |
+| `mise run prove [--all] [crate [harness]...]` | L4 proofs (Verus, Kani) of the crates that changed since they last held |
 | `mise run miri` | L5 undefined-behaviour check |
 | `mise run loom` | L6 concurrency models of the runtime and the body exchange |
 | `mise run verify` | the everyday gate: lint, L0/L1 and the proofs, e2e, a short DST sweep |

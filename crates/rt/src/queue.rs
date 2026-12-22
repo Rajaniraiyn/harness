@@ -213,8 +213,8 @@ impl Pace {
 
 mod crew;
 pub(crate) mod lane;
-#[cfg(any(test, kani))]
-pub(crate) use crew::Crew;
+#[cfg(test)]
+pub(crate) use crew::{Claim, Crew};
 
 #[cfg(all(test, not(loom)))]
 mod tests {

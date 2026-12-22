@@ -8,8 +8,9 @@ use std::time::Duration;
 
 use qos::Qos;
 
-use crate::queue::lane::Claim;
-use crate::queue::{BATCH, Crew, fair_share};
+use crate::queue::{BATCH, fair_share};
+#[cfg(test)]
+use crate::queue::{Claim, Crew};
 use crate::task::state::{
     ABORT, COMPLETE, IDLE, JOIN, NOTIFIED, RUNNING, SCHEDULED, claim, claim_cancel, complete,
     pending, phase, wake,
@@ -128,11 +129,14 @@ pub(crate) fn prop_fair_share(len: usize, consumers: usize) {
 }
 
 /// Number of distinct ops for [`prop_crew_step`].
+#[cfg(test)]
 pub(crate) const CREW_OPS: u8 = 9;
 
 /// Apply `op`, if some consumer is in the place it starts from, to any
 /// valid crew: it stays valid (so no count ever wraps), and a claim is
-/// refused only when nobody wants one or the cap is reached.
+/// refused only when nobody wants one or the cap is reached. Verus proves
+/// this in `queue/crew.rs`; here it runs.
+#[cfg(test)]
 pub(crate) fn prop_crew_step(mut c: Crew, op: u8, wants: bool, parks: bool, cap: usize) -> Crew {
     assert!(c.valid(), "starts valid");
     let was = c;
@@ -211,41 +215,6 @@ fn wake_is_idempotent() {
     if let Some(once) = wake(s) {
         assert_ne!(phase(once), IDLE, "queued or noted");
         assert_eq!(wake(once), Some(once), "nothing more to do");
-    }
-}
-
-/// The inductive step for any number of consumers: with the empty crew
-/// valid, every reachable crew is. One proof per op keeps each formula small.
-#[cfg(kani)]
-mod crew_stays_valid {
-    use super::{Crew, prop_crew_step};
-
-    macro_rules! ops {
-        ($($name:ident = $op:literal),* $(,)?) => {$(
-            #[kani::proof]
-            fn $name() {
-                let c: Crew = kani::any();
-                kani::assume(c.valid());
-                prop_crew_step(c, $op, kani::any(), kani::any(), kani::any());
-            }
-        )*};
-    }
-
-    ops! {
-        claim = 0,
-        arrive = 1,
-        unstart = 2,
-        retire = 3,
-        succeed = 4,
-        block = 5,
-        unblock = 6,
-        park = 7,
-        unpark = 8,
-    }
-
-    #[kani::proof]
-    fn empty() {
-        assert!(Crew::default().valid());
     }
 }
 

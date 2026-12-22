@@ -98,7 +98,7 @@ Every property is written once and run at whichever layer you ask for.
 | End to end | the binary against servers we did not write, both APIs | `mise run e2e` | seconds |
 | L2 fuzz | the same harnesses, coverage-guided (libFuzzer) | `mise run fuzz <crate> <harness>` | minutes–hours |
 | L3 simulation | whole app under seeds: virtual time, faults, reordering | `mise run dst [--seeds N] [--seed S]` | minutes |
-| L4 bounded proof | the same harnesses under Kani (all inputs up to a bound) | `mise run prove [crate]` | minutes |
+| L4 proof | the same properties under Kani (all inputs up to a bound); arithmetic under Verus (no bound) | `mise run prove [crate]` | a second if nothing changed, else up to minutes |
 | L5 UB check | Miri on unsafe-bearing code that has no FFI | `mise run miri` | about 15 min |
 | L6 concurrency | loom models of the runtime's primitives and net's body exchange | `mise run loom` | minutes |
 
@@ -109,7 +109,7 @@ replays both forever after.
 
 What sits at which layer:
 
-| Component | Proved (Kani) | Fuzzed | Simulated | Notes |
+| Component | Proved (Kani; `rt`'s consumer counts: Verus) | Fuzzed | Simulated | Notes |
 |---|---|---|---|---|
 | `vt` decoder | no panic, bounded state, chunking-invariance | ✓ | ✓ | input is attacker-controlled (paste, remote) |
 | `edit` buffer | cursor on grapheme boundary, mentions atomic, undo∘redo = id | ✓ | ✓ | |

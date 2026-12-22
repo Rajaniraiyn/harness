@@ -368,7 +368,7 @@ pub(crate) fn escape(s: &[u8]) -> (char, usize) {
     (c, 1)
 }
 
-fn hex4(s: &[u8], at: usize) -> Option<u32> {
+pub(crate) fn hex4(s: &[u8], at: usize) -> Option<u32> {
     s.get(at..at + 4)?
         .iter()
         .try_fold(0, |n, &d| Some(n * 16 + char::from(d).to_digit(16)?))

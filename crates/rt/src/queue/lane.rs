@@ -21,7 +21,7 @@
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use super::crew::Crew;
+use super::crew::{Claim, Crew};
 use super::{Kind, Origin, Pace, RunQueue};
 use crate::task::{Runnable, WorkerPool};
 
@@ -81,15 +81,6 @@ impl<T> Queue<T> {
             .wants_consumer(crew.starting(), crew.running(), kind);
         crew.claim(wants, parks, parallel)
     }
-}
-
-/// What a claim decided; acted on after the lock is released.
-#[must_use]
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub(crate) enum Claim {
-    None,
-    Unpark,
-    Submit,
 }
 
 /// Mutex-guarded run queue + consumer accounting, owned by a backend's lane.

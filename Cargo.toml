@@ -13,7 +13,7 @@ publish = false
 # Every crate opts in with `[lints] workspace = true`.
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "forbid"
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)", "cfg(loom)"] }
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)", "cfg(loom)", "cfg(verus_only)"] }
 missing_debug_implementations = "warn"
 missing_docs = "warn"
 unreachable_pub = "warn"
@@ -203,3 +203,7 @@ text.opt-level = "s"
 unicode-segmentation.opt-level = "z"
 unicode-width.opt-level = "z"
 vt.opt-level = "z"
+
+# A proof may stand on another: `#[kani::stub]`.
+[workspace.metadata.kani.unstable]
+stubbing = true

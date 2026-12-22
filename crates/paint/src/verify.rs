@@ -74,9 +74,17 @@ mod tests {
 
     use screen::Screen;
 
-    use super::{prop_ascii_layout, prop_budget, prop_window};
+    use super::{ROW, prop_ascii_layout, prop_budget, prop_window};
     use crate::layout::{Pos, layout};
-    use crate::{Caps, Item, Menu, Painter, Size, Span, Style, Token, Unchanged, View};
+    use crate::{Caps, Item, Menu, Painter, Size, Span, Style, Token, Unchanged, View, uni};
+
+    /// What the proofs of [`prop_ascii_layout`]'s halves take for granted.
+    #[test]
+    fn row_is_plain() {
+        for len in 0..=ROW.len() {
+            assert!(uni::plain_ascii(&ROW[..len]));
+        }
+    }
 
     const STYLED: Caps = Caps {
         osc133: false,
@@ -1201,22 +1209,38 @@ mod proofs {
     use super::{prop_ascii_advances, prop_ascii_conserves, prop_budget, prop_window};
     use crate::layout::{Pos, layout};
 
+    /// Any number up to `max`. Drawn from a byte, so the solver knows the
+    /// upper bits are zero instead of having to find out.
+    fn upto(max: u8) -> usize {
+        let n: u8 = kani::any();
+        kani::assume(n <= max);
+        n.into()
+    }
+
+    /// `ROW` is plain ASCII (`tests::row_is_plain`): no need to look again.
+    fn plain_ascii(_: &str) -> bool {
+        true
+    }
+
     /// ASCII layout conserves columns for every prefix ≤ 64, length ≤ 16,
     /// width 1..=64.
     #[kani::proof]
-    #[kani::unwind(18)]
+    #[kani::stub(crate::uni::plain_ascii, plain_ascii)]
+    #[kani::unwind(2)]
     fn ascii_layout() {
-        let (prefix, len, width): (usize, usize, usize) = (kani::any(), kani::any(), kani::any());
-        kani::assume(prefix <= 64 && len <= 16 && (1..=64).contains(&width));
-        prop_ascii_conserves(prefix, len, width);
+        let (prefix, width) = (upto(64), upto(64));
+        kani::assume(width >= 1);
+        prop_ascii_conserves(prefix, upto(16), width);
     }
 
     /// Appending advances, for every prefix ≤ 32, length < 8, width 1..=32.
     #[kani::proof]
-    #[kani::unwind(10)]
+    #[kani::stub(crate::uni::plain_ascii, plain_ascii)]
+    #[kani::unwind(2)]
     fn ascii_layout_advances() {
-        let (prefix, len, width): (usize, usize, usize) = (kani::any(), kani::any(), kani::any());
-        kani::assume(prefix <= 32 && len < 8 && (1..=32).contains(&width));
+        let (prefix, width) = (upto(32), upto(32));
+        kani::assume(width >= 1);
+        let len = upto(7);
         prop_ascii_advances(prefix, len, width);
     }
 

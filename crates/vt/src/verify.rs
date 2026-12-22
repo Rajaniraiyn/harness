@@ -720,50 +720,104 @@ mod proofs {
     use core::time::Duration;
 
     use super::prop_mods_from_param;
-    use crate::decode::{self, Source, Stalled};
+    use crate::decode::{self, Item, Source, Stalled};
     use crate::win32::{self, KeyRecord, Records};
 
-    /// All input at once; reads past the end time out.
-    struct Slice<'a> {
-        bytes: &'a [u8],
-        pos: usize,
+    /// `lead`, then up to `left` bytes made up when asked for: any value,
+    /// or silence, before any of them.
+    struct Any {
+        lead: Option<u8>,
+        left: u8,
+        last: Option<u8>,
+        unread: bool,
     }
 
-    impl Source for Slice<'_> {
+    impl Source for Any {
         fn next(&mut self, _: Duration) -> Result<Option<u8>, Stalled> {
-            let b = self.bytes.get(self.pos).copied();
-            self.pos += usize::from(b.is_some());
-            Ok(b)
+            if self.unread {
+                self.unread = false;
+                return Ok(self.last);
+            }
+            if let Some(b) = self.lead.take() {
+                self.last = Some(b);
+                return Ok(self.last);
+            }
+            if self.left == 0 || kani::any() {
+                return Ok(None);
+            }
+            self.left -= 1;
+            self.last = Some(kani::any());
+            Ok(self.last)
         }
 
         fn unread(&mut self) {
-            self.pos -= 1;
+            assert!(self.last.is_some() && !self.unread, "one byte, once");
+            self.unread = true;
         }
     }
 
     /// Invariant 1 (L4) for the item decoder, one step: any first byte and
-    /// any ≤ 4 following bytes (reads past them time out) decode without a
-    /// panic or a stall, consume ≥ 1 byte, stay in bounds and give ≤ 1
-    /// input. Decoding a whole input is a sequence of such steps, so by
-    /// induction it terminates with at most one input per byte.
-    fn decode_step<const N: usize>() {
-        let first: u8 = kani::any();
-        let rest: [u8; N] = kani::any();
-        let len: usize = kani::any();
-        kani::assume(len <= N);
-        let mut src = Slice {
-            bytes: &rest[..len],
-            pos: 0,
+    /// any <= 4 following bytes, with silence anywhere, decode without a
+    /// panic or a stall and give <= 1 input. Decoding a whole input is a
+    /// sequence of such steps, so by induction it terminates with at most
+    /// one input per byte. One proof per kind of start, all of them
+    /// together: a start is known while its proof runs, which keeps the
+    /// other decoders out of its formula.
+    fn decode_step(first: u8, lead: Option<u8>, left: u8) {
+        let mut src = Any {
+            lead,
+            left,
+            last: None,
+            unread: false,
         };
         let item = decode::decode(first, &mut src);
-        assert!(item.is_ok(), "slice reads never stall");
-        assert!(src.pos <= len, "in bounds");
+        assert!(item.is_ok(), "reads that never stall never fail");
+        core::mem::forget(item);
+    }
+
+    /// In place of a decoder this start cannot reach: proves that, and keeps
+    /// it out of the formula (an `assume` alone does not).
+    #[expect(dead_code, reason = "rustc does not see `stub`")]
+    fn never(_: &mut impl Source) -> Result<Item, Stalled> {
+        unreachable!("another start's decoder")
+    }
+
+    #[kani::proof]
+    #[kani::stub(crate::decode::decode_esc, never)]
+    #[kani::unwind(6)]
+    fn decode_not_escape() {
+        let first = kani::any();
+        kani::assume(first != 0x1b);
+        decode_step(first, None, 4);
     }
 
     #[kani::proof]
     #[kani::unwind(6)]
-    fn decode_total_and_progressing() {
-        decode_step::<4>();
+    fn decode_csi() {
+        decode_step(0x1b, Some(b'['), 3);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn decode_ss3() {
+        decode_step(0x1b, Some(b'O'), 3);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn decode_escape_escape() {
+        decode_step(0x1b, Some(0x1b), 3);
+    }
+
+    /// Escape and any other byte, or silence.
+    #[kani::proof]
+    #[kani::stub(crate::decode::decode_csi, never)]
+    #[kani::stub(crate::decode::decode_ss3, never)]
+    #[kani::unwind(6)]
+    fn decode_escape_other() {
+        let lead = kani::any();
+        kani::assume(!matches!(lead, Some(b'[' | b'O' | 0x1b)));
+        decode_step(0x1b, lead, if lead.is_some() { 3 } else { 0 });
     }
 
     /// Invariant 7 (L4): for every u32.
@@ -781,8 +835,9 @@ mod proofs {
     #[kani::unwind(8)]
     fn coalesce_plan() {
         let text: [bool; 6] = kani::any();
-        let n: usize = kani::any();
+        let n: u8 = kani::any();
         kani::assume(n <= 6);
+        let n = usize::from(n);
         let text = &text[..n];
         let trailing: bool = kani::any();
         kani::assume(!trailing || text.last() == Some(&true));

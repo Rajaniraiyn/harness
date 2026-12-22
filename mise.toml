@@ -12,6 +12,8 @@ cargo-nextest = "latest"
 # Installed when first used.
 "cargo:cargo-bolero" = { version = "0.13", lazy = true, lazy_bins = ["cargo-bolero"] }
 "cargo:kani-verifier" = { version = "latest", lazy = true, lazy_bins = ["cargo-kani", "kani"], postinstall = "cargo kani setup" }
+# Built for one compiler version: the one in rust-toolchain.toml.
+"github:verus-lang/verus" = { version = "0.2026.12.20.7c69201", version_prefix = "release/", lazy = true, lazy_bins = ["verus"] }
 node = { version = "26", lazy = true }
 "npm:emulate" = { version = "0.15.0", lazy = true, lazy_bins = ["emulate"] }
 
@@ -86,15 +88,9 @@ raw = true
 run = "scripts/q cargo dst"
 
 [tasks.prove]
-description = "L4: bounded proofs with Kani: mise run prove [crate] (default: every crate that has some)"
-usage = 'arg "[crate]"'
-run = '''
-for c in ${usage_crate:-$(grep -rl 'kani::proof' crates --include='*.rs' | cut -d/ -f2 | sort -u)}; do
-  # Two at a time; one of vt's needs most of the lane's memory to itself.
-  [ "$c" = vt ] && jobs=1 || jobs=2
-  scripts/q cargo kani -p "$c" -j $jobs --output-format=terse || exit 1
-done
-'''
+description = "L4: proofs, Verus and Kani, of the crates that changed: mise run prove [--all] [crate [harness]...]"
+raw = true
+run = "scripts/prove"
 
 [tasks.miri]
 extends = "nightly"

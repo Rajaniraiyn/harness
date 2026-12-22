@@ -109,7 +109,7 @@ pub(crate) fn plain(s: &[u8]) -> usize {
     plain_words(s)
 }
 
-fn special(b: u8) -> bool {
+pub(crate) fn special(b: u8) -> bool {
     b < 0x20 || b == b'"' || b == b'\\'
 }
 
