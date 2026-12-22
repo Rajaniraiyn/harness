@@ -4,10 +4,10 @@
 
 use edit::Suggestion;
 use paint::{Span, Style};
-use proto::{Ask, Info};
+use proto::{Ask, Change, Info, Model};
 
 use crate::core::{Core, title};
-use crate::picker::{Question, hit};
+use crate::picker::{About, Question, hit};
 use crate::transcript::{DIM, Print, again};
 
 /// Which command.
@@ -73,6 +73,16 @@ const COMMANDS: &[Spec] = &[
 
 /// Asks for the model's own effort.
 const DEFAULT: &str = "default";
+
+/// The name of an effort.
+fn level(effort: Option<&str>) -> &str {
+    effort.unwrap_or(DEFAULT)
+}
+
+/// The effort it is set to.
+fn effort(model: &Model) -> &str {
+    level(model.effort.as_deref())
+}
 
 /// A parsed command line.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -152,11 +162,11 @@ pub(crate) fn run(command: &Command<'_>, core: &mut Core, print: Print<'_>) -> T
             Then::Keys
         }
         (Id::Clear, _) => {
-            core.ask(&Ask::Clear);
+            core.request(&Ask::Clear);
             Then::Wait
         }
         (Id::Compact, focus) => {
-            core.ask(&Ask::Compact {
+            core.request(&Ask::Compact {
                 focus: focus.map(str::to_owned),
             });
             Then::Wait
@@ -170,32 +180,23 @@ pub(crate) fn run(command: &Command<'_>, core: &mut Core, print: Print<'_>) -> T
             core.ask(&Ask::Sessions);
             Then::Pick(id)
         }
-        (Id::Model, Some(name)) => {
-            core.ask(&Ask::Select {
-                name: name.to_owned(),
-                sure: false,
-            });
-            Then::Wait
-        }
+        (Id::Model, Some(name)) => change(core, Change::Model { name: name.into() }),
         // What a model takes is for its server to say: names tell only so
         // much.
         (Id::Effort, Some(level)) => {
             let level = Some(level).filter(|&l| l != DEFAULT);
-            core.ask(&Ask::Effort {
-                level: level.map(str::to_owned),
-                sure: false,
-            });
-            Then::Wait
+            let level = level.map(str::to_owned);
+            change(core, Change::Effort { level })
         }
         (Id::Resume, Some(number)) => match number.parse() {
             Ok(session) => {
-                core.ask(&Ask::Attach { session });
+                core.request(&Ask::Attach { session });
                 Then::Wait
             }
             Err(_) => Then::Failed(format!("no session {number}")),
         },
         (Id::Usage, _) => {
-            core.ask(&Ask::Usage);
+            core.request(&Ask::Usage);
             Then::Wait
         }
         (Id::Exit, how) => Then::Exit(match how {
@@ -204,6 +205,11 @@ pub(crate) fn run(command: &Command<'_>, core: &mut Core, print: Print<'_>) -> T
             _ => Exit::Ask,
         }),
     }
+}
+
+fn change(core: &mut Core, to: Change) -> Then {
+    core.request(&Ask::Change { to, sure: false });
+    Then::Wait
 }
 
 /// Say what `id` is set to, where nobody can choose.
@@ -229,17 +235,17 @@ pub(crate) fn state(id: Id, core: &Core, print: Print<'_>) {
                 [] => String::new(),
                 _ => format!(" (of {DEFAULT}, {})", levels.join(", ")),
             };
-            let set = core.model.effort.as_deref().unwrap_or(DEFAULT);
+            let set = effort(&core.model);
             print(&[Span::new(&format!("effort: {set}{or}"), DIM)]);
         }
         _ => {}
     }
 }
 
-/// The name of command `id`.
-pub(crate) fn name(id: Id) -> &'static str {
+/// The line that gives command `id` this argument.
+pub(crate) fn line(id: Id, argument: &str) -> String {
     let spec = COMMANDS.iter().find(|c| c.id == id);
-    spec.map_or("", |c| c.name)
+    format!("/{} {argument}", spec.map_or("", |c| c.name))
 }
 
 /// What to ask to complete command `id`: each choice inserts an argument.
@@ -276,12 +282,12 @@ pub(crate) fn question(id: Id, core: &Core, sessions: Option<&[Info]>) -> Questi
     let values = values(id, core);
     let now = match id {
         Id::Model => core.model.name.as_deref(),
-        _ => Some(core.model.effort.as_deref().unwrap_or(DEFAULT)),
+        _ => Some(effort(&core.model)),
     };
     let now = values.iter().position(|(value, _)| Some(*value) == now);
     let values = values.into_iter();
     Question {
-        id,
+        about: About::Command(id),
         prompt,
         hint,
         now: now.unwrap_or(0),
@@ -290,7 +296,6 @@ pub(crate) fn question(id: Id, core: &Core, sessions: Option<&[Info]>) -> Questi
             .chain(choices)
             .collect(),
         free: matches!(id, Id::Model | Id::Effort),
-        sure: None,
     }
 }
 
@@ -298,46 +303,40 @@ pub(crate) fn question(id: Id, core: &Core, sessions: Option<&[Info]>) -> Questi
 pub(crate) const YES: &str = "yes";
 pub(crate) const COMPACT: &str = "compact";
 
-/// Whether to `ask` that although it makes the prompt cache useless.
-pub(crate) fn sure(ask: Ask, cached: u64, cost: Option<u64>, core: &Core) -> Question {
+/// Whether to do that although it makes the prompt cache useless.
+pub(crate) fn sure(to: Change, cached: u64, cost: Option<u64>, core: &Core) -> Question {
     let now = &core.model;
-    let or = |level: &Option<String>| level.as_deref().unwrap_or(DEFAULT).to_owned();
-    let (id, prompt, yes, no) = match &ask {
-        Ask::Effort { level, .. } => (
-            Id::Effort,
+    let (prompt, yes, no) = match &to {
+        Change::Effort { level: to } => (
             "this may break the prompt cache: ",
-            format!("set effort to {}", or(level)),
-            format!("keep {}", or(&now.effort)),
+            format!("set effort to {}", level(to.as_deref())),
+            effort(now),
         ),
-        Ask::Select { name, .. } => (
-            Id::Model,
+        Change::Model { name } => (
             "this breaks the prompt cache: ",
             format!("switch to {name}"),
-            format!("keep {}", now.name.as_deref().unwrap_or_default()),
+            now.name.as_deref().unwrap_or_default(),
         ),
-        _ => (Id::Model, "", String::new(), String::new()),
     };
     Question {
-        id,
+        about: About::Sure(to),
         prompt,
         hint: "",
         now: 0,
         choices: vec![
             Suggestion::labelled(YES, yes).detail(again(cached, cost)),
             Suggestion::labelled(COMPACT, "compact first").detail("then it reads only a summary"),
-            Suggestion::labelled("", no),
+            Suggestion::labelled("", format!("keep {no}")),
         ],
         free: false,
-        sure: Some(ask),
     }
 }
 
-/// The line that asks for `ask`.
-pub(crate) fn line(ask: &Ask) -> String {
-    match ask {
-        Ask::Select { name, .. } => format!("/model {name}"),
-        Ask::Effort { level, .. } => format!("/effort {}", level.as_deref().unwrap_or(DEFAULT)),
-        _ => String::new(),
+/// The line that asks for that.
+pub(crate) fn change_line(to: &Change) -> String {
+    match to {
+        Change::Model { name } => line(Id::Model, name),
+        Change::Effort { level: to } => line(Id::Effort, level(to.as_deref())),
     }
 }
 
@@ -369,7 +368,7 @@ pub(crate) fn values(id: Id, core: &Core) -> Vec<(&str, &str)> {
             let all = own
                 .into_iter()
                 .chain(model.efforts.iter().map(String::as_str));
-            let now = model.effort.as_deref().unwrap_or(DEFAULT);
+            let now = effort(model);
             all.map(|level| (level, if level == now { "now" } else { "" }))
                 .collect()
         }

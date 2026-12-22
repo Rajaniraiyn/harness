@@ -7,10 +7,10 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
-use proto::{Ask, Event, Link, Tell, Usage};
+use proto::{Ask, Change, Event, Link, Tell, Usage};
 
 use crate::Shared;
-use crate::chat::{Chat, Kept};
+use crate::chat::{Chat, Idle, Kept};
 use crate::log::Log;
 
 /// Requests taken from one viewer, and events from the turn, before the
@@ -39,7 +39,7 @@ pub(crate) struct Session {
     log: Log,
     viewers: Vec<Viewer>,
     next_viewer: u64,
-    /// Until it is worth to [compact](Chat::compacts_at) what is idle.
+    /// Until something is to be done about [being idle](Chat::idle).
     nap: Option<rt::Sleep>,
     /// The last viewer wants no more of it.
     quit: Option<Link>,
@@ -201,13 +201,9 @@ impl Session {
                     self.viewers[i].link.send(&Tell::Answer { error });
                 }
             }
-            Ask::Select { name, sure } => {
-                let kept = self.chat.select(&name, sure).err();
-                self.model_changed(i, kept, Ask::Select { name, sure: true });
-            }
-            Ask::Effort { level, sure } => {
-                let kept = self.chat.set_effort(level.clone(), sure).err();
-                self.model_changed(i, kept, Ask::Effort { level, sure: true });
+            Ask::Change { to, sure } => {
+                let kept = self.chat.change(&to, sure).err();
+                self.changed(i, to, kept);
             }
             Ask::Discover => {
                 self.viewers[i].wants_offers = true;
@@ -277,8 +273,8 @@ impl Session {
     }
 
     /// Everybody hears of the model, then viewer `i` that this was its doing;
-    /// or it alone hears why not, and what to `ask` instead.
-    fn model_changed(&mut self, i: usize, kept: Option<Kept>, ask: Ask) {
+    /// or it alone hears why not.
+    fn changed(&mut self, i: usize, to: Change, kept: Option<Kept>) {
         let tell = match kept {
             None => {
                 let model = self.chat.model();
@@ -288,7 +284,7 @@ impl Session {
             Some(Kept::None) => Tell::Answer {
                 error: Some(self.chat.no_model()),
             },
-            Some(Kept::Cached(cached, cost)) => Tell::Sure { ask, cached, cost },
+            Some(Kept::Cached(cached, cost)) => Tell::Sure { to, cached, cost },
         };
         self.viewers[i].link.send(&tell);
     }
@@ -302,8 +298,10 @@ impl Session {
 
     /// Nothing is under way. Whether that is to change.
     fn doze(&mut self, cx: &mut Context<'_>) -> bool {
-        let watched = !self.viewers.is_empty();
-        let Some(at) = self.chat.compacts_at().filter(|_| watched) else {
+        // (A turn goes on without anybody.)
+        let watched = !self.viewers.is_empty() || self.chat.is_busy();
+        self.chat.poll_warm(cx);
+        let Some((at, what)) = self.chat.idle().filter(|_| watched) else {
             self.nap = None;
             return false;
         };
@@ -311,7 +309,17 @@ impl Session {
         if nap.deadline() != at {
             nap.reset(at);
         }
-        Pin::new(nap).poll(cx).is_ready() && self.compact(None, true).is_ok()
+        if Pin::new(nap).poll(cx).is_pending() {
+            return false;
+        }
+        match what {
+            // (To be polled at once.)
+            Idle::Warm => self.chat.warm(),
+            Idle::Compact => {
+                let _ = self.compact(None, true);
+            }
+        }
+        true
     }
 
     /// The models are known: tell who asked.
@@ -343,6 +351,7 @@ impl Session {
             match self.chat.poll_event(cx) {
                 Poll::Ready(Some(event)) => self.tell(event),
                 Poll::Ready(None) => self.heard(self.chat.waiting()),
+                Poll::Pending if self.doze(cx) => {}
                 Poll::Pending => return false,
             }
         }
@@ -380,7 +389,9 @@ impl Session {
 
     /// The log goes on.
     fn tell(&mut self, event: Event) {
-        self.send_line(&proto::event_line(&event));
+        if !self.viewers.is_empty() {
+            self.send_line(&proto::event_line(&event));
+        }
         self.log.push(event);
     }
 

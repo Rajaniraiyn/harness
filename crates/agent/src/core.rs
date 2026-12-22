@@ -362,22 +362,40 @@ impl Agent {
             self.log.push(Message::User(said));
         }
         let provider = &self.model.provider;
-        let request = provider.request(&Prompt {
-            model: &self.model.id,
-            system: &self.config.system,
-            tools: &self.config.tools,
-            messages: &self.log[self.start..],
-            max_output: self
-                .model
-                .max_output
-                .map_or(Prompt::MAX_OUTPUT, |n| n.min(Prompt::MAX_OUTPUT)),
-            effort: self.model.effort.as_deref(),
-        });
+        let request = provider.request(&self.asking(self.context()));
         self.state = State::Calling {
             stream: provider.stream(),
             retries,
         };
         Step::Send(request)
+    }
+
+    /// What to ask the model about `messages`.
+    fn asking<'a>(&'a self, messages: &'a [Message]) -> Prompt<'a> {
+        let most = self.model.max_output;
+        Prompt {
+            system: &self.config.system,
+            tools: &self.config.tools,
+            max_output: most.map_or(Prompt::MAX_OUTPUT, |n| n.min(Prompt::MAX_OUTPUT)),
+            effort: self.model.effort.as_deref(),
+            ..Prompt::new(&self.model.id, messages)
+        }
+    }
+
+    /// The last request again, to no other end than that the provider keeps
+    /// it in its cache: nothing comes of it here. `None`: there was none, or
+    /// the provider does not offer this.
+    pub fn warm(&self) -> Option<Request> {
+        let provider = &self.model.provider;
+        let [messages @ .., Message::Assistant(_)] = self.context() else {
+            return None;
+        };
+        (provider.warms && provider.protocol.warms(&self.model.id)).then(|| {
+            provider.request(&Prompt {
+                warm: true,
+                ..self.asking(messages)
+            })
+        })
     }
 
     /// A complete reply: run its tools, or hand the word back.

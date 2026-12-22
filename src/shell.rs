@@ -325,15 +325,19 @@ impl Job {
 
     /// `fresh` as text; a character it ends in the middle of waits for the
     /// rest.
-    fn text(&mut self, fresh: &[u8]) -> String {
-        self.partial.extend_from_slice(fresh);
-        let whole = match str::from_utf8(&self.partial) {
-            Err(e) if e.error_len().is_none() => e.valid_up_to(),
-            _ => self.partial.len(),
-        };
-        let text = String::from_utf8_lossy(&self.partial[..whole]).into_owned();
-        self.partial.drain(..whole);
-        text
+    fn text(&mut self, fresh: Vec<u8>) -> String {
+        let mut text = std::mem::take(&mut self.partial);
+        if text.is_empty() {
+            text = fresh;
+        } else {
+            text.extend(fresh);
+        }
+        if let Err(e) = str::from_utf8(&text)
+            && e.error_len().is_none()
+        {
+            self.partial = text.split_off(e.valid_up_to());
+        }
+        String::from_utf8_lossy_owned(text)
     }
 
     /// How it ended, as the model reads it; and a line for the user if it
@@ -378,7 +382,7 @@ impl Running for Job {
             shared.room.notify_all();
             // More may have come by now, and nobody would say so.
             cx.waker().wake_by_ref();
-            let text = self.text(&fresh);
+            let text = self.text(fresh);
             return if text.is_empty() {
                 Poll::Pending
             } else {

@@ -46,14 +46,20 @@ pub trait Protocol: fmt::Debug + Sync {
         Duration::ZERO
     }
 
+    /// Whether that server takes a [`Prompt::warm`] for `model`.
+    fn warms(&self, _model: &str) -> bool {
+        false
+    }
+
+    /// The type of the streamed event, and its member, that says what a
+    /// whole reply does.
+    fn whole(&self) -> (&'static str, &'static str) {
+        ("", "")
+    }
+
     /// What its models cost there, as far as that is known.
     fn prices(&self) -> &'static [Price] {
         &[]
-    }
-
-    /// The model to use when the user names none; `None`: they must choose.
-    fn default_model(&self) -> Option<&'static str> {
-        None
     }
 
     /// How hard `model` can be asked to think, least first, as far as its
@@ -89,8 +95,11 @@ pub struct Provider {
     /// protocol tells the two apart.
     pub bearer: bool,
     /// How long it keeps a prompt in its cache after a request that began
-    /// with it, if known (no reply says).
+    /// with it, if known. (What a [reply](Usage::keeps) says comes first.)
     pub keeps: Option<Duration>,
+    /// It takes prompts that are only to be kept there ([`Prompt::warm`]),
+    /// if the model does.
+    pub warms: bool,
 }
 
 impl fmt::Debug for Provider {
@@ -141,6 +150,9 @@ pub struct Prompt<'a> {
     /// How hard to think (`low`, `medium`, `high`, …); the model's default
     /// if `None`.
     pub effort: Option<&'a str>,
+    /// Generate nothing: the prompt is only to be, or to stay, in the
+    /// server's cache. The response is for [`Provider::warmed`].
+    pub warm: bool,
 }
 
 impl<'a> Prompt<'a> {
@@ -156,6 +168,7 @@ impl<'a> Prompt<'a> {
             messages,
             max_output: Self::MAX_OUTPUT,
             effort: None,
+            warm: false,
         }
     }
 }
@@ -280,10 +293,12 @@ impl Provider {
             url.push_str("https://");
         }
         url.push_str(base);
+        let first_party = url == protocol.home();
         Self {
             protocol,
             name: protocol.name().to_owned(),
-            keeps: (url == protocol.home()).then(|| protocol.keeps()),
+            keeps: first_party.then(|| protocol.keeps()),
+            warms: first_party,
             base: url,
             key: key.to_owned(),
             bearer: false,
@@ -300,31 +315,27 @@ impl Provider {
         Self::new(&OpenAi, OpenAi::BASE, key)
     }
 
-    /// Whether `model` sounds like one of its own.
+    /// Whether `model` sounds like one of its own. (Another vendor who only
+    /// speaks the protocol goes by another name.)
     pub fn serves(&self, model: &str) -> bool {
-        self.is_namesake() && self.protocol.serves(model)
-    }
-
-    /// The model to use when the user names none; `None`: they must choose.
-    pub fn default_model(&self) -> Option<&'static str> {
-        self.protocol.default_model().filter(|_| self.is_namesake())
+        self.name == self.protocol.name() && self.protocol.serves(model)
     }
 
     /// What it costs to read a prompt of so many tokens that is in no cache,
     /// in billionths of a dollar, if known.
     pub fn reading(&self, model: &str, tokens: u64) -> Option<u64> {
-        let price = price::find(price::at(self.protocol, &self.base), model)?;
-        Some(price.of(Usage {
+        let usage = Usage {
             input: tokens,
             written: tokens,
             ..Usage::default()
-        }))
+        };
+        price::cost(self.protocol, &self.base, model, usage)
     }
 
-    /// The protocol's inventor, or a server in its place; not another vendor
-    /// who only speaks it.
-    fn is_namesake(&self) -> bool {
-        self.name == self.protocol.name()
+    /// Whether it is the server of the protocol's inventor: it knows more
+    /// than the others, and refuses more.
+    pub(crate) fn is_first_party(&self) -> bool {
+        self.base == self.protocol.home()
     }
 
     /// The request that continues a conversation; its response goes to a
@@ -337,6 +348,19 @@ impl Provider {
     /// A decoder for one response body.
     pub fn stream(&self) -> Stream {
         Stream::new(self.protocol, &self.base)
+    }
+
+    /// What keeping a prompt warm took, by the response's body.
+    ///
+    /// # Errors
+    /// It did not work.
+    pub fn warmed(&self, body: &[u8]) -> Result<Usage, Error> {
+        let body = core::str::from_utf8(body).map_err(|_| Error::protocol("not UTF-8"))?;
+        let (event, member) = self.protocol.whole();
+        let mut stream = self.stream();
+        let event = alloc::format!(r#"{{"type":"{event}","{member}":{body}}}"#);
+        stream.event(&event, &mut |_| {})?;
+        Ok(stream.into_reply().usage)
     }
 
     /// The request for a page of the models on offer, the first one or the

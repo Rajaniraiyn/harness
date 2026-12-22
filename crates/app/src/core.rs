@@ -40,6 +40,8 @@ pub(crate) struct Core {
     /// The first of them is on the screen already.
     shown: bool,
     warm: bool,
+    /// It owes an answer to a [`request`](Self::request).
+    waiting: bool,
 }
 
 /// The model and its effort, or that there is none.
@@ -69,6 +71,7 @@ impl Core {
             unheard: VecDeque::new(),
             shown: false,
             warm: false,
+            waiting: false,
         };
         loop {
             match core.next().await? {
@@ -105,6 +108,17 @@ impl Core {
     /// Take in what the hub said; what is left of it to show. (The model and
     /// the offers are here now, and no longer in it.)
     pub(crate) fn heard(&mut self, mut tell: Tell) -> Option<Tell> {
+        let answers = matches!(
+            tell,
+            Tell::Answer { .. }
+                | Tell::Sure { .. }
+                | Tell::Usage { .. }
+                | Tell::Opened { .. }
+                | Tell::Event {
+                    event: Event::Cleared | Event::Compacting { .. }
+                }
+        );
+        self.waiting &= !answers;
         match &mut tell {
             Tell::Opened {
                 viewer,
@@ -180,6 +194,17 @@ impl Core {
 
     pub(crate) fn ask(&mut self, ask: &Ask) {
         self.link.send(ask);
+    }
+
+    /// Ask what is to be answered before anything else happens.
+    pub(crate) fn request(&mut self, ask: &Ask) {
+        self.waiting = true;
+        self.ask(ask);
+    }
+
+    /// Whether it was not yet.
+    pub(crate) fn is_waiting(&self) -> bool {
+        self.waiting
     }
 
     /// Those of our messages that wait for the model without being on the
@@ -287,6 +312,7 @@ mod tests {
             unheard: VecDeque::new(),
             shown: false,
             warm: false,
+            waiting: false,
         };
         core.say("hi", true);
         core.cancel();

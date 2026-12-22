@@ -11,8 +11,11 @@ use llm::{Call, Error, Request, ToolResult};
 pub(crate) struct World {
     pub(crate) client: net::Client,
     pub(crate) tools: Vec<Box<dyn Tool>>,
-    /// When the last request went out.
+    /// When the last request went out that the provider still has in its
+    /// cache.
     pub(crate) sent: Option<rt::Instant>,
+    /// When the last one of a turn did.
+    pub(crate) asked: Option<rt::Instant>,
 }
 
 impl World {
@@ -41,7 +44,8 @@ impl Host for World {
     type Sleep = rt::Sleep;
 
     fn send(&mut self, request: Request) -> Self::Sending {
-        self.sent = Some(rt::now());
+        self.asked = Some(rt::now());
+        self.sent = self.asked;
         let client = self.client.clone();
         Box::pin(async move {
             let response = send(&client, request).await?;

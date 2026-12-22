@@ -2,6 +2,7 @@ use alloc::borrow::{Cow, ToOwned as _};
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::time::Duration;
 
 use crate::Provider;
 
@@ -242,6 +243,8 @@ pub struct Usage {
     pub cached: u64,
     /// Of those, written to it.
     pub written: u64,
+    /// How long it keeps those, if it says.
+    pub keeps: Option<Duration>,
     /// Output tokens.
     pub output: u64,
     /// At the vendor's list price, in billionths of a dollar; `None` if that

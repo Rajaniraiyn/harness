@@ -298,7 +298,10 @@ pub(crate) fn tokens(u: Usage) -> String {
         n => format!(" ({} cached)", count(n)),
     };
     let (input, output) = (count(u.input), count(u.output));
-    format!("{input} in{cached} \u{b7} {output} out{}", dollars(u))
+    format!(
+        "{input} in{cached} \u{b7} {output} out{}",
+        dollars(u.cost, u.more)
+    )
 }
 
 /// What `/usage` says.
@@ -317,25 +320,22 @@ pub(crate) fn compacted(from: u64, to: u64) -> String {
 
 /// What reading the conversation again takes.
 pub(crate) fn again(cached: u64, cost: Option<u64>) -> String {
-    let cost = dollars(Usage {
-        cost: cost.unwrap_or(0),
-        ..Usage::default()
-    });
+    let cost = dollars(cost.unwrap_or(0), false);
     format!("reads {} tokens again{cost}", count(cached))
 }
 
 /// ` \u{b7} $0.012`; with a `+` if that is not all, nothing if unknown.
-fn dollars(u: Usage) -> String {
-    let more = if u.more { "+" } else { "" };
+fn dollars(cost: u64, more: bool) -> String {
+    let more = if more { "+" } else { "" };
     // Two digits that count, at least cents.
-    let digits: u32 = match u.cost {
+    let digits: u32 = match cost {
         0 => return String::new(),
         1_000_000_000.. => 2,
         10_000_000.. => 3,
         _ => 4,
     };
     let unit = 10_u64.pow(9 - digits);
-    let n = u.cost.saturating_add(unit / 2) / unit;
+    let n = cost.saturating_add(unit / 2) / unit;
     if n == 0 {
         return " \u{b7} <$0.0001".to_owned();
     }

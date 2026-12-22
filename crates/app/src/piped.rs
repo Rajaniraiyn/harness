@@ -5,7 +5,7 @@ use std::io;
 
 use os::{TermEvent, Terminal};
 use paint::Span;
-use proto::{Event, Tell};
+use proto::{Ask, Event, Tell};
 
 use crate::Caps;
 use crate::command::{self, Id, Then};
@@ -124,8 +124,8 @@ async fn line(term: &mut dyn Terminal, core: &mut Core, line: &str) -> io::Resul
                     print(&[Span::plain("model: "), Span::plain(&model)]);
                 }
                 // Nobody is there to ask.
-                Tell::Sure { ask, .. } => {
-                    core.ask(&ask);
+                Tell::Sure { to, .. } => {
+                    core.request(&Ask::Change { to, sure: true });
                     continue;
                 }
                 Tell::Event {

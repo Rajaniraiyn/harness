@@ -291,7 +291,7 @@ async fn greet(shared: Arc<Shared>, mut link: Link) {
             return;
         }
     };
-    let chat = chat::Chat::new(&setup.config, shared.client.clone(), setup.tools);
+    let chat = chat::Chat::new(setup.config, shared.client.clone(), setup.tools);
     let id = shared.update(|s| {
         s.greeting -= 1;
         s.next += 1;

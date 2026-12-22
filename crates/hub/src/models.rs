@@ -56,7 +56,12 @@ impl Models {
     ) -> Option<(Arc<Provider>, llm::Model)> {
         let current = current.and_then(|at| self.providers.iter().position(|p| Arc::ptr_eq(p, at)));
         let offers = self.offers.iter();
-        let known = offers.filter(|o| o.model.id == name || self.full(o) == name);
+        let known = offers.filter(|o| {
+            o.model.id == name
+                || name.split_once('/').is_some_and(|(provider, id)| {
+                    provider == self.providers[o.provider].name && id == o.model.id
+                })
+        });
         // Several may offer it: the current one first.
         if let Some(o) = known.min_by_key(|o| (Some(o.provider) != current, o.provider)) {
             return Some((Arc::clone(&self.providers[o.provider]), o.model.clone()));

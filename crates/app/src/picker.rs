@@ -1,20 +1,19 @@
 //! A question in place of the input line: a list to choose from, narrowed
 //! by typing.
 //!
-//! A picker is data. Each choice inserts an argument of the command the
-//! question completes, so a new one needs a list and nothing else. The input
+//! A picker is data. Most ask for the argument of a command, so a
+//! new one needs a list and nothing else. The input
 //! line, with whatever was typed there, comes back when it closes.
 
 use edit::{Action, Editor, Outcome, Rows, Suggestion};
-use proto::Ask;
+use proto::Change;
 
-use crate::command::{COMPACT, Id, YES, name};
+use crate::command::Id;
 
 /// What to ask.
 #[derive(Clone, Debug)]
 pub(crate) struct Question {
-    /// The command it completes.
-    pub(crate) id: Id,
+    pub(crate) about: About,
     pub(crate) prompt: &'static str,
     /// Shown while nothing is typed.
     pub(crate) hint: &'static str,
@@ -23,15 +22,15 @@ pub(crate) struct Question {
     pub(crate) now: usize,
     /// Text that matches nothing is an answer too.
     pub(crate) free: bool,
-    /// It is whether to ask this, not what to complete a command with.
-    pub(crate) sure: Option<Ask>,
 }
 
-impl Question {
-    /// What to complete command `id` with.
-    pub(crate) fn is_for(&self, id: Id) -> bool {
-        self.id == id && self.sure.is_none()
-    }
+/// What the answer is for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum About {
+    /// It is the argument of this command.
+    Command(Id),
+    /// Whether to do this.
+    Sure(Change),
 }
 
 /// What a key did.
@@ -44,11 +43,8 @@ pub(crate) enum Picked {
     Changed,
     /// Asked and not answered.
     Closed,
-    /// Run this line.
-    Run(String),
-    /// Ask this; or compact first, and run its line then.
-    Ask(Ask),
-    CompactFirst(Ask),
+    /// The answer: what a choice inserts, or other text.
+    Chosen(String),
 }
 
 #[derive(Debug)]
@@ -101,18 +97,6 @@ impl Picker {
         self.editor.set_suggestions(key, 0, hits);
     }
 
-    /// The command, with this argument.
-    fn run(&self, argument: &str) -> Picked {
-        if let Some(ask) = &self.question.sure {
-            return match argument {
-                YES => Picked::Ask(ask.clone()),
-                COMPACT => Picked::CompactFirst(ask.clone()),
-                _ => Picked::Closed,
-            };
-        }
-        Picked::Run(format!("/{} {argument}", name(self.question.id)))
-    }
-
     /// Do `action`.
     pub(crate) fn apply(&mut self, action: Action, rows: &mut dyn Rows) -> Picked {
         let action = match action {
@@ -124,10 +108,10 @@ impl Picker {
         };
         match self.editor.apply_with(action, rows) {
             Outcome::Nothing => Picked::No,
-            Outcome::Completed(s) => self.run(&s.insert),
+            Outcome::Completed(s) => Picked::Chosen(s.insert),
             // Nothing on the list.
             Outcome::Submit(text) if self.question.free && !text.trim().is_empty() => {
-                self.run(text.trim())
+                Picked::Chosen(text.trim().to_owned())
             }
             Outcome::Bell | Outcome::Submit(_) => Picked::Bell,
             _ => {
@@ -160,7 +144,7 @@ mod tests {
     fn picker(free: bool) -> Picker {
         let choice = |label: &str, detail: &str| Suggestion::labelled(label, label).detail(detail);
         Picker::new(Question {
-            id: Id::Model,
+            about: About::Command(Id::Model),
             prompt: "model: ",
             hint: "",
             choices: vec![
@@ -170,7 +154,6 @@ mod tests {
             ],
             now: 1,
             free,
-            sure: None,
         })
     }
 
@@ -187,18 +170,15 @@ mod tests {
         text.chars().map(Action::Insert)
     }
 
-    fn run(line: &str) -> Picked {
-        Picked::Run(line.into())
+    fn chosen(answer: &str) -> Picked {
+        Picked::Chosen(answer.into())
     }
 
     #[test]
     fn enter_takes_the_choice_under_the_cursor() {
-        assert_eq!(
-            keys(&mut picker(false), [Action::Accept]),
-            run("/model a/two")
-        );
+        assert_eq!(keys(&mut picker(false), [Action::Accept]), chosen("a/two"));
         let down = [Action::MoveDown, Action::Accept];
-        assert_eq!(keys(&mut picker(false), down), run("/model b/three"));
+        assert_eq!(keys(&mut picker(false), down), chosen("b/three"));
         for close in [Action::Dismiss, Action::Interrupt, Action::Eof] {
             assert_eq!(keys(&mut picker(false), [close]), Picked::Closed);
         }
@@ -209,7 +189,7 @@ mod tests {
         let mut p = picker(false);
         keys(&mut p, typed("THI"));
         assert_eq!(p.editor.menu().map(|m| m.items().len()), Some(1));
-        assert_eq!(keys(&mut p, [Action::Accept]), run("/model b/three"));
+        assert_eq!(keys(&mut p, [Action::Accept]), chosen("b/three"));
         let mut p = picker(false);
         // Back to nothing typed: all of them again.
         keys(&mut p, typed("x").chain([Action::DeleteLeft]));
@@ -221,7 +201,7 @@ mod tests {
         let other = || typed("c/four").chain([Action::Accept]);
         assert_eq!(keys(&mut picker(false), other()), Picked::Bell);
         let mut p = picker(true);
-        assert_eq!(keys(&mut p, other()), run("/model c/four"));
+        assert_eq!(keys(&mut p, other()), chosen("c/four"));
     }
 
     #[test]
@@ -234,6 +214,6 @@ mod tests {
         keys(&mut p, typed("one"));
         assert!(p.editor.menu().is_none());
         p.ask(question);
-        assert_eq!(keys(&mut p, [Action::Accept]), run("/model a/one"));
+        assert_eq!(keys(&mut p, [Action::Accept]), chosen("a/one"));
     }
 }

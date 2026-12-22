@@ -19,13 +19,13 @@ use std::task::{Context, Poll};
 use edit::{Action, Editor, Outcome, Rows};
 use os::{Modes, TermEvent, Terminal};
 use paint::{Painter, Span, Style};
-use proto::{Ask, Event, Info, Tell, Usage};
+use proto::{Ask, Change, Event, Info, Tell, Usage};
 
 use crate::Caps;
-use crate::command::{self, Command, Exit, Id, Then};
+use crate::command::{self, COMPACT, Command, Exit, Id, Then, YES};
 use crate::core::{Core, title};
 use crate::mention::Mentions;
-use crate::picker::{Picked, Picker, Question};
+use crate::picker::{About, Picked, Picker, Question};
 use crate::save::Saver;
 use crate::transcript::{DIM, ERROR, Transcript, tokens};
 
@@ -116,8 +116,6 @@ struct Session {
     /// Lines that wait for the turn to end: commands, and what comes after
     /// them.
     queue: VecDeque<String>,
-    /// The hub owes an answer to a command.
-    waiting: bool,
     /// It is over, and this is how.
     quit: Option<Exit>,
 }
@@ -199,7 +197,6 @@ impl Session {
             size,
             transcript: Transcript::default(),
             queue: VecDeque::new(),
-            waiting: false,
             quit: None,
         })
     }
@@ -510,7 +507,9 @@ impl Session {
 
     /// What `id` is about changed: so does the list to choose from.
     fn refresh_picker(&mut self, id: Id, sessions: Option<&[Info]>) {
-        if let Some(picker) = self.picker.as_mut().filter(|p| p.question.is_for(id)) {
+        if let Some(picker) = &mut self.picker
+            && picker.question.about == About::Command(id)
+        {
             picker.ask(command::question(id, &self.core, sessions));
             self.dirty = true;
         }
@@ -543,22 +542,28 @@ impl Session {
                 self.close_picker();
                 self.next_line();
             }
-            Picked::Run(line) => {
+            Picked::Chosen(answer) => {
+                let about = picker.question.about.clone();
                 self.close_picker();
-                self.run_line(&line);
-            }
-            Picked::Ask(ask) => {
-                self.close_picker();
-                self.core.ask(&ask);
-                self.waiting = true;
-            }
-            Picked::CompactFirst(ask) => {
-                self.close_picker();
-                self.queue.push_front(command::line(&ask));
-                self.run_line("/compact");
+                match about {
+                    About::Command(id) => self.run_line(&command::line(id, &answer)),
+                    About::Sure(to) => self.change(to, &answer),
+                }
             }
         }
         Ok(())
+    }
+
+    /// Do that, or first sum the conversation up; or not.
+    fn change(&mut self, to: Change, answer: &str) {
+        match answer {
+            YES => self.core.request(&Ask::Change { to, sure: true }),
+            COMPACT => {
+                self.queue.push_front(command::change_line(&to));
+                self.run_line("/compact");
+            }
+            _ => self.next_line(),
+        }
     }
 
     fn suspend(&mut self) -> io::Result<()> {
@@ -628,7 +633,7 @@ impl Session {
         match then {
             Then::Failed(why) => return self.failed(&why),
             // The command is not done until the answer is here.
-            Then::Wait => return self.waiting = true,
+            Then::Wait => return,
             Then::Pick(id) => self.open_picker(id),
             Then::Keys => self.say(KEYS, DIM),
             Then::Exit(how) => self.quit(how),
@@ -644,7 +649,7 @@ impl Session {
 
     /// What was submitted has to wait.
     fn is_busy(&self) -> bool {
-        self.core.is_busy() || self.waiting
+        self.core.is_busy() || self.core.is_waiting()
     }
 
     fn echo_user(&mut self, msg: &str) {
@@ -676,7 +681,6 @@ impl Session {
             }
             Tell::Sessions { sessions } => self.refresh_picker(Id::Resume, Some(&sessions)),
             Tell::Answer { error } => {
-                self.waiting = false;
                 if let Some(why) = error {
                     self.failed(&why);
                 } else {
@@ -685,13 +689,11 @@ impl Session {
                 }
                 self.next_line();
             }
-            Tell::Sure { ask, cached, cost } => {
-                self.waiting = false;
-                self.ask_user(command::sure(ask, cached, cost, &self.core));
+            Tell::Sure { to, cached, cost } => {
+                self.ask_user(command::sure(to, cached, cost, &self.core));
                 self.painter.command_done(Some(0));
             }
             Tell::Usage { context, usage } => {
-                self.waiting = false;
                 self.say(&crate::transcript::usage(context, usage), DIM);
                 self.painter.command_done(Some(0));
                 self.next_line();
@@ -703,7 +705,6 @@ impl Session {
             // Another session: its model follows, then all that was said.
             Tell::Opened { .. } => {
                 self.transcript = Transcript::default();
-                self.waiting = false;
                 self.painter.command_done(Some(0));
             }
         }
@@ -728,7 +729,6 @@ impl Session {
                 self.end_turn(CANCELLED, usage);
             }
             Event::Cleared => {
-                self.waiting = false;
                 self.transcript = Transcript::default();
                 self.clear_screen();
                 self.painter.command_done(Some(0));
@@ -736,7 +736,6 @@ impl Session {
             }
             event => {
                 if matches!(event, Event::Compacting { .. }) {
-                    self.waiting = false;
                     self.transcript = Transcript::default();
                 }
                 let ended = match &event {
@@ -777,7 +776,7 @@ impl Session {
     /// Queued lines, in order, until one has to wait (or exits). Messages
     /// do not wait for the turn to end: the model hears them in the middle.
     fn next_line(&mut self) {
-        while !self.waiting
+        while !self.core.is_waiting()
             && self.quit.is_none()
             && self.picker.is_none()
             && let Some(next) = self.queue.pop_front()

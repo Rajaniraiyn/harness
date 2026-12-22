@@ -4,6 +4,7 @@
 use bolero::TypeGenerator;
 use json::{Decode, Raw, Writer};
 use std::collections::BTreeSet;
+use std::time::Duration;
 
 use crate::message::{Block, Image, Message, Part, Reply, Stop, Tool, ToolResult, Usage};
 use crate::provider::{Error, Prompt, Provider};
@@ -542,9 +543,8 @@ fn prop_lossless(pieces: &[Piece], cuts: &[u8]) {
         let usage = Usage {
             input: 7,
             cached: 4,
-            written: 0,
             output: 9,
-            cost: None,
+            ..Usage::default()
         };
         assert_eq!(got.reply.usage, usage);
         assert_eq!((&*got.reply.id, &*got.reply.model), ("m1", "c"));
@@ -659,6 +659,74 @@ mod tests {
         assert_eq!(got.reply.stop, Stop::Refused("cyber".into()));
     }
 
+    /// A prompt to be kept warm differs in nothing the cache goes by.
+    #[test]
+    fn warm() {
+        let log = [Message::user("hi")];
+        for (provider, model, keep, says) in [
+            (
+                Provider::anthropic("k"),
+                "claude-opus-5-6",
+                r#""max_tokens":0,"stream":false,"#,
+                r#"{"id":"m","model":"c","content":[],"stop_reason":"max_tokens","usage":{"input_tokens":2,"cache_read_input_tokens":90,"cache_creation_input_tokens":8,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":8},"output_tokens":0}}"#,
+            ),
+            (
+                Provider::openai("k"),
+                "gpt-6.3-astra",
+                r#""prompt_cache_options":{"prewarm":true},"#,
+                r#"{"id":"r","model":"c","output":[],"usage":{"input_tokens":100,"input_tokens_details":{"cached_tokens":90,"cache_write_tokens":8,"cache_write_tokens_details":{"ttl_12h_tokens":8}},"output_tokens":0}}"#,
+            ),
+        ] {
+            assert!(provider.warms && provider.protocol.warms(model));
+            let body = |warm| {
+                let prompt = Prompt {
+                    warm,
+                    ..Prompt::new(model, &log)
+                };
+                provider.request(&prompt).body.unwrap()
+            };
+            let (cold, warm) = (body(false), body(true));
+            assert!(warm.contains(keep), "{warm}");
+            let end = |s: &str| s[s.rfind("[{").unwrap()..].to_owned();
+            assert_eq!(end(&cold), end(&warm));
+            let usage = provider.warmed(says.as_bytes()).unwrap();
+            assert_eq!((usage.input, usage.cached, usage.written), (100, 90, 8));
+            let hours = if provider.name == "openai" { 12 } else { 1 };
+            assert_eq!(usage.keeps, Some(Duration::from_hours(hours)));
+            assert!(provider.warmed(b"[]").is_err() && provider.warmed(b"\xff").is_err());
+        }
+        let known = |model| crate::Protocol::warms(&crate::OpenAi, model);
+        assert!(known("gpt-5.6") && known("gpt-6") && known("gpt-5.10-mini"));
+        assert!(!known("gpt-5.5") && !known("gpt-5") && !known("o3") && !known("gpt-oss"));
+    }
+
+    /// All requests of a conversation go where its cache is; Claude behind a
+    /// gateway has one only if asked to.
+    #[test]
+    fn cache_key() {
+        let o = Provider::new(&crate::OpenAi, "https://gate.test/v1", "k");
+        let body = |system, model, log: &[Message]| {
+            let prompt = Prompt {
+                system,
+                ..Prompt::new(model, log)
+            };
+            o.request(&prompt).body.unwrap()
+        };
+        let key = |body: &str| {
+            let (_, rest) = body.split_once(r#""prompt_cache_key":""#).unwrap();
+            rest[..16].to_owned()
+        };
+        let one = [Message::user("hi")];
+        let more = [Message::user("hi"), Message::user("so")];
+        let first = body("S", "x", &one);
+        assert_eq!(key(&first), key(&body("S", "x", &more)));
+        assert_ne!(key(&first), key(&body("S", "x", &more[1..])));
+        assert_ne!(key(&first), key(&body("T", "x", &one)));
+        assert!(!first.contains("cache_control"));
+        let claude = body("S", "anthropic/claude-opus-5.6", &one);
+        assert!(claude.contains(r#""cache_control":{"type":"ephemeral"},"#));
+    }
+
     /// Requests in full, once each: what a server sees.
     #[test]
     #[expect(clippy::too_many_lines, reason = "one conversation, twice in full")]
@@ -768,7 +836,7 @@ mod tests {
             r.body.as_deref(),
             Some(concat!(
                 r#"{"model":"gpt-6.3-astra","stream":true,"store":false,"include":["reasoning.encrypted_content"],"#,
-                r#""reasoning":{"summary":"auto"},"instructions":"S","input":["#,
+                r#""reasoning":{"summary":"auto"},"instructions":"S","prompt_cache_key":"984ec619faa3a3b5","input":["#,
                 r#"{"type":"message","role":"user","content":"hi"},{"type":"message","role":"assistant","content":"ok"},"#,
                 r#"{"type":"function_call","call_id":"call_1_1","name":"sh","arguments":"{\"c\":1}"},"#,
                 r#"{"type":"function_call","call_id":"call_1_2","name":"sh","arguments":"{\"INVALID_JSON\":\"{\\\"c\\\":\"}"},"#,

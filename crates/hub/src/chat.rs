@@ -4,12 +4,13 @@
 use std::fmt;
 use std::sync::Arc;
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use agent::{Agent, Outcome, Tool, Turn};
 use llm::{Message, Part, Provider, Reply, Stop};
-use proto::{Event, Usage};
+use proto::{Change, Event, Usage};
 
-use crate::host::World;
+use crate::host::{World, failed, send};
 use crate::models::Models;
 
 /// Who answers, and how.
@@ -17,18 +18,46 @@ use crate::models::Models;
 pub struct Config {
     /// The servers to choose from; the first is preferred.
     pub providers: Vec<Arc<Provider>>,
-    /// The model to start with, `id` or `provider/id`; else the first
-    /// provider's default.
+    /// The model to start with, `id` or `provider/id`; else the user has to
+    /// choose one.
     pub model: Option<String>,
     /// Instructions ahead of the conversation.
     pub system: String,
     /// Tokens from which on an idle conversation is summed up before the
-    /// provider's cache forgets it; 0: never.
+    /// provider's cache forgets it; 0: never, and nothing else is asked of
+    /// the provider meanwhile.
     pub compact: u64,
 }
 
 /// The least a provider has in its cache of a conversation, in tokens.
 const LEAST: u64 = 512;
+
+/// The least worth to keep there while nobody says anything,
+const WORTH: u64 = 10_000;
+/// and for how long. (To read a prompt from the cache costs from a tenth to a
+/// fortieth of writing it anew; at Anthropic it takes six times.)
+const WARM: Duration = Duration::from_mins(30);
+
+/// The longest response to that worth reading.
+const MAX_WARMED: u64 = 1 << 20;
+
+/// What to do when nothing else happens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Idle {
+    /// Have the provider keep its cache.
+    Warm,
+    /// Sum the conversation up.
+    Compact,
+}
+
+/// A turn under way.
+struct Running {
+    turn: Turn<World>,
+    /// It sums the conversation up, so many tokens of it.
+    compacting: Option<u64>,
+}
+
+type Warming = os::BoxFuture<'static, Result<llm::Usage, llm::Error>>;
 
 /// Why the model stays what it is.
 #[derive(Clone, Copy, Debug)]
@@ -48,11 +77,13 @@ pub(crate) struct Chat {
     pub(crate) models: Models,
     /// `None` until a model is chosen.
     agent: Option<Agent>,
-    turn: Option<Turn<World>>,
+    turn: Option<Running>,
     /// Where the last turn begins in the log.
     begin: usize,
-    /// The turn sums the conversation up, so many tokens of it.
-    compacting: Option<u64>,
+    /// Since when a request to keep the cache is under way.
+    warming: Option<(rt::Instant, Warming)>,
+    /// What those took.
+    warmed: Usage,
     /// When the last turn ended.
     ended: Option<rt::Instant>,
     /// See [`Config::compact`].
@@ -63,36 +94,34 @@ impl fmt::Debug for Chat {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Chat")
             .field("agent", &self.agent)
-            .field("turn", &self.turn)
+            .field("busy", &self.is_busy())
             .finish_non_exhaustive()
     }
 }
 
 impl Chat {
-    pub(crate) fn new(config: &Config, client: net::Client, tools: Vec<Box<dyn Tool>>) -> Self {
+    pub(crate) fn new(config: Config, client: net::Client, tools: Vec<Box<dyn Tool>>) -> Self {
         let mut chat = Self {
             config: agent::Config {
-                system: config.system.clone(),
+                system: config.system,
                 tools: tools.iter().map(|t| t.spec().clone()).collect(),
             },
             world: World {
                 client,
                 tools,
                 sent: None,
+                asked: None,
             },
-            models: Models::new(config.providers.clone()),
+            models: Models::new(config.providers),
             agent: None,
             turn: None,
             begin: 0,
-            compacting: None,
+            warming: None,
+            warmed: Usage::default(),
             ended: None,
             compact: config.compact,
         };
-        let model = config.model.as_deref().or_else(|| {
-            let first = config.providers.first()?;
-            first.default_model()
-        });
-        if let Some(model) = model {
+        if let Some(model) = &config.model {
             // (Without a provider there is no model, and the user hears it.)
             let _ = chat.select(model, true);
         }
@@ -121,9 +150,22 @@ impl Chat {
         }
     }
 
-    /// Let `name` (`id` or `provider/id`) answer from the next request on.
-    /// It keeps the effort if it is known to take it.
-    pub(crate) fn select(&mut self, name: &str, sure: bool) -> Result<(), Kept> {
+    /// Do that from the next request on. If it makes a cache useless, only
+    /// when `sure`.
+    pub(crate) fn change(&mut self, to: &Change, sure: bool) -> Result<(), Kept> {
+        match to {
+            Change::Model { name } => self.select(name, sure),
+            Change::Effort { level } => {
+                let model = self.agent.as_ref().ok_or(Kept::None)?.model().clone();
+                let effort = level.clone();
+                self.set_model(agent::Model { effort, ..model }, sure)
+            }
+        }
+    }
+
+    /// Let `name` (`id` or `provider/id`) answer. It keeps the effort if it
+    /// is known to take it.
+    fn select(&mut self, name: &str, sure: bool) -> Result<(), Kept> {
         let current = self.agent.as_ref().map(Agent::model);
         let Some((provider, model)) = self.models.resolve(name, current.map(|m| &m.provider))
         else {
@@ -141,18 +183,10 @@ impl Chat {
             self.agent = Some(Agent::new(model, std::mem::take(&mut self.config)));
             return Ok(());
         }
-        self.change(model, sure)
+        self.set_model(model, sure)
     }
 
-    /// Let the model think this hard from the next request on (`None`: as
-    /// it likes).
-    pub(crate) fn set_effort(&mut self, effort: Option<String>, sure: bool) -> Result<(), Kept> {
-        let model = self.agent.as_ref().ok_or(Kept::None)?.model().clone();
-        self.change(agent::Model { effort, ..model }, sure)
-    }
-
-    /// Let `to` answer. If that makes a cache useless, only when `sure`.
-    fn change(&mut self, to: agent::Model, sure: bool) -> Result<(), Kept> {
+    fn set_model(&mut self, to: agent::Model, sure: bool) -> Result<(), Kept> {
         let cached = self.cached();
         let agent = self.agent.as_mut().ok_or(Kept::None)?;
         let now = agent.model();
@@ -163,6 +197,7 @@ impl Chat {
                 return Err(Kept::Cached(cached, to.provider.reading(&to.id, cached)));
             }
             self.world.sent = None;
+            self.warming = None;
         }
         agent.set_model(to);
         Ok(())
@@ -170,8 +205,18 @@ impl Chat {
 
     /// Until when the provider has what the last request said in its cache.
     fn expires(&self) -> Option<rt::Instant> {
-        let keeps = self.agent.as_ref()?.model().provider.keeps?;
-        Some(self.world.sent? + keeps)
+        Some(self.world.sent? + self.keeps()?)
+    }
+
+    /// How long it keeps that: as a reply said, else as is known.
+    fn keeps(&self) -> Option<Duration> {
+        let said = self.replies().rev().find_map(|r| r.usage.keeps);
+        said.or(self.agent.as_ref()?.model().provider.keeps)
+    }
+
+    /// The part of the log the model gets to see.
+    fn seen(&self) -> &[Message] {
+        self.agent.as_ref().map_or(&[], Agent::context)
     }
 
     /// How many tokens of the conversation the provider still has in its
@@ -189,8 +234,7 @@ impl Chat {
 
     /// The replies the model gets to see.
     fn replies(&self) -> impl DoubleEndedIterator<Item = &Reply> {
-        let seen = self.agent.as_ref().map_or(&[][..], Agent::context);
-        seen.iter().filter_map(|m| match m {
+        self.seen().iter().filter_map(|m| match m {
             Message::Assistant(reply) => Some(reply),
             _ => None,
         })
@@ -199,10 +243,9 @@ impl Chat {
     /// Input tokens of the last request that said: about how long the
     /// conversation is. Just summed up, it is guessed from the text.
     pub(crate) fn context(&self) -> u64 {
-        let known = self.replies().rev().map(|r| r.usage.input);
-        known.into_iter().find(|&n| n > 0).unwrap_or_else(|| {
-            let seen = self.agent.as_ref().map_or(&[][..], Agent::context);
-            let text = seen.iter().map(|m| match m {
+        let mut known = self.replies().rev().map(|r| r.usage.input);
+        known.find(|&n| n > 0).unwrap_or_else(|| {
+            let text = self.seen().iter().map(|m| match m {
                 Message::User(parts) => parts.iter().map(size).sum(),
                 _ => 0,
             });
@@ -218,23 +261,76 @@ impl Chat {
         let from = self.context();
         if let Some(agent) = &mut self.agent {
             self.begin = agent.log().len();
-            self.compacting = Some(from);
-            self.turn = Some(Turn::compact(agent, &mut self.world, focus));
+            self.warming = None;
+            self.turn = Some(Running {
+                turn: Turn::compact(agent, &mut self.world, focus),
+                compacting: Some(from),
+            });
         }
         Ok(())
     }
 
-    /// When to do that if nothing else happens: shortly before the
-    /// provider's cache forgets the conversation, as it is read cheaply
-    /// until then. `None`: that is not worth it.
-    pub(crate) fn compacts_at(&self) -> Option<rt::Instant> {
-        if self.compact == 0 || self.cached() == 0 || self.context() < self.compact {
+    /// What to do if nothing else happens, and when: shortly before the
+    /// provider's cache forgets the conversation, as it is read cheaply until
+    /// then. For a while it is kept there, for whoever comes back soon; then
+    /// a long one is summed up. `None`: that is not worth it.
+    pub(crate) fn idle(&self) -> Option<(rt::Instant, Idle)> {
+        if self.compact == 0 || self.warming.is_some() || self.cached() == 0 {
             return None;
         }
-        let ahead = self.agent.as_ref()?.model().provider.keeps? / 10;
+        // During a turn, only while tools run: the next request will come.
+        let busy = self.is_busy();
+        if busy && !matches!(self.seen().last(), Some(Message::Assistant(_))) {
+            return None;
+        }
+        let context = self.context();
+        let model = self.agent.as_ref()?.model();
+        let ahead = self.keeps()? / 10;
         let at = self.expires()? - ahead;
-        // Not under the eyes of who reads a reply that took long.
-        (at >= self.ended? + ahead).then_some(at)
+        let warms = model.provider.warms && model.provider.protocol.warms(&model.id);
+        if warms && context >= WORTH && at < self.world.asked? + WARM {
+            return Some((at, Idle::Warm));
+        }
+        // (Not under the eyes of who reads a reply that took long.)
+        let compacts = !busy && context >= self.compact && at >= self.ended? + ahead;
+        compacts.then_some((at, Idle::Compact))
+    }
+
+    /// Have the provider keep its cache.
+    pub(crate) fn warm(&mut self) {
+        let Some(agent) = &self.agent else {
+            return;
+        };
+        let (client, provider) = (self.world.client.clone(), &agent.model().provider);
+        let (Some(request), provider) = (agent.warm(), Arc::clone(provider)) else {
+            self.world.sent = None;
+            return;
+        };
+        let warming = async move {
+            let response = send(&client, request).await?;
+            let status = response.status;
+            let body = response.bytes_limited(MAX_WARMED).await.map_err(failed)?;
+            if !status.is_success() {
+                return Err(llm::Error::status(status.as_u16(), None, &body));
+            }
+            provider.warmed(&body)
+        };
+        self.warming = Some((rt::now(), Box::pin(warming)));
+    }
+
+    /// Whether it did, once that is known. (If not, it is left alone.)
+    pub(crate) fn poll_warm(&mut self, cx: &mut Context<'_>) {
+        if let Some((since, warming)) = &mut self.warming
+            && let Poll::Ready(done) = warming.as_mut().poll(cx)
+        {
+            // (The turn may have asked again.)
+            let asked = self.world.asked.filter(|asked| asked > since);
+            self.world.sent = asked.or(done.is_ok().then_some(*since));
+            self.warming = None;
+            if let Ok(usage) = done {
+                add(&mut self.warmed, usage);
+            }
+        }
     }
 
     /// Ask what models there are, unless that is known. Whether an answer is
@@ -246,7 +342,8 @@ impl Chat {
     /// Forget the conversation (and stop the turn).
     pub(crate) fn clear(&mut self) {
         self.turn = None;
-        self.compacting = None;
+        self.warming = None;
+        self.warmed = Usage::default();
         self.begin = 0;
         if let Some(agent) = &mut self.agent {
             agent.clear();
@@ -271,7 +368,11 @@ impl Chat {
         };
         self.begin = agent.log().len();
         let content = texts.map(Part::from).collect();
-        self.turn = Some(Turn::start(agent, &mut self.world, content));
+        self.warming = None;
+        self.turn = Some(Running {
+            turn: Turn::start(agent, &mut self.world, content),
+            compacting: None,
+        });
         true
     }
 
@@ -298,14 +399,16 @@ impl Chat {
     /// it took what was said meanwhile, but for what is
     /// [`waiting`](Self::waiting).
     pub(crate) fn poll_event(&mut self, cx: &mut Context<'_>) -> Poll<Option<Event>> {
-        let (Some(turn), Some(agent)) = (&mut self.turn, &mut self.agent) else {
+        let (Some(Running { turn, compacting }), Some(agent)) = (&mut self.turn, &mut self.agent)
+        else {
             return Poll::Pending;
         };
         let event = std::task::ready!(turn.poll_next(agent, &mut self.world, cx));
         if let agent::Event::Done(outcome) = &event {
+            let compacting = *compacting;
             self.turn = None;
             self.ended = Some(rt::now());
-            if let Some(from) = self.compacting.take() {
+            if let Some(from) = compacting {
                 // Once is enough, however it went.
                 self.world.sent = None;
                 if *outcome == Outcome::Finished {
@@ -353,9 +456,9 @@ impl Chat {
 
     /// Stop the turn; what was said stays said.
     pub(crate) fn cancel(&mut self) {
-        if let (Some(turn), Some(agent)) = (self.turn.take(), &mut self.agent) {
-            turn.cancel(agent);
-            if self.compacting.take().is_some() {
+        if let (Some(running), Some(agent)) = (self.turn.take(), &mut self.agent) {
+            running.turn.cancel(agent);
+            if running.compacting.is_some() {
                 self.world.sent = None;
             }
         }
@@ -372,9 +475,17 @@ impl Chat {
         self.count(self.begin)
     }
 
-    /// Those of all turns.
+    /// Those of all turns, and what was asked between them.
     pub(crate) fn usage(&self) -> Usage {
-        self.count(0)
+        let turns = self.count(0);
+        let more = self.warmed;
+        Usage {
+            input: turns.input + more.input,
+            cached: turns.cached + more.cached,
+            output: turns.output + more.output,
+            cost: turns.cost + more.cost,
+            more: turns.more || more.more,
+        }
     }
 
     fn count(&self, begin: usize) -> Usage {
@@ -382,12 +493,9 @@ impl Chat {
         let mut total = Usage::default();
         for m in log.get(begin..).unwrap_or_default() {
             if let Message::Assistant(reply) = m {
-                total.input += reply.usage.input;
-                total.cached += reply.usage.cached;
-                total.output += reply.usage.output;
-                total.cost += reply.usage.cost.unwrap_or(0);
+                add(&mut total, reply.usage);
                 // (Nobody told all that one cut off took.)
-                total.more |= reply.usage.cost.is_none() || reply.stop == Stop::Unfinished;
+                total.more |= reply.stop == Stop::Unfinished;
             }
         }
         total
@@ -404,6 +512,14 @@ impl Chat {
             );
         }
     }
+}
+
+fn add(total: &mut Usage, usage: llm::Usage) {
+    total.input += usage.input;
+    total.cached += usage.cached;
+    total.output += usage.output;
+    total.cost += usage.cost.unwrap_or(0);
+    total.more |= usage.cost.is_none();
 }
 
 /// Bytes of text.

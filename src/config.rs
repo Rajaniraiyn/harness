@@ -78,17 +78,19 @@ pub(crate) fn args(args: impl IntoIterator<Item = OsString>) -> Result<Args, Str
 /// See `HARNESS_COMPACT`.
 const COMPACT: u64 = 100_000;
 
-/// Whom a key is for.
+/// Whom a key is for. (There are no variables without a name.)
 struct Vendor {
     name: &'static str,
-    /// The variables that hold the key, and another base URL (or none).
+    /// The variable that holds the key.
     key: &'static str,
+    /// The one that holds a bearer token instead. (`OpenAi`'s keys are sent
+    /// as such anyway.)
+    token: &'static str,
+    /// The one that holds another base URL.
     base_var: &'static str,
     protocol: &'static dyn Protocol,
     base: &'static str,
-    /// The key is a bearer token (`OpenAi`'s always are).
-    bearer: bool,
-    /// What to start with; empty: what the protocol says, or the user.
+    /// What to start with; empty: the user has to say.
     model: &'static str,
 }
 
@@ -101,10 +103,10 @@ const fn vendor(
     Vendor {
         name,
         key,
+        token: "",
         base_var: "",
         protocol,
         base,
-        bearer: false,
         model: "",
     }
 }
@@ -112,7 +114,9 @@ const fn vendor(
 /// The first one with a key answers first.
 const VENDORS: &[Vendor] = &[
     Vendor {
+        token: "ANTHROPIC_AUTH_TOKEN",
         base_var: "ANTHROPIC_BASE_URL",
+        model: "claude-opus-5-6",
         ..vendor(
             "anthropic",
             "ANTHROPIC_API_KEY",
@@ -156,13 +160,8 @@ const VENDORS: &[Vendor] = &[
         ..vendor("xai", "XAI_API_KEY", &OpenAi, "https://api.grok.com/v1")
     },
     Vendor {
-        bearer: true,
-        ..vendor(
-            "zai",
-            "ZAI_API_KEY",
-            &Anthropic,
-            "https://api.z.ai/api/anthropic",
-        )
+        token: "ZAI_API_KEY",
+        ..vendor("zai", "", &Anthropic, "https://api.z.ai/api/anthropic")
     },
 ];
 
@@ -179,16 +178,13 @@ pub(crate) fn config(
     let mut providers = Vec::new();
     let mut model = var("HARNESS_MODEL");
     for vendor in VENDORS {
-        let base = (!vendor.base_var.is_empty()).then(|| var(vendor.base_var));
-        let base = base.flatten();
+        let base = var(vendor.base_var);
         let key = var(vendor.key);
-        let token = (key.is_none() && vendor.name == "anthropic")
-            .then(|| var("ANTHROPIC_AUTH_TOKEN"))
-            .flatten();
+        let token = var(vendor.token).filter(|_| key.is_none());
         if base.is_none() && key.is_none() && token.is_none() {
             continue;
         }
-        let bearer = vendor.bearer || token.is_some();
+        let bearer = token.is_some();
         let key = key.or(token).unwrap_or_default();
         let base = base.as_deref().unwrap_or(vendor.base);
         let mut to = Provider::new(vendor.protocol, base, &key);
@@ -248,13 +244,20 @@ mod tests {
 
     #[test]
     fn every_vendor_has_a_key_and_a_place() {
-        let all: Vec<_> = VENDORS.iter().map(|v| (v.key, "k")).collect();
+        let key = |v: &Vendor| if v.key.is_empty() { v.token } else { v.key };
+        let all: Vec<_> = VENDORS.iter().map(|v| (key(v), "k")).collect();
         let all = with(&all).unwrap();
-        assert_eq!((all.providers.len(), all.model), (VENDORS.len(), None));
+        assert_eq!(all.providers.len(), VENDORS.len());
+        assert_eq!(all.model.as_deref(), Some("anthropic/claude-opus-5-6"));
         for v in VENDORS {
-            let alone = with(&[(v.key, "k")]).unwrap();
+            let alone = with(&[(key(v), "k")]).unwrap();
             assert_eq!(alone.providers[0].name, v.name);
-            assert!(HELP.contains(v.key), "{}", v.key);
+            assert!(HELP.contains(key(v)), "{}", key(v));
+            let kept = format!(
+                "\n{0} = {{ provider = \"keychain\", value = \"{0}\" }}",
+                key(v)
+            );
+            assert!(include_str!("../fnox.toml").contains(&kept), "{kept}");
             let model = (!v.model.is_empty()).then(|| format!("{}/{}", v.name, v.model));
             assert_eq!(alone.model, model);
         }

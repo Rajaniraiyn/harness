@@ -20,7 +20,7 @@ pub use pipe::{Pipe, pipe};
 use json::{Decode, Encode};
 
 /// Changes when what is said here does: both sides must have the same one.
-pub const VERSION: u64 = 4;
+pub const VERSION: u64 = 5;
 
 /// An environment variable.
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
@@ -91,18 +91,11 @@ pub enum Ask {
         /// What to take care to keep.
         focus: Option<String>,
     },
-    /// Let this model answer; answered by [`Tell::Answer`] or [`Tell::Sure`].
-    Select {
-        /// `id` or `provider/id`.
-        name: String,
-        /// Whatever it costs.
-        sure: bool,
-    },
-    /// Let it think this hard (as it likes, if left out); answered by
-    /// [`Tell::Answer`] or [`Tell::Sure`].
-    Effort {
-        /// One of [`Model::efforts`], or another it may take.
-        level: Option<String>,
+    /// Change who answers, or how; answered by [`Tell::Answer`] or
+    /// [`Tell::Sure`].
+    Change {
+        /// To what.
+        to: Change,
         /// Whatever it costs.
         sure: bool,
     },
@@ -117,6 +110,23 @@ pub enum Ask {
     /// End the session, unless others watch it. (Closing the stream only
     /// stops watching.) The hub closes the stream when it is done.
     Quit,
+}
+
+/// Another model, or another way to use it.
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[json(tag = "what")]
+#[expect(clippy::exhaustive_enums, reason = "the hub does all of it")]
+pub enum Change {
+    /// Let this model answer.
+    Model {
+        /// `id` or `provider/id`.
+        name: String,
+    },
+    /// Let it think this hard (as it likes, if left out).
+    Effort {
+        /// One of [`Model::efforts`], or another it may take.
+        level: Option<String>,
+    },
 }
 
 /// Who answers, and how.
@@ -202,8 +212,8 @@ pub enum Tell {
     /// Not done yet: the provider has the conversation in its cache, and
     /// would have to read it again.
     Sure {
-        /// What to ask to have it done all the same.
-        ask: Ask,
+        /// What was asked for; [`Ask::Change::sure`] has it done.
+        to: Change,
         /// How many tokens it has there.
         cached: u64,
         /// What reading them again costs, in billionths of a dollar, if

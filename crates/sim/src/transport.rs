@@ -595,10 +595,16 @@ impl Transport for SimTransport {
             self.list(claude, tx);
             return Ok(());
         }
+        let asked = read_request(req.body.as_deref());
+        if let Ok(asked) = asked.as_ref()
+            && asked.warm
+        {
+            self.warm(claude, asked, tx);
+            return Ok(());
+        }
         let (index, plan, body) = {
             let mut st = self.log.lock();
             let index = st.exchanges.len();
-            let asked = read_request(req.body.as_deref());
             let user = |a: &Result<Asked, String>| a.as_ref().ok()?.users.last().cloned();
             let turn = st.exchanges.last().map_or(0, |last| {
                 last.turn + usize::from(user(&last.asked) != user(&asked))
@@ -668,6 +674,37 @@ impl Transport for SimTransport {
 }
 
 impl SimTransport {
+    /// Say that a prompt is still in the cache, sometimes that it is not.
+    fn warm(&self, claude: bool, asked: &Asked, tx: ChunkSender) {
+        assert!(!asked.stream, "there is nothing to stream");
+        {
+            let st = self.log.lock();
+            // (Another session may have asked since.)
+            let known = |e: &Exchange| {
+                e.asked.as_ref().is_ok_and(|a| {
+                    (&a.model, &a.effort, &a.users) == (&asked.model, &asked.effort, &asked.users)
+                })
+            };
+            assert!(st.exchanges.iter().any(known), "it is no prompt of before");
+        }
+        let (delay, ok) = {
+            let mut rng = crate::lock(&self.rng);
+            (rng.ms(0, 3_000), !rng.chance(self.faults.status, 1000))
+        };
+        let (status, body) = if ok {
+            let protocol = if claude { "anthropic" } else { "openai" };
+            (StatusCode::OK, testing::warmed(protocol, 20_000))
+        } else {
+            (StatusCode::INTERNAL_SERVER_ERROR, "busy".to_owned())
+        };
+        drop(rt::spawn(async move {
+            rt::sleep(delay).await;
+            tx.respond(Head::with_status(status, HeaderMap::new(), None));
+            tx.push(body.as_bytes());
+            tx.close();
+        }));
+    }
+
     /// Answer with the models on offer, sometimes with an error.
     fn list(&self, claude: bool, tx: ChunkSender) {
         let (delay, ok) = {

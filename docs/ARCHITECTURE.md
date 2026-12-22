@@ -98,11 +98,27 @@ begins at the summary; the log keeps the rest. Both vendors can also do this on
 their side, but what comes back is theirs alone: after a change of model there
 would be nothing to read. If anything goes wrong nothing has changed. The hub
 does it by itself when a conversation is idle, long and about to drop out of
-the cache (`Chat::compacts_at`); no reply says when that is, so
-`Provider::keeps` has what the vendors document, and other servers are left
-alone. The same knowledge is behind `Tell::Sure`: the hub, not the front end,
-sees that a change of model or effort throws a cached conversation away, and
-wants to hear that it is meant.
+the cache (`Chat::idle`).
+
+**The cache is the budget.** What a conversation costs is mostly how often it
+is read anew, so:
+
+* Requests only ever grow at the end, down to the ids made up for calls of
+  another vendor.
+* Anthropic caches what it is asked to: up to the end of the system prompt
+  (tools included), and up to the last message, a mark that moves along by
+  itself. OpenAI does the latter unasked, and explicit marks would gain
+  nothing on a log that only grows. `prompt_cache_key` leads all requests of a
+  conversation to the same machine, for servers and models that need it.
+* `Usage::keeps` has how long the tokens just written are kept, where a reply
+  says; else `Provider::keeps` has what the vendors document. Other servers
+  are left alone.
+* Shortly before that is over the hub repeats the last request with nothing to
+  generate (`Agent::warm`), while a tool runs and for half an hour after the
+  last request. What comes back is counted and is not in the log. It fails: it
+  is not tried again.
+* `Tell::Sure`: the hub, not the front end, sees that a change of model or
+  effort throws a cached conversation away, and wants to hear that it is meant.
 
 **The program is its own daemon.** There is nothing to install and no second
 binary. Who finds no hub binds the socket, starts this program again with the
@@ -117,9 +133,11 @@ the HTTP stack's own variables (proxies, certificates) are those of the
 terminal that started it.
 
 **Lossless.** `llm::Message` keeps everything a provider sent, signatures and
-unknown blocks included. Sent back to the same server and model it is the
-same; for another one, also one with the same protocol, each protocol leaves out what the other cannot read
-(the log keeps it). A conversation can change models half way.
+unknown blocks included, and which server it came from. Sent back there it is
+the same, also to another model: the vendors want that and leave out
+themselves what it cannot read. Another server, also one with the same
+protocol, gets text, calls and results, and never reasoning as text, which
+models start to imitate; the log keeps it for the way back.
 
 **The terminal does the layout.** Transcript lines are printed whole, once;
 wrapping, reflow, scrollback, selection and links are the terminal's. Only

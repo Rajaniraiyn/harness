@@ -30,7 +30,7 @@ There are no flags to learn; the environment says the rest (`harness --help`):
 | `DEEPSEEK_API_KEY`, `MINIMAX_API_KEY`, `MOONSHOT_API_KEY`, `OPENROUTER_API_KEY`, `XAI_API_KEY`, `ZAI_API_KEY` | the models of these; any number of keys can be set |
 | `ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL` | another server speaking the same protocol; it may need no key |
 | `HARNESS_MODEL` | the model to start with, `id` or `provider/id`; `/model` lists and switches, mid-conversation too |
-| `HARNESS_COMPACT` | from how many tokens on an idle conversation is summed up by itself (100000; `0`: never) |
+| `HARNESS_COMPACT` | from how many tokens on an idle conversation is summed up by itself (100000; `0`: never, and it is not kept in the cache either) |
 
 In the conversation, `/help` lists the commands: `/model`, `/effort` (how hard
 the model thinks) and `/resume` show what there is to pick from in place of
@@ -41,9 +41,10 @@ and dollars; `/clear`, `/exit`.
 
 Another model has to read the whole conversation again, and so may another
 effort. Before that is paid for, you are asked, and can compact first. For the
-same reason a long conversation left alone is compacted shortly before the
-provider's cache forgets it (5 minutes at Anthropic, 30 at OpenAI): it is read
-at a fraction of the price until then.
+same reason a conversation left alone is kept in the provider's cache for half
+an hour (at Anthropic that takes a request without a reply every 4.5 minutes,
+at a fraction of what reading it anew costs), and a long one is
+compacted before the cache forgets it. `/usage` counts all of that.
 
 What you send while the model works waits above the input line and reaches it
 with its next step. Up takes it back to edit; Esc stops the reply and sends it
@@ -59,11 +60,15 @@ To look around without a key, `mise run play` starts it against scripted
 replies on this machine: ask it to "summarize this repo", or "what is the
 meaning of life".
 
-`mise run key` keeps an Anthropic key in the keychain of your OS (macOS
-Keychain, Windows Credential Manager, the Secret Service on Linux), `mise run
-key OPENAI_API_KEY` another one, and `mise run live` starts harness with all of
-them. `fnox.toml` has their names; the keys are in no file here and in no other
-program's environment. `live` costs money.
+Keys need not be in a file or in your shell: [fnox](https://fnox.jdx.dev) comes
+with the other tools and keeps them in the keychain of your OS (macOS Keychain,
+Windows Credential Manager, the Secret Service on Linux). `fnox.toml` has their
+names.
+
+```sh
+fnox set ANTHROPIC_API_KEY      # asks for it
+fnox exec -- mise run dev       # with all that are set; this costs money
+```
 
 The nearest `AGENTS.md` (or `CLAUDE.md`) up to the repository's top is pointed
 out to the model, which reads it itself.

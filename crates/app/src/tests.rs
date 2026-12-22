@@ -83,7 +83,13 @@ impl Transport for Server {
         let body = std::str::from_utf8(req.body.as_deref().unwrap_or_default()).unwrap();
         let asked = testing::asked(body).unwrap();
         let echo = asked.users.last().cloned().unwrap_or_default();
+        let warm = asked.warm;
         self.asked.lock().unwrap().push((key.to_owned(), asked));
+        if warm {
+            let protocol = if claude { "anthropic" } else { "openai" };
+            answer(200, &testing::warmed(protocol, 120_000));
+            return Ok(());
+        }
         let (script, gap) = match self.answers.lock().unwrap().pop_front() {
             Some(Answer::Status(status, body)) => {
                 answer(status, body);
@@ -203,7 +209,16 @@ fn config() -> Config {
     let gpt = Provider::new(&llm::OpenAi, "http://gpt.test/v1", "gk");
     Config {
         providers: vec![Arc::new(claude), Arc::new(gpt)],
+        model: Some("claude-opus-5-6".into()),
         ..Config::default()
+    }
+}
+
+/// Its servers keep a conversation for five minutes, and longer if asked to.
+fn forgetful(config: &mut Config, warms: bool) {
+    for p in &mut config.providers {
+        let p = Arc::make_mut(p);
+        (p.keeps, p.warms) = (Some(Duration::from_mins(5)), warms);
     }
 }
 
@@ -1037,9 +1052,7 @@ fn effort_asks_too_unless_the_cache_is_gone() {
     for (wait, asks) in [(sec, true), (Duration::from_mins(6), false)] {
         let server = Server::with(["one", "two"].map(cached));
         let mut config = config();
-        for p in &mut config.providers {
-            Arc::make_mut(p).keeps = Some(Duration::from_mins(5));
-        }
+        forgetful(&mut config, false);
         let mut term = ScriptTerm::new(90, 30)
             .typed(MS, "hi\r")
             .bytes(wait, b"/effort low \r");
@@ -1092,9 +1105,7 @@ fn an_idle_conversation_is_compacted_once() {
         let server = Server::with(["one", "THE GIST"].map(cached));
         let mut config = config();
         config.compact = compact;
-        for p in &mut config.providers {
-            Arc::make_mut(p).keeps = Some(Duration::from_mins(5));
-        }
+        forgetful(&mut config, false);
         let term = ScriptTerm::new(90, 30)
             .typed(MS, "hi\r")
             .bytes(Duration::from_mins(4), b"dra")
@@ -1104,6 +1115,58 @@ fn an_idle_conversation_is_compacted_once() {
         assert_eq!(r.has("compacted: 120.0k"), said == 2);
         assert_eq!(r.has("the prompt cache is about to expire"), said == 2);
     }
+}
+
+/// Before that it is kept in the cache for half an hour, at any length that
+/// is worth it, and nobody sees it but in what it cost.
+#[test]
+fn an_idle_conversation_is_kept_warm() {
+    let min = Duration::from_mins(1);
+    // When the user is back, and what was asked in the meantime.
+    for (compact, back, pings, sums) in [
+        (100_000, 20, 4, 0),
+        (100_000, 50, 6, 1),
+        (200_000, 50, 6, 0),
+        (0, 50, 0, 0),
+    ] {
+        let server = Server::with(["one", "THE GIST"].map(cached));
+        let mut config = config();
+        config.compact = compact;
+        forgetful(&mut config, true);
+        let term = ScriptTerm::new(90, 30)
+            .typed(MS, "hi\r")
+            .bytes(back * min, b"/usage\r")
+            .bytes(MS * 100, b"\x04");
+        let r = session(3, term, Arc::default(), &server, config);
+        let asked = server.asked.lock().unwrap();
+        let warm: Vec<_> = asked.iter().filter(|a| a.1.warm).collect();
+        assert_eq!((warm.len(), asked.len() - warm.len()), (pings, 1 + sums));
+        assert!(warm.iter().all(|a| a.1.users == ["hi"] && !a.1.stream));
+        assert_eq!(r.has("compacted: "), sums == 1, "{:?}", r.lines());
+        let input = 120 * (1 + pings + sums);
+        assert!(r.has(&format!("{input}.0k in")), "{:?}", r.lines());
+    }
+}
+
+/// So it is while a tool takes long: the next request is sure to come.
+#[test]
+fn the_cache_is_kept_while_a_tool_runs() {
+    let Answer::Say(mut first) = cached("one") else {
+        panic!("no reply");
+    };
+    first.calls = vec![("count".to_owned(), r#"{"to":60000}"#.to_owned())];
+    let server = Server::with([Answer::Say(first), cached("two")]);
+    let mut config = config();
+    config.compact = 100_000;
+    forgetful(&mut config, true);
+    let term = ScriptTerm::new(90, 30)
+        .typed(MS, "hi\r")
+        .bytes(Duration::from_mins(11), b"\x04");
+    let r = session(3, term, Arc::default(), &server, config);
+    assert!(r.has("two"), "{:?}", r.lines());
+    let asked = server.asked.lock().unwrap();
+    let warm: Vec<_> = asked.iter().map(|a| a.1.warm).collect();
+    assert_eq!(warm, [false, true, true, false]);
 }
 
 #[test]

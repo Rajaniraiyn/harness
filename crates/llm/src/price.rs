@@ -13,13 +13,13 @@ pub struct Price {
     /// The model's id, without a date.
     pub model: &'static str,
     /// An input token; written to the cache it is a quarter more.
-    pub input: u64,
+    pub input: u32,
     /// One read from the cache.
-    pub cached: u64,
+    pub cached: u32,
     /// An output token.
-    pub output: u64,
+    pub output: u32,
     /// What long prompts cost more.
-    pub long: Option<Long>,
+    pub long: Option<&'static Long>,
 }
 
 /// All tokens of a request with a prompt over a limit cost more.
@@ -33,7 +33,7 @@ pub struct Long {
     pub output: u64,
 }
 
-const fn price(model: &'static str, input: u64, cached: u64, output: u64) -> Price {
+const fn price(model: &'static str, input: u32, cached: u32, output: u32) -> Price {
     Price {
         model,
         input,
@@ -43,21 +43,27 @@ const fn price(model: &'static str, input: u64, cached: u64, output: u64) -> Pri
     }
 }
 
-const fn long(price: Price, over: u64, input: u64, output: u64) -> Price {
-    let long = Long {
-        over,
-        input,
-        output,
-    };
+const fn long(price: Price, long: &'static Long) -> Price {
     Price {
         long: Some(long),
         ..price
     }
 }
 
-const fn gpt(model: &'static str, input: u64, cached: u64, output: u64) -> Price {
-    long(price(model, input, cached, output), 272_000, 4, 3)
+const fn gpt(model: &'static str, input: u32, cached: u32, output: u32) -> Price {
+    const LONG: &Long = &Long {
+        over: 272_000,
+        input: 4,
+        output: 3,
+    };
+    long(price(model, input, cached, output), LONG)
 }
+
+const HAIKU: &Long = &Long {
+    over: 100_000,
+    input: 10,
+    output: 10,
+};
 
 pub(crate) const CLAUDE: &[Price] = &[
     price("claude-fable-5-2", 8_000, 200, 40_000),
@@ -77,7 +83,7 @@ pub(crate) const CLAUDE: &[Price] = &[
     price("claude-sonnet-5-5", 2_000, 100, 10_000),
     price("claude-sonnet-5", 2_000, 200, 10_000),
     price("claude-sonnet-4-6", 3_000, 300, 15_000),
-    long(price("claude-haiku-5-5", 100, 10, 500), 100_000, 10, 10),
+    long(price("claude-haiku-5-5", 100, 10, 500), HAIKU),
     price("claude-haiku-4-5", 1_000, 100, 5_000),
 ];
 
@@ -104,14 +110,12 @@ pub(crate) const GPT: &[Price] = &[
     price("gpt-5.1", 1_250, 125, 10_000),
 ];
 
-/// What models cost at the server at `base`; others than the protocol's own
-/// have prices of their own.
-pub(crate) fn at(protocol: &dyn Protocol, base: &str) -> &'static [Price] {
-    if base == protocol.home() {
-        protocol.prices()
-    } else {
-        &[]
-    }
+/// What a request to `model` at the server at `base` costs, in billionths of
+/// a dollar. (Others than the protocol's own have prices of their own.)
+pub(crate) fn cost(protocol: &dyn Protocol, base: &str, model: &str, u: Usage) -> Option<u64> {
+    let known = base == protocol.home();
+    let price = known.then(|| find(protocol.prices(), model)).flatten();
+    price.map(|p| p.of(u))
 }
 
 /// The price of `model`, whose id may end in a date.
@@ -126,9 +130,9 @@ impl Price {
     /// What a request that used `u` costs, in billionths of a dollar.
     pub(crate) fn of(&self, u: Usage) -> u64 {
         let fresh = u.input.saturating_sub(u.cached).saturating_sub(u.written);
-        let sum = |parts: &[(u64, u64)]| {
+        let sum = |parts: &[(u64, u32)]| {
             parts.iter().fold(0_u64, |sum, &(tokens, each)| {
-                sum.saturating_add(tokens.saturating_mul(each))
+                sum.saturating_add(tokens.saturating_mul(u64::from(each)))
             })
         };
         let input = sum(&[
@@ -139,7 +143,10 @@ impl Price {
         let output = sum(&[(u.output, self.output)]);
         match self.long {
             Some(long) if u.input > long.over => {
-                sum(&[(input, long.input), (output, long.output)]) / 2
+                input
+                    .saturating_mul(long.input)
+                    .saturating_add(output.saturating_mul(long.output))
+                    / 2
             }
             _ => input.saturating_add(output),
         }
@@ -161,7 +168,7 @@ mod tests {
             cached,
             written,
             output,
-            cost: None,
+            ..Usage::default()
         };
         find(prices, model).map(|p| p.of(usage))
     }

@@ -6,7 +6,7 @@ use core::time::Duration;
 use json::{Decode, Encode, Raw, With, Writer};
 
 use crate::encode::{Turn, answers, capacity, input, items, parts, turns};
-use crate::message::{Block, Image, Part, Stop};
+use crate::message::{Block, Image, Message, Part, Stop};
 use crate::price::Price;
 use crate::provider::{Error, Model, ModelPage, Prompt, Protocol, Provider};
 use crate::stream::{Draft, Show};
@@ -33,7 +33,38 @@ struct Body<'a, M> {
     reasoning: Option<Reasoning<'a>>,
     instructions: Option<&'a str>,
     tools: Option<Vec<Function<'a>>>,
+    prompt_cache_options: Option<CacheOptions>,
+    /// Requests with the same one go to the same machine, where the cache is.
+    prompt_cache_key: String,
+    /// Claude behind a gateway caches only if asked to.
+    cache_control: Option<Ephemeral>,
     input: M,
+}
+
+#[derive(Encode)]
+#[json(tag = "type", name = "ephemeral")]
+struct Ephemeral {}
+
+/// The same for all requests of a conversation: it is made (FNV-1a) of what
+/// they begin with.
+fn cache_key(p: &Prompt<'_>) -> String {
+    let first = p.messages.first().and_then(|m| match m {
+        Message::User(parts) => parts.iter().find_map(|p| match p {
+            Part::Text(text) => Some(&**text),
+            _ => None,
+        }),
+        _ => None,
+    });
+    let bytes = p.system.bytes().chain(first.unwrap_or_default().bytes());
+    let hash = bytes.fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    });
+    alloc::format!("{hash:016x}")
+}
+
+#[derive(Encode)]
+struct CacheOptions {
+    prewarm: bool,
 }
 
 #[derive(Encode)]
@@ -154,7 +185,7 @@ fn sealed(item: &str) -> bool {
 /// The first-party server takes only reasoning it can [read](sealed), and
 /// caches `system` where it is the first message.
 fn write_input(p: &Prompt<'_>, to: &Provider, w: &mut Writer) {
-    let first_party = to.base == OpenAi::BASE;
+    let first_party = to.is_first_party();
     let message = |role, content| Input::Message {
         role,
         id: None,
@@ -317,6 +348,16 @@ struct Cached {
     cached_tokens: u64,
     #[json(default)]
     cache_write_tokens: u64,
+    cache_write_tokens_details: Option<Written>,
+}
+
+/// Those, by how long it keeps them.
+#[derive(Decode)]
+struct Written {
+    #[json(default)]
+    ttl_30m_tokens: u64,
+    #[json(default)]
+    ttl_12h_tokens: u64,
 }
 
 #[derive(Decode)]
@@ -455,7 +496,7 @@ impl Protocol for OpenAi {
     }
 
     fn prompt(&self, to: &Provider, p: &Prompt<'_>) -> (&'static str, String) {
-        let first_party = to.base == Self::BASE;
+        let first_party = to.is_first_party();
         let tools = p.tools.iter().map(|t| Function {
             name: &t.name,
             description: &t.description,
@@ -466,7 +507,7 @@ impl Protocol for OpenAi {
         let mut w = Writer::with_capacity(capacity(p.messages) + p.system.len());
         Body {
             model: p.model,
-            stream: true,
+            stream: !p.warm,
             store: false,
             include: ["reasoning.encrypted_content"],
             reasoning: (summary.is_some() || p.effort.is_some()).then_some(Reasoning {
@@ -475,10 +516,25 @@ impl Protocol for OpenAi {
             }),
             instructions: (!first_party && !p.system.is_empty()).then_some(p.system),
             tools: (!p.tools.is_empty()).then(|| tools.collect()),
+            prompt_cache_options: p.warm.then_some(CacheOptions { prewarm: true }),
+            prompt_cache_key: cache_key(p),
+            cache_control: p.model.starts_with("anthropic/").then_some(Ephemeral {}),
             input: With(|w: &mut Writer| write_input(p, to, w)),
         }
         .encode(&mut w);
         ("/responses", w.finish())
+    }
+
+    /// From GPT-5.6 on.
+    fn warms(&self, model: &str) -> bool {
+        let version = model.strip_prefix("gpt-").unwrap_or_default();
+        let mut parts = version.split(['.', '-']).map(|n| n.parse().ok());
+        let mut part = || parts.next().flatten().unwrap_or(0_u32);
+        (part(), part()) >= (5, 6)
+    }
+
+    fn whole(&self) -> (&'static str, &'static str) {
+        ("response.completed", "response")
     }
 
     fn event(&self, event: &str, draft: &mut Draft, show: Show<'_>) -> Result<(), Error> {
@@ -600,6 +656,12 @@ fn tokens(response: &Response<'_>, draft: &mut Draft) {
             input: u.input_tokens,
             cached: details.map_or(0, |d| d.cached_tokens),
             written: details.map_or(0, |d| d.cache_write_tokens),
+            keeps: details
+                .and_then(|d| d.cache_write_tokens_details.as_ref())
+                .and_then(|w| {
+                    let short = (w.ttl_30m_tokens > 0).then_some(Duration::from_mins(30));
+                    short.or((w.ttl_12h_tokens > 0).then_some(Duration::from_hours(12)))
+                }),
             output: u.output_tokens,
             cost: None,
         };

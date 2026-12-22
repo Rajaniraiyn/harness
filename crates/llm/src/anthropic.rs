@@ -176,7 +176,7 @@ fn result<'a>((id, r): (Cow<'a, str>, &'a ToolResult)) -> Content<'a> {
 
 /// `signed`: without its signature, reasoning is refused.
 fn write_messages(messages: &[Message], to: &Provider, w: &mut Writer) {
-    let signed = to.base == Anthropic::BASE;
+    let signed = to.is_first_party();
     let known = |(_, b): &(_, &Block)| match b {
         Block::Thinking { native, .. } => !signed || !native.is_empty(),
         _ => true,
@@ -333,7 +333,17 @@ struct Tokens {
     input_tokens: Option<u64>,
     cache_creation_input_tokens: Option<u64>,
     cache_read_input_tokens: Option<u64>,
+    cache_creation: Option<Written>,
     output_tokens: Option<u64>,
+}
+
+/// The tokens written to the cache, by how long it keeps them.
+#[derive(Decode)]
+struct Written {
+    #[json(default)]
+    ephemeral_5m_input_tokens: u64,
+    #[json(default)]
+    ephemeral_1h_input_tokens: u64,
 }
 
 #[derive(Decode)]
@@ -350,6 +360,11 @@ impl Tokens {
         if let Some(fresh) = self.input_tokens {
             to.cached = self.cache_read_input_tokens.unwrap_or(0);
             to.written = self.cache_creation_input_tokens.unwrap_or(0);
+            to.keeps = self.cache_creation.as_ref().and_then(|w| {
+                // (All that is read is as old as the shortest of it.)
+                let short = (w.ephemeral_5m_input_tokens > 0).then_some(Duration::from_mins(5));
+                short.or((w.ephemeral_1h_input_tokens > 0).then_some(Duration::from_hours(1)))
+            });
             to.input = fresh.saturating_add(to.cached).saturating_add(to.written);
         }
         if let Some(n) = self.output_tokens {
@@ -421,17 +436,13 @@ impl Protocol for Anthropic {
         model.starts_with("claude")
     }
 
-    fn default_model(&self) -> Option<&'static str> {
-        Some("claude-opus-5-6")
-    }
-
     fn efforts(&self, model: &str) -> &'static [&'static str] {
         efforts(model)
     }
 
     fn headers(&self, to: &Provider, headers: &mut Vec<(&'static str, String)>) {
         headers.push(("anthropic-version", "2026-10-21".to_owned()));
-        if to.base == Self::BASE {
+        if to.is_first_party() {
             headers.push((
                 "anthropic-beta",
                 "server-side-fallback-2026-07-01".to_owned(),
@@ -445,7 +456,7 @@ impl Protocol for Anthropic {
     }
 
     fn prompt(&self, to: &Provider, p: &Prompt<'_>) -> (&'static str, String) {
-        let first_party = to.base == Self::BASE;
+        let first_party = to.is_first_party();
         let adaptive = !efforts(p.model).is_empty();
         let tools = p.tools.iter().map(|t| ToolSpec {
             name: &t.name,
@@ -457,15 +468,16 @@ impl Protocol for Anthropic {
         let mut w = Writer::with_capacity(capacity(p.messages) + p.system.len());
         Body {
             model: p.model,
-            max_tokens: p.max_output,
-            stream: true,
+            // (Without output there is nothing to stream, nor to fall back for.)
+            max_tokens: if p.warm { 0 } else { p.max_output },
+            stream: !p.warm,
             cache_control: Ephemeral {},
             thinking: adaptive.then_some(Adaptive {
                 display: "summarized",
             }),
             // Asked for by name: whether the model takes it, the server says.
             output_config: p.effort.map(|effort| Output { effort }),
-            fallbacks: (first_party && falls_back(p.model)).then_some("default"),
+            fallbacks: (first_party && !p.warm && falls_back(p.model)).then_some("default"),
             tools: (!p.tools.is_empty()).then(|| tools.collect()),
             system: (!p.system.is_empty()).then_some([System {
                 text: p.system,
@@ -475,6 +487,14 @@ impl Protocol for Anthropic {
         }
         .encode(&mut w);
         ("/v1/messages", w.finish())
+    }
+
+    fn warms(&self, _: &str) -> bool {
+        true
+    }
+
+    fn whole(&self) -> (&'static str, &'static str) {
+        ("message_start", "message")
     }
 
     fn event(&self, event: &str, draft: &mut Draft, show: Show<'_>) -> Result<(), Error> {

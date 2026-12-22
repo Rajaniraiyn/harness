@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
-use proto::{Ask, Event, Link, Open, Tell};
+use proto::{Ask, Change, Event, Link, Open, Tell};
 use rt::sim::{Policy, Sim};
 
 use crate::conn::SimConn;
@@ -118,6 +118,7 @@ impl World {
 fn forgetful(claude: bool) -> Arc<llm::Provider> {
     let mut provider = provider(claude);
     provider.keeps = Some(KEEPS);
+    provider.warms = true;
     Arc::new(provider)
 }
 
@@ -203,11 +204,11 @@ impl Front {
                 self.log.clear();
                 (self.busy, self.compacting) = (false, false);
             }
-            Tell::Sure { ask, cached, .. } => {
+            Tell::Sure { to, cached, .. } => {
                 assert!(cached > 0, "nothing to ask about");
                 // Some change their mind.
                 if cached % 2 == 0 {
-                    self.link.send(&ask);
+                    self.link.send(&Ask::Change { to, sure: true });
                 }
             }
             Tell::Event { event } => {
@@ -291,7 +292,8 @@ impl Front {
                 17 | 18 => self.link.send(&Ask::Compact { focus: None }),
                 19 => {
                     let name = (*rng.pick(&["claude-opus-5-6", "gpt-6"])).to_owned();
-                    self.link.send(&Ask::Select { name, sure: false });
+                    let to = Change::Model { name };
+                    self.link.send(&Ask::Change { to, sure: false });
                 }
                 13 => self.link.send(&Ask::Discover),
                 14 if rng.chance(1, 2) => return None,
@@ -393,7 +395,12 @@ pub fn run(seed: u64) -> Report {
     let server = SimTransport::new(
         Rng::derive(seed, "server"),
         ServerFaults {
-            cached: 1_000,
+            // (The longer ones are worth keeping warm before that.)
+            cached: if seed.is_multiple_of(2) {
+                1_000
+            } else {
+                20_000
+            },
             ..ServerFaults::SOME
         },
         Notify::new(),

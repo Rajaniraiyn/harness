@@ -55,6 +55,20 @@ pub fn body(events: &[String]) -> String {
     events.iter().map(data).collect()
 }
 
+/// The response to a prompt that is only to be kept warm.
+pub fn warmed(protocol: &str, cached: u64) -> String {
+    if protocol == Anthropic.name() {
+        format!(
+            r#"{{"id":"msg_1","type":"message","role":"assistant","model":"sim","content":[],"stop_reason":"max_tokens","usage":{{"input_tokens":12,"cache_read_input_tokens":{cached},"cache_creation_input_tokens":0,"output_tokens":0}}}}"#
+        )
+    } else {
+        format!(
+            r#"{{"id":"resp_1","object":"response","model":"sim","status":"completed","output":[],"usage":{{"input_tokens":{},"input_tokens_details":{{"cached_tokens":{cached}}},"output_tokens":0}}}}"#,
+            cached + 12
+        )
+    }
+}
+
 /// Cut `s` in two on a character.
 fn halves(s: &str) -> [&str; 2] {
     let (a, b) = s.split_at(s.floor_char_boundary(s.len() / 2));
@@ -205,6 +219,8 @@ pub struct Asked {
     pub effort: Option<String>,
     /// It asks for a stream.
     pub stream: bool,
+    /// It is only to keep the prompt in the cache.
+    pub warm: bool,
     /// The text of each user message.
     pub users: Vec<String>,
     /// The tool results at the very end, after the last reply.
@@ -221,10 +237,17 @@ pub fn asked(body: &str) -> Result<Asked, Error> {
         model: String,
         #[json(default)]
         stream: bool,
+        max_tokens: Option<u64>,
+        prompt_cache_options: Option<Caches>,
         output_config: Option<Thinks>,
         reasoning: Option<Thinks>,
         messages: Option<Vec<Said<'a>>>,
         input: Option<Vec<Said<'a>>>,
+    }
+    #[derive(Decode)]
+    struct Caches {
+        #[json(default)]
+        prewarm: bool,
     }
     #[derive(Decode)]
     struct Thinks {
@@ -241,6 +264,7 @@ pub fn asked(body: &str) -> Result<Asked, Error> {
         model: doc.model,
         effort: doc.output_config.or(doc.reasoning).and_then(|t| t.effort),
         stream: doc.stream,
+        warm: doc.max_tokens == Some(0) || doc.prompt_cache_options.is_some_and(|o| o.prewarm),
         ..Asked::default()
     };
     let said = doc.messages.or(doc.input);
