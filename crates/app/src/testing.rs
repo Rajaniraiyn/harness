@@ -42,6 +42,8 @@ pub struct ScriptTerm {
     script: VecDeque<(Duration, TermEvent)>,
     wait: Option<rt::Sleep>,
     interactive: bool,
+    /// Reports 0×0, as a pty nobody sized does.
+    sizeless: bool,
 }
 
 impl ScriptTerm {
@@ -58,7 +60,15 @@ impl ScriptTerm {
             script: VecDeque::new(),
             wait: None,
             interactive: true,
+            sizeless: false,
         }
+    }
+
+    /// A terminal that does not know its size (it wraps at 80×24).
+    pub fn sizeless() -> Self {
+        let mut t = Self::new(80, 24);
+        t.sizeless = true;
+        t
     }
 
     /// Not a terminal (piped stdin / stdout): size 0×0, writes still recorded.
@@ -106,7 +116,7 @@ impl Terminal for ScriptTerm {
     }
 
     fn size(&self) -> Size {
-        if !self.interactive {
+        if !self.interactive || self.sizeless {
             return Size { cols: 0, rows: 0 };
         }
         let (cols, rows) = lock(&self.seen).screen.size();

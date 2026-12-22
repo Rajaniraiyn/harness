@@ -69,21 +69,18 @@ fn run_chat(chat: Chat) -> u8 {
     if let Some(dir) = &env.state_dir {
         options = options.alt_svc_dir(dir);
     }
-    // No usable HTTP stack (e.g. no libcurl): the echo agent still works,
-    // and an endpoint turn reports why it cannot connect.
+    // Loads no HTTP stack yet: the echo agent needs none, and an endpoint
+    // turn reports a missing one.
     let net = match options.build() {
         Ok(c) => c,
-        Err(e) => match net::Client::builder()
-            .transport(Arc::new(Unavailable(e.to_string())))
-            .build()
-        {
-            Ok(c) => c,
-            Err(e) => {
-                eprintln!("harness: net: {e}");
-                return 1;
-            }
-        },
+        Err(e) => {
+            eprintln!("harness: net: {e}");
+            return 1;
+        }
     };
+    if matches!(config.agent, app::AgentConfig::Endpoint { .. }) {
+        net.warm_up();
+    }
     let caps = app::Caps {
         term: Box::new(term),
         fs: Arc::new(term::RealFs),
@@ -96,30 +93,5 @@ fn run_chat(chat: Chat) -> u8 {
             eprintln!("harness: {e}");
             1
         }
-    }
-}
-
-/// The transport when the platform's could not be opened.
-#[derive(Debug)]
-struct Unavailable(String);
-
-impl net::transport::Transport for Unavailable {
-    fn start(
-        &self,
-        _req: net::transport::Prepared,
-        _tx: net::transport::ChunkSender,
-    ) -> Result<(), net::NetError> {
-        Err(net::NetError::Connect(format!("no HTTP stack: {}", self.0)))
-    }
-
-    fn connect_ws(
-        &self,
-        _req: net::transport::Prepared,
-    ) -> net::transport::BoxFuture<
-        'static,
-        Result<Box<dyn net::transport::WsTransport>, net::NetError>,
-    > {
-        let msg = self.0.clone();
-        Box::pin(async move { Err(net::NetError::Connect(format!("no HTTP stack: {msg}"))) })
     }
 }

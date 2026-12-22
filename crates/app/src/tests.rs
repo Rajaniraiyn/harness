@@ -144,6 +144,18 @@ fn echo_reply_streams_above_the_prompt() {
     }
 }
 
+/// A serial line or a pty nobody sized reports 0×0: the session still paints.
+#[test]
+fn an_unknown_size_is_80_by_24() {
+    let term = ScriptTerm::sizeless()
+        .typed(5 * MS, "hi there")
+        .bytes(5 * MS, b"\r")
+        .bytes(Duration::from_secs(1), b"\x04");
+    let r = session(3, term, Arc::new(MemFs::new()), &Arc::default(), echo());
+    assert_eq!(r.status, 0);
+    assert!(r.has("> hi there"), "{:?}", r.lines());
+}
+
 #[test]
 fn history_is_recalled_from_the_state_dir() {
     let fs = Arc::new(MemFs::new());

@@ -143,7 +143,7 @@ impl Session {
             .history_file
             .then(|| env.state_dir.as_ref().map(|d| d.join(HISTORY_FILE)))
             .flatten();
-        let size = term.size();
+        let size = term.size().or_fallback();
         Self {
             term,
             mentions: Mentions::new(Arc::clone(&fs), env.cwd.clone()),
@@ -328,7 +328,7 @@ impl Session {
             // Never paint for the old geometry once a resize is known: the
             // terminal has already reflowed what was painted, and the
             // painter's reflow model works from the bytes it last wrote.
-            TermEvent::Resize(size) => self.resized(size),
+            TermEvent::Resize(size) => self.resized(size.or_fallback()),
             TermEvent::Resumed => {
                 self.painter.invalidate();
                 self.dirty = true;
@@ -685,8 +685,8 @@ impl Session {
     /// is still on its way would otherwise get a frame laid out for the old
     /// geometry (it narrows the race; see docs/notes/app.md).
     fn sync_size(&mut self) {
-        let size = self.term.size();
-        if size.cols > 0 && size != self.size {
+        let size = self.term.size().or_fallback();
+        if size != self.size {
             self.resized(size);
         }
     }

@@ -134,6 +134,10 @@ pub trait Transport: Send + Sync + 'static {
     fn learns_alt_svc(&self) -> bool {
         false
     }
+
+    /// Load what the first request would load ([`crate::Client::warm_up`];
+    /// runs on `rt`'s blocking lane). Default: nothing.
+    fn warm_up(&self) {}
 }
 
 /// One open `WebSocket`. Dropping it closes the socket.

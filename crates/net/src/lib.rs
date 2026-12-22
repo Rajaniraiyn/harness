@@ -115,7 +115,7 @@ impl Client {
     /// A client with default options.
     ///
     /// # Errors
-    /// The platform backend is unavailable (e.g. no usable libcurl).
+    /// The platform backend cannot honour the options.
     pub fn new() -> Result<Self, NetError> {
         Self::with_options(ClientOptions::default())
     }
@@ -146,6 +146,15 @@ impl Client {
                 alt_svc,
             }),
         })
+    }
+
+    /// Load the OS stack on `rt`'s blocking lane now instead of inside the
+    /// first request (on Linux: `dlopen` of libcurl and its TLS libraries,
+    /// several milliseconds). Optional; never fails: the first request
+    /// reports a missing stack.
+    pub fn warm_up(&self) {
+        let transport = Arc::clone(&self.inner.transport);
+        drop(rtx::spawn_blocking(move || transport.warm_up()));
     }
 
     /// Perform an HTTP request. Resolves at the final status and headers;

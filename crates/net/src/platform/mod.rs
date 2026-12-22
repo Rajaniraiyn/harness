@@ -37,11 +37,18 @@ mod winlogic;
 /// handle until the first request).
 ///
 /// # Errors
-/// The backend is unavailable (no usable libcurl; an option the stack
-/// cannot honour).
+/// An option the stack cannot honour. A missing stack (no libcurl) fails
+/// the first request instead.
+#[cfg_attr(
+    target_os = "linux",
+    expect(
+        clippy::unnecessary_wraps,
+        reason = "the other stacks can refuse an option"
+    )
+)]
 pub(crate) fn open(options: &Arc<ClientOptions>) -> Result<Arc<dyn Transport>, NetError> {
     #[cfg(all(target_os = "linux", not(kani)))]
-    return curl::Curl::open(options).map(|t| Arc::new(t) as Arc<dyn Transport>);
+    return Ok(Arc::new(curl::Curl::open(options)));
     #[cfg(all(windows, not(kani)))]
     return windows::WinHttp::open(options).map(|t| Arc::new(t) as Arc<dyn Transport>);
     #[cfg(all(target_vendor = "apple", not(kani)))]

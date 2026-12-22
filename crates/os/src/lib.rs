@@ -26,6 +26,29 @@ pub struct Size {
     pub rows: u16,
 }
 
+impl Size {
+    /// What a terminal is taken to be when it does not say (a serial line, a
+    /// pty nobody sized): the classic 80×24.
+    pub const FALLBACK: Self = Self { cols: 80, rows: 24 };
+
+    /// `self`, with an unknown (0) dimension taken from [`Self::FALLBACK`].
+    #[must_use]
+    pub const fn or_fallback(self) -> Self {
+        Self {
+            cols: if self.cols == 0 {
+                Self::FALLBACK.cols
+            } else {
+                self.cols
+            },
+            rows: if self.rows == 0 {
+                Self::FALLBACK.rows
+            } else {
+                self.rows
+            },
+        }
+    }
+}
+
 /// Something the terminal produced.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]

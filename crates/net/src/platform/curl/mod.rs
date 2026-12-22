@@ -64,17 +64,14 @@ impl std::fmt::Debug for Curl {
 }
 
 impl Curl {
-    /// A transport for `options` once a usable libcurl is loaded.
-    ///
-    /// # Errors
-    /// No libcurl ([`NetError::Io`]) or none that qualifies
-    /// ([`NetError::Unsupported`]).
-    pub(crate) fn open(options: &Arc<ClientOptions>) -> Result<Self, NetError> {
-        ffi::api()?;
-        Ok(Self {
+    /// A transport for `options`. libcurl (and the ~25 libraries it pulls
+    /// in) loads with the first request, which reports [`NetError::Io`] when
+    /// there is none and [`NetError::Unsupported`] when none qualifies.
+    pub(crate) fn open(options: &Arc<ClientOptions>) -> Self {
+        Self {
             options: Arc::clone(options),
             running: Mutex::new(None),
-        })
+        }
     }
 
     /// The running reactor, started on first use (and again after its
@@ -220,6 +217,11 @@ impl Transport for Curl {
 
     fn learns_alt_svc(&self) -> bool {
         true
+    }
+
+    fn warm_up(&self) {
+        // A failure is kept for the first request to report.
+        let _ = ffi::api();
     }
 }
 
