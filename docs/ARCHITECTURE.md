@@ -68,7 +68,7 @@ WebAssembly to keep it so.
 | a tool, an MCP server, a subagent | an `agent::Tool` in `hub::Setup::tools` | it reports output while it runs |
 | a `/` command | a row in `app::command::COMMANDS` and its arm in `run` | menu, help and pipes read the table |
 | what a model can be asked for, by name | `llm::Protocol::efforts` | `/effort` offers it |
-| a question in place of the input line | an `app::picker::Question`: choices, each a command line | keys, search, painting |
+| a question in place of the input line | an `app::picker::Question`: a command, and choices for its argument | keys, search, painting |
 | another front end (a GUI, an editor) | a program that speaks `proto` to the hub | sessions are shared with the terminals |
 | a program with the core inside | `hub::Hub` with your own `Prepare`, `attach`ed over `proto::pipe` | |
 | another way to reach the hub | an `os::Conn` (and, over a network, who may connect) | |

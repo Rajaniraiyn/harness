@@ -235,8 +235,8 @@ The front end: reads `os::Terminal` events, decodes with `vt`, edits with `edit`
 paints with `paint`; mentions via `find` (index loaded through `os::Fs`),
 `/` commands menu; what the hub tells is shown by `Transcript` (pure) and
 printed above the prompt. A `Question` (`/model`, `/effort`, `/resume`, leaving
-during a reply) takes the prompt's place: it is data, choices that each run a
-command line. Non-interactive: plain lines in, plain replies out.
+during a reply) takes the prompt's place: it is data, a command and choices for
+its argument. Non-interactive: plain lines in, plain replies out.
 
 Entry point (stable contract for the binary and the simulator):
 
