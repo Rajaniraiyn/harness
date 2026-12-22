@@ -204,7 +204,10 @@ def pending(lane: str | None = None) -> list[tuple[str, dict]]:
 def recover() -> None:
     for p in RUNNING.glob("*.json"):
         job = read_json(p)
-        if job is None or (DONE / p.name).exists():
+        if (DONE / p.name).exists():
+            p.unlink(missing_ok=True)  # finished: nobody may join it any more
+            continue
+        if job is None:
             continue
         pid = job.get("executor", 0)
         if pid == -1 and time.time() - p.stat().st_mtime < 10:
@@ -361,13 +364,12 @@ def launch(jid: str, job: dict) -> bool:
     job["executor"] = -1  # being spawned: recover() must not requeue it yet
     write_json(RUNNING / f"{jid}.json", job)
     with open(LOGS / f"{jid}.exec.err", "w") as err:
-        proc = subprocess.Popen(
+        subprocess.Popen(
             [sys.executable, "-I", str(Path(__file__).resolve()), "__exec", jid],
             cwd=str(ROOT), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=err,
             start_new_session=True, pass_fds=slots.fds(),
         )
-    job["executor"] = proc.pid
-    write_json(RUNNING / f"{jid}.json", job)
+    # The executor records its own pid: a write here could undo its `finish`.
     slots.close()
     return True
 
@@ -375,8 +377,8 @@ def launch(jid: str, job: dict) -> bool:
 # ── caller side ──────────────────────────────────────────────────────────────
 
 
-def follow(jid: str) -> int:
-    log_path, offset, announced = LOGS / f"{jid}.log", 0, False
+def follow(jid: str, mine: dict) -> int:
+    log_path, offset, announced, missing = LOGS / f"{jid}.log", 0, False, 0
     while True:
         if log_path.exists():
             with open(log_path, "rb") as f:
@@ -406,6 +408,12 @@ def follow(jid: str) -> int:
                 ahead = ids.index(jid) if jid in ids else 0
                 print(f"[q] waiting in lane {job['lane']} ({ahead} ahead): {' '.join(job['argv'])}", flush=True)
                 announced = True
+        # Pruned between our finding it and joining it (its last waiter left):
+        # queue it again. One miss may just be a rename in progress.
+        missing = 0 if job is not None or (RUNNING / f"{jid}.json").exists() else missing + 1
+        if missing >= 3 and not (DONE / f"{jid}.json").exists():
+            add_waiter(jid)
+            write_json(PENDING / f"{jid}.json", mine)
         time.sleep(POLL)
 
 
@@ -429,7 +437,7 @@ def submit(argv: list[str]) -> int:
 
     signal.signal(signal.SIGINT, bail)
     signal.signal(signal.SIGTERM, bail)
-    return follow(jid)
+    return follow(jid, job)
 
 
 def status() -> int:
