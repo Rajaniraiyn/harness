@@ -42,7 +42,7 @@ pub(crate) struct Shared {
     /// The cooked modes found when the raw session started.
     saved: Slot<Option<Termios>>,
     /// `Modes::restore` of the session.
-    restore: Slot<Vec<u8>>,
+    restore: Slot<&'static [u8]>,
     /// The session's input (termios) and output (restore bytes) fds.
     input: AtomicI32,
     output: AtomicI32,
@@ -53,7 +53,7 @@ impl Shared {
         Self {
             lease: Lease::new(),
             saved: Slot::new(None),
-            restore: Slot::new(Vec::new()),
+            restore: Slot::new(&[]),
             input: AtomicI32::new(-1),
             output: AtomicI32::new(-1),
         }
@@ -414,7 +414,7 @@ pub(crate) struct Console {
     /// `Some` during a raw session: the modes to (re)apply.
     raw: Option<Termios>,
     /// `Modes::enable` of the session, written again on resume.
-    enable: Vec<u8>,
+    enable: &'static [u8],
     /// Reactor registrations of duplicates of the input fd and the self-pipe.
     ready: Option<[rt::Registration; 2]>,
     /// Dispositions replaced for the current raw session.
@@ -461,7 +461,7 @@ impl Console {
             fds,
             wake,
             raw: None,
-            enable: Vec::new(),
+            enable: &[],
             ready: None,
             replaced: Vec::new(),
             resumed: false,
@@ -585,7 +585,7 @@ impl Console {
             let undo = unsafe { SHARED.restore.get() };
             write_all(self.fds.output(), undo)?;
         }
-        write_all(self.fds.output(), &self.enable)
+        write_all(self.fds.output(), self.enable)
     }
 
     /// Job-control stop (the app's Ctrl+Z): cooked modes, `SIGTSTP`, and

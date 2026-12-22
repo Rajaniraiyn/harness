@@ -34,9 +34,15 @@ impl Suggestion {
     /// A suggestion inserting `insert`, labelled with it (trailing whitespace trimmed).
     pub fn new(insert: impl Into<String>) -> Self {
         let insert = insert.into();
+        let label = insert.trim_end().to_owned();
+        Self::labelled(insert, label)
+    }
+
+    /// A suggestion inserting `insert`, shown as `label`.
+    pub fn labelled(insert: impl Into<String>, label: impl Into<String>) -> Self {
         Self {
-            label: insert.trim_end().to_owned(),
-            insert,
+            insert: insert.into(),
+            label: label.into(),
             ..Self::default()
         }
     }

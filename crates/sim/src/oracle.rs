@@ -222,6 +222,12 @@ fn exchanges(o: &Outcome<'_>, t: usize, turn: &Turn, bad: &mut Vec<String>) {
                 turn.model
             ));
         }
+        if asked.effort.as_deref() != turn.effort {
+            bad.push(format!(
+                "exchange {i}: effort {:?}, want {:?}",
+                asked.effort, turn.effort
+            ));
+        }
         users(i, &asked.users, said, bad);
         // Why it was sent, and with what results.
         let results = &asked.results;

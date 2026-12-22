@@ -13,12 +13,10 @@ use llm::{
 pub const MAX_RETRIES: u32 = 4;
 /// The longest a server may make us wait.
 const MAX_WAIT: Duration = Duration::from_secs(60);
-/// Output tokens to ask for where the model's own limit is not lower.
-const MAX_OUTPUT: u64 = 64_000;
 /// What the model reads about a tool call the user stopped.
 pub const CANCELLED: &str = "The user cancelled this.";
 
-/// Which model answers, and where.
+/// Which model answers, where, and how.
 #[derive(Clone, Debug)]
 pub struct Model {
     /// The server.
@@ -27,6 +25,8 @@ pub struct Model {
     pub id: String,
     /// The most tokens it generates, if known.
     pub max_output: Option<u64>,
+    /// How hard it thinks; its default if `None`.
+    pub effort: Option<String>,
 }
 
 /// What stays the same for a whole conversation (changing it would void
@@ -37,8 +37,6 @@ pub struct Config {
     pub system: String,
     /// Tools on offer.
     pub tools: Vec<Tool>,
-    /// How hard to think; the model's default if `None`.
-    pub effort: Option<String>,
 }
 
 /// What to do next.
@@ -184,13 +182,7 @@ impl Agent {
             self.state = State::Waiting { retries };
             return Step::Wait(wait.min(MAX_WAIT), error);
         }
-        if !silent {
-            // Whatever it was about to do, it did not get to say so.
-            self.log.push(Message::Assistant(Reply {
-                stop: Stop::Unfinished,
-                ..reply
-            }));
-        }
+        self.interrupted(reply);
         Step::Done(Outcome::Failed(error))
     }
 
@@ -242,15 +234,7 @@ impl Agent {
     pub fn cancel(&mut self) {
         match core::mem::replace(&mut self.state, State::Idle) {
             State::Idle | State::Waiting { .. } => {}
-            State::Calling { stream, .. } => {
-                let reply = stream.into_reply();
-                if !reply.content.is_empty() {
-                    self.log.push(Message::Assistant(Reply {
-                        stop: Stop::Unfinished,
-                        ..reply
-                    }));
-                }
-            }
+            State::Calling { stream, .. } => self.interrupted(stream.into_reply()),
             State::Running(slots) => {
                 let results = slots
                     .into_iter()
@@ -258,6 +242,17 @@ impl Agent {
                     .collect();
                 self.log.push(Message::Tools(results));
             }
+        }
+    }
+
+    /// Keep what there is of a reply that was cut. Whatever it was about to
+    /// do, it did not get to say so.
+    fn interrupted(&mut self, reply: Reply) {
+        if !reply.content.is_empty() {
+            self.log.push(Message::Assistant(Reply {
+                stop: Stop::Unfinished,
+                ..reply
+            }));
         }
     }
 
@@ -271,8 +266,8 @@ impl Agent {
             max_output: self
                 .model
                 .max_output
-                .map_or(MAX_OUTPUT, |n| n.min(MAX_OUTPUT)),
-            effort: self.config.effort.as_deref(),
+                .map_or(Prompt::MAX_OUTPUT, |n| n.min(Prompt::MAX_OUTPUT)),
+            effort: self.model.effort.as_deref(),
         });
         self.state = State::Calling {
             stream: provider.stream(),

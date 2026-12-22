@@ -3,11 +3,11 @@
 use sim::runner::{self, SCENARIOS};
 use sim::scenario::Shrink;
 
-/// Every seed in `tests/regressions/dst-seeds.txt` passes.
-#[test]
-fn regressions_replay() {
+/// Every seed in `tests/regressions/dst-seeds.txt` passes: the `part`th of
+/// each eight here (tests run side by side).
+fn replay(part: usize) {
     let mut bad = Vec::new();
-    for (name, seed) in runner::regressions() {
+    for (name, seed) in runner::regressions().into_iter().skip(part).step_by(8) {
         let Some(r) = runner::run(&name, seed, false) else {
             bad.push(format!("{name} {seed}: unknown scenario"));
             continue;
@@ -17,6 +17,26 @@ fn regressions_replay() {
         }
     }
     assert!(bad.is_empty(), "regressions fail:\n{}", bad.join("\n"));
+}
+
+macro_rules! replays {
+    ($($name:ident $part:literal)+) => {
+        $(#[test]
+        fn $name() {
+            replay($part);
+        })+
+    };
+}
+
+replays! {
+    regressions_0 0
+    regressions_1 1
+    regressions_2 2
+    regressions_3 3
+    regressions_4 4
+    regressions_5 5
+    regressions_6 6
+    regressions_7 7
 }
 
 /// A few seeds of every scenario, each run twice.

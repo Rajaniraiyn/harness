@@ -283,11 +283,7 @@ impl os::Fs for SimFs {
         })
     }
 
-    fn write_atomic<'a>(
-        &'a self,
-        path: &'a Path,
-        bytes: &'a [u8],
-    ) -> BoxFuture<'a, io::Result<()>> {
+    fn write_atomic<'a>(&'a self, path: &'a Path, bytes: Vec<u8>) -> BoxFuture<'a, io::Result<()>> {
         Box::pin(async move {
             let d = self.fault(path, true)?;
             delay(d).await;
@@ -299,7 +295,7 @@ impl os::Fs for SimFs {
                     "sim: is a directory",
                 ));
             }
-            put(&mut t, &p, bytes.to_vec());
+            put(&mut t, &p, bytes);
             t.writes += 1;
             Ok(())
         })

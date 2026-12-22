@@ -44,6 +44,7 @@ struct Input {
 #[derive(Debug)]
 pub(crate) struct Shell {
     program: &'static str,
+    spec: llm::Tool,
 }
 
 impl Shell {
@@ -58,12 +59,17 @@ impl Shell {
         } else {
             "sh"
         };
-        Self { program }
-    }
-
-    /// What the model and the user call it.
-    pub(crate) fn name(&self) -> &'static str {
-        self.program
+        let spec = llm::Tool {
+            name: program.into(),
+            description: format!(
+                "Run a {program} command and get its output (stdout and stderr) and exit status. \
+                 Each call is a new shell in the working directory: `cd` and variables do not \
+                 carry over. There is no terminal and no input. Long output is cut in the middle."
+            )
+            .into(),
+            schema: Input::SCHEMA.into(),
+        };
+        Self { program, spec }
     }
 
     #[expect(
@@ -92,18 +98,8 @@ impl Shell {
 }
 
 impl Tool for Shell {
-    fn spec(&self) -> llm::Tool {
-        llm::Tool {
-            name: self.program.into(),
-            description: format!(
-                "Run a {} command and get its output (stdout and stderr) and exit status. Each \
-                 call is a new shell in the working directory: `cd` and variables do not carry \
-                 over. There is no terminal and no input. Long output is cut in the middle.",
-                self.program
-            )
-            .into(),
-            schema: Input::SCHEMA.into(),
-        }
+    fn spec(&self) -> &llm::Tool {
+        &self.spec
     }
 
     fn start(&self, input: &str) -> Box<dyn Running + Send> {

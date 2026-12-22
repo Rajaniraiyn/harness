@@ -23,6 +23,8 @@ const TOOL: Style = Style::PLAIN.fg(Color::Ansi(6));
 const MAX_LINE: usize = 16 << 10;
 /// Bytes shown of one line of a tool's output.
 const MAX_OUTPUT_LINE: usize = 2 << 10;
+/// Bytes of a tool's title kept for the footer.
+const MAX_STATUS: usize = 512;
 /// Lines of a tool's output shown at its start.
 const HEAD: usize = 10;
 
@@ -33,7 +35,8 @@ pub(crate) type Print<'a> = &'a mut dyn FnMut(&[Span<'_>]);
 #[derive(Clone, Debug, Default)]
 struct Shown {
     nth: usize,
-    title: String,
+    /// Until it is printed.
+    title: Option<String>,
     /// Lines not printed yet; the calls before this one come first.
     lines: Vec<String>,
     /// How many lines there were.
@@ -43,7 +46,6 @@ struct Shown {
     /// `tail` is a finished line, held back in case it is the last.
     held: bool,
     done: bool,
-    begun: bool,
 }
 
 impl Shown {
@@ -120,7 +122,7 @@ impl Transcript {
     /// The line still being written.
     pub(crate) fn live(&self) -> Span<'_> {
         match self.calls.front() {
-            Some(call) if call.begun && !call.held => Span::new(&call.tail, DIM),
+            Some(call) if call.title.is_none() && !call.held => Span::new(&call.tail, DIM),
             Some(_) => Span::default(),
             None => Span::new(&self.tail, self.style()),
         }
@@ -153,7 +155,7 @@ impl Transcript {
                 self.end_prose(print);
                 self.calls.push_back(Shown {
                     nth,
-                    title: title(&name, &input),
+                    title: Some(title(&name, &input)),
                     ..Shown::default()
                 });
                 self.show_calls(print);
@@ -259,11 +261,11 @@ impl Transcript {
     fn show_calls(&mut self, print: Print<'_>) {
         while let Some(call) = self.calls.front_mut() {
             let mut lines = std::mem::take(&mut call.lines);
-            let begins = !std::mem::replace(&mut call.begun, true);
             let done = call.done;
-            if begins {
-                let title = std::mem::take(&mut call.title);
-                self.status = format!("running {title}");
+            if let Some(title) = call.title.take() {
+                // A row at most is shown of it, however long the command.
+                let start = &title[..title.floor_char_boundary(MAX_STATUS)];
+                self.status = format!("running {start}");
                 self.part(print);
                 print(&[Span::new(&title, TOOL)]);
             }

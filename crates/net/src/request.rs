@@ -78,6 +78,18 @@ impl Request {
         Ok(self)
     }
 
+    /// Set (replace) a header that may hold a credential under any name: it
+    /// stays out of `Debug` and is never sent to another origin.
+    ///
+    /// # Errors
+    /// [`NetError::Invalid`] for an invalid name or value.
+    pub fn secret_header(self, name: &'static str, value: &str) -> Result<Self, NetError> {
+        let mut value = HeaderValue::try_from(value)
+            .map_err(|_| NetError::Invalid(format!("header value for {name:?}")))?;
+        value.set_sensitive(true);
+        self.header(name, value)
+    }
+
     /// A raw body (no `Content-Type`).
     #[must_use]
     pub fn body(mut self, body: impl Into<Bytes>) -> Self {

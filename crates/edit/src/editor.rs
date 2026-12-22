@@ -53,10 +53,17 @@ pub enum Outcome {
 /// Screen-row motion, owned by the painter (it knows soft wrap and widths).
 pub trait Rows {
     /// The cursor after moving up to `rows` screen rows up (`up`) or down
-    /// from `cursor` in `text`; `None` when it cannot move at all (first /
+    /// from `cursor` in `text` with its `tokens`; `None` when it cannot move at all (first /
     /// last row). The editor snaps the result to a grapheme boundary
     /// outside tokens.
-    fn move_rows(&mut self, text: &str, cursor: usize, rows: usize, up: bool) -> Option<usize>;
+    fn move_rows(
+        &mut self,
+        text: &str,
+        tokens: &[Token],
+        cursor: usize,
+        rows: usize,
+        up: bool,
+    ) -> Option<usize>;
     /// Rows per page motion (≥ 1).
     fn page_rows(&self) -> usize;
 }
@@ -76,7 +83,14 @@ impl Default for BufferRows {
 }
 
 impl Rows for BufferRows {
-    fn move_rows(&mut self, text: &str, cursor: usize, rows: usize, up: bool) -> Option<usize> {
+    fn move_rows(
+        &mut self,
+        text: &str,
+        _: &[Token],
+        cursor: usize,
+        rows: usize,
+        up: bool,
+    ) -> Option<usize> {
         let cursor = cursor.min(text.len());
         let ls = line_start(text, cursor);
         let col = seg::cols(text.get(ls..cursor)?);
@@ -453,7 +467,7 @@ impl Editor {
             Action::MoveBufEnd => self.motion(Buffer::move_buf_end),
             Action::MoveUp | Action::MoveDown => {
                 let up = action == Action::MoveUp;
-                match rows.move_rows(self.buf.text(), self.buf.cursor(), 1, up) {
+                match rows.move_rows(self.buf.text(), self.buf.tokens(), self.buf.cursor(), 1, up) {
                     Some(p) => self.motion(|b| b.set_cursor(p)),
                     None => self.history_step(up),
                 }
@@ -462,6 +476,7 @@ impl Editor {
                 let n = rows.page_rows().max(1);
                 match rows.move_rows(
                     self.buf.text(),
+                    self.buf.tokens(),
                     self.buf.cursor(),
                     n,
                     action == Action::PageUp,

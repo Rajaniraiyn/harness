@@ -68,12 +68,12 @@ pub enum TermEvent {
 /// Bytes the OS layer writes when it gives the terminal back — on normal
 /// exit and also from a signal handler or the panic hook — so a crash never
 /// leaves the terminal in raw mode with paste/keyboard protocols enabled.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Modes {
     /// Written after entering raw mode (e.g. bracketed paste, kitty keyboard).
-    pub enable: Vec<u8>,
+    pub enable: &'static [u8],
     /// Written before leaving raw mode, and on every abnormal exit.
-    pub restore: Vec<u8>,
+    pub restore: &'static [u8],
 }
 
 /// The interactive terminal (or console).
@@ -134,8 +134,7 @@ pub trait Fs: Send + Sync {
     /// Stat a path (following symlinks).
     fn metadata<'a>(&'a self, path: &'a Path) -> BoxFuture<'a, io::Result<Meta>>;
     /// Replace a file atomically (temporary file in the same directory, then rename).
-    fn write_atomic<'a>(&'a self, path: &'a Path, bytes: &'a [u8])
-    -> BoxFuture<'a, io::Result<()>>;
+    fn write_atomic<'a>(&'a self, path: &'a Path, bytes: Vec<u8>) -> BoxFuture<'a, io::Result<()>>;
 }
 
 /// The process environment the app is started with (passed in, never read

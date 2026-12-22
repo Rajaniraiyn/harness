@@ -39,6 +39,12 @@ pub trait Protocol: fmt::Debug + Sync {
         None
     }
 
+    /// How hard `model` can be asked to think, least first, as far as its
+    /// name tells ([`Prompt::effort`] takes others too).
+    fn efforts(&self, _model: &str) -> &'static [&'static str] {
+        &[]
+    }
+
     /// Where the models are listed (below the base URL), after a page's
     /// [`ModelPage::next`].
     fn models(&self, after: Option<&str>) -> String;
@@ -118,6 +124,9 @@ pub struct Prompt<'a> {
 }
 
 impl<'a> Prompt<'a> {
+    /// Output tokens to ask for where the model's own limit is not lower.
+    pub const MAX_OUTPUT: u64 = 64_000;
+
     /// Just a conversation: no instructions, no tools, 64k output tokens.
     pub fn new(model: &'a str, messages: &'a [Message]) -> Self {
         Self {
@@ -125,7 +134,7 @@ impl<'a> Prompt<'a> {
             system: "",
             tools: &[],
             messages,
-            max_output: 64_000,
+            max_output: Self::MAX_OUTPUT,
             effort: None,
         }
     }

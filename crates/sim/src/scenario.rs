@@ -49,6 +49,8 @@ pub struct Turn {
     pub cancel: bool,
     /// The model its requests should name, as `provider/id`.
     pub model: String,
+    /// The effort they should ask for.
+    pub effort: Option<&'static str>,
     /// A `/clear` ran before it (everything above may be gone).
     pub cleared_before: bool,
     /// A resize hit while it was being typed: the painter may leave a
@@ -312,6 +314,7 @@ pub fn generate_with(seed: u64, search: bool, shrink: Shrink) -> Session {
         turns: Vec::new(),
         fixed: Vec::new(),
         model: model.clone(),
+        effort: None,
         files: repo_paths(seed, files),
         last_message: None,
         cleared: false,
@@ -358,6 +361,7 @@ struct Gen {
     turns: Vec<Turn>,
     fixed: Vec<(usize, Shape)>,
     model: String,
+    effort: Option<&'static str>,
     files: Vec<String>,
     /// The previous submission, when it was a message (for recall).
     last_message: Option<Vec<Piece>>,
@@ -411,6 +415,7 @@ impl Gen {
                 nonce,
                 cancel: false,
                 model: self.model.clone(),
+                effort: self.effort,
                 cleared_before: false,
                 may_repeat: false,
                 replies_may_repeat: false,
@@ -494,6 +499,14 @@ impl Gen {
 
     fn command_help(&mut self) {
         self.command("/help");
+        // (No draw of its own: known seeds keep their sessions.)
+        let (level, effort) = [
+            ("low", Some("low")),
+            ("max", Some("max")),
+            ("default", None),
+        ][self.script.len() % 3];
+        self.command(&format!("/effort {level}"));
+        self.effort = effort;
     }
 
     fn command_model(&mut self) {
@@ -508,6 +521,13 @@ impl Gen {
             &model
         };
         self.command(&format!("/model {name}"));
+        // Only a model known to take it keeps the effort.
+        if !["gpt-5", "gpt-6", "gpt-7"]
+            .iter()
+            .any(|m| model.ends_with(m))
+        {
+            self.effort = None;
+        }
         self.model = model;
     }
 
@@ -529,43 +549,11 @@ impl Gen {
     fn message(&mut self, t: usize) {
         let nonce = nonce(&mut self.rng, 'm', t);
         let mut pieces: Vec<Piece> = Vec::new();
-        let mut text = String::new();
         let mut keys: Vec<Act> = Vec::new();
         if let Some(sent) = self.recall(&mut keys) {
             pieces = sent;
         } else {
-            // Plain words with verified edits.
-            let mut model = Editor::new();
-            let n = self.rng.urange(1, 8);
-            for i in 0..n {
-                if i > 0 {
-                    if self.rng.chance(1, 6) {
-                        keys.push(Act::Type("\n".into()));
-                        apply(&mut model, &[Action::Newline]);
-                        text.push('\n');
-                    } else {
-                        keys.push(Act::Type(" ".into()));
-                        apply(&mut model, &[Action::Insert(' ')]);
-                        text.push(' ');
-                    }
-                }
-                let w = *self.rng.pick(WORDS);
-                keys.push(Act::Type(w.to_owned()));
-                apply(
-                    &mut model,
-                    &w.chars().map(Action::Insert).collect::<Vec<_>>(),
-                );
-                text.push_str(w);
-                if self.rng.chance(1, 4) {
-                    self.edit(&mut model, &text, &mut keys);
-                }
-            }
-            if self.rng.chance(1, 5) {
-                let p = format!(" pasted {}\nsecond line", self.rng.pick(WORDS));
-                keys.push(Act::Paste(p.clone()));
-                text.push_str(&p);
-            }
-            pieces.push(Piece::Text(text.clone()));
+            pieces.push(Piece::Text(self.words(&mut keys)));
         }
         if !self.files.is_empty() && self.rng.chance(1, 2) {
             let path = self.rng.pick(&self.files).clone();
@@ -624,6 +612,7 @@ impl Gen {
             nonce,
             cancel: cancel.is_some(),
             model: self.model.clone(),
+            effort: self.effort,
             cleared_before: std::mem::take(&mut self.cleared),
             may_repeat: resized || self.key_resizes,
             replies_may_repeat: resized_live || self.key_resizes,
@@ -633,6 +622,42 @@ impl Gen {
             sent.push(pieces.clone());
         }
         self.last_message = Some(pieces);
+    }
+
+    /// Plain words with verified edits, and their text.
+    fn words(&mut self, keys: &mut Vec<Act>) -> String {
+        let mut text = String::new();
+        let mut model = Editor::new();
+        let n = self.rng.urange(1, 8);
+        for i in 0..n {
+            if i > 0 {
+                if self.rng.chance(1, 6) {
+                    keys.push(Act::Type("\n".into()));
+                    apply(&mut model, &[Action::Newline]);
+                    text.push('\n');
+                } else {
+                    keys.push(Act::Type(" ".into()));
+                    apply(&mut model, &[Action::Insert(' ')]);
+                    text.push(' ');
+                }
+            }
+            let w = *self.rng.pick(WORDS);
+            keys.push(Act::Type(w.to_owned()));
+            apply(
+                &mut model,
+                &w.chars().map(Action::Insert).collect::<Vec<_>>(),
+            );
+            text.push_str(w);
+            if self.rng.chance(1, 4) {
+                self.edit(&mut model, &text, keys);
+            }
+        }
+        if self.rng.chance(1, 5) {
+            let p = format!(" pasted {}\nsecond line", self.rng.pick(WORDS));
+            keys.push(Act::Paste(p.clone()));
+            text.push_str(&p);
+        }
+        text
     }
 
     /// Sometimes start from a message sent before: Up, or Ctrl+R.

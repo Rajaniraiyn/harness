@@ -85,8 +85,7 @@ pub(crate) fn suggestion(m: &find::Match, quote: &str) -> Suggestion {
     let in_name = m.positions[split..].iter().map(|&p| p - base).collect();
     // Files and folders both get a token label so Enter attaches either;
     // Tab into a folder skips the token (the editor).
-    Suggestion::new(mention_text(path, quote))
-        .label(name)
+    Suggestion::labelled(mention_text(path, quote), name)
         .detail(folder)
         .marks(in_name, in_folder)
         .token(format!("@{}", name.trim_end_matches('/')))
@@ -164,6 +163,7 @@ pub(crate) struct Mentions {
     fs: Arc<dyn os::Fs>,
     cwd: PathBuf,
     repo: Option<find::Repo>,
+    /// When `files` was read.
     stamp: Option<Stamp>,
     files: Option<find::Files>,
     loading: Option<rt::JoinHandle<Loaded>>,
@@ -203,8 +203,7 @@ impl Mentions {
         }
         let fs = Arc::clone(&self.fs);
         let (cwd, repo, stamp) = (self.cwd.clone(), self.repo.clone(), self.stamp);
-        let known = self.files.is_some().then_some(stamp).flatten();
-        self.loading = Some(rt::spawn(load(fs, cwd, repo, known)));
+        self.loading = Some(rt::spawn(load(fs, cwd, repo, stamp)));
     }
 
     /// Suggestions for the mention the cursor is in, if any.

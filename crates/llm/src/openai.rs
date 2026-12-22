@@ -410,6 +410,15 @@ impl Protocol for OpenAi {
         model.starts_with("gpt") || model.strip_prefix('o').is_some_and(o_series)
     }
 
+    fn efforts(&self, model: &str) -> &'static [&'static str] {
+        if reasons(model) {
+            // Some take fewer, some also `none` or `minimal`.
+            &["low", "medium", "high", "xhigh", "max"]
+        } else {
+            &[]
+        }
+    }
+
     fn headers(&self, to: &Provider, headers: &mut Vec<(&'static str, String)>) {
         headers.extend(to.bearer_header());
     }

@@ -4,7 +4,7 @@
 use std::ffi::OsString;
 use std::sync::Arc;
 
-use llm::Provider;
+use llm::{Anthropic, OpenAi, Protocol, Provider};
 
 pub(crate) const VERSION: &str = concat!("harness ", env!("CARGO_PKG_VERSION"), "\n");
 
@@ -24,7 +24,6 @@ Environment:
   OPENAI_BASE_URL       need no key
   HARNESS_MODEL         The model to start with: `id` or `provider/id`
                         (/model lists them)
-  HARNESS_EFFORT        How hard it thinks, such as low, medium or high
 
 Options:
   -h, --help     Print this help
@@ -75,29 +74,30 @@ pub(crate) fn config(
         (!value.is_empty()).then(|| value.to_owned())
     };
     let mut providers = Vec::new();
-    let mut add = |mut provider: Provider, base: Option<String>| {
-        if let Some(base) = base {
-            provider = Provider {
-                name: provider.name,
-                bearer: provider.bearer,
-                ..Provider::new(provider.protocol, &base, &provider.key)
-            };
-        }
-        providers.push(Arc::new(provider));
+    let mut add = |protocol: &'static dyn Protocol,
+                   base: Option<String>,
+                   home: &str,
+                   key: Option<String>,
+                   bearer| {
+        let mut to = Provider::new(
+            protocol,
+            base.as_deref().unwrap_or(home),
+            &key.unwrap_or_default(),
+        );
+        to.bearer = bearer;
+        providers.push(Arc::new(to));
     };
     let base = var("ANTHROPIC_BASE_URL");
-    let token = var("ANTHROPIC_AUTH_TOKEN");
-    if let Some(key) = var("ANTHROPIC_API_KEY") {
-        add(Provider::anthropic(&key), base);
-    } else if base.is_some() || token.is_some() {
+    let key = var("ANTHROPIC_API_KEY");
+    let token = var("ANTHROPIC_AUTH_TOKEN").filter(|_| key.is_none());
+    if base.is_some() || key.is_some() || token.is_some() {
         let bearer = token.is_some();
-        let provider = Provider::anthropic(&token.unwrap_or_default());
-        add(Provider { bearer, ..provider }, base);
+        add(&Anthropic, base, Anthropic::BASE, key.or(token), bearer);
     }
     let base = var("OPENAI_BASE_URL");
     let key = var("OPENAI_API_KEY");
     if base.is_some() || key.is_some() {
-        add(Provider::openai(&key.unwrap_or_default()), base);
+        add(&OpenAi, base, OpenAi::BASE, key, false);
     }
     if providers.is_empty() {
         return Err("no model to talk to: set ANTHROPIC_API_KEY or OPENAI_API_KEY (see --help)");
@@ -105,7 +105,6 @@ pub(crate) fn config(
     Ok(app::Config {
         providers,
         model: var("HARNESS_MODEL"),
-        effort: var("HARNESS_EFFORT"),
         system,
         first_message: prompt,
     })

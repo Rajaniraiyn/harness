@@ -205,18 +205,19 @@ fn write_messages(messages: &[Message], w: &mut Writer) {
     w.lit("]");
 }
 
-/// Claude models that think on their own terms: everything since 4.6. Other
-/// names (older models, other vendors behind a proxy) get no such options.
-fn adaptive(model: &str) -> bool {
-    let Some(rest) = model.strip_prefix("claude-") else {
-        return false;
+/// Claude models that think on their own terms, everything since 4.6, take
+/// an effort. Other names (older models, other vendors behind a proxy) get no
+/// such options.
+fn efforts(model: &str) -> &'static [&'static str] {
+    let version = |rest: &str| {
+        // claude-<family>-<major>[-<minor>…]; older ids put the number first.
+        let mut parts = rest.split('-').skip(1).map(|p| p.parse::<u32>().ok());
+        Some((parts.next()??, parts.next().flatten()))
     };
-    // claude-<family>-<major>[-<minor>…]; older ids put the number first.
-    let mut parts = rest.split('-').skip(1).map(|p| p.parse::<u32>().ok());
-    match (parts.next().flatten(), parts.next().flatten()) {
-        (Some(5..=99), _) => true,
-        (Some(4), Some(minor)) => (6..100).contains(&minor),
-        _ => false,
+    match model.strip_prefix("claude-").and_then(version) {
+        Some((5..100, _) | (4, Some(7..100))) => &["low", "medium", "high", "xhigh", "max"],
+        Some((4, Some(6))) => &["low", "medium", "high", "max"],
+        _ => &[],
     }
 }
 
@@ -409,6 +410,10 @@ impl Protocol for Anthropic {
         Some("claude-opus-5-6")
     }
 
+    fn efforts(&self, model: &str) -> &'static [&'static str] {
+        efforts(model)
+    }
+
     fn headers(&self, to: &Provider, headers: &mut Vec<(&'static str, String)>) {
         headers.push(("anthropic-version", "2026-10-21".to_owned()));
         if to.base == Self::BASE {
@@ -426,7 +431,7 @@ impl Protocol for Anthropic {
 
     fn prompt(&self, to: &Provider, p: &Prompt<'_>) -> (&'static str, String) {
         let first_party = to.base == Self::BASE;
-        let adaptive = adaptive(p.model);
+        let adaptive = !efforts(p.model).is_empty();
         let tools = p.tools.iter().map(|t| ToolSpec {
             name: &t.name,
             description: &t.description,
@@ -443,10 +448,8 @@ impl Protocol for Anthropic {
             thinking: adaptive.then_some(Adaptive {
                 display: "summarized",
             }),
-            output_config: p
-                .effort
-                .filter(|_| adaptive)
-                .map(|effort| Output { effort }),
+            // Asked for by name: whether the model takes it, the server says.
+            output_config: p.effort.map(|effort| Output { effort }),
             fallbacks: (first_party && falls_back(p.model)).then_some("default"),
             tools: (!p.tools.is_empty()).then(|| tools.collect()),
             system: (!p.system.is_empty()).then_some([System {

@@ -186,6 +186,8 @@ fn openai(s: &Script, quote: &mut dyn FnMut(&str) -> String) -> Vec<String> {
 pub struct Asked {
     /// The model.
     pub model: String,
+    /// How hard it is to think, if that is said.
+    pub effort: Option<String>,
     /// It asks for a stream.
     pub stream: bool,
     /// The text of each user message.
@@ -204,8 +206,14 @@ pub fn asked(body: &str) -> Result<Asked, Error> {
         model: String,
         #[json(default)]
         stream: bool,
+        output_config: Option<Thinks>,
+        reasoning: Option<Thinks>,
         messages: Option<Vec<Said<'a>>>,
         input: Option<Vec<Said<'a>>>,
+    }
+    #[derive(Decode)]
+    struct Thinks {
+        effort: Option<String>,
     }
     #[derive(Decode)]
     struct Said<'a> {
@@ -216,6 +224,7 @@ pub fn asked(body: &str) -> Result<Asked, Error> {
     let doc: Doc<'_> = json::decode(body)?;
     let mut asked = Asked {
         model: doc.model,
+        effort: doc.output_config.or(doc.reasoning).and_then(|t| t.effort),
         stream: doc.stream,
         ..Asked::default()
     };

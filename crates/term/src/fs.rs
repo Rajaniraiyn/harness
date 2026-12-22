@@ -24,13 +24,8 @@ impl Fs for RealFs {
         }))
     }
 
-    fn write_atomic<'a>(
-        &'a self,
-        path: &'a Path,
-        bytes: &'a [u8],
-    ) -> BoxFuture<'a, io::Result<()>> {
+    fn write_atomic<'a>(&'a self, path: &'a Path, bytes: Vec<u8>) -> BoxFuture<'a, io::Result<()>> {
         let path = path.to_path_buf();
-        let bytes = bytes.to_vec();
         Box::pin(rt::spawn_blocking(move || write_atomic(&path, &bytes)))
     }
 }
@@ -104,9 +99,9 @@ mod tests {
         let file = dir.join("sub").join("state.txt");
         let fs = RealFs;
         rt::run(async {
-            fs.write_atomic(&file, b"one").await.unwrap();
+            fs.write_atomic(&file, b"one".to_vec()).await.unwrap();
             assert_eq!(fs.read(&file).await.unwrap(), b"one");
-            fs.write_atomic(&file, b"second").await.unwrap();
+            fs.write_atomic(&file, b"second".to_vec()).await.unwrap();
             assert_eq!(fs.read(&file).await.unwrap(), b"second");
             let m = fs.metadata(&file).await.unwrap();
             assert!(m.is_file && !m.is_dir);

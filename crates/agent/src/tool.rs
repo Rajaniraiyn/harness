@@ -12,7 +12,7 @@ use crate::drive::{Progress, Running};
 pub trait Tool: Send + Sync {
     /// What the model is told about it. It must not change during a
     /// conversation.
-    fn spec(&self) -> llm::Tool;
+    fn spec(&self) -> &llm::Tool;
 
     /// Start it on `input`, a JSON object. An input it cannot use is
     /// answered with an error the model can act on ([`Ready`]).

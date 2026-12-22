@@ -1,6 +1,7 @@
 //! End-to-end: `run` under `rt::sim` with a scripted terminal over a
 //! `screen::Screen`, an in-memory filesystem and a scripted HTTP server.
 
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -110,12 +111,13 @@ struct Count;
 struct Counting(u64, u64, Option<rt::Sleep>);
 
 impl Tool for Count {
-    fn spec(&self) -> llm::Tool {
-        llm::Tool {
-            name: "count".into(),
-            description: "Counts.".into(),
-            schema: r#"{"type":"object"}"#.into(),
-        }
+    fn spec(&self) -> &llm::Tool {
+        const SPEC: &llm::Tool = &llm::Tool {
+            name: Cow::Borrowed("count"),
+            description: Cow::Borrowed("Counts."),
+            schema: Cow::Borrowed(r#"{"type":"object"}"#),
+        };
+        SPEC
     }
 
     fn start(&self, input: &str) -> Box<dyn Running + Send> {
@@ -267,7 +269,7 @@ fn a_reply_streams_above_the_prompt() {
         let s = r.seen.lock().unwrap();
         assert!(!s.raw, "raw mode left");
         assert!(
-            s.bytes.ends_with(&s.modes.restore),
+            s.bytes.ends_with(s.modes.restore),
             "restore bytes written last"
         );
         assert!(s.screen.marks().len() >= 2, "OSC 133 marks");
@@ -536,6 +538,47 @@ fn models_are_listed_and_completed() {
     assert!(r.has("model: openai/gpt-a"), "{:?}", r.lines());
 }
 
+#[test]
+fn effort_is_set_and_goes_with_the_model() {
+    let server = Server::with(["a", "b", "c", "d"].map(text));
+    let term = ScriptTerm::new(70, 40)
+        .typed(MS, "/effort hi\t\r") // the first match
+        .typed(MS, "one\r")
+        .typed(Duration::from_secs(1), "/model gpt-9\r")
+        .typed(MS, "two\r")
+        .typed(Duration::from_secs(1), "/model gpt-4o\r")
+        .typed(MS, "three\r")
+        .typed(Duration::from_secs(1), "/effort odd\r")
+        .typed(MS, "/effort\r")
+        .typed(MS, "four\r")
+        .bytes(Duration::from_secs(1), b"\x04");
+    let r = session(11, term, Arc::default(), &server, config());
+    let high = "model: anthropic/claude-opus-5-6 \u{b7} high effort";
+    assert!(r.has(high), "{:?}", r.lines());
+    assert!(r.has("effort: odd"));
+    let asked = server.asked.lock().unwrap();
+    let efforts: Vec<_> = asked.iter().map(|a| a.1.effort.as_deref()).collect();
+    assert_eq!(efforts, [Some("high"), Some("high"), None, Some("odd")]);
+}
+
+/// Up from a found line goes by its own text, not by the tokens of the
+/// draft it replaced.
+#[test]
+fn a_found_line_is_laid_out_as_itself() {
+    let term = ScriptTerm::new(60, 12)
+        .typed(MS, "abcdefghijklmnop\\\rabcdefghijklm\r")
+        .typed(Duration::from_secs(1), "@mai")
+        .bytes(20 * MS, b"\r")
+        .bytes(MS, b"\x12op")
+        .bytes(MS, b"\x1b[AX\r")
+        .bytes(Duration::from_secs(1), b"\x04");
+    let server = Arc::<Server>::default();
+    session(12, term, repo(), &server, config());
+    let asked = server.asked.lock().unwrap();
+    let last = asked.last().unwrap().1.users.last().unwrap();
+    assert_eq!(last, "abcdefghijklmXnop\nabcdefghijklm");
+}
+
 /// Run a session on pipes: the status and what was written.
 fn piped(term: ScriptTerm, server: &Arc<Server>, config: Config) -> (i32, String) {
     let r = session(10, term, Arc::default(), server, config);
@@ -574,7 +617,10 @@ fn piped_first_message_only() {
 fn piped_exit_and_failures() {
     let term = ScriptTerm::piped().bytes(MS, b"/nope\n/exit\nnot answered\n");
     let out = piped(term, &Arc::default(), config());
-    assert_eq!(out, (1, "error: unknown command /nope\n".into()));
+    assert_eq!(
+        out,
+        (1, "error: unknown command /nope (try /help)\n".into())
+    );
     let server = Server::with([Answer::Status(400, "no")]);
     let out = piped(ScriptTerm::piped().bytes(MS, b"x"), &server, config());
     assert_eq!(out, (1, "error: HTTP 400: no\n".into()));

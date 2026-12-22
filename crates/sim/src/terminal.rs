@@ -324,8 +324,8 @@ impl TermHandle {
         }
         if restore_first && s.raw {
             // SIGTSTP: the handler gave the terminal back; SIGCONT takes it again.
-            let restore = s.modes.restore.clone();
-            feed(&mut s, &restore);
+            let restore = s.modes.restore;
+            feed(&mut s, restore);
             Self::resume_locked(&mut s);
         } else {
             // SIGSTOP: nothing ran while stopped; only the app hears of it.
@@ -350,8 +350,8 @@ impl TermHandle {
     fn resume_locked(s: &mut State) {
         s.suspended = false;
         if s.raw {
-            let enable = s.modes.enable.clone();
-            feed(s, &enable);
+            let enable = s.modes.enable;
+            feed(s, enable);
         }
         let parked = std::mem::take(&mut s.parked);
         feed(s, &parked);
@@ -499,8 +499,8 @@ impl os::Terminal for SimTerminal {
         s.raw = true;
         s.stats.raw_enters += 1;
         s.modes = modes;
-        let enable = s.modes.enable.clone();
-        feed(&mut s, &enable);
+        let enable = s.modes.enable;
+        feed(&mut s, enable);
         wake_reader(s);
         self.h.notify.bump();
         Ok(())
@@ -514,8 +514,8 @@ impl os::Terminal for SimTerminal {
         if s.suspended {
             TermHandle::resume_locked(&mut s);
         }
-        let restore = s.modes.restore.clone();
-        feed(&mut s, &restore);
+        let restore = s.modes.restore;
+        feed(&mut s, restore);
         s.raw = false;
         s.stats.raw_leaves += 1;
         drop(s);
@@ -570,8 +570,8 @@ impl os::Terminal for SimTerminal {
         let mut s = self.h.lock();
         s.stats.suspends += 1;
         if s.raw {
-            let restore = s.modes.restore.clone();
-            feed(&mut s, &restore);
+            let restore = s.modes.restore;
+            feed(&mut s, restore);
         }
         s.suspended = true;
         drop(s);
@@ -622,8 +622,8 @@ impl Drop for SimTerminal {
                 TermHandle::resume_locked(&mut s);
             }
             s.stats.dropped_raw = true;
-            let restore = s.modes.restore.clone();
-            feed(&mut s, &restore);
+            let restore = s.modes.restore;
+            feed(&mut s, restore);
             s.raw = false;
         }
         drop(s);

@@ -191,6 +191,7 @@ fn agent(claude: bool) -> Agent {
         provider: Arc::new(provider),
         id: "claude-opus-5-6".into(),
         max_output: Some(100),
+        effort: None,
     };
     let tool = Tool {
         name: "do".into(),

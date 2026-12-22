@@ -1,22 +1,15 @@
 //! The conversation as both front ends use it: an [`agent::Agent`] on the
-//! real network, the choice of model, and the models on offer.
+//! real network, and the choice of model and effort.
 
 use std::fmt;
-use std::future::Future;
-use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::Duration;
 
-use agent::{Agent, Event, Host, Response, Running, Tool, Turn};
-use llm::{Call, Error, Message, Part, Provider, Request, ToolResult, Usage};
+use agent::{Agent, Event, Tool, Turn};
+use llm::{Message, Part, Provider, Usage};
 
-/// Pages of a model list worth reading.
-const MAX_PAGES: usize = 20;
-/// The largest page.
-const MAX_PAGE: u64 = 4 << 20;
-/// How long a provider may take to list its models.
-const LIST_TIMEOUT: Duration = Duration::from_secs(20);
+use crate::host::World;
+use crate::models::Models;
 
 /// Who answers, and how.
 #[derive(Clone, Debug, Default)]
@@ -26,8 +19,6 @@ pub struct Config {
     /// The model to start with, `id` or `provider/id`; else the first
     /// provider's default.
     pub model: Option<String>,
-    /// How hard to think (`low` … `max`); the model's default if `None`.
-    pub effort: Option<String>,
     /// Instructions ahead of the conversation.
     pub system: String,
     /// A first message, sent before reading any input. Non-interactive:
@@ -35,104 +26,17 @@ pub struct Config {
     pub first_message: Option<String>,
 }
 
-type Pending<T> = Pin<Box<dyn Future<Output = T> + Send>>;
-
-/// The network and the tools, as an agent sees them.
-struct World {
-    client: net::Client,
-    tools: Vec<Box<dyn Tool>>,
-}
-
-struct Bytes(net::BodyStream);
-
-impl agent::Body for Bytes {
-    type Chunk = bytes::Bytes;
-
-    fn poll_chunk(&mut self, cx: &mut Context<'_>) -> Poll<Option<Result<bytes::Bytes, Error>>> {
-        self.0
-            .poll_chunk(cx)
-            .map(|chunk| chunk.map(|c| c.map_err(failed)))
-    }
-}
-
-impl Host for World {
-    type Sending = Pending<Result<Response<Bytes>, Error>>;
-    type Body = Bytes;
-    type Tool = Box<dyn Running + Send>;
-    type Sleep = rt::Sleep;
-
-    fn send(&mut self, request: Request) -> Self::Sending {
-        let client = self.client.clone();
-        Box::pin(async move {
-            let response = send(&client, request).await?;
-            Ok(Response {
-                status: response.status.as_u16(),
-                retry_after: response
-                    .headers
-                    .get("retry-after")
-                    .and_then(|v| v.to_str())
-                    .map(str::to_owned),
-                body: Bytes(response.body),
-            })
-        })
-    }
-
-    fn call(&mut self, call: Call<'_>) -> Self::Tool {
-        match self.tools.iter().find(|t| t.spec().name == call.name) {
-            Some(tool) => tool.start(call.input),
-            None => Box::new(agent::Ready::new(ToolResult::error("no such tool"))),
-        }
-    }
-
-    fn sleep(&mut self, time: Duration) -> rt::Sleep {
-        rt::sleep(time)
-    }
-}
-
-async fn send(client: &net::Client, request: Request) -> Result<net::Response, Error> {
-    let mut to = match request.body {
-        Some(body) => net::Request::post(request.url).body(body.into_bytes()),
-        None => net::Request::get(request.url),
-    };
-    for (name, value) in &request.headers {
-        to = to.header(*name, value.as_str()).map_err(failed)?;
-    }
-    client.send(to).await.map_err(failed)
-}
-
-#[expect(clippy::needless_pass_by_value, reason = "it is what `map_err` passes")]
-fn failed(e: net::NetError) -> Error {
-    use net::NetError::{Invalid, Tls, Unsupported};
-    Error {
-        transient: !matches!(e, Invalid(_) | Tls(_) | Unsupported(_)),
-        ..Error::network(e.to_string())
-    }
-}
-
-/// A model on offer and who offers it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Offer {
-    /// Index into the providers.
-    provider: usize,
-    pub(crate) model: llm::Model,
-}
-
-/// What a round of discovery found: models, and what went wrong.
-pub(crate) type Found = (Vec<Offer>, Vec<String>);
-
 /// The conversation and everything it runs on.
 pub(crate) struct Chat {
     world: World,
-    /// What the agent starts with (again after `/clear`).
+    /// What the agent starts with, until there is one.
     config: agent::Config,
-    providers: Vec<Arc<Provider>>,
+    pub(crate) models: Models,
     /// `None` until a model is chosen.
     agent: Option<Agent>,
     turn: Option<Turn<World>>,
     /// Where the current turn starts in the log.
     begin: usize,
-    offers: Vec<Offer>,
-    listing: Option<Pending<Found>>,
     warm: bool,
 }
 
@@ -150,16 +54,13 @@ impl Chat {
         let mut chat = Self {
             config: agent::Config {
                 system: config.system.clone(),
-                tools: tools.iter().map(|t| t.spec()).collect(),
-                effort: config.effort.clone(),
+                tools: tools.iter().map(|t| t.spec().clone()).collect(),
             },
             world: World { client, tools },
-            providers: config.providers.clone(),
+            models: Models::new(config.providers.clone()),
             agent: None,
             turn: None,
             begin: 0,
-            offers: Vec::new(),
-            listing: None,
             warm: false,
         };
         let model = config.model.as_deref().or_else(|| {
@@ -172,67 +73,69 @@ impl Chat {
         chat
     }
 
-    /// `provider/model`, or what to do about there being none.
+    /// `provider/model` and its effort if one is set, or what to do about
+    /// there being no model.
     pub(crate) fn model(&self) -> String {
-        match &self.agent {
-            Some(a) => format!("{}/{}", a.model().provider.name, a.model().id),
-            None if self.providers.is_empty() => "no provider".to_owned(),
+        match self.agent.as_ref().map(Agent::model) {
+            Some(m) => {
+                let effort = m.effort.as_ref();
+                let effort = effort.map_or_else(String::new, |e| format!(" \u{b7} {e} effort"));
+                format!("{}/{}{effort}", m.provider.name, m.id)
+            }
+            None if self.models.providers().is_empty() => "no provider".to_owned(),
             None => "no model (choose one with /model)".to_owned(),
         }
     }
 
     /// Let `name` (`id` or `provider/id`) answer from the next request on.
-    /// `false`: there is no provider to ask for it.
+    /// It keeps the effort if it is known to take it. `false`: there is no
+    /// provider to ask for it.
     pub(crate) fn select(&mut self, name: &str) -> bool {
-        let Some((provider, model)) = self.resolve(name) else {
+        let current = self.agent.as_ref().map(Agent::model);
+        let Some((provider, model)) = self.models.resolve(name, current.map(|m| &m.provider))
+        else {
             return false;
         };
+        let takes = provider.protocol.efforts(&model.id);
+        let effort = current.and_then(|m| m.effort.clone());
         let model = agent::Model {
-            provider: Arc::clone(&self.providers[provider]),
+            effort: effort.filter(|e| takes.contains(&&**e)),
             id: model.id,
             max_output: model.max_output,
+            provider,
         };
         match &mut self.agent {
             Some(agent) => agent.set_model(model),
-            None => self.agent = Some(Agent::new(model, self.config.clone())),
+            None => self.agent = Some(Agent::new(model, std::mem::take(&mut self.config))),
         }
         true
     }
 
-    /// Whom to ask for `name`: a model known to be on offer, else the
-    /// provider it is prefixed with, else the one it sounds like, else the
-    /// current one.
-    fn resolve(&self, name: &str) -> Option<(usize, llm::Model)> {
-        let current = self.agent.as_ref().and_then(|a| {
-            let at = &a.model().provider;
-            self.providers.iter().position(|p| Arc::ptr_eq(p, at))
-        });
-        let offers = self.offers.iter();
-        let known = offers.filter(|o| o.model.id == name || self.full(o) == name);
-        // Several may offer it: the current one first.
-        if let Some(o) = known.min_by_key(|o| (Some(o.provider) != current, o.provider)) {
-            return Some((o.provider, o.model.clone()));
-        }
-        let plain = |id: &str| llm::Model {
-            id: id.to_owned(),
-            ..llm::Model::default()
-        };
-        if let Some((provider, id)) = name.split_once('/')
-            && let Some(i) = self.providers.iter().position(|p| p.name == provider)
-        {
-            return Some((i, plain(id)));
-        }
-        let sounds = |p: &Arc<Provider>| p.protocol.serves(name);
-        let provider = (current.filter(|&i| sounds(&self.providers[i])))
-            .or_else(|| self.providers.iter().position(sounds))
-            .or(current)
-            .or_else(|| (!self.providers.is_empty()).then_some(0))?;
-        Some((provider, plain(name)))
+    /// The efforts the model is known to take, least first, and the one set.
+    pub(crate) fn efforts(&self) -> (&'static [&'static str], Option<&str>) {
+        self.agent.as_ref().map_or((&[], None), |a| {
+            let m = a.model();
+            (m.provider.protocol.efforts(&m.id), m.effort.as_deref())
+        })
     }
 
-    /// `provider/id`.
-    fn full(&self, offer: &Offer) -> String {
-        format!("{}/{}", self.providers[offer.provider].name, offer.model.id)
+    /// Let the model think this hard from the next request on (`None`: as
+    /// it likes). `false`: there is no model yet.
+    pub(crate) fn set_effort(&mut self, effort: Option<&str>) -> bool {
+        let Some(agent) = &mut self.agent else {
+            return false;
+        };
+        let model = agent.model().clone();
+        agent.set_model(agent::Model {
+            effort: effort.map(str::to_owned),
+            ..model
+        });
+        true
+    }
+
+    /// Ask what models there are, unless that is known.
+    pub(crate) fn discover(&mut self) {
+        self.models.discover(&self.world.client);
     }
 
     /// Forget the conversation (and stop the turn).
@@ -289,7 +192,7 @@ impl Chat {
 
     /// What a call to tool `name` is about, for the user.
     pub(crate) fn title(&self, name: &str, input: &str) -> String {
-        let tool = self.world.tools.iter().find(|t| t.spec().name == name);
+        let tool = self.world.tool(name);
         tool.map_or_else(String::new, |t| t.title(input))
     }
 
@@ -320,79 +223,4 @@ impl Chat {
             );
         }
     }
-
-    // ── models on offer ──────────────────────────────────────────────────
-
-    /// Every model on offer, as `provider/id`, and what people call it.
-    pub(crate) fn offers(&self) -> impl Iterator<Item = (String, &str)> {
-        self.offers.iter().map(|o| (self.full(o), &*o.model.name))
-    }
-
-    /// Ask every provider for its models, at once, unless that is known or
-    /// under way.
-    pub(crate) fn discover(&mut self) {
-        if self.offers.is_empty() && self.listing.is_none() {
-            let client = self.world.client.clone();
-            let lists = self.providers.iter().cloned().enumerate();
-            let lists: Vec<_> = lists
-                .map(|(i, p)| rt::spawn(list(client.clone(), i, p)))
-                .collect();
-            self.listing = Some(Box::pin(async move {
-                let mut found = Found::default();
-                for list in lists {
-                    let (models, error) = list.await;
-                    found.0.extend(models);
-                    found.1.extend(error);
-                }
-                found
-            }));
-        }
-    }
-
-    /// The models are known; or, with what went wrong, some are not.
-    pub(crate) fn poll_offers(&mut self, cx: &mut Context<'_>) -> Poll<Vec<String>> {
-        let Some(listing) = &mut self.listing else {
-            return Poll::Pending;
-        };
-        let (offers, errors) = std::task::ready!(listing.as_mut().poll(cx));
-        self.listing = None;
-        self.offers = offers;
-        Poll::Ready(errors)
-    }
-}
-
-/// All pages of `provider`'s models, and why some are missing.
-async fn list(
-    client: net::Client,
-    index: usize,
-    provider: Arc<Provider>,
-) -> (Vec<Offer>, Option<String>) {
-    let mut offers = Vec::new();
-    let pages = async {
-        let mut after = None;
-        for _ in 0..MAX_PAGES {
-            let response = send(&client, provider.models(after.as_deref())).await?;
-            let status = response.status;
-            let body = response.bytes_limited(MAX_PAGE).await.map_err(failed)?;
-            if !status.is_success() {
-                return Err(Error::status(status.as_u16(), None, &body));
-            }
-            let page = provider.model_page(&body)?;
-            offers.extend(page.models.into_iter().map(|model| Offer {
-                provider: index,
-                model,
-            }));
-            after = page.next;
-            if after.is_none() {
-                break;
-            }
-        }
-        Ok(())
-    };
-    let error = match rt::timeout(LIST_TIMEOUT, pages).await {
-        Ok(Ok(())) => None,
-        Ok(Err(e)) => Some(e.message),
-        Err(_) => Some("no answer".to_owned()),
-    };
-    (offers, error.map(|e| format!("{}: {e}", provider.name)))
 }

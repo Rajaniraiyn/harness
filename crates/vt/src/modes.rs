@@ -55,6 +55,15 @@ const WINDOWS_VT_RESTORE: &[u8] = seq![
 /// that ignores the mode query still answers something.
 pub const PROBE_WIN32_INPUT: &[u8] = seq![Seq::AskMode(Mode::Win32Input), Seq::AskDevice];
 
+impl Style {
+    /// This OS's.
+    pub const NATIVE: Self = if cfg!(windows) {
+        Self::WindowsVt
+    } else {
+        Self::Unix
+    };
+}
+
 /// Bytes to write after entering raw mode.
 pub const fn enable(style: Style) -> &'static [u8] {
     match style {

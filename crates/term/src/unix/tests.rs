@@ -76,8 +76,8 @@ impl Pty {
 
 fn modes() -> Modes {
     Modes {
-        enable: b"\x1b[?2004h".to_vec(),
-        restore: b"\x1b[?2004l\x1b[?25h".to_vec(),
+        enable: b"\x1b[?2004h",
+        restore: b"\x1b[?2004l\x1b[?25h",
     }
 }
 
@@ -247,7 +247,7 @@ fn fatal_restore_is_final() {
     // SAFETY: we hold `CLAIMED` on this private lease.
     unsafe { sh.saved.set(Some(cooked.clone())) };
     // SAFETY: as above.
-    unsafe { sh.restore.set(b"BYE".to_vec()) };
+    unsafe { sh.restore.set(b"BYE") };
     let fd = std::os::fd::AsRawFd::as_raw_fd(&p.slave);
     sh.input.store(fd, std::sync::atomic::Ordering::Release);
     sh.output.store(fd, std::sync::atomic::Ordering::Release);
@@ -386,7 +386,7 @@ fn a_crash_restores() {
         assert_eq!(out.status.signal(), Some(sig), "{how}: {err}");
         assert!(!is_raw(&p.slave), "{how}: still raw");
         let wrote = p.output(50);
-        assert!(wrote.ends_with(&modes().restore), "{how}: {wrote:?}");
+        assert!(wrote.ends_with(modes().restore), "{how}: {wrote:?}");
         assert_eq!(
             err.contains("overflowed its stack"),
             how == "overflow",

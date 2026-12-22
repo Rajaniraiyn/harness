@@ -580,8 +580,7 @@ impl Buffer {
                 seg::next_boundary(&self.text, c),
             )
         };
-        let i = self.tokens.partition_point(|t| t.range.end <= a);
-        if self.tokens.get(i).is_some_and(|t| t.range.start < b) {
+        if self.overlaps(&(a..b)) {
             return false;
         }
         let mut swapped = String::with_capacity(b - a);

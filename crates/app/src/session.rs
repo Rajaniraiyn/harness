@@ -10,20 +10,23 @@ use std::collections::VecDeque;
 use std::future::Future as _;
 use std::future::poll_fn;
 use std::io;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
-use edit::{Action, Editor, History, Outcome, Rows};
+use edit::{Action, Editor, Outcome, Rows};
 use os::{Modes, TermEvent, Terminal};
 use paint::{Painter, Span, Style};
 
 use crate::chat::Chat;
-use crate::command::{self, COMMANDS, Command};
+use crate::command::{self, Command, Id, Then};
 use crate::mention::Mentions;
+use crate::save::Saver;
 use crate::transcript::{DIM, ERROR, Transcript, tokens};
 use crate::{Caps, Config};
 
+/// What `/help` says about keys.
+const KEYS: &str =
+    "  @path attaches a file \u{b7} Esc / Ctrl+C cancels a reply \u{b7} Ctrl+R searches history";
 /// The prompt.
 pub const PROMPT: &str = "> ";
 /// Shown dim while the input is empty.
@@ -34,27 +37,20 @@ pub const HISTORY_FILE: &str = "history";
 /// from starving the frame).
 const BURST: usize = 256;
 
+/// Bytes of output buffer kept from one write to the next.
+const KEEP: usize = 16 << 10;
+
 /// Exit status of a cancelled turn (as a shell reports SIGINT).
 const CANCELLED: i32 = 130;
 
 const USER: Style = Style::PLAIN.bold();
 
-/// The terminal's input style (which enable/restore bytes).
-fn style() -> vt::modes::Style {
-    if cfg!(windows) {
-        vt::modes::Style::WindowsVt
-    } else {
-        vt::modes::Style::Unix
-    }
-}
-
 /// Run the interactive session on a raw terminal.
 pub(crate) async fn run(caps: Caps, config: Config) -> io::Result<i32> {
     let mut s = Session::new(caps, &config);
-    let st = style();
     s.term.enter_raw(Modes {
-        enable: vt::modes::enable(st).to_vec(),
-        restore: vt::modes::restore(st).to_vec(),
+        enable: vt::modes::enable(vt::modes::Style::NATIVE),
+        restore: vt::modes::restore(vt::modes::Style::NATIVE),
     })?;
     let r = s.main(config.first_message).await;
     s.mentions.abort();
@@ -71,7 +67,6 @@ enum Wake {
     Turn(agent::Event),
     Offers(Vec<String>),
     Loaded(bool),
-    Saved,
 }
 
 /// What a frame is for.
@@ -87,8 +82,7 @@ enum Mode {
 
 struct Session {
     term: Box<dyn Terminal>,
-    fs: Arc<dyn os::Fs>,
-    history_path: Option<PathBuf>,
+    history: Saver,
     chat: Chat,
     editor: Editor,
     painter: Painter,
@@ -103,25 +97,37 @@ struct Session {
     queue: VecDeque<String>,
     /// `/model` waits for the list.
     list_models: bool,
-    saving: Option<os::BoxFuture<'static, ()>>,
-    save_again: bool,
     quit: Option<i32>,
 }
 
 /// Vertical motion through the painter's layout (soft wrap aware).
 struct PaintRows<'a> {
     painter: &'a mut Painter,
-    tokens: &'a [paint::Token<'a>],
     size: paint::Size,
 }
 
+fn labels(tokens: &[edit::Token]) -> Vec<paint::Token<'_>> {
+    let label = |t| paint::Token {
+        range: edit::Token::range(t),
+        label: edit::Token::label(t),
+    };
+    tokens.iter().map(label).collect()
+}
+
 impl Rows for PaintRows<'_> {
-    fn move_rows(&mut self, text: &str, cursor: usize, rows: usize, up: bool) -> Option<usize> {
+    fn move_rows(
+        &mut self,
+        text: &str,
+        tokens: &[edit::Token],
+        cursor: usize,
+        rows: usize,
+        up: bool,
+    ) -> Option<usize> {
         let view = paint::View {
             prompt: PROMPT,
             text,
             cursor,
-            tokens: self.tokens,
+            tokens: &labels(tokens),
             ..paint::View::default()
         };
         let n = rows.min(isize::MAX as usize) as isize;
@@ -144,13 +150,12 @@ impl Session {
             tools,
         } = caps;
         let caps = paint::Caps::for_env(env.term.as_deref(), env.no_color.as_deref());
-        let history_path = env.state_dir.as_ref().map(|d| d.join(HISTORY_FILE));
+        let history = env.state_dir.map(|d| d.join(HISTORY_FILE));
         let size = term.size().or_fallback();
         Self {
             term,
             mentions: Mentions::new(Arc::clone(&fs), env.cwd),
-            fs,
-            history_path,
+            history: Saver::new(fs, history),
             chat: Chat::new(config, net, tools),
             editor: Editor::new(),
             painter: Painter::new(caps),
@@ -162,8 +167,6 @@ impl Session {
             transcript: Transcript::default(),
             queue: VecDeque::new(),
             list_models: false,
-            saving: None,
-            save_again: false,
             quit: None,
         }
     }
@@ -173,15 +176,18 @@ impl Session {
     }
 
     async fn main(&mut self, first: Option<String>) -> io::Result<i32> {
-        if let Some(path) = &self.history_path
-            && let Ok(bytes) = self.fs.read(path).await
-        {
-            self.editor.set_history(History::from_bytes(&bytes));
-        }
         self.say(&format!("harness \u{b7} {}", self.chat.model()), DIM);
         if let Some(msg) = first.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
             self.echo_user(msg);
             self.message(msg);
+        } else {
+            // The prompt shows before the disk answers; keys wait in the
+            // terminal meanwhile.
+            self.frame();
+            self.flush()?;
+        }
+        if let Some(history) = self.history.load().await {
+            self.editor.set_history(history);
         }
         loop {
             self.decode()?;
@@ -195,9 +201,6 @@ impl Session {
             self.check();
             let wake = self.wait().await?;
             self.wake(wake)?;
-            if self.quit.is_some() {
-                break;
-            }
         }
         if self.chat.is_busy() {
             self.stop_turn();
@@ -205,12 +208,7 @@ impl Session {
         self.paint(Mode::Final);
         self.flush()?;
         // The last history write lands before the process ends.
-        if let Some(job) = self.saving.take() {
-            job.await;
-        }
-        if self.save_again {
-            self.save_now().await;
-        }
+        poll_fn(|cx| self.history.poll(self.editor.history(), cx)).await;
         Ok(self.quit.unwrap_or(0))
     }
 
@@ -227,6 +225,7 @@ impl Session {
         if !self.out.is_empty() {
             self.term.write(&self.out)?;
             self.out.clear();
+            self.out.shrink_to(KEEP);
         }
         Ok(())
     }
@@ -238,22 +237,9 @@ impl Session {
     }
 
     fn poll_wake(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<Wake>> {
-        // First: this poll also starts the write, however busy the reply is.
-        if let Some(job) = &mut self.saving
-            && job.as_mut().poll(cx).is_ready()
-        {
-            self.saving = None;
-            return Poll::Ready(Ok(Wake::Saved));
-        }
-        if let Poll::Ready(event) = self.chat.poll_event(cx) {
-            return Poll::Ready(Ok(Wake::Turn(event)));
-        }
-        if let Poll::Ready(errors) = self.chat.poll_offers(cx) {
-            return Poll::Ready(Ok(Wake::Offers(errors)));
-        }
-        if let Poll::Ready(changed) = self.mentions.poll_load(cx) {
-            return Poll::Ready(Ok(Wake::Loaded(changed)));
-        }
+        // This poll also starts the write, however busy the rest is.
+        let _ = self.history.poll(self.editor.history(), cx);
+        // The user goes first: a reply or a flood of output can be stopped.
         let mut events = Vec::new();
         while events.len() < BURST {
             match self.term.poll_event(cx) {
@@ -270,6 +256,15 @@ impl Session {
         }
         if !events.is_empty() {
             return Poll::Ready(Ok(Wake::Term(events)));
+        }
+        if let Poll::Ready(event) = self.chat.poll_event(cx) {
+            return Poll::Ready(Ok(Wake::Turn(event)));
+        }
+        if let Poll::Ready(errors) = self.chat.models.poll(cx) {
+            return Poll::Ready(Ok(Wake::Offers(errors)));
+        }
+        if let Poll::Ready(changed) = self.mentions.poll_load(cx) {
+            return Poll::Ready(Ok(Wake::Loaded(changed)));
         }
         if let Some(sleep) = &mut self.deadline
             && std::pin::Pin::new(sleep).poll(cx).is_ready()
@@ -300,7 +295,7 @@ impl Session {
                     self.say(&e, ERROR);
                 }
                 if std::mem::take(&mut self.list_models) {
-                    self.print_models();
+                    command::models(&self.chat, &mut |line| self.painter.print_above(line));
                 }
                 self.editor.refresh_suggestions();
                 self.dirty = true;
@@ -309,11 +304,6 @@ impl Session {
             Wake::Loaded(true) => {
                 self.editor.refresh_suggestions();
                 self.dirty = true;
-            }
-            Wake::Saved => {
-                if std::mem::take(&mut self.save_again) {
-                    self.save();
-                }
             }
         }
         Ok(())
@@ -400,34 +390,11 @@ impl Session {
         if action.uses_menu() {
             self.suggest();
         }
-        let vertical = matches!(
-            action,
-            Action::MoveUp | Action::MoveDown | Action::PageUp | Action::PageDown
-        );
-        let outcome = if vertical {
-            let owned: Vec<(std::ops::Range<usize>, String)> = self
-                .editor
-                .tokens()
-                .iter()
-                .map(|t| (t.range(), t.label().to_owned()))
-                .collect();
-            let tokens: Vec<paint::Token<'_>> = owned
-                .iter()
-                .map(|(r, l)| paint::Token {
-                    range: r.clone(),
-                    label: l,
-                })
-                .collect();
-            let size = self.psize();
-            let mut rows = PaintRows {
-                painter: &mut self.painter,
-                tokens: &tokens,
-                size,
-            };
-            self.editor.apply_with(action, &mut rows)
-        } else {
-            self.editor.apply(action)
+        let mut rows = PaintRows {
+            size: self.psize(),
+            painter: &mut self.painter,
         };
+        let outcome = self.editor.apply_with(action, &mut rows);
         match outcome {
             Outcome::Nothing => {}
             Outcome::Bell => self.out.push(0x07),
@@ -472,11 +439,11 @@ impl Session {
     }
 
     fn submit(&mut self, text: String) {
-        if self.history_path.is_some() && !text.trim().is_empty() {
-            self.save();
-        }
         let line = text.trim();
-        let exit = command::parse(line) == Some(Command::Exit);
+        if !line.is_empty() {
+            self.history.save(self.editor.history());
+        }
+        let exit = matches!(command::parse(line), Some(Command::Known(Id::Exit, _)));
         if self.chat.is_busy() && !line.is_empty() && !exit {
             // Nothing may land between the lines of the reply streaming
             // above: the input leaves the region (no final frame), the
@@ -500,65 +467,37 @@ impl Session {
     /// Run a submitted (or dequeued) non-empty line: a command or a message.
     fn run_line(&mut self, line: &str) {
         match command::parse(line) {
-            Some(cmd) => {
-                let status = self.command(&cmd);
-                self.painter.command_done(Some(status));
+            Some(command) => {
+                let ok = self.command(&command);
+                self.painter.command_done(Some(i32::from(!ok)));
             }
             None => self.message(line),
         }
     }
 
-    fn command(&mut self, cmd: &Command<'_>) -> i32 {
-        match cmd {
-            Command::Help => {
-                for c in COMMANDS {
-                    let name = format!("  {:<16}", c.usage());
-                    self.painter.print_above(&[
-                        Span::new(&name, Style::PLAIN.bold()),
-                        Span::new(c.help, DIM),
-                    ]);
-                }
-                self.say(
-                    "  @path attaches a file \u{b7} Esc / Ctrl+C cancels a reply \u{b7} Ctrl+R searches history",
-                    DIM,
-                );
+    /// Do what `command` says. `false`: it failed.
+    fn command(&mut self, command: &Command<'_>) -> bool {
+        self.dirty = true;
+        let painter = &mut self.painter;
+        match command::run(command, &mut self.chat, &mut |line| {
+            painter.print_above(line);
+        }) {
+            Then::Nothing => {}
+            Then::Failed(why) => {
+                self.say(&why, ERROR);
+                return false;
             }
-            Command::Clear => {
-                self.chat.clear();
+            Then::Models => self.list_models = true,
+            Then::Clear => {
                 self.transcript = Transcript::default();
                 self.clear_screen();
             }
-            Command::Model(None) => {
-                self.say(&format!("model: {}", self.chat.model()), DIM);
-                self.chat.discover();
-                if self.chat.offers().next().is_some() {
-                    self.print_models();
-                } else {
-                    self.list_models = true;
-                }
-            }
-            Command::Model(Some(name)) => {
-                if !self.chat.select(name) {
-                    self.say("no provider: set an API key first", ERROR);
-                    return 1;
-                }
-                self.say(&format!("model: {}", self.chat.model()), DIM);
-            }
-            Command::Exit => self.quit = Some(0),
-            Command::Unknown(w) => {
-                self.say(&format!("unknown command /{w} (try /help)"), ERROR);
-                return 1;
-            }
+            Then::Exit => self.quit = Some(0),
         }
-        0
-    }
-
-    fn print_models(&mut self) {
-        for (id, name) in self.chat.offers() {
-            let name = format!("  {name}");
-            self.painter
-                .print_above(&[Span::plain("  "), Span::plain(&id), Span::new(&name, DIM)]);
+        if *command == Command::Known(Id::Help, None) {
+            self.say(KEYS, DIM);
         }
+        true
     }
 
     fn echo_user(&mut self, msg: &str) {
@@ -624,34 +563,6 @@ impl Session {
         }
     }
 
-    // ── history ──────────────────────────────────────────────────────────
-
-    /// Persist the history in the background, one write at a time.
-    fn save(&mut self) {
-        let Some(path) = self.history_path.clone() else {
-            return;
-        };
-        if self.saving.is_some() {
-            self.save_again = true;
-            return;
-        }
-        let fs = Arc::clone(&self.fs);
-        let bytes = self.editor.history().to_bytes();
-        self.saving = Some(Box::pin(async move {
-            // Best effort: a read-only state directory must not end the session.
-            let _ = fs.write_atomic(&path, &bytes).await;
-        }));
-    }
-
-    async fn save_now(&mut self) {
-        if let Some(path) = &self.history_path {
-            let _ = self
-                .fs
-                .write_atomic(path, &self.editor.history().to_bytes())
-                .await;
-        }
-    }
-
     // ── painting ─────────────────────────────────────────────────────────
 
     /// Put the cursor below the region, after laying it out for the
@@ -692,10 +603,7 @@ impl Session {
             return;
         };
         let (text, cursor) = (self.editor.text(), self.editor.cursor());
-        if command::names_model(text) {
-            self.chat.discover();
-        }
-        let found = command::suggest(text, cursor, self.chat.offers())
+        let found = command::suggest(text, cursor, |id| command::values(id, &mut self.chat))
             .or_else(|| self.mentions.suggest(text, cursor));
         let (start, items) = found.unwrap_or_default();
         self.editor.set_suggestions(key, start, items);
@@ -754,14 +662,7 @@ impl Session {
             n => format!("{n} messages queued"),
         };
         let ed = &self.editor;
-        let tokens: Vec<paint::Token<'_>> = ed
-            .tokens()
-            .iter()
-            .map(|t| paint::Token {
-                range: t.range(),
-                label: t.label(),
-            })
-            .collect();
+        let tokens = labels(ed.tokens());
         let items: Vec<paint::Item<'_>> = ed.menu().map_or_else(Vec::new, |m| {
             m.items()
                 .iter()

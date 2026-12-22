@@ -1,6 +1,7 @@
 //! The world's one tool. What it does is written in its input, so the
 //! oracles know what it printed and what the model must hear.
 
+use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
@@ -139,12 +140,13 @@ pub struct SimTool {
 }
 
 impl Tool for SimTool {
-    fn spec(&self) -> llm::Tool {
-        llm::Tool {
-            name: NAME.into(),
-            description: "Runs.".into(),
-            schema: r#"{"type":"object"}"#.into(),
-        }
+    fn spec(&self) -> &llm::Tool {
+        const SPEC: &llm::Tool = &llm::Tool {
+            name: Cow::Borrowed(NAME),
+            description: Cow::Borrowed("Runs."),
+            schema: Cow::Borrowed(r#"{"type":"object"}"#),
+        };
+        SPEC
     }
 
     fn start(&self, input: &str) -> Box<dyn Running + Send> {

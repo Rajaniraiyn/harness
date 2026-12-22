@@ -18,8 +18,11 @@
 
 mod chat;
 mod command;
+mod host;
 mod mention;
+mod models;
 mod piped;
+mod save;
 mod session;
 mod transcript;
 

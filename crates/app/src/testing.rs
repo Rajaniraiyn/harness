@@ -130,8 +130,8 @@ impl Terminal for ScriptTerm {
         let mut s = lock(&self.seen);
         if !s.raw {
             s.raw = true;
-            s.screen.feed(&modes.enable);
-            s.bytes.extend_from_slice(&modes.enable);
+            s.screen.feed(modes.enable);
+            s.bytes.extend_from_slice(modes.enable);
             s.modes = modes;
         }
         Ok(())
@@ -141,9 +141,9 @@ impl Terminal for ScriptTerm {
         let mut s = lock(&self.seen);
         if s.raw {
             s.raw = false;
-            let restore = s.modes.restore.clone();
-            s.screen.feed(&restore);
-            s.bytes.extend_from_slice(&restore);
+            let restore = s.modes.restore;
+            s.screen.feed(restore);
+            s.bytes.extend_from_slice(restore);
         }
         Ok(())
     }
@@ -243,11 +243,7 @@ impl os::Fs for MemFs {
         Box::pin(std::future::ready(self.meta(path)))
     }
 
-    fn write_atomic<'a>(
-        &'a self,
-        path: &'a Path,
-        bytes: &'a [u8],
-    ) -> BoxFuture<'a, io::Result<()>> {
+    fn write_atomic<'a>(&'a self, path: &'a Path, bytes: Vec<u8>) -> BoxFuture<'a, io::Result<()>> {
         self.insert(path, bytes);
         Box::pin(std::future::ready(Ok(())))
     }

@@ -349,7 +349,7 @@ impl Console {
         SHARED.out_h.store(self.hout.0, Ordering::Release);
         SHARED.in_mode.store(in_mode, Ordering::Release);
         SHARED.out_mode.store(out_mode, Ordering::Release);
-        let restore: Vec<u16> = String::from_utf8_lossy(&modes.restore)
+        let restore: Vec<u16> = String::from_utf8_lossy(modes.restore)
             .encode_utf16()
             .collect();
         // SAFETY: we hold `CLAIMED`: no restore reads the slot until `RAW`.
@@ -358,7 +358,7 @@ impl Console {
         let _ = SHARED.lease.apply(Op::Publish);
         self.raw = true;
         self.size = self.size();
-        let r = self.apply(in_mode, out_mode, &modes.enable);
+        let r = self.apply(in_mode, out_mode, modes.enable);
         if r.is_err() {
             let _ = self.leave_raw();
         }

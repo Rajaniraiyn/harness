@@ -28,7 +28,7 @@ pub(crate) fn prop_mention_round_trip(path: &str, quoted: bool) {
 pub(crate) fn prop_commands(text: &str, cursor: usize) {
     let _ = command::parse(text.trim());
     let cursor = cursor.min(text.len());
-    if let Some((start, items)) = command::suggest(text, cursor, std::iter::empty()) {
+    if let Some((start, items)) = command::suggest(text, cursor, |_| Vec::new()) {
         assert_eq!(start, 0);
         for i in items {
             assert!(i.insert.starts_with('/'), "{:?}", i.insert);

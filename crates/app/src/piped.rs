@@ -5,10 +5,11 @@ use std::io;
 
 use agent::{Event, Outcome};
 use os::{TermEvent, Terminal};
+use paint::Span;
 
 use crate::chat::Chat;
-use crate::command::{self, COMMANDS, Command};
-use crate::transcript::verdict;
+use crate::command::{self, Then};
+use crate::transcript::{Print, verdict};
 use crate::{Caps, Config};
 
 /// Status when any turn failed.
@@ -90,47 +91,37 @@ async fn line(term: &mut dyn Terminal, chat: &mut Chat, line: &str) -> io::Resul
     if line.is_empty() {
         return Ok(Some(true));
     }
-    let mut ok = true;
-    let mut say = |text: &str| {
-        let mut clean = String::with_capacity(text.len() + 1);
-        plain(text, &mut clean);
-        clean.push('\n');
-        term.write(clean.as_bytes())
+    let mut out = String::new();
+    let mut print = |line: &[Span<'_>]| {
+        for span in line {
+            plain(span.text, &mut out);
+        }
+        out.push('\n');
     };
-    match command::parse(line) {
-        Some(Command::Exit) => return Ok(None),
-        Some(Command::Help) => {
-            for c in COMMANDS {
-                say(&format!("{} - {}", c.usage(), c.help))?;
+    let mut ok = true;
+    let mut fail = |print: Print<'_>, why: &str| {
+        print(&[Span::plain("error: "), Span::plain(why)]);
+        ok = false;
+    };
+    if let Some(command) = command::parse(line) {
+        match command::run(&command, chat, &mut print) {
+            Then::Exit => return Ok(None),
+            Then::Nothing | Then::Clear => {}
+            Then::Failed(why) => fail(&mut print, &why),
+            Then::Models => {
+                let errors = poll_fn(|cx| chat.models.poll(cx)).await;
+                command::models(chat, &mut print);
+                for e in &errors {
+                    fail(&mut print, e);
+                }
             }
         }
-        Some(Command::Clear) => chat.clear(),
-        Some(Command::Model(None)) => {
-            say(&format!("model: {}", chat.model()))?;
-            chat.discover();
-            let errors = poll_fn(|cx| chat.poll_offers(cx)).await;
-            for (id, _) in chat.offers() {
-                say(&id)?;
-            }
-            for e in &errors {
-                say(&format!("error: {e}"))?;
-            }
-            ok = errors.is_empty();
-        }
-        Some(Command::Model(Some(name))) => {
-            ok = chat.select(name);
-            say(&format!("model: {}", chat.model()))?;
-        }
-        Some(Command::Unknown(w)) => {
-            ok = false;
-            say(&format!("error: unknown command /{w}"))?;
-        }
-        None if !chat.start(line) => {
-            ok = false;
-            say(&format!("error: {}", chat.model()))?;
-        }
-        None => ok = answer(term, chat).await?,
+    } else if chat.start(line) {
+        return answer(term, chat).await.map(Some);
+    } else {
+        fail(&mut print, &chat.model());
     }
+    term.write(out.as_bytes())?;
     Ok(Some(ok))
 }
 
