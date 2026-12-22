@@ -1,16 +1,21 @@
-# Where the API keys for `mise run live` are: each OS's own keychain. Here are
-# only their names; `mise run key NAME` asks for one and puts it there.
+# API keys, in each OS's own keychain; here are only their names.
+#   fnox set OPENAI_API_KEY       asks for it and keeps it
+#   fnox exec -- mise run dev     runs anything with all there are
+
+if_missing = "ignore"
+# Only for what `fnox exec` starts, never for a shell.
+env = "exec"
 
 [providers.keychain]
 type = "keychain"
 service = "harness"
 
 [secrets]
-ANTHROPIC_API_KEY = { provider = "keychain", value = "ANTHROPIC_API_KEY", if_missing = "ignore", env = "exec" }
-OPENAI_API_KEY = { provider = "keychain", value = "OPENAI_API_KEY", if_missing = "ignore", env = "exec" }
-DEEPSEEK_API_KEY = { provider = "keychain", value = "DEEPSEEK_API_KEY", if_missing = "ignore", env = "exec" }
-MINIMAX_API_KEY = { provider = "keychain", value = "MINIMAX_API_KEY", if_missing = "ignore", env = "exec" }
-MOONSHOT_API_KEY = { provider = "keychain", value = "MOONSHOT_API_KEY", if_missing = "ignore", env = "exec" }
-OPENROUTER_API_KEY = { provider = "keychain", value = "OPENROUTER_API_KEY", if_missing = "ignore", env = "exec" }
-XAI_API_KEY = { provider = "keychain", value = "XAI_API_KEY", if_missing = "ignore", env = "exec" }
-ZAI_API_KEY = { provider = "keychain", value = "ZAI_API_KEY", if_missing = "ignore", env = "exec" }
+ANTHROPIC_API_KEY = { provider = "keychain", value = "ANTHROPIC_API_KEY" }
+OPENAI_API_KEY = { provider = "keychain", value = "OPENAI_API_KEY" }
+DEEPSEEK_API_KEY = { provider = "keychain", value = "DEEPSEEK_API_KEY" }
+MINIMAX_API_KEY = { provider = "keychain", value = "MINIMAX_API_KEY" }
+MOONSHOT_API_KEY = { provider = "keychain", value = "MOONSHOT_API_KEY" }
+OPENROUTER_API_KEY = { provider = "keychain", value = "OPENROUTER_API_KEY" }
+XAI_API_KEY = { provider = "keychain", value = "XAI_API_KEY" }
+ZAI_API_KEY = { provider = "keychain", value = "ZAI_API_KEY" }

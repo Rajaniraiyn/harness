@@ -25,6 +25,7 @@ cargo-nextest = "latest"
 "github:verus-lang/verus" = { version = "0.2026.12.20.7c69201", version_prefix = "release/", lazy = true, lazy_bins = ["verus"], os = ["unix", "windows/x64"] }
 node = { version = "26", lazy = true }
 "npm:emulate" = { version = "0.15.0", lazy = true, lazy_bins = ["emulate"] }
+# API keys for any task: `fnox exec -- mise run dev` (fnox.toml).
 fnox = { version = "latest", lazy = true, lazy_bins = ["fnox"] }
 
 [env]
@@ -38,6 +39,8 @@ timeout = "30m"
 [task_templates.nightly]
 lock = { name = "harness-cargo", count = 2 }
 timeout = "30m"
+# (It would replace the flags in .cargo/dist*.toml.)
+env = { RUSTFLAGS = false }
 tools = { rust = { version = "nightly-2026-12-22", profile = "minimal", components = ["rust-src", "llvm-tools", "miri"] } }
 
 # ── build and run ───────────────────────────────────────────────────────────
@@ -53,36 +56,18 @@ description = "Try it offline, against scripted replies for both APIs: mise run 
 usage = 'arg "[binary]" default="target/debug/harness"'
 raw = true
 quiet = true
-run = ["cargo build -q", "cargo run -q --example play -- {{ usage.binary }}"]
-
-# Keys are in the OS's keychain, by the names in fnox.toml, and only `live`
-# sees them: in [env] any program started here would, and might bill them.
-[tasks.key]
-description = "Keep an API key in the OS's keychain (asks for it): mise run key [NAME]"
-usage = 'arg "[name]" default="ANTHROPIC_API_KEY"'
-raw = true
-quiet = true
-run = "fnox set {{ usage.name }}"
-
-[tasks.live]
-description = "Try it against the real APIs with those keys (this costs money): mise run live [binary]"
-usage = 'arg "[binary]" default="target/debug/harness"'
-raw = true
-quiet = true
-run = ["cargo build -q", "fnox exec -- {{ usage.binary }}"]
+run = ["{% if usage.binary == 'target/debug/harness' %}cargo build -q{% endif %}", "cargo run -q --example play -- {{ usage.binary }}"]
 
 # On Linux with a recorded profile: mise.linux.toml.
 [tasks.build]
 extends = "nightly"
 description = "The release binary, fast and small: target/dist/harness"
-env = { RUSTFLAGS = false }
-run = "cargo --config .cargo/dist.toml build --release -p harness --target host-tuple -Z unstable-options --artifact-dir target/dist"
+run = "cargo --config .cargo/dist.toml build --release -p harness"
 
 [tasks.build-min]
 extends = "nightly"
 description = "The smallest release binary: target/dist/min/harness"
-env = { RUSTFLAGS = false }
-run = "cargo --config .cargo/dist-min.toml build --profile min -p harness --target host-tuple -Z unstable-options --artifact-dir target/dist/min"
+run = "cargo --config .cargo/dist-min.toml build --profile min -p harness"
 
 # ── checks (docs/VERIFICATION.md) ───────────────────────────────────────────
 
@@ -156,16 +141,16 @@ run = [
 extends = "nightly"
 hide = true
 env = { MIRIFLAGS = "-Zmiri-disable-isolation", BOLERO_RANDOM_ITERATIONS = "20", BOLERO_RANDOM_TEST_TIME_MS = "60000" }
-run = "cargo miri nextest run --workspace --exclude qos --exclude app --exclude sim --exclude harness --features net/ws,rt/sim"
+run = "cargo miri nextest run --workspace --exclude qos --exclude app --exclude sim --exclude harness --features rt/sim"
 
 [tasks.loom]
 extends = "cargo"
 description = "L6: every interleaving of the runtime's and the body exchange's primitives"
 env = { RUSTFLAGS = "--cfg loom" }
-run = "cargo test -p rt -p net --features net/ws --profile verify --lib loom"
+run = "cargo test -p rt -p net --profile verify --lib loom"
 
 [tasks.verify]
-description = "The everyday gate: lint, tests and proofs side by side, then end to end and a short simulation sweep"
+description = "The everyday gate: lint, then tests and proofs side by side, then end to end and a short simulation sweep"
 run = [
   { task = "lint" },
   { tasks = ["test", "prove"] },

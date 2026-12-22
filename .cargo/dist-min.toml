@@ -1,20 +1,18 @@
-# The smallest binary: `cargo --config .cargo/dist-min.toml build --profile min …`
-# on nightly (see dist.toml). Panic messages stay; where they come from goes.
+# The smallest: `build --profile min`. Panic messages stay; where they come
+# from goes.
+include = ["dist-common.toml"]
 
 [unstable]
-build-std = ["std", "panic_abort"]
 build-std-features = ["optimize_for_size"]
+
+[build]
+artifact-dir = "target/dist/min"
 
 [target.'cfg(all())']
 rustflags = [
-  "-Zlocation-detail=none",
-  "-Cforce-unwind-tables=no",
   # Shares repeated instruction runs: 9 KB less, 3 µs more CPU per key.
   "-Cllvm-args=-enable-machine-outliner=always",
   # What opt-level "z" uses, for all of it: 25 KB less, a tenth more
   # instructions per key.
   "-Cllvm-args=-inline-threshold=5",
 ]
-
-[target.'cfg(all(target_os = "linux", target_env = "gnu"))']
-rustflags = ["-Clink-arg=-Wl,-z,pack-relative-relocs"]

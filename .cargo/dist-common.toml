@@ -1,0 +1,18 @@
+# What both release binaries are built with on top of Cargo.toml's profiles, on
+# nightly: `cargo --config .cargo/dist.toml build --release …`, or dist-min.toml.
+# In files of their own, or every build would rebuild std. (RUSTFLAGS would
+# replace the flags.)
+
+[unstable]
+build-std = ["std", "panic_abort"]
+unstable-options = true
+
+[build]
+target = "host-tuple"
+
+[target.'cfg(all())']
+rustflags = ["-Zlocation-detail=none", "-Cforce-unwind-tables=no"]
+
+# Packed relative relocations: 20 KB less; glibc 2.36 (2022) reads them.
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))']
+rustflags = ["-Clink-arg=-Wl,-z,pack-relative-relocs"]

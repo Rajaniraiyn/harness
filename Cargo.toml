@@ -1,5 +1,4 @@
 [workspace]
-resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
@@ -25,8 +24,6 @@ pedantic = { level = "warn", priority = -1 }
 # Panics: errors are returned; intentional panics carry a reason.
 unwrap_used = "warn"
 panic_in_result_fn = "warn"
-missing_panics_doc = "warn"
-missing_errors_doc = "warn"
 # Suppressions explain themselves.
 allow_attributes = "warn"
 allow_attributes_without_reason = "warn"
@@ -38,7 +35,6 @@ clone_on_ref_ptr = "warn"
 redundant_clone = "warn"
 exhaustive_enums = "warn"
 string_add = "warn"
-wildcard_imports = "warn"
 dbg_macro = "warn"
 todo = "warn"
 print_stdout = "warn"
@@ -51,7 +47,6 @@ cast_possible_truncation = "allow"
 cast_possible_wrap = "allow"
 cast_sign_loss = "allow"
 # Noise.
-module_name_repetitions = "allow"
 must_use_candidate = "allow"
 module_inception = "allow"
 struct_field_names = "allow"

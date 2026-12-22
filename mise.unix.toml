@@ -22,8 +22,8 @@ sources = [
   "crates/{{ vars.code | default(value=vars.crate) }}/src/**/*.rs",
   "Cargo.toml",
   "Cargo.lock",
-  "rust-toolchain.toml",
-  "mise.lock",
+  # Kani's own compiler, in a directory that has Kani's version.
+  ".kani/*/rust-toolchain-version",
 ]
 outputs = { auto = true }
 # No prover may take more than 6 GB: a proof that grows fails, not the machine.

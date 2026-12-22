@@ -1,6 +1,3 @@
 /target
 /.kani
-**/*.profraw
-/.claude/scheduled_tasks.lock
 **/__fuzz__/
-/mise.local.toml

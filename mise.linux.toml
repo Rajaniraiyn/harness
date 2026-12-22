@@ -9,11 +9,10 @@ run = [{ task = "build:record" }, { task = "build:train" }, { task = "build:prof
 [tasks."build:record"]
 extends = "nightly"
 hide = true
-env = { RUSTFLAGS = false }
 run = '''
 mkdir -p target/pgo
 cp "$(rustc --print sysroot)"/lib/rustlib/*-linux-*/lib/libprofiler_builtins-*.rlib target/pgo/libprofile.a
-cargo --config .cargo/dist.toml --config .cargo/record.toml build --profile record -p harness --target host-tuple -Z unstable-options --artifact-dir target/pgo
+cargo --config .cargo/dist.toml --config .cargo/record.toml build --profile record -p harness
 '''
 
 [tasks."build:train"]
@@ -39,9 +38,8 @@ run = '''
 [tasks."build:dist"]
 extends = "nightly"
 hide = true
-env = { RUSTFLAGS = false }
 # Fast is for the code 95% of the counts are in (LLVM: 99%): 90 KB less, and
 # the same cycles.
 run = '''
-cargo --config .cargo/dist.toml --config "target.'cfg(all())'.rustflags=['-Cprofile-use={{ config_root }}/target/pgo/harness.profdata', '-Cllvm-args=-profile-summary-cutoff-hot=950000', '-Cllvm-args=-profile-summary-cutoff-cold=999900']" build --release -p harness --target host-tuple -Z unstable-options --artifact-dir target/dist
+cargo --config .cargo/dist.toml --config "target.'cfg(all())'.rustflags=['-Cprofile-use={{ config_root }}/target/pgo/harness.profdata', '-Cllvm-args=-profile-summary-cutoff-hot=950000', '-Cllvm-args=-profile-summary-cutoff-cold=999900']" build --release -p harness
 '''
