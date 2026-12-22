@@ -283,22 +283,39 @@ impl Transcript {
     }
 }
 
-/// `1.5k in (1.2k cached) \u{b7} 300 out`.
+/// `1.5k in (1.2k cached) \u{b7} 300 out \u{b7} $0.012`.
 pub(crate) fn tokens(u: Usage) -> String {
     let cached = match u.cached {
         0 => String::new(),
         n => format!(" ({} cached)", count(n)),
     };
-    format!(
-        "{} in{cached} \u{b7} {} out",
-        count(u.input),
-        count(u.output)
-    )
+    let (input, output) = (count(u.input), count(u.output));
+    format!("{input} in{cached} \u{b7} {output} out{}", dollars(u))
 }
 
 /// What `/usage` says.
 pub(crate) fn usage(context: u64, all: Usage) -> String {
     format!("{} \u{b7} context {}", tokens(all), count(context))
+}
+
+/// ` \u{b7} $0.012`; with a `+` if that is not all, nothing if unknown.
+fn dollars(u: Usage) -> String {
+    let more = if u.more { "+" } else { "" };
+    // Two digits that count, at least cents.
+    let digits: u32 = match u.cost {
+        0 => return String::new(),
+        1_000_000_000.. => 2,
+        10_000_000.. => 3,
+        _ => 4,
+    };
+    let unit = 10_u64.pow(9 - digits);
+    let n = u.cost.saturating_add(unit / 2) / unit;
+    if n == 0 {
+        return " \u{b7} <$0.0001".to_owned();
+    }
+    let one = 10_u64.pow(digits);
+    let width = digits as usize;
+    format!(" \u{b7} ${}.{:0width$}{more}", n / one, n % one)
 }
 
 fn count(n: u64) -> String {
@@ -314,5 +331,32 @@ fn seconds(ms: u64) -> String {
         format!("{} s", ms / 1_000)
     } else {
         format!("{}.{} s", ms / 1_000, ms % 1_000 / 100)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Usage, tokens};
+
+    #[test]
+    fn dollars_follow_the_tokens() {
+        let shown = |cost, more| {
+            let usage = Usage {
+                input: 1_500,
+                cached: 1_200,
+                output: 300,
+                cost,
+                more,
+            };
+            let all = tokens(usage);
+            let rest = all.strip_prefix("1.5k in (1.2k cached) \u{b7} 300 out");
+            rest.unwrap().to_owned()
+        };
+        assert_eq!(shown(0, true), "", "no price is known");
+        assert_eq!(shown(20_000, false), " \u{b7} <$0.0001");
+        assert_eq!(shown(4_240_000, false), " \u{b7} $0.0042");
+        assert_eq!(shown(12_400_000, false), " \u{b7} $0.012");
+        assert_eq!(shown(999_900_000, false), " \u{b7} $1.000");
+        assert_eq!(shown(12_345_000_000, true), " \u{b7} $12.35+");
     }
 }

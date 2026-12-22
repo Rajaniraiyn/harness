@@ -236,8 +236,13 @@ pub struct Usage {
     pub input: u64,
     /// Of those, read from the provider's cache.
     pub cached: u64,
+    /// Of those, written to it.
+    pub written: u64,
     /// Output tokens.
     pub output: u64,
+    /// At the vendor's list price, in billionths of a dollar; `None` if that
+    /// is not known.
+    pub cost: Option<u64>,
 }
 
 /// A tool the model may call.

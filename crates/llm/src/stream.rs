@@ -2,6 +2,7 @@ use alloc::borrow::ToOwned as _;
 use alloc::vec::Vec;
 
 use crate::message::{Block, Reply, Stop, Usage};
+use crate::price::{self, Price};
 use crate::provider::{Error, Protocol};
 use sse::{Sse, TooLong};
 
@@ -109,16 +110,24 @@ pub struct Stream {
     protocol: &'static dyn Protocol,
     sse: Sse,
     draft: Draft,
+    /// What the models may cost there.
+    prices: &'static [Price],
 }
 
 impl Stream {
-    pub(crate) fn new(protocol: &'static dyn Protocol) -> Self {
+    pub(crate) fn new(protocol: &'static dyn Protocol, base: &str) -> Self {
         let mut draft = Draft::default();
         draft.reply.protocol = protocol.name();
         Self {
             protocol,
             sse: Sse::default(),
             draft,
+            // Other servers have prices of their own.
+            prices: if base == protocol.home() {
+                protocol.prices()
+            } else {
+                &[]
+            },
         }
     }
 
@@ -132,6 +141,7 @@ impl Stream {
             protocol,
             sse,
             draft,
+            ..
         } = self;
         sse.push(bytes, |data| {
             let event = core::str::from_utf8(data)
@@ -175,7 +185,11 @@ impl Stream {
     /// The reply, as far as it got. One without an ending is
     /// [`Stop::Unfinished`].
     pub fn into_reply(self) -> Reply {
-        self.draft.reply
+        let mut reply = self.draft.reply;
+        // (Another model than the one asked may have answered.)
+        let price = price::find(self.prices, &reply.model);
+        reply.usage.cost = price.map(|p| p.of(reply.usage));
+        reply
     }
 }
 

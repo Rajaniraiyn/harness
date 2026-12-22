@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use agent::{Agent, Outcome, Tool, Turn};
-use llm::{Message, Part, Provider};
+use llm::{Message, Part, Provider, Stop};
 use proto::{Event, Usage};
 
 use crate::host::World;
@@ -261,6 +261,9 @@ impl Chat {
                 total.input += reply.usage.input;
                 total.cached += reply.usage.cached;
                 total.output += reply.usage.output;
+                total.cost += reply.usage.cost.unwrap_or(0);
+                // (Nobody told all that one cut off took.)
+                total.more |= reply.usage.cost.is_none() || reply.stop == Stop::Unfinished;
             }
         }
         (context, total)

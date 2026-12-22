@@ -40,6 +40,7 @@ mod anthropic;
 mod encode;
 mod message;
 mod openai;
+mod price;
 mod provider;
 mod stream;
 #[cfg(any(test, feature = "testing"))]
@@ -51,5 +52,6 @@ mod verify;
 pub use anthropic::Anthropic;
 pub use message::{Block, Call, Image, Message, Part, Reply, Stop, Tool, ToolResult, Usage};
 pub use openai::OpenAi;
+pub use price::{Long, Price};
 pub use provider::{Error, Model, ModelPage, Prompt, Protocol, Provider, Request};
 pub use stream::{Delta, Draft, Stream};

@@ -20,7 +20,7 @@ pub use pipe::{Pipe, pipe};
 use json::{Decode, Encode};
 
 /// Changes when what is said here does: both sides must have the same one.
-pub const VERSION: u64 = 2;
+pub const VERSION: u64 = 3;
 
 /// An environment variable.
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
@@ -157,6 +157,10 @@ pub struct Usage {
     pub cached: u64,
     /// Output tokens.
     pub output: u64,
+    /// What is known of the cost, in billionths of a dollar.
+    pub cost: u64,
+    /// Not all of it is.
+    pub more: bool,
 }
 
 /// What the hub says.

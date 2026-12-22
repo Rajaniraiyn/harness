@@ -6,6 +6,7 @@ use json::{Decode, Encode, Raw, With, Writer};
 
 use crate::encode::{Turn, answers, capacity, input, items, list, parts, turns};
 use crate::message::{Block, Image, Message, Part, Stop, ToolResult};
+use crate::price::Price;
 use crate::provider::{Error, Model, ModelPage, Prompt, Protocol, Provider};
 use crate::stream::{Draft, Show};
 
@@ -346,9 +347,8 @@ impl Tokens {
         let to = draft.usage();
         if let Some(fresh) = self.input_tokens {
             to.cached = self.cache_read_input_tokens.unwrap_or(0);
-            to.input = fresh
-                .saturating_add(to.cached)
-                .saturating_add(self.cache_creation_input_tokens.unwrap_or(0));
+            to.written = self.cache_creation_input_tokens.unwrap_or(0);
+            to.input = fresh.saturating_add(to.cached).saturating_add(to.written);
         }
         if let Some(n) = self.output_tokens {
             to.output = n;
@@ -400,6 +400,14 @@ impl Anthropic {
 impl Protocol for Anthropic {
     fn name(&self) -> &'static str {
         NAME
+    }
+
+    fn home(&self) -> &'static str {
+        Self::BASE
+    }
+
+    fn prices(&self) -> &'static [Price] {
+        crate::price::CLAUDE
     }
 
     fn serves(&self, model: &str) -> bool {

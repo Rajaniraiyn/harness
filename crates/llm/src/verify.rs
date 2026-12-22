@@ -542,7 +542,9 @@ fn prop_lossless(pieces: &[Piece], cuts: &[u8]) {
         let usage = Usage {
             input: 7,
             cached: 4,
+            written: 0,
             output: 9,
+            cost: None,
         };
         assert_eq!(got.reply.usage, usage);
         assert_eq!((&*got.reply.id, &*got.reply.model), ("m1", "c"));

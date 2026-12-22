@@ -6,6 +6,7 @@ use json::{Decode, Encode, Raw, With, Writer};
 
 use crate::encode::{Turn, answers, capacity, input, items, parts, turns};
 use crate::message::{Block, Image, Part, Stop};
+use crate::price::Price;
 use crate::provider::{Error, Model, ModelPage, Prompt, Protocol, Provider};
 use crate::stream::{Draft, Show};
 
@@ -312,6 +313,8 @@ struct Tokens {
 struct Cached {
     #[json(default)]
     cached_tokens: u64,
+    #[json(default)]
+    cache_write_tokens: u64,
 }
 
 #[derive(Decode)]
@@ -417,6 +420,14 @@ impl OpenAi {
 impl Protocol for OpenAi {
     fn name(&self) -> &'static str {
         NAME
+    }
+
+    fn home(&self) -> &'static str {
+        Self::BASE
+    }
+
+    fn prices(&self) -> &'static [Price] {
+        crate::price::GPT
     }
 
     fn serves(&self, model: &str) -> bool {
@@ -578,13 +589,13 @@ impl Protocol for OpenAi {
 
 fn tokens(response: &Response<'_>, draft: &mut Draft) {
     if let Some(u) = &response.usage {
+        let details = u.input_tokens_details.as_ref();
         *draft.usage() = crate::Usage {
             input: u.input_tokens,
-            cached: u
-                .input_tokens_details
-                .as_ref()
-                .map_or(0, |d| d.cached_tokens),
+            cached: details.map_or(0, |d| d.cached_tokens),
+            written: details.map_or(0, |d| d.cache_write_tokens),
             output: u.output_tokens,
+            cost: None,
         };
     }
 }

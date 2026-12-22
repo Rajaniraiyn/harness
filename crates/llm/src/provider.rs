@@ -7,6 +7,7 @@ use core::time::Duration;
 use json::{Decode, Raw};
 
 use crate::message::{Message, Tool};
+use crate::price::Price;
 use crate::stream::{Draft, Show, Stream};
 use crate::{Anthropic, OpenAi};
 
@@ -32,6 +33,16 @@ pub trait Protocol: fmt::Debug + Sync {
     /// providers to ask when the user names only the model.
     fn serves(&self, _model: &str) -> bool {
         false
+    }
+
+    /// The first-party server's base URL; empty if there is none.
+    fn home(&self) -> &'static str {
+        ""
+    }
+
+    /// What its models cost there, as far as that is known.
+    fn prices(&self) -> &'static [Price] {
+        &[]
     }
 
     /// The model to use when the user names none; `None`: they must choose.
@@ -288,7 +299,7 @@ impl Provider {
 
     /// A decoder for one response body.
     pub fn stream(&self) -> Stream {
-        Stream::new(self.protocol)
+        Stream::new(self.protocol, &self.base)
     }
 
     /// The request for a page of the models on offer, the first one or the
