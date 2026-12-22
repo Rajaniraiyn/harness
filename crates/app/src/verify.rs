@@ -69,7 +69,7 @@ pub(crate) fn prop_prose(pieces: &[String]) {
 }
 
 /// A tool's output, however it was cut: its first ten lines and its last,
-/// and how many are missing. Tools running side by side show as if they ran
+/// and how many are missing (never just one: it is shown). Tools running side by side show as if they ran
 /// one after the other.
 pub(crate) fn prop_output(tools: &[Vec<String>], order: &[u8]) {
     let tools = &tools[..tools.len().min(4)];
@@ -106,7 +106,10 @@ pub(crate) fn prop_output(tools: &[Vec<String>], order: &[u8]) {
         let lines = shown([start(nth), output(nth, &all), finish(nth)]);
         let count = all.lines().count();
         let more = lines.iter().any(|l| l.starts_with("  \u{2026} "));
-        assert!(count <= 11 || more, "{count} lines: {lines:?}");
+        assert_eq!(count > 12, more, "{count} lines: {lines:?}");
+        if !more {
+            assert_eq!(lines.len(), count + 1, "{lines:?}");
+        }
         assert!(lines.len() <= 13, "{lines:?}");
         if let Some(last) = all.lines().last().filter(|l| l.len() < 1_000) {
             let last = last.trim_end_matches('\r');
@@ -174,6 +177,11 @@ mod harness {
                     (tools.iter().map(|t| t.iter().map(piece).collect())).collect();
                 prop_output(&tools, order);
             });
+        // Every length around the cut, the last line finished or not.
+        for n in 0..16 {
+            let whole = "a line\n".repeat(n);
+            prop_output(&[vec![whole.clone()], vec![whole, "end".into()]], &[0, 1]);
+        }
     }
 
     #[test]
