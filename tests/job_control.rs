@@ -247,8 +247,8 @@ fn a_stalled_terminal_does_not_block_exit() {
     let mut sh = Shell::run(&format!("{RUN}; s=$?; {REPORT}"));
     let pid = sh.started();
     rustix::fs::fcntl_setfl(&sh.master, OFlags::NONBLOCK).expect("nonblock");
-    // Each line is echoed back; once the app blocks writing, its input fills.
-    let line = [[b'x'; 500].as_slice(), b"\r"].concat();
+    // Each line prints a page; once the app blocks writing, its input fills.
+    let line = b"/help\r".repeat(20);
     let (end, mut idle) = (Instant::now() + LIMIT, 0);
     while idle < 10 {
         assert!(Instant::now() < end, "the terminal never filled");
