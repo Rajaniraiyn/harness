@@ -9,7 +9,7 @@ use std::ptr;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use http::{HeaderMap, HeaderName, StatusCode, Version};
+use crate::http::{HeaderMap, HeaderName, StatusCode, Version};
 use windows_sys::Win32::Foundation::{
     ERROR_INSUFFICIENT_BUFFER, ERROR_IO_PENDING, ERROR_SUCCESS, FALSE, FARPROC, GetLastError,
     HANDLE,
@@ -102,7 +102,7 @@ const fn ascii_wide<const N: usize>(s: &[u8; N]) -> [u16; N] {
 }
 
 /// Request verb as NUL-terminated UTF-16 (common verbs need no allocation).
-pub(super) fn method_wide(method: &http::Method) -> Cow<'static, [u16]> {
+pub(super) fn method_wide(method: &crate::http::Method) -> Cow<'static, [u16]> {
     const GET: [u16; 4] = ascii_wide(b"GET\0");
     const POST: [u16; 5] = ascii_wide(b"POST\0");
     const PUT: [u16; 4] = ascii_wide(b"PUT\0");
@@ -171,11 +171,11 @@ pub(super) unsafe fn async_result(info: *const c_void) -> Option<(u32, u32)> {
     Some((r.dwResult as u32, r.dwError))
 }
 
-/// `REDIRECT` payload (the next URL, `len` UTF-16 units) as an [`http::Uri`].
+/// `REDIRECT` payload (the next URL, `len` UTF-16 units) as an [`crate::url::Url`].
 ///
 /// # Safety
 /// `info` is null or points at `len` UTF-16 units.
-pub(super) unsafe fn redirect_target(info: *const u16, len: u32) -> Option<http::Uri> {
+pub(super) unsafe fn redirect_target(info: *const u16, len: u32) -> Option<crate::url::Url> {
     if info.is_null() {
         return None;
     }
@@ -704,7 +704,7 @@ pub(super) fn add_request_headers(request: Hinternet, headers: &HeaderMap) -> Re
     let mut arena = Vec::with_capacity(
         headers
             .iter()
-            .map(|(n, v)| n.as_str().len() + v.len() + 2)
+            .map(|(n, v)| n.as_str().len() + v.as_bytes().len() + 2)
             .sum(),
     );
     for (name, value) in headers {
@@ -721,7 +721,7 @@ pub(super) fn add_request_headers(request: Hinternet, headers: &HeaderMap) -> Re
             let n = base.wrapping_add(at);
             at += name.as_str().len() + 1;
             let v = base.wrapping_add(at);
-            at += value.len() + 1;
+            at += value.as_bytes().len() + 1;
             wh::WINHTTP_EXTENDED_HEADER {
                 Anonymous1: wh::WINHTTP_EXTENDED_HEADER_0 { pszName: n },
                 Anonymous2: wh::WINHTTP_EXTENDED_HEADER_1 { pszValue: v },
@@ -749,9 +749,9 @@ pub(super) fn add_request_headers(request: Hinternet, headers: &HeaderMap) -> Re
 fn add_request_headers_wide(request: Hinternet, headers: &HeaderMap) -> Result<(), NetError> {
     let mut block: Vec<u16> = Vec::new();
     for (name, value) in headers {
-        let value = value.to_str().map_err(|_| {
-            NetError::Unsupported("non-ASCII request header values need WinHttpAddRequestHeadersEx")
-        })?;
+        let value = value.to_str().ok_or(NetError::Unsupported(
+            "non-ASCII request header values need WinHttpAddRequestHeadersEx",
+        ))?;
         for part in [name.as_str(), ": ", value, "\r\n"] {
             block.extend(part.encode_utf16());
         }
@@ -855,12 +855,7 @@ fn collect_ex(
     headers: *const wh::WINHTTP_EXTENDED_HEADER,
     count: u32,
 ) -> Result<HeaderMap, NetError> {
-    // Capacity from the native count, within the field cap (`with_capacity`
-    // panics past `http`'s own limit).
-    let cap = (count as usize).min(crate::util::MAX_HEAD_FIELDS);
-    let Ok(mut map) = HeaderMap::try_with_capacity(cap) else {
-        return Err(crate::util::head_too_large());
-    };
+    let mut map = HeaderMap::new();
     if count == 0 || headers.is_null() {
         return Ok(map);
     }
@@ -934,9 +929,9 @@ fn query_headers_raw(request: Hinternet) -> Result<HeaderMap, NetError> {
 pub(super) fn query_version(request: Hinternet) -> Option<Version> {
     let used = protocol_used(request)?;
     Some(if used & wh::WINHTTP_PROTOCOL_FLAG_HTTP3 != 0 {
-        Version::HTTP_3
+        Version::Http3
     } else if used & wh::WINHTTP_PROTOCOL_FLAG_HTTP2 != 0 {
-        Version::HTTP_2
+        Version::Http2
     } else {
         http1_version(request)
     })
@@ -976,9 +971,9 @@ fn http1_version(request: Hinternet) -> Version {
     };
     let v = &buf[..(len as usize / 2).min(buf.len())];
     if ok != FALSE && v == ascii_wide(b"HTTP/1.0") {
-        Version::HTTP_10
+        Version::Http10
     } else {
-        Version::HTTP_11
+        Version::Http11
     }
 }
 
@@ -988,10 +983,13 @@ mod tests {
 
     #[test]
     fn method_wide_static_and_owned() {
-        let s = |m: &http::Method| String::from_utf16_lossy(&method_wide(m)).into_bytes();
-        assert_eq!(s(&http::Method::GET), b"GET\0");
-        assert!(matches!(method_wide(&http::Method::POST), Cow::Borrowed(_)));
-        let custom = http::Method::from_bytes(b"PROPFIND").expect("valid");
+        let s = |m: &crate::http::Method| String::from_utf16_lossy(&method_wide(m)).into_bytes();
+        assert_eq!(s(&crate::http::Method::GET), b"GET\0");
+        assert!(matches!(
+            method_wide(&crate::http::Method::POST),
+            Cow::Borrowed(_)
+        ));
+        let custom = crate::http::Method::new("PROPFIND").expect("valid");
         assert!(matches!(method_wide(&custom), Cow::Owned(_)));
         assert_eq!(s(&custom), b"PROPFIND\0");
     }

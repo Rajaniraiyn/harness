@@ -5,7 +5,7 @@
 
 #![cfg(any(target_vendor = "apple", test))]
 
-use http::HeaderMap;
+use crate::http::HeaderMap;
 
 use crate::error::{NetError, TimeoutPhase};
 
@@ -87,7 +87,7 @@ pub(crate) fn for_each_field(
 ) -> Result<(), NetError> {
     let mut joined = String::new();
     for name in headers.keys() {
-        let mut values = headers.get_all(name).iter();
+        let mut values = headers.get_all(name);
         let Some(first) = values.next() else {
             continue;
         };
@@ -96,7 +96,7 @@ pub(crate) fn for_each_field(
             set(name.as_str(), first);
             continue;
         };
-        let sep = if name == http::header::COOKIE {
+        let sep = if *name == crate::http::header::COOKIE {
             "; "
         } else {
             ", "
@@ -133,14 +133,17 @@ pub(crate) fn peer_close(
 }
 
 /// A header value as `&str`.
-fn utf8<'v>(name: &http::HeaderName, value: &'v http::HeaderValue) -> Result<&'v str, NetError> {
+fn utf8<'v>(
+    name: &crate::http::HeaderName,
+    value: &'v crate::http::HeaderValue,
+) -> Result<&'v str, NetError> {
     std::str::from_utf8(value.as_bytes())
         .map_err(|_| NetError::Invalid(format!("header {name}: NSURLRequest needs UTF-8")))
 }
 
 #[cfg(test)]
 mod tests {
-    use http::HeaderValue;
+    use crate::http::HeaderValue;
 
     use super::*;
 
@@ -215,11 +218,26 @@ mod tests {
     #[test]
     fn repeated_fields_are_joined() {
         let mut h = HeaderMap::new();
-        h.append("accept", HeaderValue::from_static("a"));
-        h.append("accept", HeaderValue::from_static("b"));
-        h.append("cookie", HeaderValue::from_static("x=1"));
-        h.append("cookie", HeaderValue::from_static("y=2"));
-        h.append("x-one", HeaderValue::from_static("solo"));
+        h.append(
+            crate::http::HeaderName::from_static("accept"),
+            HeaderValue::from_static("a"),
+        );
+        h.append(
+            crate::http::HeaderName::from_static("accept"),
+            HeaderValue::from_static("b"),
+        );
+        h.append(
+            crate::http::HeaderName::from_static("cookie"),
+            HeaderValue::from_static("x=1"),
+        );
+        h.append(
+            crate::http::HeaderName::from_static("cookie"),
+            HeaderValue::from_static("y=2"),
+        );
+        h.append(
+            crate::http::HeaderName::from_static("x-one"),
+            HeaderValue::from_static("solo"),
+        );
         let got = fields(&h).unwrap();
         assert_eq!(
             got,
@@ -234,11 +252,20 @@ mod tests {
     #[test]
     fn non_utf8_is_rejected() {
         let mut h = HeaderMap::new();
-        h.append("x-bin", HeaderValue::from_bytes(b"\xff").unwrap());
+        h.append(
+            crate::http::HeaderName::from_static("x-bin"),
+            HeaderValue::from_bytes(b"\xff").unwrap(),
+        );
         assert!(matches!(fields(&h), Err(NetError::Invalid(_))));
         let mut h = HeaderMap::new();
-        h.append("x-bin", HeaderValue::from_static("ok"));
-        h.append("x-bin", HeaderValue::from_bytes(b"\xfe").unwrap());
+        h.append(
+            crate::http::HeaderName::from_static("x-bin"),
+            HeaderValue::from_static("ok"),
+        );
+        h.append(
+            crate::http::HeaderName::from_static("x-bin"),
+            HeaderValue::from_bytes(b"\xfe").unwrap(),
+        );
         assert!(matches!(fields(&h), Err(NetError::Invalid(_))));
     }
 

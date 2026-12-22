@@ -115,8 +115,8 @@ fn get_text_and_headers() {
             .await
             .expect("send");
         assert_eq!(resp.status, 200);
-        assert_eq!(resp.headers["x-a"], "b");
-        assert_eq!(resp.version(), Some(http::Version::HTTP_11));
+        assert_eq!(resp.headers.get("x-a").unwrap(), "b");
+        assert_eq!(resp.version(), Some(crate::http::Version::Http11));
         assert_eq!(&*resp.text().await.expect("text"), "GET /p?q=1");
         // A second request reuses the pooled connection.
         let resp = c
@@ -155,7 +155,7 @@ fn post_bodies_and_empty_lengths() {
         assert_eq!(&*r.text().await.expect("text"), "POST 0 ");
         let big = vec![b'x'; 5000];
         let r = c
-            .send(Request::new(http::Method::PUT, url(port, "/")).body(big))
+            .send(Request::new(crate::http::Method::PUT, url(port, "/")).body(big))
             .await
             .expect("send");
         assert!(r.text().await.expect("text").starts_with("PUT 5000 xxx"));

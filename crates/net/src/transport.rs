@@ -63,8 +63,9 @@ use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 
+use crate::http::{HeaderMap, Method};
+use crate::url::Url;
 use bytes::Bytes;
-use http::{HeaderMap, Method, Uri};
 
 pub use crate::exchange::{
     BodyControl, COALESCE_MAX, Chunk, ChunkSender, Connection, HIGH_WATER, Head, HeadInfo,
@@ -88,9 +89,7 @@ pub struct Prepared {
     pub method: Method,
     /// Absolute URL without fragment: `http(s)` for [`Transport::start`],
     /// `ws(s)` for [`Transport::connect_ws`].
-    pub url: String,
-    /// `url`, parsed.
-    pub uri: Uri,
+    pub url: Url,
     /// Caller headers merged with the client defaults (`User-Agent`
     /// included; transports add no agent string).
     pub headers: HeaderMap,

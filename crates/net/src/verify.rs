@@ -4,8 +4,9 @@
 
 use std::time::Duration;
 
+use crate::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
+use crate::url::Url;
 use bytes::Bytes;
-use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
 
 use crate::altsvc::{self, Advert, Attempt, Table};
 use crate::error::NetError;
@@ -121,11 +122,11 @@ pub(crate) fn prop_expected_len(values: &[&[u8]], status: u16, chunked: bool) {
         let Ok(v) = HeaderValue::from_bytes(v) else {
             return;
         };
-        h.append(http::header::CONTENT_LENGTH, v);
+        h.append(crate::http::header::CONTENT_LENGTH, v);
     }
     if chunked {
         h.insert(
-            http::header::TRANSFER_ENCODING,
+            crate::http::header::TRANSFER_ENCODING,
             HeaderValue::from_static("chunked"),
         );
     }
@@ -172,10 +173,10 @@ const URLS: [&str; 6] = [
 /// go iff the origin changes.
 pub(crate) fn prop_redirect(status: u16, hops: u32, max: u8, method: u8, from: u8, to: u8) {
     let method = &METHODS[usize::from(method) % METHODS.len()];
-    let from: Uri = URLS[usize::from(from) % URLS.len()]
+    let from: Url = URLS[usize::from(from) % URLS.len()]
         .parse()
         .expect("static url");
-    let to: Uri = URLS[usize::from(to) % URLS.len()]
+    let to: Url = URLS[usize::from(to) % URLS.len()]
         .parse()
         .expect("static url");
     let policy = Redirects { max };
@@ -243,10 +244,7 @@ pub(crate) fn prop_strip_credentials(names: &[u8], sensitive: &[bool]) {
         assert!(!policy::is_credential(n, v), "credential {n} survived");
     }
     for (n, _) in &before {
-        let credential = before
-            .get_all(n)
-            .iter()
-            .any(|v| policy::is_credential(n, v));
+        let credential = before.get_all(n).any(|v| policy::is_credential(n, v));
         assert_eq!(
             h.contains_key(n),
             !credential,
@@ -259,10 +257,9 @@ pub(crate) fn prop_strip_credentials(names: &[u8], sensitive: &[bool]) {
 /// authority and no fragment.
 pub(crate) fn prop_resolve_total(reference: &str) {
     for base in ["http://a/b/c/d;p?q", "https://h:8443/", "http://[::1]/x/y"] {
-        let base: Uri = base.parse().expect("static base");
+        let base: Url = base.parse().expect("static base");
         if let Some(u) = crate::url::resolve_reference(&base, reference) {
-            assert!(u.authority().is_some(), "resolved {u} has an authority");
-            assert!(u.scheme().is_some(), "resolved {u} has a scheme");
+            assert_eq!(Url::parse(u.as_str()).as_ref(), Ok(&u), "{u} reparses");
             assert!(!u.to_string().contains('#'), "fragment dropped");
         }
     }
@@ -362,6 +359,123 @@ pub(crate) fn prop_penalty(strikes: u32) {
     let p = altsvc::penalty(strikes);
     let shift = strikes.saturating_sub(1).min(altsvc::BROKEN_MAX_SHIFT);
     assert_eq!(p, altsvc::BROKEN_BASE * (1 << shift), "penalty formula");
+}
+
+/// The names the header-map model draws from (repeats and case variants).
+const FIELDS: [&str; 5] = ["cookie", "Cookie", "x-a", "X-B", "accept"];
+
+/// `Url` against the `http` crate: what both accept has the same parts; what
+/// only we refuse has a malformed authority `http` lets through (a port out
+/// of range, an empty host, a second `@`); the text reparses to itself.
+#[cfg(not(kani))]
+pub(crate) fn prop_url_oracle(raw: &str) {
+    let ours = Url::parse(raw);
+    let theirs = raw.parse::<http::Uri>().ok().filter(|u| {
+        // `http` also takes a scheme that starts with no letter (or is empty).
+        u.scheme_str()
+            .is_some_and(|s| s.starts_with(|c: char| c.is_ascii_alphabetic()))
+    });
+    if let Ok(u) = &ours {
+        assert!(!u.host().is_empty() && u.path().starts_with('/'), "{u}");
+        assert_eq!(Url::parse(u.as_str()).as_ref(), Ok(u), "canonical");
+    }
+    match (ours, theirs) {
+        (Ok(u), Some(t)) => {
+            let scheme = t.scheme_str().map(str::to_ascii_lowercase);
+            assert_eq!(Some(u.scheme()), scheme.as_deref(), "scheme");
+            assert_eq!(
+                Some(u.authority()),
+                t.authority().map(http::uri::Authority::as_str)
+            );
+            assert_eq!(Some(u.host()), t.host(), "host");
+            assert_eq!(u.port(), t.port_u16(), "port");
+            assert_eq!(
+                (u.path(), u.query()),
+                (t.path(), t.query()),
+                "path and query"
+            );
+        }
+        (Err(e), Some(t)) => {
+            let authority = t.authority().map_or("", http::uri::Authority::as_str);
+            assert!(
+                crate::url::authority(authority.as_bytes()).is_err(),
+                "{raw:?}: {e}"
+            );
+        }
+        _ => {}
+    }
+}
+
+/// Names, values and methods are accepted exactly when the `http` crate
+/// accepts them, and read back the same.
+#[cfg(not(kani))]
+pub(crate) fn prop_fields_oracle(raw: &[u8]) {
+    let name = HeaderName::from_bytes(raw).ok();
+    let theirs = http::HeaderName::from_bytes(raw).ok();
+    assert_eq!(
+        name.as_ref().map(HeaderName::as_str),
+        theirs.as_ref().map(http::HeaderName::as_str)
+    );
+    let value = HeaderValue::from_bytes(raw).ok();
+    let theirs = http::HeaderValue::from_bytes(raw).ok();
+    assert_eq!(
+        value.as_ref().map(HeaderValue::as_bytes),
+        theirs.as_ref().map(http::HeaderValue::as_bytes)
+    );
+    if let Ok(text) = std::str::from_utf8(raw) {
+        assert_eq!(
+            HeaderValue::try_from(text).is_ok(),
+            http::HeaderValue::from_str(text).is_ok(),
+            "value {text:?}"
+        );
+        assert_eq!(
+            Method::new(text).is_ok(),
+            http::Method::from_bytes(raw).is_ok(),
+            "method {text:?}"
+        );
+    }
+}
+
+/// `HeaderMap` behaves as the `http` crate's under any operation sequence.
+#[cfg(not(kani))]
+pub(crate) fn prop_header_map_oracle(ops: &[(u8, u8, u8)]) {
+    let mut ours = HeaderMap::new();
+    let mut theirs = http::HeaderMap::new();
+    for &(op, name, value) in ops {
+        let raw = FIELDS[usize::from(name) % FIELDS.len()];
+        let n = HeaderName::try_from(raw).expect("a field name");
+        let t = http::HeaderName::try_from(raw).expect("a field name");
+        let digits = value.to_string();
+        let v = HeaderValue::try_from(digits.as_str()).expect("digits");
+        let tv = http::HeaderValue::from_str(&digits).expect("digits");
+        match op % 3 {
+            0 => {
+                ours.insert(n, v);
+                theirs.insert(t, tv);
+            }
+            1 => {
+                ours.append(n, v);
+                theirs.append(t, tv);
+            }
+            _ => assert_eq!(ours.remove(raw), theirs.remove(raw).is_some(), "remove"),
+        }
+        assert_eq!(ours.len(), theirs.len(), "len");
+        assert_eq!(ours.keys().count(), theirs.keys_len(), "distinct names");
+        for f in FIELDS {
+            assert_eq!(ours.contains_key(f), theirs.contains_key(f), "{f}");
+            assert_eq!(
+                ours.get(f).map(HeaderValue::as_bytes),
+                theirs.get(f).map(http::HeaderValue::as_bytes),
+                "{f}"
+            );
+            assert!(
+                ours.get_all(f)
+                    .map(HeaderValue::as_bytes)
+                    .eq(theirs.get_all(f).iter().map(http::HeaderValue::as_bytes)),
+                "{f}"
+            );
+        }
+    }
 }
 
 /// 20: a header line adds at most one field, the head never exceeds
@@ -503,6 +617,63 @@ pub(crate) fn prop_exchange(ops: &[(u8, u16)], window: u16) {
 #[cfg(test)]
 mod harnesses {
     use super::*;
+
+    #[test]
+    fn url_oracle() {
+        const PARTS: [&str; 20] = [
+            "http", "HTTPS", "://", ":", "/", "?", "#", "@", "[", "]", "::1", "a.b", "8080",
+            "99999", "%41", "x=1", "..", "\u{e9}", " ", "\\",
+        ];
+        bolero::check!()
+            .with_type::<(String, Vec<u8>)>()
+            .for_each(|(raw, picks)| {
+                prop_url_oracle(raw);
+                let built: String = picks
+                    .iter()
+                    .map(|&p| PARTS[usize::from(p) % PARTS.len()])
+                    .collect();
+                prop_url_oracle(&built);
+                prop_url_oracle(&format!("https://{built}"));
+                prop_url_oracle(&format!("http://h/{raw}"));
+            });
+    }
+
+    #[test]
+    fn fields_oracle() {
+        for b in 0..=u8::MAX {
+            prop_fields_oracle(&[b]);
+            prop_fields_oracle(&[b'a', b, b'z']);
+        }
+        prop_fields_oracle(b"");
+        bolero::check!()
+            .with_type::<Vec<u8>>()
+            .for_each(|raw| prop_fields_oracle(raw));
+    }
+
+    #[test]
+    fn header_map_oracle() {
+        bolero::check!()
+            .with_type::<Vec<(u8, u8, u8)>>()
+            .for_each(|ops| prop_header_map_oracle(ops));
+    }
+
+    #[test]
+    fn status_oracle_exhaustive() {
+        for code in 0..=u16::MAX {
+            let ours = StatusCode::from_u16(code).ok();
+            let theirs = http::StatusCode::from_u16(code).ok();
+            assert_eq!(
+                ours.map(|s| s.to_string()),
+                theirs.map(|s| s.to_string()),
+                "{code}"
+            );
+            assert_eq!(
+                ours.map(StatusCode::is_success),
+                theirs.map(|s| s.is_success()),
+                "{code}"
+            );
+        }
+    }
 
     #[test]
     fn sse_split_invariant() {
@@ -856,4 +1027,51 @@ fn read_len_bounded() {
         n == 1 || (n <= arrived && n <= room),
         "bounded by data and room"
     );
+}
+
+/// Any 4 bytes, one per class the grammar tells apart: the host range is
+/// inside the input, not empty, and holds neither userinfo nor a port.
+#[cfg(kani)]
+#[kani::proof]
+#[kani::unwind(6)]
+fn url_authority_bounded() {
+    let raw: [u8; 4] = kani::any();
+    for b in raw {
+        kani::assume(matches!(
+            b,
+            b'a' | b'7' | b':' | b'@' | b'[' | b']' | b'%' | b'/'
+        ));
+    }
+    let len: usize = kani::any();
+    kani::assume(len <= raw.len());
+    let raw = &raw[..len];
+    if let Ok(((from, to), port)) = crate::url::authority(raw) {
+        assert!(
+            from < to && to <= raw.len(),
+            "a non-empty host inside the input"
+        );
+        let host = &raw[from..to];
+        assert!(
+            !host.contains(&b'@') && !host.contains(&b'/'),
+            "only the host"
+        );
+        assert!(
+            host[0] == b'[' || !host.contains(&b':'),
+            "no port in a name"
+        );
+        assert!(from == 0 || raw[from - 1] == b'@', "after the userinfo");
+        assert!(to == raw.len() || raw[to] == b':', "before the port");
+        assert!(port.is_none() || to + 1 < raw.len(), "a port was written");
+    }
+}
+
+/// Every code: accepted iff three digits, and read back unchanged.
+#[cfg(kani)]
+#[kani::proof]
+fn status_code_total() {
+    let code: u16 = kani::any();
+    match StatusCode::from_u16(code) {
+        Ok(s) => assert!(s.as_u16() == code && (100..=999).contains(&code)),
+        Err(_) => assert!(!(100..=999).contains(&code)),
+    }
 }

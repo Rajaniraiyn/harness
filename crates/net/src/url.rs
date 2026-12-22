@@ -1,9 +1,11 @@
-//! URL rules: base-URL join, scheme normalization, RFC 3986 reference
+//! The [`Url`] type and URL rules: base-URL join, RFC 3986 reference
 //! resolution for redirect targets. Pure.
 
-use http::Uri;
+use std::fmt;
 
 use crate::error::NetError;
+use crate::http::Malformed;
+use crate::util::RedactedUrl;
 
 /// What a request is prepared for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,6 +26,224 @@ pub(crate) fn has_scheme(url: &str) -> bool {
     rest.starts_with("//")
         && bytes.next().is_some_and(|b| b.is_ascii_alphabetic())
         && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+}
+
+/// Longest URL accepted.
+const MAX_LEN: usize = 64 * 1024 - 2;
+
+/// An absolute URL (`scheme://authority/path?query`, no fragment), checked
+/// once and kept as the text that goes on the wire. The scheme is lowercase
+/// and the path never empty.
+///
+/// `Debug` hides the userinfo; `Display` and [`Self::as_str`] do not.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct Url {
+    text: Box<str>,
+    /// Ends of the parts, as offsets into `text`.
+    scheme: usize,
+    host: (usize, usize),
+    port: Option<u16>,
+    path: usize,
+    query: Option<usize>,
+}
+
+/// Host range and port of `authority` (`[userinfo@]host[:port]`): one `@` at
+/// most, a host that is an IP literal in brackets or a non-empty ASCII name,
+/// a port that fits (none if empty).
+pub(crate) fn authority(authority: &[u8]) -> Result<((usize, usize), Option<u16>), Malformed> {
+    /// RFC 3986 unreserved and sub-delims.
+    const fn plain(b: u8) -> bool {
+        b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'-' | b'.'
+                    | b'_'
+                    | b'~'
+                    | b'!'
+                    | b'$'
+                    | b'&'
+                    | b'\''
+                    | b'('
+                    | b')'
+                    | b'*'
+                    | b'+'
+                    | b','
+                    | b';'
+                    | b'='
+            )
+    }
+    let start = match authority.iter().position(|&b| b == b'@') {
+        Some(at) => {
+            if !authority[..at]
+                .iter()
+                .all(|&b| plain(b) || matches!(b, b':' | b'%'))
+            {
+                return Err(Malformed("invalid userinfo"));
+            }
+            at + 1
+        }
+        None => 0,
+    };
+    let rest = &authority[start..];
+    let len = if rest.first() == Some(&b'[') {
+        let Some(close) = rest.iter().position(|&b| b == b']') else {
+            return Err(Malformed("unclosed '[' in the host"));
+        };
+        if close == 1
+            || !rest[1..close]
+                .iter()
+                .all(|&b| plain(b) || matches!(b, b':' | b'%'))
+        {
+            return Err(Malformed("invalid IP literal"));
+        }
+        close + 1
+    } else {
+        let len = rest.iter().position(|&b| b == b':').unwrap_or(rest.len());
+        if len == 0 {
+            return Err(Malformed("no host"));
+        }
+        if !rest[..len].iter().all(|&b| plain(b)) {
+            return Err(Malformed("invalid host"));
+        }
+        len
+    };
+    let port = match &rest[len..] {
+        [] | [b':'] => None,
+        [b':', digits @ ..] => Some(
+            crate::util::parse_u64(digits)
+                .and_then(|n| u16::try_from(n).ok())
+                .ok_or(Malformed("invalid port"))?,
+        ),
+        _ => return Err(Malformed("invalid host")),
+    };
+    Ok(((start, start + len), port))
+}
+
+impl Url {
+    /// Parse an absolute URL; a fragment is cut off.
+    ///
+    /// # Errors
+    /// What is wrong with it.
+    pub fn parse(url: &str) -> Result<Self, Malformed> {
+        let url = url.split('#').next().unwrap_or_default();
+        if url.len() > MAX_LEN {
+            return Err(Malformed("too long"));
+        }
+        if !has_scheme(url) {
+            return Err(Malformed("not absolute (scheme://host)"));
+        }
+        let (scheme, rest) = url.split_once("://").unwrap_or_default();
+        let (auth, tail) = rest.split_at(rest.find(['/', '?']).unwrap_or(rest.len()));
+        let ((from, to), port) = authority(auth.as_bytes())?;
+        if tail
+            .bytes()
+            .any(|b| b <= b' ' || matches!(b, 0x7f | b'<' | b'>'))
+        {
+            return Err(Malformed("invalid character in the path or query"));
+        }
+        let mut text = String::with_capacity(url.len() + 1);
+        text.push_str(scheme);
+        text.make_ascii_lowercase();
+        text.push_str("://");
+        let at = text.len();
+        text.push_str(auth);
+        let path = text.len();
+        if !tail.starts_with('/') {
+            text.push('/');
+        }
+        text.push_str(tail);
+        Ok(Self {
+            scheme: scheme.len(),
+            host: (at + from, at + to),
+            port,
+            path,
+            query: text[path..].find('?').map(|i| path + i),
+            text: text.into(),
+        })
+    }
+
+    /// The whole URL.
+    pub fn as_str(&self) -> &str {
+        &self.text
+    }
+
+    /// The scheme, in lowercase.
+    pub fn scheme(&self) -> &str {
+        &self.text[..self.scheme]
+    }
+
+    /// `https` or `wss`.
+    pub fn is_secure(&self) -> bool {
+        matches!(self.scheme(), "https" | "wss")
+    }
+
+    /// `[userinfo@]host[:port]`.
+    pub fn authority(&self) -> &str {
+        &self.text[self.scheme + 3..self.path]
+    }
+
+    /// The host as written (an IPv6 literal keeps its brackets).
+    pub fn host(&self) -> &str {
+        &self.text[self.host.0..self.host.1]
+    }
+
+    /// The port, when one is written.
+    pub const fn port(&self) -> Option<u16> {
+        self.port
+    }
+
+    /// The path (at least `/`).
+    pub fn path(&self) -> &str {
+        &self.text[self.path..self.query.unwrap_or(self.text.len())]
+    }
+
+    /// What follows `?`.
+    pub fn query(&self) -> Option<&str> {
+        self.query.map(|q| &self.text[q + 1..])
+    }
+
+    /// Path and query: an HTTP/1 request target.
+    pub fn path_and_query(&self) -> &str {
+        &self.text[self.path..]
+    }
+
+    /// The same resource for `kind`, which wants `http(s)` or `ws(s)`: a
+    /// WebSocket also takes `http(s)`, mapped. `None`: no fit.
+    pub(crate) fn fit(self, kind: Kind) -> Option<Self> {
+        let scheme = match (self.scheme(), kind) {
+            ("http" | "https", Kind::Http) | ("ws" | "wss", Kind::WebSocket) => return Some(self),
+            ("http", Kind::WebSocket) => "ws",
+            ("https", Kind::WebSocket) => "wss",
+            _ => return None,
+        };
+        Self::parse(&format!("{scheme}{}", &self.text[self.scheme..])).ok()
+    }
+}
+
+impl std::str::FromStr for Url {
+    type Err = Malformed;
+
+    fn from_str(s: &str) -> Result<Self, Malformed> {
+        Self::parse(s)
+    }
+}
+
+impl fmt::Display for Url {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+impl fmt::Debug for Url {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&crate::util::RedactedUrl(&self.text), f)
+    }
+}
+
+impl PartialEq<&str> for Url {
+    fn eq(&self, s: &&str) -> bool {
+        *self.text == **s
+    }
 }
 
 /// `base` + exactly one `/` + `path` (with or without its own leading
@@ -47,68 +267,53 @@ pub(crate) fn join(base: Option<&str>, url: String) -> String {
     url
 }
 
-/// HTTP needs `http(s)`; WebSocket gets `ws(s)` (`http(s)` mapped).
-/// Case-insensitive.
+/// Resolve a request's `url` against `base` for `kind`.
 ///
 /// # Errors
-/// [`NetError::Invalid`] for any other scheme.
-pub(crate) fn normalize_scheme(url: String, kind: Kind) -> Result<String, NetError> {
-    let (scheme, rest) = url.split_once("://").unwrap_or_default();
-    let is = |s: &str| scheme.eq_ignore_ascii_case(s);
-    let want = match kind {
-        Kind::Http if is("http") || is("https") => return Ok(url),
-        Kind::WebSocket if is("http") => return Ok(format!("ws://{rest}")),
-        Kind::WebSocket if is("https") => return Ok(format!("wss://{rest}")),
-        Kind::WebSocket if is("ws") || is("wss") => return Ok(url),
-        Kind::Http => "http(s)://",
-        Kind::WebSocket => "ws(s):// or http(s)://",
-    };
-    Err(NetError::Invalid(format!("url {url:?} must be {want}")))
+/// [`NetError::Invalid`].
+pub(crate) fn resolve(base: Option<&str>, url: String, kind: Kind) -> Result<Url, NetError> {
+    let url = join(base, url);
+    let parsed = Url::parse(&url)
+        .map_err(|e| NetError::Invalid(format!("url {:?}: {e}", RedactedUrl(&url))))?;
+    parsed.fit(kind).ok_or_else(|| {
+        let want = match kind {
+            Kind::Http => "http(s)://",
+            Kind::WebSocket => "ws(s):// or http(s)://",
+        };
+        NetError::Invalid(format!("url {:?} must be {want}", RedactedUrl(&url)))
+    })
 }
 
-/// A base URL: absolute `http(s)` / `ws(s)` with a host, and no query or
-/// fragment for an appended path to land in.
+/// A base URL: absolute `http(s)` / `ws(s)`, and no query or fragment for
+/// an appended path to land in.
 ///
 /// # Errors
 /// [`NetError::Invalid`].
 pub(crate) fn check_base(base: &str) -> Result<(), NetError> {
-    let uri = base
-        .parse::<Uri>()
-        .ok()
-        .filter(|_| !base.contains(['?', '#']));
-    let scheme = uri.as_ref().and_then(Uri::scheme_str).unwrap_or_default();
-    let host = uri.as_ref().and_then(Uri::host).unwrap_or_default();
-    if !host.is_empty()
-        && ["http", "https", "ws", "wss"]
-            .iter()
-            .any(|s| scheme.eq_ignore_ascii_case(s))
+    if !base.contains(['?', '#'])
+        && Url::parse(base).is_ok_and(|u| matches!(u.scheme(), "http" | "https" | "ws" | "wss"))
     {
         return Ok(());
     }
     Err(NetError::Invalid(format!(
-        "base_url {base:?} must be an absolute http(s) / ws(s) URL with no query or fragment"
+        "base_url {:?} must be an absolute http(s) / ws(s) URL with no query or fragment",
+        RedactedUrl(base)
     )))
 }
 
 /// The absolute URL a `Location` value points to from `base` (RFC 3986
-/// §5.2, fragment dropped), when its scheme fits `base`'s: `http(s)` for
-/// HTTP, `ws(s)` for a WebSocket (an `http(s)` target maps onto it).
+/// §5.2, fragment dropped), when its scheme fits `base`'s.
 #[cfg_attr(
     all(any(windows, target_vendor = "apple"), not(test)),
     expect(dead_code, reason = "the OS stack follows redirects and parses heads")
 )]
-pub(crate) fn target(base: &Uri, location: &str) -> Option<Uri> {
+pub(crate) fn target(base: &Url, location: &str) -> Option<Url> {
     let next = resolve_reference(base, location.trim())?;
-    let ws = matches!(base.scheme_str(), Some("ws" | "wss"));
-    let scheme = match (next.scheme_str()?, ws) {
-        ("http" | "https", false) | ("ws" | "wss", true) => return Some(next),
-        ("http", true) => "ws",
-        ("https", true) => "wss",
-        _ => return None,
-    };
-    let mut parts = next.into_parts();
-    parts.scheme = Some(scheme.parse().ok()?);
-    Uri::from_parts(parts).ok()
+    if matches!(base.scheme(), "ws" | "wss") {
+        next.fit(Kind::WebSocket)
+    } else {
+        next.fit(Kind::Http)
+    }
 }
 
 /// RFC 3986 §5.2.2 (strict) resolution of `reference` against `base`,
@@ -117,11 +322,11 @@ pub(crate) fn target(base: &Uri, location: &str) -> Option<Uri> {
     all(any(windows, target_vendor = "apple"), not(test)),
     expect(dead_code, reason = "the OS stack follows redirects and parses heads")
 )]
-pub(crate) fn resolve_reference(base: &Uri, reference: &str) -> Option<Uri> {
+pub(crate) fn resolve_reference(base: &Url, reference: &str) -> Option<Url> {
     let reference = reference.split('#').next().unwrap_or("");
     let (scheme, rest, absolute) = match split_scheme(reference) {
         Some((scheme, rest)) => (scheme, rest, true),
-        None => (base.scheme_str()?, reference, false),
+        None => (base.scheme(), reference, false),
     };
     let (authority, rest, relative) = match rest.strip_prefix("//") {
         Some(r) => {
@@ -130,7 +335,7 @@ pub(crate) fn resolve_reference(base: &Uri, reference: &str) -> Option<Uri> {
         }
         // `g:h`: a scheme without an authority names no HTTP resource.
         None if absolute => return None,
-        None => (base.authority()?.as_str(), rest, true),
+        None => (base.authority(), rest, true),
     };
     let (path, query) = match rest.split_once('?') {
         Some((p, q)) => (p, Some(q)),
@@ -198,7 +403,7 @@ fn remove_dot_segments(path: &str) -> String {
 mod tests {
     use super::*;
 
-    fn uri(s: &str) -> Uri {
+    fn uri(s: &str) -> Url {
         s.parse().unwrap()
     }
 
@@ -214,15 +419,55 @@ mod tests {
     }
 
     #[test]
-    fn scheme_normalization() {
-        let n =
-            |u: &str, ws| normalize_scheme(u.into(), if ws { Kind::WebSocket } else { Kind::Http });
-        assert_eq!(n("https://a/b", true).unwrap(), "wss://a/b");
-        assert_eq!(n("HTTP://a", true).unwrap(), "ws://a");
-        assert_eq!(n("ws://a", true).unwrap(), "ws://a");
-        assert!(n("ftp://a", true).is_err());
-        assert!(n("ws://a", false).is_err());
-        assert_eq!(n("https://a", false).unwrap(), "https://a");
+    fn schemes_fit_the_kind() {
+        let n = |u: &str, kind| resolve(None, u.into(), kind).map(|u| u.to_string());
+        assert_eq!(n("https://a/b", Kind::WebSocket).unwrap(), "wss://a/b");
+        assert_eq!(n("HTTP://a", Kind::WebSocket).unwrap(), "ws://a/");
+        assert_eq!(n("ws://a", Kind::WebSocket).unwrap(), "ws://a/");
+        assert!(n("ftp://a", Kind::WebSocket).is_err());
+        assert!(n("ws://a", Kind::Http).is_err());
+        assert_eq!(n("https://a", Kind::Http).unwrap(), "https://a/");
+        let e = n("ftp://me:pw@a/", Kind::Http).unwrap_err().to_string();
+        assert!(!e.contains("pw"), "{e}");
+    }
+
+    #[test]
+    fn url_parts() {
+        let u = uri("HTTPS://me:p%40@[::1]:8443/a/b?q=1#frag");
+        assert_eq!(u, "https://me:p%40@[::1]:8443/a/b?q=1");
+        assert_eq!(
+            (u.scheme(), u.host(), u.port()),
+            ("https", "[::1]", Some(8443))
+        );
+        assert_eq!(u.authority(), "me:p%40@[::1]:8443");
+        assert_eq!((u.path(), u.query()), ("/a/b", Some("q=1")));
+        assert_eq!(u.path_and_query(), "/a/b?q=1");
+        assert!(!format!("{u:?}").contains("p%40"), "{u:?}");
+        let bare = uri("http://h?x");
+        assert_eq!(
+            (bare.path(), bare.query(), bare.port()),
+            ("/", Some("x"), None)
+        );
+        assert_eq!(uri("http://h:/").port(), None);
+        for bad in [
+            "",
+            "/x",
+            "http://",
+            "http://:80/",
+            "http://h:99999/",
+            "http://h:8x/",
+            "http://a@b@c/",
+            "http://[::1/",
+            "http://[]/",
+            "http://[::1]x/",
+            "http://h%41/",
+            "http://h\\@evil/",
+            "http://h/a b",
+            "http://h/\u{7f}",
+            "http://\u{e9}/",
+        ] {
+            assert!(Url::parse(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

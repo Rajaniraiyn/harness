@@ -5,7 +5,7 @@
 use std::fmt;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use http::{HeaderMap, HeaderName, HeaderValue};
+use crate::http::{HeaderMap, HeaderName, HeaderValue};
 
 use crate::error::NetError;
 
@@ -60,7 +60,7 @@ pub(crate) const fn read_len(arrived: usize, room: usize) -> usize {
     expect(dead_code, reason = "the OS stack parses heads")
 )]
 pub(crate) fn has_token(headers: &HeaderMap, name: &HeaderName, token: &[u8]) -> bool {
-    headers.get_all(name).iter().any(|v| {
+    headers.get_all(name).any(|v| {
         v.as_bytes()
             .split(|&b| b == b',')
             .any(|t| t.trim_ascii().eq_ignore_ascii_case(token))
@@ -68,8 +68,7 @@ pub(crate) fn has_token(headers: &HeaderMap, name: &HeaderName, token: &[u8]) ->
 }
 
 /// Most fields one response head may carry (names and repeats together).
-/// `http` grows a map until it panics at 32,768 names: an abort a server
-/// could choose.
+/// Bounds the memory a server can make us keep, and every lookup.
 pub const MAX_HEAD_FIELDS: usize = 1024;
 
 /// The error for a head over [`MAX_HEAD_FIELDS`].
@@ -93,7 +92,8 @@ pub(crate) fn try_append_header_bytes(
     if map.len() >= MAX_HEAD_FIELDS {
         return Err(head_too_large());
     }
-    map.try_append(n, v).map(drop).map_err(|_| head_too_large())
+    map.append(n, v);
+    Ok(())
 }
 
 /// Parse one raw `Name: value` line (optionally CRLF-terminated) into `map`.
@@ -132,24 +132,6 @@ pub(crate) fn parse_status_line(line: &[u8]) -> Option<u16> {
     let code = parse_u64(rest.get(sp + 1..sp + 4)?)?;
     let ends = matches!(rest.get(sp + 4), None | Some(b' ' | b'\r' | b'\n'));
     ends.then(|| u16::try_from(code).ok()).flatten()
-}
-
-/// A header map for `Debug` with credential values
-/// ([`crate::policy::is_credential`]) hidden.
-pub(crate) struct RedactedHeaders<'a>(pub(crate) &'a HeaderMap);
-
-impl fmt::Debug for RedactedHeaders<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut map = f.debug_map();
-        for (name, value) in self.0 {
-            if crate::policy::is_credential(name, value) {
-                map.entry(name, &format_args!("<redacted>"));
-            } else {
-                map.entry(name, value);
-            }
-        }
-        map.finish()
-    }
 }
 
 /// A URL for `Debug` with its userinfo (`user:password@`) hidden: an `@`
@@ -421,7 +403,7 @@ mod tests {
         assert_eq!(map.get("x-empty").unwrap(), "");
         assert_eq!(map.get("x-colon").unwrap(), "a:b:c");
         assert_eq!(map.get("x-latin1").unwrap().as_bytes(), b"caf\xe9");
-        assert_eq!(map.get_all("set-cookie").iter().count(), 2);
+        assert_eq!(map.get_all("set-cookie").count(), 2);
         assert!(!map.contains_key("bad"));
         assert_eq!(map.len(), 6);
     }
@@ -471,9 +453,12 @@ mod tests {
     #[test]
     fn tokens_and_numbers() {
         let mut h = HeaderMap::new();
-        h.append("connection", HeaderValue::from_static("keep-alive, Close"));
-        assert!(has_token(&h, &http::header::CONNECTION, b"close"));
-        assert!(!has_token(&h, &http::header::CONNECTION, b"upgrade"));
+        h.append(
+            crate::http::HeaderName::from_static("connection"),
+            HeaderValue::from_static("keep-alive, Close"),
+        );
+        assert!(has_token(&h, &crate::http::header::CONNECTION, b"close"));
+        assert!(!has_token(&h, &crate::http::header::CONNECTION, b"upgrade"));
         assert_eq!(parse_u64(b"18446744073709551615"), Some(u64::MAX));
         assert_eq!(parse_u64(b"18446744073709551616"), None);
         assert_eq!(parse_u64(b""), None);

@@ -70,10 +70,11 @@ libloading = "0.9"
 memchr = { version = "2", default-features = false, features = ["std"] }
 atomic-waker = "1"
 bytes = "1"
-http = "1"
+
 lexopt = "0.3"
 # Verification (dev-dependencies only).
 bolero = "0.13"
+http = "1"
 loom = "0.7"
 unicode-segmentation = "1"
 unicode-width = "0.2"

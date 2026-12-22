@@ -11,10 +11,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll, Wake, Waker};
 
+use crate::http::{HeaderMap, Method, StatusCode, Version};
+use crate::url::Url;
 use atomic_waker::AtomicWaker;
 use bytes::{Bytes, BytesMut};
 use futures_core::Stream;
-use http::{HeaderMap, Method, StatusCode, Uri, Version};
 
 use crate::error::{NetError, TimeoutPhase};
 use crate::rtx;
@@ -89,7 +90,7 @@ pub enum Connection {
 pub struct HeadInfo {
     /// The effective URL after redirects the stack followed natively
     /// (`None` = the request URL).
-    pub url: Option<Uri>,
+    pub url: Option<Url>,
     /// `true`: the stack decoded the body and left the wire's
     /// `Content-Encoding` / `Content-Length` in the head (the core strips
     /// them); `false`: the headers already describe the delivered bytes.
@@ -192,7 +193,7 @@ struct State {
     /// The consumer cancelled (drop, frame error) or the deadline expired.
     cancelled: bool,
     control: Option<Control>,
-    url: Option<Uri>,
+    url: Option<Url>,
     timer: Option<rtx::Sleep>,
     connection: Connection,
     /// `Content-Length` a clean close must have delivered.
@@ -577,7 +578,7 @@ impl BodyStream {
             state: Mutex::new(State::default()),
             waker: AtomicWaker::new(),
             high_water: high_water.max(1),
-            head_request: method == Method::HEAD,
+            head_request: *method == Method::HEAD,
             senders: AtomicUsize::new(1),
         });
         (
@@ -637,7 +638,7 @@ impl BodyStream {
         std::future::poll_fn(|cx| self.poll_head(cx)).await
     }
 
-    pub(crate) fn take_url(&mut self) -> Option<Uri> {
+    pub(crate) fn take_url(&mut self) -> Option<Url> {
         self.shared.lock().url.take()
     }
 
@@ -785,8 +786,8 @@ pub(crate) mod tests {
     fn head_with_len(n: &'static str) -> Head {
         let mut h = HeaderMap::new();
         h.insert(
-            http::header::CONTENT_LENGTH,
-            http::HeaderValue::from_static(n),
+            crate::http::header::CONTENT_LENGTH,
+            crate::http::HeaderValue::from_static(n),
         );
         Head::with_status(StatusCode::OK, h, None)
     }
@@ -975,12 +976,12 @@ pub(crate) mod tests {
         let (tx, mut rx) = BodyStream::channel(&Method::GET);
         let mut h = HeaderMap::new();
         h.insert(
-            http::header::CONTENT_ENCODING,
-            http::HeaderValue::from_static("gzip"),
+            crate::http::header::CONTENT_ENCODING,
+            crate::http::HeaderValue::from_static("gzip"),
         );
         h.insert(
-            http::header::CONTENT_LENGTH,
-            http::HeaderValue::from_static("5"),
+            crate::http::header::CONTENT_LENGTH,
+            crate::http::HeaderValue::from_static("5"),
         );
         let info = HeadInfo {
             decoded: true,
@@ -1015,11 +1016,11 @@ pub(crate) mod tests {
         tx.respond(Head::with_status(
             StatusCode::OK,
             HeaderMap::new(),
-            Some(Version::HTTP_2),
+            Some(Version::Http2),
         ));
-        assert_eq!(rx.version(), Some(Version::HTTP_2));
-        tx.set_version(Version::HTTP_3);
-        assert_eq!(rx.version(), Some(Version::HTTP_3));
+        assert_eq!(rx.version(), Some(Version::Http2));
+        tx.set_version(Version::Http3);
+        assert_eq!(rx.version(), Some(Version::Http3));
     }
 
     #[test]

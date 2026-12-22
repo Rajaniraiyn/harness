@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use http::Uri;
+use crate::url::Url;
 
 use crate::error::{NetError, TimeoutPhase};
 use crate::options::NetworkAccess;
@@ -351,8 +351,8 @@ impl GateState {
 /// port); `None` for anything else: HTTP/3 is `https` only, and a cleartext
 /// request must never share an `https` origin's pilot. A collision only
 /// shares a gate.
-pub(super) fn origin_key(uri: &Uri) -> Option<u64> {
-    let o = policy::Origin::of(uri).filter(|o| o.secure)?;
+pub(super) fn origin_key(uri: &Url) -> Option<u64> {
+    let o = Some(policy::Origin::of(uri)).filter(|o| o.secure)?;
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     let host = o.host.bytes().map(|b| b.to_ascii_lowercase());
     for b in host.chain(o.port.to_le_bytes()) {

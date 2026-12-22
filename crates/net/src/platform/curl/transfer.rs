@@ -4,8 +4,8 @@
 use std::ffi::{c_char, c_int, c_void};
 use std::ptr::NonNull;
 
+use crate::http::HeaderMap;
 use bytes::Bytes;
-use http::HeaderMap;
 
 use super::ffi::{
     self, Api, CURL_PREREQFUNC_OK, CURL_WRITEFUNC_PAUSE, CURLE_OK, CURLINFO_OS_ERRNO,
@@ -110,7 +110,7 @@ impl Transfer {
         });
         let headers = std::mem::take(&mut self.resp_headers);
         let info = HeadInfo {
-            url: (self.hops > 0).then(|| self.req.uri.clone()),
+            url: (self.hops > 0).then(|| self.req.url.clone()),
             decoded: self.decompress && gate::curl_decodes(self.easy.api.features, &headers),
             connection: self.easy.connection(),
         };
@@ -315,7 +315,7 @@ pub(super) fn transfer(
 ) -> Result<TransferBox, NetError> {
     let mut req_headers = SList::from_headers(api, &req.headers)?;
     let body_len = req.body.as_ref().map_or(0, Bytes::len);
-    if body_len > EXPECT_THRESHOLD && !req.headers.contains_key(http::header::EXPECT) {
+    if body_len > EXPECT_THRESHOLD && !req.headers.contains_key(crate::http::header::EXPECT) {
         // The body is in memory and no other OS stack sends `Expect`.
         req_headers.append(c"Expect:")?;
     }
@@ -342,7 +342,7 @@ pub(super) fn transfer(
     let t = unsafe { tb.get() };
     let e = &t.easy;
     let req = &t.req;
-    e.set_url(&req.url)?;
+    e.set_url(req.url.as_str())?;
     // SAFETY: the id travels as an opaque pointer value, never dereferenced.
     unsafe { e.ptr(CURLOPT_PRIVATE, id as *const c_void) }?;
     // SAFETY: a writable `CURL_ERROR_SIZE` block owned by the transfer,
@@ -382,7 +382,7 @@ pub(super) fn transfer(
     if t.decompress {
         e.str(CURLOPT_ACCEPT_ENCODING, c"")?; // every coding curl supports
     }
-    let h3_for = req.h3.then_some(&req.uri);
+    let h3_for = req.h3.then_some(&req.url);
     let version = gate::http_version(options.http_version, h3_for, api.version_num, api.features);
     e.long(CURLOPT_HTTP_VERSION, version)?;
     if matches!(version, CURL_HTTP_VERSION_2TLS | CURL_HTTP_VERSION_3) {
@@ -391,14 +391,14 @@ pub(super) fn transfer(
     if api.version_num >= since::SHARED_RECV_BUFFER {
         e.long(CURLOPT_BUFFERSIZE, READ_SIZE)?;
     }
-    if gate::early_data(api.version_num, &req.method, &req.uri) {
+    if gate::early_data(api.version_num, &req.method, &req.url) {
         e.long(CURLOPT_SSL_OPTIONS, CURLSSLOPT_EARLYDATA)?;
     }
     e.long(CURLOPT_SUPPRESS_CONNECT_HEADERS, 1)?;
     e.long(CURLOPT_TCP_KEEPALIVE, 1)?;
     e.long(CURLOPT_TCP_KEEPIDLE, KEEPALIVE_IDLE_SECS)?;
     e.long(CURLOPT_TCP_KEEPINTVL, KEEPALIVE_IDLE_SECS)?;
-    if has_token(&req.headers, &http::header::CONNECTION, b"close") {
+    if has_token(&req.headers, &crate::http::header::CONNECTION, b"close") {
         e.long(CURLOPT_FORBID_REUSE, 1)?;
     }
     ffi::http_timeouts(e, req.timeouts)?;
@@ -412,7 +412,7 @@ pub(super) fn common(options: &ClientOptions, e: &Easy, req: &Prepared) -> Resul
         e.long(ffi::CURLOPT_SSL_VERIFYPEER, 0)?;
         e.long(ffi::CURLOPT_SSL_VERIFYHOST, 0)?;
     }
-    e.set_proxy(&options.proxy, &req.uri)?;
+    e.set_proxy(&options.proxy, &req.url)?;
     if req.use_cookies {
         // Empty COOKIEFILE enables the in-memory cookie engine.
         e.str_if_built(ffi::CURLOPT_COOKIEFILE, c"")?;

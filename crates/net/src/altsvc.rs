@@ -21,7 +21,8 @@ use std::sync::{Mutex, MutexGuard};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
-use http::{HeaderMap, Uri};
+use crate::http::{HeaderMap, tchar};
+use crate::url::Url;
 
 use crate::rtx;
 use crate::util::{parse_u64, unbracket};
@@ -173,11 +174,6 @@ fn unquote(v: &[u8]) -> Option<&[u8]> {
     v.strip_prefix(b"\"")?.strip_suffix(b"\"")
 }
 
-/// An RFC 9110 token character.
-fn tchar(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
-}
-
 /// An `https` origin: host (lowercase, IPv6 without brackets) and port.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Origin {
@@ -198,10 +194,9 @@ impl Origin {
     }
 }
 
-/// `uri`'s host and port when it is an `https` origin.
-pub(crate) fn https_origin(uri: &Uri) -> Option<(&str, u16)> {
-    (uri.scheme_str() == Some("https")).then_some(())?;
-    Some((uri.host()?, uri.port_u16().unwrap_or(443)))
+/// `url`'s host and port when it is an `https` origin.
+pub(crate) fn https_origin(url: &Url) -> Option<(&str, u16)> {
+    (url.scheme() == "https").then(|| (url.host(), url.port().unwrap_or(443)))
 }
 
 /// A learned `h3` origin.
@@ -560,7 +555,7 @@ impl AltSvcCache {
     }
 
     /// `uri` is an `https` origin with a usable `h3` advertisement.
-    pub(crate) fn knows_h3(&self, uri: &Uri) -> bool {
+    pub(crate) fn knows_h3(&self, uri: &Url) -> bool {
         if !self.learns || !self.any.load(Ordering::Relaxed) {
             return false;
         }
@@ -578,7 +573,7 @@ impl AltSvcCache {
     }
 
     /// `uri`'s origin serves an HTTP/3 penalty on this network.
-    pub(crate) fn h3_penalized(&self, uri: &Uri) -> bool {
+    pub(crate) fn h3_penalized(&self, uri: &Url) -> bool {
         self.learns
             && https_origin(uri).is_some_and(|(host, port)| {
                 self.lock()
@@ -588,18 +583,18 @@ impl AltSvcCache {
     }
 
     /// Record a response's `Alt-Svc` fields from `uri`'s origin.
-    pub(crate) fn observe(&self, uri: &Uri, headers: &HeaderMap) {
+    pub(crate) fn observe(&self, uri: &Url, headers: &HeaderMap) {
         if !self.learns {
             return;
         }
-        let mut values = headers.get_all(http::header::ALT_SVC).iter().peekable();
+        let mut values = headers.get_all(crate::http::header::ALT_SVC).peekable();
         if values.peek().is_none() {
             return;
         }
         let Some((host, port)) = https_origin(uri) else {
             return;
         };
-        let advert = verdict(values.map(http::HeaderValue::as_bytes), host, port);
+        let advert = verdict(values.map(crate::http::HeaderValue::as_bytes), host, port);
         if advert == Advert::Invalid {
             return;
         }
@@ -611,13 +606,13 @@ impl AltSvcCache {
         }
     }
 
-    pub(crate) fn h3_worked(&self, uri: &Uri, attempt: Attempt) {
+    pub(crate) fn h3_worked(&self, uri: &Url, attempt: Attempt) {
         if let Some((host, port)) = https_origin(uri) {
             self.lock().table.h3_worked(host, port, attempt);
         }
     }
 
-    pub(crate) fn h3_failed(&self, uri: &Uri, attempt: Attempt) {
+    pub(crate) fn h3_failed(&self, uri: &Url, attempt: Attempt) {
         let Some((host, port)) = https_origin(uri) else {
             return;
         };
@@ -890,10 +885,13 @@ mod tests {
         let c = AltSvcCache::new(true, None);
         let h = |v: &'static str| {
             let mut m = HeaderMap::new();
-            m.insert(http::header::ALT_SVC, http::HeaderValue::from_static(v));
+            m.insert(
+                crate::http::header::ALT_SVC,
+                crate::http::HeaderValue::from_static(v),
+            );
             m
         };
-        let (u, o): (Uri, Uri) = (
+        let (u, o): (Url, Url) = (
             "https://a/x".parse().unwrap(),
             "https://A:443/other".parse().unwrap(),
         );
@@ -1004,8 +1002,8 @@ mod tests {
         }
         let mut h = HeaderMap::new();
         h.insert(
-            http::header::ALT_SVC,
-            http::HeaderValue::from_static("h3=\":443\"; ma=3600"),
+            crate::http::header::ALT_SVC,
+            crate::http::HeaderValue::from_static("h3=\":443\"; ma=3600"),
         );
         a.observe(&"https://a/".parse().unwrap(), &h);
         if let Some(job) = a.persist() {

@@ -638,9 +638,15 @@ impl Server {
             _ => (200, "text/event-stream"),
         };
         let mut headers = HeaderMap::new();
-        headers.insert("content-type", HeaderValue::from_static(ctype));
+        headers.insert(
+            net::HeaderName::from_static("content-type"),
+            HeaderValue::from_static(ctype),
+        );
         if self.rng.chance(1, 3) {
-            headers.insert("content-length", HeaderValue::from(body.len()));
+            headers.insert(
+                net::HeaderName::from_static("content-length"),
+                HeaderValue::try_from(body.len().to_string()).expect("digits"),
+            );
         }
         let code = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
         self.tx.respond(Head::with_status(code, headers, None));

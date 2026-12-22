@@ -172,7 +172,7 @@ pub(super) async fn connect(
     options: &ClientOptions,
     mut req: Prepared,
 ) -> Result<WinHttpWebSocket, NetError> {
-    req.method = http::Method::GET;
+    req.method = crate::http::Method::GET;
     // The upgrade is a plain HTTP/1.1 exchange: no QUIC, no body decoding.
     (req.h3, req.decompress) = (false, false);
     let opened = open_request(session, &req, options)?;
@@ -289,7 +289,7 @@ impl WsShared {
     fn on_upgrade_headers(self: &Arc<Self>) {
         let socket = self.upgrade.call(|h| -> Result<ffi::Handle, NetError> {
             let status = ffi::query_status(h)?;
-            if status != http::StatusCode::SWITCHING_PROTOCOLS {
+            if status != crate::http::StatusCode::SWITCHING_PROTOCOLS {
                 return Err(NetError::Protocol(format!(
                     "websocket upgrade expected 101, got {status}"
                 )));

@@ -249,7 +249,7 @@ async fn endpoint(client: &net::Client, req: net::Request, out: &Shared) -> Resu
     let json = resp
         .headers
         .get("content-type")
-        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.to_str())
         .is_some_and(|v| v.trim_start().starts_with("application/json"));
     if !status.is_success() || json {
         // A plain JSON reply: an error object, or a server that ignored

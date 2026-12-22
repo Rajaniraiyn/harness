@@ -20,8 +20,8 @@ mod ws;
 
 use std::sync::{Arc, Mutex, OnceLock};
 
+use crate::http::Method;
 use bytes::Bytes;
-use http::Method;
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{DefinedClass, Message};
@@ -40,7 +40,7 @@ use crate::exchange::{BodyControl, ChunkSender};
 use crate::options::{ClientOptions, HttpVersionPref};
 use crate::policy::ProxyOptions;
 use crate::transport::{BoxFuture, Prepared, Transport, WsTransport};
-use crate::util::{self, oneshot};
+use crate::util::oneshot;
 
 /// "No limit" for an unset timeout: replaces `NSURLSession`'s 60 s idle and
 /// 7-day resource defaults, so a quiet SSE stream behaves as on `WinHTTP` and
@@ -132,7 +132,7 @@ impl Session {
                 hop: Mutex::new(Hop {
                     count: 0,
                     method: req.method,
-                    uri: req.uri,
+                    url: req.url,
                 }),
             });
             inner
@@ -171,9 +171,8 @@ impl Session {
         req: &Prepared,
         body: Option<Bytes>,
     ) -> Result<Retained<NSMutableURLRequest>, NetError> {
-        let url = nsurl(&req.url).ok_or_else(|| {
-            NetError::Invalid(format!("invalid url: {:?}", util::RedactedUrl(&req.url)))
-        })?;
+        let url = nsurl(req.url.as_str())
+            .ok_or_else(|| NetError::Invalid(format!("invalid url: {:?}", req.url)))?;
         let ns_req = NSMutableURLRequest::requestWithURL(&url);
         if req.method != Method::GET {
             ns_req.setHTTPMethod(&method_string(&req.method));
@@ -227,14 +226,14 @@ impl Transport for Session {
 
 /// The method as an `NSString` (static for the common ones).
 fn method_string(method: &Method) -> Retained<NSString> {
-    let s: &'static NSString = match *method {
-        Method::GET => ns_string!("GET"),
-        Method::POST => ns_string!("POST"),
-        Method::PUT => ns_string!("PUT"),
-        Method::DELETE => ns_string!("DELETE"),
-        Method::HEAD => ns_string!("HEAD"),
-        Method::PATCH => ns_string!("PATCH"),
-        Method::OPTIONS => ns_string!("OPTIONS"),
+    let s: &'static NSString = match method.as_str() {
+        "GET" => ns_string!("GET"),
+        "POST" => ns_string!("POST"),
+        "PUT" => ns_string!("PUT"),
+        "DELETE" => ns_string!("DELETE"),
+        "HEAD" => ns_string!("HEAD"),
+        "PATCH" => ns_string!("PATCH"),
+        "OPTIONS" => ns_string!("OPTIONS"),
         _ => return nsstring(method.as_str()),
     };
     s.retain()

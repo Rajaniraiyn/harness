@@ -14,7 +14,7 @@ mod ws;
 use std::ptr;
 use std::sync::{Arc, OnceLock};
 
-use http::Uri;
+use crate::url::Url;
 use windows_sys::Win32::Networking::WinHttp as wh;
 
 use self::ffi::{Handle, Hinternet};
@@ -298,11 +298,8 @@ fn open_request(
     req: &Prepared,
     options: &ClientOptions,
 ) -> Result<Opened, NetError> {
-    let origin = Origin::require(req)?;
-    let path = req
-        .uri
-        .path_and_query()
-        .map_or("/", http::uri::PathAndQuery::as_str);
+    let origin = Origin::of(&req.url);
+    let path = req.url.path_and_query();
     // Host + NUL + path + NUL in one buffer.
     let mut target: Vec<u16> = Vec::with_capacity(origin.host.len() + path.len() + 2);
     target.extend(origin.host.encode_utf16());
@@ -393,18 +390,13 @@ struct Origin {
 }
 
 impl Origin {
-    fn of(uri: &Uri) -> Option<Self> {
-        let policy::Origin { secure, host, port } = policy::Origin::of(uri)?;
-        Some(Self {
+    fn of(url: &Url) -> Self {
+        let policy::Origin { secure, host, port } = policy::Origin::of(url);
+        Self {
             secure,
             host: host.to_ascii_lowercase(),
             port,
-        })
-    }
-
-    /// [`Self::of`] the request URL, or [`NetError::Invalid`].
-    fn require(req: &Prepared) -> Result<Self, NetError> {
-        Self::of(&req.uri).ok_or_else(|| NetError::Invalid("URL has no host".into()))
+        }
     }
 }
 
@@ -417,7 +409,7 @@ struct Strip {
     listed: u8,
     /// Other names with a value marked sensitive (rare: no allocation
     /// otherwise).
-    marked: Vec<http::HeaderName>,
+    marked: Vec<crate::http::HeaderName>,
 }
 
 impl Strip {
@@ -450,13 +442,13 @@ impl Strip {
     ///
     /// # Errors
     /// A header could not be removed: the redirect must not proceed.
-    fn on_redirect(&self, gate: &ffi::Gate, next: Option<&Uri>) -> Result<(), NetError> {
+    fn on_redirect(&self, gate: &ffi::Gate, next: Option<&Url>) -> Result<(), NetError> {
         let this = policy::Origin {
             secure: self.origin.secure,
             host: &self.origin.host,
             port: self.origin.port,
         };
-        if next.and_then(policy::Origin::of) == Some(this) {
+        if next.is_some_and(|n| policy::Origin::of(n) == this) {
             return Ok(());
         }
         let listed = (policy::CREDENTIAL_HEADERS.iter().enumerate())

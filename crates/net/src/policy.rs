@@ -4,7 +4,8 @@
 
 use std::time::Duration;
 
-use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
+use crate::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
+use crate::url::Url;
 
 use crate::error::NetError;
 use crate::transport::Prepared;
@@ -131,8 +132,8 @@ pub(crate) fn redirect(
     hops: u32,
     status: u16,
     method: &Method,
-    from: &Uri,
-    to: &Uri,
+    from: &Url,
+    to: &Url,
 ) -> Redirect {
     decide(
         policy,
@@ -178,9 +179,9 @@ pub(crate) fn decide(
 /// (`x-api-key`: Anthropic, `api-key`: Azure, `x-goog-api-key`: Google).
 /// Any other header joins them once its value is marked sensitive.
 pub(crate) static CREDENTIAL_HEADERS: [HeaderName; 6] = [
-    http::header::AUTHORIZATION,
-    http::header::COOKIE,
-    http::header::PROXY_AUTHORIZATION,
+    crate::http::header::AUTHORIZATION,
+    crate::http::header::COOKIE,
+    crate::http::header::PROXY_AUTHORIZATION,
     HeaderName::from_static("x-api-key"),
     HeaderName::from_static("api-key"),
     HeaderName::from_static("x-goog-api-key"),
@@ -219,11 +220,11 @@ pub(crate) fn strip_credentials(headers: &mut HeaderMap) {
     expect(dead_code, reason = "WinHTTP follows redirects itself")
 )]
 pub(crate) const BODY_HEADERS: [HeaderName; 5] = [
-    http::header::CONTENT_TYPE,
-    http::header::CONTENT_LENGTH,
-    http::header::CONTENT_ENCODING,
-    http::header::CONTENT_LANGUAGE,
-    http::header::CONTENT_LOCATION,
+    crate::http::header::CONTENT_TYPE,
+    crate::http::header::CONTENT_LENGTH,
+    crate::http::header::CONTENT_ENCODING,
+    crate::http::header::CONTENT_LANGUAGE,
+    crate::http::header::CONTENT_LOCATION,
 ];
 
 /// A URL's origin as every backend compares it (RFC 6454): `ws(s)` folded
@@ -239,16 +240,13 @@ pub(crate) struct Origin<'a> {
 }
 
 impl<'a> Origin<'a> {
-    /// `None` without a scheme or a host.
-    pub(crate) fn of(uri: &'a Uri) -> Option<Self> {
-        let scheme = uri.scheme_str()?;
-        let secure = scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("wss");
-        let host = crate::util::unbracket(uri.host().filter(|h| !h.is_empty())?);
-        Some(Self {
+    pub(crate) fn of(url: &'a Url) -> Self {
+        let secure = url.is_secure();
+        Self {
             secure,
-            host,
-            port: uri.port_u16().unwrap_or(if secure { 443 } else { 80 }),
-        })
+            host: crate::util::unbracket(url.host()),
+            port: url.port().unwrap_or(if secure { 443 } else { 80 }),
+        }
     }
 }
 
@@ -270,7 +268,7 @@ impl Eq for Origin<'_> {}
     expect(dead_code, reason = "the OS stack follows redirects and parses heads")
 )]
 pub(crate) struct Hop {
-    uri: Uri,
+    url: Url,
     method: Method,
     drop_body: bool,
     strip_credentials: bool,
@@ -294,8 +292,7 @@ impl Hop {
             strip_credentials(&mut req.headers);
         }
         req.method = self.method;
-        req.url = self.uri.to_string();
-        req.uri = self.uri;
+        req.url = self.url;
         *hops += 1;
     }
 }
@@ -315,10 +312,10 @@ pub(crate) fn next_hop(
     status: u16,
     location: Option<&str>,
 ) -> Result<Option<Hop>, NetError> {
-    let Some(uri) = location.and_then(|l| crate::url::target(&req.uri, l)) else {
+    let Some(url) = location.and_then(|l| crate::url::target(&req.url, l)) else {
         return Ok(None);
     };
-    match redirect(req.redirects, hops, status, &req.method, &req.uri, &uri) {
+    match redirect(req.redirects, hops, status, &req.method, &req.url, &url) {
         Redirect::Stop => Ok(None),
         Redirect::TooMany => Err(NetError::TooManyRedirects),
         Redirect::Follow {
@@ -326,7 +323,7 @@ pub(crate) fn next_hop(
             drop_body,
             strip_credentials,
         } => Ok(Some(Hop {
-            uri,
+            url,
             method,
             drop_body,
             strip_credentials,
@@ -340,15 +337,15 @@ pub(crate) fn next_hop(
     expect(dead_code, reason = "the OS stack follows redirects and parses heads")
 )]
 pub(crate) fn location(headers: &HeaderMap) -> Option<&str> {
-    headers.get(http::header::LOCATION)?.to_str().ok()
+    headers.get(crate::http::header::LOCATION)?.to_str()
 }
 
 /// Remove `Content-Encoding` and (only if that was present)
 /// `Content-Length` after the stack decoded the body, so the headers
 /// describe the bytes the caller reads.
 pub(crate) fn strip_decoded(headers: &mut HeaderMap) {
-    if headers.remove(http::header::CONTENT_ENCODING).is_some() {
-        headers.remove(http::header::CONTENT_LENGTH);
+    if headers.remove(crate::http::header::CONTENT_ENCODING) {
+        headers.remove(crate::http::header::CONTENT_LENGTH);
     }
 }
 
@@ -358,12 +355,12 @@ pub(crate) fn strip_decoded(headers: &mut HeaderMap) {
 /// (`parse_u64`) and agree numerically.
 pub fn expected_len(status: StatusCode, headers: &HeaderMap) -> Option<u64> {
     if crate::util::bodyless(status.as_u16())
-        || headers.contains_key(http::header::TRANSFER_ENCODING)
+        || headers.contains_key(crate::http::header::TRANSFER_ENCODING)
     {
         return None;
     }
     let mut len = None;
-    for v in headers.get_all(http::header::CONTENT_LENGTH) {
+    for v in headers.get_all(crate::http::header::CONTENT_LENGTH) {
         for part in v.as_bytes().split(|&b| b == b',') {
             let n = crate::util::parse_u64(part.trim_ascii())?;
             if len.is_some_and(|l| l != n) {
@@ -408,12 +405,12 @@ pub(crate) const MAX_RESENDS: u8 = 50;
     not(any(target_vendor = "apple", test)),
     expect(dead_code, reason = "Apple reports ALPN ids")
 )]
-pub(crate) fn alpn_version(id: &str) -> Option<http::Version> {
+pub(crate) fn alpn_version(id: &str) -> Option<crate::http::Version> {
     match id {
-        "http/1.0" => Some(http::Version::HTTP_10),
-        "http/1.1" => Some(http::Version::HTTP_11),
-        "h2" => Some(http::Version::HTTP_2),
-        p if p.starts_with("h3") || p.starts_with("quic") => Some(http::Version::HTTP_3),
+        "http/1.0" => Some(crate::http::Version::Http10),
+        "http/1.1" => Some(crate::http::Version::Http11),
+        "h2" => Some(crate::http::Version::Http2),
+        p if p.starts_with("h3") || p.starts_with("quic") => Some(crate::http::Version::Http3),
         _ => None,
     }
 }
@@ -460,8 +457,8 @@ impl CustomProxy {
 
     /// The proxy for `target`: `https` / `wss` use the `https` proxy (else
     /// the `http` one), everything else the `http` one.
-    pub fn for_target(&self, target: &Uri) -> Option<&ProxyUrl> {
-        if matches!(target.scheme_str(), Some("https" | "wss")) {
+    pub fn for_target(&self, target: &Url) -> Option<&ProxyUrl> {
+        if target.is_secure() {
             self.https.as_ref().or(self.http.as_ref())
         } else {
             self.http.as_ref()
@@ -613,7 +610,7 @@ impl ProxyOptions {
 mod tests {
     use super::*;
 
-    fn uri(s: &str) -> Uri {
+    fn uri(s: &str) -> Url {
         s.parse().unwrap()
     }
 
@@ -657,17 +654,11 @@ mod tests {
         );
         assert!(matches!(
             redirect(p, 0, 303, &Method::PUT, &a, &a),
-            Redirect::Follow {
-                method: Method::GET,
-                ..
-            }
+            Redirect::Follow { method, .. } if method == Method::GET
         ));
         assert!(matches!(
             redirect(p, 0, 303, &Method::HEAD, &a, &a),
-            Redirect::Follow {
-                method: Method::HEAD,
-                ..
-            }
+            Redirect::Follow { method, .. } if method == Method::HEAD
         ));
         assert_eq!(
             redirect(p, 10, 301, &Method::GET, &a, &a),
@@ -742,14 +733,20 @@ mod tests {
     fn decoded_headers_stripped() {
         let mut h = HeaderMap::new();
         h.insert(
-            http::header::CONTENT_ENCODING,
+            crate::http::header::CONTENT_ENCODING,
             HeaderValue::from_static("gzip"),
         );
-        h.insert(http::header::CONTENT_LENGTH, HeaderValue::from_static("10"));
+        h.insert(
+            crate::http::header::CONTENT_LENGTH,
+            HeaderValue::from_static("10"),
+        );
         strip_decoded(&mut h);
         assert!(h.is_empty());
         let mut h = HeaderMap::new();
-        h.insert(http::header::CONTENT_LENGTH, HeaderValue::from_static("10"));
+        h.insert(
+            crate::http::header::CONTENT_LENGTH,
+            HeaderValue::from_static("10"),
+        );
         strip_decoded(&mut h);
         assert_eq!(h.len(), 1, "identity bodies keep their length");
     }
@@ -759,7 +756,10 @@ mod tests {
         let len = |vals: &[&'static str]| {
             let mut h = HeaderMap::new();
             for v in vals {
-                h.append(http::header::CONTENT_LENGTH, HeaderValue::from_static(v));
+                h.append(
+                    crate::http::header::CONTENT_LENGTH,
+                    HeaderValue::from_static(v),
+                );
             }
             expected_len(StatusCode::OK, &h)
         };
@@ -772,11 +772,14 @@ mod tests {
         assert_eq!(len(&["18446744073709551616"]), None);
         assert_eq!(len(&[]), None);
         let mut h = HeaderMap::new();
-        h.insert(http::header::CONTENT_LENGTH, HeaderValue::from_static("5"));
+        h.insert(
+            crate::http::header::CONTENT_LENGTH,
+            HeaderValue::from_static("5"),
+        );
         assert_eq!(expected_len(StatusCode::NO_CONTENT, &h), None);
         assert_eq!(expected_len(StatusCode::NOT_MODIFIED, &h), None);
         h.insert(
-            http::header::TRANSFER_ENCODING,
+            crate::http::header::TRANSFER_ENCODING,
             HeaderValue::from_static("chunked"),
         );
         assert_eq!(expected_len(StatusCode::OK, &h), None);
@@ -784,7 +787,11 @@ mod tests {
 
     #[test]
     fn origins_normalize() {
-        let o = |s: &str| Origin::of(&uri(s)).map(|o| (o.secure, o.host.to_owned(), o.port));
+        let o = |s: &str| {
+            let u = uri(s);
+            let o = Origin::of(&u);
+            (o.secure, o.host.to_owned(), o.port)
+        };
         let same = |a: &str, b: &str| Origin::of(&uri(a)) == Origin::of(&uri(b));
         assert!(same("https://A.com/x", "https://a.com:443/y"));
         assert!(same("wss://a.com", "https://a.com"));
@@ -792,8 +799,7 @@ mod tests {
         assert!(same("http://[::1]:8080/", "http://[::1]:8080/x"));
         assert!(!same("https://a.com", "http://a.com"));
         assert!(!same("https://a.com", "https://b.com"));
-        assert_eq!(o("http://[::1]:8080/"), Some((false, "::1".into(), 8080)));
-        assert_eq!(o("/relative"), None);
+        assert_eq!(o("http://[::1]:8080/"), (false, "::1".into(), 8080));
     }
 
     #[test]
@@ -801,8 +807,8 @@ mod tests {
         assert!(resend(true, true) && !resend(false, true) && !resend(true, false));
         assert_eq!(millis(Duration::ZERO, 10), 1);
         assert_eq!(millis(Duration::from_secs(1), 10), 10);
-        assert_eq!(alpn_version("h3-29"), Some(http::Version::HTTP_3));
-        assert_eq!(alpn_version("h2"), Some(http::Version::HTTP_2));
+        assert_eq!(alpn_version("h3-29"), Some(crate::http::Version::Http3));
+        assert_eq!(alpn_version("h2"), Some(crate::http::Version::Http2));
         assert_eq!(alpn_version("spdy"), None);
         assert!(status(0).is_err() && status(1000).is_err() && status(999).is_ok());
         let t = EffectiveTimeouts::from(Timeouts::default());

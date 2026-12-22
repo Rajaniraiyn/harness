@@ -4,8 +4,8 @@
 use std::ffi::{c_int, c_long};
 use std::fmt;
 
-use http::uri::Scheme;
-use http::{HeaderMap, Method, Uri};
+use crate::http::{HeaderMap, Method};
+use crate::url::Url;
 
 use crate::options::HttpVersionPref;
 
@@ -72,11 +72,11 @@ pub(crate) fn refusal(version: u32, features: c_int) -> Option<String> {
 /// connection only. `h3_for`: the request's URL when the core asks for h3.
 pub(crate) fn http_version(
     pref: HttpVersionPref,
-    h3_for: Option<&Uri>,
+    h3_for: Option<&Url>,
     version: u32,
     features: c_int,
 ) -> c_long {
-    let h3 = h3_for.is_some_and(|uri| uri.scheme() == Some(&Scheme::HTTPS))
+    let h3 = h3_for.is_some_and(|uri| uri.scheme() == "https")
         && version >= since::H3_FALLBACK
         && features & CURL_VERSION_HTTP3 != 0;
     if pref == HttpVersionPref::Http1 {
@@ -103,10 +103,8 @@ pub(crate) fn not_in_build(code: c_int) -> bool {
 
 /// TLS 1.3 early data (curl ≥ 8.11): safe, body-less https requests only
 /// (RFC 8470 §2: early data can be replayed).
-pub(crate) fn early_data(version: u32, method: &Method, uri: &Uri) -> bool {
-    version >= since::EARLY_DATA
-        && matches!(*method, Method::GET | Method::HEAD)
-        && uri.scheme() == Some(&Scheme::HTTPS)
+pub(crate) fn early_data(version: u32, method: &Method, uri: &Url) -> bool {
+    version >= since::EARLY_DATA && !sends_empty_body(method) && uri.scheme() == "https"
 }
 
 /// Would curl decode a body with these headers once `ACCEPT_ENCODING` is
@@ -127,8 +125,7 @@ pub(crate) fn curl_decodes(features: c_int, headers: &HeaderMap) -> bool {
         features & feature != 0
     };
     let mut codings = headers
-        .get_all(http::header::CONTENT_ENCODING)
-        .iter()
+        .get_all(crate::http::header::CONTENT_ENCODING)
         .flat_map(|v| v.as_bytes().split(|&b| b == b','))
         .map(<[u8]>::trim_ascii)
         .filter(|c| !c.is_empty() && !c.eq_ignore_ascii_case(b"identity"))
@@ -167,8 +164,8 @@ mod tests {
     fn http3_needs_fallback_capable_curl_and_https() {
         const ALL: c_int = CURL_VERSION_HTTP2 | CURL_VERSION_HTTP3;
         const NEW: u32 = since::H3_FALLBACK;
-        let https: Uri = "https://example.com/".parse().expect("url");
-        let http: Uri = "http://example.com/".parse().expect("url");
+        let https: Url = "https://example.com/".parse().expect("url");
+        let http: Url = "http://example.com/".parse().expect("url");
         let v = |h3_for, version, features| {
             http_version(HttpVersionPref::Auto, h3_for, version, features)
         };
@@ -193,8 +190,8 @@ mod tests {
         assert!(!sends_empty_body(&Method::HEAD));
         assert!(sends_empty_body(&Method::POST));
         assert!(sends_empty_body(&Method::DELETE));
-        let https: Uri = "https://a/".parse().expect("url");
-        let http: Uri = "http://a/".parse().expect("url");
+        let https: Url = "https://a/".parse().expect("url");
+        let http: Url = "http://a/".parse().expect("url");
         assert!(early_data(since::EARLY_DATA, &Method::GET, &https));
         assert!(!early_data(since::EARLY_DATA, &Method::POST, &https));
         assert!(!early_data(since::EARLY_DATA, &Method::GET, &http));
@@ -207,7 +204,10 @@ mod tests {
     fn decodes_only_known_codings() {
         let h = |v: &str| {
             let mut m = HeaderMap::new();
-            m.insert(http::header::CONTENT_ENCODING, v.parse().expect("value"));
+            m.insert(
+                crate::http::header::CONTENT_ENCODING,
+                crate::http::HeaderValue::try_from(v).expect("value"),
+            );
             m
         };
         let all = CURL_VERSION_LIBZ | CURL_VERSION_BROTLI | CURL_VERSION_ZSTD;

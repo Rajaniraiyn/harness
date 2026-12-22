@@ -340,7 +340,7 @@ fn serve(server: &Arc<Server>, n: usize, seen: Arc<Mutex<Vec<(String, String)>>>
             let auth = req
                 .headers
                 .get("authorization")
-                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.to_str())
                 .unwrap_or("")
                 .to_owned();
             seen.lock().unwrap().push((body, auth));

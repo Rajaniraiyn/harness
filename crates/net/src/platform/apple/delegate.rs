@@ -11,8 +11,9 @@ use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use crate::http::{HeaderMap, HeaderName, Method};
+use crate::url::Url;
 use block2::{Block, StackBlock};
-use http::{HeaderMap, HeaderName, Method, Uri};
 use objc2::encode::{Encoding, RefEncode};
 use objc2::rc::{AutoreleasePool, Retained, autoreleasepool};
 use objc2::runtime::{AnyObject, Bool};
@@ -48,9 +49,9 @@ pub(super) struct PendingHttp {
 
 impl PendingHttp {
     /// The current hop's URL once a redirect was followed.
-    fn redirected_url(&self) -> Option<Uri> {
+    fn redirected_url(&self) -> Option<Url> {
         let hop = util::lock(&self.hop);
-        (hop.count > 0).then(|| hop.uri.clone())
+        (hop.count > 0).then(|| hop.url.clone())
     }
 }
 
@@ -62,7 +63,7 @@ pub(super) struct Hop {
     /// Method of the current request.
     pub(super) method: Method,
     /// URL of the current request.
-    pub(super) uri: Uri,
+    pub(super) url: Url,
 }
 
 /// Names of `headers` with a value marked sensitive that the fixed
@@ -410,8 +411,8 @@ fn redirect_request(
 ) -> Option<Retained<NSURLRequest>> {
     let url = request.URL()?.absoluteString()?;
     // SAFETY: `url` is retained and immutable for the rest of this
-    // innermost pool; the view is parsed into an owned `Uri` at once.
-    let to: Uri = unsafe { utf8(&url, pool) }.parse().ok()?;
+    // innermost pool; the view is parsed into an owned `Url` at once.
+    let to: Url = unsafe { utf8(&url, pool) }.parse().ok()?;
     let mut hop = util::lock(&pending.hop);
     let status = u16::try_from(response.statusCode()).unwrap_or(0);
     match policy::redirect(
@@ -419,7 +420,7 @@ fn redirect_request(
         hop.count,
         status,
         &hop.method,
-        &hop.uri,
+        &hop.url,
         &to,
     ) {
         Redirect::Stop => None,
@@ -449,7 +450,7 @@ fn redirect_request(
             *hop = Hop {
                 count: hop.count + 1,
                 method,
-                uri: to,
+                url: to,
             };
             Some(Retained::into_super(next))
         }
@@ -463,10 +464,7 @@ fn parse_response(response: &NSURLResponse, pool: AutoreleasePool<'_>) -> Result
         .downcast_ref::<NSHTTPURLResponse>()
         .ok_or_else(|| NetError::Protocol("non-HTTP response".into()))?;
     let fields = http.allHeaderFields();
-    // `with_capacity` panics past `http`'s own limit.
-    let cap = fields.count().min(util::MAX_HEAD_FIELDS);
-    let headers =
-        RefCell::new(HeaderMap::try_with_capacity(cap).map_err(|_| util::head_too_large())?);
+    let headers = RefCell::new(HeaderMap::new());
     let overflow = Cell::new(false);
     let append = StackBlock::new(
         |key: NonNull<AnyObject>, value: NonNull<AnyObject>, stop: NonNull<Bool>| {

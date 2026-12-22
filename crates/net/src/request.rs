@@ -1,7 +1,7 @@
 //! The request value: plain data, cheap to clone.
 
+use crate::http::{HeaderMap, HeaderName, HeaderValue, Method};
 use bytes::Bytes;
-use http::{HeaderMap, HeaderName, HeaderValue, Method};
 
 use crate::codec::{Encode, Text};
 use crate::error::NetError;
@@ -30,7 +30,7 @@ impl std::fmt::Debug for Request {
         f.debug_struct("Request")
             .field("method", &self.method)
             .field("url", &crate::util::RedactedUrl(&self.url))
-            .field("headers", &crate::util::RedactedHeaders(&self.headers))
+            .field("headers", &self.headers)
             .field("body", &self.body.as_ref().map(Bytes::len))
             .field("options", &self.options)
             .finish()
@@ -90,7 +90,7 @@ impl Request {
     #[must_use]
     pub fn text(mut self, value: impl Into<Text>) -> Self {
         self.headers.insert(
-            http::header::CONTENT_TYPE,
+            crate::http::header::CONTENT_TYPE,
             HeaderValue::from_static(Text::CONTENT_TYPE),
         );
         self.body(Bytes::from(value.into()))
@@ -108,13 +108,13 @@ impl Request {
         let content_type = codec
             .content_type()
             .map(|ct| {
-                HeaderValue::from_str(ct)
+                HeaderValue::try_from(ct)
                     .map_err(|_| NetError::Invalid(format!("content type {ct:?}")))
             })
             .transpose()?;
         self.body = Some(codec.encode(value)?);
         if let Some(ct) = content_type {
-            self.headers.insert(http::header::CONTENT_TYPE, ct);
+            self.headers.insert(crate::http::header::CONTENT_TYPE, ct);
         }
         Ok(self)
     }
@@ -153,11 +153,14 @@ mod tests {
         let req = Request::post("https://x")
             .encoded(&(), Bad("a/b", true))
             .unwrap();
-        assert_eq!(req.headers.get(http::header::CONTENT_TYPE).unwrap(), "a/b");
+        assert_eq!(
+            req.headers.get(crate::http::header::CONTENT_TYPE).unwrap(),
+            "a/b"
+        );
         assert_eq!(req.body.as_deref(), Some(&b"{}"[..]));
         let req = Request::post("https://x").text("hi");
         assert_eq!(
-            req.headers.get(http::header::CONTENT_TYPE).unwrap(),
+            req.headers.get(crate::http::header::CONTENT_TYPE).unwrap(),
             Text::CONTENT_TYPE
         );
     }
@@ -174,7 +177,7 @@ mod tests {
             Err(NetError::Invalid(m)) if m.contains("\"x\"")
         ));
         let typed = req
-            .header(http::header::ACCEPT, HeaderValue::from_static("a/b"))
+            .header(crate::http::header::ACCEPT, HeaderValue::from_static("a/b"))
             .unwrap();
         assert_eq!(typed.headers.len(), 2);
     }
@@ -183,14 +186,19 @@ mod tests {
     fn debug_redacts_every_path_in() {
         let mut req = Request::post("https://user:pa55@x.example/p?q").body("b0dy");
         req.headers.insert(
-            http::header::AUTHORIZATION,
+            crate::http::header::AUTHORIZATION,
             HeaderValue::from_static("Bearer s3cret"),
         );
         let mut custom = HeaderValue::from_static("t0ken");
         custom.set_sensitive(true);
-        req.headers.insert("x-custom-auth", custom);
-        req.headers
-            .insert("api-key", HeaderValue::from_static("azur3"));
+        req.headers.insert(
+            crate::http::HeaderName::from_static("x-custom-auth"),
+            custom,
+        );
+        req.headers.insert(
+            crate::http::HeaderName::from_static("api-key"),
+            HeaderValue::from_static("azur3"),
+        );
         let req = req
             .header("x-api-key", "k3y")
             .unwrap()

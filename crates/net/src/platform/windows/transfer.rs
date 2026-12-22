@@ -39,8 +39,8 @@ use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Wake, Waker};
 use std::time::Duration;
 
+use crate::url::Url;
 use bytes::{Bytes, BytesMut};
-use http::Uri;
 use windows_sys::Win32::Networking::WinHttp as wh;
 
 use super::ffi::{self, Gate, Hinternet};
@@ -99,7 +99,7 @@ pub(super) struct Transfer {
     /// Strip credentials on redirects that leave this origin.
     strip: Option<Strip>,
     /// The last URL `WinHTTP` redirected to (it follows natively).
-    redirected: Option<Mutex<Option<Uri>>>,
+    redirected: Option<Mutex<Option<Url>>>,
     body_tx: ChunkSender,
     /// The read buffer, reachable only through a [`Claim`].
     buf: ReadBuf,
@@ -330,7 +330,7 @@ fn open(
     role: u8,
 ) -> Result<(), NetError> {
     let dial = (req.h3 && session.h3)
-        .then(|| logic::origin_key(&req.uri))
+        .then(|| logic::origin_key(&req.url))
         .flatten();
     if req
         .body
@@ -366,7 +366,7 @@ fn open(
     let ctx = Arc::new_cyclic(|weak| Transfer {
         gate: Gate::new(request),
         session: (connect, Arc::clone(session)),
-        secure: req.uri.scheme() == Some(&http::uri::Scheme::HTTPS),
+        secure: req.url.is_secure(),
         body: req.body.clone(),
         strip,
         redirected: follows.then(Mutex::default),
@@ -374,7 +374,7 @@ fn open(
         buf: ReadBuf(UnsafeCell::new(BytesMut::new())),
         flags: AtomicU8::new(role),
         left: AtomicU64::new(UNKNOWN),
-        head: req.method == http::Method::HEAD,
+        head: req.method == crate::http::Method::HEAD,
         held: Mutex::new(None),
         pumps: AtomicUsize::new(0),
         resend: Mutex::new((attempt <= policy::MAX_RESENDS).then(|| Resend {
@@ -818,7 +818,7 @@ impl Transfer {
     }
 
     /// `REDIRECT`: remember where; strip credentials when leaving the origin.
-    fn on_redirect(&self, next: Option<Uri>) {
+    fn on_redirect(&self, next: Option<Url>) {
         // A response arrived: no resending from here.
         drop(crate::util::lock(&self.resend).take());
         if let Some(strip) = &self.strip

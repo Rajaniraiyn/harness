@@ -9,7 +9,7 @@ use std::ffi::{CStr, CString, c_char, c_int, c_long, c_short, c_uint, c_void};
 use std::ptr::{self, NonNull};
 use std::sync::OnceLock;
 
-use http::{HeaderMap, Version};
+use crate::http::{HeaderMap, Version};
 
 use super::gate::{self, CurlVersion, since};
 use crate::error::{NetError, TimeoutPhase};
@@ -585,10 +585,10 @@ impl Easy {
 
     pub(super) fn http_version(&self) -> Option<Version> {
         match self.info_long(CURLINFO_HTTP_VERSION) {
-            1 => Some(Version::HTTP_10),
-            2 => Some(Version::HTTP_11),
-            3 => Some(Version::HTTP_2),
-            30 => Some(Version::HTTP_3),
+            1 => Some(Version::Http10),
+            2 => Some(Version::Http11),
+            3 => Some(Version::Http2),
+            30 => Some(Version::Http3),
             _ => None,
         }
     }
@@ -598,13 +598,11 @@ impl Easy {
     pub(super) fn set_proxy(
         &self,
         proxy: &ProxyOptions,
-        target: &http::Uri,
+        target: &crate::url::Url,
     ) -> Result<(), NetError> {
         match proxy {
             ProxyOptions::Custom(c) => {
-                let host = target.host().map_or_else(String::new, |h| {
-                    crate::util::unbracket(h).to_ascii_lowercase()
-                });
+                let host = crate::util::unbracket(target.host()).to_ascii_lowercase();
                 let Some(p) = c.for_target(target).filter(|_| !c.bypasses(&host)) else {
                     return self.str_if_built(CURLOPT_PROXY, c"");
                 };

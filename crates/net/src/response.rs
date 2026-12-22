@@ -1,7 +1,7 @@
 //! The response: final status and headers, and the streaming body.
 
+use crate::http::{HeaderMap, StatusCode, Version};
 use bytes::Bytes;
-use http::{HeaderMap, StatusCode, Version};
 
 use crate::codec::{Decode, Text};
 use crate::error::NetError;
@@ -147,7 +147,7 @@ mod tests {
     }
 
     pub(crate) fn response(chunks: &[&'static [u8]]) -> Response {
-        let (tx, body) = BodyStream::channel(&http::Method::GET);
+        let (tx, body) = BodyStream::channel(&crate::http::Method::GET);
         for c in chunks {
             tx.push(Bytes::from_static(c));
         }

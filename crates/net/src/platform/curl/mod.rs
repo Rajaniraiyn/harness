@@ -179,7 +179,7 @@ impl Curl {
         let handle = self.handle()?;
         let easy = Easy::new(api)?;
         let headers = SList::from_headers(api, &req.headers)?;
-        easy.set_url(&req.url)?;
+        easy.set_url(req.url.as_str())?;
         easy.long(CURLOPT_CONNECT_ONLY, 2)?;
         if !headers.raw.is_null() {
             // SAFETY: the slist is owned by the `Ws` entry, freed after the

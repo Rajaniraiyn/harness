@@ -18,7 +18,7 @@ atomic-waker = { workspace = true }
 bytes = { workspace = true }
 # `Stream` only (no executor, no combinators): the interop trait for bodies and frames.
 futures-core = { version = "0.3", default-features = false, features = ["std"] }
-http = { workspace = true }
+
 memchr = { workspace = true }
 qos = { workspace = true }
 rt = { workspace = true }
@@ -73,6 +73,8 @@ windows-sys = { workspace = true, features = [
 ] }
 
 [dev-dependencies]
+# The oracle for `net::http` and `net::Url` (differential properties).
+http = { workspace = true }
 bolero = { workspace = true }
 # DST: the client on virtual time (`rt::sim`).
 rt = { workspace = true, features = ["sim"] }

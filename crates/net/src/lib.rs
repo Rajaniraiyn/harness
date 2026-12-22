@@ -31,6 +31,7 @@ mod codec;
 mod error;
 mod exchange;
 mod frames;
+pub mod http;
 mod network;
 mod options;
 mod platform;
@@ -62,6 +63,7 @@ pub use policy::{CustomProxy, ProxyOptions, ProxyScheme, ProxyUrl, Redirects, Ti
 pub use request::Request;
 pub use response::Response;
 pub use sse::{DEFAULT_MAX_EVENT_BYTES, SseDecoder, SseEvent, SseStream, parse_sse_bytes};
+pub use url::Url;
 pub use ws::{WsConnection, WsMessage};
 
 /// Apple-only API: the `NSURLSession` options with no portable counterpart.
@@ -77,8 +79,6 @@ pub mod windows {
 }
 
 use std::sync::Arc;
-
-use http::Uri;
 
 use crate::altsvc::AltSvcCache;
 use crate::transport::{Prepared, Transport};
@@ -166,7 +166,7 @@ impl Client {
         let inner = &*self.inner;
         let prepared = self.prepare(req, Kind::Http)?;
         let learns = inner.alt_svc.learns();
-        let request_uri = learns.then(|| prepared.uri.clone());
+        let request_url = learns.then(|| prepared.url.clone());
         let attempt = (learns && prepared.h3).then(AltSvcCache::attempt);
         let (tx, mut body) = BodyStream::channel(&prepared.method);
         if let Some(at) = prepared
@@ -178,20 +178,20 @@ impl Client {
         }
         inner.transport.start(prepared, tx)?;
         let head = body.head().await?;
-        if let Some(uri) = request_uri {
+        if let Some(url) = request_url {
             let answered = body.take_url();
             // The version is the last hop's: evidence about this origin only
             // when no redirect was followed.
             if let (Some(started), None, Some(version)) = (attempt, &answered, head.version) {
-                if version == Version::HTTP_3 {
-                    inner.alt_svc.h3_worked(&uri, started);
+                if version == Version::Http3 {
+                    inner.alt_svc.h3_worked(&url, started);
                 } else if body.connection() == transport::Connection::Dialed {
-                    inner.alt_svc.h3_failed(&uri, started);
+                    inner.alt_svc.h3_failed(&url, started);
                 }
             }
             inner
                 .alt_svc
-                .observe(answered.as_ref().unwrap_or(&uri), &head.headers);
+                .observe(answered.as_ref().unwrap_or(&url), &head.headers);
         }
         Ok(Response {
             status: head.status,
@@ -227,31 +227,26 @@ impl Client {
             body,
             options: req_opts,
         } = req;
-        let url = url::normalize_scheme(url::join(opts.base_url.as_deref(), url), kind)?;
-        let uri: Uri = url
-            .parse()
-            .map_err(|e| NetError::Invalid(format!("url {url:?}: {e}")))?;
+        let url = url::resolve(opts.base_url.as_deref(), url, kind)?;
         for name in inner.defaults.keys() {
             if !headers.contains_key(name) {
                 for v in inner.defaults.get_all(name) {
-                    headers
-                        .try_append(name.clone(), v.clone())
-                        .map_err(|_| NetError::Invalid("too many request headers".into()))?;
+                    headers.append(name.clone(), v.clone());
                 }
             }
         }
         let body =
             body.filter(|b| !b.is_empty() && method != Method::GET && method != Method::HEAD);
         let h3 = match opts.http_version {
-            HttpVersionPref::Http3 => !inner.alt_svc.h3_penalized(&uri),
-            HttpVersionPref::Auto => inner.alt_svc.knows_h3(&uri),
+            HttpVersionPref::Http3 => !inner.alt_svc.h3_penalized(&url),
+            HttpVersionPref::Auto => inner.alt_svc.knows_h3(&url),
             _ => false,
         };
         Ok(Prepared {
-            decompress: opts.decompress && !headers.contains_key(http::header::ACCEPT_ENCODING),
+            decompress: opts.decompress
+                && !headers.contains_key(crate::http::header::ACCEPT_ENCODING),
             method,
             url,
-            uri,
             headers,
             body,
             redirects: req_opts.redirects.unwrap_or(opts.redirects),
@@ -268,15 +263,14 @@ fn default_headers(options: &ClientOptions) -> Result<HeaderMap, NetError> {
     let ua = options.user_agent.as_deref().unwrap_or(DEFAULT_USER_AGENT);
     let v =
         HeaderValue::try_from(ua).map_err(|_| NetError::Invalid(format!("user agent {ua:?}")))?;
-    map.insert(http::header::USER_AGENT, v);
+    map.insert(crate::http::header::USER_AGENT, v);
     for (name, value) in &options.default_headers.0 {
         let n = HeaderName::try_from(name.as_str())
             .map_err(|_| NetError::Invalid(format!("default header name {name:?}")))?;
         let mut v = HeaderValue::try_from(value.as_str())
             .map_err(|_| NetError::Invalid(format!("default header value for {name:?}")))?;
         v.set_sensitive(policy::CREDENTIAL_HEADERS.contains(&n));
-        map.try_append(n, v)
-            .map_err(|_| NetError::Invalid("too many default headers".into()))?;
+        map.append(n, v);
     }
     Ok(map)
 }
@@ -315,7 +309,11 @@ mod tests {
             "{shown}"
         );
         let map = default_headers(&options).unwrap();
-        assert!(map.get(http::header::AUTHORIZATION).unwrap().is_sensitive());
+        assert!(
+            map.get(crate::http::header::AUTHORIZATION)
+                .unwrap()
+                .is_sensitive()
+        );
         assert!(!map.get("x-keep").unwrap().is_sensitive());
     }
 
@@ -326,11 +324,11 @@ mod tests {
             .default_header("x-a", "1")
             .default_header("x-a", "2");
         let map = default_headers(&ok).unwrap();
-        assert_eq!(map.get_all("x-a").iter().count(), 2);
-        assert_eq!(map.get(http::header::USER_AGENT).unwrap(), "ua/1");
+        assert_eq!(map.get_all("x-a").count(), 2);
+        assert_eq!(map.get(crate::http::header::USER_AGENT).unwrap(), "ua/1");
         let map = default_headers(&ClientOptions::default()).unwrap();
         assert_eq!(
-            map.get(http::header::USER_AGENT).unwrap(),
+            map.get(crate::http::header::USER_AGENT).unwrap(),
             DEFAULT_USER_AGENT
         );
         let bad = ClientOptions::default().default_header("bad name", "1");
@@ -353,10 +351,10 @@ mod tests {
                 }
                 std::thread::yield_now();
             };
-            let mut h = http::HeaderMap::new();
+            let mut h = crate::http::HeaderMap::new();
             h.insert(
-                "alt-svc",
-                http::HeaderValue::from_static("h3=\":443\"; ma=60"),
+                crate::http::HeaderName::from_static("alt-svc"),
+                crate::http::HeaderValue::from_static("h3=\":443\"; ma=60"),
             );
             tx.respond(transport::Head::with_status(StatusCode::OK, h, None));
             tx.push(&b"hi"[..]);
@@ -412,7 +410,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(
-            p.headers.get_all("user-agent").iter().count(),
+            p.headers.get_all("user-agent").count(),
             1,
             "request headers win per name"
         );
