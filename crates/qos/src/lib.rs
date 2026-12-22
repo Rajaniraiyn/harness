@@ -15,4 +15,6 @@ mod platform;
 mod thread;
 
 pub use class::Qos;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub use platform::spawn;
 pub use thread::{QosGuard, current, scoped, set_current};

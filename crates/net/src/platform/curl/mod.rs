@@ -25,7 +25,7 @@ mod tests;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::thread::{self, JoinHandle};
+use std::thread::JoinHandle;
 
 use reactor::{Cmd, Control, Handle, Reactor};
 
@@ -95,14 +95,8 @@ impl Curl {
         // Owns the multi: freed even if the thread never starts.
         let (reactor, handle) = Reactor::new(api, Arc::clone(&self.options))?;
         let qos = self.options.network_qos;
-        let thread = thread::Builder::new()
-            .name("net-curl".into())
-            .stack_size(REACTOR_STACK)
-            .spawn(move || {
-                let _ = qos::set_current(qos);
-                reactor.run();
-            })
-            .map_err(NetError::from)?;
+        let thread =
+            qos::spawn("net-curl", REACTOR_STACK, qos, || reactor.run()).map_err(NetError::from)?;
         Ok(Running {
             handle,
             thread: Some(thread),

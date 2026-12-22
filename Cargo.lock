@@ -254,8 +254,10 @@ dependencies = [
  "app",
  "bolero",
  "lexopt",
+ "libc",
  "net",
  "rt",
+ "rustix",
  "term",
 ]
 
@@ -690,6 +692,7 @@ dependencies = [
  "errno",
  "libc",
  "os",
+ "qos",
  "rt",
  "rustix",
  "vt",

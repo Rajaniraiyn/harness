@@ -14,6 +14,8 @@ mod windows;
 pub(crate) use apple::apply;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub(crate) use linux::apply;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub use linux::spawn;
 #[cfg(windows)]
 pub(crate) use windows::apply;
 

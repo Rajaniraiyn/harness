@@ -188,13 +188,13 @@ fn session_reads_resizes_and_restores() {
         })
     );
 
-    // Resume after a stop: raw mode and the enable bytes again.
+    // Continued without a restore: raw mode, and the modes undone and set.
     let _ = rustix::termios::tcsetattr(&p.slave, rustix::termios::OptionalActions::Now, &cooked);
     // SAFETY: our SIGCONT handler is installed.
     unsafe { libc::raise(libc::SIGCONT) };
     assert_eq!(next(&mut tty), TermEvent::Resumed);
     assert!(is_raw(&p.slave), "re-applied on resume");
-    assert_eq!(p.output(50), b"\x1b[?2004h");
+    assert_eq!(p.output(50), b"\x1b[?2004l\x1b[?25h\x1b[?2004h");
 
     // Frames are written whole.
     let frame = vec![b'x'; 20_000];
@@ -313,4 +313,84 @@ fn cancelled_poll_loses_nothing() {
     p.type_in(b"z");
     assert_eq!(next(&mut tty), TermEvent::Bytes(b"z".to_vec()));
     tty.leave_raw().unwrap();
+}
+
+/// Not a test by itself: [`a_crash_restores`] runs it in a child process on
+/// a pty, and it crashes the way `TERM_CRASH` says.
+#[test]
+fn crash_child() {
+    let Some(how) = std::env::var_os("TERM_CRASH") else {
+        return;
+    };
+    let core = rustix::process::Rlimit {
+        current: Some(1), // one byte: no core file, no crash reporter
+        maximum: Some(1),
+    };
+    rustix::process::setrlimit(rustix::process::Resource::Core, core).unwrap();
+    let mut tty = Tty::open().unwrap();
+    tty.enter_raw(modes()).unwrap();
+    match how.to_str().unwrap() {
+        "abort" => std::process::abort(),
+        // On a worker, with its signals blocked, while this thread draws.
+        #[cfg(target_os = "linux")]
+        "worker" => {
+            let _ = qos::spawn("w", 64 << 10, qos::Qos::Default, || {
+                std::thread::sleep(Duration::from_millis(5));
+                std::process::abort()
+            });
+            loop {
+                tty.write(b"frame").unwrap();
+                // The parent reads only at the end: don't fill the pty.
+                std::thread::sleep(Duration::from_micros(20));
+            }
+        }
+        "overflow" => {
+            overflow(&[0; 1024]);
+        }
+        _ => {
+            // SAFETY: not sound on purpose: the fault is what is tested.
+            unsafe { std::ptr::without_provenance_mut::<u8>(8).write_volatile(1) };
+        }
+    }
+}
+
+#[expect(unconditional_recursion, reason = "overflows the stack on purpose")]
+fn overflow(from: &[u8; 1024]) -> u8 {
+    let here = std::hint::black_box(*from);
+    overflow(&here).wrapping_add(here[7])
+}
+
+/// A real fault, a stack overflow (std's handler still reports it) and an
+/// abort, as native libraries raise them, end by that signal with the
+/// terminal given back.
+#[test]
+fn a_crash_restores() {
+    use std::os::unix::process::ExitStatusExt;
+    for (how, sig) in [
+        ("abort", libc::SIGABRT),
+        #[cfg(target_os = "linux")]
+        ("worker", libc::SIGABRT),
+        ("overflow", libc::SIGABRT),
+        ("fault", libc::SIGSEGV),
+    ] {
+        let p = pty();
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "unix::tests::crash_child", "--nocapture"])
+            .env("TERM_CRASH", how)
+            .stdin(p.slave.try_clone().unwrap())
+            .stdout(p.slave.try_clone().unwrap())
+            .stderr(std::process::Stdio::piped())
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.signal(), Some(sig), "{how}: {err}");
+        assert!(!is_raw(&p.slave), "{how}: still raw");
+        let wrote = p.output(50);
+        assert!(wrote.ends_with(&modes().restore), "{how}: {wrote:?}");
+        assert_eq!(
+            err.contains("overflowed its stack"),
+            how == "overflow",
+            "{err}"
+        );
+    }
 }

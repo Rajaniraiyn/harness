@@ -18,7 +18,6 @@
 
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Condvar, PoisonError};
-use std::thread;
 use std::time::Duration;
 
 use qos::Qos;
@@ -100,16 +99,9 @@ impl Threads {
 
     fn start_thread(lane: &Arc<Self>) {
         let worker = Arc::clone(lane);
-        let spawned = thread::Builder::new()
-            .name(lane.name.into())
-            .stack_size(WORKER_STACK)
-            .spawn(move || {
-                // Threads inherit the creator's (neutral) class; Default needs no syscall.
-                if worker.qos != Qos::Default {
-                    let _ = qos::set_current(worker.qos);
-                }
-                Self::work(&worker);
-            });
+        let spawned = qos::spawn(lane.name, WORKER_STACK, lane.qos, move || {
+            Self::work(&worker);
+        });
         if spawned.is_err() {
             lane.state.unstart();
         }
@@ -160,10 +152,11 @@ impl Submit for Threads {
 
 #[cfg(all(test, not(loom)))]
 mod tests {
-    use super::{Arc, Duration, Kind, LaneState, Origin, Qos, Runnable, Threads, thread};
+    use super::{Arc, Duration, Kind, LaneState, Origin, Qos, Runnable, Threads};
     use crate::task::{self, JoinHandle, Schedule};
     use std::future::Future;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::thread;
 
     struct Sched(Arc<Threads>);
 

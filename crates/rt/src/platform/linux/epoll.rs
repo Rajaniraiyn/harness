@@ -14,7 +14,6 @@ use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
-use std::thread;
 
 use qos::Qos;
 use rustix::buffer::spare_capacity;
@@ -191,11 +190,7 @@ impl Reactor {
         {
             return Ok(());
         }
-        let spawned = thread::Builder::new()
-            .name("rt-epoll".into())
-            .stack_size(REACTOR_STACK)
-            .spawn(move || self.run());
-        spawned
+        qos::spawn("rt-epoll", REACTOR_STACK, qos::Qos::Default, || self.run())
             .map(drop)
             .inspect_err(|_| self.started.store(false, Ordering::Release))
     }
@@ -313,9 +308,11 @@ fn events_to_ready(events: EventFlags) -> u8 {
 
 #[cfg(all(test, not(loom)))]
 mod tests {
+    use std::thread;
+
     use super::{
         Arc, EventFlags, Interest, LAST_GENERATION, MAX_TOKEN, RegReady, Slab, events_to_ready,
-        ready_bits, thread,
+        ready_bits,
     };
 
     fn cell() -> Arc<RegReady> {

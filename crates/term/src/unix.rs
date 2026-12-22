@@ -2,7 +2,13 @@
 //! the input fd and of a self-pipe that SIGWINCH / SIGCONT write to
 //! (`poll(2)` only as a zero-timeout confirmation, since reactor readiness
 //! may be stale); async-signal-safe restore on SIGTERM, SIGHUP, SIGINT,
-//! SIGQUIT and SIGTSTP left at their default; the panic hook restores too.
+//! SIGQUIT, SIGABRT and SIGTSTP left at their default, and on faults
+//! (SIGSEGV, …) before the previous handler sees them; the panic hook
+//! restores too. A background process leaves the terminal alone.
+//!
+//! Signals reach the session on its own thread, so a restore interrupts
+//! drawing and never mixes with it: every other thread is started by
+//! `qos::spawn`, which blocks them.
 //!
 //! The input fd is never switched to `O_NONBLOCK` (that flag lives on the
 //! open file description, shared with the parent shell): a read happens only
@@ -26,7 +32,7 @@ use rustix::termios::{
     tcsetattr,
 };
 
-use crate::lease::{CLAIMED, Lease, Op, Slot};
+use crate::lease::{CLAIMED, FATAL, Lease, Op, Slot};
 
 /// What signal handlers and the panic hook need to give the terminal back.
 pub(crate) struct Shared {
@@ -63,7 +69,23 @@ impl std::fmt::Debug for Shared {
 /// The process's one terminal lease.
 static SHARED: Shared = Shared::new();
 
-/// Put back the saved modes, then write the restore bytes. Async-signal-safe.
+/// The longest a restore waits for a terminal nobody reads.
+const RESTORE_WAIT: Timespec = Timespec {
+    tv_sec: 0,
+    tv_nsec: 200_000_000,
+};
+
+/// Whether another job has the terminal: its modes are not ours to change,
+/// and trying would stop us (SIGTTOU), even in a fatal handler. A terminal
+/// that is not our controlling one has no jobs. Async-signal-safe.
+fn in_background(fd: BorrowedFd<'_>) -> bool {
+    // SAFETY: no preconditions; cannot fail.
+    let ours = unsafe { libc::getpgrp() };
+    rustix::termios::tcgetpgrp(fd).is_ok_and(|front| front.as_raw_pid() != ours)
+}
+
+/// Put back the saved modes, then write the restore bytes, unless the
+/// terminal is another job's by now. Async-signal-safe.
 ///
 /// # Safety
 /// The caller moved `sh.lease` from `RAW` to `RESTORING` or `FATAL`.
@@ -74,28 +96,24 @@ unsafe fn put_back(sh: &Shared) -> io::Result<()> {
     let bytes = unsafe { sh.restore.get() };
     let input = sh.input.load(Ordering::Acquire);
     let output = sh.output.load(Ordering::Acquire);
+    // SAFETY: the session keeps its fds open while the lease is not `FREE`.
+    if input >= 0 && in_background(unsafe { BorrowedFd::borrow_raw(input) }) {
+        return Ok(());
+    }
     // Modes first: the escape write can block on a stalled pty, and a fatal
     // signal arriving meanwhile must not leave the tty raw.
     let mut r = Ok(());
     if let Some(t) = saved
         && input >= 0
     {
-        // SAFETY: the session keeps its fds open while the lease is not `FREE`.
+        // SAFETY: as above.
         let fd = unsafe { BorrowedFd::borrow_raw(input) };
         r = tcsetattr(fd, OptionalActions::Now, t).map_err(io::Error::from);
     }
     if output >= 0 {
         // SAFETY: as above.
         let fd = unsafe { BorrowedFd::borrow_raw(output) };
-        let w = write_all(
-            fd,
-            bytes,
-            Some(&Timespec {
-                tv_sec: 0,
-                tv_nsec: 200_000_000,
-            }),
-        );
-        r = r.and(w);
+        r = r.and(write_patiently(fd, bytes));
     }
     r
 }
@@ -129,7 +147,17 @@ static WINCH: AtomicBool = AtomicBool::new(false);
 static CONT: AtomicBool = AtomicBool::new(false);
 
 const WAKE_SIGNALS: [libc::c_int; 2] = [libc::SIGWINCH, libc::SIGCONT];
-const FATAL_SIGNALS: [libc::c_int; 4] = [libc::SIGTERM, libc::SIGHUP, libc::SIGINT, libc::SIGQUIT];
+const FATAL_SIGNALS: [libc::c_int; 5] = [
+    libc::SIGTERM,
+    libc::SIGHUP,
+    libc::SIGINT,
+    libc::SIGQUIT,
+    libc::SIGABRT,
+];
+/// Raised by the faulting instruction itself.
+const FAULT_SIGNALS: [libc::c_int; 4] = [libc::SIGSEGV, libc::SIGBUS, libc::SIGILL, libc::SIGFPE];
+/// What handled [`FAULT_SIGNALS`] before us (std's stack-overflow report).
+static FAULT_NEXT: OnceLock<[libc::sigaction; FAULT_SIGNALS.len()]> = OnceLock::new();
 
 extern "C" fn on_wake(sig: libc::c_int) {
     // A failed write sets errno on libc backends: the interrupted code must
@@ -154,6 +182,27 @@ extern "C" fn on_fatal(sig: libc::c_int) {
     unsafe { libc::signal(sig, libc::SIG_DFL) };
     // SAFETY: as above.
     unsafe { libc::raise(sig) };
+}
+
+/// A crash: give the terminal back, then let the previous handler have it.
+extern "C" fn on_fault(sig: libc::c_int, info: *mut libc::siginfo_t, _context: *mut libc::c_void) {
+    fatal_restore(&SHARED);
+    // SAFETY: the kernel passes a valid `siginfo_t` (`SA_SIGINFO`).
+    let sent = unsafe { (*info).si_code } <= 0;
+    let next = FAULT_SIGNALS
+        .iter()
+        .position(|&s| s == sig)
+        .zip(FAULT_NEXT.get())
+        .map(|(i, next)| &next[i]);
+    match next {
+        // Returning runs the faulting instruction again, now under `next`.
+        // SAFETY: putting back the disposition we replaced.
+        Some(next) if !sent => unsafe {
+            libc::sigaction(sig, next, std::ptr::null_mut());
+        },
+        // Sent by `kill`: there is no instruction to fault again.
+        _ => on_fatal(sig),
+    }
 }
 
 /// SIGTSTP (only replaced over the default): cooked modes, stop, and on
@@ -185,11 +234,19 @@ extern "C" fn on_tstp(sig: libc::c_int) {
 
 /// Install `handler` for `sig` (`SA_RESTART`, empty mask); returns the old action.
 fn set_handler(sig: libc::c_int, handler: libc::sighandler_t) -> io::Result<libc::sigaction> {
+    // Don't break blocking syscalls on other threads that get the signal.
+    set_action(sig, handler, libc::SA_RESTART)
+}
+
+fn set_action(
+    sig: libc::c_int,
+    handler: libc::sighandler_t,
+    flags: libc::c_int,
+) -> io::Result<libc::sigaction> {
     // SAFETY: an all-zero `sigaction` is a valid value (no flags, empty mask).
     let mut sa: libc::sigaction = unsafe { std::mem::zeroed() };
     sa.sa_sigaction = handler;
-    // Don't break blocking syscalls on other threads that get the signal.
-    sa.sa_flags = libc::SA_RESTART;
+    sa.sa_flags = flags;
     // SAFETY: valid out-pointer to our local mask.
     unsafe { libc::sigemptyset(&raw mut sa.sa_mask) };
     // SAFETY: as for `sa`.
@@ -202,14 +259,14 @@ fn set_handler(sig: libc::c_int, handler: libc::sighandler_t) -> io::Result<libc
     Ok(old)
 }
 
-fn disposition(sig: libc::c_int) -> io::Result<libc::sighandler_t> {
+fn action(sig: libc::c_int) -> io::Result<libc::sigaction> {
     // SAFETY: as in `set_handler`.
     let mut old: libc::sigaction = unsafe { std::mem::zeroed() };
     // SAFETY: query only (null new action).
     if unsafe { libc::sigaction(sig, std::ptr::null(), &raw mut old) } != 0 {
         return Err(io::Error::last_os_error());
     }
-    Ok(old.sa_sigaction)
+    Ok(old)
 }
 
 /// A non-blocking, close-on-exec pipe.
@@ -260,21 +317,32 @@ fn poll_fds(fds: &mut [PollFd<'_>], timeout: Option<&Timespec>) -> io::Result<us
     }
 }
 
-/// Write all of `bytes`: retry `EINTR`, wait for `POLLOUT` on `EAGAIN` (up
-/// to `wait` each time; `None` forever).
-fn write_all(fd: BorrowedFd<'_>, mut bytes: &[u8], wait: Option<&Timespec>) -> io::Result<()> {
+/// Write all of `bytes`, however long the terminal takes.
+fn write_all(fd: BorrowedFd<'_>, mut bytes: &[u8]) -> io::Result<()> {
     while !bytes.is_empty() {
         match rustix::io::write(fd, bytes) {
             Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
             Ok(n) => bytes = &bytes[n..],
             Err(Errno::INTR) => {}
             Err(Errno::AGAIN) => {
-                if poll_fds(&mut [PollFd::from_borrowed_fd(fd, PollFlags::OUT)], wait)? == 0 {
-                    return Err(io::ErrorKind::TimedOut.into());
-                }
+                poll_fds(&mut [PollFd::from_borrowed_fd(fd, PollFlags::OUT)], None)?;
             }
             Err(e) => return Err(e.into()),
         }
+    }
+    Ok(())
+}
+
+/// Write `bytes`, giving up on a terminal that takes none for
+/// [`RESTORE_WAIT`]. The fd may be blocking, and `POLLOUT` only promises
+/// room for one byte: more could block for good. Async-signal-safe.
+fn write_patiently(fd: BorrowedFd<'_>, bytes: &[u8]) -> io::Result<()> {
+    for byte in bytes.chunks(1) {
+        let mut room = [PollFd::from_borrowed_fd(fd, PollFlags::OUT)];
+        if poll_fds(&mut room, Some(&RESTORE_WAIT))? == 0 {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        write_all(fd, byte)?;
     }
     Ok(())
 }
@@ -351,6 +419,8 @@ pub(crate) struct Console {
     ready: Option<[rt::Registration; 2]>,
     /// Dispositions replaced for the current raw session.
     replaced: Vec<(libc::c_int, libc::sigaction)>,
+    /// Back from [`suspend`](Self::suspend), not yet reported.
+    resumed: bool,
     /// Input ended (EOF / EIO): report `Closed` from now on.
     closed: bool,
 }
@@ -394,6 +464,7 @@ impl Console {
             enable: Vec::new(),
             ready: None,
             replaced: Vec::new(),
+            resumed: false,
             closed: false,
         }))
     }
@@ -441,7 +512,7 @@ impl Console {
         let _ = SHARED.lease.apply(Op::Publish);
         self.raw = Some(raw);
         self.enable = modes.enable;
-        let r = self.install_handlers().and_then(|()| self.apply());
+        let r = self.install_handlers().and_then(|()| self.apply(true));
         if r.is_err() {
             let _ = self.leave_raw();
         }
@@ -477,32 +548,49 @@ impl Console {
         {
             // Respect an application's own handler (or SIG_IGN) for the
             // terminating and stopping signals.
-            if !always && disposition(sig)? != libc::SIG_DFL {
+            if !always && action(sig)?.sa_sigaction != libc::SIG_DFL {
                 continue;
             }
             let old = set_handler(sig, handler)?;
+            self.replaced.push((sig, old));
+        }
+        if FAULT_NEXT.get().is_none() {
+            let [a, b, c, d] = FAULT_SIGNALS.map(action);
+            let _ = FAULT_NEXT.set([a?, b?, c?, d?]);
+        }
+        let fault = on_fault as extern "C" fn(libc::c_int, *mut libc::siginfo_t, *mut libc::c_void)
+            as libc::sighandler_t;
+        for sig in FAULT_SIGNALS {
+            // On the alternate stack: the fault may be a stack overflow.
+            let old = set_action(sig, fault, libc::SA_SIGINFO | libc::SA_ONSTACK)?;
             self.replaced.push((sig, old));
         }
         Ok(())
     }
 
     /// (Re-)apply raw mode and the session's enable bytes (start, resume).
-    fn apply(&mut self) -> io::Result<()> {
+    fn apply(&mut self, starting: bool) -> io::Result<()> {
         let Some(raw) = &self.raw else {
             return Ok(());
         };
         // Back from a stop whose handler restored the modes: `RAW` first,
         // so a fatal signal from here on restores again.
-        if SHARED.lease.get() == CLAIMED {
-            let _ = SHARED.lease.apply(Op::Publish);
-        }
+        let restored = SHARED.lease.get() == CLAIMED && SHARED.lease.apply(Op::Publish).is_some();
+        // In the background this stops us until `fg`.
         tcsetattr(self.fds.input(), OptionalActions::Now, raw)?;
-        write_all(self.fds.output(), &self.enable, None)
+        if !restored && !starting {
+            // Continued without a restore (SIGSTOP, a bare SIGCONT): undo the
+            // old modes, since some are a stack (kitty's keyboard flags).
+            // SAFETY: this session holds the lease; only it writes the slot.
+            let undo = unsafe { SHARED.restore.get() };
+            write_all(self.fds.output(), undo)?;
+        }
+        write_all(self.fds.output(), &self.enable)
     }
 
-    /// Job-control stop (the app's Ctrl+Z): cooked modes, `SIGTSTP`, and the
-    /// next [`poll_event`](Self::poll_event) after `fg` re-applies raw mode
-    /// and reports `Resumed`.
+    /// Job-control stop (the app's Ctrl+Z): cooked modes, `SIGTSTP`, and
+    /// raw mode again on `fg`, before this returns; the next
+    /// [`poll_event`](Self::poll_event) reports `Resumed`.
     pub(crate) fn suspend(&mut self) -> io::Result<()> {
         if self.raw.is_none() {
             return Ok(());
@@ -511,9 +599,12 @@ impl Console {
         // SAFETY: raising a signal at ourselves; the default action (or our
         // handler, which then finds nothing to restore) stops the process.
         unsafe { libc::raise(libc::SIGTSTP) };
-        // Even if SIGTSTP is ignored: the modes need re-applying.
-        CONT.store(true, Ordering::Release);
-        r
+        // Here, not in the next poll: the app may draw before it polls, and
+        // after `bg` that must not reach the shell's screen. Also when SIGTSTP
+        // is ignored. A SIGCONT handler still to run only applies it again.
+        CONT.store(false, Ordering::Release);
+        self.resumed = true;
+        r.and(self.apply(false))
     }
 
     /// Readiness of the input and the self-pipe, registered on first use.
@@ -537,7 +628,10 @@ impl Console {
             }
             if CONT.swap(false, Ordering::AcqRel) {
                 // Resumed after a stop: the shell may have reset the tty.
-                return Poll::Ready(self.apply().map(|()| TermEvent::Resumed));
+                return Poll::Ready(self.apply(false).map(|()| TermEvent::Resumed));
+            }
+            if std::mem::take(&mut self.resumed) {
+                return Poll::Ready(Ok(TermEvent::Resumed));
             }
             if self.closed {
                 return Poll::Ready(Ok(TermEvent::Closed));
@@ -608,7 +702,12 @@ impl Console {
     }
 
     pub(crate) fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
-        write_all(self.fds.output(), bytes, None)
+        // Another thread crashed and is giving the terminal back: nothing may
+        // be drawn into or after that. The process ends in a moment.
+        while SHARED.lease.get() == FATAL {
+            std::thread::park();
+        }
+        write_all(self.fds.output(), bytes)
     }
 }
 

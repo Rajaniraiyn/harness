@@ -112,6 +112,10 @@ term = { workspace = true }
 [dev-dependencies]
 bolero = { workspace = true }
 
+[target.'cfg(unix)'.dev-dependencies]
+libc = { workspace = true }
+rustix = { workspace = true, features = ["termios", "stdio", "event", "fs", "process", "pty"] }
+
 [profile.dev]
 opt-level = 0
 debug = "line-tables-only"

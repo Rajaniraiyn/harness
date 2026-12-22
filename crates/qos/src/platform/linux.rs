@@ -12,6 +12,7 @@
 
 use std::io;
 use std::num::NonZeroU64;
+use std::thread::JoinHandle;
 
 use crate::Qos;
 
@@ -145,6 +146,54 @@ pub(crate) fn apply(_prev: Option<Qos>, qos: Qos) -> io::Result<()> {
     ))?)
 }
 
+/// Start a worker thread at `qos`, deaf to signals sent to the process
+/// (`kill`, Ctrl+Z, a resize): those are for the main thread, which owns the
+/// terminal. Threads it starts itself (libcurl's resolvers) inherit that.
+/// Faults and `abort` still raise theirs here (glibc's `abort` would skip a
+/// handler for a blocked SIGABRT).
+///
+/// # Errors
+/// The OS refused to start a thread.
+pub fn spawn(
+    name: &str,
+    stack: usize,
+    qos: Qos,
+    run: impl FnOnce() + Send + 'static,
+) -> io::Result<JoinHandle<()>> {
+    // SAFETY: an all-zero sigset is a valid value to initialise.
+    let mut all: libc::sigset_t = unsafe { std::mem::zeroed() };
+    let mut before = all;
+    // SAFETY: valid out-pointer.
+    unsafe { libc::sigfillset(&raw mut all) };
+    for own in [
+        libc::SIGSEGV,
+        libc::SIGBUS,
+        libc::SIGILL,
+        libc::SIGFPE,
+        libc::SIGABRT,
+        libc::SIGTRAP,
+        libc::SIGSYS,
+    ] {
+        // SAFETY: valid set pointer.
+        unsafe { libc::sigdelset(&raw mut all, own) };
+    }
+    // Blocked here first: a new thread inherits the mask, so it never has an
+    // instant without it. What arrives meanwhile is delivered right after.
+    // SAFETY: valid set pointers.
+    unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, &raw const all, &raw mut before) };
+    let started = std::thread::Builder::new()
+        .name(name.into())
+        .stack_size(stack)
+        .spawn(move || {
+            // Unchanged threads are at `Default` already: no syscall then.
+            let _ = crate::set_current(qos);
+            run();
+        });
+    // SAFETY: valid set pointer, filled in above.
+    unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &raw const before, std::ptr::null_mut()) };
+    started
+}
+
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::{Qos, SCHED_IDLE, knobs};
@@ -183,5 +232,26 @@ mod tests {
         })
         .join()
         .unwrap();
+    }
+
+    #[test]
+    fn workers_do_not_take_the_process_signals() {
+        fn blocked() -> [bool; 3] {
+            // SAFETY: an all-zero sigset is a valid value to initialise.
+            let mut set: libc::sigset_t = unsafe { std::mem::zeroed() };
+            // SAFETY: query only (null new set).
+            unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, std::ptr::null(), &raw mut set) };
+            [libc::SIGTERM, libc::SIGTSTP, libc::SIGSEGV].map(|s| {
+                // SAFETY: valid set pointer.
+                let member = unsafe { libc::sigismember(&raw const set, s) };
+                member == 1
+            })
+        }
+        let before = blocked();
+        let worker = super::spawn("w", 64 << 10, Qos::Default, || {
+            assert_eq!(blocked(), [true, true, false]);
+        });
+        assert_eq!(blocked(), before, "the caller's mask is back");
+        worker.unwrap().join().unwrap();
     }
 }

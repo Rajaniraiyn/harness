@@ -15,10 +15,20 @@ Behaviour reference: input-and-repl.md §6, §8 (28). Decisions beyond CRATES.md
 * **Unix input fd stays blocking.** `O_NONBLOCK` is a property of the open file
   description shared with the shell; reads happen only after a zero-timeout
   `poll(2)` confirmed the (possibly stale) reactor readiness.
-* **Job control.** `Tty::suspend()` (the app's Ctrl+Z) restores and raises
-  SIGTSTP; on `fg` the next `poll_event` re-applies raw + `Modes::enable` and
-  yields `Resumed`. External SIGTSTP goes through the same handler. Not in
-  `os::Terminal` yet (see below).
+* **Every way out.** Also SIGABRT, and faults (SIGSEGV/BUS/ILL/FPE, on the
+  alternate stack), after which std's own handler still reports a stack
+  overflow. A process in the background leaves the terminal to the shell, so
+  SIGTTOU cannot stop it inside its exit handler. Restore bytes go out one per
+  `POLLOUT`: on our blocking fd more could hang on a stalled terminal.
+* **One thread takes signals.** `qos::spawn` starts every worker with the
+  process signals blocked, so a restore interrupts drawing instead of mixing
+  with it. After a crash on a worker, `write` parks: nothing is drawn any more.
+* **Job control.** `suspend()` (the app's Ctrl+Z) restores, raises SIGTSTP and
+  re-applies raw + `Modes::enable` before it returns (after `bg` that stops until
+  `fg`); the next `poll_event` yields `Resumed`. External SIGTSTP goes through the
+  same handler. Continued without a restore (SIGSTOP), the old modes are undone
+  first: kitty's flags are a stack. `tests/job_control.rs` runs all of this with
+  the real binary under a real shell.
 * **Sizes.** `0×0` when unknown (trait contract), not the reference's 80×24.
 * **Windows probe.** Pure scanner (`probe.rs`, tested on every host) over the
   bytes read since `CSI ? 9001 $ p CSI c`. Confirmed → bytes (incl. replies) go
@@ -29,5 +39,4 @@ Behaviour reference: input-and-repl.md §6, §8 (28). Decisions beyond CRATES.md
 * **`RealFs::write_atomic`** creates missing parent dirs (fresh state dir), then
   temp file `.<name>.<pid>.<n>.tmp` + `sync_all` + rename.
 
-Open: `os::Terminal` has no `suspend`; the app needs `Tty::suspend` (or a trait
-method) for Ctrl+Z. Windows code is type-checked only from Linux.
+Open: Windows code is type-checked only from Linux.
