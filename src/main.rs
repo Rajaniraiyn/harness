@@ -14,6 +14,7 @@
 mod config;
 mod shell;
 
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
@@ -121,7 +122,7 @@ fn serve() -> Result<u8, String> {
             found.map(|v| v.value.clone())
         };
         Ok(hub::Setup {
-            config: config::config(&var, system(open.cwd.as_ref()))?,
+            config: config::config(&var, system(Path::new(&open.cwd)))?,
             tools: vec![Box::new(Shell::new(Some(open)))],
         })
     })?;
@@ -150,17 +151,60 @@ fn variable(name: &str) -> Option<String> {
     std::env::var(name).ok()
 }
 
-/// What the model is told ahead of every conversation.
-fn system(cwd: &std::path::Path) -> String {
+/// What the model is told ahead of every conversation, whichever it is:
+/// where it is, what is true of this program, and when to stop.
+fn system(cwd: &Path) -> String {
+    let guide = guide(cwd).map_or_else(String::new, |file| {
+        format!(
+            " Instructions for working here are in {}: read them first.",
+            file.display()
+        )
+    });
     format!(
         "You are a coding agent in the user's terminal, on {} ({}). The working directory is \
-         {}.\n\nYou act through your tools: read, search, edit, build and test with them. \
-         `@path` in a message names a file there; look at it when it matters. Check your work \
-         before you call it done, and say plainly what you did and what did not work.\n\n\
-         Replies are shown as plain text: keep them short and do without Markdown tables and \
-         headings.",
+         {}.\n\nYou act through your tools: read, search, edit, build and test with them; calls \
+         made together run side by side. `@path` in a message names a file there; look at it when \
+         it matters.{guide}\n\nCarry on until what was asked is done and checked. Ask first only \
+         where a step is hard to undo or the choice is the user's. Leave changes that are not \
+         yours as they are. Then say plainly what you did and what did not work.\n\nReplies are \
+         shown as plain text: do without Markdown tables and headings.",
         std::env::consts::OS,
         std::env::consts::ARCH,
         cwd.display(),
     )
+}
+
+/// The project's instructions for agents: the nearest there are, up to the
+/// top of the repository. (The model reads them itself, if it comes to work.)
+fn guide(cwd: &Path) -> Option<PathBuf> {
+    let top = cwd.ancestors().find(|d| d.join(".git").exists());
+    let inside = |d: &&Path| d.starts_with(top.unwrap_or(cwd));
+    cwd.ancestors()
+        .take_while(inside)
+        .flat_map(|d| ["AGENTS.md", "CLAUDE.md"].map(|name| d.join(name)))
+        .find(|file| file.is_file())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[expect(clippy::disallowed_methods, reason = "real files")]
+    fn instructions_are_found_up_to_the_top() {
+        let top = std::env::temp_dir().join(format!("harness-guide-{}", std::process::id()));
+        let deep = top.join("repo/a/b");
+        std::fs::create_dir_all(&deep).expect("a directory");
+        std::fs::write(top.join("AGENTS.md"), "").expect("a file");
+        std::fs::create_dir(top.join("repo/.git")).expect("a repository");
+        assert_eq!(guide(&deep), None, "outside of the repository");
+        let file = top.join("repo/CLAUDE.md");
+        std::fs::write(&file, "").expect("a file");
+        assert_eq!(guide(&deep), Some(file.clone()));
+        assert!(system(&deep).contains(&*file.to_string_lossy()));
+        let file = top.join("repo/AGENTS.md");
+        std::fs::write(&file, "").expect("a file");
+        assert_eq!(guide(&deep), Some(file));
+        std::fs::remove_dir_all(&top).expect("cleaned up");
+    }
 }
