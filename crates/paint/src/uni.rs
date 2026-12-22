@@ -14,6 +14,24 @@ pub(crate) fn grapheme_cols(g: &str) -> usize {
     text::grapheme_cols(g)
 }
 
+/// Display columns of `s` as painted.
+#[cfg(not(kani))]
+pub(crate) fn cols(s: &str) -> usize {
+    text::cols(s)
+}
+
+/// Whether a cluster starts at `at`.
+#[cfg(not(kani))]
+pub(crate) fn is_boundary(s: &str, at: usize) -> bool {
+    text::is_boundary(s, at)
+}
+
+/// The escape sequence at the start of `s`.
+#[cfg(not(kani))]
+pub(crate) fn escape(s: &[u8]) -> (usize, text::Escape) {
+    text::escape(s)
+}
+
 /// All bytes printable ASCII.
 #[cfg(not(kani))]
 pub(crate) fn plain_ascii(s: &str) -> bool {
@@ -42,6 +60,24 @@ pub(crate) fn grapheme_indices(s: &str) -> impl Iterator<Item = (usize, &str)> {
 #[cfg(kani)]
 pub(crate) fn grapheme_cols(g: &str) -> usize {
     if g == "\t" { text::TAB_COLS } else { 1 }
+}
+
+/// ASCII model.
+#[cfg(kani)]
+pub(crate) fn cols(s: &str) -> usize {
+    grapheme_indices(s).map(|(_, g)| grapheme_cols(g)).sum()
+}
+
+/// ASCII model.
+#[cfg(kani)]
+pub(crate) fn is_boundary(s: &str, at: usize) -> bool {
+    s.is_char_boundary(at)
+}
+
+/// ASCII model: an escape is one byte.
+#[cfg(kani)]
+pub(crate) fn escape(_: &[u8]) -> (usize, text::Escape) {
+    (1, text::Escape::Other)
 }
 
 /// ASCII model.

@@ -131,6 +131,9 @@ impl Source for Replay<'_> {
     }
 }
 
+/// Buffer bytes kept once they are consumed.
+const KEEP: usize = 64 << 10;
+
 impl Core {
     const fn new(max_paste: usize) -> Self {
         Core {
@@ -153,6 +156,8 @@ impl Core {
         if self.pos > 0 && self.pos * 2 >= self.buf.len() {
             let n = self.pos;
             self.buf.drain(..n);
+            // (A paste may have been huge.)
+            self.buf.shrink_to(KEEP);
             if let Some(s) = &mut self.stall {
                 s.len -= n;
             }

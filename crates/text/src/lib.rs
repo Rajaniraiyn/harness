@@ -10,6 +10,8 @@
 //! everything else uses East Asian Width (`unicode-width`).
 #![forbid(unsafe_code)]
 
+use core::iter;
+
 use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 use unicode_width::UnicodeWidthStr;
 
@@ -149,67 +151,75 @@ pub fn visible(s: &str, out: &mut String) {
         out.push_str(s);
         return;
     }
-    for g in graphemes(s) {
-        let mut chars = g.chars();
-        match chars.next() {
-            Some('\t') if g.len() == 1 => out.extend(std::iter::repeat_n(' ', TAB_COLS)),
-            Some(c) if c.is_control() => out.push('?'),
-            _ => {
-                // A cluster can still carry a control after its first char
-                // (e.g. `\r\n` is one cluster): replace any embedded control.
-                for c in g.chars() {
-                    out.push(if c.is_control() { '?' } else { c });
-                }
+    // Controls are clusters of their own, except in `\r\n`, which is one.
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\t' => out.extend(iter::repeat_n(' ', TAB_COLS)),
+            '\r' => {
+                chars.next_if_eq(&'\n');
+                out.push('?');
             }
+            c if c.is_control() => out.push('?'),
+            c => out.push(c),
         }
     }
 }
 
-/// Remove terminal escape sequences from a prompt (they take no columns):
-/// `CSI … final`, `OSC … (BEL | ESC \)`, `ESC` + intermediates + final, and
-/// any other `ESC x` pair.
-pub fn strip_escapes(s: &str) -> String {
-    let b = s.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] != 0x1b {
-            out.push(b[i]);
-            i += 1;
-            continue;
+/// What an escape sequence does, as far as a prompt may use it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Escape {
+    /// `CSI … m`: colors and attributes.
+    Style,
+    /// `OSC … (BEL | ESC \)`: a title, a link, a mark.
+    Osc,
+    /// Anything else, unfinished ones too.
+    Other,
+}
+
+/// The escape sequence `s` starts with (its first byte is `ESC`): its
+/// length and kind. `CSI … final`, `OSC … (BEL | ESC \)`, `ESC` +
+/// intermediates + final, and any other `ESC x` pair.
+pub fn escape(s: &[u8]) -> (usize, Escape) {
+    let find = |from: usize, end: fn(&u8) -> bool| {
+        let rest = s.get(from..).unwrap_or_default();
+        rest.iter().position(end).map(|i| from + i)
+    };
+    match s.get(1) {
+        Some(b'[') => match find(2, |b| (0x40..=0x7e).contains(b)) {
+            Some(end) if s[end] == b'm' => (end + 1, Escape::Style),
+            Some(end) => (end + 1, Escape::Other),
+            None => (s.len(), Escape::Other),
+        },
+        Some(b']') => {
+            let mut from = 2;
+            while let Some(end) = find(from, |&b| b == 0x07 || b == 0x1b) {
+                match (s[end], s.get(end + 1)) {
+                    (0x07, _) => return (end + 1, Escape::Osc),
+                    (_, Some(b'\\')) => return (end + 2, Escape::Osc),
+                    _ => from = end + 1,
+                }
+            }
+            (s.len(), Escape::Other)
         }
-        i += 1;
-        match b.get(i) {
-            Some(b'[') => {
-                i += 1;
-                while i < b.len() && !(0x40..=0x7e).contains(&b[i]) {
-                    i += 1;
-                }
-                i += 1;
-            }
-            Some(b']') => {
-                i += 1;
-                while i < b.len() {
-                    if b[i] == 0x07 {
-                        i += 1;
-                        break;
-                    }
-                    if b[i] == 0x1b && b.get(i + 1) == Some(&b'\\') {
-                        i += 2;
-                        break;
-                    }
-                    i += 1;
-                }
-            }
-            Some(_) => {
-                while i < b.len() && (0x20..=0x2f).contains(&b[i]) {
-                    i += 1;
-                }
-                i += 1;
-            }
-            None => {}
+        _ => {
+            let last = find(1, |b| !(0x20..=0x2f).contains(b));
+            (last.map_or(s.len(), |end| end + 1), Escape::Other)
         }
     }
+}
+
+/// Remove [`escape`] sequences (they take no columns).
+pub fn strip_escapes(s: &str) -> String {
+    let mut out = Vec::with_capacity(s.len());
+    let mut rest = s.as_bytes();
+    while let Some(at) = rest.iter().position(|&b| b == 0x1b) {
+        out.extend_from_slice(&rest[..at]);
+        rest = &rest[at..];
+        rest = &rest[escape(rest).0..];
+    }
+    out.extend_from_slice(rest);
     // Only whole ASCII escape bytes were removed, so this stays valid UTF-8
     // unless an escape swallowed part of a multi-byte char; repair lossily.
     String::from_utf8_lossy_owned(out)

@@ -60,6 +60,15 @@ pub(crate) fn prop_visible(s: &str) {
         "visible({s:?}) = {out:?} has a control"
     );
     assert_eq!(cols(&out), cols(s), "visible keeps columns for {s:?}");
+    // Cluster by cluster, as painted: a control char replaces its cluster.
+    let by_cluster: String = graphemes(s)
+        .map(|g| match g.chars().next() {
+            Some('\t') => "    ".to_owned(),
+            Some(c) if c.is_control() => "?".to_owned(),
+            _ => g.to_owned(),
+        })
+        .collect();
+    assert_eq!(out, by_cluster);
     let sum: usize = graphemes(s).map(grapheme_cols).sum();
     assert_eq!(cols(s), sum, "cols fast path equals the sum");
 }

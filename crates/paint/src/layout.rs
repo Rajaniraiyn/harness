@@ -55,38 +55,12 @@ pub(crate) fn cols_at(g: &str, w: usize) -> usize {
 
 /// The cluster boundaries of `body` laid out from `start` at width `w`,
 /// each with where its cluster starts, then `(body.len(), end)`.
-pub(crate) struct Cells<'a, I> {
-    w: usize,
-    p: Pos,
-    it: I,
-    len: Option<usize>,
-    _body: std::marker::PhantomData<&'a str>,
-}
-
-impl<'a, I: Iterator<Item = (usize, &'a str)>> Iterator for Cells<'a, I> {
-    type Item = (usize, Pos);
-
-    fn next(&mut self) -> Option<Self::Item> {
-        let Some((i, g)) = self.it.next() else {
-            return self.len.take().map(|len| (len, self.p));
-        };
-        let gw = cols_at(g, self.w);
-        Some((i, place(&mut self.p, gw, self.w)))
-    }
-}
-
-pub(crate) fn cells(
-    start: Pos,
-    body: &str,
-    w: usize,
-) -> Cells<'_, impl Iterator<Item = (usize, &str)>> {
-    Cells {
-        w: w.max(1),
-        p: start,
-        it: uni::grapheme_indices(body),
-        len: Some(body.len()),
-        _body: std::marker::PhantomData,
-    }
+pub(crate) fn cells(start: Pos, body: &str, w: usize) -> impl Iterator<Item = (usize, Pos)> {
+    let (w, mut p) = (w.max(1), start);
+    uni::grapheme_indices(body)
+        .map(move |(i, g)| (i, cols_at(g, w)))
+        .chain(std::iter::once((body.len(), 0)))
+        .map(move |(i, gw)| (i, place(&mut p, gw, w)))
 }
 
 /// Linear advance over `n` single-column cells from `start`.

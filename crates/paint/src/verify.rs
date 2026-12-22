@@ -98,6 +98,11 @@ mod tests {
         }
     }
 
+    /// The input rows on screen.
+    fn window_of(p: &Painter) -> (usize, usize) {
+        (p.wtop, p.wtop + p.last.input)
+    }
+
     fn frame(p: &mut Painter, v: &View<'_>, s: Size) -> String {
         let mut out = Vec::new();
         p.frame(v, s, &mut out);
@@ -201,8 +206,8 @@ mod tests {
         );
         assert_eq!(
             frame(&mut p, &view(t, 2), size(10)),
-            "\x1b[5G",
-            "nothing moved"
+            "",
+            "nothing moved, nothing written"
         );
         assert_eq!(frame(&mut p, &view(t, 12), size(10)), "\x1b[1B\x1b[5G");
         p.invalidate();
@@ -435,7 +440,7 @@ mod tests {
         let text = "0\n1\n2\n3\n4\n5\n6\n7\n8\n9";
         let at = |c: char| text.find(c).expect("digit");
         let f = frame(&mut p, &view(text, at('7')), size(80));
-        assert_eq!(p.shown, Some((5, 8)));
+        assert_eq!(window_of(&p), (5, 8));
         assert!(
             f.contains("\x1b[2m↑\x1b[0m 5") && f.contains("\x1b[2m↓\x1b[0m 7"),
             "{f:?}"
@@ -445,13 +450,13 @@ mod tests {
             "\x1b[1A\x1b[3G"
         );
         frame(&mut p, &view(text, at('4')), size(80));
-        assert_eq!(p.shown, Some((4, 7)));
+        assert_eq!(window_of(&p), (4, 7));
 
         let text = "0\n1234567890\n2";
         let mut p = Painter::new(STYLED);
         p.set_max_rows(3);
         let f = frame(&mut p, &view(text, text.len()), Size::new(4, 24));
-        assert_eq!(p.shown, Some((3, 6)));
+        assert_eq!(window_of(&p), (3, 6));
         assert_eq!(
             f,
             "\x1b[?25l\r\x1b[J7890\r\n\r\n\x1b[2m↑\x1b[0m 2\x1b[4G\x1b[?25h"
@@ -464,10 +469,10 @@ mod tests {
         let mut p = Painter::new(STYLED);
         p.set_max_rows(2);
         let f = frame(&mut p, &view(body, body.len()), size(10));
-        assert_eq!(p.shown, Some((2, 4)));
+        assert_eq!(window_of(&p), (2, 4));
         assert_eq!(f, "\x1b[?25l\r\x1b[Jstuvwxyz0123\x1b[3G\x1b[?25h");
         let f = frame(&mut p, &view(body, 0), size(10));
-        assert_eq!(p.shown, Some((0, 2)));
+        assert_eq!(window_of(&p), (0, 2));
         assert!(f.contains("> abcdefghijklmnopqr\x1b[1A\x1b[3G"), "{f:?}");
     }
 
@@ -494,7 +499,7 @@ mod tests {
             "\x1b[?25l\r\x1b[Jone\r\ntwo\r\n> hi\x1b[5G\x1b[?25h",
             "printed once, with the frame"
         );
-        assert_eq!(frame(&mut p, &v, size(20)), "\x1b[5G", "nothing left");
+        assert_eq!(frame(&mut p, &v, size(20)), "", "nothing left");
         let mut p = Painter::new(STYLED);
         p.print_above(&[Span::new("two", red)]);
         assert!(frame(&mut p, &v, size(20)).contains("\x1b[1;91mtwo\x1b[0m\r\n"));
@@ -521,6 +526,74 @@ mod tests {
         assert!(frame(&mut p, &v, Size::new(5, 2)).contains("Jfghij\r\n> hi"));
         frame(&mut p, &v, Size::new(5, 1));
         assert_eq!(p.shown().live, 0);
+    }
+
+    #[test]
+    fn a_growing_line_is_written_once() {
+        let mut p = Painter::new(STYLED);
+        let mut v = view("hi", 2);
+        v.live = Span::new("one", Style::PLAIN.dim());
+        frame(&mut p, &v, size(20));
+        assert_eq!(frame(&mut p, &v, size(20)), "", "nothing to do");
+        v.live.text = "one two";
+        assert_eq!(
+            frame(&mut p, &v, size(20)),
+            "\x1b[1A\x1b[4G\x1b[2m two\x1b[0m\x1b[1B\x1b[5G"
+        );
+        v.live.text = "one two\u{301}";
+        assert!(frame(&mut p, &v, size(20)).contains("\x1b[J"), "a cluster");
+        v.live.text = "one";
+        assert!(frame(&mut p, &v, size(20)).contains("\x1b[J"), "shorter");
+    }
+
+    /// However a line grew, the screen is as if it had been painted at once,
+    /// and a resize still finds the region.
+    #[test]
+    #[expect(clippy::many_single_char_names, reason = "short test bindings")]
+    fn a_grown_line_looks_painted_at_once() {
+        const MORE: [&str; 8] = [
+            "a",
+            "word ",
+            " ",
+            "中",
+            "\u{301}",
+            "\t",
+            "\x1b",
+            "👩\u{200d}",
+        ];
+        bolero::check!()
+            .with_type::<(Vec<u8>, u8, u8, u8)>()
+            .for_each(|(pieces, w, h, to)| {
+                let of = |w: u8| u16::from(w % 24) + 4;
+                let (w, h, to) = (of(*w), u16::from(h % 8) + 3, of(*to));
+                let rows = |s: &Screen| (0..usize::from(h)).map(|r| s.row(r).cloned()).collect();
+                let at_once = |v: &View<'_>, w: u16| -> Vec<_> {
+                    let mut s = Screen::new(w.into(), h.into());
+                    s.feed(frame(&mut Painter::new(STYLED), v, Size::new(w, h)).as_bytes());
+                    rows(&s)
+                };
+                let mut p = Painter::new(STYLED);
+                let mut s = Screen::new(w.into(), h.into());
+                s.set_reflow(true);
+                let mut line = String::new();
+                for piece in pieces.iter().take(24) {
+                    line.push_str(MORE[usize::from(piece % 8)]);
+                    let mut v = view("hi", 1);
+                    v.live = Span::new(&line, Style::PLAIN.dim());
+                    s.feed(frame(&mut p, &v, Size::new(w, h)).as_bytes());
+                    let got: Vec<_> = rows(&s);
+                    assert_eq!(got, at_once(&v, w), "{line:?} at {w}x{h}");
+                    assert_eq!((s.cursor().row, s.cursor().col), p.cursor());
+                }
+                let mut v = view("hi", 1);
+                v.live = Span::new(&line, Style::PLAIN.dim());
+                s.resize(to.into(), h.into());
+                s.feed(frame(&mut p, &v, Size::new(to, h)).as_bytes());
+                if p.restarts() == 0 && s.scrollback().is_empty() {
+                    let got: Vec<_> = rows(&s);
+                    assert_eq!(got, at_once(&v, to), "{line:?} from {w} to {to}");
+                }
+            });
     }
 
     #[test]

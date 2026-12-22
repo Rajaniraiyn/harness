@@ -42,6 +42,8 @@ use std::hash::{Hash, Hasher};
 use std::ops::Range;
 
 use ansi::{Mark, Mode, Seq, Sgr, seq};
+use text::Escape;
+
 use layout::{Pos, cursor_pos, layout, offset_at, row_start, rows};
 
 pub use ansi::Color;
@@ -478,7 +480,7 @@ impl RowPaint {
     }
 }
 
-/// FNV-1a, for "did anything but the cursor change".
+/// FNV-1a over words, for "did anything but the cursor change".
 #[derive(Debug)]
 struct Fnv(u64);
 
@@ -487,8 +489,58 @@ impl Hasher for Fnv {
         self.0
     }
     fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.0 = (self.0 ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+        // (The turn brings the high bits, where a product mixes best, down.)
+        let mut mix = |w: u64| {
+            self.0 = (self.0 ^ w).wrapping_mul(0x0100_0000_01b3).rotate_left(23);
+        };
+        let (words, rest) = bytes.as_chunks::<8>();
+        for &w in words {
+            mix(u64::from_ne_bytes(w));
+        }
+        for &b in rest {
+            mix(u64::from(b));
+        }
+    }
+}
+
+/// Buffer bytes kept for the next frame: more than one needs, less than a
+/// flood of output or a huge paste leaves behind.
+const KEEP: usize = 16 << 10;
+
+/// The last rows of the unfinished line.
+#[derive(Clone, Copy, Debug, Default)]
+struct Tail {
+    /// How many are shown.
+    rows: usize,
+    /// How many there are.
+    all: usize,
+    /// Where in the line they start.
+    from: usize,
+    /// The column behind the line (0: its last row is full).
+    col: usize,
+    /// Where in [`Painter::body`] it ends.
+    end: usize,
+}
+
+impl Tail {
+    /// Sanitize `text` into `s`; its last rows that fit in `room` at width
+    /// `w`.
+    fn of(text: &str, s: &mut String, w: usize, room: usize) -> Self {
+        uni::visible(text, s);
+        let end = layout(Pos::ORIGIN, s, w);
+        // The line break after a row filled to the margin is not one more row.
+        let all = end.row + usize::from(end.col > 0);
+        let from = if all <= room {
+            0
+        } else {
+            row_start(Pos::ORIGIN, s, w, all - room).0
+        };
+        Self {
+            rows: all.min(room),
+            all,
+            from,
+            col: end.col,
+            end: 0,
         }
     }
 }
@@ -517,7 +569,6 @@ pub struct Painter {
     cursor: Pos,
     /// First visible input screen row.
     wtop: usize,
-    shown: Option<(usize, usize)>,
     last: Shown,
     fp: u64,
     force: bool,
@@ -532,6 +583,8 @@ pub struct Painter {
     rp: RowPaint,
     /// The unfinished line, sanitized.
     live: String,
+    /// What of it is on screen.
+    tail: Tail,
     goal: Option<(usize, usize)>,
     /// OSC 133 C sent, D not yet.
     running: bool,
@@ -562,7 +615,6 @@ impl Painter {
             dim: Dim { w: 80, h: 24 },
             cursor: Pos::ORIGIN,
             wtop: 0,
-            shown: None,
             last: Shown::default(),
             fp: 0,
             force: true,
@@ -573,6 +625,7 @@ impl Painter {
             toks: Vec::new(),
             rp: RowPaint::default(),
             live: String::new(),
+            tail: Tail::default(),
             goal: None,
             running: false,
             above: Vec::new(),
@@ -584,12 +637,6 @@ impl Painter {
     /// Input rows at most (default [`DEFAULT_MAX_ROWS`], at least 1).
     pub fn set_max_rows(&mut self, n: usize) {
         self.max_rows = n.max(1);
-        self.force = true;
-    }
-
-    /// Change capabilities (takes effect at the next full frame).
-    pub fn set_caps(&mut self, caps: Caps) {
-        self.caps = caps;
         self.force = true;
     }
 
@@ -627,7 +674,6 @@ impl Painter {
     pub fn invalidate(&mut self) {
         self.force = true;
         self.rows.clear();
-        self.cache_w = 0;
     }
 
     /// The previous command ended: OSC 133 `D` (with `status` if given)
@@ -679,20 +725,16 @@ impl Painter {
     /// Queue a line for the transcript: the next frame prints it above the
     /// region.
     pub fn print_above(&mut self, line: &[Span<'_>]) {
+        let mut above = std::mem::take(&mut self.above);
+        let mut scratch = std::mem::take(&mut self.rp.scratch);
         for span in line {
-            let styled = self.caps.color && span.style != Style::PLAIN;
-            if styled {
-                sgr(&mut self.above, span.style);
-            }
-            let scratch = &mut self.rp.scratch;
             scratch.clear();
-            uni::visible(span.text, scratch);
-            self.above.extend_from_slice(scratch.as_bytes());
-            if styled {
-                self.above.extend_from_slice(RESET);
-            }
+            uni::visible(span.text, &mut scratch);
+            self.styled(&mut above, span.style, &scratch);
         }
-        self.above.extend_from_slice(b"\r\n");
+        above.extend_from_slice(b"\r\n");
+        self.above = above;
+        self.rp.scratch = scratch;
     }
 
     /// Vertical motion by `n` screen rows (negative: up), following soft wrap,
@@ -700,14 +742,7 @@ impl Painter {
     /// (a token edge, never inside one), or `None` on the first / last row.
     pub fn vertical(&mut self, view: &View<'_>, size: Size, n: isize) -> Option<usize> {
         let d = Dim::of(size);
-        if d.w != self.cache_w {
-            self.rows.clear();
-            self.cache_w = d.w;
-        }
-        self.sync_prompt(view.prompt);
-        self.validate(view);
-        let cursor = self.clamp_cursor(view);
-        let (crow, cpos) = self.measure(view, cursor, d.w);
+        let (cursor, crow, cpos) = self.prepare(view, d.w);
         let col = match self.goal {
             Some((at, col)) if at == cursor => col,
             _ => cpos.col,
@@ -775,9 +810,6 @@ impl Painter {
             assert!(input.contains(&self.body_end), "body ends on an input row");
             assert!(input.contains(&self.cursor.row), "cursor on an input row");
         }
-        if let Some((t, e)) = self.shown {
-            assert!(t <= e && e - t <= self.max_rows, "window {t}..{e}");
-        }
         assert!(self.gutter.is_ascii(), "gutter is ASCII");
     }
 
@@ -787,7 +819,6 @@ impl Painter {
         self.region = false;
         self.fresh = false;
         self.cursor = Pos::ORIGIN;
-        self.shown = None;
         self.force = true;
     }
 
@@ -806,8 +837,6 @@ impl Painter {
     }
 
     fn flush_above(&mut self, out: &mut Vec<u8>) {
-        /// More than a frame needs: a flood of output, not kept around.
-        const KEEP: usize = 16 << 10;
         out.append(&mut self.above);
         self.above.shrink_to(KEEP);
     }
@@ -887,6 +916,20 @@ impl Painter {
         a..b.max(a)
     }
 
+    /// Lay out `view` at width `w`: the cursor, its buffer row and its
+    /// position within that row.
+    fn prepare(&mut self, view: &View<'_>, w: usize) -> (usize, usize, Pos) {
+        if w != self.cache_w {
+            self.rows.clear();
+            self.cache_w = w;
+        }
+        self.sync_prompt(view.prompt);
+        self.validate(view);
+        let cursor = self.clamp_cursor(view);
+        let (row, pos) = self.measure(view, cursor, w);
+        (cursor, row, pos)
+    }
+
     /// Bring the layout cache up to date; returns the cursor's buffer row and
     /// its position within that row.
     fn measure(&mut self, view: &View<'_>, cursor: usize, w: usize) -> (usize, Pos) {
@@ -941,7 +984,7 @@ impl Painter {
         if let Some(m) = &view.menu {
             (m, cursor).hash(&mut h);
         }
-        (view.footer, view.live).hash(&mut h);
+        (view.footer, view.live.style).hash(&mut h);
         (self.max_rows, self.caps).hash(&mut h);
         h.finish()
     }
@@ -962,7 +1005,6 @@ impl Painter {
             col: self.cursor.col.min(d.w - 1),
         };
         self.dim = d;
-        self.shown = None;
         self.force = true;
     }
 
@@ -1014,14 +1056,7 @@ impl Painter {
             self.resize_to(d);
         }
         self.dim = d;
-        if d.w != self.cache_w {
-            self.rows.clear();
-            self.cache_w = d.w;
-        }
-        self.sync_prompt(view.prompt);
-        self.validate(view);
-        let cursor = self.clamp_cursor(view);
-        let (crow, cpos) = self.measure(view, cursor, d.w);
+        let (cursor, crow, cpos) = self.prepare(view, d.w);
         let items = if finish {
             0
         } else {
@@ -1044,11 +1079,13 @@ impl Painter {
             wend = (cur + 1).clamp(wtop + 1, wend);
         }
         let room = d.h - (wend - wtop).min(d.h) - menu_rows - footer_rows;
-        let (live_rows, live_from) = if finish {
-            (0, 0)
+        let was = std::mem::take(&mut self.live);
+        let tail = if finish {
+            Tail::default()
         } else {
-            live_tail(view.live.text, &mut self.live, d.w, room.min(d.h / 2))
+            Tail::of(view.live.text, &mut self.live, d.w, room.min(d.h / 2))
         };
+        let live_rows = tail.rows;
         let target = Pos {
             row: live_rows + cur - wtop,
             col: cpos.col,
@@ -1059,11 +1096,14 @@ impl Painter {
             && !self.force
             && self.above.is_empty()
             && fp == self.fp
-            && self.shown == Some((wtop, wend))
+            && (wtop, wend - wtop) == (self.wtop, self.last.input)
+            && self.extend_live(&was, tail, view.live.style, out)
         {
-            move_rows(out, self.cursor.row, target.row);
-            Seq::Column(target.col + 1).write(out);
-            self.cursor = target;
+            if target != self.cursor {
+                move_rows(out, self.cursor.row, target.row);
+                Seq::Column(target.col + 1).write(out);
+                self.cursor = target;
+            }
             return;
         }
 
@@ -1072,8 +1112,9 @@ impl Painter {
         self.flush_above(out);
         let mut body = std::mem::take(&mut self.body);
         body.clear();
+        self.tail = tail;
         if live_rows > 0 {
-            self.paint_live(&mut body, view.live.style, live_from);
+            self.tail.end = self.paint_live(&mut body, view.live.style, tail.from);
         }
         let end = live_rows + self.body(view, cursor, &mut body, (wtop, wend, all), finish);
         if menu_rows > 0
@@ -1098,7 +1139,6 @@ impl Painter {
         self.cursor = target;
         self.body_end = end;
         self.wtop = wtop;
-        self.shown = Some((wtop, wend));
         self.fp = fp;
         self.force = false;
         self.last = Shown {
@@ -1107,6 +1147,40 @@ impl Painter {
             menu: menu_rows,
             footer: footer_rows,
         };
+    }
+
+    /// Bring the unfinished line on screen, `was`, up to date by writing
+    /// only what it grew by, and leave the cursor behind that. `false`: it
+    /// takes a frame (and nothing was written).
+    fn extend_live(&mut self, was: &str, new: Tail, style: Style, out: &mut Vec<u8>) -> bool {
+        let old = self.tail;
+        let Some(more) = self.live.strip_prefix(was) else {
+            return false;
+        };
+        if more.is_empty() {
+            return new.rows == old.rows;
+        }
+        // Behind a full row the terminal's cursor has nowhere to be; and a
+        // cluster that goes on has to be written whole.
+        if old.rows == 0
+            || old.col == 0
+            || (new.rows, new.all, new.from) != (old.rows, old.all, old.from)
+            || !uni::is_boundary(&self.live, was.len())
+        {
+            return false;
+        }
+        move_rows(out, self.cursor.row, old.rows - 1);
+        Seq::Column(old.col + 1).write(out);
+        self.styled(out, style, more);
+        self.body.splice(old.end..old.end, more.bytes());
+        self.tail = Tail {
+            end: old.end + more.len(),
+            ..new
+        };
+        self.cursor.row = old.rows - 1;
+        // (Where in that row does not matter: the caller goes elsewhere.)
+        self.cursor.col = usize::MAX;
+        true
     }
 
     /// Go below the final frame; what follows is the command's output.
@@ -1122,6 +1196,9 @@ impl Painter {
         self.goal = None;
         self.rows.clear();
         self.last = Shown::default();
+        // (The whole input may have been long.)
+        self.body.shrink_to(KEEP);
+        self.rp.s.shrink_to(KEEP);
     }
 
     /// The input rows `wtop..wend` of `all`; returns the terminal row after them.
@@ -1367,18 +1444,27 @@ impl Painter {
         self.rp.scratch = scratch;
     }
 
-    /// The unfinished line from `from` on, and the end of its last row.
-    fn paint_live(&self, f: &mut Vec<u8>, style: Style, from: usize) {
+    /// `text` in `style`, as far as there are colors. Returns where in `f`
+    /// it ends.
+    fn styled(&self, f: &mut Vec<u8>, style: Style, text: &str) -> usize {
         let styled = self.caps.color && style != Style::PLAIN;
         if styled {
             sgr(f, style);
         }
-        f.extend_from_slice(&self.live.as_bytes()[from..]);
-        f.extend_from_slice(if styled {
-            seq![Seq::Style(&[Sgr::Reset]), Seq::NewLine]
-        } else {
-            seq![Seq::NewLine]
-        });
+        f.extend_from_slice(text.as_bytes());
+        let end = f.len();
+        if styled {
+            f.extend_from_slice(RESET);
+        }
+        end
+    }
+
+    /// The unfinished line from `from` on, and the end of its last row.
+    /// Returns where in `f` the line ends.
+    fn paint_live(&self, f: &mut Vec<u8>, style: Style, from: usize) -> usize {
+        let end = self.styled(f, style, &self.live[from..]);
+        f.extend_from_slice(b"\r\n");
+        end
     }
 
     /// The footer, cut to stay short of the last column.
@@ -1395,35 +1481,11 @@ impl Painter {
             if cut == 0 {
                 continue;
             }
-            room -= uni::grapheme_indices(&scratch[..cut])
-                .map(|(_, g)| uni::grapheme_cols(g))
-                .sum::<usize>();
-            let styled = self.caps.color && span.style != Style::PLAIN;
-            if styled {
-                sgr(f, span.style);
-            }
-            f.extend_from_slice(&scratch.as_bytes()[..cut]);
-            if styled {
-                f.extend_from_slice(RESET);
-            }
+            room -= uni::cols(&scratch[..cut]);
+            self.styled(f, span.style, &scratch[..cut]);
         }
         self.rp.scratch = scratch;
     }
-}
-
-/// Sanitize `text` into `s`: how many of its last rows fit in `room` at
-/// width `w`, and where in `s` they start.
-fn live_tail(text: &str, s: &mut String, w: usize, room: usize) -> (usize, usize) {
-    s.clear();
-    uni::visible(text, s);
-    let end = layout(Pos::ORIGIN, s, w);
-    // The line break after a row filled to the margin is not one more row.
-    let all = end.row + usize::from(end.col > 0);
-    if all <= room {
-        return (all, 0);
-    }
-    let from = row_start(Pos::ORIGIN, s, w, all - room).0;
-    (room, from)
 }
 
 /// Byte offset of `text` row `i` (`text.len()` past the end).
@@ -1445,72 +1507,23 @@ fn row_range(text: &str, i: usize) -> Range<usize> {
 /// Split a prompt into what to write (SGR and OSC kept, other escapes
 /// dropped, text sanitized) and its visible text.
 fn split_prompt(prompt: &str, out: &mut String, plain: &mut String) {
-    let b = prompt.as_bytes();
-    let mut i = 0;
-    let mut text_from = 0;
-    let flush = |from: usize, to: usize, out: &mut String, plain: &mut String| {
-        if from < to {
-            let p0 = plain.len();
-            uni::visible(&prompt[from..to], plain);
-            out.push_str(&plain[p0..]);
+    let mut rest = prompt;
+    loop {
+        let (text, escape) = rest.split_at(rest.find('\x1b').unwrap_or(rest.len()));
+        let p0 = plain.len();
+        uni::visible(text, plain);
+        out.push_str(&plain[p0..]);
+        if escape.is_empty() {
+            break;
         }
-    };
-    while i < b.len() {
-        if b[i] != 0x1b {
-            i += 1;
-            continue;
+        // Escapes are ASCII, so `end` is a char boundary unless a sequence
+        // swallowed part of a multi-byte char: then drop that too.
+        let (end, kind) = uni::escape(escape.as_bytes());
+        if kind != Escape::Other && escape.is_char_boundary(end) {
+            out.push_str(&escape[..end]);
         }
-        flush(text_from, i, out, plain);
-        let start = i;
-        i += 1;
-        let keep = match b.get(i) {
-            Some(b'[') => {
-                i += 1;
-                while i < b.len() && !(0x40..=0x7e).contains(&b[i]) {
-                    i += 1;
-                }
-                let m = b.get(i) == Some(&b'm');
-                i = (i + 1).min(b.len());
-                m
-            }
-            Some(b']') => {
-                i += 1;
-                let mut closed = false;
-                while i < b.len() {
-                    if b[i] == 0x07 {
-                        i += 1;
-                        closed = true;
-                        break;
-                    }
-                    if b[i] == 0x1b && b.get(i + 1) == Some(&b'\\') {
-                        i += 2;
-                        closed = true;
-                        break;
-                    }
-                    i += 1;
-                }
-                closed
-            }
-            Some(_) => {
-                while i < b.len() && (0x20..=0x2f).contains(&b[i]) {
-                    i += 1;
-                }
-                i = (i + 1).min(b.len());
-                false
-            }
-            None => false,
-        };
-        // Escapes are ASCII, so `start..i` is on char boundaries unless a
-        // sequence swallowed part of a multi-byte char: then drop it.
-        if keep && prompt.is_char_boundary(i) {
-            out.push_str(&prompt[start..i]);
-        }
-        while i < b.len() && !prompt.is_char_boundary(i) {
-            i += 1;
-        }
-        text_from = i;
+        rest = &escape[escape.ceil_char_boundary(end)..];
     }
-    flush(text_from, b.len(), out, plain);
 }
 
 /// Bytes of `s` (sanitized) that fit `room` columns, whole clusters.
@@ -1609,9 +1622,7 @@ fn push_tail(
     restore: &[u8],
     scratch: &mut String,
 ) -> usize {
-    let cols: usize = uni::grapheme_indices(text)
-        .map(|(_, g)| uni::grapheme_cols(g))
-        .sum();
+    let cols = uni::cols(text);
     if cols <= room {
         return push_marked(f, text, marks, room, s, restore, scratch);
     }
