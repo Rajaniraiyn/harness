@@ -71,17 +71,9 @@ impl Lease {
 
     /// Apply `op`; returns the state it was applied in. Async-signal-safe.
     pub(crate) fn apply(&self, op: Op) -> Option<u8> {
-        let mut seen = self.0.load(Ordering::Acquire);
-        loop {
-            let next = step(seen, op)?;
-            match self
-                .0
-                .compare_exchange_weak(seen, next, Ordering::AcqRel, Ordering::Acquire)
-            {
-                Ok(_) => return Some(seen),
-                Err(now) => seen = now,
-            }
-        }
+        self.0
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |seen| step(seen, op))
+            .ok()
     }
 
     /// Release once no restore on another thread still reads the slots (a

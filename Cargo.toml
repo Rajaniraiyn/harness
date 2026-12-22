@@ -61,7 +61,7 @@ struct_field_names = "allow"
 libc = { version = "0.2", default-features = false }
 errno = { version = "0.3", default-features = false }
 rustix = { version = "1", default-features = false, features = ["std"] }
-windows-sys = { version = "0.61", default-features = false }
+windows-sys = { version = "0.101", default-features = false }
 objc2 = { version = "0.6", default-features = false, features = ["std"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std"] }
 block2 = { version = "0.6", default-features = false, features = ["std"] }

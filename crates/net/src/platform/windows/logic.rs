@@ -317,19 +317,11 @@ pub(super) struct GateState(AtomicU32);
 impl GateState {
     /// Start a call; `false` once closing has started (no call then).
     pub(super) fn enter(&self) -> bool {
-        let mut s = self.0.load(Ordering::Relaxed);
-        loop {
-            if s & CLOSING != 0 {
-                return false;
-            }
-            match self
-                .0
-                .compare_exchange_weak(s, s + 1, Ordering::Acquire, Ordering::Relaxed)
-            {
-                Ok(_) => return true,
-                Err(now) => s = now,
-            }
-        }
+        self.0
+            .try_update(Ordering::Acquire, Ordering::Relaxed, |s| {
+                (s & CLOSING == 0).then_some(s + 1)
+            })
+            .is_ok()
     }
 
     /// End a call; `true`: a close was requested meanwhile and this was

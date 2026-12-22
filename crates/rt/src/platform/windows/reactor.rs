@@ -274,21 +274,11 @@ impl Drainers {
 
     fn update(&self, f: impl FnMut((u64, u64, u64)) -> Option<(u64, u64, u64)>) -> bool {
         let mut f = f;
-        let mut cur = self.state.load(Ordering::Acquire);
-        loop {
-            let Some((t, w, r)) = f(unpack(cur)) else {
-                return false;
-            };
-            match self.state.compare_exchange_weak(
-                cur,
-                pack(t, w, r),
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return true,
-                Err(actual) => cur = actual,
-            }
-        }
+        self.state
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                f(unpack(cur)).map(|(t, w, r)| pack(t, w, r))
+            })
+            .is_ok()
     }
 
     /// Start one more drainer if the CPU count allows.

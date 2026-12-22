@@ -92,17 +92,16 @@ impl fmt::Display for IndexError {
 impl core::error::Error for IndexError {}
 
 fn be16(d: &[u8], at: usize) -> Option<u16> {
-    let b = d.get(at..at.checked_add(2)?)?;
-    Some(u16::from_be_bytes([b[0], b[1]]))
+    d.get(at..)?.first_chunk().copied().map(u16::from_be_bytes)
 }
 
 fn be32(d: &[u8], at: usize) -> Option<u32> {
-    let b = d.get(at..at.checked_add(4)?)?;
-    Some(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+    d.get(at..)?.first_chunk().copied().map(u32::from_be_bytes)
 }
 
 fn nul(d: &[u8]) -> Option<usize> {
-    d.iter().position(|&b| b == 0)
+    let name = core::ffi::CStr::from_bytes_until_nul(d).ok()?;
+    Some(name.count_bytes())
 }
 
 /// v4 path-strip count: git's offset varint (each continuation adds one

@@ -28,13 +28,17 @@ run = "cargo run --"
 
 [tasks.build]
 description = "Release binary: target/release/harness"
-run = "scripts/q cargo build --release"
+run = '''
+# Packed relative relocations: about 20 KB less (see build-min).
+case "$(uname -s)" in Linux) export RUSTFLAGS="$RUSTFLAGS -Clink-arg=-Wl,-z,pack-relative-relocs" ;; esac
+scripts/q cargo build --release
+'''
 
 [tasks.build-min]
 description = "Smallest release binary (nightly): std rebuilt without its backtrace symbolizer, no unwind tables, no panic locations (panic messages stay)."
 # The outliner shares repeated instruction runs: 9 KB less, 3 µs more CPU per key.
-# The inline threshold (5, what opt-level "z" uses, for all of it): 25 KB less, no
-# measurable CPU.
+# The inline threshold (5, what opt-level "z" uses, for all of it): 25 KB less,
+# about a tenth more instructions per key.
 env = { RUSTFLAGS = "-Zlocation-detail=none -Cforce-unwind-tables=no -Cllvm-args=-enable-machine-outliner=always -Cllvm-args=-inline-threshold=5" }
 run = '''
 host="$(rustc +nightly -vV | sed -n 's/^host: //p')"
