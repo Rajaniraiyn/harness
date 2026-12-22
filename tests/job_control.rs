@@ -29,6 +29,11 @@ const RUN: &str = r#"sh -c 'echo "PID=$$;"; exec "$HARNESS" --no-history'"#;
 /// Report the terminal's modes and the status in `$s`.
 const REPORT: &str = r#"stty -a; echo "EXIT=$s;""#;
 
+/// The binary under test; `HARNESS_BIN` names another build of it.
+fn binary() -> std::ffi::OsString {
+    std::env::var_os("HARNESS_BIN").unwrap_or_else(|| env!("CARGO_BIN_EXE_harness").into())
+}
+
 /// In the new process: lead a session on the pty at stdin.
 fn prepare() -> std::io::Result<()> {
     // A caller's `&` leaves these ignored, and the binary would respect it.
@@ -78,7 +83,7 @@ impl Shell {
         let mut cmd = Command::new("sh");
         cmd.arg("-c")
             .arg(format!("set -m; {script}"))
-            .env("HARNESS", env!("CARGO_BIN_EXE_harness"))
+            .env("HARNESS", binary())
             .env("TERM", "xterm-256color")
             .env("LC_ALL", "C")
             .stdin(stdio())

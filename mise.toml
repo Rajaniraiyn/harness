@@ -29,7 +29,8 @@ run = "scripts/q cargo build --release"
 
 [tasks.build-min]
 description = "Smallest release binary (nightly): std rebuilt without its backtrace symbolizer, no unwind tables, no panic locations (panic messages stay)."
-env = { RUSTFLAGS = "-Zlocation-detail=none -Cforce-unwind-tables=no" }
+# The outliner shares repeated instruction runs: 9 KB less, 3 µs more CPU per key.
+env = { RUSTFLAGS = "-Zlocation-detail=none -Cforce-unwind-tables=no -Cllvm-args=-enable-machine-outliner=always" }
 run = '''
 host="$(rustc +nightly -vV | sed -n 's/^host: //p')"
 # Packed relative relocations (glibc 2.36+, 2022): about 10 KB less.

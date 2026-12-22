@@ -340,7 +340,7 @@ impl Editor {
     }
 
     /// Apply `action`; vertical motion asks `rows` (the painter's layout).
-    pub fn apply_with(&mut self, action: Action, rows: &mut impl Rows) -> Outcome {
+    pub fn apply_with(&mut self, action: Action, rows: &mut dyn Rows) -> Outcome {
         if !matches!(action, Action::Insert(c) if seg::is_word(c)) {
             self.undo.seal();
         }
@@ -362,7 +362,7 @@ impl Editor {
         }
     }
 
-    fn search_action(&mut self, action: Action, rows: &mut impl Rows, last: Last) -> Outcome {
+    fn search_action(&mut self, action: Action, rows: &mut dyn Rows, last: Last) -> Outcome {
         let Some(s) = &mut self.search else {
             return self.act(action, rows, last);
         };
@@ -412,7 +412,7 @@ impl Editor {
         }
     }
 
-    fn act(&mut self, action: Action, rows: &mut impl Rows, last: Last) -> Outcome {
+    fn act(&mut self, action: Action, rows: &mut dyn Rows, last: Last) -> Outcome {
         if action.uses_menu() && self.menu.is_open() {
             return self.menu_action(&action);
         }

@@ -80,6 +80,6 @@ deadlock detection or time limit; a step limit in `rt::sim` would catch it.
 ## Cross-crate gaps
 
 * `os::Env` has no `no_color`; `Config` has no room for it either.
-* Largest code left in `build-min` (468 KB): std ≈ 45–50 KB, the inlined app
+* Largest code left in `build-min` (459 KB): std ≈ 45–50 KB, the inlined app
   in `harness::main` ≈ 30 KB, net's Alt-Svc cache ≈ 17 KB, `Painter::paint`
   ≈ 14 KB, the mention index loader ≈ 12 KB.
