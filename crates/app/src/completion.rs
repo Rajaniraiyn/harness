@@ -64,7 +64,7 @@ impl Completion {
 
 /// Every event of `body` fed in pieces cut at `cuts` (offsets, any order,
 /// clamped): the shape the property tests compare across splits.
-#[cfg(test)]
+#[cfg(any(test, kani))]
 pub(crate) fn events_split(body: &[u8], cuts: &[usize]) -> Vec<Result<Event, String>> {
     let mut at: Vec<usize> = cuts.iter().map(|&c| c.min(body.len())).collect();
     at.sort_unstable();

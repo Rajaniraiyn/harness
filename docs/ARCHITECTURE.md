@@ -54,7 +54,7 @@ Every property is written once and run at whichever layer you ask for.
 | L3 simulation | whole app under seeds: virtual time, faults, reordering | `mise run dst [--seeds N] [--seed S]` | minutes |
 | L4 bounded proof | the same harnesses under Kani (all inputs up to a bound) | `mise run prove [harness]` | minutes |
 | L5 UB check | Miri on unsafe-bearing code that has no FFI | `mise run miri` | about 7 min |
-| L6 concurrency | loom / shuttle models of the runtime's primitives | `mise run loom` | minutes |
+| L6 concurrency | loom models of the runtime's primitives and net's body exchange | `mise run loom` | minutes |
 
 `mise run verify` runs L0–L1 plus a short budget of L3/L4; CI-depth runs set
 budgets via environment. A failing seed or fuzz input is saved under

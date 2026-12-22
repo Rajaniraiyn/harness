@@ -67,7 +67,7 @@ impl Stream {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, kani))]
 pub(crate) fn line_text(l: &Line) -> String {
     l.spans.iter().map(|s| s.text.as_str()).collect()
 }

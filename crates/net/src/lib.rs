@@ -48,13 +48,14 @@ mod waiters;
 #[cfg(feature = "ws")]
 mod ws;
 
-#[cfg(all(any(test, kani), not(feature = "ws")))]
-compile_error!("net's tests and proofs need its default features");
+#[cfg(all(test, not(feature = "ws")))]
+compile_error!("net's tests need its default features");
 
-#[cfg(any(test, kani))]
+// Not when another crate's proofs build this one without WebSockets.
+#[cfg(any(all(test, not(loom)), all(kani, feature = "ws")))]
 mod verify;
 
-#[cfg(all(test, not(kani)))]
+#[cfg(all(test, not(any(kani, loom))))]
 mod dst;
 
 pub use codec::{Decode, Encode, Text};

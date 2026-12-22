@@ -18,7 +18,8 @@ use rustix::process::{Pid, Resource, Rlimit, Signal};
 use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
 use rustix::termios::{Winsize, tcsetwinsize};
 
-const LIMIT: Duration = Duration::from_secs(10);
+/// Generous: starting `stty` can take seconds on a machine that swaps.
+const LIMIT: Duration = Duration::from_secs(30);
 /// Bracketed paste on: raw mode is set by then.
 const RAW: &str = "\x1b[?2004h";
 /// The last of the restore bytes.

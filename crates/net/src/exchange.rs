@@ -7,8 +7,8 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, PoisonError};
 use std::task::{Context, Poll, Wake, Waker};
 
 use crate::http::{HeaderMap, Method, StatusCode, Version};
@@ -19,6 +19,12 @@ use rt::sync::AtomicWaker;
 
 use crate::error::{NetError, TimeoutPhase};
 use crate::rtx;
+
+// What the loom models at the end swap out.
+#[cfg(loom)]
+use loom::sync::{Mutex, MutexGuard, atomic::AtomicUsize};
+#[cfg(not(loom))]
+use std::sync::{Mutex, MutexGuard, atomic::AtomicUsize};
 
 /// Small pushes are coalesced into one buffer up to this size; larger ones
 /// are queued as they are (zero-copy when owned).
@@ -289,7 +295,7 @@ impl Wake for Shared {
 
 impl Shared {
     fn lock(&self) -> MutexGuard<'_, State> {
-        crate::util::lock(&self.state)
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Deliver a level; re-check so the final call is current.
@@ -745,7 +751,7 @@ impl Drop for BodyStream {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(loom)))]
 pub(crate) mod tests {
     use super::*;
     use std::sync::atomic::AtomicBool;
@@ -1120,5 +1126,122 @@ pub(crate) mod tests {
         fn ss<T: Send + Sync + Unpin>() {}
         ss::<BodyStream>();
         ss::<ChunkSender>();
+    }
+}
+
+/// Every interleaving of a backend thread and the consumer
+/// (`mise run loom`).
+#[cfg(all(test, loom))]
+mod loom_tests {
+    use loom::future::block_on;
+    use loom::sync::atomic::{AtomicBool, AtomicUsize};
+    use loom::thread;
+
+    use super::*;
+
+    /// Records the level last delivered and how often it was cancelled.
+    #[derive(Default)]
+    struct Backend {
+        paused: AtomicBool,
+        cancels: AtomicUsize,
+    }
+
+    impl BodyControl for Backend {
+        fn set_paused(&self, paused: bool) {
+            self.paused.store(paused, Ordering::Release);
+        }
+
+        fn cancel(&self) {
+            self.cancels.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    fn head() -> Head {
+        Head::with_status(StatusCode::OK, HeaderMap::new(), None)
+    }
+
+    /// The consumer gets every byte, in order, then the end: no wake is lost.
+    #[test]
+    fn loom_every_byte_arrives() {
+        // All interleavings pass too, in 50 s.
+        let mut model = loom::model::Builder::new();
+        model.preemption_bound = Some(3);
+        model.check(|| {
+            let (tx, mut rx) = BodyStream::channel(&Method::GET);
+            let backend = thread::spawn(move || {
+                tx.push(&b"ab"[..]);
+                tx.push(&b"c"[..]);
+                tx.close();
+            });
+            let mut got = Vec::new();
+            while let Some(chunk) = block_on(rx.next_chunk()) {
+                got.extend_from_slice(&chunk.expect("no error"));
+            }
+            assert_eq!(got, b"abc");
+            backend.join().unwrap();
+        });
+    }
+
+    #[test]
+    fn loom_head_wakes_its_waiter() {
+        loom::model(|| {
+            let (tx, mut rx) = BodyStream::channel(&Method::GET);
+            let backend = thread::spawn(move || {
+                tx.respond(head());
+                tx.close();
+            });
+            assert!(block_on(rx.head()).is_ok());
+            assert!(block_on(rx.next_chunk()).is_none());
+            backend.join().unwrap();
+        });
+    }
+
+    /// Pauses and resumes are delivered outside the lock, from two threads;
+    /// the last one delivered is still the current level.
+    #[test]
+    fn loom_last_level_is_current() {
+        let mut model = loom::model::Builder::new();
+        model.preemption_bound = Some(3);
+        model.check(|| {
+            let (tx, mut rx) = BodyStream::with_window(2, &Method::GET);
+            let control = Arc::new(Backend::default());
+            tx.set_control(Arc::clone(&control) as Arc<dyn BodyControl>);
+            let backend = thread::spawn(move || {
+                tx.push(&b"ab"[..]);
+                tx.push(&b"cd"[..]);
+                tx
+            });
+            let first = block_on(rx.next_chunk());
+            assert!(matches!(first, Some(Ok(_))));
+            let tx = backend.join().unwrap();
+            assert_eq!(control.paused.load(Ordering::Acquire), tx.is_paused());
+            rx.check();
+        });
+    }
+
+    /// The consumer leaves while the backend installs its control and ends:
+    /// cancelled once, or not at all if the end came first.
+    #[test]
+    fn loom_cancelled_at_most_once() {
+        loom::model(|| {
+            let (tx, rx) = BodyStream::channel(&Method::GET);
+            let control = Arc::new(Backend::default());
+            let backend = thread::spawn({
+                let control = Arc::clone(&control);
+                move || {
+                    tx.set_control(control);
+                    let ended = tx.push(&b"a"[..]) != Pushed::Closed;
+                    if ended {
+                        tx.close();
+                    }
+                    ended
+                }
+            });
+            drop(rx);
+            let ended = backend.join().unwrap();
+            let cancels = control.cancels.load(Ordering::Acquire);
+            assert!(cancels <= 1);
+            assert!(ended || cancels == 1, "a refused push means cancelled");
+        });
     }
 }

@@ -27,6 +27,48 @@ pub(crate) fn prop_json_total(doc: &[u8]) {
     }
 }
 
+/// An escape never reads past its input, and `\u` agrees with std's UTF-16
+/// decoder: a pair is one character, a lone surrogate is U+FFFD.
+pub(crate) fn prop_escape(s: &[u8]) {
+    let (_, used) = json::escape(s);
+    assert!(used <= s.len());
+}
+
+/// See [`prop_escape`]: two code units, written as `\uXXXX\uXXXX`.
+pub(crate) fn prop_escape_utf16(units: [u16; 2]) {
+    const HEX: &[u8; 16] = b"0123456789aBcDeF";
+    let mut s = *b"u0000\\u0000";
+    for (at, unit) in [1, 7].into_iter().zip(units) {
+        for k in 0..4 {
+            s[at + k] = HEX[usize::from(unit >> (12 - 4 * k)) & 15];
+        }
+    }
+    let first = char::decode_utf16(units).next();
+    let want = first.map_or(char::REPLACEMENT_CHARACTER, |c| {
+        c.unwrap_or(char::REPLACEMENT_CHARACTER)
+    });
+    let used = if want.len_utf16() == 2 { 11 } else { 5 };
+    assert_eq!(json::escape(&s), (want, used));
+}
+
+/// A string ends at its first quote not behind a backslash, and none is
+/// missed or invented.
+pub(crate) fn prop_split_string(s: &[u8]) {
+    let mut escaped = false;
+    let end = s.iter().position(|&b| {
+        let ends = b == b'"' && !escaped;
+        escaped = b == b'\\' && !escaped;
+        ends
+    });
+    match json::split_string(s) {
+        Some((inside, rest)) => {
+            assert_eq!(Some(inside.len()), end);
+            assert_eq!(inside.len() + 1 + rest.len(), s.len());
+        }
+        None => assert_eq!(end, None),
+    }
+}
+
 /// The encoder's string literal reads back exactly, at both known paths.
 pub(crate) fn prop_json_round_trip(s: &str) {
     let mut lit = String::new();
@@ -152,6 +194,25 @@ mod harness {
     }
 
     #[test]
+    fn json_escapes() {
+        bolero::check!()
+            .with_type::<(Vec<u8>, [u16; 2])>()
+            .for_each(|(s, units)| {
+                prop_escape(s);
+                prop_split_string(s);
+                prop_escape_utf16(*units);
+            });
+        for pair in [
+            [0xd83d, 0xde00],
+            [0xd800, 0x41],
+            [0xdc00, 0xd800],
+            [0xdbff, 0xdfff],
+        ] {
+            prop_escape_utf16(pair);
+        }
+    }
+
+    #[test]
     fn json_round_trip() {
         bolero::check!()
             .with_type::<String>()
@@ -203,5 +264,37 @@ mod harness {
             .with_type::<(Vec<String>, u8)>()
             .for_each(|(p, w)| prop_transcript(p, *w));
         prop_transcript(&["abcde ".into(), "  x".into()], 4);
+    }
+}
+
+/// The parts that read bytes. The walk over whole documents (recursion and
+/// allocation, too much for CBMC) is left to `json_total`.
+#[cfg(kani)]
+mod proofs {
+    use super::{prop_escape, prop_escape_utf16, prop_split_string};
+
+    /// Every input of up to 12 bytes: longer than any escape.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn escape_stays_inside() {
+        let s: [u8; 12] = kani::any();
+        let n: usize = kani::any_where(|&n| n <= s.len());
+        prop_escape(&s[..n]);
+    }
+
+    /// Every pair of UTF-16 code units.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn escape_is_utf16() {
+        prop_escape_utf16(kani::any());
+    }
+
+    /// Every input of up to 12 bytes.
+    #[kani::proof]
+    #[kani::unwind(14)]
+    fn strings_end_where_they_should() {
+        let s: [u8; 12] = kani::any();
+        let n: usize = kani::any_where(|&n| n <= s.len());
+        prop_split_string(&s[..n]);
     }
 }

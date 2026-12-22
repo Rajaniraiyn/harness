@@ -34,7 +34,8 @@ windows-sys = { workspace = true, features = [
     "Win32_System_Threading",
 ] }
 
-[target.'cfg(loom)'.dev-dependencies]
+# Only in `--cfg loom` builds, where dependents' models use these primitives.
+[target.'cfg(loom)'.dependencies]
 loom = { workspace = true }
 
 [dev-dependencies]

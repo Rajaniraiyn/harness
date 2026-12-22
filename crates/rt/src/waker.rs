@@ -13,7 +13,7 @@ use std::fmt;
 use std::sync::atomic::Ordering::{AcqRel, Acquire, Release};
 use std::task::Waker;
 
-use crate::loom::{AtomicUsize, UnsafeCell};
+use crate::loom::{AtomicUsize, UnsafeCell, spin_loop};
 
 const WAITING: usize = 0;
 const REGISTERING: usize = 0b01;
@@ -85,7 +85,10 @@ impl AtomicWaker {
             }
             // A wake holds the slot right now: it may have missed this
             // waker, so wake it directly (the task polls again).
-            Err(WAKING) => waker.wake_by_ref(),
+            Err(WAKING) => {
+                spin_loop();
+                waker.wake_by_ref();
+            }
             // Concurrent registration (one registrant is the contract): drop it.
             Err(_) => {}
         }

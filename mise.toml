@@ -96,7 +96,7 @@ description = "L4: bounded proofs with Kani: mise run prove [crate] (all crates 
 usage = 'arg "[crate]" default=""'
 run = '''
 if [ -n "{{usage.crate}}" ]; then scripts/q cargo kani -p {{usage.crate}} --output-format=terse
-else for c in text vt edit paint screen find rt net term; do scripts/q cargo kani -p $c --output-format=terse || exit 1; done; fi
+else for c in text vt edit paint screen find rt net term app; do scripts/q cargo kani -p $c --output-format=terse || exit 1; done; fi
 '''
 
 [tasks.miri]
@@ -109,7 +109,7 @@ run = "scripts/q cargo +nightly miri nextest run -j 12 --no-fail-fast -p text -p
 [tasks.loom]
 description = "L6: exhaustive concurrency models of the runtime's primitives"
 env = { RUSTFLAGS = "--cfg loom" }
-run = "scripts/q cargo test -p rt --profile verify --lib loom"
+run = "scripts/q cargo test -p rt -p net --features net/ws --profile verify --lib loom"
 
 [tasks.verify]
 description = "The everyday gate: lint, L0/L1 tests, a short DST sweep, proofs"

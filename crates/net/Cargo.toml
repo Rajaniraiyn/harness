@@ -76,6 +76,9 @@ windows-sys = { workspace = true, features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+[target.'cfg(loom)'.dependencies]
+loom = { workspace = true, features = ["futures"] }
+
 [dev-dependencies]
 # The oracle for `net::http` and `net::Url` (differential properties).
 http = { workspace = true }

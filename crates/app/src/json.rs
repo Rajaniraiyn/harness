@@ -71,229 +71,212 @@ pub(crate) fn request(model: &str, messages: &[Message]) -> String {
     out
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum Seg {
-    Key(String),
-    Idx(usize),
+/// Where the walk is: only the way to a wanted string matters, all else is
+/// `Other`, so no path is kept.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Place {
+    Root,
+    /// `choices`
+    Choices,
+    /// `choices[0]`
+    First,
+    /// `choices[0].delta` or `.message`
+    Turn,
+    /// `choices[0].delta.content` or `.message.content`
+    Content,
+    /// `error`: wanted itself if it is a string
+    Error,
+    /// `error.message`
+    ErrorMessage,
+    Other,
 }
 
-/// A path pattern element.
-#[derive(Clone, Copy)]
-enum Pat {
-    K(&'static str),
-    I(usize),
-}
+impl Place {
+    fn key(self, key: &[u8]) -> Self {
+        match (self, key) {
+            (Self::Root, b"choices") => Self::Choices,
+            (Self::First, b"delta" | b"message") => Self::Turn,
+            (Self::Turn, b"content") => Self::Content,
+            (Self::Root, b"error") => Self::Error,
+            (Self::Error, b"message") => Self::ErrorMessage,
+            _ => Self::Other,
+        }
+    }
 
-const DELTA: &[Pat] = &[
-    Pat::K("choices"),
-    Pat::I(0),
-    Pat::K("delta"),
-    Pat::K("content"),
-];
-const MESSAGE: &[Pat] = &[
-    Pat::K("choices"),
-    Pat::I(0),
-    Pat::K("message"),
-    Pat::K("content"),
-];
-const ERROR: &[Pat] = &[Pat::K("error"), Pat::K("message")];
-const ERROR_STR: &[Pat] = &[Pat::K("error")];
-
-fn at(path: &[Seg], pat: &[Pat]) -> bool {
-    path.len() == pat.len()
-        && path.iter().zip(pat).all(|(s, p)| match (s, p) {
-            (Seg::Key(k), Pat::K(want)) => k == want,
-            (Seg::Idx(i), Pat::I(want)) => i == want,
-            _ => false,
-        })
+    fn index(self, i: usize) -> Self {
+        if self == Self::Choices && i == 0 {
+            Self::First
+        } else {
+            Self::Other
+        }
+    }
 }
 
 /// The known strings in `doc`.
 pub(crate) fn fields(doc: &[u8]) -> Fields {
     let mut p = Parser {
-        s: doc,
-        i: 0,
-        path: Vec::new(),
+        rest: doc,
         out: Fields::default(),
     };
-    let _ = p.value(0);
+    let _ = p.value(Place::Root, 0);
     p.out
 }
 
 struct Parser<'a> {
-    s: &'a [u8],
-    i: usize,
-    path: Vec<Seg>,
+    rest: &'a [u8],
     out: Fields,
 }
 
-impl Parser<'_> {
-    fn peek(&self) -> Option<u8> {
-        self.s.get(self.i).copied()
-    }
-
-    fn ws(&mut self) {
-        while matches!(self.peek(), Some(b' ' | b'\t' | b'\r' | b'\n')) {
-            self.i += 1;
+impl<'a> Parser<'a> {
+    /// The next byte after white space.
+    fn peek(&mut self) -> Option<u8> {
+        while let [b' ' | b'\t' | b'\r' | b'\n', rest @ ..] = self.rest {
+            self.rest = rest;
         }
+        self.rest.first().copied()
     }
 
-    fn eat(&mut self, b: u8) -> Option<()> {
-        self.ws();
-        (self.peek()? == b).then(|| self.i += 1)
+    /// Take `want` if it is next.
+    fn eat(&mut self, want: u8) -> bool {
+        let next = self.peek() == Some(want);
+        if next {
+            self.rest = &self.rest[1..];
+        }
+        next
     }
 
     /// One value; `None` on malformed input or too deep.
-    fn value(&mut self, depth: usize) -> Option<()> {
+    fn value(&mut self, at: Place, depth: usize) -> Option<()> {
         if depth > MAX_DEPTH {
             return None;
         }
-        self.ws();
         match self.peek()? {
-            b'{' => {
-                self.i += 1;
-                self.ws();
-                if self.peek()? == b'}' {
-                    self.i += 1;
-                    return Some(());
-                }
-                loop {
-                    self.ws();
-                    if self.peek()? != b'"' {
-                        return None;
-                    }
-                    let key = self.string()?;
-                    self.eat(b':')?;
-                    self.path.push(Seg::Key(key));
-                    self.value(depth + 1)?;
-                    self.path.pop();
-                    self.ws();
-                    match self.peek()? {
-                        b',' => self.i += 1,
-                        b'}' => {
-                            self.i += 1;
-                            return Some(());
-                        }
-                        _ => return None,
-                    }
-                }
-            }
-            b'[' => {
-                self.i += 1;
-                self.ws();
-                if self.peek()? == b']' {
-                    self.i += 1;
-                    return Some(());
-                }
-                let mut n = 0;
-                loop {
-                    self.path.push(Seg::Idx(n));
-                    self.value(depth + 1)?;
-                    self.path.pop();
-                    n += 1;
-                    self.ws();
-                    match self.peek()? {
-                        b',' => self.i += 1,
-                        b']' => {
-                            self.i += 1;
-                            return Some(());
-                        }
-                        _ => return None,
-                    }
-                }
-            }
+            b'{' => self.items(b'}', |p, _| {
+                let key = p.string()?;
+                let at = if key.contains(&b'\\') {
+                    at.key(unescape(key).as_bytes())
+                } else {
+                    at.key(key)
+                };
+                p.eat(b':').then_some(())?;
+                p.value(at, depth + 1)
+            }),
+            b'[' => self.items(b']', |p, i| p.value(at.index(i), depth + 1)),
             b'"' => {
-                let s = self.string()?;
-                self.leaf(s);
+                let raw = self.string()?;
+                let slot = match at {
+                    Place::Content => &mut self.out.content,
+                    Place::Error | Place::ErrorMessage => &mut self.out.error,
+                    _ => return Some(()),
+                };
+                slot.get_or_insert_with(|| unescape(raw));
                 Some(())
             }
+            // A number or a word, not looked into.
             _ => {
-                let start = self.i;
-                while self.peek().is_some_and(|b| {
-                    !matches!(b, b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n')
-                }) {
-                    self.i += 1;
-                }
-                (self.i > start).then_some(())
+                let end = self
+                    .rest
+                    .iter()
+                    .position(|b| matches!(b, b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n'))
+                    .unwrap_or(self.rest.len());
+                self.rest = &self.rest[end..];
+                (end > 0).then_some(())
             }
         }
     }
 
-    fn leaf(&mut self, s: String) {
-        let p = &self.path;
-        if self.out.content.is_none() && (at(p, DELTA) || at(p, MESSAGE)) {
-            self.out.content = Some(s);
-        } else if self.out.error.is_none() && (at(p, ERROR) || at(p, ERROR_STR)) {
-            self.out.error = Some(s);
+    /// The items of a container, between its opening byte (next) and `close`.
+    fn items(
+        &mut self,
+        close: u8,
+        mut item: impl FnMut(&mut Self, usize) -> Option<()>,
+    ) -> Option<()> {
+        self.rest = &self.rest[1..];
+        if self.eat(close) {
+            return Some(());
         }
-    }
-
-    /// A string literal at `self.i` (which is `"`), unescaped. Invalid
-    /// escapes and lone surrogates become U+FFFD; invalid UTF-8 is repaired.
-    fn string(&mut self) -> Option<String> {
-        self.i += 1;
-        let mut out: Vec<u8> = Vec::new();
-        loop {
-            let b = self.peek()?;
-            self.i += 1;
-            match b {
-                b'"' => break,
-                b'\\' => {
-                    let e = self.peek()?;
-                    self.i += 1;
-                    let c = match e {
-                        b'"' => '"',
-                        b'\\' => '\\',
-                        b'/' => '/',
-                        b'b' => '\u{8}',
-                        b'f' => '\u{c}',
-                        b'n' => '\n',
-                        b'r' => '\r',
-                        b't' => '\t',
-                        b'u' => self.unicode()?,
-                        _ => char::REPLACEMENT_CHARACTER,
-                    };
-                    let mut buf = [0; 4];
-                    out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
-                }
-                b => out.push(b),
+        for i in 0.. {
+            item(self, i)?;
+            if !self.eat(b',') {
+                break;
             }
         }
-        Some(match String::from_utf8(out) {
-            Ok(s) => s,
-            Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
-        })
+        self.eat(close).then_some(())
     }
 
-    fn hex4(&mut self) -> Option<u32> {
-        let digits = self.s.get(self.i..self.i + 4)?;
-        let mut n = 0;
-        for &d in digits {
-            n = n * 16 + char::from(d).to_digit(16)?;
+    /// A string literal, still escaped, without its quotes.
+    fn string(&mut self) -> Option<&'a [u8]> {
+        if !self.eat(b'"') {
+            return None;
         }
-        self.i += 4;
-        Some(n)
+        let (inside, rest) = split_string(self.rest)?;
+        self.rest = rest;
+        Some(inside)
     }
+}
 
-    /// After `\u`: one code point, joining a surrogate pair.
-    fn unicode(&mut self) -> Option<char> {
-        let hi = self.hex4()?;
-        if (0xd800..0xdc00).contains(&hi) {
-            if self.s.get(self.i..self.i + 2) == Some(b"\\u") {
-                let save = self.i;
-                self.i += 2;
-                if let Some(lo) = self.hex4()
-                    && (0xdc00..0xe000).contains(&lo)
-                {
-                    let c = 0x10000 + ((hi - 0xd800) << 10) + (lo - 0xdc00);
-                    return Some(char::from_u32(c).unwrap_or(char::REPLACEMENT_CHARACTER));
-                }
-                self.i = save;
+/// Split after an opening quote: the string's inside, still escaped, and
+/// what follows its closing quote.
+pub(crate) fn split_string(s: &[u8]) -> Option<(&[u8], &[u8])> {
+    let mut i = 0;
+    while *s.get(i)? != b'"' {
+        i += if s[i] == b'\\' { 2 } else { 1 };
+    }
+    Some((&s[..i], &s[i + 1..]))
+}
+
+/// The text of a string literal's inside. Invalid escapes and lone
+/// surrogates become U+FFFD; invalid UTF-8 is repaired.
+fn unescape(mut raw: &[u8]) -> String {
+    let mut out = Vec::with_capacity(raw.len());
+    while let Some((&b, rest)) = raw.split_first() {
+        raw = rest;
+        if b == b'\\' {
+            let (c, used) = escape(raw);
+            raw = &raw[used..];
+            out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
+        } else {
+            out.push(b);
+        }
+    }
+    String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+}
+
+/// The character an escape stands for (`s` starts after the backslash) and
+/// how many bytes of `s` it takes.
+pub(crate) fn escape(s: &[u8]) -> (char, usize) {
+    let Some(&e) = s.first() else {
+        return (char::REPLACEMENT_CHARACTER, 0);
+    };
+    let c = match e {
+        b'"' | b'\\' | b'/' => char::from(e),
+        b'b' => '\u{8}',
+        b'f' => '\u{c}',
+        b'n' => '\n',
+        b'r' => '\r',
+        b't' => '\t',
+        b'u' => {
+            let Some(hi) = hex4(&s[1..]) else {
+                return (char::REPLACEMENT_CHARACTER, 1);
+            };
+            if (0xd800..0xdc00).contains(&hi)
+                && s.get(5..7) == Some(b"\\u")
+                && let Some(lo @ 0xdc00..0xe000) = hex4(&s[7..])
+            {
+                let c = 0x10000 + ((hi - 0xd800) << 10) + (lo - 0xdc00);
+                return (char::from_u32(c).unwrap_or(char::REPLACEMENT_CHARACTER), 11);
             }
-            return Some(char::REPLACEMENT_CHARACTER);
+            return (char::from_u32(hi).unwrap_or(char::REPLACEMENT_CHARACTER), 5);
         }
-        Some(char::from_u32(hi).unwrap_or(char::REPLACEMENT_CHARACTER))
-    }
+        _ => char::REPLACEMENT_CHARACTER,
+    };
+    (c, 1)
+}
+
+fn hex4(s: &[u8]) -> Option<u32> {
+    s.get(..4)?
+        .iter()
+        .try_fold(0, |n, &d| Some(n * 16 + char::from(d).to_digit(16)?))
 }
 
 #[cfg(test)]

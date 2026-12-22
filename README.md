@@ -47,7 +47,7 @@ implementation: [docs/reference/](docs/reference/).
 | `mise run dst [-- --seeds N \| --seed S \| --check-determinism]` | L3 deterministic simulation of the whole app |
 | `mise run prove [crate]` | L4 bounded proofs (Kani) |
 | `mise run miri` | L5 undefined-behaviour check |
-| `mise run loom` | L6 concurrency models of the runtime |
+| `mise run loom` | L6 concurrency models of the runtime and the body exchange |
 | `mise run verify` | the everyday gate: lint + L0/L1 + short DST + proofs |
 | `mise run check-targets` | clippy for Linux, macOS and Windows from any host |
 
