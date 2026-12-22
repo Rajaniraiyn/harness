@@ -59,7 +59,7 @@ reference: input-and-repl.md §3.5–3.6, §5, §7.4.
   current size (app: 15 of 2000 seeds stale vs 461 for `mini`).
 * Esc (menu closed, no search) or Ctrl+C during a reply cancels it
   (status 130 in OSC 133 `D`); errors give `D;1`.
-* Width 0 (unknown size) disables our own wrapping of streamed lines.
+* An unknown terminal size (`0×0`) is laid out as 80×24 (`os::Size::or_fallback`).
 * `paint::Caps::for_env(term, None)`: `os::Env` carries no `NO_COLOR`
   (cross-crate gap; see below).
 * History: loaded before the first frame, saved after each non-empty submit

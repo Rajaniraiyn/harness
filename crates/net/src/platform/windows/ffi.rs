@@ -150,6 +150,7 @@ pub(super) fn pending(ok: i32) -> Result<(), u32> {
 ///
 /// # Safety
 /// `info` is null or the `WINHTTP_ASYNC_RESULT` `WinHTTP` passed with the status.
+#[cfg(feature = "ws")]
 pub(super) unsafe fn async_error(info: *const c_void) -> NetError {
     // SAFETY: caller contract.
     match unsafe { async_result(info) } {
@@ -397,6 +398,7 @@ pub(super) fn set_option<T: Copy>(h: Hinternet, option: u32, value: &T) -> Resul
 }
 
 /// `WinHttpSetOption` with no buffer (flag-like options).
+#[cfg(feature = "ws")]
 pub(super) fn set_flag_option(h: Hinternet, option: u32) -> Result<(), NetError> {
     // SAFETY: valid handle; this option takes no buffer.
     if unsafe { wh::WinHttpSetOption(h, option, ptr::null(), 0) } == FALSE {

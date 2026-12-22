@@ -70,7 +70,8 @@ What sits at which layer:
 | `find` | index parser never reads out of bounds; score monotone in matches | ✓ | | `.git/index` is untrusted input |
 | `sse` / frames | output independent of chunk boundaries | ✓ | ✓ | |
 | `altsvc` | parse/serialize round-trip, merge commutative | ✓ | ✓ | |
-| `rt` | — | | loom/shuttle | the one place with real concurrency |
+| `rt` | task state word; lane consumer counts (inductive: any number of consumers); alarm window and leeway; batch share | | loom, exhaustive lane model | the one place with real concurrency |
+| `net` types | status codes, URL authority, id table | ✓ | | `http` crate as oracle |
 | `net` backends | — | | sim via the same `Http` trait | FFI: reviewed, smoke-tested on each OS |
 
 ## 3. Determinism contract
@@ -91,5 +92,8 @@ What sits at which layer:
 * Dev builds: many small crates, `opt-level = 0` for ours and 3 for deps,
   `mold` on Linux, `cargo check` across every OS target from any host.
 * Release: size by default, speed where bytes flow or keys repaint, measured.
-  Size and startup are tracked by `mise run size`.
+  Size and startup are tracked by `mise run size`; `mise run build-min`
+  (nightly) also rebuilds std for size.
+* The binary links only what it uses (features such as `net/ws`), and starts
+  without the OS HTTP stack: that loads for sessions with an endpoint.
 * No proc-macro frameworks in the product dependency graph.

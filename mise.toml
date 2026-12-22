@@ -64,6 +64,10 @@ run = [
   "scripts/q cargo clippy --workspace --target x86_64-apple-darwin -- -D warnings",
   "scripts/q cargo clippy --workspace --target x86_64-pc-windows-msvc -- -D warnings",
   "scripts/q cargo clippy --workspace --target aarch64-pc-windows-msvc -- -D warnings",
+  # The binary's own feature set (no `net/ws`): the workspace build turns it on.
+  "scripts/q cargo clippy -p harness --target x86_64-unknown-linux-gnu -- -D warnings",
+  "scripts/q cargo clippy -p harness --target aarch64-apple-darwin -- -D warnings",
+  "scripts/q cargo clippy -p harness --target x86_64-pc-windows-msvc -- -D warnings",
 ]
 
 # ── verification layers (docs/VERIFICATION.md) ──────────────────────────────

@@ -99,12 +99,14 @@ ext traits). Deliberate changes:
 
 ```rust
 pub mod transport {
-    pub struct Prepared { /* as in the reference: method, url, uri, headers, body, redirects, timeouts, use_cookies, decompress, h3 */ }
+    pub struct Prepared { /* as in the reference: method, url: Url, headers, body, redirects, timeouts, use_cookies, decompress, h3 */ }
     pub struct ChunkSender;  pub struct Head;  pub struct HeadInfo;  pub enum Chunk<'a>;  pub enum Pushed;
     pub trait BodyControl: Send + Sync + 'static { fn set_paused(&self, paused: bool); fn cancel(&self); }
     pub trait Transport: Send + Sync + 'static {
         fn start(&self, req: Prepared, tx: ChunkSender) -> Result<(), NetError>;
-        fn connect_ws(&self, req: Prepared) -> os::BoxFuture<'static, Result<Box<dyn WsTransport>, NetError>>;
+        fn learns_alt_svc(&self) -> bool { false }
+        fn warm_up(&self) {}
+        /* feature `ws` */ fn connect_ws(&self, req: Prepared) -> BoxFuture<'static, Result<Box<dyn WsTransport>, NetError>> { /* Unsupported */ }
     }
     pub trait WsTransport: Send + Sync + Debug { fn send(&self, m: WsMessage) -> BoxFuture<'_, Result<(), NetError>>;
         fn recv(&self) -> BoxFuture<'_, Result<WsMessage, NetError>>; fn close(&self, code: u16, reason: &str) -> BoxFuture<'_, Result<(), NetError>>; }

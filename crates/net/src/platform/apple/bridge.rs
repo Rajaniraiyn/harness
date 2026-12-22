@@ -13,7 +13,9 @@ use block2::RcBlock;
 use bytes::Bytes;
 use objc2::AnyThread;
 use objc2::rc::{AutoreleasePool, Retained};
-use objc2_foundation::{NSCopying, NSData, NSString, NSURL, NSUTF8StringEncoding};
+#[cfg(feature = "ws")]
+use objc2_foundation::NSUTF8StringEncoding;
+use objc2_foundation::{NSCopying, NSData, NSString, NSURL};
 
 /// Owned bytes → a `NoCopy` `NSData` whose deallocator releases them.
 pub(super) fn nsdata_from_bytes(bytes: Bytes) -> Retained<NSData> {

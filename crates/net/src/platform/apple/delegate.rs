@@ -359,18 +359,24 @@ impl SessionDelegate {
         pool: AutoreleasePool<'_>,
     ) {
         let id = task.taskIdentifier();
+        #[cfg(feature = "ws")]
+        self.never_opened(id, error, pool);
         let pending = self.ivars().pending().remove(id);
         if let Some(pending) = pending {
             match error {
                 Some(err) => pending.tx.fail(ns_error(err, pool)),
                 None => pending.tx.close(),
             }
-            return;
         }
-        // A WebSocket ending before it opened: a rejected upgrade, a
-        // transport failure or a cancel.
-        #[cfg(feature = "ws")]
-        if let Some(opened) = self.ivars().opening().remove(id) {
+    }
+
+    /// A WebSocket ending before it opened: a rejected upgrade, a transport
+    /// failure or a cancel.
+    #[cfg(feature = "ws")]
+    fn never_opened(&self, id: usize, error: Option<&NSError>, pool: AutoreleasePool<'_>) {
+        // Out of the lock before completing (that wakes a task).
+        let opening = self.ivars().opening().remove(id);
+        if let Some(opened) = opening {
             opened.complete(Err(error.map_or_else(
                 || NetError::Protocol("websocket closed before the handshake".into()),
                 |e| ns_error(e, pool),

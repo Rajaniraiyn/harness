@@ -52,6 +52,11 @@ Rules:
 * L4 harnesses are explicit `#[kani::proof]` functions with fixed-size inputs
   and an `unwind` bound; keep each under a minute. Unicode tables are out of
   scope for Kani (use ASCII domains or stub the table lookups).
+* Prefer an *inductive* proof where the state is a few numbers: assume any
+  valid state, apply one operation, assert it is valid again
+  (`rt::queue::crew`). It holds for runs of any length, with no unwind bound.
+* Where a well-tested crate does the same job, keep it as a dev-dependency
+  and compare against it (`net::http` against `http`).
 * Exhaustive small-domain tests (every 1–2 byte input, every cursor × op) are
   plain `#[test]`s in `verify.rs` too; under Miri they sample (`cfg!(miri)`).
 * A fuzz crash or a failing DST seed becomes a named `#[test]` replaying that

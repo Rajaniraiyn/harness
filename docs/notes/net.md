@@ -6,7 +6,8 @@ CRATES.md §net wins where they differ.
 ## Layout
 
 - Pure (no OS calls): `sse`, `frames`, `altsvc::Table`, `policy`, `url`,
-  `codec`, `ws` close rules, `util` head parsing, `platform/curl/gate.rs`.
+  `http` (methods, status, headers), `codec`, `ws` close rules, `util` head
+  parsing and the id `Table`, `platform/curl/gate.rs`.
 - Exchange bridge: `exchange.rs` (head slot, body queue, flow control,
   cancel, total deadline on `rt` timers). `transport.rs` is the public
   backend contract (`Transport`, `WsTransport`, `ChunkSender`,
@@ -18,6 +19,16 @@ CRATES.md §net wins where they differ.
 
 ## Deliberate changes from the reference
 
+- Own `http` types and `Url` instead of the `http` crate, which stays as the
+  dev-only oracle: the properties compare the two on arbitrary input. Ours
+  also refuses an empty scheme, an empty host, a repeated `@` and ports past
+  65535.
+- WebSockets are the `ws` feature (on by default, off in the `harness`
+  binary, which opens none). `Transport::connect_ws` defaults to
+  `Unsupported`. The crate's own tests and proofs need the feature.
+- The OS stack loads with the first request; `Client::warm_up` loads it ahead
+  of time on the blocking lane (endpoint sessions do, echo ones load nothing).
+
 - `ClientOptions::transport(Arc<dyn Transport>)` installs any backend (the
   simulator's scripted servers); the platform backends implement the
   same trait.
@@ -28,7 +39,11 @@ CRATES.md §net wins where they differ.
 ## libcurl backend
 
 One reactor thread per client (512 KiB stack, `qos::set_current`), started
-on first use; `mpsc` commands + `curl_multi_wakeup`; `curl_multi_poll`.
+on first use. Commands wait in a mailbox under one lock together with the
+multi's wakeup pointer: only the first command of a batch calls
+`curl_multi_wakeup`, a turn takes the whole batch, and a mailbox closed by an
+ending reactor refuses the rest. Transfers live in a `Table` sorted by id;
+`ws::Sockets` owns everything about WebSockets.
 The core follows redirects (`policy::next_hop`, a new easy per hop).
 Backpressure: `write_cb` returns `CURL_WRITEFUNC_PAUSE` once the window is
 full; `BodyControl::set_paused(false)` posts `Flow`, which unpauses.
@@ -46,4 +61,5 @@ heads, a stalled WebSocket upgrade and a WebSocket echo + close.
 
 `src/verify.rs` holds the §8 properties (`prop_*`), bolero harnesses
 (L1/L2) and Kani proofs (L4): line splitting, redirect decision, status
-line, `parse_u64`, close codes, penalty bounds, `read_len`.
+line, status codes, URL authority, `parse_u64`, penalty bounds, `read_len`,
+the id table.

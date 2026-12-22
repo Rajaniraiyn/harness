@@ -283,6 +283,7 @@ struct Opened {
 }
 
 impl Opened {
+    #[cfg(feature = "ws")]
     /// Status callback flags: `base`, plus `REDIRECT` when credentials may
     /// need stripping.
     fn callback_flags(&self, base: u32) -> u32 {
