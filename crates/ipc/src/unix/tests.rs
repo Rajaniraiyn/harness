@@ -91,10 +91,13 @@ fn a_directory_others_can_use_is_refused() {
 }
 
 /// Many come at once while hubs keep leaving: each finds one that is there
-/// to serve it, and there is never more than one.
+/// to serve it, and there is never more than one. Now and then all of them
+/// wait until the hub has left, so that there are many.
 #[test]
 fn nobody_is_lost_between_two_hubs() {
     const ROUNDS: usize = 200;
+    const PAUSE: usize = 5;
+    let together = std::sync::Barrier::new(4);
     let dir = dir("race");
     let hubs = Arc::new(AtomicUsize::new(0));
     let alive = Arc::new(AtomicUsize::new(0));
@@ -113,7 +116,14 @@ fn nobody_is_lost_between_two_hubs() {
     std::thread::scope(|s| {
         for _ in 0..4 {
             s.spawn(|| {
-                for _ in 0..ROUNDS {
+                for round in 0..ROUNDS {
+                    if round % PAUSE == 0 {
+                        together.wait();
+                        while alive.load(Ordering::SeqCst) != 0 {
+                            std::thread::yield_now();
+                        }
+                        together.wait();
+                    }
                     let mut conn = connect_or(&dir, 1, |l| {
                         hubs.fetch_add(1, Ordering::SeqCst);
                         // (The one before has closed, but maybe not ended.)
@@ -133,6 +143,26 @@ fn nobody_is_lost_between_two_hubs() {
         t.join().unwrap();
     }
     assert_eq!(alive.load(Ordering::SeqCst), 0);
-    assert!(hubs.load(Ordering::SeqCst) > 1);
+    assert!(hubs.load(Ordering::SeqCst) >= ROUNDS / PAUSE);
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// `harness 3>&1 | less`: the hub is not to keep the pipe.
+#[test]
+#[cfg_attr(miri, ignore = "calls Miri does not know")]
+fn a_new_process_inherits_no_files() {
+    let (mut reader, writer) = std::io::pipe().unwrap();
+    rustix::io::fcntl_setfd(&writer, rustix::io::FdFlags::empty()).unwrap();
+    super::keep_files().unwrap();
+    let mut child = std::process::Command::new("sleep").arg("30").spawn();
+    drop(writer);
+    let mut rest = Vec::new();
+    // Ends at once, unless the child holds the other end.
+    let begun = std::time::Instant::now();
+    std::io::Read::read_to_end(&mut reader, &mut rest).unwrap();
+    let took = begun.elapsed();
+    let child = child.as_mut().unwrap();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(took.as_secs() < 10, "{took:?}");
 }

@@ -2,7 +2,7 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, ErrorKind};
-use std::os::fd::{AsFd as _, OwnedFd};
+use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt as _;
@@ -13,6 +13,7 @@ use std::task::{Context, Poll};
 use os::{Conn, Listener};
 use rt::{Interest, Registration};
 use rustix::fs::{FlockOperation, flock};
+use rustix::io::FdFlags;
 
 /// Room made for each read.
 const PIECE: usize = 8 << 10;
@@ -113,6 +114,7 @@ fn start(listener: UnixListener, argument: &str) -> io::Result<()> {
     let program = "/proc/self/exe";
     #[cfg(not(target_os = "linux"))]
     let program = std::env::current_exe()?;
+    keep_files()?;
     Command::new(program)
         .arg0("harness")
         .arg(argument)
@@ -121,6 +123,25 @@ fn start(listener: UnixListener, argument: &str) -> io::Result<()> {
         .stderr(Stdio::null())
         .spawn()
         .map(drop)
+}
+
+/// Have no new process inherit what whoever started us left open (`3>&1` in
+/// a pipeline): the hub would hold it long after we are gone. Input, output
+/// and errors are given to each process anyway.
+fn keep_files() -> io::Result<()> {
+    for entry in std::fs::read_dir("/dev/fd")? {
+        let name = entry?.file_name();
+        let Some(fd) = name.to_str().and_then(|n| n.parse().ok()) else {
+            continue;
+        };
+        if fd > 2 {
+            // SAFETY: only this one call uses it. It was open just now, and
+            // if it no longer is, the call fails and nothing is changed.
+            let fd = unsafe { BorrowedFd::borrow_raw(fd) };
+            let _ = rustix::io::fcntl_setfd(fd, FdFlags::CLOEXEC);
+        }
+    }
+    Ok(())
 }
 
 /// Become the hub: leave the terminal and the directory this was started
@@ -140,6 +161,9 @@ pub fn inherit() -> io::Result<Box<dyn Listener>> {
     // (It fails for one who leads a session already.)
     let _ = rustix::process::setsid();
     std::env::set_current_dir("/")?;
+    // Lists of processes would call it `exe`, after the link it came from.
+    #[cfg(target_os = "linux")]
+    let _ = rustix::thread::set_name(c"harness");
     Ok(Box::new(Socket::new(listener, place)?))
 }
 
