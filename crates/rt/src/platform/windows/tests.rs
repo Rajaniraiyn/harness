@@ -31,11 +31,11 @@ fn short_sleep_is_precise() {
             assert!(elapsed >= Duration::from_millis(1), "early: {elapsed:?}");
         }
     }));
-    let alarm = crate::time::DRIVERS[Qos::Default.index()]
-        .alarm()
-        .expect("a sleep created the alarm");
-    assert!(
-        alarm.has_precise(),
+    let precise =
+        crate::time::DRIVERS[Qos::Default.index()].with_alarm(super::timer::OsTimer::has_precise);
+    assert_eq!(
+        precise,
+        Some(true),
         "high-resolution timer (Windows 10 1803+)"
     );
 }

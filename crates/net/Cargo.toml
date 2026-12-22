@@ -14,7 +14,6 @@ workspace = true
 flags = "--output-format=terse"
 
 [dependencies]
-atomic-waker = { workspace = true }
 bytes = { workspace = true }
 # `Stream` only (no executor, no combinators): the interop trait for bodies and frames.
 futures-core = { version = "0.3", default-features = false, features = ["std"] }

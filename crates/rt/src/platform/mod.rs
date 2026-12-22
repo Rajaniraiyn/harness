@@ -60,8 +60,6 @@ pub(crate) trait Timer: Send + Sync + Sized + 'static {
     fn new(driver: &'static Driver<Self>, qos: Qos) -> Self;
     /// Replace any pending expiry. Calls are serialized by the driver.
     fn arm(&self, arm: Arm);
-    /// Cancel any pending expiry (a callback already queued may still run).
-    fn disarm(&self);
 }
 
 /// Readiness source for one fd / socket.

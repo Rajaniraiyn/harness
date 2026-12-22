@@ -87,9 +87,7 @@ pub(crate) fn park_on<F: Future>(future: F) -> F::Output {
     // not this future's to fill.
     task::off_turn(|| {
         loop {
-            // A timeout dropped by this poll leaves the alarm armed until the
-            // poll returns, so one re-armed by it costs nothing.
-            if let Poll::Ready(out) = time::defer_disarm(|| future.as_mut().poll(&mut cx)) {
+            if let Poll::Ready(out) = future.as_mut().poll(&mut cx) {
                 return out;
             }
             notify.wait();

@@ -1,7 +1,6 @@
 //! The timer driver's alarm: one GCD timer source per driver, targeting the
 //! driver's `QoS` queue, with the core leeway so the kernel can coalesce
-//! wakeups. Disarmed by an expiry at `FOREVER`; never cancelled (drivers
-//! are static).
+//! wakeups. Never cancelled (drivers are static).
 
 use std::ffi::c_void;
 
@@ -39,11 +38,6 @@ impl Timer for OsTimer {
         // One-shot: no repeat interval.
         self.source
             .set_timer(start, DispatchTime::FOREVER.0, leeway);
-    }
-
-    fn disarm(&self) {
-        self.source
-            .set_timer(DispatchTime::FOREVER, DispatchTime::FOREVER.0, 0);
     }
 }
 

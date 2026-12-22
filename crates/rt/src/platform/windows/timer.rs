@@ -13,8 +13,7 @@
 //! Callbacks run at high priority on the default pool (they only wake
 //! tasks); the class picks coarse vs precise. Each `arm` sets one of the two
 //! (coarse if arming the precise timer fails) and, when that switches
-//! source, cancels the other, so no stale expiry fires; `disarm` cancels the
-//! one in use. Both live as long as the (static) driver.
+//! source, cancels the other, so no stale expiry fires. Both live as long as the (static) driver.
 
 use std::ffi::c_void;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
@@ -148,14 +147,6 @@ impl Timer for OsTimer {
         unsafe { SetThreadpoolTimerEx(self.coarse, &raw const ft, 0, window_ms) };
         if self.on_precise.swap(false, Ordering::Relaxed) {
             self.cancel_precise();
-        }
-    }
-
-    fn disarm(&self) {
-        if self.on_precise.load(Ordering::Relaxed) {
-            self.cancel_precise();
-        } else {
-            self.cancel_coarse();
         }
     }
 }

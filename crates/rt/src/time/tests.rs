@@ -4,8 +4,8 @@
     reason = "test helpers outside #[test] fns panic on failure"
 )]
 use super::{
-    Arm, Context, Driver, EMPTIED, Future, Instant, Mutex, Ordering, Pin, Poll, Qos, SCAN, SHARDS,
-    Slack, Sleep, Waker, defer_disarm, next_alarm, platform, real_now, sleep, sleep_until, timeout,
+    Arm, Context, Driver, Future, Instant, Mutex, Pin, Poll, Qos, SCAN, Slack, Sleep, Waker,
+    next_alarm, platform, real_now, sleep, sleep_until, timeout,
 };
 use std::time::Duration;
 
@@ -20,27 +20,16 @@ mod checks {
         Qos::UserInteractive,
     ];
 
-    /// [`next_alarm`] over `(deadline, leeway)` entries sorted by deadline,
-    /// split into two shards at `split`: a window ending no later than any
-    /// entry's latest instant, exactly at the earliest one when `budget`
-    /// covers the entries.
-    pub(super) fn next_alarm_exact(entries: &[(u8, u8)], split: usize, budget: usize) {
-        let pairs = |es: &[(u8, u8)]| {
-            es.iter()
-                .map(|&(d, l)| (u16::from(d), u16::from(d) + u16::from(l)))
-                .collect::<Vec<_>>()
-        };
-        let (a, b) = entries.split_at(split.min(entries.len()));
-        let mut a = pairs(a);
-        let mut b = pairs(b);
-        a.sort_unstable();
-        b.sort_unstable();
-        let got = next_alarm(
-            next_alarm(None, a.iter().copied(), budget),
-            b.iter().copied(),
-            budget,
-        );
-        let all = pairs(entries);
+    /// [`next_alarm`] over `(deadline, leeway)` entries sorted by deadline: a
+    /// window ending no later than any entry's latest instant, exactly at
+    /// the earliest one when `budget` covers the entries.
+    pub(super) fn next_alarm_exact(entries: &[(u8, u8)], budget: usize) {
+        let mut all: Vec<(u16, u16)> = entries
+            .iter()
+            .map(|&(d, l)| (u16::from(d), u16::from(d) + u16::from(l)))
+            .collect();
+        all.sort_unstable();
+        let got = next_alarm(all.iter().copied(), budget);
         let want = all
             .iter()
             .map(|e| e.0)
@@ -75,86 +64,9 @@ mod checks {
     }
 }
 
-#[test]
-fn occupied_shards_track_rekeys_removals_and_expiry() {
-    static DRIVER: Driver = Driver::new();
-    const Q: Qos = Qos::Default;
-    let now = real_now();
-    // Keep the test independent of the OS alarm while populating the maps.
-    DRIVER.armed.store(0);
-    let first = DRIVER.insert(Q, 0, None, now, now, Waker::noop());
-    let last = DRIVER.insert(Q, SHARDS - 1, None, now, now, Waker::noop());
-    assert_eq!(
-        DRIVER.occupied.load(Ordering::SeqCst),
-        1 | (1 << (SHARDS - 1))
-    );
-
-    DRIVER.remove(Q, 0, first);
-    assert_eq!(DRIVER.occupied.load(Ordering::SeqCst), 1 << (SHARDS - 1));
-    DRIVER.fire();
-    assert_eq!(DRIVER.occupied.load(Ordering::SeqCst), 0);
-
-    // Resetting a sleep whose old key already expired must publish its shard.
-    DRIVER.armed.store(0);
-    let reset = DRIVER.insert(Q, SHARDS - 1, Some(last), now, now, Waker::noop());
-    assert_eq!(DRIVER.occupied.load(Ordering::SeqCst), 1 << (SHARDS - 1));
-    DRIVER.remove(Q, SHARDS - 1, reset);
-    assert_eq!(DRIVER.occupied.load(Ordering::SeqCst), 0);
-}
-
-/// Dropping the last sleep cancels the alarm (no stray callback), at once
-/// outside a scope; inside one a sleep re-inserted meanwhile keeps it.
-#[test]
-#[cfg_attr(miri, ignore = "OS timers")]
-fn last_drop_disarms() {
-    static DRIVER: Driver = Driver::new();
-    const Q: Qos = Qos::Background;
-    let armed = || DRIVER.armed.load() != u64::MAX;
-    let now = real_now();
-    let far = now + Duration::from_secs(60);
-    let key = DRIVER.insert(Q, 0, None, far, now, Waker::noop());
-    assert!(armed(), "first sleep arms");
-    DRIVER.remove(Q, 0, key);
-    assert!(!armed(), "last drop disarms");
-    defer_disarm(|| {
-        let key = DRIVER.insert(Q, 0, None, far, now, Waker::noop());
-        DRIVER.remove(Q, 0, key);
-        assert!(armed(), "deferred to the end of the scope");
-        let key = DRIVER.insert(Q, 0, None, far, now, Waker::noop());
-        assert!(armed(), "the next sleep reuses the alarm");
-        DRIVER.remove(Q, 0, key);
-    });
-    assert_eq!(EMPTIED.get(), 0, "scope closed");
-}
-
-/// A disarm that finds an insert came back keeps the pending alarm's
-/// bound: a later insert must not replace that alarm with its own,
-/// later expiry (postponing the insert that relied on the bound).
-#[test]
-#[cfg_attr(miri, ignore = "OS timers")]
-fn a_raced_disarm_keeps_the_pending_bound() {
-    static DRIVER: Driver = Driver::new();
-    const Q: Qos = Qos::Background;
-    let now = real_now();
-    let at = |s| now + Duration::from_secs(s);
-    let a = DRIVER.insert(Q, 0, None, at(60), now, Waker::noop());
-    let bound = DRIVER.armed.load();
-    // The last sleep goes, and one at a later bound comes back before
-    // the (deferred) disarm runs: it skipped arming.
-    defer_disarm(|| DRIVER.remove(Q, 0, a));
-    let b = DRIVER.insert(Q, 0, None, at(61), now, Waker::noop());
-    DRIVER.disarm();
-    assert_eq!(DRIVER.armed.load(), bound, "bound kept");
-    let c = DRIVER.insert(Q, 0, None, at(120), now, Waker::noop());
-    assert_eq!(DRIVER.armed.load(), bound, "a later sleep does not re-arm");
-    DRIVER.remove(Q, 0, b);
-    DRIVER.remove(Q, 0, c);
-    assert_eq!(DRIVER.armed.load(), u64::MAX, "disarmed");
-}
-
-/// An alarm that records what its driver asks of it (`None`: a disarm).
+/// An alarm that records what its driver asks of it.
 #[derive(Debug, Default)]
-struct Recorder(Mutex<Vec<Option<Arm>>>);
+struct Recorder(Mutex<Vec<Arm>>);
 
 impl platform::Timer for Recorder {
     fn new(_: &'static Driver<Self>, _: Qos) -> Self {
@@ -162,30 +74,48 @@ impl platform::Timer for Recorder {
     }
 
     fn arm(&self, arm: Arm) {
-        self.0.lock().unwrap().push(Some(arm));
+        self.0.lock().unwrap().push(arm);
     }
+}
 
-    fn disarm(&self) {
-        self.0.lock().unwrap().push(None);
+/// How often the driver armed its alarm, and the last time it did.
+fn arms(driver: &'static Driver<Recorder>) -> (usize, Option<Arm>) {
+    driver
+        .with_alarm(|a| {
+            let arms = a.0.lock().unwrap();
+            (arms.len(), arms.last().copied())
+        })
+        .unwrap_or_default()
+}
+
+/// The timeout pattern (arm, drop, arm the next one later) makes one
+/// syscall, not one per timeout; an earlier deadline makes one more.
+#[test]
+fn only_an_earlier_deadline_arms_the_alarm() {
+    static DRIVER: Driver<Recorder> = Driver::new(Qos::Background);
+    let now = real_now();
+    let at = |s| now + Duration::from_secs(s);
+    for s in 60..70 {
+        let key = DRIVER.insert(None, at(s), now, Waker::noop());
+        DRIVER.remove(key);
     }
+    assert_eq!(arms(&DRIVER).0, 1, "later deadlines are covered");
+    DRIVER.insert(None, at(30), now, Waker::noop());
+    assert_eq!(arms(&DRIVER).0, 2, "an earlier one is not");
 }
 
 /// Armed at or past its deadline, an alarm gets only what is left of the
 /// sleep's window, not its whole leeway again from now.
 #[test]
 fn an_alarm_armed_late_gets_only_the_slack_left() {
-    static DRIVER: Driver<Recorder> = Driver::new();
-    const Q: Qos = Qos::Default;
+    static DRIVER: Driver<Recorder> = Driver::new(Qos::Default);
     let ms = Duration::from_millis;
     let now = real_now();
     // Sized 160 ms ahead of the deadline: a 10 ms leeway (1/16).
     let arm = |deadline: Instant| {
-        DRIVER.armed.store(u64::MAX);
-        let sized = deadline - ms(160);
-        DRIVER.insert(Q, 0, None, deadline, sized, Waker::noop());
-        let alarm = DRIVER.alarm().expect("armed");
-        let last = *alarm.0.lock().unwrap().last().expect("an arm");
-        last.expect("an arm, not a disarm")
+        DRIVER.lock().armed = None;
+        DRIVER.insert(None, deadline, deadline - ms(160), Waker::noop());
+        arms(&DRIVER).1.expect("armed")
     };
     let ahead = arm(now + ms(1000));
     assert!(ahead.delay <= ms(1000), "{ahead:?}");
@@ -198,246 +128,47 @@ fn an_alarm_armed_late_gets_only_the_slack_left() {
     assert_eq!(after.leeway, Duration::ZERO, "the window is gone");
 }
 
-/// Every interleaving of the alarm protocol, step for step as
-/// [`Driver::insert`], [`Driver::remove`] (with its disarm) and
-/// [`Driver::fire`] take them: a shard's locked section is one step, and
-/// a section under `arming` one step per read of a value others write
-/// meanwhile. Deadlines are their own latest instants; an expiry at `t`
-/// takes the sleeps due by `t`, a stale callback (no alarm pending) none.
-/// Once every thread is done: each sleep left has the alarm pending by
-/// its latest instant, `armed` never promises an alarm that is not
-/// pending (a later insert would skip arming on it). (An alarm can be
-/// left without sleeps: armed for a sleep an expiry took meanwhile, or
-/// hidden from the disarm by a stale callback's reset. Its one callback
-/// finds nothing and arms nothing.) Change it with the protocol.
+/// The driver's invariant under any operation sequence (its lock makes
+/// every interleaving one of these): a sleep is never left without an alarm
+/// that fires by its latest acceptable instant.
 #[test]
-#[cfg_attr(miri, ignore = "exhaustive model: minutes under Miri")]
-fn the_alarm_protocol_never_loses_a_sleep() {
-    use model::{Op, explore};
-    let insert = |shard, latest| Op::Insert { shard, latest };
-    let worlds = explore(&[
-        &[insert(0, 2), Op::Remove],
-        &[insert(1, 3), Op::Remove],
-        &[insert(0, 1)],
-        &[Op::Fire, Op::Fire],
-    ]);
-    assert!(worlds > 1_000, "explored the interleavings: {worlds}");
-}
-
-/// The alarm protocol as a state machine, for
-/// [`the_alarm_protocol_never_loses_a_sleep`].
-mod model {
-    use std::collections::{HashSet, VecDeque};
-
-    /// `armed` / `next` with nothing in them.
-    const NONE: u8 = u8::MAX;
-
-    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-    pub(super) enum Op {
-        /// A sleep in `shard` due by `latest` (its first pending poll).
-        Insert { shard: u8, latest: u8 },
-        /// This thread's last sleep dropped.
-        Remove,
-        /// The alarm's callback.
-        Fire,
-    }
-
-    /// Where a thread is inside its current op.
-    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-    enum Pc {
-        Op,
-        /// `arm_by`: the unlocked check, then the section under `arming`.
-        ArmCheck(u8),
-        ArmLock(u8),
-        /// The last sleep went: `disarm_if_idle`'s check, then `disarm`.
-        DisarmCheck,
-        DisarmLock,
-        /// `disarm` holds `arming` and set `armed` to none: the bound it found.
-        DisarmReload(u8),
-        /// `fire` triggered at `now`.
-        FireLock(u8),
-        FireLoad(u8),
-        /// Shards left to scan, and the earliest latest instant left.
-        FireShard {
-            now: u8,
-            mask: u8,
-            next: u8,
-        },
-        Done,
-    }
-
-    #[derive(Clone, PartialEq, Eq, Hash, Debug)]
-    struct World {
-        /// `(latest, owner)` per shard.
-        shards: [Vec<(u8, u8)>; 2],
-        occupied: u8,
-        armed: u8,
-        /// Whether a thread holds `arming`.
-        arming: bool,
-        /// The pending OS alarm.
-        alarm: Option<u8>,
-        /// Per thread: its current op and where in it.
-        at: Vec<(usize, Pc)>,
-        /// Per thread: its last sleep's `(shard, latest)`.
-        mine: Vec<Option<(u8, u8)>>,
-    }
-
-    /// The next state if thread `t` (running `program`) can move.
-    #[expect(clippy::too_many_lines, reason = "one arm per protocol step")]
-    fn step(w: &World, t: usize, program: &[Op]) -> Option<World> {
-        let mut w = w.clone();
-        let (op, pc) = w.at[t];
-        let owner = t as u8;
-        let next = match pc {
-            Pc::Done => return None,
-            Pc::Op => match program.get(op) {
-                None => Pc::Done,
-                Some(&Op::Insert { shard, latest }) => {
-                    let s = &mut w.shards[usize::from(shard)];
-                    if s.is_empty() {
-                        w.occupied |= 1 << shard;
-                    }
-                    s.push((latest, owner));
-                    s.sort_unstable();
-                    w.mine[t] = Some((shard, latest));
-                    Pc::ArmCheck(latest)
+fn sleeps_always_have_their_alarm() {
+    static DRIVER: Driver<Recorder> = Driver::new(Qos::Utility);
+    let now = real_now();
+    let check = |ops: &[u8]| {
+        let mut keys = Vec::new();
+        for &op in ops {
+            // Deadlines from 2 s ago to 13 s ahead.
+            let at = now + Duration::from_secs(u64::from(op >> 4)) - Duration::from_secs(2);
+            match op & 3 {
+                0 => DRIVER.fire(),
+                1 if !keys.is_empty() => {
+                    DRIVER.remove(keys.swap_remove(usize::from(op >> 4) % keys.len()));
                 }
-                Some(Op::Remove) => {
-                    let (shard, latest) = w.mine[t].expect("inserted first");
-                    let s = &mut w.shards[usize::from(shard)];
-                    let found = s.iter().position(|&e| e == (latest, owner));
-                    let removed = found.map(|i| s.remove(i)).is_some();
-                    let mut last = false;
-                    if removed && s.is_empty() {
-                        let prev = w.occupied;
-                        w.occupied &= !(1 << shard);
-                        last = prev == 1 << shard;
-                    }
-                    if last { Pc::DisarmCheck } else { Pc::Op }
+                2 if !keys.is_empty() => {
+                    let old = keys.pop();
+                    keys.push(DRIVER.insert(old, at, now, Waker::noop()));
                 }
-                // An expiry, or a stale callback that finds nothing due.
-                Some(Op::Fire) => Pc::FireLock(w.alarm.take().unwrap_or(0)),
-            },
-            Pc::ArmCheck(latest) if latest >= w.armed => Pc::Op,
-            Pc::ArmCheck(latest) => Pc::ArmLock(latest),
-            Pc::ArmLock(latest) => {
-                if w.arming {
-                    return None;
-                }
-                if latest < w.armed {
-                    w.armed = latest;
-                    w.alarm = Some(latest);
-                }
-                Pc::Op
+                _ => keys.push(DRIVER.insert(None, at, now, Waker::noop())),
             }
-            Pc::DisarmCheck if w.occupied == 0 => Pc::DisarmLock,
-            Pc::DisarmCheck => Pc::Op,
-            Pc::DisarmLock => {
-                if w.arming {
-                    return None;
-                }
-                if w.armed == NONE {
-                    Pc::Op
-                } else {
-                    w.arming = true;
-                    Pc::DisarmReload(std::mem::replace(&mut w.armed, NONE))
-                }
-            }
-            Pc::DisarmReload(bound) => {
-                if w.occupied == 0 {
-                    w.alarm = None;
-                } else {
-                    w.armed = bound;
-                }
-                w.arming = false;
-                Pc::Op
-            }
-            Pc::FireLock(now) => {
-                if w.arming {
-                    return None;
-                }
-                w.armed = NONE;
-                Pc::FireLoad(now)
-            }
-            Pc::FireLoad(now) => Pc::FireShard {
-                now,
-                mask: w.occupied,
-                next: NONE,
-            },
-            Pc::FireShard { next, mask: 0, .. } if next == NONE => Pc::Op,
-            Pc::FireShard { next, mask: 0, .. } => Pc::ArmCheck(next),
-            Pc::FireShard { now, mask, next } => {
-                let i = mask.trailing_zeros() as usize;
-                let s = &mut w.shards[i];
-                s.retain(|&(latest, _)| latest > now);
-                let next = if let Some(&(first, _)) = s.first() {
-                    next.min(first)
-                } else {
-                    w.occupied &= !(1 << i);
-                    next
-                };
-                Pc::FireShard {
-                    now,
-                    mask: mask & !(1 << i),
-                    next,
-                }
-            }
-        };
-        w.at[t] = match next {
-            Pc::Done => (op, Pc::Done),
-            // The op's last step: on to the next one.
-            Pc::Op => (op + 1, Pc::Op),
-            _ => (op, next),
-        };
-        Some(w)
-    }
-
-    /// Every interleaving of `programs` (one per thread), checking each
-    /// end state; returns how many states it reached.
-    pub(super) fn explore(programs: &[&[Op]]) -> usize {
-        let start = World {
-            shards: [Vec::new(), Vec::new()],
-            occupied: 0,
-            armed: NONE,
-            arming: false,
-            alarm: None,
-            at: vec![(0, Pc::Op); programs.len()],
-            mine: vec![None; programs.len()],
-        };
-        let mut seen = HashSet::from([start.clone()]);
-        let mut todo = VecDeque::from([start]);
-        while let Some(w) = todo.pop_front() {
-            let mut moved = false;
-            for (t, program) in programs.iter().enumerate() {
-                if let Some(n) = step(&w, t, program) {
-                    moved = true;
-                    if seen.insert(n.clone()) {
-                        todo.push_back(n);
-                    }
-                }
-            }
-            if !moved {
-                check_end(&w);
-            }
-        }
-        seen.len()
-    }
-
-    fn check_end(w: &World) {
-        assert!(
-            w.at.iter().all(|&(_, pc)| pc == Pc::Done),
-            "deadlock: {w:?}"
-        );
-        for &(latest, _) in w.shards.iter().flatten() {
+            let s = DRIVER.lock();
+            let latest = s.timers.iter().map(|(&(d, _), &(_, l))| d + l).min();
             assert!(
-                w.alarm.is_some_and(|t| t <= latest),
-                "a sleep due by {latest} without its alarm: {w:?}"
+                latest.is_none_or(|l| s.armed.is_some_and(|by| by <= l)),
+                "{ops:?}: due by {latest:?}, armed for {:?}",
+                s.armed
             );
         }
-        assert!(
-            w.armed == NONE || w.alarm.is_some_and(|t| t <= w.armed),
-            "`armed` promises an alarm that is not pending: {w:?}"
-        );
+        for k in keys {
+            DRIVER.remove(k);
+        }
+    };
+    let mut x = 0x9e37_79b9_7f4a_7c15u64;
+    for _ in 0..if cfg!(miri) { 20 } else { 5_000 } {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        check(&x.to_le_bytes());
     }
 }
 
@@ -480,13 +211,13 @@ fn leeway_bounds() {
 fn next_alarm_exact() {
     // An earlier deadline with more leeway must not hide a later, tighter one.
     assert_eq!(
-        next_alarm(None, [(10, 110), (20, 20), (200, 200)], SCAN),
+        next_alarm([(10, 110), (20, 20), (200, 200)], SCAN),
         Some((20, 20)),
         "tighter later entry"
     );
-    assert_eq!(next_alarm::<u8>(None, [], SCAN), None, "empty");
+    assert_eq!(next_alarm::<u8>([], SCAN), None, "empty");
     assert_eq!(
-        next_alarm(None, [(10, 110), (20, 90), (30, 30)], 1),
+        next_alarm([(10, 110), (20, 90), (30, 30)], 1),
         Some((20, 20)),
         "budget spent: settle for the next deadline"
     );
@@ -495,11 +226,9 @@ fn next_alarm_exact() {
         for b in vals {
             for c in vals {
                 for d in vals {
-                    for split in 0..=4 {
-                        for budget in 0..=4 {
-                            let es = [(a, b), (c, d), (b, a), (d, c)];
-                            checks::next_alarm_exact(&es, split, budget);
-                        }
+                    for budget in 0..=4 {
+                        let es = [(a, b), (c, d), (b, a), (d, c)];
+                        checks::next_alarm_exact(&es, budget);
                     }
                 }
             }
@@ -507,8 +236,8 @@ fn next_alarm_exact() {
     }
 }
 
-/// A waker whose drop polls another sleep on the same shard: dropped
-/// outside the shard lock, so this neither deadlocks nor poisons it.
+/// A waker whose drop polls another sleep on the same driver: dropped
+/// outside the lock, so this neither deadlocks nor poisons it.
 #[test]
 #[cfg_attr(miri, ignore = "OS timers")]
 fn reentrant_waker_drop() {
@@ -679,7 +408,7 @@ fn rearm_after_fire_with_long_leeway() {
 fn new_waker_after_fire_is_not_lost() {
     let fire = |s: &Sleep| {
         let e = s.os_entry().expect("entry");
-        e.driver.remove(e.qos, e.shard.into(), e.key);
+        e.driver.remove(e.key);
     };
     let a = Waker::noop();
     let b = Waker::from(crate::task::ThreadWaker::current());
@@ -715,7 +444,7 @@ fn new_waker_after_fire_is_not_lost() {
     );
     let e = s.os_entry().expect("entry");
     assert_eq!(e.key.0, s.deadline, "re-keyed to the new deadline");
-    assert!(e.driver.contains(e.shard.into(), e.key), "re-inserted");
+    assert!(e.driver.contains(e.key), "re-inserted");
     assert!(e.waker.will_wake(&b), "with the new waker");
 }
 
@@ -728,21 +457,15 @@ fn entry_rekeyed_and_removed() {
         let mut s = sleep(Duration::from_secs(3600));
         let pending = std::future::poll_fn(|cx| Poll::Ready(Pin::new(&mut s).poll(cx))).await;
         assert!(pending.is_pending(), "armed");
-        let at = |s: &Sleep| {
-            s.os_entry()
-                .map(|e| (e.driver, usize::from(e.shard), e.key))
-        };
-        let (d, shard, old) = at(&s).expect("entry");
+        let at = |s: &Sleep| s.os_entry().map(|e| (e.driver, e.key));
+        let (d, old) = at(&s).expect("entry");
         s.reset(real_now() + Duration::from_secs(7200));
-        assert_eq!(at(&s).map(|e| e.2), Some(old), "later: entry kept");
+        assert_eq!(at(&s).map(|e| e.1), Some(old), "later: entry kept");
         s.reset(real_now() + Duration::from_mins(30));
-        let (_, _, new) = at(&s).expect("entry");
-        assert!(
-            !d.contains(shard, old) && d.contains(shard, new),
-            "earlier: re-keyed"
-        );
+        let (_, new) = at(&s).expect("entry");
+        assert!(!d.contains(old) && d.contains(new), "earlier: re-keyed");
         drop(s);
-        assert!(!d.contains(shard, new), "removed on drop");
+        assert!(!d.contains(new), "removed on drop");
     });
 }
 

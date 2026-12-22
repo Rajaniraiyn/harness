@@ -32,10 +32,15 @@ description = "Smallest release binary (nightly): std rebuilt without its backtr
 usage = 'flag "--size" help="rt and net at opt-level s too (≈ -55 KB, slower data path)"'
 env = { RUSTFLAGS = "-Zlocation-detail=none -Cforce-unwind-tables=no" }
 run = '''
-extra=""
-if [ "${usage_size:-false}" = "true" ]; then extra="--config profile.release.package.rt.opt-level=\"s\" --config profile.release.package.net.opt-level=\"s\""; fi
-eval scripts/q cargo +nightly build --release -p harness --target "$(rustc +nightly -vV | sed -n 's/^host: //p')" -Zbuild-std=std,panic_abort -Zbuild-std-features=optimize_for_size $extra
-ls -l target/*/release/harness
+host="$(rustc +nightly -vV | sed -n 's/^host: //p')"
+set --
+if [ "${usage_size:-false}" = "true" ]; then
+  set -- --config 'profile.release.package.rt.opt-level="s"' --config 'profile.release.package.net.opt-level="s"'
+fi
+# Packed relative relocations (glibc 2.36+, 2022): about 10 KB less.
+case "$host" in *linux-gnu) RUSTFLAGS="$RUSTFLAGS -Clink-arg=-Wl,-z,pack-relative-relocs"; export RUSTFLAGS ;; esac
+scripts/q cargo +nightly build --release -p harness --target "$host" -Zbuild-std=std,panic_abort -Zbuild-std-features=optimize_for_size "$@"
+ls -l "target/$host/release/harness"
 '''
 
 [tasks.size]

@@ -13,9 +13,9 @@ use std::task::{Context, Poll, Wake, Waker};
 
 use crate::http::{HeaderMap, Method, StatusCode, Version};
 use crate::url::Url;
-use atomic_waker::AtomicWaker;
 use bytes::{Bytes, BytesMut};
 use futures_core::Stream;
+use rt::sync::AtomicWaker;
 
 use crate::error::{NetError, TimeoutPhase};
 use crate::rtx;

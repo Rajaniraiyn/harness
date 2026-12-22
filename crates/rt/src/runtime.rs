@@ -187,10 +187,8 @@ thread_local! {
 /// up to [`WAKE_BATCH`] under one lane lock instead of one lock per wake. A
 /// lone wake is queued when `f` returns; a burst of thousands costs one lock
 /// per 64. Wakes from inside a worker turn keep using the LIFO slot. A
-/// nested call joins the open batch. Flushed on unwind too. Alarms left
-/// without sleeps are disarmed once, when `f` returns.
+/// nested call joins the open batch. Flushed on unwind too.
 pub(crate) fn batch_wakes<R>(f: impl FnOnce() -> R) -> R {
-    let f = || crate::time::defer_disarm(f);
     if !BATCH.get().is_null() {
         return f();
     }
@@ -277,7 +275,6 @@ pub(crate) trait Waiters: WorkerPool + Sync {
 /// and none runs here.
 #[cfg(windows)]
 pub(crate) fn run_first<R>(waiters: &'static dyn Waiters, f: impl FnOnce() -> R) -> R {
-    let f = || crate::time::defer_disarm(f);
     if !BATCH.get().is_null() {
         return f();
     }

@@ -68,7 +68,6 @@ dispatch2 = { version = "0.3", default-features = false, features = ["std"] }
 libloading = "0.9"
 # Small, tuned utilities.
 memchr = { version = "2", default-features = false, features = ["std"] }
-atomic-waker = "1"
 bytes = "1"
 
 lexopt = "0.3"

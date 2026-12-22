@@ -53,25 +53,15 @@ impl Timer for OsTimer {
     }
 
     fn arm(&self, arm: Arm) {
-        // Zero would disarm; "now" is 1 ns.
-        self.set((arm.delay + arm.leeway).max(Duration::from_nanos(1)));
-    }
-
-    fn disarm(&self) {
-        self.set(Duration::ZERO);
-    }
-}
-
-impl OsTimer {
-    /// One-shot expiry after `d`; zero disarms.
-    fn set(&self, d: Duration) {
         let zero = Timespec {
             tv_sec: 0,
             tv_nsec: 0,
         };
+        // Zero would disarm; "now" is 1 ns.
+        let after = (arm.delay + arm.leeway).max(Duration::from_nanos(1));
         let spec = Itimerspec {
             it_interval: zero,
-            it_value: Timespec::try_from(d).unwrap_or(Timespec {
+            it_value: Timespec::try_from(after).unwrap_or(Timespec {
                 tv_sec: i64::MAX,
                 tv_nsec: 0,
             }),
@@ -79,14 +69,4 @@ impl OsTimer {
         // Cannot fail for our own timerfd and a valid value.
         let _ = timerfd_settime(&self.fd, TimerfdTimerFlags::empty(), &spec);
     }
-}
-
-/// Called by the reactor when driver `i`'s timerfd expired.
-pub(super) fn expired(i: usize) {
-    let d = &DRIVERS[i];
-    if let Some(t) = d.alarm() {
-        // Drain the expiry counter of our nonblocking timerfd.
-        let _ = rustix::io::read(&t.fd, &mut [0u8; 8]);
-    }
-    d.fire();
 }

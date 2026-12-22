@@ -251,7 +251,7 @@ impl Reactor {
                 Err(Errno::INTR) => continue,
                 Err(e) => panic!("rt: epoll_wait failed: {e}"),
             }
-            let mut timers = 0u16;
+            let mut timers = 0u8;
             let mut launches = false;
             {
                 let slab = self.slab();
@@ -269,8 +269,10 @@ impl Reactor {
             // Wake outside the slab lock: wakers may (de)register. One lane
             // lock per batch of woken tasks, not per event.
             crate::runtime::batch_wakes(|| {
-                for i in crate::time::ones(timers) {
-                    contain(|| super::timerfd::expired(i));
+                for (i, driver) in crate::time::DRIVERS.iter().enumerate() {
+                    if timers & (1 << i) != 0 {
+                        contain(|| driver.fire());
+                    }
                 }
                 for (r, bits) in fire.drain(..) {
                     // The last count of `r` drops wakers too: inside the boundary.

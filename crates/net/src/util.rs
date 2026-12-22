@@ -157,101 +157,46 @@ impl fmt::Debug for RedactedUrl<'_> {
     }
 }
 
-/// Fire-once completion carrying `Result<T, NetError>`: the sender
-/// completes through `&self` (OS callbacks need no `Mutex<Option<_>>`),
-/// the first completion wins, and a sender dropped without completing
-/// resolves the receiver with [`NetError::Cancelled`].
+/// [`rt::sync::oneshot`] carrying `Result<T, NetError>`: the first
+/// completion wins, and a sender dropped without completing resolves the
+/// receiver with [`NetError::Cancelled`].
 pub(crate) mod oneshot {
     use std::future::Future;
     use std::pin::Pin;
-    use std::sync::{Arc, Mutex};
-    use std::task::{Context, Poll, Waker};
+    use std::task::{Context, Poll};
+
+    use rt::sync::oneshot;
 
     use crate::error::NetError;
 
-    enum Slot<T> {
-        Empty(Option<Waker>),
-        Full(Result<T, NetError>),
-        Done,
-    }
-
-    struct Inner<T> {
-        slot: Mutex<Slot<T>>,
-    }
-
-    /// Completing half.
-    pub(crate) struct Sender<T>(Arc<Inner<T>>);
+    /// Completing half (`&self`: OS callbacks need no `Mutex<Option<_>>`).
+    #[derive(Debug)]
+    pub(crate) struct Sender<T>(oneshot::Sender<Result<T, NetError>>);
 
     /// Awaiting half.
-    pub(crate) struct Receiver<T>(Arc<Inner<T>>);
+    #[derive(Debug)]
+    pub(crate) struct Receiver<T>(oneshot::Receiver<Result<T, NetError>>);
 
     /// A new pair.
     pub(crate) fn channel<T>() -> (Sender<T>, Receiver<T>) {
-        let inner = Arc::new(Inner {
-            slot: Mutex::new(Slot::Empty(None)),
-        });
-        (Sender(Arc::clone(&inner)), Receiver(inner))
-    }
-
-    impl<T> Inner<T> {
-        fn fill(&self, result: Result<T, NetError>) {
-            let waker = {
-                let mut slot = super::lock(&self.slot);
-                let Slot::Empty(waker) = &mut *slot else {
-                    return;
-                };
-                let waker = waker.take();
-                *slot = Slot::Full(result);
-                waker
-            };
-            if let Some(w) = waker {
-                w.wake();
-            }
-        }
+        let (tx, rx) = oneshot::channel();
+        (Sender(tx), Receiver(rx))
     }
 
     impl<T> Sender<T> {
         /// Deliver `result`; only the first completion counts.
         pub(crate) fn complete(&self, result: Result<T, NetError>) {
-            self.0.fill(result);
-        }
-    }
-
-    impl<T> Drop for Sender<T> {
-        fn drop(&mut self) {
-            self.0.fill(Err(NetError::Cancelled));
-        }
-    }
-
-    impl<T> std::fmt::Debug for Sender<T> {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("oneshot::Sender")
-        }
-    }
-
-    impl<T> std::fmt::Debug for Receiver<T> {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("oneshot::Receiver")
+            let _ = self.0.complete(result);
         }
     }
 
     impl<T> Future for Receiver<T> {
         type Output = Result<T, NetError>;
 
-        fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-            let mut slot = super::lock(&self.0.slot);
-            match std::mem::replace(&mut *slot, Slot::Done) {
-                Slot::Full(result) => Poll::Ready(result),
-                Slot::Done => Poll::Ready(Err(NetError::Cancelled)),
-                Slot::Empty(mut waker) => {
-                    match &mut waker {
-                        Some(w) => w.clone_from(cx.waker()),
-                        None => waker = Some(cx.waker().clone()),
-                    }
-                    *slot = Slot::Empty(waker);
-                    Poll::Pending
-                }
-            }
+        fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+            Pin::new(&mut self.0)
+                .poll(cx)
+                .map(|r| r.unwrap_or(Err(NetError::Cancelled)))
         }
     }
 }

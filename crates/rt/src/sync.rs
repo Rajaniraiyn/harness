@@ -1,5 +1,7 @@
 //! Executor-agnostic synchronization primitives.
 
+pub use crate::waker::AtomicWaker;
+
 pub mod oneshot {
     //! Single-value channel whose sender completes through `&self`.
     //!

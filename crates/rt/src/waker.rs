@@ -21,7 +21,7 @@ const WAKING: usize = 0b10;
 
 /// A waker slot: [`register`](Self::register) from one task at a time,
 /// [`wake`](Self::wake) / [`take`](Self::take) from anywhere.
-pub(crate) struct AtomicWaker {
+pub struct AtomicWaker {
     state: AtomicUsize,
     waker: UnsafeCell<Option<Waker>>,
 }
@@ -32,8 +32,15 @@ unsafe impl Send for AtomicWaker {}
 // SAFETY: as above.
 unsafe impl Sync for AtomicWaker {}
 
+impl Default for AtomicWaker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl AtomicWaker {
-    pub(crate) fn new() -> Self {
+    /// An empty slot.
+    pub fn new() -> Self {
         Self {
             state: AtomicUsize::new(WAITING),
             waker: UnsafeCell::new(None),
@@ -43,7 +50,7 @@ impl AtomicWaker {
     /// Store `waker` (unless it would wake the same task as the stored one).
     /// A concurrent [`wake`](Self::wake) is never lost: it either takes this
     /// waker or makes this call wake it.
-    pub(crate) fn register(&self, waker: &Waker) {
+    pub fn register(&self, waker: &Waker) {
         match self
             .state
             .compare_exchange(WAITING, REGISTERING, Acquire, Acquire)
@@ -85,7 +92,7 @@ impl AtomicWaker {
     }
 
     /// Take the stored waker out, if no registration is in progress.
-    pub(crate) fn take(&self) -> Option<Waker> {
+    pub fn take(&self) -> Option<Waker> {
         match self.state.fetch_or(WAKING, AcqRel) {
             WAITING => {
                 // SAFETY: WAKING acquired from WAITING: exclusive access.
@@ -100,7 +107,7 @@ impl AtomicWaker {
     }
 
     /// Wake the stored waker, if any.
-    pub(crate) fn wake(&self) {
+    pub fn wake(&self) {
         if let Some(w) = self.take() {
             w.wake();
         }

@@ -673,27 +673,24 @@ fn take_slot(slot: &cell::Cell<Slot>) -> Option<Runnable> {
 /// Run `task` as one worker turn of an async lane of `pool`, then the tasks
 /// it hands over through the LIFO slot (at most [`TURN_BUDGET`]); a leftover
 /// is re-queued on its own scheduler. Never nests (OS callbacks don't).
-/// Alarms left without sleeps are disarmed once, at the end of the turn.
 pub(crate) fn run_turn(task: Runnable, pool: &dyn WorkerPool) {
     // SAFETY: only the lifetime changes; the TLS copy is cleared (by
     // `EndTurn`, even on unwind) before `pool`'s borrow ends.
     let pool = unsafe { mem::transmute::<&dyn WorkerPool, &'static dyn WorkerPool>(pool) };
-    crate::time::defer_disarm(|| {
-        SLOT.with(|slot| {
-            slot.set(Slot::Empty);
-            POOL.set(Some(NonNull::from(pool)));
-            let end = EndTurn(slot);
-            // Each run hands over the slot's task, if any; one still there
-            // after the budget is the rest.
-            let rest = (0..TURN_BUDGET).try_fold(task, |task, _| {
-                task.run();
-                take_slot(slot)
-            });
-            drop(end);
-            if let Some(t) = rest {
-                t.requeue();
-            }
+    SLOT.with(|slot| {
+        slot.set(Slot::Empty);
+        POOL.set(Some(NonNull::from(pool)));
+        let end = EndTurn(slot);
+        // Each run hands over the slot's task, if any; one still there
+        // after the budget is the rest.
+        let rest = (0..TURN_BUDGET).try_fold(task, |task, _| {
+            task.run();
+            take_slot(slot)
         });
+        drop(end);
+        if let Some(t) = rest {
+            t.requeue();
+        }
     });
 }
 
