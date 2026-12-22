@@ -213,7 +213,16 @@ impl Error {
         }
         Self {
             message,
-            transient: matches!(status, 408 | 409 | 429 | 500..),
+            // Waiting does not fill an account.
+            transient: matches!(status, 408 | 409 | 429 | 500..)
+                && ![
+                    "insufficient_quota",
+                    "credit_balance",
+                    "spend_limit",
+                    "usage_limit",
+                ]
+                .iter()
+                .any(|code| body.contains(code)),
             retry_after: retry_after
                 .and_then(|s| s.trim().parse().ok())
                 .map(Duration::from_secs),

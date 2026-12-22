@@ -168,7 +168,8 @@ pub enum Block {
     Thinking {
         /// Readable text (may be empty).
         text: String,
-        /// See [`Block`]. Without it the block cannot be sent again.
+        /// See [`Block`]. Empty where the provider gave nothing: the
+        /// first-party ones refuse such reasoning, others want it back.
         native: String,
     },
     /// The model wants a tool run.
@@ -305,8 +306,8 @@ impl Reply {
     ///   nothing to the model.
     /// - Tool calls: exactly those of [`calls`](Self::calls), which the log
     ///   answers.
-    /// - Thinking (with its `native` part) and raw blocks: only to the
-    ///   protocol they came from, and thinking only ahead of something else.
+    /// - Thinking and raw blocks: only to the protocol they came from, and
+    ///   thinking only ahead of something else.
     /// - Blank text: never (providers refuse it).
     pub fn replay<'a>(&'a self, protocol: &str) -> impl Iterator<Item = &'a Block> {
         let own = self.protocol == protocol;
@@ -320,7 +321,9 @@ impl Reply {
         let keep = move |(i, b): (usize, &'a Block)| match b {
             Block::Text { text: t, .. } => text && !t.trim().is_empty(),
             Block::ToolCall { .. } => calls && i >= live,
-            Block::Thinking { native, .. } => rest && own && i >= live && !native.is_empty(),
+            Block::Thinking { text, native } => {
+                rest && own && i >= live && !(native.is_empty() && text.is_empty())
+            }
             Block::Raw { kind, .. } => rest && own && (i >= live || kind == "fallback"),
         };
         let blocks = self.content.iter().enumerate();

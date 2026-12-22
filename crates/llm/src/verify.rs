@@ -634,6 +634,12 @@ mod tests {
         let e = Error::status(429, Some("7"), br#"{"error":{"message":"slow down"}}"#);
         assert_eq!(e.to_string(), "HTTP 429: slow down");
         assert!(e.transient && e.retry_after.is_some_and(|d| d.as_secs() == 7));
+        let e = Error::status(
+            429,
+            None,
+            br#"{"error":{"message":"x","code":"project_spend_limit_exceeded"}}"#,
+        );
+        assert!(!e.transient, "no use in waiting");
         assert_eq!(
             Error::status(502, None, b"<html>\n").to_string(),
             "HTTP 502"
@@ -781,6 +787,62 @@ mod tests {
         assert!(
             !format!("{r:?} {proxy:?}", r = proxy.models(None)).contains("\"k\""),
             "no key in debug output"
+        );
+    }
+
+    /// Reasoning nobody sealed goes back to servers that made it so, and not
+    /// to those that refuse it.
+    #[test]
+    fn open_reasoning() {
+        let item =
+            r#"{"type":"reasoning","id":"rs","content":[{"type":"reasoning_text","text":"hm"}]}"#;
+        for (home, away, native) in [
+            (
+                Provider::anthropic("k"),
+                Provider::new(&crate::Anthropic, "h", "k"),
+                "",
+            ),
+            (
+                Provider::openai("k"),
+                Provider::new(&crate::OpenAi, "h", "k"),
+                item,
+            ),
+        ] {
+            let reply = Reply {
+                protocol: home.protocol.name(),
+                content: vec![
+                    Block::Thinking {
+                        text: "hm".into(),
+                        native: native.into(),
+                    },
+                    Block::text("ok".into()),
+                ],
+                stop: Stop::End,
+                ..Reply::default()
+            };
+            let log = [
+                Message::user("hi"),
+                Message::Assistant(reply),
+                Message::user("so"),
+            ];
+            let sent = |to: &Provider| to.request(&Prompt::new("m", &log)).body.expect("a body");
+            assert!(!sent(&home).contains("hm"));
+            assert!(sent(&away).contains("hm"), "{}", sent(&away));
+        }
+    }
+
+    /// `OpenAI` caches what is ahead of the conversation only as a message.
+    #[test]
+    fn instructions_are_cached() {
+        let body = Provider::openai("k").request(&Prompt {
+            system: "S",
+            ..Prompt::new("gpt-6.3-astra", &[Message::user("hi")])
+        });
+        let body = body.body.expect("a body");
+        let first = r#""input":[{"type":"message","role":"developer","content":"S"},"#;
+        assert!(
+            body.contains(first) && !body.contains("instructions"),
+            "{body}"
         );
     }
 

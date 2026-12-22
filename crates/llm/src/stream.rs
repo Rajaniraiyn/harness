@@ -11,7 +11,7 @@ use sse::{Sse, TooLong};
 pub enum Delta<'a> {
     /// More prose.
     Text(&'a str),
-    /// More reasoning.
+    /// More reasoning; empty where it begins.
     Thinking(&'a str),
     /// A tool call begins.
     Call {
@@ -43,7 +43,8 @@ impl Draft {
     pub fn block(&mut self, slot: u64, block: Block, show: Show<'_>) {
         match &block {
             Block::Text { text, .. } if !text.is_empty() => show(Delta::Text(text)),
-            Block::Thinking { text, .. } if !text.is_empty() => show(Delta::Thinking(text)),
+            // Told even without text: there may never be any.
+            Block::Thinking { text, .. } => show(Delta::Thinking(text)),
             Block::ToolCall { name, .. } => show(Delta::Call { name }),
             _ => {}
         }

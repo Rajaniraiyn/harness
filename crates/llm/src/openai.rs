@@ -5,7 +5,7 @@ use alloc::vec::Vec;
 use json::{Decode, Encode, Raw, With, Writer};
 
 use crate::encode::{Turn, answers, capacity, input, items, parts, turns};
-use crate::message::{Block, Image, Message, Part, Stop};
+use crate::message::{Block, Image, Part, Stop};
 use crate::provider::{Error, Model, ModelPage, Prompt, Protocol, Provider};
 use crate::stream::{Draft, Show};
 
@@ -138,7 +138,20 @@ struct Identity<'a> {
     phase: Option<Cow<'a, str>>,
 }
 
-fn write_input(messages: &[Message], w: &mut Writer) {
+/// Whether the server itself can read this reasoning again (else its text is
+/// all there is).
+fn sealed(item: &str) -> bool {
+    matches!(
+        json::decode(item),
+        Ok(Output::Reasoning {
+            encrypted_content: Some(_)
+        })
+    )
+}
+
+/// `first_party`: the server takes only reasoning it can [read](sealed), and
+/// `system` is the first message, where it is cached.
+fn write_input(p: &Prompt<'_>, first_party: bool, w: &mut Writer) {
     let message = |role, content| Input::Message {
         role,
         id: None,
@@ -147,7 +160,10 @@ fn write_input(messages: &[Message], w: &mut Writer) {
         content,
     };
     w.lit("[");
-    for turn in turns(messages, NAME) {
+    if first_party && !p.system.is_empty() {
+        message("developer", Content::Text(p.system)).encode(w);
+    }
+    for turn in turns(p.messages, NAME) {
         match turn {
             Turn::User(parts) => message("user", Content::Parts(parts)).encode(w),
             Turn::Assistant(reply, at) => {
@@ -167,6 +183,8 @@ fn write_input(messages: &[Message], w: &mut Writer) {
                                 _ => message("assistant", Content::Text(text)).encode(w),
                             }
                         }
+                        Block::Thinking { native: json, .. }
+                            if json.is_empty() || (first_party && !sealed(json)) => {}
                         Block::Thinking { native: json, .. } | Block::Raw { json, .. } => {
                             Input::Raw(Raw::trusted(json)).encode(w);
                         }
@@ -363,11 +381,8 @@ fn finish(item: Raw<'_>, block: &mut Block) -> Result<(), Error> {
         (Output::Message { id, phase }, Block::Text { native, .. }) => {
             *native = json::encode(&Identity { id, phase });
         }
-        (Output::Reasoning { encrypted_content }, Block::Thinking { native, .. }) => {
-            // Without it the server could not read its own reasoning again.
-            if encrypted_content.is_some() {
-                item.text().clone_into(native);
-            }
+        (Output::Reasoning { .. }, Block::Thinking { native, .. }) => {
+            item.text().clone_into(native);
         }
         (
             Output::FunctionCall {
@@ -422,7 +437,8 @@ impl Protocol for OpenAi {
         headers.extend(to.bearer_header());
     }
 
-    fn prompt(&self, _: &Provider, p: &Prompt<'_>) -> (&'static str, String) {
+    fn prompt(&self, to: &Provider, p: &Prompt<'_>) -> (&'static str, String) {
+        let first_party = to.base == Self::BASE;
         let tools = p.tools.iter().map(|t| Function {
             name: &t.name,
             description: &t.description,
@@ -440,9 +456,9 @@ impl Protocol for OpenAi {
                 effort: p.effort,
                 summary,
             }),
-            instructions: (!p.system.is_empty()).then_some(p.system),
+            instructions: (!first_party && !p.system.is_empty()).then_some(p.system),
             tools: (!p.tools.is_empty()).then(|| tools.collect()),
-            input: With(|w: &mut Writer| write_input(p.messages, w)),
+            input: With(|w: &mut Writer| write_input(p, first_party, w)),
         }
         .encode(&mut w);
         ("/responses", w.finish())

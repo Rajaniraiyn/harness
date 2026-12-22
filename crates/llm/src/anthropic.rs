@@ -172,7 +172,12 @@ fn result<'a>((id, r): (Cow<'a, str>, &'a ToolResult)) -> Content<'a> {
     }
 }
 
-fn write_messages(messages: &[Message], w: &mut Writer) {
+/// `signed`: without its signature, reasoning is refused.
+fn write_messages(messages: &[Message], signed: bool, w: &mut Writer) {
+    let known = |(_, b): &(_, &Block)| match b {
+        Block::Thinking { native, .. } => !signed || !native.is_empty(),
+        _ => true,
+    };
     w.lit("[");
     for turn in turns(messages, NAME) {
         match turn {
@@ -183,7 +188,9 @@ fn write_messages(messages: &[Message], w: &mut Writer) {
             .encode(w),
             Turn::Assistant(reply, at) => Entry {
                 role: "assistant",
-                content: With(|w: &mut Writer| list(w, items(reply, at, NAME).map(content))),
+                content: With(|w: &mut Writer| {
+                    list(w, items(reply, at, NAME).filter(known).map(content));
+                }),
             }
             .encode(w),
             Turn::Tools(results, reply, at) => Entry {
@@ -449,7 +456,7 @@ impl Protocol for Anthropic {
                 text: p.system,
                 cache_control: Ephemeral {},
             }]),
-            messages: With(|w: &mut Writer| write_messages(p.messages, w)),
+            messages: With(|w: &mut Writer| write_messages(p.messages, first_party, w)),
         }
         .encode(&mut w);
         ("/v1/messages", w.finish())
