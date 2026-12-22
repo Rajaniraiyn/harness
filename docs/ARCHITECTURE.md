@@ -99,7 +99,7 @@ Every property is written once and run at whichever layer you ask for.
 | L2 fuzz | the same harnesses, coverage-guided (libFuzzer) | `mise run fuzz <crate> <harness>` | minutes–hours |
 | L3 simulation | whole app under seeds: virtual time, faults, reordering | `mise run dst [--seeds N] [--seed S]` | minutes |
 | L4 proof | the same properties under Kani (all inputs up to a bound); arithmetic under Verus (no bound) | `mise run prove [crate]` | a second if nothing changed, else up to minutes |
-| L5 UB check | Miri: what threads share under 16 schedules each, then every crate that runs without the OS | `mise run miri` | about 10 min |
+| L5 UB check | Miri: what threads share under 16 schedules each, then every crate that runs without the OS | `mise run miri` | about 12 min |
 | L6 concurrency | loom models of the runtime's primitives and net's body exchange | `mise run loom` | minutes |
 
 `mise run verify` runs lint, L0, L1, L4, end to end and a short L3 sweep; the
