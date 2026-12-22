@@ -66,8 +66,8 @@ Rules:
   (`rt/src/queue/crew.rs`: `verus_spec` attributes other builds do not see;
   `rt/proofs/crew.rs` includes the real module). Parsers over bytes stay with
   Kani, which needs no contracts, only a bound.
-* `mise run prove` skips what already holds (`scripts/prove` says what counts
-  as a change), so keep proofs in the crate whose code they are about.
+* `mise run prove` skips what already holds (each task's `sources` and `depends`
+  in `mise.toml` say what counts as a change), so keep proofs in the crate whose code they are about.
 * What makes a Kani proof slow is the size of its formula, and what makes that
   large is code it need not have looked at:
   * `assume` does not prune: a branch it rules out is still explored. Stub
@@ -113,4 +113,4 @@ crate needs one of these, it takes it as an argument instead.
 * One unsafe operation per block, each with a `// SAFETY:` comment stating the
   invariant and where it is established.
 * Unsafe that does not cross FFI (queues, task cells, slabs) is covered by
-  Miri and by loom models (`cfg(loom)`).
+  Miri, under 16 schedules each, and by loom models (`cfg(loom)`).

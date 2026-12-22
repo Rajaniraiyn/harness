@@ -99,7 +99,7 @@ Every property is written once and run at whichever layer you ask for.
 | L2 fuzz | the same harnesses, coverage-guided (libFuzzer) | `mise run fuzz <crate> <harness>` | minutes–hours |
 | L3 simulation | whole app under seeds: virtual time, faults, reordering | `mise run dst [--seeds N] [--seed S]` | minutes |
 | L4 proof | the same properties under Kani (all inputs up to a bound); arithmetic under Verus (no bound) | `mise run prove [crate]` | a second if nothing changed, else up to minutes |
-| L5 UB check | Miri on unsafe-bearing code that has no FFI | `mise run miri` | about 15 min |
+| L5 UB check | Miri: what threads share under 16 schedules each, then every crate that runs without the OS | `mise run miri` | about 10 min |
 | L6 concurrency | loom models of the runtime's primitives and net's body exchange | `mise run loom` | minutes |
 
 `mise run verify` runs lint, L0, L1, L4, end to end and a short L3 sweep; the
@@ -144,14 +144,14 @@ What sits at which layer:
   `mise run check-targets` checks every OS from any host.
 * Release (`mise run build`): each crate has its own level in `Cargo.toml`,
   speed where bytes flow or keys repaint, size elsewhere. That holds for
-  external crates and, since std is rebuilt too, for std's. `scripts/train`
-  then uses an instrumented build the way people do, and what it recorded
+  external crates and, since std is rebuilt too, for std's. Then the
+  terminal session in `tests/providers.rs` runs on an instrumented build, and what it recorded
   decides again inside each crate: hot functions are inlined and laid out for
   speed, cold ones made small. The profile is recorded with every build, on
   Linux; two builds can differ by a few bytes of layout. A crate whose level
   changes gets new symbol names, so recording and using must share settings
-  (the `record` profile inherits `release`). The steps are in `scripts/build`,
-  the flags and std's levels in `.cargo/dist.toml` and `dist-min.toml`.
+  (the `record` profile inherits `release`). The steps are the
+  `build:*` tasks, the flags and std's levels `.cargo/{dist,dist-min,record}.toml`.
 * `mise run build-min` is for size alone. Both need nightly, for std; plain
   `cargo build --release` works on stable, without std and the profile.
 * The binary links only what it uses (features such as `net/ws`), and starts

@@ -41,15 +41,11 @@ decisions beyond CRATES.md:
 ## Verification
 
 * Kani (8 harnesses): one item-decoder step, one proof per kind of start, for any first byte + ≤ 4
-  following bytes (no panic/stall, in bounds, ≥ 1 byte consumed, ≤ 1 input — totality
+  following bytes (no panic/stall, ≤ 1 input — totality
   over whole inputs follows by induction); `Mods::from_param` for all u32; the
   coalescing plan (`win32::paste_runs`) for all batches ≤ 6; surrogate joining.
 * Not at L4: the `Decoder` state machine itself (stall/gap/paste/compaction). CBMC
-  exceeds the 5 GB lane cap even with a model item decoder (symbolic-length `Vec`
+  exceeds 5 GB even with a model item decoder (symbolic-length `Vec`
   ops), so it is covered at L1/L0: split-vs-blocking, chunk invariance, no-lookahead,
   NeedMore idempotence, early expiry, paste bound, exhaustive 1–2 byte and 14⁴ inputs.
 * Under `cfg(kani)` the CSI table is 3 fields (all a ≤ 5-byte input can hold).
-
-Root changes wanted: a `[profile.fuzz]` (cargo-bolero's default profile) or
-`--profile verify` in `mise run fuzz`; libFuzzer with ASan needs nightly
-(`--sanitizer NONE` works on stable).

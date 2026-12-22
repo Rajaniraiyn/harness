@@ -16,7 +16,7 @@ mise install                  # the toolchain; the rest is installed when a task
 export ANTHROPIC_API_KEY=…    # and/or OPENAI_API_KEY
 mise run dev                  # build and run (dev profile)
 mise run build                # release binary, fast and small: target/dist/harness
-mise run build-min            # the smallest: target/dist/harness-min
+mise run build-min            # the smallest: target/dist/min/harness
 harness fix the failing test  # words are the first message
 git diff | harness            # not on a terminal: plain lines in, replies out
 ```
@@ -81,7 +81,7 @@ implementation: [docs/reference/](docs/reference/).
 | `mise run e2e` | the real binary against local servers for both APIs ([emulate](https://emulate.dev); offline, no keys); `HARNESS_BIN=<path>` tests another build of it |
 | `mise run fuzz <crate> <harness> [secs]` | L2 coverage-guided fuzzing of the same harnesses |
 | `mise run dst [--seeds N \| --seed S \| --check-determinism]` | L3 deterministic simulation of the whole app |
-| `mise run prove [--all] [crate [harness]...]` | L4 proofs (Verus, Kani) of the crates that changed since they last held |
+| `mise run prove` | L4 proofs (Verus, Kani) of what changed since they last held; `prove:vt` for one crate, `mise run --force prove` for all |
 | `mise run miri` | L5 undefined-behaviour check |
 | `mise run loom` | L6 concurrency models of the runtime and the body exchange |
 | `mise run verify` | the everyday gate: lint, L0/L1 and the proofs, e2e, a short DST sweep |
@@ -89,20 +89,9 @@ implementation: [docs/reference/](docs/reference/).
 
 ## Building alongside agents
 
-Heavy commands go through `scripts/q`, a FIFO build queue with two
-lanes so a long proof never blocks a quick check:
-
-| Lane | Slots | Per-job cap | Timeout |
-|---|---|---|---|
-| build | 2 (`--heavy`, fuzzing and `--release` take both) | 4 GB + 1 GB swap | 30 min |
-| kani | 1 | 5 GB, no swap (dies fast instead of thrashing) | 15 min |
-
-An identical request joins the job already queued, or running if no source has
-changed since it began; jobs run detached, so a caller that times out doesn't kill its build. Each run
-is a systemd user scope with a low CPU weight and `CARGO_BUILD_JOBS = nproc / 2`.
-Tune with `Q_SLOTS`, `Q_MEM`, `Q_SWAP`, `Q_TIMEOUT`, `Q_KANI_MEM`, `Q_KANI_TIMEOUT`.
-
-```sh
-scripts/q cargo test -p vt      # queued (or joined); streams the log; exits with cargo's code
-scripts/q status                # what is running / waiting, per lane
-```
+Tasks take turns, machine-wide, through mise's task locks: two cargo commands
+at a time (release builds, Miri and fuzzing run alone), one set of proofs. A
+task that waits says for whom. Each ends after 30 minutes (proofs 15), and no
+prover may take more than 6 GB. A bare `cargo` command waits for nobody, so
+prefer the task. No task needs a script or a POSIX shell but the Kani proofs,
+the fuzzing and the recorded profile (Linux); none has been run on Windows yet.

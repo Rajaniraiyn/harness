@@ -53,7 +53,7 @@ reference: input-and-repl.md §3.5–3.6, §5, §7.4.
   reflow just changed). The sim's stale-frame relaxation now applies only
   to that case (and to apps that don't re-read the size): `TermStats::
   stale_writes` no longer counts writes made after the app read the
-  current size (app: 15 of 2000 seeds stale vs 461 for `mini`).
+  current size (app: 15 of 2000 seeds stale).
 * Esc (menu closed, no search) or Ctrl+C during a reply cancels it
   (status 130 in OSC 133 `D`); errors give `D;1`.
 * An unknown terminal size (`0×0`) is laid out as 80×24 (`os::Size::or_fallback`).
