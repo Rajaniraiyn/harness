@@ -284,7 +284,7 @@ where
     /// # Safety
     /// Caller owns the RUNNING phase.
     unsafe fn complete(&self, out: Outcome<F::Output>) {
-        let orphan = self.stage.with_mut(|p| {
+        self.stage.with_mut(|p| {
             // SAFETY: we own RUNNING (the caller's contract): exclusive access.
             let stage = unsafe { &mut *p };
             let dropped = panic::catch_unwind(AssertUnwindSafe(|| {
@@ -293,16 +293,21 @@ where
                 // when that drop unwinds).
                 unsafe { Pin::new_unchecked(&mut *stage) }.set(Stage::Taken);
             }));
-            let out = match dropped {
+            *stage = Stage::Done(match dropped {
                 Ok(()) => out,
                 Err(p) => failed_drop(out, p),
-            };
-            *stage = Stage::Done(out);
-            let prev = self
-                .update(|s| Some(state::complete(s)))
-                .unwrap_or_else(|s| s);
-            // No JoinHandle: we still own the stage.
-            (prev & JOIN == 0).then(|| mem::replace(stage, Stage::Taken))
+            });
+        });
+        let prev = self
+            .update(|s| Some(state::complete(s)))
+            .unwrap_or_else(|s| s);
+        // From here the stage is the JoinHandle's, if there is one: not even
+        // a reference to it may exist on this side.
+        let orphan = (prev & JOIN == 0).then(|| {
+            self.stage.with_mut(|p| {
+                // SAFETY: no JoinHandle: we still own the stage.
+                unsafe { mem::replace(&mut *p, Stage::Taken) }
+            })
         });
         if let Some(out) = orphan {
             contain(move || drop(out));
