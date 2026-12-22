@@ -136,7 +136,8 @@ pub trait Fs: Send + Sync {
     fn read<'a>(&'a self, path: &'a Path) -> BoxFuture<'a, io::Result<Vec<u8>>>;
     /// Stat a path (following symlinks).
     fn metadata<'a>(&'a self, path: &'a Path) -> BoxFuture<'a, io::Result<Meta>>;
-    /// Replace a file atomically (temporary file in the same directory, then rename).
+    /// Replace a file atomically (temporary file in the same directory, then
+    /// rename). On Unix the new file is readable by its owner only.
     fn write_atomic<'a>(&'a self, path: &'a Path, bytes: Vec<u8>) -> BoxFuture<'a, io::Result<()>>;
 }
 

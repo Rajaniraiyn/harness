@@ -656,10 +656,11 @@ fn save(file: &Path, table: &Table) -> std::io::Result<()> {
     }
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = file.with_extension(format!("{}-{seq}.tmp", std::process::id()));
-    std::fs::write(&tmp, text)?;
-    std::fs::rename(&tmp, file).inspect_err(|_| {
-        let _ = std::fs::remove_file(&tmp);
-    })
+    std::fs::write(&tmp, text)
+        .and_then(|()| std::fs::rename(&tmp, file))
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&tmp);
+        })
 }
 
 #[cfg(test)]

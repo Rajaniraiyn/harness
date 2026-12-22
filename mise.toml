@@ -71,8 +71,13 @@ run = "cargo --config .cargo/dist-min.toml build --profile min -p harness --targ
 
 [tasks.lint]
 extends = "cargo"
-description = "rustfmt and clippy on the host, warnings are errors"
-run = ["cargo fmt --all --check", "cargo clippy --workspace --all-targets -- -D warnings"]
+description = "rustfmt, clippy and rustdoc on the host, warnings are errors"
+env = { RUSTDOCFLAGS = "-D warnings" }
+run = [
+  "cargo fmt --all --check",
+  "cargo clippy --workspace --all-targets -- -D warnings",
+  "cargo doc --workspace --no-deps --keep-going",
+]
 
 [tasks.check-targets]
 extends = "cargo"

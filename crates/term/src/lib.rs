@@ -3,7 +3,7 @@
 //! * [`Tty`]: [`os::Terminal`] on a Unix tty (termios) or a Windows console,
 //!   with a non-interactive fallback when stdin/stdout are not terminals.
 //! * [`RealFs`]: [`os::Fs`] on the real filesystem via `rt::spawn_blocking`.
-//! * [`env`]: the [`os::Env`] the app starts with.
+//! * [`env()`]: the [`os::Env`] the app starts with.
 //!
 //! One raw session per process (a lease; a second gets
 //! [`io::ErrorKind::ResourceBusy`]). Whatever way the process ends while raw —

@@ -197,7 +197,7 @@ enum Cancel {
 const MAX_STEPS: usize = 7;
 
 /// What to leave out of a generated session, one bit each: the first
-/// [`Shrink::CALM`] turn a source of trouble off, the rest skip a step.
+/// `Shrink::CALM` turn a source of trouble off, the rest skip a step.
 ///
 /// The generator applies it, so every shrunk session is a valid one (turn
 /// numbers, waits and recalls agree) and any combination may be tried.

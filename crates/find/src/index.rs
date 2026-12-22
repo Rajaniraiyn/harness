@@ -55,7 +55,7 @@ pub enum IndexError {
         /// Zero-based entry number.
         at: u32,
     },
-    /// More listed bytes than [`MAX_EXPANSION`] per input byte (hostile v4).
+    /// More listed bytes than `MAX_EXPANSION` per input byte (hostile v4).
     Expansion,
     /// A split index (`link` extension, `core.splitIndex`): most entries are
     /// in a shared file this does not read.

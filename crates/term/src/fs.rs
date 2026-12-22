@@ -62,17 +62,19 @@ fn temp_path(path: &Path) -> io::Result<PathBuf> {
 
 /// Temp file in the same directory, written and flushed to disk, then
 /// renamed over `path` (`MoveFileExW(REPLACE_EXISTING)` on Windows). The
-/// parent directory is created if missing (e.g. a fresh state dir).
+/// parent directory is created if missing (e.g. a fresh state dir). On Unix
+/// only the owner can read the result: prompts may hold secrets.
 fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir)?;
     }
     let tmp = temp_path(path)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     let r = (|| {
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)?;
+        let mut f = options.open(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
         drop(f);
@@ -88,6 +90,27 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
 mod tests {
     use super::RealFs;
     use os::Fs as _;
+
+    #[cfg(unix)]
+    #[test]
+    #[cfg_attr(miri, ignore = "calls Miri does not know")]
+    fn written_files_are_private() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = std::env::current_dir()
+            .unwrap()
+            .join("../../target/term-fs-test")
+            .join(format!("{}-private", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("history");
+        // A file an older version left readable by everyone.
+        std::fs::write(&file, "old").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        super::write_atomic(&file, b"new").unwrap();
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     #[cfg_attr(miri, ignore = "calls Miri does not know")]

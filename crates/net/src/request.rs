@@ -64,11 +64,12 @@ impl Request {
     /// [`NetError::Invalid`] for an invalid name or value.
     pub fn header<K, V>(mut self, name: K, value: V) -> Result<Self, NetError>
     where
-        HeaderName: TryFrom<K>,
+        K: AsRef<str>,
         HeaderValue: TryFrom<V>,
     {
-        let name =
-            HeaderName::try_from(name).map_err(|_| NetError::Invalid("header name".into()))?;
+        let name = name.as_ref();
+        let name = HeaderName::try_from(name)
+            .map_err(|_| NetError::Invalid(format!("header name {name:?}")))?;
         let mut value = HeaderValue::try_from(value)
             .map_err(|_| NetError::Invalid(format!("header value for {name:?}")))?;
         if crate::policy::CREDENTIAL_HEADERS.contains(&name) {
@@ -114,7 +115,7 @@ mod tests {
         let req = Request::get("https://x").header("ok", "1").unwrap();
         assert!(matches!(
             req.clone().header("bad name", "v"),
-            Err(NetError::Invalid(_))
+            Err(NetError::Invalid(m)) if m.contains("\"bad name\"")
         ));
         assert!(matches!(
             req.clone().header("x", "bad\nvalue"),
