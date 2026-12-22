@@ -1,6 +1,7 @@
 //! Candidates (files and synthesized folders) and their ranking.
 
 use core::cmp::Reverse;
+use core::iter::zip;
 
 use crate::Hash;
 use crate::index::{self, IndexError};
@@ -141,28 +142,41 @@ impl Files {
         f
     }
 
-    /// Each file, then every folder the first time a path enters it. Sorted
-    /// paths that share a prefix are contiguous, so comparing with the
-    /// previous path finds each folder once.
+    /// Every folder the first time a path enters it, then the file. Paths
+    /// that share a folder are contiguous (they are sorted), so each path
+    /// goes on from the deepest folder it shares with the one before: only
+    /// the rest of it is looked at, once.
     fn index_entries(&mut self) {
+        // The folders the previous path is in: length and mask.
+        let mut folders: Vec<(u16, u32)> = Vec::new();
         let mut prev = "";
-        let mut start = 0;
+        let mut next = 0;
         for path in self.paths.split_terminator('\0') {
-            let at = start;
-            start += path.len() + 1;
+            let start = next as u32;
+            next += path.len() + 1;
             // A file path never ends in `/` (that name is its folder's).
             if path.is_empty() || path.len() > usize::from(u16::MAX) || path.ends_with('/') {
                 continue;
             }
-            for (i, _) in path.match_indices('/') {
-                let dir = &path[..=i];
-                if !prev.starts_with(dir) {
-                    self.entries.push(Entry::new(at, dir));
-                    self.masks.push(score::mask(dir.as_bytes()));
+            let shared = zip(prev.bytes(), path.bytes())
+                .take_while(|(a, b)| a == b)
+                .count();
+            let kept = folders.partition_point(|&(len, _)| usize::from(len) <= shared);
+            folders.truncate(kept);
+            let (mut base, mut mask) = folders.last().copied().unwrap_or_default();
+            for (i, b) in path.bytes().enumerate().skip(usize::from(base)) {
+                mask |= score::class(b);
+                if b == b'/' {
+                    let len = i as u16 + 1;
+                    self.entries.push(Entry { start, len, base });
+                    self.masks.push(mask);
+                    folders.push((len, mask));
+                    base = len;
                 }
             }
-            self.entries.push(Entry::new(at, path));
-            self.masks.push(score::mask(path.as_bytes()));
+            let len = path.len() as u16;
+            self.entries.push(Entry { start, len, base });
+            self.masks.push(mask);
             prev = path;
         }
     }

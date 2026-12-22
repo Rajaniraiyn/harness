@@ -37,17 +37,30 @@ pub(crate) fn mask(s: &[u8]) -> u32 {
     s.iter().fold(0, |m, &b| m | class(b))
 }
 
-fn class(b: u8) -> u32 {
-    match b.to_ascii_lowercase() {
-        c @ b'a'..=b'z' => 1 << (c - b'a'),
-        b'0'..=b'9' => 1 << 26,
-        b'.' => 1 << 27,
-        b'/' => 1 << 28,
-        b'_' => 1 << 29,
-        b'-' => 1 << 30,
-        0x80.. => 1 << 31,
-        _ => 0,
-    }
+/// The bit of `b`'s class, none for other characters: from a table, as every
+/// byte of every path goes through here.
+#[inline]
+pub(crate) fn class(b: u8) -> u32 {
+    /// The bit's number; 32 falls off the end.
+    const BIT: [u8; 256] = {
+        let mut bit = [32; 256];
+        let mut b = 0;
+        while b < 256 {
+            bit[b] = match (b as u8).to_ascii_lowercase() {
+                c @ b'a'..=b'z' => c - b'a',
+                b'0'..=b'9' => 26,
+                b'.' => 27,
+                b'/' => 28,
+                b'_' => 29,
+                b'-' => 30,
+                0x80.. => 31,
+                _ => 32,
+            };
+            b += 1;
+        }
+        bit
+    };
+    (1_u64 << BIT[usize::from(b)]) as u32
 }
 
 /// One query character: its first byte, then the rest of its UTF-8 sequence
