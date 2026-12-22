@@ -10,15 +10,20 @@
 )]
 
 mod common;
+#[path = "common/emulate.rs"]
+mod emulate;
+#[path = "common/pty.rs"]
+mod pty;
 
+use std::fmt::Write as _;
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::net::TcpStream;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-/// Generous: Node starts slowly on a busy machine.
-const LIMIT: Duration = Duration::from_secs(30);
+use emulate::Server;
+use pty::Terminal;
 
 /// A request as the server understood it.
 #[derive(Debug, json::Decode)]
@@ -46,44 +51,14 @@ struct Part {
     output: String,
 }
 
-/// One `emulate` process, answering by its rules.
-struct Server {
-    child: Child,
-    port: u16,
-    dir: PathBuf,
+fn tmp(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name)
 }
 
+/// How the tests talk to it.
 impl Server {
     fn start(name: &str, rules: &str) -> Self {
-        Self::seeded(name, &format!(r#"{{"ai":{{"rules":[{rules}]}}}}"#))
-    }
-
-    /// With a whole seed file, YAML or the JSON that YAML includes.
-    fn seeded(name: &str, seed: &str) -> Self {
-        let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
-        std::fs::create_dir_all(&dir).expect("a directory");
-        let file = dir.join("seed.yaml");
-        std::fs::write(&file, seed).expect("the rules");
-        // Free now, and very likely still when the server asks for it.
-        let port = TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr());
-        let port = port.expect("a port").port();
-        let child = Command::new("emulate")
-            .args(["start", "--service", "ai", "--port", &port.to_string()])
-            .arg("--seed")
-            .arg(&file)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .spawn()
-            .expect("emulate, from `mise run e2e`");
-        let mut server = Self { child, port, dir };
-        let end = Instant::now() + LIMIT;
-        while TcpStream::connect(("127.0.0.1", port)).is_err() {
-            let gone = server.child.try_wait().expect("its status");
-            assert!(gone.is_none(), "emulate ended: {gone:?}");
-            assert!(Instant::now() < end, "emulate does not listen");
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        server
+        Self::seeded(tmp(name), &format!(r#"{{"ai":{{"rules":[{rules}]}}}}"#))
     }
 
     /// What it was asked so far.
@@ -108,36 +83,30 @@ impl Server {
         (out.status.code(), text)
     }
 
-    /// The binary (`HARNESS_BIN` names another build of it) with one provider.
+    /// The binary with one provider, reading and writing pipes.
     fn spawn(&self, format: &str, args: &[&str]) -> Child {
-        let url = format!("http://127.0.0.1:{}", self.port);
+        let mut cmd = self.command(format);
+        cmd.args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit());
+        cmd.spawn().expect("the binary")
+    }
+
+    fn command(&self, format: &str) -> Command {
         let mut cmd = Command::new(common::binary());
         // Nothing of the caller's: no keys, no proxies, no history file.
         cmd.env_clear()
-            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .envs(
+                ["PATH", "LLVM_PROFILE_FILE"].map(|k| (k, std::env::var_os(k).unwrap_or_default())),
+            )
             .env("XDG_STATE_HOME", &self.dir)
-            .current_dir(&self.dir)
-            .args(args);
-        if format == CLAUDE {
-            cmd.env("ANTHROPIC_API_KEY", "k")
-                .env("ANTHROPIC_BASE_URL", url);
-        } else {
-            cmd.env("OPENAI_API_KEY", "k")
-                .env("OPENAI_BASE_URL", format!("{url}/v1"))
-                .env("HARNESS_MODEL", "gpt-x");
+            .current_dir(&self.dir);
+        self.serve(&mut cmd);
+        if format != CLAUDE {
+            cmd.env("HARNESS_MODEL", "gpt-x");
         }
-        cmd.stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .expect("the binary")
-    }
-}
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        cmd
     }
 }
 
@@ -276,7 +245,12 @@ fn play(name: &str, test: impl Fn(&Server, &str) + Sync) {
     std::thread::scope(|s| {
         for format in FORMATS {
             let test = &test;
-            s.spawn(move || test(&Server::seeded(&format!("{name}-{format}"), PLAY), format));
+            s.spawn(move || {
+                test(
+                    &Server::seeded(tmp(&format!("{name}-{format}")), PLAY),
+                    format,
+                );
+            });
         }
     });
 }
@@ -342,5 +316,165 @@ fn a_long_answer_streams() {
             reads > 50 && first < all / 2,
             "{reads} reads, {first:?} of {all:?}"
         );
+    });
+}
+
+/// A git index of 20,000 files in `dir`, for `@` to search.
+fn work_tree(dir: &Path) {
+    const NAMES: [&str; 12] = [
+        "engine", "widget", "store", "route", "model", "parser", "queue", "token", "editor",
+        "frame", "driver", "socket",
+    ];
+    let mut index = String::new();
+    for n in 0..20_000usize {
+        let [a, b, c] = [n % 12, n / 12 % 12, n * 7 % 12].map(|i| NAMES[i]);
+        writeln!(index, "100644 {:040}\t{a}/{b}/{c}{n}.rs", 1).expect("a string");
+    }
+    let git = |args: &[&str]| {
+        let mut cmd = Command::new("git");
+        cmd.args(args)
+            .current_dir(dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .stdin(Stdio::piped());
+        let mut child = cmd.spawn().expect("git");
+        let mut stdin = child.stdin.take().expect("a pipe");
+        stdin.write_all(index.as_bytes()).ok(); // `init` does not read it
+        drop(stdin);
+        assert!(child.wait().expect("its end").success(), "git {args:?}");
+    };
+    git(&["init", "-q"]);
+    git(&["update-index", "--index-info"]);
+}
+
+impl Terminal {
+    /// Type `keys` as a person does: one at a time, each one drawn before
+    /// the next.
+    fn keys(&mut self, keys: &str) {
+        let mut rest = keys;
+        while let Some(c) = rest.chars().next() {
+            let end = match rest.strip_prefix("\x1b[") {
+                Some(sequence) => {
+                    let last = |c: char| c.is_ascii_alphabetic() || c == '~';
+                    3 + sequence.find(last).expect("a whole sequence")
+                }
+                None => c.len_utf8(),
+            };
+            let (key, later) = rest.split_at(end);
+            self.type_in(key.as_bytes());
+            rest = later;
+            let mut quiet = Duration::from_millis(20);
+            while self.read(quiet).expect("a terminal") {
+                quiet = Duration::from_millis(1);
+            }
+        }
+    }
+
+    /// The exit code, once it has written the last.
+    fn end(mut self) -> Option<i32> {
+        while self.read(pty::LIMIT).is_ok_and(|more| more) {}
+        self.child.wait().expect("its end").code()
+    }
+}
+
+/// A sitting at the terminal: typing, editing, a paste, `@` mentions,
+/// history, resizes, long replies and tools with much output. `mise run
+/// build` records what is hot from exactly this, so it also has to be what
+/// people do most.
+#[test]
+#[ignore = "needs emulate: mise run e2e"]
+fn a_session_at_the_terminal() {
+    const LEFT: &str = "\x1b[D";
+    const RIGHT: &str = "\x1b[C";
+    const UP: &str = "\x1b[A";
+    const DOWN: &str = "\x1b[B";
+    const LOOP: &str = "i=0; while [ $i -lt 400 ]; do echo line $i of the output; i=$((i+1)); done";
+    let line = "a reply is made of words, some short and some considerably longer; `code`, \
+                **marks** and naïve “quotes” … 東京 на русском 🚀 C:/dir 3.14 {x: [1, 2]} ";
+    let words = format!("{}THE END", format!("{}\\n", line.repeat(4)).repeat(120));
+    let tools = ["bash", "sh"].map(|shell| {
+        let call = format!(
+            r#"{{"type":"tool_call","name":"{shell}","arguments":{{"command":"{LOOP}"}}}}"#
+        );
+        format!(
+            r#"{{"id":"{shell}","match":{{"textContains":"run it","tool":"{shell}","hasToolResult":false}},
+                "reply":[{{"type":"text","text":"Two at once."}},{call},{call}]}}"#
+        )
+    });
+    let rules = format!(
+        r#"{},{{"id":"words","reply":[{{"type":"reasoning","text":"{}"}},{{"type":"text","text":"{words}"}}]}}"#,
+        tools.join(","),
+        line.repeat(10),
+    );
+    std::thread::scope(|s| {
+        for format in FORMATS {
+            let rules = &rules;
+            s.spawn(move || {
+                let server = Server::start(&format!("session-{format}"), rules);
+                work_tree(&server.dir);
+                let mut t = Terminal::start(&mut server.command(format));
+                t.wait("message");
+                pty::set_size(&t.master, 100, 40);
+                let ask = |t: &mut Terminal, text: &str| {
+                    t.keys(text);
+                    t.type_in(b"\r");
+                    t.wait("THE END");
+                    t.wait(" out");
+                };
+
+                t.keys(&"A question that wraps, with 東京 and some naïve words in it. ".repeat(6));
+                t.keys(&format!("{}inserted here ", LEFT.repeat(40)));
+                t.keys(&"\x7f".repeat(10));
+                t.keys(&format!(
+                    "{}{}",
+                    [UP, DOWN].concat().repeat(5),
+                    RIGHT.repeat(20)
+                ));
+                // Word left, delete a word, both ends, delete to the start.
+                t.keys("\x1b[1;5D\x17\x01\x05\x15");
+                t.type_in("\x1b[200~pasted naïve text\nover two lines\x1b[201~ ".as_bytes());
+                t.keys("@");
+                t.wait("driver/");
+                t.keys(&format!(
+                    "widpars{}store/token12{DOWN}\t ",
+                    "\x7f".repeat(7)
+                ));
+                ask(&mut t, "what is this?");
+                pty::set_size(&t.master, 70, 30);
+                ask(&mut t, "run it");
+                pty::set_size(&t.master, 120, 40);
+                t.keys("\x12quest");
+                t.keys("\x1b");
+                // A lone Esc is one only after a pause.
+                std::thread::sleep(Duration::from_millis(100));
+                t.keys(&format!("\x15/he\t\x15{UP}{DOWN}\x15"));
+                ask(&mut t, "and in the end?");
+                t.type_in(b"\x03\x04");
+                assert_eq!(t.end(), Some(0), "{format}");
+
+                let calls = server.calls();
+                let [first, _, _, last] = &calls[..] else {
+                    panic!("{} calls", calls.len());
+                };
+                let (users, results) = said(last);
+                let [question, "run it", "and in the end?"] = users[..] else {
+                    panic!("{users:?}");
+                };
+                assert_eq!(said(first).0, [question]);
+                assert!(
+                    question.contains("pasted naïve text\nover two lines")
+                        && question.contains("token")
+                        && question.ends_with("what is this?"),
+                    "{question:?}"
+                );
+                assert_eq!(results.len(), 2);
+                for result in results {
+                    assert!(result.contains("line 399 of the output"), "{result}");
+                }
+
+                let (status, out) = server.harness(format, &[], "tell me\nrun it\n");
+                assert_eq!((status, out.matches("THE END").count()), (Some(0), 2));
+            });
+        }
     });
 }
