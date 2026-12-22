@@ -28,6 +28,7 @@ async fn write(conn: &mut Box<dyn Conn>, bytes: &[u8]) {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "Miri has no Unix sockets")]
 fn the_first_starts_the_hub_and_the_next_finds_it() {
     let dir = dir("first");
     let mut started = None;
@@ -60,6 +61,7 @@ fn the_first_starts_the_hub_and_the_next_finds_it() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "Miri has no Unix sockets")]
 fn a_crashed_hub_is_replaced() {
     let dir = dir("crash");
     // The listener is gone, its file is not.
@@ -94,6 +96,7 @@ fn a_directory_others_can_use_is_refused() {
 /// to serve it, and there is never more than one. Now and then all of them
 /// wait until the hub has left, so that there are many.
 #[test]
+#[cfg_attr(miri, ignore = "Miri has no Unix sockets")]
 fn nobody_is_lost_between_two_hubs() {
     const ROUNDS: usize = 200;
     const PAUSE: usize = 5;
