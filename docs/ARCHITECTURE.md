@@ -141,9 +141,18 @@ What sits at which layer:
 
 * Dev builds: many small crates, `opt-level = 0` for ours and 3 for deps,
   `mold` on Linux, `cargo check` across every OS target from any host.
-* Release: size by default, speed where bytes flow or keys repaint, measured.
-  Size and startup are tracked by `mise run size`; `mise run build-min`
-  (nightly) also rebuilds std for size.
+* Release (`mise run build`): each crate has its own level in `Cargo.toml`,
+  speed where bytes flow or keys repaint, size elsewhere. That holds for
+  external crates and, since std is rebuilt too, for std's. `scripts/train`
+  then uses an instrumented build the way people do, and what it recorded
+  decides again inside each crate: hot functions are inlined and laid out for
+  speed, cold ones made small. The profile is recorded with every build, on
+  Linux; two builds can differ by a few bytes of layout. A crate whose level
+  changes gets new symbol names, so recording and using must share settings
+  (the `record` profile inherits `release`).
+* `mise run build-min` is for size alone. Both need nightly, for std; plain
+  `cargo build --release` works on stable, without std and the profile.
+* `mise run size` shows both.
 * The binary links only what it uses (features such as `net/ws`), and starts
   without the OS HTTP stack: that loads when the user begins to type.
 * One set of derives of our own (`json-derive`, on `syn`): build time only,

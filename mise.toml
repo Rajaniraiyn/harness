@@ -28,7 +28,7 @@ run = "cargo run --"
 
 [tasks.play]
 description = "Try it offline: the release binary (or another: mise run play <binary>) against scripted replies (tests/play.yaml). Ask it to \"summarize this repo\", or \"what is the meaning of life\"; /model gpt-5 switches to the other API"
-usage = 'arg "[binary]" default="target/release/harness"'
+usage = 'arg "[binary]" default="target/dist/harness"'
 raw = true
 quiet = true
 run = '''
@@ -48,31 +48,61 @@ env -u HARNESS_MODEL ANTHROPIC_API_KEY=offline ANTHROPIC_BASE_URL="$url" \
 '''
 
 [tasks.build]
-description = "Release binary: target/release/harness"
+description = "Release binary, for speed and size (nightly): target/dist/harness. std is rebuilt with it, and on Linux a recorded session tells the compiler what is hot"
+env = { SPEED = "-Zlocation-detail=none -Cforce-unwind-tables=no -Cllvm-args=-enable-machine-outliner=optimistic-pgo" }
 run = '''
-# Packed relative relocations: about 20 KB less (see build-min).
-case "$(uname -s)" in Linux) export RUSTFLAGS="$RUSTFLAGS -Clink-arg=-Wl,-z,pack-relative-relocs" ;; esac
-scripts/q cargo build --release
+set -e
+sys="$(rustc +nightly --print sysroot)" host="$(rustc +nightly --print host-tuple)"
+# std's hot crates at full speed; without its backtrace symbolizer, which has
+# nothing to work with in a stripped binary (180 KB).
+build() {
+  flags="$1" profile="$2"
+  RUSTFLAGS="$flags" scripts/q cargo +nightly build --profile "$profile" -p harness --target "$host" \
+    -Zbuild-std=std,panic_abort -Zbuild-std-features= \
+    --config "profile.release.package.core.opt-level=3" --config "profile.release.package.alloc.opt-level=3" \
+    --config "profile.release.package.hashbrown.opt-level=3" --config "profile.release.package.compiler_builtins.opt-level=3"
+}
+mkdir -p target/dist
+case "$host" in
+*linux-gnu)
+  # Packed relative relocations need glibc 2.36 (2022).
+  SPEED="$SPEED -Clink-arg=-Wl,-z,pack-relative-relocs"
+  pgo="$PWD/target/pgo"; rm -rf "$pgo/raw"; mkdir -p "$pgo/raw"
+  # The runtime is linked by hand: rustc would put it into `core` as well.
+  cp "$sys/lib/rustlib/$host/lib/"libprofiler_builtins-*.rlib "$pgo/libprofile.a"
+  build "$SPEED -Cprofile-generate=$pgo/raw -Zno-profiler-runtime -Clink-arg=-Wl,-u,__llvm_profile_runtime -Clink-arg=$pgo/libprofile.a" record
+  scripts/train "target/$host/record/harness" "$pgo/raw"
+  "$sys/lib/rustlib/$host/bin/llvm-profdata" merge -o "$pgo/harness.profdata" "$pgo"/raw/*.profraw
+  # Fast is for the code 95% of the counts are in (LLVM: 99%): 90 KB less, and
+  # the same cycles.
+  SPEED="$SPEED -Cprofile-use=$pgo/harness.profdata -Cllvm-args=-profile-summary-cutoff-hot=950000 -Cllvm-args=-profile-summary-cutoff-cold=999900" ;;
+esac
+build "$SPEED" release
+install "target/$host/release/harness" target/dist/harness
+ls -l target/dist/harness
 '''
 
 [tasks.build-min]
-description = "Smallest release binary (nightly): std rebuilt without its backtrace symbolizer, no unwind tables, no panic locations (panic messages stay)."
+description = "Smallest release binary (nightly): target/dist/harness-min. std rebuilt for size, no unwind tables, no panic locations (panic messages stay)."
 # The outliner shares repeated instruction runs: 9 KB less, 3 µs more CPU per key.
 # The inline threshold (5, what opt-level "z" uses, for all of it): 25 KB less,
 # about a tenth more instructions per key.
 env = { RUSTFLAGS = "-Zlocation-detail=none -Cforce-unwind-tables=no -Cllvm-args=-enable-machine-outliner=always -Cllvm-args=-inline-threshold=5" }
 run = '''
-host="$(rustc +nightly -vV | sed -n 's/^host: //p')"
+set -e
+host="$(rustc +nightly --print host-tuple)"
 # Packed relative relocations (glibc 2.36+, 2022): about 10 KB less.
 case "$host" in *linux-gnu) RUSTFLAGS="$RUSTFLAGS -Clink-arg=-Wl,-z,pack-relative-relocs"; export RUSTFLAGS ;; esac
-scripts/q cargo +nightly build --release -p harness --target "$host" -Zbuild-std=std,panic_abort -Zbuild-std-features=optimize_for_size
-ls -l "target/$host/release/harness"
+scripts/q cargo +nightly build --profile min -p harness --target "$host" -Zbuild-std=std,panic_abort -Zbuild-std-features=optimize_for_size
+mkdir -p target/dist
+install "target/$host/min/harness" target/dist/harness-min
+ls -l target/dist/harness-min
 '''
 
 [tasks.size]
-description = "Release binary size (and the largest crates in it)"
-depends = ["build"]
-run = "ls -l target/release/harness* | grep -v '\\.d$'"
+description = "Size of both release binaries"
+depends = ["build", "build-min"]
+run = "ls -l target/dist"
 
 # ── static checks ───────────────────────────────────────────────────────────
 

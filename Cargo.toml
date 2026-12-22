@@ -152,6 +152,9 @@ opt-level = 3
 debug-assertions = true
 overflow-checks = true
 
+# Speed where bytes flow or keys repaint, size everywhere else. What is cold
+# in a fast crate, the profile recorded by `mise run build` makes small again.
+# (Generic code is built where it is used, so with that crate's level.)
 [profile.release]
 lto = "fat"
 codegen-units = 1
@@ -159,25 +162,75 @@ strip = "symbols"
 panic = "abort"
 opt-level = "z"
 
-# Interactive and data-path crates: "z" costs measurable CPU per key / per chunk
-# (reference: 3000-key repaint +44%, 93k-file search +51% vs "s").
-[profile.release.package.paint]
-opt-level = "s"
+[profile.release.package.agent]
+opt-level = 3
+[profile.release.package.app]
+opt-level = 3
 [profile.release.package.edit]
-opt-level = "s"
-[profile.release.package.text]
-opt-level = "s"
+opt-level = 3
 [profile.release.package.find]
-opt-level = "s"
-# Measured against "3": same bulk throughput (~3 GB/s, loopback), 20 µs more
-# per small request, 40 KB less.
-[profile.release.package.rt]
-opt-level = "s"
-[profile.release.package.net]
-opt-level = "s"
+opt-level = 3
+[profile.release.package.json]
+opt-level = 3
+[profile.release.package.llm]
+opt-level = 3
 [profile.release.package.memchr]
+opt-level = 3
+[profile.release.package.paint]
+opt-level = 3
+[profile.release.package.rt]
+opt-level = 3
+[profile.release.package.sse]
+opt-level = 3
+[profile.release.package.text]
+opt-level = 3
+[profile.release.package.unicode-segmentation]
+opt-level = 3
+[profile.release.package.unicode-width]
+opt-level = 3
+[profile.release.package.vt]
 opt-level = 3
 
 [profile.release.build-override]
 opt-level = 3
 codegen-units = 16
+
+# The instrumented build that records the profile: the same settings, or the
+# names in it would not match; a directory of its own.
+[profile.record]
+inherits = "release"
+
+# `mise run build-min`: size first.
+[profile.min]
+inherits = "release"
+
+[profile.min.package.agent]
+opt-level = "z"
+[profile.min.package.app]
+opt-level = "z"
+[profile.min.package.edit]
+opt-level = "s"
+[profile.min.package.find]
+opt-level = "s"
+[profile.min.package.json]
+opt-level = "z"
+[profile.min.package.llm]
+opt-level = "z"
+[profile.min.package.memchr]
+opt-level = 3
+[profile.min.package.net]
+opt-level = "s"
+[profile.min.package.paint]
+opt-level = "s"
+[profile.min.package.rt]
+opt-level = "s"
+[profile.min.package.sse]
+opt-level = "z"
+[profile.min.package.text]
+opt-level = "s"
+[profile.min.package.unicode-segmentation]
+opt-level = "z"
+[profile.min.package.unicode-width]
+opt-level = "z"
+[profile.min.package.vt]
+opt-level = "z"
