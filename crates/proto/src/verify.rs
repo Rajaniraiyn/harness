@@ -124,6 +124,10 @@ fn messages_are_plain_json() {
     };
     let text = r#"{"tell":"event","event":{"type":"output","nth":1,"text":"a\nb"}}"#;
     assert_eq!(json::encode(&tell), text);
+    let Tell::Event { event } = &tell else {
+        unreachable!()
+    };
+    assert_eq!(crate::event_line(event), text);
     assert_eq!(json::decode(text), Ok(tell));
     assert_eq!(json::encode(&Ask::Quit), r#"{"ask":"quit"}"#);
 }

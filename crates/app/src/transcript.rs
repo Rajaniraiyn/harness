@@ -9,7 +9,6 @@
 //! last: the model gets what the tool returns, not what is shown.
 
 use std::collections::VecDeque;
-use std::time::Duration;
 
 use paint::{Color, Span, Style};
 use proto::{Event, Usage};
@@ -173,10 +172,7 @@ impl Transcript {
                 self.show_calls(print);
             }
             Event::Retrying { wait, error } => {
-                let line = format!(
-                    "{error}; trying again in {}",
-                    seconds(Duration::from_millis(wait))
-                );
+                let line = format!("{error}; trying again in {}", seconds(wait));
                 print(&[Span::new(&line, DIM)]);
                 self.status.clear();
             }
@@ -302,8 +298,7 @@ fn count(n: u64) -> String {
     }
 }
 
-fn seconds(d: Duration) -> String {
-    let ms = d.as_millis();
+fn seconds(ms: u64) -> String {
     if ms.is_multiple_of(1_000) {
         format!("{} s", ms / 1_000)
     } else {

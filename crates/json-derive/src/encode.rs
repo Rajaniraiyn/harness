@@ -73,7 +73,7 @@ fn object(tag: Option<(String, String)>, fields: &[Field<'_>]) -> TokenStream {
     }
     for f in fields {
         let (ident, key) = (f.ident, format!("{}:", literal(&f.name)));
-        if f.optional() {
+        if f.inner().is_some() {
             if !lit.is_empty() {
                 out.push(quote! { w.lit(#lit); });
                 lit.clear();

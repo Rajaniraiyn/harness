@@ -4,6 +4,7 @@
 use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -36,13 +37,17 @@ enum Answer {
 struct Server {
     answers: Mutex<VecDeque<Answer>>,
     asked: Mutex<Vec<(String, Asked)>>,
+    /// It does not say what models it has.
+    secretive: bool,
+    /// How often it was asked for them.
+    listed: AtomicUsize,
 }
 
 impl Server {
     fn with(answers: impl IntoIterator<Item = Answer>) -> Arc<Self> {
         Arc::new(Self {
             answers: Mutex::new(answers.into_iter().collect()),
-            asked: Mutex::default(),
+            ..Self::default()
         })
     }
 }
@@ -58,6 +63,11 @@ impl Transport for Server {
         let url = req.url.to_string();
         let claude = url.contains("claude.test");
         if url.contains("/models") {
+            self.listed.fetch_add(1, Ordering::Relaxed);
+            if self.secretive {
+                answer(403, "no");
+                return Ok(());
+            }
             answer(
                 200,
                 if claude {
@@ -161,7 +171,7 @@ fn client(server: &Arc<Server>) -> net::Client {
 
 /// A hub whose sessions get `config`.
 fn hub(server: &Arc<Server>, config: Config, background: bool) -> Hub {
-    let prepare = move |_: &proto::Open| {
+    let prepare = move |_: proto::Open| {
         Ok(Setup {
             config: config.clone(),
             tools: vec![Box::new(Count)],
@@ -576,6 +586,23 @@ fn models_are_listed_and_completed() {
     let out = "model: anthropic/claude-opus-5-6\n  anthropic/claude-a  Claude A\n  \
                openai/gpt-a\nmodel: openai/gpt-a\neffort: default\n";
     assert_eq!(piped(term, &Arc::default(), config()), (0, out.to_owned()));
+}
+
+/// No server says what it has: that is said once, not asked again and again
+/// while the picker is open.
+#[test]
+fn models_nobody_lists_are_asked_for_once() {
+    let server = Arc::new(Server {
+        secretive: true,
+        ..Server::default()
+    });
+    let term = ScriptTerm::new(60, 20)
+        .typed(MS, "/model\r")
+        .bytes(Duration::from_secs(5), b"\x1b")
+        .bytes(Duration::from_secs(1), b"\x04");
+    session(1, term, Arc::default(), &server, config());
+    let providers = config().providers.len();
+    assert_eq!(server.listed.load(Ordering::Relaxed), providers);
 }
 
 /// `/model` and `/effort` alone ask, in place of the input line; what was

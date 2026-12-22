@@ -8,7 +8,7 @@ use paint::Span;
 use proto::{Event, Tell};
 
 use crate::Caps;
-use crate::command::{self, Id, Then, Wait};
+use crate::command::{self, Id, Then};
 use crate::core::Core;
 use crate::transcript::Print;
 
@@ -116,15 +116,14 @@ async fn line(term: &mut dyn Terminal, core: &mut Core, line: &str) -> io::Resul
         Then::Exit(_) => return Ok(None),
         Then::Keys => {}
         Then::Failed(why) => fail(&mut print, &why),
-        Then::Wait(wait) => loop {
-            match next(core).await? {
+        Then::Wait => loop {
+            match core.next().await? {
                 Tell::Answer { error: Some(why) } => fail(&mut print, &why),
-                Tell::Answer { error: None } if wait == Wait::Model => {
+                Tell::Answer { error: None } => {
                     let model = crate::core::title(&core.model);
                     print(&[Span::plain("model: "), Span::plain(&model)]);
                 }
-                Tell::Answer { .. }
-                | Tell::Event {
+                Tell::Event {
                     event: Event::Cleared,
                 } => {}
                 _ => continue,
@@ -134,7 +133,7 @@ async fn line(term: &mut dyn Terminal, core: &mut Core, line: &str) -> io::Resul
         Then::Pick(id) => {
             // (Asked for already, unless they are known.)
             while id == Id::Model && core.offers.is_empty() {
-                if let Tell::Offers { errors, .. } = next(core).await? {
+                if let Tell::Offers { errors, .. } = core.next().await? {
                     for e in &errors {
                         fail(&mut print, e);
                     }
@@ -151,16 +150,6 @@ async fn line(term: &mut dyn Terminal, core: &mut Core, line: &str) -> io::Resul
     Ok(Some(ok))
 }
 
-/// What the hub says next that is to be shown.
-async fn next(core: &mut Core) -> io::Result<Tell> {
-    loop {
-        let tell = poll_fn(|cx| core.poll(cx)).await?;
-        if let Some(tell) = core.heard(tell) {
-            return Ok(tell);
-        }
-    }
-}
-
 /// Write the reply as it comes: what the model says to the user, not its
 /// reasoning or what its tools do.
 async fn answer(term: &mut dyn Terminal, core: &mut Core) -> io::Result<bool> {
@@ -168,7 +157,7 @@ async fn answer(term: &mut dyn Terminal, core: &mut Core) -> io::Result<bool> {
     let mut open = false;
     loop {
         clean.clear();
-        let Tell::Event { event } = next(core).await? else {
+        let Tell::Event { event } = core.next().await? else {
             continue;
         };
         let end = !matches!(event, Event::Text { .. } | Event::Thinking { .. });

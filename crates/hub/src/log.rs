@@ -40,17 +40,23 @@ impl Log {
         while self.size > max {
             // Whole turns, but never the last one: of that, what follows
             // the message.
-            let turns = self.events.iter().skip(1);
-            let next = turns
-                .take_while(|e| !matches!(e, Event::Said { .. }))
-                .count()
-                + 1;
-            let gone = if next < self.events.len() {
-                self.events.drain(..next).map(|e| e.size()).sum()
-            } else {
-                match self.events.remove(1) {
-                    Some(event) => event.size(),
-                    None => return,
+            let Some(first) = self.events.pop_front() else {
+                return;
+            };
+            let rest = self.events.iter();
+            let turn = rest.take_while(|e| !matches!(e, Event::Said { .. }));
+            let gone = match turn.count() {
+                n if n < self.events.len() => {
+                    let rest = (0..n).filter_map(|_| self.events.pop_front());
+                    first.size() + rest.map(|e| e.size()).sum::<usize>()
+                }
+                _ => {
+                    let next = self.events.pop_front();
+                    self.events.push_front(first);
+                    match next {
+                        Some(event) => event.size(),
+                        None => return,
+                    }
                 }
             };
             self.size -= gone;

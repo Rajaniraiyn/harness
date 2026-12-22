@@ -1,22 +1,13 @@
 //! A question in place of the input line: a list to choose from, narrowed
 //! by typing.
 //!
-//! A picker is data. Each [`Choice`] carries the command line that choosing
-//! it runs, so a new one needs a list and nothing else. The input line, with
-//! whatever was typed there, comes back when it closes.
+//! A picker is data. Each choice inserts an argument of the command the
+//! question completes, so a new one needs a list and nothing else. The input
+//! line, with whatever was typed there, comes back when it closes.
 
 use edit::{Action, Editor, Outcome, Rows, Suggestion};
 
-use crate::command::Id;
-
-/// One answer.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Choice {
-    pub(crate) label: String,
-    pub(crate) detail: String,
-    /// The command line it stands for.
-    pub(crate) run: String,
-}
+use crate::command::{Id, name};
 
 /// What to ask.
 #[derive(Clone, Debug)]
@@ -26,11 +17,11 @@ pub(crate) struct Question {
     pub(crate) prompt: &'static str,
     /// Shown while nothing is typed.
     pub(crate) hint: &'static str,
-    pub(crate) choices: Vec<Choice>,
+    pub(crate) choices: Vec<Suggestion>,
     /// The choice to start on.
     pub(crate) now: usize,
-    /// Text that matches nothing is an answer too: to this command.
-    pub(crate) free: Option<&'static str>,
+    /// Text that matches nothing is an answer too.
+    pub(crate) free: bool,
 }
 
 /// What a key did.
@@ -49,8 +40,8 @@ pub(crate) enum Picked {
 
 #[derive(Debug)]
 pub(crate) struct Picker {
-    question: Question,
-    editor: Editor,
+    pub(crate) question: Question,
+    pub(crate) editor: Editor,
 }
 
 impl Picker {
@@ -71,26 +62,6 @@ impl Picker {
         }
     }
 
-    pub(crate) fn id(&self) -> Id {
-        self.question.id
-    }
-
-    pub(crate) fn prompt(&self) -> &'static str {
-        self.question.prompt
-    }
-
-    pub(crate) fn hint(&self) -> &'static str {
-        self.question.hint
-    }
-
-    pub(crate) fn editor(&self) -> &Editor {
-        &self.editor
-    }
-
-    pub(crate) fn editor_mut(&mut self) -> &mut Editor {
-        &mut self.editor
-    }
-
     /// The list is another now; what was typed stays.
     pub(crate) fn ask(&mut self, question: Question) {
         self.question = question;
@@ -108,22 +79,18 @@ impl Picker {
             return;
         };
         let typed = self.editor.text().trim();
-        let all = self.question.choices.iter().enumerate();
-        let hits = all.filter_map(|(i, c)| {
+        let hits = self.question.choices.iter().filter_map(|c| {
             let at = find(&c.label, typed);
-            if at.is_none() && find(&c.detail, typed).is_none() {
-                return None;
-            }
-            let marks = at.map_or_else(Vec::new, |at| (at..at + typed.len()).collect());
-            Some(
-                Suggestion::labelled(i.to_string(), &*c.label)
-                    .detail(&*c.detail)
-                    .marks(marks, Vec::new()),
-            )
+            (at.is_some() || find(&c.detail, typed).is_some()).then(|| hit(c.clone(), at, typed))
         });
         let hits = hits.collect();
         // It replaces all that is typed, whatever the cursor.
         self.editor.set_suggestions(key, 0, hits);
+    }
+
+    /// The command, with this argument.
+    fn run(&self, argument: &str) -> Picked {
+        Picked::Run(format!("/{} {argument}", name(self.question.id)))
     }
 
     /// Do `action`.
@@ -137,25 +104,24 @@ impl Picker {
         };
         match self.editor.apply_with(action, rows) {
             Outcome::Nothing => Picked::No,
-            Outcome::Bell => Picked::Bell,
-            Outcome::Completed(s) => {
-                let chosen = s.insert.parse().ok();
-                let chosen = chosen.and_then(|i: usize| self.question.choices.get(i));
-                chosen.map_or(Picked::Closed, |c| Picked::Run(c.run.clone()))
-            }
+            Outcome::Completed(s) => self.run(&s.insert),
             // Nothing on the list.
-            Outcome::Submit(text) => match self.question.free {
-                Some(command) if !text.trim().is_empty() => {
-                    Picked::Run(format!("{command} {}", text.trim()))
-                }
-                _ => Picked::Bell,
-            },
+            Outcome::Submit(text) if self.question.free && !text.trim().is_empty() => {
+                self.run(text.trim())
+            }
+            Outcome::Bell | Outcome::Submit(_) => Picked::Bell,
             _ => {
                 self.narrow();
                 Picked::Changed
             }
         }
     }
+}
+
+/// `choice`, with what is `typed` marked where it is in the label.
+pub(crate) fn hit(choice: Suggestion, at: Option<usize>, typed: &str) -> Suggestion {
+    let marks = at.map_or(0..0, |at| at..at + typed.len());
+    choice.marks(marks.collect(), Vec::new())
 }
 
 /// Where `typed` is in `text`; ASCII letters match in either case.
@@ -171,12 +137,8 @@ mod tests {
     use super::*;
     use edit::BufferRows;
 
-    fn picker(free: Option<&'static str>) -> Picker {
-        let choice = |label: &str, detail: &str| Choice {
-            label: label.into(),
-            detail: detail.into(),
-            run: format!("/model {label}"),
-        };
+    fn picker(free: bool) -> Picker {
+        let choice = |label: &str, detail: &str| Suggestion::labelled(label, label).detail(detail);
         Picker::new(Question {
             id: Id::Model,
             prompt: "model: ",
@@ -211,23 +173,23 @@ mod tests {
     #[test]
     fn enter_takes_the_choice_under_the_cursor() {
         assert_eq!(
-            keys(&mut picker(None), [Action::Accept]),
+            keys(&mut picker(false), [Action::Accept]),
             run("/model a/two")
         );
         let down = [Action::MoveDown, Action::Accept];
-        assert_eq!(keys(&mut picker(None), down), run("/model b/three"));
+        assert_eq!(keys(&mut picker(false), down), run("/model b/three"));
         for close in [Action::Dismiss, Action::Interrupt, Action::Eof] {
-            assert_eq!(keys(&mut picker(None), [close]), Picked::Closed);
+            assert_eq!(keys(&mut picker(false), [close]), Picked::Closed);
         }
     }
 
     #[test]
     fn typing_narrows_by_label_and_detail() {
-        let mut p = picker(None);
+        let mut p = picker(false);
         keys(&mut p, typed("THI"));
         assert_eq!(p.editor.menu().map(|m| m.items().len()), Some(1));
         assert_eq!(keys(&mut p, [Action::Accept]), run("/model b/three"));
-        let mut p = picker(None);
+        let mut p = picker(false);
         // Back to nothing typed: all of them again.
         keys(&mut p, typed("x").chain([Action::DeleteLeft]));
         assert_eq!(p.editor.menu().map(|m| m.items().len()), Some(3));
@@ -236,14 +198,14 @@ mod tests {
     #[test]
     fn free_text_is_an_answer_where_it_may_be() {
         let other = || typed("c/four").chain([Action::Accept]);
-        assert_eq!(keys(&mut picker(None), other()), Picked::Bell);
-        let mut p = picker(Some("/model"));
+        assert_eq!(keys(&mut picker(false), other()), Picked::Bell);
+        let mut p = picker(true);
         assert_eq!(keys(&mut p, other()), run("/model c/four"));
     }
 
     #[test]
     fn a_list_that_comes_later_keeps_what_was_typed() {
-        let mut p = picker(None);
+        let mut p = picker(false);
         let question = p.question.clone();
         let mut empty = question.clone();
         empty.choices.clear();

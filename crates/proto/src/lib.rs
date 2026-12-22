@@ -14,7 +14,7 @@ mod pipe;
 #[cfg(test)]
 mod verify;
 
-pub use link::{Link, MAX_LINE};
+pub use link::Link;
 pub use pipe::{Pipe, pipe};
 
 use json::{Decode, Encode};
@@ -266,6 +266,16 @@ pub enum Event {
     },
     /// The conversation starts over.
     Cleared,
+}
+
+/// [`Tell::Event`] with an `event` that stays where it is, encoded.
+pub fn event_line(event: &Event) -> String {
+    #[derive(Encode)]
+    #[json(tag = "tell", name = "event")]
+    struct Borrowed<'a> {
+        event: &'a Event,
+    }
+    json::encode(&Borrowed { event })
 }
 
 impl Event {

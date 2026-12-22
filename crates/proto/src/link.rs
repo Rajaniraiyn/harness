@@ -1,13 +1,14 @@
 //! Messages over a byte stream, one a line.
 
 use std::io;
+use std::ops::Range;
 use std::task::{Context, Poll, ready};
 
 use json::{Decode, Encode};
 use os::Conn;
 
 /// The longest line taken: more is no message but a mistake.
-pub const MAX_LINE: usize = 64 << 20;
+const MAX_LINE: usize = 64 << 20;
 /// Buffer kept from one message to the next.
 const KEEP: usize = 64 << 10;
 
@@ -33,6 +34,10 @@ impl std::fmt::Debug for Link {
             .field("backlog", &self.backlog())
             .finish_non_exhaustive()
     }
+}
+
+fn bad(why: String) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, why)
 }
 
 impl Link {
@@ -90,19 +95,22 @@ impl Link {
         &mut self,
         cx: &mut Context<'_>,
     ) -> Poll<io::Result<Option<T>>> {
-        let bad = |why: String| Poll::Ready(Err(io::Error::new(io::ErrorKind::InvalidData, why)));
+        let Some(line) = ready!(self.poll_line(cx))? else {
+            return Poll::Ready(Ok(None));
+        };
+        let line = str::from_utf8(&self.input[line]).map_err(|_| bad("not UTF-8".to_owned()))?;
+        let message = json::decode(line).map_err(|e| bad(e.to_string()))?;
+        Poll::Ready(Ok(Some(message)))
+    }
+
+    /// Where the next line is in the input, without its end; it is done with.
+    fn poll_line(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<Option<Range<usize>>>> {
         loop {
-            if let Some(n) = self.input[self.seen..].iter().position(|&b| b == b'\n') {
+            if let Some(n) = memchr::memchr(b'\n', &self.input[self.seen..]) {
                 let line = self.taken..self.seen + n;
                 self.taken = line.end + 1;
                 self.seen = self.taken;
-                let Ok(line) = str::from_utf8(&self.input[line]) else {
-                    return bad("not UTF-8".to_owned());
-                };
-                return match json::decode(line) {
-                    Ok(message) => Poll::Ready(Ok(Some(message))),
-                    Err(e) => bad(e.to_string()),
-                };
+                return Poll::Ready(Ok(Some(line)));
             }
             self.input.drain(..self.taken);
             self.taken = 0;
@@ -111,7 +119,7 @@ impl Link {
                 self.input.shrink_to(KEEP);
             }
             if self.input.len() > MAX_LINE {
-                return bad("the message is too long".to_owned());
+                return Poll::Ready(Err(bad("the message is too long".to_owned())));
             }
             if ready!(self.conn.poll_read(cx, &mut self.input))? == 0 {
                 return if self.input.is_empty() {

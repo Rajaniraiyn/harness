@@ -12,8 +12,8 @@ fn dir(name: &str) -> PathBuf {
     dir
 }
 
-fn place(dir: &Path) -> Place {
-    Place::of(dir.join("hub-1.sock"))
+fn socket(dir: &Path) -> PathBuf {
+    dir.join("hub-1.sock")
 }
 
 async fn read(conn: &mut Box<dyn Conn>) -> Vec<u8> {
@@ -38,7 +38,7 @@ fn the_first_starts_the_hub_and_the_next_finds_it() {
     })
     .unwrap();
     let mut two = connect_or(&dir, 1, |_| panic!("there is one")).unwrap();
-    let mut hub = Socket::new(started.unwrap(), place(&dir)).unwrap();
+    let mut hub = Socket::new(started.unwrap(), socket(&dir)).unwrap();
     rt::run(async {
         // They could write before anybody accepted.
         write(&mut one, b"one").await;
@@ -55,7 +55,7 @@ fn the_first_starts_the_hub_and_the_next_finds_it() {
     let late = connect_or(&dir, 1, |_| panic!("still there")).unwrap();
     assert!(hub.close().is_some());
     assert!(hub.close().is_none());
-    assert!(!place(&dir).socket.exists());
+    assert!(!socket(&dir).exists());
     drop(late);
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -69,7 +69,7 @@ fn a_crashed_hub_is_replaced() {
         std::mem::forget(l.try_clone()?);
         Ok(())
     }));
-    let stale = place(&dir).socket;
+    let stale = socket(&dir);
     std::fs::remove_file(&stale).unwrap();
     drop(UnixListener::bind(&stale).unwrap());
     let mut started = false;
@@ -108,7 +108,7 @@ fn nobody_is_lost_between_two_hubs() {
     let serve = {
         let (dir, alive) = (dir.clone(), Arc::clone(&alive));
         move |listener: UnixListener| {
-            let mut hub = Socket::new(listener, place(&dir)).unwrap();
+            let mut hub = Socket::new(listener, socket(&dir)).unwrap();
             // Serves whoever is there, and leaves at the first chance.
             while let Some(mut conn) = hub.close() {
                 rt::run(write(&mut conn, b"hi"));
@@ -168,4 +168,20 @@ fn a_new_process_inherits_no_files() {
     child.kill().unwrap();
     child.wait().unwrap();
     assert!(took.as_secs() < 10, "{took:?}");
+}
+
+/// What the hub's tools leave running must not hold a terminal's stream.
+#[test]
+#[cfg_attr(miri, ignore = "Miri has no Unix sockets")]
+fn tools_inherit_no_connection() {
+    let dir = dir("tools");
+    let mut hub = None;
+    let _front = connect_or(&dir, 1, |l| {
+        hub = Some(Socket::new(l, socket(&dir))?);
+        Ok(())
+    });
+    let conn = hub.unwrap().accept().unwrap();
+    let flags = rustix::io::fcntl_getfd(&conn).unwrap();
+    assert!(flags.contains(FdFlags::CLOEXEC));
+    std::fs::remove_dir_all(&dir).unwrap();
 }

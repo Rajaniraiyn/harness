@@ -31,7 +31,7 @@ pub(crate) fn derive(input: &DeriveInput) -> Tokens {
             }
             let required: Vec<_> = fields
                 .iter()
-                .filter(|f| !f.default && !f.optional())
+                .filter(|f| !f.default && f.inner().is_none())
                 .map(|f| literal(&f.name))
                 .collect();
             put!(

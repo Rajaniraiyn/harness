@@ -96,7 +96,7 @@ impl World {
 
     async fn serve(&self) {
         let log = self.log.clone();
-        let prepare = move |_: &Open| {
+        let prepare = move |_: Open| {
             Ok(hub::Setup {
                 config: hub::Config {
                     providers: vec![Arc::new(provider(true)), Arc::new(provider(false))],

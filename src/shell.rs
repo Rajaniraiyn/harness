@@ -9,7 +9,6 @@
 
 use std::collections::VecDeque;
 use std::io::{PipeReader, Read as _};
-use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, Waker};
@@ -48,26 +47,12 @@ struct Input {
 pub(crate) struct Shell {
     program: &'static str,
     spec: llm::Tool,
-    place: Option<Place>,
-}
-
-/// Where commands run, if not where this process does.
-#[derive(Clone)]
-pub(crate) struct Place {
-    pub(crate) cwd: PathBuf,
-    /// All of the environment.
-    pub(crate) env: Vec<proto::Var>,
-}
-
-/// (Not the environment: there are keys in it.)
-impl fmt::Debug for Place {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("Place").field(&self.cwd).finish()
-    }
+    /// Where commands run, if not where this process does.
+    place: Option<proto::Open>,
 }
 
 impl Shell {
-    pub(crate) fn new(place: Option<Place>) -> Self {
+    pub(crate) fn new(place: Option<proto::Open>) -> Self {
         let program = if cfg!(windows) {
             "powershell"
         } else if ["/bin/bash", "/usr/bin/bash", "/usr/local/bin/bash"]
@@ -553,7 +538,8 @@ mod tests {
             name: name.into(),
             value: value.into(),
         };
-        let place = Place {
+        let place = proto::Open {
+            version: proto::VERSION,
             cwd: "/".into(),
             env: vec![var("PATH", "/usr/bin:/bin"), var("MINE", "yes")],
         };

@@ -59,7 +59,7 @@ pub enum Step {
 
 /// How a turn ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[non_exhaustive]
+#[expect(clippy::exhaustive_enums, reason = "hosts tell all of it")]
 pub enum Outcome {
     /// The model had its say.
     Finished,

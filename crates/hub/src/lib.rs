@@ -25,6 +25,7 @@ use std::task::{Poll, Waker};
 use std::time::Duration;
 
 use proto::{Ask, Info, Link, Open, Tell};
+use rt::sync::AtomicWaker;
 
 pub use chat::Config;
 
@@ -51,7 +52,7 @@ impl fmt::Debug for Setup {
 
 /// Makes a session's [`Setup`] from what its front end said of its place;
 /// or says what is missing.
-pub type Prepare = Box<dyn Fn(&Open) -> Result<Setup, String> + Send + Sync>;
+pub type Prepare = Box<dyn Fn(Open) -> Result<Setup, String> + Send + Sync>;
 
 /// A session, as the others see it.
 struct Entry {
@@ -72,10 +73,6 @@ struct State {
     next: u64,
     /// Connections that did not say yet what they want.
     greeting: usize,
-    /// The hub is closing.
-    over: bool,
-    /// [`Hub::serve`]'s.
-    waker: Option<Waker>,
 }
 
 impl State {
@@ -100,6 +97,8 @@ struct Shared {
     client: net::Client,
     background: bool,
     state: Mutex<State>,
+    /// [`Hub::serve`]'s, which waits for nobody to be left.
+    waker: AtomicWaker,
 }
 
 impl Shared {
@@ -110,31 +109,23 @@ impl Shared {
 
     /// Change the state, and have the hub look at it.
     fn update<T>(&self, change: impl FnOnce(&mut State) -> T) -> T {
-        let mut state = self.lock();
-        let r = change(&mut state);
-        let waker = state.waker.take();
-        drop(state);
-        if let Some(waker) = waker {
-            waker.wake();
-        }
+        let r = change(&mut self.lock());
+        self.waker.wake();
         r
     }
 
-    /// The new viewers of session `id`, whose task `waker` wakes; and
-    /// whether the hub is closing.
-    fn mail(&self, id: u64, waker: &Waker) -> (Vec<Link>, bool) {
-        let mut state = self.lock();
-        let over = state.over;
-        let mail = state.session(id).map_or_else(Vec::new, |e| {
+    /// The new viewers of session `id`, whose task `waker` wakes.
+    fn mail(&self, id: u64, waker: &Waker) -> Vec<Link> {
+        self.lock().session(id).map_or_else(Vec::new, |e| {
             if !e.waker.as_ref().is_some_and(|w| w.will_wake(waker)) {
                 e.waker = Some(waker.clone());
             }
             std::mem::take(&mut e.mail)
-        });
-        (mail, over)
+        })
     }
 
-    /// Say what session `id` is up to; `change` returns whether it ends.
+    /// Say what session `id` is up to; `change` returns whether it ends. It
+    /// does if it is not on the list any more: the hub is closing.
     fn publish(&self, id: u64, change: impl FnOnce(&mut Entry) -> bool) -> bool {
         let mut state = self.lock();
         let Some(entry) = state.session(id) else {
@@ -145,11 +136,13 @@ impl Shared {
         let changed = before != (entry.busy, entry.viewers);
         if ends {
             // Nobody finds it from here on.
-            state.sessions.retain(|e| e.id != id);
+            if let Some(at) = state.sessions.iter().position(|e| e.id == id) {
+                state.sessions.remove(at);
+            }
         }
         drop(state);
         if ends || changed {
-            self.update(|_| ());
+            self.waker.wake();
         }
         ends
     }
@@ -175,21 +168,21 @@ impl Shared {
     fn sessions(&self, id: u64) -> Vec<Info> {
         let state = self.lock();
         let cwd = state.cwd(id);
-        let others = state.sessions.iter().rev().filter(|e| e.id != id);
-        let mut list: Vec<(bool, Info)> = others
-            .map(|e| {
-                let info = Info {
-                    session: e.id,
-                    cwd: e.cwd.clone(),
-                    title: e.title.clone(),
-                    busy: e.busy,
-                    viewers: e.viewers,
-                };
-                (Some(&*e.cwd) != cwd, info)
-            })
-            .collect();
-        list.sort_by_key(|(elsewhere, _)| *elsewhere);
-        list.into_iter().map(|(_, info)| info).collect()
+        let mut list = Vec::new();
+        for here in [true, false] {
+            for e in state.sessions.iter().rev() {
+                if e.id != id && (Some(&*e.cwd) == cwd) == here {
+                    list.push(Info {
+                        session: e.id,
+                        cwd: e.cwd.clone(),
+                        title: e.title.clone(),
+                        busy: e.busy,
+                        viewers: e.viewers,
+                    });
+                }
+            }
+        }
+        list
     }
 
     /// How many sessions in the place of `id` nobody watches.
@@ -222,6 +215,7 @@ impl Hub {
             client,
             background,
             state: Mutex::default(),
+            waker: AtomicWaker::new(),
         }))
     }
 
@@ -249,13 +243,11 @@ impl Hub {
                     self.attach(conn?);
                     continue;
                 }
-                {
-                    let mut state = self.0.lock();
-                    state.waker = Some(cx.waker().clone());
-                    if !state.is_idle() {
-                        leave = None;
-                        return Poll::Pending;
-                    }
+                // (Before the look: a change after it wakes us.)
+                self.0.waker.register(cx.waker());
+                if !self.0.lock().is_idle() {
+                    leave = None;
+                    return Poll::Pending;
                 }
                 let sleep = leave.get_or_insert_with(|| rt::sleep(idle));
                 std::task::ready!(std::pin::Pin::new(sleep).poll(cx));
@@ -267,15 +259,10 @@ impl Hub {
             }
         })
         .await?;
-        let mut state = self.0.lock();
-        state.over = true;
-        let wakers: Vec<Waker> = state
-            .sessions
-            .iter_mut()
-            .filter_map(|e| e.waker.take())
-            .collect();
-        drop(state);
-        wakers.into_iter().for_each(Waker::wake);
+        // Off the list, they end.
+        let sessions = std::mem::take(&mut self.0.lock().sessions);
+        let wakers = sessions.into_iter().filter_map(|e| e.waker);
+        wakers.for_each(Waker::wake);
         Ok(())
     }
 }
@@ -285,7 +272,8 @@ async fn greet(shared: Arc<Shared>, mut link: Link) {
     let first = rt::timeout(GREETING, poll_fn(|cx| link.poll_next::<Ask>(cx))).await;
     let begun = match first {
         Ok(Ok(Some(Ask::Open { open }))) if open.version == proto::VERSION => {
-            (shared.prepare)(&open).map(|setup| (open.cwd, setup))
+            let cwd = open.cwd.clone();
+            (shared.prepare)(open).map(|setup| (cwd, setup))
         }
         Ok(Ok(Some(Ask::Open { .. }))) => Err("another version of harness is running".to_owned()),
         Ok(Ok(Some(_))) => Err("the session has to be opened first".to_owned()),

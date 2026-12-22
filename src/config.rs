@@ -70,7 +70,7 @@ pub(crate) fn args(args: impl IntoIterator<Item = OsString>) -> Result<Args, Str
 
 /// Who answers, as the environment asks for; `var` looks a variable up.
 pub(crate) fn config(
-    var: impl Fn(&str) -> Option<String>,
+    var: &dyn Fn(&str) -> Option<String>,
     system: String,
 ) -> Result<hub::Config, &'static str> {
     let var = |name: &str| {
@@ -139,7 +139,7 @@ mod tests {
             let found = vars.iter().find(|(n, _)| *n == name);
             found.map(|(_, v)| (*v).to_owned())
         };
-        config(var, String::new())
+        config(&var, String::new())
     }
 
     #[test]

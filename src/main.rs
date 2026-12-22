@@ -18,7 +18,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use config::Args;
-use shell::{Place, Shell};
+use shell::Shell;
 
 const USER_AGENT: &str = concat!("harness/", env!("CARGO_PKG_VERSION"));
 
@@ -51,7 +51,7 @@ fn main() -> ExitCode {
 fn run(prompt: Option<String>) -> Result<u8, String> {
     let env = term::env();
     // Whatever is missing is better said before anything starts.
-    config::config(variable, String::new())?;
+    config::config(&variable, String::new())?;
     let term = term::Tty::open().map_err(|e| format!("terminal: {e}"))?;
     let shared = if os::Terminal::is_interactive(&term) {
         shared(&env)
@@ -99,7 +99,7 @@ fn own(env: &os::Env) -> Result<Way, String> {
     let system = system(&env.cwd);
     let hub = hub(env, false, move |_| {
         Ok(hub::Setup {
-            config: config::config(variable, system.clone())?,
+            config: config::config(&variable, system.clone())?,
             tools: vec![Box::new(Shell::new(None))],
         })
     })?;
@@ -120,13 +120,9 @@ fn serve() -> Result<u8, String> {
             let found = open.env.iter().find(|v| v.name == name);
             found.map(|v| v.value.clone())
         };
-        let place = Place {
-            cwd: open.cwd.clone().into(),
-            env: open.env.clone(),
-        };
         Ok(hub::Setup {
-            config: config::config(var, system(&place.cwd))?,
-            tools: vec![Box::new(Shell::new(Some(place)))],
+            config: config::config(&var, system(open.cwd.as_ref()))?,
+            tools: vec![Box::new(Shell::new(Some(open)))],
         })
     })?;
     let served = rt::run(hub.serve(listener, hub::IDLE));
@@ -136,7 +132,7 @@ fn serve() -> Result<u8, String> {
 fn hub(
     env: &os::Env,
     background: bool,
-    prepare: impl Fn(&proto::Open) -> Result<hub::Setup, String> + Send + Sync + 'static,
+    prepare: impl Fn(proto::Open) -> Result<hub::Setup, String> + Send + Sync + 'static,
 ) -> Result<hub::Hub, String> {
     let mut options = net::Client::builder().user_agent(USER_AGENT);
     if let Some(dir) = &env.state_dir {

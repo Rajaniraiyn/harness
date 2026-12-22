@@ -22,7 +22,7 @@ use paint::{Painter, Span, Style};
 use proto::{Event, Info, Tell, Usage};
 
 use crate::Caps;
-use crate::command::{self, Command, Exit, Id, Then, Wait};
+use crate::command::{self, Command, Exit, Id, Then};
 use crate::core::{Core, title};
 use crate::mention::Mentions;
 use crate::picker::{Picked, Picker};
@@ -63,7 +63,7 @@ pub(crate) async fn run(caps: Caps, first: Option<&str>) -> io::Result<()> {
     let left = s.term.leave_raw();
     if r.is_ok() {
         // The terminal is free while a session ends.
-        s.core.leave(s.leave != Exit::Background).await;
+        s.core.leave(s.quit != Some(Exit::Background)).await;
     }
     r.and(left)
 }
@@ -107,12 +107,9 @@ struct Session {
     /// Lines submitted during a reply.
     queue: VecDeque<String>,
     /// The hub owes an answer to a command.
-    waiting: Option<Wait>,
-    /// The other sessions, once the hub said.
-    sessions: Option<Vec<Info>>,
-    quit: bool,
-    /// How, when it comes to that.
-    leave: Exit,
+    waiting: bool,
+    /// It is over, and this is how.
+    quit: Option<Exit>,
 }
 
 /// Vertical motion through the painter's layout (soft wrap aware).
@@ -183,10 +180,8 @@ impl Session {
             size,
             transcript: Transcript::default(),
             queue: VecDeque::new(),
-            waiting: None,
-            sessions: None,
-            quit: false,
-            leave: Exit::Stop,
+            waiting: false,
+            quit: None,
         })
     }
 
@@ -210,7 +205,7 @@ impl Session {
         }
         loop {
             self.decode()?;
-            if self.quit {
+            if self.quit.is_some() {
                 break;
             }
             if self.dirty {
@@ -224,7 +219,7 @@ impl Session {
         self.close_picker();
         if self.core.is_busy() {
             self.end_transcript();
-            if self.leave == Exit::Background {
+            if self.quit == Some(Exit::Background) {
                 self.say(
                     "still running in the background: /resume gets back to it",
                     DIM,
@@ -254,7 +249,7 @@ impl Session {
             self.editor.check();
             self.painter.check();
             if let Some(picker) = &self.picker {
-                picker.editor().check();
+                picker.editor.check();
             }
         }
     }
@@ -323,7 +318,7 @@ impl Session {
             Wake::Term(events) => {
                 for ev in events {
                     self.event(ev)?;
-                    if self.quit {
+                    if self.quit.is_some() {
                         break;
                     }
                 }
@@ -357,7 +352,7 @@ impl Session {
             TermEvent::Inputs(inputs) => {
                 for i in inputs {
                     self.input(i)?;
-                    if self.quit {
+                    if self.quit.is_some() {
                         break;
                     }
                 }
@@ -372,8 +367,7 @@ impl Session {
             }
             TermEvent::Closed => {
                 // Nobody is left to ask.
-                let goes_on = self.core.is_running() && self.core.background;
-                self.quit(if goes_on {
+                self.quit = Some(if self.core.can_go_on() {
                     Exit::Background
                 } else {
                     Exit::Stop
@@ -386,7 +380,7 @@ impl Session {
 
     fn decode(&mut self) -> io::Result<()> {
         let now = rt::now().since_origin();
-        while !self.quit {
+        while self.quit.is_none() {
             match self.decoder.next(now) {
                 vt::Step::Input(i) => self.input(i)?,
                 vt::Step::NeedMore { deadline } => {
@@ -468,21 +462,17 @@ impl Session {
 
     /// Leave; or ask how, when that makes a difference.
     fn quit(&mut self, how: Exit) {
-        if how == Exit::Ask && self.core.is_running() && self.core.background {
+        if how == Exit::Ask && self.core.can_go_on() {
             self.open_picker(Id::Exit);
-            return;
+        } else {
+            self.quit = Some(how);
         }
-        self.leave = match how {
-            Exit::Background => how,
-            _ => Exit::Stop,
-        };
-        self.quit = true;
     }
 
     // ── choosing ─────────────────────────────────────────────────────────
 
     fn open_picker(&mut self, id: Id) {
-        let question = command::question(id, &mut self.core, self.sessions.as_deref());
+        let question = command::question(id, &self.core, None);
         self.picker = Some(Picker::new(question));
         self.swapped = true;
         self.dirty = true;
@@ -496,13 +486,9 @@ impl Session {
     }
 
     /// What `id` is about changed: so does the list to choose from.
-    fn refresh_picker(&mut self, id: Id) {
-        if let Some(picker) = self.picker.as_mut().filter(|p| p.id() == id) {
-            picker.ask(command::question(
-                id,
-                &mut self.core,
-                self.sessions.as_deref(),
-            ));
+    fn refresh_picker(&mut self, id: Id, sessions: Option<&[Info]>) {
+        if let Some(picker) = self.picker.as_mut().filter(|p| p.question.id == id) {
+            picker.ask(command::question(id, &self.core, sessions));
             self.dirty = true;
         }
     }
@@ -523,7 +509,7 @@ impl Session {
         };
         let mut rows = PaintRows {
             size,
-            prompt: picker.prompt(),
+            prompt: picker.question.prompt,
             painter: &mut self.painter,
         };
         match picker.apply(action, &mut rows) {
@@ -605,11 +591,8 @@ impl Session {
         match then {
             Then::Failed(why) => return self.failed(&why),
             // The command is not done until the answer is here.
-            Then::Wait(wait) => return self.waiting = Some(wait),
-            Then::Pick(id) => {
-                self.sessions = None;
-                self.open_picker(id);
-            }
+            Then::Wait => return self.waiting = true,
+            Then::Pick(id) => self.open_picker(id),
             Then::Keys => self.say(KEYS, DIM),
             Then::Exit(how) => self.quit(how),
         }
@@ -624,7 +607,7 @@ impl Session {
 
     /// What was submitted has to wait.
     fn is_busy(&self) -> bool {
-        self.core.is_busy() || self.waiting.is_some()
+        self.core.is_busy() || self.waiting
     }
 
     fn echo_user(&mut self, msg: &str) {
@@ -649,26 +632,24 @@ impl Session {
         self.dirty = true;
         match tell {
             Tell::Event { event } => self.event_told(event),
-            Tell::Model { .. } => self.refresh_picker(Id::Effort),
+            Tell::Model { .. } => self.refresh_picker(Id::Effort, None),
             Tell::Offers { errors, .. } => {
                 for e in errors {
                     self.say(&e, ERROR);
                 }
-                self.refresh_picker(Id::Model);
-                self.editor.refresh_suggestions();
+                self.refresh_picker(Id::Model, None);
+                // (With none, the menu would only ask again.)
+                if !self.core.offers.is_empty() {
+                    self.editor.refresh_suggestions();
+                }
             }
-            Tell::Sessions { sessions } => {
-                self.sessions = Some(sessions);
-                self.refresh_picker(Id::Resume);
-            }
+            Tell::Sessions { sessions } => self.refresh_picker(Id::Resume, Some(&sessions)),
             Tell::Answer { error } => {
-                let wait = self.waiting.take();
+                self.waiting = false;
                 if let Some(why) = error {
                     self.failed(&why);
                 } else {
-                    if wait == Some(Wait::Model) {
-                        self.say(&format!("model: {}", title(&self.core.model)), DIM);
-                    }
+                    self.say(&format!("model: {}", title(&self.core.model)), DIM);
                     self.painter.command_done(Some(0));
                 }
                 self.next_line();
@@ -676,7 +657,7 @@ impl Session {
             // Another session: its model follows, then all that was said.
             Tell::Opened { .. } => {
                 self.transcript = Transcript::default();
-                self.waiting = None;
+                self.waiting = false;
                 self.painter.command_done(Some(0));
             }
         }
@@ -696,7 +677,7 @@ impl Session {
                 self.end_turn(CANCELLED, usage);
             }
             Event::Cleared => {
-                self.waiting = None;
+                self.waiting = false;
                 self.transcript = Transcript::default();
                 self.clear_screen();
                 self.painter.command_done(Some(0));
@@ -736,7 +717,7 @@ impl Session {
     /// Queued lines, in order, until one has to be waited for (or exits).
     fn next_line(&mut self) {
         while !self.is_busy()
-            && !self.quit
+            && self.quit.is_none()
             && self.picker.is_none()
             && let Some(next) = self.queue.pop_front()
         {
@@ -785,8 +766,15 @@ impl Session {
             return;
         };
         let (text, cursor) = (self.editor.text(), self.editor.cursor());
-        let found = command::suggest(text, cursor, |id| command::values(id, &mut self.core))
-            .or_else(|| self.mentions.suggest(text, cursor));
+        let mut discover = false;
+        let found = command::suggest(text, cursor, |id| {
+            discover = id == Id::Model;
+            command::values(id, &self.core)
+        })
+        .or_else(|| self.mentions.suggest(text, cursor));
+        if discover {
+            self.core.discover();
+        }
         let (start, items) = found.unwrap_or_default();
         self.editor.set_suggestions(key, start, items);
         self.dirty = true;
@@ -831,7 +819,7 @@ impl Session {
         let size = self.psize();
         let rows = usize::from(self.size.rows).max(1);
         let editor = match &mut self.picker {
-            Some(picker) => picker.editor_mut(),
+            Some(picker) => &mut picker.editor,
             None => &mut self.editor,
         };
         editor.set_menu_rows(rows - 1);
@@ -854,7 +842,7 @@ impl Session {
             n => format!("{n} messages queued"),
         };
         let (ed, prompt, placeholder) = match &self.picker {
-            Some(p) => (p.editor(), p.prompt(), p.hint()),
+            Some(p) => (&p.editor, p.question.prompt, p.question.hint),
             None => (&self.editor, PROMPT, &*placeholder),
         };
         let tokens = labels(ed.tokens());

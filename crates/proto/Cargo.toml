@@ -12,6 +12,7 @@ workspace = true
 
 [dependencies]
 json = { workspace = true }
+memchr = { workspace = true }
 os = { workspace = true }
 
 [dev-dependencies]

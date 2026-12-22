@@ -74,7 +74,7 @@ pub enum Progress {
 
 /// What happens in a turn, to show it.
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[non_exhaustive]
+#[expect(clippy::exhaustive_enums, reason = "hosts tell all of it")]
 pub enum Event {
     /// More of the model's prose.
     Text(String),

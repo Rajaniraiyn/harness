@@ -35,19 +35,10 @@ pub(crate) struct Session {
     /// Who said what while a reply was under way.
     queue: VecDeque<(u64, String)>,
     log: Log,
-    title: String,
     viewers: Vec<Viewer>,
     next_viewer: u64,
     /// The last viewer wants no more of it.
     quit: Option<Link>,
-}
-
-/// What became of a request.
-enum Then {
-    Stay,
-    /// The viewer watches another session now, or none.
-    Gone,
-    Quit,
 }
 
 impl Session {
@@ -58,7 +49,6 @@ impl Session {
             chat,
             queue: VecDeque::new(),
             log: Log::default(),
-            title: String::new(),
             viewers: Vec::new(),
             next_viewer: 1,
             quit: None,
@@ -88,8 +78,7 @@ impl Session {
             model: self.chat.model(),
         });
         for event in self.log.iter() {
-            let event = event.clone();
-            link.send(&Tell::Event { event });
+            link.send_line(&proto::event_line(event));
         }
         self.viewers.push(Viewer {
             id: viewer,
@@ -104,19 +93,21 @@ impl Session {
 
     fn poll(&mut self, cx: &mut Context<'_>) -> Poll<()> {
         let mut again = false;
-        let (mail, over) = self.shared.mail(self.id, cx.waker());
-        for link in mail {
+        for link in self.shared.mail(self.id, cx.waker()) {
             self.join(link);
         }
         for i in (0..self.viewers.len()).rev() {
             again |= self.hear(i, cx);
         }
         if let Poll::Ready(errors) = self.chat.models.poll(cx) {
-            self.offer(&errors);
+            self.offer(errors);
         }
         again |= self.advance(cx);
-        self.viewers
-            .retain_mut(|v| !matches!(v.link.poll_flush(cx), Poll::Ready(Err(_))));
+        for i in (0..self.viewers.len()).rev() {
+            if let Poll::Ready(Err(_)) = self.viewers[i].link.poll_flush(cx) {
+                self.viewers.swap_remove(i);
+            }
+        }
         if cfg!(debug_assertions) {
             self.chat.check();
             self.log.check();
@@ -124,13 +115,10 @@ impl Session {
         let watched = !self.viewers.is_empty();
         let keep = self.shared.background && (self.is_busy() || !self.log.is_empty());
         // Whoever just came (it would have woken us) is not left standing.
-        let done = over || !watched && (self.quit.is_some() || !keep);
+        let done = !watched && (self.quit.is_some() || !keep);
         if self.shared.publish(self.id, |entry| {
             entry.busy = self.is_busy();
             entry.viewers = self.viewers.len() as u64;
-            if entry.title != self.title {
-                entry.title.clone_from(&self.title);
-            }
             done && entry.mail.is_empty()
         }) {
             return Poll::Ready(());
@@ -141,36 +129,27 @@ impl Session {
         Poll::Pending
     }
 
-    /// Do what viewer `i` asks. Whether there may be more.
+    /// Hear viewer `i` out. Whether there may be more.
     fn hear(&mut self, i: usize, cx: &mut Context<'_>) -> bool {
         for _ in 0..BURST {
-            let then = match self.viewers[i].link.poll_next::<Ask>(cx) {
+            let stays = match self.viewers[i].link.poll_next::<Ask>(cx) {
                 Poll::Pending => return false,
                 Poll::Ready(Ok(Some(ask))) => self.ask(i, ask),
                 // It left, or does not make sense.
                 Poll::Ready(Ok(None) | Err(_)) => {
                     self.viewers.swap_remove(i);
-                    return false;
+                    false
                 }
             };
-            match then {
-                Then::Stay => {}
-                Then::Gone => return false,
-                Then::Quit => {
-                    let viewer = self.viewers.swap_remove(i);
-                    if self.viewers.is_empty() {
-                        self.queue.clear();
-                        self.chat.cancel();
-                        self.quit = Some(viewer.link);
-                    }
-                    return false;
-                }
+            if !stays {
+                return false;
             }
         }
         true
     }
 
-    fn ask(&mut self, i: usize, ask: Ask) -> Then {
+    /// Do what viewer `i` asks. Whether it is still here.
+    fn ask(&mut self, i: usize, ask: Ask) -> bool {
         let mut answer = |error| self.viewers[i].link.send(&Tell::Answer { error });
         match ask {
             Ask::Open { .. } => answer(Some("already open".to_owned())),
@@ -186,7 +165,7 @@ impl Session {
                 self.queue.clear();
                 self.chat.clear();
                 self.log.clear();
-                self.title.clear();
+                self.name("");
                 self.send(&Tell::Event {
                     event: Event::Cleared,
                 });
@@ -202,7 +181,7 @@ impl Session {
             Ask::Discover => {
                 self.viewers[i].wants_offers = true;
                 if !self.chat.discover() {
-                    self.offer(&[]);
+                    self.offer(Vec::new());
                 }
             }
             Ask::Sessions => {
@@ -216,12 +195,27 @@ impl Session {
                 } else {
                     let viewer = self.viewers.swap_remove(i);
                     self.shared.hand(session, viewer.link);
-                    return Then::Gone;
+                    return false;
                 }
             }
-            Ask::Quit => return Then::Quit,
+            Ask::Quit => {
+                let viewer = self.viewers.swap_remove(i);
+                if self.viewers.is_empty() {
+                    self.queue.clear();
+                    self.chat.cancel();
+                    self.quit = Some(viewer.link);
+                }
+                return false;
+            }
         }
-        Then::Stay
+        true
+    }
+
+    /// Call the session so, in lists of them.
+    fn name(&self, title: &str) {
+        if let Some(entry) = self.shared.lock().session(self.id) {
+            title.clone_into(&mut entry.title);
+        }
     }
 
     /// Everybody hears of the model, then viewer `i` that this was its doing.
@@ -234,10 +228,10 @@ impl Session {
     }
 
     /// The models are known: tell who asked.
-    fn offer(&mut self, errors: &[String]) {
+    fn offer(&mut self, errors: Vec<String>) {
         let tell = Tell::Offers {
             models: self.chat.models.offers(),
-            errors: errors.to_vec(),
+            errors,
         };
         for v in &mut self.viewers {
             if std::mem::take(&mut v.wants_offers) {
@@ -257,9 +251,9 @@ impl Session {
                 let Some((by, text)) = self.queue.pop_front() else {
                     return false;
                 };
-                if self.title.is_empty() {
+                if self.log.is_empty() {
                     let line = text.trim().lines().next().unwrap_or_default();
-                    line[..line.floor_char_boundary(TITLE)].clone_into(&mut self.title);
+                    self.name(&line[..line.floor_char_boundary(TITLE)]);
                 }
                 let started = self.chat.start(&text);
                 self.tell(Event::Said { by, text });
@@ -281,20 +275,17 @@ impl Session {
 
     /// The log goes on.
     fn tell(&mut self, event: Event) {
-        let tell = Tell::Event { event };
-        self.send(&tell);
-        if let Tell::Event { event } = tell {
-            self.log.push(event);
-        }
+        self.send_line(&proto::event_line(&event));
+        self.log.push(event);
     }
 
     fn send(&mut self, tell: &Tell) {
-        if self.viewers.is_empty() {
-            return;
-        }
-        let line = json::encode(tell);
+        self.send_line(&json::encode(tell));
+    }
+
+    fn send_line(&mut self, line: &str) {
         for v in &mut self.viewers {
-            v.link.send_line(&line);
+            v.link.send_line(line);
         }
     }
 }

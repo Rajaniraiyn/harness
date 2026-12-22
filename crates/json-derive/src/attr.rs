@@ -2,8 +2,8 @@
 
 use syn::spanned::Spanned as _;
 use syn::{
-    Attribute, Data, DeriveInput, Error, Expr, ExprLit, Fields, Ident, Lit, LitStr, Meta, Result,
-    Type,
+    Attribute, Data, DeriveInput, Error, Expr, ExprLit, Fields, GenericArgument, Ident, Lit,
+    LitStr, Meta, PathArguments, Result, Type,
 };
 
 /// `#[json(…)]` on an item, a variant or a field.
@@ -54,10 +54,19 @@ pub(crate) struct Field<'a> {
 }
 
 impl Field<'_> {
-    /// `Option<_>`: left out when `None`, `None` when left out.
-    pub(crate) fn optional(&self) -> bool {
-        matches!(self.ty, Type::Path(p)
-            if p.path.segments.last().is_some_and(|s| s.ident == "Option"))
+    /// The `T` of an `Option<T>`: left out when `None`, `None` when left out.
+    pub(crate) fn inner(&self) -> Option<&Type> {
+        let Type::Path(p) = self.ty else {
+            return None;
+        };
+        let last = p.path.segments.last().filter(|s| s.ident == "Option")?;
+        match &last.arguments {
+            PathArguments::AngleBracketed(a) => match a.args.first() {
+                Some(GenericArgument::Type(ty)) => Some(ty),
+                _ => None,
+            },
+            _ => None,
+        }
     }
 }
 

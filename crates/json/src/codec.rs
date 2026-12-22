@@ -23,7 +23,8 @@ pub trait Decode<'a>: Sized {
 
 /// `value` as a document.
 pub fn encode(value: &(impl Encode + ?Sized)) -> String {
-    let mut w = Writer::default();
+    // (Most are small, and sent as they come: not to grow each time.)
+    let mut w = Writer::with_capacity(256);
     value.encode(&mut w);
     w.finish()
 }

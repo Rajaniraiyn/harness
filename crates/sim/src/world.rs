@@ -165,7 +165,7 @@ pub fn run_session(session: &Session, record: bool) -> Report {
     let (pace, faults) = (session.pace, session.typist);
     let config = config(session);
     let tools = log.clone();
-    let prepare = move |_: &proto::Open| {
+    let prepare = move |_: proto::Open| {
         Ok(hub::Setup {
             config: config.clone(),
             tools: vec![Box::new(SimTool { log: tools.clone() })],

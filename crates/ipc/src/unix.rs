@@ -13,44 +13,28 @@ use std::task::{Context, Poll};
 use os::{Conn, Listener};
 use rt::{Interest, Registration};
 use rustix::fs::{FlockOperation, flock};
-use rustix::io::FdFlags;
+use rustix::io::{FdFlags, retry_on_intr};
 
 /// Room made for each read.
 const PIECE: usize = 8 << 10;
 
-/// The files of a hub.
-struct Place {
-    socket: PathBuf,
-    lock: PathBuf,
+/// Hold the lock of the hub at `socket`, until the file is dropped.
+fn lock(socket: &Path, how: FlockOperation) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.create(true).truncate(false).write(true).mode(0o600);
+    let file = options.open(socket.with_extension("lock"))?;
+    retry_on_intr(|| flock(&file, how))?;
+    Ok(file)
 }
 
-impl Place {
-    fn of(socket: PathBuf) -> Self {
-        let lock = socket.with_extension("lock");
-        Self { socket, lock }
-    }
-
-    /// Hold the lock, until the file is dropped.
-    fn lock(&self, how: FlockOperation) -> io::Result<File> {
-        let mut options = OpenOptions::new();
-        options.create(true).truncate(false).write(true).mode(0o600);
-        let file = options.open(&self.lock)?;
-        while let Err(e) = flock(&file, how) {
-            if e != rustix::io::Errno::INTR {
-                return Err(e.into());
-            }
+/// Connect, if somebody listens.
+fn find(socket: &Path) -> io::Result<Option<UnixStream>> {
+    match UnixStream::connect(socket) {
+        Ok(stream) => Ok(Some(stream)),
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) => {
+            Ok(None)
         }
-        Ok(file)
-    }
-
-    fn connect(&self) -> io::Result<Option<UnixStream>> {
-        match UnixStream::connect(&self.socket) {
-            Ok(stream) => Ok(Some(stream)),
-            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) => {
-                Ok(None)
-            }
-            Err(e) => Err(e),
-        }
+        Err(e) => Err(e),
     }
 }
 
@@ -84,25 +68,25 @@ fn connect_or(
     start: impl FnOnce(UnixListener) -> io::Result<()>,
 ) -> io::Result<Box<dyn Conn>> {
     private(dir)?;
-    let place = Place::of(dir.join(format!("hub-{version}.sock")));
+    let socket = dir.join(format!("hub-{version}.sock"));
     {
-        let _lock = place.lock(FlockOperation::LockShared)?;
-        if let Some(stream) = place.connect()? {
+        let _lock = lock(&socket, FlockOperation::LockShared)?;
+        if let Some(stream) = find(&socket)? {
             return Ok(Box::new(Stream::new(stream)?));
         }
     }
-    let _lock = place.lock(FlockOperation::LockExclusive)?;
+    let _lock = lock(&socket, FlockOperation::LockExclusive)?;
     // Somebody may have been faster.
-    let stream = if let Some(stream) = place.connect()? {
+    let stream = if let Some(stream) = find(&socket)? {
         stream
     } else {
         // What a hub that crashed left behind.
-        match std::fs::remove_file(&place.socket) {
+        match std::fs::remove_file(&socket) {
             Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
             _ => {}
         }
-        start(UnixListener::bind(&place.socket)?)?;
-        UnixStream::connect(&place.socket)?
+        start(UnixListener::bind(&socket)?)?;
+        UnixStream::connect(&socket)?
     };
     Ok(Box::new(Stream::new(stream)?))
 }
@@ -155,7 +139,7 @@ pub fn inherit() -> io::Result<Box<dyn Listener>> {
     let Some(path) = address.as_pathname() else {
         return Err(ErrorKind::InvalidInput.into());
     };
-    let place = Place::of(path.to_path_buf());
+    let path = path.to_path_buf();
     // Its copy; the tools' input is not to be a socket either.
     rustix::stdio::dup2_stdin(File::open("/dev/null")?)?;
     // (It fails for one who leads a session already.)
@@ -164,7 +148,7 @@ pub fn inherit() -> io::Result<Box<dyn Listener>> {
     // Lists of processes would call it `exe`, after the link it came from.
     #[cfg(target_os = "linux")]
     let _ = rustix::thread::set_name(c"harness");
-    Ok(Box::new(Socket::new(listener, place)?))
+    Ok(Box::new(Socket::new(listener, path)?))
 }
 
 /// A connection.
@@ -177,76 +161,68 @@ impl Stream {
     }
 }
 
-fn again<T>(mut call: impl FnMut() -> rustix::io::Result<T>) -> io::Result<T> {
-    loop {
-        match call() {
-            Err(rustix::io::Errno::INTR) => {}
-            r => return r.map_err(Into::into),
-        }
-    }
-}
-
 impl Conn for Stream {
     fn poll_read(&mut self, cx: &mut Context<'_>, buf: &mut Vec<u8>) -> Poll<io::Result<usize>> {
         self.0.poll_io(cx, Interest::READABLE, || {
             buf.reserve(PIECE);
-            again(|| rustix::io::read(self.0.as_fd(), rustix::buffer::spare_capacity(buf)))
+            let read = || rustix::io::read(self.0.as_fd(), rustix::buffer::spare_capacity(buf));
+            retry_on_intr(read).map_err(Into::into)
         })
     }
 
     fn poll_write(&mut self, cx: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>> {
         self.0.poll_io(cx, Interest::WRITABLE, || {
-            again(|| rustix::io::write(self.0.as_fd(), bytes))
+            retry_on_intr(|| rustix::io::write(self.0.as_fd(), bytes)).map_err(Into::into)
         })
     }
 }
 
 /// Where the hub listens.
 struct Socket {
-    listener: Option<Registration>,
-    place: Place,
+    listener: UnixListener,
+    /// Says when somebody is there.
+    ready: Registration,
+    path: PathBuf,
 }
 
 impl Socket {
-    fn new(listener: UnixListener, place: Place) -> io::Result<Self> {
+    fn new(listener: UnixListener, path: PathBuf) -> io::Result<Self> {
         listener.set_nonblocking(true)?;
-        let listener = Registration::new(OwnedFd::from(listener), Interest::READABLE)?;
+        let twin = OwnedFd::from(listener.try_clone()?);
+        let ready = Registration::new(twin, Interest::READABLE)?;
         Ok(Self {
-            listener: Some(listener),
-            place,
+            listener,
+            ready,
+            path,
         })
     }
-}
 
-fn accept(listener: &Registration) -> io::Result<UnixStream> {
-    loop {
-        match rustix::net::accept(listener) {
-            // It gave up while it waited.
-            Err(rustix::io::Errno::INTR | rustix::io::Errno::CONNABORTED) => {}
-            r => return Ok(UnixStream::from(r?)),
+    /// The next connection. (std's, which no tool the hub starts inherits.)
+    fn accept(&self) -> io::Result<UnixStream> {
+        loop {
+            match self.listener.accept() {
+                // It gave up while it waited.
+                Err(e) if e.kind() == ErrorKind::ConnectionAborted => {}
+                r => return r.map(|(stream, _)| stream),
+            }
         }
     }
 }
 
 impl Listener for Socket {
     fn poll_accept(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<Box<dyn Conn>>> {
-        let Some(listener) = &self.listener else {
-            return Poll::Pending;
-        };
-        listener
-            .poll_io(cx, Interest::READABLE, || accept(listener))
+        self.ready
+            .poll_io(cx, Interest::READABLE, || self.accept())
             .map(|stream| Ok(Box::new(Stream::new(stream?)?) as Box<dyn Conn>))
     }
 
     fn close(&mut self) -> Option<Box<dyn Conn>> {
         // Without the lock, the socket goes all the same.
-        let _lock = self.place.lock(FlockOperation::LockExclusive);
-        let listener = self.listener.as_ref()?;
-        if let Ok(stream) = accept(listener).and_then(Stream::new) {
+        let _lock = lock(&self.path, FlockOperation::LockExclusive);
+        if let Ok(stream) = self.accept().and_then(Stream::new) {
             return Some(Box::new(stream));
         }
-        let _ = std::fs::remove_file(&self.place.socket);
-        self.listener = None;
+        let _ = std::fs::remove_file(&self.path);
         None
     }
 }

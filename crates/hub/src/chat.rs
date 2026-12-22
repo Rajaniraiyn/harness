@@ -35,7 +35,6 @@ pub(crate) struct Chat {
     turn: Option<Turn<World>>,
     /// Where the current turn starts in the log.
     begin: usize,
-    warm: bool,
 }
 
 impl fmt::Debug for Chat {
@@ -59,7 +58,6 @@ impl Chat {
             agent: None,
             turn: None,
             begin: 0,
-            warm: false,
         };
         let model = config.model.as_deref().or_else(|| {
             let first = config.providers.first()?;
@@ -142,13 +140,9 @@ impl Chat {
         }
     }
 
-    /// The user is up to something: load the OS's network stack while they
-    /// type. (Earlier, it would delay the first frame, and take memory from
-    /// sessions that never ask anything.)
-    pub(crate) fn warm_up(&mut self) {
-        if !std::mem::replace(&mut self.warm, true) {
-            self.world.client.warm_up();
-        }
+    /// Load the OS's network stack, unless it is.
+    pub(crate) fn warm_up(&self) {
+        self.world.client.warm_up();
     }
 
     /// Whether a turn is under way.
@@ -206,10 +200,6 @@ impl Chat {
                 error: verdict(&outcome),
                 usage: self.usage(),
             },
-            // (No others today.)
-            _ => Event::Text {
-                text: String::new(),
-            },
         }
     }
 
@@ -265,6 +255,5 @@ fn verdict(outcome: &Outcome) -> Option<String> {
         Outcome::Refused(why) => format!("the model declined: {why}"),
         Outcome::Stopped(why) => format!("stopped: {why}"),
         Outcome::Failed(error) => format!("error: {error}"),
-        _ => "stopped".to_owned(),
     })
 }

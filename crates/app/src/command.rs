@@ -7,7 +7,7 @@ use paint::{Span, Style};
 use proto::{Ask, Info};
 
 use crate::core::{Core, title};
-use crate::picker::{Choice, Question};
+use crate::picker::{Question, hit};
 use crate::transcript::{DIM, Print};
 
 /// Which command.
@@ -105,22 +105,12 @@ pub(crate) enum Then {
     Failed(String),
     /// Say what the keys do, where there are any.
     Keys,
-    /// Wait for the hub's answer.
-    Wait(Wait),
+    /// Wait for the hub's answer. ([`Tell::Answer`](proto::Tell::Answer)
+    /// without an error is one about the model.)
+    Wait,
     /// Let the user choose; or say what there is.
     Pick(Id),
     Exit(Exit),
-}
-
-/// What an answer will be about.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Wait {
-    /// The model or its effort: say what it is then.
-    Model,
-    /// The conversation starts over: so does the screen.
-    Clear,
-    /// Another session.
-    Resume,
 }
 
 /// How to leave.
@@ -154,7 +144,7 @@ pub(crate) fn run(command: &Command<'_>, core: &mut Core, print: Print<'_>) -> T
         }
         (Id::Clear, _) => {
             core.ask(&Ask::Clear);
-            Then::Wait(Wait::Clear)
+            Then::Wait
         }
         (Id::Model, None) => {
             core.discover();
@@ -169,7 +159,7 @@ pub(crate) fn run(command: &Command<'_>, core: &mut Core, print: Print<'_>) -> T
             core.ask(&Ask::Select {
                 name: name.to_owned(),
             });
-            Then::Wait(Wait::Model)
+            Then::Wait
         }
         // What a model takes is for its server to say: names tell only so
         // much.
@@ -178,12 +168,12 @@ pub(crate) fn run(command: &Command<'_>, core: &mut Core, print: Print<'_>) -> T
             core.ask(&Ask::Effort {
                 level: level.map(str::to_owned),
             });
-            Then::Wait(Wait::Model)
+            Then::Wait
         }
         (Id::Resume, Some(number)) => match number.parse() {
             Ok(session) => {
                 core.ask(&Ask::Attach { session });
-                Then::Wait(Wait::Resume)
+                Then::Wait
             }
             Err(_) => Then::Failed(format!("no session {number}")),
         },
@@ -225,105 +215,84 @@ pub(crate) fn state(id: Id, core: &Core, print: Print<'_>) {
     }
 }
 
-/// What to ask to complete command `id`.
-pub(crate) fn question(id: Id, core: &mut Core, sessions: Option<&[Info]>) -> Question {
-    let mut question = Question {
-        id,
-        prompt: "",
-        hint: "",
-        choices: Vec::new(),
-        now: 0,
-        free: None,
-    };
-    let command = match id {
+/// The name of command `id`.
+pub(crate) fn name(id: Id) -> &'static str {
+    let spec = COMMANDS.iter().find(|c| c.id == id);
+    spec.map_or("", |c| c.name)
+}
+
+/// What to ask to complete command `id`: each choice inserts an argument.
+pub(crate) fn question(id: Id, core: &Core, sessions: Option<&[Info]>) -> Question {
+    let choice = |insert: &str, label: &str| Suggestion::labelled(insert, label);
+    let (prompt, hint, choices) = match id {
         Id::Model => {
-            question.prompt = "model: ";
-            question.hint = if core.offers.is_empty() {
+            let hint = if core.offers.is_empty() {
                 "asking which there are\u{2026} (or type one)"
             } else {
                 "type to search"
             };
-            question.free = Some("/model");
-            "model"
+            ("model: ", hint, Vec::new())
         }
-        Id::Effort => {
-            question.prompt = "effort: ";
-            question.hint = "how hard the model thinks";
-            question.free = Some("/effort");
-            "effort"
-        }
+        Id::Effort => ("effort: ", "how hard the model thinks", Vec::new()),
         Id::Resume => {
-            question.prompt = "session: ";
-            question.hint = match sessions {
+            let hint = match sessions {
                 None => "looking\u{2026}",
                 Some([]) => "there is no other",
                 Some(_) => "type to search",
             };
-            question.choices = sessions.unwrap_or_default().iter().map(session).collect();
-            return question;
+            let choices = sessions.unwrap_or_default().iter().map(session).collect();
+            ("session: ", hint, choices)
         }
         _ => {
-            question.prompt = "a reply is under way: ";
-            let choice = |label: &str, run: &str| Choice {
-                label: label.to_owned(),
-                detail: String::new(),
-                run: format!("/exit {run}"),
-            };
-            question.choices = vec![
-                Choice {
-                    detail: "/resume gets back to it".to_owned(),
-                    ..choice("keep it running in the background", "background")
-                },
-                choice("stop it and quit", "stop"),
+            let choices = vec![
+                choice("background", "keep it running in the background")
+                    .detail("/resume gets back to it"),
+                choice("stop", "stop it and quit"),
             ];
-            return question;
+            ("a reply is under way: ", "", choices)
         }
     };
+    let values = values(id, core);
     let now = match id {
-        Id::Model => core.model.name.clone(),
-        _ => Some(core.model.effort.as_deref().unwrap_or(DEFAULT).to_owned()),
+        Id::Model => core.model.name.as_deref(),
+        _ => Some(core.model.effort.as_deref().unwrap_or(DEFAULT)),
     };
-    question.choices = values(id, core)
-        .into_iter()
-        .map(|(label, detail)| Choice {
-            run: format!("/{command} {label}"),
-            label,
-            detail,
-        })
-        .collect();
-    let now = question
-        .choices
-        .iter()
-        .position(|c| Some(&c.label) == now.as_ref());
-    question.now = now.unwrap_or(0);
-    question
+    let now = values.iter().position(|(value, _)| Some(*value) == now);
+    let values = values.into_iter();
+    Question {
+        id,
+        prompt,
+        hint,
+        now: now.unwrap_or(0),
+        choices: values
+            .map(|(value, about)| choice(value, value).detail(about))
+            .chain(choices)
+            .collect(),
+        free: matches!(id, Id::Model | Id::Effort),
+    }
 }
 
-fn session(s: &Info) -> Choice {
+fn session(s: &Info) -> Suggestion {
     let state = match (s.busy, s.viewers) {
         (true, 0) => "running in the background",
         (true, _) => "running",
         (false, 0) => "done",
         (false, _) => "open elsewhere",
     };
-    Choice {
-        label: match &*s.title {
-            "" => "(nothing said yet)".to_owned(),
-            title => title.to_owned(),
-        },
-        // (Where it is too long, its start goes.)
-        detail: format!("{} \u{b7} {state}", s.cwd),
-        run: format!("/resume {}", s.session),
-    }
+    let title = match &*s.title {
+        "" => "(nothing said yet)",
+        title => title,
+    };
+    // (Where it is too long, its start goes.)
+    Suggestion::labelled(s.session.to_string(), title).detail(format!("{} \u{b7} {state}", s.cwd))
 }
 
 /// What can follow a command, and what to say about each.
-pub(crate) fn values(id: Id, core: &mut Core) -> Vec<(String, String)> {
+pub(crate) fn values(id: Id, core: &Core) -> Vec<(&str, &str)> {
     match id {
         Id::Model => {
-            core.discover();
             let offers = core.offers.iter();
-            offers.map(|o| (o.id.clone(), o.name.clone())).collect()
+            offers.map(|o| (&*o.id, &*o.name)).collect()
         }
         Id::Effort => {
             let model = &core.model;
@@ -332,8 +301,7 @@ pub(crate) fn values(id: Id, core: &mut Core) -> Vec<(String, String)> {
                 .into_iter()
                 .chain(model.efforts.iter().map(String::as_str));
             let now = model.effort.as_deref().unwrap_or(DEFAULT);
-            let about = |level| if level == now { "now" } else { "" };
-            all.map(|level| (level.to_owned(), about(level).to_owned()))
+            all.map(|level| (level, if level == now { "now" } else { "" }))
                 .collect()
         }
         _ => Vec::new(),
@@ -349,10 +317,10 @@ const MAX_VALUES: usize = 50;
 ///
 /// After a command that takes an argument, those of its `values` that
 /// contain what is typed.
-pub(crate) fn suggest(
+pub(crate) fn suggest<'a>(
     text: &str,
     cursor: usize,
-    values: impl FnOnce(Id) -> Vec<(String, String)>,
+    values: impl FnOnce(Id) -> Vec<(&'a str, &'a str)>,
 ) -> Option<(usize, Vec<Suggestion>)> {
     let (word, _) = split(text)?;
     // Behind the slash, the word and the space.
@@ -365,12 +333,9 @@ pub(crate) fn suggest(
         let hits: Vec<Suggestion> = values(command.id)
             .into_iter()
             .filter_map(|(value, about)| {
-                let hit = value.find(typed)?;
-                Some(
-                    Suggestion::labelled(value.clone(), value)
-                        .detail(about)
-                        .marks((hit..hit + typed.len()).collect(), Vec::new()),
-                )
+                let at = value.find(typed)?;
+                let item = Suggestion::labelled(value, value).detail(about);
+                Some(hit(item, Some(at), typed))
             })
             .take(MAX_VALUES)
             .collect();
@@ -455,12 +420,8 @@ mod tests {
         assert_eq!(names("a /m", 4), None, "not at the start");
         assert_eq!(names("/x", 2), Some((0, vec![])));
         let values = |id| match id {
-            Id::Model => ["a/m-1", "a/m-12"]
-                .map(|v| (v.to_owned(), String::new()))
-                .into(),
-            _ => ["high", "xhigh"]
-                .map(|v| (v.to_owned(), String::new()))
-                .into(),
+            Id::Model => vec![("a/m-1", ""), ("a/m-12", "")],
+            _ => vec![("high", ""), ("xhigh", "")],
         };
         let ids = |t: &str| {
             let (at, items) = suggest(t, t.len(), values)?;
