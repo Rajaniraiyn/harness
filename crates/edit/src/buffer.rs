@@ -130,11 +130,6 @@ pub(crate) fn inside_at(tokens: &[Token], pos: usize) -> Option<usize> {
         .then_some(i)
 }
 
-/// `text[range] = with`.
-fn replace_text(text: &mut String, range: Range<usize>, with: &str) {
-    text.replace_range(range, with);
-}
-
 #[expect(
     clippy::naive_bytecount,
     reason = "vectorizes well; no extra dependency, Kani-friendly"
@@ -246,16 +241,6 @@ impl Buffer {
         &self.tokens
     }
 
-    /// Tokens starting in `range` (typically a row), in order.
-    pub fn tokens_in(&self, range: Range<usize>) -> &[Token] {
-        let lo = self.tokens.partition_point(|t| t.range.start < range.start);
-        let hi = self
-            .tokens
-            .partition_point(|t| t.range.start < range.end)
-            .max(lo);
-        &self.tokens[lo..hi]
-    }
-
     /// A token ends exactly at `pos`.
     pub fn token_ends_at(&self, pos: usize) -> bool {
         self.token_ending_at(pos).is_some()
@@ -296,11 +281,6 @@ impl Buffer {
 
     fn snap_end(&self, pos: usize) -> usize {
         self.inside(pos).map_or(pos, |t| t.range.end)
-    }
-
-    /// 0-based row (`\n`-separated) of the cursor.
-    pub fn cursor_row(&self) -> usize {
-        count_nl(&self.text.as_bytes()[..self.cursor])
     }
 
     /// Rows unchanged since the previous call (the painter's layout cache
@@ -389,7 +369,7 @@ impl Buffer {
                 }
                 None => false,
             });
-        replace_text(&mut self.text, range.clone(), &with);
+        self.text.replace_range(range.clone(), &with);
         // A token edge the edit joined into a cluster is no edge any more.
         let edges = [range.start, end];
         let text = &self.text;
@@ -638,7 +618,7 @@ impl Buffer {
             };
             let range = s.at..s.at + old.len();
             self.touch(range.clone());
-            replace_text(&mut self.text, range, new);
+            self.text.replace_range(range, new);
         };
         if forward {
             splices.iter().for_each(&mut apply);

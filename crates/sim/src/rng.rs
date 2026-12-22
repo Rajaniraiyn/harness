@@ -4,7 +4,6 @@
 //! seed and a per-component salt, so a component's faults do not shift when
 //! another component (or the scheduler) draws more or fewer numbers.
 
-use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 /// `SplitMix64`: tiny, fast, good enough for test generation.
@@ -71,21 +70,5 @@ impl Rng {
     /// One element of `items` (which must not be empty).
     pub fn pick<'a, T>(&mut self, items: &'a [T]) -> &'a T {
         &items[self.below(items.len() as u64) as usize]
-    }
-}
-
-/// An [`Rng`] shared by the tasks of one component.
-#[derive(Clone, Debug)]
-pub struct SharedRng(Arc<Mutex<Rng>>);
-
-impl SharedRng {
-    /// Share `rng`.
-    pub fn new(rng: Rng) -> Self {
-        Self(Arc::new(Mutex::new(rng)))
-    }
-
-    /// Run `f` with the stream.
-    pub fn with<R>(&self, f: impl FnOnce(&mut Rng) -> R) -> R {
-        f(&mut self.0.lock().unwrap_or_else(PoisonError::into_inner))
     }
 }

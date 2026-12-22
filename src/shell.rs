@@ -25,6 +25,8 @@ const TIMEOUT: u64 = 120;
 const KEEP: usize = 16 << 10;
 /// Output not shown yet beyond which the command has to wait.
 const AHEAD: usize = 64 << 10;
+/// Output read at once, on the reading thread's stack.
+const PIECE: usize = 16 << 10;
 /// How long output may still trickle in once the command is done: whatever
 /// it left running may keep the pipe open for good.
 const GRACE: Duration = Duration::from_millis(100);
@@ -233,7 +235,7 @@ impl Shared {
     }
 
     fn read(&self, mut output: PipeReader) {
-        let mut buffer = [0; 8 << 10];
+        let mut buffer = [0; PIECE];
         loop {
             let n = match output.read(&mut buffer) {
                 Ok(0) => break,
@@ -598,11 +600,7 @@ mod tests {
         #[expect(clippy::disallowed_methods, reason = "real processes in real time")]
         thread::sleep(Duration::from_millis(50));
         let state = job.shared.lock();
-        assert!(
-            state.fresh.len() <= AHEAD + (8 << 10),
-            "{}",
-            state.fresh.len()
-        );
+        assert!(state.fresh.len() <= AHEAD + PIECE, "{}", state.fresh.len());
         assert!(state.all.head.len() + state.all.tail.len() <= 2 * KEEP);
     }
 

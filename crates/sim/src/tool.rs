@@ -19,7 +19,7 @@ pub const NAME: &str = "run";
 const HEAD: u64 = 10;
 
 /// What a call asks for.
-#[derive(Clone, Debug, PartialEq, Eq, json::Decode)]
+#[derive(Clone, Debug, PartialEq, Eq, json::Decode, json::Encode)]
 pub struct Input {
     /// A word of its own.
     pub id: String,
@@ -72,13 +72,7 @@ impl Call {
     /// Name and input, as the protocols carry them.
     pub(crate) fn wire(&self) -> (String, String) {
         match self {
-            Self::Run(i) => (
-                NAME.to_owned(),
-                format!(
-                    r#"{{"id":"{}","lines":{},"gap":{},"piece":{},"fail":{}}}"#,
-                    i.id, i.lines, i.gap, i.piece, i.fail
-                ),
-            ),
+            Self::Run(i) => (NAME.to_owned(), json::encode(i)),
             Self::Unknown => ("nope".to_owned(), "{}".to_owned()),
             Self::Garbled => (NAME.to_owned(), r#"{"id":"#.to_owned()),
         }

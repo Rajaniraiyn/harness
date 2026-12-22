@@ -916,11 +916,5 @@ pub fn is_active() -> bool {
     CURRENT.with_borrow(Option::is_some)
 }
 
-/// The id of the simulated task being polled (0 = the `block_on` future),
-/// or `None` outside a simulation.
-pub fn task_id() -> Option<u64> {
-    current().map(|s| s.lock().current)
-}
-
 #[cfg(all(test, not(loom)))]
 mod tests;

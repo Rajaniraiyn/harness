@@ -4,7 +4,7 @@ use alloc::vec::Vec;
 
 use json::{Decode, Encode, Raw, With, Writer};
 
-use crate::encode::{Item, Turn, answers, capacity, input, items, list, sent, turns};
+use crate::encode::{Turn, answers, capacity, input, items, parts, turns};
 use crate::message::{Block, Image, Message, Part, Stop};
 use crate::provider::{Error, Model, ModelPage, Prompt, Protocol, Provider};
 use crate::stream::{Draft, Show};
@@ -76,7 +76,7 @@ enum Input<'a> {
 
 /// What a message or a tool result holds.
 enum Content<'a> {
-    /// Input; just a string where one text is all there is.
+    /// Input.
     Parts(&'a [Part]),
     /// The model's own text, sent back.
     Said(&'a str),
@@ -115,23 +115,18 @@ impl Encode for Url<'_> {
 impl Encode for Content<'_> {
     fn encode(&self, w: &mut Writer) {
         match *self {
-            Self::Parts([]) => w.string(""),
-            Self::Parts([Part::Text(text)]) => w.string(text),
             Self::Text(text) => w.string(text),
             Self::Said(text) => [Piece::OutputText {
                 text,
                 annotations: [],
             }]
             .encode(w),
-            Self::Parts(parts) => list(
-                w,
-                parts.iter().filter(|p| sent(p)).map(|p| match p {
-                    Part::Text(text) => Piece::InputText { text },
-                    Part::Image(image) => Piece::InputImage {
-                        image_url: Url(image),
-                    },
-                }),
-            ),
+            Self::Parts(all) => parts(w, all, |p| match p {
+                Part::Text(text) => Piece::InputText { text },
+                Part::Image(image) => Piece::InputImage {
+                    image_url: Url(image),
+                },
+            }),
         }
     }
 }
@@ -156,10 +151,10 @@ fn write_input(messages: &[Message], w: &mut Writer) {
         match turn {
             Turn::User(parts) => message("user", Content::Parts(parts)).encode(w),
             Turn::Assistant(reply, at) => {
-                for item in items(reply, at, NAME) {
-                    let own = reply.protocol == NAME && reply.stop != Stop::Unfinished;
-                    match item {
-                        Item::Block(Block::Text { text, native }) => {
+                let own = reply.protocol == NAME && reply.stop != Stop::Unfinished;
+                for (call_id, block) in items(reply, at, NAME) {
+                    match block {
+                        Block::Text { text, native } => {
                             match json::decode::<Identity<'_>>(native) {
                                 Ok(known) if own => Input::Message {
                                     role: "assistant",
@@ -172,15 +167,19 @@ fn write_input(messages: &[Message], w: &mut Writer) {
                                 _ => message("assistant", Content::Text(text)).encode(w),
                             }
                         }
-                        Item::Block(
-                            Block::Thinking { native: json, .. } | Block::Raw { json, .. },
-                        ) => Input::Raw(Raw::trusted(json)).encode(w),
-                        Item::Block(Block::ToolCall { .. }) => {}
-                        Item::Call { id, call, native } => Input::FunctionCall {
-                            id: (!native.is_empty()).then_some(native),
-                            call_id: id,
-                            name: call.name,
-                            arguments: input(call),
+                        Block::Thinking { native: json, .. } | Block::Raw { json, .. } => {
+                            Input::Raw(Raw::trusted(json)).encode(w);
+                        }
+                        Block::ToolCall {
+                            name,
+                            input: json,
+                            native,
+                            ..
+                        } => Input::FunctionCall {
+                            id: (own && !native.is_empty()).then_some(native),
+                            call_id,
+                            name,
+                            arguments: input(name, json),
                         }
                         .encode(w),
                     }
@@ -475,10 +474,7 @@ impl Protocol for OpenAi {
                 draft.block(output_index, block, show);
             }
             Event::Finished { output_index, item } => {
-                let block = draft.slot(output_index);
-                let block =
-                    block.ok_or_else(|| Error::protocol("the server sent events out of order"))?;
-                finish(item, block)?;
+                finish(item, draft.slot(output_index)?)?;
             }
             Event::SummaryPart {
                 output_index,

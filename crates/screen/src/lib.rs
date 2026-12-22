@@ -164,7 +164,6 @@ pub struct Screen {
     reflow: bool,
     /// Head cell of the last printed cluster, while the cursor still follows it.
     last: Option<(usize, usize)>,
-    visited_top: usize,
     clamped: u64,
     p: parse::Parser,
     cluster: String,
@@ -191,7 +190,6 @@ impl Screen {
             replies: Vec::new(),
             reflow: false,
             last: None,
-            visited_top: 0,
             clamped: 0,
             p: parse::Parser::default(),
             cluster: String::new(),
@@ -231,7 +229,6 @@ impl Screen {
         self.last = None;
         self.saved.row = self.saved.row.min(rows - 1);
         self.saved.col = self.saved.col.min(cols - 1);
-        self.visited_top = self.visited_top.min(self.cursor_abs_row());
     }
 
     /// `(cols, rows)`.
@@ -369,14 +366,6 @@ impl Screen {
         self.clamped
     }
 
-    /// The highest transcript row the cursor visited since the last call
-    /// (or since creation), then start tracking afresh from the cursor.
-    pub fn take_visited_top(&mut self) -> usize {
-        let top = self.visited_top.min(self.cursor_abs_row());
-        self.visited_top = self.cursor_abs_row();
-        top
-    }
-
     /// Assert every structural invariant (tests and the simulator call this).
     ///
     /// # Panics
@@ -418,7 +407,6 @@ impl Screen {
     fn moved(&mut self) {
         self.cur.pending = false;
         self.last = None;
-        self.visited_top = self.visited_top.min(self.cursor_abs_row());
     }
 
     fn print(&mut self, c: char) {

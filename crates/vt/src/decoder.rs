@@ -55,6 +55,7 @@ pub struct Decoder {
     /// A record's key still to be repeated `n` more times.
     held: Option<(KeyEvent, u16)>,
     /// Records are dropped (a decoder modelling the synthesized-text one).
+    #[cfg(any(test, kani))]
     nested: bool,
 }
 
@@ -361,6 +362,7 @@ impl Decoder {
             synth: None,
             records: Records::new(),
             held: None,
+            #[cfg(any(test, kani))]
             nested: false,
         }
     }
@@ -486,6 +488,7 @@ impl Decoder {
     }
 
     fn record(&mut self, rec: &KeyRecord) {
+        #[cfg(any(test, kani))]
         if self.nested {
             return;
         }
@@ -516,6 +519,7 @@ impl Decoder {
         }
         self.records.check();
         if let Some(s) = &self.synth {
+            #[cfg(any(test, kani))]
             assert!(
                 !self.nested,
                 "a records-dropping decoder has no synthesized text"

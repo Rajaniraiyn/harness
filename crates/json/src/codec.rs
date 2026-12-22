@@ -1,6 +1,7 @@
 use alloc::borrow::Cow;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::fmt::NumBuffer;
 
 use crate::read::{Error, Reader};
 use crate::write::Writer;
@@ -142,16 +143,7 @@ impl<'a> Decode<'a> for bool {
 
 impl Encode for u64 {
     fn encode(&self, w: &mut Writer) {
-        let (mut n, mut at, mut digits) = (*self, 20, [0; 20]);
-        while n > 0 || at == 20 {
-            at -= 1;
-            digits[at] = b'0' + (n % 10) as u8;
-            n /= 10;
-        }
-        w.comma();
-        for &d in &digits[at..] {
-            w.digit(d);
-        }
+        w.raw(self.format_into(&mut NumBuffer::new()));
     }
 }
 

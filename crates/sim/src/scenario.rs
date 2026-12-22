@@ -164,11 +164,6 @@ fn repo_paths(seed: u64, n: usize) -> Vec<String> {
     fs.repo(std::path::Path::new("/r"), n, &mut rng)
 }
 
-/// The repo's paths for a session (same draws as the world's).
-pub fn session_repo(s: &Session) -> Vec<String> {
-    repo_paths(s.seed, s.files)
-}
-
 fn size(rng: &mut Rng) -> Size {
     if rng.chance(1, 6) {
         Size {

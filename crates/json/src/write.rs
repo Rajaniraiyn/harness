@@ -38,10 +38,6 @@ impl Writer {
         self.0.push_str(json);
     }
 
-    pub(crate) fn digit(&mut self, d: u8) {
-        self.0.push(char::from(d));
-    }
-
     /// A string value.
     pub fn string(&mut self, s: &str) {
         self.comma();

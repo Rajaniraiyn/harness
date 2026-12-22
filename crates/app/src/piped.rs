@@ -17,7 +17,7 @@ const FAILED: i32 = 1;
 
 /// Read lines until EOF, answering each. With a first message, answer only
 /// that and stop (stdin is not read).
-pub(crate) async fn run(caps: Caps, config: Config) -> io::Result<i32> {
+pub(crate) async fn run(caps: Caps, config: Config, first: Option<&str>) -> io::Result<i32> {
     let Caps {
         mut term,
         net,
@@ -25,12 +25,7 @@ pub(crate) async fn run(caps: Caps, config: Config) -> io::Result<i32> {
         ..
     } = caps;
     let mut chat = Chat::new(&config, net, tools);
-    if let Some(msg) = config
-        .first_message
-        .as_deref()
-        .map(str::trim)
-        .filter(|m| !m.is_empty())
-    {
+    if let Some(msg) = first {
         let ok = line(&mut *term, &mut chat, msg).await?.unwrap_or(true);
         return Ok(if ok { 0 } else { FAILED });
     }

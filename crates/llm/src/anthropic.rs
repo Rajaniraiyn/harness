@@ -4,7 +4,7 @@ use alloc::vec::Vec;
 
 use json::{Decode, Encode, Raw, With, Writer};
 
-use crate::encode::{Item, Turn, answers, capacity, input, items, list, sent, turns};
+use crate::encode::{Turn, answers, capacity, input, items, list, parts, turns};
 use crate::message::{Block, Image, Message, Part, Stop, ToolResult};
 use crate::provider::{Error, Model, ModelPage, Prompt, Protocol, Provider};
 use crate::stream::{Draft, Show};
@@ -127,47 +127,40 @@ impl Encode for Base64<'_> {
     }
 }
 
-/// Just a string where one text is all there is.
 struct Parts<'a>(&'a [Part]);
 
 impl Encode for Parts<'_> {
     fn encode(&self, w: &mut Writer) {
-        match self.0 {
-            [] => w.string(""),
-            [Part::Text(text)] => w.string(text),
-            parts => list(
-                w,
-                parts.iter().filter(|p| sent(p)).map(|p| match p {
-                    Part::Text(text) => Content::Text { text },
-                    Part::Image(Image::Bytes { media_type, data }) => Content::Image {
-                        source: Source::Base64 {
-                            media_type,
-                            data: Base64(data),
-                        },
-                    },
-                    Part::Image(Image::Url(url)) => Content::Image {
-                        source: Source::Url { url },
-                    },
-                }),
-            ),
-        }
+        parts(w, self.0, |p| match p {
+            Part::Text(text) => Content::Text { text },
+            Part::Image(Image::Bytes { media_type, data }) => Content::Image {
+                source: Source::Base64 {
+                    media_type,
+                    data: Base64(data),
+                },
+            },
+            Part::Image(Image::Url(url)) => Content::Image {
+                source: Source::Url { url },
+            },
+        });
     }
 }
 
-fn content(item: Item<'_>) -> Content<'_> {
-    match item {
-        Item::Call { id, call, .. } => Content::ToolUse {
+fn content<'a>((id, block): (Cow<'a, str>, &'a Block)) -> Content<'a> {
+    match block {
+        Block::ToolCall {
+            name, input: json, ..
+        } => Content::ToolUse {
             id,
-            name: call.name,
-            input: Json(input(call)),
+            name,
+            input: Json(input(name, json)),
         },
-        Item::Block(Block::Text { text, .. }) => Content::Text { text },
-        Item::Block(Block::Thinking { text, native }) => Content::Thinking {
+        Block::Text { text, .. } => Content::Text { text },
+        Block::Thinking { text, native } => Content::Thinking {
             thinking: text,
             signature: native,
         },
-        Item::Block(Block::Raw { json, .. }) => Content::Raw(Json(json.into())),
-        Item::Block(Block::ToolCall { .. }) => unreachable!("calls are items of their own"),
+        Block::Raw { json, .. } => Content::Raw(Json(json.into())),
     }
 }
 
@@ -498,7 +491,7 @@ impl Protocol for Anthropic {
                     draft.grow(index, &more, show)?;
                 }
                 BlockDelta::SignatureDelta { signature } => {
-                    if let Some(Block::Thinking { native, .. }) = draft.slot(index) {
+                    if let Block::Thinking { native, .. } = draft.slot(index)? {
                         native.push_str(&signature);
                     }
                 }

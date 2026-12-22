@@ -52,9 +52,13 @@ impl Draft {
     }
 
     /// The block with that number.
-    pub fn slot(&mut self, slot: u64) -> Option<&mut Block> {
-        let &(_, at) = self.slots.iter().rev().find(|s| s.0 == slot)?;
-        self.reply.content.get_mut(at)
+    ///
+    /// # Errors
+    /// No such block has begun.
+    pub fn slot(&mut self, slot: u64) -> Result<&mut Block, Error> {
+        let at = self.slots.iter().rev().find(|s| s.0 == slot);
+        at.and_then(|&(_, at)| self.reply.content.get_mut(at))
+            .ok_or_else(|| Error::protocol("the server sent events out of order"))
     }
 
     /// More of the text, reasoning or tool input in `slot`.
@@ -62,18 +66,17 @@ impl Draft {
     /// # Errors
     /// No such block has begun.
     pub fn grow(&mut self, slot: u64, more: &str, show: Show<'_>) -> Result<(), Error> {
-        match self.slot(slot) {
-            Some(Block::Text { text, .. }) => {
+        match self.slot(slot)? {
+            Block::Text { text, .. } => {
                 text.push_str(more);
                 show(Delta::Text(more));
             }
-            Some(Block::Thinking { text, .. }) => {
+            Block::Thinking { text, .. } => {
                 text.push_str(more);
                 show(Delta::Thinking(more));
             }
-            Some(Block::ToolCall { input, .. }) => input.push_str(more),
-            Some(Block::Raw { .. }) => {}
-            None => return Err(Error::protocol("the server sent events out of order")),
+            Block::ToolCall { input, .. } => input.push_str(more),
+            Block::Raw { .. } => {}
         }
         Ok(())
     }

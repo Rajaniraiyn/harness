@@ -74,11 +74,13 @@ impl fmt::Debug for Caps {
 /// # Errors
 /// The terminal failed (raw mode refused, another session holds it, a
 /// write to a closed terminal).
-pub async fn run(caps: Caps, config: Config) -> io::Result<i32> {
+pub async fn run(caps: Caps, mut config: Config) -> io::Result<i32> {
+    let first = config.first_message.take();
+    let first = first.as_deref().map(str::trim).filter(|m| !m.is_empty());
     let interactive = caps.term.is_interactive() && caps.env.term.as_deref() != Some("dumb");
     if interactive {
-        session::run(caps, config).await
+        session::run(caps, config, first).await
     } else {
-        piped::run(caps, config).await
+        piped::run(caps, config, first).await
     }
 }

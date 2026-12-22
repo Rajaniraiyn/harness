@@ -46,13 +46,13 @@ const CANCELLED: i32 = 130;
 const USER: Style = Style::PLAIN.bold();
 
 /// Run the interactive session on a raw terminal.
-pub(crate) async fn run(caps: Caps, config: Config) -> io::Result<i32> {
+pub(crate) async fn run(caps: Caps, config: Config, first: Option<&str>) -> io::Result<i32> {
     let mut s = Session::new(caps, &config);
     s.term.enter_raw(Modes {
         enable: vt::modes::enable(vt::modes::Style::NATIVE),
         restore: vt::modes::restore(vt::modes::Style::NATIVE),
     })?;
-    let r = s.main(config.first_message).await;
+    let r = s.main(first).await;
     s.mentions.abort();
     let left = s.term.leave_raw();
     let status = r?;
@@ -175,9 +175,9 @@ impl Session {
         paint::Size::new(self.size.cols, self.size.rows)
     }
 
-    async fn main(&mut self, first: Option<String>) -> io::Result<i32> {
+    async fn main(&mut self, first: Option<&str>) -> io::Result<i32> {
         self.say(&format!("harness \u{b7} {}", self.chat.model()), DIM);
-        if let Some(msg) = first.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+        if let Some(msg) = first {
             self.echo_user(msg);
             self.message(msg);
         } else {

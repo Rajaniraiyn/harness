@@ -156,13 +156,14 @@ impl History {
         if line.starts_with('#') {
             out.push(b'\\');
         }
-        for b in line.bytes() {
-            match b {
-                b'\\' => out.extend_from_slice(b"\\\\"),
-                b'\n' => out.extend_from_slice(b"\\n"),
-                b'\r' => {}
-                _ => out.push(b),
-            }
+        for run in line.as_bytes().split_inclusive(|b| b"\\\n\r".contains(b)) {
+            let (escape, plain): (&[u8], _) = match run {
+                [plain @ .., b'\\'] => (b"\\\\", plain),
+                [plain @ .., b'\n'] => (b"\\n", plain),
+                _ => (b"", run.strip_suffix(b"\r").unwrap_or(run)),
+            };
+            out.extend_from_slice(plain);
+            out.extend_from_slice(escape);
         }
         out.push(b'\n');
     }

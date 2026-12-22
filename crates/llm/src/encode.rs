@@ -6,16 +6,6 @@ use json::{Encode, Writer};
 
 use crate::message::{Block, Call, Message, Part, Reply, ToolResult};
 
-/// A block to send, a tool call with the id it goes by.
-pub(crate) enum Item<'a> {
-    Block(&'a Block),
-    Call {
-        id: Cow<'a, str>,
-        call: Call<'a>,
-        native: &'a str,
-    },
-}
-
 /// A conversation entry with something to send.
 pub(crate) enum Turn<'a> {
     User(&'a [Part]),
@@ -48,34 +38,24 @@ pub(crate) fn turns<'a>(
 }
 
 /// Blank text is not sent: providers refuse it.
-pub(crate) fn sent(part: &Part) -> bool {
+fn sent(part: &Part) -> bool {
     !matches!(part, Part::Text(t) if t.trim().is_empty())
 }
 
-/// What to send of the reply at `at`.
+/// What to send of the reply at `at`: each block, and the id a tool call goes
+/// by (empty for the rest).
 pub(crate) fn items<'a>(
     reply: &'a Reply,
     at: usize,
     protocol: &'static str,
-) -> impl Iterator<Item = Item<'a>> {
+) -> impl Iterator<Item = (Cow<'a, str>, &'a Block)> {
     let mut nth = 0;
     reply.replay(protocol).map(move |b| {
-        let Block::ToolCall {
-            id,
-            name,
-            input,
-            native,
-        } = b
-        else {
-            return Item::Block(b);
+        let Block::ToolCall { id, .. } = b else {
+            return (Cow::Borrowed(""), b);
         };
         nth += 1;
-        let own = reply.protocol == protocol;
-        Item::Call {
-            id: call_id(own, id, at, nth),
-            call: Call { name, input },
-            native: if own { native } else { "" },
-        }
+        (call_id(reply.protocol == protocol, id, at, nth), b)
     })
 }
 
@@ -86,11 +66,10 @@ pub(crate) fn answers<'a>(
     at: usize,
     protocol: &'static str,
 ) -> impl Iterator<Item = (Cow<'a, str>, &'a ToolResult)> {
-    let ids = items(reply, at, protocol).filter_map(|i| match i {
-        Item::Call { id, .. } => Some(id),
-        Item::Block(_) => None,
-    });
-    ids.zip(results)
+    items(reply, at, protocol)
+        .filter(|(_, b)| matches!(b, Block::ToolCall { .. }))
+        .map(|(id, _)| id)
+        .zip(results)
 }
 
 /// The id a call goes by: the provider's own, or its place in the log where
@@ -106,15 +85,29 @@ fn call_id(own: bool, id: &str, message: usize, nth: usize) -> Cow<'_, str> {
 
 /// The input's JSON. Providers only take objects: anything else goes back
 /// wrapped, so the model sees what it wrote.
-pub(crate) fn input(call: Call<'_>) -> Cow<'_, str> {
+pub(crate) fn input<'a>(name: &'a str, input: &'a str) -> Cow<'a, str> {
     #[derive(Encode)]
     struct Invalid<'a> {
         #[json(name = "INVALID_JSON")]
         text: &'a str,
     }
-    match call.object() {
+    match (Call { name, input }).object() {
         Some(object) => Cow::Borrowed(object),
-        None => Cow::Owned(json::encode(&Invalid { text: call.input })),
+        None => Cow::Owned(json::encode(&Invalid { text: input })),
+    }
+}
+
+/// Writes `parts`, each as `piece` puts it: just a string where one text is
+/// all there is.
+pub(crate) fn parts<'a, T: Encode>(
+    w: &mut Writer,
+    parts: &'a [Part],
+    piece: impl Fn(&'a Part) -> T,
+) {
+    match parts {
+        [] => w.string(""),
+        [Part::Text(text)] => w.string(text),
+        _ => list(w, parts.iter().filter(|p| sent(p)).map(piece)),
     }
 }
 
