@@ -101,7 +101,10 @@ else for c in text vt edit paint screen find rt net term; do scripts/q cargo kan
 
 [tasks.miri]
 description = "L5: undefined-behaviour check of the pure crates under Miri"
-run = "scripts/q cargo +nightly miri test -p text -p vt -p edit -p paint -p screen -p find"
+# Miri runs each input about 1000 times slower, so each property gets 20 random inputs or
+# 60 s, saved corpus included (`mise run test` replays the whole corpus natively).
+env = { MIRIFLAGS = "-Zmiri-disable-isolation", BOLERO_RANDOM_ITERATIONS = "20", BOLERO_RANDOM_TEST_TIME_MS = "60000" }
+run = "scripts/q cargo +nightly miri nextest run -j 12 --no-fail-fast -p text -p vt -p edit -p paint -p screen -p find"
 
 [tasks.loom]
 description = "L6: exhaustive concurrency models of the runtime's primitives"

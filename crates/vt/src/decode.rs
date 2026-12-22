@@ -20,7 +20,7 @@ pub const SEQ_TIMEOUT: Duration = Duration::from_millis(100);
 pub const PASTE_END: &[u8] = b"\x1b[201~";
 /// Default bound on the bytes one paste keeps; the rest, up to its end
 /// marker, is dropped as it arrives.
-pub const MAX_PASTE: usize = 1 << 20;
+pub const MAX_PASTE: usize = if cfg!(miri) { 1 << 16 } else { 1 << 20 };
 /// CSI parameter bytes accepted; a longer sequence is consumed and dropped.
 pub(crate) const CSI_PARAMS: usize = 64;
 /// `;` fields whose values are kept (DA1 lists more are cut here); under

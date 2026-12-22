@@ -688,7 +688,7 @@ mod tests {
                 prop_split_matches_blocking(&[a, b], &[1], 16);
             }
         }
-        for i in (0..SEQ.len().pow(4)).step_by(step) {
+        for i in (0..SEQ.len().pow(4)).step_by(step * step.min(5)) {
             let pick = |k: u32| SEQ[i / SEQ.len().pow(k) % SEQ.len()];
             let bytes = [pick(0), pick(1), pick(2), pick(3)];
             for cut in 0..=3 {
@@ -700,8 +700,9 @@ mod tests {
 
     #[test]
     fn every_pair_of_pieces() {
-        for a in PIECES {
-            for b in PIECES {
+        let step = if cfg!(miri) { 37 } else { 1 };
+        for (i, a) in PIECES.iter().enumerate() {
+            for b in PIECES.iter().skip(i % step).step_by(step) {
                 let bytes = [*a, *b].concat();
                 prop_no_lookahead(&bytes);
                 for cut in 0..=bytes.len() {

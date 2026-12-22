@@ -145,7 +145,7 @@ fn paste_spans_reads_and_never_times_out() {
 #[test]
 fn colored_paste_is_scanned_once() {
     let line = "\x1b[31merror\x1b[0m: x\r\n";
-    let body = line.repeat(1 << 14);
+    let body = line.repeat(if cfg!(miri) { 1 << 10 } else { 1 << 14 });
     let mut d = Decoder::new();
     d.extend(b"\x1b[200~");
     for chunk in body.as_bytes().chunks(4096) {
@@ -605,8 +605,10 @@ fn utf8_matches_std() {
         };
         assert_eq!(all(bytes), want, "{bytes:x?}");
     };
+    // Miri samples; a normal run is exhaustive.
+    let step = if cfg!(miri) { 13 } else { 1 };
     for a in 0x80..=0xffu8 {
-        for b in 0..=0xffu8 {
+        for b in (0..=0xffu8).step_by(step) {
             check(&[a, b]);
             let got = all(&[a, b]);
             if core::str::from_utf8(&[a, b]).is_err() && (0xc2..=0xdf).contains(&a) {
@@ -616,7 +618,7 @@ fn utf8_matches_std() {
     }
     for a in 0xe0..=0xf4u8 {
         for b in 0x80..=0xbfu8 {
-            for d in 0x80..=0xbfu8 {
+            for d in (0x80..=0xbfu8).step_by(step) {
                 let three = [a, b, d];
                 let got = all(&three);
                 match core::str::from_utf8(&three) {

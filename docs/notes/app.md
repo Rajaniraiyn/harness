@@ -80,6 +80,6 @@ deadlock detection or time limit; a step limit in `rt::sim` would catch it.
 ## Cross-crate gaps
 
 * `os::Env` has no `no_color`; `Config` has no room for it either.
-* Binary size is dominated by std (backtrace symbolizer gimli/addr2line/
-  miniz/demangle ≈ 100 KB, `.eh_frame` ≈ 85 KB), `net` + curl backend and
-  `rt` (≈ 165 KB); `app` + `harness` ≈ 76 KB of `.text`.
+* Largest code left in `build-min` (468 KB): std ≈ 45–50 KB, the inlined app
+  in `harness::main` ≈ 30 KB, net's Alt-Svc cache ≈ 17 KB, `Painter::paint`
+  ≈ 14 KB, the mention index loader ≈ 12 KB.

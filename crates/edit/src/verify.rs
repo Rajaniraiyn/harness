@@ -517,10 +517,14 @@ mod tests {
     /// Every boundary cursor × every action on the editor, then undo / redo.
     #[test]
     fn every_cursor_every_action() {
+        let step = if cfg!(miri) { 37 } else { 1 };
         for text in TEXTS {
-            for &cur in &boundaries(text) {
-                for code in 0..44 {
+            for (ci, &cur) in boundaries(text).iter().enumerate() {
+                for code in 0..44u8 {
                     for arg in [0u8, 3, 10, 11, 12] {
+                        if (ci + usize::from(code) + usize::from(arg)) % step != 0 {
+                            continue;
+                        }
                         let mut ed = Editor::new();
                         ed.apply(Action::InsertText(text.into()));
                         ed.set_cursor(cur);
