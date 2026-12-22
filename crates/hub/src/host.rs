@@ -11,6 +11,8 @@ use llm::{Call, Error, Request, ToolResult};
 pub(crate) struct World {
     pub(crate) client: net::Client,
     pub(crate) tools: Vec<Box<dyn Tool>>,
+    /// When the last request went out.
+    pub(crate) sent: Option<rt::Instant>,
 }
 
 impl World {
@@ -39,6 +41,7 @@ impl Host for World {
     type Sleep = rt::Sleep;
 
     fn send(&mut self, request: Request) -> Self::Sending {
+        self.sent = Some(rt::now());
         let client = self.client.clone();
         Box::pin(async move {
             let response = send(&client, request).await?;

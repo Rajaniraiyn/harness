@@ -28,6 +28,10 @@ Environment:
   HARNESS_MODEL         The model to start with: `id` or `provider/id`
                         (/model lists them)
 
+  HARNESS_COMPACT       An idle conversation of so many tokens is summed up just
+                        before the provider's cache forgets it (else 100000;
+                        0: never). /compact does it at any time
+
 Options:
   -h, --help     Print this help
   -V, --version  Print the version
@@ -70,6 +74,9 @@ pub(crate) fn args(args: impl IntoIterator<Item = OsString>) -> Result<Args, Str
     }
     Ok(Args::Run((!words.is_empty()).then(|| words.join(" "))))
 }
+
+/// See `HARNESS_COMPACT`.
+const COMPACT: u64 = 100_000;
 
 /// Whom a key is for.
 struct Vendor {
@@ -197,7 +204,14 @@ pub(crate) fn config(
             "no model to talk to: set ANTHROPIC_API_KEY, OPENAI_API_KEY or another (see --help)",
         );
     }
+    let compact = match var("HARNESS_COMPACT") {
+        None => COMPACT,
+        Some(tokens) => tokens
+            .parse()
+            .map_err(|_| "HARNESS_COMPACT is not a number of tokens")?,
+    };
     Ok(hub::Config {
+        compact,
         providers,
         model,
         system,
@@ -244,6 +258,10 @@ mod tests {
             let model = (!v.model.is_empty()).then(|| format!("{}/{}", v.name, v.model));
             assert_eq!(alone.model, model);
         }
+        assert_eq!(all.compact, COMPACT);
+        let never = with(&[("XAI_API_KEY", "k"), ("HARNESS_COMPACT", "0")]);
+        assert_eq!(never.unwrap().compact, 0);
+        assert!(with(&[("XAI_API_KEY", "k"), ("HARNESS_COMPACT", "x")]).is_err());
         let chosen = with(&[("XAI_API_KEY", "k"), ("HARNESS_MODEL", "m")]).unwrap();
         assert_eq!(chosen.model.as_deref(), Some("m"));
     }

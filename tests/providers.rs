@@ -539,7 +539,7 @@ fn terminals_share_a_hub() {
     assert_eq!(server.calls().len(), 2, "asked once, and with the result");
 
     // Not at once, but soon.
-    let socket = runtime.join("harness/hub-3.sock");
+    let socket = runtime.join("harness/hub-4.sock");
     assert!(socket.exists(), "one hub, still there");
     let start = Instant::now();
     while socket.exists() {

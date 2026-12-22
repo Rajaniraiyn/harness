@@ -125,7 +125,10 @@ impl Core {
                 self.discovering = false;
             }
             Tell::Event { event } => {
-                let over = matches!(event, Event::Done { .. } | Event::Cancelled { .. });
+                let over = matches!(
+                    event,
+                    Event::Done { .. } | Event::Cancelled { .. } | Event::Compacted { .. }
+                );
                 match (self.turn, event) {
                     // It may have come to its end by itself just now.
                     (Turn::Stopping, Event::Done { usage, .. }) => {
@@ -144,12 +147,14 @@ impl Core {
                             self.turn = Turn::Running;
                         }
                     }
+                    (Turn::Idle, Event::Compacting { .. }) => self.turn = Turn::Running,
                     (Turn::Stopping, _) if !over => return None,
                     _ if over => self.turn_over(),
                     _ => {}
                 }
             }
             Tell::Answer { .. }
+            | Tell::Sure { .. }
             | Tell::Sessions { .. }
             | Tell::Unsaid { .. }
             | Tell::Usage { .. } => {}

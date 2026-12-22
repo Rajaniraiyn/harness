@@ -171,6 +171,7 @@ fn stream(claude: bool, text: &[String], calls: &[u8], stop: u8) -> String {
             .map(|(name, input)| (name.to_owned(), input.to_owned()))
             .collect(),
         cut: stop % 4 == 1,
+        ..Script::default()
     };
     let protocol = if claude { "anthropic" } else { "openai" };
     let mut events = testing::events(protocol, &script, &mut |s| json::encode(s));
@@ -262,11 +263,66 @@ fn turn(
     None
 }
 
+/// Sum the conversation up, or try to for `patience` polls: nothing of it
+/// shows, and either the model goes on from the summary or all is as it was.
+fn compact(agent: &mut Agent, world: &mut World, patience: u16) -> bool {
+    let mut cx = Context::from_waker(Waker::noop());
+    let (before, seen) = (agent.log().to_vec(), agent.context().to_vec());
+    let mut turn = Turn::compact(agent, world, None);
+    agent.steer("meanwhile".into());
+    let mut done = None;
+    for _ in 0..patience {
+        let event = turn.poll_next(agent, world, &mut cx);
+        agent.check();
+        match event {
+            Poll::Ready(Event::Done(outcome)) => {
+                done = Some(outcome);
+                break;
+            }
+            Poll::Ready(Event::Retrying { .. }) | Poll::Pending => {}
+            Poll::Ready(event) => panic!("{event:?} shows"),
+        }
+    }
+    assert_eq!(agent.waiting(), 1, "it is not part of the summary");
+    if done.is_none() {
+        turn.cancel(agent);
+    }
+    agent.check();
+    assert!(!agent.is_busy() && agent.log().starts_with(&before));
+    let made = done == Some(Outcome::Finished);
+    if made {
+        let [Message::User(_), Message::Assistant(reply), summary] = &agent.log()[before.len()..]
+        else {
+            panic!("{:?}", agent.log());
+        };
+        assert_eq!(agent.context(), std::slice::from_ref(summary));
+        let Message::User(parts) = summary else {
+            panic!("{summary:?}");
+        };
+        let [llm::Part::Text(text)] = &parts[..] else {
+            panic!("{parts:?}");
+        };
+        assert!(text.ends_with(reply.text().trim()));
+    } else {
+        assert_eq!((agent.log(), agent.context()), (&before[..], &seen[..]));
+    }
+    made
+}
+
+/// `body` has all of `before`, and then more.
+fn continues(body: &str, before: &str) {
+    let doc = json::decode::<json::Raw<'_>>(body).expect("JSON").text();
+    // All but the brackets closing the list and the body.
+    let open = doc.trim_end_matches(['}', ']']);
+    let stem = before.trim_end_matches(['}', ']']);
+    assert!(open.starts_with(stem), "{doc} does not continue {before}");
+}
+
 type Input = (bool, Vec<Answer>, Vec<u8>, Vec<u16>);
 
 /// Whatever happens: the conversation stays well-formed and only grows, each
 /// call runs at most once, a turn ends once, and every request is JSON that
-/// contains the one before it.
+/// contains the one before it, unless that was summed up.
 fn prop_turns((claude, answers, luck, patience): &Input) {
     let mut world = World {
         claude: *claude,
@@ -278,7 +334,21 @@ fn prop_turns((claude, answers, luck, patience): &Input) {
         started: 0,
     };
     let mut agent = agent(*claude);
-    for p in patience.iter().take(4) {
+    let mut chain = String::new();
+    for p in patience.iter().take(6) {
+        // (Only what a provider was asked is worth a summary.)
+        if p % 4 == 3 && !agent.log().is_empty() {
+            let asked = world.sent.len();
+            let made = compact(&mut agent, &mut world, p % 512);
+            for body in world.sent.drain(asked..) {
+                continues(&body, &chain);
+            }
+            if made {
+                chain.clear();
+            }
+            continue;
+        }
+        let asked = world.sent.len();
         let more = (p % 3 > 0).then_some(p / 512);
         let out = turn(&mut agent, &mut world, p % 512, more);
         if let Some(Outcome::Failed(e)) = out {
@@ -288,15 +358,10 @@ fn prop_turns((claude, answers, luck, patience): &Input) {
             let cancelled = ToolResult::error(CANCELLED);
             assert!(r.contains(&cancelled) || world.sent.len() > 1);
         }
-    }
-    let mut before = String::new();
-    for body in &world.sent {
-        let doc = json::decode::<json::Raw<'_>>(body).expect("JSON").text();
-        // All but the brackets closing the list and the body.
-        let open = doc.trim_end_matches(['}', ']']);
-        let stem = before.trim_end_matches(['}', ']']);
-        assert!(open.starts_with(stem), "{doc} does not continue {before}");
-        doc.clone_into(&mut before);
+        for body in &world.sent[asked..] {
+            continues(body, &chain);
+            body.clone_into(&mut chain);
+        }
     }
     let calls: usize = agent
         .log()
@@ -450,4 +515,43 @@ fn tools_in_parallel() {
         panic!();
     };
     assert!(matches!(&reply.content[1], Block::ToolCall { input, .. } if input == "{\"a\":1"));
+}
+
+/// What is asked for a summary is one more message to a conversation the
+/// provider knows, and the next request has the summary and not much else.
+#[test]
+fn a_summary_takes_the_place_of_what_it_sums_up() {
+    for claude in [true, false] {
+        let mut world = World {
+            claude,
+            answers: vec![
+                Answer::Reply(vec!["long story".into()], vec![], 3, None),
+                Answer::Status(true, 0),
+                Answer::Reply(vec!["in short".into()], vec![], 3, None),
+                Answer::Reply(vec!["ok".into()], vec![], 3, None),
+                // No summary: a call, nothing, half of one.
+                Answer::Reply(vec!["let me".into()], vec![3], 3, None),
+                Answer::Reply(vec![], vec![], 3, None),
+                Answer::Reply(vec!["half".into()], vec![], 1, None),
+            ],
+            luck: vec![],
+            turn: 0,
+            sent: vec![],
+            slept: vec![],
+            started: 0,
+        };
+        let mut agent = agent(claude);
+        turn(&mut agent, &mut world, 999, None);
+        assert!(compact(&mut agent, &mut world, 999));
+        turn(&mut agent, &mut world, 999, None);
+        let [_, _, asked, after] = &world.sent[..] else {
+            panic!("{:?}", world.sent);
+        };
+        continues(asked, &world.sent[0]);
+        assert!(!after.contains("long story") && after.contains("in short"));
+        for _ in 0..3 {
+            assert!(!compact(&mut agent, &mut world, 999));
+        }
+        assert_eq!(world.started, 0);
+    }
 }

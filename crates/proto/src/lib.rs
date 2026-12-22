@@ -20,7 +20,7 @@ pub use pipe::{Pipe, pipe};
 use json::{Decode, Encode};
 
 /// Changes when what is said here does: both sides must have the same one.
-pub const VERSION: u64 = 3;
+pub const VERSION: u64 = 4;
 
 /// An environment variable.
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
@@ -85,16 +85,26 @@ pub enum Ask {
     Cancel,
     /// Forget the conversation: [`Event::Cleared`].
     Clear,
-    /// Let this model answer; answered by [`Tell::Answer`].
+    /// Sum the conversation up and go on with only that:
+    /// [`Event::Compacting`], or [`Tell::Answer`] if it cannot be.
+    Compact {
+        /// What to take care to keep.
+        focus: Option<String>,
+    },
+    /// Let this model answer; answered by [`Tell::Answer`] or [`Tell::Sure`].
     Select {
         /// `id` or `provider/id`.
         name: String,
+        /// Whatever it costs.
+        sure: bool,
     },
     /// Let it think this hard (as it likes, if left out); answered by
-    /// [`Tell::Answer`].
+    /// [`Tell::Answer`] or [`Tell::Sure`].
     Effort {
         /// One of [`Model::efforts`], or another it may take.
         level: Option<String>,
+        /// Whatever it costs.
+        sure: bool,
     },
     /// Which models there are; answered by [`Tell::Offers`].
     Discover,
@@ -188,6 +198,17 @@ pub enum Tell {
     Answer {
         /// What went wrong.
         error: Option<String>,
+    },
+    /// Not done yet: the provider has the conversation in its cache, and
+    /// would have to read it again.
+    Sure {
+        /// What to ask to have it done all the same.
+        ask: Ask,
+        /// How many tokens it has there.
+        cached: u64,
+        /// What reading them again costs, in billionths of a dollar, if
+        /// known.
+        cost: Option<u64>,
     },
     /// The models on offer.
     Offers {
@@ -288,6 +309,21 @@ pub enum Event {
     },
     /// A user stopped the turn.
     Cancelled {
+        /// Tokens of the turn.
+        usage: Usage,
+    },
+    /// A turn begins that sums the conversation up. Nobody spoke.
+    Compacting {
+        /// Nobody asked either: the session is idle, and the provider's
+        /// cache about to forget the conversation.
+        idle: bool,
+    },
+    /// That turn is over, and the conversation is its summary.
+    Compacted {
+        /// About how many tokens the conversation was long,
+        from: u64,
+        /// and is.
+        to: u64,
         /// Tokens of the turn.
         usage: Usage,
     },

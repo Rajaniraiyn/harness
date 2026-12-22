@@ -917,6 +917,7 @@ fn the_other_side_agrees() {
             text,
             calls: calls.collect(),
             cut,
+            cached: 0,
         };
         for p in providers() {
             let sent = events(p.protocol.name(), &script, &mut |s| json::encode(s));

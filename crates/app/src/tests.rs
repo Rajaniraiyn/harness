@@ -978,3 +978,141 @@ fn a_message_can_be_stopped_right_away() {
         r.lines()
     );
 }
+
+/// A reply to a prompt most of which was in the cache.
+fn cached(s: &str) -> Answer {
+    Answer::Say(Script {
+        text: vec![s.to_owned()],
+        cached: 120_000,
+        ..Script::default()
+    })
+}
+
+impl Ran {
+    /// Whether that was on the screen at some time.
+    fn showed(&self, want: &str) -> bool {
+        let bytes = &self.seen.lock().unwrap().bytes;
+        String::from_utf8_lossy(bytes).contains(want)
+    }
+}
+
+fn models(server: &Server) -> Vec<String> {
+    let asked = server.asked.lock().unwrap();
+    asked.iter().map(|a| a.1.model.clone()).collect()
+}
+
+/// Another model has to read the conversation again: that is asked first,
+/// once there is something to lose.
+#[test]
+fn switching_asks_before_it_breaks_the_cache() {
+    let sec = Duration::from_secs(1);
+    // What answers the question, and the models asked before and after.
+    for (answer, want) in [
+        ("\r", &["claude-opus-5-6", "gpt-a"][..]),
+        ("\x1b", &["claude-opus-5-6", "claude-opus-5-6"]),
+        ("\x1b[A\r", &["claude-opus-5-6", "claude-opus-5-6"]),
+        ("\x1b[B\r", &["claude-opus-5-6", "claude-opus-5-6", "gpt-a"]),
+    ] {
+        let server = Server::with(["one", "two", "three"].map(cached));
+        let term = ScriptTerm::new(90, 30)
+            .typed(MS, "/model claude-opus-5-6\r") // nothing said yet
+            .typed(MS, "hi\r")
+            .typed(sec, "/model claude-opus-5-6\r") // no change
+            .typed(MS, "/model gpt-a\r")
+            .bytes(sec, answer.as_bytes())
+            .typed(sec, "so\r")
+            .bytes(sec, b"\x04");
+        let r = session(3, term, Arc::default(), &server, config());
+        assert_eq!(models(&server), want, "{:?}", r.lines());
+        assert!(r.showed("this breaks the prompt cache: "));
+        assert!(r.showed("reads 120.0k tokens again"));
+        assert!(r.showed("keep anthropic/claude-opus-5-6"));
+        assert_eq!(r.has("model: openai/gpt-a"), want.last() == Some(&"gpt-a"));
+    }
+}
+
+#[test]
+fn effort_asks_too_unless_the_cache_is_gone() {
+    let sec = Duration::from_secs(1);
+    for (wait, asks) in [(sec, true), (Duration::from_mins(6), false)] {
+        let server = Server::with(["one", "two"].map(cached));
+        let mut config = config();
+        for p in &mut config.providers {
+            Arc::make_mut(p).keeps = Some(Duration::from_mins(5));
+        }
+        let mut term = ScriptTerm::new(90, 30)
+            .typed(MS, "hi\r")
+            .bytes(wait, b"/effort low \r");
+        if asks {
+            term = term.bytes(sec, b"\r");
+        }
+        let term = term.typed(sec, "so\r").bytes(sec, b"\x04");
+        let r = session(3, term, Arc::default(), &server, config);
+        assert_eq!(r.showed("this may break the prompt cache: "), asks);
+        let asked = server.asked.lock().unwrap();
+        assert_eq!(asked[1].1.effort.as_deref(), Some("low"));
+    }
+}
+
+/// The model goes on from its summary, and what was said meanwhile follows.
+#[test]
+fn compact_sums_the_conversation_up() {
+    for seed in 0..4 {
+        let server = Server::with(["one", "THE GIST", "two"].map(cached));
+        let sec = Duration::from_secs(1);
+        let term = ScriptTerm::new(90, 30)
+            .typed(MS, "/compact\r")
+            .typed(sec, "hi\r")
+            .typed(sec, "/compact the names\r")
+            .typed(MS, "go on\r")
+            .bytes(sec, b"/usage\r")
+            .bytes(sec, b"\x04");
+        let r = session(seed, term, Arc::default(), &server, config());
+        assert!(r.has("nothing to compact yet"), "{:?}", r.lines());
+        assert!(r.showed("compacting"));
+        assert!(!r.has("THE GIST"), "it is the model's own");
+        let done = r.line_index("compacted: 120.0k tokens \u{2192} about ");
+        assert!(done < r.line_index("> go on"), "{:?}", r.lines());
+        assert!(r.has("360.0k in"), "all of it counts: {:?}", r.lines());
+        let asked = server.asked.lock().unwrap();
+        let users: Vec<_> = asked.iter().map(|a| &a.1.users[..]).collect();
+        let [_, [hi, ask], [gist, go_on]] = users[..] else {
+            panic!("{users:?}");
+        };
+        assert_eq!((&**hi, &**go_on), ("hi", "go on"));
+        assert!(ask.ends_with("the names") && gist.ends_with("THE GIST"));
+    }
+}
+
+/// Left alone, a long conversation is summed up before the cache forgets
+/// it: once, and not if the user says something or stops it.
+#[test]
+fn an_idle_conversation_is_compacted_once() {
+    for (compact, said) in [(100_000, 2), (200_000, 1), (0, 1)] {
+        let server = Server::with(["one", "THE GIST"].map(cached));
+        let mut config = config();
+        config.compact = compact;
+        for p in &mut config.providers {
+            Arc::make_mut(p).keeps = Some(Duration::from_mins(5));
+        }
+        let term = ScriptTerm::new(90, 30)
+            .typed(MS, "hi\r")
+            .bytes(Duration::from_mins(4), b"dra")
+            .bytes(Duration::from_mins(20), b"\x03\x04");
+        let r = session(3, term, Arc::default(), &server, config);
+        assert_eq!(models(&server).len(), said, "{:?}", r.lines());
+        assert_eq!(r.has("compacted: 120.0k"), said == 2);
+        assert_eq!(r.has("the prompt cache is about to expire"), said == 2);
+    }
+}
+
+#[test]
+fn piped_commands_compact_and_switch_without_asking() {
+    let server = Server::with(["one", "THE GIST", "two"].map(cached));
+    let input = b"hi\n/effort low\n/compact\n/model gpt-a\nso\n";
+    let term = ScriptTerm::piped().bytes(MS, input);
+    let (status, out) = piped(term, &server, config());
+    let want = "one\nmodel: anthropic/claude-opus-5-6 \u{b7} low effort\n\
+                compacted: 120.0k tokens \u{2192} about 16\nmodel: openai/gpt-a\ntwo\n";
+    assert_eq!((status, &*out), (0, want));
+}

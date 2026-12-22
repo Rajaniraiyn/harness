@@ -209,7 +209,8 @@ One JSON object a line, both ways, over any `os::Conn`. A front end opens a
 session (`Ask::Open`: version, directory, environment) or attaches to one, and
 asks; the hub tells. `Ask::Say` is taken at any time: during a turn it steers
 it, `Event::Said` tells when the model got it, and `Ask::Unsay` takes back
-what it did not. `Link` buffers both directions; `pipe()` is a connection
+what it did not. A change that makes the provider's cache useless is answered
+by `Tell::Sure`, with what to ask to have it all the same. `Link` buffers both directions; `pipe()` is a connection
 inside the process. `VERSION` counts every change of the format.
 
 ## hub
@@ -238,7 +239,7 @@ The front end: reads `os::Terminal` events, decodes with `vt`, edits with `edit`
 paints with `paint`; mentions via `find` (index loaded through `os::Fs`),
 `/` commands menu; what the hub tells is shown by `Transcript` (pure) and
 printed above the prompt. A `Question` (`/model`, `/effort`, `/resume`, leaving
-during a reply) takes the prompt's place: it is data, a command and choices for
+during a reply, whether to lose the prompt cache) takes the prompt's place: it is data, a command and choices for
 its argument. Non-interactive: plain lines in, plain replies out.
 
 Entry point (stable contract for the binary and the simulator):
@@ -264,10 +265,10 @@ pub async fn run(caps: Caps, first: Option<String>) -> std::io::Result<i32>;   /
 * Esc / Ctrl+C during a turn has the hub cancel it: the body is dropped (→ transport
   cancel), so are the tools, and the log keeps what was said.
 * One command table for the terminal and for pipes: `/help`, `/clear`,
-  `/model [id]`, `/effort [level|default]`, `/resume [number]`, `/usage`,
+  `/compact [focus]`, `/model [id]`, `/effort [level|default]`, `/resume [number]`, `/usage`,
   `/exit [stop|background]` (menu at line start).
-  A level is offered if `llm::Protocol::efforts` lists it for the model; a new
-  one mid-conversation costs one rebuild of the provider's prompt cache.
+  A level is offered if `llm::Protocol::efforts` lists it for the model.
+  Through a pipe nobody is asked about the prompt cache.
 
 ## sim
 

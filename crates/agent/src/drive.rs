@@ -181,12 +181,22 @@ impl<H: Host> fmt::Debug for Turn<H> {
 impl<H: Host> Turn<H> {
     /// Say `content` and begin.
     pub fn start(agent: &mut Agent, host: &mut H, content: Vec<Part>) -> Self {
+        let step = agent.prompt(content);
+        Self::begin(agent, host, step)
+    }
+
+    /// Make the conversation shorter: see [`Agent::compact`].
+    pub fn compact(agent: &mut Agent, host: &mut H, focus: Option<&str>) -> Self {
+        let step = agent.compact(focus);
+        Self::begin(agent, host, step)
+    }
+
+    fn begin(agent: &Agent, host: &mut H, step: Step) -> Self {
         let mut turn = Self {
             io: Io::None,
             events: VecDeque::new(),
             rest: None,
         };
-        let step = agent.prompt(content);
         turn.step(agent, host, step);
         turn
     }

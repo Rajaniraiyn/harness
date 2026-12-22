@@ -6,8 +6,9 @@
 //! line, with whatever was typed there, comes back when it closes.
 
 use edit::{Action, Editor, Outcome, Rows, Suggestion};
+use proto::Ask;
 
-use crate::command::{Id, name};
+use crate::command::{COMPACT, Id, YES, name};
 
 /// What to ask.
 #[derive(Clone, Debug)]
@@ -22,6 +23,15 @@ pub(crate) struct Question {
     pub(crate) now: usize,
     /// Text that matches nothing is an answer too.
     pub(crate) free: bool,
+    /// It is whether to ask this, not what to complete a command with.
+    pub(crate) sure: Option<Ask>,
+}
+
+impl Question {
+    /// What to complete command `id` with.
+    pub(crate) fn is_for(&self, id: Id) -> bool {
+        self.id == id && self.sure.is_none()
+    }
 }
 
 /// What a key did.
@@ -36,6 +46,9 @@ pub(crate) enum Picked {
     Closed,
     /// Run this line.
     Run(String),
+    /// Ask this; or compact first, and run its line then.
+    Ask(Ask),
+    CompactFirst(Ask),
 }
 
 #[derive(Debug)]
@@ -90,6 +103,13 @@ impl Picker {
 
     /// The command, with this argument.
     fn run(&self, argument: &str) -> Picked {
+        if let Some(ask) = &self.question.sure {
+            return match argument {
+                YES => Picked::Ask(ask.clone()),
+                COMPACT => Picked::CompactFirst(ask.clone()),
+                _ => Picked::Closed,
+            };
+        }
         Picked::Run(format!("/{} {argument}", name(self.question.id)))
     }
 
@@ -150,6 +170,7 @@ mod tests {
             ],
             now: 1,
             free,
+            sure: None,
         })
     }
 

@@ -15,6 +15,20 @@ pub const MAX_RETRIES: u32 = 4;
 const MAX_WAIT: Duration = Duration::from_secs(60);
 /// What the model reads about a tool call the user stopped.
 pub const CANCELLED: &str = "The user cancelled this.";
+/// What the model is asked in order to [`compact`](Agent::compact).
+const COMPACT: &str = "\
+Pause the work and sum up this conversation. Your summary takes its place: you \
+will go on with nothing but that, so write it for yourself. It needs:
+- what the user wants, in their own words where the wording matters, and which \
+of it is done;
+- what was decided and why, and what the user corrected or ruled out;
+- what you learned that would take work to find again: files, names, commands, \
+errors, numbers, exactly as they are;
+- where the work stands, and the next step.
+Leave out what no longer matters, and never repeat passwords or keys. Call no \
+tools; answer with the summary alone.";
+/// Ahead of the summary.
+const COMPACTED: &str = "The conversation so far, summed up by you to make room:";
 
 /// Which model answers, where, and how.
 #[derive(Clone, Debug)]
@@ -99,6 +113,12 @@ pub struct Agent {
     config: Config,
     model: Model,
     log: Vec<Message>,
+    /// Where in the log the conversation begins for the model: what came
+    /// before is summed up there.
+    start: usize,
+    /// The reply under way is that summary; what asks for it is the log's
+    /// last entry until then.
+    compacting: bool,
     /// Said during the turn, for the next request.
     waiting: Vec<Part>,
     state: State,
@@ -111,6 +131,8 @@ impl Agent {
             config,
             model,
             log: Vec::new(),
+            start: 0,
+            compacting: false,
             waiting: Vec::new(),
             state: State::Idle,
         }
@@ -119,6 +141,11 @@ impl Agent {
     /// Everything said so far.
     pub fn log(&self) -> &[Message] {
         &self.log
+    }
+
+    /// The part of the log the model gets to see.
+    pub fn context(&self) -> &[Message] {
+        &self.log[self.start..]
     }
 
     /// The model that answers next.
@@ -140,6 +167,8 @@ impl Agent {
     /// Start over with an empty conversation (ending the turn, if any).
     pub fn clear(&mut self) {
         self.log = Vec::new();
+        self.start = 0;
+        self.compacting = false;
         self.waiting = Vec::new();
         self.state = State::Idle;
     }
@@ -148,6 +177,21 @@ impl Agent {
     pub fn prompt(&mut self, content: Vec<Part>) -> Step {
         self.cancel();
         self.log.push(Message::User(content));
+        self.send(0)
+    }
+
+    /// Have the model sum the conversation up: a turn that calls no tools and
+    /// shows nothing. If it ends well, the [`context`](Self::context) is the
+    /// summary; else all is as before. `focus`: what to take care to keep.
+    pub fn compact(&mut self, focus: Option<&str>) -> Step {
+        self.cancel();
+        let mut ask = COMPACT.to_owned();
+        if let Some(focus) = focus {
+            ask.push_str("\nThe user asks to take care of this: ");
+            ask.push_str(focus);
+        }
+        self.log.push(Message::user(ask));
+        self.compacting = true;
         self.send(0)
     }
 
@@ -175,6 +219,8 @@ impl Agent {
         let State::Calling { stream, .. } = &mut self.state else {
             return None;
         };
+        let nothing = &mut |_: Delta<'_>| {};
+        let show = if self.compacting { nothing } else { show };
         match stream.push(bytes, show) {
             Err(e) => Some(self.ended(Some(e))),
             Ok(()) if stream.is_done() => Some(self.ended(None)),
@@ -196,7 +242,7 @@ impl Agent {
             return self.replied(reply);
         };
         // Once something was said, asking again would say it twice.
-        let silent = reply.content.is_empty();
+        let silent = self.compacting || reply.content.is_empty();
         if silent && error.transient && retries < MAX_RETRIES {
             let wait = error
                 .retry_after
@@ -255,6 +301,10 @@ impl Agent {
     /// get one saying so.
     pub fn cancel(&mut self) {
         self.waiting.clear();
+        if self.compacting {
+            self.state = State::Idle;
+            return self.not_compacted();
+        }
         match core::mem::replace(&mut self.state, State::Idle) {
             State::Idle | State::Waiting { .. } => {}
             State::Calling { stream, .. } => self.interrupted(stream.into_reply()),
@@ -271,7 +321,9 @@ impl Agent {
     /// Keep what there is of a reply that was cut. Whatever it was about to
     /// do, it did not get to say so.
     fn interrupted(&mut self, reply: Reply) {
-        if !reply.content.is_empty() {
+        if self.compacting {
+            self.not_compacted();
+        } else if !reply.content.is_empty() {
             self.log.push(Message::Assistant(Reply {
                 stop: Stop::Unfinished,
                 ..reply
@@ -279,8 +331,33 @@ impl Agent {
         }
     }
 
+    /// There is no summary: nobody asked for one.
+    fn not_compacted(&mut self) {
+        self.compacting = false;
+        self.log.pop();
+    }
+
+    /// The summary is here, unless this is none.
+    fn compacted(&mut self, reply: Reply, outcome: Outcome) -> Step {
+        let text = reply.text();
+        if outcome != Outcome::Finished || text.trim().is_empty() || reply.calls().next().is_some()
+        {
+            self.not_compacted();
+            return Step::Done(match outcome {
+                Outcome::Finished => Outcome::Stopped("the model wrote no summary".to_owned()),
+                outcome => outcome,
+            });
+        }
+        self.compacting = false;
+        self.log.push(Message::Assistant(reply));
+        self.start = self.log.len();
+        let text = alloc::format!("{COMPACTED}\n\n{}", text.trim());
+        self.log.push(Message::user(text));
+        Step::Done(outcome)
+    }
+
     fn send(&mut self, retries: u32) -> Step {
-        if !self.waiting.is_empty() {
+        if !self.waiting.is_empty() && !self.compacting {
             let said = core::mem::take(&mut self.waiting);
             self.log.push(Message::User(said));
         }
@@ -289,7 +366,7 @@ impl Agent {
             model: &self.model.id,
             system: &self.config.system,
             tools: &self.config.tools,
-            messages: &self.log,
+            messages: &self.log[self.start..],
             max_output: self
                 .model
                 .max_output
@@ -311,6 +388,9 @@ impl Agent {
             Stop::Other(why) => Outcome::Stopped(why.clone()),
             _ => Outcome::Finished,
         };
+        if self.compacting {
+            return self.compacted(reply, outcome);
+        }
         // Calls that cannot be run are answered here.
         let slots: Vec<_> = reply
             .calls()
@@ -367,6 +447,7 @@ impl Agent {
             };
             assert_eq!(calls, answers + running, "calls and results at {at}");
         }
-        assert!(!matches!(self.log.first(), Some(Message::Tools(_))));
+        assert!(!matches!(self.context().first(), Some(Message::Tools(_))));
+        assert!(!self.compacting || self.is_busy(), "a summary to come");
     }
 }

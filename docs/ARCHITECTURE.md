@@ -64,6 +64,7 @@ WebAssembly to keep it so.
 | To add | Write | Nothing else changes |
 |---|---|---|
 | a provider with a known protocol | a `llm::Provider` value (URL, key) | |
+| a vendor users have a key for | a row in `VENDORS` (`src/config.rs`), and its name in `fnox.toml` | |
 | a protocol | an `llm::Protocol` | the format keeps what it does not know as raw blocks |
 | a tool, an MCP server, a subagent | an `agent::Tool` in `hub::Setup::tools` | it reports output while it runs |
 | a `/` command | a row in `app::command::COMMANDS` and its arm in `run` | menu, help and pipes read the table |
@@ -75,8 +76,7 @@ WebAssembly to keep it so.
 | a loop of your own, without sessions | `agent::Turn::next` | |
 | another runtime or HTTP client | an `agent::Host` | |
 
-Compaction and saved sessions fit between
-`agent` and `hub`: the log (`Agent::log`) is the whole truth, and requests are
+Saved sessions fit between `agent` and `hub`: the log (`Agent::log`) is the whole truth, and requests are
 built from it each time.
 
 **One hub, many front ends.** A session is a task that owns the conversation
@@ -92,6 +92,18 @@ results of the tools. What the turn no longer takes begins the next one, all
 together. The log is only ever added to, so the provider's prompt cache and
 the reasoning tied to the conversation stay good.
 
+**Compacting is a turn.** The model is asked to sum up as one more message, so
+it reads the conversation from the provider's cache, and `Agent::context` then
+begins at the summary; the log keeps the rest. Both vendors can also do this on
+their side, but what comes back is theirs alone: after a change of model there
+would be nothing to read. If anything goes wrong nothing has changed. The hub
+does it by itself when a conversation is idle, long and about to drop out of
+the cache (`Chat::compacts_at`); no reply says when that is, so
+`Provider::keeps` has what the vendors document, and other servers are left
+alone. The same knowledge is behind `Tell::Sure`: the hub, not the front end,
+sees that a change of model or effort throws a cached conversation away, and
+wants to hear that it is meant.
+
 **The program is its own daemon.** There is nothing to install and no second
 binary. Who finds no hub binds the socket, starts this program again with the
 listening socket as its input, and connects; the connection waits in the
@@ -105,8 +117,8 @@ the HTTP stack's own variables (proxies, certificates) are those of the
 terminal that started it.
 
 **Lossless.** `llm::Message` keeps everything a provider sent, signatures and
-unknown blocks included. Sent back to the same provider and model it is the
-same; for another one, each protocol leaves out what the other cannot read
+unknown blocks included. Sent back to the same server and model it is the
+same; for another one, also one with the same protocol, each protocol leaves out what the other cannot read
 (the log keeps it). A conversation can change models half way.
 
 **The terminal does the layout.** Transcript lines are printed whole, once;

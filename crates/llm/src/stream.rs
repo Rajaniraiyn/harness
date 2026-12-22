@@ -123,12 +123,7 @@ impl Stream {
             protocol,
             sse: Sse::default(),
             draft,
-            // Other servers have prices of their own.
-            prices: if base == protocol.home() {
-                protocol.prices()
-            } else {
-                &[]
-            },
+            prices: price::at(protocol, base),
         }
     }
 

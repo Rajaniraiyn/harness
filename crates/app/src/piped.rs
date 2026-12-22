@@ -123,6 +123,17 @@ async fn line(term: &mut dyn Terminal, core: &mut Core, line: &str) -> io::Resul
                     let model = crate::core::title(&core.model);
                     print(&[Span::plain("model: "), Span::plain(&model)]);
                 }
+                // Nobody is there to ask.
+                Tell::Sure { ask, .. } => {
+                    core.ask(&ask);
+                    continue;
+                }
+                Tell::Event {
+                    event: Event::Compacted { from, to, .. },
+                } => print(&[Span::plain(&transcript::compacted(from, to))]),
+                Tell::Event {
+                    event: Event::Done { error, .. },
+                } => fail(&mut print, &error.unwrap_or_default()),
                 Tell::Usage { context, usage } => {
                     print(&[Span::plain(&transcript::usage(context, usage))]);
                 }
@@ -158,6 +169,8 @@ async fn line(term: &mut dyn Terminal, core: &mut Core, line: &str) -> io::Resul
 async fn answer(term: &mut dyn Terminal, core: &mut Core) -> io::Result<bool> {
     let mut clean = String::new();
     let mut open = false;
+    // (Before that, an idle conversation may be summed up.)
+    let mut heard = false;
     loop {
         clean.clear();
         let Tell::Event { event } = core.next().await? else {
@@ -173,7 +186,8 @@ async fn answer(term: &mut dyn Terminal, core: &mut Core) -> io::Result<bool> {
                 plain(&text, &mut clean);
                 open = clean.chars().last().map_or(open, |c| c != '\n');
             }
-            Event::Done { error, .. } => {
+            Event::Said { .. } => heard = true,
+            Event::Done { error, .. } if heard => {
                 if let Some(line) = &error {
                     plain(line, &mut clean);
                     clean.push('\n');

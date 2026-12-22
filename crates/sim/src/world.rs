@@ -129,6 +129,7 @@ fn config(session: &Session) -> hub::Config {
         providers: vec![Arc::new(provider(true)), Arc::new(provider(false))],
         model: Some(session.model.clone()),
         system: "Be a simulation.".into(),
+        compact: 0,
     }
 }
 

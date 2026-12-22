@@ -2,14 +2,15 @@
 //! of its own.
 
 use std::collections::VecDeque;
-use std::future::poll_fn;
+use std::future::{Future as _, poll_fn};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use proto::{Ask, Event, Link, Tell, Usage};
 
 use crate::Shared;
-use crate::chat::Chat;
+use crate::chat::{Chat, Kept};
 use crate::log::Log;
 
 /// Requests taken from one viewer, and events from the turn, before the
@@ -38,6 +39,8 @@ pub(crate) struct Session {
     log: Log,
     viewers: Vec<Viewer>,
     next_viewer: u64,
+    /// Until it is worth to [compact](Chat::compacts_at) what is idle.
+    nap: Option<rt::Sleep>,
     /// The last viewer wants no more of it.
     quit: Option<Link>,
 }
@@ -52,6 +55,7 @@ impl Session {
             log: Log::default(),
             viewers: Vec::new(),
             next_viewer: 1,
+            nap: None,
             quit: None,
         };
         session.join(link);
@@ -163,7 +167,7 @@ impl Session {
             }
             Ask::Unsay => self.unsay(i),
             Ask::Usage => {
-                let (context, usage) = self.chat.usage();
+                let (context, usage) = (self.chat.context(), self.chat.usage());
                 self.viewers[i].link.send(&Tell::Usage { context, usage });
             }
             Ask::Cancel => {
@@ -187,13 +191,23 @@ impl Session {
                     event: Event::Cleared,
                 });
             }
-            Ask::Select { name } => {
-                let error = (!self.chat.select(&name)).then(|| self.chat.no_model());
-                self.model_changed(i, error);
+            Ask::Compact { focus } => {
+                let error = if self.is_busy() {
+                    Some("a reply is under way".to_owned())
+                } else {
+                    self.compact(focus.as_deref(), false).err()
+                };
+                if error.is_some() {
+                    self.viewers[i].link.send(&Tell::Answer { error });
+                }
             }
-            Ask::Effort { level } => {
-                let error = (!self.chat.set_effort(level)).then(|| self.chat.no_model());
-                self.model_changed(i, error);
+            Ask::Select { name, sure } => {
+                let kept = self.chat.select(&name, sure).err();
+                self.model_changed(i, kept, Ask::Select { name, sure: true });
+            }
+            Ask::Effort { level, sure } => {
+                let kept = self.chat.set_effort(level.clone(), sure).err();
+                self.model_changed(i, kept, Ask::Effort { level, sure: true });
             }
             Ask::Discover => {
                 self.viewers[i].wants_offers = true;
@@ -262,13 +276,42 @@ impl Session {
         }
     }
 
-    /// Everybody hears of the model, then viewer `i` that this was its doing.
-    fn model_changed(&mut self, i: usize, error: Option<String>) {
-        if error.is_none() {
-            let model = self.chat.model();
-            self.send(&Tell::Model { model });
+    /// Everybody hears of the model, then viewer `i` that this was its doing;
+    /// or it alone hears why not, and what to `ask` instead.
+    fn model_changed(&mut self, i: usize, kept: Option<Kept>, ask: Ask) {
+        let tell = match kept {
+            None => {
+                let model = self.chat.model();
+                self.send(&Tell::Model { model });
+                Tell::Answer { error: None }
+            }
+            Some(Kept::None) => Tell::Answer {
+                error: Some(self.chat.no_model()),
+            },
+            Some(Kept::Cached(cached, cost)) => Tell::Sure { ask, cached, cost },
+        };
+        self.viewers[i].link.send(&tell);
+    }
+
+    /// Sum the conversation up; or why not.
+    fn compact(&mut self, focus: Option<&str>, idle: bool) -> Result<(), String> {
+        self.chat.compact(focus)?;
+        self.tell(Event::Compacting { idle });
+        Ok(())
+    }
+
+    /// Nothing is under way. Whether that is to change.
+    fn doze(&mut self, cx: &mut Context<'_>) -> bool {
+        let watched = !self.viewers.is_empty();
+        let Some(at) = self.chat.compacts_at().filter(|_| watched) else {
+            self.nap = None;
+            return false;
+        };
+        let nap = self.nap.get_or_insert_with(|| rt::sleep_until(at));
+        if nap.deadline() != at {
+            nap.reset(at);
         }
-        self.viewers[i].link.send(&Tell::Answer { error });
+        Pin::new(nap).poll(cx).is_ready() && self.compact(None, true).is_ok()
     }
 
     /// The models are known: tell who asked.
@@ -292,7 +335,7 @@ impl Session {
                 return false;
             }
             if !self.chat.is_busy() {
-                if !self.begin() {
+                if !self.begin() && !self.doze(cx) {
                     return false;
                 }
                 continue;

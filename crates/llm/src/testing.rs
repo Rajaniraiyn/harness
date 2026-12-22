@@ -21,6 +21,17 @@ pub struct Script {
     pub calls: Vec<(String, String)>,
     /// It hits the output limit instead of ending by itself.
     pub cut: bool,
+    /// Tokens of the prompt that were in the cache; 30 if none are given.
+    pub cached: u64,
+}
+
+impl Script {
+    fn cached(&self) -> u64 {
+        match self.cached {
+            0 => 30,
+            n => n,
+        }
+    }
 }
 
 /// `script` as the events of a streamed reply in `protocol`
@@ -52,10 +63,10 @@ fn halves(s: &str) -> [&str; 2] {
 
 fn anthropic(s: &Script, quote: &mut dyn FnMut(&str) -> String) -> Vec<String> {
     let mut out = Vec::new();
-    out.push(
-        r#"{"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"sim","content":[],"stop_reason":null,"usage":{"input_tokens":12,"cache_read_input_tokens":30,"cache_creation_input_tokens":0,"output_tokens":1}}}"#
-            .to_owned(),
-    );
+    out.push(format!(
+        r#"{{"type":"message_start","message":{{"id":"msg_1","type":"message","role":"assistant","model":"sim","content":[],"stop_reason":null,"usage":{{"input_tokens":12,"cache_read_input_tokens":{},"cache_creation_input_tokens":0,"output_tokens":1}}}}}}"#,
+        s.cached()
+    ));
     out.push(r#"{"type": "ping"}"#.to_owned());
     let mut index = 0;
     let mut block = |start: &str, deltas: Vec<String>| {
@@ -170,7 +181,11 @@ fn openai(s: &Script, quote: &mut dyn FnMut(&str) -> String) -> Vec<String> {
             &call(&quote(input), &name),
         );
     }
-    let usage = r#""usage":{"input_tokens":42,"input_tokens_details":{"cached_tokens":30},"output_tokens":7}"#;
+    let cached = s.cached();
+    let usage = format!(
+        r#""usage":{{"input_tokens":{},"input_tokens_details":{{"cached_tokens":{cached}}},"output_tokens":7}}"#,
+        cached + 12
+    );
     out.push(if s.cut {
         format!(
             r#"{{"type":"response.incomplete","response":{{"id":"resp_1","incomplete_details":{{"reason":"max_output_tokens"}},{usage}}}}}"#

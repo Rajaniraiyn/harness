@@ -50,8 +50,10 @@ reference: input-and-repl.md §3.5–3.6, §5, §7.4.
   begins the next one.
 * Nothing is below the input but the menu. The status, what waits and the
   hints of a search or a question are `paint::View::notes`, above it.
+* "Compact first" puts the switch in the queue and runs `/compact`: when that
+  is done the switch runs, and has no cache left to ask about.
 * A short dim rule with the turn's tokens separates it from the next;
-  `/usage` has the whole conversation's.
+  `/usage` has the whole conversation's, what was summed up included.
 * Resize: never paint for the old geometry once a resize is known (the
   terminal has already reflowed; the painter models the reflow from the
   bytes it last wrote) — `app 22651`. The size is also re-read with

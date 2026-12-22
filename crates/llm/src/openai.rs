@@ -1,6 +1,7 @@
 use alloc::borrow::{Cow, ToOwned as _};
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::time::Duration;
 
 use json::{Decode, Encode, Raw, With, Writer};
 
@@ -425,6 +426,10 @@ impl Protocol for OpenAi {
 
     fn home(&self) -> &'static str {
         Self::BASE
+    }
+
+    fn keeps(&self) -> Duration {
+        Duration::from_mins(30)
     }
 
     fn prices(&self) -> &'static [Price] {

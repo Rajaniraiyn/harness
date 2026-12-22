@@ -99,9 +99,10 @@ impl World {
         let prepare = move |_: Open| {
             Ok(hub::Setup {
                 config: hub::Config {
-                    providers: vec![Arc::new(provider(true)), Arc::new(provider(false))],
-                    model: None,
+                    providers: [true, false].map(forgetful).into(),
+                    model: Some("claude-opus-5-6".to_owned()),
                     system: String::new(),
+                    compact: 1,
                 },
                 tools: vec![Box::new(SimTool { log: log.clone() })],
             })
@@ -113,6 +114,16 @@ impl World {
     }
 }
 
+/// A provider that keeps what it cached for a while.
+fn forgetful(claude: bool) -> Arc<llm::Provider> {
+    let mut provider = provider(claude);
+    provider.keeps = Some(KEEPS);
+    Arc::new(provider)
+}
+
+/// How long. (Front ends are quiet for longer.)
+const KEEPS: Duration = Duration::from_secs(40);
+
 /// A front end, and what it saw.
 struct Front {
     link: Link,
@@ -122,6 +133,8 @@ struct Front {
     /// One of the others was at work, when last asked.
     work: bool,
     busy: bool,
+    /// The turn sums up.
+    compacting: bool,
     /// Tool calls under way.
     calls: usize,
     /// Our number.
@@ -140,6 +153,7 @@ impl Front {
             others: Vec::new(),
             work: false,
             busy: false,
+            compacting: false,
             calls: 0,
             me: 0,
             unheard: VecDeque::new(),
@@ -174,7 +188,7 @@ impl Front {
                 (self.session, self.me) = (session, viewer);
                 self.unheard.clear();
                 self.log.clear();
-                self.busy = false;
+                (self.busy, self.compacting) = (false, false);
             }
             Tell::Sessions { sessions } => {
                 assert!(sessions.iter().all(|s| s.session != self.session));
@@ -187,7 +201,14 @@ impl Front {
                 // (What was said after the hub cleared is yet to come.)
                 self.unheard.clear();
                 self.log.clear();
-                self.busy = false;
+                (self.busy, self.compacting) = (false, false);
+            }
+            Tell::Sure { ask, cached, .. } => {
+                assert!(cached > 0, "nothing to ask about");
+                // Some change their mind.
+                if cached % 2 == 0 {
+                    self.link.send(&ask);
+                }
             }
             Tell::Event { event } => {
                 match event {
@@ -201,12 +222,20 @@ impl Front {
                         assert!(!self.busy || self.calls == 0, "results come first");
                         (self.busy, self.calls) = (true, 0);
                     }
-                    Event::Done { .. } | Event::Cancelled { .. } => {
-                        assert!(self.busy, "a turn that never began is over");
-                        self.busy = false;
+                    Event::Compacting { .. } => {
+                        assert!(!self.busy, "in the middle of a turn");
+                        (self.busy, self.calls, self.compacting) = (true, 0, true);
                     }
+                    Event::Done { .. } | Event::Cancelled { .. } | Event::Compacted { .. } => {
+                        assert!(self.busy, "a turn that never began is over");
+                        let made = matches!(event, Event::Compacted { .. });
+                        assert!(!made || self.compacting, "nobody began that");
+                        (self.busy, self.compacting) = (false, false);
+                    }
+                    Event::Retrying { .. } => assert!(self.busy, "outside a turn"),
                     _ => {
                         assert!(self.busy, "{event:?} outside a turn");
+                        assert!(!self.compacting, "{event:?} of a summary");
                         match event {
                             Event::Started { .. } => self.calls += 1,
                             Event::Finished { .. } => self.calls -= 1,
@@ -245,7 +274,7 @@ impl Front {
     async fn act(mut self, rng: &mut Rng) -> Option<Self> {
         for _ in 0..rng.urange(1, 12) {
             let n = rng.next_u64();
-            match rng.below(18) {
+            match rng.below(22) {
                 0..=5 => {
                     let text = format!("say {n}");
                     self.unheard.push_back(text.clone());
@@ -258,6 +287,11 @@ impl Front {
                 11 | 12 if !self.others.is_empty() => {
                     let session = *rng.pick(&self.others);
                     self.link.send(&Ask::Attach { session });
+                }
+                17 | 18 => self.link.send(&Ask::Compact { focus: None }),
+                19 => {
+                    let name = (*rng.pick(&["claude-opus-5-6", "gpt-6"])).to_owned();
+                    self.link.send(&Ask::Select { name, sure: false });
                 }
                 13 => self.link.send(&Ask::Discover),
                 14 if rng.chance(1, 2) => return None,
@@ -358,7 +392,10 @@ pub fn run(seed: u64) -> Report {
         .time_limit(Duration::from_hours(48));
     let server = SimTransport::new(
         Rng::derive(seed, "server"),
-        ServerFaults::SOME,
+        ServerFaults {
+            cached: 1_000,
+            ..ServerFaults::SOME
+        },
         Notify::new(),
     );
     let log = server.log();

@@ -109,6 +109,9 @@ pub struct ServerFaults {
     pub first_byte_max: Duration,
     /// The longest stall.
     pub stall_max: Duration,
+    /// About how many tokens of a prompt are said to be cached: more than a
+    /// few make the hub ask before it switches the model.
+    pub cached: u64,
 }
 
 impl ServerFaults {
@@ -121,6 +124,7 @@ impl ServerFaults {
         connect_max: Duration::from_millis(5),
         first_byte_max: Duration::from_millis(20),
         stall_max: Duration::ZERO,
+        cached: 0,
     };
     /// The default mix.
     pub const SOME: Self = Self {
@@ -131,6 +135,7 @@ impl ServerFaults {
         connect_max: Duration::from_millis(300),
         first_byte_max: Duration::from_millis(1500),
         stall_max: Duration::from_secs(8),
+        cached: 0,
     };
 }
 
@@ -407,6 +412,10 @@ impl SimTransport {
             },
             calls: calls.iter().map(Call::wire).collect(),
             cut: rng.chance(1, 20),
+            cached: match fl.cached {
+                0 => 0,
+                n => n + index as u64,
+            },
         };
         // Cut off, a reply's calls are void: their inputs may lack an end.
         let calls = if script.cut { Vec::new() } else { calls };

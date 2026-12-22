@@ -1,6 +1,7 @@
 use alloc::borrow::{Cow, ToOwned as _};
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::time::Duration;
 
 use json::{Decode, Encode, Raw, With, Writer};
 
@@ -405,6 +406,11 @@ impl Protocol for Anthropic {
 
     fn home(&self) -> &'static str {
         Self::BASE
+    }
+
+    fn keeps(&self) -> Duration {
+        // (What `cache_control` asks for without a `ttl`.)
+        Duration::from_mins(5)
     }
 
     fn prices(&self) -> &'static [Price] {

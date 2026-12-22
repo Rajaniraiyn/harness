@@ -5,6 +5,7 @@
 //! a model that is not here has no price, rather than a guessed one.
 
 use crate::message::Usage;
+use crate::provider::Protocol;
 
 /// Billionths of a dollar for a token (thousandths of one for a million).
 #[derive(Clone, Copy, Debug)]
@@ -102,6 +103,16 @@ pub(crate) const GPT: &[Price] = &[
     price("gpt-5.2-pro", 21_000, 21_000, 168_000),
     price("gpt-5.1", 1_250, 125, 10_000),
 ];
+
+/// What models cost at the server at `base`; others than the protocol's own
+/// have prices of their own.
+pub(crate) fn at(protocol: &dyn Protocol, base: &str) -> &'static [Price] {
+    if base == protocol.home() {
+        protocol.prices()
+    } else {
+        &[]
+    }
+}
 
 /// The price of `model`, whose id may end in a date.
 pub(crate) fn find(prices: &'static [Price], model: &str) -> Option<&'static Price> {

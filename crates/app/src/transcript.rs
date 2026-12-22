@@ -180,6 +180,14 @@ impl Transcript {
                 print(&[Span::new(&line, DIM)]);
                 self.status.clear();
             }
+            Event::Compacting { idle } => {
+                "compacting".clone_into(&mut self.status);
+                if idle {
+                    let why = "idle, and the prompt cache is about to expire: compacting";
+                    print(&[Span::new(why, DIM)]);
+                }
+            }
+            Event::Compacted { from, to, .. } => print(&[Span::new(&compacted(from, to), DIM)]),
             Event::Done { error, .. } => {
                 self.end_prose(print);
                 if let Some(error) = error {
@@ -296,6 +304,24 @@ pub(crate) fn tokens(u: Usage) -> String {
 /// What `/usage` says.
 pub(crate) fn usage(context: u64, all: Usage) -> String {
     format!("{} \u{b7} context {}", tokens(all), count(context))
+}
+
+/// What became of the conversation.
+pub(crate) fn compacted(from: u64, to: u64) -> String {
+    format!(
+        "compacted: {} tokens \u{2192} about {}",
+        count(from),
+        count(to)
+    )
+}
+
+/// What reading the conversation again takes.
+pub(crate) fn again(cached: u64, cost: Option<u64>) -> String {
+    let cost = dollars(Usage {
+        cost: cost.unwrap_or(0),
+        ..Usage::default()
+    });
+    format!("reads {} tokens again{cost}", count(cached))
 }
 
 /// ` \u{b7} $0.012`; with a `+` if that is not all, nothing if unknown.

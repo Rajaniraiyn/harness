@@ -25,7 +25,7 @@ use crate::Caps;
 use crate::command::{self, Command, Exit, Id, Then};
 use crate::core::{Core, title};
 use crate::mention::Mentions;
-use crate::picker::{Picked, Picker};
+use crate::picker::{Picked, Picker, Question};
 use crate::save::Saver;
 use crate::transcript::{DIM, ERROR, Transcript, tokens};
 
@@ -492,7 +492,10 @@ impl Session {
     // ── choosing ─────────────────────────────────────────────────────────
 
     fn open_picker(&mut self, id: Id) {
-        let question = command::question(id, &self.core, None);
+        self.ask_user(command::question(id, &self.core, None));
+    }
+
+    fn ask_user(&mut self, question: Question) {
         self.picker = Some(Picker::new(question));
         self.swapped = true;
         self.dirty = true;
@@ -507,7 +510,7 @@ impl Session {
 
     /// What `id` is about changed: so does the list to choose from.
     fn refresh_picker(&mut self, id: Id, sessions: Option<&[Info]>) {
-        if let Some(picker) = self.picker.as_mut().filter(|p| p.question.id == id) {
+        if let Some(picker) = self.picker.as_mut().filter(|p| p.question.is_for(id)) {
             picker.ask(command::question(id, &self.core, sessions));
             self.dirty = true;
         }
@@ -536,10 +539,23 @@ impl Session {
             Picked::No => {}
             Picked::Bell => self.out.push(0x07),
             Picked::Changed => self.dirty = true,
-            Picked::Closed => self.close_picker(),
+            Picked::Closed => {
+                self.close_picker();
+                self.next_line();
+            }
             Picked::Run(line) => {
                 self.close_picker();
                 self.run_line(&line);
+            }
+            Picked::Ask(ask) => {
+                self.close_picker();
+                self.core.ask(&ask);
+                self.waiting = true;
+            }
+            Picked::CompactFirst(ask) => {
+                self.close_picker();
+                self.queue.push_front(command::line(&ask));
+                self.run_line("/compact");
             }
         }
         Ok(())
@@ -669,6 +685,11 @@ impl Session {
                 }
                 self.next_line();
             }
+            Tell::Sure { ask, cached, cost } => {
+                self.waiting = false;
+                self.ask_user(command::sure(ask, cached, cost, &self.core));
+                self.painter.command_done(Some(0));
+            }
             Tell::Usage { context, usage } => {
                 self.waiting = false;
                 self.say(&crate::transcript::usage(context, usage), DIM);
@@ -714,7 +735,12 @@ impl Session {
                 self.next_line();
             }
             event => {
+                if matches!(event, Event::Compacting { .. }) {
+                    self.waiting = false;
+                    self.transcript = Transcript::default();
+                }
                 let ended = match &event {
+                    Event::Compacted { usage, .. } => Some((0, *usage)),
                     Event::Done { error, usage } => Some((i32::from(error.is_some()), *usage)),
                     _ => None,
                 };

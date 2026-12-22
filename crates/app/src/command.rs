@@ -8,13 +8,14 @@ use proto::{Ask, Info};
 
 use crate::core::{Core, title};
 use crate::picker::{Question, hit};
-use crate::transcript::{DIM, Print};
+use crate::transcript::{DIM, Print, again};
 
 /// Which command.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Id {
     Help,
     Clear,
+    Compact,
     Model,
     Effort,
     Resume,
@@ -51,6 +52,12 @@ const COMMANDS: &[Spec] = &[
         "clear",
         "",
         "clear the screen and the conversation",
+    ),
+    spec(
+        Id::Compact,
+        "compact",
+        "[focus]",
+        "sum the conversation up, to go on with less",
     ),
     spec(Id::Model, "model", "[id]", "choose the model"),
     spec(Id::Effort, "effort", "[level]", "how hard the model thinks"),
@@ -148,6 +155,12 @@ pub(crate) fn run(command: &Command<'_>, core: &mut Core, print: Print<'_>) -> T
             core.ask(&Ask::Clear);
             Then::Wait
         }
+        (Id::Compact, focus) => {
+            core.ask(&Ask::Compact {
+                focus: focus.map(str::to_owned),
+            });
+            Then::Wait
+        }
         (Id::Model, None) => {
             core.discover();
             Then::Pick(id)
@@ -160,6 +173,7 @@ pub(crate) fn run(command: &Command<'_>, core: &mut Core, print: Print<'_>) -> T
         (Id::Model, Some(name)) => {
             core.ask(&Ask::Select {
                 name: name.to_owned(),
+                sure: false,
             });
             Then::Wait
         }
@@ -169,6 +183,7 @@ pub(crate) fn run(command: &Command<'_>, core: &mut Core, print: Print<'_>) -> T
             let level = Some(level).filter(|&l| l != DEFAULT);
             core.ask(&Ask::Effort {
                 level: level.map(str::to_owned),
+                sure: false,
             });
             Then::Wait
         }
@@ -275,6 +290,54 @@ pub(crate) fn question(id: Id, core: &Core, sessions: Option<&[Info]>) -> Questi
             .chain(choices)
             .collect(),
         free: matches!(id, Id::Model | Id::Effort),
+        sure: None,
+    }
+}
+
+/// Answers to [`sure`].
+pub(crate) const YES: &str = "yes";
+pub(crate) const COMPACT: &str = "compact";
+
+/// Whether to `ask` that although it makes the prompt cache useless.
+pub(crate) fn sure(ask: Ask, cached: u64, cost: Option<u64>, core: &Core) -> Question {
+    let now = &core.model;
+    let or = |level: &Option<String>| level.as_deref().unwrap_or(DEFAULT).to_owned();
+    let (id, prompt, yes, no) = match &ask {
+        Ask::Effort { level, .. } => (
+            Id::Effort,
+            "this may break the prompt cache: ",
+            format!("set effort to {}", or(level)),
+            format!("keep {}", or(&now.effort)),
+        ),
+        Ask::Select { name, .. } => (
+            Id::Model,
+            "this breaks the prompt cache: ",
+            format!("switch to {name}"),
+            format!("keep {}", now.name.as_deref().unwrap_or_default()),
+        ),
+        _ => (Id::Model, "", String::new(), String::new()),
+    };
+    Question {
+        id,
+        prompt,
+        hint: "",
+        now: 0,
+        choices: vec![
+            Suggestion::labelled(YES, yes).detail(again(cached, cost)),
+            Suggestion::labelled(COMPACT, "compact first").detail("then it reads only a summary"),
+            Suggestion::labelled("", no),
+        ],
+        free: false,
+        sure: Some(ask),
+    }
+}
+
+/// The line that asks for `ask`.
+pub(crate) fn line(ask: &Ask) -> String {
+    match ask {
+        Ask::Select { name, .. } => format!("/model {name}"),
+        Ask::Effort { level, .. } => format!("/effort {}", level.as_deref().unwrap_or(DEFAULT)),
+        _ => String::new(),
     }
 }
 
@@ -413,6 +476,7 @@ mod tests {
                 vec![
                     "/help".into(),
                     "/clear".into(),
+                    "/compact".into(),
                     "/model".into(),
                     "/effort".into(),
                     "/resume".into(),

@@ -6,8 +6,8 @@ use core::time::Duration;
 
 use json::{Decode, Raw};
 
-use crate::message::{Message, Tool};
-use crate::price::Price;
+use crate::message::{Message, Tool, Usage};
+use crate::price::{self, Price};
 use crate::stream::{Draft, Show, Stream};
 use crate::{Anthropic, OpenAi};
 
@@ -38,6 +38,12 @@ pub trait Protocol: fmt::Debug + Sync {
     /// The first-party server's base URL; empty if there is none.
     fn home(&self) -> &'static str {
         ""
+    }
+
+    /// How long that server keeps a prompt in its cache after a request that
+    /// began with it.
+    fn keeps(&self) -> Duration {
+        Duration::ZERO
     }
 
     /// What its models cost there, as far as that is known.
@@ -82,6 +88,9 @@ pub struct Provider {
     /// The key is a bearer token (`Authorization: Bearer`), where the
     /// protocol tells the two apart.
     pub bearer: bool,
+    /// How long it keeps a prompt in its cache after a request that began
+    /// with it, if known (no reply says).
+    pub keeps: Option<Duration>,
 }
 
 impl fmt::Debug for Provider {
@@ -274,6 +283,7 @@ impl Provider {
         Self {
             protocol,
             name: protocol.name().to_owned(),
+            keeps: (url == protocol.home()).then(|| protocol.keeps()),
             base: url,
             key: key.to_owned(),
             bearer: false,
@@ -298,6 +308,17 @@ impl Provider {
     /// The model to use when the user names none; `None`: they must choose.
     pub fn default_model(&self) -> Option<&'static str> {
         self.protocol.default_model().filter(|_| self.is_namesake())
+    }
+
+    /// What it costs to read a prompt of so many tokens that is in no cache,
+    /// in billionths of a dollar, if known.
+    pub fn reading(&self, model: &str, tokens: u64) -> Option<u64> {
+        let price = price::find(price::at(self.protocol, &self.base), model)?;
+        Some(price.of(Usage {
+            input: tokens,
+            written: tokens,
+            ..Usage::default()
+        }))
     }
 
     /// The protocol's inventor, or a server in its place; not another vendor
