@@ -1,0 +1,19 @@
+# Failing DST seeds, replayed by `cargo test -p sim`: <scenario> <seed>  # first failure
+# Seeds below failed while the world and its oracles were brought up; each
+# found a world or oracle bug (fixed) and stays as a replay. Seeds written
+# by `dst` sweeps are appended below with their first failure.
+mini 5  # /clear after the last turn wiped the transcript (oracle)
+mini 22  # SIGSTOP/SIGCONT re-sent the enable modes without a restore (world)
+mini 32  # paint leaves a stale copy of a region that no longer fits (oracle: may_repeat)
+mini 79  # a resize reached a non-interactive terminal (world)
+mini 401  # a frame computed for a stale size erased a transcript row (oracle: stale frames)
+app 10  # the typist gave up waiting on a 3-minute stream and queued the next message (scenario); its "queued" notice split the reply (app: now in the placeholder)
+app 509  # cooked-mode output needs ONLCR; piped exit status 1 on failed replies (world/oracle)
+app 811  # frames batched across an unread resize (oracle: stale frames)
+net 189  # the reader stops at [DONE] before the server's close (oracle)
+net 3711  # idle timeout after [DONE] was already queued (oracle)
+app 14540  # legacy Esc typed ahead during startup read with Enter (typist fix)
+app 14750  # legacy Esc typed ahead during startup read as Alt+Enter (typist fix)
+app 22651  # a frame for the old width painted after a Resize was read duplicated the reply's first line (app)
+app 811  # a frame laid out before the resize notification was read erased the reply above (app: size re-read per frame)
+app 957  # oracle compared snapshot marks with final-screen rows (shifted by a later reflow); exposed once app frames stopped counting as stale

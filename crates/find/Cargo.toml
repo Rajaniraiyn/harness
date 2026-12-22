@@ -1,16 +1,24 @@
 [package]
 name = "find"
+description = "Workspace file candidates from .git/index and fuzzy ranking (pure)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "Workspace file lookup for @-mentions: git index listing and fuzzy ranking"
+license.workspace = true
+publish.workspace = true
 
 [lints]
 workspace = true
 
-# `cargo kani -p find`: index-reader proofs under `#[cfg(kani)]`.
-[package.metadata.kani]
-flags = "--output-format=terse"
+[features]
+# `find::testing`: write .git/index files (simulator repos, benchmarks).
+testing = []
 
 [dependencies]
-memchr = { workspace = true }
+
+[dev-dependencies]
+bolero = { workspace = true }
+
+[[example]]
+name = "bench"
+required-features = ["testing"]

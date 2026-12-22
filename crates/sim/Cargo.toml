@@ -1,0 +1,30 @@
+[package]
+name = "sim"
+description = "Deterministic simulation: virtual world, fault injection, seed runner."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+rt = { workspace = true, features = ["sim"] }
+os = { workspace = true }
+vt = { workspace = true }
+edit = { workspace = true }
+paint = { workspace = true }
+screen = { workspace = true }
+text = { workspace = true }
+find = { workspace = true, features = ["testing"] }
+net = { workspace = true }
+app = { workspace = true }
+lexopt = { workspace = true }
+# `Stream::poll_next` on response bodies (the interop trait net exposes).
+futures-core = { version = "0.3", default-features = false, features = ["std"] }
+
+[[bin]]
+name = "dst"
+path = "src/bin/dst.rs"

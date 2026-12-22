@@ -1,32 +1,31 @@
 //! Consumer-visible policies, defined once and mapped by each backend onto
-//! its native mechanism (see `platform/mod.rs` for the mapping table).
+//! its native mechanism: timeouts, redirects (decision, credentials,
+//! method rewrite), the delivered-length rule, proxies. Pure: no OS calls.
 
 use std::time::Duration;
 
-use http::{HeaderMap, Uri};
+use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
 
 use crate::error::NetError;
+use crate::transport::Prepared;
 
 /// Per-phase timeouts. `None` = no limit, except `connect` (60 s).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct Timeouts {
-    /// Whole exchange (headers + body). Enforced by the core with an `rt`
-    /// timer on every OS, so it fires identically everywhere: expiry
+    /// Whole exchange (head and body). Enforced by the core with an `rt`
+    /// timer on every backend (virtual time under `rt::sim`): expiry
     /// cancels the transfer even while nobody polls; bytes already queued
     /// are still delivered, then [`crate::TimeoutPhase::Total`].
     pub total: Option<Duration>,
-    /// Name resolution + transport + TLS handshake (native; per-OS
-    /// approximations in `platform/mod.rs`). `None` = 60 s (Apple has no
-    /// connect-phase timeout and only the OS's own applies).
+    /// Name resolution + transport + TLS handshake (native approximation).
+    /// `None` = [`DEFAULT_CONNECT`]. Apple has no connect-phase knob.
     pub connect: Option<Duration>,
-    /// No progress for this long (native: the gap between received bytes,
-    /// a stalled upload; per-OS approximations in `platform/mod.rs`).
+    /// No progress for this long (native approximation).
     pub idle: Option<Duration>,
 }
 
 impl Timeouts {
     /// Per-field override: `self` wins where set.
-    #[inline]
     #[must_use]
     pub fn or(self, fallback: Self) -> Self {
         Self {
@@ -37,11 +36,47 @@ impl Timeouts {
     }
 }
 
+/// Connect budget when none is given (`WinHTTP`'s own default), applied once
+/// by the core so a dead route fails alike on every backend.
+pub const DEFAULT_CONNECT: Duration = Duration::from_secs(60);
+
+/// [`Timeouts`] with [`DEFAULT_CONNECT`] applied: what a backend sees.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct EffectiveTimeouts {
+    /// Enforced by the core (backends ignore it); `None` = no limit.
+    pub total: Option<Duration>,
+    /// Native connect deadline.
+    pub connect: Duration,
+    /// Native no-progress deadline; `None` = no limit.
+    pub idle: Option<Duration>,
+}
+
+impl From<Timeouts> for EffectiveTimeouts {
+    fn from(t: Timeouts) -> Self {
+        Self {
+            total: t.total,
+            connect: t.connect.unwrap_or(DEFAULT_CONNECT),
+            idle: t.idle,
+        }
+    }
+}
+
+/// Whole milliseconds clamped to `1..=max` (curl takes ms).
+#[cfg_attr(
+    not(any(target_os = "linux", test)),
+    expect(dead_code, reason = "curl takes milliseconds")
+)]
+pub(crate) fn millis(d: Duration, max: u64) -> u64 {
+    u64::try_from(d.as_millis())
+        .unwrap_or(u64::MAX)
+        .clamp(1, max)
+}
+
 /// Redirect policy. Method rewriting follows RFC 9110 §15.4 as browsers do
 /// (301/302 `POST` → `GET`, 303 non-`HEAD` → `GET`, 307/308 keep), and
-/// `Authorization` / `Cookie` / `Proxy-Authorization` are dropped when the
-/// target origin changes. A redirect that is not followed is returned as
-/// the 3xx response.
+/// credentials are dropped when the target origin changes. A redirect that
+/// is not followed is returned as the 3xx response.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Redirects {
     /// Maximum hops; `0` = never follow. Exceeding it fails with
@@ -54,63 +89,71 @@ impl Redirects {
     pub const NONE: Self = Self { max: 0 };
 
     /// `true` when any redirect may be followed.
-    #[inline]
     pub const fn follows(self) -> bool {
         self.max > 0
     }
 }
 
 impl Default for Redirects {
-    #[inline]
     fn default() -> Self {
         Self { max: 10 }
     }
 }
 
 /// Outcome of [`redirect`] for one hop.
-#[cfg(any(
-    target_vendor = "apple",
-    target_os = "linux",
-    feature = "winsock-transport",
-    target_os = "android",
-    test,
-    kani
-))]
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    all(windows, not(test)),
+    expect(dead_code, reason = "WinHTTP follows redirects itself")
+)]
 pub(crate) enum Redirect {
     /// Deliver the 3xx response to the caller.
     Stop,
-    /// Follow; `method` is the method of the next request.
+    /// Follow with `method`.
     Follow {
-        method: http::Method,
+        method: Method,
         /// Drop the request body (method rewritten to `GET`).
         drop_body: bool,
-        /// Origin changed: strip credentials.
+        /// The origin changed: strip credentials.
         strip_credentials: bool,
     },
     /// Hop limit exceeded.
     TooMany,
 }
 
-/// Decide one redirect hop (`hops` = redirects already followed). Backends
-/// whose stack asks per hop (Apple, Android) or that follow redirects
-/// themselves (the Winsock transport, through `follow`) call this; curl
-/// and WinHTTP get the same policy through native options.
-#[cfg(any(
-    target_vendor = "apple",
-    target_os = "linux",
-    feature = "winsock-transport",
-    target_os = "android",
-    test,
-    kani
-))]
+/// Decide one redirect hop (`hops` = redirects already followed).
+#[cfg_attr(
+    all(windows, not(test)),
+    expect(dead_code, reason = "WinHTTP follows redirects itself")
+)]
 pub(crate) fn redirect(
     policy: Redirects,
     hops: u32,
     status: u16,
-    method: &http::Method,
+    method: &Method,
     from: &Uri,
     to: &Uri,
+) -> Redirect {
+    decide(
+        policy,
+        hops,
+        status,
+        method,
+        Origin::of(from) == Origin::of(to),
+    )
+}
+
+/// [`redirect`] once the origin comparison is made (`same_origin`).
+#[cfg_attr(
+    all(windows, not(test)),
+    expect(dead_code, reason = "WinHTTP follows redirects itself")
+)]
+pub(crate) fn decide(
+    policy: Redirects,
+    hops: u32,
+    status: u16,
+    method: &Method,
+    same_origin: bool,
 ) -> Redirect {
     if !matches!(status, 301 | 302 | 303 | 307 | 308) || !policy.follows() {
         return Redirect::Stop;
@@ -119,55 +162,47 @@ pub(crate) fn redirect(
         return Redirect::TooMany;
     }
     let to_get = match status {
-        301 | 302 => *method == http::Method::POST,
-        303 => *method != http::Method::HEAD && *method != http::Method::GET,
+        301 | 302 => *method == Method::POST,
+        303 => *method != Method::HEAD && *method != Method::GET,
         _ => false,
     };
     Redirect::Follow {
-        method: if to_get {
-            http::Method::GET
-        } else {
-            method.clone()
-        },
+        method: if to_get { Method::GET } else { method.clone() },
         drop_body: to_get,
-        strip_credentials: Origin::of(from) != Origin::of(to),
+        strip_credentials: !same_origin,
     }
 }
 
 /// Credential headers by name: hidden from `Debug`, never sent to another
-/// origin on a redirect, never indexed by HPACK / QPACK. The API-key names
-/// are the ones model providers use (`x-api-key`: Anthropic, `api-key`:
-/// Azure, `x-goog-api-key`: Google). Any other header joins them
-/// once its value is marked sensitive ([`is_credential`]).
-pub(crate) static CREDENTIAL_HEADERS: [http::HeaderName; 6] = [
+/// origin on a redirect. The API-key names are the model providers'
+/// (`x-api-key`: Anthropic, `api-key`: Azure, `x-goog-api-key`: Google).
+/// Any other header joins them once its value is marked sensitive.
+pub(crate) static CREDENTIAL_HEADERS: [HeaderName; 6] = [
     http::header::AUTHORIZATION,
     http::header::COOKIE,
     http::header::PROXY_AUTHORIZATION,
-    http::HeaderName::from_static("x-api-key"),
-    http::HeaderName::from_static("api-key"),
-    http::HeaderName::from_static("x-goog-api-key"),
+    HeaderName::from_static("x-api-key"),
+    HeaderName::from_static("api-key"),
+    HeaderName::from_static("x-goog-api-key"),
 ];
 
-/// A credential: a [`CREDENTIAL_HEADERS`] name, or a value the caller
-/// marked sensitive ([`http::HeaderValue::set_sensitive`]).
-#[inline]
-pub(crate) fn is_credential(name: &http::HeaderName, value: &http::HeaderValue) -> bool {
+/// A credential: a [`CREDENTIAL_HEADERS`] name, or a value marked
+/// sensitive ([`HeaderValue::set_sensitive`]).
+pub(crate) fn is_credential(name: &HeaderName, value: &HeaderValue) -> bool {
     value.is_sensitive() || CREDENTIAL_HEADERS.contains(name)
 }
 
-/// Remove every credential header ([`is_credential`]; all values of a name
-/// one of whose values is sensitive).
-#[cfg(any(
-    target_os = "linux",
-    feature = "winsock-transport",
-    target_os = "android"
-))]
+/// Remove every credential header (all values of a name one of whose
+/// values is sensitive).
+#[cfg_attr(
+    all(any(windows, target_vendor = "apple"), not(test)),
+    expect(dead_code, reason = "the OS stack follows redirects and parses heads")
+)]
 pub(crate) fn strip_credentials(headers: &mut HeaderMap) {
     for name in &CREDENTIAL_HEADERS {
         headers.remove(name);
     }
-    // Rare (a caller-marked custom header): only then a scan and a list.
-    let marked: Vec<http::HeaderName> = headers
+    let marked: Vec<HeaderName> = headers
         .iter()
         .filter(|(_, v)| v.is_sensitive())
         .map(|(n, _)| n.clone())
@@ -176,6 +211,20 @@ pub(crate) fn strip_credentials(headers: &mut HeaderMap) {
         headers.remove(name);
     }
 }
+
+/// Headers describing a request body, dropped with it when a redirect
+/// rewrites the method to `GET`.
+#[cfg_attr(
+    windows,
+    expect(dead_code, reason = "WinHTTP follows redirects itself")
+)]
+pub(crate) const BODY_HEADERS: [HeaderName; 5] = [
+    http::header::CONTENT_TYPE,
+    http::header::CONTENT_LENGTH,
+    http::header::CONTENT_ENCODING,
+    http::header::CONTENT_LANGUAGE,
+    http::header::CONTENT_LOCATION,
+];
 
 /// A URL's origin as every backend compares it (RFC 6454): `ws(s)` folded
 /// onto `http(s)`, the default port explicit, the host without IPv6
@@ -213,60 +262,60 @@ impl PartialEq for Origin<'_> {
 
 impl Eq for Origin<'_> {}
 
-/// Headers describing a request body, dropped with it when a redirect
-/// rewrites the method to `GET`.
-#[cfg(any(
-    target_vendor = "apple",
-    target_os = "linux",
-    feature = "winsock-transport",
-    target_os = "android"
-))]
-pub(crate) const BODY_HEADERS: [http::HeaderName; 5] = [
-    http::header::CONTENT_TYPE,
-    http::header::CONTENT_LENGTH,
-    http::header::CONTENT_ENCODING,
-    http::header::CONTENT_LANGUAGE,
-    http::header::CONTENT_LOCATION,
-];
-
-/// Follow one redirect of `req` (`hops` = redirects already followed):
-/// [`next_hop`], then [`Hop::apply`]. `Ok(true)` = `req` is the next hop's
-/// request; `Ok(false)` = deliver the response.
-///
-/// # Errors
-/// [`NetError::TooManyRedirects`].
-#[cfg(any(feature = "winsock-transport", target_os = "android"))]
-pub(crate) fn follow(
-    req: &mut crate::platform::Prepared,
-    hops: &mut u32,
-    status: u16,
-    location: Option<&str>,
-) -> Result<bool, NetError> {
-    let Some(hop) = next_hop(req, *hops, status, location)? else {
-        return Ok(false);
-    };
-    hop.apply(req, hops);
-    Ok(true)
+/// A decided redirect ([`next_hop`]), applied once the current hop's
+/// request is done with.
+#[derive(Debug)]
+#[cfg_attr(
+    not(target_os = "linux"),
+    expect(dead_code, reason = "the OS stack follows redirects and parses heads")
+)]
+pub(crate) struct Hop {
+    uri: Uri,
+    method: Method,
+    drop_body: bool,
+    strip_credentials: bool,
 }
 
-/// The next request after a `status` response to `req` per [`redirect`]:
-/// `None` = deliver the response (not a followable redirect, or no usable
-/// `Location`, resolved against `req` by [`target`]).
+#[cfg_attr(
+    not(target_os = "linux"),
+    expect(dead_code, reason = "the OS stack follows redirects and parses heads")
+)]
+impl Hop {
+    /// Rewrite `req` into the next hop's request (method, URL, body and
+    /// body headers, credentials) and count the hop.
+    pub(crate) fn apply(self, req: &mut Prepared, hops: &mut u32) {
+        if self.drop_body {
+            req.body = None;
+            for h in &BODY_HEADERS {
+                req.headers.remove(h);
+            }
+        }
+        if self.strip_credentials {
+            strip_credentials(&mut req.headers);
+        }
+        req.method = self.method;
+        req.url = self.uri.to_string();
+        req.uri = self.uri;
+        *hops += 1;
+    }
+}
+
+/// The next request after a `status` response to `req`: `None` = deliver
+/// the response (not a followable redirect, or no usable `Location`).
 ///
 /// # Errors
 /// [`NetError::TooManyRedirects`].
-#[cfg(any(
-    target_os = "linux",
-    feature = "winsock-transport",
-    target_os = "android"
-))]
+#[cfg_attr(
+    not(target_os = "linux"),
+    expect(dead_code, reason = "the OS stack follows redirects and parses heads")
+)]
 pub(crate) fn next_hop(
-    req: &crate::platform::Prepared,
+    req: &Prepared,
     hops: u32,
     status: u16,
     location: Option<&str>,
 ) -> Result<Option<Hop>, NetError> {
-    let Some(uri) = location.and_then(|l| target(&req.uri, l)) else {
+    let Some(uri) = location.and_then(|l| crate::url::target(&req.uri, l)) else {
         return Ok(None);
     };
     match redirect(req.redirects, hops, status, &req.method, &req.uri, &uri) {
@@ -285,214 +334,96 @@ pub(crate) fn next_hop(
     }
 }
 
-/// A decided redirect ([`next_hop`]), applied once the current hop's
-/// request is done with (its body may still be uploading until then).
-#[cfg(any(
-    target_os = "linux",
-    feature = "winsock-transport",
-    target_os = "android"
-))]
-#[derive(Debug)]
-pub(crate) struct Hop {
-    uri: Uri,
-    method: http::Method,
-    drop_body: bool,
-    strip_credentials: bool,
-}
-
-#[cfg(any(
-    target_os = "linux",
-    feature = "winsock-transport",
-    target_os = "android"
-))]
-impl Hop {
-    /// Rewrite `req` into the next hop's request (method, URL, body and
-    /// body headers, credentials) and count the hop.
-    pub(crate) fn apply(self, req: &mut crate::platform::Prepared, hops: &mut u32) {
-        if self.drop_body {
-            req.body = None;
-            for h in &BODY_HEADERS {
-                req.headers.remove(h);
-            }
-        }
-        if self.strip_credentials {
-            strip_credentials(&mut req.headers);
-        }
-        req.method = self.method;
-        req.url = self.uri.to_string();
-        req.uri = self.uri;
-        *hops += 1;
-    }
-}
-
 /// A response's `Location` value, when it is text.
-#[cfg(any(
-    target_os = "linux",
-    feature = "winsock-transport",
-    target_os = "android"
-))]
+#[cfg_attr(
+    not(target_os = "linux"),
+    expect(dead_code, reason = "the OS stack follows redirects and parses heads")
+)]
 pub(crate) fn location(headers: &HeaderMap) -> Option<&str> {
     headers.get(http::header::LOCATION)?.to_str().ok()
 }
 
-/// The absolute URL a `Location` value points to from `base` (RFC 3986
-/// §5.2, fragment dropped), when its scheme fits `base`'s: `http(s)` for
-/// HTTP, `ws(s)` for a WebSocket upgrade (an `http(s)` target maps onto it).
-#[cfg(any(
-    target_os = "linux",
-    feature = "winsock-transport",
-    target_os = "android",
-    test
-))]
-pub(crate) fn target(base: &Uri, location: &str) -> Option<Uri> {
-    let next = resolve_reference(base, location.trim())?;
-    let ws = matches!(base.scheme_str(), Some("ws" | "wss"));
-    let scheme = match (next.scheme_str()?, ws) {
-        ("http" | "https", false) | ("ws" | "wss", true) => return Some(next),
-        ("http", true) => "ws",
-        ("https", true) => "wss",
-        _ => return None,
-    };
-    let mut parts = next.into_parts();
-    parts.scheme = Some(scheme.parse().ok()?);
-    Uri::from_parts(parts).ok()
-}
-
-/// RFC 3986 §5.2.2 (strict) resolution of `reference` against `base`,
-/// fragment dropped; `None` when the result is no URL with an authority.
-#[cfg(any(
-    target_os = "linux",
-    feature = "winsock-transport",
-    target_os = "android",
-    test
-))]
-fn resolve_reference(base: &Uri, reference: &str) -> Option<Uri> {
-    let reference = reference.split('#').next().unwrap_or("");
-    let (scheme, rest, absolute) = match split_scheme(reference) {
-        Some((scheme, rest)) => (scheme, rest, true),
-        None => (base.scheme_str()?, reference, false),
-    };
-    let (authority, rest, relative) = match rest.strip_prefix("//") {
-        Some(r) => {
-            let (authority, rest) = r.split_at(r.find(['/', '?']).unwrap_or(r.len()));
-            (authority, rest, false)
-        }
-        // `g:h`: a scheme without an authority names no HTTP resource.
-        None if absolute => return None,
-        None => (base.authority()?.as_str(), rest, true),
-    };
-    let (path, query) = match rest.split_once('?') {
-        Some((p, q)) => (p, Some(q)),
-        None => (rest, None),
-    };
-    let (path, query) = if !relative || path.starts_with('/') {
-        (remove_dot_segments(path), query)
-    } else if path.is_empty() {
-        // The base path as written; the base query unless one is given.
-        (base.path().to_owned(), query.or_else(|| base.query()))
-    } else {
-        let base_path = base.path();
-        let dir = base_path.rfind('/').map_or("/", |i| &base_path[..=i]);
-        (remove_dot_segments(&format!("{dir}{path}")), query)
-    };
-    let mut out = format!("{scheme}://{authority}{path}");
-    if let Some(q) = query {
-        out.push('?');
-        out.push_str(q);
-    }
-    out.parse().ok()
-}
-
-/// `scheme` and the rest of `reference` when it starts with one (RFC 3986
-/// §3.1: `ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ) ":"`).
-#[cfg(any(
-    target_os = "linux",
-    feature = "winsock-transport",
-    target_os = "android",
-    test
-))]
-fn split_scheme(reference: &str) -> Option<(&str, &str)> {
-    let (scheme, rest) = reference.split_once(':')?;
-    let mut bytes = scheme.bytes();
-    (bytes.next()?.is_ascii_alphabetic()
-        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')))
-    .then_some((scheme, rest))
-}
-
-/// RFC 3986 §5.2.4.
-#[cfg(any(
-    target_os = "linux",
-    feature = "winsock-transport",
-    target_os = "android",
-    test
-))]
-fn remove_dot_segments(path: &str) -> String {
-    let mut out: Vec<&str> = Vec::new();
-    let mut segments = path.split('/').peekable();
-    while let Some(seg) = segments.next() {
-        if seg == ".." && out.len() > 1 {
-            out.pop();
-        }
-        match seg {
-            // A trailing dot segment leaves the path ending in `/`.
-            "." | ".." if segments.peek().is_none() => out.push(""),
-            "." | ".." => {}
-            s => out.push(s),
-        }
-    }
-    let joined = out.join("/");
-    if joined.starts_with('/') {
-        joined
-    } else {
-        format!("/{joined}")
-    }
-}
-
-/// Remove `Content-Encoding` / `Content-Length` after the stack decoded the
-/// body, so headers describe the bytes the caller actually reads.
+/// Remove `Content-Encoding` and (only if that was present)
+/// `Content-Length` after the stack decoded the body, so the headers
+/// describe the bytes the caller reads.
 pub(crate) fn strip_decoded(headers: &mut HeaderMap) {
     if headers.remove(http::header::CONTENT_ENCODING).is_some() {
         headers.remove(http::header::CONTENT_LENGTH);
     }
 }
 
-/// Whether a failed request goes out again: one rule for both Windows
-/// stacks, Chromium's `HttpNetworkTransaction::ShouldResendRequest`. Only
-/// when it was sent on a reused (kept-alive) connection and that connection
-/// closed or reset before any response byte arrived, whatever the method:
-/// the race of a server closing an idle connection as the request reached
-/// it, which it never processed. Never after a timeout, after response
-/// bytes, or on a fresh connection. Each resend may meet another stale
-/// pooled connection (a server closing all its idle ones at once), so the
-/// rule applies again, up to [`MAX_RESENDS`] times (Chromium's
-/// `kMaxRetryAttemptsOnConnectionErrors`); a fresh connection ends it. The
-/// trade-off Chromium accepts too: a server that read the whole request,
-/// then dropped the connection without a byte of answer, gets it again.
-#[cfg(windows)]
-#[expect(
-    clippy::fn_params_excessive_bools,
-    reason = "the rule is two facts about the failure"
+/// The `Content-Length` a delivered body must match (RFC 9110 §8.6):
+/// `None` for a bodyless status (1xx, 204, 304) or with `Transfer-Encoding`;
+/// otherwise every value on every line, split on `,`, must parse
+/// (`parse_u64`) and agree numerically.
+pub fn expected_len(status: StatusCode, headers: &HeaderMap) -> Option<u64> {
+    if crate::util::bodyless(status.as_u16())
+        || headers.contains_key(http::header::TRANSFER_ENCODING)
+    {
+        return None;
+    }
+    let mut len = None;
+    for v in headers.get_all(http::header::CONTENT_LENGTH) {
+        for part in v.as_bytes().split(|&b| b == b',') {
+            let n = crate::util::parse_u64(part.trim_ascii())?;
+            if len.is_some_and(|l| l != n) {
+                return None;
+            }
+            len = Some(n);
+        }
+    }
+    len
+}
+
+/// Validate a status code from a backend (`100..=999`).
+///
+/// # Errors
+/// [`NetError::Protocol`] (`invalid status N`).
+pub(crate) fn status(code: u16) -> Result<StatusCode, NetError> {
+    StatusCode::from_u16(code).map_err(|_| NetError::Protocol(format!("invalid status {code}")))
+}
+
+/// Whether a failed request goes out again (Chromium's
+/// `ShouldResendRequest`): only when it went out on a reused connection
+/// that closed or reset before any response byte. Never after a timeout,
+/// response bytes, or on a fresh connection.
+#[cfg_attr(
+    not(any(windows, test)),
+    expect(dead_code, reason = "the WinHTTP backend resends")
 )]
 pub(crate) const fn resend(reused: bool, lost_before_response: bool) -> bool {
     reused && lost_before_response
 }
 
 /// Most resends of one request under [`resend`].
-#[cfg(windows)]
+#[cfg_attr(
+    not(windows),
+    expect(dead_code, reason = "the WinHTTP backend resends")
+)]
 pub(crate) const MAX_RESENDS: u8 = 50;
 
-/// Validate a status code from a backend.
-#[cfg(any(not(windows), feature = "winsock-transport", test))]
-pub(crate) fn status(code: u16) -> Result<http::StatusCode, NetError> {
-    http::StatusCode::from_u16(code)
-        .map_err(|_| NetError::Protocol(format!("invalid status {code}")))
+/// HTTP version of a negotiated ALPN protocol id (`h3-29` drafts and
+/// `quic/…` names count as HTTP/3).
+#[cfg_attr(
+    not(any(target_vendor = "apple", test)),
+    expect(dead_code, reason = "Apple reports ALPN ids")
+)]
+pub(crate) fn alpn_version(id: &str) -> Option<http::Version> {
+    match id {
+        "http/1.0" => Some(http::Version::HTTP_10),
+        "http/1.1" => Some(http::Version::HTTP_11),
+        "h2" => Some(http::Version::HTTP_2),
+        p if p.starts_with("h3") || p.starts_with("quic") => Some(http::Version::HTTP_3),
+        _ => None,
+    }
 }
 
 /// Proxy selection.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ProxyOptions {
-    /// System proxy (WPAD / PAC / settings / `*_proxy` env, as the OS defines).
+    /// The system proxy (WPAD / PAC / settings / `*_proxy` env, as the OS
+    /// defines it).
     #[default]
     System,
     /// Connect directly.
@@ -503,27 +434,20 @@ pub enum ProxyOptions {
 
 /// Parsed explicit proxy configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct CustomProxy {
     /// Proxy for `http://` / `ws://` targets.
     pub http: Option<ProxyUrl>,
     /// Proxy for `https://` / `wss://` targets.
     pub https: Option<ProxyUrl>,
-    /// Bypass patterns: `host`, `*.domain` (any subdomain), `<local>`;
-    /// lowercase, trimmed.
+    /// Bypass patterns: `host`, `*.domain` (proper subdomains), `<local>`
+    /// (single-label names), `*`; lowercase, trimmed.
     pub bypass: Vec<Box<str>>,
 }
 
 impl CustomProxy {
-    /// `host` (lowercase, no IPv6 brackets) matches a [`Self::bypass`]
-    /// entry: `host`, `*.domain` (any subdomain), `<local>` (single-label
-    /// names), `*`.
-    #[cfg(any(
-        target_os = "linux",
-        feature = "winsock-transport",
-        target_os = "android",
-        test
-    ))]
-    pub(crate) fn bypasses(&self, host: &str) -> bool {
+    /// `host` (lowercase, no IPv6 brackets) matches a bypass entry.
+    pub fn bypasses(&self, host: &str) -> bool {
         self.bypass.iter().any(|p| match &**p {
             "*" => true,
             "<local>" => !host.contains(['.', ':']),
@@ -534,8 +458,8 @@ impl CustomProxy {
         })
     }
 
-    /// Proxy for `target` (`https` / `wss` use the `https` proxy, else `http`).
-    #[inline]
+    /// The proxy for `target`: `https` / `wss` use the `https` proxy (else
+    /// the `http` one), everything else the `http` one.
     pub fn for_target(&self, target: &Uri) -> Option<&ProxyUrl> {
         if matches!(target.scheme_str(), Some("https" | "wss")) {
             self.https.as_ref().or(self.http.as_ref())
@@ -549,21 +473,18 @@ impl CustomProxy {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum ProxyScheme {
-    /// `http://`: plaintext to the proxy (HTTPS targets tunnel through
-    /// `CONNECT`).
+    /// Plaintext to the proxy (HTTPS targets tunnel through `CONNECT`).
     #[default]
     Http,
-    /// `https://`: TLS to the proxy itself. Backends that cannot do that
-    /// fail with [`NetError::Unsupported`] instead of going plaintext.
+    /// TLS to the proxy itself. Backends that cannot do that fail with
+    /// [`NetError::Unsupported`] instead of going plaintext.
     Https,
 }
 
 /// An HTTP proxy: `[http://|https://]host[:port][/]` (scheme default
-/// `http`, port default 8080). Credentials, a path or a query in the URL
-/// are rejected, never silently dropped (proxy authentication goes through
-/// the OS: Negotiate / NTLM, or a proxy-authorization header). `Display` is
-/// `host:port`. Fields are private: parsing is the one way to build one,
-/// so every `ProxyUrl` a backend sees is a valid proxy.
+/// `http`, port default 8080). Credentials, a path or a query are
+/// rejected, never silently dropped. `Display` is `host:port`. Parsing is
+/// the only way to build one, so every `ProxyUrl` is a valid proxy.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ProxyUrl {
     host: Box<str>,
@@ -573,19 +494,16 @@ pub struct ProxyUrl {
 
 impl ProxyUrl {
     /// Host name or IP literal (IPv6 without brackets).
-    #[inline]
     pub fn host(&self) -> &str {
         &self.host
     }
 
     /// TCP port (never 0).
-    #[inline]
     pub fn port(&self) -> u16 {
         self.port
     }
 
     /// Plaintext or TLS to the proxy.
-    #[inline]
     pub fn scheme(&self) -> ProxyScheme {
         self.scheme
     }
@@ -604,10 +522,11 @@ impl std::fmt::Display for ProxyUrl {
 impl std::str::FromStr for ProxyUrl {
     type Err = NetError;
 
+    /// # Errors
+    /// [`NetError::Invalid`]; the input is never echoed (it may carry
+    /// credentials put there by mistake).
     fn from_str(raw: &str) -> Result<Self, NetError> {
         let raw = raw.trim();
-        // The URL itself is not echoed: it may carry credentials put there
-        // by mistake (and a redacting formatter costs more than it says).
         let bad = || NetError::Invalid("proxy url: want [http(s)://]host[:port][/]".into());
         let (scheme, rest) = match raw.split_once("://") {
             None => (ProxyScheme::Http, raw),
@@ -615,10 +534,7 @@ impl std::str::FromStr for ProxyUrl {
             Some((s, rest)) if s.eq_ignore_ascii_case("https") => (ProxyScheme::Https, rest),
             Some(_) => return Err(bad()),
         };
-        // Nothing but an optional `/` after the authority.
         let authority = rest.strip_suffix('/').unwrap_or(rest);
-        // `host[:port]` / `[v6][:port]`; userinfo, a path or a query fails
-        // the host or port check.
         let (host, port, valid) = if let Some(v6) = authority.strip_prefix('[') {
             let (ip, port) = v6.split_once(']').ok_or_else(bad)?;
             (ip, port, ip.parse::<std::net::Ipv6Addr>().is_ok())
@@ -649,7 +565,8 @@ impl std::str::FromStr for ProxyUrl {
 }
 
 impl ProxyOptions {
-    /// Explicit proxies; `bypass` is a `,` / `;` / whitespace separated list.
+    /// Explicit proxies; `bypass` is a `,` / `;` / whitespace separated
+    /// list (`.domain` means `*.domain`).
     ///
     /// # Errors
     /// [`NetError::Invalid`] for an unparsable URL or when neither proxy is given.
@@ -669,7 +586,6 @@ impl ProxyOptions {
             .filter(|s| !s.is_empty())
             .map(|s| {
                 let s = s.to_ascii_lowercase();
-                // `.domain` (curl / env style) == `*.domain`.
                 match s.strip_prefix('.') {
                     Some(rest) => format!("*.{rest}").into_boxed_str(),
                     None => s.into_boxed_str(),
@@ -682,69 +598,28 @@ impl ProxyOptions {
             bypass,
         }))
     }
+
+    /// `true` when a custom proxy needs TLS to the proxy itself.
+    #[cfg_attr(
+        all(target_os = "linux", not(test)),
+        expect(dead_code, reason = "curl speaks TLS to proxies")
+    )]
+    pub(crate) fn wants_tls_proxy(&self) -> bool {
+        matches!(self, Self::Custom(c) if c.http.iter().chain(&c.https).any(|p| p.scheme == ProxyScheme::Https))
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{ProxyScheme, ProxyUrl};
+    use super::*;
 
-    /// Arbitrary input never panics; what parses is a usable proxy whose
-    /// `Display` parses back to itself.
-    #[test]
-    fn proxy_url_parse_is_total() {
-        const TOKENS: &[&str] = &[
-            "http://",
-            "https://",
-            "HTTP://",
-            "socks5://",
-            "[",
-            "]",
-            "::1",
-            ":",
-            "@",
-            "/",
-            "?",
-            "#",
-            "%",
-            "proxy",
-            "a.b",
-            "8080",
-            "0",
-            "65535",
-            "99999",
-            " ",
-            "\t",
-            "\u{e9}",
-            "-",
-            "*",
-        ];
-        let mut s = 0x2545_f491_4f6c_dd1du64;
-        let mut rnd = || {
-            s ^= s << 13;
-            s ^= s >> 7;
-            s ^= s << 17;
-            s
-        };
-        for _ in 0..20_000 {
-            let raw: String = (0..rnd() % 8)
-                .map(|_| TOKENS[(rnd() % TOKENS.len() as u64) as usize])
-                .collect();
-            if let Ok(p) = raw.parse::<ProxyUrl>() {
-                assert!(!p.host.is_empty(), "{raw:?}");
-                let scheme = if p.scheme == ProxyScheme::Https {
-                    "https"
-                } else {
-                    "http"
-                };
-                let back: ProxyUrl = format!("{scheme}://{p}").parse().expect("display reparses");
-                assert_eq!(back, p, "{raw:?}");
-            }
-        }
+    fn uri(s: &str) -> Uri {
+        s.parse().unwrap()
     }
 
     #[test]
     fn bypass_patterns() {
-        let proxy = |bypass: &[&str]| super::CustomProxy {
+        let proxy = |bypass: &[&str]| CustomProxy {
             http: None,
             https: None,
             bypass: bypass.iter().map(|&b| b.into()).collect(),
@@ -758,13 +633,6 @@ mod tests {
         assert!(b.bypasses("intranet"));
         assert!(!b.bypasses("example.com"));
         assert!(proxy(&["*"]).bypasses("anything.com"));
-    }
-
-    use super::*;
-    use http::Method;
-
-    fn uri(s: &str) -> Uri {
-        s.parse().unwrap()
     }
 
     #[test]
@@ -810,7 +678,6 @@ mod tests {
             Redirect::Stop
         );
         assert_eq!(redirect(p, 0, 304, &Method::GET, &a, &a), Redirect::Stop);
-        // Same host, other port / scheme = other origin.
         assert!(matches!(
             redirect(p, 0, 301, &Method::GET, &a, &uri("http://a.com/")),
             Redirect::Follow {
@@ -831,7 +698,9 @@ mod tests {
     fn proxy_parsing() {
         let p = ProxyOptions::custom(Some("proxy:3128"), None, Some(".corp, localhost;<local>"))
             .unwrap();
-        let ProxyOptions::Custom(c) = p else { panic!() };
+        let ProxyOptions::Custom(c) = p else {
+            panic!("custom")
+        };
         assert_eq!(c.http.as_ref().unwrap().to_string(), "proxy:3128");
         assert_eq!(c.for_target(&uri("https://x/")), c.http.as_ref());
         assert_eq!(
@@ -862,137 +731,55 @@ mod tests {
             .parse::<ProxyUrl>()
             .unwrap_err();
         assert!(!err.to_string().contains("s3cret"), "{err}");
+        assert!(
+            ProxyOptions::custom(None, Some("https://p:1"), None)
+                .unwrap()
+                .wants_tls_proxy()
+        );
     }
 
     #[test]
     fn decoded_headers_stripped() {
         let mut h = HeaderMap::new();
-        h.insert(http::header::CONTENT_ENCODING, "gzip".parse().unwrap());
-        h.insert(http::header::CONTENT_LENGTH, "10".parse().unwrap());
+        h.insert(
+            http::header::CONTENT_ENCODING,
+            HeaderValue::from_static("gzip"),
+        );
+        h.insert(http::header::CONTENT_LENGTH, HeaderValue::from_static("10"));
         strip_decoded(&mut h);
         assert!(h.is_empty());
         let mut h = HeaderMap::new();
-        h.insert(http::header::CONTENT_LENGTH, "10".parse().unwrap());
+        h.insert(http::header::CONTENT_LENGTH, HeaderValue::from_static("10"));
         strip_decoded(&mut h);
         assert_eq!(h.len(), 1, "identity bodies keep their length");
     }
 
     #[test]
-    fn location_resolution() {
-        let base = uri("https://a.example:8443/dir/page?q=1");
-        let r = |l: &str| target(&base, l).map(|u| u.to_string());
-        // Reference resolution itself: `resolves_references`.
-        assert_eq!(r("/z#frag").as_deref(), Some("https://a.example:8443/z"));
-        assert_eq!(
-            r("next").as_deref(),
-            Some("https://a.example:8443/dir/next")
+    fn repeated_lengths_are_one_length() {
+        let len = |vals: &[&'static str]| {
+            let mut h = HeaderMap::new();
+            for v in vals {
+                h.append(http::header::CONTENT_LENGTH, HeaderValue::from_static(v));
+            }
+            expected_len(StatusCode::OK, &h)
+        };
+        assert_eq!(len(&["5"]), Some(5));
+        assert_eq!(len(&["5", "05"]), Some(5));
+        assert_eq!(len(&["5, 5"]), Some(5));
+        assert_eq!(len(&["5", "6"]), None);
+        assert_eq!(len(&["x"]), None);
+        assert_eq!(len(&["18446744073709551615"]), Some(u64::MAX));
+        assert_eq!(len(&["18446744073709551616"]), None);
+        assert_eq!(len(&[]), None);
+        let mut h = HeaderMap::new();
+        h.insert(http::header::CONTENT_LENGTH, HeaderValue::from_static("5"));
+        assert_eq!(expected_len(StatusCode::NO_CONTENT, &h), None);
+        assert_eq!(expected_len(StatusCode::NOT_MODIFIED, &h), None);
+        h.insert(
+            http::header::TRANSFER_ENCODING,
+            HeaderValue::from_static("chunked"),
         );
-        assert_eq!(r("ws://a.example/"), None, "ws target for an http request");
-        assert_eq!(r("ftp://a.example/"), None);
-    }
-
-    #[test]
-    fn resolves_references() {
-        let base = uri("https://a.example/b/c/d?q");
-        let r = |s: &str| resolve_reference(&base, s).map(|u| u.to_string());
-        assert_eq!(r("g").as_deref(), Some("https://a.example/b/c/g"));
-        assert_eq!(r("/g?x=1").as_deref(), Some("https://a.example/g?x=1"));
-        assert_eq!(
-            r("//other.example/p").as_deref(),
-            Some("https://other.example/p")
-        );
-        assert_eq!(r("../g").as_deref(), Some("https://a.example/b/g"));
-        assert_eq!(r("./").as_deref(), Some("https://a.example/b/c/"));
-        assert_eq!(r(".").as_deref(), Some("https://a.example/b/c/"));
-        assert_eq!(r("..").as_deref(), Some("https://a.example/b/"));
-        assert_eq!(
-            r("g/./h/../i").as_deref(),
-            Some("https://a.example/b/c/g/i")
-        );
-        assert_eq!(r("?y").as_deref(), Some("https://a.example/b/c/d?y"));
-        assert_eq!(r("").as_deref(), Some("https://a.example/b/c/d?q"));
-        assert_eq!(r("http://x.example/").as_deref(), Some("http://x.example/"));
-        assert_eq!(r("../../../g").as_deref(), Some("https://a.example/g"));
-    }
-
-    /// RFC 3986 §5.4.1 and §5.4.2, base `http://a/b/c/d;p?q` (fragments are
-    /// dropped: a redirect target never carries one on the wire).
-    #[test]
-    fn rfc3986_reference_examples() {
-        let base = uri("http://a/b/c/d;p?q");
-        let cases = [
-            ("g:h", None), // no authority: no HTTP resource
-            ("g", Some("http://a/b/c/g")),
-            ("./g", Some("http://a/b/c/g")),
-            ("g/", Some("http://a/b/c/g/")),
-            ("/g", Some("http://a/g")),
-            ("//g", Some("http://g/")),
-            ("?y", Some("http://a/b/c/d;p?y")),
-            ("g?y", Some("http://a/b/c/g?y")),
-            ("#s", Some("http://a/b/c/d;p?q")),
-            ("g#s", Some("http://a/b/c/g")),
-            ("g?y#s", Some("http://a/b/c/g?y")),
-            (";x", Some("http://a/b/c/;x")),
-            ("g;x", Some("http://a/b/c/g;x")),
-            ("g;x?y#s", Some("http://a/b/c/g;x?y")),
-            ("", Some("http://a/b/c/d;p?q")),
-            (".", Some("http://a/b/c/")),
-            ("./", Some("http://a/b/c/")),
-            ("..", Some("http://a/b/")),
-            ("../", Some("http://a/b/")),
-            ("../g", Some("http://a/b/g")),
-            ("../..", Some("http://a/")),
-            ("../../", Some("http://a/")),
-            ("../../g", Some("http://a/g")),
-            // Abnormal.
-            ("../../../g", Some("http://a/g")),
-            ("../../../../g", Some("http://a/g")),
-            ("/./g", Some("http://a/g")),
-            ("/../g", Some("http://a/g")),
-            ("g.", Some("http://a/b/c/g.")),
-            (".g", Some("http://a/b/c/.g")),
-            ("g..", Some("http://a/b/c/g..")),
-            ("..g", Some("http://a/b/c/..g")),
-            ("./../g", Some("http://a/b/g")),
-            ("./g/.", Some("http://a/b/c/g/")),
-            ("g/./h", Some("http://a/b/c/g/h")),
-            ("g/../h", Some("http://a/b/c/h")),
-            ("g;x=1/./y", Some("http://a/b/c/g;x=1/y")),
-            ("g;x=1/../y", Some("http://a/b/c/y")),
-            ("g?y/./x", Some("http://a/b/c/g?y/./x")),
-            ("g?y/../x", Some("http://a/b/c/g?y/../x")),
-            ("g#s/./x", Some("http://a/b/c/g")),
-            ("g#s/../x", Some("http://a/b/c/g")),
-            ("http:g", None), // strict: absolute, and without an authority
-            // An absolute or network-path reference is normalized too.
-            ("http://x/a/../b", Some("http://x/b")),
-            ("//x/./c", Some("http://x/c")),
-            // `https:/x` (sent by some servers) is refused, not merged.
-            ("https:/x", None),
-        ];
-        for (reference, want) in cases {
-            let got = resolve_reference(&base, reference).map(|u| u.to_string());
-            assert_eq!(got.as_deref(), want, "{reference:?}");
-        }
-        // An empty or query-only reference keeps the base path as written.
-        let dotted = uri("http://a/b/./c");
-        let r = |s: &str| resolve_reference(&dotted, s).map(|u| u.to_string());
-        assert_eq!(r("?y").as_deref(), Some("http://a/b/./c?y"));
-    }
-
-    #[test]
-    fn websocket_targets() {
-        let f = |s: &str| target(&uri("wss://b.example/"), s).map(|u| u.to_string());
-        assert_eq!(
-            f("https://a.example/p?q").as_deref(),
-            Some("wss://a.example/p?q")
-        );
-        assert_eq!(
-            f("http://a.example:8080/").as_deref(),
-            Some("ws://a.example:8080/")
-        );
-        assert_eq!(f("ws://a.example/").as_deref(), Some("ws://a.example/"));
-        assert_eq!(f("ftp://a.example/"), None);
+        assert_eq!(expected_len(StatusCode::OK, &h), None);
     }
 
     #[test]
@@ -1008,29 +795,17 @@ mod tests {
         assert_eq!(o("http://[::1]:8080/"), Some((false, "::1".into(), 8080)));
         assert_eq!(o("/relative"), None);
     }
-}
 
-#[cfg(kani)]
-mod verify {
-    use super::*;
-    use http::Method;
-
-    /// Any status / hop count: never panics, follows only 30[12378] within the limit.
-    #[kani::proof]
-    fn redirect_decision_total() {
-        let status: u16 = kani::any();
-        let hops: u32 = kani::any();
-        let max: u8 = kani::any();
-        let post: bool = kani::any();
-        let method = if post { Method::POST } else { Method::GET };
-        let u = Uri::from_static("https://a/");
-        match redirect(Redirects { max }, hops, status, &method, &u, &u) {
-            Redirect::Follow { .. } => {
-                assert!(hops < u32::from(max));
-                assert!(matches!(status, 301 | 302 | 303 | 307 | 308));
-            }
-            Redirect::TooMany => assert!(hops >= u32::from(max) && max > 0),
-            Redirect::Stop => {}
-        }
+    #[test]
+    fn small_rules() {
+        assert!(resend(true, true) && !resend(false, true) && !resend(true, false));
+        assert_eq!(millis(Duration::ZERO, 10), 1);
+        assert_eq!(millis(Duration::from_secs(1), 10), 10);
+        assert_eq!(alpn_version("h3-29"), Some(http::Version::HTTP_3));
+        assert_eq!(alpn_version("h2"), Some(http::Version::HTTP_2));
+        assert_eq!(alpn_version("spdy"), None);
+        assert!(status(0).is_err() && status(1000).is_err() && status(999).is_ok());
+        let t = EffectiveTimeouts::from(Timeouts::default());
+        assert_eq!(t.connect, DEFAULT_CONNECT);
     }
 }

@@ -1,16 +1,16 @@
-//! Lane run queue (every [`lane`]): woken tasks run before newly
-//! spawned ones, so in-flight work (timer / I/O wakes) is not stuck behind a
-//! spawn backlog; every [`FRESH_INTERVAL`]th pop prefers a new task so a
-//! stream of wakes cannot starve spawns. [`RunQueue::wants_consumer`] paces
-//! how many consumers a backlog wakes (by lane [`Kind`]) and [`Pace`] sizes
-//! and times a consumer's batches. Pure data structures (plus one clock read per batch).
+//! Lane run queue: woken tasks run before newly spawned ones, so in-flight
+//! work (timer / I/O wakes) is not stuck behind a spawn backlog; every
+//! [`FRESH_INTERVAL`]th pop prefers a new task so a stream of wakes cannot
+//! starve spawns. [`RunQueue::wants_consumer`] paces how many consumers a
+//! backlog wakes (by lane [`Kind`]) and [`Pace`] sizes a consumer's batches.
+//! Pure data structures (plus one clock read per batch).
 
 use std::collections::VecDeque;
 use std::mem;
 use std::time::{Duration, Instant};
 
 /// Pops per forced fresh-first pop.
-const FRESH_INTERVAL: u32 = 61;
+pub(crate) const FRESH_INTERVAL: u32 = 61;
 /// Most tasks one [`RunQueue::pop_batch`] takes.
 pub(crate) const BATCH: usize = 32;
 /// Per-task cost below which batching pays (a lock round trip is ~0.1 µs).
@@ -31,14 +31,12 @@ pub(crate) enum Origin {
     Spawned,
 }
 
-/// What a lane runs: sets how a backlog wakes consumers
-/// ([`RunQueue::wants_consumer`]) and how they split it ([`Kind::consumers`]).
+/// What a lane runs: how a backlog wakes consumers and how they split it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind {
     /// Futures, run as worker turns. One consumer on its way at a time, and
     /// each one that pops with a backlog left asks again, so the pool grows
-    /// only while a backlog persists (a burst of tiny tasks doesn't wake
-    /// every thread to contend).
+    /// only while a backlog persists.
     Async,
     /// Jobs that may block: one consumer per queued job, one job per pop.
     #[cfg_attr(
@@ -60,9 +58,8 @@ impl Kind {
 }
 
 /// One consumer's take of a `len` backlog that `consumers` drain right now:
-/// `len / consumers + 1`, at most [`BATCH`] (tokio's inject pull, but split by
-/// the consumers actually running instead of the pool's ceiling, so a backlog
-/// two threads drain costs two locks per share, not sixteen).
+/// `len / consumers + 1`, at most [`BATCH`] (split by the consumers actually
+/// running, not the pool's ceiling).
 pub(crate) const fn fair_share(len: usize, consumers: usize) -> usize {
     let n = len / if consumers == 0 { 1 } else { consumers };
     if n < BATCH { n + 1 } else { BATCH }
@@ -74,12 +71,11 @@ pub(crate) const fn fair_share(len: usize, consumers: usize) -> usize {
 pub(crate) struct RunQueue<T> {
     woken: VecDeque<T>,
     fresh: VecDeque<T>,
-    pops: u32,
-    /// The latest consumer's verdict on task cost ([`Pace`]): a consumer
-    /// that has not timed a batch yet starts from it.
+    pub(crate) pops: u32,
+    /// The latest consumer's verdict on task cost ([`Pace`]).
     cheap: bool,
     /// When the latest consumer batch was taken.
-    took: Option<Instant>,
+    pub(crate) took: Option<Instant>,
 }
 
 impl<T> Default for RunQueue<T> {
@@ -102,13 +98,8 @@ impl<T> RunQueue<T> {
             Origin::Spawned => &mut self.fresh,
         };
         // One `push_back` per task: `extend` would add a reserving copy of
-        // the loop per iterator type for queues that are rarely short of room.
+        // the loop per iterator type for queues rarely short of room.
         tasks.into_iter().for_each(|t| fifo.push_back(t));
-    }
-
-    #[cfg(any(test, kani))]
-    fn push(&mut self, task: T, origin: Origin) {
-        self.push_all([task], origin);
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -120,9 +111,7 @@ impl<T> RunQueue<T> {
     }
 
     /// The storage of an emptied queue that a burst grew past [`KEEP`]
-    /// slots, taken out for the caller to free outside the lock: the peak of
-    /// a spawn storm (8 bytes a slot) does not stay resident for the life
-    /// of the runtime. The next burst grows it again.
+    /// slots, for the caller to free outside the lock.
     pub(crate) fn spare(&mut self) -> Option<[VecDeque<T>; 2]> {
         (self.is_empty() && self.woken.capacity() + self.fresh.capacity() > KEEP)
             .then(|| [mem::take(&mut self.woken), mem::take(&mut self.fresh)])
@@ -141,14 +130,10 @@ impl<T> RunQueue<T> {
     /// already woken but not yet popping and `draining` popping now.
     ///
     /// An async backlog of cheap new tasks that the draining consumers take
-    /// in their next batch each gets no extra one, as long as a batch was
-    /// taken within [`BACK_WITHIN`]: a woken consumer would arrive after they
-    /// emptied the queue (a thread wake costs more than that batch), only to
-    /// contend for the lock with them. Measured on the `fanout` scenario: the
-    /// lane relock was contended 62% of the time with 3.6 consumers fighting
-    /// over 6.6-task batches, and one consumer started per 43 tasks. Woken
-    /// tasks (I/O, timers: someone waits on them) always ask: holding a
-    /// timer burst for the drainers tripled its lateness in some processes.
+    /// in their next batch gets no extra consumer, as long as a batch was
+    /// taken within [`BACK_WITHIN`] (a woken consumer would arrive after they
+    /// emptied the queue, only to contend for the lock). Woken tasks (I/O,
+    /// timers: someone waits on them) always ask.
     pub(crate) fn wants_consumer(&self, coming: usize, draining: usize, kind: Kind) -> bool {
         match kind {
             Kind::Async => {
@@ -163,7 +148,7 @@ impl<T> RunQueue<T> {
         }
     }
 
-    /// A fair share for one of `consumers` draining now: see [`fair_share`].
+    /// A fair share for one of `consumers` draining now.
     pub(crate) fn share(&self, consumers: usize) -> usize {
         fair_share(self.len(), consumers)
     }
@@ -179,10 +164,9 @@ impl<T> RunQueue<T> {
     }
 }
 
-/// Paces one consumer's drain loop: it takes one task at a time until tasks
-/// prove cheap, then fair-share batches, so heavy tasks stay spread across
-/// threads (no static partitioning onto a slow core) while tiny ones pay one
-/// lock per batch.
+/// Paces one consumer's drain loop: one task at a time until tasks prove
+/// cheap, then fair-share batches, so heavy tasks stay spread across
+/// threads while tiny ones pay one lock per batch.
 #[derive(Debug)]
 pub(crate) struct Pace {
     start: Instant,
@@ -210,8 +194,8 @@ impl Pace {
         q.pop_batch(if q.cheap { q.share(consumers) } else { 1 })
     }
 
-    /// Run `batch` (from [`take`](Self::take)) with `run`, timing it to size
-    /// the next one; returns the time since [`new`](Self::new).
+    /// Run `batch` with `run`, timing it to size the next one; returns the
+    /// time since [`new`](Self::new).
     pub(crate) fn run<T>(&mut self, batch: [Option<T>; BATCH], mut run: impl FnMut(T)) -> Duration {
         let n = batch.into_iter().flatten().fold(0, |n, task| {
             run(task);
@@ -229,30 +213,33 @@ impl Pace {
 
 pub(crate) mod lane;
 
-#[cfg(any(test, kani))]
-mod checks {
-    use super::*;
+#[cfg(all(test, not(loom)))]
+mod tests {
+    use super::{
+        BACK_WITHIN, BATCH, CHEAP, FRESH_INTERVAL, Instant, KEEP, Kind, Origin, Pace, RunQueue,
+        fair_share,
+    };
 
     /// With `fresh` non-empty, a fresh task is popped within `FRESH_INTERVAL`
     /// pops however many wakes arrive meanwhile.
-    pub(super) fn fresh_not_starved(start: u32) {
+    fn fresh_not_starved_from(start: u32) {
         let mut q = RunQueue {
             pops: start,
             ..RunQueue::default()
         };
-        q.push(1u8, Origin::Spawned);
+        q.push_all([1u8], Origin::Spawned);
         for _ in 0..FRESH_INTERVAL {
-            q.push(0, Origin::Woken);
+            q.push_all([0], Origin::Woken);
             if q.pop() == Some(1) {
                 return;
             }
         }
-        panic!("fresh task starved");
+        panic!("fresh task starved (start {start})");
     }
 
-    /// A share is never empty, never above [`BATCH`], and never more than a
-    /// backlog holds (plus the one being asked for).
-    pub(super) fn share_bounds(len: usize, consumers: usize) {
+    /// A share is never empty, never above [`BATCH`], never more than the
+    /// backlog (plus the one asked for), and split among consumers.
+    fn share_bounds(len: usize, consumers: usize) {
         let n = fair_share(len, consumers);
         assert!((1..=BATCH).contains(&n), "bounded share");
         assert!(n - 1 <= len, "no more than the backlog");
@@ -260,27 +247,31 @@ mod checks {
             assert!(n - 1 <= len / 2, "split among consumers");
         }
     }
-}
 
-#[cfg(kani)]
-mod verify {
-    #[kani::proof]
-    #[kani::unwind(63)]
+    #[test]
     fn fresh_not_starved() {
-        super::checks::fresh_not_starved(kani::any());
+        let starts: &[u32] = if cfg!(miri) {
+            &[0, 60, u32::MAX]
+        } else {
+            &[0, 1, 59, 60, 61, 1000, u32::MAX - 1, u32::MAX]
+        };
+        for &s in starts {
+            fresh_not_starved_from(s);
+        }
+        if !cfg!(miri) {
+            (0..FRESH_INTERVAL * 2).for_each(fresh_not_starved_from);
+        }
     }
 
-    #[kani::proof]
-    fn share_bounds() {
-        super::checks::share_bounds(kani::any(), kani::any());
+    #[test]
+    fn share_bounds_sampled() {
+        for len in [0, 1, 2, 7, 31, 32, 33, 100, 1000, usize::MAX] {
+            for consumers in [0, 1, 2, 3, 16, usize::MAX] {
+                share_bounds(len, consumers);
+            }
+        }
     }
-}
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// An emptied queue gives back what a burst grew; a small one keeps it.
     #[test]
     fn a_burst_does_not_stay_resident() {
         let mut q = RunQueue::default();
@@ -298,19 +289,11 @@ mod tests {
     #[test]
     fn woken_first_fifo() {
         let mut q = RunQueue::default();
-        q.push(1, Origin::Spawned);
-        q.push(2, Origin::Woken);
-        q.push(3, Origin::Woken);
-        q.push(4, Origin::Spawned);
+        q.push_all([1], Origin::Spawned);
+        q.push_all([2, 3], Origin::Woken);
+        q.push_all([4], Origin::Spawned);
         let order: Vec<_> = std::iter::from_fn(|| q.pop()).collect();
         assert_eq!(order, [2, 3, 1, 4], "woken FIFO, then fresh FIFO");
-    }
-
-    #[test]
-    fn fresh_not_starved() {
-        for start in [0, 1, 59, 60, 61, u32::MAX] {
-            checks::fresh_not_starved(start);
-        }
     }
 
     #[test]
@@ -321,22 +304,19 @@ mod tests {
         assert!(q.wants_consumer(0, 0, Kind::Async), "chain: one");
         assert!(
             !q.wants_consumer(1, 0, Kind::Async),
-            "chain: one on its way at a time"
+            "one on its way at a time"
         );
         assert!(q.wants_consumer(2, 0, Kind::Blocking), "per job");
         assert!(!q.wants_consumer(3, 0, Kind::Blocking), "capped by jobs");
     }
 
-    /// Cheap new tasks a draining consumer takes in its next batch get no
-    /// extra consumer, unless that consumer has not taken one for a while or
-    /// a woken task waits.
     #[test]
+    #[cfg_attr(miri, ignore = "timing")]
     fn cheap_backlog_waits_for_the_draining_consumer() {
         let mut q = RunQueue::default();
         q.push_all(0..BATCH as i32, Origin::Spawned);
         assert!(q.wants_consumer(0, 1, Kind::Async), "not proven cheap yet");
         q.cheap = true;
-        // A batch was just taken (fresh before each check: 64 µs is short).
         let took = |q: &mut RunQueue<i32>| q.took = Some(Instant::now());
         took(&mut q);
         assert!(!q.wants_consumer(0, 1, Kind::Async), "the drainer takes it");
@@ -352,46 +332,6 @@ mod tests {
         assert!(q.wants_consumer(0, 2, Kind::Async), "a woken task waits");
     }
 
-    /// A consumer that has not timed a batch yet starts from the queue's
-    /// verdict instead of one task at a time.
-    #[test]
-    fn fresh_pace_inherits_cheap_verdict() {
-        let mut q = RunQueue::default();
-        q.push_all(0..100, Origin::Spawned);
-        let n = |b: [Option<i32>; BATCH]| b.iter().flatten().count();
-        let mut first = Pace::new();
-        let t0 = first.mark;
-        assert_eq!(n(first.take(&mut q, 2)), 1, "unknown cost: one");
-        first.ran_at(1, t0 + CHEAP / 2);
-        assert!(n(first.take(&mut q, 2)) > 1, "cheap: batch");
-        assert!(
-            n(Pace::new().take(&mut q, 2)) > 1,
-            "a new consumer batches at once"
-        );
-    }
-
-    #[test]
-    fn batch_is_fair_share() {
-        let mut q = RunQueue::default();
-        q.push_all(0..100, Origin::Woken);
-        let n = |b: [Option<i32>; BATCH]| b.iter().flatten().count();
-        assert_eq!(q.share(16), 100 / 16 + 1, "share of the backlog");
-        assert_eq!(q.share(1), BATCH, "capped");
-        assert_eq!(q.share(0), BATCH, "no consumers counted yet: one");
-        for (len, consumers) in [
-            (0, 0),
-            (0, 4),
-            (7, 2),
-            (100, 3),
-            (usize::MAX, 1),
-            (5, usize::MAX),
-        ] {
-            checks::share_bounds(len, consumers);
-        }
-        assert_eq!(n(q.pop_batch(usize::MAX)), BATCH, "capped pop");
-        assert_eq!(n(RunQueue::<i32>::default().pop_batch(4)), 0, "empty");
-    }
-
     #[test]
     fn pace_batches_only_cheap_tasks() {
         let mut q = RunQueue::default();
@@ -402,7 +342,22 @@ mod tests {
         let t0 = pace.mark;
         pace.ran_at(1, t0 + CHEAP / 2);
         assert!(n(pace.take(&mut q, 4)) > 1, "cheap: batch");
+        assert!(
+            n(Pace::new().take(&mut q, 4)) > 1,
+            "a new consumer inherits the verdict"
+        );
         pace.ran_at(1, t0 + CHEAP * 4);
         assert_eq!(n(pace.take(&mut q, 4)), 1, "heavy: one");
+    }
+
+    #[test]
+    fn batch_is_fair_share() {
+        let mut q = RunQueue::default();
+        q.push_all(0..100, Origin::Woken);
+        let n = |b: [Option<i32>; BATCH]| b.iter().flatten().count();
+        assert_eq!(q.share(16), 100 / 16 + 1, "share of the backlog");
+        assert_eq!(q.share(1), BATCH, "capped");
+        assert_eq!(n(q.pop_batch(usize::MAX)), BATCH, "capped pop");
+        assert_eq!(n(RunQueue::<i32>::default().pop_batch(4)), 0, "empty");
     }
 }

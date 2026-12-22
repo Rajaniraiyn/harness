@@ -1,32 +1,27 @@
-//! Timer driver alarm (Linux / Android): one `timerfd` per driver in the epoll
-//! set. timerfd has no native slack, so `arm` sets it for the latest
-//! acceptable instant (`delay + leeway`) and the core driver batches every
-//! sleep due by then into that one expiry.
+//! Timer driver alarm: one `timerfd` per driver in the epoll set. timerfd
+//! has no native slack, so `arm` sets it for the latest acceptable instant
+//! (`delay + leeway`) and the driver batches every sleep due by then.
 //!
-//! Clock: `CLOCK_MONOTONIC`, deliberately — it is the clock behind
-//! `std::time::Instant`, so the alarm and core agree on "elapsed", and time
-//! spent suspended does not count (a 5 min sleep across a 1 h suspend fires
-//! ~5 min after resume, as with tokio / std). `CLOCK_BOOTTIME` would fire
-//! early relative to `Instant` and force re-arm loops.
+//! Clock: `CLOCK_MONOTONIC`, the clock behind the runtime's `Instant`, so
+//! alarm and core agree on "elapsed" and suspend time does not count.
 
 use std::os::fd::{AsFd, OwnedFd};
 use std::time::Duration;
 
 use qos::Qos;
-use rustix::event::Timespec;
 use rustix::event::epoll::EventFlags;
 use rustix::time::{
-    Itimerspec, TimerfdClockId, TimerfdFlags, TimerfdTimerFlags, timerfd_create, timerfd_settime,
+    Itimerspec, TimerfdClockId, TimerfdFlags, TimerfdTimerFlags, Timespec, timerfd_create,
+    timerfd_settime,
 };
 
 use super::epoll::reactor;
 use crate::platform::{Arm, Driver, Timer};
 use crate::time::DRIVERS;
 
-/// epoll token of the driver for `qos` (the top of the token space; slab
-/// tokens never get there).
+/// epoll token of the driver for `qos` (the top of the token space).
 fn token(qos: Qos) -> u64 {
-    u64::MAX - qos as u64
+    u64::MAX - qos.index() as u64
 }
 
 /// The driver index behind an epoll token, if it is a timer token.
@@ -43,10 +38,14 @@ pub(crate) struct OsTimer {
 }
 
 impl Timer for OsTimer {
+    /// # Panics
+    /// If the kernel refuses a timerfd or the epoll thread cannot start.
     fn new(_driver: &'static Driver, qos: Qos) -> Self {
-        let flags = TimerfdFlags::CLOEXEC | TimerfdFlags::NONBLOCK;
-        let fd = timerfd_create(TimerfdClockId::Monotonic, flags)
-            .unwrap_or_else(|e| panic!("rt: timerfd_create failed: {e}"));
+        let fd = timerfd_create(
+            TimerfdClockId::Monotonic,
+            TimerfdFlags::CLOEXEC | TimerfdFlags::NONBLOCK,
+        )
+        .unwrap_or_else(|e| panic!("rt: timerfd_create failed: {e}"));
         reactor()
             .and_then(|r| r.add(fd.as_fd(), EventFlags::IN | EventFlags::ET, token(qos)))
             .unwrap_or_else(|e| panic!("rt: timer driver: {e}"));
@@ -54,7 +53,7 @@ impl Timer for OsTimer {
     }
 
     fn arm(&self, arm: Arm) {
-        // Zero would disarm; fire "now" as 1 ns.
+        // Zero would disarm; "now" is 1 ns.
         self.set((arm.delay + arm.leeway).max(Duration::from_nanos(1)));
     }
 

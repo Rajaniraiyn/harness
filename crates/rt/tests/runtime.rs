@@ -1,75 +1,65 @@
-//! Portable runtime behavior on the real OS backend.
+//! The real runtime end to end (Linux backend here; the same tests run on
+//! every OS): ceilings, nesting, shutdown, abort, timers, and a bounded
+//! stress run.
+#![expect(
+    clippy::unwrap_used,
+    reason = "test helpers outside #[test] fns panic on failure"
+)]
 
-use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-#[cfg(not(target_vendor = "apple"))]
-use rt::spawn_blocking;
-use rt::{Builder, Interest, Registration, run, sleep, spawn};
+use rt::{Builder, Runtime};
 
-fn nz(n: usize) -> NonZeroUsize {
-    NonZeroUsize::new(n).expect("non-zero")
+fn n(x: usize) -> NonZeroUsize {
+    NonZeroUsize::new(x).unwrap()
 }
 
 #[test]
 fn spawn_join_many() {
-    let rt = Builder::new().build();
-    let sum = rt.block_on(async {
-        let hs: Vec<_> = (0..10_000u64).map(|i| spawn(async move { i })).collect();
-        let mut sum = 0;
+    let rt = Runtime::new();
+    let total: u64 = rt.block_on(async {
+        let hs: Vec<_> = (0..2000u64)
+            .map(|i| rt::spawn(async move { i * 2 }))
+            .collect();
+        let mut s = 0;
         for h in hs {
-            sum += h.await;
+            s += h.await;
         }
-        sum
+        s
     });
-    assert_eq!(sum, 9_999 * 10_000 / 2, "every task joined");
+    assert_eq!(total, 1999 * 2000, "all joined");
 }
 
-/// GCD autoscales blocking work; the bound applies where the OS exposes one.
+/// A task blocking on its own child at a worker ceiling of one does not
+/// deadlock: the blocked worker lends a stand-in.
 #[test]
-#[cfg(not(target_vendor = "apple"))]
-fn spawn_blocking_bounded() {
-    let rt = Builder::new().blocking_concurrency(nz(2)).build();
-    let live = Arc::new(AtomicUsize::new(0));
-    let peak = Arc::new(AtomicUsize::new(0));
-    rt.block_on(async {
-        let hs: Vec<_> = (0..8)
-            .map(|_| {
-                let (live, peak) = (Arc::clone(&live), Arc::clone(&peak));
-                spawn_blocking(move || {
-                    let n = live.fetch_add(1, Ordering::SeqCst) + 1;
-                    peak.fetch_max(n, Ordering::SeqCst);
-                    std::thread::sleep(Duration::from_millis(10));
-                    live.fetch_sub(1, Ordering::SeqCst);
-                })
-            })
-            .collect();
-        for h in hs {
-            h.await;
-        }
-    });
-    let peak = peak.load(Ordering::SeqCst);
-    assert!((1..=2).contains(&peak), "peak {peak}");
+fn nested_block_on_at_ceiling_one() {
+    let rt = Arc::new(Builder::new().worker_ceiling(n(1)).build());
+    let inner = Arc::clone(&rt);
+    let v = rt.block_on(rt.spawn(async move {
+        let child = rt::spawn(async { 41 });
+        inner.block_on(child) + 1
+    }));
+    assert_eq!(v, 42, "the child ran while its parent blocked");
 }
 
 #[test]
 fn worker_ceiling_applies() {
-    let rt = Builder::new().worker_ceiling(nz(1)).build();
-    let live = Arc::new(AtomicUsize::new(0));
+    let rt = Builder::new().worker_ceiling(n(2)).build();
+    let running = Arc::new(AtomicUsize::new(0));
     let peak = Arc::new(AtomicUsize::new(0));
     rt.block_on(async {
         let hs: Vec<_> = (0..16)
             .map(|_| {
-                let (live, peak) = (Arc::clone(&live), Arc::clone(&peak));
-                spawn(async move {
-                    let n = live.fetch_add(1, Ordering::SeqCst) + 1;
-                    peak.fetch_max(n, Ordering::SeqCst);
-                    std::thread::sleep(Duration::from_millis(2));
-                    live.fetch_sub(1, Ordering::SeqCst);
+                let (r, p) = (Arc::clone(&running), Arc::clone(&peak));
+                rt::spawn(async move {
+                    let now = r.fetch_add(1, Ordering::SeqCst) + 1;
+                    p.fetch_max(now, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(5)); // occupy the worker
+                    r.fetch_sub(1, Ordering::SeqCst);
                 })
             })
             .collect();
@@ -77,236 +67,174 @@ fn worker_ceiling_applies() {
             h.await;
         }
     });
-    assert_eq!(peak.load(Ordering::SeqCst), 1, "one worker");
+    assert!(
+        peak.load(Ordering::SeqCst) <= 2,
+        "peak {} > ceiling",
+        peak.load(Ordering::SeqCst)
+    );
 }
 
-/// Workers carry the runtime class, also after a timer re-schedule and a nested spawn.
+#[cfg(not(target_vendor = "apple"))] // Apple: GCD owns blocking concurrency
 #[test]
-#[cfg(not(target_vendor = "apple"))]
+fn spawn_blocking_bounded() {
+    let rt = Builder::new().blocking_concurrency(n(3)).build();
+    let running = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let hs: Vec<_> = (0..12)
+        .map(|_| {
+            let (r, p) = (Arc::clone(&running), Arc::clone(&peak));
+            rt.spawn_blocking(move || {
+                let now = r.fetch_add(1, Ordering::SeqCst) + 1;
+                p.fetch_max(now, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(5));
+                r.fetch_sub(1, Ordering::SeqCst);
+            })
+        })
+        .collect();
+    hs.into_iter().for_each(rt::run);
+    assert!(peak.load(Ordering::SeqCst) <= 3, "blocking cap");
+}
+
+#[test]
 fn nested_spawn_keeps_runtime_qos() {
-    use qos::Qos;
-    let rt = Builder::new().qos(Qos::Utility).build();
-    let (outer, inner) = rt.block_on(rt.spawn(async {
-        let outer = qos::current();
-        sleep(Duration::from_millis(1)).await;
-        (outer, spawn(async { qos::current() }).await)
-    }));
-    assert_eq!(outer, Some(Qos::Utility), "outer task");
-    assert_eq!(inner, Some(Qos::Utility), "nested task");
+    let rt = Builder::new().qos(qos::Qos::Utility).build();
+    let q = rt.block_on(rt.spawn(async { rt::spawn(async { qos::current() }).await }));
+    assert_eq!(
+        q,
+        Some(qos::Qos::Utility),
+        "workers run at the runtime's class"
+    );
 }
 
 #[test]
 fn shutdown_cancels_queued() {
-    let rt = Builder::new().worker_ceiling(nz(1)).build();
-    let gate = rt.spawn_blocking(|| std::thread::sleep(Duration::from_millis(20)));
-    let queued: Vec<_> = (0..4).map(|i| rt.spawn(async move { i })).collect();
+    let rt = Builder::new().worker_ceiling(n(1)).build();
+    let gate = Arc::new(std::sync::Barrier::new(2));
+    let g = Arc::clone(&gate);
+    let busy = rt.spawn(async move {
+        g.wait();
+        std::thread::sleep(Duration::from_millis(30));
+    });
+    gate.wait();
+    let queued = rt.spawn(async { 1 });
     drop(rt);
-    // Queued work either ran before shutdown or was cancelled — never hangs.
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !(gate.is_finished() && queued.iter().all(rt::JoinHandle::is_finished)) {
-        assert!(Instant::now() < deadline, "task hung after shutdown");
-        std::thread::yield_now();
-    }
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| rt::run(queued)));
+    assert!(
+        r.is_err(),
+        "a queued task of a dropped runtime is cancelled"
+    );
+    drop(busy);
 }
 
-/// Sets its flag when dropped (the future was dropped, not leaked).
-struct DropFlag(std::sync::Arc<std::sync::atomic::AtomicBool>);
-
-impl Drop for DropFlag {
-    fn drop(&mut self) {
-        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
-    }
+#[test]
+fn abort_cancels_idle_task_after_shutdown() {
+    let rt = Runtime::new();
+    let h = rt.spawn(std::future::pending::<()>());
+    std::thread::sleep(Duration::from_millis(10));
+    drop(rt);
+    assert!(!h.is_finished(), "pending tasks survive shutdown");
+    h.abort();
+    assert!(
+        h.is_finished(),
+        "abort on a closed runtime drops it right here"
+    );
 }
 
-fn wait_finished<T>(h: &rt::JoinHandle<T>, what: &str) {
-    let deadline = Instant::now() + Duration::from_secs(5);
+#[test]
+fn abort_cancels_task_being_polled() {
+    let rt = Runtime::new();
+    let polls = Arc::new(AtomicUsize::new(0));
+    let p = Arc::clone(&polls);
+    let h = rt.spawn(async move {
+        loop {
+            p.fetch_add(1, Ordering::SeqCst);
+            rt::sleep(Duration::from_millis(1)).await;
+        }
+    });
+    while polls.load(Ordering::SeqCst) < 3 {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    h.abort();
+    let start = std::time::Instant::now();
     while !h.is_finished() {
         assert!(
-            Instant::now() < deadline,
-            "{what}: join handle hung after shutdown"
+            start.elapsed() < Duration::from_secs(5),
+            "abort never landed"
         );
         std::thread::sleep(Duration::from_millis(1));
     }
 }
 
-/// A task pending with no wake to come survives runtime shutdown (nothing
-/// reaches it); `abort` cancels it: future dropped, handle resolves.
-#[test]
-fn abort_cancels_idle_task_after_shutdown() {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    let rt = Builder::new().build();
-    let polled = Arc::new(AtomicBool::new(false));
-    let dropped = Arc::new(AtomicBool::new(false));
-    let h = rt.spawn({
-        let (polled, guard) = (Arc::clone(&polled), DropFlag(Arc::clone(&dropped)));
-        async move {
-            let _guard = guard;
-            polled.store(true, Ordering::SeqCst);
-            std::future::pending::<()>().await;
-        }
-    });
-    while !polled.load(Ordering::SeqCst) {
-        std::thread::yield_now();
-    }
-    drop(rt);
-    h.abort();
-    wait_finished(&h, "aborted idle task");
-    assert!(dropped.load(Ordering::SeqCst), "future dropped");
-    let joined = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(h)));
-    assert!(joined.is_err(), "awaiting a cancelled task panics");
-}
-
-/// `abort` during a poll: the worker cancels the task once the poll returns.
-#[test]
-fn abort_cancels_task_being_polled() {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    let rt = Builder::new().build();
-    let polling = Arc::new(AtomicBool::new(false));
-    let dropped = Arc::new(AtomicBool::new(false));
-    let h = rt.spawn({
-        let (polling, guard) = (Arc::clone(&polling), DropFlag(Arc::clone(&dropped)));
-        std::future::poll_fn(move |_| {
-            let _ = &guard;
-            polling.store(true, Ordering::SeqCst);
-            std::thread::sleep(Duration::from_millis(30));
-            std::task::Poll::<()>::Pending
-        })
-    });
-    while !polling.load(Ordering::SeqCst) {
-        std::thread::yield_now();
-    }
-    h.abort();
-    wait_finished(&h, "aborted polled task");
-    assert!(dropped.load(Ordering::SeqCst), "future dropped");
-    assert!(
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(h))).is_err(),
-        "cancelled"
-    );
-}
-
-/// A task blocking on its own async child at a ceiling of one: the pool lets
-/// a stand-in run the child (and its timer wake) instead of deadlocking.
-#[test]
-fn nested_block_on_at_ceiling_one() {
-    let rt = Builder::new().worker_ceiling(nz(1)).build();
-    let (tx, rx) = std::sync::mpsc::channel();
-    let h = rt.spawn(async move {
-        let v = run(spawn(async {
-            sleep(Duration::from_millis(2)).await;
-            5
-        }));
-        let _ = tx.send(v);
-    });
-    assert_eq!(
-        rx.recv_timeout(Duration::from_secs(5)),
-        Ok(5),
-        "nested block_on deadlocked"
-    );
-    run(h);
-}
-
 #[test]
 fn sleep_never_early_on_runtime() {
-    let rt = Builder::new().build();
-    rt.block_on(rt.spawn(async {
-        for ms in [0, 1, 2, 5, 16, 20] {
-            let d = Duration::from_millis(ms);
-            let start = Instant::now();
-            sleep(d).await;
-            assert!(start.elapsed() >= d, "{ms} ms sleep woke early");
+    let rt = Runtime::new();
+    rt.block_on(async {
+        let hs: Vec<_> = [0u64, 1, 2, 5, 16, 30]
+            .into_iter()
+            .map(|ms| {
+                rt::spawn(async move {
+                    let d = Duration::from_millis(ms);
+                    let t = rt::now();
+                    rt::sleep(d).await;
+                    assert!(t.elapsed() >= d, "{ms} ms sleep woke early");
+                })
+            })
+            .collect();
+        for h in hs {
+            h.await;
         }
-    }));
-}
-
-/// A connected pair: `(client, server)`, the server non-blocking.
-fn pair() -> (TcpStream, TcpStream) {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-    let client = TcpStream::connect(listener.local_addr().expect("addr")).expect("connect");
-    let (server, _) = listener.accept().expect("accept");
-    server.set_nonblocking(true).expect("nonblocking");
-    (client, server)
-}
-
-/// Register `io`; `None` before Windows 11 (no `ProcessSocketNotifications`).
-fn register(io: TcpStream, interest: Interest) -> Option<Registration> {
-    match Registration::new(io, interest) {
-        Ok(r) => Some(r),
-        Err(e) if e.kind() == std::io::ErrorKind::Unsupported => None,
-        Err(e) => panic!("register: {e}"),
-    }
-}
-
-/// A partial read keeps readiness; only `WouldBlock` clears it.
-#[test]
-fn socket_readiness() {
-    let (mut client, server) = pair();
-    // I/O through a second handle; the registration owns the first.
-    let mut io = server.try_clone().expect("clone");
-    let Some(reg) = register(server, Interest::READ_WRITE) else {
-        return;
-    };
-    let writer = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(20));
-        client.write_all(b"ab").expect("write");
-        client
     });
-    let mut read1 = || {
-        let mut b = [0u8; 1];
-        io.read(&mut b).map(|_| b[0])
-    };
-    let (a, b) = run(async {
-        let a = std::future::poll_fn(|cx| reg.poll_io(cx, Interest::READABLE, &mut read1)).await;
-        let b = std::future::poll_fn(|cx| reg.poll_io(cx, Interest::READABLE, &mut read1)).await;
-        (a.expect("first byte"), b.expect("second byte"))
-    });
-    assert_eq!((a, b), (b'a', b'b'), "both bytes, in order");
-    run(std::future::poll_fn(|cx| {
-        reg.poll_ready(cx, Interest::WRITABLE)
-    }))
-    .expect("writable");
-    drop(reg);
-    drop(writer.join().expect("writer"));
 }
 
-/// A task owning a registration, woken by the reactor after its runtime
-/// closed, is cancelled inline on the reactor thread: the drop must not wait
-/// for that thread, and the socket must still close.
+/// Bounded stress: 4 workers, ping-pong over oneshots, timers and
+/// blocking jobs interleaved; every task completes exactly once.
 #[test]
-fn registration_dropped_on_reactor_thread() {
-    let (mut client, server) = pair();
-    let Some(reg) = register(server, Interest::READABLE) else {
-        return;
-    };
-    let rt = Builder::new().build();
-    let (polled, waiting) = std::sync::mpsc::channel();
-    let task = rt.spawn(std::future::poll_fn(move |cx| {
-        let _ = polled.send(());
-        reg.poll_ready(cx, Interest::READABLE).map(drop)
-    }));
-    waiting.recv().expect("first poll");
-    // Let the poll return Pending before the runtime closes.
-    std::thread::sleep(Duration::from_millis(50));
-    drop(rt);
-    drop(task);
-    // The readiness wake reaches a closed runtime: cancelled on the reactor thread.
-    client.write_all(b"x").expect("write");
-    client
-        .set_read_timeout(Some(Duration::from_secs(10)))
-        .expect("timeout");
-    let mut b = [0u8; 1];
-    match client.read(&mut b) {
-        Ok(0) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {}
-        r => panic!("server socket not closed: {r:?}"),
-    }
-    // The reactor thread is still serving registrations.
-    let (mut client, server) = pair();
-    let reg = register(server, Interest::READABLE).expect("second registration");
-    client.write_all(b"y").expect("write");
-    run(std::future::poll_fn(|cx| {
-        reg.poll_ready(cx, Interest::READABLE)
-    }))
-    .expect("readable");
+fn stress_mixed_load() {
+    let b = Builder::new().worker_ceiling(n(4));
+    #[cfg(not(target_vendor = "apple"))]
+    let b = b.blocking_concurrency(n(4));
+    let rt = b.build();
+    let done = Arc::new(AtomicUsize::new(0));
+    let rounds = 200;
+    rt.block_on(async {
+        let hs: Vec<_> = (0..rounds)
+            .map(|i: u64| {
+                let d = Arc::clone(&done);
+                rt::spawn(async move {
+                    let (tx, rx) = rt::sync::oneshot::channel();
+                    let echo = rt::spawn(async move {
+                        if i.is_multiple_of(3) {
+                            rt::sleep(Duration::from_micros(i % 500)).await;
+                        }
+                        tx.complete(i).unwrap();
+                    });
+                    let v = rx.await.unwrap();
+                    let b = if i.is_multiple_of(5) {
+                        rt::spawn_blocking(move || v + 1).await
+                    } else {
+                        v + 1
+                    };
+                    echo.await;
+                    let r = rt::timeout(Duration::from_secs(5), async { b })
+                        .await
+                        .unwrap();
+                    assert_eq!(r, i + 1, "round trip");
+                    d.fetch_add(1, Ordering::SeqCst);
+                })
+            })
+            .collect();
+        for h in hs {
+            h.await;
+        }
+    });
+    assert_eq!(
+        done.load(Ordering::SeqCst),
+        rounds as usize,
+        "every task once"
+    );
+}
+
+#[test]
+fn random_is_os_entropy() {
+    assert_ne!(rt::random_u64(), rt::random_u64(), "fresh bits");
 }

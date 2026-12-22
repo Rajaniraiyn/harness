@@ -74,7 +74,7 @@ use windows_sys::core::{s, w};
 use qos::Qos;
 
 use super::slab::Slab;
-use crate::io::Ready;
+use crate::io::ready_bits as bits;
 use crate::platform::{Interest, IoSource, RegReady};
 use crate::runtime::{self, Waiters};
 use crate::task::WorkerPool;
@@ -274,11 +274,21 @@ impl Drainers {
 
     fn update(&self, f: impl FnMut((u64, u64, u64)) -> Option<(u64, u64, u64)>) -> bool {
         let mut f = f;
-        self.state
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |s| {
-                f(unpack(s)).map(|(t, w, r)| pack(t, w, r))
-            })
-            .is_ok()
+        let mut cur = self.state.load(Ordering::Acquire);
+        loop {
+            let Some((t, w, r)) = f(unpack(cur)) else {
+                return false;
+            };
+            match self.state.compare_exchange_weak(
+                cur,
+                pack(t, w, r),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
+            }
+        }
     }
 
     /// Start one more drainer if the CPU count allows.
@@ -427,18 +437,18 @@ fn mark_all(port: &Port, entries: &[OVERLAPPED_ENTRY]) {
 }
 
 fn ready_bits(events: u32) -> u8 {
-    let mut bits = 0;
+    let mut out = 0;
     if events & SOCK_NOTIFY_EVENT_IN != 0 {
-        bits |= Ready::READABLE.bits();
+        out |= bits::READABLE;
     }
     if events & SOCK_NOTIFY_EVENT_OUT != 0 {
-        bits |= Ready::WRITABLE.bits();
+        out |= bits::WRITABLE;
     }
     // Errors / hangup / removal: wake both sides so the next I/O call reports it.
     if events & (SOCK_NOTIFY_EVENT_ERR | SOCK_NOTIFY_EVENT_HANGUP | SOCK_NOTIFY_EVENT_REMOVE) != 0 {
-        bits |= Ready::READABLE.bits() | Ready::WRITABLE.bits();
+        out |= bits::BOTH;
     }
-    bits
+    out
 }
 
 fn filter(interest: Interest) -> u16 {
@@ -570,7 +580,7 @@ impl Drop for OsIo {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(loom)))]
 mod tests {
     use super::*;
 
@@ -597,7 +607,7 @@ mod tests {
             drainers: Drainers::new(1),
         }));
         let key = Arc::new(Key {
-            ready: Arc::new(RegReady::for_test()),
+            ready: Arc::new(RegReady::new(Interest::READ_WRITE)),
             socket: OwnedSocket::from(client),
             arming: Mutex::new(()),
         });

@@ -1,0 +1,244 @@
+//! Test doubles (feature `testing`): a scripted terminal over a
+//! [`screen::Screen`] and an in-memory [`os::Fs`]. Small on purpose: the
+//! `sim` crate builds the full world (typist jitter, short writes, faults);
+//! these are enough for end-to-end tests of [`run`](crate::run).
+
+use std::collections::{BTreeMap, VecDeque};
+use std::future::Future as _;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use os::{BoxFuture, Meta, Modes, Size, TermEvent, Terminal};
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// What the terminal saw, shared with the test.
+#[derive(Debug)]
+pub struct Seen {
+    /// The screen model fed with every write.
+    pub screen: screen::Screen,
+    /// Every byte written, in order.
+    pub bytes: Vec<u8>,
+    /// Raw mode is on.
+    pub raw: bool,
+    /// `Modes` passed to the last `enter_raw`.
+    pub modes: Modes,
+    /// How many times the app suspended.
+    pub suspends: u32,
+}
+
+/// A terminal that replays a script of events (each after a delay on the
+/// runtime's clock, so virtual time under `rt::sim`) and renders writes
+/// into a [`screen::Screen`]. After the script it reports
+/// [`TermEvent::Closed`].
+#[derive(Debug)]
+pub struct ScriptTerm {
+    seen: Arc<Mutex<Seen>>,
+    script: VecDeque<(Duration, TermEvent)>,
+    wait: Option<rt::Sleep>,
+    interactive: bool,
+}
+
+impl ScriptTerm {
+    /// An interactive terminal of `cols × rows`.
+    pub fn new(cols: usize, rows: usize) -> Self {
+        Self {
+            seen: Arc::new(Mutex::new(Seen {
+                screen: screen::Screen::new(cols, rows),
+                bytes: Vec::new(),
+                raw: false,
+                modes: Modes::default(),
+                suspends: 0,
+            })),
+            script: VecDeque::new(),
+            wait: None,
+            interactive: true,
+        }
+    }
+
+    /// Not a terminal (piped stdin / stdout): size 0×0, writes still recorded.
+    pub fn piped() -> Self {
+        let mut t = Self::new(80, 24);
+        t.interactive = false;
+        t
+    }
+
+    /// The shared record of what was written.
+    pub fn seen(&self) -> Arc<Mutex<Seen>> {
+        Arc::clone(&self.seen)
+    }
+
+    /// Deliver `ev` `after` the previous event.
+    #[must_use]
+    pub fn then(mut self, after: Duration, ev: TermEvent) -> Self {
+        self.script.push_back((after, ev));
+        self
+    }
+
+    /// Type `text` one byte-event per character, `gap` apart.
+    #[must_use]
+    pub fn typed(mut self, gap: Duration, text: &str) -> Self {
+        for c in text.chars() {
+            let mut b = [0; 4];
+            self.script.push_back((
+                gap,
+                TermEvent::Bytes(c.encode_utf8(&mut b).as_bytes().to_vec()),
+            ));
+        }
+        self
+    }
+
+    /// Send `bytes` as one event `after` the previous one.
+    #[must_use]
+    pub fn bytes(self, after: Duration, bytes: &[u8]) -> Self {
+        self.then(after, TermEvent::Bytes(bytes.to_vec()))
+    }
+}
+
+impl Terminal for ScriptTerm {
+    fn is_interactive(&self) -> bool {
+        self.interactive
+    }
+
+    fn size(&self) -> Size {
+        if !self.interactive {
+            return Size { cols: 0, rows: 0 };
+        }
+        let (cols, rows) = lock(&self.seen).screen.size();
+        Size {
+            cols: cols as u16,
+            rows: rows as u16,
+        }
+    }
+
+    fn enter_raw(&mut self, modes: Modes) -> io::Result<()> {
+        let mut s = lock(&self.seen);
+        if !s.raw {
+            s.raw = true;
+            s.screen.feed(&modes.enable);
+            s.bytes.extend_from_slice(&modes.enable);
+            s.modes = modes;
+        }
+        Ok(())
+    }
+
+    fn leave_raw(&mut self) -> io::Result<()> {
+        let mut s = lock(&self.seen);
+        if s.raw {
+            s.raw = false;
+            let restore = s.modes.restore.clone();
+            s.screen.feed(&restore);
+            s.bytes.extend_from_slice(&restore);
+        }
+        Ok(())
+    }
+
+    fn suspend(&mut self) -> io::Result<()> {
+        lock(&self.seen).suspends += 1;
+        self.script.push_front((Duration::ZERO, TermEvent::Resumed));
+        Ok(())
+    }
+
+    fn poll_event(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<TermEvent>> {
+        let Some(&(after, _)) = self.script.front() else {
+            return Poll::Ready(Ok(TermEvent::Closed));
+        };
+        let wait = self.wait.get_or_insert_with(|| rt::sleep(after));
+        if std::pin::Pin::new(wait).poll(cx).is_pending() {
+            return Poll::Pending;
+        }
+        self.wait = None;
+        let Some((_, ev)) = self.script.pop_front() else {
+            return Poll::Ready(Ok(TermEvent::Closed));
+        };
+        if let TermEvent::Resize(s) = &ev {
+            lock(&self.seen)
+                .screen
+                .resize(usize::from(s.cols), usize::from(s.rows));
+        }
+        Poll::Ready(Ok(ev))
+    }
+
+    fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
+        let mut s = lock(&self.seen);
+        s.screen.feed(bytes);
+        s.bytes.extend_from_slice(bytes);
+        Ok(())
+    }
+}
+
+/// An in-memory filesystem: files by absolute path; directories are the
+/// ancestors of files. Every write bumps a counter used as the mtime.
+#[derive(Debug, Default)]
+pub struct MemFs {
+    files: Mutex<BTreeMap<PathBuf, (Vec<u8>, u128)>>,
+    clock: Mutex<u128>,
+}
+
+impl MemFs {
+    /// An empty filesystem.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Create or replace a file.
+    pub fn insert(&self, path: impl Into<PathBuf>, bytes: impl Into<Vec<u8>>) {
+        let t = {
+            let mut c = lock(&self.clock);
+            *c += 1;
+            *c
+        };
+        lock(&self.files).insert(path.into(), (bytes.into(), t));
+    }
+
+    /// A file's contents.
+    pub fn get(&self, path: impl AsRef<Path>) -> Option<Vec<u8>> {
+        lock(&self.files).get(path.as_ref()).map(|(b, _)| b.clone())
+    }
+
+    fn meta(&self, path: &Path) -> io::Result<Meta> {
+        let files = lock(&self.files);
+        if let Some((b, t)) = files.get(path) {
+            return Ok(Meta {
+                len: b.len() as u64,
+                modified_ns: Some(*t),
+                is_dir: false,
+                is_file: true,
+            });
+        }
+        if files.keys().any(|k| k.starts_with(path)) {
+            return Ok(Meta {
+                len: 0,
+                modified_ns: None,
+                is_dir: true,
+                is_file: false,
+            });
+        }
+        Err(io::ErrorKind::NotFound.into())
+    }
+}
+
+impl os::Fs for MemFs {
+    fn read<'a>(&'a self, path: &'a Path) -> BoxFuture<'a, io::Result<Vec<u8>>> {
+        let r = self.get(path).ok_or_else(|| io::ErrorKind::NotFound.into());
+        Box::pin(std::future::ready(r))
+    }
+
+    fn metadata<'a>(&'a self, path: &'a Path) -> BoxFuture<'a, io::Result<Meta>> {
+        Box::pin(std::future::ready(self.meta(path)))
+    }
+
+    fn write_atomic<'a>(
+        &'a self,
+        path: &'a Path,
+        bytes: &'a [u8],
+    ) -> BoxFuture<'a, io::Result<()>> {
+        self.insert(path, bytes);
+        Box::pin(std::future::ready(Ok(())))
+    }
+}

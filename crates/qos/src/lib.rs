@@ -1,13 +1,14 @@
-//! OS-native scheduling intent (`QoS`) for the calling thread.
+//! Per-thread scheduling intent mapped to each OS.
 //!
 //! ```
 //! qos::set_current(qos::Qos::Utility).ok();
 //! let _guard = qos::scoped(qos::Qos::Background); // restored on drop
 //! ```
 //!
-//! Backends: Apple (`pthread_set_qos_class_self_np`), Windows (priority +
-//! EcoQoS/HighQoS + background mode), Linux (`sched_setattr` policy + nice,
-//! timer slack), Android (`setpriority` bands, timer slack).
+//! Backends: Apple (`pthread_set_qos_class_self_np`), Windows (thread
+//! priority + EcoQoS/HighQoS power throttling + background mode), Linux
+//! (`sched_setattr` policy, nice and uclamp + timer slack), Android
+//! (`setpriority` bands + timer slack). Other targets: a no-op.
 
 mod class;
 mod platform;

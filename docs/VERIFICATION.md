@@ -1,0 +1,81 @@
+# Verification conventions
+
+How a property is written once and run at every layer (see
+[ARCHITECTURE.md §2](ARCHITECTURE.md#2-verification-layers)).
+
+## 1. Shape
+
+Each crate that has properties keeps them in `src/verify.rs`:
+
+```rust
+// src/lib.rs
+#[cfg(any(test, kani))]
+mod verify;
+```
+
+```rust
+// src/verify.rs
+//! Properties of the decoder. Each `prop_*` is the single source of truth;
+//! the harnesses below only choose inputs.
+
+use crate::Decoder;
+
+/// Any bytes, any split: no panic, progress, ≤ 1 key per byte, and the keys
+/// equal those of the same bytes fed in one piece.
+pub(crate) fn prop_split_invariant(bytes: &[u8], cuts: &[u8]) { /* asserts */ }
+
+// L1 (cargo test: random inputs) and L2 (cargo bolero … --engine libfuzzer).
+#[cfg(test)]
+#[test]
+fn split_invariant() {
+    bolero::check!()
+        .with_type::<(Vec<u8>, Vec<u8>)>()
+        .for_each(|(bytes, cuts)| prop_split_invariant(bytes, cuts));
+}
+
+// L4 (cargo kani): every input up to the bound.
+#[cfg(kani)]
+#[kani::proof]
+#[kani::unwind(9)]
+fn split_invariant_bounded() {
+    let bytes: [u8; 5] = kani::any();
+    let cut: u8 = kani::any();
+    prop_split_invariant(&bytes, &[cut]);
+}
+```
+
+Rules:
+
+* `prop_*` functions assert with messages; they never return `bool`.
+* L1 harnesses use `bolero::check!()`; the name of the `#[test]` is the
+  harness name for `mise run fuzz <crate> <harness>`.
+* L4 harnesses are explicit `#[kani::proof]` functions with fixed-size inputs
+  and an `unwind` bound; keep each under a minute. Unicode tables are out of
+  scope for Kani (use ASCII domains or stub the table lookups).
+* Exhaustive small-domain tests (every 1–2 byte input, every cursor × op) are
+  plain `#[test]`s in `verify.rs` too; under Miri they sample (`cfg!(miri)`).
+* A fuzz crash or a failing DST seed becomes a named `#[test]` replaying that
+  exact input (bolero also replays its corpus under `src/__fuzz__/`).
+
+## 2. Invariant checkers for simulation
+
+State machines expose `fn check(&self)` (or `debug_check`) that asserts every
+structural invariant (cursor on a grapheme boundary, tokens disjoint, menu
+selection in range, …). The simulator calls it after every step; unit tests
+call it after every operation. It is compiled in all builds but only called
+from tests/sim, so it costs nothing in the release binary.
+
+## 3. Pure-crate guard rails
+
+`clippy.toml` (root) denies clocks, threads, filesystem, environment, process,
+stdio, sockets and `HashMap`/`HashSet` in the pure crates. OS-shell crates
+(`rt`, `qos`, `net`, `term`, `sim`) have their own `clippy.toml`. If a pure
+crate needs one of these, it takes it as an argument instead.
+
+## 4. Unsafe
+
+* Only OS-shell crates contain `unsafe`. Pure crates add `#![forbid(unsafe_code)]`.
+* One unsafe operation per block, each with a `// SAFETY:` comment stating the
+  invariant and where it is established.
+* Unsafe that does not cross FFI (queues, task cells, slabs) is covered by
+  Miri and by loom/shuttle models (`cfg(loom)`).

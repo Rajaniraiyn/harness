@@ -1,4 +1,5 @@
-//! Per-thread `QoS` class state.
+//! Per-thread class state: what this crate last applied, and whether an
+//! OS call is needed for the next request.
 
 use std::cell::Cell;
 use std::io;
@@ -23,7 +24,7 @@ enum State {
 
 impl State {
     /// The class as [`current`] reports it.
-    fn known(self) -> Option<Qos> {
+    const fn known(self) -> Option<Qos> {
         match self {
             Self::Applied(q) => Some(q),
             Self::Inherited | Self::Dirty => None,
@@ -51,8 +52,8 @@ pub fn set_current(qos: Qos) -> io::Result<()> {
     res
 }
 
-/// The state after asking for `qos` in `state`, applying it through `apply`
-/// (the backend, given the last class it applied) only when needed.
+/// The state after asking for `qos` in `state`, calling `apply` (the
+/// backend, given the last class it applied) only when needed.
 fn transition(
     state: State,
     qos: Qos,
@@ -68,9 +69,9 @@ fn transition(
     }
 }
 
-/// Last class successfully applied by this crate on the calling thread, or
-/// `None` if never set here (inherited from the OS / creator) or the last
-/// attempt failed.
+/// Last class this crate applied successfully on the calling thread, or
+/// `None` if never set here (inherited from the OS or the creator) or the
+/// last attempt failed.
 #[inline]
 pub fn current() -> Option<Qos> {
     STATE.get().known()
@@ -91,12 +92,12 @@ pub fn scoped(qos: Qos) -> QosGuard {
 
 /// Restores the previous class on drop. `!Send`: the class is per-thread.
 ///
-/// Restoring is best-effort on drop: an unprivileged Linux thread may lower
+/// Restoring on drop is best-effort: an unprivileged Linux thread may lower
 /// its class and then be refused raising it back. Use
 /// [`restore`](QosGuard::restore) to see that failure, and a dedicated
 /// thread for work whose class cannot be undone.
 #[derive(Debug)]
-#[must_use = "if unused, the QoS class is immediately restored"]
+#[must_use = "if unused, the class is restored immediately"]
 pub struct QosGuard {
     previous: State,
     _not_send: PhantomData<Rc<()>>,
@@ -114,7 +115,7 @@ impl QosGuard {
     }
 }
 
-/// Back to `previous`: nothing to do when nothing changed since.
+/// Back to `previous`; nothing to do when nothing changed since.
 fn restore(previous: State) -> io::Result<()> {
     if STATE.get() == previous {
         return Ok(());
@@ -124,32 +125,32 @@ fn restore(previous: State) -> io::Result<()> {
 
 impl Drop for QosGuard {
     fn drop(&mut self) {
-        // Drop can't report errors; a failure leaves the state dirty.
+        // Drop cannot report errors; a failure leaves the state dirty.
         let _ = restore(self.previous);
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Cell, Qos, State, current, io, scoped, set_current, transition};
 
     #[test]
     fn starts_unknown_and_tracks() {
         std::thread::spawn(|| {
             assert_eq!(current(), None, "new threads start unknown");
-            // Default on an inherited thread is skipped and stays unknown.
             set_current(Qos::Default).unwrap();
-            assert_eq!(current(), None, "Default on unknown is a no-op");
+            assert_eq!(current(), None, "Default on an inherited thread is a no-op");
             // Lowering is permitted unprivileged on every backend.
             set_current(Qos::Utility).unwrap();
             assert_eq!(current(), Some(Qos::Utility), "tracks the applied class");
             set_current(Qos::Utility).unwrap();
+            assert_eq!(current(), Some(Qos::Utility), "same class again");
         })
         .join()
         .unwrap();
     }
 
-    /// Which requests reach the backend, and what a failure leaves.
+    /// Which requests reach the backend, and what a failure leaves behind.
     #[test]
     fn a_failed_change_is_repaired_by_the_next_request() {
         let calls = Cell::new(0);
@@ -165,20 +166,52 @@ mod tests {
             "inherited Default: no call"
         );
         let (s, _) = transition(State::Applied(Qos::Utility), Qos::Utility, ok);
-        assert_eq!(s, State::Applied(Qos::Utility));
+        assert_eq!(s, State::Applied(Qos::Utility), "same class kept");
         assert_eq!(calls.get(), 0, "same class: no call");
 
         let (s, r) = transition(State::Applied(Qos::Utility), Qos::Default, fail);
         assert!(r.is_err() && s == State::Dirty, "a failure leaves it dirty");
-        assert_eq!(s.known(), None, "reported unknown");
-        // Default after a failure runs: the failed change may have half-applied.
+        assert_eq!(s.known(), None, "dirty is reported unknown");
         let mut prev = Some(Qos::Background);
         let (s, r) = transition(s, Qos::Default, |p, _| {
             prev = p;
             Ok(())
         });
         assert!(r.is_ok() && s == State::Applied(Qos::Default), "repaired");
-        assert_eq!(prev, None, "the backend undoes modal state it cannot know");
+        assert_eq!(prev, None, "the backend is told the class is unknown");
+    }
+
+    /// Every (state, request) pair: the backend runs exactly when needed.
+    #[test]
+    fn transition_table_exhaustive() {
+        let states = [State::Inherited, State::Dirty]
+            .into_iter()
+            .chain(Qos::ALL.map(State::Applied));
+        for s in states {
+            for q in Qos::ALL {
+                for fails in [false, true] {
+                    let mut called = false;
+                    let (next, r) = transition(s, q, |_, _| {
+                        called = true;
+                        if fails {
+                            Err(io::Error::other("no"))
+                        } else {
+                            Ok(())
+                        }
+                    });
+                    let skip =
+                        s == State::Applied(q) || (s == State::Inherited && q == Qos::Default);
+                    assert_eq!(called, !skip, "{s:?} -> {q:?}: backend called iff needed");
+                    if skip {
+                        assert_eq!(next, s, "skipped request keeps state");
+                    } else if fails {
+                        assert!(r.is_err() && next == State::Dirty, "failure -> Dirty");
+                    } else {
+                        assert!(r.is_ok() && next == State::Applied(q), "success -> Applied");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -188,16 +221,23 @@ mod tests {
                 let _g = scoped(Qos::Background);
                 assert_eq!(current(), Some(Qos::Background), "guard applies");
             }
-            // Unknown → Default on restore (may fail unprivileged on Linux).
+            // Inherited -> Default on restore (may fail unprivileged on Linux).
             assert!(
                 matches!(current(), Some(Qos::Default) | None),
                 "restored to {:?}",
                 current()
             );
-            // A guard that changed nothing restores nothing.
+        })
+        .join()
+        .unwrap();
+        std::thread::spawn(|| {
             set_current(Qos::Utility).unwrap();
             scoped(Qos::Utility).restore().unwrap();
-            assert_eq!(current(), Some(Qos::Utility), "kept");
+            assert_eq!(
+                current(),
+                Some(Qos::Utility),
+                "a guard that changed nothing keeps"
+            );
         })
         .join()
         .unwrap();
@@ -219,8 +259,7 @@ mod tests {
                 set_current(q).unwrap();
                 assert_eq!(current(), Some(q), "applied {q:?}");
             }
-            let g = scoped(Qos::Background);
-            g.restore().expect("back to Default");
+            scoped(Qos::Background).restore().expect("back to Default");
             assert_eq!(current(), Some(Qos::Default), "restored");
         })
         .join()

@@ -1,5 +1,5 @@
 //! Windows: Thread Pool scheduler and timers, `ProcessSocketNotifications`
-//! socket readiness.
+//! socket readiness, Thread Pool waits for other kernel objects.
 
 mod reactor;
 mod slab;
@@ -12,5 +12,5 @@ pub(crate) use timer::OsTimer;
 pub(crate) use tpool::OsScheduler;
 pub use wait::HandleWait;
 
-#[cfg(test)]
+#[cfg(all(test, not(loom)))]
 mod tests;

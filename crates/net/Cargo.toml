@@ -1,9 +1,11 @@
 [package]
 name = "net"
+description = "HTTP, SSE and WebSocket client on the OS network stack, plus a simulated transport."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "OS-native HTTP/WebSocket client"
+license.workspace = true
+publish.workspace = true
 
 [lints]
 workspace = true
@@ -11,75 +13,66 @@ workspace = true
 [package.metadata.kani]
 flags = "--output-format=terse"
 
-[features]
-default = []
-# Windows: selects the stack. With it, net's own HTTP/1.1, HTTP/2, WebSocket
-# and HTTP/3 (own QUIC) over Winsock + SChannel on rt's reactor, with proxies
-# and Negotiate / NTLM (WinHTTP only resolves system proxies); without it,
-# WinHTTP for everything.
-winsock-transport = ["dep:miniz_oxide"]
-
 [dependencies]
 atomic-waker = { workspace = true }
 bytes = { workspace = true }
-futures-core = { workspace = true }
+# `Stream` only (no executor, no combinators): the interop trait for bodies and frames.
+futures-core = { version = "0.3", default-features = false, features = ["std"] }
 http = { workspace = true }
 memchr = { workspace = true }
 qos = { workspace = true }
 rt = { workspace = true }
 
+# Linux: libcurl is loaded at run time (no link-time dependency, no headers).
+[target.'cfg(all(target_os = "linux", not(target_os = "android")))'.dependencies]
+libloading = { workspace = true }
+
+# Apple: NSURLSession. macOS maps Foundation lazily (libloading) on the first session.
 [target.'cfg(target_vendor = "apple")'.dependencies]
 block2 = { workspace = true }
 objc2 = { workspace = true }
 objc2-foundation = { workspace = true, features = [
     "alloc",
+    "block2",
     "NSArray",
     "NSData",
-    "NSDate", # NSTimeInterval / session+request timeouts
+    "NSDate",
     "NSDictionary",
+    "NSEnumerator",
     "NSError",
     "NSObject",
+    "NSObjCRuntime",
     "NSOperation",
     "NSRange",
     "NSString",
     "NSURL",
     "NSURLAuthenticationChallenge",
-    "NSURLCache", # setURLCache(None)
+    "NSURLCache",
     "NSURLCredential",
     "NSURLProtectionSpace",
     "NSURLRequest",
     "NSURLResponse",
     "NSURLSession",
     "NSValue",
-    "NSObjCRuntime",
-    "block2",
 ] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-dlopen2 = { workspace = true }
+libloading = { workspace = true }
 
+# Windows: WinHTTP (async callbacks) + iphlpapi / powrprof notifications.
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Networking_WinHttp",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
     "Win32_Networking_WinSock",
-    "Win32_Security",
-    "Win32_Security_Authentication_Identity",
-    "Win32_Security_Credentials",
-    "Win32_Security_Cryptography",
-    "Win32_System_IO",
     "Win32_System_LibraryLoader",
+    "Win32_System_Power",
+    "Win32_UI_WindowsAndMessaging",
 ] }
-miniz_oxide = { workspace = true, optional = true }
-
-[target.'cfg(all(target_os = "linux", not(target_os = "android")))'.dependencies]
-dlopen2 = { workspace = true }
-
-[target.'cfg(target_os = "android")'.dependencies]
-jni = { workspace = true }
-libloading = { workspace = true } # JNI_GetCreatedJavaVMs (API 31+)
 
 [dev-dependencies]
-futures-util = { workspace = true, features = ["std"] }
-serde = { workspace = true, features = ["std", "derive"] }
-serde_json = { workspace = true, features = ["std"] }
+bolero = { workspace = true }
+# DST: the client on virtual time (`rt::sim`).
+rt = { workspace = true, features = ["sim"] }

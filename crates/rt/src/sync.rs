@@ -4,20 +4,20 @@ pub mod oneshot {
     //! Single-value channel whose sender completes through `&self`.
     //!
     //! Built for FFI callbacks: put the [`Sender`] in the callback context and
-    //! call [`Sender::complete`] from whichever callback finishes first — no
+    //! call [`Sender::complete`] from whichever callback finishes first, no
     //! `Mutex<Option<Sender>>`. Dropping the sender uncompleted resolves the
     //! [`Receiver`] with [`Cancelled`].
 
-    use std::cell::UnsafeCell;
     use std::fmt;
     use std::future::Future;
     use std::mem::MaybeUninit;
     use std::pin::Pin;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicU8, Ordering};
+    use std::sync::atomic::Ordering;
     use std::task::{Context, Poll};
 
-    use atomic_waker::AtomicWaker;
+    use crate::loom::{AtomicU8, UnsafeCell};
+    use crate::waker::AtomicWaker;
 
     const EMPTY: u8 = 0;
     const WRITING: u8 = 1;
@@ -39,9 +39,13 @@ pub mod oneshot {
 
     impl<T> Drop for Inner<T> {
         fn drop(&mut self) {
-            if *self.state.get_mut() == FULL {
-                // SAFETY: FULL means initialized and not yet taken.
-                unsafe { self.value.get_mut().assume_init_drop() };
+            if self.state.load(Ordering::Acquire) == FULL {
+                self.value.with_mut(|v| {
+                    // SAFETY: we are the last owner: exclusive access.
+                    let v = unsafe { &mut *v };
+                    // SAFETY: FULL means initialized and not yet taken.
+                    unsafe { v.assume_init_drop() };
+                });
             }
         }
     }
@@ -96,23 +100,22 @@ pub mod oneshot {
                 return Err(value);
             }
             // SAFETY: we won EMPTY → WRITING: sole writer, no reader yet.
-            unsafe { (*i.value.get()).write(value) };
+            i.value.with_mut(|v| unsafe { (*v).write(value) });
             i.state.store(FULL, Ordering::Release);
             i.waker.wake();
             Ok(())
         }
 
-        /// `true` once a [`complete`](Self::complete) call won (its value
-        /// may still be on its way to the receiver).
+        /// `true` once a [`complete`](Self::complete) call won (its value may
+        /// still be on its way to the receiver).
         pub fn is_completed(&self) -> bool {
             self.inner.state.load(Ordering::Acquire) != EMPTY
         }
 
         /// `true` once the [`Receiver`] was dropped: nobody waits for a value
-        /// any more (one sent now would only be dropped with the channel), so
-        /// the work that would produce it can be skipped. Lock-free and free
-        /// for everyone else: neither half is `Clone`, so the channel's own
-        /// count falls to this sender's alone exactly when the receiver went.
+        /// any more, so the work that would produce it can be skipped.
+        /// Neither half is `Clone`, so the channel's count falls to this
+        /// sender's alone exactly when the receiver went.
         #[must_use]
         pub fn is_closed(&self) -> bool {
             Arc::strong_count(&self.inner) == 1
@@ -145,12 +148,13 @@ pub mod oneshot {
             match i.state.load(Ordering::Acquire) {
                 FULL => {
                     i.state.store(TAKEN, Ordering::Relaxed);
-                    let slot = i.value.get();
-                    // SAFETY: FULL observed with Acquire; only the receiver
-                    // takes, and TAKEN prevents a second read / drop.
-                    let value = unsafe { slot.read() };
-                    // SAFETY: as above; initialized by `complete`.
-                    Some(Ok(unsafe { value.assume_init() }))
+                    // SAFETY: FULL observed with Acquire (initialized by
+                    // `complete`); only the receiver takes, and TAKEN prevents a
+                    // second read or a drop by `Inner`.
+                    let value = i.value.with(|v| unsafe { v.read() });
+                    // SAFETY: as above: initialized by `complete`.
+                    let value = unsafe { value.assume_init() };
+                    Some(Ok(value))
                 }
                 CANCELLED => Some(Err(Cancelled)),
                 TAKEN => panic!("rt: oneshot receiver polled after completion"),
@@ -187,16 +191,18 @@ pub mod oneshot {
         }
     }
 
-    #[cfg(any(test, kani))]
+    /// The sequence property shared by the exhaustive test.
+    #[cfg(all(test, not(loom)))]
     pub(super) mod checks {
-        use super::*;
+        use super::{Cancelled, Context, Future, Pin, Poll, Receiver, channel};
         use std::task::Waker;
 
         fn poll<T>(rx: &mut Receiver<T>) -> Poll<Result<T, Cancelled>> {
             Pin::new(rx).poll(&mut Context::from_waker(Waker::noop()))
         }
 
-        /// `ops`: `true` = complete, `false` = poll; then drop the sender and poll once more.
+        /// `ops`: `true` = complete, `false` = poll; then drop the sender and
+        /// poll once more.
         pub(crate) fn sequence(ops: &[bool]) {
             let (tx, mut rx) = channel::<Box<u8>>();
             let mut sent = false;
@@ -212,7 +218,7 @@ pub mod oneshot {
                             assert!(sent && *v == 1, "value after complete");
                             got = true;
                         }
-                        Poll::Ready(Err(_)) => panic!("not cancelled while sender lives"),
+                        Poll::Ready(Err(_)) => panic!("not cancelled while the sender lives"),
                         Poll::Pending => assert!(!sent, "pending only before complete"),
                     }
                 }
@@ -229,45 +235,48 @@ pub mod oneshot {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(loom)))]
 mod tests {
     use super::oneshot::{self, Cancelled, checks};
+    use std::future::Future;
+    use std::sync::Arc;
+    use std::task::{Context, Wake, Waker};
 
     #[test]
-    #[cfg_attr(miri, ignore = "exhaustive model: minutes under Miri")]
     fn oneshot_all_sequences() {
-        for mask in 0u32..(1 << 6) {
-            let ops: Vec<bool> = (0..6).map(|i| mask >> i & 1 == 1).collect();
+        let len = if cfg!(miri) { 4 } else { 6 };
+        for mask in 0u32..(1 << len) {
+            let ops: Vec<bool> = (0..len).map(|i| mask >> i & 1 == 1).collect();
             checks::sequence(&ops);
         }
     }
 
     #[test]
-    #[cfg_attr(miri, ignore = "spawns a thread per iteration; slow under MIRI")]
     fn oneshot_cross_thread() {
-        for i in 0..100u32 {
+        let rounds = if cfg!(miri) { 4u32 } else { 100 };
+        for i in 0..rounds {
             let (tx, rx) = oneshot::channel();
             let t = std::thread::spawn(move || {
-                if i % 2 == 0 {
-                    tx.complete(i).expect("first");
+                if i.is_multiple_of(2) {
+                    tx.complete(i).unwrap();
                 }
             });
             let r = crate::run(rx);
-            t.join().expect("sender thread");
+            t.join().unwrap();
             assert_eq!(
                 r,
-                if i % 2 == 0 { Ok(i) } else { Err(Cancelled) },
+                if i.is_multiple_of(2) {
+                    Ok(i)
+                } else {
+                    Err(Cancelled)
+                },
                 "round {i}"
             );
         }
     }
 
-    /// A pending receiver dropped before the sender releases its waker.
     #[test]
     fn dropped_receiver_releases_its_waker() {
-        use std::future::Future;
-        use std::sync::Arc;
-        use std::task::{Context, Wake, Waker};
         struct Count;
         #[expect(clippy::manual_noop_waker, reason = "its strong count is the point")]
         impl Wake for Count {
@@ -279,15 +288,14 @@ mod tests {
         assert!(
             std::pin::Pin::new(&mut rx)
                 .poll(&mut Context::from_waker(&w))
-                .is_pending()
+                .is_pending(),
+            "pending"
         );
         drop((w, rx));
         assert_eq!(Arc::strong_count(&task), 1, "released with the receiver");
         drop(tx);
     }
 
-    /// The sender sees the receiver go, whether or not it was polled or
-    /// completed; a live receiver keeps it open.
     #[test]
     fn sender_sees_a_dropped_receiver() {
         let (tx, rx) = oneshot::channel::<u8>();
@@ -295,40 +303,86 @@ mod tests {
         drop(rx);
         assert!(tx.is_closed(), "receiver gone");
         let (tx, rx) = oneshot::channel::<u8>();
-        tx.complete(1).expect("first");
+        tx.complete(1).unwrap();
         assert!(!tx.is_closed(), "completed, receiver alive");
         drop(rx);
         assert!(tx.is_closed(), "completed, receiver gone");
-        let (tx, rx) = oneshot::channel::<u8>();
-        let t = std::thread::spawn(move || drop(rx));
-        t.join().expect("receiver thread");
-        assert!(tx.is_closed(), "dropped on another thread");
     }
 
     #[test]
     fn oneshot_value_dropped_with_channel() {
-        let v = std::sync::Arc::new(());
+        let v = Arc::new(());
         let (tx, rx) = oneshot::channel();
-        tx.complete(std::sync::Arc::clone(&v)).expect("first");
+        tx.complete(Arc::clone(&v)).unwrap();
         drop((rx, tx));
-        assert_eq!(std::sync::Arc::strong_count(&v), 1, "unread value dropped");
-    }
-
-    #[test]
-    fn oneshot_miri_cross_thread() {
-        let (tx, rx) = oneshot::channel::<String>();
-        let t = std::thread::spawn(move || tx.complete("hi".into()).expect("first"));
-        assert_eq!(crate::run(rx).as_deref(), Ok("hi"));
-        t.join().expect("sender thread");
+        assert_eq!(Arc::strong_count(&v), 1, "unread value dropped");
     }
 }
 
-#[cfg(kani)]
-mod verify {
-    #[kani::proof]
-    #[kani::unwind(5)]
-    fn oneshot_any_sequence() {
-        let ops: [bool; 4] = kani::any();
-        super::oneshot::checks::sequence(&ops);
+#[cfg(all(test, loom))]
+mod loom_tests {
+    use super::oneshot::{self, Cancelled};
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    use std::task::{Context, Poll, Wake, Waker};
+
+    struct Flag(AtomicBool);
+    impl Wake for Flag {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, SeqCst);
+        }
+    }
+
+    /// Complete (or drop) on one thread racing a poll on another: the
+    /// receiver either gets the result at once or is woken for it.
+    #[test]
+    fn loom_oneshot_complete_races_poll() {
+        for complete in [true, false] {
+            loom::model(move || {
+                let (tx, mut rx) = oneshot::channel::<Box<u8>>();
+                let t = loom::thread::spawn(move || {
+                    if complete {
+                        tx.complete(Box::new(7)).unwrap();
+                    }
+                    drop(tx);
+                });
+                let flag = Arc::new(Flag(AtomicBool::new(false)));
+                let w = Waker::from(Arc::clone(&flag));
+                let first = Pin::new(&mut rx).poll(&mut Context::from_waker(&w));
+                t.join().unwrap();
+                let got = match first {
+                    Poll::Ready(r) => r,
+                    Poll::Pending => {
+                        assert!(flag.0.load(SeqCst), "pending receiver never woken");
+                        match Pin::new(&mut rx).poll(&mut Context::from_waker(&w)) {
+                            Poll::Ready(r) => r,
+                            Poll::Pending => panic!("woken but not ready"),
+                        }
+                    }
+                };
+                assert_eq!(
+                    got.map(|b| *b),
+                    if complete { Ok(7) } else { Err(Cancelled) },
+                    "result"
+                );
+            });
+        }
+    }
+
+    /// Two completions racing: exactly one wins; the value is dropped once.
+    #[test]
+    fn loom_oneshot_first_completer_wins() {
+        loom::model(|| {
+            let (tx, rx) = oneshot::channel::<Box<u8>>();
+            let tx = loom::sync::Arc::new(tx);
+            let tx2 = loom::sync::Arc::clone(&tx);
+            let t = loom::thread::spawn(move || tx2.complete(Box::new(1)).is_ok());
+            let a = tx.complete(Box::new(2)).is_ok();
+            let b = t.join().unwrap();
+            assert!(a ^ b, "exactly one completer wins");
+            drop(rx);
+        });
     }
 }

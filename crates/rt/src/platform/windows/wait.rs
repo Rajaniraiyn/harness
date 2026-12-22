@@ -17,16 +17,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 
-use atomic_waker::AtomicWaker;
 use windows_sys::Win32::System::Threading::{
     CloseThreadpoolWait, CreateThreadpoolWait, DisassociateCurrentThreadFromCallback,
     PTP_CALLBACK_INSTANCE, PTP_WAIT, SetThreadpoolWait, WaitForThreadpoolWaitCallbacks,
 };
 
 use crate::task::contain;
+use crate::waker::AtomicWaker;
 
 /// State the Thread Pool callback shares with the waiter.
-#[derive(Default)]
 struct Shared {
     /// The object was seen signaled since the last [`HandleWait::poll_signaled`].
     fired: AtomicBool,
@@ -67,9 +66,18 @@ impl HandleWait {
     /// (standard handles, or ones never closed).
     ///
     /// # Errors
-    /// The Thread Pool could not create a wait object.
+    /// The Thread Pool could not create a wait object, or this runs inside a
+    /// simulation ([`std::io::ErrorKind::Unsupported`]: simulated worlds use channels).
     pub fn new(handle: BorrowedHandle<'static>) -> std::io::Result<Self> {
-        let shared = Arc::new(Shared::default());
+        #[cfg(feature = "sim")]
+        if crate::sim::current().is_some() {
+            return Err(std::io::ErrorKind::Unsupported.into());
+        }
+        let shared = Arc::new(Shared {
+            fired: AtomicBool::new(false),
+            armed: AtomicBool::new(false),
+            waker: AtomicWaker::new(),
+        });
         let ctx = Arc::into_raw(Arc::clone(&shared))
             .cast_mut()
             .cast::<c_void>();
@@ -157,7 +165,7 @@ unsafe extern "system" fn on_signaled(
     });
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(loom)))]
 mod tests {
     use std::os::windows::io::{AsHandle, FromRawHandle, OwnedHandle};
     use std::time::Duration;

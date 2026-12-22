@@ -13,7 +13,7 @@
 //! generation would wrap is retired, never reused, so a token cannot come back to life however long a stale
 //! one waits.
 
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
 /// Slots in the first chunk; chunk `k` has `FIRST << k`.
 const FIRST: usize = 64;
@@ -66,13 +66,13 @@ impl<T: Clone> Slab<T> {
     fn slot(&self, index: usize) -> Option<MutexGuard<'_, Slot<T>>> {
         let (k, offset) = locate(index);
         let slot = self.chunks.get(k)?.get()?.get(offset)?;
-        Some(slot.lock().expect("rt: slab slot poisoned"))
+        Some(slot.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
     /// Store `value`; its token, or `None` with every slot in use.
     pub(super) fn insert(&self, value: T) -> Option<u64> {
         let index = {
-            let mut free = self.free.lock().expect("rt: slab free list poisoned");
+            let mut free = self.free.lock().unwrap_or_else(PoisonError::into_inner);
             match free.0.pop() {
                 Some(i) => i as usize,
                 None if free.1 < SLOTS => {
@@ -126,14 +126,14 @@ impl<T: Clone> Slab<T> {
         };
         self.free
             .lock()
-            .expect("rt: slab free list poisoned")
+            .unwrap_or_else(PoisonError::into_inner)
             .0
             .push(index as u32);
         Some(value)
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(loom)))]
 mod tests {
     use super::*;
 

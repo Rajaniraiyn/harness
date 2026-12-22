@@ -1,7 +1,7 @@
 /target
-mise.local.toml
-.mise.local.toml
-.elan/
-.kani/
-spec/.lake/
-spec/lake-manifest.json
+/.kani
+**/*.profraw
+/tests/regressions/**/crash-*
+/.claude/scheduled_tasks.lock
+__pycache__/
+**/__fuzz__/

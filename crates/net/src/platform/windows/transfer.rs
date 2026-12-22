@@ -1,67 +1,33 @@
-//! One async `WinHTTP` request: send → headers → body reads, with pause/resume
-//! and cancellation wired to [`BodyControl`].
+//! One async `WinHTTP` request: send → headers → body reads, with pause /
+//! resume and cancellation wired to [`BodyControl`].
 //!
-//! Ownership: the request handle's context value is one lent `Arc<Transfer>`,
-//! reclaimed only in `WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING`. Everything the
-//! OS may still touch (request body, read buffer) lives in the context, so it
+//! Ownership: the request handle's context value is one lent
+//! `Arc<Transfer>`, reclaimed only in `HANDLE_CLOSING`. Everything the OS may
+//! still touch (request body, read buffer) lives in the context, so it
 //! outlives every in-flight operation. The body control holds only a `Weak`.
 //!
-//! Reads ([`crate::util::read_len`]): `WinHttpQueryDataAvailable` completes
-//! once bytes have arrived, then `WinHttpReadData` takes exactly those,
-//! bounded by the consumer's backpressure room. A flushed event / line /
-//! chunk is delivered at once, whatever the content type, and a quiet stream
-//! holds no read buffer (the buffer is allocated to the arrived size and
-//! handed over whole). One exception: bytes a declared `Content-Length` still
-//! owes are read directly, up to [`BULK_READ`] ([`BULK_READ_TLS`]) at a time,
-//! with no query, so a body costs one call per chunk instead of two (4 MB
-//! bodies used ~2.7x the CPU of a synchronous client before). Being owed
-//! does not make a read return promptly: a read that waits to fill its
-//! buffer still waits on a server that pauses mid-body. Where `WinHttpReadDataEx`
-//! exists ([`ffi::reads_partial`]) a read completes with what has arrived, so
-//! every owed byte goes direct: a small response costs one call less
-//! (measured: sequential requests -8% cycles, +9% req/s; TLS 4 MB +64%
-//! throughput), and a body that trickles or stalls still delivers each piece
-//! (and keeps pushing the idle deadline back). `WinHttpReadData` waits to
-//! fill its buffer instead, so before Server 2022 only reads of more than
-//! [`QUERY_RELEASE`] owed bytes go direct.
-//!
-//! Plaintext bulk is bounded by `WinHTTP` itself: it releases ~8 KiB per
-//! query (its own receive buffer), and a filling read asking for more than
-//! arrived waits (measured: NDJSON lines then lag 250-440 ms), so undeclared
-//! bodies keep the query. In a bulk burst both calls complete
-//! inline; appending those reads to one buffer handed over per burst was
-//! measured too (13x fewer chunks, plaintext +4%, TLS -7%, SSE -10%) and is
-//! not done.
+//! Reads: `WinHttpQueryDataAvailable` completes once bytes have arrived,
+//! then `WinHttpReadData` takes exactly those, bounded by the consumer's
+//! room ([`crate::util::read_len`]), so a flushed event / line / chunk is
+//! delivered at once and a quiet stream holds no read buffer. Bytes a
+//! declared `Content-Length` still owes are read directly
+//! ([`logic::direct_read`]), one call per chunk instead of two.
 //!
 //! Deadlines: the transfer owns both phases with one `rt` timer
 //! ([`Deadline`]), because `WinHTTP`'s own timers do not hold:
-//! - Connect (resolve, proxy, TCP, TLS, a free connection: everything before
-//!   the request head is written). `WinHTTP` can accept a request that met a
-//!   kept-alive connection the server was closing and then never report on
-//!   it (measured: about 1 in 4,000 sends landing on the server's close, no
-//!   notification of any kind for 90 s, whatever `WinHTTP`'s own timeouts;
-//!   reproduced without this crate). Armed when `WinHttpSendRequest` returns
-//!   unless the head is already written (a reused connection writes inline,
-//!   so no timer). Expiry fails with `Timeout { Connect }`: `WinHTTP`'s
-//!   silence does not prove the request never reached the server, so it is
-//!   not resent ([`policy::resend`] is about observed closes).
-//! - Idle. `WinHTTP` checks its receive timeouts on a coarse internal tick
-//!   (measured on loopback: any timeout up to 4 s fires after 4 s, 5 s after
-//!   8 s). Armed when the request head is written (`REQUEST_SENT`), pushed
-//!   back by each issued read, dropped while the consumer holds the body
-//!   paused (no network wait is outstanding) and at the end. No idle
-//!   timeout, no timer from there. The request body counts as one write,
-//!   as with `WinHTTP`'s own timeouts (measured: a steady upload longer than
-//!   the idle timeout fails either way): `WinHTTP` reports no upload
-//!   progress (the body's `REQUEST_SENT` and `SENDREQUEST_COMPLETE` both
-//!   wait for the response).
+//! - Connect, until the request head is written (`REQUEST_SENT`). `WinHTTP`
+//!   can accept a request onto a kept-alive connection the server is closing
+//!   and never report on it; expiry fails with `Timeout { Connect }` and is
+//!   not resent (the silence does not prove the request never left).
+//! - Idle: `WinHTTP` checks its receive timeouts on a coarse ~4 s tick.
+//!   Armed at `REQUEST_SENT`, pushed back by each issued read, dropped while
+//!   the consumer holds the body paused and at the end.
 //!
 //! Reads are owned by a [`Claim`]: proof of holding [`BUSY`], minted when
 //! the pump wins it, lent to `WinHTTP` with the query / read, minted again by
 //! that operation's completion, and ended by releasing `BUSY` or by the
 //! transfer's end. Issuing a read or touching the read buffer without one
-//! does not compile, so the buffer needs no lock: the hot path per body
-//! chunk is atomics only (flow, phase, `BUSY`).
+//! does not compile, so the buffer needs no lock.
 
 use std::cell::UnsafeCell;
 use std::ffi::c_void;
@@ -71,22 +37,23 @@ use std::ptr;
 use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Wake, Waker};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
 use http::Uri;
 use windows_sys::Win32::Networking::WinHttp as wh;
 
-use super::dial::{self, Admit, Ended};
 use super::ffi::{self, Gate, Hinternet};
+use super::logic::{self, Admit, Ended, UNKNOWN};
 use super::{Opened, Session, Strip, open_request};
 use crate::error::{NetError, TimeoutPhase};
+use crate::exchange::{BodyControl, COALESCE_MAX, ChunkSender, Head, HeadInfo};
 use crate::options::ClientOptions;
-use crate::platform::Prepared;
 use crate::policy;
-use crate::reactor::{BodyControl, ChunkSender, HeadInfo};
-use crate::response::Head;
+use crate::rtx::{self, Sleep};
+use crate::transport::Prepared;
 
+/// Notifications a transfer handles.
 const FLAGS: u32 = wh::WINHTTP_CALLBACK_FLAG_SENDREQUEST_COMPLETE
     // Half of WINHTTP_CALLBACK_FLAG_SEND_REQUEST (not in windows-sys):
     // notification flags equal their status values.
@@ -104,41 +71,30 @@ const FLAGS: u32 = wh::WINHTTP_CALLBACK_FLAG_SENDREQUEST_COMPLETE
 const READING: u8 = 1;
 /// Terminal: finished, failed or cancelled.
 const DONE: u8 = 1 << 1;
-/// Consumer asked us to stop reading (level from the core).
+/// The consumer asked us to stop reading (level from the core).
 const PAUSED: u8 = 1 << 2;
-/// A query / read owns the buffer (in flight, or its completion is being
-/// handled): held by exactly one [`Claim`].
+/// A query / read owns the buffer: held by exactly one [`Claim`].
 const BUSY: u8 = 1 << 3;
 /// The request opened a connection (`CONNECTED_TO_SERVER`); without it,
 /// `WinHTTP` reused a kept-alive one.
 const FRESH: u8 = 1 << 4;
 /// The request head is written (`REQUEST_SENT`): the connect phase is over.
 const SENT: u8 = 1 << 5;
-/// The first HTTP/3 request to a cold origin ([`super::dial`]): its connection
-/// releases the requests held for it.
+/// The first HTTP/3 request to a cold origin ([`logic::Dials`]): its
+/// connection releases the requests held for it.
 const PILOT: u8 = 1 << 6;
 /// Sent to a warm origin: a fresh connection cools it.
 const WARM: u8 = 1 << 7;
 
-/// What `WinHTTP` releases per `WinHttpQueryDataAvailable` (its receive buffer).
-const QUERY_RELEASE: usize = 8 * 1024;
-/// Largest direct read of a declared body, plaintext / TLS. Measured on 4 MB
-/// bodies (vs the query-only rule): plaintext 64 KiB 1.6x the throughput at
-/// half the CPU; TLS keeps its throughput up to 32 KiB (-14% CPU) and loses
-/// a quarter at 64 KiB, where `WinHTTP` stops decrypting ahead of our reads.
-const BULK_READ: usize = 64 * 1024;
-const BULK_READ_TLS: usize = 32 * 1024;
-/// [`Transfer::left`] for a body without a declared length.
-const UNKNOWN: u64 = u64::MAX;
-
+/// One request's context (see the module docs).
 pub(super) struct Transfer {
     /// Request handle (closed once, via the gate).
     gate: Gate,
     /// Connect + session handles, dropped after the request handle is gone.
     session: (ffi::Handle, Arc<Session>),
-    /// Request body — referenced by `WinHTTP` until the send completes.
+    /// Request body: referenced by `WinHTTP` until the send completes.
     body: Option<Bytes>,
-    /// `https` request (the TLS part of [`ffi::connected`]).
+    /// An `https` request.
     secure: bool,
     /// Strip credentials on redirects that leave this origin.
     strip: Option<Strip>,
@@ -152,19 +108,19 @@ pub(super) struct Transfer {
     left: AtomicU64,
     /// A `HEAD` request: a `Content-Length` describes a body that never comes.
     head: bool,
-    /// The response head of a small declared body, held until its bytes are
-    /// read so the consumer wakes once for the whole response.
+    /// The head of a small declared body, held until its bytes are read so
+    /// the consumer wakes once for the whole response.
     held: Mutex<Option<(Head, HeadInfo)>>,
     /// Pending [`Transfer::pump`] requests (trampoline: one pumper at a time).
     pumps: AtomicUsize,
     /// The request again, until a response byte arrives ([`policy::resend`]).
     resend: Mutex<Option<Resend>>,
-    /// [`crate::Timeouts::connect`], resolved.
+    /// The effective connect timeout.
     connect: Duration,
-    /// [`crate::Timeouts::idle`].
+    /// The effective idle timeout.
     idle: Option<Duration>,
     deadline: Deadline,
-    /// Its origin's dial key ([`super::dial`]), when it tries HTTP/3.
+    /// Its origin's dial key, when it tries HTTP/3.
     dial: Option<u64>,
 }
 
@@ -176,20 +132,18 @@ struct Resend {
 }
 
 /// The current phase's deadline (connect until [`SENT`], then idle), with
-/// the phase it was armed for: an expiry is reported against that phase,
-/// whatever moved on since. The timer holds only a `Weak` to the transfer,
-/// so it never keeps one alive.
+/// the phase it was armed for: an expiry is reported against that phase.
+/// The timer holds only a `Weak` to the transfer.
 struct Deadline {
-    sleep: Mutex<Option<(rt::Sleep, u8)>>,
+    sleep: Mutex<Option<(Sleep, u8)>>,
     waker: Waker,
 }
 
 impl Deadline {
     /// A timer for `at`, registered to wake [`Transfer::on_deadline`];
     /// `None` when `at` has passed already (nothing would wake then).
-    fn register(&self, at: Instant) -> Option<rt::Sleep> {
-        let mut sleep = rt::sleep_until(at);
-        // Pending (the deadline is ahead): the poll registers it.
+    fn register(&self, at: rtx::Instant) -> Option<Sleep> {
+        let mut sleep = rtx::sleep_until(at);
         let pending = Pin::new(&mut sleep)
             .poll(&mut Context::from_waker(&self.waker))
             .is_pending();
@@ -206,6 +160,7 @@ fn expired(phase: u8) -> NetError {
     })
 }
 
+/// The deadline's waker: a `Weak`, so the timer never keeps a transfer alive.
 struct DeadlineWake(Weak<Transfer>);
 
 impl Wake for DeadlineWake {
@@ -220,23 +175,18 @@ impl Wake for DeadlineWake {
     }
 }
 
-/// [`Transfer::buf`]: no lock, because only the holder of the transfer's one
-/// [`Claim`] reaches it.
+/// [`Transfer::buf`]: no lock, because only the holder of the transfer's
+/// one [`Claim`] reaches it.
 struct ReadBuf(UnsafeCell<BytesMut>);
 
 // SAFETY: the buffer is touched only through `Claim::prepare` / `Claim::take`,
-// and at most one claim per transfer exists at a time (see `Claim`). Its
-// hand-offs are ordered: lend → completion by `WinHTTP`'s own hand-off of the
-// operation (the edge it relies on to fill the buffer), free → next claim by
-// `BUSY` (Release / Acquire).
+// and at most one claim per transfer exists at a time. Its hand-offs are
+// ordered: lend → completion by WinHTTP's own hand-off of the operation,
+// free → next claim by `BUSY` (Release / Acquire).
 unsafe impl Sync for ReadBuf {}
 
 /// Proof of holding [`BUSY`] for one transfer: the only way to issue a query
-/// or read, or to touch its buffer. Minted by [`Transfer::claim`], lent to
-/// `WinHTTP` with the operation ([`Claim::lend`]) and minted again by that
-/// operation's completion ([`Claim::resume`]); it ends by [`Claim::free`] or
-/// with the transfer ([`Claim::finish`], [`Claim::fail`]: `BUSY` then stays
-/// set for good). Every exit consumes it.
+/// or read, or to touch its buffer. Every exit consumes it.
 #[must_use]
 struct Claim<'t>(&'t Transfer);
 
@@ -282,16 +232,16 @@ impl<'t> Claim<'t> {
 
     /// The `n` bytes the completed read wrote.
     fn take(&mut self, n: usize) -> Bytes {
-        // SAFETY: as in `prepare`; `WinHTTP` is done with the buffer.
+        // SAFETY: as in `prepare`; WinHTTP is done with the buffer.
         let buf = unsafe { &mut *self.0.buf.0.get() };
         let n = n.min(buf.capacity());
         // SAFETY: WinHTTP initialised `n` bytes of the spare capacity lent
         // by `read` (the buffer was empty then).
         unsafe { buf.set_len(n) };
         let full = std::mem::take(buf);
-        // A bulk read cut short (the body's end) keeps no idle capacity;
-        // chunks under the coalescing size are copied by the core anyway.
-        if n >= crate::reactor::COALESCE_MAX && n * 2 < full.capacity() {
+        // A bulk read cut short keeps no idle capacity; chunks under the
+        // coalescing size are copied by the core anyway.
+        if n >= COALESCE_MAX && n * 2 < full.capacity() {
             Bytes::copy_from_slice(&full)
         } else {
             full.freeze()
@@ -327,9 +277,7 @@ impl<'t> Claim<'t> {
         let rc = t.gate.call(|h| {
             // SAFETY: `dst` has `len` spare bytes in the lent context's
             // buffer, untouched until this read's completion (which owns the
-            // claim) or HANDLE_CLOSING. `len` ≤ the DWORD `arrived`, or ≤
-            // the bytes the declared length still owes: the read never waits
-            // on bytes that may not come.
+            // claim) or HANDLE_CLOSING.
             unsafe { ffi::read_data(h, dst, len as u32) }
         });
         if let Some(Err(code)) = rc {
@@ -350,8 +298,6 @@ impl<'t> Claim<'t> {
                 (l != UNKNOWN).then(|| l.saturating_sub(n as u64))
             })
             .map(|l| l.saturating_sub(n as u64));
-        // Sized to what arrived, so handed over whole: the core copies a
-        // small chunk into its coalescing tip, a large one passes zero-copy.
         t.release();
         t.body_tx.push(chunk);
         if owed == Ok(0) {
@@ -384,7 +330,7 @@ fn open(
     role: u8,
 ) -> Result<(), NetError> {
     let dial = (req.h3 && session.h3)
-        .then(|| dial::origin_key(&req.uri))
+        .then(|| logic::origin_key(&req.uri))
         .flatten();
     if req
         .body
@@ -408,11 +354,11 @@ fn open(
     if dial.is_some() && req.body.is_some() {
         flags |= wh::WINHTTP_CALLBACK_STATUS_SENDING_REQUEST;
     }
-    // Callback first: a close before the context is set reports context 0 (ignored).
+    // Callback first: a close before the context is set reports context 0.
     ffi::set_callback(opened.request.raw(), callback, flags)?;
     let Opened {
-        connect,
         request,
+        connect,
         strip,
     } = opened;
 
@@ -444,8 +390,6 @@ fn open(
         },
         dial,
     });
-    #[cfg(test)]
-    super::LIVE_TRANSFERS.fetch_add(1, Ordering::SeqCst);
 
     if let Err(err) = ffi::set_context(ctx.gate.raw(), &ctx) {
         ctx.gate.close();
@@ -469,8 +413,7 @@ fn open(
             Admit::Warm => WARM,
             Admit::Free => 0,
         };
-        // Cancelled already (inside `set_control`, or since): a pilot ends
-        // the dial it just opened.
+        // Cancelled already: a pilot ends the dial it just opened.
         if ctx.flags.fetch_or(role, Ordering::AcqRel) & DONE != 0 {
             ctx.end_dial(None);
         }
@@ -511,10 +454,8 @@ impl Transfer {
     }
 
     /// Set the deadline of `phase` (`0` connect, [`SENT`] idle) `after` from
-    /// now (`None`: no timer); a stale phase is ignored. Pushing it back
-    /// is a store; the timer re-checks when its old deadline passes. Under
-    /// the slot lock, so a phase change ([`SENT`]) seen by one caller is
-    /// seen by the next.
+    /// now (`None`: no timer); a stale phase is ignored. Pushing it back is
+    /// a store; the timer re-checks when its old deadline passes.
     fn arm(&self, phase: u8, after: Option<Duration>) {
         let passed = {
             let mut slot = crate::util::lock(&self.deadline.sleep);
@@ -523,7 +464,7 @@ impl Transfer {
                 return;
             }
             // No limit, or one past what `Instant` can hold (the same).
-            let Some(at) = after.and_then(|after| Instant::now().checked_add(after)) else {
+            let Some(at) = after.and_then(|after| rtx::now().checked_add(after)) else {
                 *slot = None;
                 return;
             };
@@ -546,9 +487,8 @@ impl Transfer {
         }
     }
 
-    /// `WinHttpSendRequest` returned: the connect phase runs until the
-    /// head is written (already, for a reused connection: no timer).
-    /// `WinHttpSendRequest` (held requests: when their dial releases them).
+    /// `WinHttpSendRequest` (held requests: when their dial releases them);
+    /// the connect phase runs until the head is written.
     fn send(self: &Arc<Self>) {
         if self.flags.load(Ordering::Acquire) & DONE != 0 {
             return;
@@ -560,19 +500,15 @@ impl Transfer {
         let lent = Arc::as_ptr(self) as usize;
         let sent = self.gate.call(|h| {
             // SAFETY: valid request; `body` lives in the lent context until
-            // HANDLE_CLOSING; headers were added up front.
+            // HANDLE_CLOSING; `lent` is the context value already set.
             ffi::pending(unsafe {
                 wh::WinHttpSendRequest(h, ptr::null(), 0, body_ptr, body_len, body_len, lent)
             })
         });
         match sent {
             Some(Err(code)) => self.fail(ffi::map_error("WinHttpSendRequest", code)),
-            _ => self.arm_connect(),
+            _ => self.arm(0, Some(self.connect)),
         }
-    }
-
-    fn arm_connect(&self) {
-        self.arm(0, Some(self.connect));
     }
 
     /// (Re)start the idle deadline: a network wait begins now.
@@ -580,8 +516,8 @@ impl Transfer {
         self.arm(SENT, self.idle);
     }
 
-    /// The request head is written: idle replaces connect, and the
-    /// origin's dial (if this request reports to one) has a connection.
+    /// The request head is written: idle replaces connect, and the origin's
+    /// dial (if this request reports to one) has a connection.
     fn on_sent(&self) {
         if self.flags.fetch_or(SENT, Ordering::AcqRel) & SENT == 0 {
             self.arm_idle();
@@ -590,7 +526,6 @@ impl Transfer {
     }
 
     /// The connection is chosen: a pilot sends the requests held for it.
-    /// A transfer already over (cancelled, its dial handed on) says nothing.
     fn open_dial(&self) {
         let (Some(origin), PILOT) = (
             self.dial,
@@ -601,8 +536,7 @@ impl Transfer {
         let Some(Some(protocol)) = self.gate.call(ffi::protocol_used) else {
             return;
         };
-        // Claim the pilot's part: a racing end, or a later one, must not
-        // touch this dial again (or a newer one).
+        // Claim the pilot's part: a racing end must not touch this dial again.
         if !self.claim_pilot() {
             return;
         }
@@ -643,8 +577,8 @@ impl Transfer {
         }
     }
 
-    /// The transfer is over: a pilot whose head never went out ends its
-    /// dial (`failed` = its error); a request still held leaves the queue.
+    /// The transfer is over: a pilot whose head never went out ends its dial
+    /// (`failed` = its error); a request still held leaves the queue.
     fn end_dial(&self, failed: Option<&NetError>) {
         let Some(origin) = self.dial else { return };
         let dials = &self.session.1.dials;
@@ -655,8 +589,8 @@ impl Transfer {
             return;
         }
         let mut failed = failed.filter(|_| self.flags.load(Ordering::Acquire) & SENT == 0);
-        // Hand the origin on, iteratively: a next pilot that ended (since
-        // it was queued) passes it to the one after.
+        // Hand the origin on, iteratively: a next pilot that ended (since it
+        // was queued) passes it to the one after.
         loop {
             match dials.ended(origin, failed) {
                 Ended::None => return,
@@ -687,8 +621,8 @@ impl Transfer {
         drop(crate::util::lock(&self.deadline.sleep).take());
     }
 
-    /// The timer fired: fail if the deadline really passed (it may have
-    /// been pushed back since; then the poll re-registers it).
+    /// The timer fired: fail if the deadline really passed (it may have been
+    /// pushed back since; then the poll re-registers it).
     fn on_deadline(&self) {
         let phase = crate::util::lock(&self.deadline.sleep)
             .as_mut()
@@ -734,16 +668,7 @@ impl Transfer {
     /// `REQUEST_ERROR` for `(api, code)`.
     fn on_error(&self, api: u32, code: u32) {
         let reused = self.flags.load(Ordering::Acquire) & FRESH == 0;
-        // How a connection closed / reset before the response head shows
-        // (measured on loopback and in the soak; OPERATION_CANCELLED is
-        // WinHTTP aborting requests queued on the dying connection: our own
-        // cancel marks the transfer done first, so it never resends).
-        let lost = matches!(
-            code,
-            wh::ERROR_WINHTTP_CONNECTION_ERROR
-                | wh::ERROR_WINHTTP_INVALID_SERVER_RESPONSE
-                | wh::ERROR_WINHTTP_OPERATION_CANCELLED
-        );
+        let lost = logic::lost_before_response(code);
         // Taken in its own statement: the lock is not held through the
         // close and reopen below.
         let again = policy::resend(reused, lost)
@@ -774,7 +699,7 @@ impl Transfer {
             }
             return;
         }
-        let mut err = ffi::map_error(ffi::api_name(api as usize), code);
+        let mut err = ffi::map_error(logic::api_name(api), code);
         // A send timeout on an established connection is a stalled upload.
         if err == NetError::timeout(TimeoutPhase::Connect)
             && self
@@ -801,32 +726,31 @@ impl Transfer {
     fn on_headers(&self) {
         drop(crate::util::lock(&self.resend).take());
         let head = self.gate.call(|h| -> Result<Head, NetError> {
-            Ok(Head {
-                status: ffi::query_status(h)?,
-                headers: ffi::query_headers(h)?,
-                version: ffi::query_version(h),
-            })
+            Ok(Head::with_status(
+                ffi::query_status(h)?,
+                ffi::query_headers(h)?,
+                ffi::query_version(h),
+            ))
         });
         let head = match head {
             Some(Ok(head)) => head,
             Some(Err(err)) => return self.fail(err),
             None => return,
         };
-        let url = self
-            .redirected
-            .as_ref()
-            .and_then(|r| crate::util::lock(r).take());
-
-        // WinHTTP removes `Content-Encoding` / `Content-Length` itself when
-        // it decodes: the headers always describe the delivered bytes.
+        let info = HeadInfo {
+            url: self
+                .redirected
+                .as_ref()
+                .and_then(|r| crate::util::lock(r).take()),
+            ..HeadInfo::default()
+        };
+        // WinHTTP removes `Content-Encoding` / `Content-Length` itself when it
+        // decodes: the headers always describe the delivered bytes
+        // (`decoded` stays false).
         let declared = self.declared(&head);
         self.left.store(declared, Ordering::Relaxed);
-        let info = HeadInfo {
-            url,
-            decoded: false,
-        };
         // A small declared body arrives with its head: deliver both at once.
-        if (1..=QUERY_RELEASE as u64).contains(&declared) {
+        if logic::holds_head(declared) {
             *crate::util::lock(&self.held) = Some((head, info));
         } else {
             self.body_tx.respond_with(head, info);
@@ -835,18 +759,18 @@ impl Transfer {
         self.pump();
     }
 
-    /// Bytes the response still owes us, when that is known up front (the
-    /// same rule the body is checked against, [`crate::reactor::expected_len`]).
+    /// Bytes the response still owes, when known up front (the rule the
+    /// body is checked against, [`policy::expected_len`]).
     fn declared(&self, head: &Head) -> u64 {
         if self.head {
             return UNKNOWN;
         }
-        crate::reactor::expected_len(head.status, &head.headers).unwrap_or(UNKNOWN)
+        policy::expected_len(head.status, &head.headers).unwrap_or(UNKNOWN)
     }
 
     /// Keep one read in flight unless paused / busy / done. Trampolined: a
     /// request that arrives while another thread (or a completion delivered
-    /// inline from `WinHttpReadData`) is pumping is run by that pumper.
+    /// inline) is pumping is run by that pumper.
     fn pump(&self) {
         if self.pumps.fetch_add(1, Ordering::AcqRel) != 0 {
             return;
@@ -864,24 +788,10 @@ impl Transfer {
 
     fn issue_read(&self) {
         let Some(claim) = self.claim() else { return };
-        // Bytes owed by a declared length: ask for them directly.
-        let owed = usize::try_from(self.left.load(Ordering::Relaxed)).unwrap_or(usize::MAX);
-        let bulk = if self.secure {
-            BULK_READ_TLS
-        } else {
-            BULK_READ
-        };
-        let direct = owed.min(bulk).min(self.body_tx.room());
-        // A filling read only for more than a query would release.
-        let least = if ffi::reads_partial() {
-            0
-        } else {
-            QUERY_RELEASE
-        };
-        if owed != usize::MAX && direct > least {
-            claim.read(direct);
-        } else {
-            claim.query();
+        let owed = self.left.load(Ordering::Relaxed);
+        match logic::direct_read(owed, self.secure, self.body_tx.room(), ffi::reads_partial()) {
+            Some(len) => claim.read(len),
+            None => claim.query(),
         }
     }
 
@@ -907,8 +817,7 @@ impl Transfer {
         }
     }
 
-    /// `REDIRECT`: remember where, strip credentials
-    /// when leaving the origin.
+    /// `REDIRECT`: remember where; strip credentials when leaving the origin.
     fn on_redirect(&self, next: Option<Uri>) {
         // A response arrived: no resending from here.
         drop(crate::util::lock(&self.resend).take());
@@ -923,13 +832,7 @@ impl Transfer {
     }
 }
 
-#[cfg(test)]
-impl Drop for Transfer {
-    fn drop(&mut self) {
-        super::LIVE_TRANSFERS.fetch_sub(1, Ordering::SeqCst);
-    }
-}
-
+/// The request handle's status callback.
 unsafe extern "system" fn callback(
     _h: Hinternet,
     context: usize,
@@ -941,16 +844,25 @@ unsafe extern "system" fn callback(
         return;
     }
     if status == wh::WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING {
-        // SAFETY: the context lent in `start`; HANDLE_CLOSING is the last
-        // notification for the handle — terminal reclaim.
+        // SAFETY: the context lent in `open`; HANDLE_CLOSING is the last
+        // notification for the handle: terminal reclaim.
         let ctx = unsafe { ffi::reclaim::<Transfer>(context) };
         // Dropping the last sender may wake the consumer.
-        rt::os_callback(|| drop(ctx));
+        rtx::os_callback(|| drop(ctx));
         return;
     }
     // SAFETY: the lend is live until HANDLE_CLOSING.
     let ctx = unsafe { ffi::borrow::<Transfer>(context) };
-    let handled = rt::os_callback(|| match status {
+    let handled = rtx::os_callback(|| dispatch(&ctx, status, info, info_len));
+    if handled.is_none() {
+        // A waker (or waiter) panicked: end the transfer, contained again.
+        rtx::os_callback(|| ctx.fail(NetError::io("WinHTTP callback panicked")));
+    }
+}
+
+/// One notification for a live transfer.
+fn dispatch(ctx: &Transfer, status: u32, info: *mut c_void, info_len: u32) {
+    match status {
         // The head is written: from here we wait to receive.
         wh::WINHTTP_CALLBACK_STATUS_REQUEST_SENT => ctx.on_sent(),
         wh::WINHTTP_CALLBACK_STATUS_SENDING_REQUEST => ctx.open_dial(),
@@ -959,17 +871,18 @@ unsafe extern "system" fn callback(
         wh::WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE => ctx.on_headers(),
         wh::WINHTTP_CALLBACK_STATUS_DATA_AVAILABLE => {
             // SAFETY: DATA_AVAILABLE completes the query its claim was lent with.
-            let claim = unsafe { Claim::resume(&ctx) };
+            let claim = unsafe { Claim::resume(ctx) };
             if info.is_null() {
                 claim.fail(NetError::backend("WinHTTP", 0, "no byte count"));
             } else {
                 // SAFETY: DATA_AVAILABLE passes a DWORD byte count.
-                claim.on_available(unsafe { info.cast::<u32>().read_unaligned() } as usize);
+                let arrived = unsafe { info.cast::<u32>().read_unaligned() };
+                claim.on_available(arrived as usize);
             }
         }
         wh::WINHTTP_CALLBACK_STATUS_READ_COMPLETE => {
             // SAFETY: READ_COMPLETE completes the read its claim was lent with.
-            unsafe { Claim::resume(&ctx) }.on_read(info_len as usize);
+            unsafe { Claim::resume(ctx) }.on_read(info_len as usize);
         }
         wh::WINHTTP_CALLBACK_STATUS_REDIRECT => {
             // SAFETY: REDIRECT passes the new URL (`info_len` UTF-16 units).
@@ -987,9 +900,5 @@ unsafe extern "system" fn callback(
             }
         }
         _ => {}
-    });
-    if handled.is_none() {
-        // A waker (or waiter) panicked: end the transfer, contained again.
-        rt::os_callback(|| ctx.fail(NetError::io("WinHTTP callback panicked")));
     }
 }

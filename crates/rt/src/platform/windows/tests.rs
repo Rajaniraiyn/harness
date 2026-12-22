@@ -1,4 +1,8 @@
 //! Windows-only backend tests (private pools, precise timers).
+#![expect(
+    clippy::unwrap_used,
+    reason = "test helpers outside #[test] fns panic on failure"
+)]
 
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -27,7 +31,7 @@ fn short_sleep_is_precise() {
             assert!(elapsed >= Duration::from_millis(1), "early: {elapsed:?}");
         }
     }));
-    let alarm = crate::time::DRIVERS[Qos::Default as usize]
+    let alarm = crate::time::DRIVERS[Qos::Default.index()]
         .alarm()
         .expect("a sleep created the alarm");
     assert!(
@@ -248,7 +252,7 @@ fn registrations_dropped_mid_flight() {
             .enumerate()
             .map(|(i, p)| {
                 rt.spawn(async move {
-                    if i % 2 == 0 {
+                    if i.is_multiple_of(2) {
                         p.read_byte().await;
                     }
                 })

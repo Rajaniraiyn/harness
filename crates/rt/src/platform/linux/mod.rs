@@ -1,8 +1,7 @@
-//! Linux and Android: lazy thread pool + epoll reactor + timerfd driver.
+//! Linux and Android: lazy thread pool + epoll reactor + timerfd alarms.
 //!
-//! Android shares the Linux kernel interfaces; I/O and timers live on one
-//! process epoll thread rather than per-thread `ALooper`s (pool workers never
-//! poll a looper, so fds added there would never fire).
+//! Android shares the kernel interfaces; I/O and timers live on one process
+//! epoll thread rather than per-thread `ALooper`s.
 
 mod epoll;
 mod pool;

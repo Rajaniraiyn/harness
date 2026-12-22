@@ -1,14 +1,10 @@
-//! Rust ownership ↔ Foundation retain/release.
+//! Rust ownership ↔ Foundation retain / release, spelled out once.
 //!
-//! ## Layering
-//!
-//! - **Unsafe primitives** (this module): pointer/lifetime contracts spelled out
-//!   once, validated at the boundary.
-//! - **Safe wrappers**: request/WS/error logic stays in safe Rust and only moves
-//!   values through these APIs.
-//!
-//! Prefer [`IntoNsData`] over [`IntoNsString`] whenever the API accepts
-//! `NSData`. Keep `NoCopy` `NSString` off hot header/URL paths (`__TEXT` cost).
+//! The unsafe pointer and lifetime contracts live here; the request,
+//! delegate and WebSocket code moves values through these helpers in safe
+//! Rust: `Bytes` → `NoCopy` `NSData` / `NSString` (the deallocator block owns
+//! the buffer), `NSData` → `Bytes` (the owner holds a retained immutable
+//! copy), and pool-scoped UTF-8 views of `NSString`s.
 
 use std::ffi::c_void;
 use std::ptr::NonNull;
@@ -17,180 +13,149 @@ use block2::RcBlock;
 use bytes::Bytes;
 use objc2::AnyThread;
 use objc2::rc::{AutoreleasePool, Retained};
-use objc2_foundation::{NSData, NSString, NSURL, NSUTF8StringEncoding};
+use objc2_foundation::{NSCopying, NSData, NSString, NSURL, NSUTF8StringEncoding};
 
-/// [`Bytes`] known to be UTF-8 — the only input to `NoCopy` [`NSString`].
-#[derive(Debug)]
-pub(super) struct Utf8Bytes(Bytes);
-
-impl Utf8Bytes {
-    /// # Safety
-    /// `bytes` must be valid UTF-8 for its whole lifetime.
-    #[inline]
-    pub(super) unsafe fn from_utf8_unchecked(bytes: Bytes) -> Self {
-        Self(bytes)
+/// Owned bytes → a `NoCopy` `NSData` whose deallocator releases them.
+pub(super) fn nsdata_from_bytes(bytes: Bytes) -> Retained<NSData> {
+    let Some((ptr, len, dealloc)) = nocopy(bytes) else {
+        return NSData::new();
+    };
+    // SAFETY: `ptr` / `len` describe the immutable buffer `dealloc` owns;
+    // Foundation keeps the block (and so the buffer) alive for the
+    // `NSData`'s lifetime and never writes through `ptr`.
+    unsafe {
+        NSData::initWithBytesNoCopy_length_deallocator(NSData::alloc(), ptr, len, Some(&dealloc))
     }
 }
 
-/// Owned Rust bytes → Foundation `NoCopy` `NSData`.
-pub(super) trait IntoNsData: Sized {
-    fn into_nsdata(self) -> Retained<NSData>;
+/// UTF-8 text → a `NoCopy` `NSString` (a copying one if Foundation refuses
+/// the buffer); `None` when `text` is not UTF-8.
+pub(super) fn nsstring_from_utf8(text: Bytes) -> Option<Retained<NSString>> {
+    let keep = text.clone();
+    let s = std::str::from_utf8(&keep).ok()?;
+    let Some((ptr, len, dealloc)) = nocopy(text) else {
+        return Some(NSString::new());
+    };
+    // SAFETY: the buffer is valid UTF-8 (checked above) and immutable; the
+    // deallocator block owns it for the string's lifetime.
+    let made = unsafe {
+        NSString::initWithBytesNoCopy_length_encoding_deallocator(
+            NSString::alloc(),
+            ptr,
+            len,
+            NSUTF8StringEncoding,
+            Some(&dealloc),
+        )
+    };
+    Some(made.unwrap_or_else(|| NSString::from_str(s)))
 }
 
-impl IntoNsData for Bytes {
-    #[inline]
-    fn into_nsdata(self) -> Retained<NSData> {
-        nocopy_bytes(self, |ptr, len, dealloc| {
-            // SAFETY: buffer owned by `dealloc` for the `NSData` lifetime.
-            unsafe {
-                NSData::initWithBytesNoCopy_length_deallocator(
-                    NSData::alloc(),
-                    ptr,
-                    len,
-                    Some(dealloc),
-                )
-            }
-        })
-        .unwrap_or_else(NSData::new)
+/// A `NoCopy` deallocator block (it owns the buffer).
+type Dealloc = RcBlock<dyn Fn(NonNull<c_void>, usize)>;
+
+/// The pieces of a `NoCopy` init: `None` for an empty buffer.
+fn nocopy(bytes: Bytes) -> Option<(NonNull<c_void>, usize, Dealloc)> {
+    if bytes.is_empty() {
+        return None;
     }
+    let ptr = NonNull::new(bytes.as_ptr().cast_mut().cast::<c_void>())?;
+    let len = bytes.len();
+    // The block owns `bytes`; Foundation releases the block (and with it
+    // the buffer) when the object dies.
+    let dealloc = RcBlock::new(move |_: NonNull<c_void>, _: usize| {
+        let _owner = &bytes;
+    });
+    Some((ptr, len, dealloc))
 }
 
-/// Proven UTF-8 bytes → `NoCopy` `NSString` (WS text only).
-pub(super) trait IntoNsString: Sized {
-    fn into_nsstring(self) -> Retained<NSString>;
-}
-
-impl IntoNsString for Utf8Bytes {
-    #[inline]
-    fn into_nsstring(self) -> Retained<NSString> {
-        nocopy_bytes(self.0, |ptr, len, dealloc| {
-            // SAFETY: UTF-8 via [`Utf8Bytes`]; buffer owned by `dealloc`.
-            unsafe {
-                NSString::initWithBytesNoCopy_length_encoding_deallocator(
-                    NSString::alloc(),
-                    ptr,
-                    len,
-                    NSUTF8StringEncoding,
-                    Some(dealloc),
-                )
-            }
-            .expect("net: NSString UTF-8 NoCopy init")
-        })
-        .unwrap_or_else(NSString::new)
-    }
-}
-
-/// Pool-scoped UTF-8 view of an `NSString`.
-pub(super) trait NsUtf8 {
-    /// # Safety
-    /// `pool` must be the innermost autorelease pool; the `&str` must not
-    /// escape it (same contract as [`NSString::to_str`]).
-    unsafe fn utf8<'r, 's: 'r, 'p: 'r>(&'s self, pool: AutoreleasePool<'p>) -> &'r str;
-
-    /// One owned UTF-8 buffer: shared `NSData` when possible, else pool copy.
-    fn to_bytes(&self, pool: AutoreleasePool<'_>) -> Bytes;
-
-    /// Owned `String` using an ambient pool (avoids a nested pool).
-    fn to_owned_string_in(&self, pool: AutoreleasePool<'_>) -> String {
-        // SAFETY: caller supplies the innermost pool.
-        unsafe { self.utf8(pool) }.to_owned()
-    }
-}
-
-impl NsUtf8 for NSString {
-    #[inline]
-    unsafe fn utf8<'r, 's: 'r, 'p: 'r>(&'s self, pool: AutoreleasePool<'p>) -> &'r str {
-        // SAFETY: caller upholds the pool contract.
-        unsafe { self.to_str(pool) }
-    }
-
-    fn to_bytes(&self, pool: AutoreleasePool<'_>) -> Bytes {
-        if let Some(data) = self.dataUsingEncoding(NSUTF8StringEncoding) {
-            return bytes_from_nsdata(&data);
-        }
-        // SAFETY: `self` held for this pool; innermost pool.
-        Bytes::copy_from_slice(unsafe { self.utf8(pool) }.as_bytes())
-    }
-}
-
-/// Copying `&str` → `NSString` (cold paths: headers, methods, proxy).
-#[inline]
-pub(super) fn nsstring_from_str(s: &str) -> Retained<NSString> {
+/// `&str` → `NSString` (a copy; headers, methods, proxy fields).
+pub(super) fn nsstring(s: &str) -> Retained<NSString> {
     NSString::from_str(s)
 }
 
-/// `&str` → `NSURL` (returns `None` if Foundation rejects the string).
-#[inline]
-pub(super) fn nsurl_from_str(s: &str) -> Option<Retained<NSURL>> {
-    NSURL::URLWithString(&nsstring_from_str(s))
+/// `&str` → `NSURL` (`None`: Foundation rejects the string).
+pub(super) fn nsurl(s: &str) -> Option<Retained<NSURL>> {
+    NSURL::URLWithString(&nsstring(s))
 }
 
-/// Optional object pointer from a Foundation block argument.
+/// An owned copy of an `NSString`.
+pub(super) fn owned_string(s: &NSString, pool: AutoreleasePool<'_>) -> String {
+    // SAFETY: the view is copied before this pool (the innermost one the
+    // caller holds) drains.
+    unsafe { s.to_str(pool) }.to_owned()
+}
+
+/// A pool-scoped UTF-8 view of an `NSString`.
 ///
 /// # Safety
-/// `ptr` is null or a valid `T` for `'a`.
-#[inline]
+/// `pool` must be the innermost autorelease pool and `s` must stay alive
+/// and unmutated while the view is used (the `NSString::to_str` contract).
+pub(super) unsafe fn utf8<'r, 's: 'r, 'p: 'r>(
+    s: &'s NSString,
+    pool: AutoreleasePool<'p>,
+) -> &'r str {
+    // SAFETY: the caller upholds the contract above.
+    unsafe { s.to_str(pool) }
+}
+
+/// The UTF-8 bytes of an `NSString` as owned [`Bytes`] (shares the
+/// `NSData` Foundation produces, else one copy).
+pub(super) fn string_bytes(s: &NSString, pool: AutoreleasePool<'_>) -> Bytes {
+    if let Some(data) = s.dataUsingEncoding(NSUTF8StringEncoding) {
+        return bytes_from_nsdata(&data);
+    }
+    Bytes::copy_from_slice(owned_string(s, pool).as_bytes())
+}
+
+/// A null-or-valid object pointer from a block argument.
+///
+/// # Safety
+/// `ptr` is null or points to a valid `T` for `'a`.
 pub(super) unsafe fn opt_ref<'a, T>(ptr: *mut T) -> Option<&'a T> {
-    // SAFETY: caller contract.
+    // SAFETY: the caller's contract.
     unsafe { ptr.as_ref() }
 }
 
-/// Non-null object pointer from a Foundation block argument.
+/// A non-null object pointer from a block argument.
 ///
 /// # Safety
 /// `ptr` points to a valid `T` for `'a`.
-#[inline]
 pub(super) unsafe fn nn_ref<'a, T>(ptr: NonNull<T>) -> &'a T {
-    // SAFETY: caller contract.
+    // SAFETY: the caller's contract.
     unsafe { ptr.as_ref() }
 }
 
-/// Contiguous byte view from an `enumerateByteRanges` callback.
+/// The byte range an `enumerateByteRangesUsingBlock:` callback received.
 ///
 /// # Safety
 /// `ptr` points to at least `len` readable bytes for `'a`.
-#[inline]
-pub(super) unsafe fn bytes_from_ptr<'a>(ptr: NonNull<c_void>, len: usize) -> &'a [u8] {
-    // SAFETY: caller contract.
+pub(super) unsafe fn byte_range<'a>(ptr: NonNull<c_void>, len: usize) -> &'a [u8] {
+    // SAFETY: the caller's contract.
     unsafe { std::slice::from_raw_parts(ptr.as_ptr().cast::<u8>(), len) }
 }
 
-/// Immutable `NSData` as a [`Bytes`] owner — `Drop` releases the Objective-C object.
-struct ImmNsData(Retained<NSData>);
+/// An immutable `NSData` as a [`Bytes`] owner: dropping it releases the
+/// object.
+struct ImmutableData(Retained<NSData>);
 
-// SAFETY: built from an immutable `NSData` retain/copy; bytes are never mutated.
-unsafe impl Send for ImmNsData {}
-// SAFETY: as above (read-only).
-unsafe impl Sync for ImmNsData {}
+// SAFETY: the `NSData` is an immutable copy (never mutated by anyone) and
+// retain / release are thread-safe.
+unsafe impl Send for ImmutableData {}
+// SAFETY: as above: shared access only reads.
+unsafe impl Sync for ImmutableData {}
 
-impl AsRef<[u8]> for ImmNsData {
+impl AsRef<[u8]> for ImmutableData {
     fn as_ref(&self) -> &[u8] {
-        // SAFETY: immutable snapshot; pointer valid for owner lifetime.
+        // SAFETY: the object is immutable, so its bytes stay put for as long
+        // as `self` holds the retain.
         unsafe { self.0.as_bytes_unchecked() }
     }
 }
 
-/// Retain/copy immutable `NSData` into a Send [`Bytes`] (release on Drop).
-#[inline]
+/// An `NSData` as [`Bytes`] without copying the payload (`copy` of an
+/// immutable `NSData` is a retain; a mutable one is snapshotted).
 pub(super) fn bytes_from_nsdata(data: &NSData) -> Bytes {
-    use objc2_foundation::NSCopying;
-    Bytes::from_owner(ImmNsData(data.copy()))
-}
-
-/// Shared `NoCopy` ownership: deallocator block owns `bytes`.
-///
-/// Returns `None` for an empty buffer (callers construct an empty Foundation object).
-#[inline(never)]
-fn nocopy_bytes<R>(
-    bytes: Bytes,
-    init: impl FnOnce(NonNull<c_void>, usize, &block2::DynBlock<dyn Fn(NonNull<c_void>, usize)>) -> R,
-) -> Option<R> {
-    let ptr = NonNull::new(bytes.as_ptr().cast_mut().cast::<c_void>())?;
-    let len = bytes.len();
-    let dealloc = RcBlock::new(move |_: NonNull<c_void>, _: usize| {
-        let _owner = &bytes;
-    });
-    Some(init(ptr, len, &dealloc))
+    Bytes::from_owner(ImmutableData(data.copy()))
 }
 
 #[cfg(test)]
@@ -200,21 +165,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn nsstring_from_str_and_url() {
-        let s = nsstring_from_str("https://example.com/");
-        autoreleasepool(|pool| {
-            assert_eq!(s.to_owned_string_in(pool), "https://example.com/");
-        });
-        assert!(nsurl_from_str("https://example.com/").is_some());
+    fn strings_and_urls() {
+        let s = nsstring("https://example.com/");
+        autoreleasepool(|pool| assert_eq!(owned_string(&s, pool), "https://example.com/"));
+        assert!(nsurl("https://example.com/").is_some());
     }
 
     #[test]
-    fn utf8_bytes_to_nsstring_round_trip() {
-        // SAFETY: static ASCII is UTF-8.
-        let s =
-            unsafe { Utf8Bytes::from_utf8_unchecked(Bytes::from_static(b"hi")) }.into_nsstring();
-        autoreleasepool(|pool| {
-            assert_eq!(s.to_owned_string_in(pool), "hi");
-        });
+    fn nocopy_round_trips() {
+        let text = Bytes::from_static(b"hi");
+        let s = nsstring_from_utf8(text.clone()).unwrap();
+        assert!(nsstring_from_utf8(Bytes::from_static(b"\xff")).is_none());
+        autoreleasepool(|pool| assert_eq!(string_bytes(&s, pool), text));
+        let data = nsdata_from_bytes(Bytes::from_static(b"\x00\x01"));
+        assert_eq!(bytes_from_nsdata(&data).as_ref(), b"\x00\x01");
+        assert!(nsdata_from_bytes(Bytes::new()).is_empty());
     }
 }

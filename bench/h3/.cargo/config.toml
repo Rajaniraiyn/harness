@@ -1,4 +1,0 @@
-# reqwest's HTTP/3 client is behind `--cfg reqwest_unstable`; this side workspace is
-# the only one that needs it, so the flag never reaches the main bench.
-[build]
-rustflags = ["--cfg", "reqwest_unstable"]

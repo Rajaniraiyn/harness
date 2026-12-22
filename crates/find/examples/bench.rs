@@ -1,95 +1,122 @@
-//! Time loading a work tree's git index and a typing session of queries.
+//! Typing benchmark over a synthetic ~120k-entry index.
 //!
-//! `cargo run --release -p find --example bench -- <dir> [query]`
+//! `cargo run --release -p find --features testing --example bench [files]`
+//!
+//! Generates a deterministic tree, writes it as a v2 index, parses it, then
+//! types each query character by character (narrowing as a user would),
+//! types it again (recent cache), and reports per-keystroke times.
+#![expect(clippy::print_stdout, reason = "a benchmark reports on stdout")]
+#![expect(
+    clippy::disallowed_methods,
+    reason = "a benchmark reads the wall clock and its arguments"
+)]
 
-use std::path::PathBuf;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-#[expect(clippy::print_stdout, reason = "benchmark report")]
+const WORDS: [&str; 40] = [
+    "src", "lib", "core", "util", "net", "http", "server", "client", "config", "test", "tests",
+    "docs", "api", "model", "view", "render", "paint", "input", "main", "index", "registry",
+    "sources", "git", "cache", "store", "auth", "user", "session", "parser", "lexer", "token",
+    "ast", "types", "codegen", "runtime", "task", "queue", "timer", "io", "fs",
+];
+const EXTS: [&str; 8] = [".rs", ".md", ".toml", ".json", ".ts", ".py", ".txt", ".c"];
+
 fn main() {
-    let mut args = std::env::args().skip(1);
-    let dir = args
-        .next()
-        .map_or_else(|| PathBuf::from("."), PathBuf::from);
-    let query = args.next().unwrap_or_else(|| "srcmain".to_owned());
-    if query.is_empty() {
-        println!("the query must not be empty");
-        return;
-    }
-
-    let t = Instant::now();
-    let Some(mut files) = find::Files::open(&dir) else {
-        println!("no git index under {}", dir.display());
-        return;
+    let files: usize = std::env::args()
+        .nth(1)
+        .and_then(|a| a.parse().ok())
+        .unwrap_or(110_000);
+    let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed as usize
     };
-    println!("open: {:?} for {} candidates", t.elapsed(), files.len());
-    if query == "--check" {
-        check(&dir, &files);
-        return;
+    // A tree like a large monorepo: folders grow out of earlier folders,
+    // files land in random folders (about 1 folder per 12 files).
+    let mut dirs: Vec<String> = vec![String::new()];
+    while dirs.len() < files / 12 {
+        let parent = dirs[next() % dirs.len()].clone();
+        if parent.matches('/').count() >= 6 {
+            continue;
+        }
+        let mut d = parent;
+        d.push_str(WORDS[next() % WORDS.len()]);
+        if next() % 3 == 0 {
+            d.push('_');
+            d.push_str(WORDS[next() % WORDS.len()]);
+        }
+        d.push('/');
+        dirs.push(d);
     }
-
-    // Each prefix as if typed, a character at a time (first keystroke is a
-    // full scan, later ones narrow), then retyped from scratch (served by the
-    // recent-query cache).
-    let typed: Vec<&str> = query
-        .char_indices()
-        .map(|(i, c)| &query[..i + c.len_utf8()])
-        .collect();
-    for round in ["typed", "retyped"] {
+    let mut paths = Vec::with_capacity(files);
+    while paths.len() < files {
+        let mut p = dirs[next() % dirs.len()].clone();
+        p.push_str(WORDS[next() % WORDS.len()]);
+        p.push_str(&(next() % 700).to_string());
+        p.push_str(EXTS[next() % EXTS.len()]);
+        paths.push(p);
+    }
+    let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
+    let t = Instant::now();
+    let data = find::testing::index(&refs);
+    let write = t.elapsed();
+    let t = Instant::now();
+    let mut f = find::Files::parse(&data, find::Hash::Sha1, "").expect("valid index");
+    let parse = t.elapsed();
+    println!(
+        "index {} KiB, {} candidates: write {write:?}, parse {parse:?}",
+        data.len() / 1024,
+        f.len()
+    );
+    let queries = [
+        "mainrs",
+        "src/main",
+        "registryindex",
+        "cfgtoml",
+        "paintview",
+        "ttq",
+        "README",
+    ];
+    // Machine baseline: one byte-compare pass over every candidate path
+    // (what any scan must at least cost here; CPU frequency scaling shows up).
+    let t = Instant::now();
+    let n = f
+        .iter()
+        .filter(|p| std::hint::black_box(p.as_bytes()).contains(&b'R'))
+        .count();
+    println!("baseline byte scan of all paths: {:.2?} ({n})", t.elapsed());
+    let mut all = Vec::new();
+    for q in queries {
         let mut times = Vec::new();
-        for prefix in &typed {
+        let mut hits = 0;
+        for end in q.char_indices().map(|(i, c)| i + c.len_utf8()) {
             let t = Instant::now();
-            files.search(prefix, 50);
+            hits = f.search(&q[..end], 50).len();
             times.push(t.elapsed());
         }
-        let total: std::time::Duration = times.iter().sum();
+        let t = Instant::now();
+        for end in q.char_indices().map(|(i, c)| i + c.len_utf8()) {
+            std::hint::black_box(f.search(&q[..end], 50));
+        }
+        let cached = t.elapsed() / q.len() as u32;
+        let first = times[0];
+        let max = times.iter().max().copied().unwrap_or_default();
+        let mean = times.iter().sum::<Duration>() / times.len() as u32;
         println!(
-            "{round} {query:?}: total {total:?}, first key {:?}, slowest {:?}",
-            times[0],
-            times.iter().max().copied().unwrap_or_default()
+            "{q:>14}: first key {first:>10.2?}  mean {mean:>10.2?}  max {max:>10.2?}  retyped {cached:>8.2?}  ({hits} hits)"
         );
+        all.extend(times);
+        // Leave the query, as a user accepting a mention would.
+        f.search("", 50);
     }
-    // The same results again (served by the cache), with and without the
-    // match positions a mention list highlights.
-    let t = Instant::now();
-    let n = files.search(&query, 50).paths().count();
-    let plain = t.elapsed();
-    let t = Instant::now();
-    let marked = files.search(&query, 50).marked().count();
+    all.sort();
     println!(
-        "marks for {marked} results: {:?} (without: {plain:?} for {n})",
-        t.elapsed()
+        "per keystroke over {} keys: median {:.2?}, p90 {:.2?}, max {:.2?}",
+        all.len(),
+        all[all.len() / 2],
+        all[all.len() * 9 / 10],
+        all[all.len() - 1]
     );
-    for hit in files.search(&query, 5).paths() {
-        println!("  {hit}");
-    }
-}
-
-/// Compare the listed files with `git ls-files` (cached, minus sparse-checkout
-/// skips): same set, same order.
-#[expect(clippy::print_stdout, reason = "benchmark report")]
-fn check(dir: &std::path::Path, files: &find::Files) {
-    let out = std::process::Command::new("git")
-        .args(["ls-files", "-z", "--cached", "-t"])
-        .current_dir(dir)
-        .output()
-        .expect("git runs");
-    let text = String::from_utf8_lossy(&out.stdout);
-    let mut want: Vec<&str> = text
-        .split_terminator('\0')
-        .filter(|l| !l.starts_with("S "))
-        .map(|l| &l[2..])
-        .collect();
-    want.dedup();
-    let got: Vec<&str> = files.iter().filter(|p| !p.ends_with('/')).collect();
-    let same = got == want;
-    println!(
-        "check: {} files, git {} files, identical: {same}",
-        got.len(),
-        want.len()
-    );
-    if !same {
-        let first = got.iter().zip(&want).position(|(a, b)| a != b);
-        println!("first difference at {first:?}");
-    }
 }

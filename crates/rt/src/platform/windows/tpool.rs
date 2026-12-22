@@ -22,7 +22,7 @@
 //! queued tasks; later pushes cancel immediately.
 //!
 //! Pool choice: the async lane always has a private pool. The process
-//! default pool also runs the OS's own work items (WinHTTP's proxy
+//! default pool also runs the OS's own work items (`WinHTTP`'s proxy
 //! resolution, RPC, Winsock completions); a task blocked inside an OS call
 //! that waits on one of those (`WinHttpSendRequest` holds a lock across its
 //! auto-proxy work item) would otherwise sit on the very threads that item

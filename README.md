@@ -1,48 +1,74 @@
 # harness
 
-A small agent harness built on each OS's own machinery: the OS scheduler and
-reactor for async work, the OS HTTP stack and TLS for networking, the
-terminal or console directly for line editing. No tokio, no TLS library, no
-terminal framework. The binary is an echo chat for now; `ping` checks HTTP
-latency through the same network client.
+A small agent harness built on each OS's own machinery — the terminal or
+console directly, the OS scheduler for async work, the OS HTTP stack and TLS
+for networking — and built so every piece of logic can be simulated
+deterministically, fuzzed, and, where it pays, proved.
+
+The REPL is an inline chat: the transcript goes into the terminal's own
+scrollback, the prompt stays as a small footer region below it, with `@`
+mentions of the work tree's files and `/` commands.
 
 ```sh
+mise install                  # toolchain + verification tools
 mise run dev                  # build and run (dev profile)
-mise run build                # release binary: target/release/harness(.exe)
-harness -m my-model "hello"   # a first message, then the REPL
-harness ping -c 5 https://example.com
+mise run build                # release binary: target/release/harness
 ```
 
-In a terminal the REPL is a multiline editor: soft-wrap-exact painting,
-history, bracketed paste, OSC 133 prompt marks, and `@` mentions of the work
-tree's files (read from git's index, fuzzy-ranked; Tab descends into a
-folder, Enter attaches). Piped, it reads plain lines.
+## Layout
 
-## Crates
+| Crate | Kind | What |
+|---|---|---|
+| `text` | pure | graphemes, display width |
+| `vt` | pure | terminal input decoding (bytes, console records → keys, paste, focus, replies) |
+| `edit` | pure | editor model: buffer with atomic tokens, undo, kill ring, history, menu, keymap |
+| `paint` | pure | inline painter: prompt region frames, transcript into scrollback |
+| `screen` | pure | VT screen model (test oracle, the simulator's terminal) |
+| `find` | pure | `.git/index` candidates, fuzzy ranking |
+| `os` | pure | capability traits: `Terminal`, `Fs`, `Env` |
+| `app` | async glue | REPL session, mentions, commands, agent turns |
+| `rt` | OS shell | async runtime on Windows Thread Pool / GCD / epoll, plus a deterministic `sim` backend |
+| `qos` | OS shell | per-thread scheduling intent |
+| `net` | OS shell | HTTP, SSE, WebSocket on WinHTTP / NSURLSession / libcurl, pluggable transport |
+| `term` | OS shell | termios / Windows console |
+| `sim` | test | deterministic world, fault injection, `dst` seed runner |
 
-| Crate | What it is |
+Design: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) · contracts:
+[docs/CRATES.md](docs/CRATES.md) · verification conventions:
+[docs/VERIFICATION.md](docs/VERIFICATION.md) · behaviour of the previous
+implementation: [docs/reference/](docs/reference/).
+
+## Verification layers
+
+| Task | Layer |
 |---|---|
-| [`rt`](crates/rt/README.md) | Async runtime on the OS scheduler: Windows Thread Pool, GCD, a lazy pool with epoll on Linux and Android |
-| [`net`](crates/net/README.md) | HTTP and WebSocket client on the OS stack: WinHTTP (or its own Winsock + SChannel stack, `--features winsock`), NSURLSession, libcurl, Android's HttpEngine |
-| `input` | Line editor for Unix terminals and Windows consoles |
-| `find` | `@`-mention candidates from `.git/index`, fuzzy scoring |
-| `qos` | Scheduling intent per thread (priority, EcoQoS, QoS classes, `SCHED_IDLE`) |
+| `mise run test` | L0 unit/golden + L1 property tests (bolero, random inputs) |
+| `mise run fuzz <crate> <harness> [secs]` | L2 coverage-guided fuzzing of the same harnesses |
+| `mise run dst [-- --seeds N \| --seed S \| --check-determinism]` | L3 deterministic simulation of the whole app |
+| `mise run prove [crate]` | L4 bounded proofs (Kani) |
+| `mise run miri` | L5 undefined-behaviour check |
+| `mise run loom` | L6 concurrency models of the runtime |
+| `mise run verify` | the everyday gate: lint + L0/L1 + short DST + proofs |
+| `mise run check-targets` | clippy for Linux, macOS and Windows from any host |
 
-The binary itself (`src/`) is the CLI and the REPL that ties them together.
+## Building alongside agents
 
-## Working on it
+Every heavy command goes through `scripts/q`, a FIFO build queue with two
+lanes so a long proof never blocks a quick check:
 
-| Task | Command |
-|---|---|
-| Tests | `mise run test` |
-| Clippy, host | `mise run clippy` |
-| Clippy, every OS backend from any host | `mise run check-targets` |
-| Miri, Kani, all of the above | `mise run verify` |
-| Benchmarks (paired against a baseline with `BENCH_BASE=dir`) | `mise run bench` |
-| Smallest binary (nightly), profile-guided binary | `mise run build-min`, `mise run build-pgo` |
-| Size anatomy of a binary, or the delta to another | `bash scripts/size-report.sh [bin] [baseline]` |
+| Lane | Slots | Per-job cap | Timeout |
+|---|---|---|---|
+| build | 2 (Miri, fuzzing, `--release` take both) | 4 GB + 1 GB swap | 30 min |
+| kani | 1 | 5 GB, no swap (dies fast instead of thrashing) | 15 min |
 
-Rust stable (`rust-toolchain.toml`), edition 2024. The release profile is
-tuned per crate for size and speed; why, with the measurements behind it:
-[docs/OPTIMIZATION.md](docs/OPTIMIZATION.md). Trade-offs still open:
-[docs/DECISIONS.md](docs/DECISIONS.md).
+Same-shape build jobs are merged into one cargo run (`-p a` + `-p b` →
+`-p a -p b`); an identical request joins the job already queued or running;
+jobs run detached, so a caller that times out doesn't kill its build. Each run
+is a systemd user scope with a low CPU weight and `CARGO_BUILD_JOBS = nproc / 2`.
+Tune with `Q_SLOTS`, `Q_MEM`, `Q_SWAP`, `Q_TIMEOUT`, `Q_KANI_MEM`, `Q_KANI_TIMEOUT`.
+
+```sh
+scripts/q cargo test -p vt      # queued (or joined); streams the log; exits with cargo's code
+scripts/q status                # what is running / waiting, per lane
+scripts/q clean                 # drop stale entries and day-old logs
+```

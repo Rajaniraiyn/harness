@@ -1,132 +1,114 @@
 [settings]
 idiomatic_version_file_enable_tools = ["rust"]
-cargo.binstall_native = true
+
+[settings.cargo]
+binstall = true
 
 [tools]
+rust = "1.100.1"
 mold = { version = "latest", os = ["linux"] }
-java = { version = "liberica-lite-21", lazy = true }
-"cargo:kani-verifier" = { version = "latest", lazy = true, postinstall = "cargo kani setup", lazy_bins = ["kani"] }
+"cargo:cargo-nextest" = "latest"
+"cargo:cargo-fuzz" = "latest"
+"cargo:cargo-bolero" = "latest"
+"cargo:kani-verifier" = { version = "latest", postinstall = "cargo kani setup" }
 
 [env]
 KANI_HOME = "{{ config_root }}/.kani"
 
+# ── build and run ───────────────────────────────────────────────────────────
+
 [tasks.dev]
 alias = "default"
 description = "Build and run harness (dev profile)"
-tags = ["dev"]
-raw_args = true
 raw = true
 run = "cargo run --"
 
 [tasks.build]
-description = "Build the release binary"
-tags = ["release"]
-run = "cargo build --release"
+description = "Release binary: target/release/harness"
+run = "scripts/q cargo build --release"
 
 [tasks.build-min]
-description = "Smallest release binary (nightly): std rebuilt with our profile, no panic locations"
-# Measured on Windows (2026-11-22, nightly 1.102 of 2026-11-15): 508,928 B
-# (stable `build`) -> 442,880 B.
-# Panic messages stay; file/line print as <redacted>. The std feature
-# `optimize_for_size` (431 KB on 2026-11-20) no longer compiles std for
-# Windows on nightly 1.102 (docs/OPTIMIZATION.md, Lanes). -Cpanic=immediate-abort
-# would save 20 KB more but makes a panic a silent crash (rejected,
-# docs/DECISIONS.md §2). Output: target/<host>/release/.
-depends = ["build-min-setup"]
-env = { RUSTFLAGS = "-Zlocation-detail=none" }
-run = "cargo +nightly build --release --target host-tuple -Zbuild-std=std,panic_abort"
+description = "Smallest release binary (nightly): std rebuilt without its backtrace symbolizer, no unwind tables, no panic locations (panic messages stay). --size also builds rt/net for size."
+usage = 'flag "--size" help="rt and net at opt-level s too (≈ -55 KB, slower data path)"'
+env = { RUSTFLAGS = "-Zlocation-detail=none -Cforce-unwind-tables=no" }
+run = '''
+extra=""
+if [ "${usage_size:-false}" = "true" ]; then extra="--config profile.release.package.rt.opt-level=\"s\" --config profile.release.package.net.opt-level=\"s\""; fi
+eval scripts/q cargo +nightly build --release -p harness --target "$(rustc +nightly -vV | sed -n 's/^host: //p')" -Zbuild-std=std,panic_abort -Zbuild-std-features=optimize_for_size $extra
+ls -l target/*/release/harness
+'''
 
-[tasks.build-min-setup]
-description = "Install the nightly toolchain + rust-src for build-min"
-run = "rustup toolchain install nightly --profile minimal --component rust-src"
+[tasks.size]
+description = "Release binary size (and the largest crates in it)"
+depends = ["build"]
+run = "ls -l target/release/harness* | grep -v '\\.d$'"
 
-[tasks.build-pgo]
-description = "Profile-guided release binary: instrument, train (examples/pgo-train), merge, rebuild"
-# Measured on Windows vs the plain build (same opt-level layout, training
-# workload timed as a benchmark): find typing -18%, rt scheduling -6%, net and
-# process start flat; harness.exe +6.5% (522 -> 555 KB). Stable rustc can't
-# compile cold code for size (-pgo-cold-func-opt is clang-only), so PGO trades
-# size for speed here: 664,576 B (2026-11-22) since the trainer also types at
-# the REPL in a terminal (the editor is hot). The script reports profile hash
-# mismatches (want 0).
-depends = ["build-pgo-setup"]
-run = "bash scripts/pgo.sh"
+# ── static checks ───────────────────────────────────────────────────────────
 
-[tasks.build-pgo-setup]
-description = "Install llvm-tools (llvm-profdata) on the stable toolchain"
-run = "rustup component add llvm-tools"
+[tasks.fmt]
+description = "Format everything"
+run = "cargo fmt --all"
 
-[tasks.build-min-pgo]
-description = "build-min (nightly build-std) with profile-guided optimization"
-depends = ["build-min-setup"]
-env = { NIGHTLY = "1" }
-run = """
-rustup component add llvm-tools --toolchain nightly
-bash scripts/pgo.sh
-"""
-
-[tasks.start]
-description = "Run the release binary"
-tags = ["release"]
-raw_args = true
-raw = true
-run = "cargo run --release -q --"
-
-[tasks.test]
-description = "Workspace tests on the host"
-run = "cargo test --workspace"
-
-[tasks.clippy]
-description = "Workspace clippy under intentional lint policy (host)"
-run = "cargo clippy --workspace --all-targets -- -D warnings"
-
-[tasks.check-targets]
-description = "Clippy every OS backend from any host (no linkers needed)"
-# One command per target: a failing target fails the task (a multi-line script
-# reported only its last command).
+[tasks.lint]
+description = "rustfmt check + clippy (warnings are errors) on the host"
 run = [
-  "cargo clippy --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings",
-  "cargo clippy --workspace --all-targets --target aarch64-pc-windows-msvc -- -D warnings",
-  "cargo clippy --workspace --all-targets --target x86_64-pc-windows-msvc --features winsock -- -D warnings",
-  "cargo clippy --workspace --all-targets --target aarch64-pc-windows-msvc --features winsock -- -D warnings",
-  "cargo clippy --workspace --all-targets --target x86_64-unknown-linux-gnu -- -D warnings",
-  "cargo clippy --workspace --all-targets --target aarch64-unknown-linux-gnu -- -D warnings",
-  "cargo clippy --workspace --all-targets --target aarch64-apple-darwin -- -D warnings",
-  "cargo clippy --workspace --all-targets --target aarch64-apple-ios -- -D warnings",
-  "cargo clippy --workspace --all-targets --target aarch64-linux-android -- -D warnings",
+  "cargo fmt --all --check",
+  "scripts/q cargo clippy --workspace --all-targets -- -D warnings",
 ]
 
-[tasks.kani]
-description = "Kani proofs (find, input, rt lib, net lib)"
-run = """
-cargo kani -p find
-cargo kani -p input
-cargo kani -p rt --lib
-cargo kani -p net --lib
-"""
+[tasks.check-targets]
+description = "Type-check every OS backend from this host (Linux, macOS, Windows)"
+run = [
+  "scripts/q cargo clippy --workspace --target x86_64-unknown-linux-gnu -- -D warnings",
+  "scripts/q cargo clippy --workspace --target aarch64-apple-darwin -- -D warnings",
+  "scripts/q cargo clippy --workspace --target x86_64-apple-darwin -- -D warnings",
+  "scripts/q cargo clippy --workspace --target x86_64-pc-windows-msvc -- -D warnings",
+  "scripts/q cargo clippy --workspace --target aarch64-pc-windows-msvc -- -D warnings",
+]
 
-[tasks.miri-setup]
-description = "Install the nightly toolchain + miri component"
-run = "rustup toolchain install nightly --profile minimal --component miri"
+# ── verification layers (docs/VERIFICATION.md) ──────────────────────────────
+
+[tasks.test]
+description = "L0 + L1: unit, golden and property tests (bolero harnesses, random inputs)"
+run = "scripts/q cargo nextest run --workspace --cargo-profile verify"
+
+[tasks.fuzz]
+description = "L2: coverage-guided fuzzing of one harness: mise run fuzz <crate> <harness> [secs] [sanitizer]"
+usage = '''
+arg "<crate>"
+arg "<harness>" help="full test path, e.g. verify::tests::boundaries"
+arg "[secs]" default="60"
+arg "[sanitizer]" default="NONE" help="NONE on stable; 'address' needs nightly (use for the unsafe-bearing crates: rt, net, term)"
+'''
+run = "scripts/q cargo bolero test -p {{usage.crate}} {{usage.harness}} --engine libfuzzer --sanitizer {{usage.sanitizer}} -T {{usage.secs}}s"
+
+[tasks.dst]
+description = "L3: deterministic simulation: mise run dst [-- --seeds N | --seed S | --check-determinism]"
+raw = true
+run = "scripts/q cargo run -p sim --bin dst --profile verify --"
+
+[tasks.prove]
+description = "L4: bounded proofs with Kani: mise run prove [crate] (all crates with proofs by default)"
+usage = 'arg "[crate]" default=""'
+run = '''
+if [ -n "{{usage.crate}}" ]; then scripts/q cargo kani -p {{usage.crate}} --output-format=terse
+else for c in text vt edit paint find net; do scripts/q cargo kani -p $c --output-format=terse || exit 1; done; fi
+'''
 
 [tasks.miri]
-description = "MIRI on portable surfaces (OS FFI tests ignored)"
-depends = ["miri-setup"]
-run = """
-cargo +nightly miri test -p qos --lib
-cargo +nightly miri test -p find --lib
-cargo +nightly miri test -p input --lib
-cargo +nightly miri test -p rt --lib
-cargo +nightly miri test -p net --lib
-"""
+description = "L5: undefined-behaviour check of the pure crates under Miri"
+run = "scripts/q cargo +nightly miri test -p text -p vt -p edit -p paint -p screen -p find"
+
+[tasks.loom]
+description = "L6: exhaustive concurrency models of the runtime's primitives"
+env = { RUSTFLAGS = "--cfg loom" }
+run = "scripts/q cargo test -p rt --profile verify --lib loom"
 
 [tasks.verify]
-description = "clippy (all targets) + tests + miri + kani"
-depends = ["check-targets", "test", "miri", "kani"]
-run = "echo verify-ok"
-
-[tasks.bench]
-description = "Benchmarks: rt/net vs tokio/reqwest/ureq (release; writes bench/RESULTS.md). Env: BENCH_RUNS, BENCH_SCALE, BENCH_IDLE_SECS, BENCH_INTERNET=1, BENCH_ONLY, BENCH_BASE=dir (paired vs a baseline)"
-dir = "{{ config_root }}/bench"
-# `cargo run` would rebuild the driver while it builds sibling bins: deadlock on the build lock.
-run = "cargo build --release --bins && ./target/release/bench"
+description = "The everyday gate: lint, L0/L1 tests, a short DST sweep, proofs"
+run = [
+  { task = "lint" },
+  { task = "test" },
+  "scripts/q cargo run -p sim --bin dst --profile verify -- --seeds 200 --check-determinism",
+  { task = "prove" },
+]

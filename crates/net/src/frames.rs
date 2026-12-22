@@ -1,12 +1,10 @@
-//! Framing: turning a body stream into a stream of frames (SSE events,
-//! lines), one frame at a time, across chunk boundaries.
+//! Framing: a body stream as a stream of frames (SSE events, lines), one
+//! frame at a time across chunk boundaries.
 //!
-//! A [`FrameDecoder`] is pull-based: [`feed`](FrameDecoder::feed) hands it
-//! a chunk and [`next_frame`](FrameDecoder::next_frame) scans it lazily, so
-//! nothing is queued per frame. [`Frames`] drives one over a
-//! [`BodyStream`]. Framing is separate from decoding a frame's payload: a
-//! JSON-lines body is `body.frames(LineDecoder::default())`, each line then
-//! decoded with a [`crate::Decode`] codec.
+//! A [`FrameDecoder`] is a sans-IO, pull-based state machine:
+//! [`feed`](FrameDecoder::feed) hands it a chunk and
+//! [`next_frame`](FrameDecoder::next_frame) scans it lazily, so nothing is
+//! queued per frame. [`Frames`] drives one over a [`BodyStream`].
 
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -15,21 +13,20 @@ use bytes::{Buf, Bytes, BytesMut};
 use futures_core::Stream;
 
 use crate::error::NetError;
-use crate::reactor::{BodyStream, HIGH_WATER};
+use crate::exchange::{BodyStream, HIGH_WATER};
 
-/// Body bytes one [`Frames::poll_next`] feeds its decoder without finding a
-/// frame before it yields (waking itself): a stream of SSE comments or of
-/// one huge line cannot hold its executor thread for longer than scanning
-/// one flow-control window takes. A frame ends the poll anyway.
-const POLL_BUDGET: usize = HIGH_WATER;
+/// Body bytes one [`Frames::poll_next`] feeds its decoder without finding
+/// a frame before it yields (waking itself): a frameless stream cannot hold
+/// its executor thread for longer than scanning one flow-control window.
+pub(crate) const POLL_BUDGET: usize = HIGH_WATER;
 
 /// An incremental, pull-based frame decoder.
 pub trait FrameDecoder {
     /// One decoded frame.
     type Frame;
 
-    /// Hand over the next chunk. An unscanned remainder of the previous
-    /// chunk is kept in front of it.
+    /// Hand over the next chunk; an unscanned remainder of the previous
+    /// chunk stays in front of it.
     fn feed(&mut self, chunk: Bytes);
 
     /// The next complete frame in the fed input; `None` = feed more.
@@ -40,8 +37,8 @@ pub trait FrameDecoder {
 
     /// End of input: the final frame, if the format allows one to end
     /// unterminated (lines do; an unterminated SSE event is discarded).
-    /// [`Frames`] calls it at most once, after a clean end of the body,
-    /// and never touches the decoder after it or after an error.
+    /// [`Frames`] calls it at most once, after a clean end of the body, and
+    /// never after an error.
     ///
     /// # Errors
     /// The decoder rejects the trailing input.
@@ -50,9 +47,9 @@ pub trait FrameDecoder {
 
 /// The frames of a [`BodyStream`] (from [`BodyStream::frames`]).
 ///
-/// Frames are decoded straight out of each body chunk: once a chunk is in
-/// hand, `poll_next` takes no lock and touches no waker until it is
-/// drained. The first error ends the stream and releases the transfer.
+/// Fused: after the end or an error it yields `None` without touching the
+/// decoder. The first error ends the stream and releases the transfer at
+/// once (not when the caller drops the exhausted stream).
 #[derive(Debug)]
 pub struct Frames<D> {
     body: BodyStream,
@@ -69,15 +66,17 @@ impl<D: FrameDecoder> Frames<D> {
         }
     }
 
-    /// The decoder, for state it keeps across frames (e.g. the SSE last
-    /// event id and retry for a reconnect).
-    #[inline]
+    /// The decoder, for state it keeps across frames (the SSE last event
+    /// id and retry for a reconnect).
     pub fn decoder(&self) -> &D {
         &self.decoder
     }
 
-    /// Terminal error: nothing follows it, so the transfer is released now
-    /// (not when the caller drops an exhausted stream).
+    /// The next frame (`None` at the end), without a combinator crate.
+    pub async fn next_frame(&mut self) -> Option<Result<D::Frame, NetError>> {
+        std::future::poll_fn(|cx| Pin::new(&mut *self).poll_next(cx)).await
+    }
+
     #[cold]
     fn end(&mut self, err: NetError) -> NetError {
         self.done = true;
@@ -91,7 +90,6 @@ impl<D> Unpin for Frames<D> {}
 
 impl BodyStream {
     /// Decode this body as a stream of frames.
-    #[inline]
     pub fn frames<D: FrameDecoder>(self, decoder: D) -> Frames<D> {
         Frames::new(self, decoder)
     }
@@ -100,9 +98,6 @@ impl BodyStream {
 impl<D: FrameDecoder> Stream for Frames<D> {
     type Item = Result<D::Frame, NetError>;
 
-    /// Drain the decoder, pulling a chunk whenever it runs dry, until a
-    /// frame, the end, `Pending` or [`POLL_BUDGET`]. Fused: after the end
-    /// or an error it returns `None` without touching the decoder.
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
         if this.done {
@@ -127,7 +122,10 @@ impl<D: FrameDecoder> Stream for Frames<D> {
                 Poll::Ready(Some(Err(e))) => return Poll::Ready(Some(Err(this.end(e)))),
                 Poll::Ready(None) => {
                     this.done = true;
-                    return Poll::Ready(this.decoder.finish().transpose());
+                    return Poll::Ready(match this.decoder.finish() {
+                        Ok(frame) => frame.map(Ok),
+                        Err(e) => Some(Err(e)),
+                    });
                 }
                 Poll::Pending => return Poll::Pending,
             }
@@ -138,10 +136,11 @@ impl<D: FrameDecoder> Stream for Frames<D> {
 /// Default cap on one line of a [`LineDecoder`].
 pub const DEFAULT_MAX_LINE_BYTES: usize = 1024 * 1024;
 
-/// Lines (JSON Lines / NDJSON, line protocols): frames end at LF, a CR
-/// before it is dropped, and an unterminated last line is still a frame.
-/// Empty lines are frames too. A line inside one chunk is a zero-copy
-/// slice of it; one split across chunks is copied once.
+/// Lines (JSON Lines / NDJSON): a frame ends at LF, one CR right before it
+/// is dropped (also across a chunk boundary), empty lines are frames, and
+/// an unterminated last line is a frame at the end. A line inside one chunk
+/// is a zero-copy slice of it; a split line is copied once. The cap (CR not
+/// counted) is checked before anything is copied.
 #[derive(Debug)]
 pub struct LineDecoder {
     /// Unscanned rest of the current chunk.
@@ -167,16 +166,13 @@ impl LineDecoder {
         }
     }
 
-    /// `line` without its trailing CR.
-    fn line(mut line: Bytes) -> Bytes {
+    fn strip_cr(mut line: Bytes) -> Bytes {
         if line.last() == Some(&b'\r') {
             line.truncate(line.len() - 1);
         }
         line
     }
 
-    /// Fail a line of `len` bytes (its CR not counted) over the cap,
-    /// before anything is copied for it.
     fn check(&self, len: usize) -> Result<(), NetError> {
         if len > self.max {
             return Err(self.too_long());
@@ -198,9 +194,6 @@ impl FrameDecoder for LineDecoder {
             self.chunk = chunk;
             return;
         }
-        // Fed before the last chunk was drained: its rest may hold whole
-        // lines, so it stays unscanned input, in front (`carry` is only
-        // ever the start of the line `chunk` continues).
         let mut joined = BytesMut::with_capacity(self.chunk.len() + chunk.len());
         joined.extend_from_slice(&self.chunk);
         joined.extend_from_slice(&chunk);
@@ -209,7 +202,7 @@ impl FrameDecoder for LineDecoder {
 
     fn next_frame(&mut self) -> Result<Option<Bytes>, NetError> {
         let Some(end) = memchr::memchr(b'\n', &self.chunk) else {
-            // `max` + 1: a CR that a later LF strips may still follow.
+            // `max + 1`: a CR that a later LF strips may still follow.
             if self.carry.len() + self.chunk.len() > self.max.saturating_add(1) {
                 return Err(self.too_long());
             }
@@ -229,7 +222,7 @@ impl FrameDecoder for LineDecoder {
             self.carry.split().freeze()
         };
         self.chunk.advance(end + 1);
-        Ok(Some(Self::line(line)))
+        Ok(Some(Self::strip_cr(line)))
     }
 
     fn finish(&mut self) -> Result<Option<Bytes>, NetError> {
@@ -246,7 +239,7 @@ impl FrameDecoder for LineDecoder {
             self.chunk.clear();
             self.carry.split().freeze()
         };
-        Ok(Some(Self::line(last)))
+        Ok(Some(Self::strip_cr(last)))
     }
 }
 
@@ -254,7 +247,7 @@ impl FrameDecoder for LineDecoder {
 mod tests {
     use super::*;
 
-    fn lines(chunks: &[&[u8]], max: usize) -> Result<Vec<Vec<u8>>, NetError> {
+    pub(crate) fn lines(chunks: &[&[u8]], max: usize) -> Result<Vec<Vec<u8>>, NetError> {
         let mut d = LineDecoder::with_max_line_bytes(max);
         let mut out = Vec::new();
         for c in chunks {
@@ -270,160 +263,37 @@ mod tests {
     }
 
     #[test]
-    fn lines_split_anywhere_decode_the_same() {
-        let raw: &[u8] = b"{\"a\":1}\r\n\n{\"b\":2}\nlast";
-        let want = lines(&[raw], 64).unwrap();
-        assert_eq!(
-            want,
-            [&b"{\"a\":1}"[..], b"", b"{\"b\":2}", b"last"].map(<[u8]>::to_vec)
-        );
-        for cut in 0..=raw.len() {
-            assert_eq!(
-                lines(&[&raw[..cut], &raw[cut..]], 64).unwrap(),
-                want,
-                "{cut}"
-            );
-        }
-        let bytes: Vec<&[u8]> = raw.chunks(1).collect();
-        assert_eq!(lines(&bytes, 64).unwrap(), want, "byte at a time");
+    fn crlf_and_unterminated_last_line() {
+        let got = lines(&[b"a\r\n\nb\r", b"\nc\r"], 10).unwrap();
+        assert_eq!(got, [&b"a"[..], b"", b"b", b"c"]);
     }
 
-    /// `feed` may come before the last chunk is drained (the trait allows
-    /// it): whole lines in its rest stay lines.
     #[test]
     fn feeding_early_keeps_line_boundaries() {
         let mut d = LineDecoder::default();
-        d.feed(Bytes::from_static(b"a\nb\n"));
-        assert_eq!(d.next_frame().unwrap().as_deref(), Some(&b"a"[..]));
-        d.feed(Bytes::from_static(b"c\n"));
-        assert_eq!(d.next_frame().unwrap().as_deref(), Some(&b"b"[..]));
-        assert_eq!(d.next_frame().unwrap().as_deref(), Some(&b"c"[..]));
-        assert_eq!(d.next_frame().unwrap(), None);
-        // A partial line fed over stays one line.
-        d.feed(Bytes::from_static(b"x\ny"));
-        assert_eq!(d.next_frame().unwrap().as_deref(), Some(&b"x"[..]));
-        assert_eq!(d.next_frame().unwrap(), None);
-        d.feed(Bytes::from_static(b"z"));
-        d.feed(Bytes::from_static(b"w\n"));
-        assert_eq!(d.next_frame().unwrap().as_deref(), Some(&b"yzw"[..]));
+        d.feed(Bytes::from_static(b"a\nb"));
+        d.feed(Bytes::from_static(b"\nc\n"));
+        let mut out = Vec::new();
+        while let Some(l) = d.next_frame().unwrap() {
+            out.push(l);
+        }
+        assert_eq!(out, [&b"a"[..], b"b", b"c"]);
     }
 
-    /// The cap rejects a line before copying it: a tiny carried start then
-    /// a huge terminated chunk is never joined.
     #[test]
     fn line_cap_checked_before_copying() {
+        assert!(lines(&[b"12345\r\n"], 5).is_ok(), "the CR is not counted");
+        assert!(lines(&[b"123456\n"], 5).is_err());
         let mut d = LineDecoder::with_max_line_bytes(4);
-        d.feed(Bytes::from_static(b"ab"));
-        assert_eq!(d.next_frame().unwrap(), None);
-        let mut big = vec![b'x'; 1 << 20];
-        big.push(b'\n');
-        d.feed(Bytes::from(big));
+        d.feed(Bytes::from_static(b"12345"));
+        assert!(
+            d.next_frame().unwrap().is_none(),
+            "max + 1 may still end in CR"
+        );
+        d.feed(Bytes::from_static(b"6"));
         assert!(d.next_frame().is_err());
-        assert!(d.carry.len() <= 4, "copied {} bytes", d.carry.len());
-        let mut d = LineDecoder::with_max_line_bytes(4);
-        d.feed(Bytes::from_static(b"abcd\r"));
-        assert_eq!(d.finish().unwrap().as_deref(), Some(&b"abcd"[..]));
-    }
-
-    /// After an error the stream is fused: a decoder that keeps failing is
-    /// not called again, and `finish` is not called on the error path.
-    #[test]
-    fn frames_fuse_after_an_error() {
-        struct Failing(usize, usize);
-        impl FrameDecoder for Failing {
-            type Frame = ();
-            fn feed(&mut self, _: Bytes) {}
-            fn next_frame(&mut self) -> Result<Option<()>, NetError> {
-                self.0 += 1;
-                Err(NetError::Protocol("bad".into()))
-            }
-            fn finish(&mut self) -> Result<Option<()>, NetError> {
-                self.1 += 1;
-                Ok(Some(()))
-            }
-        }
-        let (tx, body) = BodyStream::pair();
-        tx.close();
-        let mut frames = body.frames(Failing(0, 0));
-        let mut cx = Context::from_waker(std::task::Waker::noop());
-        let mut poll = || Pin::new(&mut frames).poll_next(&mut cx);
-        assert!(matches!(poll(), Poll::Ready(Some(Err(_)))));
-        assert!(matches!(poll(), Poll::Ready(None)));
-        assert_eq!((frames.decoder().0, frames.decoder().1), (1, 0));
-    }
-
-    /// Input that yields no frame (comments, one huge line) ends a poll
-    /// after [`POLL_BUDGET`] bytes with a self-wake, not when the body
-    /// runs dry: a producer that keeps up cannot pin the consumer's thread.
-    #[test]
-    fn a_frameless_poll_yields_after_its_budget() {
-        struct Silent(usize);
-        impl FrameDecoder for Silent {
-            type Frame = ();
-            fn feed(&mut self, _: Bytes) {
-                self.0 += 1;
-            }
-            fn next_frame(&mut self) -> Result<Option<()>, NetError> {
-                Ok(None)
-            }
-            fn finish(&mut self) -> Result<Option<()>, NetError> {
-                Ok(None)
-            }
-        }
-        struct Count(std::sync::atomic::AtomicUsize);
-        impl std::task::Wake for Count {
-            fn wake(self: std::sync::Arc<Self>) {
-                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            }
-        }
-        let (tx, body) = BodyStream::pair();
-        let chunk = crate::reactor::COALESCE_MAX;
-        for _ in 0..2 * POLL_BUDGET / chunk {
-            tx.push(Bytes::from(vec![b':'; chunk]));
-        }
-        let mut frames = body.frames(Silent(0));
-        let count = std::sync::Arc::new(Count(std::sync::atomic::AtomicUsize::new(0)));
-        let waker = std::task::Waker::from(std::sync::Arc::clone(&count));
-        let mut cx = Context::from_waker(&waker);
-        assert!(Pin::new(&mut frames).poll_next(&mut cx).is_pending());
-        assert_eq!(frames.decoder().0, POLL_BUDGET / chunk, "fed one budget");
-        assert_eq!(
-            count.0.load(std::sync::atomic::Ordering::SeqCst),
-            1,
-            "woke itself"
-        );
-        assert!(Pin::new(&mut frames).poll_next(&mut cx).is_pending());
-        assert_eq!(
-            frames.decoder().0,
-            2 * POLL_BUDGET / chunk,
-            "the next poll goes on"
-        );
-    }
-
-    #[test]
-    fn line_cap_holds_across_chunks() {
-        assert!(lines(&[b"abcd\n"], 4).is_ok());
-        assert!(lines(&[b"abcd\r\n"], 4).is_ok(), "the CR is not counted");
-        assert!(lines(&[b"abcde\n"], 4).is_err());
-        assert!(lines(&[b"ab", b"cd", b"ef"], 4).is_err(), "unterminated");
-        assert!(lines(&[b"abcde"], 4).is_err(), "at the end");
-    }
-
-    #[test]
-    fn frames_end_with_the_unterminated_line() {
-        let (tx, body) = BodyStream::pair();
-        tx.push(Bytes::from_static(b"one\ntw"));
-        tx.push(Bytes::from_static(b"o"));
-        tx.close();
-        let mut frames = body.frames(LineDecoder::default());
-        let got = rt::run(async {
-            let mut got = Vec::new();
-            while let Some(l) = std::future::poll_fn(|cx| Pin::new(&mut frames).poll_next(cx)).await
-            {
-                got.push(l.unwrap());
-            }
-            got
-        });
-        assert_eq!(got, ["one", "two"]);
+        assert!(d.carry.len() <= 5, "carry bounded by max + 1");
+        assert!(lines(&[b"1234", b"5\r", b"\n"], 4).is_err());
+        assert!(lines(&[b"1234", b"\r", b"\n"], 4).is_ok());
     }
 }

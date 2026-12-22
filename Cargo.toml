@@ -1,21 +1,19 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
-# Own workspaces: the benchmarks, and the fuzz targets (nightly cargo-fuzz).
-exclude = ["bench", "fuzz"]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
+license = "MIT OR Apache-2.0"
+publish = false
 
-# Intentional lint policy: correctness + ownership hygiene over pedantic noise.
-# Crates opt in with `[lints] workspace = true`.
+# Lint policy: correctness and ownership hygiene over pedantic noise.
+# Every crate opts in with `[lints] workspace = true`.
 [workspace.lints.rust]
-# BeautifulRust lints (github.com/morganlinton/BeautifulRust/lints), adapted:
-# FFI-heavy crates keep `as` casts (reviewed at each call site).
 unsafe_op_in_unsafe_fn = "forbid"
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)", "cfg(miri)", "cfg(fuzzing)", "cfg(net_test_tls)"] }
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)", "cfg(miri)", "cfg(fuzzing)", "cfg(loom)", "cfg(shuttle)"] }
 missing_debug_implementations = "warn"
 missing_docs = "warn"
 unreachable_pub = "warn"
@@ -29,28 +27,26 @@ unwrap_used = "warn"
 panic_in_result_fn = "warn"
 missing_panics_doc = "warn"
 missing_errors_doc = "warn"
-missing_assert_message = "warn"
-# Suppressions explain themselves and expire.
+# Suppressions explain themselves.
 allow_attributes = "warn"
 allow_attributes_without_reason = "warn"
 # Unsafe is justified, one op per block.
 undocumented_unsafe_blocks = "warn"
 multiple_unsafe_ops_per_block = "warn"
-# API shape.
-fn_params_excessive_bools = "warn"
-struct_excessive_bools = "warn"
+# API shape and leftovers.
 clone_on_ref_ptr = "warn"
 redundant_clone = "warn"
-rc_buffer = "warn"
 exhaustive_enums = "warn"
-# Idioms and leftovers.
 string_add = "warn"
 wildcard_imports = "warn"
 dbg_macro = "warn"
 todo = "warn"
 print_stdout = "warn"
 print_stderr = "warn"
-# FFI / OS sizes: handle, length and flag casts are reviewed at the call site.
+# Determinism: see clippy.toml (disallowed-methods / disallowed-types).
+disallowed_methods = "deny"
+disallowed_types = "deny"
+# FFI / OS sizes: casts reviewed at the call site.
 cast_possible_truncation = "allow"
 cast_possible_wrap = "allow"
 cast_sign_loss = "allow"
@@ -58,145 +54,111 @@ cast_sign_loss = "allow"
 module_name_repetitions = "allow"
 must_use_candidate = "allow"
 module_inception = "allow"
-enum_glob_use = "allow"
-
 
 [workspace.dependencies]
-# One version graph. Prefer current majors shared with transitive deps
-# (e.g. dlopen2's syn); stay on stable lines (libc 0.2, not 1.0-alpha).
+# OS bindings: typed, thin, no frameworks.
+libc = { version = "0.2", default-features = false }
+errno = { version = "0.3", default-features = false }
+rustix = { version = "1", default-features = false, features = ["std"] }
+windows-sys = { version = "0.61", default-features = false }
+objc2 = { version = "0.6", default-features = false, features = ["std"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std"] }
+block2 = { version = "0.6", default-features = false, features = ["std"] }
+dispatch2 = { version = "0.3", default-features = false, features = ["std"] }
+libloading = "0.9"
+# Small, tuned utilities.
+memchr = { version = "2", default-features = false, features = ["std"] }
 atomic-waker = "1"
 bytes = "1"
-futures-core = { version = "0.3", default-features = false }
-futures-util = { version = "0.3", default-features = false }
 http = "1"
-libc = { version = "0.2", default-features = false }
-# errno save/restore in signal handlers (shared with rustix's libc backend).
-errno = { version = "0.3", default-features = false }
-# Unix syscalls: typed, safe wrappers (raw syscalls on Linux, libc elsewhere).
-rustix = { version = "1", default-features = false, features = ["std"] }
-serde = { version = "1", default-features = false }
-serde_json = { version = "1", default-features = false }
-# Apple (objc2-ecosystem): net → objc2/block2; rt/qos → dispatch2.
-block2 = { version = "0.6", default-features = false }
-objc2 = { version = "0.6", default-features = false }
-objc2-foundation = { version = "0.3", default-features = false }
-dispatch2 = { version = "0.3", default-features = false }
-windows-sys = { version = "0.61", default-features = false }
-libloading = "0.9"
-# Typed dlopen symbol tables (net's runtime-loaded libcurl).
-dlopen2 = { version = "0.9", default-features = false, features = ["wrapper", "derive"] }
-jni = { version = "0.22", default-features = false }
+lexopt = "0.3"
+# Verification (dev-dependencies only).
+bolero = "0.13"
+loom = "0.7"
 unicode-segmentation = "1"
 unicode-width = "0.2"
-# Input hot-path utilities: tiny, SIMD/runtime-tuned, no framework bloat.
-memchr = { version = "2", default-features = false, features = ["std"] }
-# DEFLATE decoding (net's Winsock transport): the core inflater only, no alloc API.
-miniz_oxide = { version = "0.9", default-features = false }
-# Workspace crates
+# Workspace crates.
+text = { path = "crates/text" }
+os = { path = "crates/os" }
+vt = { path = "crates/vt" }
+edit = { path = "crates/edit" }
+paint = { path = "crates/paint" }
+screen = { path = "crates/screen" }
 find = { path = "crates/find" }
-input = { path = "crates/input" }
+rt = { path = "crates/rt" }
 qos = { path = "crates/qos" }
 net = { path = "crates/net" }
-rt = { path = "crates/rt" }
+term = { path = "crates/term" }
+app = { path = "crates/app" }
 
 [package]
 name = "harness"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
 
 [lints]
 workspace = true
 
-[features]
-# Windows: net's own HTTP/1.1, HTTP/2, WebSocket and HTTP/3 (own QUIC) over
-# Winsock + SChannel instead of WinHTTP (docs/DECISIONS.md §3, §7).
-winsock = ["net/winsock-transport"]
-
 [dependencies]
-lexopt = "0.3"
-find = { workspace = true }
-input = { workspace = true }
+lexopt = { workspace = true }
+app = { workspace = true }
 net = { workspace = true }
-qos = { workspace = true }
 rt = { workspace = true }
+term = { workspace = true }
 
 [dev-dependencies]
-# examples/pgo-train.rs polls response bodies.
-futures-core = { workspace = true }
-
-# examples/pgo-train.rs types at the REPL in a pseudo terminal.
-[target.'cfg(unix)'.dev-dependencies]
-libc = { workspace = true }
-
-[target.'cfg(windows)'.dev-dependencies]
-windows-sys = { workspace = true, features = [
-    "Win32_Foundation",
-    "Win32_Security",
-    "Win32_System_Console",
-    "Win32_System_Threading",
-] }
+bolero = { workspace = true }
 
 [profile.dev]
 opt-level = 0
 debug = "line-tables-only"
 
-# Dependencies fast, our own crates debuggable: `"*"` never matches a
-# workspace member, so they keep the profile's 0.
+# Dependencies fast, our own crates debuggable (`"*"` never matches a member).
 [profile.dev.package."*"]
 opt-level = 3
 
 [profile.dev.build-override]
 opt-level = 3
 
+# Property / simulation runs want speed but keep debug assertions and overflow checks.
+[profile.verify]
+inherits = "dev"
+opt-level = 2
+
+# cargo-bolero's fuzzing profile: optimized, but keeps every check.
+[profile.fuzz]
+inherits = "dev"
+opt-level = 3
+debug-assertions = true
+overflow-checks = true
+
 [profile.release]
 lto = "fat"
 codegen-units = 1
 strip = "symbols"
 panic = "abort"
-# Size by default; speed where bytes flow or keys repaint (measured, not
-# guessed: 776 KB at all-3, 682 KB this layout when chosen, 2026-11-20;
-# docs/DECISIONS.md §1).
-# Generic code is compiled in the crate that instantiates it, so `harness`
-# carries the editor's `Editor<Mentions>`.
 opt-level = "z"
 
-# The data path: runtime, transports, and what parses or moves their bytes.
+# Interactive and data-path crates: "z" costs measurable CPU per key / per chunk
+# (reference: 3000-key repaint +44%, 93k-file search +51% vs "s").
+[profile.release.package.paint]
+opt-level = "s"
+[profile.release.package.edit]
+opt-level = "s"
+[profile.release.package.text]
+opt-level = "s"
+[profile.release.package.find]
+opt-level = "s"
 [profile.release.package.rt]
 opt-level = 3
-
 [profile.release.package.net]
 opt-level = 3
-
-[profile.release.package.http]
-opt-level = 3
-
-[profile.release.package.bytes]
-opt-level = 3
-
 [profile.release.package.memchr]
-opt-level = 3
-
-# `register` / `wake` are neither generic nor inline: compiled here, called per chunk.
-[profile.release.package.atomic-waker]
 opt-level = 3
 
 [profile.release.build-override]
 opt-level = 3
 codegen-units = 16
-
-# Interactive crates: a keystroke's search or repaint is bounded by the human
-# and the terminal, but "z" costs real CPU per key there. Measured: on a 93k-file
-# index "z" makes a typing session 51% slower than "s" (85 vs 56 ms), and a
-# 3000-key repaint 44% slower (429 vs 298 ms); "s" is within ~8% of opt-level 3.
-[profile.release.package.find]
-opt-level = "s"
-
-[profile.release.package.input]
-opt-level = "s"
-
-[profile.release.package.harness]
-opt-level = "s"
-
-[profile.release.package.unicode-width]
-opt-level = "s"

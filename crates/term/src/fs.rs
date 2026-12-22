@@ -1,0 +1,126 @@
+//! [`os::Fs`] on the real filesystem, each call on `rt::spawn_blocking`.
+
+use std::io::{self, Write as _};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::UNIX_EPOCH;
+
+use os::{BoxFuture, Fs, Meta};
+
+/// The real filesystem.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RealFs;
+
+impl Fs for RealFs {
+    fn read<'a>(&'a self, path: &'a Path) -> BoxFuture<'a, io::Result<Vec<u8>>> {
+        let path = path.to_path_buf();
+        Box::pin(rt::spawn_blocking(move || std::fs::read(path)))
+    }
+
+    fn metadata<'a>(&'a self, path: &'a Path) -> BoxFuture<'a, io::Result<Meta>> {
+        let path = path.to_path_buf();
+        Box::pin(rt::spawn_blocking(move || {
+            std::fs::metadata(path).map(|m| meta(&m))
+        }))
+    }
+
+    fn write_atomic<'a>(
+        &'a self,
+        path: &'a Path,
+        bytes: &'a [u8],
+    ) -> BoxFuture<'a, io::Result<()>> {
+        let path = path.to_path_buf();
+        let bytes = bytes.to_vec();
+        Box::pin(rt::spawn_blocking(move || write_atomic(&path, &bytes)))
+    }
+}
+
+fn meta(m: &std::fs::Metadata) -> Meta {
+    Meta {
+        len: m.len(),
+        modified_ns: m
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos()),
+        is_dir: m.is_dir(),
+        is_file: m.is_file(),
+    }
+}
+
+/// A temporary file next to `path`, unique within this process and (by the
+/// pid) across processes.
+fn temp_path(path: &Path) -> io::Result<PathBuf> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "write_atomic: no file name"))?;
+    let mut tmp = std::ffi::OsString::from(".");
+    tmp.push(name);
+    tmp.push(format!(
+        ".{}.{}.tmp",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    Ok(path.with_file_name(tmp))
+}
+
+/// Temp file in the same directory, written and flushed to disk, then
+/// renamed over `path` (`MoveFileExW(REPLACE_EXISTING)` on Windows). The
+/// parent directory is created if missing (e.g. a fresh state dir).
+fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = temp_path(path)?;
+    let r = (|| {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, path)
+    })();
+    if r.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    r
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RealFs;
+    use os::Fs as _;
+
+    #[test]
+    fn read_write_metadata() {
+        let dir = std::env::current_dir()
+            .unwrap()
+            .join("../../target/term-fs-test")
+            .join(std::process::id().to_string());
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = dir.join("sub").join("state.txt");
+        let fs = RealFs;
+        rt::run(async {
+            fs.write_atomic(&file, b"one").await.unwrap();
+            assert_eq!(fs.read(&file).await.unwrap(), b"one");
+            fs.write_atomic(&file, b"second").await.unwrap();
+            assert_eq!(fs.read(&file).await.unwrap(), b"second");
+            let m = fs.metadata(&file).await.unwrap();
+            assert!(m.is_file && !m.is_dir);
+            assert_eq!(m.len, 6);
+            assert!(m.modified_ns.is_some());
+            assert!(fs.metadata(&dir).await.unwrap().is_dir);
+            assert_eq!(
+                fs.read(&dir.join("missing")).await.unwrap_err().kind(),
+                std::io::ErrorKind::NotFound
+            );
+        });
+        // No temporary files left behind.
+        let left: Vec<_> = std::fs::read_dir(dir.join("sub")).unwrap().collect();
+        assert_eq!(left.len(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

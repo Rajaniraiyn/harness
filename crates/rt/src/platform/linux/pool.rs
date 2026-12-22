@@ -1,38 +1,23 @@
-//! Lazy thread pools for Linux / Android (the kernel has no GCD / TP for futures).
+//! Lazy thread pools (the kernel has no GCD / thread pool for futures).
 //!
-//! Algorithm: one shared injector per lane (a [`LaneState`]: woken tasks
-//! before new ones), guarded by the same mutex as the sleep bookkeeping.
-//! Threads ([`Threads`]) start on demand up to a ceiling and exit after idling
-//! [`IDLE`]. Pushes and pops wake (or start) a worker only when the queue
-//! asks for one (async workers chain, blocking ones get one per job), and a
-//! wake makes a syscall only when a worker is actually parked. Async workers
-//! take paced batches and run each task as a worker turn (LIFO handoff, see
-//! `task`). Async tasks and blocking jobs use separate lanes so blocking work
-//! never starves futures.
+//! One shared injector per lane (a [`LaneState`]: woken tasks before new
+//! ones), guarded by the same mutex the parked threads wait on. Threads
+//! ([`Threads`]) start on demand up to a ceiling and exit after idling
+//! [`IDLE`]; a wake makes a syscall only when a worker is actually parked.
+//! Async tasks and blocking jobs use separate lanes so blocking work never
+//! starves futures. No periodic wakeups when idle, no spinning.
 //!
-//! Power: an idle worker waits at most [`IDLE`] once, then exits — no
-//! periodic wakeups when idle, no spinning. The default ceiling is
-//! `available_parallelism` (cgroup CPU quota and affinity aware); a worker
-//! blocked inside a task (`rt::run` in a task) does not count against it
-//! while it waits, so a stand-in can run what it waits for. Workers apply
-//! the runtime `Qos` once at start (the timer slack / nice / `SCHED_IDLE`
-//! mapping lives in `qos`).
+//! Class inheritance: a new thread inherits its creator's nice value,
+//! policy and timer slack, and an unprivileged thread cannot raise them
+//! back. So the shared epoll thread starts before any worker changes class,
+//! and a worker this crate moved to another class has the epoll thread
+//! create new workers instead ([`super::epoll::launch`]).
 //!
-//! Class inheritance: a new thread inherits its creator's nice value, policy
-//! and timer slack, and an unprivileged thread cannot raise them back. So the
-//! shared epoll thread starts before any worker changes its class, and a
-//! worker this crate moved to another class (a `Background` task waking a
-//! `Default` runtime, say) has the epoll thread create the new worker
-//! instead of creating it in its own class. Threads the application lowered
-//! itself still pass their class on to threads they create.
-//!
-//! Why not work stealing: the task state machine already coalesces wakes (a
-//! task is queued at most once), the LIFO slot keeps handoffs on-thread, and
-//! batched pops amortize the injector lock; per-worker queues would add
-//! stealing for little gain on I/O-bound tasks.
+//! No work stealing: the task state word coalesces wakes, the LIFO slot
+//! keeps handoffs on-thread and batched pops amortize the injector lock.
 
 use std::num::NonZeroUsize;
-use std::sync::{Arc, Condvar};
+use std::sync::{Arc, Condvar, PoisonError};
 use std::thread;
 use std::time::Duration;
 
@@ -44,9 +29,10 @@ use crate::queue::{Kind, Origin};
 
 /// How long an idle worker lingers before it exits.
 const IDLE: Duration = Duration::from_secs(10);
+/// Default blocking-lane cap.
 const DEFAULT_BLOCKING_MAX: usize = 512;
-/// Async workers poll arbitrary futures: 1 MiB reserve (Windows' default;
-/// only touched pages cost RSS). Blocking jobs run arbitrary user code: same.
+/// Workers run arbitrary futures / user code: 1 MiB reserve (only touched
+/// pages cost RSS).
 const WORKER_STACK: usize = 1 << 20;
 
 /// Async lane + blocking lane.
@@ -86,7 +72,7 @@ impl Scheduler for OsScheduler {
 
 /// A lane's threads: started on demand, parked on the lane lock when idle.
 pub(crate) struct Threads {
-    state: LaneState,
+    pub(super) state: LaneState,
     name: &'static str,
     /// How long a parked thread lingers before it exits.
     idle: Duration,
@@ -96,7 +82,13 @@ pub(crate) struct Threads {
 }
 
 impl Threads {
-    fn lane(name: &'static str, idle: Duration, qos: Qos, kind: Kind, max: usize) -> Arc<Self> {
+    pub(super) fn lane(
+        name: &'static str,
+        idle: Duration,
+        qos: Qos,
+        kind: Kind,
+        max: usize,
+    ) -> Arc<Self> {
         Arc::new(Self {
             state: LaneState::new(kind, max),
             name,
@@ -112,15 +104,13 @@ impl Threads {
             .name(lane.name.into())
             .stack_size(WORKER_STACK)
             .spawn(move || {
-                // Threads inherit the creator's class; Default needs no syscall.
+                // Threads inherit the creator's (neutral) class; Default needs no syscall.
                 if worker.qos != Qos::Default {
                     let _ = qos::set_current(worker.qos);
                 }
                 Self::work(&worker);
             });
         if spawned.is_err() {
-            // The same outcome whether this runs on the caller or on the
-            // epoll thread (a `launch`): never a panic left in a queue.
             lane.state.unstart();
         }
     }
@@ -130,7 +120,7 @@ impl Threads {
             let (q, t) = lane
                 .cvar
                 .wait_timeout(q, lane.idle)
-                .expect("rt: pool lock poisoned");
+                .unwrap_or_else(PoisonError::into_inner);
             (q, t.timed_out())
         });
     }
@@ -143,8 +133,7 @@ impl Submit for Threads {
         &self.state
     }
 
-    /// Start a counted thread whose class this crate left alone (see the
-    /// module docs).
+    /// Start a counted thread whose class this crate left alone.
     fn submit(self: &Arc<Self>) {
         let qos = self.qos;
         if qos != Qos::Default {
@@ -169,10 +158,11 @@ impl Submit for Threads {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(loom)))]
 mod tests {
-    use super::*;
+    use super::{Arc, Duration, Kind, LaneState, Origin, Qos, Runnable, Threads, thread};
     use crate::task::{self, JoinHandle, Schedule};
+    use std::future::Future;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct Sched(Arc<Threads>);
@@ -197,12 +187,11 @@ mod tests {
         h
     }
 
-    /// Pushes racing with workers going to sleep are never lost.
     #[test]
     fn no_lost_wakeup_under_churn() {
         let p = pool(4, Duration::from_millis(1));
         let done = Arc::new(AtomicUsize::new(0));
-        for round in 0..200 {
+        for round in 0..200u32 {
             let hs: Vec<_> = (0..8)
                 .map(|_| {
                     let d = Arc::clone(&done);
@@ -211,10 +200,8 @@ mod tests {
                     })
                 })
                 .collect();
-            for h in hs {
-                crate::run(h);
-            }
-            if round % 50 == 0 {
+            hs.into_iter().for_each(crate::run);
+            if round.is_multiple_of(50) {
                 thread::sleep(Duration::from_millis(3)); // let workers time out
             }
         }
@@ -224,11 +211,11 @@ mod tests {
     #[test]
     fn lazy_start_and_idle_shrink() {
         let p = pool(2, Duration::from_millis(20));
-        assert_eq!(p.state.lock().live(), 0, "lazy");
+        assert_eq!(p.state.lock().live, 0, "lazy");
         crate::run(spawn(&p, async {}));
-        assert!(p.state.lock().live() >= 1, "started on demand");
+        assert!(p.state.lock().live >= 1, "started on demand");
         let start = std::time::Instant::now();
-        while p.state.lock().live() > 0 {
+        while p.state.lock().live > 0 {
             assert!(
                 start.elapsed() < Duration::from_secs(5),
                 "workers never shrank"
@@ -238,24 +225,21 @@ mod tests {
     }
 
     /// A `Background` worker waking work onto a `Default` pool does not pass
-    /// its class to the worker that starts for it (an unprivileged thread
-    /// could never raise it back).
+    /// its class to the worker that starts for it.
     #[test]
     fn workers_do_not_inherit_a_lowered_creator() {
-        // The calling thread's (nice, policy): `/proc/thread-self/stat`
-        // fields 19 and 41. Both, since `Background` is `SCHED_IDLE` on Linux,
-        // which keeps the nice value as it was, and a nice band on Android.
+        // (nice, policy): `/proc/thread-self/stat` fields 19 and 41.
         let class = || {
-            let stat = std::fs::read_to_string("/proc/thread-self/stat").expect("stat");
+            let stat = std::fs::read_to_string("/proc/thread-self/stat").unwrap();
             let fields: Vec<&str> = stat
                 .rsplit_once(')')
-                .expect("comm")
+                .unwrap()
                 .1
                 .split_whitespace()
                 .collect();
             (fields[16].to_owned(), fields[38].to_owned())
         };
-        let base = thread::spawn(class).join().expect("baseline thread");
+        let base = thread::spawn(class).join().unwrap();
         let background = Threads::lane(
             "rt-test-bg",
             Duration::from_secs(1),
@@ -276,7 +260,9 @@ mod tests {
     fn shutdown_cancels_pending() {
         let p = pool(1, Duration::from_secs(1));
         p.state.close();
-        let h = spawn(&p, async { 1 });
-        assert!(h.is_finished(), "cancelled immediately");
+        assert!(
+            spawn(&p, async { 1 }).is_finished(),
+            "cancelled immediately"
+        );
     }
 }

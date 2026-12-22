@@ -1,28 +1,26 @@
+//! The request value: plain data, cheap to clone.
+
+use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue, Method};
 
 use crate::codec::{Encode, Text};
 use crate::error::NetError;
 use crate::options::RequestOptions;
 
-/// Outgoing HTTP or WebSocket request: plain data, which a caller can
-/// inspect, clone and retry. The builder methods that convert (`header`,
-/// `encoded`) fail where they are called. Sending checks the URL (its
-/// meaning depends on the client's `base_url`), adds the client's default
-/// headers and drops a `GET` / `HEAD` body.
+/// An HTTP request (also the WebSocket upgrade request).
 ///
-/// `Debug` (a log line) hides credentials: header values that are
-/// credentials ([`Self::header`]), URL userinfo, and the body, shown by
-/// length only.
+/// `Debug` hides URL userinfo, credential header values and the body.
 #[derive(Clone)]
+#[non_exhaustive]
 pub struct Request {
-    /// HTTP method (ignored for WebSocket upgrades).
+    /// Method.
     pub method: Method,
-    /// Absolute URL, or a path joined onto the client's `base_url`.
+    /// Absolute URL, or a path joined to [`crate::ClientOptions::base_url`].
     pub url: String,
-    /// Request headers (client defaults are added for names not set here).
+    /// Headers (client defaults fill in names not set here).
     pub headers: HeaderMap,
-    /// Request body (dropped for `GET` / `HEAD`).
-    pub body: Option<bytes::Bytes>,
+    /// Body; dropped for `GET` / `HEAD` and when empty.
+    pub body: Option<Bytes>,
     /// Per-request overrides.
     pub options: RequestOptions,
 }
@@ -33,24 +31,24 @@ impl std::fmt::Debug for Request {
             .field("method", &self.method)
             .field("url", &crate::util::RedactedUrl(&self.url))
             .field("headers", &crate::util::RedactedHeaders(&self.headers))
-            .field("body", &self.body.as_ref().map(bytes::Bytes::len))
+            .field("body", &self.body.as_ref().map(Bytes::len))
             .field("options", &self.options)
             .finish()
     }
 }
 
 impl Request {
-    /// `GET url`.
+    /// A `GET`.
     pub fn get(url: impl Into<String>) -> Self {
         Self::new(Method::GET, url)
     }
 
-    /// `POST url`.
+    /// A `POST`.
     pub fn post(url: impl Into<String>) -> Self {
         Self::new(Method::POST, url)
     }
 
-    /// `method url` with no headers or body.
+    /// Any method, no headers, no body.
     pub fn new(method: Method, url: impl Into<String>) -> Self {
         Self {
             method,
@@ -61,15 +59,10 @@ impl Request {
         }
     }
 
-    /// Set (replace) a header from strings or typed values; `headers.append`
-    /// adds a repeated one. Credentials (`authorization`, `cookie`,
-    /// `x-api-key`, `api-key`, `x-goog-api-key`, …) are marked sensitive:
-    /// `Debug` hides them, and a redirect to another origin drops them. Any
-    /// other header becomes one with
-    /// [`HeaderValue::set_sensitive`](http::HeaderValue::set_sensitive).
+    /// Set (replace) a header. Credential names are marked sensitive.
     ///
     /// # Errors
-    /// [`NetError::Invalid`] for a name or value no header can hold.
+    /// [`NetError::Invalid`] for an invalid name or value.
     pub fn header<K, V>(mut self, name: K, value: V) -> Result<Self, NetError>
     where
         HeaderName: TryFrom<K>,
@@ -86,30 +79,27 @@ impl Request {
         Ok(self)
     }
 
-    /// Body bytes, sent as they are (no `Content-Type` is added).
+    /// A raw body (no `Content-Type`).
     #[must_use]
-    pub fn body(mut self, body: impl Into<bytes::Bytes>) -> Self {
+    pub fn body(mut self, body: impl Into<Bytes>) -> Self {
         self.body = Some(body.into());
         self
     }
 
-    /// UTF-8 body from [`Text`] / `&str` / `String`, as
-    /// `text/plain; charset=utf-8`.
+    /// A UTF-8 text body with `Content-Type: text/plain; charset=utf-8`.
     #[must_use]
     pub fn text(mut self, value: impl Into<Text>) -> Self {
         self.headers.insert(
             http::header::CONTENT_TYPE,
             HeaderValue::from_static(Text::CONTENT_TYPE),
         );
-        self.body(bytes::Bytes::from(value.into()))
+        self.body(Bytes::from(value.into()))
     }
 
-    /// `value` encoded with `codec` as the body, with the codec's
-    /// `Content-Type`.
+    /// A body encoded by `codec`, with its content type.
     ///
     /// # Errors
-    /// The codec's encoding error, or [`NetError::Invalid`] for a content
-    /// type no header can hold.
+    /// An invalid content type ([`NetError::Invalid`]) or the codec's error.
     pub fn encoded<T: ?Sized, C: Encode<T>>(
         mut self,
         value: &T,
@@ -148,9 +138,9 @@ mod tests {
             fn content_type(&self) -> Option<&'static str> {
                 Some(self.0)
             }
-            fn encode(&self, (): &()) -> Result<bytes::Bytes, NetError> {
+            fn encode(&self, (): &()) -> Result<Bytes, NetError> {
                 if self.1 {
-                    Ok(bytes::Bytes::from_static(b"{}"))
+                    Ok(Bytes::from_static(b"{}"))
                 } else {
                     Err(NetError::Protocol("unencodable".into()))
                 }
@@ -165,6 +155,11 @@ mod tests {
             .unwrap();
         assert_eq!(req.headers.get(http::header::CONTENT_TYPE).unwrap(), "a/b");
         assert_eq!(req.body.as_deref(), Some(&b"{}"[..]));
+        let req = Request::post("https://x").text("hi");
+        assert_eq!(
+            req.headers.get(http::header::CONTENT_TYPE).unwrap(),
+            Text::CONTENT_TYPE
+        );
     }
 
     #[test]
@@ -185,23 +180,6 @@ mod tests {
     }
 
     #[test]
-    fn credentials_are_hidden_from_debug() {
-        let req = Request::get("https://x")
-            .header("authorization", "Bearer s3cret")
-            .and_then(|r| r.header("x-api-key", "k3y"))
-            .and_then(|r| r.header("x-keep", "visible"))
-            .unwrap();
-        let shown = format!("{req:?}");
-        assert!(
-            !shown.contains("s3cret") && !shown.contains("k3y"),
-            "{shown}"
-        );
-        assert!(shown.contains("visible"), "{shown}");
-    }
-
-    /// Debug hides credentials however they got in: inserted straight into
-    /// the public map, marked sensitive by the caller, or in the URL.
-    #[test]
     fn debug_redacts_every_path_in() {
         let mut req = Request::post("https://user:pa55@x.example/p?q").body("b0dy");
         req.headers.insert(
@@ -213,11 +191,20 @@ mod tests {
         req.headers.insert("x-custom-auth", custom);
         req.headers
             .insert("api-key", HeaderValue::from_static("azur3"));
+        let req = req
+            .header("x-api-key", "k3y")
+            .unwrap()
+            .header("x-keep", "visible")
+            .unwrap();
         let shown = format!("{req:?}");
-        for secret in ["s3cret", "t0ken", "azur3", "pa55", "user", "b0dy"] {
+        for secret in ["s3cret", "t0ken", "azur3", "k3y", "pa55", "user", "b0dy"] {
             assert!(!shown.contains(secret), "{secret} in {shown}");
         }
-        assert!(shown.contains("x.example/p?q"), "{shown}");
-        assert!(shown.contains("x-custom-auth"), "{shown}");
+        assert!(
+            shown.contains("x.example/p?q")
+                && shown.contains("x-custom-auth")
+                && shown.contains("visible"),
+            "{shown}"
+        );
     }
 }

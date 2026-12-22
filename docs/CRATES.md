@@ -1,0 +1,226 @@
+# Crates and their contracts
+
+Read with [ARCHITECTURE.md](ARCHITECTURE.md) and [VERIFICATION.md](VERIFICATION.md).
+Behaviour references: [reference/](reference/). Where this file and a reference
+doc disagree, this file wins (it records deliberate changes).
+
+```
+pure (no OS, no clock, #![forbid(unsafe_code)], root clippy.toml guard rails)
+  text ── graphemes, width
+  vt ──── bytes / console records → vt::Input            (keys types done)
+  edit ── buffer, tokens, undo, kill ring, history, menu, keymap   (dep: text, vt)
+  paint ─ prompt-region frames + transcript into scrollback        (dep: text)
+  screen  VT screen model: test oracle + simulator's terminal     (dep: text)
+  find ── .git/index → candidates, fuzzy ranking                   (no deps)
+  os ──── capability traits: Terminal, Fs, Env, Size, TermEvent    (done; dep: vt)
+async glue (no OS calls of its own; time and tasks via rt)
+  app ─── REPL session, mentions, slash commands, agent turns      (dep: all pure, os, rt, net)
+OS shell (may use unsafe + OS APIs; own clippy.toml)
+  rt ──── runtime on the OS scheduler + `sim` feature backend      (dep: qos)
+  qos ─── per-thread scheduling intent
+  net ─── HTTP/SSE/WS client on OS stacks + pluggable Transport    (dep: rt, qos)
+  term ── os::Terminal on termios / Windows console                (dep: rt, vt, os)
+  sim ─── deterministic world + `dst` seed runner                  (dep: everything)
+bin
+  harness (src/) ─ CLI (lexopt), wires real capabilities into app
+```
+
+Time in pure crates is `core::time::Duration` since a caller-chosen epoch.
+Async glue gets it from `rt::now()` (`rt::Instant::since_origin()`).
+
+---
+
+## rt
+
+Reference: [find-rt-qos.md §2](reference/find-rt-qos.md). Same API and backends
+(Windows Thread Pool + IOCP socket notifications, GCD, Linux lazy pool + epoll +
+timerfd), with these deliberate changes:
+
+```rust
+// time — every runtime (real or sim) has a clock; never std::time::Instant in callers
+pub struct Instant(/* ns since the runtime's origin */);   // Copy, Ord, Hash, Debug
+impl Instant { pub fn since_origin(self) -> Duration; pub fn checked_duration_since(self, earlier) -> Option<Duration>;
+               pub fn saturating_duration_since(self, earlier) -> Duration; }
+impl Add<Duration> / Sub<Duration> / AddAssign<Duration> for Instant
+pub fn now() -> Instant;                           // current runtime's clock
+pub fn sleep(Duration) -> Sleep; pub fn sleep_until(Instant) -> Sleep;   // Sleep { deadline, is_elapsed, reset }
+pub fn timeout<F>(limit: impl Into<Option<Duration>>, f: F) -> Timeout<F>; // Output = Result<F::Output, Elapsed>
+// tasks
+pub fn run<F: Future>(f: F) -> F::Output;
+pub fn spawn<F: Future + Send + 'static>(f: F) -> JoinHandle<F::Output>;
+pub fn spawn_blocking<F: FnOnce() -> R + Send + 'static, R: Send + 'static>(f: F) -> JoinHandle<R>;
+pub fn os_callback<R>(f: impl FnOnce() -> R) -> Option<R>;
+pub struct Runtime; pub struct Builder;            // qos, worker_ceiling, blocking_concurrency
+pub struct JoinHandle<T>;                          // Future + Unpin + Send + Sync; abort(), is_finished()
+// io (readiness, sticky) — Unix fds, Windows sockets; Windows HandleWait for kernel objects
+pub struct Interest; pub struct ReadyEvent; pub struct Registration;
+// sync
+pub mod sync { pub mod oneshot; }
+// entropy
+pub fn random_u64() -> u64;                        // OS entropy; seeded under sim
+// simulation (cargo feature "sim")
+#[cfg(feature = "sim")] pub mod sim;
+```
+
+`rt::sim` (feature `sim`):
+
+* `Sim::new(seed: u64)`, `Sim::block_on(f)`: runs `f` and every task it spawns
+  on **one thread**; virtual clock starts at 0. When no task is runnable the
+  clock jumps to the earliest timer; when nothing is runnable and no timer is
+  armed the run is **deadlocked** → `block_on` panics with the list of live
+  tasks (a DST failure, not a hang).
+* Scheduling: among runnable tasks the next one is chosen with the seeded RNG
+  (`Policy::Random`, default) or FIFO (`Policy::Fifo`). Timers firing at the
+  same instant fire in arm order. Same seed ⇒ same poll order, byte for byte.
+* `spawn_blocking` runs the closure as a task on the sim thread.
+  `Registration` / `HandleWait` return `Unsupported` under sim (the world uses
+  channels, not fds). `os_callback` just calls `f`.
+* `rt::now()`, `sleep`, `timeout`, `spawn`, `random_u64` dispatch to the sim
+  when called inside `Sim::block_on` (thread-local current runtime), otherwise
+  to the real runtime. Without the feature there is no dispatch cost.
+* `sim::rng()` gives the world access to the same seeded stream; `sim::trace()`
+  records (time, task id, event) for determinism checks.
+* Waking a sim task from another thread is a bug → panic.
+
+## qos
+
+Reference §3. Same API (`Qos` classes, per-thread apply, OS mappings).
+
+## net
+
+References: [net-core.md](reference/net-core.md), [net-backends.md](reference/net-backends.md).
+Same public API (Client, ClientOptions, Request, Response, BodyStream, Frames,
+SseDecoder, LineDecoder, codecs, Text, WsConnection/WsMessage, NetError, per-OS
+ext traits). Deliberate changes:
+
+* Backends: Linux libcurl (dlopen), Apple NSURLSession, Windows **WinHTTP only**
+  (no Winsock/QUIC stack), Android out of scope for now (`Unsupported`).
+* The backend contract is a public trait, so the simulator can plug in:
+
+```rust
+pub mod transport {
+    pub struct Prepared { /* as in the reference: method, url, uri, headers, body, redirects, timeouts, use_cookies, decompress, h3 */ }
+    pub struct ChunkSender;  pub struct Head;  pub struct HeadInfo;  pub enum Chunk<'a>;  pub enum Pushed;
+    pub trait BodyControl: Send + Sync + 'static { fn set_paused(&self, paused: bool); fn cancel(&self); }
+    pub trait Transport: Send + Sync + 'static {
+        fn start(&self, req: Prepared, tx: ChunkSender) -> Result<(), NetError>;
+        fn connect_ws(&self, req: Prepared) -> os::BoxFuture<'static, Result<Box<dyn WsTransport>, NetError>>;
+    }
+    pub trait WsTransport: Send + Sync + Debug { fn send(&self, m: WsMessage) -> BoxFuture<'_, Result<(), NetError>>;
+        fn recv(&self) -> BoxFuture<'_, Result<WsMessage, NetError>>; fn close(&self, code: u16, reason: &str) -> BoxFuture<'_, Result<(), NetError>>; }
+}
+ClientOptions::transport(Arc<dyn Transport>)   // default: the platform backend
+```
+
+* All deadlines use `rt` timers, so under `rt::sim` they run on virtual time.
+* Pure parts (SSE, line framing, Alt-Svc parse/merge/serialize, policy: redirects,
+  URL join, expected length, header rules) live in modules with no OS
+  dependencies and carry the properties from net-core.md §8.
+
+## term
+
+Reference: [input-and-repl.md §6](reference/input-and-repl.md). Implements
+`os::Terminal` for Unix (termios via rustix, SIGWINCH/SIGCONT self-pipe, fd
+readiness through `rt::Registration`, restore on panic and fatal signals,
+`Modes::restore` written from the handler) and Windows (console modes,
+`ReadConsoleInputW` records decoded with `vt::win32` → `TermEvent::Inputs`, or
+VT input → `TermEvent::Bytes`; `rt::windows::HandleWait`; console-close
+restore). Non-interactive stdin yields `TermEvent::Bytes` of whatever arrives.
+Also `term::RealFs` implementing `os::Fs` over `rt::spawn_blocking`.
+
+## vt
+
+Reference §2. A non-blocking `Decoder` (the reference's `Pending`):
+`extend(&[u8])` / `spare`+`commit`, `next(now) -> Step { Input(vt::Input) | NeedMore { deadline: Option<Duration> } }`,
+`expire(now)`. Plus `vt::win32`: pure decoding of console key records (a plain
+struct mirror of `KEY_EVENT_RECORD`, no windows-sys) and paste coalescing.
+Deliberate changes: decode kitty keyboard `CSI u` fully (Shift kept, event
+types/alternate keys parsed, release events dropped), F-keys and Insert, focus
+`CSI I`/`CSI O` → `Input::Focus`, `Report` replies (DECRPM, DA1, kitty flags,
+CPR). Encoders for what we request: `vt::modes::{enable, restore}` bytes.
+
+## edit
+
+Reference §3, §5.1. Pure editor model: `Buffer` (text, cursor, atomic tokens,
+dirty-row tracking, `rev`), `History`, `Menu`, `Action`, `default_action(KeyEvent)`,
+`Editor::apply(Action) -> Outcome`. Deliberate additions: undo/redo (grouped by
+edit kind, tokens restored), kill ring + yank / yank-pop, transpose, history
+serialization (pure `to_bytes`/`from_bytes`; the app persists it via `os::Fs`),
+reverse history search state machine. Every op keeps the invariants in
+input-and-repl.md §8 (9–18); `Editor::check()` asserts them.
+
+## paint
+
+Reference §4, §5.2. Pure painter: `Painter::frame(&View, Size, &mut Vec<u8>)`,
+cursor-only frames, `print_above(&[Line], Size, &mut Vec<u8>)` (the transcript
+goes into the terminal's scrollback above the prompt region — the reference
+lacked this), `finish(&View, Size, &mut Vec<u8>)` (final frame shows the whole
+submitted input, not the 8-row window), OSC 133 marks, synchronized output.
+`View` is plain data (prompt, text, cursor, token ranges + labels, placeholder,
+menu items + selection + anchor column, footer hint) so paint does not depend
+on edit. `Line`/`Span`/`Style` are the styled-text types for the transcript.
+
+## screen
+
+A VT screen model good enough to be the oracle for paint and the simulator's
+terminal: printable text with wide chars and xterm autowrap (pending-wrap),
+CR/LF/BS/TAB, scrolling into a scrollback buffer, CUU/CUD/CUF/CUB/CHA/CUP/VPA,
+EL/ED, SGR (tracked per cell), DECSET/DECRST tracking (25, 2004, 2026, 1004, kitty
+push/pop), OSC 133 marks recorded, BEL counted, resize (no reflow, and an
+optional reflow mode). Queries: cursor, row text, cell, scrollback, modes.
+Unknown sequences are recorded, never panic.
+
+## find
+
+Reference: [find-rt-qos.md §1](reference/find-rt-qos.md). Same index parsing
+(v2–v4, SHA-1/SHA-256, sparse/skip-worktree), folder synthesis, two-stage
+ranking (mask prefilter, greedy, fzf-v2 DP rescoring of the best `limit × 8`),
+same bonuses and tie-breaks. Pure: discovery takes the start path and an
+`&dyn os::Fs`-like closure set or the bytes it needs, so it runs under sim.
+
+## app
+
+The REPL: reads `os::Terminal` events, decodes with `vt`, edits with `edit`,
+paints with `paint`; mentions via `find` (index loaded through `os::Fs`),
+`/` commands menu, agent turns streaming over `net`, transcript printed above
+the prompt with `Painter::print_above`. Non-interactive: plain lines in, plain
+replies out.
+
+Entry point (stable contract for the binary and the simulator):
+
+```rust
+pub struct Caps {
+    pub term: Box<dyn os::Terminal>,
+    pub fs: std::sync::Arc<dyn os::Fs>,
+    pub env: os::Env,
+    pub net: net::Client,          // the simulator passes a Client built with a SimTransport
+}
+pub struct Config {                // parsed by the binary's CLI
+    pub agent: AgentConfig,        // Echo (default, local) | Endpoint { url, model, api_key: Option<String> }
+    pub first_message: Option<String>,
+    pub history_file: bool,        // persist history under env.state_dir
+}
+pub async fn run(caps: Caps, config: Config) -> std::io::Result<i32>;   // exit status
+```
+
+* Runs entirely on `rt` (time via `rt::now`/`rt::sleep`, tasks via `rt::spawn`),
+  so under `rt::sim` the whole session is deterministic.
+* After every handled event, in debug builds and under sim, it calls
+  `Editor::check()` and `Painter::check()` (invariant oracles).
+* Agent turns: `Echo` streams the user's text back word by word with a small
+  `rt::sleep` between words (exercises the streaming path offline);
+  `Endpoint` POSTs an OpenAI-compatible `/v1/chat/completions` request with
+  `stream: true` and renders `choices[0].delta.content` from the SSE stream.
+  JSON is a tiny hand-written encoder + streaming field extractor in `app`
+  (no serde in the binary). Esc / Ctrl+C during a turn cancels it (drops the
+  body → transport cancel).
+* Commands: `/help`, `/clear`, `/model <name>`, `/exit` (menu at line start).
+
+## sim
+
+A `World` on `rt::sim`: `SimTerminal` (a `screen::Screen` + scripted typist with
+timing jitter, resizes at any byte, short writes), `SimFs` (in-memory tree incl.
+a generated `.git/index`), `SimTransport` (scripted servers: SSE/JSON with chunk
+splits, stalls, resets, timeouts). Scenario generators from the seed; oracles
+after every step; `dst` binary: `--seeds N`, `--seed S` (replay + trace),
+`--check-determinism` (each seed twice, traces equal).

@@ -1,6 +1,5 @@
-//! Windows: thread priority + power throttling (`EcoQoS` / `HighQoS`) + background mode.
-//!
-//! The per-class table is [`knobs`].
+//! Windows: thread priority + power throttling (`EcoQoS` / `HighQoS`) +
+//! background mode. The per-class table is [`knobs`].
 
 use std::cell::Cell;
 use std::io;
@@ -28,20 +27,19 @@ thread_local! {
     static HIGH_QOS_SET: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Calling-thread pseudo-handle (no close needed).
-#[inline]
+/// The calling thread's pseudo-handle (never closed).
 fn this_thread() -> HANDLE {
     // SAFETY: no preconditions.
     unsafe { GetCurrentThread() }
 }
 
 fn set_priority(priority: THREAD_PRIORITY, benign: u32) -> io::Result<()> {
-    // SAFETY: valid thread pseudo-handle; plain integer argument.
+    // SAFETY: valid pseudo-handle; plain integer argument.
     if unsafe { SetThreadPriority(this_thread(), priority) } != 0 {
         return Ok(());
     }
     let err = io::Error::last_os_error();
-    if err.raw_os_error() == Some(benign as i32) {
+    if benign != 0 && err.raw_os_error() == Some(benign as i32) {
         Ok(())
     } else {
         Err(err)
@@ -51,8 +49,8 @@ fn set_priority(priority: THREAD_PRIORITY, benign: u32) -> io::Result<()> {
 /// Every priority / low-power knob for one class.
 #[derive(Debug, Clone, Copy)]
 struct Knobs {
-    /// Thread priority; `None` = background mode (lowers CPU, I/O and memory
-    /// priority together; left via `THREAD_MODE_BACKGROUND_END`).
+    /// Thread priority; `None` = background mode (CPU, I/O and memory
+    /// priority low together; left via `THREAD_MODE_BACKGROUND_END`).
     priority: Option<THREAD_PRIORITY>,
     /// Execution-speed throttling: `Some(true)` = `EcoQoS`, `Some(false)` =
     /// `HighQoS` (never throttle), `None` = the OS decides.
@@ -79,6 +77,7 @@ const fn masks(eco: Option<bool>, flags: u32) -> (u32, u32) {
     }
 }
 
+/// Send the power hint; true if it was accepted.
 fn set_throttling(eco: Option<bool>) -> bool {
     if NO_THROTTLING.load(Ordering::Relaxed) {
         return false;
@@ -89,7 +88,7 @@ fn set_throttling(eco: Option<bool>) -> bool {
         ControlMask: control,
         StateMask: state,
     };
-    // SAFETY: calling-thread pseudo-handle; `info` matches the class's layout and size.
+    // SAFETY: calling-thread pseudo-handle; `info` has the layout and size of the class.
     let ok = unsafe {
         SetThreadInformation(
             this_thread(),
@@ -98,7 +97,7 @@ fn set_throttling(eco: Option<bool>) -> bool {
             size_of::<THREAD_POWER_THROTTLING_STATE>() as u32,
         )
     };
-    // Throttling is a hint: only remember "unsupported" so we stop retrying.
+    // A hint: only remember "unsupported" so we stop retrying.
     if ok == 0 && io::Error::last_os_error().raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32)
     {
         NO_THROTTLING.store(true, Ordering::Relaxed);
@@ -109,13 +108,14 @@ fn set_throttling(eco: Option<bool>) -> bool {
 #[cold]
 pub(crate) fn apply(prev: Option<Qos>, qos: Qos) -> io::Result<()> {
     let Knobs { priority, eco } = knobs(qos);
-    // The two high classes differ only in thread priority. Reuse the hint
-    // only after success so a transient failure is retried on the next switch.
+    // The two high classes differ only in priority: reuse the `HighQoS` hint
+    // only after it succeeded, so a transient failure is retried.
     if eco == Some(false) {
         if !matches!(prev, Some(Qos::UserInitiated | Qos::UserInteractive)) || !HIGH_QOS_SET.get() {
             HIGH_QOS_SET.set(set_throttling(eco));
         }
     } else {
+        HIGH_QOS_SET.set(false);
         set_throttling(eco);
     }
     let Some(priority) = priority else {

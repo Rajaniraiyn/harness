@@ -1,0 +1,20 @@
+[package]
+name = "text"
+description = "Grapheme segmentation and terminal display width (pure)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# v1 uses the ecosystem tables (UAX #29, EastAsianWidth). The reference saved
+# ~23 KB with a generated table; that is a measured follow-up, not a v1 goal.
+unicode-segmentation = { workspace = true }
+unicode-width = { workspace = true }
+
+[dev-dependencies]
+bolero = { workspace = true }

@@ -1,0 +1,476 @@
+#!/usr/bin/env python3
+"""q: a build/verification queue so parallel agents (and you) don't choke the machine.
+
+    scripts/q cargo test -p vt            # queue (or join) a job, stream its log, exit with its code
+    scripts/q cargo kani -p text
+    scripts/q status                      # running and waiting jobs, per lane
+    scripts/q clean                       # drop stale entries and logs older than a day
+
+Lanes (each FIFO):
+  build  Q_SLOTS (2) slots. Miri, fuzzing/bolero, --release and build-std take
+         both. Each run: MemoryMax=Q_MEM (4G), MemorySwapMax=Q_SWAP (1G),
+         timeout Q_TIMEOUT s (1800).
+  kani   1 slot. MemoryMax=Q_KANI_MEM (5G), no swap (CBMC that outgrows the
+         cap dies at once instead of thrashing), timeout Q_KANI_TIMEOUT s (900).
+  Worst case 2×4G + 5G stays inside 15G of RAM; a fast `check` never waits
+  behind a 20-minute proof.
+
+Batching: when a build-lane job starts it claims every waiting job of the same
+shape (same cargo subcommand, flags, toolchain and build-relevant env; only the
+`-p` packages differ) and runs ONE cargo invocation over the union of packages.
+
+Robustness:
+  * Jobs run in a detached executor (own session, own systemd scope), so a
+    caller that is killed (e.g. a tool timeout) does not kill the job.
+  * Asking for an identical job that is already waiting or running joins it
+    instead of queueing a second copy; you get its log and exit code.
+  * A waiting job is dropped only when every caller waiting on it is gone; a
+    running job whose executor died goes back to the queue.
+  * CARGO_BUILD_JOBS = Q_JOBS (nproc / slots), CPUWeight=40, so the desktop
+    stays responsive.
+"""
+
+from __future__ import annotations
+
+import fcntl
+import hashlib
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+QDIR = ROOT / "target" / "q"
+PENDING, RUNNING, DONE, LOGS, SLOTS, WAITERS = (
+    QDIR / d for d in ("pending", "running", "done", "logs", "slots", "waiters")
+)
+CPUS = os.cpu_count() or 4
+LANES = {
+    "build": {
+        "slots": max(1, int(os.environ.get("Q_SLOTS", "2"))),
+        "mem": os.environ.get("Q_MEM", "4G"),
+        "swap": os.environ.get("Q_SWAP", "1G"),
+        "timeout": int(os.environ.get("Q_TIMEOUT", "1800")),
+    },
+    "kani": {
+        "slots": 1,
+        "mem": os.environ.get("Q_KANI_MEM", "5G"),
+        "swap": "0",
+        "timeout": int(os.environ.get("Q_KANI_TIMEOUT", "900")),
+    },
+}
+JOBS = os.environ.get("Q_JOBS", str(max(2, CPUS // LANES["build"]["slots"])))
+POLL = 0.5
+
+KEY_ENV_PREFIXES = ("RUSTFLAGS", "RUSTDOCFLAGS", "RUSTUP_TOOLCHAIN", "CARGO_PROFILE", "CARGO_FEATURE", "KANI", "BOLERO", "MIRI")
+HEAVY_WORDS = ("miri", "fuzz", "bolero", "--release", "build-std")
+MERGEABLE = {"check", "clippy", "test", "build", "nextest", "doc"}
+
+
+# ── small helpers ────────────────────────────────────────────────────────────
+
+
+def setup() -> None:
+    for d in (PENDING, RUNNING, DONE, LOGS, SLOTS, WAITERS):
+        d.mkdir(parents=True, exist_ok=True)
+
+
+def alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def read_json(p: Path) -> dict | None:
+    try:
+        return json.loads(p.read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def write_json(p: Path, data: dict) -> None:
+    tmp = p.with_suffix(f".tmp{os.getpid()}")
+    tmp.write_text(json.dumps(data))
+    os.replace(tmp, p)
+
+
+def split_packages(argv: list[str]) -> tuple[list[str], list[str]]:
+    rest, pkgs, i = [], [], 0
+    while i < len(argv):
+        a = argv[i]
+        if a in ("-p", "--package") and i + 1 < len(argv):
+            pkgs.append(argv[i + 1])
+            i += 2
+            continue
+        if a.startswith("--package="):
+            pkgs.append(a.split("=", 1)[1])
+        elif a.startswith("-p") and len(a) > 2 and not a.startswith("--"):
+            pkgs.append(a[2:])
+        else:
+            rest.append(a)
+        i += 1
+    return rest, pkgs
+
+
+def subcommand(argv: list[str]) -> str:
+    for a in argv[1:]:
+        if a.startswith(("+", "-")):
+            continue
+        return a
+    return ""
+
+
+def key_env(env: dict[str, str]) -> dict[str, str]:
+    return {k: v for k, v in sorted(env.items()) if k.startswith(KEY_ENV_PREFIXES)}
+
+
+def ident(job: dict) -> str:
+    """Identical-job key: exact argv, cwd and build-relevant env."""
+    return hashlib.sha256(json.dumps([job["argv"], job["cwd"], key_env(job["env"])]).encode()).hexdigest()
+
+
+def batch_key(job: dict) -> str | None:
+    argv = job["argv"]
+    if job["lane"] != "build" or not argv or Path(argv[0]).name != "cargo" or subcommand(argv) not in MERGEABLE:
+        return None
+    rest, pkgs = split_packages(argv)
+    if not pkgs or "--workspace" in rest or "--all" in rest:
+        return None
+    return hashlib.sha256(json.dumps([rest, key_env(job["env"]), job["cwd"]]).encode()).hexdigest()
+
+
+def lane_of(argv: list[str]) -> str:
+    return "kani" if "kani" in argv[:3] or subcommand(argv) == "kani" else "build"
+
+
+def weight(job: dict) -> int:
+    if job["lane"] != "build":
+        return 1
+    joined = " ".join(job["argv"])
+    return LANES["build"]["slots"] if any(w in joined for w in HEAVY_WORDS) else 1
+
+
+# ── queue state ──────────────────────────────────────────────────────────────
+
+
+def waiters_alive(jid: str) -> bool:
+    d = WAITERS / jid
+    if not d.exists():
+        return False
+    live = False
+    for w in d.iterdir():
+        if alive(int(w.name)):
+            live = True
+        else:
+            w.unlink(missing_ok=True)
+    return live
+
+
+def add_waiter(jid: str) -> None:
+    d = WAITERS / jid
+    d.mkdir(parents=True, exist_ok=True)
+    (d / str(os.getpid())).touch()
+
+
+def drop_waiter(jid: str) -> None:
+    (WAITERS / jid / str(os.getpid())).unlink(missing_ok=True)
+
+
+def pending(lane: str | None = None) -> list[tuple[str, dict]]:
+    out = []
+    for p in sorted(PENDING.glob("*.json")):
+        job = read_json(p)
+        if job is None:
+            continue
+        if not waiters_alive(p.stem):
+            p.unlink(missing_ok=True)  # nobody is waiting for it any more
+            shutil.rmtree(WAITERS / p.stem, ignore_errors=True)
+            continue
+        if lane is None or job["lane"] == lane:
+            out.append((p.stem, job))
+    return out
+
+
+def recover() -> None:
+    for p in RUNNING.glob("*.json"):
+        job = read_json(p)
+        if job is None or (DONE / p.name).exists():
+            continue
+        pid = job.get("executor", 0)
+        if pid == -1 and time.time() - p.stat().st_mtime < 10:
+            continue  # its executor is being spawned right now
+        if not alive(pid):
+            try:
+                os.rename(p, PENDING / p.name)  # executor died: run it again
+            except FileNotFoundError:
+                pass
+
+
+def find_identical(job: dict) -> str | None:
+    want = ident(job)
+    for d in (RUNNING, PENDING):
+        for p in sorted(d.glob("*.json")):
+            other = read_json(p)
+            if other is not None and ident(other) == want:
+                return p.stem
+    return None
+
+
+class Slots:
+    def __init__(self, lane: str) -> None:
+        self.lane = lane
+        self.files: list = []
+
+    def take(self, n: int) -> bool:
+        for i in range(LANES[self.lane]["slots"]):
+            if len(self.files) == n:
+                break
+            f = open(SLOTS / f"{self.lane}-{i}.lock", "w")
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self.files.append(f)
+            except BlockingIOError:
+                f.close()
+        if len(self.files) == n:
+            return True
+        self.close()
+        return False
+
+    def fds(self) -> list[int]:
+        return [f.fileno() for f in self.files]
+
+    def close(self) -> None:
+        for f in self.files:
+            f.close()  # the executor keeps its inherited copy (and the lock)
+        self.files = []
+
+
+# ── executor (detached) ──────────────────────────────────────────────────────
+
+
+def wrap(argv: list[str], lane: str) -> list[str]:
+    cfg = LANES[lane]
+    cmd = ["timeout", "--signal=TERM", "--kill-after=30", str(cfg["timeout"]), *argv]
+    if shutil.which("systemd-run") and sys.platform.startswith("linux"):
+        return [
+            "systemd-run", "--user", "--scope", "--quiet", "--collect",
+            "-p", f"MemoryMax={cfg['mem']}", "-p", f"MemorySwapMax={cfg['swap']}", "-p", "CPUWeight=40",
+            "--", *cmd,
+        ]
+    return cmd
+
+
+def execute(jid: str) -> int:
+    me = read_json(RUNNING / f"{jid}.json")
+    if me is None:
+        return 1
+    me["executor"] = os.getpid()
+    write_json(RUNNING / f"{jid}.json", me)
+    batch = [(jid, me)]
+    key = batch_key(me)
+    if key is not None:
+        for oid, other in pending("build"):
+            if batch_key(other) != key:
+                continue
+            try:
+                os.rename(PENDING / f"{oid}.json", RUNNING / f"{oid}.json")
+            except FileNotFoundError:
+                continue
+            other["executor"] = os.getpid()
+            write_json(RUNNING / f"{oid}.json", other)
+            batch.append((oid, other))
+    argv = list(me["argv"])
+    if len(batch) > 1:
+        rest, _ = split_packages(argv)
+        pkgs: list[str] = []
+        for _, job in batch:
+            for p in split_packages(job["argv"])[1]:
+                if p not in pkgs:
+                    pkgs.append(p)
+        cut = rest.index("--") if "--" in rest else len(rest)
+        argv = rest[:cut] + [x for p in pkgs for x in ("-p", p)] + rest[cut:]
+    lane = me["lane"]
+    note = f"  (batched {len(batch)} jobs)" if len(batch) > 1 else ""
+    code = run_one(argv, me, lane, LOGS / f"{jid}.log", note)
+    if code != 0 and len(batch) > 1:
+        # One crate's error must not fail the others: re-run each job alone
+        # (warm cache, so this is quick) and give each its own result.
+        for oid, job in batch:
+            log_path = LOGS / f"{oid}.log"
+            if log_path.is_symlink() or oid != jid:
+                log_path.unlink(missing_ok=True)
+            with open(log_path, "a") as log:
+                log.write(f"[q] batched run failed (exit {code}); re-running this job alone\n")
+            c = run_one(job["argv"], job, lane, log_path, "")
+            finish([oid], c, log_path)
+        return code
+    finish([b for b, _ in batch], code, LOGS / f"{jid}.log")
+    return code
+
+
+def run_one(argv: list[str], job: dict, lane: str, log_path: Path, note: str) -> int:
+    cfg = LANES[lane]
+    env = dict(job["env"])
+    env["CARGO_BUILD_JOBS"] = JOBS
+    real_cargo = Path.home() / ".cargo" / "bin" / "cargo"
+    if "miri" in argv and real_cargo.exists():
+        env["CARGO"] = str(real_cargo)  # Miri's sysroot build breaks under the cargo wrapper
+        if Path(argv[0]).name == "cargo":
+            argv = [str(real_cargo), *argv[1:]]
+    with open(log_path, "a") as log:
+        log.write(f"[q] {lane}: {' '.join(argv)}{note}\n")
+        log.flush()
+        proc = subprocess.Popen(wrap(argv, lane), cwd=job["cwd"], env=env, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+        code = proc.wait()
+        if code == 124:
+            log.write(f"[q] TIMEOUT after {cfg['timeout']} s (lane {lane}); shrink the job (e.g. Kani bounds / --harness)\n")
+        elif code in (-9, 137) or code < 0:
+            log.write(f"[q] KILLED (signal {abs(code) if code < 0 else 9}): likely the {cfg['mem']} memory cap of lane {lane}; shrink the job\n")
+        log.write(f"[q] exit {code}\n")
+    return code
+
+
+def finish(ids: list[str], code: int, log_path: Path) -> None:
+    for oid in ids:
+        if oid != ids[0] and not (LOGS / f"{oid}.log").exists():
+            (LOGS / f"{oid}.log").symlink_to(log_path)
+        write_json(DONE / f"{oid}.json", {"exit": code, "log": str(log_path), "batch": ids, "at": time.time()})
+        (RUNNING / f"{oid}.json").unlink(missing_ok=True)
+
+
+def launch(jid: str, job: dict) -> bool:
+    """Try to start `jid` now: take its slots, claim it, hand slots to a detached executor."""
+    slots = Slots(job["lane"])
+    if not slots.take(weight(job)):
+        return False
+    try:
+        os.rename(PENDING / f"{jid}.json", RUNNING / f"{jid}.json")
+    except FileNotFoundError:
+        slots.close()
+        return False
+    job["executor"] = -1  # being spawned: recover() must not requeue it yet
+    write_json(RUNNING / f"{jid}.json", job)
+    with open(LOGS / f"{jid}.exec.err", "w") as err:
+        proc = subprocess.Popen(
+            [sys.executable, "-I", str(Path(__file__).resolve()), "__exec", jid],
+            cwd=str(ROOT), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=err,
+            start_new_session=True, pass_fds=slots.fds(),
+        )
+    job["executor"] = proc.pid
+    write_json(RUNNING / f"{jid}.json", job)
+    slots.close()
+    return True
+
+
+# ── caller side ──────────────────────────────────────────────────────────────
+
+
+def follow(jid: str) -> int:
+    log_path, offset, announced = LOGS / f"{jid}.log", 0, False
+    while True:
+        if log_path.exists():
+            with open(log_path, "rb") as f:
+                f.seek(offset)
+                chunk = f.read()
+            if chunk:
+                sys.stdout.buffer.write(chunk)
+                sys.stdout.flush()
+                offset += len(chunk)
+        done = read_json(DONE / f"{jid}.json")
+        if done is not None:
+            time.sleep(0.05)
+            if log_path.exists():
+                with open(log_path, "rb") as f:
+                    f.seek(offset)
+                    sys.stdout.buffer.write(f.read())
+            drop_waiter(jid)
+            return int(done["exit"])
+        recover()
+        job = read_json(PENDING / f"{jid}.json")
+        if job is not None:
+            queue = pending(job["lane"])
+            ids = [j for j, _ in queue]
+            if ids and ids[0] == jid and launch(jid, job):
+                continue
+            if not announced:
+                ahead = ids.index(jid) if jid in ids else 0
+                print(f"[q] waiting in lane {job['lane']} ({ahead} ahead): {' '.join(job['argv'])}", flush=True)
+                announced = True
+        time.sleep(POLL)
+
+
+def submit(argv: list[str]) -> int:
+    setup()
+    recover()
+    job = {"argv": argv, "cwd": os.getcwd(), "env": dict(os.environ), "lane": lane_of(argv)}
+    same = find_identical(job)
+    if same is not None:
+        print(f"[q] joining an identical job already queued/running ({same})", flush=True)
+        jid = same
+        add_waiter(jid)
+    else:
+        jid = f"{time.time_ns()}-{os.getpid()}"
+        add_waiter(jid)
+        write_json(PENDING / f"{jid}.json", job)
+
+    def bail(*_: object) -> None:
+        drop_waiter(jid)
+        sys.exit(130)
+
+    signal.signal(signal.SIGINT, bail)
+    signal.signal(signal.SIGTERM, bail)
+    return follow(jid)
+
+
+def status() -> int:
+    setup()
+    recover()
+    for p in sorted(RUNNING.glob("*.json")):
+        job = read_json(p) or {}
+        print(f"running  {job.get('lane', '?'):5}  {' '.join(job.get('argv', []))}")
+    for _, job in pending():
+        print(f"waiting  {job['lane']:5}  {' '.join(job['argv'])}")
+    return 0
+
+
+def clean() -> int:
+    setup()
+    recover()
+    pending()
+    cutoff = time.time() - 24 * 3600
+    for p in list(LOGS.glob("*.log")) + list(DONE.glob("*.json")):
+        try:
+            if p.lstat().st_mtime < cutoff:
+                p.unlink(missing_ok=True)
+        except FileNotFoundError:
+            pass
+    return 0
+
+
+def main() -> int:
+    args = sys.argv[1:]
+    if not args or args[0] in ("-h", "--help"):
+        print(__doc__)
+        return 0
+    if args[0] == "__exec" and len(args) == 2:
+        setup()
+        return execute(args[1])
+    if args == ["status"]:
+        return status()
+    if args == ["clean"]:
+        return clean()
+    return submit(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

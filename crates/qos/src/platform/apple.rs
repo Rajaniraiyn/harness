@@ -1,7 +1,7 @@
-//! Darwin: `pthread_set_qos_class_self_np` + [`dispatch2::DispatchQoS`].
+//! Darwin: `pthread_set_qos_class_self_np`.
 //!
-//! `QoS` classes are the native knob: they drive CPU priority, timer coalescing,
-//! I/O throttling and P/E-core placement together. On a GCD worker the change
+//! The `QoS` class is the native knob: CPU priority, timer coalescing, I/O
+//! throttling and P/E-core placement follow it. On a GCD worker the change
 //! lasts until the block returns (dispatch resets the worker's class).
 
 use std::io;
@@ -17,8 +17,9 @@ unsafe extern "C" {
 }
 
 pub(crate) fn apply(_prev: Option<Qos>, qos: Qos) -> io::Result<()> {
-    // SAFETY: affects only the calling thread; class values come from Darwin headers.
-    match unsafe { pthread_set_qos_class_self_np(DispatchQoS::from(qos).0, 0) } {
+    let class = DispatchQoS::from(qos).0;
+    // SAFETY: affects only the calling thread; the class value comes from Darwin's headers.
+    match unsafe { pthread_set_qos_class_self_np(class, 0) } {
         0 => Ok(()),
         rc => Err(io::Error::from_raw_os_error(rc)),
     }

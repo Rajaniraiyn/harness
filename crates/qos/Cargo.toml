@@ -1,20 +1,25 @@
 [package]
 name = "qos"
+description = "Per-thread scheduling intent mapped to each OS."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "OS-native scheduling intent (QoS)"
+license.workspace = true
+publish.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Threading"] }
 
 [target.'cfg(target_vendor = "apple")'.dependencies]
-dispatch2 = { workspace = true, features = ["std"] }
+dispatch2 = { workspace = true }
 
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
-# `sched_setattr` and its policy constants only; the rest is rustix.
 libc = { workspace = true }
 rustix = { workspace = true, features = ["thread", "process"] }
+
+[dev-dependencies]

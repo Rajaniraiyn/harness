@@ -1,6 +1,0 @@
-# `bench/.cargo/config.toml` adds `--cfg net_test_tls` (accept_invalid_certs for the
-# loopback servers). The reference programs are shipping builds: a `target.<cfg>.rustflags`
-# takes precedence over every `build.rustflags`, so it drops that cfg. Both programs
-# fail to compile unless `netref_shipping` is set and `net_test_tls` is not.
-[target.'cfg(all())']
-rustflags = ["--cfg", "netref_shipping"]

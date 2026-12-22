@@ -10,8 +10,6 @@
 //! for the DP budget, the shortest window ending at the first complete match is
 //! scored instead (fzf v1).
 
-use memchr::{memchr, memchr2, memrchr, memrchr2};
-
 const MATCH: i32 = 16;
 const GAP_START: i32 = -3;
 const GAP_EXTEND: i32 = -1;
@@ -179,7 +177,7 @@ impl<'a> Query<'a> {
         if !ASCII && !tail.is_empty() {
             let mut from = 0;
             loop {
-                let i = from + memchr(c, h.get(from..)?)?;
+                let i = from + find_byte(h.get(from..)?, c)?;
                 if h[i + 1..].starts_with(tail) {
                     return Some(i);
                 }
@@ -187,9 +185,9 @@ impl<'a> Query<'a> {
             }
         }
         if self.exact_case || !c.is_ascii_alphabetic() {
-            memchr(c, h)
+            find_byte(h, c)
         } else {
-            memchr2(c.to_ascii_lowercase(), c.to_ascii_uppercase(), h)
+            find_folded(h, c.to_ascii_lowercase())
         }
     }
 
@@ -200,7 +198,7 @@ impl<'a> Query<'a> {
         if !ASCII && !tail.is_empty() {
             let mut end = h.len();
             loop {
-                let i = memrchr(c, &h[..end])?;
+                let i = rfind_byte(&h[..end], c)?;
                 if h[i + 1..].starts_with(tail) {
                     return Some(i);
                 }
@@ -208,9 +206,9 @@ impl<'a> Query<'a> {
             }
         }
         if self.exact_case || !c.is_ascii_alphabetic() {
-            memrchr(c, h)
+            rfind_byte(h, c)
         } else {
-            memrchr2(c.to_ascii_lowercase(), c.to_ascii_uppercase(), h)
+            rfind_folded(h, c.to_ascii_lowercase())
         }
     }
 
@@ -461,134 +459,52 @@ fn boundary(h: &[u8], i: usize) -> i32 {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+fn find_byte(h: &[u8], c: u8) -> Option<usize> {
+    h.iter().position(|&b| b == c)
+}
 
-    fn base(path: &str) -> usize {
-        path.trim_end_matches('/').rfind('/').map_or(0, |i| i + 1)
-    }
+/// First ASCII letter equal to `lower` ignoring case: `b | 0x20` is `lower`
+/// exactly for the letter's two cases.
+fn find_folded(h: &[u8], lower: u8) -> Option<usize> {
+    h.iter().position(|&b| b | 0x20 == lower)
+}
 
-    fn s(q: &str, path: &str) -> Option<i32> {
-        let m = mask(path.as_bytes());
-        Query::new(q).score(path, base(path), m, &mut Scratch::default(), None)
-    }
+fn rfind_byte(h: &[u8], c: u8) -> Option<usize> {
+    h.iter().rposition(|&b| b == c)
+}
 
-    fn at(q: &str, path: &str) -> Vec<usize> {
-        let mut pos = Vec::new();
-        let m = mask(path.as_bytes());
-        Query::new(q).score(path, base(path), m, &mut Scratch::default(), Some(&mut pos));
-        pos
-    }
+fn rfind_folded(h: &[u8], lower: u8) -> Option<usize> {
+    h.iter().rposition(|&b| b | 0x20 == lower)
+}
 
-    #[test]
-    fn subsequence_and_prefilter() {
-        assert!(s("mr", "src/main.rs").is_some());
-        assert!(s("rm", "src/xyz").is_none(), "prefilter: no `m`");
-        assert!(s("sm", "src/xyz/m").is_some());
-        assert!(s("zz", "src/z").is_none(), "one `z` only");
-        assert!(s("", "x").is_none(), "empty query");
-    }
-
-    #[test]
-    fn bonuses_order_candidates() {
-        // Boundaries beat mid-word; names beat spread; exact names win.
-        assert!(s("fb", "foo_bar") > s("fb", "fooxbar"));
-        assert!(s("main", "a/main.rs") > s("main", "m/a/i/n.rs"));
-        assert!(s("main", "a/main.rs") > s("main", "a/mainly.rs"));
-        assert!(s("fb", "FooBar") > s("fb", "Foobar"), "camel hump");
-        assert!(
-            s("reg", "src/registry.rs") > s("reg", "src/re_gen.rs"),
-            "prefix of the name"
-        );
-    }
-
-    #[test]
-    fn dp_finds_the_best_placement_not_the_first() {
-        // Greedy would take the `r` of `sources`; the best placement is the
-        // `reg` run that starts the `registry` segment.
-        assert_eq!(at("reg", "src/sources/registry/index.rs"), [12, 13, 14]);
-        assert_eq!(at("srcidx", "src/index.rs"), [0, 1, 2, 4, 6, 8]);
-        // Inside the name when the name holds the query.
-        assert_eq!(at("main", "main/src/main.rs"), [9, 10, 11, 12]);
-    }
-
-    #[test]
-    fn long_region_falls_back_to_the_window() {
-        let path = format!("{}/x.rs", "a".repeat(5000));
-        assert!(s("ax", &path).is_some(), "over the DP budget still matches");
-        assert_eq!(at("ax", &path).len(), 2);
-    }
-
-    /// A non-ASCII query character matches its whole UTF-8 sequence, never
-    /// bytes taken from different characters (`é` is `C3 A9`; `Ã©` is
-    /// `C3 83 C2 A9`).
-    #[test]
-    fn non_ascii_matches_whole_characters() {
-        assert_eq!(s("é", "docs/Ã©.md"), None, "no byte-level match");
-        assert_eq!(at("é", "docs/café.md"), [8]);
-        assert_eq!(at("cé", "café"), [0, 3], "marks start characters");
-        assert_eq!(at("éa", "éa"), [0, 2], "a run after a 2-byte character");
-        let long = format!("{}/é/x", "a".repeat(5000));
-        assert_eq!(at("éx", &long).len(), 2, "the greedy window too");
-        assert!(s("É", "é").is_none(), "only ASCII folds case");
-        assert!(s("日本", "src/日/本.rs").is_some(), "3-byte characters");
-        assert!(s("本日", "src/日/本.rs").is_none(), "in order");
-    }
-
-    /// On every (query, path) pair the DP placement is valid (in order, each
-    /// byte matches) and scores at least the greedy window's placement.
-    #[test]
-    fn dp_dominates_window_and_positions_are_valid() {
-        let paths = [
-            "crates/input/src/paint.rs",
-            "docs/café/naïve-é.md",
-            "日本/語.txt",
-            "src/sources/git/source.rs",
-            "a/b_c/dE/f-g.h",
-            "tests/testsuite/cargo_info/out/Cargo.toml",
-            "aaaa/aaaa/aaab",
-        ];
-        let queries = [
-            "s", "src", "ae", "gs", "car", "toml", "pr", "bcd", "aab", "aaaa", "é", "fé", "ïe",
-            "本語", "日t",
-        ];
-        for path in paths {
-            for q in queries {
-                if q.is_ascii() {
-                    check::<true>(q, path);
-                } else {
-                    check::<false>(q, path);
-                }
-            }
+#[cfg(any(test, kani))]
+impl Query<'_> {
+    /// Over the whole of `h`: the DP score and positions, and the greedy
+    /// window's score (`None` when not a subsequence or over the DP budget).
+    pub(crate) fn dp_and_window(&self, h: &[u8]) -> Option<(i32, Vec<usize>, i32)> {
+        if self.ascii {
+            self.dp_and_window_as::<true>(h)
+        } else {
+            self.dp_and_window_as::<false>(h)
         }
     }
 
-    /// One (query, path) pair through the instance the query takes.
-    fn check<const ASCII: bool>(q: &str, path: &str) {
-        let h = path.as_bytes();
-        let query = Query::new(q);
-        let Some(b) = query.bounds::<ASCII>(h, 0) else {
-            return;
-        };
-        let mut pos = Vec::new();
+    fn dp_and_window_as<const ASCII: bool>(&self, h: &[u8]) -> Option<(i32, Vec<usize>, i32)> {
+        if self.q.is_empty() {
+            return None;
+        }
+        let b = self.bounds::<ASCII>(h, 0)?;
         let n = b.stop - b.start + 1;
-        let dp = query.dp::<ASCII>(h, b.start, n, &mut Scratch::default(), Some(&mut pos));
-        assert!(
-            pos.windows(2).all(|w| w[0] < w[1]),
-            "{q} in {path}: {pos:?}"
-        );
-        assert_eq!(pos.len(), q.chars().count(), "{q} in {path}");
-        for (&p, c) in pos.iter().zip(q.chars()) {
-            let at = &path[p..];
-            assert!(
-                at.chars()
-                    .next()
-                    .is_some_and(|a| a.eq_ignore_ascii_case(&c)),
-                "{q} in {path}: {pos:?}"
-            );
+        if self.chars * n > DP_CELLS {
+            return None;
         }
-        let greedy = query.window::<ASCII>(h, b, None);
-        assert!(dp >= greedy, "{q} in {path}: dp {dp} < window {greedy}");
+        let mut pos = Vec::new();
+        let dp = self.dp::<ASCII>(h, b.start, n, &mut Scratch::default(), Some(&mut pos));
+        Some((dp, pos, self.window::<ASCII>(h, b, None)))
+    }
+
+    /// Smart case: exact when the query has an uppercase ASCII letter.
+    pub(crate) fn exact_case(&self) -> bool {
+        self.exact_case
     }
 }

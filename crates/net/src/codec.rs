@@ -2,16 +2,12 @@
 //!
 //! A wire format plugs in through two small traits: [`Encode<T>`] turns a
 //! `T` into body bytes, [`Decode<T>`] turns body bytes into a `T`. The type
-//! parameter is on the trait, so each codec states its own bound: a serde
-//! JSON codec is `impl<T: Serialize> Encode<T> for Json`, an in-house one
-//! `impl<T: ToJson> Encode<T> for Json`. This crate depends on no
-//! serialization framework. One codec value encodes request bodies
-//! ([`crate::Request::encoded`]) and decodes response bodies
+//! parameter is on the trait, so each codec states its own bound (a serde
+//! JSON codec is `impl<T: Serialize> Encode<T> for Json`). This crate
+//! depends on no serialization framework. One codec value encodes request
+//! bodies ([`crate::Request::encoded`]) and decodes response bodies
 //! ([`crate::Response::decode`]) and WebSocket messages
-//! ([`crate::WsMessage::decode`]). Turning a stream into frames (SSE
-//! events, lines) is a separate step from decoding one frame.
-//!
-//! [`Text`] is validated UTF-8 that keeps the [`Bytes`] it was received in.
+//! ([`crate::WsMessage::decode`]).
 
 use std::borrow::{Borrow, Cow};
 use std::fmt;
@@ -43,19 +39,16 @@ pub trait Decode<T> {
 }
 
 impl<T: ?Sized, C: Encode<T> + ?Sized> Encode<T> for &C {
-    #[inline]
     fn content_type(&self) -> Option<&'static str> {
         (**self).content_type()
     }
 
-    #[inline]
     fn encode(&self, value: &T) -> Result<Bytes, NetError> {
         (**self).encode(value)
     }
 }
 
 impl<T, C: Decode<T> + ?Sized> Decode<T> for &C {
-    #[inline]
     fn decode(&self, bytes: Bytes) -> Result<T, NetError> {
         (**self).decode(bytes)
     }
@@ -63,23 +56,20 @@ impl<T, C: Decode<T> + ?Sized> Decode<T> for &C {
 
 /// UTF-8 text that keeps the [`Bytes`] it came in (validating never copies).
 ///
-/// Invariant: the bytes are valid UTF-8. Every constructor checks or
-/// inherits it (`&str`, `String`, [`TryFrom<Bytes>`]).
-#[derive(Clone, PartialEq, Eq)]
+/// Invariant: the bytes are valid UTF-8; every constructor checks or
+/// inherits it.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Text {
     bytes: Bytes,
 }
 
-/// As `str`, which [`Borrow<str>`] requires: `Bytes` hashes as `[u8]`, so a
-/// derived impl made `map.get("key")` miss an equal `Text` key.
+/// As `str`, which [`Borrow<str>`] requires (`Bytes` hashes as `[u8]`).
 impl std::hash::Hash for Text {
-    #[inline]
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         self.as_str().hash(state);
     }
 }
 
-/// As a string (`"…"`), not a byte list.
 impl fmt::Debug for Text {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Debug::fmt(self.as_str(), f)
@@ -87,10 +77,9 @@ impl fmt::Debug for Text {
 }
 
 impl Text {
-    pub(crate) const CONTENT_TYPE: &str = "text/plain; charset=utf-8";
+    pub(crate) const CONTENT_TYPE: &'static str = "text/plain; charset=utf-8";
 
     /// Static text (no allocation).
-    #[inline]
     pub const fn from_static(s: &'static str) -> Self {
         Self {
             bytes: Bytes::from_static(s.as_bytes()),
@@ -98,14 +87,13 @@ impl Text {
     }
 
     /// Borrow as `&str`.
-    #[inline]
     pub fn as_str(&self) -> &str {
-        // SAFETY: the type's invariant: the bytes are valid UTF-8.
+        // SAFETY: the type's invariant: every constructor validated the
+        // bytes as UTF-8 (or took them from a `str`), and they are immutable.
         unsafe { std::str::from_utf8_unchecked(&self.bytes) }
     }
 
     /// Borrow the bytes.
-    #[inline]
     pub fn as_bytes(&self) -> &Bytes {
         &self.bytes
     }
@@ -117,6 +105,14 @@ impl Text {
             Cow::Borrowed(_) => Self {
                 bytes: src.slice_ref(part),
             },
+            Cow::Owned(s) => s.into(),
+        }
+    }
+
+    /// Lossy-decoded copy of `part`.
+    pub(crate) fn lossy_copy(part: &[u8]) -> Self {
+        match String::from_utf8_lossy(part) {
+            Cow::Borrowed(s) => s.into(),
             Cow::Owned(s) => s.into(),
         }
     }
@@ -136,14 +132,12 @@ impl TryFrom<Bytes> for Text {
 }
 
 impl AsRef<str> for Text {
-    #[inline]
     fn as_ref(&self) -> &str {
         self.as_str()
     }
 }
 
 impl AsRef<[u8]> for Text {
-    #[inline]
     fn as_ref(&self) -> &[u8] {
         &self.bytes
     }
@@ -152,28 +146,24 @@ impl AsRef<[u8]> for Text {
 impl Deref for Text {
     type Target = str;
 
-    #[inline]
-    fn deref(&self) -> &Self::Target {
+    fn deref(&self) -> &str {
         self.as_str()
     }
 }
 
 impl Borrow<str> for Text {
-    #[inline]
     fn borrow(&self) -> &str {
         self.as_str()
     }
 }
 
 impl fmt::Display for Text {
-    #[inline]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
     }
 }
 
 impl From<&str> for Text {
-    #[inline]
     fn from(s: &str) -> Self {
         Self {
             bytes: Bytes::copy_from_slice(s.as_bytes()),
@@ -182,7 +172,6 @@ impl From<&str> for Text {
 }
 
 impl From<String> for Text {
-    #[inline]
     fn from(s: String) -> Self {
         Self {
             bytes: Bytes::from(s),
@@ -191,28 +180,26 @@ impl From<String> for Text {
 }
 
 impl From<Cow<'_, str>> for Text {
-    #[inline]
     fn from(s: Cow<'_, str>) -> Self {
         match s {
-            Cow::Borrowed(b) => b.into(),
-            Cow::Owned(o) => o.into(),
+            Cow::Borrowed(s) => s.into(),
+            Cow::Owned(s) => s.into(),
         }
     }
 }
 
 impl From<Text> for Bytes {
-    #[inline]
     fn from(t: Text) -> Self {
         t.bytes
     }
 }
 
-/// Reuses the buffer when the text is its only owner.
 impl From<Text> for String {
-    #[inline]
+    /// Reuses the buffer when it is uniquely owned.
     fn from(t: Text) -> Self {
-        // SAFETY: the type's invariant: the bytes are valid UTF-8.
-        unsafe { Self::from_utf8_unchecked(Vec::from(t.bytes)) }
+        let v = Vec::from(t.bytes);
+        // SAFETY: the bytes are valid UTF-8 (the type's invariant).
+        unsafe { Self::from_utf8_unchecked(v) }
     }
 }
 
@@ -220,28 +207,42 @@ impl From<Text> for String {
 mod tests {
     use super::*;
 
-    /// `Borrow<str>` lookups find `Text` keys, and `Debug` reads as text.
     #[test]
     fn text_keys_borrow_as_str() {
-        let mut map = std::collections::HashMap::new();
-        map.insert(Text::from("event"), 1);
-        assert_eq!(map.get("event"), Some(&1));
-        assert_eq!(format!("{:?}", Text::from("a\"b")), r#""a\"b""#);
+        let mut map = std::collections::BTreeMap::new();
+        map.insert(Text::from("k"), 1);
+        assert_eq!(map.get("k"), Some(&1));
+        let a = Text::from("x");
+        let b = Text::from_static("x");
+        let h = |t: &Text| {
+            use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+            BuildHasherDefault::<DefaultHasher>::default().hash_one(t)
+        };
+        let s = |t: &str| {
+            use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+            BuildHasherDefault::<DefaultHasher>::default().hash_one(t)
+        };
+        assert_eq!(h(&a), h(&b));
+        assert_eq!(h(&a), s("x"), "hashes as str");
     }
 
     #[test]
     fn text_roundtrip_zero_copy() {
-        let raw = Bytes::from_static(b"hello");
-        let text = Text::try_from(raw.clone()).unwrap();
-        assert_eq!(text.as_str(), "hello");
-        assert!(text.as_bytes() == &raw);
-        assert_eq!(&*text, "hello");
-        assert!(Bytes::from(text.clone()) == raw);
-        assert_eq!(String::from(text), "hello");
+        let b = Bytes::from_static("héllo".as_bytes());
+        let t = Text::try_from(b.clone()).unwrap();
+        assert_eq!(t.as_bytes().as_ptr(), b.as_ptr());
+        assert_eq!(&*t, "héllo");
+        assert_eq!(format!("{t:?}"), "\"héllo\"");
         assert!(Text::try_from(Bytes::from_static(b"\xff")).is_err());
+        assert_eq!(String::from(t), "héllo");
+        let src = Bytes::from_static(b"ab\xffcd");
+        assert_eq!(
+            Text::lossy(&src, &src[..2]).as_bytes().as_ptr(),
+            src.as_ptr()
+        );
+        assert_eq!(&*Text::lossy(&src, &src[..]), "ab\u{fffd}cd");
     }
 
-    /// A codec for one type plugs in by reference too.
     #[test]
     fn codec_by_reference() {
         struct Len;
@@ -258,12 +259,13 @@ mod tests {
                 Ok(bytes.len())
             }
         }
-        let by_ref = &Len;
-        assert_eq!(Encode::<str>::content_type(&by_ref), Some("text/x-len"));
-        assert_eq!(by_ref.encode("abc").unwrap(), "3");
-        assert_eq!(
-            Decode::<usize>::decode(&by_ref, Bytes::from_static(b"xy")).unwrap(),
-            2
-        );
+        fn enc<C: Encode<str>>(c: C) -> Bytes {
+            c.encode("abc").unwrap()
+        }
+        fn dec<C: Decode<usize>>(c: C) -> usize {
+            c.decode(Bytes::from_static(b"12")).unwrap()
+        }
+        assert_eq!(enc(&Len), "3");
+        assert_eq!(dec(&Len), 2);
     }
 }

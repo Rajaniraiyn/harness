@@ -22,7 +22,7 @@ use dispatch2::{
 use qos::Qos;
 
 use super::{arc_from_ctx, arc_into_ctx, ctx_ref, global_queue};
-use crate::io::Ready;
+use crate::io::ready_bits;
 use crate::platform::{Interest, IoSource, RegReady};
 use crate::task::contain;
 
@@ -62,14 +62,14 @@ impl IoSource for OsIo {
     fn new(fd: OwnedIo, interest: Interest, ready: &Arc<RegReady>, qos: Qos) -> io::Result<Self> {
         let watched = fd.as_raw_fd() as usize;
         let queue = global_queue(qos);
-        let make = |want: Interest, ty: dispatch_source_type_t, bit: Ready| Dir {
+        let make = |want: Interest, ty: dispatch_source_type_t, bit: u8| Dir {
             // SAFETY: valid fd (owned by `Shared`, open until the sources are
             // cancelled) + source type; the source starts suspended.
             source: interest
                 .contains(want)
                 .then(|| unsafe { DispatchSource::new(ty, watched, 0, Some(&queue)) }),
             state: AtomicU8::new(ACTIVE),
-            bit: bit.bits(),
+            bit,
         };
         let shared = Arc::new(Shared {
             ready: Arc::clone(ready),
@@ -77,12 +77,12 @@ impl IoSource for OsIo {
                 make(
                     Interest::READABLE,
                     (&raw const _dispatch_source_type_read).cast_mut(),
-                    Ready::READABLE,
+                    ready_bits::READABLE,
                 ),
                 make(
                     Interest::WRITABLE,
                     (&raw const _dispatch_source_type_write).cast_mut(),
-                    Ready::WRITABLE,
+                    ready_bits::WRITABLE,
                 ),
             ],
             fd,
