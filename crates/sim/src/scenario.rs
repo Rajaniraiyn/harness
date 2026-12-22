@@ -180,8 +180,80 @@ fn size(rng: &mut Rng) -> Size {
     }
 }
 
+/// What to leave out of a generated session, one bit each: the first
+/// [`Shrink::CALM`] turn a source of trouble off, the rest skip a step.
+///
+/// The generator applies it, so every shrunk session is a valid one (turn
+/// numbers, waits and recalls agree) and any combination may be tried.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Shrink(pub u32);
+
+impl Shrink {
+    /// Bits that calm the world down.
+    const CALM: u32 = 8;
+    /// Those and one per step a session can have.
+    pub const BITS: u32 = Self::CALM + 6;
+
+    const fn has(self, bit: u32) -> bool {
+        self.0 >> bit & 1 == 1
+    }
+
+    /// The smallest session found that still `fails`: drops one thing at a
+    /// time until none can go.
+    pub fn minimize(mut fails: impl FnMut(Self) -> bool) -> Self {
+        let mut best = Self::default();
+        loop {
+            let before = best;
+            // Steps first: they make the most difference.
+            for bit in (0..Self::BITS).rev() {
+                let less = Self(best.0 | 1 << bit);
+                if less != best && fails(less) {
+                    best = less;
+                }
+            }
+            if best == before {
+                return best;
+            }
+        }
+    }
+
+    fn calm(self, s: &mut Session) {
+        if self.has(0) {
+            s.typist = Faults::NONE;
+        }
+        if self.has(1) {
+            s.server = ServerFaults::NONE;
+        }
+        if self.has(2) {
+            s.fs = FsFaults::default();
+        }
+        if self.has(3) {
+            s.pace = Pace::Burst;
+        }
+        if self.has(4) {
+            s.term.short_reads = 0;
+            s.term.read_max = 4096;
+        }
+        if self.has(5) {
+            s.script.retain(|a| !matches!(a, Act::Resize(_)));
+        }
+        if self.has(6) {
+            s.idle_timeout = None;
+        }
+        if self.has(7) {
+            s.script.retain(|a| !matches!(a, Act::Pause(_)));
+        }
+    }
+}
+
 /// Generate the session for `seed`.
 pub fn generate(seed: u64) -> Session {
+    generate_with(seed, false, Shrink::default())
+}
+
+/// Generate the session for `seed` without what `shrink` leaves out; with
+/// `search`, messages are often recalled with Ctrl+R.
+pub fn generate_with(seed: u64, search: bool, shrink: Shrink) -> Session {
     let mut rng = Rng::derive(seed, "scenario");
     let flavor = if rng.chance(1, 12) {
         Flavor::Piped
@@ -226,6 +298,8 @@ pub fn generate(seed: u64) -> Session {
         exchanges: 0,
         interactive: term.interactive,
         key_resizes: typist.resize_inside_key > 0,
+        sent: search.then(Vec::new),
+        shrink,
     };
     if flavor == Flavor::Piped {
         g.piped();
@@ -233,7 +307,7 @@ pub fn generate(seed: u64) -> Session {
         g.interactive();
     }
     let cleared_at_end = g.cleared;
-    Session {
+    let mut session = Session {
         seed,
         flavor,
         term,
@@ -249,11 +323,17 @@ pub fn generate(seed: u64) -> Session {
         cwd: "/home/sim/repo",
         idle_timeout,
         cleared_at_end,
-    }
+    };
+    shrink.calm(&mut session);
+    session
 }
 
+#[derive(Clone)]
 struct Gen {
     key_resizes: bool,
+    /// Every message sent, when they are recalled with Ctrl+R too.
+    sent: Option<Vec<Vec<Piece>>>,
+    shrink: Shrink,
     rng: Rng,
     script: Vec<Act>,
     turns: Vec<Turn>,
@@ -324,7 +404,11 @@ impl Gen {
         ));
         let steps = self.rng.urange(1, 7);
         let mut t = 0;
-        for _ in 0..steps {
+        for step in 0..steps {
+            let without = self
+                .shrink
+                .has(Shrink::CALM + step as u32)
+                .then(|| self.clone());
             self.maybe_disturb();
             match self.rng.below(20) {
                 0 => self.command_help(),
@@ -336,6 +420,13 @@ impl Gen {
                     self.message(t);
                     t += 1;
                 }
+            }
+            if let Some(without) = without {
+                // The draws stay made: later steps are the same ones.
+                *self = Self {
+                    rng: self.rng.clone(),
+                    ..without
+                };
             }
         }
         if self.turns.is_empty() {
@@ -407,11 +498,8 @@ impl Gen {
         let mut pieces: Vec<Piece> = Vec::new();
         let mut text = String::new();
         let mut keys: Vec<Act> = Vec::new();
-        let recall = self.last_message.clone().filter(|_| self.rng.chance(1, 4));
-        if let Some(prev) = recall {
-            keys.push(Act::Key(plain(KeyCode::Up)));
-            keys.push(Act::Key(KeyEvent::new(KeyCode::End, Mods::CTRL)));
-            pieces = prev;
+        if let Some(sent) = self.recall(&mut keys) {
+            pieces = sent;
         } else {
             // Plain words with verified edits.
             let mut model = Editor::new();
@@ -505,7 +593,61 @@ impl Gen {
             may_repeat: resized || self.key_resizes,
         });
         self.wait_turn(cancel);
+        if let Some(sent) = &mut self.sent {
+            sent.push(pieces.clone());
+        }
         self.last_message = Some(pieces);
+    }
+
+    /// Sometimes start from a message sent before: Up, or Ctrl+R.
+    fn recall(&mut self, keys: &mut Vec<Act>) -> Option<Vec<Piece>> {
+        if self.sent.is_some() {
+            if self.rng.chance(1, 5) {
+                // Looked for something and gave up: nothing changes.
+                keys.push(Act::Key(ctrl('r')));
+                keys.push(Act::Type((*self.rng.pick(WORDS)).to_owned()));
+                keys.push(Act::Key(plain(KeyCode::Esc)));
+            }
+            if self.rng.chance(2, 3)
+                && let Some(hit) = self.find(keys)
+            {
+                return Some(hit);
+            }
+        }
+        let prev = self
+            .last_message
+            .clone()
+            .filter(|_| self.rng.chance(1, 4))?;
+        keys.push(Act::Key(plain(KeyCode::Up)));
+        keys.push(Act::Key(KeyEvent::new(KeyCode::End, Mods::CTRL)));
+        Some(prev)
+    }
+
+    /// Ctrl+R for a message sent before, by its nonce; Tab takes the hit.
+    fn find(&mut self, keys: &mut Vec<Act>) -> Option<Vec<Piece>> {
+        let sent = self.sent.clone()?;
+        let i = self.rng.urange(0, sent.len().checked_sub(1)?);
+        let query = match sent[i].last()? {
+            Piece::Text(t) => t.rsplit(' ').next()?.to_owned(),
+            Piece::Mention(_) => return None,
+        };
+        if self.rng.chance(1, 3) {
+            keys.push(Act::Type("draft".into())); // replaced by the hit
+        }
+        keys.push(Act::Key(ctrl('r')));
+        if self.rng.chance(1, 3) {
+            keys.push(Act::Type(format!("{query}#")));
+            keys.push(Act::Key(plain(KeyCode::Backspace)));
+        } else {
+            keys.push(Act::Type(query.clone()));
+        }
+        keys.push(Act::Key(plain(KeyCode::Tab)));
+        keys.push(Act::Key(KeyEvent::new(KeyCode::End, Mods::CTRL)));
+        // Later messages may quote it: the newest match is found first.
+        sent.into_iter().rev().find(|m| {
+            m.iter()
+                .any(|p| matches!(p, Piece::Text(t) if t.contains(&query)))
+        })
     }
 
     /// A net-zero edit at the end of `text`, kept only if the editor model
@@ -595,6 +737,20 @@ fn merge(pieces: Vec<Piece>) -> Vec<Piece> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn minimize_keeps_what_the_failure_needs() {
+        // Fails while step 2 runs and the server misbehaves.
+        let needs = |s: Shrink| !s.has(Shrink::CALM + 2) && !s.has(1);
+        let mut runs = 0;
+        let got = Shrink::minimize(|s| {
+            runs += 1;
+            needs(s)
+        });
+        let all = (1 << Shrink::BITS) - 1;
+        assert_eq!(got, Shrink(all & !(1 << (Shrink::CALM + 2)) & !(1 << 1)));
+        assert!(runs <= 2 * Shrink::BITS, "{runs}");
+    }
 
     #[test]
     fn generation_is_deterministic() {

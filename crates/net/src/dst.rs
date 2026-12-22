@@ -4,12 +4,13 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::http::{HeaderMap, StatusCode};
+use crate::http::header::ALT_SVC;
+use crate::http::{HeaderMap, HeaderValue, StatusCode, Version};
 use bytes::Bytes;
 use rt::sim::Sim;
 
 use crate::fake::Fake;
-use crate::transport::{ChunkSender, Head, Prepared, Transport};
+use crate::transport::{ChunkSender, Connection, Head, HeadInfo, Prepared, Transport};
 use crate::{Client, NetError, Request, TimeoutPhase};
 
 const SEEDS: u64 = 64;
@@ -154,4 +155,136 @@ fn dropped_sender_fails_the_body() {
         });
         assert!(res.is_err(), "seed {seed}: {res:?}");
     }
+}
+
+/// What the Alt-Svc policy should decide, restated: one origin's
+/// advertisement and penalty.
+#[derive(Clone, Copy, Default)]
+struct Origin {
+    advertised_until: Duration,
+    broken_until: Duration,
+    strikes: u32,
+}
+
+impl Origin {
+    fn wants_h3(&self, now: Duration) -> bool {
+        self.advertised_until > now && self.broken_until <= now
+    }
+
+    fn answered(
+        &mut self,
+        sent: Duration,
+        now: Duration,
+        h3: bool,
+        version: Version,
+        dialed: bool,
+    ) {
+        if h3 && version == Version::Http3 {
+            (self.broken_until, self.strikes) = (Duration::ZERO, 0);
+        } else if h3 && dialed && (self.strikes == 0 || self.broken_until <= sent) {
+            self.strikes += 1;
+            self.broken_until = now + crate::altsvc::penalty(self.strikes);
+        }
+    }
+}
+
+/// Servers that advertise, withdraw and lose HTTP/3 (UDP blocked) at
+/// random, requests that overlap, minutes to days in between: every request
+/// asks for HTTP/3 exactly when the model says so.
+#[test]
+fn alt_svc_follows_the_model() {
+    const HOSTS: usize = 3;
+    let mut tried = 0;
+    for seed in 0..SEEDS {
+        let sim = Sim::new(seed).time_limit(Duration::from_hours(24 * 3650));
+        let fake = Fake::learning();
+        let c = client(&fake, None);
+        let mut state = seed.wrapping_add(1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let mut below = move |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 11) % n
+        };
+        tried += sim.block_on(async {
+            let mut model = [Origin::default(); HOSTS];
+            let mut udp = [true; HOSTS];
+            let mut tried = 0;
+            for step in 0..150 {
+                let scale = [1, 60, 3600, 86_400][below(4) as usize];
+                rt::sleep(Duration::from_secs(below(40) * scale)).await;
+                let h = below(HOSTS as u64) as usize;
+                if below(5) == 0 {
+                    udp[h] = !udp[h];
+                }
+                // Overlapping requests: all decided now, answered in turn.
+                let sent = rt::now().since_origin();
+                let want = model[h].wants_h3(sent);
+                let mut running = Vec::new();
+                for _ in 0..=below(3) {
+                    let c = c.clone();
+                    running.push(rt::spawn(async move {
+                        c.send(Request::get(format!("https://h{h}.test/"))).await
+                    }));
+                }
+                let mut exchanges = Vec::new();
+                for _ in &running {
+                    exchanges.push(accept(&fake).await);
+                }
+                for (prepared, tx) in exchanges {
+                    assert_eq!(prepared.h3, want, "seed {seed} step {step} h{h}");
+                    tried += u32::from(want);
+                    // Some answers outlast a penalty that began meanwhile.
+                    let slow = [1, 1, 1, 400][below(4) as usize];
+                    rt::sleep(Duration::from_millis(below(3000) * slow)).await;
+                    let version = if prepared.h3 && udp[h] {
+                        Version::Http3
+                    } else {
+                        Version::Http2
+                    };
+                    let info = HeadInfo {
+                        connection: [Connection::Dialed, Connection::Pooled]
+                            [usize::from(below(4) == 0)],
+                        ..HeadInfo::default()
+                    };
+                    let mut headers = HeaderMap::new();
+                    let ma = below(200_000);
+                    let field = match below(6) {
+                        0 => Some("clear".to_owned()),
+                        1 | 2 => Some(format!("h3=\":443\"; ma={ma}")),
+                        3 => Some("h2=\":443\"".to_owned()),
+                        _ => None,
+                    };
+                    if let Some(f) = &field {
+                        headers.append(
+                            ALT_SVC,
+                            HeaderValue::from_bytes(f.as_bytes()).expect("a field"),
+                        );
+                    }
+                    let dialed = info.connection == Connection::Dialed;
+                    tx.respond_with(
+                        Head::with_status(StatusCode::OK, headers, Some(version)),
+                        info,
+                    );
+                    tx.close();
+                    // Its request (any of `running`) takes the head at this instant.
+                    let now = rt::now().since_origin();
+                    rt::sleep(Duration::from_millis(1)).await;
+                    model[h].answered(sent, now, prepared.h3, version, dialed);
+                    match field.as_deref() {
+                        Some(f) if f.starts_with("h3") => {
+                            model[h].advertised_until = now + Duration::from_secs(ma);
+                        }
+                        Some(_) => model[h].advertised_until = Duration::ZERO,
+                        None => {}
+                    }
+                }
+                for request in running {
+                    request.await.expect("a response");
+                }
+            }
+            tried
+        });
+    }
+    assert!(tried > 1000, "HTTP/3 was asked for only {tried} times");
 }

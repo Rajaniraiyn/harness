@@ -128,8 +128,13 @@ pub fn build(session: &Session) -> Parts {
 
 /// Run `seed` against `target`.
 pub fn run(target: Target, seed: u64, record: bool) -> Report {
-    let session = scenario::generate(seed);
-    let parts = build(&session);
+    run_session(target, &scenario::generate(seed), record)
+}
+
+/// Run one session against `target`.
+pub fn run_session(target: Target, session: &Session, record: bool) -> Report {
+    let seed = session.seed;
+    let parts = build(session);
     let Parts {
         term,
         handle,
@@ -188,7 +193,7 @@ pub fn run(target: Target, seed: u64, record: bool) -> Report {
     let exchanges = log.exchanges();
     let panicked = sim.panicked();
     let failures = oracle::check(&oracle::Outcome {
-        session: &session,
+        session,
         exit: &exit,
         screen: &screen,
         snapshot: snapshot.as_ref(),
@@ -213,7 +218,7 @@ pub fn run(target: Target, seed: u64, record: bool) -> Report {
         },
         output: handle.output_log(),
         session: if record {
-            describe(&session, &ty)
+            describe(session, &ty)
         } else {
             String::new()
         },

@@ -9,6 +9,7 @@ plus a short sweep run twice.
 | name | what runs | localizes to |
 |---|---|---|
 | `app` | `app::run` (Endpoint agent on the scripted server, `TERM=xterm-256color`, history file on) | app |
+| `search` | `app`, with messages often recalled through Ctrl+R (hits, corrected queries, giving up); apart so that `app` seeds keep their meaning | edit |
 | `mini` | `sim::mini`: a ~600-line REPL straight from vt/edit/paint/find/net over the same capabilities | world, pure crates |
 | `net` | `net::Client` + `SimTransport` without a terminal: SSE reassembly, faults, deadlines, a 768 KiB body read slowly (backpressure) | net |
 | `paint` | random editor actions → `Painter` → `Screen` (frames split at random bytes, resizes), invariants after every step | edit, paint, screen |
@@ -51,6 +52,13 @@ same oracles, so a failure in `app` that `mini` does not show is the app's.
   bulk). Native `connect`/`idle` deadlines are enforced by the server on
   virtual time; `total` is the core's. Pause/resume and cancel follow the
   `BodyControl` contract. `ServerLog` is the ground truth for oracles.
+
+## Shrinking
+
+A failing seed is also printed with `--shrink HEX`: the smallest session that
+still fails the same way. `Shrink` is a set of things the *generator* leaves
+out (one bit per step, one per source of trouble), so turn numbers, waits and
+recalls always agree and `tests/dst.rs` checks that any subset passes.
 
 ## Oracles (`oracle::check`)
 
@@ -111,10 +119,8 @@ a later reflow shifted the final screen's rows).
 ## Deferred
 
 * Oracle for queued messages (submit while streaming), Echo agent, `@"…"`
-  quoted mentions, folder descend with Tab, reverse search, Windows
+  quoted mentions, folder descend with Tab, Windows
   `TermEvent::Inputs` (records) and win32-input-mode bytes.
 * WebSocket servers (`connect_ws` is `Unsupported`).
-* Shrinking a failing seed (scripts are plain `Vec<Act>`, so a delta
-  debugger over them is straightforward).
 * Workspace builds unify `rt/sim` into every crate (`cargo build --workspace`);
   the release binary (`-p harness`) is unaffected.

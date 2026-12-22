@@ -2,12 +2,13 @@
 //!
 //! ```text
 //! dst [--scenario NAME]... [--seeds N] [--base B] [--check-determinism]
-//! dst --scenario NAME --seed S [--full-trace] [--output]
+//! dst --scenario NAME --seed S [--shrink HEX] [--full-trace] [--output]
 //! ```
 //!
 //! A sweep runs every scenario (or the named ones) for seeds `B..B+N`,
 //! sequentially (each run is single-threaded on virtual time, so memory
-//! stays flat). A failing seed is printed with a one-line replay command
+//! stays flat). A failing seed is printed with one-line replay commands
+//! (also for the smallest session that still fails the same way: `--shrink`)
 //! and appended to `tests/regressions/dst-seeds.txt`, which `cargo test -p
 //! sim` replays. `--seed` replays one seed: its session, the server's view,
 //! the trace (tail, or all with `--full-trace`), the output writes with
@@ -18,6 +19,7 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use sim::runner::{self, SCENARIOS};
+use sim::scenario::Shrink;
 
 #[derive(Debug)]
 #[expect(clippy::struct_excessive_bools, reason = "independent flags")]
@@ -26,6 +28,7 @@ struct Args {
     seeds: u64,
     base: u64,
     seed: Option<u64>,
+    shrink: Shrink,
     determinism: bool,
     full_trace: bool,
     output: bool,
@@ -39,6 +42,7 @@ fn args() -> Result<Args, lexopt::Error> {
         seeds: 100,
         base: 0,
         seed: None,
+        shrink: Shrink::default(),
         determinism: false,
         full_trace: false,
         output: false,
@@ -50,6 +54,9 @@ fn args() -> Result<Args, lexopt::Error> {
             Long("seeds") | Short('n') => a.seeds = p.value()?.parse()?,
             Long("base") => a.base = p.value()?.parse()?,
             Long("seed") | Short('s') => a.seed = Some(p.value()?.parse()?),
+            Long("shrink") => {
+                a.shrink = Shrink(p.value()?.parse_with(|h| u32::from_str_radix(h, 16))?);
+            }
             Long("scenario") => a.scenarios.push(p.value()?.string()?),
             Long("check-determinism") => a.determinism = true,
             Long("full-trace") => a.full_trace = true,
@@ -59,7 +66,7 @@ fn args() -> Result<Args, lexopt::Error> {
                 let _ = writeln!(
                     io::stdout(),
                     "dst [--scenario {}]... [--seeds N] [--base B] [--check-determinism]\n\
-                     dst --scenario NAME --seed S [--full-trace] [--output]",
+                     dst --scenario NAME --seed S [--shrink HEX] [--full-trace] [--output]",
                     SCENARIOS.join("|")
                 );
                 std::process::exit(0);
@@ -108,7 +115,8 @@ fn replay(names: &[String], seed: u64, a: &Args) -> ExitCode {
     let mut out = io::stdout().lock();
     let mut ok = true;
     for name in names {
-        let r = runner::run(name, seed, !a.no_record).unwrap_or_else(|| unreachable!("checked"));
+        let r = runner::run_shrunk(name, seed, a.shrink, !a.no_record)
+            .unwrap_or_else(|| unreachable!("checked"));
         let _ = writeln!(out, "═══ {name} seed {seed} ═══");
         if !r.session.is_empty() {
             let _ = writeln!(out, "{}", r.session);
@@ -190,6 +198,10 @@ fn sweep(names: &[String], a: &Args) -> ExitCode {
                 name_failed += 1;
                 let _ = writeln!(out, "FAIL {name} seed {seed}: {}", r.failures.join(" | "));
                 let _ = writeln!(out, "  replay: {}", runner::replay_command(name, seed));
+                if let Some(s) = runner::shrink(name, seed, &r.failures[0]) {
+                    let replay = runner::replay_command(name, seed);
+                    let _ = writeln!(out, "  shrunk: {replay} --shrink {:x}", s.0);
+                }
                 if let Err(e) = runner::record_regression(name, seed, &r.failures[0]) {
                     let _ = writeln!(out, "  (could not record the seed: {e})");
                 }

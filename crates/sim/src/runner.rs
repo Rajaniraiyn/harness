@@ -3,21 +3,49 @@
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
+use crate::scenario::{Shrink, generate_with};
 use crate::suites;
 use crate::world::{self, Report, Target};
 
 /// Every scenario, in sweep order.
-pub const SCENARIOS: &[&str] = &["app", "mini", "net", "paint"];
+pub const SCENARIOS: &[&str] = &["app", "search", "mini", "net", "paint"];
 
 /// Run scenario `name` for `seed`; `None` for an unknown name.
 pub fn run(name: &str, seed: u64, record: bool) -> Option<Report> {
+    run_shrunk(name, seed, Shrink::default(), record)
+}
+
+/// [`run`] without what `shrink` leaves out (sessions only: `net` and
+/// `paint` have none).
+pub fn run_shrunk(name: &str, seed: u64, shrink: Shrink, record: bool) -> Option<Report> {
+    let session =
+        |target, search| world::run_session(target, &generate_with(seed, search, shrink), record);
     Some(match name {
-        "app" => world::run(Target::App, seed, record),
-        "mini" => world::run(Target::Mini, seed, record),
+        "app" => session(Target::App, false),
+        "search" => session(Target::App, true),
+        "mini" => session(Target::Mini, false),
         "net" => suites::net(seed),
         "paint" => suites::paint(seed),
         _ => return None,
     })
+}
+
+/// The smallest session of `seed` that still fails the way `failure` reads
+/// (up to its first number or quote); `None` if nothing can be left out.
+pub fn shrink(name: &str, seed: u64, failure: &str) -> Option<Shrink> {
+    fn kind(f: &str) -> &str {
+        f.split(|c: char| c.is_ascii_digit() || c == '"')
+            .next()
+            .unwrap_or(f)
+    }
+    if matches!(name, "net" | "paint") {
+        return None;
+    }
+    let min = Shrink::minimize(|s| {
+        run_shrunk(name, seed, s, false)
+            .is_some_and(|r| r.failures.iter().any(|f| kind(f) == kind(failure)))
+    });
+    (min != Shrink::default()).then_some(min)
 }
 
 /// Run twice and compare: failures of the first run, plus any difference
