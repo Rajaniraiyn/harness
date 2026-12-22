@@ -41,6 +41,9 @@ struct Shown {
     lines: Vec<String>,
     /// How many lines there were.
     seen: usize,
+    /// The first line past [`HEAD`], in case it is the only one left out:
+    /// saying so would take the room it needs.
+    spare: String,
     /// The unfinished line; the last one if `seen` is past [`HEAD`].
     tail: String,
     /// `tail` is a finished line, held back in case it is the last.
@@ -52,6 +55,9 @@ impl Shown {
     fn output(&mut self, text: &str) {
         for piece in text.split_inclusive('\n') {
             if std::mem::take(&mut self.held) {
+                if self.seen == HEAD + 1 {
+                    std::mem::swap(&mut self.spare, &mut self.tail);
+                }
                 self.tail.clear();
             }
             let line = piece.trim_end_matches(['\n', '\r']);
@@ -87,7 +93,7 @@ impl Shown {
         if self.held {
             match self.seen - HEAD - 1 {
                 0 => {}
-                1 => self.lines.push("  \u{2026} 1 more line".to_owned()),
+                1 => self.lines.push(std::mem::take(&mut self.spare)),
                 n => self.lines.push(format!("  \u{2026} {n} more lines")),
             }
             self.lines.push(std::mem::take(&mut self.tail));

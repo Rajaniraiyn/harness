@@ -113,7 +113,7 @@ impl Input {
         shown.extend(self.output().lines().take(HEAD as usize).map(str::to_owned));
         match self.lines.saturating_sub(HEAD + 1) {
             0 => {}
-            1 => shown.push("\u{2026} 1 more line".to_owned()),
+            1 => shown.push(format!("{}.{HEAD}.", self.id)),
             n => shown.push(format!("\u{2026} {n} more lines")),
         }
         if self.lines > HEAD {

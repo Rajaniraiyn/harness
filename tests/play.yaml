@@ -1,0 +1,83 @@
+# Scripted replies for `mise run play` (try it by hand, offline) and for
+# tests/providers.rs. The first rule that matches answers; one with `times`
+# steps aside once used up, which is how a turn takes several rounds.
+ai:
+  rules:
+    # "summarize this repo": look around, two commands at once, read on, answer.
+    - id: summary-1
+      match: { textContains: summarize, tool: bash, hasToolResult: false }
+      timing: { ttftMs: 300, chunkDelayMs: 15 }
+      reply:
+        - type: reasoning
+          text: The layout first, and what the project says about itself.
+        - type: text
+          text: I'll start with the layout and the README.
+        - type: tool_call
+          name: bash
+          arguments: { command: "ls -p" }
+        - type: tool_call
+          name: bash
+          arguments: { command: "head -n 12 README.md" }
+    - id: summary-2
+      match: { textContains: summarize, tool: bash, hasToolResult: true }
+      times: 1
+      timing: { ttftMs: 300, chunkDelayMs: 15 }
+      reply:
+        - type: text
+          text: Now how big each part is.
+        - type: tool_call
+          name: bash
+          arguments:
+            command: "for d in */; do printf '%6d %s\\n' \"$(find \"$d\" -maxdepth 3 -type f | wc -l)\" \"$d\"; done"
+    - id: summary-3
+      match: { textContains: summarize, tool: bash, hasToolResult: true }
+      times: 1
+      timing: { ttftMs: 300, chunkDelayMs: 15 }
+      reply:
+        - type: reasoning
+          text: One of them may fail, which is fine.
+        - type: tool_call
+          name: bash
+          arguments: { command: "for i in 1 2 3; do echo \"step $i\"; sleep 0.2; done" }
+        - type: tool_call
+          name: bash
+          arguments: { command: "cat no-such-file" }
+    - id: summary-4
+      match: { textContains: summarize, hasToolResult: true }
+      timing: { ttftMs: 300, chunkDelayMs: 15 }
+      reply:
+        - type: text
+          text: |-
+            Here is what I found.
+
+            - The README says what the project is for and how to build it.
+            - The code sits in a few directories, listed above with their sizes.
+            - One file I looked for is not there, and nothing depends on it.
+
+            (A scripted answer: no model was asked.)
+
+    # "what is the meaning of life": one long reply.
+    - id: life
+      match: { textContains: meaning of life }
+      timing: { ttftMs: 300, chunkDelayMs: 10 }
+      reply:
+        - type: reasoning
+          text: A big question. Several honest answers, then a short one.
+        - type: text
+          text: |-
+            Forty-two, if you ask a computer that was given seven and a half million years and an unclear question. The joke has a point: an answer is only as good as the question, and "what is the meaning of life" is at least three of them.
+
+            The first asks what life is for. Biology has no opinion. Living things are here because their ancestors were good at having descendants, and nothing in that says what any one of them should do on a Tuesday. If there is a purpose, it does not come printed on the box.
+
+            The second asks what makes a life worth living. Here people have more to say, and across a long time and many places they agree surprisingly often:
+
+              1. Someone to care about, and who cares back.
+              2. Work that is a little too hard, and that somebody needs.
+              3. Attention: noticing the light on the wall, the taste of the bread.
+              4. Something larger than oneself, be it a faith, a craft or a city.
+
+            Aristotle called it εὐδαιμονία, doing well at being human. In Japanese one speaks of 生き甲斐, the thing one gets up for. In Danish there is hygge, which is mostly about candles, and should not be underestimated. 🕯️
+
+            The third asks how to go on when none of this seems to hold. That is the hardest one, and the usual replies are the least use there. What tends to help is small: sleep, a walk, a friend, a task with an end. Camus thought we must imagine Sisyphus happy. It may be enough to imagine him having lunch.
+
+            So, the short answer: life does not have a meaning so much as it collects them. You add some, others add some, and they need not match.
