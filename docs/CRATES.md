@@ -84,7 +84,10 @@ pub fn random_u64() -> u64;                        // OS entropy; seeded under s
 
 ## qos
 
-Reference §3. Same API (`Qos` classes, per-thread apply, OS mappings).
+Reference §3. Same API (`Qos` classes, per-thread apply, OS mappings), plus
+`spawn` (Linux, Android): every worker thread starts through it, with signals
+sent to the process blocked, so they reach only the main thread, which owns
+the terminal.
 
 ## net
 

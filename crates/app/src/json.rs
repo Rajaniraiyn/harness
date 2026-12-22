@@ -239,7 +239,7 @@ fn unescape(mut raw: &[u8]) -> String {
             out.push(b);
         }
     }
-    String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+    String::from_utf8_lossy_owned(out)
 }
 
 /// The character an escape stands for (`s` starts after the backslash) and

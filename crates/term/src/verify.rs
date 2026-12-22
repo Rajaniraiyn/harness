@@ -124,8 +124,8 @@ mod tests {
         assert_eq!(n, 1);
         assert_eq!(l.get(), CLAIMED);
         let _ = l.apply(Op::Publish);
-        assert_eq!(l.fatal(), Some(true));
-        assert_eq!(l.fatal(), None, "taken once");
+        assert!(l.fatal());
+        assert!(!l.fatal(), "taken once");
         assert!(!l.restore(|| panic!("FATAL stays")));
         assert_eq!(l.get(), FATAL);
     }
@@ -137,7 +137,7 @@ mod tests {
         let l = Lease::new();
         let _ = l.apply(Op::Claim);
         let _ = l.apply(Op::Publish);
-        assert!(l.restore(|| assert_eq!(l.fatal(), Some(false))));
+        assert!(l.restore(|| assert!(l.fatal())));
         assert_eq!(l.get(), FATAL);
     }
 

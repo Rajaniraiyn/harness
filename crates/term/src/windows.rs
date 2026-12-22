@@ -118,7 +118,7 @@ unsafe extern "system" fn on_ctrl(kind: u32) -> BOOL {
         kind,
         CTRL_CLOSE_EVENT | CTRL_LOGOFF_EVENT | CTRL_SHUTDOWN_EVENT
     ) {
-        if SHARED.lease.fatal().is_some() {
+        if SHARED.lease.fatal() {
             // SAFETY: we moved the lease to `FATAL`.
             let _ = unsafe { put_back(&SHARED) };
         }
@@ -269,8 +269,8 @@ impl std::fmt::Debug for Console {
 pub(crate) fn open_std() -> io::Result<crate::Inner> {
     let piped = || {
         crate::Inner::Piped(crate::piped::Piped::new(
-            Box::new(std::io::stdin()),
-            Box::new(std::io::stdout()),
+            std::io::stdin(),
+            std::io::stdout(),
         ))
     };
     let (Some(hin), Some(hout)) = (

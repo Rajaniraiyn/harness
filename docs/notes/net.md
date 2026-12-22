@@ -38,7 +38,7 @@ CRATES.md §net wins where they differ.
 
 ## libcurl backend
 
-One reactor thread per client (512 KiB stack, `qos::set_current`), started
+One reactor thread per client (512 KiB stack, `qos::spawn`), started
 on first use. Commands wait in a mailbox under one lock together with the
 multi's wakeup pointer: only the first command of a batch calls
 `curl_multi_wakeup`, a turn takes the whole batch, and a mailbox closed by an

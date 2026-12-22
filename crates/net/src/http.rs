@@ -27,6 +27,11 @@ pub(crate) const fn tchar(b: u8) -> bool {
         | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~')
 }
 
+/// An RFC 9110 token: one or more [`tchar`]s.
+pub(crate) fn is_token(s: &[u8]) -> bool {
+    !s.is_empty() && s.iter().copied().all(tchar)
+}
+
 /// A request method: a case-sensitive token.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Method(Cow<'static, str>);
@@ -52,7 +57,7 @@ impl Method {
     /// # Errors
     /// `name` is not a token.
     pub fn new(name: &str) -> Result<Self, Malformed> {
-        if name.is_empty() || !name.bytes().all(tchar) {
+        if !is_token(name.as_bytes()) {
             return Err(Malformed("not a method token"));
         }
         Ok(Self(Cow::Owned(name.to_owned())))
@@ -131,74 +136,78 @@ impl StatusCode {
     }
 
     /// The registered reason phrase, if there is one (HTTP/2 and 3 send none).
-    pub const fn reason(self) -> Option<&'static str> {
-        Some(match self.as_u16() {
-            100 => "Continue",
-            101 => "Switching Protocols",
-            102 => "Processing",
-            103 => "Early Hints",
-            200 => "OK",
-            201 => "Created",
-            202 => "Accepted",
-            203 => "Non Authoritative Information",
-            204 => "No Content",
-            205 => "Reset Content",
-            206 => "Partial Content",
-            207 => "Multi-Status",
-            208 => "Already Reported",
-            226 => "IM Used",
-            300 => "Multiple Choices",
-            301 => "Moved Permanently",
-            302 => "Found",
-            303 => "See Other",
-            304 => "Not Modified",
-            305 => "Use Proxy",
-            307 => "Temporary Redirect",
-            308 => "Permanent Redirect",
-            400 => "Bad Request",
-            401 => "Unauthorized",
-            402 => "Payment Required",
-            403 => "Forbidden",
-            404 => "Not Found",
-            405 => "Method Not Allowed",
-            406 => "Not Acceptable",
-            407 => "Proxy Authentication Required",
-            408 => "Request Timeout",
-            409 => "Conflict",
-            410 => "Gone",
-            411 => "Length Required",
-            412 => "Precondition Failed",
-            413 => "Payload Too Large",
-            414 => "URI Too Long",
-            415 => "Unsupported Media Type",
-            416 => "Range Not Satisfiable",
-            417 => "Expectation Failed",
-            418 => "I'm a teapot",
-            421 => "Misdirected Request",
-            422 => "Unprocessable Entity",
-            423 => "Locked",
-            424 => "Failed Dependency",
-            425 => "Too Early",
-            426 => "Upgrade Required",
-            428 => "Precondition Required",
-            429 => "Too Many Requests",
-            431 => "Request Header Fields Too Large",
-            451 => "Unavailable For Legal Reasons",
-            500 => "Internal Server Error",
-            501 => "Not Implemented",
-            502 => "Bad Gateway",
-            503 => "Service Unavailable",
-            504 => "Gateway Timeout",
-            505 => "HTTP Version Not Supported",
-            506 => "Variant Also Negotiates",
-            507 => "Insufficient Storage",
-            508 => "Loop Detected",
-            510 => "Not Extended",
-            511 => "Network Authentication Required",
-            _ => return None,
+    pub fn reason(self) -> Option<&'static str> {
+        REASONS.lines().find_map(|line| {
+            let (code, text) = line.split_once(' ')?;
+            (code.parse() == Ok(self.as_u16())).then_some(text)
         })
     }
 }
+
+/// One string, so the table costs its text and no pointers.
+const REASONS: &str = "\
+100 Continue
+101 Switching Protocols
+102 Processing
+103 Early Hints
+200 OK
+201 Created
+202 Accepted
+203 Non Authoritative Information
+204 No Content
+205 Reset Content
+206 Partial Content
+207 Multi-Status
+208 Already Reported
+226 IM Used
+300 Multiple Choices
+301 Moved Permanently
+302 Found
+303 See Other
+304 Not Modified
+305 Use Proxy
+307 Temporary Redirect
+308 Permanent Redirect
+400 Bad Request
+401 Unauthorized
+402 Payment Required
+403 Forbidden
+404 Not Found
+405 Method Not Allowed
+406 Not Acceptable
+407 Proxy Authentication Required
+408 Request Timeout
+409 Conflict
+410 Gone
+411 Length Required
+412 Precondition Failed
+413 Payload Too Large
+414 URI Too Long
+415 Unsupported Media Type
+416 Range Not Satisfiable
+417 Expectation Failed
+418 I'm a teapot
+421 Misdirected Request
+422 Unprocessable Entity
+423 Locked
+424 Failed Dependency
+425 Too Early
+426 Upgrade Required
+428 Precondition Required
+429 Too Many Requests
+431 Request Header Fields Too Large
+451 Unavailable For Legal Reasons
+500 Internal Server Error
+501 Not Implemented
+502 Bad Gateway
+503 Service Unavailable
+504 Gateway Timeout
+505 HTTP Version Not Supported
+506 Variant Also Negotiates
+507 Insufficient Storage
+508 Loop Detected
+510 Not Extended
+511 Network Authentication Required";
 
 impl fmt::Display for StatusCode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -264,18 +273,10 @@ impl TryFrom<&str> for HeaderName {
     type Error = Malformed;
 
     fn try_from(name: &str) -> Result<Self, Malformed> {
-        if name.is_empty() || !name.bytes().all(tchar) {
+        if !is_token(name.as_bytes()) {
             return Err(Malformed("not a token"));
         }
         Ok(Self(Cow::Owned(name.to_ascii_lowercase())))
-    }
-}
-
-impl TryFrom<String> for HeaderName {
-    type Error = Malformed;
-
-    fn try_from(name: String) -> Result<Self, Malformed> {
-        Self::try_from(name.as_str())
     }
 }
 
@@ -375,14 +376,6 @@ impl TryFrom<&str> for HeaderValue {
 
     fn try_from(value: &str) -> Result<Self, Malformed> {
         Self::checked(value.as_bytes(), false)
-    }
-}
-
-impl TryFrom<String> for HeaderValue {
-    type Error = Malformed;
-
-    fn try_from(value: String) -> Result<Self, Malformed> {
-        Self::try_from(value.as_str())
     }
 }
 

@@ -555,8 +555,8 @@ pub(crate) fn prop_debug_redacts(tag: u64) {
     let secret = format!("S3cret{tag:016x}");
     let req = crate::Request::post(format!("http://user:{secret}@a.test/p"))
         .body(secret.clone())
-        .header("authorization", format!("Bearer {secret}"))
-        .and_then(|r| r.header("x-api-key", secret.clone()));
+        .header("authorization", format!("Bearer {secret}").as_str())
+        .and_then(|r| r.header("x-api-key", secret.as_str()));
     let Ok(req) = req else { return };
     let text = format!("{req:?}");
     assert!(!text.contains(&secret), "Debug leaks a secret: {text}");

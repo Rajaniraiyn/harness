@@ -636,7 +636,7 @@ impl Server {
         if self.rng.chance(1, 3) {
             headers.insert(
                 net::HeaderName::from_static("content-length"),
-                HeaderValue::try_from(body.len().to_string()).expect("digits"),
+                HeaderValue::try_from(body.len().to_string().as_str()).expect("digits"),
             );
         }
         let code = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);

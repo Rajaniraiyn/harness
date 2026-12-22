@@ -62,7 +62,7 @@ pub use codec::{Decode, Encode, Text};
 pub use error::{IoError, NetError, TimeoutPhase};
 pub use exchange::BodyStream;
 pub use frames::{DEFAULT_MAX_LINE_BYTES, FrameDecoder, Frames, LineDecoder};
-pub use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Version};
+pub use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Version, header};
 pub use options::{
     ClientOptions, ConstrainedNetworks, CookiePolicy, HttpVersionPref, RequestOptions,
 };
@@ -237,11 +237,10 @@ impl Client {
             options: req_opts,
         } = req;
         let url = url::resolve(opts.base_url.as_deref(), url, kind)?;
-        for name in inner.defaults.keys() {
-            if !headers.contains_key(name) {
-                for v in inner.defaults.get_all(name) {
-                    headers.append(name.clone(), v.clone());
-                }
+        let own = headers.len();
+        for (name, value) in &inner.defaults {
+            if !headers.iter().take(own).any(|(n, _)| n == name) {
+                headers.append(name.clone(), value.clone());
             }
         }
         let body =

@@ -47,7 +47,7 @@ fn next_id() -> usize {
 
 struct Running {
     handle: Arc<Handle>,
-    thread: Option<JoinHandle<()>>,
+    thread: JoinHandle<()>,
 }
 
 /// The libcurl [`Transport`]: lazy, no thread until the first request.
@@ -82,8 +82,8 @@ impl Curl {
         {
             return Ok(Arc::clone(&r.handle));
         }
-        if let Some(t) = slot.take().and_then(|mut r| r.thread.take()) {
-            let _ = t.join();
+        if let Some(r) = slot.take() {
+            let _ = r.thread.join();
         }
         let r = self.spawn_reactor(ffi::api()?)?;
         let handle = Arc::clone(&r.handle);
@@ -97,10 +97,7 @@ impl Curl {
         let qos = self.options.network_qos;
         let thread =
             qos::spawn("net-curl", REACTOR_STACK, qos, || reactor.run()).map_err(NetError::from)?;
-        Ok(Running {
-            handle,
-            thread: Some(thread),
-        })
+        Ok(Running { handle, thread })
     }
 }
 
@@ -141,17 +138,15 @@ impl Drop for Curl {
             .get_mut()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
-        let Some(mut r) = running else {
+        let Some(r) = running else {
             return;
         };
         let _ = r.handle.post(Cmd::Shutdown);
         // Only this client and the reactor hold the handle: nothing is in
         // flight and the reactor exits now. Otherwise live bodies / sockets
         // keep it running until the last one ends; don't block on that.
-        if Arc::strong_count(&r.handle) <= 2
-            && let Some(t) = r.thread.take()
-        {
-            let _ = t.join();
+        if Arc::strong_count(&r.handle) <= 2 {
+            let _ = r.thread.join();
         }
     }
 }

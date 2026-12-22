@@ -12,7 +12,13 @@ use os::TermEvent;
 /// One blocking read's size.
 const CHUNK: usize = 64 << 10;
 
-type Reader = Box<dyn Read + Send>;
+/// Plain fds; on Windows std's streams, which speak UTF-16 to a console when
+/// only the other end is redirected.
+#[cfg(unix)]
+use std::fs::{File as Reader, File as Writer};
+#[cfg(windows)]
+use std::io::{Stdin as Reader, Stdout as Writer};
+
 type ReadResult = (Reader, Vec<u8>, io::Result<usize>);
 
 /// The input reader, either here or out on a blocking read.
@@ -24,7 +30,7 @@ enum State {
 
 pub(crate) struct Piped {
     state: State,
-    out: Box<dyn Write + Send>,
+    out: Writer,
 }
 
 impl std::fmt::Debug for Piped {
@@ -41,7 +47,7 @@ impl std::fmt::Debug for Piped {
 }
 
 impl Piped {
-    pub(crate) fn new(input: Reader, out: Box<dyn Write + Send>) -> Self {
+    pub(crate) fn new(input: Reader, out: Writer) -> Self {
         Self {
             state: State::Idle(input),
             out,

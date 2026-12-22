@@ -200,15 +200,8 @@ pub(crate) fn is_credential(name: &HeaderName, value: &HeaderValue) -> bool {
     expect(dead_code, reason = "the OS stack follows redirects and parses heads")
 )]
 pub(crate) fn strip_credentials(headers: &mut HeaderMap) {
-    for name in &CREDENTIAL_HEADERS {
-        headers.remove(name);
-    }
-    let marked: Vec<HeaderName> = headers
-        .iter()
-        .filter(|(_, v)| v.is_sensitive())
-        .map(|(n, _)| n.clone())
-        .collect();
-    for name in marked {
+    while let Some((name, _)) = headers.iter().find(|(n, v)| is_credential(n, v)) {
+        let name = name.clone();
         headers.remove(name);
     }
 }

@@ -98,9 +98,9 @@ pub trait Terminal: Send {
     /// stops polling.
     fn poll_event(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<TermEvent>>;
     /// Job control (Ctrl+Z with ISIG off in raw mode): give the terminal back
-    /// and stop the process; after it resumes, the next `poll_event` restores
-    /// raw mode and reports [`TermEvent::Resumed`]. A no-op where the OS has
-    /// no job control.
+    /// and stop the process; it returns once continued, with raw mode back
+    /// on, and the next `poll_event` reports [`TermEvent::Resumed`]. A no-op
+    /// where the OS has no job control.
     ///
     /// # Errors
     /// Restoring the modes failed (the stop happens anyway).

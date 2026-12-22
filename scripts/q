@@ -26,6 +26,8 @@ Robustness:
     instead of queueing a second copy; you get its log and exit code.
   * A waiting job is dropped only when every caller waiting on it is gone; a
     running job whose executor died goes back to the queue.
+  * Every change to the queue happens under one lock (`locked`), held for
+    milliseconds and never while a job runs.
   * CARGO_BUILD_JOBS = Q_JOBS (nproc / slots), CPUWeight=40, so the desktop
     stays responsive.
 """
@@ -41,6 +43,7 @@ import signal
 import subprocess
 import sys
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -79,9 +82,20 @@ def setup() -> None:
         d.mkdir(parents=True, exist_ok=True)
 
 
+@contextmanager
+def locked():
+    """The queue's files are read and changed by one process at a time. (The
+    fd is not inherited, so a job never holds it.)"""
+    with open(QDIR / "lock", "w") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        yield
+
+
 def alive(pid: int) -> bool:
-    if pid <= 0:
-        return False
+    try:
+        os.waitpid(pid, os.WNOHANG)  # an executor we started may be a zombie
+    except ChildProcessError:
+        pass
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -160,7 +174,7 @@ def weight(job: dict) -> int:
     return LANES["build"]["slots"] if any(w in joined for w in HEAVY_WORDS) else 1
 
 
-# ── queue state ──────────────────────────────────────────────────────────────
+# ── queue state (call under `locked`) ──────────────────────────────────────────────────────────────
 
 
 def waiters_alive(jid: str) -> bool:
@@ -204,19 +218,8 @@ def pending(lane: str | None = None) -> list[tuple[str, dict]]:
 def recover() -> None:
     for p in RUNNING.glob("*.json"):
         job = read_json(p)
-        if (DONE / p.name).exists():
-            p.unlink(missing_ok=True)  # finished: nobody may join it any more
-            continue
-        if job is None:
-            continue
-        pid = job.get("executor", 0)
-        if pid == -1 and time.time() - p.stat().st_mtime < 10:
-            continue  # its executor is being spawned right now
-        if not alive(pid):
-            try:
-                os.rename(p, PENDING / p.name)  # executor died: run it again
-            except FileNotFoundError:
-                pass
+        if job is not None and not alive(job["executor"]):
+            os.rename(p, PENDING / p.name)  # its executor died: run it again
 
 
 def find_identical(job: dict) -> str | None:
@@ -274,24 +277,17 @@ def wrap(argv: list[str], lane: str) -> list[str]:
 
 
 def execute(jid: str) -> int:
-    me = read_json(RUNNING / f"{jid}.json")
-    if me is None:
-        return 1
-    me["executor"] = os.getpid()
-    write_json(RUNNING / f"{jid}.json", me)
-    batch = [(jid, me)]
-    key = batch_key(me)
-    if key is not None:
-        for oid, other in pending("build"):
-            if batch_key(other) != key:
-                continue
-            try:
-                os.rename(PENDING / f"{oid}.json", RUNNING / f"{oid}.json")
-            except FileNotFoundError:
-                continue
-            other["executor"] = os.getpid()
-            write_json(RUNNING / f"{oid}.json", other)
-            batch.append((oid, other))
+    with locked():
+        me = read_json(RUNNING / f"{jid}.json")
+        if me is None:
+            return 1
+        batch = [(jid, me)]
+        key = batch_key(me)
+        for oid, other in pending("build") if key is not None else []:
+            if batch_key(other) == key:
+                other["executor"] = os.getpid()
+                claim(oid, other)
+                batch.append((oid, other))
     argv = list(me["argv"])
     if len(batch) > 1:
         rest, _ = split_packages(argv)
@@ -344,92 +340,83 @@ def run_one(argv: list[str], job: dict, lane: str, log_path: Path, note: str) ->
 
 
 def finish(ids: list[str], code: int, log_path: Path) -> None:
-    for oid in ids:
-        if oid != ids[0] and not (LOGS / f"{oid}.log").exists():
-            (LOGS / f"{oid}.log").symlink_to(log_path)
-        write_json(DONE / f"{oid}.json", {"exit": code, "log": str(log_path), "batch": ids, "at": time.time()})
-        (RUNNING / f"{oid}.json").unlink(missing_ok=True)
+    with locked():
+        for oid in ids:
+            if oid != ids[0] and not (LOGS / f"{oid}.log").exists():
+                (LOGS / f"{oid}.log").symlink_to(log_path)
+            write_json(DONE / f"{oid}.json", {"exit": code, "log": str(log_path), "batch": ids, "at": time.time()})
+            (RUNNING / f"{oid}.json").unlink(missing_ok=True)
 
 
-def launch(jid: str, job: dict) -> bool:
-    """Try to start `jid` now: take its slots, claim it, hand slots to a detached executor."""
+def claim(jid: str, job: dict) -> None:
+    """Move `jid` from waiting to running."""
+    write_json(RUNNING / f"{jid}.json", job)
+    (PENDING / f"{jid}.json").unlink(missing_ok=True)
+
+
+def launch(jid: str, job: dict) -> None:
+    """Try to start `jid` now (under `locked`): take its slots, hand them to a detached executor."""
     slots = Slots(job["lane"])
     if not slots.take(weight(job)):
-        return False
-    try:
-        os.rename(PENDING / f"{jid}.json", RUNNING / f"{jid}.json")
-    except FileNotFoundError:
-        slots.close()
-        return False
-    job["executor"] = -1  # being spawned: recover() must not requeue it yet
-    write_json(RUNNING / f"{jid}.json", job)
+        return
     with open(LOGS / f"{jid}.exec.err", "w") as err:
-        subprocess.Popen(
+        executor = subprocess.Popen(
             [sys.executable, "-I", str(Path(__file__).resolve()), "__exec", jid],
             cwd=str(ROOT), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=err,
             start_new_session=True, pass_fds=slots.fds(),
         )
-    # The executor records its own pid: a write here could undo its `finish`.
+    job["executor"] = executor.pid  # it waits for our lock before it looks
+    claim(jid, job)
     slots.close()
-    return True
 
 
 # ── caller side ──────────────────────────────────────────────────────────────
 
 
-def follow(jid: str, mine: dict) -> int:
-    log_path, offset, announced, missing = LOGS / f"{jid}.log", 0, False, 0
-    while True:
+def follow(jid: str) -> int:
+    log_path, offset, announced = LOGS / f"{jid}.log", 0, False
+
+    def copy_log() -> None:
+        nonlocal offset
         if log_path.exists():
             with open(log_path, "rb") as f:
                 f.seek(offset)
                 chunk = f.read()
-            if chunk:
-                sys.stdout.buffer.write(chunk)
-                sys.stdout.flush()
-                offset += len(chunk)
+            sys.stdout.buffer.write(chunk)
+            sys.stdout.flush()
+            offset += len(chunk)
+
+    while True:
         done = read_json(DONE / f"{jid}.json")
+        copy_log()  # after the look at `done`: then the log is whole
         if done is not None:
-            time.sleep(0.05)
-            if log_path.exists():
-                with open(log_path, "rb") as f:
-                    f.seek(offset)
-                    sys.stdout.buffer.write(f.read())
             drop_waiter(jid)
             return int(done["exit"])
-        recover()
-        job = read_json(PENDING / f"{jid}.json")
-        if job is not None:
-            queue = pending(job["lane"])
-            ids = [j for j, _ in queue]
-            if ids and ids[0] == jid and launch(jid, job):
-                continue
-            if not announced:
-                ahead = ids.index(jid) if jid in ids else 0
-                print(f"[q] waiting in lane {job['lane']} ({ahead} ahead): {' '.join(job['argv'])}", flush=True)
-                announced = True
-        # Pruned between our finding it and joining it (its last waiter left):
-        # queue it again. One miss may just be a rename in progress.
-        missing = 0 if job is not None or (RUNNING / f"{jid}.json").exists() else missing + 1
-        if missing >= 3 and not (DONE / f"{jid}.json").exists():
-            add_waiter(jid)
-            write_json(PENDING / f"{jid}.json", mine)
+        with locked():
+            recover()
+            job = read_json(PENDING / f"{jid}.json")
+            if job is not None:
+                ids = [j for j, _ in pending(job["lane"])]
+                if ids[0] == jid:
+                    launch(jid, job)
+                if not announced and (PENDING / f"{jid}.json").exists():
+                    print(f"[q] waiting in lane {job['lane']} ({ids.index(jid)} ahead): {' '.join(job['argv'])}", flush=True)
+                    announced = True
         time.sleep(POLL)
 
 
 def submit(argv: list[str]) -> int:
     setup()
-    recover()
     job = {"argv": argv, "cwd": os.getcwd(), "env": dict(os.environ), "lane": lane_of(argv)}
-    same = find_identical(job)
+    with locked():
+        recover()
+        same = find_identical(job)
+        jid = same or f"{time.time_ns()}-{os.getpid()}"
+        add_waiter(jid)
+        if same is None:
+            write_json(PENDING / f"{jid}.json", job)
     if same is not None:
         print(f"[q] joining an identical job already queued/running ({same})", flush=True)
-        jid = same
-        add_waiter(jid)
-    else:
-        jid = f"{time.time_ns()}-{os.getpid()}"
-        add_waiter(jid)
-        write_json(PENDING / f"{jid}.json", job)
 
     def bail(*_: object) -> None:
         drop_waiter(jid)
@@ -437,24 +424,27 @@ def submit(argv: list[str]) -> int:
 
     signal.signal(signal.SIGINT, bail)
     signal.signal(signal.SIGTERM, bail)
-    return follow(jid, job)
+    return follow(jid)
 
 
 def status() -> int:
     setup()
-    recover()
+    with locked():
+        recover()
+        waiting = pending()
     for p in sorted(RUNNING.glob("*.json")):
         job = read_json(p) or {}
         print(f"running  {job.get('lane', '?'):5}  {' '.join(job.get('argv', []))}")
-    for _, job in pending():
+    for _, job in waiting:
         print(f"waiting  {job['lane']:5}  {' '.join(job['argv'])}")
     return 0
 
 
 def clean() -> int:
     setup()
-    recover()
-    pending()
+    with locked():
+        recover()
+        pending()
     cutoff = time.time() - 24 * 3600
     for p in list(LOGS.glob("*.log")) + list(DONE.glob("*.json")):
         try:

@@ -12,6 +12,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use net::HeaderValue;
+use net::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE};
+
 use crate::completion::{Completion, Event};
 use crate::json::{self, Message};
 
@@ -231,13 +234,13 @@ async fn echo(text: String, out: Shared) -> Result<(), String> {
 fn request(url: &str, key: Option<&str>, body: String) -> Result<net::Request, String> {
     let e = |e: net::NetError| e.to_string();
     let mut req = net::Request::post(url)
-        .header("content-type", "application/json")
+        .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
         .map_err(e)?
-        .header("accept", "text/event-stream")
+        .header(ACCEPT, HeaderValue::from_static("text/event-stream"))
         .map_err(e)?;
     if let Some(k) = key {
         req = req
-            .header("authorization", format!("Bearer {k}"))
+            .header(AUTHORIZATION, format!("Bearer {k}").as_str())
             .map_err(e)?;
     }
     Ok(req.body(body.into_bytes()))
@@ -248,7 +251,7 @@ async fn endpoint(client: &net::Client, req: net::Request, out: &Shared) -> Resu
     let status = resp.status;
     let json = resp
         .headers
-        .get("content-type")
+        .get(CONTENT_TYPE)
         .and_then(|v| v.to_str())
         .is_some_and(|v| v.trim_start().starts_with("application/json"));
     if !status.is_success() || json {

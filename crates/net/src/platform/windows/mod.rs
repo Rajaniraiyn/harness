@@ -283,9 +283,9 @@ struct Opened {
 }
 
 impl Opened {
-    #[cfg(feature = "ws")]
     /// Status callback flags: `base`, plus `REDIRECT` when credentials may
     /// need stripping.
+    #[cfg(feature = "ws")]
     fn callback_flags(&self, base: u32) -> u32 {
         if self.strip.is_some() {
             base | wh::WINHTTP_CALLBACK_FLAG_REDIRECT

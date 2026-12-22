@@ -115,8 +115,10 @@ fn replay(names: &[String], seed: u64, a: &Args) -> ExitCode {
     let mut out = io::stdout().lock();
     let mut ok = true;
     for name in names {
-        let r = runner::run_shrunk(name, seed, a.shrink, !a.no_record)
-            .unwrap_or_else(|| unreachable!("checked"));
+        let Some(r) = runner::run_shrunk(name, seed, a.shrink, !a.no_record) else {
+            let _ = writeln!(io::stderr(), "dst: {name} has no session to --shrink");
+            return ExitCode::from(2);
+        };
         let _ = writeln!(out, "═══ {name} seed {seed} ═══");
         if !r.session.is_empty() {
             let _ = writeln!(out, "{}", r.session);

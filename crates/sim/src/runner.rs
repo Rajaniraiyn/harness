@@ -15,8 +15,8 @@ pub fn run(name: &str, seed: u64, record: bool) -> Option<Report> {
     run_shrunk(name, seed, Shrink::default(), record)
 }
 
-/// [`run`] without what `shrink` leaves out (sessions only: `net` and
-/// `paint` have none).
+/// [`run`] without what `shrink` leaves out; `None` also for a scenario
+/// without sessions, which has nothing to leave out.
 pub fn run_shrunk(name: &str, seed: u64, shrink: Shrink, record: bool) -> Option<Report> {
     let session =
         |target, search| world::run_session(target, &generate_with(seed, search, shrink), record);
@@ -24,8 +24,8 @@ pub fn run_shrunk(name: &str, seed: u64, shrink: Shrink, record: bool) -> Option
         "app" => session(Target::App, false),
         "search" => session(Target::App, true),
         "mini" => session(Target::Mini, false),
-        "net" => suites::net(seed),
-        "paint" => suites::paint(seed),
+        "net" if shrink == Shrink::default() => suites::net(seed),
+        "paint" if shrink == Shrink::default() => suites::paint(seed),
         _ => return None,
     })
 }
@@ -37,9 +37,6 @@ pub fn shrink(name: &str, seed: u64, failure: &str) -> Option<Shrink> {
         f.split(|c: char| c.is_ascii_digit() || c == '"')
             .next()
             .unwrap_or(f)
-    }
-    if matches!(name, "net" | "paint") {
-        return None;
     }
     let min = Shrink::minimize(|s| {
         run_shrunk(name, seed, s, false)

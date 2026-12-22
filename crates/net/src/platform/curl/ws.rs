@@ -22,7 +22,7 @@ use super::ffi::{
     CURLOPT_PRIVATE, CurlCode, Easy, SList, Socket, WaitFd, map_code,
 };
 use super::reactor::{Cmd, Handle, Multi};
-use super::transfer::{self, Jar};
+use super::transfer;
 use crate::error::{NetError, TimeoutPhase};
 use crate::transport::{BoxFuture, Prepared, WsTransport};
 use crate::util::{Table, oneshot};
@@ -44,7 +44,7 @@ pub(super) struct Ws {
     /// First field: dropped before the buffers below.
     easy: Easy,
     id: usize,
-    jar: Jar,
+    use_cookies: bool,
     state: WsState,
 }
 
@@ -78,7 +78,7 @@ impl Sockets {
 
     pub(super) fn command(&mut self, multi: &Multi, cmd: WsCmd) {
         match cmd {
-            WsCmd::Connect(mut ws) => match multi.add(&ws.easy, ws.jar) {
+            WsCmd::Connect(mut ws) => match multi.add(&ws.easy, ws.use_cookies) {
                 Ok(()) => self.table.insert(ws.id, *ws),
                 Err(e) => ws.state.fail(e),
             },
@@ -262,7 +262,7 @@ fn prepare(curl: &Curl, req: &Prepared) -> Result<Pending, NetError> {
     let ws = Box::new(Ws {
         easy,
         id,
-        jar: Jar::of(req),
+        use_cookies: req.use_cookies,
         state: WsState::Connecting {
             headers,
             reply,

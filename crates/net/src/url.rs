@@ -19,13 +19,13 @@ pub(crate) enum Kind {
 /// `scheme://…` per RFC 3986 (`ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )`,
 /// then `//`): `localhost:8080/x` and `a/b?u=http://x` have none.
 pub(crate) fn has_scheme(url: &str) -> bool {
-    let Some((scheme, rest)) = url.split_once(':') else {
-        return false;
-    };
-    let mut bytes = scheme.bytes();
-    rest.starts_with("//")
-        && bytes.next().is_some_and(|b| b.is_ascii_alphabetic())
-        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    split_absolute(url).is_some()
+}
+
+/// `scheme` and what follows its `://`.
+fn split_absolute(url: &str) -> Option<(&str, &str)> {
+    let (scheme, rest) = split_scheme(url)?;
+    Some((scheme, rest.strip_prefix("//")?))
 }
 
 /// Longest URL accepted.
@@ -129,10 +129,9 @@ impl Url {
         if url.len() > MAX_LEN {
             return Err(Malformed("too long"));
         }
-        if !has_scheme(url) {
+        let Some((scheme, rest)) = split_absolute(url) else {
             return Err(Malformed("not absolute (scheme://host)"));
-        }
-        let (scheme, rest) = url.split_once("://").unwrap_or_default();
+        };
         let (auth, tail) = rest.split_at(rest.find(['/', '?']).unwrap_or(rest.len()));
         let ((from, to), port) = authority(auth.as_bytes())?;
         if tail
@@ -360,10 +359,6 @@ pub(crate) fn resolve_reference(base: &Url, reference: &str) -> Option<Url> {
 }
 
 /// `scheme` and the rest of `reference` when it starts with one.
-#[cfg_attr(
-    all(any(windows, target_vendor = "apple"), not(test)),
-    expect(dead_code, reason = "the OS stack follows redirects and parses heads")
-)]
 fn split_scheme(reference: &str) -> Option<(&str, &str)> {
     let (scheme, rest) = reference.split_once(':')?;
     let mut bytes = scheme.bytes();

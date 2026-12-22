@@ -50,30 +50,13 @@ pub(super) enum Intake {
     Paused,
 }
 
-/// Whether an easy handle joins the client's cookie jar.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Jar {
-    Join,
-    Skip,
-}
-
-impl Jar {
-    pub(super) fn of(req: &Prepared) -> Self {
-        if req.use_cookies {
-            Self::Join
-        } else {
-            Self::Skip
-        }
-    }
-}
-
 pub(super) struct Transfer {
     /// First field: dropped (`curl_easy_cleanup`) before the buffers it points at.
     pub(super) easy: Easy,
     pub(super) id: usize,
     req_headers: SList,
     /// This hop's request; `CURLOPT_POSTFIELDS` points into its body.
-    req: Prepared,
+    pub(super) req: Prepared,
     /// Redirects followed before this hop.
     hops: u32,
     /// The redirect this hop's response decided: its body is read off and
@@ -85,11 +68,9 @@ pub(super) struct Transfer {
     head_bytes: usize,
     resp_headers: HeaderMap,
     status: Option<u16>,
-    decompress: bool,
     pub(super) intake: Intake,
     /// The hop's connection is up (`prereq_cb`); `None` without PREREQ.
     connected: Option<bool>,
-    pub(super) jar: Jar,
     errbuf: ErrBuf,
 }
 
@@ -111,7 +92,7 @@ impl Transfer {
         let headers = std::mem::take(&mut self.resp_headers);
         let info = HeadInfo {
             url: (self.hops > 0).then(|| self.req.url.clone()),
-            decoded: self.decompress && gate::curl_decodes(self.easy.api.features, &headers),
+            decoded: self.req.decompress && gate::curl_decodes(self.easy.api.features, &headers),
             connection: self.easy.connection(),
         };
         match Head::new(code, headers, self.easy.http_version()) {
@@ -323,8 +304,6 @@ pub(super) fn transfer(
         easy: Easy::new(api)?,
         id,
         req_headers,
-        jar: Jar::of(&req),
-        decompress: req.decompress,
         req,
         hops,
         next: None,
@@ -379,7 +358,7 @@ pub(super) fn transfer(
         unsafe { e.ptr(CURLOPT_POSTFIELDS, c"".as_ptr().cast()) }?;
         e.off(CURLOPT_POSTFIELDSIZE_LARGE, 0)?;
     }
-    if t.decompress {
+    if t.req.decompress {
         e.str(CURLOPT_ACCEPT_ENCODING, c"")?; // every coding curl supports
     }
     let h3_for = req.h3.then_some(&req.url);

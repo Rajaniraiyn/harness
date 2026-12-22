@@ -16,7 +16,7 @@ rt = { workspace = true }
 vt = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
-rustix = { workspace = true, features = ["termios", "stdio", "event", "pipe", "fs"] }
+rustix = { workspace = true, features = ["termios", "stdio", "event", "pipe", "fs", "process"] }
 # Signal dispositions only (rustix has no stable sigaction API).
 libc = { workspace = true }
 # errno save/restore inside signal handlers (libc backends set it).

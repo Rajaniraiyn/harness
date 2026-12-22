@@ -1,10 +1,11 @@
 //! Timers: one process driver per [`Qos`] class, nudged by one OS alarm
 //! (and, under the `sim` feature, the simulator's virtual timers).
 //!
-//! A [`Sleep`] is an entry in its driver's ordered map (`(deadline, id)` →
-//! waker), inserted on the first pending poll, re-keyed on [`Sleep::reset`]
-//! and removed on drop: an O(log n) map op under one short lock, no OS
-//! object per sleep. The driver keeps its OS alarm
+//! A [`Sleep`] is an entry in its driver's list, sorted by `(deadline, id)`
+//! with the earliest last: inserted on the first pending poll, re-keyed on
+//! [`Sleep::reset`] and removed on drop, each a binary search and a short
+//! `memmove` under one lock (a program has tens of sleeps, not a hundred
+//! thousand), no OS object per sleep. The driver keeps its OS alarm
 //! ([`Timer`](platform::Timer)) armed for the entry with the earliest
 //! latest-acceptable instant (`deadline + leeway`), so a new sleep makes a
 //! syscall only when it moves that instant earlier, and nearby sleeps share
@@ -17,7 +18,6 @@
 //! Wakers are cloned, dropped and woken outside the lock (their code may
 //! touch the driver), and each wake is [`contain`]ed.
 
-use std::collections::BTreeMap;
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
@@ -135,13 +135,40 @@ pub(crate) struct Driver<A = platform::OsTimer> {
     sleeps: Mutex<Sleeps<A>>,
 }
 
+/// One pending [`Sleep`].
+struct Entry {
+    key: Key,
+    waker: Waker,
+    leeway: Duration,
+}
+
 struct Sleeps<A> {
-    timers: BTreeMap<Key, (Waker, Duration)>,
+    /// Latest key first: the next to fire pops off the end.
+    timers: Vec<Entry>,
     next_id: u64,
     /// The latest instant the pending alarm fires by.
     armed: Option<Instant>,
     /// Created by the first sleep.
     alarm: Option<A>,
+}
+
+impl<A> Sleeps<A> {
+    /// Where `key` is, or belongs.
+    fn find(&self, key: Key) -> Result<usize, usize> {
+        self.timers.binary_search_by(|e| key.cmp(&e.key))
+    }
+
+    fn take(&mut self, key: Key) -> Option<Entry> {
+        self.find(key).ok().map(|i| self.timers.remove(i))
+    }
+
+    /// `(deadline, latest acceptable instant)`, earliest deadline first.
+    fn windows(&self) -> impl Iterator<Item = (Instant, Instant)> {
+        self.timers
+            .iter()
+            .rev()
+            .map(|e| (e.key.0, e.key.0 + e.leeway))
+    }
 }
 
 /// [`Qos`] classes: one driver each.
@@ -161,7 +188,7 @@ impl<A> Driver<A> {
         Self {
             qos,
             sleeps: Mutex::new(Sleeps {
-                timers: BTreeMap::new(),
+                timers: Vec::new(),
                 next_id: 0,
                 armed: None,
                 alarm: None,
@@ -211,7 +238,7 @@ impl<A: platform::Timer> Driver<A> {
         let leeway = Slack::of(self.qos).leeway(deadline.saturating_duration_since(now));
         let waker = waker.clone();
         let mut s = self.lock();
-        let replaced = old.and_then(|k| s.timers.remove(&k));
+        let replaced = old.and_then(|k| s.take(k));
         let id = old.map_or_else(
             || {
                 s.next_id += 1;
@@ -219,22 +246,26 @@ impl<A: platform::Timer> Driver<A> {
             },
             |k| k.1,
         );
-        s.timers.insert((deadline, id), (waker, leeway));
+        let key = (deadline, id);
+        let (Ok(at) | Err(at)) = s.find(key);
+        s.timers.insert(at, Entry { key, waker, leeway });
         self.arm_by(&mut s, deadline, deadline + leeway);
         drop(s);
         drop(replaced); // outside the lock: a waker's drop may touch the driver
-        (deadline, id)
+        key
     }
 
     /// Point a pending entry at a new waker. `false` if [`fire`](Self::fire)
     /// already took the entry (its deadline passed).
     #[must_use]
     fn set_waker(&self, key: Key, mut waker: Waker) -> bool {
-        let found = if let Some(e) = self.lock().timers.get_mut(&key) {
-            std::mem::swap(&mut e.0, &mut waker);
-            true
-        } else {
-            false
+        let found = {
+            let mut s = self.lock();
+            let at = s.find(key);
+            if let Ok(i) = at {
+                std::mem::swap(&mut s.timers[i].waker, &mut waker);
+            }
+            at.is_ok()
         };
         drop(waker); // outside the lock
         found
@@ -242,11 +273,11 @@ impl<A: platform::Timer> Driver<A> {
 
     #[cfg(test)]
     fn contains(&self, key: Key) -> bool {
-        self.lock().timers.contains_key(&key)
+        self.lock().find(key).is_ok()
     }
 
     fn remove(&self, key: Key) {
-        let removed = self.lock().timers.remove(&key);
+        let removed = self.lock().take(key);
         drop(removed); // outside the lock
     }
 
@@ -258,12 +289,11 @@ impl<A: platform::Timer> Driver<A> {
         {
             let mut s = self.lock();
             let now = real_now();
-            while let Some(e) = s.timers.first_entry().filter(|e| e.key().0 <= now) {
-                due.push(e.remove().0);
+            while let Some(e) = s.timers.pop_if(|e| e.key.0 <= now) {
+                due.push(e.waker);
             }
             s.armed = None;
-            let entries = s.timers.iter().map(|(&(d, _), &(_, l))| (d, d + l));
-            if let Some((start, by)) = next_alarm(entries, SCAN) {
+            if let Some((start, by)) = next_alarm(s.windows(), SCAN) {
                 self.arm_by(&mut s, start, by);
             }
         }
@@ -297,7 +327,7 @@ struct OsEntry {
     waker: Waker,
 }
 
-enum Entry {
+enum Place {
     Os(OsEntry),
     #[cfg(feature = "sim")]
     Sim(crate::sim::Timer),
@@ -310,12 +340,12 @@ pub struct Sleep {
     /// Inserted on the first pending poll (in the entered runtime's class, or
     /// the simulator's timers). Removed on drop; once elapsed it is left to
     /// the driver, whose alarm fires by then anyway (saves a lock).
-    entry: Option<Entry>,
+    entry: Option<Place>,
 }
 
 impl Drop for Sleep {
     fn drop(&mut self) {
-        if let Some(Entry::Os(e)) = &self.entry {
+        if let Some(Place::Os(e)) = &self.entry {
             e.driver.remove(e.key);
         }
     }
@@ -348,11 +378,11 @@ impl Sleep {
     pub fn reset(&mut self, deadline: Instant) {
         self.deadline = deadline;
         match &mut self.entry {
-            Some(Entry::Os(e)) if deadline < e.key.0 => {
+            Some(Place::Os(e)) if deadline < e.key.0 => {
                 e.key = e.driver.insert(Some(e.key), deadline, real_now(), &e.waker);
             }
             #[cfg(feature = "sim")]
-            Some(Entry::Sim(t)) if deadline < t.deadline() => t.rekey(deadline),
+            Some(Place::Sim(t)) if deadline < t.deadline() => t.rekey(deadline),
             _ => {}
         }
     }
@@ -365,7 +395,7 @@ impl Sleep {
             return Poll::Ready(());
         }
         match &mut self.entry {
-            Some(Entry::Os(e)) => {
+            Some(Place::Os(e)) => {
                 let new_waker = !e.waker.will_wake(cx.waker());
                 if new_waker {
                     e.waker.clone_from(cx.waker());
@@ -383,14 +413,14 @@ impl Sleep {
                 }
             }
             #[cfg(feature = "sim")]
-            Some(Entry::Sim(_)) => {
+            Some(Place::Sim(_)) => {
                 unreachable!("rt: a simulated sleep polled outside its simulation")
             }
             None => {
                 let driver = &DRIVERS[crate::runtime::current_qos().index()];
                 let waker = cx.waker().clone();
                 let key = driver.insert(None, self.deadline, now, &waker);
-                self.entry = Some(Entry::Os(OsEntry { driver, key, waker }));
+                self.entry = Some(Place::Os(OsEntry { driver, key, waker }));
             }
         }
         Poll::Pending
@@ -401,15 +431,15 @@ impl Sleep {
     #[cfg(feature = "sim")]
     fn poll_sim(&mut self, cx: &mut Context<'_>) -> Option<Poll<()>> {
         let sim = match &self.entry {
-            Some(Entry::Os(_)) => return None,
-            Some(Entry::Sim(t)) => t.sim(),
+            Some(Place::Os(_)) => return None,
+            Some(Place::Sim(t)) => t.sim(),
             None => crate::sim::current()?,
         };
         if sim.now() >= self.deadline {
             self.entry = None;
             return Some(Poll::Ready(()));
         }
-        if let Some(Entry::Sim(t)) = &mut self.entry
+        if let Some(Place::Sim(t)) = &mut self.entry
             && t.set_waker(cx.waker())
         {
             if t.deadline() != self.deadline {
@@ -419,7 +449,7 @@ impl Sleep {
             }
             return Some(Poll::Pending);
         }
-        self.entry = Some(Entry::Sim(crate::sim::Timer::insert(
+        self.entry = Some(Place::Sim(crate::sim::Timer::insert(
             sim,
             self.deadline,
             cx.waker(),
@@ -433,7 +463,7 @@ impl Sleep {
     /// The real-driver entry, if inserted there.
     fn os_entry(&self) -> Option<&OsEntry> {
         match &self.entry {
-            Some(Entry::Os(e)) => Some(e),
+            Some(Place::Os(e)) => Some(e),
             _ => None,
         }
     }

@@ -115,6 +115,9 @@ pub(crate) struct State {
     pub(crate) raw: bool,
     modes: Modes,
     pub(crate) suspended: bool,
+    /// Written while suspended. The real process is stopped then; here the
+    /// app runs on, and what it draws appears once it is continued.
+    parked: Vec<u8>,
     reader: Option<Waker>,
     rng: Rng,
     pub(crate) stats: TermStats,
@@ -168,6 +171,7 @@ impl SimTerminal {
                 raw: false,
                 modes: Modes::default(),
                 suspended: false,
+                parked: Vec::new(),
                 reader: None,
                 rng,
                 stats: TermStats::default(),
@@ -349,6 +353,8 @@ impl TermHandle {
             let enable = s.modes.enable.clone();
             feed(s, &enable);
         }
+        let parked = std::mem::take(&mut s.parked);
+        feed(s, &parked);
         s.queue.push_back(Feed::Resumed);
     }
 
@@ -505,6 +511,9 @@ impl os::Terminal for SimTerminal {
         if !s.raw {
             return Ok(());
         }
+        if s.suspended {
+            TermHandle::resume_locked(&mut s);
+        }
         let restore = s.modes.restore.clone();
         feed(&mut s, &restore);
         s.raw = false;
@@ -516,7 +525,9 @@ impl os::Terminal for SimTerminal {
 
     fn poll_event(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<TermEvent>> {
         let mut s = self.h.lock();
-        let Some(front) = s.queue.pop_front() else {
+        // Stopped, it reads nothing (but a closed terminal continues it).
+        let stopped = s.suspended && !s.closed;
+        let Some(front) = s.queue.pop_front_if(|_| !stopped) else {
             s.reader = Some(cx.waker().clone());
             return Poll::Pending;
         };
@@ -580,7 +591,9 @@ impl os::Terminal for SimTerminal {
         if let Some(log) = &mut s.log {
             log.push(escape(bytes));
         }
-        if s.raw {
+        if s.suspended {
+            s.parked.extend_from_slice(bytes);
+        } else if s.raw {
             feed(&mut s, bytes);
         } else {
             // Cooked mode: the tty's output processing (OPOST|ONLCR) turns
@@ -605,6 +618,9 @@ impl Drop for SimTerminal {
         let mut s = self.h.lock();
         s.stats.dropped = true;
         if s.raw {
+            if s.suspended {
+                TermHandle::resume_locked(&mut s);
+            }
             s.stats.dropped_raw = true;
             let restore = s.modes.restore.clone();
             feed(&mut s, &restore);

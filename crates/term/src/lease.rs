@@ -107,12 +107,10 @@ impl Lease {
         true
     }
 
-    /// Take the lease for a fatal exit: `Some(true)` from `RAW` (the caller
-    /// restores everything), `Some(false)` from a restore in progress (the
-    /// caller restores the modes again; the bytes are being written), `None`
-    /// when nothing is raw.
-    pub(crate) fn fatal(&self) -> Option<bool> {
-        self.apply(Op::Fatal).map(|from| from == RAW)
+    /// Take the lease for a fatal exit; the caller then restores, also when
+    /// a restore was in progress. `false` when nothing is raw.
+    pub(crate) fn fatal(&self) -> bool {
+        self.apply(Op::Fatal).is_some()
     }
 }
 

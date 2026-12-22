@@ -67,7 +67,8 @@ block2 = { version = "0.6", default-features = false, features = ["std"] }
 dispatch2 = { version = "0.3", default-features = false, features = ["std"] }
 libloading = "0.9"
 # Small, tuned utilities.
-memchr = { version = "2", default-features = false, features = ["std"] }
+# Without `std` (which would add AVX2 paths picked at run time): SSE2 / NEON.
+memchr = { version = "2", default-features = false }
 bytes = "1"
 
 lexopt = "0.3"

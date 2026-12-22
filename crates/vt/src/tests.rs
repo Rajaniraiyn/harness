@@ -161,13 +161,14 @@ fn colored_paste_is_scanned_once() {
 
 #[test]
 fn paste_over_the_budget_is_cut() {
-    let mut d = Decoder::new();
+    const MAX: usize = 1 << 16;
+    let mut d = Decoder::with_max_paste(MAX);
     d.extend(b"\x1b[200~");
     let chunk = [b'x'; 4096];
-    for _ in 0..(MAX_PASTE / chunk.len()) * 2 {
+    for _ in 0..(MAX / chunk.len()) * 2 {
         d.extend(&chunk);
         assert_eq!(d.next(T0), Step::NeedMore { deadline: None });
-        assert!(d.kept() <= MAX_PASTE + 4096 + 16, "bounded: {}", d.kept());
+        assert!(d.kept() <= MAX + 4096 + 16, "bounded: {}", d.kept());
     }
     d.extend(b"yy\x1b[20");
     assert_eq!(d.next(T0), Step::NeedMore { deadline: None });
@@ -175,7 +176,7 @@ fn paste_over_the_budget_is_cut() {
     let Step::Input(Input::Paste(text)) = d.next(T0) else {
         panic!("a paste")
     };
-    assert_eq!(text.len(), MAX_PASTE);
+    assert_eq!(text.len(), MAX);
     assert!(text.bytes().all(|b| b == b'x'));
     assert_eq!(d.next(T0), Step::Input(c('z')));
 }

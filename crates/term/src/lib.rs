@@ -85,9 +85,10 @@ impl Tty {
     }
 
     /// Unix job control (the app's Ctrl+Z, ISIG being off in raw mode):
-    /// cooked modes, stop with `SIGTSTP`; after `fg` the next
-    /// [`poll_event`](Terminal::poll_event) re-applies raw mode and the
-    /// enable bytes and reports [`TermEvent::Resumed`]. A no-op elsewhere.
+    /// cooked modes, stop with `SIGTSTP`; after `fg` raw mode and the enable
+    /// bytes are back before this returns, and the next
+    /// [`poll_event`](Terminal::poll_event) reports [`TermEvent::Resumed`].
+    /// A no-op elsewhere.
     ///
     /// # Errors
     /// Restoring the modes failed (the stop happens anyway).

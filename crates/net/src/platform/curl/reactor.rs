@@ -14,7 +14,7 @@ use super::ffi::{
     CURLINFO_PRIVATE, CURLMOPT_MAX_HOST_CONNECTIONS, CURLMSG_DONE, CURLPAUSE_CONT, CURLSHOPT_SHARE,
     Easy, RawEasy, RawMulti, RawShare,
 };
-use super::transfer::{Intake, Jar, NextHop, TransferBox, transfer};
+use super::transfer::{Intake, NextHop, TransferBox, transfer};
 #[cfg(feature = "ws")]
 use super::ws::{Sockets, WsCmd};
 use crate::error::NetError;
@@ -154,8 +154,8 @@ impl Multi {
     }
 
     /// Start driving `easy`, joined to its share.
-    pub(super) fn add(&self, easy: &Easy, jar: Jar) -> Result<(), NetError> {
-        easy.attach_share(if jar == Jar::Join && !self.jar.is_null() {
+    pub(super) fn add(&self, easy: &Easy, use_cookies: bool) -> Result<(), NetError> {
+        easy.attach_share(if use_cookies && !self.jar.is_null() {
             self.jar
         } else {
             self.plain
@@ -368,7 +368,7 @@ impl Reactor {
         if t.tx.is_closed() {
             return;
         }
-        match self.multi.add(&t.easy, t.jar) {
+        match self.multi.add(&t.easy, t.req.use_cookies) {
             Ok(()) => {
                 let id = t.id;
                 self.http.insert(id, tb);

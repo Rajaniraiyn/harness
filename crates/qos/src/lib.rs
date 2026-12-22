@@ -9,6 +9,10 @@
 //! priority + EcoQoS/HighQoS power throttling + background mode), Linux
 //! (`sched_setattr` policy, nice and uclamp + timer slack), Android
 //! (`setpriority` bands + timer slack). Other targets: a no-op.
+//!
+//! On Linux and Android `spawn` is how every worker thread starts: signals
+//! sent to the process then reach only the main thread, which owns the
+//! terminal.
 
 mod class;
 mod platform;

@@ -263,7 +263,7 @@ impl<T> IntoIterator for Table<T> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::future::Future;
     use std::pin::Pin;
@@ -356,14 +356,15 @@ mod tests {
         assert_eq!(read_len(5, 3), 3);
     }
 
-    struct Count(AtomicUsize);
+    pub(crate) struct Count(pub(crate) AtomicUsize);
     impl Wake for Count {
         fn wake(self: Arc<Self>) {
             self.0.fetch_add(1, Ordering::SeqCst);
         }
     }
 
-    fn task() -> (Arc<Count>, Waker) {
+    /// A waker that counts its wakes.
+    pub(crate) fn task() -> (Arc<Count>, Waker) {
         let count = Arc::new(Count(AtomicUsize::new(0)));
         (Arc::clone(&count), Waker::from(count))
     }

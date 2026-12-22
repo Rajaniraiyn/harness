@@ -7,8 +7,10 @@
 //! restores too. A background process leaves the terminal alone.
 //!
 //! Signals reach the session on its own thread, so a restore interrupts
-//! drawing and never mixes with it: every other thread is started by
-//! `qos::spawn`, which blocks them.
+//! drawing and never mixes with it: on Linux and Android every other thread
+//! is started by `qos::spawn`, which blocks them. (Elsewhere GCD and the OS
+//! stacks start theirs, and a signal may land on one: the lease then keeps
+//! the restores apart, but not a frame being drawn.)
 //!
 //! The input fd is never switched to `O_NONBLOCK` (that flag lives on the
 //! open file description, shared with the parent shell): a read happens only
@@ -79,9 +81,7 @@ const RESTORE_WAIT: Timespec = Timespec {
 /// and trying would stop us (SIGTTOU), even in a fatal handler. A terminal
 /// that is not our controlling one has no jobs. Async-signal-safe.
 fn in_background(fd: BorrowedFd<'_>) -> bool {
-    // SAFETY: no preconditions; cannot fail.
-    let ours = unsafe { libc::getpgrp() };
-    rustix::termios::tcgetpgrp(fd).is_ok_and(|front| front.as_raw_pid() != ours)
+    rustix::termios::tcgetpgrp(fd).is_ok_and(|front| front != rustix::process::getpgrp())
 }
 
 /// Put back the saved modes, then write the restore bytes, unless the
@@ -131,7 +131,7 @@ pub(crate) fn restore(sh: &Shared) -> io::Result<()> {
 /// A fatal exit: take the lease for good and put the terminal back.
 /// Async-signal-safe.
 pub(crate) fn fatal_restore(sh: &Shared) {
-    if sh.lease.fatal().is_some() {
+    if sh.lease.fatal() {
         // Also when a restore was in progress (on another thread, or the code
         // this handler interrupted, which never resumes): the modes and bytes
         // are safe to apply twice. SAFETY: we moved the lease to `FATAL`.
@@ -419,7 +419,7 @@ pub(crate) struct Console {
     ready: Option<[rt::Registration; 2]>,
     /// Dispositions replaced for the current raw session.
     replaced: Vec<(libc::c_int, libc::sigaction)>,
-    /// Back from [`suspend`](Self::suspend), not yet reported.
+    /// Back from a stop ([`take_back`](Self::take_back)), not yet reported.
     resumed: bool,
     /// Input ended (EOF / EIO): report `Closed` from now on.
     closed: bool,
@@ -599,12 +599,21 @@ impl Console {
         // SAFETY: raising a signal at ourselves; the default action (or our
         // handler, which then finds nothing to restore) stops the process.
         unsafe { libc::raise(libc::SIGTSTP) };
-        // Here, not in the next poll: the app may draw before it polls, and
-        // after `bg` that must not reach the shell's screen. Also when SIGTSTP
-        // is ignored. A SIGCONT handler still to run only applies it again.
-        CONT.store(false, Ordering::Release);
-        self.resumed = true;
-        r.and(self.apply(false))
+        // Also when SIGTSTP is ignored and no SIGCONT comes. (A handler still
+        // to run only applies it again.)
+        CONT.store(true, Ordering::Release);
+        r.and(self.take_back())
+    }
+
+    /// Continued after a stop, whoever asked for it: the shell may have reset
+    /// the tty, so raw mode goes back on before anything is drawn or read
+    /// (after `bg` that stops us again: the screen is the shell's).
+    fn take_back(&mut self) -> io::Result<()> {
+        if CONT.swap(false, Ordering::AcqRel) {
+            self.resumed = true;
+            self.apply(false)?;
+        }
+        Ok(())
     }
 
     /// Readiness of the input and the self-pipe, registered on first use.
@@ -626,9 +635,8 @@ impl Console {
             if WINCH.swap(false, Ordering::AcqRel) {
                 return Poll::Ready(Ok(TermEvent::Resize(self.size())));
             }
-            if CONT.swap(false, Ordering::AcqRel) {
-                // Resumed after a stop: the shell may have reset the tty.
-                return Poll::Ready(self.apply(false).map(|()| TermEvent::Resumed));
+            if let Err(e) = self.take_back() {
+                return Poll::Ready(Err(e));
             }
             if std::mem::take(&mut self.resumed) {
                 return Poll::Ready(Ok(TermEvent::Resumed));
@@ -707,6 +715,7 @@ impl Console {
         while SHARED.lease.get() == FATAL {
             std::thread::park();
         }
+        self.take_back()?;
         write_all(self.fds.output(), bytes)
     }
 }
@@ -722,8 +731,8 @@ pub(crate) fn open_std() -> io::Result<crate::Inner> {
     Ok(match Console::open(Fds::Std)? {
         Ok(c) => crate::Inner::Console(c),
         Err(_) => crate::Inner::Piped(crate::piped::Piped::new(
-            Box::new(std::io::stdin()),
-            Box::new(std::io::stdout()),
+            std::fs::File::from(rustix::io::fcntl_dupfd_cloexec(rustix::stdio::stdin(), 0)?),
+            std::fs::File::from(rustix::io::fcntl_dupfd_cloexec(rustix::stdio::stdout(), 0)?),
         )),
     })
 }
@@ -732,10 +741,9 @@ pub(crate) fn open_std() -> io::Result<crate::Inner> {
 pub(crate) fn open_fds(input: OwnedFd, output: OwnedFd) -> io::Result<crate::Inner> {
     Ok(match Console::open(Fds::Owned { input, output })? {
         Ok(c) => crate::Inner::Console(c),
-        Err(Fds::Owned { input, output }) => crate::Inner::Piped(crate::piped::Piped::new(
-            Box::new(std::fs::File::from(input)),
-            Box::new(std::fs::File::from(output)),
-        )),
+        Err(Fds::Owned { input, output }) => {
+            crate::Inner::Piped(crate::piped::Piped::new(input.into(), output.into()))
+        }
         Err(Fds::Std) => return Err(io::Error::other("unreachable")),
     })
 }

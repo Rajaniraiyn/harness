@@ -70,16 +70,14 @@ impl AtomicWaker {
                 {
                     drop(old);
                 } else {
-                    {
-                        // A wake arrived meanwhile (state REGISTERING | WAKING):
-                        // it could not take the slot, so we wake for it.
-                        // SAFETY: still the lock holder (only we clear REGISTERING).
-                        let new = self.waker.with_mut(|slot| unsafe { (*slot).take() });
-                        self.state.swap(WAITING, AcqRel);
-                        drop(old);
-                        if let Some(w) = new {
-                            w.wake();
-                        }
+                    // A wake arrived meanwhile (state REGISTERING | WAKING):
+                    // it could not take the slot, so we wake for it.
+                    // SAFETY: still the lock holder (only we clear REGISTERING).
+                    let new = self.waker.with_mut(|slot| unsafe { (*slot).take() });
+                    self.state.swap(WAITING, AcqRel);
+                    drop(old);
+                    if let Some(w) = new {
+                        w.wake();
                     }
                 }
             }

@@ -6,7 +6,8 @@
 //! runtime origin), the network generation and the store's text come in as
 //! arguments, so it runs unchanged under simulation and model checks.
 //! [`AltSvcCache`] is the thin shell: a lock, the `rt` clock, and the file
-//! loaded / saved on `rt`'s blocking lane.
+//! loaded on `rt`'s blocking lane and saved
+//! when the last client goes.
 //!
 //! Only `h3` on the origin's own host and port counts (protocol flags dial
 //! the origin authority). A valid field without usable `h3` withdraws the
@@ -16,12 +17,12 @@
 
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
-use crate::http::{HeaderMap, tchar};
+use crate::http::{HeaderMap, is_token};
 use crate::url::Url;
 
 use crate::rtx;
@@ -80,9 +81,7 @@ pub(crate) fn parse(value: &[u8], host: &str, port: u16) -> Advert {
                 max_age = parse_u64(unquote(v).unwrap_or(v)).map(Duration::from_secs);
             }
         }
-        let Some(max_age) =
-            max_age.filter(|_| !proto.is_empty() && proto.iter().all(|&b| tchar(b)))
-        else {
+        let Some(max_age) = max_age.filter(|_| is_token(proto)) else {
             continue;
         };
         valid = true;
@@ -262,11 +261,6 @@ impl Table {
         self.h3.swap_remove(i);
         self.dirty = true;
         false
-    }
-
-    /// Something is learned (lookups can skip the lock while not).
-    pub(crate) fn is_empty(&self) -> bool {
-        self.h3.is_empty()
     }
 
     /// Apply a response's verdict for `host:port`. `remember_withdrawals`:
@@ -495,8 +489,6 @@ pub(crate) fn render(h3: &[Entry], now: Duration, wall: u64) -> String {
 pub(crate) struct AltSvcCache {
     learns: bool,
     table: Mutex<Shell>,
-    /// Something may be known (an entry, or a load in flight).
-    any: AtomicBool,
     file: Option<PathBuf>,
 }
 
@@ -516,7 +508,6 @@ impl AltSvcCache {
         let loading = file.clone().map(|f| rtx::spawn_blocking(move || load(&f)));
         Self {
             learns,
-            any: AtomicBool::new(loading.is_some()),
             table: Mutex::new(Shell {
                 table: Table::default(),
                 loading,
@@ -556,20 +547,15 @@ impl AltSvcCache {
 
     /// `uri` is an `https` origin with a usable `h3` advertisement.
     pub(crate) fn knows_h3(&self, uri: &Url) -> bool {
-        if !self.learns || !self.any.load(Ordering::Relaxed) {
+        if !self.learns {
             return false;
         }
         let Some((host, port)) = https_origin(uri) else {
             return false;
         };
-        let mut s = self.lock();
-        let known = s
+        self.lock()
             .table
-            .knows_h3(host, port, Self::now(), crate::network::current());
-        if !known && s.table.is_empty() && s.loading.is_none() {
-            self.any.store(false, Ordering::Relaxed);
-        }
-        known
+            .knows_h3(host, port, Self::now(), crate::network::current())
     }
 
     /// `uri`'s origin serves an HTTP/3 penalty on this network.
@@ -598,12 +584,9 @@ impl AltSvcCache {
         if advert == Advert::Invalid {
             return;
         }
-        let mut s = self.lock();
-        s.table
+        self.lock()
+            .table
             .observe(host, port, advert, Self::now(), self.file.is_some());
-        if !s.table.is_empty() {
-            self.any.store(true, Ordering::Relaxed);
-        }
     }
 
     pub(crate) fn h3_worked(&self, uri: &Url, attempt: Attempt) {
@@ -622,30 +605,22 @@ impl AltSvcCache {
         self.lock()
             .table
             .h3_failed(host, port, attempt, Self::now(), network);
-        self.any.store(true, Ordering::Relaxed);
     }
 
     #[cfg(test)]
     pub(crate) fn loading(&self) -> bool {
         self.lock().loading.is_some()
     }
-
-    /// Write what changed back on the blocking lane.
-    pub(crate) fn persist(&mut self) -> Option<rtx::JoinHandle<()>> {
-        let file = self.file.take()?;
-        let shell = std::mem::take(&mut *crate::util::lock(&self.table));
-        shell.table.dirty.then(|| {
-            rtx::spawn_blocking(move || {
-                let _ = save(&file, &shell.table); // best effort
-            })
-        })
-    }
 }
 
 impl Drop for AltSvcCache {
     fn drop(&mut self) {
-        // Detached: a process exiting right away may skip it.
-        drop(self.persist());
+        // Here, not on the blocking lane: a process exiting right after its
+        // client would lose what was learned.
+        let table = &crate::util::lock(&self.table).table;
+        if let Some(file) = self.file.as_ref().filter(|_| table.dirty) {
+            let _ = save(file, table); // best effort
+        }
     }
 }
 
@@ -996,7 +971,7 @@ mod tests {
     fn file_store_round_trips() {
         let dir = std::env::temp_dir().join(format!("net-altsvc-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let mut a = AltSvcCache::new(true, Some(&dir));
+        let a = AltSvcCache::new(true, Some(&dir));
         while a.loading() {
             std::thread::yield_now();
         }
@@ -1006,9 +981,7 @@ mod tests {
             crate::http::HeaderValue::from_static("h3=\":443\"; ma=3600"),
         );
         a.observe(&"https://a/".parse().unwrap(), &h);
-        if let Some(job) = a.persist() {
-            rtx::run(job);
-        }
+        drop(a);
         let b = AltSvcCache::new(true, Some(&dir));
         while b.loading() {
             std::thread::yield_now();

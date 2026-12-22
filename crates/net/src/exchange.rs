@@ -439,11 +439,6 @@ impl ChunkSender {
         self.respond_with(head, HeadInfo::default());
     }
 
-    /// `true` until the head was delivered (or the exchange ended).
-    pub fn head_pending(&self) -> bool {
-        matches!(self.shared.lock().head, HeadSlot::Pending)
-    }
-
     /// The negotiated protocol learned after the head (Apple's task
     /// metrics arrive with the end of the body).
     pub fn set_version(&self, version: Version) {
@@ -468,17 +463,6 @@ impl ChunkSender {
             self.shared.waker.wake();
         }
         pushed
-    }
-
-    /// [`Self::push`] without the wake: a backend handing over a batch calls
-    /// [`Self::wake`] once after it.
-    pub fn push_quiet<'a>(&self, chunk: impl Into<Chunk<'a>>) -> Pushed {
-        self.queue(chunk.into())
-    }
-
-    /// Wake the consumer (after [`Self::push_quiet`]).
-    pub fn wake(&self) {
-        self.shared.waker.wake();
     }
 
     fn queue(&self, chunk: Chunk<'_>) -> Pushed {

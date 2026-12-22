@@ -99,7 +99,7 @@ struct Session {
     running: Option<Running>,
     queue: VecDeque<String>,
     stream: Stream,
-    saving: Option<rt::JoinHandle<()>>,
+    saving: Option<os::BoxFuture<'static, ()>>,
     save_again: bool,
     quit: Option<i32>,
 }
@@ -241,6 +241,13 @@ impl Session {
     }
 
     fn poll_wake(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<Wake>> {
+        // First: this poll also starts the write, however busy the reply is.
+        if let Some(job) = &mut self.saving
+            && job.as_mut().poll(cx).is_ready()
+        {
+            self.saving = None;
+            return Poll::Ready(Ok(Wake::Saved));
+        }
         if let Some(r) = &mut self.running
             && let Poll::Ready(next) = r.turn.poll_next(cx)
         {
@@ -248,12 +255,6 @@ impl Session {
         }
         if let Poll::Ready(changed) = self.mentions.poll_load(cx) {
             return Poll::Ready(Ok(Wake::Loaded(changed)));
-        }
-        if let Some(job) = &mut self.saving
-            && std::pin::Pin::new(job).poll(cx).is_ready()
-        {
-            self.saving = None;
-            return Poll::Ready(Ok(Wake::Saved));
         }
         let mut events = Vec::new();
         while events.len() < BURST {
@@ -644,7 +645,7 @@ impl Session {
         }
         let fs = Arc::clone(&self.fs);
         let bytes = self.editor.history().to_bytes();
-        self.saving = Some(rt::spawn(async move {
+        self.saving = Some(Box::pin(async move {
             // Best effort: a read-only state directory must not end the session.
             let _ = fs.write_atomic(&path, &bytes).await;
         }));

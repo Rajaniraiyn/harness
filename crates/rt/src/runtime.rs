@@ -434,7 +434,8 @@ impl Builder {
         self
     }
 
-    /// Max async workers (all OSes). Default: available parallelism. A worker
+    /// Max async workers (all OSes). Default: the CPUs this process may run
+    /// on (on Linux its affinity mask; a cgroup quota does not lower it). A worker
     /// blocked inside a task ([`crate::run`], [`Runtime::block_on`]) does not
     /// count while it waits, so a stand-in can run the tasks it waits for.
     #[must_use]
@@ -445,10 +446,8 @@ impl Builder {
 
     /// The async lane's worker cap.
     pub(crate) fn workers(&self) -> usize {
-        self.worker_ceiling.map_or_else(
-            || std::thread::available_parallelism().map_or(4, NonZeroUsize::get),
-            NonZeroUsize::get,
-        )
+        self.worker_ceiling
+            .map_or_else(|| cpus().unwrap_or(4), NonZeroUsize::get)
     }
 
     /// Start the runtime (no threads start until work arrives).
@@ -466,6 +465,23 @@ impl Builder {
                 sched: platform::OsScheduler::new(&self),
             }),
         }
+    }
+}
+
+/// The CPUs this process may run on. On Linux one syscall: std's
+/// `available_parallelism` also reads and parses the cgroup files, which is
+/// work (and code) before the first frame.
+fn cpus() -> Option<usize> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let set = rustix::thread::sched_getaffinity(None).ok()?;
+        usize::try_from(set.count()).ok().filter(|&n| n > 0)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        std::thread::available_parallelism()
+            .ok()
+            .map(NonZeroUsize::get)
     }
 }
 

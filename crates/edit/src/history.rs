@@ -197,8 +197,7 @@ impl History {
             }
             i += 2;
         }
-        let s = String::from_utf8(out)
-            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+        let s = String::from_utf8_lossy_owned(out);
         let s = one_break(&s).into_owned();
         (!s.is_empty()).then_some(s)
     }

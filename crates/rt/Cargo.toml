@@ -21,7 +21,7 @@ qos = { workspace = true }
 dispatch2 = { workspace = true }
 
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
-rustix = { workspace = true, features = ["event", "time", "rand", "pipe"] }
+rustix = { workspace = true, features = ["event", "time", "rand", "pipe", "thread"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [

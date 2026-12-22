@@ -98,7 +98,7 @@ fn sleeps_always_have_their_alarm() {
                 _ => keys.push(DRIVER.insert(None, at, now, Waker::noop())),
             }
             let s = DRIVER.lock();
-            let latest = s.timers.iter().map(|(&(d, _), &(_, l))| d + l).min();
+            let latest = s.windows().map(|(_, latest)| latest).min();
             assert!(
                 latest.is_none_or(|l| s.armed.is_some_and(|by| by <= l)),
                 "{ops:?}: due by {latest:?}, armed for {:?}",

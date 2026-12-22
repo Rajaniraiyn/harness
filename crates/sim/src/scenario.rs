@@ -180,6 +180,9 @@ fn size(rng: &mut Rng) -> Size {
     }
 }
 
+/// Most steps an interactive session has.
+const MAX_STEPS: usize = 7;
+
 /// What to leave out of a generated session, one bit each: the first
 /// [`Shrink::CALM`] turn a source of trouble off, the rest skip a step.
 ///
@@ -192,7 +195,7 @@ impl Shrink {
     /// Bits that calm the world down.
     const CALM: u32 = 8;
     /// Those and one per step a session can have.
-    pub const BITS: u32 = Self::CALM + 6;
+    pub const BITS: u32 = Self::CALM + MAX_STEPS as u32;
 
     const fn has(self, bit: u32) -> bool {
         self.0 >> bit & 1 == 1
@@ -402,7 +405,7 @@ impl Gen {
             Wait::Quiet(Duration::from_millis(20)),
             Duration::from_secs(2),
         ));
-        let steps = self.rng.urange(1, 7);
+        let steps = self.rng.urange(1, MAX_STEPS);
         let mut t = 0;
         for step in 0..steps {
             let without = self

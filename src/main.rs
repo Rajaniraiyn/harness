@@ -44,6 +44,7 @@ fn run_chat(chat: Chat) -> u8 {
         .model
         .or_else(|| var("HARNESS_MODEL"))
         .unwrap_or_default();
+    let endpoint = chat.endpoint.is_some();
     let agent = match chat.endpoint {
         Some(url) => app::AgentConfig::Endpoint {
             url,
@@ -66,7 +67,7 @@ fn run_chat(chat: Chat) -> u8 {
     };
     let env = term::env();
     let mut options = net::Client::builder().user_agent(USER_AGENT);
-    if let Some(dir) = &env.state_dir {
+    if endpoint && let Some(dir) = &env.state_dir {
         options = options.alt_svc_dir(dir);
     }
     // Loads no HTTP stack yet: the echo agent needs none, and an endpoint

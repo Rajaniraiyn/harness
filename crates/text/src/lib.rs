@@ -211,7 +211,7 @@ pub fn strip_escapes(s: &str) -> String {
     }
     // Only whole ASCII escape bytes were removed, so this stays valid UTF-8
     // unless an escape swallowed part of a multi-byte char; repair lossily.
-    String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+    String::from_utf8_lossy_owned(out)
 }
 
 /// Byte offset of the first grapheme whose end column exceeds `col`
