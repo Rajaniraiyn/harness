@@ -175,6 +175,7 @@ impl Chat {
         let effort = current.and_then(|m| m.effort.clone());
         let model = agent::Model {
             effort: effort.filter(|e| takes.contains(&&**e)),
+            window: model.window.or(provider.protocol.window(&model.id)),
             id: model.id,
             max_output: model.max_output,
             provider,
@@ -238,6 +239,19 @@ impl Chat {
             Message::Assistant(reply) => Some(reply),
             _ => None,
         })
+    }
+
+    /// How long the conversation was that is summed up now: the summary is a
+    /// reply to all of it.
+    fn summed_up(&self) -> u64 {
+        let Some(agent) = &self.agent else {
+            return 0;
+        };
+        let before = agent.log().len() - agent.context().len();
+        match agent.log()[..before].last() {
+            Some(Message::Assistant(reply)) => reply.usage.input,
+            _ => 0,
+        }
     }
 
     /// Input tokens of the last request that said: about how long the
@@ -442,6 +456,11 @@ impl Chat {
             E::Finished { nth, error } => Event::Finished {
                 nth: nth as u64,
                 error,
+            },
+            E::Compacting => Event::Shortening,
+            E::Compacted => Event::Shortened {
+                from: self.summed_up(),
+                to: self.context(),
             },
             E::Retrying { wait, error } => Event::Retrying {
                 wait: wait.as_millis() as u64,

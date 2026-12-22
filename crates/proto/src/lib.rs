@@ -20,7 +20,7 @@ pub use pipe::{Pipe, pipe};
 use json::{Decode, Encode};
 
 /// Changes when what is said here does: both sides must have the same one.
-pub const VERSION: u64 = 5;
+pub const VERSION: u64 = 6;
 
 /// An environment variable.
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
@@ -336,6 +336,16 @@ pub enum Event {
         to: u64,
         /// Tokens of the turn.
         usage: Usage,
+    },
+    /// In the middle of a turn: the conversation is about as long as the model
+    /// can read, and is summed up before it goes on.
+    Shortening,
+    /// It was, and the turn goes on.
+    Shortened {
+        /// About how many tokens it was long,
+        from: u64,
+        /// and is.
+        to: u64,
     },
     /// The conversation starts over.
     Cleared,

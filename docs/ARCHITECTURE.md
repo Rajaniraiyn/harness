@@ -100,6 +100,14 @@ would be nothing to read. If anything goes wrong nothing has changed. The hub
 does it by itself when a conversation is idle, long and about to drop out of
 the cache (`Chat::idle`).
 
+**It is also a step.** When the next request would take more than 85% of what
+the model reads (`agent::Model::window`), the agent sums up first and the same
+turn goes on from there; what the user just said is not summed up but follows
+as it is. The last reply says how long the conversation was, the rest is
+guessed from its size. The window is what the provider's list of models says,
+else what the model's name tells; where neither does, nothing happens ahead of
+time.
+
 **The cache is the budget.** What a conversation costs is mostly how often it
 is read anew, so:
 

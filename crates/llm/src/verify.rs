@@ -700,6 +700,35 @@ mod tests {
         assert!(!known("gpt-5.5") && !known("gpt-5") && !known("o3") && !known("gpt-oss"));
     }
 
+    #[test]
+    fn windows() {
+        let a = |model| crate::Protocol::window(&crate::Anthropic, model);
+        assert_eq!(a("claude-opus-5-6"), Some(1_000_000));
+        assert_eq!(a("claude-haiku-4-5-20251001"), Some(200_000));
+        assert_eq!(a("deepseek-v4-pro"), None);
+        let o = |model| crate::Protocol::window(&crate::OpenAi, model);
+        assert_eq!(o("gpt-6.3-astra"), Some(1_050_000));
+        assert_eq!((o("gpt-5.2"), o("other")), (Some(272_000), None));
+        let listed = |p: &Provider, page: &str| {
+            let models = p.model_page(page.as_bytes()).unwrap().models;
+            models.iter().map(|m| m.window).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            listed(
+                &Provider::anthropic("k"),
+                r#"{"data":[{"id":"a","max_input_tokens":7},{"id":"b","max_input_tokens":0},{"id":"c","max_input_tokens":null}]}"#
+            ),
+            [Some(7), None, None]
+        );
+        assert_eq!(
+            listed(
+                &Provider::openai("k"),
+                r#"{"data":[{"id":"a","context_length":7},{"id":"b","max_model_len":8},{"id":"c"}]}"#
+            ),
+            [Some(7), Some(8), None]
+        );
+    }
+
     /// All requests of a conversation go where its cache is; Claude behind a
     /// gateway has one only if asked to.
     #[test]

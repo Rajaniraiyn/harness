@@ -187,6 +187,17 @@ impl Transcript {
                     print(&[Span::new(why, DIM)]);
                 }
             }
+            Event::Shortening => {
+                self.end_prose(print);
+                self.part(print);
+                "compacting".clone_into(&mut self.status);
+                let why = "the conversation is about as long as the model can read: compacting";
+                print(&[Span::new(why, DIM)]);
+            }
+            Event::Shortened { from, to } => {
+                self.status.clear();
+                print(&[Span::new(&compacted(from, to), DIM)]);
+            }
             Event::Compacted { from, to, .. } => print(&[Span::new(&compacted(from, to), DIM)]),
             Event::Done { error, .. } => {
                 self.end_prose(print);

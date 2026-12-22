@@ -39,6 +39,8 @@ struct Server {
     asked: Mutex<Vec<(String, Asked)>>,
     /// It does not say what models it has.
     secretive: bool,
+    /// How much Claude reads, if it says.
+    window: u64,
     /// How often it was asked for them.
     listed: AtomicUsize,
 }
@@ -68,14 +70,14 @@ impl Transport for Server {
                 answer(403, "no");
                 return Ok(());
             }
-            answer(
-                200,
-                if claude {
-                    r#"{"data":[{"id":"claude-a","display_name":"Claude A","max_tokens":9}],"has_more":false}"#
-                } else {
-                    r#"{"object":"list","data":[{"id":"gpt-a","object":"model"}]}"#
-                },
-            );
+            let claude = claude.then(|| {
+                format!(
+                    r#"{{"data":[{{"id":"claude-a","display_name":"Claude A","max_tokens":9,"max_input_tokens":{}}}],"has_more":false}}"#,
+                    self.window
+                )
+            });
+            let gpt = r#"{"object":"list","data":[{"id":"gpt-a","object":"model"}]}"#;
+            answer(200, claude.as_deref().unwrap_or(gpt));
             return Ok(());
         }
         let key = if claude { "x-api-key" } else { "authorization" };
@@ -1146,6 +1148,33 @@ fn an_idle_conversation_is_kept_warm() {
         let input = 120 * (1 + pings + sums);
         assert!(r.has(&format!("{input}.0k in")), "{:?}", r.lines());
     }
+}
+
+/// The turn goes on by itself when the model cannot read much more.
+#[test]
+fn a_full_window_is_compacted_in_the_turn() {
+    let Answer::Say(mut first) = cached("one") else {
+        panic!("no reply");
+    };
+    first.calls = vec![("count".to_owned(), r#"{"to":2}"#.to_owned())];
+    let server = Arc::new(Server {
+        answers: Mutex::new([Answer::Say(first), cached("THE GIST"), cached("two")].into()),
+        window: 130_000,
+        ..Server::default()
+    });
+    let sec = Duration::from_secs(1);
+    let term = ScriptTerm::new(90, 30)
+        .typed(MS, "/model\r") // asks what there is
+        .bytes(sec, b"\x1b")
+        .typed(sec, "/model claude-a\r")
+        .typed(sec, "hi\r")
+        .bytes(5 * sec, b"\x04");
+    let r = session(3, term, Arc::default(), &server, config());
+    let why = r.line_index("about as long as the model can read: compacting");
+    let done = r.line_index("compacted: 120.0k tokens \u{2192} about ");
+    assert!(r.line_index("line 2") < why && why < done && done < r.line_index("two"));
+    assert!(!r.has("THE GIST") && r.has("360.0k in"), "{:?}", r.lines());
+    assert_eq!(models(&server), ["claude-a"; 3]);
 }
 
 /// So it is while a tool takes long: the next request is sure to come.

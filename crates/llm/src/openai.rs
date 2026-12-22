@@ -407,6 +407,10 @@ struct Page {
 #[derive(Decode)]
 struct Listed {
     id: String,
+    /// OpenRouter and others say this,
+    context_length: Option<u64>,
+    /// and vLLM this.
+    max_model_len: Option<u64>,
 }
 
 fn failure(code: &str, message: String) -> Error {
@@ -525,6 +529,12 @@ impl Protocol for OpenAi {
         ("/responses", w.finish())
     }
 
+    fn window(&self, model: &str) -> Option<u64> {
+        // (Only those that read more have a price for it.)
+        let large = crate::price::find(self.prices(), model)?.long.is_some();
+        Some(if large { 1_050_000 } else { 272_000 })
+    }
+
     /// From GPT-5.6 on.
     fn warms(&self, model: &str) -> bool {
         let version = model.strip_prefix("gpt-").unwrap_or_default();
@@ -641,6 +651,7 @@ impl Protocol for OpenAi {
                 .into_iter()
                 .map(|m| Model {
                     id: m.id,
+                    window: m.context_length.or(m.max_model_len).filter(|&n| n > 0),
                     ..Model::default()
                 })
                 .collect(),

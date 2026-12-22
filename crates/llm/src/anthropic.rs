@@ -407,6 +407,7 @@ struct Listed {
     #[json(default)]
     display_name: String,
     max_tokens: Option<u64>,
+    max_input_tokens: Option<u64>,
 }
 
 impl Anthropic {
@@ -487,6 +488,13 @@ impl Protocol for Anthropic {
         }
         .encode(&mut w);
         ("/v1/messages", w.finish())
+    }
+
+    fn window(&self, model: &str) -> Option<u64> {
+        // (The first to take an effort by name was the first with a million.)
+        let large = !efforts(model).is_empty();
+        let claude = model.starts_with("claude-");
+        claude.then_some(if large { 1_000_000 } else { 200_000 })
     }
 
     fn warms(&self, _: &str) -> bool {
@@ -587,6 +595,7 @@ impl Protocol for Anthropic {
                     id: m.id,
                     name: m.display_name,
                     max_output: m.max_tokens,
+                    window: m.max_input_tokens.filter(|&n| n > 0),
                 })
                 .collect(),
         })

@@ -46,6 +46,12 @@ pub trait Protocol: fmt::Debug + Sync {
         Duration::ZERO
     }
 
+    /// The most tokens `model` reads, as far as its name tells
+    /// ([`Model::window`] comes first).
+    fn window(&self, _model: &str) -> Option<u64> {
+        None
+    }
+
     /// Whether that server takes a [`Prompt::warm`] for `model`.
     fn warms(&self, _model: &str) -> bool {
         false
@@ -182,6 +188,8 @@ pub struct Model {
     pub name: String,
     /// The most tokens it generates, if known.
     pub max_output: Option<u64>,
+    /// The most tokens it reads, if known.
+    pub window: Option<u64>,
 }
 
 /// Part of a list of models.

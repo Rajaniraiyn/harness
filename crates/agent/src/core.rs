@@ -27,6 +27,10 @@ errors, numbers, exactly as they are;
 - where the work stands, and the next step.
 Leave out what no longer matters, and never repeat passwords or keys. Call no \
 tools; answer with the summary alone.";
+/// Behind the summary, in the middle of a turn.
+const GO_ON: &str = "Go on with the work from there.";
+/// What a picture counts for, in bytes of text.
+const PICTURE: usize = 5_000;
 /// Ahead of the summary.
 const COMPACTED: &str = "The conversation so far, summed up by you to make room:";
 
@@ -39,6 +43,9 @@ pub struct Model {
     pub id: String,
     /// The most tokens it generates, if known.
     pub max_output: Option<u64>,
+    /// The most tokens it reads, if known. Before the conversation gets there
+    /// it is summed up.
+    pub window: Option<u64>,
     /// How hard it thinks; its default if `None`.
     pub effort: Option<String>,
 }
@@ -107,6 +114,16 @@ enum State {
     Running(Vec<Option<ToolResult>>),
 }
 
+/// What a summary is for.
+#[derive(Debug)]
+enum Next {
+    /// It is the turn.
+    Stop,
+    /// The turn goes on from it, with this said next (nothing: with what the
+    /// model was about to do).
+    GoOn(Vec<Part>),
+}
+
 /// A conversation and where it stands. See the crate docs.
 #[derive(Debug)]
 pub struct Agent {
@@ -118,7 +135,7 @@ pub struct Agent {
     start: usize,
     /// The reply under way is that summary; what asks for it is the log's
     /// last entry until then.
-    compacting: bool,
+    compacting: Option<Next>,
     /// Said during the turn, for the next request.
     waiting: Vec<Part>,
     state: State,
@@ -132,7 +149,7 @@ impl Agent {
             model,
             log: Vec::new(),
             start: 0,
-            compacting: false,
+            compacting: None,
             waiting: Vec::new(),
             state: State::Idle,
         }
@@ -168,7 +185,7 @@ impl Agent {
     pub fn clear(&mut self) {
         self.log = Vec::new();
         self.start = 0;
-        self.compacting = false;
+        self.compacting = None;
         self.waiting = Vec::new();
         self.state = State::Idle;
     }
@@ -176,8 +193,49 @@ impl Agent {
     /// Say something: the turn begins. A turn still under way is cancelled.
     pub fn prompt(&mut self, content: Vec<Part>) -> Step {
         self.cancel();
-        self.log.push(Message::User(content));
+        self.go_on(content)
+    }
+
+    /// Ask for the next reply, with this said before it, if anything. If that
+    /// may be more than the model reads, it sums up first.
+    fn go_on(&mut self, content: Vec<Part>) -> Step {
+        if self.is_full(&content) {
+            return self.sum_up(None, Next::GoOn(content));
+        }
+        if !content.is_empty() {
+            self.log.push(Message::User(content));
+        }
         self.send(0)
+    }
+
+    /// Whether the conversation, with `more`, takes most of what the model
+    /// reads: the last reply says how much there was, the rest is guessed.
+    /// (Without a reply since the last summary, another would not help.)
+    fn is_full(&self, more: &[Part]) -> bool {
+        let Some(window) = self.model.window else {
+            return false;
+        };
+        let mut new = size(more) + size(&self.waiting);
+        for message in self.context().iter().rev() {
+            match message {
+                Message::Assistant(reply) if reply.usage.input > 0 => {
+                    let known = reply.usage.input + reply.usage.output;
+                    // (Code has fewer bytes to a token than prose.)
+                    return known + new as u64 / 3 > window / 100 * 85;
+                }
+                Message::User(parts) => new += size(parts),
+                Message::Tools(results) => {
+                    new += results.iter().map(|r| size(&r.content)).sum::<usize>();
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// Whether a summary is being written.
+    pub fn is_compacting(&self) -> bool {
+        self.compacting.is_some()
     }
 
     /// Have the model sum the conversation up: a turn that calls no tools and
@@ -185,13 +243,17 @@ impl Agent {
     /// summary; else all is as before. `focus`: what to take care to keep.
     pub fn compact(&mut self, focus: Option<&str>) -> Step {
         self.cancel();
+        self.sum_up(focus, Next::Stop)
+    }
+
+    fn sum_up(&mut self, focus: Option<&str>, next: Next) -> Step {
         let mut ask = COMPACT.to_owned();
         if let Some(focus) = focus {
             ask.push_str("\nThe user asks to take care of this: ");
             ask.push_str(focus);
         }
         self.log.push(Message::user(ask));
-        self.compacting = true;
+        self.compacting = Some(next);
         self.send(0)
     }
 
@@ -220,7 +282,11 @@ impl Agent {
             return None;
         };
         let nothing = &mut |_: Delta<'_>| {};
-        let show = if self.compacting { nothing } else { show };
+        let show = if self.compacting.is_some() {
+            nothing
+        } else {
+            show
+        };
         match stream.push(bytes, show) {
             Err(e) => Some(self.ended(Some(e))),
             Ok(()) if stream.is_done() => Some(self.ended(None)),
@@ -242,7 +308,7 @@ impl Agent {
             return self.replied(reply);
         };
         // Once something was said, asking again would say it twice.
-        let silent = self.compacting || reply.content.is_empty();
+        let silent = self.is_compacting() || reply.content.is_empty();
         if silent && error.transient && retries < MAX_RETRIES {
             let wait = error
                 .retry_after
@@ -301,7 +367,7 @@ impl Agent {
     /// get one saying so.
     pub fn cancel(&mut self) {
         self.waiting.clear();
-        if self.compacting {
+        if self.is_compacting() {
             self.state = State::Idle;
             return self.not_compacted();
         }
@@ -321,7 +387,7 @@ impl Agent {
     /// Keep what there is of a reply that was cut. Whatever it was about to
     /// do, it did not get to say so.
     fn interrupted(&mut self, reply: Reply) {
-        if self.compacting {
+        if self.is_compacting() {
             self.not_compacted();
         } else if !reply.content.is_empty() {
             self.log.push(Message::Assistant(Reply {
@@ -331,10 +397,15 @@ impl Agent {
         }
     }
 
-    /// There is no summary: nobody asked for one.
+    /// There is no summary: nobody asked for one. (What the user said, they
+    /// said.)
     fn not_compacted(&mut self) {
-        self.compacting = false;
         self.log.pop();
+        if let Some(Next::GoOn(content)) = self.compacting.take()
+            && !content.is_empty()
+        {
+            self.log.push(Message::User(content));
+        }
     }
 
     /// The summary is here, unless this is none.
@@ -348,16 +419,30 @@ impl Agent {
                 outcome => outcome,
             });
         }
-        self.compacting = false;
         self.log.push(Message::Assistant(reply));
         self.start = self.log.len();
         let text = alloc::format!("{COMPACTED}\n\n{}", text.trim());
-        self.log.push(Message::user(text));
-        Step::Done(outcome)
+        let mut summary = alloc::vec![Part::from(text)];
+        let next = self.compacting.take();
+        let goes_on = if let Some(Next::GoOn(content)) = next {
+            if content.is_empty() {
+                summary.push(GO_ON.into());
+            }
+            summary.extend(content);
+            true
+        } else {
+            false
+        };
+        self.log.push(Message::User(summary));
+        if goes_on {
+            self.send(0)
+        } else {
+            Step::Done(outcome)
+        }
     }
 
     fn send(&mut self, retries: u32) -> Step {
-        if !self.waiting.is_empty() && !self.compacting {
+        if !self.waiting.is_empty() && !self.is_compacting() {
             let said = core::mem::take(&mut self.waiting);
             self.log.push(Message::User(said));
         }
@@ -406,7 +491,7 @@ impl Agent {
             Stop::Other(why) => Outcome::Stopped(why.clone()),
             _ => Outcome::Finished,
         };
-        if self.compacting {
+        if self.is_compacting() {
             return self.compacted(reply, outcome);
         }
         // Calls that cannot be run are answered here.
@@ -440,7 +525,7 @@ impl Agent {
         }
         let results = slots.drain(..).flatten().collect();
         self.log.push(Message::Tools(results));
-        Some(self.send(0))
+        Some(self.go_on(Vec::new()))
     }
 
     /// Assert that the conversation is one a provider takes: each reply with
@@ -466,6 +551,15 @@ impl Agent {
             assert_eq!(calls, answers + running, "calls and results at {at}");
         }
         assert!(!matches!(self.context().first(), Some(Message::Tools(_))));
-        assert!(!self.compacting || self.is_busy(), "a summary to come");
+        assert!(!self.is_compacting() || self.is_busy(), "a summary to come");
     }
+}
+
+/// About how many bytes of text that is.
+fn size(parts: &[Part]) -> usize {
+    let size = |p: &Part| match p {
+        Part::Text(text) => text.len(),
+        _ => PICTURE,
+    };
+    parts.iter().map(size).sum()
 }

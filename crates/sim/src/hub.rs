@@ -125,6 +125,16 @@ fn forgetful(claude: bool) -> Arc<llm::Provider> {
 /// How long. (Front ends are quiet for longer.)
 const KEEPS: Duration = Duration::from_secs(40);
 
+/// Whether the conversation is being summed up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Summing {
+    No,
+    /// The turn is for that.
+    Turn,
+    /// It is a step of the turn.
+    Step,
+}
+
 /// A front end, and what it saw.
 struct Front {
     link: Link,
@@ -135,7 +145,7 @@ struct Front {
     work: bool,
     busy: bool,
     /// The turn sums up.
-    compacting: bool,
+    summing: Summing,
     /// Tool calls under way.
     calls: usize,
     /// Our number.
@@ -154,7 +164,7 @@ impl Front {
             others: Vec::new(),
             work: false,
             busy: false,
-            compacting: false,
+            summing: Summing::No,
             calls: 0,
             me: 0,
             unheard: VecDeque::new(),
@@ -189,7 +199,7 @@ impl Front {
                 (self.session, self.me) = (session, viewer);
                 self.unheard.clear();
                 self.log.clear();
-                (self.busy, self.compacting) = (false, false);
+                (self.busy, self.summing) = (false, Summing::No);
             }
             Tell::Sessions { sessions } => {
                 assert!(sessions.iter().all(|s| s.session != self.session));
@@ -202,7 +212,7 @@ impl Front {
                 // (What was said after the hub cleared is yet to come.)
                 self.unheard.clear();
                 self.log.clear();
-                (self.busy, self.compacting) = (false, false);
+                (self.busy, self.summing) = (false, Summing::No);
             }
             Tell::Sure { to, cached, .. } => {
                 assert!(cached > 0, "nothing to ask about");
@@ -225,18 +235,27 @@ impl Front {
                     }
                     Event::Compacting { .. } => {
                         assert!(!self.busy, "in the middle of a turn");
-                        (self.busy, self.calls, self.compacting) = (true, 0, true);
+                        (self.busy, self.calls, self.summing) = (true, 0, Summing::Turn);
                     }
                     Event::Done { .. } | Event::Cancelled { .. } | Event::Compacted { .. } => {
                         assert!(self.busy, "a turn that never began is over");
                         let made = matches!(event, Event::Compacted { .. });
-                        assert!(!made || self.compacting, "nobody began that");
-                        (self.busy, self.compacting) = (false, false);
+                        assert!(!made || self.summing == Summing::Turn, "nobody began that");
+                        (self.busy, self.summing) = (false, Summing::No);
+                    }
+                    Event::Shortening => {
+                        assert!(self.busy && self.calls == 0);
+                        assert_eq!(self.summing, Summing::No);
+                        self.summing = Summing::Step;
+                    }
+                    Event::Shortened { from, .. } => {
+                        assert!(self.summing == Summing::Step && from > 0);
+                        self.summing = Summing::No;
                     }
                     Event::Retrying { .. } => assert!(self.busy, "outside a turn"),
                     _ => {
                         assert!(self.busy, "{event:?} outside a turn");
-                        assert!(!self.compacting, "{event:?} of a summary");
+                        assert_eq!(self.summing, Summing::No, "{event:?} of a summary");
                         match event {
                             Event::Started { .. } => self.calls += 1,
                             Event::Finished { .. } => self.calls -= 1,
@@ -273,6 +292,14 @@ impl Front {
 
     /// Do things for a while; `None`: it left.
     async fn act(mut self, rng: &mut Rng) -> Option<Self> {
+        if rng.chance(1, 3) {
+            // One that cannot read much, which only the list tells.
+            self.link.send(&Ask::Discover);
+            self.listen(Duration::from_secs(1)).await;
+            let name = "claude-1".to_owned();
+            let to = Change::Model { name };
+            self.link.send(&Ask::Change { to, sure: true });
+        }
         for _ in 0..rng.urange(1, 12) {
             let n = rng.next_u64();
             match rng.below(22) {
@@ -291,7 +318,8 @@ impl Front {
                 }
                 17 | 18 => self.link.send(&Ask::Compact { focus: None }),
                 19 => {
-                    let name = (*rng.pick(&["claude-opus-5-6", "gpt-6"])).to_owned();
+                    let name =
+                        (*rng.pick(&["claude-opus-5-6", "gpt-6", "claude-1", "gpt-1"])).to_owned();
                     let to = Change::Model { name };
                     self.link.send(&Ask::Change { to, sure: false });
                 }

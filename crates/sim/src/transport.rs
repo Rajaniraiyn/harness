@@ -554,7 +554,11 @@ fn sse_body(plan: &Plan, claude: bool, rng: &mut Rng) -> (Vec<u8>, usize, usize)
 /// The models a server offers.
 fn models(claude: bool) -> String {
     let family = if claude { "claude" } else { "gpt" };
-    let list = (0..4).map(|n| format!(r#"{{"id":"{family}-{n}"}}"#));
+    // One of them cannot read much.
+    let list = (0..4).map(|n| {
+        let window = if n == 1 { 15_000 } else { 0 };
+        format!(r#"{{"id":"{family}-{n}","max_input_tokens":{window},"context_length":{window}}}"#)
+    });
     let list: Vec<String> = list.collect();
     format!(r#"{{"data":[{}],"has_more":false}}"#, list.join(","))
 }

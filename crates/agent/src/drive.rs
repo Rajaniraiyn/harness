@@ -108,6 +108,11 @@ pub enum Event {
     /// What was said during the turn ([`Agent::steer`]) is in the log now,
     /// except for what is still [`Agent::waiting`].
     Heard,
+    /// The conversation is about as long as the model can read: it sums it up
+    /// before it goes on.
+    Compacting,
+    /// It did, and goes on.
+    Compacted,
     /// A request failed; it is sent again after `wait`.
     Retrying {
         /// How long.
@@ -182,7 +187,11 @@ impl<H: Host> Turn<H> {
     /// Say `content` and begin.
     pub fn start(agent: &mut Agent, host: &mut H, content: Vec<Part>) -> Self {
         let step = agent.prompt(content);
-        Self::begin(agent, host, step)
+        let mut turn = Self::begin(agent, host, step);
+        if agent.is_compacting() {
+            turn.events.push_back(Event::Compacting);
+        }
+        turn
     }
 
     /// Make the conversation shorter: see [`Agent::compact`].
@@ -238,7 +247,7 @@ impl<H: Host> Turn<H> {
 
     /// Carry on with what is under way; ready if something came of it.
     fn advance(&mut self, agent: &mut Agent, host: &mut H, cx: &mut Context<'_>) -> Poll<()> {
-        let waiting = agent.waiting();
+        let (waiting, compacting) = (agent.waiting(), agent.is_compacting());
         let step = match &mut self.io {
             Io::None => return Poll::Pending,
             Io::Sending(sending) => match core::task::ready!(Pin::new(sending).poll(cx)) {
@@ -317,6 +326,11 @@ impl<H: Host> Turn<H> {
         if let Some(step) = step {
             if agent.waiting() < waiting {
                 self.events.push_back(Event::Heard);
+            }
+            match (compacting, agent.is_compacting()) {
+                (false, true) => self.events.push_back(Event::Compacting),
+                (true, false) if agent.is_busy() => self.events.push_back(Event::Compacted),
+                _ => {}
             }
             self.step(agent, host, step);
         }

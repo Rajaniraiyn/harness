@@ -192,6 +192,7 @@ fn agent(claude: bool) -> Agent {
         provider: Arc::new(provider),
         id: "claude-opus-5-6".into(),
         max_output: Some(100),
+        window: None,
         effort: None,
     };
     let tool = Tool {
@@ -219,6 +220,9 @@ fn turn(
     let mut cx = Context::from_waker(Waker::noop());
     let mut turn = Turn::start(agent, world, vec!["hi".into()]);
     let (mut open, mut before) = (BTreeSet::new(), agent.log().to_vec());
+    if agent.is_compacting() {
+        before.pop();
+    }
     let mut shown = String::new();
     for at in 0..patience {
         if more.take_if(|m| *m <= at).is_some() {
@@ -228,7 +232,10 @@ fn turn(
         agent.check();
         if agent.log().len() != before.len() {
             assert!(agent.log().starts_with(&before), "the log only grows");
-            before = agent.log().to_vec();
+            // (What asks for a summary stays only if there is one.)
+            if !agent.is_compacting() {
+                before = agent.log().to_vec();
+            }
             shown.clear();
         }
         match event {
@@ -311,11 +318,22 @@ fn compact(agent: &mut Agent, world: &mut World, patience: u16) -> bool {
 
 /// `body` has all of `before`, and then more.
 fn continues(body: &str, before: &str) {
+    assert!(
+        is_continued(body, before),
+        "{body} does not continue {before}"
+    );
+}
+
+fn is_continued(body: &str, before: &str) -> bool {
     let doc = json::decode::<json::Raw<'_>>(body).expect("JSON").text();
     // All but the brackets closing the list and the body.
     let open = doc.trim_end_matches(['}', ']']);
     let stem = before.trim_end_matches(['}', ']']);
-    assert!(open.starts_with(stem), "{doc} does not continue {before}");
+    open.starts_with(stem)
+}
+
+fn is_summary(parts: &[llm::Part]) -> bool {
+    matches!(parts, [llm::Part::Text(text), ..] if text.starts_with("The conversation so far, "))
 }
 
 type Input = (bool, Vec<Answer>, Vec<u8>, Vec<u16>);
@@ -334,6 +352,17 @@ fn prop_turns((claude, answers, luck, patience): &Input) {
         started: 0,
     };
     let mut agent = agent(*claude);
+    // With so small a window it sums up all the time.
+    let small = luck.first().is_some_and(|n| n % 4 == 3);
+    agent.set_model(Model {
+        window: small.then_some(50),
+        ..agent.model().clone()
+    });
+    let summaries = |agent: &Agent| {
+        let log = agent.log().iter();
+        log.filter(|m| matches!(m, Message::User(p) if is_summary(p)))
+            .count()
+    };
     let mut chain = String::new();
     for p in patience.iter().take(6) {
         // (Only what a provider was asked is worth a summary.)
@@ -348,7 +377,7 @@ fn prop_turns((claude, answers, luck, patience): &Input) {
             }
             continue;
         }
-        let asked = world.sent.len();
+        let (asked, had) = (world.sent.len(), summaries(&agent));
         let more = (p % 3 > 0).then_some(p / 512);
         let out = turn(&mut agent, &mut world, p % 512, more);
         if let Some(Outcome::Failed(e)) = out {
@@ -358,10 +387,17 @@ fn prop_turns((claude, answers, luck, patience): &Input) {
             let cancelled = ToolResult::error(CANCELLED);
             assert!(r.contains(&cancelled) || world.sent.len() > 1);
         }
+        let mut anew = 0;
         for body in &world.sent[asked..] {
-            continues(body, &chain);
+            // (What asks for a summary is gone with the next request.)
+            if body.contains("Pause the work and sum up") {
+                continues(body, &chain);
+                continue;
+            }
+            anew += usize::from(!is_continued(body, &chain));
             body.clone_into(&mut chain);
         }
+        assert_eq!(anew, summaries(&agent) - had, "only summaries start over");
     }
     let calls: usize = agent
         .log()
@@ -553,5 +589,53 @@ fn a_summary_takes_the_place_of_what_it_sums_up() {
             assert!(!compact(&mut agent, &mut world, 999));
         }
         assert_eq!(world.started, 0);
+    }
+}
+
+/// Before the model has more to read than it can, a turn sums up and goes on:
+/// between two steps, or ahead of what the user says, which stays as it is.
+#[test]
+fn a_full_window_is_summed_up_in_the_turn() {
+    for claude in [true, false] {
+        let mut world = World {
+            claude,
+            answers: vec![
+                Answer::Reply(vec!["long story".into()], vec![3], 3, None),
+                Answer::Reply(vec!["in short".into()], vec![], 3, None),
+                Answer::Reply(vec!["ok".into()], vec![], 3, None),
+                Answer::Reply(vec!["shorter".into()], vec![], 3, None),
+                Answer::Reply(vec!["done".into()], vec![], 3, None),
+                Answer::Status(false, 0),
+            ],
+            luck: vec![],
+            turn: 0,
+            sent: vec![],
+            slept: vec![],
+            started: 0,
+        };
+        let mut agent = agent(claude);
+        agent.set_model(Model {
+            window: Some(50),
+            ..agent.model().clone()
+        });
+        for n in 1..=2 {
+            let out = turn(&mut agent, &mut world, 999, None);
+            assert_eq!(out, Some(Outcome::Finished));
+            assert_eq!(world.sent.len(), [3, 5][n - 1]);
+            assert_eq!(agent.context().len(), 2);
+            let Message::User(parts) = &agent.context()[0] else {
+                panic!("{:?}", agent.context());
+            };
+            assert!(is_summary(parts) && parts.len() == 2);
+            assert_eq!(parts[1] == "hi".into(), n == 2);
+        }
+        continues(&world.sent[1], &world.sent[0]);
+        assert!(!world.sent[2].contains("long story") && world.sent[2].contains("in short"));
+        assert!(!world.sent[3].contains(r#""hi""#), "it is said once");
+        // No summary, no turn; what was said stays.
+        let out = turn(&mut agent, &mut world, 999, None);
+        assert!(matches!(out, Some(Outcome::Failed(_))));
+        assert_eq!(agent.log().last(), Some(&Message::user("hi")));
+        assert_eq!(world.started, 1);
     }
 }

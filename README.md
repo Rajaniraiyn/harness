@@ -44,7 +44,8 @@ effort. Before that is paid for, you are asked, and can compact first. For the
 same reason a conversation left alone is kept in the provider's cache for half
 an hour (at Anthropic that takes a request without a reply every 4.5 minutes,
 at a fraction of what reading it anew costs), and a long one is
-compacted before the cache forgets it. `/usage` counts all of that.
+compacted before the cache forgets it. `/usage` counts all of that. One that
+nears what the model can read is compacted at once, and the work goes on.
 
 What you send while the model works waits above the input line and reaches it
 with its next step. Up takes it back to edit; Esc stops the reply and sends it
