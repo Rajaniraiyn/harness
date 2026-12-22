@@ -211,13 +211,15 @@ impl Pace {
     }
 }
 
+mod crew;
 pub(crate) mod lane;
+#[cfg(any(test, kani))]
+pub(crate) use crew::Crew;
 
 #[cfg(all(test, not(loom)))]
 mod tests {
     use super::{
         BACK_WITHIN, BATCH, CHEAP, FRESH_INTERVAL, Instant, KEEP, Kind, Origin, Pace, RunQueue,
-        fair_share,
     };
 
     /// With `fresh` non-empty, a fresh task is popped within `FRESH_INTERVAL`
@@ -235,17 +237,6 @@ mod tests {
             }
         }
         panic!("fresh task starved (start {start})");
-    }
-
-    /// A share is never empty, never above [`BATCH`], never more than the
-    /// backlog (plus the one asked for), and split among consumers.
-    fn share_bounds(len: usize, consumers: usize) {
-        let n = fair_share(len, consumers);
-        assert!((1..=BATCH).contains(&n), "bounded share");
-        assert!(n - 1 <= len, "no more than the backlog");
-        if consumers > 1 {
-            assert!(n - 1 <= len / 2, "split among consumers");
-        }
     }
 
     #[test]
@@ -267,7 +258,7 @@ mod tests {
     fn share_bounds_sampled() {
         for len in [0, 1, 2, 7, 31, 32, 33, 100, 1000, usize::MAX] {
             for consumers in [0, 1, 2, 3, 16, usize::MAX] {
-                share_bounds(len, consumers);
+                crate::verify::prop_fair_share(len, consumers);
             }
         }
     }

@@ -21,6 +21,7 @@
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+use super::crew::Crew;
 use super::{Kind, Origin, Pace, RunQueue};
 use crate::task::{Runnable, WorkerPool};
 
@@ -56,16 +57,7 @@ pub(crate) trait Submit: Sized + Send + Sync + 'static {
 #[cfg_attr(test, derive(Clone, PartialEq, Eq, Hash))]
 pub(crate) struct Queue<T = Runnable> {
     pub(crate) tasks: RunQueue<T>,
-    /// Consumers submitted or unparked that have not reached the queue yet.
-    pub(crate) starting: usize,
-    /// Consumers submitted that have not retired.
-    pub(crate) live: usize,
-    /// Of `live`, parked waiting for work.
-    pub(crate) parked: usize,
-    /// Of `starting`, unparks not yet consumed (`<= parked`).
-    pub(crate) unparking: usize,
-    /// Of `live`, blocked inside a task (not counted against `parallel`).
-    pub(crate) blocked: usize,
+    pub(crate) crew: Crew,
     pub(crate) closed: bool,
 }
 
@@ -73,11 +65,7 @@ impl<T> Default for Queue<T> {
     fn default() -> Self {
         Self {
             tasks: RunQueue::default(),
-            starting: 0,
-            live: 0,
-            parked: 0,
-            unparking: 0,
-            blocked: 0,
+            crew: Crew::default(),
             closed: false,
         }
     }
@@ -85,50 +73,13 @@ impl<T> Default for Queue<T> {
 
 impl<T> Queue<T> {
     /// Whether the queue wants one more consumer of a `kind` lane capped at
-    /// `parallel`: a parked one if any is left to unpark (thread lanes),
-    /// else a new one under the cap. Counts it.
-    pub(crate) fn claim(
-        &mut self,
-        kind: Kind,
-        parallel: usize,
-        yield_after: Option<Duration>,
-    ) -> Claim {
-        if !self
+    /// `parallel`, counted if so ([`Crew::claim`]).
+    pub(crate) fn claim(&mut self, kind: Kind, parallel: usize, parks: bool) -> Claim {
+        let crew = &mut self.crew;
+        let wants = self
             .tasks
-            .wants_consumer(self.starting, self.live - self.parked - self.blocked, kind)
-        {
-            Claim::None
-        } else if yield_after.is_none() && self.unparking < self.parked {
-            self.unparking += 1;
-            self.starting += 1;
-            Claim::Unpark
-        } else if self.live - self.blocked < parallel {
-            self.starting += 1;
-            self.live += 1;
-            Claim::Submit
-        } else {
-            Claim::None
-        }
-    }
-
-    /// A consumer counted by [`claim`](Self::claim) did not start. Returns
-    /// the backlog left to no consumer.
-    #[cfg(any(target_os = "linux", target_os = "android", test))]
-    pub(crate) fn unstart(&mut self) -> Option<RunQueue<T>> {
-        self.starting -= 1;
-        self.live -= 1;
-        (self.live == self.blocked).then(|| std::mem::take(&mut self.tasks))
-    }
-
-    /// A parked thread consumer woke (unparked, timed out or spuriously),
-    /// back under the lock. An unpark is consumed by whichever wakes first;
-    /// one left over beyond the consumers still parked found nobody to wake.
-    #[cfg(any(target_os = "linux", target_os = "android", test))]
-    pub(crate) fn unparked(&mut self) {
-        self.parked -= 1;
-        let unparking = self.unparking.saturating_sub(1).min(self.parked);
-        self.starting -= self.unparking - unparking;
-        self.unparking = unparking;
+            .wants_consumer(crew.starting(), crew.running(), kind);
+        crew.claim(wants, parks, parallel)
     }
 }
 
@@ -159,7 +110,7 @@ pub(crate) struct Live<'a>(Option<&'a LaneState>);
 impl Live<'_> {
     /// Leave the lane, under the lock the caller holds.
     pub(crate) fn retire(mut self, q: &mut Queue) {
-        q.live -= 1;
+        q.crew.retire();
         self.0 = None;
     }
 
@@ -173,7 +124,7 @@ impl Live<'_> {
 impl Drop for Live<'_> {
     fn drop(&mut self) {
         if let Some(state) = self.0 {
-            state.lock().live -= 1;
+            state.lock().crew.retire();
         }
     }
 }
@@ -207,7 +158,7 @@ impl LaneState {
     /// Claim the consumer the queue wants, if any, and start it outside the lock.
     fn ask<S: Submit>(lane: &Arc<S>, mut q: MutexGuard<'_, Queue>) {
         let state = lane.state();
-        let claim = q.claim(state.kind, state.parallel, S::YIELD_AFTER);
+        let claim = q.claim(state.kind, state.parallel, S::YIELD_AFTER.is_none());
         drop(q);
         match claim {
             Claim::None => {}
@@ -248,12 +199,12 @@ impl LaneState {
     /// drained gets a stand-in.
     pub(crate) fn block<S: Submit>(lane: &Arc<S>) {
         let mut q = lane.state().lock();
-        q.blocked += 1;
+        q.crew.block();
         Self::ask(lane, q);
     }
 
     pub(crate) fn unblock(&self) {
-        self.lock().blocked -= 1;
+        self.lock().crew.unblock();
     }
 
     /// A consumer [`Submit::submit`] was counted for could not start (the OS
@@ -262,14 +213,17 @@ impl LaneState {
     /// instead of waiting for a push that may never come.
     #[cfg(any(target_os = "linux", target_os = "android", test))]
     pub(crate) fn unstart(&self) {
-        let stranded = self.lock().unstart();
+        let stranded = {
+            let mut q = self.lock();
+            q.crew.unstart().then(|| std::mem::take(&mut q.tasks))
+        };
         drop(stranded); // cancel outside the lock
     }
 
     /// A submitted consumer reaches the queue (once per [`Submit::submit`]).
     pub(crate) fn arrive(&self) -> (Live<'_>, MutexGuard<'_, Queue>) {
         let mut q = self.lock();
-        q.starting -= 1;
+        q.crew.arrive();
         (Live(Some(self)), q)
     }
 
@@ -284,7 +238,7 @@ impl LaneState {
     ) -> Option<MutexGuard<'a, Queue>> {
         let state = lane.state();
         loop {
-            let consumers = state.kind.consumers(q.live - q.parked - q.blocked);
+            let consumers = state.kind.consumers(q.crew.running());
             let batch = pace.take(&mut q.tasks, consumers);
             if batch[0].is_none() {
                 return Some(q);
@@ -301,7 +255,7 @@ impl LaneState {
             {
                 // Hand the thread back so the OS interleaves its other
                 // callbacks (timers, I/O).
-                q.starting += 1;
+                q.crew.succeed();
                 return None;
             }
         }
@@ -348,10 +302,10 @@ impl LaneState {
                 q = lane.state().lock();
                 continue;
             }
-            q.parked += 1;
+            q.crew.park();
             let timed_out;
             (q, timed_out) = wait(q);
-            q.unparked();
+            q.crew.unpark();
             if timed_out && q.tasks.is_empty() {
                 break;
             }

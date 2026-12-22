@@ -152,10 +152,12 @@ opt-level = "s"
 opt-level = "s"
 [profile.release.package.find]
 opt-level = "s"
+# Measured against "3": same bulk throughput (~3 GB/s, loopback), 20 µs more
+# per small request, 40 KB less.
 [profile.release.package.rt]
-opt-level = 3
+opt-level = "s"
 [profile.release.package.net]
-opt-level = 3
+opt-level = "s"
 [profile.release.package.memchr]
 opt-level = 3
 

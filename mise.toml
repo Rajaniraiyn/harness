@@ -28,18 +28,13 @@ description = "Release binary: target/release/harness"
 run = "scripts/q cargo build --release"
 
 [tasks.build-min]
-description = "Smallest release binary (nightly): std rebuilt without its backtrace symbolizer, no unwind tables, no panic locations (panic messages stay). --size also builds rt/net for size."
-usage = 'flag "--size" help="rt and net at opt-level s too (≈ -55 KB, slower data path)"'
+description = "Smallest release binary (nightly): std rebuilt without its backtrace symbolizer, no unwind tables, no panic locations (panic messages stay)."
 env = { RUSTFLAGS = "-Zlocation-detail=none -Cforce-unwind-tables=no" }
 run = '''
 host="$(rustc +nightly -vV | sed -n 's/^host: //p')"
-set --
-if [ "${usage_size:-false}" = "true" ]; then
-  set -- --config 'profile.release.package.rt.opt-level="s"' --config 'profile.release.package.net.opt-level="s"'
-fi
 # Packed relative relocations (glibc 2.36+, 2022): about 10 KB less.
 case "$host" in *linux-gnu) RUSTFLAGS="$RUSTFLAGS -Clink-arg=-Wl,-z,pack-relative-relocs"; export RUSTFLAGS ;; esac
-scripts/q cargo +nightly build --release -p harness --target "$host" -Zbuild-std=std,panic_abort -Zbuild-std-features=optimize_for_size "$@"
+scripts/q cargo +nightly build --release -p harness --target "$host" -Zbuild-std=std,panic_abort -Zbuild-std-features=optimize_for_size
 ls -l "target/$host/release/harness"
 '''
 
@@ -97,7 +92,7 @@ description = "L4: bounded proofs with Kani: mise run prove [crate] (all crates 
 usage = 'arg "[crate]" default=""'
 run = '''
 if [ -n "{{usage.crate}}" ]; then scripts/q cargo kani -p {{usage.crate}} --output-format=terse
-else for c in text vt edit paint find net; do scripts/q cargo kani -p $c --output-format=terse || exit 1; done; fi
+else for c in text vt edit paint screen find rt net term; do scripts/q cargo kani -p $c --output-format=terse || exit 1; done; fi
 '''
 
 [tasks.miri]

@@ -48,6 +48,8 @@ pub mod sim;
 pub mod sync;
 mod task;
 mod time;
+#[cfg(any(test, kani))]
+mod verify;
 mod waker;
 
 pub use clock::{Instant, now, random_u64};

@@ -583,13 +583,9 @@ impl Session {
         self.dirty = true;
     }
 
-    /// Columns a streamed line may take (the footer's room); unknown size
-    /// (0): no wrapping of our own, the terminal wraps.
+    /// Columns a streamed line may take (the footer's room).
     fn width(&self) -> usize {
-        match self.size.cols {
-            0 => usize::MAX,
-            c => usize::from(c).saturating_sub(1).max(1),
-        }
+        usize::from(self.size.cols).saturating_sub(1).max(1)
     }
 
     fn reply_text(&mut self, t: &str) {

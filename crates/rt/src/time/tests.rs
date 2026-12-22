@@ -7,62 +7,8 @@ use super::{
     Arm, Context, Driver, Future, Instant, Mutex, Pin, Poll, Qos, SCAN, Slack, Sleep, Waker,
     next_alarm, platform, real_now, sleep, sleep_until, timeout,
 };
+use crate::verify;
 use std::time::Duration;
-
-mod checks {
-    use super::super::{Duration, PRECISE_BELOW, Qos, Slack, next_alarm};
-
-    pub(super) const CLASSES: [Qos; 5] = [
-        Qos::Background,
-        Qos::Utility,
-        Qos::Default,
-        Qos::UserInitiated,
-        Qos::UserInteractive,
-    ];
-
-    /// [`next_alarm`] over `(deadline, leeway)` entries sorted by deadline: a
-    /// window ending no later than any entry's latest instant, exactly at
-    /// the earliest one when `budget` covers the entries.
-    pub(super) fn next_alarm_exact(entries: &[(u8, u8)], budget: usize) {
-        let mut all: Vec<(u16, u16)> = entries
-            .iter()
-            .map(|&(d, l)| (u16::from(d), u16::from(d) + u16::from(l)))
-            .collect();
-        all.sort_unstable();
-        let got = next_alarm(all.iter().copied(), budget);
-        let want = all
-            .iter()
-            .map(|e| e.0)
-            .min()
-            .zip(all.iter().map(|e| e.1).min());
-        let (Some((start, by)), Some((first, want_by))) = (got, want) else {
-            assert_eq!(got, want, "empty iff no entries");
-            return;
-        };
-        assert!(
-            first <= start && start <= by,
-            "window after the first deadline"
-        );
-        assert!(by <= want_by, "never later than any entry allows");
-        if budget >= entries.len() {
-            assert_eq!(by, want_by, "exact within budget");
-        }
-    }
-
-    pub(super) fn leeway_bounds(qos: Qos, delay: Duration) {
-        let slack = Slack::of(qos);
-        let l = slack.leeway(delay);
-        assert!(l <= slack.cap, "bounded slack");
-        assert!(l <= delay / 4, "proportional slack");
-        if delay < PRECISE_BELOW {
-            assert_eq!(l, Duration::ZERO, "short timers are precise");
-        }
-        // Higher classes never get more slack than lower ones.
-        if let Some(&up) = CLASSES.iter().find(|&&c| c > qos) {
-            assert!(Slack::of(up).leeway(delay) <= l, "monotone in class");
-        }
-    }
-}
 
 /// An alarm that records what its driver asks of it.
 #[derive(Debug, Default)]
@@ -174,9 +120,9 @@ fn sleeps_always_have_their_alarm() {
 
 #[test]
 fn leeway_bounds() {
-    for qos in checks::CLASSES {
+    for qos in Qos::ALL {
         for ms in [0, 1, 2, 15, 16, 32, 100, 240, 241, 400, 10_000] {
-            checks::leeway_bounds(qos, Duration::from_millis(ms));
+            verify::prop_leeway(qos, Duration::from_millis(ms));
         }
     }
     let default = Slack::of(Qos::Default);
@@ -228,7 +174,7 @@ fn next_alarm_exact() {
                 for d in vals {
                     for budget in 0..=4 {
                         let es = [(a, b), (c, d), (b, a), (d, c)];
-                        checks::next_alarm_exact(&es, budget);
+                        verify::prop_next_alarm(&es, budget);
                     }
                 }
             }

@@ -5,7 +5,7 @@
 )]
 
 use super::{
-    JoinHandle, POOL, Runnable, SLOT, Schedule, Slot, TURN_BUDGET, ThreadWaker, WorkerPool, checks,
+    JoinHandle, POOL, Runnable, SLOT, Schedule, Slot, TURN_BUDGET, ThreadWaker, WorkerPool,
     contain, new, offer, run_turn,
 };
 use std::future::Future;
@@ -20,14 +20,15 @@ use std::task::{Context, Poll, Wake, Waker};
 #[cfg_attr(miri, ignore = "exhaustive model: minutes under Miri")]
 fn state_machine_sequences() {
     use super::state::{JOIN, SCHEDULED};
+    use crate::verify::{TASK_OPS, prop_task_step};
     // Every length-6 op sequence, with and without a JoinHandle.
-    let n = u32::from(checks::OPS);
+    let n = u32::from(TASK_OPS);
     for join in [0, JOIN] {
         for seq in 0..n.pow(6) {
             let mut s = SCHEDULED | join;
             let mut x = seq;
             for _ in 0..6 {
-                s = checks::step(s, (x % n) as u8);
+                s = prop_task_step(s, (x % n) as u8);
                 x /= n;
             }
         }

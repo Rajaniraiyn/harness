@@ -34,7 +34,7 @@ use crate::task::contain;
 /// ~30 years: stands in for "never" when `now + duration` would overflow.
 pub(crate) const FAR_FUTURE: Duration = Duration::from_hours(24 * 365 * 30);
 /// Below this, timers get no slack.
-const PRECISE_BELOW: Duration = Duration::from_millis(1);
+pub(crate) const PRECISE_BELOW: Duration = Duration::from_millis(1);
 
 /// How late a timer may fire so the OS can batch wakeups, per [`Qos`]: the
 /// share of the delay (`delay >> shift`) and a cap.
@@ -59,6 +59,12 @@ impl Slack {
             shift,
             cap: Duration::from_millis(cap_ms),
         }
+    }
+
+    /// The most any delay gets.
+    #[cfg(any(test, kani))]
+    pub(crate) const fn cap(self) -> Duration {
+        self.cap
     }
 
     /// Allowed lateness for `delay`; none below 1 ms.
@@ -244,8 +250,9 @@ impl<A: platform::Timer> Driver<A> {
         drop(removed); // outside the lock
     }
 
-    /// The OS alarm expired, or a stale callback of it ran: re-arm for the next deadline (before waking, so
-    /// the next expiry can run concurrently) and wake every passed one.
+    /// The OS alarm expired (or a stale callback of it ran): re-arm for the
+    /// next deadline (before waking, so the next expiry can run
+    /// concurrently) and wake every passed one.
     pub(crate) fn fire(&'static self) {
         let mut due = Vec::new();
         {

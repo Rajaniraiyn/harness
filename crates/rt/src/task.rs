@@ -830,66 +830,6 @@ impl Wake for ThreadWaker {
     }
 }
 
-#[cfg(test)]
-pub(crate) mod checks {
-    use super::state::{
-        ABORT, COMPLETE, IDLE, JOIN, NOTIFIED, RUNNING, SCHEDULED, claim, claim_cancel, complete,
-        pending, phase, wake,
-    };
-
-    /// Number of distinct ops for [`step`].
-    pub(crate) const OPS: u8 = 7;
-
-    /// Apply `op` (0 wake, 1 claim, 2 claim-cancel, 3 pending, 4
-    /// pending/spent, 5 complete, 6 abort) and check the phase invariants.
-    /// Returns the next state (`s` if the op is not allowed in this phase).
-    pub(crate) fn step(s: u32, op: u8) -> u32 {
-        let owned = matches!(phase(s), RUNNING | NOTIFIED);
-        let next = match op {
-            0 => {
-                let n = wake(s);
-                assert_eq!(n.is_none(), phase(s) == COMPLETE, "wake writes iff live");
-                let n = n.unwrap_or(s);
-                let want = match phase(s) {
-                    IDLE => SCHEDULED,
-                    RUNNING => NOTIFIED,
-                    p => p,
-                };
-                assert_eq!(phase(n), want, "wake transition");
-                n
-            }
-            1 | 2 => {
-                let n = if op == 1 { claim(s) } else { claim_cancel(s) };
-                if let Some(n) = n {
-                    assert_eq!(phase(n), RUNNING, "claim yields RUNNING");
-                    assert!(!owned, "never claim an owned task");
-                }
-                n.unwrap_or(s)
-            }
-            3 | 4 if owned => {
-                let n = pending(s, if op == 3 { RUNNING } else { SCHEDULED });
-                let want = match (phase(s), op) {
-                    (RUNNING, _) => IDLE,
-                    (_, 3) => RUNNING,
-                    _ => SCHEDULED,
-                };
-                assert_eq!(phase(n), want, "pending transition");
-                n
-            }
-            5 if owned => complete(s),
-            6 => s | ABORT,
-            _ => s,
-        };
-        assert_eq!(next & JOIN, s & JOIN, "transitions keep JOIN");
-        assert_eq!(next & s & ABORT, s & ABORT, "ABORT is sticky");
-        assert!(phase(next) <= COMPLETE, "valid phase");
-        if phase(s) == COMPLETE {
-            assert_eq!(next & !ABORT, s & !ABORT, "COMPLETE is terminal");
-        }
-        next
-    }
-}
-
 #[cfg(all(test, not(loom)))]
 mod tests;
 

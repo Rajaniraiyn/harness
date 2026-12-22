@@ -69,7 +69,7 @@ impl Instant {
         now().saturating_duration_since(self)
     }
 
-    #[cfg(any(feature = "sim", test))]
+    #[cfg(feature = "sim")]
     #[inline]
     pub(crate) const fn nanos(self) -> u64 {
         self.0

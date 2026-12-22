@@ -211,11 +211,11 @@ mod tests {
     #[test]
     fn lazy_start_and_idle_shrink() {
         let p = pool(2, Duration::from_millis(20));
-        assert_eq!(p.state.lock().live, 0, "lazy");
+        assert_eq!(p.state.lock().crew.live(), 0, "lazy");
         crate::run(spawn(&p, async {}));
-        assert!(p.state.lock().live >= 1, "started on demand");
+        assert!(p.state.lock().crew.live() >= 1, "started on demand");
         let start = std::time::Instant::now();
-        while p.state.lock().live > 0 {
+        while p.state.lock().crew.live() > 0 {
             assert!(
                 start.elapsed() < Duration::from_secs(5),
                 "workers never shrank"

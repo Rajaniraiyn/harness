@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
 use super::{Arc, Claim, Duration, Kind, LaneState, Mutex, Origin, Queue, Runnable, Submit};
+use crate::queue::Crew;
 use crate::task::{self, JoinHandle, Schedule};
 use std::future::Future;
 
@@ -102,7 +103,7 @@ fn churn<S: Submit>(lane: &Arc<S>) {
     }
     assert_eq!(done.load(Ordering::SeqCst), 1600, "every task ran");
     let start = std::time::Instant::now();
-    while lane.state().lock().live > 0 {
+    while lane.state().lock().crew.live() > 0 {
         assert!(
             start.elapsed() < Duration::from_secs(5),
             "consumers never retired"
@@ -110,11 +111,7 @@ fn churn<S: Submit>(lane: &Arc<S>) {
         thread::sleep(Duration::from_millis(1));
     }
     let q = lane.state().lock();
-    assert_eq!(
-        (q.starting, q.parked, q.unparking, q.blocked),
-        (0, 0, 0, 0),
-        "balanced"
-    );
+    assert_eq!(q.crew, Crew::default(), "balanced");
 }
 
 #[test]
@@ -276,9 +273,9 @@ impl World {
         // is new): left out of the state, or every spurious wake is new.
         self.q.tasks.pops = 0;
         self.at[i] = if let Some(t) = popped {
-            At::Popped(self.q.claim(Kind::Async, PARALLEL, None), t)
+            At::Popped(self.q.claim(Kind::Async, PARALLEL, true), t)
         } else {
-            self.q.parked += 1;
+            self.q.crew.park();
             At::Parked { notified: false }
         };
         self
@@ -293,7 +290,7 @@ impl World {
         } else if self.pushed < TASKS {
             let mut w = self.clone();
             w.q.tasks.push_all([w.pushed], Origin::Spawned);
-            w.pending = Some(w.q.claim(Kind::Async, PARALLEL, None));
+            w.pending = Some(w.q.claim(Kind::Async, PARALLEL, true));
             w.pushed += 1;
             next.push(w);
         }
@@ -301,7 +298,7 @@ impl World {
             let mut w = self.clone();
             match self.at[i] {
                 At::Starting => {
-                    w.q.starting -= 1;
+                    w.q.crew.arrive();
                     next.push(w.drain(i));
                 }
                 At::Draining => next.push(w.drain(i)),
@@ -310,8 +307,8 @@ impl World {
                     next.extend(w.act(claim));
                 }
                 At::Running(0) if self.ran < TASKS - 1 => {
-                    w.q.blocked += 1;
-                    w.at[i] = At::Blocking(w.q.claim(Kind::Async, PARALLEL, None));
+                    w.q.crew.block();
+                    w.at[i] = At::Blocking(w.q.claim(Kind::Async, PARALLEL, true));
                     next.push(w);
                 }
                 At::Running(_) => {
@@ -324,7 +321,7 @@ impl World {
                     next.extend(w.act(claim));
                 }
                 At::Blocked if self.ran == TASKS - 1 => {
-                    w.q.blocked -= 1;
+                    w.q.crew.unblock();
                     w.at[i] = At::Running(0);
                     next.push(w);
                 }
@@ -334,9 +331,9 @@ impl World {
                     let wakes = [(notified, false), (true, true), (true, false)];
                     for (_, timed_out) in wakes.into_iter().filter(|w| w.0) {
                         let mut w = self.clone();
-                        w.q.unparked();
+                        w.q.crew.unpark();
                         if timed_out && w.q.tasks.is_empty() {
-                            w.q.live -= 1;
+                            w.q.crew.retire();
                             w.at[i] = At::Gone;
                             next.push(w);
                         } else {
@@ -359,26 +356,16 @@ impl World {
                     At::Popped(Claim::Submit, _) | At::Blocking(Claim::Submit)
                 )
             });
-        assert!(q.unparking <= q.parked, "unparks for parked ones: {self:?}");
+        assert!(q.crew.valid(), "{self:?}");
         assert_eq!(
-            q.live,
-            self.count(|a| a != At::Gone) + submits,
-            "live: {self:?}"
-        );
-        assert_eq!(
-            q.parked,
-            self.count(|a| matches!(a, At::Parked { .. })),
-            "parked: {self:?}"
-        );
-        assert_eq!(
-            q.blocked,
-            self.count(|a| matches!(a, At::Blocking(_) | At::Blocked)),
-            "blocked: {self:?}"
-        );
-        assert_eq!(
-            q.starting,
-            self.count(|a| a == At::Starting) + q.unparking + submits,
-            "starting: {self:?}"
+            q.crew.places(),
+            (
+                self.count(|a| a == At::Starting) + submits,
+                self.count(|a| matches!(a, At::Parked { .. })),
+                self.count(|a| matches!(a, At::Blocking(_) | At::Blocked)),
+                self.count(|a| a != At::Gone) + submits,
+            ),
+            "submitted, parked, blocked, live: {self:?}"
         );
         // Nothing left that moves without a timeout: then nothing may be
         // queued (a task waiting for an idle timeout is a lost wakeup).
@@ -420,17 +407,7 @@ fn thread_lane_accounting_model() {
         if next.is_empty() {
             ends += 1;
             assert_eq!(w.ran, TASKS, "every task ran: {w:?}");
-            assert_eq!(
-                (
-                    w.q.starting,
-                    w.q.live,
-                    w.q.parked,
-                    w.q.unparking,
-                    w.q.blocked
-                ),
-                (0, 0, 0, 0, 0),
-                "balanced: {w:?}"
-            );
+            assert_eq!(w.q.crew, Crew::default(), "balanced: {w:?}");
         }
         for n in next {
             if seen.insert(n.clone()) {
@@ -472,7 +449,7 @@ fn a_failed_start_with_no_consumer_cancels_the_backlog() {
     assert!(h.is_finished(), "cancelled, not stranded");
     {
         let q = lane.state().lock();
-        assert_eq!((q.starting, q.live, q.tasks.len()), (0, 0, 0), "balanced");
+        assert_eq!((q.crew, q.tasks.len()), (Crew::default(), 0), "balanced");
     }
     lane.1.store(false, Ordering::SeqCst);
     assert_eq!(crate::run(spawn(&lane, async { 2 })), 2, "started again");

@@ -996,6 +996,7 @@ fn lines_split_invariant_bounded() {
 
 #[cfg(kani)]
 #[kani::proof]
+#[kani::unwind(6)]
 fn redirect_decision_total() {
     use crate::policy::{Redirect, decide};
     let status: u16 = kani::any();
@@ -1091,6 +1092,32 @@ fn url_authority_bounded() {
         assert!(to == raw.len() || raw[to] == b':', "before the port");
         assert!(port.is_none() || to + 1 < raw.len(), "a port was written");
     }
+}
+
+/// Any two entries and any removal: lookups find exactly what was stored
+/// and not removed, in id order.
+#[cfg(kani)]
+#[kani::proof]
+#[kani::unwind(4)]
+fn table_bounded() {
+    let ids: [u8; 2] = kani::any();
+    let mut t = util::Table::default();
+    for (i, &id) in ids.iter().enumerate() {
+        t.insert(id.into(), i);
+    }
+    let gone: u8 = kani::any();
+    let last = |id: u8| ids.iter().rposition(|&i| i == id);
+    assert!(
+        t.remove(gone.into()) == last(gone),
+        "the latest value under an id"
+    );
+    assert!(t.get_mut(gone.into()).is_none(), "removed");
+    let other: u8 = kani::any();
+    kani::assume(other != gone);
+    assert!(
+        t.get_mut(other.into()).copied() == last(other),
+        "the rest stay"
+    );
 }
 
 /// Every code: accepted iff three digits, and read back unchanged.
