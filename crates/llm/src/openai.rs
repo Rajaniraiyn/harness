@@ -1,0 +1,564 @@
+use alloc::borrow::{Cow, ToOwned as _};
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use json::{Decode, Encode, Raw, With, Writer};
+
+use crate::encode::{Item, Turn, answers, capacity, input, items, list, sent, turns};
+use crate::message::{Block, Image, Message, Part, Stop};
+use crate::provider::{Error, Model, ModelPage, Prompt, Protocol, Provider};
+use crate::stream::{Draft, Show};
+
+/// OpenAI's Responses API, which other servers speak too (vLLM, Ollama,
+/// OpenRouter, …). Nothing is stored on the server: the whole conversation
+/// goes along each time, with the reasoning encrypted.
+///
+/// [`Prompt::max_output`] is not sent; the models' own limits apply.
+#[derive(Clone, Copy, Debug)]
+pub struct OpenAi;
+
+const NAME: &str = "openai";
+
+// ── what is sent ────────────────────────────────────────────────────────────
+
+#[derive(Encode)]
+struct Body<'a, M> {
+    model: &'a str,
+    stream: bool,
+    store: bool,
+    /// Servers other than the first want to be asked for it.
+    include: [&'a str; 1],
+    reasoning: Option<Reasoning<'a>>,
+    instructions: Option<&'a str>,
+    tools: Option<Vec<Function<'a>>>,
+    input: M,
+}
+
+#[derive(Encode)]
+struct Reasoning<'a> {
+    effort: Option<&'a str>,
+    summary: Option<&'a str>,
+}
+
+#[derive(Encode)]
+#[json(tag = "type", name = "function")]
+struct Function<'a> {
+    name: &'a str,
+    description: &'a str,
+    parameters: Raw<'a>,
+    /// Off: strict schemas know no optional members.
+    strict: bool,
+}
+
+#[derive(Encode)]
+#[json(tag = "type")]
+enum Input<'a> {
+    Message {
+        role: &'static str,
+        id: Option<&'a str>,
+        status: Option<&'a str>,
+        phase: Option<Cow<'a, str>>,
+        content: Content<'a>,
+    },
+    FunctionCall {
+        id: Option<&'a str>,
+        call_id: Cow<'a, str>,
+        name: &'a str,
+        arguments: Cow<'a, str>,
+    },
+    FunctionCallOutput {
+        call_id: Cow<'a, str>,
+        output: Content<'a>,
+    },
+    #[json(other)]
+    Raw(Raw<'a>),
+}
+
+/// What a message or a tool result holds.
+enum Content<'a> {
+    /// Input; just a string where one text is all there is.
+    Parts(&'a [Part]),
+    /// The model's own text, sent back.
+    Said(&'a str),
+    /// Text another model wrote.
+    Text(&'a str),
+}
+
+#[derive(Encode)]
+#[json(tag = "type")]
+enum Piece<'a> {
+    InputText {
+        text: &'a str,
+    },
+    InputImage {
+        image_url: Url<'a>,
+    },
+    OutputText {
+        text: &'a str,
+        annotations: [u64; 0],
+    },
+}
+
+struct Url<'a>(&'a Image);
+
+impl Encode for Url<'_> {
+    fn encode(&self, w: &mut Writer) {
+        match self.0 {
+            Image::Url(url) => w.string(url),
+            Image::Bytes { media_type, data } => {
+                w.base64(&alloc::format!("data:{media_type};base64,"), data);
+            }
+        }
+    }
+}
+
+impl Encode for Content<'_> {
+    fn encode(&self, w: &mut Writer) {
+        match *self {
+            Self::Parts([]) => w.string(""),
+            Self::Parts([Part::Text(text)]) => w.string(text),
+            Self::Text(text) => w.string(text),
+            Self::Said(text) => [Piece::OutputText {
+                text,
+                annotations: [],
+            }]
+            .encode(w),
+            Self::Parts(parts) => list(
+                w,
+                parts.iter().filter(|p| sent(p)).map(|p| match p {
+                    Part::Text(text) => Piece::InputText { text },
+                    Part::Image(image) => Piece::InputImage {
+                        image_url: Url(image),
+                    },
+                }),
+            ),
+        }
+    }
+}
+
+/// What a message is known by besides its text ([`Block`]'s `native`).
+#[derive(Encode, Decode)]
+struct Identity<'a> {
+    id: Cow<'a, str>,
+    phase: Option<Cow<'a, str>>,
+}
+
+fn write_input(messages: &[Message], w: &mut Writer) {
+    let message = |role, content| Input::Message {
+        role,
+        id: None,
+        status: None,
+        phase: None,
+        content,
+    };
+    w.lit("[");
+    for turn in turns(messages, NAME) {
+        match turn {
+            Turn::User(parts) => message("user", Content::Parts(parts)).encode(w),
+            Turn::Assistant(reply, at) => {
+                for item in items(reply, at, NAME) {
+                    let own = reply.protocol == NAME && reply.stop != Stop::Unfinished;
+                    match item {
+                        Item::Block(Block::Text { text, native }) => {
+                            match json::decode::<Identity<'_>>(native) {
+                                Ok(known) if own => Input::Message {
+                                    role: "assistant",
+                                    id: Some(&known.id),
+                                    status: Some("completed"),
+                                    phase: known.phase,
+                                    content: Content::Said(text),
+                                }
+                                .encode(w),
+                                _ => message("assistant", Content::Text(text)).encode(w),
+                            }
+                        }
+                        Item::Block(
+                            Block::Thinking { native: json, .. } | Block::Raw { json, .. },
+                        ) => Input::Raw(Raw::trusted(json)).encode(w),
+                        Item::Block(Block::ToolCall { .. }) => {}
+                        Item::Call { id, call, native } => Input::FunctionCall {
+                            id: (!native.is_empty()).then_some(native),
+                            call_id: id,
+                            name: call.name,
+                            arguments: input(call),
+                        }
+                        .encode(w),
+                    }
+                }
+            }
+            Turn::Tools(results, reply, at) => {
+                for (call_id, r) in answers(results, reply, at, NAME) {
+                    Input::FunctionCallOutput {
+                        call_id,
+                        output: Content::Parts(&r.content),
+                    }
+                    .encode(w);
+                }
+            }
+        }
+    }
+    w.lit("]");
+}
+
+/// Models that reason, by name; others refuse to be asked about it.
+fn reasons(model: &str) -> bool {
+    let version = |rest: &str| {
+        let digits = rest.split(|c: char| !c.is_ascii_digit()).next();
+        digits.and_then(|d| d.parse::<u32>().ok())
+    };
+    match (model.strip_prefix("gpt-"), model.strip_prefix('o')) {
+        (Some(rest), _) => version(rest).is_some_and(|v| v >= 5),
+        (_, Some(rest)) => version(rest).is_some(),
+        _ => false,
+    }
+}
+
+// ── what comes back ─────────────────────────────────────────────────────────
+
+#[derive(Decode)]
+#[json(tag = "type")]
+enum Event<'a> {
+    #[json(name = "response.created")]
+    Created { response: Response<'a> },
+    #[json(name = "response.output_item.added")]
+    Added { output_index: u64, item: Output<'a> },
+    #[json(name = "response.output_item.done")]
+    Finished { output_index: u64, item: Raw<'a> },
+    #[json(name = "response.output_text.delta")]
+    Text {
+        output_index: u64,
+        delta: Cow<'a, str>,
+    },
+    #[json(name = "response.refusal.delta")]
+    Refusal {
+        output_index: u64,
+        delta: Cow<'a, str>,
+    },
+    #[json(name = "response.function_call_arguments.delta")]
+    Arguments {
+        output_index: u64,
+        delta: Cow<'a, str>,
+    },
+    #[json(name = "response.reasoning_summary_text.delta")]
+    Summary {
+        output_index: u64,
+        delta: Cow<'a, str>,
+    },
+    #[json(name = "response.reasoning_text.delta")]
+    Reasoning {
+        output_index: u64,
+        delta: Cow<'a, str>,
+    },
+    #[json(name = "response.reasoning_summary_part.added")]
+    SummaryPart {
+        output_index: u64,
+        #[json(default)]
+        summary_index: u64,
+    },
+    #[json(name = "response.completed")]
+    Completed { response: Response<'a> },
+    #[json(name = "response.incomplete")]
+    Incomplete { response: Response<'a> },
+    #[json(name = "response.failed")]
+    Failed { response: Response<'a> },
+    Error {
+        #[json(default)]
+        code: Cow<'a, str>,
+        #[json(default)]
+        message: String,
+    },
+    #[json(other)]
+    Other,
+}
+
+#[derive(Decode)]
+struct Response<'a> {
+    #[json(default)]
+    id: Cow<'a, str>,
+    #[json(default)]
+    model: Cow<'a, str>,
+    usage: Option<Tokens>,
+    error: Option<Failure<'a>>,
+    incomplete_details: Option<Why<'a>>,
+}
+
+#[derive(Decode)]
+struct Tokens {
+    #[json(default)]
+    input_tokens: u64,
+    #[json(default)]
+    output_tokens: u64,
+    input_tokens_details: Option<Cached>,
+}
+
+#[derive(Decode)]
+struct Cached {
+    #[json(default)]
+    cached_tokens: u64,
+}
+
+#[derive(Decode)]
+struct Failure<'a> {
+    #[json(default)]
+    code: Cow<'a, str>,
+    #[json(default)]
+    message: String,
+}
+
+#[derive(Decode)]
+struct Why<'a> {
+    #[json(default)]
+    reason: Cow<'a, str>,
+}
+
+/// An output item, as far as it is known when it begins or ends.
+#[derive(Decode)]
+#[json(tag = "type")]
+enum Output<'a> {
+    Message {
+        #[json(default)]
+        id: Cow<'a, str>,
+        phase: Option<Cow<'a, str>>,
+    },
+    Reasoning {
+        encrypted_content: Option<Raw<'a>>,
+    },
+    FunctionCall {
+        #[json(default)]
+        id: Cow<'a, str>,
+        call_id: Cow<'a, str>,
+        name: Cow<'a, str>,
+        #[json(default)]
+        arguments: Cow<'a, str>,
+    },
+    #[json(other)]
+    Other(Raw<'a>),
+}
+
+#[derive(Decode)]
+struct Page {
+    #[json(default)]
+    data: Vec<Listed>,
+}
+
+#[derive(Decode)]
+struct Listed {
+    id: String,
+}
+
+fn failure(code: &str, message: String) -> Error {
+    Error {
+        transient: code.is_empty()
+            || ["server", "overloaded", "rate_limit", "timeout"]
+                .iter()
+                .any(|k| code.contains(k)),
+        message,
+        retry_after: None,
+    }
+}
+
+/// The finished item's own account of what was streamed: it is complete, and
+/// carries what the pieces left out.
+fn finish(item: Raw<'_>, block: &mut Block) -> Result<(), Error> {
+    match (item.decode()?, block) {
+        (Output::Message { id, phase }, Block::Text { native, .. }) => {
+            *native = json::encode(&Identity { id, phase });
+        }
+        (Output::Reasoning { encrypted_content }, Block::Thinking { native, .. }) => {
+            // Without it the server could not read its own reasoning again.
+            if encrypted_content.is_some() {
+                item.text().clone_into(native);
+            }
+        }
+        (
+            Output::FunctionCall {
+                id,
+                call_id,
+                name,
+                arguments,
+            },
+            Block::ToolCall {
+                id: call,
+                name: tool,
+                input,
+                native,
+            },
+        ) => {
+            *native = id.into_owned();
+            *call = call_id.into_owned();
+            *tool = name.into_owned();
+            *input = arguments.into_owned();
+        }
+        (Output::Other(raw), block @ Block::Raw { .. }) => *block = Block::raw(raw)?,
+        _ => return Err(Error::protocol("the server finished another item")),
+    }
+    Ok(())
+}
+
+impl OpenAi {
+    /// The first-party server.
+    pub const BASE: &'static str = "https://api.openai.com/v1";
+}
+
+impl Protocol for OpenAi {
+    fn name(&self) -> &'static str {
+        NAME
+    }
+
+    fn headers(&self, to: &Provider, headers: &mut Vec<(&'static str, String)>) {
+        headers.extend(to.bearer_header());
+    }
+
+    fn prompt(&self, _: &Provider, p: &Prompt<'_>) -> (&'static str, String) {
+        let tools = p.tools.iter().map(|t| Function {
+            name: &t.name,
+            description: &t.description,
+            parameters: Raw::trusted(&t.schema),
+            strict: false,
+        });
+        let summary = reasons(p.model).then_some("auto");
+        let mut w = Writer::with_capacity(capacity(p.messages) + p.system.len());
+        Body {
+            model: p.model,
+            stream: true,
+            store: false,
+            include: ["reasoning.encrypted_content"],
+            reasoning: (summary.is_some() || p.effort.is_some()).then_some(Reasoning {
+                effort: p.effort,
+                summary,
+            }),
+            instructions: (!p.system.is_empty()).then_some(p.system),
+            tools: (!p.tools.is_empty()).then(|| tools.collect()),
+            input: With(|w: &mut Writer| write_input(p.messages, w)),
+        }
+        .encode(&mut w);
+        ("/responses", w.finish())
+    }
+
+    fn event(&self, event: &str, draft: &mut Draft, show: Show<'_>) -> Result<(), Error> {
+        match json::decode(event)? {
+            Event::Created { response } => draft.begin(&response.id, &response.model),
+            Event::Added { output_index, item } => {
+                let block = match item {
+                    Output::Message { .. } => Block::text(String::new()),
+                    Output::Reasoning { .. } => Block::Thinking {
+                        text: String::new(),
+                        native: String::new(),
+                    },
+                    Output::FunctionCall {
+                        call_id,
+                        name,
+                        arguments,
+                        ..
+                    } => Block::ToolCall {
+                        id: call_id.into_owned(),
+                        name: name.into_owned(),
+                        input: arguments.into_owned(),
+                        native: String::new(),
+                    },
+                    Output::Other(raw) => Block::raw(raw)?,
+                };
+                draft.block(output_index, block, show);
+            }
+            Event::Finished { output_index, item } => {
+                let block = draft.slot(output_index);
+                let block =
+                    block.ok_or_else(|| Error::protocol("the server sent events out of order"))?;
+                finish(item, block)?;
+            }
+            Event::SummaryPart {
+                output_index,
+                summary_index,
+            } => {
+                if summary_index > 0 {
+                    draft.grow(output_index, "\n\n", show)?;
+                }
+            }
+            Event::Refusal {
+                output_index,
+                delta,
+            } => {
+                draft.stop(Stop::Refused(String::new()));
+                draft.grow(output_index, &delta, show)?;
+            }
+            Event::Text {
+                output_index,
+                delta,
+            }
+            | Event::Arguments {
+                output_index,
+                delta,
+            }
+            | Event::Summary {
+                output_index,
+                delta,
+            }
+            | Event::Reasoning {
+                output_index,
+                delta,
+            } => draft.grow(output_index, &delta, show)?,
+            Event::Completed { response } => {
+                tokens(&response, draft);
+                let content = &draft.reply().content;
+                let called = content.iter().any(|b| matches!(b, Block::ToolCall { .. }));
+                if draft.reply().stop == Stop::Unfinished {
+                    draft.stop(if called { Stop::Tools } else { Stop::End });
+                }
+                draft.done();
+            }
+            Event::Incomplete { response } => {
+                tokens(&response, draft);
+                draft.stop(match response.incomplete_details {
+                    Some(Why { reason }) => match &*reason {
+                        "max_output_tokens" => Stop::Length,
+                        "content_filter" => Stop::Refused("content filter".to_owned()),
+                        other => Stop::Other(other.to_owned()),
+                    },
+                    None => Stop::Other("incomplete".to_owned()),
+                });
+                draft.done();
+            }
+            Event::Failed { response } => {
+                return Err(match response.error {
+                    Some(e) => failure(&e.code, e.message),
+                    None => failure("server", "the response failed".to_owned()),
+                });
+            }
+            Event::Error { code, message } => return Err(failure(&code, message)),
+            Event::Other => {}
+        }
+        Ok(())
+    }
+
+    fn models(&self, _: Option<&str>) -> String {
+        "/models".to_owned()
+    }
+
+    fn model_page(&self, page: &str) -> Result<ModelPage, Error> {
+        let page: Page = json::decode(page)?;
+        Ok(ModelPage {
+            models: page
+                .data
+                .into_iter()
+                .map(|m| Model {
+                    id: m.id,
+                    ..Model::default()
+                })
+                .collect(),
+            next: None,
+        })
+    }
+}
+
+fn tokens(response: &Response<'_>, draft: &mut Draft) {
+    if let Some(u) = &response.usage {
+        *draft.usage() = crate::Usage {
+            input: u.input_tokens,
+            cached: u
+                .input_tokens_details
+                .as_ref()
+                .map_or(0, |d| d.cached_tokens),
+            output: u.output_tokens,
+        };
+    }
+}

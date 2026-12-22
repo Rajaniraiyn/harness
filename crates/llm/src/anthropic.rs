@@ -1,0 +1,548 @@
+use alloc::borrow::{Cow, ToOwned as _};
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use json::{Decode, Encode, Raw, With, Writer};
+
+use crate::encode::{Item, Turn, answers, capacity, input, items, list, sent, turns};
+use crate::message::{Block, Image, Message, Part, Stop, ToolResult};
+use crate::provider::{Error, Model, ModelPage, Prompt, Protocol, Provider};
+use crate::stream::{Draft, Show};
+
+/// Anthropic's Messages API.
+#[derive(Clone, Copy, Debug)]
+pub struct Anthropic;
+
+const NAME: &str = "anthropic";
+
+// ── what is sent ────────────────────────────────────────────────────────────
+
+/// The request body. Fields the first-party server alone knows, or only some
+/// models take, are optional.
+#[derive(Encode)]
+struct Body<'a, M> {
+    model: &'a str,
+    max_tokens: u64,
+    stream: bool,
+    /// The growing end of the conversation; `system` marks the fixed start.
+    cache_control: Ephemeral,
+    thinking: Option<Adaptive>,
+    output_config: Option<Output<'a>>,
+    fallbacks: Option<&'a str>,
+    tools: Option<Vec<ToolSpec<'a>>>,
+    system: Option<[System<'a>; 1]>,
+    messages: M,
+}
+
+#[derive(Encode)]
+#[json(tag = "type", name = "ephemeral")]
+struct Ephemeral {}
+
+#[derive(Encode)]
+#[json(tag = "type", name = "adaptive")]
+struct Adaptive {
+    display: &'static str,
+}
+
+#[derive(Encode)]
+struct Output<'a> {
+    effort: &'a str,
+}
+
+#[derive(Encode)]
+struct ToolSpec<'a> {
+    name: &'a str,
+    description: &'a str,
+    input_schema: Raw<'a>,
+    /// Large inputs arrive as they are written; `Call::object` checks them.
+    eager_input_streaming: Option<bool>,
+}
+
+#[derive(Encode)]
+#[json(tag = "type", name = "text")]
+struct System<'a> {
+    text: &'a str,
+    cache_control: Ephemeral,
+}
+
+#[derive(Encode)]
+struct Entry<C> {
+    role: &'static str,
+    content: C,
+}
+
+#[derive(Encode)]
+#[json(tag = "type")]
+enum Content<'a> {
+    Text {
+        text: &'a str,
+    },
+    Image {
+        source: Source<'a>,
+    },
+    Thinking {
+        thinking: &'a str,
+        signature: &'a str,
+    },
+    ToolUse {
+        id: Cow<'a, str>,
+        name: &'a str,
+        input: Json<'a>,
+    },
+    ToolResult {
+        tool_use_id: Cow<'a, str>,
+        content: Parts<'a>,
+        is_error: Option<bool>,
+    },
+    #[json(other)]
+    Raw(Json<'a>),
+}
+
+#[derive(Encode)]
+#[json(tag = "type")]
+enum Source<'a> {
+    Base64 {
+        media_type: &'a str,
+        data: Base64<'a>,
+    },
+    Url {
+        url: &'a str,
+    },
+}
+
+/// Text that is JSON already.
+struct Json<'a>(Cow<'a, str>);
+
+impl Encode for Json<'_> {
+    fn encode(&self, w: &mut Writer) {
+        w.raw(&self.0);
+    }
+}
+
+struct Base64<'a>(&'a [u8]);
+
+impl Encode for Base64<'_> {
+    fn encode(&self, w: &mut Writer) {
+        w.base64("", self.0);
+    }
+}
+
+/// Just a string where one text is all there is.
+struct Parts<'a>(&'a [Part]);
+
+impl Encode for Parts<'_> {
+    fn encode(&self, w: &mut Writer) {
+        match self.0 {
+            [] => w.string(""),
+            [Part::Text(text)] => w.string(text),
+            parts => list(
+                w,
+                parts.iter().filter(|p| sent(p)).map(|p| match p {
+                    Part::Text(text) => Content::Text { text },
+                    Part::Image(Image::Bytes { media_type, data }) => Content::Image {
+                        source: Source::Base64 {
+                            media_type,
+                            data: Base64(data),
+                        },
+                    },
+                    Part::Image(Image::Url(url)) => Content::Image {
+                        source: Source::Url { url },
+                    },
+                }),
+            ),
+        }
+    }
+}
+
+fn content(item: Item<'_>) -> Content<'_> {
+    match item {
+        Item::Call { id, call, .. } => Content::ToolUse {
+            id,
+            name: call.name,
+            input: Json(input(call)),
+        },
+        Item::Block(Block::Text { text, .. }) => Content::Text { text },
+        Item::Block(Block::Thinking { text, native }) => Content::Thinking {
+            thinking: text,
+            signature: native,
+        },
+        Item::Block(Block::Raw { json, .. }) => Content::Raw(Json(json.into())),
+        Item::Block(Block::ToolCall { .. }) => unreachable!("calls are items of their own"),
+    }
+}
+
+fn result<'a>((id, r): (Cow<'a, str>, &'a ToolResult)) -> Content<'a> {
+    Content::ToolResult {
+        tool_use_id: id,
+        content: Parts(&r.content),
+        is_error: r.is_error.then_some(true),
+    }
+}
+
+fn write_messages(messages: &[Message], w: &mut Writer) {
+    w.lit("[");
+    for turn in turns(messages, NAME) {
+        match turn {
+            Turn::User(parts) => Entry {
+                role: "user",
+                content: Parts(parts),
+            }
+            .encode(w),
+            Turn::Assistant(reply, at) => Entry {
+                role: "assistant",
+                content: With(|w: &mut Writer| list(w, items(reply, at, NAME).map(content))),
+            }
+            .encode(w),
+            Turn::Tools(results, reply, at) => Entry {
+                role: "user",
+                content: With(|w: &mut Writer| {
+                    list(w, answers(results, reply, at, NAME).map(result));
+                }),
+            }
+            .encode(w),
+        }
+    }
+    w.lit("]");
+}
+
+/// Claude models that think on their own terms: everything since 4.6. Other
+/// names (older models, other vendors behind a proxy) get no such options.
+fn adaptive(model: &str) -> bool {
+    let Some(rest) = model.strip_prefix("claude-") else {
+        return false;
+    };
+    // claude-<family>-<major>[-<minor>…]; older ids put the number first.
+    let mut parts = rest.split('-').skip(1).map(|p| p.parse::<u32>().ok());
+    match (parts.next().flatten(), parts.next().flatten()) {
+        (Some(5..=99), _) => true,
+        (Some(4), Some(minor)) => (6..100).contains(&minor),
+        _ => false,
+    }
+}
+
+/// Models whose declined requests the server can hand to another model.
+fn falls_back(model: &str) -> bool {
+    [
+        "claude-fable-5-1",
+        "claude-fable-5-2",
+        "claude-opus-5",
+        "claude-sonnet-5-5",
+        "claude-sonnet-5-6",
+    ]
+    .iter()
+    .any(|m| model.starts_with(m))
+}
+
+// ── what comes back ─────────────────────────────────────────────────────────
+
+#[derive(Decode)]
+#[json(tag = "type")]
+enum Event<'a> {
+    MessageStart {
+        message: Start<'a>,
+    },
+    ContentBlockStart {
+        index: u64,
+        content_block: NewBlock<'a>,
+    },
+    ContentBlockDelta {
+        index: u64,
+        delta: BlockDelta<'a>,
+    },
+    MessageDelta {
+        delta: Ending<'a>,
+        #[json(default)]
+        usage: Tokens,
+    },
+    MessageStop,
+    Error {
+        error: Failure<'a>,
+    },
+    /// `ping`, `content_block_stop`, and events yet to be invented.
+    #[json(other)]
+    Other,
+}
+
+#[derive(Decode)]
+struct Start<'a> {
+    #[json(default)]
+    id: Cow<'a, str>,
+    #[json(default)]
+    model: Cow<'a, str>,
+    #[json(default)]
+    usage: Tokens,
+}
+
+#[derive(Decode)]
+#[json(tag = "type")]
+enum NewBlock<'a> {
+    Text {
+        #[json(default)]
+        text: String,
+    },
+    Thinking {
+        #[json(default)]
+        thinking: String,
+        #[json(default)]
+        signature: String,
+    },
+    /// Its `input` is a placeholder; the real one follows in pieces.
+    ToolUse { id: String, name: String },
+    #[json(other)]
+    Other(Raw<'a>),
+}
+
+#[derive(Decode)]
+#[json(tag = "type")]
+enum BlockDelta<'a> {
+    TextDelta {
+        text: Cow<'a, str>,
+    },
+    ThinkingDelta {
+        thinking: Cow<'a, str>,
+    },
+    SignatureDelta {
+        signature: Cow<'a, str>,
+    },
+    InputJsonDelta {
+        partial_json: Cow<'a, str>,
+    },
+    #[json(other)]
+    Other,
+}
+
+#[derive(Decode)]
+struct Ending<'a> {
+    stop_reason: Option<Cow<'a, str>>,
+    stop_details: Option<Details>,
+}
+
+#[derive(Decode)]
+struct Details {
+    category: Option<String>,
+    explanation: Option<String>,
+}
+
+/// Counts are totals so far; an event repeats only some of them.
+#[derive(Decode, Default)]
+struct Tokens {
+    input_tokens: Option<u64>,
+    cache_creation_input_tokens: Option<u64>,
+    cache_read_input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+}
+
+#[derive(Decode)]
+struct Failure<'a> {
+    #[json(name = "type", default)]
+    kind: Cow<'a, str>,
+    #[json(default)]
+    message: String,
+}
+
+impl Tokens {
+    fn add_to(&self, draft: &mut Draft) {
+        let to = draft.usage();
+        if let Some(fresh) = self.input_tokens {
+            to.cached = self.cache_read_input_tokens.unwrap_or(0);
+            to.input = fresh
+                .saturating_add(to.cached)
+                .saturating_add(self.cache_creation_input_tokens.unwrap_or(0));
+        }
+        if let Some(n) = self.output_tokens {
+            to.output = n;
+        }
+    }
+}
+
+fn stop(ending: Ending<'_>) -> Option<Stop> {
+    Some(match &*ending.stop_reason? {
+        "end_turn" | "stop_sequence" => Stop::End,
+        "tool_use" => Stop::Tools,
+        "max_tokens" | "model_context_window_exceeded" => Stop::Length,
+        "refusal" => Stop::Refused(
+            ending
+                .stop_details
+                .and_then(|d| d.explanation.or(d.category))
+                .unwrap_or_default(),
+        ),
+        // The server withdrew the reply: nothing in it may be used.
+        "schema_enforcement_failed" => {
+            Stop::Refused("the output did not match its schema".to_owned())
+        }
+        other => Stop::Other(other.to_owned()),
+    })
+}
+
+#[derive(Decode)]
+struct Page<'a> {
+    #[json(default)]
+    data: Vec<Listed>,
+    #[json(default)]
+    has_more: bool,
+    last_id: Option<Cow<'a, str>>,
+}
+
+#[derive(Decode)]
+struct Listed {
+    id: String,
+    #[json(default)]
+    display_name: String,
+    max_tokens: Option<u64>,
+}
+
+impl Anthropic {
+    /// The first-party server.
+    pub const BASE: &'static str = "https://api.anthropic.com";
+}
+
+impl Protocol for Anthropic {
+    fn name(&self) -> &'static str {
+        NAME
+    }
+
+    fn headers(&self, to: &Provider, headers: &mut Vec<(&'static str, String)>) {
+        headers.push(("anthropic-version", "2026-10-21".to_owned()));
+        if to.base == Self::BASE {
+            headers.push((
+                "anthropic-beta",
+                "server-side-fallback-2026-07-01".to_owned(),
+            ));
+        }
+        if to.bearer {
+            headers.extend(to.bearer_header());
+        } else if !to.key.is_empty() {
+            headers.push(("x-api-key", to.key.clone()));
+        }
+    }
+
+    fn prompt(&self, to: &Provider, p: &Prompt<'_>) -> (&'static str, String) {
+        let first_party = to.base == Self::BASE;
+        let adaptive = adaptive(p.model);
+        let tools = p.tools.iter().map(|t| ToolSpec {
+            name: &t.name,
+            description: &t.description,
+            input_schema: Raw::trusted(&t.schema),
+            // Proxies may not know it.
+            eager_input_streaming: first_party.then_some(true),
+        });
+        let mut w = Writer::with_capacity(capacity(p.messages) + p.system.len());
+        Body {
+            model: p.model,
+            max_tokens: p.max_output,
+            stream: true,
+            cache_control: Ephemeral {},
+            thinking: adaptive.then_some(Adaptive {
+                display: "summarized",
+            }),
+            output_config: p
+                .effort
+                .filter(|_| adaptive)
+                .map(|effort| Output { effort }),
+            fallbacks: (first_party && falls_back(p.model)).then_some("default"),
+            tools: (!p.tools.is_empty()).then(|| tools.collect()),
+            system: (!p.system.is_empty()).then_some([System {
+                text: p.system,
+                cache_control: Ephemeral {},
+            }]),
+            messages: With(|w: &mut Writer| write_messages(p.messages, w)),
+        }
+        .encode(&mut w);
+        ("/v1/messages", w.finish())
+    }
+
+    fn event(&self, event: &str, draft: &mut Draft, show: Show<'_>) -> Result<(), Error> {
+        match json::decode(event)? {
+            Event::MessageStart { message } => {
+                draft.begin(&message.id, &message.model);
+                message.usage.add_to(draft);
+            }
+            Event::ContentBlockStart {
+                index,
+                content_block,
+            } => {
+                let block = match content_block {
+                    NewBlock::Text { text } => Block::text(text),
+                    NewBlock::Thinking {
+                        thinking,
+                        signature,
+                    } => Block::Thinking {
+                        text: thinking,
+                        native: signature,
+                    },
+                    NewBlock::ToolUse { id, name } => Block::ToolCall {
+                        id,
+                        name,
+                        input: String::new(),
+                        native: String::new(),
+                    },
+                    NewBlock::Other(raw) => Block::raw(raw)?,
+                };
+                draft.block(index, block, show);
+            }
+            Event::ContentBlockDelta { index, delta } => match delta {
+                BlockDelta::TextDelta { text: more }
+                | BlockDelta::ThinkingDelta { thinking: more }
+                | BlockDelta::InputJsonDelta { partial_json: more } => {
+                    draft.grow(index, &more, show)?;
+                }
+                BlockDelta::SignatureDelta { signature } => {
+                    if let Some(Block::Thinking { native, .. }) = draft.slot(index) {
+                        native.push_str(&signature);
+                    }
+                }
+                BlockDelta::Other => {}
+            },
+            Event::MessageDelta { delta, usage } => {
+                usage.add_to(draft);
+                if let Some(stop) = stop(delta) {
+                    draft.stop(stop);
+                }
+            }
+            Event::MessageStop => draft.done(),
+            Event::Error { error } => {
+                return Err(Error {
+                    message: error.message,
+                    transient: matches!(
+                        &*error.kind,
+                        "overloaded_error" | "api_error" | "rate_limit_error" | "timeout_error"
+                    ),
+                    retry_after: None,
+                });
+            }
+            Event::Other => {}
+        }
+        Ok(())
+    }
+
+    fn models(&self, after: Option<&str>) -> String {
+        let mut path = "/v1/models?limit=1000".to_owned();
+        if let Some(id) = after {
+            path.push_str("&after_id=");
+            // Ids are plain; anything else would not be one.
+            path.extend(
+                id.chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || "-_.".contains(*c)),
+            );
+        }
+        path
+    }
+
+    fn model_page(&self, page: &str) -> Result<ModelPage, Error> {
+        let page: Page<'_> = json::decode(page)?;
+        // An empty page has nothing after it, whatever it claims.
+        let more = page.has_more && !page.data.is_empty();
+        Ok(ModelPage {
+            next: page.last_id.filter(|_| more).map(Cow::into_owned),
+            models: page
+                .data
+                .into_iter()
+                .map(|m| Model {
+                    id: m.id,
+                    name: m.display_name,
+                    max_output: m.max_tokens,
+                })
+                .collect(),
+        })
+    }
+}

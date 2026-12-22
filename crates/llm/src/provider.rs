@@ -1,0 +1,298 @@
+use alloc::borrow::ToOwned as _;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::fmt;
+use core::time::Duration;
+
+use json::{Decode, Raw};
+
+use crate::message::{Message, Tool};
+use crate::stream::{Draft, Show, Stream};
+use crate::{Anthropic, OpenAi};
+
+/// A wire format. Implementations hold no state: they map data to data.
+pub trait Protocol: fmt::Debug + Sync {
+    /// Its name, kept in each [`Reply`](crate::Reply).
+    fn name(&self) -> &'static str;
+
+    /// The headers every request carries, the key's among them.
+    fn headers(&self, to: &Provider, headers: &mut Vec<(&'static str, String)>);
+
+    /// Where prompts go (below the base URL) and the body for `prompt`.
+    fn prompt(&self, to: &Provider, prompt: &Prompt<'_>) -> (&'static str, String);
+
+    /// Take one event of a streamed reply into `draft`, telling `show` what
+    /// it adds.
+    ///
+    /// # Errors
+    /// The event reports a failure, or makes no sense where it came.
+    fn event(&self, event: &str, draft: &mut Draft, show: Show<'_>) -> Result<(), Error>;
+
+    /// Where the models are listed (below the base URL), after a page's
+    /// [`ModelPage::next`].
+    fn models(&self, after: Option<&str>) -> String;
+
+    /// Read one page of that list.
+    ///
+    /// # Errors
+    /// It is no such list.
+    fn model_page(&self, page: &str) -> Result<ModelPage, Error>;
+}
+
+/// A server to talk to: a protocol, an address and a key. Any number can be
+/// in use at once.
+#[derive(Clone)]
+pub struct Provider {
+    /// How it speaks.
+    pub protocol: &'static dyn Protocol,
+    /// What users call it (`anthropic`).
+    pub name: String,
+    /// The base URL, without a trailing `/`.
+    pub base: String,
+    /// The API key; empty sends none (local servers).
+    pub key: String,
+    /// The key is a bearer token (`Authorization: Bearer`), where the
+    /// protocol tells the two apart.
+    pub bearer: bool,
+}
+
+impl fmt::Debug for Provider {
+    /// Without the key.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Provider")
+            .field("name", &self.name)
+            .field("protocol", &self.protocol)
+            .field("base", &self.base)
+            .finish_non_exhaustive()
+    }
+}
+
+/// An HTTP request, for the embedder to send.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Request {
+    /// The full URL.
+    pub url: String,
+    /// Header names (lower case) and values.
+    pub headers: Vec<(&'static str, String)>,
+    /// The body of a `POST`; `None` for a `GET`.
+    pub body: Option<String>,
+}
+
+impl fmt::Debug for Request {
+    /// Without header values: one of them is the key.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Request")
+            .field("url", &self.url)
+            .field("body", &self.body)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Everything one model call depends on.
+#[derive(Clone, Copy, Debug)]
+pub struct Prompt<'a> {
+    /// The model's id.
+    pub model: &'a str,
+    /// Instructions ahead of the conversation (may be empty).
+    pub system: &'a str,
+    /// Tools on offer.
+    pub tools: &'a [Tool],
+    /// The conversation.
+    pub messages: &'a [Message],
+    /// The most tokens to generate.
+    pub max_output: u64,
+    /// How hard to think (`low`, `medium`, `high`, …); the model's default
+    /// if `None`.
+    pub effort: Option<&'a str>,
+}
+
+impl<'a> Prompt<'a> {
+    /// Just a conversation: no instructions, no tools, 64k output tokens.
+    pub fn new(model: &'a str, messages: &'a [Message]) -> Self {
+        Self {
+            model,
+            system: "",
+            tools: &[],
+            messages,
+            max_output: 64_000,
+            effort: None,
+        }
+    }
+}
+
+/// A model on offer.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Model {
+    /// What requests call it.
+    pub id: String,
+    /// What people call it (may be empty).
+    pub name: String,
+    /// The most tokens it generates, if known.
+    pub max_output: Option<u64>,
+}
+
+/// Part of a list of models.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ModelPage {
+    /// The models.
+    pub models: Vec<Model>,
+    /// Pass to [`Provider::models`] for the rest; `None`: this was all.
+    pub next: Option<String>,
+}
+
+/// A request that failed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Error {
+    /// What went wrong, for people.
+    pub message: String,
+    /// The same request may well succeed later.
+    pub transient: bool,
+    /// The server asked to wait this long first.
+    pub retry_after: Option<Duration>,
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl core::error::Error for Error {}
+
+impl Error {
+    /// The server broke the protocol.
+    pub fn protocol(message: &str) -> Self {
+        Self {
+            message: message.to_owned(),
+            transient: false,
+            retry_after: None,
+        }
+    }
+
+    /// The transport failed: no response, or a cut one.
+    pub fn network(message: String) -> Self {
+        Self {
+            message,
+            transient: true,
+            retry_after: None,
+        }
+    }
+
+    /// A response other than 2xx: `status`, what its `retry-after` header
+    /// says, and its body.
+    pub fn status(status: u16, retry_after: Option<&str>, body: &[u8]) -> Self {
+        let body = String::from_utf8_lossy(body);
+        let said = said(&body);
+        let mut message = alloc::format!("HTTP {status}");
+        // A page of HTML helps nobody; a line does.
+        let plain = body.trim().lines().next().unwrap_or("");
+        let plain = (!plain.starts_with('<') && plain.len() <= 300).then_some(plain);
+        if let Some(why) = said.as_deref().or(plain).filter(|w| !w.is_empty()) {
+            message.push_str(": ");
+            message.push_str(why);
+        }
+        Self {
+            message,
+            transient: matches!(status, 408 | 409 | 429 | 500..),
+            retry_after: retry_after
+                .and_then(|s| s.trim().parse().ok())
+                .map(Duration::from_secs),
+        }
+    }
+}
+
+/// An error document's message: `error.message`, a plain `error`, or
+/// `message`.
+fn said(body: &str) -> Option<String> {
+    #[derive(Decode)]
+    struct Doc<'a> {
+        error: Option<Raw<'a>>,
+        message: Option<String>,
+    }
+    #[derive(Decode)]
+    struct Inner {
+        message: String,
+    }
+    let doc: Doc<'_> = json::decode(body).ok()?;
+    let inner = doc.error.and_then(|e| {
+        let inner = e.decode::<Inner>().map(|i| i.message);
+        inner.or_else(|_| e.decode()).ok()
+    });
+    inner.or(doc.message)
+}
+
+impl Provider {
+    /// A provider speaking `protocol` at `base` (`https://` is implied, a
+    /// trailing `/` dropped).
+    pub fn new(protocol: &'static dyn Protocol, base: &str, key: &str) -> Self {
+        let base = base.trim().trim_end_matches('/');
+        let mut url = String::new();
+        if !base.contains("://") {
+            url.push_str("https://");
+        }
+        url.push_str(base);
+        Self {
+            protocol,
+            name: protocol.name().to_owned(),
+            base: url,
+            key: key.to_owned(),
+            bearer: false,
+        }
+    }
+
+    /// Claude, from Anthropic.
+    pub fn anthropic(key: &str) -> Self {
+        Self::new(&Anthropic, Anthropic::BASE, key)
+    }
+
+    /// Models from OpenAI.
+    pub fn openai(key: &str) -> Self {
+        Self::new(&OpenAi, OpenAi::BASE, key)
+    }
+
+    /// The request that continues a conversation; its response goes to a
+    /// [`stream`](Self::stream).
+    pub fn request(&self, prompt: &Prompt<'_>) -> Request {
+        let (path, body) = self.protocol.prompt(self, prompt);
+        self.build(path, Some(body))
+    }
+
+    /// A decoder for one response body.
+    pub fn stream(&self) -> Stream {
+        Stream::new(self.protocol)
+    }
+
+    /// The request for a page of the models on offer, the first one or the
+    /// one after `after`.
+    pub fn models(&self, after: Option<&str>) -> Request {
+        self.build(&self.protocol.models(after), None)
+    }
+
+    /// Read that request's response.
+    ///
+    /// # Errors
+    /// The body is no list of models.
+    pub fn model_page(&self, body: &[u8]) -> Result<ModelPage, Error> {
+        let text = core::str::from_utf8(body)
+            .map_err(|_| Error::protocol("the model list is not UTF-8"))?;
+        self.protocol.model_page(text)
+    }
+
+    fn build(&self, path: &str, body: Option<String>) -> Request {
+        let mut headers = Vec::new();
+        if body.is_some() {
+            headers.push(("content-type", "application/json".to_owned()));
+        }
+        self.protocol.headers(self, &mut headers);
+        Request {
+            url: alloc::format!("{}{path}", self.base),
+            headers,
+            body,
+        }
+    }
+
+    /// `Authorization: Bearer <key>`, unless there is no key.
+    pub(crate) fn bearer_header(&self) -> Option<(&'static str, String)> {
+        (!self.key.is_empty()).then(|| ("authorization", alloc::format!("Bearer {}", self.key)))
+    }
+}

@@ -1,0 +1,17 @@
+[package]
+name = "sse"
+description = "Server-Sent Events framing: body chunks in, each event's data out, borrowed where possible (pure, no_std)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+memchr = { workspace = true }
+
+[dev-dependencies]
+bolero = { workspace = true }

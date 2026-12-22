@@ -295,6 +295,23 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
+name = "json"
+version = "0.1.0"
+dependencies = [
+ "bolero",
+ "json-derive",
+]
+
+[[package]]
+name = "json-derive"
+version = "0.1.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
+
+[[package]]
 name = "lazy_static"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -327,6 +344,15 @@ name = "linux-raw-sys"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
+
+[[package]]
+name = "llm"
+version = "0.1.0"
+dependencies = [
+ "bolero",
+ "json",
+ "sse",
+]
 
 [[package]]
 name = "log"
@@ -663,6 +689,14 @@ name = "smallvec"
 version = "1.16.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a45c9b37f353e2af7d6d19bee9af91fb0c46dec0cdf92fa014e882ee916cb56b"
+
+[[package]]
+name = "sse"
+version = "0.1.0"
+dependencies = [
+ "bolero",
+ "memchr",
+]
 
 [[package]]
 name = "syn"

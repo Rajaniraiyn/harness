@@ -1,0 +1,385 @@
+//! Properties of the reader, the writer and the derived codecs. Each
+//! `prop_*` is the single source of truth; the bolero and Kani harnesses only
+//! choose inputs.
+
+use crate::read;
+use crate::write::{base64, plain_words};
+
+/// An escape never reads past its input.
+pub(crate) fn prop_escape(s: &[u8]) {
+    assert!(read::escape(s).1 <= s.len());
+}
+
+/// `\u` agrees with std's UTF-16 decoder: a pair is one character, a lone
+/// surrogate is U+FFFD.
+pub(crate) fn prop_escape_utf16(units: [u16; 2]) {
+    const HEX: &[u8; 16] = b"0123456789aBcDeF";
+    let mut s = *b"u0000\\u0000";
+    for (at, unit) in [1, 7].into_iter().zip(units) {
+        for k in 0..4 {
+            s[at + k] = HEX[usize::from(unit >> (12 - 4 * k)) & 15];
+        }
+    }
+    let first = char::decode_utf16(units).next();
+    let want = first.map_or(char::REPLACEMENT_CHARACTER, |c| {
+        c.unwrap_or(char::REPLACEMENT_CHARACTER)
+    });
+    let used = if want.len_utf16() == 2 { 11 } else { 5 };
+    assert_eq!(read::escape(&s), (want, used));
+}
+
+/// The word-at-a-time scan finds what a byte loop finds.
+pub(crate) fn prop_plain(s: &[u8]) {
+    let special = |&b: &u8| b < 0x20 || b == b'"' || b == b'\\';
+    assert_eq!(
+        plain_words(s),
+        s.iter().position(special).unwrap_or(s.len())
+    );
+}
+
+/// A string literal ends just after its first quote not behind a backslash,
+/// and its inside holds no control byte.
+pub(crate) fn prop_string(s: &[u8]) {
+    if let Some((end, any)) = read::string(s, 0) {
+        assert!(s[0] == b'"' && s[end - 1] == b'"' && end >= 2);
+        let mut escaped = false;
+        for &b in &s[1..end - 1] {
+            assert!(b >= 0x20 && (escaped || b != b'"'));
+            escaped = b == b'\\' && !escaped;
+        }
+        assert!(!escaped);
+        assert_eq!(any, s[..end].contains(&b'\\'));
+    }
+}
+
+/// A number is never empty, never runs past the input and ends in a digit.
+pub(crate) fn prop_number(s: &[u8]) {
+    if let Some(end) = read::number(s, 0) {
+        assert!((1..=s.len()).contains(&end));
+        assert!(s[end - 1].is_ascii_digit());
+    }
+}
+
+/// Base64 digits give the bytes back.
+pub(crate) fn prop_base64(group: &[u8]) {
+    let value = |d: u8| match d {
+        b'A'..=b'Z' => d - b'A',
+        b'a'..=b'z' => d - b'a' + 26,
+        b'0'..=b'9' => d - b'0' + 52,
+        b'+' => 62,
+        b'/' => 63,
+        _ => 0,
+    };
+    let digits = base64(group);
+    let bits = digits
+        .iter()
+        .fold(0u32, |n, &d| n << 6 | u32::from(value(d)));
+    let bytes = bits.to_be_bytes();
+    for (n, b) in group.iter().enumerate() {
+        assert_eq!(bytes[n + 1], *b);
+    }
+    let pad = digits.iter().rev().take_while(|d| **d == b'=').count();
+    assert_eq!(pad, 3 - group.len());
+}
+
+#[cfg(test)]
+mod harness {
+    use super::*;
+    use crate::{Decode, Encode, Raw, Schema, With, Writer, decode, encode};
+    use std::borrow::Cow;
+
+    /// One of everything the derives support.
+    #[derive(Clone, Debug, PartialEq, Encode, Decode, bolero::TypeGenerator)]
+    #[json(tag = "kind", name = "all")]
+    struct All {
+        first: Option<u64>,
+        #[json(name = "se\"cond")]
+        second: Option<String>,
+        third: String,
+        flag: bool,
+        list: Vec<Tagged>,
+        last: Option<Word>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Encode, Decode, bolero::TypeGenerator)]
+    #[json(tag = "type")]
+    enum Tagged {
+        Unit,
+        OneField {
+            a: Option<bool>,
+        },
+        #[json(name = "x.y")]
+        Named {
+            r#type2: u64,
+            b: Vec<String>,
+        },
+    }
+
+    #[derive(Clone, Debug, PartialEq, Encode, Decode, Schema, bolero::TypeGenerator)]
+    enum Word {
+        First,
+        SecondOne,
+    }
+
+    /// Everything reads back as it was written, through the generated code
+    /// and as unchecked text.
+    #[test]
+    fn round_trip() {
+        bolero::check!().with_type::<All>().for_each(|v| {
+            let text = encode(v);
+            assert_eq!(decode::<All>(&text).as_ref(), Ok(v), "{text}");
+            assert_eq!(decode::<Raw<'_>>(&text).map(Raw::text), Ok(&*text));
+        });
+    }
+
+    /// Any text, any type: no panic; what one type accepts is JSON; and what
+    /// was read, written and read again is the same.
+    #[test]
+    fn total() {
+        const T: [&str; 32] = [
+            "{",
+            "}",
+            "[",
+            "]",
+            ",",
+            ":",
+            "\"type\"",
+            "\"kind\"",
+            "\"third\"",
+            "\"x.y\"",
+            "\"unit\"",
+            "\"flag\"",
+            "\"list\"",
+            "\"\\n\"",
+            "1",
+            "-0.5e+3",
+            "true",
+            "null",
+            " ",
+            "\"",
+            "\\",
+            "01",
+            "\"first\"",
+            "\"b\"",
+            "\"type2\"",
+            "\"one_field\"",
+            "\"a\"",
+            "{\"type\":\"unit\"}",
+            "\"\\u0074ype\"",
+            "false",
+            "\u{e9}",
+            "\"last\"",
+        ];
+        bolero::check!()
+            .with_type::<(bool, Vec<u8>)>()
+            .for_each(|(tokens, b)| {
+                let doc: String = if *tokens {
+                    b.iter().map(|b| T[usize::from(b & 31)]).collect()
+                } else {
+                    String::from_utf8_lossy(b).into_owned()
+                };
+                let raw = decode::<Raw<'_>>(&doc);
+                assert!(raw.is_err_and(|e| e.at <= doc.len()) || raw.is_ok());
+                if let Ok(v) = decode::<Tagged>(&doc) {
+                    assert!(raw.is_ok());
+                    assert_eq!(decode::<Tagged>(&encode(&v)), Ok(v));
+                }
+                if let Ok(v) = decode::<Vec<Option<Cow<'_, str>>>>(&doc) {
+                    assert!(raw.is_ok());
+                    assert_eq!(decode(&encode(&v)), Ok(v));
+                }
+            });
+    }
+
+    #[test]
+    fn scanners() {
+        bolero::check!()
+            .with_type::<(Vec<u8>, [u16; 2], [u8; 3])>()
+            .for_each(|(s, units, b)| {
+                prop_escape(s);
+                prop_escape_utf16(*units);
+                prop_plain(s);
+                prop_string(&[b"\"", s.as_slice()].concat());
+                prop_number(s);
+                (1..=3).for_each(|n| prop_base64(&b[..n]));
+            });
+    }
+
+    #[test]
+    fn strict() {
+        for good in [
+            "0",
+            "-0",
+            "1.5e-7",
+            "\"\\ud83d\\ude00\"",
+            " [ ] ",
+            "{\"a\":[1,{}]}",
+            "[1 , 2]",
+        ] {
+            assert!(decode::<Raw<'_>>(good).is_ok(), "{good}");
+        }
+        for bad in [
+            "",
+            "01",
+            "1.",
+            "+1",
+            ".5",
+            "1e",
+            "tru",
+            "[1,]",
+            "{,}",
+            "{\"a\"}",
+            "{a:1}",
+            "[1 2]",
+            "\"\n\"",
+            "\"\\x\"",
+            "\"\\u12g4\"",
+            "1 2",
+            "{\"a\":1",
+            "nan",
+            "\u{a0}1",
+        ] {
+            assert!(decode::<Raw<'_>>(bad).is_err(), "{bad}");
+        }
+        let nest = |n: usize| ["[".repeat(n), "]".repeat(n)].concat();
+        assert!(decode::<Raw<'_>>(&nest(read::MAX_DEPTH + 1)).is_ok());
+        assert!(decode::<Raw<'_>>(&nest(read::MAX_DEPTH + 2)).is_err());
+        assert!(decode::<Raw<'_>>(&"[".repeat(1 << 20)).is_err());
+        assert!(decode::<Vec<u64>>("[1,2,]").is_err());
+        assert!(decode::<Vec<u64>>("[,1]").is_err());
+    }
+
+    #[test]
+    fn leniency_where_asked() {
+        #[derive(Debug, PartialEq, Decode)]
+        struct Lenient<'a> {
+            #[json(default)]
+            n: u64,
+            #[json(default)]
+            text: Cow<'a, str>,
+            must: bool,
+        }
+        let read = |s| decode::<Lenient<'_>>(s);
+        let got = read(r#"{"n":null,"x":[{}],"\u006dust":true,"text":"a\/\ud800"}"#);
+        assert_eq!(
+            got,
+            Ok(Lenient {
+                n: 0,
+                text: "a/\u{fffd}".into(),
+                must: true
+            })
+        );
+        let e = read(r#"{"n":1}"#).expect_err("incomplete");
+        assert_eq!(e.to_string(), "missing `must` at byte 7");
+        assert_eq!(
+            read(r#"{"n":-1}"#).map_err(|e| e.what),
+            Err("expected a whole number")
+        );
+        assert_eq!(
+            decode::<Word>("\"x\"").map_err(|e| e.what),
+            Err("expected one of: first, second_one")
+        );
+        // The tag may come last.
+        let got = decode::<Tagged>(r#"{"type2":7,"b":[],"type":"x.y"}"#);
+        assert_eq!(
+            got,
+            Ok(Tagged::Named {
+                type2: 7,
+                b: vec![]
+            })
+        );
+    }
+
+    #[test]
+    fn schemas() {
+        /// Not part of it.
+        #[derive(Decode, Schema)]
+        #[expect(dead_code, reason = "only its schema matters")]
+        struct Input {
+            /// What to "run",
+            /// exactly.
+            command: String,
+            n: Option<u32x>,
+            words: Vec<Word>,
+        }
+        #[expect(non_camel_case_types, reason = "an alias in a field")]
+        type u32x = u64;
+        let want = r#"{"type":"object","properties":{"command":{"description":"What to \"run\", exactly.","type":"string"},"n":{"type":"integer","minimum":0},"words":{"type":"array","items":{"type":"string","enum":["first","second_one"]}}},"required":["command","words"],"additionalProperties":false}"#;
+        assert_eq!(Input::SCHEMA, want);
+        assert!(decode::<Raw<'_>>(Input::SCHEMA).is_ok());
+    }
+
+    #[test]
+    fn writers() {
+        #[derive(Encode)]
+        struct S<T> {
+            list: T,
+            pic: With<fn(&mut Writer)>,
+        }
+        let list = With(|w: &mut Writer| {
+            w.lit("[");
+            for n in 0..3u64 {
+                n.encode(w);
+            }
+            w.lit("]");
+        });
+        let pic = With((|w| w.base64("data:,", b"hi\xff!")) as fn(&mut Writer));
+        assert_eq!(
+            encode(&S { list, pic }),
+            r#"{"list":[0,1,2],"pic":"data:,aGn/IQ=="}"#
+        );
+        assert_eq!(
+            encode("\u{1}\u{1f}\"\\\n\r\t\u{7f}\u{e9}"),
+            "\"\\u0001\\u001f\\\"\\\\\\n\\r\\t\u{7f}\u{e9}\""
+        );
+        assert_eq!(encode(&[u64::MAX, 10][..]), "[18446744073709551615,10]");
+    }
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    fn any_slice<const N: usize>(buf: &[u8; N]) -> &[u8] {
+        let n: usize = kani::any_where(|&n| n <= N);
+        &buf[..n]
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn escape_stays_inside() {
+        prop_escape(any_slice(&kani::any::<[u8; 12]>()));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn escape_is_utf16() {
+        prop_escape_utf16(kani::any());
+    }
+
+    #[kani::proof]
+    #[kani::unwind(18)]
+    fn plain_is_the_byte_loop() {
+        prop_plain(any_slice(&kani::any::<[u8; 17]>()));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn strings_end_where_they_should() {
+        prop_string(any_slice(&kani::any::<[u8; 10]>()));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn numbers_stay_inside() {
+        prop_number(any_slice(&kani::any::<[u8; 8]>()));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn base64_is_invertible() {
+        let b: [u8; 3] = kani::any();
+        let n: usize = kani::any_where(|n| (1..=3).contains(n));
+        prop_base64(&b[..n]);
+    }
+}

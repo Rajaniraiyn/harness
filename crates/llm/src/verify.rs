@@ -1,0 +1,805 @@
+//! Properties of the protocols and the decoder. The bolero harnesses only
+//! choose inputs.
+
+use bolero::TypeGenerator;
+use json::{Decode, Raw, Writer};
+use std::collections::BTreeSet;
+
+use crate::message::{Block, Image, Message, Part, Reply, Stop, Tool, ToolResult, Usage};
+use crate::provider::{Error, Prompt, Provider};
+use crate::stream::Delta;
+
+/// What decoding a body gives, however it is cut: the reply, what was shown,
+/// and the first error.
+#[derive(Debug, PartialEq)]
+struct Decoded {
+    reply: Reply,
+    text: String,
+    thinking: String,
+    calls: Vec<String>,
+    error: Option<Error>,
+    done: bool,
+}
+
+fn decode(p: &Provider, body: &[u8], cuts: &[u8]) -> Decoded {
+    let (mut text, mut thinking, mut calls) = (String::new(), String::new(), Vec::new());
+    let mut stream = p.stream();
+    let mut error = None;
+    let mut rest = body;
+    let mut cuts = cuts.iter();
+    while !rest.is_empty() && error.is_none() {
+        let n = cuts
+            .next()
+            .map_or(rest.len(), |&c| usize::from(c).min(rest.len()));
+        let (now, later) = rest.split_at(n);
+        rest = later;
+        error = stream
+            .push(now, &mut |d| match d {
+                Delta::Text(t) => text.push_str(t),
+                Delta::Thinking(t) => thinking.push_str(t),
+                Delta::Call { name } => calls.push(name.to_owned()),
+            })
+            .err();
+    }
+    let done = stream.is_done();
+    Decoded {
+        reply: stream.into_reply(),
+        text,
+        thinking,
+        calls,
+        error,
+        done,
+    }
+}
+
+fn providers() -> [Provider; 2] {
+    [Provider::anthropic("k"), Provider::openai("k")]
+}
+
+/// A block of a reply, as a server could send it.
+#[derive(Clone, Debug, TypeGenerator)]
+enum Piece {
+    Text(Vec<String>, u8),
+    Thinking(Vec<String>, String),
+    Call(String, String, bool),
+    BadCall(String),
+    Raw(bool),
+}
+
+/// A reply, or something the user or a tool says.
+type Step = (Option<Vec<Piece>>, u8, String);
+
+fn object(write: impl FnOnce(&mut Writer)) -> String {
+    let mut w = Writer::default();
+    w.lit("{");
+    write(&mut w);
+    w.lit("}");
+    w.finish()
+}
+
+fn field(w: &mut Writer, key: &str, value: &str) {
+    w.string(key);
+    w.lit(":");
+    w.string(value);
+}
+
+fn raw(w: &mut Writer, key: &str, json: &str) {
+    w.string(key);
+    w.lit(":");
+    w.lit(json);
+}
+
+impl Piece {
+    fn deltas(&self) -> String {
+        match self {
+            Self::Text(t, _) | Self::Thinking(t, _) => t.concat(),
+            _ => String::new(),
+        }
+    }
+
+    /// The block it becomes, `n`th in its reply.
+    fn block(&self, protocol: &str, n: usize) -> Block {
+        let claude = protocol == "anthropic";
+        let native = |json: String| if claude { String::new() } else { json };
+        match self {
+            Self::Text(_, phase) => Block::Text {
+                text: self.deltas(),
+                native: native(object(|w| {
+                    field(w, "id", &format!("msg_{n}"));
+                    if phase & 1 == 0 {
+                        field(w, "phase", "commentary");
+                    }
+                })),
+            },
+            Self::Thinking(_, sig) => Block::Thinking {
+                text: self.deltas(),
+                native: if claude {
+                    sig.clone()
+                } else {
+                    object(|w| {
+                        field(w, "type", "reasoning");
+                        field(w, "id", &format!("rs_{n}"));
+                        raw(w, "summary", "[]");
+                        field(w, "encrypted_content", sig);
+                    })
+                },
+            },
+            Self::Call(name, arg, _) => Block::ToolCall {
+                id: format!("id{n}"),
+                name: name.clone(),
+                input: object(|w| field(w, "arg", arg)),
+                native: native(format!("fc_{n}")),
+            },
+            Self::BadCall(input) => Block::ToolCall {
+                id: String::new(),
+                name: "x".into(),
+                input: input.clone(),
+                native: String::new(),
+            },
+            Self::Raw(fallback) => {
+                let kind = if *fallback {
+                    "fallback"
+                } else {
+                    "redacted_thinking"
+                };
+                Block::Raw {
+                    kind: kind.into(),
+                    json: format!("{{\"type\":\"{kind}\",\"data\":\"x{n}\"}}"),
+                }
+            }
+        }
+    }
+}
+
+const STOPS: [Stop; 6] = [
+    Stop::Tools,
+    Stop::End,
+    Stop::Length,
+    Stop::Unfinished,
+    Stop::Refused(String::new()),
+    Stop::Other(String::new()),
+];
+
+fn parts(how: u8, text: &str) -> Vec<Part> {
+    let image = Image::from_bytes(b"GIF89a".as_slice()).expect("a picture");
+    match how % 4 {
+        0 => vec![],
+        1 => vec![text.into()],
+        2 => vec![text.into(), image.into()],
+        _ => vec![Image::Url(text.into()).into(), text.into(), text.into()],
+    }
+}
+
+/// Any log an agent can build: replies of either protocol, each one that
+/// waits for tools followed by as many results.
+fn log(steps: &[Step]) -> Vec<Message> {
+    let mut log = Vec::new();
+    for (pieces, how, text) in steps {
+        let Some(pieces) = pieces else {
+            log.push(Message::User(parts(*how, text)));
+            continue;
+        };
+        let protocol = if how & 1 == 0 { "anthropic" } else { "openai" };
+        let blocks = pieces.iter().enumerate();
+        let reply = Reply {
+            protocol,
+            content: blocks.map(|(n, p)| p.block(protocol, n)).collect(),
+            stop: STOPS[usize::from(how >> 1) % STOPS.len()].clone(),
+            ..Reply::default()
+        };
+        let result = ToolResult {
+            content: parts(*how >> 4, text),
+            is_error: how & 128 != 0,
+        };
+        let results = vec![result; reply.calls().count()];
+        log.push(Message::Assistant(reply));
+        if !results.is_empty() {
+            log.push(Message::Tools(results));
+        }
+    }
+    log
+}
+
+/// The conversation as sent.
+fn wire(p: &Provider, log: &[Message]) -> Vec<String> {
+    #[derive(Decode)]
+    struct Body<'a> {
+        messages: Option<Vec<Raw<'a>>>,
+        input: Option<Vec<Raw<'a>>>,
+    }
+    let tool = Tool {
+        name: "t".into(),
+        description: "\"d\"".into(),
+        schema: "{\"type\":\"object\"}".into(),
+    };
+    let request = p.request(&Prompt {
+        system: "be\nkind",
+        tools: &[tool],
+        effort: Some("high"),
+        ..Prompt::new("claude-opus-5-6", log)
+    });
+    let body = request.body.expect("a POST");
+    let doc: Body<'_> = json::decode(&body).expect("the body is JSON");
+    let list = doc.messages.or(doc.input).expect("a conversation");
+    list.into_iter().map(|m| m.text().to_owned()).collect()
+}
+
+/// A longer conversation starts with exactly the messages of the shorter one.
+fn prop_append_only(steps: &[Step]) {
+    let log = log(steps);
+    for p in providers() {
+        let whole = wire(&p, &log);
+        for n in 0..log.len() {
+            let part = wire(&p, &log[..n]);
+            assert_eq!(part[..], whole[..part.len()], "{n} of {log:?}");
+        }
+    }
+}
+
+fn check_id(id: &str) {
+    assert!(!id.is_empty() && !id.contains(|c: char| !c.is_ascii_alphanumeric() && c != '_'));
+}
+
+fn is_object(json: &str) -> bool {
+    json::decode::<Raw<'_>>(json).is_ok_and(|v| v.text().starts_with('{'))
+}
+
+/// Servers take the conversation: each call has a fresh, well-formed id and
+/// an object for input, and is answered once, in order, right after its
+/// message; no text is blank; nothing of another protocol leaks.
+fn prop_well_formed_anthropic(steps: &[Step]) {
+    #[derive(Decode)]
+    struct Entry<'a> {
+        role: String,
+        content: Raw<'a>,
+    }
+    #[derive(Decode)]
+    #[json(tag = "type")]
+    enum Content {
+        Text { text: String },
+        Image,
+        Thinking { signature: String },
+        ToolUse { id: String, input: Raw2 },
+        ToolResult { tool_use_id: String },
+        Fallback,
+        RedactedThinking,
+    }
+    let mut open: Vec<String> = Vec::new();
+    for m in wire(&Provider::anthropic("k"), &log(steps)) {
+        let m: Entry<'_> = json::decode(&m).expect("an entry");
+        let user = m.role == "user";
+        if let Ok(text) = m.content.decode::<String>() {
+            assert!(user && open.is_empty() && !text.trim().is_empty());
+            continue;
+        }
+        let blocks: Vec<Content> = m.content.decode().expect("blocks");
+        let mut answered = open.clone().into_iter();
+        if !user {
+            assert!(open.is_empty(), "calls left without results");
+            assert!(!matches!(blocks.last(), Some(Content::Thinking { .. })));
+        }
+        open.clear();
+        for b in blocks {
+            match b {
+                Content::Text { text } => assert_ne!(text.trim(), ""),
+                Content::Image => assert!(user),
+                Content::Thinking { signature } => assert!(!user && !signature.is_empty()),
+                Content::ToolUse { id, input } => {
+                    assert!(!user && is_object(&input.0));
+                    check_id(&id);
+                    open.push(id);
+                }
+                Content::ToolResult { tool_use_id } => {
+                    assert!(user);
+                    assert_eq!(Some(tool_use_id), answered.next());
+                }
+                Content::Fallback | Content::RedactedThinking => assert!(!user),
+            }
+        }
+        assert!(
+            !user || answered.next().is_none(),
+            "calls left without results"
+        );
+        assert_eq!(open.iter().collect::<BTreeSet<_>>().len(), open.len());
+    }
+    assert_eq!(open, [""; 0]);
+}
+
+struct Raw2(String);
+
+impl<'a> Decode<'a> for Raw2 {
+    fn decode(r: &mut json::Reader<'a>) -> Result<Self, json::Error> {
+        r.skip().map(|s| Self(s.to_owned()))
+    }
+}
+
+/// See [`prop_well_formed_anthropic`].
+fn prop_well_formed_openai(steps: &[Step]) {
+    #[derive(Decode)]
+    #[json(tag = "type")]
+    enum Item {
+        Message { role: String, id: Option<String> },
+        Reasoning { id: String },
+        FunctionCall { call_id: String, arguments: String },
+        FunctionCallOutput { call_id: String },
+        Fallback,
+        RedactedThinking,
+    }
+    let mut open: Vec<String> = Vec::new();
+    let mut reasoning = false;
+    for m in wire(&Provider::openai("k"), &log(steps)) {
+        let was = std::mem::take(&mut reasoning);
+        match json::decode(&m).expect("an item") {
+            Item::Message { role, id } => {
+                // Results come right after the calls, before anyone speaks.
+                assert!(role == "assistant" || (open.is_empty() && !was && id.is_none()));
+            }
+            Item::Reasoning { id } => {
+                assert_ne!(id, "");
+                reasoning = true;
+            }
+            Item::FunctionCall { call_id, arguments } => {
+                assert!(is_object(&arguments));
+                check_id(&call_id);
+                assert!(!open.contains(&call_id));
+                open.push(call_id);
+            }
+            Item::FunctionCallOutput { call_id } => {
+                assert!(!was, "reasoning without what follows it");
+                assert_eq!(call_id, open.remove(0));
+            }
+            Item::Fallback | Item::RedactedThinking => {}
+        }
+    }
+    assert!(open.is_empty() && !reasoning);
+}
+
+/// Body bytes decode alike wherever they are cut, and never panic.
+fn prop_cuts(body: &[u8], cuts: &[u8]) {
+    let cuts: Vec<u8> = cuts.iter().map(|c| c % 24).collect();
+    for p in providers() {
+        assert_eq!(decode(&p, body, &cuts), decode(&p, body, &[]));
+    }
+}
+
+fn event(body: &mut String, fields: impl FnOnce(&mut Writer)) {
+    body.push_str("event: x\r\ndata: ");
+    body.push_str(&object(fields));
+    body.push_str("\r\n\r\n");
+}
+
+/// Claude's stream saying `pieces`.
+fn anthropic_body(pieces: &[Piece]) -> (String, Vec<Block>) {
+    let mut out = String::new();
+    event(&mut out, |w| {
+        field(w, "type", "message_start");
+        raw(
+            w,
+            "message",
+            r#"{"id":"m1","model":"c","usage":{"input_tokens":3,"cache_read_input_tokens":4,"output_tokens":1}}"#,
+        );
+    });
+    let mut blocks = Vec::new();
+    for (n, piece) in pieces.iter().enumerate() {
+        let index = n.to_string();
+        let block = piece.block("anthropic", n);
+        let mut deltas: Vec<(&str, &str, &str)> = Vec::new();
+        let start = match (piece, &block) {
+            (Piece::Text(t, _), _) => {
+                deltas.extend(t.iter().map(|t| ("text_delta", "text", &**t)));
+                r#"{"type":"text","text":""}"#.to_owned()
+            }
+            (Piece::Thinking(t, s), _) => {
+                deltas.extend(t.iter().map(|t| ("thinking_delta", "thinking", &**t)));
+                deltas.push(("signature_delta", "signature", s));
+                r#"{"type":"thinking","thinking":"","signature":""}"#.to_owned()
+            }
+            (
+                _,
+                Block::ToolCall {
+                    id, name, input, ..
+                },
+            ) => {
+                deltas.push(("input_json_delta", "partial_json", input));
+                object(|w| {
+                    field(w, "type", "tool_use");
+                    field(w, "id", id);
+                    field(w, "name", name);
+                    raw(w, "input", "{}");
+                })
+            }
+            (_, Block::Raw { json, .. }) => json.clone(),
+            other => unreachable!("{other:?}"),
+        };
+        event(&mut out, |w| {
+            field(w, "type", "content_block_start");
+            raw(w, "index", &index);
+            raw(w, "content_block", &start);
+        });
+        for (kind, key, value) in deltas {
+            let delta = object(|w| {
+                field(w, "type", kind);
+                field(w, key, value);
+            });
+            event(&mut out, |w| {
+                field(w, "type", "content_block_delta");
+                raw(w, "index", &index);
+                raw(w, "delta", &delta);
+            });
+        }
+        blocks.push(block);
+    }
+    event(&mut out, |w| {
+        field(w, "type", "message_delta");
+        raw(w, "delta", r#"{"stop_reason":"tool_use"}"#);
+        raw(w, "usage", r#"{"output_tokens":9}"#);
+    });
+    event(&mut out, |w| field(w, "type", "message_stop"));
+    (out, blocks)
+}
+
+/// The Responses API's stream saying `pieces`.
+fn openai_body(pieces: &[Piece]) -> (String, Vec<Block>) {
+    let mut out = String::new();
+    event(&mut out, |w| {
+        field(w, "type", "response.created");
+        raw(
+            w,
+            "response",
+            r#"{"id":"m1","model":"c","usage":null,"error":null}"#,
+        );
+    });
+    let mut blocks = Vec::new();
+    for (n, piece) in pieces.iter().enumerate() {
+        let index = n.to_string();
+        let block = piece.block("openai", n);
+        let (kind, texts) = match piece {
+            Piece::Text(t, _) => ("response.output_text.delta", t.clone()),
+            Piece::Thinking(t, _) => ("response.reasoning_summary_text.delta", t.clone()),
+            _ => ("response.function_call_arguments.delta", vec![]),
+        };
+        let item = |done: bool| match &block {
+            Block::Text { native, .. } => {
+                let known = native.trim_matches(['{', '}']);
+                format!("{{{known},\"type\":\"message\",\"role\":\"assistant\",\"content\":[]}}")
+            }
+            Block::Thinking { native, .. } if done => native.clone(),
+            Block::Thinking { .. } => r#"{"type":"reasoning","summary":[]}"#.to_owned(),
+            Block::Raw { json, .. } => json.clone(),
+            Block::ToolCall {
+                id,
+                name,
+                input,
+                native,
+            } => object(|w| {
+                field(w, "type", "function_call");
+                field(w, "id", native);
+                field(w, "call_id", id);
+                field(w, "name", name);
+                field(w, "arguments", if done { input } else { "" });
+            }),
+        };
+        event(&mut out, |w| {
+            field(w, "type", "response.output_item.added");
+            raw(w, "output_index", &index);
+            raw(w, "item", &item(false));
+        });
+        for t in &texts {
+            event(&mut out, |w| {
+                raw(w, "output_index", &index);
+                field(w, "delta", t);
+                // The tag may come last.
+                field(w, "type", kind);
+            });
+        }
+        event(&mut out, |w| {
+            field(w, "type", "response.output_item.done");
+            raw(w, "output_index", &index);
+            raw(w, "item", &item(true));
+        });
+        blocks.push(block);
+    }
+    event(&mut out, |w| {
+        field(w, "type", "response.completed");
+        raw(
+            w,
+            "response",
+            r#"{"id":"m1","usage":{"input_tokens":7,"output_tokens":9,"input_tokens_details":{"cached_tokens":4}}}"#,
+        );
+    });
+    (out, blocks)
+}
+
+/// Everything a server says ends up in the reply, exactly, and is shown.
+fn prop_lossless(pieces: &[Piece], cuts: &[u8]) {
+    for (p, (body, blocks)) in providers()
+        .iter()
+        .zip([anthropic_body(pieces), openai_body(pieces)])
+    {
+        let got = decode(p, body.as_bytes(), cuts);
+        assert_eq!(got.error, None, "{body}");
+        assert!(got.done);
+        assert_eq!(got.reply.content, blocks);
+        let called = blocks.iter().any(|b| matches!(b, Block::ToolCall { .. }));
+        let claude = p.name == "anthropic";
+        let stop = if called || claude {
+            Stop::Tools
+        } else {
+            Stop::End
+        };
+        assert_eq!(got.reply.stop, stop);
+        let usage = Usage {
+            input: 7,
+            cached: 4,
+            output: 9,
+        };
+        assert_eq!(got.reply.usage, usage);
+        assert_eq!((&*got.reply.id, &*got.reply.model), ("m1", "c"));
+        assert_eq!(got.text, got.reply.text());
+    }
+}
+
+mod harness {
+    use super::*;
+
+    #[test]
+    fn append_only() {
+        bolero::check!()
+            .with_type::<Vec<Step>>()
+            .for_each(|s| prop_append_only(&s[..s.len().min(8)]));
+    }
+
+    #[test]
+    fn well_formed() {
+        bolero::check!().with_type::<Vec<Step>>().for_each(|s| {
+            prop_well_formed_anthropic(s);
+            prop_well_formed_openai(s);
+        });
+    }
+
+    #[test]
+    fn cuts_bytes() {
+        bolero::check!()
+            .with_type::<(Vec<u8>, Vec<u8>)>()
+            .for_each(|(b, c)| prop_cuts(b, c));
+    }
+
+    #[test]
+    fn cuts_streams() {
+        bolero::check!()
+            .with_type::<(Vec<Piece>, Vec<u8>, u16)>()
+            .for_each(|(p, c, end)| {
+                for (body, _) in [anthropic_body(p), openai_body(p)] {
+                    prop_cuts(&body.as_bytes()[..body.len().min(usize::from(*end))], c);
+                }
+            });
+    }
+
+    #[test]
+    fn lossless() {
+        bolero::check!()
+            .with_type::<(Vec<Piece>, Vec<u8>)>()
+            .for_each(|(p, c)| prop_lossless(p, c));
+    }
+
+    #[test]
+    fn failures() {
+        let a = Provider::anthropic("k");
+        let got = decode(
+            &a,
+            b"data: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"busy\"}}\n\n",
+            &[],
+        );
+        assert_eq!(
+            got.error.map(|e| (e.message, e.transient)),
+            Some(("busy".into(), true))
+        );
+        let got = decode(&a, b"data: nope\n\n", &[]);
+        assert!(got.error.is_some_and(|e| !e.transient));
+        let got = decode(
+            &a,
+            b"data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"x\"}}\n\n",
+            &[],
+        );
+        assert!(got.error.is_some(), "a delta without a block");
+        assert!(
+            a.stream().end().is_err_and(|e| e.transient),
+            "cut before the end"
+        );
+        let e = Error::status(429, Some("7"), br#"{"error":{"message":"slow down"}}"#);
+        assert_eq!(e.to_string(), "HTTP 429: slow down");
+        assert!(e.transient && e.retry_after.is_some_and(|d| d.as_secs() == 7));
+        assert_eq!(
+            Error::status(502, None, b"<html>\n").to_string(),
+            "HTTP 502"
+        );
+        assert_eq!(
+            Error::status(404, None, b"no such model\n").to_string(),
+            "HTTP 404: no such model"
+        );
+        assert!(!Error::status(401, None, b"").transient);
+        let got = decode(
+            &a,
+            b"data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\",\"stop_details\":{\"category\":\"cyber\"}}}\n\n",
+            &[],
+        );
+        assert_eq!(got.reply.stop, Stop::Refused("cyber".into()));
+    }
+
+    /// Requests in full, once each: what a server sees.
+    #[test]
+    #[expect(clippy::too_many_lines, reason = "one conversation, twice in full")]
+    fn requests() {
+        let text = |s: &str| Block::Text {
+            text: s.into(),
+            native: String::new(),
+        };
+        let call = |id: &str, input: &str| Block::ToolCall {
+            id: id.into(),
+            name: "sh".into(),
+            input: input.into(),
+            native: String::new(),
+        };
+        let log = [
+            Message::user("hi"),
+            Message::Assistant(Reply {
+                protocol: "anthropic",
+                content: vec![
+                    Block::Thinking {
+                        text: String::new(),
+                        native: "sig".into(),
+                    },
+                    text("ok"),
+                    call("t1", "{\"c\":1}"),
+                    call("t2", "{\"c\":"),
+                ],
+                stop: Stop::Tools,
+                ..Reply::default()
+            }),
+            Message::Tools(vec![
+                ToolResult {
+                    content: vec![
+                        "1".into(),
+                        Image::from_bytes(b"GIF89a".as_slice()).expect("gif").into(),
+                    ],
+                    is_error: false,
+                },
+                ToolResult::error("bad"),
+            ]),
+            Message::Assistant(Reply {
+                protocol: "openai",
+                content: vec![
+                    Block::Thinking {
+                        text: "hm".into(),
+                        native: r#"{"type":"reasoning","id":"rs"}"#.into(),
+                    },
+                    Block::Text {
+                        text: "so".into(),
+                        native: r#"{"id":"msg","phase":"commentary"}"#.into(),
+                    },
+                    Block::ToolCall {
+                        id: "c1".into(),
+                        name: "sh".into(),
+                        input: String::new(),
+                        native: "fc".into(),
+                    },
+                ],
+                stop: Stop::Tools,
+                ..Reply::default()
+            }),
+            Message::Tools(vec![ToolResult::ok("2")]),
+        ];
+        let a = Provider::anthropic("k").request(&Prompt {
+            system: "S",
+            ..Prompt::new("claude-opus-5-6", &log)
+        });
+        assert_eq!(
+            a.headers,
+            [
+                ("content-type", "application/json".to_owned()),
+                ("anthropic-version", "2026-10-21".to_owned()),
+                (
+                    "anthropic-beta",
+                    "server-side-fallback-2026-07-01".to_owned()
+                ),
+                ("x-api-key", "k".to_owned()),
+            ]
+        );
+        assert_eq!(
+            a.body.as_deref(),
+            Some(concat!(
+                r#"{"model":"claude-opus-5-6","max_tokens":64000,"stream":true,"cache_control":{"type":"ephemeral"},"#,
+                r#""thinking":{"type":"adaptive","display":"summarized"},"fallbacks":"default","#,
+                r#""system":[{"type":"text","text":"S","cache_control":{"type":"ephemeral"}}],"#,
+                r#""messages":[{"role":"user","content":"hi"},{"role":"assistant","content":["#,
+                r#"{"type":"thinking","thinking":"","signature":"sig"},{"type":"text","text":"ok"},"#,
+                r#"{"type":"tool_use","id":"t1","name":"sh","input":{"c":1}},"#,
+                r#"{"type":"tool_use","id":"t2","name":"sh","input":{"INVALID_JSON":"{\"c\":"}}]},"#,
+                r#"{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":["#,
+                r#"{"type":"text","text":"1"},{"type":"image","source":{"type":"base64","media_type":"image/gif","data":"R0lGODlh"}}]},"#,
+                r#"{"type":"tool_result","tool_use_id":"t2","content":"bad","is_error":true}]},"#,
+                r#"{"role":"assistant","content":[{"type":"text","text":"so"},{"type":"tool_use","id":"call_3_1","name":"sh","input":{}}]},"#,
+                r#"{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_3_1","content":"2"}]}]}"#,
+            ))
+        );
+        let o = Provider::new(&crate::OpenAi, "localhost:1/v1/", "");
+        let r = o.request(&Prompt {
+            system: "S",
+            ..Prompt::new("gpt-6.3-astra", &log)
+        });
+        assert_eq!(r.url, "https://localhost:1/v1/responses");
+        assert_eq!(r.headers.len(), 1, "no key, no header");
+        assert_eq!(
+            r.body.as_deref(),
+            Some(concat!(
+                r#"{"model":"gpt-6.3-astra","stream":true,"store":false,"include":["reasoning.encrypted_content"],"#,
+                r#""reasoning":{"summary":"auto"},"instructions":"S","input":["#,
+                r#"{"type":"message","role":"user","content":"hi"},{"type":"message","role":"assistant","content":"ok"},"#,
+                r#"{"type":"function_call","call_id":"call_1_1","name":"sh","arguments":"{\"c\":1}"},"#,
+                r#"{"type":"function_call","call_id":"call_1_2","name":"sh","arguments":"{\"INVALID_JSON\":\"{\\\"c\\\":\"}"},"#,
+                r#"{"type":"function_call_output","call_id":"call_1_1","output":[{"type":"input_text","text":"1"},"#,
+                r#"{"type":"input_image","image_url":"data:image/gif;base64,R0lGODlh"}]},"#,
+                r#"{"type":"function_call_output","call_id":"call_1_2","output":"bad"},"#,
+                r#"{"type":"reasoning","id":"rs"},"#,
+                r#"{"type":"message","role":"assistant","id":"msg","status":"completed","phase":"commentary","content":[{"type":"output_text","text":"so","annotations":[]}]},"#,
+                r#"{"type":"function_call","id":"fc","call_id":"c1","name":"sh","arguments":"{}"},"#,
+                r#"{"type":"function_call_output","call_id":"c1","output":"2"}]}"#,
+            ))
+        );
+        // Behind a proxy, and for models that know nothing of it, no extras.
+        let proxy = Provider::new(&crate::Anthropic, "http://h", "k");
+        let r = proxy.request(&Prompt::new("claude-haiku-4-5", &log[..1]));
+        let body = r.body.expect("body");
+        for extra in ["fallbacks", "thinking", "eager"] {
+            assert!(!body.contains(extra), "{extra}");
+        }
+        assert!(
+            !format!("{r:?} {proxy:?}", r = proxy.models(None)).contains("\"k\""),
+            "no key in debug output"
+        );
+    }
+
+    #[test]
+    fn model_lists() {
+        let a = Provider::anthropic("k");
+        assert_eq!(
+            a.models(Some("m&x=1")).url,
+            "https://api.anthropic.com/v1/models?limit=1000&after_id=mx1"
+        );
+        let page = a
+            .model_page(br#"{"data":[{"id":"c","display_name":"C","max_tokens":128000,"capabilities":{}}],"has_more":true,"last_id":"c"}"#)
+            .expect("a page");
+        assert_eq!((page.models.len(), page.next.as_deref()), (1, Some("c")));
+        assert_eq!(page.models[0].max_output, Some(128_000));
+        let empty = a
+            .model_page(br#"{"data":[],"has_more":true,"last_id":"c"}"#)
+            .expect("a page");
+        assert_eq!(empty.next, None, "no endless paging");
+        assert!(a.model_page(b"<html>").is_err());
+        let o = Provider::openai("k")
+            .model_page(br#"{"object":"list","data":[{"id":"g"}]}"#)
+            .expect("a page");
+        assert_eq!(o.models[0].id, "g");
+    }
+
+    #[test]
+    fn openai_endings() {
+        let o = Provider::openai("k");
+        let end = |body: &str| decode(&o, format!("data: {body}\n\n").as_bytes(), &[]);
+        let got = end(
+            r#"{"type":"response.incomplete","response":{"incomplete_details":{"reason":"max_output_tokens"}}}"#,
+        );
+        assert_eq!((got.reply.stop, got.done), (Stop::Length, true));
+        let got = end(
+            r#"{"type":"response.failed","response":{"error":{"code":"rate_limit_exceeded","message":"slow"}}}"#,
+        );
+        assert_eq!(
+            got.error.map(|e| (e.message, e.transient)),
+            Some(("slow".into(), true))
+        );
+        let got = end(r#"{"type":"error","code":"invalid_prompt","message":"no","param":null}"#);
+        assert_eq!(got.error.map(|e| e.transient), Some(false));
+        let got = end(r#"{"type":"response.output_text.delta","output_index":4,"delta":"x"}"#);
+        assert!(got.error.is_some(), "a delta without its item");
+    }
+}
