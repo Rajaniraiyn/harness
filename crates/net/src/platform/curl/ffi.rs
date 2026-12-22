@@ -28,10 +28,6 @@ pub(super) type DataCb = unsafe extern "C" fn(*mut c_char, usize, usize, *mut c_
 /// `curl_prereq_callback` (curl ≥ 7.80).
 pub(super) type PrereqCb =
     unsafe extern "C" fn(*mut c_void, *mut c_char, *mut c_char, c_int, c_int) -> c_int;
-pub(super) type WsSend =
-    unsafe extern "C" fn(RawEasy, *const c_void, usize, *mut usize, i64, c_uint) -> CurlCode;
-pub(super) type WsRecv =
-    unsafe extern "C" fn(RawEasy, *mut c_void, usize, *mut usize, *mut *const WsFrame) -> CurlCode;
 
 /// `CURLOPTTYPE_LONG` option: the variadic argument is a `long`.
 #[derive(Clone, Copy)]
@@ -71,7 +67,6 @@ pub(super) const CURLOPT_SSL_VERIFYHOST: LongOpt = LongOpt(81);
 pub(super) const CURLOPT_HTTP_VERSION: LongOpt = LongOpt(84);
 pub(super) const CURLOPT_BUFFERSIZE: LongOpt = LongOpt(98);
 pub(super) const CURLOPT_NOSIGNAL: LongOpt = LongOpt(99);
-pub(super) const CURLOPT_CONNECT_ONLY: LongOpt = LongOpt(141);
 pub(super) const CURLOPT_CONNECTTIMEOUT_MS: LongOpt = LongOpt(156);
 pub(super) const CURLOPT_TCP_KEEPALIVE: LongOpt = LongOpt(213);
 pub(super) const CURLOPT_TCP_KEEPIDLE: LongOpt = LongOpt(214);
@@ -91,6 +86,7 @@ pub(super) const CURLINFO_OS_ERRNO: c_int = 0x20_0000 + 25;
 /// Connections opened for the transfer (0 = it reused a pooled one).
 const CURLINFO_NUM_CONNECTS: c_int = 0x20_0000 + 26;
 const CURLINFO_HTTP_VERSION: c_int = 0x20_0000 + 46;
+#[cfg(feature = "ws")]
 const CURLINFO_ACTIVESOCKET: c_int = 0x50_0000 + 44;
 /// Start → just before the request is sent (connect + TLS + proxy done).
 const CURLINFO_PRETRANSFER_TIME_T: c_int = 0x60_0000 + 53;
@@ -106,8 +102,6 @@ pub(super) const CURLMSG_DONE: c_int = 1;
 pub(super) const CURLSHOPT_SHARE: c_int = 1;
 pub(super) const CURL_LOCK_DATA_COOKIE: c_int = 2;
 pub(super) const CURL_LOCK_DATA_SSL_SESSION: c_int = 4;
-pub(super) const CURL_WAIT_POLLIN: c_short = 1;
-pub(super) const CURL_WAIT_POLLOUT: c_short = 4;
 
 pub(super) const CURLE_OK: CurlCode = 0;
 const CURLE_UNSUPPORTED_PROTOCOL: CurlCode = 1;
@@ -120,28 +114,9 @@ const CURLE_OPERATION_TIMEDOUT: CurlCode = 28;
 const CURLE_SSL_CONNECT_ERROR: CurlCode = 35;
 pub(super) const CURLE_ABORTED_BY_CALLBACK: CurlCode = 42;
 const CURLE_TOO_MANY_REDIRECTS: CurlCode = 47;
-pub(super) const CURLE_GOT_NOTHING: CurlCode = 52;
 const CURLE_SEND_ERROR: CurlCode = 55;
 const CURLE_RECV_ERROR: CurlCode = 56;
 const CURLE_PEER_FAILED_VERIFICATION: CurlCode = 60;
-pub(super) const CURLE_AGAIN: CurlCode = 81;
-
-pub(super) const CURLWS_TEXT: c_uint = 1 << 0;
-pub(super) const CURLWS_BINARY: c_uint = 1 << 1;
-pub(super) const CURLWS_CONT: c_uint = 1 << 2;
-pub(super) const CURLWS_CLOSE: c_uint = 1 << 3;
-pub(super) const CURLWS_PING: c_uint = 1 << 4;
-pub(super) const CURLWS_PONG: c_uint = 1 << 6;
-
-/// `struct curl_ws_frame`.
-#[repr(C)]
-pub(super) struct WsFrame {
-    pub(super) age: c_int,
-    pub(super) flags: c_int,
-    pub(super) offset: i64,
-    pub(super) bytesleft: i64,
-    pub(super) len: usize,
-}
 
 #[repr(C)]
 pub(super) union CurlMsgData {
@@ -164,6 +139,47 @@ pub(super) struct WaitFd {
     pub(super) fd: Socket,
     pub(super) events: c_short,
     pub(super) revents: c_short,
+}
+
+/// The declarations only `WebSockets` use.
+#[cfg(feature = "ws")]
+pub(super) mod ws {
+    use std::ffi::{c_int, c_short, c_uint, c_void};
+
+    use super::{CurlCode, LongOpt, RawEasy};
+
+    pub(in crate::platform::curl) const CURLOPT_CONNECT_ONLY: LongOpt = LongOpt(141);
+    pub(in crate::platform::curl) const CURL_WAIT_POLLIN: c_short = 1;
+    pub(in crate::platform::curl) const CURL_WAIT_POLLOUT: c_short = 4;
+    pub(in crate::platform::curl) const CURLE_GOT_NOTHING: CurlCode = 52;
+    pub(in crate::platform::curl) const CURLE_AGAIN: CurlCode = 81;
+
+    pub(in crate::platform::curl) type WsSend =
+        unsafe extern "C" fn(RawEasy, *const c_void, usize, *mut usize, i64, c_uint) -> CurlCode;
+    pub(in crate::platform::curl) type WsRecv = unsafe extern "C" fn(
+        RawEasy,
+        *mut c_void,
+        usize,
+        *mut usize,
+        *mut *const WsFrame,
+    ) -> CurlCode;
+
+    pub(in crate::platform::curl) const CURLWS_TEXT: c_uint = 1 << 0;
+    pub(in crate::platform::curl) const CURLWS_BINARY: c_uint = 1 << 1;
+    pub(in crate::platform::curl) const CURLWS_CONT: c_uint = 1 << 2;
+    pub(in crate::platform::curl) const CURLWS_CLOSE: c_uint = 1 << 3;
+    pub(in crate::platform::curl) const CURLWS_PING: c_uint = 1 << 4;
+    pub(in crate::platform::curl) const CURLWS_PONG: c_uint = 1 << 6;
+
+    /// `struct curl_ws_frame`.
+    #[repr(C)]
+    pub(in crate::platform::curl) struct WsFrame {
+        pub(in crate::platform::curl) age: c_int,
+        pub(in crate::platform::curl) flags: c_int,
+        pub(in crate::platform::curl) offset: i64,
+        pub(in crate::platform::curl) bytesleft: i64,
+        pub(in crate::platform::curl) len: usize,
+    }
 }
 
 /// `curl_version_info_data` through its last age-0 field (`protocols`).
@@ -208,8 +224,10 @@ pub(super) struct Api {
     pub(super) share_cleanup: unsafe extern "C" fn(RawShare) -> c_int,
     pub(super) share_setopt: unsafe extern "C" fn(RawShare, c_int, ...) -> c_int,
     /// `None` without WebSocket support (< 7.86, or `ws` not built in).
-    pub(super) ws_send: Option<WsSend>,
-    pub(super) ws_recv: Option<WsRecv>,
+    #[cfg(feature = "ws")]
+    pub(super) ws_send: Option<ws::WsSend>,
+    #[cfg(feature = "ws")]
+    pub(super) ws_recv: Option<ws::WsRecv>,
     lib: libloading::Library,
 }
 
@@ -286,14 +304,17 @@ fn qualify(lib: libloading::Library) -> Result<Api, String> {
     }
     let multi_poll = sym!(?lib, c"curl_multi_poll").ok_or("no curl_multi_poll")?;
     let multi_wakeup = sym!(?lib, c"curl_multi_wakeup").ok_or("no curl_multi_wakeup")?;
-    // 7.86 – 8.10 builds without WebSockets still export stubs.
-    // SAFETY: `protocols` is a null-terminated list of static strings.
-    let ws =
-        info.version_num >= since::WEBSOCKET && unsafe { lists_protocol(info.protocols, b"ws") };
-    let (ws_send, ws_recv) = if ws {
-        (sym!(?lib, c"curl_ws_send"), sym!(?lib, c"curl_ws_recv"))
-    } else {
-        (None, None)
+    #[cfg(feature = "ws")]
+    let (ws_send, ws_recv) = {
+        // 7.86 – 8.10 builds without WebSockets still export stubs.
+        // SAFETY: `protocols` is a null-terminated list of static strings.
+        let ws = info.version_num >= since::WEBSOCKET
+            && unsafe { lists_protocol(info.protocols, b"ws") };
+        if ws {
+            (sym!(?lib, c"curl_ws_send"), sym!(?lib, c"curl_ws_recv"))
+        } else {
+            (None, None)
+        }
     };
     Ok(Api {
         version_num: info.version_num,
@@ -318,7 +339,9 @@ fn qualify(lib: libloading::Library) -> Result<Api, String> {
         share_init: sym!(lib, c"curl_share_init"),
         share_cleanup: sym!(lib, c"curl_share_cleanup"),
         share_setopt: sym!(lib, c"curl_share_setopt"),
+        #[cfg(feature = "ws")]
         ws_send,
+        #[cfg(feature = "ws")]
         ws_recv,
         lib,
     })
@@ -346,6 +369,7 @@ fn init(api: Api) -> Result<Api, NetError> {
 ///
 /// # Safety
 /// `list` is null or a null-terminated array of NUL-terminated strings.
+#[cfg(feature = "ws")]
 unsafe fn lists_protocol(mut list: *const *const c_char, protocol: &[u8]) -> bool {
     if list.is_null() {
         return false;
@@ -559,6 +583,7 @@ impl Easy {
         v
     }
 
+    #[cfg(feature = "ws")]
     pub(super) fn active_socket(&self) -> Option<Socket> {
         let mut s: Socket = -1;
         // SAFETY: CURLINFO_ACTIVESOCKET writes one `curl_socket_t` (int on Linux).

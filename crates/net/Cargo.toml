@@ -13,6 +13,11 @@ workspace = true
 [package.metadata.kani]
 flags = "--output-format=terse"
 
+[features]
+default = ["ws"]
+# WebSockets (about 25 KB on Linux). The crate's tests need it.
+ws = []
+
 [dependencies]
 bytes = { workspace = true }
 # `Stream` only (no executor, no combinators): the interop trait for bodies and frames.

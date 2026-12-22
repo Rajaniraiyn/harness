@@ -478,6 +478,27 @@ pub(crate) fn prop_header_map_oracle(ops: &[(u8, u8, u8)]) {
     }
 }
 
+/// `Table` behaves as a `BTreeMap` under any operation sequence.
+#[cfg(not(kani))]
+pub(crate) fn prop_table_oracle(ops: &[(u8, u8)]) {
+    let mut ours = util::Table::default();
+    let mut theirs = std::collections::BTreeMap::new();
+    for (i, &(op, id)) in ops.iter().enumerate() {
+        let id = usize::from(id % 16);
+        match op % 3 {
+            0 => {
+                ours.insert(id, i);
+                theirs.insert(id, i);
+            }
+            1 => assert_eq!(ours.remove(id), theirs.remove(&id), "remove"),
+            _ => assert_eq!(ours.get_mut(id), theirs.get_mut(&id), "get"),
+        }
+        assert_eq!(ours.is_empty(), theirs.is_empty(), "empty");
+        assert!(ours.values_mut().eq(theirs.values_mut()), "in id order");
+    }
+    assert!(ours.into_iter().eq(theirs.into_values()), "all of them");
+}
+
 /// 20: a header line adds at most one field, the head never exceeds
 /// [`MAX_HEAD_FIELDS`], and nothing panics.
 pub(crate) fn prop_header_lines(lines: &[Vec<u8>]) {
@@ -655,6 +676,13 @@ mod harnesses {
         bolero::check!()
             .with_type::<Vec<(u8, u8, u8)>>()
             .for_each(|ops| prop_header_map_oracle(ops));
+    }
+
+    #[test]
+    fn table_oracle() {
+        bolero::check!()
+            .with_type::<Vec<(u8, u8)>>()
+            .for_each(|ops| prop_table_oracle(ops));
     }
 
     #[test]

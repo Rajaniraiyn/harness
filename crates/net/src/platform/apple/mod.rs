@@ -16,6 +16,7 @@
 mod bridge;
 mod delegate;
 mod map;
+#[cfg(feature = "ws")]
 mod ws;
 
 use std::sync::{Arc, Mutex, OnceLock};
@@ -34,12 +35,16 @@ use objc2_foundation::{
 use self::bridge::{nsdata_from_bytes, nsstring, nsurl};
 use self::delegate::{Hop, PendingHttp, SessionDelegate, TaskControl, sensitive_names};
 use self::map::ServiceType;
+#[cfg(feature = "ws")]
 use self::ws::WebSocket;
 use crate::error::NetError;
 use crate::exchange::{BodyControl, ChunkSender};
 use crate::options::{ClientOptions, HttpVersionPref};
 use crate::policy::ProxyOptions;
-use crate::transport::{BoxFuture, Prepared, Transport, WsTransport};
+#[cfg(feature = "ws")]
+use crate::transport::{BoxFuture, WsTransport};
+use crate::transport::{Prepared, Transport};
+#[cfg(feature = "ws")]
 use crate::util::oneshot;
 
 /// "No limit" for an unset timeout: replaces `NSURLSession`'s 60 s idle and
@@ -147,6 +152,7 @@ impl Session {
 
     /// Sync half of [`Transport::connect_ws`]: the resumed task and its
     /// handshake result.
+    #[cfg(feature = "ws")]
     fn start_ws(&self, req: &Prepared) -> Result<(WebSocket, oneshot::Receiver<()>), NetError> {
         let inner = self.inner()?;
         autoreleasepool(|_| {
@@ -211,6 +217,7 @@ impl Transport for Session {
 
     /// Resolves on `didOpenWithProtocol:`; dropping the future drops the
     /// socket, whose `Drop` cancels the handshake.
+    #[cfg(feature = "ws")]
     fn connect_ws(
         &self,
         req: Prepared,

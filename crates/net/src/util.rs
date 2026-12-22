@@ -1,5 +1,5 @@
 //! Small shared helpers: the lock policy, number and header-line parsing,
-//! `Debug` redaction, a fire-once completion slot and waiter lists. All
+//! `Debug` redaction, a fire-once completion slot and an id table. All
 //! pure (no OS calls).
 
 use std::fmt;
@@ -160,6 +160,7 @@ impl fmt::Debug for RedactedUrl<'_> {
 /// [`rt::sync::oneshot`] carrying `Result<T, NetError>`: the first
 /// completion wins, and a sender dropped without completing resolves the
 /// receiver with [`NetError::Cancelled`].
+#[cfg(feature = "ws")]
 pub(crate) mod oneshot {
     use std::future::Future;
     use std::pin::Pin;
@@ -201,120 +202,63 @@ pub(crate) mod oneshot {
     }
 }
 
-/// Tasks parked on one side of a socket. A future that may be dropped
-/// while parked joins with its own [`Slot`] ([`Self::join`] /
-/// [`Self::leave`]): one entry per slot, so two futures of one task each
-/// own an entry and dropping one never unregisters the other.
-#[derive(Default)]
+/// Values by id, kept sorted. Ids come from a counter, so an insert is a
+/// push at the end; lookups are a binary search and iteration is dense.
+/// Used where a map holds what one client has in flight.
 #[cfg_attr(
-    all(target_vendor = "apple", not(test)),
-    expect(dead_code, reason = "Apple parses heads and waits natively")
+    all(windows, not(test)),
+    expect(dead_code, reason = "WinHTTP carries the transfer in its context")
 )]
-pub(crate) struct Waiters {
-    list: Vec<std::task::Waker>,
-    /// Bumped by every [`Self::take`]: a slot joined in an earlier epoch
-    /// was taken (and woken) with it and owns no entry any more.
-    epoch: u64,
-}
+pub(crate) struct Table<T>(Vec<(usize, T)>);
 
-/// A future's entry in a [`Waiters`] list.
-#[derive(Debug, Default)]
-#[cfg_attr(
-    all(target_vendor = "apple", not(test)),
-    expect(dead_code, reason = "Apple parses heads and waits natively")
-)]
-pub(crate) struct Slot(Option<(std::task::Waker, u64)>);
-
-#[cfg_attr(
-    target_vendor = "apple",
-    expect(dead_code, reason = "Apple parses heads and waits natively")
-)]
-impl Slot {
-    /// Joined some list (its entry may have been taken since).
-    pub(crate) fn joined(&self) -> bool {
-        self.0.is_some()
-    }
-}
-
-impl fmt::Debug for Waiters {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Waiters")
-            .field("len", &self.list.len())
-            .finish_non_exhaustive()
+impl<T> Default for Table<T> {
+    fn default() -> Self {
+        Self(Vec::new())
     }
 }
 
 #[cfg_attr(
-    all(target_vendor = "apple", not(test)),
-    expect(dead_code, reason = "Apple parses heads and waits natively")
+    all(any(windows, target_vendor = "apple"), not(test)),
+    expect(dead_code, reason = "each backend uses its own part")
 )]
-impl Waiters {
-    /// Park the future that owns `slot`: a re-poll keeps its one entry, a
-    /// new waker replaces it.
-    pub(crate) fn join(&mut self, cx: &std::task::Context<'_>, slot: &mut Slot) {
-        let w = cx.waker();
-        if let Some((mine, epoch)) = &slot.0
-            && *epoch == self.epoch
-        {
-            if mine.will_wake(w) {
-                return;
-            }
-            let old = mine.clone();
-            self.remove_one(&old);
-        }
-        self.list.push(w.clone());
-        slot.0 = Some((w.clone(), self.epoch));
+impl<T> Table<T> {
+    fn find(&self, id: usize) -> Result<usize, usize> {
+        self.0.binary_search_by_key(&id, |e| e.0)
     }
 
-    /// The future that owns `slot` is gone: drop its entry, if it has one.
-    pub(crate) fn leave(&mut self, slot: &mut Slot) {
-        if let Some((mine, epoch)) = slot.0.take()
-            && epoch == self.epoch
-        {
-            self.remove_one(&mine);
+    /// Add `value`; it replaces the one stored under `id`, if any.
+    pub(crate) fn insert(&mut self, id: usize, value: T) {
+        match self.find(id) {
+            Ok(i) => self.0[i].1 = value,
+            Err(i) => self.0.insert(i, (id, value)),
         }
     }
 
-    fn remove_one(&mut self, w: &std::task::Waker) {
-        if let Some(i) = self.list.iter().position(|r| r.will_wake(w)) {
-            self.list.swap_remove(i);
-        }
+    pub(crate) fn get_mut(&mut self, id: usize) -> Option<&mut T> {
+        let i = self.find(id).ok()?;
+        Some(&mut self.0[i].1)
     }
 
-    /// Nobody parked.
+    pub(crate) fn remove(&mut self, id: usize) -> Option<T> {
+        let i = self.find(id).ok()?;
+        Some(self.0.remove(i).1)
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
-        self.list.is_empty()
+        self.0.is_empty()
     }
 
-    /// Parked futures (tests).
-    #[cfg(test)]
-    pub(crate) fn len(&self) -> usize {
-        self.list.len()
-    }
-
-    /// Move the waiters out (wake them after the state lock is released).
-    pub(crate) fn take(&mut self) -> Woken {
-        self.epoch = self.epoch.wrapping_add(1);
-        Woken(std::mem::take(&mut self.list))
+    pub(crate) fn values_mut(&mut self) -> impl Iterator<Item = &mut T> {
+        self.0.iter_mut().map(|e| &mut e.1)
     }
 }
 
-/// Waiters taken from a list, to wake outside its lock.
-#[must_use = "wake them"]
-#[cfg_attr(
-    all(target_vendor = "apple", not(test)),
-    expect(dead_code, reason = "Apple parses heads and waits natively")
-)]
-pub(crate) struct Woken(Vec<std::task::Waker>);
+impl<T> IntoIterator for Table<T> {
+    type Item = T;
+    type IntoIter = std::iter::Map<std::vec::IntoIter<(usize, T)>, fn((usize, T)) -> T>;
 
-#[cfg_attr(
-    all(target_vendor = "apple", not(test)),
-    expect(dead_code, reason = "Apple parses heads and waits natively")
-)]
-impl Woken {
-    /// Wake every one.
-    pub(crate) fn wake(self) {
-        self.0.into_iter().for_each(std::task::Waker::wake);
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.into_iter().map(|e| e.1)
     }
 }
 
@@ -422,42 +366,6 @@ mod tests {
     fn task() -> (Arc<Count>, Waker) {
         let count = Arc::new(Count(AtomicUsize::new(0)));
         (Arc::clone(&count), Waker::from(count))
-    }
-
-    #[test]
-    fn sibling_slots_keep_their_own_entry() {
-        let (count, waker) = task();
-        let cx = Context::from_waker(&waker);
-        let mut w = Waiters::default();
-        let (mut a, mut b) = (Slot::default(), Slot::default());
-        w.join(&cx, &mut a);
-        w.join(&cx, &mut b);
-        w.join(&cx, &mut b);
-        assert_eq!(w.len(), 2, "a re-poll keeps one entry");
-        w.leave(&mut a);
-        assert_eq!(w.len(), 1);
-        w.take().wake();
-        assert_eq!(count.0.load(Ordering::SeqCst), 1, "the survivor is woken");
-        let mut c = Slot::default();
-        w.join(&cx, &mut c);
-        w.leave(&mut b);
-        assert_eq!(w.len(), 1, "c's entry survives b's late leave");
-        w.leave(&mut c);
-        assert!(w.is_empty());
-    }
-
-    #[test]
-    fn a_new_waker_replaces_the_entry() {
-        let (old, old_waker) = task();
-        let (new, new_waker) = task();
-        let mut w = Waiters::default();
-        let mut slot = Slot::default();
-        w.join(&Context::from_waker(&old_waker), &mut slot);
-        w.join(&Context::from_waker(&new_waker), &mut slot);
-        assert_eq!(w.len(), 1);
-        w.take().wake();
-        assert_eq!(old.0.load(Ordering::SeqCst), 0);
-        assert_eq!(new.0.load(Ordering::SeqCst), 1);
     }
 
     #[test]

@@ -9,6 +9,7 @@
 mod ffi;
 mod logic;
 mod transfer;
+#[cfg(feature = "ws")]
 mod ws;
 
 use std::ptr;
@@ -23,7 +24,9 @@ use crate::exchange::ChunkSender;
 use crate::options::windows::Autologon;
 use crate::options::{ClientOptions, HttpVersionPref};
 use crate::policy::{self, ProxyOptions};
-use crate::transport::{BoxFuture, Prepared, Transport, WsTransport};
+#[cfg(feature = "ws")]
+use crate::transport::{BoxFuture, WsTransport};
+use crate::transport::{Prepared, Transport};
 
 /// Advance [`crate::network`] when the default network may have changed:
 /// joining or leaving a network (Wi-Fi, dock, VPN, tether) adds or removes a
@@ -118,6 +121,7 @@ impl Transport for WinHttp {
         transfer::start(self.session()?, &self.options, req, tx)
     }
 
+    #[cfg(feature = "ws")]
     fn connect_ws(
         &self,
         req: Prepared,
@@ -464,5 +468,6 @@ impl Strip {
 const _: () = {
     const fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<WinHttp>();
+    #[cfg(feature = "ws")]
     assert_send_sync::<ws::WinHttpWebSocket>();
 };

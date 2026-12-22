@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use net::transport::{BoxFuture, ChunkSender, Head, Prepared, Transport, WsTransport};
+use net::transport::{ChunkSender, Head, Prepared, Transport};
 use net::{HeaderMap, NetError, StatusCode};
 use os::{Size, TermEvent};
 use rt::sim::Sim;
@@ -26,13 +26,6 @@ impl Transport for Server {
     fn start(&self, req: Prepared, tx: ChunkSender) -> Result<(), NetError> {
         self.started.lock().unwrap().push_back((req, tx));
         Ok(())
-    }
-
-    fn connect_ws(
-        &self,
-        _req: Prepared,
-    ) -> BoxFuture<'static, Result<Box<dyn WsTransport>, NetError>> {
-        Box::pin(async { Err(NetError::Unsupported("test websockets")) })
     }
 }
 

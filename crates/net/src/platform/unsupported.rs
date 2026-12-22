@@ -1,7 +1,7 @@
 //! The transport of targets without a backend (Android for now).
 
 use crate::NetError;
-use crate::transport::{BoxFuture, ChunkSender, Prepared, Transport, WsTransport};
+use crate::transport::{ChunkSender, Prepared, Transport};
 
 /// Every request fails with [`NetError::Unsupported`].
 #[derive(Debug)]
@@ -16,16 +16,5 @@ impl Transport for Unsupported {
         Err(NetError::Unsupported(
             "no OS network backend on this target (use ClientOptions::transport)",
         ))
-    }
-
-    fn connect_ws(
-        &self,
-        _req: Prepared,
-    ) -> BoxFuture<'static, Result<Box<dyn WsTransport>, NetError>> {
-        Box::pin(async {
-            Err(NetError::Unsupported(
-                "no OS network backend on this target (use ClientOptions::transport)",
-            ))
-        })
     }
 }

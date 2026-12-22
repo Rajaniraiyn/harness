@@ -43,7 +43,13 @@ mod sse;
 pub mod transport;
 mod url;
 mod util;
+#[cfg(feature = "ws")]
+mod waiters;
+#[cfg(feature = "ws")]
 mod ws;
+
+#[cfg(all(any(test, kani), not(feature = "ws")))]
+compile_error!("net's tests and proofs need its default features");
 
 #[cfg(any(test, kani))]
 mod verify;
@@ -64,6 +70,7 @@ pub use request::Request;
 pub use response::Response;
 pub use sse::{DEFAULT_MAX_EVENT_BYTES, SseDecoder, SseEvent, SseStream, parse_sse_bytes};
 pub use url::Url;
+#[cfg(feature = "ws")]
 pub use ws::{WsConnection, WsMessage};
 
 /// Apple-only API: the `NSURLSession` options with no portable counterpart.
@@ -205,6 +212,7 @@ impl Client {
     ///
     /// # Errors
     /// Invalid URL, handshake failure, timeout, or no `WebSocket` support.
+    #[cfg(feature = "ws")]
     pub async fn connect_ws(&self, req: Request) -> Result<WsConnection, NetError> {
         let prepared = self.prepare(req, Kind::WebSocket)?;
         let total = prepared.timeouts.total;
@@ -280,6 +288,7 @@ const _: () = {
     send_sync::<Client>();
     send_sync::<Response>();
     send_sync::<BodyStream>();
+    #[cfg(feature = "ws")]
     send_sync::<WsConnection>();
     send_sync::<NetError>();
 };

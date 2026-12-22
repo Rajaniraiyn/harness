@@ -67,16 +67,19 @@ use crate::http::{HeaderMap, Method};
 use crate::url::Url;
 use bytes::Bytes;
 
+#[cfg(feature = "ws")]
+use crate::WsMessage;
 pub use crate::exchange::{
     BodyControl, COALESCE_MAX, Chunk, ChunkSender, Connection, HIGH_WATER, Head, HeadInfo,
     LOW_WATER, Pushed,
 };
 pub use crate::policy::{DEFAULT_CONNECT, EffectiveTimeouts, expected_len};
 pub use crate::util::MAX_HEAD_FIELDS;
+#[cfg(feature = "ws")]
 pub use crate::ws::{parse_close, validate_received};
 #[cfg(doc)]
 use crate::{BodyStream, NetError};
-use crate::{NetError as Error, Redirects, WsMessage};
+use crate::{NetError as Error, Redirects};
 
 /// A boxed, sendable future (the same shape as `os::BoxFuture`).
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -124,8 +127,15 @@ pub trait Transport: Send + Sync + 'static {
     /// failed to start); no `tx` call follows.
     fn start(&self, req: Prepared, tx: ChunkSender) -> Result<(), Error>;
 
-    /// Open a `WebSocket`; resolves after the upgrade.
-    fn connect_ws(&self, req: Prepared) -> BoxFuture<'static, Result<Box<dyn WsTransport>, Error>>;
+    /// Open a `WebSocket`; resolves after the upgrade. Default:
+    /// [`NetError::Unsupported`].
+    #[cfg(feature = "ws")]
+    fn connect_ws(&self, req: Prepared) -> BoxFuture<'static, Result<Box<dyn WsTransport>, Error>> {
+        drop(req);
+        Box::pin(std::future::ready(Err(Error::Unsupported(
+            "WebSockets on this transport",
+        ))))
+    }
 
     /// `true` when the stack keeps no shared Alt-Svc store of its own: the
     /// core then learns HTTP/3 support from responses and sets
@@ -140,6 +150,7 @@ pub trait Transport: Send + Sync + 'static {
 }
 
 /// One open `WebSocket`. Dropping it closes the socket.
+#[cfg(feature = "ws")]
 pub trait WsTransport: Send + Sync + fmt::Debug {
     /// Send a data or ping / pong frame (never `Close`: the core routes it
     /// to [`Self::close`]); resolves once the stack took it.

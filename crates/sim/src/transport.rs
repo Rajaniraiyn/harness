@@ -19,9 +19,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use net::transport::{
-    BodyControl, BoxFuture, ChunkSender, Head, Prepared, Pushed, Transport, WsTransport,
-};
+use net::transport::{BodyControl, ChunkSender, Head, Prepared, Pushed, Transport};
 use net::{HeaderMap, HeaderValue, NetError, StatusCode, TimeoutPhase};
 
 use crate::json::{self, Value};
@@ -479,13 +477,6 @@ impl Transport for SimTransport {
         drop(rt::spawn(async move { server.serve(plan, body).await }));
         self.log.notify.bump();
         Ok(())
-    }
-
-    fn connect_ws(
-        &self,
-        _req: Prepared,
-    ) -> BoxFuture<'static, Result<Box<dyn WsTransport>, NetError>> {
-        Box::pin(async { Err(NetError::Unsupported("sim: no WebSocket server")) })
     }
 }
 

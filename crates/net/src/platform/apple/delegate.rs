@@ -6,7 +6,6 @@
 //! completion handlers Foundation hands us are always called.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -23,16 +22,19 @@ use objc2_foundation::{
     NSURLAuthenticationChallenge, NSURLCredential, NSURLRequest, NSURLResponse, NSURLSession,
     NSURLSessionAuthChallengeDisposition, NSURLSessionDataDelegate, NSURLSessionDataTask,
     NSURLSessionDelegate, NSURLSessionResponseDisposition, NSURLSessionTask,
-    NSURLSessionTaskDelegate, NSURLSessionTaskMetrics, NSURLSessionWebSocketDelegate,
-    NSURLSessionWebSocketTask, ns_string,
+    NSURLSessionTaskDelegate, NSURLSessionTaskMetrics, ns_string,
 };
+#[cfg(feature = "ws")]
+use objc2_foundation::{NSURLSessionWebSocketDelegate, NSURLSessionWebSocketTask};
 
 use super::bridge::{self, byte_range, bytes_from_nsdata, nn_ref, nsstring, utf8};
 use super::map::{self, Domain};
 use crate::error::NetError;
 use crate::exchange::{BodyControl, COALESCE_MAX, ChunkSender, Head, HeadInfo, Pushed};
 use crate::policy::{self, Redirect, Redirects};
-use crate::util::{self, oneshot};
+#[cfg(feature = "ws")]
+use crate::util::oneshot;
+use crate::util::{self, Table};
 
 /// One HTTP exchange the delegate is serving.
 pub(super) struct PendingHttp {
@@ -81,27 +83,31 @@ pub(super) fn sensitive_names(headers: &HeaderMap) -> Vec<HeaderName> {
 /// The delegate's state.
 pub(super) struct Ivars {
     /// HTTP exchanges by `taskIdentifier`.
-    pending: Mutex<HashMap<usize, Arc<PendingHttp>>>,
+    pending: Mutex<Table<Arc<PendingHttp>>>,
     /// WebSocket tasks awaiting `didOpenWithProtocol:` (or failure).
-    opening: Mutex<HashMap<usize, oneshot::Sender<()>>>,
+    #[cfg(feature = "ws")]
+    opening: Mutex<Table<oneshot::Sender<()>>>,
     /// Trust any server certificate.
     accept_invalid_certs: bool,
 }
 
 impl Ivars {
     /// The HTTP exchange table.
-    pub(super) fn pending(&self) -> MutexGuard<'_, HashMap<usize, Arc<PendingHttp>>> {
+    pub(super) fn pending(&self) -> MutexGuard<'_, Table<Arc<PendingHttp>>> {
         util::lock(&self.pending)
     }
 
     /// The WebSocket handshake table.
-    pub(super) fn opening(&self) -> MutexGuard<'_, HashMap<usize, oneshot::Sender<()>>> {
+    #[cfg(feature = "ws")]
+    pub(super) fn opening(&self) -> MutexGuard<'_, Table<oneshot::Sender<()>>> {
         util::lock(&self.opening)
     }
 
     /// The exchange `task` serves.
     fn get(&self, task: &NSURLSessionTask) -> Option<Arc<PendingHttp>> {
-        self.pending().get(&task.taskIdentifier()).cloned()
+        self.pending()
+            .get_mut(task.taskIdentifier())
+            .map(|p| Arc::clone(p))
     }
 }
 
@@ -231,6 +237,7 @@ define_class!(
     }
 
     // SAFETY: the signature matches `URLSession:webSocketTask:didOpenWithProtocol:`.
+    #[cfg(feature = "ws")]
     unsafe impl NSURLSessionWebSocketDelegate for SessionDelegate {
         /// The upgrade succeeded.
         #[unsafe(method(URLSession:webSocketTask:didOpenWithProtocol:))]
@@ -242,7 +249,7 @@ define_class!(
         ) {
             autoreleasepool(|_| {
                 crate::rtx::os_callback(|| {
-                    let opening = self.ivars().opening().remove(&task.taskIdentifier());
+                    let opening = self.ivars().opening().remove(task.taskIdentifier());
                     if let Some(opened) = opening {
                         opened.complete(Ok(()));
                     }
@@ -308,8 +315,9 @@ impl SessionDelegate {
     /// A delegate with empty tables.
     pub(super) fn new(accept_invalid_certs: bool) -> Retained<Self> {
         let this = Self::alloc().set_ivars(Ivars {
-            pending: Mutex::new(HashMap::new()),
-            opening: Mutex::new(HashMap::new()),
+            pending: Mutex::new(Table::default()),
+            #[cfg(feature = "ws")]
+            opening: Mutex::new(Table::default()),
             accept_invalid_certs,
         });
         // SAFETY: `NSObject`'s designated initialiser on a fresh allocation.
@@ -351,7 +359,7 @@ impl SessionDelegate {
         pool: AutoreleasePool<'_>,
     ) {
         let id = task.taskIdentifier();
-        let pending = self.ivars().pending().remove(&id);
+        let pending = self.ivars().pending().remove(id);
         if let Some(pending) = pending {
             match error {
                 Some(err) => pending.tx.fail(ns_error(err, pool)),
@@ -361,8 +369,8 @@ impl SessionDelegate {
         }
         // A WebSocket ending before it opened: a rejected upgrade, a
         // transport failure or a cancel.
-        let opening = self.ivars().opening().remove(&id);
-        if let Some(opened) = opening {
+        #[cfg(feature = "ws")]
+        if let Some(opened) = self.ivars().opening().remove(id) {
             opened.complete(Err(error.map_or_else(
                 || NetError::Protocol("websocket closed before the handshake".into()),
                 |e| ns_error(e, pool),

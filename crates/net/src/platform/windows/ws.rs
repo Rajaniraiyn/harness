@@ -39,7 +39,8 @@ use crate::error::{NetError, TimeoutPhase};
 use crate::options::ClientOptions;
 use crate::rtx;
 use crate::transport::{BoxFuture, Prepared, WsTransport};
-use crate::util::{Slot, Waiters, oneshot};
+use crate::util::oneshot;
+use crate::waiters::{Slot, Waiters};
 use crate::ws::{CLOSE_TIMEOUT, CLOSE_TOO_BIG, MAX_CLOSE_REASON, WsMessage, closed};
 
 /// Notifications the upgrade request and the socket handle.
