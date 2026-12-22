@@ -126,7 +126,11 @@ mod tests {
     /// and as unchecked text.
     #[test]
     fn round_trip() {
-        bolero::check!().with_type::<All>().for_each(|v| {
+        let check = bolero::check!();
+        // Its lists of lists can take Miri many minutes otherwise.
+        #[cfg(miri)]
+        let check = check.with_max_len(1024);
+        check.with_type::<All>().for_each(|v| {
             let text = encode(v);
             assert_eq!(decode::<All>(&text).as_ref(), Ok(v), "{text}");
             assert_eq!(decode::<Raw<'_>>(&text).map(Raw::text), Ok(&*text));

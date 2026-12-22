@@ -968,6 +968,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "the default runtime outlives the test")]
     fn file_store_round_trips() {
         let dir = std::env::temp_dir().join(format!("net-altsvc-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);

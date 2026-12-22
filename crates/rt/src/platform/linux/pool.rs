@@ -184,7 +184,8 @@ mod tests {
     fn no_lost_wakeup_under_churn() {
         let p = pool(4, Duration::from_millis(1));
         let done = Arc::new(AtomicUsize::new(0));
-        for round in 0..200u32 {
+        let rounds = if cfg!(miri) { 20 } else { 200 };
+        for round in 0..rounds {
             let hs: Vec<_> = (0..8)
                 .map(|_| {
                     let d = Arc::clone(&done);
@@ -194,11 +195,11 @@ mod tests {
                 })
                 .collect();
             hs.into_iter().for_each(crate::run);
-            if round.is_multiple_of(50) {
+            if round % (rounds / 4) == 0 {
                 thread::sleep(Duration::from_millis(3)); // let workers time out
             }
         }
-        assert_eq!(done.load(Ordering::SeqCst), 1600, "every task ran");
+        assert_eq!(done.load(Ordering::SeqCst), 8 * rounds, "every task ran");
     }
 
     #[test]
@@ -220,6 +221,7 @@ mod tests {
     /// A `Background` worker waking work onto a `Default` pool does not pass
     /// its class to the worker that starts for it.
     #[test]
+    #[cfg_attr(miri, ignore = "thread classes")]
     fn workers_do_not_inherit_a_lowered_creator() {
         // (nice, policy): `/proc/thread-self/stat` fields 19 and 41.
         let class = || {

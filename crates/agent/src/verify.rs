@@ -296,7 +296,11 @@ fn prop_turns((claude, answers, luck, patience): &Input) {
 
 #[test]
 fn turns() {
-    bolero::check!().with_type::<Input>().for_each(prop_turns);
+    let check = bolero::check!();
+    // One conversation of a megabyte can take Miri many minutes.
+    #[cfg(miri)]
+    let check = check.with_max_len(1024);
+    check.with_type::<Input>().for_each(prop_turns);
 }
 
 #[test]

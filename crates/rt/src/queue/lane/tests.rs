@@ -85,7 +85,9 @@ where
 /// arrive, and all consumers retire once idle with balanced counts.
 fn churn<S: Submit>(lane: &Arc<S>) {
     let done = Arc::new(AtomicUsize::new(0));
-    for round in 0..200u32 {
+    // Miri runs it under many schedules instead (`mise run miri`).
+    let rounds = if cfg!(miri) { 20 } else { 200 };
+    for round in 0..rounds {
         let hs: Vec<_> = (0..8)
             .map(|_| {
                 let d = Arc::clone(&done);
@@ -97,11 +99,11 @@ fn churn<S: Submit>(lane: &Arc<S>) {
         for h in hs {
             crate::run(h);
         }
-        if round.is_multiple_of(50) {
+        if round % (rounds / 4) == 0 {
             thread::sleep(Duration::from_millis(3)); // let consumers retire
         }
     }
-    assert_eq!(done.load(Ordering::SeqCst), 1600, "every task ran");
+    assert_eq!(done.load(Ordering::SeqCst), 8 * rounds, "every task ran");
     let start = std::time::Instant::now();
     while lane.state().lock().crew.live() > 0 {
         assert!(

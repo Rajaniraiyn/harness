@@ -6,7 +6,6 @@ use std::sync::{Arc, Mutex};
 use std::task::{Poll, Waker};
 
 #[test]
-#[cfg_attr(miri, ignore = "OS thread pool")]
 fn current_falls_back_to_single_default() {
     let a = with_current(Handle::clone);
     let b = with_current(Handle::clone);
@@ -15,7 +14,6 @@ fn current_falls_back_to_single_default() {
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "OS thread pool")]
 fn enter_is_panic_safe() {
     let rt = Builder::new().build();
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -28,7 +26,6 @@ fn enter_is_panic_safe() {
 /// Wakes deferred by `batch_wakes` all run: across a batch overflow and
 /// alternating runtimes (each switch flushes).
 #[test]
-#[cfg_attr(miri, ignore = "OS thread pool")]
 fn batch_wakes_queues_every_wake() {
     const TASKS: usize = 3 * WAKE_BATCH + 5;
     let rts = [Runtime::new(), Runtime::new()];
@@ -64,7 +61,6 @@ fn batch_wakes_queues_every_wake() {
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "OS thread pool")]
 fn spawn_after_shutdown_is_cancelled() {
     let rt = Runtime::new();
     let h = rt.handle().clone();
@@ -75,7 +71,6 @@ fn spawn_after_shutdown_is_cancelled() {
 /// `block_on` of another runtime inside a task: what its future spawns runs
 /// on that runtime's workers, not in the interrupted turn's slot.
 #[test]
-#[cfg_attr(miri, ignore = "OS thread pool")]
 fn nested_block_on_keeps_tasks_on_their_runtime() {
     let (a, b) = (Arc::new(Runtime::new()), Arc::new(Runtime::new()));
     let (tx, rx) = std::sync::mpsc::channel();
@@ -97,7 +92,6 @@ fn nested_block_on_keeps_tasks_on_their_runtime() {
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "OS thread pool")]
 fn nested_spawn_stays_on_runtime() {
     let rt = Builder::new().build();
     let inner = Arc::clone(&rt.handle().inner);

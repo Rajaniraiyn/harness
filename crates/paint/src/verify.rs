@@ -72,7 +72,7 @@ pub(crate) fn prop_window(wtop: usize, cur: usize, total: usize, b: usize) {
 mod tests {
     use std::ops::Range;
 
-    use screen::Screen;
+    use screen::{LogicalLine, Screen};
 
     use super::{ROW, prop_ascii_layout, prop_budget, prop_window};
     use crate::layout::{Pos, layout};
@@ -822,6 +822,22 @@ mod tests {
         }
     }
 
+    /// What happened, as a failure shows it.
+    #[expect(dead_code, reason = "read through Debug")]
+    #[derive(Debug)]
+    enum Event {
+        Step {
+            op: (u8, u8, u8),
+            stale: bool,
+            size: (u16, u16),
+        },
+        Bytes {
+            out: String,
+            cursor: (usize, usize),
+            painter: (usize, usize),
+        },
+    }
+
     /// The test's view of the transcript: everything above the region.
     struct World {
         screen: Screen,
@@ -832,7 +848,8 @@ mod tests {
         /// only tagged transcript lines are compared from then on.
         stale: bool,
         /// Recent steps and their bytes, for failure messages.
-        log: Vec<String>,
+        /// For a failure's message.
+        log: Vec<Event>,
         /// The terminal truncates on resize: line texts no longer compare.
         lossy: bool,
         printed: usize,
@@ -912,13 +929,11 @@ mod tests {
         }
 
         fn feed(&mut self, out: &[u8]) {
-            self.log.push(format!(
-                "  bytes {:?} -> cursor {:?} abs {} painter {:?}",
-                String::from_utf8_lossy(out),
-                self.screen.cursor(),
-                self.screen.cursor_abs_row(),
-                self.p.cursor()
-            ));
+            self.log.push(Event::Bytes {
+                out: String::from_utf8_lossy(out).into_owned(),
+                cursor: (self.screen.cursor_abs_row(), self.screen.cursor().col),
+                painter: self.p.cursor(),
+            });
             assert!(
                 !out.iter()
                     .any(|&b| b < 0x20 && ![0x07, 0x0a, 0x0d, 0x1b].contains(&b)),
@@ -929,11 +944,9 @@ mod tests {
             self.screen.check();
         }
 
-        fn region_top(&self) -> usize {
-            let lines = self.screen.lines();
-            let k = self.expected.len();
+        fn region_top(&self, lines: &[LogicalLine]) -> usize {
             lines
-                .get(k)
+                .get(self.expected.len())
                 .map_or(self.screen.cursor_abs_row(), |l| l.first_row)
         }
 
@@ -964,9 +977,9 @@ mod tests {
                     assert_eq!(
                         got,
                         want,
-                        "transcript once, in order: {}\n{}\n{:#?}",
+                        "transcript once, in order: {}\n{:#?}\n{:#?}",
                         ctx(),
-                        self.log[self.log.len().saturating_sub(12)..].join("\n"),
+                        &self.log[self.log.len().saturating_sub(12)..],
                         self.screen.transcript()
                     );
                 }
@@ -989,7 +1002,7 @@ mod tests {
             let (prow, pcol) = self.p.cursor();
             assert_eq!(cur.col, pcol, "cursor column: {}", ctx());
             if !self.stale {
-                let top = self.region_top();
+                let top = self.region_top(&lines);
                 assert_eq!(
                     self.screen.cursor_abs_row(),
                     top + prow,
@@ -1049,7 +1062,9 @@ mod tests {
             self.w = w;
             self.h = h;
             self.screen.resize(usize::from(w), usize::from(h));
-            if self.p.has_region() && self.region_top() < self.screen.scrollback().len() {
+            if self.p.has_region()
+                && self.region_top(&self.screen.lines()) < self.screen.scrollback().len()
+            {
                 self.stale = true;
             }
             let restarts = self.p.restarts();
@@ -1084,13 +1099,11 @@ mod tests {
         }
 
         fn step(&mut self, op: u8, a: u8, b: u8) {
-            self.log.push(format!(
-                "step {} {a} {b} stale={} size {}x{}",
-                op % 16,
-                self.stale,
-                self.w,
-                self.h
-            ));
+            self.log.push(Event::Step {
+                op: (op % 16, a, b),
+                stale: self.stale,
+                size: (self.w, self.h),
+            });
             match op % 16 {
                 0..=4 => {
                     self.ed.insert(PIECES[usize::from(a) % PIECES.len()]);
@@ -1180,7 +1193,8 @@ mod tests {
             seed ^= seed << 17;
             seed as u8
         };
-        let sessions = if cfg!(miri) { 5 } else { 300 };
+        // `sessions` draws more for Miri.
+        let sessions = if cfg!(miri) { 2 } else { 300 };
         let mut strict = 0;
         for _ in 0..sessions {
             let (w, h, reflow, m) = (rand(), rand(), rand() % 4 != 0, rand());

@@ -146,23 +146,15 @@ pub(crate) fn apply(_prev: Option<Qos>, qos: Qos) -> io::Result<()> {
     ))?)
 }
 
-/// Start a worker thread at `qos`, deaf to signals sent to the process
-/// (`kill`, Ctrl+Z, a resize): those are for the main thread, which owns the
-/// terminal. Threads it starts itself (libcurl's resolvers) inherit that.
-/// Faults and `abort` still raise theirs here (glibc's `abort` would skip a
-/// handler for a blocked SIGABRT).
-///
-/// # Errors
-/// The OS refused to start a thread.
-pub fn spawn(
-    name: &str,
-    stack: usize,
-    qos: Qos,
-    run: impl FnOnce() + Send + 'static,
-) -> io::Result<JoinHandle<()>> {
+/// Block every signal but the faults on this thread; returns the mask before.
+/// (Miri has no signals.)
+fn block_signals() -> libc::sigset_t {
     // SAFETY: an all-zero sigset is a valid value to initialise.
     let mut all: libc::sigset_t = unsafe { std::mem::zeroed() };
     let mut before = all;
+    if cfg!(miri) {
+        return before;
+    }
     // SAFETY: valid out-pointer.
     unsafe { libc::sigfillset(&raw mut all) };
     for own in [
@@ -177,10 +169,36 @@ pub fn spawn(
         // SAFETY: valid set pointer.
         unsafe { libc::sigdelset(&raw mut all, own) };
     }
-    // Blocked here first: a new thread inherits the mask, so it never has an
-    // instant without it. What arrives meanwhile is delivered right after.
     // SAFETY: valid set pointers.
     unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, &raw const all, &raw mut before) };
+    before
+}
+
+/// Back to the mask [`block_signals`] returned.
+fn unblock_signals(before: &libc::sigset_t) {
+    if !cfg!(miri) {
+        // SAFETY: valid set pointer.
+        unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, before, std::ptr::null_mut()) };
+    }
+}
+
+/// Start a worker thread at `qos`, deaf to signals sent to the process
+/// (`kill`, Ctrl+Z, a resize): those are for the main thread, which owns the
+/// terminal. Threads it starts itself (libcurl's resolvers) inherit that.
+/// Faults and `abort` still raise theirs here (glibc's `abort` would skip a
+/// handler for a blocked SIGABRT).
+///
+/// # Errors
+/// The OS refused to start a thread.
+pub fn spawn(
+    name: &str,
+    stack: usize,
+    qos: Qos,
+    run: impl FnOnce() + Send + 'static,
+) -> io::Result<JoinHandle<()>> {
+    // Blocked here first: a new thread inherits the mask, so it never has an
+    // instant without it. What arrives meanwhile is delivered right after.
+    let before = block_signals();
     let started = std::thread::Builder::new()
         .name(name.into())
         .stack_size(stack)
@@ -189,8 +207,7 @@ pub fn spawn(
             let _ = crate::set_current(qos);
             run();
         });
-    // SAFETY: valid set pointer, filled in above.
-    unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &raw const before, std::ptr::null_mut()) };
+    unblock_signals(&before);
     started
 }
 

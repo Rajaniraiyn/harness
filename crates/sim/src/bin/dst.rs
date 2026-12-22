@@ -197,7 +197,7 @@ fn runs(name: &str, a: &Args) -> Tally {
                     let r = if a.determinism {
                         runner::run_checked(name, seed)
                     } else {
-                        runner::run(name, seed, false)
+                        runner::run(name, seed)
                     }
                     .unwrap_or_else(|| unreachable!("checked"));
                     let mut t = tally.lock().unwrap_or_else(PoisonError::into_inner);

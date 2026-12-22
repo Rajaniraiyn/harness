@@ -147,7 +147,8 @@ mod tests {
 
     #[test]
     fn bytes_limited_single_chunk_is_not_copied() {
-        let big: &'static [u8] = vec![7u8; 64 * 1024].leak();
+        static BIG: [u8; 64 * 1024] = [7; _];
+        let big = BIG.as_slice();
         let b = rtx::run(response(&[big]).bytes()).unwrap();
         assert_eq!(b.as_ptr(), big.as_ptr(), "returned as is");
         let b = rtx::run(response(&[b"ab", big, b"cd"]).bytes()).unwrap();

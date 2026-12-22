@@ -1046,6 +1046,7 @@ pub(crate) mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "timing")]
     fn completed_body_outlives_deadline() {
         let (tx, mut rx) = BodyStream::channel(&Method::GET);
         rx.set_deadline(rtx::now() + std::time::Duration::from_millis(5));
@@ -1075,7 +1076,7 @@ pub(crate) mod tests {
             move || {
                 let mut sent = 0usize;
                 let mut n = 0u8;
-                while sent < 200_000 {
+                while sent < if cfg!(miri) { 5_000 } else { 200_000 } {
                     {
                         let mut g = crate::util::lock(&gate.0);
                         while *g {

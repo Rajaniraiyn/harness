@@ -49,10 +49,10 @@ pub(crate) fn prop_mask_sound_ascii(query: &[u8], path: &[u8]) {
 
 /// Mask prefilter soundness: when the masks say no, there is no match.
 pub(crate) fn prop_mask_sound(query: &[u8], path: &[u8]) {
-    prop_mask_sound_ascii(query, path);
     if score::mask(query) & !score::mask(path) == 0 {
         return;
     }
+    prop_mask_sound_ascii(query, path);
     if let (Ok(q), Ok(p)) = (core::str::from_utf8(query), core::str::from_utf8(path)) {
         assert!(
             !naive_subsequence(q, p),
@@ -799,13 +799,15 @@ mod tests {
     fn v4_expansion_is_bounded() {
         // Each entry keeps the previous path and adds one byte: quadratic
         // output from linear input, refused past the bound.
-        let n = 5000u32;
+        let n = 100u32;
         let mut d = b"DIRC".to_vec();
         d.extend(4u32.to_be_bytes());
         d.extend(n.to_be_bytes());
-        for _ in 0..n {
-            d.extend([0u8; 62]);
-            d.extend([0, b'a', 0]);
+        for i in 0..n {
+            d.extend([0u8; 63]);
+            // The first is long, so that the bound is near.
+            d.extend(std::iter::repeat_n(b'a', if i == 0 { 3000 } else { 1 }));
+            d.push(0);
         }
         d.extend([0u8; 20]);
         assert_eq!(
@@ -839,8 +841,10 @@ mod tests {
                 strs.push(vec![a, b]);
             }
         }
-        for q in &strs {
-            for p in &strs {
+        // Miri samples; a normal run is exhaustive.
+        let step = if cfg!(miri) { 7 } else { 1 };
+        for (n, q) in strs.iter().enumerate() {
+            for p in strs.iter().skip(n % step).step_by(step) {
                 prop_mask_sound(q, p);
             }
         }

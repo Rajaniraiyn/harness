@@ -20,21 +20,21 @@ fn n(x: usize) -> NonZeroUsize {
 
 #[test]
 fn spawn_join_many() {
+    let n = if cfg!(miri) { 200 } else { 2000 };
     let rt = Runtime::new();
     let total: u64 = rt.block_on(async {
-        let hs: Vec<_> = (0..2000u64)
-            .map(|i| rt::spawn(async move { i * 2 }))
-            .collect();
+        let hs: Vec<_> = (0..n).map(|i| rt::spawn(async move { i * 2 })).collect();
         let mut s = 0;
         for h in hs {
             s += h.await;
         }
         s
     });
-    assert_eq!(total, 1999 * 2000, "all joined");
+    assert_eq!(total, (n - 1) * n, "all joined");
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "the default runtime outlives the test")]
 fn spawn_blocking_join() {
     run(async {
         assert_eq!(spawn_blocking(|| 9).await, 9, "output");
@@ -42,6 +42,7 @@ fn spawn_blocking_join() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "the default runtime outlives the test")]
 fn spawn_panic_resumes_in_joiner() {
     let r =
         std::panic::catch_unwind(|| run(spawn(async { panic!("task (expected by this test)") })));
@@ -50,16 +51,17 @@ fn spawn_panic_resumes_in_joiner() {
 
 #[test]
 fn many_spawns_complete() {
+    let tasks = if cfg!(miri) { 100u64 } else { 1000 };
     let rt = Builder::new().worker_ceiling(n(2)).build();
     let sum = rt.block_on(async {
-        let hs: Vec<_> = (0..1000u64).map(|i| spawn(async move { i })).collect();
+        let hs: Vec<_> = (0..tasks).map(|i| spawn(async move { i })).collect();
         let mut sum = 0;
         for h in hs {
             sum += h.await;
         }
         sum
     });
-    assert_eq!(sum, 999 * 1000 / 2, "all tasks ran");
+    assert_eq!(sum, (tasks - 1) * tasks / 2, "all tasks ran");
 }
 
 #[test]
@@ -104,6 +106,7 @@ fn timeout_unbounded() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "OS timers")]
 fn timeout_elapsed() {
     let r = run(timeout(Duration::from_millis(1), async {
         sleep(Duration::from_secs(10)).await;
@@ -112,6 +115,7 @@ fn timeout_elapsed() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "OS timers")]
 fn now_moves_with_sleep() {
     let t = rt::now();
     run(sleep(Duration::from_millis(2)));
@@ -184,6 +188,7 @@ fn spawn_blocking_bounded() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "thread classes")]
 fn nested_spawn_keeps_runtime_qos() {
     let rt = Builder::new().qos(qos::Qos::Utility).build();
     let q = rt.block_on(rt.spawn(async { rt::spawn(async { qos::current() }).await }));
@@ -216,9 +221,12 @@ fn shutdown_cancels_queued() {
 
 #[test]
 fn abort_cancels_idle_task_after_shutdown() {
-    let rt = Runtime::new();
+    let rt = Builder::new().worker_ceiling(n(1)).build();
     let h = rt.spawn(std::future::pending::<()>());
-    std::thread::sleep(Duration::from_millis(10));
+    // The only worker comes to the second task when the first is idle.
+    let (idle, seen) = std::sync::mpsc::channel();
+    let _second = rt.spawn(async move { idle.send(()) });
+    seen.recv().expect("the second task ran");
     drop(rt);
     assert!(!h.is_finished(), "pending tasks survive shutdown");
     h.abort();
@@ -229,6 +237,7 @@ fn abort_cancels_idle_task_after_shutdown() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "OS timers")]
 fn abort_cancels_task_being_polled() {
     let rt = Runtime::new();
     let polls = Arc::new(AtomicUsize::new(0));
@@ -254,6 +263,7 @@ fn abort_cancels_task_being_polled() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "OS timers")]
 fn sleep_never_early_on_runtime() {
     let rt = Runtime::new();
     rt.block_on(async {
@@ -277,6 +287,7 @@ fn sleep_never_early_on_runtime() {
 /// Bounded stress: 4 workers, ping-pong over oneshots, timers and
 /// blocking jobs interleaved; every task completes exactly once.
 #[test]
+#[cfg_attr(miri, ignore = "OS timers")]
 fn stress_mixed_load() {
     let b = Builder::new().worker_ceiling(n(4));
     #[cfg(not(target_vendor = "apple"))]

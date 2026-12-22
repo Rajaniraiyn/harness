@@ -11,8 +11,8 @@ use crate::world::{self, Report};
 pub const SCENARIOS: &[&str] = &["app", "search", "net", "paint"];
 
 /// Run scenario `name` for `seed`; `None` for an unknown name.
-pub fn run(name: &str, seed: u64, record: bool) -> Option<Report> {
-    run_shrunk(name, seed, Shrink::default(), record)
+pub fn run(name: &str, seed: u64) -> Option<Report> {
+    run_shrunk(name, seed, Shrink::default(), false)
 }
 
 /// [`run`] without what `shrink` leaves out; `None` also for a scenario
@@ -46,8 +46,8 @@ pub fn shrink(name: &str, seed: u64, failure: &str) -> Option<Shrink> {
 /// Run twice and compare: failures of the first run, plus any difference
 /// in trace hash, step count, virtual time or transcript.
 pub fn run_checked(name: &str, seed: u64) -> Option<Report> {
-    let mut a = run(name, seed, false)?;
-    let b = run(name, seed, false)?;
+    let mut a = run(name, seed)?;
+    let b = run(name, seed)?;
     if a.trace_hash != b.trace_hash || a.steps != b.steps {
         a.failures.push(format!(
             "nondeterministic: trace {:016x}/{} vs {:016x}/{}",

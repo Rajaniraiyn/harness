@@ -118,7 +118,7 @@ fn spare_and_commit() {
 #[test]
 fn compacts_consumed_bytes() {
     let mut d = Decoder::new();
-    for _ in 0..10_000 {
+    for _ in 0..if cfg!(miri) { 500 } else { 10_000 } {
         d.extend(b"ab");
         assert!(matches!(d.next(T0), Step::Input(_)));
         assert!(matches!(d.next(T0), Step::Input(_)));
@@ -145,7 +145,7 @@ fn paste_spans_reads_and_never_times_out() {
 #[test]
 fn colored_paste_is_scanned_once() {
     let line = "\x1b[31merror\x1b[0m: x\r\n";
-    let body = line.repeat(if cfg!(miri) { 1 << 10 } else { 1 << 14 });
+    let body = line.repeat(if cfg!(miri) { 1 << 8 } else { 1 << 14 });
     let mut d = Decoder::new();
     d.extend(b"\x1b[200~");
     for chunk in body.as_bytes().chunks(4096) {
@@ -161,7 +161,7 @@ fn colored_paste_is_scanned_once() {
 
 #[test]
 fn paste_over_the_budget_is_cut() {
-    const MAX: usize = 1 << 16;
+    const MAX: usize = if cfg!(miri) { 1 << 13 } else { 1 << 16 };
     let mut d = Decoder::with_max_paste(MAX);
     d.extend(b"\x1b[200~");
     let chunk = [b'x'; 4096];
@@ -594,48 +594,50 @@ fn bursts_become_pastes() {
     assert!(!win32::wants_more(&[c('a'), p(KeyCode::Enter)], false));
 }
 
-/// The arithmetic UTF-8 decoder agrees with `std` on every 2-byte input and
-/// every 3- and 4-byte form whose continuations are in range (4-byte: a
-/// sample of the last continuation).
+/// The arithmetic UTF-8 decoder agrees with `std` on what is valid; `bytes`
+/// that are not give at most `most` keys.
+fn agrees_with_std(bytes: &[u8], most: Option<usize>) {
+    let got = all(bytes);
+    if let Ok(s) = core::str::from_utf8(bytes) {
+        assert_eq!(got, s.chars().map(c).collect::<Vec<_>>(), "{bytes:x?}");
+    } else if let Some(most) = most {
+        assert!(got.len() <= most, "{bytes:x?} → {got:?}");
+    }
+}
+
+/// Miri samples; a normal run is exhaustive.
+const UTF8_STEP: usize = if cfg!(miri) { 37 } else { 1 };
+
+/// Every 2-byte input.
 #[test]
-fn utf8_matches_std() {
-    let check = |bytes: &[u8]| {
-        let want: Vec<Input> = match core::str::from_utf8(bytes) {
-            Ok(s) => s.chars().map(c).collect(),
-            Err(_) => return,
-        };
-        assert_eq!(all(bytes), want, "{bytes:x?}");
-    };
-    // Miri samples; a normal run is exhaustive.
-    let step = if cfg!(miri) { 13 } else { 1 };
+fn utf8_of_2_matches_std() {
     for a in 0x80..=0xffu8 {
-        for b in (0..=0xffu8).step_by(step) {
-            check(&[a, b]);
-            let got = all(&[a, b]);
-            if core::str::from_utf8(&[a, b]).is_err() && (0xc2..=0xdf).contains(&a) {
-                assert!(got.len() <= 1, "{a:x} {b:x}");
+        for b in (0..=0xffu8).step_by(UTF8_STEP) {
+            agrees_with_std(&[a, b], (0xc2..=0xdf).contains(&a).then_some(1));
+        }
+    }
+}
+
+/// Every 3-byte form whose continuations are in range.
+#[test]
+fn utf8_of_3_matches_std() {
+    for a in 0xe0..=0xf4u8 {
+        for b in 0x80..=0xbfu8 {
+            for d in (0x80..=0xbfu8).step_by(UTF8_STEP) {
+                agrees_with_std(&[a, b, d], (a < 0xf0).then_some(0));
             }
         }
     }
-    for a in 0xe0..=0xf4u8 {
+}
+
+/// The same for 4 bytes, with a sample of the last continuation.
+#[test]
+fn utf8_of_4_matches_std() {
+    for a in 0xf0..=0xf4u8 {
         for b in 0x80..=0xbfu8 {
-            for d in (0x80..=0xbfu8).step_by(step) {
-                let three = [a, b, d];
-                let got = all(&three);
-                match core::str::from_utf8(&three) {
-                    Ok(s) => assert_eq!(got, s.chars().map(c).collect::<Vec<_>>()),
-                    Err(_) if a < 0xf0 => assert!(got.is_empty(), "{three:x?} → {got:?}"),
-                    Err(_) => {}
-                }
-                if a >= 0xf0 {
-                    for e in [0x80, 0x9f, 0xbf] {
-                        let four = [a, b, d, e];
-                        let got = all(&four);
-                        match core::str::from_utf8(&four) {
-                            Ok(s) => assert_eq!(got, s.chars().map(c).collect::<Vec<_>>()),
-                            Err(_) => assert!(got.is_empty(), "{four:x?} → {got:?}"),
-                        }
-                    }
+            for d in (0x80..=0xbfu8).step_by(UTF8_STEP) {
+                for e in [0x80, 0x9f, 0xbf] {
+                    agrees_with_std(&[a, b, d, e], Some(0));
                 }
             }
         }

@@ -748,5 +748,7 @@ pub(crate) fn open_fds(input: OwnedFd, output: OwnedFd) -> io::Result<crate::Inn
     })
 }
 
+// Miri has no terminals.
 #[cfg(test)]
+#[cfg(not(miri))]
 mod tests;

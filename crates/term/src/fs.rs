@@ -90,6 +90,7 @@ mod tests {
     use os::Fs as _;
 
     #[test]
+    #[cfg_attr(miri, ignore = "calls Miri does not know")]
     fn read_write_metadata() {
         let dir = std::env::current_dir()
             .unwrap()

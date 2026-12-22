@@ -581,7 +581,8 @@ mod tests {
 
     #[test]
     fn status_oracle_exhaustive() {
-        for code in 0..=u16::MAX {
+        let step = if cfg!(miri) { 97 } else { 1 };
+        for code in (0..=u16::MAX).step_by(step) {
             let ours = StatusCode::from_u16(code).ok();
             let theirs = http::StatusCode::from_u16(code).ok();
             assert_eq!(
@@ -725,7 +726,8 @@ mod tests {
 
     #[test]
     fn close_codes_exhaustive() {
-        for code in 0..=u16::MAX {
+        let step = if cfg!(miri) { 97 } else { 1 };
+        for code in (0..=u16::MAX).step_by(step) {
             prop_close_codes(code, 0);
         }
         for len in [123, 124, 255] {

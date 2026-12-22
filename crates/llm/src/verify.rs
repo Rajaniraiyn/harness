@@ -9,6 +9,17 @@ use crate::message::{Block, Image, Message, Part, Reply, Stop, Tool, ToolResult,
 use crate::provider::{Error, Prompt, Provider};
 use crate::stream::Delta;
 
+/// `bolero::check!()`; under Miri with inputs of about 1 KB, or a single
+/// one (lists of lists of strings, a megabyte) takes half an hour.
+macro_rules! check {
+    () => {{
+        let check = bolero::check!();
+        #[cfg(miri)]
+        let check = check.with_max_len(1024);
+        check
+    }};
+}
+
 /// What decoding a body gives, however it is cut: the reply, what was shown,
 /// and the first error.
 #[derive(Debug, PartialEq)]
@@ -549,49 +560,49 @@ mod tests {
 
     #[test]
     fn append_only() {
-        bolero::check!()
+        check!()
             .with_type::<Vec<Step>>()
             .for_each(|s| prop_append_only(&s[..s.len().min(8)]));
     }
 
     #[test]
     fn well_formed_anthropic() {
-        bolero::check!()
+        check!()
             .with_type::<Vec<Step>>()
             .for_each(|s| prop_well_formed_anthropic(s));
     }
 
     #[test]
     fn well_formed_openai() {
-        bolero::check!()
+        check!()
             .with_type::<Vec<Step>>()
             .for_each(|s| prop_well_formed_openai(s));
     }
 
     #[test]
     fn cuts_bytes() {
-        bolero::check!()
+        check!()
             .with_type::<(Vec<u8>, Vec<u8>)>()
             .for_each(|(b, c)| prop_cuts(b, c));
     }
 
     #[test]
     fn cuts_anthropic() {
-        bolero::check!()
+        check!()
             .with_type::<(Vec<Piece>, Vec<u8>, u16)>()
             .for_each(|(p, c, end)| cut(anthropic_body(p).0.as_bytes(), c, *end));
     }
 
     #[test]
     fn cuts_openai() {
-        bolero::check!()
+        check!()
             .with_type::<(Vec<Piece>, Vec<u8>, u16)>()
             .for_each(|(p, c, end)| cut(openai_body(p).0.as_bytes(), c, *end));
     }
 
     #[test]
     fn lossless() {
-        bolero::check!()
+        check!()
             .with_type::<(Vec<Piece>, Vec<u8>)>()
             .for_each(|(p, c)| prop_lossless(p, c));
     }
@@ -824,7 +835,7 @@ mod tests {
 fn the_other_side_agrees() {
     use crate::testing::{Script, asked, body, events};
     type Shape = (Vec<String>, Vec<String>, Vec<String>, bool);
-    bolero::check!().with_type::<Shape>().for_each(|shape| {
+    check!().with_type::<Shape>().for_each(|shape| {
         let (thinking, text, inputs, cut) = shape.clone();
         let calls = inputs.into_iter().take(3).map(|i| ("do".to_owned(), i));
         let script = Script {

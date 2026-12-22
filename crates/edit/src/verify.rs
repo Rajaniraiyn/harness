@@ -474,72 +474,81 @@ mod tests {
 
     // ── exhaustive small domains ───────────────────────────────────────────
 
-    const TEXTS: [&str; 6] = [
-        "aé 👍\nx_y, z\n\n你好e\u{301}\n\u{301}",
-        "",
-        "\\\\\\",
-        "🇦🇧🇦 a\u{200d}b",
-        "x @a/b.rs y\n@c/d.rs z",
-        "a\n\n_",
-    ];
+    /// One test per text, side by side.
+    macro_rules! every_cursor {
+        ($($name:ident $text:literal)*) => {$(
+            mod $name {
+                #[test]
+                fn every_op() {
+                    super::every_cursor_every_op($text);
+                }
+                #[test]
+                fn every_action() {
+                    super::every_cursor_every_action($text);
+                }
+            }
+        )*};
+    }
+    every_cursor! {
+        clusters "aé 👍\nx_y, z\n\n你好e\u{301}\n\u{301}"
+        empty ""
+        backslashes "\\\\\\"
+        flags "🇦🇧🇦 a\u{200d}b"
+        tokens "x @a/b.rs y\n@c/d.rs z"
+        blank_line "a\n\n_"
+    }
 
     /// Every boundary cursor × every op × every alphabet char, with and
     /// without tokens: invariants 9–15.
-    #[test]
-    fn every_cursor_every_op() {
+    fn every_cursor_every_op(text: &str) {
         let step = if cfg!(miri) { 37 } else { 1 };
-        for text in TEXTS {
-            for (ci, &cur) in boundaries(text).iter().enumerate() {
-                for op in 0..BUFFER_OPS {
-                    for arg in (0..=255u8).step_by(if op == 18 || op == 19 || op == 20 {
-                        1
-                    } else {
-                        7
-                    }) {
-                        if (ci + usize::from(op) + usize::from(arg)) % step != 0 {
-                            continue;
-                        }
-                        let mut b = Buffer::with_text(text);
-                        if text.starts_with('x') {
-                            assert!(b.add_token(2..9, "@b.rs".into()));
-                            assert!(b.add_token(12..19, "@d.rs".into()));
-                        }
-                        b.set_cursor(cur);
-                        b.check();
-                        prop_buffer_step(&mut b, op, arg, &ALPHABET);
-                        prop_backspace_untokens(&mut b);
+        for (ci, &cur) in boundaries(text).iter().enumerate() {
+            for op in 0..BUFFER_OPS {
+                for arg in (0..=255u8).step_by(if op == 18 || op == 19 || op == 20 {
+                    1
+                } else {
+                    7
+                }) {
+                    if (ci + usize::from(op) + usize::from(arg)) % step != 0 {
+                        continue;
                     }
+                    let mut b = Buffer::with_text(text);
+                    if text.starts_with('x') {
+                        assert!(b.add_token(2..9, "@b.rs".into()));
+                        assert!(b.add_token(12..19, "@d.rs".into()));
+                    }
+                    b.set_cursor(cur);
+                    b.check();
+                    prop_buffer_step(&mut b, op, arg, &ALPHABET);
+                    prop_backspace_untokens(&mut b);
                 }
             }
         }
     }
 
     /// Every boundary cursor × every action on the editor, then undo / redo.
-    #[test]
-    fn every_cursor_every_action() {
+    fn every_cursor_every_action(text: &str) {
         let step = if cfg!(miri) { 37 } else { 1 };
-        for text in TEXTS {
-            for (ci, &cur) in boundaries(text).iter().enumerate() {
-                for code in 0..44u8 {
-                    for arg in [0u8, 3, 10, 11, 12] {
-                        if (ci + usize::from(code) + usize::from(arg)) % step != 0 {
-                            continue;
-                        }
-                        let mut ed = Editor::new();
-                        ed.apply(Action::InsertText(text.into()));
-                        ed.set_cursor(cur);
-                        ed.take_unchanged();
-                        let (t, tok, rev) = (ed.text().to_owned(), ed.tokens().to_vec(), ed.rev());
-                        if let Some(a) = action(code, arg) {
-                            ed.apply(a);
-                        }
-                        ed.check();
-                        let u = ed.take_unchanged();
-                        prop_unchanged_exact(&t, ed.text(), u);
-                        prop_rev((&t, &tok, rev), ed.buffer(), &(code, arg));
-                        prop_undo_redo_identity(&ed);
-                        prop_undo_all(&ed);
+        for (ci, &cur) in boundaries(text).iter().enumerate() {
+            for code in 0..44u8 {
+                for arg in [0u8, 3, 10, 11, 12] {
+                    if (ci + usize::from(code) + usize::from(arg)) % step != 0 {
+                        continue;
                     }
+                    let mut ed = Editor::new();
+                    ed.apply(Action::InsertText(text.into()));
+                    ed.set_cursor(cur);
+                    ed.take_unchanged();
+                    let (t, tok, rev) = (ed.text().to_owned(), ed.tokens().to_vec(), ed.rev());
+                    if let Some(a) = action(code, arg) {
+                        ed.apply(a);
+                    }
+                    ed.check();
+                    let u = ed.take_unchanged();
+                    prop_unchanged_exact(&t, ed.text(), u);
+                    prop_rev((&t, &tok, rev), ed.buffer(), &(code, arg));
+                    prop_undo_redo_identity(&ed);
+                    prop_undo_all(&ed);
                 }
             }
         }

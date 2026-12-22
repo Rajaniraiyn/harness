@@ -8,7 +8,7 @@ use sim::scenario::Shrink;
 fn replay(part: usize) {
     let mut bad = Vec::new();
     for (name, seed) in runner::regressions().into_iter().skip(part).step_by(8) {
-        let Some(r) = runner::run(&name, seed, false) else {
+        let Some(r) = runner::run(&name, seed) else {
             bad.push(format!("{name} {seed}: unknown scenario"));
             continue;
         };

@@ -5,8 +5,9 @@
     reason = "test helpers outside #[test] fns panic on failure"
 )]
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use rt::sim::{Event, Policy, Sim};
@@ -43,7 +44,7 @@ fn world(seed: u64, policy: Policy) -> (Vec<u32>, u64, Duration) {
 
 #[test]
 fn same_seed_same_trace() {
-    for seed in 0..20 {
+    for seed in 0..if cfg!(miri) { 3 } else { 20 } {
         let a = world(seed, Policy::Random);
         let b = world(seed, Policy::Random);
         assert_eq!(a, b, "seed {seed} replays exactly");
@@ -52,16 +53,22 @@ fn same_seed_same_trace() {
 
 #[test]
 fn different_seeds_explore_different_orders() {
-    let orders: std::collections::BTreeSet<Vec<u32>> =
-        (0..50).map(|s| world(s, Policy::Random).0).collect();
+    let seeds = if cfg!(miri) { 8 } else { 50 };
+    let (orders, hashes): (HashSet<_>, HashSet<_>) = (0..seeds)
+        .map(|s| {
+            let (order, hash, _) = world(s, Policy::Random);
+            (order, hash)
+        })
+        .unzip();
     assert!(
-        orders.len() > 5,
-        "only {} distinct orders over 50 seeds",
+        orders.len() > seeds as usize / 10,
+        "only {} distinct orders over {seeds} seeds",
         orders.len()
     );
-    let hashes: std::collections::BTreeSet<u64> =
-        (0..50).map(|s| world(s, Policy::Random).1).collect();
-    assert!(hashes.len() > 40, "traces differ across seeds");
+    assert!(
+        hashes.len() > seeds as usize * 4 / 5,
+        "traces differ across seeds"
+    );
 }
 
 #[test]
@@ -326,6 +333,7 @@ fn a_task_panic_is_recorded() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "the default runtime outlives the test")]
 fn outside_sim_dispatch_goes_real() {
     let _sim = Sim::new(0);
     assert!(!rt::sim::is_active(), "not inside block_on");
@@ -333,12 +341,14 @@ fn outside_sim_dispatch_goes_real() {
     assert!(!real, "real runtime task");
 }
 
+type Wakers = Mutex<[Option<std::task::Waker>; 2]>;
+
 /// Wakes its partner, then waits to be woken: a pair of these never lets
 /// virtual time pass.
 struct Bounce {
     mine: Arc<AtomicUsize>,
     other: Arc<AtomicUsize>,
-    wakers: Arc<Mutex<[Option<std::task::Waker>; 2]>>,
+    wakers: Weak<Wakers>,
     side: usize,
 }
 
@@ -350,7 +360,8 @@ impl std::future::Future for Bounce {
     ) -> std::task::Poll<()> {
         self.mine.fetch_add(1, Ordering::Relaxed);
         self.other.fetch_add(1, Ordering::Relaxed);
-        let mut w = self.wakers.lock().unwrap();
+        let wakers = self.wakers.upgrade().unwrap();
+        let mut w = wakers.lock().unwrap();
         w[self.side] = Some(cx.waker().clone());
         if let Some(o) = w[1 - self.side].take() {
             o.wake();
@@ -359,38 +370,46 @@ impl std::future::Future for Bounce {
     }
 }
 
-fn bouncing_pair() {
+/// They run for as long as the result is kept: tasks that owned their own
+/// wakers would never be freed.
+fn bouncing_pair() -> Arc<Wakers> {
     let a = Arc::new(AtomicUsize::new(0));
     let b = Arc::new(AtomicUsize::new(0));
     let wakers = Arc::new(Mutex::new([None, None]));
     let one = rt::spawn(Bounce {
         mine: Arc::clone(&a),
         other: Arc::clone(&b),
-        wakers: Arc::clone(&wakers),
+        wakers: Arc::downgrade(&wakers),
         side: 0,
     });
     let two = rt::spawn(Bounce {
         mine: b,
         other: a,
-        wakers,
+        wakers: Arc::downgrade(&wakers),
         side: 1,
     });
     drop((one, two));
+    wakers
 }
+
+const LIVELOCK: u64 = if cfg!(miri) { 300 } else { 10_000 };
 
 #[test]
 fn livelock_of_a_waking_pair_is_detected() {
-    let sim = Sim::new(5).step_limit(10_000);
+    let sim = Sim::new(5).step_limit(LIVELOCK);
     let err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         sim.block_on(async {
-            bouncing_pair();
+            let _pair = bouncing_pair();
             std::future::pending::<()>().await;
         });
     }))
     .unwrap_err();
     let msg = err.downcast_ref::<String>().unwrap();
     assert!(
-        msg.contains("livelock: 10001 polls at t=0ns without time advancing"),
+        msg.contains(&format!(
+            "livelock: {} polls at t=0ns without time advancing",
+            LIVELOCK + 1
+        )),
         "{msg}"
     );
     assert!(msg.contains("tests/sim.rs"), "names the spawn site: {msg}");
@@ -403,10 +422,10 @@ fn livelock_of_a_waking_pair_is_detected() {
 #[test]
 fn livelock_detection_is_deterministic() {
     let run = |seed| {
-        let sim = Sim::new(seed).step_limit(5_000);
+        let sim = Sim::new(seed).step_limit(LIVELOCK);
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             sim.block_on(async {
-                bouncing_pair();
+                let _pair = bouncing_pair();
                 std::future::pending::<()>().await;
             });
         }))
@@ -420,14 +439,15 @@ fn livelock_detection_is_deterministic() {
 
 #[test]
 fn time_advancing_resets_the_step_budget() {
+    const POLLS: u64 = if cfg!(miri) { 200 } else { 1_000 };
     let sim = Sim::new(1).step_limit(100);
     sim.block_on(async {
-        for _ in 0..1_000 {
+        for _ in 0..POLLS {
             rt::sleep(Duration::from_millis(1)).await;
         }
     });
     assert!(
-        sim.polls() > 1_000,
+        sim.polls() > POLLS,
         "many polls, none stalled: {}",
         sim.polls()
     );
@@ -454,7 +474,7 @@ fn poll_and_queue_limits() {
     let sim = Sim::new(1).queue_limit(100);
     let err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         sim.block_on(async {
-            let hs: Vec<_> = (0..1_000).map(|_| rt::spawn(async {})).collect();
+            let hs: Vec<_> = (0..200).map(|_| rt::spawn(async {})).collect();
             for h in hs {
                 h.await;
             }

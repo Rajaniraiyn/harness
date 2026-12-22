@@ -13,7 +13,7 @@ use crate::fake::Fake;
 use crate::transport::{ChunkSender, Connection, Head, HeadInfo, Prepared, Transport};
 use crate::{Client, NetError, Request, TimeoutPhase};
 
-const SEEDS: u64 = 64;
+const SEEDS: u64 = if cfg!(miri) { 3 } else { 64 };
 
 /// The next exchange the client starts (polled on virtual time).
 async fn accept(fake: &Fake) -> (Prepared, ChunkSender) {
@@ -194,6 +194,7 @@ impl Origin {
 #[test]
 fn alt_svc_follows_the_model() {
     const HOSTS: usize = 3;
+    const STEPS: u64 = if cfg!(miri) { 60 } else { 150 };
     let mut tried = 0;
     for seed in 0..SEEDS {
         let sim = Sim::new(seed).time_limit(Duration::from_hours(24 * 3650));
@@ -210,7 +211,7 @@ fn alt_svc_follows_the_model() {
             let mut model = [Origin::default(); HOSTS];
             let mut udp = [true; HOSTS];
             let mut tried = 0;
-            for step in 0..150 {
+            for step in 0..STEPS {
                 let scale = [1, 60, 3600, 86_400][below(4) as usize];
                 rt::sleep(Duration::from_secs(below(40) * scale)).await;
                 let h = below(HOSTS as u64) as usize;
@@ -286,5 +287,8 @@ fn alt_svc_follows_the_model() {
             tried
         });
     }
-    assert!(tried > 1000, "HTTP/3 was asked for only {tried} times");
+    assert!(
+        u64::from(tried) > SEEDS * STEPS / 9,
+        "HTTP/3 was asked for only {tried} times"
+    );
 }

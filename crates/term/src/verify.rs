@@ -95,11 +95,11 @@ mod tests {
         }
     }
 
-    /// Every sequence of up to 6 operations.
+    /// Every sequence of up to 6 operations (Miri: 3).
     #[test]
     fn sequences_exhaustive() {
         let mut ops = Vec::new();
-        for len in 0..=6u32 {
+        for len in 0..=if cfg!(miri) { 3 } else { 6u32 } {
             for mut k in 0..6usize.pow(len) {
                 ops.clear();
                 for _ in 0..len {
@@ -141,18 +141,51 @@ mod tests {
         assert_eq!(l.get(), FATAL);
     }
 
+    /// What a session leaves in its slot, whoever restores reads whole: the
+    /// lease alone keeps the plain writes and reads apart (Miri: no race).
+    #[test]
+    fn a_slot_is_read_as_it_was_written() {
+        use crate::lease::Slot;
+        let (l, slot) = (Lease::new(), Slot::new([0u32; 2]));
+        std::thread::scope(|s| {
+            for _ in 0..2 {
+                s.spawn(|| {
+                    for _ in 0..50 {
+                        l.restore(|| {
+                            // SAFETY: `restore` runs this under `RESTORING`.
+                            let [a, b] = unsafe { slot.get() };
+                            assert_eq!(a, b, "torn");
+                        });
+                        std::thread::yield_now();
+                    }
+                });
+            }
+            let _ = l.apply(Op::Claim);
+            for n in 0..50 {
+                // SAFETY: this thread holds the lease in `CLAIMED`.
+                unsafe { slot.set([n; 2]) };
+                let _ = l.apply(Op::Publish);
+                while l.get() != CLAIMED {
+                    l.restore(|| {});
+                    std::thread::yield_now();
+                }
+            }
+        });
+    }
+
     /// Threads restoring concurrently with a session that re-enters raw
     /// mode: every restore runs alone (the slots have one reader at a time).
     #[test]
     fn concurrent_restores_exclusive() {
         use std::sync::atomic::{AtomicU32, Ordering};
+        const ROUNDS: usize = if cfg!(miri) { 50 } else { 2000 };
         let l = Lease::new();
         let inside = AtomicU32::new(0);
         let _ = l.apply(Op::Claim);
         std::thread::scope(|s| {
             for _ in 0..4 {
                 s.spawn(|| {
-                    for _ in 0..2000 {
+                    for _ in 0..ROUNDS {
                         l.restore(|| {
                             assert_eq!(inside.fetch_add(1, Ordering::AcqRel), 0, "one reader");
                             inside.fetch_sub(1, Ordering::AcqRel);
@@ -160,7 +193,7 @@ mod tests {
                     }
                 });
             }
-            for _ in 0..2000 {
+            for _ in 0..ROUNDS {
                 let _ = l.apply(Op::Publish);
                 std::hint::spin_loop();
             }
