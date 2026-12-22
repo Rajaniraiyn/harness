@@ -502,8 +502,9 @@ impl AltSvcCache {
     /// A cache that learns when `learns`; starts loading `dir`'s store.
     pub(crate) fn new(learns: bool, dir: Option<&Path>) -> Self {
         let file = learns
-            .then(|| dir.and_then(app_cache_dir))
+            .then_some(dir)
             .flatten()
+            .filter(|d| d.is_absolute())
             .map(|d| d.join(FILE));
         let loading = file.clone().map(|f| rtx::spawn_blocking(move || load(&f)));
         Self {
@@ -622,24 +623,6 @@ impl Drop for AltSvcCache {
             let _ = save(file, table); // best effort
         }
     }
-}
-
-/// Absolute `dir` as is; a relative one under the per-user cache.
-fn app_cache_dir(dir: &Path) -> Option<PathBuf> {
-    if dir.is_absolute() {
-        return Some(dir.to_owned());
-    }
-    let env = |k| {
-        std::env::var_os(k)
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-    };
-    let base = if cfg!(windows) {
-        env("LOCALAPPDATA")
-    } else {
-        env("XDG_CACHE_HOME").or_else(|| env("HOME").map(|h| h.join(".cache")))
-    };
-    Some(base?.join(dir))
 }
 
 fn unix_now() -> u64 {
@@ -989,8 +972,8 @@ mod tests {
         }
         assert!(b.knows_h3(&"https://a/".parse().unwrap()), "persisted");
         let _ = std::fs::remove_dir_all(&dir);
-        let rel = app_cache_dir(Path::new("app"));
-        assert!(rel.is_none_or(|d| d.is_absolute() && d.ends_with("app")));
+        let relative = AltSvcCache::new(true, Some(Path::new("app")));
+        assert!(relative.file.is_none(), "it would depend on where we are");
     }
 
     #[test]

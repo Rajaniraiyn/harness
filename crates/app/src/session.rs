@@ -46,7 +46,7 @@ const CANCELLED: i32 = 130;
 const USER: Style = Style::PLAIN.bold();
 
 /// Run the interactive session on a raw terminal.
-pub(crate) async fn run(caps: Caps, config: Config, first: Option<&str>) -> io::Result<i32> {
+pub(crate) async fn run(caps: Caps, config: Config, first: Option<&str>) -> io::Result<()> {
     let mut s = Session::new(caps, &config);
     s.term.enter_raw(Modes {
         enable: vt::modes::enable(vt::modes::Style::NATIVE),
@@ -55,9 +55,7 @@ pub(crate) async fn run(caps: Caps, config: Config, first: Option<&str>) -> io::
     let r = s.main(first).await;
     s.mentions.abort();
     let left = s.term.leave_raw();
-    let status = r?;
-    left?;
-    Ok(status)
+    r.and(left)
 }
 
 /// What woke the loop.
@@ -97,7 +95,7 @@ struct Session {
     queue: VecDeque<String>,
     /// `/model` waits for the list.
     list_models: bool,
-    quit: Option<i32>,
+    quit: bool,
 }
 
 /// Vertical motion through the painter's layout (soft wrap aware).
@@ -130,9 +128,7 @@ impl Rows for PaintRows<'_> {
             tokens: &labels(tokens),
             ..paint::View::default()
         };
-        let n = rows.min(isize::MAX as usize) as isize;
-        self.painter
-            .vertical(&view, self.size, if up { -n } else { n })
+        self.painter.vertical(&view, self.size, rows, up)
     }
 
     fn page_rows(&self) -> usize {
@@ -167,7 +163,7 @@ impl Session {
             transcript: Transcript::default(),
             queue: VecDeque::new(),
             list_models: false,
-            quit: None,
+            quit: false,
         }
     }
 
@@ -175,7 +171,7 @@ impl Session {
         paint::Size::new(self.size.cols, self.size.rows)
     }
 
-    async fn main(&mut self, first: Option<&str>) -> io::Result<i32> {
+    async fn main(&mut self, first: Option<&str>) -> io::Result<()> {
         self.say(&format!("harness \u{b7} {}", self.chat.model()), DIM);
         if let Some(msg) = first {
             self.echo_user(msg);
@@ -191,7 +187,7 @@ impl Session {
         }
         loop {
             self.decode()?;
-            if self.quit.is_some() {
+            if self.quit {
                 break;
             }
             if self.dirty {
@@ -209,7 +205,7 @@ impl Session {
         self.flush()?;
         // The last history write lands before the process ends.
         poll_fn(|cx| self.history.poll(self.editor.history(), cx)).await;
-        Ok(self.quit.unwrap_or(0))
+        Ok(())
     }
 
     /// Assert the editor's and painter's invariants (debug builds, tests, sim).
@@ -280,7 +276,7 @@ impl Session {
             Wake::Term(events) => {
                 for ev in events {
                     self.event(ev)?;
-                    if self.quit.is_some() {
+                    if self.quit {
                         break;
                     }
                 }
@@ -318,7 +314,7 @@ impl Session {
             TermEvent::Inputs(inputs) => {
                 for i in inputs {
                     self.input(i)?;
-                    if self.quit.is_some() {
+                    if self.quit {
                         break;
                     }
                 }
@@ -331,7 +327,7 @@ impl Session {
                 self.painter.invalidate();
                 self.dirty = true;
             }
-            TermEvent::Closed => self.quit = Some(0),
+            TermEvent::Closed => self.quit = true,
             _ => {}
         }
         Ok(())
@@ -339,7 +335,7 @@ impl Session {
 
     fn decode(&mut self) -> io::Result<()> {
         let now = rt::now().since_origin();
-        while self.quit.is_none() {
+        while !self.quit {
             match self.decoder.next(now) {
                 vt::Step::Input(i) => self.input(i)?,
                 vt::Step::NeedMore { deadline } => {
@@ -408,7 +404,7 @@ impl Session {
                 self.editor.new_line();
                 self.dirty = true;
             }
-            Outcome::Eof => self.quit = Some(0),
+            Outcome::Eof => self.quit = true,
             Outcome::Suspend => self.suspend()?,
             Outcome::ClearScreen => self.clear_screen(),
             _ => self.dirty = true,
@@ -417,10 +413,10 @@ impl Session {
     }
 
     fn suspend(&mut self) -> io::Result<()> {
-        if cfg!(windows) {
-            // No job control: Ctrl+Z on an empty line ends input, as on a console.
+        if !self.term.has_job_control() {
+            // Ctrl+Z on an empty line ends input, as on a console.
             if self.editor.text().is_empty() {
-                self.quit = Some(0);
+                self.quit = true;
             }
             return Ok(());
         }
@@ -492,10 +488,8 @@ impl Session {
                 self.transcript = Transcript::default();
                 self.clear_screen();
             }
-            Then::Exit => self.quit = Some(0),
-        }
-        if *command == Command::Known(Id::Help, None) {
-            self.say(KEYS, DIM);
+            Then::Keys => self.say(KEYS, DIM),
+            Then::Exit => self.quit = true,
         }
         true
     }
@@ -555,7 +549,7 @@ impl Session {
         self.dirty = true;
         // Queued lines, in order, until one starts a reply (or exits).
         while !self.chat.is_busy()
-            && self.quit.is_none()
+            && !self.quit
             && let Some(next) = self.queue.pop_front()
         {
             self.echo_user(next.trim());
@@ -643,8 +637,7 @@ impl Session {
         self.sync_size();
         let size = self.psize();
         let rows = usize::from(self.size.rows).max(1);
-        self.editor
-            .set_menu_rows(paint::MENU_ROWS.min(rows.saturating_sub(1)).max(1));
+        self.editor.set_menu_rows(rows - 1);
         let unchanged = self.editor.take_unchanged();
         let live = match mode {
             Mode::Frame => self.transcript.live(),

@@ -417,7 +417,7 @@ impl Screen {
             let joins = uni::joins(&prev, c, &mut self.scratch);
             if joins {
                 prev.push(c);
-                let w = uni::cluster_cols(&prev).min(self.cols);
+                let w = text::grapheme_cols(&prev).min(self.cols);
                 self.grid[r].cells[cc].join(c);
                 self.widen(r, cc, w);
             }

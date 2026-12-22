@@ -75,7 +75,7 @@ mod tests {
     use screen::{LogicalLine, Screen};
 
     use super::{ROW, prop_ascii_layout, prop_budget, prop_window};
-    use crate::layout::{Pos, layout};
+    use crate::layout::{Pos, layout, row_start, row_start_of_cells};
     use crate::{Caps, Item, Menu, Painter, Size, Span, Style, Token, Unchanged, View, uni};
 
     /// What the proofs of [`prop_ascii_layout`]'s halves take for granted.
@@ -128,6 +128,29 @@ mod tests {
             .for_each(|(p, l, w)| {
                 prop_ascii_layout(usize::from(*p), usize::from(l % 17), usize::from(*w).max(1));
             });
+    }
+
+    /// The short cut for ASCII finds what walking the cells finds.
+    #[test]
+    fn ascii_row_start() {
+        let step = if cfg!(miri) { 7 } else { 1 };
+        let lens = move |w| (0..=ROW.len()).step_by(step).map(move |len| (w, len));
+        for (w, len) in (1..=9).step_by(step.min(4)).flat_map(lens) {
+            for (row, col, k) in (0..3)
+                .flat_map(|row| (0..w).map(move |col| (row, col)))
+                .flat_map(|(row, col)| {
+                    let rows = (0..=ROW.len() + 4).step_by(step);
+                    rows.map(move |k| (row, col, k))
+                })
+            {
+                let (start, body) = (Pos { row, col }, &ROW[..len]);
+                assert_eq!(
+                    row_start(start, body, w, k),
+                    row_start_of_cells(start, body, w, k),
+                    "{start:?} {len} bytes at width {w}, row {k}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -613,7 +636,7 @@ mod tests {
         let s = size(10);
         frame(&mut p, &v, s);
         let go = |p: &mut Painter, v: &mut View<'_>, n: isize| {
-            let r = p.vertical(v, s, n);
+            let r = p.vertical(v, s, n.unsigned_abs(), n < 0);
             if let Some(c) = r {
                 v.cursor = c;
             }
@@ -635,7 +658,7 @@ mod tests {
         let mut v = view("ab你c", 2);
         frame(&mut p, &v, Size::new(5, 24));
         assert_eq!(p.cursor(), (1, 0));
-        assert_eq!(p.vertical(&v, Size::new(5, 24), -1), Some(0));
+        assert_eq!(p.vertical(&v, Size::new(5, 24), 1, true), Some(0));
         let text = "abcdefghij\nxy@a/b/c/d.rs";
         let tokens = [Token {
             range: 13..24,
@@ -643,7 +666,7 @@ mod tests {
         }];
         v = view(text, 9);
         v.tokens = &tokens;
-        let c = p.vertical(&v, size(80), 1).expect("moves");
+        let c = p.vertical(&v, size(80), 1, false).expect("moves");
         assert!([13, 24].contains(&c), "{c}");
     }
 
@@ -1124,8 +1147,9 @@ mod tests {
                     self.frame();
                 }
                 8 => {
-                    let n = if a.is_multiple_of(2) { -1 } else { 1 };
-                    if let Some(c) = self.with_view(|p, v, s| p.vertical(v, s, n)) {
+                    if let Some(c) =
+                        self.with_view(|p, v, s| p.vertical(v, s, 1, a.is_multiple_of(2)))
+                    {
                         self.ed.cursor = c;
                     }
                     self.frame();

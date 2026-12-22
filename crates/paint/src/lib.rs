@@ -51,7 +51,7 @@ pub use ansi::Color;
 /// Default input-row budget.
 pub const DEFAULT_MAX_ROWS: usize = 8;
 /// Suggestion rows shown at most.
-pub const MENU_ROWS: usize = 6;
+pub(crate) const MENU_ROWS: usize = 6;
 
 /// Terminal size as reported (0 is treated as 1).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -71,44 +71,27 @@ impl Size {
 
 /// Rendition of a [`Span`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-#[expect(clippy::struct_excessive_bools, reason = "one flag per SGR attribute")]
 pub struct Style {
     /// Foreground (`None`: terminal default).
     pub fg: Option<Color>,
-    /// Background (`None`: terminal default).
-    pub bg: Option<Color>,
     /// Bold.
     pub bold: bool,
     /// Dim.
     pub dim: bool,
-    /// Italic.
-    pub italic: bool,
-    /// Underline.
-    pub underline: bool,
 }
 
 impl Style {
     /// No attributes.
     pub const PLAIN: Self = Self {
         fg: None,
-        bg: None,
         bold: false,
         dim: false,
-        italic: false,
-        underline: false,
     };
 
     /// With a foreground color.
     #[must_use]
     pub const fn fg(mut self, c: Color) -> Self {
         self.fg = Some(c);
-        self
-    }
-
-    /// With a background color.
-    #[must_use]
-    pub const fn bg(mut self, c: Color) -> Self {
-        self.bg = Some(c);
         self
     }
 
@@ -123,20 +106,6 @@ impl Style {
     #[must_use]
     pub const fn dim(mut self) -> Self {
         self.dim = true;
-        self
-    }
-
-    /// Italic.
-    #[must_use]
-    pub const fn italic(mut self) -> Self {
-        self.italic = true;
-        self
-    }
-
-    /// Underline.
-    #[must_use]
-    pub const fn underline(mut self) -> Self {
-        self.underline = true;
         self
     }
 }
@@ -572,7 +541,7 @@ pub struct Painter {
     last: Shown,
     fp: u64,
     force: bool,
-    /// Bytes of the region as last painted (for replay and resize).
+    /// Bytes of the region as last painted (what a resize rewraps).
     body: Vec<u8>,
     /// Terminal row after `body` (relative to the region top).
     body_end: usize,
@@ -737,10 +706,10 @@ impl Painter {
         self.rp.scratch = scratch;
     }
 
-    /// Vertical motion by `n` screen rows (negative: up), following soft wrap,
+    /// Vertical motion by `n` screen rows, following soft wrap,
     /// aiming for a sticky goal column. Returns the new cursor byte offset
     /// (a token edge, never inside one), or `None` on the first / last row.
-    pub fn vertical(&mut self, view: &View<'_>, size: Size, n: isize) -> Option<usize> {
+    pub fn vertical(&mut self, view: &View<'_>, size: Size, n: usize, up: bool) -> Option<usize> {
         let d = Dim::of(size);
         let (cursor, crow, cpos) = self.prepare(view, d.w);
         let col = match self.goal {
@@ -749,8 +718,8 @@ impl Painter {
         };
         let (mut row, mut srow) = (crow, cpos.row);
         let mut moved = false;
-        for _ in 0..n.unsigned_abs() {
-            if n < 0 {
+        for _ in 0..n {
+            if up {
                 if srow > 0 {
                     srow -= 1;
                 } else if row > 0 {
@@ -1327,7 +1296,7 @@ impl Painter {
                 let room = w - 1 - pe.col;
                 let mut ph = String::new();
                 uni::visible(view.placeholder, &mut ph);
-                let cut = fit(&ph, room);
+                let cut = uni::col_to_offset(&ph, room);
                 if cut > 0 {
                     f.extend_from_slice(s.placeholder);
                     f.extend_from_slice(&ph.as_bytes()[..cut]);
@@ -1377,11 +1346,7 @@ impl Painter {
         let room0 = w.saturating_sub(indent + 1);
         let total = m.items.len();
         let sel = m.selected.min(total - 1);
-        let mut top = m.top.min(sel);
-        if sel >= top + rows {
-            top = sel + 1 - rows;
-        }
-        top = top.min(total - rows);
+        let (top, _) = window(m.top, sel, total, rows);
         let hint = if total > rows {
             format!(" {}/{total}", sel + 1)
         } else {
@@ -1477,7 +1442,7 @@ impl Painter {
             }
             scratch.clear();
             uni::visible(span.text, &mut scratch);
-            let cut = fit(&scratch, room);
+            let cut = uni::col_to_offset(&scratch, room);
             if cut == 0 {
                 continue;
             }
@@ -1524,19 +1489,6 @@ fn split_prompt(prompt: &str, out: &mut String, plain: &mut String) {
         }
         rest = &escape[escape.ceil_char_boundary(end)..];
     }
-}
-
-/// Bytes of `s` (sanitized) that fit `room` columns, whole clusters.
-fn fit(s: &str, room: usize) -> usize {
-    let mut used = 0;
-    for (i, g) in uni::grapheme_indices(s) {
-        let w = uni::grapheme_cols(g);
-        if used + w > room {
-            return i;
-        }
-        used += w;
-    }
-    s.len()
 }
 
 /// `body[run]` of a painted row: token labels in the token style, the open
@@ -1666,12 +1618,9 @@ fn sgr(f: &mut Vec<u8>, s: Style) {
     let attributes = [
         s.bold.then_some(Sgr::Bold),
         s.dim.then_some(Sgr::Dim),
-        s.italic.then_some(Sgr::Italic),
-        s.underline.then_some(Sgr::Underline),
         s.fg.map(Sgr::Fg),
-        s.bg.map(Sgr::Bg),
     ];
-    let mut on = [Sgr::Reset; 6];
+    let mut on = [Sgr::Reset; 3];
     let mut n = 0;
     for attribute in attributes.into_iter().flatten() {
         on[n] = attribute;

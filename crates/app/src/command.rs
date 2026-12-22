@@ -95,6 +95,8 @@ pub(crate) enum Then {
     Nothing,
     /// Say what went wrong.
     Failed(String),
+    /// Say what the keys do, where there are any.
+    Keys,
     /// Print the [`models`] once they are known.
     Models,
     /// Start with an empty screen.
@@ -119,6 +121,7 @@ pub(crate) fn run(command: &Command<'_>, chat: &mut Chat, print: Print<'_>) -> T
                     Span::new(c.help, DIM),
                 ]);
             }
+            return Then::Keys;
         }
         (Id::Clear, _) => {
             chat.clear();

@@ -22,7 +22,7 @@ macro_rules! schema {
 schema! {
     "\"type\":\"string\"": String, Cow<'_, str>;
     "\"type\":\"boolean\"": bool;
-    "\"type\":\"integer\",\"minimum\":0": u32, u64;
+    "\"type\":\"integer\",\"minimum\":0": u64;
 }
 
 impl<T: Schema> Schema for Option<T> {

@@ -1,15 +1,11 @@
 //! The [`agent::Host`] of the CLI: requests go to `net`, calls to the tools,
 //! waits to `rt`.
 
-use std::future::Future;
-use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use agent::{Host, Response, Running, Tool};
 use llm::{Call, Error, Request, ToolResult};
-
-pub(crate) type Pending<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 
 /// The network and the tools, as an agent sees them.
 pub(crate) struct World {
@@ -37,7 +33,7 @@ impl agent::Body for Bytes {
 }
 
 impl Host for World {
-    type Sending = Pending<Result<Response<Bytes>, Error>>;
+    type Sending = os::BoxFuture<'static, Result<Response<Bytes>, Error>>;
     type Body = Bytes;
     type Tool = Box<dyn Running + Send>;
     type Sleep = rt::Sleep;

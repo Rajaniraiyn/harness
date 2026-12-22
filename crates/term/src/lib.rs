@@ -83,22 +83,6 @@ impl Tty {
             inner: unix::open_fds(input, output)?,
         })
     }
-
-    /// Unix job control (the app's Ctrl+Z, ISIG being off in raw mode):
-    /// cooked modes, stop with `SIGTSTP`; after `fg` raw mode and the enable
-    /// bytes are back before this returns, and the next
-    /// [`poll_event`](Terminal::poll_event) reports [`TermEvent::Resumed`].
-    /// A no-op elsewhere.
-    ///
-    /// # Errors
-    /// Restoring the modes failed (the stop happens anyway).
-    pub fn suspend(&mut self) -> io::Result<()> {
-        match &mut self.inner {
-            #[cfg(unix)]
-            Inner::Console(c) => c.suspend(),
-            _ => Ok(()),
-        }
-    }
 }
 
 impl Terminal for Tty {
@@ -127,8 +111,18 @@ impl Terminal for Tty {
         }
     }
 
+    fn has_job_control(&self) -> bool {
+        cfg!(unix) && self.is_interactive()
+    }
+
+    /// Cooked modes, stop with `SIGTSTP`; after `fg` raw mode and the enable
+    /// bytes are back before this returns.
     fn suspend(&mut self) -> io::Result<()> {
-        Tty::suspend(self)
+        match &mut self.inner {
+            #[cfg(unix)]
+            Inner::Console(c) => c.suspend(),
+            _ => Ok(()),
+        }
     }
 
     fn poll_event(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<TermEvent>> {

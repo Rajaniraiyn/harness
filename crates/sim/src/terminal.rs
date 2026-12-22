@@ -15,7 +15,7 @@
 use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::io;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll, Waker};
 
 use os::{Modes, Size, TermEvent};
@@ -178,7 +178,7 @@ impl SimTerminal {
 
 impl TermHandle {
     pub(crate) fn lock(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+        crate::lock(&self.state)
     }
 
     /// Run `f` on the screen.
@@ -546,6 +546,10 @@ impl os::Terminal for SimTerminal {
         drop(s);
         self.h.notify.bump();
         Poll::Ready(Ok(ev))
+    }
+
+    fn has_job_control(&self) -> bool {
+        true
     }
 
     fn suspend(&mut self) -> io::Result<()> {

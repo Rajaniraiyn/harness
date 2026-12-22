@@ -56,17 +56,14 @@ objc2-foundation = { workspace = true, features = [
 [target.'cfg(target_os = "macos")'.dependencies]
 libloading = { workspace = true }
 
-# Windows: WinHTTP (async callbacks) + iphlpapi / powrprof notifications.
+# Windows: WinHTTP (async callbacks); iphlpapi and powrprof are looked up at run time.
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Networking_WinHttp",
-    "Win32_NetworkManagement_IpHelper",
-    "Win32_NetworkManagement_Ndis",
+    # (Some WinHttp types are behind it.)
     "Win32_Networking_WinSock",
     "Win32_System_LibraryLoader",
-    "Win32_System_Power",
-    "Win32_UI_WindowsAndMessaging",
 ] }
 
 [target.'cfg(loom)'.dependencies]

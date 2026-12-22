@@ -5,7 +5,7 @@
 //! shows (a turn ending, a menu appearing) with virtual-time limits.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use os::Size;
@@ -169,10 +169,7 @@ struct Typist {
 
 impl Typist {
     fn stats(&self) -> std::sync::MutexGuard<'_, TypistStats> {
-        self.obs
-            .stats
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        crate::lock(&self.obs.stats)
     }
 
     async fn act(&mut self, act: Act, rng: &mut Rng) {

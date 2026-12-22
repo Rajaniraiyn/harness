@@ -1,15 +1,15 @@
 //! The one seam between the editor and Unicode tables.
 //!
 //! Normal builds use `text` (UAX #29 clusters, East Asian Width). Under Kani
-//! the same functions are an ASCII model (every char boundary is a cluster
-//! boundary except inside `\r\n`, one column per byte): the tables are out of
-//! scope for bounded proofs and crash the model checker, while the editor
-//! logic built on top of them is exactly what the proofs cover.
+//! an ASCII model stands in for what the proofs reach (every char boundary is
+//! a cluster boundary except inside `\r\n`): the tables are out of scope for
+//! bounded proofs and crash the model checker, while the editor logic built
+//! on top of them is exactly what the proofs cover.
+
+pub(crate) use text::{col_to_offset, cols, grapheme_end, grapheme_start};
 
 #[cfg(not(kani))]
-pub(crate) use text::{
-    col_to_offset, cols, grapheme_end, grapheme_start, is_boundary, next_boundary, prev_boundary,
-};
+pub(crate) use text::{is_boundary, next_boundary, prev_boundary};
 
 /// Word characters for word motions: alphanumeric or `_`.
 #[cfg(not(kani))]
@@ -18,10 +18,7 @@ pub(crate) fn is_word(c: char) -> bool {
 }
 
 #[cfg(kani)]
-pub(crate) use model::{
-    col_to_offset, cols, grapheme_end, grapheme_start, is_boundary, is_word, next_boundary,
-    prev_boundary,
-};
+pub(crate) use model::{is_boundary, is_word, next_boundary, prev_boundary};
 
 #[cfg(kani)]
 mod model {
@@ -62,30 +59,6 @@ mod model {
             at -= 1;
         }
         at
-    }
-
-    pub(crate) fn grapheme_end(s: &str, at: usize) -> usize {
-        if is_boundary(s, at) {
-            at.min(s.len())
-        } else {
-            next_boundary(s, at)
-        }
-    }
-
-    pub(crate) fn grapheme_start(s: &str, at: usize) -> usize {
-        if is_boundary(s, at) {
-            at.min(s.len())
-        } else {
-            prev_boundary(s, at)
-        }
-    }
-
-    pub(crate) fn cols(s: &str) -> usize {
-        s.len()
-    }
-
-    pub(crate) fn col_to_offset(line: &str, col: usize) -> usize {
-        floor(line, col)
     }
 
     pub(crate) fn is_word(c: char) -> bool {

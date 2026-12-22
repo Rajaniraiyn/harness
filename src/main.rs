@@ -60,8 +60,7 @@ fn run(prompt: Option<String>) -> Result<u8, String> {
         net,
         tools: vec![Box::new(shell::Shell::new())],
     };
-    let status = rt::run(app::run(caps, config)).map_err(|e| e.to_string())?;
-    Ok(u8::try_from(status).unwrap_or(1))
+    rt::run(app::run(caps, config)).map_err(|e| e.to_string())
 }
 
 /// What the model is told ahead of every conversation.

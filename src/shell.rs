@@ -146,7 +146,7 @@ impl Ends {
     fn text(mut self) -> String {
         if self.cut == 0 {
             self.head.extend(self.tail);
-            return String::from_utf8_lossy(&self.head).into_owned();
+            return String::from_utf8_lossy_owned(self.head);
         }
         let tail: Vec<u8> = self.tail.into();
         format!(

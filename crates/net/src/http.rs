@@ -102,8 +102,6 @@ impl StatusCode {
     pub const NO_CONTENT: Self = Self::constant(204);
     /// `304 Not Modified`.
     pub const NOT_MODIFIED: Self = Self::constant(304);
-    /// `401 Unauthorized`.
-    pub const UNAUTHORIZED: Self = Self::constant(401);
     /// `500 Internal Server Error`.
     pub const INTERNAL_SERVER_ERROR: Self = Self::constant(500);
 

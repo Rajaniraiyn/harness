@@ -232,7 +232,11 @@ pub(crate) fn prop_history_from_bytes(bytes: &[u8]) {
 /// Invariant 18 under any step / resize sequence.
 pub(crate) fn prop_menu(n: usize, ops: &[u8]) {
     let mut m = Menu::default();
-    m.open((0, 0), 0, (0..n).map(|_| Suggestion::default()).collect());
+    m.open(
+        SuggestKey { rev: 0, cursor: 0 },
+        0,
+        (0..n).map(|_| Suggestion::default()).collect(),
+    );
     m.check();
     for &op in ops {
         match op % 3 {

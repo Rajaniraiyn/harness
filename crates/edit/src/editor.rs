@@ -156,7 +156,7 @@ pub struct Editor {
     /// Esc hid the menu: no queries until the text changes.
     dismissed: Option<u64>,
     /// The `(rev, cursor)` last seen by [`Editor::wants_suggestions`].
-    asked: Option<(u64, usize)>,
+    asked: Option<SuggestKey>,
     search: Option<Search>,
     last_query: String,
     last: Last,
@@ -280,7 +280,7 @@ impl Editor {
         self.last = Last::Other;
         self.end_search(false);
         let moved = self.motion(|b| b.set_cursor(pos));
-        if self.menu.is_open() && self.menu.key() != Some((self.buf.rev(), self.buf.cursor())) {
+        if self.menu.is_open() && self.menu.key() != Some(self.key()) {
             self.menu.close();
             return Outcome::Changed;
         }
@@ -294,19 +294,24 @@ impl Editor {
     /// dismissed (until the text changes), during search, or right after a
     /// token (a finished mention is not a query).
     pub fn wants_suggestions(&mut self) -> Option<SuggestKey> {
-        let key = (self.buf.rev(), self.buf.cursor());
+        let key = self.key();
         if self.asked == Some(key) {
             return None;
         }
         self.asked = Some(key);
-        if self.search.is_some() || self.is_dismissed() || self.buf.token_ends_at(key.1) {
+        if self.search.is_some() || self.is_dismissed() || self.buf.token_ends_at(key.cursor) {
             self.menu.close();
             return None;
         }
-        Some(SuggestKey {
-            rev: key.0,
-            cursor: key.1,
-        })
+        Some(key)
+    }
+
+    /// What suggestions are for right now.
+    fn key(&self) -> SuggestKey {
+        SuggestKey {
+            rev: self.buf.rev(),
+            cursor: self.buf.cursor(),
+        }
     }
 
     /// The user hid the list for this very text.
@@ -324,17 +329,16 @@ impl Editor {
         start: usize,
         items: Vec<Suggestion>,
     ) -> bool {
-        let now = (self.buf.rev(), self.buf.cursor());
-        if (key.rev, key.cursor) != now {
+        if key != self.key() {
             return false;
         }
         let ok = self.search.is_none()
             && !self.is_dismissed()
-            && start <= now.1
+            && start <= key.cursor
             && self.buf.is_edit_point(start)
-            && !self.buf.token_ends_at(now.1);
+            && !self.buf.token_ends_at(key.cursor);
         if ok {
-            self.menu.open(now, start, items);
+            self.menu.open(key, start, items);
         } else {
             self.menu.close();
         }
@@ -367,7 +371,7 @@ impl Editor {
         } else {
             self.act(action, rows, last)
         };
-        if self.menu.is_open() && self.menu.key() != Some((self.buf.rev(), self.buf.cursor())) {
+        if self.menu.is_open() && self.menu.key() != Some(self.key()) {
             self.menu.close();
         }
         match out {
@@ -683,7 +687,7 @@ impl Editor {
             let (start, cursor) = (self.menu.start(), self.buf.cursor());
             assert_eq!(
                 self.menu.key(),
-                Some((self.buf.rev(), cursor)),
+                Some(self.key()),
                 "menu shown for another text or cursor"
             );
             assert!(

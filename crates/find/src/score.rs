@@ -248,7 +248,7 @@ impl<'a> Query<'a> {
         n.len() >= self.q.len() && n.bytes().zip(self.q).all(|(a, &b)| self.eq(a, b))
     }
 
-    /// Subsequence check over `h[from..]`, skipping ahead with memchr.
+    /// Subsequence check over `h[from..]`, skipping ahead to each byte's next place.
     /// Positions are where characters start: `end` and `stop` are starts of
     /// the last one.
     fn bounds<const ASCII: bool>(&self, h: &[u8], from: usize) -> Option<Bounds> {

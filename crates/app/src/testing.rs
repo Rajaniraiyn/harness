@@ -42,6 +42,8 @@ pub(crate) struct ScriptTerm {
     script: VecDeque<(Duration, TermEvent)>,
     wait: Option<rt::Sleep>,
     interactive: bool,
+    /// Ctrl+Z can stop the session, as on Unix.
+    pub(crate) job_control: bool,
     /// Reports 0×0, as a pty nobody sized does.
     sizeless: bool,
 }
@@ -60,6 +62,7 @@ impl ScriptTerm {
             script: VecDeque::new(),
             wait: None,
             interactive: true,
+            job_control: true,
             sizeless: false,
         }
     }
@@ -146,6 +149,10 @@ impl Terminal for ScriptTerm {
             s.bytes.extend_from_slice(restore);
         }
         Ok(())
+    }
+
+    fn has_job_control(&self) -> bool {
+        self.job_control
     }
 
     fn suspend(&mut self) -> io::Result<()> {

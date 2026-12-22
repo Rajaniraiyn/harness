@@ -78,7 +78,8 @@ bolero = "0.13"
 http = "1"
 loom = "0.7"
 unicode-segmentation = "1"
-unicode-width = "0.2"
+# Without `cjk`: its tables are for a width we do not ask for.
+unicode-width = { version = "0.2", default-features = false }
 # Workspace crates.
 json = { path = "crates/json" }
 json-derive = { path = "crates/json-derive" }
@@ -195,6 +196,7 @@ edit.opt-level = "s"
 find.opt-level = "s"
 json.opt-level = "z"
 llm.opt-level = "z"
+memchr.opt-level = "s"
 net.opt-level = "s"
 paint.opt-level = "s"
 rt.opt-level = "s"

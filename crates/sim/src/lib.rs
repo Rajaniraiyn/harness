@@ -23,6 +23,8 @@
 //! * [`runner`] — scenario names, determinism checks, the regression file;
 //!   the `dst` binary drives it.
 
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
 pub mod fs;
 pub mod keys;
 pub mod notify;
@@ -41,3 +43,8 @@ pub use fs::SimFs;
 pub use terminal::{SimTerminal, TermHandle};
 pub use transport::SimTransport;
 pub use world::Report;
+
+/// Lock `m`; a panicked task (a failure the run reports) leaves it usable.
+pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}

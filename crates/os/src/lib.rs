@@ -97,10 +97,13 @@ pub trait Terminal: Send {
     /// Wait for the next event. Cancel-safe: no bytes are lost if the caller
     /// stops polling.
     fn poll_event(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<TermEvent>>;
+    /// [`suspend`](Self::suspend) does something here.
+    fn has_job_control(&self) -> bool {
+        false
+    }
     /// Job control (Ctrl+Z with ISIG off in raw mode): give the terminal back
     /// and stop the process; it returns once continued, with raw mode back
-    /// on, and the next `poll_event` reports [`TermEvent::Resumed`]. A no-op
-    /// where the OS has no job control.
+    /// on, and the next `poll_event` reports [`TermEvent::Resumed`].
     ///
     /// # Errors
     /// Restoring the modes failed (the stop happens anyway).

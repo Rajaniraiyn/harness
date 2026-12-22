@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use llm::{Error, Provider};
 
-use crate::host::{Pending, failed, send};
+use crate::host::{failed, send};
 
 /// Pages of a model list worth reading.
 const MAX_PAGES: usize = 20;
@@ -30,7 +30,7 @@ type Found = (Vec<Offer>, Vec<String>);
 pub(crate) struct Models {
     providers: Vec<Arc<Provider>>,
     offers: Vec<Offer>,
-    listing: Option<Pending<Found>>,
+    listing: Option<os::BoxFuture<'static, Found>>,
 }
 
 impl Models {

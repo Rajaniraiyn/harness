@@ -31,9 +31,7 @@ pub(crate) fn parse_u64(v: &[u8]) -> Option<u64> {
 
 /// A URI host without IPv6 brackets (`[::1]` → `::1`).
 pub(crate) fn unbracket(host: &str) -> &str {
-    host.strip_prefix('[')
-        .and_then(|h| h.strip_suffix(']'))
-        .unwrap_or(host)
+    host.strip_circumfix('[', ']').unwrap_or(host)
 }
 
 /// A status whose response never has a body (1xx, 204, 304; RFC 9110 §6.4.1).

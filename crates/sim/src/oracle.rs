@@ -17,7 +17,7 @@ pub struct Outcome<'a> {
     /// The session.
     pub session: &'a Session,
     /// The app's result.
-    pub exit: &'a Result<i32, String>,
+    pub exit: &'a Result<u8, String>,
     /// The screen after the run.
     pub screen: &'a Screen,
     /// The screen just before the final Ctrl+D.
@@ -119,7 +119,7 @@ pub fn check(o: &Outcome<'_>) -> Vec<String> {
         let last = o.exchanges.iter().rfind(|e| e.turn == t);
         last.is_none_or(|e| !e.delivered() || e.plan.script.cut)
     });
-    let want = i32::from(s.flavor == Flavor::Piped && failed);
+    let want = u8::from(s.flavor == Flavor::Piped && failed);
     match o.exit {
         Ok(code) if *code == want => {}
         Ok(code) => bad.push(format!("exit status {code}, want {want}")),

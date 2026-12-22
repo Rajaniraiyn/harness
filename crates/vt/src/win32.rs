@@ -22,14 +22,6 @@ pub mod state {
     pub const LEFT_CTRL_PRESSED: u32 = 0x0008;
     /// Shift.
     pub const SHIFT_PRESSED: u32 = 0x0010;
-    /// Num Lock is on.
-    pub const NUMLOCK_ON: u32 = 0x0020;
-    /// Scroll Lock is on.
-    pub const SCROLLLOCK_ON: u32 = 0x0040;
-    /// Caps Lock is on.
-    pub const CAPSLOCK_ON: u32 = 0x0080;
-    /// An extended (enhanced) key.
-    pub const ENHANCED_KEY: u32 = 0x0100;
 }
 
 /// Virtual-key codes used here (WinUser.h).

@@ -200,7 +200,7 @@ fn runs(name: &str, a: &Args) -> Tally {
                         runner::run(name, seed)
                     }
                     .unwrap_or_else(|| unreachable!("checked"));
-                    let mut t = tally.lock().unwrap_or_else(PoisonError::into_inner);
+                    let mut t = sim::lock(&tally);
                     t.steps += r.steps;
                     t.virtual_time += r.virtual_time;
                     t.stale += u64::from(r.stale);

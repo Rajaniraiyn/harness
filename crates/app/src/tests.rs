@@ -205,7 +205,7 @@ fn env() -> os::Env {
 }
 
 struct Ran {
-    status: i32,
+    status: u8,
     seen: Arc<Mutex<Seen>>,
     fs: Arc<MemFs>,
 }
@@ -425,10 +425,21 @@ fn resize_and_suspend_keep_the_session_alive() {
         .bytes(Duration::from_secs(2), b"\x04");
     let r = session(8, term, Arc::new(MemFs::new()), &Arc::default(), config());
     assert_eq!(r.status, 0);
-    if !cfg!(windows) {
-        assert_eq!(r.seen.lock().unwrap().suspends, 1);
-    }
+    assert_eq!(r.seen.lock().unwrap().suspends, 1);
     assert!(r.has("long enough"), "{:?}", r.lines());
+}
+
+#[test]
+fn without_job_control_ctrl_z_ends_the_input() {
+    let mut term = ScriptTerm::new(40, 10)
+        .typed(MS, "kept")
+        .bytes(MS, b"\x1a") // Not on an empty line: nothing happens.
+        .bytes(MS, b"\x15\x1a")
+        .typed(MS, "never read");
+    term.job_control = false;
+    let r = session(8, term, Arc::new(MemFs::new()), &Arc::default(), config());
+    assert_eq!((r.status, r.seen.lock().unwrap().suspends), (0, 0));
+    assert!(!r.has("never read"), "{:?}", r.lines());
 }
 
 #[test]
@@ -580,7 +591,7 @@ fn a_found_line_is_laid_out_as_itself() {
 }
 
 /// Run a session on pipes: the status and what was written.
-fn piped(term: ScriptTerm, server: &Arc<Server>, config: Config) -> (i32, String) {
+fn piped(term: ScriptTerm, server: &Arc<Server>, config: Config) -> (u8, String) {
     let r = session(10, term, Arc::default(), server, config);
     let bytes = r.seen.lock().unwrap().bytes.clone();
     (r.status, String::from_utf8(bytes).unwrap())

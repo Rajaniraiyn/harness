@@ -211,9 +211,8 @@ impl ClientOptions {
         self
     }
 
-    /// Persist learned HTTP/3 support in this directory (relative = under
-    /// the per-user cache: `%LOCALAPPDATA%`, `$XDG_CACHE_HOME` or
-    /// `~/.cache`). Windows / Linux only; read in the background at client
+    /// Persist learned HTTP/3 support in this directory (an absolute path;
+    /// any other is ignored). Windows / Linux only; read in the background at client
     /// creation, written in the background when the last clone drops.
     #[must_use]
     pub fn alt_svc_dir(mut self, dir: impl Into<PathBuf>) -> Self {

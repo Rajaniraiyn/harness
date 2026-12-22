@@ -93,6 +93,19 @@ pub(crate) fn cursor_pos(start: Pos, body: &str, cur: usize, w: usize) -> Pos {
 /// The first boundary of `body` whose cluster starts on screen row `k` or
 /// later, and that position (`(body.len(), end)` if none).
 pub(crate) fn row_start(start: Pos, body: &str, w: usize, k: usize) -> (usize, Pos) {
+    if uni::plain_ascii(body) {
+        let i = (k.saturating_sub(start.row) * w.max(1)).saturating_sub(start.col);
+        return if i <= body.len() {
+            (i, linear(start, i, w))
+        } else {
+            (body.len(), start)
+        };
+    }
+    row_start_of_cells(start, body, w, k)
+}
+
+/// [`row_start`] of any text.
+pub(crate) fn row_start_of_cells(start: Pos, body: &str, w: usize, k: usize) -> (usize, Pos) {
     cells(start, body, w)
         .find(|&(_, p)| p.row >= k)
         .unwrap_or((body.len(), start))

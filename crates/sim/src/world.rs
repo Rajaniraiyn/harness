@@ -4,7 +4,7 @@
 use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rt::sim::{Policy, Sim, TraceEvent};
@@ -188,7 +188,7 @@ pub fn run_session(session: &Session, record: bool) -> Report {
             res
         })
     }));
-    let exit: Result<i32, String> = match result {
+    let exit: Result<u8, String> = match result {
         Ok(Ok(code)) => Ok(code),
         Ok(Err(e)) => Err(format!("io error: {e}")),
         Err(p) => Err(format!("panic: {}", panic_message(&*p))),
@@ -196,7 +196,7 @@ pub fn run_session(session: &Session, record: bool) -> Report {
     let screen = handle.screen();
     let snapshot = handle.snapshot();
     let tstats = handle.stats();
-    let ty = stats.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    let ty = crate::lock(&stats).clone();
     let exchanges = log.exchanges();
     let tools = log.tools();
     let panicked = sim.panicked();

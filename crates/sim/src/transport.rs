@@ -19,7 +19,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use llm::testing::{self, Asked, Script};
@@ -249,7 +249,7 @@ pub struct ServerLog {
 
 impl ServerLog {
     fn lock(&self) -> MutexGuard<'_, LogState> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+        crate::lock(&self.state)
     }
 
     /// A copy of every exchange so far.
@@ -597,7 +597,7 @@ impl Transport for SimTransport {
             let of = st.exchanges.iter().filter(|e| e.turn == turn);
             let rounds = of.filter(|e| e.delivered()).count();
             let fixed = st.fixed.get(&turn).cloned();
-            let mut rng = self.rng.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut rng = crate::lock(&self.rng);
             let plan = self.plan(&mut rng, fixed, index, rounds);
             let (body, silent, spoken) = match &plan.shape {
                 Shape::Status(code) => {
@@ -640,7 +640,7 @@ impl Transport for SimTransport {
         });
         tx.set_control(Arc::clone(&control) as Arc<dyn BodyControl>);
         let rng = {
-            let mut r = self.rng.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut r = crate::lock(&self.rng);
             Rng::new(r.next_u64())
         };
         let server = Server {
@@ -662,7 +662,7 @@ impl SimTransport {
     /// Answer with the models on offer, sometimes with an error.
     fn list(&self, claude: bool, tx: ChunkSender) {
         let (delay, ok) = {
-            let mut rng = self.rng.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut rng = crate::lock(&self.rng);
             (rng.ms(0, 300), !rng.chance(self.faults.status, 1000))
         };
         let (status, body) = if ok {

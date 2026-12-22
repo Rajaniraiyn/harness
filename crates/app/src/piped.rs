@@ -13,11 +13,11 @@ use crate::transcript::{Print, verdict};
 use crate::{Caps, Config};
 
 /// Status when any turn failed.
-const FAILED: i32 = 1;
+const FAILED: u8 = 1;
 
 /// Read lines until EOF, answering each. With a first message, answer only
 /// that and stop (stdin is not read).
-pub(crate) async fn run(caps: Caps, config: Config, first: Option<&str>) -> io::Result<i32> {
+pub(crate) async fn run(caps: Caps, config: Config, first: Option<&str>) -> io::Result<u8> {
     let Caps {
         mut term,
         net,
@@ -101,7 +101,7 @@ async fn line(term: &mut dyn Terminal, chat: &mut Chat, line: &str) -> io::Resul
     if let Some(command) = command::parse(line) {
         match command::run(&command, chat, &mut print) {
             Then::Exit => return Ok(None),
-            Then::Nothing | Then::Clear => {}
+            Then::Nothing | Then::Keys | Then::Clear => {}
             Then::Failed(why) => fail(&mut print, &why),
             Then::Models => {
                 let errors = poll_fn(|cx| chat.models.poll(cx)).await;

@@ -1,5 +1,7 @@
 //! Suggestions and the list state: selection and first visible row.
 
+use crate::editor::SuggestKey;
+
 /// Most suggestion rows shown at once (the painter may show fewer).
 pub const MAX_ROWS: usize = 6;
 
@@ -86,8 +88,8 @@ impl Suggestion {
 /// The suggestion list: open while it has items.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Menu {
-    /// `(rev, cursor)` the items were computed for.
-    key: Option<(u64, usize)>,
+    /// What the items were computed for.
+    key: Option<SuggestKey>,
     start: usize,
     items: Vec<Suggestion>,
     sel: usize,
@@ -150,11 +152,11 @@ impl Menu {
             .map(move |(i, s)| (s, i == sel))
     }
 
-    pub(crate) fn key(&self) -> Option<(u64, usize)> {
+    pub(crate) fn key(&self) -> Option<SuggestKey> {
         self.key
     }
 
-    pub(crate) fn open(&mut self, key: (u64, usize), start: usize, items: Vec<Suggestion>) {
+    pub(crate) fn open(&mut self, key: SuggestKey, start: usize, items: Vec<Suggestion>) {
         self.close();
         if !items.is_empty() {
             self.key = Some(key);
