@@ -43,6 +43,9 @@ pub(crate) struct Terminal {
 impl Terminal {
     pub(crate) fn start(cmd: &mut Command) -> Self {
         let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).expect("a pty");
+        // Else the program holds its own terminal open, and never hears that
+        // it is gone.
+        rustix::io::fcntl_setfd(&master, rustix::io::FdFlags::CLOEXEC).expect("cloexec");
         grantpt(&master).expect("grantpt");
         unlockpt(&master).expect("unlockpt");
         let name = ptsname(&master, Vec::new()).expect("ptsname");
