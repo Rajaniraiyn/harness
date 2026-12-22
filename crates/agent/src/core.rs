@@ -76,7 +76,10 @@ pub enum Outcome {
 }
 
 #[derive(Debug)]
-#[expect(clippy::large_enum_variant, reason = "there is one per conversation")]
+#[cfg_attr(
+    target_pointer_width = "64",
+    expect(clippy::large_enum_variant, reason = "there is one per conversation")
+)]
 enum State {
     Idle,
     /// A request is out; `retries` came before it.

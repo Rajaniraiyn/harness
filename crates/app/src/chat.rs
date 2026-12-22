@@ -133,6 +133,7 @@ pub(crate) struct Chat {
     begin: usize,
     offers: Vec<Offer>,
     listing: Option<Pending<Found>>,
+    warm: bool,
 }
 
 impl fmt::Debug for Chat {
@@ -159,6 +160,7 @@ impl Chat {
             begin: 0,
             offers: Vec::new(),
             listing: None,
+            warm: false,
         };
         let model = config.model.as_deref().or_else(|| {
             let first = config.providers.first()?;
@@ -238,6 +240,15 @@ impl Chat {
         self.turn = None;
         if let Some(agent) = &mut self.agent {
             agent.clear();
+        }
+    }
+
+    /// The user is up to something: load the OS's network stack while they
+    /// type. (Earlier, it would delay the first frame, and take memory from
+    /// sessions that never ask anything.)
+    pub(crate) fn warm_up(&mut self) {
+        if !std::mem::replace(&mut self.warm, true) {
+            self.world.client.warm_up();
         }
     }
 

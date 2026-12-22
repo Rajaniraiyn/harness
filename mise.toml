@@ -33,7 +33,9 @@ run = "scripts/q cargo build --release"
 [tasks.build-min]
 description = "Smallest release binary (nightly): std rebuilt without its backtrace symbolizer, no unwind tables, no panic locations (panic messages stay)."
 # The outliner shares repeated instruction runs: 9 KB less, 3 µs more CPU per key.
-env = { RUSTFLAGS = "-Zlocation-detail=none -Cforce-unwind-tables=no -Cllvm-args=-enable-machine-outliner=always" }
+# The inline threshold (5, what opt-level "z" uses, for all of it): 25 KB less, no
+# measurable CPU.
+env = { RUSTFLAGS = "-Zlocation-detail=none -Cforce-unwind-tables=no -Cllvm-args=-enable-machine-outliner=always -Cllvm-args=-inline-threshold=5" }
 run = '''
 host="$(rustc +nightly -vV | sed -n 's/^host: //p')"
 # Packed relative relocations (glibc 2.36+, 2022): about 10 KB less.
@@ -63,6 +65,8 @@ run = [
 [tasks.check-targets]
 description = "Type-check every OS backend from this host (Linux, macOS, Windows)"
 run = [
+  # The agent and what it is made of know no OS: they compile without one.
+  "scripts/q cargo clippy -p json -p sse -p llm -p agent --target wasm32-unknown-unknown -- -D warnings",
   "scripts/q cargo clippy --workspace --target x86_64-unknown-linux-gnu -- -D warnings",
   "scripts/q cargo clippy --workspace --target aarch64-apple-darwin -- -D warnings",
   "scripts/q cargo clippy --workspace --target x86_64-apple-darwin -- -D warnings",
@@ -104,7 +108,7 @@ description = "L4: bounded proofs with Kani: mise run prove [crate] (all crates 
 usage = 'arg "[crate]" default=""'
 run = '''
 if [ -n "{{usage.crate}}" ]; then scripts/q cargo kani -p {{usage.crate}} --output-format=terse
-else for c in text vt edit paint screen find rt net term app; do scripts/q cargo kani -p $c --output-format=terse || exit 1; done; fi
+else for c in json text vt edit paint screen find rt net term; do scripts/q cargo kani -p $c --output-format=terse || exit 1; done; fi
 '''
 
 [tasks.miri]
@@ -112,7 +116,7 @@ description = "L5: undefined-behaviour check of the pure crates under Miri"
 # Miri runs each input about 1000 times slower, so each property gets 20 random inputs or
 # 60 s, saved corpus included (`mise run test` replays the whole corpus natively).
 env = { MIRIFLAGS = "-Zmiri-disable-isolation", BOLERO_RANDOM_ITERATIONS = "20", BOLERO_RANDOM_TEST_TIME_MS = "60000" }
-run = "scripts/q cargo +nightly miri nextest run -j 12 --no-fail-fast -p text -p vt -p edit -p paint -p screen -p find"
+run = "scripts/q cargo +nightly miri nextest run -j 12 --no-fail-fast -p json -p sse -p llm -p agent -p text -p vt -p edit -p paint -p screen -p find"
 
 [tasks.loom]
 description = "L6: exhaustive concurrency models of the runtime's primitives"

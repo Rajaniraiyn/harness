@@ -54,7 +54,6 @@ fn run(prompt: Option<String>) -> Result<u8, String> {
         options = options.alt_svc_dir(dir);
     }
     let net = options.build().map_err(|e| format!("network: {e}"))?;
-    net.warm_up();
     let caps = app::Caps {
         term: Box::new(term),
         fs: Arc::new(term::RealFs),

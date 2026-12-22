@@ -394,6 +394,9 @@ impl Session {
     }
 
     fn action(&mut self, action: Action) -> io::Result<()> {
+        if matches!(action, Action::Insert(_) | Action::InsertText(_)) {
+            self.chat.warm_up();
+        }
         if action.uses_menu() {
             self.suggest();
         }
