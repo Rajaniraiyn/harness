@@ -68,9 +68,9 @@ pub(crate) fn prop_prose(pieces: &[String]) {
     assert_eq!(lines, want);
 }
 
-/// A tool's output, however it was cut: its first ten lines and its last,
-/// and how many are missing (never just one: it is shown). Tools running side by side show as if they ran
-/// one after the other.
+/// A tool's output, however it was cut: its first three lines and its last
+/// three, and how many are missing (never just one: it is shown). Tools
+/// running side by side show as if they ran one after the other.
 pub(crate) fn prop_output(tools: &[Vec<String>], order: &[u8]) {
     let tools = &tools[..tools.len().min(4)];
     let start = |nth: usize| Event::Started {
@@ -108,18 +108,20 @@ pub(crate) fn prop_output(tools: &[Vec<String>], order: &[u8]) {
         let lines = shown([start(nth), output(nth, &all), finish(nth)]);
         let count = all.lines().count();
         let more = lines.iter().any(|l| l.starts_with("  \u{2026} "));
-        assert_eq!(count > 12, more, "{count} lines: {lines:?}");
+        assert_eq!(count > 7, more, "{count} lines: {lines:?}");
         if !more {
             assert_eq!(lines.len(), count + 1, "{lines:?}");
         }
-        assert!(lines.len() <= 13, "{lines:?}");
-        if let Some(last) = all.lines().last().filter(|l| l.len() < 1_000) {
-            let last = last.trim_end_matches('\r');
-            assert!(
-                lines
-                    .last()
-                    .is_some_and(|l| l.trim_start().ends_with(last.trim_start()))
-            );
+        assert!(lines.len() <= 8, "{lines:?}");
+        let ends = |shown: &str, said: &str| {
+            let said = said.trim_end_matches('\r');
+            said.len() >= 1_000 || shown.trim_start().ends_with(said.trim_start())
+        };
+        for (shown, said) in lines[1..].iter().zip(all.lines()).take(3) {
+            assert!(ends(shown, said), "{said:?}: {lines:?}");
+        }
+        for (shown, said) in lines[1..].iter().rev().zip(all.lines().rev()).take(3) {
+            assert!(ends(shown, said), "{said:?}: {lines:?}");
         }
         apart.extend(lines);
     }

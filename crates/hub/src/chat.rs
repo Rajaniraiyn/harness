@@ -33,7 +33,7 @@ pub(crate) struct Chat {
     /// `None` until a model is chosen.
     agent: Option<Agent>,
     turn: Option<Turn<World>>,
-    /// Where the current turn starts in the log.
+    /// Where the last turn begins in the log.
     begin: usize,
 }
 
@@ -135,6 +135,7 @@ impl Chat {
     /// Forget the conversation (and stop the turn).
     pub(crate) fn clear(&mut self) {
         self.turn = None;
+        self.begin = 0;
         if let Some(agent) = &mut self.agent {
             agent.clear();
         }
@@ -150,19 +151,41 @@ impl Chat {
         self.turn.is_some()
     }
 
-    /// Say `text`. `false`: there is no model to say it to.
-    pub(crate) fn start(&mut self, text: &str) -> bool {
+    /// Say `texts`. `false`: there is no model to say it to.
+    pub(crate) fn start<'a>(&mut self, texts: impl Iterator<Item = &'a str>) -> bool {
         self.cancel();
         let Some(agent) = &mut self.agent else {
             return false;
         };
         self.begin = agent.log().len();
-        self.turn = Some(Turn::start(agent, &mut self.world, vec![Part::from(text)]));
+        let content = texts.map(Part::from).collect();
+        self.turn = Some(Turn::start(agent, &mut self.world, content));
         true
     }
 
-    /// The next thing that happens in the turn; pending without one.
-    pub(crate) fn poll_event(&mut self, cx: &mut Context<'_>) -> Poll<Event> {
+    /// Say `text` as soon as the turn under way can take it.
+    pub(crate) fn steer(&mut self, text: &str) {
+        if let Some(agent) = &mut self.agent {
+            agent.steer(text.into());
+        }
+    }
+
+    /// Take back what it did not take yet.
+    pub(crate) fn unsteer(&mut self) {
+        if let Some(agent) = &mut self.agent {
+            agent.unsteer();
+        }
+    }
+
+    /// How many of those texts it did not take yet.
+    pub(crate) fn waiting(&self) -> usize {
+        self.agent.as_ref().map_or(0, Agent::waiting)
+    }
+
+    /// The next thing that happens in the turn; pending without one. `None`:
+    /// it took what was said meanwhile, but for what is
+    /// [`waiting`](Self::waiting).
+    pub(crate) fn poll_event(&mut self, cx: &mut Context<'_>) -> Poll<Option<Event>> {
         let (Some(turn), Some(agent)) = (&mut self.turn, &mut self.agent) else {
             return Poll::Pending;
         };
@@ -174,9 +197,10 @@ impl Chat {
     }
 
     /// `event` as front ends hear of it.
-    fn told(&self, event: agent::Event) -> Event {
+    fn told(&self, event: agent::Event) -> Option<Event> {
         use agent::Event as E;
-        match event {
+        Some(match event {
+            E::Heard => return None,
             E::Text(text) => Event::Text { text },
             E::Thinking(text) => Event::Thinking { text },
             E::Calling(name) => Event::Calling { name },
@@ -198,9 +222,9 @@ impl Chat {
             },
             E::Done(outcome) => Event::Done {
                 error: verdict(&outcome),
-                usage: self.usage(),
+                usage: self.turn_usage(),
             },
-        }
+        })
     }
 
     /// Stop the turn; what was said stays said.
@@ -216,21 +240,30 @@ impl Chat {
         tool.map_or_else(String::new, |t| t.title(input))
     }
 
-    /// Tokens of the turn that ran last: the context as its last request
-    /// had it, and all output.
-    pub(crate) fn usage(&self) -> Usage {
+    /// Tokens of the turn that ran last.
+    pub(crate) fn turn_usage(&self) -> Usage {
+        self.count(self.begin).1
+    }
+
+    /// Input tokens of the last request that said, and those of all.
+    pub(crate) fn usage(&self) -> (u64, Usage) {
+        self.count(0)
+    }
+
+    fn count(&self, begin: usize) -> (u64, Usage) {
         let log = self.agent.as_ref().map_or(&[][..], |a| a.log());
-        let mut total = Usage::default();
-        for m in log.get(self.begin..).unwrap_or_default() {
+        let (mut context, mut total) = (0, Usage::default());
+        for m in log.get(begin..).unwrap_or_default() {
             if let Message::Assistant(reply) = m {
-                total = Usage {
-                    input: reply.usage.input,
-                    cached: reply.usage.cached,
-                    output: total.output + reply.usage.output,
-                };
+                if reply.usage.input > 0 {
+                    context = reply.usage.input;
+                }
+                total.input += reply.usage.input;
+                total.cached += reply.usage.cached;
+                total.output += reply.usage.output;
             }
         }
-        total
+        (context, total)
     }
 
     /// Assert the conversation's invariants.

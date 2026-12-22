@@ -19,7 +19,7 @@ use std::task::{Context, Poll};
 use edit::{Action, Editor, Outcome, Rows};
 use os::{Modes, TermEvent, Terminal};
 use paint::{Painter, Span, Style};
-use proto::{Event, Info, Tell, Usage};
+use proto::{Ask, Event, Info, Tell, Usage};
 
 use crate::Caps;
 use crate::command::{self, Command, Exit, Id, Then};
@@ -28,6 +28,15 @@ use crate::mention::Mentions;
 use crate::picker::{Picked, Picker};
 use crate::save::Saver;
 use crate::transcript::{DIM, ERROR, Transcript, tokens};
+
+/// Between two turns.
+const RULE: &str = "\u{2500}\u{2500}\u{2500}\u{2500}";
+/// Waiting messages shown above the input; of more, how many.
+const QUEUED: usize = 3;
+/// Bytes of such a message looked at: no row is as wide.
+const QUEUED_BYTES: usize = 1 << 10;
+/// A line above the input: a dim piece of text, and a styled one.
+type Note = (String, String, Style);
 
 /// What `/help` says about keys.
 const KEYS: &str =
@@ -104,7 +113,8 @@ struct Session {
     dirty: bool,
     size: os::Size,
     transcript: Transcript,
-    /// Lines submitted during a reply.
+    /// Lines that wait for the turn to end: commands, and what comes after
+    /// them.
     queue: VecDeque<String>,
     /// The hub owes an answer to a command.
     waiting: bool,
@@ -117,6 +127,15 @@ struct PaintRows<'a> {
     painter: &'a mut Painter,
     prompt: &'a str,
     size: paint::Size,
+}
+
+/// The first line of `text`, marked if there are more.
+fn first_line(text: &str) -> String {
+    let text = &text[..text.floor_char_boundary(QUEUED_BYTES)];
+    match text.split_once('\n') {
+        Some((first, _)) => format!("{first} \u{2026}"),
+        None => text.to_owned(),
+    }
 }
 
 fn labels(tokens: &[edit::Token]) -> Vec<paint::Token<'_>> {
@@ -192,8 +211,7 @@ impl Session {
     async fn main(&mut self, first: Option<&str>) -> io::Result<()> {
         self.banner();
         if let Some(msg) = first {
-            self.echo_user(msg);
-            self.message(msg);
+            self.core.say(msg.trim(), false);
         } else {
             // The prompt shows before the disk answers; keys wait in the
             // terminal meanwhile.
@@ -412,6 +430,8 @@ impl Session {
                 if cancel {
                     self.core.cancel();
                     Ok(())
+                } else if action == Action::MoveUp && self.unsay() {
+                    Ok(())
                 } else {
                     self.action(action)
                 }
@@ -556,10 +576,11 @@ impl Session {
         if self.is_busy() && !line.is_empty() && !exit {
             // Nothing may land between the lines of the reply streaming
             // above: the input leaves the region (no final frame), the
-            // prompt says it is queued, and it is echoed and run when the
-            // reply ends.
+            // prompt says it is queued, and it is echoed once the model
+            // hears it, or the command runs.
             self.editor.new_line();
             self.queue.push_back(text);
+            self.next_line();
             self.dirty = true;
             return;
         }
@@ -577,7 +598,7 @@ impl Session {
     fn run_line(&mut self, line: &str) {
         match command::parse(line) {
             Some(command) => self.command(&command),
-            None => self.message(line),
+            None => self.core.say(line, true),
         }
     }
 
@@ -621,12 +642,6 @@ impl Session {
 
     // ── turns ────────────────────────────────────────────────────────────
 
-    fn message(&mut self, text: &str) {
-        self.transcript = Transcript::default();
-        self.dirty = true;
-        self.core.say(text.trim());
-    }
-
     /// The hub said this.
     fn told(&mut self, tell: Tell) {
         self.dirty = true;
@@ -654,6 +669,16 @@ impl Session {
                 }
                 self.next_line();
             }
+            Tell::Usage { context, usage } => {
+                self.waiting = false;
+                self.say(&crate::transcript::usage(context, usage), DIM);
+                self.painter.command_done(Some(0));
+                self.next_line();
+            }
+            Tell::Unsaid { kept, texts } => {
+                self.core.unsaid(kept, texts.len());
+                self.edit_queue(texts);
+            }
             // Another session: its model follows, then all that was said.
             Tell::Opened { .. } => {
                 self.transcript = Transcript::default();
@@ -665,11 +690,16 @@ impl Session {
 
     fn event_told(&mut self, event: Event) {
         match event {
-            Event::Said { by, .. } if self.core.is_me(by) => {}
-            // Somebody else's, or from before we came.
-            Event::Said { text, .. } => {
+            Event::Said { by, text } => {
+                self.end_transcript();
+                // In the middle of a turn, like all that comes after
+                // something else.
+                self.transcript
+                    .part(&mut |line| self.painter.print_above(line));
                 self.transcript = Transcript::default();
-                self.echo_user(&text);
+                if !self.core.is_shown(by) {
+                    self.echo_user(&text);
+                }
             }
             Event::Cancelled { usage } => {
                 self.end_transcript();
@@ -706,24 +736,83 @@ impl Session {
 
     /// The turn ended with this exit status.
     fn end_turn(&mut self, status: i32, usage: Usage) {
-        if usage != Usage::default() {
-            self.say(&tokens(usage), DIM);
-        }
         self.transcript = Transcript::default();
         self.painter.command_done(Some(status));
+        // What is said next is set apart. (Short, so that a narrower window
+        // does not fold it.)
+        if usage == Usage::default() {
+            self.say(RULE, DIM);
+        } else {
+            self.say(&format!("{RULE} {}", tokens(usage)), DIM);
+        }
         self.next_line();
     }
 
-    /// Queued lines, in order, until one has to be waited for (or exits).
+    /// Queued lines, in order, until one has to wait (or exits). Messages
+    /// do not wait for the turn to end: the model hears them in the middle.
     fn next_line(&mut self) {
-        while !self.is_busy()
+        while !self.waiting
             && self.quit.is_none()
             && self.picker.is_none()
             && let Some(next) = self.queue.pop_front()
         {
-            self.echo_user(next.trim());
-            self.run_line(next.trim());
+            let line = next.trim();
+            if command::parse(line).is_none() {
+                self.core.say(line, false);
+            } else if self.core.is_busy() {
+                self.queue.push_front(next);
+                break;
+            } else {
+                self.echo_user(line);
+                self.run_line(line);
+            }
         }
+    }
+
+    /// On the first row: what waits goes back into the input. Whether
+    /// anything does.
+    fn unsay(&mut self) -> bool {
+        let ed = &self.editor;
+        if self.picker.is_some() || ed.menu().is_some() || ed.search().is_some() {
+            return false;
+        }
+        let mut rows = PaintRows {
+            size: paint::Size::new(self.size.cols, self.size.rows),
+            prompt: PROMPT,
+            painter: &mut self.painter,
+        };
+        let above = rows.move_rows(ed.text(), ed.tokens(), ed.cursor(), 1, true);
+        if above.is_some() || self.queued().next().is_none() {
+            return false;
+        }
+        if self.core.queued().next().is_some() {
+            // The model may hear it just now: the hub knows.
+            self.core.ask(&Ask::Unsay);
+        } else {
+            self.edit_queue(Vec::new());
+        }
+        true
+    }
+
+    /// `lines` and what waits here go in front of what is being typed.
+    fn edit_queue(&mut self, mut lines: Vec<String>) {
+        lines.extend(self.queue.drain(..));
+        if lines.is_empty() {
+            return;
+        }
+        if !self.editor.text().is_empty() {
+            // What is being typed follows on a line of its own.
+            lines.push(String::new());
+        }
+        let text = lines.join("\n");
+        for action in [
+            Action::MoveBufStart,
+            Action::InsertText(text),
+            Action::MoveBufEnd,
+        ] {
+            self.editor.apply(action);
+        }
+        self.dirty = true;
     }
 
     // ── painting ─────────────────────────────────────────────────────────
@@ -780,29 +869,47 @@ impl Session {
         self.dirty = true;
     }
 
-    /// The hint under the input: styled pieces.
-    fn footer(&self) -> Option<Vec<(String, Style)>> {
+    /// What is above the input: what is being searched, or what the turn is
+    /// doing and which messages wait for it.
+    fn notes(&self) -> Vec<Note> {
+        let note = |text: String| (text, String::new(), DIM);
         if self.picker.is_some() {
-            return Some(vec![("Enter picks \u{b7} Esc goes back".to_owned(), DIM)]);
+            return vec![note("Enter picks \u{b7} Esc goes back".to_owned())];
         }
         if let Some(s) = self.editor.search() {
-            let entry = s
-                .hit()
-                .and_then(|(i, _)| self.editor.history().get(i))
-                .unwrap_or("");
-            let entry = entry.split('\n').next().unwrap_or("");
+            let hit = s.hit().and_then(|(i, _)| self.editor.history().get(i));
             let label = if s.failed() {
                 "failed search"
             } else {
                 "search"
             };
-            return Some(vec![
-                (format!("({label}) '{}': ", s.query()), DIM),
-                (entry.to_owned(), Style::PLAIN),
-            ]);
+            let label = format!("({label}) '{}': ", s.query());
+            return vec![(label, first_line(hit.unwrap_or_default()), Style::PLAIN)];
         }
-        let hint = || format!("\u{2026} {} (Esc to cancel)", self.transcript.status());
-        self.core.is_busy().then(|| vec![(hint(), DIM)])
+        let mut notes = Vec::new();
+        let queued = self.queued().count();
+        if self.core.is_busy() {
+            let esc = match queued {
+                0 => "Esc to cancel",
+                _ => "Esc to stop here and send this",
+            };
+            let status = self.transcript.status();
+            notes.push(note(format!("\u{2026} {status} ({esc})")));
+        }
+        // (Never "1 more": the message takes no more room.)
+        let shown = if queued <= QUEUED + 1 { queued } else { QUEUED };
+        let lines = self.queued().take(shown);
+        notes.extend(lines.map(|line| (PROMPT.to_owned(), first_line(line), DIM)));
+        if shown < queued {
+            let more = format!("  \u{2026} {} more", queued - shown);
+            notes.push(note(more));
+        }
+        notes
+    }
+
+    /// What was submitted and waits, first to last.
+    fn queued(&self) -> impl Iterator<Item = &String> {
+        self.core.queued().chain(&self.queue)
     }
 
     fn frame(&mut self) {
@@ -830,20 +937,22 @@ impl Session {
             Mode::Frame => self.transcript.live(),
             _ => Span::default(),
         };
-        let footer = if finish { None } else { self.footer() };
-        let footer: Vec<Span<'_>> = footer
+        // A region that is left behind keeps none.
+        let notes = match mode {
+            Mode::Frame => self.notes(),
+            _ => Vec::new(),
+        };
+        let notes: Vec<[Span<'_>; 2]> = notes
             .iter()
-            .flatten()
-            .map(|(t, s)| Span::new(t, *s))
+            .map(|(label, text, style)| [Span::new(label, DIM), Span::new(text, *style)])
             .collect();
-        let placeholder = match self.queue.len() {
-            0 => PLACEHOLDER.to_owned(),
-            1 => "1 message queued".to_owned(),
-            n => format!("{n} messages queued"),
+        let placeholder = match self.queued().next() {
+            None => PLACEHOLDER,
+            Some(_) => "\u{2191} to edit what waits",
         };
         let (ed, prompt, placeholder) = match &self.picker {
             Some(p) => (&p.editor, p.question.prompt, p.question.hint),
-            None => (&self.editor, PROMPT, &*placeholder),
+            None => (&self.editor, PROMPT, placeholder),
         };
         let tokens = labels(ed.tokens());
         let items: Vec<paint::Item<'_>> = ed.menu().map_or_else(Vec::new, |m| {
@@ -870,7 +979,7 @@ impl Session {
             tokens: &tokens,
             placeholder,
             menu,
-            footer: &footer,
+            notes: &notes,
             live,
             unchanged: same.then_some(paint::Unchanged {
                 head: unchanged.head,

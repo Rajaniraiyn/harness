@@ -33,7 +33,13 @@ There are no flags to learn; the environment says the rest (`harness --help`):
 In the conversation, `/help` lists the commands: `/model`, `/effort` (how hard
 the model thinks) and `/resume` show what there is to pick from in place of
 the input line, or take the answer at once (`/model opus`, `/effort high`,
-`/resume 2`); `/clear`, `/exit`. They work through a pipe too:
+`/resume 2`); `/usage` counts the tokens; `/clear`, `/exit`.
+
+What you send while the model works waits above the input line and reaches it
+with its next step. Up takes it back to edit; Esc stops the reply and sends it
+now.
+
+Commands work through a pipe too:
 
 ```sh
 printf '/effort high\nfind the bug in src/shell.rs' | harness
@@ -42,6 +48,13 @@ printf '/effort high\nfind the bug in src/shell.rs' | harness
 To look around without a key, `mise run play` starts it against scripted
 replies on this machine: ask it to "summarize this repo", or "what is the
 meaning of life".
+
+On Linux, `mise run key` keeps an Anthropic key in the login keyring (it asks
+for it; `--forget` removes it), and `mise run live` starts harness with it.
+The key is in no file and no other program's environment. `live` costs money.
+
+The nearest `AGENTS.md` (or `CLAUDE.md`) up to the repository's top is pointed
+out to the model, which reads it itself.
 
 The agent runs shell commands without asking and without a sandbox.
 

@@ -1,7 +1,7 @@
 //! Inline painter: prompt region frames and transcript printed into scrollback (pure).
 //!
 //! The painter owns a *region* of the terminal: the rows from where the
-//! prompt starts down to the input, the suggestion menu and a footer hint.
+//! prompt starts down to the input and the suggestion menu.
 //! Every call appends the bytes to write (one write per call) to a caller's
 //! `Vec<u8>`; nothing here touches the terminal itself.
 //!
@@ -238,9 +238,9 @@ pub struct View<'a> {
     pub placeholder: &'a str,
     /// Suggestions under the input.
     pub menu: Option<Menu<'a>>,
-    /// A hint line at the bottom of the region, if not empty (dropped first
-    /// when short).
-    pub footer: &'a [Span<'a>],
+    /// Lines above the input, under the live one, each cut to one row (the
+    /// last are dropped when short).
+    pub notes: &'a [[Span<'a>; 2]],
     /// An unfinished line above the input: its last rows, at most half the
     /// screen's.
     pub live: Span<'a>,
@@ -310,26 +310,27 @@ impl Dim {
 pub struct Shown {
     /// Rows of the unfinished line.
     pub live: usize,
+    /// Rows of the lines above the input.
+    pub notes: usize,
     /// Input rows.
     pub input: usize,
     /// Suggestion rows.
     pub menu: usize,
-    /// Footer rows.
-    pub footer: usize,
 }
 
-/// Rows for (input budget, menu, footer) at height `h`.
+/// Rows for (input budget, menu, lines above the input) at height `h`. The
+/// menu goes first; the lines above get half of the rest at most.
 pub(crate) fn budget(
     h: usize,
     max_rows: usize,
     items: usize,
-    footer: bool,
+    above: usize,
 ) -> (usize, usize, usize) {
     let h = h.max(1);
     let menu = items.min(MENU_ROWS).min(h - 1);
-    let footer = usize::from(footer && h - menu >= 2);
-    let input = max_rows.min(h - menu - footer).max(1);
-    (input, menu, footer)
+    let above = above.min((h - menu) / 2);
+    let input = max_rows.min(h - menu - above).max(1);
+    (input, menu, above)
 }
 
 /// Visible screen rows `top..end` of `total` around row `cur`: scrolls only
@@ -633,7 +634,7 @@ impl Painter {
 
     /// Rows a page motion moves at `size`.
     pub fn page_rows(&self, size: Size) -> usize {
-        let (input, _, _) = budget(Dim::of(size).h, self.max_rows, 0, false);
+        let (input, _, _) = budget(Dim::of(size).h, self.max_rows, 0, 0);
         input.saturating_sub(1).max(1)
     }
 
@@ -662,15 +663,15 @@ impl Painter {
         self.paint(view, Dim::of(size), out, false);
     }
 
-    /// Final frame: the whole input (no window, menu, placeholder or footer),
+    /// Final frame: the whole input (no window, menu or placeholder),
     /// then the cursor on a fresh line below it. OSC 133 `C` follows.
     pub fn finish(&mut self, view: &View<'_>, size: Size, out: &mut Vec<u8>) {
         self.paint(view, Dim::of(size), out, true);
     }
 
-    /// Leave the region as it is (minus menu and footer) and put the cursor
+    /// Leave the region as it is (minus the menu) and put the cursor
     /// on a fresh line below the input (before suspending, on Ctrl+C, …).
-    /// Paint it without a live line first, or that stays too.
+    /// Paint it without a live or status line first, or those stay too.
     pub fn leave(&mut self, out: &mut Vec<u8>) {
         if !self.region {
             return;
@@ -771,11 +772,12 @@ impl Painter {
             );
             assert!(s.menu <= MENU_ROWS.min(d.h - 1), "menu rows: {s:?}");
             assert!(
-                s.live + s.input + s.menu + s.footer <= d.h,
+                s.live + s.notes + s.input + s.menu <= d.h,
                 "frame fits the height: {s:?} in {d:?}"
             );
             assert!(s.live <= d.h / 2, "live rows: {s:?} in {d:?}");
-            let input = s.live..s.live + s.input;
+            let top = s.live + s.notes;
+            let input = top..top + s.input;
             assert!(input.contains(&self.body_end), "body ends on an input row");
             assert!(input.contains(&self.cursor.row), "cursor on an input row");
         }
@@ -953,7 +955,7 @@ impl Painter {
         if let Some(m) = &view.menu {
             (m, cursor).hash(&mut h);
         }
-        (view.footer, view.live.style).hash(&mut h);
+        (view.notes, view.live.style).hash(&mut h);
         (self.max_rows, self.caps).hash(&mut h);
         h.finish()
     }
@@ -1031,11 +1033,11 @@ impl Painter {
         } else {
             view.menu.map_or(0, |m| m.items.len())
         };
-        let (input, menu_rows, footer_rows) = budget(
+        let (input, menu_rows, notes) = budget(
             d.h,
             if finish { usize::MAX } else { self.max_rows },
             items,
-            !finish && !view.footer.is_empty(),
+            if finish { 0 } else { view.notes.len() },
         );
         let cur = self.row_top(crow) + cpos.row;
         let all = self.row_top(self.rows.len());
@@ -1047,7 +1049,7 @@ impl Painter {
         if menu_rows > 0 {
             wend = (cur + 1).clamp(wtop + 1, wend);
         }
-        let room = d.h - (wend - wtop).min(d.h) - menu_rows - footer_rows;
+        let room = d.h - (wend - wtop).min(d.h) - notes - menu_rows;
         let was = std::mem::take(&mut self.live);
         let tail = if finish {
             Tail::default()
@@ -1055,8 +1057,9 @@ impl Painter {
             Tail::of(view.live.text, &mut self.live, d.w, room.min(d.h / 2))
         };
         let live_rows = tail.rows;
+        let top = live_rows + notes;
         let target = Pos {
-            row: live_rows + cur - wtop,
+            row: top + cur - wtop,
             col: cpos.col,
         };
         let fp = self.fingerprint(view, cursor);
@@ -1085,15 +1088,15 @@ impl Painter {
         if live_rows > 0 {
             self.tail.end = self.paint_live(&mut body, view.live.style, tail.from);
         }
-        let end = live_rows + self.body(view, cursor, &mut body, (wtop, wend, all), finish);
+        for note in &view.notes[..notes] {
+            self.paint_note(&mut body, note);
+            body.extend_from_slice(b"\r\n");
+        }
+        let end = top + self.body(view, cursor, &mut body, (wtop, wend, all), finish);
         if menu_rows > 0
             && let Some(m) = &view.menu
         {
             self.paint_menu(&mut body, view, m, menu_rows);
-        }
-        if footer_rows > 0 {
-            body.extend_from_slice(b"\r\n");
-            self.paint_footer(&mut body, view.footer);
         }
         out.extend_from_slice(&body);
         self.body = body;
@@ -1101,7 +1104,7 @@ impl Painter {
             self.finished(out);
             return;
         }
-        move_rows(out, end + menu_rows + footer_rows, target.row);
+        move_rows(out, end + menu_rows, target.row);
         Seq::Column(target.col + 1).write(out);
         self.end(out);
         self.region = true;
@@ -1112,9 +1115,9 @@ impl Painter {
         self.force = false;
         self.last = Shown {
             live: live_rows,
+            notes,
             input: wend - wtop,
             menu: menu_rows,
-            footer: footer_rows,
         };
     }
 
@@ -1432,8 +1435,8 @@ impl Painter {
         end
     }
 
-    /// The footer, cut to stay short of the last column.
-    fn paint_footer(&mut self, f: &mut Vec<u8>, line: &[Span<'_>]) {
+    /// A line above the input, cut to stay short of the last column.
+    fn paint_note(&mut self, f: &mut Vec<u8>, line: &[Span<'_>]) {
         let mut room = self.dim.w - 1;
         let mut scratch = std::mem::take(&mut self.rp.scratch);
         for span in line {

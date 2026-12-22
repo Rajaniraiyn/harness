@@ -422,7 +422,7 @@ fn a_session_at_the_terminal() {
                     t.keys(text);
                     t.type_in(b"\r");
                     t.wait("THE END");
-                    t.wait(" out");
+                    t.wait("\u{2500}\u{2500}");
                 };
 
                 t.keys(&"A question that wraps, with 東京 and some naïve words in it. ".repeat(6));
@@ -533,13 +533,13 @@ fn terminals_share_a_hub() {
     let dir = server.dir.canonicalize().expect("its path");
     assert!(shown.contains("slept"), "{shown}");
     assert!(shown.contains(&*dir.to_string_lossy()), "{shown}");
-    third.wait(" out");
+    third.wait("\u{2500}\u{2500}");
     third.type_in(b"\x04");
     assert_eq!(third.end(), Some(0));
     assert_eq!(server.calls().len(), 2, "asked once, and with the result");
 
     // Not at once, but soon.
-    let socket = runtime.join("harness/hub-1.sock");
+    let socket = runtime.join("harness/hub-2.sock");
     assert!(socket.exists(), "one hub, still there");
     let start = Instant::now();
     while socket.exists() {

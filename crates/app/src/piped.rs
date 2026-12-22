@@ -10,7 +10,7 @@ use proto::{Event, Tell};
 use crate::Caps;
 use crate::command::{self, Id, Then};
 use crate::core::Core;
-use crate::transcript::Print;
+use crate::transcript::{self, Print};
 
 /// Status when any turn failed.
 const FAILED: u8 = 1;
@@ -109,7 +109,7 @@ async fn line(term: &mut dyn Terminal, core: &mut Core, line: &str) -> io::Resul
         ok = false;
     };
     let Some(command) = command::parse(line) else {
-        core.say(line);
+        core.say(line, true);
         return answer(term, core).await.map(Some);
     };
     match command::run(&command, core, &mut print) {
@@ -122,6 +122,9 @@ async fn line(term: &mut dyn Terminal, core: &mut Core, line: &str) -> io::Resul
                 Tell::Answer { error: None } => {
                     let model = crate::core::title(&core.model);
                     print(&[Span::plain("model: "), Span::plain(&model)]);
+                }
+                Tell::Usage { context, usage } => {
+                    print(&[Span::plain(&transcript::usage(context, usage))]);
                 }
                 Tell::Event {
                     event: Event::Cleared,

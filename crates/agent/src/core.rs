@@ -99,6 +99,8 @@ pub struct Agent {
     config: Config,
     model: Model,
     log: Vec<Message>,
+    /// Said during the turn, for the next request.
+    waiting: Vec<Part>,
     state: State,
 }
 
@@ -109,6 +111,7 @@ impl Agent {
             config,
             model,
             log: Vec::new(),
+            waiting: Vec::new(),
             state: State::Idle,
         }
     }
@@ -137,6 +140,7 @@ impl Agent {
     /// Start over with an empty conversation (ending the turn, if any).
     pub fn clear(&mut self) {
         self.log = Vec::new();
+        self.waiting = Vec::new();
         self.state = State::Idle;
     }
 
@@ -145,6 +149,24 @@ impl Agent {
         self.cancel();
         self.log.push(Message::User(content));
         self.send(0)
+    }
+
+    /// Say something more while a turn is under way: the next request takes
+    /// all there is along, after the results of the calls before it. What no
+    /// request took when the turn ends is dropped, for whoever said it to
+    /// begin another turn with ([`waiting`](Self::waiting) tells).
+    pub fn steer(&mut self, content: Part) {
+        self.waiting.push(content);
+    }
+
+    /// Take back what no request took yet.
+    pub fn unsteer(&mut self) {
+        self.waiting.clear();
+    }
+
+    /// How many pieces of [`steer`](Self::steer) no request took yet.
+    pub fn waiting(&self) -> usize {
+        self.waiting.len()
     }
 
     /// Body bytes of the response arrived, cut anywhere; `show` sees what
@@ -232,6 +254,7 @@ impl Agent {
     /// Stop the turn. What was said stays in the log; calls without a result
     /// get one saying so.
     pub fn cancel(&mut self) {
+        self.waiting.clear();
         match core::mem::replace(&mut self.state, State::Idle) {
             State::Idle | State::Waiting { .. } => {}
             State::Calling { stream, .. } => self.interrupted(stream.into_reply()),
@@ -257,6 +280,10 @@ impl Agent {
     }
 
     fn send(&mut self, retries: u32) -> Step {
+        if !self.waiting.is_empty() {
+            let said = core::mem::take(&mut self.waiting);
+            self.log.push(Message::User(said));
+        }
         let provider = &self.model.provider;
         let request = provider.request(&Prompt {
             model: &self.model.id,

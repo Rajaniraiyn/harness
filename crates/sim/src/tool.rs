@@ -15,8 +15,9 @@ use crate::transport::{ServerLog, nonce};
 
 /// Its name.
 pub const NAME: &str = "run";
-/// Output lines shown from the start (`app`'s choice).
-const HEAD: u64 = 10;
+/// Output lines shown from the start, and from the end (`app`'s choice).
+const HEAD: u64 = 3;
+const TAIL: u64 = 3;
 
 /// What a call asks for.
 #[derive(Clone, Debug, PartialEq, Eq, json::Decode, json::Encode)]
@@ -110,15 +111,13 @@ impl Input {
     /// What the screen shows of it, title first.
     pub(crate) fn shown(&self) -> Vec<String> {
         let mut shown = vec![self.title()];
-        shown.extend(self.output().lines().take(HEAD as usize).map(str::to_owned));
-        match self.lines.saturating_sub(HEAD + 1) {
-            0 => {}
-            1 => shown.push(format!("{}.{HEAD}.", self.id)),
-            n => shown.push(format!("\u{2026} {n} more lines")),
+        let mut lines: Vec<String> = self.output().lines().map(str::to_owned).collect();
+        let cut = self.lines.saturating_sub(HEAD + TAIL);
+        if cut > 1 {
+            let more = format!("\u{2026} {cut} more lines");
+            lines.splice(HEAD as usize..(HEAD + cut) as usize, [more]);
         }
-        if self.lines > HEAD {
-            shown.push(format!("{}.{}.", self.id, self.lines - 1));
-        }
+        shown.extend(lines);
         if self.lines == 0 && self.fail {
             shown.push(self.answer());
         }

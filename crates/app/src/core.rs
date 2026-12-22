@@ -1,6 +1,7 @@
 //! The hub, as a front end sees it: requests go out, and what it said last
 //! is kept to look at.
 
+use std::collections::VecDeque;
 use std::future::poll_fn;
 use std::io;
 use std::task::{Context, Poll};
@@ -21,6 +22,7 @@ enum Turn {
 }
 
 #[derive(Debug)]
+#[expect(clippy::struct_excessive_bools, reason = "they are independent")]
 pub(crate) struct Core {
     link: Link,
     /// Our number among those who watch the session.
@@ -33,6 +35,10 @@ pub(crate) struct Core {
     pub(crate) offers: Vec<Offer>,
     discovering: bool,
     turn: Turn,
+    /// What we said and the model did not hear yet.
+    unheard: VecDeque<String>,
+    /// The first of them is on the screen already.
+    shown: bool,
     warm: bool,
 }
 
@@ -60,6 +66,8 @@ impl Core {
             offers: Vec::new(),
             discovering: false,
             turn: Turn::Idle,
+            unheard: VecDeque::new(),
+            shown: false,
             warm: false,
         };
         loop {
@@ -107,7 +115,7 @@ impl Core {
                 self.me = *viewer;
                 self.background = *background;
                 self.left = *left;
-                self.turn = Turn::Idle;
+                self.forget();
                 self.offers.clear();
                 self.discovering = false;
             }
@@ -122,30 +130,69 @@ impl Core {
                     // It may have come to its end by itself just now.
                     (Turn::Stopping, Event::Done { usage, .. }) => {
                         let event = Event::Cancelled { usage: *usage };
-                        self.turn = Turn::Idle;
+                        self.turn_over();
                         return Some(Tell::Event { event });
                     }
                     // Another front end's doing: then nobody says that the
                     // turn is cancelled.
-                    (_, Event::Cleared) => self.turn = Turn::Idle,
+                    (_, Event::Cleared) => self.forget(),
+                    (turn, Event::Said { by, .. }) => {
+                        if *by == self.me {
+                            self.unheard.pop_front();
+                        }
+                        if turn == Turn::Idle {
+                            self.turn = Turn::Running;
+                        }
+                    }
                     (Turn::Stopping, _) if !over => return None,
-                    (_, Event::Said { .. }) => self.turn = Turn::Running,
-                    _ if over => self.turn = Turn::Idle,
+                    _ if over => self.turn_over(),
                     _ => {}
                 }
             }
-            Tell::Answer { .. } | Tell::Sessions { .. } => {}
+            Tell::Answer { .. }
+            | Tell::Sessions { .. }
+            | Tell::Unsaid { .. }
+            | Tell::Usage { .. } => {}
         }
         Some(tell)
+    }
+
+    /// Another begins at once if the model did not hear all of ours.
+    fn turn_over(&mut self) {
+        self.turn = if self.unheard.is_empty() {
+            Turn::Idle
+        } else {
+            Turn::Running
+        };
+    }
+
+    /// What was said before does not matter any more.
+    fn forget(&mut self) {
+        self.turn = Turn::Idle;
+        self.unheard.clear();
+        self.shown = false;
     }
 
     pub(crate) fn ask(&mut self, ask: &Ask) {
         self.link.send(ask);
     }
 
-    /// Whether [`Event::Said`] by `by` is an echo of our own.
-    pub(crate) fn is_me(&self, by: u64) -> bool {
-        self.me == by
+    /// Those of our messages that wait for the model without being on the
+    /// screen.
+    pub(crate) fn queued(&self) -> impl Iterator<Item = &String> {
+        self.unheard.iter().skip(usize::from(self.shown))
+    }
+
+    /// The hub gave `count` messages [back](Tell::Unsaid).
+    pub(crate) fn unsaid(&mut self, kept: u64, count: usize) {
+        let all = self.unheard.len();
+        let start = usize::try_from(kept).map_or(all, |n| n.min(all));
+        self.unheard.drain(start..(start + count).min(all));
+    }
+
+    /// Whether what `by` just [said](Event::Said) is on the screen already.
+    pub(crate) fn is_shown(&mut self, by: u64) -> bool {
+        self.me == by && std::mem::take(&mut self.shown)
     }
 
     /// Whether a turn is under way.
@@ -163,9 +210,14 @@ impl Core {
         self.is_running() && self.background
     }
 
-    /// Say `text`.
-    pub(crate) fn say(&mut self, text: &str) {
-        self.turn = Turn::Running;
+    /// Say `text`, also during a turn: the model hears it when it can.
+    /// `shown`: it is on the screen already (only outside of a turn).
+    pub(crate) fn say(&mut self, text: &str, shown: bool) {
+        if self.turn == Turn::Idle {
+            self.turn = Turn::Running;
+        }
+        self.unheard.push_back(text.to_owned());
+        self.shown |= shown;
         self.ask(&Ask::Say {
             text: text.to_owned(),
         });
@@ -227,9 +279,11 @@ mod tests {
             offers: Vec::new(),
             discovering: false,
             turn: Turn::Idle,
+            unheard: VecDeque::new(),
+            shown: false,
             warm: false,
         };
-        core.say("hi");
+        core.say("hi", true);
         core.cancel();
         assert!(core.is_busy());
         let event = Event::Cleared;

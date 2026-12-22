@@ -97,8 +97,10 @@ a later reflow shifted the final screen's rows).
   cached sizes; querying `term.size()` per frame narrows it.
 * app (fixed): a message submitted while a reply streams was shown as
   "queued until the reply ends" in the middle of that reply's text; now
-  the placeholder says it is queued and it is echoed after the reply. The scenario waits for replies (≤ 900 s) so this is rare;
-  queued submissions have no oracle yet.
+  the placeholder says it is queued and it is echoed where the model got it.
+  The hub scenario checks steering: each message is heard once, after the
+  results before it, no request holds one twice, and what was taken back is
+  never heard.
 * app (seed `app 22651`, fixed in app, now a regression): on
   `TermEvent::Resize` with `dirty` set, `session.rs` paints the pending
   frame at the old width "so the reflow model starts from the true
@@ -114,7 +116,7 @@ a later reflow shifted the final screen's rows).
 
 ## Deferred
 
-* Oracle for queued messages (submit while streaming), `@"…"`
+* `@"…"`
   quoted mentions, folder descend with Tab, Windows
   `TermEvent::Inputs` (records) and win32-input-mode bytes.
 * WebSocket servers (`connect_ws` is `Unsupported`).

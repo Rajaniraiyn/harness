@@ -6,8 +6,9 @@
 //!
 //! Tools may run side by side; their output is shown one tool after the
 //! other, in the order of the calls, and cut to its first lines and its
-//! last: the model gets what the tool returns, not what is shown.
+//! last ones: the model gets what the tool returns, not what is shown.
 
+use std::borrow::Cow;
 use std::collections::VecDeque;
 
 use paint::{Color, Span, Style};
@@ -21,10 +22,10 @@ const TOOL: Style = Style::PLAIN.fg(Color::Ansi(6));
 const MAX_LINE: usize = 16 << 10;
 /// Bytes shown of one line of a tool's output.
 const MAX_OUTPUT_LINE: usize = 2 << 10;
-/// Bytes of a tool's title kept for the footer.
-const MAX_STATUS: usize = 512;
-/// Lines of a tool's output shown at its start.
-const HEAD: usize = 10;
+/// Lines of a tool's output shown of its start, and of its end: that is
+/// where what went wrong is.
+const HEAD: usize = 3;
+const TAIL: usize = 3;
 
 /// Prints one line.
 pub(crate) type Print<'a> = &'a mut dyn FnMut(&[Span<'_>]);
@@ -37,27 +38,19 @@ struct Shown {
     title: Option<String>,
     /// Lines not printed yet; the calls before this one come first.
     lines: Vec<String>,
-    /// How many lines there were.
+    /// How many there were.
     seen: usize,
-    /// The first line past [`HEAD`], in case it is the only one left out:
-    /// saying so would take the room it needs.
-    spare: String,
-    /// The unfinished line; the last one if `seen` is past [`HEAD`].
+    /// The latest lines past [`HEAD`]: one more than [`TAIL`], as saying that
+    /// a single one is left out would take the room it needs.
+    last: VecDeque<String>,
+    /// The unfinished line.
     tail: String,
-    /// `tail` is a finished line, held back in case it is the last.
-    held: bool,
     done: bool,
 }
 
 impl Shown {
     fn output(&mut self, text: &str) {
         for piece in text.split_inclusive('\n') {
-            if std::mem::take(&mut self.held) {
-                if self.seen == HEAD + 1 {
-                    std::mem::swap(&mut self.spare, &mut self.tail);
-                }
-                self.tail.clear();
-            }
             let line = piece.trim_end_matches(['\n', '\r']);
             if self.tail.is_empty() && !line.is_empty() {
                 self.tail.push_str("  ");
@@ -71,16 +64,29 @@ impl Shown {
     }
 
     fn end_line(&mut self) {
+        let line = std::mem::take(&mut self.tail);
         self.seen += 1;
         if self.seen <= HEAD {
-            self.lines.push(std::mem::take(&mut self.tail));
+            self.lines.push(line);
+            return;
+        }
+        if self.last.len() > TAIL {
+            self.last.pop_front();
+        }
+        self.last.push_back(line);
+    }
+
+    /// The line it is at: the unfinished one, or the latest not printed.
+    fn live(&self) -> &str {
+        if self.tail.is_empty() {
+            self.last.back().map_or("", |l| l)
         } else {
-            self.held = true;
+            &self.tail
         }
     }
 
     fn end(&mut self, error: Option<&str>) {
-        if !self.held && !self.tail.is_empty() {
+        if !self.tail.is_empty() {
             self.end_line();
         }
         if let Some(error) = error
@@ -88,15 +94,12 @@ impl Shown {
         {
             self.lines.push(format!("  {error}"));
         }
-        if self.held {
-            match self.seen - HEAD - 1 {
-                0 => {}
-                1 => self.lines.push(std::mem::take(&mut self.spare)),
-                n => self.lines.push(format!("  \u{2026} {n} more lines")),
-            }
-            self.lines.push(std::mem::take(&mut self.tail));
-            self.held = false;
+        if self.seen > HEAD + TAIL + 1 {
+            self.last.pop_front();
+            let n = self.seen - HEAD - TAIL;
+            self.lines.push(format!("  \u{2026} {n} more lines"));
         }
+        self.lines.extend(self.last.drain(..));
         self.done = true;
     }
 }
@@ -116,7 +119,7 @@ pub(crate) struct Transcript {
     kind: Kind,
     tail: String,
     calls: VecDeque<Shown>,
-    /// What it is doing, for the footer.
+    /// What it is doing, for the status line.
     status: String,
     /// Something was printed: a blank line sets the next thing apart.
     begun: bool,
@@ -126,18 +129,19 @@ impl Transcript {
     /// The line still being written.
     pub(crate) fn live(&self) -> Span<'_> {
         match self.calls.front() {
-            Some(call) if call.title.is_none() && !call.held => Span::new(&call.tail, DIM),
-            Some(_) => Span::default(),
+            Some(call) => Span::new(call.live(), DIM),
             None => Span::new(&self.tail, self.style()),
         }
     }
 
-    /// What the turn is doing.
-    pub(crate) fn status(&self) -> &str {
-        if self.status.is_empty() {
-            "waiting"
-        } else {
-            &self.status
+    /// What the turn is doing. (Not which command it runs: that is right
+    /// above.)
+    pub(crate) fn status(&self) -> Cow<'_, str> {
+        match self.calls.len() {
+            0 if self.status.is_empty() => "waiting".into(),
+            0 => (&*self.status).into(),
+            1 => "running".into(),
+            n => format!("running {n} commands").into(),
         }
     }
 
@@ -206,7 +210,7 @@ impl Transcript {
     }
 
     /// A blank line between two things.
-    fn part(&mut self, print: Print<'_>) {
+    pub(crate) fn part(&mut self, print: Print<'_>) {
         if std::mem::replace(&mut self.begun, true) {
             print(&[]);
         }
@@ -216,6 +220,10 @@ impl Transcript {
         let mut text = text;
         if self.kind != kind {
             self.end_prose(print);
+            // Reasoning may have no text to show, or only at its end.
+            if kind == Kind::Thinking {
+                "thinking".clone_into(&mut self.status);
+            }
             // Models like to start with empty lines.
             text = text.trim_start_matches(['\n', '\r']);
             if text.is_empty() {
@@ -223,11 +231,9 @@ impl Transcript {
             }
             self.part(print);
             self.kind = kind;
-            let status = match kind {
-                Kind::Thinking => "thinking",
-                _ => "answering",
-            };
-            status.clone_into(&mut self.status);
+            if kind == Kind::Text {
+                "answering".clone_into(&mut self.status);
+            }
         }
         let style = self.style();
         for piece in text.split_inclusive('\n') {
@@ -262,9 +268,6 @@ impl Transcript {
             let mut lines = std::mem::take(&mut call.lines);
             let done = call.done;
             if let Some(title) = call.title.take() {
-                // A row at most is shown of it, however long the command.
-                let start = &title[..title.floor_char_boundary(MAX_STATUS)];
-                self.status = format!("running {start}");
                 self.part(print);
                 print(&[Span::new(&title, TOOL)]);
             }
@@ -280,14 +283,22 @@ impl Transcript {
     }
 }
 
-/// `1.5k in (1.2k cached), 300 out`.
+/// `1.5k in (1.2k cached) \u{b7} 300 out`.
 pub(crate) fn tokens(u: Usage) -> String {
-    let cached = if u.cached > 0 {
-        format!(" ({} cached)", count(u.cached))
-    } else {
-        String::new()
+    let cached = match u.cached {
+        0 => String::new(),
+        n => format!(" ({} cached)", count(n)),
     };
-    format!("{} in{cached}, {} out", count(u.input), count(u.output))
+    format!(
+        "{} in{cached} \u{b7} {} out",
+        count(u.input),
+        count(u.output)
+    )
+}
+
+/// What `/usage` says.
+pub(crate) fn usage(context: u64, all: Usage) -> String {
+    format!("{} \u{b7} context {}", tokens(all), count(context))
 }
 
 fn count(n: u64) -> String {

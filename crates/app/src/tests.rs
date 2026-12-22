@@ -480,6 +480,9 @@ fn without_job_control_ctrl_z_ends_the_input() {
     assert!(!r.has("never read"), "{:?}", r.lines());
 }
 
+/// What is under a reply of the server's.
+const ONE: &str = "\u{2500}\u{2500}\u{2500}\u{2500} 42 in (30 cached) \u{b7} 7 out";
+
 #[test]
 fn both_providers_keep_one_conversation() {
     for seed in 0..4 {
@@ -489,12 +492,17 @@ fn both_providers_keep_one_conversation() {
             .typed(Duration::from_secs(1), "/model gpt-9")
             .bytes(50 * MS, b"\r")
             .typed(MS, "again\r")
+            .typed(Duration::from_secs(1), "/usage\r")
             .bytes(Duration::from_secs(1), b"\x04");
         let r = session(seed, term, Arc::default(), &server, config());
         assert_eq!(r.status, 0);
         assert!(r.line_index("Hello there") < r.line_index("model: openai/gpt-9"));
         assert!(r.has("Hello again"), "{:?}", r.lines());
-        assert!(r.has("42 in (30 cached), 7 out"), "{:?}", r.lines());
+        // Each reply ends with its tokens; `/usage` has all of them.
+        let ends = r.lines().iter().filter(|l| *l == ONE).count();
+        assert_eq!(ends, 2, "{:?}", r.lines());
+        let all = "84 in (60 cached) \u{b7} 14 out \u{b7} context 42";
+        assert!(r.lines().iter().any(|l| l == all), "{:?}", r.lines());
         let asked = server.asked.lock().unwrap();
         let [(key, first), (other, second)] = &asked[..] else {
             panic!("{asked:?}");
@@ -543,15 +551,16 @@ fn tools_run_and_the_model_goes_on() {
         assert_eq!(asked.len(), 2);
         let want = ["counted to 14", "nothing to count", "counted to 2"];
         assert_eq!(asked[1].1.results, want);
-        // One tool after the other, each cut to its start and its last line.
+        // One tool after the other, each cut to its start and its end.
         let lines = r.lines();
         let from = r.line_index("Let me count.");
         let to = r.line_index("Done.");
         let shown: Vec<&str> = lines[from..to].iter().map(String::as_str).collect();
         let mut want: Vec<String> = vec!["Let me count.".into(), String::new()];
         want.push("count {\"to\":14}".into());
-        want.extend((1..=10).map(|n| format!("  line {n}")));
-        want.extend(["  \u{2026} 3 more lines", "  line 14", ""].map(Into::into));
+        want.extend((1..=3).map(|n| format!("  line {n}")));
+        want.push("  \u{2026} 8 more lines".into());
+        want.extend(["  line 12", "  line 13", "  line 14", ""].map(Into::into));
         want.extend(["count {}", "  nothing to count", ""].map(Into::into));
         want.extend(["count {\"to\":2}", "  line 1", "  line 2", ""].map(Into::into));
         assert_eq!(shown, want);
@@ -878,5 +887,94 @@ fn a_message_queued_during_a_reply_never_splits_it() {
     let echoed = r.line_index("> next");
     assert!(reply < echoed, "{lines:?}");
     assert!(lines.iter().any(|l| l == "next"), "{lines:?}");
-    assert!(!r.has("queued"), "{lines:?}");
+    assert!(!r.has("to edit what waits"), "{lines:?}");
+}
+
+/// What is said while a tool runs goes along with its result, all at once,
+/// and shows where the model heard it.
+#[test]
+fn messages_steer_a_running_turn() {
+    for (seed, model) in [(1, "claude-a"), (2, "gpt-a")] {
+        let server = Server::with([calls(&[r#"{"to":99}"#]), text("Fine.")]);
+        let term = ScriptTerm::new(60, 60)
+            .typed(MS, "count\r")
+            .bytes(300 * MS, b"only odd ones\r")
+            .bytes(100 * MS, b"and slowly\r")
+            .bytes(Duration::from_secs(5), b"\x04");
+        let config = Config {
+            model: Some(model.into()),
+            ..config()
+        };
+        let r = session(seed, term, Arc::default(), &server, config);
+        let asked = server.asked.lock().unwrap();
+        assert_eq!(asked.len(), 2, "no turn of its own");
+        assert_eq!(asked[1].1.users, ["count", "only odd onesand slowly"]);
+        let at = ["line 99", "> only odd ones", "> and slowly", "Fine."];
+        assert!(at.map(|l| r.line_index(l)).is_sorted(), "{:?}", r.lines());
+        assert_eq!(r.lines().iter().filter(|l| l.contains("slowly")).count(), 1);
+        assert!(!r.has("Esc to"));
+    }
+}
+
+/// What waits is above the input; Up takes all of it back to be edited, in
+/// front of what is being typed, and the model never hears of it.
+#[test]
+fn up_takes_back_what_waits() {
+    for seed in 0..8 {
+        let server = Server::with([calls(&[r#"{"to":99}"#]), text("Fine.")]);
+        let term = ScriptTerm::new(60, 60)
+            .typed(MS, "count\r")
+            .bytes(300 * MS, b"only odd ones\r")
+            .bytes(20 * MS, b"/usage\r")
+            .bytes(20 * MS, b"and slowly\r")
+            .bytes(20 * MS, b"draft")
+            .bytes(20 * MS, b"\x1b[A")
+            .bytes(Duration::from_secs(5), b" now\r")
+            .bytes(Duration::from_secs(5), b"\x04");
+        let r = session(seed, term, Arc::default(), &server, config());
+        let raw = String::from_utf8_lossy(&r.seen.lock().unwrap().bytes).into_owned();
+        let waits = "> \x1b[0m\x1b[2monly odd ones\x1b[0m\r\n\x1b[2m> \x1b[0m\x1b[2m/usage\x1b[0m";
+        assert!(raw.contains(waits), "{raw:?}");
+        let asked = server.asked.lock().unwrap();
+        assert_eq!(asked[1].1.users, ["count"], "it was not heard");
+        let edited = "only odd ones\n/usage\nand slowly\ndraft now";
+        assert_eq!(asked[2].1.users.last().unwrap(), edited);
+        assert_eq!(asked.len(), 3);
+    }
+}
+
+/// Esc stops the turn, and what waits begins the next, all at once.
+#[test]
+fn esc_sends_what_waits() {
+    let server = Server::with([calls(&[r#"{"to":9999}"#]), text("Fine.")]);
+    let term = ScriptTerm::new(60, 60)
+        .typed(MS, "count\r")
+        .bytes(300 * MS, b"only odd ones\r")
+        .bytes(MS, b"and slowly\r")
+        .bytes(MS, b"\x1b[27u")
+        .bytes(Duration::from_secs(5), b"\x04");
+    let r = session(5, term, Arc::default(), &server, config());
+    let asked = server.asked.lock().unwrap();
+    assert_eq!(asked.len(), 2);
+    assert_eq!(asked[1].1.users.last().unwrap(), "only odd onesand slowly");
+    let at = ["cancelled", "> only odd ones", "> and slowly", "Fine."];
+    assert!(at.map(|l| r.line_index(l)).is_sorted(), "{:?}", r.lines());
+}
+
+/// Enter and Esc at once: the reply is stopped, not just hidden.
+#[test]
+fn a_message_can_be_stopped_right_away() {
+    let server = Server::with([text("one two three four five six"), text("Fine.")]);
+    let term = ScriptTerm::new(60, 30)
+        .bytes(MS, b"go")
+        .bytes(MS, b"\r")
+        .bytes(Duration::ZERO, b"\x1b[27u")
+        .bytes(Duration::from_secs(1), b"again\r")
+        .bytes(Duration::from_secs(5), b"\x04");
+    let r = session(3, term, Arc::default(), &server, config());
+    assert!(
+        r.line_index("cancelled") < r.line_index("> again"),
+        "{:?}",
+        r.lines()
+    );
 }

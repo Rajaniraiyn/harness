@@ -179,7 +179,8 @@ cursor-only frames, `print_above(&[Span])` (a line for the terminal's
 scrollback above the prompt region, printed with the next frame), `finish(&View, Size, &mut Vec<u8>)` (final frame shows the whole
 submitted input, not the 8-row window), OSC 133 marks, synchronized output.
 `View` is plain data (prompt, text, cursor, token ranges + labels, placeholder,
-menu items + selection + anchor column, footer spans, the live line) so paint
+menu items + selection + anchor column, notes above the input, the live line)
+so paint
 does not depend on edit. `Span`/`Style` are the styled-text types. The live
 line is the one still being written; it takes half the screen at most. While it
 only grows, `frame` writes just the new text; with nothing new, nothing.
@@ -206,7 +207,9 @@ same bonuses and tie-breaks. Pure: discovery takes the start path and an
 
 One JSON object a line, both ways, over any `os::Conn`. A front end opens a
 session (`Ask::Open`: version, directory, environment) or attaches to one, and
-asks; the hub tells. `Link` buffers both directions; `pipe()` is a connection
+asks; the hub tells. `Ask::Say` is taken at any time: during a turn it steers
+it, `Event::Said` tells when the model got it, and `Ask::Unsay` takes back
+what it did not. `Link` buffers both directions; `pipe()` is a connection
 inside the process. `VERSION` counts every change of the format.
 
 ## hub
@@ -256,11 +259,12 @@ pub async fn run(caps: Caps, first: Option<String>) -> std::io::Result<i32>;   /
 * After every handled event, in debug builds and under sim, it calls
   `Editor::check()` and `Painter::check()` (invariant oracles).
 * Tools may run at once; they are shown one after the other, cut to their
-  first ten lines and their last (one line left out is shown instead). The model gets what the tool returns.
+  first three and last three lines (one line left out is shown instead).
+  While one runs, its newest line is the live line. The model gets what the tool returns.
 * Esc / Ctrl+C during a turn has the hub cancel it: the body is dropped (→ transport
   cancel), so are the tools, and the log keeps what was said.
 * One command table for the terminal and for pipes: `/help`, `/clear`,
-  `/model [id]`, `/effort [level|default]`, `/resume [number]`,
+  `/model [id]`, `/effort [level|default]`, `/resume [number]`, `/usage`,
   `/exit [stop|background]` (menu at line start).
   A level is offered if `llm::Protocol::efforts` lists it for the model; a new
   one mid-conversation costs one rebuild of the provider's prompt cache.

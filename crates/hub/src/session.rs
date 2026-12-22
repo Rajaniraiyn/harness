@@ -6,7 +6,7 @@ use std::future::poll_fn;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
-use proto::{Ask, Event, Link, Tell};
+use proto::{Ask, Event, Link, Tell, Usage};
 
 use crate::Shared;
 use crate::chat::Chat;
@@ -32,7 +32,8 @@ pub(crate) struct Session {
     id: u64,
     shared: Arc<Shared>,
     chat: Chat,
-    /// Who said what while a reply was under way.
+    /// Who said what that the model did not hear yet. The turn under way, if
+    /// any, has all of it to take along; the next begins with what is left.
     queue: VecDeque<(u64, String)>,
     log: Log,
     viewers: Vec<Viewer>,
@@ -110,6 +111,7 @@ impl Session {
         }
         if cfg!(debug_assertions) {
             self.chat.check();
+            assert!(self.chat.waiting() <= self.queue.len(), "it is on record");
             self.log.check();
         }
         let watched = !self.viewers.is_empty();
@@ -153,11 +155,26 @@ impl Session {
         let mut answer = |error| self.viewers[i].link.send(&Tell::Answer { error });
         match ask {
             Ask::Open { .. } => answer(Some("already open".to_owned())),
-            Ask::Say { text } => self.queue.push_back((self.viewers[i].id, text)),
-            Ask::Cancel => {
+            Ask::Say { text } => {
                 if self.chat.is_busy() {
+                    self.chat.steer(&text);
+                }
+                self.queue.push_back((self.viewers[i].id, text));
+            }
+            Ask::Unsay => self.unsay(i),
+            Ask::Usage => {
+                let (context, usage) = self.chat.usage();
+                self.viewers[i].link.send(&Tell::Usage { context, usage });
+            }
+            Ask::Cancel => {
+                // What was said just now is what is to be stopped.
+                if !self.chat.is_busy() {
+                    self.begin();
+                }
+                if self.chat.is_busy() {
+                    self.heard(self.chat.waiting());
                     self.chat.cancel();
-                    let usage = self.chat.usage();
+                    let usage = self.chat.turn_usage();
                     self.tell(Event::Cancelled { usage });
                 }
             }
@@ -211,6 +228,33 @@ impl Session {
         true
     }
 
+    /// Take back what viewer `i` said and no request has yet.
+    fn unsay(&mut self, i: usize) {
+        // What waits without a turn is about to begin one.
+        if !self.chat.is_busy() {
+            self.begin();
+        }
+        let viewer = &mut self.viewers[i];
+        // Those before are taken, if not told yet.
+        let taken = self.queue.len() - self.chat.waiting();
+        let (mut at, mut kept, mut texts) = (0, 0, Vec::new());
+        self.queue.retain_mut(|(by, text)| {
+            at += 1;
+            let ours = *by == viewer.id;
+            if ours && at > taken {
+                texts.push(std::mem::take(text));
+                return false;
+            }
+            kept += u64::from(ours);
+            true
+        });
+        viewer.link.send(&Tell::Unsaid { kept, texts });
+        self.chat.unsteer();
+        for (_, text) in self.queue.iter().skip(taken) {
+            self.chat.steer(text);
+        }
+    }
+
     /// Call the session so, in lists of them.
     fn name(&self, title: &str) {
         if let Some(entry) = self.shared.lock().session(self.id) {
@@ -248,29 +292,47 @@ impl Session {
                 return false;
             }
             if !self.chat.is_busy() {
-                let Some((by, text)) = self.queue.pop_front() else {
+                if !self.begin() {
                     return false;
-                };
-                if self.log.is_empty() {
-                    let line = text.trim().lines().next().unwrap_or_default();
-                    self.name(&line[..line.floor_char_boundary(TITLE)]);
-                }
-                let started = self.chat.start(&text);
-                self.tell(Event::Said { by, text });
-                if !started {
-                    self.tell(Event::Done {
-                        error: Some(format!("error: {}", self.chat.no_model())),
-                        usage: proto::Usage::default(),
-                    });
                 }
                 continue;
             }
             match self.chat.poll_event(cx) {
-                Poll::Ready(event) => self.tell(event),
+                Poll::Ready(Some(event)) => self.tell(event),
+                Poll::Ready(None) => self.heard(self.chat.waiting()),
                 Poll::Pending => return false,
             }
         }
         true
+    }
+
+    /// Begin a turn with all that was said, if anything was.
+    fn begin(&mut self) -> bool {
+        let Some((_, text)) = self.queue.front() else {
+            return false;
+        };
+        if self.log.is_empty() {
+            let line = text.trim().lines().next().unwrap_or_default();
+            self.name(&line[..line.floor_char_boundary(TITLE)]);
+        }
+        let started = self.chat.start(self.queue.iter().map(|(_, text)| &**text));
+        self.heard(0);
+        if !started {
+            self.tell(Event::Done {
+                error: Some(format!("error: {}", self.chat.no_model())),
+                usage: Usage::default(),
+            });
+        }
+        true
+    }
+
+    /// The model has heard all that was said but the last `waiting`.
+    fn heard(&mut self, waiting: usize) {
+        while self.queue.len() > waiting
+            && let Some((by, text)) = self.queue.pop_front()
+        {
+            self.tell(Event::Said { by, text });
+        }
     }
 
     /// The log goes on.

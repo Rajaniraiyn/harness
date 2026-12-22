@@ -20,7 +20,7 @@ pub use pipe::{Pipe, pipe};
 use json::{Decode, Encode};
 
 /// Changes when what is said here does: both sides must have the same one.
-pub const VERSION: u64 = 1;
+pub const VERSION: u64 = 2;
 
 /// An environment variable.
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
@@ -71,12 +71,17 @@ pub enum Ask {
         /// Its number.
         session: u64,
     },
-    /// Say this to the model: [`Event::Said`], in its turn.
+    /// Say this to the model: [`Event::Said`] once it hears it. During a
+    /// reply that is before its next request.
     Say {
         /// The message.
         text: String,
     },
-    /// Stop the reply; nothing if there is none.
+    /// Take back what you said and the model did not hear; answered by
+    /// [`Tell::Unsaid`].
+    Unsay,
+    /// Stop the reply; nothing if there is none. What it did not hear begins
+    /// the next one.
     Cancel,
     /// Forget the conversation: [`Event::Cleared`].
     Clear,
@@ -95,6 +100,8 @@ pub enum Ask {
     Discover,
     /// Which sessions there are; answered by [`Tell::Sessions`].
     Sessions,
+    /// The tokens used; answered by [`Tell::Usage`].
+    Usage,
     /// The user is up to something: get ready.
     Warm,
     /// End the session, unless others watch it. (Closing the stream only
@@ -140,7 +147,7 @@ pub struct Info {
     pub viewers: u64,
 }
 
-/// Token counts of a turn.
+/// Token counts, over all requests.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Encode, Decode)]
 #[expect(clippy::exhaustive_structs, reason = "both sides write it out")]
 pub struct Usage {
@@ -190,6 +197,21 @@ pub enum Tell {
         /// They.
         sessions: Vec<Info>,
     },
+    /// Messages of yours that the model never hears of. They come after the
+    /// first `kept` it did not hear, which a request has already.
+    Unsaid {
+        /// How many it still hears.
+        kept: u64,
+        /// Those taken back.
+        texts: Vec<String>,
+    },
+    /// The tokens used.
+    Usage {
+        /// Input tokens of the last request: how long the conversation is.
+        context: u64,
+        /// All of the conversation's.
+        usage: Usage,
+    },
     /// The log goes on.
     Event {
         /// With this.
@@ -202,7 +224,8 @@ pub enum Tell {
 #[json(tag = "type")]
 #[expect(clippy::exhaustive_enums, reason = "front ends show all of it")]
 pub enum Event {
-    /// A user said this, and a turn begins.
+    /// A user said this, and the model hears it: a turn begins, or goes on
+    /// with it.
     Said {
         /// Which viewer.
         by: u64,
@@ -256,12 +279,12 @@ pub enum Event {
     Done {
         /// Why it did not end well.
         error: Option<String>,
-        /// Its tokens.
+        /// Tokens of the turn.
         usage: Usage,
     },
     /// A user stopped the turn.
     Cancelled {
-        /// Its tokens.
+        /// Tokens of the turn.
         usage: Usage,
     },
     /// The conversation starts over.

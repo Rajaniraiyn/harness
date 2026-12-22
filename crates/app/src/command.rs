@@ -18,6 +18,7 @@ pub(crate) enum Id {
     Model,
     Effort,
     Resume,
+    Usage,
     Exit,
 }
 
@@ -59,6 +60,7 @@ const COMMANDS: &[Spec] = &[
         "[number]",
         "go on with another session",
     ),
+    spec(Id::Usage, "usage", "", "tokens used by this conversation"),
     spec(Id::Exit, "exit", "", "leave (also /quit, Ctrl+D)"),
 ];
 
@@ -177,6 +179,10 @@ pub(crate) fn run(command: &Command<'_>, core: &mut Core, print: Print<'_>) -> T
             }
             Err(_) => Then::Failed(format!("no session {number}")),
         },
+        (Id::Usage, _) => {
+            core.ask(&Ask::Usage);
+            Then::Wait
+        }
         (Id::Exit, how) => Then::Exit(match how {
             Some("stop") => Exit::Stop,
             Some("background") if core.background => Exit::Background,
@@ -410,6 +416,7 @@ mod tests {
                     "/model".into(),
                     "/effort".into(),
                     "/resume".into(),
+                    "/usage".into(),
                     "/exit".into()
                 ]
             ))

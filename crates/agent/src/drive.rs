@@ -105,6 +105,9 @@ pub enum Event {
         /// The first line of what went wrong, if it failed.
         error: Option<String>,
     },
+    /// What was said during the turn ([`Agent::steer`]) is in the log now,
+    /// except for what is still [`Agent::waiting`].
+    Heard,
     /// A request failed; it is sent again after `wait`.
     Retrying {
         /// How long.
@@ -225,6 +228,7 @@ impl<H: Host> Turn<H> {
 
     /// Carry on with what is under way; ready if something came of it.
     fn advance(&mut self, agent: &mut Agent, host: &mut H, cx: &mut Context<'_>) -> Poll<()> {
+        let waiting = agent.waiting();
         let step = match &mut self.io {
             Io::None => return Poll::Pending,
             Io::Sending(sending) => match core::task::ready!(Pin::new(sending).poll(cx)) {
@@ -301,6 +305,9 @@ impl<H: Host> Turn<H> {
             }
         };
         if let Some(step) = step {
+            if agent.waiting() < waiting {
+                self.events.push_back(Event::Heard);
+            }
             self.step(agent, host, step);
         }
         Poll::Ready(())

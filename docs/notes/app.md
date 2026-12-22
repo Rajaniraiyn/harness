@@ -36,11 +36,22 @@ reference: input-and-repl.md §3.5–3.6, §5, §7.4.
 
 * The submitted input stays on screen as the finished prompt line (paint
   `finish`), so typed messages are not echoed again; the CLI's first message
-  and queued messages (Enter during a reply) are echoed `> text`.
-* Enter during a reply queues the line (commands too, except `/exit`): the
-  input leaves the region without a final frame and the placeholder reads
-  "1 message queued"; queued lines are echoed and run in order once the
-  reply ends, so nothing ever lands between a reply's lines (`app 10`).
+  and messages sent during a reply are echoed `> text`.
+* Enter during a reply sends the message to the hub at once, which hands
+  everything waiting to the model with its next request, after the results of
+  the tools. The input leaves the region without a final frame, the
+  message waits in sight above the input, and is echoed where the
+  model got it (`Event::Said`), so nothing lands inside a paragraph of the
+  reply (`app 10`). A command waits for the end of the turn, and so does what
+  is typed after it.
+* Up on the first row takes back all that waits, to be edited in front of
+  what is being typed. The hub decides what the model did not get yet
+  (`Ask::Unsay`). Esc needs no rule of its own: the turn ends, and what waits
+  begins the next one.
+* Nothing is below the input but the menu. The status, what waits and the
+  hints of a search or a question are `paint::View::notes`, above it.
+* A short dim rule with the turn's tokens separates it from the next;
+  `/usage` has the whole conversation's.
 * Resize: never paint for the old geometry once a resize is known (the
   terminal has already reflowed; the painter models the reflow from the
   bytes it last wrote) — `app 22651`. The size is also re-read with

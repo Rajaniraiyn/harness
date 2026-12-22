@@ -122,6 +122,13 @@ struct Front {
     /// One of the others was at work, when last asked.
     work: bool,
     busy: bool,
+    /// Tool calls under way.
+    calls: usize,
+    /// Our number.
+    me: u64,
+    /// What we said and did not hear of since, and what we took back.
+    unheard: VecDeque<String>,
+    unsaid: Vec<String>,
 }
 
 impl Front {
@@ -133,6 +140,10 @@ impl Front {
             others: Vec::new(),
             work: false,
             busy: false,
+            calls: 0,
+            me: 0,
+            unheard: VecDeque::new(),
+            unsaid: Vec::new(),
         };
         while front.session == 0 {
             front.hear().await;
@@ -157,8 +168,11 @@ impl Front {
 
     fn told(&mut self, tell: Tell) {
         match tell {
-            Tell::Opened { session, .. } => {
-                self.session = session;
+            Tell::Opened {
+                session, viewer, ..
+            } => {
+                (self.session, self.me) = (session, viewer);
+                self.unheard.clear();
                 self.log.clear();
                 self.busy = false;
             }
@@ -170,22 +184,48 @@ impl Front {
             Tell::Event {
                 event: Event::Cleared,
             } => {
+                // (What was said after the hub cleared is yet to come.)
+                self.unheard.clear();
                 self.log.clear();
                 self.busy = false;
             }
             Tell::Event { event } => {
                 match event {
-                    Event::Said { .. } => {
-                        assert!(!self.busy, "one turn at a time");
-                        self.busy = true;
+                    Event::Said { by, ref text } => {
+                        assert!(!self.unsaid.contains(text), "it was taken back");
+                        if by == self.me && self.unheard.contains(text) {
+                            let first = self.unheard.pop_front();
+                            assert_eq!(first.as_ref(), Some(text), "in order");
+                        }
+                        assert!(!self.log.contains(&event), "it is heard once");
+                        assert!(!self.busy || self.calls == 0, "results come first");
+                        (self.busy, self.calls) = (true, 0);
                     }
                     Event::Done { .. } | Event::Cancelled { .. } => {
                         assert!(self.busy, "a turn that never began is over");
                         self.busy = false;
                     }
-                    _ => assert!(self.busy, "{event:?} outside a turn"),
+                    _ => {
+                        assert!(self.busy, "{event:?} outside a turn");
+                        match event {
+                            Event::Started { .. } => self.calls += 1,
+                            Event::Finished { .. } => self.calls -= 1,
+                            _ => {}
+                        }
+                    }
                 }
                 push(&mut self.log, event);
+            }
+            Tell::Unsaid { kept, texts } => {
+                assert!(texts.is_empty() || self.busy, "no turn it waits for");
+                // (All of it, unless somebody cleared the session.)
+                let known = self.unheard.iter().skip(kept as usize);
+                let known = known.zip(&texts).filter(|(a, b)| a == b).count();
+                if known > 0 {
+                    assert_eq!(known, texts.len(), "in order");
+                    self.unheard.drain(kept as usize..kept as usize + known);
+                }
+                self.unsaid.extend(texts);
             }
             _ => {}
         }
@@ -205,10 +245,13 @@ impl Front {
     async fn act(mut self, rng: &mut Rng) -> Option<Self> {
         for _ in 0..rng.urange(1, 12) {
             let n = rng.next_u64();
-            match rng.below(16) {
-                0..=5 => self.link.send(&Ask::Say {
-                    text: format!("say {n}"),
-                }),
+            match rng.below(18) {
+                0..=5 => {
+                    let text = format!("say {n}");
+                    self.unheard.push_back(text.clone());
+                    self.link.send(&Ask::Say { text });
+                }
+                16 => self.link.send(&Ask::Unsay),
                 6 | 7 => self.link.send(&Ask::Cancel),
                 8 => self.link.send(&Ask::Clear),
                 9 | 10 => self.link.send(&Ask::Sessions),
@@ -267,7 +310,7 @@ async fn story(world: World, seed: u64) {
         stayed.extend(front.await);
     }
     for front in &mut stayed {
-        // Queued messages take one stop each.
+        // What was said during a turn that is stopped begins another.
         while front.busy {
             front.link.send(&Ask::Cancel);
             front.listen(Duration::from_secs(1)).await;
@@ -292,7 +335,8 @@ async fn story(world: World, seed: u64) {
     }
     let last = rt::now();
     drop(stayed);
-    rt::sleep(Duration::from_mins(20)).await;
+    // (A long reply may come byte by byte, and another after it.)
+    rt::sleep(Duration::from_hours(3)).await;
     let door = crate::lock(&world.door);
     assert!(!door.open, "a hub nobody needs leaves");
     let left = door.left.expect("it left");
@@ -332,6 +376,16 @@ pub fn run(seed: u64) -> Report {
     let panicked = sim.panicked();
     if !panicked.is_empty() {
         failures.push(format!("tasks panicked: {panicked:?}"));
+    }
+    for asked in log.exchanges().iter().filter_map(|e| e.asked.as_ref().ok()) {
+        let mut said: Vec<&str> = asked.users.iter().flat_map(|u| u.split("say ")).collect();
+        said.retain(|s| !s.is_empty());
+        let all = said.len();
+        said.sort_unstable();
+        said.dedup();
+        if said.len() < all {
+            failures.push(format!("the model hears it twice: {:?}", asked.users));
+        }
     }
     if log.exchanges().iter().any(|e| e.end.is_none()) {
         failures.push("a request goes on after the last hub left".to_owned());

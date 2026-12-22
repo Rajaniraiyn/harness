@@ -75,7 +75,7 @@ WebAssembly to keep it so.
 | a loop of your own, without sessions | `agent::Turn::next` | |
 | another runtime or HTTP client | an `agent::Host` | |
 
-Instructions from the project, compaction and saved sessions fit between
+Compaction and saved sessions fit between
 `agent` and `hub`: the log (`Agent::log`) is the whole truth, and requests are
 built from it each time.
 
@@ -85,6 +85,12 @@ the log from its start and then what follows, so all front ends of a session
 show the same without syncing anything: input goes to the hub and comes back
 as an event. A front end that does not keep up holds the turn back after 1 MB,
 as its terminal would.
+
+**Messages steer.** What is said during a turn waits in the hub until the
+turn's next request: then all of it goes in as one user message, after the
+results of the tools. What the turn no longer takes begins the next one, all
+together. The log is only ever added to, so the provider's prompt cache and
+the reasoning tied to the conversation stay good.
 
 **The program is its own daemon.** There is nothing to install and no second
 binary. Who finds no hub binds the socket, starts this program again with the

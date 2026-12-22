@@ -38,16 +38,16 @@ pub(crate) fn prop_ascii_layout(prefix: usize, len: usize, width: usize) {
 
 /// The frame's rows fit: at least one input row, menu ≤ min(6, h−1),
 /// input ≤ `max_rows`, total ≤ h.
-pub(crate) fn prop_budget(h: usize, max_rows: usize, items: usize, footer: bool) {
-    let (input, menu, foot) = budget(h, max_rows, items, footer);
+pub(crate) fn prop_budget(h: usize, max_rows: usize, items: usize, notes: usize) {
+    let (input, menu, above) = budget(h, max_rows, items, notes);
     let h = h.max(1);
     assert!(input >= 1 && input <= max_rows.max(1), "input rows {input}");
     assert!(
         menu <= MENU_ROWS.min(h - 1) && menu <= items,
         "menu rows {menu}"
     );
-    assert!(foot <= usize::from(footer), "footer rows {foot}");
-    assert!(input + menu + foot <= h, "{input}+{menu}+{foot} > {h}");
+    assert!(above <= notes && above <= h / 2, "rows above {above}");
+    assert!(input + menu + above <= h, "{input}+{menu}+{above} > {h}");
 }
 
 /// The window shows the cursor row, never more than the budget, and uses
@@ -156,10 +156,8 @@ mod tests {
     #[test]
     fn budget_and_window() {
         bolero::check!()
-            .with_type::<(u8, u8, u8, bool)>()
-            .for_each(|(h, m, i, f)| {
-                prop_budget(usize::from(*h), usize::from(*m), usize::from(*i), *f);
-            });
+            .with_type::<(u8, u8, u8, u8)>()
+            .for_each(|&(h, m, i, n)| prop_budget(h.into(), m.into(), i.into(), n.into()));
         bolero::check!()
             .with_type::<(u8, u8, u8, u8)>()
             .for_each(|(t, c, n, b)| {
@@ -440,7 +438,7 @@ mod tests {
     }
 
     #[test]
-    fn placeholder_and_footer() {
+    fn the_placeholder_is_cut() {
         let mut p = Painter::new(STYLED);
         let mut v = view("", 0);
         v.placeholder = "message";
@@ -448,20 +446,29 @@ mod tests {
             frame(&mut p, &v, Size::new(6, 24)),
             "\x1b[?25l\r\x1b[J> \x1b[2;3mmes\x1b[0m\x1b[3G\x1b[?25h"
         );
-        let footer = [
-            Span::new("esc ", Style::PLAIN.dim()),
-            Span::plain("to cancel"),
+    }
+
+    #[test]
+    fn notes_are_above_the_input() {
+        let mut p = Painter::new(STYLED);
+        let mut v = view("hi", 2);
+        let dim = |text| Span::new(text, Style::PLAIN.dim());
+        let notes = [
+            [dim("working"), Span::default()],
+            [dim("> "), Span::plain("and then")],
         ];
-        v.footer = &footer;
-        let f = frame(&mut p, &v, Size::new(10, 24));
-        assert!(
-            f.ends_with("\r\n\x1b[2mesc \x1b[0mto ca\x1b[1A\x1b[3G\x1b[?25h"),
-            "{f:?}"
-        );
-        assert_eq!(p.shown().footer, 1);
-        // One row: the footer gives way.
-        frame(&mut p, &v, Size::new(10, 1));
-        assert_eq!(p.shown().footer, 0);
+        v.notes = &notes;
+        let f = frame(&mut p, &v, Size::new(9, 24));
+        let want = "\x1b[2mworking\x1b[0m\r\n\x1b[2m> \x1b[0mand th\r\n> hi";
+        assert!(f.contains(want), "{f:?}");
+        assert_eq!((p.shown().notes, p.cursor()), (2, (2, 4)));
+        p.check();
+        // The first stays longest, the input always.
+        for (rows, notes) in [(3, 1), (2, 1), (1, 0)] {
+            frame(&mut p, &v, Size::new(20, rows));
+            assert_eq!(p.shown().notes, notes);
+        }
+        p.check();
     }
 
     #[test]
@@ -747,7 +754,7 @@ mod tests {
         cursor: usize,
         tokens: Vec<(Range<usize>, String)>,
         menu: Option<(usize, usize)>,
-        footer: bool,
+        notes: usize,
         live: usize,
     }
 
@@ -758,7 +765,7 @@ mod tests {
                 cursor: 0,
                 tokens: Vec::new(),
                 menu: None,
-                footer: false,
+                notes: 0,
                 live: 0,
             }
         }
@@ -917,7 +924,7 @@ mod tests {
                     label: &t.1,
                 })
                 .collect();
-            let footer = [Span::plain("hint: esc cancels")];
+            let notes = [[Span::plain("working"), Span::plain(" hard")]; 4];
             let live = LIVE.repeat(self.ed.live);
             let v = View {
                 prompt: "> ",
@@ -931,7 +938,7 @@ mod tests {
                     top: 0,
                     start,
                 }),
-                footer: if self.ed.footer { &footer } else { &[] },
+                notes: &notes[..self.ed.notes],
                 live: Span::new(&live, Style::PLAIN.dim()),
                 unchanged: None,
             };
@@ -1043,7 +1050,7 @@ mod tests {
                     ctx()
                 );
                 assert!(
-                    shown.live + shown.input + shown.menu + shown.footer <= usize::from(self.h),
+                    shown.live + shown.notes + shown.input + shown.menu <= usize::from(self.h),
                     "rows: {}",
                     ctx()
                 );
@@ -1170,7 +1177,9 @@ mod tests {
                 }
                 11 => {
                     if a.is_multiple_of(2) {
-                        self.ed.footer = !self.ed.footer;
+                        // Mostly none or the status; a queue now and then.
+                        self.ed.notes =
+                            usize::from((b % 12).saturating_sub(7)).max(usize::from(b % 2));
                     } else {
                         self.ed.live = usize::from((b % 12).saturating_sub(6));
                     }

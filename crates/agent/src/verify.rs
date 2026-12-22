@@ -12,7 +12,7 @@ use llm::{Block, Call, Error, Message, Provider, Request, Stop, Tool, ToolResult
 
 use crate::{
     Agent, Body, CANCELLED, Config, Event, Host, MAX_RETRIES, Model, Outcome, Progress, Response,
-    Running, Turn,
+    Running, Step, Turn,
 };
 
 /// What the server does with one request.
@@ -208,12 +208,21 @@ fn agent(claude: bool) -> Agent {
 }
 
 /// One turn, cancelled after `patience` polls if it is not over by then.
-fn turn(agent: &mut Agent, world: &mut World, patience: u16) -> Option<Outcome> {
+/// `more` is said at some point, if it comes to that.
+fn turn(
+    agent: &mut Agent,
+    world: &mut World,
+    patience: u16,
+    mut more: Option<u16>,
+) -> Option<Outcome> {
     let mut cx = Context::from_waker(Waker::noop());
     let mut turn = Turn::start(agent, world, vec!["hi".into()]);
     let (mut open, mut before) = (BTreeSet::new(), agent.log().to_vec());
     let mut shown = String::new();
-    for _ in 0..patience {
+    for at in 0..patience {
+        if more.take_if(|m| *m <= at).is_some() {
+            agent.steer("more".into());
+        }
         let event = turn.poll_next(agent, world, &mut cx);
         agent.check();
         if agent.log().len() != before.len() {
@@ -233,6 +242,11 @@ fn turn(agent: &mut Agent, world: &mut World, patience: u16) -> Option<Outcome> 
             Poll::Ready(Event::Retrying { wait, error }) => {
                 assert!(error.transient && wait <= Duration::from_secs(60));
                 assert_eq!(shown, "", "nothing is said twice");
+            }
+            Poll::Ready(Event::Heard) => {
+                assert!(open.is_empty(), "calls come first");
+                assert_eq!(agent.waiting(), 0);
+                assert_eq!(agent.log().last(), Some(&Message::user("more")));
             }
             Poll::Ready(Event::Done(outcome)) => {
                 assert!(open.is_empty() && !agent.is_busy());
@@ -265,7 +279,8 @@ fn prop_turns((claude, answers, luck, patience): &Input) {
     };
     let mut agent = agent(*claude);
     for p in patience.iter().take(4) {
-        let out = turn(&mut agent, &mut world, p % 512);
+        let more = (p % 3 > 0).then_some(p / 512);
+        let out = turn(&mut agent, &mut world, p % 512, more);
         if let Some(Outcome::Failed(e)) = out {
             assert_ne!(e.message, "");
         }
@@ -316,7 +331,7 @@ fn retries_give_up() {
             started: 0,
         };
         let mut agent = agent(claude);
-        let out = turn(&mut agent, &mut world, 999);
+        let out = turn(&mut agent, &mut world, 999, None);
         let Some(Outcome::Failed(e)) = out else {
             panic!("{out:?}");
         };
@@ -329,7 +344,10 @@ fn retries_give_up() {
             Answer::Status(true, 30),
             Answer::Reply(vec!["ok".into()], vec![], 3, None),
         ];
-        assert_eq!(turn(&mut agent, &mut world, 999), Some(Outcome::Finished));
+        assert_eq!(
+            turn(&mut agent, &mut world, 999, None),
+            Some(Outcome::Finished)
+        );
         assert_eq!(world.slept.last(), Some(&Duration::from_secs(30)));
     }
 }
@@ -349,13 +367,54 @@ fn a_cut_reply_is_kept_but_not_continued() {
         started: 0,
     };
     let mut agent = agent(true);
-    let out = turn(&mut agent, &mut world, 999);
+    let out = turn(&mut agent, &mut world, 999, None);
     assert!(matches!(out, Some(Outcome::Failed(_))), "{out:?}");
     let Some(Message::Assistant(r)) = agent.log().last() else {
         panic!("{:?}", agent.log());
     };
     assert_eq!((r.text().as_str(), &r.stop), ("half a", &Stop::Unfinished));
     assert_eq!((world.started, world.slept.len()), (0, 0));
+}
+
+/// What is said while tools run goes along with their results; what is said
+/// too late for that stays behind.
+#[test]
+fn steering() {
+    for claude in [true, false] {
+        let mut world = World {
+            claude,
+            answers: vec![
+                Answer::Reply(vec![], vec![3], 3, None),
+                Answer::Reply(vec!["done".into()], vec![], 3, None),
+            ],
+            luck: vec![],
+            turn: 0,
+            sent: vec![],
+            slept: vec![],
+            started: 0,
+        };
+        let mut agent = agent(claude);
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut turn = Turn::start(&mut agent, &mut world, vec!["hi".into()]);
+        let mut seen = Vec::new();
+        loop {
+            match turn.poll_next(&mut agent, &mut world, &mut cx) {
+                Poll::Ready(Event::Started { .. }) => {
+                    agent.steer("a".into());
+                    agent.steer("b".into());
+                }
+                Poll::Ready(e @ (Event::Finished { .. } | Event::Heard)) => seen.push(e),
+                Poll::Ready(Event::Text(_)) => agent.steer("late".into()),
+                Poll::Ready(Event::Done(_)) => break,
+                Poll::Ready(_) | Poll::Pending => {}
+            }
+        }
+        assert!(matches!(seen[..], [Event::Finished { .. }, Event::Heard]));
+        let said = Message::User(vec!["a".into(), "b".into()]);
+        assert_eq!(agent.log()[3], said);
+        assert_eq!((agent.log().len(), agent.waiting()), (5, 1));
+        assert!(matches!(agent.prompt(vec!["late".into()]), Step::Send(_)) && agent.waiting() == 0);
+    }
 }
 
 /// Results go back in the order of the calls, whichever is done first, and
@@ -375,7 +434,10 @@ fn tools_in_parallel() {
         started: 0,
     };
     let mut agent = agent(true);
-    assert_eq!(turn(&mut agent, &mut world, 999), Some(Outcome::Finished));
+    assert_eq!(
+        turn(&mut agent, &mut world, 999, None),
+        Some(Outcome::Finished)
+    );
     assert_eq!((world.started, world.sent.len()), (2, 2));
     let Message::Tools(r) = &agent.log()[2] else {
         panic!("{:?}", agent.log());
