@@ -1,0 +1,2 @@
+# Load mise.{unix,linux,macos,windows,…}.toml where they apply.
+auto_env = true

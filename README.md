@@ -93,5 +93,8 @@ Tasks take turns, machine-wide, through mise's task locks: two cargo commands
 at a time (release builds, Miri and fuzzing run alone), one set of proofs. A
 task that waits says for whom. Each ends after 30 minutes (proofs 15), and no
 prover may take more than 6 GB. A bare `cargo` command waits for nobody, so
-prefer the task. No task needs a script or a POSIX shell but the Kani proofs,
-the fuzzing and the recorded profile (Linux); none has been run on Windows yet.
+prefer the task.
+
+Tasks for every OS are in `mise.toml`, those that need Linux or macOS (Kani,
+fuzzing) in `mise.unix.toml`, the recorded profile in `mise.linux.toml`;
+elsewhere they do not exist. None has been run on macOS or Windows yet.

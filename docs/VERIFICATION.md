@@ -67,7 +67,8 @@ Rules:
   `rt/proofs/crew.rs` includes the real module). Parsers over bytes stay with
   Kani, which needs no contracts, only a bound.
 * `mise run prove` skips what already holds (each task's `sources` and `depends`
-  in `mise.toml` say what counts as a change), so keep proofs in the crate whose code they are about.
+  in `mise.unix.toml` say what counts as a change), so keep proofs in the crate
+  whose code they are about.
 * What makes a Kani proof slow is the size of its formula, and what makes that
   large is code it need not have looked at:
   * `assume` does not prune: a branch it rules out is still explored. Stub

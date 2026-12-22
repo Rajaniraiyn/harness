@@ -1,0 +1,47 @@
+# Linux only, on top of mise.toml: the profile decides what is fast. An
+# instrumented build is used the way people do (the session in
+# tests/providers.rs), and what ran is hot.
+
+[tasks.build]
+description = "The release binary, fast and small: target/dist/harness"
+run = [{ task = "build:record" }, { task = "build:train" }, { task = "build:profile" }, { task = "build:dist" }]
+
+[tasks."build:record"]
+extends = "nightly"
+hide = true
+env = { RUSTFLAGS = false }
+run = '''
+mkdir -p target/pgo
+cp "$(rustc --print sysroot)"/lib/rustlib/*-linux-*/lib/libprofiler_builtins-*.rlib target/pgo/libprofile.a
+cargo --config .cargo/dist.toml --config .cargo/record.toml build --profile record -p harness --target host-tuple -Z unstable-options --artifact-dir target/pgo
+'''
+
+[tasks."build:train"]
+extends = "cargo"
+hide = true
+sources = ["target/pgo/harness", "tests/providers.rs", "tests/common/*.rs"]
+outputs = ["target/pgo/raw/*.profraw"]
+env = { HARNESS_BIN = "{{ config_root }}/target/pgo/harness", LLVM_PROFILE_FILE = "{{ config_root }}/target/pgo/raw/%p.profraw" }
+run = '''
+rm -rf target/pgo/raw
+cargo nextest run -p harness --test providers --run-ignored all --cargo-profile verify a_session_at_the_terminal
+'''
+
+[tasks."build:profile"]
+extends = "nightly"
+hide = true
+sources = ["target/pgo/raw/*.profraw"]
+outputs = ["target/pgo/harness.profdata"]
+run = '''
+"$(rustc --print sysroot)"/lib/rustlib/*-linux-*/bin/llvm-profdata merge -o target/pgo/harness.profdata target/pgo/raw
+'''
+
+[tasks."build:dist"]
+extends = "nightly"
+hide = true
+env = { RUSTFLAGS = false }
+# Fast is for the code 95% of the counts are in (LLVM: 99%): 90 KB less, and
+# the same cycles.
+run = '''
+cargo --config .cargo/dist.toml --config "target.'cfg(all())'.rustflags=['-Cprofile-use={{ config_root }}/target/pgo/harness.profdata', '-Cllvm-args=-profile-summary-cutoff-hot=950000', '-Cllvm-args=-profile-summary-cutoff-cold=999900']" build --release -p harness --target host-tuple -Z unstable-options --artifact-dir target/dist
+'''

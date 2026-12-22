@@ -1,0 +1,77 @@
+# Linux and macOS, on top of mise.toml: Kani and libFuzzer have no Windows.
+
+[tasks.fuzz]
+extends = "cargo"
+lock = { name = "harness-cargo", count = 2 }
+description = "L2: coverage-guided fuzzing: mise run fuzz <crate> <harness> [secs] [sanitizer]"
+usage = '''
+arg "<crate>"
+arg "<harness>" help="full test path, e.g. verify::tests::boundaries"
+arg "[secs]" default="60"
+arg "[sanitizer]" default="NONE" help="'address' needs nightly"
+'''
+run = "cargo bolero test -p {{ usage.crate }} {{ usage.harness }} --engine libfuzzer --sanitizer {{ usage.sanitizer }} -T {{ usage.secs }}s"
+
+# A crate is proved again when it, or a crate it is built from, changes: those
+# with proofs of their own are its `depends`, the few without count for all.
+[task_templates.kani]
+lock = "harness-kani"
+timeout = "15m"
+sources = [
+  "crates/{{ vars.crate }}/Cargo.toml",
+  "crates/{{ vars.crate }}/src/**/*.rs",
+  "crates/{ansi,json-derive,os,qos}/src/**/*.rs",
+  "Cargo.toml",
+  "Cargo.lock",
+  "rust-toolchain.toml",
+  "mise.lock",
+]
+outputs = { auto = true }
+# No prover may take more than 6 GB: a proof that grows fails, not the machine.
+# (macOS has no such limit.)
+run = "ulimit -v 6291456 2>/dev/null || true; cargo kani -p {{ vars.crate }} -j 3 --output-format=terse"
+
+[tasks."prove:edit"]
+extends = "kani"
+vars = { crate = "edit" }
+depends = ["prove:text", "prove:vt"]
+
+[tasks."prove:find"]
+extends = "kani"
+vars = { crate = "find" }
+
+[tasks."prove:json"]
+extends = "kani"
+vars = { crate = "json" }
+
+[tasks."prove:net"]
+extends = "kani"
+vars = { crate = "net" }
+depends = ["prove:rt"]
+
+[tasks."prove:paint"]
+extends = "kani"
+vars = { crate = "paint" }
+depends = ["prove:text"]
+
+[tasks."prove:rt"]
+extends = "kani"
+vars = { crate = "rt" }
+
+[tasks."prove:screen"]
+extends = "kani"
+vars = { crate = "screen" }
+depends = ["prove:text"]
+
+[tasks."prove:term"]
+extends = "kani"
+vars = { crate = "term" }
+depends = ["prove:rt", "prove:vt"]
+
+[tasks."prove:text"]
+extends = "kani"
+vars = { crate = "text" }
+
+[tasks."prove:vt"]
+extends = "kani"
+vars = { crate = "vt" }
