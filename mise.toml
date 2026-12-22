@@ -25,6 +25,7 @@ cargo-nextest = "latest"
 "github:verus-lang/verus" = { version = "0.2026.12.20.7c69201", version_prefix = "release/", lazy = true, lazy_bins = ["verus"], os = ["unix", "windows/x64"] }
 node = { version = "26", lazy = true }
 "npm:emulate" = { version = "0.15.0", lazy = true, lazy_bins = ["emulate"] }
+fnox = { version = "latest", lazy = true, lazy_bins = ["fnox"] }
 
 [env]
 KANI_HOME = "{{ config_root }}/.kani"
@@ -53,6 +54,22 @@ usage = 'arg "[binary]" default="target/debug/harness"'
 raw = true
 quiet = true
 run = ["cargo build -q", "cargo run -q --example play -- {{ usage.binary }}"]
+
+# Keys are in the OS's keychain, by the names in fnox.toml, and only `live`
+# sees them: in [env] any program started here would, and might bill them.
+[tasks.key]
+description = "Keep an API key in the OS's keychain (asks for it): mise run key [NAME]"
+usage = 'arg "[name]" default="ANTHROPIC_API_KEY"'
+raw = true
+quiet = true
+run = "fnox set {{ usage.name }}"
+
+[tasks.live]
+description = "Try it against the real APIs with those keys (this costs money): mise run live [binary]"
+usage = 'arg "[binary]" default="target/debug/harness"'
+raw = true
+quiet = true
+run = ["cargo build -q", "fnox exec -- {{ usage.binary }}"]
 
 # On Linux with a recorded profile: mise.linux.toml.
 [tasks.build]
