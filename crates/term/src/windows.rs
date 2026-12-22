@@ -49,7 +49,7 @@ use crate::probe::{self, Verdict};
 /// How long the probe waits for the host's replies.
 const PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 /// win32-input-mode off, written when the probe falls back to records.
-const WIN32_INPUT_OFF: &[u8] = b"\x1b[?9001l";
+const WIN32_INPUT_OFF: &[u8] = ansi::seq![ansi::Seq::Reset(ansi::Mode::Win32Input)];
 /// Units per `WriteConsoleW` (old conhost rejects very large writes).
 const CHUNK: usize = 8192;
 

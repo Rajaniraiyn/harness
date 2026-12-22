@@ -11,6 +11,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+ansi = { workspace = true }
 os = { workspace = true }
 rt = { workspace = true }
 vt = { workspace = true }

@@ -37,10 +37,14 @@ mod uni;
 #[cfg(any(test, kani))]
 mod verify;
 
+use std::cmp::Ordering;
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
 
+use ansi::{Mark, Mode, Seq, Sgr, seq};
 use layout::{Pos, cursor_pos, layout, offset_at, row_start, rows};
+
+pub use ansi::Color;
 
 /// Default input-row budget.
 pub const DEFAULT_MAX_ROWS: usize = 8;
@@ -61,18 +65,6 @@ impl Size {
     pub const fn new(cols: u16, rows: u16) -> Self {
         Self { cols, rows }
     }
-}
-
-/// A color for transcript and footer text.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum Color {
-    /// The 16 palette colors (`0..=7` normal, `8..=15` bright).
-    Ansi(u8),
-    /// The 256-color palette.
-    Indexed(u8),
-    /// Truecolor.
-    Rgb(u8, u8, u8),
 }
 
 /// Rendition of a [`Span`].
@@ -285,39 +277,42 @@ pub struct View<'a> {
     pub unchanged: Option<Unchanged>,
 }
 
-/// SGR for the painter's own decorations (empty when color is off).
+const CYAN: Sgr = Sgr::Fg(Color::Ansi(6));
+const RESET: &[u8] = seq![Seq::Style(&[Sgr::Reset])];
+
+/// The painter's own decorations (empty when color is off).
 #[derive(Clone, Copy, Debug)]
 struct Deco {
-    reset: &'static str,
-    dim: &'static str,
-    placeholder: &'static str,
-    token: &'static str,
-    active: &'static str,
-    sel: &'static str,
-    sel_dim: &'static str,
-    mark: &'static str,
+    reset: &'static [u8],
+    dim: &'static [u8],
+    placeholder: &'static [u8],
+    token: &'static [u8],
+    active: &'static [u8],
+    sel: &'static [u8],
+    sel_dim: &'static [u8],
+    mark: &'static [u8],
 }
 
 impl Deco {
     const OFF: Self = Self {
-        reset: "",
-        dim: "",
-        placeholder: "",
-        token: "",
-        active: "",
-        sel: "",
-        sel_dim: "",
-        mark: "",
+        reset: b"",
+        dim: b"",
+        placeholder: b"",
+        token: b"",
+        active: b"",
+        sel: b"",
+        sel_dim: b"",
+        mark: b"",
     };
     const ON: Self = Self {
-        reset: "\x1b[0m",
-        dim: "\x1b[2m",
-        placeholder: "\x1b[2;3m",
-        token: "\x1b[1;36m",
-        active: "\x1b[4;36m",
-        sel: "\x1b[7m",
-        sel_dim: "\x1b[2;7m",
-        mark: "\x1b[1m",
+        reset: RESET,
+        dim: seq![Seq::Style(&[Sgr::Dim])],
+        placeholder: seq![Seq::Style(&[Sgr::Dim, Sgr::Italic])],
+        token: seq![Seq::Style(&[Sgr::Bold, CYAN])],
+        active: seq![Seq::Style(&[Sgr::Underline, CYAN])],
+        sel: seq![Seq::Style(&[Sgr::Reverse])],
+        sel_dim: seq![Seq::Style(&[Sgr::Dim, Sgr::Reverse])],
+        mark: seq![Seq::Style(&[Sgr::Bold])],
     };
 }
 
@@ -642,13 +637,7 @@ impl Painter {
             self.running = false;
             self.force = true;
             if self.caps.osc133 {
-                self.above.extend_from_slice(b"\x1b]133;D");
-                if let Some(s) = status {
-                    self.above
-                        .extend_from_slice(if s < 0 { b";-" } else { b";" });
-                    num(&mut self.above, s.unsigned_abs() as usize);
-                }
-                self.above.push(0x07);
+                Seq::Mark(Mark::Done(status)).write(&mut self.above);
             }
         }
     }
@@ -674,9 +663,17 @@ impl Painter {
         if !self.fresh {
             move_rows(out, self.cursor.row, self.body_end);
         }
-        out.extend_from_slice(b"\r\n\x1b[J");
+        out.extend_from_slice(seq![Seq::NewLine, Seq::EraseBelow]);
         self.flush_above(out);
         self.forget();
+    }
+
+    /// Leave the region, then an empty screen: the next frame starts at its
+    /// top.
+    pub fn clear_screen(&mut self, out: &mut Vec<u8>) {
+        self.leave(out);
+        out.extend_from_slice(seq![Seq::Home, Seq::EraseScreen]);
+        self.invalidate();
     }
 
     /// Queue a line for the transcript: the next frame prints it above the
@@ -692,7 +689,7 @@ impl Painter {
             uni::visible(span.text, scratch);
             self.above.extend_from_slice(scratch.as_bytes());
             if styled {
-                self.above.extend_from_slice(b"\x1b[0m");
+                self.above.extend_from_slice(RESET);
             }
         }
         self.above.extend_from_slice(b"\r\n");
@@ -796,15 +793,15 @@ impl Painter {
 
     fn begin(&self, out: &mut Vec<u8>) {
         if self.caps.sync {
-            out.extend_from_slice(b"\x1b[?2026h");
+            out.extend_from_slice(seq![Seq::Set(Mode::Sync)]);
         }
-        out.extend_from_slice(b"\x1b[?25l");
+        out.extend_from_slice(seq![Seq::Hide]);
     }
 
     fn end(&self, out: &mut Vec<u8>) {
-        out.extend_from_slice(b"\x1b[?25h");
+        out.extend_from_slice(seq![Seq::Show]);
         if self.caps.sync {
-            out.extend_from_slice(b"\x1b[?2026l");
+            out.extend_from_slice(seq![Seq::Reset(Mode::Sync)]);
         }
     }
 
@@ -1004,12 +1001,12 @@ impl Painter {
     fn climb(&mut self, out: &mut Vec<u8>) {
         if self.region && self.fresh {
             self.restarts += 1;
-            out.extend_from_slice(b"\x1b[K\r\n");
+            out.extend_from_slice(seq![Seq::EraseLine, Seq::NewLine]);
         } else if self.region {
-            up(out, self.cursor.row);
+            move_rows(out, self.cursor.row, 0);
         }
         self.fresh = false;
-        out.extend_from_slice(b"\r\x1b[J");
+        out.extend_from_slice(seq![Seq::Return, Seq::EraseBelow]);
     }
 
     fn paint(&mut self, view: &View<'_>, d: Dim, out: &mut Vec<u8>, finish: bool) {
@@ -1065,7 +1062,7 @@ impl Painter {
             && self.shown == Some((wtop, wend))
         {
             move_rows(out, self.cursor.row, target.row);
-            cha(out, target.col);
+            Seq::Column(target.col + 1).write(out);
             self.cursor = target;
             return;
         }
@@ -1095,7 +1092,7 @@ impl Painter {
             return;
         }
         move_rows(out, end + menu_rows + footer_rows, target.row);
-        cha(out, target.col);
+        Seq::Column(target.col + 1).write(out);
         self.end(out);
         self.region = true;
         self.cursor = target;
@@ -1117,7 +1114,7 @@ impl Painter {
         out.extend_from_slice(b"\r\n");
         self.end(out);
         if self.caps.osc133 {
-            out.extend_from_slice(b"\x1b]133;C\x07");
+            out.extend_from_slice(seq![Seq::Mark(Mark::Output)]);
             self.running = true;
         }
         self.forget();
@@ -1241,9 +1238,9 @@ impl Painter {
         if i == 0 {
             if osc {
                 f.extend_from_slice(if self.rows.len() > 1 {
-                    b"\x1b]133;A;cl=w\x07"
+                    seq![Seq::Mark(Mark::PromptRows)]
                 } else {
-                    b"\x1b]133;A;cl=line\x07"
+                    seq![Seq::Mark(Mark::Prompt)]
                 });
             }
             f.extend_from_slice(self.prompt_out.as_bytes());
@@ -1255,27 +1252,27 @@ impl Painter {
                 uni::visible(view.placeholder, &mut ph);
                 let cut = fit(&ph, room);
                 if cut > 0 {
-                    f.extend_from_slice(s.placeholder.as_bytes());
+                    f.extend_from_slice(s.placeholder);
                     f.extend_from_slice(&ph.as_bytes()[..cut]);
-                    f.extend_from_slice(s.reset.as_bytes());
+                    f.extend_from_slice(s.reset);
                 }
             }
         } else {
             if osc {
-                f.extend_from_slice(b"\x1b]133;A;k=s\x07");
+                f.extend_from_slice(seq![Seq::Mark(Mark::Continuation)]);
             }
             match mark.filter(|_| !self.gutter.is_empty()) {
                 Some(m) => {
-                    f.extend_from_slice(s.dim.as_bytes());
+                    f.extend_from_slice(s.dim);
                     push_char(f, m);
-                    f.extend_from_slice(s.reset.as_bytes());
+                    f.extend_from_slice(s.reset);
                     f.extend_from_slice(&self.gutter.as_bytes()[1..]);
                 }
                 None => f.extend_from_slice(self.gutter.as_bytes()),
             }
         }
         if osc {
-            f.extend_from_slice(b"\x1b]133;B\x07");
+            f.extend_from_slice(seq![Seq::Mark(Mark::Input)]);
         }
     }
 
@@ -1308,16 +1305,12 @@ impl Painter {
             top = sel + 1 - rows;
         }
         top = top.min(total - rows);
-        let mut hint = Vec::new();
-        if total > rows {
-            hint.push(b' ');
-            num(&mut hint, sel + 1);
-            hint.push(b'/');
-            num(&mut hint, total);
-            if hint.len() > room0 {
-                hint.clear();
-            }
-        }
+        let hint = if total > rows {
+            format!(" {}/{total}", sel + 1)
+        } else {
+            String::new()
+        };
+        let hint = if hint.len() > room0 { "" } else { &hint };
         for (k, item) in m.items[top..top + rows].iter().enumerate() {
             let selected = top + k == sel;
             let last = k + 1 == rows;
@@ -1325,11 +1318,11 @@ impl Painter {
             let (row_style, detail_style) = if selected {
                 (s.sel, s.sel_dim)
             } else {
-                ("", s.dim)
+                (&b""[..], s.dim)
             };
             f.extend_from_slice(b"\r\n");
             f.extend(std::iter::repeat_n(b' ', indent));
-            f.extend_from_slice(row_style.as_bytes());
+            f.extend_from_slice(row_style);
             if room > 0 {
                 push_char(f, if selected { '›' } else { ' ' });
                 room -= 1;
@@ -1349,7 +1342,7 @@ impl Painter {
             );
             if !item.detail.is_empty() && room > 2 {
                 f.extend_from_slice(b"  ");
-                f.extend_from_slice(detail_style.as_bytes());
+                f.extend_from_slice(detail_style);
                 push_tail(
                     f,
                     item.detail,
@@ -1364,11 +1357,11 @@ impl Painter {
             if selected && room > 0 {
                 f.push(b' ');
             }
-            f.extend_from_slice(s.reset.as_bytes());
+            f.extend_from_slice(s.reset);
             if last && !hint.is_empty() {
-                f.extend_from_slice(s.dim.as_bytes());
-                f.extend_from_slice(&hint);
-                f.extend_from_slice(s.reset.as_bytes());
+                f.extend_from_slice(s.dim);
+                f.extend_from_slice(hint.as_bytes());
+                f.extend_from_slice(s.reset);
             }
         }
         self.rp.scratch = scratch;
@@ -1381,7 +1374,11 @@ impl Painter {
             sgr(f, style);
         }
         f.extend_from_slice(&self.live.as_bytes()[from..]);
-        f.extend_from_slice(if styled { b"\x1b[0m\r\n" } else { b"\r\n" });
+        f.extend_from_slice(if styled {
+            seq![Seq::Style(&[Sgr::Reset]), Seq::NewLine]
+        } else {
+            seq![Seq::NewLine]
+        });
     }
 
     /// The footer, cut to stay short of the last column.
@@ -1407,7 +1404,7 @@ impl Painter {
             }
             f.extend_from_slice(&scratch.as_bytes()[..cut]);
             if styled {
-                f.extend_from_slice(b"\x1b[0m");
+                f.extend_from_slice(RESET);
             }
         }
         self.rp.scratch = scratch;
@@ -1548,17 +1545,17 @@ fn paint_run(
             continue;
         }
         if seg.token {
-            f.extend_from_slice(s.token.as_bytes());
+            f.extend_from_slice(s.token);
             f.extend_from_slice(&body[lo..hi]);
-            f.extend_from_slice(s.reset.as_bytes());
+            f.extend_from_slice(s.reset);
             continue;
         }
         match active.map(|a| (a.start.max(lo), a.end.min(hi))) {
             Some((alo, ahi)) if alo < ahi => {
                 f.extend_from_slice(&body[lo..alo]);
-                f.extend_from_slice(s.active.as_bytes());
+                f.extend_from_slice(s.active);
                 f.extend_from_slice(&body[alo..ahi]);
-                f.extend_from_slice(s.reset.as_bytes());
+                f.extend_from_slice(s.reset);
                 f.extend_from_slice(&body[ahi..hi]);
             }
             _ => f.extend_from_slice(&body[lo..hi]),
@@ -1574,7 +1571,7 @@ fn push_marked(
     marks: &[usize],
     room: usize,
     s: Deco,
-    restore: &str,
+    restore: &[u8],
     scratch: &mut String,
 ) -> usize {
     let mut used = 0;
@@ -1587,14 +1584,14 @@ fn push_marked(
         while marks.next_if(|&m| m < i).is_some() {}
         let hit = marks.next_if(|&m| m < i + g.len()).is_some();
         if hit {
-            f.extend_from_slice(s.mark.as_bytes());
+            f.extend_from_slice(s.mark);
         }
         scratch.clear();
         uni::visible(g, scratch);
         f.extend_from_slice(scratch.as_bytes());
         if hit {
-            f.extend_from_slice(s.reset.as_bytes());
-            f.extend_from_slice(restore.as_bytes());
+            f.extend_from_slice(s.reset);
+            f.extend_from_slice(restore);
         }
         used += w;
     }
@@ -1609,7 +1606,7 @@ fn push_tail(
     marks: &[usize],
     room: usize,
     s: Deco,
-    restore: &str,
+    restore: &[u8],
     scratch: &mut String,
 ) -> usize {
     let cols: usize = uni::grapheme_indices(text)
@@ -1645,106 +1642,31 @@ fn push_char(f: &mut Vec<u8>, c: char) {
     f.extend_from_slice(c.encode_utf8(&mut b).as_bytes());
 }
 
-/// Append a decimal number.
-fn num(f: &mut Vec<u8>, mut n: usize) {
-    let mut buf = [0u8; 20];
-    let mut i = buf.len();
-    loop {
-        i -= 1;
-        buf[i] = b'0' + (n % 10) as u8;
-        n /= 10;
-        if n == 0 {
-            break;
-        }
-    }
-    f.extend_from_slice(&buf[i..]);
-}
-
-fn up(f: &mut Vec<u8>, n: usize) {
-    if n > 0 {
-        f.extend_from_slice(b"\x1b[");
-        num(f, n);
-        f.push(b'A');
-    }
-}
-
 /// Vertical motion from row `from` to row `to` (relative rows, no scrolling).
 fn move_rows(f: &mut Vec<u8>, from: usize, to: usize) {
-    if to < from {
-        up(f, from - to);
-    } else if to > from {
-        f.extend_from_slice(b"\x1b[");
-        num(f, to - from);
-        f.push(b'B');
+    match to.cmp(&from) {
+        Ordering::Less => Seq::Up(from - to).write(f),
+        Ordering::Equal => {}
+        Ordering::Greater => Seq::Down(to - from).write(f),
     }
 }
 
-/// To column `col` (0-based).
-fn cha(f: &mut Vec<u8>, col: usize) {
-    f.extend_from_slice(b"\x1b[");
-    num(f, col + 1);
-    f.push(b'G');
-}
-
-#[expect(
-    clippy::many_single_char_names,
-    reason = "layout math: rows, widths, frames"
-)]
-fn color(f: &mut Vec<u8>, c: Color, bg: bool) {
-    match c {
-        Color::Ansi(n) if n < 16 => {
-            let base = match (n < 8, bg) {
-                (true, false) => 30,
-                (true, true) => 40,
-                (false, false) => 90 - 8,
-                (false, true) => 100 - 8,
-            };
-            num(f, base + usize::from(n));
-        }
-        Color::Ansi(n) | Color::Indexed(n) => {
-            f.extend_from_slice(if bg { b"48;5;" } else { b"38;5;" });
-            num(f, usize::from(n));
-        }
-        Color::Rgb(r, g, b) => {
-            f.extend_from_slice(if bg { b"48;2;" } else { b"38;2;" });
-            num(f, usize::from(r));
-            f.push(b';');
-            num(f, usize::from(g));
-            f.push(b';');
-            num(f, usize::from(b));
-        }
-    }
-}
-
-/// `ESC [ … m` for a non-plain style.
 fn sgr(f: &mut Vec<u8>, s: Style) {
-    f.extend_from_slice(b"\x1b[");
-    let mut first = true;
-    let mut sep = |f: &mut Vec<u8>| {
-        if !std::mem::take(&mut first) {
-            f.push(b';');
-        }
-    };
-    for (on, code) in [
-        (s.bold, b'1'),
-        (s.dim, b'2'),
-        (s.italic, b'3'),
-        (s.underline, b'4'),
-    ] {
-        if on {
-            sep(f);
-            f.push(code);
-        }
+    let attributes = [
+        s.bold.then_some(Sgr::Bold),
+        s.dim.then_some(Sgr::Dim),
+        s.italic.then_some(Sgr::Italic),
+        s.underline.then_some(Sgr::Underline),
+        s.fg.map(Sgr::Fg),
+        s.bg.map(Sgr::Bg),
+    ];
+    let mut on = [Sgr::Reset; 6];
+    let mut n = 0;
+    for attribute in attributes.into_iter().flatten() {
+        on[n] = attribute;
+        n += 1;
     }
-    if let Some(c) = s.fg {
-        sep(f);
-        color(f, c, false);
-    }
-    if let Some(c) = s.bg {
-        sep(f);
-        color(f, c, true);
-    }
-    f.push(b'm');
+    Seq::Style(&on[..n]).write(f);
 }
 
 #[cfg(test)]

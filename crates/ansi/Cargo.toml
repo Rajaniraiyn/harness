@@ -1,0 +1,12 @@
+[package]
+name = "ansi"
+description = "Typed terminal control sequences, written at compile time or into a buffer (pure)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+

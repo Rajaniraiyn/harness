@@ -21,6 +21,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "ansi"
+version = "0.1.0"
+
+[[package]]
 name = "anyhow"
 version = "1.0.105"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -465,6 +469,7 @@ dependencies = [
 name = "paint"
 version = "0.1.0"
 dependencies = [
+ "ansi",
  "bolero",
  "screen",
  "text",
@@ -732,6 +737,7 @@ dependencies = [
 name = "term"
 version = "0.1.0"
 dependencies = [
+ "ansi",
  "errno",
  "libc",
  "os",
@@ -853,6 +859,7 @@ checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
 name = "vt"
 version = "0.1.0"
 dependencies = [
+ "ansi",
  "bolero",
  "memchr",
 ]

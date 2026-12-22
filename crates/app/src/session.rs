@@ -466,9 +466,8 @@ impl Session {
     }
 
     fn clear_screen(&mut self) {
-        self.leave();
-        self.out.extend_from_slice(b"\x1b[H\x1b[2J");
-        self.painter.invalidate();
+        self.paint(Mode::Leave);
+        self.painter.clear_screen(&mut self.out);
         self.dirty = true;
     }
 

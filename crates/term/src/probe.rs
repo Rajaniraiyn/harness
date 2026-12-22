@@ -49,7 +49,7 @@ pub(crate) fn scan(bytes: &[u8]) -> Verdict {
             Some(b'c') => return Verdict::Refused,
             Some(b'$') => match bytes.get(j + 1) {
                 None => return Verdict::Pending,
-                Some(b'y') if n == 1 && params[0] == vt::modes::WIN32_INPUT_MODE => {
+                Some(b'y') if n == 1 && params[0] == ansi::Mode::Win32Input as u32 => {
                     return if matches!(params[1], 1 | 3) {
                         Verdict::Confirmed
                     } else {

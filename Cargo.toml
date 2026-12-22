@@ -85,6 +85,7 @@ json-derive = { path = "crates/json-derive" }
 sse = { path = "crates/sse" }
 llm = { path = "crates/llm" }
 agent = { path = "crates/agent" }
+ansi = { path = "crates/ansi" }
 text = { path = "crates/text" }
 os = { path = "crates/os" }
 vt = { path = "crates/vt" }
