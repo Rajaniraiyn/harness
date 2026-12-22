@@ -128,7 +128,17 @@ pub fn cols(s: &str) -> usize {
 
 /// All bytes are printable ASCII (`0x20..=0x7E`): one column per byte.
 pub fn plain_ascii(s: &str) -> bool {
-    s.bytes().all(|b| (0x20..=0x7e).contains(&b))
+    let (words, rest) = s.as_bytes().as_chunks::<8>();
+    words.iter().all(|&w| plain_word(w)) && rest.iter().all(|b| (0x20..=0x7e).contains(b))
+}
+
+/// [`plain_ascii`] for eight bytes at once, in a few instructions. Adding 1
+/// takes DEL past `0x7F`, taking `0x20` away takes controls below zero, and
+/// carries only start at such a byte.
+fn plain_word(word: [u8; 8]) -> bool {
+    const ONES: u64 = u64::MAX / 255;
+    let w = u64::from_ne_bytes(word);
+    (w | w.wrapping_add(ONES) | w.wrapping_sub(ONES * 0x20)) & (ONES * 0x80) == 0
 }
 
 /// Append `s` to `out` as it is safe to paint: tabs become [`TAB_COLS`]

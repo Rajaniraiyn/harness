@@ -127,7 +127,7 @@ mod tests {
 // segmentation), see VERIFICATION.md.
 #[cfg(kani)]
 mod proofs {
-    use crate::{ascii_pair_boundary, plain_ascii};
+    use crate::{ascii_pair_boundary, plain_ascii, plain_word};
 
     /// Between two ASCII bytes the fast path says "boundary" exactly when the
     /// pair is not CR LF, and it never answers for a non-ASCII neighbour.
@@ -146,6 +146,17 @@ mod proofs {
                 assert!(at == 0 || at == 3 || !bytes[at - 1].is_ascii() || !bytes[at].is_ascii())
             }
         }
+    }
+
+    /// Eight bytes at once are what each of them is: for all of them.
+    #[kani::proof]
+    #[kani::unwind(9)]
+    fn plain_word_is_eight_bytes() {
+        let bytes: [u8; 8] = kani::any();
+        assert_eq!(
+            plain_word(bytes),
+            bytes.iter().all(|b| (0x20..=0x7e).contains(b))
+        );
     }
 
     /// `plain_ascii` holds exactly for printable ASCII (one column per byte).
