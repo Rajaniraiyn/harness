@@ -37,6 +37,9 @@ pub const GPT: &str = "http://gpt.test/v1";
 /// Rounds of tools in one turn before the model stops asking for more.
 const MAX_ROUNDS: usize = 3;
 
+/// The draw that makes a reply a long one.
+const LONG: usize = 33;
+
 /// How an exchange goes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -463,9 +466,13 @@ fn reply_text(rng: &mut Rng, prefix: char, index: usize) -> String {
         "🦀rust",
     ];
     let mut s = nonce(rng, prefix, index);
-    let n = rng.urange(1, 40);
-    for _ in 0..n {
-        s.push(if rng.chance(1, 14) { '\n' } else { ' ' });
+    // Now and then a long one, in paragraphs taller than a small screen.
+    let (words, line) = match rng.urange(1, 40) {
+        LONG => (700, 90),
+        n => (n, 14),
+    };
+    for _ in 0..words {
+        s.push(if rng.chance(1, line) { '\n' } else { ' ' });
         s.push_str(rng.pick(WORDS));
     }
     s

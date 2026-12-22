@@ -328,10 +328,6 @@ impl Console {
         }
     }
 
-    #[expect(
-        clippy::needless_pass_by_value,
-        reason = "same contract as the Unix backend (which keeps the bytes)"
-    )]
     pub(crate) fn enter_raw(&mut self, modes: Modes) -> io::Result<()> {
         if self.raw {
             return Ok(());

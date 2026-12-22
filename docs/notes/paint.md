@@ -36,7 +36,12 @@
 * `print_above` takes no `View`: it replays the stored region bytes below the
   printed lines (same size only; after a size change the region is dropped
   and the next `frame` paints afresh).
-* "Cursor-only" is decided by a FNV-1a fingerprint of everything but the
+* A live line that only grew is appended where it ends (`Tail`,
+  `extend_live`): the cursor goes there and the new text is written. A line that took a new
+  row, or whose last cluster goes on, gets a frame. The region bytes kept for
+  resizing grow with it. `a_grown_line_looks_painted_at_once` compares every
+  step with a full paint. A 3 KB reply: 13 KB written, 65 KB before.
+* "Cursor-only" is decided by a word-at-a-time fingerprint of everything but the
   cursor (plus the cursor while a menu is open, for the query underline).
 * OSC 133: `finish` sends `C`; `command_done(status)` queues `D;status` for
   the start of the next paint; while a command runs, frames carry no `A/B`.

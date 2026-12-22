@@ -28,7 +28,18 @@ There are no flags to learn; the environment says the rest (`harness --help`):
 | `OPENAI_API_KEY` | OpenAI models, through the Responses API |
 | `ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL` | another server speaking the same protocol; it may need no key |
 | `HARNESS_MODEL` | the model to start with, `id` or `provider/id`; `/model` lists and switches, mid-conversation too |
-| `HARNESS_EFFORT` | how hard it thinks |
+
+In the conversation, `/help` lists the commands: `/model [id]`, `/effort
+[level]` (how hard the model thinks; `default` leaves it to the provider),
+`/clear`, `/exit`. They work through a pipe too:
+
+```sh
+printf '/effort high\nfind the bug in src/shell.rs' | harness
+```
+
+To look around without a key, `mise run play` starts it against scripted
+replies on this machine: ask it to "summarize this repo", or "what is the
+meaning of life".
 
 The agent runs shell commands without asking and without a sandbox.
 
@@ -37,6 +48,7 @@ The agent runs shell commands without asking and without a sandbox.
 | Crate | Kind | What |
 |---|---|---|
 | `text` | pure | graphemes, display width |
+| `ansi` | pure | terminal control sequences as values, joined at compile time |
 | `vt` | pure | terminal input decoding (bytes, console records → keys, paste, focus, replies) |
 | `edit` | pure | editor model: buffer with atomic tokens, undo, kill ring, history, menu, keymap |
 | `paint` | pure | inline painter: prompt region frames, transcript into scrollback |
@@ -65,7 +77,7 @@ implementation: [docs/reference/](docs/reference/).
 | Task | Layer |
 |---|---|
 | `mise run test` | L0 unit/golden + L1 property tests (bolero, random inputs) |
-| `mise run e2e` | the real binary against local servers for both APIs ([emulate](https://emulate.dev); offline, no keys) |
+| `mise run e2e` | the real binary against local servers for both APIs ([emulate](https://emulate.dev); offline, no keys); `HARNESS_BIN=<path>` tests another build of it |
 | `mise run fuzz <crate> <harness> [secs]` | L2 coverage-guided fuzzing of the same harnesses |
 | `mise run dst [-- --seeds N \| --seed S \| --check-determinism]` | L3 deterministic simulation of the whole app |
 | `mise run prove [crate]` | L4 bounded proofs (Kani) |

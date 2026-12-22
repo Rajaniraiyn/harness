@@ -64,6 +64,8 @@ WebAssembly to keep it so.
 | a provider with a known protocol | a `llm::Provider` value (URL, key) | |
 | a protocol | an `llm::Protocol` | the format keeps what it does not know as raw blocks |
 | a tool, an MCP server, a subagent | an `agent::Tool` in `Caps::tools` | it reports output while it runs |
+| a `/` command | a row in `app::command::COMMANDS` and its arm in `run` | menu, help and pipes read the table |
+| what a model can be asked for, by name | `llm::Protocol::efforts` | `/effort` offers it |
 | another front end | a loop over `agent::Turn::next` | |
 | another runtime or HTTP client | an `agent::Host` | |
 
@@ -78,7 +80,12 @@ same; for another one, each protocol leaves out what the other cannot read
 
 **The terminal does the layout.** Transcript lines are printed whole, once;
 wrapping, reflow, scrollback, selection and links are the terminal's. Only
-the line being written and the prompt below it are ever repainted.
+the line being written and the prompt below it are ever repainted, and a line
+that only grew is not: what is new is written after what is there.
+
+**Control sequences are values.** `ansi::Seq` names each one; `seq![…]` joins
+constant ones into a `&'static [u8]` while compiling, `Seq::write` formats the
+ones with arguments. No crate above spells out an escape.
 
 ## 2. Verification layers
 

@@ -7,7 +7,8 @@ doc disagree, this file wins (it records deliberate changes).
 ```
 pure (no OS, no clock, #![forbid(unsafe_code)], root clippy.toml guard rails)
   text ── graphemes, width
-  vt ──── bytes / console records → vt::Input            (keys types done)
+  ansi ── control sequences as values → bytes                      (no deps)
+  vt ──── bytes / console records → vt::Input                      (dep: ansi)
   edit ── buffer, tokens, undo, kill ring, history, menu, keymap   (dep: text, vt)
   paint ─ prompt-region frames + transcript into scrollback        (dep: text)
   screen  VT screen model: test oracle + simulator's terminal     (dep: text)
@@ -150,6 +151,14 @@ types/alternate keys parsed, release events dropped), F-keys and Insert, focus
 `CSI I`/`CSI O` → `Input::Focus`, `Report` replies (DECRPM, DA1, kitty flags,
 CPR). Encoders for what we request: `vt::modes::{enable, restore}` bytes.
 
+## ansi
+
+`Seq`, `Sgr`, `Mode`, `Mark`, `Color`: what the crates below write to a
+terminal, by name. `seq![Seq::Hide, Seq::Column(1)]` is an exactly sized
+`&'static [u8]` built at compile time; `Seq::write(&mut Vec<u8>)` is for
+arguments known only at run time. A test compares every one with the bytes a
+terminal expects.
+
 ## edit
 
 Reference §3, §5.1. Pure editor model: `Buffer` (text, cursor, atomic tokens,
@@ -169,7 +178,8 @@ submitted input, not the 8-row window), OSC 133 marks, synchronized output.
 `View` is plain data (prompt, text, cursor, token ranges + labels, placeholder,
 menu items + selection + anchor column, footer spans, the live line) so paint
 does not depend on edit. `Span`/`Style` are the styled-text types. The live
-line is the one still being written; it takes half the screen at most.
+line is the one still being written; it takes half the screen at most. While it
+only grows, `frame` writes just the new text; with nothing new, nothing.
 
 ## screen
 
@@ -210,7 +220,6 @@ pub struct Caps {
 pub struct Config {
     pub providers: Vec<Arc<llm::Provider>>,  // the first is preferred
     pub model: Option<String>,               // `id` or `provider/id`
-    pub effort: Option<String>,
     pub system: String,
     pub first_message: Option<String>,
 }
@@ -222,10 +231,13 @@ pub async fn run(caps: Caps, config: Config) -> std::io::Result<i32>;   // exit 
 * After every handled event, in debug builds and under sim, it calls
   `Editor::check()` and `Painter::check()` (invariant oracles).
 * Tools may run at once; they are shown one after the other, cut to their
-  first ten lines and their last. The model gets what the tool returns.
+  first ten lines and their last (one line left out is shown instead). The model gets what the tool returns.
 * Esc / Ctrl+C during a turn cancels it: the body is dropped (→ transport
   cancel), so are the tools, and the log keeps what was said.
-* Commands: `/help`, `/clear`, `/model [id]`, `/exit` (menu at line start).
+* One command table for the terminal and for pipes: `/help`, `/clear`,
+  `/model [id]`, `/effort [level|default]`, `/exit` (menu at line start).
+  A level is offered if `llm::Protocol::efforts` lists it for the model; a new
+  one mid-conversation costs one rebuild of the provider's prompt cache.
 
 ## sim
 
