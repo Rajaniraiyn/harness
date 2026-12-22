@@ -1,22 +1,26 @@
+# Tools and tasks. Who owns the rest: rust-toolchain.toml the compiler,
+# Cargo.toml the profiles and lints, .cargo/ the flags and aliases,
+# .config/nextest.toml how tests run, scripts/ whatever needs more than a line.
+
 [settings]
 idiomatic_version_file_enable_tools = ["rust"]
-
-[settings.cargo]
-binstall = true
+cargo.binstall_native = true
+lockfile = true
 
 [tools]
-rust = "1.100.1"
-mold = { version = "latest", os = ["linux"] }
-# Local OpenAI Responses and Anthropic Messages servers for `mise run e2e`.
-node = "26"
-"npm:emulate" = "0.15.0"
-"cargo:cargo-nextest" = "latest"
-"cargo:cargo-fuzz" = "latest"
-"cargo:cargo-bolero" = "latest"
-"cargo:kani-verifier" = { version = "latest", postinstall = "cargo kani setup" }
+cargo-nextest = "latest"
+# Installed when first used.
+"cargo:cargo-bolero" = { version = "0.13", lazy = true, lazy_bins = ["cargo-bolero"] }
+"cargo:kani-verifier" = { version = "latest", lazy = true, lazy_bins = ["cargo-kani", "kani"], postinstall = "cargo kani setup" }
+node = { version = "26", lazy = true }
+"npm:emulate" = { version = "0.15.0", lazy = true, lazy_bins = ["emulate"] }
 
 [env]
 KANI_HOME = "{{ config_root }}/.kani"
+
+# For what stable cannot do: rebuilding std, Miri. Only these tasks install it.
+[task_templates.nightly]
+tools = { rust = { version = "nightly-2026-12-22", profile = "minimal", components = ["rust-src", "llvm-tools", "miri"] } }
 
 # ── build and run ───────────────────────────────────────────────────────────
 
@@ -27,163 +31,86 @@ raw = true
 run = "cargo run --"
 
 [tasks.play]
-description = "Try it offline: the release binary (or another: mise run play <binary>) against scripted replies (tests/play.yaml). Ask it to \"summarize this repo\", or \"what is the meaning of life\"; /model gpt-5 switches to the other API"
-usage = 'arg "[binary]" default="target/dist/harness"'
+description = "Try it offline, against scripted replies for both APIs: mise run play [binary]"
+usage = 'arg "[binary]" help="default: target/dist/harness, built if missing"'
 raw = true
 quiet = true
-run = '''
-[ -x "{{usage.binary}}" ] || mise run build || exit
-port="${PORT:-4014}" log=target/play.log
-emulate start --service ai --port "$port" --seed tests/play.yaml >"$log" 2>&1 &
-server=$!
-trap 'kill $server 2>/dev/null' EXIT
-until curl -sf -o /dev/null "http://127.0.0.1:$port/_ai/calls"; do
-  kill -0 $server 2>/dev/null || { cat "$log"; exit 1; }
-  sleep 0.05
-done
-url="http://127.0.0.1:$port"
-echo "server: $url (what was asked: open it in a browser)"
-env -u HARNESS_MODEL ANTHROPIC_API_KEY=offline ANTHROPIC_BASE_URL="$url" \
-  OPENAI_API_KEY=offline OPENAI_BASE_URL="$url/v1" "{{usage.binary}}"
-'''
+run = 'scripts/play "${usage_binary:-}"'
 
 [tasks.build]
-description = "Release binary, for speed and size (nightly): target/dist/harness. std is rebuilt with it, and on Linux a recorded session tells the compiler what is hot"
-env = { SPEED = "-Zlocation-detail=none -Cforce-unwind-tables=no -Cllvm-args=-enable-machine-outliner=optimistic-pgo" }
-run = '''
-set -e
-sys="$(rustc +nightly --print sysroot)" host="$(rustc +nightly --print host-tuple)"
-# std's hot crates at full speed; without its backtrace symbolizer, which has
-# nothing to work with in a stripped binary (180 KB).
-build() {
-  flags="$1" profile="$2"
-  RUSTFLAGS="$flags" scripts/q cargo +nightly build --profile "$profile" -p harness --target "$host" \
-    -Zbuild-std=std,panic_abort -Zbuild-std-features= \
-    --config "profile.release.package.core.opt-level=3" --config "profile.release.package.alloc.opt-level=3" \
-    --config "profile.release.package.hashbrown.opt-level=3" --config "profile.release.package.compiler_builtins.opt-level=3"
-}
-mkdir -p target/dist
-case "$host" in
-*linux-gnu)
-  # Packed relative relocations need glibc 2.36 (2022).
-  SPEED="$SPEED -Clink-arg=-Wl,-z,pack-relative-relocs"
-  pgo="$PWD/target/pgo"; rm -rf "$pgo/raw"; mkdir -p "$pgo/raw"
-  # The runtime is linked by hand: rustc would put it into `core` as well.
-  cp "$sys/lib/rustlib/$host/lib/"libprofiler_builtins-*.rlib "$pgo/libprofile.a"
-  build "$SPEED -Cprofile-generate=$pgo/raw -Zno-profiler-runtime -Clink-arg=-Wl,-u,__llvm_profile_runtime -Clink-arg=$pgo/libprofile.a" record
-  scripts/train "target/$host/record/harness" "$pgo/raw"
-  "$sys/lib/rustlib/$host/bin/llvm-profdata" merge -o "$pgo/harness.profdata" "$pgo"/raw/*.profraw
-  # Fast is for the code 95% of the counts are in (LLVM: 99%): 90 KB less, and
-  # the same cycles.
-  SPEED="$SPEED -Cprofile-use=$pgo/harness.profdata -Cllvm-args=-profile-summary-cutoff-hot=950000 -Cllvm-args=-profile-summary-cutoff-cold=999900" ;;
-esac
-build "$SPEED" release
-install "target/$host/release/harness" target/dist/harness
-ls -l target/dist/harness
-'''
+extends = "nightly"
+description = "The release binary, fast and small: target/dist/harness"
+run = "scripts/build"
 
 [tasks.build-min]
-description = "Smallest release binary (nightly): target/dist/harness-min. std rebuilt for size, no unwind tables, no panic locations (panic messages stay)."
-# The outliner shares repeated instruction runs: 9 KB less, 3 µs more CPU per key.
-# The inline threshold (5, what opt-level "z" uses, for all of it): 25 KB less,
-# about a tenth more instructions per key.
-env = { RUSTFLAGS = "-Zlocation-detail=none -Cforce-unwind-tables=no -Cllvm-args=-enable-machine-outliner=always -Cllvm-args=-inline-threshold=5" }
-run = '''
-set -e
-host="$(rustc +nightly --print host-tuple)"
-# Packed relative relocations (glibc 2.36+, 2022): about 10 KB less.
-case "$host" in *linux-gnu) RUSTFLAGS="$RUSTFLAGS -Clink-arg=-Wl,-z,pack-relative-relocs"; export RUSTFLAGS ;; esac
-scripts/q cargo +nightly build --profile min -p harness --target "$host" -Zbuild-std=std,panic_abort -Zbuild-std-features=optimize_for_size
-mkdir -p target/dist
-install "target/$host/min/harness" target/dist/harness-min
-ls -l target/dist/harness-min
-'''
+extends = "nightly"
+description = "The smallest release binary: target/dist/harness-min"
+run = "scripts/build min"
 
-[tasks.size]
-description = "Size of both release binaries"
-depends = ["build", "build-min"]
-run = "ls -l target/dist"
-
-# ── static checks ───────────────────────────────────────────────────────────
-
-[tasks.fmt]
-description = "Format everything"
-run = "cargo fmt --all"
+# ── checks (docs/VERIFICATION.md) ───────────────────────────────────────────
 
 [tasks.lint]
-description = "rustfmt check + clippy (warnings are errors) on the host"
-run = [
-  "cargo fmt --all --check",
-  "scripts/q cargo clippy --workspace --all-targets -- -D warnings",
-]
+description = "rustfmt and clippy on the host, warnings are errors"
+run = ["cargo fmt --all --check", "scripts/q cargo lint"]
 
 [tasks.check-targets]
-description = "Type-check every OS backend from this host (Linux, macOS, Windows)"
+description = "clippy for every OS from this host, tests included, and for no OS at all"
 run = [
-  # The agent and what it is made of know no OS: they compile without one.
-  "scripts/q cargo clippy -p json -p sse -p llm -p agent --target wasm32-unknown-unknown -- -D warnings",
-  "scripts/q cargo clippy --workspace --target x86_64-unknown-linux-gnu -- -D warnings",
-  "scripts/q cargo clippy --workspace --target aarch64-apple-darwin -- -D warnings",
-  "scripts/q cargo clippy --workspace --target x86_64-apple-darwin -- -D warnings",
-  "scripts/q cargo clippy --workspace --target x86_64-pc-windows-msvc -- -D warnings",
-  "scripts/q cargo clippy --workspace --target aarch64-pc-windows-msvc -- -D warnings",
+  "scripts/q cargo clippy -p ansi -p json -p sse -p llm -p agent --target wasm32-unknown-unknown -- -D warnings",
+  "scripts/q cargo clippy --workspace --all-targets --target x86_64-unknown-linux-gnu --target aarch64-apple-darwin --target x86_64-apple-darwin --target x86_64-pc-windows-msvc --target aarch64-pc-windows-msvc -- -D warnings",
   # The binary's own feature set (no `net/ws`): the workspace build turns it on.
-  "scripts/q cargo clippy -p harness --target x86_64-unknown-linux-gnu -- -D warnings",
-  "scripts/q cargo clippy -p harness --target aarch64-apple-darwin -- -D warnings",
-  "scripts/q cargo clippy -p harness --target x86_64-pc-windows-msvc -- -D warnings",
+  "scripts/q cargo clippy -p harness --target x86_64-unknown-linux-gnu --target aarch64-apple-darwin --target x86_64-pc-windows-msvc -- -D warnings",
 ]
 
-# ── verification layers (docs/VERIFICATION.md) ──────────────────────────────
-
 [tasks.test]
-description = "L0 + L1: unit, golden and property tests (bolero harnesses, random inputs)"
+description = "L0, L1: unit, golden and property tests"
 run = "scripts/q cargo nextest run --workspace --cargo-profile verify"
 
 [tasks.e2e]
-description = "The real binary against local OpenAI Responses and Anthropic Messages servers (emulate; offline, no keys). HARNESS_BIN=<path> tests another build"
-run = "scripts/q cargo nextest run -p harness --test providers --run-ignored only"
+description = "The real binary on a real terminal and against local servers for both APIs (offline, no keys). HARNESS_BIN=<path> tests another build"
+run = "scripts/q cargo nextest run -p harness --test providers --test job_control --run-ignored all --cargo-profile verify"
 
 [tasks.fuzz]
-description = "L2: coverage-guided fuzzing of one harness: mise run fuzz <crate> <harness> [secs] [sanitizer]"
+description = "L2: coverage-guided fuzzing: mise run fuzz <crate> <harness> [secs] [sanitizer]"
 usage = '''
 arg "<crate>"
 arg "<harness>" help="full test path, e.g. verify::tests::boundaries"
 arg "[secs]" default="60"
-arg "[sanitizer]" default="NONE" help="NONE on stable; 'address' needs nightly (use for the unsafe-bearing crates: rt, net, term)"
+arg "[sanitizer]" default="NONE" help="'address' needs nightly"
 '''
-run = "scripts/q cargo bolero test -p {{usage.crate}} {{usage.harness}} --engine libfuzzer --sanitizer {{usage.sanitizer}} -T {{usage.secs}}s"
+run = 'scripts/q --heavy cargo bolero test -p "$usage_crate" "$usage_harness" --engine libfuzzer --sanitizer "$usage_sanitizer" -T "${usage_secs}s"'
 
 [tasks.dst]
-description = "L3: deterministic simulation: mise run dst [-- --seeds N | --seed S | --check-determinism]"
+description = "L3: deterministic simulation: mise run dst [--seeds N | --scenario NAME --seed S | --check-determinism]"
 raw = true
-run = "scripts/q cargo run -p sim --bin dst --profile verify --"
+run = "scripts/q cargo dst"
 
 [tasks.prove]
-description = "L4: bounded proofs with Kani: mise run prove [crate] (all crates with proofs by default)"
-usage = 'arg "[crate]" default=""'
+description = "L4: bounded proofs with Kani: mise run prove [crate] (default: every crate that has some)"
+usage = 'arg "[crate]"'
 run = '''
-if [ -n "{{usage.crate}}" ]; then scripts/q cargo kani -p {{usage.crate}} --output-format=terse
-else for c in json text vt edit paint screen find rt net term; do scripts/q cargo kani -p $c --output-format=terse || exit 1; done; fi
+crates="${usage_crate:-$(grep -rl 'kani::proof' crates --include='*.rs' | cut -d/ -f2 | sort -u)}"
+scripts/q cargo kani $(printf ' -p %s' $crates) -j 2 --output-format=terse
 '''
 
 [tasks.miri]
-description = "L5: undefined-behaviour check of the pure crates under Miri"
+extends = "nightly"
+description = "L5: undefined-behaviour check: the pure crates, and what rt does without the OS"
 # Miri runs each input about 1000 times slower, so each property gets 20 random inputs or
 # 60 s, saved corpus included (`mise run test` replays the whole corpus natively).
 env = { MIRIFLAGS = "-Zmiri-disable-isolation", BOLERO_RANDOM_ITERATIONS = "20", BOLERO_RANDOM_TEST_TIME_MS = "60000" }
-run = "scripts/q cargo +nightly miri nextest run -j 12 --no-fail-fast -p json -p sse -p llm -p agent -p ansi -p text -p vt -p edit -p paint -p screen -p find"
+run = "scripts/q cargo miri nextest run -p ansi -p json -p sse -p llm -p agent -p text -p vt -p edit -p paint -p screen -p find -p rt"
 
 [tasks.loom]
-description = "L6: exhaustive concurrency models of the runtime's primitives"
+description = "L6: every interleaving of the runtime's and the body exchange's primitives"
 env = { RUSTFLAGS = "--cfg loom" }
 run = "scripts/q cargo test -p rt -p net --features net/ws --profile verify --lib loom"
 
 [tasks.verify]
-description = "The everyday gate: lint, L0/L1 tests, a short DST sweep, proofs"
+description = "The everyday gate: lint, tests and proofs side by side, end to end, a short simulation sweep"
 run = [
   { task = "lint" },
-  { task = "test" },
+  { tasks = ["test", "prove"] },
   { task = "e2e" },
-  "scripts/q cargo run -p sim --bin dst --profile verify -- --seeds 200 --check-determinism",
-  { task = "prove" },
+  { task = "dst", args = ["--seeds", "200", "--check-determinism"] },
 ]

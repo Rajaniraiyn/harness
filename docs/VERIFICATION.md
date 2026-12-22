@@ -5,7 +5,14 @@ How a property is written once and run at every layer (see
 
 ## 1. Shape
 
-Each crate that has properties keeps them in `src/verify.rs`:
+Where a test lives says what it may see:
+
+* examples sit beside the module they are about (`mod tests`);
+* properties are in the crate's `src/verify.rs`: the `prop_*` functions, then
+  `mod tests` (L1, L2), then `mod proofs` (L4);
+* `tests/` holds what needs only a crate's public API, or the built binary.
+
+`verify.rs` looks like this:
 
 ```rust
 // src/lib.rs
@@ -26,29 +33,34 @@ pub(crate) fn prop_split_invariant(bytes: &[u8], cuts: &[u8]) { /* asserts */ }
 
 // L1 (cargo test: random inputs) and L2 (cargo bolero … --engine libfuzzer).
 #[cfg(test)]
-#[test]
-fn split_invariant() {
-    bolero::check!()
-        .with_type::<(Vec<u8>, Vec<u8>)>()
-        .for_each(|(bytes, cuts)| prop_split_invariant(bytes, cuts));
+mod tests {
+    #[test]
+    fn split_invariant() {
+        bolero::check!()
+            .with_type::<(Vec<u8>, Vec<u8>)>()
+            .for_each(|(bytes, cuts)| super::prop_split_invariant(bytes, cuts));
+    }
 }
 
 // L4 (cargo kani): every input up to the bound.
 #[cfg(kani)]
-#[kani::proof]
-#[kani::unwind(9)]
-fn split_invariant_bounded() {
-    let bytes: [u8; 5] = kani::any();
-    let cut: u8 = kani::any();
-    prop_split_invariant(&bytes, &[cut]);
+mod proofs {
+    #[kani::proof]
+    #[kani::unwind(9)]
+    fn split_invariant_bounded() {
+        let bytes: [u8; 5] = kani::any();
+        let cut: u8 = kani::any();
+        super::prop_split_invariant(&bytes, &[cut]);
+    }
 }
 ```
 
 Rules:
 
 * `prop_*` functions assert with messages; they never return `bool`.
-* L1 harnesses use `bolero::check!()`; the name of the `#[test]` is the
-  harness name for `mise run fuzz <crate> <harness>`.
+* L1 harnesses use `bolero::check!()`; the full path of the `#[test]`
+  (`verify::tests::split_invariant`) is the name for `mise run fuzz <crate>
+  <harness>`.
 * L4 harnesses are explicit `#[kani::proof]` functions with fixed-size inputs
   and an `unwind` bound; keep each under a minute. Unicode tables are out of
   scope for Kani (use ASCII domains or stub the table lookups).
@@ -83,4 +95,4 @@ crate needs one of these, it takes it as an argument instead.
 * One unsafe operation per block, each with a `// SAFETY:` comment stating the
   invariant and where it is established.
 * Unsafe that does not cross FFI (queues, task cells, slabs) is covered by
-  Miri and by loom/shuttle models (`cfg(loom)`).
+  Miri and by loom models (`cfg(loom)`).

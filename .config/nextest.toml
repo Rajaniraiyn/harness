@@ -1,0 +1,18 @@
+[profile.default]
+slow-timeout = "60s"
+
+# What `cargo miri nextest` uses.
+[profile.default-miri]
+test-threads = 12
+fail-fast = false
+slow-timeout = "10m"
+# rt: queues, task cells, slabs. The rest of it is the OS.
+default-filter = '''
+not package(rt)
+| (kind(lib) & test(/^(task|queue|sync|waker)::|^io::tests::(sticky|bit_model)|^platform::linux::epoll::tests::slab/))
+'''
+
+# The longest first, or they are all that runs at the end.
+[[profile.default-miri.overrides]]
+filter = 'package(llm) | test(every_cursor_every_action)'
+priority = 100

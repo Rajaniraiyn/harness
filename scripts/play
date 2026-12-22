@@ -1,0 +1,29 @@
+#!/bin/sh
+# play [binary]: the binary (default: target/dist/harness) on this terminal,
+# against scripted replies (tests/play.yaml). Ask it to "summarize this repo",
+# or "what is the meaning of life"; /model gpt-5 switches to the other API.
+set -e
+cd "$(dirname "$0")/.."
+binary="${1:-target/dist/harness}"
+if [ ! -x "$binary" ]; then
+  [ -z "$1" ] || { echo "play: no binary $1" >&2; exit 2; }
+  mise run build
+fi
+
+port="${PORT:-4014}" url="http://127.0.0.1:${PORT:-4014}" log=target/play.log
+if curl -s -o /dev/null "$url"; then
+  echo "play: port $port is taken (PORT=… picks another)" >&2
+  exit 1
+fi
+emulate start --service ai --port "$port" --seed tests/play.yaml >"$log" 2>&1 &
+server=$!
+trap 'kill $server 2>/dev/null' EXIT
+trap 'exit 129' HUP
+trap 'exit 143' TERM
+until curl -sf -o /dev/null "$url/_ai/calls"; do
+  kill -0 $server 2>/dev/null || { cat "$log" >&2; exit 1; }
+  sleep 0.05
+done
+echo "server: $url (what was asked: open it in a browser)"
+env -u HARNESS_MODEL ANTHROPIC_API_KEY=offline ANTHROPIC_BASE_URL="$url" \
+  OPENAI_API_KEY=offline OPENAI_BASE_URL="$url/v1" "$binary"

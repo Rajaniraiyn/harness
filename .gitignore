@@ -1,7 +1,5 @@
 /target
 /.kani
 **/*.profraw
-/tests/regressions/**/crash-*
 /.claude/scheduled_tasks.lock
-__pycache__/
 **/__fuzz__/

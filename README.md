@@ -12,7 +12,7 @@ scrollback, the prompt stays as a small footer region below it, with `@`
 mentions of the work tree's files and `/` commands.
 
 ```sh
-mise install                  # toolchain + verification tools
+mise install                  # the toolchain; the rest is installed when a task first needs it
 export ANTHROPIC_API_KEY=…    # and/or OPENAI_API_KEY
 mise run dev                  # build and run (dev profile)
 mise run build                # release binary, fast and small: target/dist/harness
@@ -80,31 +80,29 @@ implementation: [docs/reference/](docs/reference/).
 | `mise run test` | L0 unit/golden + L1 property tests (bolero, random inputs) |
 | `mise run e2e` | the real binary against local servers for both APIs ([emulate](https://emulate.dev); offline, no keys); `HARNESS_BIN=<path>` tests another build of it |
 | `mise run fuzz <crate> <harness> [secs]` | L2 coverage-guided fuzzing of the same harnesses |
-| `mise run dst [-- --seeds N \| --seed S \| --check-determinism]` | L3 deterministic simulation of the whole app |
+| `mise run dst [--seeds N \| --seed S \| --check-determinism]` | L3 deterministic simulation of the whole app |
 | `mise run prove [crate]` | L4 bounded proofs (Kani) |
 | `mise run miri` | L5 undefined-behaviour check |
 | `mise run loom` | L6 concurrency models of the runtime and the body exchange |
-| `mise run verify` | the everyday gate: lint + L0/L1 + e2e + short DST + proofs |
-| `mise run check-targets` | clippy for Linux, macOS and Windows from any host, and the agent core for WebAssembly |
+| `mise run verify` | the everyday gate: lint, L0/L1 and the proofs, e2e, a short DST sweep |
+| `mise run check-targets` | clippy for Linux, macOS and Windows from any host, tests included, and the agent core for WebAssembly |
 
 ## Building alongside agents
 
-Every heavy command goes through `scripts/q`, a FIFO build queue with two
+Heavy commands go through `scripts/q`, a FIFO build queue with two
 lanes so a long proof never blocks a quick check:
 
 | Lane | Slots | Per-job cap | Timeout |
 |---|---|---|---|
-| build | 2 (Miri, fuzzing, `--release` take both) | 4 GB + 1 GB swap | 30 min |
+| build | 2 (`--heavy`, fuzzing and `--release` take both) | 4 GB + 1 GB swap | 30 min |
 | kani | 1 | 5 GB, no swap (dies fast instead of thrashing) | 15 min |
 
-Same-shape build jobs are merged into one cargo run (`-p a` + `-p b` →
-`-p a -p b`); an identical request joins the job already queued or running;
-jobs run detached, so a caller that times out doesn't kill its build. Each run
+An identical request joins the job already queued, or running if no source has
+changed since it began; jobs run detached, so a caller that times out doesn't kill its build. Each run
 is a systemd user scope with a low CPU weight and `CARGO_BUILD_JOBS = nproc / 2`.
 Tune with `Q_SLOTS`, `Q_MEM`, `Q_SWAP`, `Q_TIMEOUT`, `Q_KANI_MEM`, `Q_KANI_TIMEOUT`.
 
 ```sh
 scripts/q cargo test -p vt      # queued (or joined); streams the log; exits with cargo's code
 scripts/q status                # what is running / waiting, per lane
-scripts/q clean                 # drop stale entries and day-old logs
 ```

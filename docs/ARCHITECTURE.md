@@ -96,15 +96,16 @@ Every property is written once and run at whichever layer you ask for.
 | L0 unit | examples, golden screens | `mise run test` | seconds |
 | L1 property | the same harnesses with random inputs (bolero, test engine) | `mise run test` | seconds |
 | End to end | the binary against servers we did not write, both APIs | `mise run e2e` | seconds |
-| L2 fuzz | the same harnesses, coverage-guided (libFuzzer / AFL) | `mise run fuzz <target>` | minutes–hours |
+| L2 fuzz | the same harnesses, coverage-guided (libFuzzer) | `mise run fuzz <crate> <harness>` | minutes–hours |
 | L3 simulation | whole app under seeds: virtual time, faults, reordering | `mise run dst [--seeds N] [--seed S]` | minutes |
-| L4 bounded proof | the same harnesses under Kani (all inputs up to a bound) | `mise run prove [harness]` | minutes |
+| L4 bounded proof | the same harnesses under Kani (all inputs up to a bound) | `mise run prove [crate]` | minutes |
 | L5 UB check | Miri on unsafe-bearing code that has no FFI | `mise run miri` | about 15 min |
 | L6 concurrency | loom models of the runtime's primitives and net's body exchange | `mise run loom` | minutes |
 
-`mise run verify` runs L0–L1 plus a short budget of L3/L4; CI-depth runs set
-budgets via environment. A failing seed or fuzz input is saved under
-`tests/regressions/` and replayed by L0 forever after.
+`mise run verify` runs lint, L0, L1, L4, end to end and a short L3 sweep; the
+others are run when what they cover changes. A failing seed is saved in
+`tests/regressions/dst-seeds.txt`, a fuzz finding becomes a named test; L0
+replays both forever after.
 
 What sits at which layer:
 
@@ -125,7 +126,7 @@ What sits at which layer:
 
 ## 3. Determinism contract
 
-* The simulator owns all time (`os::Instant` is a newtype, never
+* The simulator owns all time (`rt::Instant` is a newtype, never
   `std::time::Instant` in cores), all scheduling (a seeded run queue picks the
   next ready task), all entropy, and every external byte.
 * A run is `(seed, scenario) → trace`. Same pair, same trace, byte for byte;
@@ -140,7 +141,7 @@ What sits at which layer:
 ## 4. DX and performance
 
 * Dev builds: many small crates, `opt-level = 0` for ours and 3 for deps,
-  `mold` on Linux, `cargo check` across every OS target from any host.
+  `mise run check-targets` checks every OS from any host.
 * Release (`mise run build`): each crate has its own level in `Cargo.toml`,
   speed where bytes flow or keys repaint, size elsewhere. That holds for
   external crates and, since std is rebuilt too, for std's. `scripts/train`
@@ -149,10 +150,10 @@ What sits at which layer:
   speed, cold ones made small. The profile is recorded with every build, on
   Linux; two builds can differ by a few bytes of layout. A crate whose level
   changes gets new symbol names, so recording and using must share settings
-  (the `record` profile inherits `release`).
+  (the `record` profile inherits `release`). The steps are in `scripts/build`,
+  the flags and std's levels in `.cargo/dist.toml` and `dist-min.toml`.
 * `mise run build-min` is for size alone. Both need nightly, for std; plain
   `cargo build --release` works on stable, without std and the profile.
-* `mise run size` shows both.
 * The binary links only what it uses (features such as `net/ws`), and starts
   without the OS HTTP stack: that loads when the user begins to type.
 * One set of derives of our own (`json-derive`, on `syn`): build time only,

@@ -10,12 +10,8 @@ plus a short sweep run twice.
 |---|---|---|
 | `app` | `app::run` (Endpoint agent on the scripted server, `TERM=xterm-256color`, history file on) | app |
 | `search` | `app`, with messages often recalled through Ctrl+R (hits, corrected queries, giving up); apart so that `app` seeds keep their meaning | edit |
-| `mini` | `sim::mini`: a ~600-line REPL straight from vt/edit/paint/find/net over the same capabilities | world, pure crates |
 | `net` | `net::Client` + `SimTransport` without a terminal: SSE reassembly, faults, deadlines, a 768 KiB body read slowly (backpressure) | net |
 | `paint` | random editor actions → `Painter` → `Screen` (frames split at random bytes, resizes), invariants after every step | edit, paint, screen |
-
-`app` and `mini` share one generated session (`scenario::generate`) and the
-same oracles, so a failure in `app` that `mini` does not show is the app's.
 
 ## Determinism
 
@@ -83,7 +79,7 @@ Relaxations, each for a behaviour a real terminal shares:
   saw output computed for an old size, rows may be erased or misplaced, so
   only "never shown too often" is checked. Seen in practice: a frame for
   the old width climbs one row too many after a widening reflow and erases
-  the reply above (mini 401, app 811).
+  the reply above (app 811).
 
 Stale-write accounting: a write counts as stale only when the app had not
 read the current size (`Terminal::size()`) since the screen changed, or a

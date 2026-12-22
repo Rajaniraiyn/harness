@@ -1,0 +1,27 @@
+# What the release binaries are built with on top of Cargo.toml's profiles:
+# `cargo --config .cargo/dist.toml build --release …`, on nightly. A file of
+# its own, or every build would rebuild std. (RUSTFLAGS would replace the flags.)
+
+[unstable]
+build-std = ["std", "panic_abort"]
+# None: without std's backtrace symbolizer, which has nothing to work with in
+# a stripped binary (160 KB).
+build-std-features = []
+
+[target.'cfg(all())']
+rustflags = [
+  "-Zlocation-detail=none",
+  "-Cforce-unwind-tables=no",
+  "-Cllvm-args=-enable-machine-outliner=optimistic-pgo",
+]
+
+# Packed relative relocations: 20 KB less; glibc 2.36 (2022) reads them.
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))']
+rustflags = ["-Clink-arg=-Wl,-z,pack-relative-relocs"]
+
+# std's hot crates, at the level of ours.
+[profile.release.package]
+core.opt-level = 3
+alloc.opt-level = 3
+hashbrown.opt-level = 3
+compiler_builtins.opt-level = 3
