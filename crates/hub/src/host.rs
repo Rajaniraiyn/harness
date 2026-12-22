@@ -1,4 +1,4 @@
-//! The [`agent::Host`] of the CLI: requests go to `net`, calls to the tools,
+//! The [`agent::Host`] of the hub: requests go to `net`, calls to the tools,
 //! waits to `rt`.
 
 use std::task::{Context, Poll};

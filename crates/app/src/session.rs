@@ -1,10 +1,13 @@
 //! The interactive session: raw terminal, line editor, painter, mentions,
-//! commands and streaming agent turns, in one task.
+//! commands and what the hub says, in one task.
 //!
 //! The loop decodes what arrived, applies it, paints once, writes once,
 //! then waits for the next of: terminal events, the decoder's deadline
-//! (lone `Esc`, split sequences), the running turn, the mention load, or the
-//! history save. Typing stays live while a reply streams above the prompt.
+//! (lone `Esc`, split sequences), the hub, the mention load, or the history
+//! save. Typing stays live while a reply streams above the prompt.
+//!
+//! Keys go to the input line or, while there is one, to the [`Picker`] that
+//! is shown in its place.
 
 use std::collections::VecDeque;
 use std::future::Future as _;
@@ -16,13 +19,15 @@ use std::task::{Context, Poll};
 use edit::{Action, Editor, Outcome, Rows};
 use os::{Modes, TermEvent, Terminal};
 use paint::{Painter, Span, Style};
+use proto::{Event, Info, Tell, Usage};
 
-use crate::chat::Chat;
-use crate::command::{self, Command, Id, Then};
+use crate::Caps;
+use crate::command::{self, Command, Exit, Id, Then, Wait};
+use crate::core::{Core, title};
 use crate::mention::Mentions;
+use crate::picker::{Picked, Picker};
 use crate::save::Saver;
 use crate::transcript::{DIM, ERROR, Transcript, tokens};
-use crate::{Caps, Config};
 
 /// What `/help` says about keys.
 const KEYS: &str =
@@ -34,7 +39,7 @@ pub const PLACEHOLDER: &str = "message";
 /// The history file's name under the state directory.
 pub const HISTORY_FILE: &str = "history";
 /// Terminal events taken per wake-up before painting (keeps a paste flood
-/// from starving the frame).
+/// from starving the frame), and messages from the hub.
 const BURST: usize = 256;
 
 /// Bytes of output buffer kept from one write to the next.
@@ -46,8 +51,9 @@ const CANCELLED: i32 = 130;
 const USER: Style = Style::PLAIN.bold();
 
 /// Run the interactive session on a raw terminal.
-pub(crate) async fn run(caps: Caps, config: Config, first: Option<&str>) -> io::Result<()> {
-    let mut s = Session::new(caps, &config);
+pub(crate) async fn run(caps: Caps, first: Option<&str>) -> io::Result<()> {
+    // Not raw yet: whatever is wrong is said on an ordinary terminal.
+    let mut s = Session::new(caps).await?;
     s.term.enter_raw(Modes {
         enable: vt::modes::enable(vt::modes::Style::NATIVE),
         restore: vt::modes::restore(vt::modes::Style::NATIVE),
@@ -55,6 +61,10 @@ pub(crate) async fn run(caps: Caps, config: Config, first: Option<&str>) -> io::
     let r = s.main(first).await;
     s.mentions.abort();
     let left = s.term.leave_raw();
+    if r.is_ok() {
+        // The terminal is free while a session ends.
+        s.core.leave(s.leave != Exit::Background).await;
+    }
     r.and(left)
 }
 
@@ -62,8 +72,7 @@ pub(crate) async fn run(caps: Caps, config: Config, first: Option<&str>) -> io::
 enum Wake {
     Term(Vec<TermEvent>),
     Deadline,
-    Turn(agent::Event),
-    Offers(Vec<String>),
+    Hub(Vec<Tell>),
     Loaded(bool),
 }
 
@@ -81,8 +90,12 @@ enum Mode {
 struct Session {
     term: Box<dyn Terminal>,
     history: Saver,
-    chat: Chat,
+    core: Core,
     editor: Editor,
+    /// Shown in place of the input line, and gets the keys.
+    picker: Option<Picker>,
+    /// Another editor than last time is to be painted.
+    swapped: bool,
     painter: Painter,
     decoder: vt::Decoder,
     deadline: Option<rt::Sleep>,
@@ -93,14 +106,19 @@ struct Session {
     transcript: Transcript,
     /// Lines submitted during a reply.
     queue: VecDeque<String>,
-    /// `/model` waits for the list.
-    list_models: bool,
+    /// The hub owes an answer to a command.
+    waiting: Option<Wait>,
+    /// The other sessions, once the hub said.
+    sessions: Option<Vec<Info>>,
     quit: bool,
+    /// How, when it comes to that.
+    leave: Exit,
 }
 
 /// Vertical motion through the painter's layout (soft wrap aware).
 struct PaintRows<'a> {
     painter: &'a mut Painter,
+    prompt: &'a str,
     size: paint::Size,
 }
 
@@ -122,7 +140,7 @@ impl Rows for PaintRows<'_> {
         up: bool,
     ) -> Option<usize> {
         let view = paint::View {
-            prompt: PROMPT,
+            prompt: self.prompt,
             text,
             cursor,
             tokens: &labels(tokens),
@@ -137,23 +155,26 @@ impl Rows for PaintRows<'_> {
 }
 
 impl Session {
-    fn new(caps: Caps, config: &Config) -> Self {
+    async fn new(caps: Caps) -> io::Result<Self> {
         let Caps {
             term,
             fs,
             env,
-            net,
-            tools,
+            hub,
+            open,
         } = caps;
+        let core = Core::open(hub, open).await?;
         let caps = paint::Caps::for_env(env.term.as_deref(), env.no_color.as_deref());
         let history = env.state_dir.map(|d| d.join(HISTORY_FILE));
         let size = term.size().or_fallback();
-        Self {
+        Ok(Self {
             term,
             mentions: Mentions::new(Arc::clone(&fs), env.cwd),
             history: Saver::new(fs, history),
-            chat: Chat::new(config, net, tools),
+            core,
             editor: Editor::new(),
+            picker: None,
+            swapped: false,
             painter: Painter::new(caps),
             decoder: vt::Decoder::new(),
             deadline: None,
@@ -162,9 +183,11 @@ impl Session {
             size,
             transcript: Transcript::default(),
             queue: VecDeque::new(),
-            list_models: false,
+            waiting: None,
+            sessions: None,
             quit: false,
-        }
+            leave: Exit::Stop,
+        })
     }
 
     fn psize(&self) -> paint::Size {
@@ -172,7 +195,7 @@ impl Session {
     }
 
     async fn main(&mut self, first: Option<&str>) -> io::Result<()> {
-        self.say(&format!("harness \u{b7} {}", self.chat.model()), DIM);
+        self.banner();
         if let Some(msg) = first {
             self.echo_user(msg);
             self.message(msg);
@@ -198,8 +221,15 @@ impl Session {
             let wake = self.wait().await?;
             self.wake(wake)?;
         }
-        if self.chat.is_busy() {
-            self.stop_turn();
+        self.close_picker();
+        if self.core.is_busy() {
+            self.end_transcript();
+            if self.leave == Exit::Background {
+                self.say(
+                    "still running in the background: /resume gets back to it",
+                    DIM,
+                );
+            }
         }
         self.paint(Mode::Final);
         self.flush()?;
@@ -208,12 +238,24 @@ impl Session {
         Ok(())
     }
 
+    fn banner(&mut self) {
+        self.say(&format!("harness \u{b7} {}", title(&self.core.model)), DIM);
+        let left = match self.core.left {
+            0 => return,
+            1 => "another session is still here: /resume".to_owned(),
+            n => format!("{n} other sessions are still here: /resume"),
+        };
+        self.say(&left, DIM);
+    }
+
     /// Assert the editor's and painter's invariants (debug builds, tests, sim).
     fn check(&self) {
         if cfg!(debug_assertions) {
             self.editor.check();
             self.painter.check();
-            self.chat.check();
+            if let Some(picker) = &self.picker {
+                picker.editor().check();
+            }
         }
     }
 
@@ -253,11 +295,16 @@ impl Session {
         if !events.is_empty() {
             return Poll::Ready(Ok(Wake::Term(events)));
         }
-        if let Poll::Ready(event) = self.chat.poll_event(cx) {
-            return Poll::Ready(Ok(Wake::Turn(event)));
+        let mut tells = Vec::new();
+        while tells.len() < BURST {
+            match self.core.poll(cx) {
+                Poll::Ready(Ok(tell)) => tells.push(tell),
+                Poll::Ready(Err(e)) if tells.is_empty() => return Poll::Ready(Err(e)),
+                Poll::Ready(Err(_)) | Poll::Pending => break,
+            }
         }
-        if let Poll::Ready(errors) = self.chat.models.poll(cx) {
-            return Poll::Ready(Ok(Wake::Offers(errors)));
+        if !tells.is_empty() {
+            return Poll::Ready(Ok(Wake::Hub(tells)));
         }
         if let Poll::Ready(changed) = self.mentions.poll_load(cx) {
             return Poll::Ready(Ok(Wake::Loaded(changed)));
@@ -285,16 +332,12 @@ impl Session {
                 self.decoder.expire(rt::now().since_origin());
                 self.decode()?;
             }
-            Wake::Turn(event) => self.turn_event(event),
-            Wake::Offers(errors) => {
-                for e in errors {
-                    self.say(&e, ERROR);
+            Wake::Hub(tells) => {
+                for tell in tells {
+                    if let Some(tell) = self.core.heard(tell) {
+                        self.told(tell);
+                    }
                 }
-                if std::mem::take(&mut self.list_models) {
-                    command::models(&self.chat, &mut |line| self.painter.print_above(line));
-                }
-                self.editor.refresh_suggestions();
-                self.dirty = true;
             }
             Wake::Loaded(false) => {}
             Wake::Loaded(true) => {
@@ -327,7 +370,15 @@ impl Session {
                 self.painter.invalidate();
                 self.dirty = true;
             }
-            TermEvent::Closed => self.quit = true,
+            TermEvent::Closed => {
+                // Nobody is left to ask.
+                let goes_on = self.core.is_running() && self.core.background;
+                self.quit(if goes_on {
+                    Exit::Background
+                } else {
+                    Exit::Stop
+                });
+            }
             _ => {}
         }
         Ok(())
@@ -358,15 +409,14 @@ impl Session {
         let r = match input {
             vt::Input::Key(k) => {
                 let action = edit::default_action(k);
-                let cancel = self.chat.is_busy()
+                let cancel = self.core.is_running()
+                    && self.picker.is_none()
                     && (action == Action::Interrupt
                         || (action == Action::Dismiss
                             && self.editor.menu().is_none()
                             && self.editor.search().is_none()));
                 if cancel {
-                    self.stop_turn();
-                    self.say("cancelled", DIM);
-                    self.end_turn(CANCELLED);
+                    self.core.cancel();
                     Ok(())
                 } else {
                     self.action(action)
@@ -380,14 +430,18 @@ impl Session {
     }
 
     fn action(&mut self, action: Action) -> io::Result<()> {
+        if self.picker.is_some() {
+            return self.pick(action);
+        }
         if matches!(action, Action::Insert(_) | Action::InsertText(_)) {
-            self.chat.warm_up();
+            self.core.warm_up();
         }
         if action.uses_menu() {
             self.suggest();
         }
         let mut rows = PaintRows {
             size: self.psize(),
+            prompt: PROMPT,
             painter: &mut self.painter,
         };
         let outcome = self.editor.apply_with(action, &mut rows);
@@ -404,7 +458,7 @@ impl Session {
                 self.editor.new_line();
                 self.dirty = true;
             }
-            Outcome::Eof => self.quit = true,
+            Outcome::Eof => self.quit(Exit::Ask),
             Outcome::Suspend => self.suspend()?,
             Outcome::ClearScreen => self.clear_screen(),
             _ => self.dirty = true,
@@ -412,11 +466,84 @@ impl Session {
         Ok(())
     }
 
+    /// Leave; or ask how, when that makes a difference.
+    fn quit(&mut self, how: Exit) {
+        if how == Exit::Ask && self.core.is_running() && self.core.background {
+            self.open_picker(Id::Exit);
+            return;
+        }
+        self.leave = match how {
+            Exit::Background => how,
+            _ => Exit::Stop,
+        };
+        self.quit = true;
+    }
+
+    // ── choosing ─────────────────────────────────────────────────────────
+
+    fn open_picker(&mut self, id: Id) {
+        let question = command::question(id, &mut self.core, self.sessions.as_deref());
+        self.picker = Some(Picker::new(question));
+        self.swapped = true;
+        self.dirty = true;
+    }
+
+    fn close_picker(&mut self) {
+        if self.picker.take().is_some() {
+            self.swapped = true;
+            self.dirty = true;
+        }
+    }
+
+    /// What `id` is about changed: so does the list to choose from.
+    fn refresh_picker(&mut self, id: Id) {
+        if let Some(picker) = self.picker.as_mut().filter(|p| p.id() == id) {
+            picker.ask(command::question(
+                id,
+                &mut self.core,
+                self.sessions.as_deref(),
+            ));
+            self.dirty = true;
+        }
+    }
+
+    /// A key for the picker.
+    fn pick(&mut self, action: Action) -> io::Result<()> {
+        match action {
+            Action::Suspend => return self.suspend(),
+            Action::ClearScreen => {
+                self.clear_screen();
+                return Ok(());
+            }
+            _ => {}
+        }
+        let size = self.psize();
+        let Some(picker) = &mut self.picker else {
+            return Ok(());
+        };
+        let mut rows = PaintRows {
+            size,
+            prompt: picker.prompt(),
+            painter: &mut self.painter,
+        };
+        match picker.apply(action, &mut rows) {
+            Picked::No => {}
+            Picked::Bell => self.out.push(0x07),
+            Picked::Changed => self.dirty = true,
+            Picked::Closed => self.close_picker(),
+            Picked::Run(line) => {
+                self.close_picker();
+                self.run_line(&line);
+            }
+        }
+        Ok(())
+    }
+
     fn suspend(&mut self) -> io::Result<()> {
         if !self.term.has_job_control() {
             // Ctrl+Z on an empty line ends input, as on a console.
-            if self.editor.text().is_empty() {
-                self.quit = true;
+            if self.picker.is_none() && self.editor.text().is_empty() {
+                self.quit(Exit::Ask);
             }
             return Ok(());
         }
@@ -440,7 +567,7 @@ impl Session {
             self.history.save(self.editor.history());
         }
         let exit = matches!(command::parse(line), Some(Command::Known(Id::Exit, _)));
-        if self.chat.is_busy() && !line.is_empty() && !exit {
+        if self.is_busy() && !line.is_empty() && !exit {
             // Nothing may land between the lines of the reply streaming
             // above: the input leaves the region (no final frame), the
             // prompt says it is queued, and it is echoed and run when the
@@ -463,35 +590,41 @@ impl Session {
     /// Run a submitted (or dequeued) non-empty line: a command or a message.
     fn run_line(&mut self, line: &str) {
         match command::parse(line) {
-            Some(command) => {
-                let ok = self.command(&command);
-                self.painter.command_done(Some(i32::from(!ok)));
-            }
+            Some(command) => self.command(&command),
             None => self.message(line),
         }
     }
 
-    /// Do what `command` says. `false`: it failed.
-    fn command(&mut self, command: &Command<'_>) -> bool {
+    /// Do what `command` says.
+    fn command(&mut self, command: &Command<'_>) {
         self.dirty = true;
         let painter = &mut self.painter;
-        match command::run(command, &mut self.chat, &mut |line| {
+        let then = command::run(command, &mut self.core, &mut |line| {
             painter.print_above(line);
-        }) {
-            Then::Nothing => {}
-            Then::Failed(why) => {
-                self.say(&why, ERROR);
-                return false;
-            }
-            Then::Models => self.list_models = true,
-            Then::Clear => {
-                self.transcript = Transcript::default();
-                self.clear_screen();
+        });
+        match then {
+            Then::Failed(why) => return self.failed(&why),
+            // The command is not done until the answer is here.
+            Then::Wait(wait) => return self.waiting = Some(wait),
+            Then::Pick(id) => {
+                self.sessions = None;
+                self.open_picker(id);
             }
             Then::Keys => self.say(KEYS, DIM),
-            Then::Exit => self.quit = true,
+            Then::Exit(how) => self.quit(how),
         }
-        true
+        self.painter.command_done(Some(0));
+    }
+
+    /// The command did not work.
+    fn failed(&mut self, why: &str) {
+        self.say(why, ERROR);
+        self.painter.command_done(Some(1));
+    }
+
+    /// What was submitted has to wait.
+    fn is_busy(&self) -> bool {
+        self.core.is_busy() || self.waiting.is_some()
     }
 
     fn echo_user(&mut self, msg: &str) {
@@ -508,48 +641,103 @@ impl Session {
     fn message(&mut self, text: &str) {
         self.transcript = Transcript::default();
         self.dirty = true;
-        if !self.chat.start(text.trim()) {
-            self.say(&self.chat.model(), ERROR);
-            self.painter.command_done(Some(1));
-        }
+        self.core.say(text.trim());
     }
 
-    fn turn_event(&mut self, event: agent::Event) {
-        use agent::{Event, Outcome};
-        let status = match &event {
-            Event::Done(Outcome::Finished) => Some(0),
-            Event::Done(_) => Some(1),
-            _ => None,
-        };
-        let title = |name: &str, input: &str| self.chat.title(name, input);
-        self.transcript
-            .event(event, title, &mut |line| self.painter.print_above(line));
+    /// The hub said this.
+    fn told(&mut self, tell: Tell) {
         self.dirty = true;
-        if let Some(status) = status {
-            self.end_turn(status);
+        match tell {
+            Tell::Event { event } => self.event_told(event),
+            Tell::Model { .. } => self.refresh_picker(Id::Effort),
+            Tell::Offers { errors, .. } => {
+                for e in errors {
+                    self.say(&e, ERROR);
+                }
+                self.refresh_picker(Id::Model);
+                self.editor.refresh_suggestions();
+            }
+            Tell::Sessions { sessions } => {
+                self.sessions = Some(sessions);
+                self.refresh_picker(Id::Resume);
+            }
+            Tell::Answer { error } => {
+                let wait = self.waiting.take();
+                if let Some(why) = error {
+                    self.failed(&why);
+                } else {
+                    if wait == Some(Wait::Model) {
+                        self.say(&format!("model: {}", title(&self.core.model)), DIM);
+                    }
+                    self.painter.command_done(Some(0));
+                }
+                self.next_line();
+            }
+            // Another session: its model follows, then all that was said.
+            Tell::Opened { .. } => {
+                self.transcript = Transcript::default();
+                self.waiting = None;
+                self.painter.command_done(Some(0));
+            }
         }
     }
 
-    /// Stop the reply; what there is of it is printed.
-    fn stop_turn(&mut self) {
-        self.chat.cancel();
+    fn event_told(&mut self, event: Event) {
+        match event {
+            Event::Said { by, .. } if self.core.is_me(by) => {}
+            // Somebody else's, or from before we came.
+            Event::Said { text, .. } => {
+                self.transcript = Transcript::default();
+                self.echo_user(&text);
+            }
+            Event::Cancelled { usage } => {
+                self.end_transcript();
+                self.say("cancelled", DIM);
+                self.end_turn(CANCELLED, usage);
+            }
+            Event::Cleared => {
+                self.waiting = None;
+                self.transcript = Transcript::default();
+                self.clear_screen();
+                self.painter.command_done(Some(0));
+                self.next_line();
+            }
+            event => {
+                let ended = match &event {
+                    Event::Done { error, usage } => Some((i32::from(error.is_some()), *usage)),
+                    _ => None,
+                };
+                self.transcript
+                    .event(event, &mut |line| self.painter.print_above(line));
+                if let Some((status, usage)) = ended {
+                    self.end_turn(status, usage);
+                }
+            }
+        }
+    }
+
+    /// Nothing more is shown of the reply; what there is of it is printed.
+    fn end_transcript(&mut self) {
         self.transcript
             .stop(&mut |line| self.painter.print_above(line));
         self.dirty = true;
     }
 
     /// The turn ended with this exit status.
-    fn end_turn(&mut self, status: i32) {
-        let usage = self.chat.usage();
-        if usage != llm::Usage::default() {
+    fn end_turn(&mut self, status: i32, usage: Usage) {
+        if usage != Usage::default() {
             self.say(&tokens(usage), DIM);
         }
         self.transcript = Transcript::default();
         self.painter.command_done(Some(status));
-        self.dirty = true;
-        // Queued lines, in order, until one starts a reply (or exits).
-        while !self.chat.is_busy()
+        self.next_line();
+    }
+
+    /// Queued lines, in order, until one has to be waited for (or exits).
+    fn next_line(&mut self) {
+        while !self.is_busy()
             && !self.quit
+            && self.picker.is_none()
             && let Some(next) = self.queue.pop_front()
         {
             self.echo_user(next.trim());
@@ -597,7 +785,7 @@ impl Session {
             return;
         };
         let (text, cursor) = (self.editor.text(), self.editor.cursor());
-        let found = command::suggest(text, cursor, |id| command::values(id, &mut self.chat))
+        let found = command::suggest(text, cursor, |id| command::values(id, &mut self.core))
             .or_else(|| self.mentions.suggest(text, cursor));
         let (start, items) = found.unwrap_or_default();
         self.editor.set_suggestions(key, start, items);
@@ -606,6 +794,9 @@ impl Session {
 
     /// The hint under the input: styled pieces.
     fn footer(&self) -> Option<Vec<(String, Style)>> {
+        if self.picker.is_some() {
+            return Some(vec![("Enter picks \u{b7} Esc goes back".to_owned(), DIM)]);
+        }
         if let Some(s) = self.editor.search() {
             let entry = s
                 .hit()
@@ -623,11 +814,13 @@ impl Session {
             ]);
         }
         let hint = || format!("\u{2026} {} (Esc to cancel)", self.transcript.status());
-        self.chat.is_busy().then(|| vec![(hint(), DIM)])
+        self.core.is_busy().then(|| vec![(hint(), DIM)])
     }
 
     fn frame(&mut self) {
-        self.suggest();
+        if self.picker.is_none() {
+            self.suggest();
+        }
         self.paint(Mode::Frame);
         self.dirty = false;
     }
@@ -637,8 +830,14 @@ impl Session {
         self.sync_size();
         let size = self.psize();
         let rows = usize::from(self.size.rows).max(1);
-        self.editor.set_menu_rows(rows - 1);
-        let unchanged = self.editor.take_unchanged();
+        let editor = match &mut self.picker {
+            Some(picker) => picker.editor_mut(),
+            None => &mut self.editor,
+        };
+        editor.set_menu_rows(rows - 1);
+        let unchanged = editor.take_unchanged();
+        // What is known of one text says nothing about another.
+        let same = !std::mem::take(&mut self.swapped);
         let live = match mode {
             Mode::Frame => self.transcript.live(),
             _ => Span::default(),
@@ -654,7 +853,10 @@ impl Session {
             1 => "1 message queued".to_owned(),
             n => format!("{n} messages queued"),
         };
-        let ed = &self.editor;
+        let (ed, prompt, placeholder) = match &self.picker {
+            Some(p) => (p.editor(), p.prompt(), p.hint()),
+            None => (&self.editor, PROMPT, &*placeholder),
+        };
         let tokens = labels(ed.tokens());
         let items: Vec<paint::Item<'_>> = ed.menu().map_or_else(Vec::new, |m| {
             m.items()
@@ -674,15 +876,15 @@ impl Session {
             start: m.start(),
         });
         let view = paint::View {
-            prompt: PROMPT,
+            prompt,
             text: ed.text(),
             cursor: ed.cursor(),
             tokens: &tokens,
-            placeholder: &placeholder,
+            placeholder,
             menu,
             footer: &footer,
             live,
-            unchanged: Some(paint::Unchanged {
+            unchanged: same.then_some(paint::Unchanged {
                 head: unchanged.head,
                 tail: unchanged.tail,
             }),

@@ -141,6 +141,24 @@ pub trait Fs: Send + Sync {
     fn write_atomic<'a>(&'a self, path: &'a Path, bytes: Vec<u8>) -> BoxFuture<'a, io::Result<()>>;
 }
 
+/// One end of a byte stream to another part of the program, maybe in another
+/// process. Dropping it closes the stream.
+pub trait Conn: Send {
+    /// Append what arrived to `buf`; how much (0: the other end closed).
+    fn poll_read(&mut self, cx: &mut Context<'_>, buf: &mut Vec<u8>) -> Poll<io::Result<usize>>;
+    /// Write a start of `bytes` (not empty); how much of it.
+    fn poll_write(&mut self, cx: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>>;
+}
+
+/// Where other processes connect.
+pub trait Listener: Send {
+    /// The next connection.
+    fn poll_accept(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<Box<dyn Conn>>>;
+    /// Stop listening, unless somebody just connected (`Some`). Whoever
+    /// connects from here on finds nobody, never a stream that breaks.
+    fn close(&mut self) -> Option<Box<dyn Conn>>;
+}
+
 /// The process environment the app is started with (passed in, never read
 /// from globals inside the core).
 #[derive(Clone, Debug, Default)]

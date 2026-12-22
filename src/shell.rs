@@ -9,6 +9,7 @@
 
 use std::collections::VecDeque;
 use std::io::{PipeReader, Read as _};
+use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, Waker};
@@ -47,10 +48,26 @@ struct Input {
 pub(crate) struct Shell {
     program: &'static str,
     spec: llm::Tool,
+    place: Option<Place>,
+}
+
+/// Where commands run, if not where this process does.
+#[derive(Clone)]
+pub(crate) struct Place {
+    pub(crate) cwd: PathBuf,
+    /// All of the environment.
+    pub(crate) env: Vec<proto::Var>,
+}
+
+/// (Not the environment: there are keys in it.)
+impl fmt::Debug for Place {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("Place").field(&self.cwd).finish()
+    }
 }
 
 impl Shell {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(place: Option<Place>) -> Self {
         let program = if cfg!(windows) {
             "powershell"
         } else if ["/bin/bash", "/usr/bin/bash", "/usr/local/bin/bash"]
@@ -71,7 +88,11 @@ impl Shell {
             .into(),
             schema: Input::SCHEMA.into(),
         };
-        Self { program, spec }
+        Self {
+            program,
+            spec,
+            place,
+        }
     }
 
     #[expect(
@@ -84,6 +105,10 @@ impl Shell {
             command.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command"]);
         } else {
             command.arg("-c");
+        }
+        if let Some(place) = &self.place {
+            let env = place.env.iter().map(|v| (&v.name, &v.value));
+            command.current_dir(&place.cwd).env_clear().envs(env);
         }
         // Output is read by a model: no colors, no pagers, no editors.
         command
@@ -487,7 +512,7 @@ mod tests {
 
     /// Run `script`: what was shown, and the answer.
     fn run(input: &str) -> (String, ToolResult) {
-        let mut job = Shell::new().start(input);
+        let mut job = Shell::new(None).start(input);
         let mut shown = String::new();
         rt::run(std::future::poll_fn(|cx| {
             loop {
@@ -519,6 +544,27 @@ mod tests {
     fn no_terminal_and_no_input() {
         let (_, result) = script("cat; test -t 1 || echo piped; (: </dev/tty) 2>&- || echo none");
         assert_eq!(result, ToolResult::ok("piped\nnone\n"));
+    }
+
+    /// A session's commands run in its place, not in the hub's.
+    #[test]
+    fn a_place_of_its_own() {
+        let var = |name: &str, value: &str| proto::Var {
+            name: name.into(),
+            value: value.into(),
+        };
+        let place = Place {
+            cwd: "/".into(),
+            env: vec![var("PATH", "/usr/bin:/bin"), var("MINE", "yes")],
+        };
+        let script = r#"{"command":"pwd; echo $MINE; echo ${CARGO_PKG_NAME-none}"}"#;
+        let mut job = Shell::new(Some(place)).start(script);
+        let result = loop {
+            if let Progress::Done(r) = rt::run(std::future::poll_fn(|cx| job.poll_progress(cx))) {
+                break r;
+            }
+        };
+        assert_eq!(result, ToolResult::ok("/\nyes\nnone\n"));
     }
 
     #[test]
@@ -582,7 +628,7 @@ mod tests {
 
     #[test]
     fn dropping_it_stops_the_tree() {
-        let mut job = Shell::new().start(r#"{"command":"sleep 99 & echo $!; wait"}"#);
+        let mut job = Shell::new(None).start(r#"{"command":"sleep 99 & echo $!; wait"}"#);
         let first = rt::run(std::future::poll_fn(|cx| job.poll_progress(cx)));
         let Progress::Output(pid) = first else {
             panic!("{first:?}");
@@ -594,7 +640,7 @@ mod tests {
 
     #[test]
     fn a_flood_is_held_back() {
-        let mut job = Job::start(Shell::new().command("yes"), Duration::from_secs(60));
+        let mut job = Job::start(Shell::new(None).command("yes"), Duration::from_secs(60));
         let first = rt::run(std::future::poll_fn(|cx| job.poll_progress(cx)));
         assert!(matches!(first, Progress::Output(_)));
         #[expect(clippy::disallowed_methods, reason = "real processes in real time")]

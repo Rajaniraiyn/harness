@@ -20,6 +20,8 @@ screen = { workspace = true }
 find = { workspace = true, features = ["testing"] }
 net = { workspace = true }
 app = { workspace = true }
+hub = { workspace = true }
+proto = { workspace = true }
 agent = { workspace = true }
 json = { workspace = true }
 llm = { workspace = true, features = ["testing"] }

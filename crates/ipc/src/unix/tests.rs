@@ -1,0 +1,138 @@
+use std::future::poll_fn;
+use std::os::unix::fs::PermissionsExt as _;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use super::*;
+
+/// A short path: a socket's may have some hundred bytes.
+fn dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("harness-ipc-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    dir
+}
+
+fn place(dir: &Path) -> Place {
+    Place::of(dir.join("hub-1.sock"))
+}
+
+async fn read(conn: &mut Box<dyn Conn>) -> Vec<u8> {
+    let mut buf = Vec::new();
+    poll_fn(|cx| conn.poll_read(cx, &mut buf)).await.unwrap();
+    buf
+}
+
+async fn write(conn: &mut Box<dyn Conn>, bytes: &[u8]) {
+    let n = poll_fn(|cx| conn.poll_write(cx, bytes)).await.unwrap();
+    assert_eq!(n, bytes.len());
+}
+
+#[test]
+fn the_first_starts_the_hub_and_the_next_finds_it() {
+    let dir = dir("first");
+    let mut started = None;
+    let mut one = connect_or(&dir, 1, |l| {
+        started = Some(l);
+        Ok(())
+    })
+    .unwrap();
+    let mut two = connect_or(&dir, 1, |_| panic!("there is one")).unwrap();
+    let mut hub = Socket::new(started.unwrap(), place(&dir)).unwrap();
+    rt::run(async {
+        // They could write before anybody accepted.
+        write(&mut one, b"one").await;
+        write(&mut two, b"two").await;
+        for want in ["one", "two"] {
+            let mut conn = poll_fn(|cx| hub.poll_accept(cx)).await.unwrap();
+            assert_eq!(read(&mut conn).await, want.as_bytes());
+            write(&mut conn, b"hello").await;
+        }
+        assert_eq!(read(&mut one).await, b"hello");
+        assert_eq!(read(&mut one).await, b"", "it closed");
+    });
+    // Somebody came just now: it cannot close.
+    let late = connect_or(&dir, 1, |_| panic!("still there")).unwrap();
+    assert!(hub.close().is_some());
+    assert!(hub.close().is_none());
+    assert!(!place(&dir).socket.exists());
+    drop(late);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_crashed_hub_is_replaced() {
+    let dir = dir("crash");
+    // The listener is gone, its file is not.
+    drop(connect_or(&dir, 1, |l| {
+        std::mem::forget(l.try_clone()?);
+        Ok(())
+    }));
+    let stale = place(&dir).socket;
+    std::fs::remove_file(&stale).unwrap();
+    drop(UnixListener::bind(&stale).unwrap());
+    let mut started = false;
+    let r = connect_or(&dir, 1, |l| {
+        started = true;
+        std::mem::forget(l);
+        Ok(())
+    });
+    assert!(r.is_ok() && started);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_directory_others_can_use_is_refused() {
+    let dir = dir("open");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let e = connect_or(&dir, 1, |_| panic!("never asked"));
+    assert_eq!(e.err().map(|e| e.kind()), Some(ErrorKind::PermissionDenied));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Many come at once while hubs keep leaving: each finds one that is there
+/// to serve it, and there is never more than one.
+#[test]
+fn nobody_is_lost_between_two_hubs() {
+    const ROUNDS: usize = 200;
+    let dir = dir("race");
+    let hubs = Arc::new(AtomicUsize::new(0));
+    let alive = Arc::new(AtomicUsize::new(0));
+    let threads = Arc::new(Mutex::new(Vec::new()));
+    let serve = {
+        let (dir, alive) = (dir.clone(), Arc::clone(&alive));
+        move |listener: UnixListener| {
+            let mut hub = Socket::new(listener, place(&dir)).unwrap();
+            // Serves whoever is there, and leaves at the first chance.
+            while let Some(mut conn) = hub.close() {
+                rt::run(write(&mut conn, b"hi"));
+            }
+            alive.fetch_sub(1, Ordering::SeqCst);
+        }
+    };
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            s.spawn(|| {
+                for _ in 0..ROUNDS {
+                    let mut conn = connect_or(&dir, 1, |l| {
+                        hubs.fetch_add(1, Ordering::SeqCst);
+                        // (The one before has closed, but maybe not ended.)
+                        alive.fetch_add(1, Ordering::SeqCst);
+                        let serve = serve.clone();
+                        let hub = std::thread::spawn(move || serve(l));
+                        threads.lock().unwrap().push(hub);
+                        Ok(())
+                    })
+                    .unwrap();
+                    assert_eq!(rt::run(read(&mut conn)), b"hi");
+                }
+            });
+        }
+    });
+    for t in std::mem::take(&mut *threads.lock().unwrap()) {
+        t.join().unwrap();
+    }
+    assert_eq!(alive.load(Ordering::SeqCst), 0);
+    assert!(hubs.load(Ordering::SeqCst) > 1);
+    std::fs::remove_dir_all(&dir).unwrap();
+}

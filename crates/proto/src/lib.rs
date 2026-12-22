@@ -1,0 +1,300 @@
+//! What a front end (a terminal, later a GUI) and the hub say to each
+//! other, and how it goes over a byte stream (pure).
+//!
+//! One JSON object a line each way, so anything that can open the stream can
+//! take part. A front end sends [`Ask`]s, [`Ask::Open`] first; the hub sends
+//! [`Tell`]s. A session is one ordered log of [`Event`]s: whoever attaches
+//! gets the log so far and then what is added to it, so all who watch a
+//! session see the same.
+#![forbid(unsafe_code)]
+
+mod link;
+mod pipe;
+
+#[cfg(test)]
+mod verify;
+
+pub use link::{Link, MAX_LINE};
+pub use pipe::{Pipe, pipe};
+
+use json::{Decode, Encode};
+
+/// Changes when what is said here does: both sides must have the same one.
+pub const VERSION: u64 = 1;
+
+/// An environment variable.
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[expect(clippy::exhaustive_structs, reason = "both sides write it out")]
+pub struct Var {
+    /// Its name.
+    pub name: String,
+    /// Its value.
+    pub value: String,
+}
+
+/// Where and as what a session runs.
+#[derive(Clone, Default, PartialEq, Eq, Encode, Decode)]
+#[expect(clippy::exhaustive_structs, reason = "both sides write it out")]
+pub struct Open {
+    /// [`VERSION`].
+    pub version: u64,
+    /// Its working directory.
+    pub cwd: String,
+    /// Its environment: what the tools run with, keys included.
+    pub env: Vec<Var>,
+}
+
+/// (Not the values: there are keys among them.)
+impl std::fmt::Debug for Open {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Open")
+            .field("version", &self.version)
+            .field("cwd", &self.cwd)
+            .field("env", &self.env.len())
+            .finish()
+    }
+}
+
+/// What a front end asks for.
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[json(tag = "ask")]
+#[expect(clippy::exhaustive_enums, reason = "the hub answers all of it")]
+pub enum Ask {
+    /// A new session. Always first; answered by [`Tell::Opened`].
+    Open {
+        /// Its place.
+        open: Open,
+    },
+    /// Watch this session instead; answered by [`Tell::Opened`] or
+    /// [`Tell::Answer`].
+    Attach {
+        /// Its number.
+        session: u64,
+    },
+    /// Say this to the model: [`Event::Said`], in its turn.
+    Say {
+        /// The message.
+        text: String,
+    },
+    /// Stop the reply; nothing if there is none.
+    Cancel,
+    /// Forget the conversation: [`Event::Cleared`].
+    Clear,
+    /// Let this model answer; answered by [`Tell::Answer`].
+    Select {
+        /// `id` or `provider/id`.
+        name: String,
+    },
+    /// Let it think this hard (as it likes, if left out); answered by
+    /// [`Tell::Answer`].
+    Effort {
+        /// One of [`Model::efforts`], or another it may take.
+        level: Option<String>,
+    },
+    /// Which models there are; answered by [`Tell::Offers`].
+    Discover,
+    /// Which sessions there are; answered by [`Tell::Sessions`].
+    Sessions,
+    /// The user is up to something: get ready.
+    Warm,
+    /// End the session, unless others watch it. (Closing the stream only
+    /// stops watching.) The hub closes the stream when it is done.
+    Quit,
+}
+
+/// Who answers, and how.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode)]
+#[expect(clippy::exhaustive_structs, reason = "both sides write it out")]
+pub struct Model {
+    /// `provider/id`; nothing without a model.
+    pub name: Option<String>,
+    /// The efforts it is known to take, least first.
+    pub efforts: Vec<String>,
+    /// The one set.
+    pub effort: Option<String>,
+}
+
+/// A model on offer.
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[expect(clippy::exhaustive_structs, reason = "both sides write it out")]
+pub struct Offer {
+    /// `provider/id`.
+    pub id: String,
+    /// What people call it; may be empty.
+    pub name: String,
+}
+
+/// A session, for a list of them.
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[expect(clippy::exhaustive_structs, reason = "both sides write it out")]
+pub struct Info {
+    /// Its number.
+    pub session: u64,
+    /// Its working directory.
+    pub cwd: String,
+    /// How it began.
+    pub title: String,
+    /// A reply is under way.
+    pub busy: bool,
+    /// How many watch it.
+    pub viewers: u64,
+}
+
+/// Token counts of a turn.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Encode, Decode)]
+#[expect(clippy::exhaustive_structs, reason = "both sides write it out")]
+pub struct Usage {
+    /// Input tokens, cached ones included.
+    pub input: u64,
+    /// Of those, read from the provider's cache.
+    pub cached: u64,
+    /// Output tokens.
+    pub output: u64,
+}
+
+/// What the hub says.
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[json(tag = "tell")]
+#[expect(clippy::exhaustive_enums, reason = "front ends show all of it")]
+pub enum Tell {
+    /// You watch this session. Its model and its log follow.
+    Opened {
+        /// Its number.
+        session: u64,
+        /// Your number in it (see [`Event::Said`]).
+        viewer: u64,
+        /// It can go on without anybody watching.
+        background: bool,
+        /// Sessions in the same place that nobody watches.
+        left: u64,
+    },
+    /// The model, now and whenever it changes.
+    Model {
+        /// It.
+        model: Model,
+    },
+    /// The answer to what has no other: done, or what went wrong.
+    Answer {
+        /// What went wrong.
+        error: Option<String>,
+    },
+    /// The models on offer.
+    Offers {
+        /// They.
+        models: Vec<Offer>,
+        /// Why some may be missing.
+        errors: Vec<String>,
+    },
+    /// The sessions there are.
+    Sessions {
+        /// They.
+        sessions: Vec<Info>,
+    },
+    /// The log goes on.
+    Event {
+        /// With this.
+        event: Event,
+    },
+}
+
+/// An entry of a session's log.
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[json(tag = "type")]
+#[expect(clippy::exhaustive_enums, reason = "front ends show all of it")]
+pub enum Event {
+    /// A user said this, and a turn begins.
+    Said {
+        /// Which viewer.
+        by: u64,
+        /// The message.
+        text: String,
+    },
+    /// More of the model's prose.
+    Text {
+        /// It.
+        text: String,
+    },
+    /// More of its reasoning.
+    Thinking {
+        /// It.
+        text: String,
+    },
+    /// It is writing a call to this tool.
+    Calling {
+        /// The tool.
+        name: String,
+    },
+    /// Tool call `nth` starts.
+    Started {
+        /// Its number in the reply.
+        nth: u64,
+        /// What it is about.
+        title: String,
+    },
+    /// More output of call `nth`.
+    Output {
+        /// Its number in the reply.
+        nth: u64,
+        /// The new output.
+        text: String,
+    },
+    /// Call `nth` is done.
+    Finished {
+        /// Its number in the reply.
+        nth: u64,
+        /// The first line of what went wrong, if it failed.
+        error: Option<String>,
+    },
+    /// A request failed; it is sent again in a while.
+    Retrying {
+        /// How long, in milliseconds.
+        wait: u64,
+        /// What went wrong.
+        error: String,
+    },
+    /// The turn is over.
+    Done {
+        /// Why it did not end well.
+        error: Option<String>,
+        /// Its tokens.
+        usage: Usage,
+    },
+    /// A user stopped the turn.
+    Cancelled {
+        /// Its tokens.
+        usage: Usage,
+    },
+    /// The conversation starts over.
+    Cleared,
+}
+
+impl Event {
+    /// Append `next` if it only continues this one; else give it back.
+    ///
+    /// # Errors
+    /// `next`, which stands on its own.
+    pub fn join(&mut self, next: Self) -> Result<(), Self> {
+        match (self, next) {
+            (Self::Text { text }, Self::Text { text: more })
+            | (Self::Thinking { text }, Self::Thinking { text: more }) => text.push_str(&more),
+            (Self::Output { nth, text }, Self::Output { nth: n, text: more }) if *nth == n => {
+                text.push_str(&more);
+            }
+            (_, next) => return Err(next),
+        }
+        Ok(())
+    }
+
+    /// About how much memory it takes.
+    pub fn size(&self) -> usize {
+        let text = match self {
+            Self::Said { text, .. }
+            | Self::Text { text }
+            | Self::Thinking { text }
+            | Self::Output { text, .. } => text.len(),
+            Self::Started { title, .. } => title.len(),
+            _ => 0,
+        };
+        size_of::<Self>() + text
+    }
+}

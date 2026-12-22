@@ -3,30 +3,40 @@
 use std::future::poll_fn;
 use std::io;
 
-use agent::{Event, Outcome};
 use os::{TermEvent, Terminal};
 use paint::Span;
+use proto::{Event, Tell};
 
-use crate::chat::Chat;
-use crate::command::{self, Then};
-use crate::transcript::{Print, verdict};
-use crate::{Caps, Config};
+use crate::Caps;
+use crate::command::{self, Id, Then, Wait};
+use crate::core::Core;
+use crate::transcript::Print;
 
 /// Status when any turn failed.
 const FAILED: u8 = 1;
 
 /// Read lines until EOF, answering each. With a first message, answer only
 /// that and stop (stdin is not read).
-pub(crate) async fn run(caps: Caps, config: Config, first: Option<&str>) -> io::Result<u8> {
+pub(crate) async fn run(caps: Caps, first: Option<&str>) -> io::Result<u8> {
     let Caps {
         mut term,
-        net,
-        tools,
+        hub,
+        open,
         ..
     } = caps;
-    let mut chat = Chat::new(&config, net, tools);
+    let mut core = Core::open(hub, open).await?;
+    let status = answer_all(&mut *term, &mut core, first).await;
+    core.leave(true).await;
+    status
+}
+
+async fn answer_all(
+    term: &mut dyn Terminal,
+    core: &mut Core,
+    first: Option<&str>,
+) -> io::Result<u8> {
     if let Some(msg) = first {
-        let ok = line(&mut *term, &mut chat, msg).await?.unwrap_or(true);
+        let ok = line(term, core, msg).await?.unwrap_or(true);
         return Ok(if ok { 0 } else { FAILED });
     }
     let mut failed = false;
@@ -59,7 +69,7 @@ pub(crate) async fn run(caps: Caps, config: Config, first: Option<&str>) -> io::
         };
         while let Some(nl) = buf.iter().position(|&b| b == b'\n') {
             let raw: Vec<u8> = buf.drain(..=nl).collect();
-            match handle(&mut *term, &mut chat, &raw).await? {
+            match handle(term, core, &raw).await? {
                 Some(ok) => failed |= !ok,
                 None => return Ok(if failed { FAILED } else { 0 }),
             }
@@ -67,7 +77,7 @@ pub(crate) async fn run(caps: Caps, config: Config, first: Option<&str>) -> io::
         if closed {
             if !buf.is_empty() {
                 let raw = std::mem::take(&mut buf);
-                if let Some(ok) = handle(&mut *term, &mut chat, &raw).await? {
+                if let Some(ok) = handle(term, core, &raw).await? {
                     failed |= !ok;
                 }
             }
@@ -76,13 +86,13 @@ pub(crate) async fn run(caps: Caps, config: Config, first: Option<&str>) -> io::
     }
 }
 
-async fn handle(term: &mut dyn Terminal, chat: &mut Chat, raw: &[u8]) -> io::Result<Option<bool>> {
+async fn handle(term: &mut dyn Terminal, core: &mut Core, raw: &[u8]) -> io::Result<Option<bool>> {
     let text = String::from_utf8_lossy(raw);
-    line(term, chat, text.trim()).await
+    line(term, core, text.trim()).await
 }
 
 /// Answer one line. `Ok(None)`: the line asked to exit; `Ok(Some(ok))`.
-async fn line(term: &mut dyn Terminal, chat: &mut Chat, line: &str) -> io::Result<Option<bool>> {
+async fn line(term: &mut dyn Terminal, core: &mut Core, line: &str) -> io::Result<Option<bool>> {
     if line.is_empty() {
         return Ok(Some(true));
     }
@@ -98,52 +108,85 @@ async fn line(term: &mut dyn Terminal, chat: &mut Chat, line: &str) -> io::Resul
         print(&[Span::plain("error: "), Span::plain(why)]);
         ok = false;
     };
-    if let Some(command) = command::parse(line) {
-        match command::run(&command, chat, &mut print) {
-            Then::Exit => return Ok(None),
-            Then::Nothing | Then::Keys | Then::Clear => {}
-            Then::Failed(why) => fail(&mut print, &why),
-            Then::Models => {
-                let errors = poll_fn(|cx| chat.models.poll(cx)).await;
-                command::models(chat, &mut print);
-                for e in &errors {
-                    fail(&mut print, e);
+    let Some(command) = command::parse(line) else {
+        core.say(line);
+        return answer(term, core).await.map(Some);
+    };
+    match command::run(&command, core, &mut print) {
+        Then::Exit(_) => return Ok(None),
+        Then::Keys => {}
+        Then::Failed(why) => fail(&mut print, &why),
+        Then::Wait(wait) => loop {
+            match next(core).await? {
+                Tell::Answer { error: Some(why) } => fail(&mut print, &why),
+                Tell::Answer { error: None } if wait == Wait::Model => {
+                    let model = crate::core::title(&core.model);
+                    print(&[Span::plain("model: "), Span::plain(&model)]);
+                }
+                Tell::Answer { .. }
+                | Tell::Event {
+                    event: Event::Cleared,
+                } => {}
+                _ => continue,
+            }
+            break;
+        },
+        Then::Pick(id) => {
+            // (Asked for already, unless they are known.)
+            while id == Id::Model && core.offers.is_empty() {
+                if let Tell::Offers { errors, .. } = next(core).await? {
+                    for e in &errors {
+                        fail(&mut print, e);
+                    }
+                    break;
                 }
             }
+            if id == Id::Resume {
+                fail(&mut print, "/resume needs a terminal");
+            }
+            command::state(id, core, &mut print);
         }
-    } else if chat.start(line) {
-        return answer(term, chat).await.map(Some);
-    } else {
-        fail(&mut print, &chat.model());
     }
     term.write(out.as_bytes())?;
     Ok(Some(ok))
 }
 
+/// What the hub says next that is to be shown.
+async fn next(core: &mut Core) -> io::Result<Tell> {
+    loop {
+        let tell = poll_fn(|cx| core.poll(cx)).await?;
+        if let Some(tell) = core.heard(tell) {
+            return Ok(tell);
+        }
+    }
+}
+
 /// Write the reply as it comes: what the model says to the user, not its
 /// reasoning or what its tools do.
-async fn answer(term: &mut dyn Terminal, chat: &mut Chat) -> io::Result<bool> {
+async fn answer(term: &mut dyn Terminal, core: &mut Core) -> io::Result<bool> {
     let mut clean = String::new();
     let mut open = false;
     loop {
         clean.clear();
-        let event = poll_fn(|cx| chat.poll_event(cx)).await;
-        let end = !matches!(event, Event::Text(_) | Event::Thinking(_));
+        let Tell::Event { event } = next(core).await? else {
+            continue;
+        };
+        let end = !matches!(event, Event::Text { .. } | Event::Thinking { .. });
         if end && std::mem::take(&mut open) {
             clean.push('\n');
         }
         let mut done = None;
         match event {
-            Event::Text(text) => {
+            Event::Text { text } => {
                 plain(&text, &mut clean);
                 open = clean.chars().last().map_or(open, |c| c != '\n');
             }
-            Event::Done(outcome) => {
-                if let Some((line, _)) = verdict(&outcome) {
-                    plain(&line, &mut clean);
+            Event::Done { error, .. } => {
+                if let Some(line) = &error {
+                    plain(line, &mut clean);
                     clean.push('\n');
                 }
-                done = Some(outcome == Outcome::Finished);
+                done = Some(error.is_none());
             }
             _ => {}
         }

@@ -129,6 +129,33 @@ impl<'a> Reader<'a> {
         Ok(Some(key))
     }
 
+    /// Which of `names` the next member's key is; its value is next. Members
+    /// of other names are checked and passed over. `None` at the end of the
+    /// object.
+    ///
+    /// # Errors
+    /// Malformed text.
+    // (One for all types: the derives' code is mostly this.)
+    pub fn field(&mut self, names: &[&str]) -> Result<Option<usize>> {
+        while let Some(key) = self.key()? {
+            let known = names.iter().position(|&n| n == key);
+            if known.is_some() {
+                return Ok(known);
+            }
+            self.skip()?;
+        }
+        Ok(None)
+    }
+
+    /// [`open_tagged`](Self::open_tagged), and which of `names` the tag is.
+    ///
+    /// # Errors
+    /// The same.
+    pub fn variant(&mut self, key: &str, names: &[&str]) -> Result<Option<usize>> {
+        let tag = self.open_tagged(key)?;
+        Ok(names.iter().position(|&n| n == tag))
+    }
+
     /// Whether the open array has another item, which is next.
     ///
     /// # Errors

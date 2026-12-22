@@ -1,0 +1,343 @@
+//! The `hub` scenario: front ends come and go, talk, stop replies, switch
+//! sessions and vanish, on hubs that start when needed and leave by
+//! themselves.
+//!
+//! What has to hold: whoever connects is served; all who watch a session
+//! see the same log, and so does whoever comes later; a hub stays while it
+//! is needed and leaves [`hub::IDLE`] after; nothing runs once it left.
+
+use std::collections::VecDeque;
+use std::future::poll_fn;
+use std::io;
+use std::panic::{self, AssertUnwindSafe};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Waker};
+use std::time::Duration;
+
+use proto::{Ask, Event, Link, Open, Tell};
+use rt::sim::{Policy, Sim};
+
+use crate::conn::SimConn;
+use crate::notify::Notify;
+use crate::rng::Rng;
+use crate::suites::report;
+use crate::tool::SimTool;
+use crate::transport::{ServerFaults, ServerLog, SimTransport, provider};
+use crate::world::{Report, panic_message};
+
+/// Where front ends knock.
+#[derive(Default)]
+struct Door {
+    waiting: VecDeque<SimConn>,
+    open: bool,
+    waker: Option<Waker>,
+    /// Hubs that served so far.
+    hubs: usize,
+    /// When the last one left.
+    left: Option<rt::Instant>,
+}
+
+struct SimListener(Arc<Mutex<Door>>);
+
+impl os::Listener for SimListener {
+    fn poll_accept(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<Box<dyn os::Conn>>> {
+        let mut door = crate::lock(&self.0);
+        if let Some(conn) = door.waiting.pop_front() {
+            return Poll::Ready(Ok(Box::new(conn)));
+        }
+        door.waker = Some(cx.waker().clone());
+        Poll::Pending
+    }
+
+    fn close(&mut self) -> Option<Box<dyn os::Conn>> {
+        let mut door = crate::lock(&self.0);
+        let late = door.waiting.pop_front();
+        door.open = late.is_some();
+        late.map(|c| Box::new(c) as Box<dyn os::Conn>)
+    }
+}
+
+/// One world of hubs.
+#[derive(Clone)]
+struct World {
+    door: Arc<Mutex<Door>>,
+    client: net::Client,
+    log: ServerLog,
+}
+
+impl World {
+    /// Connect, starting a hub if there is none, as `ipc` does.
+    fn connect(&self, rng: &mut Rng) -> Link {
+        let (ours, theirs) = proto::pipe();
+        let mut disturbed = |pipe| SimConn::new(pipe, Rng::new(rng.next_u64()));
+        let (ours, theirs) = (disturbed(ours), disturbed(theirs));
+        let mut door = crate::lock(&self.door);
+        door.waiting.push_back(theirs);
+        let waker = door.waker.take();
+        let start = !std::mem::replace(&mut door.open, true);
+        door.hubs += usize::from(start);
+        drop(door);
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+        if start {
+            let world = self.clone();
+            drop(rt::spawn(async move { world.serve().await }));
+        }
+        let mut link = Link::new(Box::new(ours));
+        let open = Open {
+            version: proto::VERSION,
+            cwd: ["/a", "/b"][rng.urange(0, 1)].to_owned(),
+            env: Vec::new(),
+        };
+        link.send(&Ask::Open { open });
+        link
+    }
+
+    async fn serve(&self) {
+        let log = self.log.clone();
+        let prepare = move |_: &Open| {
+            Ok(hub::Setup {
+                config: hub::Config {
+                    providers: vec![Arc::new(provider(true)), Arc::new(provider(false))],
+                    model: None,
+                    system: String::new(),
+                },
+                tools: vec![Box::new(SimTool { log: log.clone() })],
+            })
+        };
+        let hub = hub::Hub::new(self.client.clone(), true, Box::new(prepare));
+        let listener = Box::new(SimListener(Arc::clone(&self.door)));
+        hub.serve(listener, hub::IDLE).await.expect("a listener");
+        crate::lock(&self.door).left = Some(rt::now());
+    }
+}
+
+/// A front end, and what it saw.
+struct Front {
+    link: Link,
+    session: u64,
+    log: Vec<Event>,
+    others: Vec<u64>,
+    /// One of the others was at work, when last asked.
+    work: bool,
+    busy: bool,
+}
+
+impl Front {
+    async fn open(world: &World, rng: &mut Rng) -> Self {
+        let mut front = Self {
+            link: world.connect(rng),
+            session: 0,
+            log: Vec::new(),
+            others: Vec::new(),
+            work: false,
+            busy: false,
+        };
+        while front.session == 0 {
+            front.hear().await;
+        }
+        front
+    }
+
+    /// Take in the next message.
+    async fn hear(&mut self) {
+        let link = &mut self.link;
+        let tell = poll_fn(|cx| {
+            if let Poll::Ready(Err(e)) = link.poll_flush(cx) {
+                return Poll::Ready(Err(e));
+            }
+            link.poll_next::<Tell>(cx)
+        });
+        match tell.await {
+            Ok(Some(tell)) => self.told(tell),
+            other => panic!("a front end was left alone: {other:?}"),
+        }
+    }
+
+    fn told(&mut self, tell: Tell) {
+        match tell {
+            Tell::Opened { session, .. } => {
+                self.session = session;
+                self.log.clear();
+                self.busy = false;
+            }
+            Tell::Sessions { sessions } => {
+                assert!(sessions.iter().all(|s| s.session != self.session));
+                self.work = sessions.iter().any(|s| s.busy);
+                self.others = sessions.iter().map(|s| s.session).collect();
+            }
+            Tell::Event {
+                event: Event::Cleared,
+            } => {
+                self.log.clear();
+                self.busy = false;
+            }
+            Tell::Event { event } => {
+                match event {
+                    Event::Said { .. } => {
+                        assert!(!self.busy, "one turn at a time");
+                        self.busy = true;
+                    }
+                    Event::Done { .. } | Event::Cancelled { .. } => {
+                        assert!(self.busy, "a turn that never began is over");
+                        self.busy = false;
+                    }
+                    _ => assert!(self.busy, "{event:?} outside a turn"),
+                }
+                push(&mut self.log, event);
+            }
+            _ => {}
+        }
+    }
+
+    /// Listen for `time`.
+    async fn listen(&mut self, time: Duration) {
+        let _ = rt::timeout(time, async {
+            loop {
+                self.hear().await;
+            }
+        })
+        .await;
+    }
+
+    /// Do things for a while; `None`: it left.
+    async fn act(mut self, rng: &mut Rng) -> Option<Self> {
+        for _ in 0..rng.urange(1, 12) {
+            let n = rng.next_u64();
+            match rng.below(16) {
+                0..=5 => self.link.send(&Ask::Say {
+                    text: format!("say {n}"),
+                }),
+                6 | 7 => self.link.send(&Ask::Cancel),
+                8 => self.link.send(&Ask::Clear),
+                9 | 10 => self.link.send(&Ask::Sessions),
+                11 | 12 if !self.others.is_empty() => {
+                    let session = *rng.pick(&self.others);
+                    self.link.send(&Ask::Attach { session });
+                }
+                13 => self.link.send(&Ask::Discover),
+                14 if rng.chance(1, 2) => return None,
+                15 if rng.chance(1, 2) => {
+                    self.link.send(&Ask::Quit);
+                    let link = &mut self.link;
+                    // It says goodbye by closing, whatever it said before.
+                    let _ = poll_fn(|cx| link.poll_flush(cx)).await;
+                    while let Ok(Some(_)) = poll_fn(|cx| link.poll_next::<Tell>(cx)).await {}
+                    return None;
+                }
+                _ => {}
+            }
+            self.listen(rng.ms(0, 3_000)).await;
+        }
+        Some(self)
+    }
+}
+
+/// `log` with `event`, however the pieces were cut.
+fn push(log: &mut Vec<Event>, event: Event) {
+    let rest = match log.last_mut() {
+        Some(last) => last.join(event),
+        None => Err(event),
+    };
+    log.extend(rest.err());
+}
+
+/// Every front end's story, then the comparison.
+async fn story(world: World, seed: u64) {
+    let mut rng = Rng::derive(seed, "hub");
+    let fronts: Vec<_> = (0..rng.urange(2, 6))
+        .map(|i| {
+            let world = world.clone();
+            let mut rng = Rng::derive(seed, &format!("front {i}"));
+            rt::spawn(async move {
+                rt::sleep(rng.ms(0, 25_000)).await;
+                let front = Front::open(&world, &mut rng).await;
+                let mut front = front.act(&mut rng).await?;
+                // Whatever still runs is stopped; then all is quiet.
+                front.listen(Duration::from_secs(60)).await;
+                front.link.send(&Ask::Cancel);
+                front.listen(Duration::from_secs(60)).await;
+                Some(front)
+            })
+        })
+        .collect();
+    let mut stayed = Vec::new();
+    for front in fronts {
+        stayed.extend(front.await);
+    }
+    for front in &mut stayed {
+        // Queued messages take one stop each.
+        while front.busy {
+            front.link.send(&Ask::Cancel);
+            front.listen(Duration::from_secs(1)).await;
+        }
+        front.listen(Duration::from_secs(1)).await;
+    }
+    for front in &stayed {
+        let mut late = Front::open(&world, &mut rng).await;
+        let session = front.session;
+        late.link.send(&Ask::Attach { session });
+        late.listen(Duration::from_secs(1)).await;
+        assert_eq!(late.session, session, "a session that is watched is there");
+        assert_eq!(late.log, front.log, "all see the same");
+    }
+    let any = !stayed.is_empty();
+    // One left behind may have work to do yet.
+    let mut work = false;
+    if let Some(front) = stayed.last_mut() {
+        front.link.send(&Ask::Sessions);
+        front.listen(Duration::from_millis(100)).await;
+        work = front.work;
+    }
+    let last = rt::now();
+    drop(stayed);
+    rt::sleep(Duration::from_mins(20)).await;
+    let door = crate::lock(&world.door);
+    assert!(!door.open, "a hub nobody needs leaves");
+    let left = door.left.expect("it left");
+    if any {
+        let after = left.saturating_duration_since(last);
+        let slack = Duration::from_millis(100);
+        assert!(
+            after >= hub::IDLE && (work || after < hub::IDLE + slack),
+            "it left after {after:?}"
+        );
+    }
+}
+
+/// The scenario for one seed.
+pub fn run(seed: u64) -> Report {
+    let sim = Sim::new(seed)
+        .policy(Policy::Random)
+        .record(false)
+        .time_limit(Duration::from_hours(48));
+    let server = SimTransport::new(
+        Rng::derive(seed, "server"),
+        ServerFaults::SOME,
+        Notify::new(),
+    );
+    let log = server.log();
+    let client = server.client(|o| o.idle_timeout(Duration::from_secs(30)));
+    let world = World {
+        door: Arc::default(),
+        client,
+        log: log.clone(),
+    };
+    let ran = panic::catch_unwind(AssertUnwindSafe(|| sim.block_on(story(world, seed))));
+    let mut failures = Vec::new();
+    if let Err(p) = ran {
+        failures.push(format!("panic: {}", panic_message(&*p)));
+    }
+    let panicked = sim.panicked();
+    if !panicked.is_empty() {
+        failures.push(format!("tasks panicked: {panicked:?}"));
+    }
+    if log.exchanges().iter().any(|e| e.end.is_none()) {
+        failures.push("a request goes on after the last hub left".to_owned());
+    }
+    if log.tools().iter().any(|t| !t.over) {
+        failures.push("a tool goes on after the last hub left".to_owned());
+    }
+    report(seed, &sim, failures, Vec::new())
+}

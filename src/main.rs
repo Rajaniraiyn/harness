@@ -3,7 +3,13 @@
 //!
 //! The only place that touches the real OS: arguments and environment, the
 //! terminal, files, the network stack and the shell are built here and
-//! handed to [`app::run`] as capabilities.
+//! handed on as capabilities.
+//!
+//! One program, two roles. In a terminal it is a front end ([`app`]) of the
+//! user's [hub](mod@::hub), which is this program once more, detached: the first
+//! terminal starts it, the others find it, and it leaves by itself. Where
+//! that cannot be (and for a single answer on a pipe) the front end has a hub
+//! of its own, in the same process.
 
 mod config;
 mod shell;
@@ -12,6 +18,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use config::Args;
+use shell::{Place, Shell};
 
 const USER_AGENT: &str = concat!("harness/", env!("CARGO_PKG_VERSION"));
 
@@ -28,6 +35,7 @@ fn main() -> ExitCode {
             Ok(0)
         }
         Ok(Args::Run(prompt)) => run(prompt),
+        Ok(Args::Hub) => serve(),
         Err(e) => {
             eprintln!("harness: {e}");
             return ExitCode::from(2);
@@ -39,28 +47,111 @@ fn main() -> ExitCode {
     }))
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "main is where the environment is read"
-)]
+/// Be a front end.
 fn run(prompt: Option<String>) -> Result<u8, String> {
     let env = term::env();
-    let var = |name: &str| std::env::var(name).ok();
-    let config = config::config(var, system(&env.cwd), prompt)?;
+    // Whatever is missing is better said before anything starts.
+    config::config(variable, String::new())?;
     let term = term::Tty::open().map_err(|e| format!("terminal: {e}"))?;
-    let mut options = net::Client::builder().user_agent(USER_AGENT);
-    if let Some(dir) = &env.state_dir {
-        options = options.alt_svc_dir(dir);
-    }
-    let net = options.build().map_err(|e| format!("network: {e}"))?;
+    let shared = if os::Terminal::is_interactive(&term) {
+        shared(&env)
+    } else {
+        None
+    };
+    let (conn, open) = match shared {
+        Some(shared) => shared,
+        None => own(&env)?,
+    };
     let caps = app::Caps {
         term: Box::new(term),
         fs: Arc::new(term::RealFs),
         env,
-        net,
-        tools: vec![Box::new(shell::Shell::new())],
+        hub: conn,
+        open,
     };
-    rt::run(app::run(caps, config)).map_err(|e| e.to_string())
+    rt::run(app::run(caps, prompt)).map_err(|e| e.to_string())
+}
+
+type Way = (Box<dyn os::Conn>, proto::Open);
+
+/// The way to the user's hub, started if need be; `None` where that cannot
+/// be.
+fn shared(env: &os::Env) -> Option<Way> {
+    let open = proto::Open {
+        version: proto::VERSION,
+        cwd: env.cwd.to_str()?.to_owned(),
+        env: std::env::vars_os()
+            .filter_map(|(name, value)| {
+                Some(proto::Var {
+                    name: name.into_string().ok()?,
+                    value: value.into_string().ok()?,
+                })
+            })
+            .collect(),
+    };
+    let dir = ipc::directory(env.state_dir.as_deref())?;
+    let conn = ipc::connect(&dir, proto::VERSION, config::HUB).ok()?;
+    Some((conn, open))
+}
+
+/// A hub of our own: its sessions run where we do.
+fn own(env: &os::Env) -> Result<Way, String> {
+    let system = system(&env.cwd);
+    let hub = hub(env, false, move |_| {
+        Ok(hub::Setup {
+            config: config::config(variable, system.clone())?,
+            tools: vec![Box::new(Shell::new(None))],
+        })
+    })?;
+    let (ours, theirs) = proto::pipe();
+    hub.attach(Box::new(theirs));
+    let open = proto::Open {
+        version: proto::VERSION,
+        ..proto::Open::default()
+    };
+    Ok((Box::new(ours), open))
+}
+
+/// Be the user's hub: each session runs in the place it was opened from.
+fn serve() -> Result<u8, String> {
+    let listener = ipc::inherit().map_err(|e| format!("no socket to serve: {e}"))?;
+    let hub = hub(&term::env(), true, |open| {
+        let var = |name: &str| {
+            let found = open.env.iter().find(|v| v.name == name);
+            found.map(|v| v.value.clone())
+        };
+        let place = Place {
+            cwd: open.cwd.clone().into(),
+            env: open.env.clone(),
+        };
+        Ok(hub::Setup {
+            config: config::config(var, system(&place.cwd))?,
+            tools: vec![Box::new(Shell::new(Some(place)))],
+        })
+    })?;
+    let served = rt::run(hub.serve(listener, hub::IDLE));
+    served.map(|()| 0).map_err(|e| e.to_string())
+}
+
+fn hub(
+    env: &os::Env,
+    background: bool,
+    prepare: impl Fn(&proto::Open) -> Result<hub::Setup, String> + Send + Sync + 'static,
+) -> Result<hub::Hub, String> {
+    let mut options = net::Client::builder().user_agent(USER_AGENT);
+    if let Some(dir) = &env.state_dir {
+        options = options.alt_svc_dir(dir);
+    }
+    let client = options.build().map_err(|e| format!("network: {e}"))?;
+    Ok(hub::Hub::new(client, background, Box::new(prepare)))
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "main is where the environment is read"
+)]
+fn variable(name: &str) -> Option<String> {
+    std::env::var(name).ok()
 }
 
 /// What the model is told ahead of every conversation.

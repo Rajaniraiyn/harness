@@ -2,7 +2,7 @@
 //! of truth; the bolero harnesses (L1 random inputs, L2 `mise run fuzz app
 //! <name>`) only choose inputs.
 
-use agent::Event;
+use proto::Event;
 
 use crate::command;
 use crate::mention::{mention, mention_text, mentioned_path};
@@ -42,7 +42,7 @@ fn shown(events: impl IntoIterator<Item = Event>) -> Vec<String> {
     let mut t = Transcript::default();
     let mut print = |l: &[paint::Span<'_>]| lines.push(l.iter().map(|s| s.text).collect());
     for e in events {
-        t.event(e, |name, _| name.to_owned(), &mut print);
+        t.event(e, &mut print);
     }
     t.stop(&mut print);
     assert_eq!(t.live().text, "", "nothing is left over");
@@ -54,7 +54,7 @@ fn shown(events: impl IntoIterator<Item = Event>) -> Vec<String> {
 /// line ends. A line leaves in one piece unless it is huge.
 pub(crate) fn prop_prose(pieces: &[String]) {
     let text = pieces.concat();
-    let lines = shown(pieces.iter().cloned().map(Event::Text));
+    let lines = shown(pieces.iter().cloned().map(|text| Event::Text { text }));
     let text = text.trim_start_matches(['\n', '\r']);
     let mut want: Vec<_> = text
         .split('\n')
@@ -73,14 +73,16 @@ pub(crate) fn prop_prose(pieces: &[String]) {
 /// one after the other.
 pub(crate) fn prop_output(tools: &[Vec<String>], order: &[u8]) {
     let tools = &tools[..tools.len().min(4)];
-    let start = |nth| Event::Started {
-        nth,
-        name: format!("tool {nth}"),
-        input: String::new(),
+    let start = |nth: usize| Event::Started {
+        nth: nth as u64,
+        title: format!("tool {nth}"),
     };
-    let finish = |nth| Event::Finished { nth, error: None };
-    let output = |nth, text: &String| Event::Output {
-        nth,
+    let finish = |nth: usize| Event::Finished {
+        nth: nth as u64,
+        error: None,
+    };
+    let output = |nth: usize, text: &String| Event::Output {
+        nth: nth as u64,
         text: text.clone(),
     };
     // Side by side: `order` picks whose turn it is.
@@ -187,7 +189,7 @@ mod tests {
     #[test]
     fn a_huge_line_goes_out_in_pieces() {
         let word = "word ".repeat(10_000);
-        let lines = shown([Event::Text(word.clone())]);
+        let lines = shown([Event::Text { text: word.clone() }]);
         assert!(lines.len() > 1 && lines.iter().all(|l| l.len() <= 16 << 10));
         assert_eq!(lines.concat(), word);
     }

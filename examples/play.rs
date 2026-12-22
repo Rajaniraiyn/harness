@@ -26,7 +26,9 @@ fn main() -> ExitCode {
     );
     let mut cmd = Command::new(&binary);
     cmd.env_remove("HARNESS_MODEL")
-        .env("XDG_STATE_HOME", &server.dir);
+        .env("XDG_STATE_HOME", &server.dir)
+        // A hub of this binary, not the user's.
+        .env("XDG_RUNTIME_DIR", &server.dir);
     server.serve(&mut cmd);
     let status = cmd.status();
     let status = status.unwrap_or_else(|e| panic!("{}: {e}", binary.display()));

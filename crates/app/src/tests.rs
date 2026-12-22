@@ -17,7 +17,8 @@ use os::{Size, TermEvent};
 use rt::sim::Sim;
 
 use crate::testing::{MemFs, ScriptTerm, Seen};
-use crate::{Caps, Config, run};
+use crate::{Caps, run};
+use hub::{Config, Hub, Setup};
 
 const MS: Duration = Duration::from_millis(1);
 
@@ -158,14 +159,31 @@ fn client(server: &Arc<Server>) -> net::Client {
         .unwrap()
 }
 
-/// One world: `term`, and the rest as the tests share it.
-fn caps(term: ScriptTerm, fs: &Arc<MemFs>, server: &Arc<Server>) -> Caps {
+/// A hub whose sessions get `config`.
+fn hub(server: &Arc<Server>, config: Config, background: bool) -> Hub {
+    let prepare = move |_: &proto::Open| {
+        Ok(Setup {
+            config: config.clone(),
+            tools: vec![Box::new(Count)],
+        })
+    };
+    Hub::new(client(server), background, Box::new(prepare))
+}
+
+/// A front end of `hub` at `term`.
+fn caps(term: ScriptTerm, fs: &Arc<MemFs>, hub: &Hub) -> Caps {
+    let (ours, theirs) = proto::pipe();
+    hub.attach(Box::new(theirs));
     Caps {
         term: Box::new(term),
         fs: Arc::clone(fs) as Arc<dyn os::Fs>,
         env: env(),
-        net: client(server),
-        tools: vec![Box::new(Count)],
+        hub: Box::new(ours),
+        open: proto::Open {
+            version: proto::VERSION,
+            cwd: "/w".into(),
+            env: Vec::new(),
+        },
     }
 }
 
@@ -234,10 +252,23 @@ fn session(
     server: &Arc<Server>,
     config: Config,
 ) -> Ran {
+    saying(seed, term, fs, server, config, None)
+}
+
+/// [`session`], beginning with a message.
+fn saying(
+    seed: u64,
+    term: ScriptTerm,
+    fs: Arc<MemFs>,
+    server: &Arc<Server>,
+    config: Config,
+    first: Option<&str>,
+) -> Ran {
     let record = term.seen();
-    let caps = caps(term, &fs, server);
     let sim = Sim::new(seed).time_limit(Duration::from_secs(3600));
-    let status = sim.block_on(run(caps, config)).unwrap();
+    let first = first.map(str::to_owned);
+    let run = async { run(caps(term, &fs, &hub(server, config, false)), first).await };
+    let status = sim.block_on(run).unwrap();
     assert!(sim.panicked().is_empty(), "a task panicked");
     Ran {
         status,
@@ -312,11 +343,8 @@ fn first_message_and_typing_during_the_reply() {
     let term = ScriptTerm::new(50, 10)
         .typed(3 * MS, "abc")
         .bytes(Duration::from_secs(2), b"\x04");
-    let config = Config {
-        first_message: Some(long.into()),
-        ..config()
-    };
-    let r = session(3, term, Arc::new(MemFs::new()), &Arc::default(), config);
+    let fs = Arc::new(MemFs::new());
+    let r = saying(3, term, fs, &Arc::default(), config(), Some(long));
     let echo = r.line_index(&format!("> {long}"));
     let reply = r.lines().iter().rposition(|l| l == long).expect("reply");
     assert!(echo < reply);
@@ -538,15 +566,169 @@ fn a_cancelled_tool_leaves_a_conversation_that_goes_on() {
 #[test]
 fn models_are_listed_and_completed() {
     let term = ScriptTerm::new(60, 20)
-        .typed(MS, "/model\r")
-        .typed(100 * MS, "/model gpt")
+        .typed(MS, "/model gpt")
         .bytes(50 * MS, b"\r") // accept the only match
         .bytes(MS, b"\r")
         .bytes(100 * MS, b"\x04");
     let r = session(6, term, Arc::default(), &Arc::default(), config());
-    assert!(r.has("  anthropic/claude-a  Claude A"), "{:?}", r.lines());
-    assert!(r.has("  openai/gpt-a"));
     assert!(r.has("model: openai/gpt-a"), "{:?}", r.lines());
+    let term = ScriptTerm::piped().bytes(MS, b"/model\n/model gpt-a\n/effort\n");
+    let out = "model: anthropic/claude-opus-5-6\n  anthropic/claude-a  Claude A\n  \
+               openai/gpt-a\nmodel: openai/gpt-a\neffort: default\n";
+    assert_eq!(piped(term, &Arc::default(), config()), (0, out.to_owned()));
+}
+
+/// `/model` and `/effort` alone ask, in place of the input line; what was
+/// typed there meanwhile is not lost.
+#[test]
+fn pickers_choose_the_model_and_the_effort() {
+    for seed in 0..4 {
+        let server = Server::with([text("a")]);
+        let term = ScriptTerm::new(60, 20)
+            .typed(MS, "/effort\r")
+            .bytes(50 * MS, b"\x1b[B\r") // the one after the default
+            .typed(50 * MS, "/model\r")
+            .typed(50 * MS, "nothing like it")
+            .bytes(50 * MS, b"\x15gpt\r")
+            .typed(50 * MS, "/model\r")
+            .bytes(50 * MS, b"\x1b") // no, leave it
+            .typed(50 * MS, "hi\r")
+            .bytes(Duration::from_secs(1), b"\x04");
+        let r = session(seed, term, Arc::default(), &server, config());
+        assert!(r.has("\u{b7} low effort"), "{:?}", r.lines());
+        assert!(r.has("model: openai/gpt-a"), "{:?}", r.lines());
+        assert!(!r.has("Enter picks"), "the picker is gone: {:?}", r.lines());
+        let asked = server.asked.lock().unwrap();
+        assert_eq!(asked.len(), 1);
+        assert_eq!((&*asked[0].1.model, &*asked[0].1.users[0]), ("gpt-a", "hi"));
+    }
+}
+
+/// Two terminals, one after the other, on a hub that outlives them: `first`
+/// goes, `second` comes `after` it started.
+fn two_terminals(
+    seed: u64,
+    server: &Arc<Server>,
+    first: ScriptTerm,
+    second: ScriptTerm,
+    after: Duration,
+) -> [Vec<String>; 2] {
+    let screens = [first.seen(), second.seen()];
+    let sim = Sim::new(seed).time_limit(Duration::from_secs(3600));
+    sim.block_on(async {
+        let hub = hub(server, config(), true);
+        let mut one = std::pin::pin!(run(caps(first, &Arc::default(), &hub), None));
+        let mut two = std::pin::pin!(async {
+            rt::sleep(after).await;
+            run(caps(second, &Arc::default(), &hub), None).await
+        });
+        let (mut one_is, mut two_is) = (None, None);
+        std::future::poll_fn(|cx| {
+            if one_is.is_none()
+                && let Poll::Ready(r) = one.as_mut().poll(cx)
+            {
+                one_is = Some(r.unwrap());
+            }
+            if two_is.is_none()
+                && let Poll::Ready(r) = two.as_mut().poll(cx)
+            {
+                two_is = Some(r.unwrap());
+            }
+            if one_is.is_some() && two_is.is_some() {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        })
+        .await;
+        assert_eq!((one_is, two_is), (Some(0), Some(0)));
+    });
+    assert!(sim.panicked().is_empty(), "a task panicked");
+    screens.map(|s| s.lock().unwrap().screen.transcript())
+}
+
+const LONG: &str = "a b c d e f g h i j k l m n o p q r s t u v w x y z";
+
+/// Leaving during a reply asks; it goes on in the background, and whoever
+/// resumes the session sees all of it, and can go on with it.
+#[test]
+fn a_reply_goes_on_in_the_background() {
+    for seed in 0..8 {
+        let server = Arc::<Server>::default();
+        let first = ScriptTerm::new(70, 20)
+            .typed(MS, &format!("{LONG}\r"))
+            .bytes(60 * MS, b"\x04") // asks
+            .bytes(20 * MS, b"\r"); // the first choice
+        let second = ScriptTerm::new(70, 20)
+            .typed(MS, "/resume\r")
+            .bytes(50 * MS, b"\r") // the only one
+            .typed(Duration::from_secs(2), "more\r")
+            .bytes(Duration::from_secs(1), b"\x04");
+        let after = Duration::from_millis(300);
+        let [one, two] = two_terminals(seed, &server, first, second, after);
+        let has = |lines: &[String], want: &str| lines.iter().any(|l| l.contains(want));
+        assert!(has(&one, "still running in the background"), "{one:?}");
+        assert!(!one.iter().any(|l| l == LONG), "it left before the end");
+        assert!(has(&two, "another session is still here"), "{two:?}");
+        assert!(has(&two, &format!("> {LONG}")), "{two:?}");
+        let whole = two.iter().filter(|l| *l == LONG).count();
+        assert_eq!(whole, 1, "the whole reply, once: {two:?}");
+        let asked = server.asked.lock().unwrap();
+        assert_eq!(asked.len(), 2);
+        assert_eq!(asked[1].1.users, [LONG, "more"], "the same conversation");
+    }
+}
+
+/// Two terminals on one session show the same, whoever types.
+#[test]
+fn terminals_on_one_session_see_the_same() {
+    for seed in 0..8 {
+        let server = Arc::<Server>::default();
+        let first = ScriptTerm::new(70, 30)
+            .typed(MS, "one two three\r")
+            .bytes(Duration::from_secs(4), b"\x04");
+        let second = ScriptTerm::new(70, 30)
+            .typed(MS, "/resume\r")
+            .bytes(50 * MS, b"\r")
+            .bytes(500 * MS, b"four five six\r")
+            .bytes(Duration::from_secs(1), b"\x04");
+        let after = Duration::from_millis(500);
+        let both = two_terminals(seed, &server, first, second, after);
+        for lines in &both {
+            let at = |want: &str| lines.iter().position(|l| l == want);
+            let said = ["one two three", "four five six"];
+            let at: Vec<_> = said
+                .iter()
+                .flat_map(|t| [at(&format!("> {t}")), at(t)])
+                .collect();
+            assert!(
+                at.iter().all(Option::is_some) && at.is_sorted(),
+                "{both:#?}"
+            );
+        }
+    }
+}
+
+/// Stopping instead ends the reply and the session.
+#[test]
+fn a_reply_can_be_stopped_on_the_way_out() {
+    let first = ScriptTerm::new(70, 20)
+        .typed(MS, &format!("{LONG}\r"))
+        .bytes(60 * MS, b"\x04")
+        .bytes(20 * MS, b"\x1b") // no, stay
+        .bytes(100 * MS, b"\x04")
+        .bytes(20 * MS, b"\x1b[B\r"); // the second choice
+    let second = ScriptTerm::new(70, 20)
+        .typed(MS, "/resume\r")
+        .bytes(50 * MS, b"\x1b")
+        .bytes(MS, b"\x04");
+    let after = Duration::from_millis(500);
+    let [one, two] = two_terminals(3, &Arc::default(), first, second, after);
+    assert!(!one.iter().any(|l| l == LONG || l.contains("background")));
+    assert!(
+        !two.iter().any(|l| l.contains("another session")),
+        "{two:?}"
+    );
 }
 
 #[test]
@@ -560,13 +742,16 @@ fn effort_is_set_and_goes_with_the_model() {
         .typed(Duration::from_secs(1), "/model gpt-4o\r")
         .typed(MS, "three\r")
         .typed(Duration::from_secs(1), "/effort odd\r")
-        .typed(MS, "/effort\r")
         .typed(MS, "four\r")
         .bytes(Duration::from_secs(1), b"\x04");
     let r = session(11, term, Arc::default(), &server, config());
     let high = "model: anthropic/claude-opus-5-6 \u{b7} high effort";
     assert!(r.has(high), "{:?}", r.lines());
-    assert!(r.has("effort: odd"));
+    assert!(
+        r.has("model: openai/gpt-4o \u{b7} odd effort"),
+        "{:?}",
+        r.lines()
+    );
     let asked = server.asked.lock().unwrap();
     let efforts: Vec<_> = asked.iter().map(|a| a.1.effort.as_deref()).collect();
     assert_eq!(efforts, [Some("high"), Some("high"), None, Some("odd")]);
@@ -592,7 +777,16 @@ fn a_found_line_is_laid_out_as_itself() {
 
 /// Run a session on pipes: the status and what was written.
 fn piped(term: ScriptTerm, server: &Arc<Server>, config: Config) -> (u8, String) {
-    let r = session(10, term, Arc::default(), server, config);
+    piped_saying(term, server, config, None)
+}
+
+fn piped_saying(
+    term: ScriptTerm,
+    server: &Arc<Server>,
+    config: Config,
+    first: Option<&str>,
+) -> (u8, String) {
+    let r = saying(10, term, Arc::default(), server, config, first);
     let bytes = r.seen.lock().unwrap().bytes.clone();
     (r.status, String::from_utf8(bytes).unwrap())
 }
@@ -614,12 +808,8 @@ fn piped_lines_get_plain_replies() {
 #[test]
 fn piped_first_message_only() {
     let term = ScriptTerm::piped().bytes(MS, b"never read\n");
-    let config = Config {
-        first_message: Some(" hi there ".into()),
-        ..config()
-    };
     assert_eq!(
-        piped(term, &Arc::default(), config),
+        piped_saying(term, &Arc::default(), config(), Some(" hi there ")),
         (0, "hi there\n".into())
     );
 }

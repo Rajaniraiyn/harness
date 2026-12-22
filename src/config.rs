@@ -38,7 +38,12 @@ pub(crate) enum Args {
     Run(Option<String>),
     /// Print this page.
     Print(&'static str),
+    /// Be the hub. (Not for people: this is how the program starts itself.)
+    Hub,
 }
+
+/// The argument that says so.
+pub(crate) const HUB: &str = "--hub";
 
 /// Read the arguments (without the program's name): the words of a prompt.
 /// After `--` everything is.
@@ -53,6 +58,7 @@ pub(crate) fn args(args: impl IntoIterator<Item = OsString>) -> Result<Args, Str
             "--" if options => options = false,
             "-h" | "--help" if options => return Ok(Args::Print(HELP)),
             "-V" | "--version" if options => return Ok(Args::Print(VERSION)),
+            HUB if options && words.is_empty() => return Ok(Args::Hub),
             w if options && w.len() > 1 && w.starts_with('-') => {
                 return Err(format!("unknown option {w} (see --help)"));
             }
@@ -62,12 +68,11 @@ pub(crate) fn args(args: impl IntoIterator<Item = OsString>) -> Result<Args, Str
     Ok(Args::Run((!words.is_empty()).then(|| words.join(" "))))
 }
 
-/// The session the environment asks for; `var` looks a variable up.
+/// Who answers, as the environment asks for; `var` looks a variable up.
 pub(crate) fn config(
     var: impl Fn(&str) -> Option<String>,
     system: String,
-    prompt: Option<String>,
-) -> Result<app::Config, &'static str> {
+) -> Result<hub::Config, &'static str> {
     let var = |name: &str| {
         let value = var(name)?;
         let value = value.trim();
@@ -102,11 +107,10 @@ pub(crate) fn config(
     if providers.is_empty() {
         return Err("no model to talk to: set ANTHROPIC_API_KEY or OPENAI_API_KEY (see --help)");
     }
-    Ok(app::Config {
+    Ok(hub::Config {
         providers,
         model: var("HARNESS_MODEL"),
         system,
-        first_message: prompt,
     })
 }
 
@@ -130,12 +134,12 @@ mod tests {
         assert!(run(&["--model", "x"]).is_err());
     }
 
-    fn with(vars: &[(&str, &str)]) -> Result<app::Config, &'static str> {
+    fn with(vars: &[(&str, &str)]) -> Result<hub::Config, &'static str> {
         let var = |name: &str| {
             let found = vars.iter().find(|(n, _)| *n == name);
             found.map(|(_, v)| (*v).to_owned())
         };
-        config(var, String::new(), None)
+        config(var, String::new())
     }
 
     #[test]
@@ -152,7 +156,7 @@ mod tests {
             ("HARNESS_MODEL", "openai/x"),
         ])
         .unwrap();
-        let shown = |c: &app::Config| -> Vec<(String, String, String, bool)> {
+        let shown = |c: &hub::Config| -> Vec<(String, String, String, bool)> {
             let of = |p: &Arc<Provider>| (p.name.clone(), p.base.clone(), p.key.clone(), p.bearer);
             c.providers.iter().map(of).collect()
         };

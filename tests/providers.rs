@@ -101,6 +101,9 @@ impl Server {
                 ["PATH", "LLVM_PROFILE_FILE"].map(|k| (k, std::env::var_os(k).unwrap_or_default())),
             )
             .env("XDG_STATE_HOME", &self.dir)
+            // A hub in the same process, unless a test is about the other.
+            .env("XDG_RUNTIME_DIR", "/dev/null")
+            .env("TMPDIR", "/dev/null")
             .current_dir(&self.dir);
         self.serve(&mut cmd);
         if format != CLAUDE {
@@ -477,4 +480,71 @@ fn a_session_at_the_terminal() {
             });
         }
     });
+}
+
+/// Terminals share one hub, a process of its own: what one leaves running
+/// goes on there, another resumes it, and the hub leaves when it is not
+/// needed any more.
+#[test]
+#[ignore = "needs emulate: mise run e2e"]
+fn terminals_share_a_hub() {
+    let tools = ["bash", "sh"].map(|shell| {
+        let run = r#"{"command":"echo at $PWD with $MARK; sleep 2; echo slept"}"#;
+        format!(
+            r#"{{"id":"{shell}","match":{{"tool":"{shell}","hasToolResult":false}},
+                "reply":[{{"type":"tool_call","name":"{shell}","arguments":{run}}}]}}"#
+        )
+    });
+    let end =
+        r#"{"id":"end","match":{"hasToolResult":true},"reply":[{"type":"text","text":"THE END"}]}"#;
+    let server = Server::start("hub", &format!("{},{end}", tools.join(",")));
+    // Short: a socket's path may have some hundred bytes.
+    let runtime = std::env::temp_dir().join(format!("harness-e2e-{}", std::process::id()));
+    std::fs::create_dir(&runtime).expect("a directory");
+    let terminal = |mark: &str, place: &Path| {
+        let mut cmd = server.command(CLAUDE);
+        cmd.env("XDG_RUNTIME_DIR", &runtime)
+            .env("TMPDIR", &runtime)
+            .env("MARK", mark)
+            .current_dir(place);
+        let mut t = Terminal::start(&mut cmd);
+        t.wait("message");
+        t
+    };
+
+    // The hub starts in the first one's place; it is not the second's.
+    let first = terminal("one", Path::new("/"));
+    first.type_in(b"\x04");
+    assert_eq!(first.end(), Some(0));
+    let mut second = terminal("two", &server.dir);
+    second.type_in(b"go\r");
+    second.wait("with two");
+    second.type_in(b"\x04");
+    second.wait("background");
+    second.type_in(b"\r");
+    second.wait("still running in the background");
+    assert_eq!(second.end(), Some(0));
+
+    let mut third = terminal("three", &server.dir);
+    third.type_in(b"/resume\r");
+    third.wait("running in the background");
+    third.type_in(b"\r");
+    let shown = third.wait("THE END");
+    let dir = server.dir.canonicalize().expect("its path");
+    assert!(shown.contains("slept"), "{shown}");
+    assert!(shown.contains(&*dir.to_string_lossy()), "{shown}");
+    third.wait(" out");
+    third.type_in(b"\x04");
+    assert_eq!(third.end(), Some(0));
+    assert_eq!(server.calls().len(), 2, "asked once, and with the result");
+
+    // Not at once, but soon.
+    let socket = runtime.join("harness/hub-1.sock");
+    assert!(socket.exists(), "one hub, still there");
+    let start = Instant::now();
+    while socket.exists() {
+        assert!(start.elapsed() < Duration::from_secs(20), "it stays");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    std::fs::remove_dir_all(&runtime).expect("nothing in use");
 }

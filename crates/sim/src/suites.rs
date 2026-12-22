@@ -19,7 +19,12 @@ use crate::rng::Rng;
 use crate::transport::{CLAUDE, End, ServerFaults, Shape, SimTransport};
 use crate::world::{Report, panic_message};
 
-fn report(seed: u64, sim: &Sim, failures: Vec<String>, transcript: Vec<String>) -> Report {
+pub(crate) fn report(
+    seed: u64,
+    sim: &Sim,
+    failures: Vec<String>,
+    transcript: Vec<String>,
+) -> Report {
     let trace = sim.trace();
     Report {
         seed,

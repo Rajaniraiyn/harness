@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use rt::sim::{Policy, Sim, TraceEvent};
 
+use crate::conn::SimConn;
 use crate::fs::SimFs;
 use crate::notify::Notify;
 use crate::oracle;
@@ -123,16 +124,16 @@ fn env(session: &Session) -> os::Env {
     }
 }
 
-fn config(session: &Session) -> app::Config {
-    app::Config {
+fn config(session: &Session) -> hub::Config {
+    hub::Config {
         providers: vec![Arc::new(provider(true)), Arc::new(provider(false))],
         model: Some(session.model.clone()),
         system: "Be a simulation.".into(),
-        ..app::Config::default()
     }
 }
 
 /// Run one session.
+#[expect(clippy::too_many_lines, reason = "one world, from end to end")]
 pub fn run_session(session: &Session, record: bool) -> Report {
     let seed = session.seed;
     let parts = build(session);
@@ -162,14 +163,29 @@ pub fn run_session(session: &Session, record: bool) -> Report {
     };
     let script = session.script.clone();
     let (pace, faults) = (session.pace, session.typist);
+    let config = config(session);
+    let tools = log.clone();
+    let prepare = move |_: &proto::Open| {
+        Ok(hub::Setup {
+            config: config.clone(),
+            tools: vec![Box::new(SimTool { log: tools.clone() })],
+        })
+    };
+    let hub = hub::Hub::new(client, false, Box::new(prepare));
+    let (ours, theirs) = proto::pipe();
+    let conn = |pipe, name: &str| Box::new(SimConn::new(pipe, Rng::derive(seed, name)));
+    let theirs = conn(theirs, "hub");
     let caps = app::Caps {
         term: Box::new(term),
         fs: Arc::new(fs),
         env: env(session),
-        net: client,
-        tools: vec![Box::new(SimTool { log: log.clone() })],
+        hub: conn(ours, "front"),
+        open: proto::Open {
+            version: proto::VERSION,
+            cwd: session.cwd.to_owned(),
+            env: Vec::new(),
+        },
     };
-    let config = config(session);
     let result = panic::catch_unwind(AssertUnwindSafe(|| {
         sim.block_on(async {
             let typist = rt::spawn(typist::run(
@@ -179,7 +195,8 @@ pub fn run_session(session: &Session, record: bool) -> Report {
                 pace,
                 faults,
             ));
-            let res = app::run(caps, config).await;
+            hub.attach(theirs);
+            let res = app::run(caps, None).await;
             exited.store(true, Ordering::Release);
             notify.bump();
             // Let servers observe the cancels of a closing client.

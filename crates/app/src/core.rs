@@ -1,0 +1,198 @@
+//! The hub, as a front end sees it: requests go out, and what it said last
+//! is kept to look at.
+
+use std::future::poll_fn;
+use std::io;
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use proto::{Ask, Event, Link, Model, Offer, Open, Tell};
+
+/// How long the hub may take to end a session.
+const GOODBYE: Duration = Duration::from_secs(2);
+
+/// Where the turn is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Turn {
+    Idle,
+    Running,
+    /// Until the hub says that it is over; nothing of it counts any more.
+    Stopping,
+}
+
+#[derive(Debug)]
+pub(crate) struct Core {
+    link: Link,
+    /// Our number among those who watch the session.
+    me: u64,
+    /// The session can go on without us.
+    pub(crate) background: bool,
+    /// Sessions of this place nobody watches.
+    pub(crate) left: u64,
+    pub(crate) model: Model,
+    pub(crate) offers: Vec<Offer>,
+    discovering: bool,
+    turn: Turn,
+    warm: bool,
+}
+
+/// The model and its effort, or that there is none.
+pub(crate) fn title(model: &Model) -> String {
+    let Some(name) = &model.name else {
+        return "no model (choose one with /model)".to_owned();
+    };
+    let effort = model.effort.as_ref();
+    let effort = effort.map_or_else(String::new, |e| format!(" \u{b7} {e} effort"));
+    format!("{name}{effort}")
+}
+
+impl Core {
+    /// Open a session.
+    pub(crate) async fn open(conn: Box<dyn os::Conn>, open: Open) -> io::Result<Self> {
+        let mut link = Link::new(conn);
+        link.send(&Ask::Open { open });
+        let mut core = Self {
+            link,
+            me: 0,
+            background: false,
+            left: 0,
+            model: Model::default(),
+            offers: Vec::new(),
+            discovering: false,
+            turn: Turn::Idle,
+            warm: false,
+        };
+        loop {
+            match poll_fn(|cx| core.poll(cx)).await? {
+                Tell::Answer { error: Some(why) } => return Err(io::Error::other(why)),
+                tell => {
+                    let last = matches!(tell, Tell::Model { .. });
+                    core.heard(tell);
+                    if last {
+                        return Ok(core);
+                    }
+                }
+            }
+        }
+    }
+
+    /// What the hub says next; [`heard`](Self::heard) takes it in. Also
+    /// sends what was asked.
+    pub(crate) fn poll(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<Tell>> {
+        let lost = || io::Error::other("the background process is gone, and the session with it");
+        // Should this fail, reading says more.
+        let _ = self.link.poll_flush(cx);
+        match std::task::ready!(self.link.poll_next(cx)) {
+            Ok(Some(tell)) => Poll::Ready(Ok(tell)),
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => Poll::Ready(Err(e)),
+            Ok(None) | Err(_) => Poll::Ready(Err(lost())),
+        }
+    }
+
+    /// Take in what the hub said; what is left of it to show.
+    pub(crate) fn heard(&mut self, tell: Tell) -> Option<Tell> {
+        match &tell {
+            Tell::Opened {
+                viewer,
+                background,
+                left,
+                ..
+            } => {
+                self.me = *viewer;
+                self.background = *background;
+                self.left = *left;
+                self.turn = Turn::Idle;
+                self.offers.clear();
+                self.discovering = false;
+            }
+            Tell::Model { model } => self.model.clone_from(model),
+            Tell::Offers { models, .. } => {
+                self.offers.clone_from(models);
+                self.discovering = false;
+            }
+            Tell::Event { event } => {
+                let over = matches!(event, Event::Done { .. } | Event::Cancelled { .. });
+                match (self.turn, event) {
+                    // It may have come to its end by itself just now.
+                    (Turn::Stopping, Event::Done { usage, .. }) => {
+                        let event = Event::Cancelled { usage: *usage };
+                        self.turn = Turn::Idle;
+                        return Some(Tell::Event { event });
+                    }
+                    (Turn::Stopping, _) if !over => return None,
+                    (_, Event::Said { .. }) => self.turn = Turn::Running,
+                    (_, Event::Cleared) => self.turn = Turn::Idle,
+                    _ if over => self.turn = Turn::Idle,
+                    _ => {}
+                }
+            }
+            Tell::Answer { .. } | Tell::Sessions { .. } => {}
+        }
+        Some(tell)
+    }
+
+    pub(crate) fn ask(&mut self, ask: &Ask) {
+        self.link.send(ask);
+    }
+
+    /// Whether [`Event::Said`] by `by` is an echo of our own.
+    pub(crate) fn is_me(&self, by: u64) -> bool {
+        self.me == by
+    }
+
+    /// Whether a turn is under way.
+    pub(crate) fn is_busy(&self) -> bool {
+        self.turn != Turn::Idle
+    }
+
+    /// Whether a turn is under way that nobody stopped yet.
+    pub(crate) fn is_running(&self) -> bool {
+        self.turn == Turn::Running
+    }
+
+    /// Say `text`.
+    pub(crate) fn say(&mut self, text: &str) {
+        self.turn = Turn::Running;
+        self.ask(&Ask::Say {
+            text: text.to_owned(),
+        });
+    }
+
+    /// Stop the turn: [`Event::Cancelled`] comes when it is over.
+    pub(crate) fn cancel(&mut self) {
+        if self.is_running() {
+            self.turn = Turn::Stopping;
+            self.ask(&Ask::Cancel);
+        }
+    }
+
+    /// Ask what models there are, unless that is known.
+    pub(crate) fn discover(&mut self) {
+        if self.offers.is_empty() && !std::mem::replace(&mut self.discovering, true) {
+            self.ask(&Ask::Discover);
+        }
+    }
+
+    /// The user is up to something: the network stack loads while they type.
+    /// (Earlier, it would delay the first frame, and take memory from
+    /// sessions that never ask anything.)
+    pub(crate) fn warm_up(&mut self) {
+        if !std::mem::replace(&mut self.warm, true) {
+            self.ask(&Ask::Warm);
+        }
+    }
+
+    /// Leave the session to itself, or end it (and wait until it is).
+    pub(crate) async fn leave(mut self, stop: bool) {
+        if stop {
+            self.ask(&Ask::Quit);
+        }
+        let link = &mut self.link;
+        let gone = async {
+            if poll_fn(|cx| link.poll_flush(cx)).await.is_ok() && stop {
+                while let Ok(Some(_)) = poll_fn(|cx| link.poll_next::<Tell>(cx)).await {}
+            }
+        };
+        let _ = rt::timeout(GOODBYE, gone).await;
+    }
+}

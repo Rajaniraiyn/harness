@@ -11,9 +11,8 @@
 use std::collections::VecDeque;
 use std::time::Duration;
 
-use agent::{Event, Outcome};
-use llm::Usage;
 use paint::{Color, Span, Style};
+use proto::{Event, Usage};
 
 pub(crate) const DIM: Style = Style::PLAIN.dim();
 pub(crate) const ERROR: Style = Style::PLAIN.fg(Color::Ansi(1));
@@ -34,7 +33,7 @@ pub(crate) type Print<'a> = &'a mut dyn FnMut(&[Span<'_>]);
 /// A tool call being shown.
 #[derive(Clone, Debug, Default)]
 struct Shown {
-    nth: usize,
+    nth: u64,
     /// Until it is printed.
     title: Option<String>,
     /// Lines not printed yet; the calls before this one come first.
@@ -143,25 +142,20 @@ impl Transcript {
         }
     }
 
-    /// Show `event`; `title` says what a call to a tool is about.
-    pub(crate) fn event(
-        &mut self,
-        event: Event,
-        title: impl FnOnce(&str, &str) -> String,
-        print: Print<'_>,
-    ) {
+    /// Show `event`.
+    pub(crate) fn event(&mut self, event: Event, print: Print<'_>) {
         match event {
-            Event::Text(text) => self.prose(Kind::Text, &text, print),
-            Event::Thinking(text) => self.prose(Kind::Thinking, &text, print),
-            Event::Calling(name) => {
+            Event::Text { text } => self.prose(Kind::Text, &text, print),
+            Event::Thinking { text } => self.prose(Kind::Thinking, &text, print),
+            Event::Calling { name } => {
                 self.end_prose(print);
                 self.status = format!("writing a {name} call");
             }
-            Event::Started { nth, name, input } => {
+            Event::Started { nth, title } => {
                 self.end_prose(print);
                 self.calls.push_back(Shown {
                     nth,
-                    title: Some(title(&name, &input)),
+                    title: Some(title),
                     ..Shown::default()
                 });
                 self.show_calls(print);
@@ -179,17 +173,20 @@ impl Transcript {
                 self.show_calls(print);
             }
             Event::Retrying { wait, error } => {
-                let line = format!("{error}; trying again in {}", seconds(wait));
+                let line = format!(
+                    "{error}; trying again in {}",
+                    seconds(Duration::from_millis(wait))
+                );
                 print(&[Span::new(&line, DIM)]);
                 self.status.clear();
             }
-            Event::Done(outcome) => {
+            Event::Done { error, .. } => {
                 self.end_prose(print);
-                if let Some((line, style)) = verdict(&outcome) {
-                    print(&[Span::new(&line, style)]);
+                if let Some(error) = error {
+                    print(&[Span::new(&error, ERROR)]);
                 }
             }
-            _ => {}
+            Event::Said { .. } | Event::Cancelled { .. } | Event::Cleared => {}
         }
     }
 
@@ -285,20 +282,6 @@ impl Transcript {
             self.status.clear();
         }
     }
-}
-
-/// How a turn ended, if that needs saying.
-pub(crate) fn verdict(outcome: &Outcome) -> Option<(String, Style)> {
-    let line = match outcome {
-        Outcome::Finished => return None,
-        Outcome::Length => "stopped: the reply reached its length limit".to_owned(),
-        Outcome::Refused(why) if why.is_empty() => "the model declined".to_owned(),
-        Outcome::Refused(why) => format!("the model declined: {why}"),
-        Outcome::Stopped(why) => format!("stopped: {why}"),
-        Outcome::Failed(error) => format!("error: {error}"),
-        _ => "stopped".to_owned(),
-    };
-    Some((line, ERROR))
 }
 
 /// `1.5k in (1.2k cached), 300 out`.

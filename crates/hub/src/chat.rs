@@ -1,12 +1,13 @@
-//! The conversation as both front ends use it: an [`agent::Agent`] on the
-//! real network, and the choice of model and effort.
+//! A conversation: an [`agent::Agent`] on the real network, and the choice
+//! of model and effort.
 
 use std::fmt;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
-use agent::{Agent, Event, Tool, Turn};
-use llm::{Message, Part, Provider, Usage};
+use agent::{Agent, Outcome, Tool, Turn};
+use llm::{Message, Part, Provider};
+use proto::{Event, Usage};
 
 use crate::host::World;
 use crate::models::Models;
@@ -21,9 +22,6 @@ pub struct Config {
     pub model: Option<String>,
     /// Instructions ahead of the conversation.
     pub system: String,
-    /// A first message, sent before reading any input. Non-interactive:
-    /// only it is answered, then the session ends.
-    pub first_message: Option<String>,
 }
 
 /// The conversation and everything it runs on.
@@ -73,17 +71,25 @@ impl Chat {
         chat
     }
 
-    /// `provider/model` and its effort if one is set, or what to do about
-    /// there being no model.
-    pub(crate) fn model(&self) -> String {
-        match self.agent.as_ref().map(Agent::model) {
-            Some(m) => {
-                let effort = m.effort.as_ref();
-                let effort = effort.map_or_else(String::new, |e| format!(" \u{b7} {e} effort"));
-                format!("{}/{}{effort}", m.provider.name, m.id)
-            }
-            None if self.models.providers().is_empty() => "no provider".to_owned(),
-            None => "no model (choose one with /model)".to_owned(),
+    /// Who answers, and how.
+    pub(crate) fn model(&self) -> proto::Model {
+        let Some(m) = self.agent.as_ref().map(Agent::model) else {
+            return proto::Model::default();
+        };
+        let efforts = m.provider.protocol.efforts(&m.id);
+        proto::Model {
+            name: Some(format!("{}/{}", m.provider.name, m.id)),
+            efforts: efforts.iter().map(|&e| e.to_owned()).collect(),
+            effort: m.effort.clone(),
+        }
+    }
+
+    /// What to do about there being no model.
+    pub(crate) fn no_model(&self) -> String {
+        if self.models.providers().is_empty() {
+            "no provider: set an API key first".to_owned()
+        } else {
+            "no model (choose one with /model)".to_owned()
         }
     }
 
@@ -111,31 +117,21 @@ impl Chat {
         true
     }
 
-    /// The efforts the model is known to take, least first, and the one set.
-    pub(crate) fn efforts(&self) -> (&'static [&'static str], Option<&str>) {
-        self.agent.as_ref().map_or((&[], None), |a| {
-            let m = a.model();
-            (m.provider.protocol.efforts(&m.id), m.effort.as_deref())
-        })
-    }
-
     /// Let the model think this hard from the next request on (`None`: as
     /// it likes). `false`: there is no model yet.
-    pub(crate) fn set_effort(&mut self, effort: Option<&str>) -> bool {
+    pub(crate) fn set_effort(&mut self, effort: Option<String>) -> bool {
         let Some(agent) = &mut self.agent else {
             return false;
         };
         let model = agent.model().clone();
-        agent.set_model(agent::Model {
-            effort: effort.map(str::to_owned),
-            ..model
-        });
+        agent.set_model(agent::Model { effort, ..model });
         true
     }
 
-    /// Ask what models there are, unless that is known.
-    pub(crate) fn discover(&mut self) {
-        self.models.discover(&self.world.client);
+    /// Ask what models there are, unless that is known. Whether an answer is
+    /// on its way.
+    pub(crate) fn discover(&mut self) -> bool {
+        self.models.discover(&self.world.client)
     }
 
     /// Forget the conversation (and stop the turn).
@@ -176,11 +172,45 @@ impl Chat {
         let (Some(turn), Some(agent)) = (&mut self.turn, &mut self.agent) else {
             return Poll::Pending;
         };
-        let event = turn.poll_next(agent, &mut self.world, cx);
-        if matches!(event, Poll::Ready(Event::Done(_))) {
+        let event = std::task::ready!(turn.poll_next(agent, &mut self.world, cx));
+        if matches!(event, agent::Event::Done(_)) {
             self.turn = None;
         }
-        event
+        Poll::Ready(self.told(event))
+    }
+
+    /// `event` as front ends hear of it.
+    fn told(&self, event: agent::Event) -> Event {
+        use agent::Event as E;
+        match event {
+            E::Text(text) => Event::Text { text },
+            E::Thinking(text) => Event::Thinking { text },
+            E::Calling(name) => Event::Calling { name },
+            E::Started { nth, name, input } => Event::Started {
+                nth: nth as u64,
+                title: self.title(&name, &input),
+            },
+            E::Output { nth, text } => Event::Output {
+                nth: nth as u64,
+                text,
+            },
+            E::Finished { nth, error } => Event::Finished {
+                nth: nth as u64,
+                error,
+            },
+            E::Retrying { wait, error } => Event::Retrying {
+                wait: wait.as_millis() as u64,
+                error: error.to_string(),
+            },
+            E::Done(outcome) => Event::Done {
+                error: verdict(&outcome),
+                usage: self.usage(),
+            },
+            // (No others today.)
+            _ => Event::Text {
+                text: String::new(),
+            },
+        }
     }
 
     /// Stop the turn; what was said stays said.
@@ -191,7 +221,7 @@ impl Chat {
     }
 
     /// What a call to tool `name` is about, for the user.
-    pub(crate) fn title(&self, name: &str, input: &str) -> String {
+    fn title(&self, name: &str, input: &str) -> String {
         let tool = self.world.tool(name);
         tool.map_or_else(String::new, |t| t.title(input))
     }
@@ -204,8 +234,9 @@ impl Chat {
         for m in log.get(self.begin..).unwrap_or_default() {
             if let Message::Assistant(reply) = m {
                 total = Usage {
+                    input: reply.usage.input,
+                    cached: reply.usage.cached,
                     output: total.output + reply.usage.output,
-                    ..reply.usage
                 };
             }
         }
@@ -223,4 +254,17 @@ impl Chat {
             );
         }
     }
+}
+
+/// Why a turn did not end well.
+fn verdict(outcome: &Outcome) -> Option<String> {
+    Some(match outcome {
+        Outcome::Finished => return None,
+        Outcome::Length => "stopped: the reply reached its length limit".to_owned(),
+        Outcome::Refused(why) if why.is_empty() => "the model declined".to_owned(),
+        Outcome::Refused(why) => format!("the model declined: {why}"),
+        Outcome::Stopped(why) => format!("stopped: {why}"),
+        Outcome::Failed(error) => format!("error: {error}"),
+        _ => "stopped".to_owned(),
+    })
 }

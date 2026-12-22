@@ -8,7 +8,7 @@ use crate::suites;
 use crate::world::{self, Report};
 
 /// Every scenario, in sweep order.
-pub const SCENARIOS: &[&str] = &["app", "search", "net", "paint"];
+pub const SCENARIOS: &[&str] = &["app", "search", "hub", "net", "paint"];
 
 /// Run scenario `name` for `seed`; `None` for an unknown name.
 pub fn run(name: &str, seed: u64) -> Option<Report> {
@@ -22,6 +22,7 @@ pub fn run_shrunk(name: &str, seed: u64, shrink: Shrink, record: bool) -> Option
     Some(match name {
         "app" => session(false),
         "search" => session(true),
+        "hub" if shrink == Shrink::default() => crate::hub::run(seed),
         "net" if shrink == Shrink::default() => suites::net(seed),
         "paint" if shrink == Shrink::default() => suites::paint(seed),
         _ => return None,

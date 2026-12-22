@@ -25,7 +25,9 @@
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+pub mod conn;
 pub mod fs;
+pub mod hub;
 pub mod keys;
 pub mod notify;
 pub mod oracle;

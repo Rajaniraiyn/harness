@@ -1,0 +1,25 @@
+[package]
+name = "hub"
+description = "The shared core: conversations, the network and the tools, for any number of front ends."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+agent = { workspace = true }
+bytes = { workspace = true }
+json = { workspace = true }
+llm = { workspace = true }
+net = { workspace = true }
+os = { workspace = true }
+proto = { workspace = true }
+rt = { workspace = true }
+
+[dev-dependencies]
+llm = { workspace = true, features = ["testing"] }
+rt = { workspace = true, features = ["sim"] }

@@ -46,13 +46,15 @@ pub(crate) fn derive(input: &DeriveInput) -> Tokens {
             }
         }
         Item::Tagged { tag, variants } => {
-            let arms = variants.iter().filter(|v| !v.other).map(|v| {
-                let (ident, name) = (v.ident, &v.name);
+            let known = || variants.iter().filter(|v| !v.other);
+            let names = known().map(|v| &v.name);
+            let arms = known().enumerate().map(|(i, v)| {
+                let ident = v.ident;
                 let read = match &v.shape {
                     Shape::Newtype => newtype(v),
                     Shape::Fields(fields) => object(&quote!(Self::#ident), fields),
                 };
-                quote! { #name => { #read } }
+                quote! { ::core::option::Option::Some(#i) => { #read } }
             });
             let rest = match variants.iter().find(|v| v.other) {
                 Some(v) if v.unit => {
@@ -67,8 +69,7 @@ pub(crate) fn derive(input: &DeriveInput) -> Tokens {
             };
             quote! {
                 let start = *r;
-                let tag = r.open_tagged(#tag)?;
-                match &*tag { #(#arms,)* _ => #rest }
+                match r.variant(#tag, &[#(#names),*])? { #(#arms,)* _ => #rest }
             }
         }
     };
@@ -94,13 +95,13 @@ fn newtype(v: &Variant<'_>) -> TokenStream {
 /// checked and passed over.
 fn object(target: &TokenStream, fields: &[Field<'_>]) -> TokenStream {
     let slots: Vec<_> = (0..fields.len()).map(|i| format_ident!("f{i}")).collect();
-    let arms = fields.iter().zip(&slots).map(|(f, slot)| {
-        let name = &f.name;
+    let names = fields.iter().map(|f| &f.name);
+    let arms = fields.iter().zip(&slots).enumerate().map(|(i, (f, slot))| {
         // `null` counts as left out where that is allowed.
         if f.default {
-            quote! { #name => #slot = ::json::Decode::decode(r)?, }
+            quote! { #i => #slot = ::json::Decode::decode(r)?, }
         } else {
-            quote! { #name => #slot = ::core::option::Option::Some(::json::Decode::decode(r)?), }
+            quote! { #i => #slot = ::core::option::Option::Some(::json::Decode::decode(r)?), }
         }
     });
     let kinds = fields.iter().map(|f| {
@@ -124,10 +125,10 @@ fn object(target: &TokenStream, fields: &[Field<'_>]) -> TokenStream {
     });
     quote! {
         #(let mut #slots: #kinds = ::core::option::Option::None;)*
-        while let ::core::option::Option::Some(key) = r.key()? {
-            match &*key {
+        while let ::core::option::Option::Some(at) = r.field(&[#(#names),*])? {
+            match at {
                 #(#arms)*
-                _ => { r.skip()?; }
+                _ => {}
             }
         }
         ::core::result::Result::Ok(#target { #(#build),* })

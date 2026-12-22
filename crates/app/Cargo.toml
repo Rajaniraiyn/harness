@@ -1,6 +1,6 @@
 [package]
 name = "app"
-description = "The REPL and agent session, written against capabilities (pure async)."
+description = "The terminal front end, written against capabilities (pure async)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,21 +11,21 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-agent = { workspace = true }
-bytes = { workspace = true }
 edit = { workspace = true }
 find = { workspace = true }
-llm = { workspace = true }
-net = { workspace = true }
 os = { workspace = true }
 paint = { workspace = true }
+proto = { workspace = true }
 rt = { workspace = true }
 vt = { workspace = true }
 
 [dev-dependencies]
+agent = { workspace = true }
 bolero = { workspace = true }
 find = { workspace = true, features = ["testing"] }
+hub = { workspace = true }
 json = { workspace = true }
 llm = { workspace = true, features = ["testing"] }
+net = { workspace = true }
 rt = { workspace = true, features = ["sim"] }
 screen = { workspace = true }

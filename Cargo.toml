@@ -99,6 +99,9 @@ qos = { path = "crates/qos" }
 net = { path = "crates/net", default-features = false }
 term = { path = "crates/term" }
 app = { path = "crates/app" }
+proto = { path = "crates/proto" }
+hub = { path = "crates/hub" }
+ipc = { path = "crates/ipc" }
 
 [package]
 name = "harness"
@@ -114,9 +117,13 @@ workspace = true
 [dependencies]
 agent = { workspace = true }
 app = { workspace = true }
+hub = { workspace = true }
+ipc = { workspace = true }
 json = { workspace = true }
 llm = { workspace = true }
 net = { workspace = true }
+os = { workspace = true }
+proto = { workspace = true }
 rt = { workspace = true }
 term = { workspace = true }
 

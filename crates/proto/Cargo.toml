@@ -1,0 +1,18 @@
+[package]
+name = "proto"
+description = "What front ends and the hub say to each other, and the framing (pure)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+json = { workspace = true }
+os = { workspace = true }
+
+[dev-dependencies]
+bolero = { workspace = true }

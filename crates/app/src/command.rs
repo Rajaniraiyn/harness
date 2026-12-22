@@ -1,11 +1,13 @@
-//! Slash commands: one table, how a line names one, the `/` menu, and what
-//! each does to the conversation. The front ends print, and do what
-//! [`Then`] leaves to them.
+//! Slash commands: one table, how a line names one, the `/` menu, what each
+//! asks of the hub and what it lets the user choose from. The front ends
+//! print, and do what [`Then`] leaves to them.
 
 use edit::Suggestion;
 use paint::{Span, Style};
+use proto::{Ask, Info};
 
-use crate::chat::Chat;
+use crate::core::{Core, title};
+use crate::picker::{Choice, Question};
 use crate::transcript::{DIM, Print};
 
 /// Which command.
@@ -15,6 +17,7 @@ pub(crate) enum Id {
     Clear,
     Model,
     Effort,
+    Resume,
     Exit,
 }
 
@@ -48,8 +51,14 @@ const COMMANDS: &[Spec] = &[
         "",
         "clear the screen and the conversation",
     ),
-    spec(Id::Model, "model", "[id]", "list the models, or switch"),
+    spec(Id::Model, "model", "[id]", "choose the model"),
     spec(Id::Effort, "effort", "[level]", "how hard the model thinks"),
+    spec(
+        Id::Resume,
+        "resume",
+        "[number]",
+        "go on with another session",
+    ),
     spec(Id::Exit, "exit", "", "leave (also /quit, Ctrl+D)"),
 ];
 
@@ -92,20 +101,40 @@ fn split(line: &str) -> Option<(&str, &str)> {
 /// What is left for the front end to do.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Then {
-    Nothing,
     /// Say what went wrong.
     Failed(String),
     /// Say what the keys do, where there are any.
     Keys,
-    /// Print the [`models`] once they are known.
-    Models,
-    /// Start with an empty screen.
+    /// Wait for the hub's answer.
+    Wait(Wait),
+    /// Let the user choose; or say what there is.
+    Pick(Id),
+    Exit(Exit),
+}
+
+/// What an answer will be about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Wait {
+    /// The model or its effort: say what it is then.
+    Model,
+    /// The conversation starts over: so does the screen.
     Clear,
-    Exit,
+    /// Another session.
+    Resume,
+}
+
+/// How to leave.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Exit {
+    /// Ask, if a reply is under way.
+    Ask,
+    Stop,
+    /// The session goes on without us.
+    Background,
 }
 
 /// Do what `command` says.
-pub(crate) fn run(command: &Command<'_>, chat: &mut Chat, print: Print<'_>) -> Then {
+pub(crate) fn run(command: &Command<'_>, core: &mut Core, print: Print<'_>) -> Then {
     let (id, arg) = match *command {
         Command::Known(id, arg) => (id, arg),
         Command::Unknown(word) => {
@@ -115,84 +144,197 @@ pub(crate) fn run(command: &Command<'_>, chat: &mut Chat, print: Print<'_>) -> T
     match (id, arg) {
         (Id::Help, _) => {
             for c in COMMANDS {
-                let name = format!("  {:<16}", format!("/{} {}", c.name, c.args));
+                let name = format!("  {:<18}", format!("/{} {}", c.name, c.args));
                 print(&[
                     Span::new(&name, Style::PLAIN.bold()),
                     Span::new(c.help, DIM),
                 ]);
             }
-            return Then::Keys;
+            Then::Keys
         }
         (Id::Clear, _) => {
-            chat.clear();
-            return Then::Clear;
+            core.ask(&Ask::Clear);
+            Then::Wait(Wait::Clear)
         }
         (Id::Model, None) => {
-            print(&[Span::new(&format!("model: {}", chat.model()), DIM)]);
-            if chat.models.offers().next().is_none() {
-                chat.discover();
-                return Then::Models;
-            }
-            models(chat, print);
+            core.discover();
+            Then::Pick(id)
+        }
+        (Id::Effort, None) => Then::Pick(id),
+        (Id::Resume, None) => {
+            core.ask(&Ask::Sessions);
+            Then::Pick(id)
         }
         (Id::Model, Some(name)) => {
-            if !chat.select(name) {
-                return Then::Failed("no provider: set an API key first".to_owned());
-            }
-            print(&[Span::new(&format!("model: {}", chat.model()), DIM)]);
-        }
-        (Id::Effort, None) => {
-            let (levels, set) = chat.efforts();
-            let or = match levels {
-                [] => String::new(),
-                _ => format!(" (of {DEFAULT}, {})", levels.join(", ")),
-            };
-            let line = format!("effort: {}{or}", set.unwrap_or(DEFAULT));
-            print(&[Span::new(&line, DIM)]);
+            core.ask(&Ask::Select {
+                name: name.to_owned(),
+            });
+            Then::Wait(Wait::Model)
         }
         // What a model takes is for its server to say: names tell only so
         // much.
         (Id::Effort, Some(level)) => {
-            if !chat.set_effort(Some(level).filter(|&l| l != DEFAULT)) {
-                return Then::Failed(chat.model());
-            }
-            print(&[Span::new(&format!("model: {}", chat.model()), DIM)]);
+            let level = Some(level).filter(|&l| l != DEFAULT);
+            core.ask(&Ask::Effort {
+                level: level.map(str::to_owned),
+            });
+            Then::Wait(Wait::Model)
         }
-        (Id::Exit, _) => return Then::Exit,
+        (Id::Resume, Some(number)) => match number.parse() {
+            Ok(session) => {
+                core.ask(&Ask::Attach { session });
+                Then::Wait(Wait::Resume)
+            }
+            Err(_) => Then::Failed(format!("no session {number}")),
+        },
+        (Id::Exit, how) => Then::Exit(match how {
+            Some("stop") => Exit::Stop,
+            Some("background") if core.background => Exit::Background,
+            _ => Exit::Ask,
+        }),
     }
-    Then::Nothing
 }
 
-/// Print the models on offer.
-pub(crate) fn models(chat: &Chat, print: Print<'_>) {
-    for (id, name) in chat.models.offers() {
-        let name = format!("  {name}");
-        let name = if name.len() > 2 { &*name } else { "" };
-        print(&[Span::plain("  "), Span::plain(&id), Span::new(name, DIM)]);
+/// Say what `id` is set to, where nobody can choose.
+pub(crate) fn state(id: Id, core: &Core, print: Print<'_>) {
+    match id {
+        Id::Model => {
+            print(&[Span::new(&format!("model: {}", title(&core.model)), DIM)]);
+            for offer in &core.offers {
+                let name = match &*offer.name {
+                    "" => String::new(),
+                    name => format!("  {name}"),
+                };
+                print(&[
+                    Span::plain("  "),
+                    Span::plain(&offer.id),
+                    Span::new(&name, DIM),
+                ]);
+            }
+        }
+        Id::Effort => {
+            let levels = &core.model.efforts;
+            let or = match &levels[..] {
+                [] => String::new(),
+                _ => format!(" (of {DEFAULT}, {})", levels.join(", ")),
+            };
+            let set = core.model.effort.as_deref().unwrap_or(DEFAULT);
+            print(&[Span::new(&format!("effort: {set}{or}"), DIM)]);
+        }
+        _ => {}
+    }
+}
+
+/// What to ask to complete command `id`.
+pub(crate) fn question(id: Id, core: &mut Core, sessions: Option<&[Info]>) -> Question {
+    let mut question = Question {
+        id,
+        prompt: "",
+        hint: "",
+        choices: Vec::new(),
+        now: 0,
+        free: None,
+    };
+    let command = match id {
+        Id::Model => {
+            question.prompt = "model: ";
+            question.hint = if core.offers.is_empty() {
+                "asking which there are\u{2026} (or type one)"
+            } else {
+                "type to search"
+            };
+            question.free = Some("/model");
+            "model"
+        }
+        Id::Effort => {
+            question.prompt = "effort: ";
+            question.hint = "how hard the model thinks";
+            question.free = Some("/effort");
+            "effort"
+        }
+        Id::Resume => {
+            question.prompt = "session: ";
+            question.hint = match sessions {
+                None => "looking\u{2026}",
+                Some([]) => "there is no other",
+                Some(_) => "type to search",
+            };
+            question.choices = sessions.unwrap_or_default().iter().map(session).collect();
+            return question;
+        }
+        _ => {
+            question.prompt = "a reply is under way: ";
+            let choice = |label: &str, run: &str| Choice {
+                label: label.to_owned(),
+                detail: String::new(),
+                run: format!("/exit {run}"),
+            };
+            question.choices = vec![
+                Choice {
+                    detail: "/resume gets back to it".to_owned(),
+                    ..choice("keep it running in the background", "background")
+                },
+                choice("stop it and quit", "stop"),
+            ];
+            return question;
+        }
+    };
+    let now = match id {
+        Id::Model => core.model.name.clone(),
+        _ => Some(core.model.effort.as_deref().unwrap_or(DEFAULT).to_owned()),
+    };
+    question.choices = values(id, core)
+        .into_iter()
+        .map(|(label, detail)| Choice {
+            run: format!("/{command} {label}"),
+            label,
+            detail,
+        })
+        .collect();
+    let now = question
+        .choices
+        .iter()
+        .position(|c| Some(&c.label) == now.as_ref());
+    question.now = now.unwrap_or(0);
+    question
+}
+
+fn session(s: &Info) -> Choice {
+    let state = match (s.busy, s.viewers) {
+        (true, 0) => "running in the background",
+        (true, _) => "running",
+        (false, 0) => "done",
+        (false, _) => "open elsewhere",
+    };
+    Choice {
+        label: match &*s.title {
+            "" => "(nothing said yet)".to_owned(),
+            title => title.to_owned(),
+        },
+        // (Where it is too long, its start goes.)
+        detail: format!("{} \u{b7} {state}", s.cwd),
+        run: format!("/resume {}", s.session),
     }
 }
 
 /// What can follow a command, and what to say about each.
-pub(crate) fn values(id: Id, chat: &mut Chat) -> Vec<(String, String)> {
+pub(crate) fn values(id: Id, core: &mut Core) -> Vec<(String, String)> {
     match id {
         Id::Model => {
-            chat.discover();
-            let offers = chat.models.offers();
-            offers.map(|(id, name)| (id, name.to_owned())).collect()
+            core.discover();
+            let offers = core.offers.iter();
+            offers.map(|o| (o.id.clone(), o.name.clone())).collect()
         }
         Id::Effort => {
-            let (levels, set) = chat.efforts();
-            let own = (!levels.is_empty()).then_some(&DEFAULT);
-            let all = own.into_iter().chain(levels);
-            all.map(|&level| {
-                let about = if level == set.unwrap_or(DEFAULT) {
-                    "now"
-                } else {
-                    ""
-                };
-                (level.to_owned(), about.to_owned())
-            })
-            .collect()
+            let model = &core.model;
+            let own = (!model.efforts.is_empty()).then_some(DEFAULT);
+            let all = own
+                .into_iter()
+                .chain(model.efforts.iter().map(String::as_str));
+            let now = model.effort.as_deref().unwrap_or(DEFAULT);
+            let about = |level| if level == now { "now" } else { "" };
+            all.map(|level| (level.to_owned(), about(level).to_owned()))
+                .collect()
         }
         _ => Vec::new(),
     }
@@ -302,6 +444,7 @@ mod tests {
                     "/clear".into(),
                     "/model".into(),
                     "/effort".into(),
+                    "/resume".into(),
                     "/exit".into()
                 ]
             ))

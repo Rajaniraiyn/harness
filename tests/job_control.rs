@@ -38,7 +38,10 @@ fn run(script: &str) -> Terminal {
         // Nobody answers there, and nobody is asked. No history file.
         .env("ANTHROPIC_API_KEY", "none")
         .env("ANTHROPIC_BASE_URL", "http://127.0.0.1:9")
-        .env("XDG_STATE_HOME", "/dev/null");
+        .env("XDG_STATE_HOME", "/dev/null")
+        // Nor does it share the user's hub.
+        .env("XDG_RUNTIME_DIR", "/dev/null")
+        .env("TMPDIR", "/dev/null");
     Terminal::start(&mut cmd)
 }
 

@@ -36,14 +36,15 @@ version = "0.1.0"
 dependencies = [
  "agent",
  "bolero",
- "bytes",
  "edit",
  "find",
+ "hub",
  "json",
  "llm",
  "net",
  "os",
  "paint",
+ "proto",
  "rt",
  "screen",
  "vt",
@@ -263,10 +264,14 @@ dependencies = [
  "agent",
  "app",
  "bolero",
+ "hub",
+ "ipc",
  "json",
  "libc",
  "llm",
  "net",
+ "os",
+ "proto",
  "rt",
  "rustix",
  "term",
@@ -289,6 +294,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "hub"
+version = "0.1.0"
+dependencies = [
+ "agent",
+ "bytes",
+ "json",
+ "llm",
+ "net",
+ "os",
+ "proto",
+ "rt",
+]
+
+[[package]]
 name = "indexmap"
 version = "2.11.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -297,6 +316,15 @@ dependencies = [
  "equivalent",
  "hashbrown",
  "serde",
+]
+
+[[package]]
+name = "ipc"
+version = "0.1.0"
+dependencies = [
+ "os",
+ "rt",
+ "rustix",
 ]
 
 [[package]]
@@ -515,6 +543,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "proto"
+version = "0.1.0"
+dependencies = [
+ "bolero",
+ "json",
+ "os",
+]
+
+[[package]]
 name = "qos"
 version = "0.1.0"
 dependencies = [
@@ -684,12 +721,14 @@ dependencies = [
  "app",
  "edit",
  "find",
+ "hub",
  "json",
  "lexopt",
  "llm",
  "net",
  "os",
  "paint",
+ "proto",
  "rt",
  "screen",
  "vt",

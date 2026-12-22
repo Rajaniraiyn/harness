@@ -506,7 +506,17 @@ impl Gen {
 
     fn command_model(&mut self) {
         if self.rng.chance(1, 4) {
-            return self.command("/model");
+            // It asks which: leave that, now or after a look around.
+            self.command("/model");
+            if self.script.len().is_multiple_of(2) {
+                self.script.push(Act::Type("no such".into()));
+            }
+            self.script.push(Act::Key(plain(KeyCode::Esc)));
+            self.script.push(Act::Wait(
+                Wait::Quiet(Duration::from_millis(40)),
+                Duration::from_secs(2),
+            ));
+            return;
         }
         let model = model(&mut self.rng);
         // The name alone says enough: only one provider has such models.

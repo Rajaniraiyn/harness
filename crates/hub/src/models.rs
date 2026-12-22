@@ -85,14 +85,18 @@ impl Models {
         format!("{}/{}", self.providers[offer.provider].name, offer.model.id)
     }
 
-    /// Every model on offer, as `provider/id`, and what people call it.
-    pub(crate) fn offers(&self) -> impl Iterator<Item = (String, &str)> {
-        self.offers.iter().map(|o| (self.full(o), &*o.model.name))
+    /// Every model on offer.
+    pub(crate) fn offers(&self) -> Vec<proto::Offer> {
+        let offer = |o: &Offer| proto::Offer {
+            id: self.full(o),
+            name: o.model.name.clone(),
+        };
+        self.offers.iter().map(offer).collect()
     }
 
     /// Ask every provider for its models, at once, unless that is known or
-    /// under way.
-    pub(crate) fn discover(&mut self, client: &net::Client) {
+    /// under way. Whether an answer is on its way.
+    pub(crate) fn discover(&mut self, client: &net::Client) -> bool {
         if self.offers.is_empty() && self.listing.is_none() {
             let lists = self.providers.iter().cloned().enumerate();
             let lists: Vec<_> = lists
@@ -108,6 +112,7 @@ impl Models {
                 found
             }));
         }
+        self.listing.is_some()
     }
 
     /// The models are known; or, with what went wrong, some are not.
