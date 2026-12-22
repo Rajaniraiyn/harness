@@ -16,23 +16,26 @@ pub(crate) struct Attr {
 }
 
 impl Attr {
-    pub(crate) fn read(attrs: &[Attribute]) -> Result<Self> {
+    /// Read them; only the `known` ones mean something where they are.
+    fn read(attrs: &[Attribute], known: [&str; 2]) -> Result<Self> {
         let mut out = Self::default();
         for a in attrs.iter().filter(|a| a.path().is_ident("json")) {
             a.parse_nested_meta(|m| {
                 let text = |m: &syn::meta::ParseNestedMeta<'_>| -> Result<String> {
                     Ok(m.value()?.parse::<LitStr>()?.value())
                 };
+                if !known.iter().any(|k| m.path.is_ident(k)) {
+                    let [a, b] = known;
+                    return Err(m.error(format!("expected `{a}` or `{b}` here")));
+                }
                 if m.path.is_ident("name") {
                     out.name = Some(text(&m)?);
                 } else if m.path.is_ident("tag") {
                     out.tag = Some(text(&m)?);
                 } else if m.path.is_ident("default") {
                     out.default = true;
-                } else if m.path.is_ident("other") {
-                    out.other = true;
                 } else {
-                    return Err(m.error("expected `name`, `tag`, `default` or `other`"));
+                    out.other = true;
                 }
                 Ok(())
             })?;
@@ -90,7 +93,7 @@ pub(crate) enum Item<'a> {
 }
 
 pub(crate) fn item(input: &DeriveInput) -> Result<Item<'_>> {
-    let attr = Attr::read(&input.attrs)?;
+    let attr = Attr::read(&input.attrs, ["name", "tag"])?;
     match &input.data {
         Data::Struct(s) => {
             let tag = match (attr.tag, attr.name) {
@@ -113,7 +116,7 @@ pub(crate) fn item(input: &DeriveInput) -> Result<Item<'_>> {
                 .variants
                 .iter()
                 .map(|v| {
-                    let a = Attr::read(&v.attrs)?;
+                    let a = Attr::read(&v.attrs, ["name", "other"])?;
                     Ok(Variant {
                         ident: &v.ident,
                         name: a.name.unwrap_or_else(|| snake(&v.ident.to_string())),
@@ -149,7 +152,7 @@ fn shape(fields: &Fields) -> Result<Shape<'_>> {
                 .iter()
                 .filter_map(|f| Some((f, f.ident.as_ref()?)))
                 .map(|(f, ident)| {
-                    let a = Attr::read(&f.attrs)?;
+                    let a = Attr::read(&f.attrs, ["name", "default"])?;
                     let plain = ident.to_string();
                     Ok(Field {
                         ident,
