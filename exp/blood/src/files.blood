@@ -335,7 +335,7 @@ pub struct Mentions {
 pub fn Mentions.new(cwd: str) -> Mentions { Mentions { cwd: cwd.clone() } }
 
 /// For the mention the cursor is in, if it is in one.
-pub fn Mentions.suggest(mut m: Mentions, before: str) -> Option<(u64, Vec<harness.edit.Suggestion>)> needs { std.sys.Fs } {
+pub fn Mentions.suggest(mut m: Mentions, before: str) -> Option<(u64, Vec<harness.edit.Suggestion>)> needs { harness.disk.Disk } {
     let .Some((at, query, quoted)) = mention(before) else {
         m.checked = .None
         return .None
@@ -356,19 +356,18 @@ pub fn Mentions.taken(mut m: Mentions, insert: str) {
     m.taken.push(path[1..].clone())
 }
 
-priv fn text_of(path: str) -> str needs { std.sys.Fs } {
-    let text: Option<str> = try std.sys.Fs.read_text(path)
-    move text ?? ""
+priv fn text_of(path: str) -> str needs { harness.disk.Disk } {
+    if harness.disk.Disk.read(path, 1 << 20) is .Some(b) { std.text.from_utf8_lossy(b) } else { "" }
 }
 priv fn from(dir: str, path: str) -> str { if path.starts_with("/") { path.clone() } else { "$dir/$path" } }
 
 /// Goes up to the folder that has a `.git`.
-priv fn Mentions.discover(mut m: Mentions) needs { std.sys.Fs } {
+priv fn Mentions.discover(mut m: Mentions) needs { harness.disk.Disk } {
     m.looked = true
     let root = m.cwd.clone()
     loop {
         let git = "$root/.git"
-        if (try std.sys.Fs.stat(git)) is .Ok(st) {
+        if harness.disk.Disk.stat(git) is .Some(st) {
             if !(st.kind is .Dir) {
                 // A work tree of its own, or a submodule: the file has where it is.
                 let text = text_of(git)
@@ -376,8 +375,9 @@ priv fn Mentions.discover(mut m: Mentions) needs { std.sys.Fs } {
                 git = from(root, text[7..].trim())
             }
             let shared = text_of("$git/commondir").trim()
-            let config = text_of("${if shared.is_empty() { git } else { from(git, shared) }}/config").lower().replace(" ", "").replace("\t", "")
-            if config.contains("objectformat=sha256") { m.id = 32 }
+            // (`objectformat = sha256`, as git writes it.)
+            let config = text_of("${if shared.is_empty() { git } else { from(git, shared) }}/config")
+            for line in config.split("\n") { if line.trim().starts_with("objectformat") && line.contains("sha256") { m.id = 32 } }
             m.index = "$git/index"
             if m.cwd.len() > root.len() { m.prefix = "${m.cwd[root.len() + 1..]}/" }
             return
@@ -389,14 +389,14 @@ priv fn Mentions.discover(mut m: Mentions) needs { std.sys.Fs } {
 
 /// Reads the index, unless it is the one that was read before. What was there stays when it is
 /// no good.
-priv fn Mentions.load(mut m: Mentions) needs { std.sys.Fs } {
+priv fn Mentions.load(mut m: Mentions) needs { harness.disk.Disk } {
     if !m.looked { m.discover() }
     if m.index.is_empty() { return }
-    let .Ok(st) = try std.sys.Fs.stat(m.index) else { return }
-    let stamp = (st.len, st.modified.ns)
+    let .Some(st) = harness.disk.Disk.stat(m.index) else { return }
+    let stamp = (st.len, st.time)
     if m.stamp == .Some(stamp) { return }
-    let .Ok(bytes) = try std.sys.Fs.read_regular_bounded(m.index, MAX_INDEX) else { return }
-    if (try read_index(bytes.view_of(), m.id, m.prefix)) is .Ok(paths) {
+    let .Some(bytes) = harness.disk.Disk.read(m.index, MAX_INDEX) else { return }
+    if (try read_index(bytes, m.id, m.prefix)) is .Ok(paths) {
         m.files = .Some(Files.new(move paths))
         m.stamp = .Some(stamp)
     }

@@ -20,8 +20,6 @@ const MAX_PAGE: u64 = 4 << 20
 const MAX_WARMED: u64 = 1 << 20
 /// Bytes a viewer may be behind before the turn waits for it, as it would for a terminal of its own.
 const BEHIND: u64 = 1 << 20
-/// The longest line a front end may send.
-const MAX_LINE: u64 = 64 << 20
 /// Bytes of the first message that name the session.
 const TITLE: u64 = 80
 /// The least a provider has in its cache of a conversation, in tokens;
@@ -54,8 +52,7 @@ pub struct Conn {
     pub out: std.bytes.Bytes = std.bytes.Bytes.new()
     /// Once that is sent, the connection closes.
     pub closing: bool = false
-    /// The start of a line.
-    priv typed: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv typed: harness.proto.Reader = harness.proto.Reader.new()
     /// The session it watches, 0: none yet; and its number there.
     session: u64 = 0
     viewer: u64 = 0
@@ -85,18 +82,17 @@ priv fn Io.at(io: Io, conn: u64) -> Option<u64> {
 
 priv fn Io.tell(mut io: Io, conn: u64, t: harness.proto.Tell) {
     if io.at(conn) is .Some(i) {
-        io.conns[i].out.push_str(std.json.encode(t))
-        io.conns[i].out.push_byte('\n')
+        harness.proto.put_tell(mut io.conns[i].out, t)
     }
 }
 
 /// To all who watch `session`.
 priv fn Io.tell_all(mut io: Io, session: u64, t: harness.proto.Tell) {
-    let line = ""
+    let line = std.bytes.Bytes.new()
     for i in 0..io.conns.len() {
         if io.conns[i].session != session || io.conns[i].closing { continue }
-        if line.is_empty() { line = "${std.json.encode(t)}\n" }
-        io.conns[i].out.push_str(line)
+        if line.is_empty() { harness.proto.put_tell(mut line, t) }
+        io.conns[i].out.push_bytes(line)
     }
 }
 
@@ -132,25 +128,17 @@ pub fn Hub.connect(mut h: Hub, now: u64) -> u64 {
 }
 
 /// It sent this, cut anywhere.
-pub fn Hub.receive(mut h: Hub, conn: u64, bytes: [u8], now: u64) needs { std.sys.Fs } {
+pub fn Hub.receive(mut h: Hub, conn: u64, bytes: [u8], now: u64) needs { harness.disk.Disk } {
     h.io.now = now
-    let from: u64 = 0
-    while from < bytes.len() {
-        let .Some(i) = h.io.at(conn) else { break }
-        let end = std.bytes.find_byte(bytes, from, bytes.len(), '\n')
-        h.io.conns[i].typed.push_bytes(bytes[from..end])
-        if end == bytes.len() {
-            if h.io.conns[i].typed.len() > MAX_LINE { h.io.conns[i].closing = true }
+    if h.io.at(conn) is .Some(i) { h.io.conns[i].typed.push(bytes) }
+    while h.io.at(conn) is .Some(i) {
+        if h.io.conns[i].typed.ask() is .Some(ask) {
+            h.asked(conn, ask)
+        } else {
+            // It does not make sense.
+            if h.io.conns[i].typed.bad { h.io.conns[i].closing = true }
             break
         }
-        let line = std.mem.take(mut h.io.conns[i].typed)
-        let read: Result<harness.proto.Ask, std.json.Bad> = try std.json.decode_bytes<harness.proto.Ask>(line)
-        match move read {
-            .Ok(ask) => h.asked(conn, ask),
-            // It does not make sense.
-            .Err(_) => h.io.conns[i].closing = true,
-        }
-        from = end + 1
     }
     h.settle()
 }
@@ -247,7 +235,7 @@ priv fn Hub.settle(mut h: Hub) {
 
 // ── what front ends ask ─────────────────────────────────────────────────────
 
-priv fn Hub.asked(mut h: Hub, conn: u64, ask: harness.proto.Ask) needs { std.sys.Fs } {
+priv fn Hub.asked(mut h: Hub, conn: u64, ask: harness.proto.Ask) needs { harness.disk.Disk } {
     let .Some(c) = h.io.at(conn) else { return }
     let at = h.find(h.io.conns[c].session)
     match ask {
@@ -288,10 +276,10 @@ priv fn Hub.find(h: Hub, session: u64) -> Option<u64> {
     .None
 }
 
-priv fn Hub.open(mut h: Hub, conn: u64, open: harness.proto.Open, config: harness.config.Config) needs { std.sys.Fs } {
+priv fn Hub.open(mut h: Hub, conn: u64, open: harness.proto.Open, config: harness.config.Config) needs { harness.disk.Disk } {
     h.next += 1
     let program = "sh"
-    for dir in ["/bin", "/usr/bin", "/usr/local/bin"] { if std.sys.Fs.exists("$dir/bash") ?? false { program = "bash" } }
+    for dir in ["/bin", "/usr/bin", "/usr/local/bin"] { if harness.disk.Disk.stat("$dir/bash") is .Some(_) { program = "bash" } }
     let provider = config.providers[0].clone()
     let prompt = harness.llm.Prompt { model: "", effort: "", tool: harness.tool.spec(program), system: harness.tool.system(h.system, open.cwd, harness.tool.guide(open.cwd)) }
     let s = Session {

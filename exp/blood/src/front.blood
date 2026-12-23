@@ -198,7 +198,7 @@ pub fn Front.start(mut f: Front, first: str) {
 // ── from the terminal ───────────────────────────────────────────────────────
 
 /// What was typed, in pieces cut anywhere.
-pub fn Front.bytes(mut f: Front, bytes: [u8], now: u64) needs { std.sys.Fs } {
+pub fn Front.bytes(mut f: Front, bytes: [u8], now: u64) needs { harness.disk.Disk } {
     f.typed.push_bytes(bytes)
     while f.quit is .None && !f.suspend {
         let .Do(a) = harness.keys.next(mut f.keys, mut f.typed, now) else { return }
@@ -225,7 +225,7 @@ pub fn Front.resumed(mut f: Front) {
 /// The terminal is gone, and nobody left to ask.
 pub fn Front.closed(mut f: Front) { f.quit = .Some(if f.core.can_go_on() { .Background } else { .Stop }) }
 
-priv fn Front.key(mut f: Front, a: harness.edit.Action) needs { std.sys.Fs } {
+priv fn Front.key(mut f: Front, a: harness.edit.Action) needs { harness.disk.Disk } {
     let plain = f.picker is .None && !f.editor.menu.is_open() && f.editor.search is .None
     if f.core.turn is .Running && f.picker is .None && (a is .Interrupt || (a is .Dismiss && plain)) {
         f.core.cancel()
@@ -512,9 +512,9 @@ pub fn Front.send(mut f: Front, mut to: std.bytes.Bytes) { harness.proto.send(st
 
 /// What it sent, cut anywhere. `false`: that made no sense.
 pub fn Front.receive(mut f: Front, bytes: [u8]) -> bool {
-    let .Some(tells) = f.heard.read(bytes) else { return false }
-    for t in move tells { f.told(move t) }
-    true
+    f.heard.push(bytes)
+    while f.heard.tell() is .Some(t) { f.told(t.clone()) }
+    !f.heard.bad
 }
 
 /// The hub is gone, or was left: what there is of the reply gets printed.
@@ -544,7 +544,7 @@ priv fn Front.echo(mut f: Front, text: str) {
 }
 
 /// Asks for suggestions if the text or the cursor is another than last time.
-priv fn Front.suggest(mut f: Front) needs { std.sys.Fs } {
+priv fn Front.suggest(mut f: Front) needs { harness.disk.Disk } {
     if !f.editor.wants() { return }
     let text = f.editor.buf.text.clone()
     let at = f.editor.buf.at
@@ -582,7 +582,7 @@ priv fn Front.notes(f: Front) -> Vec<(harness.paint.Span, harness.paint.Span)> {
 }
 
 /// Brings the screen up to date, if anything is different.
-pub fn Front.paint(mut f: Front) needs { std.sys.Fs } {
+pub fn Front.paint(mut f: Front) needs { harness.disk.Disk } {
     if f.picker is .None { f.suggest() }
     if !f.dirty { return }
     f.dirty = false

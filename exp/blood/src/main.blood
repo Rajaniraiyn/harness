@@ -12,14 +12,17 @@ const ENABLE: str = "\u{1b}[?2004h\u{1b}[>1u\u{1b}[?1004h"
 const RESTORE: str = "\u{1b}[?1004l\u{1b}[<u\u{1b}[?2026l\u{1b}[?25h\u{1b}[?2004l"
 
 pub fn main() -> u8 {
-    provide { std.Unsafe } { provide { harness.os.C, harness.net.Curl, std.os.Libc, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.ProcSys, std.sys.SystemStdio, std.sys.Tty.Live, std.sys.Unix.Live } {
-        match harness.config.args(std.os.args()) {
+    provide { std.Unsafe } { provide { harness.os.C, harness.net.Curl, std.os.Libc, std.sys.Clock.Live, std.sys.ProcSys, harness.disk.Disk.Live } {
+        let words = harness.os.ours("cmdline")
+        // (The first is the program's name.)
+        let _ = words.try_remove(0)
+        match harness.config.args(words) {
             .Print(text) => {
-                let _ = try std.sys.Stdio.write_out(text)
+                let _ = harness.os.say(1, text)
                 0
             }
             .Wrong(why) => {
-                std.sys.Stdio.eprintln("harness: $why")
+                let _ = harness.os.say(2, "harness: $why\n")
                 2
             }
             .Hub => serve(),
@@ -28,20 +31,18 @@ pub fn main() -> u8 {
     } }
 }
 
-priv fn environment() -> Vec<str> needs { std.sys.Env } { ["${v.0}=${v.1}" for v in std.sys.Env.vars()] }
-
 priv fn run(first: str) -> u8 needs { harness.os.All } {
-    let env = environment()
+    let env = harness.os.ours("environ")
     // Whatever is missing is better said before anything starts.
     let config: Result<harness.config.Config, harness.config.Missing> = try harness.config.read(env)
     if config is .Err(e) {
-        std.sys.Stdio.eprintln("harness: ${e.why}")
+        let _ = harness.os.say(2, "harness: ${e.why}\n")
         return 1
     }
     harness.os.keep_to_ourselves()
-    let cwd = std.sys.Fs.resolve(".") ?? "/"
+    let cwd = harness.os.cwd()
     let open = harness.proto.Open { cwd: cwd.clone(), env: env.clone() }
-    if std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1) { talk(first, env, cwd, open) } else { answer(first, open) }
+    if harness.os.C.isatty(0) == 1 && harness.os.C.isatty(1) == 1 { talk(first, env, cwd, open) } else { answer(first, open) }
 }
 
 /// The way to a hub: the user's, or one of our own.
@@ -112,12 +113,14 @@ priv fn Way.leave(mut w: Way, stop: bool) needs { harness.os.All } {
 
 // ── a terminal ──────────────────────────────────────────────────────────────
 
-priv fn size() -> harness.paint.Size needs { std.sys.Tty } {
-    for n in [1i32, 0] {
-        let tty = std.os.from_raw(n)
-        let got = try std.sys.Tty.winsize(tty)
-        let _ = std.os.into_raw(move tty)
-        if got is .Ok(s) && s.cols > 0 { return harness.paint.Size { cols: std.num.max(s.cols.to_u64(), 2), rows: std.num.max(s.rows.to_u64(), 1) } }
+priv fn size() -> harness.paint.Size needs { std.os.Libc } {
+    for fd in [1i32, 0] {
+        // `struct winsize`: rows, columns.
+        let w = std.os.SockValue { bytes: [0; 128] }
+        if (try std.os.Libc.ioctl(fd, std.os.TIOCGWINSZ, mut w)) is .Err(_) { continue }
+        let cells = w.load_u32_le(0)
+        let (rows, cols) = (cells & 0xffff, cells >> 16)
+        if cols > 0 { return harness.paint.Size { cols: std.num.max(cols.to_u64(), 2), rows: std.num.max(rows.to_u64(), 1) } }
     };
     harness.paint.Size {}
 }
@@ -145,12 +148,12 @@ priv fn talk(first: str, env: Vec<str>, cwd: str, open: harness.proto.Open) -> u
     let way = Way.new(harness.ipc.connect(env, harness.ipc.directory(env)) ?? -1, open, std.sys.Clock.now())
     let store = harness.config.state(env)
     let file = "$store/history"
-    let kept = std.sys.Fs.read(file) ?? []
+    let kept = harness.disk.Disk.read(file, 64 << 20) ?? std.bytes.Bytes.new()
     let caps = harness.paint.Caps.of(harness.config.var(env, "TERM"), harness.config.var(env, "NO_COLOR"))
     let f = harness.front.Front.new(caps, size(), cwd, harness.edit.History.read(kept))
 
     if !hold() {
-        std.sys.Stdio.eprintln("harness: the terminal does not do as told")
+        let _ = harness.os.say(2, "harness: the terminal does not do as told\n")
         return 1
     }
     let signals = harness.os.signals([harness.os.WINCH, harness.os.CHLD])
@@ -222,16 +225,18 @@ priv fn talk(first: str, env: Vec<str>, cwd: str, open: harness.proto.Open) -> u
     // (A terminal nobody reads must not keep us.)
     let _ = std.os.term_exit_write_bounded(1, out, 1000)
     let _ = std.os.term_exit_finish_for(1, 1)
-    if way.broken { std.sys.Stdio.eprintln("harness: the hub is gone") }
+    if way.broken { let _ = harness.os.say(2, "harness: the hub is gone\n") }
     way.leave(stop)
     status
 }
 
-/// (Best effort: a directory that cannot be written must not end the session.)
-priv fn keep(dir: str, file: str, text: str) needs { std.sys.Fs } {
+priv fn keep(dir: str, file: str, text: str) needs { harness.os.All } {
     if dir.is_empty() { return }
-    if !(std.sys.Fs.exists(dir) ?? false) { let _ = try std.sys.Fs.make_dir_all(dir) }
-    let _ = try std.sys.Fs.write_atomic(file, text)
+    if harness.disk.Disk.stat(dir) is .None {
+        for i in 1..dir.len() { if dir.byte(i) == '/' { harness.disk.make_dir(dir[..i], 0o777) } }
+        harness.disk.make_dir(dir, 0o700)
+    }
+    harness.disk.write(file, text)
 }
 
 // ── a pipe ──────────────────────────────────────────────────────────────────
@@ -253,7 +258,7 @@ priv fn answer(first: str, open: harness.proto.Open) -> u8 needs { harness.os.Al
             way.tells.clear()
         }
         if !p.out.is_empty() {
-            if (try std.sys.Stdio.write_out(p.out)) is .Err(_) { p.failed = true; p.over = true }
+            if !harness.os.say(1, p.out) { p.failed = true; p.over = true }
             p.out.clear()
         }
         if p.over || way.broken { break }
@@ -287,7 +292,7 @@ priv fn answer(first: str, open: harness.proto.Open) -> u8 needs { harness.os.Al
 priv fn serve() -> u8 needs { harness.os.All } {
     let listener = harness.ipc.inherit()
     if listener < 0 { return 1 }
-    let dir = harness.ipc.directory(environment())
+    let dir = harness.ipc.directory(harness.os.ours("environ"))
     let s = harness.server.Server.new(true, std.sys.Clock.now())
     s.listener = listener
     let signals = harness.os.signals([harness.os.CHLD, harness.os.TERM])

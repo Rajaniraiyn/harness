@@ -24,16 +24,16 @@ pub fn directory(env: Vec<str>) -> str {
 
 /// Makes `dir` if it has to, and sees that it is nobody else's: whoever could put a socket there
 /// would get the keys.
-priv fn prepare(dir: str) needs { std.sys.Fs } fails { No, std.sys.IoError } {
-    if (try std.sys.Fs.stat(dir)) is .Err(_) { std.sys.Fs.create_dir_mode(dir, 0o700)? }
-    let s = std.sys.Fs.stat(dir)?
+priv fn prepare(dir: str) needs { harness.os.C, harness.disk.Disk } fails { No } {
+    if harness.disk.Disk.stat(dir) is .None { harness.disk.make_dir(dir, 0o700) }
+    let .Some(s) = harness.disk.Disk.stat(dir) else { fail No { why: "$dir cannot be made" } }
     if !(s.kind is .Dir) { fail No { why: "$dir is no directory" } }
     // (If it is closed to others and we can use it, it is ours.)
-    if s.mode & 0o077 != 0 { fail No { why: "$dir is open to others" } }
+    if s.is_open { fail No { why: "$dir is open to others" } }
 }
 
 /// A connection to the hub.
-pub fn connect(env: Vec<str>, dir: str) -> i32 needs { harness.os.All } fails { No, std.sys.IoError, std.os.Errno } {
+pub fn connect(env: Vec<str>, dir: str) -> i32 needs { harness.os.All } fails { No, std.os.Errno } {
     if dir.is_empty() { fail No { why: "nowhere to put a socket" } }
     prepare(dir)?
     let path = "$dir/$NAME.sock"
@@ -49,7 +49,7 @@ pub fn connect(env: Vec<str>, dir: str) -> i32 needs { harness.os.All } fails { 
     }
     if fd < 0 {
         let _ = try std.os.Libc.unlink(path)
-        let listener = std.os.into_raw(std.sys.Unix.listen(path, 128)?)
+        let listener = std.os.into_raw(std.os.unix_listen(path, 128)?)
         defer harness.os.close(listener)
         let pid = harness.os.start(harness.os.Start { paths: ["/proc/self/exe"], args: ["harness", harness.config.HUB.clone()], env: env.clone(), cwd: "/", input: listener, ours: false })
         if pid < 0 { fail No { why: "no more processes" } }
@@ -60,8 +60,8 @@ pub fn connect(env: Vec<str>, dir: str) -> i32 needs { harness.os.All } fails { 
 }
 
 /// -1: nobody is there.
-priv fn dial(path: str) -> i32 needs { std.sys.Unix, std.os.Libc } {
-    let got: Result<std.os.Fd, std.sys.IoError> = try std.sys.Unix.connect(path)
+priv fn dial(path: str) -> i32 needs { std.os.Libc } {
+    let got: Result<std.os.Fd, std.os.Errno> = try std.os.unix_connect(path)
     match move got {
         .Ok(fd) => {
             let raw = std.os.into_raw(move fd)
@@ -83,9 +83,9 @@ pub fn inherit() -> i32 needs { harness.os.C, std.os.Libc } {
 }
 
 /// Somebody who wants in; -1: nobody.
-pub fn accept(listener: i32) -> i32 needs { std.sys.Unix, std.os.Libc } {
+pub fn accept(listener: i32) -> i32 needs { std.os.Libc } {
     let l = std.os.from_raw(listener)
-    let got: Result<std.os.Fd, std.sys.IoError> = try std.sys.Unix.accept(l)
+    let got: Result<std.os.Fd, std.os.Errno> = try std.os.unix_accept(l)
     let _ = std.os.into_raw(move l)
     match move got {
         .Ok(fd) => {
@@ -98,7 +98,7 @@ pub fn accept(listener: i32) -> i32 needs { std.sys.Unix, std.os.Libc } {
 }
 
 /// The hub wants to go: whoever came at the last moment, or -1; then nobody can come any more.
-pub fn retire(listener: i32, dir: str) -> i32 needs { std.sys.Unix, std.os.Libc } {
+pub fn retire(listener: i32, dir: str) -> i32 needs { std.os.Libc } {
     let lock = std.os.Libc.open("$dir/$NAME.lock", OPEN, 0o600) ?? -1
     defer harness.os.close(lock)
     if lock >= 0 { let _ = try std.os.Libc.flock(lock, 2) }

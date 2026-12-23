@@ -103,10 +103,10 @@ priv fn Piped.state(mut p: Piped, id: harness.command.Id) {
 
 /// From the hub, cut anywhere. `false`: that made no sense.
 pub fn Piped.receive(mut p: Piped, bytes: [u8]) -> bool {
-    let .Some(tells) = p.heard.read(bytes) else { return false }
-    for t in tells { p.told(t) }
+    p.heard.push(bytes)
+    while p.heard.tell() is .Some(t) { p.told(t) }
     p.next()
-    true
+    !p.heard.bad
 }
 
 priv fn Piped.told(mut p: Piped, tell: harness.proto.Tell) {

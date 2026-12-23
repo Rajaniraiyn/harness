@@ -14,6 +14,10 @@ pub extern service C {
     fn uname(mut into: Names) -> i32 = "uname"
     fn front(fd: i32) -> i32 = "tcgetpgrp"
     fn group() -> i32 = "getpgrp"
+    fn mkdir(path: std.ffi.CStr, mode: u32) -> i32 = "mkdir"
+    fn getcwd(mut into: [u8]) -> u64 = "getcwd"
+    fn getpid() -> i32 = "getpid"
+    fn isatty(fd: i32) -> i32 = "isatty"
     fn raise(signal: i32) -> i32 = "raise"
     fn dlopen(path: std.ffi.CStr, flags: i32) -> u64 = "dlopen"
     fn dlsym(library: u64, name: std.ffi.CStr) -> u64 = "dlsym"
@@ -23,7 +27,7 @@ pub extern service C {
     fn load(@ptr mut to: [u8], from: std.ffi.Ptr<u8>, n: u64) -> u64 = "memcpy"
 }
 
-pub bundle All = { C, harness.net.Curl, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.ProcSys, std.sys.Stdio, std.sys.Tty, std.sys.Unix, std.Unsafe }
+pub bundle All = { C, harness.net.Curl, std.os.Libc, std.sys.Clock, std.sys.ProcSys, std.Unsafe, harness.disk.Disk }
 
 /// `struct pollfd`, and curl's `struct curl_waitfd`. (Those with a negative `fd` are left out.)
 @repr(C) @derive(Copy)
@@ -88,6 +92,49 @@ pub fn unblock(fd: i32) needs { std.os.Libc } {
     let flags = std.os.Libc.fcntl(fd, std.os.F_GETFL, 0) ?? 0
     let _ = try std.os.Libc.fcntl(fd, std.os.F_SETFL, flags | NONBLOCK)
 }
+
+/// Says it, all of it, however long that takes. `false`: nobody listens.
+pub fn say(fd: i32, text: str) -> bool needs { C, std.os.Libc } {
+    let all = std.bytes.Bytes.new()
+    all.push_str(text)
+    loop {
+        match write(fd, mut all) {
+            .Some(_) => return true,
+            .Over => return false,
+            .Later => {
+                let until: Vec<Wait> = [Wait { fd, events: OUT }]
+                let _ = C.poll(mut until, -1)
+            }
+        }
+    }
+}
+
+/// Where we are.
+pub fn cwd() -> str needs { C } {
+    let b = std.bytes.Bytes.new()
+    b.resize(4096, 0)
+    if C.getcwd(mut b.slice_mut(0, 4096)) == 0 { return "/" }
+    b.truncate(std.bytes.find_byte(b, 0, 4096, 0))
+    std.text.from_utf8_lossy(b)
+}
+
+/// The strings `/proc/self/name` holds: the arguments, or the environment.
+pub fn ours(name: str) -> Vec<str> needs { std.os.Libc } {
+    let fd = std.os.Libc.open("/proc/self/$name", CLOEXEC, 0) ?? return []
+    defer close(fd)
+    let .Some(b) = harness.disk.read_all(fd, PIECE, std.u32.MAX.to_u64()) else { return [] }
+    let all: [u8] = b
+    let out: Vec<str> = []
+    let from: u64 = 0
+    while from < all.len() {
+        let end = std.bytes.find_byte(all, from, all.len(), 0)
+        out.push(std.text.from_utf8_lossy(all[from..end]))
+        from = end + 1
+    }
+    out
+}
+
+const PIECE: u64 = 16_384
 
 /// Nothing that is open now gets to the programs we start.
 pub fn keep_to_ourselves() needs { C } { let _ = C.close_range(3, std.u32.MAX, 4) }

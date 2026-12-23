@@ -4,7 +4,7 @@ namespace harness.front
 
 struct Desk { f: Front, term: vt.Terminal, now: u64 = 1 }
 
-priv fn desk(cols: u64, rows: u64) -> Desk needs { std.sys.Fs } {
+priv fn desk(cols: u64, rows: u64) -> Desk needs { harness.disk.Disk } {
     let term = vt.Terminal.new(rows, cols)
     term.feed_str("\x1b[?2027h")
     let d = Desk { f: Front.new(harness.paint.Caps {}, harness.paint.Size { cols, rows }, "/none", harness.edit.History.new()), term: move term }
@@ -15,22 +15,22 @@ priv fn desk(cols: u64, rows: u64) -> Desk needs { std.sys.Fs } {
     d
 }
 
-priv fn Desk.look(mut d: Desk) needs { std.sys.Fs } {
+priv fn Desk.look(mut d: Desk) needs { harness.disk.Disk } {
     d.f.paint()
     d.term.feed_str(std.mem.take(mut d.f.out))
 }
-priv fn Desk.keys(mut d: Desk, bytes: str) needs { std.sys.Fs } {
+priv fn Desk.keys(mut d: Desk, bytes: str) needs { harness.disk.Disk } {
     d.f.bytes(bytes, d.now)
     // (So long nothing comes that Esc is Esc.)
     d.now += 10_000_000_000
     d.f.bytes("", d.now)
     d.look()
 }
-priv fn Desk.tell(mut d: Desk, move tells: Vec<harness.proto.Tell>) needs { std.sys.Fs } {
+priv fn Desk.tell(mut d: Desk, move tells: Vec<harness.proto.Tell>) needs { harness.disk.Disk } {
     for t in move tells { d.f.told(move t) }
     d.look()
 }
-priv fn Desk.event(mut d: Desk, move e: harness.proto.Event) needs { std.sys.Fs } { d.tell([.Event(move e)]) }
+priv fn Desk.event(mut d: Desk, move e: harness.proto.Event) needs { harness.disk.Disk } { d.tell([.Event(move e)]) }
 
 /// All there is, scrolled away or not.
 priv fn Desk.all(d: Desk) -> str { d.term.format_plain(1000) }
@@ -46,7 +46,7 @@ priv fn Desk.last(d: Desk, n: u64) -> str {
 priv fn took(input: u64) -> harness.llm.Usage { harness.llm.Usage { input, output: 7 } }
 
 test "a question and its answer" {
-    provide { std.sys.Fs.Empty } {
+    provide { harness.disk.Disk.Empty } {
         let d = desk(50, 20)
         assert d.last(2) == "harness · anthropic/m-1|> message"
         d.keys("hi there")
@@ -62,7 +62,7 @@ test "a question and its answer" {
 }
 
 test "calls are shown one below the other, whichever is done first" {
-    provide { std.sys.Fs.Empty } {
+    provide { harness.disk.Disk.Empty } {
         let d = desk(50, 24)
         d.tell([.Event(.Said { by: 2, text: "from elsewhere" }), .Event(.Started { nth: 0, title: "$$ a" }), .Event(.Started { nth: 1, title: "$$ b" })])
         d.tell([.Event(.Output { nth: 1, text: "second\n" }), .Event(.Finished { nth: 1, error: "" }), .Event(.Output { nth: 0, text: "fir" })])
@@ -73,7 +73,7 @@ test "calls are shown one below the other, whichever is done first" {
 }
 
 test "what is said meanwhile waits above the input, and Up takes it back" {
-    provide { std.sys.Fs.Empty } {
+    provide { harness.disk.Disk.Empty } {
         let d = desk(60, 20)
         d.keys("one\r")
         d.tell([.Event(.Said { by: 1, text: "one" })])
@@ -91,7 +91,7 @@ test "what is said meanwhile waits above the input, and Up takes it back" {
 }
 
 test "Esc stops the turn, and what waits begins the next" {
-    provide { std.sys.Fs.Empty } {
+    provide { harness.disk.Disk.Empty } {
         let d = desk(60, 20)
         d.keys("one\r")
         d.tell([.Event(.Said { by: 1, text: "one" }), .Event(.Text("some"))])
@@ -106,7 +106,7 @@ test "Esc stops the turn, and what waits begins the next" {
 }
 
 test "a model is picked, and the cache asked about" {
-    provide { std.sys.Fs.Empty } {
+    provide { harness.disk.Disk.Empty } {
         let d = desk(120, 20)
         d.keys("/model\r")
         assert d.asked() == [.Warm, .Discover]
@@ -129,7 +129,7 @@ test "a model is picked, and the cache asked about" {
 }
 
 test "commands: help, one that is none, and the menu" {
-    provide { std.sys.Fs.Empty } {
+    provide { harness.disk.Disk.Empty } {
         let d = desk(80, 30)
         d.keys("/")
         assert d.last(7).split("|")[1] == "  › /help  show commands and keys" && d.last(1).ends_with("1/8")
@@ -146,7 +146,7 @@ test "commands: help, one that is none, and the menu" {
 }
 
 test "leaving in the middle of a reply is asked about" {
-    provide { std.sys.Fs.Empty } {
+    provide { harness.disk.Disk.Empty } {
         let d = desk(110, 20)
         d.keys("one\r")
         d.keys("\x04")
@@ -160,7 +160,7 @@ test "leaving in the middle of a reply is asked about" {
 }
 
 test "whatever happens, the screen is what it would be painted anew" {
-    provide { std.sys.Fs.Empty } {
+    provide { harness.disk.Disk.Empty } {
         verify.property(trials: 250, name: "front") { mut t =>
             let d = desk(20 + t.pick(50), 6 + t.pick(14))
             let ok = true

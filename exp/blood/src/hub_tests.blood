@@ -18,7 +18,7 @@ priv fn world() -> World { World { hub: Hub.new(true, "linux (x86_64)", SECOND) 
 priv fn body_of(r: harness.llm.Request) -> str { if r.body is .Some(b) { b.to_str() ?? "" } else { "" } }
 
 /// Somebody sits down in `cwd`.
-priv fn World.sit(mut w: World, cwd: str) -> u64 needs { std.sys.Fs } {
+priv fn World.sit(mut w: World, cwd: str) -> u64 needs { harness.disk.Disk } {
     let conn = w.hub.connect(w.now)
     let f = harness.front.Front.new(harness.paint.Caps {}, harness.paint.Size { cols: 90, rows: 20 }, cwd, harness.edit.History.new())
     f.core.asks.push(.Open(harness.proto.Open { cwd: cwd.clone(), env: [ENV, "OPENAI_API_KEY=o", "HARNESS_COMPACT=20000"] }))
@@ -28,7 +28,7 @@ priv fn World.sit(mut w: World, cwd: str) -> u64 needs { std.sys.Fs } {
 }
 
 /// Everything that was said gets where it goes, and is dealt with.
-priv fn World.pump(mut w: World) needs { std.sys.Fs } {
+priv fn World.pump(mut w: World) needs { harness.disk.Disk } {
     loop {
         let quiet = true
         for i in 0..w.seats.len() {
@@ -63,7 +63,7 @@ priv fn World.pump(mut w: World) needs { std.sys.Fs } {
     }
 }
 
-priv fn World.keys(mut w: World, seat: u64, keys: str) needs { std.sys.Fs } {
+priv fn World.keys(mut w: World, seat: u64, keys: str) needs { harness.disk.Disk } {
     w.seats[seat].f.bytes(keys, w.now)
     w.pass(100 * MS)
     w.seats[seat].f.bytes("", w.now)
@@ -71,7 +71,7 @@ priv fn World.keys(mut w: World, seat: u64, keys: str) needs { std.sys.Fs } {
 }
 
 /// Time goes by, a stop at every deadline.
-priv fn World.pass(mut w: World, time: u64) needs { std.sys.Fs } {
+priv fn World.pass(mut w: World, time: u64) needs { harness.disk.Disk } {
     let end = w.now + time
     loop {
         w.now = std.num.min(std.num.max(w.hub.deadline(), w.now), end)
@@ -84,7 +84,7 @@ priv fn World.pass(mut w: World, time: u64) needs { std.sys.Fs } {
 }
 
 /// The oldest request is answered with this.
-priv fn World.reply(mut w: World, body: str) needs { std.sys.Fs } {
+priv fn World.reply(mut w: World, body: str) needs { harness.disk.Disk } {
     let .Some((id, _)) = w.fetches.try_remove(0) else { return }
     w.hub.piece(id, body, w.now)
     w.pump()
@@ -92,7 +92,7 @@ priv fn World.reply(mut w: World, body: str) needs { std.sys.Fs } {
     w.pump()
 }
 
-priv fn World.screen(mut w: World, seat: u64) -> str needs { std.sys.Fs } {
+priv fn World.screen(mut w: World, seat: u64) -> str needs { harness.disk.Disk } {
     let term = vt.Terminal.new(20, 90)
     term.feed_str("\x1b[?2027h")
     w.seats[seat].f.resumed()
@@ -107,7 +107,7 @@ const STOP: str = "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":
 priv fn says(text: str) -> str { "$START${harness.agent.test_text(.Anthropic, text)}$STOP" }
 
 test "a turn with a command, watched by two" {
-    provide { std.sys.Fs.Empty } {
+    provide { harness.disk.Disk.Empty } {
         let w = world()
         let a = w.sit("/a")
         w.keys(a, "list it\r")
@@ -132,7 +132,7 @@ test "a turn with a command, watched by two" {
 }
 
 test "nobody left: a turn goes on without them, and the hub after it is over" {
-    provide { std.sys.Fs.Empty } {
+    provide { harness.disk.Disk.Empty } {
         let w = world()
         let a = w.sit("/a")
         w.keys(a, "go\r")
@@ -158,7 +158,7 @@ test "nobody left: a turn goes on without them, and the hub after it is over" {
 }
 
 test "the cache is kept warm for a while, then the conversation is summed up" {
-    provide { std.sys.Fs.Empty } {
+    provide { harness.disk.Disk.Empty } {
         let w = world()
         let a = w.sit("/a")
         w.keys(a, "long\r")
@@ -185,7 +185,7 @@ test "the cache is kept warm for a while, then the conversation is summed up" {
 }
 
 test "another model: the cache is asked about, the lists say which there are" {
-    provide { std.sys.Fs.Empty } {
+    provide { harness.disk.Disk.Empty } {
         let w = world()
         let a = w.sit("/a")
         w.keys(a, "hi\r")
@@ -210,7 +210,7 @@ test "another model: the cache is asked about, the lists say which there are" {
 }
 
 test "what cannot be is said" {
-    provide { std.sys.Fs.Empty } {
+    provide { harness.disk.Disk.Empty } {
         let h = Hub.new(true, "", 0)
         for (ask, why) in [
             (harness.proto.Ask.Open(harness.proto.Open { version: 999 }), "another version of harness is running"),
@@ -218,8 +218,10 @@ test "what cannot be is said" {
             (.Open(harness.proto.Open {}), "no model to talk to"),
         ] {
             let c = h.connect(0)
-            h.receive(c, "${std.json.encode(ask)}\n", 0)
-            assert h.io.conns[0].closing && (h.io.conns[0].out.to_str()?).contains(why)
+            let sent = std.bytes.Bytes.new()
+            harness.proto.put_ask(mut sent, ask)
+            h.receive(c, sent, 0)
+            assert h.io.conns[0].closing && std.text.from_utf8_lossy(h.io.conns[0].out).contains(why)
             h.gone(c, 0)
         }
         // Whoever says nothing, or nonsense, is not waited for.
@@ -228,7 +230,7 @@ test "what cannot be is said" {
         assert h.io.conns[0].closing
         h.gone(mute, GREETING)
         let odd = h.connect(GREETING)
-        h.receive(odd, "{\n", GREETING)
+        h.receive(odd, [1, 0, 0, 0, 99], GREETING)
         assert h.io.conns[0].closing && h.deadline() == NEVER
         h.gone(odd, GREETING)
         assert h.is_over(GREETING + IDLE)
@@ -243,7 +245,7 @@ priv fn told(events: Vec<harness.proto.Event>) -> str {
 }
 
 test "whatever users, providers, tools and time do, every turn ends and nothing is left behind" {
-    provide { std.sys.Fs.Empty } {
+    provide { harness.disk.Disk.Empty } {
         verify.property(trials: 1500, name: "world") { mut t =>
             let w = world()
             let _ = w.sit("/a")

@@ -35,7 +35,7 @@ pub fn system(system: str, cwd: str, guide: str) -> str {
 
 /// The nearest instructions there are, up to the top of the repository; "": none. (The model reads
 /// them itself, if it comes to work.)
-pub fn guide(cwd: str) -> str needs { std.sys.Fs } {
+pub fn guide(cwd: str) -> str needs { harness.disk.Disk } {
     let dir = cwd.clone()
     let found = ""
     while dir.starts_with("/") {
@@ -51,8 +51,8 @@ pub fn guide(cwd: str) -> str needs { std.sys.Fs } {
     if found == "$cwd/AGENTS.md" || found == "$cwd/CLAUDE.md" { found } else { "" }
 }
 
-priv fn is_there(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.stat(path)) is .Ok(_) }
-priv fn is_file(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.stat(path)) is .Ok(s) && s.kind is .File }
+priv fn is_there(path: str) -> bool needs { harness.disk.Disk } { harness.disk.Disk.stat(path) is .Some(_) }
+priv fn is_file(path: str) -> bool needs { harness.disk.Disk } { harness.disk.Disk.stat(path) is .Some(s) && s.kind is .File }
 
 // ── what a command says ─────────────────────────────────────────────────────
 

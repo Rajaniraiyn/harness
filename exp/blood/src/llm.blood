@@ -94,7 +94,7 @@ pub struct Block {
 pub enum Stop { Unfinished, End, Tools, Length, Refused(str), Other(str) }
 
 /// Tokens. `cached` and `written` are part of `input`.
-@derive(Copy, Eq, Show, std.Json)
+@derive(Copy, Eq, Show)
 pub struct Usage {
     pub input: u64 = 0
     pub cached: u64 = 0
