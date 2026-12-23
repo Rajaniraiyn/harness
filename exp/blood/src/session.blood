@@ -1,0 +1,509 @@
+/// A session at a terminal (or, `plain`, in a pipe): keys, bytes and exits in; text and things to
+/// do out. No I/O and no clock, so tests can run it in any order of events.
+namespace harness.session
+
+/// What `main` has to do.
+@derive(Eq)
+pub enum Effect {
+    /// The agent's request; it replaces the one under way.
+    Send,
+    HangUp,
+    Run { nth: u64, command: str },
+    /// All commands.
+    Kill,
+    Timer { ms: u64 },
+    Quit { status: u8 },
+}
+
+/// A command under way.
+struct Job {
+    command: str
+    output: std.bytes.Bytes = std.bytes.Bytes.new()
+    lines: u64 = 0
+}
+
+pub struct Session {
+    pub agent: harness.agent.Agent
+    pub editor: harness.edit.Editor = harness.edit.Editor {}
+    /// To be written to the terminal; what comes back from `paint`.
+    pub out: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub todo: Vec<Effect> = []
+    priv keys: harness.keys.Keys
+    priv plain: bool
+    priv cols: u64 = 80
+    priv rows: u64 = 24
+    /// How far below the first row of what is repainted the cursor is.
+    priv up: u64 = 0
+    /// How wide the rows above it are, and where in its own it is.
+    priv above: Vec<u64> = []
+    priv col: u64 = 0
+    /// Finished rows, for the scrollback.
+    priv fixed: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// The last line of what the model says, still growing.
+    priv tail: str = ""
+    priv thinking: bool = false
+    priv status: str = ""
+    priv jobs: Vec<Option<Job>> = []
+    priv sent: Vec<str> = []
+    /// Where in `sent` Up went.
+    priv recall: u64 = 0
+    /// Its total when the turn began.
+    priv before: harness.llm.Usage = harness.llm.Usage {}
+}
+
+pub const TOOL: str = "bash"
+const HEAD: u64 = 8_000
+const TAIL: u64 = 24_000
+const DIM: str = "\x1b[2m"
+const RED: str = "\x1b[31m"
+const OFF: str = "\x1b[0m"
+
+pub fn Session.new(move agent: harness.agent.Agent, plain: bool) -> Session {
+    Session { agent, plain, keys: harness.keys.Keys.new() }
+}
+
+// ── what happens ────────────────────────────────────────────────────────────
+
+pub fn Session.resize(mut s: Session, rows: u64, cols: u64) {
+    s.rows = std.num.max(rows, 4)
+    s.cols = std.num.max(cols, 8)
+    // The terminal broke the rows that no longer fit.
+    s.up = s.col / s.cols
+    for w in s.above { s.up += std.num.max((w + s.cols - 1) / s.cols, 1) }
+}
+
+pub fn Session.say(mut s: Session, text: str) {
+    s.sent.push(text.clone())
+    s.recall = s.sent.len()
+    if !s.agent.is_busy() {
+        s.before = s.agent.total
+        s.said(text)
+    }
+    let step = s.agent.say(text.clone())
+    s.follow(move step)
+}
+
+pub fn Session.keys(mut s: Session, bytes: [u8]) {
+    let keys: Vec<harness.keys.Key> = []
+    s.keys.feed(bytes, mut keys)
+    for k in keys { s.key(k) }
+}
+
+/// More of the response.
+pub fn Session.body(mut s: Session, bytes: [u8]) {
+    let show: Vec<harness.llm.Delta> = []
+    let queued = s.agent.said.clone()
+    let step = s.agent.bytes(bytes, mut show)
+    for d in show {
+        match d {
+            .Text(t) => s.stream(t, false),
+            .Thinking(t) => s.stream(t, true),
+        }
+    }
+    s.follow_said(move step, queued)
+}
+
+/// The response is over, or what went wrong with it.
+pub fn Session.ended(mut s: Session, move error: Option<harness.llm.Error>) {
+    let step = s.agent.ended(move error)
+    s.follow(move step)
+}
+
+pub fn Session.timer(mut s: Session) {
+    let queued = s.agent.said.clone()
+    let step = s.agent.retry()
+    s.follow_said(move step, queued)
+}
+
+pub fn Session.output(mut s: Session, nth: u64, bytes: [u8]) {
+    if nth >= s.jobs.len() { return }
+    if mut_job(mut s.jobs, nth) is .Some(job) {
+        job.output.push_bytes(bytes)
+        for c in bytes { if c == '\n' { job.lines += 1 } }
+        // What will be left out anyway need not be kept.
+        if job.output.len() > 8 * (HEAD + TAIL) {
+            let kept = std.bytes.Bytes.new()
+            kept.push_str(harness.text.cut_middle(job.output, HEAD, TAIL))
+            job.output = move kept
+        }
+        s.jobs[nth] = .Some(move job)
+    }
+}
+
+/// Command `nth` is over. `note`: how, unless it went well.
+pub fn Session.exited(mut s: Session, nth: u64, note: str) {
+    if nth >= s.jobs.len() { return }
+    let .Some(job) = mut_job(mut s.jobs, nth) else { return }
+    let text = harness.text.cut_middle(job.output, HEAD, TAIL)
+    s.show_job(job, note)
+    if note.len() > 0 {
+        if text.len() > 0 && !text.ends_with("\n") { text.push("\n") }
+        text.push("[$note]")
+    } else if text.trim().len() == 0 {
+        text = "[no output]"
+    }
+    let queued = s.agent.said.clone()
+    let step = s.agent.answer(nth, harness.llm.Answer { text, is_error: note.len() > 0 })
+    s.follow_said(move step, queued)
+}
+
+/// Takes the job out of its place.
+priv fn mut_job(mut jobs: Vec<Option<Job>>, nth: u64) -> Option<Job> { std.mem.replace(mut jobs[nth], .None) }
+
+// ── what follows ────────────────────────────────────────────────────────────
+
+/// As `follow`; what waited and went along with the request is shown as said.
+priv fn Session.follow_said(mut s: Session, move step: harness.agent.Step, queued: Vec<str>) {
+    if step is .Send {
+        s.settle()
+        for q in queued { s.said(q) }
+    }
+    s.follow(move step)
+}
+
+priv fn Session.follow(mut s: Session, move step: harness.agent.Step) {
+    match step {
+        .Go => {}
+        .Send => {
+            s.status = "thinking"
+            s.todo.push(.Send)
+        }
+        .Pause { ms, why } => {
+            s.status = "${why}; again in ${ms / 1000}.${ms % 1000 / 100} s"
+            s.todo.push(.Timer { ms })
+        }
+        .Run => {
+            s.settle()
+            s.status = "running"
+            s.run()
+        }
+        .Done(outcome) => {
+            s.settle()
+            match outcome {
+                .Finished => {}
+                .Length => s.note(RED, "the reply ran into its limit"),
+                .Refused(why) => s.note(RED, if why.len() > 0 { "declined: $why" } else { "declined" }),
+                .Stopped(why) => s.note(RED, "stopped: $why"),
+                .Failed(why) => s.note(RED, why),
+            }
+            s.status = ""
+            if !s.plain { s.bill() }
+            if s.plain { s.todo.push(.Quit { status: if outcome is .Finished { 0 } else { 1 } }) } else { s.next() }
+        }
+    }
+}
+
+/// What the turn no longer took begins the next one.
+priv fn Session.next(mut s: Session) {
+    if s.agent.said.len() == 0 || s.agent.is_busy() { return }
+    let text = std.text.join(std.mem.take(mut s.agent.said), "\n")
+    s.before = s.agent.total
+    s.said(text)
+    let step = s.agent.say(move text)
+    s.follow(move step)
+}
+
+priv fn Session.run(mut s: Session) {
+    let n = s.agent.answers.len()
+    s.jobs = [Option<Job>.None for _ in 0..n]
+    for nth in 0..n {
+        let .Some(input) = s.agent.pending(nth) else { continue }
+        let command = (std.json.Cursor.new(input).opt_str("command") ?? .None) ?? ""
+        if command.trim().len() == 0 {
+            // (Another call is still open, or this is the last: then its step counts.)
+            let step = s.agent.answer(nth, harness.llm.Answer { text: "The input needs a `command`.", is_error: true })
+            if !(step is .Go) {
+                s.follow(move step)
+                return
+            }
+            continue
+        }
+        s.jobs[nth] = .Some(Job { command: command.clone() })
+        s.todo.push(.Run { nth, command })
+    }
+}
+
+priv fn Session.stop(mut s: Session) {
+    match s.agent.state {
+        .Idle => return,
+        .Calling(_) => s.todo.push(.HangUp),
+        .Running => s.todo.push(.Kill),
+        .Waiting(_) => {}
+    }
+    s.settle()
+    for i in 0..s.jobs.len() {
+        if mut_job(mut s.jobs, i) is .Some(job) { s.show_job(job, "cancelled") }
+    }
+    let back = s.agent.cancel()
+    s.status = ""
+    s.note(DIM, "stopped")
+    s.bill()
+    // What waited is there to be edited, or sent again.
+    if back.len() > 0 {
+        if s.editor.text.len() > 0 { back.push(s.editor.text.clone()) }
+        s.editor.set(std.text.join(back, "\n"))
+    }
+}
+
+priv fn Session.key(mut s: Session, k: harness.keys.Key) {
+    match k {
+        .Enter => {
+            let text = s.editor.text.trim()
+            if text.len() == 0 { return }
+            s.editor.set("")
+            if text.starts_with("/") && !text.contains("\n") { s.command(text) } else { s.say(text) }
+        }
+        .Escape => s.stop(),
+        .Interrupt => {
+            if s.agent.is_busy() { s.stop() } else if s.editor.text.len() > 0 { s.editor.set("") } else { s.todo.push(.Quit { status: 0 }) }
+        }
+        .Eof => if s.editor.text.len() == 0 && !s.agent.is_busy() { s.todo.push(.Quit { status: 0 }) },
+        .Up => {
+            if s.agent.said.len() > 0 {
+                // Take back what waits, to edit it.
+                let all = std.mem.take(mut s.agent.said)
+                if s.editor.text.len() > 0 { all.push(s.editor.text.clone()) }
+                s.editor.set(std.text.join(all, "\n"))
+            } else if s.recall > 0 && (s.editor.text.len() == 0 || s.recall < s.sent.len() && s.editor.text == s.sent[s.recall]) {
+                // (Never over something that was typed and not sent.)
+                s.recall -= 1
+                s.editor.set(s.sent[s.recall].clone())
+            }
+        }
+        .Down => if s.recall < s.sent.len() {
+            s.recall += 1
+            s.editor.set(if s.recall < s.sent.len() { s.sent[s.recall].clone() } else { "" })
+        },
+        _ => { let _ = s.editor.key(k) }
+    }
+}
+
+priv fn Session.command(mut s: Session, line: str) {
+    let (name, rest): (str, str) = match line.find(" ") ?? 0 {
+        0 => (line.clone(), ""),
+        at => (line[..at].clone(), line[at..].trim().clone()),
+    }
+    match name {
+        "/model" => {
+            if rest.len() > 0 {
+                s.agent.prompt.model = rest.clone()
+                if !harness.llm.efforts(s.agent.provider.api, rest).contains(s.agent.prompt.effort) { s.agent.prompt.effort = "" }
+            }
+            let cold = rest.len() > 0 && s.agent.log.len() > 0
+            s.note(DIM, "model: ${s.agent.prompt.model}${if cold { " (it reads the conversation anew: nothing of it is cached)" } else { "" }}")
+        }
+        "/effort" => {
+            let known = harness.llm.efforts(s.agent.provider.api, s.agent.prompt.model)
+            if rest.len() > 0 && !known.contains(rest) {
+                s.note(RED, if known.len() > 0 { "one of: ${std.text.join(known, ", ")}" } else { "${s.agent.prompt.model} takes none" })
+                return
+            }
+            if rest.len() > 0 { s.agent.prompt.effort = rest.clone() }
+            s.note(DIM, "effort: ${if s.agent.prompt.effort.len() > 0 { s.agent.prompt.effort.clone() } else { "the model's own" }}")
+        }
+        "/clear" => {
+            if s.agent.is_busy() { s.stop() }
+            s.agent.clear()
+            s.note(DIM, "a new conversation")
+        }
+        "/usage" => {
+            let all = usage(s.agent.total)
+            s.note(DIM, "in all: $all")
+        }
+        "/quit" => {
+            s.stop()
+            s.todo.push(.Quit { status: 0 })
+        }
+        _ => s.note(DIM, "/model [id]  /effort [level]  /usage  /clear  /quit"),
+    }
+}
+
+// ── what is shown ───────────────────────────────────────────────────────────
+
+/// A finished row.
+priv fn Session.row(mut s: Session, style: str, text: str) {
+    s.fixed.push_str(style)
+    s.fixed.push_str(text)
+    s.fixed.push_str(if style.len() > 0 { "\x1b[0m\x1b[K\r\n" } else { "\x1b[K\r\n" })
+}
+
+priv fn Session.wrapped(mut s: Session, style: str, first: str, others: str, text: str) {
+    let rows: Vec<str> = []
+    let indent = std.text.str_width(first)
+    for line in text.split("\n") { harness.text.wrap(line, std.num.max(s.cols.saturating_sub(indent), 2), mut rows) }
+    for i in 0..rows.len() { s.row(style, if i == 0 { "$first${rows[i]}" } else { "$others${rows[i]}" }) }
+}
+
+priv fn Session.note(mut s: Session, style: str, text: str) {
+    if s.plain {
+        // (Not for whoever reads the answer.)
+        if style == RED { s.fixed.push_str("harness: ${harness.text.clean(text)}\n") }
+        return
+    }
+    s.wrapped(style, "  ", "  ", harness.text.clean(text))
+}
+
+priv fn Session.said(mut s: Session, text: str) {
+    if s.plain { return }
+    s.row(DIM, repeat("─", s.cols))
+    s.wrapped("\x1b[1m", "> ", "  ", harness.text.clean(text))
+    s.row("", "")
+}
+
+pub fn repeat(s: str, n: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() * n)
+    for _ in 0..n { out.push_str(s) }
+    std.text.from_utf8_lossy(out)
+}
+
+/// More of what the model says: rows that are full go to the scrollback.
+priv fn Session.stream(mut s: Session, text: str, thinking: bool) {
+    if s.plain {
+        if !thinking { s.tail.push(text); s.fixed.push_str(harness.text.clean(text)) }
+        return
+    }
+    if thinking != s.thinking { s.settle() }
+    s.thinking = thinking
+    s.status = if thinking { "thinking" } else { "writing" }
+    s.tail.push(harness.text.clean(text))
+    let rows: Vec<str> = []
+    for line in s.tail.split("\n") { harness.text.wrap(line, s.cols, mut rows) }
+    let last = rows.len() - 1
+    for i in 0..last { s.row(if thinking { DIM } else { "" }, rows[i]) }
+    s.tail = std.mem.take(mut rows[last])
+}
+
+/// The model said its piece.
+priv fn Session.settle(mut s: Session) {
+    if s.plain {
+        if s.tail.len() > 0 && !s.tail.ends_with("\n") { s.fixed.push_byte('\n') }
+        s.tail = ""
+        return
+    }
+    if s.tail.len() > 0 {
+        let tail = std.mem.take(mut s.tail)
+        s.row(if s.thinking { DIM } else { "" }, tail)
+        s.row("", "")
+    }
+}
+
+priv fn Session.show_job(mut s: Session, job: Job, note: str) {
+    if s.plain { return }
+    s.row("", harness.text.fit("● ${harness.text.clean(job.command)}", s.cols))
+    for line in last_lines(job.output, 5) { s.row(DIM, harness.text.fit("  │ $line", s.cols)) }
+    let what = if note.len() > 0 { note.clone() } else { "done" }
+    s.row(if note.len() > 0 { RED } else { DIM }, harness.text.fit("  └ $what, ${job.lines} lines", s.cols))
+    s.row("", "")
+}
+
+/// The last lines there are, without empty ones.
+priv fn last_lines(b: std.bytes.Bytes, most: u64) -> Vec<str> {
+    let from = b.len().saturating_sub(2_000)
+    let out: Vec<str> = []
+    for line in harness.text.clean(b.view_of()[from..]).split("\n") {
+        if line.trim().len() > 0 { out.push(line.clone()) }
+    }
+    let skip = out.len().saturating_sub(most)
+    out.slice(skip, out.len())
+}
+
+priv fn usage(u: harness.llm.Usage) -> str {
+    let share = if u.input > 0 { u.cached * 100 / u.input } else { 0 }
+    let line = "${harness.text.count(u.input)} in, $share% cached, ${harness.text.count(u.output)} out"
+    if u.priced { "$line, ${harness.text.dollars(u.cost)}" } else { move line }
+}
+
+/// What the turn took.
+priv fn Session.bill(mut s: Session) {
+    let t = s.agent.total
+    let b = s.before
+    let turn = harness.llm.Usage {
+        input: t.input - b.input, cached: t.cached - b.cached, written: t.written - b.written,
+        output: t.output - b.output, cost: t.cost - b.cost, priced: t.priced,
+    }
+    if turn.input + turn.output == 0 { return }
+    s.note(DIM, "${s.agent.prompt.model}: ${usage(turn)}")
+}
+
+/// Brings `out` up to date: finished rows scroll away, what is under way is painted anew below them.
+/// All of it is one update for the terminal, and the cursor is the terminal's own.
+pub fn Session.paint(mut s: Session) {
+    if s.plain {
+        s.out.push_bytes(s.fixed)
+        s.fixed.clear()
+        return
+    }
+    let live: Vec<str> = []
+    if s.tail.len() > 0 { live.push(if s.thinking { "$DIM${s.tail}$OFF" } else { s.tail.clone() }) }
+    for i in 0..s.jobs.len() {
+        if s.jobs[i] is .Some(job) {
+            live.push(harness.text.fit("○ ${harness.text.clean(job.command)}", s.cols))
+            for line in last_lines(job.output, 3) { live.push("$DIM${harness.text.fit("  │ $line", s.cols)}$OFF") }
+        }
+    }
+    if s.status.len() > 0 { live.push("$DIM${harness.text.fit("  ${harness.text.clean(s.status)} (Esc stops)", s.cols)}$OFF") }
+    for q in s.agent.said { live.push("$DIM${harness.text.fit("  › ${harness.text.clean(q)}", s.cols)}$OFF") }
+    live.push("$DIM${repeat("─", s.cols)}$OFF")
+    let (row, col) = s.input(mut live)
+    // More than a screen cannot be painted again: its top would be out of reach.
+    let hidden = live.len().saturating_sub(s.rows - 1)
+
+    s.out.push_str("\x1b[?2026h\r")
+    if s.up > 0 { s.out.push_str("\x1b[${s.up}A") }
+    s.out.push_str("\x1b[J")
+    s.out.push_bytes(s.fixed)
+    s.fixed.clear()
+    for i in hidden..live.len() {
+        if i > hidden { s.out.push_str("\r\n") }
+        s.out.push_str(live[i])
+    }
+    let below = live.len() - 1 - row
+    if below > 0 { s.out.push_str("\x1b[${below}A") }
+    s.out.push_byte('\r')
+    if col > 0 { s.out.push_str("\x1b[${col}C") }
+    s.out.push_str("\x1b[?2026l")
+    s.up = row.saturating_sub(hidden)
+    s.col = col
+    s.above = []
+    for i in hidden..row { s.above.push(std.text.str_width(harness.text.clean(live[i]))) }
+}
+
+/// The rows of the input, and where among all rows the cursor is.
+priv fn Session.input(s: Session, mut live: Vec<str>) -> (u64, u64) {
+    let text = s.editor.text
+    let row: str = "> "
+    let width: u64 = 2
+    let cursor: (u64, u64) = (live.len(), 2)
+    let at: u64 = 0
+    loop {
+        if at == s.editor.at { cursor = (live.len(), width) }
+        if at >= text.len() { break }
+        let next = std.text.next_grapheme(text, at)
+        let c = harness.text.clean(text[at..next])
+        let w = std.text.str_width(c)
+        if text.byte(at) == '\n' || width + w >= s.cols {
+            live.push(std.mem.replace(mut row, "  "))
+            width = 2
+            if at == s.editor.at && text.byte(at) != '\n' { cursor = (live.len(), 2) }
+        }
+        if text.byte(at) != '\n' {
+            row.push(c)
+            width += w
+        }
+        at = next
+    }
+    live.push(move row)
+    cursor
+}
+
+/// Leaves the terminal's cursor below everything.
+pub fn Session.leave(mut s: Session) {
+    if s.plain {
+        s.paint()
+        return
+    }
+    if s.up > 0 { s.out.push_str("\r\x1b[${s.up}A") }
+    s.out.push_str("\r\x1b[J")
+    s.out.push_bytes(s.fixed)
+    s.fixed.clear()
+}

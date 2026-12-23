@@ -1,0 +1,27 @@
+namespace harness.keys
+
+priv fn all(pieces: Vec<Vec<u8>>) -> Vec<Key> {
+    let k = Keys.new()
+    let out: Vec<Key> = []
+    for p in pieces { k.feed(p, mut out) }
+    out
+}
+
+test "keys of old and new terminals" {
+    assert all([b"a\xc3\xa9\r\x7f\x1b[A\x1b[1;5D\x1b\r\x1b[13;2u\x1b[27u\x1b[99;5u\x1b[3~".to_vec()])
+        == [.Text("aé"), .Enter, .Backspace, .Up, .WordLeft, .NewLine, .NewLine, .Escape, .Interrupt, .Delete]
+    // Escape alone, and a character in two pieces.
+    assert all([b"\x1b".to_vec(), b"\xc3".to_vec(), b"\xa9".to_vec()]) == [.Escape, .Text("é")]
+}
+
+test "a paste is text, wherever it is cut" {
+    let src = b"\x1b[200~a\r\n\x1b[Ab\x03\x1b[201~\r"
+    for cut in 6..src.len() {
+        assert all([src[..cut].to_vec(), src[cut..].to_vec()]) == [.Text("a\n\x1b[Ab\x03"), .Enter]
+    }
+}
+
+test "no bytes break it, or make more keys than there are bytes" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    for _ in 0..200 { assert all([t.bytes(20), b"\x1b[".to_vec(), t.bytes(90)]).len() <= 112 }
+}

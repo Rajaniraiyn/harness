@@ -1,0 +1,68 @@
+/// Server-sent events (WHATWG §9.2.6), as far as both APIs use them: only `data` counts, the
+/// type of an event is in its JSON too.
+namespace harness.sse
+
+/// Bytes in, the data of one event after the other out. Bytes may be cut anywhere.
+pub struct Sse {
+    priv line: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub data: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv has_data: bool = false
+    /// The last line ended with CR: an LF right after belongs to it.
+    priv cr: bool = false
+    priv first: bool = true
+    /// `data` was handed out.
+    priv ready: bool = false
+}
+
+pub fn Sse.new() -> Sse { Sse {} }
+
+/// Reads on from `at` until an event is complete: then its data is in `data` until the next call.
+/// `false`: all of `src` is read.
+pub fn Sse.step(mut p: Sse, src: [u8], mut at: u64) -> bool requires at <= src.len() {
+    if p.ready {
+        p.data.clear()
+        p.ready = false
+        p.has_data = false
+    }
+    while at < src.len() {
+        if p.cr {
+            p.cr = false
+            if src[at] == '\n' {
+                at += 1
+                continue
+            }
+        }
+        let end = std.bytes.find_byte2(src, at, src.len(), '\r', '\n')
+        p.line.push_bytes(src[at..end])
+        if end >= src.len() {
+            at = src.len()
+            return false
+        }
+        p.cr = src[end] == '\r'
+        at = end + 1
+        if p.take_line() {
+            p.ready = true
+            return true
+        }
+    }
+    false
+}
+
+/// Whether the line completes an event.
+priv fn Sse.take_line(mut p: Sse) -> bool {
+    let from: u64 = if p.first && std.bytes.starts_with(p.line, b"\xEF\xBB\xBF") { 3 } else { 0 }
+    p.first = false
+    let line = p.line.view_of()[from..]
+    if line.len() == 0 {
+        p.line.clear()
+        return p.has_data
+    }
+    if std.bytes.starts_with(line, b"data") && (line.len() == 4 || line[4] == ':') {
+        if p.has_data { p.data.push_byte('\n') }
+        p.has_data = true
+        let start: u64 = if line.len() > 5 && line[5] == ' ' { 6 } else { std.num.min(5, line.len()) }
+        p.data.push_bytes(line[start..])
+    }
+    p.line.clear()
+    false
+}

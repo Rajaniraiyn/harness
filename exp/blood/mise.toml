@@ -1,0 +1,58 @@
+# The experiment in Blood (README.md). Everything it needs is in here:
+# `mise run clean` and `mise run uninstall` leave nothing behind.
+
+[settings]
+lockfile = true
+
+[tools]
+"github:anomalyco/blood" = "0.0.19"
+# Blood hands LLVM IR to Clang, and links with lld.
+"conda:clang" = "22.1.8"
+"conda:lld" = "22.1.8"
+
+[env]
+# Clang from conda looks for libraries only in its own sysroot; libcurl is the system's.
+LIBRARY_PATH = "/usr/lib:/usr/lib64:/usr/lib/x86_64-linux-gnu:/usr/lib/aarch64-linux-gnu"
+# What Blood fetches and keeps, in here too.
+BLOOD_PKG_CACHE = "{{ config_root }}/.blood/pkgs"
+
+[tasks.dev]
+depends = ["fetch"]
+description = "Build and run it"
+raw = true
+run = "blood run harness.main --"
+
+[tasks.fetch]
+description = "Blood's model checker, for the tests"
+sources = ["package.lock"]
+outputs = [".blood/pkgs"]
+run = "blood pkg fetch"
+
+[tasks.build]
+depends = ["fetch"]
+description = "The release binary: build/harness"
+run = ["mkdir -p build", "blood build harness.main --opt 2 --lto full -o build/harness"]
+
+[tasks.build-min]
+depends = ["fetch"]
+description = "The smallest one: build/harness-min"
+run = ["mkdir -p build", "blood build harness.main --opt z --lto full -o build/harness-min"]
+
+[tasks.check]
+depends = ["fetch"]
+description = "Types, ownership, lints"
+run = ["blood check", "blood lint"]
+
+[tasks.test]
+depends = ["fetch"]
+description = "Tests, models and simulations: mise run test [-- -k NAME]"
+run = "blood test"
+
+[tasks.clean]
+description = "Remove everything that was built or fetched"
+run = "rm -rf .blood build"
+
+[tasks.uninstall]
+description = "Remove Blood and its Clang from mise"
+depends = ["clean"]
+run = "mise uninstall github:anomalyco/blood conda:clang conda:lld"

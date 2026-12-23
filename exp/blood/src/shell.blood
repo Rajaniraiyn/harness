@@ -1,0 +1,116 @@
+/// Commands of the model: a shell each, in a process group of its own, so that all it started can
+/// be stopped with it. A pidfd tells when it ends, even if something it left behind keeps the pipe.
+namespace harness.shell
+
+extern service Pid { fn open(pid: i32, flags: u32) -> i32 fails { std.os.Errno } = "pidfd_open" }
+
+@derive(Copy)
+pub struct Child {
+    pub nth: u64
+    pid: i32
+    /// Its output, and the process itself, to wait for.
+    pub pipe: i32
+    pub process: i32
+}
+
+const CLOEXEC: i32 = 0x80000
+const SETPGROUP: i16 = 2
+const SETSIGMASK: i16 = 8
+const KILL: i32 = 9
+
+pub extern service Mask {
+    fn change(how: i32, set: std.sys.SigSet, mut old: std.sys.SigSet) -> i32 = "sigprocmask"
+    fn watch(fd: i32, set: std.sys.SigSet, flags: i32) -> i32 fails { std.os.Errno } = "signalfd"
+}
+
+pub const INTERRUPTED: u32 = 2
+/// The terminal has another size. (Blood's own watcher does not know this one.)
+pub const RESIZED: u32 = 28
+
+/// A descriptor that tells of INT, TERM, HUP and WINCH, which then do nothing else.
+pub fn signals() -> i32 needs { Mask } fails { std.os.Errno } {
+    let set = std.sys.SigSet { words: [0; 16] }
+    set.words[0] = 1 << 0 | 1 << 1 | 1 << 14 | 1 << 27
+    let old = std.sys.SigSet { words: [0; 16] }
+    let _ = Mask.change(0, set, mut old)
+    Mask.watch(-1, set, CLOEXEC | 0x800)?
+}
+
+/// The signal that came.
+pub fn signal(fd: i32) -> u32 needs { std.os.Libc } {
+    let info = std.bytes.Bytes.new()
+    let f = std.os.from_raw(fd)
+    let n = info.read_from_fd(f, 128) ?? 0
+    let _ = std.os.into_raw(move f)
+    if n < 4 { 0 } else { info.byte(0).to_u32() }
+}
+
+/// Without the keys of the APIs: commands have no use for them.
+priv fn environment() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = ["PAGER=cat", "GIT_PAGER=cat"]
+    for v in std.sys.Env.vars() {
+        if v.0.ends_with("_API_KEY") || v.0.ends_with("_AUTH_TOKEN") || v.0 == "PAGER" || v.0 == "GIT_PAGER" { continue }
+        out.push("${v.0}=${v.1}")
+    }
+    out
+}
+
+pub fn start(nth: u64, command: str) -> Child needs { std.sys.ProcSys, std.os.Libc, std.sys.Env, Pid } fails { std.os.Errno } {
+    let ends = std.sys.PipePair { read: -1, write: -1 }
+    let _ = std.sys.ProcSys.pipe2(mut ends, CLOEXEC)?
+    defer close(ends.write)
+    errdefer close(ends.read)
+    let actions = std.sys.SpawnActions { words: [0; 12] }
+    let attrs = std.sys.SpawnAttrs { words: [0; 48] }
+    let none = std.sys.SigSet { words: [0; 16] }
+    let _ = std.sys.ProcSys.actions_init(mut actions)
+    let _ = std.sys.ProcSys.actions_open(mut actions, 0, "/dev/null", 0, 0)
+    let _ = std.sys.ProcSys.actions_dup(mut actions, ends.write, 1)
+    let _ = std.sys.ProcSys.actions_dup(mut actions, ends.write, 2)
+    let _ = std.sys.ProcSys.attrs_init(mut attrs)
+    let _ = std.sys.ProcSys.attrs_flags(mut attrs, SETPGROUP | SETSIGMASK)
+    let _ = std.sys.ProcSys.attrs_pgroup(mut attrs, 0)
+    let _ = std.sys.ProcSys.attrs_sigmask(mut attrs, mut none)
+    let pid = std.sys.SpawnPid { value: 0 }
+    let rc = std.sys.ProcSys.spawn_attrs(mut pid, "bash", .Some(actions), .Some(attrs), ["bash", "-c", command.clone()], environment())?
+    let _ = std.sys.ProcSys.actions_destroy(mut actions)
+    let _ = std.sys.ProcSys.attrs_destroy(mut attrs)
+    // (posix_spawn returns its error.)
+    if rc != 0 { fail std.os.Errno { code: rc } }
+    let _ = std.os.Libc.fcntl(ends.read, std.os.F_SETFL, std.os.O_NONBLOCK)?
+    Child { nth, pid: pid.value, pipe: ends.read, process: Pid.open(pid.value, 0)? }
+}
+
+pub fn close(fd: i32) needs { std.os.Libc } {
+    if fd >= 0 { std.os.close_quiet(std.os.from_raw(fd)) }
+}
+
+/// What there is of its output.
+pub fn Child.read(c: Child, mut into: std.bytes.Bytes) needs { std.os.Libc } {
+    let fd = std.os.from_raw(c.pipe)
+    // A command that never stops talking must not keep us here.
+    for _ in 0..16 {
+        let n = try { into.read_from_fd(fd, 16_384)? } catch { std.os.Errno { .. } => 0 }
+        if n == 0 { break }
+    }
+    let _ = std.os.into_raw(move fd)
+}
+
+/// It ended: how, unless it went well.
+pub fn Child.reap(c: Child) -> str needs { std.sys.ProcSys, std.os.Libc } {
+    let status = std.sys.SpawnStatus { value: 0 }
+    let _ = try std.sys.ProcSys.wait(c.pid, mut status, 0)
+    close(c.pipe)
+    close(c.process)
+    match std.sys.wait_exit(status.value) {
+        .Code(code) => if code == 0 { "" } else { "exit status $code" },
+        .Signal(number) => "killed by signal $number",
+        .Unknown => "it ended somehow",
+    }
+}
+
+/// Stops it and all it started.
+pub fn Child.kill(c: Child) needs { std.sys.ProcSys, std.os.Libc } {
+    let _ = std.sys.ProcSys.kill(-c.pid, KILL)
+    let _ = c.reap()
+}

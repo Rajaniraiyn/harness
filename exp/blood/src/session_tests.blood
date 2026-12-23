@@ -1,0 +1,168 @@
+/// A session in a world made up from a seed: a server that answers, breaks off, refuses and calls
+/// tools; commands that talk and end when they like; a user who types into all of it.
+namespace harness.session
+
+priv struct World {
+    s: Session
+    api: harness.llm.Api
+    /// The rest of the response under way.
+    body: Option<std.bytes.Bytes> = Option.None
+    timer: bool = false
+    running: Vec<u64> = []
+    /// Everything the user sent.
+    sent: Vec<str> = []
+    quit: bool = false
+    screen: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+priv fn World.new(api: harness.llm.Api, plain: bool) -> World {
+    World { s: Session.new(harness.agent.test_agent(api), plain), api }
+}
+
+/// What the server makes of a request. (Some calls are empty, some no JSON.)
+priv fn World.reply(w: World, mut t: std.Tape, calls: bool) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    let n = if calls { t.pick(4) } else { 0 }
+    if n == 0 || t.bool() { b.push_str(harness.agent.test_text(w.api, "it says 漢字 and more")) }
+    for i in 0..n { b.push_str(harness.agent.test_call(w.api, i, if t.pick(5) == 0 { "wish" } else { "bash" }, match t.pick(6) { 0 => " ", 1 => "a\\\"", _ => "ls" })) }
+    b.push_str(harness.agent.test_end(w.api, if n > 0 { "tool_use" } else if t.pick(6) == 0 { "max_tokens" } else { "end_turn" }))
+    b
+}
+
+/// Does what the session asks for, as `main` does.
+priv fn World.obey(mut w: World, mut t: std.Tape, calls: bool) -> bool {
+    let ok = true
+    for e in std.mem.take(mut w.s.todo) {
+        match e {
+            .Send => {
+                ok = ok && w.s.agent.is_sound() && harness.llm.is_object(w.s.agent.request().body.to_str() ?? "")
+                w.body = .Some(w.reply(mut t, calls))
+            }
+            .HangUp => w.body = .None,
+            .Timer { .. } => w.timer = true,
+            // One at a time in each place.
+            .Run { nth, .. } => { ok = ok && !w.running.contains(nth); w.running.push(nth) }
+            .Kill => w.running = [],
+            .Quit { .. } => w.quit = true,
+        }
+    }
+    w.s.paint()
+    w.screen.push_bytes(w.s.out)
+    w.s.out.clear()
+    ok && w.s.agent.is_sound()
+}
+
+/// The world moves on by one event, if there is one to come.
+priv fn World.tick(mut w: World, mut t: std.Tape, breaks: bool) -> bool {
+    if w.timer && (w.body is .None || t.bool()) {
+        w.timer = false
+        w.s.timer()
+        return true
+    }
+    if w.running.len() > 0 {
+        let i = t.pick(w.running.len())
+        let nth = w.running[i]
+        if t.bool() { w.s.output(nth, b"line\nmore\xff\x1b[2J") }
+        w.running.retain { n => n != nth }
+        w.s.exited(nth, if t.bool() { "" } else { "exit status 1" })
+        return true
+    }
+    if std.mem.replace(mut w.body, .None) is .Some(body) {
+        if breaks && t.pick(4) == 0 {
+            w.s.ended(.Some(harness.llm.Error { message: "gone", transient: t.bool() }))
+            return true
+        }
+        let n = std.num.min(1 + t.pick(400), body.len())
+        let part = body.view_of()[..n].to_vec()
+        body.consume(n)
+        w.s.body(part)
+        if body.len() > 0 { w.body = .Some(move body) } else { w.s.ended(.None) }
+        return true
+    }
+    false
+}
+
+/// Whether every message of the user is somewhere: said, waiting, or back in the input.
+priv fn World.has_all(w: World) -> bool {
+    let all = w.s.editor.text.clone()
+    for q in w.s.agent.said { all.push("\n$q") }
+    for m in w.s.agent.log { if m is .User(parts) { for p in parts { all.push("\n$p") } } }
+    for m in w.sent { if !all.contains(m) { return false } }
+    true
+}
+
+priv fn World.user(mut w: World, mut t: std.Tape) {
+    match t.pick(8) {
+        0 | 1 | 2 => {
+            // (With what a stopped turn gave back, if anything.)
+            let m = "<message ${w.sent.len()}>"
+            w.s.keys("$m\r")
+            w.sent.push(move m)
+        }
+        3 => w.s.keys("\x1b"),
+        4 => w.s.keys("\x1b[A"),
+        5 => w.s.keys("\x1b[B"),
+        6 => w.s.resize(t.pick(24), t.pick(68)),
+        _ => w.s.keys("/usage\r"),
+    }
+}
+
+test "whatever happens, conversations stay sound, no message is lost and every turn ends" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    for _ in 0..40 {
+        let w = World.new(if t.bool() { .Anthropic } else { .OpenAi }, false)
+        for step in 0..60 {
+            // (/usage typed behind other text is a message as well.)
+            if t.pick(3) == 0 { w.user(mut t) } else { let _ = w.tick(mut t, true) }
+            assert w.obey(mut t, true)
+            assert w.has_all()
+        }
+        // Nobody types any more, and the model has what it wanted.
+        let left: u64 = 400
+        while w.tick(mut t, false) {
+            assert w.obey(mut t, false) && w.has_all()
+            left -= 1
+            assert left > 0
+        }
+        assert !w.s.agent.is_busy() && w.s.agent.said.len() == 0 && w.s.status == ""
+        for j in w.s.jobs { assert j is .None }
+        // Nothing a command wrote got to the terminal as it was.
+        assert !w.screen.to_str()?.contains("\x1b[2J")
+    }
+}
+
+test "in a pipe there is the answer and nothing else" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    for _ in 0..40 {
+        let w = World.new(.Anthropic, true)
+        w.s.say("hello")
+        let left: u64 = 300
+        while w.obey(mut t, left > 200) && w.tick(mut t, false) && left > 0 { left -= 1 }
+        assert left > 0 && w.quit
+        for line in w.screen.to_str()?.split("\n") {
+            assert line == "" || line == "it says 漢字 and more" || line.starts_with("harness: ")
+        }
+    }
+}
+
+test "Escape gives back what waited; the call it stopped is answered" {
+    let t = std.tape.fresh(1)
+    let w = World.new(.Anthropic, false)
+    w.s.say("one")
+    w.s.body("${harness.agent.test_call(w.api, 0, "bash", "sleep 9")}${harness.agent.test_end(w.api, "tool_use")}")
+    assert w.obey(mut t, false) && w.running == [0]
+    w.s.keys("two\rthree\r\x1b")
+    assert w.obey(mut t, false) && w.running.len() == 0
+    assert w.s.editor.text == "two\nthree" && !w.s.agent.is_busy()
+    assert match w.s.agent.log[2] { .Tools(a) => a[0].text == harness.agent.CANCELLED, _ => false }
+}
+
+test "usage and commands" {
+    let w = World.new(.Anthropic, false)
+    w.s.keys("/effort high\r/effort wrong\r/model claude-haiku-4-5\r/nothing\r/quit\r")
+    assert w.s.agent.prompt.model == "claude-haiku-4-5" && w.s.agent.prompt.effort == ""
+    w.s.paint()
+    let out = w.s.out.to_str()?
+    assert out.contains("effort: high") && out.contains("one of: low, medium, high, xhigh, max") && out.contains("/usage")
+    assert w.s.todo == [.Quit { status: 0 }]
+}

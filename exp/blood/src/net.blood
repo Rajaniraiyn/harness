@@ -1,0 +1,187 @@
+/// HTTP through the system's libcurl: its TLS, certificates, proxies and HTTP/2. One thread waits
+/// for everything at once: `curl_multi_poll` takes the terminal and the commands along.
+namespace harness.net
+
+pub extern service Curl {
+    fn multi_init() -> u64 = "curl_multi_init"
+    fn multi_add(m: u64, h: u64) -> i32 = "curl_multi_add_handle"
+    fn multi_remove(m: u64, h: u64) -> i32 = "curl_multi_remove_handle"
+    fn multi_perform(m: u64, mut running: CInt) -> i32 = "curl_multi_perform"
+    fn multi_poll(m: u64, mut fds: [Wait], timeout_ms: i32, mut ready: CInt) -> i32 = "curl_multi_poll"
+    fn multi_info(m: u64, mut left: CInt) -> Option<std.ffi.Ptr<Info>> = "curl_multi_info_read"
+    fn init() -> u64 = "curl_easy_init"
+    fn cleanup(h: u64) = "curl_easy_cleanup"
+    fn pause(h: u64, how: i32) -> i32 = "curl_easy_pause"
+    fn set_long(h: u64, option: i32, ...value: i64) -> i32 = "curl_easy_setopt"
+    fn set_text(h: u64, option: i32, ...value: std.ffi.CStr) -> i32 = "curl_easy_setopt"
+    fn set_word(h: u64, option: i32, ...value: u64) -> i32 = "curl_easy_setopt"
+    fn get_long(h: u64, what: i32, ...mut value: CLong) -> i32 = "curl_easy_getinfo"
+    fn error(code: i32) -> std.ffi.CStr = "curl_easy_strerror"
+    fn slist_append(list: u64, line: std.ffi.CStr) -> u64 = "curl_slist_append"
+    fn slist_free(list: u64) = "curl_slist_free_all"
+    @c_symbol("harness_on_body") fn on_body_symbol() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, u64, u64, std.ffi.MutPtr<Box>) -> u64>
+}
+
+pub extern service CMem {
+    fn malloc(size: u64) -> u64 = "malloc"
+    fn free(at: u64) = "free"
+    fn store(to: std.ffi.MutPtr<u8>, from: std.ffi.Ptr<u8>, n: u64) -> u64 = "memcpy"
+    fn load(@ptr mut to: [u8], from: std.ffi.Ptr<u8>, n: u64) -> u64 = "memcpy"
+}
+
+@repr(C) @derive(Copy) struct CInt { value: i32 }
+@repr(C) @derive(Copy) struct CLong { value: i64 }
+/// `struct curl_waitfd`
+@repr(C) @derive(Copy) pub struct Wait { pub fd: i32, pub events: i16, pub ready: i16 }
+/// `struct CURLMsg`
+@repr(C) @derive(Copy) struct Info { what: i32, handle: u64, code: i32 }
+
+/// What curl writes the body to, in memory of C's: `ROOM` bytes follow it. When they are full curl
+/// has to wait, and with it the server.
+@repr(C) @derive(Copy) struct Box { len: u64, is_full: u64 }
+
+const ROOM: u64 = 65_536
+const HEADER: u64 = 16
+
+// curl/curl.h; these numbers do not change.
+const WRITEDATA: i32 = 10_001
+const URL: i32 = 10_002
+const HTTPHEADER: i32 = 10_023
+const COPYPOSTFIELDS: i32 = 10_165
+const WRITEFUNCTION: i32 = 20_011
+const POSTFIELDSIZE_LARGE: i32 = 30_120
+const LOW_SPEED_LIMIT: i32 = 19
+const LOW_SPEED_TIME: i32 = 20
+const NOSIGNAL: i32 = 99
+const CONNECTTIMEOUT: i32 = 78
+const TCP_KEEPALIVE: i32 = 213
+const RESPONSE_CODE: i32 = 0x200002
+const RETRY_AFTER: i32 = 0x600039
+const WRITE_PAUSE: u64 = 0x10000001
+
+@c_fn("harness_on_body")
+pub fn on_body(from: std.ffi.Ptr<u8>, size: u64, count: u64, to: std.ffi.MutPtr<Box>) -> u64 {
+    let n = size * count
+    provide { std.Unsafe, CMem } {
+        let b = to.read()
+        // (curl hands out 16 KB at most.)
+        if n > ROOM - b.len {
+            to.write(Box { is_full: 1, ..b })
+            return WRITE_PAUSE
+        }
+        let _ = CMem.store(std.ffi.MutPtr.from_raw<u8>(to.raw() + HEADER + b.len), from, n)
+        to.write(Box { len: b.len + n, ..b })
+    }
+    n
+}
+
+/// One request at a time.
+pub struct Net {
+    priv multi: u64
+    priv handle: u64 = 0
+    priv headers: u64 = 0
+    priv box: u64
+    /// The body of a response that is no stream.
+    priv refusal: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+/// How a response ended.
+pub enum End { Running, Over(Option<harness.llm.Error>) }
+
+pub fn Net.open() -> Net needs { Curl, CMem } {
+    Net { multi: Curl.multi_init(), box: CMem.malloc(HEADER + ROOM) }
+}
+
+/// Waits until something happens, at most `timeout_ms`.
+pub fn Net.wait(n: Net, mut fds: [Wait], timeout_ms: i32) needs { Curl } {
+    let ready = CInt { value: 0 }
+    let _ = Curl.multi_poll(n.multi, mut fds, timeout_ms, mut ready)
+}
+
+pub fn Net.send(mut n: Net, r: harness.llm.Request) needs { Curl, CMem, std.Unsafe } {
+    n.hang_up()
+    let h = Curl.init()
+    std.ffi.MutPtr.from_raw<Box>(n.box).write(Box { len: 0, is_full: 0 })
+    provide { std.mem.Arena } {
+        for line in r.headers { n.headers = Curl.slist_append(n.headers, c_text(line)) }
+        for line in ["content-type: application/json", "accept: text/event-stream", "user-agent: harness/0.1"] {
+            n.headers = Curl.slist_append(n.headers, c_text(line))
+        }
+        let _ = Curl.set_text(h, URL, c_text(r.url))
+        let _ = Curl.set_long(h, POSTFIELDSIZE_LARGE, r.body.len().to_i64())
+        let _ = Curl.set_text(h, COPYPOSTFIELDS, std.ffi.CStr.from_bytes(r.body) ?? c"")
+    }
+    let _ = Curl.set_word(h, HTTPHEADER, n.headers)
+    let _ = Curl.set_word(h, WRITEDATA, n.box)
+    let _ = Curl.set_word(h, WRITEFUNCTION, Curl.on_body_symbol().raw())
+    let _ = Curl.set_long(h, NOSIGNAL, 1)
+    let _ = Curl.set_long(h, CONNECTTIMEOUT, 30)
+    let _ = Curl.set_long(h, TCP_KEEPALIVE, 1)
+    // A server that says nothing for five minutes is gone (both APIs send pings).
+    let _ = Curl.set_long(h, LOW_SPEED_LIMIT, 1)
+    let _ = Curl.set_long(h, LOW_SPEED_TIME, 300)
+    let _ = Curl.multi_add(n.multi, h)
+    n.handle = h
+}
+
+/// (What has a NUL in it is no header and no URL.)
+priv fn c_text(s: str) -> std.ffi.CStr needs { std.mem.Arena } { std.ffi.CStr.from_str(s) ?? c"" }
+
+pub fn Net.hang_up(mut n: Net) needs { Curl } {
+    if n.handle != 0 {
+        let _ = Curl.multi_remove(n.multi, n.handle)
+        Curl.cleanup(n.handle)
+    }
+    if n.headers != 0 { Curl.slist_free(n.headers) }
+    n.handle = 0
+    n.headers = 0
+    n.refusal.clear()
+}
+
+/// Moves what curl wrote into `into`.
+priv fn take(n: Net, mut into: std.bytes.Bytes) needs { Curl, CMem, std.Unsafe } {
+    let at = std.ffi.MutPtr.from_raw<Box>(n.box)
+    let b = at.read()
+    if b.len > 0 {
+        let from = into.len()
+        into.resize(from + b.len, 0)
+        let _ = CMem.load(mut into.slice_mut(from, from + b.len), std.ffi.Ptr.from_raw<u8>(n.box + HEADER), b.len)
+    }
+    at.write(Box { len: 0, is_full: 0 })
+    if b.is_full != 0 { let _ = Curl.pause(n.handle, 0) }
+}
+
+priv fn info(h: u64, what: i32) -> u64 needs { Curl } {
+    let v = CLong { value: 0 }
+    if Curl.get_long(h, what, mut v) == 0 && v.value > 0 { v.value.to_u64() } else { 0 }
+}
+
+/// Moves everything on; `body` gets what has arrived.
+pub fn Net.perform(mut n: Net, mut body: std.bytes.Bytes) -> End needs { Curl, CMem, std.Unsafe } {
+    if n.handle == 0 { return .Running }
+    let count = CInt { value: 0 }
+    let _ = Curl.multi_perform(n.multi, mut count)
+    let status = info(n.handle, RESPONSE_CODE)
+    if status >= 400 {
+        take(n, mut n.refusal)
+        // (No message is that long.)
+        n.refusal.truncate(100_000)
+    } else {
+        take(n, mut body)
+    }
+    // (CURLMSG_DONE is the only message there is.)
+    let .Some(m) = Curl.multi_info(n.multi, mut count) else { return .Running }
+    let code = m.read().code
+    let wait_ms = info(n.handle, RETRY_AFTER).saturating_mul(1000)
+    let error: Option<harness.llm.Error> = if status >= 400 {
+        .Some(harness.llm.refusal(status, n.refusal, wait_ms))
+    } else if code != 0 {
+        // 3: a malformed URL, 60: a certificate that is not to be trusted. No use to try again.
+        let why = Curl.error(code).to_str() ?? "no connection"
+        .Some(harness.llm.Error { message: why, transient: code != 3 && code != 60 })
+    } else {
+        .None
+    }
+    n.hang_up();
+    .Over(move error)
+}

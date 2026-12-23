@@ -1,0 +1,243 @@
+/// The agent loop: replies in, tool calls and the next request out. A state machine without I/O or
+/// clock. `agent_tests.blood` checks a model of it in every state it can get into, and that this
+/// code follows the model.
+namespace harness.agent
+
+/// How often a request was sent again after a passing failure.
+pub type Retry = u64 where self <= 4
+/// How long to wait before that, in milliseconds.
+pub type Wait = u64 where self <= 60_000
+
+pub const CANCELLED: str = "The user cancelled this."
+
+@derive(Copy, Eq, Show)
+pub enum State {
+    Idle,
+    /// A request is out.
+    Calling(u64),
+    /// Until `retry`.
+    Waiting(u64),
+    /// The last reply's calls run.
+    Running,
+}
+
+/// How a turn ended.
+@derive(Eq)
+pub enum Outcome { Finished, Length, Refused(str), Stopped(str), Failed(str) }
+
+/// What to do next.
+@derive(Eq)
+pub enum Step {
+    /// Nothing yet.
+    Go,
+    /// Send `request`; report with `bytes` and `ended`.
+    Send,
+    /// The request failed but may work later: wait, then `retry`.
+    Pause { ms: Wait, why: str },
+    /// Run the calls that have no answer yet, all at once; report each with `answer`.
+    Run,
+    Done(Outcome),
+}
+
+/// A conversation and where it stands.
+pub struct Agent {
+    pub provider: harness.llm.Provider
+    pub prompt: harness.llm.Prompt
+    /// Everything said so far. It is only ever added to: so the provider's cache stays good.
+    pub log: Vec<harness.llm.Message> = []
+    pub state: State = State.Idle
+    /// The reply under way.
+    pub draft: harness.llm.Draft
+    /// Of the calls that run, the answers there are.
+    pub answers: Vec<Option<harness.llm.Answer>> = []
+    /// Said during the turn, for the next request.
+    pub said: Vec<str> = []
+    pub total: harness.llm.Usage = harness.llm.Usage {}
+}
+
+pub fn Agent.new(move provider: harness.llm.Provider, move prompt: harness.llm.Prompt) -> Agent {
+    let draft = harness.llm.Draft.new(provider)
+    Agent { provider, prompt, draft }
+}
+
+pub fn Agent.is_busy(a: Agent) -> bool { !(a.state is .Idle) }
+
+/// What to send. (No provider takes a conversation with a call that has no answer.)
+pub fn Agent.request(a: Agent) -> harness.llm.Request {
+    assert a.is_sound()
+    harness.llm.request(a.provider, a.prompt, a.log)
+}
+
+/// Say something: a turn begins, or the one under way takes it along with its next request.
+pub fn Agent.say(mut a: Agent, move text: str) -> Step {
+    a.said.push(move text)
+    if a.is_busy() { return .Go }
+    a.send(0)
+}
+
+/// Start over.
+pub fn Agent.clear(mut a: Agent) requires !a.is_busy() {
+    a.log = []
+    a.said = []
+}
+
+priv fn Agent.send(mut a: Agent, retry: Retry) -> Step {
+    if a.said.len() > 0 { a.log.push(.User(std.mem.take(mut a.said))) }
+    a.draft = harness.llm.Draft.new(a.provider)
+    a.state = .Calling(retry);
+    .Send
+}
+
+/// Bytes of the response's body, cut anywhere; `show` gets what they add.
+pub fn Agent.bytes(mut a: Agent, src: [u8], mut show: Vec<harness.llm.Delta>) -> Step {
+    if !(a.state is .Calling(_)) { return .Go }
+    let error: Option<harness.llm.Error> = .None
+    try { a.draft.bytes(src, mut show)? } catch { harness.llm.Error { message, transient, wait_ms } => error = .Some(harness.llm.Error { message, transient, wait_ms }) }
+    if error is .Some(_) { return a.ended(move error) }
+    if a.draft.is_done { a.ended(.None) } else { .Go }
+}
+
+/// The response is over, or failed at any point: no connection, an error status, a cut body.
+pub fn Agent.ended(mut a: Agent, move error: Option<harness.llm.Error>) -> Step {
+    let .Calling(retries) = a.state else { return .Go }
+    let failed: Option<harness.llm.Error> = if a.draft.is_done || error is .Some(_) {
+        move error
+    } else {
+        .Some(harness.llm.Error { message: "the connection closed in the middle of the reply", transient: true })
+    }
+    let reply = std.mem.replace(mut a.draft, harness.llm.Draft.new(a.provider)).reply
+    harness.price.apply(a.provider, a.prompt.model, mut reply.usage)
+    a.total.add(reply.usage)
+    match failed {
+        .None => a.replied(move reply),
+        .Some(e) => {
+            // Once something was said, asking again would say it twice.
+            if e.transient && reply.blocks.len() == 0 && retries < 4 {
+                a.state = .Waiting(retries)
+                let ms = if e.wait_ms > 0 { e.wait_ms } else { 500 << retries }
+                return .Pause { ms: Wait(std.num.min(ms, 60_000)), why: e.message.clone() }
+            }
+            a.interrupted(move reply)
+            .Done(.Failed(e.message.clone()))
+        }
+    }
+}
+
+/// The wait is over.
+pub fn Agent.retry(mut a: Agent) -> Step {
+    let .Waiting(retries) = a.state else { return .Go }
+    a.send(Retry(retries + 1))
+}
+
+/// The input of call `nth`, if it still has to run.
+pub fn Agent.pending(a: Agent, nth: u64) -> Option<str> {
+    if !(a.state is .Running) || nth >= a.answers.len() || a.answers[nth] is .Some(_) { return .None }
+    match a.log[a.log.len() - 1] {
+        .Assistant(reply) => reply.call(nth).map({ move b => b.text }),
+        _ => .None,
+    }
+}
+
+/// Call `nth` is done. An answer nobody waits for is ignored.
+pub fn Agent.answer(mut a: Agent, nth: u64, move answer: harness.llm.Answer) -> Step {
+    if !(a.state is .Running) || nth >= a.answers.len() || a.answers[nth] is .Some(_) { return .Go }
+    a.answers[nth] = .Some(move answer)
+    a.go_on()
+}
+
+/// Ask again once every call has its answer.
+priv fn Agent.go_on(mut a: Agent) -> Step {
+    for x in a.answers { if x is .None { return .Go } }
+    a.log_answers()
+    a.send(0)
+}
+
+priv fn Agent.log_answers(mut a: Agent) {
+    let all: Vec<harness.llm.Answer> = []
+    let answers = std.mem.take(mut a.answers)
+    for x in move answers { all.push(x ?? harness.llm.Answer { text: CANCELLED, is_error: true }) }
+    a.log.push(.Tools(move all))
+}
+
+/// Stop the turn. What was said stays; calls without an answer get one saying so. What no request
+/// took is given back.
+pub fn Agent.cancel(mut a: Agent) -> Vec<str> {
+    match a.state {
+        .Idle | .Waiting(_) => {}
+        .Calling(_) => {
+            let reply = std.mem.replace(mut a.draft, harness.llm.Draft.new(a.provider)).reply
+            harness.price.apply(a.provider, a.prompt.model, mut reply.usage)
+            a.total.add(reply.usage)
+            a.interrupted(move reply)
+        }
+        .Running => a.log_answers(),
+    }
+    a.state = .Idle
+    std.mem.take(mut a.said)
+}
+
+/// Keep what there is of a reply that was cut, but for its calls: they were not finished, or not
+/// meant to be run.
+priv fn Agent.interrupted(mut a: Agent, move reply: harness.llm.Reply) {
+    a.state = .Idle
+    reply.stop = .Unfinished
+    reply.blocks.retain { b => b.kind is .Text && b.text.len() > 0 }
+    if reply.blocks.len() > 0 { a.log.push(.Assistant(move reply)) }
+}
+
+/// A complete reply: run its calls, or hand the word back.
+priv fn Agent.replied(mut a: Agent, move reply: harness.llm.Reply) -> Step {
+    let outcome: Outcome = match reply.stop {
+        .Length => .Length,
+        .Refused(why) => .Refused(why.clone()),
+        .Other(why) => .Stopped(why.clone()),
+        _ => .Finished,
+    }
+    // A reply that was cut or withdrawn asks for nothing.
+    if !(outcome is .Finished) {
+        a.interrupted(move reply)
+        return .Done(move outcome)
+    }
+    a.answers = []
+    for b in reply.blocks {
+        if !(b.kind is .Call) { continue }
+        // What cannot be run is answered here.
+        a.answers.push(if b.name != a.prompt.tool.name {
+            .Some(harness.llm.Answer { text: "There is no tool named ${b.name}.", is_error: true })
+        } else if !harness.llm.is_object(b.text) {
+            .Some(harness.llm.Answer { text: "INVALID_JSON: the input is not a JSON object.", is_error: true })
+        } else {
+            .None
+        })
+    }
+    if reply.blocks.len() > 0 { a.log.push(.Assistant(move reply)) }
+    if a.answers.len() > 0 {
+        a.state = .Running
+        let step = a.go_on()
+        return if step is .Go { .Run } else { move step }
+    }
+    // Said in the meantime: the turn goes on with it.
+    if a.said.len() > 0 { return a.send(0) }
+    a.state = .Idle;
+    .Done(.Finished)
+}
+
+/// Whether the conversation is one a provider takes: each reply with calls is followed by as many
+/// answers, and answers come nowhere else.
+pub fn Agent.is_sound(a: Agent) -> bool {
+    let open: u64 = 0
+    for m in a.log {
+        match m {
+            .Tools(all) => {
+                if open == 0 || all.len() != open { return false }
+                open = 0
+            }
+            .User(parts) => if open > 0 || parts.len() == 0 { return false },
+            .Assistant(reply) => {
+                if open > 0 || reply.blocks.len() == 0 { return false }
+                open = reply.calls()
+            }
+        }
+    }
+    if a.state is .Running { open > 0 && open == a.answers.len() } else { open == 0 }
+}

@@ -1,0 +1,86 @@
+/// The input line: text and a cursor, which is always between two characters as people see them.
+namespace harness.edit
+
+@derive(Eq)
+pub struct Editor {
+    pub text: str = ""
+    pub at: u64 = 0
+}
+
+pub fn Editor.set(mut e: Editor, move text: str) {
+    e.at = text.len()
+    e.text = move text
+}
+
+pub fn Editor.insert(mut e: Editor, more: str) {
+    let next: str = e.text[..e.at].clone()
+    next.push(more)
+    let at = next.len()
+    next.push(e.text[e.at..])
+    e.text = move next
+    e.at = at
+}
+
+/// Removes what is between the cursor and `to`.
+priv fn Editor.cut(mut e: Editor, to: u64) {
+    let from = std.num.min(e.at, to)
+    let end = std.num.max(e.at, to)
+    let next: str = e.text[..from].clone()
+    next.push(e.text[end..])
+    e.text = move next
+    e.at = from
+}
+
+priv fn Editor.left(e: Editor) -> u64 { if e.at == 0 { 0 } else { std.text.prev_grapheme(e.text, e.at) } }
+priv fn Editor.right(e: Editor) -> u64 { if e.at >= e.text.len() { e.at } else { std.text.next_grapheme(e.text, e.at) } }
+
+priv fn Editor.word_left(e: Editor) -> u64 {
+    let b: [u8] = e.text
+    let i = e.at
+    while i > 0 && b[i - 1] <= ' ' { i -= 1 }
+    while i > 0 && b[i - 1] > ' ' { i -= 1 }
+    i
+}
+
+priv fn Editor.word_right(e: Editor) -> u64 {
+    let b: [u8] = e.text
+    let i = e.at
+    while i < b.len() && b[i] <= ' ' { i += 1 }
+    while i < b.len() && b[i] > ' ' { i += 1 }
+    i
+}
+
+priv fn Editor.line_start(e: Editor) -> u64 {
+    let b: [u8] = e.text
+    let i = e.at
+    while i > 0 && b[i - 1] != '\n' { i -= 1 }
+    i
+}
+
+priv fn Editor.line_end(e: Editor) -> u64 {
+    let b: [u8] = e.text
+    let i = e.at
+    while i < b.len() && b[i] != '\n' { i += 1 }
+    i
+}
+
+/// Whether the key was one for editing.
+pub fn Editor.key(mut e: Editor, k: harness.keys.Key) -> bool {
+    match k {
+        .Text(s) => e.insert(s),
+        .NewLine => e.insert("\n"),
+        .Backspace => e.cut(e.left()),
+        .Delete => e.cut(e.right()),
+        .WordBack => e.cut(e.word_left()),
+        .KillStart => e.cut(e.line_start()),
+        .KillEnd => e.cut(e.line_end()),
+        .Left => e.at = e.left(),
+        .Right => e.at = e.right(),
+        .WordLeft => e.at = e.word_left(),
+        .WordRight => e.at = e.word_right(),
+        .Home => e.at = e.line_start(),
+        .End => e.at = e.line_end(),
+        _ => return false,
+    }
+    true
+}

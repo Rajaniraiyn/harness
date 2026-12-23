@@ -1,0 +1,24 @@
+namespace harness.edit
+
+test "the cursor stays between characters whatever is typed" {
+    verify.property(trials: 1000, name: "edit") { mut t =>
+        let e = Editor {}
+        let ok = true
+        for _ in 0..t.pick(40) {
+            let keys: Vec<harness.keys.Key> = [.NewLine, .Backspace, .Delete, .WordBack, .KillStart, .KillEnd, .Left, .Right, .WordLeft, .WordRight, .Home, .End]
+            let k: harness.keys.Key = if t.bool() { .Text(harness.text.test_text(mut t, 5)) } else { keys[t.pick(keys.len())].clone() }
+            let _ = e.key(k)
+            let b: [u8] = e.text
+            // (Not in the middle of a character's bytes.)
+            ok = ok && e.at <= b.len() && (e.at == b.len() || b[e.at] & 0xc0 != 0x80)
+        }
+        ok
+    }
+}
+
+test "words and lines" {
+    let e = Editor {}
+    for k in [harness.keys.Key.Text("one two\nthree"), .WordBack, .Backspace, .WordLeft, .KillEnd] { assert e.key(k) }
+    assert e == Editor { text: "one ", at: 4 }
+    assert e.key(.KillStart) && e.text == "" && !e.key(.Enter)
+}
