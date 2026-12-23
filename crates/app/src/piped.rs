@@ -207,8 +207,14 @@ async fn answer(term: &mut dyn Terminal, core: &mut Core) -> io::Result<bool> {
 
 /// `s` without control characters other than line feed and tab.
 pub(crate) fn plain(s: &str, out: &mut String) {
-    out.extend(
-        s.chars()
-            .filter(|&c| c == '\n' || c == '\t' || !c.is_control()),
-    );
+    // Whole replies come through here, nearly always without any. (What
+    // starts with C2 is U+0080 to U+00BF, the first half of it controls.)
+    let suspect = |b| matches!(b, 0..=8 | 11..=31 | 0x7f | 0xc2);
+    if !s.bytes().any(suspect) {
+        return out.push_str(s);
+    }
+    let control = |c: char| c.is_control() && !matches!(c, '\n' | '\t');
+    for run in s.split(control) {
+        out.push_str(run);
+    }
 }

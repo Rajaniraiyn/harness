@@ -132,6 +132,20 @@ pub(crate) fn prop_output(tools: &[Vec<String>], order: &[u8]) {
 mod tests {
     use super::*;
 
+    /// Every character: alone, and between others.
+    #[test]
+    fn plain_leaves_out_controls_only() {
+        for c in '\0'..='\u{2fff}' {
+            for around in ["", "a\u{e9}\n"] {
+                let kept = c == '\n' || c == '\t' || !c.is_control();
+                let mut out = String::new();
+                crate::piped::plain(&format!("{around}{c}{around}"), &mut out);
+                let c = if kept { c.to_string() } else { String::new() };
+                assert_eq!(out, format!("{around}{c}{around}"));
+            }
+        }
+    }
+
     #[test]
     fn mention_round_trip() {
         bolero::check!()
