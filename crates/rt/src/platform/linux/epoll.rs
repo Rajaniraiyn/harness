@@ -3,9 +3,8 @@
 //! Edge-triggered registrations never disarm, so [`IoSource::arm`] is a
 //! no-op. Registrations are keyed by a slab token (`generation << 32 |
 //! index`) in `epoll_event.u64`, never by fd, so a stale event for a closed
-//! or reused fd cannot reach another registration. The timer drivers'
-//! timerfds share the epoll set under reserved tokens at the top of the
-//! token space, as does an eventfd for [`launch`].
+//! or reused fd cannot reach another registration. The timer
+//! driver's timerfd shares the epoll set under the reserved [`TIMER_TOKEN`].
 //!
 //! Every waker call is [`contain`]ed: one panicking waker neither stops this
 //! thread (every registration's only event source) nor costs other wakes.
@@ -15,10 +14,8 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
-use qos::Qos;
 use rustix::buffer::spare_capacity;
 use rustix::event::epoll::{self, EventData, EventFlags};
-use rustix::event::{EventfdFlags, eventfd};
 use rustix::io::Errno;
 
 use crate::io::ready_bits;
@@ -30,15 +27,12 @@ pub(crate) type RawIo = RawFd;
 /// The descriptor a registration owns.
 pub(crate) type OwnedIo = OwnedFd;
 
-/// The reactor only drains events, calls wakers and creates threads.
+/// The reactor only drains events and calls wakers.
 const REACTOR_STACK: usize = 64 << 10;
 /// Events per `epoll_wait`.
 const EVENTS: usize = 64;
-/// epoll token of the [`launch`] eventfd (below the timer tokens).
-const LAUNCH_TOKEN: u64 = u64::MAX - 8;
-
-/// A thread-creating job for the epoll thread.
-pub(super) type Launch = Box<dyn FnOnce() + Send>;
+/// epoll token of the timer driver's timerfd.
+pub(super) const TIMER_TOKEN: u64 = u64::MAX;
 
 /// One owned fd in the process epoll set (closed after its `EPOLL_CTL_DEL`).
 #[derive(Debug)]
@@ -48,7 +42,7 @@ pub(crate) struct OsIo {
 }
 
 impl IoSource for OsIo {
-    fn new(fd: OwnedIo, interest: Interest, ready: &Arc<RegReady>, _qos: Qos) -> io::Result<Self> {
+    fn new(fd: OwnedIo, interest: Interest, ready: &Arc<RegReady>) -> io::Result<Self> {
         let r = reactor()?;
         let token = r.slab().insert(Arc::clone(ready));
         if let Err(e) = r.add(fd.as_fd(), interest_to_events(interest), token) {
@@ -86,14 +80,11 @@ pub(super) struct Reactor {
     started: AtomicBool,
     epfd: OwnedFd,
     slab: Mutex<Slab>,
-    /// Signals queued [`launch`] jobs.
-    launch_fd: OwnedFd,
-    launches: Mutex<Vec<Launch>>,
 }
 
 /// Registrations by token. A slot whose generation is spent is retired
 /// rather than reused, so a stale token never matches again and no token
-/// reaches the reserved range above [`MAX_TOKEN`].
+/// reaches [`TIMER_TOKEN`].
 #[derive(Default)]
 pub(super) struct Slab {
     entries: Vec<(u32, Option<Arc<RegReady>>)>,
@@ -102,12 +93,9 @@ pub(super) struct Slab {
 
 /// The last generation a slot is used with (retired after it).
 const LAST_GENERATION: u32 = u32::MAX - 1;
-/// The largest slab token; the reserved ones are above it.
+/// The largest slab token; [`TIMER_TOKEN`] is above it.
 const MAX_TOKEN: u64 = (LAST_GENERATION as u64) << 32 | u32::MAX as u64;
-const _: () = assert!(
-    MAX_TOKEN < LAUNCH_TOKEN && (crate::time::CLASSES as u64) <= u64::MAX - LAUNCH_TOKEN,
-    "rt: reserved epoll tokens overlap"
-);
+const _: () = assert!(MAX_TOKEN < TIMER_TOKEN, "rt: epoll tokens overlap");
 
 impl Slab {
     /// # Panics
@@ -161,26 +149,9 @@ pub(super) fn reactor() -> io::Result<&'static Reactor> {
     Ok(r)
 }
 
-/// Run `job` (which creates a thread) on the epoll thread, so the new thread
-/// starts in its class rather than the caller's. Returns `job` if there is
-/// no epoll thread to run it.
-pub(super) fn launch(job: Launch) -> Result<(), Launch> {
-    let Ok(r) = reactor() else {
-        return Err(job);
-    };
-    r.launches
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .push(job);
-    // Fails only when the counter would overflow: a wake is pending anyway.
-    let _ = rustix::io::write(&r.launch_fd, &1u64.to_ne_bytes());
-    Ok(())
-}
-
 impl Reactor {
     /// Start the `rt-epoll` thread, once; a failed start leaves it to the
-    /// next caller, which gets the error meanwhile. It inherits the class of
-    /// its creator: one this crate never moved (workers start it first).
+    /// next caller, which gets the error meanwhile.
     #[cold]
     fn start(&'static self) -> io::Result<()> {
         if self
@@ -190,36 +161,17 @@ impl Reactor {
         {
             return Ok(());
         }
-        qos::spawn("rt-epoll", REACTOR_STACK, qos::Qos::Default, || self.run())
+        super::spawn_thread("rt-epoll", REACTOR_STACK, || self.run())
             .map(drop)
             .inspect_err(|_| self.started.store(false, Ordering::Release))
     }
 
     fn new() -> Result<Self, Errno> {
-        let r = Self {
+        Ok(Self {
             started: AtomicBool::new(false),
             epfd: epoll::create(epoll::CreateFlags::CLOEXEC)?,
             slab: Mutex::new(Slab::default()),
-            launch_fd: eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK)?,
-            launches: Mutex::new(Vec::new()),
-        };
-        epoll::add(
-            &r.epfd,
-            &r.launch_fd,
-            EventData::new_u64(LAUNCH_TOKEN),
-            EventFlags::IN | EventFlags::ET,
-        )?;
-        Ok(r)
-    }
-
-    /// Run the queued [`launch`] jobs.
-    fn run_launches(&self) {
-        let _ = rustix::io::read(&self.launch_fd, &mut [0u8; 8]);
-        let jobs =
-            std::mem::take(&mut *self.launches.lock().unwrap_or_else(PoisonError::into_inner));
-        for job in jobs {
-            contain(job);
-        }
+        })
     }
 
     fn slab(&self) -> MutexGuard<'_, Slab> {
@@ -246,16 +198,13 @@ impl Reactor {
                 Err(Errno::INTR) => continue,
                 Err(e) => panic!("rt: epoll_wait failed: {e}"),
             }
-            let mut timers = 0u8;
-            let mut launches = false;
+            let mut timer = false;
             {
                 let slab = self.slab();
                 for ev in &events {
                     let (token, bits) = (ev.data.u64(), ev.flags);
-                    if token == LAUNCH_TOKEN {
-                        launches = true;
-                    } else if let Some(i) = super::timerfd::driver_index(token) {
-                        timers |= 1 << i;
+                    if token == TIMER_TOKEN {
+                        timer = true;
                     } else if let Some(r) = slab.get(token) {
                         fire.push((Arc::clone(r), events_to_ready(bits)));
                     }
@@ -264,19 +213,14 @@ impl Reactor {
             // Wake outside the slab lock: wakers may (de)register. One lane
             // lock per batch of woken tasks, not per event.
             crate::runtime::batch_wakes(|| {
-                for (i, driver) in crate::time::DRIVERS.iter().enumerate() {
-                    if timers & (1 << i) != 0 {
-                        contain(|| driver.fire());
-                    }
+                if timer {
+                    contain(|| crate::time::DRIVER.fire());
                 }
                 for (r, bits) in fire.drain(..) {
                     // The last count of `r` drops wakers too: inside the boundary.
                     contain(move || r.mark(bits, 0));
                 }
             });
-            if launches {
-                self.run_launches();
-            }
         }
     }
 }
@@ -350,10 +294,7 @@ mod tests {
                 assert!(s.remove(t).is_some(), "live token removes");
                 dead.push(t);
             }
-            assert!(
-                live.iter().all(|&t| t <= MAX_TOKEN),
-                "below the reserved tokens"
-            );
+            assert!(live.iter().all(|&t| t <= MAX_TOKEN), "below the timer's");
         }
         assert!(
             dead.iter().all(|&t| s.get(t).is_none()),
@@ -375,10 +316,7 @@ mod tests {
         assert!(s.free.is_empty(), "and the slot retired");
         let b = s.insert(cell());
         assert_ne!(b as u32, a as u32, "a fresh slot");
-        assert!(
-            last <= MAX_TOKEN && b <= MAX_TOKEN,
-            "below the reserved tokens"
-        );
+        assert!(last <= MAX_TOKEN && b <= MAX_TOKEN, "below the timer's");
     }
 
     /// A cell whose last count is the slab's drops after the slab lock: a

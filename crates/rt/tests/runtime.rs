@@ -188,18 +188,6 @@ fn spawn_blocking_bounded() {
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "thread classes")]
-fn nested_spawn_keeps_runtime_qos() {
-    let rt = Builder::new().qos(qos::Qos::Utility).build();
-    let q = rt.block_on(rt.spawn(async { rt::spawn(async { qos::current() }).await }));
-    assert_eq!(
-        q,
-        Some(qos::Qos::Utility),
-        "workers run at the runtime's class"
-    );
-}
-
-#[test]
 fn shutdown_cancels_queued() {
     let rt = Builder::new().worker_ceiling(n(1)).build();
     let gate = Arc::new(std::sync::Barrier::new(2));

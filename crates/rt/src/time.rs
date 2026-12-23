@@ -1,7 +1,7 @@
-//! Timers: one process driver per [`Qos`] class, nudged by one OS alarm
+//! Timers: one driver for the process, nudged by one OS alarm
 //! (and, under the `sim` feature, the simulator's virtual timers).
 //!
-//! A [`Sleep`] is an entry in its driver's list, sorted by `(deadline, id)`
+//! A [`Sleep`] is an entry in the driver's list, sorted by `(deadline, id)`
 //! with the earliest last: inserted on the first pending poll, re-keyed on
 //! [`Sleep::reset`] and removed on drop, each a binary search and a short
 //! `memmove` under one lock (a program has tens of sleeps, not a hundred
@@ -25,8 +25,6 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
-use qos::Qos;
-
 use crate::clock::{Instant, real_now};
 use crate::platform;
 use crate::task::contain;
@@ -36,44 +34,16 @@ pub(crate) const FAR_FUTURE: Duration = Duration::from_hours(24 * 365 * 30);
 /// Below this, timers get no slack.
 pub(crate) const PRECISE_BELOW: Duration = Duration::from_millis(1);
 
-/// How late a timer may fire so the OS can batch wakeups, per [`Qos`]: the
-/// share of the delay (`delay >> shift`) and a cap.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Slack {
-    shift: u32,
-    cap: Duration,
-}
+/// The most a timer may be late (one Windows tick).
+pub(crate) const MAX_LEEWAY: Duration = Duration::from_millis(15);
 
-impl Slack {
-    /// `Background` 1/4 ≤ 100 ms, `Utility` 1/8 ≤ 50 ms, `Default` /
-    /// `UserInitiated` 1/16 ≤ 15 ms (one Windows tick), `UserInteractive`
-    /// 1/32 ≤ 1 ms (frame pacing, input).
-    pub(crate) const fn of(qos: Qos) -> Self {
-        let (shift, cap_ms) = match qos {
-            Qos::Background => (2, 100),
-            Qos::Utility => (3, 50),
-            Qos::Default | Qos::UserInitiated => (4, 15),
-            Qos::UserInteractive => (5, 1),
-        };
-        Self {
-            shift,
-            cap: Duration::from_millis(cap_ms),
-        }
-    }
-
-    /// The most any delay gets.
-    #[cfg(any(test, kani))]
-    pub(crate) const fn cap(self) -> Duration {
-        self.cap
-    }
-
-    /// Allowed lateness for `delay`; none below 1 ms.
-    pub(crate) fn leeway(self, delay: Duration) -> Duration {
-        if delay < PRECISE_BELOW {
-            Duration::ZERO
-        } else {
-            (delay / (1 << self.shift)).min(self.cap)
-        }
+/// How late a timer of `delay` may fire so the OS can batch wakeups: 1/16 of
+/// it, at most [`MAX_LEEWAY`]; none below [`PRECISE_BELOW`].
+pub(crate) fn leeway(delay: Duration) -> Duration {
+    if delay < PRECISE_BELOW {
+        Duration::ZERO
+    } else {
+        (delay / 16).min(MAX_LEEWAY)
     }
 }
 
@@ -124,14 +94,13 @@ pub(crate) fn next_alarm<T: Ord + Copy>(
     window
 }
 
-/// Ordered sleeps of one [`Qos`] class plus their OS alarm, under one lock.
+/// Ordered sleeps plus their OS alarm, under one lock.
 ///
 /// Invariant between critical sections: if there are sleeps, the alarm is
 /// pending and will fire by `armed`, which is no later than any sleep's
 /// latest acceptable instant. (Without sleeps an alarm may be left pending:
 /// its one callback finds nothing due and arms nothing.)
 pub(crate) struct Driver<A = platform::OsTimer> {
-    qos: Qos,
     sleeps: Mutex<Sleeps<A>>,
 }
 
@@ -171,22 +140,12 @@ impl<A> Sleeps<A> {
     }
 }
 
-/// [`Qos`] classes: one driver each.
-pub(crate) const CLASSES: usize = 5;
-
-/// One driver per class, indexed by `Qos::index()`.
-pub(crate) static DRIVERS: [Driver; CLASSES] = [
-    Driver::new(Qos::ALL[0]),
-    Driver::new(Qos::ALL[1]),
-    Driver::new(Qos::ALL[2]),
-    Driver::new(Qos::ALL[3]),
-    Driver::new(Qos::ALL[4]),
-];
+/// The process's driver.
+pub(crate) static DRIVER: Driver = Driver::new();
 
 impl<A> Driver<A> {
-    const fn new(qos: Qos) -> Self {
+    const fn new() -> Self {
         Self {
-            qos,
             sleeps: Mutex::new(Sleeps {
                 timers: Vec::new(),
                 next_id: 0,
@@ -216,7 +175,7 @@ impl<A: platform::Timer> Driver<A> {
             return;
         }
         s.armed = Some(by);
-        let alarm = s.alarm.get_or_insert_with(|| A::new(self, self.qos));
+        let alarm = s.alarm.get_or_insert_with(|| A::new(self));
         // Read the clock last: waiting for the lock must not push the expiry
         // back. Past the deadline, the window shrinks to what is left of it.
         let now = real_now();
@@ -235,7 +194,7 @@ impl<A: platform::Timer> Driver<A> {
         now: Instant,
         waker: &Waker,
     ) -> Key {
-        let leeway = Slack::of(self.qos).leeway(deadline.saturating_duration_since(now));
+        let leeway = leeway(deadline.saturating_duration_since(now));
         let waker = waker.clone();
         let mut s = self.lock();
         let replaced = old.and_then(|k| s.take(k));
@@ -319,9 +278,8 @@ pub fn sleep_until(deadline: Instant) -> Sleep {
     }
 }
 
-/// A [`Sleep`]'s place in its driver.
+/// A [`Sleep`]'s place in the driver.
 struct OsEntry {
-    driver: &'static Driver,
     key: Key,
     /// The waker the driver holds (for `will_wake` checks without the lock).
     waker: Waker,
@@ -337,8 +295,8 @@ enum Place {
 #[must_use = "futures do nothing unless you `.await` or poll them"]
 pub struct Sleep {
     deadline: Instant,
-    /// Inserted on the first pending poll (in the entered runtime's class, or
-    /// the simulator's timers). Removed on drop; once elapsed it is left to
+    /// Inserted on the first pending poll (or in the
+    /// simulator's timers). Removed on drop; once elapsed it is left to
     /// the driver, whose alarm fires by then anyway (saves a lock).
     entry: Option<Place>,
 }
@@ -346,7 +304,7 @@ pub struct Sleep {
 impl Drop for Sleep {
     fn drop(&mut self) {
         if let Some(Place::Os(e)) = &self.entry {
-            e.driver.remove(e.key);
+            DRIVER.remove(e.key);
         }
     }
 }
@@ -379,7 +337,7 @@ impl Sleep {
         self.deadline = deadline;
         match &mut self.entry {
             Some(Place::Os(e)) if deadline < e.key.0 => {
-                e.key = e.driver.insert(Some(e.key), deadline, real_now(), &e.waker);
+                e.key = DRIVER.insert(Some(e.key), deadline, real_now(), &e.waker);
             }
             #[cfg(feature = "sim")]
             Some(Place::Sim(t)) if deadline < t.deadline() => t.rekey(deadline),
@@ -387,7 +345,7 @@ impl Sleep {
         }
     }
 
-    /// Poll on the real drivers.
+    /// Poll on the real driver.
     fn poll_os(&mut self, cx: &mut Context<'_>) -> Poll<()> {
         let now = real_now();
         if now >= self.deadline {
@@ -402,14 +360,14 @@ impl Sleep {
                 }
                 if now >= e.key.0 {
                     // Fired at the old deadline; pushed back by `reset`.
-                    e.key = e.driver.insert(Some(e.key), self.deadline, now, &e.waker);
-                } else if new_waker && !e.driver.set_waker(e.key, e.waker.clone()) {
+                    e.key = DRIVER.insert(Some(e.key), self.deadline, now, &e.waker);
+                } else if new_waker && !DRIVER.set_waker(e.key, e.waker.clone()) {
                     // Fired after `now` was read, waking the old waker.
                     if self.deadline <= e.key.0 {
                         self.entry = None;
                         return Poll::Ready(());
                     }
-                    e.key = e.driver.insert(Some(e.key), self.deadline, now, &e.waker);
+                    e.key = DRIVER.insert(Some(e.key), self.deadline, now, &e.waker);
                 }
             }
             #[cfg(feature = "sim")]
@@ -417,10 +375,9 @@ impl Sleep {
                 unreachable!("rt: a simulated sleep polled outside its simulation")
             }
             None => {
-                let driver = &DRIVERS[crate::runtime::current_qos().index()];
                 let waker = cx.waker().clone();
-                let key = driver.insert(None, self.deadline, now, &waker);
-                self.entry = Some(Place::Os(OsEntry { driver, key, waker }));
+                let key = DRIVER.insert(None, self.deadline, now, &waker);
+                self.entry = Some(Place::Os(OsEntry { key, waker }));
             }
         }
         Poll::Pending

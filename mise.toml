@@ -152,14 +152,14 @@ run = [
   "cargo miri test -p term --lib -- lease slot restores",
 ]
 
-# Safe crates too: what they call (std, memchr) is not. Left out: those that
-# are all OS (qos), or whose parts are checked here (app, sim, the binary). A
+# Safe crates too: what they call (std, memchr) is not. Left out: those
+# whose parts are checked here (app, sim, the binary). A
 # property gets 20 random inputs; 60 s is when no further one is begun.
 [tasks."miri:all"]
 extends = "nightly"
 hide = true
 env = { MIRIFLAGS = "-Zmiri-disable-isolation", BOLERO_RANDOM_ITERATIONS = "20", BOLERO_RANDOM_TEST_TIME_MS = "60000" }
-run = "cargo miri nextest run --workspace --exclude qos --exclude app --exclude sim --exclude harness --features rt/sim"
+run = "cargo miri nextest run --workspace --exclude app --exclude sim --exclude harness --features rt/sim"
 
 [tasks.loom]
 extends = "cargo"

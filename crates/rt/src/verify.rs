@@ -6,8 +6,6 @@
 
 use std::time::Duration;
 
-use qos::Qos;
-
 use crate::queue::{BATCH, fair_share};
 #[cfg(test)]
 use crate::queue::{Claim, Crew};
@@ -15,7 +13,7 @@ use crate::task::state::{
     ABORT, COMPLETE, IDLE, JOIN, NOTIFIED, RUNNING, SCHEDULED, claim, claim_cancel, complete,
     pending, phase, wake,
 };
-use crate::time::{PRECISE_BELOW, Slack, next_alarm};
+use crate::time::{MAX_LEEWAY, PRECISE_BELOW, leeway, next_alarm};
 
 /// Number of distinct ops for [`prop_task_step`].
 pub(crate) const TASK_OPS: u8 = 7;
@@ -103,17 +101,12 @@ pub(crate) fn prop_alarm_window(all: &[(u16, u16)], budget: usize) {
     }
 }
 
-pub(crate) fn prop_leeway(qos: Qos, delay: Duration) {
-    let slack = Slack::of(qos);
-    let l = slack.leeway(delay);
-    assert!(l <= slack.cap(), "bounded slack");
-    assert!(l <= delay / 4, "proportional slack");
+pub(crate) fn prop_leeway(delay: Duration) {
+    let l = leeway(delay);
+    assert!(l <= MAX_LEEWAY, "bounded slack");
+    assert!(l <= delay / 16, "proportional slack");
     if delay < PRECISE_BELOW {
         assert_eq!(l, Duration::ZERO, "short timers are precise");
-    }
-    // Higher classes never get more slack than lower ones.
-    if let Some(&up) = Qos::ALL.iter().find(|&&c| c > qos) {
-        assert!(Slack::of(up).leeway(delay) <= l, "monotone in class");
     }
 }
 
@@ -241,14 +234,9 @@ fn next_alarm_bounded() {
 #[kani::proof]
 #[kani::unwind(6)]
 fn leeway_total() {
-    let i: usize = kani::any();
-    kani::assume(i < Qos::ALL.len());
     // Whole milliseconds and a remainder, up to about a minute.
     let ms: u16 = kani::any();
     let ns: u32 = kani::any();
     kani::assume(ns < 1_000_000);
-    prop_leeway(
-        Qos::ALL[i],
-        Duration::from_millis(ms.into()) + Duration::from_nanos(ns.into()),
-    );
+    prop_leeway(Duration::from_millis(ms.into()) + Duration::from_nanos(ns.into()));
 }

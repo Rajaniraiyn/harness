@@ -6,19 +6,15 @@
 //!   cancels it. Async jobs run with [`run_turn`](crate::task::run_turn),
 //!   blocking jobs with [`Runnable::run`]. `shutdown` never blocks and drops
 //!   (cancels) queued and later `Runnable`s.
-//! - One alarm serves each process-wide timer [`Driver`]; on expiry the
+//! - One alarm serves the process-wide timer [`Driver`]; on expiry the
 //!   backend calls [`Driver::fire`] (inside [`crate::os_callback`]-like
 //!   containment), which re-arms early fires.
 //! - I/O backends own the descriptor, report readiness and disarmed
 //!   directions through [`RegReady::mark`], and close the descriptor only
 //!   once the OS has stopped using it. Drop must never wait.
-//! - Backends apply the runtime's [`Qos`] to workers, timers and I/O where
-//!   the OS supports it.
 
 use std::io;
 use std::sync::Arc;
-
-use qos::Qos;
 
 pub(crate) use crate::io::{Interest, RegReady};
 use crate::queue::Origin;
@@ -54,10 +50,10 @@ pub(crate) trait Scheduler: Send + Sync + Sized + 'static {
     fn shutdown(&self);
 }
 
-/// The OS alarm of one timer [`Driver`].
+/// The OS alarm of the timer [`Driver`].
 pub(crate) trait Timer: Send + Sync + Sized + 'static {
-    /// Disarmed; expiries call `driver.fire()` (at `qos` where supported).
-    fn new(driver: &'static Driver<Self>, qos: Qos) -> Self;
+    /// Disarmed; expiries call `driver.fire()`.
+    fn new(driver: &'static Driver<Self>) -> Self;
     /// Replace any pending expiry. Calls are serialized by the driver.
     fn arm(&self, arm: Arm);
 }
@@ -65,7 +61,7 @@ pub(crate) trait Timer: Send + Sync + Sized + 'static {
 /// Readiness source for one fd / socket.
 pub(crate) trait IoSource: Send + Sync + Sized {
     /// Own and register `io` armed for `interest`; events go to `ready`.
-    fn new(io: OwnedIo, interest: Interest, ready: &Arc<RegReady>, qos: Qos) -> io::Result<Self>;
+    fn new(io: OwnedIo, interest: Interest, ready: &Arc<RegReady>) -> io::Result<Self>;
     /// The owned object's raw handle (open while `self` lives).
     fn raw(&self) -> RawIo;
     /// Re-arm for `interest` (every direction the core considers armed).
@@ -78,7 +74,7 @@ pub(crate) mod apple;
 pub(crate) use apple::{OsIo, OsScheduler, OsTimer, OwnedIo, RawIo};
 
 #[cfg(target_os = "linux")]
-mod linux;
+pub(crate) mod linux;
 #[cfg(target_os = "linux")]
 pub(crate) use linux::{OsIo, OsScheduler, OsTimer, OwnedIo, RawIo};
 

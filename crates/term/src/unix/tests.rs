@@ -322,7 +322,7 @@ fn crash_child() {
         // On a worker, with its signals blocked, while this thread draws.
         #[cfg(target_os = "linux")]
         "worker" => {
-            let _ = qos::spawn("w", 64 << 10, qos::Qos::Default, || {
+            let _ = rt::linux::spawn_thread("w", 64 << 10, || {
                 std::thread::sleep(Duration::from_millis(5));
                 std::process::abort()
             });
@@ -338,7 +338,7 @@ fn crash_child() {
         "trap" => trap(),
         #[cfg(target_os = "linux")]
         "worker trap" => {
-            let _ = qos::spawn("w", 64 << 10, qos::Qos::Default, || trap());
+            let _ = rt::linux::spawn_thread("w", 64 << 10, || trap());
             std::thread::sleep(Duration::from_secs(10));
         }
         _ => {

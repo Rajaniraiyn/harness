@@ -23,9 +23,8 @@ async glue (no OS calls of its own; time and tasks via rt)
   hub ─── sessions, models, tools, commands, `@` search, history   (dep: agent, proto, find, edit, net, rt)
   app ─── the terminal front end: prompt, keys, looks              (dep: proto, edit, paint, vt, rt)
 OS shell (may use unsafe + OS APIs; own clippy.toml)
-  rt ──── runtime on the OS scheduler + `sim` feature backend      (dep: qos)
-  qos ─── per-thread scheduling intent
-  net ─── HTTP/WS client on OS stacks + pluggable Transport    (dep: rt, qos)
+  rt ──── runtime on the OS scheduler + `sim` feature backend
+  net ─── HTTP/WS client on OS stacks + pluggable Transport    (dep: rt)
   term ── os::Terminal on termios / Windows console                (dep: rt, vt, os, ansi)
   ipc ─── the hub's socket and lock; starting this program as one  (dep: rt, os)
   store ─ sessions on disk, append-only JSON lines               (dep: json)
@@ -59,7 +58,7 @@ pub fn run<F: Future>(f: F) -> F::Output;
 pub fn spawn<F: Future + Send + 'static>(f: F) -> JoinHandle<F::Output>;
 pub fn spawn_blocking<F: FnOnce() -> R + Send + 'static, R: Send + 'static>(f: F) -> JoinHandle<R>;
 pub fn os_callback<R>(f: impl FnOnce() -> R) -> Option<R>;
-pub struct Runtime; pub struct Builder;            // qos, worker_ceiling, blocking_concurrency
+pub struct Runtime; pub struct Builder;            // worker_ceiling, blocking_concurrency
 pub struct JoinHandle<T>;                          // Future + Unpin + Send + Sync; abort(), is_finished()
 // io (readiness, sticky) — Unix fds, Windows sockets; Windows HandleWait for kernel objects
 pub struct Interest; pub struct ReadyEvent; pub struct Registration;
@@ -90,13 +89,11 @@ pub fn random_u64() -> u64;                        // OS entropy; seeded under s
 * `sim::rng()` gives the world access to the same seeded stream; `sim::trace()`
   records (time, task id, event) for determinism checks.
 * Waking a sim task from another thread is a bug → panic.
-
-## qos
-
-Reference §3. Same API (`Qos` classes, per-thread apply, OS mappings), plus
-`spawn` (Linux): every worker thread starts through it, with signals
-sent to the process blocked, so they reach only the main thread, which owns
-the terminal.
+* No scheduling classes: everything runs at the priority the program was
+  started with, and there is one timer driver.
+* `rt::linux::spawn_thread` starts every worker thread on Linux, with signals
+  sent to the process blocked, so they reach only the main thread, which owns
+  the terminal.
 
 ## net
 

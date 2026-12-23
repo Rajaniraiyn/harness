@@ -7,20 +7,12 @@
 //! Async tasks and blocking jobs use separate lanes so blocking work never
 //! starves futures. No periodic wakeups when idle, no spinning.
 //!
-//! Class inheritance: a new thread inherits its creator's nice value,
-//! policy and timer slack, and an unprivileged thread cannot raise them
-//! back. So the shared epoll thread starts before any worker changes class,
-//! and a worker this crate moved to another class has the epoll thread
-//! create new workers instead ([`super::epoll::launch`]).
-//!
 //! No work stealing: the task state word coalesces wakes, the LIFO slot
 //! keeps handoffs on-thread and batched pops amortize the injector lock.
 
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Condvar, PoisonError};
 use std::time::Duration;
-
-use qos::Qos;
 
 use crate::platform::{Builder, Runnable, Scheduler};
 use crate::queue::lane::{LaneState, Submit};
@@ -48,8 +40,8 @@ impl Scheduler for OsScheduler {
             .blocking_concurrency
             .map_or(DEFAULT_BLOCKING_MAX, NonZeroUsize::get);
         Self {
-            pool: Threads::lane("rt-worker", IDLE, b.qos, Kind::Async, b.workers()),
-            blocking: Threads::lane("rt-blocking", IDLE, b.qos, Kind::Blocking, blocking),
+            pool: Threads::lane("rt-worker", IDLE, Kind::Async, b.workers()),
+            blocking: Threads::lane("rt-blocking", IDLE, Kind::Blocking, blocking),
         }
     }
 
@@ -75,36 +67,18 @@ pub(crate) struct Threads {
     name: &'static str,
     /// How long a parked thread lingers before it exits.
     idle: Duration,
-    qos: Qos,
     /// Parked threads wait here, on the lane lock.
     cvar: Condvar,
 }
 
 impl Threads {
-    pub(super) fn lane(
-        name: &'static str,
-        idle: Duration,
-        qos: Qos,
-        kind: Kind,
-        max: usize,
-    ) -> Arc<Self> {
+    pub(super) fn lane(name: &'static str, idle: Duration, kind: Kind, max: usize) -> Arc<Self> {
         Arc::new(Self {
             state: LaneState::new(kind, max),
             name,
             idle,
-            qos,
             cvar: Condvar::new(),
         })
-    }
-
-    fn start_thread(lane: &Arc<Self>) {
-        let worker = Arc::clone(lane);
-        let spawned = qos::spawn(lane.name, WORKER_STACK, lane.qos, move || {
-            Self::work(&worker);
-        });
-        if spawned.is_err() {
-            lane.state.unstart();
-        }
     }
 
     fn work(lane: &Arc<Self>) {
@@ -125,22 +99,11 @@ impl Submit for Threads {
         &self.state
     }
 
-    /// Start a counted thread whose class this crate left alone.
     fn submit(self: &Arc<Self>) {
-        let qos = self.qos;
-        if qos != Qos::Default {
-            // Before any worker leaves the creator's class.
-            let _ = super::epoll::reactor();
-        }
         let lane = Arc::clone(self);
-        let start = move || Self::start_thread(&lane);
-        match qos::current() {
-            Some(here) if here != Qos::Default && here != qos => {
-                if let Err(start) = super::epoll::launch(Box::new(start)) {
-                    start();
-                }
-            }
-            _ => start(),
+        let started = super::spawn_thread(self.name, WORKER_STACK, move || Self::work(&lane));
+        if started.is_err() {
+            self.state.unstart();
         }
     }
 
@@ -152,7 +115,7 @@ impl Submit for Threads {
 
 #[cfg(all(test, not(loom)))]
 mod tests {
-    use super::{Arc, Duration, Kind, LaneState, Origin, Qos, Runnable, Threads};
+    use super::{Arc, Duration, Kind, LaneState, Origin, Runnable, Threads};
     use crate::task::{self, JoinHandle, Schedule};
     use std::future::Future;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -167,7 +130,7 @@ mod tests {
     }
 
     fn pool(max: usize, idle: Duration) -> Arc<Threads> {
-        Threads::lane("rt-test", idle, Qos::default(), Kind::Async, max)
+        Threads::lane("rt-test", idle, Kind::Async, max)
     }
 
     fn spawn<F>(p: &Arc<Threads>, f: F) -> JoinHandle<F::Output>
@@ -216,39 +179,6 @@ mod tests {
             );
             thread::sleep(Duration::from_millis(5));
         }
-    }
-
-    /// A `Background` worker waking work onto a `Default` pool does not pass
-    /// its class to the worker that starts for it.
-    #[test]
-    #[cfg_attr(miri, ignore = "thread classes")]
-    fn workers_do_not_inherit_a_lowered_creator() {
-        // (nice, policy): `/proc/thread-self/stat` fields 19 and 41.
-        let class = || {
-            let stat = std::fs::read_to_string("/proc/thread-self/stat").unwrap();
-            let fields: Vec<&str> = stat
-                .rsplit_once(')')
-                .unwrap()
-                .1
-                .split_whitespace()
-                .collect();
-            (fields[16].to_owned(), fields[38].to_owned())
-        };
-        let base = thread::spawn(class).join().unwrap();
-        let background = Threads::lane(
-            "rt-test-bg",
-            Duration::from_secs(1),
-            Qos::Background,
-            Kind::Async,
-            1,
-        );
-        let default = pool(1, Duration::from_secs(1));
-        let (lowered, started) = crate::run(spawn(&background, async move {
-            let started = crate::run(spawn(&default, async move { class() }));
-            (class(), started)
-        }));
-        assert_ne!(lowered, base, "background worker lowered");
-        assert_eq!(started, base, "default worker kept the neutral class");
     }
 
     #[test]

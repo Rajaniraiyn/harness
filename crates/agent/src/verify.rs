@@ -1,7 +1,9 @@
 //! The loop against a server, tools and a user that do anything they like.
 
+use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::pin::Pin;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
@@ -38,6 +40,9 @@ struct World {
     sent: Vec<String>,
     slept: Vec<Duration>,
     started: usize,
+    /// How many pieces of a body were read, and how many when it was last asked.
+    read: Rc<Cell<usize>>,
+    read_before: usize,
 }
 
 impl World {
@@ -64,7 +69,7 @@ impl<T: Unpin> Future for After<T> {
 }
 
 #[derive(Debug)]
-struct Chunks(u8, u8, Vec<Vec<u8>>, bool);
+struct Chunks(u8, u8, Vec<Vec<u8>>, bool, Rc<Cell<usize>>);
 
 impl Body for Chunks {
     type Chunk = Vec<u8>;
@@ -78,6 +83,7 @@ impl Body for Chunks {
             let cut = std::mem::take(&mut self.3);
             return Poll::Ready(cut.then(|| Err(Error::network("cut".into()))));
         }
+        self.4.set(self.4.get() + 1);
         Poll::Ready(Some(Ok(self.2.remove(0))))
     }
 }
@@ -107,6 +113,8 @@ impl Host for World {
 
     fn send(&mut self, request: Request) -> Self::Sending {
         self.sent.push(request.body.expect("a prompt"));
+        self.read_before = self.read.get();
+        let read = Rc::clone(&self.read);
         let answer = if self.answers.is_empty() {
             Answer::Status(false, 0)
         } else {
@@ -130,6 +138,7 @@ impl Host for World {
                     0,
                     vec![br#"{"error":{"message":"no"}}"#.to_vec()],
                     false,
+                    read,
                 ),
             ),
             Answer::Reply(text, calls, stop, cut) => {
@@ -138,7 +147,7 @@ impl Host for World {
                 body.truncate(cut.unwrap_or(body.len()));
                 let size = usize::from(self.delay()) * 97 + 1;
                 let chunks = body.chunks(size.max(50)).map(<[u8]>::to_vec).collect();
-                head(200, None, Chunks(delay, 0, chunks, cut.is_some()))
+                head(200, None, Chunks(delay, 0, chunks, cut.is_some(), read))
             }
         };
         After(delay, Some(r))
@@ -224,8 +233,11 @@ fn turn(
     if agent.is_compacting() {
         before.pop();
     }
-    let mut shown = String::new();
+    // What was shown of a reply that is not in the log; pieces up to `kept`
+    // are of one that is, though they may show only after it got there.
+    let (mut shown, mut kept) = (String::new(), 0);
     for at in 0..patience {
+        let asked = world.sent.len();
         if more.take_if(|m| *m <= at).is_some() {
             agent.steer("more".into());
         }
@@ -238,9 +250,14 @@ fn turn(
                 before = agent.log().to_vec();
             }
             shown.clear();
+            kept = if world.sent.len() > asked {
+                world.read_before
+            } else {
+                world.read.get()
+            };
         }
         match event {
-            Poll::Ready(Event::Text(t)) => shown.push_str(&t),
+            Poll::Ready(Event::Text(t)) if world.read.get() > kept => shown.push_str(&t),
             Poll::Ready(Event::Started { nth, name, .. }) => {
                 assert!(name == "do" && open.insert(nth), "started once");
             }
@@ -351,6 +368,8 @@ fn prop_turns((claude, answers, luck, patience): &Input) {
         sent: vec![],
         slept: vec![],
         started: 0,
+        read: Rc::default(),
+        read_before: 0,
     };
     let mut agent = agent(*claude);
     // With so small a window it sums up all the time.
@@ -492,6 +511,8 @@ fn retries_give_up() {
             sent: vec![],
             slept: vec![],
             started: 0,
+            read: Rc::default(),
+            read_before: 0,
         };
         let mut agent = agent(claude);
         let out = turn(&mut agent, &mut world, 999, None);
@@ -528,6 +549,8 @@ fn a_cut_reply_goes_on_without_its_calls() {
         sent: vec![],
         slept: vec![],
         started: 0,
+        read: Rc::default(),
+        read_before: 0,
     };
     let mut agent = agent(true);
     let out = turn(&mut agent, &mut world, 999, None);
@@ -558,6 +581,8 @@ fn steering() {
             sent: vec![],
             slept: vec![],
             started: 0,
+            read: Rc::default(),
+            read_before: 0,
         };
         let mut agent = agent(claude);
         let mut cx = Context::from_waker(Waker::noop());
@@ -598,6 +623,8 @@ fn tools_in_parallel() {
         sent: vec![],
         slept: vec![],
         started: 0,
+        read: Rc::default(),
+        read_before: 0,
     };
     let mut agent = agent(true);
     assert_eq!(
@@ -640,6 +667,8 @@ fn a_summary_takes_the_place_of_what_it_sums_up() {
             sent: vec![],
             slept: vec![],
             started: 0,
+            read: Rc::default(),
+            read_before: 0,
         };
         let mut agent = agent(claude);
         turn(&mut agent, &mut world, 999, None);
@@ -677,6 +706,8 @@ fn a_full_window_is_summed_up_in_the_turn() {
             sent: vec![],
             slept: vec![],
             started: 0,
+            read: Rc::default(),
+            read_before: 0,
         };
         let mut agent = agent(claude);
         agent.set_model(Model {
@@ -714,6 +745,8 @@ fn world(claude: bool, answers: Vec<Answer>) -> World {
         sent: vec![],
         slept: vec![],
         started: 0,
+        read: Rc::default(),
+        read_before: 0,
     }
 }
 

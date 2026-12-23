@@ -24,7 +24,7 @@ Behaviour reference: input-and-repl.md §6, §8 (28). Decisions beyond CRATES.md
   overflow. A process in the background leaves the terminal to the shell, so
   SIGTTOU cannot stop it inside its exit handler. Restore bytes go out one per
   `POLLOUT`: on our blocking fd more could hang on a stalled terminal.
-* **One thread takes signals.** `qos::spawn` starts every worker with the
+* **One thread takes signals.** `rt::linux::spawn_thread` starts every worker with the
   process signals blocked, so a restore interrupts drawing instead of mixing
   with it. After a crash on a worker, `write` parks: nothing is drawn any more.
 * **Job control.** `suspend()` (the app's Ctrl+Z) restores, raises SIGTSTP and

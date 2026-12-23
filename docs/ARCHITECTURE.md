@@ -20,7 +20,7 @@ structure below is what changes.
             ┌────────┴───────────────────────────────────────────────▼─────────┐
             │ capabilities: os::{Terminal, Fs, Env} · rt (time, tasks) · net     │
             ├────────────────────────────┬───────────────────────────────────────┤
-            │ real: rt · term · net · qos │ sim: virtual clock, seeded scheduler,  │
+            │ real: rt · term · net       │ sim: virtual clock, seeded scheduler,  │
             │ (epoll/GCD/Thread Pool,     │ VT screen model, in-memory fs, scripted│
             │  termios/console, libcurl/  │ HTTP servers with fault injection      │
             │  NSURLSession/WinHTTP)      │                                        │

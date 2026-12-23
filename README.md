@@ -144,7 +144,6 @@ and shares nothing.
 | `hub` | async glue | the shared core: sessions, models, tools, commands, `@` search, history, for any number of front ends |
 | `app` | async glue | the terminal front end: the prompt, keys, how things look |
 | `rt` | OS shell | async runtime on Windows Thread Pool / GCD / epoll, plus a deterministic `sim` backend |
-| `qos` | OS shell | per-thread scheduling intent |
 | `net` | OS shell | HTTP and WebSocket on WinHTTP / NSURLSession / libcurl, pluggable transport |
 | `term` | OS shell | termios / Windows console |
 | `ipc` | OS shell | the hub's private socket on each OS, and starting the hub |

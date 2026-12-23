@@ -9,16 +9,15 @@
 //!
 //! | OS | Scheduler | I/O readiness | Timer alarm |
 //! |----|-----------|---------------|-------------|
-//! | Linux | lazy thread pool | epoll (`rt-epoll` thread) | timerfd per class |
-//! | Apple | GCD global queues | dispatch read/write sources | dispatch timer source per class |
+//! | Linux | lazy thread pool | epoll (`rt-epoll` thread) | timerfd |
+//! | Apple | GCD global queues | dispatch read/write sources | dispatch timer source |
 //! | Windows | Thread Pool (private pools) | `ProcessSocketNotifications` + IOCP | TP timer + high-res waitable timer |
 //!
 //! Core, on every OS: one allocation per task (state word, waker, queue
 //! entry and join target in one), a worker-turn LIFO slot (a task woken or
 //! spawned from a worker of its runtime runs next on that thread), wake
-//! batches in OS callbacks, and one timer driver per [`qos::Qos`] class
-//! (ordered sleeps, one OS alarm armed for the earliest latest-acceptable
-//! instant, class-dependent leeway).
+//! batches in OS callbacks, and one timer driver (ordered sleeps, one OS alarm
+//! armed for the earliest latest-acceptable instant).
 //!
 //! Free functions ([`spawn`], [`spawn_blocking`]) target the current
 //! runtime: the running task's, else the one driving [`Runtime::block_on`]
@@ -57,6 +56,12 @@ pub use io::{Interest, OwnedIo, ReadyEvent, Registration};
 pub use runtime::{Builder, Runtime};
 pub use task::JoinHandle;
 pub use time::{Elapsed, Sleep, Timeout, sleep, sleep_until, timeout};
+
+/// Linux-only API.
+#[cfg(target_os = "linux")]
+pub mod linux {
+    pub use crate::platform::linux::spawn_thread;
+}
 
 /// Windows-only API.
 #[cfg(windows)]

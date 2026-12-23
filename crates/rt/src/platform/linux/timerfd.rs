@@ -1,4 +1,4 @@
-//! Timer driver alarm: one `timerfd` per driver in the epoll set. timerfd
+//! Timer driver alarm: a `timerfd` in the epoll set. timerfd
 //! has no native slack, so `arm` sets it for the latest acceptable instant
 //! (`delay + leeway`) and the driver batches every sleep due by then.
 //!
@@ -8,30 +8,16 @@
 use std::os::fd::{AsFd, OwnedFd};
 use std::time::Duration;
 
-use qos::Qos;
 use rustix::event::epoll::EventFlags;
 use rustix::time::{
     Itimerspec, TimerfdClockId, TimerfdFlags, TimerfdTimerFlags, Timespec, timerfd_create,
     timerfd_settime,
 };
 
-use super::epoll::reactor;
+use super::epoll::{TIMER_TOKEN, reactor};
 use crate::platform::{Arm, Driver, Timer};
-use crate::time::DRIVERS;
 
-/// epoll token of the driver for `qos` (the top of the token space).
-fn token(qos: Qos) -> u64 {
-    u64::MAX - qos.index() as u64
-}
-
-/// The driver index behind an epoll token, if it is a timer token.
-pub(super) fn driver_index(token: u64) -> Option<usize> {
-    usize::try_from(u64::MAX - token)
-        .ok()
-        .filter(|&i| i < DRIVERS.len())
-}
-
-/// A driver's timerfd.
+/// The driver's timerfd.
 #[derive(Debug)]
 pub(crate) struct OsTimer {
     fd: OwnedFd,
@@ -40,14 +26,14 @@ pub(crate) struct OsTimer {
 impl Timer for OsTimer {
     /// # Panics
     /// If the kernel refuses a timerfd or the epoll thread cannot start.
-    fn new(_driver: &'static Driver, qos: Qos) -> Self {
+    fn new(_driver: &'static Driver) -> Self {
         let fd = timerfd_create(
             TimerfdClockId::Monotonic,
             TimerfdFlags::CLOEXEC | TimerfdFlags::NONBLOCK,
         )
         .unwrap_or_else(|e| panic!("rt: timerfd_create failed: {e}"));
         reactor()
-            .and_then(|r| r.add(fd.as_fd(), EventFlags::IN | EventFlags::ET, token(qos)))
+            .and_then(|r| r.add(fd.as_fd(), EventFlags::IN | EventFlags::ET, TIMER_TOKEN))
             .unwrap_or_else(|e| panic!("rt: timer driver: {e}"));
         Self { fd }
     }

@@ -17,17 +17,18 @@ mod timer;
 use std::ffi::c_void;
 use std::sync::Arc;
 
-use dispatch2::{DispatchQueue, DispatchRetained, GlobalQueueIdentifier};
-use qos::Qos;
+use dispatch2::{DispatchQoS, DispatchQueue, DispatchRetained, GlobalQueueIdentifier};
 
 pub(crate) use gcd::OsScheduler;
 pub(crate) use reactor::{OsIo, OwnedIo, RawIo};
 pub(crate) use timer::OsTimer;
 
-/// Process-global concurrent queue for `qos` (shared by tasks, timers and I/O sources).
+/// Process-global concurrent queue (shared by tasks, timers and I/O sources).
 #[inline]
-fn global_queue(qos: Qos) -> DispatchRetained<DispatchQueue> {
-    DispatchQueue::global_queue(GlobalQueueIdentifier::QualityOfService(qos.into()))
+fn global_queue() -> DispatchRetained<DispatchQueue> {
+    DispatchQueue::global_queue(GlobalQueueIdentifier::QualityOfService(
+        DispatchQoS::Default,
+    ))
 }
 
 /// Pack an `Arc<T>` for a GCD context pointer.

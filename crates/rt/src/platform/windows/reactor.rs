@@ -18,9 +18,7 @@
 //! or computes for long never leaves completions undequeued; without a spare
 //! waiter the task goes to the lane as before and a spare starts. The
 //! port's concurrency value is the CPU count, and at most all but one
-//! drainer run tasks, so the kernel always releases the waiting one. Tasks
-//! of `Utility` / `Background` (and elevated) runtimes always go to their
-//! lane, whose threads carry the class. Drainers are not counted against a
+//! drainer run tasks, so the kernel always releases the waiting one. Drainers are not counted against a
 //! runtime's worker ceiling (a `block_on` thread is not either).
 //!
 //! Idle: one drainer waits forever. A spare waits at most [`IDLE`] at a time
@@ -70,8 +68,6 @@ use windows_sys::Win32::System::LibraryLoader::{
 };
 use windows_sys::Win32::System::Threading::INFINITE;
 use windows_sys::core::{s, w};
-
-use qos::Qos;
 
 use super::slab::Slab;
 use crate::io::ready_bits as bits;
@@ -463,14 +459,7 @@ pub(crate) struct OsIo {
 }
 
 impl IoSource for OsIo {
-    /// `_qos` is not needed: the drain thread only marks readiness; the woken
-    /// task runs on its runtime's lane at that lane's priority.
-    fn new(
-        socket: OwnedIo,
-        interest: Interest,
-        ready: &Arc<RegReady>,
-        _qos: Qos,
-    ) -> io::Result<Self> {
+    fn new(socket: OwnedIo, interest: Interest, ready: &Arc<RegReady>) -> io::Result<Self> {
         let port = port()?;
         let key = Arc::new(Key {
             ready: Arc::clone(ready),

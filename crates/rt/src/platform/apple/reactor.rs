@@ -1,4 +1,4 @@
-//! I/O readiness via GCD read / write sources on the runtime's `QoS` queue.
+//! I/O readiness via GCD read / write sources on the global queue.
 //!
 //! GCD fd sources are level-triggered. Each source suspends itself after
 //! firing (reporting its direction disarmed) and core's re-arm resumes it, so
@@ -19,7 +19,6 @@ use dispatch2::{
     _dispatch_source_type_read, _dispatch_source_type_write, DispatchObject, DispatchRetained,
     DispatchSource, dispatch_source_type_t,
 };
-use qos::Qos;
 
 use super::{arc_from_ctx, arc_into_ctx, ctx_ref, global_queue};
 use crate::io::ready_bits;
@@ -59,9 +58,9 @@ pub(crate) struct OsIo {
 }
 
 impl IoSource for OsIo {
-    fn new(fd: OwnedIo, interest: Interest, ready: &Arc<RegReady>, qos: Qos) -> io::Result<Self> {
+    fn new(fd: OwnedIo, interest: Interest, ready: &Arc<RegReady>) -> io::Result<Self> {
         let watched = fd.as_raw_fd() as usize;
-        let queue = global_queue(qos);
+        let queue = global_queue();
         let make = |want: Interest, ty: dispatch_source_type_t, bit: u8| Dir {
             // SAFETY: valid fd (owned by `Shared`, open until the sources are
             // cancelled) + source type; the source starts suspended.

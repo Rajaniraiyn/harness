@@ -17,7 +17,6 @@ ws = []
 
 [dependencies]
 bytes = { workspace = true }
-qos = { workspace = true }
 rt = { workspace = true }
 
 # Linux: libcurl is loaded at run time (no link-time dependency, no headers).

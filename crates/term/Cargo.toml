@@ -31,6 +31,3 @@ windows-sys = { workspace = true, features = [
 
 [target.'cfg(unix)'.dev-dependencies]
 rustix = { workspace = true, features = ["pty"] }
-
-[target.'cfg(target_os = "linux")'.dev-dependencies]
-qos = { workspace = true }

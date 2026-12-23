@@ -4,7 +4,7 @@
     reason = "test helpers outside #[test] fns panic on failure"
 )]
 use super::{
-    Arm, Context, Driver, Future, Instant, Mutex, Pin, Poll, Qos, SCAN, Slack, Sleep, Waker,
+    Arm, Context, DRIVER, Driver, Future, Instant, Mutex, Pin, Poll, SCAN, Sleep, Waker, leeway,
     next_alarm, platform, real_now, sleep, sleep_until, timeout,
 };
 use crate::verify;
@@ -15,7 +15,7 @@ use std::time::Duration;
 struct Recorder(Mutex<Vec<Arm>>);
 
 impl platform::Timer for Recorder {
-    fn new(_: &'static Driver<Self>, _: Qos) -> Self {
+    fn new(_: &'static Driver<Self>) -> Self {
         Self::default()
     }
 
@@ -38,7 +38,7 @@ fn arms(driver: &'static Driver<Recorder>) -> (usize, Option<Arm>) {
 /// syscall, not one per timeout; an earlier deadline makes one more.
 #[test]
 fn only_an_earlier_deadline_arms_the_alarm() {
-    static DRIVER: Driver<Recorder> = Driver::new(Qos::Background);
+    static DRIVER: Driver<Recorder> = Driver::new();
     let now = real_now();
     let at = |s| now + Duration::from_secs(s);
     for s in 60..70 {
@@ -54,7 +54,7 @@ fn only_an_earlier_deadline_arms_the_alarm() {
 /// sleep's window, not its whole leeway again from now.
 #[test]
 fn an_alarm_armed_late_gets_only_the_slack_left() {
-    static DRIVER: Driver<Recorder> = Driver::new(Qos::Default);
+    static DRIVER: Driver<Recorder> = Driver::new();
     let ms = Duration::from_millis;
     let now = real_now();
     // Sized 160 ms ahead of the deadline: a 10 ms leeway (1/16).
@@ -79,7 +79,7 @@ fn an_alarm_armed_late_gets_only_the_slack_left() {
 /// that fires by its latest acceptable instant.
 #[test]
 fn sleeps_always_have_their_alarm() {
-    static DRIVER: Driver<Recorder> = Driver::new(Qos::Utility);
+    static DRIVER: Driver<Recorder> = Driver::new();
     let now = real_now();
     let check = |ops: &[u8]| {
         let mut keys = Vec::new();
@@ -120,36 +120,23 @@ fn sleeps_always_have_their_alarm() {
 
 #[test]
 fn leeway_bounds() {
-    for qos in Qos::ALL {
-        for ms in [0, 1, 2, 15, 16, 32, 100, 240, 241, 400, 10_000] {
-            verify::prop_leeway(qos, Duration::from_millis(ms));
-        }
+    for ms in [0, 1, 2, 15, 16, 32, 100, 240, 241, 400, 10_000] {
+        verify::prop_leeway(Duration::from_millis(ms));
     }
-    let default = Slack::of(Qos::Default);
     assert_eq!(
-        default.leeway(Duration::from_micros(999)),
+        leeway(Duration::from_micros(999)),
         Duration::ZERO,
         "precise"
     );
     assert_eq!(
-        default.leeway(Duration::from_millis(160)),
+        leeway(Duration::from_millis(160)),
         Duration::from_millis(10),
         "1/16"
     );
     assert_eq!(
-        default.leeway(Duration::from_secs(10)),
+        leeway(Duration::from_secs(10)),
         Duration::from_millis(15),
         "capped at a tick"
-    );
-    assert_eq!(
-        Slack::of(Qos::Background).leeway(Duration::from_secs(10)),
-        Duration::from_millis(100),
-        "deferrable"
-    );
-    assert_eq!(
-        Slack::of(Qos::UserInteractive).leeway(Duration::from_millis(16)),
-        Duration::from_millis(1) / 2,
-        "frame-paced"
     );
 }
 
@@ -354,7 +341,7 @@ fn rearm_after_fire_with_long_leeway() {
 fn new_waker_after_fire_is_not_lost() {
     let fire = |s: &Sleep| {
         let e = s.os_entry().expect("entry");
-        e.driver.remove(e.key);
+        DRIVER.remove(e.key);
     };
     let a = Waker::noop();
     let b = Waker::from(crate::task::ThreadWaker::current());
@@ -390,7 +377,7 @@ fn new_waker_after_fire_is_not_lost() {
     );
     let e = s.os_entry().expect("entry");
     assert_eq!(e.key.0, s.deadline, "re-keyed to the new deadline");
-    assert!(e.driver.contains(e.key), "re-inserted");
+    assert!(DRIVER.contains(e.key), "re-inserted");
     assert!(e.waker.will_wake(&b), "with the new waker");
 }
 
@@ -403,15 +390,18 @@ fn entry_rekeyed_and_removed() {
         let mut s = sleep(Duration::from_secs(3600));
         let pending = std::future::poll_fn(|cx| Poll::Ready(Pin::new(&mut s).poll(cx))).await;
         assert!(pending.is_pending(), "armed");
-        let at = |s: &Sleep| s.os_entry().map(|e| (e.driver, e.key));
-        let (d, old) = at(&s).expect("entry");
+        let at = |s: &Sleep| s.os_entry().map(|e| e.key);
+        let old = at(&s).expect("entry");
         s.reset(real_now() + Duration::from_secs(7200));
-        assert_eq!(at(&s).map(|e| e.1), Some(old), "later: entry kept");
+        assert_eq!(at(&s), Some(old), "later: entry kept");
         s.reset(real_now() + Duration::from_mins(30));
-        let (_, new) = at(&s).expect("entry");
-        assert!(!d.contains(old) && d.contains(new), "earlier: re-keyed");
+        let new = at(&s).expect("entry");
+        assert!(
+            !DRIVER.contains(old) && DRIVER.contains(new),
+            "earlier: re-keyed"
+        );
         drop(s);
-        assert!(!d.contains(new), "removed on drop");
+        assert!(!DRIVER.contains(new), "removed on drop");
     });
 }
 
@@ -486,7 +476,7 @@ fn lateness_is_bounded_by_leeway() {
     });
     for (d, took) in lates {
         assert!(took >= d, "{d:?} woke early: {took:?}");
-        let bound = d + Slack::of(Qos::Default).leeway(d) + Duration::from_millis(50);
+        let bound = d + leeway(d) + Duration::from_millis(50);
         assert!(took <= bound, "{d:?} late: {took:?} > {bound:?}");
     }
 }

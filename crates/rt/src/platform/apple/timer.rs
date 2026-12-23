@@ -1,28 +1,27 @@
-//! The timer driver's alarm: one GCD timer source per driver, targeting the
-//! driver's `QoS` queue, with the core leeway so the kernel can coalesce
-//! wakeups. Never cancelled (drivers are static).
+//! The timer driver's alarm: a GCD timer source on the global
+//! queue, with the core leeway so the kernel can coalesce
+//! wakeups. Never cancelled (the driver is static).
 
 use std::ffi::c_void;
 
 use dispatch2::{
     _dispatch_source_type_timer, DispatchObject, DispatchRetained, DispatchSource, DispatchTime,
 };
-use qos::Qos;
 
 use super::global_queue;
 use crate::platform::{Arm, Driver, Timer};
 
-/// GCD timer source of one driver.
+/// GCD timer source of the driver.
 #[derive(Debug)]
 pub(crate) struct OsTimer {
     source: DispatchRetained<DispatchSource>,
 }
 
 impl Timer for OsTimer {
-    fn new(driver: &'static Driver, qos: Qos) -> Self {
+    fn new(driver: &'static Driver) -> Self {
         let ty = (&raw const _dispatch_source_type_timer).cast_mut();
         // SAFETY: timer source type with handle/mask 0; starts suspended.
-        let source = unsafe { DispatchSource::new(ty, 0, 0, Some(&global_queue(qos))) };
+        let source = unsafe { DispatchSource::new(ty, 0, 0, Some(&global_queue())) };
         // SAFETY: the context is a static driver (no ownership to release).
         unsafe { source.set_context(std::ptr::from_ref(driver).cast_mut().cast()) };
         source.set_event_handler_f(fired);

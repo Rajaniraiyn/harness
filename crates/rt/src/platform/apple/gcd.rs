@@ -1,5 +1,5 @@
 //! GCD scheduler: batched async [`Lane`] + direct blocking submission on the
-//! runtime's `QoS` global queue.
+//! global queue.
 //!
 //! Why a batched lane over GCD:
 //! - One `dispatch_async_f` drains a [`Pace`]d batch of tasks (up to `SLICE`)
@@ -15,14 +15,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use dispatch2::{DispatchQueue, DispatchRetained};
-use qos::Qos;
 
 use super::{arc_from_ctx, arc_into_ctx, global_queue};
 use crate::platform::{Builder, Runnable, Scheduler};
 use crate::queue::Kind;
 use crate::queue::lane::{LaneState, Submit};
 
-/// Async batched lane + direct blocking lane on the runtime's `QoS` class.
+/// Async batched lane + direct blocking lane.
 #[derive(Debug)]
 pub(crate) struct OsScheduler {
     work: Arc<Lane>,
@@ -35,8 +34,8 @@ impl Scheduler for OsScheduler {
 
     fn new(b: &Builder) -> Self {
         Self {
-            work: Lane::new(b.qos, b.workers()),
-            blocking: global_queue(b.qos),
+            work: Lane::new(b.workers()),
+            blocking: global_queue(),
             closed: AtomicBool::new(false),
         }
     }
@@ -70,9 +69,9 @@ pub(crate) struct Lane {
 }
 
 impl Lane {
-    fn new(qos: Qos, parallel: usize) -> Arc<Self> {
+    fn new(parallel: usize) -> Arc<Self> {
         Arc::new(Self {
-            queue_obj: global_queue(qos),
+            queue_obj: global_queue(),
             state: LaneState::new(Kind::Async, parallel),
         })
     }

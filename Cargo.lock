@@ -464,7 +464,6 @@ dependencies = [
  "miniz_oxide",
  "objc2",
  "objc2-foundation",
- "qos",
  "rt",
  "windows-sys 0.101.0",
 ]
@@ -579,16 +578,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "qos"
-version = "0.1.0"
-dependencies = [
- "dispatch2",
- "libc",
- "rustix",
- "windows-sys 0.101.0",
-]
-
-[[package]]
 name = "quote"
 version = "1.0.47"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -663,8 +652,8 @@ name = "rt"
 version = "0.1.0"
 dependencies = [
  "dispatch2",
+ "libc",
  "loom",
- "qos",
  "rustix",
  "windows-sys 0.101.0",
 ]
@@ -818,7 +807,6 @@ dependencies = [
  "errno",
  "libc",
  "os",
- "qos",
  "rt",
  "rustix",
  "vt",

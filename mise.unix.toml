@@ -55,7 +55,7 @@ depends = ["prove:text"]
 
 [tasks."prove:rt"]
 extends = "kani"
-vars = { crate = "rt", code = "{rt,qos}" }
+vars = { crate = "rt", code = "rt" }
 
 [tasks."prove:screen"]
 extends = "kani"

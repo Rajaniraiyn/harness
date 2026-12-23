@@ -27,13 +27,9 @@
 //! that waits on one of those (`WinHttpSendRequest` holds a lock across its
 //! auto-proxy work item) would otherwise sit on the very threads that item
 //! needs, and the default pool adds threads slowly: 64 concurrent first
-//! requests stalled 1-2 s. Private threads carry the runtime's [`Qos`].
-//! Shared threads are never mutated: on them `UserInitiated`+ only raises
-//! the callback priority. `Background` mode is entered per callback (the
-//! pool fails fast on a callback that returns in it). The blocking lane stays on the
+//! requests stalled 1-2 s. The blocking lane stays on the
 //! default pool (its callbacks are `CallbackMayRunLong`, so the pool adds a
-//! thread for them) unless `Utility`/`Background` threads must carry the
-//! class or `blocking_concurrency` caps it.
+//! thread for them) unless `blocking_concurrency` caps it.
 //!
 //! Known cost: a pool worker is released without the priority boost a thread
 //! woken from its own wait gets, so while other processes keep every core busy
@@ -54,31 +50,29 @@ use std::io;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
-use qos::Qos;
 use windows_sys::Win32::System::Threading::{
     CallbackMayRunLong, CloseThreadpool, CloseThreadpoolWork, CreateThreadpool,
     CreateThreadpoolWork, PTP_CALLBACK_INSTANCE, PTP_POOL, PTP_WORK, SetThreadpoolThreadMaximum,
-    SubmitThreadpoolWork, TP_CALLBACK_ENVIRON_V3, TP_CALLBACK_PRIORITY_HIGH,
-    TP_CALLBACK_PRIORITY_LOW, TP_CALLBACK_PRIORITY_NORMAL,
+    SubmitThreadpoolWork, TP_CALLBACK_ENVIRON_V3, TP_CALLBACK_PRIORITY,
+    TP_CALLBACK_PRIORITY_NORMAL,
 };
 
 use crate::platform::{Builder, Runnable, Scheduler};
 use crate::queue::lane::{LaneState, Submit};
 use crate::queue::{Kind, Origin};
 
-/// Callback environment on `pool` (0 = process default) at `qos`'s priority.
+/// Callback environment on `pool` (0 = process default) at `priority`.
 ///
 /// `InitializeThreadpoolEnvironment` / `SetThreadpoolCallbackPool` /
 /// `SetThreadpoolCallbackPriority` are header inlines, so V3 is filled by hand.
-pub(super) fn callback_env(pool: PTP_POOL, qos: Qos) -> TP_CALLBACK_ENVIRON_V3 {
+pub(super) fn callback_env(
+    pool: PTP_POOL,
+    priority: TP_CALLBACK_PRIORITY,
+) -> TP_CALLBACK_ENVIRON_V3 {
     TP_CALLBACK_ENVIRON_V3 {
         Version: 3,
         Pool: pool,
-        CallbackPriority: match qos {
-            Qos::Background | Qos::Utility => TP_CALLBACK_PRIORITY_LOW,
-            Qos::Default => TP_CALLBACK_PRIORITY_NORMAL,
-            Qos::UserInitiated | Qos::UserInteractive => TP_CALLBACK_PRIORITY_HIGH,
-        },
+        CallbackPriority: priority,
         Size: size_of::<TP_CALLBACK_ENVIRON_V3>() as u32,
         ..Default::default()
     }
@@ -95,19 +89,15 @@ impl Scheduler for OsScheduler {
     type Work = Lane;
 
     fn new(b: &Builder) -> Self {
-        let qos = b.qos;
         let to_u32 = |n: NonZeroUsize| u32::try_from(n.get()).unwrap_or(u32::MAX);
-        let low = matches!(qos, Qos::Utility | Qos::Background);
         // Pool creation fails only on resource exhaustion: degrade to the default pool.
-        let pool = |on: bool, max| on.then(|| Pool::new(max).ok()).flatten();
         let blocking_max = b.blocking_concurrency.map(to_u32);
         // The async lane enforces the ceiling itself; an OS thread maximum
         // would starve the stand-in for a blocked worker.
         Self {
-            work: Lane::new(pool(true, None), qos, Kind::Async, b.workers()),
+            work: Lane::new(Pool::new(None).ok(), Kind::Async, b.workers()),
             blocking: Lane::new(
-                pool(low || blocking_max.is_some(), blocking_max),
-                qos,
+                blocking_max.and_then(|max| Pool::new(Some(max)).ok()),
                 Kind::Blocking,
                 b.blocking_concurrency.map_or(usize::MAX, NonZeroUsize::get),
             ),
@@ -171,16 +161,17 @@ impl Drop for Pool {
 pub(crate) struct Lane {
     work: PTP_WORK,
     state: LaneState,
-    /// Applied on the callback thread; only for private-pool lanes.
-    qos: Option<Qos>,
     /// Closed after the work object (see `Drop`).
     pool: Option<Pool>,
 }
 
 impl Lane {
-    fn new(pool: Option<Pool>, qos: Qos, kind: Kind, parallel: usize) -> Arc<Self> {
+    fn new(pool: Option<Pool>, kind: Kind, parallel: usize) -> Arc<Self> {
         Arc::new_cyclic(|lane: &std::sync::Weak<Self>| {
-            let env = callback_env(pool.as_ref().map_or(0, |p| p.0), qos);
+            let env = callback_env(
+                pool.as_ref().map_or(0, |p| p.0),
+                TP_CALLBACK_PRIORITY_NORMAL,
+            );
             // The work context is the address `submit`'s `Arc::into_raw`
             // hands each callback.
             let ctx = lane.as_ptr().cast_mut().cast();
@@ -195,7 +186,6 @@ impl Lane {
             Self {
                 work,
                 state: LaneState::new(kind, parallel),
-                qos: pool.as_ref().and((qos != Qos::Default).then_some(qos)),
                 pool,
             }
         })
@@ -240,15 +230,6 @@ unsafe extern "system" fn run_lane(instance: PTP_CALLBACK_INSTANCE, ctx: *mut c_
     if lane.state.kind() == Kind::Blocking {
         // SAFETY: `instance` is this callback's live instance.
         unsafe { CallbackMayRunLong(instance) };
-    }
-    // Background mode must not outlive the callback: the pool fails the
-    // process fast (0xC0000720) when a callback returns with its thread still
-    // in it. So it is entered per callback (a callback drains many tasks).
-    let _background = (lane.qos == Some(Qos::Background)).then(|| qos::scoped(Qos::Background));
-    if let Some(q) = lane.qos.filter(|&q| q != Qos::Background) {
-        // Private-pool thread: sticky, so a TLS compare after the first job.
-        // Best-effort: failure leaves the OS default class.
-        let _ = qos::set_current(q);
     }
     // No unwind may cross this non-unwinding ABI; a panic in the lane
     // machinery itself (task panics are caught per poll) ends this consumer

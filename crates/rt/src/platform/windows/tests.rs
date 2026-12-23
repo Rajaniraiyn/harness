@@ -9,15 +9,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use qos::Qos;
-
 use crate::{Builder, sleep, spawn};
 
 fn nz(n: usize) -> NonZeroUsize {
     NonZeroUsize::new(n).unwrap()
 }
 
-/// Short sleeps on interactive classes take the high-resolution path (so they
+/// Short sleeps take the high-resolution path (so they
 /// beat the ~15.6 ms tick) and never wake early. Latency itself depends on
 /// host load, so it is the benchmark's to measure, not this test's.
 #[test]
@@ -31,8 +29,7 @@ fn short_sleep_is_precise() {
             assert!(elapsed >= Duration::from_millis(1), "early: {elapsed:?}");
         }
     }));
-    let precise =
-        crate::time::DRIVERS[Qos::Default.index()].with_alarm(super::timer::OsTimer::has_precise);
+    let precise = crate::time::DRIVER.with_alarm(super::timer::OsTimer::has_precise);
     assert_eq!(
         precise,
         Some(true),
@@ -40,38 +37,12 @@ fn short_sleep_is_precise() {
     );
 }
 
-/// The class picks the path: `UserInteractive` is always precise (its ≤ 1 ms
-/// leeway is below a tick), others only below a tick.
+/// The delay picks the path: precise only below a tick.
 #[test]
-fn timer_path_by_class() {
+fn timer_path_by_delay() {
     use super::timer::wants_precise;
-    let (short, long) = (Duration::from_millis(5), Duration::from_millis(40));
-    assert!(wants_precise(Qos::Default, short), "short: precise");
-    assert!(!wants_precise(Qos::Default, long), "long: coarse");
-    assert!(
-        wants_precise(Qos::UserInteractive, long),
-        "interactive: precise"
-    );
-}
-
-/// Background private-pool callbacks enter background mode per callback: a
-/// callback returning in it fails the process fast (0xC0000720).
-#[test]
-fn background_runtime_runs() {
-    let rt = Builder::new().qos(Qos::Background).build();
-    let classes = rt.block_on(rt.spawn(async {
-        let mut seen = Vec::new();
-        for _ in 0..3 {
-            seen.push(qos::current());
-            sleep(Duration::from_millis(1)).await;
-            seen.push(spawn(async { qos::current() }).await);
-        }
-        seen
-    }));
-    assert!(
-        classes.iter().all(|&c| c == Some(Qos::Background)),
-        "tasks run in background mode: {classes:?}"
-    );
+    assert!(wants_precise(Duration::from_millis(5)), "short: precise");
+    assert!(!wants_precise(Duration::from_millis(40)), "long: coarse");
 }
 
 #[test]
@@ -108,19 +79,6 @@ fn builder_ceiling_applies() {
 fn blocking_cap_in_lane() {
     let rt = Builder::new().blocking_concurrency(nz(1)).build();
     assert!(rt.handle().inner.sched.blocking_cap() == 1, "lane cap");
-}
-
-#[test]
-fn private_pool_threads_carry_qos() {
-    let rt = Builder::new().qos(Qos::Utility).build();
-    let (outer, inner) = rt.block_on(rt.spawn(async {
-        let outer = qos::current();
-        // Re-scheduled from a timer thread, then a nested spawn.
-        sleep(Duration::from_millis(1)).await;
-        (outer, spawn(async { qos::current() }).await)
-    }));
-    assert_eq!(outer, Some(Qos::Utility), "spawned task");
-    assert_eq!(inner, Some(Qos::Utility), "nested spawn");
 }
 
 /// A registered loopback pair: the nonblocking client's registration and a

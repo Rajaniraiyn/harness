@@ -10,8 +10,6 @@ use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use qos::Qos;
-
 use crate::platform::{self, Scheduler};
 #[cfg(windows)]
 use crate::task::WorkerPool;
@@ -43,7 +41,6 @@ pub(crate) struct Handle {
 }
 
 pub(crate) struct RuntimeInner {
-    pub(crate) qos: Qos,
     closed: AtomicBool,
     pub(crate) sched: platform::OsScheduler,
 }
@@ -88,12 +85,6 @@ impl Runtime {
     {
         self.handle.spawn_blocking(f)
     }
-
-    /// Scheduling class of this runtime's workers, timers and I/O.
-    #[must_use]
-    pub fn qos(&self) -> Qos {
-        self.handle.inner.qos
-    }
 }
 
 impl Default for Runtime {
@@ -111,7 +102,7 @@ impl Drop for Runtime {
 
 impl fmt::Debug for Runtime {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Runtime").field("qos", &self.qos()).finish()
+        f.debug_struct("Runtime").finish_non_exhaustive()
     }
 }
 
@@ -143,11 +134,6 @@ fn entered<'a>() -> Option<&'a Handle> {
 /// Run `f` with the entered handle, or the process default runtime.
 pub(crate) fn with_current<R>(f: impl FnOnce(&Handle) -> R) -> R {
     f(entered().unwrap_or_else(default_handle))
-}
-
-/// [`Qos`] of the entered runtime (timers and I/O sources inherit it).
-pub(crate) fn current_qos() -> Qos {
-    entered().map_or(Qos::Default, |h| h.inner.qos)
 }
 
 /// Process-wide default runtime: built once on first use, workers start lazily.
@@ -303,8 +289,7 @@ pub(crate) fn run_first<R>(waiters: &'static dyn Waiters, f: impl FnOnce() -> R)
 }
 
 /// Run `task` (of `handle`'s runtime) as a worker turn of `waiters` on this
-/// thread if they admit it and the runtime runs at this thread's class
-/// (`Default`); else queue it on its lane, whose threads carry the class.
+/// thread if they admit it; else queue it on its lane.
 #[cfg(windows)]
 fn run_here(waiters: &'static dyn Waiters, handle: &Handle, task: Runnable) {
     /// Releases the admission, also on unwind.
@@ -314,7 +299,7 @@ fn run_here(waiters: &'static dyn Waiters, handle: &Handle, task: Runnable) {
             self.0.release();
         }
     }
-    if handle.inner.qos != Qos::Default || !waiters.admit() {
+    if !waiters.admit() {
         return handle.inner.sched.schedule(task);
     }
     let _release = Release(waiters);
@@ -390,9 +375,7 @@ impl Schedule for Handle {
 
 impl fmt::Debug for Handle {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Handle")
-            .field("qos", &self.inner.qos)
-            .finish()
+        f.debug_struct("Handle").finish_non_exhaustive()
     }
 }
 
@@ -401,28 +384,19 @@ impl fmt::Debug for Handle {
 /// `blocking_concurrency`).
 #[derive(Debug, Clone)]
 pub struct Builder {
-    pub(crate) qos: Qos,
     #[cfg(not(target_vendor = "apple"))]
     pub(crate) blocking_concurrency: Option<NonZeroUsize>,
     pub(crate) worker_ceiling: Option<NonZeroUsize>,
 }
 
 impl Builder {
-    /// OS defaults: [`Qos::Default`], lazily started workers.
+    /// OS defaults, lazily started workers.
     pub fn new() -> Self {
         Self {
-            qos: Qos::default(),
             #[cfg(not(target_vendor = "apple"))]
             blocking_concurrency: None,
             worker_ceiling: None,
         }
-    }
-
-    /// Scheduling class of workers, timers and I/O sources (all OSes).
-    #[must_use]
-    pub fn qos(mut self, qos: Qos) -> Self {
-        self.qos = qos;
-        self
     }
 
     /// Max concurrent blocking jobs (Windows, Linux; GCD autoscales).
@@ -460,7 +434,6 @@ impl Builder {
     fn build_handle(self) -> Handle {
         Handle {
             inner: Arc::new(RuntimeInner {
-                qos: self.qos,
                 closed: AtomicBool::new(false),
                 sched: platform::OsScheduler::new(&self),
             }),

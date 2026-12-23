@@ -247,8 +247,7 @@ pub struct Registration {
 pub type OwnedIo = platform::OwnedIo;
 
 impl Registration {
-    /// Take ownership of `io` and register it for `interest`, using the
-    /// current runtime's [`qos::Qos`].
+    /// Take ownership of `io` and register it for `interest`.
     ///
     /// # Errors
     /// The OS rejected the registration (unsupported object or OS version),
@@ -262,7 +261,7 @@ impl Registration {
             return Err(io::ErrorKind::Unsupported.into());
         }
         let ready = Arc::new(RegReady::new(interest));
-        let source = platform::OsIo::new(io, interest, &ready, crate::runtime::current_qos())?;
+        let source = platform::OsIo::new(io, interest, &ready)?;
         Ok(Self {
             ready,
             source,

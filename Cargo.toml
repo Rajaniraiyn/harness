@@ -92,7 +92,6 @@ paint = { path = "crates/paint" }
 screen = { path = "crates/screen" }
 find = { path = "crates/find" }
 rt = { path = "crates/rt" }
-qos = { path = "crates/qos" }
 net = { path = "crates/net", default-features = false }
 term = { path = "crates/term" }
 app = { path = "crates/app" }

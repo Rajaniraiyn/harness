@@ -1,31 +1,29 @@
 //! The timer driver's alarm on the Thread Pool.
 //!
 //! - Coarse (`CreateThreadpoolTimer`): rounds up to the system tick (~15.6 ms)
-//!   and coalesces within the core leeway. Used for delays of a tick or more,
-//!   and always for `Utility` / `Background`.
+//!   and coalesces within the core leeway. Used for delays of a tick or more.
 //! - Precise (high-resolution waitable timer + `CreateThreadpoolWait`, Windows
-//!   10 1803+): short delays on interactive classes — and every delay on
-//!   `UserInteractive`, whose leeway (≤ 1 ms) a tick-rounded timer cannot
-//!   honor — fire within ~1 ms instead of a full tick, without raising the
+//!   10 1803+): shorter delays fire within ~1 ms instead of a full tick, without raising the
 //!   global timer resolution. Absent where unsupported (coarse then serves
 //!   every delay).
 //!
 //! Callbacks run at high priority on the default pool (they only wake
-//! tasks); the class picks coarse vs precise. Each `arm` sets one of the two
+//! tasks). Each `arm` sets one of the two
 //! (coarse if arming the precise timer fails) and, when that switches
-//! source, cancels the other, so no stale expiry fires. Both live as long as the (static) driver.
+//! source, cancels the other, so no stale expiry fires. Both live as long as the (static)
+//! driver.
 
 use std::ffi::c_void;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use qos::Qos;
 use windows_sys::Win32::Foundation::FILETIME;
 use windows_sys::Win32::System::Threading::{
     CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CancelWaitableTimer, CreateThreadpoolTimer,
     CreateThreadpoolWait, CreateWaitableTimerExW, PTP_CALLBACK_INSTANCE, PTP_TIMER, PTP_WAIT,
     SetThreadpoolTimerEx, SetThreadpoolWait, SetWaitableTimerEx, TIMER_ALL_ACCESS,
+    TP_CALLBACK_PRIORITY_HIGH,
 };
 
 use super::tpool::callback_env;
@@ -35,19 +33,18 @@ use crate::task::contain;
 /// Delays below one system tick use the precise path.
 const TICK: Duration = Duration::from_micros(15_625);
 
-/// Thread Pool alarm of one timer driver.
+/// Thread Pool alarm of the timer driver.
 #[derive(Debug)]
 pub(crate) struct OsTimer {
     coarse: PTP_TIMER,
     precise: Option<(PTP_WAIT, OwnedHandle)>,
-    qos: Qos,
     /// The last `arm` used `precise` (the coarse timer is then cancelled).
     on_precise: AtomicBool,
 }
 
-/// Whether `delay` takes the precise path on a `qos` driver that has one.
-pub(super) const fn wants_precise(qos: Qos, delay: Duration) -> bool {
-    matches!(qos, Qos::UserInteractive) || delay.as_nanos() < TICK.as_nanos()
+/// Whether `delay` takes the precise path, where there is one.
+pub(super) const fn wants_precise(delay: Duration) -> bool {
+    delay.as_nanos() < TICK.as_nanos()
 }
 
 #[cfg(test)]
@@ -59,11 +56,11 @@ impl OsTimer {
 }
 
 impl Timer for OsTimer {
-    fn new(driver: &'static Driver, qos: Qos) -> Self {
+    fn new(driver: &'static Driver) -> Self {
         let ctx = std::ptr::from_ref(driver).cast_mut().cast::<c_void>();
         // Expiries only wake tasks: run them ahead of task callbacks, or a busy
         // pool delays every sleep by its whole backlog.
-        let env = callback_env(0, Qos::UserInteractive);
+        let env = callback_env(0, TP_CALLBACK_PRIORITY_HIGH);
         // SAFETY: `ctx` is a static driver; `env` is copied.
         let coarse = unsafe { CreateThreadpoolTimer(Some(on_timer), ctx, &raw const env) };
         // Only fails on resource exhaustion; there is no meaningful fallback.
@@ -72,20 +69,17 @@ impl Timer for OsTimer {
             "rt: CreateThreadpoolTimer failed: {}",
             std::io::Error::last_os_error()
         );
-        let precise = (!matches!(qos, Qos::Utility | Qos::Background))
+        // SAFETY: no name or security attributes; fails cleanly before Windows 10 1803.
+        let raw = unsafe {
+            CreateWaitableTimerExW(
+                std::ptr::null(),
+                std::ptr::null(),
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_ALL_ACCESS,
+            )
+        };
+        let precise = (!raw.is_null())
             .then(|| {
-                // SAFETY: no name or security attributes; fails cleanly before Windows 10 1803.
-                let raw = unsafe {
-                    CreateWaitableTimerExW(
-                        std::ptr::null(),
-                        std::ptr::null(),
-                        CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
-                        TIMER_ALL_ACCESS,
-                    )
-                };
-                if raw.is_null() {
-                    return None;
-                }
                 // SAFETY: fresh handle, owned from here on.
                 let timer = unsafe { OwnedHandle::from_raw_handle(raw) };
                 // SAFETY: as for `coarse`.
@@ -96,7 +90,6 @@ impl Timer for OsTimer {
         Self {
             coarse,
             precise,
-            qos,
             on_precise: AtomicBool::new(false),
         }
     }
@@ -109,7 +102,7 @@ impl Timer for OsTimer {
             .div_ceil(100)
             .clamp(1, i64::MAX as u128) as i64);
         if let Some((wait, timer)) = &self.precise
-            && wants_precise(self.qos, arm.delay)
+            && wants_precise(arm.delay)
         {
             // No tolerable delay: high-resolution timers reject one, and
             // precision is this path's point.

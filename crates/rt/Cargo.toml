@@ -14,13 +14,12 @@ workspace = true
 # Deterministic single-threaded simulation backend (`rt::sim`).
 sim = []
 
-[dependencies]
-qos = { workspace = true }
-
 [target.'cfg(target_vendor = "apple")'.dependencies]
 dispatch2 = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+# Signal masks (rustix has no stable API for them).
+libc = { workspace = true }
 rustix = { workspace = true, features = ["event", "time", "rand", "thread"] }
 
 [target.'cfg(windows)'.dependencies]
