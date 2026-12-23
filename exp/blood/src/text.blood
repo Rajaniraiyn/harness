@@ -207,3 +207,10 @@ pub fn one_break(s: str) -> str {
     out.push(s[run..])
     out
 }
+
+/// `s` and spaces, `n` columns together.
+pub fn padded(s: str, n: u64) -> str {
+    let out = s.clone()
+    for _ in cols(s)..n { out.push(" ") }
+    out
+}

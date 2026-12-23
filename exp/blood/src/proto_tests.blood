@@ -1,0 +1,11 @@
+namespace harness.proto
+
+test "what is said on one side is heard on the other" {
+    let asks: Vec<Ask> = [.Open(Open { cwd: "/a \"b\"", env: ["A=b\nc"] }), .Say("hi\n😀\u{1}"), .Unsay, .Change { to: .Effort(""), sure: true }]
+    for a in asks {
+        let line = std.json.encode(a)
+        assert !line.contains("\n") && std.json.decode<Ask>(line)? == a
+    }
+    let t = Tell.Event(.Done { error: "", usage: harness.llm.Usage { input: 3 } })
+    assert std.json.decode<Tell>(std.json.encode(t))? == t
+}

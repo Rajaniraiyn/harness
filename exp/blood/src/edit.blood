@@ -420,7 +420,7 @@ pub struct Menu {
 
 pub fn Menu.is_open(m: Menu) -> bool { !m.items.is_empty() }
 
-priv fn Menu.close(mut m: Menu) {
+pub fn Menu.close(mut m: Menu) {
     m.items.clear()
     m.start = 0
     m.sel = 0

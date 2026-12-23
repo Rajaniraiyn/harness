@@ -1,0 +1,126 @@
+/// What a front end and the hub say to each other: one JSON value a line, each way.
+///
+/// A session is one log of `Event`s. Whoever attaches gets the log so far and then what is added
+/// to it, so all who watch a session see the same.
+namespace harness.proto
+
+/// Both sides have to have the same.
+pub const VERSION: u64 = 1
+
+/// Where and as what a session runs. Always the first thing said.
+@derive(std.Json, Eq)
+pub struct Open {
+    pub version: u64 = VERSION
+    pub cwd: str = ""
+    /// `NAME=value`: what the tools run with, keys included, so not to be shown.
+    pub env: Vec<str> = []
+}
+
+@derive(std.Json, Eq)
+pub enum Ask {
+    Open(Open),
+    /// Watch this session instead.
+    Attach(u64),
+    /// `Event.Said` once the model hears it: during a reply, before its next request.
+    Say(str),
+    /// Take back what you said and the model did not hear; answered by `Tell.Unsaid`.
+    Unsay,
+    /// Stop the reply. What it did not hear begins the next one.
+    Cancel,
+    Clear,
+    /// Sum the conversation up and go on with only that; with what to take care to keep.
+    Compact(str),
+    /// Answered by `Tell.Answer`, or by `Tell.Sure` unless `sure`.
+    Change { to: Change, sure: bool },
+    /// Which models there are.
+    Discover,
+    /// Which sessions there are.
+    Sessions,
+    Usage,
+    /// The user is up to something: get ready.
+    Warm,
+    /// End the session, unless others watch it.
+    Quit,
+}
+
+@derive(std.Json, Eq)
+pub enum Change {
+    /// `id` or `provider/id`.
+    Model(str),
+    /// Empty: the model's own.
+    Effort(str),
+}
+
+@derive(std.Json, Eq)
+pub struct Model {
+    /// `provider/id`; empty without one.
+    pub name: str = ""
+    /// The efforts it is known to take, least first.
+    pub efforts: Vec<str> = []
+    /// The one set.
+    pub effort: str = ""
+}
+
+@derive(std.Json, Eq)
+pub struct Offer { pub id: str, pub name: str }
+
+/// A session, for a list of them.
+@derive(std.Json, Eq)
+pub struct Info { pub session: u64, pub cwd: str, pub title: str, pub busy: bool, pub viewers: u64 }
+
+@derive(std.Json, Eq)
+pub enum Tell {
+    /// You watch this session. Its model and its log follow.
+    Opened {
+        session: u64,
+        /// Your number in it (see `Event.Said`).
+        viewer: u64,
+        /// It can go on without anybody watching.
+        background: bool,
+        /// Sessions in the same place that nobody watches.
+        left: u64,
+    },
+    Model(Model),
+    /// To what has no other answer: empty, or what went wrong.
+    Answer(str),
+    /// Not done yet: the provider has so many tokens in its cache, and would have to read them
+    /// again. That costs so many billionths of a dollar; 0: nobody knows.
+    Sure { to: Change, cached: u64, cost: u64 },
+    /// With why some may be missing.
+    Offers { models: Vec<Offer>, errors: Vec<str> },
+    Sessions(Vec<Info>),
+    /// Messages the model never hears of. They come after the first `kept` it did not hear yet.
+    Unsaid { kept: u64, texts: Vec<str> },
+    /// How long the conversation is, and all it took.
+    Usage { context: u64, usage: harness.llm.Usage },
+    Event(Event),
+}
+
+/// An entry of a session's log.
+@derive(std.Json, Eq)
+pub enum Event {
+    /// Viewer `by` said this, and the model hears it: a turn begins, or goes on with it.
+    Said { by: u64, text: str },
+    Text(str),
+    Thinking(str),
+    /// The model is writing a call to this tool.
+    Calling(str),
+    Started { nth: u64, title: str },
+    Output { nth: u64, text: str },
+    /// With what went wrong, if it did.
+    Finished { nth: u64, error: str },
+    /// A request failed; it is sent again after `wait` milliseconds.
+    Retrying { wait: u64, error: str },
+    /// The turn is over; with why it did not end well.
+    Done { error: str, usage: harness.llm.Usage },
+    /// A user stopped it.
+    Cancelled(harness.llm.Usage),
+    /// The conversation is summed up. `idle`: nobody asked for it.
+    Compacting { idle: bool },
+    /// It was, from so many tokens to about so many.
+    Compacted { from: u64, to: u64, usage: harness.llm.Usage },
+    /// The same in the middle of a turn, which goes on.
+    Shortening,
+    Shortened { from: u64, to: u64 },
+    Cleared,
+}
