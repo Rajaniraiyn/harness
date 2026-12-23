@@ -70,7 +70,8 @@ target without an OS, where no dependency could bring them back.
 | a protocol | an `llm::Protocol` | the format keeps what it does not know as raw blocks |
 | a tool, an MCP server, a subagent | an `agent::Tool` in `hub::Setup::tools` | it reports output while it runs |
 | a `/` command | a row in `app::command::COMMANDS` and its arm in `run` | menu, help and pipes read the table |
-| what a model can be asked for, by name | `llm::Protocol::efforts` | `/effort` offers it |
+| a new model | `mise run models` | window, efforts and prices follow; the provider's own list needs nothing |
+| a server with prices of its own | its host in `llm`'s `catalog::HOSTS`, its name in `compile::SERVERS`, then the same | |
 | a question in place of the input line | an `app::picker::Question`: a command, and choices for its argument | keys, search, painting |
 | another front end (a GUI, an editor) | a program that speaks `proto` to the hub | sessions are shared with the terminals |
 | a program with the core inside | `hub::Hub` with your own `Prepare`, `attach`ed over `proto::pipe` | |
@@ -107,8 +108,17 @@ the model reads (`agent::Model::window`), the agent sums up first and the same
 turn goes on from there; what the user just said is not summed up but follows
 as it is. The last reply says how long the conversation was, the rest is
 guessed from its size. The window is what the provider's list of models says,
-else what the model's name tells; where neither does, nothing happens ahead of
-time.
+else what the table does; where neither does, nothing happens ahead of time.
+
+**Facts about models are data.** `llm::Provider::facts` has what a model at a
+server reads, writes, takes for an effort and costs, from a table of 5 KB that
+is part of the program: nothing is downloaded, parsed or allocated for it.
+`mise run models` writes it from models.dev, and it is checked in with a line
+of words for each model, to be reviewed like code. What a server says of its
+models comes first, and what nobody says stays unknown. Prices are only for
+the server they are of, known by its host; the other facts also hold behind a
+gateway, where three in four of the servers that have the model grant them.
+A DeepSeek price is missing on purpose: it doubles at some hours.
 
 **The cache is the budget.** What a conversation costs is mostly how often it
 is read anew, so:

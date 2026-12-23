@@ -8,6 +8,7 @@ use alloc::vec::Vec;
 
 use json::{Decode, Raw};
 
+pub use crate::catalog::compile::compile;
 use crate::{Anthropic, Error, Protocol as _};
 
 /// What the model says, in the pieces it says it in.

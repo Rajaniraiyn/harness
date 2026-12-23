@@ -133,10 +133,10 @@ impl Chat {
         let Some(m) = self.agent.as_ref().map(Agent::model) else {
             return proto::Model::default();
         };
-        let efforts = m.provider.protocol.efforts(&m.id);
+        let efforts = m.provider.facts(&m.id).efforts.unwrap_or_default();
         proto::Model {
             name: Some(format!("{}/{}", m.provider.name, m.id)),
-            efforts: efforts.iter().map(|&e| e.to_owned()).collect(),
+            efforts: efforts.names().map(str::to_owned).collect(),
             effort: m.effort.clone(),
         }
     }
@@ -164,18 +164,17 @@ impl Chat {
     }
 
     /// Let `name` (`id` or `provider/id`) answer. It keeps the effort if it
-    /// is known to take it.
+    /// takes it ([`Provider::takes`]).
     fn select(&mut self, name: &str, sure: bool) -> Result<(), Kept> {
         let current = self.agent.as_ref().map(Agent::model);
         let Some((provider, model)) = self.models.resolve(name, current.map(|m| &m.provider))
         else {
             return Err(Kept::None);
         };
-        let takes = provider.protocol.efforts(&model.id);
         let effort = current.and_then(|m| m.effort.clone());
         let model = agent::Model {
-            effort: effort.filter(|e| takes.contains(&&**e)),
-            window: model.window.or(provider.protocol.window(&model.id)),
+            effort: effort.filter(|e| provider.takes(&model.id, e)),
+            window: model.window,
             id: model.id,
             max_output: model.max_output,
             provider,

@@ -69,6 +69,14 @@ extends = "nightly"
 description = "The smallest release binary: target/dist/min/harness"
 run = "cargo --config .cargo/dist-min.toml build --profile min -p harness"
 
+[tasks.models]
+extends = "cargo"
+description = "Bring the table of models (crates/llm/src/catalog/table.rs) up to date with models.dev; review what changed"
+run = [
+  "curl --fail --silent --show-error --proto =https --max-time 120 --max-filesize 64M --create-dirs -o target/models.json https://models.dev/api.json",
+  "cargo run -q -p llm --features testing --example models -- target/models.json crates/llm/src/catalog/table.rs",
+]
+
 # ── checks (docs/VERIFICATION.md) ───────────────────────────────────────────
 
 [tasks.lint]

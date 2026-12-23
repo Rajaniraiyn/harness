@@ -179,7 +179,7 @@ impl Stream {
     pub fn into_reply(self) -> Reply {
         let mut reply = self.draft.reply;
         // (Another model than the one asked may have answered.)
-        reply.usage.cost = price::cost(self.protocol, &reply.server, &reply.model, reply.usage);
+        reply.usage.cost = price::cost(&reply.server, &reply.model, reply.usage);
         reply
     }
 }

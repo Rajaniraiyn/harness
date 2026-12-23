@@ -7,7 +7,6 @@ use json::{Decode, Encode, Raw, With, Writer};
 
 use crate::encode::{Turn, answers, capacity, input, items, list, parts, turns};
 use crate::message::{Block, Image, Message, Part, Stop, ToolResult};
-use crate::price::Price;
 use crate::provider::{Error, Model, ModelPage, Prompt, Protocol, Provider};
 use crate::stream::{Draft, Show};
 
@@ -208,10 +207,9 @@ fn write_messages(messages: &[Message], to: &Provider, w: &mut Writer) {
     w.lit("]");
 }
 
-/// Claude models that think on their own terms, everything since 4.6, take
-/// an effort. Other names (older models, other vendors behind a proxy) get no
-/// such options.
-fn efforts(model: &str) -> &'static [&'static str] {
+/// Claude models that think on their own terms: everything since 4.6. Other
+/// names (older models, other vendors behind a proxy) are not asked to.
+fn adaptive(model: &str) -> bool {
     let version = |rest: &str| {
         // claude-<family>-<major>[-<minor>…]; older ids, claude-3-7-sonnet,
         // put the number first.
@@ -222,11 +220,8 @@ fn efforts(model: &str) -> &'static [&'static str] {
         let mut parts = rest.split('-').map(|p| p.parse::<u32>().ok());
         Some((parts.next()??, parts.next().flatten()))
     };
-    match model.strip_prefix("claude-").and_then(version) {
-        Some((5..100, _) | (4, Some(7..100))) => &["low", "medium", "high", "xhigh", "max"],
-        Some((4, Some(6))) => &["low", "medium", "high", "max"],
-        _ => &[],
-    }
+    let version = model.strip_prefix("claude-").and_then(version);
+    matches!(version, Some((5..100, _) | (4, Some(6..100))))
 }
 
 /// Models whose declined requests the server can hand to another model.
@@ -434,16 +429,12 @@ impl Protocol for Anthropic {
         Duration::from_mins(5)
     }
 
-    fn prices(&self) -> &'static [Price] {
-        crate::price::CLAUDE
-    }
-
     fn serves(&self, model: &str) -> bool {
         model.starts_with("claude")
     }
 
-    fn efforts(&self, model: &str) -> &'static [&'static str] {
-        efforts(model)
+    fn thinks(&self, model: &str) -> bool {
+        adaptive(model)
     }
 
     fn headers(&self, to: &Provider, headers: &mut Vec<(&'static str, String)>) {
@@ -463,7 +454,6 @@ impl Protocol for Anthropic {
 
     fn prompt(&self, to: &Provider, p: &Prompt<'_>) -> (&'static str, String) {
         let first_party = to.is_first_party();
-        let adaptive = !efforts(p.model).is_empty();
         let tools = p.tools.iter().map(|t| ToolSpec {
             name: &t.name,
             description: &t.description,
@@ -478,7 +468,7 @@ impl Protocol for Anthropic {
             max_tokens: if p.warm { 0 } else { p.max_output },
             stream: !p.warm,
             cache_control: Ephemeral {},
-            thinking: adaptive.then_some(Adaptive {
+            thinking: adaptive(p.model).then_some(Adaptive {
                 display: "summarized",
             }),
             // Asked for by name: whether the model takes it, the server says.
@@ -493,13 +483,6 @@ impl Protocol for Anthropic {
         }
         .encode(&mut w);
         ("/v1/messages", w.finish())
-    }
-
-    fn window(&self, model: &str) -> Option<u64> {
-        // (The first to take an effort by name was the first with a million.)
-        let large = !efforts(model).is_empty();
-        let claude = model.starts_with("claude-");
-        claude.then_some(if large { 1_000_000 } else { 200_000 })
     }
 
     fn warms(&self, _: &str) -> bool {

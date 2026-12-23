@@ -7,7 +7,6 @@ use json::{Decode, Encode, Raw, With, Writer};
 
 use crate::encode::{Turn, answers, capacity, input, items, parts, turns};
 use crate::message::{Block, Image, Message, Part, Stop};
-use crate::price::Price;
 use crate::provider::{Error, Model, ModelPage, Prompt, Protocol, Provider};
 use crate::stream::{Draft, Show};
 
@@ -477,22 +476,13 @@ impl Protocol for OpenAi {
         Duration::from_mins(30)
     }
 
-    fn prices(&self) -> &'static [Price] {
-        crate::price::GPT
-    }
-
     fn serves(&self, model: &str) -> bool {
         let o_series = |m: &str| m.starts_with(|c: char| c.is_ascii_digit());
         model.starts_with("gpt") || model.strip_prefix('o').is_some_and(o_series)
     }
 
-    fn efforts(&self, model: &str) -> &'static [&'static str] {
-        if reasons(model) {
-            // Some take fewer, some also `none` or `minimal`.
-            &["low", "medium", "high", "xhigh", "max"]
-        } else {
-            &[]
-        }
+    fn thinks(&self, model: &str) -> bool {
+        reasons(model)
     }
 
     fn headers(&self, to: &Provider, headers: &mut Vec<(&'static str, String)>) {
@@ -527,12 +517,6 @@ impl Protocol for OpenAi {
         }
         .encode(&mut w);
         ("/responses", w.finish())
-    }
-
-    fn window(&self, model: &str) -> Option<u64> {
-        // (Only those that read more have a price for it.)
-        let large = crate::price::find(self.prices(), model)?.long.is_some();
-        Some(if large { 1_050_000 } else { 272_000 })
     }
 
     /// From GPT-5.6 on.
