@@ -111,6 +111,11 @@ all of a conversation is read again with every request, and read worse the
 longer it is. The last reply says how long the conversation was, the rest is
 guessed from its size.
 
+**Going back and apart.** `Agent::rewind` cuts the log where a turn began, and
+undoes the summaries made since; `Agent::fork` copies it. Both keep the
+beginning of the conversation, and so what the provider has in its cache. The
+log that viewers see is not cut: it says that the conversation went back.
+
 **What fails goes on.** A turn ends when the work does, or when nothing helps:
 
 * A request that failed in passing is sent again, eight times over two minutes.

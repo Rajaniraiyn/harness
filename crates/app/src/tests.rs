@@ -1087,6 +1087,54 @@ fn effort_asks_too_unless_the_cache_is_gone() {
     }
 }
 
+/// The conversation goes back to before a message, which is there to be said
+/// in other words.
+#[test]
+fn rewind_goes_back_to_before_a_message() {
+    let sec = Duration::from_secs(1);
+    let server = Server::with(["one", "two", "three"].map(cached));
+    let term = ScriptTerm::new(90, 30)
+        .typed(MS, "first\r")
+        .typed(sec, "second\r")
+        .bytes(sec, b"/rewind\r")
+        // The last message is on top.
+        .bytes(sec, b"\r")
+        .typed(sec, " thoughts\r")
+        .bytes(sec, b"/rewind 7\r")
+        .bytes(sec, b"/usage\r")
+        .bytes(sec, b"\x04");
+    let r = session(3, term, Arc::default(), &server, config());
+    assert!(r.showed("back to before: second"), "{:?}", r.lines());
+    assert!(r.has("no message 7"), "{:?}", r.lines());
+    assert!(r.has("360.0k in"), "it was paid for: {:?}", r.lines());
+    let asked = server.asked.lock().unwrap();
+    let users: Vec<_> = asked.iter().map(|a| a.1.users.join("|")).collect();
+    assert_eq!(users, ["first", "first|second", "first|second thoughts"]);
+}
+
+/// Both sessions go on from where they parted.
+#[test]
+fn a_fork_leaves_the_session_as_it_is() {
+    let sec = Duration::from_secs(1);
+    let server = Server::with(["one", "two", "three"].map(cached));
+    let term = ScriptTerm::new(90, 30)
+        .typed(MS, "first\r")
+        .bytes(sec, b"/fork\r")
+        .typed(sec, "here\r")
+        .bytes(sec, b"/resume 1\r")
+        .typed(sec, "there\r")
+        .bytes(sec, b"\x04");
+    let r = session(3, term, Arc::default(), &server, config());
+    let asked = server.asked.lock().unwrap();
+    let users: Vec<_> = asked.iter().map(|a| a.1.users.join("|")).collect();
+    assert_eq!(
+        users,
+        ["first", "first|here", "first|there"],
+        "{:?}",
+        r.lines()
+    );
+}
+
 /// The model goes on from its summary, and what was said meanwhile follows.
 #[test]
 fn compact_sums_the_conversation_up() {

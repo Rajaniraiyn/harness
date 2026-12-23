@@ -153,6 +153,8 @@ struct Front {
     /// What we said and did not hear of since, and what we took back.
     unheard: VecDeque<String>,
     unsaid: Vec<String>,
+    /// Where the conversation could go back to, when last asked.
+    turns: Vec<String>,
 }
 
 impl Front {
@@ -169,6 +171,7 @@ impl Front {
             me: 0,
             unheard: VecDeque::new(),
             unsaid: Vec::new(),
+            turns: Vec::new(),
         };
         while front.session == SessionId::default() {
             front.hear().await;
@@ -194,11 +197,19 @@ impl Front {
     fn told(&mut self, tell: Tell) {
         match tell {
             Tell::Opened {
-                session, viewer, ..
+                session,
+                viewer,
+                from,
+                ..
             } => {
+                if let Some(from) = from {
+                    assert!(from == self.session && !self.busy, "the same goes on");
+                } else {
+                    self.log.clear();
+                }
                 (self.session, self.me) = (session, viewer);
                 self.unheard.clear();
-                self.log.clear();
+                self.turns.clear();
                 (self.busy, self.summing) = (false, Summing::No);
             }
             Tell::Sessions { sessions } => {
@@ -214,6 +225,7 @@ impl Front {
                 self.log.clear();
                 (self.busy, self.summing) = (false, Summing::No);
             }
+            Tell::Turns { turns } => self.turns = turns,
             Tell::Sure { to, cached, .. } => {
                 assert!(cached > 0, "nothing to ask about");
                 // Some change their mind.
@@ -251,6 +263,11 @@ impl Front {
                     Event::Shortened { from, .. } => {
                         assert!(self.summing == Summing::Step && from > 0);
                         self.summing = Summing::No;
+                    }
+                    Event::Rewound { ref text, .. } => {
+                        assert!(!self.busy, "in the middle of a turn");
+                        let said = |e: &Event| matches!(e, Event::Said { text: t, .. } if text.split('\n').any(|l| l == t));
+                        assert!(self.log.iter().any(said), "to what was said");
                     }
                     Event::Retrying { .. } => assert!(self.busy, "outside a turn"),
                     _ => {
@@ -302,7 +319,7 @@ impl Front {
         }
         for _ in 0..rng.urange(1, 12) {
             let n = rng.next_u64();
-            match rng.below(22) {
+            match rng.below(26) {
                 0..=5 => {
                     let text = format!("say {n}");
                     self.unheard.push_back(text.clone());
@@ -323,6 +340,13 @@ impl Front {
                     let to = Change::Model { name };
                     self.link.send(&Ask::Change { to, sure: false });
                 }
+                22 | 23 => self.link.send(&Ask::Turns),
+                // (There may be fewer by now.)
+                24 if !self.turns.is_empty() => {
+                    let to = rng.below(self.turns.len() as u64);
+                    self.link.send(&Ask::Rewind { to });
+                }
+                25 => self.link.send(&Ask::Fork),
                 13 => self.link.send(&Ask::Discover),
                 14 if rng.chance(1, 2) => return None,
                 15 if rng.chance(1, 2) => {

@@ -138,8 +138,12 @@ async fn line(term: &mut dyn Terminal, core: &mut Core, line: &str) -> io::Resul
                     print(&[Span::plain(&transcript::usage(context, usage))]);
                 }
                 Tell::Event {
+                    event: Event::Rewound { text, .. },
+                } => print(&[Span::plain(&transcript::rewound(&text))]),
+                Tell::Event {
                     event: Event::Cleared,
-                } => {}
+                }
+                | Tell::Opened { .. } => {}
                 _ => continue,
             }
             break;
@@ -154,8 +158,8 @@ async fn line(term: &mut dyn Terminal, core: &mut Core, line: &str) -> io::Resul
                     break;
                 }
             }
-            if id == Id::Resume {
-                fail(&mut print, "/resume needs a terminal");
+            if matches!(id, Id::Resume | Id::Rewind) {
+                fail(&mut print, "it takes a number, or a terminal to choose in");
             }
             command::state(id, core, &mut print);
         }

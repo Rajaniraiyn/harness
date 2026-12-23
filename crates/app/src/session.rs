@@ -16,10 +16,10 @@ use std::io;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
-use edit::{Action, Editor, Outcome, Rows};
+use edit::{Action, Editor, Outcome, Rows, Suggestion};
 use os::{Modes, Size, TermEvent, Terminal};
 use paint::{Painter, Span, Style};
-use proto::{Ask, Change, Event, Info, Tell, Usage};
+use proto::{Ask, Change, Event, Tell, Usage};
 
 use crate::Caps;
 use crate::command::{self, COMPACT, Command, Exit, Id, Then, YES};
@@ -27,7 +27,7 @@ use crate::core::{Core, title};
 use crate::mention::Mentions;
 use crate::picker::{About, Picked, Picker, Question};
 use crate::save::Saver;
-use crate::transcript::{DIM, ERROR, Transcript, tokens};
+use crate::transcript::{self, DIM, ERROR, Transcript, tokens};
 
 // The editor scrolls the menu that the painter shows.
 const _: () = assert!(edit::MENU_MAX_ROWS == paint::MENU_ROWS, "as many rows");
@@ -509,11 +509,11 @@ impl Session {
     }
 
     /// What `id` is about changed: so does the list to choose from.
-    fn refresh_picker(&mut self, id: Id, sessions: Option<&[Info]>) {
+    fn refresh_picker(&mut self, id: Id, list: Option<Vec<Suggestion>>) {
         if let Some(picker) = &mut self.picker
             && picker.question.about == About::Command(id)
         {
-            picker.ask(command::question(id, &self.core, sessions));
+            picker.ask(command::question(id, &self.core, list));
             self.dirty = true;
         }
     }
@@ -682,7 +682,13 @@ impl Session {
                     self.editor.refresh_suggestions();
                 }
             }
-            Tell::Sessions { sessions } => self.refresh_picker(Id::Resume, Some(&sessions)),
+            Tell::Sessions { sessions } => {
+                let list = sessions.iter().map(command::session).collect();
+                self.refresh_picker(Id::Resume, Some(list));
+            }
+            Tell::Turns { turns } => {
+                self.refresh_picker(Id::Rewind, Some(command::turns(&turns)));
+            }
             Tell::Answer { error } => {
                 if let Some(why) = error {
                     self.failed(&why);
@@ -706,8 +712,11 @@ impl Session {
                 self.edit_queue(texts);
             }
             // Another session: its model follows, then all that was said.
-            Tell::Opened { .. } => {
+            Tell::Opened { from, .. } => {
                 self.transcript = Transcript::default();
+                if let Some(from) = from {
+                    self.say(&format!("forked; /resume {from} gets back"), DIM);
+                }
                 self.painter.command_done(Some(0));
             }
         }
@@ -730,6 +739,16 @@ impl Session {
                 self.end_transcript();
                 self.say("cancelled", DIM);
                 self.end_turn(CANCELLED, usage);
+            }
+            Event::Rewound { by, text } => {
+                self.transcript = Transcript::default();
+                self.say(&transcript::rewound(&text), DIM);
+                self.painter.command_done(Some(0));
+                // To say it in other words.
+                if self.core.is_me(by) && self.editor.text().is_empty() {
+                    self.edit_queue(vec![text]);
+                }
+                self.next_line();
             }
             Event::Cleared => {
                 self.transcript = Transcript::default();

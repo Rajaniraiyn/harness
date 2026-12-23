@@ -205,7 +205,10 @@ impl Transcript {
                     print(&[Span::new(&error, ERROR)]);
                 }
             }
-            Event::Said { .. } | Event::Cancelled { .. } | Event::Cleared => {}
+            Event::Said { .. }
+            | Event::Cancelled { .. }
+            | Event::Rewound { .. }
+            | Event::Cleared => {}
         }
     }
 
@@ -318,6 +321,12 @@ pub(crate) fn tokens(u: Usage) -> String {
 /// What `/usage` says.
 pub(crate) fn usage(context: u64, all: Usage) -> String {
     format!("{} \u{b7} context {}", tokens(all), count(context))
+}
+
+/// Where the conversation went back to.
+pub(crate) fn rewound(text: &str) -> String {
+    let line = text.lines().next().unwrap_or_default();
+    format!("back to before: {line}")
 }
 
 /// What became of the conversation.

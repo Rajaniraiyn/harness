@@ -115,7 +115,7 @@ impl Core {
                 | Tell::Usage { .. }
                 | Tell::Opened { .. }
                 | Tell::Event {
-                    event: Event::Cleared | Event::Compacting { .. }
+                    event: Event::Cleared | Event::Compacting { .. } | Event::Rewound { .. }
                 }
         );
         self.waiting &= !answers;
@@ -170,6 +170,7 @@ impl Core {
             Tell::Answer { .. }
             | Tell::Sure { .. }
             | Tell::Sessions { .. }
+            | Tell::Turns { .. }
             | Tell::Unsaid { .. }
             | Tell::Usage { .. } => {}
         }
@@ -223,6 +224,11 @@ impl Core {
     /// Whether what `by` just [said](Event::Said) is on the screen already.
     pub(crate) fn is_shown(&mut self, by: u64) -> bool {
         self.me == by && std::mem::take(&mut self.shown)
+    }
+
+    /// Whether that is our number.
+    pub(crate) fn is_me(&self, by: u64) -> bool {
+        self.me == by
     }
 
     /// Whether a turn is under way.

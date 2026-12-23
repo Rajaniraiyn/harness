@@ -147,6 +147,13 @@ impl Shared {
         ends
     }
 
+    fn title(&self, id: SessionId) -> String {
+        let mut state = self.lock();
+        state
+            .session(id)
+            .map_or_else(String::new, |e| e.title.clone())
+    }
+
     fn has(&self, id: SessionId) -> bool {
         self.lock().session(id).is_some()
     }
@@ -272,8 +279,8 @@ async fn greet(shared: Arc<Shared>, mut link: Link) {
     let first = rt::timeout(GREETING, poll_fn(|cx| link.poll_next::<Ask>(cx))).await;
     let begun = match first {
         Ok(Ok(Some(Ask::Open { open }))) if open.version == proto::VERSION => {
-            let cwd = open.cwd.clone();
-            (shared.prepare)(open).map(|setup| (cwd, setup))
+            let open = Arc::new(open);
+            (shared.prepare)((*open).clone()).map(|setup| (open, setup))
         }
         Ok(Ok(Some(Ask::Open { .. }))) => Err("another version of harness is running".to_owned()),
         Ok(Ok(Some(_))) => Err("the session has to be opened first".to_owned()),
@@ -282,7 +289,7 @@ async fn greet(shared: Arc<Shared>, mut link: Link) {
             return;
         }
     };
-    let (cwd, setup) = match begun {
+    let (open, setup) = match begun {
         Ok(begun) => begun,
         Err(why) => {
             link.send(&Tell::Answer { error: Some(why) });
@@ -292,14 +299,30 @@ async fn greet(shared: Arc<Shared>, mut link: Link) {
         }
     };
     let chat = chat::Chat::new(setup.config, shared.client.clone(), setup.tools);
+    shared.update(|s| s.greeting -= 1);
+    let past = session::Past {
+        chat,
+        log: log::Log::default(),
+        from: None,
+    };
+    begin(shared, open, String::new(), past, link).await;
+}
+
+/// Run a session that begins with this past, for whoever is at `link`.
+async fn begin(
+    shared: Arc<Shared>,
+    open: Arc<Open>,
+    title: String,
+    past: session::Past,
+    link: Link,
+) {
     let id = shared.update(|s| {
-        s.greeting -= 1;
         s.next += 1;
         let id = SessionId(s.next);
         let entry = Entry {
             id,
-            cwd,
-            title: String::new(),
+            cwd: open.cwd.clone(),
+            title,
             busy: false,
             viewers: 1,
             mail: Vec::new(),
@@ -308,6 +331,6 @@ async fn greet(shared: Arc<Shared>, mut link: Link) {
         s.sessions.push(entry);
         id
     });
-    let session = session::Session::new(id, Arc::clone(&shared), chat, link);
+    let session = session::Session::new(id, open, Arc::clone(&shared), past, link);
     session.run().await;
 }

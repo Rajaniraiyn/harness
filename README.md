@@ -36,16 +36,21 @@ In the conversation, `/help` lists the commands: `/model`, `/effort` (how hard
 the model thinks) and `/resume` show what there is to pick from in place of
 the input line, or take the answer at once (`/model opus`, `/effort high`,
 `/resume 2`); `/compact` sums the conversation up and goes on with that, with
-care for what you name (`/compact the API design`); `/usage` counts the tokens
-and dollars; `/clear`, `/exit`.
+care for what you name (`/compact the API design`); `/rewind` goes back to
+before one of your messages, to say it in other words (files stay as they
+are); `/fork` goes on in a new session and leaves this one as it is; `/usage`
+counts the tokens and dollars; `/clear`, `/exit`.
 
 Another model has to read the whole conversation again, and so may another
 effort. Before that is paid for, you are asked, and can compact first. For the
 same reason a conversation left alone is kept in the provider's cache for half
 an hour (at Anthropic that takes a request without a reply every 4.5 minutes,
 at a fraction of what reading it anew costs), and a long one is
-compacted before the cache forgets it. `/usage` counts all of that. One that
-nears what the model can read is compacted at once, and the work goes on.
+compacted before the cache forgets it. `/usage` counts all of that. In the
+middle of the work a conversation is compacted once it takes a quarter of what
+the model can read (or 100,000 tokens, if that is more), and the work goes on.
+So it does after a lost connection, a reply that got too long, or a server
+that is busy for a minute.
 
 What you send while the model works waits above the input line and reaches it
 with its next step. Up takes it back to edit; Esc stops the reply and sends it

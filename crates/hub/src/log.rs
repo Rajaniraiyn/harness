@@ -11,7 +11,7 @@ const MAX: usize = 4 << 20;
 /// Pieces are joined up to this size.
 const PIECE: usize = 16 << 10;
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct Log {
     events: VecDeque<Event>,
     size: usize,

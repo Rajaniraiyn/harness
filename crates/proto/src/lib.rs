@@ -24,7 +24,7 @@ use std::str::FromStr;
 use json::{Decode, Encode};
 
 /// Changes when what is said here does: both sides must have the same one.
-pub const VERSION: u64 = 6;
+pub const VERSION: u64 = 7;
 
 /// A session's number: no viewer's, and no count.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -126,6 +126,17 @@ pub enum Ask {
         /// What to take care to keep.
         focus: Option<String>,
     },
+    /// Where the conversation can go back to; answered by [`Tell::Turns`].
+    Turns,
+    /// Go back to before a message: [`Event::Rewound`], or [`Tell::Answer`]
+    /// if that cannot be. Files stay as they are.
+    Rewind {
+        /// Which of the [`Tell::Turns`], from 0.
+        to: u64,
+    },
+    /// Go on in a new session that has come as far as this one, which stays;
+    /// answered by [`Tell::Opened`] or [`Tell::Answer`].
+    Fork,
     /// Change who answers, or how; answered by [`Tell::Answer`] or
     /// [`Tell::Sure`].
     Change {
@@ -233,6 +244,9 @@ pub enum Tell {
         background: bool,
         /// Sessions in the same place that nobody watches.
         left: u64,
+        /// It goes on from this one, whose log you have: only what is new
+        /// follows.
+        from: Option<SessionId>,
     },
     /// The model, now and whenever it changes.
     Model {
@@ -266,6 +280,11 @@ pub enum Tell {
     Sessions {
         /// They.
         sessions: Vec<Info>,
+    },
+    /// The messages a turn began with.
+    Turns {
+        /// Their beginnings, first to last.
+        turns: Vec<String>,
     },
     /// Messages of yours that the model never hears of. They come after the
     /// first `kept` it did not hear, which a request has already.
@@ -382,6 +401,13 @@ pub enum Event {
         /// and is.
         to: u64,
     },
+    /// The conversation goes on from before a message.
+    Rewound {
+        /// Which viewer wanted that.
+        by: u64,
+        /// The message.
+        text: String,
+    },
     /// The conversation starts over.
     Cleared,
 }
@@ -417,6 +443,7 @@ impl Event {
     pub fn size(&self) -> usize {
         let text = match self {
             Self::Said { text, .. }
+            | Self::Rewound { text, .. }
             | Self::Text { text }
             | Self::Thinking { text }
             | Self::Output { text, .. } => text.len(),

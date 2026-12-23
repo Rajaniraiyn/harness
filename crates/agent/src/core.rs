@@ -26,13 +26,18 @@ pub const CANCELLED: &str = "The user cancelled this.";
 /// What the model is asked in order to [`compact`](Agent::compact).
 const COMPACT: &str = "\
 Pause the work and sum up this conversation. Your summary takes its place: you \
-will go on with nothing but that, so write it for yourself. It needs:
-- what the user wants, in their own words where the wording matters, and which \
-of it is done;
-- what was decided and why, and what the user corrected or ruled out;
-- what you learned that would take work to find again: files, names, commands, \
-errors, numbers, exactly as they are;
-- where the work stands, and the next step.
+will go on with nothing but that, so write it for yourself. If the conversation \
+begins with an earlier summary, carry over everything in it that still matters. \
+Use these headings, and say so where there is nothing:
+Goal: what the user wants, in their own words where the wording matters, and \
+which of it is done.
+Rules: what the user corrected, ruled out or wants done a certain way.
+Decisions: what was decided, and why.
+Files: every file you changed or made, and how; others you will need.
+Findings: what would take work to find again: names, commands, errors, \
+numbers, exactly as they are.
+Failed: what was tried and did not work.
+Next: where the work stands, and the next step.
 Leave out what no longer matters, and never repeat passwords or keys. Call no \
 tools; answer with the summary alone.";
 /// Behind a reply the connection cut.
@@ -170,9 +175,9 @@ pub struct Agent {
     config: Config,
     model: Model,
     log: Vec<Message>,
-    /// Where in the log the conversation begins for the model: what came
-    /// before is summed up there.
-    start: usize,
+    /// Where in the log the conversation begins for the model, now (the last)
+    /// and earlier: what came before is summed up there.
+    starts: Vec<usize>,
     /// The reply under way is that summary; what asks for it is the log's
     /// last entry until then.
     compacting: Option<Next>,
@@ -190,7 +195,7 @@ impl Agent {
             config,
             model,
             log: Vec::new(),
-            start: 0,
+            starts: Vec::new(),
             compacting: None,
             waiting: Vec::new(),
             lengths: 0,
@@ -205,12 +210,12 @@ impl Agent {
 
     /// The part of the log the model gets to see.
     pub fn context(&self) -> &[Message] {
-        &self.log[self.start..]
+        &self.log[self.start()..]
     }
 
     /// Where in the log that begins.
     pub(crate) fn start(&self) -> usize {
-        self.start
+        self.starts.last().copied().unwrap_or(0)
     }
 
     /// The model that answers next.
@@ -232,10 +237,39 @@ impl Agent {
     /// Start over with an empty conversation (ending the turn, if any).
     pub fn clear(&mut self) {
         self.log = Vec::new();
-        self.start = 0;
+        self.starts = Vec::new();
         self.compacting = None;
         self.waiting = Vec::new();
         self.state = State::Idle;
+    }
+
+    /// Go back to when the log had `to` entries, which is where a turn began
+    /// (ending the turn, if any): what came after was never said.
+    pub fn rewind(&mut self, to: usize) {
+        self.cancel();
+        self.log.truncate(to);
+        self.starts.retain(|&start| start < to);
+    }
+
+    /// Another conversation that has come as far as this one (without the
+    /// turn under way, if any).
+    #[must_use]
+    pub fn fork(&self) -> Self {
+        let mut fork = Self {
+            config: self.config.clone(),
+            log: self.log.clone(),
+            starts: self.starts.clone(),
+            ..Self::new(self.model.clone(), Config::default())
+        };
+        // (Every call is answered.)
+        if let State::Running(slots) = &self.state {
+            fork.state = State::Running(slots.clone());
+        }
+        if self.is_compacting() {
+            fork.log.pop();
+        }
+        fork.cancel();
+        fork
     }
 
     /// Say something: the turn begins. A turn still under way is cancelled.
@@ -416,7 +450,7 @@ impl Agent {
             return None;
         }
         let left = self.left();
-        self.start = self.log.len();
+        self.starts.push(self.log.len());
         self.log.push(Message::user(left));
         Some(self.send(0))
     }
@@ -559,7 +593,7 @@ impl Agent {
             });
         }
         self.log.push(Message::Assistant(reply));
-        self.start = self.log.len();
+        self.starts.push(self.log.len());
         let text = alloc::format!("{COMPACTED}\n\n{}", text.trim());
         let mut summary = alloc::vec![Part::from(text)];
         let next = self.compacting.take();

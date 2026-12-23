@@ -19,6 +19,8 @@ pub(crate) enum Id {
     Model,
     Effort,
     Resume,
+    Rewind,
+    Fork,
     Usage,
     Exit,
 }
@@ -66,6 +68,18 @@ const COMMANDS: &[Spec] = &[
         "resume",
         "[number]",
         "go on with another session",
+    ),
+    spec(
+        Id::Rewind,
+        "rewind",
+        "[number]",
+        "go back to before a message (files stay as they are)",
+    ),
+    spec(
+        Id::Fork,
+        "fork",
+        "",
+        "go on in a new session, and leave this one as it is",
     ),
     spec(Id::Usage, "usage", "", "tokens used by this conversation"),
     spec(Id::Exit, "exit", "", "leave (also /quit, Ctrl+D)"),
@@ -180,6 +194,21 @@ pub(crate) fn run(command: &Command<'_>, core: &mut Core, print: Print<'_>) -> T
             core.ask(&Ask::Sessions);
             Then::Pick(id)
         }
+        (Id::Rewind, None) => {
+            core.ask(&Ask::Turns);
+            Then::Pick(id)
+        }
+        (Id::Rewind, Some(number)) => match number.parse::<u64>() {
+            Ok(number @ 1..) => {
+                core.request(&Ask::Rewind { to: number - 1 });
+                Then::Wait
+            }
+            _ => Then::Failed(format!("no message {number}")),
+        },
+        (Id::Fork, _) => {
+            core.request(&Ask::Fork);
+            Then::Wait
+        }
         (Id::Model, Some(name)) => change(core, Change::Model { name: name.into() }),
         // What a model takes is for its server to say: names tell only so
         // much.
@@ -249,8 +278,13 @@ pub(crate) fn line(id: Id, argument: &str) -> String {
 }
 
 /// What to ask to complete command `id`: each choice inserts an argument.
-pub(crate) fn question(id: Id, core: &Core, sessions: Option<&[Info]>) -> Question {
+pub(crate) fn question(id: Id, core: &Core, list: Option<Vec<Suggestion>>) -> Question {
     let choice = |insert: &str, label: &str| Suggestion::labelled(insert, label);
+    let hint = |none| match list.as_deref() {
+        None => "looking\u{2026}",
+        Some([]) => none,
+        Some(_) => "type to search",
+    };
     let (prompt, hint, choices) = match id {
         Id::Model => {
             let hint = if core.offers.is_empty() {
@@ -261,15 +295,16 @@ pub(crate) fn question(id: Id, core: &Core, sessions: Option<&[Info]>) -> Questi
             ("model: ", hint, Vec::new())
         }
         Id::Effort => ("effort: ", "how hard the model thinks", Vec::new()),
-        Id::Resume => {
-            let hint = match sessions {
-                None => "looking\u{2026}",
-                Some([]) => "there is no other",
-                Some(_) => "type to search",
-            };
-            let choices = sessions.unwrap_or_default().iter().map(session).collect();
-            ("session: ", hint, choices)
-        }
+        Id::Resume => (
+            "session: ",
+            hint("there is no other"),
+            list.unwrap_or_default(),
+        ),
+        Id::Rewind => (
+            "back to before: ",
+            hint("nothing was said yet"),
+            list.unwrap_or_default(),
+        ),
         _ => {
             let choices = vec![
                 choice("background", "keep it running in the background")
@@ -340,7 +375,14 @@ pub(crate) fn change_line(to: &Change) -> String {
     }
 }
 
-fn session(s: &Info) -> Suggestion {
+/// The messages to go back to, the last first.
+pub(crate) fn turns(turns: &[String]) -> Vec<Suggestion> {
+    let turns = turns.iter().enumerate().rev();
+    let turns = turns.map(|(i, text)| Suggestion::labelled((i + 1).to_string(), text));
+    turns.collect()
+}
+
+pub(crate) fn session(s: &Info) -> Suggestion {
     let state = match (s.busy, s.viewers) {
         (true, 0) => "running in the background",
         (true, _) => "running",
@@ -479,6 +521,8 @@ mod tests {
                     "/model".into(),
                     "/effort".into(),
                     "/resume".into(),
+                    "/rewind".into(),
+                    "/fork".into(),
                     "/usage".into(),
                     "/exit".into()
                 ]

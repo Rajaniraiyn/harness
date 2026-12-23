@@ -80,10 +80,12 @@ pub(crate) struct Chat {
     turn: Option<Running>,
     /// Where the last turn begins in the log.
     begin: usize,
+    /// Where those begin that a user did, and with what.
+    turns: Vec<(usize, String)>,
     /// Since when a request to keep the cache is under way.
     warming: Option<(rt::Instant, Warming)>,
-    /// What those took.
-    warmed: Usage,
+    /// What those took, and what is not in the log any more.
+    aside: Usage,
     /// When the last turn ended.
     ended: Option<rt::Instant>,
     /// See [`Config::compact`].
@@ -116,8 +118,9 @@ impl Chat {
             agent: None,
             turn: None,
             begin: 0,
+            turns: Vec::new(),
             warming: None,
-            warmed: Usage::default(),
+            aside: Usage::default(),
             ended: None,
             compact: config.compact,
         };
@@ -343,7 +346,7 @@ impl Chat {
             self.world.sent = asked.or(done.is_ok().then_some(*since));
             self.warming = None;
             if let Ok(usage) = done {
-                add(&mut self.warmed, usage);
+                add(&mut self.aside, usage);
             }
         }
     }
@@ -358,11 +361,44 @@ impl Chat {
     pub(crate) fn clear(&mut self) {
         self.turn = None;
         self.warming = None;
-        self.warmed = Usage::default();
+        self.aside = Usage::default();
         self.begin = 0;
+        self.turns.clear();
         if let Some(agent) = &mut self.agent {
             agent.clear();
         }
+    }
+
+    /// What each turn of the conversation began with.
+    pub(crate) fn turns(&self) -> impl Iterator<Item = &str> {
+        self.turns.iter().map(|(_, text)| &**text)
+    }
+
+    /// Go back to before turn `nth`; what it began with, if there is one.
+    pub(crate) fn rewind(&mut self, nth: usize) -> Option<String> {
+        let begin = self.turns.get(nth)?.0;
+        self.warming = None;
+        // (It was paid for.)
+        self.aside = sum(self.aside, self.count(begin));
+        self.agent.as_mut()?.rewind(begin);
+        self.begin = begin;
+        let (_, text) = self.turns.drain(nth..).next()?;
+        Some(text)
+    }
+
+    /// Another that has come as far. What it took so far stays with this one.
+    pub(crate) fn fork(&self, tools: Vec<Box<dyn Tool>>) -> Self {
+        let mut chat = Self {
+            agent: self.agent.as_ref().map(Agent::fork),
+            begin: self.begin,
+            turns: self.turns.clone(),
+            compact: self.compact,
+            config: self.config.clone(),
+            ..Self::new(Config::default(), self.world.client.clone(), tools)
+        };
+        chat.models = Models::new(self.models.providers().to_vec());
+        (chat.world.sent, chat.world.asked) = (self.world.sent, self.world.asked);
+        chat
     }
 
     /// Load the OS's network stack, unless it is.
@@ -382,7 +418,9 @@ impl Chat {
             return false;
         };
         self.begin = agent.log().len();
-        let content = texts.map(Part::from).collect();
+        let texts: Vec<&str> = texts.collect();
+        self.turns.push((self.begin, texts.join("\n")));
+        let content = texts.into_iter().map(Part::from).collect();
         self.warming = None;
         self.turn = Some(Running {
             turn: Turn::start(agent, &mut self.world, content),
@@ -498,14 +536,7 @@ impl Chat {
     /// Those of all turns, and what was asked between them.
     pub(crate) fn usage(&self) -> Usage {
         let turns = self.count(0);
-        let more = self.warmed;
-        Usage {
-            input: turns.input + more.input,
-            cached: turns.cached + more.cached,
-            output: turns.output + more.output,
-            cost: turns.cost + more.cost,
-            more: turns.more || more.more,
-        }
+        sum(turns, self.aside)
     }
 
     fn count(&self, begin: usize) -> Usage {
@@ -531,6 +562,16 @@ impl Chat {
                 "a turn has an owner"
             );
         }
+    }
+}
+
+fn sum(a: Usage, b: Usage) -> Usage {
+    Usage {
+        input: a.input + b.input,
+        cached: a.cached + b.cached,
+        output: a.output + b.output,
+        cost: a.cost + b.cost,
+        more: a.more || b.more,
     }
 }
 

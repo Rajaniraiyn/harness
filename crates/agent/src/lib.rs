@@ -15,7 +15,7 @@
 //! # The log
 //!
 //! [`Agent::log`] is everything that was said, in order, only ever appended
-//! to: cancelled and failed replies too, with token counts and how each
+//! to ([`Agent::rewind`] apart): cancelled and failed replies too, with token counts and how each
 //! ended. It is the only copy of the conversation; request bodies are built
 //! from it and gone once sent.
 #![forbid(unsafe_code)]

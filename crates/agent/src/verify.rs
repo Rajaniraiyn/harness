@@ -816,3 +816,49 @@ fn a_conversation_too_long_is_cut() {
         assert!(e.too_long && !talk.is_busy());
     }
 }
+
+/// Going back undoes summaries made since, a fork goes its own way, and
+/// neither disturbs what the provider has in its cache.
+#[test]
+fn going_back_and_apart() {
+    for claude in [true, false] {
+        let says = |text: &str| Answer::Reply(vec![text.into()], vec![], 3, None);
+        let answers = ["one", "GIST", "two", "other", "fork"].map(says);
+        let mut host = world(claude, answers.into());
+        let mut talk = agent(claude);
+        turn(&mut talk, &mut host, 999, None);
+        let (first, before) = (talk.log().len(), talk.context().to_vec());
+        assert!(compact(&mut talk, &mut host, 999));
+        turn(&mut talk, &mut host, 999, None);
+        let mut fork = talk.fork();
+        assert_eq!((fork.log(), fork.context()), (talk.log(), talk.context()));
+        talk.rewind(first);
+        talk.check();
+        assert_eq!(talk.context(), before, "the summary is undone");
+        turn(&mut talk, &mut host, 999, None);
+        assert_eq!(fork.log().len(), first + 3 + 2, "it did not hear that");
+        turn(&mut fork, &mut host, 999, None);
+        fork.check();
+        let [first, _, second, back, forked] = &host.sent[..] else {
+            panic!("{:?}", host.sent);
+        };
+        continues(back, first);
+        continues(forked, second);
+        assert!(!back.contains("GIST") && !forked.contains("other"));
+        // In the middle of a turn, with a tool at work.
+        let step = talk.prompt(vec!["do".into()]);
+        assert!(matches!(step, Step::Send(_)));
+        talk.bytes(
+            stream(claude, &[], &[3, 3], 3).as_bytes(),
+            &mut |_: llm::Delta<'_>| {},
+        );
+        talk.result(1, ToolResult::ok("done"));
+        let fork = talk.fork();
+        fork.check();
+        let results = vec![ToolResult::error(CANCELLED), ToolResult::ok("done")];
+        assert_eq!(fork.log().last(), Some(&Message::Tools(results)));
+        assert!(talk.is_busy() && !fork.is_busy());
+        talk.rewind(0);
+        assert!(talk.log().is_empty() && !talk.is_busy());
+    }
+}

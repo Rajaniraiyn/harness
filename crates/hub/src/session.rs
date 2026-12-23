@@ -7,7 +7,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
-use proto::{Ask, Change, Event, Link, SessionId, Tell, Usage};
+use proto::{Ask, Change, Event, Link, Open, SessionId, Tell, Usage};
 
 use crate::Shared;
 use crate::chat::{Chat, Idle, Kept};
@@ -29,8 +29,18 @@ struct Viewer {
     wants_offers: bool,
 }
 
+/// What a session begins with.
+pub(crate) struct Past {
+    pub(crate) chat: Chat,
+    pub(crate) log: Log,
+    /// Whoever comes first has the log from this one.
+    pub(crate) from: Option<SessionId>,
+}
+
 pub(crate) struct Session {
     id: SessionId,
+    /// Where it runs, for those that begin from it.
+    open: Arc<Open>,
     shared: Arc<Shared>,
     chat: Chat,
     /// Who said what that the model did not hear yet. The turn under way, if
@@ -43,22 +53,33 @@ pub(crate) struct Session {
     nap: Option<rt::Sleep>,
     /// The last viewer wants no more of it.
     quit: Option<Link>,
+    /// Somebody went on elsewhere, and may come back.
+    forked: bool,
 }
 
 impl Session {
-    pub(crate) fn new(id: SessionId, shared: Arc<Shared>, chat: Chat, link: Link) -> Self {
+    pub(crate) fn new(
+        id: SessionId,
+        open: Arc<Open>,
+        shared: Arc<Shared>,
+        past: Past,
+        link: Link,
+    ) -> Self {
+        let Past { chat, log, from } = past;
         let mut session = Self {
             id,
+            open,
             shared,
             chat,
             queue: VecDeque::new(),
-            log: Log::default(),
+            log,
             viewers: Vec::new(),
             next_viewer: 1,
             nap: None,
             quit: None,
+            forked: false,
         };
-        session.join(link);
+        session.join(link, from);
         session
     }
 
@@ -69,7 +90,7 @@ impl Session {
     }
 
     /// Whoever comes is told the model and the log so far.
-    fn join(&mut self, mut link: Link) {
+    fn join(&mut self, mut link: Link, from: Option<SessionId>) {
         let viewer = self.next_viewer;
         self.next_viewer += 1;
         self.quit = None;
@@ -78,11 +99,12 @@ impl Session {
             viewer,
             background: self.shared.background,
             left: self.shared.left(self.id),
+            from,
         });
         link.send(&Tell::Model {
             model: self.chat.model(),
         });
-        for event in self.log.iter() {
+        for event in self.log.iter().filter(|_| from.is_none()) {
             link.send_line(&proto::event_line(event));
         }
         self.viewers.push(Viewer {
@@ -99,7 +121,7 @@ impl Session {
     fn poll(&mut self, cx: &mut Context<'_>) -> Poll<()> {
         let mut again = false;
         for link in self.shared.mail(self.id, cx.waker()) {
-            self.join(link);
+            self.join(link, None);
         }
         for i in (0..self.viewers.len()).rev() {
             again |= self.hear(i, cx);
@@ -119,7 +141,8 @@ impl Session {
             self.log.check();
         }
         let watched = !self.viewers.is_empty();
-        let keep = self.shared.background && (self.is_busy() || !self.log.is_empty());
+        let keep =
+            (self.shared.background || self.forked) && (self.is_busy() || !self.log.is_empty());
         // Whoever just came (it would have woken us) is not left standing.
         let done = !watched && (self.quit.is_some() || !keep);
         if self.shared.publish(self.id, |entry| {
@@ -156,9 +179,8 @@ impl Session {
 
     /// Do what viewer `i` asks. Whether it is still here.
     fn ask(&mut self, i: usize, ask: Ask) -> bool {
-        let mut answer = |error| self.viewers[i].link.send(&Tell::Answer { error });
         match ask {
-            Ask::Open { .. } => answer(Some("already open".to_owned())),
+            Ask::Open { .. } => self.answer(i, Some("already open".to_owned())),
             Ask::Say { text } => {
                 if self.chat.is_busy() {
                     self.chat.steer(&text);
@@ -198,9 +220,25 @@ impl Session {
                     self.compact(focus.as_deref(), false).err()
                 };
                 if error.is_some() {
-                    self.viewers[i].link.send(&Tell::Answer { error });
+                    self.answer(i, error);
                 }
             }
+            Ask::Turns => {
+                let turns = self.chat.turns().map(|t| title(t).to_owned()).collect();
+                self.viewers[i].link.send(&Tell::Turns { turns });
+            }
+            Ask::Rewind { .. } | Ask::Fork if self.is_busy() => {
+                self.answer(i, Some("a reply is under way".to_owned()));
+            }
+            Ask::Rewind { to } => {
+                let by = self.viewers[i].id;
+                let nth = usize::try_from(to).ok();
+                match nth.and_then(|nth| self.chat.rewind(nth)) {
+                    Some(text) => self.tell(Event::Rewound { by, text }),
+                    None => self.answer(i, Some(format!("no message {}", to.saturating_add(1)))),
+                }
+            }
+            Ask::Fork => return self.fork(i),
             Ask::Change { to, sure } => {
                 let kept = self.chat.change(&to, sure).err();
                 self.changed(i, to, kept);
@@ -218,7 +256,7 @@ impl Session {
             Ask::Warm => self.chat.warm_up(),
             Ask::Attach { session } => {
                 if session == self.id || !self.shared.has(session) {
-                    answer(Some(format!("no other session {session}")));
+                    self.answer(i, Some(format!("no other session {session}")));
                 } else {
                     let viewer = self.viewers.swap_remove(i);
                     self.shared.hand(session, viewer.link);
@@ -236,6 +274,37 @@ impl Session {
             }
         }
         true
+    }
+
+    /// What viewer `i` asked for is done, or what went wrong.
+    fn answer(&mut self, i: usize, error: Option<String>) {
+        self.viewers[i].link.send(&Tell::Answer { error });
+    }
+
+    /// Viewer `i` goes on in a session of its own that begins like this one.
+    /// Whether it is still here.
+    fn fork(&mut self, i: usize) -> bool {
+        match (self.shared.prepare)((*self.open).clone()) {
+            Ok(setup) => {
+                let past = Past {
+                    chat: self.chat.fork(setup.tools),
+                    log: self.log.clone(),
+                    from: Some(self.id),
+                };
+                let link = self.viewers.swap_remove(i).link;
+                let title = self.shared.title(self.id);
+                let (open, shared) = (Arc::clone(&self.open), Arc::clone(&self.shared));
+                self.forked = true;
+                drop(rt::spawn(crate::begin(shared, open, title, past, link)));
+                false
+            }
+            Err(why) => {
+                self.viewers[i]
+                    .link
+                    .send(&Tell::Answer { error: Some(why) });
+                true
+            }
+        }
     }
 
     /// Take back what viewer `i` said and no request has yet.
@@ -364,8 +433,7 @@ impl Session {
             return false;
         };
         if self.log.is_empty() {
-            let line = text.trim().lines().next().unwrap_or_default();
-            self.name(&line[..line.floor_char_boundary(TITLE)]);
+            self.name(title(text));
         }
         let started = self.chat.start(self.queue.iter().map(|(_, text)| &**text));
         self.heard(0);
@@ -404,4 +472,10 @@ impl Session {
             v.link.send_line(line);
         }
     }
+}
+
+/// What a message is called in a list.
+fn title(text: &str) -> &str {
+    let line = text.trim().lines().next().unwrap_or_default();
+    &line[..line.floor_char_boundary(TITLE)]
 }
