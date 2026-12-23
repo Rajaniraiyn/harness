@@ -88,7 +88,7 @@ on Linux, in `harness/output` in your temporary directory on macOS and Windows.
 ### Many terminals, one core
 
 The first terminal starts the program once more in the background, as the hub;
-every terminal of yours is a front end of it, over a private Unix socket. The
+every terminal of yours is a front end of it, over a private socket. The
 conversations, connections and tools are the hub's, each in the directory and
 with the environment of the terminal it was opened from. So another terminal
 costs little, and
@@ -98,7 +98,7 @@ costs little, and
 * Leaving while a reply is under way asks whether it goes on in the background
   or stops (`/exit background`, `/exit stop`).
 * The hub is `agent-hub` in lists of processes, so that `pkill harness` does not
-  end it by accident (on macOS it does; there only `pkill -f` passes it by).
+  end it by accident.
 * The hub leaves 10 seconds after the last terminal, once nothing runs.
 
 ### Sessions are kept
@@ -120,7 +120,7 @@ cache). It sees only the report. Up to eight work side by side, in the same
 directory; the model is told to never have two change the same files, but
 nothing enforces that.
 
-Through a pipe, and on Windows for now, the same hub runs inside the process
+Through a pipe, and on Windows before 11, the same hub runs inside the process
 and shares nothing.
 
 ## Layout
@@ -146,7 +146,7 @@ and shares nothing.
 | `qos` | OS shell | per-thread scheduling intent |
 | `net` | OS shell | HTTP and WebSocket on WinHTTP / NSURLSession / libcurl, pluggable transport |
 | `term` | OS shell | termios / Windows console |
-| `ipc` | OS shell | the hub's private socket, and starting the hub |
+| `ipc` | OS shell | the hub's private socket on each OS, and starting the hub |
 | `sim` | test | deterministic world, fault injection, `dst` seed runner |
 | `src/` | binary | environment → `Config`, the shell tool, wiring |
 

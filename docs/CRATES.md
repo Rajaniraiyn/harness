@@ -246,8 +246,8 @@ last 4 MB.
 
 ## ipc
 
-`connect(dir, version, argument)` finds the hub or starts one, `inherit()` is
-the hub's side. The directory must be the user's alone (0700), or it is
+`connect(dir, version, argument)` finds the hub or starts one, `inherit(dir,
+version)` is the hub's side; what differs between Unix and Windows is in `sys`. The directory must be the user's alone (0700), or it is
 refused: keys go through the socket.
 
 ## store

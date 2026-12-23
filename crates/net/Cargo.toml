@@ -58,6 +58,7 @@ libloading = { workspace = true }
 
 # Windows: WinHTTP (async callbacks); iphlpapi and powrprof are looked up at run time.
 [target.'cfg(windows)'.dependencies]
+miniz_oxide = { workspace = true }
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Networking_WinHttp",
@@ -70,6 +71,7 @@ windows-sys = { workspace = true, features = [
 loom = { workspace = true, features = ["futures"] }
 
 [dev-dependencies]
+miniz_oxide = { workspace = true }
 # The oracle for `net::http` and `net::Url` (differential properties).
 http = { workspace = true }
 bolero = { workspace = true }

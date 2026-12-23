@@ -26,7 +26,10 @@ mod unsupported;
 #[cfg(all(any(target_os = "linux", target_os = "macos"), not(kani)))]
 mod pack;
 
-/// `body` in this `Content-Encoding`, where the OS has a library for it.
+#[cfg(any(windows, test))]
+mod gzip;
+
+/// `body` in this `Content-Encoding`, where there is a library for it.
 pub(crate) fn pack(body: &[u8], encoding: &str) -> Option<Vec<u8>> {
     #[cfg(all(any(target_os = "linux", target_os = "macos"), not(kani)))]
     return match encoding {
@@ -34,7 +37,9 @@ pub(crate) fn pack(body: &[u8], encoding: &str) -> Option<Vec<u8>> {
         "zstd" => pack::zstandard(body),
         _ => None,
     };
-    #[cfg(not(all(any(target_os = "linux", target_os = "macos"), not(kani))))]
+    #[cfg(windows)]
+    return (encoding == "gzip").then(|| gzip::gzip(body));
+    #[cfg(not(any(windows, all(any(target_os = "linux", target_os = "macos"), not(kani)))))]
     {
         let _ = (body, encoding);
         None

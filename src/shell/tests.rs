@@ -75,6 +75,18 @@ fn output_and_status() {
     assert!(run("{\"cmd\":1}").1.is_error);
 }
 
+/// Longer than what the system takes as an argument: a file being written.
+#[test]
+fn a_command_of_any_length_runs() {
+    let (shell, dir) = keeping("long");
+    let line = "a line of a long file, with its 'quotes' and $dollars\n";
+    let long = format!("cat <<'END' | wc -c\n{}END\nexit 3", line.repeat(5000));
+    let (_, result) = run_in(&shell, &input(&long, ""));
+    assert!(text(&result).contains(&(line.len() * 5000).to_string()));
+    assert!(text(&result).contains("exit status: 3"), "{result:?}");
+    std::fs::remove_dir_all(dir).expect("cleaned up");
+}
+
 #[test]
 fn no_terminal_and_no_input() {
     let (_, result) = script("cat; test -t 1 || echo piped; (: </dev/tty) 2>&- || echo none");

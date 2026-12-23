@@ -1,6 +1,6 @@
 [package]
 name = "ipc"
-description = "The OS's own way to a hub in another process: a private Unix socket."
+description = "The OS's own way to a hub in another process: a private socket."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -19,3 +19,11 @@ rustix = { workspace = true, features = ["fs", "process", "stdio"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { workspace = true, features = ["thread"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Networking_WinSock",
+    "Win32_System_Console",
+    "Win32_System_Threading",
+] }

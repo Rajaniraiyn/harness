@@ -1,5 +1,4 @@
 use std::future::poll_fn;
-use std::os::unix::fs::PermissionsExt as _;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -10,10 +9,6 @@ fn dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("harness-ipc-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     dir
-}
-
-fn socket(dir: &Path) -> PathBuf {
-    dir.join("hub-1.sock")
 }
 
 async fn read(conn: &mut Box<dyn Conn>) -> Vec<u8> {
@@ -38,7 +33,7 @@ fn the_first_starts_the_hub_and_the_next_finds_it() {
     })
     .unwrap();
     let mut two = connect_or(&dir, 1, |_| panic!("there is one")).unwrap();
-    let mut hub = Socket::new(started.unwrap(), socket(&dir)).unwrap();
+    let mut hub = Hub::new(started.unwrap(), socket(&dir, 1)).unwrap();
     rt::run(async {
         // They could write before anybody accepted.
         write(&mut one, b"one").await;
@@ -55,7 +50,7 @@ fn the_first_starts_the_hub_and_the_next_finds_it() {
     let late = connect_or(&dir, 1, |_| panic!("still there")).unwrap();
     assert!(hub.close().is_some());
     assert!(hub.close().is_none());
-    assert!(!socket(&dir).exists());
+    assert!(!socket(&dir, 1).exists());
     drop(late);
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -65,13 +60,8 @@ fn the_first_starts_the_hub_and_the_next_finds_it() {
 fn a_crashed_hub_is_replaced() {
     let dir = dir("crash");
     // The listener is gone, its file is not.
-    drop(connect_or(&dir, 1, |l| {
-        std::mem::forget(l.try_clone()?);
-        Ok(())
-    }));
-    let stale = socket(&dir);
-    std::fs::remove_file(&stale).unwrap();
-    drop(UnixListener::bind(&stale).unwrap());
+    sys::private(&dir).unwrap();
+    drop(sys::bind(&socket(&dir, 1)).unwrap());
     let mut started = false;
     let r = connect_or(&dir, 1, |l| {
         started = true;
@@ -82,8 +72,11 @@ fn a_crashed_hub_is_replaced() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+#[cfg(unix)]
 #[test]
 fn a_directory_others_can_use_is_refused() {
+    use std::os::unix::fs::PermissionsExt as _;
+
     let dir = dir("open");
     std::fs::create_dir(&dir).unwrap();
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -107,8 +100,8 @@ fn nobody_is_lost_between_two_hubs() {
     let threads = Arc::new(Mutex::new(Vec::new()));
     let serve = {
         let (dir, alive) = (dir.clone(), Arc::clone(&alive));
-        move |listener: UnixListener| {
-            let mut hub = Socket::new(listener, socket(&dir)).unwrap();
+        move |listener: sys::Bound| {
+            let mut hub = Hub::new(listener, socket(&dir, 1)).unwrap();
             // Serves whoever is there, and leaves at the first chance.
             while let Some(mut conn) = hub.close() {
                 rt::run(write(&mut conn, b"hi"));
@@ -150,13 +143,34 @@ fn nobody_is_lost_between_two_hubs() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// The hub's process is called after it.
+#[test]
+#[cfg_attr(miri, ignore = "calls Miri does not know")]
+fn the_hub_has_a_name_of_its_own() {
+    let dir = dir("name");
+    std::fs::create_dir(&dir).unwrap();
+    let program = dir.join("program");
+    for contents in ["old", "new"] {
+        std::fs::write(&program, contents).unwrap();
+        let named = second_name(&program, &dir).unwrap();
+        assert_eq!(named.file_stem().unwrap(), NAME);
+        assert_eq!(std::fs::read_to_string(&named).unwrap(), contents);
+        std::fs::remove_file(&program).unwrap();
+    }
+    // It cannot be had: then as it is.
+    std::fs::remove_file(second_name(&program, &dir).unwrap()).unwrap_err();
+    assert_eq!(second_name(&program, &dir).unwrap(), program);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// `harness 3>&1 | less`: the hub is not to keep the pipe.
+#[cfg(unix)]
 #[test]
 #[cfg_attr(miri, ignore = "calls Miri does not know")]
 fn a_new_process_inherits_no_files() {
     let (mut reader, writer) = std::io::pipe().unwrap();
     rustix::io::fcntl_setfd(&writer, rustix::io::FdFlags::empty()).unwrap();
-    super::keep_files().unwrap();
+    sys::keep_files().unwrap();
     let mut child = std::process::Command::new("sleep").arg("30").spawn();
     drop(writer);
     let mut rest = Vec::new();
@@ -177,11 +191,9 @@ fn tools_inherit_no_connection() {
     let dir = dir("tools");
     let mut hub = None;
     let _front = connect_or(&dir, 1, |l| {
-        hub = Some(Socket::new(l, socket(&dir))?);
+        hub = Some(Hub::new(l, socket(&dir, 1))?);
         Ok(())
     });
-    let conn = hub.unwrap().accept().unwrap();
-    let flags = rustix::io::fcntl_getfd(&conn).unwrap();
-    assert!(flags.contains(FdFlags::CLOEXEC));
+    assert!(!hub.unwrap().door.accept().unwrap().is_inherited());
     std::fs::remove_dir_all(&dir).unwrap();
 }

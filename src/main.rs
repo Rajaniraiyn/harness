@@ -121,12 +121,22 @@ fn own(env: &os::Env, keep: bool) -> Result<Way, String> {
 
 /// Be the user's hub: each session runs in the place it was opened from.
 fn serve() -> Result<u8, String> {
-    let listener = ipc::inherit().map_err(|e| format!("no socket to serve: {e}"))?;
     let env = term::env();
+    let dir = ipc::directory(env.state_dir.as_deref()).ok_or("no place for a socket")?;
+    let listener = ipc::inherit(&dir, proto::VERSION);
+    let listener = listener.map_err(|e| format!("no socket to serve: {e}"))?;
     let outputs = outputs(&env);
     let hub = hub(&env, true, true, move |open| {
         let var = |name: &str| {
-            let found = open.env.iter().find(|v| v.name == name);
+            // (Any case will do on Windows, and there is but one of each.)
+            let same = |v: &&proto::Var| {
+                if cfg!(windows) {
+                    v.name.eq_ignore_ascii_case(name)
+                } else {
+                    v.name == name
+                }
+            };
+            let found = open.env.iter().find(same);
             found.map(|v| v.value.clone())
         };
         Ok(hub::Setup {

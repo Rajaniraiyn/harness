@@ -24,3 +24,13 @@ rustflags = ["-Clink-arg=-Wl,-z,pack-relative-relocs", "-Clink-arg=-Wl,--icf=all
 # is none on Windows, which keeps std's message.
 [target.'cfg(unix)']
 rustflags = ["-Zunstable-options", "-Cpanic=immediate-abort"]
+
+# Windows: Microsoft's compiler runtime is in the program, which so runs where
+# nobody installed it; the C library proper stays the system's own (it is part
+# of Windows since 10).
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = [
+  "-Ctarget-feature=+crt-static",
+  "-Clink-arg=/NODEFAULTLIB:libucrt.lib",
+  "-Clink-arg=/DEFAULTLIB:ucrt.lib",
+]

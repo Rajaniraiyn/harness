@@ -1,6 +1,6 @@
 # find: notes for callers
 
-* Discovery is the app's, as it is about paths: `app::discover` over any
+* Discovery is the app's, as it is about paths: `hub::discover` over any
   `os::Fs`, from an absolute path (the simulator's tests use it too).
 * Loading: read `Repo::index` (check `Meta::len <= MAX_INDEX_BYTES` first),
   `Files::parse(&bytes, repo.hash, &repo.prefix)`. Keep the `os::Meta` you

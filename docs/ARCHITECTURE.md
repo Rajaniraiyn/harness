@@ -169,7 +169,8 @@ A DeepSeek price is missing on purpose: it doubles at some hours.
 and uploads are slow. From 16 KB on it is gzip for Anthropic (which refuses
 anything else) and zstd for OpenAI (which documents it), a third of the size;
 435 KB take 4 ms and 1.6 ms. The libraries are the system's: libcurl has both
-in the process already, macOS has zlib, Windows sends as it is. A server that
+in the process already, macOS has zlib; Windows has nothing for it, so there
+`miniz_oxide` is in the program. A server that
 is not known to take it gets plain JSON, and so does one that answers 400 or
 415. Only what is new could be compressed each time; that would save those
 milliseconds, and cost the memory of every conversation's compressed form.
@@ -199,12 +200,23 @@ binary. Who finds no hub binds the socket, starts this program again with the
 listening socket as its input, and connects; the connection waits in the
 socket until the hub accepts it, so nobody polls or tries again. A lock file
 settles who starts it, and lets a hub that leaves be sure that nobody is on
-the way. The hub is a session of its own (`setsid`), holds no file or
-directory of whoever started it, and leaves by itself. The version of `proto`
+the way. The hub is on its own (`setsid`; on Windows no console, and out of the
+terminal's job where that lets it), holds no file or directory of whoever
+started it, and leaves by itself. All of this is the same code on every OS
+(`ipc`), Windows included, which has Unix sockets too; its reactor can wait for
+them from Windows 11 on. A process is called what its file is on macOS and
+Windows, so there the hub is started through a second name (a hard link) of the
+program, `agent-hub`, next to the socket. The version of `proto`
 is in the socket's name, so an updated program starts its own hub next to the
 old one. What this costs: a crash of the hub ends every turn in it (the
 conversations are on disk), and the HTTP stack's own variables (proxies, certificates) are those of the
 terminal that started it.
+
+**A session is a task, not a thread.** Measured with 16 of them: with a thread
+each, a piece of a reply arrives 20 µs sooner (360 instead of 380 µs) and an
+answer to a front end 10 µs sooner; eight long replies at once take as long and
+as much CPU. An idle session then costs 37 KB instead of 20. Tasks already run
+on as many threads as there is work for, and what blocks has threads of its own.
 
 **The shell tool loses no work** (`src/shell.rs`).
 

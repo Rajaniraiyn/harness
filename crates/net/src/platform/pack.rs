@@ -266,6 +266,8 @@ mod tests {
         for body in [&b""[..], b"{}", text, &text.repeat(40), &noise] {
             if zlib().is_some() {
                 assert_eq!(unzlib(&gzip(body).expect("it is there"), body.len()), body);
+                // What goes out where there is no such library.
+                assert_eq!(unzlib(&super::super::gzip::gzip(body), body.len()), body);
             }
             if zstd().is_some() {
                 assert_eq!(

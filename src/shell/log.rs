@@ -173,6 +173,13 @@ impl Log {
     }
 }
 
+/// A file with `script` in it, if there can be one; it goes as the others do.
+pub(super) fn script(dir: &Path, script: &str) -> Option<PathBuf> {
+    let (path, mut file) = create(dir).ok()?;
+    file.write_all(script.as_bytes()).ok()?;
+    Some(path)
+}
+
 /// A new file in `dir`, for this user only: output may hold secrets.
 #[expect(
     clippy::disallowed_methods,
