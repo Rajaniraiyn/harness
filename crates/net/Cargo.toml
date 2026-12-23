@@ -21,9 +21,9 @@ rt = { workspace = true }
 
 # Linux: libcurl is loaded at run time (no link-time dependency, no headers).
 [target.'cfg(target_os = "linux")'.dependencies]
-libloading = { workspace = true }
+libc = { workspace = true }
 
-# Apple: NSURLSession. macOS maps Foundation lazily (libloading) on the first session.
+# Apple: NSURLSession. macOS maps Foundation lazily (dlopen) on the first session.
 [target.'cfg(target_vendor = "apple")'.dependencies]
 block2 = { workspace = true }
 objc2 = { workspace = true }
@@ -50,7 +50,7 @@ objc2-foundation = { workspace = true, features = [
 ] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-libloading = { workspace = true }
+libc = { workspace = true }
 
 # Windows: WinHTTP (async callbacks); iphlpapi and powrprof are looked up at run time.
 [target.'cfg(windows)'.dependencies]

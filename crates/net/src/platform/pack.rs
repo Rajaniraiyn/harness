@@ -2,17 +2,17 @@
 //! which libcurl brings into the process anyway (Linux), or zlib alone
 //! (macOS). Nothing is linked; without them bodies go out as they are.
 
-use std::ffi::{c_char, c_int, c_uint, c_ulong, c_void};
+use std::ffi::{CStr, c_char, c_int, c_uint, c_ulong, c_void};
 use std::ptr;
 use std::sync::OnceLock;
 
-use libloading::Library;
+use super::dl::Library;
 
 #[cfg(target_vendor = "apple")]
-const ZLIB: &str = "/usr/lib/libz.1.dylib";
+const ZLIB: &CStr = c"/usr/lib/libz.1.dylib";
 #[cfg(not(target_vendor = "apple"))]
-const ZLIB: &str = "libz.so.1";
-const ZSTD: &str = "libzstd.so.1";
+const ZLIB: &CStr = c"libz.so.1";
+const ZSTD: &CStr = c"libzstd.so.1";
 
 /// `z_stream` of zlib 1.x (its size is checked by `deflateInit2_`).
 #[repr(C)]
@@ -60,11 +60,9 @@ struct Zstd {
     is_error: unsafe extern "C" fn(usize) -> c_uint,
 }
 
-/// The library `name`, for good.
-fn load(name: &str) -> Option<&'static Library> {
+fn load(name: &CStr) -> Option<Library> {
     // SAFETY: a compression library; its initializers do nothing of note.
-    let lib = unsafe { Library::new(name) }.ok()?;
-    Some(Box::leak(Box::new(lib)))
+    unsafe { Library::open(name) }.ok()
 }
 
 #[expect(
@@ -78,10 +76,10 @@ fn zlib() -> Option<&'static Zlib> {
         // SAFETY: the types are those of `zlib.h`, the same in all of 1.x.
         unsafe {
             Some(Zlib {
-                init: *lib.get(b"deflateInit2_\0").ok()?,
-                bound: *lib.get(b"deflateBound\0").ok()?,
-                deflate: *lib.get(b"deflate\0").ok()?,
-                end: *lib.get(b"deflateEnd\0").ok()?,
+                init: lib.get(c"deflateInit2_").ok()?,
+                bound: lib.get(c"deflateBound").ok()?,
+                deflate: lib.get(c"deflate").ok()?,
+                end: lib.get(c"deflateEnd").ok()?,
             })
         }
     };
@@ -99,9 +97,9 @@ fn zstd() -> Option<&'static Zstd> {
         // SAFETY: the types are those of `zstd.h`, stable since 1.0.
         unsafe {
             Some(Zstd {
-                bound: *lib.get(b"ZSTD_compressBound\0").ok()?,
-                compress: *lib.get(b"ZSTD_compress\0").ok()?,
-                is_error: *lib.get(b"ZSTD_isError\0").ok()?,
+                bound: lib.get(c"ZSTD_compressBound").ok()?,
+                compress: lib.get(c"ZSTD_compress").ok()?,
+                is_error: lib.get(c"ZSTD_isError").ok()?,
             })
         }
     };
@@ -213,9 +211,9 @@ mod tests {
         let lib = load(ZLIB).expect("it is there");
         // SAFETY: the types are those of `zlib.h`, and so is the use.
         unsafe {
-            let init = *lib.get::<Init>(b"inflateInit2_\0").expect("it is there");
-            let inflate = *lib.get::<Deflate>(b"inflate\0").expect("it is there");
-            let end = *lib.get::<End>(b"inflateEnd\0").expect("it is there");
+            let init = lib.get::<Init>(c"inflateInit2_").expect("it is there");
+            let inflate = lib.get::<Deflate>(c"inflate").expect("it is there");
+            let end = lib.get::<End>(c"inflateEnd").expect("it is there");
             let mut out = Vec::with_capacity(size + 1);
             let mut stream: Stream = std::mem::zeroed();
             stream.next_in = packed.as_ptr();
@@ -244,8 +242,8 @@ mod tests {
         let mut out = Vec::with_capacity(size + 1);
         // SAFETY: the type is that of `zstd.h`; both ranges are as long.
         unsafe {
-            let decompress = *lib
-                .get::<Decompress>(b"ZSTD_decompress\0")
+            let decompress = lib
+                .get::<Decompress>(c"ZSTD_decompress")
                 .expect("it is there");
             let n = decompress(out.as_mut_ptr(), size + 1, packed.as_ptr(), packed.len());
             out.set_len(n);

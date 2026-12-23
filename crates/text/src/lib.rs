@@ -7,7 +7,8 @@
 //! Display rules match what a terminal does with the text we paint:
 //! a tab is [`TAB_COLS`] wide (we expand tabs ourselves), a control character
 //! is painted as `?` (one column) so pasted escapes never reach the terminal,
-//! everything else uses East Asian Width (`unicode-width`).
+//! everything else uses East Asian Width, and pictures are as wide as terminals
+//! draw them.
 #![forbid(unsafe_code)]
 #![cfg_attr(not(any(test, kani)), no_std)]
 
@@ -17,9 +18,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::iter;
 
-use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
-use unicode_width::UnicodeWidthStr;
-
+mod seg;
 #[cfg(any(test, kani))]
 mod verify;
 
@@ -43,9 +42,8 @@ pub fn is_boundary(s: &str, at: usize) -> bool {
     if let Some(b) = ascii_pair_boundary(s.as_bytes(), at) {
         return b;
     }
-    GraphemeCursor::new(at, s.len(), true)
-        .is_boundary(s, 0)
-        .unwrap_or(false)
+    let (before, after) = s.split_at(at);
+    after.chars().next().is_some_and(|c| !seg::joins(before, c))
 }
 
 /// The first boundary strictly after `at` (or `s.len()`).
@@ -58,11 +56,8 @@ pub fn next_boundary(s: &str, at: usize) -> usize {
     if ascii_pair_boundary(bytes, at + 1) == Some(true) {
         return at + 1;
     }
-    GraphemeCursor::new(at, s.len(), true)
-        .next_boundary(s, 0)
-        .ok()
-        .flatten()
-        .unwrap_or(s.len())
+    let mut ends = s[at..].char_indices().skip(1).map(|(i, _)| at + i);
+    ends.find(|&i| is_boundary(s, i)).unwrap_or(s.len())
 }
 
 /// The last boundary strictly before `at` (or 0).
@@ -71,19 +66,18 @@ pub fn prev_boundary(s: &str, at: usize) -> usize {
     if at == 0 {
         return 0;
     }
-    let bytes = s.as_bytes();
-    if at >= 2 && ascii_pair_boundary(bytes, at - 1) == Some(true) && bytes[at - 1].is_ascii() {
-        // `at - 1` is a boundary between two ASCII bytes and `at` closes an
-        // ASCII byte, so the cluster ending at `at` is that single byte.
-        if at == s.len() || is_boundary(s, at) {
-            return at - 1;
-        }
+    let mut starts = s[..at].char_indices().rev().map(|(i, _)| i);
+    starts.find(|&i| is_boundary(s, i)).unwrap_or(0)
+}
+
+/// How long the cluster is that `s` starts with.
+fn first_len(s: &str) -> usize {
+    if ascii_pair_boundary(s.as_bytes(), 1) == Some(true) {
+        return 1;
     }
-    GraphemeCursor::new(at, s.len(), true)
-        .prev_boundary(s, 0)
-        .ok()
-        .flatten()
-        .unwrap_or(0)
+    let mut rest = s.char_indices().skip(1);
+    let end = rest.find(|&(i, c)| !seg::joins(&s[..i], c));
+    end.map_or(s.len(), |(i, _)| i)
 }
 
 /// `at` if it is a boundary, else the end of the cluster containing it.
@@ -105,13 +99,19 @@ pub fn grapheme_start(s: &str, at: usize) -> usize {
 }
 
 /// Iterate the extended grapheme clusters of `s`.
-pub fn graphemes(s: &str) -> impl DoubleEndedIterator<Item = &str> {
-    s.graphemes(true)
+pub fn graphemes(s: &str) -> impl Iterator<Item = &str> {
+    grapheme_indices(s).map(|(_, g)| g)
 }
 
 /// Iterate `(byte offset, cluster)` pairs.
-pub fn grapheme_indices(s: &str) -> impl DoubleEndedIterator<Item = (usize, &str)> {
-    s.grapheme_indices(true)
+pub fn grapheme_indices(s: &str) -> impl Iterator<Item = (usize, &str)> {
+    let mut at = 0;
+    iter::from_fn(move || {
+        let start = at;
+        // (Each begins at a boundary, so what is before it does not matter.)
+        at += first_len(s.get(start..).filter(|s| !s.is_empty())?);
+        Some((start, &s[start..at]))
+    })
 }
 
 /// Display columns of one grapheme cluster as we paint it.
@@ -121,7 +121,7 @@ pub fn grapheme_cols(g: &str) -> usize {
         [b] if b.is_ascii_control() => 1,
         [b] => usize::from(b.is_ascii()),
         _ if g.chars().next().is_some_and(char::is_control) => 1,
-        _ => g.width(),
+        _ => seg::cluster_cols(g),
     }
 }
 

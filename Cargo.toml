@@ -61,9 +61,8 @@ objc2 = { version = "0.6", default-features = false, features = ["std"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std"] }
 block2 = { version = "0.6", default-features = false, features = ["std"] }
 dispatch2 = { version = "0.3", default-features = false, features = ["std"] }
-libloading = "0.9"
 # gzip where the OS has none (Windows).
-miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
+miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }
 # Small, tuned utilities.
 # Without `std` (which would add AVX2 paths picked at run time): SSE2 / NEON.
 memchr = { version = "2", default-features = false }
@@ -189,8 +188,6 @@ paint.opt-level = 3
 rt.opt-level = 3
 sse.opt-level = 3
 text.opt-level = 3
-unicode-segmentation.opt-level = 3
-unicode-width.opt-level = 3
 vt.opt-level = 3
 
 [profile.release.build-override]
@@ -220,8 +217,6 @@ paint.opt-level = "s"
 rt.opt-level = "s"
 sse.opt-level = "z"
 text.opt-level = "s"
-unicode-segmentation.opt-level = "z"
-unicode-width.opt-level = "z"
 vt.opt-level = "z"
 
 # A proof may stand on another: `#[kani::stub]`.

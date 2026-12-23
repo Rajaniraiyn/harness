@@ -22,6 +22,8 @@ mod apple;
 mod unsupported;
 
 #[cfg(all(any(target_os = "linux", target_os = "macos"), not(kani)))]
+mod dl;
+#[cfg(all(any(target_os = "linux", target_os = "macos"), not(kani)))]
 mod pack;
 
 #[cfg(any(windows, test))]

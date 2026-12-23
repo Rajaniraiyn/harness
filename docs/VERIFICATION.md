@@ -94,6 +94,11 @@ Rules:
   `agent::verify::every` runs a property once for each way its questions can
   be answered (86,400 conversations in 3 s), on the code itself, with no model
   that could differ from it.
+* What Unicode says is looked up before we compile: `mise run graphemes` writes
+  one table of a byte for each code point (kept once where they repeat) from
+  what `unicode-segmentation` and `unicode-width` do. Neither is in the program;
+  the tests compare with both, for every code point there is, alone and between
+  others, and for every four in a row of all the classes.
 * A fuzz crash or a failing DST seed becomes a named `#[test]` replaying that
   exact input (bolero also replays its corpus under `src/__fuzz__/`).
 

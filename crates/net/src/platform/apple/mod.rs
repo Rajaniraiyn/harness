@@ -312,20 +312,22 @@ fn apply_proxy(config: &NSURLSessionConfiguration, proxy: &ProxyOptions) {
 /// Swift runtime until its first request.
 #[cfg(target_os = "macos")]
 mod foundation {
+    use std::ffi::CStr;
     use std::sync::OnceLock;
 
     use crate::error::NetError;
+    use crate::platform::dl::Library;
 
     /// Where Foundation lives on every macOS.
-    const PATH: &str = "/System/Library/Frameworks/Foundation.framework/Foundation";
+    const PATH: &CStr = c"/System/Library/Frameworks/Foundation.framework/Foundation";
 
     /// Map Foundation once (kept mapped for the life of the process).
     pub(super) fn ensure_loaded() -> Result<(), NetError> {
-        static LOADED: OnceLock<Result<libloading::Library, String>> = OnceLock::new();
+        static LOADED: OnceLock<Result<Library, String>> = OnceLock::new();
         let loaded = LOADED.get_or_init(|| {
             // SAFETY: Foundation's initialisers are safe to run on any
             // thread at any time; the handle is never closed.
-            unsafe { libloading::Library::new(PATH) }.map_err(|e| e.to_string())
+            unsafe { Library::open(PATH) }
         });
         match loaded {
             Ok(_) => Ok(()),

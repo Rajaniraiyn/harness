@@ -10,11 +10,8 @@ publish.workspace = true
 [lints]
 workspace = true
 
-[dependencies]
-# v1 uses the ecosystem tables (UAX #29, EastAsianWidth). The reference saved
-# ~23 KB with a generated table; that is a measured follow-up, not a v1 goal.
-unicode-segmentation = { workspace = true }
-unicode-width = { workspace = true }
-
 [dev-dependencies]
 bolero = { workspace = true }
+# What the table in `seg` is made from, and compared with.
+unicode-segmentation = { workspace = true }
+unicode-width = { workspace = true }

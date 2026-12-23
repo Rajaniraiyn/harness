@@ -9,6 +9,7 @@ use std::ffi::{CStr, CString, c_char, c_int, c_long, c_short, c_uint, c_void};
 use std::ptr::{self, NonNull};
 use std::sync::OnceLock;
 
+use super::super::dl::Library;
 use crate::http::{HeaderMap, Version};
 
 use super::gate::{self, CurlVersion, since};
@@ -224,7 +225,7 @@ pub(super) struct Api {
     pub(super) ws_send: Option<ws::WsSend>,
     #[cfg(feature = "ws")]
     pub(super) ws_recv: Option<ws::WsRecv>,
-    lib: libloading::Library,
+    lib: Library,
 }
 
 /// The process's libcurl, loaded and initialised on first use.
@@ -234,7 +235,7 @@ pub(super) fn api() -> Result<&'static Api, NetError> {
 }
 
 /// The library names tried, in order.
-const CANDIDATES: [&str; 3] = ["libcurl.so.4", "libcurl-gnutls.so.4", "libcurl.so"];
+const CANDIDATES: [&CStr; 3] = [c"libcurl.so.4", c"libcurl-gnutls.so.4", c"libcurl.so"];
 
 /// The first installed libcurl that qualifies; one that is missing or
 /// refused is skipped. `Unsupported` (naming each refusal) only when every
@@ -244,16 +245,16 @@ fn load() -> Result<Api, NetError> {
     let mut refused = Vec::new();
     for name in CANDIDATES {
         // SAFETY: libcurl's ELF initialisers are safe to run.
-        let lib = match unsafe { libloading::Library::new(name) } {
+        let lib = match unsafe { Library::open(name) } {
             Ok(lib) => lib,
             Err(e) => {
-                missing = e.to_string();
+                missing = e;
                 continue;
             }
         };
         match qualify(lib) {
             Ok(api) => return init(api),
-            Err(why) => refused.push(format!("{name}: {why}")),
+            Err(why) => refused.push(format!("{}: {why}", name.to_string_lossy())),
         }
     }
     if refused.is_empty() {
@@ -273,21 +274,16 @@ macro_rules! sym {
     ($lib:expr, $name:literal) => {{
         // SAFETY: the field's type is the documented C prototype of the
         // symbol (curl.h, multi.h, websockets.h); the library stays loaded.
-        let s = unsafe { $lib.get($name) };
-        match s {
-            Ok(s) => *s,
-            Err(e) => return Err(e.to_string()),
-        }
+        unsafe { $lib.get($name) }?
     }};
     (? $lib:expr, $name:literal) => {{
         // SAFETY: as above.
-        let s = unsafe { $lib.get($name) };
-        s.ok().map(|s| *s)
+        unsafe { $lib.get($name) }.ok()
     }};
 }
 
 /// The [`Api`] of an opened library that passes [`gate::refusal`].
-fn qualify(lib: libloading::Library) -> Result<Api, String> {
+fn qualify(lib: Library) -> Result<Api, String> {
     let version_info: unsafe extern "C" fn(c_int) -> *const VersionInfo =
         sym!(lib, c"curl_version_info");
     // SAFETY: returns a pointer to static data (or null).
@@ -346,8 +342,7 @@ fn qualify(lib: libloading::Library) -> Result<Api, String> {
 fn init(api: Api) -> Result<Api, NetError> {
     let global_init: unsafe extern "C" fn(c_long) -> CurlCode = {
         // SAFETY: documented prototype; the library is loaded (in `api`).
-        let s = unsafe { api.lib.get(c"curl_global_init") };
-        *s.map_err(|e| NetError::io(e.to_string()))?
+        unsafe { api.lib.get(c"curl_global_init") }.map_err(NetError::io)?
     };
     // SAFETY: called once per process (inside `api`'s `OnceLock`) before
     // any other curl call that needs it. Before 7.84 it is not thread-safe

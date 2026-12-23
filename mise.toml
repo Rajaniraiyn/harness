@@ -77,6 +77,11 @@ run = [
   "cargo run -q -p llm --features testing --example models -- target/models.json crates/llm/src/catalog/table.rs",
 ]
 
+[tasks.graphemes]
+extends = "cargo"
+description = "Write the table of what each code point is to a grapheme and how wide (crates/text/src/seg/table.rs), after an update of unicode-segmentation or unicode-width"
+run = "cargo test -q -p text --lib -- --ignored write_table"
+
 # ── checks (docs/VERIFICATION.md) ───────────────────────────────────────────
 
 [tasks.lint]
