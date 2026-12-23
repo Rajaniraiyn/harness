@@ -249,14 +249,15 @@ impl Client {
 fn default_headers(options: &ClientOptions) -> Result<HeaderMap, NetError> {
     let mut map = HeaderMap::new();
     let ua = options.user_agent.as_deref().unwrap_or(DEFAULT_USER_AGENT);
-    let v =
-        HeaderValue::try_from(ua).map_err(|_| NetError::Invalid(format!("user agent {ua:?}")))?;
+    let v = HeaderValue::try_from(ua)
+        .map_err(|_| NetError::Invalid(format!("user agent {}", ua.escape_default())))?;
     map.insert(crate::http::header::USER_AGENT, v);
     for (name, value) in &options.default_headers.0 {
-        let n = HeaderName::try_from(name.as_str())
-            .map_err(|_| NetError::Invalid(format!("default header name {name:?}")))?;
+        let n = HeaderName::try_from(name.as_str()).map_err(|_| {
+            NetError::Invalid(format!("default header name {}", name.escape_default()))
+        })?;
         let mut v = HeaderValue::try_from(value.as_str())
-            .map_err(|_| NetError::Invalid(format!("default header value for {name:?}")))?;
+            .map_err(|_| NetError::Invalid(format!("default header value for {name}")))?;
         v.set_sensitive(policy::CREDENTIAL_HEADERS.contains(&n));
         map.append(n, v);
     }

@@ -69,9 +69,9 @@ impl Request {
     {
         let name = name.as_ref();
         let name = HeaderName::try_from(name)
-            .map_err(|_| NetError::Invalid(format!("header name {name:?}")))?;
+            .map_err(|_| NetError::Invalid(format!("header name {}", name.escape_default())))?;
         let mut value = HeaderValue::try_from(value)
-            .map_err(|_| NetError::Invalid(format!("header value for {name:?}")))?;
+            .map_err(|_| NetError::Invalid(format!("header value for {name}")))?;
         if crate::policy::CREDENTIAL_HEADERS.contains(&name) {
             value.set_sensitive(true);
         }
@@ -86,7 +86,7 @@ impl Request {
     /// [`NetError::Invalid`] for an invalid name or value.
     pub fn secret_header(self, name: &'static str, value: &str) -> Result<Self, NetError> {
         let mut value = HeaderValue::try_from(value)
-            .map_err(|_| NetError::Invalid(format!("header value for {name:?}")))?;
+            .map_err(|_| NetError::Invalid(format!("header value for {name}")))?;
         value.set_sensitive(true);
         self.header(name, value)
     }
@@ -115,11 +115,11 @@ mod tests {
         let req = Request::get("https://x").header("ok", "1").unwrap();
         assert!(matches!(
             req.clone().header("bad name", "v"),
-            Err(NetError::Invalid(m)) if m.contains("\"bad name\"")
+            Err(NetError::Invalid(m)) if m.contains("bad name")
         ));
         assert!(matches!(
             req.clone().header("x", "bad\nvalue"),
-            Err(NetError::Invalid(m)) if m.contains("\"x\"")
+            Err(NetError::Invalid(m)) if m.ends_with(" x")
         ));
         let typed = req
             .header(crate::http::header::ACCEPT, HeaderValue::from_static("a/b"))

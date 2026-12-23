@@ -99,11 +99,7 @@ impl fmt::Display for IndexError {
             Self::Expansion => f.write_str("index paths expand past the size bound"),
             Self::SplitIndex => f.write_str("split index (core.splitIndex) is not supported"),
             Self::Extension(sig) => {
-                write!(
-                    f,
-                    "unknown required index extension {:?}",
-                    String::from_utf8_lossy(sig)
-                )
+                write!(f, "unknown required index extension {}", sig.escape_ascii())
             }
             Self::Framing => f.write_str("index extensions do not end at the checksum"),
         }

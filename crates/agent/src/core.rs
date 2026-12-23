@@ -778,7 +778,7 @@ impl Agent {
             .calls()
             .map(|call| {
                 if !self.config.tools.iter().any(|t| t.name == call.name) {
-                    let why = alloc::format!("There is no tool named {:?}.", call.name);
+                    let why = alloc::format!("There is no tool named \"{}\".", call.name);
                     return Some(ToolResult::error(why));
                 }
                 call.object()

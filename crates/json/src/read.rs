@@ -118,6 +118,7 @@ impl<'a> Reader<'a> {
     ///
     /// # Errors
     /// Malformed text.
+    #[inline(never)] // (One for all, as `string`.)
     pub fn key(&mut self) -> Result<Option<Cow<'a, str>>> {
         if !self.more(b'}')? {
             return Ok(None);
@@ -168,6 +169,7 @@ impl<'a> Reader<'a> {
     ///
     /// # Errors
     /// Something else is next.
+    #[inline(never)]
     pub fn string(&mut self) -> Result<Cow<'a, str>> {
         self.peek();
         let found = string(self.text.as_bytes(), self.at);

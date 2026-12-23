@@ -147,10 +147,10 @@ impl fmt::Debug for RedactedUrl<'_> {
             Some(at) => write!(
                 f,
                 "\"{}<redacted>@{}\"",
-                url[..start].escape_debug(),
-                url[start + at + 1..].escape_debug()
+                url[..start].escape_default(),
+                url[start + at + 1..].escape_default()
             ),
-            None => fmt::Debug::fmt(url, f),
+            None => write!(f, "\"{}\"", url.escape_default()),
         }
     }
 }
@@ -324,6 +324,7 @@ pub(crate) mod tests {
         );
         assert_eq!(f("https://h.example/a@b"), "\"https://h.example/a@b\"");
         assert_eq!(f("/path"), "\"/path\"");
+        assert_eq!(f("/\u{1b}[2J"), r#""/\u{1b}[2J""#, "nothing for a terminal");
     }
 
     #[test]

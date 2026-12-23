@@ -133,7 +133,7 @@ impl Table<'_> {
     pub(crate) fn facts(&self, base: &str, model: &str) -> Facts {
         let here = server(base);
         let id = model.rsplit('/').next().unwrap_or_default().as_bytes();
-        let mut found = Facts::default();
+        let mut found = None;
         let mut own = false;
         // How much of `id` the entry begins with.
         let mut same = 0;
@@ -147,21 +147,26 @@ impl Table<'_> {
                 same = shared + pairs.take_while(|&(&a, &b)| a == plain(b)).count();
             }
             let head = byte(&mut rest);
-            let facts = self.entry(head, &mut rest);
+            let entry = rest;
+            skip(head, &mut rest);
             // (The longest id comes last, and behind the others' the server's.)
             let known = head & SERVER;
             if same == shared + len && (known == here || known == 0 && !own) && is_date(&id[same..])
             {
-                (found, own) = (facts, known != 0);
+                (found, own) = (Some((head, entry)), known != 0);
             }
         }
-        found
+        found.map_or_else(Facts::default, |(head, entry)| self.entry(head, entry))
     }
 
-    /// The rest of an entry.
-    fn entry(&self, head: u8, rest: &mut &[u8]) -> Facts {
-        let efforts = byte(rest);
-        let mut next = || self.number(rest);
+    /// What an entry says behind its id and `head`.
+    fn entry(&self, head: u8, mut rest: &[u8]) -> Facts {
+        let efforts = byte(&mut rest);
+        let mut next = || {
+            self.numbers
+                .get(number(&mut rest).checked_sub(1)?)
+                .map(|&n| n.into())
+        };
         let (window, input, max_output) = (next(), next(), next());
         let mut rates = || Rates {
             input: next().unwrap_or(0),
@@ -180,20 +185,30 @@ impl Table<'_> {
             price: price.map(|rates| Price {
                 rates,
                 long: long.map(|rates| Long {
-                    over: self.number(rest).unwrap_or(0),
+                    over: next().unwrap_or(0),
                     rates,
                 }),
             }),
         }
     }
+}
 
-    /// One of [`Self::numbers`], by one byte or two.
-    fn number(&self, rest: &mut &[u8]) -> Option<u64> {
-        let mut at = usize::from(byte(rest));
-        if at >= 0x80 {
-            at = (at & 0x7f) << 8 | usize::from(byte(rest));
-        }
-        self.numbers.get(at.checked_sub(1)?).map(|&n| n.into())
+/// Which one of [`Table::numbers`]: one byte or two.
+#[inline(never)] // (An entry has up to twelve.)
+fn number(rest: &mut &[u8]) -> usize {
+    let at = usize::from(byte(rest));
+    if at < 0x80 {
+        return at;
+    }
+    (at & 0x7f) << 8 | usize::from(byte(rest))
+}
+
+/// Pass over an entry's efforts and numbers.
+fn skip(head: u8, rest: &mut &[u8]) {
+    byte(rest);
+    let rates = 4 * usize::from(head & PRICED != 0) + 5 * usize::from(head & LONG != 0);
+    for _ in 0..3 + rates {
+        number(rest);
     }
 }
 
@@ -229,10 +244,6 @@ mod tests {
 
     /// The ids in the table, and whose they are.
     fn ids() -> Vec<(String, u8)> {
-        let table = Table {
-            models: &MODELS,
-            numbers: &NUMBERS,
-        };
         let (mut ids, mut id, mut rest) = (Vec::new(), Vec::new(), &MODELS[..]);
         while !rest.is_empty() {
             let (shared, len) = (byte(&mut rest).into(), byte(&mut rest).into());
@@ -240,7 +251,7 @@ mod tests {
             id.extend(&rest[..len]);
             rest = &rest[len..];
             let head = byte(&mut rest);
-            table.entry(head, &mut rest);
+            skip(head, &mut rest);
             ids.push((String::from_utf8(id.clone()).unwrap(), head & SERVER));
         }
         ids

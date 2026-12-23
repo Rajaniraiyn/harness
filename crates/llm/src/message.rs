@@ -105,7 +105,7 @@ impl core::fmt::Debug for Image {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Bytes { media_type, data } => write!(f, "{media_type}, {} bytes", data.len()),
-            Self::Url(url) => write!(f, "{url:?}"),
+            Self::Url(url) => f.write_str(url),
         }
     }
 }
