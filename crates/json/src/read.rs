@@ -400,3 +400,44 @@ pub(crate) fn hex4(s: &[u8], at: usize) -> Option<u32> {
         .iter()
         .try_fold(0, |n, &d| Some(n * 16 + char::from(d).to_digit(16)?))
 }
+
+/// The bytes [`Writer::base64`](crate::Writer::base64) wrote (without its
+/// prefix); `None` if it did not write this.
+pub fn from_base64(text: &str) -> Option<Vec<u8>> {
+    let (groups, rest) = text.as_bytes().as_chunks::<4>();
+    let mut out = Vec::with_capacity(groups.len() * 3);
+    for (i, group) in groups.iter().enumerate() {
+        let (bytes, n) = group_of(*group)?;
+        if n < 3 && i + 1 < groups.len() {
+            return None;
+        }
+        out.extend_from_slice(&bytes[..n]);
+    }
+    rest.is_empty().then_some(out)
+}
+
+/// The bytes of four Base64 digits, and how many they are.
+pub(crate) fn group_of(digits: [u8; 4]) -> Option<([u8; 3], usize)> {
+    let n = match digits {
+        [_, _, b'=', b'='] => 1,
+        [.., b'='] => 2,
+        _ => 3,
+    };
+    let mut bits = 0;
+    for (i, d) in digits.into_iter().enumerate() {
+        let value = match d {
+            _ if i > n => 0,
+            b'A'..=b'Z' => d - b'A',
+            b'a'..=b'z' => d - b'a' + 26,
+            b'0'..=b'9' => d - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        };
+        bits = bits << 6 | u32::from(value);
+    }
+    let [_, a, b, c] = bits.to_be_bytes();
+    let bytes = [a, b, c];
+    // (What the padding leaves over is zero.)
+    bytes[n..].iter().all(|&b| b == 0).then_some((bytes, n))
+}

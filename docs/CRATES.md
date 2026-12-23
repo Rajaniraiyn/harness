@@ -28,6 +28,7 @@ OS shell (may use unsafe + OS APIs; own clippy.toml)
   net ─── HTTP/WS client on OS stacks + pluggable Transport    (dep: rt, qos)
   term ── os::Terminal on termios / Windows console                (dep: rt, vt, os, ansi)
   ipc ─── the hub's socket and lock; starting this program as one  (dep: rt, os)
+  store ─ sessions on disk, append-only JSON lines               (dep: json)
   sim ─── deterministic world + `dst` seed runner                  (dep: everything)
 bin
   harness (src/) ─ environment → Config, the shell tool, real capabilities
@@ -231,6 +232,25 @@ last 4 MB.
 `connect(dir, version, argument)` finds the hub or starts one, `inherit()` is
 the hub's side. The directory must be the user's alone (0700), or it is
 refused: keys go through the socket.
+
+## store
+
+One append-only file of JSON lines a session ([notes](notes/store.md)). It
+knows nothing of messages: `llm::Message` is `json::Encode + Decode`, and
+everything in it survives.
+
+```rust
+Store::new(Arc<dyn Disk>)                          // `Os::new(state_dir)`, `testing::Memory`
+Store::{create(now, random, cwd, from), open(id)}  // -> Session: the only writer
+Store::read(id, entry, &mut each)                  // the way back from an entry, newest first
+Store::recent(cwd, limit)                          // -> Vec<Saved>
+Session::{append(now, &Body), rewind(now, to)}     // -> the entry's number
+Session::sync()                                    // -> a closure for `rt::spawn_blocking`
+```
+
+All of it blocks, for microseconds but for `sync`. `Disk` and `File` are
+the seam for the simulator: `testing::Memory` (feature `testing`) fails and
+loses power when told to.
 
 ## app
 

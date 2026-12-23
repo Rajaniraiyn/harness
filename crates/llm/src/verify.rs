@@ -552,8 +552,151 @@ fn prop_lossless(pieces: &[Piece], cuts: &[u8]) {
     }
 }
 
+/// Any reply, also ones no provider sends: strings of anything, counts of
+/// any size.
+type AnyReply = ([String; 5], Vec<(u8, [String; 4])>, [u64; 6], u8);
+
+fn any_reply((words, blocks, counts, how): &AnyReply) -> Reply {
+    let block = |(kind, [a, b, c, d]): &(u8, [String; 4])| {
+        let [a, b, c, d] = [a, b, c, d].map(Clone::clone);
+        match kind % 4 {
+            0 => Block::Text { text: a, native: b },
+            1 => Block::Thinking { text: a, native: b },
+            2 => Block::ToolCall {
+                id: a,
+                name: b,
+                input: c,
+                native: d,
+            },
+            _ => Block::Raw { kind: a, json: b },
+        }
+    };
+    let [server, id, model, why, _] = words.clone();
+    let mut stop = STOPS[usize::from(how >> 1) % STOPS.len()].clone();
+    if let Stop::Refused(w) | Stop::Other(w) = &mut stop {
+        *w = why;
+    }
+    Reply {
+        protocol: ["anthropic", "openai"][usize::from(how & 1)],
+        server,
+        id,
+        model,
+        content: blocks.iter().map(block).collect(),
+        usage: Usage {
+            input: counts[0],
+            cached: counts[1],
+            written: counts[2],
+            keeps: (how & 16 == 0).then_some(Duration::from_secs(counts[3])),
+            output: counts[4],
+            cost: (how & 32 == 0).then_some(counts[5]),
+        },
+        stop,
+    }
+}
+
+/// A saved message is one line of JSON and comes back as it was.
+fn prop_saved(message: &Message) {
+    let line = json::encode(message);
+    assert!(!line.contains(['\n', '\r']), "one line: {line}");
+    assert!(is_object(&line), "{line}");
+    assert_eq!(json::decode::<Message>(&line).as_ref(), Ok(message));
+}
+
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_replies() {
+        check!()
+            .with_type::<AnyReply>()
+            .for_each(|r| prop_saved(&Message::Assistant(any_reply(r))));
+    }
+
+    #[test]
+    fn saved_conversations() {
+        check!()
+            .with_type::<(Vec<Step>, Vec<u8>)>()
+            .for_each(|(steps, bytes)| {
+                log(steps).iter().for_each(prop_saved);
+                let image = Image::Bytes {
+                    media_type: "image/webp",
+                    data: bytes.as_slice().into(),
+                };
+                prop_saved(&Message::user(image));
+            });
+    }
+
+    /// What is on disk today has to be read by every later version.
+    #[test]
+    fn saved_format() {
+        let reply = Reply {
+            protocol: "anthropic",
+            server: "https://api.anthropic.com".into(),
+            id: "msg_1".into(),
+            model: "claude-opus-5-6".into(),
+            content: vec![
+                Block::Thinking {
+                    text: "hm".into(),
+                    native: "c2ln".into(),
+                },
+                Block::ToolCall {
+                    id: "toolu_1".into(),
+                    name: "shell".into(),
+                    input: "{\"command\": \"ls\"}".into(),
+                    native: String::new(),
+                },
+                // Line breaks between members, and an escape: every byte.
+                Block::Raw {
+                    kind: "new".into(),
+                    json: "{\"type\":\"new\",\n \"n\": 1.0e2, \"s\":\"\\ud800\"}".into(),
+                },
+            ],
+            usage: Usage {
+                input: 12,
+                cached: 3,
+                keeps: Some(Duration::from_mins(5)),
+                output: 4,
+                ..Usage::default()
+            },
+            stop: Stop::Refused("no".into()),
+        };
+        let messages = [
+            (
+                Message::User(parts(2, "hi")),
+                r#"{"role":"user","content":[{"type":"text","text":"hi"},{"type":"image","media_type":"image/gif","data":"R0lGODlh"}]}"#,
+            ),
+            (
+                Message::Assistant(reply),
+                r#"{"role":"assistant","protocol":"anthropic","server":"https://api.anthropic.com","id":"msg_1","model":"claude-opus-5-6","content":[{"type":"thinking","text":"hm","native":"c2ln"},{"type":"tool_call","id":"toolu_1","name":"shell","input":"{\"command\": \"ls\"}","native":""},{"type":"raw","kind":"new","json":"{\"type\":\"new\",\n \"n\": 1.0e2, \"s\":\"\\ud800\"}"}],"usage":{"input":12,"cached":3,"written":0,"keeps":300,"output":4},"stop":"refused","why":"no"}"#,
+            ),
+            (
+                Message::Tools(vec![ToolResult::error(Image::Url("https://x/y".into()))]),
+                r#"{"role":"tools","results":[{"content":[{"type":"image","url":"https://x/y"}],"is_error":true}]}"#,
+            ),
+        ];
+        for (message, line) in messages {
+            assert_eq!(json::encode(&message), line);
+            prop_saved(&message);
+        }
+        // Of a version to come: what has no place here is refused, what
+        // only adds to something known is passed over.
+        let decode = |line: &str| json::decode::<Message>(line);
+        for line in [
+            r#"{"role":"system","content":[]}"#,
+            r#"{"role":"user","content":[{"type":"sound","data":""}]}"#,
+            r#"{"role":"user","content":[{"type":"image","file":"x.png"}]}"#,
+            r#"{"role":"user","content":[{"type":"image","media_type":"image/x","data":""}]}"#,
+        ] {
+            assert!(decode(line).is_err(), "{line}");
+        }
+        let line = r#"{"role":"user","by":"me","content":[{"type":"text","text":"hi"}]}"#;
+        assert_eq!(decode(line), Ok(Message::user("hi")));
+        let line = r#"{"role":"assistant","protocol":"new","server":"s","id":"","model":"m","content":[],"usage":{"input":1,"output":2},"stop":"end"}"#;
+        let Ok(Message::Assistant(reply)) = decode(line) else {
+            panic!("a reply");
+        };
+        assert_eq!((reply.protocol, &*reply.server), ("", "s"));
+    }
 
     /// The first `end` bytes of a well-formed stream, cut at `cuts`.
     fn cut(body: &[u8], cuts: &[u8], end: u16) {

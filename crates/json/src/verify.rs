@@ -63,24 +63,18 @@ pub(crate) fn prop_number(s: &[u8]) {
 
 /// Base64 digits give the bytes back.
 pub(crate) fn prop_base64(group: &[u8]) {
-    let value = |d: u8| match d {
-        b'A'..=b'Z' => d - b'A',
-        b'a'..=b'z' => d - b'a' + 26,
-        b'0'..=b'9' => d - b'0' + 52,
-        b'+' => 62,
-        b'/' => 63,
-        _ => 0,
-    };
     let digits = base64(group);
-    let bits = digits
-        .iter()
-        .fold(0u32, |n, &d| n << 6 | u32::from(value(d)));
-    let bytes = bits.to_be_bytes();
-    for (n, b) in group.iter().enumerate() {
-        assert_eq!(bytes[n + 1], *b);
-    }
+    let (bytes, n) = read::group_of(digits).expect("its own digits");
+    assert_eq!(&bytes[..n], group);
     let pad = digits.iter().rev().take_while(|d| **d == b'=').count();
     assert_eq!(pad, 3 - group.len());
+}
+
+/// Four bytes are read as Base64 only if they are what is written for that.
+pub(crate) fn prop_base64_strict(digits: [u8; 4]) {
+    if let Some((bytes, n)) = read::group_of(digits) {
+        assert_eq!(base64(&bytes[..n]), digits);
+    }
 }
 
 #[cfg(test)]
@@ -207,7 +201,20 @@ mod tests {
                 prop_string(&[b"\"", s.as_slice()].concat());
                 prop_number(s);
                 (1..=3).for_each(|n| prop_base64(&b[..n]));
+                let mut w = Writer::default();
+                w.base64("", s);
+                let text = w.finish();
+                let digits = &text[1..text.len() - 1];
+                assert_eq!(crate::from_base64(digits).as_ref(), Some(s));
             });
+    }
+
+    #[test]
+    fn base64_strict() {
+        const D: &[u8; 10] = b"AQgwz9+/=-";
+        for n in 0..10_000 {
+            prop_base64_strict([1000, 100, 10, 1].map(|p| D[n / p % 10]));
+        }
     }
 
     #[test]
@@ -338,6 +345,9 @@ mod tests {
             "\"\\u0001\\u001f\\\"\\\\\\n\\r\\t\u{7f}\u{e9}\""
         );
         assert_eq!(encode(&[u64::MAX, 10][..]), "[18446744073709551615,10]");
+        for bad in ["aGk", "aGk=aGk=", "aG=k", "a===", "aGl=", "aG k", "aGk=\n"] {
+            assert_eq!(crate::from_base64(bad), None, "{bad}");
+        }
     }
 }
 
@@ -439,5 +449,11 @@ mod proofs {
         let b: [u8; 3] = kani::any();
         let n: usize = kani::any_where(|n| (1..=3).contains(n));
         prop_base64(&b[..n]);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn base64_is_strict() {
+        prop_base64_strict(kani::any());
     }
 }
