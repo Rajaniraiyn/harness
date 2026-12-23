@@ -51,8 +51,17 @@ struct Part {
     output: String,
 }
 
+/// A directory of this binary's: another may be tested at the same time.
 fn tmp(name: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name)
+    let of = std::env::var_os("HARNESS_BIN").map_or(0, |bin| {
+        let bytes = bin.as_encoded_bytes().iter();
+        bytes.fold(0, |hash: u32, &b| {
+            hash.wrapping_mul(31).wrapping_add(b.into())
+        })
+    });
+    PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("{of:x}"))
+        .join(name)
 }
 
 /// How the tests talk to it.
