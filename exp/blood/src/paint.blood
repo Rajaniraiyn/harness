@@ -1,4 +1,4 @@
-/// The rows of the terminal that are ours, from the prompt down: crates/paint, the same bytes.
+/// The rows of the terminal that are ours, from the prompt down.
 ///
 /// What is done is printed above them, whole, and the terminal wraps, scrolls and copies it as
 /// its own. Every call adds what is to be written, in one piece, to `out`.

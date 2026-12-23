@@ -1,0 +1,173 @@
+namespace harness.edit
+
+/// Rows are lines, as if the terminal were wide enough.
+pub struct Lines { pub calls: u64 = 0 }
+
+impl Layout for Lines {
+    fn vertical(mut l: Lines, b: Buf, n: u64, up: bool) -> Option<u64> {
+        l.calls += n
+        let start = line_start(b.text, b.at)
+        if up { if start == 0 { .None } else { .Some(line_start(b.text, start - 1)) } } else {
+            let end = line_end(b.text, start)
+            if end == b.text.len() { .None } else { .Some(end + 1) }
+        }
+    }
+}
+
+/// Anything a key can do, mostly typing. With `odd`, parts of characters too: terminals do not
+/// agree on how wide those are.
+pub fn test_action(mut t: std.Tape, odd: bool) -> Action {
+    let parts = ["a", "b", " ", "_", "/", "@", "\\", "é", "e\u{301}", "漢", "😀", "👨‍👩‍👧", "🇩🇪", "\t", "9", "\u{301}", "\u{200d}", "🇩"]
+    let some = parts[t.pick(if odd { 18 } else { 15 })].clone()
+    match t.pick(56) {
+        0 => .Newline, 1 => .Accept, 2 => .MoveLeft, 3 => .MoveRight, 4 => .WordLeft, 5 => .WordRight, 6 => .LineStart, 7 => .LineEnd,
+        8 => .Up, 9 => .Down, 10 => .PageUp, 11 => .PageDown, 12 => .BufStart, 13 => .BufEnd, 14 => .DeleteLeft, 15 => .DeleteRight,
+        16 => .KillWordLeft, 17 => .KillWordRight, 18 => .KillLineStart, 19 => .KillLineEnd, 20 | 21 => .Yank, 22 | 23 => .YankPop,
+        24 | 25 => .Undo, 26 | 27 => .Redo, 28 => .Transpose, 29 => .HistoryPrev, 30 => .HistoryNext, 31 | 32 => .HistorySearch,
+        33 | 34 => .Complete, 35 => .CompletePrev, 36 => .Dismiss, 37 => .Paste("$some\r\n$some x"),
+        _ => .Insert(move some),
+    }
+}
+
+/// Files for what is behind an `@`.
+pub fn test_offer(mut e: Editor, mut t: std.Tape) {
+    if !e.wants() { return }
+    let from = e.buf.at
+    while from > 0 && e.buf.text.byte(from - 1) != '@' && e.buf.text.byte(from - 1) != ' ' { from -= 1 }
+    if from == 0 || e.buf.text.byte(from - 1) != '@' { return }
+    let n = t.pick(9)
+    e.suggest(from - 1, [Suggestion {
+        insert: if k % 2 == 0 { "@src/f$k.rs " } else { "@dir$k/" }, label: "f$k", detail: "src/漢é/long$k/", label_marks: [1], detail_marks: [0, 4], token: .Some("@f$k")
+    } for k in 0..n])
+}
+
+/// The cursor and the mentions are where they can be.
+priv fn sound(e: Editor) -> bool {
+    let b = e.buf
+    let ok = b.is_edit_point(b.at) && std.text.find_byte_in(b.text, 0, b.text.len(), '\r') == b.text.len()
+    let end: u64 = 0
+    for t in b.tokens {
+        ok = ok && end <= t.start && t.start < t.end && t.end <= b.text.len() && line_end(b.text, t.start) >= t.end
+        ok = ok && harness.text.is_edge(b.text, t.start) && harness.text.is_edge(b.text, t.end)
+        end = t.end
+    }
+    let m = e.menu
+    ok && (!m.is_open() || (m.sel < m.items.len() && m.top <= m.sel && m.sel < m.top + m.rows && m.start <= b.at))
+}
+
+test "whatever is typed, the cursor and the mentions are where they can be" {
+    verify.property(trials: 2000, name: "sound") { mut t =>
+        let e = Editor.new(History.new())
+        let rows = Lines {}
+        let ok = true
+        for _ in 0..t.pick(80) {
+            test_offer(mut e, mut t)
+            let a = test_action(mut t, true)
+            if e.apply(a, mut rows, 3) is .Submit(_) { e.new_line() }
+            ok = ok && sound(e)
+        }
+        ok
+    }
+}
+
+test "undo goes all the way back, and redo all the way on" {
+    verify.property(trials: 1500, name: "undo") { mut t =>
+        let e = Editor.new(History.new())
+        let rows = Lines {}
+        for _ in 0..t.pick(60) {
+            test_offer(mut e, mut t)
+            let a = test_action(mut t, true)
+            // (What was undone is gone with the next change.)
+            if !(a is .Accept | .Undo | .Redo | .HistorySearch) { let _ = e.apply(a, mut rows, 3) }
+        }
+        let text = e.buf.text.clone()
+        let tokens = e.buf.tokens.clone()
+        while e.apply(.Undo, mut rows, 3) is .Changed {}
+        let empty = e.buf.text.is_empty() && e.buf.tokens.is_empty()
+        while e.apply(.Redo, mut rows, 3) is .Changed {}
+        t.show("text", text)
+        empty && e.buf.text == text && e.buf.tokens == tokens
+    }
+}
+
+test "the history file gives back what was submitted" {
+    verify.property(trials: 2000, name: "history") { mut t =>
+        let h = History.new()
+        for _ in 0..t.pick(6) { h.push("${if t.bool() { "#" } else { "" }}${harness.text.test_text(mut t, 5)}${if t.bool() { "\\n\\" } else { "\n" }}") }
+        let again = History.read(h.write())
+        let ok = again.len() == h.len()
+        for i in 0..h.len() { ok = ok && again.get(i) == h.get(i) }
+        ok
+    }
+    verify.property(trials: 2000, name: "any bytes are a history") { mut t =>
+        let h = History.read(t.bytes(80))
+        let again = History.read(h.write())
+        again.write() == h.write()
+    }
+}
+
+priv fn typed(text: str) -> Editor {
+    let e = Editor.new(History.new())
+    let rows = Lines {}
+    let _ = e.apply(.Paste(text.clone()), mut rows, 3)
+    e
+}
+
+priv fn press(mut e: Editor, keys: Vec<Action>) {
+    let rows = Lines {}
+    for a in keys { let _ = e.apply(a, mut rows, 3) }
+}
+
+test "words, kills and yanks" {
+    let e = typed("one two three")
+    press(mut e, [.KillWordLeft, .KillWordLeft])
+    assert e.buf.text == "one "
+    press(mut e, [.Yank])
+    // kills in a row are one
+    assert e.buf.text == "one two three"
+    press(mut e, [.LineStart, .KillWordRight, .LineEnd, .Yank])
+    assert e.buf.text == " two threeone"
+    press(mut e, [.YankPop])
+    assert e.buf.text == " two threetwo three"
+    let e = typed("ab")
+    press(mut e, [.Transpose])
+    assert e.buf.text == "ba"
+}
+
+test "a mention is one thing, until it is deleted" {
+    let e = typed("see @ma")
+    assert e.wants()
+    e.suggest(4, [Suggestion { insert: "@src/main.rs ", label: "main.rs", token: .Some("@main.rs") }])
+    press(mut e, [.Accept])
+    assert e.buf.text == "see @src/main.rs " && e.buf.tokens.len() == 1
+    press(mut e, [.MoveLeft, .MoveLeft])
+    // over it in one step
+    assert e.buf.at == 4
+    press(mut e, [.MoveRight, .DeleteLeft])
+    // its text stays, to be edited
+    assert e.buf.text == "see @src/main.rs " && e.buf.tokens.is_empty()
+}
+
+test "a folder is gone into with Tab and taken with Enter" {
+    for (key, text, tokens) in [(Action.Complete, "@src/", 0u64), (Action.Accept, "@src/ ", 1)] {
+        let e = typed("@s")
+        e.suggest(0, [Suggestion { insert: "@src/", label: "src/", token: .Some("@src") }])
+        press(mut e, [key.clone()])
+        assert e.buf.text == text && e.buf.tokens.len() == tokens
+    }
+}
+
+test "the history is searched backwards" {
+    let h = History.new()
+    for line in ["make test", "git push", "make all"] { h.push(line) }
+    let e = Editor.new(move h)
+    press(mut e, [.HistorySearch, .Insert("m"), .Insert("a")])
+    press(mut e, [.HistorySearch])
+    press(mut e, [.Accept])
+    assert e.buf.text == "make test"
+    press(mut e, [.HistoryPrev])
+    // there is none before
+    assert e.buf.text == "make test"
+    press(mut e, [.HistoryNext, .HistoryNext])
+    assert e.buf.text == "make all"
+}

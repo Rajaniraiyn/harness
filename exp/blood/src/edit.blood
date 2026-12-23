@@ -1,5 +1,4 @@
 /// The line editor: the text and its mentions, undo, kills, history, search and suggestions.
-/// The same as the Rust one (crates/edit), which is its specification: edit_tests.blood
 namespace harness.edit
 
 // ── text ────────────────────────────────────────────────────────────────────
@@ -120,13 +119,8 @@ priv fn Buf.add_token(mut b: Buf, start: u64, end: u64, label: str) {
 pub fn Buf.replace(mut b: Buf, from: u64, to: u64, with: str, label: Option<str>) -> bool {
     if from > to || to > b.text.len() || !b.is_edit_point(from) || !b.is_edit_point(to) { return false }
     let new = harness.text.one_break(with)
-    let rev = b.rev
-    let tokens = b.tokens.clone()
-    let same = b.text[from..to] == new
     b.splice(from, to, new)
     if label is .Some(l) { b.add_token(from, from + new.trim_end_view().len(), l) }
-    // The same once more is no change.
-    if same && tokens == b.tokens { b.rev = rev }
     true
 }
 
@@ -158,18 +152,17 @@ priv fn Buf.delete_left(mut b: Buf) {
 }
 
 /// Swaps the characters around the cursor, at the end of a line the two before it.
-priv fn Buf.transpose(mut b: Buf) -> bool {
+priv fn Buf.transpose(mut b: Buf) {
     let c = b.at
-    if c == 0 { return false }
+    if c == 0 { return }
     let last = c == b.text.len() || b.text.byte(c) == '\n'
     let mid = if last { harness.text.prev(b.text, c) } else { c }
-    if mid == 0 { return false }
+    if mid == 0 { return }
     let from = harness.text.prev(b.text, mid)
     let to = if last { c } else { harness.text.next(b.text, c) }
-    if b.tokens.any({ t => cuts(t, from, to) }) { return false }
+    if b.tokens.any({ t => cuts(t, from, to) }) { return }
     let swapped = "${b.text[mid..to]}${b.text[from..mid]}"
     b.splice(from, to, swapped)
-    true
 }
 
 // ── undo ────────────────────────────────────────────────────────────────────
@@ -607,7 +600,7 @@ priv fn Editor.edit(mut e: Editor, what: Edit) -> Outcome {
         .Set(s) => b.set(s),
         .Left => b.delete_left(),
         .Right => { let _ = b.delete(b.at, b.out_right(harness.text.next(b.text, b.at))) },
-        .Transpose => { let _ = b.transpose() },
+        .Transpose => b.transpose(),
         .Continue => b.splice(b.text.len() - 1, b.text.len(), "\n"),
         .Cut(from, to) => { let _ = b.delete(from, to) },
         .Take(from, to, s, label) => { let _ = b.replace(from, to, s, label) },
@@ -720,9 +713,8 @@ priv fn Editor.act<L: Layout>(mut e: Editor, a: Action, mut rows: L, page: u64, 
         .Undo => e.rewind(false),
         .Redo => e.rewind(true),
         .Transpose => {
-            // (Two that are the same are swapped too.)
-            let trial = Buf { text: b.text.clone(), at, tokens: b.tokens.clone() }
-            if trial.transpose() { e.edit(.Transpose) } else { .Bell }
+            let out = e.edit(.Transpose)
+            if out is .Nothing { .Bell } else { out }
         },
         .HistorySearch => {
             e.menu.close()

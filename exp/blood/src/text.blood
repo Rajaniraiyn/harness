@@ -140,13 +140,7 @@ pub fn cols_of(s: str, from: u64, to: u64) -> u64 requires from < to && to <= s.
     if c == '\t' { return TAB }
     if c < 0x20 || c == 0x7f || (c == 0xc2 && s.byte(from + 1) < 0xa0) { return 1 }
     if to == from + 1 { return 1 }
-    // Half a flag is one column.
-    if half_flag(s, from) && !(from + 4 < to && half_flag(s, from + 4)) { return 1 }
     std.text.str_width_range(s, from, to)
-}
-
-priv fn half_flag(s: str, at: u64) -> bool {
-    at + 4 <= s.len() && s.byte(at) == 0xf0 && s.byte(at + 1) == 0x9f && s.byte(at + 2) == 0x87 && s.byte(at + 3) >= 0xa6
 }
 
 pub fn cols(s: str) -> u64 {

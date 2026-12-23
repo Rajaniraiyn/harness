@@ -7,7 +7,7 @@ Package {
     toolchain: "0.0.19"
     caps: [.Stdio, .Env]
     test_caps: [.Stdio, .Env]
-    test_deps: [Dep { name: "verify", source: .Blood }]
+    test_deps: [Dep { name: "verify", source: .Blood }, Dep { name: "vt", source: .Blood, caps: [.Env] }]
     // HTTP and TLS are the system's libcurl.
     batches: [
         Batch { name: "harness", include: ["src/*.blood"], exclude: ["src/*_tests.blood"] }

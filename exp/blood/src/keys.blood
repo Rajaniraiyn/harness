@@ -1,4 +1,4 @@
-/// What each key does: the same as crates/edit/src/keymap.rs. The keys come from `terminal`.
+/// What each key does. The keys come from `terminal`.
 namespace harness.keys
 
 const CTRL: u8 = terminal.MOD_CTRL
@@ -18,10 +18,10 @@ priv fn named(code: u32, mods: u8) -> harness.edit.Action {
     if code == terminal.KEY_RIGHT { return if sup { .LineEnd } else if ctrl || alt { .WordRight } else { .MoveRight } }
     if code == terminal.KEY_UP { return if sup { .BufStart } else if ctrl { .HistoryPrev } else { .Up } }
     if code == terminal.KEY_DOWN { return if sup { .BufEnd } else if ctrl { .HistoryNext } else { .Down } }
-    if code == terminal.KEY_HOME { return if sup { .Ignore } else if ctrl { .BufStart } else if alt { .Ignore } else { .LineStart } }
-    if code == terminal.KEY_END { return if sup { .Ignore } else if ctrl { .BufEnd } else if alt { .Ignore } else { .LineEnd } }
-    if code == terminal.KEY_PAGE_UP { return if sup || ctrl { .Ignore } else { .PageUp } }
-    if code == terminal.KEY_PAGE_DOWN { return if sup || ctrl { .Ignore } else { .PageDown } }
+    if code == terminal.KEY_HOME { return if ctrl { .BufStart } else { .LineStart } }
+    if code == terminal.KEY_END { return if ctrl { .BufEnd } else { .LineEnd } }
+    if code == terminal.KEY_PAGE_UP { return .PageUp }
+    if code == terminal.KEY_PAGE_DOWN { return .PageDown }
     .Ignore
 }
 
@@ -51,7 +51,6 @@ pub fn action(code: u32, mods: u8) -> harness.edit.Action {
         return if mods & ALT != 0 && (code == '_' || code == '/' || code == '7') { .Redo } else { .Ignore }
     }
     if mods & ALT != 0 {
-        if shift && code >= 'a' && code <= 'z' { return .Ignore }
         return match code {
             'b' => .WordLeft, 'f' => .WordRight, 'd' => .KillWordRight, 'y' => .YankPop, '<' => .BufStart, '>' => .BufEnd,
             _ => .Ignore,
@@ -73,7 +72,7 @@ pub fn next(mut d: terminal.InputStream, mut bytes: std.bytes.Bytes, now: u64) -
                 if kind == terminal.KEY_RELEASE { continue }
                 // Ctrl+J, which the decoder takes for Enter.
                 let to = d.cursor.at
-                if to > at && bytes.byte(to - 1) == 0x0a { return .Do(if to == at + 1 { .Newline } else { .Ignore }) }
+                if to > at && bytes.byte(to - 1) == 0x0a { return .Do(.Newline) }
                 return .Do(action(code, mods))
             },
             .Paste { span } => return .Do(.Paste(harness.text.one_break(std.text.from_utf8_lossy(bytes.view_span(span))))),
