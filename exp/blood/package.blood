@@ -5,16 +5,13 @@ Package {
     version: "0.1.0"
     entry: "harness.main"
     toolchain: "0.0.19"
-    caps: [.Clock, .Env, .Fs, .Process, .Stdio, .Tty]
-    test_caps: []
+    caps: [.Stdio, .Env]
+    test_caps: [.Stdio, .Env]
     test_deps: [Dep { name: "verify", source: .Blood }]
     // HTTP and TLS are the system's libcurl.
-    ffi: Ffi {
-        symbols: ["curl_*", "harness_*", "pidfd_open", "signalfd", "sigprocmask", "memcpy", "malloc", "free"]
-        linux: Link { libs: ["curl"] }
-    }
     batches: [
         Batch { name: "harness", include: ["src/*.blood"], exclude: ["src/*_tests.blood"] }
         Batch { name: "tests", marks: [.Test, .Leaf], include: ["src/*_tests.blood"] }
     ]
+    deps: [Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }]
 }

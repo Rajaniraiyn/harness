@@ -56,3 +56,14 @@ run = "rm -rf .blood build"
 description = "Remove Blood and its Clang from mise"
 depends = ["clean"]
 run = "mise uninstall github:anomalyco/blood conda:clang conda:lld"
+
+[tasks.parity]
+description = "The same made-up input to this one and the Rust one: what they do and write is the same"
+depends = ["fetch"]
+run = [
+  "parity/build.sh",
+  "parity/run.sh keys 0 1",
+  "parity/run.sh text 200000 1",
+  "parity/run.sh edit 60000 1 2 3 4 5 6 7 8",
+  "parity/run.sh paint 20000 1 2 3 4 5 6 7 8",
+]
