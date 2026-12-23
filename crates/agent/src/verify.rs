@@ -144,7 +144,7 @@ impl Host for World {
         After(delay, Some(r))
     }
 
-    fn call(&mut self, call: Call<'_>) -> Work {
+    fn call(&mut self, call: Call<'_>, _: &Agent) -> Work {
         assert_eq!(call.name, "do");
         assert!(call.object().is_some(), "only checked input reaches a tool");
         self.started += 1;
@@ -830,7 +830,7 @@ fn going_back_and_apart() {
         let (first, before) = (talk.log().len(), talk.context().to_vec());
         assert!(compact(&mut talk, &mut host, 999));
         turn(&mut talk, &mut host, 999, None);
-        let mut fork = talk.fork();
+        let mut fork = talk.fork("elsewhere");
         assert_eq!((fork.log(), fork.context()), (talk.log(), talk.context()));
         talk.rewind(first);
         talk.check();
@@ -853,9 +853,9 @@ fn going_back_and_apart() {
             &mut |_: llm::Delta<'_>| {},
         );
         talk.result(1, ToolResult::ok("done"));
-        let fork = talk.fork();
+        let fork = talk.fork("elsewhere");
         fork.check();
-        let results = vec![ToolResult::error(CANCELLED), ToolResult::ok("done")];
+        let results = vec![ToolResult::ok("elsewhere"), ToolResult::ok("done")];
         assert_eq!(fork.log().last(), Some(&Message::Tools(results)));
         assert!(talk.is_busy() && !fork.is_busy());
         talk.rewind(0);

@@ -16,6 +16,7 @@ mod host;
 mod log;
 mod models;
 mod session;
+mod sub;
 
 use std::fmt;
 use std::future::{Future as _, poll_fn};
@@ -298,7 +299,12 @@ async fn greet(shared: Arc<Shared>, mut link: Link) {
             return;
         }
     };
-    let chat = chat::Chat::new(setup.config, shared.client.clone(), setup.tools);
+    let subs: sub::Tools = {
+        let (shared, open) = (Arc::clone(&shared), Arc::clone(&open));
+        Arc::new(move || (shared.prepare)((*open).clone()).map(|setup| setup.tools))
+    };
+    let client = shared.client.clone();
+    let chat = chat::Chat::new(setup.config, client, setup.tools, Some(subs));
     shared.update(|s| s.greeting -= 1);
     let past = session::Past {
         chat,

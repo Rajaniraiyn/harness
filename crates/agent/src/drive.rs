@@ -27,9 +27,9 @@ pub trait Host {
 
     /// Send `request` (a `POST` if it has a body, else a `GET`).
     fn send(&mut self, request: Request) -> Self::Sending;
-    /// Start a tool. Its input is a JSON object; its shape is for the tool
-    /// to check.
-    fn call(&mut self, call: Call<'_>) -> Self::Tool;
+    /// Start a tool, for `agent`. Its input is a JSON object; its shape is for
+    /// the tool to check.
+    fn call(&mut self, call: Call<'_>, agent: &Agent) -> Self::Tool;
     /// Wait.
     fn sleep(&mut self, time: Duration) -> Self::Sleep;
 }
@@ -358,7 +358,7 @@ impl<H: Host> Turn<H> {
                             name: call.name.to_owned(),
                             input: call.input.to_owned(),
                         });
-                        (nth, host.call(call))
+                        (nth, host.call(call, agent))
                     })
                     .collect(),
             ),

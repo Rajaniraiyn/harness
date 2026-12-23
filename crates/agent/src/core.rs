@@ -251,24 +251,32 @@ impl Agent {
         self.starts.retain(|&start| start < to);
     }
 
-    /// Another conversation that has come as far as this one (without the
-    /// turn under way, if any).
+    /// Another conversation, with nothing said, that is had like this one.
     #[must_use]
-    pub fn fork(&self) -> Self {
+    pub fn anew(&self) -> Self {
+        Self::new(self.model.clone(), self.config.clone())
+    }
+
+    /// Another conversation that has come as far as this one (without the
+    /// turn under way, if any). `answer`: to the calls that still run here.
+    #[must_use]
+    pub fn fork(&self, answer: &str) -> Self {
         let mut fork = Self {
-            config: self.config.clone(),
             log: self.log.clone(),
             starts: self.starts.clone(),
-            ..Self::new(self.model.clone(), Config::default())
+            ..self.anew()
         };
-        // (Every call is answered.)
         if let State::Running(slots) = &self.state {
-            fork.state = State::Running(slots.clone());
+            let result = |s: &Option<ToolResult>| {
+                let result = s.clone();
+                result.unwrap_or_else(|| ToolResult::ok(answer))
+            };
+            let results = slots.iter().map(result).collect();
+            fork.log.push(Message::Tools(results));
         }
         if self.is_compacting() {
             fork.log.pop();
         }
-        fork.cancel();
         fork
     }
 

@@ -1,16 +1,23 @@
 //! The [`agent::Host`] of the hub: requests go to `net`, calls to the tools,
 //! waits to `rt`.
 
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use agent::{Host, Response, Running, Tool};
+use agent::{Agent, Host, Response, Running, Tool};
 use llm::{Call, Error, Request, ToolResult};
+
+use crate::sub;
 
 /// The network and the tools, as an agent sees them.
 pub(crate) struct World {
     pub(crate) client: net::Client,
     pub(crate) tools: Vec<Box<dyn Tool>>,
+    /// What a subagent has; it has none of its own.
+    pub(crate) subs: Option<sub::Tools>,
+    /// What those took in this turn.
+    pub(crate) spent: Arc<Mutex<proto::Usage>>,
     /// When the last request went out that the provider still has in its
     /// cache.
     pub(crate) sent: Option<rt::Instant>,
@@ -61,7 +68,13 @@ impl Host for World {
         })
     }
 
-    fn call(&mut self, call: Call<'_>) -> Self::Tool {
+    fn call(&mut self, call: Call<'_>, parent: &Agent) -> Self::Tool {
+        if call.name == sub::NAME {
+            let Some(tools) = &self.subs else {
+                return Box::new(agent::Ready::new(ToolResult::error(sub::NONE)));
+            };
+            return sub::start(call.input, parent, &self.client, tools, &self.spent);
+        }
         match self.tool(call.name) {
             Some(tool) => tool.start(call.input),
             None => Box::new(agent::Ready::new(ToolResult::error("no such tool"))),

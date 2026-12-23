@@ -1159,6 +1159,71 @@ fn news_from_the_background_are_heard() {
     }
 }
 
+/// Its steps are seen, its report is the result, and it is paid for.
+#[test]
+fn an_agent_does_a_task_and_reports() {
+    let agents = |inputs: &[&str]| {
+        let call = |i: &&str| ("agent".to_owned(), (*i).to_owned());
+        Answer::Say(Script {
+            calls: inputs.iter().map(call).collect(),
+            ..Script::default()
+        })
+    };
+    for fork in [false, true] {
+        let input = format!(r#"{{"task":"look around\nwell","fork":{fork}}}"#);
+        let answers = [
+            agents(&[&input]),
+            calls(&[r#"{"to":2}"#]),
+            text("all is well"),
+        ];
+        // (It has none of its own.)
+        let answers = answers
+            .into_iter()
+            .chain([text("good"), agents(&["{}"]), text("bad")]);
+        let server = Server::with(answers);
+        let term = ScriptTerm::new(90, 40)
+            .typed(MS, "go\r")
+            .bytes(Duration::from_secs(3), b"/usage\r")
+            .typed(Duration::from_secs(1), "again\r")
+            .bytes(Duration::from_secs(3), b"\x04");
+        let r = session(3, term, Arc::default(), &server, config());
+        let asked = server.asked.lock().unwrap();
+        let users = |i: usize| asked[i].1.users.join("|");
+        assert_eq!(users(1).starts_with("go|"), fork, "{}", users(1));
+        assert!(users(1).contains("look around\nwell"), "{}", users(1));
+        assert_eq!(asked[2].1.results, ["counted to 2"]);
+        assert_eq!(users(3), "go");
+        assert_eq!(asked[3].1.results, ["all is well"]);
+        assert!(r.has("agent: look around"), "{:?}", r.lines());
+        assert!(r.showed("count {"));
+        assert!(asked[5].1.results[0].contains("bad input"));
+        assert_eq!(asked.len(), 6);
+    }
+}
+
+/// Leaving off stops the agents as well.
+#[test]
+fn a_cancelled_agent_is_gone() {
+    let call = |_| ("agent".to_owned(), r#"{"task":"count"}"#.to_owned());
+    let agents = Answer::Say(Script {
+        calls: (0..9).map(call).collect(),
+        ..Script::default()
+    });
+    let long = || calls(&[r#"{"to":100000}"#]);
+    let server = Server::with([agents].into_iter().chain((0..8).map(|_| long())));
+    let term = ScriptTerm::new(90, 60)
+        .typed(MS, "go\r")
+        .bytes(Duration::from_secs(5), b"\x1b")
+        .typed(Duration::from_secs(1), "so?\r")
+        .bytes(Duration::from_secs(3), b"\x04");
+    let r = session(3, term, Arc::default(), &server, config());
+    let asked = server.asked.lock().unwrap();
+    assert_eq!(asked.len(), 10, "one was too many: {:?}", r.lines());
+    let results = &asked[9].1.results;
+    assert!(r.has("8 agents are at work already"), "{results:?}");
+    assert_eq!(asked[9].1.users[0], "go");
+}
+
 /// Both sessions go on from where they parted.
 #[test]
 fn a_fork_leaves_the_session_as_it_is() {
